@@ -28,7 +28,7 @@ pub const CPU_CACHE_LINE_BYTES: usize = 64;
 /// is aligned to `OS_PAGE_BYTES`.
 pub const OS_PAGE_BYTES: u32 = 4096;
 
-/// Fixed Arena byte offset where the guest `.text` + `.rodata` section begins (`0x0000_1000`).
+/// Fixed Arena byte offset of the guest `.text` VMA (`0x0000_1000`). `.rodata` starts on the next page boundary after the code.
 // @SAFETY: The first 4 KB page (`0x0000_0000 .. 0x0000_1000`) is kept unmapped (`PROT_NONE` /
 // `PAGE_NOACCESS`) as a hardware Null-Pointer Guard Page so forming Rust `&T` / `&mut T`
 // references never triggers LLVM `nonnull` Undefined Behavior and C `NULL` dereferences trap.
@@ -64,6 +64,32 @@ pub const MAX_HEAP_SIZE: u32 = 64 * 1024 * 1024;
 
 /// Set in `FrameContext::status_flags` when the guest exhausts `frame_arena_size` during `render()`.
 pub const FRAME_STATUS_ARENA_OVERFLOW: u32 = 1 << 0;
+
+pub const LAYOUT_ROW: u32 = 1 << 0;
+pub const LAYOUT_COL: u32 = 1 << 1;
+pub const LAYOUT_WRAP: u32 = 1 << 2;
+pub const LAYOUT_EXPAND_W: u32 = 1 << 3;
+pub const LAYOUT_EXPAND_H: u32 = 1 << 4;
+pub const ALIGN_CENTER_MAIN: u32 = 1 << 5;
+pub const ALIGN_CENTER_CROSS: u32 = 1 << 6;
+/// Indicates that `text_offset` and `text_len` reference a 4-byte-aligned premultiplied
+/// `0xRRGGBBAA` pixel buffer in the Arena (`bg_color` packs `src_w | (src_h << 16)`),
+/// emitted by Pass 4 as `PRIM_KIND_ICON_RGBA` with full SDF rounded corners, border, and shadow.
+pub const LAYOUT_RGBA_BUFFER: u32 = 1 << 7;
+
+/// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`).
+pub const UI_ELEMENT_HOT_BYTES: usize = 40;
+
+/// SDF rounded box with solid inner border and optional inline drop shadow.
+pub const PRIM_KIND_BOX: u32 = 0;
+/// 1D grayscale glyph (1 byte/px coverage in `AtlasBuffer`, premultiplied with `bg_color`).
+pub const PRIM_KIND_GLYPH_GRAY: u32 = 1;
+/// 1D color icon, emoji, or raw framebuffer (`u32` premultiplied `0xRRGGBBAA` words, 4B-aligned).
+/// When `bg_color != 0`, it packs `src_w | (src_h << 16)` for nearest-neighbor scaling,
+/// while `border_color`, `radius`, `border_width`, and `shadow_blur` apply standard SDF styling.
+pub const PRIM_KIND_ICON_RGBA: u32 = 2;
+/// Standalone SDF drop shadow (uses `bg_color` for shadow color/alpha).
+pub const PRIM_KIND_SHADOW: u32 = 3;
 
 /// Optional 12-byte structure placed in the `.nak_limits` ELF section by `nak_main!`
 /// so `nak-pack` can extract per-app runtime sizing overrides automatically from the ELF.
@@ -143,15 +169,13 @@ pub enum HeaderError {
 /// ```
 // @INVARIANT: `.rodata` and `.data` VMAs are baked into guest code by the linker (`AUIPC`), so
 // `nak-pack` must link `.rodata` at `rodata_offset`, `.data` at `data_offset`, and `.bss` at exactly
-// `data_offset + data_size`. This function is the single source of truth for both sides.
+// `data_offset + NakHeader::data_size`. This function is the single source of truth for both sides.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SectionLayout {
     pub entry_pc: u32,
-    pub code_size: u32,
     pub rodata_offset: u32,
     pub rodata_size: u32,
     pub data_offset: u32,
-    pub data_size: u32,
     pub data_bss_size: u32,
     pub stack_offset: u32,
     pub stack_top: u32,
@@ -206,11 +230,9 @@ impl SectionLayout {
 
         Ok(Self {
             entry_pc: ARENA_CODE_OFFSET + h.entry_offset,
-            code_size: h.code_size,
             rodata_offset,
             rodata_size: h.rodata_size,
             data_offset,
-            data_size: h.data_size,
             data_bss_size,
             stack_offset,
             stack_top,
@@ -222,15 +244,7 @@ impl SectionLayout {
     }
 }
 
-const fn align_up_page(x: u32) -> u32 {
-    (x + (OS_PAGE_BYTES - 1)) & !(OS_PAGE_BYTES - 1)
-}
-
-const fn is_page_multiple_in(size: u32, min: u32, max: u32) -> bool {
-    size >= min && size <= max && size.is_multiple_of(OS_PAGE_BYTES)
-}
-
-/// Shared 64-byte input/output header always located at Arena offset `0x0000_0000`.
+/// Shared 64-byte input/output header at the start of the Ephemeral Frame Arena (`frame_arena_offset`, passed in `a0`).
 // @PERF: `align(64)` locks `FrameContext` to exactly 1 L1 cache line (`64B`), preventing false
 // sharing and guaranteeing that the following section at `0x0000_0040` is 64-byte aligned.
 // @INVARIANT: Integer-only fields (`u16`, `i16`, `i32`, `u32`, `u64`) so `rv32im` guests
@@ -256,21 +270,6 @@ pub struct FrameContext {
     pub heap_offset: u32,
     pub heap_size: u32,
 }
-
-pub const LAYOUT_ROW: u32 = 1 << 0;
-pub const LAYOUT_COL: u32 = 1 << 1;
-pub const LAYOUT_WRAP: u32 = 1 << 2;
-pub const LAYOUT_EXPAND_W: u32 = 1 << 3;
-pub const LAYOUT_EXPAND_H: u32 = 1 << 4;
-pub const ALIGN_CENTER_MAIN: u32 = 1 << 5;
-pub const ALIGN_CENTER_CROSS: u32 = 1 << 6;
-/// Indicates that `text_offset` and `text_len` reference a 4-byte-aligned premultiplied
-/// `0xRRGGBBAA` pixel buffer in the Arena (`bg_color` packs `src_w | (src_h << 16)`),
-/// emitted by Pass 4 as `PRIM_KIND_ICON_RGBA` with full SDF rounded corners, border, and shadow.
-pub const LAYOUT_RGBA_BUFFER: u32 = 1 << 7;
-
-/// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`).
-pub const UI_ELEMENT_HOT_BYTES: usize = 40;
 
 /// Flat 56-byte UI node emitted by `.nak` guests at the start of the Ephemeral Frame Arena.
 // @PERF: `align(8)` keeps `size_of == 56` (`7 * 8B`, avoiding 64B array bloat) while enabling
@@ -298,17 +297,6 @@ pub struct UiElement {
     pub border_width: u8,
     pub shadow_blur: u8,
 }
-
-/// SDF rounded box with solid inner border and optional inline drop shadow.
-pub const PRIM_KIND_BOX: u32 = 0;
-/// 1D grayscale glyph (1 byte/px coverage in `AtlasBuffer`, premultiplied with `bg_color`).
-pub const PRIM_KIND_GLYPH_GRAY: u32 = 1;
-/// 1D color icon, emoji, or raw framebuffer (`u32` premultiplied `0xRRGGBBAA` words, 4B-aligned).
-/// When `bg_color != 0`, it packs `src_w | (src_h << 16)` for nearest-neighbor scaling,
-/// while `border_color`, `radius`, `border_width`, and `shadow_blur` apply standard SDF styling.
-pub const PRIM_KIND_ICON_RGBA: u32 = 2;
-/// Standalone SDF drop shadow (uses `bg_color` for shadow color/alpha).
-pub const PRIM_KIND_SHADOW: u32 = 3;
 
 /// 48-byte GPU instance record written directly into mapped VRAM by Pass 4 of the Host layout solver.
 // @PERF: `align(16)` keeps `size_of == 48` (`3 * 16B`, matching Slang's scalar layout stride)
@@ -339,6 +327,14 @@ impl GpuPrimitive {
     pub const fn pack_kind_and_offset(kind: u32, atlas_byte_offset: u32) -> u32 {
         ((kind & 0xFF) << 24) | (atlas_byte_offset & 0x00FF_FFFF)
     }
+}
+
+const fn align_up_page(x: u32) -> u32 {
+    (x + (OS_PAGE_BYTES - 1)) & !(OS_PAGE_BYTES - 1)
+}
+
+const fn is_page_multiple_in(size: u32, min: u32, max: u32) -> bool {
+    size >= min && size <= max && size.is_multiple_of(OS_PAGE_BYTES)
 }
 
 // Unified Compile-Time ABI, Alignment & Cache-Line Contract Verification.

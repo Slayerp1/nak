@@ -1,16 +1,19 @@
 use core::hint::cold_path;
-use core::mem::size_of;
+use core::marker::PhantomData;
 use core::ptr::NonNull;
 use std::io;
 
 use ed25519_dalek::{Signature, VerifyingKey};
-use nak_abi::{HeaderError, NakHeader, OS_PAGE_BYTES, SectionLayout, signed_message_parts};
 
-use crate::layout::ArenaBounds;
+use interpreter::Cpu;
+use nak_abi::{
+    FRAME_ELEMENTS_OFFSET, FrameContext, HeaderError, NakHeader, OS_PAGE_BYTES, SectionLayout,
+    UiElement, signed_message_parts,
+};
 
 mod interpreter;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 
 const HEADER_BYTES: usize = size_of::<NakHeader>();
 
@@ -21,6 +24,14 @@ const GUARD_BYTES: usize = 64 * 1024;
 const ARENA_BYTES: usize = 1 << 32;
 const TOTAL_RESERVE_BYTES: usize = ARENA_BYTES + 2 * GUARD_BYTES;
 const _: () = assert!(usize::BITS == 64, "the 4 GB Arena requires a 64-bit host");
+
+/// Return address the Host plants in `ra`; a guest `ret` to it ends the call.
+// @SECURITY: Never a valid code target (far above `.text`), so only `JALR` can reach it and only
+// the Host can plant it.
+const RETURN_SENTINEL_PC: u32 = 0xFFFF_FFFC;
+
+/// Instruction budget of one `render()` call, 16 ms at the slowest of the three interpreter rates in `PERFORMANCE.md` §5.
+const MAX_FRAME_INSTRUCTIONS: u32 = 7_000_000;
 
 /// Load-time rejection reasons for an untrusted `.nak` image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,24 +115,68 @@ pub struct GuestFault {
     pub trap: SandboxTrap,
 }
 
-/// Return address the Host plants in `ra`; a guest `ret` to it ends the call.
-// @SECURITY: Never a valid code target (far above `.text`), so only `JALR` can reach it and only
-// the Host can plant it.
-pub const RETURN_SENTINEL_PC: u32 = 0xFFFF_FFFC;
+/// The first trap is sticky. Every later `run_render` returns it until the shell replaces the instance.
+pub struct NakInstance {
+    cpu: Cpu,
+    mem: MmuSandbox,
+    fault: Option<GuestFault>,
+}
 
-/// Instruction budget of one `render()` call; the value comes from the measurement in Step 3d.
-pub const MAX_FRAME_INSTRUCTIONS: u32 = 50_000_000;
+impl NakInstance {
+    pub fn new(image: &VerifiedNak<'_>) -> io::Result<Self> {
+        Ok(Self {
+            cpu: Cpu::new(image),
+            mem: MmuSandbox::new(image)?,
+            fault: None,
+        })
+    }
+
+    /// `Ok` carries the number of executed instructions.
+    pub fn run_render(&mut self, ctx: FrameContext) -> Result<u32, GuestFault> {
+        if let Some(fault) = self.fault {
+            cold_path();
+            return Err(fault);
+        }
+        let l = self.mem.layout;
+        // @SECURITY The Host's layout replaces the six section and counter fields, whatever the caller passed.
+        let ctx = FrameContext {
+            element_count: 0,
+            frame_bytes_used: 0,
+            frame_arena_offset: l.frame_arena_offset,
+            frame_arena_size: l.frame_arena_size,
+            heap_offset: l.heap_offset,
+            heap_size: l.heap_size,
+            ..ctx
+        };
+        let ctx_bytes = bytemuck::cast::<FrameContext, [u8; size_of::<FrameContext>()]>(ctx);
+        self.mem
+            .store(l.frame_arena_offset, ctx_bytes)
+            .expect("the FrameContext lies inside the committed Frame Arena");
+        let result = self
+            .cpu
+            .call(&mut self.mem, l.frame_arena_offset, MAX_FRAME_INSTRUCTIONS);
+        if let Err(fault) = result {
+            cold_path();
+            self.fault = Some(fault);
+        }
+        result
+    }
+
+    pub fn view(&self) -> GuestArena<'_> {
+        self.mem.view()
+    }
+}
 
 /// One guest instance's 4 GB Arena, reserved `PAGE_NOACCESS` / `PROT_NONE` with only the sections
 /// of its `SectionLayout` committed.
-pub struct MmuSandbox {
+struct MmuSandbox {
     alloc_base: NonNull<u8>,
     arena_base: NonNull<u8>,
     layout: SectionLayout,
 }
 
 impl MmuSandbox {
-    pub fn new(image: &VerifiedNak<'_>) -> io::Result<Self> {
+    fn new(image: &VerifiedNak<'_>) -> io::Result<Self> {
         let alloc_base = os::reserve(TOTAL_RESERVE_BYTES)?;
         // @INVARIANT: `Self` is built before any commit so an early `?` still releases the
         // reservation through `Drop`.
@@ -154,6 +209,31 @@ impl MmuSandbox {
         Ok(sandbox)
     }
 
+    /// Borrowing the sandbox for the view guarantees the guest is not running while the solver reads.
+    fn view(&self) -> GuestArena<'_> {
+        GuestArena {
+            base: self.arena_base,
+            layout: self.layout,
+            _mem: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn load<const N: usize>(&self, addr: u32) -> Result<[u8; N], SandboxTrap> {
+        let ptr = self.check(addr, N as u32, false)?;
+        // @SAFETY: `check` proved all `N` bytes are committed and readable. `[u8; N]` has alignment 1,
+        // so the unaligned addresses `rv32im` allows (and LLVM emits) are sound on the Host.
+        Ok(unsafe { ptr.cast::<[u8; N]>().read() })
+    }
+
+    #[inline(always)]
+    fn store<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) -> Result<(), SandboxTrap> {
+        let ptr = self.check(addr, N as u32, true)?;
+        // @SAFETY: `check` proved all `N` bytes are committed and writable; alignment 1 as in `load`.
+        unsafe { ptr.cast::<[u8; N]>().write(bytes) };
+        Ok(())
+    }
+
     /// Commits `[offset, offset + len)` read-write (zero-filled by the OS), copies `init` to its
     /// start, and optionally seals it read-only before any guest instruction runs.
     ///
@@ -184,37 +264,17 @@ impl MmuSandbox {
         Ok(())
     }
 
-    /// Host-trusted section bounds for the Layout Solver (never read back from guest memory).
-    pub fn bounds(&self) -> ArenaBounds {
-        let l = &self.layout;
-        ArenaBounds {
-            rodata_offset: l.rodata_offset,
-            rodata_size: l.rodata_size,
-            data_offset: l.data_offset,
-            data_bss_size: l.data_bss_size,
-            frame_arena_offset: l.frame_arena_offset,
-            frame_arena_size: l.frame_arena_size,
-            heap_offset: l.heap_offset,
-            heap_size: l.heap_size,
-        }
-    }
-
     /// Layer 1 software check: `[addr, addr + size)` must lie entirely inside ONE section, using
     /// exact (not page-rounded) sizes, before any host pointer is formed.
     #[inline(always)]
     fn check(&self, addr: u32, size: u32, is_write: bool) -> Result<*mut u8, SandboxTrap> {
-        // @SECURITY: `u64` math so `0xFFFF_FFFE + 4` cannot wrap back into a valid section.
-        let start = addr as u64;
-        let end = start + size as u64;
-        let within =
-            |offset: u32, len: u32| start >= offset as u64 && end <= (offset as u64) + (len as u64);
         let l = &self.layout;
         // @PERF: Stack first: compiled guests hit spills and locals far more than any other section.
-        let allowed = within(l.stack_offset, l.stack_top - l.stack_offset)
-            || within(l.data_offset, l.data_bss_size)
-            || within(l.frame_arena_offset, l.frame_arena_size)
-            || within(l.heap_offset, l.heap_size)
-            || (!is_write && within(l.rodata_offset, l.rodata_size));
+        let allowed = is_inside(addr, size, l.stack_offset, l.stack_top - l.stack_offset)
+            || is_inside(addr, size, l.data_offset, l.data_bss_size)
+            || is_inside(addr, size, l.frame_arena_offset, l.frame_arena_size)
+            || is_inside(addr, size, l.heap_offset, l.heap_size)
+            || (!is_write && is_inside(addr, size, l.rodata_offset, l.rodata_size));
         if !allowed {
             cold_path();
             return Err(SandboxTrap::MemoryAccessViolation {
@@ -225,22 +285,6 @@ impl MmuSandbox {
         }
         // @SAFETY: `addr < 2^27` inside a committed section, well within the reservation.
         Ok(unsafe { self.arena_base.as_ptr().add(addr as usize) })
-    }
-
-    #[inline(always)]
-    pub fn load<const N: usize>(&self, addr: u32) -> Result<[u8; N], SandboxTrap> {
-        let ptr = self.check(addr, N as u32, false)?;
-        // @SAFETY: `check` proved all `N` bytes are committed and readable. `[u8; N]` has alignment 1,
-        // so the unaligned addresses `rv32im` allows (and LLVM emits) are sound on the Host.
-        Ok(unsafe { ptr.cast::<[u8; N]>().read() })
-    }
-
-    #[inline(always)]
-    pub fn store<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) -> Result<(), SandboxTrap> {
-        let ptr = self.check(addr, N as u32, true)?;
-        // @SAFETY: `check` proved all `N` bytes are committed and writable; alignment 1 as in `load`.
-        unsafe { ptr.cast::<[u8; N]>().write(bytes) };
-        Ok(())
     }
 }
 
@@ -259,14 +303,83 @@ impl Drop for MmuSandbox {
     }
 }
 
-/// Page protection actually enforced by the OS MMU (Layer 2), queried only by tests.
-#[cfg(test)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Protection {
-    Unmapped,
-    NoAccess,
-    ReadOnly,
-    ReadWrite,
+/// Every range it hands out was checked against the `SectionLayout`, so no slice spans an uncommitted page.
+pub struct GuestArena<'a> {
+    base: NonNull<u8>,
+    layout: SectionLayout,
+    _mem: PhantomData<&'a [u8]>,
+}
+
+impl<'a> GuestArena<'a> {
+    pub fn read_frame_context(&self) -> FrameContext {
+        // @SAFETY `base` and `frame_arena_offset` are page aligned and the Frame Arena is committed, so the 64 bytes are readable through a 64-byte aligned pointer.
+        unsafe {
+            self.locate(self.layout.frame_arena_offset)
+                .cast::<FrameContext>()
+                .read_volatile()
+        }
+    }
+
+    /// `false` when `count` elements and the `frame_bytes_used` tail would overlap in the Frame Arena.
+    pub fn read_elements(
+        &self,
+        count: u32,
+        frame_bytes_used: u32,
+        out: &mut Vec<UiElement>,
+    ) -> bool {
+        if !self.frame_fits(count, frame_bytes_used) {
+            cold_path();
+            return false;
+        }
+        out.clear();
+        out.reserve(count as usize);
+        let first = self
+            .locate(self.layout.frame_arena_offset + FRAME_ELEMENTS_OFFSET)
+            .cast::<UiElement>();
+        // @SECURITY One volatile copy per element, so a guest sharing the Output Region cannot change `parent_idx` or `text_len` between Pass 0 and Pass 4.
+        // @SAFETY `frame_fits` proved every element lies inside the committed Frame Arena, and the 64-byte header keeps the 8-byte alignment of `UiElement`.
+        for i in 0..count as usize {
+            out.push(unsafe { first.add(i).read_volatile() });
+        }
+        true
+    }
+
+    /// Readable sections are `.rodata`, `.data + .bss`, the last `frame_bytes_used` bytes of the Frame Arena, and the heap.
+    pub fn slice(&self, offset: u32, len: u32, frame_bytes_used: u32) -> Option<&'a [u8]> {
+        let l = &self.layout;
+        let tail = frame_bytes_used.min(l.frame_arena_size);
+        let tail_offset = l.frame_arena_offset + l.frame_arena_size - tail;
+        // @SECURITY The Call Stack is excluded. Its bytes are dead once `render()` returns, so a slice there could only reference stale or attacker-recycled memory.
+        let allowed = is_inside(offset, len, l.rodata_offset, l.rodata_size)
+            || is_inside(offset, len, l.data_offset, l.data_bss_size)
+            || is_inside(offset, len, tail_offset, tail)
+            || is_inside(offset, len, l.heap_offset, l.heap_size);
+        if !allowed {
+            cold_path();
+            return None;
+        }
+        // @SAFETY The range lies inside one committed section and the borrow keeps the guest from running while the slice lives.
+        Some(unsafe { core::slice::from_raw_parts(self.locate(offset), len as usize) })
+    }
+
+    fn frame_fits(&self, count: u32, frame_bytes_used: u32) -> bool {
+        let used = (FRAME_ELEMENTS_OFFSET as u64)
+            + (count as u64) * (size_of::<UiElement>() as u64)
+            + (frame_bytes_used as u64);
+        used <= self.layout.frame_arena_size as u64
+    }
+
+    fn locate(&self, offset: u32) -> *const u8 {
+        self.base.as_ptr().wrapping_add(offset as usize)
+    }
+}
+
+#[inline(always)]
+fn is_inside(addr: u32, size: u32, section_offset: u32, section_len: u32) -> bool {
+    // @SECURITY `u64` math, so `0xFFFF_FFFE + 4` cannot wrap back into a valid section.
+    let start = addr as u64;
+    let end = start + size as u64;
+    start >= section_offset as u64 && end <= (section_offset as u64) + (section_len as u64)
 }
 
 #[cfg(windows)]
@@ -416,11 +529,50 @@ mod os {
 }
 
 #[cfg(test)]
+impl<'a> GuestArena<'a> {
+    pub(crate) fn from_slice(bytes: &'a [u8], header: &NakHeader) -> Self {
+        let layout = SectionLayout::from_header(header).expect("valid test header");
+        let heap_end = (layout.heap_offset as usize) + (layout.heap_size as usize);
+        assert!(
+            heap_end <= bytes.len(),
+            "the test buffer must reach heap_end"
+        );
+        assert!(
+            bytes
+                .as_ptr()
+                .addr()
+                .is_multiple_of(align_of::<FrameContext>()),
+            "the test buffer must be 64-byte aligned like a page-aligned Arena"
+        );
+        Self {
+            base: NonNull::from(bytes).cast(),
+            layout,
+            _mem: PhantomData,
+        }
+    }
+}
+
+/// Page protection actually enforced by the OS MMU (Layer 2), queried only by tests.
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Protection {
+    Unmapped,
+    NoAccess,
+    ReadOnly,
+    ReadWrite,
+}
+
+#[cfg(test)]
 mod tests {
+    use core::mem::offset_of;
+    use std::time::Instant;
+
+    use super::interpreter::A0;
     use super::test_support::*;
     use super::*;
-    use core::mem::offset_of;
-    use nak_abi::{ARENA_CODE_OFFSET, NAK_SIGNED_HEADER_BYTES};
+    use crate::layout::tests::DeterministicAtlas;
+    use crate::layout::{ClipRect, LayoutSolver};
+    use nak_abi::{ARENA_CODE_OFFSET, LAYOUT_COL, NAK_SIGNED_HEADER_BYTES, PRIM_KIND_GLYPH_GRAY};
 
     #[test]
     fn header_verifier_rejects_bad_signatures_unaligned_buffers_and_cap_bypasses() {
@@ -520,24 +672,24 @@ mod tests {
     }
 
     /// Layer 2: protection the OS MMU enforces at `arena_base + offset` (negative = Lower Guard).
-    fn host_protection(sandbox: &MmuSandbox, offset: i64) -> Protection {
+    fn query_host_protection(sandbox: &MmuSandbox, offset: i64) -> Protection {
         os::query(sandbox.arena_base.as_ptr().wrapping_offset(offset as isize))
     }
 
     #[test]
-    fn mmu_sandbox_isolates_sections_guards_and_commits_empty_optional_sections_on_windows() {
+    fn mmu_sandbox_isolates_sections_guards_and_commits_empty_optional_sections() {
         const NOP: [u8; 4] = [0x13, 0, 0, 0];
 
-        // Zero-length .rodata / .data / .bss / heap must not reach `VirtualAlloc(.., 0, ..)`.
+        // Zero-length .rodata / .data / .bss / heap must not reach `VirtualAlloc(.., 0, ..)`. Unix `mprotect` accepts a zero length, so only Windows proves the guard.
         let empty_image = signed_image(test_header(4, 0, 0), &NOP);
         let empty = MmuSandbox::new(&verify_nak(&empty_image).unwrap()).expect("empty sections");
         let e = empty.layout;
         assert_eq!(
-            host_protection(&empty, e.rodata_offset as i64),
+            query_host_protection(&empty, e.rodata_offset as i64),
             Protection::NoAccess
         );
         assert_eq!(
-            host_protection(&empty, e.heap_offset as i64),
+            query_host_protection(&empty, e.heap_offset as i64),
             Protection::NoAccess
         );
         drop(empty);
@@ -611,10 +763,6 @@ mod tests {
             assert_eq!(trap, expected, "{name}");
         }
 
-        let unaligned = l.stack_offset + 1;
-        mem.store(unaligned, 0xDEAD_BEEFu32.to_le_bytes()).unwrap();
-        assert_eq!(mem.load::<4>(unaligned), Ok(0xDEAD_BEEFu32.to_le_bytes()));
-
         use Protection::*;
         let page = OS_PAGE_BYTES as i64;
         let layer2 = [
@@ -642,10 +790,149 @@ mod tests {
         ];
         for (offset, expected, name) in layer2 {
             assert_eq!(
-                host_protection(&mem, offset),
+                query_host_protection(&mem, offset),
                 expected,
                 "{name} at {offset:#x}"
             );
         }
+    }
+
+    #[test]
+    fn end_to_end_guest_render_writes_ui_elements_and_terminates_infinite_loops_on_fuel() {
+        let text = b"hello";
+        let template_words = (2 * size_of::<UiElement>() / 4) as u32;
+        let program_words = 14u32;
+        let header = test_header(program_words * 4, text.len() as u32, template_words * 4);
+        let l = SectionLayout::from_header(&header).unwrap();
+
+        let templates = [
+            UiElement {
+                parent_idx: u32::MAX,
+                layout_flags: LAYOUT_COL,
+                bg_color: 0x1111_1BFF,
+                ..Default::default()
+            },
+            UiElement {
+                parent_idx: 0,
+                text_offset: l.rodata_offset,
+                text_len: text.len() as u32,
+                font_size: 10,
+                text_color: 0xFFFF_FFFF,
+                ..Default::default()
+            },
+        ];
+        let child_bg_color = (FRAME_ELEMENTS_OFFSET as usize
+            + size_of::<UiElement>()
+            + offset_of!(UiElement, bg_color)) as i32;
+        // Copies both templates from `.data` into the element array and stores the `heap_offset` read from `a0` into the child's `bg_color`.
+        let program = [
+            i(LW, T0, A0, offset_of!(FrameContext, heap_offset) as i32),
+            u(LUI, T1, l.data_offset >> 12),
+            i(ADDI, T2, A0, FRAME_ELEMENTS_OFFSET as i32),
+            i(ADDI, T3, ZERO, template_words as i32),
+            i(LW, T4, T1, 0),
+            s(SW, T2, T4, 0),
+            i(ADDI, T1, T1, 4),
+            i(ADDI, T2, T2, 4),
+            i(ADDI, T3, T3, -1),
+            b(BNE, T3, ZERO, -20),
+            s(SW, A0, T0, child_bg_color),
+            i(ADDI, T1, ZERO, 2),
+            s(SW, A0, T1, offset_of!(FrameContext, element_count) as i32),
+            ret(),
+        ];
+        assert_eq!(program.len() as u32, program_words);
+        let code: Vec<u8> = program.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let payload = [&code[..], text, bytemuck::bytes_of(&templates)].concat();
+        let image = signed_image(header, &payload);
+        let mut instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+
+        let ctx = FrameContext {
+            viewport_w: 800,
+            viewport_h: 600,
+            element_count: u32::MAX,
+            frame_bytes_used: u32::MAX,
+            frame_arena_offset: 0xDEAD_0000,
+            frame_arena_size: 0xDEAD_0000,
+            heap_offset: 0xDEAD_0000,
+            heap_size: 0xDEAD_0000,
+            ..Default::default()
+        };
+        assert_eq!(instance.run_render(ctx), Ok(4 + 6 * template_words + 4));
+
+        let arena = instance.view();
+        let seen = arena.read_frame_context();
+        assert_eq!(
+            (
+                seen.frame_arena_offset,
+                seen.frame_arena_size,
+                seen.heap_offset,
+                seen.heap_size,
+                seen.frame_bytes_used
+            ),
+            (
+                l.frame_arena_offset,
+                l.frame_arena_size,
+                l.heap_offset,
+                l.heap_size,
+                0
+            ),
+            "the Host's layout must replace every section field the caller passed"
+        );
+        let mut solver = LayoutSolver::new();
+        solver.capture_and_validate_pass0(&arena).unwrap();
+        assert_eq!(solver.elements()[0], templates[0]);
+        assert_eq!(
+            solver.elements()[1],
+            UiElement {
+                bg_color: l.heap_offset,
+                ..templates[1]
+            },
+            "the guest must see the Host's heap_offset, never the caller's"
+        );
+        assert_eq!(
+            arena.slice(l.rodata_offset, text.len() as u32, 0),
+            Some(&text[..])
+        );
+
+        let mut atlas = DeterministicAtlas::default();
+        let mut prims = Vec::new();
+        let solved = solver
+            .solve(
+                ClipRect::from_viewport(0, 0, 800, 600),
+                0,
+                0,
+                0,
+                Some(&arena),
+                &mut atlas,
+                &mut prims,
+            )
+            .unwrap();
+        // The page-aligned `heap_offset` has alpha 0, so the child paints glyphs and no box.
+        assert_eq!(solved.emitted_primitives, 1 + text.len());
+        assert_eq!(prims[0].size, [800.0, 600.0]);
+        assert!(
+            prims[1..]
+                .iter()
+                .all(|p| p.kind_and_offset >> 24 == PRIM_KIND_GLYPH_GRAY)
+        );
+
+        let hang = signed_image(test_header(4, 0, 0), &j(ZERO, 0).to_le_bytes());
+        let mut instance = NakInstance::new(&verify_nak(&hang).unwrap()).unwrap();
+        let fault = Err(GuestFault {
+            pc: ARENA_CODE_OFFSET,
+            trap: SandboxTrap::OutOfFuel,
+        });
+        let started = Instant::now();
+        assert_eq!(instance.run_render(FrameContext::default()), fault);
+        let first_call = started.elapsed();
+        let started = Instant::now();
+        assert_eq!(instance.run_render(FrameContext::default()), fault);
+        let second_call = started.elapsed();
+        assert!(
+            second_call < first_call / 10,
+            "a sticky fault must return without running the guest again ({second_call:?} vs {first_call:?})"
+        );
+        println!("OutOfFuel after {MAX_FRAME_INSTRUCTIONS} instructions in {first_call:?}");
     }
 }

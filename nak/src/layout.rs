@@ -1,87 +1,20 @@
+#![forbid(unsafe_code)]
+
 use core::hint::cold_path;
-use core::mem::size_of;
+
+use crate::sandbox::GuestArena;
 use nak_abi::{
-    ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, FRAME_ELEMENTS_OFFSET, FrameContext, GpuPrimitive,
-    LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP,
-    MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, UiElement,
+    ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, GpuPrimitive, LAYOUT_COL, LAYOUT_EXPAND_H,
+    LAYOUT_EXPAND_W, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, MAX_FRAME_ARENA_SIZE,
+    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, UiElement,
 };
 
 /// Maximum 24-bit byte offset addressable by `GpuPrimitive::kind_and_offset` (16 MB).
 pub const MAX_ATLAS_BYTE_OFFSET: u64 = 0x0100_0000;
-
-/// Validated section boundaries inside an instance's 4 GB Arena.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ArenaBounds {
-    pub rodata_offset: u32,
-    pub rodata_size: u32,
-    pub data_offset: u32,
-    pub data_bss_size: u32,
-    pub frame_arena_offset: u32,
-    pub frame_arena_size: u32,
-    pub heap_offset: u32,
-    pub heap_size: u32,
-}
-
-impl ArenaBounds {
-    fn validate_frame(
-        &self,
-        arena_len: usize,
-        element_count: u32,
-        frame_bytes_used: u32,
-    ) -> Result<(), LayoutError> {
-        let len = arena_len as u64;
-        let rodata_end = (self.rodata_offset as u64) + (self.rodata_size as u64);
-        let data_end = (self.data_offset as u64) + (self.data_bss_size as u64);
-        let frame_end = (self.frame_arena_offset as u64) + (self.frame_arena_size as u64);
-        let heap_end = (self.heap_offset as u64) + (self.heap_size as u64);
-
-        if rodata_end > len
-            || data_end > len
-            || frame_end > len
-            || heap_end > len
-            || (self.frame_arena_size as usize) < size_of::<FrameContext>()
-            || (self.frame_arena_offset as usize) % align_of::<FrameContext>() != 0
-        {
-            cold_path();
-            return Err(LayoutError::ArenaBoundsOutOfRange);
-        }
-
-        let elements_bytes = (element_count as u64) * (size_of::<UiElement>() as u64);
-        let used_total =
-            (FRAME_ELEMENTS_OFFSET as u64) + elements_bytes + (frame_bytes_used as u64);
-        if used_total > (self.frame_arena_size as u64) {
-            cold_path();
-            return Err(LayoutError::FrameArenaOverlap {
-                element_count,
-                frame_bytes_used,
-                frame_arena_size: self.frame_arena_size,
-            });
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn contains_slice(&self, start: u64, end: u64, frame_bytes_used: u32) -> bool {
-        if start > end {
-            return false;
-        }
-        let rodata_start = self.rodata_offset as u64;
-        let rodata_end = rodata_start + (self.rodata_size as u64);
-        let data_start = self.data_offset as u64;
-        let data_end = data_start + (self.data_bss_size as u64);
-        let frame_end = (self.frame_arena_offset as u64) + (self.frame_arena_size as u64);
-        let frame_tail_start = frame_end.saturating_sub(frame_bytes_used as u64);
-        let heap_start = self.heap_offset as u64;
-        let heap_end = heap_start + (self.heap_size as u64);
-
-        // @SECURITY: The Call Stack is deliberately excluded: its bytes are dead once `render()`
-        // returns, so a slice there could only reference stale or attacker-recycled memory.
-        (start >= rodata_start && end <= rodata_end)
-            || (start >= data_start && end <= data_end)
-            || (start >= frame_tail_start && end <= frame_end)
-            || (start >= heap_start && end <= heap_end)
-    }
-}
+const _: () = assert!(
+    (MAX_FRAME_ARENA_SIZE as i64) * (i32::MAX as i64) < i64::MAX / 4,
+    "the widest text a frame can hold stays far below i64::MAX in 26.6 units"
+);
 
 /// Signed integer clip rectangle in device pixels (min inclusive, max exclusive).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -139,6 +72,17 @@ impl ClipRect {
     pub fn pack_max(self) -> u32 {
         GpuPrimitive::pack_xy(self.max_x as u16, self.max_y as u16)
     }
+
+    /// Computes `x + w` and `y + h` in `i64` and clamps every edge into `i32`, the one place a layout value meets a clip.
+    #[inline]
+    const fn from_rect_i64(x: i64, y: i64, w: i64, h: i64) -> Self {
+        Self {
+            min_x: clamp_to_i32(x),
+            min_y: clamp_to_i32(y),
+            max_x: clamp_to_i32(if w > 0 { x + w } else { x }),
+            max_y: clamp_to_i32(if h > 0 { y + h } else { y }),
+        }
+    }
 }
 
 /// Subpixel-hinted glyph metrics returned by the 1D Font Atlas.
@@ -163,11 +107,9 @@ pub trait FontAtlas {
 /// Errors raised when an untrusted `.nak` binary violates Pass 0 or Pass 4 invariants.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutError {
-    ArenaBoundsOutOfRange,
     FrameArenaOverlap {
         element_count: u32,
         frame_bytes_used: u32,
-        frame_arena_size: u32,
     },
     InvalidRootParent(u32),
     InvalidParentIdx {
@@ -202,30 +144,42 @@ pub enum LayoutError {
     },
 }
 
+impl LayoutError {
+    fn from_rgba_element(index: usize, elem: &UiElement) -> Self {
+        Self::InvalidRgbaBuffer {
+            index,
+            src_w: elem.bg_color & 0xFFFF,
+            src_h: elem.bg_color >> 16,
+            offset: elem.text_offset,
+            len: elem.text_len,
+        }
+    }
+}
+
 // @PERF: Kept flat and zero-initializable (`Default`) so Passes 1..4 perform zero heap allocations.
 // @INVARIANT: Because Pass 0 guarantees Root (`0`) has no parent and every child has index `i > 0`,
 // `0` is an unambiguous empty sentinel for `first_child` and `next_sibling`.
 #[derive(Copy, Clone, Debug, Default)]
 struct LayoutNodeScratch {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    inner_w: i32,
-    inner_h: i32,
-    used_child_w: i32,
-    used_child_h: i32,
-    max_child_w: i32,
-    max_child_h: i32,
-    remaining_free_w: i32,
-    remaining_free_h: i32,
-    remaining_expand_w_count: i32,
-    remaining_expand_h_count: i32,
-    child_count: i32,
-    cursor_x: i32,
-    cursor_y: i32,
-    line_w: i32,
-    line_max_h: i32,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    inner_w: i64,
+    inner_h: i64,
+    used_child_w: i64,
+    used_child_h: i64,
+    max_child_w: i64,
+    max_child_h: i64,
+    remaining_free_w: i64,
+    remaining_free_h: i64,
+    remaining_expand_w_count: i64,
+    remaining_expand_h_count: i64,
+    child_count: i64,
+    cursor_x: i64,
+    cursor_y: i64,
+    line_w: i64,
+    line_max_h: i64,
     line_items: u32,
     first_child: u32,
     next_sibling: u32,
@@ -244,8 +198,9 @@ pub struct LayoutSolveResult {
 pub struct LayoutSolver {
     elements: Vec<UiElement>,
     snap_text_offsets: Vec<u32>,
-    text_scratch: Vec<u8>,
+    text_scratch: String,
     scratch: Vec<LayoutNodeScratch>,
+    frame_bytes_used: u32,
 }
 
 impl LayoutSolver {
@@ -257,168 +212,14 @@ impl LayoutSolver {
         &self.elements
     }
 
-    /// Reads `FrameContext` once with `read_volatile`, snapshots active `UiElement`s into private
-    /// Host memory, and executes Pass 0 (topological DAG validation and UTF-8 string snapshot).
-    pub fn capture_and_validate_pass0(
-        &mut self,
-        arena: &[u8],
-        bounds: &ArenaBounds,
-    ) -> Result<(), LayoutError> {
-        bounds.validate_frame(arena.len(), 0, 0)?;
-
-        // @SECURITY: One-shot volatile read of `FrameContext` prevents TOCTOU races on
-        // `element_count` and `frame_bytes_used` when the Output Region is `MAP_SHARED`.
-        // @SAFETY: `validate_frame` verified `frame_arena_offset + 64 <= arena.len()` and 64B alignment.
-        let ctx = unsafe {
-            let ctx_ptr =
-                arena.as_ptr().add(bounds.frame_arena_offset as usize) as *const FrameContext;
-            core::ptr::read_volatile(ctx_ptr)
-        };
-        bounds.validate_frame(arena.len(), ctx.element_count, ctx.frame_bytes_used)?;
-
-        let elem_count_usize = ctx.element_count as usize;
-        self.elements.clear();
-        self.elements.reserve(elem_count_usize);
-
-        let elems_byte_start = (bounds.frame_arena_offset + FRAME_ELEMENTS_OFFSET) as usize;
-        // @SECURITY: Copy `UiElement`s into private Host memory via volatile reads so the guest
-        // cannot mutate `parent_idx`, `layout_flags`, or `text_len` between Passes 0 and 4.
-        // @SAFETY: `validate_frame` verified `elems_byte_start + elem_count_usize * 56 <= arena.len()`,
-        // and `FRAME_ELEMENTS_OFFSET` (64) is 8-byte aligned for `UiElement`.
-        unsafe {
-            let src_ptr = arena.as_ptr().add(elems_byte_start) as *const UiElement;
-            for i in 0..elem_count_usize {
-                self.elements.push(core::ptr::read_volatile(src_ptr.add(i)));
-            }
+    /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags and every slice, and copies the UTF-8 text into Host memory.
+    pub fn capture_and_validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
+        let result = self.validate_pass0(arena);
+        if result.is_err() {
+            cold_path();
+            self.elements.clear();
         }
-
-        self.validate_pass0_internal(arena, bounds, ctx.frame_bytes_used)
-    }
-
-    /// Snapshots an in-memory slice of `UiElement`s and runs Pass 0 validation against `arena`.
-    pub fn capture_from_elements(
-        &mut self,
-        elements: &[UiElement],
-        arena: &[u8],
-        bounds: &ArenaBounds,
-        frame_bytes_used: u32,
-    ) -> Result<(), LayoutError> {
-        bounds.validate_frame(arena.len(), elements.len() as u32, frame_bytes_used)?;
-        self.elements.clear();
-        self.elements.extend_from_slice(elements);
-        self.validate_pass0_internal(arena, bounds, frame_bytes_used)
-    }
-
-    /// Pass 0 (Forward $0 \dots N$): Validates topological DAG order, axis flags, and slice bounds,
-    /// snapshotting UTF-8 strings into Host-private `text_scratch`.
-    fn validate_pass0_internal(
-        &mut self,
-        arena: &[u8],
-        bounds: &ArenaBounds,
-        frame_bytes_used: u32,
-    ) -> Result<(), LayoutError> {
-        let n = self.elements.len();
-        self.snap_text_offsets.clear();
-        self.snap_text_offsets.resize(n, 0);
-        self.text_scratch.clear();
-
-        for i in 0..n {
-            let elem = &self.elements[i];
-
-            // @INVARIANT: Root (`i == 0`) must have `parent_idx == u32::MAX`; every node `i > 0`
-            // must satisfy `parent_idx < i` so the tree is a topological DAG without cycles.
-            if i == 0 {
-                if elem.parent_idx != u32::MAX {
-                    cold_path();
-                    return Err(LayoutError::InvalidRootParent(elem.parent_idx));
-                }
-            } else if (elem.parent_idx as usize) >= i {
-                cold_path();
-                return Err(LayoutError::InvalidParentIdx {
-                    index: i,
-                    parent_idx: elem.parent_idx,
-                });
-            }
-
-            if (elem.layout_flags & (LAYOUT_ROW | LAYOUT_COL)) == (LAYOUT_ROW | LAYOUT_COL) {
-                cold_path();
-                return Err(LayoutError::ConflictingAxisFlags {
-                    index: i,
-                    flags: elem.layout_flags,
-                });
-            }
-
-            if (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 {
-                // @SECURITY: Require `src_w > 0 && src_h > 0`, 4-byte alignment, and exact byte
-                // length `src_w * src_h * 4 == text_len` so `uber_ui.slang` never reads out-of-bounds
-                // BDA memory when `p.bg_color == 0` or a dimension is zero.
-                let src_w = elem.bg_color & 0xFFFF;
-                let src_h = elem.bg_color >> 16;
-                let expected_bytes = (src_w as u64) * (src_h as u64) * 4;
-                let start = elem.text_offset as u64;
-                let end = start + (elem.text_len as u64);
-
-                if src_w == 0
-                    || src_h == 0
-                    || (elem.text_offset & 3) != 0
-                    || expected_bytes != (elem.text_len as u64)
-                    || !bounds.contains_slice(start, end, frame_bytes_used)
-                {
-                    cold_path();
-                    return Err(LayoutError::InvalidRgbaBuffer {
-                        index: i,
-                        src_w,
-                        src_h,
-                        offset: elem.text_offset,
-                        len: elem.text_len,
-                    });
-                }
-            } else if elem.text_len > 0 {
-                let start = elem.text_offset as u64;
-                let end = start + (elem.text_len as u64);
-                if !bounds.contains_slice(start, end, frame_bytes_used) {
-                    cold_path();
-                    return Err(LayoutError::TextSliceOutOfBounds {
-                        index: i,
-                        offset: elem.text_offset,
-                        len: elem.text_len,
-                    });
-                }
-
-                // @SECURITY: Cap total snapshotted UTF-8 bytes per frame to `MAX_FRAME_ARENA_SIZE`
-                // so a malicious `.nak` cannot alias 10,000 elements onto a single multi-MB string
-                // to trigger a multi-GB glyph-shaping DoS across Passes 1, 3, and 4.
-                let len_usize = elem.text_len as usize;
-                if self.text_scratch.len() + len_usize > (MAX_FRAME_ARENA_SIZE as usize) {
-                    cold_path();
-                    return Err(LayoutError::TextScratchOverflow);
-                }
-
-                let raw_slice = &arena[start as usize..end as usize];
-                if core::str::from_utf8(raw_slice).is_err() {
-                    cold_path();
-                    return Err(LayoutError::InvalidUtf8 { index: i });
-                }
-
-                let snap_offset = self.text_scratch.len() as u32;
-                self.text_scratch.extend_from_slice(raw_slice);
-                self.snap_text_offsets[i] = snap_offset;
-            }
-        }
-
-        Ok(())
-    }
-
-    #[inline]
-    fn element_text(&self, i: usize) -> &str {
-        let elem = &self.elements[i];
-        if elem.text_len == 0 || (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 {
-            return "";
-        }
-        let start = self.snap_text_offsets[i] as usize;
-        let end = start + (elem.text_len as usize);
-        // @SAFETY: `self.text_scratch[start..end]` was validated via `core::str::from_utf8` in Pass 0.
-        unsafe { core::str::from_utf8_unchecked(&self.text_scratch[start..end]) }
+        result
     }
 
     /// Executes Passes 1, 2, 3, and 4 over the validated snapshot in `O(N)` time with zero heap
@@ -429,7 +230,7 @@ impl LayoutSolver {
         scroll_y: i32,
         mouse_x: i32,
         mouse_y: i32,
-        arena: Option<&[u8]>,
+        arena: Option<&GuestArena>,
         atlas: &mut impl FontAtlas,
         out_primitives: &mut Vec<GpuPrimitive>,
     ) -> Result<LayoutSolveResult, LayoutError> {
@@ -442,8 +243,8 @@ impl LayoutSolver {
             });
         }
 
-        let viewport_w = (view_rect.max_x - view_rect.min_x).max(0);
-        let viewport_h = (view_rect.max_y - view_rect.min_y).max(0);
+        let viewport_w = (view_rect.max_x as i64 - view_rect.min_x as i64).max(0);
+        let viewport_h = (view_rect.max_y as i64 - view_rect.min_y as i64).max(0);
 
         self.scratch.clear();
         self.scratch.resize(n, LayoutNodeScratch::default());
@@ -456,8 +257,8 @@ impl LayoutSolver {
             let flags = elem.layout_flags;
             let is_row = (flags & LAYOUT_ROW) != 0;
             let is_wrap = (flags & LAYOUT_WRAP) != 0;
-            let pad_h = (elem.padding[1] as i32) + (elem.padding[3] as i32);
-            let gap = elem.gap as i32;
+            let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
+            let gap = elem.gap as i64;
 
             let child_content_w = if is_row && !is_wrap {
                 self.scratch[i].used_child_w + (self.scratch[i].child_count - 1).max(0) * gap
@@ -466,9 +267,9 @@ impl LayoutSolver {
             };
 
             let text_w = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
-                (elem.bg_color & 0xFFFF) as i32
+                (elem.bg_color & 0xFFFF) as i64
             } else if elem.text_len > 0 {
-                let mut max_w = 0i32;
+                let mut max_w = 0i64;
                 for_each_text_line(
                     self.element_text(i),
                     elem.font_size.max(1),
@@ -482,7 +283,7 @@ impl LayoutSolver {
             };
 
             let w = if elem.width > 0 {
-                elem.width as i32
+                elem.width as i64
             } else {
                 child_content_w.max(text_w) + pad_h
             };
@@ -533,10 +334,10 @@ impl LayoutSolver {
                 }
             }
 
-            let pad_h = (elem.padding[1] as i32) + (elem.padding[3] as i32);
+            let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
             let inner_w = (self.scratch[i].w - pad_h).max(0);
             self.scratch[i].inner_w = inner_w;
-            let total_gaps_w = (self.scratch[i].child_count - 1).max(0) * (elem.gap as i32);
+            let total_gaps_w = (self.scratch[i].child_count - 1).max(0) * (elem.gap as i64);
             self.scratch[i].remaining_free_w =
                 (inner_w - self.scratch[i].used_child_w - total_gaps_w).max(0);
         }
@@ -549,17 +350,17 @@ impl LayoutSolver {
             let flags = elem.layout_flags;
             let is_row = (flags & LAYOUT_ROW) != 0;
             let is_wrap = (flags & LAYOUT_WRAP) != 0;
-            let pad_v = (elem.padding[0] as i32) + (elem.padding[2] as i32);
-            let gap = elem.gap as i32;
+            let pad_v = (elem.padding[0] as i64) + (elem.padding[2] as i64);
+            let gap = elem.gap as i64;
             let inner_w = self.scratch[i].inner_w;
 
             let child_content_h = if is_row && is_wrap {
                 // Walk the intrusive forward child list (`c_1 -> c_k`, sentinel `0`) using the
                 // exact same greedy line-break rule as Pass 4.
-                let mut line_w = 0i32;
-                let mut line_max_h = 0i32;
+                let mut line_w = 0i64;
+                let mut line_max_h = 0i64;
                 let mut line_items = 0u32;
-                let mut wrapped_h = 0i32;
+                let mut wrapped_h = 0i64;
 
                 let mut c = self.scratch[i].first_child;
                 while c != 0 {
@@ -592,11 +393,11 @@ impl LayoutSolver {
             };
 
             let text_h = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
-                (elem.bg_color >> 16) as i32
+                (elem.bg_color >> 16) as i64
             } else if elem.text_len > 0 {
                 let font_size = elem.font_size.max(1);
                 let wrap_limit = if is_wrap { Some(inner_w) } else { None };
-                let mut lines = 0i32;
+                let mut lines = 0i64;
                 for_each_text_line(
                     self.element_text(i),
                     font_size,
@@ -606,13 +407,13 @@ impl LayoutSolver {
                         lines += 1;
                     },
                 );
-                lines * atlas.line_height(font_size)
+                lines * (atlas.line_height(font_size) as i64)
             } else {
                 0
             };
 
             let h = if elem.height > 0 {
-                elem.height as i32
+                elem.height as i64
             } else {
                 child_content_h.max(text_h) + pad_v
             };
@@ -660,14 +461,14 @@ impl LayoutSolver {
 
             // Step 4B: Position `(x[i], y[i])` and advance parent cursor.
             let parent_clip = if i == 0 {
-                self.scratch[0].x = view_rect.min_x;
-                self.scratch[0].y = view_rect.min_y;
+                self.scratch[0].x = view_rect.min_x as i64;
+                self.scratch[0].y = view_rect.min_y as i64;
                 view_rect
             } else {
                 let p = elem.parent_idx as usize;
                 let p_elem = self.elements[p];
                 let p_flags = p_elem.layout_flags;
-                let p_gap = p_elem.gap as i32;
+                let p_gap = p_elem.gap as i64;
                 let p_is_row = (p_flags & LAYOUT_ROW) != 0;
                 let p_is_wrap = (p_flags & LAYOUT_WRAP) != 0;
                 let p_align_cross = (p_flags & ALIGN_CENTER_CROSS) != 0;
@@ -676,7 +477,7 @@ impl LayoutSolver {
                 let ch = self.scratch[i].h;
 
                 if p_is_row && p_is_wrap {
-                    let p_inner_start_x = self.scratch[p].x + (p_elem.padding[3] as i32);
+                    let p_inner_start_x = self.scratch[p].x + (p_elem.padding[3] as i64);
                     if self.scratch[p].line_items > 0
                         && self.scratch[p].line_w + p_gap + cw > self.scratch[p].inner_w
                     {
@@ -720,21 +521,21 @@ impl LayoutSolver {
             };
 
             // Step 4C: Initialize `scratch[i]` for `i`'s own children.
-            let pad_top = elem.padding[0] as i32;
-            let pad_bottom = elem.padding[2] as i32;
-            let pad_left = elem.padding[3] as i32;
+            let pad_top = elem.padding[0] as i64;
+            let pad_bottom = elem.padding[2] as i64;
+            let pad_left = elem.padding[3] as i64;
 
             let inner_h = (self.scratch[i].h - (pad_top + pad_bottom)).max(0);
             self.scratch[i].inner_h = inner_h;
 
-            let total_gaps_h = (self.scratch[i].child_count - 1).max(0) * (elem.gap as i32);
+            let total_gaps_h = (self.scratch[i].child_count - 1).max(0) * (elem.gap as i64);
             self.scratch[i].remaining_free_h =
                 (inner_h - self.scratch[i].used_child_h - total_gaps_h).max(0);
 
             let mut start_x = self.scratch[i].x + pad_left;
             let mut start_y = self.scratch[i].y + pad_top;
             if i == 0 {
-                start_y = start_y.saturating_sub(scroll_y);
+                start_y -= scroll_y as i64;
             }
 
             if (flags & ALIGN_CENTER_MAIN) != 0 {
@@ -757,7 +558,7 @@ impl LayoutSolver {
             // @INVARIANT: Element `i`'s own box/icon primitive clips against `parent_clip` (so its
             // outer SDF drop shadow is not sliced off by its own bounds), whereas `i`'s glyphs,
             // descendant children, and hit-testing clip against `self_clip`.
-            let self_clip = parent_clip.intersect(ClipRect::from_viewport(x, y, w, h));
+            let self_clip = parent_clip.intersect(ClipRect::from_rect_i64(x, y, w, h));
             self.scratch[i].clip_rect = self_clip;
 
             // Step 4D: Painter's-Order Hit-Testing (`hot_id`).
@@ -774,8 +575,8 @@ impl LayoutSolver {
                     || elem.shadow_blur > 0;
 
                 if has_visible_box {
-                    let shadow_pad = (elem.shadow_blur as i32) * 2;
-                    let expanded_box = ClipRect::from_viewport(
+                    let shadow_pad = (elem.shadow_blur as i64) * 2;
+                    let expanded_box = ClipRect::from_rect_i64(
                         x - shadow_pad,
                         y - shadow_pad,
                         w + shadow_pad * 2,
@@ -784,16 +585,17 @@ impl LayoutSolver {
 
                     if !parent_clip.intersect(expanded_box).is_empty() {
                         let (kind, atlas_offset) = if is_rgba_buf {
-                            let Some(arena_bytes) = arena else {
+                            let Some(arena) = arena else {
                                 cold_path();
                                 return Err(LayoutError::MissingArenaForRgbaBuffer { index: i });
                             };
-                            let start = elem.text_offset as usize;
-                            let end = start + (elem.text_len as usize);
-                            (
-                                PRIM_KIND_ICON_RGBA,
-                                atlas.alloc_rgba_aligned(&arena_bytes[start..end])?,
-                            )
+                            let Some(pixels) =
+                                arena.slice(elem.text_offset, elem.text_len, self.frame_bytes_used)
+                            else {
+                                cold_path();
+                                return Err(LayoutError::from_rgba_element(i, &elem));
+                            };
+                            (PRIM_KIND_ICON_RGBA, atlas.alloc_rgba_aligned(pixels)?)
                         } else {
                             (PRIM_KIND_BOX, 0)
                         };
@@ -821,8 +623,8 @@ impl LayoutSolver {
                 && !self_clip.is_empty()
             {
                 let font_size = elem.font_size.max(1);
-                let line_h = atlas.line_height(font_size);
-                let ascent = atlas.ascent(font_size);
+                let line_h = atlas.line_height(font_size) as i64;
+                let ascent = atlas.ascent(font_size) as i64;
                 let inner_w = self.scratch[i].inner_w;
                 let wrap_limit = if (flags & LAYOUT_WRAP) != 0 {
                     Some(inner_w)
@@ -837,7 +639,7 @@ impl LayoutSolver {
                     || ((flags & LAYOUT_ROW) == 0 && (flags & ALIGN_CENTER_MAIN) != 0);
 
                 let text = self.element_text(i);
-                let mut total_lines = 0i32;
+                let mut total_lines = 0i64;
                 if center_v {
                     for_each_text_line(text, font_size, wrap_limit, atlas, |_, _| {
                         total_lines += 1;
@@ -851,7 +653,7 @@ impl LayoutSolver {
 
                 let text_origin_x = x + pad_left;
                 let text_origin_y = (if i == 0 {
-                    (y + pad_top).saturating_sub(scroll_y)
+                    y + pad_top - scroll_y as i64
                 } else {
                     y + pad_top
                 }) + base_y_offset;
@@ -859,13 +661,15 @@ impl LayoutSolver {
                 let clip_max_packed = self_clip.pack_max();
                 let text_color = elem.text_color;
 
-                let mut line_idx = 0i32;
+                let mut line_idx = 0i64;
                 for_each_text_line(text, font_size, wrap_limit, atlas, |line_str, line_w_px| {
                     let line_top_y = text_origin_y + line_idx * line_h;
                     let line_bottom_y = line_top_y + line_h;
                     line_idx += 1;
 
-                    if line_bottom_y <= self_clip.min_y || line_top_y >= self_clip.max_y {
+                    if line_bottom_y <= self_clip.min_y as i64
+                        || line_top_y >= self_clip.max_y as i64
+                    {
                         return;
                     }
 
@@ -875,20 +679,20 @@ impl LayoutSolver {
                         text_origin_x
                     };
                     let baseline_y = line_top_y + ascent;
-                    let mut pen_x_26_6 = 0i32;
+                    let mut pen_x_26_6 = 0i64;
 
                     for ch in line_str.chars() {
                         let phase = ((pen_x_26_6 >> 4) & 3) as u8;
                         let m = atlas.glyph_metrics(ch, font_size, phase);
-                        let gx = line_start_x + (pen_x_26_6 >> 6) + (m.bearing_x as i32);
-                        let gy = baseline_y - (m.bearing_y as i32);
-                        pen_x_26_6 += m.advance_26_6;
+                        let gx = line_start_x + (pen_x_26_6 >> 6) + (m.bearing_x as i64);
+                        let gy = baseline_y - (m.bearing_y as i64);
+                        pen_x_26_6 += m.advance_26_6 as i64;
 
                         if m.width > 0 && m.height > 0 {
-                            let gw = m.width as i32;
-                            let gh = m.height as i32;
+                            let gw = m.width as i64;
+                            let gh = m.height as i64;
                             if !self_clip
-                                .intersect(ClipRect::from_viewport(gx, gy, gw, gh))
+                                .intersect(ClipRect::from_rect_i64(gx, gy, gw, gh))
                                 .is_empty()
                             {
                                 out_primitives.push(GpuPrimitive {
@@ -918,6 +722,108 @@ impl LayoutSolver {
             emitted_primitives: out_primitives.len() - start_prim_len,
         })
     }
+
+    fn validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
+        let ctx = arena.read_frame_context();
+        let frame_bytes_used = ctx.frame_bytes_used;
+        if !arena.read_elements(ctx.element_count, frame_bytes_used, &mut self.elements) {
+            cold_path();
+            return Err(LayoutError::FrameArenaOverlap {
+                element_count: ctx.element_count,
+                frame_bytes_used,
+            });
+        }
+        self.frame_bytes_used = frame_bytes_used;
+
+        let n = self.elements.len();
+        self.snap_text_offsets.clear();
+        self.snap_text_offsets.resize(n, 0);
+        self.text_scratch.clear();
+
+        for i in 0..n {
+            let elem = &self.elements[i];
+
+            // @INVARIANT: Root (`i == 0`) must have `parent_idx == u32::MAX`; every node `i > 0`
+            // must satisfy `parent_idx < i` so the tree is a topological DAG without cycles.
+            if i == 0 {
+                if elem.parent_idx != u32::MAX {
+                    cold_path();
+                    return Err(LayoutError::InvalidRootParent(elem.parent_idx));
+                }
+            } else if (elem.parent_idx as usize) >= i {
+                cold_path();
+                return Err(LayoutError::InvalidParentIdx {
+                    index: i,
+                    parent_idx: elem.parent_idx,
+                });
+            }
+
+            if (elem.layout_flags & (LAYOUT_ROW | LAYOUT_COL)) == (LAYOUT_ROW | LAYOUT_COL) {
+                cold_path();
+                return Err(LayoutError::ConflictingAxisFlags {
+                    index: i,
+                    flags: elem.layout_flags,
+                });
+            }
+
+            if (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 {
+                // @SECURITY: Require `src_w > 0 && src_h > 0`, 4-byte alignment, and exact byte
+                // length `src_w * src_h * 4 == text_len` so `uber_ui.slang` never reads out-of-bounds
+                // BDA memory when `p.bg_color == 0` or a dimension is zero.
+                let src_w = elem.bg_color & 0xFFFF;
+                let src_h = elem.bg_color >> 16;
+                let expected_bytes = (src_w as u64) * (src_h as u64) * 4;
+                if src_w == 0
+                    || src_h == 0
+                    || (elem.text_offset & 3) != 0
+                    || expected_bytes != (elem.text_len as u64)
+                    || arena
+                        .slice(elem.text_offset, elem.text_len, frame_bytes_used)
+                        .is_none()
+                {
+                    cold_path();
+                    return Err(LayoutError::from_rgba_element(i, elem));
+                }
+            } else if elem.text_len > 0 {
+                let Some(raw) = arena.slice(elem.text_offset, elem.text_len, frame_bytes_used)
+                else {
+                    cold_path();
+                    return Err(LayoutError::TextSliceOutOfBounds {
+                        index: i,
+                        offset: elem.text_offset,
+                        len: elem.text_len,
+                    });
+                };
+
+                // @SECURITY: Cap total snapshotted UTF-8 bytes per frame to `MAX_FRAME_ARENA_SIZE`
+                // so a malicious `.nak` cannot alias 10,000 elements onto a single multi-MB string
+                // to trigger a multi-GB glyph-shaping DoS across Passes 1, 3, and 4.
+                if self.text_scratch.len() + raw.len() > (MAX_FRAME_ARENA_SIZE as usize) {
+                    cold_path();
+                    return Err(LayoutError::TextScratchOverflow);
+                }
+
+                let Ok(text) = core::str::from_utf8(raw) else {
+                    cold_path();
+                    return Err(LayoutError::InvalidUtf8 { index: i });
+                };
+                self.snap_text_offsets[i] = self.text_scratch.len() as u32;
+                self.text_scratch.push_str(text);
+            }
+        }
+
+        Ok(())
+    }
+
+    #[inline]
+    fn element_text(&self, i: usize) -> &str {
+        let elem = &self.elements[i];
+        if elem.text_len == 0 || (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 {
+            return "";
+        }
+        let start = self.snap_text_offsets[i] as usize;
+        &self.text_scratch[start..start + (elem.text_len as usize)]
+    }
 }
 
 // @INVARIANT: Passes 1, 3, and 4 all use `for_each_text_line` with the identical `26.6` fixed-point
@@ -926,16 +832,16 @@ impl LayoutSolver {
 fn for_each_text_line<'a>(
     text: &'a str,
     font_size: u16,
-    max_width_px: Option<i32>,
+    max_width_px: Option<i64>,
     atlas: &impl FontAtlas,
-    mut on_line: impl FnMut(&'a str, i32),
+    mut on_line: impl FnMut(&'a str, i64),
 ) {
     for para in text.split('\n') {
         let Some(limit_px) = max_width_px else {
-            let mut pen_x_26_6 = 0i32;
+            let mut pen_x_26_6 = 0i64;
             for ch in para.chars() {
                 let phase = ((pen_x_26_6 >> 4) & 3) as u8;
-                pen_x_26_6 += atlas.glyph_metrics(ch, font_size, phase).advance_26_6;
+                pen_x_26_6 += atlas.glyph_metrics(ch, font_size, phase).advance_26_6 as i64;
             }
             on_line(para, (pen_x_26_6 + 63) >> 6);
             continue;
@@ -949,16 +855,16 @@ fn for_each_text_line<'a>(
         let limit_px = limit_px.max(1);
         let mut rem = para;
         while !rem.is_empty() {
-            let mut line_pen_26_6 = 0i32;
-            let mut last_break_trim_end: Option<(usize, i32)> = None;
+            let mut line_pen_26_6 = 0i64;
+            let mut last_break_trim_end: Option<(usize, i64)> = None;
             let mut last_break_next_start: usize = 0;
             let mut prev_was_space = false;
-            let mut split_at: Option<(usize, i32, usize)> = None;
+            let mut split_at: Option<(usize, i64, usize)> = None;
 
             for (byte_idx, ch) in rem.char_indices() {
                 let ch_len = ch.len_utf8();
                 let phase = ((line_pen_26_6 >> 4) & 3) as u8;
-                let adv = atlas.glyph_metrics(ch, font_size, phase).advance_26_6;
+                let adv = atlas.glyph_metrics(ch, font_size, phase).advance_26_6 as i64;
                 let next_pen = line_pen_26_6 + adv;
                 let next_px = (next_pen + 63) >> 6;
 
@@ -994,13 +900,26 @@ fn for_each_text_line<'a>(
     }
 }
 
+const fn clamp_to_i32(value: i64) -> i32 {
+    if value < i32::MIN as i64 {
+        i32::MIN
+    } else if value > i32::MAX as i64 {
+        i32::MAX
+    } else {
+        value as i32
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use bytemuck::{Pod, Zeroable};
+
     use super::*;
-    use nak_abi::ARENA_CODE_OFFSET;
+    use crate::sandbox::test_support::test_header;
+    use nak_abi::{FRAME_ELEMENTS_OFFSET, FrameContext, NakHeader, SectionLayout};
 
     #[derive(Clone, Debug)]
-    struct DeterministicAtlas {
+    pub(crate) struct DeterministicAtlas {
         cursor_bytes: u32,
         capacity_bytes: u32,
     }
@@ -1053,19 +972,61 @@ mod tests {
         }
     }
 
-    fn test_bounds() -> (Vec<u8>, ArenaBounds) {
-        let bounds = ArenaBounds {
-            rodata_offset: ARENA_CODE_OFFSET,
-            rodata_size: 4096,
-            data_offset: 0,
-            data_bss_size: 0,
-            frame_arena_offset: 0x0000_2000,
-            frame_arena_size: 64 * 1024,
-            heap_offset: 0x0001_2000,
-            heap_size: 16 * 1024,
-        };
-        let arena = vec![0u8; (bounds.heap_offset + bounds.heap_size) as usize];
-        (arena, bounds)
+    #[repr(C, align(64))]
+    #[derive(Copy, Clone, Pod, Zeroable)]
+    struct Line([u8; 64]);
+
+    struct TestArena {
+        lines: Vec<Line>,
+        header: NakHeader,
+        layout: SectionLayout,
+    }
+
+    impl TestArena {
+        fn new() -> Self {
+            let mut header = test_header(4, 4096, 64);
+            header.frame_arena_size = 4 * 1024 * 1024;
+            header.heap_size = 16 * 1024;
+            let layout = SectionLayout::from_header(&header).unwrap();
+            let len = (layout.heap_offset + layout.heap_size) as usize;
+            Self {
+                lines: vec![Line([0; 64]); len.div_ceil(64)],
+                header,
+                layout,
+            }
+        }
+
+        fn as_bytes_mut(&mut self) -> &mut [u8] {
+            bytemuck::cast_slice_mut(&mut self.lines)
+        }
+
+        fn view(&self) -> GuestArena<'_> {
+            GuestArena::from_slice(bytemuck::cast_slice(&self.lines), &self.header)
+        }
+
+        fn write_frame_header(&mut self, element_count: u32, frame_bytes_used: u32) {
+            let ctx = FrameContext {
+                element_count,
+                frame_bytes_used,
+                ..Default::default()
+            };
+            let start = self.layout.frame_arena_offset as usize;
+            let end = start + FRAME_ELEMENTS_OFFSET as usize;
+            self.as_bytes_mut()[start..end].copy_from_slice(bytemuck::bytes_of(&ctx));
+        }
+
+        fn capture(
+            &mut self,
+            solver: &mut LayoutSolver,
+            elements: &[UiElement],
+            frame_bytes_used: u32,
+        ) -> Result<(), LayoutError> {
+            self.write_frame_header(elements.len() as u32, frame_bytes_used);
+            let start = (self.layout.frame_arena_offset + FRAME_ELEMENTS_OFFSET) as usize;
+            let bytes: &[u8] = bytemuck::cast_slice(elements);
+            self.as_bytes_mut()[start..start + bytes.len()].copy_from_slice(bytes);
+            solver.capture_and_validate_pass0(&self.view())
+        }
     }
 
     // Catches Pass 0 security boundary bypasses: cycle-forming `parent_idx >= i`, conflicting
@@ -1073,12 +1034,13 @@ mod tests {
     // and zero-dimension `LAYOUT_RGBA_BUFFER` attacks.
     #[test]
     fn pass0_rejects_malformed_dag_arena_overlap_and_rgba_bypasses() {
-        let (mut arena, bounds) = test_bounds();
+        let mut arena = TestArena::new();
+        let layout = arena.layout;
         let mut solver = LayoutSolver::new();
 
         // 1. Root with `parent_idx != u32::MAX` must fail.
         assert_eq!(
-            solver.capture_from_elements(&[UiElement::default()], &arena, &bounds, 0),
+            arena.capture(&mut solver, &[UiElement::default()], 0),
             Err(LayoutError::InvalidRootParent(0))
         );
 
@@ -1094,7 +1056,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            solver.capture_from_elements(&cycle, &arena, &bounds, 0),
+            arena.capture(&mut solver, &cycle, 0),
             Err(LayoutError::InvalidParentIdx {
                 index: 1,
                 parent_idx: 1
@@ -1108,7 +1070,7 @@ mod tests {
             ..Default::default()
         }];
         assert_eq!(
-            solver.capture_from_elements(&bad_axis, &arena, &bounds, 0),
+            arena.capture(&mut solver, &bad_axis, 0),
             Err(LayoutError::ConflictingAxisFlags {
                 index: 0,
                 flags: LAYOUT_ROW | LAYOUT_COL
@@ -1121,11 +1083,10 @@ mod tests {
             ..Default::default()
         }];
         assert_eq!(
-            solver.capture_from_elements(&root_only, &arena, &bounds, bounds.frame_arena_size),
+            arena.capture(&mut solver, &root_only, layout.frame_arena_size),
             Err(LayoutError::FrameArenaOverlap {
                 element_count: 1,
-                frame_bytes_used: bounds.frame_arena_size,
-                frame_arena_size: bounds.frame_arena_size,
+                frame_bytes_used: layout.frame_arena_size,
             })
         );
 
@@ -1137,7 +1098,7 @@ mod tests {
             ..Default::default()
         }];
         assert_eq!(
-            solver.capture_from_elements(&overflow_text, &arena, &bounds, 0),
+            arena.capture(&mut solver, &overflow_text, 0),
             Err(LayoutError::TextSliceOutOfBounds {
                 index: 0,
                 offset: 0xFFFF_FFF0,
@@ -1150,25 +1111,26 @@ mod tests {
         let zero_rgba = [UiElement {
             parent_idx: u32::MAX,
             layout_flags: LAYOUT_RGBA_BUFFER,
-            text_offset: bounds.rodata_offset,
+            text_offset: layout.rodata_offset,
             width: 320,
             height: 200,
             ..Default::default()
         }];
         assert_eq!(
-            solver.capture_from_elements(&zero_rgba, &arena, &bounds, 0),
+            arena.capture(&mut solver, &zero_rgba, 0),
             Err(LayoutError::InvalidRgbaBuffer {
                 index: 0,
                 src_w: 0,
                 src_h: 0,
-                offset: bounds.rodata_offset,
+                offset: layout.rodata_offset,
                 len: 0,
             })
         );
 
         // 7. Valid `LAYOUT_RGBA_BUFFER` (`4x2` pixels = 32 bytes, 4B-aligned in `.rodata`) succeeds
         // and emits `PRIM_KIND_ICON_RGBA` with 4-byte-aligned `atlas_offset`.
-        arena[bounds.rodata_offset as usize..(bounds.rodata_offset as usize + 32)].fill(0xFF);
+        let rodata = layout.rodata_offset as usize;
+        arena.as_bytes_mut()[rodata..rodata + 32].fill(0xFF);
         let valid_rgba = [UiElement {
             parent_idx: u32::MAX,
             layout_flags: LAYOUT_RGBA_BUFFER,
@@ -1176,15 +1138,13 @@ mod tests {
             border_color: 0xCBA6F7FF,
             border_width: 2,
             corner_radius: 8,
-            text_offset: bounds.rodata_offset,
+            text_offset: layout.rodata_offset,
             text_len: 32,
             width: 320,
             height: 200,
             ..Default::default()
         }];
-        solver
-            .capture_from_elements(&valid_rgba, &arena, &bounds, 0)
-            .unwrap();
+        arena.capture(&mut solver, &valid_rgba, 0).unwrap();
         let mut atlas = DeterministicAtlas::default();
         let mut prims = Vec::new();
         solver
@@ -1193,7 +1153,7 @@ mod tests {
                 0,
                 0,
                 0,
-                Some(&arena),
+                Some(&arena.view()),
                 &mut atlas,
                 &mut prims,
             )
@@ -1203,6 +1163,226 @@ mod tests {
         assert_eq!((prims[0].kind_and_offset & 0x00FF_FFFF) & 3, 0);
         assert_eq!(prims[0].bg_color, 4 | (2 << 16));
         assert_eq!(prims[0].border_color, 0xCBA6F7FF);
+
+        let text = |text_offset: u32, text_len: u32| UiElement {
+            parent_idx: u32::MAX,
+            text_offset,
+            text_len,
+            ..Default::default()
+        };
+        let rgba = |text_offset: u32, text_len: u32, src_w: u32, src_h: u32| UiElement {
+            parent_idx: u32::MAX,
+            layout_flags: LAYOUT_RGBA_BUFFER,
+            bg_color: src_w | (src_h << 16),
+            text_offset,
+            text_len,
+            ..Default::default()
+        };
+        let out_of_bounds = |offset: u32, len: u32| {
+            Err(LayoutError::TextSliceOutOfBounds {
+                index: 0,
+                offset,
+                len,
+            })
+        };
+        let frame_end = layout.frame_arena_offset + layout.frame_arena_size;
+        let bad_utf8 = layout.rodata_offset + 64;
+        arena.as_bytes_mut()[bad_utf8 as usize..bad_utf8 as usize + 4].fill(0xFF);
+        let slices = [
+            (
+                "text in the Call Stack",
+                vec![text(layout.stack_offset, 4)],
+                0,
+                out_of_bounds(layout.stack_offset, 4),
+            ),
+            (
+                "text in the guard page below .data",
+                vec![text(layout.data_offset - 4, 4)],
+                0,
+                out_of_bounds(layout.data_offset - 4, 4),
+            ),
+            (
+                "text one byte past the exact .rodata size",
+                vec![text(layout.rodata_offset, 4097)],
+                0,
+                out_of_bounds(layout.rodata_offset, 4097),
+            ),
+            (
+                "text one byte below the frame tail",
+                vec![text(frame_end - 17, 16)],
+                16,
+                out_of_bounds(frame_end - 17, 16),
+            ),
+            (
+                "text in the frame tail",
+                vec![text(frame_end - 16, 16)],
+                16,
+                Ok(()),
+            ),
+            (
+                "text in .data + .bss",
+                vec![text(layout.data_offset, 64)],
+                0,
+                Ok(()),
+            ),
+            (
+                "text in the heap",
+                vec![text(layout.heap_offset, 8)],
+                0,
+                Ok(()),
+            ),
+            (
+                "invalid UTF-8",
+                vec![text(bad_utf8, 4)],
+                0,
+                Err(LayoutError::InvalidUtf8 { index: 0 }),
+            ),
+            (
+                "misaligned RGBA buffer",
+                vec![rgba(layout.rodata_offset + 2, 4, 1, 1)],
+                0,
+                Err(LayoutError::InvalidRgbaBuffer {
+                    index: 0,
+                    src_w: 1,
+                    src_h: 1,
+                    offset: layout.rodata_offset + 2,
+                    len: 4,
+                }),
+            ),
+            (
+                "RGBA length mismatch",
+                vec![rgba(layout.rodata_offset, 8, 2, 2)],
+                0,
+                Err(LayoutError::InvalidRgbaBuffer {
+                    index: 0,
+                    src_w: 2,
+                    src_h: 2,
+                    offset: layout.rodata_offset,
+                    len: 8,
+                }),
+            ),
+        ];
+        for (name, elements, frame_bytes_used, expected) in slices {
+            assert_eq!(
+                arena.capture(&mut solver, &elements, frame_bytes_used),
+                expected,
+                "{name}"
+            );
+        }
+
+        let tail =
+            layout.frame_arena_size - FRAME_ELEMENTS_OFFSET - 17 * size_of::<UiElement>() as u32;
+        let mut aliased = vec![text(frame_end - tail, tail)];
+        aliased.extend((1..17).map(|_| UiElement {
+            parent_idx: 0,
+            ..text(frame_end - tail, tail)
+        }));
+        assert_eq!(
+            arena.capture(&mut solver, &aliased, tail),
+            Err(LayoutError::TextScratchOverflow),
+            "17 elements aliasing the whole frame tail"
+        );
+
+        let overlap = |element_count: u32, frame_bytes_used: u32| {
+            Err(LayoutError::FrameArenaOverlap {
+                element_count,
+                frame_bytes_used,
+            })
+        };
+        let count_fill = layout.frame_arena_size / size_of::<UiElement>() as u32;
+        arena.write_frame_header(count_fill, 0);
+        assert_eq!(
+            solver.capture_and_validate_pass0(&arena.view()),
+            overlap(count_fill, 0),
+            "elements alone overflow the Frame Arena"
+        );
+        arena.write_frame_header(0x0492_4925, 0);
+        assert_eq!(
+            solver.capture_and_validate_pass0(&arena.view()),
+            overlap(0x0492_4925, 0),
+            "element_count * 56 wraps u32"
+        );
+
+        assert_eq!(
+            arena.capture(&mut solver, &[text(layout.stack_offset, 5)], 0),
+            out_of_bounds(layout.stack_offset, 5)
+        );
+        let solved = solver
+            .solve(
+                ClipRect::from_viewport(0, 0, 800, 600),
+                0,
+                0,
+                0,
+                None,
+                &mut atlas,
+                &mut prims,
+            )
+            .unwrap();
+        assert_eq!(
+            solved.emitted_primitives, 0,
+            "a failed Pass 0 leaves nothing to solve"
+        );
+    }
+
+    // Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields (a panic in debug builds).
+    #[test]
+    fn passes_1_to_4_survive_u16_extremes_without_overflow() {
+        let mut arena = TestArena::new();
+        let layout = arena.layout;
+        let mut solver = LayoutSolver::new();
+        let mut atlas = DeterministicAtlas::default();
+        let mut prims = Vec::new();
+        let viewport = ClipRect::from_viewport(0, 0, 1000, 600);
+
+        let chars = 863u32;
+        let rodata = layout.rodata_offset as usize;
+        arena.as_bytes_mut()[rodata..rodata + chars as usize].fill(b'a');
+        let wide_text = [
+            UiElement {
+                parent_idx: u32::MAX,
+                layout_flags: LAYOUT_COL,
+                bg_color: 0x1111_1BFF,
+                ..Default::default()
+            },
+            UiElement {
+                parent_idx: 0,
+                text_offset: layout.rodata_offset,
+                text_len: chars,
+                font_size: u16::MAX,
+                bg_color: 0x3132_44FF,
+                ..Default::default()
+            },
+        ];
+        arena.capture(&mut solver, &wide_text, 0).unwrap();
+        solver
+            .solve(viewport, 0, 0, 0, None, &mut atlas, &mut prims)
+            .unwrap();
+        let advance_26_6 = (u16::MAX as i64) * 38;
+        let expected_w = ((chars as i64) * advance_26_6 + 63) >> 6;
+        assert_eq!(prims[1].size[0] as i64, expected_w);
+
+        let mut wide_row = vec![UiElement {
+            parent_idx: u32::MAX,
+            layout_flags: LAYOUT_ROW,
+            bg_color: 0x1111_1BFF,
+            ..Default::default()
+        }];
+        wide_row.extend((0..32_769).map(|_| UiElement {
+            parent_idx: 0,
+            width: u16::MAX,
+            height: 10,
+            bg_color: 0x3132_44FF,
+            ..Default::default()
+        }));
+        arena.capture(&mut solver, &wide_row, 0).unwrap();
+        prims.clear();
+        let solved = solver
+            .solve(viewport, 0, 0, 0, None, &mut atlas, &mut prims)
+            .unwrap();
+        assert_eq!(
+            solved.emitted_primitives, 2,
+            "root and first child visible, the rest culled"
+        );
     }
 
     // Catches pixel loss in `LAYOUT_EXPAND_W` / `LAYOUT_EXPAND_H` when integer division has a
@@ -1210,7 +1390,7 @@ mod tests {
     // size from its own children, and verifies cross-axis expand (`LAYOUT_EXPAND_W` in `LAYOUT_COL`).
     #[test]
     fn pass2_and_pass4_conserve_exact_pixels_across_main_and_cross_axes() {
-        let (arena, bounds) = test_bounds();
+        let mut arena = TestArena::new();
         let mut solver = LayoutSolver::new();
         let mut atlas = DeterministicAtlas::default();
         let mut prims = Vec::new();
@@ -1258,9 +1438,7 @@ mod tests {
             },
         ];
 
-        solver
-            .capture_from_elements(&elements, &arena, &bounds, 0)
-            .unwrap();
+        arena.capture(&mut solver, &elements, 0).unwrap();
         solver
             .solve(
                 ClipRect::from_viewport(0, 0, 1000, 600),
@@ -1293,7 +1471,7 @@ mod tests {
     // reflow (`1000x600` -> `500x600` -> `300x600`) on a single captured snapshot (`arena: None`).
     #[test]
     fn zero_guest_cycle_resize_reflows_wrapped_rows_and_text() {
-        let (arena, bounds) = test_bounds();
+        let mut arena = TestArena::new();
         let mut solver = LayoutSolver::new();
         let mut atlas = DeterministicAtlas::default();
         let mut prims = Vec::new();
@@ -1342,9 +1520,7 @@ mod tests {
         ];
 
         // Capture once (simulating 1 guest `render()`), then pass `arena: None` across all resizes.
-        solver
-            .capture_from_elements(&elements, &arena, &bounds, 0)
-            .unwrap();
+        arena.capture(&mut solver, &elements, 0).unwrap();
 
         // 1. Wide viewport (`1000x600`): 1 row of height `100 px`; footer at `y = 100`, `width = 1000`.
         prims.clear();
@@ -1418,7 +1594,7 @@ mod tests {
     // viewport culling leaks, and click-through hit-testing on clipped elements across 10,000 cards.
     #[test]
     fn ten_thousand_cards_scroll_culling_and_clipped_hit_testing() {
-        let (_arena, bounds) = test_bounds();
+        let mut arena = TestArena::new();
         let mut solver = LayoutSolver::new();
         let mut atlas = DeterministicAtlas::default();
 
@@ -1442,15 +1618,7 @@ mod tests {
             });
         }
 
-        let big_bounds = ArenaBounds {
-            frame_arena_size: 1024 * 1024,
-            heap_offset: 0x0010_2000,
-            ..bounds
-        };
-        let big_arena = vec![0u8; (big_bounds.heap_offset + big_bounds.heap_size) as usize];
-        solver
-            .capture_from_elements(&elements, &big_arena, &big_bounds, 0)
-            .unwrap();
+        arena.capture(&mut solver, &elements, 0).unwrap();
 
         let mut prims = Vec::new();
         // Scroll down to `scroll_y = 400_000 px` (card #5001 at `y = 0`, well beyond `u16::MAX = 65,535`).

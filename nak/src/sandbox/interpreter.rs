@@ -4,84 +4,13 @@
 
 use core::hint::cold_path;
 
-use nak_abi::ARENA_CODE_OFFSET;
-
 use super::{GuestFault, MmuSandbox, RETURN_SENTINEL_PC, SandboxTrap, VerifiedNak};
+use nak_abi::ARENA_CODE_OFFSET;
 
 pub(super) const RA: usize = 1;
 pub(super) const SP: usize = 2;
 pub(super) const A0: usize = 10;
 pub(super) const A7: usize = 17;
-
-const fn rd(insn: u32) -> usize {
-    ((insn >> 7) & 31) as usize
-}
-
-const fn rs1(insn: u32) -> usize {
-    ((insn >> 15) & 31) as usize
-}
-
-const fn rs2(insn: u32) -> usize {
-    ((insn >> 20) & 31) as usize
-}
-
-const fn funct3(insn: u32) -> u32 {
-    (insn >> 12) & 7
-}
-
-const fn funct7(insn: u32) -> u32 {
-    insn >> 25
-}
-
-const fn imm_i(insn: u32) -> u32 {
-    ((insn as i32) >> 20) as u32
-}
-
-const fn imm_s(insn: u32) -> u32 {
-    (((insn as i32) >> 20) as u32 & !31) | ((insn >> 7) & 31)
-}
-
-const fn imm_b(insn: u32) -> u32 {
-    (((insn as i32) >> 19) as u32 & !0xFFF)
-        | ((insn << 4) & 0x800)
-        | ((insn >> 20) & 0x7E0)
-        | ((insn >> 7) & 0x1E)
-}
-
-const fn imm_u(insn: u32) -> u32 {
-    insn & 0xFFFF_F000
-}
-
-const fn imm_j(insn: u32) -> u32 {
-    (((insn as i32) >> 11) as u32 & !0xF_FFFF)
-        | (insn & 0xF_F000)
-        | ((insn >> 9) & 0x800)
-        | ((insn >> 20) & 0x7FE)
-}
-
-/// `M` extension with the RISC-V results for division by zero and `i32::MIN / -1` (no trap).
-const fn exec_m(funct3: u32, a: u32, b: u32) -> u32 {
-    let (sa, sb) = (a as i32, b as i32);
-    match funct3 {
-        0 => a.wrapping_mul(b),
-        1 => ((sa as i64 * sb as i64) >> 32) as u32,
-        2 => ((sa as i64 * b as i64) >> 32) as u32,
-        3 => ((a as u64 * b as u64) >> 32) as u32,
-        4 if b == 0 => u32::MAX,
-        4 => sa.wrapping_div(sb) as u32,
-        5 if b == 0 => u32::MAX,
-        5 => a / b,
-        6 if b == 0 => a,
-        6 => sa.wrapping_rem(sb) as u32,
-        _ if b == 0 => a,
-        _ => a % b,
-    }
-}
-
-enum Flow {
-    Next(u32),
-    Return,
-}
 
 /// `rv32im` interpreter state for one guest; memory is passed in separately for split borrows.
 pub(super) struct Cpu {
@@ -115,13 +44,13 @@ impl Cpu {
     }
 
     /// Runs the guest entry point with `a0` until it returns to `RETURN_SENTINEL_PC`, traps, or
-    /// executes `fuel` instructions.
+    /// executes `fuel` instructions. `Ok` carries the number of executed instructions.
     pub(super) fn call(
         &mut self,
         mem: &mut MmuSandbox,
         a0: u32,
         fuel: u32,
-    ) -> Result<(), GuestFault> {
+    ) -> Result<u32, GuestFault> {
         self.regs = [0; 32];
         self.regs[RA] = RETURN_SENTINEL_PC;
         self.regs[SP] = mem.layout.stack_top;
@@ -133,7 +62,7 @@ impl Cpu {
                 // @INVARIANT: `self.pc` changes only after a successful `step`, so on a trap it
                 // still points at the faulting instruction.
                 Ok(Flow::Next(pc)) => self.pc = pc,
-                Ok(Flow::Return) => return Ok(()),
+                Ok(Flow::Return) => return Ok(fuel - self.fuel),
                 Err(trap) => {
                     cold_path();
                     return Err(GuestFault { pc: self.pc, trap });
@@ -311,20 +240,169 @@ impl Cpu {
     }
 }
 
+const fn rd(insn: u32) -> usize {
+    ((insn >> 7) & 31) as usize
+}
+
+const fn rs1(insn: u32) -> usize {
+    ((insn >> 15) & 31) as usize
+}
+
+const fn rs2(insn: u32) -> usize {
+    ((insn >> 20) & 31) as usize
+}
+
+const fn funct3(insn: u32) -> u32 {
+    (insn >> 12) & 7
+}
+
+const fn funct7(insn: u32) -> u32 {
+    insn >> 25
+}
+
+const fn imm_i(insn: u32) -> u32 {
+    ((insn as i32) >> 20) as u32
+}
+
+const fn imm_s(insn: u32) -> u32 {
+    (((insn as i32) >> 20) as u32 & !31) | ((insn >> 7) & 31)
+}
+
+const fn imm_b(insn: u32) -> u32 {
+    (((insn as i32) >> 19) as u32 & !0xFFF)
+        | ((insn << 4) & 0x800)
+        | ((insn >> 20) & 0x7E0)
+        | ((insn >> 7) & 0x1E)
+}
+
+const fn imm_u(insn: u32) -> u32 {
+    insn & 0xFFFF_F000
+}
+
+const fn imm_j(insn: u32) -> u32 {
+    (((insn as i32) >> 11) as u32 & !0xF_FFFF)
+        | (insn & 0xF_F000)
+        | ((insn >> 9) & 0x800)
+        | ((insn >> 20) & 0x7FE)
+}
+
+/// `M` extension with the RISC-V results for division by zero and `i32::MIN / -1` (no trap).
+const fn exec_m(funct3: u32, a: u32, b: u32) -> u32 {
+    let (sa, sb) = (a as i32, b as i32);
+    match funct3 {
+        0 => a.wrapping_mul(b),
+        1 => ((sa as i64 * sb as i64) >> 32) as u32,
+        2 => ((sa as i64 * b as i64) >> 32) as u32,
+        3 => ((a as u64 * b as u64) >> 32) as u32,
+        4 if b == 0 => u32::MAX,
+        4 => sa.wrapping_div(sb) as u32,
+        5 if b == 0 => u32::MAX,
+        5 => a / b,
+        6 if b == 0 => a,
+        6 => sa.wrapping_rem(sb) as u32,
+        _ if b == 0 => a,
+        _ => a % b,
+    }
+}
+
+enum Flow {
+    Next(u32),
+    Return,
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
     use crate::sandbox::test_support::*;
     use crate::sandbox::verify_nak;
 
-    fn run_program(code: &[u32], fuel: u32) -> (Cpu, Result<(), GuestFault>) {
+    fn load_program(code: &[u32]) -> (MmuSandbox, Cpu) {
         let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
         let image = signed_image(test_header(bytes.len() as u32, 0, 0), &bytes);
         let nak = verify_nak(&image).unwrap();
-        let mut mem = MmuSandbox::new(&nak).unwrap();
-        let mut cpu = Cpu::new(&nak);
-        let result = cpu.call(&mut mem, 0, fuel);
+        (MmuSandbox::new(&nak).unwrap(), Cpu::new(&nak))
+    }
+
+    fn run_program(code: &[u32], fuel: u32) -> (Cpu, Result<u32, GuestFault>) {
+        let (mut mem, mut cpu) = load_program(code);
+        let a0 = mem.layout.frame_arena_offset;
+        let result = cpu.call(&mut mem, a0, fuel);
         (cpu, result)
+    }
+
+    fn li(rd: usize, value: u32) -> [u32; 2] {
+        let lo = ((value & 0xFFF) as i32) << 20 >> 20;
+        let hi = value.wrapping_sub(lo as u32) >> 12;
+        [u(LUI, rd, hi), i(ADDI, rd, rd, lo)]
+    }
+
+    /// Run with `cargo test --release -p nak -- --ignored --nocapture measure`. The slowest rate times 0.016 s sizes `MAX_FRAME_INSTRUCTIONS`.
+    #[test]
+    #[ignore]
+    fn measure_instructions_per_second() {
+        let alu_iterations = 25_000_000u32;
+        let mem_iterations = 12_500_000u32;
+        let lcg_iterations = 7_500_000u32;
+        let alu = [
+            &li(T0, alu_iterations)[..],
+            &[i(ADDI, T0, T0, -1), b(BNE, T0, ZERO, -4), ret()],
+        ]
+        .concat();
+        let load_store = [
+            &li(T0, mem_iterations)[..],
+            &[
+                s(SW, A0, T0, 0),
+                i(LW, T1, A0, 0),
+                i(ADDI, T0, T0, -1),
+                b(BNE, T0, ZERO, -12),
+                ret(),
+            ],
+        ]
+        .concat();
+        // The branch on the top bit of an LCG state mispredicts half the time, the floor for real code.
+        let unpredictable = [
+            &li(S1, 1_664_525)[..],
+            &li(S2, 1_013_904_223)[..],
+            &li(T0, lcg_iterations)[..],
+            &[
+                i(ADDI, S0, ZERO, 1),
+                r(MUL, S0, S0, S1),
+                r(ADD, S0, S0, S2),
+                i(SRLI, T1, S0, 31),
+                b(BEQ, T1, ZERO, 8),
+                r(SUB, S0, S0, S1),
+                i(ADDI, T0, T0, -1),
+                b(BNE, T0, ZERO, -24),
+                ret(),
+            ],
+        ]
+        .concat();
+        let mut slowest = f64::INFINITY;
+        for (name, program) in [
+            ("ALU-only", alu),
+            ("load/store", load_store),
+            ("unpredictable branches", unpredictable),
+        ] {
+            let (mut mem, mut cpu) = load_program(&program);
+            let a0 = mem.layout.frame_arena_offset;
+            let mut best_rate = 0f64;
+            for _ in 0..3 {
+                let started = Instant::now();
+                let executed = cpu
+                    .call(&mut mem, a0, u32::MAX)
+                    .expect("the loop must return");
+                let secs = started.elapsed().as_secs_f64();
+                best_rate = best_rate.max(executed as f64 / secs);
+            }
+            println!("{name}: {:.0} M instructions/s", best_rate / 1e6);
+            slowest = slowest.min(best_rate);
+        }
+        println!(
+            "16 ms at the slowest rate: {:.0} instructions",
+            slowest * 0.016
+        );
     }
 
     #[test]
@@ -405,7 +483,7 @@ mod tests {
         ];
         let len = p1.len() as u32;
         let (cpu, result) = run_program(&p1, len);
-        assert_eq!(result, Ok(()), "fuel == instruction count must suffice");
+        assert_eq!(result, Ok(len), "fuel == instruction count must suffice");
         let expected = [
             (A0, 0x8000_0000, "i32::MIN / -1"),
             (A1, 0, "i32::MIN % -1"),
@@ -444,6 +522,75 @@ mod tests {
             "every instruction (including `ret`) costs exactly 1 fuel"
         );
 
+        // Every arm P1 leaves untouched, with operands that give each wrong variant a different value.
+        let p1b = [
+            i(ADDI, T0, ZERO, -1),
+            i(ADDI, T1, ZERO, 1),
+            i(ADDI, T2, ZERO, 33),
+            r(SLL, A0, T1, T2),
+            r(SRL, A1, T0, T2),
+            r(SRA, A2, T0, T2),
+            r(XOR, A3, T0, T1),
+            r(OR, A4, T1, T2),
+            r(AND, A5, T0, T2),
+            i(SLTI, A6, T0, 0),
+            i(SLTIU, A7, T0, 0),
+            i(XORI, S2, T0, 0x0F),
+            i(ORI, S3, T1, 0x0E),
+            i(ANDI, S4, T0, 0x0F),
+            i(SLLI, S5, T1, 4),
+            u(AUIPC, S6, 1),
+            u(LUI, S7, 0xDEADC),
+            i(ADDI, S7, S7, -0x111),
+            s(SW, SP, S7, -8),
+            s(SW, SP, T1, -4),
+            s(SB, SP, T1, -8),
+            s(SH, SP, T0, -6),
+            i(LW, S8, SP, -8),
+            i(LW, S9, SP, -4),
+            i(LH, S10, SP, -6),
+            i(LBU, S11, SP, -7),
+            r(DIVU, T3, T0, T2),
+            r(REMU, T4, T0, T2),
+            b(BLT, T0, T1, 8),
+            i(ORI, S0, S0, 1),
+            b(BGE, T0, T1, 8),
+            i(ORI, S0, S0, 2),
+            b(BLTU, T0, T1, 8),
+            i(ORI, S0, S0, 4),
+            b(BGEU, T0, T1, 8),
+            i(ORI, S0, S0, 8),
+            ret(),
+        ];
+        let len = p1b.len() as u32;
+        let (cpu, result) = run_program(&p1b, len);
+        assert_eq!(result, Ok(len - 2), "BLT and BGEU skip their markers");
+        let expected = [
+            (A0, 2, "SLL masks the shift amount to 5 bits"),
+            (A1, 0x7FFF_FFFF, "SRL is logical"),
+            (A2, u32::MAX, "SRA is arithmetic"),
+            (A3, 0xFFFF_FFFE, "XOR"),
+            (A4, 33, "OR"),
+            (A5, 33, "AND"),
+            (A6, 1, "SLTI is signed"),
+            (A7, 0, "SLTIU is unsigned"),
+            (S2, 0xFFFF_FFF0, "XORI"),
+            (S3, 0x0F, "ORI"),
+            (S4, 0x0F, "ANDI"),
+            (S5, 16, "SLLI"),
+            (S6, pc(15) + 0x1000, "AUIPC adds the shifted immediate"),
+            (S8, 0xFFFF_BE01, "SB writes 1 byte and SH writes 2"),
+            (S9, 1, "SH does not spill into the next word"),
+            (S10, u32::MAX, "LH sign-extends"),
+            (S11, 0xBE, "LBU zero-extends"),
+            (T3, 0x07C1_F07C, "DIVU is unsigned"),
+            (T4, 3, "REMU is unsigned"),
+            (S0, 6, "BLT/BGE are signed, BLTU/BGEU unsigned"),
+        ];
+        for (reg, value, name) in expected {
+            assert_eq!(cpu.regs[reg], value, "{name}");
+        }
+
         // `jalr ra, ra, 12` must read `ra` before writing it: the wrong order jumps to 0x1018.
         let p2 = [
             i(ADDI, S0, RA, 0),
@@ -454,7 +601,7 @@ mod tests {
             i(JALR, ZERO, S0, 0),
         ];
         let (cpu, result) = run_program(&p2, 100);
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Ok(5), "the UNIMP word is jumped over");
         assert_eq!(cpu.regs[A0], pc(3), "link register of jalr ra, ra, 12");
 
         use SandboxTrap::*;

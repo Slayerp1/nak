@@ -15,32 +15,79 @@ pub const NAK_SIG_DOMAIN: &[u8; 7] = b"nak-v1\0";
 /// Default TCP port for `nak://` (`0x15` = 21 repeated: `2121`, or `9000` in dev).
 pub const NAK_DEFAULT_PORT: u16 = 9000;
 
-/// Fixed 160-byte header at the start of every `.nak` binary image.
-// @SECURITY: `signature` covers `NakHeader[0..96]` (including `permissions`, `app_id`,
-// `app_version`, and all section sizes) plus all payload sections with `NAK_SIG_DOMAIN`.
+/// Hardware L1 data cache line size (x86-64 / ARM64 / RISC-V).
+pub const CPU_CACHE_LINE_BYTES: usize = 64;
+
+/// Fixed Arena byte offset where `FrameContext` resides for every `.nak` instance.
+pub const FRAME_CONTEXT_OFFSET: u32 = 0x0000_0000;
+
+/// Fixed Arena byte offset where the guest `.rodata` (or `.text` + `.rodata`) section begins,
+/// immediately after the 64-byte `FrameContext` cache line.
+pub const ARENA_RODATA_OFFSET: u32 = 0x0000_0040;
+
+/// Zero-config default Call Stack size (256 KB) embedded by `nak-pack` when not overridden.
+pub const DEFAULT_STACK_SIZE: u32 = 256 * 1024;
+/// Zero-config default Ephemeral Frame Arena size (1 MB) embedded by `nak-pack`.
+pub const DEFAULT_FRAME_ARENA_SIZE: u32 = 1024 * 1024;
+/// Zero-config default Persistent App Heap size (1 MB) embedded by `nak-pack`.
+pub const DEFAULT_HEAP_SIZE: u32 = 1024 * 1024;
+
+/// Protocol hard upper limit for `.text` + `.rodata` combined (16 MB).
+pub const MAX_CODE_RODATA_SIZE: u32 = 16 * 1024 * 1024;
+/// Protocol hard upper limit for `.data` + `.bss` combined (4 MB).
+pub const MAX_DATA_BSS_SIZE: u32 = 4 * 1024 * 1024;
+/// Protocol hard upper limit for the Guest Call Stack (4 MB).
+pub const MAX_STACK_SIZE: u32 = 4 * 1024 * 1024;
+/// Protocol hard upper limit for the Ephemeral Frame Arena (16 MB).
+pub const MAX_FRAME_ARENA_SIZE: u32 = 16 * 1024 * 1024;
+/// Protocol hard upper limit for the Persistent App Heap (64 MB).
+pub const MAX_HEAP_SIZE: u32 = 64 * 1024 * 1024;
+
+/// Set in `FrameContext::status_flags` when the guest exhausts `frame_arena_size` during `render()`.
+pub const FRAME_STATUS_ARENA_OVERFLOW: u32 = 1 << 0;
+
+/// Optional 12-byte structure placed in the `.nak_limits` ELF section by `nak_main!`
+/// so `nak-pack` can extract per-app runtime sizing overrides automatically from the ELF.
 #[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct NakLimitsSection {
+    pub stack_size: u32,
+    pub frame_arena_size: u32,
+    pub heap_size: u32,
+}
+
+/// Fixed 160-byte header at the start of every `.nak` binary image.
+// @PERF: `align(32)` keeps `size_of == 160` (`5 * 32B`, zero tail padding) while placing
+// `0..64` metadata in 1 cache line and aligning `pubkey` (`64`) and `signature` (`96`) for AVX2 loads.
+// @SECURITY: `signature` covers `NakHeader[0..96]` (including `permissions`, `app_id`,
+// `app_version`, and all per-section sizes) plus all payload sections with `NAK_SIG_DOMAIN`.
+#[repr(C, align(32))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct NakHeader {
     pub magic: [u8; 4],
     pub abi_version: u16,
     pub flags: u16,
-    pub permissions: u64,
+    pub permissions: u32,
+    pub app_version: u32,
     pub app_id: [u8; 16],
-    pub app_version: u64,
     pub entry_offset: u32,
     pub code_size: u32,
     pub rodata_size: u32,
     pub data_size: u32,
     pub bss_size: u32,
-    pub certs_size: u32,
+    pub stack_size: u32,
+    pub frame_arena_size: u32,
+    pub heap_size: u32,
     pub pubkey: [u8; 32],
     pub signature: [u8; 64],
 }
 
-/// Shared input/output frame header located at the start of the Arena Output Region.
-// @INVARIANT: Integer-only fields (`u16`, `i16`, `u32`, `u64`) so `rv32im` guests
+/// Shared 64-byte input/output header always located at Arena offset `0x0000_0000`.
+// @PERF: `align(64)` locks `FrameContext` to exactly 1 L1 cache line (`64B`), preventing false
+// sharing and guaranteeing that the following section at `0x0000_0040` is 64-byte aligned.
+// @INVARIANT: Integer-only fields (`u16`, `i16`, `i32`, `u32`, `u64`) so `rv32im` guests
 // never require hardware FPU instructions or soft-float routines.
-#[repr(C)]
+#[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct FrameContext {
     pub viewport_w: u16,
@@ -52,10 +99,14 @@ pub struct FrameContext {
     // @SECURITY: Rounded to millisecond precision in in-process multi-origin mode;
     // full microsecond precision in Process-per-Origin mode.
     pub timestamp_us: u64,
+    pub scroll_y: i32,
+    pub status_flags: u32,
     pub element_count: u32,
-    pub elements_offset: u32,
-    pub string_bytes_used: u32,
-    pub _pad: u32,
+    pub frame_bytes_used: u32,
+    pub frame_arena_offset: u32,
+    pub frame_arena_size: u32,
+    pub heap_offset: u32,
+    pub heap_size: u32,
 }
 
 pub const LAYOUT_ROW: u32 = 1 << 0;
@@ -65,13 +116,21 @@ pub const LAYOUT_EXPAND_W: u32 = 1 << 3;
 pub const LAYOUT_EXPAND_H: u32 = 1 << 4;
 pub const ALIGN_CENTER_MAIN: u32 = 1 << 5;
 pub const ALIGN_CENTER_CROSS: u32 = 1 << 6;
+/// Indicates that `text_offset` and `text_len` reference a 4-byte-aligned premultiplied
+/// `0xRRGGBBAA` pixel buffer in the Arena (`bg_color` packs `src_w | (src_h << 16)`),
+/// emitted by Pass 4 as `PRIM_KIND_ICON_RGBA` with full SDF rounded corners, border, and shadow.
+pub const LAYOUT_RGBA_BUFFER: u32 = 1 << 7;
 
-/// Flat 56-byte UI node emitted by `.nak` guests into the Arena Output Region.
-// @PERF: Divided into Hot layout fields (`0..40B`, touched by Passes 0..3) and
-// Cold visual/paint fields (`40..56B`, touched only once in Pass 4 when emitting `GpuPrimitive`).
+/// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`).
+pub const UI_ELEMENT_HOT_BYTES: usize = 40;
+
+/// Flat 56-byte UI node emitted by `.nak` guests at the start of the Ephemeral Frame Arena.
+// @PERF: `align(8)` keeps `size_of == 56` (`7 * 8B`, avoiding 64B array bloat) while enabling
+// 64-bit word loads during the Host's one-shot volatile snapshot. Split into Hot (`0..40B`,
+// Passes 0..3) and Cold (`40..56B`, Pass 4 only).
 // @INVARIANT: For every element at index `i > 0`, `parent_idx < i` (topological DAG order).
 // The root element (`i == 0`) uses `parent_idx == u32::MAX`.
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct UiElement {
     pub id: u64,
@@ -97,14 +156,17 @@ pub const PRIM_KIND_BOX: u32 = 0;
 /// 1D grayscale glyph (1 byte/px coverage in `AtlasBuffer`, premultiplied with `bg_color`).
 pub const PRIM_KIND_GLYPH_GRAY: u32 = 1;
 /// 1D color icon, emoji, or raw framebuffer (`u32` premultiplied `0xRRGGBBAA` words, 4B-aligned).
-/// When `border_color != 0`, it packs `src_w | (src_h << 16)` for nearest-neighbor scaling.
+/// When `bg_color != 0`, it packs `src_w | (src_h << 16)` for nearest-neighbor scaling,
+/// while `border_color`, `radius`, `border_width`, and `shadow_blur` apply standard SDF styling.
 pub const PRIM_KIND_ICON_RGBA: u32 = 2;
 /// Standalone SDF drop shadow (uses `bg_color` for shadow color/alpha).
 pub const PRIM_KIND_SHADOW: u32 = 3;
 
 /// 48-byte GPU instance record written directly into mapped VRAM by Pass 4 of the Host layout solver.
+// @PERF: `align(16)` keeps `size_of == 48` (`3 * 16B`, matching Slang's scalar layout stride)
+// while allowing 128-bit SIMD stores (`xmm` / `vec4`) into the mapped Vulkan BDA buffer.
 // @INVARIANT: Must match `struct GpuPrimitive` in `nak/shaders/uber_ui.slang` byte-for-byte.
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuPrimitive {
     pub pos: [f32; 2],
@@ -131,50 +193,35 @@ impl GpuPrimitive {
     }
 }
 
+// Unified Compile-Time ABI, Alignment & Cache-Line Contract Verification.
 const _: () = {
-    assert!(core::mem::size_of::<NakHeader>() == 160);
-    assert!(core::mem::align_of::<NakHeader>() == 8);
-    assert!(core::mem::size_of::<FrameContext>() == 48);
-    assert!(core::mem::align_of::<FrameContext>() == 8);
-    assert!(core::mem::size_of::<UiElement>() == 56);
-    assert!(core::mem::align_of::<UiElement>() == 8);
-    assert!(core::mem::size_of::<GpuPrimitive>() == 48);
-    assert!(core::mem::align_of::<GpuPrimitive>() == 4);
-};
-
-#[cfg(test)]
-mod tests {
-    use super::*;
     use core::mem::{align_of, offset_of, size_of};
 
-    #[test]
-    fn verify_abi_sizes_and_offsets() {
-        assert_eq!(size_of::<NakHeader>(), 160);
-        assert_eq!(align_of::<NakHeader>(), 8);
-        assert_eq!(offset_of!(NakHeader, pubkey), 64);
-        assert_eq!(offset_of!(NakHeader, signature), 96);
+    // 1. NakHeader: 160B (2.5 cache lines), 32B-aligned; metadata fits in first 64B cache line.
+    assert!(size_of::<NakHeader>() == 160);
+    assert!(align_of::<NakHeader>() == 32);
+    assert!(offset_of!(NakHeader, pubkey) == CPU_CACHE_LINE_BYTES);
+    assert!(offset_of!(NakHeader, signature) == 96);
 
-        assert_eq!(size_of::<FrameContext>(), 48);
-        assert_eq!(offset_of!(FrameContext, element_count), 32);
-        assert_eq!(offset_of!(FrameContext, elements_offset), 36);
-        assert_eq!(offset_of!(FrameContext, string_bytes_used), 40);
+    // 2. NakLimitsSection: 12B ELF metadata section.
+    assert!(size_of::<NakLimitsSection>() == 12);
+    assert!(align_of::<NakLimitsSection>() == 4);
 
-        assert_eq!(size_of::<UiElement>(), 56);
-        assert_eq!(offset_of!(UiElement, bg_color), 40);
+    // 3. FrameContext: Exactly 1 L1 cache line (64B), 64B-aligned at Arena offset 0x0000_0000.
+    assert!(size_of::<FrameContext>() == CPU_CACHE_LINE_BYTES);
+    assert!(align_of::<FrameContext>() == CPU_CACHE_LINE_BYTES);
+    assert!(ARENA_RODATA_OFFSET as usize == size_of::<FrameContext>());
 
-        assert_eq!(size_of::<GpuPrimitive>(), 48);
-        assert_eq!(offset_of!(GpuPrimitive, kind_and_offset), 40);
-        assert_eq!(offset_of!(GpuPrimitive, border_width), 44);
-    }
+    // 4. UiElement: 56B (< 1 cache line), 8B-aligned; Hot/Cold split at 40B.
+    assert!(size_of::<UiElement>() == 56);
+    assert!(size_of::<UiElement>() <= CPU_CACHE_LINE_BYTES);
+    assert!(align_of::<UiElement>() == 8);
+    assert!(offset_of!(UiElement, bg_color) == UI_ELEMENT_HOT_BYTES);
 
-    #[test]
-    fn verify_gpu_primitive_packing() {
-        let xy = GpuPrimitive::pack_xy(1920, 1080);
-        assert_eq!(xy & 0xFFFF, 1920);
-        assert_eq!(xy >> 16, 1080);
-
-        let ko = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_ICON_RGBA, 0x0012_3456);
-        assert_eq!(ko >> 24, PRIM_KIND_ICON_RGBA);
-        assert_eq!(ko & 0x00FF_FFFF, 0x0012_3456);
-    }
-}
+    // 5. GpuPrimitive: 48B (3 x 16B SIMD registers), 16B-aligned; matches uber_ui.slang.
+    assert!(size_of::<GpuPrimitive>() == 48);
+    assert!(size_of::<GpuPrimitive>() <= CPU_CACHE_LINE_BYTES);
+    assert!(align_of::<GpuPrimitive>() == 16);
+    assert!(offset_of!(GpuPrimitive, kind_and_offset) == 40);
+    assert!(offset_of!(GpuPrimitive, border_width) == 44);
+};

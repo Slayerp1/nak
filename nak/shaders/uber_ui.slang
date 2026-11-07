@@ -1,8 +1,8 @@
 struct GpuPrimitive {
     float2   pos;               // 0..8:   Device pixels (x, y)
     float2   size;              // 8..16:  Device pixels (w, h)
-    uint32_t bg_color;          // 16..20: Straight 0xRRGGBBAA
-    uint32_t border_color;      // 20..24: Straight 0xRRGGBBAA (or src_w | (src_h << 16) in KIND 2)
+    uint32_t bg_color;          // 16..20: Straight 0xRRGGBBAA (or src_w | (src_h << 16) in KIND 2)
+    uint32_t border_color;      // 20..24: Straight 0xRRGGBBAA
     float    radius;            // 24..28: Corner radius (px)
     float    shadow_blur;       // 28..32: Shadow blur (px)
     uint32_t clip_min_xy;       // 32..36: min_x | (min_y << 16)
@@ -89,17 +89,6 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         return unpack_premul(p.bg_color) * coverage;
     }
 
-    // KIND 2: 1D Color Icon / Emoji / Framebuffer (Premultiplied 0xRRGGBBAA u32 words)
-    if (kind == 2u) {
-        int2 src_size = (p.border_color != 0u)
-            ? int2(int(p.border_color & 0xFFFFu), int(p.border_color >> 16u))
-            : int2(p.size);
-        float2 uv = (frag_px - p.pos) / max(p.size, float2(1.0));
-        int2 local_px = clamp(int2(floor(uv * float2(src_size))), int2(0), src_size - int2(1));
-        uint32_t word_idx = (atlas_offset >> 2u) + uint32_t(local_px.y * src_size.x + local_px.x);
-        return unpack_raw(pc.atlas[word_idx]);
-    }
-
     // KIND 3: Pure Shadow Primitive
     float dist = sdf_rounded_box(input.local_center, p.size * 0.5, p.radius);
     if (kind == 3u) {
@@ -108,13 +97,27 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         return unpack_premul(p.bg_color) * shadow_mask;
     }
 
-    // KIND 0: SDF Rounded Box + Solid Inner Border + Inline Drop Shadow
+    // KIND 0 (SDF Rounded Box) & KIND 2 (1D Color Icon / Emoji / Framebuffer with SDF Box/Border/Shadow)
     float fill_alpha = 1.0 - smoothstep(-0.5, 0.5, dist);
 
-    float4 card_pm = unpack_premul(p.bg_color);
-    if (p.border_width > 0.0) {
-        float border_mask = smoothstep(-0.5, 0.5, dist + p.border_width);
-        card_pm = lerp(card_pm, unpack_premul(p.border_color), border_mask);
+    float4 card_pm = float4(0.0);
+    if (fill_alpha > 0.0) {
+        if (kind == 2u) {
+            int2 src_size = (p.bg_color != 0u)
+                ? max(int2(int(p.bg_color & 0xFFFFu), int(p.bg_color >> 16u)), int2(1))
+                : max(int2(p.size), int2(1));
+            float2 uv = (frag_px - p.pos) / max(p.size, float2(1.0));
+            int2 local_px = clamp(int2(floor(uv * float2(src_size))), int2(0), src_size - int2(1));
+            uint32_t word_idx = (atlas_offset >> 2u) + uint32_t(local_px.y * src_size.x + local_px.x);
+            card_pm = unpack_raw(pc.atlas[word_idx]);
+        } else {
+            card_pm = unpack_premul(p.bg_color);
+        }
+
+        if (p.border_width > 0.0) {
+            float border_mask = smoothstep(-0.5, 0.5, dist + p.border_width);
+            card_pm = lerp(card_pm, unpack_premul(p.border_color), border_mask);
+        }
     }
 
     float shadow_a = (p.shadow_blur > 0.0)

@@ -18,12 +18,26 @@ pub const NAK_DEFAULT_PORT: u16 = 9000;
 /// Hardware L1 data cache line size (x86-64 / ARM64 / RISC-V).
 pub const CPU_CACHE_LINE_BYTES: usize = 64;
 
-/// Fixed Arena byte offset where `FrameContext` resides for every `.nak` instance.
-pub const FRAME_CONTEXT_OFFSET: u32 = 0x0000_0000;
+/// Hardware MMU page granularity (4 KB = 4096 bytes) on x86-64 / ARM64 / RISC-V.
+/// Every Arena section (`PROT_NONE`, `PROT_READ`, `PROT_READ | PROT_WRITE`, `MAP_SHARED`)
+/// is aligned to `OS_PAGE_BYTES`.
+pub const OS_PAGE_BYTES: u32 = 4096;
 
-/// Fixed Arena byte offset where the guest `.rodata` (or `.text` + `.rodata`) section begins,
-/// immediately after the 64-byte `FrameContext` cache line.
-pub const ARENA_RODATA_OFFSET: u32 = 0x0000_0040;
+/// Fixed Arena byte offset where the guest `.text` + `.rodata` section begins (`0x0000_1000`).
+// @SAFETY: The first 4 KB page (`0x0000_0000 .. 0x0000_1000`) is kept unmapped (`PROT_NONE` /
+// `PAGE_NOACCESS`) as a hardware Null-Pointer Guard Page so forming Rust `&T` / `&mut T`
+// references never triggers LLVM `nonnull` Undefined Behavior and C `NULL` dereferences trap.
+// @SECURITY: Starting `.text` + `.rodata` on its own 4 KB MMU page boundary allows strict
+// hardware `PROT_READ` protection without colliding with writable `FrameContext` memory.
+pub const ARENA_CODE_OFFSET: u32 = 0x0000_1000;
+
+/// Size in bytes of the `FrameContext` header placed at the start of the Ephemeral Frame Arena
+/// (`[frame_arena_offset .. frame_arena_offset + 64]`, passed in `a0` to `render()`).
+pub const FRAME_CONTEXT_BYTES: u32 = 64;
+
+/// Byte offset relative to `frame_arena_offset` where `UiElement[0]` starts, immediately after
+/// the 64-byte `FrameContext` cache line.
+pub const FRAME_ELEMENTS_OFFSET: u32 = 64;
 
 /// Zero-config default Call Stack size (256 KB) embedded by `nak-pack` when not overridden.
 pub const DEFAULT_STACK_SIZE: u32 = 256 * 1024;
@@ -207,10 +221,12 @@ const _: () = {
     assert!(size_of::<NakLimitsSection>() == 12);
     assert!(align_of::<NakLimitsSection>() == 4);
 
-    // 3. FrameContext: Exactly 1 L1 cache line (64B), 64B-aligned at Arena offset 0x0000_0000.
+    // 3. FrameContext: Exactly 1 L1 cache line (64B), 64B-aligned at frame_arena_offset (passed in a0).
     assert!(size_of::<FrameContext>() == CPU_CACHE_LINE_BYTES);
     assert!(align_of::<FrameContext>() == CPU_CACHE_LINE_BYTES);
-    assert!(ARENA_RODATA_OFFSET as usize == size_of::<FrameContext>());
+    assert!(FRAME_CONTEXT_BYTES as usize == size_of::<FrameContext>());
+    assert!(FRAME_ELEMENTS_OFFSET == FRAME_CONTEXT_BYTES);
+    assert!(ARENA_CODE_OFFSET == OS_PAGE_BYTES);
 
     // 4. UiElement: 56B (< 1 cache line), 8B-aligned; Hot/Cold split at 40B.
     assert!(size_of::<UiElement>() == 56);

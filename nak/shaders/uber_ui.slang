@@ -30,8 +30,11 @@ struct VertexOutput {
 VertexOutput vs_main(uint32_t vertex_idx : SV_VertexID, uint32_t instance_idx : SV_InstanceID) {
     GpuPrimitive p = pc.prims[instance_idx];
 
+    uint32_t kind = p.kind_and_offset >> 24u;
     float2 corner = float2(vertex_idx & 1u, (vertex_idx >> 1u) & 1u);
-    float2 pad = float2(p.shadow_blur * 2.0);
+    float2 pad = (kind != 1u && (p.shadow_blur > 0.0 || kind == 3u))
+        ? float2(max(p.shadow_blur, 0.5))
+        : float2(0.0);
     float2 pixel_pos = (p.pos - pad) + corner * (p.size + pad * 2.0);
 
     VertexOutput out;
@@ -42,8 +45,9 @@ VertexOutput vs_main(uint32_t vertex_idx : SV_VertexID, uint32_t instance_idx : 
 }
 
 float sdf_rounded_box(float2 p, float2 half_size, float r) {
-    float2 q = abs(p) - half_size + r;
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+    float clamped_r = clamp(r, 0.0, min(half_size.x, half_size.y));
+    float2 q = abs(p) - half_size + clamped_r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - clamped_r;
 }
 
 float4 unpack_raw(uint32_t c) {
@@ -81,7 +85,7 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
 
     // KIND 1: 1D Grayscale Glyph (Premultiplied output)
     if (kind == 1u) {
-        int2 glyph_size = int2(p.size);
+        int2 glyph_size = max(int2(p.size), int2(1));
         int2 local_px = clamp(int2(floor(frag_px - p.pos)), int2(0), glyph_size - int2(1));
         uint32_t byte_idx = atlas_offset + uint32_t(local_px.y * glyph_size.x + local_px.x);
         float coverage = float(read_atlas_byte(byte_idx)) * (1.0 / 255.0);
@@ -103,9 +107,7 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
     float4 card_pm = float4(0.0);
     if (fill_alpha > 0.0) {
         if (kind == 2u) {
-            int2 src_size = (p.bg_color != 0u)
-                ? max(int2(int(p.bg_color & 0xFFFFu), int(p.bg_color >> 16u)), int2(1))
-                : max(int2(p.size), int2(1));
+            int2 src_size = max(int2(int(p.bg_color & 0xFFFFu), int(p.bg_color >> 16u)), int2(1));
             float2 uv = (frag_px - p.pos) / max(p.size, float2(1.0));
             int2 local_px = clamp(int2(floor(uv * float2(src_size))), int2(0), src_size - int2(1));
             uint32_t word_idx = (atlas_offset >> 2u) + uint32_t(local_px.y * src_size.x + local_px.x);
@@ -116,7 +118,8 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
 
         if (p.border_width > 0.0) {
             float border_mask = smoothstep(-0.5, 0.5, dist + p.border_width);
-            card_pm = lerp(card_pm, unpack_premul(p.border_color), border_mask);
+            float4 border_pm = unpack_premul(p.border_color) * border_mask;
+            card_pm = border_pm + card_pm * (1.0 - border_pm.a);
         }
     }
 

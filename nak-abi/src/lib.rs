@@ -159,10 +159,10 @@ pub struct UiElement {
     pub font_size: u16,
     pub bg_color: u32,
     pub border_color: u32,
+    pub text_color: u32,
     pub corner_radius: u16,
-    pub shadow_blur: u16,
-    pub border_width: u16,
-    pub _pad: u16,
+    pub border_width: u8,
+    pub shadow_blur: u8,
 }
 
 /// SDF rounded box with solid inner border and optional inline drop shadow.

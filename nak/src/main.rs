@@ -1,3 +1,5 @@
+pub mod layout;
+
 use nak_abi::{FrameContext, GpuPrimitive, NakHeader, UiElement};
 
 fn main() {

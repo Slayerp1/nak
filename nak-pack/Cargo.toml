@@ -1,0 +1,14 @@
+[package]
+name = "nak-pack"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Packager and Ed25519 signer converting rv32im ELFs into .nak binaries."
+repository.workspace = true
+readme.workspace = true
+keywords = ["elf", "riscv", "ed25519", "code-signing", "bundler"]
+categories = ["command-line-utilities", "development-tools::build-utils", "cryptography"]
+
+[dependencies]
+nak-abi.workspace = true
+bytemuck.workspace = true

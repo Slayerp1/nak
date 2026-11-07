@@ -1,0 +1,14 @@
+[package]
+name = "nakd"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Server daemon serving Ed25519-signed .nak binaries over nak://."
+repository.workspace = true
+readme.workspace = true
+keywords = ["server", "daemon", "protocol", "network", "ed25519"]
+categories = ["network-programming", "command-line-utilities"]
+
+[dependencies]
+nak-abi.workspace = true
+bytemuck.workspace = true

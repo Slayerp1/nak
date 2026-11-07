@@ -1,0 +1,126 @@
+struct GpuPrimitive {
+    float2   pos;               // 0..8:   Device pixels (x, y)
+    float2   size;              // 8..16:  Device pixels (w, h)
+    uint32_t bg_color;          // 16..20: Straight 0xRRGGBBAA
+    uint32_t border_color;      // 20..24: Straight 0xRRGGBBAA (or src_w | (src_h << 16) in KIND 2)
+    float    radius;            // 24..28: Corner radius (px)
+    float    shadow_blur;       // 28..32: Shadow blur (px)
+    uint32_t clip_min_xy;       // 32..36: min_x | (min_y << 16)
+    uint32_t clip_max_xy;       // 36..40: max_x | (max_y << 16)
+    uint32_t kind_and_offset;   // 40..44: (kind << 24) | (atlas_byte_offset & 0x00FFFFFF)
+    float    border_width;      // 44..48: Border width (px)
+};
+
+struct PushConstants {
+    GpuPrimitive* prims;        // 8B: 64-bit GPU pointer (BufferDeviceAddress, with frame ring offset)
+    uint32_t*     atlas;        // 8B: 64-bit GPU pointer of the 1D Font & Icon Atlas
+    float2        viewport;     // 8B: Window width, height in device pixels
+};
+
+[[vk::push_constant]]
+PushConstants pc;
+
+struct VertexOutput {
+    float4   sv_position  : SV_Position;
+    float2   local_center : LOCAL_CENTER;
+    nointerpolation uint32_t prim_idx : PRIM_IDX;
+};
+
+[shader("vertex")]
+VertexOutput vs_main(uint32_t vertex_idx : SV_VertexID, uint32_t instance_idx : SV_InstanceID) {
+    GpuPrimitive p = pc.prims[instance_idx];
+
+    float2 corner = float2(vertex_idx & 1u, (vertex_idx >> 1u) & 1u);
+    float2 pad = float2(p.shadow_blur * 2.0);
+    float2 pixel_pos = (p.pos - pad) + corner * (p.size + pad * 2.0);
+
+    VertexOutput out;
+    out.sv_position = float4((pixel_pos / pc.viewport) * 2.0 - 1.0, 0.0, 1.0);
+    out.local_center = pixel_pos - (p.pos + p.size * 0.5);
+    out.prim_idx = instance_idx;
+    return out;
+}
+
+float sdf_rounded_box(float2 p, float2 half_size, float r) {
+    float2 q = abs(p) - half_size + r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+float4 unpack_raw(uint32_t c) {
+    return float4(
+        float((c >> 24u) & 0xFFu),
+        float((c >> 16u) & 0xFFu),
+        float((c >> 8u)  & 0xFFu),
+        float(c & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+float4 unpack_premul(uint32_t c) {
+    float4 s = unpack_raw(c);
+    return float4(s.rgb * s.a, s.a);
+}
+
+uint32_t read_atlas_byte(uint32_t byte_idx) {
+    uint32_t word = pc.atlas[byte_idx >> 2u];
+    return (word >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}
+
+[shader("fragment")]
+float4 fs_main(VertexOutput input) : SV_Target0 {
+    GpuPrimitive p = pc.prims[input.prim_idx];
+
+    float2 frag_px = input.sv_position.xy;
+    float2 clip_min = float2(float(p.clip_min_xy & 0xFFFFu), float(p.clip_min_xy >> 16u));
+    float2 clip_max = float2(float(p.clip_max_xy & 0xFFFFu), float(p.clip_max_xy >> 16u));
+    if (any(frag_px < clip_min) || any(frag_px >= clip_max)) {
+        discard;
+    }
+
+    uint32_t kind = p.kind_and_offset >> 24u;
+    uint32_t atlas_offset = p.kind_and_offset & 0x00FFFFFFu;
+
+    // KIND 1: 1D Grayscale Glyph (Premultiplied output)
+    if (kind == 1u) {
+        int2 glyph_size = int2(p.size);
+        int2 local_px = clamp(int2(floor(frag_px - p.pos)), int2(0), glyph_size - int2(1));
+        uint32_t byte_idx = atlas_offset + uint32_t(local_px.y * glyph_size.x + local_px.x);
+        float coverage = float(read_atlas_byte(byte_idx)) * (1.0 / 255.0);
+
+        return unpack_premul(p.bg_color) * coverage;
+    }
+
+    // KIND 2: 1D Color Icon / Emoji / Framebuffer (Premultiplied 0xRRGGBBAA u32 words)
+    if (kind == 2u) {
+        int2 src_size = (p.border_color != 0u)
+            ? int2(int(p.border_color & 0xFFFFu), int(p.border_color >> 16u))
+            : int2(p.size);
+        float2 uv = (frag_px - p.pos) / max(p.size, float2(1.0));
+        int2 local_px = clamp(int2(floor(uv * float2(src_size))), int2(0), src_size - int2(1));
+        uint32_t word_idx = (atlas_offset >> 2u) + uint32_t(local_px.y * src_size.x + local_px.x);
+        return unpack_raw(pc.atlas[word_idx]);
+    }
+
+    // KIND 3: Pure Shadow Primitive
+    float dist = sdf_rounded_box(input.local_center, p.size * 0.5, p.radius);
+    if (kind == 3u) {
+        float blur = max(p.shadow_blur, 0.5);
+        float shadow_mask = 1.0 - smoothstep(-blur, blur, dist);
+        return unpack_premul(p.bg_color) * shadow_mask;
+    }
+
+    // KIND 0: SDF Rounded Box + Solid Inner Border + Inline Drop Shadow
+    float fill_alpha = 1.0 - smoothstep(-0.5, 0.5, dist);
+
+    float4 card_pm = unpack_premul(p.bg_color);
+    if (p.border_width > 0.0) {
+        float border_mask = smoothstep(-0.5, 0.5, dist + p.border_width);
+        card_pm = lerp(card_pm, unpack_premul(p.border_color), border_mask);
+    }
+
+    float shadow_a = (p.shadow_blur > 0.0)
+        ? (1.0 - smoothstep(-p.shadow_blur, p.shadow_blur, dist)) * 0.4
+        : 0.0;
+    float4 shadow_pm = float4(0.0, 0.0, 0.0, shadow_a);
+
+    return lerp(shadow_pm, card_pm, fill_alpha);
+}

@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "nak-abi",
+    "nak-sdk",
+    "nak-pack",
+    "nakd",
+    "nak",
+]
+
+[workspace.package]
+version = "0.1.0"
+authors = ["Petros Papatheodorou <petrospapa21@gmail.com>"]
+edition = "2024"
+repository = "https://github.com/nak-labs/nak"
+readme = "../README.md"
+
+[workspace.dependencies]
+nak-abi = { path = "nak-abi", version = "0.1.0" }
+nak-sdk = { path = "nak-sdk", version = "0.1.0" }
+bytemuck = { version = "1.21", default-features = false, features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,13 @@
+[package]
+name = "nak-sdk"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Immediate-mode #![no_std] guest UI builder for .nak applications."
+repository.workspace = true
+readme.workspace = true
+keywords = ["gui", "ui", "immediate-mode", "declarative", "riscv"]
+categories = ["gui", "no-std", "rendering"]
+
+[dependencies]
+nak-abi.workspace = true

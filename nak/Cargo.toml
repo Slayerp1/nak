@@ -1,0 +1,14 @@
+[package]
+name = "nak"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "NAK (nak://): A Networked Application Kernel, Protocol, and Binary Format."
+repository.workspace = true
+readme.workspace = true
+keywords = ["gui", "vulkan", "riscv", "sandbox", "browser"]
+categories = ["gui", "rendering::engine", "virtualization", "network-programming"]
+
+[dependencies]
+nak-abi.workspace = true
+bytemuck.workspace = true

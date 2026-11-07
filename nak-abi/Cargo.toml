@@ -1,0 +1,13 @@
+[package]
+name = "nak-abi"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Shared #![no_std] ABI types and constants for NAK (nak://): A Networked Application Kernel, Protocol, and Binary Format."
+repository.workspace = true
+readme.workspace = true
+keywords = ["abi", "protocol", "binary-format", "sandbox", "riscv"]
+categories = ["no-std", "data-structures", "network-programming", "gui"]
+
+[dependencies]
+bytemuck.workspace = true

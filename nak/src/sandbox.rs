@@ -8,6 +8,10 @@ use nak_abi::{HeaderError, NakHeader, OS_PAGE_BYTES, SectionLayout, signed_messa
 
 use crate::layout::ArenaBounds;
 
+mod interpreter;
+#[cfg(test)]
+mod test_support;
+
 const HEADER_BYTES: usize = size_of::<NakHeader>();
 
 /// Size of each of the Lower and Upper Guard Pages around the 4 GB Arena.
@@ -84,7 +88,29 @@ pub enum SandboxTrap {
         size: u32,
         is_write: bool,
     },
+    InvalidCodeTarget(u32),
+    IllegalInstruction(u32),
+    /// `UNIMP`, `EBREAK`, or a `0x0000_0000` word (including the code padding).
+    GuestPanic,
+    /// `ECALL` with this `a7`; Horizon 0 exposes no syscalls.
+    UnsupportedSyscall(u32),
+    OutOfFuel,
 }
+
+/// A trap plus the guest `pc` of the instruction that raised it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GuestFault {
+    pub pc: u32,
+    pub trap: SandboxTrap,
+}
+
+/// Return address the Host plants in `ra`; a guest `ret` to it ends the call.
+// @SECURITY: Never a valid code target (far above `.text`), so only `JALR` can reach it and only
+// the Host can plant it.
+pub const RETURN_SENTINEL_PC: u32 = 0xFFFF_FFFC;
+
+/// Instruction budget of one `render()` call; the value comes from the measurement in Step 3d.
+pub const MAX_FRAME_INSTRUCTIONS: u32 = 50_000_000;
 
 /// One guest instance's 4 GB Arena, reserved `PAGE_NOACCESS` / `PROT_NONE` with only the sections
 /// of its `SectionLayout` committed.
@@ -391,40 +417,10 @@ mod os {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::*;
     use super::*;
     use core::mem::offset_of;
-    use ed25519_dalek::{Signer, SigningKey};
-    use nak_abi::{ARENA_CODE_OFFSET, NAK_ABI_VERSION, NAK_MAGIC, NAK_SIGNED_HEADER_BYTES};
-
-    const TEST_KEY: [u8; 32] = [0x15; 32];
-
-    fn test_header(code_size: u32, rodata_size: u32, data_size: u32) -> NakHeader {
-        NakHeader {
-            magic: NAK_MAGIC,
-            abi_version: NAK_ABI_VERSION,
-            code_size,
-            rodata_size,
-            data_size,
-            stack_size: OS_PAGE_BYTES,
-            frame_arena_size: OS_PAGE_BYTES,
-            pubkey: SigningKey::from_bytes(&TEST_KEY).verifying_key().to_bytes(),
-            ..bytemuck::Zeroable::zeroed()
-        }
-    }
-
-    /// Writes the signature over `signed_message_parts(image)` exactly as `nak-pack` does.
-    fn resign(image: &mut [u8]) {
-        let message = signed_message_parts(image).concat();
-        let signature = SigningKey::from_bytes(&TEST_KEY).sign(&message);
-        image[NAK_SIGNED_HEADER_BYTES..HEADER_BYTES].copy_from_slice(&signature.to_bytes());
-    }
-
-    fn signed_image(header: NakHeader, payload: &[u8]) -> Vec<u8> {
-        let mut image = bytemuck::bytes_of(&header).to_vec();
-        image.extend_from_slice(payload);
-        resign(&mut image);
-        image
-    }
+    use nak_abi::{ARENA_CODE_OFFSET, NAK_SIGNED_HEADER_BYTES};
 
     #[test]
     fn header_verifier_rejects_bad_signatures_unaligned_buffers_and_cap_bypasses() {

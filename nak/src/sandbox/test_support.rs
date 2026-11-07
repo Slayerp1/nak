@@ -1,0 +1,152 @@
+//! Signed test images and a mini `rv32im` assembler shared by the sandbox tests.
+
+use ed25519_dalek::{Signer, SigningKey};
+use nak_abi::{
+    NAK_ABI_VERSION, NAK_MAGIC, NAK_SIGNED_HEADER_BYTES, NakHeader, OS_PAGE_BYTES,
+    signed_message_parts,
+};
+
+use super::HEADER_BYTES;
+use super::interpreter::RA;
+
+const TEST_KEY: [u8; 32] = [0x15; 32];
+
+pub(super) fn test_header(code_size: u32, rodata_size: u32, data_size: u32) -> NakHeader {
+    NakHeader {
+        magic: NAK_MAGIC,
+        abi_version: NAK_ABI_VERSION,
+        code_size,
+        rodata_size,
+        data_size,
+        stack_size: OS_PAGE_BYTES,
+        frame_arena_size: OS_PAGE_BYTES,
+        pubkey: SigningKey::from_bytes(&TEST_KEY).verifying_key().to_bytes(),
+        ..bytemuck::Zeroable::zeroed()
+    }
+}
+
+/// Writes the signature over `signed_message_parts(image)` exactly as `nak-pack` does.
+pub(super) fn resign(image: &mut [u8]) {
+    let message = signed_message_parts(image).concat();
+    let signature = SigningKey::from_bytes(&TEST_KEY).sign(&message);
+    image[NAK_SIGNED_HEADER_BYTES..HEADER_BYTES].copy_from_slice(&signature.to_bytes());
+}
+
+pub(super) fn signed_image(header: NakHeader, payload: &[u8]) -> Vec<u8> {
+    let mut image = bytemuck::bytes_of(&header).to_vec();
+    image.extend_from_slice(payload);
+    resign(&mut image);
+    image
+}
+
+// Mini `rv32im` assembler, cross-checked against LLVM golden words in `interpreter::tests`.
+pub(super) const ZERO: usize = 0;
+pub(super) const T0: usize = 5;
+pub(super) const T1: usize = 6;
+pub(super) const T2: usize = 7;
+pub(super) const S0: usize = 8;
+pub(super) const S1: usize = 9;
+pub(super) const A1: usize = 11;
+pub(super) const A2: usize = 12;
+pub(super) const A3: usize = 13;
+pub(super) const A4: usize = 14;
+pub(super) const A5: usize = 15;
+pub(super) const A6: usize = 16;
+pub(super) const S2: usize = 18;
+pub(super) const S3: usize = 19;
+pub(super) const S4: usize = 20;
+pub(super) const S5: usize = 21;
+pub(super) const S6: usize = 22;
+pub(super) const S7: usize = 23;
+pub(super) const S8: usize = 24;
+pub(super) const S9: usize = 25;
+pub(super) const S10: usize = 26;
+pub(super) const S11: usize = 27;
+pub(super) const T3: usize = 28;
+pub(super) const T4: usize = 29;
+
+pub(super) type Op = (u32, u32);
+// R-type `(funct7, funct3)`.
+pub(super) const ADD: Op = (0x00, 0);
+pub(super) const SUB: Op = (0x20, 0);
+pub(super) const SLT: Op = (0x00, 2);
+pub(super) const SLTU: Op = (0x00, 3);
+pub(super) const SRA: Op = (0x20, 5);
+pub(super) const MUL: Op = (0x01, 0);
+pub(super) const MULH: Op = (0x01, 1);
+pub(super) const MULHSU: Op = (0x01, 2);
+pub(super) const MULHU: Op = (0x01, 3);
+pub(super) const DIV: Op = (0x01, 4);
+pub(super) const DIVU: Op = (0x01, 5);
+pub(super) const REM: Op = (0x01, 6);
+pub(super) const REMU: Op = (0x01, 7);
+// I-type `(opcode, funct3)`; `SRAI` also needs `0x400` in its immediate.
+pub(super) const ADDI: Op = (0x13, 0);
+pub(super) const SLLI: Op = (0x13, 1);
+pub(super) const SRLI: Op = (0x13, 5);
+pub(super) const SRAI: Op = (0x13, 5);
+pub(super) const LB: Op = (0x03, 0);
+pub(super) const LW: Op = (0x03, 2);
+pub(super) const LHU: Op = (0x03, 5);
+pub(super) const JALR: Op = (0x67, 0);
+// S-type / B-type `funct3`, U-type opcodes.
+pub(super) const SH: u32 = 1;
+pub(super) const SW: u32 = 2;
+pub(super) const BEQ: u32 = 0;
+pub(super) const BNE: u32 = 1;
+pub(super) const BLTU: u32 = 6;
+pub(super) const LUI: u32 = 0x37;
+pub(super) const AUIPC: u32 = 0x17;
+pub(super) const NOP: u32 = 0x0000_0013;
+pub(super) const ECALL: u32 = 0x0000_0073;
+pub(super) const EBREAK: u32 = 0x0010_0073;
+pub(super) const UNIMP: u32 = 0xC000_1073;
+pub(super) const FLW_FT0_A0: u32 = 0x0005_2007;
+
+pub(super) const fn r((funct7, funct3): Op, rd: usize, rs1: usize, rs2: usize) -> u32 {
+    funct7 << 25 | (rs2 as u32) << 20 | (rs1 as u32) << 15 | funct3 << 12 | (rd as u32) << 7 | 0x33
+}
+
+pub(super) const fn i((opcode, funct3): Op, rd: usize, rs1: usize, imm: i32) -> u32 {
+    (imm as u32) << 20 | (rs1 as u32) << 15 | funct3 << 12 | (rd as u32) << 7 | opcode
+}
+
+pub(super) const fn s(funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
+    let imm = imm as u32;
+    (imm >> 5) << 25
+        | (rs2 as u32) << 20
+        | (rs1 as u32) << 15
+        | funct3 << 12
+        | (imm & 31) << 7
+        | 0x23
+}
+
+pub(super) const fn b(funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
+    let imm = imm as u32;
+    (imm >> 12 & 1) << 31
+        | (imm >> 5 & 0x3F) << 25
+        | (rs2 as u32) << 20
+        | (rs1 as u32) << 15
+        | funct3 << 12
+        | (imm >> 1 & 0xF) << 8
+        | (imm >> 11 & 1) << 7
+        | 0x63
+}
+
+pub(super) const fn u(opcode: u32, rd: usize, imm20: u32) -> u32 {
+    imm20 << 12 | (rd as u32) << 7 | opcode
+}
+
+pub(super) const fn j(rd: usize, imm: i32) -> u32 {
+    let imm = imm as u32;
+    (imm >> 20 & 1) << 31
+        | (imm >> 1 & 0x3FF) << 21
+        | (imm >> 11 & 1) << 20
+        | (imm >> 12 & 0xFF) << 12
+        | (rd as u32) << 7
+        | 0x6F
+}
+
+pub(super) const fn ret() -> u32 {
+    i(JALR, ZERO, RA, 0)
+}

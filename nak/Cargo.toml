@@ -12,3 +12,10 @@ categories = ["gui", "rendering::engine", "virtualization", "network-programming
 [dependencies]
 nak-abi.workspace = true
 bytemuck.workspace = true
+ed25519-dalek.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

@@ -10,7 +10,12 @@ pub const NAK_ABI_VERSION: u16 = 1;
 
 /// Domain separation prefix prepended to `NakHeader[0..96]` and all payload sections
 /// when computing or verifying the Ed25519 signature.
+// @SECURITY: Binds every signature to the `.nak` v1 format so a signature produced by the same key
+// for another protocol (or a future `nak-v2` layout) can never verify as a `.nak` v1 image.
 pub const NAK_SIG_DOMAIN: &[u8; 7] = b"nak-v1\0";
+
+/// Leading `NakHeader` bytes covered by the signature (every field except `signature` itself).
+pub const NAK_SIGNED_HEADER_BYTES: usize = 96;
 
 /// Default TCP port for `nak://` (`0x15` = 21 repeated: `2121`, or `9000` in dev).
 pub const NAK_DEFAULT_PORT: u16 = 9000;
@@ -94,6 +99,135 @@ pub struct NakHeader {
     pub heap_size: u32,
     pub pubkey: [u8; 32],
     pub signature: [u8; 64],
+}
+
+/// Splits a complete `.nak` image into the 3 chunks whose concatenation is the signed message:
+/// `NAK_SIG_DOMAIN || image[0..96] || image[160..]`.
+///
+/// Panics if `image` is shorter than `size_of::<NakHeader>()`; callers check the length first.
+pub fn signed_message_parts(image: &[u8]) -> [&[u8]; 3] {
+    [
+        NAK_SIG_DOMAIN,
+        &image[..NAK_SIGNED_HEADER_BYTES],
+        &image[core::mem::size_of::<NakHeader>()..],
+    ]
+}
+
+/// Rejection reasons for a `NakHeader` whose sizes violate the protocol caps or alignment rules.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HeaderError {
+    BadMagic,
+    UnsupportedAbiVersion(u16),
+    CodeRodataTooLarge,
+    DataBssTooLarge,
+    InvalidCodeSize(u32),
+    InvalidEntryOffset(u32),
+    InvalidStackSize(u32),
+    InvalidFrameArenaSize(u32),
+    InvalidHeapSize(u32),
+}
+
+/// Byte offsets of every guest section inside the 4 GB Arena, derived only from `NakHeader` sizes.
+///
+/// ```text
+/// 0x0000_0000 .. rodata_offset        Null Guard + .text VMA (code lives in Host memory)
+/// rodata_offset .. +rodata_size       .rodata (read-only)
+/// [4 KB guard]
+/// data_offset .. +data_bss_size       .data then .bss (read-write)
+/// [4 KB guard]
+/// stack_offset .. stack_top           Call Stack (sp starts at stack_top)
+/// [4 KB guard]
+/// frame_arena_offset .. +size         Ephemeral Frame Arena (FrameContext at the start)
+/// [4 KB guard]
+/// heap_offset .. +heap_size           Persistent App Heap
+/// ```
+// @INVARIANT: `.rodata` and `.data` VMAs are baked into guest code by the linker (`AUIPC`), so
+// `nak-pack` must link `.rodata` at `rodata_offset`, `.data` at `data_offset`, and `.bss` at exactly
+// `data_offset + data_size`. This function is the single source of truth for both sides.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SectionLayout {
+    pub entry_pc: u32,
+    pub code_size: u32,
+    pub rodata_offset: u32,
+    pub rodata_size: u32,
+    pub data_offset: u32,
+    pub data_size: u32,
+    pub data_bss_size: u32,
+    pub stack_offset: u32,
+    pub stack_top: u32,
+    pub frame_arena_offset: u32,
+    pub frame_arena_size: u32,
+    pub heap_offset: u32,
+    pub heap_size: u32,
+}
+
+impl SectionLayout {
+    /// Validates every size cap and alignment rule of `h`, then computes the section offsets.
+    pub const fn from_header(h: &NakHeader) -> Result<Self, HeaderError> {
+        if !matches!(h.magic, NAK_MAGIC) {
+            return Err(HeaderError::BadMagic);
+        }
+        if h.abi_version != NAK_ABI_VERSION {
+            return Err(HeaderError::UnsupportedAbiVersion(h.abi_version));
+        }
+        // @SECURITY: Sums in `u64` so `code_size = 0xFFFF_F000, rodata_size = 0x2000` cannot wrap
+        // a `u32` addition below the cap.
+        if (h.code_size as u64) + (h.rodata_size as u64) > MAX_CODE_RODATA_SIZE as u64 {
+            return Err(HeaderError::CodeRodataTooLarge);
+        }
+        if (h.data_size as u64) + (h.bss_size as u64) > MAX_DATA_BSS_SIZE as u64 {
+            return Err(HeaderError::DataBssTooLarge);
+        }
+        if h.code_size < 4 || h.code_size & 3 != 0 {
+            return Err(HeaderError::InvalidCodeSize(h.code_size));
+        }
+        if h.entry_offset >= h.code_size || h.entry_offset & 3 != 0 {
+            return Err(HeaderError::InvalidEntryOffset(h.entry_offset));
+        }
+        if !is_page_multiple_in(h.stack_size, OS_PAGE_BYTES, MAX_STACK_SIZE) {
+            return Err(HeaderError::InvalidStackSize(h.stack_size));
+        }
+        if !is_page_multiple_in(h.frame_arena_size, OS_PAGE_BYTES, MAX_FRAME_ARENA_SIZE) {
+            return Err(HeaderError::InvalidFrameArenaSize(h.frame_arena_size));
+        }
+        if !is_page_multiple_in(h.heap_size, 0, MAX_HEAP_SIZE) {
+            return Err(HeaderError::InvalidHeapSize(h.heap_size));
+        }
+
+        // @INVARIANT: The caps above bound every offset below `2^27`, so this `u32` arithmetic cannot
+        // overflow (proven at compile time by the worst-case header in the contract block).
+        let rodata_offset = align_up_page(ARENA_CODE_OFFSET + h.code_size);
+        let data_offset = rodata_offset + align_up_page(h.rodata_size) + OS_PAGE_BYTES;
+        let data_bss_size = h.data_size + h.bss_size;
+        let stack_offset = data_offset + align_up_page(data_bss_size) + OS_PAGE_BYTES;
+        let stack_top = stack_offset + h.stack_size;
+        let frame_arena_offset = stack_top + OS_PAGE_BYTES;
+        let heap_offset = frame_arena_offset + h.frame_arena_size + OS_PAGE_BYTES;
+
+        Ok(Self {
+            entry_pc: ARENA_CODE_OFFSET + h.entry_offset,
+            code_size: h.code_size,
+            rodata_offset,
+            rodata_size: h.rodata_size,
+            data_offset,
+            data_size: h.data_size,
+            data_bss_size,
+            stack_offset,
+            stack_top,
+            frame_arena_offset,
+            frame_arena_size: h.frame_arena_size,
+            heap_offset,
+            heap_size: h.heap_size,
+        })
+    }
+}
+
+const fn align_up_page(x: u32) -> u32 {
+    (x + (OS_PAGE_BYTES - 1)) & !(OS_PAGE_BYTES - 1)
+}
+
+const fn is_page_multiple_in(size: u32, min: u32, max: u32) -> bool {
+    size >= min && size <= max && size.is_multiple_of(OS_PAGE_BYTES)
 }
 
 /// Shared 64-byte input/output header always located at Arena offset `0x0000_0000`.
@@ -215,7 +349,7 @@ const _: () = {
     assert!(size_of::<NakHeader>() == 160);
     assert!(align_of::<NakHeader>() == 32);
     assert!(offset_of!(NakHeader, pubkey) == CPU_CACHE_LINE_BYTES);
-    assert!(offset_of!(NakHeader, signature) == 96);
+    assert!(offset_of!(NakHeader, signature) == NAK_SIGNED_HEADER_BYTES);
 
     // 2. NakLimitsSection: 12B ELF metadata section.
     assert!(size_of::<NakLimitsSection>() == 12);
@@ -240,4 +374,29 @@ const _: () = {
     assert!(align_of::<GpuPrimitive>() == 16);
     assert!(offset_of!(GpuPrimitive, kind_and_offset) == 40);
     assert!(offset_of!(GpuPrimitive, border_width) == 44);
+
+    // 6. SectionLayout: the worst-case header (every cap maxed, worst 4 KB rounding of code/rodata)
+    // evaluates without `u32` overflow and keeps the whole layout below `2^27`.
+    let max_header = NakHeader {
+        magic: NAK_MAGIC,
+        abi_version: NAK_ABI_VERSION,
+        flags: 0,
+        permissions: 0,
+        app_version: 0,
+        app_id: [0; 16],
+        entry_offset: 0,
+        code_size: 4,
+        rodata_size: MAX_CODE_RODATA_SIZE - 4,
+        data_size: MAX_DATA_BSS_SIZE,
+        bss_size: 0,
+        stack_size: MAX_STACK_SIZE,
+        frame_arena_size: MAX_FRAME_ARENA_SIZE,
+        heap_size: MAX_HEAP_SIZE,
+        pubkey: [0; 32],
+        signature: [0; 64],
+    };
+    match SectionLayout::from_header(&max_header) {
+        Ok(l) => assert!((l.heap_offset as u64) + (l.heap_size as u64) < (1 << 27)),
+        Err(_) => panic!("worst-case header must pass validation"),
+    }
 };

@@ -14,6 +14,8 @@ pub const MAX_ATLAS_BYTE_OFFSET: u64 = 0x0100_0000;
 pub struct ArenaBounds {
     pub rodata_offset: u32,
     pub rodata_size: u32,
+    pub data_offset: u32,
+    pub data_bss_size: u32,
     pub frame_arena_offset: u32,
     pub frame_arena_size: u32,
     pub heap_offset: u32,
@@ -29,10 +31,12 @@ impl ArenaBounds {
     ) -> Result<(), LayoutError> {
         let len = arena_len as u64;
         let rodata_end = (self.rodata_offset as u64) + (self.rodata_size as u64);
+        let data_end = (self.data_offset as u64) + (self.data_bss_size as u64);
         let frame_end = (self.frame_arena_offset as u64) + (self.frame_arena_size as u64);
         let heap_end = (self.heap_offset as u64) + (self.heap_size as u64);
 
         if rodata_end > len
+            || data_end > len
             || frame_end > len
             || heap_end > len
             || (self.frame_arena_size as usize) < size_of::<FrameContext>()
@@ -63,12 +67,17 @@ impl ArenaBounds {
         }
         let rodata_start = self.rodata_offset as u64;
         let rodata_end = rodata_start + (self.rodata_size as u64);
+        let data_start = self.data_offset as u64;
+        let data_end = data_start + (self.data_bss_size as u64);
         let frame_end = (self.frame_arena_offset as u64) + (self.frame_arena_size as u64);
         let frame_tail_start = frame_end.saturating_sub(frame_bytes_used as u64);
         let heap_start = self.heap_offset as u64;
         let heap_end = heap_start + (self.heap_size as u64);
 
+        // @SECURITY: The Call Stack is deliberately excluded: its bytes are dead once `render()`
+        // returns, so a slice there could only reference stale or attacker-recycled memory.
         (start >= rodata_start && end <= rodata_end)
+            || (start >= data_start && end <= data_end)
             || (start >= frame_tail_start && end <= frame_end)
             || (start >= heap_start && end <= heap_end)
     }
@@ -1048,6 +1057,8 @@ mod tests {
         let bounds = ArenaBounds {
             rodata_offset: ARENA_CODE_OFFSET,
             rodata_size: 4096,
+            data_offset: 0,
+            data_bss_size: 0,
             frame_arena_offset: 0x0000_2000,
             frame_arena_size: 64 * 1024,
             heap_offset: 0x0001_2000,

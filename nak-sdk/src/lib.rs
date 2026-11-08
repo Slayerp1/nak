@@ -56,7 +56,9 @@ impl Ui {
         if addr < read_bss_end() || addr >= self.high {
             return self.emit(style, addr, text.len() as u32);
         }
-        if self.overflow || text.len() > (self.high - self.low) as usize {
+        if self.overflow
+            || text.len() > (self.high - self.low).saturating_sub(ELEMENT_BYTES) as usize
+        {
             self.overflow = true;
             return self.respond(style.id);
         }
@@ -68,12 +70,13 @@ impl Ui {
     }
 
     pub fn text_fmt(&mut self, style: Style, args: fmt::Arguments<'_>) -> Response {
-        if self.overflow {
+        if self.overflow || self.high - self.low < ELEMENT_BYTES {
+            self.overflow = true;
             return self.respond(style.id);
         }
         let mut writer = ArenaWriter {
             start: self.low,
-            end: self.high,
+            end: self.high - ELEMENT_BYTES,
             written: 0,
         };
         if fmt::write(&mut writer, args).is_err() {
@@ -81,9 +84,6 @@ impl Ui {
             return self.respond(style.id);
         }
         let len = writer.written;
-        if len == 0 {
-            return self.emit(style, 0, 0);
-        }
         self.high -= len;
         // @SAFETY ArenaWriter kept both ranges inside the free part of the committed Frame Arena and copy tolerates the overlap
         unsafe { ptr::copy(locate(self.low), locate(self.high), len as usize) };
@@ -280,18 +280,16 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
         clicked_id: frame.clicked_id,
     };
     render(&mut ui, &frame);
-    let finished = FrameContext {
-        element_count: ui.count,
-        frame_bytes_used: arena_end - ui.high,
-        status_flags: if ui.overflow {
+    // @SAFETY ctx is the same FrameContext read above and render holds no reference into it
+    unsafe {
+        (*ctx).element_count = ui.count;
+        (*ctx).frame_bytes_used = arena_end - ui.high;
+        (*ctx).status_flags = if ui.overflow {
             FRAME_STATUS_ARENA_OVERFLOW
         } else {
             0
-        },
-        ..frame
-    };
-    // @SAFETY ctx is the same FrameContext read above and render holds no reference into it
-    unsafe { ctx.write(finished) };
+        };
+    }
 }
 
 /// FNV-1a 64 of `name`, with 0 mapped to 1 because the Host hit tests only elements whose id is not 0.

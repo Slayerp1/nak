@@ -11,3 +11,6 @@ categories = ["no-std", "data-structures", "network-programming", "gui"]
 
 [dependencies]
 bytemuck.workspace = true
+
+[lints]
+workspace = true

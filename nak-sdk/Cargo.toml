@@ -11,3 +11,6 @@ categories = ["gui", "no-std", "rendering"]
 
 [dependencies]
 nak-abi.workspace = true
+
+[lints]
+workspace = true

@@ -12,3 +12,6 @@ categories = ["command-line-utilities", "development-tools::build-utils", "crypt
 [dependencies]
 nak-abi.workspace = true
 bytemuck.workspace = true
+
+[lints]
+workspace = true

@@ -91,11 +91,13 @@ pub const PRIM_KIND_ICON_RGBA: u32 = 2;
 /// Standalone SDF drop shadow (uses `bg_color` for shadow color/alpha).
 pub const PRIM_KIND_SHADOW: u32 = 3;
 
-/// Optional 12-byte structure placed in the `.nak_limits` ELF section by `nak_main!`
-/// so `nak-pack` can extract per-app runtime sizing overrides automatically from the ELF.
+/// App identity and runtime sizes that `nak_main!` places in the non-alloc `.nak_manifest` ELF section for `nak-pack`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
-pub struct NakLimitsSection {
+pub struct NakManifestSection {
+    pub app_id: [u8; 16],
+    pub app_version: u32,
+    pub permissions: u32,
     pub stack_size: u32,
     pub frame_arena_size: u32,
     pub heap_size: u32,
@@ -347,9 +349,9 @@ const _: () = {
     assert!(offset_of!(NakHeader, pubkey) == CPU_CACHE_LINE_BYTES);
     assert!(offset_of!(NakHeader, signature) == NAK_SIGNED_HEADER_BYTES);
 
-    // 2. NakLimitsSection: 12B ELF metadata section.
-    assert!(size_of::<NakLimitsSection>() == 12);
-    assert!(align_of::<NakLimitsSection>() == 4);
+    // 2. NakManifestSection is the 36B ELF metadata section that nak-pack reads unaligned.
+    assert!(size_of::<NakManifestSection>() == 36);
+    assert!(align_of::<NakManifestSection>() == 4);
 
     // 3. FrameContext: Exactly 1 L1 cache line (64B), 64B-aligned at frame_arena_offset (passed in a0).
     assert!(size_of::<FrameContext>() == CPU_CACHE_LINE_BYTES);

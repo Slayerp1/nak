@@ -2,8 +2,16 @@ use std::env;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use crate::pipeline::read_guest_elf;
+use crate::sandbox::test_support::{TEST_KEY, signed_image, test_header};
+use crate::sandbox::verify_nak;
+
 const SAMPLES_VARIABLE: &str = "NAK_MEASURE_SAMPLES";
 const DEFAULT_SAMPLES: usize = 10;
+const MEASURED_HELLO_VERIFICATIONS: u64 = 100;
+const MEASURED_LARGE_VERIFICATIONS: u64 = 10;
+const LARGE_RODATA_BYTES: u32 = 4 * 1024 * 1024;
+const LARGE_DATA_BYTES: u32 = 200 * 1024;
 
 /// `run` returns the units of work it did. `NAK_MEASURE_SAMPLES=0` skips every run, so the process
 /// does only the setup around the call. That is the floor `scripts/measure-counters.sh` subtracts.
@@ -50,4 +58,31 @@ fn read_sample_count() -> usize {
             .parse()
             .unwrap_or_else(|_| panic!("{SAMPLES_VARIABLE} must be a count, found {value:?}"))
     })
+}
+
+#[test]
+#[ignore]
+fn measure_verify_nak_hello() {
+    let image = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap().image;
+    let name = format!("verify_nak, hello.nak of {} bytes", image.len());
+    measure(&name, "verification", || {
+        for _ in 0..MEASURED_HELLO_VERIFICATIONS {
+            verify_nak(black_box(&image)).unwrap();
+        }
+        MEASURED_HELLO_VERIFICATIONS
+    });
+}
+
+#[test]
+#[ignore]
+fn measure_verify_nak_4mb() {
+    let payload = vec![0; 4 + (LARGE_RODATA_BYTES + LARGE_DATA_BYTES) as usize];
+    let image = signed_image(test_header(4, LARGE_RODATA_BYTES, LARGE_DATA_BYTES), &payload);
+    let name = format!("verify_nak, synthetic image of {} bytes", image.len());
+    measure(&name, "verification", || {
+        for _ in 0..MEASURED_LARGE_VERIFICATIONS {
+            verify_nak(black_box(&image)).unwrap();
+        }
+        MEASURED_LARGE_VERIFICATIONS
+    });
 }

@@ -1,0 +1,255 @@
+use std::fs;
+use std::mem::offset_of;
+use std::path::Path;
+use std::process::Command;
+
+use crate::layout::tests::DeterministicAtlas;
+use crate::layout::{ClipRect, LayoutSolver};
+use crate::sandbox::test_support::TEST_KEY;
+use crate::sandbox::{NakInstance, NakVerifyError, verify_nak};
+use nak_abi::{
+    ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, FRAME_ELEMENTS_OFFSET, FRAME_STATUS_ARENA_OVERFLOW,
+    FrameContext, NakHeader, NakManifestSection, OS_PAGE_BYTES, SectionLayout, UiElement,
+};
+
+const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
+const GUEST_BIN_DIR: &str = "target/riscv32im-unknown-none-elf/release";
+const HEADER_BYTES: usize = size_of::<NakHeader>();
+const E_SHOFF: usize = 32;
+const E_SHNUM: usize = 48;
+const E_SHSTRNDX: usize = 50;
+const SECTION_HEADER_BYTES: usize = 40;
+const SH_OFFSET: usize = 16;
+const SH_SIZE: usize = 20;
+
+pub(crate) fn build_guests() {
+    let output = Command::new(env!("CARGO"))
+        .current_dir(GUESTS_DIR)
+        .args(["build", "--release", "--offline"])
+        .env("CARGO_INCREMENTAL", "0")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_BUILD_TARGET")
+        .output()
+        .expect("spawn cargo for the guests workspace");
+    assert!(
+        output.status.success(),
+        "guest build failed\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+pub(crate) fn read_guest_elf(name: &str) -> Vec<u8> {
+    fs::read(Path::new(GUESTS_DIR).join(GUEST_BIN_DIR).join(name))
+        .expect("read the guest ELF, build guests/ first")
+}
+
+fn render_frame(
+    instance: &mut NakInstance,
+    solver: &mut LayoutSolver,
+    ctx: FrameContext,
+) -> FrameContext {
+    instance.run_render(ctx).expect("the frame renders");
+    let view = instance.view();
+    solver
+        .capture_and_validate_pass0(&view)
+        .expect("the frame passes Pass 0");
+    view.read_frame_context()
+}
+
+fn read_element_text(instance: &NakInstance, solver: &LayoutSolver, index: usize) -> String {
+    let view = instance.view();
+    let element = solver.elements()[index];
+    let frame_bytes_used = view.read_frame_context().frame_bytes_used;
+    let bytes = view
+        .slice(element.text_offset, element.text_len, frame_bytes_used)
+        .expect("the text slice is readable");
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn find_section_header(elf: &[u8], name: &str) -> usize {
+    let shoff = read_u32(elf, E_SHOFF) as usize;
+    let shnum = usize::from(read_u16(elf, E_SHNUM));
+    let shstrndx = usize::from(read_u16(elf, E_SHSTRNDX));
+    let header_at = |i: usize| shoff + i * SECTION_HEADER_BYTES;
+    let names = read_u32(elf, header_at(shstrndx) + SH_OFFSET) as usize;
+    (0..shnum)
+        .map(header_at)
+        .find(|&at| {
+            let start = names + read_u32(elf, at) as usize;
+            elf[start..].starts_with(name.as_bytes()) && elf[start + name.len()] == 0
+        })
+        .unwrap_or_else(|| panic!("the ELF has no {name} section"))
+}
+
+fn read_section_size(elf: &[u8], name: &str) -> u32 {
+    read_u32(elf, find_section_header(elf, name) + SH_SIZE)
+}
+
+fn read_section_bytes<'a>(elf: &'a [u8], name: &str) -> &'a [u8] {
+    let at = find_section_header(elf, name);
+    let offset = read_u32(elf, at + SH_OFFSET) as usize;
+    &elf[offset..offset + read_u32(elf, at + SH_SIZE) as usize]
+}
+
+fn read_u32(elf: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(elf[at..at + 4].try_into().unwrap())
+}
+
+fn read_u16(elf: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(elf[at..at + 2].try_into().unwrap())
+}
+
+fn round_to_page(size: u32) -> u32 {
+    size.next_multiple_of(OS_PAGE_BYTES)
+}
+
+#[test]
+fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_zero_copy_text() {
+    build_guests();
+    let elf = read_guest_elf("hello");
+    let packed = nak_pack::pack(&elf, &TEST_KEY).expect("pack the hello ELF");
+    let image = &packed.image;
+
+    let verified = verify_nak(image).expect("the packed image verifies");
+    let header: NakHeader = bytemuck::pod_read_unaligned(&image[..HEADER_BYTES]);
+    let manifest: NakManifestSection =
+        bytemuck::pod_read_unaligned(read_section_bytes(&elf, ".nak_manifest"));
+    assert_eq!(
+        (header.app_id, header.app_version, header.permissions),
+        (manifest.app_id, manifest.app_version, manifest.permissions)
+    );
+    assert_eq!(
+        (header.stack_size, header.frame_arena_size, header.heap_size),
+        (
+            round_to_page(manifest.stack_size),
+            round_to_page(manifest.frame_arena_size),
+            round_to_page(manifest.heap_size)
+        )
+    );
+    assert_eq!(
+        (header.code_size, header.rodata_size, header.bss_size),
+        (
+            read_section_size(&elf, ".text"),
+            read_section_size(&elf, ".rodata"),
+            read_section_size(&elf, ".bss")
+        )
+    );
+    let layout = SectionLayout::from_header(&header).unwrap();
+    let mut instance = NakInstance::new(&verified).expect("create the sandbox");
+    let mut solver = LayoutSolver::new();
+    let viewport = FrameContext {
+        viewport_w: 800,
+        viewport_h: 600,
+        ..FrameContext::default()
+    };
+
+    let frame = render_frame(&mut instance, &mut solver, viewport);
+    assert_eq!(frame.status_flags, 0);
+    let mut atlas = DeterministicAtlas::default();
+    let mut primitives = Vec::new();
+    solver
+        .solve(
+            ClipRect::from_viewport(0, 0, 800, 600),
+            0,
+            0,
+            0,
+            Some(&instance.view()),
+            &mut atlas,
+            &mut primitives,
+        )
+        .expect("frame 1 lays out");
+    assert!(!primitives.is_empty());
+    let elements = solver.elements();
+    assert_eq!(elements.len(), 5);
+    let (greeting, clicks, letter) = (elements[1], elements[3], elements[4]);
+    let button_id = elements[2].id;
+    assert_ne!(button_id, 0);
+    let tail_offset = frame.frame_arena_offset + frame.frame_arena_size - frame.frame_bytes_used;
+    assert!(
+        (layout.rodata_offset..layout.rodata_offset + layout.rodata_size)
+            .contains(&greeting.text_offset)
+    );
+    assert_eq!(frame.frame_bytes_used, clicks.text_len + letter.text_len);
+    assert!(clicks.text_offset >= tail_offset);
+    assert!(letter.text_offset >= tail_offset);
+    assert_eq!(read_element_text(&instance, &solver, 1), "hello from nak");
+    assert_eq!(read_element_text(&instance, &solver, 3), "clicks: 0");
+    assert_eq!(read_element_text(&instance, &solver, 4), "A");
+
+    let click = FrameContext {
+        clicked_id: button_id,
+        ..viewport
+    };
+    render_frame(&mut instance, &mut solver, click);
+    assert_eq!(read_element_text(&instance, &solver, 3), "clicks: 1");
+    assert_eq!(read_element_text(&instance, &solver, 4), "B");
+    render_frame(&mut instance, &mut solver, viewport);
+    assert_eq!(read_element_text(&instance, &solver, 3), "clicks: 1");
+
+    let mut tampered = image.clone();
+    tampered[HEADER_BYTES - 1] ^= 1;
+    assert_eq!(verify_nak(&tampered).err(), Some(NakVerifyError::BadSignature));
+    let mut tampered = image.clone();
+    tampered[HEADER_BYTES + header.code_size as usize] ^= 1;
+    assert_eq!(verify_nak(&tampered).err(), Some(NakVerifyError::BadSignature));
+    let mut tampered = image.clone();
+    let code_size = offset_of!(NakHeader, code_size);
+    tampered[code_size..code_size + 4].copy_from_slice(&(header.code_size + 4).to_le_bytes());
+    assert_eq!(
+        verify_nak(&tampered).err(),
+        Some(NakVerifyError::LengthMismatch {
+            expected: image.len() as u64 + 4,
+            actual: image.len() as u64,
+        })
+    );
+
+    let entry = packed
+        .symbols
+        .iter()
+        .find(|s| s.name == "nak_render")
+        .expect("nak_render is in the symbols");
+    assert_eq!(entry.addr, ARENA_CODE_OFFSET + header.entry_offset);
+}
+
+#[test]
+fn stress_guest_overflows_the_frame_arena_cleanly_and_keeps_its_heap_counter_across_frames() {
+    build_guests();
+    let elf = read_guest_elf("stress");
+    let packed = nak_pack::pack(&elf, &TEST_KEY).expect("pack the stress ELF");
+    let verified = verify_nak(&packed.image).expect("the packed image verifies");
+    let header: NakHeader = bytemuck::pod_read_unaligned(&packed.image[..HEADER_BYTES]);
+    let manifest: NakManifestSection =
+        bytemuck::pod_read_unaligned(read_section_bytes(&elf, ".nak_manifest"));
+    assert_eq!(header.frame_arena_size, round_to_page(manifest.frame_arena_size));
+    assert_ne!(header.frame_arena_size, DEFAULT_FRAME_ARENA_SIZE);
+    let layout = SectionLayout::from_header(&header).unwrap();
+    let mut instance = NakInstance::new(&verified).expect("create the sandbox");
+    let mut solver = LayoutSolver::new();
+    let viewport = FrameContext {
+        viewport_w: 800,
+        viewport_h: 600,
+        ..FrameContext::default()
+    };
+
+    let frame = render_frame(&mut instance, &mut solver, viewport);
+    assert_ne!(frame.status_flags & FRAME_STATUS_ARENA_OVERFLOW, 0);
+    assert_eq!(
+        frame.element_count,
+        (frame.frame_arena_size - FRAME_ELEMENTS_OFFSET - frame.frame_bytes_used)
+            / size_of::<UiElement>() as u32
+    );
+    let text = read_element_text(&instance, &solver, 0);
+    let addr = text
+        .strip_prefix("frames: 1 at 0x")
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        .unwrap_or_else(|| panic!("unexpected first frame text {text:?}"));
+    assert!((layout.heap_offset..layout.heap_offset + layout.heap_size).contains(&addr));
+
+    render_frame(&mut instance, &mut solver, viewport);
+    assert_eq!(
+        read_element_text(&instance, &solver, 0),
+        format!("frames: 2 at {addr:#x}")
+    );
+}

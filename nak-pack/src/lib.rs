@@ -1,0 +1,486 @@
+use bytemuck::{Pod, Zeroable};
+use ed25519_dalek::{Signer, SigningKey};
+
+use nak_abi::{
+    ARENA_CODE_OFFSET, HeaderError, NAK_ABI_VERSION, NAK_MAGIC, NAK_SIGNED_HEADER_BYTES, NakHeader,
+    NakManifestSection, OS_PAGE_BYTES, SectionLayout, signed_message_parts,
+};
+
+const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
+const ELFCLASS32: u8 = 1;
+const ELFDATA2LSB: u8 = 1;
+const EM_RISCV: u16 = 243;
+const EF_RISCV_RVC: u32 = 0x1;
+const EF_RISCV_FLOAT_ABI: u32 = 0x6;
+const SHT_SYMTAB: u32 = 2;
+const SHT_NOBITS: u32 = 8;
+const SHF_ALLOC: u32 = 0x2;
+const STT_FUNC: u8 = 2;
+const ALLOC_SECTIONS: [&[u8]; 4] = [b".text", b".rodata", b".data", b".bss"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symbol {
+    pub addr: u32,
+    pub size: u32,
+    pub name: String,
+}
+
+pub struct Packed {
+    pub image: Vec<u8>,
+    pub symbols: Vec<Symbol>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackError {
+    NotElf32Le,
+    NotRiscv,
+    CompressedInstructions,
+    FloatAbi,
+    UnknownAllocSection(String),
+    MissingSection(&'static str),
+    MissingManifest,
+    MalformedElf(&'static str),
+    ManifestSize(usize),
+    DuplicateSection(&'static str),
+    InvalidEntry(u32),
+    Header(HeaderError),
+    LayoutMismatch {
+        section: &'static str,
+        elf: u32,
+        header: u32,
+    },
+}
+
+/// The ELF must be linked with the `link.x` of `nak-sdk`, or the layout cross-check rejects it.
+pub fn pack(elf: &[u8], key: &[u8; 32]) -> Result<Packed, PackError> {
+    let guest = read_elf32(elf)?;
+    let signing_key = SigningKey::from_bytes(key);
+    let header = build_header(&guest, signing_key.verifying_key().to_bytes())?;
+    Ok(Packed {
+        image: build_image(&header, &guest, &signing_key),
+        symbols: guest.symbols,
+    })
+}
+
+/// Panics when the operating system random number generator fails.
+pub fn generate_key() -> [u8; 32] {
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).expect("the operating system random number generator failed");
+    key
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct Elf32Ehdr {
+    e_ident: [u8; 16],
+    e_type: u16,
+    e_machine: u16,
+    e_version: u32,
+    e_entry: u32,
+    e_phoff: u32,
+    e_shoff: u32,
+    e_flags: u32,
+    e_ehsize: u16,
+    e_phentsize: u16,
+    e_phnum: u16,
+    e_shentsize: u16,
+    e_shnum: u16,
+    e_shstrndx: u16,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct Elf32Shdr {
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u32,
+    sh_addr: u32,
+    sh_offset: u32,
+    sh_size: u32,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u32,
+    sh_entsize: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct Elf32Sym {
+    st_name: u32,
+    st_value: u32,
+    st_size: u32,
+    st_info: u8,
+    st_other: u8,
+    st_shndx: u16,
+}
+
+#[derive(Copy, Clone)]
+struct Section<'a> {
+    addr: u32,
+    size: u32,
+    bytes: &'a [u8],
+}
+
+struct GuestElf<'a> {
+    entry: u32,
+    text: Section<'a>,
+    rodata: Option<Section<'a>>,
+    data: Option<Section<'a>>,
+    bss: Option<Section<'a>>,
+    manifest: NakManifestSection,
+    symbols: Vec<Symbol>,
+}
+
+fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
+    let ehdr_bytes = elf
+        .get(..size_of::<Elf32Ehdr>())
+        .ok_or(PackError::NotElf32Le)?;
+    let ehdr: Elf32Ehdr = bytemuck::pod_read_unaligned(ehdr_bytes);
+    if ehdr.e_ident[..4] != ELF_MAGIC
+        || ehdr.e_ident[4] != ELFCLASS32
+        || ehdr.e_ident[5] != ELFDATA2LSB
+    {
+        return Err(PackError::NotElf32Le);
+    }
+    if ehdr.e_machine != EM_RISCV {
+        return Err(PackError::NotRiscv);
+    }
+    if ehdr.e_flags & EF_RISCV_RVC != 0 {
+        return Err(PackError::CompressedInstructions);
+    }
+    if ehdr.e_flags & EF_RISCV_FLOAT_ABI != 0 {
+        return Err(PackError::FloatAbi);
+    }
+    if usize::from(ehdr.e_shentsize) != size_of::<Elf32Shdr>() {
+        return Err(PackError::MalformedElf("section entry size"));
+    }
+
+    let headers = (0..usize::from(ehdr.e_shnum))
+        .map(|i| {
+            let at = ehdr.e_shoff as usize + i * size_of::<Elf32Shdr>();
+            read_pod(elf, at, "section table")
+        })
+        .collect::<Result<Vec<Elf32Shdr>, _>>()?;
+    let names = headers
+        .get(usize::from(ehdr.e_shstrndx))
+        .ok_or(PackError::MalformedElf("section index"))
+        .and_then(|h| read_section(elf, h))?
+        .bytes;
+
+    let (mut text, mut rodata, mut data, mut bss) = (None, None, None, None);
+    let mut manifest = None;
+    let mut symbols = Vec::new();
+    for h in &headers {
+        let name = read_name(names, h.sh_name, "string table")?;
+        if h.sh_flags & SHF_ALLOC != 0 && !ALLOC_SECTIONS.contains(&name) {
+            return Err(PackError::UnknownAllocSection(
+                String::from_utf8_lossy(name).into_owned(),
+            ));
+        }
+        let (slot, section) = match name {
+            b".text" => (&mut text, ".text"),
+            b".rodata" => (&mut rodata, ".rodata"),
+            b".data" => (&mut data, ".data"),
+            b".bss" => (&mut bss, ".bss"),
+            b".nak_manifest" => (&mut manifest, ".nak_manifest"),
+            _ => {
+                if h.sh_type == SHT_SYMTAB {
+                    let strings = headers
+                        .get(h.sh_link as usize)
+                        .ok_or(PackError::MalformedElf("section index"))
+                        .and_then(|s| read_section(elf, s))?;
+                    symbols = collect_functions(read_section(elf, h)?.bytes, strings.bytes)?;
+                }
+                continue;
+            }
+        };
+        if slot.is_some() {
+            return Err(PackError::DuplicateSection(section));
+        }
+        *slot = Some(read_section(elf, h)?);
+    }
+
+    let text = text.ok_or(PackError::MissingSection(".text"))?;
+    let manifest = manifest.ok_or(PackError::MissingManifest)?;
+    if manifest.size as usize != size_of::<NakManifestSection>() {
+        return Err(PackError::ManifestSize(manifest.size as usize));
+    }
+    if manifest.bytes.len() != size_of::<NakManifestSection>() {
+        return Err(PackError::MalformedElf("manifest bytes"));
+    }
+    let entry = ehdr.e_entry;
+    if entry & 3 != 0
+        || entry < text.addr
+        || u64::from(entry) >= u64::from(text.addr) + u64::from(text.size)
+    {
+        return Err(PackError::InvalidEntry(entry));
+    }
+    Ok(GuestElf {
+        entry,
+        text,
+        rodata,
+        data,
+        bss,
+        manifest: bytemuck::pod_read_unaligned(manifest.bytes),
+        symbols,
+    })
+}
+
+fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32]) -> Result<NakHeader, PackError> {
+    check_vma(".text", guest.text.addr, ARENA_CODE_OFFSET)?;
+    let m = guest.manifest;
+    let data_size = match (guest.data, guest.bss) {
+        (Some(data), Some(bss)) => bss.addr.saturating_sub(data.addr).max(data.size),
+        (Some(data), None) => data.size,
+        (None, _) => 0,
+    };
+    let header = NakHeader {
+        magic: NAK_MAGIC,
+        abi_version: NAK_ABI_VERSION,
+        flags: 0,
+        permissions: m.permissions,
+        app_version: m.app_version,
+        app_id: m.app_id,
+        entry_offset: guest.entry - ARENA_CODE_OFFSET,
+        code_size: guest.text.size,
+        rodata_size: guest.rodata.map_or(0, |s| s.size),
+        data_size,
+        bss_size: guest.bss.map_or(0, |s| s.size),
+        stack_size: round_up_to_page(m.stack_size),
+        frame_arena_size: round_up_to_page(m.frame_arena_size),
+        heap_size: round_up_to_page(m.heap_size),
+        pubkey,
+        signature: [0; 64],
+    };
+    let layout = SectionLayout::from_header(&header).map_err(PackError::Header)?;
+    if let Some(rodata) = guest.rodata {
+        check_vma(".rodata", rodata.addr, layout.rodata_offset)?;
+    }
+    if let Some(data) = guest.data {
+        check_vma(".data", data.addr, layout.data_offset)?;
+    }
+    if let Some(bss) = guest.bss {
+        check_vma(".bss", bss.addr, layout.data_offset + data_size)?;
+    }
+    Ok(header)
+}
+
+fn build_image(header: &NakHeader, guest: &GuestElf<'_>, key: &SigningKey) -> Vec<u8> {
+    let text_end = size_of::<NakHeader>() + header.code_size as usize;
+    let rodata_end = text_end + header.rodata_size as usize;
+    let data_end = rodata_end + header.data_size as usize;
+    let mut image = Vec::with_capacity(data_end);
+    image.extend_from_slice(bytemuck::bytes_of(header));
+    image.extend_from_slice(guest.text.bytes);
+    image.resize(text_end, 0);
+    if let Some(rodata) = guest.rodata {
+        image.extend_from_slice(rodata.bytes);
+    }
+    image.resize(rodata_end, 0);
+    if let Some(data) = guest.data {
+        image.extend_from_slice(data.bytes);
+    }
+    image.resize(data_end, 0);
+    let signature = key.sign(&signed_message_parts(&image).concat());
+    image[NAK_SIGNED_HEADER_BYTES..size_of::<NakHeader>()].copy_from_slice(&signature.to_bytes());
+    image
+}
+
+fn check_vma(section: &'static str, elf: u32, header: u32) -> Result<(), PackError> {
+    if elf == header {
+        Ok(())
+    } else {
+        Err(PackError::LayoutMismatch {
+            section,
+            elf,
+            header,
+        })
+    }
+}
+
+fn collect_functions(symtab: &[u8], strings: &[u8]) -> Result<Vec<Symbol>, PackError> {
+    let mut functions = Vec::new();
+    for entry in symtab.as_chunks::<{ size_of::<Elf32Sym>() }>().0 {
+        let sym: Elf32Sym = bytemuck::pod_read_unaligned(entry);
+        if sym.st_info & 0xF == STT_FUNC {
+            functions.push(Symbol {
+                addr: sym.st_value,
+                size: sym.st_size,
+                name: String::from_utf8_lossy(read_name(strings, sym.st_name, "symbol name")?)
+                    .into_owned(),
+            });
+        }
+    }
+    functions.sort_by_key(|s| s.addr);
+    Ok(functions)
+}
+
+fn read_section<'a>(elf: &'a [u8], h: &Elf32Shdr) -> Result<Section<'a>, PackError> {
+    let bytes = if h.sh_type == SHT_NOBITS {
+        &[]
+    } else {
+        let start = h.sh_offset as usize;
+        elf.get(start..start + h.sh_size as usize)
+            .ok_or(PackError::MalformedElf("section bytes"))?
+    };
+    Ok(Section {
+        addr: h.sh_addr,
+        size: h.sh_size,
+        bytes,
+    })
+}
+
+fn read_name<'a>(strings: &'a [u8], offset: u32, what: &'static str) -> Result<&'a [u8], PackError> {
+    let tail = strings
+        .get(offset as usize..)
+        .ok_or(PackError::MalformedElf(what))?;
+    let len = tail
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or(PackError::MalformedElf(what))?;
+    Ok(&tail[..len])
+}
+
+fn read_pod<T: Pod>(bytes: &[u8], offset: usize, what: &'static str) -> Result<T, PackError> {
+    bytes
+        .get(offset..offset + size_of::<T>())
+        .map(bytemuck::pod_read_unaligned)
+        .ok_or(PackError::MalformedElf(what))
+}
+
+fn round_up_to_page(size: u32) -> u32 {
+    size.checked_next_multiple_of(OS_PAGE_BYTES).unwrap_or(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::mem::offset_of;
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::*;
+    use nak_abi::MAX_HEAP_SIZE;
+
+    const TEST_KEY: [u8; 32] = [0x15; 32];
+    const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
+    const GUEST_BIN_DIR: &str = "target/riscv32im-unknown-none-elf/release";
+
+    #[test]
+    fn pack_rejects_rvc_float_abi_unknown_alloc_sections_bad_entry_and_layout_mismatch() {
+        build_guests();
+        let elf = read_guest_elf("hello");
+        let word = |at: usize| read_u32(&elf, at);
+        let names = find_section_header(&elf, ".shstrtab");
+        let manifest = find_section_header(&elf, ".nak_manifest");
+        let rodata = find_section_header(&elf, ".rodata");
+        let sh_name = offset_of!(Elf32Shdr, sh_name);
+        let manifest_name = word(names + offset_of!(Elf32Shdr, sh_offset)) + word(manifest + sh_name);
+        let manifest_bytes = word(manifest + offset_of!(Elf32Shdr, sh_offset)) as usize;
+        let rodata_addr = word(rodata + offset_of!(Elf32Shdr, sh_addr));
+        let e_flags = offset_of!(Elf32Ehdr, e_flags);
+
+        let rows = [
+            ("RVC flag", e_flags, word(e_flags) | 0x1, PackError::CompressedInstructions),
+            ("float ABI", e_flags, word(e_flags) | 0x4, PackError::FloatAbi),
+            (
+                "manifest marked SHF_ALLOC",
+                manifest + offset_of!(Elf32Shdr, sh_flags),
+                word(manifest + offset_of!(Elf32Shdr, sh_flags)) | 0x2,
+                PackError::UnknownAllocSection(".nak_manifest".into()),
+            ),
+            (
+                "manifest renamed",
+                manifest_name as usize,
+                u32::from_le_bytes(*b".xak"),
+                PackError::MissingManifest,
+            ),
+            (
+                "misaligned entry",
+                offset_of!(Elf32Ehdr, e_entry),
+                0x1002,
+                PackError::InvalidEntry(0x1002),
+            ),
+            (
+                ".rodata linked one page higher",
+                rodata + offset_of!(Elf32Shdr, sh_addr),
+                rodata_addr + OS_PAGE_BYTES,
+                PackError::LayoutMismatch {
+                    section: ".rodata",
+                    elf: rodata_addr + OS_PAGE_BYTES,
+                    header: rodata_addr,
+                },
+            ),
+            (
+                "heap above the cap",
+                manifest_bytes + offset_of!(NakManifestSection, heap_size),
+                MAX_HEAP_SIZE + OS_PAGE_BYTES,
+                PackError::Header(HeaderError::InvalidHeapSize(MAX_HEAP_SIZE + OS_PAGE_BYTES)),
+            ),
+            (
+                "manifest of the old 12 byte size",
+                manifest + offset_of!(Elf32Shdr, sh_size),
+                12,
+                PackError::ManifestSize(12),
+            ),
+            (
+                ".shstrtab renamed to .rodata",
+                names + sh_name,
+                word(rodata + sh_name),
+                PackError::DuplicateSection(".rodata"),
+            ),
+        ];
+        for (name, at, value, expected) in rows {
+            let mut patched = elf.clone();
+            patched[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(pack(&patched, &TEST_KEY).err(), Some(expected), "{name}");
+        }
+        assert_eq!(
+            pack(&elf[..elf.len() / 2], &TEST_KEY).err(),
+            Some(PackError::MalformedElf("section table")),
+            "ELF cut to half its length"
+        );
+    }
+
+    fn build_guests() {
+        let output = Command::new(env!("CARGO"))
+            .current_dir(GUESTS_DIR)
+            .args(["build", "--release", "--offline"])
+            .env("CARGO_INCREMENTAL", "0")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("CARGO_BUILD_TARGET")
+            .output()
+            .expect("spawn cargo for the guests workspace");
+        assert!(
+            output.status.success(),
+            "guest build failed\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn read_guest_elf(name: &str) -> Vec<u8> {
+        fs::read(Path::new(GUESTS_DIR).join(GUEST_BIN_DIR).join(name))
+            .expect("read the guest ELF, build guests/ first")
+    }
+
+    fn find_section_header(elf: &[u8], name: &str) -> usize {
+        let ehdr: Elf32Ehdr = read_pod(elf, 0, "test offset").unwrap();
+        let header_at = |i: usize| ehdr.e_shoff as usize + i * size_of::<Elf32Shdr>();
+        let names: Elf32Shdr =
+            read_pod(elf, header_at(usize::from(ehdr.e_shstrndx)), "section table").unwrap();
+        let names = read_section(elf, &names).unwrap().bytes;
+        (0..usize::from(ehdr.e_shnum))
+            .map(header_at)
+            .find(|&at| {
+                let h: Elf32Shdr = read_pod(elf, at, "section table").unwrap();
+                read_name(names, h.sh_name, "string table").unwrap() == name.as_bytes()
+            })
+            .unwrap_or_else(|| panic!("the ELF has no {name} section"))
+    }
+
+    fn read_u32(elf: &[u8], at: usize) -> u32 {
+        read_pod(elf, at, "test offset").unwrap()
+    }
+}

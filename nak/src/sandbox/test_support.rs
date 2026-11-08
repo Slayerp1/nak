@@ -9,7 +9,7 @@ use nak_abi::{
     signed_message_parts,
 };
 
-const TEST_KEY: [u8; 32] = [0x15; 32];
+pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
 
 // Mini `rv32im` assembler, cross-checked against LLVM golden words in `interpreter::tests`.
 pub(super) const ZERO: usize = 0;
@@ -112,7 +112,7 @@ pub(super) fn resign(image: &mut [u8]) {
     image[NAK_SIGNED_HEADER_BYTES..HEADER_BYTES].copy_from_slice(&signature.to_bytes());
 }
 
-pub(super) fn signed_image(header: NakHeader, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn signed_image(header: NakHeader, payload: &[u8]) -> Vec<u8> {
     let mut image = bytemuck::bytes_of(&header).to_vec();
     image.extend_from_slice(payload);
     resign(&mut image);

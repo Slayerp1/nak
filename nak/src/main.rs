@@ -3,6 +3,8 @@ pub mod sandbox;
 
 #[cfg(test)]
 mod measure;
+#[cfg(test)]
+mod pipeline;
 
 use nak_abi::{FrameContext, GpuPrimitive, NakHeader, UiElement};
 

@@ -1,3 +1,5 @@
 /target
+/guests/target
 **/*.rs.bk
 *.pdb
+*.key

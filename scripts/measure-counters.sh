@@ -26,6 +26,7 @@ if (( paranoid > 2 )); then
 fi
 
 cd "$(dirname "$0")/.."
+(cd guests && CARGO_INCREMENTAL=0 cargo build --release --offline)
 build_log=$(cargo test --profile measure -p nak --no-run 2>&1) || { echo "$build_log" >&2; exit 1; }
 binary=$(sed -n 's/.*Executable unittests src\/main.rs (\(.*\))$/\1/p' <<< "$build_log")
 mapfile -t tests < <("$binary" --list --ignored \

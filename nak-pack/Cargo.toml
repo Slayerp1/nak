@@ -12,6 +12,8 @@ categories = ["command-line-utilities", "development-tools::build-utils", "crypt
 [dependencies]
 nak-abi.workspace = true
 bytemuck.workspace = true
+ed25519-dalek = { workspace = true, features = ["zeroize"] }
+getrandom.workspace = true
 
 [lints]
 workspace = true

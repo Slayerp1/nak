@@ -312,9 +312,8 @@ enum Flow {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
+    use crate::measure::measure;
     use crate::sandbox::test_support::*;
     use crate::sandbox::verify_nak;
 
@@ -338,20 +337,37 @@ mod tests {
         [u(LUI, rd, hi), i(ADDI, rd, rd, lo)]
     }
 
-    /// Run with `cargo test --release -p nak -- --ignored --nocapture measure`. The slowest rate times 0.016 s sizes `MAX_FRAME_INSTRUCTIONS`.
+    /// The slowest of the three interpreter loops times 0.016 s sizes `MAX_FRAME_INSTRUCTIONS`.
+    fn measure_program(name: &str, program: &[u32]) {
+        let (mut mem, mut cpu) = load_program(program);
+        let a0 = mem.layout.frame_arena_offset;
+        let rate = measure(name, "instruction", || {
+            let executed = cpu
+                .call(&mut mem, a0, u32::MAX)
+                .expect("the loop must return");
+            u64::from(executed)
+        });
+        if let Some(rate) = rate {
+            println!("{name}: 16 ms holds {:.0} instructions", rate * 0.016);
+        }
+    }
+
     #[test]
     #[ignore]
-    fn measure_instructions_per_second() {
-        let alu_iterations = 25_000_000u32;
-        let mem_iterations = 12_500_000u32;
-        let lcg_iterations = 7_500_000u32;
-        let alu = [
-            &li(T0, alu_iterations)[..],
+    fn measure_interpreter_alu_loop() {
+        let program = [
+            &li(T0, 25_000_000)[..],
             &[i(ADDI, T0, T0, -1), b(BNE, T0, ZERO, -4), ret()],
         ]
         .concat();
-        let load_store = [
-            &li(T0, mem_iterations)[..],
+        measure_program("interpreter ALU-only loop", &program);
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_interpreter_load_store_loop() {
+        let program = [
+            &li(T0, 12_500_000)[..],
             &[
                 s(SW, A0, T0, 0),
                 i(LW, T1, A0, 0),
@@ -361,11 +377,17 @@ mod tests {
             ],
         ]
         .concat();
+        measure_program("interpreter load/store loop", &program);
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_interpreter_unpredictable_branch_loop() {
         // The branch on the top bit of an LCG state mispredicts half the time, the floor for real code.
-        let unpredictable = [
+        let program = [
             &li(S1, 1_664_525)[..],
             &li(S2, 1_013_904_223)[..],
-            &li(T0, lcg_iterations)[..],
+            &li(T0, 7_500_000)[..],
             &[
                 i(ADDI, S0, ZERO, 1),
                 r(MUL, S0, S0, S1),
@@ -379,30 +401,7 @@ mod tests {
             ],
         ]
         .concat();
-        let mut slowest = f64::INFINITY;
-        for (name, program) in [
-            ("ALU-only", alu),
-            ("load/store", load_store),
-            ("unpredictable branches", unpredictable),
-        ] {
-            let (mut mem, mut cpu) = load_program(&program);
-            let a0 = mem.layout.frame_arena_offset;
-            let mut best_rate = 0f64;
-            for _ in 0..3 {
-                let started = Instant::now();
-                let executed = cpu
-                    .call(&mut mem, a0, u32::MAX)
-                    .expect("the loop must return");
-                let secs = started.elapsed().as_secs_f64();
-                best_rate = best_rate.max(executed as f64 / secs);
-            }
-            println!("{name}: {:.0} M instructions/s", best_rate / 1e6);
-            slowest = slowest.min(best_rate);
-        }
-        println!(
-            "16 ms at the slowest rate: {:.0} instructions",
-            slowest * 0.016
-        );
+        measure_program("interpreter unpredictable branch loop", &program);
     }
 
     #[test]

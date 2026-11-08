@@ -29,3 +29,8 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[profile.measure]
+inherits = "release"
+strip = false
+debug = "line-tables-only"

@@ -915,8 +915,11 @@ pub(crate) mod tests {
     use bytemuck::{Pod, Zeroable};
 
     use super::*;
+    use crate::measure::measure;
     use crate::sandbox::test_support::test_header;
     use nak_abi::{FRAME_ELEMENTS_OFFSET, FrameContext, NakHeader, SectionLayout};
+
+    const MEASURED_FRAMES: u64 = 100;
 
     #[derive(Clone, Debug)]
     pub(crate) struct DeterministicAtlas {
@@ -1027,6 +1030,28 @@ pub(crate) mod tests {
             self.as_bytes_mut()[start..start + bytes.len()].copy_from_slice(bytes);
             solver.capture_and_validate_pass0(&self.view())
         }
+    }
+
+    fn build_card_list(cards: usize) -> Vec<UiElement> {
+        let mut elements = Vec::with_capacity(cards + 1);
+        elements.push(UiElement {
+            parent_idx: u32::MAX,
+            layout_flags: LAYOUT_COL,
+            bg_color: 0x11111BFF,
+            ..Default::default()
+        });
+        for idx in 1..=cards {
+            elements.push(UiElement {
+                id: idx as u64,
+                parent_idx: 0,
+                layout_flags: LAYOUT_EXPAND_W,
+                height: 80,
+                bg_color: 0x1E1E2EFF,
+                shadow_blur: 4,
+                ..Default::default()
+            });
+        }
+        elements
     }
 
     // Catches Pass 0 security boundary bypasses: cycle-forming `parent_idx >= i`, conflicting
@@ -1597,26 +1622,7 @@ pub(crate) mod tests {
         let mut arena = TestArena::new();
         let mut solver = LayoutSolver::new();
         let mut atlas = DeterministicAtlas::default();
-
-        let total_cards = 10_000usize;
-        let mut elements = Vec::with_capacity(total_cards + 1);
-        elements.push(UiElement {
-            parent_idx: u32::MAX,
-            layout_flags: LAYOUT_COL,
-            bg_color: 0x11111BFF,
-            ..Default::default()
-        });
-        for idx in 1..=total_cards {
-            elements.push(UiElement {
-                id: idx as u64,
-                parent_idx: 0,
-                layout_flags: LAYOUT_EXPAND_W,
-                height: 80,
-                bg_color: 0x1E1E2EFF,
-                shadow_blur: 4,
-                ..Default::default()
-            });
-        }
+        let elements = build_card_list(10_000);
 
         arena.capture(&mut solver, &elements, 0).unwrap();
 
@@ -1638,5 +1644,49 @@ pub(crate) mod tests {
         assert_eq!(res.emitted_primitives, 13);
         // Mouse at `(500, 10)` hits card #5001 (`y = 0..80`), NOT card #5000 (`y = -80..0`).
         assert_eq!(res.hot_id, 5001);
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_layout_pass0_on_ten_thousand_cards() {
+        let elements = build_card_list(10_000);
+        let mut arena = TestArena::new();
+        let mut solver = LayoutSolver::new();
+        arena.capture(&mut solver, &elements, 0).unwrap();
+        let view = arena.view();
+        measure("layout Pass 0, 10,000 cards", "element", || {
+            for _ in 0..MEASURED_FRAMES {
+                solver.capture_and_validate_pass0(&view).unwrap();
+            }
+            MEASURED_FRAMES * elements.len() as u64
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_layout_solve_on_ten_thousand_cards() {
+        let elements = build_card_list(10_000);
+        let mut arena = TestArena::new();
+        let mut solver = LayoutSolver::new();
+        arena.capture(&mut solver, &elements, 0).unwrap();
+        let mut atlas = DeterministicAtlas::default();
+        let mut prims = Vec::new();
+        measure("layout Passes 1..4, 10,000 cards", "element", || {
+            for _ in 0..MEASURED_FRAMES {
+                prims.clear();
+                solver
+                    .solve(
+                        ClipRect::from_viewport(0, 0, 1000, 800),
+                        400_000,
+                        500,
+                        10,
+                        None,
+                        &mut atlas,
+                        &mut prims,
+                    )
+                    .unwrap();
+            }
+            MEASURED_FRAMES * elements.len() as u64
+        });
     }
 }

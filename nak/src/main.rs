@@ -1,6 +1,9 @@
 pub mod layout;
 pub mod sandbox;
 
+#[cfg(test)]
+mod measure;
+
 use nak_abi::{FrameContext, GpuPrimitive, NakHeader, UiElement};
 
 fn main() {

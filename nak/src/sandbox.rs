@@ -572,7 +572,10 @@ mod tests {
     use super::*;
     use crate::layout::tests::DeterministicAtlas;
     use crate::layout::{ClipRect, LayoutSolver};
+    use crate::measure::measure;
     use nak_abi::{ARENA_CODE_OFFSET, LAYOUT_COL, NAK_SIGNED_HEADER_BYTES, PRIM_KIND_GLYPH_GRAY};
+
+    const MEASURED_SANDBOXES: u64 = 1_000;
 
     #[test]
     fn header_verifier_rejects_bad_signatures_unaligned_buffers_and_cap_bypasses() {
@@ -934,5 +937,22 @@ mod tests {
             "a sticky fault must return without running the guest again ({second_call:?} vs {first_call:?})"
         );
         println!("OutOfFuel after {MAX_FRAME_INSTRUCTIONS} instructions in {first_call:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_sandbox_creation() {
+        let code = [0x13u8, 0, 0, 0, 0x67, 0x80, 0, 0];
+        let bytes = signed_image(
+            test_header(8, 5, 4),
+            &[&code[..], b"hello", &[1, 2, 3, 4]].concat(),
+        );
+        let image = verify_nak(&bytes).unwrap();
+        measure("MmuSandbox::new and drop", "creation", || {
+            for _ in 0..MEASURED_SANDBOXES {
+                drop(MmuSandbox::new(&image).unwrap());
+            }
+            MEASURED_SANDBOXES
+        });
     }
 }

@@ -21,6 +21,11 @@ ed25519-dalek.workspace = true
 [dev-dependencies]
 nak-pack.workspace = true
 
+[build-dependencies]
+nak-abi.workspace = true
+skrifa.workspace = true
+zeno.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 

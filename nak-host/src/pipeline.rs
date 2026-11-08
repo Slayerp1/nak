@@ -2,14 +2,16 @@ use std::fs;
 use std::mem::offset_of;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Once;
 
-use crate::layout::tests::DeterministicAtlas;
-use crate::layout::{ClipRect, LayoutSolver};
+use crate::atlas::{Atlas, PIXELS};
+use crate::layout::{ClipRect, FontAtlas, LayoutSolver};
 use crate::sandbox::test_support::TEST_KEY;
 use crate::sandbox::{NakInstance, NakVerifyError, verify_nak};
 use nak_abi::{
-    ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, FRAME_ELEMENTS_OFFSET, FRAME_STATUS_ARENA_OVERFLOW,
-    FrameContext, NakHeader, NakManifestSection, OS_PAGE_BYTES, SectionLayout, UiElement,
+    ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, FRAME_ELEMENTS_OFFSET,
+    FRAME_STATUS_ARENA_OVERFLOW, FrameContext, GpuPrimitive, NakHeader, NakManifestSection,
+    OS_PAGE_BYTES, PRIM_KIND_GLYPH_GRAY, SectionLayout, UiElement,
 };
 
 const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
@@ -21,23 +23,28 @@ const E_SHSTRNDX: usize = 50;
 const SECTION_HEADER_BYTES: usize = 40;
 const SH_OFFSET: usize = 16;
 const SH_SIZE: usize = 20;
+const GREETING_ORIGIN_PX: i32 = 16;
+const GREETING_FONT_PX: u16 = 20;
 
 pub(crate) fn build_guests() {
-    let output = Command::new(env!("CARGO"))
-        .current_dir(GUESTS_DIR)
-        .args(["build", "--release", "--offline"])
-        .env("CARGO_INCREMENTAL", "0")
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env_remove("CARGO_BUILD_TARGET")
-        .output()
-        .expect("spawn cargo for the guests workspace");
-    assert!(
-        output.status.success(),
-        "guest build failed\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    static BUILD_GUESTS: Once = Once::new();
+    BUILD_GUESTS.call_once(|| {
+        let output = Command::new(env!("CARGO"))
+            .current_dir(GUESTS_DIR)
+            .args(["build", "--release", "--offline"])
+            .env("CARGO_INCREMENTAL", "0")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("CARGO_BUILD_TARGET")
+            .output()
+            .expect("spawn cargo for the guests workspace");
+        assert!(
+            output.status.success(),
+            "guest build failed\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    });
 }
 
 pub(crate) fn read_guest_elf(name: &str) -> Vec<u8> {
@@ -105,6 +112,29 @@ fn round_to_page(size: u32) -> u32 {
     size.next_multiple_of(OS_PAGE_BYTES)
 }
 
+fn rasterize_glyph(glyph: &GpuPrimitive) -> Vec<(i32, i32)> {
+    let [x, y] = glyph.pos.map(|coordinate| coordinate as i32);
+    let [width, height] = glyph.size.map(|extent| extent as usize);
+    let offset = (glyph.kind_and_offset & 0x00FF_FFFF) as usize;
+    assert!(
+        offset + width * height <= PIXELS.len(),
+        "{glyph:?} reads past the baked pixels"
+    );
+    let clip = ClipRect {
+        min_x: (glyph.clip_min_xy & 0xFFFF) as i32,
+        min_y: (glyph.clip_min_xy >> 16) as i32,
+        max_x: (glyph.clip_max_xy & 0xFFFF) as i32,
+        max_y: (glyph.clip_max_xy >> 16) as i32,
+    };
+    PIXELS[offset..offset + width * height]
+        .iter()
+        .enumerate()
+        .filter(|&(_, &coverage)| coverage != 0)
+        .map(|(index, _)| (x + (index % width) as i32, y + (index / width) as i32))
+        .filter(|&(pixel_x, pixel_y)| clip.contains(pixel_x, pixel_y))
+        .collect()
+}
+
 #[test]
 fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_zero_copy_text() {
     build_guests();
@@ -147,7 +177,7 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
 
     let frame = render_frame(&mut instance, &mut solver, viewport);
     assert_eq!(frame.status_flags, 0);
-    let mut atlas = DeterministicAtlas::default();
+    let mut atlas = Atlas::new_empty();
     let mut primitives = Vec::new();
     solver
         .solve(
@@ -190,10 +220,16 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
 
     let mut tampered = image.clone();
     tampered[HEADER_BYTES - 1] ^= 1;
-    assert_eq!(verify_nak(&tampered).err(), Some(NakVerifyError::BadSignature));
+    assert_eq!(
+        verify_nak(&tampered).err(),
+        Some(NakVerifyError::BadSignature)
+    );
     let mut tampered = image.clone();
     tampered[HEADER_BYTES + header.code_size as usize] ^= 1;
-    assert_eq!(verify_nak(&tampered).err(), Some(NakVerifyError::BadSignature));
+    assert_eq!(
+        verify_nak(&tampered).err(),
+        Some(NakVerifyError::BadSignature)
+    );
     let mut tampered = image.clone();
     let code_size = offset_of!(NakHeader, code_size);
     tampered[code_size..code_size + 4].copy_from_slice(&(header.code_size + 4).to_le_bytes());
@@ -222,7 +258,10 @@ fn stress_guest_overflows_the_frame_arena_cleanly_and_keeps_its_heap_counter_acr
     let header: NakHeader = bytemuck::pod_read_unaligned(&packed.image[..HEADER_BYTES]);
     let manifest: NakManifestSection =
         bytemuck::pod_read_unaligned(read_section_bytes(&elf, ".nak_manifest"));
-    assert_eq!(header.frame_arena_size, round_to_page(manifest.frame_arena_size));
+    assert_eq!(
+        header.frame_arena_size,
+        round_to_page(manifest.frame_arena_size)
+    );
     assert_ne!(header.frame_arena_size, DEFAULT_FRAME_ARENA_SIZE);
     let layout = SectionLayout::from_header(&header).unwrap();
     let mut instance = NakInstance::new(&verified).expect("create the sandbox");
@@ -251,5 +290,71 @@ fn stress_guest_overflows_the_frame_arena_cleanly_and_keeps_its_heap_counter_acr
     assert_eq!(
         read_element_text(&instance, &solver, 0),
         format!("frames: 2 at {addr:#x}")
+    );
+}
+
+#[test]
+fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_every_glyph() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the hello ELF");
+    let verified = verify_nak(&packed.image).expect("the packed image verifies");
+    let mut instance = NakInstance::new(&verified).expect("create the sandbox");
+    let mut solver = LayoutSolver::new();
+    let viewport = FrameContext {
+        viewport_w: 800,
+        viewport_h: 600,
+        ..FrameContext::default()
+    };
+    render_frame(&mut instance, &mut solver, viewport);
+    let mut atlas = Atlas::new_empty();
+    let mut primitives = Vec::new();
+    solver
+        .solve(
+            ClipRect::from_viewport(0, 0, 800, 600),
+            0,
+            0,
+            0,
+            Some(&instance.view()),
+            &mut atlas,
+            &mut primitives,
+        )
+        .expect("the frame lays out");
+
+    let first_line_bottom = GREETING_ORIGIN_PX + atlas.line_height(GREETING_FONT_PX);
+    let baseline = GREETING_ORIGIN_PX + atlas.ascent(GREETING_FONT_PX);
+    let mut first_line_ink: Option<[i32; 4]> = None;
+    let mut first_line_last_glyph = None;
+    let glyphs = primitives
+        .iter()
+        .filter(|primitive| primitive.kind_and_offset >> 24 == PRIM_KIND_GLYPH_GRAY);
+    for glyph in glyphs {
+        let ink = rasterize_glyph(glyph);
+        assert!(!ink.is_empty(), "{glyph:?} lands no ink inside its clip");
+        if glyph.pos[1] >= first_line_bottom as f32 {
+            continue;
+        }
+        first_line_last_glyph = Some(glyph);
+        for (x, y) in ink {
+            let [min_x, min_y, max_x, max_y] = first_line_ink.unwrap_or([x, y, x, y]);
+            first_line_ink = Some([min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y)]);
+        }
+    }
+    let [ink_min_x, ink_min_y, ink_max_x, ink_max_y] =
+        first_line_ink.expect("the greeting has ink");
+    let last_glyph = first_line_last_glyph.expect("the greeting has glyphs");
+    assert!(
+        ink_min_x >= GREETING_ORIGIN_PX - 1
+            && ink_min_y >= GREETING_ORIGIN_PX - 1
+            && ink_max_y <= first_line_bottom + 1,
+        "the greeting ink spans x from {ink_min_x} and y {ink_min_y}..={ink_max_y}"
+    );
+    assert_eq!(ink_max_y, baseline - 1);
+    assert_eq!(
+        ink_min_x,
+        GREETING_ORIGIN_PX + i32::from(atlas.glyph_metrics('h', GREETING_FONT_PX, 0).bearing_x)
+    );
+    assert_eq!(
+        ink_max_x,
+        last_glyph.pos[0] as i32 + last_glyph.size[0] as i32 - 1
     );
 }

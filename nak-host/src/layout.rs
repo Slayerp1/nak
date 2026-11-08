@@ -9,8 +9,6 @@ use nak_abi::{
     PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, UiElement,
 };
 
-/// Maximum 24-bit byte offset addressable by `GpuPrimitive::kind_and_offset` (16 MB).
-pub const MAX_ATLAS_BYTE_OFFSET: u64 = 0x0100_0000;
 const _: () = assert!(
     (MAX_FRAME_ARENA_SIZE as i64) * (i32::MAX as i64) < i64::MAX / 4,
     "the widest text a frame can hold stays far below i64::MAX in 26.6 units"
@@ -917,7 +915,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::measure::measure;
     use crate::sandbox::test_support::test_header;
-    use nak_abi::{FRAME_ELEMENTS_OFFSET, FrameContext, NakHeader, SectionLayout};
+    use nak_abi::{FRAME_ELEMENTS_OFFSET, FrameContext, MAX_ATLAS_SIZE, NakHeader, SectionLayout};
 
     const MEASURED_FRAMES: u64 = 100;
 
@@ -965,7 +963,7 @@ pub(crate) mod tests {
         fn alloc_rgba_aligned(&mut self, rgba_bytes: &[u8]) -> Result<u32, LayoutError> {
             let aligned_start = (self.cursor_bytes as u64 + 3) & !3;
             let end = aligned_start + (rgba_bytes.len() as u64);
-            if end > (self.capacity_bytes as u64).min(MAX_ATLAS_BYTE_OFFSET) {
+            if end > (self.capacity_bytes as u64).min(u64::from(MAX_ATLAS_SIZE)) {
                 return Err(LayoutError::AtlasOverflow {
                     requested_bytes: rgba_bytes.len() as u32,
                 });

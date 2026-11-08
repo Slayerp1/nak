@@ -91,6 +91,13 @@ pub const PRIM_KIND_ICON_RGBA: u32 = 2;
 /// Standalone SDF drop shadow (uses `bg_color` for shadow color/alpha).
 pub const PRIM_KIND_SHADOW: u32 = 3;
 
+pub const MAX_ATLAS_SIZE: u32 = 16 * 1024 * 1024;
+
+pub const FONT_SIZES: [u16; 5] = [12, 14, 16, 20, 24];
+pub const ICON_CLOSE: char = '\u{E000}';
+pub const ICON_MENU: char = '\u{E001}';
+pub const ICON_COUNT: u32 = 2;
+
 /// App identity and runtime sizes that `nak_main!` places in the non-alloc `.nak_manifest` ELF section for `nak-pack`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]

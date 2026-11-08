@@ -63,7 +63,9 @@ fn read_sample_count() -> usize {
 #[test]
 #[ignore]
 fn measure_verify_nak_hello() {
-    let image = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap().image;
+    let image = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY)
+        .unwrap()
+        .image;
     let name = format!("verify_nak, hello.nak of {} bytes", image.len());
     measure(&name, "verification", || {
         for _ in 0..MEASURED_HELLO_VERIFICATIONS {
@@ -77,7 +79,10 @@ fn measure_verify_nak_hello() {
 #[ignore]
 fn measure_verify_nak_4mb() {
     let payload = vec![0; 4 + (LARGE_RODATA_BYTES + LARGE_DATA_BYTES) as usize];
-    let image = signed_image(test_header(4, LARGE_RODATA_BYTES, LARGE_DATA_BYTES), &payload);
+    let image = signed_image(
+        test_header(4, LARGE_RODATA_BYTES, LARGE_DATA_BYTES),
+        &payload,
+    );
     let name = format!("verify_nak, synthetic image of {} bytes", image.len());
     measure(&name, "verification", || {
         for _ in 0..MEASURED_LARGE_VERIFICATIONS {

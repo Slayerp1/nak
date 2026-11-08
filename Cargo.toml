@@ -24,6 +24,8 @@ ed25519-dalek = { version = "2.2", default-features = false }
 getrandom = { version = "0.3", default-features = false }
 windows-sys = { version = "0.61", default-features = false, features = ["Win32_System_Memory"] }
 libc = { version = "0.2", default-features = false }
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
+zeno = "0.3"
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"

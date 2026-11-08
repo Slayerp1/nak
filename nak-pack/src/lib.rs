@@ -330,7 +330,11 @@ fn read_section<'a>(elf: &'a [u8], h: &Elf32Shdr) -> Result<Section<'a>, PackErr
     })
 }
 
-fn read_name<'a>(strings: &'a [u8], offset: u32, what: &'static str) -> Result<&'a [u8], PackError> {
+fn read_name<'a>(
+    strings: &'a [u8],
+    offset: u32,
+    what: &'static str,
+) -> Result<&'a [u8], PackError> {
     let tail = strings
         .get(offset as usize..)
         .ok_or(PackError::MalformedElf(what))?;
@@ -375,14 +379,25 @@ mod tests {
         let manifest = find_section_header(&elf, ".nak_manifest");
         let rodata = find_section_header(&elf, ".rodata");
         let sh_name = offset_of!(Elf32Shdr, sh_name);
-        let manifest_name = word(names + offset_of!(Elf32Shdr, sh_offset)) + word(manifest + sh_name);
+        let manifest_name =
+            word(names + offset_of!(Elf32Shdr, sh_offset)) + word(manifest + sh_name);
         let manifest_bytes = word(manifest + offset_of!(Elf32Shdr, sh_offset)) as usize;
         let rodata_addr = word(rodata + offset_of!(Elf32Shdr, sh_addr));
         let e_flags = offset_of!(Elf32Ehdr, e_flags);
 
         let rows = [
-            ("RVC flag", e_flags, word(e_flags) | 0x1, PackError::CompressedInstructions),
-            ("float ABI", e_flags, word(e_flags) | 0x4, PackError::FloatAbi),
+            (
+                "RVC flag",
+                e_flags,
+                word(e_flags) | 0x1,
+                PackError::CompressedInstructions,
+            ),
+            (
+                "float ABI",
+                e_flags,
+                word(e_flags) | 0x4,
+                PackError::FloatAbi,
+            ),
             (
                 "manifest marked SHF_ALLOC",
                 manifest + offset_of!(Elf32Shdr, sh_flags),
@@ -468,8 +483,12 @@ mod tests {
     fn find_section_header(elf: &[u8], name: &str) -> usize {
         let ehdr: Elf32Ehdr = read_pod(elf, 0, "test offset").unwrap();
         let header_at = |i: usize| ehdr.e_shoff as usize + i * size_of::<Elf32Shdr>();
-        let names: Elf32Shdr =
-            read_pod(elf, header_at(usize::from(ehdr.e_shstrndx)), "section table").unwrap();
+        let names: Elf32Shdr = read_pod(
+            elf,
+            header_at(usize::from(ehdr.e_shstrndx)),
+            "section table",
+        )
+        .unwrap();
         let names = read_section(elf, &names).unwrap().bytes;
         (0..usize::from(ehdr.e_shnum))
             .map(header_at)

@@ -5,7 +5,7 @@ members = [
     "nak-sdk",
     "nak-pack",
     "nakd",
-    "nak",
+    "nak-host",
 ]
 
 [workspace.package]

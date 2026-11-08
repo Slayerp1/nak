@@ -14,4 +14,4 @@
 * [`nak-pack`](./nak-pack): `rv32im` ELF to `ed25519`-signed `.nak` packager (ELF32 reader, `.nak_manifest`, layout cross-check, `.sym` sidecar).
 * [`guests`](./guests): separate cargo workspace for the `rv32im` guest apps (`hello`, `stress`).
 * [`nakd`](./nakd): `nak://` server daemon.
-* [`nak`](./nak): Native client (MMU sandbox, 5-pass layout solver, Vulkan 1.4 BDA renderer).
+* [`nak-host`](./nak-host): Native `nak` client (MMU sandbox, 5-pass layout solver, Vulkan 1.4 BDA renderer).

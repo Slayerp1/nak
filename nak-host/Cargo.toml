@@ -1,5 +1,5 @@
 [package]
-name = "nak"
+name = "nak-host"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -8,6 +8,10 @@ repository.workspace = true
 readme.workspace = true
 keywords = ["gui", "vulkan", "riscv", "sandbox", "browser"]
 categories = ["gui", "rendering::engine", "virtualization", "network-programming"]
+
+[[bin]]
+name = "nak"
+path = "src/main.rs"
 
 [dependencies]
 nak-abi.workspace = true

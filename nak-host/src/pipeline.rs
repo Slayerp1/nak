@@ -5,6 +5,7 @@ use std::process::Command;
 use std::sync::Once;
 
 use crate::atlas::{Atlas, PIXELS};
+use crate::layout::tests::PRIMITIVE_CAPACITY;
 use crate::layout::{ClipRect, FontAtlas, LayoutSolver};
 use crate::sandbox::test_support::TEST_KEY;
 use crate::sandbox::{NakInstance, NakVerifyError, verify_nak};
@@ -178,8 +179,8 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
     let frame = render_frame(&mut instance, &mut solver, viewport);
     assert_eq!(frame.status_flags, 0);
     let mut atlas = Atlas::new_empty();
-    let mut primitives = Vec::new();
-    solver
+    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let solved = solver
         .solve(
             ClipRect::from_viewport(0, 0, 800, 600),
             0,
@@ -190,7 +191,7 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
             &mut primitives,
         )
         .expect("frame 1 lays out");
-    assert!(!primitives.is_empty());
+    assert!(solved.emitted_primitives > 0);
     let elements = solver.elements();
     assert_eq!(elements.len(), 5);
     let (greeting, clicks, letter) = (elements[1], elements[3], elements[4]);
@@ -307,8 +308,8 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
     };
     render_frame(&mut instance, &mut solver, viewport);
     let mut atlas = Atlas::new_empty();
-    let mut primitives = Vec::new();
-    solver
+    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let solved = solver
         .solve(
             ClipRect::from_viewport(0, 0, 800, 600),
             0,
@@ -324,7 +325,7 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
     let baseline = GREETING_ORIGIN_PX + atlas.ascent(GREETING_FONT_PX);
     let mut first_line_ink: Option<[i32; 4]> = None;
     let mut first_line_last_glyph = None;
-    let glyphs = primitives
+    let glyphs = primitives[..solved.emitted_primitives]
         .iter()
         .filter(|primitive| primitive.kind_and_offset >> 24 == PRIM_KIND_GLYPH_GRAY);
     for glyph in glyphs {

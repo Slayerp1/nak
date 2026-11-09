@@ -1,0 +1,296 @@
+use std::env;
+use std::time::Instant;
+
+use winit::raw_window_handle::RawWindowHandle;
+
+pub use os::show_startup_failure;
+
+const IMPLICIT_LAYER_VARIABLES: [&str; 3] = [
+    "VK_LOADER_LAYERS_DISABLE",
+    "VK_LOADER_LAYERS_ENABLE",
+    "ENABLE_VULKAN_RENDERDOC_CAPTURE",
+];
+
+pub struct StartupTimer {
+    origin: Instant,
+    origin_ms: f64,
+    marks: Vec<StageMark>,
+}
+
+impl StartupTimer {
+    pub fn start() -> Self {
+        let origin = Instant::now();
+        let origin_ms = os::read_process_age_ms();
+        Self {
+            origin,
+            origin_ms,
+            marks: vec![StageMark {
+                stage: "main",
+                ms: origin_ms,
+            }],
+        }
+    }
+
+    pub fn split(&self) -> Self {
+        Self {
+            origin: self.origin,
+            origin_ms: self.origin_ms,
+            marks: Vec::new(),
+        }
+    }
+
+    pub fn mark(&mut self, stage: &'static str) {
+        let ms = self.origin_ms + self.origin.elapsed().as_secs_f64() * 1e3;
+        self.marks.push(StageMark { stage, ms });
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.marks.extend(other.marks);
+        self.marks.sort_by(|a, b| a.ms.total_cmp(&b.ms));
+    }
+
+    pub fn print(&self) {
+        for mark in &self.marks {
+            eprintln!("{}\t{:.2}", mark.stage, mark.ms);
+        }
+    }
+}
+
+pub(crate) unsafe fn prepare() {
+    unsafe {
+        os::prepare();
+        disable_implicit_vulkan_layers();
+    }
+}
+
+pub fn set_transitions_disabled(window: RawWindowHandle, disabled: bool) {
+    if let RawWindowHandle::Win32(handle) = window {
+        os::set_transitions_disabled(handle.hwnd.get(), disabled);
+    }
+}
+
+struct StageMark {
+    stage: &'static str,
+    ms: f64,
+}
+
+unsafe fn disable_implicit_vulkan_layers() {
+    if IMPLICIT_LAYER_VARIABLES
+        .iter()
+        .any(|variable| env::var_os(variable).is_some())
+    {
+        return;
+    }
+    // @PERF Overlay DLLs that load as implicit layers cost 2 to 6 ms in vkCreateInstance, and any of the three variables keeps them because a user who set one chose layers, RenderDoc included since it loads as an implicit layer
+    unsafe { env::set_var("VK_LOADER_LAYERS_DISABLE", "~implicit~") };
+}
+
+#[cfg(windows)]
+mod os {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    #[cfg(not(debug_assertions))]
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows_sys::core::BOOL;
+
+    const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+    const FILETIME_TICKS_PER_MS: f64 = 10_000.0;
+
+    #[cfg(not(debug_assertions))]
+    pub fn show_startup_failure(message: &str) {
+        let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
+        let caption: Vec<u16> = "nak".encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            )
+        };
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn show_startup_failure(_message: &str) {}
+
+    pub(super) unsafe fn prepare() {}
+
+    pub(super) fn set_transitions_disabled(hwnd: isize, disabled: bool) {
+        let value = BOOL::from(disabled);
+        // @SAFETY The HWND belongs to a live window of this thread and the attribute reads exactly one BOOL from a local
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd as _,
+                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                (&raw const value).cast(),
+                size_of::<BOOL>() as u32,
+            );
+        }
+    }
+
+    pub(super) fn read_process_age_ms() -> f64 {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let read = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if read == 0 {
+            return 0.0;
+        }
+        let created =
+            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        let since_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let now = UNIX_EPOCH_AS_FILETIME + (since_epoch.as_nanos() / 100) as u64;
+        now.saturating_sub(created) as f64 / FILETIME_TICKS_PER_MS
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod os {
+    use std::collections::HashSet;
+    use std::env;
+    use std::fs;
+    use std::os::fd::AsRawFd;
+    use std::path::Path;
+
+    const FILE_TABLE_SLOTS: u64 = 1024;
+    const VULKAN_DRIVERS_BY_KERNEL_DRIVER: [(&str, &[&str]); 6] = [
+        ("*intel*", &["i915", "xe"]),
+        ("*radeon*", &["amdgpu", "radeon"]),
+        ("*nouveau*", &["nouveau"]),
+        ("*virtio*", &["virtio_gpu"]),
+        ("*gfxstream*", &["virtio_gpu"]),
+        ("*nvidia*", &["nvidia"]),
+    ];
+    const LOADER_DRIVER_VARIABLES: [&str; 5] = [
+        "VK_LOADER_DRIVERS_SELECT",
+        "VK_LOADER_DRIVERS_DISABLE",
+        "VK_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
+        "VK_ADD_DRIVER_FILES",
+    ];
+    const STAT_FIELDS_BEFORE_START_TIME: usize = 19;
+
+    pub fn show_startup_failure(_message: &str) {}
+
+    pub(super) unsafe fn prepare() {
+        grow_file_table();
+        unsafe { disable_absent_vulkan_drivers() };
+    }
+
+    pub(super) fn set_transitions_disabled(_hwnd: isize, _disabled: bool) {}
+
+    pub(super) fn read_process_age_ms() -> f64 {
+        let Some(start_ticks) = fs::read_to_string("/proc/self/stat").ok().and_then(|stat| {
+            let (_, fields) = stat.rsplit_once(')')?;
+            fields
+                .split_whitespace()
+                .nth(STAT_FIELDS_BEFORE_START_TIME)?
+                .parse::<u64>()
+                .ok()
+        }) else {
+            return 0.0;
+        };
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let read = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) };
+        if ticks_per_second <= 0 || read != 0 {
+            return 0.0;
+        }
+        let now_ms = now.tv_sec as f64 * 1e3 + now.tv_nsec as f64 / 1e6;
+        now_ms - start_ticks as f64 * 1e3 / ticks_per_second as f64
+    }
+
+    fn grow_file_table() {
+        let Ok(null) = fs::File::open("/dev/null") else {
+            return;
+        };
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return;
+        }
+        let highest = FILE_TABLE_SLOTS.min(limit.rlim_cur).saturating_sub(1) as libc::c_int;
+        // @PERF Growing the file table to 1024 slots while main is the only thread spares the 36 ms expand_files RCU stall that hits when the Vulkan loader opens many files during vkCreateInstance
+        unsafe {
+            let copy = libc::fcntl(null.as_raw_fd(), libc::F_DUPFD_CLOEXEC, highest);
+            if copy >= 0 {
+                libc::close(copy);
+            }
+        }
+    }
+
+    unsafe fn disable_absent_vulkan_drivers() {
+        if LOADER_DRIVER_VARIABLES
+            .iter()
+            .any(|variable| env::var_os(variable).is_some())
+        {
+            return;
+        }
+        let Some(kernel_drivers) = read_gpu_kernel_drivers() else {
+            return;
+        };
+        let absent: Vec<&str> = VULKAN_DRIVERS_BY_KERNEL_DRIVER
+            .iter()
+            .filter(|(_, needed)| {
+                !needed
+                    .iter()
+                    .any(|kernel_driver| kernel_drivers.contains(*kernel_driver))
+            })
+            .map(|(manifest, _)| *manifest)
+            .collect();
+        if !absent.is_empty() {
+            unsafe { env::set_var("VK_LOADER_DRIVERS_DISABLE", absent.join(",")) };
+        }
+    }
+
+    fn read_gpu_kernel_drivers() -> Option<HashSet<String>> {
+        let mut kernel_drivers = HashSet::new();
+        for entry in fs::read_dir("/sys/class/drm").ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let is_device = ["card", "renderD"].iter().any(|prefix| {
+                name.to_str()
+                    .and_then(|name| name.strip_prefix(prefix))
+                    .is_some_and(|number| {
+                        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+            });
+            if is_device {
+                let driver = fs::read_link(entry.path().join("device/driver")).ok()?;
+                kernel_drivers.insert(driver.file_name()?.to_str()?.to_owned());
+            }
+        }
+        if Path::new("/sys/module/nvidia").exists() {
+            kernel_drivers.insert("nvidia".to_owned());
+        }
+        let known: HashSet<&str> = VULKAN_DRIVERS_BY_KERNEL_DRIVER
+            .iter()
+            .flat_map(|(_, needed)| needed.iter().copied())
+            .collect();
+        kernel_drivers
+            .iter()
+            .all(|kernel_driver| known.contains(kernel_driver.as_str()))
+            .then_some(kernel_drivers)
+    }
+}

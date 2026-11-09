@@ -119,6 +119,20 @@ pub(crate) fn signed_image(header: NakHeader, payload: &[u8]) -> Vec<u8> {
     image
 }
 
+pub(crate) fn counted_loop_image(iterations: u32) -> Vec<u8> {
+    let upper = iterations.wrapping_add(0x800) >> 12;
+    let lower = iterations.wrapping_sub(upper << 12) as i32;
+    let code = [
+        u(LUI, T0, upper),
+        i(ADDI, T0, T0, lower),
+        i(ADDI, T0, T0, -1),
+        b(BNE, T0, ZERO, -4),
+        ret(),
+    ];
+    let payload: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+    signed_image(test_header(payload.len() as u32, 0, 0), &payload)
+}
+
 pub(super) const fn r((funct7, funct3): Op, rd: usize, rs1: usize, rs2: usize) -> u32 {
     funct7 << 25 | (rs2 as u32) << 20 | (rs1 as u32) << 15 | funct3 << 12 | (rd as u32) << 7 | 0x33
 }

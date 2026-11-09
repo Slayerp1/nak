@@ -221,7 +221,21 @@ impl LayoutSolver {
     }
 
     /// Executes Passes 1, 2, 3, and 4 over the validated snapshot in `O(N)` time with zero heap
-    /// allocations (once `scratch` is warm), writing visible `GpuPrimitive`s into `out_primitives`.
+    /// allocations (once `scratch` is warm), writing visible `GpuPrimitive`s into `out_primitives`
+    /// until it is full.
+    // @PERF The primitives are written straight into the mapped ring slot. Five points keep it fast.
+    // (1) The slot is write-combining memory behind PCIe. One read from it costs 1 to 2 µs at Gen1, so
+    //     the solver never reads the slot back. It only writes and keeps the `written` cursor in a local.
+    // (2) The writes happen one primitive at a time inside Pass 4, so the transfer over the link runs
+    //     while the solver computes the next primitive. A `Vec` with one memcpy at the end measured
+    //     12 % slower at 17,074 primitives (880 µs against 775 µs on the RTX 3070).
+    // (3) The store kind makes no difference. memcpy, SSE2 aligned stores, SSE2 and AVX2 non-temporal
+    //     stores all measured 23 GB/s into the BAR and 31 GB/s into system memory from 512 KB to 4 MB.
+    // (4) The bandwidth is the link's. The GPU idles at PCIe Gen1 and P8 with about 3 GB/s into the
+    //     BAR and reaches Gen4 with 23 GB/s only under GPU load. No host code changes that.
+    // (5) The slots are zeroed once at creation, so the `&mut [GpuPrimitive]` over the ring slot and the
+    //     `&mut [u8]` over the atlas slot stay valid for the whole run.
+    // A change that buffers the primitives before the slot or reads the slot back brings the cost back.
     pub fn solve(
         &mut self,
         view_rect: ClipRect,
@@ -230,10 +244,10 @@ impl LayoutSolver {
         mouse_y: i32,
         arena: Option<&GuestArena>,
         atlas: &mut impl FontAtlas,
-        out_primitives: &mut Vec<GpuPrimitive>,
+        out_primitives: &mut [GpuPrimitive],
     ) -> Result<LayoutSolveResult, LayoutError> {
         let n = self.elements.len();
-        let start_prim_len = out_primitives.len();
+        let mut written = 0usize;
         if n == 0 {
             return Ok(LayoutSolveResult {
                 hot_id: 0,
@@ -581,7 +595,9 @@ impl LayoutSolver {
                         h + shadow_pad * 2,
                     );
 
-                    if !parent_clip.intersect(expanded_box).is_empty() {
+                    if written < out_primitives.len()
+                        && !parent_clip.intersect(expanded_box).is_empty()
+                    {
                         let (kind, atlas_offset) = if is_rgba_buf {
                             let Some(arena) = arena else {
                                 cold_path();
@@ -598,7 +614,7 @@ impl LayoutSolver {
                             (PRIM_KIND_BOX, 0)
                         };
 
-                        out_primitives.push(GpuPrimitive {
+                        out_primitives[written] = GpuPrimitive {
                             pos: [x as f32, y as f32],
                             size: [w as f32, h as f32],
                             bg_color: elem.bg_color,
@@ -609,7 +625,8 @@ impl LayoutSolver {
                             clip_max_xy: parent_clip.pack_max(),
                             kind_and_offset: GpuPrimitive::pack_kind_and_offset(kind, atlas_offset),
                             border_width: elem.border_width as f32,
-                        });
+                        };
+                        written += 1;
                     }
                 }
             }
@@ -689,11 +706,12 @@ impl LayoutSolver {
                         if m.width > 0 && m.height > 0 {
                             let gw = m.width as i64;
                             let gh = m.height as i64;
-                            if !self_clip
-                                .intersect(ClipRect::from_rect_i64(gx, gy, gw, gh))
-                                .is_empty()
+                            if written < out_primitives.len()
+                                && !self_clip
+                                    .intersect(ClipRect::from_rect_i64(gx, gy, gw, gh))
+                                    .is_empty()
                             {
-                                out_primitives.push(GpuPrimitive {
+                                out_primitives[written] = GpuPrimitive {
                                     pos: [gx as f32, gy as f32],
                                     size: [gw as f32, gh as f32],
                                     bg_color: text_color,
@@ -707,7 +725,8 @@ impl LayoutSolver {
                                         m.atlas_offset,
                                     ),
                                     border_width: 0.0,
-                                });
+                                };
+                                written += 1;
                             }
                         }
                     }
@@ -717,7 +736,7 @@ impl LayoutSolver {
 
         Ok(LayoutSolveResult {
             hot_id,
-            emitted_primitives: out_primitives.len() - start_prim_len,
+            emitted_primitives: written,
         })
     }
 
@@ -918,6 +937,7 @@ pub(crate) mod tests {
     use nak_abi::{FRAME_ELEMENTS_OFFSET, FrameContext, MAX_ATLAS_SIZE, NakHeader, SectionLayout};
 
     const MEASURED_FRAMES: u64 = 100;
+    pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
 
     #[derive(Clone, Debug)]
     pub(crate) struct DeterministicAtlas {
@@ -1169,8 +1189,8 @@ pub(crate) mod tests {
         }];
         arena.capture(&mut solver, &valid_rgba, 0).unwrap();
         let mut atlas = DeterministicAtlas::default();
-        let mut prims = Vec::new();
-        solver
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let solved = solver
             .solve(
                 ClipRect::from_viewport(0, 0, 800, 600),
                 0,
@@ -1181,7 +1201,7 @@ pub(crate) mod tests {
                 &mut prims,
             )
             .unwrap();
-        assert_eq!(prims.len(), 1);
+        assert_eq!(solved.emitted_primitives, 1);
         assert_eq!(prims[0].kind_and_offset >> 24, PRIM_KIND_ICON_RGBA);
         assert_eq!((prims[0].kind_and_offset & 0x00FF_FFFF) & 3, 0);
         assert_eq!(prims[0].bg_color, 4 | (2 << 16));
@@ -1354,7 +1374,7 @@ pub(crate) mod tests {
         let layout = arena.layout;
         let mut solver = LayoutSolver::new();
         let mut atlas = DeterministicAtlas::default();
-        let mut prims = Vec::new();
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let viewport = ClipRect::from_viewport(0, 0, 1000, 600);
 
         let chars = 863u32;
@@ -1398,7 +1418,6 @@ pub(crate) mod tests {
             ..Default::default()
         }));
         arena.capture(&mut solver, &wide_row, 0).unwrap();
-        prims.clear();
         let solved = solver
             .solve(viewport, 0, 0, 0, None, &mut atlas, &mut prims)
             .unwrap();
@@ -1416,7 +1435,7 @@ pub(crate) mod tests {
         let mut arena = TestArena::new();
         let mut solver = LayoutSolver::new();
         let mut atlas = DeterministicAtlas::default();
-        let mut prims = Vec::new();
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
 
         let elements = [
             UiElement {
@@ -1497,7 +1516,7 @@ pub(crate) mod tests {
         let mut arena = TestArena::new();
         let mut solver = LayoutSolver::new();
         let mut atlas = DeterministicAtlas::default();
-        let mut prims = Vec::new();
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
 
         let elements = [
             UiElement {
@@ -1546,7 +1565,6 @@ pub(crate) mod tests {
         arena.capture(&mut solver, &elements, 0).unwrap();
 
         // 1. Wide viewport (`1000x600`): 1 row of height `100 px`; footer at `y = 100`, `width = 1000`.
-        prims.clear();
         solver
             .solve(
                 ClipRect::from_viewport(0, 0, 1000, 600),
@@ -1565,7 +1583,6 @@ pub(crate) mod tests {
 
         // 2. Medium resize (`500x600`): forward order packs (`300x20` + `200x100` -> row 1 height 100)
         // and wraps `300x100` onto row 2 (`y = 100`), growing height to `200 px` and pushing footer to `y = 200`.
-        prims.clear();
         solver
             .solve(
                 ClipRect::from_viewport(0, 0, 500, 600),
@@ -1584,7 +1601,6 @@ pub(crate) mod tests {
 
         // 3. Narrow resize (`300x600`): all 3 children stack onto 3 rows (`20 + 100 + 100 = 220 px`),
         // pushing the footer down to `y = 220`, `width = 300`.
-        prims.clear();
         solver
             .solve(
                 ClipRect::from_viewport(0, 0, 300, 600),
@@ -1624,7 +1640,7 @@ pub(crate) mod tests {
 
         arena.capture(&mut solver, &elements, 0).unwrap();
 
-        let mut prims = Vec::new();
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         // Scroll down to `scroll_y = 400_000 px` (card #5001 at `y = 0`, well beyond `u16::MAX = 65,535`).
         let res = solver
             .solve(
@@ -1642,6 +1658,28 @@ pub(crate) mod tests {
         assert_eq!(res.emitted_primitives, 13);
         // Mouse at `(500, 10)` hits card #5001 (`y = 0..80`), NOT card #5000 (`y = -80..0`).
         assert_eq!(res.hot_id, 5001);
+
+        // A five-slot slice catches a write cursor that advances without writing or writes without advancing.
+        let mut capped = [GpuPrimitive::default(); 5];
+        let capped_res = solver
+            .solve(
+                ClipRect::from_viewport(0, 0, 1000, 800),
+                400_000,
+                500,
+                10,
+                None,
+                &mut atlas,
+                &mut capped,
+            )
+            .unwrap();
+        assert_eq!(
+            capped_res,
+            LayoutSolveResult {
+                hot_id: 5001,
+                emitted_primitives: 5,
+            }
+        );
+        assert_eq!(capped[..], prims[..5]);
     }
 
     #[test]
@@ -1668,10 +1706,9 @@ pub(crate) mod tests {
         let mut solver = LayoutSolver::new();
         arena.capture(&mut solver, &elements, 0).unwrap();
         let mut atlas = DeterministicAtlas::default();
-        let mut prims = Vec::new();
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         measure("layout Passes 1..4, 10,000 cards", "element", || {
             for _ in 0..MEASURED_FRAMES {
-                prims.clear();
                 solver
                     .solve(
                         ClipRect::from_viewport(0, 0, 1000, 800),

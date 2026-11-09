@@ -31,7 +31,7 @@ const _: () = assert!(usize::BITS == 64, "the 4 GB Arena requires a 64-bit host"
 const RETURN_SENTINEL_PC: u32 = 0xFFFF_FFFC;
 
 /// Instruction budget of one `render()` call, 16 ms at the slowest of the three interpreter rates in `PERFORMANCE.md` §5.
-const MAX_FRAME_INSTRUCTIONS: u32 = 7_000_000;
+pub const MAX_FRAME_INSTRUCTIONS: u32 = 7_000_000;
 
 /// Load-time rejection reasons for an untrusted `.nak` image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -570,10 +570,12 @@ mod tests {
     use super::interpreter::A0;
     use super::test_support::*;
     use super::*;
-    use crate::layout::tests::DeterministicAtlas;
+    use crate::layout::tests::{DeterministicAtlas, PRIMITIVE_CAPACITY};
     use crate::layout::{ClipRect, LayoutSolver};
     use crate::measure::measure;
-    use nak_abi::{ARENA_CODE_OFFSET, LAYOUT_COL, NAK_SIGNED_HEADER_BYTES, PRIM_KIND_GLYPH_GRAY};
+    use nak_abi::{
+        ARENA_CODE_OFFSET, GpuPrimitive, LAYOUT_COL, NAK_SIGNED_HEADER_BYTES, PRIM_KIND_GLYPH_GRAY,
+    };
 
     const MEASURED_SANDBOXES: u64 = 1_000;
 
@@ -899,7 +901,7 @@ mod tests {
         );
 
         let mut atlas = DeterministicAtlas::default();
-        let mut prims = Vec::new();
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solver
             .solve(
                 ClipRect::from_viewport(0, 0, 800, 600),
@@ -915,7 +917,7 @@ mod tests {
         assert_eq!(solved.emitted_primitives, 1 + text.len());
         assert_eq!(prims[0].size, [800.0, 600.0]);
         assert!(
-            prims[1..]
+            prims[1..solved.emitted_primitives]
                 .iter()
                 .all(|p| p.kind_and_offset >> 24 == PRIM_KIND_GLYPH_GRAY)
         );

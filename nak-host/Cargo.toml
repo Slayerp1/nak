@@ -15,8 +15,10 @@ path = "src/main.rs"
 
 [dependencies]
 nak-abi.workspace = true
+ash.workspace = true
 bytemuck.workspace = true
 ed25519-dalek.workspace = true
+winit.workspace = true
 
 [dev-dependencies]
 nak-pack.workspace = true

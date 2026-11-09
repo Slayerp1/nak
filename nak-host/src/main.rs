@@ -7,7 +7,6 @@ pub mod pages;
 pub mod renderer;
 pub mod sandbox;
 pub mod shell;
-pub mod tab;
 pub mod view;
 pub mod window;
 

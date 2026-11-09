@@ -66,6 +66,14 @@ impl ClipRect {
     }
 
     #[inline]
+    pub fn get_width(self) -> u16 {
+        u16::try_from(self.max_x.saturating_sub(self.min_x).max(0)).unwrap_or(u16::MAX)
+    }
+
+    pub fn get_height(self) -> u16 {
+        u16::try_from(self.max_y.saturating_sub(self.min_y).max(0)).unwrap_or(u16::MAX)
+    }
+
     pub fn pack_min(self) -> u32 {
         GpuPrimitive::pack_xy(self.min_x as u16, self.min_y as u16)
     }

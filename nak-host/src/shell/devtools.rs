@@ -1,0 +1,419 @@
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::fmt::Write;
+
+use super::tab::Tab;
+use crate::layout::{ClipRect, LayoutSolver};
+use crate::renderer::RING_SLOT_BYTES;
+use crate::view::{FrameTimings, View};
+use nak_abi::{
+    ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
+    ANCHOR_RIGHT, GpuPrimitive, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_OVERLAY,
+    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, UiElement,
+};
+use nak_ui::{Style, Ui, Variant, id, with_alpha};
+
+pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
+    DevToolsTab::Performance,
+    DevToolsTab::Elements,
+    DevToolsTab::Memory,
+    DevToolsTab::Network,
+];
+pub(super) const PRESENT_MODE: u64 = id("present_mode");
+const DEVTOOLS_ALPHA: u8 = 0xE0;
+const DEVTOOLS_WIDTH: u16 = 300;
+const DEVTOOLS_HEIGHT: u16 = 340;
+const DEVTOOLS_PADDING: u16 = 8;
+const DEVTOOLS_CONTENT_WIDTH: u16 = DEVTOOLS_WIDTH - 2 * DEVTOOLS_PADDING;
+const DEVTOOLS_GAP: u16 = 6;
+const DEVTOOLS_ROW_GAP: u16 = 2;
+const DEVTOOLS_TAB_HEIGHT: u16 = 24;
+const DEVTOOLS_TAB_PADDING: u16 = 8;
+const DEVTOOLS_FONT_PX: u16 = 12;
+const PRESENT_BUTTON_HEIGHT: u16 = 20;
+const GAUGE_HEIGHT: u16 = 8;
+const INSPECTOR_CONTENT_ALPHA: u8 = 0x55;
+const INSPECTOR_PADDING_ALPHA: u8 = 0x44;
+const ELEMENT_BYTES: u64 = size_of::<UiElement>() as u64;
+const LAYOUT_FLAG_NAMES: [LayoutFlagName; 13] = [
+    LayoutFlagName::new(LAYOUT_ROW, "ROW"),
+    LayoutFlagName::new(LAYOUT_COL, "COL"),
+    LayoutFlagName::new(LAYOUT_WRAP, "WRAP"),
+    LayoutFlagName::new(LAYOUT_EXPAND_W, "EXPAND_W"),
+    LayoutFlagName::new(LAYOUT_EXPAND_H, "EXPAND_H"),
+    LayoutFlagName::new(ALIGN_CENTER_MAIN, "CENTER_MAIN"),
+    LayoutFlagName::new(ALIGN_CENTER_CROSS, "CENTER_CROSS"),
+    LayoutFlagName::new(LAYOUT_RGBA_BUFFER, "RGBA_BUFFER"),
+    LayoutFlagName::new(LAYOUT_OVERLAY, "OVERLAY"),
+    LayoutFlagName::new(ANCHOR_RIGHT, "ANCHOR_RIGHT"),
+    LayoutFlagName::new(ANCHOR_BOTTOM, "ANCHOR_BOTTOM"),
+    LayoutFlagName::new(ANCHOR_CENTER_X, "ANCHOR_CENTER_X"),
+    LayoutFlagName::new(ANCHOR_CENTER_Y, "ANCHOR_CENTER_Y"),
+];
+const RING_SLOT_KB: usize = RING_SLOT_BYTES / 1024;
+// @INVARIANT The atlas bakes the Greek block and has no U+00B5, so the micro sign of the DevTools rows is the Greek mu U+03BC
+const MICROSECONDS: &str = "\u{3bc}s";
+const PERFORMANCE_TAB: u64 = id("performance_tab");
+const ELEMENTS_TAB: u64 = id("elements_tab");
+const MEMORY_TAB: u64 = id("memory_tab");
+const NETWORK_TAB: u64 = id("network_tab");
+// @INVARIANT The panel id gives the shell hit test a nonzero id over the DevTools box, which keeps hover and clicks away from the View underneath, and no code compares it
+const DEVTOOLS_PANEL: u64 = id("devtools_panel");
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum DevToolsTab {
+    Performance,
+    Elements,
+    Memory,
+    Network,
+}
+
+impl DevToolsTab {
+    pub(super) fn get_id(self) -> u64 {
+        match self {
+            Self::Performance => PERFORMANCE_TAB,
+            Self::Elements => ELEMENTS_TAB,
+            Self::Memory => MEMORY_TAB,
+            Self::Network => NETWORK_TAB,
+        }
+    }
+
+    fn get_label(self) -> &'static str {
+        match self {
+            Self::Performance => "Performance",
+            Self::Elements => "Elements",
+            Self::Memory => "Memory",
+            Self::Network => "Network",
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) struct InspectedElement {
+    pub(super) serial: u32,
+    pub(super) view_index: usize,
+    pub(super) element_index: usize,
+}
+
+pub(super) fn write_devtools(
+    ui: &mut Ui<&mut LayoutSolver>,
+    current: DevToolsTab,
+    timings: &FrameTimings,
+    tab: &Tab,
+    inspected: Option<InspectedElement>,
+) {
+    let panel = ui
+        .style_panel()
+        .col()
+        .overlay()
+        .anchor_right()
+        .anchor_bottom()
+        .w(DEVTOOLS_WIDTH)
+        .h(DEVTOOLS_HEIGHT)
+        .pad(DEVTOOLS_PADDING)
+        .gap(DEVTOOLS_GAP)
+        .bg(with_alpha(ui.theme.surface, DEVTOOLS_ALPHA))
+        .id(DEVTOOLS_PANEL);
+    ui.container(panel, |ui| {
+        ui.container(Style::new().row().gap(DEVTOOLS_ROW_GAP), |ui| {
+            for devtools_tab in DEVTOOLS_TABS {
+                write_devtools_tab(ui, devtools_tab, devtools_tab == current);
+            }
+        });
+        ui.container(
+            Style::new().col().gap(DEVTOOLS_ROW_GAP),
+            |ui| match current {
+                DevToolsTab::Performance => write_performance_rows(ui, timings),
+                DevToolsTab::Elements => write_elements_rows(ui, tab, inspected),
+                DevToolsTab::Memory => write_memory_rows(ui, tab.get_active_view()),
+                DevToolsTab::Network => write_network_rows(ui, tab.get_active_view()),
+            },
+        );
+    });
+}
+
+pub(super) fn write_inspector_boxes(
+    ui: &mut Ui<&mut LayoutSolver>,
+    view: &View,
+    element_index: usize,
+    pane: ClipRect,
+) {
+    let theme = ui.theme;
+    let solver = view.get_solver();
+    let rect = solver.get_node_rect(element_index);
+    let [top, right, bottom, left] = solver.elements()[element_index].padding.map(i32::from);
+    let outer = ClipRect {
+        min_x: rect.x,
+        min_y: rect.y,
+        max_x: rect.x.saturating_add(rect.w.max(0)),
+        max_y: rect.y.saturating_add(rect.h.max(0)),
+    };
+    let content = ClipRect {
+        min_x: outer.min_x.saturating_add(left),
+        min_y: outer.min_y.saturating_add(top),
+        max_x: outer.max_x.saturating_sub(right),
+        max_y: outer.max_y.saturating_sub(bottom),
+    };
+    let padding_fill = Style::new().bg(with_alpha(theme.warning, INSPECTOR_PADDING_ALPHA));
+    write_inspector_box(ui, pane.intersect(outer), padding_fill);
+    let content_fill = Style::new().bg(with_alpha(theme.primary, INSPECTOR_CONTENT_ALPHA));
+    write_inspector_box(ui, pane.intersect(content), content_fill);
+    let clip_border = Style::new().border(theme.danger, 1);
+    write_inspector_box(
+        ui,
+        pane.intersect(solver.get_node_clip(element_index)),
+        clip_border,
+    );
+}
+
+struct LayoutFlagName {
+    flag: u32,
+    name: &'static str,
+}
+
+impl LayoutFlagName {
+    const fn new(flag: u32, name: &'static str) -> Self {
+        Self { flag, name }
+    }
+}
+
+fn write_devtools_tab(ui: &mut Ui<&mut LayoutSolver>, devtools_tab: DevToolsTab, selected: bool) {
+    let variant = if selected {
+        Variant::Secondary
+    } else {
+        Variant::Ghost
+    };
+    let style = ui
+        .style_button(devtools_tab.get_id(), variant)
+        .h(DEVTOOLS_TAB_HEIGHT)
+        .pad_xy(DEVTOOLS_TAB_PADDING, 0)
+        .font(DEVTOOLS_FONT_PX);
+    ui.text(style, devtools_tab.get_label());
+}
+
+fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings) {
+    write_us_row(ui, "guest", timings.guest_us);
+    ui.kv_row(
+        "instructions",
+        format_args!("{}", timings.guest_instructions),
+    );
+    write_us_row(ui, "pass 0", timings.pass0_us);
+    write_us_row(ui, "solve", timings.solve_us);
+    ui.kv_row(
+        "view",
+        format_args!(
+            "{} elements, {} prims",
+            timings.elements, timings.primitives
+        ),
+    );
+    ui.kv_row(
+        "views",
+        format_args!(
+            "{} panes, {:.1} {MICROSECONDS}",
+            timings.views, timings.views_solve_us
+        ),
+    );
+    write_us_row(ui, "shell", timings.shell_us);
+    write_us_row(ui, "record+submit", timings.record_submit_us);
+    write_us_row(ui, "gpu", timings.gpu_us);
+    write_us_row(ui, "frame", timings.frame_us);
+    ui.kv_row("draws", format_args!("1, descriptors: 0"));
+    let ring_used_kb = (timings.total_primitives * size_of::<GpuPrimitive>()).div_ceil(1024);
+    ui.kv_row("ring", format_args!("{ring_used_kb} / {RING_SLOT_KB} KB"));
+    if timings.dropped_primitives > 0 {
+        ui.kv_row("dropped", format_args!("{}", timings.dropped_primitives));
+    }
+    ui.kv_row_with("present", |ui| {
+        let button = ui
+            .style_button(PRESENT_MODE, Variant::Secondary)
+            .h(PRESENT_BUTTON_HEIGHT)
+            .pad_xy(DEVTOOLS_TAB_PADDING, 0)
+            .font(DEVTOOLS_FONT_PX);
+        ui.text(button, timings.present_mode);
+    });
+    ui.kv_row("resizes", format_args!("{}", timings.resizes));
+    ui.kv_row("frames", format_args!("{}", timings.frames_presented));
+}
+
+fn write_elements_rows(
+    ui: &mut Ui<&mut LayoutSolver>,
+    tab: &Tab,
+    inspected: Option<InspectedElement>,
+) {
+    let Some(inspected) = inspected else {
+        ui.kv_row("element", format_args!("none, point at a pane"));
+        return;
+    };
+    let solver = tab.views[inspected.view_index].get_solver();
+    let element = solver.elements()[inspected.element_index];
+    let rect = solver.get_node_rect(inspected.element_index);
+    ui.kv_row(
+        "element",
+        format_args!(
+            "{} in pane {}",
+            inspected.element_index, inspected.view_index
+        ),
+    );
+    if element.parent_idx == u32::MAX {
+        ui.kv_row("parent", format_args!("none, the root"));
+    } else {
+        ui.kv_row("parent", format_args!("{}", element.parent_idx));
+    }
+    ui.kv_row(
+        "rect",
+        format_args!("x {}, y {}, w {}, h {}", rect.x, rect.y, rect.w, rect.h),
+    );
+    write_wide_row(
+        ui,
+        "flags",
+        format_args!("{}", format_layout_flags(element.layout_flags)),
+    );
+    let [top, right, bottom, left] = element.padding;
+    ui.kv_row("padding", format_args!("{top} {right} {bottom} {left}"));
+    ui.kv_row("gap", format_args!("{}", element.gap));
+    ui.kv_row("font", format_args!("{}", element.font_size));
+    ui.kv_row("text", format_args!("{} B", element.text_len));
+    if element.id != 0 {
+        ui.kv_row("id", format_args!("{:016x}", element.id));
+    }
+}
+
+fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
+    let Some(guest) = view.get_guest() else {
+        ui.kv_row("source", format_args!("host page, no arena"));
+        return;
+    };
+    let header = guest.read_header();
+    let frame = guest.read_frame_context();
+    let element_bytes = u64::from(frame.element_count) * ELEMENT_BYTES;
+    let tail_bytes = u64::from(frame.frame_bytes_used);
+    ui.kv_row(
+        "elements",
+        format_args!(
+            "{} x {ELEMENT_BYTES} B = {element_bytes} B",
+            frame.element_count
+        ),
+    );
+    ui.kv_row("frame tail", format_args!("{tail_bytes} B"));
+    ui.kv_row("frame arena", format_args!("{} B", header.frame_arena_size));
+    write_frame_gauge(
+        ui,
+        element_bytes,
+        tail_bytes,
+        u64::from(header.frame_arena_size),
+    );
+    ui.kv_row(
+        "heap",
+        format_args!("{} B, usage: guest-side", header.heap_size),
+    );
+    ui.kv_row("stack", format_args!("{} B", header.stack_size));
+}
+
+fn write_frame_gauge(
+    ui: &mut Ui<&mut LayoutSolver>,
+    element_bytes: u64,
+    tail_bytes: u64,
+    arena_bytes: u64,
+) {
+    let theme = ui.theme;
+    let width = u64::from(DEVTOOLS_CONTENT_WIDTH);
+    let arena_bytes = arena_bytes.max(1);
+    let left = (element_bytes * width / arena_bytes).min(width);
+    let right = (tail_bytes * width / arena_bytes).min(width - left);
+    let gauge = Style::new()
+        .row()
+        .w(DEVTOOLS_CONTENT_WIDTH)
+        .h(GAUGE_HEIGHT)
+        .radius(2)
+        .bg(theme.surface_hover);
+    ui.container(gauge, |ui| {
+        ui.node(
+            Style::new()
+                .w(left as u16)
+                .h(GAUGE_HEIGHT)
+                .bg(theme.primary),
+        );
+        ui.node(Style::new().expand_w());
+        ui.node(
+            Style::new()
+                .w(right as u16)
+                .h(GAUGE_HEIGHT)
+                .bg(theme.warning),
+        );
+    });
+}
+
+fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
+    let Some(guest) = view.get_guest() else {
+        ui.kv_row("source", format_args!("host page"));
+        return;
+    };
+    let header = guest.read_header();
+    write_wide_row(ui, "address", format_args!("{}", view.get_address()));
+    ui.kv_row("image", format_args!("{} B", guest.get_image_len()));
+    ui.kv_row("code", format_args!("{} B", header.code_size));
+    ui.kv_row("rodata", format_args!("{} B", header.rodata_size));
+    ui.kv_row("data", format_args!("{} B", header.data_size));
+    ui.kv_row("bss", format_args!("{} B", header.bss_size));
+    write_wide_row(ui, "app id", format_args!("{}", format_hex(&header.app_id)));
+    ui.kv_row("app version", format_args!("{}", header.app_version));
+    ui.kv_row(
+        "pubkey",
+        format_args!("{}", format_hex(&header.pubkey[..8])),
+    );
+    write_us_row(ui, "verify", guest.get_verify_us());
+}
+
+fn write_wide_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: fmt::Arguments<'_>) {
+    ui.kv_row_with(key, |_| {});
+    let value_style = Style::new()
+        .wrap()
+        .w(DEVTOOLS_CONTENT_WIDTH)
+        .font(DEVTOOLS_FONT_PX)
+        .text_color(ui.theme.text);
+    ui.text_fmt(value_style, value);
+}
+
+fn write_us_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, us: f64) {
+    ui.kv_row(key, format_args!("{us:.1} {MICROSECONDS}"));
+}
+
+fn format_layout_flags(flags: u32) -> String {
+    let capacity = LAYOUT_FLAG_NAMES
+        .iter()
+        .map(|flag| flag.name.len() + 1)
+        .sum();
+    let mut names = String::with_capacity(capacity);
+    for flag in LAYOUT_FLAG_NAMES
+        .iter()
+        .filter(|flag| flags & flag.flag != 0)
+    {
+        if !names.is_empty() {
+            names.push(' ');
+        }
+        names.push_str(flag.name);
+    }
+    if names.is_empty() {
+        names.push_str("none");
+    }
+    names
+}
+
+fn format_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn write_inspector_box(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, style: Style) {
+    if rect.is_empty() {
+        return;
+    }
+    ui.overlay_at(rect.min_x, rect.min_y, |ui| {
+        let size = style.w(rect.get_width()).h(rect.get_height());
+        ui.node(size);
+    });
+}

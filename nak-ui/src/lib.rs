@@ -229,6 +229,16 @@ impl<S: ElementSink> Ui<S> {
         })
     }
 
+    pub fn overlay_at(&mut self, x: i32, y: i32, children: impl FnOnce(&mut Self)) {
+        self.container(Style::new().overlay().col(), |ui| {
+            ui.node(Style::new().h(clamp_to_u16(y)));
+            ui.container(Style::new().row(), |ui| {
+                ui.node(Style::new().w(clamp_to_u16(x)));
+                children(ui);
+            });
+        });
+    }
+
     pub fn style_button(&self, id: u64, variant: Variant) -> Style {
         let theme = self.theme;
         let [rest_bg, hovered_bg, clicked_bg] = match variant {
@@ -583,4 +593,8 @@ const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
 
 const fn replace_zero(hash: u64) -> u64 {
     if hash == 0 { 1 } else { hash }
+}
+
+fn clamp_to_u16(value: i32) -> u16 {
+    u16::try_from(value.max(0)).unwrap_or(u16::MAX)
 }

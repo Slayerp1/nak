@@ -1,10 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::fmt;
-use std::fmt::Write;
 use std::mem;
-use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
@@ -14,23 +11,27 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
 
 use crate::atlas::Atlas;
-use crate::layout::{
-    ClipRect, FontAtlas, LayoutSolveResult, LayoutSolver, NodeRect, measure_text_width,
-};
+use crate::layout::{ClipRect, FontAtlas, LayoutSolveResult, LayoutSolver, NodeRect};
 use crate::pages::HostPage;
-use crate::renderer::{FrameSlot, RING_SLOT_BYTES};
-use crate::tab::Tab;
+use crate::renderer::FrameSlot;
 use crate::view::{FrameTimings, View, calculate_elapsed_us};
+use address::AddressEdit;
+use devtools::{
+    DEVTOOLS_TABS, DevToolsTab, InspectedElement, PRESENT_MODE, write_devtools,
+    write_inspector_boxes,
+};
 use nak_abi::{
-    ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, FrameContext, GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD,
-    ICON_SPLIT, ICON_WARNING, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_OVERLAY,
-    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, UiElement,
+    FrameContext, GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT,
+    ICON_WARNING,
 };
 use nak_ui::{
-    BUTTON_HEIGHT, PILL_MIN_WIDTH, Style, TEXT_FIELD_FONT_SIZE, TEXT_FIELD_PADDING, TextCursor,
-    Tone, Ui, Variant, id, id_idx, with_alpha,
+    BUTTON_HEIGHT, PILL_MIN_WIDTH, Style, TEXT_FIELD_PADDING, Tone, Ui, Variant, id, id_idx,
 };
+use tab::Tab;
+
+mod address;
+mod devtools;
+mod tab;
 
 const BAR_ROW_HEIGHT: u16 = 36;
 const BAR_HEIGHT: u16 = 2 * BAR_ROW_HEIGHT;
@@ -41,47 +42,10 @@ const TAB_ROW_BUTTONS: u32 = 3;
 const TAB_ROW_GAPS: u32 = 4;
 const PILL_MAX_WIDTH: u32 = 180;
 const NEW_TAB_FONT_PX: u16 = 24;
-const WORD_SEPARATORS: [char; 4] = [' ', '\\', '/', '.'];
 const BODY_PADDING: u16 = 8;
 const BANNER_GAP: u16 = 8;
 const DIVIDER_BAND_PX: u16 = 8;
 const DIVIDER_LINE_PX: u16 = 2;
-const DEVTOOLS_ALPHA: u8 = 0xE0;
-const DEVTOOLS_WIDTH: u16 = 300;
-const DEVTOOLS_HEIGHT: u16 = 340;
-const DEVTOOLS_PADDING: u16 = 8;
-const DEVTOOLS_CONTENT_WIDTH: u16 = DEVTOOLS_WIDTH - 2 * DEVTOOLS_PADDING;
-const DEVTOOLS_GAP: u16 = 6;
-const DEVTOOLS_ROW_GAP: u16 = 2;
-const DEVTOOLS_TAB_HEIGHT: u16 = 24;
-const DEVTOOLS_TAB_PADDING: u16 = 8;
-const DEVTOOLS_FONT_PX: u16 = 12;
-const DEVTOOLS_TABS: [DevToolsTab; 4] = [
-    DevToolsTab::Performance,
-    DevToolsTab::Elements,
-    DevToolsTab::Memory,
-    DevToolsTab::Network,
-];
-const PRESENT_BUTTON_HEIGHT: u16 = 20;
-const GAUGE_HEIGHT: u16 = 8;
-const INSPECTOR_CONTENT_ALPHA: u8 = 0x55;
-const INSPECTOR_PADDING_ALPHA: u8 = 0x44;
-const ELEMENT_BYTES: u64 = size_of::<UiElement>() as u64;
-const LAYOUT_FLAG_NAMES: [LayoutFlagName; 13] = [
-    LayoutFlagName::new(LAYOUT_ROW, "ROW"),
-    LayoutFlagName::new(LAYOUT_COL, "COL"),
-    LayoutFlagName::new(LAYOUT_WRAP, "WRAP"),
-    LayoutFlagName::new(LAYOUT_EXPAND_W, "EXPAND_W"),
-    LayoutFlagName::new(LAYOUT_EXPAND_H, "EXPAND_H"),
-    LayoutFlagName::new(ALIGN_CENTER_MAIN, "CENTER_MAIN"),
-    LayoutFlagName::new(ALIGN_CENTER_CROSS, "CENTER_CROSS"),
-    LayoutFlagName::new(LAYOUT_RGBA_BUFFER, "RGBA_BUFFER"),
-    LayoutFlagName::new(LAYOUT_OVERLAY, "OVERLAY"),
-    LayoutFlagName::new(ANCHOR_RIGHT, "ANCHOR_RIGHT"),
-    LayoutFlagName::new(ANCHOR_BOTTOM, "ANCHOR_BOTTOM"),
-    LayoutFlagName::new(ANCHOR_CENTER_X, "ANCHOR_CENTER_X"),
-    LayoutFlagName::new(ANCHOR_CENTER_Y, "ANCHOR_CENTER_Y"),
-];
 const ABOUT_WIDTH: u16 = 320;
 const ABOUT_PADDING: u16 = 12;
 const MENU_WIDTH: u16 = 160;
@@ -90,10 +54,7 @@ const MENU_GAP: u16 = 2;
 const NO_POINTER: i16 = -1;
 const SCROLL_FONT_PX: u16 = 16;
 const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
-const RING_SLOT_KB: usize = RING_SLOT_BYTES / 1024;
 const SHELL_PRIMITIVES: usize = 16384;
-// @INVARIANT The atlas bakes the Greek block and has no U+00B5, so the micro sign of the DevTools rows is the Greek mu U+03BC
-const MICROSECONDS: &str = "\u{3bc}s";
 const TAB_ID_NAME: &str = "tab";
 const TAB_CLOSE_ID_NAME: &str = "tab_close";
 const RELOAD_VIEW_ID_NAME: &str = "reload_view";
@@ -107,22 +68,16 @@ const ADDRESS: u64 = id("address");
 const RELOAD: u64 = id("reload");
 const SPLIT: u64 = id("split");
 const DEVTOOLS: u64 = id("devtools");
-const PERFORMANCE_TAB: u64 = id("performance_tab");
-const ELEMENTS_TAB: u64 = id("elements_tab");
-const MEMORY_TAB: u64 = id("memory_tab");
-const NETWORK_TAB: u64 = id("network_tab");
-const PRESENT_MODE: u64 = id("present_mode");
 const CLOSE: u64 = id("close");
 const DIVIDER_X: u64 = id("divider_x");
 const DIVIDER_Y: u64 = id("divider_y");
 const DISMISS_OPEN_ERROR: u64 = id("dismiss_open_error");
 const ABOUT_CLOSE: u64 = id("about_close");
-// @INVARIANT These five ids give the shell hit test a nonzero id over the bar, banner, menu, About and DevTools boxes, which keeps hover and clicks away from the View underneath, and no code compares them
+// @INVARIANT These four ids give the shell hit test a nonzero id over the bar, banner, menu and About boxes, which keeps hover and clicks away from the View underneath, and no code compares them
 const BAR: u64 = id("bar");
 const BANNER: u64 = id("banner");
 const MENU_PANEL: u64 = id("menu_panel");
 const ABOUT_PANEL: u64 = id("about_panel");
-const DEVTOOLS_PANEL: u64 = id("devtools_panel");
 const EXIT_FRAME: ShellFrame = ShellFrame {
     primitive_count: 0,
     exit_requested: true,
@@ -592,8 +547,7 @@ impl Shell {
             .as_ref()
             .and_then(|_| self.find_address_rect());
         if let Some(edit) = &mut self.address_edit {
-            let inner_w = address_rect.map_or(i32::MAX, calculate_field_inner_width);
-            edit.clamp_visible_start(inner_w, &atlas);
+            edit.clamp_visible_start(address_rect, &atlas);
         }
         let tabs = &self.tabs;
         let active = self.active;
@@ -603,7 +557,7 @@ impl Shell {
         let rects = tab.calculate_view_rects(body_rect);
         let highlighted_divider = self.dragged_divider.unwrap_or(self.shell_hot_id);
         let address = match &self.address_edit {
-            Some(edit) => Cow::Borrowed(&edit.text[edit.visible_start..]),
+            Some(edit) => Cow::Borrowed(edit.get_visible_text()),
             None => view.get_address(),
         };
         let cursor = self
@@ -701,7 +655,7 @@ impl Shell {
                 });
             }
             if menu_visible {
-                write_overlay_at(ui, BAR_PADDING_X, BAR_ROW_HEIGHT, write_menu);
+                ui.overlay_at(BAR_PADDING_X.into(), BAR_ROW_HEIGHT.into(), write_menu);
             }
         });
     }
@@ -763,7 +717,7 @@ impl Shell {
         let Some(edit) = &self.address_edit else {
             return;
         };
-        let opened = View::open(&edit.text);
+        let opened = View::open(edit.get_text());
         let tab = self.get_tab_mut();
         match opened {
             Ok(view) => {
@@ -839,45 +793,11 @@ impl Shell {
         let Some(edit) = &mut self.address_edit else {
             return false;
         };
-        match &event.logical_key {
-            Key::Named(NamedKey::ArrowLeft) => {
-                let to = match edit.get_selection() {
-                    Some(selection) if !extends_selection => selection.start,
-                    _ if is_shortcut => find_word_start(&edit.text, edit.caret),
-                    _ => find_previous_char(&edit.text, edit.caret),
-                };
-                edit.move_caret(to, extends_selection);
-            }
-            Key::Named(NamedKey::ArrowRight) => {
-                let to = match edit.get_selection() {
-                    Some(selection) if !extends_selection => selection.end,
-                    _ if is_shortcut => find_next_word_start(&edit.text, edit.caret),
-                    _ => find_next_char(&edit.text, edit.caret),
-                };
-                edit.move_caret(to, extends_selection);
-            }
-            Key::Named(NamedKey::Home) => edit.move_caret(0, extends_selection),
-            Key::Named(NamedKey::End) => edit.move_caret(edit.text.len(), extends_selection),
-            Key::Named(NamedKey::Backspace) => edit.delete_backward(),
-            Key::Named(NamedKey::Delete) => edit.delete_forward(),
-            _ if is_shortcut => {
-                if !is_letter_key(event, "a", KeyCode::KeyA) {
-                    return false;
-                }
-                edit.select_all();
-            }
-            _ => {
-                let Some(typed) = event
-                    .text
-                    .as_deref()
-                    .filter(|text| !text.chars().any(char::is_control))
-                else {
-                    return false;
-                };
-                edit.insert(typed);
-            }
+        if is_shortcut && is_letter_key(event, "a", KeyCode::KeyA) {
+            edit.select_all();
+            return true;
         }
-        true
+        edit.apply_key(event, is_shortcut, extends_selection)
     }
 
     fn place_address_caret(&mut self) {
@@ -992,8 +912,8 @@ impl Shell {
         };
         let view = self.get_view(index);
         FrameContext {
-            viewport_w: calculate_rect_width(view_rect),
-            viewport_h: calculate_rect_height(view_rect),
+            viewport_w: view_rect.get_width(),
+            viewport_h: view_rect.get_height(),
             mouse_x,
             mouse_y,
             hot_id: view.input.hot_id,
@@ -1012,112 +932,6 @@ struct WindowInput {
     pending_shell_change: bool,
 }
 
-struct AddressEdit {
-    text: String,
-    caret: usize,
-    anchor: Option<usize>,
-    visible_start: usize,
-}
-
-impl AddressEdit {
-    fn new(text: String) -> Self {
-        Self {
-            caret: text.len(),
-            anchor: Some(0),
-            visible_start: 0,
-            text,
-        }
-    }
-
-    fn get_selection(&self) -> Option<Range<usize>> {
-        let anchor = self.anchor?;
-        (anchor != self.caret).then(|| anchor.min(self.caret)..anchor.max(self.caret))
-    }
-
-    fn clamp_visible_start(&mut self, inner_w: i32, atlas: &impl FontAtlas) {
-        self.visible_start = self.visible_start.min(self.caret);
-        while self.visible_start < self.caret
-            && measure_text_width(
-                atlas,
-                &self.text[self.visible_start..self.caret],
-                TEXT_FIELD_FONT_SIZE,
-            ) >= inner_w
-        {
-            self.visible_start = find_next_char(&self.text, self.visible_start);
-        }
-    }
-
-    fn measure_cursor(&self, atlas: &impl FontAtlas) -> TextCursor {
-        let visible = &self.text[self.visible_start..];
-        // @INVARIANT Every position is the width of the prefix from the start of the visible text, because the subpixel phase of a glyph depends on the pen before it and a selection measured from its first character lands off the drawn glyphs
-        let measure_to = |index: usize| {
-            let prefix = &visible[..index.saturating_sub(self.visible_start)];
-            clamp_to_u16(measure_text_width(atlas, prefix, TEXT_FIELD_FONT_SIZE).max(0) as u32)
-        };
-        let selection = self.get_selection().unwrap_or(self.caret..self.caret);
-        TextCursor {
-            caret_x: measure_to(self.caret),
-            caret_height: atlas.line_height(TEXT_FIELD_FONT_SIZE) as u16,
-            selection_start_x: measure_to(selection.start),
-            selection_end_x: measure_to(selection.end),
-        }
-    }
-
-    fn select_all(&mut self) {
-        self.anchor = Some(0);
-        self.caret = self.text.len();
-    }
-
-    fn move_caret(&mut self, to: usize, extends_selection: bool) {
-        if extends_selection {
-            self.anchor.get_or_insert(self.caret);
-        } else {
-            self.anchor = None;
-        }
-        self.caret = to;
-    }
-
-    fn place_caret(&mut self, click_x: i32, atlas: &impl FontAtlas) {
-        let visible = &self.text[self.visible_start..];
-        let nearest = visible
-            .char_indices()
-            .map(|(start, _)| start)
-            .chain([visible.len()])
-            .min_by_key(|&end| {
-                let prefix_x = measure_text_width(atlas, &visible[..end], TEXT_FIELD_FONT_SIZE);
-                (prefix_x - click_x).abs()
-            })
-            .unwrap_or(0);
-        self.move_caret(self.visible_start + nearest, false);
-    }
-
-    fn insert(&mut self, typed: &str) {
-        let range = self.get_selection().unwrap_or(self.caret..self.caret);
-        self.replace(range, typed);
-    }
-
-    fn delete_backward(&mut self) {
-        let range = self
-            .get_selection()
-            .unwrap_or_else(|| find_previous_char(&self.text, self.caret)..self.caret);
-        self.replace(range, "");
-    }
-
-    fn delete_forward(&mut self) {
-        let range = self
-            .get_selection()
-            .unwrap_or_else(|| self.caret..find_next_char(&self.text, self.caret));
-        self.replace(range, "");
-    }
-
-    fn replace(&mut self, range: Range<usize>, typed: &str) {
-        self.visible_start = self.visible_start.min(range.start);
-        self.caret = range.start + typed.len();
-        self.anchor = None;
-        self.text.replace_range(range, typed);
-    }
-}
-
 struct TabStrip {
     width: u16,
     pill_width: u16,
@@ -1127,52 +941,6 @@ struct TabStrip {
 impl TabStrip {
     fn get_pill_width(&self, index: usize) -> u16 {
         self.pill_width + u16::from(index < self.wider_pills)
-    }
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum DevToolsTab {
-    Performance,
-    Elements,
-    Memory,
-    Network,
-}
-
-impl DevToolsTab {
-    fn get_id(self) -> u64 {
-        match self {
-            Self::Performance => PERFORMANCE_TAB,
-            Self::Elements => ELEMENTS_TAB,
-            Self::Memory => MEMORY_TAB,
-            Self::Network => NETWORK_TAB,
-        }
-    }
-
-    fn get_label(self) -> &'static str {
-        match self {
-            Self::Performance => "Performance",
-            Self::Elements => "Elements",
-            Self::Memory => "Memory",
-            Self::Network => "Network",
-        }
-    }
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-struct InspectedElement {
-    serial: u32,
-    view_index: usize,
-    element_index: usize,
-}
-
-struct LayoutFlagName {
-    flag: u32,
-    name: &'static str,
-}
-
-impl LayoutFlagName {
-    const fn new(flag: u32, name: &'static str) -> Self {
-        Self { flag, name }
     }
 }
 
@@ -1201,44 +969,12 @@ fn calculate_tab_strip(window_w: u32, tab_count: usize) -> TabStrip {
     }
 }
 
-fn calculate_field_inner_width(rect: NodeRect) -> i32 {
-    rect.w - 2 * i32::from(TEXT_FIELD_PADDING)
-}
-
 // @INVARIANT A shortcut letter matches the logical key while the layout types ASCII and the physical key only on a layout such as Greek, because KeyCode KeyW sits on the Z of AZERTY
 fn is_letter_key(event: &KeyEvent, letter: &str, code: KeyCode) -> bool {
     match &event.logical_key {
         Key::Character(text) if text.is_ascii() => text.eq_ignore_ascii_case(letter),
         _ => event.physical_key == PhysicalKey::Code(code),
     }
-}
-
-fn find_previous_char(text: &str, index: usize) -> usize {
-    text[..index]
-        .char_indices()
-        .next_back()
-        .map_or(0, |(start, _)| start)
-}
-
-fn find_next_char(text: &str, index: usize) -> usize {
-    text[index..]
-        .chars()
-        .next()
-        .map_or(index, |ch| index + ch.len_utf8())
-}
-
-fn find_word_start(text: &str, index: usize) -> usize {
-    let head = text[..index].trim_end_matches(WORD_SEPARATORS);
-    head.rfind(WORD_SEPARATORS)
-        .map_or(0, |separator| separator + 1)
-}
-
-fn find_next_word_start(text: &str, index: usize) -> usize {
-    let tail = &text[index..];
-    let word_end = tail.find(WORD_SEPARATORS).unwrap_or(tail.len());
-    let after_word = &tail[word_end..];
-    let separators = after_word.len() - after_word.trim_start_matches(WORD_SEPARATORS).len();
-    index + word_end + separators
 }
 
 fn write_banner(
@@ -1261,237 +997,6 @@ fn write_banner(
     });
 }
 
-fn write_overlay_at(
-    ui: &mut Ui<&mut LayoutSolver>,
-    x: u16,
-    y: u16,
-    children: impl FnOnce(&mut Ui<&mut LayoutSolver>),
-) {
-    ui.container(Style::new().overlay().col(), |ui| {
-        ui.node(Style::new().h(y));
-        ui.container(Style::new().row(), |ui| {
-            ui.node(Style::new().w(x));
-            children(ui);
-        });
-    });
-}
-
-fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings) {
-    write_us_row(ui, "guest", timings.guest_us);
-    ui.kv_row(
-        "instructions",
-        format_args!("{}", timings.guest_instructions),
-    );
-    write_us_row(ui, "pass 0", timings.pass0_us);
-    write_us_row(ui, "solve", timings.solve_us);
-    ui.kv_row(
-        "view",
-        format_args!(
-            "{} elements, {} prims",
-            timings.elements, timings.primitives
-        ),
-    );
-    ui.kv_row(
-        "views",
-        format_args!(
-            "{} panes, {:.1} {MICROSECONDS}",
-            timings.views, timings.views_solve_us
-        ),
-    );
-    write_us_row(ui, "shell", timings.shell_us);
-    write_us_row(ui, "record+submit", timings.record_submit_us);
-    write_us_row(ui, "gpu", timings.gpu_us);
-    write_us_row(ui, "frame", timings.frame_us);
-    ui.kv_row("draws", format_args!("1, descriptors: 0"));
-    let ring_used_kb = (timings.total_primitives * size_of::<GpuPrimitive>()).div_ceil(1024);
-    ui.kv_row("ring", format_args!("{ring_used_kb} / {RING_SLOT_KB} KB"));
-    if timings.dropped_primitives > 0 {
-        ui.kv_row("dropped", format_args!("{}", timings.dropped_primitives));
-    }
-    ui.kv_row_with("present", |ui| {
-        let button = ui
-            .style_button(PRESENT_MODE, Variant::Secondary)
-            .h(PRESENT_BUTTON_HEIGHT)
-            .pad_xy(DEVTOOLS_TAB_PADDING, 0)
-            .font(DEVTOOLS_FONT_PX);
-        ui.text(button, timings.present_mode);
-    });
-    ui.kv_row("resizes", format_args!("{}", timings.resizes));
-    ui.kv_row("frames", format_args!("{}", timings.frames_presented));
-}
-
-fn write_elements_rows(
-    ui: &mut Ui<&mut LayoutSolver>,
-    tab: &Tab,
-    inspected: Option<InspectedElement>,
-) {
-    let Some(inspected) = inspected else {
-        ui.kv_row("element", format_args!("none, point at a pane"));
-        return;
-    };
-    let solver = tab.views[inspected.view_index].get_solver();
-    let element = solver.elements()[inspected.element_index];
-    let rect = solver.get_node_rect(inspected.element_index);
-    ui.kv_row(
-        "element",
-        format_args!(
-            "{} in pane {}",
-            inspected.element_index, inspected.view_index
-        ),
-    );
-    if element.parent_idx == u32::MAX {
-        ui.kv_row("parent", format_args!("none, the root"));
-    } else {
-        ui.kv_row("parent", format_args!("{}", element.parent_idx));
-    }
-    ui.kv_row(
-        "rect",
-        format_args!("x {}, y {}, w {}, h {}", rect.x, rect.y, rect.w, rect.h),
-    );
-    write_wide_row(
-        ui,
-        "flags",
-        format_args!("{}", format_layout_flags(element.layout_flags)),
-    );
-    let [top, right, bottom, left] = element.padding;
-    ui.kv_row("padding", format_args!("{top} {right} {bottom} {left}"));
-    ui.kv_row("gap", format_args!("{}", element.gap));
-    ui.kv_row("font", format_args!("{}", element.font_size));
-    ui.kv_row("text", format_args!("{} B", element.text_len));
-    if element.id != 0 {
-        ui.kv_row("id", format_args!("{:016x}", element.id));
-    }
-}
-
-fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
-    let Some(guest) = view.get_guest() else {
-        ui.kv_row("source", format_args!("host page, no arena"));
-        return;
-    };
-    let header = guest.read_header();
-    let frame = guest.read_frame_context();
-    let element_bytes = u64::from(frame.element_count) * ELEMENT_BYTES;
-    let tail_bytes = u64::from(frame.frame_bytes_used);
-    ui.kv_row(
-        "elements",
-        format_args!(
-            "{} x {ELEMENT_BYTES} B = {element_bytes} B",
-            frame.element_count
-        ),
-    );
-    ui.kv_row("frame tail", format_args!("{tail_bytes} B"));
-    ui.kv_row("frame arena", format_args!("{} B", header.frame_arena_size));
-    write_frame_gauge(
-        ui,
-        element_bytes,
-        tail_bytes,
-        u64::from(header.frame_arena_size),
-    );
-    ui.kv_row(
-        "heap",
-        format_args!("{} B, usage: guest-side", header.heap_size),
-    );
-    ui.kv_row("stack", format_args!("{} B", header.stack_size));
-}
-
-fn write_frame_gauge(
-    ui: &mut Ui<&mut LayoutSolver>,
-    element_bytes: u64,
-    tail_bytes: u64,
-    arena_bytes: u64,
-) {
-    let theme = ui.theme;
-    let width = u64::from(DEVTOOLS_CONTENT_WIDTH);
-    let arena_bytes = arena_bytes.max(1);
-    let left = (element_bytes * width / arena_bytes).min(width);
-    let right = (tail_bytes * width / arena_bytes).min(width - left);
-    let gauge = Style::new()
-        .row()
-        .w(DEVTOOLS_CONTENT_WIDTH)
-        .h(GAUGE_HEIGHT)
-        .radius(2)
-        .bg(theme.surface_hover);
-    ui.container(gauge, |ui| {
-        ui.node(
-            Style::new()
-                .w(left as u16)
-                .h(GAUGE_HEIGHT)
-                .bg(theme.primary),
-        );
-        ui.node(Style::new().expand_w());
-        ui.node(
-            Style::new()
-                .w(right as u16)
-                .h(GAUGE_HEIGHT)
-                .bg(theme.warning),
-        );
-    });
-}
-
-fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
-    let Some(guest) = view.get_guest() else {
-        ui.kv_row("source", format_args!("host page"));
-        return;
-    };
-    let header = guest.read_header();
-    write_wide_row(ui, "address", format_args!("{}", view.get_address()));
-    ui.kv_row("image", format_args!("{} B", guest.get_image_len()));
-    ui.kv_row("code", format_args!("{} B", header.code_size));
-    ui.kv_row("rodata", format_args!("{} B", header.rodata_size));
-    ui.kv_row("data", format_args!("{} B", header.data_size));
-    ui.kv_row("bss", format_args!("{} B", header.bss_size));
-    write_wide_row(ui, "app id", format_args!("{}", format_hex(&header.app_id)));
-    ui.kv_row("app version", format_args!("{}", header.app_version));
-    ui.kv_row(
-        "pubkey",
-        format_args!("{}", format_hex(&header.pubkey[..8])),
-    );
-    write_us_row(ui, "verify", guest.get_verify_us());
-}
-
-fn write_wide_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: fmt::Arguments<'_>) {
-    ui.kv_row_with(key, |_| {});
-    let value_style = Style::new()
-        .wrap()
-        .w(DEVTOOLS_CONTENT_WIDTH)
-        .font(DEVTOOLS_FONT_PX)
-        .text_color(ui.theme.text);
-    ui.text_fmt(value_style, value);
-}
-
-fn write_us_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, us: f64) {
-    ui.kv_row(key, format_args!("{us:.1} {MICROSECONDS}"));
-}
-
-fn format_layout_flags(flags: u32) -> String {
-    let capacity = LAYOUT_FLAG_NAMES
-        .iter()
-        .map(|flag| flag.name.len() + 1)
-        .sum();
-    let mut names = String::with_capacity(capacity);
-    for flag in LAYOUT_FLAG_NAMES
-        .iter()
-        .filter(|flag| flags & flag.flag != 0)
-    {
-        if !names.is_empty() {
-            names.push(' ');
-        }
-        names.push_str(flag.name);
-    }
-    if names.is_empty() {
-        names.push_str("none");
-    }
-    names
-}
-
-fn format_hex(bytes: &[u8]) -> String {
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
-}
-
 fn write_cells(ui: &mut Ui<&mut LayoutSolver>, tab: &Tab, rects: &[ClipRect; 4]) {
     let columns = if tab.split.has_cut_x() { 2 } else { 1 };
     let rows = tab.views.len() / columns;
@@ -1512,8 +1017,8 @@ fn write_cell(ui: &mut Ui<&mut LayoutSolver>, tab: &Tab, index: usize, rect: Cli
     let is_active = index == tab.active_view;
     let cell = Style::new()
         .col()
-        .w(calculate_rect_width(rect))
-        .h(calculate_rect_height(rect))
+        .w(rect.get_width())
+        .h(rect.get_height())
         .pad(BODY_PADDING);
     let cell = if is_active && tab.views.len() > 1 {
         cell.border(theme.primary, 1)
@@ -1570,13 +1075,12 @@ fn write_dividers(
     let band_offset = i32::from(DIVIDER_BAND_PX / 2);
     if tab.split.has_cut_x() {
         let line_color = pick_line_color(DIVIDER_X);
-        let x = clamp_offset(rects[0].max_x - band_offset);
-        write_overlay_at(ui, x, clamp_offset(body_rect.min_y), |ui| {
+        ui.overlay_at(rects[0].max_x - band_offset, body_rect.min_y, |ui| {
             let band = Style::new()
                 .row()
                 .center_main()
                 .w(DIVIDER_BAND_PX)
-                .h(calculate_rect_height(body_rect))
+                .h(body_rect.get_height())
                 .id(DIVIDER_X);
             ui.container(band, |ui| {
                 let line = Style::new().w(DIVIDER_LINE_PX).expand_h().bg(line_color);
@@ -1586,12 +1090,11 @@ fn write_dividers(
     }
     if tab.split.has_cut_y() {
         let line_color = pick_line_color(DIVIDER_Y);
-        let y = clamp_offset(rects[0].max_y - band_offset);
-        write_overlay_at(ui, clamp_offset(body_rect.min_x), y, |ui| {
+        ui.overlay_at(body_rect.min_x, rects[0].max_y - band_offset, |ui| {
             let band = Style::new()
                 .col()
                 .center_main()
-                .w(calculate_rect_width(body_rect))
+                .w(body_rect.get_width())
                 .h(DIVIDER_BAND_PX)
                 .id(DIVIDER_Y);
             ui.container(band, |ui| {
@@ -1638,105 +1141,6 @@ fn write_about(ui: &mut Ui<&mut LayoutSolver>) {
     });
 }
 
-fn write_devtools(
-    ui: &mut Ui<&mut LayoutSolver>,
-    current: DevToolsTab,
-    timings: &FrameTimings,
-    tab: &Tab,
-    inspected: Option<InspectedElement>,
-) {
-    let panel = ui
-        .style_panel()
-        .col()
-        .overlay()
-        .anchor_right()
-        .anchor_bottom()
-        .w(DEVTOOLS_WIDTH)
-        .h(DEVTOOLS_HEIGHT)
-        .pad(DEVTOOLS_PADDING)
-        .gap(DEVTOOLS_GAP)
-        .bg(with_alpha(ui.theme.surface, DEVTOOLS_ALPHA))
-        .id(DEVTOOLS_PANEL);
-    ui.container(panel, |ui| {
-        ui.container(Style::new().row().gap(DEVTOOLS_ROW_GAP), |ui| {
-            for devtools_tab in DEVTOOLS_TABS {
-                write_devtools_tab(ui, devtools_tab, devtools_tab == current);
-            }
-        });
-        ui.container(
-            Style::new().col().gap(DEVTOOLS_ROW_GAP),
-            |ui| match current {
-                DevToolsTab::Performance => write_performance_rows(ui, timings),
-                DevToolsTab::Elements => write_elements_rows(ui, tab, inspected),
-                DevToolsTab::Memory => write_memory_rows(ui, tab.get_active_view()),
-                DevToolsTab::Network => write_network_rows(ui, tab.get_active_view()),
-            },
-        );
-    });
-}
-
-fn write_devtools_tab(ui: &mut Ui<&mut LayoutSolver>, devtools_tab: DevToolsTab, selected: bool) {
-    let variant = if selected {
-        Variant::Secondary
-    } else {
-        Variant::Ghost
-    };
-    let style = ui
-        .style_button(devtools_tab.get_id(), variant)
-        .h(DEVTOOLS_TAB_HEIGHT)
-        .pad_xy(DEVTOOLS_TAB_PADDING, 0)
-        .font(DEVTOOLS_FONT_PX);
-    ui.text(style, devtools_tab.get_label());
-}
-
-fn write_inspector_boxes(
-    ui: &mut Ui<&mut LayoutSolver>,
-    view: &View,
-    element_index: usize,
-    pane: ClipRect,
-) {
-    let theme = ui.theme;
-    let solver = view.get_solver();
-    let rect = solver.get_node_rect(element_index);
-    let [top, right, bottom, left] = solver.elements()[element_index].padding.map(i32::from);
-    let outer = ClipRect {
-        min_x: rect.x,
-        min_y: rect.y,
-        max_x: rect.x.saturating_add(rect.w.max(0)),
-        max_y: rect.y.saturating_add(rect.h.max(0)),
-    };
-    let content = ClipRect {
-        min_x: outer.min_x.saturating_add(left),
-        min_y: outer.min_y.saturating_add(top),
-        max_x: outer.max_x.saturating_sub(right),
-        max_y: outer.max_y.saturating_sub(bottom),
-    };
-    let padding_fill = Style::new().bg(with_alpha(theme.warning, INSPECTOR_PADDING_ALPHA));
-    write_inspector_box(ui, pane.intersect(outer), padding_fill);
-    let content_fill = Style::new().bg(with_alpha(theme.primary, INSPECTOR_CONTENT_ALPHA));
-    write_inspector_box(ui, pane.intersect(content), content_fill);
-    let clip_border = Style::new().border(theme.danger, 1);
-    write_inspector_box(
-        ui,
-        pane.intersect(solver.get_node_clip(element_index)),
-        clip_border,
-    );
-}
-
-fn write_inspector_box(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, style: Style) {
-    if rect.is_empty() {
-        return;
-    }
-    let x = clamp_offset(rect.min_x);
-    let y = clamp_offset(rect.min_y);
-    write_overlay_at(ui, x, y, |ui| {
-        let size = style
-            .w(calculate_rect_width(rect))
-            .h(calculate_rect_height(rect));
-        ui.node(size);
-    });
-}
-
 fn calculate_body_rect(window_w: u32, window_h: u32) -> ClipRect {
     let body_h = window_h.saturating_sub(BAR_HEIGHT.into());
     ClipRect::from_viewport(
@@ -1745,18 +1149,6 @@ fn calculate_body_rect(window_w: u32, window_h: u32) -> ClipRect {
         clamp_to_i32(window_w),
         clamp_to_i32(body_h),
     )
-}
-
-fn calculate_rect_width(rect: ClipRect) -> u16 {
-    clamp_offset(rect.max_x - rect.min_x)
-}
-
-fn calculate_rect_height(rect: ClipRect) -> u16 {
-    clamp_offset(rect.max_y - rect.min_y)
-}
-
-fn clamp_offset(value: i32) -> u16 {
-    clamp_to_u16(value.max(0) as u32)
 }
 
 fn clamp_to_i32(value: u32) -> i32 {
@@ -1774,6 +1166,7 @@ mod tests {
 
     use super::*;
     use crate::atlas::PIXELS;
+    use crate::renderer::RING_SLOT_BYTES;
     use crate::sandbox::test_support::counted_loop_image;
     use crate::sandbox::{NakInstance, verify_nak};
 
@@ -1794,43 +1187,6 @@ mod tests {
         shell.apply_shell_action(id_idx(TAB_CLOSE_ID_NAME, 2), 1280, 800);
         assert!(shell.exit_requested);
         assert_eq!(shell.tabs.len(), 1);
-    }
-
-    // Catches a caret or word jump that lands inside a multi-byte character and panics on the slice, and a visible window that starts past the caret.
-    #[test]
-    fn a_greek_path_moves_selects_edits_and_scrolls_on_character_boundaries() {
-        let mut edit = AddressEdit::new("C:\\έργα\\nak\\δοκιμή.nak".to_owned());
-        let atlas = Atlas::new_empty();
-        assert_eq!(edit.caret, 32);
-
-        edit.move_caret(find_word_start(&edit.text, edit.caret), false);
-        assert_eq!(edit.caret, 29);
-        edit.move_caret(find_word_start(&edit.text, edit.caret), false);
-        assert_eq!(edit.caret, 16);
-        edit.move_caret(find_next_word_start(&edit.text, edit.caret), false);
-        assert_eq!(edit.caret, 29);
-        edit.move_caret(16, false);
-        for _ in 0..2 {
-            edit.move_caret(find_next_char(&edit.text, edit.caret), true);
-        }
-        assert_eq!(edit.get_selection(), Some(16..20));
-        edit.insert("ΔΟΚ");
-        assert_eq!(edit.caret, 22);
-        edit.delete_backward();
-        assert_eq!(edit.text, "C:\\έργα\\nak\\ΔΟκιμή.nak");
-        assert_eq!(edit.caret, 20);
-        edit.move_caret(find_word_start(&edit.text, edit.caret), false);
-        assert_eq!(edit.caret, 16);
-
-        edit.move_caret(edit.text.len(), false);
-        edit.clamp_visible_start(40, &atlas);
-        assert!(edit.visible_start > 0 && edit.visible_start <= edit.caret);
-        assert!(edit.text.is_char_boundary(edit.visible_start));
-        let visible = &edit.text[edit.visible_start..edit.caret];
-        assert!(measure_text_width(&atlas, visible, TEXT_FIELD_FONT_SIZE) < 40);
-        edit.move_caret(16, false);
-        edit.clamp_visible_start(40, &atlas);
-        assert_eq!(edit.visible_start, 16);
     }
 
     // Catches a View cursor that advances by the count of the first solve of a View when its second solve wrote a different count, or a View slice that runs into the shell reserve, which overlaps or drops primitives between panes.
@@ -1892,7 +1248,7 @@ mod tests {
         let mut shell = Shell::new(View::from_page(HostPage::Home));
         shell.render_opening_frame(1280, 800);
         shell.apply_shell_action(DEVTOOLS, 1280, 800);
-        shell.apply_shell_action(ELEMENTS_TAB, 1280, 800);
+        shell.apply_shell_action(DevToolsTab::Elements.get_id(), 1280, 800);
         let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
         let mut primitives = vec![GpuPrimitive::default(); ring_primitives];
         let mut atlas = vec![0u8; 4096];

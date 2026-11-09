@@ -10,17 +10,17 @@ const DIVIDER_SCALE: i64 = 10_000;
 const DIVIDER_CENTER: u16 = 5_000;
 const MIN_PANE_PX: i32 = 160;
 
-pub struct Tab {
-    pub serial: u32,
-    pub views: Vec<View>,
-    pub split: SplitLayout,
-    pub active_view: usize,
-    pub open_error: Option<String>,
+pub(super) struct Tab {
+    pub(super) serial: u32,
+    pub(super) views: Vec<View>,
+    pub(super) split: SplitLayout,
+    pub(super) active_view: usize,
+    pub(super) open_error: Option<String>,
     dividers: [u16; 2],
 }
 
 impl Tab {
-    pub fn new(serial: u32, view: View) -> Self {
+    pub(super) fn new(serial: u32, view: View) -> Self {
         Self {
             serial,
             views: vec![view],
@@ -31,15 +31,15 @@ impl Tab {
         }
     }
 
-    pub fn get_active_view(&self) -> &View {
+    pub(super) fn get_active_view(&self) -> &View {
         &self.views[self.active_view]
     }
 
-    pub fn get_active_view_mut(&mut self) -> &mut View {
+    pub(super) fn get_active_view_mut(&mut self) -> &mut View {
         &mut self.views[self.active_view]
     }
 
-    pub fn calculate_view_rects(&self, area: ClipRect) -> [ClipRect; 4] {
+    pub(super) fn calculate_view_rects(&self, area: ClipRect) -> [ClipRect; 4] {
         let [divider_x, divider_y] = self.dividers;
         let cut_x = area.min_x + calculate_cut(area.max_x - area.min_x, divider_x);
         let cut_y = area.min_y + calculate_cut(area.max_y - area.min_y, divider_y);
@@ -95,14 +95,14 @@ impl Tab {
         }
     }
 
-    pub fn find_view_at(&self, area: ClipRect, mouse_x: i32, mouse_y: i32) -> Option<usize> {
+    pub(super) fn find_view_at(&self, area: ClipRect, mouse_x: i32, mouse_y: i32) -> Option<usize> {
         self.calculate_view_rects(area)
             .iter()
             .take(self.views.len())
             .position(|rect| rect.contains(mouse_x, mouse_y))
     }
 
-    pub fn cycle_split(&mut self) -> &'static [usize] {
+    pub(super) fn cycle_split(&mut self) -> &'static [usize] {
         self.split = self.split.cycle();
         match self.split {
             SplitLayout::Single => {
@@ -127,7 +127,13 @@ impl Tab {
         }
     }
 
-    pub fn move_divider(&mut self, slot: usize, start: i32, end: i32, position: i32) -> bool {
+    pub(super) fn move_divider(
+        &mut self,
+        slot: usize,
+        start: i32,
+        end: i32,
+        position: i32,
+    ) -> bool {
         let Some(divider) = calculate_divider(start, end, position) else {
             return false;
         };
@@ -136,7 +142,7 @@ impl Tab {
 }
 
 #[derive(Copy, Clone)]
-pub enum SplitLayout {
+pub(super) enum SplitLayout {
     Single,
     Columns,
     Rows,
@@ -144,11 +150,11 @@ pub enum SplitLayout {
 }
 
 impl SplitLayout {
-    pub fn has_cut_x(self) -> bool {
+    pub(super) fn has_cut_x(self) -> bool {
         matches!(self, Self::Columns | Self::Grid2x2)
     }
 
-    pub fn has_cut_y(self) -> bool {
+    pub(super) fn has_cut_y(self) -> bool {
         matches!(self, Self::Rows | Self::Grid2x2)
     }
 

@@ -219,6 +219,7 @@ impl LayoutSolver {
         self.elements.clear();
         self.snap_text_offsets.clear();
         self.text_scratch.clear();
+        self.scratch.clear();
         self.frame_bytes_used = 0;
     }
 
@@ -604,7 +605,7 @@ impl LayoutSolver {
             self.scratch[i].clip_rect = self_clip;
 
             // Step 4D: Painter's-Order Hit-Testing (`hot_id`).
-            if elem.id != 0 && !self_clip.is_empty() && self_clip.contains(mouse_x, mouse_y) {
+            if elem.id != 0 && self_clip.contains(mouse_x, mouse_y) {
                 hot_id = elem.id;
             }
             if out_primitives.is_empty() {
@@ -785,7 +786,17 @@ impl LayoutSolver {
         })
     }
 
+    pub fn hit_test(&self, mouse_x: i32, mouse_y: i32) -> u64 {
+        self.elements
+            .iter()
+            .zip(&self.scratch)
+            .rev()
+            .find(|(elem, scratch)| elem.id != 0 && scratch.clip_rect.contains(mouse_x, mouse_y))
+            .map_or(0, |(elem, _)| elem.id)
+    }
+
     fn validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
+        self.scratch.clear();
         let ctx = arena.read_frame_context();
         let frame_bytes_used = ctx.frame_bytes_used;
         if !arena.read_elements(ctx.element_count, frame_bytes_used, &mut self.elements) {

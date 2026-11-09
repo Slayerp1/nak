@@ -71,6 +71,7 @@ impl Shell {
                 scroll_y: 0,
                 scroll_remainder: 0.0,
                 pending_click: false,
+                pending_shell_change: false,
                 hot_id: 0,
             },
             hud_visible: false,
@@ -94,10 +95,10 @@ impl Shell {
     pub fn render_frame(&mut self, slot: &mut FrameSlot<'_>) -> Result<Option<usize>, String> {
         let window_w = slot.viewport_w;
         let window_h = slot.viewport_h;
-        let mut hit_test_us = self.hit_test_shell(window_w, window_h)?;
+        self.shell_hot_id = self.find_shell_hot_id();
         let clicked = mem::take(&mut self.input.pending_click);
         let shell_clicked_id = if clicked { self.shell_hot_id } else { 0 };
-        let changes_shell = match shell_clicked_id {
+        let clicked_action = match shell_clicked_id {
             MENU => {
                 self.about_visible = !self.about_visible;
                 true
@@ -121,9 +122,13 @@ impl Shell {
             CLOSE => return Ok(None),
             _ => false,
         };
-        if changes_shell {
-            hit_test_us += self.hit_test_shell(window_w, window_h)?;
-        }
+        let key_action = mem::take(&mut self.input.pending_shell_change);
+        let rerun_us = if clicked_action || key_action {
+            self.solve_shell_hit_test(window_w, window_h)?
+        } else {
+            0.0
+        };
+        let view_hot_id = self.find_view_hot_id(self.shell_hot_id);
 
         self.timings.solve_us = 0.0;
         let view_h = calculate_view_height(window_h);
@@ -134,11 +139,16 @@ impl Shell {
             clamp_to_i32(view_h),
         );
         let view_clicked = clicked && shell_clicked_id == 0;
-        let mut solved = self.solve_view(view_rect, slot);
-        if (view_clicked || solved.hot_id != self.input.hot_id) && self.view.is_running() {
-            self.input.hot_id = solved.hot_id;
-            let clicked_id = if view_clicked { self.input.hot_id } else { 0 };
+        if (view_clicked || view_hot_id != self.input.hot_id) && self.view.is_running() {
+            self.input.hot_id = view_hot_id;
+            let clicked_id = if view_clicked { view_hot_id } else { 0 };
             let context = self.build_frame_context(window_w, view_h, clicked_id);
+            self.view.render(context, &mut self.timings);
+        }
+        let mut solved = self.solve_view(view_rect, slot);
+        if solved.hot_id != self.input.hot_id && self.view.is_running() {
+            self.input.hot_id = solved.hot_id;
+            let context = self.build_frame_context(window_w, view_h, 0);
             self.view.render(context, &mut self.timings);
             solved = self.solve_view(view_rect, slot);
         }
@@ -154,7 +164,7 @@ impl Shell {
             &mut slot.primitives[solved.emitted_primitives..],
         )?;
         self.shell_hot_id = shell_solved.hot_id;
-        self.timings.shell_us = hit_test_us + calculate_elapsed_us(shell_started);
+        self.timings.shell_us = rerun_us + calculate_elapsed_us(shell_started);
         let total_primitives = solved.emitted_primitives + shell_solved.emitted_primitives;
         self.timings.total_primitives = total_primitives;
         self.timings.dropped_primitives =
@@ -178,11 +188,18 @@ impl Shell {
     pub fn record_pointer(&mut self, position: PhysicalPosition<f64>) -> bool {
         let mouse_x = position.x.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
         let mouse_y = position.y.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
-        self.move_pointer_to(mouse_x, mouse_y)
+        if [mouse_x, mouse_y] == [self.input.mouse_x, self.input.mouse_y] {
+            return false;
+        }
+        self.input.mouse_x = mouse_x;
+        self.input.mouse_y = mouse_y;
+        self.has_hover_changed()
     }
 
     pub fn record_pointer_left(&mut self) -> bool {
-        self.move_pointer_to(NO_POINTER, NO_POINTER)
+        self.input.mouse_x = NO_POINTER;
+        self.input.mouse_y = NO_POINTER;
+        self.has_hover_changed()
     }
 
     pub fn record_click(&mut self) {
@@ -213,13 +230,16 @@ impl Shell {
             Key::Named(NamedKey::F12) => self.hud_visible = !self.hud_visible,
             _ => return false,
         }
+        self.input.pending_shell_change = true;
         true
     }
 }
 
 impl Shell {
     fn solve_view(&mut self, view_rect: ClipRect, slot: &mut FrameSlot<'_>) -> LayoutSolveResult {
-        let [mouse_x, mouse_y] = self.get_view_pointer().unwrap_or([NO_POINTER, NO_POINTER]);
+        let [mouse_x, mouse_y] = self
+            .get_view_pointer(self.shell_hot_id)
+            .unwrap_or([NO_POINTER, NO_POINTER]);
         let view_primitives = slot.primitives.len() - SHELL_PRIMITIVES;
         let solve_started = Instant::now();
         let solved = self.view.solve(
@@ -234,9 +254,8 @@ impl Shell {
         solved
     }
 
-    fn hit_test_shell(&mut self, window_w: u32, window_h: u32) -> Result<f64, String> {
-        if self.input.mouse_x == NO_POINTER && self.input.mouse_y == NO_POINTER {
-            self.shell_hot_id = 0;
+    fn solve_shell_hit_test(&mut self, window_w: u32, window_h: u32) -> Result<f64, String> {
+        if self.input.mouse_x < 0 || self.input.mouse_y < BAR_HEIGHT as i16 {
             return Ok(0.0);
         }
         let hit_test_started = Instant::now();
@@ -381,22 +400,33 @@ impl Shell {
         }
     }
 
-    fn move_pointer_to(&mut self, mouse_x: i16, mouse_y: i16) -> bool {
-        let changed = mouse_x != self.input.mouse_x || mouse_y != self.input.mouse_y;
-        self.input.mouse_x = mouse_x;
-        self.input.mouse_y = mouse_y;
-        changed
+    fn has_hover_changed(&self) -> bool {
+        let shell_hot_id = self.find_shell_hot_id();
+        shell_hot_id != self.shell_hot_id
+            || self.find_view_hot_id(shell_hot_id) != self.input.hot_id
     }
 
-    fn get_view_pointer(&self) -> Option<[i16; 2]> {
+    fn find_shell_hot_id(&self) -> u64 {
+        self.shell_solver
+            .hit_test(self.input.mouse_x.into(), self.input.mouse_y.into())
+    }
+
+    fn find_view_hot_id(&self, shell_hot_id: u64) -> u64 {
+        self.get_view_pointer(shell_hot_id)
+            .map_or(0, |[mouse_x, mouse_y]| {
+                self.view.hit_test(mouse_x.into(), mouse_y.into())
+            })
+    }
+
+    fn get_view_pointer(&self, shell_hot_id: u64) -> Option<[i16; 2]> {
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y];
-        (self.shell_hot_id == 0 && mouse_x >= 0 && mouse_y >= BAR_HEIGHT as i16)
+        (shell_hot_id == 0 && mouse_x >= 0 && mouse_y >= BAR_HEIGHT as i16)
             .then_some([mouse_x, mouse_y])
     }
 
     fn build_frame_context(&self, view_w: u32, view_h: u32, clicked_id: u64) -> FrameContext {
         let [mouse_x, mouse_y] = self
-            .get_view_pointer()
+            .get_view_pointer(self.shell_hot_id)
             .map_or([NO_POINTER, NO_POINTER], |[mouse_x, mouse_y]| {
                 [mouse_x, mouse_y - BAR_HEIGHT as i16]
             });
@@ -420,6 +450,7 @@ struct InputState {
     scroll_y: i32,
     scroll_remainder: f64,
     pending_click: bool,
+    pending_shell_change: bool,
     hot_id: u64,
 }
 

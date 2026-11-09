@@ -102,6 +102,10 @@ impl View {
         self.solver.elements().len()
     }
 
+    pub fn hit_test(&self, mouse_x: i32, mouse_y: i32) -> u64 {
+        self.solver.hit_test(mouse_x, mouse_y)
+    }
+
     pub fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
         let guest_started = Instant::now();
         let result = self.instance.run_render(context);

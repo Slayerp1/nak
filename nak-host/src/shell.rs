@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::fmt;
+use std::fmt::Write;
 use std::mem;
 use std::ops::Range;
 use std::path::Path;
@@ -9,6 +11,7 @@ use std::time::Instant;
 use winit::dpi::PhysicalPosition;
 use winit::event::{KeyEvent, MouseScrollDelta};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::window::CursorIcon;
 
 use crate::atlas::Atlas;
 use crate::layout::{
@@ -19,8 +22,10 @@ use crate::renderer::{FrameSlot, RING_SLOT_BYTES};
 use crate::tab::Tab;
 use crate::view::{FrameTimings, View, calculate_elapsed_us};
 use nak_abi::{
-    FrameContext, GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT,
-    ICON_WARNING,
+    ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
+    ANCHOR_RIGHT, FrameContext, GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD,
+    ICON_SPLIT, ICON_WARNING, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_OVERLAY,
+    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, UiElement,
 };
 use nak_ui::{
     BUTTON_HEIGHT, PILL_MIN_WIDTH, Style, TEXT_FIELD_FONT_SIZE, TEXT_FIELD_PADDING, TextCursor,
@@ -39,7 +44,44 @@ const NEW_TAB_FONT_PX: u16 = 24;
 const WORD_SEPARATORS: [char; 4] = [' ', '\\', '/', '.'];
 const BODY_PADDING: u16 = 8;
 const BANNER_GAP: u16 = 8;
-const HUD_ALPHA: u8 = 0xE0;
+const DIVIDER_BAND_PX: u16 = 8;
+const DIVIDER_LINE_PX: u16 = 2;
+const DEVTOOLS_ALPHA: u8 = 0xE0;
+const DEVTOOLS_WIDTH: u16 = 300;
+const DEVTOOLS_HEIGHT: u16 = 340;
+const DEVTOOLS_PADDING: u16 = 8;
+const DEVTOOLS_CONTENT_WIDTH: u16 = DEVTOOLS_WIDTH - 2 * DEVTOOLS_PADDING;
+const DEVTOOLS_GAP: u16 = 6;
+const DEVTOOLS_ROW_GAP: u16 = 2;
+const DEVTOOLS_TAB_HEIGHT: u16 = 24;
+const DEVTOOLS_TAB_PADDING: u16 = 8;
+const DEVTOOLS_FONT_PX: u16 = 12;
+const DEVTOOLS_TABS: [DevToolsTab; 4] = [
+    DevToolsTab::Performance,
+    DevToolsTab::Elements,
+    DevToolsTab::Memory,
+    DevToolsTab::Network,
+];
+const PRESENT_BUTTON_HEIGHT: u16 = 20;
+const GAUGE_HEIGHT: u16 = 8;
+const INSPECTOR_CONTENT_ALPHA: u8 = 0x55;
+const INSPECTOR_PADDING_ALPHA: u8 = 0x44;
+const ELEMENT_BYTES: u64 = size_of::<UiElement>() as u64;
+const LAYOUT_FLAG_NAMES: [LayoutFlagName; 13] = [
+    LayoutFlagName::new(LAYOUT_ROW, "ROW"),
+    LayoutFlagName::new(LAYOUT_COL, "COL"),
+    LayoutFlagName::new(LAYOUT_WRAP, "WRAP"),
+    LayoutFlagName::new(LAYOUT_EXPAND_W, "EXPAND_W"),
+    LayoutFlagName::new(LAYOUT_EXPAND_H, "EXPAND_H"),
+    LayoutFlagName::new(ALIGN_CENTER_MAIN, "CENTER_MAIN"),
+    LayoutFlagName::new(ALIGN_CENTER_CROSS, "CENTER_CROSS"),
+    LayoutFlagName::new(LAYOUT_RGBA_BUFFER, "RGBA_BUFFER"),
+    LayoutFlagName::new(LAYOUT_OVERLAY, "OVERLAY"),
+    LayoutFlagName::new(ANCHOR_RIGHT, "ANCHOR_RIGHT"),
+    LayoutFlagName::new(ANCHOR_BOTTOM, "ANCHOR_BOTTOM"),
+    LayoutFlagName::new(ANCHOR_CENTER_X, "ANCHOR_CENTER_X"),
+    LayoutFlagName::new(ANCHOR_CENTER_Y, "ANCHOR_CENTER_Y"),
+];
 const ABOUT_WIDTH: u16 = 320;
 const ABOUT_PADDING: u16 = 12;
 const MENU_WIDTH: u16 = 160;
@@ -50,10 +92,12 @@ const SCROLL_FONT_PX: u16 = 16;
 const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
 const RING_SLOT_KB: usize = RING_SLOT_BYTES / 1024;
 const SHELL_PRIMITIVES: usize = 16384;
-// @INVARIANT The atlas bakes the Greek block and has no U+00B5, so the micro sign of the HUD is the Greek mu U+03BC
+// @INVARIANT The atlas bakes the Greek block and has no U+00B5, so the micro sign of the DevTools rows is the Greek mu U+03BC
 const MICROSECONDS: &str = "\u{3bc}s";
 const TAB_ID_NAME: &str = "tab";
 const TAB_CLOSE_ID_NAME: &str = "tab_close";
+const RELOAD_VIEW_ID_NAME: &str = "reload_view";
+const RESUME_ID_NAME: &str = "resume";
 const MENU: u64 = id("menu");
 const OPEN_ABOUT: u64 = id("open_about");
 const OPEN_LICENSES: u64 = id("open_licenses");
@@ -63,25 +107,34 @@ const ADDRESS: u64 = id("address");
 const RELOAD: u64 = id("reload");
 const SPLIT: u64 = id("split");
 const DEVTOOLS: u64 = id("devtools");
+const PERFORMANCE_TAB: u64 = id("performance_tab");
+const ELEMENTS_TAB: u64 = id("elements_tab");
+const MEMORY_TAB: u64 = id("memory_tab");
+const NETWORK_TAB: u64 = id("network_tab");
+const PRESENT_MODE: u64 = id("present_mode");
 const CLOSE: u64 = id("close");
-const RELOAD_VIEW: u64 = id("reload_view");
-const RESUME: u64 = id("resume");
+const DIVIDER_X: u64 = id("divider_x");
+const DIVIDER_Y: u64 = id("divider_y");
 const DISMISS_OPEN_ERROR: u64 = id("dismiss_open_error");
 const ABOUT_CLOSE: u64 = id("about_close");
-// @INVARIANT These five ids give the shell hit test a nonzero id over the bar, banner, menu, About and HUD boxes, which keeps hover and clicks away from the View underneath, and no code compares them
+// @INVARIANT These five ids give the shell hit test a nonzero id over the bar, banner, menu, About and DevTools boxes, which keeps hover and clicks away from the View underneath, and no code compares them
 const BAR: u64 = id("bar");
 const BANNER: u64 = id("banner");
 const MENU_PANEL: u64 = id("menu_panel");
 const ABOUT_PANEL: u64 = id("about_panel");
-const HUD_PANEL: u64 = id("hud_panel");
+const DEVTOOLS_PANEL: u64 = id("devtools_panel");
 const EXIT_FRAME: ShellFrame = ShellFrame {
     primitive_count: 0,
     exit_requested: true,
+    cursor: CursorIcon::Default,
+    cycle_present_mode: false,
 };
 
 pub struct ShellFrame {
     pub primitive_count: usize,
     pub exit_requested: bool,
+    pub cursor: CursorIcon,
+    pub cycle_present_mode: bool,
 }
 
 pub struct Shell {
@@ -94,11 +147,17 @@ pub struct Shell {
     address_edit: Option<AddressEdit>,
     exit_requested: bool,
     menu_visible: bool,
-    hud_visible: bool,
+    devtools_visible: bool,
+    devtools_tab: DevToolsTab,
+    inspected_element: Option<InspectedElement>,
+    present_mode_requested: bool,
     about_visible: bool,
     timings: FrameTimings,
     started: Instant,
     shell_hot_id: u64,
+    pointer_view: Option<usize>,
+    body_rect: ClipRect,
+    dragged_divider: Option<u64>,
     scroll_line_px: f32,
 }
 
@@ -119,11 +178,17 @@ impl Shell {
             address_edit: None,
             exit_requested: false,
             menu_visible: false,
-            hud_visible: false,
+            devtools_visible: false,
+            devtools_tab: DevToolsTab::Performance,
+            inspected_element: None,
+            present_mode_requested: false,
             about_visible: false,
             timings: FrameTimings::default(),
             started: Instant::now(),
             shell_hot_id: 0,
+            pointer_view: None,
+            body_rect: ClipRect::default(),
+            dragged_divider: None,
             scroll_line_px: Atlas::new_empty().line_height(SCROLL_FONT_PX) as f32,
         }
     }
@@ -133,23 +198,19 @@ impl Shell {
     }
 
     pub fn render_opening_frame(&mut self, window_w: u32, window_h: u32) {
-        let view_rect = self.calculate_active_view_rect(window_w, window_h);
-        self.render_active_view(view_rect, 0);
-        // @INVARIANT The throttle counts only frames driven by an event, so the opening frame and a Reload never count toward it
-        self.get_active_view_mut().reset_hot_frames();
+        let index = self.get_tab().active_view;
+        self.render_view_opening_frame(index, window_w, window_h);
     }
 
     pub fn render_frame(&mut self, slot: &mut FrameSlot<'_>) -> Result<ShellFrame, String> {
         let window_w = slot.viewport_w;
         let window_h = slot.viewport_h;
+        self.body_rect = calculate_body_rect(window_w, window_h);
         self.shell_hot_id = self.find_shell_hot_id();
         let clicked = mem::take(&mut self.input.pending_click);
         let shell_clicked_id = if clicked { self.shell_hot_id } else { 0 };
-        if clicked && ![ADDRESS, DISMISS_OPEN_ERROR].contains(&shell_clicked_id) {
-            self.address_edit = None;
-        }
-        if clicked && shell_clicked_id != MENU {
-            self.menu_visible = false;
+        if clicked {
+            self.dismiss_on_press(shell_clicked_id);
         }
         let clicked_action = if shell_clicked_id == ADDRESS && self.address_edit.is_some() {
             self.place_address_caret();
@@ -166,48 +227,53 @@ impl Shell {
         } else {
             0.0
         };
-        let view_hot_id = self.find_view_hot_id(self.shell_hot_id);
-
-        self.timings.solve_us = 0.0;
-        let view_rect = self.calculate_active_view_rect(window_w, window_h);
+        let pointer_view = self.find_pointer_view(self.shell_hot_id);
+        self.pointer_view = pointer_view;
         let view_clicked = clicked && shell_clicked_id == 0;
-        let view = self.get_active_view();
-        if (view_clicked || view_hot_id != view.input.hot_id) && view.is_running() {
-            self.get_active_view_mut().input.hot_id = view_hot_id;
-            let clicked_id = if view_clicked { view_hot_id } else { 0 };
-            self.render_active_view(view_rect, clicked_id);
+        if view_clicked && let Some(index) = pointer_view {
+            self.get_tab_mut().active_view = index;
         }
-        let scroll_y = self.get_active_view().input.scroll_y;
-        let mut solved = self.solve_view(view_rect, slot);
-        let view = self.get_active_view_mut();
-        if solved.hot_id != view.input.hot_id && view.is_running() {
-            view.input.hot_id = solved.hot_id;
-            self.render_active_view(view_rect, 0);
-            solved = self.solve_view(view_rect, slot);
-        } else if view.input.scroll_y != scroll_y {
-            solved = self.solve_view(view_rect, slot);
+
+        let rects = self.get_tab().calculate_view_rects(self.body_rect);
+        let view_capacity = slot.primitives.len() - SHELL_PRIMITIVES;
+        let mut atlas = Atlas::new(&mut *slot.atlas_dynamic, slot.atlas_dynamic_base);
+        let mut view_primitives = 0;
+        let mut view_dropped = 0;
+        let view_count = self.get_tab().views.len();
+        let active_view = self.get_tab().active_view;
+        self.timings.solve_us = 0.0;
+        self.timings.views_solve_us = 0.0;
+        self.timings.views = view_count;
+        for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
+            let has_pointer = pointer_view == Some(index);
+            let solved = self.update_view(
+                index,
+                view_rect,
+                has_pointer,
+                index == active_view,
+                view_clicked && has_pointer,
+                &mut atlas,
+                &mut slot.primitives[view_primitives..view_capacity],
+            );
+            view_primitives += solved.emitted_primitives;
+            view_dropped += solved.dropped_primitives;
         }
-        let view = self.get_active_view_mut();
-        view.input.hot_id = solved.hot_id;
-        self.timings.elements = view.count_elements();
-        self.timings.primitives = solved.emitted_primitives;
+        self.update_inspected_element();
 
         let shell_started = Instant::now();
         self.build_shell_ui(window_w, shell_clicked_id);
-        let shell_solved = self.solve_shell(
-            window_w,
-            window_h,
-            &mut slot.primitives[solved.emitted_primitives..],
-        )?;
+        let shell_solved =
+            self.solve_shell(window_w, window_h, &mut slot.primitives[view_primitives..])?;
         self.shell_hot_id = shell_solved.hot_id;
         self.timings.shell_us = rerun_us + calculate_elapsed_us(shell_started);
-        let total_primitives = solved.emitted_primitives + shell_solved.emitted_primitives;
+        let total_primitives = view_primitives + shell_solved.emitted_primitives;
         self.timings.total_primitives = total_primitives;
-        self.timings.dropped_primitives =
-            solved.dropped_primitives + shell_solved.dropped_primitives;
+        self.timings.dropped_primitives = view_dropped + shell_solved.dropped_primitives;
         Ok(ShellFrame {
             primitive_count: total_primitives,
             exit_requested: false,
+            cursor: self.pick_cursor_icon(),
+            cycle_present_mode: mem::take(&mut self.present_mode_requested),
         })
     }
 
@@ -236,7 +302,11 @@ impl Shell {
         }
         self.input.mouse_x = mouse_x;
         self.input.mouse_y = mouse_y;
-        self.has_hover_changed()
+        if let Some(divider) = self.dragged_divider {
+            return self.move_divider(divider);
+        }
+        let hover_changed = self.has_hover_changed();
+        self.update_inspected_element() || hover_changed
     }
 
     pub fn record_pointer_left(&mut self) -> bool {
@@ -246,7 +316,17 @@ impl Shell {
     }
 
     pub fn record_click(&mut self) {
+        let shell_hot_id = self.find_shell_hot_id();
+        if [DIVIDER_X, DIVIDER_Y].contains(&shell_hot_id) {
+            self.dragged_divider = Some(shell_hot_id);
+            self.dismiss_on_press(shell_hot_id);
+            return;
+        }
         self.input.pending_click = true;
+    }
+
+    pub fn end_divider_drag(&mut self) -> bool {
+        self.dragged_divider.take().is_some()
     }
 
     pub fn record_modifiers(&mut self, modifiers: ModifiersState) {
@@ -254,8 +334,11 @@ impl Shell {
     }
 
     pub fn scroll(&mut self, delta: MouseScrollDelta) -> bool {
+        let Some(index) = self.find_pointer_view(self.find_shell_hot_id()) else {
+            return false;
+        };
         let line_px = self.scroll_line_px;
-        let view = self.get_active_view_mut();
+        let view = self.get_view_mut(index);
         let delta_px = match delta {
             MouseScrollDelta::LineDelta(_, lines) => {
                 (lines * SCROLL_LINES_PER_NOTCH * line_px) as i32
@@ -306,35 +389,115 @@ impl Shell {
 }
 
 impl Shell {
+    fn get_tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    fn get_tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
     fn get_active_view(&self) -> &View {
-        self.tabs[self.active].get_active_view()
+        self.get_tab().get_active_view()
     }
 
-    fn get_active_view_mut(&mut self) -> &mut View {
-        self.tabs[self.active].get_active_view_mut()
+    fn get_view(&self, index: usize) -> &View {
+        &self.get_tab().views[index]
     }
 
-    fn calculate_active_view_rect(&self, window_w: u32, window_h: u32) -> ClipRect {
-        let body = ClipRect::from_viewport(
-            0,
-            BAR_HEIGHT.into(),
-            clamp_to_i32(window_w),
-            clamp_to_i32(calculate_view_height(window_h)),
-        );
-        let tab = &self.tabs[self.active];
-        tab.calculate_view_rects(body)[tab.active_view]
+    fn get_view_mut(&mut self, index: usize) -> &mut View {
+        &mut self.get_tab_mut().views[index]
     }
 
-    fn render_active_view(&mut self, view_rect: ClipRect, clicked_id: u64) {
-        let context = self.build_frame_context(view_rect, clicked_id);
-        self.tabs[self.active]
-            .get_active_view_mut()
-            .render(context, &mut self.timings);
+    fn render_view_opening_frame(&mut self, index: usize, window_w: u32, window_h: u32) {
+        self.inspected_element = None;
+        self.body_rect = calculate_body_rect(window_w, window_h);
+        let view_rect = self.get_tab().calculate_view_rects(self.body_rect)[index];
+        let has_pointer = self.find_pointer_view(self.shell_hot_id) == Some(index);
+        let rendered = self.render_view(index, view_rect, has_pointer, 0);
+        if index == self.get_tab().active_view {
+            self.record_guest_timings(&rendered);
+        }
+        // @INVARIANT The throttle counts only frames driven by an event, so the opening frame and a Reload never count toward it
+        self.get_view_mut(index).reset_hot_frames();
+    }
+
+    fn render_view(
+        &mut self,
+        index: usize,
+        view_rect: ClipRect,
+        has_pointer: bool,
+        clicked_id: u64,
+    ) -> FrameTimings {
+        let context = self.build_frame_context(index, view_rect, has_pointer, clicked_id);
+        let mut timings = FrameTimings::default();
+        self.get_view_mut(index).render(context, &mut timings);
+        timings
+    }
+
+    fn record_guest_timings(&mut self, rendered: &FrameTimings) {
+        self.timings.guest_us = rendered.guest_us;
+        self.timings.guest_instructions = rendered.guest_instructions;
+        self.timings.pass0_us = rendered.pass0_us;
+    }
+
+    fn update_view(
+        &mut self,
+        index: usize,
+        view_rect: ClipRect,
+        has_pointer: bool,
+        is_active: bool,
+        clicked: bool,
+        atlas: &mut Atlas,
+        primitives: &mut [GpuPrimitive],
+    ) -> LayoutSolveResult {
+        let mut rendered = None;
+        let view_hot_id = self.find_view_hot_id(index, has_pointer);
+        let view = self.get_view(index);
+        if (clicked || view_hot_id != view.input.hot_id) && view.is_running() {
+            self.get_view_mut(index).input.hot_id = view_hot_id;
+            let clicked_id = if clicked { view_hot_id } else { 0 };
+            rendered = Some(self.render_view(index, view_rect, has_pointer, clicked_id));
+        }
+        let mark = atlas.mark();
+        let solve_started = Instant::now();
+        let mut solved = self.solve_view(index, view_rect, has_pointer, atlas, primitives);
+        let mut solve_us = calculate_elapsed_us(solve_started);
+        let view = self.get_view_mut(index);
+        if solved.hot_id != view.input.hot_id && view.is_running() {
+            view.input.hot_id = solved.hot_id;
+            rendered = Some(self.render_view(index, view_rect, has_pointer, 0));
+            // @INVARIANT The second solve of a View rewinds the atlas to the mark of its first, so its RGBA buffers are allocated once per frame and the next View starts after them
+            atlas.rewind(mark);
+            let solve_started = Instant::now();
+            solved = self.solve_view(index, view_rect, has_pointer, atlas, primitives);
+            solve_us += calculate_elapsed_us(solve_started);
+        }
+        let view = self.get_view_mut(index);
+        view.input.hot_id = solved.hot_id;
+        let elements = view.count_elements();
+        self.timings.views_solve_us += solve_us;
+        if is_active {
+            if let Some(rendered) = &rendered {
+                self.record_guest_timings(rendered);
+            }
+            self.timings.solve_us = solve_us;
+            self.timings.elements = elements;
+            self.timings.primitives = solved.emitted_primitives;
+        }
+        solved
     }
 
     fn apply_shell_action(&mut self, id: u64, window_w: u32, window_h: u32) -> bool {
         if id != MENU {
             self.menu_visible = false;
+        }
+        if let Some(devtools_tab) = DEVTOOLS_TABS
+            .into_iter()
+            .find(|devtools_tab| devtools_tab.get_id() == id)
+        {
+            self.devtools_tab = devtools_tab;
+            return true;
         }
         match id {
             MENU => self.menu_visible = !self.menu_visible,
@@ -348,10 +511,14 @@ impl Shell {
                 self.focus_address();
             }
             ADDRESS => self.focus_address(),
-            RELOAD | RELOAD_VIEW => self.reload_view(window_w, window_h),
-            RESUME => self.get_active_view_mut().resume(),
-            DEVTOOLS | MENU_DEVTOOLS => self.hud_visible = !self.hud_visible,
-            DISMISS_OPEN_ERROR => self.tabs[self.active].open_error = None,
+            RELOAD => {
+                let index = self.get_tab().active_view;
+                self.reload_view(index, window_w, window_h);
+            }
+            SPLIT => self.cycle_split(window_w, window_h),
+            DEVTOOLS | MENU_DEVTOOLS => self.devtools_visible = !self.devtools_visible,
+            PRESENT_MODE => self.present_mode_requested = true,
+            DISMISS_OPEN_ERROR => self.get_tab_mut().open_error = None,
             ABOUT_CLOSE => self.about_visible = false,
             CLOSE => self.exit_requested = true,
             _ => {
@@ -359,6 +526,10 @@ impl Shell {
                     self.close_tab_at(index);
                 } else if let Some(index) = self.find_tab_index(TAB_ID_NAME, id) {
                     self.select_tab(index);
+                } else if let Some(index) = self.find_view_index(RELOAD_VIEW_ID_NAME, id) {
+                    self.reload_view(index, window_w, window_h);
+                } else if let Some(index) = self.find_view_index(RESUME_ID_NAME, id) {
+                    self.get_view_mut(index).resume();
                 } else {
                     return false;
                 }
@@ -367,21 +538,21 @@ impl Shell {
         true
     }
 
-    fn solve_view(&mut self, view_rect: ClipRect, slot: &mut FrameSlot<'_>) -> LayoutSolveResult {
-        let [mouse_x, mouse_y] = self
-            .get_view_pointer(self.shell_hot_id)
-            .unwrap_or([NO_POINTER, NO_POINTER]);
-        let view_primitives = slot.primitives.len() - SHELL_PRIMITIVES;
-        let solve_started = Instant::now();
-        let solved = self.get_active_view_mut().solve(
-            view_rect,
-            mouse_x.into(),
-            mouse_y.into(),
-            &mut Atlas::new(&mut *slot.atlas_dynamic, slot.atlas_dynamic_base),
-            &mut slot.primitives[..view_primitives],
-        );
-        self.timings.solve_us += calculate_elapsed_us(solve_started);
-        solved
+    fn solve_view(
+        &mut self,
+        index: usize,
+        view_rect: ClipRect,
+        has_pointer: bool,
+        atlas: &mut Atlas,
+        primitives: &mut [GpuPrimitive],
+    ) -> LayoutSolveResult {
+        let [mouse_x, mouse_y] = if has_pointer {
+            [self.input.mouse_x, self.input.mouse_y]
+        } else {
+            [NO_POINTER, NO_POINTER]
+        };
+        self.get_view_mut(index)
+            .solve(view_rect, mouse_x.into(), mouse_y.into(), atlas, primitives)
     }
 
     fn solve_shell_hit_test(&mut self, window_w: u32, window_h: u32) -> Result<f64, String> {
@@ -428,8 +599,9 @@ impl Shell {
         let active = self.active;
         let tab = &tabs[active];
         let view = tab.get_active_view();
-        let view_banner = view.get_banner();
-        let open_error = tab.open_error.as_deref();
+        let body_rect = self.body_rect;
+        let rects = tab.calculate_view_rects(body_rect);
+        let highlighted_divider = self.dragged_divider.unwrap_or(self.shell_hot_id);
         let address = match &self.address_edit {
             Some(edit) => Cow::Borrowed(&edit.text[edit.visible_start..]),
             None => view.get_address(),
@@ -441,8 +613,13 @@ impl Shell {
         let strip = calculate_tab_strip(window_w, tabs.len());
         let timings = self.timings;
         let menu_visible = self.menu_visible;
-        let hud_visible = self.hud_visible;
+        let devtools_visible = self.devtools_visible;
+        let devtools_tab = self.devtools_tab;
         let about_visible = self.about_visible;
+        let inspected = self
+            .find_inspected_element()
+            .filter(|_| devtools_visible && devtools_tab == DevToolsTab::Elements);
+        let pointer_view = self.find_pointer_view(self.shell_hot_id);
 
         let mut ui = self
             .shell_solver
@@ -497,98 +674,74 @@ impl Shell {
                     ui.icon_button(DEVTOOLS, ICON_DEVTOOLS);
                 });
             });
-            let body = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
-            ui.container(body, |ui| {
-                if open_error.is_some() || view_banner.is_some() {
-                    let banners = Style::new()
-                        .col()
-                        .overlay()
-                        .expand_w()
-                        .gap(BANNER_GAP)
-                        .id(BANNER);
-                    ui.container(banners, |ui| {
-                        if let Some(text) = open_error {
-                            write_banner(ui, Tone::Danger, text, |ui| {
-                                ui.icon_button(DISMISS_OPEN_ERROR, ICON_CLOSE);
-                            });
+            write_cells(ui, tab, &rects);
+            write_dividers(ui, tab, body_rect, &rects, highlighted_divider);
+            if let Some(inspected) = inspected
+                && pointer_view == Some(inspected.view_index)
+            {
+                write_inspector_boxes(
+                    ui,
+                    &tab.views[inspected.view_index],
+                    inspected.element_index,
+                    rects[inspected.view_index],
+                );
+            }
+            if about_visible || devtools_visible {
+                ui.container(Style::new().overlay().col().expand_w().expand_h(), |ui| {
+                    ui.node(Style::new().h(BAR_HEIGHT));
+                    let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
+                    ui.container(layer, |ui| {
+                        if about_visible {
+                            write_about(ui);
                         }
-                        if let Some(banner) = &view_banner {
-                            write_banner(ui, banner.tone, &banner.text, |ui| {
-                                ui.button(RELOAD_VIEW, "Reload", Variant::Secondary);
-                                if banner.tone == Tone::Warning {
-                                    ui.button(RESUME, "Resume", Variant::Secondary);
-                                }
-                            });
+                        if devtools_visible {
+                            write_devtools(ui, devtools_tab, &timings, tab, inspected);
                         }
-                    });
-                }
-                if about_visible {
-                    let panel = Style::new()
-                        .row()
-                        .center_cross()
-                        .overlay()
-                        .anchor_center()
-                        .w(ABOUT_WIDTH)
-                        .pad(ABOUT_PADDING)
-                        .radius(8)
-                        .bg(theme.surface)
-                        .border(theme.border, 1)
-                        .id(ABOUT_PANEL);
-                    ui.container(panel, |ui| {
-                        let heading = Style::new().expand_w().font(16).text_color(theme.text);
-                        ui.text_fmt(heading, format_args!("nak {}", env!("CARGO_PKG_VERSION")));
-                        ui.icon_button(ABOUT_CLOSE, ICON_CLOSE);
-                    });
-                }
-                if hud_visible {
-                    let panel = Style::new()
-                        .col()
-                        .overlay()
-                        .anchor_right()
-                        .anchor_bottom()
-                        .pad(8)
-                        .gap(2)
-                        .radius(6)
-                        .bg(with_alpha(theme.bg, HUD_ALPHA))
-                        .id(HUD_PANEL);
-                    ui.container(panel, |ui| {
-                        write_hud_rows(ui, &timings);
-                    });
-                }
-            });
-            if menu_visible {
-                ui.container(Style::new().overlay().col(), |ui| {
-                    ui.node(Style::new().h(BAR_ROW_HEIGHT));
-                    ui.container(Style::new().row(), |ui| {
-                        ui.node(Style::new().w(BAR_PADDING_X));
-                        let panel = Style::new()
-                            .col()
-                            .w(MENU_WIDTH)
-                            .pad(MENU_PADDING)
-                            .gap(MENU_GAP)
-                            .radius(6)
-                            .bg(theme.surface)
-                            .border(theme.border, 1)
-                            .id(MENU_PANEL);
-                        ui.container(panel, |ui| {
-                            let about = ui.style_button(OPEN_ABOUT, Variant::Ghost).expand_w();
-                            ui.text(about, "About");
-                            let licenses =
-                                ui.style_button(OPEN_LICENSES, Variant::Ghost).expand_w();
-                            ui.text(licenses, "Licenses");
-                            let devtools =
-                                ui.style_button(MENU_DEVTOOLS, Variant::Ghost).expand_w();
-                            ui.text(devtools, "DevTools");
-                        });
                     });
                 });
+            }
+            if menu_visible {
+                write_overlay_at(ui, BAR_PADDING_X, BAR_ROW_HEIGHT, write_menu);
             }
         });
     }
 
-    fn reload_view(&mut self, window_w: u32, window_h: u32) {
-        if self.get_active_view_mut().reload() {
-            self.render_opening_frame(window_w, window_h);
+    fn reload_view(&mut self, index: usize, window_w: u32, window_h: u32) {
+        if self.get_view_mut(index).reload() {
+            self.render_view_opening_frame(index, window_w, window_h);
+        }
+    }
+
+    fn cycle_split(&mut self, window_w: u32, window_h: u32) {
+        self.inspected_element = None;
+        let added = self.get_tab_mut().cycle_split();
+        for &index in added {
+            self.render_view_opening_frame(index, window_w, window_h);
+        }
+        if !added.is_empty() {
+            self.address_edit = None;
+            self.focus_address();
+        }
+    }
+
+    fn dismiss_on_press(&mut self, shell_clicked_id: u64) {
+        if shell_clicked_id != MENU && mem::take(&mut self.menu_visible) {
+            self.input.pending_shell_change = true;
+        }
+        if ![ADDRESS, DISMISS_OPEN_ERROR].contains(&shell_clicked_id) {
+            self.address_edit = None;
+        }
+    }
+
+    fn move_divider(&mut self, divider: u64) -> bool {
+        let body = self.body_rect;
+        let mouse_x = i32::from(self.input.mouse_x);
+        let mouse_y = i32::from(self.input.mouse_y);
+        let tab = self.get_tab_mut();
+        if divider == DIVIDER_X {
+            tab.move_divider(0, body.min_x, body.max_x, mouse_x)
+        } else {
+            tab.move_divider(1, body.min_y, body.max_y, mouse_y)
         }
     }
 
@@ -596,7 +749,7 @@ impl Shell {
         let view = match opened {
             Ok(view) => view,
             Err(message) => {
-                self.tabs[self.active].open_error = Some(message);
+                self.get_tab_mut().open_error = Some(message);
                 return;
             }
         };
@@ -611,7 +764,7 @@ impl Shell {
             return;
         };
         let opened = View::open(&edit.text);
-        let tab = &mut self.tabs[self.active];
+        let tab = self.get_tab_mut();
         match opened {
             Ok(view) => {
                 *tab.get_active_view_mut() = view;
@@ -634,6 +787,7 @@ impl Shell {
         }
         self.active = self.active.min(self.tabs.len() - 1);
         self.address_edit = None;
+        self.inspected_element = None;
     }
 
     fn select_tab(&mut self, index: usize) {
@@ -649,6 +803,10 @@ impl Shell {
             .position(|tab| id_idx(id_name, tab.serial) == clicked_id)
     }
 
+    fn find_view_index(&self, id_name: &str, clicked_id: u64) -> Option<usize> {
+        (0..self.get_tab().views.len()).find(|&index| id_idx(id_name, index as u32) == clicked_id)
+    }
+
     fn find_shortcut_id(&self, event: &KeyEvent, is_shortcut: bool) -> Option<u64> {
         match &event.logical_key {
             Key::Named(NamedKey::F5) => Some(RELOAD),
@@ -660,7 +818,7 @@ impl Shell {
             _ if !is_shortcut => None,
             _ if is_letter_key(event, "t", KeyCode::KeyT) => Some(NEW_TAB),
             _ if is_letter_key(event, "w", KeyCode::KeyW) => {
-                Some(id_idx(TAB_CLOSE_ID_NAME, self.tabs[self.active].serial))
+                Some(id_idx(TAB_CLOSE_ID_NAME, self.get_tab().serial))
             }
             _ if is_letter_key(event, "l", KeyCode::KeyL) => Some(ADDRESS),
             _ => None,
@@ -743,8 +901,13 @@ impl Shell {
 
     fn has_hover_changed(&self) -> bool {
         let shell_hot_id = self.find_shell_hot_id();
+        let pointer_view = self.find_pointer_view(shell_hot_id);
         shell_hot_id != self.shell_hot_id
-            || self.find_view_hot_id(shell_hot_id) != self.get_active_view().input.hot_id
+            || pointer_view != self.pointer_view
+            || (0..self.get_tab().views.len()).any(|index| {
+                let view_hot_id = self.find_view_hot_id(index, pointer_view == Some(index));
+                view_hot_id != self.get_view(index).input.hot_id
+            })
     }
 
     fn find_shell_hot_id(&self) -> u64 {
@@ -752,34 +915,85 @@ impl Shell {
             .hit_test(self.input.mouse_x.into(), self.input.mouse_y.into())
     }
 
-    fn find_view_hot_id(&self, shell_hot_id: u64) -> u64 {
-        self.get_view_pointer(shell_hot_id)
-            .map_or(0, |[mouse_x, mouse_y]| {
-                self.get_active_view()
-                    .hit_test(mouse_x.into(), mouse_y.into())
-            })
+    fn find_pointer_view(&self, shell_hot_id: u64) -> Option<usize> {
+        if shell_hot_id != 0 || self.dragged_divider.is_some() {
+            return None;
+        }
+        self.get_tab().find_view_at(
+            self.body_rect,
+            self.input.mouse_x.into(),
+            self.input.mouse_y.into(),
+        )
     }
 
-    fn get_view_pointer(&self, shell_hot_id: u64) -> Option<[i16; 2]> {
-        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y];
-        (shell_hot_id == 0 && mouse_x >= 0 && mouse_y >= BAR_HEIGHT as i16)
-            .then_some([mouse_x, mouse_y])
+    fn find_view_hot_id(&self, index: usize, has_pointer: bool) -> u64 {
+        if !has_pointer {
+            return 0;
+        }
+        self.get_view(index)
+            .hit_test(self.input.mouse_x.into(), self.input.mouse_y.into())
     }
 
-    fn build_frame_context(&self, view_rect: ClipRect, clicked_id: u64) -> FrameContext {
-        let [mouse_x, mouse_y] = self.get_view_pointer(self.shell_hot_id).map_or(
-            [NO_POINTER, NO_POINTER],
-            |[mouse_x, mouse_y]| {
-                [
-                    (i32::from(mouse_x) - view_rect.min_x) as i16,
-                    (i32::from(mouse_y) - view_rect.min_y) as i16,
-                ]
-            },
-        );
-        let view = self.get_active_view();
+    fn update_inspected_element(&mut self) -> bool {
+        if !self.devtools_visible || self.devtools_tab != DevToolsTab::Elements {
+            return false;
+        }
+        let Some(view_index) = self.find_pointer_view(self.find_shell_hot_id()) else {
+            return false;
+        };
+        let element_index = self
+            .get_view(view_index)
+            .get_solver()
+            .hit_test_index(self.input.mouse_x.into(), self.input.mouse_y.into());
+        let found = element_index.map(|element_index| InspectedElement {
+            serial: self.get_tab().serial,
+            view_index,
+            element_index,
+        });
+        if found.is_none() || found == self.inspected_element {
+            return false;
+        }
+        self.inspected_element = found;
+        true
+    }
+
+    fn find_inspected_element(&self) -> Option<InspectedElement> {
+        let tab = self.get_tab();
+        self.inspected_element.filter(|inspected| {
+            inspected.serial == tab.serial
+                && tab.views.get(inspected.view_index).is_some_and(|view| {
+                    inspected.element_index < view.get_solver().count_solved_nodes()
+                })
+        })
+    }
+
+    fn pick_cursor_icon(&self) -> CursorIcon {
+        match self.dragged_divider.unwrap_or(self.shell_hot_id) {
+            DIVIDER_X => CursorIcon::ColResize,
+            DIVIDER_Y => CursorIcon::RowResize,
+            _ => CursorIcon::Default,
+        }
+    }
+
+    fn build_frame_context(
+        &self,
+        index: usize,
+        view_rect: ClipRect,
+        has_pointer: bool,
+        clicked_id: u64,
+    ) -> FrameContext {
+        let [mouse_x, mouse_y] = if has_pointer {
+            [
+                (i32::from(self.input.mouse_x) - view_rect.min_x) as i16,
+                (i32::from(self.input.mouse_y) - view_rect.min_y) as i16,
+            ]
+        } else {
+            [NO_POINTER, NO_POINTER]
+        };
+        let view = self.get_view(index);
         FrameContext {
-            viewport_w: clamp_to_u16((view_rect.max_x - view_rect.min_x).max(0) as u32),
-            viewport_h: clamp_to_u16((view_rect.max_y - view_rect.min_y).max(0) as u32),
+            viewport_w: calculate_rect_width(view_rect),
+            viewport_h: calculate_rect_height(view_rect),
             mouse_x,
             mouse_y,
             hot_id: view.input.hot_id,
@@ -916,6 +1130,52 @@ impl TabStrip {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum DevToolsTab {
+    Performance,
+    Elements,
+    Memory,
+    Network,
+}
+
+impl DevToolsTab {
+    fn get_id(self) -> u64 {
+        match self {
+            Self::Performance => PERFORMANCE_TAB,
+            Self::Elements => ELEMENTS_TAB,
+            Self::Memory => MEMORY_TAB,
+            Self::Network => NETWORK_TAB,
+        }
+    }
+
+    fn get_label(self) -> &'static str {
+        match self {
+            Self::Performance => "Performance",
+            Self::Elements => "Elements",
+            Self::Memory => "Memory",
+            Self::Network => "Network",
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct InspectedElement {
+    serial: u32,
+    view_index: usize,
+    element_index: usize,
+}
+
+struct LayoutFlagName {
+    flag: u32,
+    name: &'static str,
+}
+
+impl LayoutFlagName {
+    const fn new(flag: u32, name: &'static str) -> Self {
+        Self { flag, name }
+    }
+}
+
 fn calculate_tab_strip(window_w: u32, tab_count: usize) -> TabStrip {
     let tab_count = tab_count as u32;
     let gap = u32::from(BAR_GAP);
@@ -1001,14 +1261,29 @@ fn write_banner(
     });
 }
 
-fn write_hud_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings) {
-    write_hud_us(ui, "guest", timings.guest_us);
+fn write_overlay_at(
+    ui: &mut Ui<&mut LayoutSolver>,
+    x: u16,
+    y: u16,
+    children: impl FnOnce(&mut Ui<&mut LayoutSolver>),
+) {
+    ui.container(Style::new().overlay().col(), |ui| {
+        ui.node(Style::new().h(y));
+        ui.container(Style::new().row(), |ui| {
+            ui.node(Style::new().w(x));
+            children(ui);
+        });
+    });
+}
+
+fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings) {
+    write_us_row(ui, "guest", timings.guest_us);
     ui.kv_row(
         "instructions",
         format_args!("{}", timings.guest_instructions),
     );
-    write_hud_us(ui, "pass 0", timings.pass0_us);
-    write_hud_us(ui, "solve", timings.solve_us);
+    write_us_row(ui, "pass 0", timings.pass0_us);
+    write_us_row(ui, "solve", timings.solve_us);
     ui.kv_row(
         "view",
         format_args!(
@@ -1016,27 +1291,472 @@ fn write_hud_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings) {
             timings.elements, timings.primitives
         ),
     );
-    write_hud_us(ui, "shell", timings.shell_us);
-    write_hud_us(ui, "record+submit", timings.record_submit_us);
-    write_hud_us(ui, "gpu", timings.gpu_us);
-    write_hud_us(ui, "frame", timings.frame_us);
+    ui.kv_row(
+        "views",
+        format_args!(
+            "{} panes, {:.1} {MICROSECONDS}",
+            timings.views, timings.views_solve_us
+        ),
+    );
+    write_us_row(ui, "shell", timings.shell_us);
+    write_us_row(ui, "record+submit", timings.record_submit_us);
+    write_us_row(ui, "gpu", timings.gpu_us);
+    write_us_row(ui, "frame", timings.frame_us);
     ui.kv_row("draws", format_args!("1, descriptors: 0"));
     let ring_used_kb = (timings.total_primitives * size_of::<GpuPrimitive>()).div_ceil(1024);
     ui.kv_row("ring", format_args!("{ring_used_kb} / {RING_SLOT_KB} KB"));
     if timings.dropped_primitives > 0 {
         ui.kv_row("dropped", format_args!("{}", timings.dropped_primitives));
     }
-    ui.kv_row("present", format_args!("{}", timings.present_mode));
+    ui.kv_row_with("present", |ui| {
+        let button = ui
+            .style_button(PRESENT_MODE, Variant::Secondary)
+            .h(PRESENT_BUTTON_HEIGHT)
+            .pad_xy(DEVTOOLS_TAB_PADDING, 0)
+            .font(DEVTOOLS_FONT_PX);
+        ui.text(button, timings.present_mode);
+    });
     ui.kv_row("resizes", format_args!("{}", timings.resizes));
     ui.kv_row("frames", format_args!("{}", timings.frames_presented));
 }
 
-fn write_hud_us(ui: &mut Ui<&mut LayoutSolver>, key: &str, us: f64) {
+fn write_elements_rows(
+    ui: &mut Ui<&mut LayoutSolver>,
+    tab: &Tab,
+    inspected: Option<InspectedElement>,
+) {
+    let Some(inspected) = inspected else {
+        ui.kv_row("element", format_args!("none, point at a pane"));
+        return;
+    };
+    let solver = tab.views[inspected.view_index].get_solver();
+    let element = solver.elements()[inspected.element_index];
+    let rect = solver.get_node_rect(inspected.element_index);
+    ui.kv_row(
+        "element",
+        format_args!(
+            "{} in pane {}",
+            inspected.element_index, inspected.view_index
+        ),
+    );
+    if element.parent_idx == u32::MAX {
+        ui.kv_row("parent", format_args!("none, the root"));
+    } else {
+        ui.kv_row("parent", format_args!("{}", element.parent_idx));
+    }
+    ui.kv_row(
+        "rect",
+        format_args!("x {}, y {}, w {}, h {}", rect.x, rect.y, rect.w, rect.h),
+    );
+    write_wide_row(
+        ui,
+        "flags",
+        format_args!("{}", format_layout_flags(element.layout_flags)),
+    );
+    let [top, right, bottom, left] = element.padding;
+    ui.kv_row("padding", format_args!("{top} {right} {bottom} {left}"));
+    ui.kv_row("gap", format_args!("{}", element.gap));
+    ui.kv_row("font", format_args!("{}", element.font_size));
+    ui.kv_row("text", format_args!("{} B", element.text_len));
+    if element.id != 0 {
+        ui.kv_row("id", format_args!("{:016x}", element.id));
+    }
+}
+
+fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
+    let Some(guest) = view.get_guest() else {
+        ui.kv_row("source", format_args!("host page, no arena"));
+        return;
+    };
+    let header = guest.read_header();
+    let frame = guest.read_frame_context();
+    let element_bytes = u64::from(frame.element_count) * ELEMENT_BYTES;
+    let tail_bytes = u64::from(frame.frame_bytes_used);
+    ui.kv_row(
+        "elements",
+        format_args!(
+            "{} x {ELEMENT_BYTES} B = {element_bytes} B",
+            frame.element_count
+        ),
+    );
+    ui.kv_row("frame tail", format_args!("{tail_bytes} B"));
+    ui.kv_row("frame arena", format_args!("{} B", header.frame_arena_size));
+    write_frame_gauge(
+        ui,
+        element_bytes,
+        tail_bytes,
+        u64::from(header.frame_arena_size),
+    );
+    ui.kv_row(
+        "heap",
+        format_args!("{} B, usage: guest-side", header.heap_size),
+    );
+    ui.kv_row("stack", format_args!("{} B", header.stack_size));
+}
+
+fn write_frame_gauge(
+    ui: &mut Ui<&mut LayoutSolver>,
+    element_bytes: u64,
+    tail_bytes: u64,
+    arena_bytes: u64,
+) {
+    let theme = ui.theme;
+    let width = u64::from(DEVTOOLS_CONTENT_WIDTH);
+    let arena_bytes = arena_bytes.max(1);
+    let left = (element_bytes * width / arena_bytes).min(width);
+    let right = (tail_bytes * width / arena_bytes).min(width - left);
+    let gauge = Style::new()
+        .row()
+        .w(DEVTOOLS_CONTENT_WIDTH)
+        .h(GAUGE_HEIGHT)
+        .radius(2)
+        .bg(theme.surface_hover);
+    ui.container(gauge, |ui| {
+        ui.node(
+            Style::new()
+                .w(left as u16)
+                .h(GAUGE_HEIGHT)
+                .bg(theme.primary),
+        );
+        ui.node(Style::new().expand_w());
+        ui.node(
+            Style::new()
+                .w(right as u16)
+                .h(GAUGE_HEIGHT)
+                .bg(theme.warning),
+        );
+    });
+}
+
+fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
+    let Some(guest) = view.get_guest() else {
+        ui.kv_row("source", format_args!("host page"));
+        return;
+    };
+    let header = guest.read_header();
+    write_wide_row(ui, "address", format_args!("{}", view.get_address()));
+    ui.kv_row("image", format_args!("{} B", guest.get_image_len()));
+    ui.kv_row("code", format_args!("{} B", header.code_size));
+    ui.kv_row("rodata", format_args!("{} B", header.rodata_size));
+    ui.kv_row("data", format_args!("{} B", header.data_size));
+    ui.kv_row("bss", format_args!("{} B", header.bss_size));
+    write_wide_row(ui, "app id", format_args!("{}", format_hex(&header.app_id)));
+    ui.kv_row("app version", format_args!("{}", header.app_version));
+    ui.kv_row(
+        "pubkey",
+        format_args!("{}", format_hex(&header.pubkey[..8])),
+    );
+    write_us_row(ui, "verify", guest.get_verify_us());
+}
+
+fn write_wide_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: fmt::Arguments<'_>) {
+    ui.kv_row_with(key, |_| {});
+    let value_style = Style::new()
+        .wrap()
+        .w(DEVTOOLS_CONTENT_WIDTH)
+        .font(DEVTOOLS_FONT_PX)
+        .text_color(ui.theme.text);
+    ui.text_fmt(value_style, value);
+}
+
+fn write_us_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, us: f64) {
     ui.kv_row(key, format_args!("{us:.1} {MICROSECONDS}"));
 }
 
-fn calculate_view_height(window_h: u32) -> u32 {
-    window_h.saturating_sub(BAR_HEIGHT.into())
+fn format_layout_flags(flags: u32) -> String {
+    let capacity = LAYOUT_FLAG_NAMES
+        .iter()
+        .map(|flag| flag.name.len() + 1)
+        .sum();
+    let mut names = String::with_capacity(capacity);
+    for flag in LAYOUT_FLAG_NAMES
+        .iter()
+        .filter(|flag| flags & flag.flag != 0)
+    {
+        if !names.is_empty() {
+            names.push(' ');
+        }
+        names.push_str(flag.name);
+    }
+    if names.is_empty() {
+        names.push_str("none");
+    }
+    names
+}
+
+fn format_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn write_cells(ui: &mut Ui<&mut LayoutSolver>, tab: &Tab, rects: &[ClipRect; 4]) {
+    let columns = if tab.split.has_cut_x() { 2 } else { 1 };
+    let rows = tab.views.len() / columns;
+    ui.container(Style::new().col(), |ui| {
+        for row in 0..rows {
+            ui.container(Style::new().row(), |ui| {
+                for column in 0..columns {
+                    let index = row * columns + column;
+                    write_cell(ui, tab, index, rects[index]);
+                }
+            });
+        }
+    });
+}
+
+fn write_cell(ui: &mut Ui<&mut LayoutSolver>, tab: &Tab, index: usize, rect: ClipRect) {
+    let theme = ui.theme;
+    let is_active = index == tab.active_view;
+    let cell = Style::new()
+        .col()
+        .w(calculate_rect_width(rect))
+        .h(calculate_rect_height(rect))
+        .pad(BODY_PADDING);
+    let cell = if is_active && tab.views.len() > 1 {
+        cell.border(theme.primary, 1)
+    } else {
+        cell
+    };
+    let banner = tab.views[index].get_banner();
+    let open_error = tab.open_error.as_deref().filter(|_| is_active);
+    ui.container(cell, |ui| {
+        if open_error.is_none() && banner.is_none() {
+            return;
+        }
+        let banners = Style::new()
+            .col()
+            .overlay()
+            .expand_w()
+            .gap(BANNER_GAP)
+            .id(BANNER);
+        ui.container(banners, |ui| {
+            if let Some(text) = open_error {
+                write_banner(ui, Tone::Danger, text, |ui| {
+                    ui.icon_button(DISMISS_OPEN_ERROR, ICON_CLOSE);
+                });
+            }
+            if let Some(banner) = &banner {
+                write_banner(ui, banner.tone, &banner.text, |ui| {
+                    let reload = id_idx(RELOAD_VIEW_ID_NAME, index as u32);
+                    ui.button(reload, "Reload", Variant::Secondary);
+                    if banner.tone == Tone::Warning {
+                        let resume = id_idx(RESUME_ID_NAME, index as u32);
+                        ui.button(resume, "Resume", Variant::Secondary);
+                    }
+                });
+            }
+        });
+    });
+}
+
+fn write_dividers(
+    ui: &mut Ui<&mut LayoutSolver>,
+    tab: &Tab,
+    body_rect: ClipRect,
+    rects: &[ClipRect; 4],
+    highlighted: u64,
+) {
+    let theme = ui.theme;
+    let pick_line_color = |divider| {
+        if highlighted == divider {
+            theme.primary
+        } else {
+            theme.border
+        }
+    };
+    let band_offset = i32::from(DIVIDER_BAND_PX / 2);
+    if tab.split.has_cut_x() {
+        let line_color = pick_line_color(DIVIDER_X);
+        let x = clamp_offset(rects[0].max_x - band_offset);
+        write_overlay_at(ui, x, clamp_offset(body_rect.min_y), |ui| {
+            let band = Style::new()
+                .row()
+                .center_main()
+                .w(DIVIDER_BAND_PX)
+                .h(calculate_rect_height(body_rect))
+                .id(DIVIDER_X);
+            ui.container(band, |ui| {
+                let line = Style::new().w(DIVIDER_LINE_PX).expand_h().bg(line_color);
+                ui.node(line);
+            });
+        });
+    }
+    if tab.split.has_cut_y() {
+        let line_color = pick_line_color(DIVIDER_Y);
+        let y = clamp_offset(rects[0].max_y - band_offset);
+        write_overlay_at(ui, clamp_offset(body_rect.min_x), y, |ui| {
+            let band = Style::new()
+                .col()
+                .center_main()
+                .w(calculate_rect_width(body_rect))
+                .h(DIVIDER_BAND_PX)
+                .id(DIVIDER_Y);
+            ui.container(band, |ui| {
+                let line = Style::new().h(DIVIDER_LINE_PX).expand_w().bg(line_color);
+                ui.node(line);
+            });
+        });
+    }
+}
+
+fn write_menu(ui: &mut Ui<&mut LayoutSolver>) {
+    let panel = ui
+        .style_panel()
+        .col()
+        .w(MENU_WIDTH)
+        .pad(MENU_PADDING)
+        .gap(MENU_GAP)
+        .id(MENU_PANEL);
+    ui.container(panel, |ui| {
+        let about = ui.style_button(OPEN_ABOUT, Variant::Ghost).expand_w();
+        ui.text(about, "About");
+        let licenses = ui.style_button(OPEN_LICENSES, Variant::Ghost).expand_w();
+        ui.text(licenses, "Licenses");
+        let devtools = ui.style_button(MENU_DEVTOOLS, Variant::Ghost).expand_w();
+        ui.text(devtools, "DevTools");
+    });
+}
+
+fn write_about(ui: &mut Ui<&mut LayoutSolver>) {
+    let theme = ui.theme;
+    let panel = ui
+        .style_panel()
+        .row()
+        .center_cross()
+        .overlay()
+        .anchor_center()
+        .w(ABOUT_WIDTH)
+        .pad(ABOUT_PADDING)
+        .id(ABOUT_PANEL);
+    ui.container(panel, |ui| {
+        let heading = Style::new().expand_w().font(16).text_color(theme.text);
+        ui.text_fmt(heading, format_args!("nak {}", env!("CARGO_PKG_VERSION")));
+        ui.icon_button(ABOUT_CLOSE, ICON_CLOSE);
+    });
+}
+
+fn write_devtools(
+    ui: &mut Ui<&mut LayoutSolver>,
+    current: DevToolsTab,
+    timings: &FrameTimings,
+    tab: &Tab,
+    inspected: Option<InspectedElement>,
+) {
+    let panel = ui
+        .style_panel()
+        .col()
+        .overlay()
+        .anchor_right()
+        .anchor_bottom()
+        .w(DEVTOOLS_WIDTH)
+        .h(DEVTOOLS_HEIGHT)
+        .pad(DEVTOOLS_PADDING)
+        .gap(DEVTOOLS_GAP)
+        .bg(with_alpha(ui.theme.surface, DEVTOOLS_ALPHA))
+        .id(DEVTOOLS_PANEL);
+    ui.container(panel, |ui| {
+        ui.container(Style::new().row().gap(DEVTOOLS_ROW_GAP), |ui| {
+            for devtools_tab in DEVTOOLS_TABS {
+                write_devtools_tab(ui, devtools_tab, devtools_tab == current);
+            }
+        });
+        ui.container(
+            Style::new().col().gap(DEVTOOLS_ROW_GAP),
+            |ui| match current {
+                DevToolsTab::Performance => write_performance_rows(ui, timings),
+                DevToolsTab::Elements => write_elements_rows(ui, tab, inspected),
+                DevToolsTab::Memory => write_memory_rows(ui, tab.get_active_view()),
+                DevToolsTab::Network => write_network_rows(ui, tab.get_active_view()),
+            },
+        );
+    });
+}
+
+fn write_devtools_tab(ui: &mut Ui<&mut LayoutSolver>, devtools_tab: DevToolsTab, selected: bool) {
+    let variant = if selected {
+        Variant::Secondary
+    } else {
+        Variant::Ghost
+    };
+    let style = ui
+        .style_button(devtools_tab.get_id(), variant)
+        .h(DEVTOOLS_TAB_HEIGHT)
+        .pad_xy(DEVTOOLS_TAB_PADDING, 0)
+        .font(DEVTOOLS_FONT_PX);
+    ui.text(style, devtools_tab.get_label());
+}
+
+fn write_inspector_boxes(
+    ui: &mut Ui<&mut LayoutSolver>,
+    view: &View,
+    element_index: usize,
+    pane: ClipRect,
+) {
+    let theme = ui.theme;
+    let solver = view.get_solver();
+    let rect = solver.get_node_rect(element_index);
+    let [top, right, bottom, left] = solver.elements()[element_index].padding.map(i32::from);
+    let outer = ClipRect {
+        min_x: rect.x,
+        min_y: rect.y,
+        max_x: rect.x.saturating_add(rect.w.max(0)),
+        max_y: rect.y.saturating_add(rect.h.max(0)),
+    };
+    let content = ClipRect {
+        min_x: outer.min_x.saturating_add(left),
+        min_y: outer.min_y.saturating_add(top),
+        max_x: outer.max_x.saturating_sub(right),
+        max_y: outer.max_y.saturating_sub(bottom),
+    };
+    let padding_fill = Style::new().bg(with_alpha(theme.warning, INSPECTOR_PADDING_ALPHA));
+    write_inspector_box(ui, pane.intersect(outer), padding_fill);
+    let content_fill = Style::new().bg(with_alpha(theme.primary, INSPECTOR_CONTENT_ALPHA));
+    write_inspector_box(ui, pane.intersect(content), content_fill);
+    let clip_border = Style::new().border(theme.danger, 1);
+    write_inspector_box(
+        ui,
+        pane.intersect(solver.get_node_clip(element_index)),
+        clip_border,
+    );
+}
+
+fn write_inspector_box(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, style: Style) {
+    if rect.is_empty() {
+        return;
+    }
+    let x = clamp_offset(rect.min_x);
+    let y = clamp_offset(rect.min_y);
+    write_overlay_at(ui, x, y, |ui| {
+        let size = style
+            .w(calculate_rect_width(rect))
+            .h(calculate_rect_height(rect));
+        ui.node(size);
+    });
+}
+
+fn calculate_body_rect(window_w: u32, window_h: u32) -> ClipRect {
+    let body_h = window_h.saturating_sub(BAR_HEIGHT.into());
+    ClipRect::from_viewport(
+        0,
+        BAR_HEIGHT.into(),
+        clamp_to_i32(window_w),
+        clamp_to_i32(body_h),
+    )
+}
+
+fn calculate_rect_width(rect: ClipRect) -> u16 {
+    clamp_offset(rect.max_x - rect.min_x)
+}
+
+fn calculate_rect_height(rect: ClipRect) -> u16 {
+    clamp_offset(rect.max_y - rect.min_y)
+}
+
+fn clamp_offset(value: i32) -> u16 {
+    clamp_to_u16(value.max(0) as u32)
 }
 
 fn clamp_to_i32(value: u32) -> i32 {
@@ -1049,7 +1769,13 @@ fn clamp_to_u16(value: u32) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::atlas::PIXELS;
+    use crate::sandbox::test_support::counted_loop_image;
+    use crate::sandbox::{NakInstance, verify_nak};
 
     // Catches a tab id built from the index, which sends a click or Ctrl+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
     #[test]
@@ -1068,5 +1794,137 @@ mod tests {
         shell.apply_shell_action(id_idx(TAB_CLOSE_ID_NAME, 2), 1280, 800);
         assert!(shell.exit_requested);
         assert_eq!(shell.tabs.len(), 1);
+    }
+
+    // Catches a caret or word jump that lands inside a multi-byte character and panics on the slice, and a visible window that starts past the caret.
+    #[test]
+    fn a_greek_path_moves_selects_edits_and_scrolls_on_character_boundaries() {
+        let mut edit = AddressEdit::new("C:\\έργα\\nak\\δοκιμή.nak".to_owned());
+        let atlas = Atlas::new_empty();
+        assert_eq!(edit.caret, 32);
+
+        edit.move_caret(find_word_start(&edit.text, edit.caret), false);
+        assert_eq!(edit.caret, 29);
+        edit.move_caret(find_word_start(&edit.text, edit.caret), false);
+        assert_eq!(edit.caret, 16);
+        edit.move_caret(find_next_word_start(&edit.text, edit.caret), false);
+        assert_eq!(edit.caret, 29);
+        edit.move_caret(16, false);
+        for _ in 0..2 {
+            edit.move_caret(find_next_char(&edit.text, edit.caret), true);
+        }
+        assert_eq!(edit.get_selection(), Some(16..20));
+        edit.insert("ΔΟΚ");
+        assert_eq!(edit.caret, 22);
+        edit.delete_backward();
+        assert_eq!(edit.text, "C:\\έργα\\nak\\ΔΟκιμή.nak");
+        assert_eq!(edit.caret, 20);
+        edit.move_caret(find_word_start(&edit.text, edit.caret), false);
+        assert_eq!(edit.caret, 16);
+
+        edit.move_caret(edit.text.len(), false);
+        edit.clamp_visible_start(40, &atlas);
+        assert!(edit.visible_start > 0 && edit.visible_start <= edit.caret);
+        assert!(edit.text.is_char_boundary(edit.visible_start));
+        let visible = &edit.text[edit.visible_start..edit.caret];
+        assert!(measure_text_width(&atlas, visible, TEXT_FIELD_FONT_SIZE) < 40);
+        edit.move_caret(16, false);
+        edit.clamp_visible_start(40, &atlas);
+        assert_eq!(edit.visible_start, 16);
+    }
+
+    // Catches a View cursor that advances by the count of the first solve of a View when its second solve wrote a different count, or a View slice that runs into the shell reserve, which overlaps or drops primitives between panes.
+    #[test]
+    fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_rect() {
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
+        shell.render_opening_frame(1280, 800);
+        let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
+        let mut primitives = vec![GpuPrimitive::default(); ring_primitives];
+        let mut atlas = vec![0u8; 4096];
+        let atlas_dynamic_base = PIXELS.len().next_multiple_of(4) as u32;
+        for _ in 0..3 {
+            shell.apply_shell_action(SPLIT, 1280, 800);
+        }
+        let mut draw = |shell: &mut Shell| {
+            let mut slot = FrameSlot {
+                primitives: &mut primitives,
+                atlas_dynamic: &mut atlas,
+                atlas_dynamic_base,
+                viewport_w: 1280,
+                viewport_h: 800,
+            };
+            shell.render_frame(&mut slot).unwrap()
+        };
+        draw(&mut shell);
+        shell.record_pointer(PhysicalPosition::new(900.0, 600.0));
+        let frame = draw(&mut shell);
+
+        let rects = shell.get_tab().calculate_view_rects(shell.body_rect);
+        let mut view_primitives = 0;
+        for (index, rect) in rects.iter().enumerate() {
+            let mut scratch = vec![GpuPrimitive::default(); 1024];
+            let solved = shell.get_view_mut(index).solve(
+                *rect,
+                -1,
+                -1,
+                &mut Atlas::new_empty(),
+                &mut scratch,
+            );
+            assert!(solved.emitted_primitives > 0);
+            let pane = &primitives[view_primitives..view_primitives + solved.emitted_primitives];
+            assert!(pane.iter().all(|primitive| {
+                rect.contains(primitive.pos[0] as i32, primitive.pos[1] as i32)
+            }));
+            view_primitives += solved.emitted_primitives;
+        }
+        assert!(view_primitives <= ring_primitives - SHELL_PRIMITIVES);
+        let mut shell_scratch = vec![GpuPrimitive::default(); SHELL_PRIMITIVES];
+        let shell_primitives = shell
+            .solve_shell(1280, 800, &mut shell_scratch)
+            .unwrap()
+            .emitted_primitives;
+        assert_eq!(frame.primitive_count, view_primitives + shell_primitives);
+    }
+
+    // Catches a pointer that leaves the window from an element without id while the Elements tab shows its pane, which left the inspector boxes painted with no frame to clear them.
+    #[test]
+    fn leaving_the_window_from_an_inspected_pane_draws_a_frame() {
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
+        shell.render_opening_frame(1280, 800);
+        shell.apply_shell_action(DEVTOOLS, 1280, 800);
+        shell.apply_shell_action(ELEMENTS_TAB, 1280, 800);
+        let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
+        let mut primitives = vec![GpuPrimitive::default(); ring_primitives];
+        let mut atlas = vec![0u8; 4096];
+        let mut slot = FrameSlot {
+            primitives: &mut primitives,
+            atlas_dynamic: &mut atlas,
+            atlas_dynamic_base: PIXELS.len().next_multiple_of(4) as u32,
+            viewport_w: 1280,
+            viewport_h: 800,
+        };
+        shell.render_frame(&mut slot).unwrap();
+        shell.record_pointer(PhysicalPosition::new(200.0, 700.0));
+        shell.render_frame(&mut slot).unwrap();
+        assert_eq!(shell.find_view_hot_id(0, true), 0);
+        assert!(shell.inspected_element.is_some());
+        assert!(shell.record_pointer_left());
+    }
+
+    // Catches a Reload that keeps the inspected element of the frame before it, so the Elements tab reads that index into the fresh opening frame.
+    #[test]
+    fn a_reload_forgets_the_inspected_element() {
+        let image = counted_loop_image(1);
+        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+        let view = View::new(PathBuf::new(), image, instance, BTreeMap::new(), 0.0);
+        let mut shell = Shell::new(view);
+        shell.render_opening_frame(1280, 800);
+        shell.inspected_element = Some(InspectedElement {
+            serial: 0,
+            view_index: 0,
+            element_index: 0,
+        });
+        shell.reload_view(0, 1280, 800);
+        assert!(shell.inspected_element.is_none());
     }
 }

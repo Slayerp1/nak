@@ -29,9 +29,8 @@ use winit::event_loop::{ControlFlow, EventLoop};
 use crate::os_startup::StartupTimer;
 use crate::pages::HostPage;
 use crate::renderer::VulkanBase;
-use crate::sandbox::{NakInstance, verify_nak};
 use crate::shell::Shell;
-use crate::view::{View, read_symbols};
+use crate::view::{View, create_instance, read_symbols};
 use crate::window::{App, VulkanStartup};
 
 const USAGE: &str = "usage: nak [file.nak] [--present fifo|mailbox|immediate] [--measure-startup]";
@@ -94,14 +93,17 @@ fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
 fn open_guest(path: PathBuf, timer: &mut StartupTimer) -> Result<View, String> {
     let image =
         fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let verified = verify_nak(&image)
-        .map_err(|error| format!("{} fails verification: {error:?}", path.display()))?;
-    timer.mark("verified");
     // @PERF The 4 GB reservation runs before the Vulkan worker exists, so on Linux the loader's page faults never wait on mmap_lock behind it
-    let instance = NakInstance::new(&verified)
-        .map_err(|error| format!("cannot reserve the guest sandbox: {error}"))?;
+    let created = create_instance(&path, &image)?;
+    timer.mark("verified");
     let symbols = read_symbols(&path);
-    Ok(View::new(path, image, instance, symbols))
+    Ok(View::new(
+        path,
+        image,
+        created.instance,
+        symbols,
+        created.verify_us,
+    ))
 }
 
 struct Options {

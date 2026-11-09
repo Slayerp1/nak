@@ -51,6 +51,11 @@ const RING_SLOT_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
 const ATLAS_SLOT_BYTES: usize = 2 * 1024 * 1024;
 const TIMESTAMPS_PER_SLOT: u32 = 2;
 const PIPELINE_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
+const CYCLED_PRESENT_MODES: [vk::PresentModeKHR; 3] = [
+    vk::PresentModeKHR::MAILBOX,
+    vk::PresentModeKHR::FIFO,
+    vk::PresentModeKHR::IMMEDIATE,
+];
 pub(crate) const CLEAR_RGBA: [u8; 4] = Theme::MOCHA.bg.to_be_bytes();
 const CLEAR_COLOR: [f32; 4] = [
     CLEAR_RGBA[0] as f32 / 255.0,
@@ -434,6 +439,7 @@ pub struct Renderer {
     render_finished: Vec<vk::Semaphore>,
     format: vk::SurfaceFormatKHR,
     present_mode: vk::PresentModeKHR,
+    supported_present_modes: Vec<vk::PresentModeKHR>,
     extent: vk::Extent2D,
     swapchain_is_stale: bool,
     frame: u64,
@@ -464,6 +470,7 @@ impl Renderer {
             render_finished: Vec::new(),
             format: vk::SurfaceFormatKHR::default(),
             present_mode,
+            supported_present_modes: Vec::new(),
             extent: vk::Extent2D::default(),
             swapchain_is_stale: true,
             frame: 1,
@@ -479,6 +486,20 @@ impl Renderer {
 
     pub fn mark_swapchain_stale(&mut self) {
         self.swapchain_is_stale = true;
+    }
+
+    pub fn cycle_present_mode(&mut self) {
+        let modes = &self.supported_present_modes;
+        let next = modes
+            .iter()
+            .position(|&mode| mode == self.present_mode)
+            .map_or(0, |index| (index + 1) % modes.len());
+        if let Some(&mode) = modes.get(next)
+            && mode != self.present_mode
+        {
+            self.present_mode = mode;
+            self.swapchain_is_stale = true;
+        }
     }
 
     pub fn get_gpu_time_us(&self) -> f64 {
@@ -627,6 +648,10 @@ impl Renderer {
                 .surface_loader
                 .get_physical_device_surface_present_modes(physical_device, self.surface)
                 .map_err(fail_in("vkGetPhysicalDeviceSurfacePresentModesKHR"))?;
+            self.supported_present_modes = CYCLED_PRESENT_MODES
+                .into_iter()
+                .filter(|mode| present_modes.contains(mode))
+                .collect();
             if !present_modes.contains(&self.present_mode) {
                 eprintln!(
                     "nak: the surface has no {:?} present mode, FIFO is used",

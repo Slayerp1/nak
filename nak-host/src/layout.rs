@@ -454,6 +454,8 @@ impl LayoutSolver {
 
         // @INVARIANT The content height is the root as Pass 3 measured it, because Pass 4A stretches the root to the viewport and that height would allow no scroll
         let content_h = clamp_to_i32(self.scratch[0].h);
+        // @INVARIANT Pass 4 draws at a scroll inside the content, so a View whose content lost height draws its end in this frame and the hit test lands on what is drawn
+        let scroll_y = scroll_y.clamp(0, (content_h - clamp_to_i32(viewport_h)).max(0));
 
         // =========================================================================
         // PASS 4: Final Heights, Alignment, Culling, Hit-Testing & VRAM Emit (0 .. N)
@@ -792,12 +794,28 @@ impl LayoutSolver {
     }
 
     pub fn hit_test(&self, mouse_x: i32, mouse_y: i32) -> u64 {
-        self.elements
+        self.scratch[..self.count_solved_nodes()]
             .iter()
-            .zip(&self.scratch)
-            .rev()
-            .find(|(elem, scratch)| elem.id != 0 && scratch.clip_rect.contains(mouse_x, mouse_y))
-            .map_or(0, |(elem, _)| elem.id)
+            .zip(&self.elements)
+            .rposition(|(scratch, elem)| {
+                elem.id != 0 && scratch.clip_rect.contains(mouse_x, mouse_y)
+            })
+            .map_or(0, |index| self.elements[index].id)
+    }
+
+    pub fn hit_test_index(&self, mouse_x: i32, mouse_y: i32) -> Option<usize> {
+        self.scratch[..self.count_solved_nodes()]
+            .iter()
+            .rposition(|scratch| scratch.clip_rect.contains(mouse_x, mouse_y))
+    }
+
+    // @INVARIANT Pass 0 clears the scratch, so a View rendered since its last solve has fewer solved nodes than elements
+    pub fn count_solved_nodes(&self) -> usize {
+        self.scratch.len().min(self.elements.len())
+    }
+
+    pub fn get_node_clip(&self, index: usize) -> ClipRect {
+        self.scratch[index].clip_rect
     }
 
     pub fn get_node_rect(&self, index: usize) -> NodeRect {
@@ -1770,6 +1788,54 @@ pub(crate) mod tests {
         assert_eq!(lines, vec![("a b", 18), ("cdef", 24), ("g", 6)]);
     }
 
+    // Catches a solve at a scroll past the end of the content, which drew the cards above the viewport and hit tested the pointer where nothing was drawn.
+    #[test]
+    fn a_scroll_past_the_end_solves_at_the_end() {
+        let mut arena = TestArena::new();
+        let mut solver = LayoutSolver::new();
+        let mut atlas = DeterministicAtlas::default();
+        arena
+            .capture(&mut solver, &build_card_list(100), 0)
+            .unwrap();
+        let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
+        let mut at_end = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let mut past_end = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let content_h = solver
+            .solve(viewport, 0, -1, -1, None, &mut atlas, &mut at_end)
+            .unwrap()
+            .content_h;
+        assert_eq!(content_h, 8_000);
+        let end = solver
+            .solve(
+                viewport,
+                content_h - 800,
+                500,
+                790,
+                None,
+                &mut atlas,
+                &mut at_end,
+            )
+            .unwrap();
+        let past = solver
+            .solve(
+                viewport,
+                content_h + 5_000,
+                500,
+                790,
+                None,
+                &mut atlas,
+                &mut past_end,
+            )
+            .unwrap();
+        assert_eq!(end.hot_id, 100);
+        assert_eq!(past.hot_id, end.hot_id);
+        assert_eq!(past.emitted_primitives, end.emitted_primitives);
+        assert_eq!(
+            past_end[..past.emitted_primitives],
+            at_end[..end.emitted_primitives]
+        );
+    }
+
     // Catches `u16` coordinate overflow (`800,000 px > 65,535`), negative `scroll_y` underflow,
     // viewport culling leaks, and click-through hit-testing on clipped elements across 10,000 cards.
     #[test]
@@ -1823,6 +1889,39 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(capped[..], prims[..5]);
+    }
+
+    // Catches an index hit test that skips id 0 elements or reads a stale scratch, and a node rect or clip that misses the scroll offset.
+    #[test]
+    fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
+        let mut arena = TestArena::new();
+        let mut solver = LayoutSolver::new();
+        let mut atlas = DeterministicAtlas::default();
+        let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
+        arena
+            .capture(&mut solver, &build_card_list(10_000), 0)
+            .unwrap();
+        solver
+            .solve(viewport, 400_000, 500, 10, None, &mut atlas, &mut [])
+            .unwrap();
+        assert_eq!(solver.hit_test_index(500, 10), Some(5001));
+        let card = solver.get_node_rect(5001);
+        assert_eq!([card.y, card.h], [0, 80]);
+        assert_eq!(
+            solver.get_node_clip(5001),
+            ClipRect::from_viewport(0, 0, 1000, 80)
+        );
+
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col().pad(10), |ui| {
+            ui.node(Style::new().w(100).h(50));
+        });
+        assert_eq!(solver.hit_test_index(50, 30), None);
+        solver
+            .solve(viewport, 0, 50, 30, None, &mut atlas, &mut [])
+            .unwrap();
+        assert_eq!(solver.hit_test(50, 30), 0);
+        assert_eq!(solver.hit_test_index(50, 30), Some(1));
     }
 
     // Catches a short tree that reports the viewport as its content height after Pass 4A stretches the root, while the 10,000-card test pins the tall case at 800,000.

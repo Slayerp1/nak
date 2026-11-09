@@ -28,6 +28,8 @@ pub struct FrameTimings {
     pub solve_us: f64,
     pub elements: usize,
     pub primitives: usize,
+    pub views: usize,
+    pub views_solve_us: f64,
     pub shell_us: f64,
     pub total_primitives: usize,
     pub dropped_primitives: usize,
@@ -105,13 +107,15 @@ impl View {
         image: Vec<u8>,
         instance: NakInstance,
         symbols: BTreeMap<u32, Symbol>,
+        verify_us: f64,
     ) -> Self {
-        Self::from_source(ViewSource::Guest {
+        Self::from_source(ViewSource::Guest(Guest {
             instance: Box::new(instance),
             image,
             path,
             symbols,
-        })
+            verify_us,
+        }))
     }
 
     pub fn from_page(page: HostPage) -> Self {
@@ -144,18 +148,20 @@ impl View {
                 path.display()
             ));
         }
-        let instance = create_instance(path, &image)?;
+        let created = create_instance(path, &image)?;
         Ok(Self::new(
             path.to_path_buf(),
             image,
-            instance,
+            created.instance,
             read_symbols(path),
+            created.verify_us,
         ))
     }
 
     pub fn get_title(&self) -> Cow<'_, str> {
         match &self.source {
-            ViewSource::Guest { path, .. } => path
+            ViewSource::Guest(guest) => guest
+                .path
                 .file_name()
                 .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
             ViewSource::Page(page) => Cow::Borrowed(page.get_title()),
@@ -164,8 +170,15 @@ impl View {
 
     pub fn get_address(&self) -> Cow<'_, str> {
         match &self.source {
-            ViewSource::Guest { path, .. } => path.to_string_lossy(),
+            ViewSource::Guest(guest) => guest.path.to_string_lossy(),
             ViewSource::Page(page) => Cow::Borrowed(page.get_address()),
+        }
+    }
+
+    pub fn get_guest(&self) -> Option<&Guest> {
+        match &self.source {
+            ViewSource::Guest(guest) => Some(guest),
+            ViewSource::Page(_) => None,
         }
     }
 
@@ -181,10 +194,14 @@ impl View {
         self.solver.hit_test(mouse_x, mouse_y)
     }
 
+    pub fn get_solver(&self) -> &LayoutSolver {
+        &self.solver
+    }
+
     pub fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
         let started = Instant::now();
         let instance = match &mut self.source {
-            ViewSource::Guest { instance, .. } => instance,
+            ViewSource::Guest(guest) => &mut guest.instance,
             ViewSource::Page(page) => {
                 let page = *page;
                 let mut ui = self
@@ -221,7 +238,7 @@ impl View {
     ) -> LayoutSolveResult {
         self.view_h = view_rect.max_y - view_rect.min_y;
         let arena = match &self.source {
-            ViewSource::Guest { instance, .. } => Some(instance.view()),
+            ViewSource::Guest(guest) => Some(guest.instance.view()),
             ViewSource::Page(_) => None,
         };
         let solved = self.solver.solve(
@@ -252,19 +269,14 @@ impl View {
     }
 
     pub fn reload(&mut self) -> bool {
-        let ViewSource::Guest {
-            instance,
-            image,
-            path,
-            ..
-        } = &mut self.source
-        else {
+        let ViewSource::Guest(guest) = &mut self.source else {
             return false;
         };
         self.input = InputState::default();
-        match create_instance(path, image) {
-            Ok(fresh) => {
-                **instance = fresh;
+        match create_instance(&guest.path, &guest.image) {
+            Ok(created) => {
+                *guest.instance = created.instance;
+                guest.verify_us = created.verify_us;
                 self.solver.clear();
                 self.state = ViewState::Running { hot_frames: 0 };
                 true
@@ -329,10 +341,11 @@ impl View {
     }
 
     fn format_location(&self, pc: u32) -> String {
-        let ViewSource::Guest { symbols, .. } = &self.source else {
+        let ViewSource::Guest(guest) = &self.source else {
             return format!("pc 0x{pc:08x}");
         };
-        let symbol = symbols
+        let symbol = guest
+            .symbols
             .range(..=pc)
             .next_back()
             .filter(|(addr, symbol)| pc - **addr < symbol.size);
@@ -343,13 +356,52 @@ impl View {
     }
 }
 
+pub struct Guest {
+    instance: Box<NakInstance>,
+    image: Vec<u8>,
+    path: PathBuf,
+    symbols: BTreeMap<u32, Symbol>,
+    verify_us: f64,
+}
+
+impl Guest {
+    pub fn read_header(&self) -> NakHeader {
+        bytemuck::pod_read_unaligned(&self.image[..size_of::<NakHeader>()])
+    }
+
+    pub fn read_frame_context(&self) -> FrameContext {
+        self.instance.view().read_frame_context()
+    }
+
+    pub fn get_image_len(&self) -> usize {
+        self.image.len()
+    }
+
+    pub fn get_verify_us(&self) -> f64 {
+        self.verify_us
+    }
+}
+
+pub(crate) struct CreatedInstance {
+    pub(crate) instance: NakInstance,
+    pub(crate) verify_us: f64,
+}
+
+pub(crate) fn create_instance(path: &Path, image: &[u8]) -> Result<CreatedInstance, String> {
+    let verify_started = Instant::now();
+    let verified = verify_nak(image)
+        .map_err(|error| format!("{} fails verification: {error:?}", path.display()))?;
+    let verify_us = calculate_elapsed_us(verify_started);
+    let instance = NakInstance::new(&verified)
+        .map_err(|error| format!("cannot reserve the guest sandbox: {error}"))?;
+    Ok(CreatedInstance {
+        instance,
+        verify_us,
+    })
+}
+
 enum ViewSource {
-    Guest {
-        instance: Box<NakInstance>,
-        image: Vec<u8>,
-        path: PathBuf,
-        symbols: BTreeMap<u32, Symbol>,
-    },
+    Guest(Guest),
     Page(HostPage),
 }
 
@@ -365,13 +417,6 @@ enum ViewError {
     Guest(GuestFault),
     Layout(LayoutError),
     Sandbox(String),
-}
-
-fn create_instance(path: &Path, image: &[u8]) -> Result<NakInstance, String> {
-    let verified = verify_nak(image)
-        .map_err(|error| format!("{} fails verification: {error:?}", path.display()))?;
-    NakInstance::new(&verified)
-        .map_err(|error| format!("cannot reserve the guest sandbox: {error}"))
 }
 
 fn update_after_render(state: &ViewState, result: Result<u32, GuestFault>) -> ViewState {
@@ -439,7 +484,7 @@ mod tests {
     fn a_guest_that_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_click() {
         let image = counted_loop_image(LOOP_ITERATIONS);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-        let mut view = View::new(PathBuf::new(), image, instance, BTreeMap::new());
+        let mut view = View::new(PathBuf::new(), image, instance, BTreeMap::new(), 0.0);
         let mut timings = FrameTimings::default();
         let click = FrameContext {
             clicked_id: 1,
@@ -476,7 +521,7 @@ mod tests {
         fs::write(&path, counted_loop_image(1)).unwrap();
         let opened = View::open(path.to_str().unwrap());
         fs::remove_file(&path).unwrap();
-        assert!(matches!(opened.unwrap().source, ViewSource::Guest { .. }));
+        assert!(matches!(opened.unwrap().source, ViewSource::Guest(_)));
 
         let mut timings = FrameTimings::default();
         let mut scroll_to_end = |page, view_h| {

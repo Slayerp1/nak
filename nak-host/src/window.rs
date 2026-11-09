@@ -11,7 +11,7 @@ use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::HasWindowHandle;
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::os_startup::{self, StartupTimer};
 use crate::renderer::{FrameOutcome, Renderer, RendererError, VulkanBase};
@@ -35,6 +35,7 @@ pub struct App {
     timer: StartupTimer,
     present_mode: vk::PresentModeKHR,
     measure_startup: bool,
+    cursor: CursorIcon,
     resizes: u64,
     frames_presented: u64,
     failure: Option<String>,
@@ -57,6 +58,7 @@ impl App {
             timer,
             present_mode,
             measure_startup,
+            cursor: CursorIcon::Default,
             resizes: 0,
             frames_presented: 0,
             failure: None,
@@ -100,6 +102,7 @@ impl ApplicationHandler for App {
                     self.request_redraw();
                 }
             }
+            // @INVARIANT CursorLeft leaves a divider drag running, because Windows keeps the capture while the button is down and sends CursorLeft as soon as the pointer crosses the client edge
             WindowEvent::CursorLeft { .. } => {
                 if self.shell.record_pointer_left() {
                     self.request_redraw();
@@ -112,6 +115,16 @@ impl ApplicationHandler for App {
             } => {
                 self.shell.record_click();
                 self.request_redraw();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            }
+            | WindowEvent::Focused(false) => {
+                if self.shell.end_divider_drag() {
+                    self.request_redraw();
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.shell.scroll(delta) {
@@ -203,11 +216,23 @@ impl App {
             event_loop.exit();
             return Ok(());
         }
+        if frame.cursor != self.cursor
+            && let Some(window) = &self.window
+        {
+            window.set_cursor(frame.cursor);
+            self.cursor = frame.cursor;
+        }
         let outcome = renderer
             .end_frame(frame.primitive_count)
             .map_err(|error| error.to_string())?;
         let record_submit_us = renderer.get_record_submit_us();
         let gpu_us = renderer.get_gpu_time_us();
+        if frame.cycle_present_mode
+            && let Some(window) = &self.window
+        {
+            renderer.cycle_present_mode();
+            window.request_redraw();
+        }
         let present_mode = renderer.get_present_mode_name();
         let frame_us = calculate_elapsed_us(frame_started);
         match outcome {

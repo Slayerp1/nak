@@ -26,6 +26,7 @@ const PILL_LABEL_MIN_WIDTH: u16 = 80;
 const PILL_CLOSE_SIZE: u16 = 24;
 const PILL_CLOSE_FONT_SIZE: u16 = 14;
 const SELECTION_ALPHA: u8 = 0x55;
+const PANEL_RADIUS: u16 = 8;
 const TRANSPARENT: u32 = 0x0000_0000;
 const MOCHA_CRUST: u32 = 0x1111_1BFF;
 const MOCHA_BASE: u32 = 0x1E1E_2EFF;
@@ -109,14 +110,20 @@ impl<S: ElementSink> Ui<S> {
     }
 
     pub fn kv_row(&mut self, key: &str, value: fmt::Arguments<'_>) {
-        self.container(Style::new().row().gap(8), |ui| {
+        self.kv_row_with(key, |ui| {
+            let value_style = Style::new().font(KV_FONT_SIZE).text_color(ui.theme.text);
+            ui.text_fmt(value_style, value);
+        });
+    }
+
+    pub fn kv_row_with(&mut self, key: &str, value: impl FnOnce(&mut Self)) {
+        self.container(Style::new().row().center_cross().gap(8), |ui| {
             let key_style = Style::new()
                 .w(KV_KEY_WIDTH)
                 .font(KV_FONT_SIZE)
                 .text_color(ui.theme.text_muted);
             ui.text(key_style, key);
-            let value_style = Style::new().font(KV_FONT_SIZE).text_color(ui.theme.text);
-            ui.text_fmt(value_style, value);
+            value(ui);
         });
     }
 
@@ -263,6 +270,13 @@ impl<S: ElementSink> Ui<S> {
             .radius(4)
             .bg(with_alpha(color, BANNER_ALPHA))
             .border(color, 1)
+    }
+
+    pub fn style_panel(&self) -> Style {
+        Style::new()
+            .radius(PANEL_RADIUS)
+            .bg(self.theme.surface)
+            .border(self.theme.border, 1)
     }
 
     pub fn respond(&self, id: u64) -> Response {

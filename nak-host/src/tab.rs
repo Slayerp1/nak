@@ -1,18 +1,22 @@
 #![forbid(unsafe_code)]
 
+use std::mem;
+
 use crate::layout::ClipRect;
+use crate::pages::HostPage;
 use crate::view::View;
 
 const DIVIDER_SCALE: i64 = 10_000;
 const DIVIDER_CENTER: u16 = 5_000;
+const MIN_PANE_PX: i32 = 160;
 
 pub struct Tab {
     pub serial: u32,
     pub views: Vec<View>,
     pub split: SplitLayout,
-    pub dividers: [u16; 2],
     pub active_view: usize,
     pub open_error: Option<String>,
+    dividers: [u16; 2],
 }
 
 impl Tab {
@@ -21,9 +25,9 @@ impl Tab {
             serial,
             views: vec![view],
             split: SplitLayout::Single,
-            dividers: [DIVIDER_CENTER; 2],
             active_view: 0,
             open_error: None,
+            dividers: [DIVIDER_CENTER; 2],
         }
     }
 
@@ -90,6 +94,45 @@ impl Tab {
             ],
         }
     }
+
+    pub fn find_view_at(&self, area: ClipRect, mouse_x: i32, mouse_y: i32) -> Option<usize> {
+        self.calculate_view_rects(area)
+            .iter()
+            .take(self.views.len())
+            .position(|rect| rect.contains(mouse_x, mouse_y))
+    }
+
+    pub fn cycle_split(&mut self) -> &'static [usize] {
+        self.split = self.split.cycle();
+        match self.split {
+            SplitLayout::Single => {
+                let kept = self.views.swap_remove(self.active_view);
+                self.views.clear();
+                self.views.push(kept);
+                self.active_view = 0;
+                &[]
+            }
+            SplitLayout::Columns => {
+                self.views.push(View::from_page(HostPage::Home));
+                self.active_view = 1;
+                &[1]
+            }
+            SplitLayout::Rows => &[],
+            SplitLayout::Grid2x2 => {
+                self.views.insert(1, View::from_page(HostPage::Home));
+                self.views.push(View::from_page(HostPage::Home));
+                self.active_view = 1;
+                &[1, 3]
+            }
+        }
+    }
+
+    pub fn move_divider(&mut self, slot: usize, start: i32, end: i32, position: i32) -> bool {
+        let Some(divider) = calculate_divider(start, end, position) else {
+            return false;
+        };
+        mem::replace(&mut self.dividers[slot], divider) != divider
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -100,6 +143,72 @@ pub enum SplitLayout {
     Grid2x2,
 }
 
+impl SplitLayout {
+    pub fn has_cut_x(self) -> bool {
+        matches!(self, Self::Columns | Self::Grid2x2)
+    }
+
+    pub fn has_cut_y(self) -> bool {
+        matches!(self, Self::Rows | Self::Grid2x2)
+    }
+
+    fn cycle(self) -> Self {
+        match self {
+            Self::Single => Self::Columns,
+            Self::Columns => Self::Rows,
+            Self::Rows => Self::Grid2x2,
+            Self::Grid2x2 => Self::Single,
+        }
+    }
+}
+
 fn calculate_cut(length: i32, divider: u16) -> i32 {
     (i64::from(length.max(0)) * i64::from(divider) / DIVIDER_SCALE) as i32
+}
+
+// @INVARIANT The fraction rounds up because calculate_cut floors, so the cut lands on the pointer and a clamped pane keeps MIN_PANE_PX
+fn calculate_divider(start: i32, end: i32, position: i32) -> Option<u16> {
+    let length = end - start;
+    if length < 2 * MIN_PANE_PX {
+        return None;
+    }
+    let offset = i64::from((position - start).clamp(MIN_PANE_PX, length - MIN_PANE_PX));
+    let length = i64::from(length);
+    Some(((offset * DIVIDER_SCALE + length - 1) / length) as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Catches a cut that ignores the 72 px bar, panes that overlap or leave a gap at the cut, and a dragged divider that leaves a pane narrower than 160 px.
+    #[test]
+    fn a_grid_splits_the_body_below_the_bar_into_four_touching_panes() {
+        let mut tab = Tab::new(0, View::from_page(HostPage::Home));
+        while tab.views.len() < 4 {
+            tab.cycle_split();
+        }
+        let body = ClipRect::from_viewport(0, 72, 1280, 800 - 72);
+        let pane = |min_x, min_y, max_x, max_y| ClipRect {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        };
+        assert_eq!(
+            tab.calculate_view_rects(body),
+            [
+                pane(0, 72, 640, 436),
+                pane(640, 72, 1280, 436),
+                pane(0, 436, 640, 800),
+                pane(640, 436, 1280, 800),
+            ]
+        );
+        assert_eq!(tab.find_view_at(body, 900, 600), Some(3));
+
+        tab.move_divider(0, body.min_x, body.max_x, 10);
+        assert_eq!(tab.calculate_view_rects(body)[0].max_x, 160);
+        tab.move_divider(0, body.min_x, body.max_x, 1270);
+        assert_eq!(tab.calculate_view_rects(body)[0].max_x, 1280 - 160);
+    }
 }

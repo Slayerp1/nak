@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::fs::File;
@@ -9,6 +10,7 @@ use std::time::Instant;
 
 use crate::atlas::Atlas;
 use crate::layout::{ClipRect, LayoutError, LayoutSolveResult, LayoutSolver};
+use crate::pages::{ABOUT_SCHEME, HostPage};
 use crate::sandbox::{GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use nak_abi::{FrameContext, GpuPrimitive, MAX_CODE_RODATA_SIZE, MAX_DATA_BSS_SIZE, NakHeader};
 use nak_ui::Tone;
@@ -33,6 +35,8 @@ pub struct FrameTimings {
     pub gpu_us: f64,
     pub frame_us: f64,
     pub present_mode: &'static str,
+    pub resizes: u64,
+    pub frames_presented: u64,
 }
 
 pub(crate) fn calculate_elapsed_us(started: Instant) -> f64 {
@@ -44,7 +48,6 @@ pub struct Banner {
     pub text: String,
 }
 
-#[derive(Clone)]
 pub struct Symbol {
     size: u32,
     name: String,
@@ -89,13 +92,11 @@ pub struct InputState {
 
 pub struct View {
     pub input: InputState,
-    instance: NakInstance,
+    source: ViewSource,
     solver: LayoutSolver,
     state: ViewState,
-    path: PathBuf,
-    file_name: String,
-    image: Vec<u8>,
-    symbols: BTreeMap<u32, Symbol>,
+    content_h: i32,
+    view_h: i32,
 }
 
 impl View {
@@ -105,23 +106,30 @@ impl View {
         instance: NakInstance,
         symbols: BTreeMap<u32, Symbol>,
     ) -> Self {
-        let file_name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        Self {
-            input: InputState::default(),
-            instance,
-            solver: LayoutSolver::new(),
-            state: ViewState::Running { hot_frames: 0 },
-            path,
-            file_name,
+        Self::from_source(ViewSource::Guest {
+            instance: Box::new(instance),
             image,
+            path,
             symbols,
-        }
+        })
     }
 
-    pub fn open(path: &Path) -> Result<Self, String> {
+    pub fn from_page(page: HostPage) -> Self {
+        Self::from_source(ViewSource::Page(page))
+    }
+
+    pub fn open(address: &str) -> Result<Self, String> {
+        let address = address.trim();
+        let is_page = address
+            .get(..ABOUT_SCHEME.len())
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case(ABOUT_SCHEME));
+        if !is_page {
+            return Self::open_file(Path::new(address));
+        }
+        HostPage::find(address).map(Self::from_page)
+    }
+
+    pub fn open_file(path: &Path) -> Result<Self, String> {
         let cannot_read = |error| format!("cannot read {}: {error}", path.display());
         let file = File::open(path).map_err(cannot_read)?;
         let mut image = Vec::new();
@@ -145,22 +153,20 @@ impl View {
         ))
     }
 
-    pub fn duplicate(&self) -> Result<Self, String> {
-        let instance = create_instance(&self.path, &self.image)?;
-        Ok(Self::new(
-            self.path.clone(),
-            self.image.clone(),
-            instance,
-            self.symbols.clone(),
-        ))
+    pub fn get_title(&self) -> Cow<'_, str> {
+        match &self.source {
+            ViewSource::Guest { path, .. } => path
+                .file_name()
+                .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
+            ViewSource::Page(page) => Cow::Borrowed(page.get_title()),
+        }
     }
 
-    pub fn get_path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn get_file_name(&self) -> &str {
-        &self.file_name
+    pub fn get_address(&self) -> Cow<'_, str> {
+        match &self.source {
+            ViewSource::Guest { path, .. } => path.to_string_lossy(),
+            ViewSource::Page(page) => Cow::Borrowed(page.get_address()),
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -176,19 +182,30 @@ impl View {
     }
 
     pub fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
-        let guest_started = Instant::now();
-        let result = self.instance.run_render(context);
-        timings.guest_us = calculate_elapsed_us(guest_started);
+        let started = Instant::now();
+        let instance = match &mut self.source {
+            ViewSource::Guest { instance, .. } => instance,
+            ViewSource::Page(page) => {
+                let page = *page;
+                let mut ui = self
+                    .solver
+                    .begin_host_frame(context.hot_id, context.clicked_id);
+                page.build(&mut ui);
+                timings.guest_us = calculate_elapsed_us(started);
+                timings.guest_instructions = 0;
+                timings.pass0_us = 0.0;
+                return;
+            }
+        };
+        let result = instance.run_render(context);
+        timings.guest_us = calculate_elapsed_us(started);
         timings.guest_instructions = result.unwrap_or(0);
         self.state = update_after_render(&self.state, result);
         if result.is_err() {
             return;
         }
         let pass0_started = Instant::now();
-        if let Err(error) = self
-            .solver
-            .capture_and_validate_pass0(&self.instance.view())
-        {
+        if let Err(error) = self.solver.capture_and_validate_pass0(&instance.view()) {
             self.state = ViewState::Failed(ViewError::Layout(error));
         }
         timings.pass0_us = calculate_elapsed_us(pass0_started);
@@ -202,32 +219,60 @@ impl View {
         atlas: &mut Atlas,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
+        self.view_h = view_rect.max_y - view_rect.min_y;
+        let arena = match &self.source {
+            ViewSource::Guest { instance, .. } => Some(instance.view()),
+            ViewSource::Page(_) => None,
+        };
         let solved = self.solver.solve(
             view_rect,
             self.input.scroll_y,
             mouse_x,
             mouse_y,
-            Some(&self.instance.view()),
+            arena.as_ref(),
             atlas,
             out_primitives,
         );
-        solved.unwrap_or_else(|error| {
+        let solved = solved.unwrap_or_else(|error| {
             if !matches!(self.state, ViewState::Failed(_)) {
                 self.state = ViewState::Failed(ViewError::Layout(error));
             }
             LayoutSolveResult::default()
-        })
+        });
+        self.content_h = solved.content_h;
+        self.clamp_scroll_y();
+        solved
     }
 
-    pub fn reload(&mut self) {
+    pub fn scroll_by(&mut self, delta_px: i32) -> bool {
+        let scroll_y = self.input.scroll_y;
+        self.input.scroll_y = scroll_y.saturating_sub(delta_px);
+        self.clamp_scroll_y();
+        self.input.scroll_y != scroll_y
+    }
+
+    pub fn reload(&mut self) -> bool {
+        let ViewSource::Guest {
+            instance,
+            image,
+            path,
+            ..
+        } = &mut self.source
+        else {
+            return false;
+        };
         self.input = InputState::default();
-        match create_instance(&self.path, &self.image) {
-            Ok(instance) => {
-                self.instance = instance;
+        match create_instance(path, image) {
+            Ok(fresh) => {
+                **instance = fresh;
                 self.solver.clear();
                 self.state = ViewState::Running { hot_frames: 0 };
+                true
             }
-            Err(message) => self.state = ViewState::Failed(ViewError::Sandbox(message)),
+            Err(message) => {
+                self.state = ViewState::Failed(ViewError::Sandbox(message));
+                false
+            }
         }
     }
 
@@ -267,9 +312,27 @@ impl View {
         Some(Banner { tone, text })
     }
 
+    fn from_source(source: ViewSource) -> Self {
+        Self {
+            input: InputState::default(),
+            source,
+            solver: LayoutSolver::new(),
+            state: ViewState::Running { hot_frames: 0 },
+            content_h: 0,
+            view_h: 0,
+        }
+    }
+
+    fn clamp_scroll_y(&mut self) {
+        let max_scroll_y = (self.content_h - self.view_h).max(0);
+        self.input.scroll_y = self.input.scroll_y.clamp(0, max_scroll_y);
+    }
+
     fn format_location(&self, pc: u32) -> String {
-        let symbol = self
-            .symbols
+        let ViewSource::Guest { symbols, .. } = &self.source else {
+            return format!("pc 0x{pc:08x}");
+        };
+        let symbol = symbols
             .range(..=pc)
             .next_back()
             .filter(|(addr, symbol)| pc - **addr < symbol.size);
@@ -278,6 +341,16 @@ impl View {
             None => format!("pc 0x{pc:08x}"),
         }
     }
+}
+
+enum ViewSource {
+    Guest {
+        instance: Box<NakInstance>,
+        image: Vec<u8>,
+        path: PathBuf,
+        symbols: BTreeMap<u32, Symbol>,
+    },
+    Page(HostPage),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,6 +394,9 @@ fn update_after_render(state: &ViewState, result: Result<u32, GuestFault>) -> Vi
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::process;
+
     use super::*;
     use crate::sandbox::SandboxTrap;
     use crate::sandbox::test_support::counted_loop_image;
@@ -383,5 +459,38 @@ mod tests {
             );
             assert_eq!(view.state, expected);
         }
+    }
+
+    // Catches an address bar that hands an about address to the file system, an unknown page that opens anyway, and a view that scrolls content that fits or scrolls past its end.
+    #[test]
+    fn about_addresses_open_pages_paths_open_guests_and_the_scroll_stops_at_the_content() {
+        let licenses = View::open("about:licenses").unwrap();
+        assert!(matches!(
+            licenses.source,
+            ViewSource::Page(HostPage::Licenses)
+        ));
+        assert_eq!(licenses.get_title(), "Licenses");
+        assert!(View::open("about:nothing").is_err());
+
+        let path = env::temp_dir().join(format!("nak-view-test-{}.nak", process::id()));
+        fs::write(&path, counted_loop_image(1)).unwrap();
+        let opened = View::open(path.to_str().unwrap());
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(opened.unwrap().source, ViewSource::Guest { .. }));
+
+        let mut timings = FrameTimings::default();
+        let mut scroll_to_end = |page, view_h| {
+            let mut view = View::from_page(page);
+            view.render(FrameContext::default(), &mut timings);
+            let view_rect = ClipRect::from_viewport(0, 72, 1280, view_h);
+            view.solve(view_rect, -1, -1, &mut Atlas::new_empty(), &mut []);
+            view.scroll_by(-1_000_000);
+            view
+        };
+        let home = scroll_to_end(HostPage::Home, 728);
+        assert_eq!(home.input.scroll_y, 0);
+        let licenses = scroll_to_end(HostPage::Licenses, 300);
+        assert!(licenses.content_h > 300);
+        assert_eq!(licenses.input.scroll_y, licenses.content_h - 300);
     }
 }

@@ -14,6 +14,7 @@ use crate::atlas::Atlas;
 use crate::layout::{
     ClipRect, FontAtlas, LayoutSolveResult, LayoutSolver, NodeRect, measure_text_width,
 };
+use crate::pages::HostPage;
 use crate::renderer::{FrameSlot, RING_SLOT_BYTES};
 use crate::tab::Tab;
 use crate::view::{FrameTimings, View, calculate_elapsed_us};
@@ -39,12 +40,11 @@ const WORD_SEPARATORS: [char; 4] = [' ', '\\', '/', '.'];
 const BODY_PADDING: u16 = 8;
 const BANNER_GAP: u16 = 8;
 const HUD_ALPHA: u8 = 0xE0;
-const ABOUT_WIDTH: u16 = 560;
+const ABOUT_WIDTH: u16 = 320;
 const ABOUT_PADDING: u16 = 12;
-const ABOUT_GAP: u16 = 8;
-const ABOUT_MARGIN: u32 = 56;
-const LICENSE: &str = include_str!("../fonts/Inter-LICENSE");
-const LICENSE_FONT_PX: u16 = 12;
+const MENU_WIDTH: u16 = 160;
+const MENU_PADDING: u16 = 4;
+const MENU_GAP: u16 = 2;
 const NO_POINTER: i16 = -1;
 const SCROLL_FONT_PX: u16 = 16;
 const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
@@ -55,6 +55,9 @@ const MICROSECONDS: &str = "\u{3bc}s";
 const TAB_ID_NAME: &str = "tab";
 const TAB_CLOSE_ID_NAME: &str = "tab_close";
 const MENU: u64 = id("menu");
+const OPEN_ABOUT: u64 = id("open_about");
+const OPEN_LICENSES: u64 = id("open_licenses");
+const MENU_DEVTOOLS: u64 = id("menu_devtools");
 const NEW_TAB: u64 = id("new_tab");
 const ADDRESS: u64 = id("address");
 const RELOAD: u64 = id("reload");
@@ -65,9 +68,10 @@ const RELOAD_VIEW: u64 = id("reload_view");
 const RESUME: u64 = id("resume");
 const DISMISS_OPEN_ERROR: u64 = id("dismiss_open_error");
 const ABOUT_CLOSE: u64 = id("about_close");
-// @INVARIANT These four ids give the shell hit test a nonzero id over the bar, banner, About and HUD boxes, which keeps hover and clicks away from the View underneath, and no code compares them
+// @INVARIANT These five ids give the shell hit test a nonzero id over the bar, banner, menu, About and HUD boxes, which keeps hover and clicks away from the View underneath, and no code compares them
 const BAR: u64 = id("bar");
 const BANNER: u64 = id("banner");
+const MENU_PANEL: u64 = id("menu_panel");
 const ABOUT_PANEL: u64 = id("about_panel");
 const HUD_PANEL: u64 = id("hud_panel");
 const EXIT_FRAME: ShellFrame = ShellFrame {
@@ -89,18 +93,17 @@ pub struct Shell {
     modifiers: ModifiersState,
     address_edit: Option<AddressEdit>,
     exit_requested: bool,
+    menu_visible: bool,
     hud_visible: bool,
     about_visible: bool,
     timings: FrameTimings,
     started: Instant,
     shell_hot_id: u64,
     scroll_line_px: f32,
-    license_line_px: u16,
 }
 
 impl Shell {
     pub fn new(view: View) -> Self {
-        let atlas = Atlas::new_empty();
         Self {
             tabs: vec![Tab::new(0, view)],
             active: 0,
@@ -115,18 +118,18 @@ impl Shell {
             modifiers: ModifiersState::default(),
             address_edit: None,
             exit_requested: false,
+            menu_visible: false,
             hud_visible: false,
             about_visible: false,
             timings: FrameTimings::default(),
             started: Instant::now(),
             shell_hot_id: 0,
-            scroll_line_px: atlas.line_height(SCROLL_FONT_PX) as f32,
-            license_line_px: atlas.line_height(LICENSE_FONT_PX) as u16,
+            scroll_line_px: Atlas::new_empty().line_height(SCROLL_FONT_PX) as f32,
         }
     }
 
-    pub fn get_title(&self) -> &str {
-        self.get_active_view().get_file_name()
+    pub fn get_title(&self) -> Cow<'_, str> {
+        self.get_active_view().get_title()
     }
 
     pub fn render_opening_frame(&mut self, window_w: u32, window_h: u32) {
@@ -144,6 +147,9 @@ impl Shell {
         let shell_clicked_id = if clicked { self.shell_hot_id } else { 0 };
         if clicked && ![ADDRESS, DISMISS_OPEN_ERROR].contains(&shell_clicked_id) {
             self.address_edit = None;
+        }
+        if clicked && shell_clicked_id != MENU {
+            self.menu_visible = false;
         }
         let clicked_action = if shell_clicked_id == ADDRESS && self.address_edit.is_some() {
             self.place_address_caret();
@@ -171,11 +177,14 @@ impl Shell {
             let clicked_id = if view_clicked { view_hot_id } else { 0 };
             self.render_active_view(view_rect, clicked_id);
         }
+        let scroll_y = self.get_active_view().input.scroll_y;
         let mut solved = self.solve_view(view_rect, slot);
         let view = self.get_active_view_mut();
         if solved.hot_id != view.input.hot_id && view.is_running() {
             view.input.hot_id = solved.hot_id;
             self.render_active_view(view_rect, 0);
+            solved = self.solve_view(view_rect, slot);
+        } else if view.input.scroll_y != scroll_y {
             solved = self.solve_view(view_rect, slot);
         }
         let view = self.get_active_view_mut();
@@ -184,7 +193,7 @@ impl Shell {
         self.timings.primitives = solved.emitted_primitives;
 
         let shell_started = Instant::now();
-        self.build_shell_ui(window_w, window_h, shell_clicked_id);
+        self.build_shell_ui(window_w, shell_clicked_id);
         let shell_solved = self.solve_shell(
             window_w,
             window_h,
@@ -208,11 +217,15 @@ impl Shell {
         gpu_us: f64,
         frame_us: f64,
         present_mode: &'static str,
+        resizes: u64,
+        frames_presented: u64,
     ) {
         self.timings.record_submit_us = record_submit_us;
         self.timings.gpu_us = gpu_us;
         self.timings.frame_us = frame_us;
         self.timings.present_mode = present_mode;
+        self.timings.resizes = resizes;
+        self.timings.frames_presented = frames_presented;
     }
 
     pub fn record_pointer(&mut self, position: PhysicalPosition<f64>) -> bool {
@@ -242,22 +255,19 @@ impl Shell {
 
     pub fn scroll(&mut self, delta: MouseScrollDelta) -> bool {
         let line_px = self.scroll_line_px;
-        let input = &mut self.get_active_view_mut().input;
+        let view = self.get_active_view_mut();
         let delta_px = match delta {
             MouseScrollDelta::LineDelta(_, lines) => {
                 (lines * SCROLL_LINES_PER_NOTCH * line_px) as i32
             }
             MouseScrollDelta::PixelDelta(position) => {
-                input.scroll_remainder += position.y;
-                let whole = input.scroll_remainder.trunc();
-                input.scroll_remainder -= whole;
+                view.input.scroll_remainder += position.y;
+                let whole = view.input.scroll_remainder.trunc();
+                view.input.scroll_remainder -= whole;
                 whole as i32
             }
         };
-        let scroll_y = input.scroll_y.saturating_sub(delta_px).max(0);
-        let changed = scroll_y != input.scroll_y;
-        input.scroll_y = scroll_y;
-        changed
+        view.scroll_by(delta_px)
     }
 
     pub fn apply_key_press(&mut self, event: &KeyEvent, window_w: u32, window_h: u32) -> bool {
@@ -266,15 +276,16 @@ impl Shell {
             false
         } else if let Some(id) = self.find_shortcut_id(event, is_shortcut) {
             self.apply_shell_action(id, window_w, window_h)
-        } else if self.address_edit.is_none() {
-            false
         } else {
             match &event.logical_key {
-                Key::Named(NamedKey::Enter) => {
+                Key::Named(NamedKey::Enter) if self.address_edit.is_some() => {
                     self.open_address(window_w, window_h);
                     true
                 }
-                Key::Named(NamedKey::Escape) => {
+                Key::Named(NamedKey::Escape)
+                    if self.menu_visible || self.address_edit.is_some() =>
+                {
+                    self.menu_visible = false;
                     self.address_edit = None;
                     true
                 }
@@ -289,7 +300,7 @@ impl Shell {
     }
 
     pub fn open_dropped_file(&mut self, path: &Path, window_w: u32, window_h: u32) {
-        self.open_tab(View::open(path), window_w, window_h);
+        self.open_tab(View::open_file(path), window_w, window_h);
         self.input.pending_shell_change = true;
     }
 }
@@ -322,13 +333,24 @@ impl Shell {
     }
 
     fn apply_shell_action(&mut self, id: u64, window_w: u32, window_h: u32) -> bool {
+        if id != MENU {
+            self.menu_visible = false;
+        }
         match id {
-            MENU => self.about_visible = !self.about_visible,
-            NEW_TAB => self.open_tab(self.get_active_view().duplicate(), window_w, window_h),
+            MENU => self.menu_visible = !self.menu_visible,
+            OPEN_ABOUT => self.about_visible = true,
+            OPEN_LICENSES => {
+                let licenses = View::from_page(HostPage::Licenses);
+                self.open_tab(Ok(licenses), window_w, window_h);
+            }
+            NEW_TAB => {
+                self.open_tab(Ok(View::from_page(HostPage::Home)), window_w, window_h);
+                self.focus_address();
+            }
             ADDRESS => self.focus_address(),
             RELOAD | RELOAD_VIEW => self.reload_view(window_w, window_h),
             RESUME => self.get_active_view_mut().resume(),
-            DEVTOOLS => self.hud_visible = !self.hud_visible,
+            DEVTOOLS | MENU_DEVTOOLS => self.hud_visible = !self.hud_visible,
             DISMISS_OPEN_ERROR => self.tabs[self.active].open_error = None,
             ABOUT_CLOSE => self.about_visible = false,
             CLOSE => self.exit_requested = true,
@@ -367,7 +389,7 @@ impl Shell {
             return Ok(0.0);
         }
         let hit_test_started = Instant::now();
-        self.build_shell_ui(window_w, window_h, 0);
+        self.build_shell_ui(window_w, 0);
         self.shell_hot_id = self.solve_shell(window_w, window_h, &mut [])?.hot_id;
         Ok(calculate_elapsed_us(hit_test_started))
     }
@@ -391,7 +413,7 @@ impl Shell {
             .map_err(|error| format!("the shell frame fails layout with {error:?}"))
     }
 
-    fn build_shell_ui(&mut self, window_w: u32, window_h: u32, clicked_id: u64) {
+    fn build_shell_ui(&mut self, window_w: u32, clicked_id: u64) {
         let atlas = Atlas::new_empty();
         // @INVARIANT The field rect comes from the previous layout, so it is read before begin_host_frame clears the solver
         let address_rect = self
@@ -410,7 +432,7 @@ impl Shell {
         let open_error = tab.open_error.as_deref();
         let address = match &self.address_edit {
             Some(edit) => Cow::Borrowed(&edit.text[edit.visible_start..]),
-            None => view.get_path().to_string_lossy(),
+            None => view.get_address(),
         };
         let cursor = self
             .address_edit
@@ -418,13 +440,9 @@ impl Shell {
             .map(|edit| edit.measure_cursor(&atlas));
         let strip = calculate_tab_strip(window_w, tabs.len());
         let timings = self.timings;
+        let menu_visible = self.menu_visible;
         let hud_visible = self.hud_visible;
         let about_visible = self.about_visible;
-        let about_height =
-            clamp_to_u16(calculate_view_height(window_h).saturating_sub(2 * ABOUT_MARGIN));
-        let license_space =
-            about_height.saturating_sub(2 * ABOUT_PADDING + BUTTON_HEIGHT + ABOUT_GAP);
-        let license_height = license_space - license_space % self.license_line_px;
 
         let mut ui = self
             .shell_solver
@@ -457,8 +475,8 @@ impl Shell {
                             ui.tab_pill(
                                 id_idx(TAB_ID_NAME, tab.serial),
                                 id_idx(TAB_CLOSE_ID_NAME, tab.serial),
-                                tab.get_active_view().get_file_name(),
-                                strip.pill_width,
+                                &tab.get_active_view().get_title(),
+                                strip.get_pill_width(index),
                                 index == active,
                             );
                         }
@@ -506,35 +524,20 @@ impl Shell {
                 }
                 if about_visible {
                     let panel = Style::new()
-                        .col()
+                        .row()
+                        .center_cross()
                         .overlay()
                         .anchor_center()
                         .w(ABOUT_WIDTH)
-                        .h(about_height)
                         .pad(ABOUT_PADDING)
-                        .gap(ABOUT_GAP)
                         .radius(8)
                         .bg(theme.surface)
                         .border(theme.border, 1)
                         .id(ABOUT_PANEL);
                     ui.container(panel, |ui| {
-                        let header = Style::new()
-                            .row()
-                            .center_cross()
-                            .expand_w()
-                            .h(BUTTON_HEIGHT);
-                        ui.container(header, |ui| {
-                            let heading = Style::new().expand_w().font(16).text_color(theme.text);
-                            ui.text_fmt(heading, format_args!("nak {}", env!("CARGO_PKG_VERSION")));
-                            ui.icon_button(ABOUT_CLOSE, ICON_CLOSE);
-                        });
-                        let license = Style::new()
-                            .wrap()
-                            .w(ABOUT_WIDTH - 2 * ABOUT_PADDING)
-                            .h(license_height)
-                            .font(LICENSE_FONT_PX)
-                            .text_color(theme.text_muted);
-                        ui.text(license, LICENSE);
+                        let heading = Style::new().expand_w().font(16).text_color(theme.text);
+                        ui.text_fmt(heading, format_args!("nak {}", env!("CARGO_PKG_VERSION")));
+                        ui.icon_button(ABOUT_CLOSE, ICON_CLOSE);
                     });
                 }
                 if hud_visible {
@@ -553,13 +556,38 @@ impl Shell {
                     });
                 }
             });
+            if menu_visible {
+                ui.container(Style::new().overlay().col(), |ui| {
+                    ui.node(Style::new().h(BAR_ROW_HEIGHT));
+                    ui.container(Style::new().row(), |ui| {
+                        ui.node(Style::new().w(BAR_PADDING_X));
+                        let panel = Style::new()
+                            .col()
+                            .w(MENU_WIDTH)
+                            .pad(MENU_PADDING)
+                            .gap(MENU_GAP)
+                            .radius(6)
+                            .bg(theme.surface)
+                            .border(theme.border, 1)
+                            .id(MENU_PANEL);
+                        ui.container(panel, |ui| {
+                            let about = ui.style_button(OPEN_ABOUT, Variant::Ghost).expand_w();
+                            ui.text(about, "About");
+                            let licenses =
+                                ui.style_button(OPEN_LICENSES, Variant::Ghost).expand_w();
+                            ui.text(licenses, "Licenses");
+                            let devtools =
+                                ui.style_button(MENU_DEVTOOLS, Variant::Ghost).expand_w();
+                            ui.text(devtools, "DevTools");
+                        });
+                    });
+                });
+            }
         });
     }
 
     fn reload_view(&mut self, window_w: u32, window_h: u32) {
-        let view = self.get_active_view_mut();
-        view.reload();
-        if view.is_running() {
+        if self.get_active_view_mut().reload() {
             self.render_opening_frame(window_w, window_h);
         }
     }
@@ -582,7 +610,7 @@ impl Shell {
         let Some(edit) = &self.address_edit else {
             return;
         };
-        let opened = View::open(Path::new(&edit.text));
+        let opened = View::open(&edit.text);
         let tab = &mut self.tabs[self.active];
         match opened {
             Ok(view) => {
@@ -644,8 +672,8 @@ impl Shell {
             edit.select_all();
             return;
         }
-        let path = self.get_active_view().get_path().to_string_lossy();
-        self.address_edit = Some(AddressEdit::new(path.into_owned()));
+        let address = self.get_active_view().get_address().into_owned();
+        self.address_edit = Some(AddressEdit::new(address));
     }
 
     fn edit_address(&mut self, event: &KeyEvent, is_shortcut: bool) -> bool {
@@ -879,6 +907,13 @@ impl AddressEdit {
 struct TabStrip {
     width: u16,
     pill_width: u16,
+    wider_pills: usize,
+}
+
+impl TabStrip {
+    fn get_pill_width(&self, index: usize) -> u16 {
+        self.pill_width + u16::from(index < self.wider_pills)
+    }
 }
 
 fn calculate_tab_strip(window_w: u32, tab_count: usize) -> TabStrip {
@@ -889,13 +924,20 @@ fn calculate_tab_strip(window_w: u32, tab_count: usize) -> TabStrip {
         + TAB_ROW_GAPS * gap;
     let space = window_w.saturating_sub(fixed);
     let pills_space = space.saturating_sub((tab_count - 1) * gap);
-    let pill_width = (pills_space / tab_count).clamp(u32::from(PILL_MIN_WIDTH), PILL_MAX_WIDTH);
-    let width = (tab_count * pill_width + (tab_count - 1) * gap)
+    let share = pills_space / tab_count;
+    let pill_width = share.clamp(u32::from(PILL_MIN_WIDTH), PILL_MAX_WIDTH);
+    let wider_pills = if pill_width == share && pill_width < PILL_MAX_WIDTH {
+        pills_space % tab_count
+    } else {
+        0
+    };
+    let width = (tab_count * pill_width + wider_pills + (tab_count - 1) * gap)
         .min(space)
         .max(1);
     TabStrip {
         width: clamp_to_u16(width),
         pill_width: clamp_to_u16(pill_width),
+        wider_pills: wider_pills as usize,
     }
 }
 
@@ -985,6 +1027,8 @@ fn write_hud_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings) {
         ui.kv_row("dropped", format_args!("{}", timings.dropped_primitives));
     }
     ui.kv_row("present", format_args!("{}", timings.present_mode));
+    ui.kv_row("resizes", format_args!("{}", timings.resizes));
+    ui.kv_row("frames", format_args!("{}", timings.frames_presented));
 }
 
 fn write_hud_us(ui: &mut Ui<&mut LayoutSolver>, key: &str, us: f64) {
@@ -1005,22 +1049,14 @@ fn clamp_to_u16(value: u32) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::path::PathBuf;
-
     use super::*;
-    use crate::sandbox::test_support::counted_loop_image;
-    use crate::sandbox::{NakInstance, verify_nak};
 
     // Catches a tab id built from the index, which sends a click or Ctrl+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
     #[test]
     fn closing_a_tab_keeps_the_active_one_by_serial_and_closing_the_last_requests_the_exit() {
-        let image = counted_loop_image(1);
-        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-        let view = View::new(PathBuf::from("loop.nak"), image, instance, BTreeMap::new());
-        let mut shell = Shell::new(view);
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
         for _ in 0..2 {
-            shell.open_tab(shell.get_active_view().duplicate(), 1280, 800);
+            shell.apply_shell_action(NEW_TAB, 1280, 800);
         }
         shell.apply_shell_action(id_idx(TAB_ID_NAME, 1), 1280, 800);
 

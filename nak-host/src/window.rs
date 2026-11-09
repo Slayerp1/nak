@@ -35,6 +35,7 @@ pub struct App {
     timer: StartupTimer,
     present_mode: vk::PresentModeKHR,
     measure_startup: bool,
+    resizes: u64,
     frames_presented: u64,
     failure: Option<String>,
 }
@@ -51,11 +52,12 @@ impl App {
             renderer: None,
             window: None,
             worker: Some(worker),
-            title: shell.get_title().to_owned(),
+            title: shell.get_title().into_owned(),
             shell,
             timer,
             present_mode,
             measure_startup,
+            resizes: 0,
             frames_presented: 0,
             failure: None,
         }
@@ -85,10 +87,12 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(_) => {
+                self.resizes += 1;
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.mark_swapchain_stale();
                 }
-                self.request_redraw();
+                // @PERF The frame is drawn inside the size message because request_redraw is a WM_PAINT that waits for an empty queue and the DWM stretches the previous frame until then
+                self.draw(event_loop);
             }
             WindowEvent::RedrawRequested => self.draw(event_loop),
             WindowEvent::CursorMoved { position, .. } => {
@@ -202,17 +206,23 @@ impl App {
         let outcome = renderer
             .end_frame(frame.primitive_count)
             .map_err(|error| error.to_string())?;
-        self.shell.record_renderer_timings(
-            renderer.get_record_submit_us(),
-            renderer.get_gpu_time_us(),
-            calculate_elapsed_us(frame_started),
-            renderer.get_present_mode_name(),
-        );
-        self.update_title();
+        let record_submit_us = renderer.get_record_submit_us();
+        let gpu_us = renderer.get_gpu_time_us();
+        let present_mode = renderer.get_present_mode_name();
+        let frame_us = calculate_elapsed_us(frame_started);
         match outcome {
             FrameOutcome::Presented => self.finish_presented_frame(event_loop),
             FrameOutcome::SwapchainOutOfDate => self.request_redraw(),
         }
+        self.shell.record_renderer_timings(
+            record_submit_us,
+            gpu_us,
+            frame_us,
+            present_mode,
+            self.resizes,
+            self.frames_presented,
+        );
+        self.update_title();
         Ok(())
     }
 
@@ -257,9 +267,9 @@ impl App {
             return;
         }
         if let Some(window) = &self.window {
-            window.set_title(title);
+            window.set_title(&title);
         }
-        self.title = title.to_owned();
+        self.title = title.into_owned();
     }
 
     fn get_window_size(&self) -> Option<PhysicalSize<u32>> {

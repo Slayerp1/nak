@@ -22,6 +22,7 @@ const BANNER_ALPHA: u8 = 0x33;
 const PILL_PADDING: u16 = 6;
 const PILL_GAP: u16 = 4;
 const PILL_FONT_SIZE: u16 = 16;
+const PILL_LABEL_MIN_WIDTH: u16 = 80;
 const PILL_CLOSE_SIZE: u16 = 24;
 const PILL_CLOSE_FONT_SIZE: u16 = 14;
 const SELECTION_ALPHA: u8 = 0x55;
@@ -142,7 +143,12 @@ impl<S: ElementSink> Ui<S> {
             .gap(PILL_GAP);
         let pill = if active { pill.bg(theme.surface) } else { pill };
         let label_color = if active { theme.text } else { theme.text_muted };
-        let label_width = width.saturating_sub(2 * PILL_PADDING + PILL_GAP + PILL_CLOSE_SIZE);
+        let shows_close = active || width >= PILL_LABEL_MIN_WIDTH;
+        let label_width = if shows_close {
+            width.saturating_sub(2 * PILL_PADDING + PILL_GAP + PILL_CLOSE_SIZE)
+        } else {
+            width.saturating_sub(2 * PILL_PADDING)
+        };
         self.container(pill, |ui| {
             if label_width > 0 {
                 let label_style = Style::new()
@@ -150,6 +156,9 @@ impl<S: ElementSink> Ui<S> {
                     .font(PILL_FONT_SIZE)
                     .text_color(label_color);
                 ui.text(label_style, label);
+            }
+            if !shows_close {
+                return;
             }
             let mut icon = [0u8; 4];
             let close = ui

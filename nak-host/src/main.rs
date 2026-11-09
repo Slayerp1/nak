@@ -3,6 +3,7 @@
 pub mod atlas;
 pub mod layout;
 pub mod os_startup;
+pub mod pages;
 pub mod renderer;
 pub mod sandbox;
 pub mod shell;
@@ -26,13 +27,14 @@ use ash::vk;
 use winit::event_loop::{ControlFlow, EventLoop};
 
 use crate::os_startup::StartupTimer;
+use crate::pages::HostPage;
 use crate::renderer::VulkanBase;
 use crate::sandbox::{NakInstance, verify_nak};
 use crate::shell::Shell;
 use crate::view::{View, read_symbols};
 use crate::window::{App, VulkanStartup};
 
-const USAGE: &str = "usage: nak <file.nak> [--present fifo|mailbox|immediate] [--measure-startup]";
+const USAGE: &str = "usage: nak [file.nak] [--present fifo|mailbox|immediate] [--measure-startup]";
 const USAGE_EXIT_CODE: u8 = 2;
 
 fn main() -> ExitCode {
@@ -55,14 +57,10 @@ fn main() -> ExitCode {
 }
 
 fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
-    let image = fs::read(&options.path)
-        .map_err(|error| format!("cannot read {}: {error}", options.path.display()))?;
-    let verified = verify_nak(&image)
-        .map_err(|error| format!("{} fails verification: {error:?}", options.path.display()))?;
-    timer.mark("verified");
-    // @PERF The 4 GB reservation runs before the Vulkan worker exists, so on Linux the loader's page faults never wait on mmap_lock behind it
-    let instance = NakInstance::new(&verified)
-        .map_err(|error| format!("cannot reserve the guest sandbox: {error}"))?;
+    let view = match options.path {
+        Some(path) => open_guest(path, &mut timer)?,
+        None => View::from_page(HostPage::Home),
+    };
 
     let validation = cfg!(debug_assertions) && !options.measure_startup;
     let mut worker_timer = timer.split();
@@ -70,8 +68,7 @@ fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
         base: VulkanBase::create(validation, &mut worker_timer),
         timer: worker_timer,
     });
-    let symbols = read_symbols(&options.path);
-    let shell = Shell::new(View::new(options.path, image, instance, symbols));
+    let shell = Shell::new(view);
 
     let event_loop = match EventLoop::new() {
         Ok(event_loop) => event_loop,
@@ -94,8 +91,21 @@ fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
     app.take_failure().map_or(Ok(()), Err)
 }
 
+fn open_guest(path: PathBuf, timer: &mut StartupTimer) -> Result<View, String> {
+    let image =
+        fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let verified = verify_nak(&image)
+        .map_err(|error| format!("{} fails verification: {error:?}", path.display()))?;
+    timer.mark("verified");
+    // @PERF The 4 GB reservation runs before the Vulkan worker exists, so on Linux the loader's page faults never wait on mmap_lock behind it
+    let instance = NakInstance::new(&verified)
+        .map_err(|error| format!("cannot reserve the guest sandbox: {error}"))?;
+    let symbols = read_symbols(&path);
+    Ok(View::new(path, image, instance, symbols))
+}
+
 struct Options {
-    path: PathBuf,
+    path: Option<PathBuf>,
     present_mode: vk::PresentModeKHR,
     measure_startup: bool,
 }
@@ -121,7 +131,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
         }
     }
     Some(Options {
-        path: path?,
+        path,
         present_mode,
         measure_startup,
     })

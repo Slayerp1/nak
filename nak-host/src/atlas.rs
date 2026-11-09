@@ -52,6 +52,14 @@ impl<'a> Atlas<'a> {
     pub fn new_empty() -> Atlas<'static> {
         Atlas::new(&mut [], PIXELS.len() as u32)
     }
+
+    pub fn mark(&self) -> u32 {
+        self.cursor
+    }
+
+    pub fn rewind(&mut self, mark: u32) {
+        self.cursor = mark;
+    }
 }
 
 impl FontAtlas for Atlas<'_> {

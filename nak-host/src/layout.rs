@@ -194,6 +194,7 @@ pub struct LayoutSolveResult {
     pub hot_id: u64,
     pub emitted_primitives: usize,
     pub dropped_primitives: usize,
+    pub content_h: i32,
 }
 
 #[derive(Copy, Clone)]
@@ -450,6 +451,9 @@ impl LayoutSolver {
                 }
             }
         }
+
+        // @INVARIANT The content height is the root as Pass 3 measured it, because Pass 4A stretches the root to the viewport and that height would allow no scroll
+        let content_h = clamp_to_i32(self.scratch[0].h);
 
         // =========================================================================
         // PASS 4: Final Heights, Alignment, Culling, Hit-Testing & VRAM Emit (0 .. N)
@@ -783,6 +787,7 @@ impl LayoutSolver {
             hot_id,
             emitted_primitives: written,
             dropped_primitives: dropped,
+            content_h,
         })
     }
 
@@ -1814,9 +1819,28 @@ pub(crate) mod tests {
                 hot_id: 5001,
                 emitted_primitives: 5,
                 dropped_primitives: 8,
+                content_h: 800_000,
             }
         );
         assert_eq!(capped[..], prims[..5]);
+    }
+
+    // Catches a short tree that reports the viewport as its content height after Pass 4A stretches the root, while the 10,000-card test pins the tall case at 800,000.
+    #[test]
+    fn a_short_tree_reports_its_own_height_while_its_root_stretches_to_the_viewport() {
+        let mut solver = LayoutSolver::new();
+        let mut atlas = DeterministicAtlas::default();
+        let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col().pad(10).gap(4), |ui| {
+            ui.node(Style::new().w(100).h(50));
+            ui.node(Style::new().w(100).h(50));
+        });
+        let short = solver
+            .solve(viewport, 0, -1, -1, None, &mut atlas, &mut [])
+            .unwrap();
+        assert_eq!(short.content_h, 124);
+        assert_eq!(solver.get_node_rect(0).h, 800);
     }
 
     // Catches a wrong offset into text_scratch, a wrong current_parent after a container closes, and a button that turns into a container plus a text.

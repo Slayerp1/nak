@@ -1,0 +1,12 @@
+Auto-generated config file.
+
+===> targets
+nak-abi=./nak-abi
+nak-pack=./nak-pack
+nakd=./nakd
+nak-host=./nak-host
+nak-ui=./nak-ui
+guests=./guests
+
+===> tests-breakdown
+split

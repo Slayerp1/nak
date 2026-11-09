@@ -96,7 +96,11 @@ pub const MAX_ATLAS_SIZE: u32 = 16 * 1024 * 1024;
 pub const FONT_SIZES: [u16; 5] = [12, 14, 16, 20, 24];
 pub const ICON_CLOSE: char = '\u{E000}';
 pub const ICON_MENU: char = '\u{E001}';
-pub const ICON_COUNT: u32 = 2;
+pub const ICON_RELOAD: char = '\u{E002}';
+pub const ICON_SPLIT: char = '\u{E003}';
+pub const ICON_DEVTOOLS: char = '\u{E004}';
+pub const ICON_WARNING: char = '\u{E005}';
+pub const ICON_COUNT: u32 = 6;
 
 /// App identity and runtime sizes that `nak_main!` places in the non-alloc `.nak_manifest` ELF section for `nak-pack`.
 #[repr(C)]

@@ -194,6 +194,14 @@ name = "nak-sdk"
 version = "0.1.0"
 dependencies = [
  "nak-abi",
+ "nak-ui",
+]
+
+[[package]]
+name = "nak-ui"
+version = "0.1.0"
+dependencies = [
+ "nak-abi",
 ]
 
 [[package]]

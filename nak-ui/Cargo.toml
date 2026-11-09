@@ -1,0 +1,16 @@
+[package]
+name = "nak-ui"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Immediate-mode #![no_std] UI builder, theme and components shared by .nak guests and the nak shell."
+repository.workspace = true
+readme.workspace = true
+keywords = ["gui", "ui", "immediate-mode", "components", "no-std"]
+categories = ["gui", "no-std"]
+
+[dependencies]
+nak-abi.workspace = true
+
+[lints]
+workspace = true

@@ -108,7 +108,7 @@ fn calculate_slot(ch: char) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nak_abi::ICON_MENU;
+    use nak_abi::{ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT, ICON_WARNING};
 
     fn get_entry(size_index: usize, slot: usize, phase: usize) -> GlyphMetrics {
         GLYPHS[(size_index * SLOT_COUNT + slot) * PHASE_COUNT + phase]
@@ -236,7 +236,14 @@ mod tests {
     #[test]
     fn the_icons_keep_their_ink_inside_the_one_em_icon_box() {
         let atlas = Atlas::new_empty();
-        for icon in [ICON_CLOSE, ICON_MENU] {
+        for icon in [
+            ICON_CLOSE,
+            ICON_MENU,
+            ICON_RELOAD,
+            ICON_SPLIT,
+            ICON_DEVTOOLS,
+            ICON_WARNING,
+        ] {
             for phase in 0..PHASE_COUNT as u8 {
                 let metrics = atlas.glyph_metrics(icon, 16, phase);
                 assert!(metrics.width > 0 && metrics.height > 0, "{metrics:?}");

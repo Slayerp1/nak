@@ -1,0 +1,440 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::fmt;
+
+use nak_abi::{
+    ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_ROW, LAYOUT_WRAP, UiElement,
+};
+
+const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
+const BUTTON_HEIGHT: u16 = 28;
+const KV_KEY_WIDTH: u16 = 96;
+const KV_FONT_SIZE: u16 = 12;
+const BANNER_ALPHA: u32 = 0x33;
+const TRANSPARENT: u32 = 0x0000_0000;
+const MOCHA_CRUST: u32 = 0x1111_1BFF;
+const MOCHA_BASE: u32 = 0x1E1E_2EFF;
+const MOCHA_SURFACE0: u32 = 0x3132_44FF;
+const MOCHA_SURFACE1: u32 = 0x4547_5AFF;
+const MOCHA_SURFACE2: u32 = 0x585B_70FF;
+const MOCHA_SUBTEXT0: u32 = 0xA6AD_C8FF;
+const MOCHA_TEXT: u32 = 0xCDD6_F4FF;
+const MOCHA_BLUE: u32 = 0x89B4_FAFF;
+const MOCHA_LAVENDER: u32 = 0xB4BE_FEFF;
+const MOCHA_SAPPHIRE: u32 = 0x74C7_ECFF;
+const MOCHA_YELLOW: u32 = 0xF9E2_AFFF;
+const MOCHA_RED: u32 = 0xF38B_A8FF;
+
+pub struct Ui<S> {
+    pub theme: &'static Theme,
+    sink: S,
+    count: u32,
+    current_parent: u32,
+    overflow: bool,
+    hot_id: u64,
+    clicked_id: u64,
+}
+
+impl<S: ElementSink> Ui<S> {
+    pub fn new(sink: S, hot_id: u64, clicked_id: u64) -> Self {
+        Self {
+            theme: &Theme::MOCHA,
+            sink,
+            count: 0,
+            current_parent: 0,
+            overflow: false,
+            hot_id,
+            clicked_id,
+        }
+    }
+
+    pub fn container(&mut self, style: Style, children: impl FnOnce(&mut Self)) -> Response {
+        let index = self.count;
+        let response = self.node(style);
+        let parent = self.current_parent;
+        self.current_parent = index;
+        children(self);
+        self.current_parent = parent;
+        response
+    }
+
+    pub fn node(&mut self, style: Style) -> Response {
+        let element = self.build_element(style);
+        self.emit(element)
+    }
+
+    pub fn text(&mut self, style: Style, text: &str) -> Response {
+        let mut element = self.build_element(style);
+        if !text.is_empty() && !self.overflow && !self.sink.write_text(&mut element, text) {
+            self.overflow = true;
+        }
+        self.emit(element)
+    }
+
+    pub fn text_fmt(&mut self, style: Style, args: fmt::Arguments<'_>) -> Response {
+        let mut element = self.build_element(style);
+        if !self.overflow && !self.sink.write_text_fmt(&mut element, args) {
+            self.overflow = true;
+        }
+        self.emit(element)
+    }
+
+    pub fn button(&mut self, id: u64, label: &str, variant: Variant) -> Response {
+        self.text(self.style_button(id, variant), label)
+    }
+
+    pub fn icon_button(&mut self, id: u64, icon: char) -> Response {
+        let mut bytes = [0u8; 4];
+        let style = self
+            .style_button(id, Variant::Ghost)
+            .w(BUTTON_HEIGHT)
+            .pad(0);
+        self.text(style, icon.encode_utf8(&mut bytes))
+    }
+
+    pub fn banner(&mut self, tone: Tone, children: impl FnOnce(&mut Self)) -> Response {
+        self.container(self.style_banner(tone), children)
+    }
+
+    pub fn kv_row(&mut self, key: &str, value: fmt::Arguments<'_>) {
+        self.container(Style::new().row().gap(8), |ui| {
+            let key_style = Style::new()
+                .w(KV_KEY_WIDTH)
+                .font(KV_FONT_SIZE)
+                .text_color(ui.theme.text_muted);
+            ui.text(key_style, key);
+            let value_style = Style::new().font(KV_FONT_SIZE).text_color(ui.theme.text);
+            ui.text_fmt(value_style, value);
+        });
+    }
+
+    pub fn style_button(&self, id: u64, variant: Variant) -> Style {
+        let theme = self.theme;
+        let [rest_bg, hovered_bg, clicked_bg] = match variant {
+            Variant::Primary => [theme.primary, theme.primary_hover, theme.primary_active],
+            Variant::Secondary => [theme.surface, theme.surface_hover, theme.surface_active],
+            Variant::Ghost => [TRANSPARENT, theme.surface_hover, theme.surface_active],
+        };
+        let response = self.respond(id);
+        let bg = if response.clicked {
+            clicked_bg
+        } else if response.hovered {
+            hovered_bg
+        } else {
+            rest_bg
+        };
+        let style = Style::new()
+            .center_main()
+            .center_cross()
+            .id(id)
+            .h(BUTTON_HEIGHT)
+            .pad_xy(12, 0)
+            .font(14)
+            .radius(6)
+            .bg(bg);
+        match variant {
+            Variant::Primary => style.text_color(theme.on_primary),
+            Variant::Secondary => style.text_color(theme.text).border(theme.border, 1),
+            Variant::Ghost => style.text_color(theme.text),
+        }
+    }
+
+    pub fn style_banner(&self, tone: Tone) -> Style {
+        let color = match tone {
+            Tone::Warning => self.theme.warning,
+            Tone::Danger => self.theme.danger,
+        };
+        Style::new()
+            .row()
+            .center_cross()
+            .pad(8)
+            .gap(8)
+            .radius(4)
+            .bg((color & 0xFFFF_FF00) | BANNER_ALPHA)
+            .border(color, 1)
+    }
+
+    pub fn respond(&self, id: u64) -> Response {
+        Response {
+            hovered: id != 0 && id == self.hot_id,
+            clicked: id != 0 && id == self.clicked_id,
+        }
+    }
+
+    pub fn get_element_count(&self) -> u32 {
+        self.count
+    }
+
+    pub fn has_overflowed(&self) -> bool {
+        self.overflow
+    }
+
+    pub fn into_sink(self) -> S {
+        self.sink
+    }
+
+    fn build_element(&self, style: Style) -> UiElement {
+        UiElement {
+            id: style.id,
+            parent_idx: if self.count == 0 {
+                u32::MAX
+            } else {
+                self.current_parent
+            },
+            layout_flags: style.layout_flags,
+            text_offset: 0,
+            text_len: 0,
+            width: style.width,
+            height: style.height,
+            padding: style.padding,
+            gap: style.gap,
+            font_size: style.font_size,
+            bg_color: style.bg_color,
+            border_color: style.border_color,
+            text_color: style.text_color,
+            corner_radius: style.corner_radius,
+            border_width: style.border_width,
+            shadow_blur: style.shadow_blur,
+        }
+    }
+
+    fn emit(&mut self, element: UiElement) -> Response {
+        if !self.overflow && self.sink.write_element(element) {
+            self.count += 1;
+        } else {
+            self.overflow = true;
+        }
+        self.respond(element.id)
+    }
+}
+
+pub trait ElementSink {
+    fn write_element(&mut self, element: UiElement) -> bool;
+
+    fn write_text(&mut self, element: &mut UiElement, text: &str) -> bool;
+
+    fn write_text_fmt(&mut self, element: &mut UiElement, args: fmt::Arguments<'_>) -> bool;
+}
+
+#[derive(Copy, Clone)]
+pub struct Style {
+    id: u64,
+    layout_flags: u32,
+    width: u16,
+    height: u16,
+    padding: [u16; 4],
+    gap: u16,
+    font_size: u16,
+    bg_color: u32,
+    border_color: u32,
+    text_color: u32,
+    corner_radius: u16,
+    border_width: u8,
+    shadow_blur: u8,
+}
+
+impl Style {
+    pub const fn new() -> Self {
+        Self {
+            id: 0,
+            layout_flags: 0,
+            width: 0,
+            height: 0,
+            padding: [0; 4],
+            gap: 0,
+            font_size: 0,
+            bg_color: 0,
+            border_color: 0,
+            text_color: 0,
+            corner_radius: 0,
+            border_width: 0,
+            shadow_blur: 0,
+        }
+    }
+
+    pub const fn row(mut self) -> Self {
+        self.layout_flags = (self.layout_flags & !LAYOUT_COL) | LAYOUT_ROW;
+        self
+    }
+
+    pub const fn col(mut self) -> Self {
+        self.layout_flags = (self.layout_flags & !LAYOUT_ROW) | LAYOUT_COL;
+        self
+    }
+
+    pub const fn wrap(mut self) -> Self {
+        self.layout_flags |= LAYOUT_WRAP;
+        self
+    }
+
+    pub const fn expand_w(mut self) -> Self {
+        self.layout_flags |= LAYOUT_EXPAND_W;
+        self
+    }
+
+    pub const fn expand_h(mut self) -> Self {
+        self.layout_flags |= LAYOUT_EXPAND_H;
+        self
+    }
+
+    pub const fn center_main(mut self) -> Self {
+        self.layout_flags |= ALIGN_CENTER_MAIN;
+        self
+    }
+
+    pub const fn center_cross(mut self) -> Self {
+        self.layout_flags |= ALIGN_CENTER_CROSS;
+        self
+    }
+
+    pub const fn w(mut self, px: u16) -> Self {
+        self.width = px;
+        self
+    }
+
+    pub const fn h(mut self, px: u16) -> Self {
+        self.height = px;
+        self
+    }
+
+    pub const fn pad(mut self, px: u16) -> Self {
+        self.padding = [px; 4];
+        self
+    }
+
+    pub const fn pad_xy(mut self, x: u16, y: u16) -> Self {
+        self.padding = [y, x, y, x];
+        self
+    }
+
+    pub const fn gap(mut self, px: u16) -> Self {
+        self.gap = px;
+        self
+    }
+
+    pub const fn font(mut self, px: u16) -> Self {
+        self.font_size = px;
+        self
+    }
+
+    pub const fn bg(mut self, rgba: u32) -> Self {
+        self.bg_color = rgba;
+        self
+    }
+
+    pub const fn border(mut self, rgba: u32, px: u8) -> Self {
+        self.border_color = rgba;
+        self.border_width = px;
+        self
+    }
+
+    pub const fn text_color(mut self, rgba: u32) -> Self {
+        self.text_color = rgba;
+        self
+    }
+
+    pub const fn radius(mut self, px: u16) -> Self {
+        self.corner_radius = px;
+        self
+    }
+
+    pub const fn shadow(mut self, px: u8) -> Self {
+        self.shadow_blur = px;
+        self
+    }
+
+    pub const fn id(mut self, id: u64) -> Self {
+        self.id = id;
+        self
+    }
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct Response {
+    pub hovered: bool,
+    pub clicked: bool,
+}
+
+pub struct Theme {
+    pub bg: u32,
+    pub surface: u32,
+    pub surface_hover: u32,
+    pub surface_active: u32,
+    pub border: u32,
+    pub text: u32,
+    pub text_muted: u32,
+    pub primary: u32,
+    pub primary_hover: u32,
+    pub primary_active: u32,
+    pub on_primary: u32,
+    pub warning: u32,
+    pub danger: u32,
+}
+
+impl Theme {
+    pub const MOCHA: Self = Self {
+        bg: MOCHA_CRUST,
+        surface: MOCHA_BASE,
+        surface_hover: MOCHA_SURFACE0,
+        surface_active: MOCHA_SURFACE1,
+        border: MOCHA_SURFACE2,
+        text: MOCHA_TEXT,
+        text_muted: MOCHA_SUBTEXT0,
+        primary: MOCHA_BLUE,
+        primary_hover: MOCHA_LAVENDER,
+        primary_active: MOCHA_SAPPHIRE,
+        on_primary: MOCHA_CRUST,
+        warning: MOCHA_YELLOW,
+        danger: MOCHA_RED,
+    };
+}
+
+#[derive(Copy, Clone)]
+pub enum Variant {
+    Primary,
+    Secondary,
+    Ghost,
+}
+
+#[derive(Copy, Clone)]
+pub enum Tone {
+    Warning,
+    Danger,
+}
+
+/// FNV-1a 64 of `name`, with 0 mapped to 1 because the Host hit tests only elements whose id is not 0.
+pub const fn id(name: &str) -> u64 {
+    replace_zero(hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes()))
+}
+
+pub const fn id_idx(name: &str, idx: u32) -> u64 {
+    let hash = hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes());
+    replace_zero(hash_fnv1a_64(hash, &idx.to_le_bytes()))
+}
+
+pub const fn id_mix(parent_id: u64, child_id: u64) -> u64 {
+    replace_zero(hash_fnv1a_64(parent_id, &child_id.to_le_bytes()))
+}
+
+const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(FNV64_PRIME);
+        i += 1;
+    }
+    hash
+}
+
+const fn replace_zero(hash: u64) -> u64 {
+    if hash == 0 { 1 } else { hash }
+}

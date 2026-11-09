@@ -646,12 +646,17 @@ impl LayoutSolver {
                 } else {
                     None
                 };
-                let center_h = (flags & (ALIGN_CENTER_MAIN | ALIGN_CENTER_CROSS)) != 0
-                    && elem.width > 0
-                    || ((flags & LAYOUT_ROW) != 0 && (flags & ALIGN_CENTER_MAIN) != 0)
-                    || ((flags & LAYOUT_ROW) == 0 && (flags & ALIGN_CENTER_CROSS) != 0);
-                let center_v = ((flags & LAYOUT_ROW) != 0 && (flags & ALIGN_CENTER_CROSS) != 0)
-                    || ((flags & LAYOUT_ROW) == 0 && (flags & ALIGN_CENTER_MAIN) != 0);
+                let is_row = (flags & LAYOUT_ROW) != 0;
+                let center_h = if is_row {
+                    (flags & ALIGN_CENTER_MAIN) != 0
+                } else {
+                    (flags & ALIGN_CENTER_CROSS) != 0
+                };
+                let center_v = if is_row {
+                    (flags & ALIGN_CENTER_CROSS) != 0
+                } else {
+                    (flags & ALIGN_CENTER_MAIN) != 0
+                };
 
                 let text = self.element_text(i);
                 let mut total_lines = 0i64;

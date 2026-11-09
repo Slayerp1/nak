@@ -13,7 +13,10 @@ use zeno::{
     Command, Format, Mask, Origin, PathBuilder, PathData, Placement, Stroke, Transform, Vector,
 };
 
-use nak_abi::{FONT_SIZES, ICON_CLOSE, ICON_COUNT, ICON_MENU, MAX_ATLAS_SIZE};
+use nak_abi::{
+    FONT_SIZES, ICON_CLOSE, ICON_COUNT, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT,
+    ICON_WARNING, MAX_ATLAS_SIZE,
+};
 
 const FONT_PATH: &str = "fonts/Inter-Regular.ttf";
 const HINTING_OPTIONS: HintingOptions = HintingOptions {
@@ -31,6 +34,13 @@ const GREEK_LAST: u32 = 0x3FF;
 const ICONS: [(char, &str); ICON_COUNT as usize] = [
     (ICON_CLOSE, "M6 6 L18 18 M18 6 L6 18"),
     (ICON_MENU, "M4 7 H20 M4 12 H20 M4 17 H20"),
+    (ICON_RELOAD, "M20 12 A8 8 0 1 1 17.7 6.3 L20 9 M20 4 V9 H15"),
+    (ICON_SPLIT, "M12 4 V20 M4 4 H20 V20 H4 Z"),
+    (
+        ICON_DEVTOOLS,
+        "M8 9 L4 12 L8 15 M16 9 L20 12 L16 15 M13 6 L11 18",
+    ),
+    (ICON_WARNING, "M12 4 L22 20 H2 Z M12 10 V14 M12 16 V18"),
 ];
 const ICON_VIEWBOX: f32 = 24.0;
 const ICON_STROKE_WIDTH: f32 = 2.0;

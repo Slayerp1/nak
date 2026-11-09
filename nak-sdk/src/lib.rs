@@ -5,12 +5,10 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 pub use nak_abi::*;
+pub use nak_ui::*;
 
 pub const MB: u32 = 1024 * 1024;
-
 const ELEMENT_BYTES: u32 = size_of::<UiElement>() as u32;
-const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 const FNV128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
@@ -22,57 +20,47 @@ static HEAP_OFFSET: AtomicU32 = AtomicU32::new(0);
 static HEAP_SIZE: AtomicU32 = AtomicU32::new(0);
 static HEAP_USED: AtomicU32 = AtomicU32::new(0);
 
-pub struct Ui {
+/// A mutable buffer in `.data`, `.bss` or the heap passed to two `text` calls in one frame shows its last contents in both elements, because the Host reads the bytes after `render()` returns.
+pub type Ui = nak_ui::Ui<ArenaSink>;
+
+pub struct ArenaSink {
     low: u32,
     high: u32,
-    count: u32,
-    current_parent: u32,
-    overflow: bool,
-    hot_id: u64,
-    clicked_id: u64,
 }
 
-impl Ui {
-    pub fn container(&mut self, style: Style, children: impl FnOnce(&mut Ui)) -> Response {
-        let index = self.count;
-        let response = self.emit(style, 0, 0);
-        let parent = self.current_parent;
-        self.current_parent = index;
-        children(self);
-        self.current_parent = parent;
-        response
-    }
-
-    pub fn node(&mut self, style: Style) -> Response {
-        self.emit(style, 0, 0)
-    }
-
-    /// A mutable buffer in `.data`, `.bss` or the heap passed to two `text` calls in one frame shows its last contents in both elements, because the Host reads the bytes after `render()` returns.
-    pub fn text(&mut self, style: Style, text: &str) -> Response {
-        if text.is_empty() {
-            return self.emit(style, 0, 0);
+impl ElementSink for ArenaSink {
+    fn write_element(&mut self, element: UiElement) -> bool {
+        if self.high - self.low < ELEMENT_BYTES {
+            return false;
         }
+        // @SAFETY low plus 56 is at most high inside the committed Frame Arena and low stays 8 byte aligned from frame_arena_offset plus 64
+        unsafe { locate(self.low).cast::<UiElement>().write(element) };
+        self.low += ELEMENT_BYTES;
+        true
+    }
+
+    fn write_text(&mut self, element: &mut UiElement, text: &str) -> bool {
         let addr = text.as_ptr().addr() as u32;
-        if addr < read_bss_end() || addr >= self.high {
-            return self.emit(style, addr, text.len() as u32);
-        }
-        if self.overflow
-            || text.len() > (self.high - self.low).saturating_sub(ELEMENT_BYTES) as usize
-        {
-            self.overflow = true;
-            return self.respond(style.id);
-        }
         let len = text.len() as u32;
+        if addr < read_bss_end() || addr >= self.high {
+            element.text_offset = addr;
+            element.text_len = len;
+            return true;
+        }
+        if text.len() > (self.high - self.low).saturating_sub(ELEMENT_BYTES) as usize {
+            return false;
+        }
         self.high -= len;
         // @SAFETY the len bytes below the old high lie inside the free part of the committed Frame Arena and copy tolerates any overlap
         unsafe { ptr::copy(text.as_ptr(), locate(self.high), text.len()) };
-        self.emit(style, self.high, len)
+        element.text_offset = self.high;
+        element.text_len = len;
+        true
     }
 
-    pub fn text_fmt(&mut self, style: Style, args: fmt::Arguments<'_>) -> Response {
-        if self.overflow || self.high - self.low < ELEMENT_BYTES {
-            self.overflow = true;
-            return self.respond(style.id);
+    fn write_text_fmt(&mut self, element: &mut UiElement, args: fmt::Arguments<'_>) -> bool {
+        if self.high - self.low < ELEMENT_BYTES {
+            return false;
         }
         let mut writer = ArenaWriter {
             start: self.low,
@@ -80,186 +68,16 @@ impl Ui {
             written: 0,
         };
         if fmt::write(&mut writer, args).is_err() {
-            self.overflow = true;
-            return self.respond(style.id);
+            return false;
         }
         let len = writer.written;
         self.high -= len;
         // @SAFETY ArenaWriter kept both ranges inside the free part of the committed Frame Arena and copy tolerates the overlap
         unsafe { ptr::copy(locate(self.low), locate(self.high), len as usize) };
-        self.emit(style, self.high, len)
+        element.text_offset = self.high;
+        element.text_len = len;
+        true
     }
-
-    fn emit(&mut self, style: Style, text_offset: u32, text_len: u32) -> Response {
-        if self.overflow || self.high - self.low < ELEMENT_BYTES {
-            self.overflow = true;
-            return self.respond(style.id);
-        }
-        let element = UiElement {
-            id: style.id,
-            parent_idx: if self.count == 0 {
-                u32::MAX
-            } else {
-                self.current_parent
-            },
-            layout_flags: style.layout_flags,
-            text_offset,
-            text_len,
-            width: style.width,
-            height: style.height,
-            padding: style.padding,
-            gap: style.gap,
-            font_size: style.font_size,
-            bg_color: style.bg_color,
-            border_color: style.border_color,
-            text_color: style.text_color,
-            corner_radius: style.corner_radius,
-            border_width: style.border_width,
-            shadow_blur: style.shadow_blur,
-        };
-        // @SAFETY low plus 56 is at most high inside the committed Frame Arena and low stays 8 byte aligned from frame_arena_offset plus 64
-        unsafe { locate(self.low).cast::<UiElement>().write(element) };
-        self.low += ELEMENT_BYTES;
-        self.count += 1;
-        self.respond(style.id)
-    }
-
-    fn respond(&self, id: u64) -> Response {
-        Response {
-            hovered: id != 0 && id == self.hot_id,
-            clicked: id != 0 && id == self.clicked_id,
-        }
-    }
-}
-
-#[derive(Copy, Clone)]
-pub struct Style {
-    id: u64,
-    layout_flags: u32,
-    width: u16,
-    height: u16,
-    padding: [u16; 4],
-    gap: u16,
-    font_size: u16,
-    bg_color: u32,
-    border_color: u32,
-    text_color: u32,
-    corner_radius: u16,
-    border_width: u8,
-    shadow_blur: u8,
-}
-
-impl Style {
-    pub const fn new() -> Self {
-        Self {
-            id: 0,
-            layout_flags: 0,
-            width: 0,
-            height: 0,
-            padding: [0; 4],
-            gap: 0,
-            font_size: 0,
-            bg_color: 0,
-            border_color: 0,
-            text_color: 0,
-            corner_radius: 0,
-            border_width: 0,
-            shadow_blur: 0,
-        }
-    }
-
-    pub const fn row(mut self) -> Self {
-        self.layout_flags = (self.layout_flags & !LAYOUT_COL) | LAYOUT_ROW;
-        self
-    }
-
-    pub const fn col(mut self) -> Self {
-        self.layout_flags = (self.layout_flags & !LAYOUT_ROW) | LAYOUT_COL;
-        self
-    }
-
-    pub const fn wrap(mut self) -> Self {
-        self.layout_flags |= LAYOUT_WRAP;
-        self
-    }
-
-    pub const fn expand_w(mut self) -> Self {
-        self.layout_flags |= LAYOUT_EXPAND_W;
-        self
-    }
-
-    pub const fn expand_h(mut self) -> Self {
-        self.layout_flags |= LAYOUT_EXPAND_H;
-        self
-    }
-
-    pub const fn w(mut self, px: u16) -> Self {
-        self.width = px;
-        self
-    }
-
-    pub const fn h(mut self, px: u16) -> Self {
-        self.height = px;
-        self
-    }
-
-    pub const fn pad(mut self, px: u16) -> Self {
-        self.padding = [px; 4];
-        self
-    }
-
-    pub const fn gap(mut self, px: u16) -> Self {
-        self.gap = px;
-        self
-    }
-
-    pub const fn font(mut self, px: u16) -> Self {
-        self.font_size = px;
-        self
-    }
-
-    pub const fn bg(mut self, rgba: u32) -> Self {
-        self.bg_color = rgba;
-        self
-    }
-
-    pub const fn border(mut self, rgba: u32, px: u8) -> Self {
-        self.border_color = rgba;
-        self.border_width = px;
-        self
-    }
-
-    pub const fn text_color(mut self, rgba: u32) -> Self {
-        self.text_color = rgba;
-        self
-    }
-
-    pub const fn radius(mut self, px: u16) -> Self {
-        self.corner_radius = px;
-        self
-    }
-
-    pub const fn shadow(mut self, px: u8) -> Self {
-        self.shadow_blur = px;
-        self
-    }
-
-    pub const fn id(mut self, id: u64) -> Self {
-        self.id = id;
-        self
-    }
-}
-
-impl Default for Style {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Copy, Clone)]
-pub struct Response {
-    pub hovered: bool,
-    pub clicked: bool,
 }
 
 /// `ctx` points at the `FrameContext` the Host wrote at `frame_arena_offset`, and the Host calls this once per frame.
@@ -270,36 +88,25 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
     HEAP_OFFSET.store(frame.heap_offset, Ordering::Relaxed);
     HEAP_SIZE.store(frame.heap_size, Ordering::Relaxed);
     let arena_end = frame.frame_arena_offset + frame.frame_arena_size;
-    let mut ui = Ui {
+    let sink = ArenaSink {
         low: frame.frame_arena_offset + FRAME_ELEMENTS_OFFSET,
         high: arena_end,
-        count: 0,
-        current_parent: 0,
-        overflow: false,
-        hot_id: frame.hot_id,
-        clicked_id: frame.clicked_id,
     };
+    let mut ui = Ui::new(sink, frame.hot_id, frame.clicked_id);
     render(&mut ui, &frame);
+    let element_count = ui.get_element_count();
+    let status_flags = if ui.has_overflowed() {
+        FRAME_STATUS_ARENA_OVERFLOW
+    } else {
+        0
+    };
+    let sink = ui.into_sink();
     // @SAFETY ctx is the same FrameContext read above and render holds no reference into it
     unsafe {
-        (*ctx).element_count = ui.count;
-        (*ctx).frame_bytes_used = arena_end - ui.high;
-        (*ctx).status_flags = if ui.overflow {
-            FRAME_STATUS_ARENA_OVERFLOW
-        } else {
-            0
-        };
+        (*ctx).element_count = element_count;
+        (*ctx).frame_bytes_used = arena_end - sink.high;
+        (*ctx).status_flags = status_flags;
     }
-}
-
-/// FNV-1a 64 of `name`, with 0 mapped to 1 because the Host hit tests only elements whose id is not 0.
-pub const fn id(name: &str) -> u64 {
-    replace_zero(hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes()))
-}
-
-pub const fn id_idx(name: &str, idx: u32) -> u64 {
-    let hash = hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes());
-    replace_zero(hash_fnv1a_64(hash, &idx.to_le_bytes()))
 }
 
 /// Bump allocation in the Persistent App Heap that survives across frames and is never freed.
@@ -385,20 +192,6 @@ impl fmt::Write for ArenaWriter {
         self.written += s.len() as u32;
         Ok(())
     }
-}
-
-const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
-    let mut i = 0;
-    while i < bytes.len() {
-        hash ^= bytes[i] as u64;
-        hash = hash.wrapping_mul(FNV64_PRIME);
-        i += 1;
-    }
-    hash
-}
-
-const fn replace_zero(hash: u64) -> u64 {
-    if hash == 0 { 1 } else { hash }
 }
 
 fn locate(addr: u32) -> *mut u8 {

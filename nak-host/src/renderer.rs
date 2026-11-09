@@ -18,6 +18,8 @@ use winit::window::Window;
 use crate::atlas::PIXELS;
 use crate::os_startup::StartupTimer;
 use nak_abi::GpuPrimitive;
+#[cfg(test)]
+pub(crate) use offscreen::read_validation_message_count;
 use vulkan_setup::{
     DebugMessenger, MappedBuffer, VALIDATION_MESSAGES, build_messenger_info,
     choose_composite_alpha, choose_extent, choose_surface_format, create_binary_semaphore,
@@ -25,6 +27,8 @@ use vulkan_setup::{
     has_validation_layer,
 };
 
+#[cfg(test)]
+mod offscreen;
 mod vulkan_setup;
 
 const SPIRV: &[u8] = include_bytes!("../shaders/uber_ui.spv");
@@ -45,11 +49,12 @@ const RING_SLOT_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
 const ATLAS_SLOT_BYTES: usize = 2 * 1024 * 1024;
 const TIMESTAMPS_PER_SLOT: u32 = 2;
 const PIPELINE_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
+pub(crate) const CLEAR_RGBA: [u8; 4] = [0x11, 0x11, 0x1B, 0xFF];
 const CLEAR_COLOR: [f32; 4] = [
-    0x11 as f32 / 255.0,
-    0x11 as f32 / 255.0,
-    0x1B as f32 / 255.0,
-    1.0,
+    CLEAR_RGBA[0] as f32 / 255.0,
+    CLEAR_RGBA[1] as f32 / 255.0,
+    CLEAR_RGBA[2] as f32 / 255.0,
+    CLEAR_RGBA[3] as f32 / 255.0,
 ];
 
 #[derive(Debug)]
@@ -271,6 +276,110 @@ impl VulkanBase {
         self.pipeline_format = format;
         Ok(())
     }
+
+    fn open_slot(&mut self, slot: usize, extent: vk::Extent2D) -> FrameSlot<'_> {
+        let atlas_dynamic_offset = PIXELS.len() + slot * ATLAS_SLOT_BYTES;
+        // @PERF The primitives are written straight into the mapped ring slot. Five points keep it fast.
+        // (1) The slot is write-combining memory behind PCIe. One read from it costs 1 to 2 µs at Gen1, so
+        //     the solver never reads the slot back. It only writes and keeps the `written` cursor in a local.
+        // (2) The writes happen one primitive at a time inside Pass 4, so the transfer over the link runs
+        //     while the solver computes the next primitive. A `Vec` with one memcpy at the end measured
+        //     12 % slower at 17,074 primitives (880 µs against 775 µs on the RTX 3070).
+        // (3) The store kind makes no difference. memcpy, SSE2 aligned stores, SSE2 and AVX2 non-temporal
+        //     stores all measured 23 GB/s into the BAR and 31 GB/s into system memory from 512 KB to 4 MB.
+        // (4) The bandwidth is the link's. The GPU idles at PCIe Gen1 and P8 with about 3 GB/s into the
+        //     BAR and reaches Gen4 with 23 GB/s only under GPU load. No host code changes that.
+        // (5) The slots are zeroed once at creation, so the `&mut [GpuPrimitive]` over the ring slot and the
+        //     `&mut [u8]` over the atlas slot stay valid for the whole run.
+        // A change that buffers the primitives before the slot or reads the slot back brings the cost back.
+        // @SAFETY Both ranges lie inside zeroed, mapped, coherent memory that no other code writes while the slices live, the GPU reads a slot only after its submit, and every caller waits on the timeline or an idle queue before it opens the slot
+        let primitives = unsafe {
+            slice::from_raw_parts_mut(
+                self.ring
+                    .mapped
+                    .as_ptr()
+                    .add(slot * RING_SLOT_BYTES)
+                    .cast::<GpuPrimitive>(),
+                RING_SLOT_PRIMITIVES,
+            )
+        };
+        let atlas_dynamic = unsafe {
+            slice::from_raw_parts_mut(
+                self.atlas.mapped.as_ptr().add(atlas_dynamic_offset),
+                ATLAS_SLOT_BYTES,
+            )
+        };
+        FrameSlot {
+            primitives,
+            atlas_dynamic,
+            atlas_dynamic_base: atlas_dynamic_offset as u32,
+            viewport_w: extent.width,
+            viewport_h: extent.height,
+        }
+    }
+
+    fn record_draw(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        image_view: vk::ImageView,
+        extent: vk::Extent2D,
+        slot: usize,
+        instance_count: u32,
+    ) {
+        let push_constants = PushConstants {
+            primitives: self.ring.address + (slot * RING_SLOT_BYTES) as u64,
+            atlas: self.atlas.address,
+            viewport: [extent.width as f32, extent.height as f32],
+        };
+        let attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(image_view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: CLEAR_COLOR,
+                },
+            })];
+        let render_area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent,
+        };
+        let rendering = vk::RenderingInfo::default()
+            .render_area(render_area)
+            .layer_count(1)
+            .color_attachments(&attachments);
+        let viewports = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: extent.width as f32,
+            height: extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        // @SAFETY Callers record into a command buffer in the recording state, after a barrier that moved the image of the view to COLOR_ATTACHMENT_OPTIMAL
+        unsafe {
+            self.device.cmd_begin_rendering(command_buffer, &rendering);
+            self.device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline,
+            );
+            self.device.cmd_set_viewport(command_buffer, 0, &viewports);
+            self.device
+                .cmd_set_scissor(command_buffer, 0, slice::from_ref(&render_area));
+            self.device.cmd_push_constants(
+                command_buffer,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytemuck::bytes_of(&push_constants),
+            );
+            self.device
+                .cmd_draw(command_buffer, 4, instance_count, 0, 0);
+            self.device.cmd_end_rendering(command_buffer);
+        }
+    }
 }
 
 impl Drop for VulkanBase {
@@ -391,47 +500,9 @@ impl Renderer {
         unsafe { self.base.device.wait_semaphores(&wait, u64::MAX) }
             .map_err(fail_in("vkWaitSemaphores"))?;
         self.read_gpu_time(slot)?;
-
-        let atlas_dynamic_offset = PIXELS.len() + slot * ATLAS_SLOT_BYTES;
-        // @PERF The primitives are written straight into the mapped ring slot. Five points keep it fast.
-        // (1) The slot is write-combining memory behind PCIe. One read from it costs 1 to 2 µs at Gen1, so
-        //     the solver never reads the slot back. It only writes and keeps the `written` cursor in a local.
-        // (2) The writes happen one primitive at a time inside Pass 4, so the transfer over the link runs
-        //     while the solver computes the next primitive. A `Vec` with one memcpy at the end measured
-        //     12 % slower at 17,074 primitives (880 µs against 775 µs on the RTX 3070).
-        // (3) The store kind makes no difference. memcpy, SSE2 aligned stores, SSE2 and AVX2 non-temporal
-        //     stores all measured 23 GB/s into the BAR and 31 GB/s into system memory from 512 KB to 4 MB.
-        // (4) The bandwidth is the link's. The GPU idles at PCIe Gen1 and P8 with about 3 GB/s into the
-        //     BAR and reaches Gen4 with 23 GB/s only under GPU load. No host code changes that.
-        // (5) The slots are zeroed once at creation, so the `&mut [GpuPrimitive]` over the ring slot and the
-        //     `&mut [u8]` over the atlas slot stay valid for the whole run.
-        // A change that buffers the primitives before the slot or reads the slot back brings the cost back.
-        // @SAFETY Both ranges lie inside zeroed, mapped, coherent memory that no other code writes while the slices live, the GPU reads a slot only after its submit, and the timeline wait above proves that read finished
-        let primitives = unsafe {
-            slice::from_raw_parts_mut(
-                self.base
-                    .ring
-                    .mapped
-                    .as_ptr()
-                    .add(slot * RING_SLOT_BYTES)
-                    .cast::<GpuPrimitive>(),
-                RING_SLOT_PRIMITIVES,
-            )
-        };
-        let atlas_dynamic = unsafe {
-            slice::from_raw_parts_mut(
-                self.base.atlas.mapped.as_ptr().add(atlas_dynamic_offset),
-                ATLAS_SLOT_BYTES,
-            )
-        };
+        let frame_slot = self.base.open_slot(slot, self.extent);
         self.slot_is_open = true;
-        Ok(Some(FrameSlot {
-            primitives,
-            atlas_dynamic,
-            atlas_dynamic_base: atlas_dynamic_offset as u32,
-            viewport_w: self.extent.width,
-            viewport_h: self.extent.height,
-        }))
+        Ok(Some(frame_slot))
     }
 
     pub fn end_frame(&mut self, primitive_count: usize) -> Result<FrameOutcome, RendererError> {
@@ -648,11 +719,6 @@ impl Renderer {
         instance_count: u32,
     ) -> Result<(), RendererError> {
         let device = &self.base.device;
-        let push_constants = PushConstants {
-            primitives: self.base.ring.address + (slot * RING_SLOT_BYTES) as u64,
-            atlas: self.base.atlas.address,
-            viewport: [self.extent.width as f32, self.extent.height as f32],
-        };
         let first_timestamp = slot as u32 * TIMESTAMPS_PER_SLOT;
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -673,32 +739,6 @@ impl Renderer {
             .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
             .image(self.images[image_index])
             .subresource_range(range)];
-        let attachments = [vk::RenderingAttachmentInfo::default()
-            .image_view(self.image_views[image_index])
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: CLEAR_COLOR,
-                },
-            })];
-        let render_area = vk::Rect2D {
-            offset: vk::Offset2D::default(),
-            extent: self.extent,
-        };
-        let rendering = vk::RenderingInfo::default()
-            .render_area(render_area)
-            .layer_count(1)
-            .color_attachments(&attachments);
-        let viewports = [vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: self.extent.width as f32,
-            height: self.extent.height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        }];
         // @SAFETY The caller waited on the timeline for this command buffer, and the image index came from the acquire of this frame
         unsafe {
             device
@@ -731,23 +771,13 @@ impl Renderer {
                     first_timestamp,
                 );
             }
-            device.cmd_begin_rendering(command_buffer, &rendering);
-            device.cmd_bind_pipeline(
+            self.base.record_draw(
                 command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.base.pipeline,
+                self.image_views[image_index],
+                self.extent,
+                slot,
+                instance_count,
             );
-            device.cmd_set_viewport(command_buffer, 0, &viewports);
-            device.cmd_set_scissor(command_buffer, 0, slice::from_ref(&render_area));
-            device.cmd_push_constants(
-                command_buffer,
-                self.base.pipeline_layout,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                0,
-                bytemuck::bytes_of(&push_constants),
-            );
-            device.cmd_draw(command_buffer, 4, instance_count, 0, 0);
-            device.cmd_end_rendering(command_buffer);
             if let Some(pool) = self.base.timestamps {
                 device.cmd_write_timestamp2(
                     command_buffer,

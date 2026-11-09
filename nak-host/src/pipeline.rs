@@ -1,18 +1,23 @@
+use std::collections::HashMap;
 use std::fs;
 use std::mem::offset_of;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Once;
 
+use ash::vk;
+
 use crate::atlas::{Atlas, PIXELS};
 use crate::layout::tests::PRIMITIVE_CAPACITY;
 use crate::layout::{ClipRect, FontAtlas, LayoutSolver};
+use crate::os_startup::StartupTimer;
+use crate::renderer::{CLEAR_RGBA, RendererError, VulkanBase, read_validation_message_count};
 use crate::sandbox::test_support::TEST_KEY;
 use crate::sandbox::{NakInstance, NakVerifyError, verify_nak};
 use nak_abi::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, FRAME_ELEMENTS_OFFSET,
     FRAME_STATUS_ARENA_OVERFLOW, FrameContext, GpuPrimitive, NakHeader, NakManifestSection,
-    OS_PAGE_BYTES, PRIM_KIND_GLYPH_GRAY, SectionLayout, UiElement,
+    OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, SectionLayout, UiElement,
 };
 
 const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
@@ -26,6 +31,43 @@ const SH_OFFSET: usize = 16;
 const SH_SIZE: usize = 20;
 const GREETING_ORIGIN_PX: i32 = 16;
 const GREETING_FONT_PX: u16 = 20;
+const OFFSCREEN_EXTENT: vk::Extent2D = vk::Extent2D {
+    width: 800,
+    height: 600,
+};
+const VIEW_W: u16 = 640;
+const VIEW_H: u16 = 480;
+const OFFSCREEN_SLOT: usize = 1;
+const OUTSIDE_VIEW_PROBE: [i32; 2] = [720, 540];
+const TRANSLUCENT_BOX: GpuPrimitive = GpuPrimitive {
+    pos: [360.0, 260.0],
+    size: [120.0, 60.0],
+    bg_color: 0xF38B_A880,
+    border_color: 0,
+    radius: 0.0,
+    shadow_blur: 0.0,
+    clip_min_xy: GpuPrimitive::pack_xy(0, 0),
+    clip_max_xy: GpuPrimitive::pack_xy(VIEW_W, VIEW_H),
+    kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0),
+    border_width: 0.0,
+};
+const TRANSLUCENT_PROBE: [i32; 2] = [420, 290];
+const CLIPPED_BOX: GpuPrimitive = GpuPrimitive {
+    pos: [360.0, 360.0],
+    size: [120.0, 60.0],
+    bg_color: 0xA6E3_A1FF,
+    border_color: 0,
+    radius: 0.0,
+    shadow_blur: 0.0,
+    clip_min_xy: GpuPrimitive::pack_xy(420, 0),
+    clip_max_xy: GpuPrimitive::pack_xy(470, VIEW_H),
+    kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0),
+    border_width: 0.0,
+};
+const CLIPPED_OUTSIDE_PROBE: [i32; 2] = [380, 390];
+const CLIPPED_INSIDE_PROBE: [i32; 2] = [445, 390];
+const CHANNEL_TOLERANCE: u8 = 1;
+const BLEND_TOLERANCE: f64 = 2.0;
 
 pub(crate) fn build_guests() {
     static BUILD_GUESTS: Once = Once::new();
@@ -113,7 +155,13 @@ fn round_to_page(size: u32) -> u32 {
     size.next_multiple_of(OS_PAGE_BYTES)
 }
 
-fn rasterize_glyph(glyph: &GpuPrimitive) -> Vec<(i32, i32)> {
+struct InkPixel {
+    x: i32,
+    y: i32,
+    coverage: u8,
+}
+
+fn rasterize_glyph(glyph: &GpuPrimitive) -> Vec<InkPixel> {
     let [x, y] = glyph.pos.map(|coordinate| coordinate as i32);
     let [width, height] = glyph.size.map(|extent| extent as usize);
     let offset = (glyph.kind_and_offset & 0x00FF_FFFF) as usize;
@@ -131,8 +179,23 @@ fn rasterize_glyph(glyph: &GpuPrimitive) -> Vec<(i32, i32)> {
         .iter()
         .enumerate()
         .filter(|&(_, &coverage)| coverage != 0)
-        .map(|(index, _)| (x + (index % width) as i32, y + (index / width) as i32))
-        .filter(|&(pixel_x, pixel_y)| clip.contains(pixel_x, pixel_y))
+        .map(|(index, &coverage)| InkPixel {
+            x: x + (index % width) as i32,
+            y: y + (index / width) as i32,
+            coverage,
+        })
+        .filter(|pixel| clip.contains(pixel.x, pixel.y))
+        .collect()
+}
+
+fn unpack_rgba(color: u32) -> [u8; 4] {
+    color.to_be_bytes()
+}
+
+fn filter_primitives(primitives: &[GpuPrimitive], kind: u32) -> Vec<&GpuPrimitive> {
+    primitives
+        .iter()
+        .filter(|primitive| primitive.kind_and_offset >> 24 == kind)
         .collect()
 }
 
@@ -325,17 +388,17 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
     let baseline = GREETING_ORIGIN_PX + atlas.ascent(GREETING_FONT_PX);
     let mut first_line_ink: Option<[i32; 4]> = None;
     let mut first_line_last_glyph = None;
-    let glyphs = primitives[..solved.emitted_primitives]
-        .iter()
-        .filter(|primitive| primitive.kind_and_offset >> 24 == PRIM_KIND_GLYPH_GRAY);
-    for glyph in glyphs {
+    for glyph in filter_primitives(
+        &primitives[..solved.emitted_primitives],
+        PRIM_KIND_GLYPH_GRAY,
+    ) {
         let ink = rasterize_glyph(glyph);
         assert!(!ink.is_empty(), "{glyph:?} lands no ink inside its clip");
         if glyph.pos[1] >= first_line_bottom as f32 {
             continue;
         }
         first_line_last_glyph = Some(glyph);
-        for (x, y) in ink {
+        for InkPixel { x, y, .. } in ink {
             let [min_x, min_y, max_x, max_y] = first_line_ink.unwrap_or([x, y, x, y]);
             first_line_ink = Some([min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y)]);
         }
@@ -357,5 +420,173 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
     assert_eq!(
         ink_max_x,
         last_glyph.pos[0] as i32 + last_glyph.size[0] as i32 - 1
+    );
+}
+
+// Catches a wrong byte order in the swapchain format, a wrong blend factor for premultiplied alpha, a wrong clip packing and a wrong ring slot address, all in one GPU frame.
+#[test]
+fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_puts_it() {
+    let mut base = match VulkanBase::create(true, &mut StartupTimer::start()) {
+        Ok(base) => base,
+        Err(
+            RendererError::Load(_)
+            | RendererError::NoSuitableGpu
+            | RendererError::Vulkan {
+                call: "vkCreateInstance",
+                result: vk::Result::ERROR_INCOMPATIBLE_DRIVER,
+            },
+        ) => {
+            eprintln!("skipped");
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the hello ELF");
+    let verified = verify_nak(&packed.image).expect("the packed image verifies");
+    let mut instance = NakInstance::new(&verified).expect("create the sandbox");
+    let mut solver = LayoutSolver::new();
+    let viewport = FrameContext {
+        viewport_w: VIEW_W,
+        viewport_h: VIEW_H,
+        ..FrameContext::default()
+    };
+    render_frame(&mut instance, &mut solver, viewport);
+    let mut primitives = Vec::new();
+    let pixels = base
+        .render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
+            let solved = solver
+                .solve(
+                    ClipRect::from_viewport(0, 0, VIEW_W.into(), VIEW_H.into()),
+                    0,
+                    0,
+                    0,
+                    Some(&instance.view()),
+                    &mut Atlas::new(slot.atlas_dynamic, slot.atlas_dynamic_base),
+                    &mut *slot.primitives,
+                )
+                .expect("the frame lays out");
+            let count = solved.emitted_primitives;
+            primitives = slot.primitives[..count].to_vec();
+            slot.primitives[count] = TRANSLUCENT_BOX;
+            slot.primitives[count + 1] = CLIPPED_BOX;
+            count + 2
+        })
+        .expect("the GPU renders the frame");
+    let validated = base.has_validation();
+    drop(base);
+    if validated {
+        assert_eq!(read_validation_message_count(), 0);
+    } else {
+        eprintln!("validation skipped");
+    }
+
+    let read_rgba = |[x, y]: [i32; 2]| {
+        let index = (y as usize * OFFSCREEN_EXTENT.width as usize + x as usize) * 4;
+        let [blue, green, red, alpha]: [u8; 4] = pixels[index..index + 4].try_into().unwrap();
+        [red, green, blue, alpha]
+    };
+    let is_within = |actual: [u8; 4], expected: [u8; 4]| {
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(&channel, wanted)| channel.abs_diff(wanted) <= CHANNEL_TOLERANCE)
+    };
+
+    let boxes = filter_primitives(&primitives, PRIM_KIND_BOX);
+    assert_eq!(
+        boxes.len(),
+        2,
+        "the hello frame paints the root and the button"
+    );
+    let root_rgba = unpack_rgba(boxes[0].bg_color);
+    let button = boxes[1];
+    let at_button = read_rgba([
+        (button.pos[0] + button.size[0] / 2.0) as i32,
+        (button.pos[1] + button.size[1] / 2.0) as i32,
+    ]);
+    assert!(
+        is_within(at_button, unpack_rgba(button.bg_color)),
+        "the button center is {at_button:?}"
+    );
+    let outside = read_rgba(OUTSIDE_VIEW_PROBE);
+    assert!(
+        is_within(outside, CLEAR_RGBA),
+        "a pixel outside the view is {outside:?}"
+    );
+
+    let translucent_rgba = unpack_rgba(TRANSLUCENT_BOX.bg_color);
+    let alpha = f64::from(translucent_rgba[3]) / 255.0;
+    let mut blended = root_rgba;
+    for channel in 0..3 {
+        blended[channel] = (f64::from(translucent_rgba[channel]) * alpha
+            + f64::from(root_rgba[channel]) * (1.0 - alpha))
+            .round() as u8;
+    }
+    let at_translucent = read_rgba(TRANSLUCENT_PROBE);
+    assert!(
+        is_within(at_translucent, blended),
+        "the translucent box is {at_translucent:?} where the premultiplied blend gives {blended:?}"
+    );
+    let cut = read_rgba(CLIPPED_OUTSIDE_PROBE);
+    assert!(
+        is_within(cut, root_rgba),
+        "the clipped box shows {cut:?} where its clip cuts it"
+    );
+    let kept = read_rgba(CLIPPED_INSIDE_PROBE);
+    assert!(
+        is_within(kept, unpack_rgba(CLIPPED_BOX.bg_color)),
+        "the clipped box shows {kept:?} inside its clip"
+    );
+
+    let glyphs = filter_primitives(&primitives, PRIM_KIND_GLYPH_GRAY);
+    let rasters: Vec<Vec<InkPixel>> = glyphs.iter().map(|glyph| rasterize_glyph(glyph)).collect();
+    let mut glyphs_per_pixel: HashMap<[i32; 2], u32> = HashMap::new();
+    for pixel in rasters.iter().flatten() {
+        *glyphs_per_pixel.entry([pixel.x, pixel.y]).or_default() += 1;
+    }
+    let mut blended_pixels = 0;
+    for (glyph, raster) in glyphs.iter().zip(&rasters) {
+        let text_rgba = unpack_rgba(glyph.bg_color);
+        for pixel in raster {
+            let actual = read_rgba([pixel.x, pixel.y]);
+            assert!(
+                actual[3] > 0,
+                "the ink pixel ({}, {}) has no alpha",
+                pixel.x,
+                pixel.y
+            );
+            for channel in 0..3 {
+                let low = root_rgba[channel].min(text_rgba[channel]);
+                let high = root_rgba[channel].max(text_rgba[channel]);
+                assert!(
+                    (low.saturating_sub(CHANNEL_TOLERANCE)
+                        ..=high.saturating_add(CHANNEL_TOLERANCE))
+                        .contains(&actual[channel]),
+                    "the ink pixel ({}, {}) is {actual:?}, outside the background and the text color",
+                    pixel.x,
+                    pixel.y
+                );
+            }
+            if glyphs_per_pixel[&[pixel.x, pixel.y]] != 1 {
+                continue;
+            }
+            let ink = f64::from(text_rgba[3]) / 255.0 * f64::from(pixel.coverage) / 255.0;
+            for channel in 0..3 {
+                let expected = f64::from(text_rgba[channel]) * ink
+                    + f64::from(root_rgba[channel]) * (1.0 - ink);
+                assert!(
+                    (f64::from(actual[channel]) - expected).abs() <= BLEND_TOLERANCE,
+                    "the ink pixel ({}, {}) is {actual:?} where the premultiplied blend gives {expected:.1} in channel {channel}",
+                    pixel.x,
+                    pixel.y
+                );
+            }
+            blended_pixels += 1;
+        }
+    }
+    assert!(
+        blended_pixels > 0,
+        "no ink pixel is covered by a single glyph"
     );
 }

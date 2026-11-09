@@ -23,7 +23,7 @@ pub(super) struct DebugMessenger {
 }
 
 pub(super) struct MappedBuffer {
-    buffer: vk::Buffer,
+    pub(super) buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     pub(super) mapped: NonNull<u8>,
     pub(super) size: usize,

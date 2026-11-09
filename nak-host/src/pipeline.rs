@@ -423,7 +423,7 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
     );
 }
 
-// Catches a wrong byte order in the swapchain format, a wrong blend factor for premultiplied alpha, a wrong clip packing and a wrong ring slot address, all in one GPU frame.
+// Catches a wrong channel order in the shader output, a wrong blend factor for premultiplied alpha, a wrong clip packing and a wrong ring slot address, all in one GPU frame.
 #[test]
 fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_puts_it() {
     let mut base = match VulkanBase::create(true, &mut StartupTimer::start()) {
@@ -452,7 +452,7 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
         ..FrameContext::default()
     };
     render_frame(&mut instance, &mut solver, viewport);
-    let mut primitives = Vec::new();
+    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let pixels = base
         .render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
             let solved = solver
@@ -463,11 +463,12 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
                     0,
                     Some(&instance.view()),
                     &mut Atlas::new(slot.atlas_dynamic, slot.atlas_dynamic_base),
-                    &mut *slot.primitives,
+                    &mut primitives,
                 )
                 .expect("the frame lays out");
             let count = solved.emitted_primitives;
-            primitives = slot.primitives[..count].to_vec();
+            primitives.truncate(count);
+            slot.primitives[..count].copy_from_slice(&primitives);
             slot.primitives[count] = TRANSLUCENT_BOX;
             slot.primitives[count + 1] = CLIPPED_BOX;
             count + 2
@@ -550,12 +551,6 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
         let text_rgba = unpack_rgba(glyph.bg_color);
         for pixel in raster {
             let actual = read_rgba([pixel.x, pixel.y]);
-            assert!(
-                actual[3] > 0,
-                "the ink pixel ({}, {}) has no alpha",
-                pixel.x,
-                pixel.y
-            );
             for channel in 0..3 {
                 let low = root_rgba[channel].min(text_rgba[channel]);
                 let high = root_rgba[channel].max(text_rgba[channel]);

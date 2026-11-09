@@ -4,16 +4,17 @@
 use core::fmt;
 
 use nak_abi::{
-    ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_ROW, LAYOUT_WRAP, UiElement,
+    ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
+    ANCHOR_RIGHT, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_OVERLAY, LAYOUT_ROW,
+    LAYOUT_WRAP, UiElement,
 };
 
+pub const BUTTON_HEIGHT: u16 = 28;
 const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
-const BUTTON_HEIGHT: u16 = 28;
 const KV_KEY_WIDTH: u16 = 96;
 const KV_FONT_SIZE: u16 = 12;
-const BANNER_ALPHA: u32 = 0x33;
+const BANNER_ALPHA: u8 = 0x33;
 const TRANSPARENT: u32 = 0x0000_0000;
 const MOCHA_CRUST: u32 = 0x1111_1BFF;
 const MOCHA_BASE: u32 = 0x1E1E_2EFF;
@@ -95,10 +96,6 @@ impl<S: ElementSink> Ui<S> {
         self.text(style, icon.encode_utf8(&mut bytes))
     }
 
-    pub fn banner(&mut self, tone: Tone, children: impl FnOnce(&mut Self)) -> Response {
-        self.container(self.style_banner(tone), children)
-    }
-
     pub fn kv_row(&mut self, key: &str, value: fmt::Arguments<'_>) {
         self.container(Style::new().row().gap(8), |ui| {
             let key_style = Style::new()
@@ -143,17 +140,14 @@ impl<S: ElementSink> Ui<S> {
     }
 
     pub fn style_banner(&self, tone: Tone) -> Style {
-        let color = match tone {
-            Tone::Warning => self.theme.warning,
-            Tone::Danger => self.theme.danger,
-        };
+        let color = self.theme.pick_tone_color(tone);
         Style::new()
             .row()
             .center_cross()
             .pad(8)
             .gap(8)
             .radius(4)
-            .bg((color & 0xFFFF_FF00) | BANNER_ALPHA)
+            .bg(with_alpha(color, BANNER_ALPHA))
             .border(color, 1)
     }
 
@@ -178,26 +172,12 @@ impl<S: ElementSink> Ui<S> {
 
     fn build_element(&self, style: Style) -> UiElement {
         UiElement {
-            id: style.id,
             parent_idx: if self.count == 0 {
                 u32::MAX
             } else {
                 self.current_parent
             },
-            layout_flags: style.layout_flags,
-            text_offset: 0,
-            text_len: 0,
-            width: style.width,
-            height: style.height,
-            padding: style.padding,
-            gap: style.gap,
-            font_size: style.font_size,
-            bg_color: style.bg_color,
-            border_color: style.border_color,
-            text_color: style.text_color,
-            corner_radius: style.corner_radius,
-            border_width: style.border_width,
-            shadow_blur: style.shadow_blur,
+            ..style.0
         }
     }
 
@@ -220,27 +200,16 @@ pub trait ElementSink {
 }
 
 #[derive(Copy, Clone)]
-pub struct Style {
-    id: u64,
-    layout_flags: u32,
-    width: u16,
-    height: u16,
-    padding: [u16; 4],
-    gap: u16,
-    font_size: u16,
-    bg_color: u32,
-    border_color: u32,
-    text_color: u32,
-    corner_radius: u16,
-    border_width: u8,
-    shadow_blur: u8,
-}
+pub struct Style(UiElement);
 
 impl Style {
     pub const fn new() -> Self {
-        Self {
+        Self(UiElement {
             id: 0,
+            parent_idx: 0,
             layout_flags: 0,
+            text_offset: 0,
+            text_len: 0,
             width: 0,
             height: 0,
             padding: [0; 4],
@@ -252,102 +221,132 @@ impl Style {
             corner_radius: 0,
             border_width: 0,
             shadow_blur: 0,
-        }
+        })
     }
 
     pub const fn row(mut self) -> Self {
-        self.layout_flags = (self.layout_flags & !LAYOUT_COL) | LAYOUT_ROW;
+        self.0.layout_flags = (self.0.layout_flags & !LAYOUT_COL) | LAYOUT_ROW;
         self
     }
 
     pub const fn col(mut self) -> Self {
-        self.layout_flags = (self.layout_flags & !LAYOUT_ROW) | LAYOUT_COL;
+        self.0.layout_flags = (self.0.layout_flags & !LAYOUT_ROW) | LAYOUT_COL;
         self
     }
 
     pub const fn wrap(mut self) -> Self {
-        self.layout_flags |= LAYOUT_WRAP;
+        self.0.layout_flags |= LAYOUT_WRAP;
         self
     }
 
     pub const fn expand_w(mut self) -> Self {
-        self.layout_flags |= LAYOUT_EXPAND_W;
+        self.0.layout_flags |= LAYOUT_EXPAND_W;
         self
     }
 
     pub const fn expand_h(mut self) -> Self {
-        self.layout_flags |= LAYOUT_EXPAND_H;
+        self.0.layout_flags |= LAYOUT_EXPAND_H;
         self
     }
 
     pub const fn center_main(mut self) -> Self {
-        self.layout_flags |= ALIGN_CENTER_MAIN;
+        self.0.layout_flags |= ALIGN_CENTER_MAIN;
         self
     }
 
     pub const fn center_cross(mut self) -> Self {
-        self.layout_flags |= ALIGN_CENTER_CROSS;
+        self.0.layout_flags |= ALIGN_CENTER_CROSS;
+        self
+    }
+
+    pub const fn overlay(mut self) -> Self {
+        self.0.layout_flags |= LAYOUT_OVERLAY;
+        self
+    }
+
+    pub const fn anchor_right(mut self) -> Self {
+        self.0.layout_flags |= ANCHOR_RIGHT;
+        self
+    }
+
+    pub const fn anchor_bottom(mut self) -> Self {
+        self.0.layout_flags |= ANCHOR_BOTTOM;
+        self
+    }
+
+    pub const fn anchor_center_x(mut self) -> Self {
+        self.0.layout_flags |= ANCHOR_CENTER_X;
+        self
+    }
+
+    pub const fn anchor_center_y(mut self) -> Self {
+        self.0.layout_flags |= ANCHOR_CENTER_Y;
+        self
+    }
+
+    pub const fn anchor_center(mut self) -> Self {
+        self.0.layout_flags |= ANCHOR_CENTER_X | ANCHOR_CENTER_Y;
         self
     }
 
     pub const fn w(mut self, px: u16) -> Self {
-        self.width = px;
+        self.0.width = px;
         self
     }
 
     pub const fn h(mut self, px: u16) -> Self {
-        self.height = px;
+        self.0.height = px;
         self
     }
 
     pub const fn pad(mut self, px: u16) -> Self {
-        self.padding = [px; 4];
+        self.0.padding = [px; 4];
         self
     }
 
     pub const fn pad_xy(mut self, x: u16, y: u16) -> Self {
-        self.padding = [y, x, y, x];
+        self.0.padding = [y, x, y, x];
         self
     }
 
     pub const fn gap(mut self, px: u16) -> Self {
-        self.gap = px;
+        self.0.gap = px;
         self
     }
 
     pub const fn font(mut self, px: u16) -> Self {
-        self.font_size = px;
+        self.0.font_size = px;
         self
     }
 
     pub const fn bg(mut self, rgba: u32) -> Self {
-        self.bg_color = rgba;
+        self.0.bg_color = rgba;
         self
     }
 
     pub const fn border(mut self, rgba: u32, px: u8) -> Self {
-        self.border_color = rgba;
-        self.border_width = px;
+        self.0.border_color = rgba;
+        self.0.border_width = px;
         self
     }
 
     pub const fn text_color(mut self, rgba: u32) -> Self {
-        self.text_color = rgba;
+        self.0.text_color = rgba;
         self
     }
 
     pub const fn radius(mut self, px: u16) -> Self {
-        self.corner_radius = px;
+        self.0.corner_radius = px;
         self
     }
 
     pub const fn shadow(mut self, px: u8) -> Self {
-        self.shadow_blur = px;
+        self.0.shadow_blur = px;
         self
     }
 
     pub const fn id(mut self, id: u64) -> Self {
-        self.id = id;
+        self.0.id = id;
         self
     }
 }
@@ -396,6 +395,13 @@ impl Theme {
         warning: MOCHA_YELLOW,
         danger: MOCHA_RED,
     };
+
+    pub fn pick_tone_color(&self, tone: Tone) -> u32 {
+        match tone {
+            Tone::Warning => self.warning,
+            Tone::Danger => self.danger,
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -405,7 +411,7 @@ pub enum Variant {
     Ghost,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Tone {
     Warning,
     Danger,
@@ -423,6 +429,10 @@ pub const fn id_idx(name: &str, idx: u32) -> u64 {
 
 pub const fn id_mix(parent_id: u64, child_id: u64) -> u64 {
     replace_zero(hash_fnv1a_64(parent_id, &child_id.to_le_bytes()))
+}
+
+pub const fn with_alpha(rgba: u32, alpha: u8) -> u32 {
+    (rgba & 0xFFFF_FF00) | alpha as u32
 }
 
 const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {

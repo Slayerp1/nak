@@ -15,6 +15,7 @@ pub(super) struct Gpu {
     pub(super) queue_family: u32,
     pub(super) timestamp_valid_bits: u32,
     pub(super) timestamp_period: f32,
+    device_type: vk::PhysicalDeviceType,
 }
 
 pub(super) struct DebugMessenger {
@@ -48,24 +49,23 @@ pub(super) fn find_gpu(instance: &Instance) -> Result<Gpu, RendererError> {
         .map_err(fail_in("vkEnumeratePhysicalDevices"))?;
     devices
         .into_iter()
-        .filter(|&device| supports_requirements(instance, device))
         .filter_map(|physical_device| {
+            let properties = unsafe { instance.get_physical_device_properties(physical_device) };
+            if !supports_requirements(instance, physical_device, &properties) {
+                return None;
+            }
             let families =
                 unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
             let queue_family = find_graphics_queue_family(&families)?;
-            let properties = unsafe { instance.get_physical_device_properties(physical_device) };
             Some(Gpu {
                 physical_device,
                 queue_family: queue_family as u32,
                 timestamp_valid_bits: families[queue_family].timestamp_valid_bits,
                 timestamp_period: properties.limits.timestamp_period,
+                device_type: properties.device_type,
             })
         })
-        .min_by_key(|gpu| {
-            let properties =
-                unsafe { instance.get_physical_device_properties(gpu.physical_device) };
-            rank_device_type(properties.device_type)
-        })
+        .min_by_key(|gpu| rank_device_type(gpu.device_type))
         .ok_or(RendererError::NoSuitableGpu)
 }
 
@@ -290,8 +290,11 @@ pub(super) fn fail_in(call: &'static str) -> impl FnOnce(vk::Result) -> Renderer
     move |result| RendererError::Vulkan { call, result }
 }
 
-fn supports_requirements(instance: &Instance, device: vk::PhysicalDevice) -> bool {
-    let properties = unsafe { instance.get_physical_device_properties(device) };
+fn supports_requirements(
+    instance: &Instance,
+    device: vk::PhysicalDevice,
+    properties: &vk::PhysicalDeviceProperties,
+) -> bool {
     if properties.api_version < vk::API_VERSION_1_3 {
         return false;
     }

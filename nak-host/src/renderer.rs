@@ -17,7 +17,9 @@ use winit::window::Window;
 
 use crate::atlas::PIXELS;
 use crate::os_startup::StartupTimer;
+use crate::view::calculate_elapsed_us;
 use nak_abi::GpuPrimitive;
+use nak_ui::Theme;
 #[cfg(test)]
 pub(crate) use offscreen::read_validation_message_count;
 use vulkan_setup::{
@@ -44,12 +46,12 @@ const SURFACE_EXTENSIONS: [&CStr; 3] = [
 ];
 const PUSH_CONSTANT_BYTES: u32 = size_of::<PushConstants>() as u32;
 const FRAMES_IN_FLIGHT: usize = 2;
-const RING_SLOT_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const RING_SLOT_BYTES: usize = 4 * 1024 * 1024;
 const RING_SLOT_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
 const ATLAS_SLOT_BYTES: usize = 2 * 1024 * 1024;
 const TIMESTAMPS_PER_SLOT: u32 = 2;
 const PIPELINE_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
-pub(crate) const CLEAR_RGBA: [u8; 4] = [0x11, 0x11, 0x1B, 0xFF];
+pub(crate) const CLEAR_RGBA: [u8; 4] = Theme::MOCHA.bg.to_be_bytes();
 const CLEAR_COLOR: [f32; 4] = [
     CLEAR_RGBA[0] as f32 / 255.0,
     CLEAR_RGBA[1] as f32 / 255.0,
@@ -93,11 +95,9 @@ impl fmt::Display for RendererError {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FrameOutcome {
     Presented,
     SwapchainOutOfDate,
-    Minimized,
 }
 
 pub struct FrameSlot<'a> {
@@ -163,7 +163,7 @@ impl VulkanBase {
         let debug = if validation {
             let loader = ext::debug_utils::Instance::new(&entry, &instance);
             let messenger =
-                unsafe { loader.create_debug_utils_messenger(&build_messenger_info(), None) }
+                unsafe { loader.create_debug_utils_messenger(&instance_messenger, None) }
                     .map_err(fail_in("vkCreateDebugUtilsMessengerEXT"))?;
             Some(DebugMessenger { loader, messenger })
         } else {
@@ -203,12 +203,16 @@ impl VulkanBase {
             PIXELS.len() + FRAMES_IN_FLIGHT * ATLAS_SLOT_BYTES,
         )?;
         timer.mark("buffers_mapped");
+        // @SAFETY Both mappings are at least the size written, and PIXELS.len() is at most atlas.size
+        unsafe { ptr::copy_nonoverlapping(PIXELS.as_ptr(), atlas.mapped.as_ptr(), PIXELS.len()) };
+        timer.mark("pixels_copied");
         unsafe {
             ring.mapped.write_bytes(0, ring.size);
-            atlas.mapped.write_bytes(0, atlas.size);
+            atlas
+                .mapped
+                .add(PIXELS.len())
+                .write_bytes(0, atlas.size - PIXELS.len());
         }
-        timer.mark("buffers_zeroed");
-        unsafe { ptr::copy_nonoverlapping(PIXELS.as_ptr(), atlas.mapped.as_ptr(), PIXELS.len()) };
         timer.mark("buffers_ready");
 
         let pool_info = vk::CommandPoolCreateInfo::default()
@@ -485,6 +489,16 @@ impl Renderer {
         self.record_submit_us
     }
 
+    pub fn get_present_mode_name(&self) -> &'static str {
+        match self.present_mode {
+            vk::PresentModeKHR::MAILBOX => "MAILBOX",
+            vk::PresentModeKHR::FIFO => "FIFO",
+            vk::PresentModeKHR::IMMEDIATE => "IMMEDIATE",
+            vk::PresentModeKHR::FIFO_RELAXED => "FIFO_RELAXED",
+            _ => "other",
+        }
+    }
+
     pub fn begin_frame(&mut self) -> Result<Option<FrameSlot<'_>>, RendererError> {
         if self.swapchain_is_stale {
             self.recreate_swapchain()?;
@@ -559,7 +573,7 @@ impl Renderer {
                 .device
                 .queue_submit2(self.base.queue, &[submit], vk::Fence::null())
                 .map_err(fail_in("vkQueueSubmit2"))?;
-            self.record_submit_us = record_started.elapsed().as_secs_f64() * 1e6;
+            self.record_submit_us = calculate_elapsed_us(record_started);
             self.timestamps_pending[slot] = self.base.timestamps.is_some();
             self.frame += 1;
 

@@ -3,7 +3,10 @@ use std::time::Instant;
 
 use winit::raw_window_handle::RawWindowHandle;
 
-pub use os::show_startup_failure;
+pub use os::show_failure;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("nak builds for Windows and Linux");
 
 const IMPLICIT_LAYER_VARIABLES: [&str; 3] = [
     "VK_LOADER_LAYERS_DISABLE",
@@ -102,7 +105,7 @@ mod os {
     const FILETIME_TICKS_PER_MS: f64 = 10_000.0;
 
     #[cfg(not(debug_assertions))]
-    pub fn show_startup_failure(message: &str) {
+    pub fn show_failure(message: &str) {
         let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
         let caption: Vec<u16> = "nak".encode_utf16().chain([0]).collect();
         unsafe {
@@ -116,7 +119,7 @@ mod os {
     }
 
     #[cfg(debug_assertions)]
-    pub fn show_startup_failure(_message: &str) {}
+    pub fn show_failure(_message: &str) {}
 
     pub(super) unsafe fn prepare() {}
 
@@ -186,7 +189,7 @@ mod os {
     ];
     const STAT_FIELDS_BEFORE_START_TIME: usize = 19;
 
-    pub fn show_startup_failure(_message: &str) {}
+    pub fn show_failure(_message: &str) {}
 
     pub(super) unsafe fn prepare() {
         grow_file_table();
@@ -284,13 +287,13 @@ mod os {
         if Path::new("/sys/module/nvidia").exists() {
             kernel_drivers.insert("nvidia".to_owned());
         }
-        let known: HashSet<&str> = VULKAN_DRIVERS_BY_KERNEL_DRIVER
-            .iter()
-            .flat_map(|(_, needed)| needed.iter().copied())
-            .collect();
         kernel_drivers
             .iter()
-            .all(|kernel_driver| known.contains(kernel_driver.as_str()))
+            .all(|kernel_driver| {
+                VULKAN_DRIVERS_BY_KERNEL_DRIVER
+                    .iter()
+                    .any(|(_, needed)| needed.contains(&kernel_driver.as_str()))
+            })
             .then_some(kernel_drivers)
     }
 }

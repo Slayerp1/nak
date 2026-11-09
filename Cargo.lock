@@ -687,6 +687,7 @@ dependencies = [
  "libc",
  "nak-abi",
  "nak-pack",
+ "nak-ui",
  "skrifa",
  "windows-sys 0.61.2",
  "winit",

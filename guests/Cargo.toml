@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["hello", "stress"]
+members = ["hang", "hello", "stress"]
 
 [profile.release]
 opt-level = 3

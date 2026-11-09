@@ -1,13 +1,17 @@
 #![forbid(unsafe_code)]
 
+use core::fmt;
 use core::hint::cold_path;
+use core::ops::ControlFlow;
 
 use crate::sandbox::GuestArena;
 use nak_abi::{
-    ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, GpuPrimitive, LAYOUT_COL, LAYOUT_EXPAND_H,
-    LAYOUT_EXPAND_W, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, MAX_FRAME_ARENA_SIZE,
-    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, UiElement,
+    ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
+    ANCHOR_RIGHT, GpuPrimitive, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_OVERLAY,
+    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, UiElement,
 };
+use nak_ui::{ElementSink, Ui};
 
 const _: () = assert!(
     (MAX_FRAME_ARENA_SIZE as i64) * (i32::MAX as i64) < i64::MAX / 4,
@@ -189,6 +193,7 @@ struct LayoutNodeScratch {
 pub struct LayoutSolveResult {
     pub hot_id: u64,
     pub emitted_primitives: usize,
+    pub dropped_primitives: usize,
 }
 
 /// Host-side 5-Pass Clay-style Layout Solver.
@@ -208,6 +213,18 @@ impl LayoutSolver {
 
     pub fn elements(&self) -> &[UiElement] {
         &self.elements
+    }
+
+    pub fn clear(&mut self) {
+        self.elements.clear();
+        self.snap_text_offsets.clear();
+        self.text_scratch.clear();
+        self.frame_bytes_used = 0;
+    }
+
+    pub fn begin_host_frame(&mut self, hot_id: u64, clicked_id: u64) -> Ui<&mut LayoutSolver> {
+        self.clear();
+        Ui::new(self, hot_id, clicked_id)
     }
 
     /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags and every slice, and copies the UTF-8 text into Host memory.
@@ -248,11 +265,9 @@ impl LayoutSolver {
     ) -> Result<LayoutSolveResult, LayoutError> {
         let n = self.elements.len();
         let mut written = 0usize;
+        let mut dropped = 0usize;
         if n == 0 {
-            return Ok(LayoutSolveResult {
-                hot_id: 0,
-                emitted_primitives: 0,
-            });
+            return Ok(LayoutSolveResult::default());
         }
 
         let viewport_w = (view_rect.max_x as i64 - view_rect.min_x as i64).max(0);
@@ -267,41 +282,43 @@ impl LayoutSolver {
         for i in (0..n).rev() {
             let elem = self.elements[i];
             let flags = elem.layout_flags;
-            let is_row = (flags & LAYOUT_ROW) != 0;
-            let is_wrap = (flags & LAYOUT_WRAP) != 0;
-            let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
-            let gap = elem.gap as i64;
-
-            let child_content_w = if is_row && !is_wrap {
-                self.scratch[i].used_child_w + (self.scratch[i].child_count - 1).max(0) * gap
-            } else {
-                self.scratch[i].max_child_w
-            };
-
-            let text_w = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
-                (elem.bg_color & 0xFFFF) as i64
-            } else if elem.text_len > 0 {
-                let mut max_w = 0i64;
-                for_each_text_line(
-                    self.element_text(i),
-                    elem.font_size.max(1),
-                    None,
-                    atlas,
-                    |_, w_px| max_w = max_w.max(w_px),
-                );
-                max_w
-            } else {
-                0
-            };
 
             let w = if elem.width > 0 {
                 elem.width as i64
             } else {
+                let is_row = (flags & LAYOUT_ROW) != 0;
+                let is_wrap = (flags & LAYOUT_WRAP) != 0;
+                let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
+                let gap = elem.gap as i64;
+                let child_content_w = if is_row && !is_wrap {
+                    self.scratch[i].used_child_w + (self.scratch[i].child_count - 1).max(0) * gap
+                } else {
+                    self.scratch[i].max_child_w
+                };
+                let text_w = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
+                    (elem.bg_color & 0xFFFF) as i64
+                } else if elem.text_len > 0 {
+                    let mut max_w = 0i64;
+                    for_each_text_line(
+                        self.element_text(i),
+                        elem.font_size.max(1),
+                        None,
+                        true,
+                        atlas,
+                        |_, w_px| {
+                            max_w = max_w.max(w_px);
+                            ControlFlow::Continue(())
+                        },
+                    );
+                    max_w
+                } else {
+                    0
+                };
                 child_content_w.max(text_w) + pad_h
             };
             self.scratch[i].w = w;
 
-            if i > 0 {
+            if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
                 let p = elem.parent_idx as usize;
                 // @INVARIANT: Iterating in reverse (`N - 1` down to `1`) and prepending `i` to
                 // `scratch[p].first_child` constructs the forward sibling list (`c_1 -> c_k`).
@@ -331,7 +348,10 @@ impl LayoutSolver {
             } else if (flags & LAYOUT_EXPAND_W) != 0 {
                 let p = elem.parent_idx as usize;
                 let p_flags = self.elements[p].layout_flags;
-                if (p_flags & LAYOUT_ROW) != 0 && (p_flags & LAYOUT_WRAP) == 0 {
+                if (flags & LAYOUT_OVERLAY) == 0
+                    && (p_flags & LAYOUT_ROW) != 0
+                    && (p_flags & LAYOUT_WRAP) == 0
+                {
                     // @INVARIANT: `w[i]` was already included in `scratch[p].used_child_w` during
                     // Pass 1, so `w[i] += share` preserves both intrinsic min width and pixel sum.
                     let count = self.scratch[p].remaining_expand_w_count;
@@ -360,78 +380,67 @@ impl LayoutSolver {
         for i in (0..n).rev() {
             let elem = self.elements[i];
             let flags = elem.layout_flags;
-            let is_row = (flags & LAYOUT_ROW) != 0;
-            let is_wrap = (flags & LAYOUT_WRAP) != 0;
-            let pad_v = (elem.padding[0] as i64) + (elem.padding[2] as i64);
-            let gap = elem.gap as i64;
-            let inner_w = self.scratch[i].inner_w;
-
-            let child_content_h = if is_row && is_wrap {
-                // Walk the intrusive forward child list (`c_1 -> c_k`, sentinel `0`) using the
-                // exact same greedy line-break rule as Pass 4.
-                let mut line_w = 0i64;
-                let mut line_max_h = 0i64;
-                let mut line_items = 0u32;
-                let mut wrapped_h = 0i64;
-
-                let mut c = self.scratch[i].first_child;
-                while c != 0 {
-                    let c_idx = c as usize;
-                    let cw = self.scratch[c_idx].w;
-                    let ch = self.scratch[c_idx].h;
-                    if line_items > 0 && line_w + gap + cw > inner_w {
-                        wrapped_h += line_max_h + gap;
-                        line_w = cw;
-                        line_max_h = ch;
-                        line_items = 1;
-                    } else {
-                        if line_items > 0 {
-                            line_w += gap;
-                        }
-                        line_w += cw;
-                        line_max_h = line_max_h.max(ch);
-                        line_items += 1;
-                    }
-                    c = self.scratch[c_idx].next_sibling;
-                }
-                if line_items > 0 {
-                    wrapped_h += line_max_h;
-                }
-                wrapped_h
-            } else if is_row {
-                self.scratch[i].max_child_h
-            } else {
-                self.scratch[i].used_child_h + (self.scratch[i].child_count - 1).max(0) * gap
-            };
-
-            let text_h = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
-                (elem.bg_color >> 16) as i64
-            } else if elem.text_len > 0 {
-                let font_size = elem.font_size.max(1);
-                let wrap_limit = if is_wrap { Some(inner_w) } else { None };
-                let mut lines = 0i64;
-                for_each_text_line(
-                    self.element_text(i),
-                    font_size,
-                    wrap_limit,
-                    atlas,
-                    |_, _| {
-                        lines += 1;
-                    },
-                );
-                lines * (atlas.line_height(font_size) as i64)
-            } else {
-                0
-            };
 
             let h = if elem.height > 0 {
                 elem.height as i64
             } else {
+                let is_row = (flags & LAYOUT_ROW) != 0;
+                let is_wrap = (flags & LAYOUT_WRAP) != 0;
+                let pad_v = (elem.padding[0] as i64) + (elem.padding[2] as i64);
+                let gap = elem.gap as i64;
+                let inner_w = self.scratch[i].inner_w;
+                let child_content_h = if is_row && is_wrap {
+                    // Walk the intrusive forward child list (`c_1 -> c_k`, sentinel `0`) using the
+                    // exact same greedy line-break rule as Pass 4.
+                    let mut line_w = 0i64;
+                    let mut line_max_h = 0i64;
+                    let mut line_items = 0u32;
+                    let mut wrapped_h = 0i64;
+
+                    let mut c = self.scratch[i].first_child;
+                    while c != 0 {
+                        let c_idx = c as usize;
+                        let cw = self.scratch[c_idx].w;
+                        let ch = self.scratch[c_idx].h;
+                        if line_items > 0 && line_w + gap + cw > inner_w {
+                            wrapped_h += line_max_h + gap;
+                            line_w = cw;
+                            line_max_h = ch;
+                            line_items = 1;
+                        } else {
+                            if line_items > 0 {
+                                line_w += gap;
+                            }
+                            line_w += cw;
+                            line_max_h = line_max_h.max(ch);
+                            line_items += 1;
+                        }
+                        c = self.scratch[c_idx].next_sibling;
+                    }
+                    if line_items > 0 {
+                        wrapped_h += line_max_h;
+                    }
+                    wrapped_h
+                } else if is_row {
+                    self.scratch[i].max_child_h
+                } else {
+                    self.scratch[i].used_child_h + (self.scratch[i].child_count - 1).max(0) * gap
+                };
+                let text_h = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
+                    (elem.bg_color >> 16) as i64
+                } else if elem.text_len > 0 {
+                    let font_size = elem.font_size.max(1);
+                    let wrap_limit = if is_wrap { Some(inner_w) } else { None };
+                    count_text_lines(self.element_text(i), font_size, wrap_limit, atlas)
+                        * (atlas.line_height(font_size) as i64)
+                } else {
+                    0
+                };
                 child_content_h.max(text_h) + pad_v
             };
             self.scratch[i].h = h;
 
-            if i > 0 {
+            if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
                 let p = elem.parent_idx as usize;
                 self.scratch[p].used_child_h += h;
                 self.scratch[p].max_child_h = self.scratch[p].max_child_h.max(h);
@@ -458,7 +467,7 @@ impl LayoutSolver {
             } else if (flags & LAYOUT_EXPAND_H) != 0 {
                 let p = elem.parent_idx as usize;
                 let p_flags = self.elements[p].layout_flags;
-                if (p_flags & LAYOUT_ROW) == 0 {
+                if (flags & LAYOUT_OVERLAY) == 0 && (p_flags & LAYOUT_ROW) == 0 {
                     let count = self.scratch[p].remaining_expand_h_count;
                     if count > 0 {
                         let share = self.scratch[p].remaining_free_h / count;
@@ -466,7 +475,7 @@ impl LayoutSolver {
                         self.scratch[p].remaining_free_h -= share;
                         self.scratch[p].remaining_expand_h_count -= 1;
                     }
-                } else if (p_flags & LAYOUT_WRAP) == 0 {
+                } else if (flags & LAYOUT_OVERLAY) != 0 || (p_flags & LAYOUT_WRAP) == 0 {
                     self.scratch[i].h = self.scratch[i].h.max(self.scratch[p].inner_h);
                 }
             }
@@ -488,7 +497,28 @@ impl LayoutSolver {
                 let cw = self.scratch[i].w;
                 let ch = self.scratch[i].h;
 
-                if p_is_row && p_is_wrap {
+                if (flags & LAYOUT_OVERLAY) != 0 {
+                    let p_inner_x = self.scratch[p].x + (p_elem.padding[3] as i64);
+                    let p_inner_y = self.scratch[p].y + (p_elem.padding[0] as i64);
+                    let free_w = (self.scratch[p].inner_w - cw).max(0);
+                    let free_h = (self.scratch[p].inner_h - ch).max(0);
+                    let anchor_x = if (flags & ANCHOR_CENTER_X) != 0 {
+                        free_w / 2
+                    } else if (flags & ANCHOR_RIGHT) != 0 {
+                        free_w
+                    } else {
+                        0
+                    };
+                    let anchor_y = if (flags & ANCHOR_CENTER_Y) != 0 {
+                        free_h / 2
+                    } else if (flags & ANCHOR_BOTTOM) != 0 {
+                        free_h
+                    } else {
+                        0
+                    };
+                    self.scratch[i].x = p_inner_x + anchor_x;
+                    self.scratch[i].y = p_inner_y + anchor_y;
+                } else if p_is_row && p_is_wrap {
                     let p_inner_start_x = self.scratch[p].x + (p_elem.padding[3] as i64);
                     if self.scratch[p].line_items > 0
                         && self.scratch[p].line_w + p_gap + cw > self.scratch[p].inner_w
@@ -577,6 +607,9 @@ impl LayoutSolver {
             if elem.id != 0 && !self_clip.is_empty() && self_clip.contains(mouse_x, mouse_y) {
                 hot_id = elem.id;
             }
+            if out_primitives.is_empty() {
+                continue;
+            }
 
             // Step 4E: Viewport Culling & `GpuPrimitive` Emission.
             if w > 0 && h > 0 && !parent_clip.is_empty() {
@@ -595,9 +628,10 @@ impl LayoutSolver {
                         h + shadow_pad * 2,
                     );
 
-                    if written < out_primitives.len()
-                        && !parent_clip.intersect(expanded_box).is_empty()
-                    {
+                    let is_visible = !parent_clip.intersect(expanded_box).is_empty();
+                    if is_visible && written == out_primitives.len() {
+                        dropped += 1;
+                    } else if is_visible {
                         let (kind, atlas_offset) = if is_rgba_buf {
                             let Some(arena) = arena else {
                                 cold_path();
@@ -659,13 +693,8 @@ impl LayoutSolver {
                 };
 
                 let text = self.element_text(i);
-                let mut total_lines = 0i64;
-                if center_v {
-                    for_each_text_line(text, font_size, wrap_limit, atlas, |_, _| {
-                        total_lines += 1;
-                    });
-                }
                 let base_y_offset = if center_v {
+                    let total_lines = count_text_lines(text, font_size, wrap_limit, atlas);
                     (inner_h - total_lines * line_h).max(0) / 2
                 } else {
                     0
@@ -682,66 +711,77 @@ impl LayoutSolver {
                 let text_color = elem.text_color;
 
                 let mut line_idx = 0i64;
-                for_each_text_line(text, font_size, wrap_limit, atlas, |line_str, line_w_px| {
-                    let line_top_y = text_origin_y + line_idx * line_h;
-                    let line_bottom_y = line_top_y + line_h;
-                    line_idx += 1;
+                for_each_text_line(
+                    text,
+                    font_size,
+                    wrap_limit,
+                    center_h,
+                    atlas,
+                    |line_str, line_w_px| {
+                        let line_top_y = text_origin_y + line_idx * line_h;
+                        let line_bottom_y = line_top_y + line_h;
+                        line_idx += 1;
 
-                    if line_bottom_y <= self_clip.min_y as i64
-                        || line_top_y >= self_clip.max_y as i64
-                    {
-                        return;
-                    }
+                        if line_top_y >= self_clip.max_y as i64 {
+                            return ControlFlow::Break(());
+                        }
+                        if line_bottom_y <= self_clip.min_y as i64 {
+                            return ControlFlow::Continue(());
+                        }
 
-                    let line_start_x = if center_h {
-                        text_origin_x + (inner_w - line_w_px).max(0) / 2
-                    } else {
-                        text_origin_x
-                    };
-                    let baseline_y = line_top_y + ascent;
-                    let mut pen_x_26_6 = 0i64;
+                        let line_start_x = if center_h {
+                            text_origin_x + (inner_w - line_w_px).max(0) / 2
+                        } else {
+                            text_origin_x
+                        };
+                        let baseline_y = line_top_y + ascent;
+                        let mut pen_x_26_6 = 0i64;
 
-                    for ch in line_str.chars() {
-                        let phase = ((pen_x_26_6 >> 4) & 3) as u8;
-                        let m = atlas.glyph_metrics(ch, font_size, phase);
-                        let gx = line_start_x + (pen_x_26_6 >> 6) + (m.bearing_x as i64);
-                        let gy = baseline_y - (m.bearing_y as i64);
-                        pen_x_26_6 += m.advance_26_6 as i64;
+                        for ch in line_str.chars() {
+                            let phase = ((pen_x_26_6 >> 4) & 3) as u8;
+                            let m = atlas.glyph_metrics(ch, font_size, phase);
+                            let gx = line_start_x + (pen_x_26_6 >> 6) + (m.bearing_x as i64);
+                            let gy = baseline_y - (m.bearing_y as i64);
+                            pen_x_26_6 += m.advance_26_6 as i64;
 
-                        if m.width > 0 && m.height > 0 {
-                            let gw = m.width as i64;
-                            let gh = m.height as i64;
-                            if written < out_primitives.len()
-                                && !self_clip
+                            if m.width > 0 && m.height > 0 {
+                                let gw = m.width as i64;
+                                let gh = m.height as i64;
+                                let is_visible = !self_clip
                                     .intersect(ClipRect::from_rect_i64(gx, gy, gw, gh))
-                                    .is_empty()
-                            {
-                                out_primitives[written] = GpuPrimitive {
-                                    pos: [gx as f32, gy as f32],
-                                    size: [gw as f32, gh as f32],
-                                    bg_color: text_color,
-                                    border_color: 0,
-                                    radius: 0.0,
-                                    shadow_blur: 0.0,
-                                    clip_min_xy: clip_min_packed,
-                                    clip_max_xy: clip_max_packed,
-                                    kind_and_offset: GpuPrimitive::pack_kind_and_offset(
-                                        PRIM_KIND_GLYPH_GRAY,
-                                        m.atlas_offset,
-                                    ),
-                                    border_width: 0.0,
-                                };
-                                written += 1;
+                                    .is_empty();
+                                if is_visible && written == out_primitives.len() {
+                                    dropped += 1;
+                                } else if is_visible {
+                                    out_primitives[written] = GpuPrimitive {
+                                        pos: [gx as f32, gy as f32],
+                                        size: [gw as f32, gh as f32],
+                                        bg_color: text_color,
+                                        border_color: 0,
+                                        radius: 0.0,
+                                        shadow_blur: 0.0,
+                                        clip_min_xy: clip_min_packed,
+                                        clip_max_xy: clip_max_packed,
+                                        kind_and_offset: GpuPrimitive::pack_kind_and_offset(
+                                            PRIM_KIND_GLYPH_GRAY,
+                                            m.atlas_offset,
+                                        ),
+                                        border_width: 0.0,
+                                    };
+                                    written += 1;
+                                }
                             }
                         }
-                    }
-                });
+                        ControlFlow::Continue(())
+                    },
+                );
             }
         }
 
         Ok(LayoutSolveResult {
             hot_id,
             emitted_primitives: written,
+            dropped_primitives: dropped,
         })
     }
 
@@ -848,6 +888,46 @@ impl LayoutSolver {
     }
 }
 
+impl ElementSink for &mut LayoutSolver {
+    fn write_element(&mut self, element: UiElement) -> bool {
+        self.elements.push(element);
+        self.snap_text_offsets.push(element.text_offset);
+        true
+    }
+
+    fn write_text(&mut self, element: &mut UiElement, text: &str) -> bool {
+        element.text_offset = self.text_scratch.len() as u32;
+        element.text_len = text.len() as u32;
+        self.text_scratch.push_str(text);
+        true
+    }
+
+    fn write_text_fmt(&mut self, element: &mut UiElement, args: fmt::Arguments<'_>) -> bool {
+        let start = self.text_scratch.len();
+        let written = fmt::write(&mut self.text_scratch, args).is_ok();
+        element.text_offset = start as u32;
+        element.text_len = (self.text_scratch.len() - start) as u32;
+        written
+    }
+}
+
+fn count_text_lines(
+    text: &str,
+    font_size: u16,
+    wrap_limit: Option<i64>,
+    atlas: &impl FontAtlas,
+) -> i64 {
+    if wrap_limit.is_none() {
+        return 1 + text.bytes().filter(|&byte| byte == b'\n').count() as i64;
+    }
+    let mut lines = 0i64;
+    for_each_text_line(text, font_size, wrap_limit, false, atlas, |_, _| {
+        lines += 1;
+        ControlFlow::Continue(())
+    });
+    lines
+}
+
 // @INVARIANT: Passes 1, 3, and 4 all use `for_each_text_line` with the identical `26.6` fixed-point
 // advance accumulator (`(pen_x_26_6 + 63) >> 6`) so subpixel advances (`0.25 px`, `0.50 px`, `0.75 px`)
 // never cause Pass 4 glyph positions to diverge from Pass 1/3 box widths or line-break points.
@@ -855,22 +935,29 @@ fn for_each_text_line<'a>(
     text: &'a str,
     font_size: u16,
     max_width_px: Option<i64>,
+    need_width: bool,
     atlas: &impl FontAtlas,
-    mut on_line: impl FnMut(&'a str, i64),
+    mut on_line: impl FnMut(&'a str, i64) -> ControlFlow<()>,
 ) {
     for para in text.split('\n') {
         let Some(limit_px) = max_width_px else {
             let mut pen_x_26_6 = 0i64;
-            for ch in para.chars() {
-                let phase = ((pen_x_26_6 >> 4) & 3) as u8;
-                pen_x_26_6 += atlas.glyph_metrics(ch, font_size, phase).advance_26_6 as i64;
+            if need_width {
+                for ch in para.chars() {
+                    let phase = ((pen_x_26_6 >> 4) & 3) as u8;
+                    pen_x_26_6 += atlas.glyph_metrics(ch, font_size, phase).advance_26_6 as i64;
+                }
             }
-            on_line(para, (pen_x_26_6 + 63) >> 6);
+            if on_line(para, (pen_x_26_6 + 63) >> 6).is_break() {
+                return;
+            }
             continue;
         };
 
         if para.is_empty() {
-            on_line("", 0);
+            if on_line("", 0).is_break() {
+                return;
+            }
             continue;
         }
 
@@ -912,10 +999,14 @@ fn for_each_text_line<'a>(
             }
 
             if let Some((emit_end, width_px, next_start)) = split_at {
-                on_line(&rem[..emit_end], width_px);
+                if on_line(&rem[..emit_end], width_px).is_break() {
+                    return;
+                }
                 rem = &rem[next_start..];
             } else {
-                on_line(rem, (line_pen_26_6 + 63) >> 6);
+                if on_line(rem, (line_pen_26_6 + 63) >> 6).is_break() {
+                    return;
+                }
                 break;
             }
         }
@@ -940,8 +1031,12 @@ pub(crate) mod tests {
     use crate::measure::measure;
     use crate::sandbox::test_support::test_header;
     use nak_abi::{FRAME_ELEMENTS_OFFSET, FrameContext, MAX_ATLAS_SIZE, NakHeader, SectionLayout};
+    use nak_ui::{Style, Variant, id};
 
     const MEASURED_FRAMES: u64 = 100;
+    const HOST_BUTTON: u64 = id("go");
+    const HOST_ROOT_BG: u32 = 0x1E1E_2EFF;
+    const HOST_TEXT_COLOR: u32 = 0xCDD6_F4FF;
     pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
 
     #[derive(Clone, Debug)]
@@ -1626,11 +1721,17 @@ pub(crate) mod tests {
         // Multi-space text wrapping preserves intermediate words ("a b") and re-measures from phase 0,
         // falling back to character-boundary wrapping when a single word exceeds `limit_px`.
         let mut lines = Vec::new();
-        for_each_text_line("a b cdefg", 10, Some(32), &atlas, |s, w| lines.push((s, w)));
+        for_each_text_line("a b cdefg", 10, Some(32), true, &atlas, |s, w| {
+            lines.push((s, w));
+            ControlFlow::Continue(())
+        });
         assert_eq!(lines, vec![("a b", 18), ("cdefg", 30)]);
 
         lines.clear();
-        for_each_text_line("a b cdefg", 10, Some(28), &atlas, |s, w| lines.push((s, w)));
+        for_each_text_line("a b cdefg", 10, Some(28), true, &atlas, |s, w| {
+            lines.push((s, w));
+            ControlFlow::Continue(())
+        });
         assert_eq!(lines, vec![("a b", 18), ("cdef", 24), ("g", 6)]);
     }
 
@@ -1682,9 +1783,130 @@ pub(crate) mod tests {
             LayoutSolveResult {
                 hot_id: 5001,
                 emitted_primitives: 5,
+                dropped_primitives: 8,
             }
         );
         assert_eq!(capped[..], prims[..5]);
+    }
+
+    // Catches a wrong offset into text_scratch, a wrong current_parent after a container closes, and a button that turns into a container plus a text.
+    #[test]
+    fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and_one_element_per_button()
+     {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        let text_style = Style::new().font(16).text_color(HOST_TEXT_COLOR);
+        ui.container(Style::new().col().pad(8).gap(4).bg(HOST_ROOT_BG), |ui| {
+            ui.container(Style::new().col().gap(4), |ui| {
+                ui.text(text_style, "first");
+                ui.text(text_style, "second");
+            });
+            ui.text_fmt(text_style, format_args!("count {}", 42));
+            ui.button(HOST_BUTTON, "Go", Variant::Secondary);
+        });
+        assert_eq!(ui.get_element_count(), 6);
+
+        let parents: Vec<u32> = solver
+            .elements()
+            .iter()
+            .map(|element| element.parent_idx)
+            .collect();
+        assert_eq!(parents, [u32::MAX, 0, 1, 1, 0, 0]);
+        let texts: Vec<&str> = (0..6).map(|index| solver.element_text(index)).collect();
+        assert_eq!(texts, ["", "", "first", "second", "count 42", "Go"]);
+        assert_eq!(solver.elements()[5].id, HOST_BUTTON);
+        let glyphs: usize = texts
+            .iter()
+            .map(|text| text.chars().filter(|ch| !ch.is_whitespace()).count())
+            .sum();
+
+        let mut atlas = DeterministicAtlas::default();
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let solved = solver
+            .solve(
+                ClipRect::from_viewport(0, 0, 400, 300),
+                0,
+                0,
+                0,
+                None,
+                &mut atlas,
+                &mut prims,
+            )
+            .unwrap();
+        assert_eq!(solved.emitted_primitives, 2 + glyphs);
+    }
+
+    // Catches an overlay that still takes space in its parent's flow, moves an in-flow sibling, or lands away from its anchored corner.
+    #[test]
+    fn overlays_leave_the_flow_untouched_and_land_at_the_inner_origin_the_center_and_the_bottom_right_corner()
+     {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        let root = Style::new()
+            .row()
+            .center_main()
+            .w(400)
+            .h(300)
+            .pad(10)
+            .gap(8)
+            .bg(HOST_ROOT_BG);
+        ui.container(root, |ui| {
+            ui.node(Style::new().overlay().expand_w().h(20).bg(HOST_ROOT_BG));
+            ui.node(Style::new().w(100).h(50).bg(HOST_ROOT_BG));
+            let centered = Style::new()
+                .col()
+                .center_main()
+                .gap(4)
+                .overlay()
+                .anchor_center()
+                .w(100)
+                .h(60)
+                .bg(HOST_ROOT_BG);
+            ui.container(centered, |ui| {
+                ui.node(Style::new().w(40).h(20).bg(HOST_ROOT_BG));
+                ui.node(Style::new().overlay().expand_h().w(20).bg(HOST_ROOT_BG));
+            });
+            ui.node(
+                Style::new()
+                    .overlay()
+                    .anchor_right()
+                    .anchor_bottom()
+                    .w(40)
+                    .h(30)
+                    .bg(HOST_ROOT_BG),
+            );
+        });
+
+        let mut atlas = DeterministicAtlas::default();
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let solved = solver
+            .solve(
+                ClipRect::from_viewport(0, 0, 400, 300),
+                0,
+                0,
+                0,
+                None,
+                &mut atlas,
+                &mut prims,
+            )
+            .unwrap();
+        assert_eq!(solved.emitted_primitives, 7);
+        let boxes: Vec<[[f32; 2]; 2]> = prims[..7]
+            .iter()
+            .map(|prim| [prim.pos, prim.size])
+            .collect();
+        assert_eq!(
+            boxes,
+            [
+                [[0.0, 0.0], [400.0, 300.0]],
+                [[10.0, 10.0], [380.0, 20.0]],
+                [[150.0, 10.0], [100.0, 50.0]],
+                [[150.0, 120.0], [100.0, 60.0]],
+                [[150.0, 140.0], [40.0, 20.0]],
+                [[150.0, 120.0], [20.0, 60.0]],
+                [[350.0, 260.0], [40.0, 30.0]],
+            ]
+        );
     }
 
     #[test]

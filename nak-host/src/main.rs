@@ -5,6 +5,7 @@ pub mod layout;
 pub mod os_startup;
 pub mod renderer;
 pub mod sandbox;
+pub mod shell;
 pub mod view;
 pub mod window;
 
@@ -26,6 +27,7 @@ use winit::event_loop::{ControlFlow, EventLoop};
 use crate::os_startup::StartupTimer;
 use crate::renderer::VulkanBase;
 use crate::sandbox::{NakInstance, verify_nak};
+use crate::shell::Shell;
 use crate::view::{View, read_symbols};
 use crate::window::{App, VulkanStartup};
 
@@ -38,14 +40,14 @@ fn main() -> ExitCode {
     unsafe { os_startup::prepare() };
     let Some(options) = parse_options(env::args_os().skip(1)) else {
         eprintln!("{USAGE}");
-        os_startup::show_startup_failure(USAGE);
+        os_startup::show_failure(USAGE);
         return ExitCode::from(USAGE_EXIT_CODE);
     };
     match run(options, timer) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("nak: {message}");
-            os_startup::show_startup_failure(&message);
+            os_startup::show_failure(&message);
             ExitCode::FAILURE
         }
     }
@@ -68,6 +70,12 @@ fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
         timer: worker_timer,
     });
     let view = View::new(image, instance, read_symbols(&options.path));
+    let file_name = options
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let shell = Shell::new(view, file_name);
 
     let event_loop = match EventLoop::new() {
         Ok(event_loop) => event_loop,
@@ -78,7 +86,7 @@ fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
     };
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::new(
-        view,
+        shell,
         worker,
         timer,
         options.present_mode,

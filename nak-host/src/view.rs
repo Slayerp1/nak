@@ -9,22 +9,10 @@ use crate::atlas::Atlas;
 use crate::layout::{ClipRect, LayoutError, LayoutSolveResult, LayoutSolver};
 use crate::sandbox::{GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use nak_abi::{FrameContext, GpuPrimitive};
+use nak_ui::Tone;
 
 const HOT_FRAME_INSTRUCTIONS: u32 = 9 * MAX_FRAME_INSTRUCTIONS / 10;
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ViewState {
-    Running { hot_frames: u32 },
-    Throttled,
-    Failed(ViewError),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ViewError {
-    Guest(GuestFault),
-    Layout(LayoutError),
-}
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct FrameTimings {
@@ -34,9 +22,22 @@ pub struct FrameTimings {
     pub solve_us: f64,
     pub elements: usize,
     pub primitives: usize,
+    pub shell_us: f64,
+    pub total_primitives: usize,
+    pub dropped_primitives: usize,
     pub record_submit_us: f64,
     pub gpu_us: f64,
     pub frame_us: f64,
+    pub present_mode: &'static str,
+}
+
+pub(crate) fn calculate_elapsed_us(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1e6
+}
+
+pub struct Banner {
+    pub tone: Tone,
+    pub text: String,
 }
 
 pub struct Symbol {
@@ -93,10 +94,6 @@ impl View {
         }
     }
 
-    pub fn get_state(&self) -> &ViewState {
-        &self.state
-    }
-
     pub fn is_running(&self) -> bool {
         matches!(self.state, ViewState::Running { .. })
     }
@@ -105,18 +102,10 @@ impl View {
         self.solver.elements().len()
     }
 
-    pub fn render_opening_frame(&mut self, context: FrameContext, timings: &mut FrameTimings) {
-        // @INVARIANT The throttle counts only frames driven by an event, so the opening frame and a Reload never count toward it
-        self.render(context, timings);
-        if self.is_running() {
-            self.state = ViewState::Running { hot_frames: 0 };
-        }
-    }
-
     pub fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
         let guest_started = Instant::now();
         let result = self.instance.run_render(context);
-        timings.guest_us = guest_started.elapsed().as_secs_f64() * 1e6;
+        timings.guest_us = calculate_elapsed_us(guest_started);
         timings.guest_instructions = result.unwrap_or(0);
         self.state = update_after_render(&self.state, result);
         if result.is_err() {
@@ -129,7 +118,7 @@ impl View {
         {
             self.state = ViewState::Failed(ViewError::Layout(error));
         }
-        timings.pass0_us = pass0_started.elapsed().as_secs_f64() * 1e6;
+        timings.pass0_us = calculate_elapsed_us(pass0_started);
     }
 
     pub fn solve(
@@ -158,19 +147,21 @@ impl View {
         })
     }
 
-    pub fn reload(
-        &mut self,
-        context: FrameContext,
-        timings: &mut FrameTimings,
-    ) -> Result<(), String> {
-        let verified = verify_nak(&self.image)
-            .map_err(|error| format!("the image no longer verifies: {error:?}"))?;
-        self.instance = NakInstance::new(&verified)
-            .map_err(|error| format!("cannot reserve the guest sandbox: {error}"))?;
-        self.solver = LayoutSolver::new();
-        self.state = ViewState::Running { hot_frames: 0 };
-        self.render_opening_frame(context, timings);
-        Ok(())
+    pub fn reload(&mut self) {
+        let instance = verify_nak(&self.image)
+            .map_err(|error| format!("the image no longer verifies: {error:?}"))
+            .and_then(|verified| {
+                NakInstance::new(&verified)
+                    .map_err(|error| format!("cannot reserve the guest sandbox: {error}"))
+            });
+        match instance {
+            Ok(instance) => {
+                self.instance = instance;
+                self.solver.clear();
+                self.state = ViewState::Running { hot_frames: 0 };
+            }
+            Err(message) => self.state = ViewState::Failed(ViewError::Sandbox(message)),
+        }
     }
 
     pub fn resume(&mut self) {
@@ -179,21 +170,34 @@ impl View {
         }
     }
 
-    pub fn format_status(&self) -> Option<String> {
-        match &self.state {
-            ViewState::Running { .. } => None,
-            ViewState::Throttled => Some(format!(
+    pub fn reset_hot_frames(&mut self) {
+        if self.is_running() {
+            self.state = ViewState::Running { hot_frames: 0 };
+        }
+    }
+
+    pub fn get_banner(&self) -> Option<Banner> {
+        let text = match &self.state {
+            ViewState::Running { .. } => return None,
+            ViewState::Throttled => format!(
                 "the guest is unresponsive, {HOT_FRAMES_BEFORE_THROTTLE} frames in a row used over 90 % of its instruction budget"
-            )),
-            ViewState::Failed(ViewError::Guest(fault)) => Some(format!(
-                "the guest stopped with {:?} at {}",
+            ),
+            ViewState::Failed(ViewError::Guest(fault)) => format!(
+                "the guest stopped with {} at {}",
                 fault.trap,
                 self.format_location(fault.pc)
-            )),
+            ),
             ViewState::Failed(ViewError::Layout(error)) => {
-                Some(format!("the guest frame fails layout with {error:?}"))
+                format!("the guest frame fails layout with {error:?}")
             }
-        }
+            ViewState::Failed(ViewError::Sandbox(message)) => message.clone(),
+        };
+        let tone = if self.state == ViewState::Throttled {
+            Tone::Warning
+        } else {
+            Tone::Danger
+        };
+        Some(Banner { tone, text })
     }
 
     fn format_location(&self, pc: u32) -> String {
@@ -207,6 +211,20 @@ impl View {
             None => format!("pc 0x{pc:08x}"),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ViewState {
+    Running { hot_frames: u32 },
+    Throttled,
+    Failed(ViewError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ViewError {
+    Guest(GuestFault),
+    Layout(LayoutError),
+    Sandbox(String),
 }
 
 fn update_after_render(state: &ViewState, result: Result<u32, GuestFault>) -> ViewState {

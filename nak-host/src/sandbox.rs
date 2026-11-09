@@ -1,3 +1,4 @@
+use core::fmt;
 use core::hint::cold_path;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
@@ -106,6 +107,23 @@ pub enum SandboxTrap {
     /// `ECALL` with this `a7`; Horizon 0 exposes no syscalls.
     UnsupportedSyscall(u32),
     OutOfFuel,
+}
+
+impl fmt::Display for SandboxTrap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MemoryAccessViolation {
+                addr,
+                size,
+                is_write,
+            } => write!(
+                f,
+                "MemoryAccessViolation {{ addr: 0x{addr:08x}, size: 0x{size:08x}, is_write: {is_write} }}"
+            ),
+            Self::InvalidCodeTarget(target) => write!(f, "InvalidCodeTarget(0x{target:08x})"),
+            _ => write!(f, "{self:?}"),
+        }
+    }
 }
 
 /// A trap plus the guest `pc` of the instruction that raised it.

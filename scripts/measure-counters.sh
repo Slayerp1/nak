@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export LC_ALL=C
 
 core="${CORE:-2}"
 filter="${1:-}"
@@ -10,7 +11,7 @@ passes=(
 )
 
 count_events() {
-    LC_ALL=C taskset -c "$core" perf stat -x $'\t' -e "$2" -o "$3" -- \
+    taskset -c "$core" perf stat -x $'\t' -e "$2" -o "$3" -- \
         "$binary" --ignored --exact "$1" --nocapture --test-threads=1
 }
 

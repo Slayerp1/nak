@@ -187,7 +187,6 @@ mod os {
         "VK_ICD_FILENAMES",
         "VK_ADD_DRIVER_FILES",
     ];
-    const STAT_FIELDS_BEFORE_START_TIME: usize = 19;
 
     pub fn show_failure(_message: &str) {}
 
@@ -199,27 +198,15 @@ mod os {
     pub(super) fn set_transitions_disabled(_hwnd: isize, _disabled: bool) {}
 
     pub(super) fn read_process_age_ms() -> f64 {
-        let Some(start_ticks) = fs::read_to_string("/proc/self/stat").ok().and_then(|stat| {
-            let (_, fields) = stat.rsplit_once(')')?;
-            fields
-                .split_whitespace()
-                .nth(STAT_FIELDS_BEFORE_START_TIME)?
-                .parse::<u64>()
-                .ok()
-        }) else {
-            return 0.0;
-        };
         let mut now = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        let read = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) };
-        if ticks_per_second <= 0 || read != 0 {
+        // @PERF The start time in /proc/self/stat has CLK_TCK resolution, 10 ms on Debian, so the age at main is the CPU time charged to the process since fork, 0.2 to 0.5 ms above the wall time on a warm start
+        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut now) } != 0 {
             return 0.0;
         }
-        let now_ms = now.tv_sec as f64 * 1e3 + now.tv_nsec as f64 / 1e6;
-        now_ms - start_ticks as f64 * 1e3 / ticks_per_second as f64
+        now.tv_sec as f64 * 1e3 + now.tv_nsec as f64 / 1e6
     }
 
     fn grow_file_table() {

@@ -5,16 +5,26 @@ use core::fmt;
 
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_OVERLAY, LAYOUT_ROW,
-    LAYOUT_WRAP, UiElement,
+    ANCHOR_RIGHT, ICON_CLOSE, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_OVERLAY,
+    LAYOUT_ROW, LAYOUT_WRAP, UiElement,
 };
 
-pub const BUTTON_HEIGHT: u16 = 28;
+pub const BUTTON_HEIGHT: u16 = 32;
+pub const PILL_MIN_WIDTH: u16 = 2 * PILL_PADDING + PILL_CLOSE_SIZE;
+pub const TEXT_FIELD_PADDING: u16 = 10;
+pub const TEXT_FIELD_FONT_SIZE: u16 = 16;
 const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
+const ICON_FONT_SIZE: u16 = 20;
 const KV_KEY_WIDTH: u16 = 96;
 const KV_FONT_SIZE: u16 = 12;
 const BANNER_ALPHA: u8 = 0x33;
+const PILL_PADDING: u16 = 6;
+const PILL_GAP: u16 = 4;
+const PILL_FONT_SIZE: u16 = 16;
+const PILL_CLOSE_SIZE: u16 = 24;
+const PILL_CLOSE_FONT_SIZE: u16 = 14;
+const SELECTION_ALPHA: u8 = 0x55;
 const TRANSPARENT: u32 = 0x0000_0000;
 const MOCHA_CRUST: u32 = 0x1111_1BFF;
 const MOCHA_BASE: u32 = 0x1E1E_2EFF;
@@ -92,7 +102,8 @@ impl<S: ElementSink> Ui<S> {
         let style = self
             .style_button(id, Variant::Ghost)
             .w(BUTTON_HEIGHT)
-            .pad(0);
+            .pad(0)
+            .font(ICON_FONT_SIZE);
         self.text(style, icon.encode_utf8(&mut bytes))
     }
 
@@ -106,6 +117,100 @@ impl<S: ElementSink> Ui<S> {
             let value_style = Style::new().font(KV_FONT_SIZE).text_color(ui.theme.text);
             ui.text_fmt(value_style, value);
         });
+    }
+
+    pub fn tab_pill(
+        &mut self,
+        id: u64,
+        close_id: u64,
+        label: &str,
+        width: u16,
+        active: bool,
+    ) -> Response {
+        let theme = self.theme;
+        let hover_id = if self.respond(close_id).hovered {
+            close_id
+        } else {
+            id
+        };
+        let pill = self
+            .style_button(hover_id, Variant::Ghost)
+            .id(id)
+            .row()
+            .w(width)
+            .pad_xy(PILL_PADDING, 0)
+            .gap(PILL_GAP);
+        let pill = if active { pill.bg(theme.surface) } else { pill };
+        let label_color = if active { theme.text } else { theme.text_muted };
+        let label_width = width.saturating_sub(2 * PILL_PADDING + PILL_GAP + PILL_CLOSE_SIZE);
+        self.container(pill, |ui| {
+            if label_width > 0 {
+                let label_style = Style::new()
+                    .w(label_width)
+                    .font(PILL_FONT_SIZE)
+                    .text_color(label_color);
+                ui.text(label_style, label);
+            }
+            let mut icon = [0u8; 4];
+            let close = ui
+                .style_button(close_id, Variant::Ghost)
+                .w(PILL_CLOSE_SIZE)
+                .h(PILL_CLOSE_SIZE)
+                .pad(0)
+                .radius(4)
+                .font(PILL_CLOSE_FONT_SIZE);
+            ui.text(close, ICON_CLOSE.encode_utf8(&mut icon));
+        })
+    }
+
+    pub fn text_field(&mut self, id: u64, text: &str, cursor: Option<TextCursor>) -> Response {
+        let theme = self.theme;
+        let border = if cursor.is_some() {
+            theme.primary
+        } else {
+            theme.border
+        };
+        let field = Style::new()
+            .row()
+            .expand_w()
+            .id(id)
+            .h(BUTTON_HEIGHT)
+            .pad_xy(TEXT_FIELD_PADDING, 0)
+            .radius(6)
+            .bg(theme.surface)
+            .border(border, 1);
+        self.container(field, |ui| {
+            let line = Style::new()
+                .row()
+                .center_cross()
+                .overlay()
+                .anchor_center_y();
+            if let Some(cursor) = cursor
+                && cursor.selection_end_x > cursor.selection_start_x
+            {
+                ui.container(line, |ui| {
+                    ui.node(Style::new().w(cursor.selection_start_x));
+                    let selection = Style::new()
+                        .w(cursor.selection_end_x - cursor.selection_start_x)
+                        .h(cursor.caret_height)
+                        .bg(with_alpha(theme.primary, SELECTION_ALPHA));
+                    ui.node(selection);
+                });
+            }
+            // @INVARIANT The text sits in an overlay so Pass 1 leaves it out of the field's intrinsic width and a long path widens nothing in the bar, the field clips its tail
+            ui.container(line, |ui| {
+                let text_style = Style::new()
+                    .font(TEXT_FIELD_FONT_SIZE)
+                    .text_color(theme.text);
+                ui.text(text_style, text);
+            });
+            if let Some(cursor) = cursor {
+                ui.container(line, |ui| {
+                    ui.node(Style::new().w(cursor.caret_x));
+                    ui.node(Style::new().w(1).h(cursor.caret_height).bg(theme.text));
+                });
+            }
+        })
     }
 
     pub fn style_button(&self, id: u64, variant: Variant) -> Style {
@@ -361,6 +466,14 @@ impl Default for Style {
 pub struct Response {
     pub hovered: bool,
     pub clicked: bool,
+}
+
+#[derive(Copy, Clone)]
+pub struct TextCursor {
+    pub caret_x: u16,
+    pub caret_height: u16,
+    pub selection_start_x: u16,
+    pub selection_end_x: u16,
 }
 
 pub struct Theme {

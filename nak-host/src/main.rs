@@ -6,6 +6,7 @@ pub mod os_startup;
 pub mod renderer;
 pub mod sandbox;
 pub mod shell;
+pub mod tab;
 pub mod view;
 pub mod window;
 
@@ -69,13 +70,8 @@ fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
         base: VulkanBase::create(validation, &mut worker_timer),
         timer: worker_timer,
     });
-    let view = View::new(image, instance, read_symbols(&options.path));
-    let file_name = options
-        .path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let shell = Shell::new(view, file_name);
+    let symbols = read_symbols(&options.path);
+    let shell = Shell::new(View::new(options.path, image, instance, symbols));
 
     let event_loop = match EventLoop::new() {
         Ok(event_loop) => event_loop,

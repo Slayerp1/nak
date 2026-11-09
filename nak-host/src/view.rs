@@ -2,17 +2,21 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::atlas::Atlas;
 use crate::layout::{ClipRect, LayoutError, LayoutSolveResult, LayoutSolver};
 use crate::sandbox::{GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
-use nak_abi::{FrameContext, GpuPrimitive};
+use nak_abi::{FrameContext, GpuPrimitive, MAX_CODE_RODATA_SIZE, MAX_DATA_BSS_SIZE, NakHeader};
 use nak_ui::Tone;
 
 const HOT_FRAME_INSTRUCTIONS: u32 = 9 * MAX_FRAME_INSTRUCTIONS / 10;
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
+const MAX_IMAGE_BYTES: u64 =
+    size_of::<NakHeader>() as u64 + MAX_CODE_RODATA_SIZE as u64 + MAX_DATA_BSS_SIZE as u64;
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct FrameTimings {
@@ -40,6 +44,7 @@ pub struct Banner {
     pub text: String,
 }
 
+#[derive(Clone)]
 pub struct Symbol {
     size: u32,
     name: String,
@@ -75,23 +80,87 @@ pub fn read_symbols(nak_path: &Path) -> BTreeMap<u32, Symbol> {
     symbols
 }
 
+#[derive(Default)]
+pub struct InputState {
+    pub scroll_y: i32,
+    pub scroll_remainder: f64,
+    pub hot_id: u64,
+}
+
 pub struct View {
+    pub input: InputState,
     instance: NakInstance,
     solver: LayoutSolver,
     state: ViewState,
+    path: PathBuf,
+    file_name: String,
     image: Vec<u8>,
     symbols: BTreeMap<u32, Symbol>,
 }
 
 impl View {
-    pub fn new(image: Vec<u8>, instance: NakInstance, symbols: BTreeMap<u32, Symbol>) -> Self {
+    pub fn new(
+        path: PathBuf,
+        image: Vec<u8>,
+        instance: NakInstance,
+        symbols: BTreeMap<u32, Symbol>,
+    ) -> Self {
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         Self {
+            input: InputState::default(),
             instance,
             solver: LayoutSolver::new(),
             state: ViewState::Running { hot_frames: 0 },
+            path,
+            file_name,
             image,
             symbols,
         }
+    }
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let cannot_read = |error| format!("cannot read {}: {error}", path.display());
+        let file = File::open(path).map_err(cannot_read)?;
+        let mut image = Vec::new();
+        (&file)
+            .take(MAX_IMAGE_BYTES + 1)
+            .read_to_end(&mut image)
+            .map_err(cannot_read)?;
+        if image.len() as u64 > MAX_IMAGE_BYTES {
+            let size = file.metadata().map_err(cannot_read)?.len();
+            return Err(format!(
+                "{} is {size} bytes and the largest valid image is {MAX_IMAGE_BYTES} bytes",
+                path.display()
+            ));
+        }
+        let instance = create_instance(path, &image)?;
+        Ok(Self::new(
+            path.to_path_buf(),
+            image,
+            instance,
+            read_symbols(path),
+        ))
+    }
+
+    pub fn duplicate(&self) -> Result<Self, String> {
+        let instance = create_instance(&self.path, &self.image)?;
+        Ok(Self::new(
+            self.path.clone(),
+            self.image.clone(),
+            instance,
+            self.symbols.clone(),
+        ))
+    }
+
+    pub fn get_path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn get_file_name(&self) -> &str {
+        &self.file_name
     }
 
     pub fn is_running(&self) -> bool {
@@ -128,7 +197,6 @@ impl View {
     pub fn solve(
         &mut self,
         view_rect: ClipRect,
-        scroll_y: i32,
         mouse_x: i32,
         mouse_y: i32,
         atlas: &mut Atlas,
@@ -136,7 +204,7 @@ impl View {
     ) -> LayoutSolveResult {
         let solved = self.solver.solve(
             view_rect,
-            scroll_y,
+            self.input.scroll_y,
             mouse_x,
             mouse_y,
             Some(&self.instance.view()),
@@ -152,13 +220,8 @@ impl View {
     }
 
     pub fn reload(&mut self) {
-        let instance = verify_nak(&self.image)
-            .map_err(|error| format!("the image no longer verifies: {error:?}"))
-            .and_then(|verified| {
-                NakInstance::new(&verified)
-                    .map_err(|error| format!("cannot reserve the guest sandbox: {error}"))
-            });
-        match instance {
+        self.input = InputState::default();
+        match create_instance(&self.path, &self.image) {
             Ok(instance) => {
                 self.instance = instance;
                 self.solver.clear();
@@ -231,6 +294,13 @@ enum ViewError {
     Sandbox(String),
 }
 
+fn create_instance(path: &Path, image: &[u8]) -> Result<NakInstance, String> {
+    let verified = verify_nak(image)
+        .map_err(|error| format!("{} fails verification: {error:?}", path.display()))?;
+    NakInstance::new(&verified)
+        .map_err(|error| format!("cannot reserve the guest sandbox: {error}"))
+}
+
 fn update_after_render(state: &ViewState, result: Result<u32, GuestFault>) -> ViewState {
     match (state, result) {
         (_, Err(fault)) => ViewState::Failed(ViewError::Guest(fault)),
@@ -293,7 +363,7 @@ mod tests {
     fn a_guest_that_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_click() {
         let image = counted_loop_image(LOOP_ITERATIONS);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-        let mut view = View::new(image, instance, BTreeMap::new());
+        let mut view = View::new(PathBuf::new(), image, instance, BTreeMap::new());
         let mut timings = FrameTimings::default();
         let click = FrameContext {
             clicked_id: 1,

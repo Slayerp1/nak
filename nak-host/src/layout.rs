@@ -196,6 +196,14 @@ pub struct LayoutSolveResult {
     pub dropped_primitives: usize,
 }
 
+#[derive(Copy, Clone)]
+pub struct NodeRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
 /// Host-side 5-Pass Clay-style Layout Solver.
 #[derive(Default)]
 pub struct LayoutSolver {
@@ -299,19 +307,11 @@ impl LayoutSolver {
                 let text_w = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
                     (elem.bg_color & 0xFFFF) as i64
                 } else if elem.text_len > 0 {
-                    let mut max_w = 0i64;
-                    for_each_text_line(
-                        self.element_text(i),
-                        elem.font_size.max(1),
-                        None,
-                        true,
+                    i64::from(measure_text_width(
                         atlas,
-                        |_, w_px| {
-                            max_w = max_w.max(w_px);
-                            ControlFlow::Continue(())
-                        },
-                    );
-                    max_w
+                        self.element_text(i),
+                        elem.font_size,
+                    ))
                 } else {
                     0
                 };
@@ -795,6 +795,16 @@ impl LayoutSolver {
             .map_or(0, |(elem, _)| elem.id)
     }
 
+    pub fn get_node_rect(&self, index: usize) -> NodeRect {
+        let scratch = &self.scratch[index];
+        NodeRect {
+            x: clamp_to_i32(scratch.x),
+            y: clamp_to_i32(scratch.y),
+            w: clamp_to_i32(scratch.w),
+            h: clamp_to_i32(scratch.h),
+        }
+    }
+
     fn validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
         self.scratch.clear();
         let ctx = arena.read_frame_context();
@@ -920,6 +930,15 @@ impl ElementSink for &mut LayoutSolver {
         element.text_len = (self.text_scratch.len() - start) as u32;
         written
     }
+}
+
+pub fn measure_text_width(atlas: &impl FontAtlas, text: &str, font_size: u16) -> i32 {
+    let mut width = 0i64;
+    for_each_text_line(text, font_size.max(1), None, true, atlas, |_, line_w| {
+        width = width.max(line_w);
+        ControlFlow::Continue(())
+    });
+    clamp_to_i32(width)
 }
 
 fn count_text_lines(

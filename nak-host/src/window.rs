@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -17,7 +18,6 @@ use crate::renderer::{FrameOutcome, Renderer, RendererError, VulkanBase};
 use crate::shell::Shell;
 use crate::view::calculate_elapsed_us;
 
-const WINDOW_TITLE: &str = "nak";
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
 const TRANSITION_FRAMES: u64 = 3;
 
@@ -31,6 +31,7 @@ pub struct App {
     window: Option<Arc<Window>>,
     worker: Option<JoinHandle<VulkanStartup>>,
     shell: Shell,
+    title: String,
     timer: StartupTimer,
     present_mode: vk::PresentModeKHR,
     measure_startup: bool,
@@ -50,6 +51,7 @@ impl App {
             renderer: None,
             window: None,
             worker: Some(worker),
+            title: shell.get_title().to_owned(),
             shell,
             timer,
             present_mode,
@@ -112,7 +114,11 @@ impl ApplicationHandler for App {
                     self.request_redraw();
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.shell.record_modifiers(modifiers.state());
+            }
             WindowEvent::KeyboardInput { event, .. } => self.apply_key_press(&event),
+            WindowEvent::DroppedFile(path) => self.open_dropped_file(&path),
             _ => {}
         }
     }
@@ -164,7 +170,7 @@ impl App {
 
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<Arc<Window>, String> {
         let attributes = Window::default_attributes()
-            .with_title(WINDOW_TITLE)
+            .with_title(&self.title)
             .with_inner_size(INITIAL_SIZE)
             .with_visible(false);
         let window = event_loop
@@ -188,12 +194,13 @@ impl App {
         let Some(mut slot) = renderer.begin_frame().map_err(|error| error.to_string())? else {
             return Ok(());
         };
-        let Some(primitive_count) = self.shell.render_frame(&mut slot)? else {
+        let frame = self.shell.render_frame(&mut slot)?;
+        if frame.exit_requested {
             event_loop.exit();
             return Ok(());
-        };
+        }
         let outcome = renderer
-            .end_frame(primitive_count)
+            .end_frame(frame.primitive_count)
             .map_err(|error| error.to_string())?;
         self.shell.record_renderer_timings(
             renderer.get_record_submit_us(),
@@ -201,6 +208,7 @@ impl App {
             calculate_elapsed_us(frame_started),
             renderer.get_present_mode_name(),
         );
+        self.update_title();
         match outcome {
             FrameOutcome::Presented => self.finish_presented_frame(event_loop),
             FrameOutcome::SwapchainOutOfDate => self.request_redraw(),
@@ -224,19 +232,38 @@ impl App {
     }
 
     fn apply_key_press(&mut self, event: &KeyEvent) {
-        if event.state != ElementState::Pressed || event.repeat {
+        if event.state != ElementState::Pressed {
             return;
         }
-        let Some(window) = &self.window else {
+        let Some(size) = self.get_window_size() else {
             return;
         };
-        let size = window.inner_size();
-        if self
-            .shell
-            .apply_key_press(&event.logical_key, size.width, size.height)
-        {
+        if self.shell.apply_key_press(event, size.width, size.height) {
             self.request_redraw();
         }
+    }
+
+    fn open_dropped_file(&mut self, path: &Path) {
+        let Some(size) = self.get_window_size() else {
+            return;
+        };
+        self.shell.open_dropped_file(path, size.width, size.height);
+        self.request_redraw();
+    }
+
+    fn update_title(&mut self) {
+        let title = self.shell.get_title();
+        if title == self.title {
+            return;
+        }
+        if let Some(window) = &self.window {
+            window.set_title(title);
+        }
+        self.title = title.to_owned();
+    }
+
+    fn get_window_size(&self) -> Option<PhysicalSize<u32>> {
+        self.window.as_ref().map(|window| window.inner_size())
     }
 
     fn set_transitions_disabled(&self, disabled: bool) {

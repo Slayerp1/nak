@@ -346,6 +346,20 @@ impl Shell {
         self.input.pending_click = true;
     }
 
+    pub fn close_tab_under_pointer(&mut self, window_w: u32, window_h: u32) -> bool {
+        let shell_hot_id = self.find_shell_hot_id();
+        let Some(index) = self
+            .find_tab_index(TAB_CLOSE_ID_NAME, shell_hot_id)
+            .or_else(|| self.find_tab_index(TAB_ID_NAME, shell_hot_id))
+        else {
+            return false;
+        };
+        let close_id = id_idx(TAB_CLOSE_ID_NAME, self.tabs[index].serial);
+        self.apply_shell_action(close_id, window_w, window_h);
+        self.input.pending_shell_change = true;
+        true
+    }
+
     pub fn end_drag(&mut self) -> bool {
         self.drag.take().is_some()
     }
@@ -879,9 +893,8 @@ impl Shell {
         match &event.logical_key {
             Key::Named(NamedKey::F5) => Some(id_idx(BAR_RELOAD_ID_NAME, active_view)),
             Key::Named(NamedKey::F12) => Some(DEVTOOLS),
-            Key::Named(NamedKey::Tab) if is_shortcut && !self.modifiers.shift_key() => {
-                let next = &self.tabs[(self.active + 1) % self.tabs.len()];
-                Some(id_idx(TAB_ID_NAME, next.serial))
+            Key::Named(NamedKey::Tab) if is_shortcut => {
+                Some(self.pick_cycled_tab_id(self.modifiers.shift_key()))
             }
             _ if !is_shortcut => None,
             _ if is_letter_key(event, "t", KeyCode::KeyT) => Some(NEW_TAB),
@@ -893,6 +906,12 @@ impl Shell {
             }
             _ => None,
         }
+    }
+
+    fn pick_cycled_tab_id(&self, is_backward: bool) -> u64 {
+        let count = self.tabs.len();
+        let step = if is_backward { count - 1 } else { 1 };
+        id_idx(TAB_ID_NAME, self.tabs[(self.active + step) % count].serial)
     }
 
     fn focus_address(&mut self) {
@@ -2081,6 +2100,45 @@ mod tests {
         assert!(shell.get_dwell_deadline().is_none());
         assert!(!shell.open_bar_after_dwell(now + REVEAL_DWELL));
         assert_eq!(shell.find_revealed_view(), None);
+    }
+
+    // Catches a middle click that closes the active tab where the pointer is on another pill, moves the active tab off the one in use, or closes a tab from a press on a View.
+    #[test]
+    fn a_middle_click_on_a_pill_closes_that_tab_and_on_a_view_closes_nothing() {
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
+        let mut frame = FrameBuffers::new();
+        for _ in 0..2 {
+            shell.apply_shell_action(NEW_TAB, 1280, 800);
+        }
+        frame.draw(&mut shell);
+        let pill = find_shell_rect(&shell, id_idx(TAB_ID_NAME, 0)).unwrap();
+        let on_pill = PhysicalPosition::new(f64::from(pill.x + 10), f64::from(pill.y + 10));
+        shell.record_pointer(on_pill, Instant::now());
+        assert!(shell.close_tab_under_pointer(1280, 800));
+        let serials: Vec<u32> = shell.tabs.iter().map(|tab| tab.serial).collect();
+        assert_eq!(serials, [1, 2]);
+        assert_eq!(shell.get_tab().serial, 2);
+
+        frame.draw(&mut shell);
+        shell.record_pointer(PhysicalPosition::new(640.0, 400.0), Instant::now());
+        assert!(!shell.close_tab_under_pointer(1280, 800));
+        assert_eq!(shell.tabs.len(), 2);
+    }
+
+    // Catches a previous-tab shortcut that steps forward, or stops at the first tab where it should wrap to the last.
+    #[test]
+    fn the_previous_tab_shortcut_steps_back_and_wraps_to_the_last_tab() {
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
+        for _ in 0..2 {
+            shell.apply_shell_action(NEW_TAB, 1280, 800);
+        }
+        shell.apply_shell_action(id_idx(TAB_ID_NAME, 1), 1280, 800);
+        let previous = shell.pick_cycled_tab_id(true);
+        shell.apply_shell_action(previous, 1280, 800);
+        assert_eq!(shell.active, 0);
+        let previous = shell.pick_cycled_tab_id(true);
+        shell.apply_shell_action(previous, 1280, 800);
+        assert_eq!(shell.active, 2);
     }
 
     struct GuestFiles {

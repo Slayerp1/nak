@@ -5,8 +5,8 @@ use core::fmt;
 
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, ICON_CLOSE, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY,
-    LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_ROW, LAYOUT_WRAP, UiElement,
+    ANCHOR_RIGHT, ICON_CLOSE, ICON_WARNING, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_ROW, LAYOUT_WRAP, UiElement,
 };
 
 pub const BUTTON_HEIGHT: u16 = 32;
@@ -19,7 +19,11 @@ const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 const ICON_FONT_SIZE: u16 = 20;
 const KV_KEY_WIDTH: u16 = 110;
-const BANNER_ALPHA: u8 = 0x33;
+const TONE_FILL_ALPHA: u8 = 0x33;
+const MODAL_BACKDROP_ALPHA: u8 = 0xB0;
+const MODAL_PANEL: u64 = 1;
+const PROGRESS_BAR_HEIGHT: u16 = 8;
+const PROGRESS_BAR_RADIUS: u16 = 4;
 const PILL_PADDING: u16 = 6;
 const PILL_GAP: u16 = 4;
 const PILL_FONT_SIZE: u16 = 16;
@@ -39,6 +43,7 @@ const MOCHA_TEXT: u32 = 0xCDD6_F4FF;
 const MOCHA_BLUE: u32 = 0x89B4_FAFF;
 const MOCHA_LAVENDER: u32 = 0xB4BE_FEFF;
 const MOCHA_SAPPHIRE: u32 = 0x74C7_ECFF;
+const MOCHA_GREEN: u32 = 0xA6E3_A1FF;
 const MOCHA_YELLOW: u32 = 0xF9E2_AFFF;
 const MOCHA_RED: u32 = 0xF38B_A8FF;
 
@@ -241,6 +246,146 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
+    pub fn badge(&mut self, label: &str, tone: Tone) {
+        let color = self.theme.pick_tone_color(tone);
+        let style = Style::new()
+            .center_main()
+            .center_cross()
+            .no_select()
+            .h(24)
+            .pad_xy(8, 0)
+            .radius(12)
+            .font(14)
+            .bg(with_alpha(color, TONE_FILL_ALPHA))
+            .border(color, 1)
+            .text_color(color);
+        self.text(style, label);
+    }
+
+    pub fn banner(&mut self, tone: Tone, text: &str, actions: impl FnOnce(&mut Self)) {
+        let theme = self.theme;
+        let color = theme.pick_tone_color(tone);
+        let banner = Style::new()
+            .row()
+            .center_cross()
+            .expand_w()
+            .pad(8)
+            .gap(8)
+            .radius(4)
+            .bg(with_alpha(color, TONE_FILL_ALPHA))
+            .border(color, 1);
+        self.container(banner, |ui| {
+            if matches!(tone, Tone::Warning | Tone::Danger) {
+                let mut icon = [0u8; 4];
+                let icon_style = Style::new().font(16).text_color(color);
+                ui.text(icon_style, ICON_WARNING.encode_utf8(&mut icon));
+            }
+            let message_style = Style::new().expand_w().font(14).text_color(theme.text);
+            ui.text(message_style, text);
+            actions(ui);
+        });
+    }
+
+    pub fn separator(&mut self) {
+        self.node(Style::new().expand_w().h(1).bg(self.theme.border));
+    }
+
+    pub fn modal(
+        &mut self,
+        backdrop_id: u64,
+        width: u16,
+        children: impl FnOnce(&mut Self),
+    ) -> Response {
+        let backdrop = Style::new()
+            .overlay()
+            .expand_w()
+            .expand_h()
+            .no_select()
+            .bg(with_alpha(self.theme.bg, MODAL_BACKDROP_ALPHA))
+            .id(backdrop_id);
+        let panel = self
+            .style_panel()
+            .col()
+            .overlay()
+            .anchor_center()
+            .w(width)
+            .pad(16)
+            .gap(12)
+            .id(id_mix(backdrop_id, MODAL_PANEL));
+        self.container(backdrop, |ui| {
+            ui.container(panel, children);
+        })
+    }
+
+    pub fn toggle(&mut self, id: u64, label: &str, on: bool) -> Response {
+        let theme = self.theme;
+        let hovered = self.respond(id).hovered;
+        let track_bg = match (on, hovered) {
+            (true, false) => theme.primary,
+            (true, true) => theme.primary_hover,
+            (false, false) => theme.surface_hover,
+            (false, true) => theme.surface_active,
+        };
+        let row = Style::new().row().center_cross().gap(8).no_select().id(id);
+        self.container(row, |ui| {
+            let track = Style::new().w(40).h(22).pad(3).radius(11).bg(track_bg);
+            ui.container(track, |ui| {
+                let knob = Style::new()
+                    .overlay()
+                    .anchor_center_y()
+                    .w(16)
+                    .h(16)
+                    .radius(8);
+                let knob = if on {
+                    knob.anchor_right().bg(theme.on_primary)
+                } else {
+                    knob.bg(theme.text)
+                };
+                ui.node(knob);
+            });
+            if !label.is_empty() {
+                ui.text(Style::new().font(14).text_color(theme.text), label);
+            }
+        })
+    }
+
+    pub fn selectable_pill(&mut self, id: u64, label: &str, selected: bool) -> Response {
+        let variant = if selected {
+            Variant::Secondary
+        } else {
+            Variant::Ghost
+        };
+        let style = self
+            .style_button(id, variant)
+            .h(24)
+            .pad_xy(8, 0)
+            .font(KV_FONT_SIZE);
+        self.text(style, label)
+    }
+
+    pub fn progress_bar(&mut self, width: u16, permille: u16, tone: Tone) {
+        let theme = self.theme;
+        let fill_width = u32::from(width) * u32::from(permille.min(1000)) / 1000;
+        let fill_width = u16::try_from(fill_width).unwrap_or(width);
+        let track = Style::new()
+            .row()
+            .w(width)
+            .h(PROGRESS_BAR_HEIGHT)
+            .radius(PROGRESS_BAR_RADIUS)
+            .bg(theme.surface_hover);
+        self.container(track, |ui| {
+            if fill_width == 0 {
+                return;
+            }
+            let fill = Style::new()
+                .w(fill_width)
+                .h(PROGRESS_BAR_HEIGHT)
+                .radius(PROGRESS_BAR_RADIUS)
+                .bg(theme.pick_tone_color(tone));
+            ui.node(fill);
+        });
+    }
+
     pub fn style_button(&self, id: u64, variant: Variant) -> Style {
         let theme = self.theme;
         let [rest_bg, hovered_bg, clicked_bg] = match variant {
@@ -271,18 +416,6 @@ impl<S: ElementSink> Ui<S> {
             Variant::Secondary => style.text_color(theme.text).border(theme.border, 1),
             Variant::Ghost => style.text_color(theme.text),
         }
-    }
-
-    pub fn style_banner(&self, tone: Tone) -> Style {
-        let color = self.theme.pick_tone_color(tone);
-        Style::new()
-            .row()
-            .center_cross()
-            .pad(8)
-            .gap(8)
-            .radius(4)
-            .bg(with_alpha(color, BANNER_ALPHA))
-            .border(color, 1)
     }
 
     pub fn style_panel(&self) -> Style {
@@ -535,6 +668,7 @@ pub struct Theme {
     pub primary_hover: u32,
     pub primary_active: u32,
     pub on_primary: u32,
+    pub success: u32,
     pub warning: u32,
     pub danger: u32,
 }
@@ -552,12 +686,16 @@ impl Theme {
         primary_hover: MOCHA_LAVENDER,
         primary_active: MOCHA_SAPPHIRE,
         on_primary: MOCHA_CRUST,
+        success: MOCHA_GREEN,
         warning: MOCHA_YELLOW,
         danger: MOCHA_RED,
     };
 
     pub fn pick_tone_color(&self, tone: Tone) -> u32 {
         match tone {
+            Tone::Neutral => self.text_muted,
+            Tone::Info => self.primary,
+            Tone::Success => self.success,
             Tone::Warning => self.warning,
             Tone::Danger => self.danger,
         }
@@ -573,6 +711,9 @@ pub enum Variant {
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Tone {
+    Neutral,
+    Info,
+    Success,
     Warning,
     Danger,
 }

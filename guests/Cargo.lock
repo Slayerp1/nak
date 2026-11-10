@@ -77,6 +77,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "showcase"
+version = "0.1.0"
+dependencies = [
+ "nak-sdk",
+]
+
+[[package]]
 name = "stress"
 version = "0.1.0"
 dependencies = [

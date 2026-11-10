@@ -121,11 +121,13 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>) {
 
 fn write_rows(ui: &mut Ui<&mut LayoutSolver>, rows: &[(&str, &str)]) {
     let value_style = Style::new().font(DETAIL_FONT_PX).text_color(ui.theme.text);
-    for &(key, value) in rows {
-        ui.kv_row_with(key, |ui| {
-            ui.text(value_style, value);
-        });
-    }
+    ui.container(Style::new().col().gap(ROW_GAP), |ui| {
+        for &(key, value) in rows {
+            ui.kv_row_with(key, |ui| {
+                ui.text(value_style, value);
+            });
+        }
+    });
 }
 
 fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {

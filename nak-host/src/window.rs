@@ -117,6 +117,11 @@ impl ApplicationHandler for App {
                 self.request_redraw();
             }
             WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Middle,
+                ..
+            } => self.close_tab_under_pointer(),
+            WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
@@ -285,6 +290,15 @@ impl App {
             return;
         };
         if self.shell.apply_key_press(event, size.width, size.height) {
+            self.request_redraw();
+        }
+    }
+
+    fn close_tab_under_pointer(&mut self) {
+        let Some(size) = self.get_window_size() else {
+            return;
+        };
+        if self.shell.close_tab_under_pointer(size.width, size.height) {
             self.request_redraw();
         }
     }

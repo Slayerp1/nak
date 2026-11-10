@@ -85,6 +85,9 @@ const SERVED_NAME: &str = "hello.nak";
 const DASHBOARD_VIEW_W: u16 = 1280;
 const DASHBOARD_VIEW_H: u16 = 800;
 const DASHBOARD_CARDS: usize = 10_000;
+const DASHBOARD_CARD_ELEMENTS: usize = 10;
+const DASHBOARD_PAGE_ELEMENTS: usize = 6;
+const DASHBOARD_COUNT_LABEL_INDEX: usize = 4;
 const DASHBOARD_VALUE_OFFSET: usize = 4;
 const DASHBOARD_VALUE_DIGITS: [usize; 3] = [1, 2, 5];
 const LOAD_WAIT: Duration = Duration::from_secs(5);
@@ -553,7 +556,15 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     solver
         .capture_and_validate_pass0(&instance.view())
         .expect("the frame passes Pass 0");
+    assert_eq!(
+        read_element_text(&instance, &solver, DASHBOARD_COUNT_LABEL_INDEX),
+        format!("{DASHBOARD_CARDS} cards")
+    );
     let elements = solver.elements();
+    assert_eq!(
+        elements.len(),
+        DASHBOARD_CARD_ELEMENTS * DASHBOARD_CARDS + DASHBOARD_PAGE_ELEMENTS
+    );
     let grid = elements
         .iter()
         .position(|element| element.layout_flags & LAYOUT_WRAP != 0)

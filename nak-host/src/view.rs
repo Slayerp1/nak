@@ -18,7 +18,7 @@ use crate::fetch::{
 };
 use crate::layout::{ClipRect, LayoutError, LayoutSolveResult, LayoutSolver, TextSelection};
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
-use crate::sandbox::{GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
+use crate::sandbox::{GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, SandboxTrap, verify_nak};
 use nak_abi::{
     FRAME_STATUS_REQUEST_REDRAW, FrameContext, GpuPrimitive, MAX_IMAGE_BYTES, NakHeader,
     WireRequest, WireResponse,
@@ -244,7 +244,11 @@ impl View {
         };
         let result = instance.run_render(context);
         timings.guest_us = calculate_elapsed_us(started);
-        timings.guest_instructions = result.unwrap_or(0);
+        timings.guest_instructions = match result {
+            Ok(instructions) => instructions,
+            Err(fault) if fault.trap == SandboxTrap::OutOfFuel => MAX_FRAME_INSTRUCTIONS,
+            Err(_) => 0,
+        };
         self.state = update_after_render(&self.state, result);
         if result.is_err() {
             return;
@@ -370,11 +374,18 @@ impl View {
             ViewState::Throttled => format!(
                 "the guest is unresponsive, {HOT_FRAMES_BEFORE_THROTTLE} frames in a row used over 90 % of its instruction budget"
             ),
-            ViewState::Failed(ViewError::Guest(fault)) => format!(
-                "the guest stopped with {} at {}",
-                fault.trap,
-                self.format_location(fault.pc)
-            ),
+            ViewState::Failed(ViewError::Guest(fault)) => {
+                let stop = format!(
+                    "the guest stopped with {} at {}",
+                    fault.trap,
+                    self.format_location(fault.pc)
+                );
+                if fault.trap == SandboxTrap::OutOfFuel {
+                    format!("{stop}, one render() ran past {MAX_FRAME_INSTRUCTIONS} instructions")
+                } else {
+                    stop
+                }
+            }
             ViewState::Failed(ViewError::Layout(error)) => {
                 format!("the guest frame fails layout with {error:?}")
             }
@@ -685,8 +696,9 @@ mod tests {
 
     use super::*;
     use crate::fetch::tests::{build_header, parse_link, serve_reply};
-    use crate::sandbox::SandboxTrap;
-    use crate::sandbox::test_support::{counted_loop_image, counted_redraw_loop_image};
+    use crate::sandbox::test_support::{
+        build_panic_image, counted_loop_image, counted_redraw_loop_image,
+    };
     use nak_abi::{NAK_MAGIC, NAK_WIRE_VERSION, WIRE_STATUS_OK};
 
     const LOOP_ITERATIONS: u32 = 3_200_000;
@@ -783,6 +795,42 @@ mod tests {
             assert_eq!(view.state, expected);
             assert_eq!(view.wants_redraw(), expected != ViewState::Throttled);
         }
+    }
+
+    #[test]
+    fn a_guest_that_runs_out_of_fuel_reports_the_instruction_limit_in_its_banner_and_timings_and_a_panic_does_not()
+     {
+        let limit = MAX_FRAME_INSTRUCTIONS.to_string();
+        let check = |image: Vec<u8>, trap: SandboxTrap, instructions: u32| {
+            let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+            let mut view = View::new(
+                GuestAddress::File(PathBuf::new()),
+                image,
+                instance,
+                BTreeMap::new(),
+                0.0,
+                None,
+            );
+            let mut timings = FrameTimings::default();
+            view.render(FrameContext::default(), &mut timings);
+            let ViewState::Failed(ViewError::Guest(fault)) = view.state else {
+                panic!("the guest stops with {trap}, the view is {:?}", view.state);
+            };
+            assert_eq!(fault.trap, trap);
+            assert_eq!(timings.guest_instructions, instructions, "{trap}");
+            let text = view.get_banner().unwrap().text;
+            assert_eq!(
+                text.contains(&limit),
+                trap == SandboxTrap::OutOfFuel,
+                "{text}"
+            );
+        };
+        check(
+            counted_loop_image(MAX_FRAME_INSTRUCTIONS),
+            SandboxTrap::OutOfFuel,
+            MAX_FRAME_INSTRUCTIONS,
+        );
+        check(build_panic_image(), SandboxTrap::GuestPanic, 0);
     }
 
     // Catches an address bar that hands an about address to the file system, an unknown page that opens anyway, and a view that scrolls content that fits or scrolls past its end.

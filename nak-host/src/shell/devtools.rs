@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-use std::fmt;
 use std::fmt::Write;
 
 use super::tab::Tab;
@@ -13,7 +12,7 @@ use nak_abi::{
     ANCHOR_RIGHT, GpuPrimitive, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY,
     LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, UiElement,
 };
-use nak_ui::{KV_FONT_SIZE, Style, Ui, Variant, id, with_alpha};
+use nak_ui::{KV_FONT_SIZE, Style, TextSource, Ui, Variant, id, with_alpha};
 
 pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
     DevToolsTab::Performance,
@@ -207,7 +206,7 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings
     write_us_row(ui, "gpu", timings.gpu_us);
     write_us_row(ui, "frame", timings.frame_us);
     write_us_row(ui, "wait", timings.wait_us);
-    ui.kv_row("draws", format_args!("1, descriptors: 0"));
+    ui.kv_row("draws", "1, descriptors: 0");
     let ring_used_kb = (timings.total_primitives * size_of::<GpuPrimitive>()).div_ceil(1024);
     ui.kv_row("ring", format_args!("{ring_used_kb} / {RING_SLOT_KB} KB"));
     if timings.dropped_primitives > 0 {
@@ -227,7 +226,7 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings
 
 fn write_instructions_row(ui: &mut Ui<&mut LayoutSolver>, instructions: u32) {
     if instructions == 0 {
-        ui.kv_row("instructions", format_args!("0"));
+        ui.kv_row("instructions", "0");
         return;
     }
     let share = u64::from(instructions) * 100 / u64::from(MAX_FRAME_INSTRUCTIONS);
@@ -243,7 +242,7 @@ fn write_elements_rows(
     inspected: Option<InspectedElement>,
 ) {
     let Some(inspected) = inspected else {
-        ui.kv_row("element", format_args!("none, point at a pane"));
+        ui.kv_row("element", "none, point at a pane");
         return;
     };
     let solver = tab.views[inspected.view_index].get_solver();
@@ -257,9 +256,9 @@ fn write_elements_rows(
         ),
     );
     if element.parent_idx == u32::MAX {
-        ui.kv_row("parent", format_args!("none, the root"));
+        ui.kv_row("parent", "none, the root");
     } else {
-        ui.kv_row("parent", format_args!("{}", element.parent_idx));
+        ui.kv_row("parent", element.parent_idx);
     }
     ui.kv_row(
         "rect",
@@ -374,32 +373,29 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     ui.kv_row("rodata", format_args!("{} B", header.rodata_size));
     ui.kv_row("data", format_args!("{} B", header.data_size));
     ui.kv_row("bss", format_args!("{} B", header.bss_size));
-    write_wide_row(ui, "app id", format_args!("{}", format_hex(&header.app_id)));
-    ui.kv_row("app version", format_args!("{}", header.app_version));
-    ui.kv_row(
-        "pubkey",
-        format_args!("{}", format_hex(&header.pubkey[..8])),
-    );
+    write_wide_row(ui, "app id", &format_hex(&header.app_id));
+    ui.kv_row("app version", header.app_version);
+    ui.kv_row("pubkey", &format_hex(&header.pubkey[..8]));
     write_us_row(ui, "verify", guest.get_verify_us());
 }
 
 fn write_unloaded_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, page_source: &str) {
     let Some(status) = view.format_load_status() else {
-        ui.kv_row("source", format_args!("{page_source}"));
+        ui.kv_row("source", page_source);
         return;
     };
-    write_wide_row(ui, "address", format_args!("{}", view.get_address()));
-    write_wide_row(ui, "load", format_args!("{status}"));
+    write_wide_row(ui, "address", &view.get_address());
+    write_wide_row(ui, "load", &status);
 }
 
-fn write_wide_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: fmt::Arguments<'_>) {
+fn write_wide_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: impl TextSource) {
     ui.kv_row_with(key, |_| {});
     let value_style = Style::new()
         .wrap()
         .w(DEVTOOLS_CONTENT_WIDTH)
         .font(KV_FONT_SIZE)
         .text_color(ui.theme.text);
-    ui.text_fmt(value_style, value);
+    ui.text(value_style, value);
 }
 
 fn write_us_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, us: f64) {

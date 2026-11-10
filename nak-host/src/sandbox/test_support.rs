@@ -135,6 +135,10 @@ pub(crate) fn counted_redraw_loop_image(iterations: u32) -> Vec<u8> {
     sign_code(&[&assemble_counted_loop(iterations)[..], &request].concat())
 }
 
+pub(crate) fn build_panic_image() -> Vec<u8> {
+    sign_code(&[UNIMP])
+}
+
 pub(super) const fn r((funct7, funct3): Op, rd: usize, rs1: usize, rs2: usize) -> u32 {
     funct7 << 25 | (rs2 as u32) << 20 | (rs1 as u32) << 15 | funct3 << 12 | (rd as u32) << 7 | 0x33
 }

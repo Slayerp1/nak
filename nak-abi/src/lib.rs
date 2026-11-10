@@ -297,9 +297,11 @@ pub struct FrameContext {
     // @SECURITY: Rounded to millisecond precision in in-process multi-origin mode;
     // full microsecond precision in Process-per-Origin mode.
     pub timestamp_us: u64,
+    /// `render()` runs on a click, a change of `hot_id` and a redraw request. A wheel scroll does not run it, so a guest writes all of its content in every frame.
     pub scroll_y: i32,
     pub status_flags: u32,
     pub element_count: u32,
+    /// Counts only the text written down from the top of the Frame Arena.
     pub frame_bytes_used: u32,
     pub frame_arena_offset: u32,
     pub frame_arena_size: u32,

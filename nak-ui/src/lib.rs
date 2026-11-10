@@ -1,3 +1,7 @@
+//! `style_button` and `style_panel` return the `Style` of a built-in widget, ready to change and pass to `text` or `container`.
+//! Copy the theme with `let theme = ui.theme;` before a closure that builds styles from it.
+//! The builders and the sink's `write_*` methods are `#[inline]`, opt-level `3` and `"s"` merge them into the caller, and `"z"` keeps them as calls and multiplies the instructions of a frame.
+//! A frame costs about 25 instructions per element, 12 more per digit of a `u32` text and 260 more per `format_args!`, and F12 shows the instructions of the frame next to the limit.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -74,6 +78,8 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
+    /// The root scrolls vertically by itself, and no other container scrolls.
+    #[inline]
     pub fn container(&mut self, style: Style, children: impl FnOnce(&mut Self)) -> Response {
         let index = self.count;
         let response = self.node(style);
@@ -84,12 +90,14 @@ impl<S: ElementSink> Ui<S> {
         response
     }
 
+    #[inline]
     pub fn node(&mut self, style: Style) -> Response {
         let element = self.build_element(style);
         self.emit(element)
     }
 
-    /// A `&str` is kept by pointer and has to live until `render()` returns. A number is written into the arena.
+    /// In a guest a `&str` is written as its address and has to live until `render()` returns, `text_copy` takes text from the stack, and a number or `format_args!` is written into the arena.
+    #[inline]
     pub fn text(&mut self, style: Style, text: impl TextSource) -> Response {
         let mut element = self.build_element(style);
         if !self.overflow && !text.write_into(&mut self.sink, &mut element) {
@@ -101,14 +109,6 @@ impl<S: ElementSink> Ui<S> {
     pub fn text_copy(&mut self, style: Style, text: &str) -> Response {
         let mut element = self.build_element(style);
         if !text.is_empty() && !self.overflow && !self.sink.write_text_copy(&mut element, text) {
-            self.overflow = true;
-        }
-        self.emit(element)
-    }
-
-    pub fn text_fmt(&mut self, style: Style, args: fmt::Arguments<'_>) -> Response {
-        let mut element = self.build_element(style);
-        if !self.overflow && !self.sink.write_text_fmt(&mut element, args) {
             self.overflow = true;
         }
         self.emit(element)
@@ -127,10 +127,10 @@ impl<S: ElementSink> Ui<S> {
         self.text(style, pick_icon_text(icon))
     }
 
-    pub fn kv_row(&mut self, key: &str, value: fmt::Arguments<'_>) {
+    pub fn kv_row(&mut self, key: &str, value: impl TextSource) {
         self.kv_row_with(key, |ui| {
             let value_style = Style::new().font(KV_FONT_SIZE).text_color(ui.theme.text);
-            ui.text_fmt(value_style, value);
+            ui.text(value_style, value);
         });
     }
 
@@ -377,6 +377,7 @@ impl<S: ElementSink> Ui<S> {
         self.text(style, label)
     }
 
+    /// `width` is in pixels.
     pub fn progress_bar(&mut self, width: u16, permille: u16, tone: Tone) {
         let theme = self.theme;
         let fill_width = u32::from(width) * u32::from(permille.min(1000)) / 1000;
@@ -388,9 +389,6 @@ impl<S: ElementSink> Ui<S> {
             .radius(PROGRESS_BAR_RADIUS)
             .bg(theme.surface_hover);
         self.container(track, |ui| {
-            if fill_width == 0 {
-                return;
-            }
             let fill = Style::new()
                 .w(fill_width)
                 .h(PROGRESS_BAR_HEIGHT)
@@ -400,6 +398,7 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
+    /// For a button of another size, `ui.text(ui.style_button(id, variant).h(24).pad_xy(8, 0).font(12), label)`.
     pub fn style_button(&self, id: u64, variant: Variant) -> Style {
         let theme = self.theme;
         let [rest_bg, hovered_bg, clicked_bg] = match variant {
@@ -439,6 +438,7 @@ impl<S: ElementSink> Ui<S> {
             .border(self.theme.border, 1)
     }
 
+    #[inline]
     pub fn respond(&self, id: u64) -> Response {
         Response {
             hovered: id != 0 && id == self.hot_id,
@@ -466,6 +466,7 @@ impl<S: ElementSink> Ui<S> {
         self.sink
     }
 
+    #[inline]
     fn build_element(&self, style: Style) -> UiElement {
         UiElement {
             parent_idx: if self.count == 0 {
@@ -477,6 +478,7 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
+    #[inline]
     fn emit(&mut self, element: UiElement) -> Response {
         if !self.overflow && self.sink.write_element(element) {
             self.count += 1;
@@ -510,15 +512,22 @@ pub trait TextSource {
     fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool;
 }
 
-impl TextSource for &str {
+impl<T: AsRef<str> + ?Sized> TextSource for &T {
     fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
-        self.is_empty() || sink.write_text(element, self)
+        let text = self.as_ref();
+        text.is_empty() || sink.write_text(element, text)
     }
 }
 
 impl TextSource for u32 {
     fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         sink.write_text_u32(element, self)
+    }
+}
+
+impl TextSource for fmt::Arguments<'_> {
+    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+        sink.write_text_fmt(element, self)
     }
 }
 
@@ -557,6 +566,7 @@ impl Style {
         self
     }
 
+    /// Wraps at the width of the parent together with `expand_w`, and at its own width without it.
     pub const fn wrap(mut self) -> Self {
         self.0.layout_flags |= LAYOUT_WRAP;
         self
@@ -768,10 +778,13 @@ pub enum Tone {
 }
 
 /// FNV-1a 64 of `name`, with 0 mapped to 1 because the Host hit tests only elements whose id is not 0.
+/// Ids are global within a frame, and two elements with the same id share hover and click.
 pub const fn id(name: &str) -> u64 {
     replace_zero(hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes()))
 }
 
+/// Ids are global within a frame, and two elements with the same id share hover and click.
+#[inline]
 pub const fn id_idx(name: &str, idx: u32) -> u64 {
     let hash = hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes());
     replace_zero((hash ^ idx as u64).wrapping_mul(FNV64_PRIME))

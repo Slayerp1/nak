@@ -4,6 +4,7 @@
 use nak_sdk::{FrameContext, MB, Style, Tone, Ui, Variant, id_idx, nak_main};
 
 const CARD_COUNT: u32 = 10_000;
+const CARD_COUNT_LABEL: &str = "10000 cards";
 const CARD_WIDTH: u16 = 220;
 const CARD_PADDING: u16 = 12;
 const CARD_INNER_WIDTH: u16 = CARD_WIDTH - 2 * CARD_PADDING;
@@ -41,7 +42,7 @@ fn render(ui: &mut Ui, _ctx: &FrameContext) {
             ui.container(Style::new().row().center_cross().gap(12), |ui| {
                 ui.text(Style::new().font(20).text_color(theme.text), "Dashboard");
                 let count = Style::new().font(14).text_color(theme.text_muted);
-                ui.text_fmt(count, format_args!("{CARD_COUNT} cards"));
+                ui.text(count, CARD_COUNT_LABEL);
             });
             let grid = Style::new().row().wrap().expand_w().gap(12);
             ui.container(grid, |ui| {

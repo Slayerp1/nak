@@ -1359,13 +1359,15 @@ const fn clamp_to_i32(value: i64) -> i32 {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::borrow::Cow;
+
     use bytemuck::{Pod, Zeroable};
 
     use super::*;
     use crate::measure::measure;
     use crate::sandbox::test_support::test_header;
     use nak_abi::{FRAME_ELEMENTS_OFFSET, FrameContext, MAX_ATLAS_SIZE, NakHeader, SectionLayout};
-    use nak_ui::{Style, Variant, id};
+    use nak_ui::{Style, Tone, Variant, id};
 
     const MEASURED_FRAMES: u64 = 100;
     const MEASURED_TEXT_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789";
@@ -1373,6 +1375,7 @@ pub(crate) mod tests {
     const HOST_ROOT_BG: u32 = 0x1E1E_2EFF;
     const HOST_TEXT_COLOR: u32 = 0xCDD6_F4FF;
     const HOST_U32_VALUES: [u32; 4] = [0, 9, 10, u32::MAX];
+    const HOST_PROGRESS_WIDTH: u16 = 200;
     pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
 
     #[derive(Clone, Debug)]
@@ -2279,7 +2282,7 @@ pub(crate) mod tests {
         let mut ui = solver.begin_host_frame(0, 0);
         ui.container(Style::new().row().w(400).pad(8).gap(8), |ui| {
             ui.node(Style::new().w(16).h(16));
-            ui.text(Style::new().wrap().expand_w().font(14), message.as_str());
+            ui.text(Style::new().wrap().expand_w().font(14), &message);
             ui.node(Style::new().w(80).h(24));
         });
         let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
@@ -2305,7 +2308,7 @@ pub(crate) mod tests {
                 ui.text(text_style, "first");
                 ui.text(text_style, "second");
             });
-            ui.text_fmt(text_style, format_args!("count {}", 42));
+            ui.text(text_style, format_args!("count {}", 42));
             ui.button(HOST_BUTTON, "Go", Variant::Secondary);
         });
         assert_eq!(ui.get_element_count(), 6);
@@ -2578,6 +2581,42 @@ pub(crate) mod tests {
             .map(|index| solver.element_text(index))
             .collect();
         assert_eq!(texts, HOST_U32_VALUES.map(|value| value.to_string()));
+    }
+
+    #[test]
+    fn a_host_page_writes_a_string_a_cow_and_format_arguments_as_given() {
+        let mut solver = LayoutSolver::new();
+        let owned = String::from("owned");
+        let borrowed: Cow<'_, str> = Cow::Borrowed("borrowed");
+        let copied: Cow<'_, str> = Cow::Owned(String::from("copied"));
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            ui.text(Style::new(), &owned);
+            ui.text(Style::new(), &borrowed);
+            ui.text(Style::new(), &copied);
+            ui.text(Style::new(), format_args!("count {} of {}", 3, 7));
+        });
+        let texts: Vec<&str> = (1..solver.elements().len())
+            .map(|index| solver.element_text(index))
+            .collect();
+        assert_eq!(texts, ["owned", "borrowed", "copied", "count 3 of 7"]);
+    }
+
+    #[test]
+    fn a_progress_bar_always_writes_its_fill_and_draws_it_only_past_zero_width() {
+        for (permille, drawn) in [(0, 1), (500, 2)] {
+            let mut solver = LayoutSolver::new();
+            let mut ui = solver.begin_host_frame(0, 0);
+            ui.progress_bar(HOST_PROGRESS_WIDTH, permille, Tone::Success);
+            assert_eq!(ui.get_element_count(), 2);
+            let mut atlas = DeterministicAtlas::default();
+            let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+            let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
+            let solved = solver
+                .solve(viewport, 0, -1, -1, None, None, &mut atlas, &mut prims)
+                .unwrap();
+            assert_eq!(solved.emitted_primitives, drawn, "permille {permille}");
+        }
     }
 
     #[test]

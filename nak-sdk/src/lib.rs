@@ -26,6 +26,7 @@ pub struct ArenaSink {
 }
 
 impl ElementSink for ArenaSink {
+    #[inline]
     fn write_element(&mut self, element: UiElement) -> bool {
         if self.high - self.low < ELEMENT_BYTES {
             return false;
@@ -36,12 +37,14 @@ impl ElementSink for ArenaSink {
         true
     }
 
+    #[inline]
     fn write_text(&mut self, element: &mut UiElement, text: &str) -> bool {
         element.text_offset = text.as_ptr().addr() as u32;
         element.text_len = text.len() as u32;
         true
     }
 
+    #[inline]
     fn write_text_copy(&mut self, element: &mut UiElement, text: &str) -> bool {
         let len = text.len() as u32;
         if text.len() > (self.high - self.low).saturating_sub(ELEMENT_BYTES) as usize {
@@ -55,6 +58,7 @@ impl ElementSink for ArenaSink {
         true
     }
 
+    #[inline]
     fn write_text_fmt(&mut self, element: &mut UiElement, args: fmt::Arguments<'_>) -> bool {
         if self.high - self.low < ELEMENT_BYTES {
             return false;
@@ -76,6 +80,7 @@ impl ElementSink for ArenaSink {
         true
     }
 
+    #[inline]
     fn write_text_u32(&mut self, element: &mut UiElement, mut value: u32) -> bool {
         if self.high - self.low < ELEMENT_BYTES + U32_DIGITS as u32 {
             return false;
@@ -172,6 +177,7 @@ pub const fn create_default_manifest(app_id: [u8; 16]) -> NakManifestSection {
 }
 
 /// Defines `nak_render` and the panic handler, so a guest binary calls it exactly once.
+/// Takes `stack_size`, `frame_arena_size` and `heap_size` in bytes (defaults 256 KB, 1 MB and 1 MB), the Frame Arena holds at most 16 MB (about 299,000 elements), and `nak-pack` rounds each size up to a 4 KB page.
 #[macro_export]
 macro_rules! nak_main {
     ($render:path $(, $field:ident = $value:expr)* $(,)?) => {

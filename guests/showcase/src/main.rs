@@ -223,13 +223,13 @@ fn write_telemetry(ui: &mut Ui, timestamp_us: u64) {
             ui.progress_bar(PROGRESS_WIDTH, permille as u16, tone);
             ui.button(MORE, "+", Variant::Secondary);
             let value = Style::new().font(14).text_color(theme.text_muted);
-            ui.text_fmt(value, format_args!("{permille} / {PERMILLE_MAX}"));
+            ui.text(value, format_args!("{permille} / {PERMILLE_MAX}"));
             ui.toggle(ANIMATE, "Animate", animating);
         });
         ui.container(Style::new().col().gap(4), |ui| {
-            ui.kv_row("clicks", format_args!("{}", CLICKS.load(Ordering::Relaxed)));
+            ui.kv_row("clicks", CLICKS.load(Ordering::Relaxed));
             let elements = ui.get_element_count();
-            ui.kv_row("elements", format_args!("{elements}"));
+            ui.kv_row("elements", elements);
         });
     });
 }

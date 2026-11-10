@@ -1506,7 +1506,7 @@ fn write_about(ui: &mut Ui<&mut LayoutSolver>) {
         .id(ABOUT_PANEL);
     ui.container(panel, |ui| {
         let heading = Style::new().expand_w().font(16).text_color(theme.text);
-        ui.text_fmt(heading, format_args!("nak {}", env!("CARGO_PKG_VERSION")));
+        ui.text(heading, format_args!("nak {}", env!("CARGO_PKG_VERSION")));
         ui.icon_button(ABOUT_CLOSE, ICON_CLOSE);
     });
 }

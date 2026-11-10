@@ -17,9 +17,9 @@ const MEASURED_LARGE_VERIFICATIONS: u64 = 10;
 const LARGE_RODATA_BYTES: u32 = 4 * 1024 * 1024;
 const LARGE_DATA_BYTES: u32 = 200 * 1024;
 const DASHBOARD_CARDS: u64 = 10_000;
-const DASHBOARD_VIEW_W: i32 = 1280;
-const DASHBOARD_NARROW_VIEW_W: i32 = 900;
-const DASHBOARD_VIEW_H: i32 = 800;
+const VIEW_W: i32 = 1280;
+const NARROW_VIEW_W: i32 = 900;
+const VIEW_H: i32 = 800;
 const DASHBOARD_SCROLLED_SHARE: i32 = 2;
 const MEASURED_DASHBOARD_FRAMES: u64 = 10;
 const VIEW_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
@@ -71,30 +71,30 @@ fn read_sample_count() -> usize {
     })
 }
 
-fn load_dashboard() -> NakInstance {
-    let packed = nak_pack::pack(&read_guest_elf("dashboard"), &TEST_KEY).unwrap();
-    println!("dashboard.nak: {} bytes", packed.image.len());
+fn load_guest(name: &str) -> NakInstance {
+    let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).unwrap();
+    println!("{name}.nak: {} bytes", packed.image.len());
     let verified = verify_nak(&packed.image).unwrap();
     NakInstance::new(&verified).unwrap()
 }
 
-fn build_dashboard_context() -> FrameContext {
+fn build_view_context() -> FrameContext {
     FrameContext {
-        viewport_w: DASHBOARD_VIEW_W as u16,
-        viewport_h: DASHBOARD_VIEW_H as u16,
+        viewport_w: VIEW_W as u16,
+        viewport_h: VIEW_H as u16,
         ..FrameContext::default()
     }
 }
 
-fn render_dashboard(instance: &mut NakInstance) -> u32 {
+fn render_guest(instance: &mut NakInstance) -> u32 {
     instance
-        .run_render(build_dashboard_context())
-        .expect("the dashboard renders inside its fuel")
+        .run_render(build_view_context())
+        .expect("the guest renders inside its fuel")
 }
 
 fn capture_dashboard() -> CapturedDashboard {
-    let mut instance = load_dashboard();
-    render_dashboard(&mut instance);
+    let mut instance = load_guest("dashboard");
+    render_guest(&mut instance);
     let mut solver = LayoutSolver::new();
     solver.capture_and_validate_pass0(&instance.view()).unwrap();
     CapturedDashboard { instance, solver }
@@ -107,7 +107,7 @@ fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
     } = capture_dashboard();
     let mut atlas = Atlas::new_empty();
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
-    let view_rect = ClipRect::from_viewport(0, 0, view_w, DASHBOARD_VIEW_H);
+    let view_rect = ClipRect::from_viewport(0, 0, view_w, VIEW_H);
     let arena = instance.view();
     let elements = solver.elements().len();
     let mut solve = |scroll_y| {
@@ -183,8 +183,8 @@ fn measure_verify_nak_4mb() {
 #[test]
 #[ignore]
 fn measure_dashboard_render() {
-    let mut instance = load_dashboard();
-    let instructions = render_dashboard(&mut instance);
+    let mut instance = load_guest("dashboard");
+    let instructions = render_guest(&mut instance);
     let frame = instance.view().read_frame_context();
     let element_bytes = frame.element_count * size_of::<UiElement>() as u32;
     let arena_used = FRAME_ELEMENTS_OFFSET + element_bytes + frame.frame_bytes_used;
@@ -204,7 +204,22 @@ fn measure_dashboard_render() {
         100.0 * f64::from(instructions) / f64::from(MAX_FRAME_INSTRUCTIONS)
     );
     measure("dashboard render()", "instruction", || {
-        u64::from(render_dashboard(&mut instance))
+        u64::from(render_guest(&mut instance))
+    });
+}
+
+#[test]
+#[ignore]
+fn measure_showcase_render() {
+    let mut instance = load_guest("showcase");
+    let instructions = render_guest(&mut instance);
+    let frame = instance.view().read_frame_context();
+    println!(
+        "showcase render: {} elements, {} text bytes, {instructions} instructions",
+        frame.element_count, frame.frame_bytes_used
+    );
+    measure("showcase render()", "instruction", || {
+        u64::from(render_guest(&mut instance))
     });
 }
 
@@ -228,17 +243,13 @@ fn measure_dashboard_pass0() {
 #[test]
 #[ignore]
 fn measure_dashboard_solve_at_the_top() {
-    measure_dashboard_solve("dashboard Passes 1..4, 1280 px, top", DASHBOARD_VIEW_W, 0);
+    measure_dashboard_solve("dashboard Passes 1..4, 1280 px, top", VIEW_W, 0);
 }
 
 #[test]
 #[ignore]
 fn measure_dashboard_solve_narrow_at_the_top() {
-    measure_dashboard_solve(
-        "dashboard Passes 1..4, 900 px, top",
-        DASHBOARD_NARROW_VIEW_W,
-        0,
-    );
+    measure_dashboard_solve("dashboard Passes 1..4, 900 px, top", NARROW_VIEW_W, 0);
 }
 
 #[test]
@@ -246,7 +257,7 @@ fn measure_dashboard_solve_narrow_at_the_top() {
 fn measure_dashboard_solve_scrolled_to_the_middle() {
     measure_dashboard_solve(
         "dashboard Passes 1..4, 1280 px, middle",
-        DASHBOARD_VIEW_W,
+        VIEW_W,
         DASHBOARD_SCROLLED_SHARE,
     );
 }

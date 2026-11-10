@@ -105,7 +105,7 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>) {
             let name = Style::new().font(NAME_FONT_PX).text_color(theme.text);
             ui.text(name, "nak");
             let version = Style::new().font(BODY_FONT_PX).text_color(theme.text_muted);
-            ui.text_fmt(
+            ui.text(
                 version,
                 format_args!("version {}", env!("CARGO_PKG_VERSION")),
             );

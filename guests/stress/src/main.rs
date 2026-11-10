@@ -24,7 +24,7 @@ fn render(ui: &mut Ui, _ctx: &FrameContext) {
         counter.write(frames);
         frames
     };
-    ui.text_fmt(Style::new(), format_args!("frames: {frames} at {addr:#x}"));
+    ui.text(Style::new(), format_args!("frames: {frames} at {addr:#x}"));
     if frames.is_multiple_of(2) {
         write_numbers(ui);
         write_nodes(ui);

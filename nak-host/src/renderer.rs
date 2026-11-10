@@ -439,6 +439,7 @@ pub struct Renderer {
     render_finished: Vec<vk::Semaphore>,
     format: vk::SurfaceFormatKHR,
     present_mode: vk::PresentModeKHR,
+    swapchain_present_mode: vk::PresentModeKHR,
     supported_present_modes: Vec<vk::PresentModeKHR>,
     extent: vk::Extent2D,
     swapchain_is_stale: bool,
@@ -471,6 +472,7 @@ impl Renderer {
             render_finished: Vec::new(),
             format: vk::SurfaceFormatKHR::default(),
             present_mode,
+            swapchain_present_mode: present_mode,
             supported_present_modes: Vec::new(),
             extent: vk::Extent2D::default(),
             swapchain_is_stale: true,
@@ -681,7 +683,7 @@ impl Renderer {
     }
 
     fn recreate_swapchain(&mut self) -> Result<(), RendererError> {
-        // @SAFETY The device is idle before the per image objects and the retired swapchain are destroyed
+        // @SAFETY The device is idle before the per image objects and the old swapchain are destroyed
         unsafe {
             let capabilities = self
                 .surface_loader
@@ -696,6 +698,12 @@ impl Renderer {
                 .device_wait_idle()
                 .map_err(fail_in("vkDeviceWaitIdle"))?;
             self.destroy_per_image_objects();
+            // @INVARIANT A present mode change builds the swapchain with a null old_swapchain, because on the RTX 3070 (drivers 610.88 and 621.14) a swapchain built over a retired one with another present mode shows stretched old frames on every later resize, while each acquire and present succeeds and the extent equals the window
+            if self.swapchain_present_mode != self.present_mode {
+                self.swapchain_loader
+                    .destroy_swapchain(self.swapchain, None);
+                self.swapchain = vk::SwapchainKHR::null();
+            }
             let max_images = match capabilities.max_image_count {
                 0 => u32::MAX,
                 max => max,
@@ -723,6 +731,7 @@ impl Renderer {
             self.swapchain_loader
                 .destroy_swapchain(self.swapchain, None);
             self.swapchain = swapchain;
+            self.swapchain_present_mode = self.present_mode;
             self.images = self
                 .swapchain_loader
                 .get_swapchain_images(swapchain)

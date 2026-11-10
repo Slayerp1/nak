@@ -926,6 +926,7 @@ mod tests {
                 0,
                 0,
                 0,
+                None,
                 Some(&arena),
                 &mut atlas,
                 &mut prims,

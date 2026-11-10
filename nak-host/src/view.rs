@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::atlas::Atlas;
-use crate::layout::{ClipRect, LayoutError, LayoutSolveResult, LayoutSolver};
+use crate::layout::{ClipRect, LayoutError, LayoutSolveResult, LayoutSolver, TextSelection};
 use crate::pages::{ABOUT_SCHEME, HostPage};
 use crate::sandbox::{GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use nak_abi::{FrameContext, GpuPrimitive, MAX_CODE_RODATA_SIZE, MAX_DATA_BSS_SIZE, NakHeader};
@@ -90,6 +90,7 @@ pub struct InputState {
     pub scroll_y: i32,
     pub scroll_remainder: f64,
     pub hot_id: u64,
+    pub selection: Option<TextSelection>,
 }
 
 pub struct View {
@@ -246,6 +247,7 @@ impl View {
             self.input.scroll_y,
             mouse_x,
             mouse_y,
+            self.input.selection,
             arena.as_ref(),
             atlas,
             out_primitives,

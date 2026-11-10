@@ -11,7 +11,10 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
 
 use crate::atlas::Atlas;
-use crate::layout::{ClipRect, FontAtlas, LayoutSolveResult, LayoutSolver, NodeRect};
+use crate::layout::{
+    ClipRect, FontAtlas, LayoutSolveResult, LayoutSolver, NodeRect, TextSelection,
+};
+use crate::os_startup::{read_clipboard, write_clipboard};
 use crate::pages::HostPage;
 use crate::renderer::FrameSlot;
 use crate::view::{FrameTimings, View, calculate_elapsed_us};
@@ -112,7 +115,8 @@ pub struct Shell {
     shell_hot_id: u64,
     pointer_view: Option<usize>,
     body_rect: ClipRect,
-    dragged_divider: Option<u64>,
+    drag: Option<Drag>,
+    shell_selection: Option<TextSelection>,
     scroll_line_px: f32,
 }
 
@@ -143,7 +147,8 @@ impl Shell {
             shell_hot_id: 0,
             pointer_view: None,
             body_rect: ClipRect::default(),
-            dragged_divider: None,
+            drag: None,
+            shell_selection: None,
             scroll_line_px: Atlas::new_empty().line_height(SCROLL_FONT_PX) as f32,
         }
     }
@@ -168,7 +173,7 @@ impl Shell {
             self.dismiss_on_press(shell_clicked_id);
         }
         let clicked_action = if shell_clicked_id == ADDRESS && self.address_edit.is_some() {
-            self.place_address_caret();
+            self.place_address_caret(self.modifiers.shift_key());
             false
         } else {
             shell_clicked_id != 0 && self.apply_shell_action(shell_clicked_id, window_w, window_h)
@@ -257,8 +262,13 @@ impl Shell {
         }
         self.input.mouse_x = mouse_x;
         self.input.mouse_y = mouse_y;
-        if let Some(divider) = self.dragged_divider {
-            return self.move_divider(divider);
+        match self.drag {
+            Some(Drag::Divider(divider)) => return self.move_divider(divider),
+            Some(Drag::Address) => return self.place_address_caret(true),
+            Some(Drag::Text { view_index }) => {
+                return self.select_text_to_pointer(view_index, false);
+            }
+            None => {}
         }
         let hover_changed = self.has_hover_changed();
         self.update_inspected_element() || hover_changed
@@ -273,15 +283,25 @@ impl Shell {
     pub fn record_click(&mut self) {
         let shell_hot_id = self.find_shell_hot_id();
         if [DIVIDER_X, DIVIDER_Y].contains(&shell_hot_id) {
-            self.dragged_divider = Some(shell_hot_id);
+            self.drag = Some(Drag::Divider(shell_hot_id));
             self.dismiss_on_press(shell_hot_id);
             return;
         }
+        let view_index = self.find_pointer_view(shell_hot_id);
+        if view_index.is_some() {
+            self.clear_text_selections();
+        }
+        self.drag = if shell_hot_id == ADDRESS && self.address_edit.is_some() {
+            Some(Drag::Address)
+        } else {
+            self.select_text_to_pointer(view_index, true)
+                .then_some(Drag::Text { view_index })
+        };
         self.input.pending_click = true;
     }
 
-    pub fn end_divider_drag(&mut self) -> bool {
-        self.dragged_divider.take().is_some()
+    pub fn end_drag(&mut self) -> bool {
+        self.drag.take().is_some()
     }
 
     pub fn record_modifiers(&mut self, modifiers: ModifiersState) {
@@ -310,6 +330,10 @@ impl Shell {
 
     pub fn apply_key_press(&mut self, event: &KeyEvent, window_w: u32, window_h: u32) -> bool {
         let is_shortcut = self.modifiers.control_key() && !self.modifiers.alt_key();
+        if !event.repeat && is_shortcut && is_letter_key(event, "c", KeyCode::KeyC) {
+            self.copy_selected_text();
+            return false;
+        }
         let changes_shell = if event.repeat {
             false
         } else if let Some(id) = self.find_shortcut_id(event, is_shortcut) {
@@ -532,6 +556,7 @@ impl Shell {
                 0,
                 self.input.mouse_x.into(),
                 self.input.mouse_y.into(),
+                self.shell_selection,
                 None,
                 &mut Atlas::new_empty(),
                 out_primitives,
@@ -555,7 +580,10 @@ impl Shell {
         let view = tab.get_active_view();
         let body_rect = self.body_rect;
         let rects = tab.calculate_view_rects(body_rect);
-        let highlighted_divider = self.dragged_divider.unwrap_or(self.shell_hot_id);
+        let highlighted_divider = match self.drag {
+            Some(Drag::Divider(divider)) => divider,
+            _ => self.shell_hot_id,
+        };
         let address = match &self.address_edit {
             Some(edit) => Cow::Borrowed(edit.get_visible_text()),
             None => view.get_address(),
@@ -742,12 +770,14 @@ impl Shell {
         self.active = self.active.min(self.tabs.len() - 1);
         self.address_edit = None;
         self.inspected_element = None;
+        self.drag = None;
     }
 
     fn select_tab(&mut self, index: usize) {
         if index != self.active {
             self.active = index;
             self.address_edit = None;
+            self.drag = None;
         }
     }
 
@@ -797,16 +827,104 @@ impl Shell {
             edit.select_all();
             return true;
         }
+        if is_shortcut && is_letter_key(event, "x", KeyCode::KeyX) {
+            let Some(text) = edit.get_selected_text() else {
+                return false;
+            };
+            write_clipboard(text);
+            edit.insert("");
+            return true;
+        }
+        if is_shortcut && is_letter_key(event, "v", KeyCode::KeyV) {
+            let Some(text) = read_clipboard() else {
+                return false;
+            };
+            edit.insert(&text.replace(char::is_control, ""));
+            return true;
+        }
         edit.apply_key(event, is_shortcut, extends_selection)
     }
 
-    fn place_address_caret(&mut self) {
+    fn place_address_caret(&mut self, extends_selection: bool) -> bool {
         let Some(rect) = self.find_address_rect() else {
-            return;
+            return false;
         };
         let click_x = i32::from(self.input.mouse_x) - rect.x - i32::from(TEXT_FIELD_PADDING);
-        if let Some(edit) = &mut self.address_edit {
-            edit.place_caret(click_x, &Atlas::new_empty());
+        let Some(edit) = &mut self.address_edit else {
+            return false;
+        };
+        edit.place_caret(click_x, extends_selection, &Atlas::new_empty());
+        true
+    }
+
+    fn select_text_to_pointer(
+        &mut self,
+        view_index: Option<usize>,
+        starts_selection: bool,
+    ) -> bool {
+        let solver = match view_index {
+            Some(index) => match self.get_tab().views.get(index) {
+                Some(view) => view.get_solver(),
+                None => return false,
+            },
+            None => &self.shell_solver,
+        };
+        let mouse_x = i32::from(self.input.mouse_x);
+        let mouse_y = i32::from(self.input.mouse_y);
+        let atlas = Atlas::new_empty();
+        let extends_selection = !starts_selection;
+        let Some(focus) = solver.hit_test_text_pos(mouse_x, mouse_y, extends_selection, &atlas)
+        else {
+            return false;
+        };
+        let element_count = solver.elements().len();
+        if starts_selection {
+            self.clear_text_selections();
+        }
+        let selection = match view_index {
+            Some(index) => &mut self.get_view_mut(index).input.selection,
+            None => &mut self.shell_selection,
+        };
+        match selection {
+            Some(selection) if selection.element_count == element_count => {
+                if selection.focus == focus {
+                    return false;
+                }
+                selection.focus = focus;
+            }
+            _ => {
+                *selection = Some(TextSelection {
+                    anchor: focus,
+                    focus,
+                    element_count,
+                });
+            }
+        }
+        true
+    }
+
+    fn clear_text_selections(&mut self) {
+        self.shell_selection = None;
+        for view in &mut self.get_tab_mut().views {
+            view.input.selection = None;
+        }
+    }
+
+    fn copy_selected_text(&self) {
+        let text = match &self.address_edit {
+            Some(edit) => edit.get_selected_text().map(str::to_owned),
+            None => self
+                .shell_selection
+                .and_then(|selection| self.shell_solver.collect_selected_text(selection))
+                .or_else(|| {
+                    self.get_tab().views.iter().find_map(|view| {
+                        view.get_solver()
+                            .collect_selected_text(view.input.selection?)
+                    })
+                }),
+        };
+        if let Some(text) = text {
+            write_clipboard(&text);
         }
     }
 
@@ -836,7 +954,7 @@ impl Shell {
     }
 
     fn find_pointer_view(&self, shell_hot_id: u64) -> Option<usize> {
-        if shell_hot_id != 0 || self.dragged_divider.is_some() {
+        if shell_hot_id != 0 || matches!(self.drag, Some(Drag::Divider(_))) {
             return None;
         }
         self.get_tab().find_view_at(
@@ -888,7 +1006,12 @@ impl Shell {
     }
 
     fn pick_cursor_icon(&self) -> CursorIcon {
-        match self.dragged_divider.unwrap_or(self.shell_hot_id) {
+        let hot_id = match self.drag {
+            Some(Drag::Divider(divider)) => divider,
+            Some(Drag::Address | Drag::Text { .. }) => return CursorIcon::Text,
+            None => self.shell_hot_id,
+        };
+        match hot_id {
             DIVIDER_X => CursorIcon::ColResize,
             DIVIDER_Y => CursorIcon::RowResize,
             _ => CursorIcon::Default,
@@ -923,6 +1046,13 @@ impl Shell {
             ..FrameContext::default()
         }
     }
+}
+
+#[derive(Copy, Clone)]
+enum Drag {
+    Divider(u64),
+    Address,
+    Text { view_index: Option<usize> },
 }
 
 struct WindowInput {
@@ -1166,6 +1296,7 @@ mod tests {
 
     use super::*;
     use crate::atlas::PIXELS;
+    use crate::layout::TextPos;
     use crate::renderer::RING_SLOT_BYTES;
     use crate::sandbox::test_support::counted_loop_image;
     use crate::sandbox::{NakInstance, verify_nak};
@@ -1267,9 +1398,9 @@ mod tests {
         assert!(shell.record_pointer_left());
     }
 
-    // Catches a Reload that keeps the inspected element of the frame before it, so the Elements tab reads that index into the fresh opening frame.
+    // Catches a Reload that keeps the inspected element or the text selection of the frame before it, so the Elements tab reads that index into the fresh opening frame and Ctrl+C copies text the guest no longer draws.
     #[test]
-    fn a_reload_forgets_the_inspected_element() {
+    fn a_reload_forgets_the_inspected_element_and_the_selection() {
         let image = counted_loop_image(1);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let view = View::new(PathBuf::new(), image, instance, BTreeMap::new(), 0.0);
@@ -1280,7 +1411,99 @@ mod tests {
             view_index: 0,
             element_index: 0,
         });
+        let start = TextPos {
+            element_index: 0,
+            byte_offset: 0,
+        };
+        shell.get_view_mut(0).input.selection = Some(TextSelection {
+            anchor: start,
+            focus: TextPos {
+                byte_offset: 4,
+                ..start
+            },
+            element_count: 1,
+        });
         shell.reload_view(0, 1280, 800);
         assert!(shell.inspected_element.is_none());
+        assert!(shell.get_view(0).input.selection.is_none());
+    }
+
+    // Catches a press on page text or on a DevTools row that starts no selection, a drag that keeps the arrow cursor, a press on one surface that leaves the selection of the other in place, a press on a shell button that clears the page selection, a press that closes the address edit and so leaves its drag with a selection counted on the old shell elements, and a drag that outlives a change of tab.
+    #[test]
+    fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() {
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
+        shell.render_opening_frame(1280, 800);
+        shell.apply_shell_action(DEVTOOLS, 1280, 800);
+        let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
+        let mut primitives = vec![GpuPrimitive::default(); ring_primitives];
+        let mut atlas = vec![0u8; 4096];
+        let mut slot = FrameSlot {
+            primitives: &mut primitives,
+            atlas_dynamic: &mut atlas,
+            atlas_dynamic_base: PIXELS.len().next_multiple_of(4) as u32,
+            viewport_w: 1280,
+            viewport_h: 800,
+        };
+        shell.render_frame(&mut slot).unwrap();
+        let find_text_rect = |solver: &LayoutSolver, after: usize| {
+            let elements = solver.elements();
+            let index = (after..elements.len())
+                .find(|&index| elements[index].text_len > 0 && elements[index].id == 0)
+                .unwrap();
+            solver.get_node_rect(index)
+        };
+        let page_text = find_text_rect(shell.get_view(0).get_solver(), 0);
+        let network_tab = DevToolsTab::Network.get_id();
+        let elements = shell.shell_solver.elements();
+        let after_tabs = elements
+            .iter()
+            .position(|element| element.id == network_tab);
+        let devtools_row = find_text_rect(&shell.shell_solver, after_tabs.unwrap());
+        let drag_across = |shell: &mut Shell, slot: &mut FrameSlot<'_>, rect: NodeRect| {
+            let move_to = |shell: &mut Shell, x: i32| {
+                shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(rect.y + 4)))
+            };
+            move_to(shell, rect.x);
+            shell.record_click();
+            shell.render_frame(slot).unwrap();
+            move_to(shell, rect.x + 1);
+            move_to(shell, rect.x + rect.w);
+            assert_eq!(shell.render_frame(slot).unwrap().cursor, CursorIcon::Text);
+            assert!(shell.end_drag());
+        };
+
+        drag_across(&mut shell, &mut slot, page_text);
+        let view = shell.get_view(0);
+        let page_selection = view.input.selection.unwrap();
+        let selected_page_text = view.get_solver().collect_selected_text(page_selection);
+        assert_eq!(selected_page_text.as_deref(), Some("nak"));
+        let performance_tab = DevToolsTab::Performance.get_id();
+        let elements = shell.shell_solver.elements();
+        let tab_button = elements
+            .iter()
+            .position(|element| element.id == performance_tab);
+        let tab_button = shell.shell_solver.get_node_rect(tab_button.unwrap());
+        let on_tab_button =
+            PhysicalPosition::new(f64::from(tab_button.x + 4), f64::from(tab_button.y + 4));
+        shell.record_pointer(on_tab_button);
+        shell.record_click();
+        shell.render_frame(&mut slot).unwrap();
+        assert!(!shell.end_drag());
+        assert!(shell.get_view(0).input.selection.is_some());
+
+        shell.apply_shell_action(ADDRESS, 1280, 800);
+        shell.render_frame(&mut slot).unwrap();
+        drag_across(&mut shell, &mut slot, devtools_row);
+        assert!(shell.get_view(0).input.selection.is_none());
+        let shell_selection = shell.shell_selection.unwrap();
+        let selected_row_text = shell.shell_solver.collect_selected_text(shell_selection);
+        assert_eq!(selected_row_text.as_deref(), Some("guest"));
+
+        let on_row =
+            PhysicalPosition::new(f64::from(devtools_row.x), f64::from(devtools_row.y + 4));
+        shell.record_pointer(on_row);
+        shell.record_click();
+        shell.apply_shell_action(NEW_TAB, 1280, 800);
+        assert!(!shell.end_drag());
     }
 }

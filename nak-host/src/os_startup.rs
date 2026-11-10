@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use winit::raw_window_handle::RawWindowHandle;
 
-pub use os::show_failure;
+pub use os::{read_clipboard, show_failure, write_clipboard};
 
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("nak builds for Windows and Linux");
@@ -90,17 +90,26 @@ unsafe fn disable_implicit_vulkan_layers() {
 
 #[cfg(windows)]
 mod os {
+    use std::ptr;
+    use std::slice;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Foundation::{FILETIME, GlobalFree};
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
     #[cfg(not(debug_assertions))]
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     use windows_sys::core::BOOL;
 
+    const CF_UNICODETEXT: u32 = 13;
     const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
     const FILETIME_TICKS_PER_MS: f64 = 10_000.0;
 
@@ -110,7 +119,7 @@ mod os {
         let caption: Vec<u16> = "nak".encode_utf16().chain([0]).collect();
         unsafe {
             MessageBoxW(
-                std::ptr::null_mut(),
+                ptr::null_mut(),
                 text.as_ptr(),
                 caption.as_ptr(),
                 MB_OK | MB_ICONERROR,
@@ -120,6 +129,52 @@ mod os {
 
     #[cfg(debug_assertions)]
     pub fn show_failure(_message: &str) {}
+
+    pub fn write_clipboard(text: &str) {
+        let utf16: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        // @SAFETY GlobalLock returns a writable pointer to the utf16 length allocated by GlobalAlloc or null, and SetClipboardData owns the memory once it succeeds
+        unsafe {
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return;
+            }
+            EmptyClipboard();
+            let memory = GlobalAlloc(GMEM_MOVEABLE, utf16.len() * size_of::<u16>());
+            let target = GlobalLock(memory).cast::<u16>();
+            if target.is_null() {
+                GlobalFree(memory);
+            } else {
+                ptr::copy_nonoverlapping(utf16.as_ptr(), target, utf16.len());
+                GlobalUnlock(memory);
+                if SetClipboardData(CF_UNICODETEXT, memory).is_null() {
+                    GlobalFree(memory);
+                }
+            }
+            CloseClipboard();
+        }
+    }
+
+    pub fn read_clipboard() -> Option<String> {
+        // @SAFETY GetClipboardData returns memory that stays valid while the clipboard is open, and GlobalSize bounds the UTF 16 units GlobalLock points at
+        unsafe {
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return None;
+            }
+            let memory = GetClipboardData(CF_UNICODETEXT);
+            let source = GlobalLock(memory).cast::<u16>();
+            let text = (!source.is_null()).then(|| {
+                let units = slice::from_raw_parts(source, GlobalSize(memory) / size_of::<u16>());
+                let len = units
+                    .iter()
+                    .position(|&unit| unit == 0)
+                    .unwrap_or(units.len());
+                let text = String::from_utf16_lossy(&units[..len]);
+                GlobalUnlock(memory);
+                text
+            });
+            CloseClipboard();
+            text
+        }
+    }
 
     pub(super) unsafe fn prepare() {}
 
@@ -189,6 +244,12 @@ mod os {
     ];
 
     pub fn show_failure(_message: &str) {}
+
+    pub fn write_clipboard(_text: &str) {}
+
+    pub fn read_clipboard() -> Option<String> {
+        None
+    }
 
     pub(super) unsafe fn prepare() {
         grow_file_table();

@@ -9,10 +9,10 @@ use crate::renderer::RING_SLOT_BYTES;
 use crate::view::{FrameTimings, View};
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, GpuPrimitive, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_OVERLAY,
-    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, UiElement,
+    ANCHOR_RIGHT, GpuPrimitive, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY,
+    LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, UiElement,
 };
-use nak_ui::{Style, Ui, Variant, id, with_alpha};
+use nak_ui::{KV_FONT_SIZE, Style, Ui, Variant, id, with_alpha};
 
 pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
     DevToolsTab::Performance,
@@ -22,21 +22,20 @@ pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
 ];
 pub(super) const PRESENT_MODE: u64 = id("present_mode");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
-const DEVTOOLS_WIDTH: u16 = 300;
-const DEVTOOLS_HEIGHT: u16 = 340;
+const DEVTOOLS_WIDTH: u16 = 356;
+const DEVTOOLS_HEIGHT: u16 = 380;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_CONTENT_WIDTH: u16 = DEVTOOLS_WIDTH - 2 * DEVTOOLS_PADDING;
 const DEVTOOLS_GAP: u16 = 6;
 const DEVTOOLS_ROW_GAP: u16 = 2;
 const DEVTOOLS_TAB_HEIGHT: u16 = 24;
 const DEVTOOLS_TAB_PADDING: u16 = 8;
-const DEVTOOLS_FONT_PX: u16 = 12;
-const PRESENT_BUTTON_HEIGHT: u16 = 20;
+const PRESENT_BUTTON_HEIGHT: u16 = 22;
 const GAUGE_HEIGHT: u16 = 8;
 const INSPECTOR_CONTENT_ALPHA: u8 = 0x55;
 const INSPECTOR_PADDING_ALPHA: u8 = 0x44;
 const ELEMENT_BYTES: u64 = size_of::<UiElement>() as u64;
-const LAYOUT_FLAG_NAMES: [LayoutFlagName; 13] = [
+const LAYOUT_FLAG_NAMES: [LayoutFlagName; 15] = [
     LayoutFlagName::new(LAYOUT_ROW, "ROW"),
     LayoutFlagName::new(LAYOUT_COL, "COL"),
     LayoutFlagName::new(LAYOUT_WRAP, "WRAP"),
@@ -50,6 +49,8 @@ const LAYOUT_FLAG_NAMES: [LayoutFlagName; 13] = [
     LayoutFlagName::new(ANCHOR_BOTTOM, "ANCHOR_BOTTOM"),
     LayoutFlagName::new(ANCHOR_CENTER_X, "ANCHOR_CENTER_X"),
     LayoutFlagName::new(ANCHOR_CENTER_Y, "ANCHOR_CENTER_Y"),
+    LayoutFlagName::new(LAYOUT_MASONRY, "MASONRY"),
+    LayoutFlagName::new(LAYOUT_NO_SELECT, "NO_SELECT"),
 ];
 const RING_SLOT_KB: usize = RING_SLOT_BYTES / 1024;
 // @INVARIANT The atlas bakes the Greek block and has no U+00B5, so the micro sign of the DevTools rows is the Greek mu U+03BC
@@ -188,7 +189,7 @@ fn write_devtools_tab(ui: &mut Ui<&mut LayoutSolver>, devtools_tab: DevToolsTab,
         .style_button(devtools_tab.get_id(), variant)
         .h(DEVTOOLS_TAB_HEIGHT)
         .pad_xy(DEVTOOLS_TAB_PADDING, 0)
-        .font(DEVTOOLS_FONT_PX);
+        .font(KV_FONT_SIZE);
     ui.text(style, devtools_tab.get_label());
 }
 
@@ -229,7 +230,7 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings
             .style_button(PRESENT_MODE, Variant::Secondary)
             .h(PRESENT_BUTTON_HEIGHT)
             .pad_xy(DEVTOOLS_TAB_PADDING, 0)
-            .font(DEVTOOLS_FONT_PX);
+            .font(KV_FONT_SIZE);
         ui.text(button, timings.present_mode);
     });
     ui.kv_row("resizes", format_args!("{}", timings.resizes));
@@ -370,7 +371,7 @@ fn write_wide_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: fmt::Argumen
     let value_style = Style::new()
         .wrap()
         .w(DEVTOOLS_CONTENT_WIDTH)
-        .font(DEVTOOLS_FONT_PX)
+        .font(KV_FONT_SIZE)
         .text_color(ui.theme.text);
     ui.text_fmt(value_style, value);
 }
@@ -416,4 +417,74 @@ fn write_inspector_box(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, style: St
         let size = style.w(rect.get_width()).h(rect.get_height());
         ui.node(size);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::atlas::Atlas;
+    use crate::sandbox::test_support::counted_loop_image;
+    use crate::sandbox::{NakInstance, verify_nak};
+    use nak_abi::FrameContext;
+
+    // Catches a DevTools row at 14 px that runs into the right or the bottom padding of the panel, for a guest pane, for an element of a host page and with the dropped row shown.
+    #[test]
+    fn every_devtools_tab_fits_inside_the_panel_at_14_px() {
+        let image = counted_loop_image(1);
+        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+        let path = PathBuf::from("guests/hello.nak");
+        let guest = View::new(path, image, instance, BTreeMap::new(), 12.3);
+        let mut tab = Tab::new(0, guest);
+        tab.cycle_split();
+        let page = &mut tab.views[1];
+        page.render(FrameContext::default(), &mut FrameTimings::default());
+        let page_rect = ClipRect::from_viewport(0, 0, 600, 400);
+        page.solve(page_rect, -1, -1, &mut Atlas::new_empty(), &mut []);
+        tab.active_view = 0;
+        let inspected = Some(InspectedElement {
+            serial: 0,
+            view_index: 1,
+            element_index: 1,
+        });
+        let timings = FrameTimings {
+            dropped_primitives: 1,
+            present_mode: "Mailbox",
+            ..FrameTimings::default()
+        };
+        let window = ClipRect::from_viewport(0, 0, 800, 600);
+
+        for devtools_tab in DEVTOOLS_TABS {
+            let mut solver = LayoutSolver::new();
+            let mut ui = solver.begin_host_frame(0, 0);
+            write_devtools(&mut ui, devtools_tab, &timings, &tab, inspected);
+            solver
+                .solve(
+                    window,
+                    0,
+                    -1,
+                    -1,
+                    None,
+                    None,
+                    &mut Atlas::new_empty(),
+                    &mut [],
+                )
+                .unwrap();
+            let panel = solver.get_node_rect(0);
+            let padding = i32::from(DEVTOOLS_PADDING);
+            for index in 1..solver.count_solved_nodes() {
+                let rect = solver.get_node_rect(index);
+                assert!(
+                    rect.x >= panel.x + padding
+                        && rect.y >= panel.y + padding
+                        && rect.x + rect.w <= panel.x + panel.w - padding
+                        && rect.y + rect.h <= panel.y + panel.h - padding,
+                    "node {index} of {} leaves the content box of the panel",
+                    devtools_tab.get_label()
+                );
+            }
+        }
+    }
 }

@@ -81,6 +81,8 @@ pub const ANCHOR_RIGHT: u32 = 1 << 9;
 pub const ANCHOR_BOTTOM: u32 = 1 << 10;
 pub const ANCHOR_CENTER_X: u32 = 1 << 11;
 pub const ANCHOR_CENTER_Y: u32 = 1 << 12;
+pub const LAYOUT_MASONRY: u32 = 1 << 16;
+pub const LAYOUT_NO_SELECT: u32 = 1 << 17;
 
 /// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`).
 pub const UI_ELEMENT_HOT_BYTES: usize = 40;

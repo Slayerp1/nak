@@ -2,17 +2,19 @@
 
 use core::fmt;
 use core::hint::cold_path;
-use core::ops::ControlFlow;
+use core::ops::{ControlFlow, Range};
 
 use crate::sandbox::GuestArena;
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, GpuPrimitive, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_OVERLAY,
-    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, UiElement,
+    ANCHOR_RIGHT, GpuPrimitive, ICON_CLOSE, ICON_WARNING, LAYOUT_COL, LAYOUT_EXPAND_H,
+    LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER,
+    LAYOUT_ROW, LAYOUT_WRAP, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
+    PRIM_KIND_ICON_RGBA, UiElement,
 };
-use nak_ui::{ElementSink, Ui};
+use nak_ui::{ElementSink, SELECTION_COLOR, Ui};
 
+const MAX_MASONRY_COLS: usize = 16;
 const _: () = assert!(
     (MAX_FRAME_ARENA_SIZE as i64) * (i32::MAX as i64) < i64::MAX / 4,
     "the widest text a frame can hold stays far below i64::MAX in 26.6 units"
@@ -194,6 +196,7 @@ struct LayoutNodeScratch {
     first_child: u32,
     next_sibling: u32,
     clip_rect: ClipRect,
+    no_select: bool,
 }
 
 /// Resolved output from a 5-Pass Layout solve.
@@ -213,6 +216,26 @@ pub struct NodeRect {
     pub h: i32,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TextPos {
+    pub element_index: usize,
+    pub byte_offset: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct TextSelection {
+    pub anchor: TextPos,
+    pub focus: TextPos,
+    pub element_count: usize,
+}
+
+impl TextSelection {
+    fn to_range(self, element_count: usize) -> Option<Range<TextPos>> {
+        (self.element_count == element_count && self.anchor != self.focus)
+            .then(|| self.anchor.min(self.focus)..self.anchor.max(self.focus))
+    }
+}
+
 /// Host-side 5-Pass Clay-style Layout Solver.
 #[derive(Default)]
 pub struct LayoutSolver {
@@ -221,6 +244,7 @@ pub struct LayoutSolver {
     text_scratch: String,
     scratch: Vec<LayoutNodeScratch>,
     frame_bytes_used: u32,
+    solved_scroll_y: i32,
 }
 
 impl LayoutSolver {
@@ -277,6 +301,7 @@ impl LayoutSolver {
         scroll_y: i32,
         mouse_x: i32,
         mouse_y: i32,
+        selection: Option<TextSelection>,
         arena: Option<&GuestArena>,
         atlas: &mut impl FontAtlas,
         out_primitives: &mut [GpuPrimitive],
@@ -287,6 +312,7 @@ impl LayoutSolver {
         if n == 0 {
             return Ok(LayoutSolveResult::default());
         }
+        let selected_range = selection.and_then(|selection| selection.to_range(n));
 
         let viewport_w = (view_rect.max_x as i64 - view_rect.min_x as i64).max(0);
         let viewport_h = (view_rect.max_y as i64 - view_rect.min_y as i64).max(0);
@@ -390,16 +416,24 @@ impl LayoutSolver {
         for i in (0..n).rev() {
             let elem = self.elements[i];
             let flags = elem.layout_flags;
+            let is_row = (flags & LAYOUT_ROW) != 0;
+            let is_wrap = (flags & LAYOUT_WRAP) != 0;
+            let is_masonry = is_row && is_wrap && (flags & LAYOUT_MASONRY) != 0;
+            let masonry_h = if is_masonry {
+                self.place_masonry_children(i)
+            } else {
+                0
+            };
 
             let h = if elem.height > 0 {
                 elem.height as i64
             } else {
-                let is_row = (flags & LAYOUT_ROW) != 0;
-                let is_wrap = (flags & LAYOUT_WRAP) != 0;
                 let pad_v = (elem.padding[0] as i64) + (elem.padding[2] as i64);
                 let gap = elem.gap as i64;
                 let inner_w = self.scratch[i].inner_w;
-                let child_content_h = if is_row && is_wrap {
+                let child_content_h = if is_masonry {
+                    masonry_h
+                } else if is_row && is_wrap {
                     // Walk the intrusive forward child list (`c_1 -> c_k`, sentinel `0`) using the
                     // exact same greedy line-break rule as Pass 4.
                     let mut line_w = 0i64;
@@ -464,6 +498,7 @@ impl LayoutSolver {
         let content_h = clamp_to_i32(self.scratch[0].h);
         // @INVARIANT Pass 4 draws at a scroll inside the content, so a View whose content lost height draws its end in this frame and the hit test lands on what is drawn
         let scroll_y = scroll_y.clamp(0, (content_h - clamp_to_i32(viewport_h)).max(0));
+        self.solved_scroll_y = scroll_y;
 
         // =========================================================================
         // PASS 4: Final Heights, Alignment, Culling, Hit-Testing & VRAM Emit (0 .. N)
@@ -473,6 +508,8 @@ impl LayoutSolver {
         for i in 0..n {
             let elem = self.elements[i];
             let flags = elem.layout_flags;
+            let parent_no_select = i > 0 && self.scratch[elem.parent_idx as usize].no_select;
+            self.scratch[i].no_select = (flags & LAYOUT_NO_SELECT) != 0 || parent_no_select;
 
             // Step 4A: Finalize `h[i]` (`LAYOUT_EXPAND_H`).
             if i == 0 {
@@ -533,6 +570,9 @@ impl LayoutSolver {
                     };
                     self.scratch[i].x = p_inner_x + anchor_x;
                     self.scratch[i].y = p_inner_y + anchor_y;
+                } else if p_is_row && p_is_wrap && (p_flags & LAYOUT_MASONRY) != 0 {
+                    self.scratch[i].x += self.scratch[p].cursor_x;
+                    self.scratch[i].y += self.scratch[p].cursor_y;
                 } else if p_is_row && p_is_wrap {
                     let p_inner_start_x = self.scratch[p].x + (p_elem.padding[3] as i64);
                     if self.scratch[p].line_items > 0
@@ -686,110 +726,60 @@ impl LayoutSolver {
                 && (elem.text_color & 0xFF) != 0
                 && !self_clip.is_empty()
             {
-                let font_size = elem.font_size.max(1);
-                let line_h = atlas.line_height(font_size) as i64;
-                let ascent = atlas.ascent(font_size) as i64;
-                let inner_w = self.scratch[i].inner_w;
-                let wrap_limit = if (flags & LAYOUT_WRAP) != 0 {
-                    Some(inner_w)
-                } else {
-                    None
-                };
-                let is_row = (flags & LAYOUT_ROW) != 0;
-                let center_h = if is_row {
-                    (flags & ALIGN_CENTER_MAIN) != 0
-                } else {
-                    (flags & ALIGN_CENTER_CROSS) != 0
-                };
-                let center_v = if is_row {
-                    (flags & ALIGN_CENTER_CROSS) != 0
-                } else {
-                    (flags & ALIGN_CENTER_MAIN) != 0
-                };
-
-                let text = self.element_text(i);
-                let base_y_offset = if center_v {
-                    let total_lines = count_text_lines(text, font_size, wrap_limit, atlas);
-                    (inner_h - total_lines * line_h).max(0) / 2
-                } else {
-                    0
-                };
-
-                let text_origin_x = x + pad_left;
-                let text_origin_y = (if i == 0 {
-                    y + pad_top - scroll_y as i64
-                } else {
-                    y + pad_top
-                }) + base_y_offset;
-                let clip_min_packed = self_clip.pack_min();
-                let clip_max_packed = self_clip.pack_max();
+                let selected_bytes = selected_range
+                    .as_ref()
+                    .and_then(|range| self.find_selected_bytes(i, range));
                 let text_color = elem.text_color;
 
-                let mut line_idx = 0i64;
-                for_each_text_line(
-                    text,
-                    font_size,
-                    wrap_limit,
-                    center_h,
-                    atlas,
-                    |line_str, line_w_px| {
-                        let line_top_y = text_origin_y + line_idx * line_h;
-                        let line_bottom_y = line_top_y + line_h;
-                        line_idx += 1;
-
-                        if line_top_y >= self_clip.max_y as i64 {
-                            return ControlFlow::Break(());
+                self.for_each_visible_element_line(i, atlas, |line| {
+                    let mut write = |rect, color, kind_and_offset| {
+                        write_flat_primitive(
+                            out_primitives,
+                            &mut written,
+                            &mut dropped,
+                            self_clip,
+                            rect,
+                            color,
+                            kind_and_offset,
+                        );
+                    };
+                    if let Some(bytes) = &selected_bytes {
+                        let start = bytes.start.max(line.byte_offset);
+                        let end = bytes.end.min(line.byte_offset + line.text.len());
+                        if start < end {
+                            let measure_to = |byte: usize| {
+                                let prefix = &line.text[..byte - line.byte_offset];
+                                i64::from(measure_text_width(atlas, prefix, line.font_size))
+                            };
+                            let box_x = line.start_x + measure_to(start);
+                            let box_w = line.start_x + measure_to(end) - box_x;
+                            let selection_box =
+                                ClipRect::from_rect_i64(box_x, line.top_y, box_w, line.line_h);
+                            let box_kind = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0);
+                            write(selection_box, SELECTION_COLOR, box_kind);
                         }
-                        if line_bottom_y <= self_clip.min_y as i64 {
-                            return ControlFlow::Continue(());
+                    }
+
+                    let baseline_y = line.top_y + line.ascent;
+                    let mut pen_x_26_6 = 0i64;
+                    for ch in line.text.chars() {
+                        let phase = ((pen_x_26_6 >> 4) & 3) as u8;
+                        let m = atlas.glyph_metrics(ch, line.font_size, phase);
+                        let gx = line.start_x + (pen_x_26_6 >> 6) + (m.bearing_x as i64);
+                        let gy = baseline_y - (m.bearing_y as i64);
+                        pen_x_26_6 += m.advance_26_6 as i64;
+
+                        if m.width > 0 && m.height > 0 {
+                            let glyph_box =
+                                ClipRect::from_rect_i64(gx, gy, m.width.into(), m.height.into());
+                            let glyph_kind = GpuPrimitive::pack_kind_and_offset(
+                                PRIM_KIND_GLYPH_GRAY,
+                                m.atlas_offset,
+                            );
+                            write(glyph_box, text_color, glyph_kind);
                         }
-
-                        let line_start_x = if center_h {
-                            text_origin_x + (inner_w - line_w_px).max(0) / 2
-                        } else {
-                            text_origin_x
-                        };
-                        let baseline_y = line_top_y + ascent;
-                        let mut pen_x_26_6 = 0i64;
-
-                        for ch in line_str.chars() {
-                            let phase = ((pen_x_26_6 >> 4) & 3) as u8;
-                            let m = atlas.glyph_metrics(ch, font_size, phase);
-                            let gx = line_start_x + (pen_x_26_6 >> 6) + (m.bearing_x as i64);
-                            let gy = baseline_y - (m.bearing_y as i64);
-                            pen_x_26_6 += m.advance_26_6 as i64;
-
-                            if m.width > 0 && m.height > 0 {
-                                let gw = m.width as i64;
-                                let gh = m.height as i64;
-                                let is_visible = !self_clip
-                                    .intersect(ClipRect::from_rect_i64(gx, gy, gw, gh))
-                                    .is_empty();
-                                if is_visible && written == out_primitives.len() {
-                                    dropped += 1;
-                                } else if is_visible {
-                                    out_primitives[written] = GpuPrimitive {
-                                        pos: [gx as f32, gy as f32],
-                                        size: [gw as f32, gh as f32],
-                                        bg_color: text_color,
-                                        border_color: 0,
-                                        radius: 0.0,
-                                        shadow_blur: 0.0,
-                                        clip_min_xy: clip_min_packed,
-                                        clip_max_xy: clip_max_packed,
-                                        kind_and_offset: GpuPrimitive::pack_kind_and_offset(
-                                            PRIM_KIND_GLYPH_GRAY,
-                                            m.atlas_offset,
-                                        ),
-                                        border_width: 0.0,
-                                    };
-                                    written += 1;
-                                }
-                            }
-                        }
-                        ControlFlow::Continue(())
-                    },
-                );
+                    }
+                });
             }
         }
 
@@ -815,6 +805,74 @@ impl LayoutSolver {
         self.scratch[..self.count_solved_nodes()]
             .iter()
             .rposition(|scratch| scratch.clip_rect.contains(mouse_x, mouse_y))
+    }
+
+    pub fn hit_test_text_pos(
+        &self,
+        mouse_x: i32,
+        mouse_y: i32,
+        extends_selection: bool,
+        atlas: &impl FontAtlas,
+    ) -> Option<TextPos> {
+        if !extends_selection && self.is_no_select_at(mouse_x, mouse_y) {
+            return None;
+        }
+        let mouse_x = i64::from(mouse_x);
+        let mouse_y = i64::from(mouse_y);
+        let mut hit_on_line = None;
+        let mut last_line_end = None;
+        let mut first_line_start = None;
+        for i in 0..self.count_solved_nodes() {
+            if !self.is_element_selectable(i) {
+                continue;
+            }
+            self.for_each_visible_element_line(i, atlas, |line| {
+                first_line_start.get_or_insert(TextPos {
+                    element_index: i,
+                    byte_offset: line.byte_offset,
+                });
+                let bottom_y = line.top_y + line.line_h;
+                if mouse_y >= line.top_y && mouse_y < bottom_y {
+                    if hit_on_line.is_none() || mouse_x >= line.start_x {
+                        let line_x = clamp_to_i32(mouse_x - line.start_x);
+                        let offset =
+                            find_nearest_char_boundary(atlas, line.text, line.font_size, line_x);
+                        hit_on_line = Some(TextPos {
+                            element_index: i,
+                            byte_offset: line.byte_offset + offset,
+                        });
+                    }
+                } else if mouse_y >= bottom_y {
+                    last_line_end = Some(TextPos {
+                        element_index: i,
+                        byte_offset: line.byte_offset + line.text.len(),
+                    });
+                }
+            });
+        }
+        if !extends_selection {
+            return hit_on_line;
+        }
+        hit_on_line.or(last_line_end).or(first_line_start)
+    }
+
+    pub fn collect_selected_text(&self, selection: TextSelection) -> Option<String> {
+        let range = selection.to_range(self.count_solved_nodes())?;
+        let mut selected = String::new();
+        let mut previous_rect: Option<NodeRect> = None;
+        for i in range.start.element_index..=range.end.element_index {
+            let Some(bytes) = self.find_selected_bytes(i, &range) else {
+                continue;
+            };
+            let rect = self.get_node_rect(i);
+            if let Some(previous) = previous_rect {
+                let shares_line = previous.y < rect.y + rect.h && rect.y < previous.y + previous.h;
+                selected.push(if shares_line { ' ' } else { '\n' });
+            }
+            selected.push_str(&self.element_text(i)[bytes]);
+            previous_rect = Some(rect);
+        }
+        (!selected.is_empty()).then_some(selected)
     }
 
     // @INVARIANT Pass 0 clears the scratch, so a View rendered since its last solve has fewer solved nodes than elements
@@ -938,6 +996,144 @@ impl LayoutSolver {
         let start = self.snap_text_offsets[i] as usize;
         &self.text_scratch[start..start + (elem.text_len as usize)]
     }
+
+    fn is_element_selectable(&self, index: usize) -> bool {
+        let text = self.element_text(index);
+        !text.is_empty()
+            && !self.scratch[index].no_select
+            && !text.starts_with(|ch| (ICON_CLOSE..=ICON_WARNING).contains(&ch))
+    }
+
+    fn is_no_select_at(&self, mouse_x: i32, mouse_y: i32) -> bool {
+        self.scratch[..self.count_solved_nodes()]
+            .iter()
+            .zip(&self.elements)
+            .rposition(|(scratch, elem)| {
+                (elem.id != 0 || scratch.no_select) && scratch.clip_rect.contains(mouse_x, mouse_y)
+            })
+            .is_some_and(|index| self.scratch[index].no_select)
+    }
+
+    fn find_selected_bytes(&self, index: usize, range: &Range<TextPos>) -> Option<Range<usize>> {
+        let is_inside = (range.start.element_index..=range.end.element_index).contains(&index);
+        if !is_inside || !self.is_element_selectable(index) {
+            return None;
+        }
+        let text = self.element_text(index);
+        let start = if index == range.start.element_index {
+            text.floor_char_boundary(range.start.byte_offset)
+        } else {
+            0
+        };
+        let end = if index == range.end.element_index {
+            text.floor_char_boundary(range.end.byte_offset)
+        } else {
+            text.len()
+        };
+        (start < end).then_some(start..end)
+    }
+
+    fn place_masonry_children(&mut self, parent: usize) -> i64 {
+        let first = self.scratch[parent].first_child as usize;
+        if first == 0 {
+            return 0;
+        }
+        let gap = self.elements[parent].gap as i64;
+        let stride = (self.scratch[first].w + gap).max(1);
+        let columns =
+            ((self.scratch[parent].inner_w + gap) / stride).clamp(1, MAX_MASONRY_COLS as i64);
+        let mut heights = [0i64; MAX_MASONRY_COLS];
+        let mut child = first;
+        while child != 0 {
+            let column = (0..columns as usize)
+                .min_by_key(|&column| heights[column])
+                .unwrap_or(0);
+            self.scratch[child].x = column as i64 * stride;
+            self.scratch[child].y = heights[column];
+            heights[column] += self.scratch[child].h + gap;
+            child = self.scratch[child].next_sibling as usize;
+        }
+        heights.into_iter().max().unwrap_or(0) - gap
+    }
+
+    fn for_each_visible_element_line(
+        &self,
+        index: usize,
+        atlas: &impl FontAtlas,
+        mut on_line: impl FnMut(ElementLine<'_>),
+    ) {
+        let elem = self.elements[index];
+        let flags = elem.layout_flags;
+        let scratch = self.scratch[index];
+        if scratch.clip_rect.is_empty() {
+            return;
+        }
+        let font_size = elem.font_size.max(1);
+        let line_h = atlas.line_height(font_size) as i64;
+        let ascent = atlas.ascent(font_size) as i64;
+        let inner_w = scratch.inner_w;
+        let inner_h = scratch.inner_h;
+        let wrap_limit = ((flags & LAYOUT_WRAP) != 0).then_some(inner_w);
+        let is_row = (flags & LAYOUT_ROW) != 0;
+        let center_h = if is_row {
+            (flags & ALIGN_CENTER_MAIN) != 0
+        } else {
+            (flags & ALIGN_CENTER_CROSS) != 0
+        };
+        let center_v = if is_row {
+            (flags & ALIGN_CENTER_CROSS) != 0
+        } else {
+            (flags & ALIGN_CENTER_MAIN) != 0
+        };
+
+        let text = self.element_text(index);
+        let base_y_offset = if center_v {
+            let total_lines = count_text_lines(text, font_size, wrap_limit, atlas);
+            (inner_h - total_lines * line_h).max(0) / 2
+        } else {
+            0
+        };
+        let scroll_y = if index == 0 { self.solved_scroll_y } else { 0 };
+        let text_origin_x = scratch.x + (elem.padding[3] as i64);
+        let text_origin_y = scratch.y + (elem.padding[0] as i64) - scroll_y as i64 + base_y_offset;
+
+        let mut line_idx = 0i64;
+        for_each_text_line(
+            text,
+            font_size,
+            wrap_limit,
+            center_h,
+            atlas,
+            |line_str, line_w_px, byte_offset| {
+                let top_y = text_origin_y + line_idx * line_h;
+                let bottom_y = top_y + line_h;
+                line_idx += 1;
+
+                if top_y >= scratch.clip_rect.max_y as i64 {
+                    return ControlFlow::Break(());
+                }
+                if bottom_y <= scratch.clip_rect.min_y as i64 {
+                    return ControlFlow::Continue(());
+                }
+
+                let start_x = if center_h {
+                    text_origin_x + (inner_w - line_w_px).max(0) / 2
+                } else {
+                    text_origin_x
+                };
+                on_line(ElementLine {
+                    text: line_str,
+                    byte_offset,
+                    start_x,
+                    top_y,
+                    line_h,
+                    ascent,
+                    font_size,
+                });
+                ControlFlow::Continue(())
+            },
+        );
+    }
 }
 
 impl ElementSink for &mut LayoutSolver {
@@ -965,11 +1161,75 @@ impl ElementSink for &mut LayoutSolver {
 
 pub fn measure_text_width(atlas: &impl FontAtlas, text: &str, font_size: u16) -> i32 {
     let mut width = 0i64;
-    for_each_text_line(text, font_size.max(1), None, true, atlas, |_, line_w| {
+    for_each_text_line(text, font_size.max(1), None, true, atlas, |_, line_w, _| {
         width = width.max(line_w);
         ControlFlow::Continue(())
     });
     clamp_to_i32(width)
+}
+
+pub fn find_nearest_char_boundary(
+    atlas: &impl FontAtlas,
+    text: &str,
+    font_size: u16,
+    x: i32,
+) -> usize {
+    let target_26_6 = i64::from(x) * 64;
+    let mut pen_x_26_6 = 0i64;
+    for (index, ch) in text.char_indices() {
+        let phase = ((pen_x_26_6 >> 4) & 3) as u8;
+        let next_pen = pen_x_26_6 + atlas.glyph_metrics(ch, font_size, phase).advance_26_6 as i64;
+        if 2 * target_26_6 < pen_x_26_6 + next_pen {
+            return index;
+        }
+        pen_x_26_6 = next_pen;
+    }
+    text.len()
+}
+
+struct ElementLine<'a> {
+    text: &'a str,
+    byte_offset: usize,
+    start_x: i64,
+    top_y: i64,
+    line_h: i64,
+    ascent: i64,
+    font_size: u16,
+}
+
+#[inline]
+fn write_flat_primitive(
+    out_primitives: &mut [GpuPrimitive],
+    written: &mut usize,
+    dropped: &mut usize,
+    clip: ClipRect,
+    rect: ClipRect,
+    color: u32,
+    kind_and_offset: u32,
+) {
+    if clip.intersect(rect).is_empty() {
+        return;
+    }
+    if *written == out_primitives.len() {
+        *dropped += 1;
+        return;
+    }
+    out_primitives[*written] = GpuPrimitive {
+        pos: [rect.min_x as f32, rect.min_y as f32],
+        size: [
+            (rect.max_x - rect.min_x) as f32,
+            (rect.max_y - rect.min_y) as f32,
+        ],
+        bg_color: color,
+        border_color: 0,
+        radius: 0.0,
+        shadow_blur: 0.0,
+        clip_min_xy: clip.pack_min(),
+        clip_max_xy: clip.pack_max(),
+        kind_and_offset,
+        border_width: 0.0,
+    };
+    *written += 1;
 }
 
 fn count_text_lines(
@@ -982,7 +1242,7 @@ fn count_text_lines(
         return 1 + text.bytes().filter(|&byte| byte == b'\n').count() as i64;
     }
     let mut lines = 0i64;
-    for_each_text_line(text, font_size, wrap_limit, false, atlas, |_, _| {
+    for_each_text_line(text, font_size, wrap_limit, false, atlas, |_, _, _| {
         lines += 1;
         ControlFlow::Continue(())
     });
@@ -998,9 +1258,12 @@ fn for_each_text_line<'a>(
     max_width_px: Option<i64>,
     need_width: bool,
     atlas: &impl FontAtlas,
-    mut on_line: impl FnMut(&'a str, i64) -> ControlFlow<()>,
+    mut on_line: impl FnMut(&'a str, i64, usize) -> ControlFlow<()>,
 ) {
+    let mut para_offset = 0usize;
     for para in text.split('\n') {
+        let current_para_offset = para_offset;
+        para_offset += para.len() + 1;
         let Some(limit_px) = max_width_px else {
             let mut pen_x_26_6 = 0i64;
             if need_width {
@@ -1009,22 +1272,23 @@ fn for_each_text_line<'a>(
                     pen_x_26_6 += atlas.glyph_metrics(ch, font_size, phase).advance_26_6 as i64;
                 }
             }
-            if on_line(para, (pen_x_26_6 + 63) >> 6).is_break() {
+            if on_line(para, (pen_x_26_6 + 63) >> 6, current_para_offset).is_break() {
                 return;
             }
             continue;
         };
 
         if para.is_empty() {
-            if on_line("", 0).is_break() {
+            if on_line("", 0, current_para_offset).is_break() {
                 return;
             }
             continue;
         }
 
         let limit_px = limit_px.max(1);
-        let mut rem = para;
-        while !rem.is_empty() {
+        let mut line_start = 0usize;
+        while line_start < para.len() {
+            let rem = &para[line_start..];
             let mut line_pen_26_6 = 0i64;
             let mut last_break_trim_end: Option<(usize, i64)> = None;
             let mut last_break_next_start: usize = 0;
@@ -1059,13 +1323,14 @@ fn for_each_text_line<'a>(
                 line_pen_26_6 = next_pen;
             }
 
+            let line_offset = current_para_offset + line_start;
             if let Some((emit_end, width_px, next_start)) = split_at {
-                if on_line(&rem[..emit_end], width_px).is_break() {
+                if on_line(&rem[..emit_end], width_px, line_offset).is_break() {
                     return;
                 }
-                rem = &rem[next_start..];
+                line_start += next_start;
             } else {
-                if on_line(rem, (line_pen_26_6 + 63) >> 6).is_break() {
+                if on_line(rem, (line_pen_26_6 + 63) >> 6, line_offset).is_break() {
                     return;
                 }
                 break;
@@ -1095,6 +1360,7 @@ pub(crate) mod tests {
     use nak_ui::{Style, Variant, id};
 
     const MEASURED_FRAMES: u64 = 100;
+    const MEASURED_TEXT_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789";
     const HOST_BUTTON: u64 = id("go");
     const HOST_ROOT_BG: u32 = 0x1E1E_2EFF;
     const HOST_TEXT_COLOR: u32 = 0xCDD6_F4FF;
@@ -1209,6 +1475,42 @@ pub(crate) mod tests {
             self.as_bytes_mut()[start..start + bytes.len()].copy_from_slice(bytes);
             solver.capture_and_validate_pass0(&self.view())
         }
+    }
+
+    fn measure_text_lines(name: &str, is_selected: bool) {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            for _ in 0..3_000 {
+                let style = Style::new().font(16).text_color(HOST_TEXT_COLOR);
+                ui.text(style, MEASURED_TEXT_LINE);
+            }
+        });
+        let count = solver.elements().len();
+        let selection = is_selected.then_some(TextSelection {
+            anchor: TextPos {
+                element_index: 1,
+                byte_offset: 0,
+            },
+            focus: TextPos {
+                element_index: count - 1,
+                byte_offset: MEASURED_TEXT_LINE.len(),
+            },
+            element_count: count,
+        });
+        let viewport = ClipRect::from_viewport(0, 0, 1000, 60_000);
+        let mut atlas = DeterministicAtlas::default();
+        let mut prims = vec![GpuPrimitive::default(); 200_000];
+        measure(name, "primitive", || {
+            let mut emitted = 0;
+            for _ in 0..MEASURED_FRAMES {
+                emitted += solver
+                    .solve(viewport, 0, -1, -1, selection, None, &mut atlas, &mut prims)
+                    .unwrap()
+                    .emitted_primitives as u64;
+            }
+            emitted
+        });
     }
 
     fn build_card_list(cards: usize) -> Vec<UiElement> {
@@ -1357,6 +1659,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 0,
+                None,
                 Some(&arena.view()),
                 &mut atlas,
                 &mut prims,
@@ -1518,6 +1821,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 None,
+                None,
                 &mut atlas,
                 &mut prims,
             )
@@ -1559,7 +1863,7 @@ pub(crate) mod tests {
         ];
         arena.capture(&mut solver, &wide_text, 0).unwrap();
         solver
-            .solve(viewport, 0, 0, 0, None, &mut atlas, &mut prims)
+            .solve(viewport, 0, 0, 0, None, None, &mut atlas, &mut prims)
             .unwrap();
         let advance_26_6 = (u16::MAX as i64) * 38;
         let expected_w = ((chars as i64) * advance_26_6 + 63) >> 6;
@@ -1580,7 +1884,7 @@ pub(crate) mod tests {
         }));
         arena.capture(&mut solver, &wide_row, 0).unwrap();
         let solved = solver
-            .solve(viewport, 0, 0, 0, None, &mut atlas, &mut prims)
+            .solve(viewport, 0, 0, 0, None, None, &mut atlas, &mut prims)
             .unwrap();
         assert_eq!(
             solved.emitted_primitives, 2,
@@ -1648,6 +1952,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 0,
+                None,
                 None,
                 &mut atlas,
                 &mut prims,
@@ -1733,6 +2038,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 None,
+                None,
                 &mut atlas,
                 &mut prims,
             )
@@ -1750,6 +2056,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 0,
+                None,
                 None,
                 &mut atlas,
                 &mut prims,
@@ -1769,6 +2076,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 None,
+                None,
                 &mut atlas,
                 &mut prims,
             )
@@ -1782,18 +2090,18 @@ pub(crate) mod tests {
         // Multi-space text wrapping preserves intermediate words ("a b") and re-measures from phase 0,
         // falling back to character-boundary wrapping when a single word exceeds `limit_px`.
         let mut lines = Vec::new();
-        for_each_text_line("a b cdefg", 10, Some(32), true, &atlas, |s, w| {
-            lines.push((s, w));
+        for_each_text_line("a b cdefg", 10, Some(32), true, &atlas, |s, w, off| {
+            lines.push((s, w, off));
             ControlFlow::Continue(())
         });
-        assert_eq!(lines, vec![("a b", 18), ("cdefg", 30)]);
+        assert_eq!(lines, vec![("a b", 18, 0), ("cdefg", 30, 4)]);
 
         lines.clear();
-        for_each_text_line("a b cdefg", 10, Some(28), true, &atlas, |s, w| {
-            lines.push((s, w));
+        for_each_text_line("a b cdefg", 10, Some(28), true, &atlas, |s, w, off| {
+            lines.push((s, w, off));
             ControlFlow::Continue(())
         });
-        assert_eq!(lines, vec![("a b", 18), ("cdef", 24), ("g", 6)]);
+        assert_eq!(lines, vec![("a b", 18, 0), ("cdef", 24, 4), ("g", 6, 8)]);
     }
 
     // Catches a solve at a scroll past the end of the content, which drew the cards above the viewport and hit tested the pointer where nothing was drawn.
@@ -1809,7 +2117,7 @@ pub(crate) mod tests {
         let mut at_end = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let mut past_end = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let content_h = solver
-            .solve(viewport, 0, -1, -1, None, &mut atlas, &mut at_end)
+            .solve(viewport, 0, -1, -1, None, None, &mut atlas, &mut at_end)
             .unwrap()
             .content_h;
         assert_eq!(content_h, 8_000);
@@ -1819,6 +2127,7 @@ pub(crate) mod tests {
                 content_h - 800,
                 500,
                 790,
+                None,
                 None,
                 &mut atlas,
                 &mut at_end,
@@ -1830,6 +2139,7 @@ pub(crate) mod tests {
                 content_h + 5_000,
                 500,
                 790,
+                None,
                 None,
                 &mut atlas,
                 &mut past_end,
@@ -1864,6 +2174,7 @@ pub(crate) mod tests {
                 500,
                 10,
                 None,
+                None,
                 &mut atlas,
                 &mut prims,
             )
@@ -1882,6 +2193,7 @@ pub(crate) mod tests {
                 400_000,
                 500,
                 10,
+                None,
                 None,
                 &mut atlas,
                 &mut capped,
@@ -1910,7 +2222,7 @@ pub(crate) mod tests {
             .capture(&mut solver, &build_card_list(10_000), 0)
             .unwrap();
         solver
-            .solve(viewport, 400_000, 500, 10, None, &mut atlas, &mut [])
+            .solve(viewport, 400_000, 500, 10, None, None, &mut atlas, &mut [])
             .unwrap();
         assert_eq!(solver.hit_test_index(500, 10), Some(5001));
         let card = solver.get_node_rect(5001);
@@ -1926,7 +2238,7 @@ pub(crate) mod tests {
         });
         assert_eq!(solver.hit_test_index(50, 30), None);
         solver
-            .solve(viewport, 0, 50, 30, None, &mut atlas, &mut [])
+            .solve(viewport, 0, 50, 30, None, None, &mut atlas, &mut [])
             .unwrap();
         assert_eq!(solver.hit_test(50, 30), 0);
         assert_eq!(solver.hit_test_index(50, 30), Some(1));
@@ -1944,7 +2256,7 @@ pub(crate) mod tests {
             ui.node(Style::new().w(100).h(50));
         });
         let short = solver
-            .solve(viewport, 0, -1, -1, None, &mut atlas, &mut [])
+            .solve(viewport, 0, -1, -1, None, None, &mut atlas, &mut [])
             .unwrap();
         assert_eq!(short.content_h, 124);
         assert_eq!(solver.get_node_rect(0).h, 800);
@@ -1989,6 +2301,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 0,
+                None,
                 None,
                 &mut atlas,
                 &mut prims,
@@ -2047,6 +2360,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 None,
+                None,
                 &mut atlas,
                 &mut prims,
             )
@@ -2068,6 +2382,155 @@ pub(crate) mod tests {
                 [[350.0, 260.0], [40.0, 30.0]],
             ]
         );
+    }
+
+    // Catches a masonry card placed under a taller column, a card placed without the container's content origin, and a container height measured by the row wrap rule.
+    #[test]
+    fn masonry_packs_cards_into_the_shortest_column_and_reflows_on_resize() {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().masonry().pad(5).gap(10), |ui| {
+            for height in [100, 60, 80, 50] {
+                ui.node(Style::new().w(100).h(height));
+            }
+        });
+        let mut atlas = DeterministicAtlas::default();
+        let viewport = |width| ClipRect::from_viewport(0, 0, width, 400);
+        let read_positions = |solver: &LayoutSolver| {
+            [1, 2, 3, 4].map(|index| {
+                let rect = solver.get_node_rect(index);
+                [rect.x, rect.y]
+            })
+        };
+
+        let solved = solver
+            .solve(viewport(220), 0, -1, -1, None, None, &mut atlas, &mut [])
+            .unwrap();
+        assert_eq!(solved.content_h, 170);
+        assert_eq!(
+            read_positions(&solver),
+            [[5, 5], [115, 5], [115, 75], [5, 115]]
+        );
+        let solved = solver
+            .solve(viewport(330), 0, -1, -1, None, None, &mut atlas, &mut [])
+            .unwrap();
+        assert_eq!(solved.content_h, 130);
+        assert_eq!(
+            read_positions(&solver),
+            [[5, 5], [115, 5], [225, 5], [115, 75]]
+        );
+    }
+
+    // Catches a text hit on the wrong byte of a wrapped line, a press on a button under a transparent overlay that starts a selection, a press on empty space that starts one, a drag that stops over a button or above the text, a backward drag that copies nothing, a highlight box drawn over its glyphs, and a selection that outlives a change in the element count.
+    #[test]
+    fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_glyphs() {
+        let mut solver = LayoutSolver::new();
+        let mut atlas = DeterministicAtlas::default();
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let style = Style::new().font(10).text_color(HOST_TEXT_COLOR);
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col().w(36), |ui| {
+            ui.text(style.wrap().w(36), "hello world");
+            ui.container(Style::new().row(), |ui| {
+                ui.text(style, "ok");
+                ui.button(HOST_BUTTON, "Skip", Variant::Secondary);
+            });
+            ui.text(style, "καλημέρα");
+            ui.node(Style::new().overlay().w(36).h(100));
+        });
+        let viewport = ClipRect::from_viewport(0, 0, 200, 200);
+        solver
+            .solve(viewport, 0, -1, -1, None, None, &mut atlas, &mut prims)
+            .unwrap();
+        let hit = |x, y, extends_selection| {
+            let pos = solver.hit_test_text_pos(x, y, extends_selection, &atlas)?;
+            Some([pos.element_index, pos.byte_offset])
+        };
+        assert_eq!(hit(12, 4, false), Some([1, 2]));
+        assert_eq!(hit(6, 18, false), Some([1, 7]));
+        assert_eq!(hit(150, 18, false), Some([1, 11]));
+        assert_eq!(hit(20, 30, false), None);
+        assert_eq!(hit(20, 30, true), Some([3, 2]));
+        assert_eq!(hit(12, 62, false), Some([5, "κα".len()]));
+        assert_eq!(hit(4, 190, false), None);
+        assert_eq!(hit(4, 190, true), Some([5, "καλημέρα".len()]));
+        assert_eq!(hit(4, -5, true), Some([1, 0]));
+
+        let selection = TextSelection {
+            anchor: TextPos {
+                element_index: 5,
+                byte_offset: "κα".len(),
+            },
+            focus: TextPos {
+                element_index: 1,
+                byte_offset: 7,
+            },
+            element_count: 7,
+        };
+        assert_eq!(
+            solver.collect_selected_text(selection).as_deref(),
+            Some("orld\nok\nκα")
+        );
+        let solved = solver
+            .solve(
+                viewport,
+                0,
+                -1,
+                -1,
+                Some(selection),
+                None,
+                &mut atlas,
+                &mut prims,
+            )
+            .unwrap();
+        let boxes: Vec<usize> = (0..solved.emitted_primitives)
+            .filter(|&index| prims[index].bg_color == SELECTION_COLOR)
+            .collect();
+        let placed: Vec<[f32; 4]> = boxes
+            .iter()
+            .map(|&index| {
+                [prims[index].pos, prims[index].size]
+                    .concat()
+                    .try_into()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            placed,
+            [
+                [6.0, 13.0, 24.0, 13.0],
+                [0.0, 26.0, 12.0, 13.0],
+                [0.0, 58.0, 12.0, 13.0]
+            ]
+        );
+        assert!(
+            boxes
+                .iter()
+                .all(|&index| prims[index + 1].kind_and_offset >> 24 == PRIM_KIND_GLYPH_GRAY)
+        );
+
+        let stale = TextSelection {
+            element_count: 8,
+            ..selection
+        };
+        let solved = solver
+            .solve(
+                viewport,
+                0,
+                -1,
+                -1,
+                Some(stale),
+                None,
+                &mut atlas,
+                &mut prims,
+            )
+            .unwrap();
+        assert!(
+            prims[..solved.emitted_primitives]
+                .iter()
+                .all(|prim| prim.bg_color != SELECTION_COLOR)
+        );
+        assert_eq!(solver.collect_selected_text(stale), None);
     }
 
     #[test]
@@ -2104,6 +2567,7 @@ pub(crate) mod tests {
                         500,
                         10,
                         None,
+                        None,
                         &mut atlas,
                         &mut prims,
                     )
@@ -2111,5 +2575,17 @@ pub(crate) mod tests {
             }
             MEASURED_FRAMES * elements.len() as u64
         });
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_layout_solve_on_three_thousand_text_lines() {
+        measure_text_lines("layout Passes 1..4, 3,000 text lines", false);
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_layout_solve_on_three_thousand_selected_text_lines() {
+        measure_text_lines("layout Passes 1..4, 3,000 selected text lines", true);
     }
 }

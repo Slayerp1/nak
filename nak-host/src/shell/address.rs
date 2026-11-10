@@ -5,7 +5,7 @@ use std::ops::Range;
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, NamedKey};
 
-use crate::layout::{FontAtlas, NodeRect, measure_text_width};
+use crate::layout::{FontAtlas, NodeRect, find_nearest_char_boundary, measure_text_width};
 use nak_ui::{TEXT_FIELD_FONT_SIZE, TEXT_FIELD_PADDING, TextCursor};
 
 const WORD_SEPARATORS: [char; 4] = [' ', '\\', '/', '.'];
@@ -75,18 +75,28 @@ impl AddressEdit {
         self.caret = self.text.len();
     }
 
-    pub(super) fn place_caret(&mut self, click_x: i32, atlas: &impl FontAtlas) {
+    pub(super) fn get_selected_text(&self) -> Option<&str> {
+        let range = self.get_selection()?;
+        Some(&self.text[range])
+    }
+
+    pub(super) fn insert(&mut self, typed: &str) {
+        let range = self.get_selection().unwrap_or(self.caret..self.caret);
+        self.replace(range, typed);
+    }
+
+    pub(super) fn place_caret(
+        &mut self,
+        click_x: i32,
+        extends_selection: bool,
+        atlas: &impl FontAtlas,
+    ) {
+        if extends_selection && click_x < 0 && self.visible_start > 0 {
+            self.visible_start = find_previous_char(&self.text, self.visible_start);
+        }
         let visible = &self.text[self.visible_start..];
-        let nearest = visible
-            .char_indices()
-            .map(|(start, _)| start)
-            .chain([visible.len()])
-            .min_by_key(|&end| {
-                let prefix_x = measure_text_width(atlas, &visible[..end], TEXT_FIELD_FONT_SIZE);
-                (prefix_x - click_x).abs()
-            })
-            .unwrap_or(0);
-        self.move_caret(self.visible_start + nearest, false);
+        let nearest = find_nearest_char_boundary(atlas, visible, TEXT_FIELD_FONT_SIZE, click_x);
+        self.move_caret(self.visible_start + nearest, extends_selection);
     }
 
     pub(super) fn apply_key(
@@ -143,11 +153,6 @@ impl AddressEdit {
             self.anchor = None;
         }
         self.caret = to;
-    }
-
-    fn insert(&mut self, typed: &str) {
-        let range = self.get_selection().unwrap_or(self.caret..self.caret);
-        self.replace(range, typed);
     }
 
     fn delete_backward(&mut self) {

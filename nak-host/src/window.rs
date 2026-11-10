@@ -102,7 +102,7 @@ impl ApplicationHandler for App {
                     self.request_redraw();
                 }
             }
-            // @INVARIANT CursorLeft leaves a divider drag running, because Windows keeps the capture while the button is down and sends CursorLeft as soon as the pointer crosses the client edge
+            // @INVARIANT CursorLeft leaves a drag running, because Windows keeps the capture while the button is down and sends CursorLeft as soon as the pointer crosses the client edge
             WindowEvent::CursorLeft { .. } => {
                 if self.shell.record_pointer_left() {
                     self.request_redraw();
@@ -122,7 +122,7 @@ impl ApplicationHandler for App {
                 ..
             }
             | WindowEvent::Focused(false) => {
-                if self.shell.end_divider_drag() {
+                if self.shell.end_drag() {
                     self.request_redraw();
                 }
             }

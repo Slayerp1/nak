@@ -5,19 +5,20 @@ use core::fmt;
 
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, ICON_CLOSE, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_OVERLAY,
-    LAYOUT_ROW, LAYOUT_WRAP, UiElement,
+    ANCHOR_RIGHT, ICON_CLOSE, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY,
+    LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_ROW, LAYOUT_WRAP, UiElement,
 };
 
 pub const BUTTON_HEIGHT: u16 = 32;
+pub const KV_FONT_SIZE: u16 = 14;
 pub const PILL_MIN_WIDTH: u16 = 2 * PILL_PADDING + PILL_CLOSE_SIZE;
+pub const SELECTION_COLOR: u32 = with_alpha(MOCHA_BLUE, SELECTION_ALPHA);
 pub const TEXT_FIELD_PADDING: u16 = 10;
 pub const TEXT_FIELD_FONT_SIZE: u16 = 16;
 const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 const ICON_FONT_SIZE: u16 = 20;
-const KV_KEY_WIDTH: u16 = 96;
-const KV_FONT_SIZE: u16 = 12;
+const KV_KEY_WIDTH: u16 = 110;
 const BANNER_ALPHA: u8 = 0x33;
 const PILL_PADDING: u16 = 6;
 const PILL_GAP: u16 = 4;
@@ -189,6 +190,7 @@ impl<S: ElementSink> Ui<S> {
         let field = Style::new()
             .row()
             .expand_w()
+            .no_select()
             .id(id)
             .h(BUTTON_HEIGHT)
             .pad_xy(TEXT_FIELD_PADDING, 0)
@@ -209,7 +211,7 @@ impl<S: ElementSink> Ui<S> {
                     let selection = Style::new()
                         .w(cursor.selection_end_x - cursor.selection_start_x)
                         .h(cursor.caret_height)
-                        .bg(with_alpha(theme.primary, SELECTION_ALPHA));
+                        .bg(SELECTION_COLOR);
                     ui.node(selection);
                 });
             }
@@ -257,6 +259,7 @@ impl<S: ElementSink> Ui<S> {
         let style = Style::new()
             .center_main()
             .center_cross()
+            .no_select()
             .id(id)
             .h(BUTTON_HEIGHT)
             .pad_xy(12, 0)
@@ -374,6 +377,17 @@ impl Style {
 
     pub const fn wrap(mut self) -> Self {
         self.0.layout_flags |= LAYOUT_WRAP;
+        self
+    }
+
+    pub const fn masonry(mut self) -> Self {
+        self.0.layout_flags =
+            (self.0.layout_flags & !LAYOUT_COL) | LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_MASONRY;
+        self
+    }
+
+    pub const fn no_select(mut self) -> Self {
+        self.0.layout_flags |= LAYOUT_NO_SELECT;
         self
     }
 

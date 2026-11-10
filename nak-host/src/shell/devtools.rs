@@ -28,9 +28,8 @@ const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_CONTENT_WIDTH: u16 = DEVTOOLS_WIDTH - 2 * DEVTOOLS_PADDING;
 const DEVTOOLS_GAP: u16 = 6;
 const DEVTOOLS_ROW_GAP: u16 = 2;
-const DEVTOOLS_TAB_HEIGHT: u16 = 24;
-const DEVTOOLS_TAB_PADDING: u16 = 8;
 const PRESENT_BUTTON_HEIGHT: u16 = 22;
+const PRESENT_BUTTON_PADDING: u16 = 8;
 const GAUGE_HEIGHT: u16 = 8;
 const INSPECTOR_CONTENT_ALPHA: u8 = 0x55;
 const INSPECTOR_PADDING_ALPHA: u8 = 0x44;
@@ -119,7 +118,11 @@ pub(super) fn write_devtools(
     ui.container(panel, |ui| {
         ui.container(Style::new().row().gap(DEVTOOLS_ROW_GAP), |ui| {
             for devtools_tab in DEVTOOLS_TABS {
-                write_devtools_tab(ui, devtools_tab, devtools_tab == current);
+                ui.selectable_pill(
+                    devtools_tab.get_id(),
+                    devtools_tab.get_label(),
+                    devtools_tab == current,
+                );
             }
         });
         ui.container(
@@ -179,20 +182,6 @@ impl LayoutFlagName {
     }
 }
 
-fn write_devtools_tab(ui: &mut Ui<&mut LayoutSolver>, devtools_tab: DevToolsTab, selected: bool) {
-    let variant = if selected {
-        Variant::Secondary
-    } else {
-        Variant::Ghost
-    };
-    let style = ui
-        .style_button(devtools_tab.get_id(), variant)
-        .h(DEVTOOLS_TAB_HEIGHT)
-        .pad_xy(DEVTOOLS_TAB_PADDING, 0)
-        .font(KV_FONT_SIZE);
-    ui.text(style, devtools_tab.get_label());
-}
-
 fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings) {
     write_us_row(ui, "guest", timings.guest_us);
     ui.kv_row(
@@ -229,7 +218,7 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings
         let button = ui
             .style_button(PRESENT_MODE, Variant::Secondary)
             .h(PRESENT_BUTTON_HEIGHT)
-            .pad_xy(DEVTOOLS_TAB_PADDING, 0)
+            .pad_xy(PRESENT_BUTTON_PADDING, 0)
             .font(KV_FONT_SIZE);
         ui.text(button, timings.present_mode);
     });

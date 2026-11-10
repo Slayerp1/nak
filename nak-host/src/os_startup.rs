@@ -1,6 +1,7 @@
 use std::env;
 use std::time::Instant;
 
+use winit::dpi::PhysicalPosition;
 use winit::raw_window_handle::RawWindowHandle;
 
 pub use os::{read_clipboard, show_failure, write_clipboard};
@@ -72,6 +73,11 @@ pub fn set_transitions_disabled(window: RawWindowHandle, disabled: bool) {
     }
 }
 
+pub fn read_cursor_position(window: RawWindowHandle) -> Option<PhysicalPosition<f64>> {
+    let [x, y] = os::read_cursor_position(window)?;
+    Some(PhysicalPosition::new(x.into(), y.into()))
+}
+
 struct StageMark {
     stage: &'static str,
     ms: f64,
@@ -94,10 +100,11 @@ mod os {
     use std::slice;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use windows_sys::Win32::Foundation::{FILETIME, GlobalFree};
+    use windows_sys::Win32::Foundation::{FILETIME, GlobalFree, POINT};
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
     };
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
     };
@@ -105,9 +112,11 @@ mod os {
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
     #[cfg(not(debug_assertions))]
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     use windows_sys::core::BOOL;
+    use winit::raw_window_handle::RawWindowHandle;
 
     const CF_UNICODETEXT: u32 = 13;
     const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
@@ -191,6 +200,18 @@ mod os {
         }
     }
 
+    pub(super) fn read_cursor_position(window: RawWindowHandle) -> Option<[i32; 2]> {
+        let RawWindowHandle::Win32(handle) = window else {
+            return None;
+        };
+        let mut point = POINT::default();
+        // @SAFETY Both calls write one POINT into a local, and the HWND belongs to a live window of this thread
+        let read = unsafe {
+            GetCursorPos(&mut point) != 0 && ScreenToClient(handle.hwnd.get() as _, &mut point) != 0
+        };
+        read.then_some([point.x, point.y])
+    }
+
     pub(super) fn read_process_age_ms() -> f64 {
         let mut creation = FILETIME::default();
         let mut exit = FILETIME::default();
@@ -226,6 +247,9 @@ mod os {
     use std::os::fd::AsRawFd;
     use std::path::Path;
 
+    use winit::raw_window_handle::RawWindowHandle;
+    use x11rb::protocol::xproto::ConnectionExt;
+
     const FILE_TABLE_SLOTS: u64 = 1024;
     const VULKAN_DRIVERS_BY_KERNEL_DRIVER: [(&str, &[&str]); 6] = [
         ("*intel*", &["i915", "xe"]),
@@ -257,6 +281,17 @@ mod os {
     }
 
     pub(super) fn set_transitions_disabled(_hwnd: isize, _disabled: bool) {}
+
+    pub(super) fn read_cursor_position(window: RawWindowHandle) -> Option<[i32; 2]> {
+        let window = match window {
+            RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok()?,
+            RawWindowHandle::Xcb(handle) => handle.window.get(),
+            _ => return None,
+        };
+        let (connection, _) = x11rb::connect(None).ok()?;
+        let pointer = connection.query_pointer(window).ok()?.reply().ok()?;
+        Some([pointer.win_x.into(), pointer.win_y.into()])
+    }
 
     pub(super) fn read_process_age_ms() -> f64 {
         let mut now = libc::timespec {

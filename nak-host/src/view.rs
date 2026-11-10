@@ -183,6 +183,10 @@ impl View {
         }
     }
 
+    pub fn is_home_page(&self) -> bool {
+        matches!(self.source, ViewSource::Page(HostPage::Home))
+    }
+
     pub fn is_running(&self) -> bool {
         matches!(self.state, ViewState::Running { .. })
     }

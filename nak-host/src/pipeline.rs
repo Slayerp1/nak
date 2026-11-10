@@ -9,7 +9,7 @@ use ash::vk;
 
 use crate::atlas::{Atlas, PIXELS};
 use crate::layout::tests::PRIMITIVE_CAPACITY;
-use crate::layout::{ClipRect, FontAtlas, LayoutSolver};
+use crate::layout::{ClipRect, FontAtlas, LayoutSolveResult, LayoutSolver};
 use crate::os_startup::StartupTimer;
 use crate::renderer::{CLEAR_RGBA, RendererError, VulkanBase, read_validation_message_count};
 use crate::sandbox::test_support::TEST_KEY;
@@ -68,6 +68,9 @@ const CLIPPED_OUTSIDE_PROBE: [i32; 2] = [380, 390];
 const CLIPPED_INSIDE_PROBE: [i32; 2] = [445, 390];
 const CHANNEL_TOLERANCE: u8 = 1;
 const BLEND_TOLERANCE: f64 = 2.0;
+const SHOWCASE_VIEW_W: u16 = 800;
+const SHOWCASE_VIEW_H: u16 = 300;
+const SHOWCASE_SCROLL_Y: i32 = 10_000;
 
 pub(crate) fn build_guests() {
     static BUILD_GUESTS: Once = Once::new();
@@ -197,6 +200,49 @@ fn filter_primitives(primitives: &[GpuPrimitive], kind: u32) -> Vec<&GpuPrimitiv
         .iter()
         .filter(|primitive| primitive.kind_and_offset >> 24 == kind)
         .collect()
+}
+
+fn solve_view(
+    instance: &NakInstance,
+    solver: &mut LayoutSolver,
+    view_rect: ClipRect,
+    scroll_y: i32,
+) -> LayoutSolveResult {
+    let mut atlas = Atlas::new_empty();
+    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    solver
+        .solve(
+            view_rect,
+            scroll_y,
+            0,
+            0,
+            None,
+            Some(&instance.view()),
+            &mut atlas,
+            &mut primitives,
+        )
+        .expect("the frame lays out")
+}
+
+fn find_element_by_text(instance: &NakInstance, solver: &LayoutSolver, text: &str) -> usize {
+    (0..solver.elements().len())
+        .find(|&index| {
+            solver.elements()[index].text_len > 0
+                && read_element_text(instance, solver, index) == text
+        })
+        .unwrap_or_else(|| panic!("no element shows {text:?}"))
+}
+
+fn find_modal_backdrop(solver: &LayoutSolver) -> Option<usize> {
+    let elements = solver.elements();
+    (1..elements.len())
+        .filter(|&index| elements[index].parent_idx == 0)
+        .nth(1)
+}
+
+fn calculate_node_center(solver: &LayoutSolver, index: usize) -> [i32; 2] {
+    let rect = solver.get_node_rect(index);
+    [rect.x + rect.w / 2, rect.y + rect.h / 2]
 }
 
 #[test]
@@ -356,6 +402,83 @@ fn stress_guest_overflows_the_frame_arena_cleanly_and_keeps_its_heap_counter_acr
         read_element_text(&instance, &solver, 0),
         format!("frames: 2 at {addr:#x}")
     );
+}
+
+// Catches a guest that emits the modal anywhere but last under the root, and a solver that scrolls an overlay child of the root or lets a click inside the panel reach the backdrop
+#[test]
+fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewport_at_any_scroll()
+{
+    build_guests();
+    let elf = read_guest_elf("showcase");
+    let packed = nak_pack::pack(&elf, &TEST_KEY).expect("pack the showcase ELF");
+    let verified = verify_nak(&packed.image).expect("the packed image verifies");
+    let mut instance = NakInstance::new(&verified).expect("create the sandbox");
+    let mut solver = LayoutSolver::new();
+    let viewport = FrameContext {
+        viewport_w: SHOWCASE_VIEW_W,
+        viewport_h: SHOWCASE_VIEW_H,
+        ..FrameContext::default()
+    };
+    let [view_w, view_h] = [SHOWCASE_VIEW_W, SHOWCASE_VIEW_H].map(i32::from);
+    let view_rect = ClipRect::from_viewport(0, 0, view_w, view_h);
+
+    render_frame(&mut instance, &mut solver, viewport);
+    solve_view(&instance, &mut solver, view_rect, 0);
+    assert_eq!(find_modal_backdrop(&solver), None);
+    let open_button = find_element_by_text(&instance, &solver, "Open Modal");
+    let [x, y] = calculate_node_center(&solver, open_button);
+    let open_modal = solver.hit_test(x, y);
+    assert_ne!(open_modal, 0);
+
+    let open = FrameContext {
+        clicked_id: open_modal,
+        ..viewport
+    };
+    render_frame(&mut instance, &mut solver, open);
+    solve_view(&instance, &mut solver, view_rect, 0);
+    let backdrop = find_modal_backdrop(&solver).expect("Open Modal opens the modal");
+    let backdrop_id = solver.elements()[backdrop].id;
+    let panel_id = solver.elements()[backdrop + 1].id;
+    assert_ne!(panel_id, backdrop_id);
+    let title = find_element_by_text(&instance, &solver, "Modal");
+    assert_eq!(solver.elements()[title].id, 0);
+    let [x, y] = calculate_node_center(&solver, title);
+    let panel_click = solver.hit_test(x, y);
+    assert_eq!(panel_click, panel_id);
+
+    let click_panel = FrameContext {
+        clicked_id: panel_click,
+        ..viewport
+    };
+    render_frame(&mut instance, &mut solver, click_panel);
+    solve_view(&instance, &mut solver, view_rect, 0);
+    assert_eq!(find_modal_backdrop(&solver), Some(backdrop));
+
+    let backdrop_click = solver.hit_test(4, 4);
+    assert_eq!(backdrop_click, backdrop_id);
+    let click_backdrop = FrameContext {
+        clicked_id: backdrop_click,
+        ..viewport
+    };
+    render_frame(&mut instance, &mut solver, click_backdrop);
+    solve_view(&instance, &mut solver, view_rect, 0);
+    assert_eq!(find_modal_backdrop(&solver), None);
+
+    render_frame(&mut instance, &mut solver, open);
+    let solved = solve_view(&instance, &mut solver, view_rect, SHOWCASE_SCROLL_Y);
+    assert!(solved.content_h > view_h);
+    assert!(solver.get_node_rect(1).y < 0);
+    let backdrop = find_modal_backdrop(&solver).expect("Open Modal opens the modal again");
+    let rect = solver.get_node_rect(backdrop);
+    assert_eq!([rect.x, rect.y, rect.w, rect.h], [0, 0, view_w, view_h]);
+    for [x, y] in [
+        [0, 0],
+        [view_w - 1, 0],
+        [0, view_h - 1],
+        [view_w - 1, view_h - 1],
+    ] {
+        assert_eq!(solver.hit_test(x, y), backdrop_id);
+    }
 }
 
 #[test]

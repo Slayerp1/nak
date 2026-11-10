@@ -8,13 +8,35 @@ const HOME_ADDRESS: &str = "about:home";
 const LICENSES_ADDRESS: &str = "about:licenses";
 const PAGES: [HostPage; 2] = [HostPage::Home, HostPage::Licenses];
 const INTER_LICENSE: &str = include_str!("../fonts/Inter-LICENSE");
-const PAGE_PADDING: u16 = 24;
+const PAGE_PADDING: u16 = 16;
 const PAGE_GAP: u16 = 8;
+const PANEL_PADDING: u16 = 12;
+const PANEL_GAP: u16 = 8;
+const ROW_GAP: u16 = 4;
 const LICENSE_GAP: u16 = 12;
 const NAME_FONT_PX: u16 = 24;
 const HEADING_FONT_PX: u16 = 20;
 const BODY_FONT_PX: u16 = 16;
 const DETAIL_FONT_PX: u16 = 14;
+const SHORTCUTS: [(&str, &str); 6] = [
+    ("Ctrl+L", "Focus or reveal the address bar"),
+    ("Ctrl+T", "Open a new tab"),
+    ("Ctrl+W", "Close the active tab"),
+    ("Ctrl+Tab", "Switch to the next tab"),
+    ("F5", "Reload the active pane"),
+    ("F12", "Toggle DevTools"),
+];
+const GUIDE_ROWS: [(&str, &str); 3] = [
+    (
+        "Multi-drop",
+        "Drop files on a pane to split up to 2x2, or on the tab bar for new tabs",
+    ),
+    (
+        "Address bar",
+        "Point at the top edge of a loaded pane to reveal its bar",
+    ),
+    ("Host pages", "about:home, about:licenses"),
+];
 
 #[derive(Copy, Clone)]
 pub enum HostPage {
@@ -83,7 +105,27 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>) {
             invite,
             "Drop a .nak file on this window or type its path in the address bar",
         );
+        let panel = ui
+            .style_panel()
+            .col()
+            .pad(PANEL_PADDING)
+            .gap(PANEL_GAP)
+            .bg(theme.bg);
+        ui.container(panel, |ui| {
+            write_rows(ui, &SHORTCUTS);
+            ui.separator();
+            write_rows(ui, &GUIDE_ROWS);
+        });
     });
+}
+
+fn write_rows(ui: &mut Ui<&mut LayoutSolver>, rows: &[(&str, &str)]) {
+    let value_style = Style::new().font(DETAIL_FONT_PX).text_color(ui.theme.text);
+    for &(key, value) in rows {
+        ui.kv_row_with(key, |ui| {
+            ui.text(value_style, value);
+        });
+    }
 }
 
 fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {

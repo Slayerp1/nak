@@ -9,7 +9,7 @@ use ash::vk;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{CursorIcon, Window, WindowId};
 
@@ -98,7 +98,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => self.draw(event_loop),
             WindowEvent::CursorMoved { position, .. } => {
-                if self.shell.record_pointer(position) {
+                if self.shell.record_pointer(position, Instant::now()) {
                     self.request_redraw();
                 }
             }
@@ -138,6 +138,17 @@ impl ApplicationHandler for App {
             WindowEvent::DroppedFile(path) => self.open_dropped_file(&path),
             _ => {}
         }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.shell.open_bar_after_dwell(Instant::now()) {
+            self.request_redraw();
+        }
+        let control_flow = match self.shell.get_dwell_deadline() {
+            Some(deadline) => ControlFlow::WaitUntil(deadline),
+            None => ControlFlow::Wait,
+        };
+        event_loop.set_control_flow(control_flow);
     }
 }
 
@@ -279,8 +290,17 @@ impl App {
     }
 
     fn open_dropped_file(&mut self, path: &Path) {
-        let Some(size) = self.get_window_size() else {
+        let Some(window) = &self.window else {
             return;
+        };
+        let size = window.inner_size();
+        let position = window
+            .window_handle()
+            .ok()
+            .and_then(|handle| os_startup::read_cursor_position(handle.as_raw()));
+        match position {
+            Some(position) => self.shell.record_pointer(position, Instant::now()),
+            None => self.shell.record_pointer_left(),
         };
         self.shell.open_dropped_file(path, size.width, size.height);
         self.request_redraw();

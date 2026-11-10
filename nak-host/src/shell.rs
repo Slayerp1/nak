@@ -32,7 +32,7 @@ use nak_abi::{
 };
 use nak_ui::{
     BUTTON_HEIGHT, PILL_MIN_WIDTH, Style, TEXT_FIELD_PADDING, TextCursor, Tone, Ui, Variant, id,
-    id_idx,
+    id_idx, with_alpha,
 };
 use tab::Tab;
 
@@ -53,6 +53,10 @@ const BODY_PADDING: u16 = 8;
 const BANNER_GAP: u16 = 8;
 const DIVIDER_BAND_PX: u16 = 8;
 const DIVIDER_LINE_PX: u16 = 2;
+const SCROLLBAR_BAND_PX: u16 = 14;
+const SCROLLBAR_THUMB_PX: u16 = 6;
+const SCROLLBAR_HOT_THUMB_PX: u16 = 10;
+const SCROLLBAR_REST_ALPHA: u8 = 0x80;
 const ABOUT_WIDTH: u16 = 320;
 const ABOUT_PADDING: u16 = 12;
 const MENU_WIDTH: u16 = 160;
@@ -68,6 +72,7 @@ const RELOAD_VIEW_ID_NAME: &str = "reload_view";
 const ADDRESS_ID_NAME: &str = "address";
 const BAR_RELOAD_ID_NAME: &str = "bar_reload";
 const RESUME_ID_NAME: &str = "resume";
+const SCROLLBAR_ID_NAME: &str = "scrollbar";
 const MENU: u64 = id("menu");
 const OPEN_ABOUT: u64 = id("open_about");
 const OPEN_LICENSES: u64 = id("open_licenses");
@@ -334,6 +339,11 @@ impl Shell {
         self.input.mouse_y = mouse_y;
         match self.drag {
             Some(Drag::Divider(divider)) => return self.move_divider(divider),
+            Some(Drag::Scrollbar {
+                view_index,
+                start_y,
+                start_scroll_y,
+            }) => return self.move_scroll_thumb(view_index, start_y, start_scroll_y),
             Some(Drag::Address) => return self.place_address_caret(true),
             Some(Drag::Text { view_index }) => {
                 return self.select_text_to_pointer(view_index, false);
@@ -356,6 +366,11 @@ impl Shell {
         let shell_hot_id = self.find_shell_hot_id();
         if [DIVIDER_X, DIVIDER_Y].contains(&shell_hot_id) {
             self.drag = Some(Drag::Divider(shell_hot_id));
+            self.dismiss_on_press(shell_hot_id);
+            return;
+        }
+        if let Some(view_index) = self.find_view_index(SCROLLBAR_ID_NAME, shell_hot_id) {
+            self.start_scrollbar_drag(view_index);
             self.dismiss_on_press(shell_hot_id);
             return;
         }
@@ -395,7 +410,11 @@ impl Shell {
     }
 
     pub fn scroll(&mut self, delta: MouseScrollDelta) -> bool {
-        let Some(index) = self.find_pointer_view(self.find_shell_hot_id()) else {
+        let shell_hot_id = self.find_shell_hot_id();
+        let Some(index) = self
+            .find_pointer_view(shell_hot_id)
+            .or_else(|| self.find_view_index(SCROLLBAR_ID_NAME, shell_hot_id))
+        else {
             return false;
         };
         let line_px = self.scroll_line_px;
@@ -717,7 +736,13 @@ impl Shell {
         let pane_rects = tab.calculate_pane_rects(body_rect);
         let highlighted_divider = match self.drag {
             Some(Drag::Divider(divider)) => divider,
-            _ => self.shell_hot_id,
+            Some(_) => 0,
+            None => self.shell_hot_id,
+        };
+        let scrolled_view = match self.drag {
+            Some(Drag::Scrollbar { view_index, .. }) => Some(view_index),
+            Some(_) => None,
+            None => self.find_view_index(SCROLLBAR_ID_NAME, self.shell_hot_id),
         };
         let edited = self.address_edit.as_ref().map(|edit| EditedAddress {
             visible_text: edit.get_visible_text(),
@@ -769,6 +794,7 @@ impl Shell {
                 ui.icon_button(DEVTOOLS, ICON_DEVTOOLS);
                 ui.icon_button(CLOSE, ICON_CLOSE);
             });
+            write_scrollbars(ui, tab, &view_rects, scrolled_view);
             write_cells(ui, tab, &pane_rects, edited, revealed_view);
             write_dividers(ui, tab, body_rect, &pane_rects, highlighted_divider);
             if tab.views.len() > 1 {
@@ -852,6 +878,32 @@ impl Shell {
         } else {
             tab.move_divider(1, body.min_y, body.max_y, mouse_y)
         }
+    }
+
+    fn start_scrollbar_drag(&mut self, view_index: usize) {
+        let Some(thumb) = self.get_view(view_index).calculate_scroll_thumb() else {
+            return;
+        };
+        let start_y = i32::from(self.input.mouse_y);
+        let pointer = start_y - self.calculate_view_rects()[view_index].min_y;
+        let view = self.get_view_mut(view_index);
+        if !(thumb.offset..thumb.offset + thumb.length).contains(&pointer) {
+            let scroll_y = view.input.scroll_y;
+            view.drag_scroll_thumb(scroll_y, pointer - thumb.offset - thumb.length / 2);
+        }
+        let start_scroll_y = view.input.scroll_y;
+        self.drag = Some(Drag::Scrollbar {
+            view_index,
+            start_y,
+            start_scroll_y,
+        });
+        self.activate_view(view_index);
+    }
+
+    fn move_scroll_thumb(&mut self, view_index: usize, start_y: i32, start_scroll_y: i32) -> bool {
+        let shift_px = i32::from(self.input.mouse_y) - start_y;
+        self.get_view_mut(view_index)
+            .drag_scroll_thumb(start_scroll_y, shift_px)
     }
 
     fn open_tab(&mut self, opened: Result<View, String>, window_w: u32, window_h: u32) {
@@ -1161,7 +1213,8 @@ impl Shell {
     }
 
     fn find_pointer_view(&self, shell_hot_id: u64) -> Option<usize> {
-        if shell_hot_id != 0 || matches!(self.drag, Some(Drag::Divider(_))) {
+        if shell_hot_id != 0 || matches!(self.drag, Some(Drag::Divider(_) | Drag::Scrollbar { .. }))
+        {
             return None;
         }
         self.get_tab().find_view_at(
@@ -1216,6 +1269,7 @@ impl Shell {
         let hot_id = match self.drag {
             Some(Drag::Divider(divider)) => divider,
             Some(Drag::Address | Drag::Text { .. }) => return CursorIcon::Text,
+            Some(Drag::Scrollbar { .. }) => return CursorIcon::Default,
             None => self.shell_hot_id,
         };
         match hot_id {
@@ -1258,8 +1312,15 @@ impl Shell {
 #[derive(Copy, Clone)]
 enum Drag {
     Divider(u64),
+    Scrollbar {
+        view_index: usize,
+        start_y: i32,
+        start_scroll_y: i32,
+    },
     Address,
-    Text { view_index: Option<usize> },
+    Text {
+        view_index: Option<usize>,
+    },
 }
 
 #[derive(Copy, Clone)]
@@ -1465,6 +1526,49 @@ fn write_dividers(
     }
 }
 
+fn write_scrollbars(
+    ui: &mut Ui<&mut LayoutSolver>,
+    tab: &Tab,
+    rects: &[ClipRect; 4],
+    highlighted: Option<usize>,
+) {
+    let theme = ui.theme;
+    for (index, (view, &rect)) in tab.views.iter().zip(rects).enumerate() {
+        let Some(thumb) = view.calculate_scroll_thumb() else {
+            continue;
+        };
+        let is_highlighted = highlighted == Some(index);
+        let width = if is_highlighted {
+            SCROLLBAR_HOT_THUMB_PX
+        } else {
+            SCROLLBAR_THUMB_PX
+        };
+        let color = if is_highlighted {
+            theme.text_muted
+        } else {
+            with_alpha(theme.text_muted, SCROLLBAR_REST_ALPHA)
+        };
+        let band_x = rect.max_x - i32::from(SCROLLBAR_BAND_PX);
+        ui.overlay_at(band_x, rect.min_y, |ui| {
+            let band = Style::new()
+                .col()
+                .center_cross()
+                .w(SCROLLBAR_BAND_PX)
+                .h(rect.get_height())
+                .id(id_idx(SCROLLBAR_ID_NAME, index as u32));
+            ui.container(band, |ui| {
+                ui.node(Style::new().h(clamp_to_u16(thumb.offset as u32)));
+                let bar = Style::new()
+                    .w(width)
+                    .h(clamp_to_u16(thumb.length as u32))
+                    .radius(width / 2)
+                    .bg(color);
+                ui.node(bar);
+            });
+        });
+    }
+}
+
 fn write_active_border(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect) {
     let border = Style::new()
         .w(rect.get_width())
@@ -1548,12 +1652,16 @@ mod tests {
     use crate::sandbox::test_support::{
         TEST_KEY, counted_loop_image, counted_redraw_loop_image, signed_image, test_header,
     };
+    use nak_ui::Theme;
 
     const ANIMATE: u64 = id("animate");
     const SHOWCASE_PROGRESS_WIDTH: u16 = 240;
     const SHOWCASE_PROGRESS_HEIGHT: u16 = 8;
     const ANIMATION_WAIT: Duration = Duration::from_millis(20);
     const HOT_LOOP_ITERATIONS: u32 = 3_200_000;
+    const THUMB_DRAG_PX: i32 = 100;
+    const OFF_GRID_SCROLL_Y: i32 = 151;
+    const DIVIDER_PAST_EDGE_X: f64 = 1273.0;
 
     // Catches a tab id built from the index, which sends a click or Ctrl+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
     #[test]
@@ -2276,6 +2384,141 @@ mod tests {
             assert!(!shell.get_view(0).is_running());
             assert!(!shell.has_redraw_request());
         }
+    }
+
+    #[test]
+    fn dragging_the_scroll_thumb_scrolls_its_pane_a_press_below_it_centers_it_and_the_wheel_scrolls_over_it()
+     {
+        let mut buffers = FrameBuffers::new();
+        let mut home = Shell::new(View::from_page(HostPage::Home));
+        home.render_opening_frame(1280, 800);
+        buffers.draw(&mut home);
+        let home_rect = home.calculate_view_rects()[0];
+        let home_hot = home
+            .shell_solver
+            .hit_test(home_rect.max_x - 2, home_rect.min_y + 200);
+        assert_eq!(home.find_view_index(SCROLLBAR_ID_NAME, home_hot), None);
+
+        let mut shell = open_licenses_panes(0);
+        buffers.draw(&mut shell);
+        shell.get_view_mut(0).scroll_by(-1_000_000);
+        let range = shell.get_view(0).input.scroll_y;
+        shell.get_view_mut(0).input.scroll_y = OFF_GRID_SCROLL_Y;
+        buffers.draw(&mut shell);
+        let rect = shell.calculate_view_rects()[0];
+        let band_x = f64::from(rect.max_x - i32::from(SCROLLBAR_BAND_PX / 2));
+        let thumb = shell.get_view(0).calculate_scroll_thumb().unwrap();
+        let track = i32::from(rect.get_height()) - thumb.length;
+        let grab_y = f64::from(rect.min_y + thumb.offset + thumb.length / 2);
+        shell.record_pointer(PhysicalPosition::new(band_x, grab_y));
+        buffers.draw(&mut shell);
+        shell.record_click();
+        assert_eq!(shell.get_view(0).input.scroll_y, OFF_GRID_SCROLL_Y);
+        shell.record_pointer(PhysicalPosition::new(band_x - 1.0, grab_y));
+        assert_eq!(shell.get_view(0).input.scroll_y, OFF_GRID_SCROLL_Y);
+        let off_band_x = band_x - f64::from(THUMB_DRAG_PX);
+        let dragged_y = grab_y + f64::from(THUMB_DRAG_PX);
+        assert!(shell.record_pointer(PhysicalPosition::new(off_band_x, dragged_y)));
+        assert_eq!(
+            shell.get_view(0).input.scroll_y,
+            OFF_GRID_SCROLL_Y + THUMB_DRAG_PX * range / track
+        );
+        buffers.draw(&mut shell);
+        assert_eq!(shell.pointer_view, None);
+        assert!(shell.end_drag());
+
+        shell.get_view_mut(0).input.scroll_y = 0;
+        buffers.draw(&mut shell);
+        let press_y = rect.min_y + i32::from(rect.get_height()) / 2;
+        shell.record_pointer(PhysicalPosition::new(band_x, f64::from(press_y)));
+        buffers.draw(&mut shell);
+        shell.record_click();
+        let centered = shell.get_view(0).calculate_scroll_thumb().unwrap();
+        let center_y = rect.min_y + centered.offset + centered.length / 2;
+        assert!(
+            (center_y - press_y).abs() <= 1,
+            "{center_y} against {press_y}"
+        );
+        assert!(shell.end_drag());
+
+        let scroll_y = shell.get_view(0).input.scroll_y;
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0)));
+        assert!(shell.get_view(0).input.scroll_y > scroll_y);
+    }
+
+    #[test]
+    fn the_divider_wins_where_it_meets_a_scrollbar_and_each_scrollbar_scrolls_its_own_pane() {
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_licenses_panes(1);
+        buffers.draw(&mut shell);
+        let left = shell.calculate_view_rects()[0];
+        assert!(shell.get_tab().split.has_cut_x());
+        assert_eq!(
+            shell
+                .shell_solver
+                .hit_test(left.max_x - 2, left.min_y + 200),
+            DIVIDER_X
+        );
+
+        let band_x = f64::from(left.max_x - i32::from(SCROLLBAR_BAND_PX) + 2);
+        let thumb = shell.get_view(0).calculate_scroll_thumb().unwrap();
+        let grab_y = left.min_y + thumb.offset + thumb.length / 2;
+        shell.record_pointer(PhysicalPosition::new(band_x, f64::from(grab_y)));
+        buffers.draw(&mut shell);
+        shell.record_click();
+        shell.record_pointer(PhysicalPosition::new(
+            band_x,
+            f64::from(grab_y + THUMB_DRAG_PX),
+        ));
+        assert!(shell.get_view(0).input.scroll_y > 0);
+        assert_eq!(shell.get_view(1).input.scroll_y, 0);
+    }
+
+    #[test]
+    fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() {
+        let read_divider_color = |shell: &Shell| {
+            let elements = shell.shell_solver.elements();
+            let band = elements
+                .iter()
+                .position(|element| element.id == DIVIDER_X)
+                .unwrap();
+            elements[band + 1].bg_color
+        };
+        let read_thumb_width = |shell: &Shell, index: usize| {
+            let band_id = id_idx(SCROLLBAR_ID_NAME, index as u32);
+            let elements = shell.shell_solver.elements();
+            let band = elements
+                .iter()
+                .position(|element| element.id == band_id)
+                .unwrap();
+            elements[band + 2].width
+        };
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_licenses_panes(1);
+        buffers.draw(&mut shell);
+        let left = shell.calculate_view_rects()[0];
+        let thumb = shell.get_view(0).calculate_scroll_thumb().unwrap();
+        let grab_y = f64::from(left.min_y + thumb.offset + thumb.length / 2);
+        shell.record_pointer(PhysicalPosition::new(f64::from(left.max_x - 10), grab_y));
+        buffers.draw(&mut shell);
+        shell.record_click();
+        shell.record_pointer(PhysicalPosition::new(f64::from(left.max_x - 2), grab_y));
+        buffers.draw(&mut shell);
+        buffers.draw(&mut shell);
+        assert_eq!(shell.shell_hot_id, DIVIDER_X);
+        assert_eq!(read_divider_color(&shell), Theme::MOCHA.border);
+        assert_eq!(read_thumb_width(&shell, 0), SCROLLBAR_HOT_THUMB_PX);
+        assert!(shell.end_drag());
+
+        shell.record_pointer(PhysicalPosition::new(f64::from(left.max_x), grab_y));
+        buffers.draw(&mut shell);
+        shell.record_click();
+        shell.record_pointer(PhysicalPosition::new(DIVIDER_PAST_EDGE_X, grab_y));
+        buffers.draw(&mut shell);
+        buffers.draw(&mut shell);
+        let hot_view = shell.find_view_index(SCROLLBAR_ID_NAME, shell.shell_hot_id);
+        assert_eq!(hot_view, Some(1));
+        assert_eq!(read_thumb_width(&shell, 1), SCROLLBAR_THUMB_PX);
     }
 
     struct GuestFiles {

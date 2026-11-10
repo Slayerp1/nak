@@ -27,6 +27,7 @@ use nak_ui::Tone;
 
 pub(crate) const HOT_FRAME_INSTRUCTIONS: u32 = 9 * MAX_FRAME_INSTRUCTIONS / 10;
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
+const SCROLL_THUMB_MIN_PX: i32 = 32;
 const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
 const VERIFIED_STATUS: &str = "Verified";
@@ -61,6 +62,12 @@ pub(crate) fn calculate_elapsed_us(started: Instant) -> f64 {
 pub struct Banner {
     pub tone: Tone,
     pub text: String,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ScrollThumb {
+    pub offset: i32,
+    pub length: i32,
 }
 
 pub struct Symbol {
@@ -299,6 +306,32 @@ impl View {
         let scroll_y = self.input.scroll_y;
         self.input.scroll_y = scroll_y.saturating_sub(delta_px);
         self.clamp_scroll_y();
+        self.input.scroll_y != scroll_y
+    }
+
+    pub fn calculate_scroll_thumb(&self) -> Option<ScrollThumb> {
+        if self.content_h <= self.view_h || self.view_h <= SCROLL_THUMB_MIN_PX {
+            return None;
+        }
+        let view_h = i64::from(self.view_h);
+        let content_h = i64::from(self.content_h);
+        let length = (view_h * view_h / content_h).max(i64::from(SCROLL_THUMB_MIN_PX));
+        let offset = i64::from(self.input.scroll_y) * (view_h - length) / (content_h - view_h);
+        Some(ScrollThumb {
+            offset: offset as i32,
+            length: length as i32,
+        })
+    }
+
+    pub fn drag_scroll_thumb(&mut self, start_scroll_y: i32, shift_px: i32) -> bool {
+        let Some(thumb) = self.calculate_scroll_thumb() else {
+            return false;
+        };
+        let track = i64::from(self.view_h - thumb.length);
+        let range = i64::from(self.content_h - self.view_h);
+        let target = i64::from(start_scroll_y) + i64::from(shift_px) * range / track;
+        let scroll_y = self.input.scroll_y;
+        self.input.scroll_y = target.clamp(0, range) as i32;
         self.input.scroll_y != scroll_y
     }
 
@@ -702,6 +735,8 @@ mod tests {
     use nak_abi::{NAK_MAGIC, NAK_WIRE_VERSION, WIRE_STATUS_OK};
 
     const LOOP_ITERATIONS: u32 = 3_200_000;
+    const LICENSES_VIEW_H: i32 = 200;
+    const THUMB_SHIFT_PX: i32 = 10;
     const LOAD_WAIT: Duration = Duration::from_secs(5);
     const OTHER_KEY: [u8; 32] = [0x11; 32];
 
@@ -866,6 +901,54 @@ mod tests {
         let licenses = scroll_to_end(HostPage::Licenses, 300);
         assert!(licenses.content_h > 300);
         assert_eq!(licenses.input.scroll_y, licenses.content_h - 300);
+    }
+
+    #[test]
+    fn the_scroll_thumb_spans_the_pane_keeps_its_minimum_and_moves_the_content_by_its_shift() {
+        let mut timings = FrameTimings::default();
+        let mut open_page = |page, view_h| {
+            let mut view = View::from_page(page);
+            view.render(FrameContext::default(), &mut timings);
+            let view_rect = ClipRect::from_viewport(0, 72, 1280, view_h);
+            view.solve(view_rect, -1, -1, &mut Atlas::new_empty(), &mut []);
+            view
+        };
+        assert_eq!(
+            open_page(HostPage::Home, 728).calculate_scroll_thumb(),
+            None
+        );
+
+        let mut licenses = open_page(HostPage::Licenses, LICENSES_VIEW_H);
+        let range = licenses.content_h - LICENSES_VIEW_H;
+        assert!(
+            LICENSES_VIEW_H * LICENSES_VIEW_H / licenses.content_h < SCROLL_THUMB_MIN_PX,
+            "content_h {}",
+            licenses.content_h
+        );
+        let top = licenses.calculate_scroll_thumb().unwrap();
+        assert_eq!(top.offset, 0);
+        assert_eq!(top.length, SCROLL_THUMB_MIN_PX);
+        licenses.input.scroll_y = range;
+        let end = licenses.calculate_scroll_thumb().unwrap();
+        assert_eq!(end.offset + end.length, LICENSES_VIEW_H);
+
+        let track = LICENSES_VIEW_H - SCROLL_THUMB_MIN_PX;
+        let start = range / 3;
+        licenses.input.scroll_y = start;
+        assert!(!licenses.drag_scroll_thumb(start, 0));
+        assert_eq!(licenses.input.scroll_y, start);
+        assert!(licenses.drag_scroll_thumb(start, THUMB_SHIFT_PX));
+        assert_eq!(
+            licenses.input.scroll_y,
+            start + THUMB_SHIFT_PX * range / track
+        );
+        assert!(licenses.drag_scroll_thumb(start, -LICENSES_VIEW_H));
+        assert_eq!(licenses.input.scroll_y, 0);
+        assert!(licenses.drag_scroll_thumb(start, 2 * LICENSES_VIEW_H));
+        assert_eq!(licenses.input.scroll_y, range);
+
+        let short = open_page(HostPage::Licenses, SCROLL_THUMB_MIN_PX);
+        assert_eq!(short.calculate_scroll_thumb(), None);
     }
 
     #[test]

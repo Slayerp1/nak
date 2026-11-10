@@ -4,19 +4,30 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use crate::atlas::Atlas;
+use crate::fetch::{
+    FetchedImage, LoadError, LoadResult, LoadTimings, RemoteAddress, WakeProxy, is_nak_address,
+    spawn_fetch,
+};
 use crate::layout::{ClipRect, LayoutError, LayoutSolveResult, LayoutSolver, TextSelection};
-use crate::pages::{ABOUT_SCHEME, HostPage};
+use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
 use crate::sandbox::{GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
-use nak_abi::{FrameContext, GpuPrimitive, MAX_IMAGE_BYTES, NakHeader};
+use nak_abi::{FrameContext, GpuPrimitive, MAX_IMAGE_BYTES, NakHeader, WireRequest, WireResponse};
 use nak_ui::Tone;
 
 const HOT_FRAME_INSTRUCTIONS: u32 = 9 * MAX_FRAME_INSTRUCTIONS / 10;
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
+const LOADING_STATUS: &str = "Loading";
+const NOT_LOADED_STATUS: &str = "Not loaded";
+const VERIFIED_STATUS: &str = "Verified";
+static NEXT_LOAD_TICKET: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct FrameTimings {
@@ -53,36 +64,6 @@ pub struct Symbol {
     name: String,
 }
 
-pub fn read_symbols(nak_path: &Path) -> BTreeMap<u32, Symbol> {
-    let mut symbols = BTreeMap::new();
-    let Ok(text) = fs::read_to_string(nak_path.with_extension("sym")) else {
-        return symbols;
-    };
-    for line in text.lines() {
-        let mut fields = line.splitn(3, ' ');
-        let Some(addr) = fields
-            .next()
-            .and_then(|addr| u32::from_str_radix(addr, 16).ok())
-        else {
-            continue;
-        };
-        let Some(size) = fields.next().and_then(|size| size.parse().ok()) else {
-            continue;
-        };
-        let Some(name) = fields.next() else {
-            continue;
-        };
-        symbols.insert(
-            addr,
-            Symbol {
-                size,
-                name: name.to_owned(),
-            },
-        );
-    }
-    symbols
-}
-
 #[derive(Default)]
 pub struct InputState {
     pub scroll_y: i32,
@@ -102,18 +83,20 @@ pub struct View {
 
 impl View {
     pub fn new(
-        path: PathBuf,
+        address: GuestAddress,
         image: Vec<u8>,
         instance: NakInstance,
         symbols: BTreeMap<u32, Symbol>,
         verify_us: f64,
+        timings: Option<LoadTimings>,
     ) -> Self {
         Self::from_source(ViewSource::Guest(Guest {
             instance: Box::new(instance),
             image,
-            path,
+            address,
             symbols,
             verify_us,
+            timings,
         }))
     }
 
@@ -121,55 +104,57 @@ impl View {
         Self::from_source(ViewSource::Page(page))
     }
 
-    pub fn open(address: &str) -> Result<Self, String> {
-        let address = address.trim();
-        let is_page = address
+    pub fn open(
+        text: &str,
+        load_sender: &Sender<LoadResult>,
+        wake: &WakeProxy,
+    ) -> Result<Self, String> {
+        let text = text.trim();
+        let is_page = text
             .get(..ABOUT_SCHEME.len())
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case(ABOUT_SCHEME));
-        if !is_page {
-            return Self::open_file(Path::new(address));
+        if is_page {
+            return HostPage::find(text).map(Self::from_page);
         }
-        HostPage::find(address).map(Self::from_page)
+        match GuestAddress::parse(text)? {
+            GuestAddress::File(path) => Self::open_file(&path),
+            GuestAddress::Remote(remote) => Ok(Self::open_remote(remote, load_sender, wake)),
+        }
     }
 
     pub fn open_file(path: &Path) -> Result<Self, String> {
-        let cannot_read = |error| format!("cannot read {}: {error}", path.display());
-        let file = File::open(path).map_err(cannot_read)?;
-        let mut image = Vec::new();
-        (&file)
-            .take(MAX_IMAGE_BYTES + 1)
-            .read_to_end(&mut image)
-            .map_err(cannot_read)?;
-        if image.len() as u64 > MAX_IMAGE_BYTES {
-            let size = file.metadata().map_err(cannot_read)?.len();
-            return Err(format!(
-                "{} is {size} bytes and the largest valid image is {MAX_IMAGE_BYTES} bytes",
-                path.display()
-            ));
-        }
-        let created = create_instance(path, &image)?;
-        Ok(Self::new(
-            path.to_path_buf(),
-            image,
-            created.instance,
-            read_symbols(path),
-            created.verify_us,
-        ))
+        Self::load_file(path).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    pub fn open_remote(
+        remote: RemoteAddress,
+        load_sender: &Sender<LoadResult>,
+        wake: &WakeProxy,
+    ) -> Self {
+        let ticket = NEXT_LOAD_TICKET.fetch_add(1, Ordering::Relaxed);
+        spawn_fetch(
+            remote.clone(),
+            ticket,
+            load_sender.clone(),
+            Arc::clone(wake),
+        );
+        let mut view = Self::from_source(ViewSource::Remote(remote));
+        view.state = ViewState::Loading { ticket };
+        view
     }
 
     pub fn get_title(&self) -> Cow<'_, str> {
         match &self.source {
-            ViewSource::Guest(guest) => guest
-                .path
-                .file_name()
-                .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
+            ViewSource::Guest(guest) => guest.address.get_title(),
+            ViewSource::Remote(remote) => Cow::Borrowed(remote.get_name()),
             ViewSource::Page(page) => Cow::Borrowed(page.get_title()),
         }
     }
 
     pub fn get_address(&self) -> Cow<'_, str> {
         match &self.source {
-            ViewSource::Guest(guest) => guest.path.to_string_lossy(),
+            ViewSource::Guest(guest) => guest.address.format(),
+            ViewSource::Remote(remote) => Cow::Owned(remote.to_string()),
             ViewSource::Page(page) => Cow::Borrowed(page.get_address()),
         }
     }
@@ -177,7 +162,7 @@ impl View {
     pub fn get_guest(&self) -> Option<&Guest> {
         match &self.source {
             ViewSource::Guest(guest) => Some(guest),
-            ViewSource::Page(_) => None,
+            ViewSource::Remote(_) | ViewSource::Page(_) => None,
         }
     }
 
@@ -187,6 +172,20 @@ impl View {
 
     pub fn is_running(&self) -> bool {
         matches!(self.state, ViewState::Running { .. })
+    }
+
+    pub fn is_loading(&self) -> bool {
+        matches!(self.state, ViewState::Loading { .. })
+    }
+
+    pub fn holds_ticket(&self, ticket: u64) -> bool {
+        self.state == ViewState::Loading { ticket }
+    }
+
+    pub fn needs_opening_frame(&self) -> bool {
+        let has_failed_guest = matches!(self.source, ViewSource::Guest(_))
+            && matches!(self.state, ViewState::Failed(_));
+        self.solver.elements().is_empty() && !has_failed_guest
     }
 
     pub fn count_elements(&self) -> usize {
@@ -211,9 +210,21 @@ impl View {
                     .solver
                     .begin_host_frame(context.hot_id, context.clicked_id);
                 page.build(&mut ui);
-                timings.guest_us = calculate_elapsed_us(started);
-                timings.guest_instructions = 0;
-                timings.pass0_us = 0.0;
+                record_host_frame(timings, started);
+                return;
+            }
+            ViewSource::Remote(remote) => {
+                let address = remote.format_without_key();
+                let status = if matches!(self.state, ViewState::Loading { .. }) {
+                    LOADING_STATUS
+                } else {
+                    NOT_LOADED_STATUS
+                };
+                let mut ui = self
+                    .solver
+                    .begin_host_frame(context.hot_id, context.clicked_id);
+                build_status_page(&mut ui, &address, status);
+                record_host_frame(timings, started);
                 return;
             }
         };
@@ -242,7 +253,7 @@ impl View {
         self.view_h = view_rect.max_y - view_rect.min_y;
         let arena = match &self.source {
             ViewSource::Guest(guest) => Some(guest.instance.view()),
-            ViewSource::Page(_) => None,
+            ViewSource::Remote(_) | ViewSource::Page(_) => None,
         };
         let solved = self.solver.solve(
             view_rect,
@@ -272,22 +283,44 @@ impl View {
         self.input.scroll_y != scroll_y
     }
 
-    pub fn reload(&mut self) -> bool {
-        let ViewSource::Guest(guest) = &mut self.source else {
-            return false;
+    pub fn reload(&mut self, load_sender: &Sender<LoadResult>, wake: &WakeProxy) -> bool {
+        let remote = match &self.source {
+            ViewSource::Page(_) => return false,
+            ViewSource::Remote(remote) => remote.clone(),
+            ViewSource::Guest(guest) => match &guest.address {
+                GuestAddress::Remote(remote) => remote.clone(),
+                GuestAddress::File(path) => {
+                    let path = path.clone();
+                    return self.reload_file(&path);
+                }
+            },
         };
-        self.input = InputState::default();
-        match create_instance(&guest.path, &guest.image) {
-            Ok(created) => {
-                *guest.instance = created.instance;
-                guest.verify_us = created.verify_us;
+        *self = Self::open_remote(remote, load_sender, wake);
+        true
+    }
+
+    pub fn finish_load(&mut self, outcome: Result<FetchedImage, LoadError>) {
+        let ViewSource::Remote(remote) = &self.source else {
+            return;
+        };
+        let remote = remote.clone();
+        let loaded = outcome.and_then(|fetched| {
+            let created = create_instance(&fetched.image, remote.get_key())?;
+            Ok(Self::new(
+                GuestAddress::Remote(remote),
+                fetched.image,
+                created.instance,
+                BTreeMap::new(),
+                created.verify_us,
+                Some(fetched.timings),
+            ))
+        });
+        match loaded {
+            Ok(view) => *self = view,
+            Err(error) => {
+                self.input = InputState::default();
                 self.solver.clear();
-                self.state = ViewState::Running { hot_frames: 0 };
-                true
-            }
-            Err(message) => {
-                self.state = ViewState::Failed(ViewError::Sandbox(message));
-                false
+                self.state = ViewState::Failed(ViewError::Load(error));
             }
         }
     }
@@ -304,9 +337,21 @@ impl View {
         }
     }
 
+    pub fn format_load_status(&self) -> Option<Cow<'static, str>> {
+        match (&self.source, &self.state) {
+            (ViewSource::Remote(_), ViewState::Loading { .. }) => {
+                Some(Cow::Borrowed(LOADING_STATUS))
+            }
+            (ViewSource::Remote(_), ViewState::Failed(ViewError::Load(error))) => {
+                Some(Cow::Owned(error.to_string()))
+            }
+            _ => None,
+        }
+    }
+
     pub fn get_banner(&self) -> Option<Banner> {
         let text = match &self.state {
-            ViewState::Running { .. } => return None,
+            ViewState::Running { .. } | ViewState::Loading { .. } => return None,
             ViewState::Throttled => format!(
                 "the guest is unresponsive, {HOT_FRAMES_BEFORE_THROTTLE} frames in a row used over 90 % of its instruction budget"
             ),
@@ -318,7 +363,7 @@ impl View {
             ViewState::Failed(ViewError::Layout(error)) => {
                 format!("the guest frame fails layout with {error:?}")
             }
-            ViewState::Failed(ViewError::Sandbox(message)) => message.clone(),
+            ViewState::Failed(ViewError::Load(error)) => error.to_string(),
         };
         let tone = if self.state == ViewState::Throttled {
             Tone::Warning
@@ -336,6 +381,33 @@ impl View {
             state: ViewState::Running { hot_frames: 0 },
             content_h: 0,
             view_h: 0,
+        }
+    }
+
+    fn load_file(path: &Path) -> Result<Self, LoadError> {
+        let image = read_image_file(path)?;
+        let created = create_instance(&image, None)?;
+        Ok(Self::new(
+            GuestAddress::File(path.to_path_buf()),
+            image,
+            created.instance,
+            read_symbols(path),
+            created.verify_us,
+            None,
+        ))
+    }
+
+    fn reload_file(&mut self, path: &Path) -> bool {
+        self.input = InputState::default();
+        match Self::load_file(path) {
+            Ok(view) => {
+                *self = view;
+                true
+            }
+            Err(error) => {
+                self.state = ViewState::Failed(ViewError::Load(error));
+                false
+            }
         }
     }
 
@@ -360,17 +432,49 @@ impl View {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuestAddress {
+    File(PathBuf),
+    Remote(RemoteAddress),
+}
+
+impl GuestAddress {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        if is_nak_address(text) {
+            return RemoteAddress::parse(text).map(Self::Remote);
+        }
+        Ok(Self::File(PathBuf::from(text)))
+    }
+
+    fn format(&self) -> Cow<'_, str> {
+        match self {
+            Self::File(path) => path.to_string_lossy(),
+            Self::Remote(remote) => Cow::Owned(remote.to_string()),
+        }
+    }
+
+    fn get_title(&self) -> Cow<'_, str> {
+        match self {
+            Self::File(path) => path
+                .file_name()
+                .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
+            Self::Remote(remote) => Cow::Borrowed(remote.get_name()),
+        }
+    }
+}
+
 pub struct Guest {
     instance: Box<NakInstance>,
     image: Vec<u8>,
-    path: PathBuf,
+    address: GuestAddress,
     symbols: BTreeMap<u32, Symbol>,
     verify_us: f64,
+    timings: Option<LoadTimings>,
 }
 
 impl Guest {
     pub fn read_header(&self) -> NakHeader {
-        bytemuck::pod_read_unaligned(&self.image[..size_of::<NakHeader>()])
+        read_header(&self.image)
     }
 
     pub fn read_frame_context(&self) -> FrameContext {
@@ -384,20 +488,77 @@ impl Guest {
     pub fn get_verify_us(&self) -> f64 {
         self.verify_us
     }
+
+    pub fn get_timings(&self) -> Option<LoadTimings> {
+        self.timings
+    }
+
+    pub fn format_address_without_key(&self) -> Cow<'_, str> {
+        match &self.address {
+            GuestAddress::File(path) => path.to_string_lossy(),
+            GuestAddress::Remote(remote) => Cow::Owned(remote.format_without_key()),
+        }
+    }
+
+    pub fn pick_key_tone(&self) -> Tone {
+        if self.is_verified_by_link() {
+            Tone::Success
+        } else {
+            Tone::Neutral
+        }
+    }
+
+    pub fn format_key_status(&self) -> Option<Cow<'static, str>> {
+        if !matches!(self.address, GuestAddress::Remote(_)) {
+            return None;
+        }
+        if self.is_verified_by_link() {
+            return Some(Cow::Borrowed(VERIFIED_STATUS));
+        }
+        let pubkey = self.read_header().pubkey;
+        Some(Cow::Owned(format!(
+            "Key {:02x}{:02x}..{:02x}",
+            pubkey[0],
+            pubkey[1],
+            pubkey[pubkey.len() - 1]
+        )))
+    }
+
+    pub fn calculate_tx_bytes(&self) -> Option<usize> {
+        match &self.address {
+            GuestAddress::File(_) => None,
+            GuestAddress::Remote(remote) => {
+                Some(size_of::<WireRequest>() + remote.get_name().len())
+            }
+        }
+    }
+
+    pub fn calculate_rx_bytes(&self) -> Option<usize> {
+        match self.address {
+            GuestAddress::File(_) => None,
+            GuestAddress::Remote(_) => Some(size_of::<WireResponse>() + self.image.len()),
+        }
+    }
+
+    fn is_verified_by_link(&self) -> bool {
+        matches!(&self.address, GuestAddress::Remote(remote) if remote.get_key().is_some())
+    }
 }
 
-pub(crate) struct CreatedInstance {
-    pub(crate) instance: NakInstance,
-    pub(crate) verify_us: f64,
+struct CreatedInstance {
+    instance: NakInstance,
+    verify_us: f64,
 }
 
-pub(crate) fn create_instance(path: &Path, image: &[u8]) -> Result<CreatedInstance, String> {
+fn create_instance(image: &[u8], key: Option<&[u8; 32]>) -> Result<CreatedInstance, LoadError> {
     let verify_started = Instant::now();
-    let verified = verify_nak(image)
-        .map_err(|error| format!("{} fails verification: {error:?}", path.display()))?;
+    let verified = verify_nak(image).map_err(LoadError::Verify)?;
     let verify_us = calculate_elapsed_us(verify_started);
-    let instance = NakInstance::new(&verified)
-        .map_err(|error| format!("cannot reserve the guest sandbox: {error}"))?;
+    if key.is_some_and(|key| *key != read_header(image).pubkey) {
+        return Err(LoadError::KeyMismatch);
+    }
+    let instance =
+        NakInstance::new(&verified).map_err(|error| LoadError::Sandbox(error.to_string()))?;
     Ok(CreatedInstance {
         instance,
         verify_us,
@@ -406,6 +567,7 @@ pub(crate) fn create_instance(path: &Path, image: &[u8]) -> Result<CreatedInstan
 
 enum ViewSource {
     Guest(Guest),
+    Remote(RemoteAddress),
     Page(HostPage),
 }
 
@@ -413,6 +575,7 @@ enum ViewSource {
 enum ViewState {
     Running { hot_frames: u32 },
     Throttled,
+    Loading { ticket: u64 },
     Failed(ViewError),
 }
 
@@ -420,7 +583,62 @@ enum ViewState {
 enum ViewError {
     Guest(GuestFault),
     Layout(LayoutError),
-    Sandbox(String),
+    Load(LoadError),
+}
+
+fn read_image_file(path: &Path) -> Result<Vec<u8>, LoadError> {
+    let cannot_read = |error: io::Error| LoadError::File(error.to_string());
+    let file = File::open(path).map_err(cannot_read)?;
+    let mut image = Vec::new();
+    (&file)
+        .take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut image)
+        .map_err(cannot_read)?;
+    if image.len() as u64 > MAX_IMAGE_BYTES {
+        let size = file.metadata().map_err(cannot_read)?.len();
+        return Err(LoadError::TooLarge(size));
+    }
+    Ok(image)
+}
+
+fn read_symbols(nak_path: &Path) -> BTreeMap<u32, Symbol> {
+    let mut symbols = BTreeMap::new();
+    let Ok(text) = fs::read_to_string(nak_path.with_extension("sym")) else {
+        return symbols;
+    };
+    for line in text.lines() {
+        let mut fields = line.splitn(3, ' ');
+        let Some(addr) = fields
+            .next()
+            .and_then(|addr| u32::from_str_radix(addr, 16).ok())
+        else {
+            continue;
+        };
+        let Some(size) = fields.next().and_then(|size| size.parse().ok()) else {
+            continue;
+        };
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        symbols.insert(
+            addr,
+            Symbol {
+                size,
+                name: name.to_owned(),
+            },
+        );
+    }
+    symbols
+}
+
+fn read_header(image: &[u8]) -> NakHeader {
+    bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()])
+}
+
+fn record_host_frame(timings: &mut FrameTimings, started: Instant) {
+    timings.guest_us = calculate_elapsed_us(started);
+    timings.guest_instructions = 0;
+    timings.pass0_us = 0.0;
 }
 
 fn update_after_render(state: &ViewState, result: Result<u32, GuestFault>) -> ViewState {
@@ -445,12 +663,19 @@ fn update_after_render(state: &ViewState, result: Result<u32, GuestFault>) -> Vi
 mod tests {
     use std::env;
     use std::process;
+    use std::sync::Mutex;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use super::*;
+    use crate::fetch::tests::{build_header, parse_link, serve_reply};
     use crate::sandbox::SandboxTrap;
     use crate::sandbox::test_support::counted_loop_image;
+    use nak_abi::{NAK_MAGIC, NAK_WIRE_VERSION, WIRE_STATUS_OK};
 
     const LOOP_ITERATIONS: u32 = 3_200_000;
+    const LOAD_WAIT: Duration = Duration::from_secs(5);
+    const OTHER_KEY: [u8; 32] = [0x11; 32];
 
     // Catches a hot-frame counter that never resets on a cheap frame, a `>` where the limit is `>=`, and a fault that fails to stop a throttled view.
     #[test]
@@ -488,7 +713,14 @@ mod tests {
     fn a_guest_that_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_click() {
         let image = counted_loop_image(LOOP_ITERATIONS);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-        let mut view = View::new(PathBuf::new(), image, instance, BTreeMap::new(), 0.0);
+        let mut view = View::new(
+            GuestAddress::File(PathBuf::new()),
+            image,
+            instance,
+            BTreeMap::new(),
+            0.0,
+            None,
+        );
         let mut timings = FrameTimings::default();
         let click = FrameContext {
             clicked_id: 1,
@@ -513,17 +745,19 @@ mod tests {
     // Catches an address bar that hands an about address to the file system, an unknown page that opens anyway, and a view that scrolls content that fits or scrolls past its end.
     #[test]
     fn about_addresses_open_pages_paths_open_guests_and_the_scroll_stops_at_the_content() {
-        let licenses = View::open("about:licenses").unwrap();
+        let (load_sender, _) = mpsc::channel();
+        let wake = Arc::new(Mutex::new(None));
+        let licenses = View::open("about:licenses", &load_sender, &wake).unwrap();
         assert!(matches!(
             licenses.source,
             ViewSource::Page(HostPage::Licenses)
         ));
         assert_eq!(licenses.get_title(), "Licenses");
-        assert!(View::open("about:nothing").is_err());
+        assert!(View::open("about:nothing", &load_sender, &wake).is_err());
 
         let path = env::temp_dir().join(format!("nak-view-test-{}.nak", process::id()));
         fs::write(&path, counted_loop_image(1)).unwrap();
-        let opened = View::open(path.to_str().unwrap());
+        let opened = View::open(path.to_str().unwrap(), &load_sender, &wake);
         fs::remove_file(&path).unwrap();
         assert!(matches!(opened.unwrap().source, ViewSource::Guest(_)));
 
@@ -541,5 +775,42 @@ mod tests {
         let licenses = scroll_to_end(HostPage::Licenses, 300);
         assert!(licenses.content_h > 300);
         assert_eq!(licenses.input.scroll_y, licenses.content_h - 300);
+    }
+
+    #[test]
+    fn a_nak_link_opens_only_under_the_key_it_names_and_a_reload_checks_the_key_again() {
+        let image = counted_loop_image(1);
+        let pubkey = read_header(&image).pubkey;
+        let mut reply = build_header(
+            NAK_MAGIC,
+            NAK_WIRE_VERSION,
+            WIRE_STATUS_OK,
+            image.len() as u32,
+        );
+        reply.extend_from_slice(&image);
+        let addr = serve_reply(reply, false);
+        let (load_sender, loads) = mpsc::channel::<LoadResult>();
+        let wake = Arc::new(Mutex::new(None));
+        let finish = |view: &mut View| {
+            let result = loads
+                .recv_timeout(LOAD_WAIT)
+                .expect("the fetch thread reports");
+            assert!(view.holds_ticket(result.ticket));
+            view.finish_load(result.outcome);
+        };
+        let mismatch = ViewState::Failed(ViewError::Load(LoadError::KeyMismatch));
+
+        let mut other = View::open_remote(parse_link(addr, Some(&OTHER_KEY)), &load_sender, &wake);
+        finish(&mut other);
+        assert_eq!(other.state, mismatch);
+        assert!(!other.is_running());
+        assert!(other.reload(&load_sender, &wake));
+        assert!(other.is_loading());
+        finish(&mut other);
+        assert_eq!(other.state, mismatch);
+
+        let mut named = View::open_remote(parse_link(addr, Some(&pubkey)), &load_sender, &wake);
+        finish(&mut named);
+        assert!(named.is_running(), "{:?}", named.state);
     }
 }

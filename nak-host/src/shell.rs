@@ -3,21 +3,25 @@
 use std::borrow::Cow;
 use std::mem;
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use winit::dpi::PhysicalPosition;
 use winit::event::{KeyEvent, MouseScrollDelta};
+use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
 
 use crate::atlas::Atlas;
+use crate::fetch::{LoadResult, RemoteAddress, WakeProxy};
 use crate::layout::{
     ClipRect, FontAtlas, LayoutSolveResult, LayoutSolver, NodeRect, TextSelection,
 };
 use crate::os_startup::{read_clipboard, write_clipboard};
 use crate::pages::HostPage;
 use crate::renderer::FrameSlot;
-use crate::view::{FrameTimings, View, calculate_elapsed_us};
+use crate::view::{FrameTimings, Guest, View, calculate_elapsed_us};
 use address::AddressEdit;
 use devtools::{
     DEVTOOLS_TABS, DevToolsTab, InspectedElement, PRESENT_MODE, write_devtools,
@@ -127,10 +131,14 @@ pub struct Shell {
     drag: Option<Drag>,
     shell_selection: Option<TextSelection>,
     scroll_line_px: f32,
+    load_sender: Sender<LoadResult>,
+    loads: Receiver<LoadResult>,
+    wake: WakeProxy,
 }
 
 impl Shell {
     pub fn new(view: View) -> Self {
+        let (load_sender, loads) = mpsc::channel();
         Self {
             tabs: vec![Tab::new(0, view)],
             active: 0,
@@ -161,7 +169,49 @@ impl Shell {
             drag: None,
             shell_selection: None,
             scroll_line_px: Atlas::new_empty().line_height(SCROLL_FONT_PX) as f32,
+            load_sender,
+            loads,
+            wake: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn open_remote(remote: RemoteAddress) -> Self {
+        let mut shell = Self::new(View::from_page(HostPage::Home));
+        let view = View::open_remote(remote, &shell.load_sender, &shell.wake);
+        shell.tabs[0].views[0] = view;
+        shell
+    }
+
+    pub fn install_wake(&self, proxy: EventLoopProxy<()>) {
+        *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(proxy);
+    }
+
+    pub fn apply_loads(&mut self, window_w: u32, window_h: u32) -> bool {
+        let mut applied = false;
+        while let Ok(result) = self.loads.try_recv() {
+            for tab_index in 0..self.tabs.len() {
+                let views = &mut self.tabs[tab_index].views;
+                let Some(view_index) = views
+                    .iter()
+                    .position(|view| view.holds_ticket(result.ticket))
+                else {
+                    continue;
+                };
+                views[view_index].finish_load(result.outcome);
+                if tab_index == self.active {
+                    self.render_view_opening_frame(view_index, window_w, window_h);
+                }
+                applied = true;
+                break;
+            }
+        }
+        applied
+    }
+
+    pub fn has_loading_view(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| tab.views.iter().any(View::is_loading))
     }
 
     pub fn get_title(&self) -> Cow<'_, str> {
@@ -463,6 +513,14 @@ impl Shell {
         self.get_view_mut(index).reset_hot_frames();
     }
 
+    fn render_pending_opening_frames(&mut self, window_w: u32, window_h: u32) {
+        for index in 0..self.get_tab().views.len() {
+            if self.get_view(index).needs_opening_frame() {
+                self.render_view_opening_frame(index, window_w, window_h);
+            }
+        }
+    }
+
     fn render_view(
         &mut self,
         index: usize,
@@ -560,8 +618,10 @@ impl Shell {
             _ => {
                 if let Some(index) = self.find_tab_index(TAB_CLOSE_ID_NAME, id) {
                     self.close_tab_at(index);
+                    self.render_pending_opening_frames(window_w, window_h);
                 } else if let Some(index) = self.find_tab_index(TAB_ID_NAME, id) {
                     self.select_tab(index);
+                    self.render_pending_opening_frames(window_w, window_h);
                 } else if let Some(index) = self.find_view_index(ADDRESS_ID_NAME, id) {
                     self.activate_view(index);
                     self.focus_address();
@@ -734,7 +794,9 @@ impl Shell {
     }
 
     fn reload_view(&mut self, index: usize, window_w: u32, window_h: u32) {
-        if self.get_view_mut(index).reload() {
+        let load_sender = self.load_sender.clone();
+        let wake = Arc::clone(&self.wake);
+        if self.get_view_mut(index).reload(&load_sender, &wake) {
             self.render_view_opening_frame(index, window_w, window_h);
         }
     }
@@ -799,7 +861,7 @@ impl Shell {
         let Some(edit) = &self.address_edit else {
             return;
         };
-        let opened = View::open(edit.get_text());
+        let opened = View::open(edit.get_text(), &self.load_sender, &self.wake);
         let index = self.get_tab().active_view;
         self.load_into_view(index, opened, window_w, window_h);
     }
@@ -1292,9 +1354,10 @@ fn write_cell(
         if shows_bar {
             match edited {
                 Some(edited) => {
-                    write_view_bar(ui, index, edited.visible_text, Some(edited.cursor));
+                    let guest = view.get_guest();
+                    write_view_bar(ui, index, edited.visible_text, Some(edited.cursor), guest);
                 }
-                None => write_view_bar(ui, index, &view.get_address(), None),
+                None => write_view_bar(ui, index, &view.get_address(), None, view.get_guest()),
             }
         }
         if !has_banners {
@@ -1329,11 +1392,17 @@ fn write_view_bar(
     index: usize,
     address: &str,
     cursor: Option<TextCursor>,
+    guest: Option<&Guest>,
 ) {
     let bar = BAR_STYLE.bg(ui.theme.bg).id(VIEW_BAR);
     ui.container(bar, |ui| {
         ui.icon_button(id_idx(BAR_RELOAD_ID_NAME, index as u32), ICON_RELOAD);
         ui.text_field(id_idx(ADDRESS_ID_NAME, index as u32), address, cursor);
+        if let Some(guest) = guest
+            && let Some(status) = guest.format_key_status()
+        {
+            ui.badge(&status, guest.pick_key_tone());
+        }
     });
 }
 
@@ -1451,7 +1520,6 @@ fn clamp_to_u16(value: u32) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::env;
     use std::fs;
     use std::path::PathBuf;
@@ -1460,10 +1528,10 @@ mod tests {
     use super::tab::SplitLayout;
     use super::*;
     use crate::atlas::PIXELS;
+    use crate::fetch::LoadError;
     use crate::layout::TextPos;
     use crate::renderer::RING_SLOT_BYTES;
-    use crate::sandbox::test_support::counted_loop_image;
-    use crate::sandbox::{NakInstance, verify_nak};
+    use crate::sandbox::test_support::{counted_loop_image, signed_image, test_header};
 
     // Catches a tab id built from the index, which sends a click or Ctrl+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
     #[test]
@@ -1565,10 +1633,8 @@ mod tests {
     // Catches a Reload that keeps the inspected element or the text selection of the frame before it, so the Elements tab reads that index into the fresh opening frame and Ctrl+C copies text the guest no longer draws.
     #[test]
     fn a_reload_forgets_the_inspected_element_and_the_selection() {
-        let image = counted_loop_image(1);
-        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-        let view = View::new(PathBuf::new(), image, instance, BTreeMap::new(), 0.0);
-        let mut shell = Shell::new(view);
+        let files = GuestFiles::write("reload", 1);
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
         shell.render_opening_frame(1280, 800);
         shell.inspected_element = Some(InspectedElement {
             serial: 0,
@@ -1588,8 +1654,60 @@ mod tests {
             element_count: 1,
         });
         shell.reload_view(0, 1280, 800);
+        assert!(shell.get_view(0).is_running());
         assert!(shell.inspected_element.is_none());
         assert!(shell.get_view(0).input.selection.is_none());
+    }
+
+    #[test]
+    fn a_long_load_error_wraps_inside_its_pane_and_keeps_the_reload_button_inside() {
+        let remote = RemoteAddress::parse("nak://127.0.0.1:1/hello.nak").unwrap();
+        let (load_sender, _) = mpsc::channel();
+        let mut view = View::open_remote(remote, &load_sender, &Arc::new(Mutex::new(None)));
+        let message = "word ".repeat(40);
+        view.finish_load(Err(LoadError::Connect(message.trim_end().to_owned())));
+        let mut shell = Shell::new(view);
+        shell.render_opening_frame(400, 300);
+        shell.body_rect = calculate_body_rect(400, 300);
+        shell.build_shell_ui(400, 0);
+        shell.solve_shell(400, 300, &mut []).unwrap();
+        let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
+        let reload = find_shell_rect(&shell, id_idx(RELOAD_VIEW_ID_NAME, 0)).unwrap();
+        assert!(
+            reload.x >= pane.min_x && reload.x + reload.w <= pane.max_x,
+            "the Reload button at x {} w {} leaves the pane from {} to {}",
+            reload.x,
+            reload.w,
+            pane.min_x,
+            pane.max_x
+        );
+    }
+
+    #[test]
+    fn a_failed_guest_does_not_run_again_when_its_tab_comes_back() {
+        let files = GuestFiles::write("failed_guest", 1);
+        fs::write(&files.paths[0], signed_image(test_header(4, 0, 0), &[0; 4])).unwrap();
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        shell.render_opening_frame(1280, 800);
+        assert!(shell.get_view(0).get_banner().is_some());
+        shell.apply_shell_action(NEW_TAB, 1280, 800);
+        shell.timings.guest_instructions = u32::MAX;
+        let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
+        shell.apply_shell_action(first_tab, 1280, 800);
+        assert_eq!(shell.active, 0);
+        assert_eq!(shell.timings.guest_instructions, u32::MAX);
+
+        let files = GuestFiles::write("failed_reload", 1);
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        fs::remove_file(&files.paths[0]).unwrap();
+        shell.reload_view(0, 1280, 800);
+        assert!(shell.get_view(0).get_banner().is_some());
+        shell.apply_shell_action(NEW_TAB, 1280, 800);
+        shell.timings.guest_instructions = u32::MAX;
+        let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
+        shell.apply_shell_action(first_tab, 1280, 800);
+        assert_eq!(shell.timings.guest_instructions, u32::MAX);
+        assert!(shell.get_view(0).get_banner().is_some());
     }
 
     // Catches a press on page text or on a DevTools row that starts no selection, a drag that keeps the arrow cursor, a press on one surface that leaves the selection of the other in place, a press on a shell button that clears the page selection, a press that closes the address edit and so leaves its drag with a selection counted on the old shell elements, and a drag that outlives a change of tab.

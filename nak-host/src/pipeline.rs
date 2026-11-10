@@ -1,24 +1,32 @@
 use std::collections::HashMap;
+use std::env;
 use std::fs;
 use std::mem::offset_of;
 use std::path::Path;
-use std::process::Command;
-use std::sync::Once;
+use std::process::{self, Command};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, Once};
+use std::thread;
+use std::time::Duration;
 
 use ash::vk;
+use nakd::{IO_TIMEOUT, MAX_ACTIVE_CONNECTIONS, Server};
 
 use crate::atlas::{Atlas, PIXELS};
+use crate::fetch::LoadResult;
+use crate::fetch::tests::parse_link;
 use crate::layout::tests::PRIMITIVE_CAPACITY;
 use crate::layout::{ClipRect, FontAtlas, LayoutSolveResult, LayoutSolver};
 use crate::os_startup::StartupTimer;
 use crate::renderer::{CLEAR_RGBA, RendererError, VulkanBase, read_validation_message_count};
 use crate::sandbox::test_support::TEST_KEY;
 use crate::sandbox::{NakInstance, NakVerifyError, verify_nak};
+use crate::view::{FrameTimings, View};
 use nak_abi::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, FRAME_ELEMENTS_OFFSET,
     FRAME_STATUS_ARENA_OVERFLOW, FrameContext, GpuPrimitive, NAK_SIGNED_HEADER_BYTES, NakHeader,
     NakManifestSection, OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, SectionLayout,
-    UiElement,
+    UiElement, WireRequest, WireResponse,
 };
 
 const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
@@ -72,6 +80,8 @@ const BLEND_TOLERANCE: f64 = 2.0;
 const SHOWCASE_VIEW_W: u16 = 800;
 const SHOWCASE_VIEW_H: u16 = 300;
 const SHOWCASE_SCROLL_Y: i32 = 10_000;
+const SERVED_NAME: &str = "hello.nak";
+const LOAD_WAIT: Duration = Duration::from_secs(5);
 
 pub(crate) fn build_guests() {
     static BUILD_GUESTS: Once = Once::new();
@@ -375,6 +385,68 @@ fn flipping_one_bit_in_any_byte_of_the_packed_hello_image_fails_verification() {
         "bit flips at {misjudged:?} of {} bytes verify or fail without BadSignature",
         tampered.len()
     );
+}
+
+#[test]
+fn hello_served_by_nakd_loads_verified_over_nak_and_lays_out_its_frame() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the hello ELF");
+    let dir = env::temp_dir().join(format!("nak-pipeline-nakd-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create the served directory");
+    fs::write(dir.join(SERVED_NAME), &packed.image).expect("write hello.nak");
+    let bind = "127.0.0.1:0".parse().expect("a loopback address");
+    let server = Server::bind(&dir, bind, MAX_ACTIVE_CONNECTIONS, IO_TIMEOUT).expect("bind nakd");
+    let addr = server.read_local_addr().expect("read the nakd address");
+    thread::spawn(move || server.serve());
+
+    let header: NakHeader = bytemuck::pod_read_unaligned(&packed.image[..HEADER_BYTES]);
+    let remote = parse_link(addr, Some(&header.pubkey));
+    let link = remote.to_string();
+    let (load_sender, loads) = mpsc::channel::<LoadResult>();
+    let mut view = View::open_remote(remote, &load_sender, &Arc::new(Mutex::new(None)));
+    let result = loads
+        .recv_timeout(LOAD_WAIT)
+        .expect("the fetch thread reports");
+    assert!(view.holds_ticket(result.ticket));
+    view.finish_load(result.outcome);
+    fs::remove_dir_all(&dir).expect("remove the served directory");
+
+    let guest = view.get_guest().expect("the image loads");
+    assert_eq!(view.get_address(), link);
+    assert_eq!(guest.format_key_status().as_deref(), Some("Verified"));
+    assert_eq!(guest.get_image_len(), packed.image.len());
+    assert_eq!(
+        guest.calculate_tx_bytes(),
+        Some(size_of::<WireRequest>() + SERVED_NAME.len())
+    );
+    assert_eq!(
+        guest.calculate_rx_bytes(),
+        Some(size_of::<WireResponse>() + packed.image.len())
+    );
+    let timings = guest
+        .get_timings()
+        .expect("a remote load keeps its timings");
+    assert!(timings.connect_us <= timings.first_byte_us);
+    assert!(timings.first_byte_us <= timings.total_us);
+
+    let viewport = FrameContext {
+        viewport_w: 800,
+        viewport_h: 600,
+        ..FrameContext::default()
+    };
+    view.render(viewport, &mut FrameTimings::default());
+    assert!(view.is_running());
+    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let solved = view.solve(
+        ClipRect::from_viewport(0, 0, 800, 600),
+        -1,
+        -1,
+        &mut Atlas::new_empty(),
+        &mut primitives,
+    );
+    assert!(solved.emitted_primitives > 0);
+    assert_eq!(view.count_elements(), 5);
 }
 
 #[test]

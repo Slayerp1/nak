@@ -339,9 +339,10 @@ impl LayoutSolver {
                 } else {
                     self.scratch[i].max_child_w
                 };
+                let fills_width = is_wrap && (flags & LAYOUT_EXPAND_W) != 0;
                 let text_w = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
                     (elem.bg_color & 0xFFFF) as i64
-                } else if elem.text_len > 0 {
+                } else if elem.text_len > 0 && !fills_width {
                     i64::from(measure_text_width(
                         atlas,
                         self.element_text(i),
@@ -2260,6 +2261,28 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(short.content_h, 124);
         assert_eq!(solver.get_node_rect(0).h, 800);
+    }
+
+    #[test]
+    fn a_wrapping_text_that_expands_in_a_row_takes_the_free_width_and_breaks_into_lines() {
+        let mut solver = LayoutSolver::new();
+        let mut atlas = DeterministicAtlas::default();
+        let message = "word ".repeat(40);
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().row().w(400).pad(8).gap(8), |ui| {
+            ui.node(Style::new().w(16).h(16));
+            ui.text(Style::new().wrap().expand_w().font(14), &message);
+            ui.node(Style::new().w(80).h(24));
+        });
+        let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
+        solver
+            .solve(viewport, 0, -1, -1, None, None, &mut atlas, &mut [])
+            .unwrap();
+        let row = solver.get_node_rect(0);
+        let [icon, text, button] = [1, 2, 3].map(|index| solver.get_node_rect(index));
+        assert_eq!(icon.w + text.w + button.w + 2 * 8 + 2 * 8, row.w);
+        assert!(text.h > atlas.line_height(14));
+        assert!(button.x + button.w <= row.x + row.w - 8);
     }
 
     // Catches a wrong offset into text_scratch, a wrong current_parent after a container closes, and a button that turns into a container plus a text.

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub mod atlas;
+pub mod fetch;
 pub mod layout;
 pub mod os_startup;
 pub mod pages;
@@ -17,8 +18,7 @@ mod pipeline;
 
 use std::env;
 use std::ffi::OsString;
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 
@@ -29,10 +29,10 @@ use crate::os_startup::StartupTimer;
 use crate::pages::HostPage;
 use crate::renderer::VulkanBase;
 use crate::shell::Shell;
-use crate::view::{View, create_instance, read_symbols};
+use crate::view::{GuestAddress, View};
 use crate::window::{App, VulkanStartup};
 
-const USAGE: &str = "usage: nak [file.nak] [--present fifo|mailbox|immediate] [--measure-startup]";
+const USAGE: &str = "usage: nak [file.nak | nak://host[:port]/name[#key]] [--present fifo|mailbox|immediate] [--measure-startup]";
 const USAGE_EXIT_CODE: u8 = 2;
 
 fn main() -> ExitCode {
@@ -55,9 +55,17 @@ fn main() -> ExitCode {
 }
 
 fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
-    let view = match options.path {
-        Some(path) => open_guest(path, &mut timer)?,
-        None => View::from_page(HostPage::Home),
+    let address = options
+        .address
+        .map(|arg| match arg.to_str() {
+            Some(text) => GuestAddress::parse(text),
+            None => Ok(GuestAddress::File(PathBuf::from(arg))),
+        })
+        .transpose()?;
+    let shell = match address {
+        None => Shell::new(View::from_page(HostPage::Home)),
+        Some(GuestAddress::File(path)) => Shell::new(open_guest(&path, &mut timer)?),
+        Some(GuestAddress::Remote(remote)) => Shell::open_remote(remote),
     };
 
     let validation = cfg!(debug_assertions) && !options.measure_startup;
@@ -66,9 +74,8 @@ fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
         base: VulkanBase::create(validation, &mut worker_timer),
         timer: worker_timer,
     });
-    let shell = Shell::new(view);
 
-    let event_loop = match EventLoop::new() {
+    let event_loop = match EventLoop::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(error) => {
             let _ = worker.join();
@@ -76,6 +83,7 @@ fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
         }
     };
     event_loop.set_control_flow(ControlFlow::Wait);
+    shell.install_wake(event_loop.create_proxy());
     let mut app = App::new(
         shell,
         worker,
@@ -89,30 +97,21 @@ fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
     app.take_failure().map_or(Ok(()), Err)
 }
 
-fn open_guest(path: PathBuf, timer: &mut StartupTimer) -> Result<View, String> {
-    let image =
-        fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+fn open_guest(path: &Path, timer: &mut StartupTimer) -> Result<View, String> {
     // @PERF The 4 GB reservation runs before the Vulkan worker exists, so on Linux the loader's page faults never wait on mmap_lock behind it
-    let created = create_instance(&path, &image)?;
+    let view = View::open_file(path)?;
     timer.mark("verified");
-    let symbols = read_symbols(&path);
-    Ok(View::new(
-        path,
-        image,
-        created.instance,
-        symbols,
-        created.verify_us,
-    ))
+    Ok(view)
 }
 
 struct Options {
-    path: Option<PathBuf>,
+    address: Option<OsString>,
     present_mode: vk::PresentModeKHR,
     measure_startup: bool,
 }
 
 fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
-    let mut path = None;
+    let mut address = None;
     let mut present_mode = vk::PresentModeKHR::MAILBOX;
     let mut measure_startup = false;
     while let Some(arg) = args.next() {
@@ -127,12 +126,12 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
                 }
             }
             Some(flag) if flag.starts_with('-') => return None,
-            _ if path.is_none() => path = Some(PathBuf::from(arg)),
+            _ if address.is_none() => address = Some(arg),
             _ => return None,
         }
     }
     Some(Options {
-        path,
+        address,
         present_mode,
         measure_startup,
     })

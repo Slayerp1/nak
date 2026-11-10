@@ -271,7 +271,7 @@ fn write_elements_rows(
 
 fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     let Some(guest) = view.get_guest() else {
-        ui.kv_row("source", format_args!("host page, no arena"));
+        write_unloaded_rows(ui, view, "host page, no arena");
         return;
     };
     let header = guest.read_header();
@@ -336,11 +336,28 @@ fn write_frame_gauge(
 
 fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     let Some(guest) = view.get_guest() else {
-        ui.kv_row("source", format_args!("host page"));
+        write_unloaded_rows(ui, view, "host page");
         return;
     };
     let header = guest.read_header();
-    write_wide_row(ui, "address", format_args!("{}", view.get_address()));
+    write_wide_row(
+        ui,
+        "address",
+        format_args!("{}", guest.format_address_without_key()),
+    );
+    if let Some(status) = guest.format_key_status() {
+        ui.kv_row_with("key", |ui| ui.badge(&status, guest.pick_key_tone()));
+    }
+    if let Some(timings) = guest.get_timings() {
+        write_us_row(ui, "connect", timings.connect_us);
+        write_us_row(ui, "first byte", timings.first_byte_us);
+        write_us_row(ui, "total", timings.total_us);
+    }
+    if let Some(tx) = guest.calculate_tx_bytes()
+        && let Some(rx) = guest.calculate_rx_bytes()
+    {
+        ui.kv_row("TX / RX", format_args!("{tx} B / {rx} B"));
+    }
     ui.kv_row("image", format_args!("{} B", guest.get_image_len()));
     ui.kv_row("code", format_args!("{} B", header.code_size));
     ui.kv_row("rodata", format_args!("{} B", header.rodata_size));
@@ -353,6 +370,15 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
         format_args!("{}", format_hex(&header.pubkey[..8])),
     );
     write_us_row(ui, "verify", guest.get_verify_us());
+}
+
+fn write_unloaded_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, page_source: &str) {
+    let Some(status) = view.format_load_status() else {
+        ui.kv_row("source", format_args!("{page_source}"));
+        return;
+    };
+    write_wide_row(ui, "address", format_args!("{}", view.get_address()));
+    write_wide_row(ui, "load", format_args!("{status}"));
 }
 
 fn write_wide_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: fmt::Arguments<'_>) {
@@ -415,17 +441,61 @@ mod tests {
 
     use super::*;
     use crate::atlas::Atlas;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+
+    use crate::fetch::{LoadError, LoadTimings, RemoteAddress};
     use crate::sandbox::test_support::counted_loop_image;
     use crate::sandbox::{NakInstance, verify_nak};
+    use crate::view::GuestAddress;
     use nak_abi::FrameContext;
 
     // Catches a DevTools row at 14 px that runs into the right or the bottom padding of the panel, for a guest pane, for an element of a host page and with the dropped row shown.
     #[test]
     fn every_devtools_tab_fits_inside_the_panel_at_14_px() {
-        let image = counted_loop_image(1);
-        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-        let path = PathBuf::from("guests/hello.nak");
-        let guest = View::new(path, image, instance, BTreeMap::new(), 12.3);
+        let key = "8f".repeat(32);
+        let remote = |link: &str| GuestAddress::Remote(RemoteAddress::parse(link).unwrap());
+        let slowest = LoadTimings {
+            connect_us: 3_000_000.0,
+            first_byte_us: 8_000_000.0,
+            total_us: 30_000_000.0,
+        };
+        let guests = [
+            (GuestAddress::File(PathBuf::from("guests/hello.nak")), None),
+            (
+                remote(&format!("nak://127.0.0.1:65535/hello.nak#{key}")),
+                Some(slowest),
+            ),
+            (remote("nak://127.0.0.1:65535/hello.nak"), Some(slowest)),
+        ];
+        let link = format!("nak://127.0.0.1:65535/hello.nak#{key}");
+        let (load_sender, _) = mpsc::channel();
+        let wake = Arc::new(Mutex::new(None));
+        let loading = View::open_remote(RemoteAddress::parse(&link).unwrap(), &load_sender, &wake);
+        assert_tabs_fit(loading);
+        let mut failed =
+            View::open_remote(RemoteAddress::parse(&link).unwrap(), &load_sender, &wake);
+        failed.finish_load(Err(LoadError::Connect(
+            "No connection could be made because the target machine actively refused it. (os error 10061)"
+                .to_owned(),
+        )));
+        assert_tabs_fit(failed);
+        for (address, load_timings) in guests {
+            let image = counted_loop_image(1);
+            let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+            let guest = View::new(
+                address,
+                image,
+                instance,
+                BTreeMap::new(),
+                12.3,
+                load_timings,
+            );
+            assert_tabs_fit(guest);
+        }
+    }
+
+    fn assert_tabs_fit(guest: View) {
         let mut tab = Tab::new(0, guest);
         tab.cycle_split();
         let page = &mut tab.views[1];
@@ -470,8 +540,17 @@ mod tests {
                         && rect.y >= panel.y + padding
                         && rect.x + rect.w <= panel.x + panel.w - padding
                         && rect.y + rect.h <= panel.y + panel.h - padding,
-                    "node {index} of {} leaves the content box of the panel",
-                    devtools_tab.get_label()
+                    "node {index} of {} for {} at x {} y {} w {} h {} leaves the panel at x {} y {} w {} h {}",
+                    devtools_tab.get_label(),
+                    tab.get_active_view().get_address(),
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    panel.x,
+                    panel.y,
+                    panel.w,
+                    panel.h
                 );
             }
         }

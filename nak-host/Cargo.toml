@@ -23,6 +23,7 @@ winit.workspace = true
 
 [dev-dependencies]
 nak-pack.workspace = true
+nakd.workspace = true
 
 [build-dependencies]
 nak-abi.workspace = true

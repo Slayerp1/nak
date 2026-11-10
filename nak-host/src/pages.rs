@@ -73,6 +73,23 @@ impl HostPage {
     }
 }
 
+pub fn build_status_page(ui: &mut Ui<&mut LayoutSolver>, address: &str, status: &str) {
+    let theme = ui.theme;
+    let page = Style::new()
+        .col()
+        .center_main()
+        .center_cross()
+        .pad(PAGE_PADDING)
+        .gap(HEADER_GAP)
+        .bg(theme.surface);
+    ui.container(page, |ui| {
+        let address_style = Style::new().font(BODY_FONT_PX).text_color(theme.text);
+        ui.text(address_style, address);
+        let status_style = Style::new().font(BODY_FONT_PX).text_color(theme.text_muted);
+        ui.text(status_style, status);
+    });
+}
+
 fn build_home(ui: &mut Ui<&mut LayoutSolver>) {
     let theme = ui.theme;
     let page = Style::new()
@@ -87,9 +104,7 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>) {
         ui.container(header, |ui| {
             let name = Style::new().font(NAME_FONT_PX).text_color(theme.text);
             ui.text(name, "nak");
-            let version = Style::new()
-                .font(BODY_FONT_PX)
-                .text_color(theme.text_muted);
+            let version = Style::new().font(BODY_FONT_PX).text_color(theme.text_muted);
             ui.text_fmt(
                 version,
                 format_args!("version {}", env!("CARGO_PKG_VERSION")),
@@ -110,9 +125,7 @@ fn write_shortcuts(ui: &mut Ui<&mut LayoutSolver>) {
         .w(KEY_WIDTH)
         .font(HEADING_FONT_PX)
         .text_color(theme.text);
-    let value_style = Style::new()
-        .font(BODY_FONT_PX)
-        .text_color(theme.text_muted);
+    let value_style = Style::new().font(BODY_FONT_PX).text_color(theme.text_muted);
     ui.container(Style::new().col().gap(ROW_GAP), |ui| {
         for &(key, value) in &SHORTCUTS {
             ui.container(Style::new().row().center_cross().gap(COLUMN_GAP), |ui| {

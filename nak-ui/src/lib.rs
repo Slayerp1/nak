@@ -286,7 +286,11 @@ impl<S: ElementSink> Ui<S> {
                 let icon_style = Style::new().font(16).text_color(color);
                 ui.text(icon_style, pick_icon_text(ICON_WARNING));
             }
-            let message_style = Style::new().expand_w().font(14).text_color(theme.text);
+            let message_style = Style::new()
+                .expand_w()
+                .wrap()
+                .font(14)
+                .text_color(theme.text);
             ui.text(message_style, text);
             actions(ui);
         });

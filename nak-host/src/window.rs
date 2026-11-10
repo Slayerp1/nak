@@ -144,6 +144,15 @@ impl ApplicationHandler for App {
             _ => {}
         }
     }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        let Some(size) = self.get_window_size() else {
+            return;
+        };
+        if self.shell.apply_loads(size.width, size.height) {
+            self.request_redraw();
+        }
+    }
 }
 
 impl Drop for App {
@@ -168,6 +177,8 @@ impl App {
         }
         let startup = worker.join();
         let window = window?;
+        let size = window.inner_size();
+        self.shell.apply_loads(size.width, size.height);
         let startup = startup.map_err(|_| "the Vulkan worker panicked".to_owned())?;
         self.timer.merge(startup.timer);
         let base = startup.base.map_err(|error| error.to_string())?;
@@ -260,11 +271,14 @@ impl App {
         self.frames_presented += 1;
         if self.frames_presented == 1 {
             self.timer.mark("first_present");
-            if self.measure_startup {
-                self.timer.print();
-                event_loop.exit();
+        }
+        if self.measure_startup && !self.shell.has_loading_view() {
+            if self.frames_presented > 1 {
+                self.timer.mark("loaded_present");
             }
-        } else if self.frames_presented < TRANSITION_FRAMES {
+            self.timer.print();
+            event_loop.exit();
+        } else if (2..TRANSITION_FRAMES).contains(&self.frames_presented) {
             self.request_redraw();
         } else if self.frames_presented == TRANSITION_FRAMES {
             self.set_transitions_disabled(false);

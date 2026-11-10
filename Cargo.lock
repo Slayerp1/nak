@@ -688,6 +688,7 @@ dependencies = [
  "nak-abi",
  "nak-pack",
  "nak-ui",
+ "nakd",
  "skrifa",
  "windows-sys 0.61.2",
  "winit",

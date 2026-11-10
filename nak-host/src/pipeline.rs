@@ -16,8 +16,9 @@ use crate::sandbox::test_support::TEST_KEY;
 use crate::sandbox::{NakInstance, NakVerifyError, verify_nak};
 use nak_abi::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, FRAME_ELEMENTS_OFFSET,
-    FRAME_STATUS_ARENA_OVERFLOW, FrameContext, GpuPrimitive, NakHeader, NakManifestSection,
-    OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, SectionLayout, UiElement,
+    FRAME_STATUS_ARENA_OVERFLOW, FrameContext, GpuPrimitive, NAK_SIGNED_HEADER_BYTES, NakHeader,
+    NakManifestSection, OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, SectionLayout,
+    UiElement,
 };
 
 const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
@@ -330,18 +331,6 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
     assert_eq!(read_element_text(&instance, &solver, 3), "clicks: 1");
 
     let mut tampered = image.clone();
-    tampered[HEADER_BYTES - 1] ^= 1;
-    assert_eq!(
-        verify_nak(&tampered).err(),
-        Some(NakVerifyError::BadSignature)
-    );
-    let mut tampered = image.clone();
-    tampered[HEADER_BYTES + header.code_size as usize] ^= 1;
-    assert_eq!(
-        verify_nak(&tampered).err(),
-        Some(NakVerifyError::BadSignature)
-    );
-    let mut tampered = image.clone();
     let code_size = offset_of!(NakHeader, code_size);
     tampered[code_size..code_size + 4].copy_from_slice(&(header.code_size + 4).to_le_bytes());
     assert_eq!(
@@ -358,6 +347,34 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
         .find(|s| s.name == "nak_render")
         .expect("nak_render is in the symbols");
     assert_eq!(entry.addr, ARENA_CODE_OFFSET + header.entry_offset);
+}
+
+#[test]
+fn flipping_one_bit_in_any_byte_of_the_packed_hello_image_fails_verification() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the hello ELF");
+    let mut tampered = packed.image;
+    verify_nak(&tampered).expect("the untouched image verifies");
+    let mut misjudged = Vec::new();
+    for offset in 0..tampered.len() {
+        let mask = 1 << (offset % 8);
+        tampered[offset] ^= mask;
+        let rejection = verify_nak(&tampered).err();
+        let is_expected = match rejection {
+            None => false,
+            Some(NakVerifyError::BadSignature) => true,
+            Some(_) => offset < NAK_SIGNED_HEADER_BYTES,
+        };
+        if !is_expected {
+            misjudged.push(format!("{offset} {rejection:?}"));
+        }
+        tampered[offset] ^= mask;
+    }
+    assert!(
+        misjudged.is_empty(),
+        "bit flips at {misjudged:?} of {} bytes verify or fail without BadSignature",
+        tampered.len()
+    );
 }
 
 #[test]

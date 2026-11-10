@@ -20,6 +20,12 @@ pub const NAK_SIGNED_HEADER_BYTES: usize = 96;
 /// Default TCP port for `nak://` (`0x15` = 21 repeated: `2121`, or `9000` in dev).
 pub const NAK_DEFAULT_PORT: u16 = 9000;
 
+pub const NAK_WIRE_VERSION: u16 = 1;
+pub const MAX_WIRE_NAME_SIZE: u16 = 255;
+pub const WIRE_STATUS_OK: u16 = 0;
+pub const WIRE_STATUS_NOT_FOUND: u16 = 1;
+pub const WIRE_STATUS_UNSUPPORTED_VERSION: u16 = 2;
+
 /// Hardware L1 data cache line size (x86-64 / ARM64 / RISC-V).
 pub const CPU_CACHE_LINE_BYTES: usize = 64;
 
@@ -61,6 +67,9 @@ pub const MAX_STACK_SIZE: u32 = 4 * 1024 * 1024;
 pub const MAX_FRAME_ARENA_SIZE: u32 = 16 * 1024 * 1024;
 /// Protocol hard upper limit for the Persistent App Heap (64 MB).
 pub const MAX_HEAP_SIZE: u32 = 64 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: u64 = core::mem::size_of::<NakHeader>() as u64
+    + MAX_CODE_RODATA_SIZE as u64
+    + MAX_DATA_BSS_SIZE as u64;
 
 /// Set in `FrameContext::status_flags` when the guest exhausts `frame_arena_size` during `render()`.
 pub const FRAME_STATUS_ARENA_OVERFLOW: u32 = 1 << 0;
@@ -164,6 +173,7 @@ pub fn signed_message_parts(image: &[u8]) -> [&[u8]; 3] {
 pub enum HeaderError {
     BadMagic,
     UnsupportedAbiVersion(u16),
+    UnsupportedFlags(u16),
     CodeRodataTooLarge,
     DataBssTooLarge,
     InvalidCodeSize(u32),
@@ -213,6 +223,9 @@ impl SectionLayout {
         }
         if h.abi_version != NAK_ABI_VERSION {
             return Err(HeaderError::UnsupportedAbiVersion(h.abi_version));
+        }
+        if h.flags != 0 {
+            return Err(HeaderError::UnsupportedFlags(h.flags));
         }
         // @SECURITY: Sums in `u64` so `code_size = 0xFFFF_F000, rodata_size = 0x2000` cannot wrap
         // a `u32` addition below the cap.
@@ -349,6 +362,23 @@ impl GpuPrimitive {
     }
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct WireRequest {
+    pub magic: [u8; 4],
+    pub version: u16,
+    pub name_size: u16,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct WireResponse {
+    pub magic: [u8; 4],
+    pub version: u16,
+    pub status: u16,
+    pub body_size: u32,
+}
+
 const fn align_up_page(x: u32) -> u32 {
     (x + (OS_PAGE_BYTES - 1)) & !(OS_PAGE_BYTES - 1)
 }
@@ -415,4 +445,8 @@ const _: () = {
         Ok(l) => assert!((l.heap_offset as u64) + (l.heap_size as u64) < (1 << 27)),
         Err(_) => panic!("worst-case header must pass validation"),
     }
+
+    assert!(size_of::<WireRequest>() == 8);
+    assert!(size_of::<WireResponse>() == 12);
+    assert!(MAX_IMAGE_BYTES <= u32::MAX as u64);
 };

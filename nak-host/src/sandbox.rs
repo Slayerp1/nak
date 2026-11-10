@@ -631,7 +631,7 @@ mod tests {
         resign(&mut trailing);
 
         let heap_size_byte1 = offset_of!(NakHeader, heap_size) + 1;
-        let cases: [(&str, Vec<u8>, NakVerifyError); 10] = [
+        let cases: [(&str, Vec<u8>, NakVerifyError); 11] = [
             (
                 "truncated header",
                 image[..HEADER_BYTES - 1].to_vec(),
@@ -654,6 +654,11 @@ mod tests {
                 ".data payload bit flip",
                 flipped(image.len() - 1, 0x01),
                 NakVerifyError::BadSignature,
+            ),
+            (
+                "signed nonzero flags",
+                resigned(|h| h.flags = 1),
+                NakVerifyError::Header(HeaderError::UnsupportedFlags(1)),
             ),
             (
                 "u32 wrap of code + rodata",

@@ -35,6 +35,15 @@ zeno = "0.3"
 [workspace.lints.clippy]
 too_many_arguments = "allow"
 
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "fat"

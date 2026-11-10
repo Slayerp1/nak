@@ -12,13 +12,11 @@ use crate::atlas::Atlas;
 use crate::layout::{ClipRect, LayoutError, LayoutSolveResult, LayoutSolver, TextSelection};
 use crate::pages::{ABOUT_SCHEME, HostPage};
 use crate::sandbox::{GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
-use nak_abi::{FrameContext, GpuPrimitive, MAX_CODE_RODATA_SIZE, MAX_DATA_BSS_SIZE, NakHeader};
+use nak_abi::{FrameContext, GpuPrimitive, MAX_IMAGE_BYTES, NakHeader};
 use nak_ui::Tone;
 
 const HOT_FRAME_INSTRUCTIONS: u32 = 9 * MAX_FRAME_INSTRUCTIONS / 10;
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
-const MAX_IMAGE_BYTES: u64 =
-    size_of::<NakHeader>() as u64 + MAX_CODE_RODATA_SIZE as u64 + MAX_DATA_BSS_SIZE as u64;
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct FrameTimings {

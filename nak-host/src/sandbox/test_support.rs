@@ -1,12 +1,14 @@
 //! Signed test images and a mini `rv32im` assembler shared by the sandbox tests.
 
+use std::mem::offset_of;
+
 use ed25519_dalek::{Signer, SigningKey};
 
 use super::HEADER_BYTES;
-use super::interpreter::RA;
+use super::interpreter::{A0, RA};
 use nak_abi::{
-    NAK_ABI_VERSION, NAK_MAGIC, NAK_SIGNED_HEADER_BYTES, NakHeader, OS_PAGE_BYTES,
-    signed_message_parts,
+    FRAME_STATUS_REQUEST_REDRAW, FrameContext, NAK_ABI_VERSION, NAK_MAGIC, NAK_SIGNED_HEADER_BYTES,
+    NakHeader, OS_PAGE_BYTES, signed_message_parts,
 };
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
@@ -120,17 +122,17 @@ pub(crate) fn signed_image(header: NakHeader, payload: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn counted_loop_image(iterations: u32) -> Vec<u8> {
-    let upper = iterations.wrapping_add(0x800) >> 12;
-    let lower = iterations.wrapping_sub(upper << 12) as i32;
-    let code = [
-        u(LUI, T0, upper),
-        i(ADDI, T0, T0, lower),
-        i(ADDI, T0, T0, -1),
-        b(BNE, T0, ZERO, -4),
+    sign_code(&[&assemble_counted_loop(iterations)[..], &[ret()]].concat())
+}
+
+pub(crate) fn counted_redraw_loop_image(iterations: u32) -> Vec<u8> {
+    let status_flags = offset_of!(FrameContext, status_flags) as i32;
+    let request = [
+        i(ADDI, T1, ZERO, FRAME_STATUS_REQUEST_REDRAW as i32),
+        s(SW, A0, T1, status_flags),
         ret(),
     ];
-    let payload: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
-    signed_image(test_header(payload.len() as u32, 0, 0), &payload)
+    sign_code(&[&assemble_counted_loop(iterations)[..], &request].concat())
 }
 
 pub(super) const fn r((funct7, funct3): Op, rd: usize, rs1: usize, rs2: usize) -> u32 {
@@ -179,4 +181,20 @@ pub(super) const fn j(rd: usize, imm: i32) -> u32 {
 
 pub(super) const fn ret() -> u32 {
     i(JALR, ZERO, RA, 0)
+}
+
+fn assemble_counted_loop(iterations: u32) -> [u32; 4] {
+    let upper = iterations.wrapping_add(0x800) >> 12;
+    let lower = iterations.wrapping_sub(upper << 12) as i32;
+    [
+        u(LUI, T0, upper),
+        i(ADDI, T0, T0, lower),
+        i(ADDI, T0, T0, -1),
+        b(BNE, T0, ZERO, -4),
+    ]
+}
+
+fn sign_code(code: &[u32]) -> Vec<u8> {
+    let payload: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+    signed_image(test_header(payload.len() as u32, 0, 0), &payload)
 }

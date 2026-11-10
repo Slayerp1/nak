@@ -31,6 +31,7 @@ const WARNING_TOGGLE: u64 = id("warning_toggle");
 const DANGER_TOGGLE: u64 = id("danger_toggle");
 const DISMISS_WARNING: u64 = id("dismiss_warning");
 const DISMISS_DANGER: u64 = id("dismiss_danger");
+const ANIMATE: u64 = id("animate");
 const LESS: u64 = id("less");
 const MORE: u64 = id("more");
 const OPEN_MODAL: u64 = id("open_modal");
@@ -39,6 +40,7 @@ const MODAL_BACKDROP: u64 = id("modal_backdrop");
 const MODAL_WIDTH: u16 = 360;
 const PERMILLE_STEP: u32 = 100;
 const PERMILLE_MAX: u32 = 1000;
+const ANIMATION_STEP_US: u64 = 2_000;
 const PROGRESS_WIDTH: u16 = 240;
 const CARD_WIDTH: u16 = 220;
 const CARDS: [Card; 6] = [
@@ -80,6 +82,7 @@ static CLICKS: AtomicU32 = AtomicU32::new(0);
 static WARNING_ON: AtomicU32 = AtomicU32::new(0);
 static DANGER_ON: AtomicU32 = AtomicU32::new(0);
 static PERMILLE: AtomicU32 = AtomicU32::new(400);
+static ANIMATE_ON: AtomicU32 = AtomicU32::new(0);
 static MODAL_OPEN: AtomicU32 = AtomicU32::new(0);
 
 fn render(ui: &mut Ui, ctx: &FrameContext) {
@@ -94,7 +97,7 @@ fn render(ui: &mut Ui, ctx: &FrameContext) {
                 write_controls(ui);
             }
             if is_shown(section, TELEMETRY) {
-                write_telemetry(ui);
+                write_telemetry(ui, ctx.timestamp_us);
             }
             if is_shown(section, MASONRY) {
                 write_masonry(ui);
@@ -113,6 +116,7 @@ fn apply_click(clicked_id: u64) {
         }
         WARNING_TOGGLE => flip(&WARNING_ON),
         DANGER_TOGGLE => flip(&DANGER_ON),
+        ANIMATE => flip(&ANIMATE_ON),
         DISMISS_WARNING => WARNING_ON.store(0, Ordering::Relaxed),
         DISMISS_DANGER => DANGER_ON.store(0, Ordering::Relaxed),
         LESS => {
@@ -197,9 +201,15 @@ fn write_controls(ui: &mut Ui) {
     });
 }
 
-fn write_telemetry(ui: &mut Ui) {
+fn write_telemetry(ui: &mut Ui, timestamp_us: u64) {
     let theme = ui.theme;
-    let permille = PERMILLE.load(Ordering::Relaxed);
+    let animating = ANIMATE_ON.load(Ordering::Relaxed) != 0;
+    let permille = if animating {
+        ui.request_redraw();
+        calculate_animated_permille(timestamp_us)
+    } else {
+        PERMILLE.load(Ordering::Relaxed)
+    };
     let tone = if permille < 600 {
         Tone::Success
     } else if permille < 850 {
@@ -214,6 +224,7 @@ fn write_telemetry(ui: &mut Ui) {
             ui.button(MORE, "+", Variant::Secondary);
             let value = Style::new().font(14).text_color(theme.text_muted);
             ui.text_fmt(value, format_args!("{permille} / {PERMILLE_MAX}"));
+            ui.toggle(ANIMATE, "Animate", animating);
         });
         ui.container(Style::new().col().gap(4), |ui| {
             ui.kv_row("clicks", format_args!("{}", CLICKS.load(Ordering::Relaxed)));
@@ -221,6 +232,10 @@ fn write_telemetry(ui: &mut Ui) {
             ui.kv_row("elements", format_args!("{elements}"));
         });
     });
+}
+
+fn calculate_animated_permille(timestamp_us: u64) -> u32 {
+    (timestamp_us / ANIMATION_STEP_US % u64::from(PERMILLE_MAX + 1)) as u32
 }
 
 fn write_masonry(ui: &mut Ui) {
@@ -233,7 +248,7 @@ fn write_masonry(ui: &mut Ui) {
                 ui.text(title, card.title);
                 let line = Style::new().font(14).text_color(theme.text_muted);
                 for text in &CARD_LINES[..card.line_count] {
-                    ui.text(line, text);
+                    ui.text(line, *text);
                 }
             });
         }

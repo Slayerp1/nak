@@ -16,6 +16,7 @@ pub const PILL_MIN_WIDTH: u16 = 2 * PILL_PADDING + PILL_CLOSE_SIZE;
 pub const SELECTION_COLOR: u32 = with_alpha(MOCHA_BLUE, SELECTION_ALPHA);
 pub const TEXT_FIELD_PADDING: u16 = 10;
 pub const TEXT_FIELD_FONT_SIZE: u16 = 16;
+pub const U32_DIGITS: usize = 10;
 const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 const ICON_FONT_SIZE: u16 = 20;
@@ -54,6 +55,7 @@ pub struct Ui<S> {
     count: u32,
     current_parent: u32,
     overflow: bool,
+    redraw_requested: bool,
     hot_id: u64,
     clicked_id: u64,
 }
@@ -66,6 +68,7 @@ impl<S: ElementSink> Ui<S> {
             count: 0,
             current_parent: 0,
             overflow: false,
+            redraw_requested: false,
             hot_id,
             clicked_id,
         }
@@ -86,9 +89,10 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element)
     }
 
-    pub fn text(&mut self, style: Style, text: &str) -> Response {
+    /// A `&str` is kept by pointer and has to live until `render()` returns. A number is written into the arena.
+    pub fn text(&mut self, style: Style, text: impl TextSource) -> Response {
         let mut element = self.build_element(style);
-        if !text.is_empty() && !self.overflow && !self.sink.write_text(&mut element, text) {
+        if !self.overflow && !text.write_into(&mut self.sink, &mut element) {
             self.overflow = true;
         }
         self.emit(element)
@@ -450,6 +454,14 @@ impl<S: ElementSink> Ui<S> {
         self.overflow
     }
 
+    pub fn request_redraw(&mut self) {
+        self.redraw_requested = true;
+    }
+
+    pub fn has_requested_redraw(&self) -> bool {
+        self.redraw_requested
+    }
+
     pub fn into_sink(self) -> S {
         self.sink
     }
@@ -485,6 +497,29 @@ pub trait ElementSink {
     }
 
     fn write_text_fmt(&mut self, element: &mut UiElement, args: fmt::Arguments<'_>) -> bool;
+
+    fn write_text_u32(&mut self, element: &mut UiElement, value: u32) -> bool {
+        let mut digits = [0; U32_DIGITS];
+        let start = write_decimal_digits(&mut digits, value);
+        let text = core::str::from_utf8(&digits[start..]).unwrap_or_default();
+        self.write_text_copy(element, text)
+    }
+}
+
+pub trait TextSource {
+    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool;
+}
+
+impl TextSource for &str {
+    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+        self.is_empty() || sink.write_text(element, self)
+    }
+}
+
+impl TextSource for u32 {
+    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+        sink.write_text_u32(element, self)
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -739,7 +774,7 @@ pub const fn id(name: &str) -> u64 {
 
 pub const fn id_idx(name: &str, idx: u32) -> u64 {
     let hash = hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes());
-    replace_zero(hash_fnv1a_64(hash, &idx.to_le_bytes()))
+    replace_zero((hash ^ idx as u64).wrapping_mul(FNV64_PRIME))
 }
 
 pub const fn id_mix(parent_id: u64, child_id: u64) -> u64 {
@@ -764,6 +799,18 @@ const fn replace_zero(hash: u64) -> u64 {
     if hash == 0 { 1 } else { hash }
 }
 
+fn write_decimal_digits(digits: &mut [u8; U32_DIGITS], mut value: u32) -> usize {
+    let mut start = U32_DIGITS;
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return start;
+        }
+    }
+}
+
 fn clamp_to_u16(value: i32) -> u16 {
     u16::try_from(value.max(0)).unwrap_or(u16::MAX)
 }
@@ -777,5 +824,30 @@ const fn pick_icon_text(icon: char) -> &'static str {
         ICON_DEVTOOLS => "\u{E004}",
         ICON_WARNING => "\u{E005}",
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use std::vec::Vec;
+
+    use super::*;
+
+    const INDEXED_NAMES: [&str; 2] = ["open", "hide"];
+    const INDEX_COUNT: u32 = 10_000;
+
+    // Catches an id_idx that maps two indices or two names with the same index to one id, or returns the id 0 that the Host never hit tests.
+    #[test]
+    fn id_idx_gives_every_name_and_index_its_own_nonzero_id() {
+        let mut ids: Vec<u64> = INDEXED_NAMES
+            .iter()
+            .flat_map(|name| (0..INDEX_COUNT).map(|idx| id_idx(name, idx)))
+            .collect();
+        assert!(ids.iter().all(|&id| id != 0));
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), INDEXED_NAMES.len() * INDEX_COUNT as usize);
     }
 }

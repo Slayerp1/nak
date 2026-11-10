@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use nak_sdk::{FrameContext, Style, Ui, heap_alloc, nak_main};
 
 const NODES: u32 = 100;
+const NUMBERS: u32 = 100;
 
 static COUNTER_ADDR: AtomicU32 = AtomicU32::new(0);
 
@@ -24,8 +25,24 @@ fn render(ui: &mut Ui, _ctx: &FrameContext) {
         frames
     };
     ui.text_fmt(Style::new(), format_args!("frames: {frames} at {addr:#x}"));
+    if frames.is_multiple_of(2) {
+        write_numbers(ui);
+        write_nodes(ui);
+    } else {
+        write_nodes(ui);
+        write_numbers(ui);
+    }
+}
+
+fn write_nodes(ui: &mut Ui) {
     for _ in 0..NODES {
         ui.node(Style::new().w(8).h(8));
+    }
+}
+
+fn write_numbers(ui: &mut Ui) {
+    for offset in 0..NUMBERS {
+        ui.text(Style::new(), u32::MAX - offset);
     }
 }
 

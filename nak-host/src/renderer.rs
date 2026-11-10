@@ -447,6 +447,7 @@ pub struct Renderer {
     timestamps_pending: [bool; FRAMES_IN_FLIGHT],
     gpu_time_us: f64,
     record_submit_us: f64,
+    wait_us: f64,
 }
 
 impl Renderer {
@@ -478,6 +479,7 @@ impl Renderer {
             timestamps_pending: [false; FRAMES_IN_FLIGHT],
             gpu_time_us: 0.0,
             record_submit_us: 0.0,
+            wait_us: 0.0,
         };
         renderer.configure_surface()?;
         renderer.recreate_swapchain()?;
@@ -488,17 +490,21 @@ impl Renderer {
         self.swapchain_is_stale = true;
     }
 
+    pub fn set_present_mode(&mut self, mode: vk::PresentModeKHR) {
+        if mode != self.present_mode {
+            self.present_mode = mode;
+            self.swapchain_is_stale = true;
+        }
+    }
+
     pub fn cycle_present_mode(&mut self) {
         let modes = &self.supported_present_modes;
         let next = modes
             .iter()
             .position(|&mode| mode == self.present_mode)
             .map_or(0, |index| (index + 1) % modes.len());
-        if let Some(&mode) = modes.get(next)
-            && mode != self.present_mode
-        {
-            self.present_mode = mode;
-            self.swapchain_is_stale = true;
+        if let Some(&mode) = modes.get(next) {
+            self.set_present_mode(mode);
         }
     }
 
@@ -508,6 +514,10 @@ impl Renderer {
 
     pub fn get_record_submit_us(&self) -> f64 {
         self.record_submit_us
+    }
+
+    pub fn get_wait_us(&self) -> f64 {
+        self.wait_us
     }
 
     pub fn get_present_mode_name(&self) -> &'static str {
@@ -532,8 +542,10 @@ impl Renderer {
         let wait = vk::SemaphoreWaitInfo::default()
             .semaphores(slice::from_ref(&self.base.timeline))
             .values(&finished_values);
+        let wait_started = Instant::now();
         unsafe { self.base.device.wait_semaphores(&wait, u64::MAX) }
             .map_err(fail_in("vkWaitSemaphores"))?;
+        self.wait_us = calculate_elapsed_us(wait_started);
         self.read_gpu_time(slot)?;
         let frame_slot = self.base.open_slot(slot, self.extent);
         self.slot_is_open = true;
@@ -547,12 +559,15 @@ impl Renderer {
         let acquire_semaphore = self.base.acquire_semaphores[slot];
         // @SAFETY The timeline wait in begin_frame proves the slot's command buffer and acquire semaphore are free before they are reused
         unsafe {
-            let image_index = match self.swapchain_loader.acquire_next_image(
+            let acquire_started = Instant::now();
+            let acquired = self.swapchain_loader.acquire_next_image(
                 self.swapchain,
                 u64::MAX,
                 acquire_semaphore,
                 vk::Fence::null(),
-            ) {
+            );
+            self.wait_us += calculate_elapsed_us(acquire_started);
+            let image_index = match acquired {
                 Ok((index, suboptimal)) => {
                     self.swapchain_is_stale |= suboptimal;
                     index
@@ -605,10 +620,12 @@ impl Renderer {
                 .wait_semaphores(&present_waits)
                 .swapchains(&swapchains)
                 .image_indices(&image_indices);
-            match self
+            let present_started = Instant::now();
+            let presented = self
                 .swapchain_loader
-                .queue_present(self.base.queue, &present)
-            {
+                .queue_present(self.base.queue, &present);
+            self.wait_us += calculate_elapsed_us(present_started);
+            match presented {
                 Ok(suboptimal) => {
                     self.swapchain_is_stale |= suboptimal;
                     Ok(FrameOutcome::Presented)

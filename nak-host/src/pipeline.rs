@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::mem::offset_of;
@@ -21,13 +21,14 @@ use crate::os_startup::StartupTimer;
 use crate::renderer::{CLEAR_RGBA, RendererError, VulkanBase, read_validation_message_count};
 use crate::sandbox::test_support::TEST_KEY;
 use crate::sandbox::{NakInstance, NakVerifyError, verify_nak};
-use crate::view::{FrameTimings, View};
+use crate::view::{FrameTimings, HOT_FRAME_INSTRUCTIONS, View};
 use nak_abi::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, FRAME_ELEMENTS_OFFSET,
-    FRAME_STATUS_ARENA_OVERFLOW, FrameContext, GpuPrimitive, NAK_SIGNED_HEADER_BYTES, NakHeader,
-    NakManifestSection, OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, SectionLayout,
-    UiElement, WireRequest, WireResponse,
+    FRAME_STATUS_ARENA_OVERFLOW, FrameContext, GpuPrimitive, LAYOUT_WRAP, NAK_SIGNED_HEADER_BYTES,
+    NakHeader, NakManifestSection, OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
+    SectionLayout, UiElement, WireRequest, WireResponse,
 };
+use nak_ui::U32_DIGITS;
 
 const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
 const GUEST_BIN_DIR: &str = "target/riscv32im-unknown-none-elf/release";
@@ -81,6 +82,11 @@ const SHOWCASE_VIEW_W: u16 = 800;
 const SHOWCASE_VIEW_H: u16 = 300;
 const SHOWCASE_SCROLL_Y: i32 = 10_000;
 const SERVED_NAME: &str = "hello.nak";
+const DASHBOARD_VIEW_W: u16 = 1280;
+const DASHBOARD_VIEW_H: u16 = 800;
+const DASHBOARD_CARDS: usize = 10_000;
+const DASHBOARD_VALUE_OFFSET: usize = 4;
+const DASHBOARD_VALUE_DIGITS: [usize; 3] = [1, 2, 5];
 const LOAD_WAIT: Duration = Duration::from_secs(5);
 
 pub(crate) fn build_guests() {
@@ -233,6 +239,14 @@ fn solve_view(
             &mut primitives,
         )
         .expect("the frame lays out")
+}
+
+fn calculate_text_bytes(solver: &LayoutSolver) -> u32 {
+    solver
+        .elements()
+        .iter()
+        .map(|element| element.text_len)
+        .sum()
 }
 
 fn find_element_by_text(instance: &NakInstance, solver: &LayoutSolver, text: &str) -> usize {
@@ -479,6 +493,7 @@ fn stress_guest_overflows_the_frame_arena_cleanly_and_keeps_its_heap_counter_acr
         (frame.frame_arena_size - FRAME_ELEMENTS_OFFSET - frame.frame_bytes_used)
             / size_of::<UiElement>() as u32
     );
+    assert_eq!(calculate_text_bytes(&solver), frame.frame_bytes_used);
     let text = read_element_text(&instance, &solver, 0);
     let addr = text
         .strip_prefix("frames: 1 at 0x")
@@ -486,10 +501,78 @@ fn stress_guest_overflows_the_frame_arena_cleanly_and_keeps_its_heap_counter_acr
         .unwrap_or_else(|| panic!("unexpected first frame text {text:?}"));
     assert!((layout.heap_offset..layout.heap_offset + layout.heap_size).contains(&addr));
 
-    render_frame(&mut instance, &mut solver, viewport);
+    let frame = render_frame(&mut instance, &mut solver, viewport);
     assert_eq!(
         read_element_text(&instance, &solver, 0),
         format!("frames: 2 at {addr:#x}")
+    );
+    assert_ne!(frame.status_flags & FRAME_STATUS_ARENA_OVERFLOW, 0);
+    let element_bytes = frame.element_count * size_of::<UiElement>() as u32;
+    let free_bytes =
+        frame.frame_arena_size - FRAME_ELEMENTS_OFFSET - element_bytes - frame.frame_bytes_used;
+    assert!(free_bytes < (size_of::<UiElement>() + U32_DIGITS) as u32);
+    assert_eq!(calculate_text_bytes(&solver), frame.frame_bytes_used);
+    let arena_end = frame.frame_arena_offset + frame.frame_arena_size;
+    let numbers: Vec<usize> = (1..solver.elements().len())
+        .filter(|&index| solver.elements()[index].text_len > 0)
+        .collect();
+    assert!(!numbers.is_empty());
+    for (offset, &index) in numbers.iter().enumerate() {
+        let element = solver.elements()[index];
+        assert!(element.text_offset >= arena_end - frame.frame_bytes_used);
+        assert!(element.text_offset + element.text_len <= arena_end);
+        assert_eq!(
+            read_element_text(&instance, &solver, index),
+            (u32::MAX - offset as u32).to_string()
+        );
+    }
+}
+
+// Catches card values with their digits in the wrong order, a wrong text length, a number that overwrites the one before it, and a dashboard frame that crosses the hot mark.
+#[test]
+fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_decimal() {
+    build_guests();
+    let packed =
+        nak_pack::pack(&read_guest_elf("dashboard"), &TEST_KEY).expect("pack the dashboard ELF");
+    let verified = verify_nak(&packed.image).expect("the packed image verifies");
+    let mut instance = NakInstance::new(&verified).expect("create the sandbox");
+    let mut solver = LayoutSolver::new();
+    let viewport = FrameContext {
+        viewport_w: DASHBOARD_VIEW_W,
+        viewport_h: DASHBOARD_VIEW_H,
+        ..FrameContext::default()
+    };
+
+    let instructions = instance
+        .run_render(viewport)
+        .expect("the dashboard renders inside its fuel");
+    assert!(
+        instructions < HOT_FRAME_INSTRUCTIONS,
+        "the dashboard ran {instructions} instructions"
+    );
+    solver
+        .capture_and_validate_pass0(&instance.view())
+        .expect("the frame passes Pass 0");
+    let elements = solver.elements();
+    let grid = elements
+        .iter()
+        .position(|element| element.layout_flags & LAYOUT_WRAP != 0)
+        .expect("the dashboard lays its cards out in a wrapping grid");
+    let panels: Vec<usize> = (grid + 1..elements.len())
+        .filter(|&index| elements[index].parent_idx as usize == grid)
+        .collect();
+    assert_eq!(panels.len(), DASHBOARD_CARDS);
+    let mut digit_counts = BTreeSet::new();
+    for (card, &panel) in panels.iter().enumerate() {
+        let expected = (card as u32 * 7919 % 100_000).to_string();
+        let value = read_element_text(&instance, &solver, panel + DASHBOARD_VALUE_OFFSET);
+        assert_eq!(value, expected, "the value of card {card}");
+        digit_counts.insert(expected.len());
+    }
+    assert!(
+        DASHBOARD_VALUE_DIGITS
+            .iter()
+            .all(|digits| digit_counts.contains(digits))
     );
 }
 

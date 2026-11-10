@@ -75,6 +75,25 @@ impl ElementSink for ArenaSink {
         element.text_len = len;
         true
     }
+
+    fn write_text_u32(&mut self, element: &mut UiElement, mut value: u32) -> bool {
+        if self.high - self.low < ELEMENT_BYTES + U32_DIGITS as u32 {
+            return false;
+        }
+        let end = self.high;
+        loop {
+            self.high -= 1;
+            // @SAFETY the check above keeps ten free bytes below the old high inside the committed Frame Arena and a u32 has at most ten digits
+            unsafe { locate(self.high).write(b'0' + (value % 10) as u8) };
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        element.text_offset = self.high;
+        element.text_len = end - self.high;
+        true
+    }
 }
 
 /// `ctx` points at the `FrameContext` the Host wrote at `frame_arena_offset`, and the Host calls this once per frame.
@@ -92,11 +111,17 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
     let mut ui = Ui::new(sink, frame.hot_id, frame.clicked_id);
     render(&mut ui, &frame);
     let element_count = ui.get_element_count();
-    let status_flags = if ui.has_overflowed() {
+    let overflow = if ui.has_overflowed() {
         FRAME_STATUS_ARENA_OVERFLOW
     } else {
         0
     };
+    let redraw = if ui.has_requested_redraw() {
+        FRAME_STATUS_REQUEST_REDRAW
+    } else {
+        0
+    };
+    let status_flags = overflow | redraw;
     let sink = ui.into_sink();
     // @SAFETY ctx is the same FrameContext read above and render holds no reference into it
     unsafe {

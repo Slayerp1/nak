@@ -106,24 +106,24 @@ fn open_guest(path: &Path, timer: &mut StartupTimer) -> Result<View, String> {
 
 struct Options {
     address: Option<OsString>,
-    present_mode: vk::PresentModeKHR,
+    present_mode: Option<vk::PresentModeKHR>,
     measure_startup: bool,
 }
 
 fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
     let mut address = None;
-    let mut present_mode = vk::PresentModeKHR::MAILBOX;
+    let mut present_mode = None;
     let mut measure_startup = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--measure-startup") => measure_startup = true,
             Some("--present") => {
-                present_mode = match args.next()?.to_str()? {
+                present_mode = Some(match args.next()?.to_str()? {
                     "fifo" => vk::PresentModeKHR::FIFO,
                     "mailbox" => vk::PresentModeKHR::MAILBOX,
                     "immediate" => vk::PresentModeKHR::IMMEDIATE,
                     _ => return None,
-                }
+                })
             }
             Some(flag) if flag.starts_with('-') => return None,
             _ if address.is_none() => address = Some(arg),

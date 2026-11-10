@@ -23,6 +23,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dashboard"
+version = "0.1.0"
+dependencies = [
+ "nak-sdk",
+]
+
+[[package]]
 name = "hang"
 version = "0.1.0"
 dependencies = [

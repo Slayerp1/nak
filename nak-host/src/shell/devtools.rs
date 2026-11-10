@@ -6,6 +6,7 @@ use std::fmt::Write;
 use super::tab::Tab;
 use crate::layout::{ClipRect, LayoutSolver};
 use crate::renderer::RING_SLOT_BYTES;
+use crate::sandbox::MAX_FRAME_INSTRUCTIONS;
 use crate::view::{FrameTimings, View};
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
@@ -184,10 +185,7 @@ impl LayoutFlagName {
 
 fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings) {
     write_us_row(ui, "guest", timings.guest_us);
-    ui.kv_row(
-        "instructions",
-        format_args!("{}", timings.guest_instructions),
-    );
+    write_instructions_row(ui, timings.guest_instructions);
     write_us_row(ui, "pass 0", timings.pass0_us);
     write_us_row(ui, "solve", timings.solve_us);
     ui.kv_row(
@@ -208,6 +206,7 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings
     write_us_row(ui, "record+submit", timings.record_submit_us);
     write_us_row(ui, "gpu", timings.gpu_us);
     write_us_row(ui, "frame", timings.frame_us);
+    write_us_row(ui, "wait", timings.wait_us);
     ui.kv_row("draws", format_args!("1, descriptors: 0"));
     let ring_used_kb = (timings.total_primitives * size_of::<GpuPrimitive>()).div_ceil(1024);
     ui.kv_row("ring", format_args!("{ring_used_kb} / {RING_SLOT_KB} KB"));
@@ -224,6 +223,18 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings
     });
     ui.kv_row("resizes", format_args!("{}", timings.resizes));
     ui.kv_row("frames", format_args!("{}", timings.frames_presented));
+}
+
+fn write_instructions_row(ui: &mut Ui<&mut LayoutSolver>, instructions: u32) {
+    if instructions == 0 {
+        ui.kv_row("instructions", format_args!("0"));
+        return;
+    }
+    let share = u64::from(instructions) * 100 / u64::from(MAX_FRAME_INSTRUCTIONS);
+    ui.kv_row(
+        "instructions",
+        format_args!("{instructions} / {MAX_FRAME_INSTRUCTIONS} ({share} %)"),
+    );
 }
 
 fn write_elements_rows(
@@ -509,6 +520,8 @@ mod tests {
             element_index: 1,
         });
         let timings = FrameTimings {
+            guest_instructions: MAX_FRAME_INSTRUCTIONS,
+            wait_us: 1_000_000.0,
             dropped_primitives: 1,
             present_mode: "Mailbox",
             ..FrameTimings::default()

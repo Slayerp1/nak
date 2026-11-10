@@ -74,6 +74,9 @@ pub const MAX_IMAGE_BYTES: u64 = core::mem::size_of::<NakHeader>() as u64
 /// Set in `FrameContext::status_flags` when the guest exhausts `frame_arena_size` during `render()`.
 pub const FRAME_STATUS_ARENA_OVERFLOW: u32 = 1 << 0;
 
+/// Set in `FrameContext::status_flags` when the guest has another frame to show and asks the Host to call `render()` again.
+pub const FRAME_STATUS_REQUEST_REDRAW: u32 = 1 << 3;
+
 pub const LAYOUT_ROW: u32 = 1 << 0;
 pub const LAYOUT_COL: u32 = 1 << 1;
 pub const LAYOUT_WRAP: u32 = 1 << 2;

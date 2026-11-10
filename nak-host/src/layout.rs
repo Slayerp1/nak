@@ -244,6 +244,7 @@ pub struct LayoutSolver {
     text_scratch: String,
     scratch: Vec<LayoutNodeScratch>,
     frame_bytes_used: u32,
+    status_flags: u32,
     solved_scroll_y: i32,
 }
 
@@ -256,12 +257,17 @@ impl LayoutSolver {
         &self.elements
     }
 
+    pub fn get_status_flags(&self) -> u32 {
+        self.status_flags
+    }
+
     pub fn clear(&mut self) {
         self.elements.clear();
         self.snap_text_offsets.clear();
         self.text_scratch.clear();
         self.scratch.clear();
         self.frame_bytes_used = 0;
+        self.status_flags = 0;
     }
 
     pub fn begin_host_frame(&mut self, hot_id: u64, clicked_id: u64) -> Ui<&mut LayoutSolver> {
@@ -907,6 +913,7 @@ impl LayoutSolver {
             });
         }
         self.frame_bytes_used = frame_bytes_used;
+        self.status_flags = ctx.status_flags;
 
         let n = self.elements.len();
         self.snap_text_offsets.clear();
@@ -1365,6 +1372,7 @@ pub(crate) mod tests {
     const HOST_BUTTON: u64 = id("go");
     const HOST_ROOT_BG: u32 = 0x1E1E_2EFF;
     const HOST_TEXT_COLOR: u32 = 0xCDD6_F4FF;
+    const HOST_U32_VALUES: [u32; 4] = [0, 9, 10, u32::MAX];
     pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
 
     #[derive(Clone, Debug)]
@@ -2271,7 +2279,7 @@ pub(crate) mod tests {
         let mut ui = solver.begin_host_frame(0, 0);
         ui.container(Style::new().row().w(400).pad(8).gap(8), |ui| {
             ui.node(Style::new().w(16).h(16));
-            ui.text(Style::new().wrap().expand_w().font(14), &message);
+            ui.text(Style::new().wrap().expand_w().font(14), message.as_str());
             ui.node(Style::new().w(80).h(24));
         });
         let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
@@ -2554,6 +2562,22 @@ pub(crate) mod tests {
                 .all(|prim| prim.bg_color != SELECTION_COLOR)
         );
         assert_eq!(solver.collect_selected_text(stale), None);
+    }
+
+    // Catches a default write_text_u32 that drops a digit, writes them in reverse, or mishandles zero and the largest value.
+    #[test]
+    fn a_host_page_writes_each_number_as_its_decimal() {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            for value in HOST_U32_VALUES {
+                ui.text(Style::new(), value);
+            }
+        });
+        let texts: Vec<&str> = (1..solver.elements().len())
+            .map(|index| solver.element_text(index))
+            .collect();
+        assert_eq!(texts, HOST_U32_VALUES.map(|value| value.to_string()));
     }
 
     #[test]

@@ -20,6 +20,7 @@ use crate::view::calculate_elapsed_us;
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
 const TRANSITION_FRAMES: u64 = 3;
+const DEFAULT_PRESENT_MODE: vk::PresentModeKHR = vk::PresentModeKHR::MAILBOX;
 
 pub struct VulkanStartup {
     pub base: Result<VulkanBase, RendererError>,
@@ -34,6 +35,7 @@ pub struct App {
     title: String,
     timer: StartupTimer,
     present_mode: vk::PresentModeKHR,
+    present_mode_is_automatic: bool,
     measure_startup: bool,
     cursor: CursorIcon,
     resizes: u64,
@@ -46,7 +48,7 @@ impl App {
         shell: Shell,
         worker: JoinHandle<VulkanStartup>,
         timer: StartupTimer,
-        present_mode: vk::PresentModeKHR,
+        present_mode: Option<vk::PresentModeKHR>,
         measure_startup: bool,
     ) -> Self {
         Self {
@@ -56,7 +58,8 @@ impl App {
             title: shell.get_title().into_owned(),
             shell,
             timer,
-            present_mode,
+            present_mode: present_mode.unwrap_or(DEFAULT_PRESENT_MODE),
+            present_mode_is_automatic: present_mode.is_none(),
             measure_startup,
             cursor: CursorIcon::Default,
             resizes: 0,
@@ -242,15 +245,21 @@ impl App {
             .end_frame(frame.primitive_count)
             .map_err(|error| error.to_string())?;
         let record_submit_us = renderer.get_record_submit_us();
+        let wait_us = renderer.get_wait_us();
         let gpu_us = renderer.get_gpu_time_us();
         if frame.cycle_present_mode
             && let Some(window) = &self.window
         {
+            self.present_mode_is_automatic = false;
             renderer.cycle_present_mode();
             window.request_redraw();
         }
+        if self.present_mode_is_automatic && self.shell.has_redraw_request() {
+            renderer.set_present_mode(vk::PresentModeKHR::FIFO);
+            self.present_mode_is_automatic = false;
+        }
         let present_mode = renderer.get_present_mode_name();
-        let frame_us = calculate_elapsed_us(frame_started);
+        let frame_us = calculate_elapsed_us(frame_started) - wait_us;
         match outcome {
             FrameOutcome::Presented => self.finish_presented_frame(event_loop),
             FrameOutcome::SwapchainOutOfDate => self.request_redraw(),
@@ -259,6 +268,7 @@ impl App {
             record_submit_us,
             gpu_us,
             frame_us,
+            wait_us,
             present_mode,
             self.resizes,
             self.frames_presented,
@@ -278,10 +288,15 @@ impl App {
             }
             self.timer.print();
             event_loop.exit();
-        } else if (2..TRANSITION_FRAMES).contains(&self.frames_presented) {
-            self.request_redraw();
-        } else if self.frames_presented == TRANSITION_FRAMES {
-            self.set_transitions_disabled(false);
+        } else {
+            if (2..TRANSITION_FRAMES).contains(&self.frames_presented)
+                || self.shell.has_redraw_request()
+            {
+                self.request_redraw();
+            }
+            if self.frames_presented == TRANSITION_FRAMES {
+                self.set_transitions_disabled(false);
+            }
         }
     }
 

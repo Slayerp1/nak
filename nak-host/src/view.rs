@@ -19,10 +19,13 @@ use crate::fetch::{
 use crate::layout::{ClipRect, LayoutError, LayoutSolveResult, LayoutSolver, TextSelection};
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
 use crate::sandbox::{GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
-use nak_abi::{FrameContext, GpuPrimitive, MAX_IMAGE_BYTES, NakHeader, WireRequest, WireResponse};
+use nak_abi::{
+    FRAME_STATUS_REQUEST_REDRAW, FrameContext, GpuPrimitive, MAX_IMAGE_BYTES, NakHeader,
+    WireRequest, WireResponse,
+};
 use nak_ui::Tone;
 
-const HOT_FRAME_INSTRUCTIONS: u32 = 9 * MAX_FRAME_INSTRUCTIONS / 10;
+pub(crate) const HOT_FRAME_INSTRUCTIONS: u32 = 9 * MAX_FRAME_INSTRUCTIONS / 10;
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
 const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
@@ -45,6 +48,7 @@ pub struct FrameTimings {
     pub record_submit_us: f64,
     pub gpu_us: f64,
     pub frame_us: f64,
+    pub wait_us: f64,
     pub present_mode: &'static str,
     pub resizes: u64,
     pub frames_presented: u64,
@@ -77,6 +81,7 @@ pub struct View {
     source: ViewSource,
     solver: LayoutSolver,
     state: ViewState,
+    has_unsolved_frame: bool,
     content_h: i32,
     view_h: i32,
 }
@@ -174,6 +179,14 @@ impl View {
         matches!(self.state, ViewState::Running { .. })
     }
 
+    pub fn has_unsolved_frame(&self) -> bool {
+        self.has_unsolved_frame
+    }
+
+    pub fn wants_redraw(&self) -> bool {
+        self.is_running() && self.solver.get_status_flags() & FRAME_STATUS_REQUEST_REDRAW != 0
+    }
+
     pub fn is_loading(&self) -> bool {
         matches!(self.state, ViewState::Loading { .. })
     }
@@ -201,6 +214,7 @@ impl View {
     }
 
     pub fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
+        self.has_unsolved_frame = true;
         let started = Instant::now();
         let instance = match &mut self.source {
             ViewSource::Guest(guest) => &mut guest.instance,
@@ -250,6 +264,7 @@ impl View {
         atlas: &mut Atlas,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
+        self.has_unsolved_frame = false;
         self.view_h = view_rect.max_y - view_rect.min_y;
         let arena = match &self.source {
             ViewSource::Guest(guest) => Some(guest.instance.view()),
@@ -379,6 +394,7 @@ impl View {
             source,
             solver: LayoutSolver::new(),
             state: ViewState::Running { hot_frames: 0 },
+            has_unsolved_frame: false,
             content_h: 0,
             view_h: 0,
         }
@@ -670,7 +686,7 @@ mod tests {
     use super::*;
     use crate::fetch::tests::{build_header, parse_link, serve_reply};
     use crate::sandbox::SandboxTrap;
-    use crate::sandbox::test_support::counted_loop_image;
+    use crate::sandbox::test_support::{counted_loop_image, counted_redraw_loop_image};
     use nak_abi::{NAK_MAGIC, NAK_WIRE_VERSION, WIRE_STATUS_OK};
 
     const LOOP_ITERATIONS: u32 = 3_200_000;
@@ -739,6 +755,33 @@ mod tests {
                 timings.guest_instructions
             );
             assert_eq!(view.state, expected);
+        }
+    }
+
+    // Catches a redraw request that keeps a guest running past the throttle and a throttled view that still asks for frames.
+    #[test]
+    fn a_guest_that_requests_redraw_and_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_frame()
+     {
+        let image = counted_redraw_loop_image(LOOP_ITERATIONS);
+        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+        let mut view = View::new(
+            GuestAddress::File(PathBuf::new()),
+            image,
+            instance,
+            BTreeMap::new(),
+            0.0,
+            None,
+        );
+        let mut timings = FrameTimings::default();
+        for expected in [
+            ViewState::Running { hot_frames: 1 },
+            ViewState::Running { hot_frames: 2 },
+            ViewState::Throttled,
+        ] {
+            view.render(FrameContext::default(), &mut timings);
+            assert!(timings.guest_instructions >= HOT_FRAME_INSTRUCTIONS);
+            assert_eq!(view.state, expected);
+            assert_eq!(view.wants_redraw(), expected != ViewState::Throttled);
         }
     }
 

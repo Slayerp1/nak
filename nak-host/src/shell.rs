@@ -214,6 +214,10 @@ impl Shell {
             .any(|tab| tab.views.iter().any(View::is_loading))
     }
 
+    pub fn has_redraw_request(&self) -> bool {
+        (0..self.get_tab().views.len()).any(|index| self.honors_redraw(index))
+    }
+
     pub fn get_title(&self) -> Cow<'_, str> {
         self.get_active_view().get_title()
     }
@@ -306,6 +310,7 @@ impl Shell {
         record_submit_us: f64,
         gpu_us: f64,
         frame_us: f64,
+        wait_us: f64,
         present_mode: &'static str,
         resizes: u64,
         frames_presented: u64,
@@ -313,6 +318,7 @@ impl Shell {
         self.timings.record_submit_us = record_submit_us;
         self.timings.gpu_us = gpu_us;
         self.timings.frame_us = frame_us;
+        self.timings.wait_us = wait_us;
         self.timings.present_mode = present_mode;
         self.timings.resizes = resizes;
         self.timings.frames_presented = frames_presented;
@@ -553,7 +559,8 @@ impl Shell {
         let mut rendered = None;
         let view_hot_id = self.find_view_hot_id(index, has_pointer);
         let view = self.get_view(index);
-        if (clicked || view_hot_id != view.input.hot_id) && view.is_running() {
+        let redraws = self.honors_redraw(index) && !view.has_unsolved_frame();
+        if (clicked || view_hot_id != view.input.hot_id || redraws) && view.is_running() {
             self.get_view_mut(index).input.hot_id = view_hot_id;
             let clicked_id = if clicked { view_hot_id } else { 0 };
             rendered = Some(self.render_view(index, view_rect, has_pointer, clicked_id));
@@ -585,6 +592,10 @@ impl Shell {
             self.timings.primitives = solved.emitted_primitives;
         }
         solved
+    }
+
+    fn honors_redraw(&self, index: usize) -> bool {
+        self.get_view(index).wants_redraw()
     }
 
     fn apply_shell_action(&mut self, id: u64, window_w: u32, window_h: u32) -> bool {
@@ -1524,14 +1535,25 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::process;
+    use std::thread;
+    use std::time::Duration;
 
     use super::tab::SplitLayout;
     use super::*;
     use crate::atlas::PIXELS;
     use crate::fetch::LoadError;
     use crate::layout::TextPos;
+    use crate::pipeline::{build_guests, read_guest_elf};
     use crate::renderer::RING_SLOT_BYTES;
-    use crate::sandbox::test_support::{counted_loop_image, signed_image, test_header};
+    use crate::sandbox::test_support::{
+        TEST_KEY, counted_loop_image, counted_redraw_loop_image, signed_image, test_header,
+    };
+
+    const ANIMATE: u64 = id("animate");
+    const SHOWCASE_PROGRESS_WIDTH: u16 = 240;
+    const SHOWCASE_PROGRESS_HEIGHT: u16 = 8;
+    const ANIMATION_WAIT: Duration = Duration::from_millis(20);
+    const HOT_LOOP_ITERATIONS: u32 = 3_200_000;
 
     // Catches a tab id built from the index, which sends a click or Ctrl+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
     #[test]
@@ -2166,6 +2188,96 @@ mod tests {
         assert_eq!(shell.active, 2);
     }
 
+    // Catches a redraw request that the shell ignores while no input arrives, and a guest that keeps running after it stops asking.
+    #[test]
+    fn an_animating_guest_runs_every_frame_without_input_and_sleeps_once_it_stops_asking() {
+        let files = GuestFiles::write("animate", 1);
+        let mut shell = open_showcase(&files);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        assert!(!shell.has_redraw_request());
+
+        click_animate(&mut shell, &mut buffers);
+        assert!(shell.has_redraw_request());
+        let mut fill_widths = Vec::new();
+        for _ in 0..2 {
+            thread::sleep(ANIMATION_WAIT);
+            shell.timings.guest_instructions = 0;
+            buffers.draw(&mut shell);
+            assert!(shell.timings.guest_instructions > 0);
+            assert!(shell.has_redraw_request());
+            fill_widths.push(read_progress_fill_width(shell.get_view(0)));
+        }
+        assert_ne!(fill_widths[0], fill_widths[1]);
+
+        click_animate(&mut shell, &mut buffers);
+        assert!(!shell.has_redraw_request());
+        thread::sleep(ANIMATION_WAIT);
+        shell.timings.guest_instructions = 0;
+        buffers.draw(&mut shell);
+        assert_eq!(shell.timings.guest_instructions, 0);
+    }
+
+    // Catches a redraw request that runs a guest behind another tab, and a guest that stays asleep when its tab comes back.
+    #[test]
+    fn an_animating_guest_sleeps_behind_another_tab_and_runs_again_when_its_tab_comes_back() {
+        let files = GuestFiles::write("animate_tab", 1);
+        let mut shell = open_showcase(&files);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        click_animate(&mut shell, &mut buffers);
+        assert!(shell.has_redraw_request());
+
+        shell.apply_shell_action(NEW_TAB, 1280, 800);
+        assert!(!shell.has_redraw_request());
+        let fill_width = read_progress_fill_width(&shell.tabs[0].views[0]);
+        for _ in 0..2 {
+            thread::sleep(ANIMATION_WAIT);
+            buffers.draw(&mut shell);
+            assert_eq!(
+                read_progress_fill_width(&shell.tabs[0].views[0]),
+                fill_width
+            );
+        }
+
+        let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
+        shell.apply_shell_action(first_tab, 1280, 800);
+        assert!(shell.has_redraw_request());
+        thread::sleep(ANIMATION_WAIT);
+        buffers.draw(&mut shell);
+        assert_ne!(read_progress_fill_width(shell.get_view(0)), fill_width);
+    }
+
+    // Catches a redraw request from the opening frame that runs the guest again before that frame was ever solved, which throws the opening render away and counts it toward the throttle, at startup and on Reload.
+    #[test]
+    fn a_guest_that_asks_for_redraw_from_its_first_frame_runs_once_before_its_opening_frame_is_drawn()
+     {
+        let files = GuestFiles::write("redraw_opening", 1);
+        fs::write(
+            &files.paths[0],
+            counted_redraw_loop_image(HOT_LOOP_ITERATIONS),
+        )
+        .unwrap();
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        let mut buffers = FrameBuffers::new();
+        shell.render_opening_frame(1280, 800);
+        for reload in [false, true] {
+            if reload {
+                shell.reload_view(0, 1280, 800);
+            }
+            shell.timings.guest_instructions = 0;
+            buffers.draw(&mut shell);
+            assert_eq!(shell.timings.guest_instructions, 0);
+            for _ in 0..2 {
+                buffers.draw(&mut shell);
+                assert!(shell.get_view(0).is_running());
+            }
+            buffers.draw(&mut shell);
+            assert!(!shell.get_view(0).is_running());
+            assert!(!shell.has_redraw_request());
+        }
+    }
+
     struct GuestFiles {
         directory: PathBuf,
         paths: Vec<PathBuf>,
@@ -2256,6 +2368,46 @@ mod tests {
             .iter()
             .map(|view| view.get_address().into_owned())
             .collect()
+    }
+
+    fn open_showcase(files: &GuestFiles) -> Shell {
+        build_guests();
+        let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
+        fs::write(&files.paths[0], packed.image).unwrap();
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        shell.render_opening_frame(1280, 800);
+        shell
+    }
+
+    fn click_animate(shell: &mut Shell, buffers: &mut FrameBuffers) {
+        let solver = shell.get_view(0).get_solver();
+        let index = solver
+            .elements()
+            .iter()
+            .position(|element| element.id == ANIMATE)
+            .expect("the showcase shows the Animate toggle");
+        let rect = solver.get_node_rect(index);
+        let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2];
+        assert_eq!(shell.get_view(0).hit_test(x, y), ANIMATE);
+        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        buffers.draw(shell);
+        shell.record_click();
+        buffers.draw(shell);
+    }
+
+    fn read_progress_fill_width(view: &View) -> u16 {
+        let elements = view.get_solver().elements();
+        let track = elements
+            .iter()
+            .position(|element| {
+                element.width == SHOWCASE_PROGRESS_WIDTH
+                    && element.height == SHOWCASE_PROGRESS_HEIGHT
+            })
+            .expect("the showcase shows its progress bar");
+        elements
+            .get(track + 1)
+            .filter(|fill| fill.parent_idx as usize == track)
+            .map_or(0, |fill| fill.width)
     }
 
     fn find_shell_rect(shell: &Shell, id: u64) -> Option<NodeRect> {

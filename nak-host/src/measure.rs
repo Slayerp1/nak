@@ -2,9 +2,13 @@ use std::env;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use crate::atlas::Atlas;
+use crate::layout::{ClipRect, LayoutSolver};
 use crate::pipeline::read_guest_elf;
+use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::test_support::{TEST_KEY, signed_image, test_header};
-use crate::sandbox::verify_nak;
+use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
+use nak_abi::{FRAME_ELEMENTS_OFFSET, FrameContext, GpuPrimitive, UiElement};
 
 const SAMPLES_VARIABLE: &str = "NAK_MEASURE_SAMPLES";
 const DEFAULT_SAMPLES: usize = 10;
@@ -12,6 +16,13 @@ const MEASURED_HELLO_VERIFICATIONS: u64 = 100;
 const MEASURED_LARGE_VERIFICATIONS: u64 = 10;
 const LARGE_RODATA_BYTES: u32 = 4 * 1024 * 1024;
 const LARGE_DATA_BYTES: u32 = 200 * 1024;
+const DASHBOARD_CARDS: u64 = 10_000;
+const DASHBOARD_VIEW_W: i32 = 1280;
+const DASHBOARD_NARROW_VIEW_W: i32 = 900;
+const DASHBOARD_VIEW_H: i32 = 800;
+const DASHBOARD_SCROLLED_SHARE: i32 = 2;
+const MEASURED_DASHBOARD_FRAMES: u64 = 10;
+const VIEW_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
 
 /// `run` returns the units of work it did. `NAK_MEASURE_SAMPLES=0` skips every run, so the process
 /// does only the setup around the call. That is the floor `scripts/measure-counters.sh` subtracts.
@@ -60,6 +71,83 @@ fn read_sample_count() -> usize {
     })
 }
 
+fn load_dashboard() -> NakInstance {
+    let packed = nak_pack::pack(&read_guest_elf("dashboard"), &TEST_KEY).unwrap();
+    println!("dashboard.nak: {} bytes", packed.image.len());
+    let verified = verify_nak(&packed.image).unwrap();
+    NakInstance::new(&verified).unwrap()
+}
+
+fn build_dashboard_context() -> FrameContext {
+    FrameContext {
+        viewport_w: DASHBOARD_VIEW_W as u16,
+        viewport_h: DASHBOARD_VIEW_H as u16,
+        ..FrameContext::default()
+    }
+}
+
+fn render_dashboard(instance: &mut NakInstance) -> u32 {
+    instance
+        .run_render(build_dashboard_context())
+        .expect("the dashboard renders inside its fuel")
+}
+
+fn capture_dashboard() -> CapturedDashboard {
+    let mut instance = load_dashboard();
+    render_dashboard(&mut instance);
+    let mut solver = LayoutSolver::new();
+    solver.capture_and_validate_pass0(&instance.view()).unwrap();
+    CapturedDashboard { instance, solver }
+}
+
+fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
+    let CapturedDashboard {
+        instance,
+        mut solver,
+    } = capture_dashboard();
+    let mut atlas = Atlas::new_empty();
+    let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let view_rect = ClipRect::from_viewport(0, 0, view_w, DASHBOARD_VIEW_H);
+    let arena = instance.view();
+    let elements = solver.elements().len();
+    let mut solve = |scroll_y| {
+        solver
+            .solve(
+                view_rect,
+                scroll_y,
+                -1,
+                -1,
+                None,
+                Some(&arena),
+                &mut atlas,
+                &mut primitives,
+            )
+            .unwrap()
+    };
+    let content_h = solve(0).content_h;
+    let scroll_y = if scroll_share == 0 {
+        0
+    } else {
+        content_h / scroll_share
+    };
+    let solved = solve(scroll_y);
+    println!(
+        "{name}: {elements} elements, content_h {content_h} px, scroll_y {scroll_y} px, {} primitives emitted, {} dropped",
+        solved.emitted_primitives, solved.dropped_primitives
+    );
+    measure(name, "element", || {
+        for _ in 0..MEASURED_DASHBOARD_FRAMES {
+            solve(scroll_y);
+        }
+        MEASURED_DASHBOARD_FRAMES * elements as u64
+    });
+}
+
+struct CapturedDashboard {
+    instance: NakInstance,
+    solver: LayoutSolver,
+}
+
 #[test]
 #[ignore]
 fn measure_verify_nak_hello() {
@@ -90,4 +178,75 @@ fn measure_verify_nak_4mb() {
         }
         MEASURED_LARGE_VERIFICATIONS
     });
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_render() {
+    let mut instance = load_dashboard();
+    let instructions = render_dashboard(&mut instance);
+    let frame = instance.view().read_frame_context();
+    let element_bytes = frame.element_count * size_of::<UiElement>() as u32;
+    let arena_used = FRAME_ELEMENTS_OFFSET + element_bytes + frame.frame_bytes_used;
+    println!(
+        "dashboard render: {} elements, {:.2} per card, status_flags {:#x}",
+        frame.element_count,
+        f64::from(frame.element_count) / DASHBOARD_CARDS as f64,
+        frame.status_flags
+    );
+    println!(
+        "dashboard render: Frame Arena {arena_used} of {} bytes, {element_bytes} element bytes, {} text bytes",
+        frame.frame_arena_size, frame.frame_bytes_used
+    );
+    println!(
+        "dashboard render: {instructions} instructions, {:.1} per card, {:.1} % of MAX_FRAME_INSTRUCTIONS",
+        f64::from(instructions) / DASHBOARD_CARDS as f64,
+        100.0 * f64::from(instructions) / f64::from(MAX_FRAME_INSTRUCTIONS)
+    );
+    measure("dashboard render()", "instruction", || {
+        u64::from(render_dashboard(&mut instance))
+    });
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_pass0() {
+    let CapturedDashboard {
+        instance,
+        mut solver,
+    } = capture_dashboard();
+    let arena = instance.view();
+    let elements = solver.elements().len() as u64;
+    measure("dashboard Pass 0", "element", || {
+        for _ in 0..MEASURED_DASHBOARD_FRAMES {
+            solver.capture_and_validate_pass0(&arena).unwrap();
+        }
+        MEASURED_DASHBOARD_FRAMES * elements
+    });
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_solve_at_the_top() {
+    measure_dashboard_solve("dashboard Passes 1..4, 1280 px, top", DASHBOARD_VIEW_W, 0);
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_solve_narrow_at_the_top() {
+    measure_dashboard_solve(
+        "dashboard Passes 1..4, 900 px, top",
+        DASHBOARD_NARROW_VIEW_W,
+        0,
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_solve_scrolled_to_the_middle() {
+    measure_dashboard_solve(
+        "dashboard Passes 1..4, 1280 px, middle",
+        DASHBOARD_VIEW_W,
+        DASHBOARD_SCROLLED_SHARE,
+    );
 }

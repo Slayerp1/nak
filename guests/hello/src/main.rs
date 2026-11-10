@@ -13,7 +13,12 @@ static CLICKS: AtomicU32 = AtomicU32::new(0);
 fn render(ui: &mut Ui, _ctx: &FrameContext) {
     ui.container(Style::new().col().pad(16).gap(8).bg(0x1E1E_2EFF), |ui| {
         ui.text(Style::new().font(20).text_color(0xFFFF_FFFF), GREETING);
-        let button = Style::new().id(BUTTON).w(120).h(32).bg(0x89B4_FAFF).radius(6);
+        let button = Style::new()
+            .id(BUTTON)
+            .w(120)
+            .h(32)
+            .bg(0x89B4_FAFF)
+            .radius(6);
         if ui.node(button).clicked {
             CLICKS.store(CLICKS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
         }

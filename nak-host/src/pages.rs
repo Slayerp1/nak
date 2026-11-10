@@ -8,34 +8,26 @@ const HOME_ADDRESS: &str = "about:home";
 const LICENSES_ADDRESS: &str = "about:licenses";
 const PAGES: [HostPage; 2] = [HostPage::Home, HostPage::Licenses];
 const INTER_LICENSE: &str = include_str!("../fonts/Inter-LICENSE");
-const PAGE_PADDING: u16 = 16;
-const PAGE_GAP: u16 = 8;
-const PANEL_PADDING: u16 = 12;
-const PANEL_GAP: u16 = 8;
-const ROW_GAP: u16 = 4;
+const PAGE_PADDING: u16 = 24;
+const PAGE_GAP: u16 = 36;
+const HEADER_GAP: u16 = 8;
+const ROW_GAP: u16 = 8;
+const KEY_WIDTH: u16 = 160;
+const COLUMN_GAP: u16 = 16;
 const LICENSE_GAP: u16 = 12;
 const NAME_FONT_PX: u16 = 24;
 const HEADING_FONT_PX: u16 = 20;
 const BODY_FONT_PX: u16 = 16;
 const DETAIL_FONT_PX: u16 = 14;
-const SHORTCUTS: [(&str, &str); 6] = [
-    ("Ctrl+L", "Focus or reveal the address bar"),
-    ("Ctrl+T", "Open a new tab"),
-    ("Ctrl+W", "Close the active tab"),
-    ("Ctrl+Tab", "Switch to the next tab"),
-    ("F5", "Reload the active pane"),
+const SHORTCUTS: [(&str, &str); 8] = [
+    ("Ctrl+L", "Focus address bar"),
+    ("Ctrl+T", "New tab"),
+    ("Ctrl+W", "Close tab"),
+    ("Middle click", "Close tab under pointer"),
+    ("Ctrl+Tab", "Next tab"),
+    ("Ctrl+Shift+Tab", "Previous tab"),
+    ("F5", "Reload pane"),
     ("F12", "Toggle DevTools"),
-];
-const GUIDE_ROWS: [(&str, &str); 3] = [
-    (
-        "Multi-drop",
-        "Drop files on a pane to split up to 2x2, or on the tab bar for new tabs",
-    ),
-    (
-        "Address bar",
-        "Point at the top edge of a loaded pane to reveal its bar",
-    ),
-    ("Host pages", "about:home, about:licenses"),
 ];
 
 #[derive(Copy, Clone)]
@@ -91,39 +83,40 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>) {
         .gap(PAGE_GAP)
         .bg(theme.surface);
     ui.container(page, |ui| {
-        let name = Style::new().font(NAME_FONT_PX).text_color(theme.text);
-        ui.text(name, "nak");
-        let version = Style::new()
-            .font(DETAIL_FONT_PX)
-            .text_color(theme.text_muted);
-        ui.text_fmt(
-            version,
-            format_args!("version {}", env!("CARGO_PKG_VERSION")),
-        );
-        let invite = Style::new().font(BODY_FONT_PX).text_color(theme.text);
-        ui.text(
-            invite,
-            "Drop a .nak file on this window or type its path in the address bar",
-        );
-        let panel = ui
-            .style_panel()
-            .col()
-            .pad(PANEL_PADDING)
-            .gap(PANEL_GAP)
-            .bg(theme.bg);
-        ui.container(panel, |ui| {
-            write_rows(ui, &SHORTCUTS);
-            ui.separator();
-            write_rows(ui, &GUIDE_ROWS);
+        let header = Style::new().col().center_cross().gap(HEADER_GAP);
+        ui.container(header, |ui| {
+            let name = Style::new().font(NAME_FONT_PX).text_color(theme.text);
+            ui.text(name, "nak");
+            let version = Style::new()
+                .font(BODY_FONT_PX)
+                .text_color(theme.text_muted);
+            ui.text_fmt(
+                version,
+                format_args!("version {}", env!("CARGO_PKG_VERSION")),
+            );
+            let invite = Style::new().font(BODY_FONT_PX).text_color(theme.text);
+            ui.text(
+                invite,
+                "Drop a .nak file on this window or type its path in the address bar",
+            );
         });
+        write_shortcuts(ui);
     });
 }
 
-fn write_rows(ui: &mut Ui<&mut LayoutSolver>, rows: &[(&str, &str)]) {
-    let value_style = Style::new().font(DETAIL_FONT_PX).text_color(ui.theme.text);
+fn write_shortcuts(ui: &mut Ui<&mut LayoutSolver>) {
+    let theme = ui.theme;
+    let key_style = Style::new()
+        .w(KEY_WIDTH)
+        .font(HEADING_FONT_PX)
+        .text_color(theme.text);
+    let value_style = Style::new()
+        .font(BODY_FONT_PX)
+        .text_color(theme.text_muted);
     ui.container(Style::new().col().gap(ROW_GAP), |ui| {
-        for &(key, value) in rows {
-            ui.kv_row_with(key, |ui| {
+        for &(key, value) in &SHORTCUTS {
+            ui.container(Style::new().row().center_cross().gap(COLUMN_GAP), |ui| {
+                ui.text(key_style, key);
                 ui.text(value_style, value);
             });
         }

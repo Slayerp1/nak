@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::mem;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use winit::dpi::PhysicalPosition;
 use winit::event::{KeyEvent, MouseScrollDelta};
@@ -41,7 +41,6 @@ const BAR_PADDING_X: u16 = 4;
 const BAR_PADDING_Y: u16 = (BAR_HEIGHT - BUTTON_HEIGHT) / 2;
 const BAR_GAP: u16 = 4;
 const REVEAL_ZONE_PX: u16 = BAR_HEIGHT / 2;
-const REVEAL_DWELL: Duration = Duration::from_millis(0);
 const TAB_ROW_BUTTONS: u32 = 5;
 const TAB_ROW_GAPS: u32 = 6;
 const PILL_MAX_WIDTH: u32 = 180;
@@ -112,7 +111,7 @@ pub struct Shell {
     input: WindowInput,
     modifiers: ModifiersState,
     address_edit: Option<AddressEdit>,
-    bar_reveal: Option<BarReveal>,
+    revealed_view: Option<usize>,
     exit_requested: bool,
     menu_visible: bool,
     devtools_visible: bool,
@@ -146,7 +145,7 @@ impl Shell {
             },
             modifiers: ModifiersState::default(),
             address_edit: None,
-            bar_reveal: None,
+            revealed_view: None,
             exit_requested: false,
             menu_visible: false,
             devtools_visible: false,
@@ -269,7 +268,7 @@ impl Shell {
         self.timings.frames_presented = frames_presented;
     }
 
-    pub fn record_pointer(&mut self, position: PhysicalPosition<f64>, now: Instant) -> bool {
+    pub fn record_pointer(&mut self, position: PhysicalPosition<f64>) -> bool {
         let mouse_x = position.x.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
         let mouse_y = position.y.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
         if [mouse_x, mouse_y] == [self.input.mouse_x, self.input.mouse_y] {
@@ -285,7 +284,7 @@ impl Shell {
             }
             None => {}
         }
-        let reveal_changed = self.update_bar_reveal(now);
+        let reveal_changed = self.update_bar_reveal();
         let hover_changed = self.has_hover_changed();
         self.update_inspected_element() || hover_changed || reveal_changed
     }
@@ -293,40 +292,11 @@ impl Shell {
     pub fn record_pointer_left(&mut self) -> bool {
         self.input.mouse_x = NO_POINTER;
         self.input.mouse_y = NO_POINTER;
-        let bar_closed = matches!(self.bar_reveal.take(), Some(BarReveal::Open { .. }));
+        let bar_closed = self.revealed_view.take().is_some();
         self.has_hover_changed() || bar_closed
     }
 
-    pub fn get_dwell_deadline(&self) -> Option<Instant> {
-        match self.bar_reveal {
-            Some(BarReveal::Dwell { deadline, .. }) => Some(deadline),
-            _ => None,
-        }
-    }
-
-    pub fn open_bar_after_dwell(&mut self, now: Instant) -> bool {
-        let Some(BarReveal::Dwell {
-            view_index,
-            deadline,
-        }) = self.bar_reveal
-        else {
-            return false;
-        };
-        if now < deadline {
-            return false;
-        }
-        if self.find_reveal_zone_view() != Some(view_index) {
-            self.bar_reveal = None;
-            return false;
-        }
-        self.bar_reveal = Some(BarReveal::Open { view_index });
-        true
-    }
-
     pub fn record_click(&mut self) {
-        if matches!(self.bar_reveal, Some(BarReveal::Dwell { .. })) {
-            self.bar_reveal = None;
-        }
         let shell_hot_id = self.find_shell_hot_id();
         if [DIVIDER_X, DIVIDER_Y].contains(&shell_hot_id) {
             self.drag = Some(Drag::Divider(shell_hot_id));
@@ -424,7 +394,7 @@ impl Shell {
     pub fn open_dropped_file(&mut self, path: &Path, window_w: u32, window_h: u32) {
         let is_first_file = !mem::replace(&mut self.input.pending_drop, true);
         self.input.pending_shell_change = true;
-        self.bar_reveal = None;
+        self.revealed_view = None;
         self.body_rect = calculate_body_rect(window_w, window_h);
         let body_rect = self.body_rect;
         let mouse_x = i32::from(self.input.mouse_x);
@@ -668,7 +638,7 @@ impl Shell {
             edit.clamp_visible_start(address_rect, &atlas);
         }
         let view_rects = self.calculate_view_rects();
-        let revealed_view = self.find_revealed_view();
+        let revealed_view = self.revealed_view;
         let tabs = &self.tabs;
         let active = self.active;
         let tab = &tabs[active];
@@ -771,7 +741,7 @@ impl Shell {
 
     fn cycle_split(&mut self, window_w: u32, window_h: u32) {
         self.inspected_element = None;
-        self.bar_reveal = None;
+        self.revealed_view = None;
         let added = self.get_tab_mut().cycle_split();
         for &index in added {
             self.render_view_opening_frame(index, window_w, window_h);
@@ -864,7 +834,7 @@ impl Shell {
         }
         self.active = self.active.min(self.tabs.len() - 1);
         self.address_edit = None;
-        self.bar_reveal = None;
+        self.revealed_view = None;
         self.inspected_element = None;
         self.drag = None;
     }
@@ -873,7 +843,7 @@ impl Shell {
         if index != self.active {
             self.active = index;
             self.address_edit = None;
-            self.bar_reveal = None;
+            self.revealed_view = None;
             self.drag = None;
         }
     }
@@ -1058,31 +1028,14 @@ impl Shell {
         rects
     }
 
-    fn update_bar_reveal(&mut self, now: Instant) -> bool {
-        let mut bar_closed = false;
-        match self.bar_reveal {
-            Some(BarReveal::Open { view_index }) => {
-                if self.is_pointer_in_bar(view_index) {
-                    return false;
-                }
-                self.bar_reveal = None;
-                bar_closed = true;
-            }
-            Some(BarReveal::Dwell { view_index, .. }) => {
-                if self.find_reveal_zone_view() == Some(view_index) {
-                    return false;
-                }
-                self.bar_reveal = None;
-            }
-            None => {}
+    fn update_bar_reveal(&mut self) -> bool {
+        if let Some(view_index) = self.revealed_view
+            && self.is_pointer_in_bar(view_index)
+        {
+            return false;
         }
-        if let Some(view_index) = self.find_reveal_zone_view() {
-            self.bar_reveal = Some(BarReveal::Dwell {
-                view_index,
-                deadline: now + REVEAL_DWELL,
-            });
-        }
-        bar_closed
+        let revealed_view = self.find_reveal_zone_view();
+        mem::replace(&mut self.revealed_view, revealed_view) != revealed_view
     }
 
     fn find_reveal_zone_view(&self) -> Option<usize> {
@@ -1105,13 +1058,6 @@ impl Shell {
             index
         };
         (!tab.views[index].is_home_page()).then_some(index)
-    }
-
-    fn find_revealed_view(&self) -> Option<usize> {
-        match self.bar_reveal {
-            Some(BarReveal::Open { view_index }) => Some(view_index),
-            _ => None,
-        }
     }
 
     fn is_pointer_in_bar(&self, view_index: usize) -> bool {
@@ -1241,17 +1187,6 @@ enum Drag {
     Divider(u64),
     Address,
     Text { view_index: Option<usize> },
-}
-
-#[derive(Copy, Clone)]
-enum BarReveal {
-    Dwell {
-        view_index: usize,
-        deadline: Instant,
-    },
-    Open {
-        view_index: usize,
-    },
 }
 
 #[derive(Copy, Clone)]
@@ -1572,7 +1507,7 @@ mod tests {
             shell.render_frame(&mut slot).unwrap()
         };
         draw(&mut shell);
-        shell.record_pointer(PhysicalPosition::new(900.0, 600.0), Instant::now());
+        shell.record_pointer(PhysicalPosition::new(900.0, 600.0));
         let frame = draw(&mut shell);
 
         let rects = shell.calculate_view_rects();
@@ -1620,7 +1555,7 @@ mod tests {
             viewport_h: 800,
         };
         shell.render_frame(&mut slot).unwrap();
-        shell.record_pointer(PhysicalPosition::new(200.0, 700.0), Instant::now());
+        shell.record_pointer(PhysicalPosition::new(200.0, 700.0));
         shell.render_frame(&mut slot).unwrap();
         assert_eq!(shell.find_view_hot_id(0, true), 0);
         assert!(shell.inspected_element.is_some());
@@ -1691,7 +1626,7 @@ mod tests {
         let drag_across = |shell: &mut Shell, slot: &mut FrameSlot<'_>, rect: NodeRect| {
             let move_to = |shell: &mut Shell, x: i32| {
                 let position = PhysicalPosition::new(f64::from(x), f64::from(rect.y + 4));
-                shell.record_pointer(position, Instant::now())
+                shell.record_pointer(position)
             };
             move_to(shell, rect.x);
             shell.record_click();
@@ -1715,7 +1650,7 @@ mod tests {
         let tab_button = shell.shell_solver.get_node_rect(tab_button.unwrap());
         let on_tab_button =
             PhysicalPosition::new(f64::from(tab_button.x + 4), f64::from(tab_button.y + 4));
-        shell.record_pointer(on_tab_button, Instant::now());
+        shell.record_pointer(on_tab_button);
         shell.record_click();
         shell.render_frame(&mut slot).unwrap();
         assert!(!shell.end_drag());
@@ -1731,7 +1666,7 @@ mod tests {
 
         let on_row =
             PhysicalPosition::new(f64::from(devtools_row.x), f64::from(devtools_row.y + 4));
-        shell.record_pointer(on_row, Instant::now());
+        shell.record_pointer(on_row);
         shell.record_click();
         shell.apply_shell_action(NEW_TAB, 1280, 800);
         assert!(!shell.end_drag());
@@ -1906,9 +1841,9 @@ mod tests {
         assert!(shell.address_edit.is_none());
     }
 
-    // Catches a bar that opens on the first move into the zone, a dwell that survives a press or a move out of the zone, a press in the dwell that never reaches the View, and a revealed bar that closes while the pointer is still inside it or stays once the pointer leaves it.
+    // Catches a move into the zone that opens no bar or draws no frame, and a revealed bar that closes while the pointer is still inside it or stays once the pointer leaves it.
     #[test]
-    fn the_top_of_a_loaded_view_reveals_its_bar_once_the_dwell_passes() {
+    fn the_top_of_a_loaded_view_reveals_its_bar_on_entering_the_zone() {
         let mut shell = Shell::new(View::from_page(HostPage::Licenses));
         let mut frame = FrameBuffers::new();
         shell.render_opening_frame(1280, 800);
@@ -1916,35 +1851,18 @@ mod tests {
         frame.draw(&mut shell);
         let top = f64::from(shell.body_rect.min_y);
         let address = id_idx(ADDRESS_ID_NAME, 0);
-        let started = Instant::now();
-        let in_zone = PhysicalPosition::new(300.0, top + 10.0);
 
-        shell.record_pointer(in_zone, started);
-        assert_eq!(shell.get_dwell_deadline(), Some(started + REVEAL_DWELL));
-        shell.record_click();
-        frame.draw(&mut shell);
-        shell.end_drag();
-        assert_eq!(shell.get_tab().active_view, 0);
-        assert!(shell.get_dwell_deadline().is_none());
-
-        shell.record_pointer(PhysicalPosition::new(300.0, top + 11.0), started);
-        assert!(shell.get_dwell_deadline().is_some());
-        shell.record_pointer(PhysicalPosition::new(300.0, top + 30.0), started);
-        assert!(shell.get_dwell_deadline().is_none());
-
-        shell.record_pointer(in_zone, started);
-        let early = started + REVEAL_DWELL - Duration::from_millis(1);
-        assert!(!shell.open_bar_after_dwell(early));
-        frame.draw(&mut shell);
-        assert!(find_shell_rect(&shell, address).is_none());
-        assert!(shell.open_bar_after_dwell(started + REVEAL_DWELL));
+        shell.record_pointer(PhysicalPosition::new(300.0, top + 30.0));
+        assert_eq!(shell.revealed_view, None);
+        assert!(shell.record_pointer(PhysicalPosition::new(300.0, top + 10.0)));
+        assert_eq!(shell.revealed_view, Some(0));
         frame.draw(&mut shell);
         assert!(find_shell_rect(&shell, address).is_some());
 
-        shell.record_pointer(PhysicalPosition::new(300.0, top + 35.0), started);
+        shell.record_pointer(PhysicalPosition::new(300.0, top + 35.0));
         frame.draw(&mut shell);
         assert!(find_shell_rect(&shell, address).is_some());
-        assert!(shell.record_pointer(PhysicalPosition::new(300.0, top + 40.0), started));
+        assert!(shell.record_pointer(PhysicalPosition::new(300.0, top + 40.0)));
         frame.draw(&mut shell);
         assert!(find_shell_rect(&shell, address).is_none());
     }
@@ -1960,7 +1878,7 @@ mod tests {
         frame.draw(&mut shell);
         let rect = find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).unwrap();
         let on_address = PhysicalPosition::new(f64::from(rect.x + 20), f64::from(rect.y + 4));
-        shell.record_pointer(on_address, Instant::now());
+        shell.record_pointer(on_address);
         shell.record_click();
         frame.draw(&mut shell);
         assert_eq!(shell.get_tab().active_view, 0);
@@ -2014,7 +1932,7 @@ mod tests {
         drop_files(&mut shell, 640.0, 400.0, &[missing]);
         frame.draw(&mut shell);
         assert!(shell.get_tab().open_error.is_some());
-        assert!(shell.address_edit.is_none() && shell.find_revealed_view().is_none());
+        assert!(shell.address_edit.is_none() && shell.revealed_view.is_none());
         assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).is_some());
     }
 
@@ -2029,7 +1947,7 @@ mod tests {
         frame.draw(&mut shell);
         let dismiss = find_shell_rect(&shell, DISMISS_OPEN_ERROR).unwrap();
         let beside_banner = PhysicalPosition::new(4.0, f64::from(dismiss.y + 4));
-        shell.record_pointer(beside_banner, Instant::now());
+        shell.record_pointer(beside_banner);
         assert_eq!(shell.find_pointer_view(shell.find_shell_hot_id()), Some(0));
     }
 
@@ -2039,17 +1957,14 @@ mod tests {
         let mut shell = open_licenses_panes(1);
         let mut frame = FrameBuffers::new();
         frame.draw(&mut shell);
-        let now = Instant::now();
 
-        shell.record_pointer(PhysicalPosition::new(900.0, 10.0), now);
-        assert!(shell.open_bar_after_dwell(now + REVEAL_DWELL));
-        assert_eq!(shell.find_revealed_view(), Some(1));
+        shell.record_pointer(PhysicalPosition::new(900.0, 10.0));
+        assert_eq!(shell.revealed_view, Some(1));
         frame.draw(&mut shell);
         assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 1)).is_some());
 
-        assert!(shell.record_pointer(PhysicalPosition::new(300.0, 10.0), now));
-        assert!(shell.open_bar_after_dwell(now + REVEAL_DWELL));
-        assert_eq!(shell.find_revealed_view(), Some(0));
+        assert!(shell.record_pointer(PhysicalPosition::new(300.0, 10.0)));
+        assert_eq!(shell.revealed_view, Some(0));
         frame.draw(&mut shell);
         assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).is_some());
         assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 1)).is_none());
@@ -2061,17 +1976,14 @@ mod tests {
         let mut shell = open_licenses_panes(1);
         let mut frame = FrameBuffers::new();
         frame.draw(&mut shell);
-        let now = Instant::now();
         let top = f64::from(shell.body_rect.min_y);
-        shell.record_pointer(PhysicalPosition::new(300.0, 10.0), now);
-        assert!(shell.open_bar_after_dwell(now + REVEAL_DWELL));
+        shell.record_pointer(PhysicalPosition::new(300.0, 10.0));
         frame.draw(&mut shell);
 
-        shell.record_pointer(PhysicalPosition::new(300.0, top + 30.0), now);
-        assert_eq!(shell.find_revealed_view(), Some(0));
-        shell.record_pointer(PhysicalPosition::new(300.0, top + 40.0), now);
-        assert_eq!(shell.find_revealed_view(), None);
-        assert!(shell.get_dwell_deadline().is_none());
+        shell.record_pointer(PhysicalPosition::new(300.0, top + 30.0));
+        assert_eq!(shell.revealed_view, Some(0));
+        shell.record_pointer(PhysicalPosition::new(300.0, top + 40.0));
+        assert_eq!(shell.revealed_view, None);
     }
 
     // Catches a window bar that reveals the bar of a lower pane of the grid, which sits a whole pane away from the pointer.
@@ -2080,11 +1992,9 @@ mod tests {
         let mut shell = open_licenses_panes(3);
         let mut frame = FrameBuffers::new();
         frame.draw(&mut shell);
-        let now = Instant::now();
         for (mouse_x, top_pane) in [(300.0, 0), (900.0, 1)] {
-            shell.record_pointer(PhysicalPosition::new(mouse_x, 10.0), now);
-            assert!(shell.open_bar_after_dwell(now + REVEAL_DWELL));
-            assert_eq!(shell.find_revealed_view(), Some(top_pane));
+            shell.record_pointer(PhysicalPosition::new(mouse_x, 10.0));
+            assert_eq!(shell.revealed_view, Some(top_pane));
         }
     }
 
@@ -2095,11 +2005,8 @@ mod tests {
         let mut frame = FrameBuffers::new();
         shell.apply_shell_action(MENU, 1280, 800);
         frame.draw(&mut shell);
-        let now = Instant::now();
-        shell.record_pointer(PhysicalPosition::new(900.0, 10.0), now);
-        assert!(shell.get_dwell_deadline().is_none());
-        assert!(!shell.open_bar_after_dwell(now + REVEAL_DWELL));
-        assert_eq!(shell.find_revealed_view(), None);
+        shell.record_pointer(PhysicalPosition::new(900.0, 10.0));
+        assert_eq!(shell.revealed_view, None);
     }
 
     // Catches a middle click that closes the active tab where the pointer is on another pill, moves the active tab off the one in use, or closes a tab from a press on a View.
@@ -2113,14 +2020,14 @@ mod tests {
         frame.draw(&mut shell);
         let pill = find_shell_rect(&shell, id_idx(TAB_ID_NAME, 0)).unwrap();
         let on_pill = PhysicalPosition::new(f64::from(pill.x + 10), f64::from(pill.y + 10));
-        shell.record_pointer(on_pill, Instant::now());
+        shell.record_pointer(on_pill);
         assert!(shell.close_tab_under_pointer(1280, 800));
         let serials: Vec<u32> = shell.tabs.iter().map(|tab| tab.serial).collect();
         assert_eq!(serials, [1, 2]);
         assert_eq!(shell.get_tab().serial, 2);
 
         frame.draw(&mut shell);
-        shell.record_pointer(PhysicalPosition::new(640.0, 400.0), Instant::now());
+        shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
         assert!(!shell.close_tab_under_pointer(1280, 800));
         assert_eq!(shell.tabs.len(), 2);
     }
@@ -2218,7 +2125,7 @@ mod tests {
     }
 
     fn drop_files(shell: &mut Shell, mouse_x: f64, mouse_y: f64, paths: &[PathBuf]) {
-        shell.record_pointer(PhysicalPosition::new(mouse_x, mouse_y), Instant::now());
+        shell.record_pointer(PhysicalPosition::new(mouse_x, mouse_y));
         for path in paths {
             shell.open_dropped_file(path, 1280, 800);
         }

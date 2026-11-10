@@ -5,8 +5,9 @@ use core::fmt;
 
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, ICON_CLOSE, ICON_WARNING, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_ROW, LAYOUT_WRAP, UiElement,
+    ANCHOR_RIGHT, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT, ICON_WARNING,
+    LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
+    LAYOUT_ROW, LAYOUT_WRAP, UiElement,
 };
 
 pub const BUTTON_HEIGHT: u16 = 32;
@@ -93,6 +94,14 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element)
     }
 
+    pub fn text_copy(&mut self, style: Style, text: &str) -> Response {
+        let mut element = self.build_element(style);
+        if !text.is_empty() && !self.overflow && !self.sink.write_text_copy(&mut element, text) {
+            self.overflow = true;
+        }
+        self.emit(element)
+    }
+
     pub fn text_fmt(&mut self, style: Style, args: fmt::Arguments<'_>) -> Response {
         let mut element = self.build_element(style);
         if !self.overflow && !self.sink.write_text_fmt(&mut element, args) {
@@ -106,13 +115,12 @@ impl<S: ElementSink> Ui<S> {
     }
 
     pub fn icon_button(&mut self, id: u64, icon: char) -> Response {
-        let mut bytes = [0u8; 4];
         let style = self
             .style_button(id, Variant::Ghost)
             .w(BUTTON_HEIGHT)
             .pad(0)
             .font(ICON_FONT_SIZE);
-        self.text(style, icon.encode_utf8(&mut bytes))
+        self.text(style, pick_icon_text(icon))
     }
 
     pub fn kv_row(&mut self, key: &str, value: fmt::Arguments<'_>) {
@@ -173,7 +181,6 @@ impl<S: ElementSink> Ui<S> {
             if !shows_close {
                 return;
             }
-            let mut icon = [0u8; 4];
             let close = ui
                 .style_button(close_id, Variant::Ghost)
                 .w(PILL_CLOSE_SIZE)
@@ -181,7 +188,7 @@ impl<S: ElementSink> Ui<S> {
                 .pad(0)
                 .radius(4)
                 .font(PILL_CLOSE_FONT_SIZE);
-            ui.text(close, ICON_CLOSE.encode_utf8(&mut icon));
+            ui.text(close, pick_icon_text(ICON_CLOSE));
         })
     }
 
@@ -276,9 +283,8 @@ impl<S: ElementSink> Ui<S> {
             .border(color, 1);
         self.container(banner, |ui| {
             if matches!(tone, Tone::Warning | Tone::Danger) {
-                let mut icon = [0u8; 4];
                 let icon_style = Style::new().font(16).text_color(color);
-                ui.text(icon_style, ICON_WARNING.encode_utf8(&mut icon));
+                ui.text(icon_style, pick_icon_text(ICON_WARNING));
             }
             let message_style = Style::new().expand_w().font(14).text_color(theme.text);
             ui.text(message_style, text);
@@ -470,6 +476,10 @@ pub trait ElementSink {
 
     fn write_text(&mut self, element: &mut UiElement, text: &str) -> bool;
 
+    fn write_text_copy(&mut self, element: &mut UiElement, text: &str) -> bool {
+        self.write_text(element, text)
+    }
+
     fn write_text_fmt(&mut self, element: &mut UiElement, args: fmt::Arguments<'_>) -> bool;
 }
 
@@ -487,8 +497,8 @@ impl Style {
             width: 0,
             height: 0,
             padding: [0; 4],
-            gap: 0,
             font_size: 0,
+            gap: 0,
             bg_color: 0,
             border_color: 0,
             text_color: 0,
@@ -752,4 +762,16 @@ const fn replace_zero(hash: u64) -> u64 {
 
 fn clamp_to_u16(value: i32) -> u16 {
     u16::try_from(value.max(0)).unwrap_or(u16::MAX)
+}
+
+const fn pick_icon_text(icon: char) -> &'static str {
+    match icon {
+        ICON_CLOSE => "\u{E000}",
+        ICON_MENU => "\u{E001}",
+        ICON_RELOAD => "\u{E002}",
+        ICON_SPLIT => "\u{E003}",
+        ICON_DEVTOOLS => "\u{E004}",
+        ICON_WARNING => "\u{E005}",
+        _ => "",
+    }
 }

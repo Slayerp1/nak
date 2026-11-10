@@ -21,7 +21,10 @@ fn render(ui: &mut Ui, _ctx: &FrameContext) {
         let label = Style::new().font(16).text_color(0xCDD6_F4FF);
         ui.text_fmt(label, format_args!("clicks: {clicks}"));
         let mut buf = [0u8; 4];
-        ui.text(label, char::from(b'A' + (clicks % 26) as u8).encode_utf8(&mut buf));
+        ui.text_copy(
+            label,
+            char::from(b'A' + (clicks % 26) as u8).encode_utf8(&mut buf),
+        );
     });
 }
 

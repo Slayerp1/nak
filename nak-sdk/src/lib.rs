@@ -12,14 +12,11 @@ const ELEMENT_BYTES: u32 = size_of::<UiElement>() as u32;
 const FNV128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
-unsafe extern "C" {
-    static __bss_end: [u8; 0];
-}
-
 static HEAP_OFFSET: AtomicU32 = AtomicU32::new(0);
 static HEAP_SIZE: AtomicU32 = AtomicU32::new(0);
 static HEAP_USED: AtomicU32 = AtomicU32::new(0);
 
+/// The Host reads the bytes of `text` after `render()` returns, so text built on the stack goes through `text_copy`.
 /// A mutable buffer in `.data`, `.bss` or the heap passed to two `text` calls in one frame shows its last contents in both elements, because the Host reads the bytes after `render()` returns.
 pub type Ui = nak_ui::Ui<ArenaSink>;
 
@@ -40,13 +37,13 @@ impl ElementSink for ArenaSink {
     }
 
     fn write_text(&mut self, element: &mut UiElement, text: &str) -> bool {
-        let addr = text.as_ptr().addr() as u32;
+        element.text_offset = text.as_ptr().addr() as u32;
+        element.text_len = text.len() as u32;
+        true
+    }
+
+    fn write_text_copy(&mut self, element: &mut UiElement, text: &str) -> bool {
         let len = text.len() as u32;
-        if addr < read_bss_end() || addr >= self.high {
-            element.text_offset = addr;
-            element.text_len = len;
-            return true;
-        }
         if text.len() > (self.high - self.low).saturating_sub(ELEMENT_BYTES) as usize {
             return false;
         }
@@ -196,8 +193,4 @@ impl fmt::Write for ArenaWriter {
 
 fn locate(addr: u32) -> *mut u8 {
     ptr::with_exposed_provenance_mut(addr as usize)
-}
-
-fn read_bss_end() -> u32 {
-    (&raw const __bss_end).addr() as u32
 }

@@ -11,7 +11,6 @@ SECTIONS
   . = ALIGN(4096) + 0x1000;
   .data : { *(.data .data.* .sdata .sdata.*) }
   .bss (NOLOAD) : { *(.bss .bss.* .sbss .sbss.*) *(COMMON) }
-  __bss_end = .;
 
   .nak_manifest 0 (INFO) : { KEEP(*(.nak_manifest)) }
 

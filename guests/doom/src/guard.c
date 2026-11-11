@@ -1,3 +1,4 @@
+#include "d_event.h"
 #include "doomgeneric.h"
 #include "f_wipe.h"
 #include "i_timer.h"
@@ -64,6 +65,7 @@ static char *arguments[] = {program_name, NULL};
 int nak_doom_exit_status;
 int nak_doom_tic;
 int nak_doom_wipe_done;
+int nak_doom_mouse_x;
 
 int nak_doom_guard(void (*call)(void))
 {
@@ -94,3 +96,4 @@ void nak_doom_read_tic(void) { nak_doom_tic = I_GetTime(); }
 void nak_doom_start_wipe(void) { wipe_StartScreen(0, 0, SCREENWIDTH, SCREENHEIGHT); }
 void nak_doom_end_wipe(void) { wipe_EndScreen(0, 0, SCREENWIDTH, SCREENHEIGHT); }
 void nak_doom_step_wipe(void) { nak_doom_wipe_done = wipe_ScreenWipe(wipe_Melt, 0, 0, SCREENWIDTH, SCREENHEIGHT, 1); }
+void nak_doom_post_mouse(void) { D_PostEvent(&(event_t){.type = ev_mouse, .data2 = nak_doom_mouse_x}); }

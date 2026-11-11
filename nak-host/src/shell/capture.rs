@@ -3,6 +3,7 @@
 use std::mem;
 use std::time::{Duration, Instant};
 
+use winit::event::{MouseButton, MouseScrollDelta};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 use nak_abi::{
@@ -15,41 +16,53 @@ use nak_abi::{
 
 const ESCAPE_HOLD: Duration = Duration::from_millis(600);
 // @INVARIANT KeyCode names the physical key, so W A S D stay on the same keys under a Greek or an AZERTY layout
-const BUTTON_KEYS: [ButtonKey; 19] = [
-    ButtonKey::new(KeyCode::KeyW, FRAME_BUTTON_FORWARD),
-    ButtonKey::new(KeyCode::ArrowUp, FRAME_BUTTON_FORWARD),
-    ButtonKey::new(KeyCode::KeyS, FRAME_BUTTON_BACKWARD),
-    ButtonKey::new(KeyCode::ArrowDown, FRAME_BUTTON_BACKWARD),
-    ButtonKey::new(KeyCode::KeyA, FRAME_BUTTON_STRAFE_LEFT),
-    ButtonKey::new(KeyCode::KeyD, FRAME_BUTTON_STRAFE_RIGHT),
-    ButtonKey::new(KeyCode::ArrowLeft, FRAME_BUTTON_TURN_LEFT),
-    ButtonKey::new(KeyCode::ArrowRight, FRAME_BUTTON_TURN_RIGHT),
-    ButtonKey::new(KeyCode::Space, FRAME_BUTTON_FIRE),
-    ButtonKey::new(KeyCode::KeyE, FRAME_BUTTON_USE),
-    ButtonKey::new(KeyCode::ShiftLeft, FRAME_BUTTON_RUN),
-    ButtonKey::new(KeyCode::ShiftRight, FRAME_BUTTON_RUN),
-    ButtonKey::new(KeyCode::KeyQ, FRAME_BUTTON_PREVIOUS_WEAPON),
-    ButtonKey::new(KeyCode::KeyR, FRAME_BUTTON_NEXT_WEAPON),
-    ButtonKey::new(KeyCode::Enter, FRAME_BUTTON_ENTER),
-    ButtonKey::new(KeyCode::Escape, FRAME_BUTTON_MENU),
-    ButtonKey::new(KeyCode::Tab, FRAME_BUTTON_MAP),
-    ButtonKey::new(KeyCode::KeyY, FRAME_BUTTON_YES),
-    ButtonKey::new(KeyCode::Backspace, FRAME_BUTTON_MENU_BACK),
+const BUTTON_INPUTS: [ButtonInput; 21] = [
+    ButtonInput::key(KeyCode::KeyW, FRAME_BUTTON_FORWARD),
+    ButtonInput::key(KeyCode::ArrowUp, FRAME_BUTTON_FORWARD),
+    ButtonInput::key(KeyCode::KeyS, FRAME_BUTTON_BACKWARD),
+    ButtonInput::key(KeyCode::ArrowDown, FRAME_BUTTON_BACKWARD),
+    ButtonInput::key(KeyCode::KeyA, FRAME_BUTTON_STRAFE_LEFT),
+    ButtonInput::key(KeyCode::KeyD, FRAME_BUTTON_STRAFE_RIGHT),
+    ButtonInput::key(KeyCode::ArrowLeft, FRAME_BUTTON_TURN_LEFT),
+    ButtonInput::key(KeyCode::ArrowRight, FRAME_BUTTON_TURN_RIGHT),
+    ButtonInput::key(KeyCode::Space, FRAME_BUTTON_FIRE),
+    ButtonInput::key(KeyCode::KeyE, FRAME_BUTTON_USE),
+    ButtonInput::key(KeyCode::ShiftLeft, FRAME_BUTTON_RUN),
+    ButtonInput::key(KeyCode::ShiftRight, FRAME_BUTTON_RUN),
+    ButtonInput::key(KeyCode::KeyQ, FRAME_BUTTON_PREVIOUS_WEAPON),
+    ButtonInput::key(KeyCode::KeyR, FRAME_BUTTON_NEXT_WEAPON),
+    ButtonInput::key(KeyCode::Enter, FRAME_BUTTON_ENTER),
+    ButtonInput::key(KeyCode::Escape, FRAME_BUTTON_MENU),
+    ButtonInput::key(KeyCode::Tab, FRAME_BUTTON_MAP),
+    ButtonInput::key(KeyCode::KeyY, FRAME_BUTTON_YES),
+    ButtonInput::key(KeyCode::Backspace, FRAME_BUTTON_MENU_BACK),
+    ButtonInput::click(MouseButton::Left, FRAME_BUTTON_FIRE),
+    ButtonInput::click(MouseButton::Right, FRAME_BUTTON_USE),
 ];
-const _: () = assert!(BUTTON_KEYS.len() <= u32::BITS as usize);
+const _: () = assert!(BUTTON_INPUTS.len() <= u32::BITS as usize);
 
 pub(super) struct Capture {
     pub(super) view_index: usize,
     pub(super) escape_deadline: Option<Instant>,
-    held_keys: u32,
+    pub(super) hidden_pointer: [i16; 2],
+    held_inputs: u32,
+    motion: [f64; 2],
+    wheel_remainder: f32,
+    pending_notches: i32,
+    is_wheel_lit: bool,
 }
 
 impl Capture {
-    pub(super) fn new(view_index: usize) -> Self {
+    pub(super) fn new(view_index: usize, hidden_pointer: [i16; 2]) -> Self {
         Self {
             view_index,
             escape_deadline: None,
-            held_keys: 0,
+            hidden_pointer,
+            held_inputs: 0,
+            motion: [0.0; 2],
+            wheel_remainder: 0.0,
+            pending_notches: 0,
+            is_wheel_lit: false,
         }
     }
 
@@ -59,45 +72,124 @@ impl Capture {
         is_pressed: bool,
         is_repeat: bool,
     ) -> bool {
-        let Some(slot) = BUTTON_KEYS
-            .iter()
-            .position(|button_key| PhysicalKey::Code(button_key.code) == key)
-        else {
+        let PhysicalKey::Code(code) = key else {
             return false;
         };
         if is_repeat {
             return false;
         }
-        if key == PhysicalKey::Code(KeyCode::Escape) {
+        if code == KeyCode::Escape {
             self.escape_deadline = is_pressed.then(|| Instant::now() + ESCAPE_HOLD);
         }
-        let bit = 1 << slot;
-        let held_keys = if is_pressed {
-            self.held_keys | bit
-        } else {
-            self.held_keys & !bit
+        self.update_held_input(InputSource::Key(code), is_pressed)
+    }
+
+    pub(super) fn apply_mouse_button(&mut self, button: MouseButton, is_pressed: bool) -> bool {
+        self.update_held_input(InputSource::Click(button), is_pressed)
+    }
+
+    pub(super) fn record_motion(&mut self, delta_x: f64, delta_y: f64) -> bool {
+        let had_motion = self.has_motion();
+        self.motion[0] += delta_x;
+        self.motion[1] += delta_y;
+        !had_motion && self.has_motion()
+    }
+
+    pub(super) fn record_wheel(&mut self, delta: MouseScrollDelta, notch_px: f32) -> bool {
+        self.wheel_remainder += match delta {
+            MouseScrollDelta::LineDelta(_, notches) => notches,
+            MouseScrollDelta::PixelDelta(position) => position.y as f32 / notch_px,
         };
-        mem::replace(&mut self.held_keys, held_keys) != held_keys
+        let notches = self.wheel_remainder.trunc();
+        self.wheel_remainder -= notches;
+        self.pending_notches = self.pending_notches.saturating_sub(notches as i32);
+        notches != 0.0
+    }
+
+    pub(super) fn has_motion(&self) -> bool {
+        self.motion.iter().any(|axis| axis.abs() >= 1.0)
+    }
+
+    pub(super) fn has_pending_wheel(&self) -> bool {
+        self.pending_notches != 0 || self.is_wheel_lit
+    }
+
+    pub(super) fn calculate_frame_motion(&self) -> [i16; 2] {
+        self.motion
+            .map(|axis| axis.trunc().clamp(i16::MIN.into(), i16::MAX.into()) as i16)
     }
 
     pub(super) fn calculate_status_flags(&self) -> u32 {
-        BUTTON_KEYS
+        BUTTON_INPUTS
             .iter()
             .enumerate()
-            .filter(|&(slot, _)| self.held_keys & 1 << slot != 0)
-            .fold(FRAME_STATUS_HAS_CAPTURE, |buttons, (_, key)| {
-                buttons | key.button
-            })
+            .filter(|&(slot, _)| self.held_inputs & 1 << slot != 0)
+            .fold(
+                FRAME_STATUS_HAS_CAPTURE | self.calculate_wheel_button(),
+                |buttons, (_, input)| buttons | input.button,
+            )
+    }
+
+    // @INVARIANT A notch reaches the guest as one render with its button lit and the next with it dark, so a guest that reads the edges of the mask sees two notches in a row as two presses
+    pub(super) fn finish_render(&mut self) {
+        self.motion = self.motion.map(f64::fract);
+        self.is_wheel_lit = !self.is_wheel_lit && self.pending_notches != 0;
+        if self.is_wheel_lit {
+            self.pending_notches -= self.pending_notches.signum();
+        }
+    }
+
+    fn calculate_wheel_button(&self) -> u32 {
+        if self.is_wheel_lit {
+            return 0;
+        }
+        match self.pending_notches.signum() {
+            1 => FRAME_BUTTON_NEXT_WEAPON,
+            -1 => FRAME_BUTTON_PREVIOUS_WEAPON,
+            _ => 0,
+        }
+    }
+
+    fn update_held_input(&mut self, source: InputSource, is_pressed: bool) -> bool {
+        let Some(slot) = BUTTON_INPUTS
+            .iter()
+            .position(|input| input.source == source)
+        else {
+            return false;
+        };
+        let bit = 1 << slot;
+        let held_inputs = if is_pressed {
+            self.held_inputs | bit
+        } else {
+            self.held_inputs & !bit
+        };
+        mem::replace(&mut self.held_inputs, held_inputs) != held_inputs
     }
 }
 
-struct ButtonKey {
-    code: KeyCode,
+struct ButtonInput {
+    source: InputSource,
     button: u32,
 }
 
-impl ButtonKey {
-    const fn new(code: KeyCode, button: u32) -> Self {
-        Self { code, button }
+impl ButtonInput {
+    const fn key(code: KeyCode, button: u32) -> Self {
+        Self {
+            source: InputSource::Key(code),
+            button,
+        }
     }
+
+    const fn click(mouse_button: MouseButton, button: u32) -> Self {
+        Self {
+            source: InputSource::Click(mouse_button),
+            button,
+        }
+    }
+}
+
+#[derive(PartialEq)]
+enum InputSource {
+    Key(KeyCode),
+    Click(MouseButton),
 }

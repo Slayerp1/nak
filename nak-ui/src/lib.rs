@@ -487,7 +487,7 @@ impl<S: ElementSink> Ui<S> {
         self.redraw_requested
     }
 
-    /// A guest asks in every frame it wants the keys, and a click inside its View then sends them to it.
+    /// A guest asks in every frame it wants the keys and the mouse, and a click inside its View then sends them to it.
     pub fn request_capture(&mut self) {
         self.capture_requested = true;
     }

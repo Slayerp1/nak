@@ -79,17 +79,18 @@ pub const FRAME_STATUS_ARENA_OVERFLOW: u32 = 1 << 0;
 /// Set in `FrameContext::status_flags` when the guest has another frame to show and asks the Host to call `render()` again.
 pub const FRAME_STATUS_REQUEST_REDRAW: u32 = 1 << 3;
 
-/// Set in `FrameContext::status_flags` when a click inside the View gives the keys to the guest.
+/// Set in `FrameContext::status_flags` when a click inside the View gives the keys and the mouse to the guest.
 pub const FRAME_STATUS_WANTS_CAPTURE: u32 = 1 << 4;
 
-/// Set by the Host in `FrameContext::status_flags` on entry while the View has the keys, with or without a button held.
+/// Set by the Host in `FrameContext::status_flags` on entry while the View has the keys and the mouse, with or without a button held.
+/// The pointer is locked and hidden then, and `FrameContext::mouse_x` and `mouse_y` carry its motion.
 pub const FRAME_STATUS_HAS_CAPTURE: u32 = 1 << 5;
 
 /// The bits of `FrameContext::status_flags` written by the guest, and the only ones the Host reads back.
 pub const FRAME_STATUS_OUTPUT_BITS: u32 =
     FRAME_STATUS_ARENA_OVERFLOW | FRAME_STATUS_REQUEST_REDRAW | FRAME_STATUS_WANTS_CAPTURE;
 
-/// Bits 16 to 31 of `FrameContext::status_flags` on entry hold the buttons pressed while the View has the keys, and stay 0 in every other View.
+/// Bits 16 to 31 of `FrameContext::status_flags` on entry hold the buttons pressed while the View has the keys and the mouse, and stay 0 in every other View.
 pub const FRAME_BUTTON_FORWARD: u32 = 1 << 16;
 pub const FRAME_BUTTON_BACKWARD: u32 = 1 << 17;
 pub const FRAME_BUTTON_STRAFE_LEFT: u32 = 1 << 18;
@@ -320,7 +321,9 @@ impl SectionLayout {
 pub struct FrameContext {
     pub viewport_w: u16,
     pub viewport_h: u16,
+    /// The pointer relative to the View, or -1 outside it. With `FRAME_STATUS_HAS_CAPTURE` set, the mouse motion in counts since the previous `render()`, saturated at the `i16` limits.
     pub mouse_x: i16,
+    /// Like `mouse_x`, on the vertical axis.
     pub mouse_y: i16,
     pub hot_id: u64,
     pub clicked_id: u64,

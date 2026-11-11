@@ -71,7 +71,7 @@ const NO_POINTER: i16 = -1;
 const SCROLL_FONT_PX: u16 = 16;
 const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
 const SHELL_PRIMITIVES: usize = 16384;
-const CAPTURE_HINT: &str = "Hold Esc to release the keys";
+const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
 const TAB_ID_NAME: &str = "tab";
 const TAB_CLOSE_ID_NAME: &str = "tab_close";
 const RELOAD_VIEW_ID_NAME: &str = "reload_view";
@@ -219,6 +219,10 @@ impl Shell {
         (0..self.get_tab().views.len()).any(|index| self.honors_redraw(index))
     }
 
+    pub fn has_capture(&self) -> bool {
+        self.get_capture().is_some()
+    }
+
     pub fn get_title(&self) -> Cow<'_, str> {
         self.get_active_view().get_title()
     }
@@ -320,6 +324,10 @@ impl Shell {
     pub fn record_pointer(&mut self, position: PhysicalPosition<f64>) -> bool {
         let mouse_x = position.x.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
         let mouse_y = position.y.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+        if let Mode::Captured(capture) = &mut self.mode {
+            capture.hidden_pointer = [mouse_x, mouse_y];
+            return false;
+        }
         if [mouse_x, mouse_y] == [self.input.mouse_x, self.input.mouse_y] {
             return false;
         }
@@ -346,10 +354,21 @@ impl Shell {
     }
 
     pub fn record_pointer_left(&mut self) -> bool {
+        if let Mode::Captured(capture) = &mut self.mode {
+            capture.hidden_pointer = [NO_POINTER, NO_POINTER];
+            return false;
+        }
         self.input.mouse_x = NO_POINTER;
         self.input.mouse_y = NO_POINTER;
         let bar_closed = self.revealed_view.take().is_some();
         self.has_hover_changed() || bar_closed
+    }
+
+    pub fn record_mouse_motion(&mut self, delta_x: f64, delta_y: f64) -> bool {
+        match &mut self.mode {
+            Mode::Captured(capture) => capture.record_motion(delta_x, delta_y),
+            _ => false,
+        }
     }
 
     pub fn apply_mouse_button(
@@ -359,6 +378,9 @@ impl Shell {
         window_w: u32,
         window_h: u32,
     ) -> bool {
+        if let Mode::Captured(capture) = &mut self.mode {
+            return capture.apply_mouse_button(button, is_pressed);
+        }
         match (button, is_pressed) {
             (MouseButton::Left, true) => {
                 self.press_left_button(window_w, window_h);
@@ -380,6 +402,9 @@ impl Shell {
     }
 
     pub fn scroll(&mut self, delta: MouseScrollDelta) -> bool {
+        if let Mode::Captured(capture) = &mut self.mode {
+            return capture.record_wheel(delta, SCROLL_LINES_PER_NOTCH * self.scroll_line_px);
+        }
         let shell_hot_id = self.find_shell_hot_id();
         let Some(index) = self
             .find_pointer_view(shell_hot_id)
@@ -404,8 +429,7 @@ impl Shell {
     }
 
     pub fn apply_key_press(&mut self, event: &KeyEvent, window_w: u32, window_h: u32) -> bool {
-        if matches!(self.mode, Mode::Captured(_)) && event.logical_key != Key::Named(NamedKey::F12)
-        {
+        if self.has_capture() && event.logical_key != Key::Named(NamedKey::F12) {
             return self.apply_captured_key(event.physical_key, true, event.repeat);
         }
         let is_shortcut = self.modifiers.control_key() && !self.modifiers.alt_key();
@@ -444,14 +468,6 @@ impl Shell {
         self.apply_captured_key(event.physical_key, false, event.repeat)
     }
 
-    pub fn release_capture(&mut self) -> bool {
-        let is_captured = matches!(self.mode, Mode::Captured(_));
-        if is_captured {
-            self.mode = Mode::Idle;
-        }
-        is_captured
-    }
-
     pub fn release_capture_on_escape_hold(&mut self, now: Instant) -> bool {
         self.get_escape_deadline()
             .is_some_and(|deadline| now >= deadline)
@@ -465,8 +481,8 @@ impl Shell {
     pub fn open_dropped_file(&mut self, path: &Path, window_w: u32, window_h: u32) {
         let is_first_file = !mem::replace(&mut self.input.pending_drop, true);
         self.input.pending_shell_change = true;
-        self.revealed_view = None;
         self.release_capture();
+        self.revealed_view = None;
         self.body_rect = calculate_body_rect(window_w, window_h);
         let body_rect = self.body_rect;
         let mouse_x = i32::from(self.input.mouse_x);
@@ -590,16 +606,25 @@ impl Shell {
         let mut rendered = None;
         let view_hot_id = self.find_view_hot_id(index, has_pointer);
         let status_flags = self.calculate_status_flags(index);
+        let has_motion = self
+            .find_view_capture(index)
+            .is_some_and(Capture::has_motion);
         let view = self.get_view(index);
         let redraws = self.honors_redraw(index) && !view.has_unsolved_frame();
-        let input_changed =
-            view_hot_id != view.input.hot_id || status_flags != view.input.status_flags;
+        let input_changed = view_hot_id != view.input.hot_id
+            || status_flags != view.input.status_flags
+            || has_motion;
         if (clicked_id.is_some() || input_changed || redraws) && view.is_running() {
             let input = &mut self.get_view_mut(index).input;
             input.hot_id = view_hot_id;
             input.status_flags = status_flags;
             let clicked_id = clicked_id.unwrap_or(0);
             rendered = Some(self.render_view(index, view_rect, has_pointer, clicked_id));
+            if let Mode::Captured(capture) = &mut self.mode
+                && capture.view_index == index
+            {
+                capture.finish_render();
+            }
         }
         let mark = atlas.mark();
         let solve_started = Instant::now();
@@ -633,6 +658,9 @@ impl Shell {
 
     fn honors_redraw(&self, index: usize) -> bool {
         self.get_view(index).wants_redraw()
+            || self
+                .find_view_capture(index)
+                .is_some_and(Capture::has_pending_wheel)
     }
 
     fn apply_shell_action(&mut self, id: u64, window_w: u32, window_h: u32) -> bool {
@@ -774,7 +802,7 @@ impl Shell {
             }),
             _ => None,
         };
-        let capture_hint_w = matches!(self.mode, Mode::Captured(_)).then(|| {
+        let capture_hint_w = self.has_capture().then(|| {
             measure_text_width(&atlas, CAPTURE_HINT, BADGE_FONT_SIZE) as u32
                 + 2 * u32::from(BADGE_PADDING_X)
         });
@@ -918,18 +946,16 @@ impl Shell {
         if let Some(index) = view_index {
             self.clear_text_selections();
             self.get_tab_mut().active_view = index;
-            let is_captured = matches!(self.mode, Mode::Captured(_));
-            if !is_captured && self.get_view(index).wants_capture() {
-                self.mode = Mode::Captured(Capture::new(index));
+            if self.get_view(index).wants_capture() {
+                let hidden_pointer = [self.input.mouse_x, self.input.mouse_y];
+                self.record_pointer_left();
+                self.mode = Mode::Captured(Capture::new(index, hidden_pointer));
                 return;
             }
             self.input.clicked_view = Some(ViewClick {
                 view_index: index,
                 clicked_id: self.find_view_hot_id(index, true),
             });
-            if is_captured {
-                return;
-            }
         }
         if self.select_text_to_pointer(view_index, true) {
             self.mode = Mode::Dragging(Drag::Text { view_index });
@@ -944,7 +970,6 @@ impl Shell {
         else {
             return false;
         };
-        self.release_capture();
         let close_id = id_idx(TAB_CLOSE_ID_NAME, self.tabs[index].serial);
         self.apply_shell_action(close_id, window_w, window_h);
         self.input.pending_shell_change = true;
@@ -968,13 +993,6 @@ impl Shell {
         }
         if shell_clicked_id != DISMISS_OPEN_ERROR && !self.is_active_address(shell_clicked_id) {
             self.close_address_edit();
-        }
-        let pressed_view = self.find_pointer_view(shell_clicked_id);
-        if self
-            .get_capture()
-            .is_some_and(|capture| Some(capture.view_index) != pressed_view)
-        {
-            self.mode = Mode::Idle;
         }
     }
 
@@ -1411,6 +1429,16 @@ impl Shell {
         }
     }
 
+    fn release_capture(&mut self) -> bool {
+        let Some(capture) = self.get_capture() else {
+            return false;
+        };
+        let [mouse_x, mouse_y] = capture.hidden_pointer.map(f64::from);
+        self.mode = Mode::Idle;
+        self.record_pointer(PhysicalPosition::new(mouse_x, mouse_y));
+        true
+    }
+
     fn release_lost_capture(&mut self) {
         if let Some(capture) = self.get_capture()
             && !self
@@ -1419,7 +1447,7 @@ impl Shell {
                 .get(capture.view_index)
                 .is_some_and(View::wants_capture)
         {
-            self.mode = Mode::Idle;
+            self.release_capture();
         }
     }
 
@@ -1430,9 +1458,13 @@ impl Shell {
         }
     }
 
-    fn calculate_status_flags(&self, view_index: usize) -> u32 {
+    fn find_view_capture(&self, view_index: usize) -> Option<&Capture> {
         self.get_capture()
             .filter(|capture| capture.view_index == view_index)
+    }
+
+    fn calculate_status_flags(&self, view_index: usize) -> u32 {
+        self.find_view_capture(view_index)
             .map_or(0, Capture::calculate_status_flags)
     }
 
@@ -1443,7 +1475,9 @@ impl Shell {
         has_pointer: bool,
         clicked_id: u64,
     ) -> FrameContext {
-        let [mouse_x, mouse_y] = if has_pointer {
+        let [mouse_x, mouse_y] = if let Some(capture) = self.find_view_capture(index) {
+            capture.calculate_frame_motion()
+        } else if has_pointer {
             [
                 (i32::from(self.input.mouse_x) - view_rect.min_x) as i16,
                 (i32::from(self.input.mouse_y) - view_rect.min_y) as i16,
@@ -1828,8 +1862,9 @@ mod tests {
         TEST_KEY, counted_loop_image, counted_status_loop_image, signed_image, test_header,
     };
     use nak_abi::{
-        FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU, FRAME_STATUS_HAS_CAPTURE,
-        FRAME_STATUS_REQUEST_REDRAW, FRAME_STATUS_WANTS_CAPTURE,
+        FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU,
+        FRAME_BUTTON_NEXT_WEAPON, FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_USE,
+        FRAME_STATUS_HAS_CAPTURE, FRAME_STATUS_REQUEST_REDRAW, FRAME_STATUS_WANTS_CAPTURE,
     };
     use nak_ui::Theme;
     use winit::event::MouseButton;
@@ -2630,7 +2665,7 @@ mod tests {
         }
     }
 
-    // Catches a click that gives the keys to a guest that never asked for them, an entering click that also reaches the guest as clicked_id, a click in the captured pane that starts a text selection, buttons that reach the pane beside the captured one, buttons that miss a key, drop a button another key still holds or take a key repeat for a press, and an entry that leaves the guest without the capture bit until a key goes down.
+    // Catches a click that gives the keys to a guest that never asked for them, an entering click that reaches the guest as clicked_id or starts a text selection, a click inside the capture that reaches the guest as clicked_id, buttons that reach the pane beside the captured one, buttons that miss a key or a mouse button, drop a button another key or click still holds or take a key repeat for a press, and an entry that leaves the guest without the capture bit until a key goes down.
     #[test]
     fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_change_of_its_buttons_runs_it() {
         let files = GuestFiles::write("capture_entry", 1);
@@ -2644,28 +2679,33 @@ mod tests {
         shell.apply_shell_action(SPLIT, 1280, 800);
         shell.load_into_view(1, View::open_file(&files.paths[0]), 1280, 800);
         buffers.draw(&mut shell);
-        for clicked_id in [0, STATUS_FLAGS] {
-            click_view_element(&mut shell, &mut buffers, STATUS_FLAGS);
-            assert!(shell.get_capture().is_some());
-            assert!(shell.get_view(0).input.selection.is_none());
-            let guest = shell.get_view(0).get_guest().unwrap();
-            assert_eq!(guest.read_frame_context().clicked_id, clicked_id);
-            assert_eq!(
-                read_shown_status_flags(shell.get_view(0)),
-                FRAME_STATUS_HAS_CAPTURE
-            );
-        }
+        click_view_element(&mut shell, &mut buffers, STATUS_FLAGS);
+        assert!(shell.get_capture().is_some());
+        assert!(shell.get_view(0).input.selection.is_none());
+        assert_eq!(read_frame_clicked_id(&shell), 0);
+        assert_eq!(
+            read_shown_status_flags(shell.get_view(0)),
+            FRAME_STATUS_HAS_CAPTURE
+        );
 
+        press_left(&mut shell);
         apply_key(&mut shell, KeyCode::KeyW, true);
-        apply_key(&mut shell, KeyCode::Space, true);
         buffers.draw(&mut shell);
         let forward_fire = FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FORWARD | FRAME_BUTTON_FIRE;
         assert_eq!(read_shown_status_flags(shell.get_view(0)), forward_fire);
+        assert_eq!(read_frame_clicked_id(&shell), 0);
         assert_eq!(read_shown_status_flags(shell.get_view(1)), 0);
+        apply_key(&mut shell, KeyCode::Space, true);
+        assert!(release_left(&mut shell));
         apply_key(&mut shell, KeyCode::ArrowUp, true);
         apply_key(&mut shell, KeyCode::KeyW, false);
+        assert!(shell.apply_mouse_button(MouseButton::Right, true, 1280, 800));
         buffers.draw(&mut shell);
-        assert_eq!(read_shown_status_flags(shell.get_view(0)), forward_fire);
+        assert_eq!(
+            read_shown_status_flags(shell.get_view(0)),
+            forward_fire | FRAME_BUTTON_USE
+        );
+        shell.apply_mouse_button(MouseButton::Right, false, 1280, 800);
         apply_key(&mut shell, KeyCode::ArrowUp, false);
         assert!(!shell.apply_captured_key(PhysicalKey::Code(KeyCode::KeyS), true, true));
         buffers.draw(&mut shell);
@@ -2675,7 +2715,7 @@ mod tests {
         );
     }
 
-    // Catches a way out of the capture that leaves the keys with the guest or leaves its last buttons held in the guest, a file drop or a middle click on another tab that keeps the capture, and a short Esc that ends the capture or never reaches the guest.
+    // Catches a way out of the capture that leaves the keys with the guest or leaves its last buttons held in the guest, a file drop that keeps the capture or lands away from its drop point, a short Esc that ends the capture or never reaches the guest, and a press right after the Esc that finds no pointer.
     #[test]
     fn every_way_out_of_the_capture_runs_the_guest_once_more_with_no_button_held() {
         let files = GuestFiles::write("capture_exits", 1);
@@ -2698,16 +2738,11 @@ mod tests {
         assert!(shell.release_capture_on_escape_hold(deadline));
         assert_keys_released(&mut shell, &mut buffers);
 
-        let mut shell = open_captured_keys(&files, &mut buffers);
-        click_at(&mut shell, &mut buffers, 960, 400);
-        assert_keys_released(&mut shell, &mut buffers);
+        press_left(&mut shell);
+        assert!(shell.get_capture().is_some());
 
         let mut shell = open_captured_keys(&files, &mut buffers);
-        click_at(&mut shell, &mut buffers, 640, i32::from(BAR_HEIGHT / 2));
-        assert_keys_released(&mut shell, &mut buffers);
-
-        let mut shell = open_captured_keys(&files, &mut buffers);
-        assert!(shell.release_capture());
+        assert!(shell.apply_focus_loss());
         assert_keys_released(&mut shell, &mut buffers);
 
         let mut shell = open_captured_keys(&files, &mut buffers);
@@ -2718,6 +2753,7 @@ mod tests {
             &files.paths[..1],
         );
         assert!(shell.get_capture().is_none());
+        assert_eq!(shell.tabs.len(), 3);
         let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
         shell.apply_shell_action(first_tab, 1280, 800);
         assert_keys_released(&mut shell, &mut buffers);
@@ -2730,13 +2766,118 @@ mod tests {
             &[files.directory.join("missing.nak")],
         );
         assert_keys_released(&mut shell, &mut buffers);
+    }
 
+    // Catches a press on another pane, on the bar or on a tab pill that ends the capture or reaches the shell, and a hover that the shell lights under the hidden pointer when F12 opens the DevTools over the point of entry.
+    #[test]
+    fn presses_and_moves_anywhere_in_the_window_stay_with_the_captured_guest() {
+        let files = GuestFiles::write("capture_presses", 1);
+        let mut buffers = FrameBuffers::new();
         let mut shell = open_captured_keys(&files, &mut buffers);
         let pill = find_shell_rect(&shell, id_idx(TAB_ID_NAME, shell.tabs[1].serial)).unwrap();
         let [x, y] = [pill.x + pill.w / 2, pill.y + pill.h / 2];
-        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
-        assert!(shell.apply_mouse_button(MouseButton::Middle, true, 1280, 800));
-        assert_keys_released(&mut shell, &mut buffers);
+        assert!(!shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y))));
+        assert!(!shell.apply_mouse_button(MouseButton::Middle, true, 1280, 800));
+        click_at(&mut shell, &mut buffers, 960, 400);
+        click_at(&mut shell, &mut buffers, 640, i32::from(BAR_HEIGHT / 2));
+        buffers.draw(&mut shell);
+        assert!(shell.get_capture().is_some());
+        assert_eq!(shell.tabs.len(), 2);
+        assert_eq!(
+            read_shown_status_flags(shell.get_view(0)),
+            FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FORWARD
+        );
+
+        let mut shell = open_workspace_guest(&files, "keys");
+        buffers.draw(&mut shell);
+        click_at(&mut shell, &mut buffers, 1000, 600);
+        assert!(shell.get_capture().is_some());
+        shell.apply_shell_action(DEVTOOLS, 1280, 800);
+        buffers.draw(&mut shell);
+        assert_eq!(shell.shell_hot_id, 0);
+    }
+
+    // Catches motion that reaches the guest twice or never, a pointer position or -1 handed to a captured guest as motion, a fraction of a count that is lost, a frame requested for every raw event, motion past the i16 range that wraps, motion that reaches a guest without the capture, and an exit that gives back no pointer or one that left the window.
+    #[test]
+    fn the_mouse_motion_reaches_the_captured_guest_once_in_whole_counts() {
+        let files = GuestFiles::write("capture_motion", 1);
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_captured_keys(&files, &mut buffers);
+        assert_eq!(read_frame_motion(&shell), [0, 0]);
+        assert!(shell.record_mouse_motion(3.5, -2.0));
+        assert!(!shell.record_mouse_motion(1.0, 0.0));
+        buffers.draw(&mut shell);
+        assert_eq!(read_frame_motion(&shell), [4, -2]);
+        apply_key(&mut shell, KeyCode::KeyS, true);
+        buffers.draw(&mut shell);
+        assert_eq!(
+            read_shown_status_flags(shell.get_view(0)),
+            FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FORWARD | FRAME_BUTTON_BACKWARD
+        );
+        assert_eq!(read_frame_motion(&shell), [0, 0]);
+        assert!(shell.record_mouse_motion(0.5, 0.0));
+        assert!(!shell.record_mouse_motion(40_000.0, 0.0));
+        buffers.draw(&mut shell);
+        assert_eq!(read_frame_motion(&shell), [i16::MAX, 0]);
+
+        assert!(shell.apply_focus_loss());
+        assert!(!shell.record_mouse_motion(5.0, 5.0));
+        buffers.draw(&mut shell);
+        let rect = shell.calculate_view_rects()[0];
+        let entry = [320 - rect.min_x, 400 - rect.min_y].map(|axis| axis as i16);
+        assert_eq!(read_frame_motion(&shell), entry);
+
+        let mut shell = open_captured_keys(&files, &mut buffers);
+        assert!(!shell.record_pointer_left());
+        assert!(shell.apply_focus_loss());
+        buffers.draw(&mut shell);
+        assert_eq!(read_frame_motion(&shell), [NO_POINTER, NO_POINTER]);
+    }
+
+    // Catches a second notch lost to a guest that reads the edges of the mask, a lit wheel button that stays on screen in a guest that asks for no redraw, a fraction of a notch that is lost, a touchpad scroll that changes no weapon, and a notch under a held R that keeps the frames coming forever.
+    #[test]
+    fn each_wheel_notch_reaches_the_captured_guest_as_one_press_and_release() {
+        let files = GuestFiles::write("capture_wheel", 1);
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_captured_keys(&files, &mut buffers);
+        let held = FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FORWARD;
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -2.0)));
+        for shown in [FRAME_BUTTON_NEXT_WEAPON, 0, FRAME_BUTTON_NEXT_WEAPON, 0] {
+            assert!(shell.has_redraw_request());
+            buffers.draw(&mut shell);
+            assert_eq!(read_shown_status_flags(shell.get_view(0)), held | shown);
+        }
+        assert!(!shell.has_redraw_request());
+
+        assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, 0.5)));
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 0.5)));
+        buffers.draw(&mut shell);
+        assert_eq!(
+            read_shown_status_flags(shell.get_view(0)),
+            held | FRAME_BUTTON_PREVIOUS_WEAPON
+        );
+        buffers.draw(&mut shell);
+        let notch_px = f64::from(SCROLL_LINES_PER_NOTCH * shell.scroll_line_px);
+        let swipe = PhysicalPosition::new(0.0, notch_px);
+        assert!(shell.scroll(MouseScrollDelta::PixelDelta(swipe)));
+        buffers.draw(&mut shell);
+        assert_eq!(
+            read_shown_status_flags(shell.get_view(0)),
+            held | FRAME_BUTTON_PREVIOUS_WEAPON
+        );
+        buffers.draw(&mut shell);
+
+        apply_key(&mut shell, KeyCode::KeyR, true);
+        buffers.draw(&mut shell);
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0)));
+        for _ in 0..2 {
+            assert!(shell.has_redraw_request());
+            buffers.draw(&mut shell);
+        }
+        assert!(!shell.has_redraw_request());
+        apply_key(&mut shell, KeyCode::KeyR, false);
+        buffers.draw(&mut shell);
+        assert_eq!(read_shown_status_flags(shell.get_view(0)), held);
     }
 
     // Catches a capture that outlives its guest once the guest stops running, which keeps the hint on the bar and the keys away from the shell.
@@ -3066,6 +3207,16 @@ mod tests {
         buffers.draw(shell);
         assert!(shell.get_capture().is_none());
         assert_eq!(read_shown_status_flags(shell.get_view(0)), 0);
+    }
+
+    fn read_frame_clicked_id(shell: &Shell) -> u64 {
+        let guest = shell.get_view(0).get_guest().unwrap();
+        guest.read_frame_context().clicked_id
+    }
+
+    fn read_frame_motion(shell: &Shell) -> [i16; 2] {
+        let context = shell.get_view(0).get_guest().unwrap().read_frame_context();
+        [context.mouse_x, context.mouse_y]
     }
 
     fn read_shown_status_flags(view: &View) -> u32 {

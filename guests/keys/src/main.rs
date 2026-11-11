@@ -9,7 +9,8 @@ use nak_sdk::{
     FRAME_BUTTON_YES, FrameContext, Style, Tone, Ui, id, nak_main,
 };
 
-const HINT: &str = "Click here to send the keys to this pane, and hold Esc to take them back.";
+const HINT: &str =
+    "Click here to send the keys and the mouse to this pane, and hold Esc to take them back.";
 const STATUS_FLAGS: u64 = id("status_flags");
 const BUTTONS: [Button; 16] = [
     Button::new(FRAME_BUTTON_FORWARD, "Forward (W, Up)"),
@@ -18,11 +19,14 @@ const BUTTONS: [Button; 16] = [
     Button::new(FRAME_BUTTON_STRAFE_RIGHT, "Strafe right (D)"),
     Button::new(FRAME_BUTTON_TURN_LEFT, "Turn left (Left)"),
     Button::new(FRAME_BUTTON_TURN_RIGHT, "Turn right (Right)"),
-    Button::new(FRAME_BUTTON_FIRE, "Fire (Space)"),
-    Button::new(FRAME_BUTTON_USE, "Use (E)"),
+    Button::new(FRAME_BUTTON_FIRE, "Fire (Space, left click)"),
+    Button::new(FRAME_BUTTON_USE, "Use (E, right click)"),
     Button::new(FRAME_BUTTON_RUN, "Run (Shift)"),
-    Button::new(FRAME_BUTTON_PREVIOUS_WEAPON, "Previous weapon (Q)"),
-    Button::new(FRAME_BUTTON_NEXT_WEAPON, "Next weapon (R)"),
+    Button::new(
+        FRAME_BUTTON_PREVIOUS_WEAPON,
+        "Previous weapon (Q, wheel up)",
+    ),
+    Button::new(FRAME_BUTTON_NEXT_WEAPON, "Next weapon (R, wheel down)"),
     Button::new(FRAME_BUTTON_ENTER, "Enter (Enter)"),
     Button::new(FRAME_BUTTON_MENU, "Menu (Esc)"),
     Button::new(FRAME_BUTTON_MAP, "Map (Tab)"),
@@ -76,6 +80,11 @@ fn render(ui: &mut Ui, frame: &FrameContext) {
         ui.text(
             status_flags,
             format_args!("status_flags {:#010x}", frame.status_flags),
+        );
+        let mouse = Style::new().font(14).text_color(theme.text_muted);
+        ui.text(
+            mouse,
+            format_args!("mouse_x {} mouse_y {}", frame.mouse_x, frame.mouse_y),
         );
     });
 }

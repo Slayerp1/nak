@@ -10,10 +10,10 @@ use std::time::Instant;
 use ash::vk;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::raw_window_handle::HasWindowHandle;
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorGrabMode, CursorIcon, Window, WindowId};
 
 use crate::os_startup::{self, StartupTimer};
 use crate::renderer::{FrameOutcome, Renderer, RendererError, VulkanBase};
@@ -46,6 +46,7 @@ pub struct App {
     present_mode_is_automatic: bool,
     measure_startup: bool,
     cursor: CursorIcon,
+    is_pointer_locked: bool,
     resizes: u64,
     frames_presented: u64,
     failure: Option<String>,
@@ -70,6 +71,7 @@ impl App {
             present_mode_is_automatic: present_mode.is_none(),
             measure_startup,
             cursor: CursorIcon::Default,
+            is_pointer_locked: false,
             resizes: 0,
             frames_presented: 0,
             failure: None,
@@ -139,6 +141,21 @@ impl ApplicationHandler for App {
         }
     }
 
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion {
+            delta: (delta_x, delta_y),
+        } = event
+            && self.shell.record_mouse_motion(delta_x, delta_y)
+        {
+            self.request_redraw();
+        }
+    }
+
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
         let Some(size) = self.get_window_size() else {
             return;
@@ -153,6 +170,7 @@ impl ApplicationHandler for App {
         if self.shell.release_capture_on_escape_hold(Instant::now()) {
             self.request_redraw();
         }
+        self.update_pointer_lock();
         let control_flow = self
             .shell
             .get_escape_deadline()
@@ -350,6 +368,24 @@ impl App {
         {
             self.request_redraw();
         }
+    }
+
+    // @INVARIANT The lock follows the capture from here, because the capture ends on many paths and render_frame returns early while the window is minimized
+    fn update_pointer_lock(&mut self) {
+        let has_capture = self.shell.has_capture();
+        let Some(window) = &self.window else {
+            return;
+        };
+        if has_capture == self.is_pointer_locked {
+            return;
+        }
+        if !has_capture {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+        } else if window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
+            let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+        }
+        window.set_cursor_visible(!has_capture);
+        self.is_pointer_locked = has_capture;
     }
 
     fn open_dropped_file(&mut self, path: &Path) {

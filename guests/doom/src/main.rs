@@ -3,6 +3,7 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_int, c_uchar, c_uint};
+use core::mem;
 use core::slice;
 
 use nak_sdk::{
@@ -63,6 +64,9 @@ const KEY_RING_CAPACITY: usize = 64;
 const CLOCK_BASE_MS: u32 = 1_000;
 const TICS_PER_SECOND: c_int = 35;
 const GS_LEVEL: c_int = 0;
+const MOUSE_TURN_NUMERATOR: c_int = 5;
+const MOUSE_TURN_DENOMINATOR: c_int = 4;
+const MAX_MOUSE_TURN_PER_TIC: c_int = 2048;
 const KEY_RIGHTARROW: u8 = 0xAE; // Right arrow
 const KEY_LEFTARROW: u8 = 0xAC; // Left arrow
 const KEY_UPARROW: u8 = 0xAD; // W and Up arrow
@@ -104,6 +108,7 @@ static GAME: Global<Game> = Global::new(Game {
     owes_display: false,
     last_tic: 0,
     status_flags: 0,
+    motion_x: 0,
     draw_rate: DrawRate {
         started_us: None,
         drawn_at_start: 0,
@@ -137,6 +142,7 @@ unsafe extern "C" {
     fn nak_doom_start_wipe();
     fn nak_doom_end_wipe();
     fn nak_doom_step_wipe();
+    fn nak_doom_post_mouse();
     fn I_StartFrame();
     fn TryRunTics();
     fn D_Display();
@@ -148,12 +154,14 @@ unsafe extern "C" {
     static mut nak_doom_exit_status: c_int;
     static mut nak_doom_tic: c_int;
     static mut nak_doom_wipe_done: c_int;
+    static mut nak_doom_mouse_x: c_int;
     static mut DG_ScreenBuffer: *const u8;
     static mut colors: [u32; PALETTE_COLORS];
     static mut palette_changed: c_uint;
     static mut gamestate: c_int;
     static mut wipegamestate: c_int;
     static mut demoplayback: c_uint;
+    static mut menuactive: c_uint;
     static mut precache: c_uint;
     static mut key_prevweapon: c_int;
     static mut key_nextweapon: c_int;
@@ -226,7 +234,7 @@ fn render(ui: &mut Ui, frame: &FrameContext) {
     let game = unsafe { &mut *GAME.as_ptr() };
     if game.stop.is_none() {
         unsafe { (*CLOCK.as_ptr()).now_ms = (frame.timestamp_us / 1000) as u32 };
-        if unsafe { advance_game(game, frame.status_flags) }.is_none() {
+        if unsafe { advance_game(game, frame) }.is_none() {
             game.stop = Some(if unsafe { nak_doom_exit_status } == 0 {
                 Stop::Quit
             } else {
@@ -248,8 +256,9 @@ fn run_doom(call: unsafe extern "C" fn()) -> Option<()> {
     (unsafe { nak_doom_guard(call) } == 0).then_some(())
 }
 
-unsafe fn advance_game(game: &mut Game, status_flags: u32) -> Option<()> {
+unsafe fn advance_game(game: &mut Game, frame: &FrameContext) -> Option<()> {
     unsafe {
+        let status_flags = frame.status_flags;
         queue_button_changes(game.status_flags, status_flags);
         let had_capture = game.status_flags & FRAME_STATUS_HAS_CAPTURE != 0;
         let has_capture = status_flags & FRAME_STATUS_HAS_CAPTURE != 0;
@@ -257,6 +266,12 @@ unsafe fn advance_game(game: &mut Game, status_flags: u32) -> Option<()> {
             game.owes_pause = had_capture;
         }
         game.status_flags = status_flags;
+        game.motion_x = if has_capture {
+            game.motion_x
+                .saturating_add(c_int::from(frame.mouse_x) * MOUSE_TURN_NUMERATOR)
+        } else {
+            0
+        };
         if (*CLOCK.as_ptr()).is_initializing {
             key_prevweapon = c_int::from(KEY_PREVIOUS_WEAPON);
             key_nextweapon = c_int::from(KEY_NEXT_WEAPON);
@@ -276,6 +291,7 @@ unsafe fn advance_game(game: &mut Game, status_flags: u32) -> Option<()> {
             return Some(());
         }
         game.last_tic = nak_doom_tic;
+        let motion_x = mem::take(&mut game.motion_x);
         if game.is_wiping {
             run_doom(nak_doom_step_wipe)?;
             game.is_wiping = nak_doom_wipe_done == 0;
@@ -283,6 +299,15 @@ unsafe fn advance_game(game: &mut Game, status_flags: u32) -> Option<()> {
             return run_doom(I_FinishUpdate);
         }
         run_doom(I_StartFrame)?;
+        // @INVARIANT G_Responder assigns the mouse motion, so the motion of every call since the last tic reaches DOOM as one event, and angleturn is a short that the limit keeps from wrapping
+        if gamestate == GS_LEVEL && menuactive == 0 {
+            let turn = motion_x / MOUSE_TURN_DENOMINATOR;
+            game.motion_x = motion_x % MOUSE_TURN_DENOMINATOR;
+            if turn != 0 {
+                nak_doom_mouse_x = turn.clamp(-MAX_MOUSE_TURN_PER_TIC, MAX_MOUSE_TURN_PER_TIC);
+                run_doom(nak_doom_post_mouse)?;
+            }
+        }
         run_doom(TryRunTics)?;
         // @INVARIANT A tic that opened a file saved, loaded or listed the saved games, and its drawing waits for the next render so the two costs never share one fuel budget
         if libc::take_file_opened() {
@@ -496,6 +521,7 @@ struct Game {
     owes_display: bool,
     last_tic: c_int,
     status_flags: u32,
+    motion_x: c_int,
     draw_rate: DrawRate,
 }
 

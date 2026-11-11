@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+#[cfg(windows)]
+use std::time::Duration;
 use std::time::Instant;
 
 use ash::vk;
@@ -21,6 +23,10 @@ use crate::view::calculate_elapsed_us;
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
 const TRANSITION_FRAMES: u64 = 3;
 const DEFAULT_PRESENT_MODE: vk::PresentModeKHR = vk::PresentModeKHR::MAILBOX;
+#[cfg(windows)]
+const DEFAULT_REFRESH_PERIOD: Duration = Duration::from_nanos(16_666_667);
+#[cfg(windows)]
+const NANOS_PER_MILLIHERTZ_PERIOD: u64 = 1_000_000_000_000;
 
 pub struct VulkanStartup {
     pub base: Result<VulkanBase, RendererError>,
@@ -97,9 +103,9 @@ impl ApplicationHandler for App {
                     renderer.mark_swapchain_stale();
                 }
                 // @PERF The frame is drawn inside the size message because request_redraw is a WM_PAINT that waits for an empty queue and the DWM stretches the previous frame until then
-                self.draw(event_loop);
+                self.draw(event_loop, false);
             }
-            WindowEvent::RedrawRequested => self.draw(event_loop),
+            WindowEvent::RedrawRequested => self.draw(event_loop, true),
             WindowEvent::CursorMoved { position, .. } => {
                 if self.shell.record_pointer(position) {
                     self.request_redraw();
@@ -191,7 +197,7 @@ impl App {
         self.window = Some(window);
         self.renderer = Some(renderer);
 
-        self.draw(event_loop);
+        self.draw(event_loop, false);
         if event_loop.exiting() {
             return Ok(());
         }
@@ -216,13 +222,17 @@ impl App {
         Ok(Arc::new(window))
     }
 
-    fn draw(&mut self, event_loop: &ActiveEventLoop) {
-        if let Err(message) = self.render_frame(event_loop) {
+    fn draw(&mut self, event_loop: &ActiveEventLoop, is_redraw: bool) {
+        if let Err(message) = self.render_frame(event_loop, is_redraw) {
             self.fail(event_loop, message);
         }
     }
 
-    fn render_frame(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+    fn render_frame(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        #[cfg_attr(target_os = "linux", expect(unused_variables))] is_redraw: bool,
+    ) -> Result<(), String> {
         let frame_started = Instant::now();
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
@@ -254,12 +264,27 @@ impl App {
             renderer.cycle_present_mode();
             window.request_redraw();
         }
+        #[cfg(target_os = "linux")]
         if self.present_mode_is_automatic && self.shell.has_redraw_request() {
             renderer.set_present_mode(vk::PresentModeKHR::FIFO);
             self.present_mode_is_automatic = false;
         }
         let present_mode = renderer.get_present_mode_name();
         let frame_us = calculate_elapsed_us(frame_started) - wait_us;
+        // @INVARIANT On Windows the host paces redraws on MAILBOX with DwmFlush and asks for no FIFO swapchain even when DwmFlush fails, because one FIFO swapchain moves the window to the DXGI present path for every later mode and the picture freezes there after resizes
+        #[cfg(windows)]
+        let wait_us = if is_redraw
+            && self.present_mode_is_automatic
+            && self.shell.has_redraw_request()
+            && matches!(outcome, FrameOutcome::Presented)
+            && !renderer.has_fifo_swapchain()
+        {
+            let composition_started = Instant::now();
+            os_startup::wait_for_composition(frame_started, self.calculate_refresh_period());
+            wait_us + calculate_elapsed_us(composition_started)
+        } else {
+            wait_us
+        };
         match outcome {
             FrameOutcome::Presented => self.finish_presented_frame(event_loop),
             FrameOutcome::SwapchainOutOfDate => self.request_redraw(),
@@ -351,6 +376,18 @@ impl App {
 
     fn get_window_size(&self) -> Option<PhysicalSize<u32>> {
         self.window.as_ref().map(|window| window.inner_size())
+    }
+
+    #[cfg(windows)]
+    fn calculate_refresh_period(&self) -> Duration {
+        self.window
+            .as_ref()
+            .and_then(|window| window.current_monitor())
+            .and_then(|monitor| monitor.refresh_rate_millihertz())
+            .filter(|&millihertz| millihertz != 0)
+            .map_or(DEFAULT_REFRESH_PERIOD, |millihertz| {
+                Duration::from_nanos(NANOS_PER_MILLIHERTZ_PERIOD / u64::from(millihertz))
+            })
     }
 
     fn set_transitions_disabled(&self, disabled: bool) {

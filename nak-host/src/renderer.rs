@@ -532,6 +532,10 @@ impl Renderer {
         }
     }
 
+    pub fn has_fifo_swapchain(&self) -> bool {
+        self.swapchain_present_mode == vk::PresentModeKHR::FIFO
+    }
+
     pub fn begin_frame(&mut self) -> Result<Option<FrameSlot<'_>>, RendererError> {
         if self.swapchain_is_stale {
             self.recreate_swapchain()?;

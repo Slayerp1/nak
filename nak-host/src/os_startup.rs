@@ -4,6 +4,8 @@ use std::time::Instant;
 use winit::dpi::PhysicalPosition;
 use winit::raw_window_handle::RawWindowHandle;
 
+#[cfg(windows)]
+pub use os::wait_for_composition;
 pub use os::{read_clipboard, show_failure, write_clipboard};
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -98,11 +100,12 @@ unsafe fn disable_implicit_vulkan_layers() {
 mod os {
     use std::ptr;
     use std::slice;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use windows_sys::Win32::Foundation::{FILETIME, GlobalFree, POINT};
     use windows_sys::Win32::Graphics::Dwm::{
-        DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+        DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::System::DataExchange::{
@@ -121,6 +124,7 @@ mod os {
     const CF_UNICODETEXT: u32 = 13;
     const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
     const FILETIME_TICKS_PER_MS: f64 = 10_000.0;
+    const SHORTEST_COMPOSITION_WAIT: Duration = Duration::from_millis(1);
 
     #[cfg(not(debug_assertions))]
     pub fn show_failure(message: &str) {
@@ -182,6 +186,15 @@ mod os {
             });
             CloseClipboard();
             text
+        }
+    }
+
+    pub fn wait_for_composition(frame_started: Instant, period: Duration) {
+        let flush_started = Instant::now();
+        // @SAFETY DwmFlush takes no arguments and only blocks the calling thread until the DWM composes the next frame
+        let flushed = unsafe { DwmFlush() } >= 0;
+        if !flushed || flush_started.elapsed() < SHORTEST_COMPOSITION_WAIT {
+            thread::sleep(period.saturating_sub(frame_started.elapsed()));
         }
     }
 

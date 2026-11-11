@@ -119,31 +119,9 @@ impl ApplicationHandler for App {
                     self.request_redraw();
                 }
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } => {
-                self.shell.record_click();
-                self.request_redraw();
-            }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Middle,
-                ..
-            } => self.close_tab_under_pointer(),
-            WindowEvent::MouseInput {
-                state: ElementState::Released,
-                button: MouseButton::Left,
-                ..
-            } => {
-                if self.shell.end_drag() {
-                    self.request_redraw();
-                }
-            }
+            WindowEvent::MouseInput { state, button, .. } => self.apply_mouse_button(button, state),
             WindowEvent::Focused(false) => {
-                let ended_drag = self.shell.end_drag();
-                if self.shell.release_capture() || ended_drag {
+                if self.shell.apply_focus_loss() {
                     self.request_redraw();
                 }
             }
@@ -361,11 +339,15 @@ impl App {
         }
     }
 
-    fn close_tab_under_pointer(&mut self) {
+    fn apply_mouse_button(&mut self, button: MouseButton, state: ElementState) {
         let Some(size) = self.get_window_size() else {
             return;
         };
-        if self.shell.close_tab_under_pointer(size.width, size.height) {
+        let is_pressed = state.is_pressed();
+        if self
+            .shell
+            .apply_mouse_button(button, is_pressed, size.width, size.height)
+        {
             self.request_redraw();
         }
     }

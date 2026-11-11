@@ -5,10 +5,10 @@ use std::mem;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use winit::dpi::PhysicalPosition;
-use winit::event::{KeyEvent, MouseScrollDelta};
+use winit::event::{KeyEvent, MouseButton, MouseScrollDelta};
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
@@ -24,17 +24,13 @@ use crate::pages::HostPage;
 use crate::renderer::FrameSlot;
 use crate::view::{FrameTimings, Guest, View, calculate_elapsed_us};
 use address::AddressEdit;
+use capture::Capture;
 use devtools::{
     DEVTOOLS_TABS, DevTools, DevToolsTab, InspectedElement, PRESENT_MODE, write_devtools,
     write_inspector_boxes,
 };
 use nak_abi::{
-    FRAME_BUTTON_BACKWARD, FRAME_BUTTON_ENTER, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD,
-    FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
-    FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
-    FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
-    FRAME_BUTTON_YES, FRAME_STATUS_HAS_CAPTURE, FrameContext, GpuPrimitive, ICON_CLOSE,
-    ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT,
+    FrameContext, GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT,
 };
 use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, PILL_MIN_WIDTH, Style, TEXT_FIELD_PADDING,
@@ -43,6 +39,7 @@ use nak_ui::{
 use tab::Tab;
 
 mod address;
+mod capture;
 mod devtools;
 mod tab;
 
@@ -73,7 +70,6 @@ const SCROLL_FONT_PX: u16 = 16;
 const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
 const SHELL_PRIMITIVES: usize = 16384;
 const CAPTURE_HINT: &str = "Hold Esc to release the keys";
-const ESCAPE_HOLD: Duration = Duration::from_millis(600);
 const TAB_ID_NAME: &str = "tab";
 const TAB_CLOSE_ID_NAME: &str = "tab_close";
 const RELOAD_VIEW_ID_NAME: &str = "reload_view";
@@ -112,30 +108,6 @@ const EXIT_FRAME: ShellFrame = ShellFrame {
     cursor: CursorIcon::Default,
     cycle_present_mode: false,
 };
-// @INVARIANT KeyCode names the physical key, so W A S D stay on the same keys under a Greek or an AZERTY layout
-const BUTTON_KEYS: [ButtonKey; 19] = [
-    ButtonKey::new(KeyCode::KeyW, FRAME_BUTTON_FORWARD),
-    ButtonKey::new(KeyCode::ArrowUp, FRAME_BUTTON_FORWARD),
-    ButtonKey::new(KeyCode::KeyS, FRAME_BUTTON_BACKWARD),
-    ButtonKey::new(KeyCode::ArrowDown, FRAME_BUTTON_BACKWARD),
-    ButtonKey::new(KeyCode::KeyA, FRAME_BUTTON_STRAFE_LEFT),
-    ButtonKey::new(KeyCode::KeyD, FRAME_BUTTON_STRAFE_RIGHT),
-    ButtonKey::new(KeyCode::ArrowLeft, FRAME_BUTTON_TURN_LEFT),
-    ButtonKey::new(KeyCode::ArrowRight, FRAME_BUTTON_TURN_RIGHT),
-    ButtonKey::new(KeyCode::Space, FRAME_BUTTON_FIRE),
-    ButtonKey::new(KeyCode::KeyE, FRAME_BUTTON_USE),
-    ButtonKey::new(KeyCode::ShiftLeft, FRAME_BUTTON_RUN),
-    ButtonKey::new(KeyCode::ShiftRight, FRAME_BUTTON_RUN),
-    ButtonKey::new(KeyCode::KeyQ, FRAME_BUTTON_PREVIOUS_WEAPON),
-    ButtonKey::new(KeyCode::KeyR, FRAME_BUTTON_NEXT_WEAPON),
-    ButtonKey::new(KeyCode::Enter, FRAME_BUTTON_ENTER),
-    ButtonKey::new(KeyCode::Escape, FRAME_BUTTON_MENU),
-    ButtonKey::new(KeyCode::Tab, FRAME_BUTTON_MAP),
-    ButtonKey::new(KeyCode::KeyY, FRAME_BUTTON_YES),
-    ButtonKey::new(KeyCode::Backspace, FRAME_BUTTON_MENU_BACK),
-];
-const _: () = assert!(BUTTON_KEYS.len() <= u32::BITS as usize);
-
 pub struct ShellFrame {
     pub primitive_count: usize,
     pub exit_requested: bool,
@@ -150,8 +122,7 @@ pub struct Shell {
     shell_solver: LayoutSolver,
     input: WindowInput,
     modifiers: ModifiersState,
-    address_edit: Option<AddressEdit>,
-    capture: Option<KeyCapture>,
+    mode: Mode,
     revealed_view: Option<usize>,
     exit_requested: bool,
     menu_visible: bool,
@@ -161,7 +132,6 @@ pub struct Shell {
     shell_hot_id: u64,
     pointer_view: Option<usize>,
     body_rect: ClipRect,
-    drag: Option<Drag>,
     shell_selection: Option<TextSelection>,
     scroll_line_px: f32,
     load_sender: Sender<LoadResult>,
@@ -180,13 +150,13 @@ impl Shell {
             input: WindowInput {
                 mouse_x: NO_POINTER,
                 mouse_y: NO_POINTER,
-                pending_click: false,
+                clicked_shell_id: 0,
+                clicked_view: None,
                 pending_shell_change: false,
                 pending_drop: false,
             },
             modifiers: ModifiersState::default(),
-            address_edit: None,
-            capture: None,
+            mode: Mode::Idle,
             revealed_view: None,
             exit_requested: false,
             menu_visible: false,
@@ -196,7 +166,6 @@ impl Shell {
             shell_hot_id: 0,
             pointer_view: None,
             body_rect: ClipRect::default(),
-            drag: None,
             shell_selection: None,
             scroll_line_px: Atlas::new_empty().line_height(SCROLL_FONT_PX) as f32,
             load_sender,
@@ -258,40 +227,23 @@ impl Shell {
     }
 
     pub fn render_frame(&mut self, slot: &mut FrameSlot<'_>) -> Result<ShellFrame, String> {
+        if self.exit_requested {
+            return Ok(EXIT_FRAME);
+        }
         let window_w = slot.viewport_w;
         let window_h = slot.viewport_h;
         self.input.pending_drop = false;
         self.body_rect = calculate_body_rect(window_w, window_h);
         self.shell_hot_id = self.find_shell_hot_id();
-        let clicked = mem::take(&mut self.input.pending_click);
-        let shell_clicked_id = if clicked { self.shell_hot_id } else { 0 };
-        if clicked {
-            self.dismiss_on_press(shell_clicked_id);
-        }
-        let clicked_action = if self.is_active_address(shell_clicked_id)
-            && self.address_edit.is_some()
-        {
-            self.place_address_caret(self.modifiers.shift_key());
-            false
-        } else {
-            shell_clicked_id != 0 && self.apply_shell_action(shell_clicked_id, window_w, window_h)
-        };
-        if self.exit_requested {
-            return Ok(EXIT_FRAME);
-        }
-        let key_action = mem::take(&mut self.input.pending_shell_change);
-        let rerun_us = if clicked_action || key_action {
+        let rerun_us = if mem::take(&mut self.input.pending_shell_change) {
             self.solve_shell_hit_test(window_w, window_h)?
         } else {
             0.0
         };
+        let clicked_shell_id = mem::take(&mut self.input.clicked_shell_id);
+        let clicked_view = self.input.clicked_view.take();
         let pointer_view = self.find_pointer_view(self.shell_hot_id);
         self.pointer_view = pointer_view;
-        let view_clicked = clicked && shell_clicked_id == 0;
-        if view_clicked && let Some(index) = pointer_view {
-            self.get_tab_mut().active_view = index;
-        }
-        let enters_capture = view_clicked && self.enter_capture(pointer_view);
 
         let rects = self.calculate_view_rects();
         let view_capacity = slot.primitives.len() - SHELL_PRIMITIVES;
@@ -305,12 +257,15 @@ impl Shell {
         self.devtools.timings.views = view_count;
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
             let has_pointer = pointer_view == Some(index);
+            let clicked_id = clicked_view
+                .filter(|click| click.view_index == index)
+                .map(|click| click.clicked_id);
             let solved = self.update_view(
                 index,
                 view_rect,
                 has_pointer,
                 index == active_view,
-                view_clicked && has_pointer && !enters_capture,
+                clicked_id,
                 &mut atlas,
                 &mut slot.primitives[view_primitives..view_capacity],
             );
@@ -321,7 +276,7 @@ impl Shell {
         self.update_inspected_element();
 
         let shell_started = Instant::now();
-        self.build_shell_ui(window_w, shell_clicked_id);
+        self.build_shell_ui(window_w, clicked_shell_id);
         let shell_solved =
             self.solve_shell(window_w, window_h, &mut slot.primitives[view_primitives..])?;
         self.shell_hot_id = shell_solved.hot_id;
@@ -368,18 +323,20 @@ impl Shell {
         }
         self.input.mouse_x = mouse_x;
         self.input.mouse_y = mouse_y;
-        match self.drag {
-            Some(Drag::Divider(divider)) => return self.move_divider(divider),
-            Some(Drag::Scrollbar {
+        match self.mode {
+            Mode::Dragging(Drag::Divider(divider)) => return self.move_divider(divider),
+            Mode::Dragging(Drag::Scrollbar {
                 view_index,
                 start_y,
                 start_scroll_y,
             }) => return self.move_scroll_thumb(view_index, start_y, start_scroll_y),
-            Some(Drag::Address) => return self.place_address_caret(true),
-            Some(Drag::Text { view_index }) => {
+            Mode::Dragging(Drag::Text { view_index }) => {
                 return self.select_text_to_pointer(view_index, false);
             }
-            None => {}
+            Mode::EditingAddress {
+                is_dragging: true, ..
+            } => return self.place_address_caret(true),
+            _ => {}
         }
         let reveal_changed = self.update_bar_reveal();
         let hover_changed = self.has_hover_changed();
@@ -393,48 +350,27 @@ impl Shell {
         self.has_hover_changed() || bar_closed
     }
 
-    pub fn record_click(&mut self) {
-        let shell_hot_id = self.find_shell_hot_id();
-        if [DIVIDER_X, DIVIDER_Y].contains(&shell_hot_id) {
-            self.drag = Some(Drag::Divider(shell_hot_id));
-            self.dismiss_on_press(shell_hot_id);
-            return;
+    pub fn apply_mouse_button(
+        &mut self,
+        button: MouseButton,
+        is_pressed: bool,
+        window_w: u32,
+        window_h: u32,
+    ) -> bool {
+        match (button, is_pressed) {
+            (MouseButton::Left, true) => {
+                self.press_left_button(window_w, window_h);
+                true
+            }
+            (MouseButton::Left, false) => self.end_drag(),
+            (MouseButton::Middle, true) => self.close_tab_under_pointer(window_w, window_h),
+            _ => false,
         }
-        if let Some(view_index) = self.find_view_index(SCROLLBAR_ID_NAME, shell_hot_id) {
-            self.start_scrollbar_drag(view_index);
-            self.dismiss_on_press(shell_hot_id);
-            return;
-        }
-        let view_index = self.find_pointer_view(shell_hot_id);
-        if view_index.is_some() {
-            self.clear_text_selections();
-        }
-        self.drag = if self.is_active_address(shell_hot_id) && self.address_edit.is_some() {
-            Some(Drag::Address)
-        } else {
-            self.select_text_to_pointer(view_index, true)
-                .then_some(Drag::Text { view_index })
-        };
-        self.input.pending_click = true;
     }
 
-    pub fn close_tab_under_pointer(&mut self, window_w: u32, window_h: u32) -> bool {
-        let shell_hot_id = self.find_shell_hot_id();
-        let Some(index) = self
-            .find_tab_index(TAB_CLOSE_ID_NAME, shell_hot_id)
-            .or_else(|| self.find_tab_index(TAB_ID_NAME, shell_hot_id))
-        else {
-            return false;
-        };
-        self.capture = None;
-        let close_id = id_idx(TAB_CLOSE_ID_NAME, self.tabs[index].serial);
-        self.apply_shell_action(close_id, window_w, window_h);
-        self.input.pending_shell_change = true;
-        true
-    }
-
-    pub fn end_drag(&mut self) -> bool {
-        self.drag.take().is_some()
+    pub fn apply_focus_loss(&mut self) -> bool {
+        let ended_drag = self.end_drag();
+        self.release_capture() || ended_drag
     }
 
     pub fn record_modifiers(&mut self, modifiers: ModifiersState) {
@@ -466,7 +402,8 @@ impl Shell {
     }
 
     pub fn apply_key_press(&mut self, event: &KeyEvent, window_w: u32, window_h: u32) -> bool {
-        if self.capture.is_some() && event.logical_key != Key::Named(NamedKey::F12) {
+        if matches!(self.mode, Mode::Captured(_)) && event.logical_key != Key::Named(NamedKey::F12)
+        {
             return self.apply_captured_key(event.physical_key, true, event.repeat);
         }
         let is_shortcut = self.modifiers.control_key() && !self.modifiers.alt_key();
@@ -480,15 +417,15 @@ impl Shell {
             self.apply_shell_action(id, window_w, window_h)
         } else {
             match &event.logical_key {
-                Key::Named(NamedKey::Enter) if self.address_edit.is_some() => {
+                Key::Named(NamedKey::Enter) if self.get_address_edit().is_some() => {
                     self.open_address(window_w, window_h);
                     true
                 }
                 Key::Named(NamedKey::Escape)
-                    if self.menu_visible || self.address_edit.is_some() =>
+                    if self.menu_visible || self.get_address_edit().is_some() =>
                 {
                     self.menu_visible = false;
-                    self.address_edit = None;
+                    self.close_address_edit();
                     true
                 }
                 _ => false,
@@ -506,7 +443,11 @@ impl Shell {
     }
 
     pub fn release_capture(&mut self) -> bool {
-        self.capture.take().is_some()
+        let is_captured = matches!(self.mode, Mode::Captured(_));
+        if is_captured {
+            self.mode = Mode::Idle;
+        }
+        is_captured
     }
 
     pub fn release_capture_on_escape_hold(&mut self, now: Instant) -> bool {
@@ -516,14 +457,14 @@ impl Shell {
     }
 
     pub fn get_escape_deadline(&self) -> Option<Instant> {
-        self.capture.as_ref()?.escape_deadline
+        self.get_capture()?.escape_deadline
     }
 
     pub fn open_dropped_file(&mut self, path: &Path, window_w: u32, window_h: u32) {
         let is_first_file = !mem::replace(&mut self.input.pending_drop, true);
         self.input.pending_shell_change = true;
         self.revealed_view = None;
-        self.capture = None;
+        self.release_capture();
         self.body_rect = calculate_body_rect(window_w, window_h);
         let body_rect = self.body_rect;
         let mouse_x = i32::from(self.input.mouse_x);
@@ -533,7 +474,7 @@ impl Shell {
             return;
         }
         if is_first_file {
-            self.address_edit = None;
+            self.close_address_edit();
         }
         let tab = self.get_tab_mut();
         let index = if is_first_file {
@@ -579,6 +520,27 @@ impl Shell {
         &mut self.get_tab_mut().views[index]
     }
 
+    fn get_address_edit(&self) -> Option<&AddressEdit> {
+        match &self.mode {
+            Mode::EditingAddress { edit, .. } => Some(edit),
+            _ => None,
+        }
+    }
+
+    fn get_address_edit_mut(&mut self) -> Option<&mut AddressEdit> {
+        match &mut self.mode {
+            Mode::EditingAddress { edit, .. } => Some(edit),
+            _ => None,
+        }
+    }
+
+    fn get_capture(&self) -> Option<&Capture> {
+        match &self.mode {
+            Mode::Captured(capture) => Some(capture),
+            _ => None,
+        }
+    }
+
     fn render_view_opening_frame(&mut self, index: usize, window_w: u32, window_h: u32) {
         self.devtools.inspected_element = None;
         self.body_rect = calculate_body_rect(window_w, window_h);
@@ -619,7 +581,7 @@ impl Shell {
         view_rect: ClipRect,
         has_pointer: bool,
         is_active: bool,
-        clicked: bool,
+        clicked_id: Option<u64>,
         atlas: &mut Atlas,
         primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
@@ -630,11 +592,11 @@ impl Shell {
         let redraws = self.honors_redraw(index) && !view.has_unsolved_frame();
         let input_changed =
             view_hot_id != view.input.hot_id || status_flags != view.input.status_flags;
-        if (clicked || input_changed || redraws) && view.is_running() {
+        if (clicked_id.is_some() || input_changed || redraws) && view.is_running() {
             let input = &mut self.get_view_mut(index).input;
             input.hot_id = view_hot_id;
             input.status_flags = status_flags;
-            let clicked_id = if clicked { view_hot_id } else { 0 };
+            let clicked_id = clicked_id.unwrap_or(0);
             rendered = Some(self.render_view(index, view_rect, has_pointer, clicked_id));
         }
         let mark = atlas.mark();
@@ -775,10 +737,9 @@ impl Shell {
         let atlas = Atlas::new_empty();
         // @INVARIANT The field rect comes from the previous layout, so it is read before begin_host_frame clears the solver
         let address_rect = self
-            .address_edit
-            .as_ref()
+            .get_address_edit()
             .and_then(|_| self.find_address_rect());
-        if let Some(edit) = &mut self.address_edit {
+        if let Some(edit) = self.get_address_edit_mut() {
             edit.clamp_visible_start(address_rect, &atlas);
         }
         let view_rects = self.calculate_view_rects();
@@ -788,21 +749,30 @@ impl Shell {
         let tab = &tabs[active];
         let body_rect = self.body_rect;
         let pane_rects = tab.calculate_pane_rects(body_rect);
-        let highlighted_divider = match self.drag {
-            Some(Drag::Divider(divider)) => divider,
-            Some(_) => 0,
-            None => self.shell_hot_id,
+        let highlighted_divider = match self.mode {
+            Mode::Dragging(Drag::Divider(divider)) => divider,
+            Mode::Dragging(_)
+            | Mode::EditingAddress {
+                is_dragging: true, ..
+            } => 0,
+            _ => self.shell_hot_id,
         };
-        let scrolled_view = match self.drag {
-            Some(Drag::Scrollbar { view_index, .. }) => Some(view_index),
-            Some(_) => None,
-            None => self.find_view_index(SCROLLBAR_ID_NAME, self.shell_hot_id),
+        let scrolled_view = match self.mode {
+            Mode::Dragging(Drag::Scrollbar { view_index, .. }) => Some(view_index),
+            Mode::Dragging(_)
+            | Mode::EditingAddress {
+                is_dragging: true, ..
+            } => None,
+            _ => self.find_view_index(SCROLLBAR_ID_NAME, self.shell_hot_id),
         };
-        let edited = self.address_edit.as_ref().map(|edit| EditedAddress {
-            visible_text: edit.get_visible_text(),
-            cursor: edit.measure_cursor(&atlas),
-        });
-        let capture_hint_w = self.capture.is_some().then(|| {
+        let edited = match &self.mode {
+            Mode::EditingAddress { edit, .. } => Some(EditedAddress {
+                visible_text: edit.get_visible_text(),
+                cursor: edit.measure_cursor(&atlas),
+            }),
+            _ => None,
+        };
+        let capture_hint_w = matches!(self.mode, Mode::Captured(_)).then(|| {
             measure_text_width(&atlas, CAPTURE_HINT, BADGE_FONT_SIZE) as u32
                 + 2 * u32::from(BADGE_PADDING_X)
         });
@@ -905,8 +875,88 @@ impl Shell {
             self.render_view_opening_frame(index, window_w, window_h);
         }
         if !added.is_empty() {
-            self.address_edit = None;
+            self.close_address_edit();
             self.focus_address();
+        }
+    }
+
+    fn press_left_button(&mut self, window_w: u32, window_h: u32) {
+        let shell_hot_id = self.find_shell_hot_id();
+        self.dismiss_on_press(shell_hot_id);
+        if [DIVIDER_X, DIVIDER_Y].contains(&shell_hot_id) {
+            self.mode = Mode::Dragging(Drag::Divider(shell_hot_id));
+            return;
+        }
+        if let Some(view_index) = self.find_view_index(SCROLLBAR_ID_NAME, shell_hot_id) {
+            self.start_scrollbar_drag(view_index);
+            return;
+        }
+        if shell_hot_id == 0 {
+            self.press_view();
+            return;
+        }
+        self.input.clicked_shell_id = shell_hot_id;
+        if self.is_active_address(shell_hot_id)
+            && let Mode::EditingAddress { is_dragging, .. } = &mut self.mode
+        {
+            *is_dragging = true;
+            self.place_address_caret(self.modifiers.shift_key());
+            return;
+        }
+        if matches!(self.mode, Mode::Idle) && self.select_text_to_pointer(None, true) {
+            self.mode = Mode::Dragging(Drag::Text { view_index: None });
+        }
+        if self.apply_shell_action(shell_hot_id, window_w, window_h) {
+            self.input.pending_shell_change = true;
+        }
+    }
+
+    fn press_view(&mut self) {
+        let view_index = self.find_pointer_view(0);
+        if let Some(index) = view_index {
+            self.clear_text_selections();
+            self.get_tab_mut().active_view = index;
+            let is_captured = matches!(self.mode, Mode::Captured(_));
+            if !is_captured && self.get_view(index).wants_capture() {
+                self.mode = Mode::Captured(Capture::new(index));
+                return;
+            }
+            self.input.clicked_view = Some(ViewClick {
+                view_index: index,
+                clicked_id: self.find_view_hot_id(index, true),
+            });
+            if is_captured {
+                return;
+            }
+        }
+        if self.select_text_to_pointer(view_index, true) {
+            self.mode = Mode::Dragging(Drag::Text { view_index });
+        }
+    }
+
+    fn close_tab_under_pointer(&mut self, window_w: u32, window_h: u32) -> bool {
+        let shell_hot_id = self.find_shell_hot_id();
+        let Some(index) = self
+            .find_tab_index(TAB_CLOSE_ID_NAME, shell_hot_id)
+            .or_else(|| self.find_tab_index(TAB_ID_NAME, shell_hot_id))
+        else {
+            return false;
+        };
+        self.release_capture();
+        let close_id = id_idx(TAB_CLOSE_ID_NAME, self.tabs[index].serial);
+        self.apply_shell_action(close_id, window_w, window_h);
+        self.input.pending_shell_change = true;
+        true
+    }
+
+    fn end_drag(&mut self) -> bool {
+        match &mut self.mode {
+            Mode::Dragging(_) => {
+                self.mode = Mode::Idle;
+                true
+            }
+            Mode::EditingAddress { is_dragging, .. } => mem::take(is_dragging),
+            _ => false,
         }
     }
 
@@ -915,15 +965,14 @@ impl Shell {
             self.input.pending_shell_change = true;
         }
         if shell_clicked_id != DISMISS_OPEN_ERROR && !self.is_active_address(shell_clicked_id) {
-            self.address_edit = None;
+            self.close_address_edit();
         }
         let pressed_view = self.find_pointer_view(shell_clicked_id);
         if self
-            .capture
-            .as_ref()
+            .get_capture()
             .is_some_and(|capture| Some(capture.view_index) != pressed_view)
         {
-            self.capture = None;
+            self.mode = Mode::Idle;
         }
     }
 
@@ -931,7 +980,7 @@ impl Shell {
         let tab = self.get_tab_mut();
         if index != tab.active_view {
             tab.active_view = index;
-            self.address_edit = None;
+            self.close_address_edit();
         }
     }
 
@@ -959,7 +1008,7 @@ impl Shell {
             view.drag_scroll_thumb(scroll_y, pointer - thumb.offset - thumb.length / 2);
         }
         let start_scroll_y = view.input.scroll_y;
-        self.drag = Some(Drag::Scrollbar {
+        self.mode = Mode::Dragging(Drag::Scrollbar {
             view_index,
             start_y,
             start_scroll_y,
@@ -988,7 +1037,7 @@ impl Shell {
     }
 
     fn open_address(&mut self, window_w: u32, window_h: u32) {
-        let Some(edit) = &self.address_edit else {
+        let Some(edit) = self.get_address_edit() else {
             return;
         };
         let opened = View::open(edit.get_text(), &self.load_sender, &self.wake);
@@ -1008,7 +1057,7 @@ impl Shell {
             Ok(view) => {
                 tab.views[index] = view;
                 tab.open_error = None;
-                self.address_edit = None;
+                self.close_address_edit();
                 self.render_view_opening_frame(index, window_w, window_h);
             }
             Err(message) => tab.open_error = Some(message),
@@ -1025,18 +1074,16 @@ impl Shell {
             self.active -= 1;
         }
         self.active = self.active.min(self.tabs.len() - 1);
-        self.address_edit = None;
+        self.mode = Mode::Idle;
         self.revealed_view = None;
         self.devtools.inspected_element = None;
-        self.drag = None;
     }
 
     fn select_tab(&mut self, index: usize) {
         if index != self.active {
             self.active = index;
-            self.address_edit = None;
+            self.mode = Mode::Idle;
             self.revealed_view = None;
-            self.drag = None;
         }
     }
 
@@ -1077,17 +1124,26 @@ impl Shell {
     }
 
     fn focus_address(&mut self) {
-        if let Some(edit) = &mut self.address_edit {
+        if let Some(edit) = self.get_address_edit_mut() {
             edit.select_all();
             return;
         }
         let address = self.get_active_view().get_address().into_owned();
-        self.address_edit = Some(AddressEdit::new(address));
+        self.mode = Mode::EditingAddress {
+            edit: AddressEdit::new(address),
+            is_dragging: false,
+        };
+    }
+
+    fn close_address_edit(&mut self) {
+        if matches!(self.mode, Mode::EditingAddress { .. }) {
+            self.mode = Mode::Idle;
+        }
     }
 
     fn edit_address(&mut self, event: &KeyEvent, is_shortcut: bool) -> bool {
         let extends_selection = self.modifiers.shift_key();
-        let Some(edit) = &mut self.address_edit else {
+        let Some(edit) = self.get_address_edit_mut() else {
             return false;
         };
         if is_shortcut && is_letter_key(event, "a", KeyCode::KeyA) {
@@ -1117,7 +1173,7 @@ impl Shell {
             return false;
         };
         let click_x = i32::from(self.input.mouse_x) - rect.x - i32::from(TEXT_FIELD_PADDING);
-        let Some(edit) = &mut self.address_edit else {
+        let Some(edit) = self.get_address_edit_mut() else {
             return false;
         };
         edit.place_caret(click_x, extends_selection, &Atlas::new_empty());
@@ -1178,7 +1234,7 @@ impl Shell {
     }
 
     fn copy_selected_text(&self) {
-        let text = match &self.address_edit {
+        let text = match self.get_address_edit() {
             Some(edit) => edit.get_selected_text().map(str::to_owned),
             None => self
                 .shell_selection
@@ -1280,7 +1336,11 @@ impl Shell {
     }
 
     fn find_pointer_view(&self, shell_hot_id: u64) -> Option<usize> {
-        if shell_hot_id != 0 || matches!(self.drag, Some(Drag::Divider(_) | Drag::Scrollbar { .. }))
+        if shell_hot_id != 0
+            || matches!(
+                self.mode,
+                Mode::Dragging(Drag::Divider(_) | Drag::Scrollbar { .. })
+            )
         {
             return None;
         }
@@ -1333,11 +1393,14 @@ impl Shell {
     }
 
     fn pick_cursor_icon(&self) -> CursorIcon {
-        let hot_id = match self.drag {
-            Some(Drag::Divider(divider)) => divider,
-            Some(Drag::Address | Drag::Text { .. }) => return CursorIcon::Text,
-            Some(Drag::Scrollbar { .. }) => return CursorIcon::Default,
-            None => self.shell_hot_id,
+        let hot_id = match self.mode {
+            Mode::Dragging(Drag::Divider(divider)) => divider,
+            Mode::Dragging(Drag::Text { .. })
+            | Mode::EditingAddress {
+                is_dragging: true, ..
+            } => return CursorIcon::Text,
+            Mode::Dragging(Drag::Scrollbar { .. }) => return CursorIcon::Default,
+            _ => self.shell_hot_id,
         };
         match hot_id {
             DIVIDER_X => CursorIcon::ColResize,
@@ -1346,59 +1409,29 @@ impl Shell {
         }
     }
 
-    fn enter_capture(&mut self, clicked_view: Option<usize>) -> bool {
-        if self.capture.is_some() {
-            return false;
-        }
-        let Some(index) = clicked_view.filter(|&index| self.get_view(index).wants_capture()) else {
-            return false;
-        };
-        self.capture = Some(KeyCapture::new(index));
-        true
-    }
-
     fn release_lost_capture(&mut self) {
-        if let Some(capture) = &self.capture
+        if let Some(capture) = self.get_capture()
             && !self
                 .get_tab()
                 .views
                 .get(capture.view_index)
                 .is_some_and(View::wants_capture)
         {
-            self.capture = None;
+            self.mode = Mode::Idle;
         }
     }
 
     fn apply_captured_key(&mut self, key: PhysicalKey, is_pressed: bool, is_repeat: bool) -> bool {
-        let Some(capture) = &mut self.capture else {
-            return false;
-        };
-        let Some(slot) = BUTTON_KEYS
-            .iter()
-            .position(|button_key| PhysicalKey::Code(button_key.code) == key)
-        else {
-            return false;
-        };
-        if is_repeat {
-            return false;
+        match &mut self.mode {
+            Mode::Captured(capture) => capture.apply_key(key, is_pressed, is_repeat),
+            _ => false,
         }
-        if key == PhysicalKey::Code(KeyCode::Escape) {
-            capture.escape_deadline = is_pressed.then(|| Instant::now() + ESCAPE_HOLD);
-        }
-        let bit = 1 << slot;
-        let held_keys = if is_pressed {
-            capture.held_keys | bit
-        } else {
-            capture.held_keys & !bit
-        };
-        mem::replace(&mut capture.held_keys, held_keys) != held_keys
     }
 
     fn calculate_status_flags(&self, view_index: usize) -> u32 {
-        self.capture
-            .as_ref()
+        self.get_capture()
             .filter(|capture| capture.view_index == view_index)
-            .map_or(0, KeyCapture::calculate_status_flags)
+            .map_or(0, Capture::calculate_status_flags)
     }
 
     fn build_frame_context(
@@ -1432,6 +1465,16 @@ impl Shell {
     }
 }
 
+enum Mode {
+    Idle,
+    Dragging(Drag),
+    EditingAddress {
+        edit: AddressEdit,
+        is_dragging: bool,
+    },
+    Captured(Capture),
+}
+
 #[derive(Copy, Clone)]
 enum Drag {
     Divider(u64),
@@ -1440,47 +1483,15 @@ enum Drag {
         start_y: i32,
         start_scroll_y: i32,
     },
-    Address,
     Text {
         view_index: Option<usize>,
     },
 }
 
-struct KeyCapture {
+#[derive(Copy, Clone)]
+struct ViewClick {
     view_index: usize,
-    held_keys: u32,
-    escape_deadline: Option<Instant>,
-}
-
-impl KeyCapture {
-    fn new(view_index: usize) -> Self {
-        Self {
-            view_index,
-            held_keys: 0,
-            escape_deadline: None,
-        }
-    }
-
-    fn calculate_status_flags(&self) -> u32 {
-        BUTTON_KEYS
-            .iter()
-            .enumerate()
-            .filter(|&(slot, _)| self.held_keys & 1 << slot != 0)
-            .fold(FRAME_STATUS_HAS_CAPTURE, |buttons, (_, key)| {
-                buttons | key.button
-            })
-    }
-}
-
-struct ButtonKey {
-    code: KeyCode,
-    button: u32,
-}
-
-impl ButtonKey {
-    const fn new(code: KeyCode, button: u32) -> Self {
-        Self { code, button }
-    }
+    clicked_id: u64,
 }
 
 #[derive(Copy, Clone)]
@@ -1492,7 +1503,8 @@ struct EditedAddress<'a> {
 struct WindowInput {
     mouse_x: i16,
     mouse_y: i16,
-    pending_click: bool,
+    clicked_shell_id: u64,
+    clicked_view: Option<ViewClick>,
     pending_shell_change: bool,
     pending_drop: bool,
 }
@@ -1813,8 +1825,12 @@ mod tests {
     use crate::sandbox::test_support::{
         TEST_KEY, counted_loop_image, counted_status_loop_image, signed_image, test_header,
     };
-    use nak_abi::{FRAME_STATUS_REQUEST_REDRAW, FRAME_STATUS_WANTS_CAPTURE};
+    use nak_abi::{
+        FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU, FRAME_STATUS_HAS_CAPTURE,
+        FRAME_STATUS_REQUEST_REDRAW, FRAME_STATUS_WANTS_CAPTURE,
+    };
     use nak_ui::Theme;
+    use winit::event::MouseButton;
 
     const ANIMATE: u64 = id("animate");
     const STATUS_FLAGS: u64 = id("status_flags");
@@ -2068,12 +2084,12 @@ mod tests {
                 shell.record_pointer(position)
             };
             move_to(shell, rect.x);
-            shell.record_click();
+            press_left(shell);
             shell.render_frame(slot).unwrap();
             move_to(shell, rect.x + 1);
             move_to(shell, rect.x + rect.w);
             assert_eq!(shell.render_frame(slot).unwrap().cursor, CursorIcon::Text);
-            assert!(shell.end_drag());
+            assert!(release_left(shell));
         };
 
         drag_across(&mut shell, &mut slot, page_text);
@@ -2090,9 +2106,9 @@ mod tests {
         let on_tab_button =
             PhysicalPosition::new(f64::from(tab_button.x + 4), f64::from(tab_button.y + 4));
         shell.record_pointer(on_tab_button);
-        shell.record_click();
+        press_left(&mut shell);
         shell.render_frame(&mut slot).unwrap();
-        assert!(!shell.end_drag());
+        assert!(!release_left(&mut shell));
         assert!(shell.get_view(0).input.selection.is_some());
 
         shell.apply_shell_action(id_idx(ADDRESS_ID_NAME, 0), 1280, 800);
@@ -2106,9 +2122,9 @@ mod tests {
         let on_row =
             PhysicalPosition::new(f64::from(devtools_row.x), f64::from(devtools_row.y + 4));
         shell.record_pointer(on_row);
-        shell.record_click();
+        press_left(&mut shell);
         shell.apply_shell_action(NEW_TAB, 1280, 800);
-        assert!(!shell.end_drag());
+        assert!(!release_left(&mut shell));
     }
 
     // Catches a drop inside the body that opens a new tab where the pane under the pointer shows the home page.
@@ -2263,13 +2279,12 @@ mod tests {
         shell.apply_shell_action(SPLIT, 1280, 800);
         frame.draw(&mut shell);
         assert_eq!(shell.get_tab().active_view, 1);
-        assert!(shell.address_edit.is_some());
+        assert!(shell.get_address_edit().is_some());
         assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 1)).is_some());
         assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).is_none());
 
         shell
-            .address_edit
-            .as_mut()
+            .get_address_edit_mut()
             .unwrap()
             .insert(files.get_address(1));
         shell.open_address(1280, 800);
@@ -2277,7 +2292,7 @@ mod tests {
             collect_addresses(&shell),
             [files.get_address(0), files.get_address(1)]
         );
-        assert!(shell.address_edit.is_none());
+        assert!(shell.get_address_edit().is_none());
     }
 
     // Catches a move into the zone that opens no bar or draws no frame, and a revealed bar that closes while the pointer is still inside it or stays once the pointer leaves it.
@@ -2313,16 +2328,52 @@ mod tests {
         let mut frame = FrameBuffers::new();
         shell.render_opening_frame(1280, 800);
         shell.apply_shell_action(SPLIT, 1280, 800);
-        shell.address_edit.as_mut().unwrap().insert("typed");
+        shell.get_address_edit_mut().unwrap().insert("typed");
         frame.draw(&mut shell);
         let rect = find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).unwrap();
         let on_address = PhysicalPosition::new(f64::from(rect.x + 20), f64::from(rect.y + 4));
         shell.record_pointer(on_address);
-        shell.record_click();
+        press_left(&mut shell);
         frame.draw(&mut shell);
         assert_eq!(shell.get_tab().active_view, 0);
-        let edit = shell.address_edit.as_ref().unwrap();
+        let edit = shell.get_address_edit().unwrap();
         assert_eq!(edit.get_text(), HostPage::Home.get_address());
+    }
+
+    // Catches a press that waits for the next frame to decide what it hit, so a move before that frame collapses the selection started in the address field or fires the shell button the pointer reached.
+    #[test]
+    fn a_press_acts_where_it_lands_when_the_pointer_moves_before_the_next_frame() {
+        let mut buffers = FrameBuffers::new();
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
+        shell.render_opening_frame(1280, 800);
+        shell.apply_shell_action(id_idx(ADDRESS_ID_NAME, 0), 1280, 800);
+        let edit = shell.get_address_edit_mut().unwrap();
+        edit.insert("nak://example.test/an/address/long/enough/to/drag/across");
+        buffers.draw(&mut shell);
+        let field = find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).unwrap();
+        let field_y = f64::from(field.y + field.h / 2);
+        shell.record_pointer(PhysicalPosition::new(f64::from(field.x + 40), field_y));
+        press_left(&mut shell);
+        shell.record_pointer(PhysicalPosition::new(f64::from(field.x + 120), field_y));
+        buffers.draw(&mut shell);
+        release_left(&mut shell);
+        let edit = shell.get_address_edit().unwrap();
+        assert!(
+            edit.get_selected_text()
+                .is_some_and(|text| !text.is_empty())
+        );
+
+        let new_tab = find_shell_rect(&shell, NEW_TAB).unwrap();
+        let on_new_tab = PhysicalPosition::new(
+            f64::from(new_tab.x + new_tab.w / 2),
+            f64::from(new_tab.y + new_tab.h / 2),
+        );
+        shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+        press_left(&mut shell);
+        shell.record_pointer(on_new_tab);
+        buffers.draw(&mut shell);
+        release_left(&mut shell);
+        assert_eq!(shell.tabs.len(), 1);
     }
 
     // Catches a failed drop on another pane that carries the text typed for the active pane into the bar of the pane under the pointer.
@@ -2331,12 +2382,12 @@ mod tests {
         let mut shell = Shell::new(View::from_page(HostPage::Home));
         shell.render_opening_frame(1280, 800);
         shell.apply_shell_action(SPLIT, 1280, 800);
-        shell.address_edit.as_mut().unwrap().insert("typed");
+        shell.get_address_edit_mut().unwrap().insert("typed");
         let missing = env::temp_dir().join(format!("nak-drop-{}-missing.nak", process::id()));
         drop_files(&mut shell, 300.0, 400.0, &[missing]);
         assert_eq!(shell.get_tab().active_view, 0);
         assert!(shell.get_tab().open_error.is_some());
-        assert!(shell.address_edit.is_none());
+        assert!(shell.get_address_edit().is_none());
     }
 
     // Catches a home page laid out under its bar, and an opened bar that moves the loaded View it covers and so hands the guest a new viewport.
@@ -2371,7 +2422,7 @@ mod tests {
         drop_files(&mut shell, 640.0, 400.0, &[missing]);
         frame.draw(&mut shell);
         assert!(shell.get_tab().open_error.is_some());
-        assert!(shell.address_edit.is_none() && shell.revealed_view.is_none());
+        assert!(shell.get_address_edit().is_none() && shell.revealed_view.is_none());
         assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).is_some());
     }
 
@@ -2460,14 +2511,14 @@ mod tests {
         let pill = find_shell_rect(&shell, id_idx(TAB_ID_NAME, 0)).unwrap();
         let on_pill = PhysicalPosition::new(f64::from(pill.x + 10), f64::from(pill.y + 10));
         shell.record_pointer(on_pill);
-        assert!(shell.close_tab_under_pointer(1280, 800));
+        assert!(shell.apply_mouse_button(MouseButton::Middle, true, 1280, 800));
         let serials: Vec<u32> = shell.tabs.iter().map(|tab| tab.serial).collect();
         assert_eq!(serials, [1, 2]);
         assert_eq!(shell.get_tab().serial, 2);
 
         frame.draw(&mut shell);
         shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
-        assert!(!shell.close_tab_under_pointer(1280, 800));
+        assert!(!shell.apply_mouse_button(MouseButton::Middle, true, 1280, 800));
         assert_eq!(shell.tabs.len(), 2);
     }
 
@@ -2577,7 +2628,7 @@ mod tests {
         }
     }
 
-    // Catches a click that gives the keys to a guest that never asked for them, an entering click that also reaches the guest as clicked_id, buttons that reach the pane beside the captured one, buttons that miss a key, drop a button another key still holds or take a key repeat for a press, and an entry that leaves the guest without the capture bit until a key goes down.
+    // Catches a click that gives the keys to a guest that never asked for them, an entering click that also reaches the guest as clicked_id, a click in the captured pane that starts a text selection, buttons that reach the pane beside the captured one, buttons that miss a key, drop a button another key still holds or take a key repeat for a press, and an entry that leaves the guest without the capture bit until a key goes down.
     #[test]
     fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_change_of_its_buttons_runs_it() {
         let files = GuestFiles::write("capture_entry", 1);
@@ -2585,7 +2636,7 @@ mod tests {
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
         shell.render_opening_frame(1280, 800);
         click_at(&mut shell, &mut buffers, 640, 400);
-        assert!(shell.capture.is_none());
+        assert!(shell.get_capture().is_none());
 
         let mut shell = open_workspace_guest(&files, "keys");
         shell.apply_shell_action(SPLIT, 1280, 800);
@@ -2593,7 +2644,8 @@ mod tests {
         buffers.draw(&mut shell);
         for clicked_id in [0, STATUS_FLAGS] {
             click_view_element(&mut shell, &mut buffers, STATUS_FLAGS);
-            assert!(shell.capture.is_some());
+            assert!(shell.get_capture().is_some());
+            assert!(shell.get_view(0).input.selection.is_none());
             let guest = shell.get_view(0).get_guest().unwrap();
             assert_eq!(guest.read_frame_context().clicked_id, clicked_id);
             assert_eq!(
@@ -2638,7 +2690,7 @@ mod tests {
         );
         apply_key(&mut shell, KeyCode::Escape, false);
         assert!(!shell.release_capture_on_escape_hold(deadline));
-        assert!(shell.capture.is_some());
+        assert!(shell.get_capture().is_some());
         apply_key(&mut shell, KeyCode::Escape, true);
         let deadline = shell.get_escape_deadline().unwrap();
         assert!(shell.release_capture_on_escape_hold(deadline));
@@ -2663,7 +2715,7 @@ mod tests {
             f64::from(BAR_HEIGHT / 2),
             &files.paths[..1],
         );
-        assert!(shell.capture.is_none());
+        assert!(shell.get_capture().is_none());
         let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
         shell.apply_shell_action(first_tab, 1280, 800);
         assert_keys_released(&mut shell, &mut buffers);
@@ -2681,7 +2733,7 @@ mod tests {
         let pill = find_shell_rect(&shell, id_idx(TAB_ID_NAME, shell.tabs[1].serial)).unwrap();
         let [x, y] = [pill.x + pill.w / 2, pill.y + pill.h / 2];
         shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
-        assert!(shell.close_tab_under_pointer(1280, 800));
+        assert!(shell.apply_mouse_button(MouseButton::Middle, true, 1280, 800));
         assert_keys_released(&mut shell, &mut buffers);
     }
 
@@ -2699,12 +2751,12 @@ mod tests {
         let mut buffers = FrameBuffers::new();
         shell.render_opening_frame(1280, 800);
         click_at(&mut shell, &mut buffers, 640, 400);
-        assert!(shell.capture.is_some());
+        assert!(shell.get_capture().is_some());
         for _ in 0..2 {
             buffers.draw(&mut shell);
         }
         assert!(!shell.get_view(0).is_running());
-        assert!(shell.capture.is_none());
+        assert!(shell.get_capture().is_none());
     }
 
     // Catches a capture hint that the tab strip makes no room for, which pushes the window buttons past the right edge once the pills fill the bar.
@@ -2721,7 +2773,7 @@ mod tests {
         let pill = id_idx(TAB_ID_NAME, 0);
         let pill_w = find_shell_rect(&shell, pill).unwrap().w;
         click_at(&mut shell, &mut buffers, 640, 400);
-        assert!(shell.capture.is_some());
+        assert!(shell.get_capture().is_some());
         assert!(find_shell_rect(&shell, pill).unwrap().w < pill_w);
         let close = find_shell_rect(&shell, CLOSE).unwrap();
         assert!(close.x + close.w <= 1280 - i32::from(BAR_PADDING_X));
@@ -2753,7 +2805,7 @@ mod tests {
         let grab_y = f64::from(rect.min_y + thumb.offset + thumb.length / 2);
         shell.record_pointer(PhysicalPosition::new(band_x, grab_y));
         buffers.draw(&mut shell);
-        shell.record_click();
+        press_left(&mut shell);
         assert_eq!(shell.get_view(0).input.scroll_y, OFF_GRID_SCROLL_Y);
         shell.record_pointer(PhysicalPosition::new(band_x - 1.0, grab_y));
         assert_eq!(shell.get_view(0).input.scroll_y, OFF_GRID_SCROLL_Y);
@@ -2766,21 +2818,21 @@ mod tests {
         );
         buffers.draw(&mut shell);
         assert_eq!(shell.pointer_view, None);
-        assert!(shell.end_drag());
+        assert!(release_left(&mut shell));
 
         shell.get_view_mut(0).input.scroll_y = 0;
         buffers.draw(&mut shell);
         let press_y = rect.min_y + i32::from(rect.get_height()) / 2;
         shell.record_pointer(PhysicalPosition::new(band_x, f64::from(press_y)));
         buffers.draw(&mut shell);
-        shell.record_click();
+        press_left(&mut shell);
         let centered = shell.get_view(0).calculate_scroll_thumb().unwrap();
         let center_y = rect.min_y + centered.offset + centered.length / 2;
         assert!(
             (center_y - press_y).abs() <= 1,
             "{center_y} against {press_y}"
         );
-        assert!(shell.end_drag());
+        assert!(release_left(&mut shell));
 
         let scroll_y = shell.get_view(0).input.scroll_y;
         assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0)));
@@ -2806,7 +2858,7 @@ mod tests {
         let grab_y = left.min_y + thumb.offset + thumb.length / 2;
         shell.record_pointer(PhysicalPosition::new(band_x, f64::from(grab_y)));
         buffers.draw(&mut shell);
-        shell.record_click();
+        press_left(&mut shell);
         shell.record_pointer(PhysicalPosition::new(
             band_x,
             f64::from(grab_y + THUMB_DRAG_PX),
@@ -2842,18 +2894,18 @@ mod tests {
         let grab_y = f64::from(left.min_y + thumb.offset + thumb.length / 2);
         shell.record_pointer(PhysicalPosition::new(f64::from(left.max_x - 10), grab_y));
         buffers.draw(&mut shell);
-        shell.record_click();
+        press_left(&mut shell);
         shell.record_pointer(PhysicalPosition::new(f64::from(left.max_x - 2), grab_y));
         buffers.draw(&mut shell);
         buffers.draw(&mut shell);
         assert_eq!(shell.shell_hot_id, DIVIDER_X);
         assert_eq!(read_divider_color(&shell), Theme::MOCHA.border);
         assert_eq!(read_thumb_width(&shell, 0), SCROLLBAR_HOT_THUMB_PX);
-        assert!(shell.end_drag());
+        assert!(release_left(&mut shell));
 
         shell.record_pointer(PhysicalPosition::new(f64::from(left.max_x), grab_y));
         buffers.draw(&mut shell);
-        shell.record_click();
+        press_left(&mut shell);
         shell.record_pointer(PhysicalPosition::new(DIVIDER_PAST_EDGE_X, grab_y));
         buffers.draw(&mut shell);
         buffers.draw(&mut shell);
@@ -2934,7 +2986,7 @@ mod tests {
             let licenses = View::from_page(HostPage::Licenses);
             shell.load_into_view(index, Ok(licenses), 1280, 800);
         }
-        shell.address_edit = None;
+        shell.close_address_edit();
         shell
     }
 
@@ -2983,9 +3035,17 @@ mod tests {
     fn click_at(shell: &mut Shell, buffers: &mut FrameBuffers, x: i32, y: i32) {
         shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
         buffers.draw(shell);
-        shell.record_click();
+        press_left(shell);
         buffers.draw(shell);
-        shell.end_drag();
+        release_left(shell);
+    }
+
+    fn press_left(shell: &mut Shell) {
+        shell.apply_mouse_button(MouseButton::Left, true, 1280, 800);
+    }
+
+    fn release_left(shell: &mut Shell) -> bool {
+        shell.apply_mouse_button(MouseButton::Left, false, 1280, 800)
     }
 
     fn click_view_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {
@@ -3002,7 +3062,7 @@ mod tests {
 
     fn assert_keys_released(shell: &mut Shell, buffers: &mut FrameBuffers) {
         buffers.draw(shell);
-        assert!(shell.capture.is_none());
+        assert!(shell.get_capture().is_none());
         assert_eq!(read_shown_status_flags(shell.get_view(0)), 0);
     }
 

@@ -33,6 +33,8 @@ const RETURN_SENTINEL_PC: u32 = 0xFFFF_FFFC;
 
 /// Instruction budget of one `render()` call, 16 ms at the slowest of the three interpreter rates in `PERFORMANCE.md` §5.
 pub const MAX_FRAME_INSTRUCTIONS: u32 = 7_000_000;
+/// Instruction budget of the first `render()` call of each `NakInstance`, where a guest runs its init, and the DOOM init in `PERFORMANCE.md` §15 needs 12.3 M of it.
+pub const MAX_FIRST_FRAME_INSTRUCTIONS: u32 = 32_000_000;
 
 /// Load-time rejection reasons for an untrusted `.nak` image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,7 +108,9 @@ pub enum SandboxTrap {
     GuestPanic,
     /// `ECALL` with this `a7`; Horizon 0 exposes no syscalls.
     UnsupportedSyscall(u32),
-    OutOfFuel,
+    OutOfFuel {
+        instruction_limit: u32,
+    },
 }
 
 impl fmt::Display for SandboxTrap {
@@ -121,6 +125,7 @@ impl fmt::Display for SandboxTrap {
                 "MemoryAccessViolation {{ addr: 0x{addr:08x}, size: 0x{size:08x}, is_write: {is_write} }}"
             ),
             Self::InvalidCodeTarget(target) => write!(f, "InvalidCodeTarget(0x{target:08x})"),
+            Self::OutOfFuel { .. } => f.write_str("OutOfFuel"),
             _ => write!(f, "{self:?}"),
         }
     }
@@ -133,11 +138,18 @@ pub struct GuestFault {
     pub trap: SandboxTrap,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenderFuel {
+    pub instructions: u32,
+    pub instruction_limit: u32,
+}
+
 /// The first trap is sticky. Every later `run_render` returns it until the shell replaces the instance.
 pub struct NakInstance {
     cpu: Cpu,
     mem: MmuSandbox,
     fault: Option<GuestFault>,
+    has_rendered: bool,
 }
 
 impl NakInstance {
@@ -146,11 +158,12 @@ impl NakInstance {
             cpu: Cpu::new(image),
             mem: MmuSandbox::new(image)?,
             fault: None,
+            has_rendered: false,
         })
     }
 
-    /// `Ok` carries the number of executed instructions.
-    pub fn run_render(&mut self, ctx: FrameContext) -> Result<u32, GuestFault> {
+    /// The first call runs under `MAX_FIRST_FRAME_INSTRUCTIONS` and every later call under `MAX_FRAME_INSTRUCTIONS`.
+    pub fn run_render(&mut self, ctx: FrameContext) -> Result<RenderFuel, GuestFault> {
         if let Some(fault) = self.fault {
             cold_path();
             return Err(fault);
@@ -170,9 +183,19 @@ impl NakInstance {
         self.mem
             .store(l.frame_arena_offset, ctx_bytes)
             .expect("the FrameContext lies inside the committed Frame Arena");
+        let instruction_limit = if self.has_rendered {
+            MAX_FRAME_INSTRUCTIONS
+        } else {
+            MAX_FIRST_FRAME_INSTRUCTIONS
+        };
+        self.has_rendered = true;
         let result = self
             .cpu
-            .call(&mut self.mem, l.frame_arena_offset, MAX_FRAME_INSTRUCTIONS);
+            .call(&mut self.mem, l.frame_arena_offset, instruction_limit)
+            .map(|instructions| RenderFuel {
+                instructions,
+                instruction_limit,
+            });
         if let Err(fault) = result {
             cold_path();
             self.fault = Some(fault);
@@ -886,7 +909,10 @@ mod tests {
             heap_size: 0xDEAD_0000,
             ..Default::default()
         };
-        assert_eq!(instance.run_render(ctx), Ok(4 + 6 * template_words + 4));
+        assert_eq!(
+            instance.run_render(ctx).map(|fuel| fuel.instructions),
+            Ok(4 + 6 * template_words + 4)
+        );
 
         let arena = instance.view();
         let seen = arena.read_frame_context();
@@ -950,7 +976,9 @@ mod tests {
         let mut instance = NakInstance::new(&verify_nak(&hang).unwrap()).unwrap();
         let fault = Err(GuestFault {
             pc: ARENA_CODE_OFFSET,
-            trap: SandboxTrap::OutOfFuel,
+            trap: SandboxTrap::OutOfFuel {
+                instruction_limit: MAX_FIRST_FRAME_INSTRUCTIONS,
+            },
         });
         let started = Instant::now();
         assert_eq!(instance.run_render(FrameContext::default()), fault);
@@ -962,7 +990,7 @@ mod tests {
             second_call < first_call / 10,
             "a sticky fault must return without running the guest again ({second_call:?} vs {first_call:?})"
         );
-        println!("OutOfFuel after {MAX_FRAME_INSTRUCTIONS} instructions in {first_call:?}");
+        println!("OutOfFuel after {MAX_FIRST_FRAME_INSTRUCTIONS} instructions in {first_call:?}");
     }
 
     #[test]

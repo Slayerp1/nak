@@ -80,6 +80,9 @@ pub const FRAME_STATUS_REQUEST_REDRAW: u32 = 1 << 3;
 /// Set in `FrameContext::status_flags` when a click inside the View gives the keys to the guest.
 pub const FRAME_STATUS_WANTS_CAPTURE: u32 = 1 << 4;
 
+/// Set by the Host in `FrameContext::status_flags` on entry while the View has the keys, with or without a button held.
+pub const FRAME_STATUS_HAS_CAPTURE: u32 = 1 << 5;
+
 /// The bits of `FrameContext::status_flags` written by the guest, and the only ones the Host reads back.
 pub const FRAME_STATUS_OUTPUT_BITS: u32 =
     FRAME_STATUS_ARENA_OVERFLOW | FRAME_STATUS_REQUEST_REDRAW | FRAME_STATUS_WANTS_CAPTURE;

@@ -1,0 +1,614 @@
+#![no_std]
+#![no_main]
+
+use core::cell::UnsafeCell;
+use core::ffi::{CStr, c_char, c_int, c_uchar, c_uint};
+use core::slice;
+
+use nak_sdk::{
+    FRAME_BUTTON_BACKWARD, FRAME_BUTTON_ENTER, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD,
+    FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
+    FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
+    FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
+    FRAME_BUTTON_YES, FRAME_STATUS_HAS_CAPTURE, FrameContext, MB, Style, Tone, Ui, nak_main,
+};
+
+mod libc;
+
+const SCREEN_WIDTH: u16 = 320;
+const SCREEN_HEIGHT: u16 = 200;
+const SCREEN_PIXELS: usize = SCREEN_WIDTH as usize * SCREEN_HEIGHT as usize;
+const PALETTE_COLORS: usize = 256;
+const OPAQUE_ALPHA: u32 = 0xFF;
+const MIN_PICTURE_WIDTH: u32 = 8;
+const HUD_GAP: u16 = 8;
+const FULL_HUD_MIN_WIDTH: u32 = 860;
+const FULL_HUD: HudForm = HudForm {
+    height: 48,
+    padding_x: 16,
+    gap: 12,
+    font_size: 20,
+    counter_font_size: 24,
+    badge_height: 32,
+    badge_padding_x: 10,
+    shows_title: true,
+    count_labels: ["Kills ", "Items ", "Secrets "],
+    count_separator: " / ",
+};
+const COMPACT_HUD: HudForm = HudForm {
+    height: 36,
+    padding_x: 10,
+    gap: 8,
+    font_size: 14,
+    counter_font_size: 16,
+    badge_height: 24,
+    badge_padding_x: 8,
+    shows_title: false,
+    count_labels: ["K ", "I ", "S "],
+    count_separator: "/",
+};
+const OUTSIDE_LEVEL_TITLE: &str = "DOOM";
+const PLAY_HINT: &str = "Click to play, hold Esc to leave";
+const QUIT_TEXT: &str = "You quit DOOM. Press Reload to play again.";
+const ERROR_TITLE: &str = "DOOM stopped";
+const CLOCK_WAIT_MESSAGE: &str = "DOOM waited for its clock inside one frame";
+const CARD_PADDING: u16 = 24;
+const CARD_GAP: u16 = 12;
+const CARD_TITLE_FONT_SIZE: u16 = 24;
+const CARD_FONT_SIZE: u16 = 20;
+const CARD_MESSAGE_FONT_SIZE: u16 = 16;
+const RATE_WINDOW_US: u64 = 500_000;
+const MICROSECONDS_PER_SECOND: u64 = 1_000_000;
+const KEY_RING_CAPACITY: usize = 64;
+const CLOCK_BASE_MS: u32 = 1_000;
+const TICS_PER_SECOND: c_int = 35;
+const GS_LEVEL: c_int = 0;
+const KEY_RIGHTARROW: u8 = 0xAE; // Right arrow
+const KEY_LEFTARROW: u8 = 0xAC; // Left arrow
+const KEY_UPARROW: u8 = 0xAD; // W and Up arrow
+const KEY_DOWNARROW: u8 = 0xAF; // S and Down arrow
+const KEY_STRAFE_L: u8 = 0xA0; // A
+const KEY_STRAFE_R: u8 = 0xA1; // D
+const KEY_USE: u8 = 0xA2; // E
+const KEY_FIRE: u8 = 0xA3; // Space
+const KEY_ESCAPE: u8 = 27; // Esc
+const KEY_ENTER: u8 = 13; // Enter
+const KEY_TAB: u8 = 9; // Tab
+const KEY_BACKSPACE: u8 = 0x7F; // Backspace
+const KEY_RSHIFT: u8 = 0x80 + 0x36; // Shift
+const KEY_PREVIOUS_WEAPON: u8 = b'['; // Q
+const KEY_NEXT_WEAPON: u8 = b']'; // R
+const BUTTON_KEYS: [ButtonKey; 16] = [
+    ButtonKey::new(FRAME_BUTTON_FORWARD, KEY_UPARROW),
+    ButtonKey::new(FRAME_BUTTON_BACKWARD, KEY_DOWNARROW),
+    ButtonKey::new(FRAME_BUTTON_STRAFE_LEFT, KEY_STRAFE_L),
+    ButtonKey::new(FRAME_BUTTON_STRAFE_RIGHT, KEY_STRAFE_R),
+    ButtonKey::new(FRAME_BUTTON_TURN_LEFT, KEY_LEFTARROW),
+    ButtonKey::new(FRAME_BUTTON_TURN_RIGHT, KEY_RIGHTARROW),
+    ButtonKey::new(FRAME_BUTTON_FIRE, KEY_FIRE),
+    ButtonKey::new(FRAME_BUTTON_USE, KEY_USE),
+    ButtonKey::new(FRAME_BUTTON_RUN, KEY_RSHIFT),
+    ButtonKey::new(FRAME_BUTTON_PREVIOUS_WEAPON, KEY_PREVIOUS_WEAPON),
+    ButtonKey::new(FRAME_BUTTON_NEXT_WEAPON, KEY_NEXT_WEAPON),
+    ButtonKey::new(FRAME_BUTTON_ENTER, KEY_ENTER),
+    ButtonKey::new(FRAME_BUTTON_MENU, KEY_ESCAPE),
+    ButtonKey::new(FRAME_BUTTON_MAP, KEY_TAB),
+    ButtonKey::new(FRAME_BUTTON_YES, b'y'), // Y
+    ButtonKey::new(FRAME_BUTTON_MENU_BACK, KEY_BACKSPACE),
+];
+
+static GAME: Global<Game> = Global::new(Game {
+    stop: None,
+    is_wiping: false,
+    owes_pause: false,
+    owes_display: false,
+    last_tic: 0,
+    status_flags: 0,
+    draw_rate: DrawRate {
+        started_us: None,
+        drawn_at_start: 0,
+        draws_per_second: 0,
+    },
+});
+static CLOCK: Global<Clock> = Global::new(Clock {
+    now_ms: 0,
+    slept_ms: 0,
+    is_initializing: true,
+});
+static KEYS: Global<KeyRing> = Global::new(KeyRing {
+    events: [KeyEvent {
+        key: 0,
+        is_pressed: false,
+    }; KEY_RING_CAPACITY],
+    first: 0,
+    len: 0,
+});
+static SCREEN: Global<Screen> = Global::new(Screen {
+    pixels: [0; SCREEN_PIXELS],
+    palette: [0; PALETTE_COLORS],
+    holds_picture: false,
+    drawn_frames: 0,
+});
+
+unsafe extern "C" {
+    fn nak_doom_guard(call: unsafe extern "C" fn()) -> c_int;
+    fn nak_doom_create();
+    fn nak_doom_read_tic();
+    fn nak_doom_start_wipe();
+    fn nak_doom_end_wipe();
+    fn nak_doom_step_wipe();
+    fn I_StartFrame();
+    fn TryRunTics();
+    fn D_Display();
+    fn M_StartControlPanel();
+    fn M_Drawer();
+    fn I_FinishUpdate();
+    fn exit(status: c_int) -> !;
+    fn nak_doom_read_hud() -> DoomHud;
+    static mut nak_doom_exit_status: c_int;
+    static mut nak_doom_tic: c_int;
+    static mut nak_doom_wipe_done: c_int;
+    static mut DG_ScreenBuffer: *const u8;
+    static mut colors: [u32; PALETTE_COLORS];
+    static mut palette_changed: c_uint;
+    static mut gamestate: c_int;
+    static mut wipegamestate: c_int;
+    static mut demoplayback: c_uint;
+    static mut precache: c_uint;
+    static mut key_prevweapon: c_int;
+    static mut key_nextweapon: c_int;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn DG_Init() {}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn DG_SetWindowTitle(_title: *const c_char) {}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn DG_GetTicksMs() -> u32 {
+    let clock = unsafe { &*CLOCK.as_ptr() };
+    clock
+        .now_ms
+        .wrapping_add(clock.slept_ms)
+        .wrapping_add(CLOCK_BASE_MS)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn DG_SleepMs(ms: u32) {
+    let clock = unsafe { &mut *CLOCK.as_ptr() };
+    if !clock.is_initializing {
+        libc::set_stop_message(CLOCK_WAIT_MESSAGE);
+        unsafe { exit(1) }
+    }
+    clock.slept_ms += ms;
+}
+
+/// # Safety
+/// `pressed` and `key` point at writable memory, as `I_GetEvent` passes them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn DG_GetKey(pressed: *mut c_int, key: *mut c_uchar) -> c_int {
+    let keys = unsafe { &mut *KEYS.as_ptr() };
+    let Some(event) = keys.pop() else {
+        return 0;
+    };
+    unsafe {
+        *pressed = c_int::from(event.is_pressed);
+        *key = event.key;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn DG_DrawFrame() {
+    let screen = unsafe { &mut *SCREEN.as_ptr() };
+    if screen.holds_picture {
+        return;
+    }
+    screen.drawn_frames = screen.drawn_frames.wrapping_add(1);
+    unsafe {
+        if palette_changed != 0 {
+            palette_changed = 0;
+            let palette = (&raw const colors).read();
+            for (color, rgb) in screen.palette.iter_mut().zip(palette) {
+                *color = rgb << 8 | OPAQUE_ALPHA;
+            }
+        }
+        let indices = slice::from_raw_parts(DG_ScreenBuffer, SCREEN_PIXELS);
+        for (pixel, &index) in screen.pixels.iter_mut().zip(indices) {
+            *pixel = screen.palette[usize::from(index)];
+        }
+    }
+}
+
+fn render(ui: &mut Ui, frame: &FrameContext) {
+    // @SAFETY no DG_ callback touches GAME, so its reference may live across the calls into the C code
+    let game = unsafe { &mut *GAME.as_ptr() };
+    if game.stop.is_none() {
+        unsafe { (*CLOCK.as_ptr()).now_ms = (frame.timestamp_us / 1000) as u32 };
+        if unsafe { advance_game(game, frame.status_flags) }.is_none() {
+            game.stop = Some(if unsafe { nak_doom_exit_status } == 0 {
+                Stop::Quit
+            } else {
+                Stop::Error
+            });
+        }
+    }
+    let drawn_frames = unsafe { (*SCREEN.as_ptr()).drawn_frames };
+    game.draw_rate
+        .record_frames(frame.timestamp_us, drawn_frames);
+    write_page(ui, frame, game);
+    if game.stop.is_none() {
+        ui.request_redraw();
+        ui.request_capture();
+    }
+}
+
+fn run_doom(call: unsafe extern "C" fn()) -> Option<()> {
+    (unsafe { nak_doom_guard(call) } == 0).then_some(())
+}
+
+unsafe fn advance_game(game: &mut Game, status_flags: u32) -> Option<()> {
+    unsafe {
+        queue_button_changes(game.status_flags, status_flags);
+        let had_capture = game.status_flags & FRAME_STATUS_HAS_CAPTURE != 0;
+        let has_capture = status_flags & FRAME_STATUS_HAS_CAPTURE != 0;
+        if had_capture != has_capture {
+            game.owes_pause = had_capture;
+        }
+        game.status_flags = status_flags;
+        if (*CLOCK.as_ptr()).is_initializing {
+            key_prevweapon = c_int::from(KEY_PREVIOUS_WEAPON);
+            key_nextweapon = c_int::from(KEY_NEXT_WEAPON);
+            run_doom(nak_doom_create)?;
+            (*CLOCK.as_ptr()).is_initializing = false;
+            libc::take_file_opened();
+            run_doom(nak_doom_read_tic)?;
+            game.last_tic = nak_doom_tic;
+            return Some(());
+        }
+        if game.owes_display {
+            game.owes_display = false;
+            return draw_tic(game);
+        }
+        run_doom(nak_doom_read_tic)?;
+        if nak_doom_tic == game.last_tic {
+            return Some(());
+        }
+        game.last_tic = nak_doom_tic;
+        if game.is_wiping {
+            run_doom(nak_doom_step_wipe)?;
+            game.is_wiping = nak_doom_wipe_done == 0;
+            run_doom(M_Drawer)?;
+            return run_doom(I_FinishUpdate);
+        }
+        run_doom(I_StartFrame)?;
+        run_doom(TryRunTics)?;
+        // @INVARIANT A tic that opened a file saved, loaded or listed the saved games, and its drawing waits for the next render so the two costs never share one fuel budget
+        if libc::take_file_opened() {
+            precache = 1;
+            game.owes_display = true;
+            return Some(());
+        }
+        draw_tic(game)
+    }
+}
+
+unsafe fn draw_tic(game: &mut Game) -> Option<()> {
+    unsafe {
+        if gamestate == wipegamestate {
+            // @INVARIANT The pause waits for an empty ring, because an Esc still waiting there would close the menu it opens
+            if game.owes_pause && (*KEYS.as_ptr()).is_empty() {
+                game.owes_pause = false;
+                if gamestate == GS_LEVEL && demoplayback == 0 {
+                    run_doom(M_StartControlPanel)?;
+                }
+            }
+            return run_doom(D_Display);
+        }
+        // @INVARIANT With wipegamestate already equal to gamestate D_Display draws the new scene without a wipe, and the held picture keeps the old scene on screen until the melt starts in the next tic
+        run_doom(nak_doom_start_wipe)?;
+        wipegamestate = gamestate;
+        (*SCREEN.as_ptr()).holds_picture = true;
+        run_doom(D_Display)?;
+        (*SCREEN.as_ptr()).holds_picture = false;
+        run_doom(nak_doom_end_wipe)?;
+        game.is_wiping = true;
+        Some(())
+    }
+}
+
+unsafe fn queue_button_changes(previous: u32, current: u32) {
+    let keys = unsafe { &mut *KEYS.as_ptr() };
+    let changed = previous ^ current;
+    for button_key in &BUTTON_KEYS {
+        if changed & button_key.button != 0 {
+            keys.push(KeyEvent {
+                key: button_key.key,
+                is_pressed: current & button_key.button != 0,
+            });
+        }
+    }
+}
+
+fn write_page(ui: &mut Ui, frame: &FrameContext, game: &Game) {
+    let hud = if calculate_picture_width(frame, &FULL_HUD) >= FULL_HUD_MIN_WIDTH {
+        &FULL_HUD
+    } else {
+        &COMPACT_HUD
+    };
+    let picture_w = calculate_picture_width(frame, hud);
+    let picture_h = picture_w * u32::from(SCREEN_HEIGHT) / u32::from(SCREEN_WIDTH);
+    let [picture_w, picture_h] = [picture_w, picture_h].map(|size| size as u16);
+    let page = Style::new()
+        .col()
+        .expand_w()
+        .expand_h()
+        .center_main()
+        .center_cross()
+        .gap(HUD_GAP)
+        .bg(ui.theme.bg);
+    ui.container(page, |ui| {
+        match game.stop {
+            None => {
+                let picture = Style::new().w(picture_w).h(picture_h);
+                let pixels = unsafe { &(*SCREEN.as_ptr()).pixels };
+                ui.rgba_buffer(picture, pixels, SCREEN_WIDTH, SCREEN_HEIGHT);
+            }
+            Some(stop) => write_stop_card(ui, stop, picture_w, picture_h),
+        }
+        write_hud(ui, frame, hud, picture_w, game);
+    });
+}
+
+fn calculate_picture_width(frame: &FrameContext, hud: &HudForm) -> u32 {
+    let picture_h = u32::from(frame.viewport_h.saturating_sub(hud.height + HUD_GAP));
+    u32::from(frame.viewport_w)
+        .min(picture_h * u32::from(SCREEN_WIDTH) / u32::from(SCREEN_HEIGHT))
+        .max(MIN_PICTURE_WIDTH)
+}
+
+fn write_stop_card(ui: &mut Ui, stop: Stop, width: u16, height: u16) {
+    let theme = ui.theme;
+    let card = ui
+        .style_panel()
+        .col()
+        .center_main()
+        .center_cross()
+        .w(width)
+        .h(height)
+        .pad(CARD_PADDING)
+        .gap(CARD_GAP);
+    ui.container(card, |ui| {
+        let line = Style::new()
+            .expand_w()
+            .wrap()
+            .font(CARD_FONT_SIZE)
+            .text_color(theme.text);
+        match stop {
+            Stop::Quit => {
+                ui.text(line, QUIT_TEXT);
+            }
+            Stop::Error => {
+                ui.text(line.font(CARD_TITLE_FONT_SIZE), ERROR_TITLE);
+                let message = line
+                    .font(CARD_MESSAGE_FONT_SIZE)
+                    .text_color(theme.text_muted);
+                ui.text(message, libc::get_stop_message());
+            }
+        }
+    });
+}
+
+fn write_hud(ui: &mut Ui, frame: &FrameContext, hud: &HudForm, width: u16, game: &Game) {
+    let theme = ui.theme;
+    let bar = ui
+        .style_panel()
+        .row()
+        .center_cross()
+        .w(width)
+        .h(hud.height)
+        .pad_xy(hud.padding_x, 0)
+        .gap(hud.gap);
+    ui.container(bar, |ui| {
+        let text = Style::new().font(hud.font_size).text_color(theme.text);
+        let spacer = Style::new().expand_w();
+        if game.stop.is_some() {
+            ui.text(text, OUTSIDE_LEVEL_TITLE);
+            return;
+        }
+        if unsafe { gamestate } == GS_LEVEL {
+            write_level_stats(ui, hud, text, spacer);
+        } else {
+            if hud.shows_title {
+                ui.text(text, OUTSIDE_LEVEL_TITLE);
+            }
+            ui.node(spacer);
+            if frame.status_flags & FRAME_STATUS_HAS_CAPTURE == 0 {
+                ui.text(text.text_color(theme.text_muted), PLAY_HINT);
+            }
+        }
+        ui.node(spacer);
+        let counter = Style::new()
+            .font(hud.counter_font_size)
+            .text_color(theme.primary);
+        let draws_per_second = game.draw_rate.draws_per_second;
+        ui.text(counter, ("DOOM ", draws_per_second, " fps"));
+    });
+}
+
+fn write_level_stats(ui: &mut Ui, hud: &HudForm, text: Style, spacer: Style) {
+    let stats = unsafe { nak_doom_read_hud() };
+    if hud.shows_title {
+        let title = unsafe { CStr::from_ptr(stats.title) }
+            .to_str()
+            .unwrap_or_default();
+        ui.text(text, title);
+    }
+    ui.node(spacer);
+    let counts = [
+        [stats.kills, stats.total_kills],
+        [stats.items, stats.total_items],
+        [stats.secrets, stats.total_secrets],
+    ];
+    for (label, [count, total]) in hud.count_labels.into_iter().zip(counts) {
+        write_count_badge(ui, hud, label, count, total);
+    }
+    let seconds = stats.level_tics / TICS_PER_SECOND;
+    ui.text(text, format_args!("{}:{:02}", seconds / 60, seconds % 60));
+}
+
+fn write_count_badge(ui: &mut Ui, hud: &HudForm, label: &str, count: c_int, total: c_int) {
+    let tone = if total > 0 && count >= total {
+        Tone::Success
+    } else {
+        Tone::Neutral
+    };
+    let badge = ui
+        .style_badge(tone)
+        .h(hud.badge_height)
+        .pad_xy(hud.badge_padding_x, 0)
+        .radius(hud.badge_height / 2)
+        .font(hud.font_size);
+    let [count, total] = [count, total].map(|value| value.max(0) as u32);
+    ui.text(badge, (label, count, hud.count_separator, total));
+}
+
+struct Global<T>(UnsafeCell<T>);
+
+// @SAFETY The guest runs on one thread. A reference from as_ptr lives either between two calls into the C code or inside one DG_ callback, so no two of them overlap
+unsafe impl<T> Sync for Global<T> {}
+
+impl<T> Global<T> {
+    const fn new(value: T) -> Self {
+        Self(UnsafeCell::new(value))
+    }
+
+    const fn as_ptr(&self) -> *mut T {
+        self.0.get()
+    }
+}
+
+struct Game {
+    stop: Option<Stop>,
+    is_wiping: bool,
+    owes_pause: bool,
+    owes_display: bool,
+    last_tic: c_int,
+    status_flags: u32,
+    draw_rate: DrawRate,
+}
+
+struct HudForm {
+    height: u16,
+    padding_x: u16,
+    gap: u16,
+    font_size: u16,
+    counter_font_size: u16,
+    badge_height: u16,
+    badge_padding_x: u16,
+    shows_title: bool,
+    count_labels: [&'static str; 3],
+    count_separator: &'static str,
+}
+
+#[derive(Copy, Clone)]
+enum Stop {
+    Quit,
+    Error,
+}
+
+struct DrawRate {
+    started_us: Option<u64>,
+    drawn_at_start: u32,
+    draws_per_second: u32,
+}
+
+impl DrawRate {
+    fn record_frames(&mut self, now_us: u64, drawn_frames: u32) {
+        if let Some(started_us) = self.started_us {
+            let elapsed_us = now_us.saturating_sub(started_us);
+            if elapsed_us < RATE_WINDOW_US {
+                return;
+            }
+            let drawn = u64::from(drawn_frames.wrapping_sub(self.drawn_at_start));
+            self.draws_per_second = (drawn * MICROSECONDS_PER_SECOND / elapsed_us) as u32;
+        }
+        self.started_us = Some(now_us);
+        self.drawn_at_start = drawn_frames;
+    }
+}
+
+struct Clock {
+    now_ms: u32,
+    slept_ms: u32,
+    is_initializing: bool,
+}
+
+struct Screen {
+    pixels: [u32; SCREEN_PIXELS],
+    palette: [u32; PALETTE_COLORS],
+    holds_picture: bool,
+    drawn_frames: u32,
+}
+
+struct KeyRing {
+    events: [KeyEvent; KEY_RING_CAPACITY],
+    first: usize,
+    len: usize,
+}
+
+impl KeyRing {
+    fn push(&mut self, event: KeyEvent) {
+        if self.len == KEY_RING_CAPACITY {
+            return;
+        }
+        self.events[(self.first + self.len) % KEY_RING_CAPACITY] = event;
+        self.len += 1;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn pop(&mut self) -> Option<KeyEvent> {
+        if self.is_empty() {
+            return None;
+        }
+        let event = self.events[self.first];
+        self.first = (self.first + 1) % KEY_RING_CAPACITY;
+        self.len -= 1;
+        Some(event)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct KeyEvent {
+    key: u8,
+    is_pressed: bool,
+}
+
+struct ButtonKey {
+    button: u32,
+    key: u8,
+}
+
+impl ButtonKey {
+    const fn new(button: u32, key: u8) -> Self {
+        Self { button, key }
+    }
+}
+
+#[repr(C)]
+struct DoomHud {
+    title: *const c_char,
+    kills: c_int,
+    total_kills: c_int,
+    items: c_int,
+    total_items: c_int,
+    secrets: c_int,
+    total_secrets: c_int,
+    level_tics: c_int,
+}
+
+nak_main!(render, heap_size = 10 * MB);

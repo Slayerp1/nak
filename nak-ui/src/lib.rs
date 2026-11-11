@@ -1,4 +1,4 @@
-//! `style_button` and `style_panel` return the `Style` of a built-in widget, ready to change and pass to `text` or `container`.
+//! `style_button`, `style_badge` and `style_panel` return the `Style` of a built-in widget, ready to change and pass to `text` or `container`.
 //! Copy the theme with `let theme = ui.theme;` before a closure that builds styles from it.
 //! The builders and the sink's `write_*` methods are `#[inline]`, opt-level `3` and `"s"` merge them into the caller, and `"z"` keeps them as calls and multiplies the instructions of a frame.
 //! A frame costs about 25 instructions per element, 12 more per digit of a `u32` text, 19 more per tuple such as `("n: ", 7)` and 260 more per `format_args!`, and F12 shows the instructions of the frame next to the limit.
@@ -11,7 +11,7 @@ use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
     ANCHOR_RIGHT, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT, ICON_WARNING,
     LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
-    LAYOUT_ROW, LAYOUT_WRAP, UiElement,
+    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, UiElement,
 };
 
 pub const BADGE_FONT_SIZE: u16 = 14;
@@ -113,6 +113,24 @@ impl<S: ElementSink> Ui<S> {
     pub fn text_copy(&mut self, style: Style, text: &str) -> Response {
         let mut element = self.build_element(style);
         if !text.is_empty() && !self.overflow && !self.sink.write_text_copy(&mut element, text) {
+            self.overflow = true;
+        }
+        self.emit(element)
+    }
+
+    /// `pixels` holds `width * height` premultiplied `0xRRGGBBAA` words in rows, and the element takes that size unless the style sets `w` and `h`.
+    /// In a guest the slice is written as its address and has to live until `render()` returns, so it lives in `.rodata`, `.data`, `.bss` or the heap, because the Host reads no slice on the stack.
+    pub fn rgba_buffer(
+        &mut self,
+        style: Style,
+        pixels: &[u32],
+        width: u16,
+        height: u16,
+    ) -> Response {
+        let mut element = self.build_element(style);
+        element.layout_flags |= LAYOUT_RGBA_BUFFER;
+        element.bg_color = u32::from(width) | u32::from(height) << 16;
+        if !self.overflow && !self.sink.write_pixels(&mut element, pixels) {
             self.overflow = true;
         }
         self.emit(element)
@@ -262,19 +280,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     pub fn badge(&mut self, label: &str, tone: Tone) {
-        let color = self.theme.pick_tone_color(tone);
-        let style = Style::new()
-            .center_main()
-            .center_cross()
-            .no_select()
-            .h(24)
-            .pad_xy(BADGE_PADDING_X, 0)
-            .radius(12)
-            .font(BADGE_FONT_SIZE)
-            .bg(with_alpha(color, TONE_FILL_ALPHA))
-            .border(color, 1)
-            .text_color(color);
-        self.text(style, label);
+        self.text(self.style_badge(tone), label);
     }
 
     pub fn banner(&mut self, tone: Tone, text: &str, actions: impl FnOnce(&mut Self)) {
@@ -435,6 +441,21 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
+    pub fn style_badge(&self, tone: Tone) -> Style {
+        let color = self.theme.pick_tone_color(tone);
+        Style::new()
+            .center_main()
+            .center_cross()
+            .no_select()
+            .h(24)
+            .pad_xy(BADGE_PADDING_X, 0)
+            .radius(12)
+            .font(BADGE_FONT_SIZE)
+            .bg(with_alpha(color, TONE_FILL_ALPHA))
+            .border(color, 1)
+            .text_color(color)
+    }
+
     pub fn style_panel(&self) -> Style {
         Style::new()
             .radius(PANEL_RADIUS)
@@ -518,6 +539,8 @@ pub trait ElementSink {
     fn write_text_u32(&mut self, element: &mut UiElement, value: u32) -> bool {
         self.write_text_parts(element, &[TextPart::U32(value)])
     }
+
+    fn write_pixels(&mut self, element: &mut UiElement, pixels: &[u32]) -> bool;
 }
 
 pub trait TextSource {

@@ -94,6 +94,7 @@ fn render_guest(instance: &mut NakInstance) -> u32 {
     instance
         .run_render(build_view_context())
         .expect("the guest renders inside its fuel")
+        .instructions
 }
 
 fn capture_dashboard() -> CapturedDashboard {

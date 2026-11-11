@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use super::tab::Tab;
 use crate::layout::{ClipRect, LayoutSolver};
 use crate::renderer::RING_SLOT_BYTES;
-use crate::sandbox::MAX_FRAME_INSTRUCTIONS;
+use crate::sandbox::RenderFuel;
 use crate::view::{FrameTimings, View};
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
@@ -130,7 +130,9 @@ impl TimingWindow {
         self.frames += 1;
         let sum = &mut self.sum;
         sum.guest_us += timings.guest_us;
-        sum.guest_instructions = sum.guest_instructions.max(timings.guest_instructions);
+        if timings.guest_fuel.instructions > sum.guest_fuel.instructions {
+            sum.guest_fuel = timings.guest_fuel;
+        }
         sum.pass0_us += timings.pass0_us;
         sum.solve_us += timings.solve_us;
         sum.views_solve_us += timings.views_solve_us;
@@ -158,7 +160,7 @@ impl TimingWindow {
         let sum = &self.sum;
         self.shown = FrameTimings {
             guest_us: sum.guest_us / frames,
-            guest_instructions: sum.guest_instructions,
+            guest_fuel: sum.guest_fuel,
             pass0_us: sum.pass0_us / frames,
             solve_us: sum.solve_us / frames,
             views_solve_us: sum.views_solve_us / frames,
@@ -273,7 +275,7 @@ fn write_performance_rows(
 ) {
     let shown = &timing_window.shown;
     write_us_row(ui, "guest", shown.guest_us);
-    write_instructions_row(ui, shown.guest_instructions);
+    write_instructions_row(ui, shown.guest_fuel);
     write_us_row(ui, "pass 0", shown.pass0_us);
     write_us_row(ui, "solve", shown.solve_us);
     ui.kv_row(
@@ -323,16 +325,18 @@ fn write_performance_rows(
     ui.kv_row("frames", format_args!("{}", timings.frames_presented));
 }
 
-fn write_instructions_row(ui: &mut Ui<&mut LayoutSolver>, instructions: u32) {
-    if instructions == 0 {
-        ui.kv_row("instructions", "0");
-        return;
+fn write_instructions_row(ui: &mut Ui<&mut LayoutSolver>, fuel: RenderFuel) {
+    let RenderFuel {
+        instructions,
+        instruction_limit,
+    } = fuel;
+    match (u64::from(instructions) * 100).checked_div(u64::from(instruction_limit)) {
+        Some(share) => ui.kv_row(
+            "instructions",
+            format_args!("{instructions} / {instruction_limit} ({share} %)"),
+        ),
+        None => ui.kv_row("instructions", instructions),
     }
-    let share = u64::from(instructions) * 100 / u64::from(MAX_FRAME_INSTRUCTIONS);
-    ui.kv_row(
-        "instructions",
-        format_args!("{instructions} / {MAX_FRAME_INSTRUCTIONS} ({share} %)"),
-    );
 }
 
 fn write_elements_rows(
@@ -552,7 +556,9 @@ mod tests {
 
     use crate::fetch::{LoadError, LoadTimings, RemoteAddress};
     use crate::sandbox::test_support::counted_loop_image;
-    use crate::sandbox::{NakInstance, verify_nak};
+    use crate::sandbox::{
+        MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak,
+    };
     use crate::view::GuestAddress;
     use nak_abi::FrameContext;
 
@@ -601,7 +607,7 @@ mod tests {
         }
     }
 
-    // Catches a window that shows numbers from before a pause, hides sparse frames, averages over frames of another window, loses the maximum of the instructions or of the frame, or claims a rate from one frame.
+    // Catches a window that shows numbers from before a pause, hides sparse frames, averages over frames of another window, loses the maximum of the instructions or of the frame, pairs that maximum with the limit of another frame, or claims a rate from one frame.
     #[test]
     fn the_timing_window_starts_over_after_a_pause_and_publishes_half_seconds_of_steady_frames() {
         let start = Instant::now();
@@ -609,53 +615,79 @@ mod tests {
         let frame = build_window_timings;
         let mut window = TimingWindow::default();
 
-        window.add_frame(&frame(100.0, 10), at(0));
-        assert_eq!(window.shown, frame(100.0, 10));
+        window.add_frame(&frame(100.0, 10, MAX_FRAME_INSTRUCTIONS), at(0));
+        assert_eq!(window.shown, frame(100.0, 10, MAX_FRAME_INSTRUCTIONS));
         assert_eq!(window.shown_fps, None);
-        window.add_frame(&frame(300.0, 30), at(10));
-        assert_eq!(window.shown, frame(200.0, 30));
+        window.add_frame(&frame(300.0, 30, MAX_FRAME_INSTRUCTIONS), at(10));
+        assert_eq!(window.shown, frame(200.0, 30, MAX_FRAME_INSTRUCTIONS));
         assert_rate(window.shown_fps, 100.0);
-        window.add_frame(&frame(200.0, 20), at(250));
-        window.add_frame(&frame(200.0, 20), at(450));
-        window.add_frame(&frame(1000.0, 5), at(500));
-        assert_eq!(window.shown, frame(200.0, 30));
+        window.add_frame(&frame(200.0, 20, MAX_FRAME_INSTRUCTIONS), at(250));
+        window.add_frame(&frame(200.0, 20, MAX_FRAME_INSTRUCTIONS), at(450));
+        window.add_frame(&frame(1000.0, 5, MAX_FRAME_INSTRUCTIONS), at(500));
+        assert_eq!(window.shown, frame(200.0, 30, MAX_FRAME_INSTRUCTIONS));
         assert_eq!(window.shown_frame_max_us, 300.0);
         assert_rate(window.shown_fps, 3.0 / 0.45);
-        window.add_frame(&frame(5000.0, 50), at(600));
-        assert_eq!(window.shown, frame(200.0, 30));
-        window.add_frame(&frame(10.0, 1), at(1000));
-        assert_eq!(window.shown, frame(3000.0, 50));
+        window.add_frame(&frame(5000.0, 50, MAX_FRAME_INSTRUCTIONS), at(600));
+        assert_eq!(window.shown, frame(200.0, 30, MAX_FRAME_INSTRUCTIONS));
+        window.add_frame(&frame(10.0, 1, MAX_FRAME_INSTRUCTIONS), at(1000));
+        assert_eq!(window.shown, frame(3000.0, 50, MAX_FRAME_INSTRUCTIONS));
         assert_eq!(window.shown_frame_max_us, 5000.0);
         assert_rate(window.shown_fps, 10.0);
 
-        window.add_frame(&frame(20.0, 2), at(3000));
-        assert_eq!(window.shown, frame(20.0, 2));
+        window.add_frame(&frame(20.0, 2, MAX_FRAME_INSTRUCTIONS), at(3000));
+        assert_eq!(window.shown, frame(20.0, 2, MAX_FRAME_INSTRUCTIONS));
         assert_eq!(window.shown_fps, None);
 
         for (frame_us, ms) in [(40.0, 4000), (80.0, 5000), (160.0, 6000)] {
-            window.add_frame(&frame(frame_us, 1), at(ms));
-            assert_eq!(window.shown, frame(frame_us, 1));
+            window.add_frame(&frame(frame_us, 1, MAX_FRAME_INSTRUCTIONS), at(ms));
+            assert_eq!(window.shown, frame(frame_us, 1, MAX_FRAME_INSTRUCTIONS));
             assert_eq!(window.shown_frame_max_us, frame_us);
             assert_eq!(window.shown_fps, None);
         }
 
-        window.add_frame(&frame(100.0, 1), at(7000));
-        window.add_frame(&frame(300.0, 3), at(7100));
-        assert_eq!(window.shown, frame(200.0, 3));
+        window.add_frame(&frame(100.0, 1, MAX_FRAME_INSTRUCTIONS), at(7000));
+        window.add_frame(&frame(300.0, 3, MAX_FRAME_INSTRUCTIONS), at(7100));
+        assert_eq!(window.shown, frame(200.0, 3, MAX_FRAME_INSTRUCTIONS));
         assert_rate(window.shown_fps, 10.0);
-        window.add_frame(&frame(200.0, 2), at(7200));
-        window.add_frame(&frame(900.0, 9), at(7500));
-        assert_eq!(window.shown, frame(200.0, 3));
+        window.add_frame(&frame(200.0, 2, MAX_FRAME_INSTRUCTIONS), at(7200));
+        window.add_frame(&frame(900.0, 9, MAX_FRAME_INSTRUCTIONS), at(7500));
+        assert_eq!(window.shown, frame(200.0, 3, MAX_FRAME_INSTRUCTIONS));
         assert_eq!(window.shown_frame_max_us, 300.0);
         assert_rate(window.shown_fps, 10.0);
-        window.add_frame(&frame(1100.0, 11), at(7600));
-        assert_eq!(window.shown, frame(200.0, 3));
+        window.add_frame(&frame(1100.0, 11, MAX_FRAME_INSTRUCTIONS), at(7600));
+        assert_eq!(window.shown, frame(200.0, 3, MAX_FRAME_INSTRUCTIONS));
+
+        window.add_frame(
+            &frame(500.0, 16_000_000, MAX_FIRST_FRAME_INSTRUCTIONS),
+            at(9000),
+        );
+        window.add_frame(&frame(100.0, 3_000_000, MAX_FRAME_INSTRUCTIONS), at(9010));
+        assert_eq!(
+            window.shown,
+            frame(300.0, 16_000_000, MAX_FIRST_FRAME_INSTRUCTIONS)
+        );
+        window.add_frame(
+            &frame(100.0, 2_000_000, MAX_FIRST_FRAME_INSTRUCTIONS),
+            at(11000),
+        );
+        window.add_frame(&frame(100.0, 5_000_000, MAX_FRAME_INSTRUCTIONS), at(11010));
+        assert_eq!(
+            window.shown,
+            frame(100.0, 5_000_000, MAX_FRAME_INSTRUCTIONS)
+        );
     }
 
-    fn build_window_timings(frame_us: f64, guest_instructions: u32) -> FrameTimings {
+    fn build_window_timings(
+        frame_us: f64,
+        instructions: u32,
+        instruction_limit: u32,
+    ) -> FrameTimings {
         FrameTimings {
             guest_us: frame_us * 0.5,
-            guest_instructions,
+            guest_fuel: RenderFuel {
+                instructions,
+                instruction_limit,
+            },
             pass0_us: frame_us * 0.25,
             solve_us: frame_us * 0.75,
             views_solve_us: frame_us * 1.5,
@@ -690,7 +722,10 @@ mod tests {
             element_index: 1,
         });
         let timings = FrameTimings {
-            guest_instructions: MAX_FRAME_INSTRUCTIONS,
+            guest_fuel: RenderFuel {
+                instructions: MAX_FIRST_FRAME_INSTRUCTIONS,
+                instruction_limit: MAX_FIRST_FRAME_INSTRUCTIONS,
+            },
             wait_us: 1_000_000.0,
             dropped_primitives: 1,
             present_mode: "Mailbox",

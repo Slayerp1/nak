@@ -25,11 +25,13 @@ use crate::view::{FrameTimings, HOT_FRAME_INSTRUCTIONS, View};
 use nak_abi::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, FRAME_ELEMENTS_OFFSET,
     FRAME_STATUS_ARENA_OVERFLOW, FRAME_STATUS_REQUEST_REDRAW, FrameContext, GpuPrimitive,
-    LAYOUT_WRAP, NAK_SIGNED_HEADER_BYTES, NakHeader, NakManifestSection, OS_PAGE_BYTES,
-    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, SectionLayout, UiElement, WireRequest, WireResponse,
+    LAYOUT_RGBA_BUFFER, LAYOUT_WRAP, NAK_SIGNED_HEADER_BYTES, NakHeader, NakManifestSection,
+    OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, SectionLayout, UiElement, WireRequest,
+    WireResponse,
 };
 use nak_ui::U32_DIGITS;
 
+pub(crate) const SOLVE_ATLAS_BYTES: usize = 64 * 1024;
 const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
 const GUEST_BIN_DIR: &str = "target/riscv32im-unknown-none-elf/release";
 const HEADER_BYTES: usize = size_of::<NakHeader>();
@@ -121,6 +123,13 @@ pub(crate) fn build_guests() {
 pub(crate) fn read_guest_elf(name: &str) -> Vec<u8> {
     fs::read(Path::new(GUESTS_DIR).join(GUEST_BIN_DIR).join(name))
         .expect("read the guest ELF, build guests/ first")
+}
+
+pub(crate) fn filter_primitives(primitives: &[GpuPrimitive], kind: u32) -> Vec<&GpuPrimitive> {
+    primitives
+        .iter()
+        .filter(|primitive| primitive.kind_and_offset >> 24 == kind)
+        .collect()
 }
 
 fn create_guest_instance(name: &str) -> NakInstance {
@@ -227,20 +236,14 @@ fn unpack_rgba(color: u32) -> [u8; 4] {
     color.to_be_bytes()
 }
 
-fn filter_primitives(primitives: &[GpuPrimitive], kind: u32) -> Vec<&GpuPrimitive> {
-    primitives
-        .iter()
-        .filter(|primitive| primitive.kind_and_offset >> 24 == kind)
-        .collect()
-}
-
 fn solve_view(
     instance: &NakInstance,
     solver: &mut LayoutSolver,
     view_rect: ClipRect,
     scroll_y: i32,
 ) -> LayoutSolveResult {
-    let mut atlas = Atlas::new_empty();
+    let mut dynamic = vec![0u8; SOLVE_ATLAS_BYTES];
+    let mut atlas = Atlas::new(&mut dynamic, PIXELS.len() as u32);
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     solver
         .solve(
@@ -267,7 +270,9 @@ fn calculate_text_bytes(solver: &LayoutSolver) -> u32 {
 fn find_element_by_text(instance: &NakInstance, solver: &LayoutSolver, text: &str) -> usize {
     (0..solver.elements().len())
         .find(|&index| {
-            solver.elements()[index].text_len > 0
+            let element = solver.elements()[index];
+            element.text_len > 0
+                && element.layout_flags & LAYOUT_RGBA_BUFFER == 0
                 && read_element_text(instance, solver, index) == text
         })
         .unwrap_or_else(|| panic!("no element shows {text:?}"))
@@ -565,7 +570,8 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
 
     let instructions = instance
         .run_render(viewport)
-        .expect("the dashboard renders inside its fuel");
+        .expect("the dashboard renders inside its fuel")
+        .instructions;
     assert!(
         instructions < HOT_FRAME_INSTRUCTIONS,
         "the dashboard ran {instructions} instructions"

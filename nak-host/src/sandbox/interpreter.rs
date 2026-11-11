@@ -16,7 +16,6 @@ pub(super) const A7: usize = 17;
 pub(super) struct Cpu {
     regs: [u32; 32],
     pc: u32,
-    fuel: u32,
     /// Instruction words padded with `0x0000_0000` to `(code_len + 1).next_power_of_two()`.
     code: Box<[u32]>,
     code_len: u32,
@@ -36,7 +35,6 @@ impl Cpu {
         Self {
             regs: [0; 32],
             pc: 0,
-            fuel: 0,
             code_len: words.len() as u32,
             code_mask: code.len() - 1,
             code,
@@ -56,13 +54,23 @@ impl Cpu {
         self.regs[SP] = mem.layout.stack_top;
         self.regs[A0] = a0;
         self.pc = mem.layout.entry_pc;
-        self.fuel = fuel;
+        let mut remaining = fuel;
         loop {
+            if remaining == 0 {
+                cold_path();
+                return Err(GuestFault {
+                    pc: self.pc,
+                    trap: SandboxTrap::OutOfFuel {
+                        instruction_limit: fuel,
+                    },
+                });
+            }
+            remaining -= 1;
             match self.step(mem) {
                 // @INVARIANT: `self.pc` changes only after a successful `step`, so on a trap it
                 // still points at the faulting instruction.
                 Ok(Flow::Next(pc)) => self.pc = pc,
-                Ok(Flow::Return) => return Ok(fuel - self.fuel),
+                Ok(Flow::Return) => return Ok(fuel - remaining),
                 Err(trap) => {
                     cold_path();
                     return Err(GuestFault { pc: self.pc, trap });
@@ -73,11 +81,6 @@ impl Cpu {
 
     #[inline(always)]
     fn step(&mut self, mem: &mut MmuSandbox) -> Result<Flow, SandboxTrap> {
-        if self.fuel == 0 {
-            cold_path();
-            return Err(SandboxTrap::OutOfFuel);
-        }
-        self.fuel -= 1;
         let pc = self.pc;
         // @INVARIANT: `pc` is either a `checked_target` or `+ 4` past a valid instruction, so its
         // index is `<= code_len` (at worst the padding word).
@@ -516,7 +519,9 @@ mod tests {
             run_program(&p1, len - 1).1,
             Err(GuestFault {
                 pc: pc(len - 1),
-                trap: SandboxTrap::OutOfFuel
+                trap: SandboxTrap::OutOfFuel {
+                    instruction_limit: len - 1
+                }
             }),
             "every instruction (including `ret`) costs exactly 1 fuel"
         );

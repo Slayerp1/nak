@@ -33,8 +33,8 @@ use nak_abi::{
     FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
     FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
     FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
-    FRAME_BUTTON_YES, FrameContext, GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU,
-    ICON_RELOAD, ICON_SPLIT,
+    FRAME_BUTTON_YES, FRAME_STATUS_HAS_CAPTURE, FrameContext, GpuPrimitive, ICON_CLOSE,
+    ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT,
 };
 use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, PILL_MIN_WIDTH, Style, TEXT_FIELD_PADDING,
@@ -113,7 +113,7 @@ const EXIT_FRAME: ShellFrame = ShellFrame {
     cycle_present_mode: false,
 };
 // @INVARIANT KeyCode names the physical key, so W A S D stay on the same keys under a Greek or an AZERTY layout
-const BUTTON_KEYS: [ButtonKey; 21] = [
+const BUTTON_KEYS: [ButtonKey; 19] = [
     ButtonKey::new(KeyCode::KeyW, FRAME_BUTTON_FORWARD),
     ButtonKey::new(KeyCode::ArrowUp, FRAME_BUTTON_FORWARD),
     ButtonKey::new(KeyCode::KeyS, FRAME_BUTTON_BACKWARD),
@@ -122,9 +122,7 @@ const BUTTON_KEYS: [ButtonKey; 21] = [
     ButtonKey::new(KeyCode::KeyD, FRAME_BUTTON_STRAFE_RIGHT),
     ButtonKey::new(KeyCode::ArrowLeft, FRAME_BUTTON_TURN_LEFT),
     ButtonKey::new(KeyCode::ArrowRight, FRAME_BUTTON_TURN_RIGHT),
-    ButtonKey::new(KeyCode::ControlLeft, FRAME_BUTTON_FIRE),
-    ButtonKey::new(KeyCode::ControlRight, FRAME_BUTTON_FIRE),
-    ButtonKey::new(KeyCode::Space, FRAME_BUTTON_USE),
+    ButtonKey::new(KeyCode::Space, FRAME_BUTTON_FIRE),
     ButtonKey::new(KeyCode::KeyE, FRAME_BUTTON_USE),
     ButtonKey::new(KeyCode::ShiftLeft, FRAME_BUTTON_RUN),
     ButtonKey::new(KeyCode::ShiftRight, FRAME_BUTTON_RUN),
@@ -627,7 +625,7 @@ impl Shell {
 
     fn record_guest_timings(&mut self, rendered: &FrameTimings) {
         self.timings.guest_us = rendered.guest_us;
-        self.timings.guest_instructions = rendered.guest_instructions;
+        self.timings.guest_fuel = rendered.guest_fuel;
         self.timings.pass0_us = rendered.pass0_us;
     }
 
@@ -643,14 +641,15 @@ impl Shell {
     ) -> LayoutSolveResult {
         let mut rendered = None;
         let view_hot_id = self.find_view_hot_id(index, has_pointer);
-        let buttons = self.calculate_held_buttons(index);
+        let status_flags = self.calculate_status_flags(index);
         let view = self.get_view(index);
         let redraws = self.honors_redraw(index) && !view.has_unsolved_frame();
-        let input_changed = view_hot_id != view.input.hot_id || buttons != view.input.buttons;
+        let input_changed =
+            view_hot_id != view.input.hot_id || status_flags != view.input.status_flags;
         if (clicked || input_changed || redraws) && view.is_running() {
             let input = &mut self.get_view_mut(index).input;
             input.hot_id = view_hot_id;
-            input.buttons = buttons;
+            input.status_flags = status_flags;
             let clicked_id = if clicked { view_hot_id } else { 0 };
             rendered = Some(self.render_view(index, view_rect, has_pointer, clicked_id));
         }
@@ -1420,11 +1419,11 @@ impl Shell {
         mem::replace(&mut capture.held_keys, held_keys) != held_keys
     }
 
-    fn calculate_held_buttons(&self, view_index: usize) -> u32 {
+    fn calculate_status_flags(&self, view_index: usize) -> u32 {
         self.capture
             .as_ref()
             .filter(|capture| capture.view_index == view_index)
-            .map_or(0, KeyCapture::calculate_buttons)
+            .map_or(0, KeyCapture::calculate_status_flags)
     }
 
     fn build_frame_context(
@@ -1452,7 +1451,7 @@ impl Shell {
             clicked_id,
             timestamp_us: self.started.elapsed().as_millis() as u64 * 1000,
             scroll_y: view.input.scroll_y,
-            status_flags: view.input.buttons,
+            status_flags: view.input.status_flags,
             ..FrameContext::default()
         }
     }
@@ -1487,12 +1486,14 @@ impl KeyCapture {
         }
     }
 
-    fn calculate_buttons(&self) -> u32 {
+    fn calculate_status_flags(&self) -> u32 {
         BUTTON_KEYS
             .iter()
             .enumerate()
             .filter(|&(slot, _)| self.held_keys & 1 << slot != 0)
-            .fold(0, |buttons, (_, key)| buttons | key.button)
+            .fold(FRAME_STATUS_HAS_CAPTURE, |buttons, (_, key)| {
+                buttons | key.button
+            })
     }
 }
 
@@ -2036,11 +2037,11 @@ mod tests {
         shell.render_opening_frame(1280, 800);
         assert!(shell.get_view(0).get_banner().is_some());
         shell.apply_shell_action(NEW_TAB, 1280, 800);
-        shell.timings.guest_instructions = u32::MAX;
+        shell.timings.guest_fuel.instructions = u32::MAX;
         let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
         shell.apply_shell_action(first_tab, 1280, 800);
         assert_eq!(shell.active, 0);
-        assert_eq!(shell.timings.guest_instructions, u32::MAX);
+        assert_eq!(shell.timings.guest_fuel.instructions, u32::MAX);
 
         let files = GuestFiles::write("failed_reload", 1);
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
@@ -2048,10 +2049,10 @@ mod tests {
         shell.reload_view(0, 1280, 800);
         assert!(shell.get_view(0).get_banner().is_some());
         shell.apply_shell_action(NEW_TAB, 1280, 800);
-        shell.timings.guest_instructions = u32::MAX;
+        shell.timings.guest_fuel.instructions = u32::MAX;
         let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
         shell.apply_shell_action(first_tab, 1280, 800);
-        assert_eq!(shell.timings.guest_instructions, u32::MAX);
+        assert_eq!(shell.timings.guest_fuel.instructions, u32::MAX);
         assert!(shell.get_view(0).get_banner().is_some());
     }
 
@@ -2525,9 +2526,9 @@ mod tests {
         let mut fill_widths = Vec::new();
         for _ in 0..2 {
             thread::sleep(ANIMATION_WAIT);
-            shell.timings.guest_instructions = 0;
+            shell.timings.guest_fuel.instructions = 0;
             buffers.draw(&mut shell);
-            assert!(shell.timings.guest_instructions > 0);
+            assert!(shell.timings.guest_fuel.instructions > 0);
             assert!(shell.has_redraw_request());
             fill_widths.push(read_progress_fill_width(shell.get_view(0)));
         }
@@ -2536,9 +2537,9 @@ mod tests {
         click_view_element(&mut shell, &mut buffers, ANIMATE);
         assert!(!shell.has_redraw_request());
         thread::sleep(ANIMATION_WAIT);
-        shell.timings.guest_instructions = 0;
+        shell.timings.guest_fuel.instructions = 0;
         buffers.draw(&mut shell);
-        assert_eq!(shell.timings.guest_instructions, 0);
+        assert_eq!(shell.timings.guest_fuel.instructions, 0);
     }
 
     // Catches a redraw request that runs a guest behind another tab, and a guest that stays asleep when its tab comes back.
@@ -2588,9 +2589,9 @@ mod tests {
             if reload {
                 shell.reload_view(0, 1280, 800);
             }
-            shell.timings.guest_instructions = 0;
+            shell.timings.guest_fuel.instructions = 0;
             buffers.draw(&mut shell);
-            assert_eq!(shell.timings.guest_instructions, 0);
+            assert_eq!(shell.timings.guest_fuel.instructions, 0);
             for _ in 0..2 {
                 buffers.draw(&mut shell);
                 assert!(shell.get_view(0).is_running());
@@ -2601,7 +2602,7 @@ mod tests {
         }
     }
 
-    // Catches a click that gives the keys to a guest that never asked for them, an entering click that also reaches the guest as clicked_id, buttons that reach the pane beside the captured one, and buttons that miss a key, drop a button another key still holds or take a key repeat for a press.
+    // Catches a click that gives the keys to a guest that never asked for them, an entering click that also reaches the guest as clicked_id, buttons that reach the pane beside the captured one, buttons that miss a key, drop a button another key still holds or take a key repeat for a press, and an entry that leaves the guest without the capture bit until a key goes down.
     #[test]
     fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_change_of_its_buttons_runs_it() {
         let files = GuestFiles::write("capture_entry", 1);
@@ -2620,12 +2621,16 @@ mod tests {
             assert!(shell.capture.is_some());
             let guest = shell.get_view(0).get_guest().unwrap();
             assert_eq!(guest.read_frame_context().clicked_id, clicked_id);
+            assert_eq!(
+                read_shown_status_flags(shell.get_view(0)),
+                FRAME_STATUS_HAS_CAPTURE
+            );
         }
 
         apply_key(&mut shell, KeyCode::KeyW, true);
-        apply_key(&mut shell, KeyCode::ControlLeft, true);
+        apply_key(&mut shell, KeyCode::Space, true);
         buffers.draw(&mut shell);
-        let forward_fire = FRAME_BUTTON_FORWARD | FRAME_BUTTON_FIRE;
+        let forward_fire = FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FORWARD | FRAME_BUTTON_FIRE;
         assert_eq!(read_shown_status_flags(shell.get_view(0)), forward_fire);
         assert_eq!(read_shown_status_flags(shell.get_view(1)), 0);
         apply_key(&mut shell, KeyCode::ArrowUp, true);
@@ -2637,7 +2642,7 @@ mod tests {
         buffers.draw(&mut shell);
         assert_eq!(
             read_shown_status_flags(shell.get_view(0)),
-            FRAME_BUTTON_FIRE
+            FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FIRE
         );
     }
 
@@ -2654,7 +2659,7 @@ mod tests {
         buffers.draw(&mut shell);
         assert_eq!(
             read_shown_status_flags(shell.get_view(0)),
-            FRAME_BUTTON_FORWARD | FRAME_BUTTON_MENU
+            FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FORWARD | FRAME_BUTTON_MENU
         );
         apply_key(&mut shell, KeyCode::Escape, false);
         assert!(!shell.release_capture_on_escape_hold(deadline));
@@ -2995,7 +3000,7 @@ mod tests {
         buffers.draw(&mut shell);
         assert_eq!(
             read_shown_status_flags(shell.get_view(0)),
-            FRAME_BUTTON_FORWARD
+            FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FORWARD
         );
         shell
     }

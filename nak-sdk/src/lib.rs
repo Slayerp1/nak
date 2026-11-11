@@ -104,6 +104,13 @@ impl ElementSink for ArenaSink {
         element.text_len = end - self.high;
         true
     }
+
+    #[inline]
+    fn write_pixels(&mut self, element: &mut UiElement, pixels: &[u32]) -> bool {
+        element.text_offset = pixels.as_ptr().addr() as u32;
+        element.text_len = size_of_val(pixels) as u32;
+        true
+    }
 }
 
 impl ArenaSink {

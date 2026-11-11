@@ -19,7 +19,9 @@ use crate::fetch::{
 };
 use crate::layout::{ClipRect, LayoutError, LayoutSolveResult, LayoutSolver, TextSelection};
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
-use crate::sandbox::{GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, SandboxTrap, verify_nak};
+use crate::sandbox::{
+    GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, RenderFuel, SandboxTrap, verify_nak,
+};
 use nak_abi::{
     FRAME_STATUS_REQUEST_REDRAW, FRAME_STATUS_WANTS_CAPTURE, FrameContext, GpuPrimitive,
     MAX_IMAGE_BYTES, NakHeader, WireRequest, WireResponse,
@@ -38,7 +40,7 @@ static NEXT_LOAD_TICKET: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct FrameTimings {
-    pub guest_instructions: u32,
+    pub guest_fuel: RenderFuel,
     pub guest_us: f64,
     pub pass0_us: f64,
     pub solve_us: f64,
@@ -83,7 +85,7 @@ pub struct InputState {
     pub scroll_y: i32,
     pub scroll_remainder: f64,
     pub hot_id: u64,
-    pub buttons: u32,
+    pub status_flags: u32,
     pub selection: Option<TextSelection>,
 }
 
@@ -261,12 +263,18 @@ impl View {
         };
         let result = instance.run_render(context);
         timings.guest_us = calculate_elapsed_us(started);
-        timings.guest_instructions = match result {
-            Ok(instructions) => instructions,
-            Err(fault) if fault.trap == SandboxTrap::OutOfFuel => MAX_FRAME_INSTRUCTIONS,
-            Err(_) => 0,
+        timings.guest_fuel = match result {
+            Ok(fuel) => fuel,
+            Err(GuestFault {
+                trap: SandboxTrap::OutOfFuel { instruction_limit },
+                ..
+            }) => RenderFuel {
+                instructions: instruction_limit,
+                instruction_limit,
+            },
+            Err(_) => RenderFuel::default(),
         };
-        self.state = update_after_render(&self.state, result);
+        self.state = update_after_render(&self.state, result.map(|fuel| fuel.instructions));
         if result.is_err() {
             return;
         }
@@ -449,10 +457,11 @@ impl View {
                     fault.trap,
                     self.format_location(fault.pc)
                 );
-                if fault.trap == SandboxTrap::OutOfFuel {
-                    format!("{stop}, one render() ran past {MAX_FRAME_INSTRUCTIONS} instructions")
-                } else {
-                    stop
+                match fault.trap {
+                    SandboxTrap::OutOfFuel { instruction_limit } => {
+                        format!("{stop}, one render() ran past {instruction_limit} instructions")
+                    }
+                    _ => stop,
                 }
             }
             ViewState::Failed(ViewError::Layout(error)) => {
@@ -805,7 +814,7 @@ fn read_header(image: &[u8]) -> NakHeader {
 
 fn record_host_frame(timings: &mut FrameTimings, started: Instant) {
     timings.guest_us = calculate_elapsed_us(started);
-    timings.guest_instructions = 0;
+    timings.guest_fuel = RenderFuel::default();
     timings.pass0_us = 0.0;
 }
 
@@ -843,13 +852,15 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::atlas::PIXELS;
     use crate::fetch::tests::{build_header, parse_link, serve_reply};
     use crate::layout::{NodeRect, TextPos};
-    use crate::pipeline::{build_guests, read_guest_elf};
+    use crate::pipeline::{SOLVE_ATLAS_BYTES, build_guests, filter_primitives, read_guest_elf};
+    use crate::sandbox::MAX_FIRST_FRAME_INSTRUCTIONS;
     use crate::sandbox::test_support::{
         TEST_KEY, build_panic_image, counted_loop_image, counted_status_loop_image,
     };
-    use nak_abi::{NAK_MAGIC, NAK_WIRE_VERSION, WIRE_STATUS_OK};
+    use nak_abi::{NAK_MAGIC, NAK_WIRE_VERSION, PRIM_KIND_ICON_RGBA, WIRE_STATUS_OK};
 
     const CACHE_VIEW_W: u16 = 800;
     const CACHE_VIEW_H: u16 = 300;
@@ -857,8 +868,11 @@ mod tests {
     const CACHE_PRIMITIVES: usize = 8192;
     const CACHE_IDLE_FRAMES: usize = 5;
     const CACHE_SCROLL_Y: i32 = 240;
+    const CACHE_SLOT_COUNT: usize = 2;
     const NO_POINTER: [i32; 2] = [-1, -1];
     const LOOP_ITERATIONS: u32 = 3_200_000;
+    const INIT_LOOP_ITERATIONS: u32 = 5_000_000;
+    const RUNAWAY_INIT_LOOP_ITERATIONS: u32 = 16_500_000;
     const LICENSES_VIEW_H: i32 = 200;
     const THUMB_SHIFT_PX: i32 = 10;
     const LOAD_WAIT: Duration = Duration::from_secs(5);
@@ -881,7 +895,9 @@ mod tests {
 
         let fault = GuestFault {
             pc: 0x1000,
-            trap: SandboxTrap::OutOfFuel,
+            trap: SandboxTrap::OutOfFuel {
+                instruction_limit: MAX_FRAME_INSTRUCTIONS,
+            },
         };
         for state in [
             ViewState::Running { hot_frames: 2 },
@@ -898,16 +914,7 @@ mod tests {
     // Catches a throttle policy that counts instructions from the wrong source or lets a real guest keep burning its budget past the third click.
     #[test]
     fn a_guest_that_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_click() {
-        let image = counted_loop_image(LOOP_ITERATIONS);
-        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-        let mut view = View::new(
-            GuestAddress::File(PathBuf::new()),
-            image,
-            instance,
-            BTreeMap::new(),
-            0.0,
-            None,
-        );
+        let mut view = open_image(counted_loop_image(LOOP_ITERATIONS));
         let mut timings = FrameTimings::default();
         let click = FrameContext {
             clicked_id: 1,
@@ -921,9 +928,9 @@ mod tests {
             view.render(click, &mut timings);
             assert!(
                 (HOT_FRAME_INSTRUCTIONS..MAX_FRAME_INSTRUCTIONS)
-                    .contains(&timings.guest_instructions),
+                    .contains(&timings.guest_fuel.instructions),
                 "the loop ran {} instructions",
-                timings.guest_instructions
+                timings.guest_fuel.instructions
             );
             assert_eq!(view.state, expected);
         }
@@ -933,16 +940,10 @@ mod tests {
     #[test]
     fn a_guest_that_requests_redraw_and_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_frame()
      {
-        let image = counted_status_loop_image(LOOP_ITERATIONS, FRAME_STATUS_REQUEST_REDRAW);
-        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-        let mut view = View::new(
-            GuestAddress::File(PathBuf::new()),
-            image,
-            instance,
-            BTreeMap::new(),
-            0.0,
-            None,
-        );
+        let mut view = open_image(counted_status_loop_image(
+            LOOP_ITERATIONS,
+            FRAME_STATUS_REQUEST_REDRAW,
+        ));
         let mut timings = FrameTimings::default();
         for expected in [
             ViewState::Running { hot_frames: 1 },
@@ -950,46 +951,52 @@ mod tests {
             ViewState::Throttled,
         ] {
             view.render(FrameContext::default(), &mut timings);
-            assert!(timings.guest_instructions >= HOT_FRAME_INSTRUCTIONS);
+            assert!(timings.guest_fuel.instructions >= HOT_FRAME_INSTRUCTIONS);
             assert_eq!(view.state, expected);
             assert_eq!(view.wants_redraw(), expected != ViewState::Throttled);
         }
     }
 
+    // Catches a first-call limit that holds on every call or on none, a Reload that keeps the spent first call, a banner or timings that show the limit of another call, and a panic that shows a limit.
     #[test]
-    fn a_guest_that_runs_out_of_fuel_reports_the_instruction_limit_in_its_banner_and_timings_and_a_panic_does_not()
+    fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_later_one_under_the_frame_limit()
      {
-        let limit = MAX_FRAME_INSTRUCTIONS.to_string();
-        let check = |image: Vec<u8>, trap: SandboxTrap, instructions: u32| {
-            let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-            let mut view = View::new(
-                GuestAddress::File(PathBuf::new()),
-                image,
-                instance,
-                BTreeMap::new(),
-                0.0,
-                None,
-            );
-            let mut timings = FrameTimings::default();
-            view.render(FrameContext::default(), &mut timings);
-            let ViewState::Failed(ViewError::Guest(fault)) = view.state else {
-                panic!("the guest stops with {trap}, the view is {:?}", view.state);
-            };
-            assert_eq!(fault.trap, trap);
-            assert_eq!(timings.guest_instructions, instructions, "{trap}");
-            let text = view.get_banner().unwrap().text;
-            assert_eq!(
-                text.contains(&limit),
-                trap == SandboxTrap::OutOfFuel,
-                "{text}"
-            );
-        };
-        check(
-            counted_loop_image(MAX_FRAME_INSTRUCTIONS),
-            SandboxTrap::OutOfFuel,
-            MAX_FRAME_INSTRUCTIONS,
+        let path = env::temp_dir().join(format!("nak-first-frame-{}.nak", process::id()));
+        fs::write(&path, counted_loop_image(INIT_LOOP_ITERATIONS)).unwrap();
+        let mut view = View::open_file(&path).unwrap();
+        let (load_sender, _loads) = mpsc::channel();
+        let wake = Arc::new(Mutex::new(None));
+        let mut timings = FrameTimings::default();
+        view.render(FrameContext::default(), &mut timings);
+        assert_eq!(view.state, ViewState::Running { hot_frames: 1 });
+        assert_eq!(
+            timings.guest_fuel.instruction_limit,
+            MAX_FIRST_FRAME_INSTRUCTIONS
         );
-        check(build_panic_image(), SandboxTrap::GuestPanic, 0);
+        view.render(FrameContext::default(), &mut timings);
+        assert_out_of_fuel(&view, &timings, MAX_FRAME_INSTRUCTIONS);
+        assert!(view.reload(&load_sender, &wake));
+        view.render(FrameContext::default(), &mut timings);
+        fs::remove_file(&path).unwrap();
+        assert!(view.is_running(), "{:?}", view.state);
+        assert_eq!(
+            timings.guest_fuel.instruction_limit,
+            MAX_FIRST_FRAME_INSTRUCTIONS
+        );
+
+        let mut runaway = open_image(counted_loop_image(RUNAWAY_INIT_LOOP_ITERATIONS));
+        runaway.render(FrameContext::default(), &mut timings);
+        assert_out_of_fuel(&runaway, &timings, MAX_FIRST_FRAME_INSTRUCTIONS);
+
+        let mut panicked = open_image(build_panic_image());
+        panicked.render(FrameContext::default(), &mut timings);
+        let ViewState::Failed(ViewError::Guest(fault)) = panicked.state else {
+            panic!("the guest panics, the view is {:?}", panicked.state);
+        };
+        assert_eq!(fault.trap, SandboxTrap::GuestPanic);
+        assert_eq!(timings.guest_fuel.instructions, 0);
+        let text = panicked.get_banner().unwrap().text;
+        assert!(!text.contains("instructions"), "{text}");
     }
 
     // Catches an address bar that hands an about address to the file system, an unknown page that opens anyway, and a view that scrolls content that fits or scrolls past its end.
@@ -1162,7 +1169,7 @@ mod tests {
         solve_idle_frames(&mut view, wide, NO_POINTER);
 
         let squeezed_capacity = view.solve_cache.result.emitted_primitives / 2;
-        let squeezed = solve_and_compare(&mut view, wide, NO_POINTER, squeezed_capacity);
+        let squeezed = solve_and_compare(&mut view, wide, NO_POINTER, squeezed_capacity, 0);
         assert!(squeezed.dropped_primitives > 0);
         assert_ne!(view.solve_cache.idle_frames, COPY_IDLE_FRAMES);
         solve_idle_frames(&mut view, wide, NO_POINTER);
@@ -1175,10 +1182,93 @@ mod tests {
         solve_idle_frames(&mut failed, wide, NO_POINTER);
     }
 
+    // Catches a solve cache that keeps a solve which wrote RGBA pixels, whose kept atlas offsets then point into the slot of the other frame in flight.
+    #[test]
+    fn idle_frames_with_a_visible_rgba_buffer_point_into_the_atlas_slot_they_are_given() {
+        build_guests();
+        let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
+        let path = env::temp_dir().join(format!("nak-solve-slots-{}.nak", process::id()));
+        fs::write(&path, &packed.image).unwrap();
+        let mut view = View::open_file(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let viewport = FrameContext {
+            viewport_w: CACHE_VIEW_W,
+            viewport_h: CACHE_VIEW_H,
+            ..FrameContext::default()
+        };
+        let wide = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), CACHE_VIEW_H.into());
+        view.render(viewport, &mut FrameTimings::default());
+        view.solve(
+            wide,
+            NO_POINTER[0],
+            NO_POINTER[1],
+            &mut Atlas::new_empty(),
+            &mut [],
+        );
+        view.scroll_by(-1_000_000);
+        let key = SolveKey {
+            view_rect: wide,
+            scroll_y: view.input.scroll_y,
+            mouse_x: NO_POINTER[0],
+            mouse_y: NO_POINTER[1],
+            selection: None,
+        };
+        let mut slot = vec![0u8; SOLVE_ATLAS_BYTES];
+        let mut primitives = vec![GpuPrimitive::default(); CACHE_PRIMITIVES];
+        let solved = view
+            .run_solver(
+                key,
+                &mut Atlas::new(&mut slot, PIXELS.len() as u32),
+                &mut primitives,
+            )
+            .unwrap();
+        let emitted = &primitives[..solved.emitted_primitives];
+        assert_eq!(filter_primitives(emitted, PRIM_KIND_ICON_RGBA).len(), 1);
+        for frame in 0..CACHE_IDLE_FRAMES {
+            solve_and_compare(
+                &mut view,
+                wide,
+                NO_POINTER,
+                CACHE_PRIMITIVES,
+                frame % CACHE_SLOT_COUNT,
+            );
+        }
+    }
+
+    fn open_image(image: Vec<u8>) -> View {
+        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+        View::new(
+            GuestAddress::File(PathBuf::new()),
+            image,
+            instance,
+            BTreeMap::new(),
+            0.0,
+            None,
+        )
+    }
+
+    fn assert_out_of_fuel(view: &View, timings: &FrameTimings, instruction_limit: u32) {
+        let ViewState::Failed(ViewError::Guest(fault)) = view.state else {
+            panic!("the guest runs out of fuel, the view is {:?}", view.state);
+        };
+        assert_eq!(fault.trap, SandboxTrap::OutOfFuel { instruction_limit });
+        assert_eq!(
+            timings.guest_fuel,
+            RenderFuel {
+                instructions: instruction_limit,
+                instruction_limit,
+            }
+        );
+        let text = view.get_banner().unwrap().text;
+        let limit = format!("ran past {instruction_limit} instructions");
+        assert!(text.contains(&limit), "{text}");
+    }
+
     fn solve_idle_frames(view: &mut View, view_rect: ClipRect, pointer: [i32; 2]) {
         let copies = (0..CACHE_IDLE_FRAMES)
-            .filter(|_| {
-                solve_and_compare(view, view_rect, pointer, CACHE_PRIMITIVES);
+            .filter(|&frame| {
+                let slot = frame % CACHE_SLOT_COUNT;
+                solve_and_compare(view, view_rect, pointer, CACHE_PRIMITIVES, slot);
                 view.solve_cache.idle_frames == COPY_IDLE_FRAMES
             })
             .count();
@@ -1193,6 +1283,7 @@ mod tests {
         view_rect: ClipRect,
         [mouse_x, mouse_y]: [i32; 2],
         capacity: usize,
+        slot: usize,
     ) -> LayoutSolveResult {
         let key = SolveKey {
             view_rect,
@@ -1201,18 +1292,21 @@ mod tests {
             mouse_y,
             selection: view.input.selection,
         };
+        let base = (PIXELS.len() + slot * SOLVE_ATLAS_BYTES) as u32;
+        let mut cached_slot = vec![0u8; SOLVE_ATLAS_BYTES];
         let mut cached = vec![GpuPrimitive::default(); capacity];
         let solved = view.solve(
             view_rect,
             mouse_x,
             mouse_y,
-            &mut Atlas::new_empty(),
+            &mut Atlas::new(&mut cached_slot, base),
             &mut cached,
         );
         let cached_nodes = collect_solved_nodes(&view.solver);
+        let mut full_slot = vec![0u8; SOLVE_ATLAS_BYTES];
         let mut full = vec![GpuPrimitive::default(); capacity];
         let reference = view
-            .run_solver(key, &mut Atlas::new_empty(), &mut full)
+            .run_solver(key, &mut Atlas::new(&mut full_slot, base), &mut full)
             .unwrap_or_default();
         assert_eq!(solved, reference);
         let emitted = reference.emitted_primitives;

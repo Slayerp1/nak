@@ -1181,6 +1181,10 @@ impl ElementSink for &mut LayoutSolver {
         element.text_len = (self.text_scratch.len() - start) as u32;
         true
     }
+
+    fn write_pixels(&mut self, _element: &mut UiElement, _pixels: &[u32]) -> bool {
+        true
+    }
 }
 
 pub fn measure_text_width(atlas: &impl FontAtlas, text: &str, font_size: u16) -> i32 {

@@ -77,7 +77,14 @@ const CARD_LINES: [&str; 5] = [
     "No guest code runs for that.",
     "Heights come from the text.",
 ];
+const PICTURE_WIDTH: u16 = 32;
+const PICTURE_HEIGHT: u16 = 20;
+const PICTURE_PIXELS: usize = PICTURE_WIDTH as usize * PICTURE_HEIGHT as usize;
+const PICTURE_SCALE: u16 = 5;
+const PICTURE_GREEN: u32 = 0x60;
+const OPAQUE_ALPHA: u32 = 0xFF;
 
+static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
 static SECTION: AtomicU32 = AtomicU32::new(ALL);
 static CLICKS: AtomicU32 = AtomicU32::new(0);
 static WARNING_ON: AtomicU32 = AtomicU32::new(0);
@@ -104,6 +111,7 @@ fn render(ui: &mut Ui, ctx: &FrameContext) {
             }
             if is_shown(section, MASONRY) {
                 write_masonry(ui);
+                write_picture(ui);
             }
         });
         if MODAL_OPEN.load(Ordering::Relaxed) != 0 {
@@ -264,6 +272,33 @@ fn write_masonry(ui: &mut Ui) {
             });
         }
     });
+}
+
+fn write_picture(ui: &mut Ui) {
+    let theme = ui.theme;
+    let panel = ui.style_panel().col().pad(12).gap(8);
+    ui.container(panel, |ui| {
+        let title = Style::new().font(16).text_color(theme.text);
+        ui.text(title, "Picture");
+        let picture = Style::new()
+            .w(PICTURE_WIDTH * PICTURE_SCALE)
+            .h(PICTURE_HEIGHT * PICTURE_SCALE);
+        ui.rgba_buffer(picture, &PICTURE, PICTURE_WIDTH, PICTURE_HEIGHT);
+    });
+}
+
+const fn paint_picture() -> [u32; PICTURE_PIXELS] {
+    let width = PICTURE_WIDTH as u32;
+    let height = PICTURE_HEIGHT as u32;
+    let mut pixels = [0; PICTURE_PIXELS];
+    let mut index = 0;
+    while index < PICTURE_PIXELS {
+        let red = (index as u32 % width) * 255 / (width - 1);
+        let blue = (index as u32 / width) * 255 / (height - 1);
+        pixels[index] = red << 24 | PICTURE_GREEN << 16 | blue << 8 | OPAQUE_ALPHA;
+        index += 1;
+    }
+    pixels
 }
 
 fn write_modal(ui: &mut Ui) {

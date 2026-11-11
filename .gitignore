@@ -1,5 +1,6 @@
 /target
 /guests/target
+/guests/doom/target
 **/*.rs.bk
 *.pdb
 *.key

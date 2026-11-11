@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt::Write;
+use std::time::{Duration, Instant};
 
 use super::tab::Tab;
 use crate::layout::{ClipRect, LayoutSolver};
@@ -23,7 +24,7 @@ pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
 pub(super) const PRESENT_MODE: u64 = id("present_mode");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
 const DEVTOOLS_WIDTH: u16 = 356;
-const DEVTOOLS_HEIGHT: u16 = 380;
+const DEVTOOLS_HEIGHT: u16 = 400;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_CONTENT_WIDTH: u16 = DEVTOOLS_WIDTH - 2 * DEVTOOLS_PADDING;
 const DEVTOOLS_GAP: u16 = 6;
@@ -52,6 +53,7 @@ const LAYOUT_FLAG_NAMES: [LayoutFlagName; 15] = [
     LayoutFlagName::new(LAYOUT_NO_SELECT, "NO_SELECT"),
 ];
 const RING_SLOT_KB: usize = RING_SLOT_BYTES / 1024;
+const TIMING_WINDOW: Duration = Duration::from_millis(500);
 // @INVARIANT The atlas bakes the Greek block and has no U+00B5, so the micro sign of the DevTools rows is the Greek mu U+03BC
 const MICROSECONDS: &str = "\u{3bc}s";
 const PERFORMANCE_TAB: u64 = id("performance_tab");
@@ -96,10 +98,89 @@ pub(super) struct InspectedElement {
     pub(super) element_index: usize,
 }
 
+#[derive(Default)]
+pub(super) struct TimingWindow {
+    pub(super) shown: FrameTimings,
+    pub(super) shown_frame_max_us: f64,
+    pub(super) shown_fps: Option<f64>,
+    first_frame: Option<Instant>,
+    last_frame: Option<Instant>,
+    frames: u32,
+    sum: FrameTimings,
+    frame_max_us: f64,
+    shows_open_window: bool,
+}
+
+impl TimingWindow {
+    pub(super) fn add_frame(&mut self, timings: &FrameTimings, frame_started: Instant) {
+        let since = |instant: Option<Instant>| {
+            instant.map(|instant| frame_started.saturating_duration_since(instant))
+        };
+        if since(self.last_frame).is_none_or(|gap| gap >= TIMING_WINDOW) {
+            self.start_window();
+            self.shows_open_window = true;
+        } else if since(self.first_frame).is_some_and(|age| age >= TIMING_WINDOW) {
+            self.show_window();
+            self.shows_open_window = false;
+            self.start_window();
+        }
+        self.first_frame.get_or_insert(frame_started);
+        self.last_frame = Some(frame_started);
+        self.frames += 1;
+        let sum = &mut self.sum;
+        sum.guest_us += timings.guest_us;
+        sum.guest_instructions = sum.guest_instructions.max(timings.guest_instructions);
+        sum.pass0_us += timings.pass0_us;
+        sum.solve_us += timings.solve_us;
+        sum.views_solve_us += timings.views_solve_us;
+        sum.shell_us += timings.shell_us;
+        sum.record_submit_us += timings.record_submit_us;
+        sum.gpu_us += timings.gpu_us;
+        sum.frame_us += timings.frame_us;
+        sum.wait_us += timings.wait_us;
+        self.frame_max_us = self.frame_max_us.max(timings.frame_us);
+        if self.shows_open_window {
+            self.show_window();
+        }
+    }
+
+    fn start_window(&mut self) {
+        self.first_frame = None;
+        self.frames = 0;
+        self.sum = FrameTimings::default();
+        self.frame_max_us = 0.0;
+    }
+
+    fn show_window(&mut self) {
+        let frames = f64::from(self.frames);
+        let sum = &self.sum;
+        self.shown = FrameTimings {
+            guest_us: sum.guest_us / frames,
+            guest_instructions: sum.guest_instructions,
+            pass0_us: sum.pass0_us / frames,
+            solve_us: sum.solve_us / frames,
+            views_solve_us: sum.views_solve_us / frames,
+            shell_us: sum.shell_us / frames,
+            record_submit_us: sum.record_submit_us / frames,
+            gpu_us: sum.gpu_us / frames,
+            frame_us: sum.frame_us / frames,
+            wait_us: sum.wait_us / frames,
+            ..FrameTimings::default()
+        };
+        self.shown_frame_max_us = self.frame_max_us;
+        let span_s = match (self.first_frame, self.last_frame) {
+            (Some(first), Some(last)) => last.saturating_duration_since(first).as_secs_f64(),
+            _ => 0.0,
+        };
+        self.shown_fps = (self.frames > 1 && span_s > 0.0).then(|| (frames - 1.0) / span_s);
+    }
+}
+
 pub(super) fn write_devtools(
     ui: &mut Ui<&mut LayoutSolver>,
     current: DevToolsTab,
     timings: &FrameTimings,
+    timing_window: &TimingWindow,
     tab: &Tab,
     inspected: Option<InspectedElement>,
 ) {
@@ -128,7 +209,7 @@ pub(super) fn write_devtools(
         ui.container(
             Style::new().col().gap(DEVTOOLS_ROW_GAP),
             |ui| match current {
-                DevToolsTab::Performance => write_performance_rows(ui, timings),
+                DevToolsTab::Performance => write_performance_rows(ui, timings, timing_window),
                 DevToolsTab::Elements => write_elements_rows(ui, tab, inspected),
                 DevToolsTab::Memory => write_memory_rows(ui, tab.get_active_view()),
                 DevToolsTab::Network => write_network_rows(ui, tab.get_active_view()),
@@ -182,11 +263,16 @@ impl LayoutFlagName {
     }
 }
 
-fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings) {
-    write_us_row(ui, "guest", timings.guest_us);
-    write_instructions_row(ui, timings.guest_instructions);
-    write_us_row(ui, "pass 0", timings.pass0_us);
-    write_us_row(ui, "solve", timings.solve_us);
+fn write_performance_rows(
+    ui: &mut Ui<&mut LayoutSolver>,
+    timings: &FrameTimings,
+    timing_window: &TimingWindow,
+) {
+    let shown = &timing_window.shown;
+    write_us_row(ui, "guest", shown.guest_us);
+    write_instructions_row(ui, shown.guest_instructions);
+    write_us_row(ui, "pass 0", shown.pass0_us);
+    write_us_row(ui, "solve", shown.solve_us);
     ui.kv_row(
         "view",
         format_args!(
@@ -198,14 +284,24 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, timings: &FrameTimings
         "views",
         format_args!(
             "{} panes, {:.1} {MICROSECONDS}",
-            timings.views, timings.views_solve_us
+            timings.views, shown.views_solve_us
         ),
     );
-    write_us_row(ui, "shell", timings.shell_us);
-    write_us_row(ui, "record+submit", timings.record_submit_us);
-    write_us_row(ui, "gpu", timings.gpu_us);
-    write_us_row(ui, "frame", timings.frame_us);
-    write_us_row(ui, "wait", timings.wait_us);
+    write_us_row(ui, "shell", shown.shell_us);
+    write_us_row(ui, "record+submit", shown.record_submit_us);
+    write_us_row(ui, "gpu", shown.gpu_us);
+    ui.kv_row(
+        "frame",
+        format_args!(
+            "{:.1}, max {:.1} {MICROSECONDS}",
+            shown.frame_us, timing_window.shown_frame_max_us
+        ),
+    );
+    match timing_window.shown_fps {
+        Some(fps) => ui.kv_row("fps", format_args!("{fps:.1}")),
+        None => ui.kv_row("fps", "1 frame"),
+    }
+    write_us_row(ui, "wait", shown.wait_us);
     ui.kv_row("draws", "1, descriptors: 0");
     let ring_used_kb = (timings.total_primitives * size_of::<GpuPrimitive>()).div_ceil(1024);
     ui.kv_row("ring", format_args!("{ring_used_kb} / {RING_SLOT_KB} KB"));
@@ -502,6 +598,75 @@ mod tests {
         }
     }
 
+    // Catches a window that shows numbers from before a pause, hides sparse frames, averages over frames of another window, loses the maximum of the instructions or of the frame, or claims a rate from one frame.
+    #[test]
+    fn the_timing_window_starts_over_after_a_pause_and_publishes_half_seconds_of_steady_frames() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let frame = |frame_us: f64, guest_instructions: u32| FrameTimings {
+            guest_us: frame_us / 2.0,
+            guest_instructions,
+            frame_us,
+            ..FrameTimings::default()
+        };
+        let mut window = TimingWindow::default();
+
+        window.add_frame(&frame(100.0, 10), at(0));
+        assert_eq!(window.shown.frame_us, 100.0);
+        assert_eq!(window.shown_fps, None);
+        window.add_frame(&frame(300.0, 30), at(10));
+        assert_eq!(window.shown.frame_us, 200.0);
+        assert_rate(window.shown_fps, 100.0);
+        window.add_frame(&frame(200.0, 20), at(250));
+        window.add_frame(&frame(200.0, 20), at(450));
+        window.add_frame(&frame(1000.0, 5), at(500));
+        assert_eq!(window.shown.frame_us, 200.0);
+        assert_eq!(window.shown.guest_us, 100.0);
+        assert_eq!(window.shown_frame_max_us, 300.0);
+        assert_eq!(window.shown.guest_instructions, 30);
+        assert_rate(window.shown_fps, 3.0 / 0.45);
+        window.add_frame(&frame(5000.0, 50), at(600));
+        assert_eq!(window.shown.frame_us, 200.0);
+        window.add_frame(&frame(10.0, 1), at(1000));
+        assert_eq!(window.shown.frame_us, 3000.0);
+        assert_eq!(window.shown_frame_max_us, 5000.0);
+        assert_eq!(window.shown.guest_instructions, 50);
+        assert_rate(window.shown_fps, 10.0);
+
+        window.add_frame(&frame(20.0, 2), at(3000));
+        assert_eq!(window.shown.frame_us, 20.0);
+        assert_eq!(window.shown.guest_instructions, 2);
+        assert_eq!(window.shown_fps, None);
+
+        for (frame_us, ms) in [(40.0, 4000), (80.0, 5000), (160.0, 6000)] {
+            window.add_frame(&frame(frame_us, 1), at(ms));
+            assert_eq!(window.shown.frame_us, frame_us);
+            assert_eq!(window.shown_frame_max_us, frame_us);
+            assert_eq!(window.shown_fps, None);
+        }
+
+        window.add_frame(&frame(100.0, 1), at(7000));
+        window.add_frame(&frame(300.0, 3), at(7100));
+        assert_eq!(window.shown.frame_us, 200.0);
+        assert_rate(window.shown_fps, 10.0);
+        window.add_frame(&frame(200.0, 2), at(7200));
+        window.add_frame(&frame(900.0, 9), at(7500));
+        assert_eq!(window.shown.frame_us, 200.0);
+        assert_eq!(window.shown_frame_max_us, 300.0);
+        assert_eq!(window.shown.guest_instructions, 3);
+        assert_rate(window.shown_fps, 10.0);
+        window.add_frame(&frame(1100.0, 11), at(7600));
+        assert_eq!(window.shown.frame_us, 200.0);
+    }
+
+    fn assert_rate(fps: Option<f64>, expected: f64) {
+        let fps = fps.expect("a window of two frames or more has a rate");
+        assert!(
+            (fps - expected).abs() < 1e-6,
+            "fps {fps}, expected {expected}"
+        );
+    }
+
     fn assert_tabs_fit(guest: View) {
         let mut tab = Tab::new(0, guest);
         tab.cycle_split();
@@ -522,12 +687,27 @@ mod tests {
             present_mode: "Mailbox",
             ..FrameTimings::default()
         };
+        let slowest_frame = FrameTimings {
+            frame_us: 1_000_000.0,
+            ..timings
+        };
+        let mut timing_window = TimingWindow::default();
+        let started = Instant::now();
+        timing_window.add_frame(&slowest_frame, started);
+        timing_window.add_frame(&slowest_frame, started + Duration::from_millis(1));
         let window = ClipRect::from_viewport(0, 0, 800, 600);
 
         for devtools_tab in DEVTOOLS_TABS {
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0, 0);
-            write_devtools(&mut ui, devtools_tab, &timings, &tab, inspected);
+            write_devtools(
+                &mut ui,
+                devtools_tab,
+                &timings,
+                &timing_window,
+                &tab,
+                inspected,
+            );
             solver
                 .solve(
                     window,

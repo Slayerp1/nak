@@ -297,6 +297,7 @@ impl App {
             present_mode,
             self.resizes,
             self.frames_presented,
+            frame_started,
         );
         self.update_title();
         Ok(())

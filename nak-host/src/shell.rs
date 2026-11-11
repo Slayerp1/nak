@@ -24,7 +24,7 @@ use crate::renderer::FrameSlot;
 use crate::view::{FrameTimings, Guest, View, calculate_elapsed_us};
 use address::AddressEdit;
 use devtools::{
-    DEVTOOLS_TABS, DevToolsTab, InspectedElement, PRESENT_MODE, write_devtools,
+    DEVTOOLS_TABS, DevToolsTab, InspectedElement, PRESENT_MODE, TimingWindow, write_devtools,
     write_inspector_boxes,
 };
 use nak_abi::{
@@ -129,6 +129,7 @@ pub struct Shell {
     present_mode_requested: bool,
     about_visible: bool,
     timings: FrameTimings,
+    timing_window: TimingWindow,
     started: Instant,
     shell_hot_id: u64,
     pointer_view: Option<usize>,
@@ -167,6 +168,7 @@ impl Shell {
             present_mode_requested: false,
             about_visible: false,
             timings: FrameTimings::default(),
+            timing_window: TimingWindow::default(),
             started: Instant::now(),
             shell_hot_id: 0,
             pointer_view: None,
@@ -319,6 +321,7 @@ impl Shell {
         present_mode: &'static str,
         resizes: u64,
         frames_presented: u64,
+        frame_started: Instant,
     ) {
         self.timings.record_submit_us = record_submit_us;
         self.timings.gpu_us = gpu_us;
@@ -327,6 +330,7 @@ impl Shell {
         self.timings.present_mode = present_mode;
         self.timings.resizes = resizes;
         self.timings.frames_presented = frames_presented;
+        self.timing_window.add_frame(&self.timings, frame_started);
     }
 
     pub fn record_pointer(&mut self, position: PhysicalPosition<f64>) -> bool {
@@ -750,6 +754,7 @@ impl Shell {
         });
         let strip = calculate_tab_strip(window_w, tabs.len());
         let timings = self.timings;
+        let timing_window = &self.timing_window;
         let menu_visible = self.menu_visible;
         let devtools_visible = self.devtools_visible;
         let devtools_tab = self.devtools_tab;
@@ -819,7 +824,14 @@ impl Shell {
                             write_about(ui);
                         }
                         if devtools_visible {
-                            write_devtools(ui, devtools_tab, &timings, tab, inspected);
+                            write_devtools(
+                                ui,
+                                devtools_tab,
+                                &timings,
+                                timing_window,
+                                tab,
+                                inspected,
+                            );
                         }
                     });
                 });

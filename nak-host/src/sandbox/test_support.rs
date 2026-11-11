@@ -7,8 +7,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use super::HEADER_BYTES;
 use super::interpreter::{A0, RA};
 use nak_abi::{
-    FRAME_STATUS_REQUEST_REDRAW, FrameContext, NAK_ABI_VERSION, NAK_MAGIC, NAK_SIGNED_HEADER_BYTES,
-    NakHeader, OS_PAGE_BYTES, signed_message_parts,
+    FrameContext, NAK_ABI_VERSION, NAK_MAGIC, NAK_SIGNED_HEADER_BYTES, NakHeader, OS_PAGE_BYTES,
+    signed_message_parts,
 };
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
@@ -125,11 +125,15 @@ pub(crate) fn counted_loop_image(iterations: u32) -> Vec<u8> {
     sign_code(&[&assemble_counted_loop(iterations)[..], &[ret()]].concat())
 }
 
-pub(crate) fn counted_redraw_loop_image(iterations: u32) -> Vec<u8> {
-    let status_flags = offset_of!(FrameContext, status_flags) as i32;
+pub(crate) fn counted_status_loop_image(iterations: u32, status_flags: u32) -> Vec<u8> {
+    assert!(
+        status_flags < 2048,
+        "one ADDI holds a 12-bit signed immediate"
+    );
+    let offset = offset_of!(FrameContext, status_flags) as i32;
     let request = [
-        i(ADDI, T1, ZERO, FRAME_STATUS_REQUEST_REDRAW as i32),
-        s(SW, A0, T1, status_flags),
+        i(ADDI, T1, ZERO, status_flags as i32),
+        s(SW, A0, T1, offset),
         ret(),
     ];
     sign_code(&[&assemble_counted_loop(iterations)[..], &request].concat())

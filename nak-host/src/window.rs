@@ -11,7 +11,7 @@ use ash::vk;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{CursorIcon, Window, WindowId};
 
@@ -136,9 +136,14 @@ impl ApplicationHandler for App {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
-            }
-            | WindowEvent::Focused(false) => {
+            } => {
                 if self.shell.end_drag() {
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::Focused(false) => {
+                let ended_drag = self.shell.end_drag();
+                if self.shell.release_capture() || ended_drag {
                     self.request_redraw();
                 }
             }
@@ -150,7 +155,7 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.shell.record_modifiers(modifiers.state());
             }
-            WindowEvent::KeyboardInput { event, .. } => self.apply_key_press(&event),
+            WindowEvent::KeyboardInput { event, .. } => self.apply_key(&event),
             WindowEvent::DroppedFile(path) => self.open_dropped_file(&path),
             _ => {}
         }
@@ -163,6 +168,18 @@ impl ApplicationHandler for App {
         if self.shell.apply_loads(size.width, size.height) {
             self.request_redraw();
         }
+    }
+
+    // @INVARIANT Windows repeats only the key pressed last, so a held Esc is timed by the event loop
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.shell.release_capture_on_escape_hold(Instant::now()) {
+            self.request_redraw();
+        }
+        let control_flow = self
+            .shell
+            .get_escape_deadline()
+            .map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+        event_loop.set_control_flow(control_flow);
     }
 }
 
@@ -331,14 +348,15 @@ impl App {
         }
     }
 
-    fn apply_key_press(&mut self, event: &KeyEvent) {
-        if event.state != ElementState::Pressed {
-            return;
-        }
+    fn apply_key(&mut self, event: &KeyEvent) {
         let Some(size) = self.get_window_size() else {
             return;
         };
-        if self.shell.apply_key_press(event, size.width, size.height) {
+        let changed = match event.state {
+            ElementState::Pressed => self.shell.apply_key_press(event, size.width, size.height),
+            ElementState::Released => self.shell.apply_key_release(event),
+        };
+        if changed {
             self.request_redraw();
         }
     }

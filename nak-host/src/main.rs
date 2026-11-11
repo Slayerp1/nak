@@ -23,7 +23,7 @@ use std::process::ExitCode;
 use std::thread;
 
 use ash::vk;
-use winit::event_loop::{ControlFlow, EventLoop};
+use winit::event_loop::EventLoop;
 
 use crate::os_startup::StartupTimer;
 use crate::pages::HostPage;
@@ -82,7 +82,6 @@ fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
             return Err(format!("cannot open the event loop: {error}"));
         }
     };
-    event_loop.set_control_flow(ControlFlow::Wait);
     shell.install_wake(event_loop.create_proxy());
     let mut app = App::new(
         shell,

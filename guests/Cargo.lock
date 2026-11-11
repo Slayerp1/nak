@@ -44,6 +44,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "keys"
+version = "0.1.0"
+dependencies = [
+ "nak-sdk",
+]
+
+[[package]]
 name = "nak-abi"
 version = "0.1.0"
 dependencies = [

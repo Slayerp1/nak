@@ -14,6 +14,8 @@ use nak_abi::{
     LAYOUT_ROW, LAYOUT_WRAP, UiElement,
 };
 
+pub const BADGE_FONT_SIZE: u16 = 14;
+pub const BADGE_PADDING_X: u16 = 8;
 pub const BUTTON_HEIGHT: u16 = 32;
 pub const KV_FONT_SIZE: u16 = 14;
 pub const PILL_MIN_WIDTH: u16 = 2 * PILL_PADDING + PILL_CLOSE_SIZE;
@@ -60,6 +62,7 @@ pub struct Ui<S> {
     current_parent: u32,
     overflow: bool,
     redraw_requested: bool,
+    capture_requested: bool,
     hot_id: u64,
     clicked_id: u64,
 }
@@ -73,6 +76,7 @@ impl<S: ElementSink> Ui<S> {
             current_parent: 0,
             overflow: false,
             redraw_requested: false,
+            capture_requested: false,
             hot_id,
             clicked_id,
         }
@@ -264,9 +268,9 @@ impl<S: ElementSink> Ui<S> {
             .center_cross()
             .no_select()
             .h(24)
-            .pad_xy(8, 0)
+            .pad_xy(BADGE_PADDING_X, 0)
             .radius(12)
-            .font(14)
+            .font(BADGE_FONT_SIZE)
             .bg(with_alpha(color, TONE_FILL_ALPHA))
             .border(color, 1)
             .text_color(color);
@@ -460,6 +464,15 @@ impl<S: ElementSink> Ui<S> {
 
     pub fn has_requested_redraw(&self) -> bool {
         self.redraw_requested
+    }
+
+    /// A guest asks in every frame it wants the keys, and a click inside its View then sends them to it.
+    pub fn request_capture(&mut self) {
+        self.capture_requested = true;
+    }
+
+    pub fn has_requested_capture(&self) -> bool {
+        self.capture_requested
     }
 
     pub fn into_sink(self) -> S {

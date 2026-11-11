@@ -1,0 +1,83 @@
+#![no_std]
+#![no_main]
+
+use nak_sdk::{
+    FRAME_BUTTON_BACKWARD, FRAME_BUTTON_ENTER, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD,
+    FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
+    FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
+    FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
+    FRAME_BUTTON_YES, FrameContext, Style, Tone, Ui, id, nak_main,
+};
+
+const HINT: &str = "Click here to send the keys to this pane, and hold Esc to take them back.";
+const STATUS_FLAGS: u64 = id("status_flags");
+const BUTTONS: [Button; 16] = [
+    Button::new(FRAME_BUTTON_FORWARD, "Forward (W, Up)"),
+    Button::new(FRAME_BUTTON_BACKWARD, "Backward (S, Down)"),
+    Button::new(FRAME_BUTTON_STRAFE_LEFT, "Strafe left (A)"),
+    Button::new(FRAME_BUTTON_STRAFE_RIGHT, "Strafe right (D)"),
+    Button::new(FRAME_BUTTON_TURN_LEFT, "Turn left (Left)"),
+    Button::new(FRAME_BUTTON_TURN_RIGHT, "Turn right (Right)"),
+    Button::new(FRAME_BUTTON_FIRE, "Fire (Ctrl)"),
+    Button::new(FRAME_BUTTON_USE, "Use (Space, E)"),
+    Button::new(FRAME_BUTTON_RUN, "Run (Shift)"),
+    Button::new(FRAME_BUTTON_PREVIOUS_WEAPON, "Previous weapon (Q)"),
+    Button::new(FRAME_BUTTON_NEXT_WEAPON, "Next weapon (R)"),
+    Button::new(FRAME_BUTTON_ENTER, "Enter (Enter)"),
+    Button::new(FRAME_BUTTON_MENU, "Menu (Esc)"),
+    Button::new(FRAME_BUTTON_MAP, "Map (Tab)"),
+    Button::new(FRAME_BUTTON_YES, "Yes (Y)"),
+    Button::new(FRAME_BUTTON_MENU_BACK, "Menu back (Backspace)"),
+];
+
+struct Button {
+    bit: u32,
+    label: &'static str,
+}
+
+impl Button {
+    const fn new(bit: u32, label: &'static str) -> Self {
+        Self { bit, label }
+    }
+}
+
+fn render(ui: &mut Ui, frame: &FrameContext) {
+    ui.request_capture();
+    let theme = ui.theme;
+    let page = Style::new()
+        .col()
+        .expand_w()
+        .expand_h()
+        .pad(16)
+        .gap(12)
+        .bg(theme.bg);
+    ui.container(page, |ui| {
+        ui.text(Style::new().font(20).text_color(theme.text), "Keys");
+        let hint = Style::new()
+            .wrap()
+            .expand_w()
+            .font(14)
+            .text_color(theme.text_muted);
+        ui.text(hint, HINT);
+        ui.container(Style::new().row().wrap().expand_w().gap(8), |ui| {
+            for button in &BUTTONS {
+                let tone = if frame.status_flags & button.bit != 0 {
+                    Tone::Success
+                } else {
+                    Tone::Neutral
+                };
+                ui.badge(button.label, tone);
+            }
+        });
+        let status_flags = Style::new()
+            .id(STATUS_FLAGS)
+            .font(14)
+            .text_color(theme.text_muted);
+        ui.text(
+            status_flags,
+            format_args!("status_flags {:#010x}", frame.status_flags),
+        );
+    });
+}
+
+nak_main!(render);

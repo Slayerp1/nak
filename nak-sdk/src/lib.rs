@@ -165,7 +165,12 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
     } else {
         0
     };
-    let status_flags = overflow | redraw;
+    let capture = if ui.has_requested_capture() {
+        FRAME_STATUS_WANTS_CAPTURE
+    } else {
+        0
+    };
+    let status_flags = overflow | redraw | capture;
     let sink = ui.into_sink();
     // @SAFETY ctx is the same FrameContext read above and render holds no reference into it
     unsafe {

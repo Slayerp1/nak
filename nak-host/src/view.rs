@@ -21,8 +21,8 @@ use crate::layout::{ClipRect, LayoutError, LayoutSolveResult, LayoutSolver, Text
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
 use crate::sandbox::{GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, SandboxTrap, verify_nak};
 use nak_abi::{
-    FRAME_STATUS_REQUEST_REDRAW, FrameContext, GpuPrimitive, MAX_IMAGE_BYTES, NakHeader,
-    WireRequest, WireResponse,
+    FRAME_STATUS_REQUEST_REDRAW, FRAME_STATUS_WANTS_CAPTURE, FrameContext, GpuPrimitive,
+    MAX_IMAGE_BYTES, NakHeader, WireRequest, WireResponse,
 };
 use nak_ui::Tone;
 
@@ -83,6 +83,7 @@ pub struct InputState {
     pub scroll_y: i32,
     pub scroll_remainder: f64,
     pub hot_id: u64,
+    pub buttons: u32,
     pub selection: Option<TextSelection>,
 }
 
@@ -196,6 +197,10 @@ impl View {
 
     pub fn wants_redraw(&self) -> bool {
         self.is_running() && self.solver.get_status_flags() & FRAME_STATUS_REQUEST_REDRAW != 0
+    }
+
+    pub fn wants_capture(&self) -> bool {
+        self.is_running() && self.solver.get_status_flags() & FRAME_STATUS_WANTS_CAPTURE != 0
     }
 
     pub fn is_loading(&self) -> bool {
@@ -842,7 +847,7 @@ mod tests {
     use crate::layout::{NodeRect, TextPos};
     use crate::pipeline::{build_guests, read_guest_elf};
     use crate::sandbox::test_support::{
-        TEST_KEY, build_panic_image, counted_loop_image, counted_redraw_loop_image,
+        TEST_KEY, build_panic_image, counted_loop_image, counted_status_loop_image,
     };
     use nak_abi::{NAK_MAGIC, NAK_WIRE_VERSION, WIRE_STATUS_OK};
 
@@ -928,7 +933,7 @@ mod tests {
     #[test]
     fn a_guest_that_requests_redraw_and_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_frame()
      {
-        let image = counted_redraw_loop_image(LOOP_ITERATIONS);
+        let image = counted_status_loop_image(LOOP_ITERATIONS, FRAME_STATUS_REQUEST_REDRAW);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let mut view = View::new(
             GuestAddress::File(PathBuf::new()),

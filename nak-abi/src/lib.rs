@@ -77,6 +77,31 @@ pub const FRAME_STATUS_ARENA_OVERFLOW: u32 = 1 << 0;
 /// Set in `FrameContext::status_flags` when the guest has another frame to show and asks the Host to call `render()` again.
 pub const FRAME_STATUS_REQUEST_REDRAW: u32 = 1 << 3;
 
+/// Set in `FrameContext::status_flags` when a click inside the View gives the keys to the guest.
+pub const FRAME_STATUS_WANTS_CAPTURE: u32 = 1 << 4;
+
+/// The bits of `FrameContext::status_flags` written by the guest, and the only ones the Host reads back.
+pub const FRAME_STATUS_OUTPUT_BITS: u32 =
+    FRAME_STATUS_ARENA_OVERFLOW | FRAME_STATUS_REQUEST_REDRAW | FRAME_STATUS_WANTS_CAPTURE;
+
+/// Bits 16 to 31 of `FrameContext::status_flags` on entry hold the buttons pressed while the View has the keys, and stay 0 in every other View.
+pub const FRAME_BUTTON_FORWARD: u32 = 1 << 16;
+pub const FRAME_BUTTON_BACKWARD: u32 = 1 << 17;
+pub const FRAME_BUTTON_STRAFE_LEFT: u32 = 1 << 18;
+pub const FRAME_BUTTON_STRAFE_RIGHT: u32 = 1 << 19;
+pub const FRAME_BUTTON_TURN_LEFT: u32 = 1 << 20;
+pub const FRAME_BUTTON_TURN_RIGHT: u32 = 1 << 21;
+pub const FRAME_BUTTON_FIRE: u32 = 1 << 22;
+pub const FRAME_BUTTON_USE: u32 = 1 << 23;
+pub const FRAME_BUTTON_RUN: u32 = 1 << 24;
+pub const FRAME_BUTTON_PREVIOUS_WEAPON: u32 = 1 << 25;
+pub const FRAME_BUTTON_NEXT_WEAPON: u32 = 1 << 26;
+pub const FRAME_BUTTON_ENTER: u32 = 1 << 27;
+pub const FRAME_BUTTON_MENU: u32 = 1 << 28;
+pub const FRAME_BUTTON_MAP: u32 = 1 << 29;
+pub const FRAME_BUTTON_YES: u32 = 1 << 30;
+pub const FRAME_BUTTON_MENU_BACK: u32 = 1 << 31;
+
 pub const LAYOUT_ROW: u32 = 1 << 0;
 pub const LAYOUT_COL: u32 = 1 << 1;
 pub const LAYOUT_WRAP: u32 = 1 << 2;

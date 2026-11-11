@@ -7,10 +7,10 @@ use core::ops::{ControlFlow, Range};
 use crate::sandbox::GuestArena;
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, GpuPrimitive, ICON_CLOSE, ICON_WARNING, LAYOUT_COL, LAYOUT_EXPAND_H,
-    LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER,
-    LAYOUT_ROW, LAYOUT_WRAP, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
-    PRIM_KIND_ICON_RGBA, UiElement,
+    ANCHOR_RIGHT, FRAME_STATUS_OUTPUT_BITS, GpuPrimitive, ICON_CLOSE, ICON_WARNING, LAYOUT_COL,
+    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
+    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, UiElement,
 };
 use nak_ui::{ElementSink, SELECTION_COLOR, TextPart, Ui};
 
@@ -913,7 +913,8 @@ impl LayoutSolver {
             });
         }
         self.frame_bytes_used = frame_bytes_used;
-        self.status_flags = ctx.status_flags;
+        // @INVARIANT The buttons of the entry stay in the field of a guest that never writes it, so only the output bits are read back
+        self.status_flags = ctx.status_flags & FRAME_STATUS_OUTPUT_BITS;
 
         let n = self.elements.len();
         self.snap_text_offsets.clear();

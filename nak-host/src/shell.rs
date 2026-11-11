@@ -5,7 +5,7 @@ use std::mem;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use winit::dpi::PhysicalPosition;
 use winit::event::{KeyEvent, MouseScrollDelta};
@@ -17,6 +17,7 @@ use crate::atlas::Atlas;
 use crate::fetch::{LoadResult, RemoteAddress, WakeProxy};
 use crate::layout::{
     ClipRect, FontAtlas, LayoutSolveResult, LayoutSolver, NodeRect, TextSelection,
+    measure_text_width,
 };
 use crate::os_startup::{read_clipboard, write_clipboard};
 use crate::pages::HostPage;
@@ -28,11 +29,16 @@ use devtools::{
     write_inspector_boxes,
 };
 use nak_abi::{
-    FrameContext, GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT,
+    FRAME_BUTTON_BACKWARD, FRAME_BUTTON_ENTER, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD,
+    FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
+    FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
+    FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
+    FRAME_BUTTON_YES, FrameContext, GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU,
+    ICON_RELOAD, ICON_SPLIT,
 };
 use nak_ui::{
-    BUTTON_HEIGHT, PILL_MIN_WIDTH, Style, TEXT_FIELD_PADDING, TextCursor, Tone, Ui, Variant, id,
-    id_idx, with_alpha,
+    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, PILL_MIN_WIDTH, Style, TEXT_FIELD_PADDING,
+    TextCursor, Tone, Ui, Variant, id, id_idx, with_alpha,
 };
 use tab::Tab;
 
@@ -66,6 +72,8 @@ const NO_POINTER: i16 = -1;
 const SCROLL_FONT_PX: u16 = 16;
 const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
 const SHELL_PRIMITIVES: usize = 16384;
+const CAPTURE_HINT: &str = "Hold Esc to release the keys";
+const ESCAPE_HOLD: Duration = Duration::from_millis(600);
 const TAB_ID_NAME: &str = "tab";
 const TAB_CLOSE_ID_NAME: &str = "tab_close";
 const RELOAD_VIEW_ID_NAME: &str = "reload_view";
@@ -104,6 +112,31 @@ const EXIT_FRAME: ShellFrame = ShellFrame {
     cursor: CursorIcon::Default,
     cycle_present_mode: false,
 };
+// @INVARIANT KeyCode names the physical key, so W A S D stay on the same keys under a Greek or an AZERTY layout
+const BUTTON_KEYS: [ButtonKey; 21] = [
+    ButtonKey::new(KeyCode::KeyW, FRAME_BUTTON_FORWARD),
+    ButtonKey::new(KeyCode::ArrowUp, FRAME_BUTTON_FORWARD),
+    ButtonKey::new(KeyCode::KeyS, FRAME_BUTTON_BACKWARD),
+    ButtonKey::new(KeyCode::ArrowDown, FRAME_BUTTON_BACKWARD),
+    ButtonKey::new(KeyCode::KeyA, FRAME_BUTTON_STRAFE_LEFT),
+    ButtonKey::new(KeyCode::KeyD, FRAME_BUTTON_STRAFE_RIGHT),
+    ButtonKey::new(KeyCode::ArrowLeft, FRAME_BUTTON_TURN_LEFT),
+    ButtonKey::new(KeyCode::ArrowRight, FRAME_BUTTON_TURN_RIGHT),
+    ButtonKey::new(KeyCode::ControlLeft, FRAME_BUTTON_FIRE),
+    ButtonKey::new(KeyCode::ControlRight, FRAME_BUTTON_FIRE),
+    ButtonKey::new(KeyCode::Space, FRAME_BUTTON_USE),
+    ButtonKey::new(KeyCode::KeyE, FRAME_BUTTON_USE),
+    ButtonKey::new(KeyCode::ShiftLeft, FRAME_BUTTON_RUN),
+    ButtonKey::new(KeyCode::ShiftRight, FRAME_BUTTON_RUN),
+    ButtonKey::new(KeyCode::KeyQ, FRAME_BUTTON_PREVIOUS_WEAPON),
+    ButtonKey::new(KeyCode::KeyR, FRAME_BUTTON_NEXT_WEAPON),
+    ButtonKey::new(KeyCode::Enter, FRAME_BUTTON_ENTER),
+    ButtonKey::new(KeyCode::Escape, FRAME_BUTTON_MENU),
+    ButtonKey::new(KeyCode::Tab, FRAME_BUTTON_MAP),
+    ButtonKey::new(KeyCode::KeyY, FRAME_BUTTON_YES),
+    ButtonKey::new(KeyCode::Backspace, FRAME_BUTTON_MENU_BACK),
+];
+const _: () = assert!(BUTTON_KEYS.len() <= u32::BITS as usize);
 
 pub struct ShellFrame {
     pub primitive_count: usize,
@@ -120,6 +153,7 @@ pub struct Shell {
     input: WindowInput,
     modifiers: ModifiersState,
     address_edit: Option<AddressEdit>,
+    capture: Option<KeyCapture>,
     revealed_view: Option<usize>,
     exit_requested: bool,
     menu_visible: bool,
@@ -159,6 +193,7 @@ impl Shell {
             },
             modifiers: ModifiersState::default(),
             address_edit: None,
+            capture: None,
             revealed_view: None,
             exit_requested: false,
             menu_visible: false,
@@ -268,6 +303,7 @@ impl Shell {
         if view_clicked && let Some(index) = pointer_view {
             self.get_tab_mut().active_view = index;
         }
+        let enters_capture = view_clicked && self.enter_capture(pointer_view);
 
         let rects = self.calculate_view_rects();
         let view_capacity = slot.primitives.len() - SHELL_PRIMITIVES;
@@ -286,13 +322,14 @@ impl Shell {
                 view_rect,
                 has_pointer,
                 index == active_view,
-                view_clicked && has_pointer,
+                view_clicked && has_pointer && !enters_capture,
                 &mut atlas,
                 &mut slot.primitives[view_primitives..view_capacity],
             );
             view_primitives += solved.emitted_primitives;
             view_dropped += solved.dropped_primitives;
         }
+        self.release_lost_capture();
         self.update_inspected_element();
 
         let shell_started = Instant::now();
@@ -401,6 +438,7 @@ impl Shell {
         else {
             return false;
         };
+        self.capture = None;
         let close_id = id_idx(TAB_CLOSE_ID_NAME, self.tabs[index].serial);
         self.apply_shell_action(close_id, window_w, window_h);
         self.input.pending_shell_change = true;
@@ -440,6 +478,9 @@ impl Shell {
     }
 
     pub fn apply_key_press(&mut self, event: &KeyEvent, window_w: u32, window_h: u32) -> bool {
+        if self.capture.is_some() && event.logical_key != Key::Named(NamedKey::F12) {
+            return self.apply_captured_key(event.physical_key, true, event.repeat);
+        }
         let is_shortcut = self.modifiers.control_key() && !self.modifiers.alt_key();
         if !event.repeat && is_shortcut && is_letter_key(event, "c", KeyCode::KeyC) {
             self.copy_selected_text();
@@ -472,10 +513,29 @@ impl Shell {
         self.edit_address(event, is_shortcut)
     }
 
+    pub fn apply_key_release(&mut self, event: &KeyEvent) -> bool {
+        self.apply_captured_key(event.physical_key, false, event.repeat)
+    }
+
+    pub fn release_capture(&mut self) -> bool {
+        self.capture.take().is_some()
+    }
+
+    pub fn release_capture_on_escape_hold(&mut self, now: Instant) -> bool {
+        self.get_escape_deadline()
+            .is_some_and(|deadline| now >= deadline)
+            && self.release_capture()
+    }
+
+    pub fn get_escape_deadline(&self) -> Option<Instant> {
+        self.capture.as_ref()?.escape_deadline
+    }
+
     pub fn open_dropped_file(&mut self, path: &Path, window_w: u32, window_h: u32) {
         let is_first_file = !mem::replace(&mut self.input.pending_drop, true);
         self.input.pending_shell_change = true;
         self.revealed_view = None;
+        self.capture = None;
         self.body_rect = calculate_body_rect(window_w, window_h);
         let body_rect = self.body_rect;
         let mouse_x = i32::from(self.input.mouse_x);
@@ -583,10 +643,14 @@ impl Shell {
     ) -> LayoutSolveResult {
         let mut rendered = None;
         let view_hot_id = self.find_view_hot_id(index, has_pointer);
+        let buttons = self.calculate_held_buttons(index);
         let view = self.get_view(index);
         let redraws = self.honors_redraw(index) && !view.has_unsolved_frame();
-        if (clicked || view_hot_id != view.input.hot_id || redraws) && view.is_running() {
-            self.get_view_mut(index).input.hot_id = view_hot_id;
+        let input_changed = view_hot_id != view.input.hot_id || buttons != view.input.buttons;
+        if (clicked || input_changed || redraws) && view.is_running() {
+            let input = &mut self.get_view_mut(index).input;
+            input.hot_id = view_hot_id;
+            input.buttons = buttons;
             let clicked_id = if clicked { view_hot_id } else { 0 };
             rendered = Some(self.render_view(index, view_rect, has_pointer, clicked_id));
         }
@@ -754,7 +818,11 @@ impl Shell {
             visible_text: edit.get_visible_text(),
             cursor: edit.measure_cursor(&atlas),
         });
-        let strip = calculate_tab_strip(window_w, tabs.len());
+        let capture_hint_w = self.capture.is_some().then(|| {
+            measure_text_width(&atlas, CAPTURE_HINT, BADGE_FONT_SIZE) as u32
+                + 2 * u32::from(BADGE_PADDING_X)
+        });
+        let strip = calculate_tab_strip(window_w, tabs.len(), capture_hint_w);
         let timings = self.timings;
         let timing_window = &self.timing_window;
         let menu_visible = self.menu_visible;
@@ -797,6 +865,9 @@ impl Shell {
                     .font(NEW_TAB_FONT_PX);
                 ui.text(new_tab, "+");
                 ui.node(Style::new().expand_w());
+                if capture_hint_w.is_some() {
+                    ui.badge(CAPTURE_HINT, Tone::Info);
+                }
                 ui.icon_button(SPLIT, ICON_SPLIT);
                 ui.icon_button(DEVTOOLS, ICON_DEVTOOLS);
                 ui.icon_button(CLOSE, ICON_CLOSE);
@@ -871,6 +942,14 @@ impl Shell {
         }
         if shell_clicked_id != DISMISS_OPEN_ERROR && !self.is_active_address(shell_clicked_id) {
             self.address_edit = None;
+        }
+        let pressed_view = self.find_pointer_view(shell_clicked_id);
+        if self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| Some(capture.view_index) != pressed_view)
+        {
+            self.capture = None;
         }
     }
 
@@ -1293,6 +1372,61 @@ impl Shell {
         }
     }
 
+    fn enter_capture(&mut self, clicked_view: Option<usize>) -> bool {
+        if self.capture.is_some() {
+            return false;
+        }
+        let Some(index) = clicked_view.filter(|&index| self.get_view(index).wants_capture()) else {
+            return false;
+        };
+        self.capture = Some(KeyCapture::new(index));
+        true
+    }
+
+    fn release_lost_capture(&mut self) {
+        if let Some(capture) = &self.capture
+            && !self
+                .get_tab()
+                .views
+                .get(capture.view_index)
+                .is_some_and(View::wants_capture)
+        {
+            self.capture = None;
+        }
+    }
+
+    fn apply_captured_key(&mut self, key: PhysicalKey, is_pressed: bool, is_repeat: bool) -> bool {
+        let Some(capture) = &mut self.capture else {
+            return false;
+        };
+        let Some(slot) = BUTTON_KEYS
+            .iter()
+            .position(|button_key| PhysicalKey::Code(button_key.code) == key)
+        else {
+            return false;
+        };
+        if is_repeat {
+            return false;
+        }
+        if key == PhysicalKey::Code(KeyCode::Escape) {
+            capture.escape_deadline = is_pressed.then(|| Instant::now() + ESCAPE_HOLD);
+        }
+        let bit = 1 << slot;
+        let held_keys = if is_pressed {
+            capture.held_keys | bit
+        } else {
+            capture.held_keys & !bit
+        };
+        mem::replace(&mut capture.held_keys, held_keys) != held_keys
+    }
+
+    fn calculate_held_buttons(&self, view_index: usize) -> u32 {
+        self.capture
+            .as_ref()
+            .filter(|capture| capture.view_index == view_index)
+            .map_or(0, KeyCapture::calculate_buttons)
+    }
+
     fn build_frame_context(
         &self,
         index: usize,
@@ -1318,6 +1452,7 @@ impl Shell {
             clicked_id,
             timestamp_us: self.started.elapsed().as_millis() as u64 * 1000,
             scroll_y: view.input.scroll_y,
+            status_flags: view.input.buttons,
             ..FrameContext::default()
         }
     }
@@ -1335,6 +1470,41 @@ enum Drag {
     Text {
         view_index: Option<usize>,
     },
+}
+
+struct KeyCapture {
+    view_index: usize,
+    held_keys: u32,
+    escape_deadline: Option<Instant>,
+}
+
+impl KeyCapture {
+    fn new(view_index: usize) -> Self {
+        Self {
+            view_index,
+            held_keys: 0,
+            escape_deadline: None,
+        }
+    }
+
+    fn calculate_buttons(&self) -> u32 {
+        BUTTON_KEYS
+            .iter()
+            .enumerate()
+            .filter(|&(slot, _)| self.held_keys & 1 << slot != 0)
+            .fold(0, |buttons, (_, key)| buttons | key.button)
+    }
+}
+
+struct ButtonKey {
+    code: KeyCode,
+    button: u32,
+}
+
+impl ButtonKey {
+    const fn new(code: KeyCode, button: u32) -> Self {
+        Self { code, button }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -1363,12 +1533,13 @@ impl TabStrip {
     }
 }
 
-fn calculate_tab_strip(window_w: u32, tab_count: usize) -> TabStrip {
+fn calculate_tab_strip(window_w: u32, tab_count: usize, capture_hint_w: Option<u32>) -> TabStrip {
     let tab_count = tab_count as u32;
     let gap = u32::from(BAR_GAP);
     let fixed = 2 * u32::from(BAR_PADDING_X)
         + TAB_ROW_BUTTONS * u32::from(BUTTON_HEIGHT)
-        + TAB_ROW_GAPS * gap;
+        + TAB_ROW_GAPS * gap
+        + capture_hint_w.map_or(0, |width| width + gap);
     let space = window_w.saturating_sub(fixed);
     let pills_space = space.saturating_sub((tab_count - 1) * gap);
     let share = pills_space / tab_count;
@@ -1664,11 +1835,13 @@ mod tests {
     use crate::pipeline::{build_guests, read_guest_elf};
     use crate::renderer::RING_SLOT_BYTES;
     use crate::sandbox::test_support::{
-        TEST_KEY, counted_loop_image, counted_redraw_loop_image, signed_image, test_header,
+        TEST_KEY, counted_loop_image, counted_status_loop_image, signed_image, test_header,
     };
+    use nak_abi::{FRAME_STATUS_REQUEST_REDRAW, FRAME_STATUS_WANTS_CAPTURE};
     use nak_ui::Theme;
 
     const ANIMATE: u64 = id("animate");
+    const STATUS_FLAGS: u64 = id("status_flags");
     const SHOWCASE_PROGRESS_WIDTH: u16 = 240;
     const SHOWCASE_PROGRESS_HEIGHT: u16 = 8;
     const ANIMATION_WAIT: Duration = Duration::from_millis(20);
@@ -2342,12 +2515,12 @@ mod tests {
     #[test]
     fn an_animating_guest_runs_every_frame_without_input_and_sleeps_once_it_stops_asking() {
         let files = GuestFiles::write("animate", 1);
-        let mut shell = open_showcase(&files);
+        let mut shell = open_workspace_guest(&files, "showcase");
         let mut buffers = FrameBuffers::new();
         buffers.draw(&mut shell);
         assert!(!shell.has_redraw_request());
 
-        click_animate(&mut shell, &mut buffers);
+        click_view_element(&mut shell, &mut buffers, ANIMATE);
         assert!(shell.has_redraw_request());
         let mut fill_widths = Vec::new();
         for _ in 0..2 {
@@ -2360,7 +2533,7 @@ mod tests {
         }
         assert_ne!(fill_widths[0], fill_widths[1]);
 
-        click_animate(&mut shell, &mut buffers);
+        click_view_element(&mut shell, &mut buffers, ANIMATE);
         assert!(!shell.has_redraw_request());
         thread::sleep(ANIMATION_WAIT);
         shell.timings.guest_instructions = 0;
@@ -2372,10 +2545,10 @@ mod tests {
     #[test]
     fn an_animating_guest_sleeps_behind_another_tab_and_runs_again_when_its_tab_comes_back() {
         let files = GuestFiles::write("animate_tab", 1);
-        let mut shell = open_showcase(&files);
+        let mut shell = open_workspace_guest(&files, "showcase");
         let mut buffers = FrameBuffers::new();
         buffers.draw(&mut shell);
-        click_animate(&mut shell, &mut buffers);
+        click_view_element(&mut shell, &mut buffers, ANIMATE);
         assert!(shell.has_redraw_request());
 
         shell.apply_shell_action(NEW_TAB, 1280, 800);
@@ -2405,7 +2578,7 @@ mod tests {
         let files = GuestFiles::write("redraw_opening", 1);
         fs::write(
             &files.paths[0],
-            counted_redraw_loop_image(HOT_LOOP_ITERATIONS),
+            counted_status_loop_image(HOT_LOOP_ITERATIONS, FRAME_STATUS_REQUEST_REDRAW),
         )
         .unwrap();
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
@@ -2426,6 +2599,152 @@ mod tests {
             assert!(!shell.get_view(0).is_running());
             assert!(!shell.has_redraw_request());
         }
+    }
+
+    // Catches a click that gives the keys to a guest that never asked for them, an entering click that also reaches the guest as clicked_id, buttons that reach the pane beside the captured one, and buttons that miss a key, drop a button another key still holds or take a key repeat for a press.
+    #[test]
+    fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_change_of_its_buttons_runs_it() {
+        let files = GuestFiles::write("capture_entry", 1);
+        let mut buffers = FrameBuffers::new();
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        shell.render_opening_frame(1280, 800);
+        click_at(&mut shell, &mut buffers, 640, 400);
+        assert!(shell.capture.is_none());
+
+        let mut shell = open_workspace_guest(&files, "keys");
+        shell.apply_shell_action(SPLIT, 1280, 800);
+        shell.load_into_view(1, View::open_file(&files.paths[0]), 1280, 800);
+        buffers.draw(&mut shell);
+        for clicked_id in [0, STATUS_FLAGS] {
+            click_view_element(&mut shell, &mut buffers, STATUS_FLAGS);
+            assert!(shell.capture.is_some());
+            let guest = shell.get_view(0).get_guest().unwrap();
+            assert_eq!(guest.read_frame_context().clicked_id, clicked_id);
+        }
+
+        apply_key(&mut shell, KeyCode::KeyW, true);
+        apply_key(&mut shell, KeyCode::ControlLeft, true);
+        buffers.draw(&mut shell);
+        let forward_fire = FRAME_BUTTON_FORWARD | FRAME_BUTTON_FIRE;
+        assert_eq!(read_shown_status_flags(shell.get_view(0)), forward_fire);
+        assert_eq!(read_shown_status_flags(shell.get_view(1)), 0);
+        apply_key(&mut shell, KeyCode::ArrowUp, true);
+        apply_key(&mut shell, KeyCode::KeyW, false);
+        buffers.draw(&mut shell);
+        assert_eq!(read_shown_status_flags(shell.get_view(0)), forward_fire);
+        apply_key(&mut shell, KeyCode::ArrowUp, false);
+        assert!(!shell.apply_captured_key(PhysicalKey::Code(KeyCode::KeyS), true, true));
+        buffers.draw(&mut shell);
+        assert_eq!(
+            read_shown_status_flags(shell.get_view(0)),
+            FRAME_BUTTON_FIRE
+        );
+    }
+
+    // Catches a way out of the capture that leaves the keys with the guest or leaves its last buttons held in the guest, a file drop or a middle click on another tab that keeps the capture, and a short Esc that ends the capture or never reaches the guest.
+    #[test]
+    fn every_way_out_of_the_capture_runs_the_guest_once_more_with_no_button_held() {
+        let files = GuestFiles::write("capture_exits", 1);
+        let mut buffers = FrameBuffers::new();
+
+        let mut shell = open_captured_keys(&files, &mut buffers);
+        apply_key(&mut shell, KeyCode::Escape, true);
+        let deadline = shell.get_escape_deadline().unwrap();
+        assert!(!shell.release_capture_on_escape_hold(deadline - Duration::from_millis(1)));
+        buffers.draw(&mut shell);
+        assert_eq!(
+            read_shown_status_flags(shell.get_view(0)),
+            FRAME_BUTTON_FORWARD | FRAME_BUTTON_MENU
+        );
+        apply_key(&mut shell, KeyCode::Escape, false);
+        assert!(!shell.release_capture_on_escape_hold(deadline));
+        assert!(shell.capture.is_some());
+        apply_key(&mut shell, KeyCode::Escape, true);
+        let deadline = shell.get_escape_deadline().unwrap();
+        assert!(shell.release_capture_on_escape_hold(deadline));
+        assert_keys_released(&mut shell, &mut buffers);
+
+        let mut shell = open_captured_keys(&files, &mut buffers);
+        click_at(&mut shell, &mut buffers, 960, 400);
+        assert_keys_released(&mut shell, &mut buffers);
+
+        let mut shell = open_captured_keys(&files, &mut buffers);
+        click_at(&mut shell, &mut buffers, 640, i32::from(BAR_HEIGHT / 2));
+        assert_keys_released(&mut shell, &mut buffers);
+
+        let mut shell = open_captured_keys(&files, &mut buffers);
+        assert!(shell.release_capture());
+        assert_keys_released(&mut shell, &mut buffers);
+
+        let mut shell = open_captured_keys(&files, &mut buffers);
+        drop_files(
+            &mut shell,
+            640.0,
+            f64::from(BAR_HEIGHT / 2),
+            &files.paths[..1],
+        );
+        assert!(shell.capture.is_none());
+        let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
+        shell.apply_shell_action(first_tab, 1280, 800);
+        assert_keys_released(&mut shell, &mut buffers);
+
+        let mut shell = open_captured_keys(&files, &mut buffers);
+        drop_files(
+            &mut shell,
+            960.0,
+            400.0,
+            &[files.directory.join("missing.nak")],
+        );
+        assert_keys_released(&mut shell, &mut buffers);
+
+        let mut shell = open_captured_keys(&files, &mut buffers);
+        let pill = find_shell_rect(&shell, id_idx(TAB_ID_NAME, shell.tabs[1].serial)).unwrap();
+        let [x, y] = [pill.x + pill.w / 2, pill.y + pill.h / 2];
+        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        assert!(shell.close_tab_under_pointer(1280, 800));
+        assert_keys_released(&mut shell, &mut buffers);
+    }
+
+    // Catches a capture that outlives its guest once the guest stops running, which keeps the hint on the bar and the keys away from the shell.
+    #[test]
+    fn the_capture_ends_once_its_guest_is_throttled() {
+        let files = GuestFiles::write("capture_throttle", 1);
+        let status_flags = FRAME_STATUS_WANTS_CAPTURE | FRAME_STATUS_REQUEST_REDRAW;
+        fs::write(
+            &files.paths[0],
+            counted_status_loop_image(HOT_LOOP_ITERATIONS, status_flags),
+        )
+        .unwrap();
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        let mut buffers = FrameBuffers::new();
+        shell.render_opening_frame(1280, 800);
+        click_at(&mut shell, &mut buffers, 640, 400);
+        assert!(shell.capture.is_some());
+        for _ in 0..2 {
+            buffers.draw(&mut shell);
+        }
+        assert!(!shell.get_view(0).is_running());
+        assert!(shell.capture.is_none());
+    }
+
+    // Catches a capture hint that the tab strip makes no room for, which pushes the window buttons past the right edge once the pills fill the bar.
+    #[test]
+    fn the_capture_hint_takes_its_room_from_the_tab_pills() {
+        let files = GuestFiles::write("capture_hint", 1);
+        let mut shell = open_workspace_guest(&files, "keys");
+        for _ in 0..7 {
+            shell.apply_shell_action(NEW_TAB, 1280, 800);
+        }
+        shell.apply_shell_action(id_idx(TAB_ID_NAME, 0), 1280, 800);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let pill = id_idx(TAB_ID_NAME, 0);
+        let pill_w = find_shell_rect(&shell, pill).unwrap().w;
+        click_at(&mut shell, &mut buffers, 640, 400);
+        assert!(shell.capture.is_some());
+        assert!(find_shell_rect(&shell, pill).unwrap().w < pill_w);
+        let close = find_shell_rect(&shell, CLOSE).unwrap();
+        assert!(close.x + close.w <= 1280 - i32::from(BAR_PADDING_X));
     }
 
     #[test]
@@ -2655,29 +2974,83 @@ mod tests {
             .collect()
     }
 
-    fn open_showcase(files: &GuestFiles) -> Shell {
+    fn open_workspace_guest(files: &GuestFiles, name: &str) -> Shell {
         build_guests();
-        let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
+        let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).unwrap();
         fs::write(&files.paths[0], packed.image).unwrap();
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
         shell.render_opening_frame(1280, 800);
         shell
     }
 
-    fn click_animate(shell: &mut Shell, buffers: &mut FrameBuffers) {
-        let solver = shell.get_view(0).get_solver();
-        let index = solver
-            .elements()
-            .iter()
-            .position(|element| element.id == ANIMATE)
-            .expect("the showcase shows the Animate toggle");
-        let rect = solver.get_node_rect(index);
-        let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2];
-        assert_eq!(shell.get_view(0).hit_test(x, y), ANIMATE);
+    fn open_captured_keys(files: &GuestFiles, buffers: &mut FrameBuffers) -> Shell {
+        let mut shell = open_workspace_guest(files, "keys");
+        shell.apply_shell_action(NEW_TAB, 1280, 800);
+        let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
+        shell.apply_shell_action(first_tab, 1280, 800);
+        shell.apply_shell_action(SPLIT, 1280, 800);
+        buffers.draw(&mut shell);
+        click_at(&mut shell, buffers, 320, 400);
+        apply_key(&mut shell, KeyCode::KeyW, true);
+        buffers.draw(&mut shell);
+        assert_eq!(
+            read_shown_status_flags(shell.get_view(0)),
+            FRAME_BUTTON_FORWARD
+        );
+        shell
+    }
+
+    fn click_at(shell: &mut Shell, buffers: &mut FrameBuffers, x: i32, y: i32) {
         shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
         buffers.draw(shell);
         shell.record_click();
         buffers.draw(shell);
+        shell.end_drag();
+    }
+
+    fn click_view_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {
+        let view = shell.get_view(0);
+        let rect = view.get_solver().get_node_rect(find_view_element(view, id));
+        let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2];
+        assert_eq!(view.hit_test(x, y), id);
+        click_at(shell, buffers, x, y);
+    }
+
+    fn apply_key(shell: &mut Shell, code: KeyCode, is_pressed: bool) -> bool {
+        shell.apply_captured_key(PhysicalKey::Code(code), is_pressed, false)
+    }
+
+    fn assert_keys_released(shell: &mut Shell, buffers: &mut FrameBuffers) {
+        buffers.draw(shell);
+        assert!(shell.capture.is_none());
+        assert_eq!(read_shown_status_flags(shell.get_view(0)), 0);
+    }
+
+    fn read_shown_status_flags(view: &View) -> u32 {
+        let solver = view.get_solver();
+        let element_index = find_view_element(view, STATUS_FLAGS);
+        let selection = TextSelection {
+            anchor: TextPos {
+                element_index,
+                byte_offset: 0,
+            },
+            focus: TextPos {
+                element_index,
+                byte_offset: usize::MAX,
+            },
+            element_count: solver.elements().len(),
+        };
+        let text = solver.collect_selected_text(selection).unwrap();
+        let digits = text.strip_prefix("status_flags 0x").unwrap();
+        u32::from_str_radix(digits, 16).unwrap()
+    }
+
+    fn find_view_element(view: &View, id: u64) -> usize {
+        view.get_solver()
+            .elements()
+            .iter()
+            .position(|element| element.id == id)
+            .expect("the view shows the element")
     }
 
     fn read_progress_fill_width(view: &View) -> u16 {

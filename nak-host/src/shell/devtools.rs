@@ -63,6 +63,44 @@ const NETWORK_TAB: u64 = id("network_tab");
 // @INVARIANT The panel id gives the shell hit test a nonzero id over the DevTools box, which keeps hover and clicks away from the View underneath, and no code compares it
 const DEVTOOLS_PANEL: u64 = id("devtools_panel");
 
+pub(super) struct DevTools {
+    pub(super) visible: bool,
+    pub(super) tab: DevToolsTab,
+    pub(super) inspected_element: Option<InspectedElement>,
+    pub(super) present_mode_requested: bool,
+    pub(super) timings: FrameTimings,
+    timing_window: TimingWindow,
+}
+
+impl DevTools {
+    pub(super) fn new() -> Self {
+        Self {
+            visible: false,
+            tab: DevToolsTab::Performance,
+            inspected_element: None,
+            present_mode_requested: false,
+            timings: FrameTimings::default(),
+            timing_window: TimingWindow::default(),
+        }
+    }
+
+    pub(super) fn is_showing(&self, tab: DevToolsTab) -> bool {
+        self.visible && self.tab == tab
+    }
+
+    pub(super) fn record_guest_timings(&mut self, rendered: &FrameTimings) {
+        self.timings.guest_us = rendered.guest_us;
+        self.timings.guest_fuel = rendered.guest_fuel;
+        self.timings.pass0_us = rendered.pass0_us;
+    }
+
+    pub(super) fn add_frame(&mut self, frame_started: Instant) -> bool {
+        let starts_after_pause = self.timing_window.add_frame(&self.timings, frame_started);
+        // @INVARIANT The panel of this frame was built before its timings entered the window, so a frame after a pause asks for one more frame to show its own numbers
+        starts_after_pause && self.is_showing(DevToolsTab::Performance)
+    }
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum DevToolsTab {
     Performance,
@@ -183,12 +221,11 @@ impl TimingWindow {
 
 pub(super) fn write_devtools(
     ui: &mut Ui<&mut LayoutSolver>,
-    current: DevToolsTab,
-    timings: &FrameTimings,
-    timing_window: &TimingWindow,
+    devtools: &DevTools,
     tab: &Tab,
     inspected: Option<InspectedElement>,
 ) {
+    let current = devtools.tab;
     let panel = ui
         .style_panel()
         .col()
@@ -214,7 +251,9 @@ pub(super) fn write_devtools(
         ui.container(
             Style::new().col().gap(DEVTOOLS_ROW_GAP),
             |ui| match current {
-                DevToolsTab::Performance => write_performance_rows(ui, timings, timing_window),
+                DevToolsTab::Performance => {
+                    write_performance_rows(ui, &devtools.timings, &devtools.timing_window);
+                }
                 DevToolsTab::Elements => write_elements_rows(ui, tab, inspected),
                 DevToolsTab::Memory => write_memory_rows(ui, tab.get_active_view()),
                 DevToolsTab::Network => write_network_rows(ui, tab.get_active_view()),
@@ -731,27 +770,22 @@ mod tests {
             present_mode: "Mailbox",
             ..FrameTimings::default()
         };
-        let slowest_frame = FrameTimings {
+        let mut devtools = DevTools::new();
+        devtools.timings = FrameTimings {
             frame_us: 1_000_000.0,
             ..timings
         };
-        let mut timing_window = TimingWindow::default();
         let started = Instant::now();
-        timing_window.add_frame(&slowest_frame, started);
-        timing_window.add_frame(&slowest_frame, started + Duration::from_millis(1));
+        devtools.add_frame(started);
+        devtools.add_frame(started + Duration::from_millis(1));
+        devtools.timings = timings;
         let window = ClipRect::from_viewport(0, 0, 800, 600);
 
         for devtools_tab in DEVTOOLS_TABS {
+            devtools.tab = devtools_tab;
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0, 0);
-            write_devtools(
-                &mut ui,
-                devtools_tab,
-                &timings,
-                &timing_window,
-                &tab,
-                inspected,
-            );
+            write_devtools(&mut ui, &devtools, &tab, inspected);
             solver
                 .solve(
                     window,

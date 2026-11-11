@@ -25,7 +25,7 @@ use crate::renderer::FrameSlot;
 use crate::view::{FrameTimings, Guest, View, calculate_elapsed_us};
 use address::AddressEdit;
 use devtools::{
-    DEVTOOLS_TABS, DevToolsTab, InspectedElement, PRESENT_MODE, TimingWindow, write_devtools,
+    DEVTOOLS_TABS, DevTools, DevToolsTab, InspectedElement, PRESENT_MODE, write_devtools,
     write_inspector_boxes,
 };
 use nak_abi::{
@@ -155,13 +155,8 @@ pub struct Shell {
     revealed_view: Option<usize>,
     exit_requested: bool,
     menu_visible: bool,
-    devtools_visible: bool,
-    devtools_tab: DevToolsTab,
-    inspected_element: Option<InspectedElement>,
-    present_mode_requested: bool,
     about_visible: bool,
-    timings: FrameTimings,
-    timing_window: TimingWindow,
+    devtools: DevTools,
     started: Instant,
     shell_hot_id: u64,
     pointer_view: Option<usize>,
@@ -195,13 +190,8 @@ impl Shell {
             revealed_view: None,
             exit_requested: false,
             menu_visible: false,
-            devtools_visible: false,
-            devtools_tab: DevToolsTab::Performance,
-            inspected_element: None,
-            present_mode_requested: false,
             about_visible: false,
-            timings: FrameTimings::default(),
-            timing_window: TimingWindow::default(),
+            devtools: DevTools::new(),
             started: Instant::now(),
             shell_hot_id: 0,
             pointer_view: None,
@@ -310,9 +300,9 @@ impl Shell {
         let mut view_dropped = 0;
         let view_count = self.get_tab().views.len();
         let active_view = self.get_tab().active_view;
-        self.timings.solve_us = 0.0;
-        self.timings.views_solve_us = 0.0;
-        self.timings.views = view_count;
+        self.devtools.timings.solve_us = 0.0;
+        self.devtools.timings.views_solve_us = 0.0;
+        self.devtools.timings.views = view_count;
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
             let has_pointer = pointer_view == Some(index);
             let solved = self.update_view(
@@ -335,15 +325,16 @@ impl Shell {
         let shell_solved =
             self.solve_shell(window_w, window_h, &mut slot.primitives[view_primitives..])?;
         self.shell_hot_id = shell_solved.hot_id;
-        self.timings.shell_us = rerun_us + calculate_elapsed_us(shell_started);
         let total_primitives = view_primitives + shell_solved.emitted_primitives;
-        self.timings.total_primitives = total_primitives;
-        self.timings.dropped_primitives = view_dropped + shell_solved.dropped_primitives;
+        let timings = &mut self.devtools.timings;
+        timings.shell_us = rerun_us + calculate_elapsed_us(shell_started);
+        timings.total_primitives = total_primitives;
+        timings.dropped_primitives = view_dropped + shell_solved.dropped_primitives;
         Ok(ShellFrame {
             primitive_count: total_primitives,
             exit_requested: false,
             cursor: self.pick_cursor_icon(),
-            cycle_present_mode: mem::take(&mut self.present_mode_requested),
+            cycle_present_mode: mem::take(&mut self.devtools.present_mode_requested),
         })
     }
 
@@ -358,16 +349,15 @@ impl Shell {
         frames_presented: u64,
         frame_started: Instant,
     ) -> bool {
-        self.timings.record_submit_us = record_submit_us;
-        self.timings.gpu_us = gpu_us;
-        self.timings.frame_us = frame_us;
-        self.timings.wait_us = wait_us;
-        self.timings.present_mode = present_mode;
-        self.timings.resizes = resizes;
-        self.timings.frames_presented = frames_presented;
-        let starts_after_pause = self.timing_window.add_frame(&self.timings, frame_started);
-        // @INVARIANT The panel of this frame was built before its timings entered the window, so a frame after a pause asks for one more frame to show its own numbers
-        starts_after_pause && self.devtools_visible && self.devtools_tab == DevToolsTab::Performance
+        let timings = &mut self.devtools.timings;
+        timings.record_submit_us = record_submit_us;
+        timings.gpu_us = gpu_us;
+        timings.frame_us = frame_us;
+        timings.wait_us = wait_us;
+        timings.present_mode = present_mode;
+        timings.resizes = resizes;
+        timings.frames_presented = frames_presented;
+        self.devtools.add_frame(frame_started)
     }
 
     pub fn record_pointer(&mut self, position: PhysicalPosition<f64>) -> bool {
@@ -590,13 +580,13 @@ impl Shell {
     }
 
     fn render_view_opening_frame(&mut self, index: usize, window_w: u32, window_h: u32) {
-        self.inspected_element = None;
+        self.devtools.inspected_element = None;
         self.body_rect = calculate_body_rect(window_w, window_h);
         let view_rect = self.calculate_view_rects()[index];
         let has_pointer = self.find_pointer_view(self.shell_hot_id) == Some(index);
         let rendered = self.render_view(index, view_rect, has_pointer, 0);
         if index == self.get_tab().active_view {
-            self.record_guest_timings(&rendered);
+            self.devtools.record_guest_timings(&rendered);
         }
         // @INVARIANT The throttle counts only frames driven by an event, so the opening frame and a Reload never count toward it
         self.get_view_mut(index).reset_hot_frames();
@@ -621,12 +611,6 @@ impl Shell {
         let mut timings = FrameTimings::default();
         self.get_view_mut(index).render(context, &mut timings);
         timings
-    }
-
-    fn record_guest_timings(&mut self, rendered: &FrameTimings) {
-        self.timings.guest_us = rendered.guest_us;
-        self.timings.guest_fuel = rendered.guest_fuel;
-        self.timings.pass0_us = rendered.pass0_us;
     }
 
     fn update_view(
@@ -670,14 +654,15 @@ impl Shell {
         let view = self.get_view_mut(index);
         view.input.hot_id = solved.hot_id;
         let elements = view.count_elements();
-        self.timings.views_solve_us += solve_us;
+        let devtools = &mut self.devtools;
+        devtools.timings.views_solve_us += solve_us;
         if is_active {
             if let Some(rendered) = &rendered {
-                self.record_guest_timings(rendered);
+                devtools.record_guest_timings(rendered);
             }
-            self.timings.solve_us = solve_us;
-            self.timings.elements = elements;
-            self.timings.primitives = solved.emitted_primitives;
+            devtools.timings.solve_us = solve_us;
+            devtools.timings.elements = elements;
+            devtools.timings.primitives = solved.emitted_primitives;
         }
         solved
     }
@@ -694,7 +679,7 @@ impl Shell {
             .into_iter()
             .find(|devtools_tab| devtools_tab.get_id() == id)
         {
-            self.devtools_tab = devtools_tab;
+            self.devtools.tab = devtools_tab;
             return true;
         }
         match id {
@@ -709,8 +694,8 @@ impl Shell {
                 self.focus_address();
             }
             SPLIT => self.cycle_split(window_w, window_h),
-            DEVTOOLS | MENU_DEVTOOLS => self.devtools_visible = !self.devtools_visible,
-            PRESENT_MODE => self.present_mode_requested = true,
+            DEVTOOLS | MENU_DEVTOOLS => self.devtools.visible = !self.devtools.visible,
+            PRESENT_MODE => self.devtools.present_mode_requested = true,
             DISMISS_OPEN_ERROR => self.get_tab_mut().open_error = None,
             ABOUT_CLOSE => self.about_visible = false,
             CLOSE => self.exit_requested = true,
@@ -822,15 +807,12 @@ impl Shell {
                 + 2 * u32::from(BADGE_PADDING_X)
         });
         let strip = calculate_tab_strip(window_w, tabs.len(), capture_hint_w);
-        let timings = self.timings;
-        let timing_window = &self.timing_window;
         let menu_visible = self.menu_visible;
-        let devtools_visible = self.devtools_visible;
-        let devtools_tab = self.devtools_tab;
         let about_visible = self.about_visible;
+        let devtools = &self.devtools;
         let inspected = self
             .find_inspected_element()
-            .filter(|_| devtools_visible && devtools_tab == DevToolsTab::Elements);
+            .filter(|_| devtools.is_showing(DevToolsTab::Elements));
         let pointer_view = self.find_pointer_view(self.shell_hot_id);
 
         let mut ui = self
@@ -887,7 +869,7 @@ impl Shell {
                     view_rects[inspected.view_index],
                 );
             }
-            if about_visible || devtools_visible {
+            if about_visible || devtools.visible {
                 ui.container(Style::new().overlay().col().expand_w().expand_h(), |ui| {
                     ui.node(Style::new().h(BAR_HEIGHT));
                     let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
@@ -895,15 +877,8 @@ impl Shell {
                         if about_visible {
                             write_about(ui);
                         }
-                        if devtools_visible {
-                            write_devtools(
-                                ui,
-                                devtools_tab,
-                                &timings,
-                                timing_window,
-                                tab,
-                                inspected,
-                            );
+                        if devtools.visible {
+                            write_devtools(ui, devtools, tab, inspected);
                         }
                     });
                 });
@@ -923,7 +898,7 @@ impl Shell {
     }
 
     fn cycle_split(&mut self, window_w: u32, window_h: u32) {
-        self.inspected_element = None;
+        self.devtools.inspected_element = None;
         self.revealed_view = None;
         let added = self.get_tab_mut().cycle_split();
         for &index in added {
@@ -1052,7 +1027,7 @@ impl Shell {
         self.active = self.active.min(self.tabs.len() - 1);
         self.address_edit = None;
         self.revealed_view = None;
-        self.inspected_element = None;
+        self.devtools.inspected_element = None;
         self.drag = None;
     }
 
@@ -1325,7 +1300,7 @@ impl Shell {
     }
 
     fn update_inspected_element(&mut self) -> bool {
-        if !self.devtools_visible || self.devtools_tab != DevToolsTab::Elements {
+        if !self.devtools.is_showing(DevToolsTab::Elements) {
             return false;
         }
         let Some(view_index) = self.find_pointer_view(self.find_shell_hot_id()) else {
@@ -1340,16 +1315,16 @@ impl Shell {
             view_index,
             element_index,
         });
-        if found.is_none() || found == self.inspected_element {
+        if found.is_none() || found == self.devtools.inspected_element {
             return false;
         }
-        self.inspected_element = found;
+        self.devtools.inspected_element = found;
         true
     }
 
     fn find_inspected_element(&self) -> Option<InspectedElement> {
         let tab = self.get_tab();
-        self.inspected_element.filter(|inspected| {
+        self.devtools.inspected_element.filter(|inspected| {
             inspected.serial == tab.serial
                 && tab.views.get(inspected.view_index).is_some_and(|view| {
                     inspected.element_index < view.get_solver().count_solved_nodes()
@@ -1888,13 +1863,13 @@ mod tests {
             )
         };
         assert!(!record(&mut shell, 0));
-        shell.devtools_visible = true;
-        shell.devtools_tab = DevToolsTab::Elements;
+        shell.devtools.visible = true;
+        shell.devtools.tab = DevToolsTab::Elements;
         assert!(!record(&mut shell, 1000));
-        shell.devtools_tab = DevToolsTab::Performance;
+        shell.devtools.tab = DevToolsTab::Performance;
         assert!(record(&mut shell, 2000));
         assert!(!record(&mut shell, 2010));
-        shell.devtools_visible = false;
+        shell.devtools.visible = false;
         assert!(!record(&mut shell, 3000));
     }
 
@@ -1972,7 +1947,7 @@ mod tests {
         shell.record_pointer(PhysicalPosition::new(200.0, 700.0));
         shell.render_frame(&mut slot).unwrap();
         assert_eq!(shell.find_view_hot_id(0, true), 0);
-        assert!(shell.inspected_element.is_some());
+        assert!(shell.devtools.inspected_element.is_some());
         assert!(shell.record_pointer_left());
     }
 
@@ -1982,7 +1957,7 @@ mod tests {
         let files = GuestFiles::write("reload", 1);
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
         shell.render_opening_frame(1280, 800);
-        shell.inspected_element = Some(InspectedElement {
+        shell.devtools.inspected_element = Some(InspectedElement {
             serial: 0,
             view_index: 0,
             element_index: 0,
@@ -2001,7 +1976,7 @@ mod tests {
         });
         shell.reload_view(0, 1280, 800);
         assert!(shell.get_view(0).is_running());
-        assert!(shell.inspected_element.is_none());
+        assert!(shell.devtools.inspected_element.is_none());
         assert!(shell.get_view(0).input.selection.is_none());
     }
 
@@ -2037,11 +2012,11 @@ mod tests {
         shell.render_opening_frame(1280, 800);
         assert!(shell.get_view(0).get_banner().is_some());
         shell.apply_shell_action(NEW_TAB, 1280, 800);
-        shell.timings.guest_fuel.instructions = u32::MAX;
+        shell.devtools.timings.guest_fuel.instructions = u32::MAX;
         let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
         shell.apply_shell_action(first_tab, 1280, 800);
         assert_eq!(shell.active, 0);
-        assert_eq!(shell.timings.guest_fuel.instructions, u32::MAX);
+        assert_eq!(shell.devtools.timings.guest_fuel.instructions, u32::MAX);
 
         let files = GuestFiles::write("failed_reload", 1);
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
@@ -2049,10 +2024,10 @@ mod tests {
         shell.reload_view(0, 1280, 800);
         assert!(shell.get_view(0).get_banner().is_some());
         shell.apply_shell_action(NEW_TAB, 1280, 800);
-        shell.timings.guest_fuel.instructions = u32::MAX;
+        shell.devtools.timings.guest_fuel.instructions = u32::MAX;
         let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
         shell.apply_shell_action(first_tab, 1280, 800);
-        assert_eq!(shell.timings.guest_fuel.instructions, u32::MAX);
+        assert_eq!(shell.devtools.timings.guest_fuel.instructions, u32::MAX);
         assert!(shell.get_view(0).get_banner().is_some());
     }
 
@@ -2526,9 +2501,9 @@ mod tests {
         let mut fill_widths = Vec::new();
         for _ in 0..2 {
             thread::sleep(ANIMATION_WAIT);
-            shell.timings.guest_fuel.instructions = 0;
+            shell.devtools.timings.guest_fuel.instructions = 0;
             buffers.draw(&mut shell);
-            assert!(shell.timings.guest_fuel.instructions > 0);
+            assert!(shell.devtools.timings.guest_fuel.instructions > 0);
             assert!(shell.has_redraw_request());
             fill_widths.push(read_progress_fill_width(shell.get_view(0)));
         }
@@ -2537,9 +2512,9 @@ mod tests {
         click_view_element(&mut shell, &mut buffers, ANIMATE);
         assert!(!shell.has_redraw_request());
         thread::sleep(ANIMATION_WAIT);
-        shell.timings.guest_fuel.instructions = 0;
+        shell.devtools.timings.guest_fuel.instructions = 0;
         buffers.draw(&mut shell);
-        assert_eq!(shell.timings.guest_fuel.instructions, 0);
+        assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
     }
 
     // Catches a redraw request that runs a guest behind another tab, and a guest that stays asleep when its tab comes back.
@@ -2589,9 +2564,9 @@ mod tests {
             if reload {
                 shell.reload_view(0, 1280, 800);
             }
-            shell.timings.guest_fuel.instructions = 0;
+            shell.devtools.timings.guest_fuel.instructions = 0;
             buffers.draw(&mut shell);
-            assert_eq!(shell.timings.guest_fuel.instructions, 0);
+            assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
             for _ in 0..2 {
                 buffers.draw(&mut shell);
                 assert!(shell.get_view(0).is_running());

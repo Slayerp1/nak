@@ -1,3 +1,5 @@
+//! Lifecycle and solve cache for a single pane.
+//! Owns a local guest, remote load ticket, or host page, throttles guests that burn near the instruction limit across consecutive frames, and caches solved `GpuPrimitive` slices across idle frames whenever a solve leaves the dynamic RGBA atlas untouched.
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;

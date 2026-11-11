@@ -1,3 +1,6 @@
+//! Vulkan renderer built on Buffer Device Address and dynamic rendering with zero descriptor sets.
+//! Maps a persistent ring of `GpuPrimitive` and dynamic RGBA atlas slots, passes buffer addresses through push constants, and draws all visible guest views and the host shell together in a single instanced `vkCmdDraw`.
+
 use std::ffi::{CStr, c_char};
 use std::fmt;
 use std::io::Cursor;

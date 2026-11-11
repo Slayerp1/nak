@@ -1,3 +1,6 @@
+//! Packages an `rv32im` ELF32 binary into an Ed25519 signed `.nak` image and optional `.sym` symbol table.
+//! Rejects compressed or floating point instructions and checks every allocatable section VMA against `SectionLayout`.
+
 use bytemuck::{Pod, Zeroable};
 use ed25519_dalek::{Signer, SigningKey};
 

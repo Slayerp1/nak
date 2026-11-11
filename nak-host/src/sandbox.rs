@@ -1,3 +1,6 @@
+//! Trust boundary around an untrusted `.nak` guest.
+//! Verifies the Ed25519 signature and `JALR` jump table before loading, reserves an isolated virtual address space with lower and upper guard pages, bounds execution per call with an instruction counter, and exposes guest output through volatile reads on `GuestArena`.
+
 use core::fmt;
 use core::hint::cold_path;
 use core::marker::PhantomData;
@@ -31,9 +34,9 @@ const _: () = assert!(usize::BITS == 64, "the 4 GB Arena requires a 64-bit host"
 // the Host can plant it.
 const RETURN_SENTINEL_PC: u32 = 0xFFFF_FFFC;
 
-/// Instruction budget of one `render()` call, 16 ms at the slowest of the three interpreter rates in `PERFORMANCE.md` §5.
+/// Instruction budget of one `render()` call after initialization.
 pub const MAX_FRAME_INSTRUCTIONS: u32 = 7_000_000;
-/// Instruction budget of the first `render()` call of each `NakInstance`, where a guest runs its init, and the DOOM init in `PERFORMANCE.md` §15 needs 12.3 M of it.
+/// Instruction budget of the first `render()` call of each `NakInstance`, where a guest runs its initialization.
 pub const MAX_FIRST_FRAME_INSTRUCTIONS: u32 = 32_000_000;
 
 /// Load-time rejection reasons for an untrusted `.nak` image.

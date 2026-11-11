@@ -1,3 +1,5 @@
+//! TCP daemon for the `nak` wire protocol.
+//! Preloads and validates `.nak` images from disk at startup and serves them from memory under connection deadlines and a concurrency cap.
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;

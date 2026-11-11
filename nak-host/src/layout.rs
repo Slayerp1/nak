@@ -1,3 +1,5 @@
+//! Integer layout solver shared by `.nak` guests and the host shell.
+//! Validates the `parent_idx < i` tree order and copies guest slices out of shared memory, resolves intrinsic and final widths, wraps text, resolves heights, and emits culled `GpuPrimitive` records straight into the frame slot.
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};

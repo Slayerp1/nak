@@ -1,3 +1,5 @@
+//! Guest runtime and `ArenaSink` over the Frame Arena and bump `.heap` without `alloc`.
+//! Provides the `nak_main!` entry point and reexports `nak_abi` and `nak_ui` for `rv32im` guests.
 #![no_std]
 
 use core::fmt;

@@ -1,3 +1,5 @@
+//! Binary contract shared by guests, packager, daemon, and host.
+//! Defines the signed `.nak` header and virtual memory map, the integer `FrameContext` and `UiElement` records written by `rv32im` guests, and the `GpuPrimitive` record consumed by the shader.
 #![no_std]
 
 use bytemuck::{Pod, Zeroable};

@@ -1,3 +1,5 @@
+//! Tabbed and split window chrome built on `nak_ui` over its own `LayoutSolver`.
+//! Routes window input across tabs, panes, address editing, drags, and guest input capture, solves every visible `View` into the shared frame slot, and appends the shell and DevTools primitives into the same draw call.
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;

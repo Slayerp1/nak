@@ -222,7 +222,7 @@ pub struct TextPos {
     pub byte_offset: usize,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub struct TextSelection {
     pub anchor: TextPos,
     pub focus: TextPos,

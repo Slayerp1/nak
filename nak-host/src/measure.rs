@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::hint::black_box;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::atlas::Atlas;
@@ -8,6 +10,7 @@ use crate::pipeline::read_guest_elf;
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::test_support::{TEST_KEY, signed_image, test_header};
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
+use crate::view::{FrameTimings, GuestAddress, View};
 use nak_abi::{FRAME_ELEMENTS_OFFSET, FrameContext, GpuPrimitive, UiElement};
 
 const SAMPLES_VARIABLE: &str = "NAK_MEASURE_SAMPLES";
@@ -22,6 +25,7 @@ const NARROW_VIEW_W: i32 = 900;
 const VIEW_H: i32 = 800;
 const DASHBOARD_SCROLLED_SHARE: i32 = 2;
 const MEASURED_DASHBOARD_FRAMES: u64 = 10;
+const OTHER_NO_POINTER: i32 = -2;
 const VIEW_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
 
 /// `run` returns the units of work it did. `NAK_MEASURE_SAMPLES=0` skips every run, so the process
@@ -143,6 +147,23 @@ fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
     });
 }
 
+fn open_dashboard_view() -> View {
+    let image = nak_pack::pack(&read_guest_elf("dashboard"), &TEST_KEY)
+        .unwrap()
+        .image;
+    let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+    let mut view = View::new(
+        GuestAddress::File(PathBuf::new()),
+        image,
+        instance,
+        BTreeMap::new(),
+        0.0,
+        None,
+    );
+    view.render(build_view_context(), &mut FrameTimings::default());
+    view
+}
+
 struct CapturedDashboard {
     instance: NakInstance,
     solver: LayoutSolver,
@@ -260,4 +281,55 @@ fn measure_dashboard_solve_scrolled_to_the_middle() {
         VIEW_W,
         DASHBOARD_SCROLLED_SHARE,
     );
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_solve_cache() {
+    let mut view = open_dashboard_view();
+    let elements = view.count_elements() as u64;
+    let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
+    let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let mut solve = |view: &mut View, mouse_x| {
+        view.solve(
+            view_rect,
+            mouse_x,
+            -1,
+            &mut Atlas::new_empty(),
+            &mut primitives,
+        )
+    };
+    let solved = solve(&mut view, -1);
+    println!(
+        "dashboard solve cache: {elements} elements, {} primitives kept, {} bytes",
+        solved.emitted_primitives,
+        solved.emitted_primitives * size_of::<GpuPrimitive>()
+    );
+    measure("dashboard View::solve, key changes", "element", || {
+        for frame in 0..MEASURED_DASHBOARD_FRAMES {
+            let mouse_x = if frame % 2 == 0 { OTHER_NO_POINTER } else { -1 };
+            black_box(solve(&mut view, mouse_x));
+        }
+        MEASURED_DASHBOARD_FRAMES * elements
+    });
+    solve(&mut view, -1);
+    solve(&mut view, -1);
+    measure(
+        "dashboard View::solve, second idle frame",
+        "element",
+        || {
+            for _ in 0..MEASURED_DASHBOARD_FRAMES {
+                view.rewind_solve_cache_to_first_idle_frame();
+                black_box(solve(&mut view, -1));
+            }
+            MEASURED_DASHBOARD_FRAMES * elements
+        },
+    );
+    solve(&mut view, -1);
+    measure("dashboard View::solve, copy", "element", || {
+        for _ in 0..MEASURED_DASHBOARD_FRAMES {
+            black_box(solve(&mut view, -1));
+        }
+        MEASURED_DASHBOARD_FRAMES * elements
+    });
 }

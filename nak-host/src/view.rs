@@ -36,7 +36,7 @@ const NOT_LOADED_STATUS: &str = "Not loaded";
 const VERIFIED_STATUS: &str = "Verified";
 static NEXT_LOAD_TICKET: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct FrameTimings {
     pub guest_instructions: u32,
     pub guest_us: f64,
@@ -289,36 +289,36 @@ impl View {
             mouse_y,
             selection: self.input.selection,
         };
-        let idle_frames = self.solve_cache.count_idle_frames(key);
-        let fits = self.solve_cache.result.emitted_primitives <= out_primitives.len();
+        let idle_frames = self
+            .solve_cache
+            .count_idle_frames(key, out_primitives.len());
         // @INVARIANT A solve that wrote RGBA pixels into the dynamic atlas is never kept, because the base of the dynamic atlas moves with the frame slot and the kept offsets would point into the other slot
         let mark = atlas.mark();
-        let solved = if idle_frames >= COPY_IDLE_FRAMES && fits {
+        let solved = if idle_frames >= COPY_IDLE_FRAMES {
             let kept = &self.solve_cache.primitives;
             out_primitives[..kept.len()].copy_from_slice(kept);
             self.solve_cache.idle_frames = COPY_IDLE_FRAMES;
             Ok(self.solve_cache.result)
-        } else if idle_frames == KEPT_SOLVE_IDLE_FRAMES && fits {
-            let mut kept = mem::take(&mut self.solve_cache.primitives);
-            kept.resize(
-                self.solve_cache.result.emitted_primitives,
-                GpuPrimitive::default(),
-            );
-            let solved = self.run_solver(key, atlas, &mut kept);
-            if let Ok(solved) = &solved {
-                kept.truncate(solved.emitted_primitives);
-                out_primitives[..kept.len()].copy_from_slice(&kept);
-            }
-            self.solve_cache.primitives = kept;
-            let is_kept = atlas.mark() == mark;
-            self.solve_cache.record(key, &solved, is_kept, idle_frames);
-            solved
         } else {
-            let solved = self.run_solver(key, atlas, out_primitives);
+            let solved = if idle_frames == KEPT_SOLVE_IDLE_FRAMES {
+                let mut kept = mem::take(&mut self.solve_cache.primitives);
+                kept.resize(
+                    self.solve_cache.result.emitted_primitives,
+                    GpuPrimitive::default(),
+                );
+                let solved = self.run_solver(key, atlas, &mut kept);
+                if let Ok(solved) = &solved {
+                    kept.truncate(solved.emitted_primitives);
+                    out_primitives[..kept.len()].copy_from_slice(&kept);
+                }
+                self.solve_cache.primitives = kept;
+                solved
+            } else {
+                self.run_solver(key, atlas, out_primitives)
+            };
             // @INVARIANT A solve into an empty slice emits and counts no primitive, so its result is never kept
             let is_kept = atlas.mark() == mark && !out_primitives.is_empty();
-            self.solve_cache
-                .record(key, &solved, is_kept, idle_frames.min(1));
+            self.solve_cache.record(key, &solved, is_kept, idle_frames);
             solved
         };
         let solved = solved.unwrap_or_else(|error| {
@@ -697,8 +697,8 @@ struct SolveCache {
 }
 
 impl SolveCache {
-    fn count_idle_frames(&self, key: SolveKey) -> u32 {
-        if self.key == Some(key) {
+    fn count_idle_frames(&self, key: SolveKey, capacity: usize) -> u32 {
+        if self.key == Some(key) && self.result.emitted_primitives <= capacity {
             self.idle_frames + 1
         } else {
             0
@@ -839,7 +839,7 @@ mod tests {
 
     use super::*;
     use crate::fetch::tests::{build_header, parse_link, serve_reply};
-    use crate::layout::TextPos;
+    use crate::layout::{NodeRect, TextPos};
     use crate::pipeline::{build_guests, read_guest_elf};
     use crate::sandbox::test_support::{
         TEST_KEY, build_panic_image, counted_loop_image, counted_redraw_loop_image,
@@ -1157,10 +1157,9 @@ mod tests {
         solve_idle_frames(&mut view, wide, NO_POINTER);
 
         let squeezed_capacity = view.solve_cache.result.emitted_primitives / 2;
-        let (squeezed, reached_copy) =
-            solve_and_compare(&mut view, wide, NO_POINTER, squeezed_capacity);
-        assert!(reached_copy);
+        let squeezed = solve_and_compare(&mut view, wide, NO_POINTER, squeezed_capacity);
         assert!(squeezed.dropped_primitives > 0);
+        assert_ne!(view.solve_cache.idle_frames, COPY_IDLE_FRAMES);
         solve_idle_frames(&mut view, wide, NO_POINTER);
 
         let remote = RemoteAddress::parse("nak://127.0.0.1:9/absent.nak").unwrap();
@@ -1173,7 +1172,10 @@ mod tests {
 
     fn solve_idle_frames(view: &mut View, view_rect: ClipRect, pointer: [i32; 2]) {
         let copies = (0..CACHE_IDLE_FRAMES)
-            .filter(|_| solve_and_compare(view, view_rect, pointer, CACHE_PRIMITIVES).1)
+            .filter(|_| {
+                solve_and_compare(view, view_rect, pointer, CACHE_PRIMITIVES);
+                view.solve_cache.idle_frames == COPY_IDLE_FRAMES
+            })
             .count();
         assert_eq!(
             copies,
@@ -1186,7 +1188,7 @@ mod tests {
         view_rect: ClipRect,
         [mouse_x, mouse_y]: [i32; 2],
         capacity: usize,
-    ) -> (LayoutSolveResult, bool) {
+    ) -> LayoutSolveResult {
         let key = SolveKey {
             view_rect,
             scroll_y: view.input.scroll_y,
@@ -1194,7 +1196,6 @@ mod tests {
             mouse_y,
             selection: view.input.selection,
         };
-        let reached_copy = view.solve_cache.count_idle_frames(key) >= COPY_IDLE_FRAMES;
         let mut cached = vec![GpuPrimitive::default(); capacity];
         let solved = view.solve(
             view_rect,
@@ -1215,18 +1216,12 @@ mod tests {
             bytemuck::cast_slice::<GpuPrimitive, u8>(&full[..emitted])
         );
         assert_eq!(cached_nodes, collect_solved_nodes(&view.solver));
-        (solved, reached_copy)
+        solved
     }
 
-    fn collect_solved_nodes(solver: &LayoutSolver) -> Vec<([i32; 4], ClipRect)> {
+    fn collect_solved_nodes(solver: &LayoutSolver) -> Vec<(NodeRect, ClipRect)> {
         (0..solver.count_solved_nodes())
-            .map(|index| {
-                let rect = solver.get_node_rect(index);
-                (
-                    [rect.x, rect.y, rect.w, rect.h],
-                    solver.get_node_clip(index),
-                )
-            })
+            .map(|index| (solver.get_node_rect(index), solver.get_node_clip(index)))
             .collect()
     }
 

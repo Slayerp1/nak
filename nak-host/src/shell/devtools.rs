@@ -112,11 +112,12 @@ pub(super) struct TimingWindow {
 }
 
 impl TimingWindow {
-    pub(super) fn add_frame(&mut self, timings: &FrameTimings, frame_started: Instant) {
+    pub(super) fn add_frame(&mut self, timings: &FrameTimings, frame_started: Instant) -> bool {
         let since = |instant: Option<Instant>| {
             instant.map(|instant| frame_started.saturating_duration_since(instant))
         };
-        if since(self.last_frame).is_none_or(|gap| gap >= TIMING_WINDOW) {
+        let starts_after_pause = since(self.last_frame).is_none_or(|gap| gap >= TIMING_WINDOW);
+        if starts_after_pause {
             self.start_window();
             self.shows_open_window = true;
         } else if since(self.first_frame).is_some_and(|age| age >= TIMING_WINDOW) {
@@ -142,6 +143,7 @@ impl TimingWindow {
         if self.shows_open_window {
             self.show_window();
         }
+        starts_after_pause
     }
 
     fn start_window(&mut self) {
@@ -168,11 +170,12 @@ impl TimingWindow {
             ..FrameTimings::default()
         };
         self.shown_frame_max_us = self.frame_max_us;
-        let span_s = match (self.first_frame, self.last_frame) {
-            (Some(first), Some(last)) => last.saturating_duration_since(first).as_secs_f64(),
-            _ => 0.0,
-        };
-        self.shown_fps = (self.frames > 1 && span_s > 0.0).then(|| (frames - 1.0) / span_s);
+        self.shown_fps = self
+            .first_frame
+            .zip(self.last_frame)
+            .map(|(first, last)| last.saturating_duration_since(first).as_secs_f64())
+            .filter(|&span_s| span_s > 0.0)
+            .map(|span_s| (frames - 1.0) / span_s);
     }
 }
 
@@ -603,60 +606,66 @@ mod tests {
     fn the_timing_window_starts_over_after_a_pause_and_publishes_half_seconds_of_steady_frames() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
-        let frame = |frame_us: f64, guest_instructions: u32| FrameTimings {
-            guest_us: frame_us / 2.0,
-            guest_instructions,
-            frame_us,
-            ..FrameTimings::default()
-        };
+        let frame = build_window_timings;
         let mut window = TimingWindow::default();
 
         window.add_frame(&frame(100.0, 10), at(0));
-        assert_eq!(window.shown.frame_us, 100.0);
+        assert_eq!(window.shown, frame(100.0, 10));
         assert_eq!(window.shown_fps, None);
         window.add_frame(&frame(300.0, 30), at(10));
-        assert_eq!(window.shown.frame_us, 200.0);
+        assert_eq!(window.shown, frame(200.0, 30));
         assert_rate(window.shown_fps, 100.0);
         window.add_frame(&frame(200.0, 20), at(250));
         window.add_frame(&frame(200.0, 20), at(450));
         window.add_frame(&frame(1000.0, 5), at(500));
-        assert_eq!(window.shown.frame_us, 200.0);
-        assert_eq!(window.shown.guest_us, 100.0);
+        assert_eq!(window.shown, frame(200.0, 30));
         assert_eq!(window.shown_frame_max_us, 300.0);
-        assert_eq!(window.shown.guest_instructions, 30);
         assert_rate(window.shown_fps, 3.0 / 0.45);
         window.add_frame(&frame(5000.0, 50), at(600));
-        assert_eq!(window.shown.frame_us, 200.0);
+        assert_eq!(window.shown, frame(200.0, 30));
         window.add_frame(&frame(10.0, 1), at(1000));
-        assert_eq!(window.shown.frame_us, 3000.0);
+        assert_eq!(window.shown, frame(3000.0, 50));
         assert_eq!(window.shown_frame_max_us, 5000.0);
-        assert_eq!(window.shown.guest_instructions, 50);
         assert_rate(window.shown_fps, 10.0);
 
         window.add_frame(&frame(20.0, 2), at(3000));
-        assert_eq!(window.shown.frame_us, 20.0);
-        assert_eq!(window.shown.guest_instructions, 2);
+        assert_eq!(window.shown, frame(20.0, 2));
         assert_eq!(window.shown_fps, None);
 
         for (frame_us, ms) in [(40.0, 4000), (80.0, 5000), (160.0, 6000)] {
             window.add_frame(&frame(frame_us, 1), at(ms));
-            assert_eq!(window.shown.frame_us, frame_us);
+            assert_eq!(window.shown, frame(frame_us, 1));
             assert_eq!(window.shown_frame_max_us, frame_us);
             assert_eq!(window.shown_fps, None);
         }
 
         window.add_frame(&frame(100.0, 1), at(7000));
         window.add_frame(&frame(300.0, 3), at(7100));
-        assert_eq!(window.shown.frame_us, 200.0);
+        assert_eq!(window.shown, frame(200.0, 3));
         assert_rate(window.shown_fps, 10.0);
         window.add_frame(&frame(200.0, 2), at(7200));
         window.add_frame(&frame(900.0, 9), at(7500));
-        assert_eq!(window.shown.frame_us, 200.0);
+        assert_eq!(window.shown, frame(200.0, 3));
         assert_eq!(window.shown_frame_max_us, 300.0);
-        assert_eq!(window.shown.guest_instructions, 3);
         assert_rate(window.shown_fps, 10.0);
         window.add_frame(&frame(1100.0, 11), at(7600));
-        assert_eq!(window.shown.frame_us, 200.0);
+        assert_eq!(window.shown, frame(200.0, 3));
+    }
+
+    fn build_window_timings(frame_us: f64, guest_instructions: u32) -> FrameTimings {
+        FrameTimings {
+            guest_us: frame_us * 0.5,
+            guest_instructions,
+            pass0_us: frame_us * 0.25,
+            solve_us: frame_us * 0.75,
+            views_solve_us: frame_us * 1.5,
+            shell_us: frame_us * 2.0,
+            record_submit_us: frame_us * 3.0,
+            gpu_us: frame_us * 4.0,
+            frame_us,
+            wait_us: frame_us * 6.0,
+            ..FrameTimings::default()
+        }
     }
 
     fn assert_rate(fps: Option<f64>, expected: f64) {

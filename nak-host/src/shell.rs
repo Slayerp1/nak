@@ -322,7 +322,7 @@ impl Shell {
         resizes: u64,
         frames_presented: u64,
         frame_started: Instant,
-    ) {
+    ) -> bool {
         self.timings.record_submit_us = record_submit_us;
         self.timings.gpu_us = gpu_us;
         self.timings.frame_us = frame_us;
@@ -330,7 +330,9 @@ impl Shell {
         self.timings.present_mode = present_mode;
         self.timings.resizes = resizes;
         self.timings.frames_presented = frames_presented;
-        self.timing_window.add_frame(&self.timings, frame_started);
+        let starts_after_pause = self.timing_window.add_frame(&self.timings, frame_started);
+        // @INVARIANT The panel of this frame was built before its timings entered the window, so a frame after a pause asks for one more frame to show its own numbers
+        starts_after_pause && self.devtools_visible && self.devtools_tab == DevToolsTab::Performance
     }
 
     pub fn record_pointer(&mut self, position: PhysicalPosition<f64>) -> bool {
@@ -1692,6 +1694,34 @@ mod tests {
         shell.apply_shell_action(id_idx(TAB_CLOSE_ID_NAME, 2), 1280, 800);
         assert!(shell.exit_requested);
         assert_eq!(shell.tabs.len(), 1);
+    }
+
+    // Catches a frame after a pause that leaves the F12 numbers from before the pause on screen, and a host that keeps asking for frames or asks while the Performance rows are hidden.
+    #[test]
+    fn a_frame_after_a_pause_asks_for_one_more_frame_only_while_the_performance_rows_show() {
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
+        let start = Instant::now();
+        let record = |shell: &mut Shell, ms: u64| {
+            shell.record_renderer_timings(
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                "Mailbox",
+                0,
+                0,
+                start + Duration::from_millis(ms),
+            )
+        };
+        assert!(!record(&mut shell, 0));
+        shell.devtools_visible = true;
+        shell.devtools_tab = DevToolsTab::Elements;
+        assert!(!record(&mut shell, 1000));
+        shell.devtools_tab = DevToolsTab::Performance;
+        assert!(record(&mut shell, 2000));
+        assert!(!record(&mut shell, 2010));
+        shell.devtools_visible = false;
+        assert!(!record(&mut shell, 3000));
     }
 
     // Catches a View cursor that advances by the count of the first solve of a View when its second solve wrote a different count, or a View slice that runs into the shell reserve, which overlaps or drops primitives between panes.

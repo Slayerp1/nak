@@ -503,10 +503,7 @@ pub trait ElementSink {
     fn write_text_parts(&mut self, element: &mut UiElement, parts: &[TextPart<'_>]) -> bool;
 
     fn write_text_u32(&mut self, element: &mut UiElement, value: u32) -> bool {
-        let mut digits = [0; U32_DIGITS];
-        let start = write_decimal_digits(&mut digits, value);
-        let text = core::str::from_utf8(&digits[start..]).unwrap_or_default();
-        self.write_text_copy(element, text)
+        self.write_text_parts(element, &[TextPart::U32(value)])
     }
 }
 
@@ -839,18 +836,6 @@ pub const fn id_mix(parent_id: u64, child_id: u64) -> u64 {
 
 pub const fn with_alpha(rgba: u32, alpha: u8) -> u32 {
     (rgba & 0xFFFF_FF00) | alpha as u32
-}
-
-pub fn write_decimal_digits(digits: &mut [u8; U32_DIGITS], mut value: u32) -> usize {
-    let mut start = U32_DIGITS;
-    loop {
-        start -= 1;
-        digits[start] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            return start;
-        }
-    }
 }
 
 const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {

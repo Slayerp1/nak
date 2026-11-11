@@ -10,7 +10,7 @@ const NODES: u32 = 100;
 const NUMBERS: u32 = 100;
 const FRAME_ARENA_SIZE: u32 = 4096;
 const OVERSIZED_PART_LEN: usize = FRAME_ARENA_SIZE as usize + 1;
-const OVERSIZED_PARTS_FRAMES: u32 = 3;
+const OVERSIZED_PARTS_PERIOD: u32 = 3;
 
 static COUNTER_ADDR: AtomicU32 = AtomicU32::new(0);
 
@@ -28,7 +28,7 @@ fn render(ui: &mut Ui, _ctx: &FrameContext) {
         frames
     };
     ui.text(Style::new(), format_args!("frames: {frames} at {addr:#x}"));
-    if frames.is_multiple_of(OVERSIZED_PARTS_FRAMES) {
+    if frames.is_multiple_of(OVERSIZED_PARTS_PERIOD) {
         write_oversized_parts(ui, frames);
     } else if frames.is_multiple_of(2) {
         write_numbers(ui);

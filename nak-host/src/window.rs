@@ -26,7 +26,9 @@ const DEFAULT_PRESENT_MODE: vk::PresentModeKHR = vk::PresentModeKHR::MAILBOX;
 #[cfg(windows)]
 const DEFAULT_REFRESH_PERIOD: Duration = Duration::from_nanos(16_666_667);
 #[cfg(windows)]
-const NANOS_PER_MILLIHERTZ_PERIOD: u64 = 1_000_000_000_000;
+const MILLIHERTZ_PERIOD: Duration = Duration::from_secs(1000);
+#[cfg(windows)]
+const ONE_HZ_IN_MILLIHERTZ: u32 = 1000;
 
 pub struct VulkanStartup {
     pub base: Result<VulkanBase, RendererError>,
@@ -289,7 +291,7 @@ impl App {
             FrameOutcome::Presented => self.finish_presented_frame(event_loop),
             FrameOutcome::SwapchainOutOfDate => self.request_redraw(),
         }
-        self.shell.record_renderer_timings(
+        let needs_timings_frame = self.shell.record_renderer_timings(
             record_submit_us,
             gpu_us,
             frame_us,
@@ -299,6 +301,9 @@ impl App {
             self.frames_presented,
             frame_started,
         );
+        if needs_timings_frame {
+            self.request_redraw();
+        }
         self.update_title();
         Ok(())
     }
@@ -385,9 +390,10 @@ impl App {
             .as_ref()
             .and_then(|window| window.current_monitor())
             .and_then(|monitor| monitor.refresh_rate_millihertz())
-            .filter(|&millihertz| millihertz != 0)
+            // @INVARIANT Windows reports 0 or 1 Hz for the default rate of the hardware, so both take the default period
+            .filter(|&millihertz| millihertz > ONE_HZ_IN_MILLIHERTZ)
             .map_or(DEFAULT_REFRESH_PERIOD, |millihertz| {
-                Duration::from_nanos(NANOS_PER_MILLIHERTZ_PERIOD / u64::from(millihertz))
+                MILLIHERTZ_PERIOD / millihertz
             })
     }
 

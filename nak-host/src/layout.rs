@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use core::fmt;
+use core::fmt::{self, Write};
 use core::hint::cold_path;
 use core::ops::{ControlFlow, Range};
 
@@ -12,7 +12,7 @@ use nak_abi::{
     LAYOUT_ROW, LAYOUT_WRAP, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
     PRIM_KIND_ICON_RGBA, UiElement,
 };
-use nak_ui::{ElementSink, SELECTION_COLOR, TextPart, U32_DIGITS, Ui, write_decimal_digits};
+use nak_ui::{ElementSink, SELECTION_COLOR, TextPart, Ui};
 
 const MAX_MASONRY_COLS: usize = 16;
 const _: () = assert!(
@@ -208,7 +208,7 @@ pub struct LayoutSolveResult {
     pub content_h: i32,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct NodeRect {
     pub x: i32,
     pub y: i32,
@@ -1172,10 +1172,7 @@ impl ElementSink for &mut LayoutSolver {
             match *part {
                 TextPart::Str(text) => self.text_scratch.push_str(text),
                 TextPart::U32(value) => {
-                    let mut digits = [0; U32_DIGITS];
-                    let digits_start = write_decimal_digits(&mut digits, value);
-                    let text = str::from_utf8(&digits[digits_start..]).unwrap_or_default();
-                    self.text_scratch.push_str(text);
+                    let _ = write!(self.text_scratch, "{value}");
                 }
             }
         }

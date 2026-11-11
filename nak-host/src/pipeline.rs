@@ -123,6 +123,13 @@ pub(crate) fn read_guest_elf(name: &str) -> Vec<u8> {
         .expect("read the guest ELF, build guests/ first")
 }
 
+fn create_guest_instance(name: &str) -> NakInstance {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).expect("pack the guest ELF");
+    let verified = verify_nak(&packed.image).expect("the packed image verifies");
+    NakInstance::new(&verified).expect("create the sandbox")
+}
+
 fn render_frame(
     instance: &mut NakInstance,
     solver: &mut LayoutSolver,
@@ -548,11 +555,7 @@ fn stress_guest_overflows_the_frame_arena_cleanly_and_keeps_its_heap_counter_acr
 // Catches card values with their digits in the wrong order, a wrong text length, a number that overwrites the one before it, and a dashboard frame that crosses the hot mark.
 #[test]
 fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_decimal() {
-    build_guests();
-    let packed =
-        nak_pack::pack(&read_guest_elf("dashboard"), &TEST_KEY).expect("pack the dashboard ELF");
-    let verified = verify_nak(&packed.image).expect("the packed image verifies");
-    let mut instance = NakInstance::new(&verified).expect("create the sandbox");
+    let mut instance = create_guest_instance("dashboard");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
         viewport_w: DASHBOARD_VIEW_W,
@@ -605,11 +608,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
 #[test]
 fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewport_at_any_scroll()
 {
-    build_guests();
-    let elf = read_guest_elf("showcase");
-    let packed = nak_pack::pack(&elf, &TEST_KEY).expect("pack the showcase ELF");
-    let verified = verify_nak(&packed.image).expect("the packed image verifies");
-    let mut instance = NakInstance::new(&verified).expect("create the sandbox");
+    let mut instance = create_guest_instance("showcase");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
         viewport_w: SHOWCASE_VIEW_W,
@@ -681,11 +680,7 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
 // Catches an animation that adds the time before its press, jumps after a long gap or keeps moving once closed, and a value text whose parts come out of order.
 #[test]
 fn showcase_animation_steps_with_the_clock_caps_a_long_gap_and_stops_where_it_was_closed() {
-    build_guests();
-    let elf = read_guest_elf("showcase");
-    let packed = nak_pack::pack(&elf, &TEST_KEY).expect("pack the showcase ELF");
-    let verified = verify_nak(&packed.image).expect("the packed image verifies");
-    let mut instance = NakInstance::new(&verified).expect("create the sandbox");
+    let mut instance = create_guest_instance("showcase");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
         viewport_w: SHOWCASE_VIEW_W,
@@ -747,10 +742,7 @@ fn showcase_animation_steps_with_the_clock_caps_a_long_gap_and_stops_where_it_wa
 
 #[test]
 fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_every_glyph() {
-    build_guests();
-    let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the hello ELF");
-    let verified = verify_nak(&packed.image).expect("the packed image verifies");
-    let mut instance = NakInstance::new(&verified).expect("create the sandbox");
+    let mut instance = create_guest_instance("hello");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
         viewport_w: 800,
@@ -830,10 +822,7 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
         }
         Err(error) => panic!("{error}"),
     };
-    build_guests();
-    let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the hello ELF");
-    let verified = verify_nak(&packed.image).expect("the packed image verifies");
-    let mut instance = NakInstance::new(&verified).expect("create the sandbox");
+    let mut instance = create_guest_instance("hello");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
         viewport_w: VIEW_W,

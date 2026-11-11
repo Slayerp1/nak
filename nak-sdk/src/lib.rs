@@ -106,6 +106,40 @@ impl ElementSink for ArenaSink {
     }
 }
 
+impl ArenaSink {
+    #[inline]
+    fn push_bytes_down(&mut self, text: &str) -> bool {
+        if text.len() > self.calculate_free_text_bytes() as usize {
+            return false;
+        }
+        self.high -= text.len() as u32;
+        // @SAFETY the len bytes below the old high lie inside the free part of the committed Frame Arena and copy tolerates any overlap
+        unsafe { ptr::copy(text.as_ptr(), locate(self.high), text.len()) };
+        true
+    }
+
+    #[inline]
+    fn push_digits_down(&mut self, mut value: u32) -> bool {
+        if self.calculate_free_text_bytes() < U32_DIGITS as u32 {
+            return false;
+        }
+        loop {
+            self.high -= 1;
+            // @SAFETY the check above keeps ten free bytes below the old high inside the committed Frame Arena and a u32 has at most ten digits
+            unsafe { locate(self.high).write(b'0' + (value % 10) as u8) };
+            value /= 10;
+            if value == 0 {
+                return true;
+            }
+        }
+    }
+
+    #[inline]
+    fn calculate_free_text_bytes(&self) -> u32 {
+        (self.high - self.low).saturating_sub(ELEMENT_BYTES)
+    }
+}
+
 /// `ctx` points at the `FrameContext` the Host wrote at `frame_arena_offset`, and the Host calls this once per frame.
 #[doc(hidden)]
 pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &FrameContext)) {
@@ -207,40 +241,6 @@ macro_rules! nak_main {
             };
         };
     };
-}
-
-impl ArenaSink {
-    #[inline]
-    fn push_bytes_down(&mut self, text: &str) -> bool {
-        if text.len() > self.calculate_free_text_bytes() as usize {
-            return false;
-        }
-        self.high -= text.len() as u32;
-        // @SAFETY the len bytes below the old high lie inside the free part of the committed Frame Arena and copy tolerates any overlap
-        unsafe { ptr::copy(text.as_ptr(), locate(self.high), text.len()) };
-        true
-    }
-
-    #[inline]
-    fn push_digits_down(&mut self, mut value: u32) -> bool {
-        if self.calculate_free_text_bytes() < U32_DIGITS as u32 {
-            return false;
-        }
-        loop {
-            self.high -= 1;
-            // @SAFETY the check above keeps ten free bytes below the old high inside the committed Frame Arena and a u32 has at most ten digits
-            unsafe { locate(self.high).write(b'0' + (value % 10) as u8) };
-            value /= 10;
-            if value == 0 {
-                return true;
-            }
-        }
-    }
-
-    #[inline]
-    fn calculate_free_text_bytes(&self) -> u32 {
-        (self.high - self.low).saturating_sub(ELEMENT_BYTES)
-    }
 }
 
 struct ArenaWriter {

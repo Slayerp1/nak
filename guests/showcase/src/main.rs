@@ -84,7 +84,7 @@ static WARNING_ON: AtomicU32 = AtomicU32::new(0);
 static DANGER_ON: AtomicU32 = AtomicU32::new(0);
 static PERMILLE: AtomicU32 = AtomicU32::new(400);
 static ANIMATE_ON: AtomicU32 = AtomicU32::new(0);
-static ANIMATION_TICK: AtomicU32 = AtomicU32::new(0);
+static LAST_ANIMATION_TICK: AtomicU32 = AtomicU32::new(0);
 static MODAL_OPEN: AtomicU32 = AtomicU32::new(0);
 
 fn render(ui: &mut Ui, ctx: &FrameContext) {
@@ -121,7 +121,7 @@ fn apply_click(clicked_id: u64, tick: u32) {
         DANGER_TOGGLE => flip(&DANGER_ON),
         ANIMATE => {
             flip(&ANIMATE_ON);
-            ANIMATION_TICK.store(tick, Ordering::Relaxed);
+            LAST_ANIMATION_TICK.store(tick, Ordering::Relaxed);
         }
         DISMISS_WARNING => WARNING_ON.store(0, Ordering::Relaxed),
         DISMISS_DANGER => DANGER_ON.store(0, Ordering::Relaxed),
@@ -240,8 +240,8 @@ fn write_telemetry(ui: &mut Ui, tick: u32) {
 }
 
 fn advance_permille(tick: u32) {
-    let previous_tick = ANIMATION_TICK.load(Ordering::Relaxed);
-    ANIMATION_TICK.store(tick, Ordering::Relaxed);
+    let previous_tick = LAST_ANIMATION_TICK.load(Ordering::Relaxed);
+    LAST_ANIMATION_TICK.store(tick, Ordering::Relaxed);
     let step = tick
         .wrapping_sub(previous_tick)
         .min(MAX_ANIMATION_FRAME_STEP);

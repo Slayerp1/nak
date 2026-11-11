@@ -46,15 +46,12 @@ impl ElementSink for ArenaSink {
 
     #[inline]
     fn write_text_copy(&mut self, element: &mut UiElement, text: &str) -> bool {
-        let len = text.len() as u32;
-        if text.len() > (self.high - self.low).saturating_sub(ELEMENT_BYTES) as usize {
+        let end = self.high;
+        if !self.push_bytes_down(text) {
             return false;
         }
-        self.high -= len;
-        // @SAFETY the len bytes below the old high lie inside the free part of the committed Frame Arena and copy tolerates any overlap
-        unsafe { ptr::copy(text.as_ptr(), locate(self.high), text.len()) };
         element.text_offset = self.high;
-        element.text_len = len;
+        element.text_len = end - self.high;
         true
     }
 
@@ -80,20 +77,28 @@ impl ElementSink for ArenaSink {
         true
     }
 
-    #[inline]
-    fn write_text_u32(&mut self, element: &mut UiElement, mut value: u32) -> bool {
-        if self.high - self.low < ELEMENT_BYTES + U32_DIGITS as u32 {
-            return false;
-        }
+    fn write_text_parts(&mut self, element: &mut UiElement, parts: &[TextPart<'_>]) -> bool {
         let end = self.high;
-        loop {
-            self.high -= 1;
-            // @SAFETY the check above keeps ten free bytes below the old high inside the committed Frame Arena and a u32 has at most ten digits
-            unsafe { locate(self.high).write(b'0' + (value % 10) as u8) };
-            value /= 10;
-            if value == 0 {
-                break;
+        for part in parts.iter().rev() {
+            let pushed = match *part {
+                TextPart::Str(text) => self.push_bytes_down(text),
+                TextPart::U32(value) => self.push_digits_down(value),
+            };
+            if !pushed {
+                self.high = end;
+                return false;
             }
+        }
+        element.text_offset = self.high;
+        element.text_len = end - self.high;
+        true
+    }
+
+    #[inline]
+    fn write_text_u32(&mut self, element: &mut UiElement, value: u32) -> bool {
+        let end = self.high;
+        if !self.push_digits_down(value) {
+            return false;
         }
         element.text_offset = self.high;
         element.text_len = end - self.high;
@@ -202,6 +207,40 @@ macro_rules! nak_main {
             };
         };
     };
+}
+
+impl ArenaSink {
+    #[inline]
+    fn push_bytes_down(&mut self, text: &str) -> bool {
+        if text.len() > self.calculate_free_text_bytes() as usize {
+            return false;
+        }
+        self.high -= text.len() as u32;
+        // @SAFETY the len bytes below the old high lie inside the free part of the committed Frame Arena and copy tolerates any overlap
+        unsafe { ptr::copy(text.as_ptr(), locate(self.high), text.len()) };
+        true
+    }
+
+    #[inline]
+    fn push_digits_down(&mut self, mut value: u32) -> bool {
+        if self.calculate_free_text_bytes() < U32_DIGITS as u32 {
+            return false;
+        }
+        loop {
+            self.high -= 1;
+            // @SAFETY the check above keeps ten free bytes below the old high inside the committed Frame Arena and a u32 has at most ten digits
+            unsafe { locate(self.high).write(b'0' + (value % 10) as u8) };
+            value /= 10;
+            if value == 0 {
+                return true;
+            }
+        }
+    }
+
+    #[inline]
+    fn calculate_free_text_bytes(&self) -> u32 {
+        (self.high - self.low).saturating_sub(ELEMENT_BYTES)
+    }
 }
 
 struct ArenaWriter {

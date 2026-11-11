@@ -41,6 +41,7 @@ const MODAL_WIDTH: u16 = 360;
 const PERMILLE_STEP: u32 = 100;
 const PERMILLE_MAX: u32 = 1000;
 const ANIMATION_STEP_US: u64 = 2_000;
+const MAX_ANIMATION_FRAME_STEP: u32 = 50;
 const PROGRESS_WIDTH: u16 = 240;
 const CARD_WIDTH: u16 = 220;
 const CARDS: [Card; 6] = [
@@ -83,10 +84,12 @@ static WARNING_ON: AtomicU32 = AtomicU32::new(0);
 static DANGER_ON: AtomicU32 = AtomicU32::new(0);
 static PERMILLE: AtomicU32 = AtomicU32::new(400);
 static ANIMATE_ON: AtomicU32 = AtomicU32::new(0);
+static ANIMATION_TICK: AtomicU32 = AtomicU32::new(0);
 static MODAL_OPEN: AtomicU32 = AtomicU32::new(0);
 
 fn render(ui: &mut Ui, ctx: &FrameContext) {
-    apply_click(ctx.clicked_id);
+    let tick = (ctx.timestamp_us / ANIMATION_STEP_US) as u32;
+    apply_click(ctx.clicked_id, tick);
     let section = SECTION.load(Ordering::Relaxed);
     let root = Style::new().col().bg(ui.theme.bg);
     ui.container(root, |ui| {
@@ -97,7 +100,7 @@ fn render(ui: &mut Ui, ctx: &FrameContext) {
                 write_controls(ui);
             }
             if is_shown(section, TELEMETRY) {
-                write_telemetry(ui, ctx.timestamp_us);
+                write_telemetry(ui, tick);
             }
             if is_shown(section, MASONRY) {
                 write_masonry(ui);
@@ -109,14 +112,17 @@ fn render(ui: &mut Ui, ctx: &FrameContext) {
     });
 }
 
-fn apply_click(clicked_id: u64) {
+fn apply_click(clicked_id: u64, tick: u32) {
     match clicked_id {
         PRIMARY | SECONDARY | GHOST => {
             CLICKS.store(CLICKS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         WARNING_TOGGLE => flip(&WARNING_ON),
         DANGER_TOGGLE => flip(&DANGER_ON),
-        ANIMATE => flip(&ANIMATE_ON),
+        ANIMATE => {
+            flip(&ANIMATE_ON);
+            ANIMATION_TICK.store(tick, Ordering::Relaxed);
+        }
         DISMISS_WARNING => WARNING_ON.store(0, Ordering::Relaxed),
         DISMISS_DANGER => DANGER_ON.store(0, Ordering::Relaxed),
         LESS => {
@@ -201,15 +207,14 @@ fn write_controls(ui: &mut Ui) {
     });
 }
 
-fn write_telemetry(ui: &mut Ui, timestamp_us: u64) {
+fn write_telemetry(ui: &mut Ui, tick: u32) {
     let theme = ui.theme;
     let animating = ANIMATE_ON.load(Ordering::Relaxed) != 0;
-    let permille = if animating {
+    if animating {
         ui.request_redraw();
-        calculate_animated_permille(timestamp_us)
-    } else {
-        PERMILLE.load(Ordering::Relaxed)
-    };
+        advance_permille(tick);
+    }
+    let permille = PERMILLE.load(Ordering::Relaxed);
     let tone = if permille < 600 {
         Tone::Success
     } else if permille < 850 {
@@ -223,7 +228,7 @@ fn write_telemetry(ui: &mut Ui, timestamp_us: u64) {
             ui.progress_bar(PROGRESS_WIDTH, permille as u16, tone);
             ui.button(MORE, "+", Variant::Secondary);
             let value = Style::new().font(14).text_color(theme.text_muted);
-            ui.text(value, format_args!("{permille} / {PERMILLE_MAX}"));
+            ui.text(value, (permille, " / ", PERMILLE_MAX));
             ui.toggle(ANIMATE, "Animate", animating);
         });
         ui.container(Style::new().col().gap(4), |ui| {
@@ -234,8 +239,14 @@ fn write_telemetry(ui: &mut Ui, timestamp_us: u64) {
     });
 }
 
-fn calculate_animated_permille(timestamp_us: u64) -> u32 {
-    (timestamp_us / ANIMATION_STEP_US % u64::from(PERMILLE_MAX + 1)) as u32
+fn advance_permille(tick: u32) {
+    let previous_tick = ANIMATION_TICK.load(Ordering::Relaxed);
+    ANIMATION_TICK.store(tick, Ordering::Relaxed);
+    let step = tick
+        .wrapping_sub(previous_tick)
+        .min(MAX_ANIMATION_FRAME_STEP);
+    let permille = (PERMILLE.load(Ordering::Relaxed) + step) % (PERMILLE_MAX + 1);
+    PERMILLE.store(permille, Ordering::Relaxed);
 }
 
 fn write_masonry(ui: &mut Ui) {

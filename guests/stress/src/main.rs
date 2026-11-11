@@ -8,6 +8,9 @@ use nak_sdk::{FrameContext, Style, Ui, heap_alloc, nak_main};
 
 const NODES: u32 = 100;
 const NUMBERS: u32 = 100;
+const FRAME_ARENA_SIZE: u32 = 4096;
+const OVERSIZED_PART_LEN: usize = FRAME_ARENA_SIZE as usize + 1;
+const OVERSIZED_PARTS_FRAMES: u32 = 3;
 
 static COUNTER_ADDR: AtomicU32 = AtomicU32::new(0);
 
@@ -25,7 +28,9 @@ fn render(ui: &mut Ui, _ctx: &FrameContext) {
         frames
     };
     ui.text(Style::new(), format_args!("frames: {frames} at {addr:#x}"));
-    if frames.is_multiple_of(2) {
+    if frames.is_multiple_of(OVERSIZED_PARTS_FRAMES) {
+        write_oversized_parts(ui, frames);
+    } else if frames.is_multiple_of(2) {
         write_numbers(ui);
         write_nodes(ui);
     } else {
@@ -46,4 +51,11 @@ fn write_numbers(ui: &mut Ui) {
     }
 }
 
-nak_main!(render, frame_arena_size = 4096);
+fn write_oversized_parts(ui: &mut Ui, frames: u32) {
+    let oversized = [b' '; OVERSIZED_PART_LEN];
+    let text = core::str::from_utf8(&oversized).unwrap_or_default();
+    ui.text(Style::new(), (text, frames));
+    ui.node(Style::new().w(8).h(8));
+}
+
+nak_main!(render, frame_arena_size = FRAME_ARENA_SIZE);

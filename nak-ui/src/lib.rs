@@ -1,7 +1,7 @@
 //! `style_button` and `style_panel` return the `Style` of a built-in widget, ready to change and pass to `text` or `container`.
 //! Copy the theme with `let theme = ui.theme;` before a closure that builds styles from it.
 //! The builders and the sink's `write_*` methods are `#[inline]`, opt-level `3` and `"s"` merge them into the caller, and `"z"` keeps them as calls and multiplies the instructions of a frame.
-//! A frame costs about 25 instructions per element, 12 more per digit of a `u32` text and 260 more per `format_args!`, and F12 shows the instructions of the frame next to the limit.
+//! A frame costs about 25 instructions per element, 12 more per digit of a `u32` text, 19 more per tuple such as `("n: ", 7)` and 260 more per `format_args!`, and F12 shows the instructions of the frame next to the limit.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -96,7 +96,7 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element)
     }
 
-    /// In a guest a `&str` is written as its address and has to live until `render()` returns, `text_copy` takes text from the stack, and a number or `format_args!` is written into the arena.
+    /// In a guest a `&str` is written as its address and has to live until `render()` returns, `text_copy` takes text from the stack, a number or `format_args!` is written into the arena, and every part of a tuple such as `("clicks: ", clicks)` is copied into the arena, a `&str` from the stack included.
     #[inline]
     pub fn text(&mut self, style: Style, text: impl TextSource) -> Response {
         let mut element = self.build_element(style);
@@ -500,6 +500,8 @@ pub trait ElementSink {
 
     fn write_text_fmt(&mut self, element: &mut UiElement, args: fmt::Arguments<'_>) -> bool;
 
+    fn write_text_parts(&mut self, element: &mut UiElement, parts: &[TextPart<'_>]) -> bool;
+
     fn write_text_u32(&mut self, element: &mut UiElement, value: u32) -> bool {
         let mut digits = [0; U32_DIGITS];
         let start = write_decimal_digits(&mut digits, value);
@@ -528,6 +530,47 @@ impl TextSource for u32 {
 impl TextSource for fmt::Arguments<'_> {
     fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         sink.write_text_fmt(element, self)
+    }
+}
+
+impl<'a, A: Into<TextPart<'a>>, B: Into<TextPart<'a>>> TextSource for (A, B) {
+    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+        sink.write_text_parts(element, &[self.0.into(), self.1.into()])
+    }
+}
+
+impl<'a, A: Into<TextPart<'a>>, B: Into<TextPart<'a>>, C: Into<TextPart<'a>>> TextSource
+    for (A, B, C)
+{
+    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+        sink.write_text_parts(element, &[self.0.into(), self.1.into(), self.2.into()])
+    }
+}
+
+impl<'a, A: Into<TextPart<'a>>, B: Into<TextPart<'a>>, C: Into<TextPart<'a>>, D: Into<TextPart<'a>>>
+    TextSource for (A, B, C, D)
+{
+    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+        let parts = [self.0.into(), self.1.into(), self.2.into(), self.3.into()];
+        sink.write_text_parts(element, &parts)
+    }
+}
+
+#[derive(Copy, Clone)]
+pub enum TextPart<'a> {
+    Str(&'a str),
+    U32(u32),
+}
+
+impl<'a> From<&'a str> for TextPart<'a> {
+    fn from(text: &'a str) -> Self {
+        Self::Str(text)
+    }
+}
+
+impl From<u32> for TextPart<'_> {
+    fn from(value: u32) -> Self {
+        Self::U32(value)
     }
 }
 
@@ -798,6 +841,18 @@ pub const fn with_alpha(rgba: u32, alpha: u8) -> u32 {
     (rgba & 0xFFFF_FF00) | alpha as u32
 }
 
+pub fn write_decimal_digits(digits: &mut [u8; U32_DIGITS], mut value: u32) -> usize {
+    let mut start = U32_DIGITS;
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return start;
+        }
+    }
+}
+
 const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
     let mut i = 0;
     while i < bytes.len() {
@@ -810,18 +865,6 @@ const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
 
 const fn replace_zero(hash: u64) -> u64 {
     if hash == 0 { 1 } else { hash }
-}
-
-fn write_decimal_digits(digits: &mut [u8; U32_DIGITS], mut value: u32) -> usize {
-    let mut start = U32_DIGITS;
-    loop {
-        start -= 1;
-        digits[start] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            return start;
-        }
-    }
 }
 
 fn clamp_to_u16(value: i32) -> u16 {

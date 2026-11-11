@@ -24,9 +24,9 @@ use crate::sandbox::{NakInstance, NakVerifyError, verify_nak};
 use crate::view::{FrameTimings, HOT_FRAME_INSTRUCTIONS, View};
 use nak_abi::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, FRAME_ELEMENTS_OFFSET,
-    FRAME_STATUS_ARENA_OVERFLOW, FrameContext, GpuPrimitive, LAYOUT_WRAP, NAK_SIGNED_HEADER_BYTES,
-    NakHeader, NakManifestSection, OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
-    SectionLayout, UiElement, WireRequest, WireResponse,
+    FRAME_STATUS_ARENA_OVERFLOW, FRAME_STATUS_REQUEST_REDRAW, FrameContext, GpuPrimitive,
+    LAYOUT_WRAP, NAK_SIGNED_HEADER_BYTES, NakHeader, NakManifestSection, OS_PAGE_BYTES,
+    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, SectionLayout, UiElement, WireRequest, WireResponse,
 };
 use nak_ui::U32_DIGITS;
 
@@ -81,6 +81,11 @@ const BLEND_TOLERANCE: f64 = 2.0;
 const SHOWCASE_VIEW_W: u16 = 800;
 const SHOWCASE_VIEW_H: u16 = 300;
 const SHOWCASE_SCROLL_Y: i32 = 10_000;
+const SHOWCASE_TALL_VIEW_H: u16 = 800;
+const SHOWCASE_ANIMATION_STEP_US: u64 = 2_000;
+const SHOWCASE_START_US: u64 = 1_000_000;
+const SHOWCASE_FRAME_STEPS: u64 = 20;
+const SHOWCASE_GAP_US: u64 = 10_000_000;
 const SERVED_NAME: &str = "hello.nak";
 const DASHBOARD_VIEW_W: u16 = 1280;
 const DASHBOARD_VIEW_H: u16 = 800;
@@ -529,6 +534,15 @@ fn stress_guest_overflows_the_frame_arena_cleanly_and_keeps_its_heap_counter_acr
             (u32::MAX - offset as u32).to_string()
         );
     }
+
+    let frame = render_frame(&mut instance, &mut solver, viewport);
+    assert_ne!(frame.status_flags & FRAME_STATUS_ARENA_OVERFLOW, 0);
+    assert_eq!(frame.element_count, 1);
+    assert_eq!(
+        read_element_text(&instance, &solver, 0),
+        format!("frames: 3 at {addr:#x}")
+    );
+    assert_eq!(calculate_text_bytes(&solver), frame.frame_bytes_used);
 }
 
 // Catches card values with their digits in the wrong order, a wrong text length, a number that overwrites the one before it, and a dashboard frame that crosses the hot mark.
@@ -662,6 +676,73 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
     ] {
         assert_eq!(solver.hit_test(x, y), backdrop_id);
     }
+}
+
+// Catches an animation that adds the time before its press, jumps after a long gap or keeps moving once closed, and a value text whose parts come out of order.
+#[test]
+fn showcase_animation_steps_with_the_clock_caps_a_long_gap_and_stops_where_it_was_closed() {
+    build_guests();
+    let elf = read_guest_elf("showcase");
+    let packed = nak_pack::pack(&elf, &TEST_KEY).expect("pack the showcase ELF");
+    let verified = verify_nak(&packed.image).expect("the packed image verifies");
+    let mut instance = NakInstance::new(&verified).expect("create the sandbox");
+    let mut solver = LayoutSolver::new();
+    let viewport = FrameContext {
+        viewport_w: SHOWCASE_VIEW_W,
+        viewport_h: SHOWCASE_TALL_VIEW_H,
+        timestamp_us: SHOWCASE_START_US,
+        ..FrameContext::default()
+    };
+    let view_rect = ClipRect::from_viewport(
+        0,
+        0,
+        i32::from(SHOWCASE_VIEW_W),
+        i32::from(SHOWCASE_TALL_VIEW_H),
+    );
+
+    render_frame(&mut instance, &mut solver, viewport);
+    solve_view(&instance, &mut solver, view_rect, 0);
+    find_element_by_text(&instance, &solver, "400 / 1000");
+    let label = find_element_by_text(&instance, &solver, "Animate");
+    let [x, y] = calculate_node_center(&solver, label);
+    let animate = solver.hit_test(x, y);
+    assert_ne!(animate, 0);
+
+    let mut timestamp_us = SHOWCASE_START_US + SHOWCASE_GAP_US;
+    let press = FrameContext {
+        clicked_id: animate,
+        timestamp_us,
+        ..viewport
+    };
+    let frame = render_frame(&mut instance, &mut solver, press);
+    assert_ne!(frame.status_flags & FRAME_STATUS_REQUEST_REDRAW, 0);
+    find_element_by_text(&instance, &solver, "400 / 1000");
+
+    timestamp_us += SHOWCASE_FRAME_STEPS * SHOWCASE_ANIMATION_STEP_US;
+    let step = FrameContext {
+        timestamp_us,
+        ..viewport
+    };
+    render_frame(&mut instance, &mut solver, step);
+    find_element_by_text(&instance, &solver, "420 / 1000");
+
+    timestamp_us += SHOWCASE_GAP_US;
+    let gap = FrameContext {
+        timestamp_us,
+        ..viewport
+    };
+    render_frame(&mut instance, &mut solver, gap);
+    find_element_by_text(&instance, &solver, "470 / 1000");
+
+    timestamp_us += SHOWCASE_FRAME_STEPS * SHOWCASE_ANIMATION_STEP_US;
+    let close = FrameContext {
+        clicked_id: animate,
+        timestamp_us,
+        ..viewport
+    };
+    let frame = render_frame(&mut instance, &mut solver, close);
+    assert_eq!(frame.status_flags & FRAME_STATUS_REQUEST_REDRAW, 0);
+    find_element_by_text(&instance, &solver, "470 / 1000");
 }
 
 #[test]

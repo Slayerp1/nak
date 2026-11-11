@@ -12,7 +12,7 @@ use nak_abi::{
     LAYOUT_ROW, LAYOUT_WRAP, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
     PRIM_KIND_ICON_RGBA, UiElement,
 };
-use nak_ui::{ElementSink, SELECTION_COLOR, Ui};
+use nak_ui::{ElementSink, SELECTION_COLOR, TextPart, U32_DIGITS, Ui, write_decimal_digits};
 
 const MAX_MASONRY_COLS: usize = 16;
 const _: () = assert!(
@@ -1165,6 +1165,24 @@ impl ElementSink for &mut LayoutSolver {
         element.text_len = (self.text_scratch.len() - start) as u32;
         written
     }
+
+    fn write_text_parts(&mut self, element: &mut UiElement, parts: &[TextPart<'_>]) -> bool {
+        let start = self.text_scratch.len();
+        for part in parts {
+            match *part {
+                TextPart::Str(text) => self.text_scratch.push_str(text),
+                TextPart::U32(value) => {
+                    let mut digits = [0; U32_DIGITS];
+                    let digits_start = write_decimal_digits(&mut digits, value);
+                    let text = str::from_utf8(&digits[digits_start..]).unwrap_or_default();
+                    self.text_scratch.push_str(text);
+                }
+            }
+        }
+        element.text_offset = start as u32;
+        element.text_len = (self.text_scratch.len() - start) as u32;
+        true
+    }
 }
 
 pub fn measure_text_width(atlas: &impl FontAtlas, text: &str, font_size: u16) -> i32 {
@@ -2294,6 +2312,21 @@ pub(crate) mod tests {
         assert_eq!(icon.w + text.w + button.w + 2 * 8 + 2 * 8, row.w);
         assert!(text.h > atlas.line_height(14));
         assert!(button.x + button.w <= row.x + row.w - 8);
+    }
+
+    // Catches parts joined out of order, a number in the middle that loses its digits, and an empty part that moves the offset of the next text.
+    #[test]
+    fn a_host_text_of_three_parts_with_a_number_in_the_middle_and_an_empty_part_lands_as_one_text()
+    {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        let text_style = Style::new().font(16).text_color(HOST_TEXT_COLOR);
+        ui.container(Style::new().col(), |ui| {
+            ui.text(text_style, ("cards: ", 10_000, ""));
+            ui.text(text_style, "after");
+        });
+        let texts: Vec<&str> = (0..3).map(|index| solver.element_text(index)).collect();
+        assert_eq!(texts, ["", "cards: 10000", "after"]);
     }
 
     // Catches a wrong offset into text_scratch, a wrong current_parent after a container closes, and a button that turns into a container plus a text.

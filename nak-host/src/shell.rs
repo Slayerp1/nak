@@ -992,8 +992,8 @@ impl Shell {
         if shell_clicked_id != MENU && mem::take(&mut self.menu_visible) {
             self.input.pending_shell_change = true;
         }
-        // @INVARIANT A press on a tab pill leaves the typed address open, so the tab switch can keep it in its tab
-        if shell_clicked_id != DISMISS_OPEN_ERROR
+        // @INVARIANT A press on a tab pill or on the new tab button leaves the typed address open, so the tab switch can keep it in its tab
+        if ![DISMISS_OPEN_ERROR, NEW_TAB].contains(&shell_clicked_id)
             && !self.is_active_address(shell_clicked_id)
             && self.find_pill_tab_index(shell_clicked_id).is_none()
         {

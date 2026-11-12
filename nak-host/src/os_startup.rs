@@ -447,12 +447,27 @@ mod os {
     use std::fs;
     use std::os::fd::AsRawFd;
     use std::path::Path;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    use std::thread;
+    use std::time::Duration;
 
     use winit::raw_window_handle::RawWindowHandle;
-    use x11rb::protocol::xproto::ConnectionExt;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT;
+    use x11rb::protocol::xproto::{
+        Atom, AtomEnum, ConnectionExt, CreateWindowAux, EventMask, PropMode, SelectionNotifyEvent,
+        SelectionRequestEvent, Window, WindowClass,
+    };
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
+    use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME};
 
     use super::DRIVER_FILTER_VARIABLE;
 
+    const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(1);
+    const WHOLE_PROPERTY_UNITS: u32 = u32::MAX / 4;
     const FILE_TABLE_SLOTS: u64 = 1024;
     const DRM_CLASS: &str = "/sys/class/drm";
     const VULKAN_DRIVERS_BY_KERNEL_DRIVER: [(&str, &[&str]); 6] = [
@@ -469,10 +484,15 @@ mod os {
 
     pub fn show_failure(_message: &str) {}
 
-    pub fn write_clipboard(_text: &str) {}
+    // The clipboard is the X11 CLIPBOARD selection, and on Wayland, Xwayland and the compositor pass it to and from Wayland windows
+    pub fn write_clipboard(text: &str) {
+        if let Some(clipboard) = Clipboard::get() {
+            clipboard.write(text);
+        }
+    }
 
     pub fn read_clipboard() -> Option<String> {
-        None
+        Clipboard::get()?.read()
     }
 
     pub(super) unsafe fn prepare() {
@@ -538,6 +558,194 @@ mod os {
     struct DisabledDrivers {
         absent: Vec<&'static str>,
         idle: Vec<&'static str>,
+    }
+
+    struct Clipboard {
+        connection: Arc<RustConnection>,
+        window: Window,
+        atoms: ClipboardAtoms,
+        copied_text: Arc<Mutex<String>>,
+        fetched_texts: Mutex<Receiver<Option<String>>>,
+    }
+
+    impl Clipboard {
+        fn get() -> Option<&'static Self> {
+            static CLIPBOARD: OnceLock<Option<Clipboard>> = OnceLock::new();
+            CLIPBOARD.get_or_init(Self::connect).as_ref()
+        }
+
+        fn connect() -> Option<Self> {
+            let (connection, screen) = x11rb::connect(None).ok()?;
+            let root = connection.setup().roots[screen].root;
+            let window = connection.generate_id().ok()?;
+            connection
+                .create_window(
+                    COPY_DEPTH_FROM_PARENT,
+                    window,
+                    root,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    WindowClass::INPUT_ONLY,
+                    COPY_FROM_PARENT,
+                    &CreateWindowAux::new(),
+                )
+                .ok()?;
+            let atoms = ClipboardAtoms::intern(&connection)?;
+            let connection = Arc::new(connection);
+            let copied_text = Arc::new(Mutex::new(String::new()));
+            let (sender, receiver) = mpsc::channel();
+            let served_connection = Arc::clone(&connection);
+            let served_text = Arc::clone(&copied_text);
+            thread::spawn(move || {
+                serve_clipboard(&served_connection, window, atoms, &served_text, &sender);
+            });
+            Some(Self {
+                connection,
+                window,
+                atoms,
+                copied_text,
+                fetched_texts: Mutex::new(receiver),
+            })
+        }
+
+        fn write(&self, text: &str) {
+            *self
+                .copied_text
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = text.to_owned();
+            let _ = self.connection.set_selection_owner(
+                self.window,
+                self.atoms.clipboard,
+                CURRENT_TIME,
+            );
+            let _ = self.connection.flush();
+        }
+
+        fn read(&self) -> Option<String> {
+            let fetched_texts = self
+                .fetched_texts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while fetched_texts.try_recv().is_ok() {}
+            self.connection
+                .convert_selection(
+                    self.window,
+                    self.atoms.clipboard,
+                    self.atoms.utf8_string,
+                    self.atoms.transfer_property,
+                    CURRENT_TIME,
+                )
+                .ok()?;
+            self.connection.flush().ok()?;
+            fetched_texts.recv_timeout(CLIPBOARD_READ_TIMEOUT).ok()?
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct ClipboardAtoms {
+        clipboard: Atom,
+        utf8_string: Atom,
+        targets: Atom,
+        transfer_property: Atom,
+    }
+
+    impl ClipboardAtoms {
+        fn intern(connection: &RustConnection) -> Option<Self> {
+            let intern = |name: &str| {
+                let reply = connection.intern_atom(false, name.as_bytes()).ok()?;
+                Some(reply.reply().ok()?.atom)
+            };
+            Some(Self {
+                clipboard: intern("CLIPBOARD")?,
+                utf8_string: intern("UTF8_STRING")?,
+                targets: intern("TARGETS")?,
+                transfer_property: intern("NAK_CLIPBOARD")?,
+            })
+        }
+    }
+
+    fn serve_clipboard(
+        connection: &RustConnection,
+        window: Window,
+        atoms: ClipboardAtoms,
+        copied_text: &Mutex<String>,
+        fetched_texts: &Sender<Option<String>>,
+    ) {
+        while let Ok(event) = connection.wait_for_event() {
+            match event {
+                Event::SelectionRequest(request) => {
+                    let copied_text = copied_text.lock().unwrap_or_else(PoisonError::into_inner);
+                    answer_selection_request(connection, atoms, &request, &copied_text);
+                }
+                Event::SelectionNotify(_) => {
+                    let _ = fetched_texts.send(read_fetched_text(connection, window, atoms));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn answer_selection_request(
+        connection: &RustConnection,
+        atoms: ClipboardAtoms,
+        request: &SelectionRequestEvent,
+        copied_text: &str,
+    ) {
+        let (mode, requestor, property) = (PropMode::REPLACE, request.requestor, request.property);
+        let is_stored = if request.target == atoms.targets {
+            let targets = [atoms.targets, atoms.utf8_string];
+            connection
+                .change_property32(mode, requestor, property, AtomEnum::ATOM, &targets)
+                .is_ok()
+        } else if request.target == atoms.utf8_string {
+            let text = copied_text.as_bytes();
+            connection
+                .change_property8(mode, requestor, property, atoms.utf8_string, text)
+                .is_ok()
+        } else {
+            false
+        };
+        let notify = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: request.time,
+            requestor,
+            selection: request.selection,
+            target: request.target,
+            property: if is_stored {
+                property
+            } else {
+                AtomEnum::NONE.into()
+            },
+        };
+        let _ = connection.send_event(false, requestor, EventMask::NO_EVENT, notify);
+        let _ = connection.flush();
+    }
+
+    fn read_fetched_text(
+        connection: &RustConnection,
+        window: Window,
+        atoms: ClipboardAtoms,
+    ) -> Option<String> {
+        let reply = connection
+            .get_property(
+                true,
+                window,
+                atoms.transfer_property,
+                AtomEnum::ANY,
+                0,
+                WHOLE_PROPERTY_UNITS,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.type_ != atoms.utf8_string {
+            return None;
+        }
+        String::from_utf8(reply.value).ok()
     }
 
     fn grow_file_table() {

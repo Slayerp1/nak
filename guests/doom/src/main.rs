@@ -11,7 +11,8 @@ use nak_sdk::{
     FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
     FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
     FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
-    FRAME_BUTTON_YES, FRAME_STATUS_HAS_CAPTURE, FrameContext, MB, Style, Tone, Ui, nak_main,
+    FRAME_BUTTON_YES, FRAME_STATUS_HAS_CAPTURE, FrameContext, MB, Style, Tone, Ui, Variant, id,
+    nak_main,
 };
 
 mod libc;
@@ -23,7 +24,7 @@ const PALETTE_COLORS: usize = 256;
 const OPAQUE_ALPHA: u32 = 0xFF;
 const MIN_PICTURE_WIDTH: u32 = 8;
 const HUD_GAP: u16 = 8;
-const FULL_HUD_MIN_WIDTH: u32 = 860;
+const FULL_HUD_MIN_WIDTH: u32 = 920;
 const FULL_HUD: HudForm = HudForm {
     height: 48,
     padding_x: 16,
@@ -35,6 +36,7 @@ const FULL_HUD: HudForm = HudForm {
     shows_title: true,
     count_labels: ["Kills ", "Items ", "Secrets "],
     count_separator: " / ",
+    play_hint: "Click to play, hold Esc to leave",
 };
 const COMPACT_HUD: HudForm = HudForm {
     height: 36,
@@ -47,12 +49,17 @@ const COMPACT_HUD: HudForm = HudForm {
     shows_title: false,
     count_labels: ["K ", "I ", "S "],
     count_separator: "/",
+    play_hint: "Click to play",
 };
 const OUTSIDE_LEVEL_TITLE: &str = "DOOM";
-const PLAY_HINT: &str = "Click to play, hold Esc to leave";
 const QUIT_TEXT: &str = "You quit DOOM. Press Reload to play again.";
 const ERROR_TITLE: &str = "DOOM stopped";
 const CLOCK_WAIT_MESSAGE: &str = "DOOM waited for its clock inside one frame";
+const TIMEDEMO_BUTTON: u64 = id("timedemo");
+const TIMEDEMO_LABEL: &str = "Timedemo";
+const STOP_LABEL: &str = "Stop";
+const FIRST_DEMO: &CStr = c"demo1";
+const MIN_BENCH_TICS: c_int = TICS_PER_SECOND;
 const CARD_PADDING: u16 = 24;
 const CARD_GAP: u16 = 12;
 const CARD_TITLE_FONT_SIZE: u16 = 24;
@@ -109,6 +116,8 @@ static GAME: Global<Game> = Global::new(Game {
     last_tic: 0,
     status_flags: 0,
     motion_x: 0,
+    timedemo: None,
+    bench_fps: None,
     draw_rate: DrawRate {
         started_us: None,
         drawn_at_start: 0,
@@ -149,6 +158,7 @@ unsafe extern "C" {
     fn M_StartControlPanel();
     fn M_Drawer();
     fn I_FinishUpdate();
+    fn G_DeferedPlayDemo(name: *mut c_char);
     fn exit(status: c_int) -> !;
     fn nak_doom_read_hud() -> DoomHud;
     static mut nak_doom_exit_status: c_int;
@@ -161,6 +171,9 @@ unsafe extern "C" {
     static mut gamestate: c_int;
     static mut wipegamestate: c_int;
     static mut demoplayback: c_uint;
+    static mut usergame: c_uint;
+    static mut singletics: c_uint;
+    static mut gametic: c_int;
     static mut menuactive: c_uint;
     static mut precache: c_uint;
     static mut key_prevweapon: c_int;
@@ -234,6 +247,9 @@ fn render(ui: &mut Ui, frame: &FrameContext) {
     let game = unsafe { &mut *GAME.as_ptr() };
     if game.stop.is_none() {
         unsafe { (*CLOCK.as_ptr()).now_ms = (frame.timestamp_us / 1000) as u32 };
+        if frame.clicked_id == TIMEDEMO_BUTTON {
+            unsafe { switch_timedemo(game, frame.timestamp_us) };
+        }
         if unsafe { advance_game(game, frame) }.is_none() {
             game.stop = Some(if unsafe { nak_doom_exit_status } == 0 {
                 Stop::Quit
@@ -248,7 +264,9 @@ fn render(ui: &mut Ui, frame: &FrameContext) {
     write_page(ui, frame, game);
     if game.stop.is_none() {
         ui.request_redraw();
-        ui.request_capture();
+        if frame.hot_id != TIMEDEMO_BUTTON {
+            ui.request_capture();
+        }
     }
 }
 
@@ -287,7 +305,7 @@ unsafe fn advance_game(game: &mut Game, frame: &FrameContext) -> Option<()> {
             return draw_tic(game);
         }
         run_doom(nak_doom_read_tic)?;
-        if nak_doom_tic == game.last_tic {
+        if nak_doom_tic == game.last_tic && game.timedemo.is_none() {
             return Some(());
         }
         game.last_tic = nak_doom_tic;
@@ -309,6 +327,9 @@ unsafe fn advance_game(game: &mut Game, frame: &FrameContext) -> Option<()> {
             }
         }
         run_doom(TryRunTics)?;
+        if demoplayback == 0 {
+            end_timedemo(game, frame.timestamp_us);
+        }
         // @INVARIANT A tic that opened a file saved, loaded or listed the saved games, and its drawing waits for the next render so the two costs never share one fuel budget
         if libc::take_file_opened() {
             precache = 1;
@@ -340,6 +361,36 @@ unsafe fn draw_tic(game: &mut Game) -> Option<()> {
         run_doom(nak_doom_end_wipe)?;
         game.is_wiping = true;
         Some(())
+    }
+}
+
+// @INVARIANT singletics makes TryRunTics build and run one tic in every call whatever the clock reads, and after the run NetUpdate builds at most three tics for the time the run took, so the run never moves the clock of DOOM
+unsafe fn switch_timedemo(game: &mut Game, now_us: u64) {
+    if game.timedemo.is_some() {
+        unsafe { end_timedemo(game, now_us) };
+        return;
+    }
+    unsafe {
+        singletics = 1;
+        G_DeferedPlayDemo(FIRST_DEMO.as_ptr().cast_mut());
+        game.timedemo = Some(TimedemoRun {
+            started_us: now_us,
+            first_tic: gametic,
+        });
+    }
+    game.bench_fps = None;
+}
+
+unsafe fn end_timedemo(game: &mut Game, now_us: u64) {
+    let Some(run) = game.timedemo.take() else {
+        return;
+    };
+    unsafe { singletics = 0 };
+    let tics = unsafe { gametic }.saturating_sub(run.first_tic);
+    let elapsed_us = now_us.saturating_sub(run.started_us);
+    if tics >= MIN_BENCH_TICS && elapsed_us > 0 {
+        let fps = tics as u64 * MICROSECONDS_PER_SECOND / elapsed_us;
+        game.bench_fps = Some(fps as u32);
     }
 }
 
@@ -442,7 +493,8 @@ fn write_hud(ui: &mut Ui, frame: &FrameContext, hud: &HudForm, width: u16, game:
             ui.text(text, OUTSIDE_LEVEL_TITLE);
             return;
         }
-        if unsafe { gamestate } == GS_LEVEL {
+        let is_player_game = unsafe { usergame } != 0;
+        if is_player_game && unsafe { gamestate } == GS_LEVEL {
             write_level_stats(ui, hud, text, spacer);
         } else {
             if hud.shows_title {
@@ -450,10 +502,13 @@ fn write_hud(ui: &mut Ui, frame: &FrameContext, hud: &HudForm, width: u16, game:
             }
             ui.node(spacer);
             if frame.status_flags & FRAME_STATUS_HAS_CAPTURE == 0 {
-                ui.text(text.text_color(theme.text_muted), PLAY_HINT);
+                ui.text(text.text_color(theme.text_muted), hud.play_hint);
             }
         }
         ui.node(spacer);
+        if !is_player_game {
+            write_timedemo_controls(ui, hud, game);
+        }
         let counter = Style::new()
             .font(hud.counter_font_size)
             .text_color(theme.primary);
@@ -489,14 +544,35 @@ fn write_count_badge(ui: &mut Ui, hud: &HudForm, label: &str, count: c_int, tota
     } else {
         Tone::Neutral
     };
-    let badge = ui
-        .style_badge(tone)
+    let badge = style_hud_badge(ui, hud, tone);
+    let [count, total] = [count, total].map(|value| value.max(0) as u32);
+    ui.text(badge, (label, count, hud.count_separator, total));
+}
+
+fn write_timedemo_controls(ui: &mut Ui, hud: &HudForm, game: &Game) {
+    if let Some(fps) = game.bench_fps {
+        let badge = style_hud_badge(ui, hud, Tone::Neutral);
+        ui.text(badge, ("Bench ", fps, " fps"));
+    }
+    let button = ui
+        .style_button(TIMEDEMO_BUTTON, Variant::Secondary)
+        .h(hud.badge_height)
+        .pad_xy(hud.badge_padding_x, 0)
+        .font(hud.font_size);
+    let label = if game.timedemo.is_some() {
+        STOP_LABEL
+    } else {
+        TIMEDEMO_LABEL
+    };
+    ui.text(button, label);
+}
+
+fn style_hud_badge(ui: &Ui, hud: &HudForm, tone: Tone) -> Style {
+    ui.style_badge(tone)
         .h(hud.badge_height)
         .pad_xy(hud.badge_padding_x, 0)
         .radius(hud.badge_height / 2)
-        .font(hud.font_size);
-    let [count, total] = [count, total].map(|value| value.max(0) as u32);
-    ui.text(badge, (label, count, hud.count_separator, total));
+        .font(hud.font_size)
 }
 
 struct Global<T>(UnsafeCell<T>);
@@ -522,7 +598,14 @@ struct Game {
     last_tic: c_int,
     status_flags: u32,
     motion_x: c_int,
+    timedemo: Option<TimedemoRun>,
+    bench_fps: Option<u32>,
     draw_rate: DrawRate,
+}
+
+struct TimedemoRun {
+    started_us: u64,
+    first_tic: c_int,
 }
 
 struct HudForm {
@@ -536,6 +619,7 @@ struct HudForm {
     shows_title: bool,
     count_labels: [&'static str; 3],
     count_separator: &'static str,
+    play_hint: &'static str,
 }
 
 #[derive(Copy, Clone)]

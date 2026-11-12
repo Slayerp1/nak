@@ -177,7 +177,9 @@ impl VulkanBase {
         name_of_gpu: Option<&str>,
         timer: &mut StartupTimer,
     ) -> Result<Self, RendererError> {
-        let entry = unsafe { Entry::load() }.map_err(RendererError::Load)?;
+        let entry = timer
+            .time_call("Entry::load", || unsafe { Entry::load() })
+            .map_err(RendererError::Load)?;
         let validation = validation && has_validation_layer(&entry);
         let app_info = vk::ApplicationInfo::default()
             .application_name(c"nak")
@@ -202,8 +204,11 @@ impl VulkanBase {
         if validation {
             instance_info = instance_info.push_next(&mut instance_messenger);
         }
-        let instance =
-            unsafe { entry.create_instance(&instance_info, None) }.map_err(|result| {
+        let instance = timer
+            .time_call("vkCreateInstance", || unsafe {
+                entry.create_instance(&instance_info, None)
+            })
+            .map_err(|result| {
                 if result == vk::Result::ERROR_INCOMPATIBLE_DRIVER {
                     RendererError::NoSuitableGpu {
                         summaries_of_gpus: Vec::new(),
@@ -223,7 +228,7 @@ impl VulkanBase {
             None
         };
 
-        let gpu = match find_gpu(&instance, name_of_gpu) {
+        let gpu = match find_gpu(&instance, name_of_gpu, timer) {
             Ok(gpu) => gpu,
             Err(error) => {
                 // @SAFETY The messenger is the one object created from the instance, and it goes first
@@ -270,7 +275,9 @@ impl VulkanBase {
         gpu: Gpu,
         timer: &mut StartupTimer,
     ) -> Result<Self, RendererError> {
-        let device = create_device(&instance, gpu.physical_device, gpu.queue_family)?;
+        let device = timer.time_call("vkCreateDevice", || {
+            create_device(&instance, gpu.physical_device, gpu.queue_family)
+        })?;
         timer.mark("device_created");
         let queue = unsafe { device.get_device_queue(gpu.queue_family, 0) };
 
@@ -286,21 +293,27 @@ impl VulkanBase {
             vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_constants);
         let pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None) }
             .map_err(fail_in("vkCreatePipelineLayout"))?;
-        let pipeline = create_pipeline(&device, pipeline_layout, shader, PIPELINE_FORMAT)?;
+        let pipeline = timer.time_call("vkCreateGraphicsPipelines", || {
+            create_pipeline(&device, pipeline_layout, shader, PIPELINE_FORMAT)
+        })?;
         timer.mark("pipeline_created");
 
         let memory_properties =
             unsafe { instance.get_physical_device_memory_properties(gpu.physical_device) };
-        let ring = create_mapped_buffer(
-            &device,
-            &memory_properties,
-            FRAMES_IN_FLIGHT * RING_SLOT_BYTES,
-        )?;
-        let atlas = create_mapped_buffer(
-            &device,
-            &memory_properties,
-            PIXELS.len() + FRAMES_IN_FLIGHT * ATLAS_SLOT_BYTES,
-        )?;
+        let ring = timer.time_call("ring buffer", || {
+            create_mapped_buffer(
+                &device,
+                &memory_properties,
+                FRAMES_IN_FLIGHT * RING_SLOT_BYTES,
+            )
+        })?;
+        let atlas = timer.time_call("atlas buffer", || {
+            create_mapped_buffer(
+                &device,
+                &memory_properties,
+                PIXELS.len() + FRAMES_IN_FLIGHT * ATLAS_SLOT_BYTES,
+            )
+        })?;
         timer.mark("buffers_mapped");
         // @SAFETY Both mappings are at least the size written, and PIXELS.len() is at most atlas.size
         unsafe { ptr::copy_nonoverlapping(PIXELS.as_ptr(), atlas.mapped.as_ptr(), PIXELS.len()) };
@@ -554,10 +567,13 @@ impl Renderer {
         base: VulkanBase,
         window: Arc<Window>,
         present_mode: vk::PresentModeKHR,
+        timer: &mut StartupTimer,
     ) -> Result<Self, RendererError> {
         let surface_loader = khr::surface::Instance::new(&base.entry, &base.instance);
         let swapchain_loader = khr::swapchain::Device::new(&base.instance, &base.device);
-        let surface = create_surface(&base.entry, &base.instance, &window)?;
+        let surface = timer.time_call("surface", || {
+            create_surface(&base.entry, &base.instance, &window)
+        })?;
         let mut renderer = Self {
             base,
             window,
@@ -581,8 +597,8 @@ impl Renderer {
             record_submit_us: 0.0,
             wait_us: 0.0,
         };
-        renderer.configure_surface()?;
-        renderer.recreate_swapchain()?;
+        timer.time_call("surface queries", || renderer.configure_surface())?;
+        timer.time_call("first swapchain", || renderer.recreate_swapchain())?;
         Ok(renderer)
     }
 

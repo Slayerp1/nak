@@ -6,6 +6,7 @@ use ash::{Device, Entry, Instance, ext, khr, vk};
 use winit::dpi::PhysicalSize;
 
 use super::{PIPELINE_FORMAT, RendererError, VALIDATION_LAYER};
+use crate::os_startup::StartupTimer;
 
 const FALLBACK_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 pub(super) static VALIDATION_MESSAGES: AtomicU32 = AtomicU32::new(0);
@@ -50,9 +51,14 @@ unsafe impl Send for MappedBuffer {}
 pub(super) fn find_gpu(
     instance: &Instance,
     name_of_gpu: Option<&str>,
+    timer: &mut StartupTimer,
 ) -> Result<Gpu, RendererError> {
-    let devices = unsafe { instance.enumerate_physical_devices() }
+    let devices = timer
+        .time_call("vkEnumeratePhysicalDevices", || unsafe {
+            instance.enumerate_physical_devices()
+        })
         .map_err(fail_in("vkEnumeratePhysicalDevices"))?;
+    let queries_started_ms = timer.read_ms();
     let wanted = name_of_gpu.map(str::to_lowercase);
     let mut matching = Vec::new();
     let mut others = Vec::new();
@@ -92,6 +98,7 @@ pub(super) fn find_gpu(
             others.push(gpu);
         }
     }
+    timer.record_call("gpu queries", queries_started_ms);
     let Some(gpu) = matching
         .into_iter()
         .min_by_key(|gpu| rank_device_type(gpu.device_type))

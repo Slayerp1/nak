@@ -29,6 +29,7 @@ pub struct StartupTimer {
     origin: Instant,
     origin_ms: f64,
     marks: Vec<StageMark>,
+    calls: Vec<CallTime>,
 }
 
 impl StartupTimer {
@@ -42,6 +43,7 @@ impl StartupTimer {
                 stage: "main",
                 ms: origin_ms,
             }],
+            calls: Vec::new(),
         }
     }
 
@@ -50,22 +52,49 @@ impl StartupTimer {
             origin: self.origin,
             origin_ms: self.origin_ms,
             marks: Vec::new(),
+            calls: Vec::new(),
         }
     }
 
     pub fn mark(&mut self, stage: &'static str) {
-        let ms = self.origin_ms + self.origin.elapsed().as_secs_f64() * 1e3;
+        let ms = self.read_ms();
         self.marks.push(StageMark { stage, ms });
+    }
+
+    pub fn time_call<T>(&mut self, call: &'static str, run: impl FnOnce() -> T) -> T {
+        let started_ms = self.read_ms();
+        let result = run();
+        self.record_call(call, started_ms);
+        result
+    }
+
+    pub fn read_ms(&self) -> f64 {
+        self.origin_ms + self.origin.elapsed().as_secs_f64() * 1e3
+    }
+
+    pub fn record_call(&mut self, call: &'static str, started_ms: f64) {
+        let ms = self.read_ms() - started_ms;
+        self.calls.push(CallTime {
+            call,
+            started_ms,
+            ms,
+        });
     }
 
     pub fn merge(&mut self, other: Self) {
         self.marks.extend(other.marks);
         self.marks.sort_by(|a, b| a.ms.total_cmp(&b.ms));
+        self.calls.extend(other.calls);
+        self.calls
+            .sort_by(|a, b| a.started_ms.total_cmp(&b.started_ms));
     }
 
     pub fn print(&self) {
         for mark in &self.marks {
             eprintln!("{}\t{:.2}", mark.stage, mark.ms);
+        }
+        for call in &self.calls {
+            eprintln!("time\t{}\t{:.2}", call.call, call.ms);
         }
     }
 }
@@ -100,6 +129,12 @@ pub fn read_cursor_position(window: RawWindowHandle) -> Option<PhysicalPosition<
 
 struct StageMark {
     stage: &'static str,
+    ms: f64,
+}
+
+struct CallTime {
+    call: &'static str,
+    started_ms: f64,
     ms: f64,
 }
 
@@ -672,5 +707,22 @@ mod os {
             );
             assert_eq!(disabled.idle, ["*lvp*"]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StartupTimer;
+
+    // Catches the calls of the Vulkan worker printed after the calls the main thread made later
+    #[test]
+    fn a_merge_lists_the_calls_of_both_threads_in_the_order_they_started() {
+        let mut main_timer = StartupTimer::start();
+        let mut worker_timer = main_timer.split();
+        assert_eq!(worker_timer.time_call("vkCreateDevice", || 7), 7);
+        main_timer.time_call("surface", || ());
+        main_timer.merge(worker_timer);
+        let calls: Vec<_> = main_timer.calls.iter().map(|call| call.call).collect();
+        assert_eq!(calls, ["vkCreateDevice", "surface"]);
     }
 }

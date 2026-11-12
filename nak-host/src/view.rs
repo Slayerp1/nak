@@ -573,7 +573,11 @@ impl GuestAddress {
         if is_nak_address(text) {
             return RemoteAddress::parse(text).map(Self::Remote);
         }
-        Ok(Self::File(PathBuf::from(text)))
+        let mut path = text.to_owned();
+        if !path.ends_with(NAK_FILE_SUFFIX) {
+            path.push_str(NAK_FILE_SUFFIX);
+        }
+        Ok(Self::File(PathBuf::from(path)))
     }
 
     fn format(&self) -> Cow<'_, str> {

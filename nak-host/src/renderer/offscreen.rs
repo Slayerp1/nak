@@ -285,9 +285,16 @@ impl VulkanBase {
         let image = unsafe { self.device.create_image(&image_info, None) }
             .map_err(fail_in("vkCreateImage"))?;
         let requirements = unsafe { self.device.get_image_memory_requirements(image) };
+        let memory_properties = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical_device)
+        };
         let allocate_info = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
-            .memory_type_index(requirements.memory_type_bits.trailing_zeros());
+            .memory_type_index(choose_image_memory_type(
+                &memory_properties,
+                requirements.memory_type_bits,
+            ));
         let memory = unsafe { self.device.allocate_memory(&allocate_info, None) }
             .map_err(fail_in("vkAllocateMemory"))?;
         unsafe { self.device.bind_image_memory(image, memory, 0) }
@@ -310,6 +317,22 @@ fn build_color_range() -> vk::ImageSubresourceRange {
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .level_count(1)
         .layer_count(1)
+}
+
+// @PERF The NVIDIA Linux driver lists system memory as the first type an image allows, and a draw into it takes 13 times longer
+fn choose_image_memory_type(
+    memory_properties: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+) -> u32 {
+    let types = &memory_properties.memory_types[..memory_properties.memory_type_count as usize];
+    (0..types.len() as u32)
+        .find(|&index| {
+            type_bits & (1 << index) != 0
+                && types[index as usize]
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        })
+        .unwrap_or(type_bits.trailing_zeros())
 }
 
 struct OffscreenTarget {
@@ -335,5 +358,44 @@ impl OffscreenTarget {
             device.destroy_image(self.image, None);
             device.free_memory(self.memory, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ash::vk;
+
+    use super::choose_image_memory_type;
+
+    fn build_memory_properties(
+        types: &[vk::MemoryPropertyFlags],
+    ) -> vk::PhysicalDeviceMemoryProperties {
+        let mut memory_properties = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: types.len() as u32,
+            ..Default::default()
+        };
+        for (memory_type, &property_flags) in memory_properties.memory_types.iter_mut().zip(types) {
+            memory_type.property_flags = property_flags;
+        }
+        memory_properties
+    }
+
+    // Catches an offscreen image placed in system memory on the NVIDIA Linux driver, which lists that type first and makes the measured draw 13 times slower
+    #[test]
+    fn an_image_goes_to_the_first_allowed_device_local_type() {
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let device_local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let memory_properties = build_memory_properties(&[host, device_local, device_local]);
+        assert_eq!(choose_image_memory_type(&memory_properties, 0b111), 1);
+        assert_eq!(choose_image_memory_type(&memory_properties, 0b101), 2);
+    }
+
+    #[test]
+    fn an_image_goes_to_the_first_allowed_type_when_none_is_device_local() {
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let device_local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let memory_properties = build_memory_properties(&[host, device_local, host]);
+        assert_eq!(choose_image_memory_type(&memory_properties, 0b101), 0);
+        assert_eq!(choose_image_memory_type(&memory_properties, 0b100), 2);
     }
 }

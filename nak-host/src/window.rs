@@ -246,7 +246,11 @@ impl App {
         Ok(Arc::new(window))
     }
 
+    // @INVARIANT No frame is drawn once the loop exits, because winit still delivers the redraw and resize events queued before the exit
     fn draw(&mut self, event_loop: &ActiveEventLoop, is_redraw: bool) {
+        if event_loop.exiting() {
+            return;
+        }
         if let Err(message) = self.render_frame(event_loop, is_redraw) {
             self.fail(event_loop, message);
         }

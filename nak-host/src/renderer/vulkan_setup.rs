@@ -263,6 +263,21 @@ pub(super) fn create_mapped_buffer(
     })
 }
 
+pub(super) fn find_memory_type(
+    memory_properties: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    wanted: vk::MemoryPropertyFlags,
+    unwanted: vk::MemoryPropertyFlags,
+) -> Option<u32> {
+    let types = &memory_properties.memory_types[..memory_properties.memory_type_count as usize];
+    (0..types.len())
+        .find(|&index| {
+            let flags = types[index].property_flags;
+            type_bits & (1 << index) != 0 && flags.contains(wanted) && !flags.intersects(unwanted)
+        })
+        .map(|index| index as u32)
+}
+
 pub(super) fn create_binary_semaphore(device: &Device) -> Result<vk::Semaphore, RendererError> {
     unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
         .map_err(fail_in("vkCreateSemaphore"))
@@ -435,17 +450,7 @@ fn find_memory_types(
 ) -> impl Iterator<Item = u32> {
     let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
     let device_local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
-    let types = &memory_properties.memory_types[..memory_properties.memory_type_count as usize];
-    let find = |wanted: vk::MemoryPropertyFlags, unwanted: vk::MemoryPropertyFlags| {
-        (0..types.len())
-            .find(|&index| {
-                let flags = types[index].property_flags;
-                type_bits & (1 << index) != 0
-                    && flags.contains(wanted)
-                    && !flags.intersects(unwanted)
-            })
-            .map(|index| index as u32)
-    };
+    let find = |wanted, unwanted| find_memory_type(memory_properties, type_bits, wanted, unwanted);
     // @PERF The BAR type comes first because the GPU reads it from its own memory, and system memory is the fallback when a 256 MB BAR without ReBAR is full
     [
         find(host | device_local, vk::MemoryPropertyFlags::empty()),

@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use ash::{Device, vk};
 
-use super::vulkan_setup::{VALIDATION_MESSAGES, create_image_view, create_mapped_buffer, fail_in};
+use super::vulkan_setup::{
+    VALIDATION_MESSAGES, create_image_view, create_mapped_buffer, fail_in, find_memory_type,
+};
 use super::{FrameSlot, RendererError, VulkanBase};
 use crate::atlas::PIXELS;
 
@@ -324,15 +326,13 @@ fn choose_image_memory_type(
     memory_properties: &vk::PhysicalDeviceMemoryProperties,
     type_bits: u32,
 ) -> u32 {
-    let types = &memory_properties.memory_types[..memory_properties.memory_type_count as usize];
-    (0..types.len() as u32)
-        .find(|&index| {
-            type_bits & (1 << index) != 0
-                && types[index as usize]
-                    .property_flags
-                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        })
-        .unwrap_or(type_bits.trailing_zeros())
+    find_memory_type(
+        memory_properties,
+        type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        vk::MemoryPropertyFlags::empty(),
+    )
+    .unwrap_or(type_bits.trailing_zeros())
 }
 
 struct OffscreenTarget {

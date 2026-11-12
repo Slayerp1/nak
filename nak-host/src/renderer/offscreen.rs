@@ -1,7 +1,8 @@
 use std::slice;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use ash::vk;
+use ash::{Device, vk};
 
 use super::vulkan_setup::{VALIDATION_MESSAGES, create_image_view, create_mapped_buffer, fail_in};
 use super::{FrameSlot, RendererError, VulkanBase};
@@ -24,49 +25,14 @@ impl VulkanBase {
             self.instance
                 .get_physical_device_memory_properties(self.physical_device)
         };
-        let image_info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(self.pipeline_format)
-            .extent(vk::Extent3D {
-                width: extent.width,
-                height: extent.height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        let image = unsafe { self.device.create_image(&image_info, None) }
-            .map_err(fail_in("vkCreateImage"))?;
-        let requirements = unsafe { self.device.get_image_memory_requirements(image) };
-        let allocate_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(requirements.memory_type_bits.trailing_zeros());
-        let memory = unsafe { self.device.allocate_memory(&allocate_info, None) }
-            .map_err(fail_in("vkAllocateMemory"))?;
-        unsafe { self.device.bind_image_memory(image, memory, 0) }
-            .map_err(fail_in("vkBindImageMemory"))?;
-        let view = create_image_view(&self.device, image, self.pipeline_format)?;
+        let target = self.create_offscreen_target(extent)?;
         let readback = create_mapped_buffer(
             &self.device,
             &memory_properties,
             (extent.width * extent.height * 4) as usize,
         )?;
 
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(vk::ImageAspectFlags::COLOR)
-            .level_count(1)
-            .layer_count(1);
-        let to_attachment = [vk::ImageMemoryBarrier2::default()
-            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .image(image)
-            .subresource_range(range)];
+        let to_attachment = [target.build_attachment_barrier()];
         let to_transfer = [vk::ImageMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
             .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
@@ -74,8 +40,8 @@ impl VulkanBase {
             .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
             .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-            .image(image)
-            .subresource_range(range)];
+            .image(target.image)
+            .subresource_range(build_color_range())];
         let to_host = [vk::BufferMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COPY)
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -111,14 +77,20 @@ impl VulkanBase {
                 command_buffer,
                 &vk::DependencyInfo::default().image_memory_barriers(&to_attachment),
             );
-            self.record_draw(command_buffer, view, extent, slot, primitive_count as u32);
+            self.record_draw(
+                command_buffer,
+                target.view,
+                extent,
+                slot,
+                primitive_count as u32,
+            );
             self.device.cmd_pipeline_barrier2(
                 command_buffer,
                 &vk::DependencyInfo::default().image_memory_barriers(&to_transfer),
             );
             self.device.cmd_copy_image_to_buffer(
                 command_buffer,
-                image,
+                target.image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 readback.buffer,
                 &[region],
@@ -142,14 +114,183 @@ impl VulkanBase {
             unsafe { slice::from_raw_parts(readback.mapped.as_ptr(), readback.size) }.to_vec();
         unsafe {
             readback.destroy(&self.device);
-            self.device.destroy_image_view(view, None);
-            self.device.destroy_image(image, None);
-            self.device.free_memory(memory, None);
+            target.destroy(&self.device);
         }
         Ok(pixels)
+    }
+
+    pub(crate) fn time_offscreen_draws(
+        &mut self,
+        slot: usize,
+        extent: vk::Extent2D,
+        draws: u32,
+        fill: impl FnOnce(FrameSlot<'_>) -> usize,
+    ) -> Result<Vec<Duration>, RendererError> {
+        if self.timestamps.is_none() {
+            return Ok(Vec::new());
+        }
+        unsafe { self.device.queue_wait_idle(self.queue) }.map_err(fail_in("vkQueueWaitIdle"))?;
+        let primitive_count = fill(self.open_slot(slot, extent));
+        let target = self.create_offscreen_target(extent)?;
+        let query_count = draws * 2;
+        let query_info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(query_count);
+        let pool = unsafe { self.device.create_query_pool(&query_info, None) }
+            .map_err(fail_in("vkCreateQueryPool"))?;
+
+        let to_attachment = [target.build_attachment_barrier()];
+        let between_draws = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)];
+        let command_buffer = self.command_buffers[slot];
+        let command_buffers =
+            [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
+        let submit = vk::SubmitInfo2::default().command_buffer_infos(&command_buffers);
+        // @SAFETY The queue is idle before this submit and the wait below drains it, so the command buffer, the ring slot and the query pool are free on both ends
+        unsafe {
+            self.device
+                .begin_command_buffer(
+                    command_buffer,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(fail_in("vkBeginCommandBuffer"))?;
+            self.device
+                .cmd_reset_query_pool(command_buffer, pool, 0, query_count);
+            self.device.cmd_pipeline_barrier2(
+                command_buffer,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_attachment),
+            );
+            for draw in 0..draws {
+                self.device.cmd_write_timestamp2(
+                    command_buffer,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    pool,
+                    draw * 2,
+                );
+                self.record_draw(
+                    command_buffer,
+                    target.view,
+                    extent,
+                    slot,
+                    primitive_count as u32,
+                );
+                self.device.cmd_write_timestamp2(
+                    command_buffer,
+                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                    pool,
+                    draw * 2 + 1,
+                );
+                self.device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default().memory_barriers(&between_draws),
+                );
+            }
+            self.device
+                .end_command_buffer(command_buffer)
+                .map_err(fail_in("vkEndCommandBuffer"))?;
+            self.device
+                .queue_submit2(self.queue, &[submit], vk::Fence::null())
+                .map_err(fail_in("vkQueueSubmit2"))?;
+            self.device
+                .queue_wait_idle(self.queue)
+                .map_err(fail_in("vkQueueWaitIdle"))?;
+        }
+        let mut ticks = vec![0u64; query_count as usize];
+        unsafe {
+            self.device
+                .get_query_pool_results(pool, 0, &mut ticks, vk::QueryResultFlags::TYPE_64)
+        }
+        .map_err(fail_in("vkGetQueryPoolResults"))?;
+        unsafe {
+            self.device.destroy_query_pool(pool, None);
+            target.destroy(&self.device);
+        }
+        let period_ns = f64::from(self.timestamp_period_ns);
+        Ok(ticks
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[start, end]| {
+                Duration::from_nanos((end.saturating_sub(*start) as f64 * period_ns) as u64)
+            })
+            .collect())
+    }
+
+    fn create_offscreen_target(
+        &self,
+        extent: vk::Extent2D,
+    ) -> Result<OffscreenTarget, RendererError> {
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(self.pipeline_format)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = unsafe { self.device.create_image(&image_info, None) }
+            .map_err(fail_in("vkCreateImage"))?;
+        let requirements = unsafe { self.device.get_image_memory_requirements(image) };
+        let allocate_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(requirements.memory_type_bits.trailing_zeros());
+        let memory = unsafe { self.device.allocate_memory(&allocate_info, None) }
+            .map_err(fail_in("vkAllocateMemory"))?;
+        unsafe { self.device.bind_image_memory(image, memory, 0) }
+            .map_err(fail_in("vkBindImageMemory"))?;
+        let view = create_image_view(&self.device, image, self.pipeline_format)?;
+        Ok(OffscreenTarget {
+            image,
+            memory,
+            view,
+        })
     }
 }
 
 pub(crate) fn read_validation_message_count() -> u32 {
     VALIDATION_MESSAGES.load(Ordering::Relaxed)
+}
+
+fn build_color_range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1)
+}
+
+struct OffscreenTarget {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+}
+
+impl OffscreenTarget {
+    fn build_attachment_barrier(&self) -> vk::ImageMemoryBarrier2<'static> {
+        vk::ImageMemoryBarrier2::default()
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .image(self.image)
+            .subresource_range(build_color_range())
+    }
+
+    unsafe fn destroy(&self, device: &Device) {
+        unsafe {
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
 }

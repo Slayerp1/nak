@@ -32,7 +32,7 @@ use crate::shell::Shell;
 use crate::view::{GuestAddress, View};
 use crate::window::{App, VulkanStartup};
 
-const USAGE: &str = "usage: nak [file.nak | nak://host[:port]/name[#key]] [--present fifo|mailbox|immediate] [--measure-startup]";
+const USAGE: &str = "usage: nak [file.nak | nak://host[:port]/name[#key]] [--gpu <part of the name>] [--present fifo|mailbox|immediate] [--measure-startup]";
 const USAGE_EXIT_CODE: u8 = 2;
 
 fn main() -> ExitCode {
@@ -69,9 +69,10 @@ fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
     };
 
     let validation = cfg!(debug_assertions) && !options.measure_startup;
+    let name_of_gpu = options.name_of_gpu;
     let mut worker_timer = timer.split();
     let worker = thread::spawn(move || VulkanStartup {
-        base: VulkanBase::create(validation, &mut worker_timer),
+        base: VulkanBase::create(validation, name_of_gpu.as_deref(), &mut worker_timer),
         timer: worker_timer,
     });
 
@@ -105,17 +106,20 @@ fn open_guest(path: &Path, timer: &mut StartupTimer) -> Result<View, String> {
 
 struct Options {
     address: Option<OsString>,
+    name_of_gpu: Option<String>,
     present_mode: Option<vk::PresentModeKHR>,
     measure_startup: bool,
 }
 
 fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
     let mut address = None;
+    let mut name_of_gpu = None;
     let mut present_mode = None;
     let mut measure_startup = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--measure-startup") => measure_startup = true,
+            Some("--gpu") => name_of_gpu = Some(args.next()?.into_string().ok()?),
             Some("--present") => {
                 present_mode = Some(match args.next()?.to_str()? {
                     "fifo" => vk::PresentModeKHR::FIFO,
@@ -131,6 +135,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
     }
     Some(Options {
         address,
+        name_of_gpu,
         present_mode,
         measure_startup,
     })

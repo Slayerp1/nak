@@ -12,13 +12,31 @@ struct GpuPrimitive {
 };
 
 struct PushConstants {
-    GpuPrimitive* prims;        // 8B: 64-bit GPU pointer (BufferDeviceAddress, with frame ring offset)
+    uint4*        prims;        // 8B: 64-bit GPU pointer (BufferDeviceAddress, with frame ring offset)
     uint32_t*     atlas;        // 8B: 64-bit GPU pointer of the 1D Font & Icon Atlas
     float2        viewport;     // 8B: Window width, height in device pixels
 };
 
 [[vk::push_constant]]
 PushConstants pc;
+
+GpuPrimitive read_primitive(uint32_t idx) {
+    uint4 w0 = pc.prims[idx * 3u];
+    uint4 w1 = pc.prims[idx * 3u + 1u];
+    uint4 w2 = pc.prims[idx * 3u + 2u];
+    GpuPrimitive p;
+    p.pos = asfloat(w0.xy);
+    p.size = asfloat(w0.zw);
+    p.bg_color = w1.x;
+    p.border_color = w1.y;
+    p.radius = asfloat(w1.z);
+    p.shadow_blur = asfloat(w1.w);
+    p.clip_min_xy = w2.x;
+    p.clip_max_xy = w2.y;
+    p.kind_and_offset = w2.z;
+    p.border_width = asfloat(w2.w);
+    return p;
+}
 
 struct VertexOutput {
     float4   sv_position  : SV_Position;
@@ -28,7 +46,7 @@ struct VertexOutput {
 
 [shader("vertex")]
 VertexOutput vs_main(uint32_t vertex_idx : SV_VertexID, uint32_t instance_idx : SV_InstanceID) {
-    GpuPrimitive p = pc.prims[instance_idx];
+    GpuPrimitive p = read_primitive(instance_idx);
 
     uint32_t kind = p.kind_and_offset >> 24u;
     float2 corner = float2(vertex_idx & 1u, (vertex_idx >> 1u) & 1u);
@@ -71,7 +89,7 @@ uint32_t read_atlas_byte(uint32_t byte_idx) {
 
 [shader("fragment")]
 float4 fs_main(VertexOutput input) : SV_Target0 {
-    GpuPrimitive p = pc.prims[input.prim_idx];
+    GpuPrimitive p = read_primitive(input.prim_idx);
 
     float2 frag_px = input.sv_position.xy;
     float2 clip_min = float2(float(p.clip_min_xy & 0xFFFFu), float(p.clip_min_xy >> 16u));

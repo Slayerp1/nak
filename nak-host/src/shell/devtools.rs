@@ -24,7 +24,7 @@ pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
 pub(super) const PRESENT_MODE: u64 = id("present_mode");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
 const DEVTOOLS_WIDTH: u16 = 356;
-const DEVTOOLS_HEIGHT: u16 = 400;
+const DEVTOOLS_HEIGHT: u16 = 468;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_CONTENT_WIDTH: u16 = DEVTOOLS_WIDTH - 2 * DEVTOOLS_PADDING;
 const DEVTOOLS_GAP: u16 = 6;
@@ -69,6 +69,8 @@ pub(super) struct DevTools {
     pub(super) inspected_element: Option<InspectedElement>,
     pub(super) present_mode_requested: bool,
     pub(super) timings: FrameTimings,
+    pub(super) name_of_gpu: String,
+    pub(super) driver_info: String,
     timing_window: TimingWindow,
 }
 
@@ -80,6 +82,8 @@ impl DevTools {
             inspected_element: None,
             present_mode_requested: false,
             timings: FrameTimings::default(),
+            name_of_gpu: String::new(),
+            driver_info: String::new(),
             timing_window: TimingWindow::default(),
         }
     }
@@ -251,9 +255,7 @@ pub(super) fn write_devtools(
         ui.container(
             Style::new().col().gap(DEVTOOLS_ROW_GAP),
             |ui| match current {
-                DevToolsTab::Performance => {
-                    write_performance_rows(ui, &devtools.timings, &devtools.timing_window);
-                }
+                DevToolsTab::Performance => write_performance_rows(ui, devtools),
                 DevToolsTab::Elements => write_elements_rows(ui, tab, inspected),
                 DevToolsTab::Memory => write_memory_rows(ui, tab.get_active_view()),
                 DevToolsTab::Network => write_network_rows(ui, tab.get_active_view()),
@@ -307,11 +309,9 @@ impl LayoutFlagName {
     }
 }
 
-fn write_performance_rows(
-    ui: &mut Ui<&mut LayoutSolver>,
-    timings: &FrameTimings,
-    timing_window: &TimingWindow,
-) {
+fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools) {
+    let timings = &devtools.timings;
+    let timing_window = &devtools.timing_window;
     let shown = &timing_window.shown;
     write_us_row(ui, "guest", shown.guest_us);
     write_instructions_row(ui, shown.guest_fuel);
@@ -362,6 +362,8 @@ fn write_performance_rows(
     });
     ui.kv_row("resizes", format_args!("{}", timings.resizes));
     ui.kv_row("frames", format_args!("{}", timings.frames_presented));
+    write_wide_row(ui, "device", devtools.name_of_gpu.as_str());
+    write_wide_row(ui, "driver", devtools.driver_info.as_str());
 }
 
 fn write_instructions_row(ui: &mut Ui<&mut LayoutSolver>, fuel: RenderFuel) {
@@ -601,7 +603,10 @@ mod tests {
     use crate::view::GuestAddress;
     use nak_abi::FrameContext;
 
-    // Catches a DevTools row at 14 px that runs into the right or the bottom padding of the panel, for a guest pane, for an element of a host page and with the dropped row shown.
+    const LONG_NAME_OF_GPU: &str = "NVIDIA GeForce RTX 4090 Laptop GPU";
+    const LONG_DRIVER_INFO: &str = "2026.04.17 (AMD proprietary shader compiler)";
+
+    // Catches a DevTools row at 14 px that runs into the right or the bottom padding of the panel, for a guest pane, for an element of a host page, with the dropped row shown and with long GPU and driver names.
     #[test]
     fn every_devtools_tab_fits_inside_the_panel_at_14_px() {
         let key = "8f".repeat(32);
@@ -771,6 +776,8 @@ mod tests {
             ..FrameTimings::default()
         };
         let mut devtools = DevTools::new();
+        devtools.name_of_gpu = LONG_NAME_OF_GPU.to_owned();
+        devtools.driver_info = LONG_DRIVER_INFO.to_owned();
         devtools.timings = FrameTimings {
             frame_us: 1_000_000.0,
             ..timings

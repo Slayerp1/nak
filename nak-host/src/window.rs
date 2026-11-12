@@ -206,6 +206,8 @@ impl App {
         let startup = startup.map_err(|_| "the Vulkan worker panicked".to_owned())?;
         self.timer.merge(startup.timer);
         let base = startup.base.map_err(|error| error.to_string())?;
+        self.shell
+            .record_gpu(base.get_name_of_gpu(), base.get_driver_info());
         let renderer = Renderer::attach_window(base, Arc::clone(&window), self.present_mode)
             .map_err(|error| error.to_string())?;
         self.timer.mark("swapchain_created");

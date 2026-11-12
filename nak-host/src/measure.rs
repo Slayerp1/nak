@@ -4,10 +4,13 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use ash::vk;
+
 use crate::atlas::Atlas;
 use crate::layout::{ClipRect, LayoutSolver};
-use crate::pipeline::read_guest_elf;
-use crate::renderer::RING_SLOT_BYTES;
+use crate::os_startup::StartupTimer;
+use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
+use crate::renderer::{RING_SLOT_BYTES, VulkanBase};
 use crate::sandbox::test_support::{TEST_KEY, signed_image, test_header};
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::view::{FrameTimings, GuestAddress, View};
@@ -27,27 +30,51 @@ const DASHBOARD_SCROLLED_SHARE: i32 = 2;
 const MEASURED_DASHBOARD_FRAMES: u64 = 10;
 const OTHER_NO_POINTER: i32 = -2;
 const VIEW_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
+const DRAW_EXTENT: vk::Extent2D = vk::Extent2D {
+    width: 2560,
+    height: 1440,
+};
+const DRAW_SLOT: usize = 1;
 
 /// `run` returns the units of work it did. `NAK_MEASURE_SAMPLES=0` skips every run, so the process
 /// does only the setup around the call. That is the floor `scripts/measure-counters.sh` subtracts.
 pub(crate) fn measure(name: &str, unit: &str, mut run: impl FnMut() -> u64) -> Option<f64> {
-    if cfg!(debug_assertions) {
-        panic!(
-            "{name} is timing a debug build. Run the measure tests with `cargo test --profile measure`."
-        );
-    }
-    let samples = read_sample_count();
-    if samples == 0 {
-        return None;
-    }
+    let samples = prepare_samples(name)?;
     let units = black_box(run());
-    let mut times: Vec<Duration> = (0..samples)
+    let times = (0..samples)
         .map(|_| {
             let started = Instant::now();
             black_box(run());
             started.elapsed()
         })
         .collect();
+    Some(report_times(name, unit, units, times))
+}
+
+pub(crate) fn measure_timed_batch(
+    name: &str,
+    unit: &str,
+    units: u64,
+    run: impl FnOnce(usize) -> Vec<Duration>,
+) -> Option<f64> {
+    let samples = prepare_samples(name)?;
+    let mut times = run(samples + 1);
+    times.remove(0);
+    Some(report_times(name, unit, units, times))
+}
+
+fn prepare_samples(name: &str) -> Option<usize> {
+    if cfg!(debug_assertions) {
+        panic!(
+            "{name} is timing a debug build. Run the measure tests with `cargo test --profile measure`."
+        );
+    }
+    let samples = read_sample_count();
+    (samples > 0).then_some(samples)
+}
+
+fn report_times(name: &str, unit: &str, units: u64, mut times: Vec<Duration>) -> f64 {
+    let samples = times.len();
     times.sort_unstable();
     let best = times[0].as_secs_f64();
     let median = times[samples / 2].as_secs_f64();
@@ -64,7 +91,7 @@ pub(crate) fn measure(name: &str, unit: &str, mut run: impl FnMut() -> u64) -> O
         units * (samples as u64 + 1),
         samples + 1
     );
-    Some(rate)
+    rate
 }
 
 fn read_sample_count() -> usize {
@@ -282,6 +309,55 @@ fn measure_dashboard_solve_scrolled_to_the_middle() {
         VIEW_W,
         DASHBOARD_SCROLLED_SHARE,
     );
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_draw_on_the_gpu() {
+    let name_of_gpu = env::var(GPU_VARIABLE).ok();
+    let mut base = VulkanBase::create(false, name_of_gpu.as_deref(), &mut StartupTimer::start())
+        .expect("a GPU renders offscreen");
+    let CapturedDashboard {
+        instance,
+        mut solver,
+    } = capture_dashboard();
+    let arena = instance.view();
+    let view_rect =
+        ClipRect::from_viewport(0, 0, DRAW_EXTENT.width as i32, DRAW_EXTENT.height as i32);
+    let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let solved = solver
+        .solve(
+            view_rect,
+            0,
+            -1,
+            -1,
+            None,
+            Some(&arena),
+            &mut Atlas::new_empty(),
+            &mut primitives,
+        )
+        .unwrap();
+    let count = solved.emitted_primitives;
+    println!(
+        "dashboard draw: {}, {}, {count} primitives, {} dropped",
+        base.get_name_of_gpu(),
+        base.get_driver_info(),
+        solved.dropped_primitives
+    );
+    let name = format!(
+        "dashboard draw on the GPU, {}x{}",
+        DRAW_EXTENT.width, DRAW_EXTENT.height
+    );
+    measure_timed_batch(&name, "primitive", count as u64, |draws| {
+        let times = base
+            .time_offscreen_draws(DRAW_SLOT, DRAW_EXTENT, draws as u32, |slot| {
+                slot.primitives[..count].copy_from_slice(&primitives[..count]);
+                count
+            })
+            .expect("the GPU draws the dashboard");
+        assert_eq!(times.len(), draws, "the GPU writes timestamps");
+        times
+    });
 }
 
 #[test]

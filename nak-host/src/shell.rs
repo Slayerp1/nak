@@ -321,6 +321,11 @@ impl Shell {
         self.devtools.add_frame(frame_started)
     }
 
+    pub fn record_gpu(&mut self, name_of_gpu: &str, driver_info: &str) {
+        self.devtools.name_of_gpu = name_of_gpu.to_owned();
+        self.devtools.driver_info = driver_info.to_owned();
+    }
+
     pub fn record_pointer(&mut self, position: PhysicalPosition<f64>) -> bool {
         let mouse_x = position.x.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
         let mouse_y = position.y.clamp(i16::MIN.into(), i16::MAX.into()) as i16;

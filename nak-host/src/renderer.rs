@@ -75,6 +75,10 @@ pub enum RendererError {
         result: vk::Result,
     },
     NoSuitableGpu,
+    NoMatchingGpu {
+        name_of_gpu: String,
+        names_of_suitable_gpus: Vec<String>,
+    },
     WindowHandle(HandleError),
     UnsupportedWindowSystem,
     NoPresentSupport,
@@ -89,6 +93,14 @@ impl fmt::Display for RendererError {
             Self::NoSuitableGpu => {
                 f.write_str("no GPU with Vulkan 1.3, the required features and a graphics queue")
             }
+            Self::NoMatchingGpu {
+                name_of_gpu,
+                names_of_suitable_gpus,
+            } => write!(
+                f,
+                "no suitable GPU has \"{name_of_gpu}\" in its name, the suitable GPUs are {}",
+                names_of_suitable_gpus.join(", ")
+            ),
             Self::WindowHandle(error) => write!(f, "the window handle is unavailable, {error}"),
             Self::UnsupportedWindowSystem => {
                 f.write_str("the window has no Win32, Wayland or Xlib handle")
@@ -122,6 +134,8 @@ pub struct VulkanBase {
     debug: Option<DebugMessenger>,
     physical_device: vk::PhysicalDevice,
     queue_family: u32,
+    name_of_gpu: String,
+    driver_info: String,
     device: Device,
     queue: vk::Queue,
     shader: vk::ShaderModule,
@@ -139,7 +153,11 @@ pub struct VulkanBase {
 }
 
 impl VulkanBase {
-    pub fn create(validation: bool, timer: &mut StartupTimer) -> Result<Self, RendererError> {
+    pub fn create(
+        validation: bool,
+        name_of_gpu: Option<&str>,
+        timer: &mut StartupTimer,
+    ) -> Result<Self, RendererError> {
         let entry = unsafe { Entry::load() }.map_err(RendererError::Load)?;
         let validation = validation && has_validation_layer(&entry);
         let app_info = vk::ApplicationInfo::default()
@@ -178,7 +196,7 @@ impl VulkanBase {
             None
         };
 
-        let gpu = find_gpu(&instance)?;
+        let gpu = find_gpu(&instance, name_of_gpu)?;
         let device = create_device(&instance, gpu.physical_device, gpu.queue_family)?;
         timer.mark("device_created");
         let queue = unsafe { device.get_device_queue(gpu.queue_family, 0) };
@@ -263,6 +281,8 @@ impl VulkanBase {
             debug,
             physical_device: gpu.physical_device,
             queue_family: gpu.queue_family,
+            name_of_gpu: gpu.name,
+            driver_info: gpu.driver_info,
             device,
             queue,
             shader,
@@ -278,6 +298,14 @@ impl VulkanBase {
             timestamps,
             timestamp_period_ns: gpu.timestamp_period,
         })
+    }
+
+    pub fn get_name_of_gpu(&self) -> &str {
+        &self.name_of_gpu
+    }
+
+    pub fn get_driver_info(&self) -> &str {
+        &self.driver_info
     }
 
     fn rebuild_pipeline(&mut self, format: vk::Format) -> Result<(), RendererError> {

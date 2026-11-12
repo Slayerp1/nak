@@ -1,4 +1,4 @@
-use std::ffi::c_void;
+use std::ffi::{CStr, FromBytesUntilNulError, c_void};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -15,6 +15,8 @@ pub(super) struct Gpu {
     pub(super) queue_family: u32,
     pub(super) timestamp_valid_bits: u32,
     pub(super) timestamp_period: f32,
+    pub(super) name: String,
+    pub(super) driver_info: String,
     device_type: vk::PhysicalDeviceType,
 }
 
@@ -44,10 +46,14 @@ impl MappedBuffer {
 // @SAFETY No other buffer shares the mapping, and the worker stops touching it when it hands the buffer over at the join
 unsafe impl Send for MappedBuffer {}
 
-pub(super) fn find_gpu(instance: &Instance) -> Result<Gpu, RendererError> {
+pub(super) fn find_gpu(
+    instance: &Instance,
+    name_of_gpu: Option<&str>,
+) -> Result<Gpu, RendererError> {
     let devices = unsafe { instance.enumerate_physical_devices() }
         .map_err(fail_in("vkEnumeratePhysicalDevices"))?;
-    devices
+    let wanted = name_of_gpu.map(str::to_lowercase);
+    let (matching, others): (Vec<Gpu>, Vec<Gpu>) = devices
         .into_iter()
         .filter_map(|physical_device| {
             let properties = unsafe { instance.get_physical_device_properties(physical_device) };
@@ -62,11 +68,30 @@ pub(super) fn find_gpu(instance: &Instance) -> Result<Gpu, RendererError> {
                 queue_family: queue_family as u32,
                 timestamp_valid_bits: families[queue_family].timestamp_valid_bits,
                 timestamp_period: properties.limits.timestamp_period,
+                name: convert_to_string(properties.device_name_as_c_str()),
+                driver_info: String::new(),
                 device_type: properties.device_type,
             })
         })
+        .partition(|gpu| {
+            wanted
+                .as_deref()
+                .is_none_or(|wanted| gpu.name.to_lowercase().contains(wanted))
+        });
+    let Some(mut gpu) = matching
+        .into_iter()
         .min_by_key(|gpu| rank_device_type(gpu.device_type))
-        .ok_or(RendererError::NoSuitableGpu)
+    else {
+        return Err(match name_of_gpu {
+            Some(name_of_gpu) if !others.is_empty() => RendererError::NoMatchingGpu {
+                name_of_gpu: name_of_gpu.to_owned(),
+                names_of_suitable_gpus: others.into_iter().map(|gpu| gpu.name).collect(),
+            },
+            _ => RendererError::NoSuitableGpu,
+        });
+    };
+    gpu.driver_info = read_driver_info(instance, gpu.physical_device);
+    Ok(gpu)
 }
 
 pub(super) fn create_device(
@@ -317,6 +342,17 @@ fn supports_requirements(
     ]
     .into_iter()
     .all(|feature| feature == vk::TRUE)
+}
+
+fn read_driver_info(instance: &Instance, device: vk::PhysicalDevice) -> String {
+    let mut vulkan_12 = vk::PhysicalDeviceVulkan12Properties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut vulkan_12);
+    unsafe { instance.get_physical_device_properties2(device, &mut properties) };
+    convert_to_string(vulkan_12.driver_info_as_c_str())
+}
+
+fn convert_to_string(text: Result<&CStr, FromBytesUntilNulError>) -> String {
+    text.unwrap_or_default().to_string_lossy().into_owned()
 }
 
 fn rank_device_type(device_type: vk::PhysicalDeviceType) -> u8 {

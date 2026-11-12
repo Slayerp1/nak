@@ -26,12 +26,13 @@ use nak_abi::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, FRAME_ELEMENTS_OFFSET,
     FRAME_STATUS_ARENA_OVERFLOW, FRAME_STATUS_REQUEST_REDRAW, FrameContext, GpuPrimitive,
     LAYOUT_RGBA_BUFFER, LAYOUT_WRAP, NAK_SIGNED_HEADER_BYTES, NakHeader, NakManifestSection,
-    OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, SectionLayout, UiElement, WireRequest,
-    WireResponse,
+    OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, PRIM_KIND_SHADOW,
+    SectionLayout, UiElement, WireRequest, WireResponse,
 };
 use nak_ui::U32_DIGITS;
 
 pub(crate) const SOLVE_ATLAS_BYTES: usize = 64 * 1024;
+pub(crate) const GPU_VARIABLE: &str = "NAK_GPU";
 const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
 const GUEST_BIN_DIR: &str = "target/riscv32im-unknown-none-elf/release";
 const HEADER_BYTES: usize = size_of::<NakHeader>();
@@ -78,6 +79,49 @@ const CLIPPED_BOX: GpuPrimitive = GpuPrimitive {
 };
 const CLIPPED_OUTSIDE_PROBE: [i32; 2] = [380, 390];
 const CLIPPED_INSIDE_PROBE: [i32; 2] = [445, 390];
+const BORDERED_BOX: GpuPrimitive = GpuPrimitive {
+    pos: [500.0, 40.0],
+    size: [120.0, 80.0],
+    bg_color: 0xF9E2_AFFF,
+    border_color: 0xCBA6_F7FF,
+    radius: 20.0,
+    shadow_blur: 0.0,
+    clip_min_xy: GpuPrimitive::pack_xy(0, 0),
+    clip_max_xy: GpuPrimitive::pack_xy(VIEW_W, VIEW_H),
+    kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0),
+    border_width: 6.0,
+};
+const BORDERED_FILL_PROBE: [i32; 2] = [560, 80];
+const BORDERED_BORDER_PROBE: [i32; 2] = [502, 80];
+const BORDERED_CORNER_PROBE: [i32; 2] = [502, 42];
+const PICTURE: GpuPrimitive = GpuPrimitive {
+    pos: [500.0, 160.0],
+    size: [80.0, 80.0],
+    bg_color: GpuPrimitive::pack_xy(2, 2),
+    border_color: 0,
+    radius: 0.0,
+    shadow_blur: 0.0,
+    clip_min_xy: GpuPrimitive::pack_xy(0, 0),
+    clip_max_xy: GpuPrimitive::pack_xy(VIEW_W, VIEW_H),
+    kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_ICON_RGBA, 0),
+    border_width: 0.0,
+};
+const PICTURE_TEXELS: [u32; 4] = [0xF38B_A8FF, 0xA6E3_A1FF, 0x89B4_FAFF, 0xFAB3_87FF];
+const PICTURE_PROBES: [[i32; 2]; 4] = [[520, 180], [560, 180], [520, 220], [560, 220]];
+const SHADOW: GpuPrimitive = GpuPrimitive {
+    pos: [500.0, 300.0],
+    size: [100.0, 60.0],
+    bg_color: 0x94E2_D5FF,
+    border_color: 0,
+    radius: 0.0,
+    shadow_blur: 12.0,
+    clip_min_xy: GpuPrimitive::pack_xy(0, 0),
+    clip_max_xy: GpuPrimitive::pack_xy(VIEW_W, VIEW_H),
+    kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_SHADOW, 0),
+    border_width: 0.0,
+};
+const SHADOW_CORE_PROBE: [i32; 2] = [550, 330];
+const SHADOW_BLUR_PROBE: [i32; 2] = [604, 330];
 const CHANNEL_TOLERANCE: u8 = 1;
 const BLEND_TOLERANCE: f64 = 2.0;
 const SHOWCASE_VIEW_W: u16 = 800;
@@ -810,24 +854,31 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
     );
 }
 
-// Catches a wrong channel order in the shader output, a wrong blend factor for premultiplied alpha, a wrong clip packing and a wrong ring slot address, all in one GPU frame.
+// Catches a wrong channel order in the shader output, a wrong blend factor for premultiplied alpha, a wrong clip packing, a wrong ring slot address and a primitive field read from the wrong word, all in one GPU frame.
 #[test]
 fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_puts_it() {
-    let mut base = match VulkanBase::create(true, &mut StartupTimer::start()) {
-        Ok(base) => base,
-        Err(
-            RendererError::Load(_)
-            | RendererError::NoSuitableGpu
-            | RendererError::Vulkan {
-                call: "vkCreateInstance",
-                result: vk::Result::ERROR_INCOMPATIBLE_DRIVER,
-            },
-        ) => {
-            eprintln!("skipped");
-            return;
-        }
-        Err(error) => panic!("{error}"),
-    };
+    let name_of_gpu = env::var(GPU_VARIABLE).ok();
+    let mut base =
+        match VulkanBase::create(true, name_of_gpu.as_deref(), &mut StartupTimer::start()) {
+            Ok(base) => base,
+            Err(
+                RendererError::Load(_)
+                | RendererError::NoSuitableGpu
+                | RendererError::Vulkan {
+                    call: "vkCreateInstance",
+                    result: vk::Result::ERROR_INCOMPATIBLE_DRIVER,
+                },
+            ) => {
+                eprintln!("skipped");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+    eprintln!(
+        "gpu\t{}, {}",
+        base.get_name_of_gpu(),
+        base.get_driver_info()
+    );
     let mut instance = create_guest_instance("hello");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
@@ -839,6 +890,7 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let pixels = base
         .render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
+            let mut atlas = Atlas::new(slot.atlas_dynamic, slot.atlas_dynamic_base);
             let solved = solver
                 .solve(
                     ClipRect::from_viewport(0, 0, VIEW_W.into(), VIEW_H.into()),
@@ -847,16 +899,31 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
                     0,
                     None,
                     Some(&instance.view()),
-                    &mut Atlas::new(slot.atlas_dynamic, slot.atlas_dynamic_base),
+                    &mut atlas,
                     &mut primitives,
                 )
                 .expect("the frame lays out");
+            let texel_bytes: Vec<u8> = PICTURE_TEXELS
+                .iter()
+                .flat_map(|texel| texel.to_le_bytes())
+                .collect();
+            let picture_offset = atlas
+                .alloc_rgba_aligned(&texel_bytes)
+                .expect("the picture fits the dynamic region");
+            let picture = GpuPrimitive {
+                kind_and_offset: GpuPrimitive::pack_kind_and_offset(
+                    PRIM_KIND_ICON_RGBA,
+                    picture_offset,
+                ),
+                ..PICTURE
+            };
+            let probed_primitives = [TRANSLUCENT_BOX, CLIPPED_BOX, BORDERED_BOX, picture, SHADOW];
             let count = solved.emitted_primitives;
             primitives.truncate(count);
             slot.primitives[..count].copy_from_slice(&primitives);
-            slot.primitives[count] = TRANSLUCENT_BOX;
-            slot.primitives[count + 1] = CLIPPED_BOX;
-            count + 2
+            slot.primitives[count..count + probed_primitives.len()]
+                .copy_from_slice(&probed_primitives);
+            count + probed_primitives.len()
         })
         .expect("the GPU renders the frame");
     let validated = base.has_validation();
@@ -924,6 +991,48 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
         is_within(kept, unpack_rgba(CLIPPED_BOX.bg_color)),
         "the clipped box shows {kept:?} inside its clip"
     );
+
+    let expect_rgba = |probe: [i32; 2], expected: [u8; 4], what: &str| {
+        let actual = read_rgba(probe);
+        assert!(
+            is_within(actual, expected),
+            "{what} at {probe:?} is {actual:?} where {expected:?} belongs"
+        );
+    };
+    expect_rgba(
+        BORDERED_FILL_PROBE,
+        unpack_rgba(BORDERED_BOX.bg_color),
+        "the bordered box fill",
+    );
+    expect_rgba(
+        BORDERED_BORDER_PROBE,
+        unpack_rgba(BORDERED_BOX.border_color),
+        "the bordered box border",
+    );
+    expect_rgba(
+        BORDERED_CORNER_PROBE,
+        root_rgba,
+        "the rounded corner of the bordered box",
+    );
+    for (probe, texel) in PICTURE_PROBES.into_iter().zip(PICTURE_TEXELS) {
+        expect_rgba(probe, unpack_rgba(texel), "the picture");
+    }
+    let shadow_rgba = unpack_rgba(SHADOW.bg_color);
+    expect_rgba(SHADOW_CORE_PROBE, shadow_rgba, "the shadow core");
+    let blur = f64::from(SHADOW.shadow_blur);
+    let past_edge =
+        f64::from(SHADOW_BLUR_PROBE[0]) + 0.5 - f64::from(SHADOW.pos[0] + SHADOW.size[0]);
+    let ramp = ((past_edge + blur) / (2.0 * blur)).clamp(0.0, 1.0);
+    let shadow_mask = 1.0 - ramp * ramp * (3.0 - 2.0 * ramp);
+    let at_blur = read_rgba(SHADOW_BLUR_PROBE);
+    for channel in 0..3 {
+        let expected = f64::from(shadow_rgba[channel]) * shadow_mask
+            + f64::from(root_rgba[channel]) * (1.0 - shadow_mask);
+        assert!(
+            (f64::from(at_blur[channel]) - expected).abs() <= BLEND_TOLERANCE,
+            "the shadow {past_edge} px past its edge is {at_blur:?} where the blur gives {expected:.1} in channel {channel}"
+        );
+    }
 
     let glyphs = filter_primitives(&primitives, PRIM_KIND_GLYPH_GRAY);
     let rasters: Vec<Vec<InkPixel>> = glyphs.iter().map(|glyph| rasterize_glyph(glyph)).collect();

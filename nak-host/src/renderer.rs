@@ -26,10 +26,10 @@ use nak_ui::Theme;
 #[cfg(test)]
 pub(crate) use offscreen::read_validation_message_count;
 use vulkan_setup::{
-    DebugMessenger, MappedBuffer, VALIDATION_MESSAGES, build_messenger_info,
+    DebugMessenger, Gpu, MappedBuffer, VALIDATION_MESSAGES, build_messenger_info,
     choose_composite_alpha, choose_extent, choose_surface_format, create_binary_semaphore,
     create_device, create_image_view, create_mapped_buffer, create_pipeline, fail_in, find_gpu,
-    has_validation_layer,
+    format_summary_of_gpu, has_validation_layer,
 };
 
 #[cfg(test)]
@@ -74,10 +74,16 @@ pub enum RendererError {
         call: &'static str,
         result: vk::Result,
     },
-    NoSuitableGpu,
+    NoSuitableGpu {
+        summaries_of_gpus: Vec<String>,
+    },
     NoMatchingGpu {
         name_of_gpu: String,
         names_of_suitable_gpus: Vec<String>,
+    },
+    OnGpu {
+        summary_of_gpu: String,
+        error: Box<RendererError>,
     },
     WindowHandle(HandleError),
     UnsupportedWindowSystem,
@@ -88,11 +94,23 @@ pub enum RendererError {
 impl fmt::Display for RendererError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Load(error) => write!(f, "the Vulkan loader cannot be loaded, {error}"),
+            Self::Load(error) => write!(
+                f,
+                "the Vulkan loader cannot be loaded, {error}, install or update the GPU driver"
+            ),
             Self::Vulkan { call, result } => write!(f, "{call} failed with {result:?}"),
-            Self::NoSuitableGpu => {
-                f.write_str("no GPU with Vulkan 1.3, the required features and a graphics queue")
+            Self::NoSuitableGpu { summaries_of_gpus } if summaries_of_gpus.is_empty() => {
+                f.write_str("no Vulkan driver reports a GPU, install or update the GPU driver")
             }
+            Self::NoSuitableGpu { summaries_of_gpus } => write!(
+                f,
+                "no GPU has Vulkan 1.3, the required features and a graphics queue. Found {}",
+                summaries_of_gpus.join("; ")
+            ),
+            Self::OnGpu {
+                summary_of_gpu,
+                error,
+            } => write!(f, "{error}, on {summary_of_gpu}"),
             Self::NoMatchingGpu {
                 name_of_gpu,
                 names_of_suitable_gpus,
@@ -135,6 +153,7 @@ pub struct VulkanBase {
     physical_device: vk::PhysicalDevice,
     queue_family: u32,
     name_of_gpu: String,
+    api_version_of_gpu: u32,
     driver_info: String,
     device: Device,
     queue: vk::Queue,
@@ -183,8 +202,16 @@ impl VulkanBase {
         if validation {
             instance_info = instance_info.push_next(&mut instance_messenger);
         }
-        let instance = unsafe { entry.create_instance(&instance_info, None) }
-            .map_err(fail_in("vkCreateInstance"))?;
+        let instance =
+            unsafe { entry.create_instance(&instance_info, None) }.map_err(|result| {
+                if result == vk::Result::ERROR_INCOMPATIBLE_DRIVER {
+                    RendererError::NoSuitableGpu {
+                        summaries_of_gpus: Vec::new(),
+                    }
+                } else {
+                    fail_in("vkCreateInstance")(result)
+                }
+            })?;
         timer.mark("instance_created");
         let debug = if validation {
             let loader = ext::debug_utils::Instance::new(&entry, &instance);
@@ -196,7 +223,53 @@ impl VulkanBase {
             None
         };
 
-        let gpu = find_gpu(&instance, name_of_gpu)?;
+        let gpu = match find_gpu(&instance, name_of_gpu) {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                // @SAFETY The messenger is the one object created from the instance, and it goes first
+                unsafe {
+                    if let Some(debug) = &debug {
+                        debug
+                            .loader
+                            .destroy_debug_utils_messenger(debug.messenger, None);
+                    }
+                    instance.destroy_instance(None);
+                }
+                return Err(error);
+            }
+        };
+        let summary_of_gpu = format_summary_of_gpu(&gpu.name, gpu.api_version, &gpu.driver_info);
+        Self::create_on_gpu(entry, instance, debug, gpu, timer).map_err(|error| {
+            RendererError::OnGpu {
+                summary_of_gpu,
+                error: Box::new(error),
+            }
+        })
+    }
+
+    pub fn get_name_of_gpu(&self) -> &str {
+        &self.name_of_gpu
+    }
+
+    pub fn get_driver_info(&self) -> &str {
+        &self.driver_info
+    }
+
+    pub fn format_summary_of_gpu(&self) -> String {
+        format_summary_of_gpu(
+            &self.name_of_gpu,
+            self.api_version_of_gpu,
+            &self.driver_info,
+        )
+    }
+
+    fn create_on_gpu(
+        entry: Entry,
+        instance: Instance,
+        debug: Option<DebugMessenger>,
+        gpu: Gpu,
+        timer: &mut StartupTimer,
+    ) -> Result<Self, RendererError> {
         let device = create_device(&instance, gpu.physical_device, gpu.queue_family)?;
         timer.mark("device_created");
         let queue = unsafe { device.get_device_queue(gpu.queue_family, 0) };
@@ -282,6 +355,7 @@ impl VulkanBase {
             physical_device: gpu.physical_device,
             queue_family: gpu.queue_family,
             name_of_gpu: gpu.name,
+            api_version_of_gpu: gpu.api_version,
             driver_info: gpu.driver_info,
             device,
             queue,
@@ -300,14 +374,6 @@ impl VulkanBase {
         })
     }
 
-    pub fn get_name_of_gpu(&self) -> &str {
-        &self.name_of_gpu
-    }
-
-    pub fn get_driver_info(&self) -> &str {
-        &self.driver_info
-    }
-
     fn rebuild_pipeline(&mut self, format: vk::Format) -> Result<(), RendererError> {
         // @SAFETY The base has submitted no work yet, so the old pipeline is idle when it is destroyed
         unsafe { self.device.destroy_pipeline(self.pipeline, None) };
@@ -320,15 +386,16 @@ impl VulkanBase {
     fn open_slot(&mut self, slot: usize, extent: vk::Extent2D) -> FrameSlot<'_> {
         let atlas_dynamic_offset = PIXELS.len() + slot * ATLAS_SLOT_BYTES;
         // @PERF The primitives are written straight into the mapped ring slot. Five points keep it fast.
-        // (1) The slot is write-combining memory behind PCIe. One read from it costs 1 to 2 µs at Gen1, so
-        //     the solver never reads the slot back. It only writes and keeps the `written` cursor in a local.
+        // (1) The slot is write-combining memory, behind PCIe when it sits in the BAR. One read from the BAR
+        //     costs 1 to 2 µs at Gen1, so the solver never reads the slot back. It only writes and keeps the
+        //     `written` cursor in a local.
         // (2) The writes happen one primitive at a time inside Pass 4, so the transfer over the link runs
         //     while the solver computes the next primitive. A `Vec` with one memcpy at the end measured
         //     12 % slower at 17,074 primitives (880 µs against 775 µs on the RTX 3070).
         // (3) The store kind makes no difference. memcpy, SSE2 aligned stores, SSE2 and AVX2 non-temporal
         //     stores all measured 23 GB/s into the BAR and 31 GB/s into system memory from 512 KB to 4 MB.
-        // (4) The bandwidth is the link's. The GPU idles at PCIe Gen1 and P8 with about 3 GB/s into the
-        //     BAR and reaches Gen4 with 23 GB/s only under GPU load. No host code changes that.
+        // (4) In the BAR the bandwidth is the link's. The GPU idles at PCIe Gen1 and P8 with about 3 GB/s
+        //     into the BAR and reaches Gen4 with 23 GB/s only under GPU load. No host code changes that.
         // (5) The slots are zeroed once at creation, so the `&mut [GpuPrimitive]` over the ring slot and the
         //     `&mut [u8]` over the atlas slot stay valid for the whole run.
         // A change that buffers the primitives before the slot or reads the slot back brings the cost back.

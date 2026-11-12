@@ -27,7 +27,7 @@ use winit::event_loop::EventLoop;
 
 use crate::os_startup::StartupTimer;
 use crate::pages::HostPage;
-use crate::renderer::VulkanBase;
+use crate::renderer::{RendererError, VulkanBase};
 use crate::shell::Shell;
 use crate::view::{GuestAddress, View};
 use crate::window::{App, VulkanStartup};
@@ -37,14 +37,14 @@ const USAGE_EXIT_CODE: u8 = 2;
 
 fn main() -> ExitCode {
     let timer = StartupTimer::start();
-    // @SAFETY No other thread exists yet, so the environment writes inside prepare race no reader
-    unsafe { os_startup::prepare() };
     let Some(options) = parse_options(env::args_os().skip(1)) else {
         eprintln!("{USAGE}");
         os_startup::show_failure(USAGE);
         return ExitCode::from(USAGE_EXIT_CODE);
     };
-    match run(options, timer) {
+    // @SAFETY No other thread exists yet, so the environment writes inside prepare race no reader
+    let has_display_filter = unsafe { os_startup::prepare(options.name_of_gpu.is_none()) };
+    match run(options, has_display_filter, timer) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("nak: {message}");
@@ -54,7 +54,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
+fn run(options: Options, has_display_filter: bool, mut timer: StartupTimer) -> Result<(), String> {
     let address = options
         .address
         .map(|arg| match arg.to_str() {
@@ -71,9 +71,17 @@ fn run(options: Options, mut timer: StartupTimer) -> Result<(), String> {
     let validation = cfg!(debug_assertions) && !options.measure_startup;
     let name_of_gpu = options.name_of_gpu;
     let mut worker_timer = timer.split();
-    let worker = thread::spawn(move || VulkanStartup {
-        base: VulkanBase::create(validation, name_of_gpu.as_deref(), &mut worker_timer),
-        timer: worker_timer,
+    let worker = thread::spawn(move || {
+        let mut base = VulkanBase::create(validation, name_of_gpu.as_deref(), &mut worker_timer);
+        if has_display_filter && matches!(base, Err(RendererError::NoSuitableGpu { .. })) {
+            // @SAFETY The variable removed is the one prepare set before VK_LOADER_LAYERS_DISABLE, and unsetenv moves only the entries after it, which only the loader reads and only on this thread. Windows also locks its environment block, and glibc from 2.41 keeps getenv safe against unsetenv
+            unsafe { os_startup::remove_driver_filter() };
+            base = VulkanBase::create(validation, name_of_gpu.as_deref(), &mut worker_timer);
+        }
+        VulkanStartup {
+            base,
+            timer: worker_timer,
+        }
     });
 
     let event_loop = match EventLoop::with_user_event().build() {

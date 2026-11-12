@@ -16,6 +16,14 @@ const IMPLICIT_LAYER_VARIABLES: [&str; 3] = [
     "VK_LOADER_LAYERS_ENABLE",
     "ENABLE_VULKAN_RENDERDOC_CAPTURE",
 ];
+const DRIVER_FILTER_VARIABLE: &str = "VK_LOADER_DRIVERS_DISABLE";
+const LOADER_DRIVER_VARIABLES: [&str; 5] = [
+    "VK_LOADER_DRIVERS_SELECT",
+    DRIVER_FILTER_VARIABLE,
+    "VK_DRIVER_FILES",
+    "VK_ICD_FILENAMES",
+    "VK_ADD_DRIVER_FILES",
+];
 
 pub struct StartupTimer {
     origin: Instant,
@@ -62,11 +70,21 @@ impl StartupTimer {
     }
 }
 
-pub(crate) unsafe fn prepare() {
+pub(crate) unsafe fn prepare(is_display_filter_wanted: bool) -> bool {
+    let is_driver_filter_allowed = LOADER_DRIVER_VARIABLES
+        .iter()
+        .all(|variable| env::var_os(variable).is_none());
     unsafe {
         os::prepare();
+        let has_display_filter =
+            is_driver_filter_allowed && os::disable_vulkan_drivers(is_display_filter_wanted);
         disable_implicit_vulkan_layers();
+        has_display_filter
     }
+}
+
+pub(crate) unsafe fn remove_driver_filter() {
+    unsafe { env::remove_var(DRIVER_FILTER_VARIABLE) };
 }
 
 pub fn set_transitions_disabled(window: RawWindowHandle, disabled: bool) {
@@ -98,6 +116,7 @@ unsafe fn disable_implicit_vulkan_layers() {
 
 #[cfg(windows)]
 mod os {
+    use std::env;
     use std::ptr;
     use std::slice;
     use std::thread;
@@ -107,7 +126,9 @@ mod os {
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
     };
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::Graphics::Gdi::{
+        DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, EnumDisplayDevicesW, ScreenToClient,
+    };
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
     };
@@ -121,10 +142,16 @@ mod os {
     use windows_sys::core::BOOL;
     use winit::raw_window_handle::RawWindowHandle;
 
+    use super::DRIVER_FILTER_VARIABLE;
+
     const CF_UNICODETEXT: u32 = 13;
     const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
     const FILETIME_TICKS_PER_MS: f64 = 10_000.0;
     const SHORTEST_COMPOSITION_WAIT: Duration = Duration::from_millis(1);
+    const VULKAN_DRIVERS_BY_VENDOR: [(&str, u16); 3] =
+        [("*amd*", 0x1002), ("nv-vk*", 0x10DE), ("igvk*", 0x8086)];
+    const PCI_VENDOR_PREFIX: &str = "PCI\\VEN_";
+    const VENDOR_DIGITS: usize = 4;
 
     #[cfg(not(debug_assertions))]
     pub fn show_failure(message: &str) {
@@ -200,6 +227,18 @@ mod os {
 
     pub(super) unsafe fn prepare() {}
 
+    pub(super) unsafe fn disable_vulkan_drivers(is_display_filter_wanted: bool) -> bool {
+        if !is_display_filter_wanted {
+            return false;
+        }
+        let idle = find_idle_vulkan_drivers(&read_display_adapters());
+        if idle.is_empty() {
+            return false;
+        }
+        unsafe { env::set_var(DRIVER_FILTER_VARIABLE, idle.join(",")) };
+        true
+    }
+
     pub(super) fn set_transitions_disabled(hwnd: isize, disabled: bool) {
         let value = BOOL::from(disabled);
         // @SAFETY The HWND belongs to a live window of this thread and the attribute reads exactly one BOOL from a local
@@ -250,11 +289,125 @@ mod os {
         let now = UNIX_EPOCH_AS_FILETIME + (since_epoch.as_nanos() / 100) as u64;
         now.saturating_sub(created) as f64 / FILETIME_TICKS_PER_MS
     }
+
+    struct DisplayAdapter {
+        vendor: Option<u16>,
+        is_attached: bool,
+    }
+
+    fn read_display_adapters() -> Vec<DisplayAdapter> {
+        let mut adapters = Vec::new();
+        let mut device = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..DISPLAY_DEVICEW::default()
+        };
+        // @SAFETY A null device name asks for the adapters, and each call writes one DISPLAY_DEVICEW whose cb holds its size
+        while unsafe { EnumDisplayDevicesW(ptr::null(), adapters.len() as u32, &mut device, 0) }
+            != 0
+        {
+            let id = &device.DeviceID;
+            let len = id.iter().position(|&unit| unit == 0).unwrap_or(id.len());
+            adapters.push(DisplayAdapter {
+                vendor: parse_vendor(&String::from_utf16_lossy(&id[..len])),
+                is_attached: device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != 0,
+            });
+        }
+        adapters
+    }
+
+    fn find_idle_vulkan_drivers(adapters: &[DisplayAdapter]) -> Vec<&'static str> {
+        let is_attached = |vendor| {
+            adapters
+                .iter()
+                .any(|adapter| adapter.vendor == Some(vendor) && adapter.is_attached)
+        };
+        if !VULKAN_DRIVERS_BY_VENDOR
+            .iter()
+            .any(|&(_, vendor)| is_attached(vendor))
+        {
+            return Vec::new();
+        }
+        VULKAN_DRIVERS_BY_VENDOR
+            .iter()
+            .filter(|&&(_, vendor)| !is_attached(vendor))
+            .map(|&(manifest, _)| manifest)
+            .collect()
+    }
+
+    fn parse_vendor(device_id: &str) -> Option<u16> {
+        let prefix = device_id.get(..PCI_VENDOR_PREFIX.len())?;
+        let digits =
+            device_id.get(PCI_VENDOR_PREFIX.len()..PCI_VENDOR_PREFIX.len() + VENDOR_DIGITS)?;
+        if !prefix.eq_ignore_ascii_case(PCI_VENDOR_PREFIX) {
+            return None;
+        }
+        u16::from_str_radix(digits, 16).ok()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const NVIDIA: u16 = 0x10DE;
+        const AMD: u16 = 0x1002;
+        const MICROSOFT: u16 = 0x1414;
+
+        fn build_adapter(vendor: u16, is_attached: bool) -> DisplayAdapter {
+            DisplayAdapter {
+                vendor: Some(vendor),
+                is_attached,
+            }
+        }
+
+        #[test]
+        fn the_drivers_of_vendors_without_a_display_are_disabled_when_another_vendor_drives_one() {
+            let rtx_display = [build_adapter(NVIDIA, true), build_adapter(AMD, false)];
+            assert_eq!(find_idle_vulkan_drivers(&rtx_display), ["*amd*", "igvk*"]);
+            let motherboard_display = [build_adapter(NVIDIA, false), build_adapter(AMD, true)];
+            assert_eq!(
+                find_idle_vulkan_drivers(&motherboard_display),
+                ["nv-vk*", "igvk*"]
+            );
+        }
+
+        #[test]
+        fn a_vendor_keeps_its_driver_while_any_of_its_cards_drives_a_display() {
+            let apu_and_radeon = [build_adapter(AMD, false), build_adapter(AMD, true)];
+            assert_eq!(
+                find_idle_vulkan_drivers(&apu_and_radeon),
+                ["nv-vk*", "igvk*"]
+            );
+            let two_displays = [build_adapter(NVIDIA, true), build_adapter(AMD, true)];
+            assert_eq!(find_idle_vulkan_drivers(&two_displays), ["igvk*"]);
+        }
+
+        #[test]
+        fn no_driver_is_disabled_when_only_an_unknown_adapter_drives_a_display() {
+            let remote_desktop = [build_adapter(MICROSOFT, true), build_adapter(NVIDIA, false)];
+            assert!(find_idle_vulkan_drivers(&remote_desktop).is_empty());
+            let basic_display = [DisplayAdapter {
+                vendor: None,
+                is_attached: true,
+            }];
+            assert!(find_idle_vulkan_drivers(&basic_display).is_empty());
+        }
+
+        #[test]
+        fn the_vendor_is_read_from_a_pci_device_id_in_either_case() {
+            assert_eq!(
+                parse_vendor("PCI\\VEN_10DE&DEV_2488&SUBSYS_00000000"),
+                Some(NVIDIA)
+            );
+            assert_eq!(parse_vendor("pci\\ven_1002&dev_13c0"), Some(AMD));
+            assert_eq!(parse_vendor("ROOT\\BasicDisplay"), None);
+            assert_eq!(parse_vendor("PCI\\VEN_"), None);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod os {
-    use std::collections::HashSet;
+    use std::collections::HashMap;
     use std::env;
     use std::fs;
     use std::os::fd::AsRawFd;
@@ -263,7 +416,10 @@ mod os {
     use winit::raw_window_handle::RawWindowHandle;
     use x11rb::protocol::xproto::ConnectionExt;
 
+    use super::DRIVER_FILTER_VARIABLE;
+
     const FILE_TABLE_SLOTS: u64 = 1024;
+    const DRM_CLASS: &str = "/sys/class/drm";
     const VULKAN_DRIVERS_BY_KERNEL_DRIVER: [(&str, &[&str]); 6] = [
         ("*intel*", &["i915", "xe"]),
         ("*radeon*", &["amdgpu", "radeon"]),
@@ -272,13 +428,9 @@ mod os {
         ("*gfxstream*", &["virtio_gpu"]),
         ("*nvidia*", &["nvidia"]),
     ];
-    const LOADER_DRIVER_VARIABLES: [&str; 5] = [
-        "VK_LOADER_DRIVERS_SELECT",
-        "VK_LOADER_DRIVERS_DISABLE",
-        "VK_DRIVER_FILES",
-        "VK_ICD_FILENAMES",
-        "VK_ADD_DRIVER_FILES",
-    ];
+    const SOFTWARE_VULKAN_DRIVER: &str = "*lvp*";
+    const WRITEBACK_CONNECTOR: &str = "-Writeback-";
+    const DISCONNECTED: &str = "disconnected";
 
     pub fn show_failure(_message: &str) {}
 
@@ -290,7 +442,19 @@ mod os {
 
     pub(super) unsafe fn prepare() {
         grow_file_table();
-        unsafe { disable_absent_vulkan_drivers() };
+    }
+
+    pub(super) unsafe fn disable_vulkan_drivers(is_display_filter_wanted: bool) -> bool {
+        let Some(connectors_by_kernel_driver) = read_gpu_kernel_drivers() else {
+            return false;
+        };
+        let disabled =
+            find_disabled_vulkan_drivers(&connectors_by_kernel_driver, is_display_filter_wanted);
+        let manifests = [disabled.absent.as_slice(), disabled.idle.as_slice()].concat();
+        if !manifests.is_empty() {
+            unsafe { env::set_var(DRIVER_FILTER_VARIABLE, manifests.join(",")) };
+        }
+        !disabled.idle.is_empty()
     }
 
     pub(super) fn set_transitions_disabled(_hwnd: isize, _disabled: bool) {}
@@ -318,6 +482,29 @@ mod os {
         now.tv_sec as f64 * 1e3 + now.tv_nsec as f64 / 1e6
     }
 
+    #[derive(Default)]
+    struct Connectors {
+        has_any: bool,
+        has_active: bool,
+    }
+
+    impl Connectors {
+        fn record(&mut self, is_active: bool) {
+            self.has_any = true;
+            self.has_active |= is_active;
+        }
+
+        fn are_idle(&self) -> bool {
+            self.has_any && !self.has_active
+        }
+    }
+
+    #[derive(Default)]
+    struct DisabledDrivers {
+        absent: Vec<&'static str>,
+        idle: Vec<&'static str>,
+    }
+
     fn grow_file_table() {
         let Ok(null) = fs::File::open("/dev/null") else {
             return;
@@ -339,57 +526,151 @@ mod os {
         }
     }
 
-    unsafe fn disable_absent_vulkan_drivers() {
-        if LOADER_DRIVER_VARIABLES
-            .iter()
-            .any(|variable| env::var_os(variable).is_some())
-        {
-            return;
+    fn find_disabled_vulkan_drivers(
+        connectors_by_kernel_driver: &HashMap<String, Connectors>,
+        is_display_filter_wanted: bool,
+    ) -> DisabledDrivers {
+        let is_display_filter_applied = is_display_filter_wanted
+            && connectors_by_kernel_driver
+                .values()
+                .any(|connectors| !connectors.are_idle());
+        let mut disabled = DisabledDrivers::default();
+        for (manifest, needed) in VULKAN_DRIVERS_BY_KERNEL_DRIVER {
+            let mut present = needed
+                .iter()
+                .filter_map(|kernel_driver| connectors_by_kernel_driver.get(*kernel_driver))
+                .peekable();
+            if present.peek().is_none() {
+                disabled.absent.push(manifest);
+            } else if is_display_filter_applied && present.all(Connectors::are_idle) {
+                disabled.idle.push(manifest);
+            }
         }
-        let Some(kernel_drivers) = read_gpu_kernel_drivers() else {
-            return;
-        };
-        let absent: Vec<&str> = VULKAN_DRIVERS_BY_KERNEL_DRIVER
-            .iter()
-            .filter(|(_, needed)| {
-                !needed
-                    .iter()
-                    .any(|kernel_driver| kernel_drivers.contains(*kernel_driver))
-            })
-            .map(|(manifest, _)| *manifest)
-            .collect();
-        if !absent.is_empty() {
-            unsafe { env::set_var("VK_LOADER_DRIVERS_DISABLE", absent.join(",")) };
+        if is_display_filter_applied {
+            disabled.idle.push(SOFTWARE_VULKAN_DRIVER);
         }
+        disabled
     }
 
-    fn read_gpu_kernel_drivers() -> Option<HashSet<String>> {
-        let mut kernel_drivers = HashSet::new();
-        for entry in fs::read_dir("/sys/class/drm").ok()? {
+    fn read_gpu_kernel_drivers() -> Option<HashMap<String, Connectors>> {
+        let mut connectors_by_kernel_driver: HashMap<String, Connectors> = HashMap::new();
+        for entry in fs::read_dir(DRM_CLASS).ok()? {
             let entry = entry.ok()?;
-            let name = entry.file_name();
-            let is_device = ["card", "renderD"].iter().any(|prefix| {
-                name.to_str()
-                    .and_then(|name| name.strip_prefix(prefix))
-                    .is_some_and(|number| {
-                        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-                    })
-            });
-            if is_device {
-                let driver = fs::read_link(entry.path().join("device/driver")).ok()?;
-                kernel_drivers.insert(driver.file_name()?.to_str()?.to_owned());
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if is_device_node(&name) {
+                connectors_by_kernel_driver
+                    .entry(read_kernel_driver(&entry.path())?)
+                    .or_default();
+            } else if let Some((card, _)) = name.split_once('-')
+                && is_device_node(card)
+                && !name.contains(WRITEBACK_CONNECTOR)
+            {
+                let kernel_driver = read_kernel_driver(&Path::new(DRM_CLASS).join(card))?;
+                let status = fs::read_to_string(entry.path().join("status")).unwrap_or_default();
+                connectors_by_kernel_driver
+                    .entry(kernel_driver)
+                    .or_default()
+                    .record(status.trim() != DISCONNECTED);
             }
         }
         if Path::new("/sys/module/nvidia").exists() {
-            kernel_drivers.insert("nvidia".to_owned());
+            connectors_by_kernel_driver
+                .entry("nvidia".to_owned())
+                .or_default();
         }
-        kernel_drivers
-            .iter()
+        connectors_by_kernel_driver
+            .keys()
             .all(|kernel_driver| {
                 VULKAN_DRIVERS_BY_KERNEL_DRIVER
                     .iter()
                     .any(|(_, needed)| needed.contains(&kernel_driver.as_str()))
             })
-            .then_some(kernel_drivers)
+            .then_some(connectors_by_kernel_driver)
+    }
+
+    fn is_device_node(name: &str) -> bool {
+        ["card", "renderD"].iter().any(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
+    }
+
+    fn read_kernel_driver(device: &Path) -> Option<String> {
+        let driver = fs::read_link(device.join("device/driver")).ok()?;
+        Some(driver.file_name()?.to_str()?.to_owned())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const ACTIVE: Connectors = Connectors {
+            has_any: true,
+            has_active: true,
+        };
+        const IDLE: Connectors = Connectors {
+            has_any: true,
+            has_active: false,
+        };
+        const UNKNOWN: Connectors = Connectors {
+            has_any: false,
+            has_active: false,
+        };
+        const ABSENT_BESIDE_NVIDIA_AND_AMD: [&str; 4] =
+            ["*intel*", "*nouveau*", "*virtio*", "*gfxstream*"];
+
+        fn build_kernel_drivers<const N: usize>(
+            kernel_drivers: [(&str, Connectors); N],
+        ) -> HashMap<String, Connectors> {
+            kernel_drivers
+                .into_iter()
+                .map(|(name, connectors)| (name.to_owned(), connectors))
+                .collect()
+        }
+
+        #[test]
+        fn the_card_without_a_display_loses_its_driver_and_lavapipe_goes_with_it() {
+            let rtx_display = build_kernel_drivers([("nvidia", ACTIVE), ("amdgpu", IDLE)]);
+            let disabled = find_disabled_vulkan_drivers(&rtx_display, true);
+            assert_eq!(disabled.absent, ABSENT_BESIDE_NVIDIA_AND_AMD);
+            assert_eq!(disabled.idle, ["*radeon*", "*lvp*"]);
+            let motherboard_display = build_kernel_drivers([("nvidia", IDLE), ("amdgpu", ACTIVE)]);
+            let disabled = find_disabled_vulkan_drivers(&motherboard_display, true);
+            assert_eq!(disabled.idle, ["*nvidia*", "*lvp*"]);
+        }
+
+        #[test]
+        fn a_kernel_driver_without_connectors_never_counts_as_idle() {
+            let nvidia_without_modeset =
+                build_kernel_drivers([("nvidia", UNKNOWN), ("amdgpu", ACTIVE)]);
+            let disabled = find_disabled_vulkan_drivers(&nvidia_without_modeset, true);
+            assert_eq!(disabled.idle, ["*lvp*"]);
+        }
+
+        #[test]
+        fn only_absent_drivers_go_when_no_card_drives_a_display_or_a_gpu_is_named() {
+            let lid_closed = build_kernel_drivers([("nvidia", IDLE), ("amdgpu", IDLE)]);
+            let disabled = find_disabled_vulkan_drivers(&lid_closed, true);
+            assert_eq!(disabled.absent, ABSENT_BESIDE_NVIDIA_AND_AMD);
+            assert!(disabled.idle.is_empty());
+            let rtx_display = build_kernel_drivers([("nvidia", ACTIVE), ("amdgpu", IDLE)]);
+            let disabled = find_disabled_vulkan_drivers(&rtx_display, false);
+            assert_eq!(disabled.absent, ABSENT_BESIDE_NVIDIA_AND_AMD);
+            assert!(disabled.idle.is_empty());
+        }
+
+        #[test]
+        fn a_virtual_machine_display_keeps_its_driver_and_drops_lavapipe() {
+            let virtual_machine = build_kernel_drivers([("virtio_gpu", ACTIVE)]);
+            let disabled = find_disabled_vulkan_drivers(&virtual_machine, true);
+            assert_eq!(
+                disabled.absent,
+                ["*intel*", "*radeon*", "*nouveau*", "*nvidia*"]
+            );
+            assert_eq!(disabled.idle, ["*lvp*"]);
+        }
     }
 }

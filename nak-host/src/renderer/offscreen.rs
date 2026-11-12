@@ -1,3 +1,4 @@
+use std::ptr;
 use std::slice;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -6,10 +7,52 @@ use ash::{Device, vk};
 
 use super::vulkan_setup::{VALIDATION_MESSAGES, create_image_view, create_mapped_buffer, fail_in};
 use super::{FrameSlot, RendererError, VulkanBase};
+use crate::atlas::PIXELS;
 
 impl VulkanBase {
     pub(crate) fn has_validation(&self) -> bool {
         self.debug.is_some()
+    }
+
+    pub(crate) fn move_buffers_to_system_memory(&mut self) -> Result<bool, RendererError> {
+        let mut memory_properties = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical_device)
+        };
+        let types =
+            &mut memory_properties.memory_types[..memory_properties.memory_type_count as usize];
+        for memory_type in types.iter_mut() {
+            if memory_type
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            {
+                memory_type.property_flags &= !vk::MemoryPropertyFlags::HOST_VISIBLE;
+            }
+        }
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        if !types
+            .iter()
+            .any(|memory_type| memory_type.property_flags.contains(host))
+        {
+            return Ok(false);
+        }
+        let ring = create_mapped_buffer(&self.device, &memory_properties, self.ring.size)?;
+        let atlas = create_mapped_buffer(&self.device, &memory_properties, self.atlas.size)?;
+        unsafe { self.device.queue_wait_idle(self.queue) }.map_err(fail_in("vkQueueWaitIdle"))?;
+        // @SAFETY The queue is idle, so no draw reads the old buffers, and the new ones have the sizes of the old
+        unsafe {
+            self.ring.destroy(&self.device);
+            self.atlas.destroy(&self.device);
+            ptr::copy_nonoverlapping(PIXELS.as_ptr(), atlas.mapped.as_ptr(), PIXELS.len());
+            ring.mapped.write_bytes(0, ring.size);
+            atlas
+                .mapped
+                .add(PIXELS.len())
+                .write_bytes(0, atlas.size - PIXELS.len());
+        }
+        self.ring = ring;
+        self.atlas = atlas;
+        Ok(true)
     }
 
     pub(crate) fn render_offscreen(

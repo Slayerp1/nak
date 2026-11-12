@@ -208,8 +208,15 @@ impl App {
         let base = startup.base.map_err(|error| error.to_string())?;
         self.shell
             .record_gpu(base.get_name_of_gpu(), base.get_driver_info());
+        let summary_of_gpu = base.format_summary_of_gpu();
         let renderer = Renderer::attach_window(base, Arc::clone(&window), self.present_mode)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                RendererError::OnGpu {
+                    summary_of_gpu,
+                    error: Box::new(error),
+                }
+                .to_string()
+            })?;
         self.timer.mark("swapchain_created");
         self.window = Some(window);
         self.renderer = Some(renderer);

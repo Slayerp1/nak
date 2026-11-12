@@ -16,6 +16,7 @@ pub(super) struct Gpu {
     pub(super) timestamp_valid_bits: u32,
     pub(super) timestamp_period: f32,
     pub(super) name: String,
+    pub(super) api_version: u32,
     pub(super) driver_info: String,
     device_type: vk::PhysicalDeviceType,
 }
@@ -53,32 +54,45 @@ pub(super) fn find_gpu(
     let devices = unsafe { instance.enumerate_physical_devices() }
         .map_err(fail_in("vkEnumeratePhysicalDevices"))?;
     let wanted = name_of_gpu.map(str::to_lowercase);
-    let (matching, others): (Vec<Gpu>, Vec<Gpu>) = devices
-        .into_iter()
-        .filter_map(|physical_device| {
-            let properties = unsafe { instance.get_physical_device_properties(physical_device) };
-            if !supports_requirements(instance, physical_device, &properties) {
-                return None;
+    let mut matching = Vec::new();
+    let mut others = Vec::new();
+    let mut summaries_of_gpus = Vec::new();
+    for physical_device in devices {
+        let properties = unsafe { instance.get_physical_device_properties(physical_device) };
+        let families =
+            unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
+        let name = convert_to_string(properties.device_name_as_c_str());
+        let driver_info = read_driver_info(instance, physical_device, properties.api_version);
+        let missing = find_missing_requirement(instance, physical_device, &properties);
+        let queue_family = match (missing, find_graphics_queue_family(&families)) {
+            (None, Some(queue_family)) => queue_family,
+            (missing, _) => {
+                let summary = format_summary_of_gpu(&name, properties.api_version, &driver_info);
+                let requirement = missing.unwrap_or("a graphics queue");
+                summaries_of_gpus.push(format!("{summary}, lacks {requirement}"));
+                continue;
             }
-            let families =
-                unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
-            let queue_family = find_graphics_queue_family(&families)?;
-            Some(Gpu {
-                physical_device,
-                queue_family: queue_family as u32,
-                timestamp_valid_bits: families[queue_family].timestamp_valid_bits,
-                timestamp_period: properties.limits.timestamp_period,
-                name: convert_to_string(properties.device_name_as_c_str()),
-                driver_info: String::new(),
-                device_type: properties.device_type,
-            })
-        })
-        .partition(|gpu| {
-            wanted
-                .as_deref()
-                .is_none_or(|wanted| gpu.name.to_lowercase().contains(wanted))
-        });
-    let Some(mut gpu) = matching
+        };
+        let gpu = Gpu {
+            physical_device,
+            queue_family: queue_family as u32,
+            timestamp_valid_bits: families[queue_family].timestamp_valid_bits,
+            timestamp_period: properties.limits.timestamp_period,
+            name,
+            api_version: properties.api_version,
+            driver_info,
+            device_type: properties.device_type,
+        };
+        let is_wanted = wanted
+            .as_deref()
+            .is_none_or(|wanted| gpu.name.to_lowercase().contains(wanted));
+        if is_wanted {
+            matching.push(gpu);
+        } else {
+            others.push(gpu);
+        }
+    }
+    let Some(gpu) = matching
         .into_iter()
         .min_by_key(|gpu| rank_device_type(gpu.device_type))
     else {
@@ -87,11 +101,24 @@ pub(super) fn find_gpu(
                 name_of_gpu: name_of_gpu.to_owned(),
                 names_of_suitable_gpus: others.into_iter().map(|gpu| gpu.name).collect(),
             },
-            _ => RendererError::NoSuitableGpu,
+            _ => RendererError::NoSuitableGpu { summaries_of_gpus },
         });
     };
-    gpu.driver_info = read_driver_info(instance, gpu.physical_device);
     Ok(gpu)
+}
+
+pub(super) fn format_summary_of_gpu(name: &str, api_version: u32, driver_info: &str) -> String {
+    let version = format!(
+        "{}.{}.{}",
+        vk::api_version_major(api_version),
+        vk::api_version_minor(api_version),
+        vk::api_version_patch(api_version)
+    );
+    if driver_info.is_empty() {
+        format!("{name}, Vulkan {version}")
+    } else {
+        format!("{name}, Vulkan {version}, driver {driver_info}")
+    }
 }
 
 pub(super) fn create_device(
@@ -200,23 +227,24 @@ pub(super) fn create_mapped_buffer(
     let buffer =
         unsafe { device.create_buffer(&buffer_info, None) }.map_err(fail_in("vkCreateBuffer"))?;
     let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let memory_type = find_memory_type(memory_properties, requirements.memory_type_bits)
-        .expect("Vulkan offers a host visible coherent memory type for every buffer");
-    let mut allocate_flags =
-        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-    let allocate_info = vk::MemoryAllocateInfo::default()
-        .allocation_size(requirements.size)
-        .memory_type_index(memory_type)
-        .push_next(&mut allocate_flags);
-    let memory = unsafe { device.allocate_memory(&allocate_info, None) }
-        .map_err(fail_in("vkAllocateMemory"))?;
+    let mut allocation = Err(fail_in("vkAllocateMemory")(
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+    ));
+    for memory_type in find_memory_types(memory_properties, requirements.memory_type_bits) {
+        allocation = allocate_mapped_memory(device, requirements.size, memory_type);
+        if allocation.is_ok() {
+            break;
+        }
+    }
+    let MappedMemory { memory, mapped } = match allocation {
+        Ok(allocation) => allocation,
+        Err(error) => {
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Err(error);
+        }
+    };
     unsafe { device.bind_buffer_memory(buffer, memory, 0) }
         .map_err(fail_in("vkBindBufferMemory"))?;
-    let mapped =
-        unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
-            .map_err(fail_in("vkMapMemory"))?;
-    let mapped = NonNull::new(mapped.cast::<u8>())
-        .ok_or_else(|| fail_in("vkMapMemory")(vk::Result::ERROR_MEMORY_MAP_FAILED))?;
     let address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
     let address = unsafe { device.get_buffer_device_address(&address_info) };
     Ok(MappedBuffer {
@@ -315,13 +343,29 @@ pub(super) fn fail_in(call: &'static str) -> impl FnOnce(vk::Result) -> Renderer
     move |result| RendererError::Vulkan { call, result }
 }
 
-fn supports_requirements(
+struct Feature {
+    name: &'static str,
+    is_supported: vk::Bool32,
+}
+
+impl Feature {
+    fn new(name: &'static str, is_supported: vk::Bool32) -> Self {
+        Self { name, is_supported }
+    }
+}
+
+struct MappedMemory {
+    memory: vk::DeviceMemory,
+    mapped: NonNull<u8>,
+}
+
+fn find_missing_requirement(
     instance: &Instance,
     device: vk::PhysicalDevice,
     properties: &vk::PhysicalDeviceProperties,
-) -> bool {
+) -> Option<&'static str> {
     if properties.api_version < vk::API_VERSION_1_3 {
-        return false;
+        return Some("Vulkan 1.3");
     }
     let mut vulkan_11 = vk::PhysicalDeviceVulkan11Features::default();
     let mut vulkan_12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -332,19 +376,26 @@ fn supports_requirements(
         .push_next(&mut vulkan_13);
     unsafe { instance.get_physical_device_features2(device, &mut features) };
     [
-        vulkan_11.shader_draw_parameters,
-        vulkan_12.buffer_device_address,
-        vulkan_12.scalar_block_layout,
-        vulkan_12.timeline_semaphore,
-        vulkan_13.dynamic_rendering,
-        vulkan_13.synchronization2,
-        vulkan_13.shader_demote_to_helper_invocation,
+        Feature::new("shaderDrawParameters", vulkan_11.shader_draw_parameters),
+        Feature::new("bufferDeviceAddress", vulkan_12.buffer_device_address),
+        Feature::new("scalarBlockLayout", vulkan_12.scalar_block_layout),
+        Feature::new("timelineSemaphore", vulkan_12.timeline_semaphore),
+        Feature::new("dynamicRendering", vulkan_13.dynamic_rendering),
+        Feature::new("synchronization2", vulkan_13.synchronization2),
+        Feature::new(
+            "shaderDemoteToHelperInvocation",
+            vulkan_13.shader_demote_to_helper_invocation,
+        ),
     ]
     .into_iter()
-    .all(|feature| feature == vk::TRUE)
+    .find(|feature| feature.is_supported != vk::TRUE)
+    .map(|feature| feature.name)
 }
 
-fn read_driver_info(instance: &Instance, device: vk::PhysicalDevice) -> String {
+fn read_driver_info(instance: &Instance, device: vk::PhysicalDevice, api_version: u32) -> String {
+    if api_version < vk::API_VERSION_1_2 {
+        return String::new();
+    }
     let mut vulkan_12 = vk::PhysicalDeviceVulkan12Properties::default();
     let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut vulkan_12);
     unsafe { instance.get_physical_device_properties2(device, &mut properties) };
@@ -359,7 +410,9 @@ fn rank_device_type(device_type: vk::PhysicalDeviceType) -> u8 {
     match device_type {
         vk::PhysicalDeviceType::DISCRETE_GPU => 0,
         vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
-        _ => 2,
+        vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+        vk::PhysicalDeviceType::CPU => 4,
+        _ => 3,
     }
 }
 
@@ -369,20 +422,59 @@ fn find_graphics_queue_family(families: &[vk::QueueFamilyProperties]) -> Option<
         .position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))
 }
 
-fn find_memory_type(
+fn find_memory_types(
     memory_properties: &vk::PhysicalDeviceMemoryProperties,
     type_bits: u32,
-) -> Option<u32> {
+) -> impl Iterator<Item = u32> {
     let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let device_local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
     let types = &memory_properties.memory_types[..memory_properties.memory_type_count as usize];
-    let find = |wanted: vk::MemoryPropertyFlags| {
+    let find = |wanted: vk::MemoryPropertyFlags, unwanted: vk::MemoryPropertyFlags| {
         (0..types.len())
             .find(|&index| {
-                type_bits & (1 << index) != 0 && types[index].property_flags.contains(wanted)
+                let flags = types[index].property_flags;
+                type_bits & (1 << index) != 0
+                    && flags.contains(wanted)
+                    && !flags.intersects(unwanted)
             })
             .map(|index| index as u32)
     };
-    find(host | vk::MemoryPropertyFlags::DEVICE_LOCAL).or_else(|| find(host))
+    // @PERF The BAR type comes first because the GPU reads it from its own memory, and system memory is the fallback when a 256 MB BAR without ReBAR is full
+    [
+        find(host | device_local, vk::MemoryPropertyFlags::empty()),
+        find(host, device_local),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn allocate_mapped_memory(
+    device: &Device,
+    size: vk::DeviceSize,
+    memory_type: u32,
+) -> Result<MappedMemory, RendererError> {
+    let mut allocate_flags =
+        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let allocate_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(size)
+        .memory_type_index(memory_type)
+        .push_next(&mut allocate_flags);
+    let memory = unsafe { device.allocate_memory(&allocate_info, None) }
+        .map_err(fail_in("vkAllocateMemory"))?;
+    let mapped =
+        unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
+            .map_err(fail_in("vkMapMemory"))
+            .and_then(|mapped| {
+                NonNull::new(mapped.cast::<u8>())
+                    .ok_or_else(|| fail_in("vkMapMemory")(vk::Result::ERROR_MEMORY_MAP_FAILED))
+            });
+    match mapped {
+        Ok(mapped) => Ok(MappedMemory { memory, mapped }),
+        Err(error) => {
+            unsafe { device.free_memory(memory, None) };
+            Err(error)
+        }
+    }
 }
 
 unsafe extern "system" fn report_validation_message(

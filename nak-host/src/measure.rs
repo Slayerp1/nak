@@ -362,6 +362,73 @@ fn measure_dashboard_draw_on_the_gpu() {
 
 #[test]
 #[ignore]
+fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
+    let name_of_gpu = env::var(GPU_VARIABLE).ok();
+    let mut base = VulkanBase::create(false, name_of_gpu.as_deref(), &mut StartupTimer::start())
+        .expect("a GPU renders offscreen");
+    let CapturedDashboard {
+        instance,
+        mut solver,
+    } = capture_dashboard();
+    let arena = instance.view();
+    let view_rect =
+        ClipRect::from_viewport(0, 0, DRAW_EXTENT.width as i32, DRAW_EXTENT.height as i32);
+    println!(
+        "dashboard frame: {}, {}",
+        base.get_name_of_gpu(),
+        base.get_driver_info()
+    );
+    let Some(samples) = prepare_samples("dashboard frame") else {
+        return;
+    };
+    let mut measure_frame = |memory: &str, base: &mut VulkanBase| {
+        let mut solve_times = Vec::new();
+        let mut count = 0;
+        let mut draw_times = base
+            .time_offscreen_draws(DRAW_SLOT, DRAW_EXTENT, samples as u32 + 1, |slot| {
+                for _ in 0..=samples {
+                    let started = Instant::now();
+                    let mut atlas = Atlas::new(&mut *slot.atlas_dynamic, slot.atlas_dynamic_base);
+                    let solved = solver
+                        .solve(
+                            view_rect,
+                            0,
+                            -1,
+                            -1,
+                            None,
+                            Some(&arena),
+                            &mut atlas,
+                            &mut *slot.primitives,
+                        )
+                        .unwrap();
+                    solve_times.push(started.elapsed());
+                    count = solved.emitted_primitives;
+                }
+                count
+            })
+            .expect("the GPU draws the dashboard");
+        assert_eq!(draw_times.len(), samples + 1, "the GPU writes timestamps");
+        solve_times.remove(0);
+        draw_times.remove(0);
+        let size = format!("{}x{}", DRAW_EXTENT.width, DRAW_EXTENT.height);
+        let solve_name = format!("dashboard Passes 1..4 into a slot in {memory}, {size}");
+        report_times(&solve_name, "primitive", count as u64, solve_times);
+        let draw_name = format!("dashboard draw from {memory}, {size}");
+        report_times(&draw_name, "primitive", count as u64, draw_times);
+    };
+    measure_frame("the BAR", &mut base);
+    if base
+        .move_buffers_to_system_memory()
+        .expect("the ring and the atlas move to system memory")
+    {
+        measure_frame("system memory", &mut base);
+    } else {
+        println!("dashboard frame: every host visible type is device local");
+    }
+}
+
+#[test]
+#[ignore]
 fn measure_dashboard_solve_cache() {
     let mut view = open_dashboard_view();
     let elements = view.count_elements() as u64;

@@ -861,14 +861,7 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
     let mut base =
         match VulkanBase::create(true, name_of_gpu.as_deref(), &mut StartupTimer::start()) {
             Ok(base) => base,
-            Err(
-                RendererError::Load(_)
-                | RendererError::NoSuitableGpu
-                | RendererError::Vulkan {
-                    call: "vkCreateInstance",
-                    result: vk::Result::ERROR_INCOMPATIBLE_DRIVER,
-                },
-            ) => {
+            Err(RendererError::Load(_) | RendererError::NoSuitableGpu { .. }) => {
                 eprintln!("skipped");
                 return;
             }
@@ -887,9 +880,10 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
         ..FrameContext::default()
     };
     render_frame(&mut instance, &mut solver, viewport);
-    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    let pixels = base
-        .render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
+    let mut primitives = Vec::new();
+    let mut render = |base: &mut VulkanBase| {
+        primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
             let mut atlas = Atlas::new(slot.atlas_dynamic, slot.atlas_dynamic_base);
             let solved = solver
                 .solve(
@@ -925,7 +919,20 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
                 .copy_from_slice(&probed_primitives);
             count + probed_primitives.len()
         })
-        .expect("the GPU renders the frame");
+        .expect("the GPU renders the frame")
+    };
+    let pixels = render(&mut base);
+    if base
+        .move_buffers_to_system_memory()
+        .expect("the ring and the atlas move to system memory")
+    {
+        assert!(
+            render(&mut base) == pixels,
+            "the frame drawn from system memory matches the frame drawn from the BAR"
+        );
+    } else {
+        eprintln!("system memory skipped");
+    }
     let validated = base.has_validation();
     drop(base);
     if validated {

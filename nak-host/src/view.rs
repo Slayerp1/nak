@@ -26,7 +26,7 @@ use crate::sandbox::{
 };
 use nak_abi::{
     FRAME_STATUS_REQUEST_REDRAW, FRAME_STATUS_WANTS_CAPTURE, FrameContext, GpuPrimitive,
-    MAX_IMAGE_BYTES, NakHeader, WireRequest, WireResponse,
+    MAX_IMAGE_BYTES, NAK_FILE_SUFFIX, NakHeader, WireRequest, WireResponse,
 };
 use nak_ui::Tone;
 
@@ -166,8 +166,8 @@ impl View {
 
     pub fn get_title(&self) -> Cow<'_, str> {
         match &self.source {
-            ViewSource::Guest(guest) => guest.address.get_title(),
-            ViewSource::Remote(remote) => Cow::Borrowed(remote.get_name()),
+            ViewSource::Guest(guest) => strip_image_extension(guest.address.get_title()),
+            ViewSource::Remote(remote) => strip_image_extension(Cow::Borrowed(remote.get_name())),
             ViewSource::Page(page) => Cow::Borrowed(page.get_title()),
         }
     }
@@ -812,6 +812,17 @@ fn read_symbols(nak_path: &Path) -> BTreeMap<u32, Symbol> {
 
 fn read_header(image: &[u8]) -> NakHeader {
     bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()])
+}
+
+fn strip_image_extension(name: Cow<'_, str>) -> Cow<'_, str> {
+    match name {
+        Cow::Borrowed(name) => Cow::Borrowed(name.strip_suffix(NAK_FILE_SUFFIX).unwrap_or(name)),
+        Cow::Owned(name) => Cow::Owned(
+            name.strip_suffix(NAK_FILE_SUFFIX)
+                .unwrap_or(&name)
+                .to_owned(),
+        ),
+    }
 }
 
 fn record_host_frame(timings: &mut FrameTimings, started: Instant) {

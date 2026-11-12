@@ -14,9 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nak_abi::{
-    MAX_IMAGE_BYTES, MAX_WIRE_NAME_SIZE, NAK_MAGIC, NAK_WIRE_VERSION, NakHeader, SectionLayout,
-    WIRE_STATUS_NOT_FOUND, WIRE_STATUS_OK, WIRE_STATUS_UNSUPPORTED_VERSION, WireRequest,
-    WireResponse,
+    MAX_IMAGE_BYTES, MAX_WIRE_NAME_SIZE, NAK_FILE_SUFFIX, NAK_MAGIC, NAK_WIRE_VERSION, NakHeader,
+    SectionLayout, WIRE_STATUS_NOT_FOUND, WIRE_STATUS_OK, WIRE_STATUS_UNSUPPORTED_VERSION,
+    WireRequest, WireResponse,
 };
 
 pub const MAX_ACTIVE_CONNECTIONS: usize = 256;
@@ -143,7 +143,8 @@ fn load_images(dir: &Path, local_addr: SocketAddr) -> io::Result<HashMap<Vec<u8>
                     image.len(),
                     format_hex(&header.pubkey)
                 );
-                responses.insert(name.as_bytes().to_vec(), build_ok_response(&image));
+                let stem = name.strip_suffix(NAK_FILE_SUFFIX).unwrap_or(name);
+                responses.insert(stem.as_bytes().to_vec(), build_ok_response(&image));
             }
             Err(reason) => println!("[nakd] Skipped {name} ({reason})"),
         }
@@ -232,11 +233,14 @@ fn answer_request(
     if !read_exact_before(&mut stream, name, deadline) {
         return;
     }
+    let stem = name
+        .strip_suffix(NAK_FILE_SUFFIX.as_bytes())
+        .unwrap_or(name);
     let empty;
     let reply: &[u8] = if request.version != NAK_WIRE_VERSION {
         empty = build_empty_response(WIRE_STATUS_UNSUPPORTED_VERSION);
         bytemuck::bytes_of(&empty)
-    } else if let Some(response) = responses.get(&name[..]) {
+    } else if let Some(response) = responses.get(stem) {
         response
     } else {
         empty = build_empty_response(WIRE_STATUS_NOT_FOUND);

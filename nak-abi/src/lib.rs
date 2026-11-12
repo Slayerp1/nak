@@ -21,6 +21,7 @@ pub const NAK_SIGNED_HEADER_BYTES: usize = 96;
 
 /// Default TCP port for `nak://` (`0x15` = 21 repeated: `2121`, or `9000` in dev).
 pub const NAK_DEFAULT_PORT: u16 = 9000;
+pub const NAK_FILE_SUFFIX: &str = ".nak";
 
 pub const NAK_WIRE_VERSION: u16 = 1;
 pub const MAX_WIRE_NAME_SIZE: u16 = 255;

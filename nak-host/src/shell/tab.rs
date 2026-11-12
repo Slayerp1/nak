@@ -2,6 +2,7 @@
 
 use std::mem;
 
+use super::address::AddressEdit;
 use crate::layout::ClipRect;
 use crate::pages::HostPage;
 use crate::view::View;
@@ -16,6 +17,7 @@ pub(super) struct Tab {
     pub(super) split: SplitLayout,
     pub(super) active_view: usize,
     pub(super) open_error: Option<String>,
+    pub(super) address_draft: Option<AddressEdit>,
     dividers: [u16; 2],
 }
 
@@ -27,6 +29,7 @@ impl Tab {
             split: SplitLayout::Single,
             active_view: 0,
             open_error: None,
+            address_draft: None,
             dividers: [DIVIDER_CENTER; 2],
         }
     }

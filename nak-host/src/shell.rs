@@ -904,8 +904,8 @@ impl Shell {
 
     fn cycle_split(&mut self, window_w: u32, window_h: u32) {
         self.devtools.inspected_element = None;
-        self.revealed_view = None;
         let added = self.get_tab_mut().cycle_split();
+        self.revealed_view = self.find_reveal_zone_view();
         for &index in added {
             self.render_view_opening_frame(index, window_w, window_h);
         }
@@ -968,11 +968,7 @@ impl Shell {
     }
 
     fn close_tab_under_pointer(&mut self, window_w: u32, window_h: u32) -> bool {
-        let shell_hot_id = self.find_shell_hot_id();
-        let Some(index) = self
-            .find_tab_index(TAB_CLOSE_ID_NAME, shell_hot_id)
-            .or_else(|| self.find_tab_index(TAB_ID_NAME, shell_hot_id))
-        else {
+        let Some(index) = self.find_pill_tab_index(self.find_shell_hot_id()) else {
             return false;
         };
         let close_id = id_idx(TAB_CLOSE_ID_NAME, self.tabs[index].serial);
@@ -996,7 +992,11 @@ impl Shell {
         if shell_clicked_id != MENU && mem::take(&mut self.menu_visible) {
             self.input.pending_shell_change = true;
         }
-        if shell_clicked_id != DISMISS_OPEN_ERROR && !self.is_active_address(shell_clicked_id) {
+        // @INVARIANT A press on a tab pill leaves the typed address open, so the tab switch can keep it in its tab
+        if shell_clicked_id != DISMISS_OPEN_ERROR
+            && !self.is_active_address(shell_clicked_id)
+            && self.find_pill_tab_index(shell_clicked_id).is_none()
+        {
             self.close_address_edit();
         }
     }
@@ -1094,22 +1094,43 @@ impl Shell {
             self.exit_requested = true;
             return;
         }
+        self.leave_active_tab();
         self.tabs.remove(index);
         if index < self.active {
             self.active -= 1;
         }
         self.active = self.active.min(self.tabs.len() - 1);
-        self.mode = Mode::Idle;
-        self.revealed_view = None;
+        self.enter_active_tab();
         self.devtools.inspected_element = None;
     }
 
     fn select_tab(&mut self, index: usize) {
         if index != self.active {
+            self.leave_active_tab();
             self.active = index;
-            self.mode = Mode::Idle;
-            self.revealed_view = None;
+            self.enter_active_tab();
         }
+    }
+
+    fn leave_active_tab(&mut self) {
+        if let Mode::EditingAddress { edit, .. } = mem::replace(&mut self.mode, Mode::Idle) {
+            self.get_tab_mut().address_draft = Some(edit);
+        }
+    }
+
+    fn enter_active_tab(&mut self) {
+        if let Some(edit) = self.get_tab_mut().address_draft.take() {
+            self.mode = Mode::EditingAddress {
+                edit,
+                is_dragging: false,
+            };
+        }
+        self.revealed_view = self.find_reveal_zone_view();
+    }
+
+    fn find_pill_tab_index(&self, shell_id: u64) -> Option<usize> {
+        self.find_tab_index(TAB_CLOSE_ID_NAME, shell_id)
+            .or_else(|| self.find_tab_index(TAB_ID_NAME, shell_id))
     }
 
     fn find_tab_index(&self, id_name: &str, clicked_id: u64) -> Option<usize> {

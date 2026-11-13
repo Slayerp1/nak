@@ -18,7 +18,7 @@ use winit::window::CursorIcon;
 use crate::atlas::Atlas;
 use crate::fetch::{LoadPayload, LoadResult, RemoteAddress, WakeProxy};
 use crate::layout::{
-    ClipRect, FocusedField, FontAtlas, LayoutSolveResult, LayoutSolver, TextSelection,
+    ClipRect, FocusedField, FontAtlas, LayoutSolveResult, LayoutSolver, TextPos, TextSelection,
     measure_text_width,
 };
 use crate::os_startup::{read_clipboard, write_clipboard};
@@ -460,8 +460,14 @@ impl Shell {
         }
         let is_shortcut = self.modifiers.control_key() && !self.modifiers.alt_key();
         if !event.repeat && is_shortcut && is_letter_key(event, "c", KeyCode::KeyC) {
-            self.copy_selected_text();
+            if let Some(text) = self.collect_text_to_copy() {
+                write_clipboard(&text);
+            }
             return false;
+        }
+        if !event.repeat && is_shortcut && is_letter_key(event, "a", KeyCode::KeyA) {
+            self.select_all_text();
+            return true;
         }
         let changes_shell = if event.repeat {
             false
@@ -1355,10 +1361,6 @@ impl Shell {
         is_shortcut: bool,
         extends_selection: bool,
     ) -> bool {
-        if is_shortcut && is_letter_key(event, "a", KeyCode::KeyA) {
-            edit.select_all();
-            return true;
-        }
         if is_shortcut && is_letter_key(event, "x", KeyCode::KeyX) {
             let Some(text) = edit.get_selected_text() else {
                 return false;
@@ -1447,9 +1449,22 @@ impl Shell {
         }
     }
 
-    fn copy_selected_text(&self) {
+    fn select_all_text(&mut self) {
+        let selects_in_edit = self.edit_focused_text(|edit| {
+            edit.select_all();
+            true
+        });
+        if !selects_in_edit {
+            self.clear_text_selections();
+            let index = self.get_tab().active_view;
+            let view = self.get_view_mut(index);
+            view.input.selection = build_whole_selection(view.count_elements());
+        }
+    }
+
+    fn collect_text_to_copy(&self) -> Option<String> {
         let field = self.get_active_view().input.field_edit.as_ref();
-        let text = match self.get_address_edit().or(field.map(|field| &field.edit)) {
+        match self.get_address_edit().or(field.map(|field| &field.edit)) {
             Some(edit) => edit.get_selected_text().map(str::to_owned),
             None => self
                 .shell_selection
@@ -1460,9 +1475,6 @@ impl Shell {
                             .collect_selected_text(view.input.selection?)
                     })
                 }),
-        };
-        if let Some(text) = text {
-            write_clipboard(&text);
         }
     }
 
@@ -1791,6 +1803,21 @@ fn is_letter_key(event: &KeyEvent, letter: &str, code: KeyCode) -> bool {
     }
 }
 
+fn build_whole_selection(element_count: usize) -> Option<TextSelection> {
+    let last = element_count.checked_sub(1)?;
+    Some(TextSelection {
+        anchor: TextPos {
+            element_index: 0,
+            byte_offset: 0,
+        },
+        focus: TextPos {
+            element_index: last,
+            byte_offset: usize::MAX,
+        },
+        element_count,
+    })
+}
+
 fn write_cells(
     ui: &mut Ui<&mut LayoutSolver>,
     tab: &Tab,
@@ -2062,7 +2089,7 @@ mod tests {
     use super::*;
     use crate::atlas::PIXELS;
     use crate::fetch::LoadError;
-    use crate::layout::{NodeRect, TextPos};
+    use crate::layout::NodeRect;
     use crate::pipeline::{build_guests, read_guest_elf};
     use crate::renderer::RING_SLOT_BYTES;
     use crate::sandbox::test_support::{
@@ -2403,6 +2430,32 @@ mod tests {
         press_left(&mut shell);
         shell.apply_shell_action(NEW_TAB, 1280, 800);
         assert!(!release_left(&mut shell));
+    }
+
+    // Catches a Ctrl+A that leaves a DevTools selection for Ctrl+C to copy first, a select all that takes the button labels or misses the first or the last text of the page, and a Ctrl+A that skips the address in edit and selects the page.
+    #[test]
+    fn ctrl_a_selects_the_whole_page_without_its_button_labels_and_stays_inside_an_edit() {
+        let files = GuestFiles::write("select_all", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        shell.apply_shell_action(DEVTOOLS, 1280, 800);
+        FrameBuffers::new().draw(&mut shell);
+        shell.shell_selection = build_whole_selection(shell.shell_solver.elements().len());
+        shell.select_all_text();
+        assert!(shell.shell_selection.is_none());
+        let copied = shell.collect_text_to_copy().unwrap();
+        assert!(
+            copied.starts_with("Showcase") && copied.ends_with("Picture"),
+            "{copied}"
+        );
+        assert!(!copied.contains("Open Modal"), "{copied}");
+
+        shell.apply_shell_action(id_idx(ADDRESS_ID_NAME, 0), 1280, 800);
+        shell.get_address_edit_mut().unwrap().place_caret(0, false);
+        shell.select_all_text();
+        assert_eq!(
+            shell.collect_text_to_copy().as_deref(),
+            Some(files.get_address(0))
+        );
     }
 
     // Catches a drop inside the body that opens a new tab where the pane under the pointer shows the home page.

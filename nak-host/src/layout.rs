@@ -118,7 +118,7 @@ pub trait FontAtlas {
     fn glyph_metrics(&self, ch: char, font_size: u16, subpixel_phase: u8) -> GlyphMetrics;
     fn line_height(&self, font_size: u16) -> i32;
     fn ascent(&self, font_size: u16) -> i32;
-    fn alloc_rgba_aligned(&mut self, rgba_bytes: &[u8]) -> Result<u32, LayoutError>;
+    fn alloc_rgba_aligned(&mut self, rgba_bytes: &[u8]) -> Option<u32>;
 }
 
 /// Errors raised when an untrusted `.nak` binary violates Pass 0 or Pass 4 invariants.
@@ -158,9 +158,6 @@ pub enum LayoutError {
     },
     InvalidTextInput {
         index: usize,
-    },
-    AtlasOverflow {
-        requested_bytes: u32,
     },
 }
 
@@ -828,7 +825,11 @@ impl LayoutSolver {
                                 cold_path();
                                 return Err(LayoutError::from_rgba_element(i, &elem));
                             };
-                            (PRIM_KIND_ICON_RGBA, atlas.alloc_rgba_aligned(pixels)?)
+                            let Some(atlas_offset) = atlas.alloc_rgba_aligned(pixels) else {
+                                dropped += 1;
+                                continue;
+                            };
+                            (PRIM_KIND_ICON_RGBA, atlas_offset)
                         } else {
                             (PRIM_KIND_BOX, 0)
                         };
@@ -1884,16 +1885,14 @@ pub(crate) mod tests {
             (font_size.max(1) as i32 * 4) / 5
         }
 
-        fn alloc_rgba_aligned(&mut self, rgba_bytes: &[u8]) -> Result<u32, LayoutError> {
+        fn alloc_rgba_aligned(&mut self, rgba_bytes: &[u8]) -> Option<u32> {
             let aligned_start = (self.cursor_bytes as u64 + 3) & !3;
             let end = aligned_start + (rgba_bytes.len() as u64);
             if end > (self.capacity_bytes as u64).min(u64::from(MAX_ATLAS_SIZE)) {
-                return Err(LayoutError::AtlasOverflow {
-                    requested_bytes: rgba_bytes.len() as u32,
-                });
+                return None;
             }
             self.cursor_bytes = end as u32;
-            Ok(aligned_start as u32)
+            Some(aligned_start as u32)
         }
     }
 

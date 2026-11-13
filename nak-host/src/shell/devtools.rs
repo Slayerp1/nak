@@ -24,7 +24,7 @@ pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
 pub(super) const PRESENT_MODE: u64 = id("present_mode");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
 const DEVTOOLS_WIDTH: u16 = 356;
-const DEVTOOLS_HEIGHT: u16 = 468;
+const DEVTOOLS_HEIGHT: u16 = 486;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_CONTENT_WIDTH: u16 = DEVTOOLS_WIDTH - 2 * DEVTOOLS_PADDING;
 const DEVTOOLS_GAP: u16 = 6;
@@ -349,6 +349,12 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools) {
     ui.kv_row("draws", "1, descriptors: 0");
     let ring_used_kb = (timings.total_primitives * size_of::<GpuPrimitive>()).div_ceil(1024);
     ui.kv_row("ring", format_args!("{ring_used_kb} / {RING_SLOT_KB} KB"));
+    let atlas_used_kb = timings.atlas_used_bytes.div_ceil(1024);
+    let atlas_slot_kb = timings.atlas_slot_bytes / 1024;
+    ui.kv_row(
+        "atlas",
+        format_args!("{atlas_used_kb} / {atlas_slot_kb} KB"),
+    );
     if timings.dropped_primitives > 0 {
         ui.kv_row("dropped", format_args!("{}", timings.dropped_primitives));
     }

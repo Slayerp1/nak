@@ -56,6 +56,8 @@ pub struct FrameTimings {
     pub shell_us: f64,
     pub total_primitives: usize,
     pub dropped_primitives: usize,
+    pub atlas_used_bytes: usize,
+    pub atlas_slot_bytes: usize,
     pub record_submit_us: f64,
     pub gpu_us: f64,
     pub frame_us: f64,

@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 
-use crate::layout::{FontAtlas, GlyphMetrics, LayoutError};
+use crate::layout::{FontAtlas, GlyphMetrics};
 use nak_abi::{FONT_SIZES, ICON_CLOSE, ICON_COUNT, MAX_ATLAS_SIZE};
 
 const PHASE_COUNT: usize = 4;
@@ -80,17 +80,14 @@ impl FontAtlas for Atlas<'_> {
         ascent
     }
 
-    fn alloc_rgba_aligned(&mut self, rgba_bytes: &[u8]) -> Result<u32, LayoutError> {
+    fn alloc_rgba_aligned(&mut self, rgba_bytes: &[u8]) -> Option<u32> {
         let start = (self.cursor as usize).next_multiple_of(ATLAS_WORD_BYTES);
         let end = start + rgba_bytes.len();
-        if end > self.dynamic.len() {
-            return Err(LayoutError::AtlasOverflow {
-                requested_bytes: rgba_bytes.len() as u32,
-            });
-        }
-        self.dynamic[start..end].copy_from_slice(rgba_bytes);
+        self.dynamic
+            .get_mut(start..end)?
+            .copy_from_slice(rgba_bytes);
         self.cursor = end as u32;
-        Ok(self.dynamic_base + start as u32)
+        Some(self.dynamic_base + start as u32)
     }
 }
 
@@ -273,30 +270,19 @@ mod tests {
     #[test]
     fn rgba_allocations_land_word_aligned_after_the_baked_pixels_and_fail_past_the_dynamic_slot() {
         assert!(PIXELS.len().is_multiple_of(ATLAS_WORD_BYTES));
-        assert_eq!(
-            Atlas::new_empty().alloc_rgba_aligned(&[0; 4]),
-            Err(LayoutError::AtlasOverflow { requested_bytes: 4 })
-        );
+        assert_eq!(Atlas::new_empty().alloc_rgba_aligned(&[0; 4]), None);
         let base = PIXELS.len() as u32;
         let mut dynamic = [0u8; 64];
         let mut atlas = Atlas::new(&mut dynamic, base);
-        assert_eq!(atlas.alloc_rgba_aligned(&[1; 5]), Ok(base));
-        assert_eq!(atlas.alloc_rgba_aligned(&[2; 5]), Ok(base + 8));
-        assert_eq!(
-            atlas.alloc_rgba_aligned(&[3; 60]),
-            Err(LayoutError::AtlasOverflow {
-                requested_bytes: 60
-            })
-        );
+        assert_eq!(atlas.alloc_rgba_aligned(&[1; 5]), Some(base));
+        assert_eq!(atlas.alloc_rgba_aligned(&[2; 5]), Some(base + 8));
+        assert_eq!(atlas.alloc_rgba_aligned(&[3; 60]), None);
         assert_eq!(dynamic[..13], [1, 1, 1, 1, 1, 0, 0, 0, 2, 2, 2, 2, 2]);
         let mut edge = [0u8; 8];
         let mut atlas = Atlas::new(&mut edge, MAX_ATLAS_SIZE - 8);
-        assert_eq!(atlas.alloc_rgba_aligned(&[0; 4]), Ok(MAX_ATLAS_SIZE - 8));
-        assert_eq!(atlas.alloc_rgba_aligned(&[0; 4]), Ok(MAX_ATLAS_SIZE - 4));
-        assert_eq!(
-            atlas.alloc_rgba_aligned(&[0; 4]),
-            Err(LayoutError::AtlasOverflow { requested_bytes: 4 })
-        );
+        assert_eq!(atlas.alloc_rgba_aligned(&[0; 4]), Some(MAX_ATLAS_SIZE - 8));
+        assert_eq!(atlas.alloc_rgba_aligned(&[0; 4]), Some(MAX_ATLAS_SIZE - 4));
+        assert_eq!(atlas.alloc_rgba_aligned(&[0; 4]), None);
     }
 
     #[test]

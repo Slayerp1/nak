@@ -355,6 +355,8 @@ impl Shell {
         timings.shell_us = rerun_us + calculate_elapsed_us(shell_started);
         timings.total_primitives = total_primitives;
         timings.dropped_primitives = view_dropped + shell_solved.dropped_primitives;
+        timings.atlas_used_bytes = atlas.mark() as usize;
+        timings.atlas_slot_bytes = slot.atlas_dynamic.len();
         Ok(ShellFrame {
             primitive_count: total_primitives,
             exit_requested: false,
@@ -2392,7 +2394,7 @@ mod tests {
     use crate::atlas::PIXELS;
     use crate::fetch::LoadError;
     use crate::layout::NodeRect;
-    use crate::pipeline::{build_guests, read_guest_elf};
+    use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
     use crate::renderer::RING_SLOT_BYTES;
     use crate::sandbox::test_support::{
         TEST_KEY, counted_loop_image, counted_output_loop_image, signed_image, test_header,
@@ -2400,7 +2402,7 @@ mod tests {
     use nak_abi::{
         FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU,
         FRAME_BUTTON_NEXT_WEAPON, FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_USE,
-        FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
+        FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, PRIM_KIND_ICON_RGBA,
     };
     use nak_ui::Theme;
     use winit::event::MouseButton;
@@ -2420,6 +2422,7 @@ mod tests {
     const OFF_GRID_SCROLL_Y: i32 = 151;
     const DIVIDER_PAST_EDGE_X: f64 = 1273.0;
     const SYMBOL_WAIT: Duration = Duration::from_secs(10);
+    const CACHE_IDLE_FRAMES: usize = 5;
 
     // Catches a tab id built from the index, which sends a click or Ctrl+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
     #[test]
@@ -2519,6 +2522,32 @@ mod tests {
             .unwrap()
             .emitted_primitives;
         assert_eq!(frame.primitive_count, view_primitives + shell_primitives);
+    }
+
+    // Catches a full dynamic atlas that fails the pane whose picture no longer fits, and a solve cache that keeps the frame with the dropped picture, so the picture stays missing after the atlas has room again.
+    #[test]
+    fn a_picture_past_a_full_dynamic_atlas_is_dropped_and_drawn_once_the_atlas_has_room() {
+        let files = GuestFiles::write("full_atlas", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        shell.apply_shell_action(SPLIT, 1280, 800);
+        let showcase = View::open_file(&files.paths[0]).unwrap();
+        shell.load_into_view(1, Ok(showcase), 1280, 800);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        for index in 0..2 {
+            shell.get_view_mut(index).scroll_by(-1_000_000);
+        }
+        for _ in 0..CACHE_IDLE_FRAMES {
+            buffers.draw(&mut shell);
+        }
+        assert!(shell.get_view(1).is_running());
+        assert_eq!(shell.devtools.timings.dropped_primitives, 1);
+
+        shell.load_into_view(0, Ok(View::from_page(HostPage::Home)), 1280, 800);
+        let frame = buffers.draw(&mut shell);
+        let drawn = &buffers.primitives[..frame.primitive_count];
+        assert_eq!(filter_primitives(drawn, PRIM_KIND_ICON_RGBA).len(), 1);
+        assert_eq!(shell.devtools.timings.dropped_primitives, 0);
     }
 
     // Catches a pointer that leaves the window from an element without id while the Elements tab shows its pane, which left the inspector boxes painted with no frame to clear them.

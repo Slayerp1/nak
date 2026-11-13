@@ -33,6 +33,7 @@ use nak_ui::U32_DIGITS;
 
 pub(crate) const SOLVE_ATLAS_BYTES: usize = 64 * 1024;
 pub(crate) const GPU_VARIABLE: &str = "NAK_GPU";
+const REQUIRE_GPU_VARIABLE: &str = "NAK_REQUIRE_GPU";
 const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
 const GUEST_BIN_DIR: &str = "target/riscv32im-unknown-none-elf/release";
 const HEADER_BYTES: usize = size_of::<NakHeader>();
@@ -861,10 +862,11 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
 #[test]
 fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_puts_it() {
     let name_of_gpu = env::var(GPU_VARIABLE).ok();
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
     let mut base =
         match VulkanBase::create(true, name_of_gpu.as_deref(), &mut StartupTimer::start()) {
             Ok(base) => base,
-            Err(RendererError::Load(_) | RendererError::NoSuitableGpu { .. }) => {
+            Err(RendererError::Load(_) | RendererError::NoSuitableGpu { .. }) if !requires_gpu => {
                 eprintln!("skipped");
                 return;
             }
@@ -942,6 +944,7 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
     if validated {
         assert_eq!(read_validation_message_count(), 0);
     } else {
+        assert!(!requires_gpu, "the validation layer is missing");
         eprintln!("validation skipped");
     }
 

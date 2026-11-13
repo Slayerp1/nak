@@ -73,6 +73,11 @@ const MULTI_CLICK_DISTANCE_PX: u16 = 4;
 const EDGE_SCROLL_BELT_PX: u16 = 20;
 const EDGE_SCROLL_SPEED_PER_PX: f64 = 20.0;
 const MAX_AUTO_SCROLL_STEP: Duration = Duration::from_millis(50);
+const AUTOSCROLL_DEADZONE_PX: u16 = 15;
+const AUTOSCROLL_EXPONENT: f64 = 2.2;
+const AUTOSCROLL_SPEED_FACTOR: f64 = 0.02;
+const AUTOSCROLL_RING_PX: u16 = 22;
+const AUTOSCROLL_DOT_PX: u16 = 4;
 const SCROLL_FONT_PX: u16 = 16;
 const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
 const SHELL_PRIMITIVES: usize = 16384;
@@ -240,7 +245,7 @@ impl Shell {
 
     pub fn has_redraw_request(&self) -> bool {
         self.has_auto_scrolled
-            || self.has_edge_scroll_room()
+            || self.has_auto_scroll_room()
             || (0..self.get_tab().views.len()).any(|index| self.honors_redraw(index))
     }
 
@@ -259,30 +264,27 @@ impl Shell {
 
     pub fn step_auto_scroll(&mut self, now: Instant) {
         self.has_auto_scrolled = false;
-        let Mode::Dragging(Drag::Text {
-            view_index: Some(index),
-            unit,
-            origin,
-            has_moved: true,
-        }) = self.mode
-        else {
+        let Some(auto_scroll) = self.find_auto_scroll() else {
             self.auto_scrolled_at = None;
             return;
         };
-        let speed = self.calculate_edge_scroll_speed(index);
-        if speed == 0.0 {
-            self.auto_scrolled_at = None;
-            return;
+        if let Mode::Dragging(Drag::Text {
+            view_index,
+            unit,
+            origin,
+            ..
+        }) = self.mode
+        {
+            self.select_text_to_pointer(view_index, unit, Some(origin));
         }
-        self.select_text_to_pointer(Some(index), unit, Some(origin));
         let elapsed = self.auto_scrolled_at.map_or(Duration::ZERO, |previous| {
             now.duration_since(previous).min(MAX_AUTO_SCROLL_STEP)
         });
         self.auto_scrolled_at = Some(now);
-        let Some(view) = self.get_tab_mut().views.get_mut(index) else {
+        let Some(view) = self.get_tab_mut().views.get_mut(auto_scroll.view_index) else {
             return;
         };
-        view.input.scroll_remainder += speed * elapsed.as_secs_f64();
+        view.input.scroll_remainder += auto_scroll.speed * elapsed.as_secs_f64();
         let whole = view.input.scroll_remainder.trunc();
         view.input.scroll_remainder -= whole;
         self.has_auto_scrolled = view.scroll_by(-(whole as i32));
@@ -335,6 +337,7 @@ impl Shell {
             view_dropped += solved.dropped_primitives;
         }
         self.release_lost_capture();
+        self.end_lost_autoscroll();
         self.update_inspected_element();
 
         let shell_started = Instant::now();
@@ -413,7 +416,20 @@ impl Shell {
                 if let Mode::Dragging(Drag::Text { has_moved, .. }) = &mut self.mode {
                     *has_moved |= is_past_click;
                 }
-                return self.select_text_to_pointer(view_index, unit, Some(origin));
+                let selected = self.select_text_to_pointer(view_index, unit, Some(origin));
+                return selected || self.has_auto_scroll_room();
+            }
+            Mode::Dragging(Drag::Autoscroll { origin, .. }) => {
+                let is_past_deadzone = (origin.iter().zip([mouse_x, mouse_y]))
+                    .any(|(&from, to)| from.abs_diff(to) > AUTOSCROLL_DEADZONE_PX);
+                if let Mode::Dragging(Drag::Autoscroll {
+                    moved_past_deadzone,
+                    ..
+                }) = &mut self.mode
+                {
+                    *moved_past_deadzone |= is_past_deadzone;
+                }
+                return true;
             }
             Mode::Dragging(Drag::Field { view_index }) => {
                 let view = self.get_view_mut(view_index);
@@ -462,6 +478,14 @@ impl Shell {
         if let Mode::Captured(capture) = &mut self.mode {
             return capture.apply_mouse_button(button, is_pressed);
         }
+        if let Mode::Dragging(Drag::Autoscroll {
+            moved_past_deadzone,
+            ..
+        }) = self.mode
+        {
+            let ends = is_pressed || (button == MouseButton::Middle && moved_past_deadzone);
+            return ends && self.end_autoscroll();
+        }
         if is_pressed && button != MouseButton::Left {
             self.clicks = None;
         }
@@ -472,7 +496,9 @@ impl Shell {
                 true
             }
             (MouseButton::Left, false) => self.end_drag(),
-            (MouseButton::Middle, true) => self.close_tab_under_pointer(window_w, window_h),
+            (MouseButton::Middle, true) => {
+                self.close_tab_under_pointer(window_w, window_h) || self.start_autoscroll()
+            }
             _ => false,
         }
     }
@@ -490,6 +516,9 @@ impl Shell {
     pub fn scroll(&mut self, delta: MouseScrollDelta) -> bool {
         if let Mode::Captured(capture) = &mut self.mode {
             return capture.record_wheel(delta, SCROLL_LINES_PER_NOTCH * self.scroll_line_px);
+        }
+        if self.end_autoscroll() {
+            return true;
         }
         let shell_hot_id = self.find_shell_hot_id();
         let Some(index) = self
@@ -522,6 +551,9 @@ impl Shell {
             let text = event.text.as_deref().unwrap_or_default();
             let is_typed = !event.repeat && capture.record_text(text);
             return capture.apply_key(event.physical_key, true, event.repeat) || is_typed;
+        }
+        if event.logical_key == Key::Named(NamedKey::Escape) && self.end_autoscroll() {
+            return true;
         }
         let is_shortcut = self.modifiers.control_key() && !self.modifiers.alt_key();
         if !event.repeat && is_shortcut && is_letter_key(event, "c", KeyCode::KeyC) {
@@ -805,21 +837,43 @@ impl Shell {
                 .is_some_and(|capture| capture.has_pending_wheel() || capture.has_typed_text())
     }
 
-    fn has_edge_scroll_room(&self) -> bool {
-        let Mode::Dragging(Drag::Text {
-            view_index: Some(index),
-            has_moved: true,
-            ..
-        }) = self.mode
-        else {
+    fn has_auto_scroll_room(&self) -> bool {
+        let Some(AutoScroll { view_index, speed }) = self.find_auto_scroll() else {
             return false;
         };
-        let speed = self.calculate_edge_scroll_speed(index);
-        self.get_tab().views.get(index).is_some_and(|view| {
+        self.get_tab().views.get(view_index).is_some_and(|view| {
             let scroll_y = view.input.scroll_y;
             (speed < 0.0 && scroll_y > 0)
                 || (speed > 0.0 && scroll_y < view.calculate_max_scroll_y())
         })
+    }
+
+    fn find_auto_scroll(&self) -> Option<AutoScroll> {
+        let auto_scroll = match self.mode {
+            Mode::Dragging(Drag::Text {
+                view_index: Some(view_index),
+                has_moved: true,
+                ..
+            }) => AutoScroll {
+                view_index,
+                speed: self.calculate_edge_scroll_speed(view_index),
+            },
+            Mode::Dragging(Drag::Autoscroll {
+                view_index, origin, ..
+            }) => AutoScroll {
+                view_index,
+                speed: self.calculate_middle_scroll_speed(origin),
+            },
+            _ => return None,
+        };
+        (auto_scroll.speed != 0.0).then_some(auto_scroll)
+    }
+
+    fn calculate_middle_scroll_speed(&self, origin: [i16; 2]) -> f64 {
+        let distance = i32::from(self.input.mouse_y) - i32::from(origin[1]);
+        let past_deadzone = (distance.abs() - i32::from(AUTOSCROLL_DEADZONE_PX)).max(0);
+        let speed = f64::from(past_deadzone).powf(AUTOSCROLL_EXPONENT) * AUTOSCROLL_SPEED_FACTOR;
+        f64::from(distance.signum()) * speed
     }
 
     fn calculate_edge_scroll_speed(&self, index: usize) -> f64 {
@@ -983,6 +1037,10 @@ impl Shell {
             .find_inspected_element()
             .filter(|_| devtools.is_showing(DevToolsTab::Elements));
         let pointer_view = self.find_pointer_view(self.shell_hot_id);
+        let autoscroll_origin = match self.mode {
+            Mode::Dragging(Drag::Autoscroll { origin, .. }) => Some(origin),
+            _ => None,
+        };
 
         let mut ui = self
             .shell_solver
@@ -1054,6 +1112,9 @@ impl Shell {
             }
             if menu_visible {
                 ui.overlay_at(BAR_PADDING_X.into(), BAR_HEIGHT.into(), write_menu);
+            }
+            if let Some(origin) = autoscroll_origin {
+                write_autoscroll_ring(ui, origin);
             }
         });
     }
@@ -1170,6 +1231,42 @@ impl Shell {
         self.apply_shell_action(close_id, window_w, window_h);
         self.input.pending_shell_change = true;
         true
+    }
+
+    fn start_autoscroll(&mut self) -> bool {
+        let Some(index) = self.find_pointer_view(self.find_shell_hot_id()) else {
+            return false;
+        };
+        let is_free = matches!(self.mode, Mode::Idle | Mode::EditingAddress { .. });
+        if !is_free || self.get_view(index).calculate_max_scroll_y() == 0 {
+            return false;
+        }
+        self.mode = Mode::Dragging(Drag::Autoscroll {
+            view_index: index,
+            origin: [self.input.mouse_x, self.input.mouse_y],
+            moved_past_deadzone: false,
+        });
+        true
+    }
+
+    fn end_autoscroll(&mut self) -> bool {
+        let is_autoscroll = matches!(self.mode, Mode::Dragging(Drag::Autoscroll { .. }));
+        if is_autoscroll {
+            self.mode = Mode::Idle;
+        }
+        is_autoscroll
+    }
+
+    fn end_lost_autoscroll(&mut self) {
+        if let Mode::Dragging(Drag::Autoscroll { view_index, .. }) = self.mode
+            && !self
+                .get_tab()
+                .views
+                .get(view_index)
+                .is_some_and(|view| view.calculate_max_scroll_y() > 0)
+        {
+            self.mode = Mode::Idle;
+        }
     }
 
     fn end_drag(&mut self) -> bool {
@@ -1700,7 +1797,7 @@ impl Shell {
         if shell_hot_id != 0
             || matches!(
                 self.mode,
-                Mode::Dragging(Drag::Divider(_) | Drag::Scrollbar { .. })
+                Mode::Dragging(Drag::Divider(_) | Drag::Scrollbar { .. } | Drag::Autoscroll { .. })
             )
         {
             return None;
@@ -1761,6 +1858,16 @@ impl Shell {
                 is_dragging: true, ..
             } => return CursorIcon::Text,
             Mode::Dragging(Drag::Scrollbar { .. }) => return CursorIcon::Default,
+            Mode::Dragging(Drag::Autoscroll { origin, .. }) => {
+                let speed = self.calculate_middle_scroll_speed(origin);
+                return if speed < 0.0 {
+                    CursorIcon::NResize
+                } else if speed > 0.0 {
+                    CursorIcon::SResize
+                } else {
+                    CursorIcon::NsResize
+                };
+            }
             _ => self.shell_hot_id,
         };
         match hot_id {
@@ -1881,6 +1988,11 @@ enum Drag {
     Field {
         view_index: usize,
     },
+    Autoscroll {
+        view_index: usize,
+        origin: [i16; 2],
+        moved_past_deadzone: bool,
+    },
 }
 
 #[derive(Copy, Clone)]
@@ -1901,6 +2013,11 @@ impl ClickSeries {
         (self.position.iter().zip(position))
             .all(|(&from, to)| from.abs_diff(to) <= MULTI_CLICK_DISTANCE_PX)
     }
+}
+
+struct AutoScroll {
+    view_index: usize,
+    speed: f64,
 }
 
 struct WindowInput {
@@ -2174,6 +2291,28 @@ fn write_active_border(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect) {
         .border(ui.theme.primary, 1);
     ui.overlay_at(rect.min_x, rect.min_y, |ui| {
         ui.node(border);
+    });
+}
+
+fn write_autoscroll_ring(ui: &mut Ui<&mut LayoutSolver>, origin: [i16; 2]) {
+    let color = ui.theme.text;
+    let ring = Style::new()
+        .center_main()
+        .center_cross()
+        .w(AUTOSCROLL_RING_PX)
+        .h(AUTOSCROLL_RING_PX)
+        .radius(AUTOSCROLL_RING_PX / 2)
+        .border(color, 2);
+    let dot = Style::new()
+        .w(AUTOSCROLL_DOT_PX)
+        .h(AUTOSCROLL_DOT_PX)
+        .radius(AUTOSCROLL_DOT_PX / 2)
+        .bg(color);
+    let [x, y] = origin.map(|value| i32::from(value) - i32::from(AUTOSCROLL_RING_PX / 2));
+    ui.overlay_at(x, y, |ui| {
+        ui.container(ring, |ui| {
+            ui.node(dot);
+        });
     });
 }
 
@@ -2759,6 +2898,36 @@ mod tests {
         assert_eq!(view.input.scroll_y, view.calculate_max_scroll_y());
         let copied = shell.collect_text_to_copy().unwrap();
         assert!(copied.trim_end().ends_with(&last_line), "{copied}");
+    }
+
+    // Catches a middle press that starts no autoscroll on a scrollable pane, a release inside the dead zone that ends it, a pointer past the dead zone that scrolls nothing or keeps the cursor of the dead zone, and a left press that ends it and still clicks the page or starts a selection.
+    #[test]
+    fn a_middle_press_scrolls_its_pane_past_the_dead_zone_until_the_next_press() {
+        let mut shell = open_licenses_panes(0);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let press_middle = |shell: &mut Shell, is_pressed| {
+            shell.apply_mouse_button(MouseButton::Middle, is_pressed, Instant::now(), 1280, 800)
+        };
+        shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+        assert!(press_middle(&mut shell, true));
+        assert!(!press_middle(&mut shell, false));
+        shell.record_pointer(PhysicalPosition::new(640.0, 500.0));
+        let mut at = Instant::now();
+        for _ in 0..3 {
+            at += MAX_AUTO_SCROLL_STEP;
+            shell.step_auto_scroll(at);
+            assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::SResize);
+        }
+        let scroll_y = shell.get_view(0).input.scroll_y;
+        assert!(scroll_y > 0);
+
+        press_left(&mut shell);
+        at += MAX_AUTO_SCROLL_STEP;
+        shell.step_auto_scroll(at);
+        assert_eq!(shell.get_view(0).input.scroll_y, scroll_y);
+        assert!(shell.input.clicked_view.is_none());
+        assert!(shell.get_view(0).input.selection.is_none());
     }
 
     // Catches a drop inside the body that opens a new tab where the pane under the pointer shows the home page.

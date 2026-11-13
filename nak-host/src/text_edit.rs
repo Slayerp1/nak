@@ -14,6 +14,8 @@ pub struct TextEdit {
     text: String,
     caret: usize,
     anchor: Option<usize>,
+    unit: TextUnit,
+    unit_origin: Range<usize>,
     scroll_x: i32,
     scroll_y: i32,
     follows_caret: bool,
@@ -31,6 +33,8 @@ impl TextEdit {
             text: text.to_owned(),
             caret: text.len(),
             anchor: Some(0),
+            unit: TextUnit::Char,
+            unit_origin: 0..0,
             scroll_x: 0,
             scroll_y: 0,
             follows_caret: true,
@@ -56,6 +60,10 @@ impl TextEdit {
 
     pub fn get_desired_x(&self) -> Option<i32> {
         self.desired_x
+    }
+
+    pub fn get_selection_unit(&self) -> TextUnit {
+        self.unit
     }
 
     pub fn is_multiline(&self) -> bool {
@@ -103,12 +111,14 @@ impl TextEdit {
             self.text.replace_range(.., text);
             self.caret = text.floor_char_boundary(self.caret);
             self.anchor = self.anchor.map(|anchor| text.floor_char_boundary(anchor));
+            self.unit = TextUnit::Char;
         }
     }
 
     pub fn select_all(&mut self) {
         self.anchor = Some(0);
         self.caret = self.text.len();
+        self.unit = TextUnit::Char;
     }
 
     pub fn get_selected_text(&self) -> Option<&str> {
@@ -170,6 +180,30 @@ impl TextEdit {
         self.desired_x = desired_x;
     }
 
+    pub fn place_caret_by_unit(&mut self, byte: usize, pressed_unit: Option<TextUnit>) {
+        let byte = self.text.floor_char_boundary(byte);
+        match pressed_unit {
+            Some(TextUnit::Char) => self.move_caret(byte, false),
+            Some(unit) => {
+                let origin = find_unit_range(&self.text, byte, unit);
+                self.select_range(origin.start, origin.end);
+                self.unit = unit;
+                self.unit_origin = origin;
+            }
+            None if self.unit == TextUnit::Char => self.move_caret(byte, true),
+            None => {
+                let target = find_unit_range(&self.text, byte, self.unit);
+                let origin = &self.unit_origin;
+                let [anchor, caret] = if target.start < origin.start {
+                    [origin.end, target.start]
+                } else {
+                    [origin.start, target.end.max(origin.end)]
+                };
+                self.select_range(anchor, caret);
+            }
+        }
+    }
+
     pub fn apply_key(
         &mut self,
         event: &KeyEvent,
@@ -228,6 +262,14 @@ impl TextEdit {
         self.caret = to;
         self.follows_caret = true;
         self.desired_x = None;
+        self.unit = TextUnit::Char;
+    }
+
+    fn select_range(&mut self, anchor: usize, caret: usize) {
+        self.anchor = Some(anchor);
+        self.caret = caret;
+        self.follows_caret = true;
+        self.desired_x = None;
     }
 
     fn delete_to(&mut self, find_end: fn(&str, usize) -> usize) {
@@ -242,6 +284,7 @@ impl TextEdit {
     fn replace(&mut self, range: Range<usize>, typed: &str) {
         self.caret = range.start + typed.len();
         self.anchor = None;
+        self.unit = TextUnit::Char;
         self.follows_caret = true;
         self.desired_x = None;
         self.has_changed |= !range.is_empty() || !typed.is_empty();

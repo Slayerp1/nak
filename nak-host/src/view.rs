@@ -26,7 +26,7 @@ use crate::sandbox::{
     GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, RenderFuel, SandboxTrap, verify_nak,
 };
 use crate::symbols::{FaultLookup, read_fault_symbol, spawn_symbol_fetch};
-use crate::text_edit::TextEdit;
+use crate::text_edit::{TextEdit, TextUnit};
 use nak_abi::{
     FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, FrameContext,
     GpuPrimitive, MAX_IMAGE_BYTES, NAK_FILE_SUFFIX, NakHeader, WireRequest, WireResponse,
@@ -301,17 +301,19 @@ impl View {
         &mut self,
         mouse_x: i32,
         mouse_y: i32,
-        extends_selection: bool,
+        pressed_unit: Option<TextUnit>,
     ) -> bool {
         let Some(field) = &mut self.input.field_edit else {
             return false;
         };
+        let unit = pressed_unit.unwrap_or(field.edit.get_selection_unit());
+        let picks_glyph_cell = unit != TextUnit::Char;
         let atlas = Atlas::new_empty();
-        let byte = self
-            .solver
-            .hit_test_input_byte(field.id, mouse_x, mouse_y, &atlas);
+        let byte =
+            self.solver
+                .hit_test_input_byte(field.id, mouse_x, mouse_y, picks_glyph_cell, &atlas);
         if let Some(byte) = byte {
-            field.edit.place_caret(byte, extends_selection);
+            field.edit.place_caret_by_unit(byte, pressed_unit);
         }
         byte.is_some()
     }

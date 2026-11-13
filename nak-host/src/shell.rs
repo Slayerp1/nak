@@ -368,11 +368,11 @@ impl Shell {
             }) => return self.select_text_to_pointer(view_index, unit, Some(origin)),
             Mode::Dragging(Drag::Field { view_index }) => {
                 let view = self.get_view_mut(view_index);
-                return view.place_field_caret(mouse_x.into(), mouse_y.into(), true);
+                return view.place_field_caret(mouse_x.into(), mouse_y.into(), None);
             }
             Mode::EditingAddress {
                 is_dragging: true, ..
-            } => return self.place_address_caret(true),
+            } => return self.place_address_caret(None),
             _ => {}
         }
         let reveal_changed = self.update_bar_reveal();
@@ -1044,7 +1044,7 @@ impl Shell {
             && let Mode::EditingAddress { is_dragging, .. } = &mut self.mode
         {
             *is_dragging = true;
-            self.place_address_caret(self.modifiers.shift_key());
+            self.place_address_caret((!self.modifiers.shift_key()).then_some(unit));
             return;
         }
         if matches!(self.mode, Mode::Idle) && self.select_text_to_pointer(None, unit, None) {
@@ -1074,9 +1074,9 @@ impl Shell {
             });
             self.focus_field(index, clicked_id);
             let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-            let extends_selection = self.modifiers.shift_key();
+            let pressed_unit = (!self.modifiers.shift_key()).then_some(unit);
             let view = self.get_view_mut(index);
-            if view.place_field_caret(mouse_x, mouse_y, extends_selection) {
+            if view.place_field_caret(mouse_x, mouse_y, pressed_unit) {
                 self.mode = Mode::Dragging(Drag::Field { view_index: index });
                 return;
             }
@@ -1411,20 +1411,22 @@ impl Shell {
         edit.apply_key(event, is_shortcut, extends_selection)
     }
 
-    fn place_address_caret(&mut self, extends_selection: bool) -> bool {
+    fn place_address_caret(&mut self, pressed_unit: Option<TextUnit>) -> bool {
         let address = id_idx(ADDRESS_ID_NAME, self.get_tab().active_view as u32);
+        let Mode::EditingAddress { edit, .. } = &mut self.mode else {
+            return false;
+        };
+        let unit = pressed_unit.unwrap_or(edit.get_selection_unit());
         let Some(byte) = self.shell_solver.hit_test_input_byte(
             address,
             self.input.mouse_x.into(),
             self.input.mouse_y.into(),
+            unit != TextUnit::Char,
             &Atlas::new_empty(),
         ) else {
             return false;
         };
-        let Some(edit) = self.get_address_edit_mut() else {
-            return false;
-        };
-        edit.place_caret(byte, extends_selection);
+        edit.place_caret_by_unit(byte, pressed_unit);
         true
     }
 
@@ -2568,6 +2570,62 @@ mod tests {
         shell.record_pointer(PhysicalPosition::new(f64::from(on_inter), f64::from(y)));
         let words = shell.collect_text_to_copy();
         assert_eq!(words.as_deref(), Some("Inter Project"));
+    }
+
+    // Catches an address that takes no word on a double click or misses its whole text on a triple click, a double click on the right half of the last letter of a word that selects the colon after it, a drag after a double click that drops the first word or extends by characters, and a Shift press after a double click that extends by characters.
+    #[test]
+    fn the_address_selects_by_word_and_line_and_a_drag_or_a_shift_press_extends_by_words() {
+        let mut shell = open_licenses_panes(0);
+        let address = id_idx(ADDRESS_ID_NAME, 0);
+        shell.apply_shell_action(address, 1280, 800);
+        FrameBuffers::new().draw(&mut shell);
+        let solver = &shell.shell_solver;
+        let elements = solver.elements();
+        let index = elements.iter().position(|element| element.id == address);
+        let element = elements[index.unwrap()];
+        let text = solver.get_element_text(index.unwrap());
+        let rect = solver.get_node_rect(index.unwrap());
+        let x_before = |pattern: &str| {
+            let before = &text[..text.find(pattern).unwrap()];
+            let width = measure_text_width(&Atlas::new_empty(), before, element.font_size);
+            rect.x + i32::from(element.padding[3]) + width
+        };
+        let on_about = x_before(":") - 1;
+        let in_about = x_before("bout") + 1;
+        let on_licenses = x_before("censes") + 1;
+        let y = rect.y + rect.h / 2;
+        let start = Instant::now();
+        let press_at = |shell: &mut Shell, x: i32, ms: u64| {
+            shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+            let now = start + Duration::from_millis(ms);
+            shell.apply_mouse_button(MouseButton::Left, true, now, 1280, 800);
+            let edit = shell.get_address_edit().unwrap();
+            edit.get_selected_text().map(str::to_owned)
+        };
+
+        for (ms, selected) in [
+            (0, None),
+            (100, Some("licenses")),
+            (200, Some("about:licenses")),
+        ] {
+            assert_eq!(press_at(&mut shell, on_licenses, ms).as_deref(), selected);
+            release_left(&mut shell);
+        }
+        press_at(&mut shell, on_about, 800);
+        release_left(&mut shell);
+        assert_eq!(
+            press_at(&mut shell, on_about, 900).as_deref(),
+            Some("about")
+        );
+        shell.record_pointer(PhysicalPosition::new(f64::from(on_licenses), f64::from(y)));
+        let edit = shell.get_address_edit().unwrap();
+        assert_eq!(edit.get_selected_text(), Some("about:licenses"));
+        release_left(&mut shell);
+        shell.record_modifiers(ModifiersState::SHIFT);
+        assert_eq!(
+            press_at(&mut shell, in_about, 1600).as_deref(),
+            Some("about")
+        );
     }
 
     // Catches a drop inside the body that opens a new tab where the pane under the pointer shows the home page.

@@ -1040,12 +1040,13 @@ impl LayoutSolver {
         })
     }
 
-    /// The byte of the text input `field_id` nearest to the pointer, on the last line that starts above it, with the scroll of the last solve.
+    /// The byte of the text input `field_id` nearest to the pointer, or the start of the glyph under it while `picks_glyph_cell` holds, on the last line that starts above it, with the scroll of the last solve.
     pub fn hit_test_input_byte(
         &self,
         field_id: u64,
         mouse_x: i32,
         mouse_y: i32,
+        picks_glyph_cell: bool,
         atlas: &impl FontAtlas,
     ) -> Option<usize> {
         let index = (0..self.count_solved_nodes()).find(|&index| {
@@ -1056,8 +1057,13 @@ impl LayoutSolver {
         self.for_each_visible_element_line(index, atlas, |line| {
             if byte.is_none() || line.top_y <= i64::from(mouse_y) {
                 let line_x = clamp_to_i32(i64::from(mouse_x) - line.start_x);
-                let offset =
-                    find_nearest_char_boundary(atlas, line.text, line.font_size, line_x, false);
+                let offset = find_nearest_char_boundary(
+                    atlas,
+                    line.text,
+                    line.font_size,
+                    line_x,
+                    picks_glyph_cell,
+                );
                 byte = Some(line.byte_offset + offset);
             }
         });

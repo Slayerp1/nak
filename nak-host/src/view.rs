@@ -466,6 +466,10 @@ impl View {
         self.input.scroll_y != scroll_y
     }
 
+    pub fn calculate_max_scroll_y(&self) -> i32 {
+        (self.content_h - self.view_h).max(0)
+    }
+
     pub fn calculate_scroll_thumb(&self) -> Option<ScrollThumb> {
         if self.content_h <= self.view_h || self.view_h <= SCROLL_THUMB_MIN_PX {
             return None;
@@ -709,8 +713,7 @@ impl View {
     }
 
     fn clamp_scroll_y(&mut self) {
-        let max_scroll_y = (self.content_h - self.view_h).max(0);
-        self.input.scroll_y = self.input.scroll_y.clamp(0, max_scroll_y);
+        self.input.scroll_y = self.input.scroll_y.clamp(0, self.calculate_max_scroll_y());
     }
 
     fn format_location(&self, pc: u32) -> String {

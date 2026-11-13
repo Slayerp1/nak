@@ -278,6 +278,7 @@ impl App {
         #[cfg_attr(target_os = "linux", expect(unused_variables))] is_redraw: bool,
     ) -> Result<(), String> {
         let frame_started = Instant::now();
+        self.shell.step_auto_scroll(frame_started);
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
         };

@@ -70,6 +70,9 @@ const MENU_GAP: u16 = 2;
 const NO_POINTER: i16 = -1;
 const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
 const MULTI_CLICK_DISTANCE_PX: u16 = 4;
+const EDGE_SCROLL_BELT_PX: u16 = 20;
+const EDGE_SCROLL_SPEED_PER_PX: f64 = 20.0;
+const MAX_AUTO_SCROLL_STEP: Duration = Duration::from_millis(50);
 const SCROLL_FONT_PX: u16 = 16;
 const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
 const SHELL_PRIMITIVES: usize = 16384;
@@ -145,6 +148,8 @@ pub struct Shell {
     body_rect: ClipRect,
     shell_selection: Option<TextSelection>,
     clicks: Option<ClickSeries>,
+    auto_scrolled_at: Option<Instant>,
+    has_auto_scrolled: bool,
     scroll_line_px: f32,
     load_sender: Sender<LoadResult>,
     loads: Receiver<LoadResult>,
@@ -180,6 +185,8 @@ impl Shell {
             body_rect: ClipRect::default(),
             shell_selection: None,
             clicks: None,
+            auto_scrolled_at: None,
+            has_auto_scrolled: false,
             scroll_line_px: Atlas::new_empty().line_height(SCROLL_FONT_PX) as f32,
             load_sender,
             loads,
@@ -232,7 +239,9 @@ impl Shell {
     }
 
     pub fn has_redraw_request(&self) -> bool {
-        (0..self.get_tab().views.len()).any(|index| self.honors_redraw(index))
+        self.has_auto_scrolled
+            || self.has_edge_scroll_room()
+            || (0..self.get_tab().views.len()).any(|index| self.honors_redraw(index))
     }
 
     pub fn has_capture(&self) -> bool {
@@ -246,6 +255,37 @@ impl Shell {
     pub fn render_opening_frame(&mut self, window_w: u32, window_h: u32) {
         let index = self.get_tab().active_view;
         self.render_view_opening_frame(index, window_w, window_h);
+    }
+
+    pub fn step_auto_scroll(&mut self, now: Instant) {
+        self.has_auto_scrolled = false;
+        let Mode::Dragging(Drag::Text {
+            view_index: Some(index),
+            unit,
+            origin,
+            has_moved: true,
+        }) = self.mode
+        else {
+            self.auto_scrolled_at = None;
+            return;
+        };
+        let speed = self.calculate_edge_scroll_speed(index);
+        if speed == 0.0 {
+            self.auto_scrolled_at = None;
+            return;
+        }
+        self.select_text_to_pointer(Some(index), unit, Some(origin));
+        let elapsed = self.auto_scrolled_at.map_or(Duration::ZERO, |previous| {
+            now.duration_since(previous).min(MAX_AUTO_SCROLL_STEP)
+        });
+        self.auto_scrolled_at = Some(now);
+        let Some(view) = self.get_tab_mut().views.get_mut(index) else {
+            return;
+        };
+        view.input.scroll_remainder += speed * elapsed.as_secs_f64();
+        let whole = view.input.scroll_remainder.trunc();
+        view.input.scroll_remainder -= whole;
+        self.has_auto_scrolled = view.scroll_by(-(whole as i32));
     }
 
     pub fn render_frame(&mut self, slot: &mut FrameSlot<'_>) -> Result<ShellFrame, String> {
@@ -365,7 +405,16 @@ impl Shell {
                 view_index,
                 unit,
                 origin,
-            }) => return self.select_text_to_pointer(view_index, unit, Some(origin)),
+                ..
+            }) => {
+                let is_past_click = self
+                    .clicks
+                    .is_none_or(|clicks| !clicks.is_near([mouse_x, mouse_y]));
+                if let Mode::Dragging(Drag::Text { has_moved, .. }) = &mut self.mode {
+                    *has_moved |= is_past_click;
+                }
+                return self.select_text_to_pointer(view_index, unit, Some(origin));
+            }
             Mode::Dragging(Drag::Field { view_index }) => {
                 let view = self.get_view_mut(view_index);
                 return view.place_field_caret(mouse_x.into(), mouse_y.into(), None);
@@ -381,9 +430,13 @@ impl Shell {
     }
 
     pub fn record_pointer_left(&mut self) -> bool {
-        if let Mode::Captured(capture) = &mut self.mode {
-            capture.hidden_pointer = [NO_POINTER, NO_POINTER];
-            return false;
+        match &mut self.mode {
+            Mode::Captured(capture) => {
+                capture.hidden_pointer = [NO_POINTER, NO_POINTER];
+                return false;
+            }
+            Mode::Dragging(_) => return false,
+            _ => {}
         }
         self.input.mouse_x = NO_POINTER;
         self.input.mouse_y = NO_POINTER;
@@ -752,6 +805,32 @@ impl Shell {
                 .is_some_and(|capture| capture.has_pending_wheel() || capture.has_typed_text())
     }
 
+    fn has_edge_scroll_room(&self) -> bool {
+        let Mode::Dragging(Drag::Text {
+            view_index: Some(index),
+            has_moved: true,
+            ..
+        }) = self.mode
+        else {
+            return false;
+        };
+        let speed = self.calculate_edge_scroll_speed(index);
+        self.get_tab().views.get(index).is_some_and(|view| {
+            let scroll_y = view.input.scroll_y;
+            (speed < 0.0 && scroll_y > 0)
+                || (speed > 0.0 && scroll_y < view.calculate_max_scroll_y())
+        })
+    }
+
+    fn calculate_edge_scroll_speed(&self, index: usize) -> f64 {
+        let rect = self.calculate_view_rects()[index];
+        let mouse_y = i32::from(self.input.mouse_y);
+        let belt = i32::from(EDGE_SCROLL_BELT_PX);
+        let below = (mouse_y - (rect.max_y - belt)).max(0);
+        let above = (rect.min_y + belt - mouse_y).max(0);
+        f64::from(below - above) * EDGE_SCROLL_SPEED_PER_PX
+    }
+
     fn apply_shell_action(&mut self, id: u64, window_w: u32, window_h: u32) -> bool {
         if id != MENU {
             self.menu_visible = false;
@@ -1006,8 +1085,7 @@ impl Shell {
         let unit = match self.clicks {
             Some(clicks)
                 if now.duration_since(clicks.pressed) < MULTI_CLICK_TIME
-                    && (clicks.position.iter().zip(position))
-                        .all(|(&from, to)| from.abs_diff(to) <= MULTI_CLICK_DISTANCE_PX) =>
+                    && clicks.is_near(position) =>
             {
                 match clicks.unit {
                     TextUnit::Char => TextUnit::Word,
@@ -1490,6 +1568,7 @@ impl Shell {
                 view_index,
                 unit,
                 origin: target,
+                has_moved: extends_selection,
             });
         } else if current == selection {
             return false;
@@ -1797,6 +1876,7 @@ enum Drag {
         view_index: Option<usize>,
         unit: TextUnit,
         origin: [TextPos; 2],
+        has_moved: bool,
     },
     Field {
         view_index: usize,
@@ -1814,6 +1894,13 @@ struct ClickSeries {
     pressed: Instant,
     position: [i16; 2],
     unit: TextUnit,
+}
+
+impl ClickSeries {
+    fn is_near(&self, position: [i16; 2]) -> bool {
+        (self.position.iter().zip(position))
+            .all(|(&from, to)| from.abs_diff(to) <= MULTI_CLICK_DISTANCE_PX)
+    }
 }
 
 struct WindowInput {
@@ -2626,6 +2713,52 @@ mod tests {
             press_at(&mut shell, in_about, 1600).as_deref(),
             Some("about")
         );
+    }
+
+    // Catches a press in the belt that scrolls before the pointer moves, and an edge scroll that fails to start, runs on past the end, or stops one frame early and leaves the last lines out of the selection.
+    #[test]
+    fn a_text_drag_into_the_bottom_belt_scrolls_to_the_end_and_selects_the_last_line() {
+        let mut shell = open_licenses_panes(0);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let pane = shell.calculate_view_rects()[0];
+        let solver = shell.get_view(0).get_solver();
+        let index = (0..solver.elements().len())
+            .find(|&index| solver.get_element_text(index).starts_with("Copyright"))
+            .unwrap();
+        let rect = solver.get_node_rect(index);
+        let text = solver.get_element_text(index).trim_end();
+        let last_line = text.lines().last().unwrap().to_owned();
+        let move_to = |shell: &mut Shell, y: i32| {
+            shell.record_pointer(PhysicalPosition::new(f64::from(rect.x + 10), f64::from(y)));
+        };
+        let mut at = Instant::now();
+
+        move_to(&mut shell, pane.max_y - 10);
+        press_left(&mut shell);
+        for _ in 0..2 {
+            at += MAX_AUTO_SCROLL_STEP;
+            shell.step_auto_scroll(at);
+        }
+        assert!(!shell.has_redraw_request());
+        assert_eq!(shell.get_view(0).input.scroll_y, 0);
+        release_left(&mut shell);
+
+        move_to(&mut shell, rect.y + 4);
+        press_left(&mut shell);
+        move_to(&mut shell, pane.max_y + 4000);
+        let mut steps = 0;
+        while shell.has_redraw_request() {
+            assert!(steps < 100, "the edge scroll never stops");
+            steps += 1;
+            at += MAX_AUTO_SCROLL_STEP;
+            shell.step_auto_scroll(at);
+            buffers.draw(&mut shell);
+        }
+        let view = shell.get_view(0);
+        assert_eq!(view.input.scroll_y, view.calculate_max_scroll_y());
+        let copied = shell.collect_text_to_copy().unwrap();
+        assert!(copied.trim_end().ends_with(&last_line), "{copied}");
     }
 
     // Catches a drop inside the body that opens a new tab where the pane under the pointer shows the home page.

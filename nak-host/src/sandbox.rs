@@ -170,6 +170,28 @@ impl NakInstance {
 
     /// The first call runs under `MAX_FIRST_FRAME_INSTRUCTIONS` and every later call under `MAX_FRAME_INSTRUCTIONS`.
     pub fn run_render(&mut self, ctx: FrameContext) -> Result<RenderFuel, GuestFault> {
+        self.run_render_with(ctx, Cpu::call)
+    }
+
+    pub fn write_text_input(&mut self, address: u32, text: &str) {
+        let header = (text.len() as u32).to_le_bytes();
+        let bytes_address = address + TEXT_INPUT_HEADER_BYTES as u32;
+        // @INVARIANT Pass 0 of the last frame checked the whole buffer at address inside .data + .bss or the heap, and text fits its capacity
+        self.mem
+            .store(address, header)
+            .and_then(|()| self.mem.store_bytes(bytes_address, text.as_bytes()))
+            .expect("the text fits the buffer Pass 0 checked");
+    }
+
+    pub fn view(&self) -> GuestArena<'_> {
+        self.mem.view()
+    }
+
+    fn run_render_with(
+        &mut self,
+        ctx: FrameContext,
+        call_guest: impl FnOnce(&mut Cpu, &mut MmuSandbox, u32, u32) -> Result<u32, GuestFault>,
+    ) -> Result<RenderFuel, GuestFault> {
         if let Some(fault) = self.fault {
             cold_path();
             return Err(fault);
@@ -206,32 +228,21 @@ impl NakInstance {
             MAX_FIRST_FRAME_INSTRUCTIONS
         };
         self.has_rendered = true;
-        let result = self
-            .cpu
-            .call(&mut self.mem, l.frame_arena_offset, instruction_limit)
-            .map(|instructions| RenderFuel {
-                instructions,
-                instruction_limit,
-            });
+        let result = call_guest(
+            &mut self.cpu,
+            &mut self.mem,
+            l.frame_arena_offset,
+            instruction_limit,
+        )
+        .map(|instructions| RenderFuel {
+            instructions,
+            instruction_limit,
+        });
         if let Err(fault) = result {
             cold_path();
             self.fault = Some(fault);
         }
         result
-    }
-
-    pub fn write_text_input(&mut self, address: u32, text: &str) {
-        let header = (text.len() as u32).to_le_bytes();
-        let bytes_address = address + TEXT_INPUT_HEADER_BYTES as u32;
-        // @INVARIANT Pass 0 of the last frame checked the whole buffer at address inside .data + .bss or the heap, and text fits its capacity
-        self.mem
-            .store(address, header)
-            .and_then(|()| self.mem.store_bytes(bytes_address, text.as_bytes()))
-            .expect("the text fits the buffer Pass 0 checked");
-    }
-
-    pub fn view(&self) -> GuestArena<'_> {
-        self.mem.view()
     }
 }
 

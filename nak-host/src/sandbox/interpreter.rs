@@ -49,10 +49,7 @@ impl Cpu {
         a0: u32,
         fuel: u32,
     ) -> Result<u32, GuestFault> {
-        self.regs = [0; 32];
-        self.regs[RA] = RETURN_SENTINEL_PC;
-        self.regs[SP] = mem.layout.stack_top;
-        self.regs[A0] = a0;
+        self.reset_registers(mem, a0);
         let entry_pc = mem.layout.entry_pc;
         self.resume(mem, entry_pc, fuel, fuel)
     }
@@ -87,6 +84,13 @@ impl Cpu {
                 }
             }
         }
+    }
+
+    pub(super) fn reset_registers(&mut self, mem: &MmuSandbox, a0: u32) {
+        self.regs = [0; 32];
+        self.regs[RA] = RETURN_SENTINEL_PC;
+        self.regs[SP] = mem.layout.stack_top;
+        self.regs[A0] = a0;
     }
 
     #[inline(always)]
@@ -253,46 +257,46 @@ impl Cpu {
     }
 }
 
-const fn rd(insn: u32) -> usize {
+pub(super) const fn rd(insn: u32) -> usize {
     ((insn >> 7) & 31) as usize
 }
 
-const fn rs1(insn: u32) -> usize {
+pub(super) const fn rs1(insn: u32) -> usize {
     ((insn >> 15) & 31) as usize
 }
 
-const fn rs2(insn: u32) -> usize {
+pub(super) const fn rs2(insn: u32) -> usize {
     ((insn >> 20) & 31) as usize
 }
 
-const fn funct3(insn: u32) -> u32 {
+pub(super) const fn funct3(insn: u32) -> u32 {
     (insn >> 12) & 7
 }
 
-const fn funct7(insn: u32) -> u32 {
+pub(super) const fn funct7(insn: u32) -> u32 {
     insn >> 25
 }
 
-const fn imm_i(insn: u32) -> u32 {
+pub(super) const fn imm_i(insn: u32) -> u32 {
     ((insn as i32) >> 20) as u32
 }
 
-const fn imm_s(insn: u32) -> u32 {
+pub(super) const fn imm_s(insn: u32) -> u32 {
     (((insn as i32) >> 20) as u32 & !31) | ((insn >> 7) & 31)
 }
 
-const fn imm_b(insn: u32) -> u32 {
+pub(super) const fn imm_b(insn: u32) -> u32 {
     (((insn as i32) >> 19) as u32 & !0xFFF)
         | ((insn << 4) & 0x800)
         | ((insn >> 20) & 0x7E0)
         | ((insn >> 7) & 0x1E)
 }
 
-const fn imm_u(insn: u32) -> u32 {
+pub(super) const fn imm_u(insn: u32) -> u32 {
     insn & 0xFFFF_F000
 }
 
-const fn imm_j(insn: u32) -> u32 {
+pub(super) const fn imm_j(insn: u32) -> u32 {
     (((insn as i32) >> 11) as u32 & !0xF_FFFF)
         | (insn & 0xF_F000)
         | ((insn >> 9) & 0x800)
@@ -328,27 +332,6 @@ mod tests {
     use super::*;
     use crate::measure::measure;
     use crate::sandbox::test_support::*;
-    use crate::sandbox::verify_nak;
-
-    fn load_program(code: &[u32]) -> (MmuSandbox, Cpu) {
-        let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
-        let image = signed_image(test_header(bytes.len() as u32, 0, 0), &bytes);
-        let nak = verify_nak(&image).unwrap();
-        (MmuSandbox::new(&nak).unwrap(), Cpu::new(&nak))
-    }
-
-    fn run_program(code: &[u32], fuel: u32) -> (Cpu, Result<u32, GuestFault>) {
-        let (mut mem, mut cpu) = load_program(code);
-        let a0 = mem.layout.frame_arena_offset;
-        let result = cpu.call(&mut mem, a0, fuel);
-        (cpu, result)
-    }
-
-    fn li(rd: usize, value: u32) -> [u32; 2] {
-        let lo = ((value & 0xFFF) as i32) << 20 >> 20;
-        let hi = value.wrapping_sub(lo as u32) >> 12;
-        [u(LUI, rd, hi), i(ADDI, rd, rd, lo)]
-    }
 
     /// The slowest of the three interpreter loops times 0.016 s sizes `MAX_FRAME_INSTRUCTIONS`.
     fn measure_program(name: &str, program: &[u32]) {
@@ -494,7 +477,7 @@ mod tests {
             ret(),
         ];
         let len = p1.len() as u32;
-        let (cpu, result) = run_program(&p1, len);
+        let GuestRun { result, regs, .. } = run_program(&p1, len);
         assert_eq!(result, Ok(len), "fuel == instruction count must suffice");
         let expected = [
             (A0, 0x8000_0000, "i32::MIN / -1"),
@@ -523,10 +506,10 @@ mod tests {
             (T4, 0, "SLTU is unsigned"),
         ];
         for (reg, value, name) in expected {
-            assert_eq!(cpu.regs[reg], value, "{name}");
+            assert_eq!(regs[reg], value, "{name}");
         }
         assert_eq!(
-            run_program(&p1, len - 1).1,
+            run_program(&p1, len - 1).result,
             Err(GuestFault {
                 pc: pc(len - 1),
                 trap: SandboxTrap::OutOfFuel {
@@ -577,7 +560,7 @@ mod tests {
             ret(),
         ];
         let len = p1b.len() as u32;
-        let (cpu, result) = run_program(&p1b, len);
+        let GuestRun { result, regs, .. } = run_program(&p1b, len);
         assert_eq!(result, Ok(len - 2), "BLT and BGEU skip their markers");
         let expected = [
             (A0, 2, "SLL masks the shift amount to 5 bits"),
@@ -602,7 +585,7 @@ mod tests {
             (S0, 6, "BLT/BGE are signed, BLTU/BGEU unsigned"),
         ];
         for (reg, value, name) in expected {
-            assert_eq!(cpu.regs[reg], value, "{name}");
+            assert_eq!(regs[reg], value, "{name}");
         }
 
         // `jalr ra, ra, 12` must read `ra` before writing it: the wrong order jumps to 0x1018.
@@ -614,9 +597,9 @@ mod tests {
             i(ADDI, A0, RA, 0),
             i(JALR, ZERO, S0, 0),
         ];
-        let (cpu, result) = run_program(&p2, 100);
+        let GuestRun { result, regs, .. } = run_program(&p2, 100);
         assert_eq!(result, Ok(5), "the UNIMP word is jumped over");
-        assert_eq!(cpu.regs[A0], pc(3), "link register of jalr ra, ra, 12");
+        assert_eq!(regs[A0], pc(3), "link register of jalr ra, ra, 12");
 
         use SandboxTrap::*;
         let fault = |index: u32, trap: SandboxTrap| {
@@ -684,7 +667,7 @@ mod tests {
             ),
         ];
         for (name, code, expected) in traps {
-            assert_eq!(run_program(&code, 1_000).1, expected, "{name}");
+            assert_eq!(run_program(&code, 1_000).result, expected, "{name}");
         }
     }
 }

@@ -1,14 +1,24 @@
 use core::arch::naked_asm;
 use core::cell::Cell;
+use core::mem::offset_of;
 use core::ptr::NonNull;
 use std::io;
 
+use super::interpreter::{Cpu, funct3, funct7, imm_b, imm_i, imm_j, imm_s, imm_u, rd, rs1, rs2};
 use super::os::{self, native_code};
-use super::{MmuSandbox, TOTAL_RESERVE_BYTES};
-use nak_abi::OS_PAGE_BYTES;
+use super::{GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES, VerifiedNak};
+use nak_abi::{ARENA_CODE_OFFSET, OS_PAGE_BYTES};
+use x86_64::{Encoder, GuestRegister};
 
+mod x86_64;
+
+// @INVARIANT Every normal exit ends with `mov eax, pc`, which clears the upper half of `rax`, so the all ones value comes only from the fault handler
 pub(super) const FAULT_EXIT_PC: u64 = u64::MAX;
 const REGISTER_BLOCK_BYTES: usize = 128;
+const PAGE_BYTES: usize = OS_PAGE_BYTES as usize;
+const MAX_NATIVE_CODE_BYTES: usize = 1 << 30;
+// @INVARIANT `jump_through_table` reads `count` at entry + 4 and scales the index by 8
+const _: () = assert!(offset_of!(TableEntry, count) == 4 && size_of::<TableEntry>() == 8);
 
 thread_local! {
     static NATIVE_RUN: Cell<Option<NativeRun>> = const { Cell::new(None) };
@@ -17,39 +27,77 @@ thread_local! {
 pub(super) struct NativeCode {
     base: NonNull<u8>,
     len: usize,
+    code_bytes: usize,
+    table_offset: usize,
+    table_len: usize,
     epilogue: usize,
 }
 
 impl NativeCode {
-    pub(super) fn new(code: &[u8], epilogue: usize) -> io::Result<Self> {
+    pub(super) fn new(image: &VerifiedNak<'_>) -> io::Result<Self> {
         if !native_code::install_fault_handler() {
             return Err(io::Error::other(
                 "the native code fault handler is not installed",
             ));
         }
-        let len = code.len().next_multiple_of(OS_PAGE_BYTES as usize);
+        let translator = Translator::translate(image);
+        let code = translator.encoder.get_code();
+        // @SECURITY Every rel32 jump and every `rip` relative reference must reach across the whole region
+        if code.len() > MAX_NATIVE_CODE_BYTES {
+            return Err(io::Error::other("the native code exceeds 1 GB"));
+        }
+        let table = translator.entries.as_slice();
+        let code_bytes = code.len().next_multiple_of(PAGE_BYTES);
+        let table_offset = calculate_table_offset(code.len());
+        let table_bytes = size_of_val(table).next_multiple_of(PAGE_BYTES);
         let native = Self {
-            base: os::reserve(len)?,
-            len,
-            epilogue,
+            base: os::reserve(table_offset + table_bytes)?,
+            len: table_offset + table_bytes,
+            code_bytes,
+            table_offset,
+            table_len: table.len(),
+            epilogue: translator.epilogue,
         };
-        // @SAFETY The commit, the copy and the protection stay inside the `len` bytes just reserved, and `code.len() <= len`
+        // @SAFETY Code and table stay inside the reservation just made, the code below `code_bytes` and the table from `table_offset`, with the guard page between them left reserved
         unsafe {
-            os::commit_rw(native.base.as_ptr(), len)?;
-            native
-                .base
-                .as_ptr()
-                .copy_from_nonoverlapping(code.as_ptr(), code.len());
-            native_code::protect_executable(native.base.as_ptr(), len)?;
+            let base = native.base.as_ptr();
+            os::commit_rw(base, code_bytes)?;
+            base.copy_from_nonoverlapping(code.as_ptr(), code.len());
+            native_code::protect_executable(base, code_bytes)?;
+            let table_start = base.add(table_offset);
+            os::commit_rw(table_start, table_bytes)?;
+            table_start.copy_from_nonoverlapping(table.as_ptr().cast(), size_of_val(table));
+            os::protect_readonly(table_start, table_bytes)?;
         }
         Ok(native)
+    }
+
+    pub(super) fn call(
+        &self,
+        cpu: &mut Cpu,
+        mem: &mut MmuSandbox,
+        a0: u32,
+        fuel: u32,
+    ) -> Result<u32, GuestFault> {
+        cpu.reset_registers(mem, a0);
+        let mut native_fuel = i64::from(fuel);
+        let exit = self.run(&mut cpu.regs, &mut native_fuel, mem);
+        if exit.pc == FAULT_EXIT_PC {
+            return self.recover_from_fault(cpu, mem, exit.fault_ip, fuel);
+        }
+        let pc = exit.pc as u32;
+        let count = self.get_table()[((pc - ARENA_CODE_OFFSET) / 4) as usize].count;
+        // @INVARIANT Every exit has charged the whole block of `pc`, so adding back the instructions from `pc` to the block end gives the fuel left before `pc`
+        let remaining = u32::try_from(native_fuel + i64::from(count))
+            .expect("the native code hands back fuel inside the budget of the call");
+        cpu.resume(mem, pc, remaining, fuel)
     }
 
     fn run(&self, regs: &mut [u32; 32], fuel: &mut i64, mem: &mut MmuSandbox) -> NativeExit {
         let code_start = self.base.as_ptr().addr();
         NATIVE_RUN.set(Some(NativeRun {
             code_start,
-            code_len: self.len,
+            code_bytes: self.code_bytes,
             reservation_start: mem.alloc_base.as_ptr().addr(),
             epilogue: code_start + self.epilogue,
         }));
@@ -58,6 +106,45 @@ impl NativeCode {
             unsafe { enter_native_code(regs, fuel, mem.arena_base.as_ptr(), self.base.as_ptr()) };
         NATIVE_RUN.set(None);
         exit
+    }
+
+    fn recover_from_fault(
+        &self,
+        cpu: &mut Cpu,
+        mem: &mut MmuSandbox,
+        fault_ip: u64,
+        fuel: u32,
+    ) -> Result<u32, GuestFault> {
+        if let Some(index) = self.find_fault_index(fault_ip) {
+            let pc = ARENA_CODE_OFFSET + 4 * index as u32;
+            let result = cpu.resume(mem, pc, 1, fuel);
+            if matches!(result, Err(GuestFault { pc: trap_pc, trap: SandboxTrap::MemoryAccessViolation { .. } }) if trap_pc == pc)
+            {
+                return result;
+            }
+        }
+        let offset = fault_ip as usize - self.base.as_ptr().addr();
+        eprintln!(
+            "nak: native code at offset {offset:#x} faulted where the interpreter does not trap"
+        );
+        std::process::abort()
+    }
+
+    fn find_fault_index(&self, fault_ip: u64) -> Option<usize> {
+        let offset = fault_ip as usize - self.base.as_ptr().addr();
+        self.get_table()
+            .partition_point(|entry| entry.code_offset as usize <= offset)
+            .checked_sub(1)
+    }
+
+    fn get_table(&self) -> &[TableEntry] {
+        // @SAFETY `new` committed `table_len` entries at the page aligned `table_offset` and sealed them read only for the life of `self`
+        unsafe {
+            core::slice::from_raw_parts(
+                self.base.as_ptr().add(self.table_offset).cast(),
+                self.table_len,
+            )
+        }
     }
 }
 
@@ -73,9 +160,11 @@ impl Drop for NativeCode {
     }
 }
 
+// @SECURITY A fault belongs to the guest only while `NATIVE_RUN` is set, with the instruction pointer inside the code region and the address inside the Arena reservation
+// @SECURITY Every other fault goes to the next handler, so a host bug stays a crash of the host
 pub(super) fn claim_fault(ip: usize, addr: usize) -> Option<usize> {
     let run = NATIVE_RUN.get()?;
-    let is_native_access = ip.wrapping_sub(run.code_start) < run.code_len
+    let is_native_access = ip.wrapping_sub(run.code_start) < run.code_bytes
         && addr.wrapping_sub(run.reservation_start) < TOTAL_RESERVE_BYTES;
     is_native_access.then(|| {
         NATIVE_RUN.set(None);
@@ -92,11 +181,363 @@ struct NativeExit {
 #[derive(Copy, Clone)]
 struct NativeRun {
     code_start: usize,
-    code_len: usize,
+    code_bytes: usize,
     reservation_start: usize,
     epilogue: usize,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct TableEntry {
+    code_offset: u32,
+    count: u32,
+}
+
+struct Translator {
+    encoder: Encoder,
+    registers: [GuestRegister; 32],
+    is_block_start: Vec<bool>,
+    labels: Vec<usize>,
+    entries: Vec<TableEntry>,
+    jumps: Vec<Fixup>,
+    exits: Vec<Fixup>,
+    charges: Vec<Fixup>,
+    table_references: Vec<usize>,
+    code_len: u32,
+    epilogue: usize,
+    fuel_exit: usize,
+}
+
+impl Translator {
+    fn translate(image: &VerifiedNak<'_>) -> Self {
+        let words: Vec<u32> = image
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect();
+        let code_len = words.len() as u32;
+        let entry = (image.layout.entry_pc - ARENA_CODE_OFFSET) / 4;
+        let mut encoder = Encoder::default();
+        let prologue = encoder.jump();
+        let epilogue = encoder.get_position();
+        encoder.jump_to_continuation();
+        let fuel_exit = encoder.get_position();
+        let fuel_exit_table = encoder.exit_through_table(epilogue);
+        let mut translator = Self {
+            encoder,
+            registers: core::array::from_fn(GuestRegister::in_frame),
+            is_block_start: mark_block_starts(&words, entry),
+            labels: Vec::with_capacity(words.len()),
+            entries: Vec::with_capacity(calculate_table_len(code_len)),
+            jumps: vec![Fixup {
+                at: prologue,
+                index: entry,
+            }],
+            exits: Vec::new(),
+            charges: Vec::new(),
+            table_references: vec![fuel_exit_table],
+            code_len,
+            epilogue,
+            fuel_exit,
+        };
+        for (index, &insn) in (0..).zip(&words) {
+            translator.emit_instruction(index, insn);
+        }
+        translator.finish();
+        translator
+    }
+
+    fn emit_instruction(&mut self, index: u32, insn: u32) {
+        self.labels.push(self.encoder.get_position());
+        if self.is_block_start[index as usize] {
+            let at = self.encoder.charge_fuel();
+            self.charges.push(Fixup { at, index });
+            self.jump_to_exit_if(x86_64::LESS, index);
+        }
+        // @INVARIANT Entries are pushed in pc order at growing positions, so `code_offset` never decreases and `partition_point` finds the instruction of a fault
+        self.entries.push(TableEntry {
+            code_offset: self.encoder.get_position() as u32,
+            count: 0,
+        });
+        if !self.lower(index, insn) {
+            self.is_block_start[index as usize + 1] = true;
+            self.jump_to_exit(index);
+        }
+    }
+
+    fn lower(&mut self, index: u32, insn: u32) -> bool {
+        let pc = ARENA_CODE_OFFSET + 4 * index;
+        match insn & 0x7F {
+            0x37 => self.write_immediate(rd(insn), imm_u(insn)),
+            0x17 => self.write_immediate(rd(insn), pc.wrapping_add(imm_u(insn))),
+            0x6F => self.lower_jal(insn, index, pc),
+            0x67 => return self.lower_jalr(insn, index, pc),
+            0x63 => return self.lower_branch(insn, index, pc),
+            0x03 => return self.lower_load(insn),
+            0x23 => return self.lower_store(insn),
+            0x13 => return self.lower_op_imm(insn),
+            0x33 => return self.lower_op(insn),
+            0x0F if funct3(insn) == 0 => {}
+            _ => return false,
+        }
+        true
+    }
+
+    fn lower_jal(&mut self, insn: u32, index: u32, pc: u32) {
+        match find_target_index(pc.wrapping_add(imm_j(insn)), self.code_len) {
+            Some(target) => {
+                self.write_immediate(rd(insn), pc.wrapping_add(4));
+                let at = self.encoder.jump();
+                self.jumps.push(Fixup { at, index: target });
+            }
+            None => self.jump_to_exit(index),
+        }
+    }
+
+    fn lower_jalr(&mut self, insn: u32, index: u32, pc: u32) -> bool {
+        if funct3(insn) != 0 {
+            return false;
+        }
+        self.encoder.copy_to_accumulator(self.registers[rs1(insn)]);
+        self.encoder.combine_immediate(x86_64::ADD, imm_i(insn));
+        self.encoder.combine_immediate(x86_64::AND, !1);
+        for at in self.encoder.check_jump_target(4 * self.code_len) {
+            self.exits.push(Fixup { at, index });
+        }
+        self.write_immediate(rd(insn), pc.wrapping_add(4));
+        let table_mask = calculate_table_len(self.code_len) as u32 - 1;
+        let table = self.encoder.jump_through_table(table_mask, self.fuel_exit);
+        self.table_references.push(table);
+        true
+    }
+
+    fn lower_branch(&mut self, insn: u32, index: u32, pc: u32) -> bool {
+        let condition = match funct3(insn) {
+            0 => x86_64::EQUAL,
+            1 => x86_64::NOT_EQUAL,
+            4 => x86_64::LESS,
+            5 => x86_64::GREATER_OR_EQUAL,
+            6 => x86_64::BELOW,
+            7 => x86_64::ABOVE_OR_EQUAL,
+            _ => return false,
+        };
+        self.encoder.copy_to_accumulator(self.registers[rs1(insn)]);
+        self.encoder
+            .combine(x86_64::COMPARE, self.registers[rs2(insn)]);
+        match find_target_index(pc.wrapping_add(imm_b(insn)), self.code_len) {
+            Some(target) => {
+                let at = self.encoder.jump_if(condition);
+                self.jumps.push(Fixup { at, index: target });
+            }
+            None => self.jump_to_exit_if(condition, index),
+        }
+        true
+    }
+
+    fn lower_load(&mut self, insn: u32) -> bool {
+        let width = match funct3(insn) {
+            0 | 4 => 1,
+            1 | 5 => 2,
+            2 => 4,
+            _ => return false,
+        };
+        let base = self.registers[rs1(insn)];
+        self.encoder
+            .load(width, funct3(insn) & 4 == 0, base, imm_i(insn));
+        if rd(insn) != 0 {
+            self.encoder.copy_from_accumulator(self.registers[rd(insn)]);
+        }
+        true
+    }
+
+    fn lower_store(&mut self, insn: u32) -> bool {
+        let width = match funct3(insn) {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            _ => return false,
+        };
+        let [base, value] = [rs1(insn), rs2(insn)].map(|x| self.registers[x]);
+        self.encoder.store(width, base, imm_s(insn), value);
+        true
+    }
+
+    fn lower_op_imm(&mut self, insn: u32) -> bool {
+        let imm = imm_i(insn);
+        let shamt = imm & 31;
+        match (funct3(insn), funct7(insn)) {
+            (0, _) => self.compute(insn, |encoder| encoder.combine_immediate(x86_64::ADD, imm)),
+            (2, _) => self.compute(insn, |encoder| {
+                encoder.combine_immediate(x86_64::COMPARE, imm);
+                encoder.set_if(x86_64::LESS);
+            }),
+            (3, _) => self.compute(insn, |encoder| {
+                encoder.combine_immediate(x86_64::COMPARE, imm);
+                encoder.set_if(x86_64::BELOW);
+            }),
+            (4, _) => self.compute(insn, |encoder| encoder.combine_immediate(x86_64::XOR, imm)),
+            (6, _) => self.compute(insn, |encoder| encoder.combine_immediate(x86_64::OR, imm)),
+            (7, _) => self.compute(insn, |encoder| encoder.combine_immediate(x86_64::AND, imm)),
+            (1, 0x00) => self.compute(insn, |encoder| {
+                encoder.shift_immediate(x86_64::SHIFT_LEFT, shamt)
+            }),
+            (5, 0x00) => self.compute(insn, |encoder| {
+                encoder.shift_immediate(x86_64::SHIFT_RIGHT, shamt)
+            }),
+            (5, 0x20) => self.compute(insn, |encoder| {
+                encoder.shift_immediate(x86_64::SHIFT_RIGHT_ARITHMETIC, shamt);
+            }),
+            _ => return false,
+        }
+        true
+    }
+
+    fn lower_op(&mut self, insn: u32) -> bool {
+        let source = self.registers[rs2(insn)];
+        let shift = |encoder: &mut Encoder, kind: u8| {
+            encoder.load_count(source);
+            encoder.shift_by_count(kind);
+        };
+        match (funct7(insn), funct3(insn)) {
+            (0x00, 0) => self.compute(insn, |encoder| encoder.combine(x86_64::ADD, source)),
+            (0x20, 0) => self.compute(insn, |encoder| encoder.combine(x86_64::SUB, source)),
+            (0x00, 1) => self.compute(insn, |encoder| shift(encoder, x86_64::SHIFT_LEFT)),
+            (0x00, 2) => self.compute(insn, |encoder| {
+                encoder.combine(x86_64::COMPARE, source);
+                encoder.set_if(x86_64::LESS);
+            }),
+            (0x00, 3) => self.compute(insn, |encoder| {
+                encoder.combine(x86_64::COMPARE, source);
+                encoder.set_if(x86_64::BELOW);
+            }),
+            (0x00, 4) => self.compute(insn, |encoder| encoder.combine(x86_64::XOR, source)),
+            (0x00, 5) => self.compute(insn, |encoder| shift(encoder, x86_64::SHIFT_RIGHT)),
+            (0x20, 5) => self.compute(insn, |encoder| {
+                shift(encoder, x86_64::SHIFT_RIGHT_ARITHMETIC)
+            }),
+            (0x00, 6) => self.compute(insn, |encoder| encoder.combine(x86_64::OR, source)),
+            (0x00, 7) => self.compute(insn, |encoder| encoder.combine(x86_64::AND, source)),
+            (0x01, funct3) => self.compute(insn, |encoder| lower_m(encoder, funct3, source)),
+            _ => return false,
+        }
+        true
+    }
+
+    fn compute(&mut self, insn: u32, operation: impl FnOnce(&mut Encoder)) {
+        if rd(insn) != 0 {
+            self.encoder.copy_to_accumulator(self.registers[rs1(insn)]);
+            operation(&mut self.encoder);
+            self.encoder.copy_from_accumulator(self.registers[rd(insn)]);
+        }
+    }
+
+    fn write_immediate(&mut self, rd: usize, value: u32) {
+        if rd != 0 {
+            self.encoder.move_immediate(self.registers[rd], value);
+        }
+    }
+
+    fn jump_to_exit(&mut self, index: u32) {
+        let at = self.encoder.jump();
+        self.exits.push(Fixup { at, index });
+    }
+
+    fn jump_to_exit_if(&mut self, condition: u8, index: u32) {
+        let at = self.encoder.jump_if(condition);
+        self.exits.push(Fixup { at, index });
+    }
+
+    fn finish(&mut self) {
+        let end = TableEntry {
+            code_offset: self.encoder.get_position() as u32,
+            count: 0,
+        };
+        self.encoder
+            .exit_at(ARENA_CODE_OFFSET + 4 * self.code_len, self.epilogue);
+        self.is_block_start[self.code_len as usize] = true;
+        let mut count = 0;
+        for (entry, &ends_block) in self.entries.iter_mut().zip(&self.is_block_start[1..]).rev() {
+            count = if ends_block { 1 } else { count + 1 };
+            entry.count = count;
+        }
+        self.entries.resize(calculate_table_len(self.code_len), end);
+        let mut stub_index = u32::MAX;
+        let mut stub = 0;
+        for exit in &self.exits {
+            if exit.index != stub_index {
+                stub_index = exit.index;
+                stub = self.encoder.get_position();
+                self.encoder
+                    .exit_at(ARENA_CODE_OFFSET + 4 * exit.index, self.epilogue);
+            }
+            self.encoder.patch_relative(exit.at, stub);
+        }
+        for jump in &self.jumps {
+            self.encoder
+                .patch_relative(jump.at, self.labels[jump.index as usize]);
+        }
+        for charge in &self.charges {
+            self.encoder
+                .patch_value(charge.at, self.entries[charge.index as usize].count);
+        }
+        let table = calculate_table_offset(self.encoder.get_position());
+        for &at in &self.table_references {
+            self.encoder.patch_relative(at, table);
+        }
+    }
+}
+
+struct Fixup {
+    at: usize,
+    index: u32,
+}
+
+fn mark_block_starts(words: &[u32], entry: u32) -> Vec<bool> {
+    let code_len = words.len() as u32;
+    let mut is_block_start = vec![false; words.len() + 1];
+    is_block_start[entry as usize] = true;
+    for (index, &insn) in (0..).zip(words) {
+        let pc = ARENA_CODE_OFFSET + 4 * index;
+        let target = match insn & 0x7F {
+            0x6F => Some(pc.wrapping_add(imm_j(insn))),
+            0x63 => Some(pc.wrapping_add(imm_b(insn))),
+            0x67 => None,
+            _ => continue,
+        };
+        is_block_start[index as usize + 1] = true;
+        if let Some(target) = target.and_then(|target| find_target_index(target, code_len)) {
+            is_block_start[target as usize] = true;
+        }
+    }
+    is_block_start
+}
+
+fn find_target_index(target: u32, code_len: u32) -> Option<u32> {
+    let index = target.wrapping_sub(ARENA_CODE_OFFSET) >> 2;
+    (target & 3 == 0 && target >= ARENA_CODE_OFFSET && index < code_len).then_some(index)
+}
+
+fn lower_m(encoder: &mut Encoder, funct3: u32, source: GuestRegister) {
+    match funct3 {
+        0 => encoder.multiply(source),
+        1 => encoder.multiply_high(true, source, true),
+        2 => encoder.multiply_high(true, source, false),
+        3 => encoder.multiply_high(false, source, false),
+        _ => encoder.divide(source, funct3 & 1 == 0, funct3 & 2 != 0),
+    }
+}
+
+fn calculate_table_len(code_len: u32) -> usize {
+    (code_len as usize + 1).next_power_of_two()
+}
+
+fn calculate_table_offset(code_bytes: usize) -> usize {
+    code_bytes.next_multiple_of(PAGE_BYTES) + PAGE_BYTES
+}
+
+// @INVARIANT The translated code finds the continuation at `[rsp + 128]` and register `x` at `[rsp + 4*x]`, so one more push here moves both and breaks every exit
 #[unsafe(naked)]
 unsafe extern "sysv64" fn enter_native_code(
     regs: *mut [u32; 32],
@@ -147,69 +588,437 @@ unsafe extern "sysv64" fn enter_native_code(
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::fs;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
     use super::*;
-    use crate::sandbox::interpreter::{Cpu, RA};
+    use crate::pipeline::{build_guests, read_guest_elf};
+    use crate::sandbox::interpreter::{A0, RA, SP};
     use crate::sandbox::test_support::*;
-    use crate::sandbox::{GuestFault, RETURN_SENTINEL_PC, SandboxTrap, verify_nak};
-    use nak_abi::ARENA_CODE_OFFSET;
+    use crate::sandbox::{NakInstance, verify_nak};
+    use nak_abi::FrameContext;
+    use nak_ui::id;
+
+    const FIXED_SEEDS: u64 = 300;
+    const PROLOGUE_REGISTERS: u32 = 8;
+    const PROLOGUE_WORDS: u32 = 2 * PROLOGUE_REGISTERS;
+    const MAX_BODY_WORDS: u32 = 48;
+    const FUEL_CEILING: u32 = 2_000;
+    const RANDOM_FUELS: usize = 8;
+    const SPECIAL_VALUES: [u32; 5] = [0, 1, u32::MAX, 0x7FFF_FFFF, 0x8000_0000];
+    const SPECIAL_IMMEDIATES: [i32; 5] = [0, 1, -1, 2047, -2048];
+    const R_OPERATIONS: [Op; 18] = [
+        ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND, MUL, MULH, MULHSU, MULHU, DIV, DIVU, REM,
+        REMU,
+    ];
+    const I_OPERATIONS: [Op; 6] = [ADDI, SLTI, SLTIU, XORI, ORI, ANDI];
+    const LOADS: [Op; 5] = [LB, LH, LW, LBU, LHU];
+    const STORES: [u32; 3] = [SB, SH, SW];
+    const BRANCHES: [u32; 6] = [BEQ, BNE, BLT, BGE, BLTU, BGEU];
+    const SYSTEM_WORDS: [u32; 6] = [ECALL, EBREAK, UNIMP, 0, 0x0000_000F, 0x0000_100F];
+    const OPCODES: [u32; 8] = [0x03, 0x0F, 0x13, 0x23, 0x33, 0x63, 0x67, 0x73];
+    const ENDURANCE_SECONDS_VARIABLE: &str = "NAK_ENDURANCE_SECONDS";
+    const ENDURANCE_SEED_VARIABLE: &str = "NAK_ENDURANCE_SEED";
+    const DEFAULT_ENDURANCE_SECONDS: u64 = 60;
+    const DOOM_IMAGE_VARIABLE: &str = "NAK_DOOM_IMAGE";
+    const DOOM_VIEW_W: u16 = 1030;
+    const DOOM_VIEW_H: u16 = 700;
+    const DOOM_SHORT_CALLS: u64 = 3;
+    const DOOM_TITLE_CALLS: u64 = 300;
+    const DOOM_DEMO_CALLS: u64 = 5_000;
+    const TIMEDEMO: u64 = id("timedemo");
+    const GUEST_VIEW_W: u16 = 1280;
+    const GUEST_VIEW_H: u16 = 800;
+    const GUEST_CALLS: u64 = 2;
+    const FRAME_US: u64 = 4_000;
+    const START_US: u64 = 1_000_000;
 
     #[test]
-    fn native_code_on_a_spawned_thread_exits_and_faults_into_the_interpreter() {
+    fn native_code_exits_at_the_end_of_text() {
+        let fault = |trap| {
+            Err(GuestFault {
+                pc: ARENA_CODE_OFFSET + 4,
+                trap,
+            })
+        };
+        assert_eq!(
+            run_program(&[NOP], 1).result,
+            fault(SandboxTrap::OutOfFuel {
+                instruction_limit: 1
+            })
+        );
+        assert_eq!(
+            run_program(&[NOP], 2).result,
+            fault(SandboxTrap::GuestPanic)
+        );
+    }
+
+    #[test]
+    fn a_memory_fault_in_native_code_on_a_spawned_thread_returns_through_the_interpreter() {
         std::thread::spawn(|| {
-            let ret_pc = ARENA_CODE_OFFSET + 4;
-            let charge_block = [0x49, 0x83, 0xEE, 0x02];
-            let read_a1 = [0x8B, 0x44, 0x24, (4 * A1) as u8];
-            let load_word = [0x41, 0x8B, 0x04, 0x07];
-            let write_t0 = [0x89, 0x44, 0x24, (4 * T0) as u8];
-            let exit_at_ret = [&[0xB8][..], &ret_pc.to_le_bytes()].concat();
-            let epilogue = [0xFF, 0xA4, 0x24, 0x80, 0, 0, 0];
-            let code = [
-                &charge_block[..],
-                &read_a1,
-                &load_word,
-                &write_t0,
-                &exit_at_ret,
-                &epilogue,
-            ]
-            .concat();
-            let native = NativeCode::new(&code, code.len() - epilogue.len()).unwrap();
-            let load_ip = native.base.as_ptr().addr() + charge_block.len() + read_a1.len();
-
-            let word = 0xDEAD_BEEF_u32;
-            let program = [i(LW, T0, A1, 0), ret(), word];
-            let payload: Vec<u8> = program.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let image = signed_image(test_header(8, 0, 4), &payload);
+            let program = [i(LW, T0, ZERO, 16), ret()];
+            let image = sign_code(&program);
             let nak = verify_nak(&image).unwrap();
+            let native = NativeCode::new(&nak).unwrap();
             let mut mem = MmuSandbox::new(&nak).unwrap();
-            let mut cpu = Cpu::new(&nak);
-            cpu.regs[RA] = RETURN_SENTINEL_PC;
-
-            cpu.regs[A1] = mem.layout.data_offset;
             let mut fuel = 10;
-            let exit = native.run(&mut cpu.regs, &mut fuel, &mut mem);
-            assert_eq!((exit.pc, fuel, cpu.regs[T0]), (u64::from(ret_pc), 8, word));
-            assert_eq!(cpu.resume(&mut mem, ret_pc, fuel as u32 + 1, 10), Ok(2));
-
-            cpu.regs[A1] = 0x10;
-            let mut fuel = 10;
-            let exit = native.run(&mut cpu.regs, &mut fuel, &mut mem);
-            assert_eq!(
-                (exit.pc, exit.fault_ip, fuel),
-                (FAULT_EXIT_PC, load_ip as u64, 8)
-            );
-            assert_eq!(
-                cpu.resume(&mut mem, ARENA_CODE_OFFSET, fuel as u32 + 2, 10),
-                Err(GuestFault {
-                    pc: ARENA_CODE_OFFSET,
-                    trap: SandboxTrap::MemoryAccessViolation {
-                        addr: 0x10,
-                        size: 4,
-                        is_write: false,
-                    },
-                })
-            );
+            let exit = native.run(&mut [0; 32], &mut fuel, &mut mem);
+            assert_eq!(exit.pc, FAULT_EXIT_PC);
+            run_program(&program, 10);
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn random_programs_with_fixed_seeds_agree_with_the_interpreter() {
+        for seed in 0..FIXED_SEEDS {
+            compare_random_program(seed);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn random_programs_agree_with_the_interpreter_for_the_whole_endurance_run() {
+        let seconds = env::var(ENDURANCE_SECONDS_VARIABLE)
+            .map_or(DEFAULT_ENDURANCE_SECONDS, |value| {
+                value.parse().expect("whole seconds")
+            });
+        let first_seed = env::var(ENDURANCE_SEED_VARIABLE).map_or_else(
+            |_| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos() as u64
+            },
+            |value| value.parse().expect("a u64 seed"),
+        );
+        println!("endurance run from seed {first_seed} for {seconds} s");
+        let started = Instant::now();
+        let mut programs = 0;
+        let mut instructions = 0;
+        while started.elapsed() < Duration::from_secs(seconds) {
+            instructions += compare_random_program(first_seed.wrapping_add(programs));
+            programs += 1;
+        }
+        println!(
+            "compared {programs} programs and {instructions} instructions from seed {first_seed}"
+        );
+    }
+
+    #[test]
+    fn dashboard_and_showcase_run_the_same_instructions_and_write_the_same_frame_arena_on_both_engines()
+     {
+        build_guests();
+        for name in ["dashboard", "showcase"] {
+            let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).unwrap();
+            let contexts = (0..GUEST_CALLS).map(|call| FrameContext {
+                viewport_w: GUEST_VIEW_W,
+                viewport_h: GUEST_VIEW_H,
+                timestamp_us: START_US + call * FRAME_US,
+                ..FrameContext::default()
+            });
+            compare_renders(&packed.image, contexts);
+        }
+    }
+
+    #[test]
+    fn the_first_doom_calls_agree_on_both_engines_where_the_image_exists() {
+        let Some(image) = read_doom_image() else {
+            return;
+        };
+        compare_renders(
+            &image,
+            (0..DOOM_SHORT_CALLS).map(|call| create_doom_context(call, 0, 0)),
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn the_doom_timedemo_agrees_on_both_engines_call_by_call() {
+        let Some(image) = read_doom_image() else {
+            return;
+        };
+        let click = DOOM_TITLE_CALLS + 1;
+        let contexts = (0..=click + DOOM_DEMO_CALLS).map(|call| match call {
+            DOOM_TITLE_CALLS => create_doom_context(call, TIMEDEMO, 0),
+            _ if call == click => create_doom_context(call, TIMEDEMO, TIMEDEMO),
+            _ => create_doom_context(call, 0, 0),
+        });
+        compare_renders(&image, contexts);
+    }
+
+    fn compare_random_program(seed: u64) -> u64 {
+        let mut random = Random { state: seed };
+        let words = generate_program(&mut random);
+        let image = sign_code(&words);
+        let nak = verify_nak(&image).unwrap();
+        let native = NativeCode::new(&nak).unwrap();
+        let mut native_fuel = i64::from(FUEL_CEILING);
+        let exit = native.run(
+            &mut [0; 32],
+            &mut native_fuel,
+            &mut MmuSandbox::new(&nak).unwrap(),
+        );
+        let index = match exit.pc {
+            FAULT_EXIT_PC => native.find_fault_index(exit.fault_ip).unwrap(),
+            pc => (pc as usize - ARENA_CODE_OFFSET as usize) / 4,
+        };
+        assert!(
+            native_fuel + i64::from(native.get_table()[index].count) < i64::from(FUEL_CEILING),
+            "seed {seed} runs no instruction in the native code"
+        );
+        let fuels: Vec<u32> = (0..=FUEL_CEILING).collect();
+        let executed = fuels.partition_point(|&fuel| {
+            matches!(
+                run_engine(&nak, fuel, Cpu::call).result,
+                Err(GuestFault {
+                    trap: SandboxTrap::OutOfFuel { .. },
+                    ..
+                })
+            )
+        });
+        let executed = (executed as u32).min(FUEL_CEILING);
+        let random_fuels: Vec<u32> = (0..RANDOM_FUELS)
+            .map(|_| random.draw_below(executed + 1))
+            .collect();
+        let mut instructions = 0;
+        for fuel in [0, 1, executed - 1, executed, FUEL_CEILING]
+            .into_iter()
+            .chain(random_fuels)
+        {
+            assert_eq!(
+                run_engine(&nak, fuel, |cpu, mem, a0, fuel| native
+                    .call(cpu, mem, a0, fuel)),
+                run_engine(&nak, fuel, Cpu::call),
+                "seed {seed} with fuel {fuel}"
+            );
+            instructions += u64::from(fuel.min(executed));
+        }
+        instructions
+    }
+
+    fn generate_program(random: &mut Random) -> Vec<u32> {
+        let len = PROLOGUE_WORDS + 4 + random.draw_below(MAX_BODY_WORDS - 4) + 1;
+        let mut words = Vec::with_capacity(len as usize);
+        for _ in 0..PROLOGUE_REGISTERS {
+            let rd = 3 + random.draw_below(29) as usize;
+            words.extend(li(if rd == A0 { T4 } else { rd }, random.draw_value()));
+        }
+        while words.len() + 1 < len as usize {
+            let index = words.len() as i32;
+            match random.draw_below(20) {
+                0..=3 => words.push(r(
+                    random.pick(&R_OPERATIONS),
+                    random.draw_destination(),
+                    random.draw_register(),
+                    random.draw_register(),
+                )),
+                4..=6 => words.push(i(
+                    random.pick(&I_OPERATIONS),
+                    random.draw_destination(),
+                    random.draw_register(),
+                    random.draw_immediate(),
+                )),
+                7 => words.push(generate_shift(random)),
+                8 => words.push(u(
+                    random.pick(&[LUI, AUIPC]),
+                    random.draw_destination(),
+                    random.draw() >> 12,
+                )),
+                9..=11 => words.push(generate_access(random, |random, base, offset| {
+                    i(random.pick(&LOADS), random.draw_destination(), base, offset)
+                })),
+                12..=14 => words.push(generate_access(random, |random, base, offset| {
+                    s(random.pick(&STORES), base, random.draw_register(), offset)
+                })),
+                15 | 16 => words.push(b(
+                    random.pick(&BRANCHES),
+                    random.draw_register(),
+                    random.draw_register(),
+                    draw_jump_offset(random, index, len),
+                )),
+                17 => words.push(j(
+                    random.pick(&[ZERO, RA, T0]),
+                    draw_jump_offset(random, index, len),
+                )),
+                18 if words.len() + 2 < len as usize => {
+                    let base = T0 + random.draw_below(5) as usize;
+                    let target = random.draw_below(len + 2) as i32 - 1;
+                    let offset = 4 * (target - index) + random.pick(&[0, 0, 1, 2]);
+                    words.push(u(AUIPC, base, 0));
+                    words.push(i(JALR, random.draw_destination(), base, offset));
+                }
+                _ if random.draw_below(4) == 0 => words.push(draw_odd_word(random)),
+                _ => words.push(i(
+                    ADDI,
+                    random.draw_destination(),
+                    random.draw_register(),
+                    random.draw_immediate(),
+                )),
+            }
+        }
+        words.push(ret());
+        words
+    }
+
+    fn generate_shift(random: &mut Random) -> u32 {
+        let shamt = random.draw_below(32) as i32;
+        let rd = random.draw_destination();
+        let rs1 = random.draw_register();
+        match random.draw_below(3) {
+            0 => i(SLLI, rd, rs1, shamt),
+            1 => i(SRLI, rd, rs1, shamt),
+            _ => i(SRAI, rd, rs1, 0x400 | shamt),
+        }
+    }
+
+    fn generate_access(
+        random: &mut Random,
+        build: impl FnOnce(&mut Random, usize, i32) -> u32,
+    ) -> u32 {
+        match random.draw_below(16) {
+            0..=6 => {
+                let offset = -1 - random.draw_below(2048) as i32;
+                build(random, SP, offset)
+            }
+            7..=13 => {
+                let offset = random.draw_below(2048) as i32;
+                build(random, A0, offset)
+            }
+            _ => {
+                let base = random.draw_register();
+                let offset = random.draw_immediate();
+                build(random, base, offset)
+            }
+        }
+    }
+
+    fn draw_jump_offset(random: &mut Random, index: i32, len: u32) -> i32 {
+        let target = random.draw_below(len + 2) as i32 - 1;
+        4 * (target - index) + random.pick(&[0, 0, 0, 2])
+    }
+
+    fn draw_odd_word(random: &mut Random) -> u32 {
+        match random.draw_below(3) {
+            0 => random.draw(),
+            1 => random.pick(&SYSTEM_WORDS),
+            _ => random.pick(&OPCODES) | (random.draw() & !0x7F),
+        }
+    }
+
+    fn compare_renders(image: &[u8], contexts: impl IntoIterator<Item = FrameContext>) {
+        let nak = verify_nak(image).unwrap();
+        let mut interpreted = NakInstance::new(&nak).unwrap();
+        let mut translated = NakInstance::new(&nak).unwrap();
+        let native = NativeCode::new(&nak).unwrap();
+        let l = interpreted.mem.layout;
+        for (call, ctx) in contexts.into_iter().enumerate() {
+            let expected = interpreted.run_render(ctx);
+            let actual = translated
+                .run_render_with(ctx, |cpu, mem, a0, fuel| native.call(cpu, mem, a0, fuel));
+            assert_eq!(actual, expected, "call {call}");
+            assert!(
+                is_same_section(
+                    &interpreted,
+                    &translated,
+                    l.frame_arena_offset,
+                    l.frame_arena_size
+                ),
+                "call {call} leaves a different Frame Arena"
+            );
+        }
+        assert!(is_same_section(
+            &interpreted,
+            &translated,
+            l.data_offset,
+            l.data_bss_size
+        ));
+        assert!(is_same_section(
+            &interpreted,
+            &translated,
+            l.heap_offset,
+            l.heap_size
+        ));
+    }
+
+    fn is_same_section(left: &NakInstance, right: &NakInstance, offset: u32, len: u32) -> bool {
+        let left = left.view();
+        let right = right.view();
+        let bytes = left.slice(offset, len, len);
+        bytes.is_some() && bytes == right.slice(offset, len, len)
+    }
+
+    fn read_doom_image() -> Option<Vec<u8>> {
+        let image = env::var_os(DOOM_IMAGE_VARIABLE).and_then(|path| fs::read(path).ok());
+        if image.is_none() {
+            println!(
+                "{DOOM_IMAGE_VARIABLE} names no readable image, so the doom comparison is skipped"
+            );
+        }
+        image
+    }
+
+    fn create_doom_context(call: u64, hot_id: u64, clicked_id: u64) -> FrameContext {
+        FrameContext {
+            viewport_w: DOOM_VIEW_W,
+            viewport_h: DOOM_VIEW_H,
+            timestamp_us: START_US + call * FRAME_US,
+            hot_id,
+            clicked_id,
+            ..FrameContext::default()
+        }
+    }
+
+    struct Random {
+        state: u64,
+    }
+
+    impl Random {
+        fn draw(&mut self) -> u32 {
+            self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 32) as u32
+        }
+
+        fn draw_below(&mut self, bound: u32) -> u32 {
+            ((u64::from(self.draw()) * u64::from(bound)) >> 32) as u32
+        }
+
+        fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+            items[self.draw_below(items.len() as u32) as usize]
+        }
+
+        fn draw_value(&mut self) -> u32 {
+            if self.draw_below(2) == 0 {
+                self.pick(&SPECIAL_VALUES)
+            } else {
+                self.draw()
+            }
+        }
+
+        fn draw_immediate(&mut self) -> i32 {
+            if self.draw_below(2) == 0 {
+                self.pick(&SPECIAL_IMMEDIATES)
+            } else {
+                self.draw_below(4096) as i32 - 2048
+            }
+        }
+
+        fn draw_register(&mut self) -> usize {
+            self.draw_below(32) as usize
+        }
+
+        fn draw_destination(&mut self) -> usize {
+            let rd = self.draw_register();
+            if matches!(rd, RA | SP | A0) && self.draw_below(8) != 0 {
+                T0 + self.draw_below(5) as usize
+            } else {
+                rd
+            }
+        }
     }
 }

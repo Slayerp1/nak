@@ -1,11 +1,14 @@
 //! Signed test images and a mini `rv32im` assembler shared by the sandbox tests.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::offset_of;
 
 use ed25519_dalek::{Signer, SigningKey};
 
-use super::HEADER_BYTES;
-use super::interpreter::{A0, RA};
+use super::interpreter::{A0, Cpu, RA};
+#[cfg(target_arch = "x86_64")]
+use super::jit::NativeCode;
+use super::{GuestFault, HEADER_BYTES, MmuSandbox, VerifiedNak, verify_nak};
 use nak_abi::{
     FrameContext, NAK_ABI_VERSION, NAK_MAGIC, NAK_SIGNED_HEADER_BYTES, NakHeader, OS_PAGE_BYTES,
     signed_message_parts,
@@ -143,6 +146,68 @@ pub(crate) fn build_panic_image() -> Vec<u8> {
     sign_code(&[UNIMP])
 }
 
+pub(super) fn load_program(code: &[u32]) -> (MmuSandbox, Cpu) {
+    let image = sign_code(code);
+    let nak = verify_nak(&image).unwrap();
+    (MmuSandbox::new(&nak).unwrap(), Cpu::new(&nak))
+}
+
+pub(super) fn run_program(code: &[u32], fuel: u32) -> GuestRun {
+    let image = sign_code(code);
+    let nak = verify_nak(&image).unwrap();
+    let interpreted = run_engine(&nak, fuel, Cpu::call);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let native = NativeCode::new(&nak).unwrap();
+        let compare = |fuel, expected: &GuestRun| {
+            let actual = run_engine(&nak, fuel, |cpu, mem, a0, fuel| {
+                native.call(cpu, mem, a0, fuel)
+            });
+            assert_eq!(&actual, expected, "native code with fuel {fuel}");
+        };
+        compare(fuel, &interpreted);
+        if let Some(fuel) = interpreted
+            .result
+            .ok()
+            .and_then(|executed| executed.checked_sub(1))
+        {
+            compare(fuel, &run_engine(&nak, fuel, Cpu::call));
+        }
+    }
+    interpreted
+}
+
+pub(super) fn run_engine(
+    nak: &VerifiedNak<'_>,
+    fuel: u32,
+    call_guest: impl FnOnce(&mut Cpu, &mut MmuSandbox, u32, u32) -> Result<u32, GuestFault>,
+) -> GuestRun {
+    let (mut mem, mut cpu) = (MmuSandbox::new(nak).unwrap(), Cpu::new(nak));
+    let l = mem.layout;
+    let pages = [l.stack_offset, l.frame_arena_offset];
+    let pattern: Vec<u8> = (0..OS_PAGE_BYTES).map(|byte| (byte * 0x9D) as u8).collect();
+    for offset in pages {
+        mem.store_bytes(offset, &pattern).unwrap();
+    }
+    let result = call_guest(&mut cpu, &mut mem, l.frame_arena_offset, fuel);
+    let mut memory = DefaultHasher::new();
+    for offset in pages {
+        mem.load::<{ OS_PAGE_BYTES as usize }>(offset)
+            .unwrap()
+            .hash(&mut memory);
+    }
+    GuestRun {
+        result,
+        regs: cpu.regs,
+        memory: memory.finish(),
+    }
+}
+
+pub(super) fn sign_code(code: &[u32]) -> Vec<u8> {
+    let payload: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+    signed_image(test_header(payload.len() as u32, 0, 0), &payload)
+}
+
 pub(super) const fn r((funct7, funct3): Op, rd: usize, rs1: usize, rs2: usize) -> u32 {
     funct7 << 25 | (rs2 as u32) << 20 | (rs1 as u32) << 15 | funct3 << 12 | (rd as u32) << 7 | 0x33
 }
@@ -187,8 +252,21 @@ pub(super) const fn j(rd: usize, imm: i32) -> u32 {
         | 0x6F
 }
 
+pub(super) fn li(rd: usize, value: u32) -> [u32; 2] {
+    let lo = ((value & 0xFFF) as i32) << 20 >> 20;
+    let hi = value.wrapping_sub(lo as u32) >> 12;
+    [u(LUI, rd, hi), i(ADDI, rd, rd, lo)]
+}
+
 pub(super) const fn ret() -> u32 {
     i(JALR, ZERO, RA, 0)
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct GuestRun {
+    pub(super) result: Result<u32, GuestFault>,
+    pub(super) regs: [u32; 32],
+    memory: u64,
 }
 
 fn assemble_counted_loop(iterations: u32) -> [u32; 4] {
@@ -200,9 +278,4 @@ fn assemble_counted_loop(iterations: u32) -> [u32; 4] {
         i(ADDI, T0, T0, -1),
         b(BNE, T0, ZERO, -4),
     ]
-}
-
-fn sign_code(code: &[u32]) -> Vec<u8> {
-    let payload: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
-    signed_image(test_header(payload.len() as u32, 0, 0), &payload)
 }

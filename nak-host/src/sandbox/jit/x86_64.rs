@@ -20,7 +20,15 @@ pub(super) const SHIFT_RIGHT_ARITHMETIC: u8 = 7;
 const RAX: u8 = 0;
 const RCX: u8 = 1;
 const RDX: u8 = 2;
+const RBX: u8 = 3;
+const RBP: u8 = 5;
+const RSI: u8 = 6;
+const RDI: u8 = 7;
 const R15: u8 = 15;
+// @PERF The first five need no REX prefix, so the most used guest registers get the shortest encodings
+const PINNED_HOSTS: [u8; 11] = [RBX, RBP, RCX, RSI, RDI, 8, 9, 10, 11, 12, 13];
+const MOV_EDX_ECX: &[u8] = &[0x89, 0xCA];
+const MOV_ECX_EDX: &[u8] = &[0x89, 0xD1];
 const OPERAND_SIZE_16: &[u8] = &[0x66];
 const MOVZX_EAX_AL: &[u8] = &[0x0F, 0xB6, 0xC0];
 const MOVSXD_RAX_EAX: &[u8] = &[0x48, 0x63, 0xC0];
@@ -104,12 +112,12 @@ impl Encoder {
             .extend_from_slice(&[0xC1, 0xC0 | (shift << 3), amount as u8]);
     }
 
-    pub(super) fn load_count(&mut self, source: GuestRegister) {
-        self.emit_guest_operand(&[0x8B], RCX, source);
-    }
-
-    pub(super) fn shift_by_count(&mut self, shift: u8) {
+    // @INVARIANT The count must sit in cl and rcx may hold a pinned guest register, so edx keeps ecx across the shift
+    pub(super) fn shift_by_register(&mut self, shift: u8, count: GuestRegister) {
+        self.code.extend_from_slice(MOV_EDX_ECX);
+        self.emit_guest_operand(&[0x8B], RCX, count);
         self.code.extend_from_slice(&[0xD3, 0xC0 | (shift << 3)]);
+        self.code.extend_from_slice(MOV_ECX_EDX);
     }
 
     pub(super) fn multiply(&mut self, source: GuestRegister) {
@@ -205,6 +213,7 @@ impl Encoder {
         let is_byte = width == 1;
         match source {
             Some(source) => {
+                // @INVARIANT A byte store from a pinned rbp, rsi or rdi reads bpl, sil or dil because `emit_arena_operand` always writes REX for r15, and without REX the same bytes read ch, dh or bh
                 self.emit_arena_operand(&[if is_byte { 0x88 } else { 0x89 }], source, address);
             }
             None => {
@@ -244,7 +253,13 @@ impl Encoder {
         self.patch_relative(at, epilogue);
     }
 
-    pub(super) fn jump_to_continuation(&mut self) {
+    pub(super) fn emit_prologue(&mut self, registers: &[GuestRegister; 32]) -> usize {
+        self.transfer_pinned(registers, 0x8B);
+        self.jump()
+    }
+
+    pub(super) fn emit_epilogue(&mut self, registers: &[GuestRegister; 32]) {
+        self.transfer_pinned(registers, 0x89);
         self.code.extend_from_slice(JMP_AT_RSP_DISP32);
         self.code
             .extend_from_slice(&(REGISTER_BLOCK_BYTES as u32).to_le_bytes());
@@ -326,7 +341,14 @@ impl Encoder {
         self.code.len() - 4
     }
 
-    // @SECURITY Never sets REX.W, so every write through a guest register operand is a 32-bit operation that leaves the upper half of a pinned register zero
+    fn transfer_pinned(&mut self, registers: &[GuestRegister; 32], opcode: u8) {
+        for register in registers {
+            if let Some(host) = register.host {
+                self.emit_frame_operand(&[opcode], host, register.index);
+            }
+        }
+    }
+
     fn emit_guest_operand(&mut self, opcode: &[u8], register: u8, operand: GuestRegister) {
         match operand.host {
             Some(host) => {
@@ -335,16 +357,15 @@ impl Encoder {
                 self.code
                     .extend_from_slice(&[0xC0 | ((register & 7) << 3) | (host & 7)]);
             }
-            None => {
-                self.emit_rex(register, 0, 0);
-                self.code.extend_from_slice(opcode);
-                self.code.extend_from_slice(&[
-                    0x44 | ((register & 7) << 3),
-                    0x24,
-                    4 * operand.index,
-                ]);
-            }
+            None => self.emit_frame_operand(opcode, register, operand.index),
         }
+    }
+
+    fn emit_frame_operand(&mut self, opcode: &[u8], register: u8, index: u8) {
+        self.emit_rex(register, 0, 0);
+        self.code.extend_from_slice(opcode);
+        self.code
+            .extend_from_slice(&[0x44 | ((register & 7) << 3), 0x24, 4 * index]);
     }
 
     // @SECURITY The one encoding of a guest memory access, `[r15 + base + disp]` with scale 1
@@ -365,6 +386,7 @@ impl Encoder {
         }
     }
 
+    // @SECURITY Never sets REX.W, so every write to a pinned register is a 32-bit operation that leaves its upper half zero for `[r15 + base + disp]`
     fn emit_rex(&mut self, register: u8, index: u8, base: u8) {
         let rex = ((register >> 3) << 2) | ((index >> 3) << 1) | (base >> 3);
         if rex != 0 {
@@ -380,11 +402,15 @@ pub(super) struct GuestRegister {
 }
 
 impl GuestRegister {
-    pub(super) fn in_frame(index: usize) -> Self {
-        Self {
+    pub(super) fn pin(ranking: &[usize]) -> [Self; 32] {
+        let mut registers = core::array::from_fn(|index| Self {
             index: index as u8,
             host: None,
+        });
+        for (&index, &host) in ranking.iter().zip(&PINNED_HOSTS) {
+            registers[index].host = Some(host);
         }
+        registers
     }
 }
 

@@ -1,5 +1,6 @@
 use core::arch::naked_asm;
 use core::cell::Cell;
+use core::cmp::Reverse;
 use core::mem::offset_of;
 use core::ptr::NonNull;
 use std::io;
@@ -17,6 +18,9 @@ pub(super) const FAULT_EXIT_PC: u64 = u64::MAX;
 const REGISTER_BLOCK_BYTES: usize = 128;
 const PAGE_BYTES: usize = OS_PAGE_BYTES as usize;
 const MAX_NATIVE_CODE_BYTES: usize = 1 << 30;
+const LOOP_WEIGHT: u64 = 10;
+// @INVARIANT The depth cap keeps every weight and their sum inside u64 for any `.text` the Arena holds
+const MAX_LOOP_DEPTH: u32 = 6;
 // @INVARIANT `jump_through_table` reads `count` at entry + 4 and scales the index by 8
 const _: () = assert!(offset_of!(TableEntry, count) == 4 && size_of::<TableEntry>() == 8);
 
@@ -35,12 +39,37 @@ pub(super) struct NativeCode {
 
 impl NativeCode {
     pub(super) fn new(image: &VerifiedNak<'_>) -> io::Result<Self> {
+        Self::build(image, rank_registers)
+    }
+
+    pub(super) fn call(
+        &self,
+        cpu: &mut Cpu,
+        mem: &mut MmuSandbox,
+        a0: u32,
+        fuel: u32,
+    ) -> Result<u32, GuestFault> {
+        cpu.reset_registers(mem, a0);
+        let mut native_fuel = i64::from(fuel);
+        let exit = self.run(&mut cpu.regs, &mut native_fuel, mem);
+        if exit.pc == FAULT_EXIT_PC {
+            return self.recover_from_fault(cpu, mem, exit.fault_ip, fuel);
+        }
+        let pc = exit.pc as u32;
+        let count = self.get_table()[((pc - ARENA_CODE_OFFSET) / 4) as usize].count;
+        // @INVARIANT Every exit has charged the whole block of `pc`, so adding back the instructions from `pc` to the block end gives the fuel left before `pc`
+        let remaining = u32::try_from(native_fuel + i64::from(count))
+            .expect("the native code hands back fuel inside the budget of the call");
+        cpu.resume(mem, pc, remaining, fuel)
+    }
+
+    fn build(image: &VerifiedNak<'_>, rank: impl FnOnce(&[u32]) -> Vec<usize>) -> io::Result<Self> {
         if !native_code::install_fault_handler() {
             return Err(io::Error::other(
                 "the native code fault handler is not installed",
             ));
         }
-        let translator = Translator::translate(image);
+        let translator = Translator::translate(image, rank);
         let code = translator.encoder.get_code();
         // @SECURITY Every rel32 jump and every `rip` relative reference must reach across the whole region
         if code.len() > MAX_NATIVE_CODE_BYTES {
@@ -70,27 +99,6 @@ impl NativeCode {
             os::protect_readonly(table_start, table_bytes)?;
         }
         Ok(native)
-    }
-
-    pub(super) fn call(
-        &self,
-        cpu: &mut Cpu,
-        mem: &mut MmuSandbox,
-        a0: u32,
-        fuel: u32,
-    ) -> Result<u32, GuestFault> {
-        cpu.reset_registers(mem, a0);
-        let mut native_fuel = i64::from(fuel);
-        let exit = self.run(&mut cpu.regs, &mut native_fuel, mem);
-        if exit.pc == FAULT_EXIT_PC {
-            return self.recover_from_fault(cpu, mem, exit.fault_ip, fuel);
-        }
-        let pc = exit.pc as u32;
-        let count = self.get_table()[((pc - ARENA_CODE_OFFSET) / 4) as usize].count;
-        // @INVARIANT Every exit has charged the whole block of `pc`, so adding back the instructions from `pc` to the block end gives the fuel left before `pc`
-        let remaining = u32::try_from(native_fuel + i64::from(count))
-            .expect("the native code hands back fuel inside the budget of the call");
-        cpu.resume(mem, pc, remaining, fuel)
     }
 
     fn run(&self, regs: &mut [u32; 32], fuel: &mut i64, mem: &mut MmuSandbox) -> NativeExit {
@@ -209,7 +217,7 @@ struct Translator {
 }
 
 impl Translator {
-    fn translate(image: &VerifiedNak<'_>) -> Self {
+    fn translate(image: &VerifiedNak<'_>, rank: impl FnOnce(&[u32]) -> Vec<usize>) -> Self {
         let words: Vec<u32> = image
             .code
             .as_chunks::<4>()
@@ -219,15 +227,16 @@ impl Translator {
             .collect();
         let code_len = words.len() as u32;
         let entry = (image.layout.entry_pc - ARENA_CODE_OFFSET) / 4;
+        let registers = GuestRegister::pin(&rank(&words));
         let mut encoder = Encoder::default();
-        let prologue = encoder.jump();
+        let prologue = encoder.emit_prologue(&registers);
         let epilogue = encoder.get_position();
-        encoder.jump_to_continuation();
+        encoder.emit_epilogue(&registers);
         let fuel_exit = encoder.get_position();
         let fuel_exit_table = encoder.exit_through_table(epilogue);
         let mut translator = Self {
             encoder,
-            registers: core::array::from_fn(GuestRegister::in_frame),
+            registers,
             is_block_start: mark_block_starts(&words, entry),
             labels: Vec::with_capacity(words.len()),
             entries: Vec::with_capacity(calculate_table_len(code_len)),
@@ -396,14 +405,12 @@ impl Translator {
 
     fn lower_op(&mut self, insn: u32) -> bool {
         let source = self.registers[rs2(insn)];
-        let shift = |encoder: &mut Encoder, kind: u8| {
-            encoder.load_count(source);
-            encoder.shift_by_count(kind);
-        };
         match (funct7(insn), funct3(insn)) {
             (0x00, 0) => self.compute(insn, |encoder| encoder.combine(x86_64::ADD, source)),
             (0x20, 0) => self.compute(insn, |encoder| encoder.combine(x86_64::SUB, source)),
-            (0x00, 1) => self.compute(insn, |encoder| shift(encoder, x86_64::SHIFT_LEFT)),
+            (0x00, 1) => self.compute(insn, |encoder| {
+                encoder.shift_by_register(x86_64::SHIFT_LEFT, source)
+            }),
             (0x00, 2) => self.compute(insn, |encoder| {
                 encoder.combine(x86_64::COMPARE, source);
                 encoder.set_if(x86_64::LESS);
@@ -413,9 +420,11 @@ impl Translator {
                 encoder.set_if(x86_64::BELOW);
             }),
             (0x00, 4) => self.compute(insn, |encoder| encoder.combine(x86_64::XOR, source)),
-            (0x00, 5) => self.compute(insn, |encoder| shift(encoder, x86_64::SHIFT_RIGHT)),
+            (0x00, 5) => self.compute(insn, |encoder| {
+                encoder.shift_by_register(x86_64::SHIFT_RIGHT, source)
+            }),
             (0x20, 5) => self.compute(insn, |encoder| {
-                shift(encoder, x86_64::SHIFT_RIGHT_ARITHMETIC)
+                encoder.shift_by_register(x86_64::SHIFT_RIGHT_ARITHMETIC, source);
             }),
             (0x00, 6) => self.compute(insn, |encoder| encoder.combine(x86_64::OR, source)),
             (0x00, 7) => self.compute(insn, |encoder| encoder.combine(x86_64::AND, source)),
@@ -517,6 +526,52 @@ fn mark_block_starts(words: &[u32], entry: u32) -> Vec<bool> {
 fn find_target_index(target: u32, code_len: u32) -> Option<u32> {
     let index = target.wrapping_sub(ARENA_CODE_OFFSET) >> 2;
     (target & 3 == 0 && target >= ARENA_CODE_OFFSET && index < code_len).then_some(index)
+}
+
+fn rank_registers(words: &[u32]) -> Vec<usize> {
+    let mut uses = [0; 32];
+    for (&insn, weight) in words.iter().zip(calculate_loop_weights(words)) {
+        let operands = match insn & 0x7F {
+            0x37 | 0x17 | 0x6F => [rd(insn), 0, 0],
+            0x67 | 0x03 | 0x13 => [rd(insn), rs1(insn), 0],
+            0x63 | 0x23 => [rs1(insn), rs2(insn), 0],
+            0x33 => [rd(insn), rs1(insn), rs2(insn)],
+            _ => continue,
+        };
+        for register in operands {
+            uses[register] += weight;
+        }
+    }
+    let mut ranking: Vec<usize> = (1..32).collect();
+    ranking.sort_by_key(|&register| Reverse(uses[register]));
+    ranking
+}
+
+fn calculate_loop_weights(words: &[u32]) -> Vec<u64> {
+    let code_len = words.len() as u32;
+    let mut depth_changes = vec![0i64; words.len() + 1];
+    for (index, &insn) in (0..).zip(words) {
+        let pc = ARENA_CODE_OFFSET + 4 * index;
+        let target = match insn & 0x7F {
+            // @PERF A jal that writes a link register is a call to an earlier function and closes no loop
+            0x6F if rd(insn) == 0 => pc.wrapping_add(imm_j(insn)),
+            0x63 => pc.wrapping_add(imm_b(insn)),
+            _ => continue,
+        };
+        if let Some(target) = find_target_index(target, code_len).filter(|&target| target <= index)
+        {
+            depth_changes[target as usize] += 1;
+            depth_changes[index as usize + 1] -= 1;
+        }
+    }
+    let mut depth = 0;
+    depth_changes[..words.len()]
+        .iter()
+        .map(|change| {
+            depth += change;
+            LOOP_WEIGHT.pow((depth as u32).min(MAX_LOOP_DEPTH))
+        })
+        .collect()
 }
 
 fn lower_m(encoder: &mut Encoder, funct3: u32, source: GuestRegister) {
@@ -754,7 +809,8 @@ mod tests {
         let words = generate_program(&mut random);
         let image = sign_code(&words);
         let nak = verify_nak(&image).unwrap();
-        let native = NativeCode::new(&nak).unwrap();
+        let ranking = random.shuffle_registers();
+        let native = NativeCode::build(&nak, move |_| ranking).unwrap();
         let mut native_fuel = i64::from(FUEL_CEILING);
         let exit = native.run(
             &mut [0; 32],
@@ -1019,6 +1075,14 @@ mod tests {
             } else {
                 rd
             }
+        }
+
+        fn shuffle_registers(&mut self) -> Vec<usize> {
+            let mut registers: Vec<usize> = (1..32).collect();
+            for end in (1..registers.len()).rev() {
+                registers.swap(end, self.draw_below(end as u32 + 1) as usize);
+            }
+            registers
         }
     }
 }

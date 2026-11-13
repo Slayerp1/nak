@@ -2,7 +2,9 @@
 //! Provides the `nak_main!` entry point and reexports `nak_abi` and `nak_ui` for `rv32im` guests.
 #![no_std]
 
+use core::cell::{Cell, UnsafeCell};
 use core::fmt;
+use core::mem::offset_of;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -33,7 +35,7 @@ impl ElementSink for ArenaSink {
         if self.high - self.low < ELEMENT_BYTES {
             return false;
         }
-        // @SAFETY low plus 56 is at most high inside the committed Frame Arena and low stays 8 byte aligned from frame_arena_offset plus 64
+        // @SAFETY low plus 56 is at most high inside the committed Frame Arena and low stays 8 byte aligned from frame_arena_offset plus FRAME_ELEMENTS_OFFSET
         unsafe { locate(self.low).cast::<UiElement>().write(element) };
         self.low += ELEMENT_BYTES;
         true
@@ -149,11 +151,84 @@ impl ArenaSink {
     }
 }
 
+/// A text input buffer in a `static`, a `u32` length in front of `N` bytes, which the Host edits between two calls of `render()`.
+#[repr(C, align(4))]
+pub struct TextBuffer<const N: usize> {
+    len: Cell<u32>,
+    bytes: UnsafeCell<[u8; N]>,
+    is_borrowed: Cell<bool>,
+}
+
+// @SAFETY a guest runs on one thread, and the Host writes the buffer only between two calls of render()
+unsafe impl<const N: usize> Sync for TextBuffer<N> {}
+
+impl<const N: usize> TextBuffer<N> {
+    pub const fn new() -> Self {
+        const {
+            assert!(N > 0 && N <= u32::MAX as usize);
+            assert!(offset_of!(Self, bytes) == TEXT_INPUT_HEADER_BYTES);
+        }
+        Self {
+            len: Cell::new(0),
+            bytes: UnsafeCell::new([0; N]),
+            is_borrowed: Cell::new(false),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        (self.len.get() as usize).min(N)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn with_str<R>(&self, read: impl FnOnce(&str) -> R) -> R {
+        let was_borrowed = self.is_borrowed.replace(true);
+        // @SAFETY set panics while is_borrowed is set, and the Host writes only between two calls of render(), so nothing writes the bytes while read holds them
+        let bytes: &[u8; N] = unsafe { &*self.bytes.get() };
+        // @SAFETY the bytes hold UTF-8, because the Host writes a str cut on a character boundary, set cuts on one too, and len stays at most N
+        let text = unsafe { core::str::from_utf8_unchecked(&bytes[..self.len()]) };
+        let result = read(text);
+        self.is_borrowed.set(was_borrowed);
+        result
+    }
+
+    pub fn clear(&self) {
+        self.set("");
+    }
+
+    /// Cuts `text` at the last character boundary that fits `N` bytes, and panics inside `with_str`.
+    pub fn set(&self, text: &str) {
+        assert!(
+            !self.is_borrowed.get(),
+            "a TextBuffer changed inside its with_str"
+        );
+        let len = text.floor_char_boundary(N);
+        // @SAFETY with_str is not running, so no reference into the bytes is alive
+        let bytes: &mut [u8; N] = unsafe { &mut *self.bytes.get() };
+        bytes[..len].copy_from_slice(&text.as_bytes()[..len]);
+        self.len.set(len as u32);
+    }
+
+    pub fn get_ref(&'static self) -> TextBufferRef {
+        let address = ptr::from_ref(self).addr() as u32;
+        // @SAFETY a TextBuffer is the 4-byte aligned header of N bytes, len stays at most N, and the static borrow keeps it alive for the whole run
+        unsafe { TextBufferRef::from_raw(address, N as u32, self.len() as u32) }
+    }
+}
+
+impl<const N: usize> Default for TextBuffer<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// `ctx` points at the `FrameContext` the Host wrote at `frame_arena_offset`, and the Host calls this once per frame.
 #[doc(hidden)]
 pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &FrameContext)) {
-    // @SAFETY the caller guarantees ctx points at the FrameContext inside the committed Frame Arena
-    let frame = unsafe { ctx.read() };
+    // @SAFETY the caller guarantees ctx points at the FrameContext inside the committed Frame Arena, the signature of render ends the reference before the outputs below are written, and no code inside render writes to the FrameContext because the outputs collect in Ui and ArenaSink writes from FRAME_ELEMENTS_OFFSET up
+    let frame = unsafe { &*ctx };
     HEAP_OFFSET.store(frame.heap_offset, Ordering::Relaxed);
     HEAP_SIZE.store(frame.heap_size, Ordering::Relaxed);
     let arena_end = frame.frame_arena_offset + frame.frame_arena_size;
@@ -161,31 +236,33 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
         low: frame.frame_arena_offset + FRAME_ELEMENTS_OFFSET,
         high: arena_end,
     };
-    let mut ui = Ui::new(sink, frame.hot_id, frame.clicked_id);
-    render(&mut ui, &frame);
+    let mut ui = Ui::new(sink, frame);
+    render(&mut ui, frame);
     let element_count = ui.get_element_count();
     let overflow = if ui.has_overflowed() {
-        FRAME_STATUS_ARENA_OVERFLOW
+        FRAME_OUTPUT_ARENA_OVERFLOW
     } else {
         0
     };
     let redraw = if ui.has_requested_redraw() {
-        FRAME_STATUS_REQUEST_REDRAW
+        FRAME_OUTPUT_REQUEST_REDRAW
     } else {
         0
     };
     let capture = if ui.has_requested_capture() {
-        FRAME_STATUS_WANTS_CAPTURE
+        FRAME_OUTPUT_WANTS_CAPTURE
     } else {
         0
     };
-    let status_flags = overflow | redraw | capture;
+    let output_flags = overflow | redraw | capture;
+    let requested_focus = ui.get_requested_focus();
     let sink = ui.into_sink();
-    // @SAFETY ctx is the same FrameContext read above and render holds no reference into it
+    // @SAFETY ctx is the FrameContext borrowed above and that borrow ended when render returned
     unsafe {
+        (*ctx).output_flags = output_flags;
         (*ctx).element_count = element_count;
         (*ctx).frame_bytes_used = arena_end - sink.high;
-        (*ctx).status_flags = status_flags;
+        (*ctx).requested_focus = requested_focus;
     }
 }
 
@@ -202,6 +279,12 @@ pub fn heap_alloc(size: u32, align: u32) -> Option<*mut u8> {
     }
     HEAP_USED.store(end - base, Ordering::Relaxed);
     Some(locate(start))
+}
+
+pub fn get_typed_text(frame: &FrameContext) -> &str {
+    let len = (frame.typed_len as usize).min(FRAME_TYPED_BYTES);
+    // @SAFETY the Host writes whole characters of a str into typed
+    unsafe { core::str::from_utf8_unchecked(&frame.typed[..len]) }
 }
 
 #[doc(hidden)]

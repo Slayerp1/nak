@@ -24,7 +24,7 @@ use crate::sandbox::{NakInstance, NakVerifyError, verify_nak};
 use crate::view::{FrameTimings, HOT_FRAME_INSTRUCTIONS, View};
 use nak_abi::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, FRAME_ELEMENTS_OFFSET,
-    FRAME_STATUS_ARENA_OVERFLOW, FRAME_STATUS_REQUEST_REDRAW, FrameContext, GpuPrimitive,
+    FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive,
     LAYOUT_RGBA_BUFFER, LAYOUT_WRAP, NAK_SIGNED_HEADER_BYTES, NakHeader, NakManifestSection,
     OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, PRIM_KIND_SHADOW,
     SectionLayout, UiElement, WireRequest, WireResponse,
@@ -296,6 +296,7 @@ fn solve_view(
             0,
             0,
             None,
+            None,
             Some(&instance.view()),
             &mut atlas,
             &mut primitives,
@@ -375,7 +376,7 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
     };
 
     let frame = render_frame(&mut instance, &mut solver, viewport);
-    assert_eq!(frame.status_flags, 0);
+    assert_eq!(frame.output_flags, 0);
     let mut atlas = Atlas::new_empty();
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver
@@ -384,6 +385,7 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
             0,
             0,
             0,
+            None,
             None,
             Some(&instance.view()),
             &mut atlas,
@@ -551,7 +553,7 @@ fn stress_guest_overflows_the_frame_arena_cleanly_and_keeps_its_heap_counter_acr
     };
 
     let frame = render_frame(&mut instance, &mut solver, viewport);
-    assert_ne!(frame.status_flags & FRAME_STATUS_ARENA_OVERFLOW, 0);
+    assert_ne!(frame.output_flags & FRAME_OUTPUT_ARENA_OVERFLOW, 0);
     assert_eq!(
         frame.element_count,
         (frame.frame_arena_size - FRAME_ELEMENTS_OFFSET - frame.frame_bytes_used)
@@ -570,7 +572,7 @@ fn stress_guest_overflows_the_frame_arena_cleanly_and_keeps_its_heap_counter_acr
         read_element_text(&instance, &solver, 0),
         format!("frames: 2 at {addr:#x}")
     );
-    assert_ne!(frame.status_flags & FRAME_STATUS_ARENA_OVERFLOW, 0);
+    assert_ne!(frame.output_flags & FRAME_OUTPUT_ARENA_OVERFLOW, 0);
     let element_bytes = frame.element_count * size_of::<UiElement>() as u32;
     let free_bytes =
         frame.frame_arena_size - FRAME_ELEMENTS_OFFSET - element_bytes - frame.frame_bytes_used;
@@ -592,7 +594,7 @@ fn stress_guest_overflows_the_frame_arena_cleanly_and_keeps_its_heap_counter_acr
     }
 
     let frame = render_frame(&mut instance, &mut solver, viewport);
-    assert_ne!(frame.status_flags & FRAME_STATUS_ARENA_OVERFLOW, 0);
+    assert_ne!(frame.output_flags & FRAME_OUTPUT_ARENA_OVERFLOW, 0);
     assert_eq!(frame.element_count, 1);
     assert_eq!(
         read_element_text(&instance, &solver, 0),
@@ -760,7 +762,7 @@ fn showcase_animation_steps_with_the_clock_caps_a_long_gap_and_stops_where_it_wa
         ..viewport
     };
     let frame = render_frame(&mut instance, &mut solver, press);
-    assert_ne!(frame.status_flags & FRAME_STATUS_REQUEST_REDRAW, 0);
+    assert_ne!(frame.output_flags & FRAME_OUTPUT_REQUEST_REDRAW, 0);
     find_element_by_text(&instance, &solver, "400 / 1000");
 
     timestamp_us += SHOWCASE_FRAME_STEPS * SHOWCASE_ANIMATION_STEP_US;
@@ -786,7 +788,7 @@ fn showcase_animation_steps_with_the_clock_caps_a_long_gap_and_stops_where_it_wa
         ..viewport
     };
     let frame = render_frame(&mut instance, &mut solver, close);
-    assert_eq!(frame.status_flags & FRAME_STATUS_REQUEST_REDRAW, 0);
+    assert_eq!(frame.output_flags & FRAME_OUTPUT_REQUEST_REDRAW, 0);
     find_element_by_text(&instance, &solver, "470 / 1000");
 }
 
@@ -808,6 +810,7 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
             0,
             0,
             0,
+            None,
             None,
             Some(&instance.view()),
             &mut atlas,
@@ -891,6 +894,7 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
                     0,
                     0,
                     0,
+                    None,
                     None,
                     Some(&instance.view()),
                     &mut atlas,

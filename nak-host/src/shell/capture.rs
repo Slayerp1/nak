@@ -11,7 +11,7 @@ use nak_abi::{
     FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
     FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
     FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
-    FRAME_BUTTON_YES, FRAME_STATUS_HAS_CAPTURE,
+    FRAME_BUTTON_YES, FRAME_TYPED_BYTES,
 };
 
 const ESCAPE_HOLD: Duration = Duration::from_millis(600);
@@ -50,6 +50,7 @@ pub(super) struct Capture {
     wheel_remainder: f32,
     pending_notches: i32,
     is_wheel_lit: bool,
+    typed: String,
 }
 
 impl Capture {
@@ -63,6 +64,7 @@ impl Capture {
             wheel_remainder: 0.0,
             pending_notches: 0,
             is_wheel_lit: false,
+            typed: String::new(),
         }
     }
 
@@ -82,6 +84,13 @@ impl Capture {
             self.escape_deadline = is_pressed.then(|| Instant::now() + ESCAPE_HOLD);
         }
         self.update_held_input(InputSource::Key(code), is_pressed)
+    }
+
+    pub(super) fn record_text(&mut self, text: &str) -> bool {
+        let queued = self.typed.len();
+        self.typed
+            .extend(text.chars().filter(|ch| !ch.is_control()));
+        self.typed.len() != queued
     }
 
     pub(super) fn apply_mouse_button(&mut self, button: MouseButton, is_pressed: bool) -> bool {
@@ -114,25 +123,36 @@ impl Capture {
         self.pending_notches != 0 || self.is_wheel_lit
     }
 
+    pub(super) fn has_typed_text(&self) -> bool {
+        !self.typed.is_empty()
+    }
+
+    pub(super) fn copy_typed_text(&self, typed: &mut [u8; FRAME_TYPED_BYTES]) -> u32 {
+        let len = self.typed.floor_char_boundary(FRAME_TYPED_BYTES);
+        typed[..len].copy_from_slice(&self.typed.as_bytes()[..len]);
+        len as u32
+    }
+
     pub(super) fn calculate_frame_motion(&self) -> [i16; 2] {
         self.motion
             .map(|axis| axis.trunc().clamp(i16::MIN.into(), i16::MAX.into()) as i16)
     }
 
-    pub(super) fn calculate_status_flags(&self) -> u32 {
+    pub(super) fn calculate_buttons(&self) -> u32 {
         BUTTON_INPUTS
             .iter()
             .enumerate()
             .filter(|&(slot, _)| self.held_inputs & 1 << slot != 0)
-            .fold(
-                FRAME_STATUS_HAS_CAPTURE | self.calculate_wheel_button(),
-                |buttons, (_, input)| buttons | input.button,
-            )
+            .fold(self.calculate_wheel_button(), |buttons, (_, input)| {
+                buttons | input.button
+            })
     }
 
     // @INVARIANT A notch reaches the guest as one render with its button lit and the next with it dark, so a guest that reads the edges of the mask sees two notches in a row as two presses
     pub(super) fn finish_render(&mut self) {
         self.motion = self.motion.map(f64::fract);
+        self.typed
+            .drain(..self.typed.floor_char_boundary(FRAME_TYPED_BYTES));
         self.is_wheel_lit = !self.is_wheel_lit && self.pending_notches != 0;
         if self.is_wheel_lit {
             self.pending_notches -= self.pending_notches.signum();

@@ -11,8 +11,8 @@ use nak_sdk::{
     FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
     FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
     FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
-    FRAME_BUTTON_YES, FRAME_STATUS_HAS_CAPTURE, FrameContext, MB, Style, Tone, Ui, Variant, id,
-    nak_main,
+    FRAME_BUTTON_YES, FRAME_INPUT_HAS_CAPTURE, FrameContext, MB, Style, Tone, Ui, Variant,
+    get_typed_text, id, nak_main,
 };
 
 mod libc;
@@ -107,6 +107,15 @@ const BUTTON_KEYS: [ButtonKey; 16] = [
     ButtonKey::new(FRAME_BUTTON_YES, b'y'), // Y
     ButtonKey::new(FRAME_BUTTON_MENU_BACK, KEY_BACKSPACE),
 ];
+const SAVE_NAMING_BUTTONS: u32 = FRAME_BUTTON_ENTER | FRAME_BUTTON_MENU | FRAME_BUTTON_MENU_BACK;
+const EMPTY_KEY_RING: KeyRing = KeyRing {
+    events: [KeyEvent {
+        key: 0,
+        is_pressed: false,
+    }; KEY_RING_CAPACITY],
+    first: 0,
+    len: 0,
+};
 
 static GAME: Global<Game> = Global::new(Game {
     stop: None,
@@ -114,10 +123,13 @@ static GAME: Global<Game> = Global::new(Game {
     owes_pause: false,
     owes_display: false,
     last_tic: 0,
-    status_flags: 0,
+    has_capture: false,
+    buttons: 0,
     motion_x: 0,
     timedemo: None,
     bench_fps: None,
+    pending_keyups: EMPTY_KEY_RING,
+    due_keyups: EMPTY_KEY_RING,
     draw_rate: DrawRate {
         started_us: None,
         drawn_at_start: 0,
@@ -129,14 +141,7 @@ static CLOCK: Global<Clock> = Global::new(Clock {
     slept_ms: 0,
     is_initializing: true,
 });
-static KEYS: Global<KeyRing> = Global::new(KeyRing {
-    events: [KeyEvent {
-        key: 0,
-        is_pressed: false,
-    }; KEY_RING_CAPACITY],
-    first: 0,
-    len: 0,
-});
+static KEYS: Global<KeyRing> = Global::new(EMPTY_KEY_RING);
 static SCREEN: Global<Screen> = Global::new(Screen {
     pixels: [0; SCREEN_PIXELS],
     palette: [0; PALETTE_COLORS],
@@ -178,6 +183,7 @@ unsafe extern "C" {
     static mut precache: c_uint;
     static mut key_prevweapon: c_int;
     static mut key_nextweapon: c_int;
+    static mut saveStringEnter: c_int;
 }
 
 #[unsafe(no_mangle)]
@@ -276,14 +282,21 @@ fn run_doom(call: unsafe extern "C" fn()) -> Option<()> {
 
 unsafe fn advance_game(game: &mut Game, frame: &FrameContext) -> Option<()> {
     unsafe {
-        let status_flags = frame.status_flags;
-        queue_button_changes(game.status_flags, status_flags);
-        let had_capture = game.status_flags & FRAME_STATUS_HAS_CAPTURE != 0;
-        let has_capture = status_flags & FRAME_STATUS_HAS_CAPTURE != 0;
-        if had_capture != has_capture {
-            game.owes_pause = had_capture;
+        let is_naming_save = saveStringEnter != 0;
+        // @INVARIANT While a save is named the buttons keep only Enter, Esc and Backspace, and the restricted value is the one kept, so a W held at the start sends its keyup and the end sends no keyup without its keydown
+        let buttons = if is_naming_save {
+            frame.buttons & SAVE_NAMING_BUTTONS
+        } else {
+            frame.buttons
+        };
+        queue_typed_keys(game, frame, is_naming_save);
+        queue_button_changes(game.buttons, buttons);
+        game.buttons = buttons;
+        let has_capture = frame.input_flags & FRAME_INPUT_HAS_CAPTURE != 0;
+        if game.has_capture != has_capture {
+            game.owes_pause = game.has_capture;
         }
-        game.status_flags = status_flags;
+        game.has_capture = has_capture;
         game.motion_x = if has_capture {
             game.motion_x
                 .saturating_add(c_int::from(frame.mouse_x) * MOUSE_TURN_NUMERATOR)
@@ -326,6 +339,12 @@ unsafe fn advance_game(game: &mut Game, frame: &FrameContext) -> Option<()> {
                 run_doom(nak_doom_post_mouse)?;
             }
         }
+        // @INVARIANT A typed key goes down in one tic and up in the next, so G_BuildTiccmd finds it in gamekeydown
+        let keys = &mut *KEYS.as_ptr();
+        while let Some(keyup) = game.due_keyups.pop() {
+            keys.push(keyup);
+        }
+        mem::swap(&mut game.due_keyups, &mut game.pending_keyups);
         run_doom(TryRunTics)?;
         if demoplayback == 0 {
             end_timedemo(game, frame.timestamp_us);
@@ -391,6 +410,24 @@ unsafe fn end_timedemo(game: &mut Game, now_us: u64) {
     if tics >= MIN_BENCH_TICS && elapsed_us > 0 {
         let fps = tics as u64 * MICROSECONDS_PER_SECOND / elapsed_us;
         game.bench_fps = Some(fps as u32);
+    }
+}
+
+// @INVARIANT DOOM keeps only ASCII, and outside the naming of a save the Y button already sends y
+unsafe fn queue_typed_keys(game: &mut Game, frame: &FrameContext, is_naming_save: bool) {
+    let keys = unsafe { &mut *KEYS.as_ptr() };
+    let typed = get_typed_text(frame)
+        .bytes()
+        .filter(|byte| byte.is_ascii() && (is_naming_save || !matches!(byte, b'y' | b'Y')));
+    for key in typed.map(|byte| byte.to_ascii_lowercase()) {
+        keys.push(KeyEvent {
+            key,
+            is_pressed: true,
+        });
+        game.pending_keyups.push(KeyEvent {
+            key,
+            is_pressed: false,
+        });
     }
 }
 
@@ -501,7 +538,7 @@ fn write_hud(ui: &mut Ui, frame: &FrameContext, hud: &HudForm, width: u16, game:
                 ui.text(text, OUTSIDE_LEVEL_TITLE);
             }
             ui.node(spacer);
-            if frame.status_flags & FRAME_STATUS_HAS_CAPTURE == 0 {
+            if frame.input_flags & FRAME_INPUT_HAS_CAPTURE == 0 {
                 ui.text(text.text_color(theme.text_muted), hud.play_hint);
             }
         }
@@ -596,10 +633,13 @@ struct Game {
     owes_pause: bool,
     owes_display: bool,
     last_tic: c_int,
-    status_flags: u32,
+    has_capture: bool,
+    buttons: u32,
     motion_x: c_int,
     timedemo: Option<TimedemoRun>,
     bench_fps: Option<u32>,
+    pending_keyups: KeyRing,
+    due_keyups: KeyRing,
     draw_rate: DrawRate,
 }
 

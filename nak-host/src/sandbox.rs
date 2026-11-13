@@ -12,7 +12,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use interpreter::Cpu;
 use nak_abi::{
     FRAME_ELEMENTS_OFFSET, FrameContext, HeaderError, NakHeader, OS_PAGE_BYTES, SectionLayout,
-    UiElement, signed_message_parts,
+    TEXT_INPUT_HEADER_BYTES, UiElement, signed_message_parts,
 };
 
 mod interpreter;
@@ -172,15 +172,26 @@ impl NakInstance {
             return Err(fault);
         }
         let l = self.mem.layout;
-        // @SECURITY The Host's layout replaces the six section and counter fields, whatever the caller passed.
+        // @SECURITY Only the input fields of the caller pass and the Host's layout fills the section fields, so line 2 and every reserved field reach the guest as 0 and an old FrameContext passed again hands no stale output to a guest that does not write it
         let ctx = FrameContext {
-            element_count: 0,
-            frame_bytes_used: 0,
+            viewport_w: ctx.viewport_w,
+            viewport_h: ctx.viewport_h,
+            mouse_x: ctx.mouse_x,
+            mouse_y: ctx.mouse_y,
+            hot_id: ctx.hot_id,
+            clicked_id: ctx.clicked_id,
+            timestamp_us: ctx.timestamp_us,
+            scroll_y: ctx.scroll_y,
+            input_flags: ctx.input_flags,
+            buttons: ctx.buttons,
+            typed_len: ctx.typed_len,
+            focused_field: ctx.focused_field,
+            typed: ctx.typed,
             frame_arena_offset: l.frame_arena_offset,
             frame_arena_size: l.frame_arena_size,
             heap_offset: l.heap_offset,
             heap_size: l.heap_size,
-            ..ctx
+            ..FrameContext::default()
         };
         let ctx_bytes = bytemuck::cast::<FrameContext, [u8; size_of::<FrameContext>()]>(ctx);
         self.mem
@@ -204,6 +215,16 @@ impl NakInstance {
             self.fault = Some(fault);
         }
         result
+    }
+
+    pub fn write_text_input(&mut self, address: u32, text: &str) {
+        let header = (text.len() as u32).to_le_bytes();
+        let bytes_address = address + TEXT_INPUT_HEADER_BYTES as u32;
+        // @INVARIANT Pass 0 of the last frame checked the whole buffer at address inside .data + .bss or the heap, and text fits its capacity
+        self.mem
+            .store(address, header)
+            .and_then(|()| self.mem.store_bytes(bytes_address, text.as_bytes()))
+            .expect("the text fits the buffer Pass 0 checked");
     }
 
     pub fn view(&self) -> GuestArena<'_> {
@@ -275,6 +296,14 @@ impl MmuSandbox {
         let ptr = self.check(addr, N as u32, true)?;
         // @SAFETY: `check` proved all `N` bytes are committed and writable; alignment 1 as in `load`.
         unsafe { ptr.cast::<[u8; N]>().write(bytes) };
+        Ok(())
+    }
+
+    fn store_bytes(&mut self, addr: u32, bytes: &[u8]) -> Result<(), SandboxTrap> {
+        let size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        let ptr = self.check(addr, size, true)?;
+        // @SAFETY `check` proved all `size` bytes are committed and writable, and `bytes` lives in Host memory outside the Arena
+        unsafe { ptr.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
         Ok(())
     }
 
@@ -356,7 +385,7 @@ pub struct GuestArena<'a> {
 
 impl<'a> GuestArena<'a> {
     pub fn read_frame_context(&self) -> FrameContext {
-        // @SAFETY `base` and `frame_arena_offset` are page aligned and the Frame Arena is committed, so the 64 bytes are readable through a 64-byte aligned pointer.
+        // @SAFETY `base` and `frame_arena_offset` are page aligned and the Frame Arena is committed, so the `FRAME_CONTEXT_BYTES` bytes are readable through a 64-byte aligned pointer.
         unsafe {
             self.locate(self.layout.frame_arena_offset)
                 .cast::<FrameContext>()
@@ -381,7 +410,7 @@ impl<'a> GuestArena<'a> {
             .locate(self.layout.frame_arena_offset + FRAME_ELEMENTS_OFFSET)
             .cast::<UiElement>();
         // @SECURITY One volatile copy per element, so a guest sharing the Output Region cannot change `parent_idx` or `text_len` between Pass 0 and Pass 4.
-        // @SAFETY `frame_fits` proved every element lies inside the committed Frame Arena, and the 64-byte header keeps the 8-byte alignment of `UiElement`.
+        // @SAFETY `frame_fits` proved every element lies inside the committed Frame Arena, and the 256-byte header keeps the 8-byte alignment of `UiElement`.
         for i in 0..count as usize {
             out.push(unsafe { first.add(i).read_volatile() });
         }
@@ -404,6 +433,14 @@ impl<'a> GuestArena<'a> {
         }
         // @SAFETY The range lies inside one committed section and the borrow keeps the guest from running while the slice lives.
         Some(unsafe { core::slice::from_raw_parts(self.locate(offset), len as usize) })
+    }
+
+    /// Readable sections that outlive the frame and that the guest writes, `.data + .bss` and the heap.
+    pub fn slice_persistent(&self, offset: u32, len: u32) -> Option<&'a [u8]> {
+        let l = &self.layout;
+        let is_persistent = is_inside(offset, len, l.data_offset, l.data_bss_size)
+            || is_inside(offset, len, l.heap_offset, l.heap_size);
+        is_persistent.then(|| self.slice(offset, len, 0)).flatten()
     }
 
     fn frame_fits(&self, count: u32, frame_bytes_used: u32) -> bool {
@@ -618,7 +655,8 @@ mod tests {
     use crate::layout::{ClipRect, LayoutSolver};
     use crate::measure::measure;
     use nak_abi::{
-        ARENA_CODE_OFFSET, GpuPrimitive, LAYOUT_COL, NAK_SIGNED_HEADER_BYTES, PRIM_KIND_GLYPH_GRAY,
+        ARENA_CODE_OFFSET, FRAME_TYPED_BYTES, GpuPrimitive, LAYOUT_COL, NAK_SIGNED_HEADER_BYTES,
+        PRIM_KIND_GLYPH_GRAY,
     };
 
     const MEASURED_SANDBOXES: u64 = 1_000;
@@ -901,40 +939,37 @@ mod tests {
         let image = signed_image(header, &payload);
         let mut instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
 
-        let ctx = FrameContext {
-            viewport_w: 800,
-            viewport_h: 600,
-            element_count: u32::MAX,
-            frame_bytes_used: u32::MAX,
-            frame_arena_offset: 0xDEAD_0000,
-            frame_arena_size: 0xDEAD_0000,
-            heap_offset: 0xDEAD_0000,
-            heap_size: 0xDEAD_0000,
-            ..Default::default()
-        };
+        let stale: FrameContext = bytemuck::cast([u8::MAX; size_of::<FrameContext>()]);
         assert_eq!(
-            instance.run_render(ctx).map(|fuel| fuel.instructions),
+            instance.run_render(stale).map(|fuel| fuel.instructions),
             Ok(4 + 6 * template_words + 4)
         );
 
         let arena = instance.view();
-        let seen = arena.read_frame_context();
         assert_eq!(
-            (
-                seen.frame_arena_offset,
-                seen.frame_arena_size,
-                seen.heap_offset,
-                seen.heap_size,
-                seen.frame_bytes_used
-            ),
-            (
-                l.frame_arena_offset,
-                l.frame_arena_size,
-                l.heap_offset,
-                l.heap_size,
-                0
-            ),
-            "the Host's layout must replace every section field the caller passed"
+            arena.read_frame_context(),
+            FrameContext {
+                viewport_w: u16::MAX,
+                viewport_h: u16::MAX,
+                mouse_x: -1,
+                mouse_y: -1,
+                hot_id: u64::MAX,
+                clicked_id: u64::MAX,
+                timestamp_us: u64::MAX,
+                scroll_y: -1,
+                input_flags: u32::MAX,
+                buttons: u32::MAX,
+                typed_len: u32::MAX,
+                focused_field: u64::MAX,
+                typed: [u8::MAX; FRAME_TYPED_BYTES],
+                frame_arena_offset: l.frame_arena_offset,
+                frame_arena_size: l.frame_arena_size,
+                heap_offset: l.heap_offset,
+                heap_size: l.heap_size,
+                element_count: 2,
+                ..FrameContext::default()
+            },
+            "the inputs pass, the Host's layout replaces the section fields, and every output and reserved field reaches the guest as 0"
         );
         let mut solver = LayoutSolver::new();
         solver.capture_and_validate_pass0(&arena).unwrap();
@@ -960,6 +995,7 @@ mod tests {
                 0,
                 0,
                 0,
+                None,
                 None,
                 Some(&arena),
                 &mut atlas,

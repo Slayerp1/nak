@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use winit::dpi::PhysicalPosition;
-use winit::event::{KeyEvent, MouseButton, MouseScrollDelta};
+use winit::event::{Ime, KeyEvent, MouseButton, MouseScrollDelta};
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
@@ -18,29 +18,29 @@ use winit::window::CursorIcon;
 use crate::atlas::Atlas;
 use crate::fetch::{LoadResult, RemoteAddress, WakeProxy};
 use crate::layout::{
-    ClipRect, FontAtlas, LayoutSolveResult, LayoutSolver, NodeRect, TextSelection,
+    ClipRect, FocusedField, FontAtlas, LayoutSolveResult, LayoutSolver, TextSelection,
     measure_text_width,
 };
 use crate::os_startup::{read_clipboard, write_clipboard};
 use crate::pages::HostPage;
 use crate::renderer::FrameSlot;
-use crate::view::{FrameTimings, Guest, View, calculate_elapsed_us};
-use address::AddressEdit;
+use crate::text_edit::TextEdit;
+use crate::view::{FrameTimings, View, calculate_elapsed_us};
 use capture::Capture;
 use devtools::{
     DEVTOOLS_TABS, DevTools, DevToolsTab, InspectedElement, PRESENT_MODE, write_devtools,
     write_inspector_boxes,
 };
 use nak_abi::{
-    FrameContext, GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT,
+    FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext,
+    GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT,
 };
 use nak_ui::{
-    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, PILL_MIN_WIDTH, Style, TEXT_FIELD_PADDING,
-    TextCursor, Tone, Ui, Variant, id, id_idx, with_alpha,
+    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, PILL_MIN_WIDTH, Style, Tone, Ui, Variant, id,
+    id_idx, with_alpha,
 };
 use tab::Tab;
 
-mod address;
 mod capture;
 mod devtools;
 mod tab;
@@ -115,6 +115,13 @@ pub struct ShellFrame {
     pub exit_requested: bool,
     pub cursor: CursorIcon,
     pub cycle_present_mode: bool,
+}
+
+#[derive(Copy, Clone, PartialEq)]
+pub struct ImeFocus {
+    pub tab_serial: u32,
+    pub view_index: usize,
+    pub field_id: u64,
 }
 
 pub struct Shell {
@@ -348,6 +355,10 @@ impl Shell {
             Mode::Dragging(Drag::Text { view_index }) => {
                 return self.select_text_to_pointer(view_index, false);
             }
+            Mode::Dragging(Drag::Field { view_index }) => {
+                let view = self.get_view_mut(view_index);
+                return view.place_field_caret(mouse_x.into(), mouse_y.into(), true);
+            }
             Mode::EditingAddress {
                 is_dragging: true, ..
             } => return self.place_address_caret(true),
@@ -418,6 +429,7 @@ impl Shell {
             return false;
         };
         let line_px = self.scroll_line_px;
+        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
         let view = self.get_view_mut(index);
         let delta_px = match delta {
             MouseScrollDelta::LineDelta(_, lines) => {
@@ -430,12 +442,16 @@ impl Shell {
                 whole as i32
             }
         };
-        view.scroll_by(delta_px)
+        view.scroll_field(delta_px, mouse_x, mouse_y) || view.scroll_by(delta_px)
     }
 
     pub fn apply_key_press(&mut self, event: &KeyEvent, window_w: u32, window_h: u32) -> bool {
-        if self.has_capture() && event.logical_key != Key::Named(NamedKey::F12) {
-            return self.apply_captured_key(event.physical_key, true, event.repeat);
+        if let Mode::Captured(capture) = &mut self.mode
+            && event.logical_key != Key::Named(NamedKey::F12)
+        {
+            let text = event.text.as_deref().unwrap_or_default();
+            let is_typed = !event.repeat && capture.record_text(text);
+            return capture.apply_key(event.physical_key, true, event.repeat) || is_typed;
         }
         let is_shortcut = self.modifiers.control_key() && !self.modifiers.alt_key();
         if !event.repeat && is_shortcut && is_letter_key(event, "c", KeyCode::KeyC) {
@@ -466,11 +482,42 @@ impl Shell {
             self.input.pending_shell_change = true;
             return true;
         }
-        self.edit_address(event, is_shortcut)
+        if self.apply_field_key(&event.logical_key, is_shortcut) {
+            return true;
+        }
+        let extends_selection = self.modifiers.shift_key();
+        self.edit_focused_text(|edit| {
+            Self::apply_text_key(edit, event, is_shortcut, extends_selection)
+        })
     }
 
     pub fn apply_key_release(&mut self, event: &KeyEvent) -> bool {
         self.apply_captured_key(event.physical_key, false, event.repeat)
+    }
+
+    pub fn apply_ime(&mut self, ime: &Ime) -> bool {
+        self.edit_focused_text(|edit| edit.apply_ime(ime))
+    }
+
+    pub fn find_ime_focus(&self) -> Option<ImeFocus> {
+        let tab = self.get_tab();
+        let field_id = match &self.mode {
+            Mode::EditingAddress { .. } => id_idx(ADDRESS_ID_NAME, tab.active_view as u32),
+            Mode::Captured(_) => return None,
+            Mode::Idle | Mode::Dragging(_) => tab.get_active_view().input.field_edit.as_ref()?.id,
+        };
+        Some(ImeFocus {
+            tab_serial: tab.serial,
+            view_index: tab.active_view,
+            field_id,
+        })
+    }
+
+    pub fn find_ime_caret(&self) -> Option<ClipRect> {
+        match &self.mode {
+            Mode::EditingAddress { .. } => self.shell_solver.get_caret_rect(),
+            _ => self.get_active_view().get_solver().get_caret_rect(),
+        }
     }
 
     pub fn release_capture_on_escape_hold(&mut self, now: Instant) -> bool {
@@ -498,6 +545,7 @@ impl Shell {
         }
         if is_first_file {
             self.close_address_edit();
+            self.focus_field(self.get_tab().active_view, 0);
         }
         let tab = self.get_tab_mut();
         let index = if is_first_file {
@@ -543,14 +591,14 @@ impl Shell {
         &mut self.get_tab_mut().views[index]
     }
 
-    fn get_address_edit(&self) -> Option<&AddressEdit> {
+    fn get_address_edit(&self) -> Option<&TextEdit> {
         match &self.mode {
             Mode::EditingAddress { edit, .. } => Some(edit),
             _ => None,
         }
     }
 
-    fn get_address_edit_mut(&mut self) -> Option<&mut AddressEdit> {
+    fn get_address_edit_mut(&mut self) -> Option<&mut TextEdit> {
         match &mut self.mode {
             Mode::EditingAddress { edit, .. } => Some(edit),
             _ => None,
@@ -595,6 +643,13 @@ impl Shell {
         let context = self.build_frame_context(index, view_rect, has_pointer, clicked_id);
         let mut timings = FrameTimings::default();
         self.get_view_mut(index).render(context, &mut timings);
+        let requested_focus = self.get_view(index).get_solver().get_requested_focus();
+        let takes_focus = index == self.get_tab().active_view
+            && matches!(self.mode, Mode::Idle | Mode::Dragging(_))
+            && self.shell_selection.is_none();
+        if requested_focus != 0 && takes_focus {
+            self.focus_field(index, requested_focus);
+        }
         timings
     }
 
@@ -610,19 +665,21 @@ impl Shell {
     ) -> LayoutSolveResult {
         let mut rendered = None;
         let view_hot_id = self.find_view_hot_id(index, has_pointer);
-        let status_flags = self.calculate_status_flags(index);
-        let has_motion = self
-            .find_view_capture(index)
-            .is_some_and(Capture::has_motion);
+        let capture = self.find_view_capture(index);
+        let input_flags = capture.map_or(0, |_| FRAME_INPUT_HAS_CAPTURE);
+        let buttons = capture.map_or(0, Capture::calculate_buttons);
+        let has_motion = capture.is_some_and(Capture::has_motion);
         let view = self.get_view(index);
         let redraws = self.honors_redraw(index) && !view.has_unsolved_frame();
         let input_changed = view_hot_id != view.input.hot_id
-            || status_flags != view.input.status_flags
+            || input_flags != view.input.input_flags
+            || buttons != view.input.buttons
             || has_motion;
         if (clicked_id.is_some() || input_changed || redraws) && view.is_running() {
             let input = &mut self.get_view_mut(index).input;
             input.hot_id = view_hot_id;
-            input.status_flags = status_flags;
+            input.input_flags = input_flags;
+            input.buttons = buttons;
             let clicked_id = clicked_id.unwrap_or(0);
             rendered = Some(self.render_view(index, view_rect, has_pointer, clicked_id));
             if let Mode::Captured(capture) = &mut self.mode
@@ -662,10 +719,12 @@ impl Shell {
     }
 
     fn honors_redraw(&self, index: usize) -> bool {
-        self.get_view(index).wants_redraw()
+        let view = self.get_view(index);
+        view.wants_redraw()
+            || view.has_unsent_field_input()
             || self
                 .find_view_capture(index)
-                .is_some_and(Capture::has_pending_wheel)
+                .is_some_and(|capture| capture.has_pending_wheel() || capture.has_typed_text())
     }
 
     fn apply_shell_action(&mut self, id: u64, window_w: u32, window_h: u32) -> bool {
@@ -754,29 +813,33 @@ impl Shell {
         window_h: u32,
         out_primitives: &mut [GpuPrimitive],
     ) -> Result<LayoutSolveResult, String> {
-        self.shell_solver
+        let focused_address = self.build_focused_address();
+        if let Mode::EditingAddress { edit, .. } = &self.mode {
+            self.shell_solver.set_preedit(edit.get_preedit());
+        }
+        let solved = self
+            .shell_solver
             .solve(
                 ClipRect::from_viewport(0, 0, clamp_to_i32(window_w), clamp_to_i32(window_h)),
                 0,
                 self.input.mouse_x.into(),
                 self.input.mouse_y.into(),
                 self.shell_selection,
+                focused_address,
                 None,
                 &mut Atlas::new_empty(),
                 out_primitives,
             )
-            .map_err(|error| format!("the shell frame fails layout with {error:?}"))
+            .map_err(|error| format!("the shell frame fails layout with {error:?}"))?;
+        let scroll = self.shell_solver.get_field_scroll();
+        if let Some(edit) = self.get_address_edit_mut() {
+            edit.set_scroll(scroll);
+        }
+        Ok(solved)
     }
 
     fn build_shell_ui(&mut self, window_w: u32, clicked_id: u64) {
         let atlas = Atlas::new_empty();
-        // @INVARIANT The field rect comes from the previous layout, so it is read before begin_host_frame clears the solver
-        let address_rect = self
-            .get_address_edit()
-            .and_then(|_| self.find_address_rect());
-        if let Some(edit) = self.get_address_edit_mut() {
-            edit.clamp_visible_start(address_rect, &atlas);
-        }
         let view_rects = self.calculate_view_rects();
         let revealed_view = self.revealed_view;
         let tabs = &self.tabs;
@@ -801,10 +864,7 @@ impl Shell {
             _ => self.find_view_index(SCROLLBAR_ID_NAME, self.shell_hot_id),
         };
         let edited = match &self.mode {
-            Mode::EditingAddress { edit, .. } => Some(EditedAddress {
-                visible_text: edit.get_visible_text(),
-                cursor: edit.measure_cursor(&atlas),
-            }),
+            Mode::EditingAddress { edit, .. } => Some(edit.get_text()),
             _ => None,
         };
         let capture_hint_w = self.has_capture().then(|| {
@@ -904,6 +964,7 @@ impl Shell {
 
     fn cycle_split(&mut self, window_w: u32, window_h: u32) {
         self.devtools.inspected_element = None;
+        self.focus_field(self.get_tab().active_view, 0);
         let added = self.get_tab_mut().cycle_split();
         self.revealed_view = self.find_reveal_zone_view();
         for &index in added {
@@ -939,6 +1000,7 @@ impl Shell {
             return;
         }
         if matches!(self.mode, Mode::Idle) && self.select_text_to_pointer(None, true) {
+            self.focus_field(self.get_tab().active_view, 0);
             self.mode = Mode::Dragging(Drag::Text { view_index: None });
         }
         if self.apply_shell_action(shell_hot_id, window_w, window_h) {
@@ -950,17 +1012,27 @@ impl Shell {
         let view_index = self.find_pointer_view(0);
         if let Some(index) = view_index {
             self.clear_text_selections();
-            self.get_tab_mut().active_view = index;
+            self.activate_view(index);
             if self.get_view(index).wants_capture() {
+                self.focus_field(index, 0);
                 let hidden_pointer = [self.input.mouse_x, self.input.mouse_y];
                 self.record_pointer_left();
                 self.mode = Mode::Captured(Capture::new(index, hidden_pointer));
                 return;
             }
+            let clicked_id = self.find_view_hot_id(index, true);
             self.input.clicked_view = Some(ViewClick {
                 view_index: index,
-                clicked_id: self.find_view_hot_id(index, true),
+                clicked_id,
             });
+            self.focus_field(index, clicked_id);
+            let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+            let extends_selection = self.modifiers.shift_key();
+            let view = self.get_view_mut(index);
+            if view.place_field_caret(mouse_x, mouse_y, extends_selection) {
+                self.mode = Mode::Dragging(Drag::Field { view_index: index });
+                return;
+            }
         }
         if self.select_text_to_pointer(view_index, true) {
             self.mode = Mode::Dragging(Drag::Text { view_index });
@@ -1004,8 +1076,9 @@ impl Shell {
     fn activate_view(&mut self, index: usize) {
         let tab = self.get_tab_mut();
         if index != tab.active_view {
-            tab.active_view = index;
+            let previous = mem::replace(&mut tab.active_view, index);
             self.close_address_edit();
+            self.focus_field(previous, 0);
         }
     }
 
@@ -1113,6 +1186,7 @@ impl Shell {
     }
 
     fn leave_active_tab(&mut self) {
+        self.apply_ime(&Ime::Disabled);
         if let Mode::EditingAddress { edit, .. } = mem::replace(&mut self.mode, Mode::Idle) {
             self.get_tab_mut().address_draft = Some(edit);
         }
@@ -1170,13 +1244,14 @@ impl Shell {
     }
 
     fn focus_address(&mut self) {
+        self.focus_field(self.get_tab().active_view, 0);
         if let Some(edit) = self.get_address_edit_mut() {
             edit.select_all();
             return;
         }
-        let address = self.get_active_view().get_address().into_owned();
+        let edit = TextEdit::new(&self.get_active_view().get_address(), usize::MAX, false);
         self.mode = Mode::EditingAddress {
-            edit: AddressEdit::new(address),
+            edit,
             is_dragging: false,
         };
     }
@@ -1187,11 +1262,94 @@ impl Shell {
         }
     }
 
-    fn edit_address(&mut self, event: &KeyEvent, is_shortcut: bool) -> bool {
-        let extends_selection = self.modifiers.shift_key();
-        let Some(edit) = self.get_address_edit_mut() else {
+    fn focus_field(&mut self, index: usize, id: u64) {
+        let field = self.get_view(index).input.field_edit.as_ref();
+        if field.map_or(0, |field| field.id) == id {
+            return;
+        }
+        self.flush_field_input(index);
+        self.get_view_mut(index).focus_field(id);
+    }
+
+    // @INVARIANT A blur or an Enter never lets a later key mix into input the guest has not seen, so the pending edit or Enter reaches the guest in one render first
+    fn flush_field_input(&mut self, index: usize) {
+        let field = self.get_view(index).input.field_edit.as_ref();
+        if field.is_some_and(|field| field.pending_flags != 0) {
+            let view_rect = self.calculate_view_rects()[index];
+            self.render_view(index, view_rect, self.pointer_view == Some(index), 0);
+        }
+    }
+
+    fn edit_focused_text(&mut self, apply: impl FnOnce(&mut TextEdit) -> bool) -> bool {
+        if let Some(edit) = self.get_address_edit_mut() {
+            return apply(edit);
+        }
+        let index = self.get_tab().active_view;
+        let Some(field) = &mut self.get_view_mut(index).input.field_edit else {
             return false;
         };
+        let is_handled = apply(&mut field.edit);
+        if field.edit.take_change() {
+            field.pending_flags |= FRAME_INPUT_TEXT_EDITED;
+        }
+        is_handled
+    }
+
+    fn apply_field_key(&mut self, key: &Key, is_shortcut: bool) -> bool {
+        let index = self.get_tab().active_view;
+        let Some(field) = &mut self.get_view_mut(index).input.field_edit else {
+            return false;
+        };
+        let is_multiline = field.edit.is_multiline();
+        match key {
+            Key::Named(NamedKey::Enter) if is_multiline && !is_shortcut => {
+                return self.edit_focused_text(|edit| {
+                    edit.insert("\n");
+                    true
+                });
+            }
+            Key::Named(NamedKey::ArrowUp) if is_multiline => {
+                return self.move_field_caret(index, -1, None);
+            }
+            Key::Named(NamedKey::ArrowDown) if is_multiline => {
+                return self.move_field_caret(index, 1, None);
+            }
+            Key::Named(NamedKey::Home) if is_multiline && !is_shortcut => {
+                return self.move_field_caret(index, 0, Some(i32::MIN));
+            }
+            Key::Named(NamedKey::End) if is_multiline && !is_shortcut => {
+                return self.move_field_caret(index, 0, Some(i32::MAX));
+            }
+            Key::Named(NamedKey::Enter) => {
+                field.pending_flags |= FRAME_INPUT_TEXT_SUBMITTED;
+                self.flush_field_input(index);
+            }
+            Key::Named(NamedKey::Escape) => self.focus_field(index, 0),
+            Key::Named(NamedKey::Tab) if !is_shortcut => {
+                let id = field.id;
+                self.flush_field_input(index);
+                let solver = self.get_view(index).get_solver();
+                if let Some(next) = solver.find_next_text_input(id, self.modifiers.shift_key()) {
+                    self.focus_field(index, next);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn move_field_caret(&mut self, index: usize, step: isize, x: Option<i32>) -> bool {
+        let extends_selection = self.modifiers.shift_key();
+        self.get_view_mut(index)
+            .move_field_caret(step, x, extends_selection)
+    }
+
+    fn apply_text_key(
+        edit: &mut TextEdit,
+        event: &KeyEvent,
+        is_shortcut: bool,
+        extends_selection: bool,
+    ) -> bool {
         if is_shortcut && is_letter_key(event, "a", KeyCode::KeyA) {
             edit.select_all();
             return true;
@@ -1208,21 +1366,26 @@ impl Shell {
             let Some(text) = read_clipboard() else {
                 return false;
             };
-            edit.insert(&text.replace(char::is_control, ""));
+            edit.paste(&text);
             return true;
         }
         edit.apply_key(event, is_shortcut, extends_selection)
     }
 
     fn place_address_caret(&mut self, extends_selection: bool) -> bool {
-        let Some(rect) = self.find_address_rect() else {
+        let address = id_idx(ADDRESS_ID_NAME, self.get_tab().active_view as u32);
+        let Some(byte) = self.shell_solver.hit_test_input_byte(
+            address,
+            self.input.mouse_x.into(),
+            self.input.mouse_y.into(),
+            &Atlas::new_empty(),
+        ) else {
             return false;
         };
-        let click_x = i32::from(self.input.mouse_x) - rect.x - i32::from(TEXT_FIELD_PADDING);
         let Some(edit) = self.get_address_edit_mut() else {
             return false;
         };
-        edit.place_caret(click_x, extends_selection, &Atlas::new_empty());
+        edit.place_caret(byte, extends_selection);
         true
     }
 
@@ -1280,7 +1443,8 @@ impl Shell {
     }
 
     fn copy_selected_text(&self) {
-        let text = match self.get_address_edit() {
+        let field = self.get_active_view().input.field_edit.as_ref();
+        let text = match self.get_address_edit().or(field.map(|field| &field.edit)) {
             Some(edit) => edit.get_selected_text().map(str::to_owned),
             None => self
                 .shell_selection
@@ -1297,14 +1461,10 @@ impl Shell {
         }
     }
 
-    fn find_address_rect(&self) -> Option<NodeRect> {
+    fn build_focused_address(&self) -> Option<FocusedField> {
+        let edit = self.get_address_edit()?;
         let address = id_idx(ADDRESS_ID_NAME, self.get_tab().active_view as u32);
-        let index = self
-            .shell_solver
-            .elements()
-            .iter()
-            .position(|element| element.id == address)?;
-        Some(self.shell_solver.get_node_rect(index))
+        Some(edit.to_focused_field(address))
     }
 
     fn is_active_address(&self, shell_id: u64) -> bool {
@@ -1441,7 +1601,7 @@ impl Shell {
     fn pick_cursor_icon(&self) -> CursorIcon {
         let hot_id = match self.mode {
             Mode::Dragging(Drag::Divider(divider)) => divider,
-            Mode::Dragging(Drag::Text { .. })
+            Mode::Dragging(Drag::Text { .. } | Drag::Field { .. })
             | Mode::EditingAddress {
                 is_dragging: true, ..
             } => return CursorIcon::Text,
@@ -1451,8 +1611,22 @@ impl Shell {
         match hot_id {
             DIVIDER_X => CursorIcon::ColResize,
             DIVIDER_Y => CursorIcon::RowResize,
+            _ if self.is_text_input_under_pointer() => CursorIcon::Text,
             _ => CursorIcon::Default,
         }
+    }
+
+    fn is_text_input_under_pointer(&self) -> bool {
+        let mouse_x = i32::from(self.input.mouse_x);
+        let mouse_y = i32::from(self.input.mouse_y);
+        self.shell_solver.is_text_input_at(mouse_x, mouse_y)
+            || self
+                .find_pointer_view(self.shell_hot_id)
+                .is_some_and(|index| {
+                    self.get_view(index)
+                        .get_solver()
+                        .is_text_input_at(mouse_x, mouse_y)
+                })
     }
 
     fn release_capture(&mut self) -> bool {
@@ -1489,11 +1663,6 @@ impl Shell {
             .filter(|capture| capture.view_index == view_index)
     }
 
-    fn calculate_status_flags(&self, view_index: usize) -> u32 {
-        self.find_view_capture(view_index)
-            .map_or(0, Capture::calculate_status_flags)
-    }
-
     fn build_frame_context(
         &self,
         index: usize,
@@ -1512,7 +1681,7 @@ impl Shell {
             [NO_POINTER, NO_POINTER]
         };
         let view = self.get_view(index);
-        FrameContext {
+        let mut context = FrameContext {
             viewport_w: view_rect.get_width(),
             viewport_h: view_rect.get_height(),
             mouse_x,
@@ -1521,19 +1690,21 @@ impl Shell {
             clicked_id,
             timestamp_us: self.started.elapsed().as_millis() as u64 * 1000,
             scroll_y: view.input.scroll_y,
-            status_flags: view.input.status_flags,
+            input_flags: view.input.input_flags,
+            buttons: view.input.buttons,
             ..FrameContext::default()
+        };
+        if let Some(capture) = self.find_view_capture(index) {
+            context.typed_len = capture.copy_typed_text(&mut context.typed);
         }
+        context
     }
 }
 
 enum Mode {
     Idle,
     Dragging(Drag),
-    EditingAddress {
-        edit: AddressEdit,
-        is_dragging: bool,
-    },
+    EditingAddress { edit: TextEdit, is_dragging: bool },
     Captured(Capture),
 }
 
@@ -1548,18 +1719,15 @@ enum Drag {
     Text {
         view_index: Option<usize>,
     },
+    Field {
+        view_index: usize,
+    },
 }
 
 #[derive(Copy, Clone)]
 struct ViewClick {
     view_index: usize,
     clicked_id: u64,
-}
-
-#[derive(Copy, Clone)]
-struct EditedAddress<'a> {
-    visible_text: &'a str,
-    cursor: TextCursor,
 }
 
 struct WindowInput {
@@ -1621,7 +1789,7 @@ fn write_cells(
     ui: &mut Ui<&mut LayoutSolver>,
     tab: &Tab,
     rects: &[ClipRect; 4],
-    edited: Option<EditedAddress<'_>>,
+    edited: Option<&str>,
     revealed_view: Option<usize>,
 ) {
     let columns = if tab.split.has_cut_x() { 2 } else { 1 };
@@ -1645,7 +1813,7 @@ fn write_cell(
     tab: &Tab,
     index: usize,
     rect: ClipRect,
-    edited: Option<EditedAddress<'_>>,
+    edited: Option<&str>,
     is_revealed: bool,
 ) {
     let view = &tab.views[index];
@@ -1659,13 +1827,7 @@ fn write_cell(
     let cell = Style::new().col().w(rect.get_width()).h(rect.get_height());
     ui.container(cell, |ui| {
         if shows_bar {
-            match edited {
-                Some(edited) => {
-                    let guest = view.get_guest();
-                    write_view_bar(ui, index, edited.visible_text, Some(edited.cursor), guest);
-                }
-                None => write_view_bar(ui, index, &view.get_address(), None, view.get_guest()),
-            }
+            write_view_bar(ui, index, view, edited);
         }
         if !has_banners {
             return;
@@ -1694,18 +1856,20 @@ fn write_cell(
     });
 }
 
-fn write_view_bar(
-    ui: &mut Ui<&mut LayoutSolver>,
-    index: usize,
-    address: &str,
-    cursor: Option<TextCursor>,
-    guest: Option<&Guest>,
-) {
-    let bar = BAR_STYLE.bg(ui.theme.bg).id(VIEW_BAR);
+fn write_view_bar(ui: &mut Ui<&mut LayoutSolver>, index: usize, view: &View, edited: Option<&str>) {
+    let theme = ui.theme;
+    let bar = BAR_STYLE.bg(theme.bg).id(VIEW_BAR);
+    let address = view.get_address();
     ui.container(bar, |ui| {
         ui.icon_button(id_idx(BAR_RELOAD_ID_NAME, index as u32), ICON_RELOAD);
-        ui.text_field(id_idx(ADDRESS_ID_NAME, index as u32), address, cursor);
-        if let Some(guest) = guest
+        let field = ui.style_text_field(id_idx(ADDRESS_ID_NAME, index as u32));
+        let field = if edited.is_some() {
+            field.border(theme.primary, 1)
+        } else {
+            field
+        };
+        ui.text_field_copy(field, edited.unwrap_or(&address));
+        if let Some(guest) = view.get_guest()
             && let Some(status) = guest.format_key_status()
         {
             ui.badge(&status, guest.pick_key_tone());
@@ -1881,22 +2045,27 @@ mod tests {
     use super::*;
     use crate::atlas::PIXELS;
     use crate::fetch::LoadError;
-    use crate::layout::TextPos;
+    use crate::layout::{NodeRect, TextPos};
     use crate::pipeline::{build_guests, read_guest_elf};
     use crate::renderer::RING_SLOT_BYTES;
     use crate::sandbox::test_support::{
-        TEST_KEY, counted_loop_image, counted_status_loop_image, signed_image, test_header,
+        TEST_KEY, counted_loop_image, counted_output_loop_image, signed_image, test_header,
     };
     use nak_abi::{
         FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU,
         FRAME_BUTTON_NEXT_WEAPON, FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_USE,
-        FRAME_STATUS_HAS_CAPTURE, FRAME_STATUS_REQUEST_REDRAW, FRAME_STATUS_WANTS_CAPTURE,
+        FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
     };
     use nak_ui::Theme;
     use winit::event::MouseButton;
+    use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home};
 
     const ANIMATE: u64 = id("animate");
-    const STATUS_FLAGS: u64 = id("status_flags");
+    const INPUT_LINE: u64 = id("input_line");
+    const FIELD_ID_NAME: &str = "field";
+    const FOCUS_FIELD: u64 = id("focus_field");
+    const SENT: u64 = id("sent");
+    const NOTES: u64 = id("notes");
     const SHOWCASE_PROGRESS_WIDTH: u16 = 240;
     const SHOWCASE_PROGRESS_HEIGHT: u16 = 8;
     const ANIMATION_WAIT: Duration = Duration::from_millis(20);
@@ -2439,6 +2608,112 @@ mod tests {
         assert_eq!(shell.tabs.len(), 1);
     }
 
+    // Catches a shell that drops the scroll the solver gave the address, so the field jumps toward its start when the caret moves left inside it, and an arrow over the address field or a text cursor away from it.
+    #[test]
+    fn the_address_keeps_its_scroll_when_the_caret_moves_inside_it_and_shows_the_text_cursor() {
+        let mut buffers = FrameBuffers::new();
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
+        shell.render_opening_frame(1280, 800);
+        shell.apply_shell_action(id_idx(ADDRESS_ID_NAME, 0), 1280, 800);
+        let segment = "segment/";
+        let address = format!("nak://example.test/{}", segment.repeat(40));
+        shell.get_address_edit_mut().unwrap().insert(&address);
+        buffers.draw(&mut shell);
+        let at_end = shell.build_focused_address().unwrap();
+        assert!(at_end.scroll_x > 0);
+        let edit = shell.get_address_edit_mut().unwrap();
+        edit.place_caret(at_end.caret - segment.len(), false);
+        buffers.draw(&mut shell);
+        assert_eq!(
+            shell.build_focused_address().unwrap().scroll_x,
+            at_end.scroll_x
+        );
+
+        let field = find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).unwrap();
+        let on_field = [field.x + field.w / 2, field.y + field.h / 2].map(f64::from);
+        shell.record_pointer(PhysicalPosition::new(on_field[0], on_field[1]));
+        assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::Text);
+        shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+        assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::Default);
+    }
+
+    // Catches a composition that misses the field, reaches the guest before its commit or leaves the IME window at the old caret, committed text that misses the guest buffer or FRAME_INPUT_TEXT_EDITED, a host copy that keeps the text a guest cleared on submit, a key right after Enter that joins the submitted text, a Tab or a blur that drops an edit the guest has not seen, a Tab to the wrong field, and a focus request the shell ignores.
+    #[test]
+    fn showcase_fields_hand_every_edit_and_enter_to_the_guest_before_the_focus_moves() {
+        let files = GuestFiles::write("text_field", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let [first, second] = [0, 1].map(|index| id_idx(FIELD_ID_NAME, index));
+        click_view_element(&mut shell, &mut buffers, first);
+        let empty_caret = shell.find_ime_caret().unwrap();
+        shell.apply_ime(&Ime::Preedit("ά".to_owned(), None));
+        buffers.draw(&mut shell);
+        assert_eq!(read_view_text(&shell, first), "ά");
+        assert!(!shell.get_view(0).has_unsent_field_input());
+        assert!(shell.find_ime_caret().unwrap().min_x > empty_caret.min_x);
+        shell.apply_ime(&Ime::Commit("hé".to_owned()));
+        buffers.draw(&mut shell);
+        assert_eq!(read_view_text(&shell, first), "hé");
+        let context = shell.get_view(0).get_guest().unwrap().read_frame_context();
+        assert_eq!(
+            (context.focused_field, context.input_flags),
+            (first, FRAME_INPUT_TEXT_EDITED)
+        );
+
+        shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
+        shell.apply_ime(&Ime::Commit("x".to_owned()));
+        buffers.draw(&mut shell);
+        assert_eq!(
+            [read_view_text(&shell, SENT), read_view_text(&shell, first)],
+            ["hé", "x"]
+        );
+
+        shell.apply_ime(&Ime::Commit("y".to_owned()));
+        shell.apply_field_key(&Key::Named(NamedKey::Tab), false);
+        shell.apply_ime(&Ime::Commit("z".to_owned()));
+        shell.apply_field_key(&Key::Named(NamedKey::Escape), false);
+        let texts = [first, second].map(|field| read_view_text(&shell, field));
+        assert_eq!(texts, ["xy", "z"]);
+        assert!(shell.get_view(0).input.field_edit.is_none());
+
+        buffers.draw(&mut shell);
+        click_view_element(&mut shell, &mut buffers, FOCUS_FIELD);
+        let focused = shell.get_view(0).input.field_edit.as_ref();
+        assert_eq!(focused.map(|field| field.id), Some(first));
+    }
+
+    // Catches line breaks that miss the guest buffer of a text area, an Enter that submits in place of a new line, moves up and down that drift left over a short line, Home and End that leave the line, and a wheel over an overflowing area that scrolls the page.
+    #[test]
+    fn a_showcase_text_area_keeps_its_lines_moves_its_caret_by_lines_and_takes_the_wheel() {
+        let files = GuestFiles::write("text_area", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        click_view_element(&mut shell, &mut buffers, NOTES);
+        shell.apply_ime(&Ime::Commit("abcdef\r\nab".to_owned()));
+        shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
+        shell.apply_ime(&Ime::Commit("abcdef".to_owned()));
+        buffers.draw(&mut shell);
+        assert_eq!(read_view_text(&shell, NOTES), "abcdef\nab\nabcdef");
+        let mut press = |shell: &mut Shell, key| {
+            shell.apply_field_key(&Key::Named(key), false);
+            buffers.draw(shell);
+            read_field_edit(shell).get_caret()
+        };
+        let keys = [ArrowUp, ArrowUp, ArrowDown, Home, End, ArrowDown];
+        assert_eq!(keys.map(|key| press(&mut shell, key)), [9, 6, 9, 7, 9, 12]);
+
+        shell.apply_ime(&Ime::Commit("\n1\n2\n3\n4".to_owned()));
+        buffers.draw(&mut shell);
+        let read_scroll_y = |shell: &Shell| read_field_edit(shell).to_focused_field(NOTES).scroll_y;
+        assert!(read_scroll_y(&shell) > 0);
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0)));
+        buffers.draw(&mut shell);
+        assert_eq!(read_scroll_y(&shell), 0);
+        assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0)));
+    }
+
     // Catches a failed drop on another pane that carries the text typed for the active pane into the bar of the pane under the pointer.
     #[test]
     fn a_failed_drop_on_another_pane_leaves_no_typed_text_in_its_bar() {
@@ -2668,7 +2943,7 @@ mod tests {
         let files = GuestFiles::write("redraw_opening", 1);
         fs::write(
             &files.paths[0],
-            counted_status_loop_image(HOT_LOOP_ITERATIONS, FRAME_STATUS_REQUEST_REDRAW),
+            counted_output_loop_image(HOT_LOOP_ITERATIONS, FRAME_OUTPUT_REQUEST_REDRAW),
         )
         .unwrap();
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
@@ -2705,22 +2980,25 @@ mod tests {
         shell.apply_shell_action(SPLIT, 1280, 800);
         shell.load_into_view(1, View::open_file(&files.paths[0]), 1280, 800);
         buffers.draw(&mut shell);
-        click_view_element(&mut shell, &mut buffers, STATUS_FLAGS);
+        click_view_element(&mut shell, &mut buffers, INPUT_LINE);
         assert!(shell.get_capture().is_some());
         assert!(shell.get_view(0).input.selection.is_none());
         assert_eq!(read_frame_clicked_id(&shell), 0);
         assert_eq!(
-            read_shown_status_flags(shell.get_view(0)),
-            FRAME_STATUS_HAS_CAPTURE
+            read_shown_input(shell.get_view(0)),
+            ShownInput::new_captured(0)
         );
 
         press_left(&mut shell);
         apply_key(&mut shell, KeyCode::KeyW, true);
         buffers.draw(&mut shell);
-        let forward_fire = FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FORWARD | FRAME_BUTTON_FIRE;
-        assert_eq!(read_shown_status_flags(shell.get_view(0)), forward_fire);
+        let forward_fire = FRAME_BUTTON_FORWARD | FRAME_BUTTON_FIRE;
+        assert_eq!(
+            read_shown_input(shell.get_view(0)),
+            ShownInput::new_captured(forward_fire)
+        );
         assert_eq!(read_frame_clicked_id(&shell), 0);
-        assert_eq!(read_shown_status_flags(shell.get_view(1)), 0);
+        assert_eq!(read_shown_input(shell.get_view(1)), ShownInput::default());
         apply_key(&mut shell, KeyCode::Space, true);
         assert!(release_left(&mut shell));
         apply_key(&mut shell, KeyCode::ArrowUp, true);
@@ -2728,16 +3006,16 @@ mod tests {
         assert!(shell.apply_mouse_button(MouseButton::Right, true, 1280, 800));
         buffers.draw(&mut shell);
         assert_eq!(
-            read_shown_status_flags(shell.get_view(0)),
-            forward_fire | FRAME_BUTTON_USE
+            read_shown_input(shell.get_view(0)),
+            ShownInput::new_captured(forward_fire | FRAME_BUTTON_USE)
         );
         shell.apply_mouse_button(MouseButton::Right, false, 1280, 800);
         apply_key(&mut shell, KeyCode::ArrowUp, false);
         assert!(!shell.apply_captured_key(PhysicalKey::Code(KeyCode::KeyS), true, true));
         buffers.draw(&mut shell);
         assert_eq!(
-            read_shown_status_flags(shell.get_view(0)),
-            FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FIRE
+            read_shown_input(shell.get_view(0)),
+            ShownInput::new_captured(FRAME_BUTTON_FIRE)
         );
     }
 
@@ -2753,8 +3031,8 @@ mod tests {
         assert!(!shell.release_capture_on_escape_hold(deadline - Duration::from_millis(1)));
         buffers.draw(&mut shell);
         assert_eq!(
-            read_shown_status_flags(shell.get_view(0)),
-            FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FORWARD | FRAME_BUTTON_MENU
+            read_shown_input(shell.get_view(0)),
+            ShownInput::new_captured(FRAME_BUTTON_FORWARD | FRAME_BUTTON_MENU)
         );
         apply_key(&mut shell, KeyCode::Escape, false);
         assert!(!shell.release_capture_on_escape_hold(deadline));
@@ -2810,8 +3088,8 @@ mod tests {
         assert!(shell.get_capture().is_some());
         assert_eq!(shell.tabs.len(), 2);
         assert_eq!(
-            read_shown_status_flags(shell.get_view(0)),
-            FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FORWARD
+            read_shown_input(shell.get_view(0)),
+            ShownInput::new_captured(FRAME_BUTTON_FORWARD)
         );
 
         let mut shell = open_workspace_guest(&files, "keys");
@@ -2837,8 +3115,8 @@ mod tests {
         apply_key(&mut shell, KeyCode::KeyS, true);
         buffers.draw(&mut shell);
         assert_eq!(
-            read_shown_status_flags(shell.get_view(0)),
-            FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FORWARD | FRAME_BUTTON_BACKWARD
+            read_shown_input(shell.get_view(0)),
+            ShownInput::new_captured(FRAME_BUTTON_FORWARD | FRAME_BUTTON_BACKWARD)
         );
         assert_eq!(read_frame_motion(&shell), [0, 0]);
         assert!(shell.record_mouse_motion(0.5, 0.0));
@@ -2866,12 +3144,15 @@ mod tests {
         let files = GuestFiles::write("capture_wheel", 1);
         let mut buffers = FrameBuffers::new();
         let mut shell = open_captured_keys(&files, &mut buffers);
-        let held = FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FORWARD;
+        let held = FRAME_BUTTON_FORWARD;
         assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -2.0)));
         for shown in [FRAME_BUTTON_NEXT_WEAPON, 0, FRAME_BUTTON_NEXT_WEAPON, 0] {
             assert!(shell.has_redraw_request());
             buffers.draw(&mut shell);
-            assert_eq!(read_shown_status_flags(shell.get_view(0)), held | shown);
+            assert_eq!(
+                read_shown_input(shell.get_view(0)),
+                ShownInput::new_captured(held | shown)
+            );
         }
         assert!(!shell.has_redraw_request());
 
@@ -2879,8 +3160,8 @@ mod tests {
         assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 0.5)));
         buffers.draw(&mut shell);
         assert_eq!(
-            read_shown_status_flags(shell.get_view(0)),
-            held | FRAME_BUTTON_PREVIOUS_WEAPON
+            read_shown_input(shell.get_view(0)),
+            ShownInput::new_captured(held | FRAME_BUTTON_PREVIOUS_WEAPON)
         );
         buffers.draw(&mut shell);
         let notch_px = f64::from(SCROLL_LINES_PER_NOTCH * shell.scroll_line_px);
@@ -2888,8 +3169,8 @@ mod tests {
         assert!(shell.scroll(MouseScrollDelta::PixelDelta(swipe)));
         buffers.draw(&mut shell);
         assert_eq!(
-            read_shown_status_flags(shell.get_view(0)),
-            held | FRAME_BUTTON_PREVIOUS_WEAPON
+            read_shown_input(shell.get_view(0)),
+            ShownInput::new_captured(held | FRAME_BUTTON_PREVIOUS_WEAPON)
         );
         buffers.draw(&mut shell);
 
@@ -2903,17 +3184,41 @@ mod tests {
         assert!(!shell.has_redraw_request());
         apply_key(&mut shell, KeyCode::KeyR, false);
         buffers.draw(&mut shell);
-        assert_eq!(read_shown_status_flags(shell.get_view(0)), held);
+        assert_eq!(
+            read_shown_input(shell.get_view(0)),
+            ShownInput::new_captured(held)
+        );
+    }
+
+    // Catches typed text cut inside a character at the 32-byte limit of one render, text lost when it waits past one render, and a queue that keeps waking the guest once it is empty.
+    #[test]
+    fn typed_text_reaches_a_captured_guest_in_whole_characters_over_as_many_renders_as_it_needs() {
+        let files = GuestFiles::write("capture_typed", 1);
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_captured_keys(&files, &mut buffers);
+        let typed = format!("a{}", "αβγδεζηθικλμνξοπρστυ");
+        let Mode::Captured(capture) = &mut shell.mode else {
+            unreachable!("the keys guest holds the capture");
+        };
+        assert!(capture.record_text(&typed));
+        let chunks = [0, 1].map(|_| {
+            assert!(shell.has_redraw_request());
+            buffers.draw(&mut shell);
+            let context = shell.get_view(0).get_guest().unwrap().read_frame_context();
+            String::from_utf8(context.typed[..context.typed_len as usize].to_vec()).unwrap()
+        });
+        assert_eq!(chunks.concat(), typed);
+        assert!(!shell.has_redraw_request());
     }
 
     // Catches a capture that outlives its guest once the guest stops running, which keeps the hint on the bar and the keys away from the shell.
     #[test]
     fn the_capture_ends_once_its_guest_is_throttled() {
         let files = GuestFiles::write("capture_throttle", 1);
-        let status_flags = FRAME_STATUS_WANTS_CAPTURE | FRAME_STATUS_REQUEST_REDRAW;
+        let output_flags = FRAME_OUTPUT_WANTS_CAPTURE | FRAME_OUTPUT_REQUEST_REDRAW;
         fs::write(
             &files.paths[0],
-            counted_status_loop_image(HOT_LOOP_ITERATIONS, status_flags),
+            counted_output_loop_image(HOT_LOOP_ITERATIONS, output_flags),
         )
         .unwrap();
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
@@ -3127,7 +3432,7 @@ mod tests {
             }
         }
 
-        fn draw(&mut self, shell: &mut Shell) {
+        fn draw(&mut self, shell: &mut Shell) -> ShellFrame {
             let mut slot = FrameSlot {
                 primitives: &mut self.primitives,
                 atlas_dynamic: &mut self.atlas,
@@ -3135,7 +3440,22 @@ mod tests {
                 viewport_w: 1280,
                 viewport_h: 800,
             };
-            shell.render_frame(&mut slot).unwrap();
+            shell.render_frame(&mut slot).unwrap()
+        }
+    }
+
+    #[derive(Debug, Default, PartialEq)]
+    struct ShownInput {
+        input_flags: u32,
+        buttons: u32,
+    }
+
+    impl ShownInput {
+        fn new_captured(buttons: u32) -> Self {
+            Self {
+                input_flags: FRAME_INPUT_HAS_CAPTURE,
+                buttons,
+            }
         }
     }
 
@@ -3195,8 +3515,8 @@ mod tests {
         apply_key(&mut shell, KeyCode::KeyW, true);
         buffers.draw(&mut shell);
         assert_eq!(
-            read_shown_status_flags(shell.get_view(0)),
-            FRAME_STATUS_HAS_CAPTURE | FRAME_BUTTON_FORWARD
+            read_shown_input(shell.get_view(0)),
+            ShownInput::new_captured(FRAME_BUTTON_FORWARD)
         );
         shell
     }
@@ -3232,7 +3552,7 @@ mod tests {
     fn assert_keys_released(shell: &mut Shell, buffers: &mut FrameBuffers) {
         buffers.draw(shell);
         assert!(shell.get_capture().is_none());
-        assert_eq!(read_shown_status_flags(shell.get_view(0)), 0);
+        assert_eq!(read_shown_input(shell.get_view(0)), ShownInput::default());
     }
 
     fn read_frame_clicked_id(shell: &Shell) -> u64 {
@@ -3240,14 +3560,24 @@ mod tests {
         guest.read_frame_context().clicked_id
     }
 
+    fn read_field_edit(shell: &Shell) -> &TextEdit {
+        &shell.get_view(0).input.field_edit.as_ref().unwrap().edit
+    }
+
+    fn read_view_text(shell: &Shell, id: u64) -> &str {
+        let view = shell.get_view(0);
+        view.get_solver()
+            .get_element_text(find_view_element(view, id))
+    }
+
     fn read_frame_motion(shell: &Shell) -> [i16; 2] {
         let context = shell.get_view(0).get_guest().unwrap().read_frame_context();
         [context.mouse_x, context.mouse_y]
     }
 
-    fn read_shown_status_flags(view: &View) -> u32 {
+    fn read_shown_input(view: &View) -> ShownInput {
         let solver = view.get_solver();
-        let element_index = find_view_element(view, STATUS_FLAGS);
+        let element_index = find_view_element(view, INPUT_LINE);
         let selection = TextSelection {
             anchor: TextPos {
                 element_index,
@@ -3260,8 +3590,14 @@ mod tests {
             element_count: solver.elements().len(),
         };
         let text = solver.collect_selected_text(selection).unwrap();
-        let digits = text.strip_prefix("status_flags 0x").unwrap();
-        u32::from_str_radix(digits, 16).unwrap()
+        let (input_flags, buttons) = text
+            .strip_prefix("input_flags 0x")
+            .and_then(|rest| rest.split_once(" buttons 0x"))
+            .unwrap();
+        ShownInput {
+            input_flags: u32::from_str_radix(input_flags, 16).unwrap(),
+            buttons: u32::from_str_radix(buttons, 16).unwrap(),
+        }
     }
 
     fn find_view_element(view: &View, id: u64) -> usize {

@@ -125,14 +125,14 @@ pub(crate) fn counted_loop_image(iterations: u32) -> Vec<u8> {
     sign_code(&[&assemble_counted_loop(iterations)[..], &[ret()]].concat())
 }
 
-pub(crate) fn counted_status_loop_image(iterations: u32, status_flags: u32) -> Vec<u8> {
+pub(crate) fn counted_output_loop_image(iterations: u32, output_flags: u32) -> Vec<u8> {
     assert!(
-        status_flags < 2048,
+        output_flags < 2048,
         "one ADDI holds a 12-bit signed immediate"
     );
-    let offset = offset_of!(FrameContext, status_flags) as i32;
+    let offset = offset_of!(FrameContext, output_flags) as i32;
     let request = [
-        i(ADDI, T1, ZERO, status_flags as i32),
+        i(ADDI, T1, ZERO, output_flags as i32),
         s(SW, A0, T1, offset),
         ret(),
     ];

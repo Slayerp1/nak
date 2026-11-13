@@ -801,6 +801,7 @@ mod tests {
                     -1,
                     None,
                     None,
+                    None,
                     &mut Atlas::new_empty(),
                     &mut [],
                 )

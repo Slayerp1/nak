@@ -9,15 +9,16 @@ use std::time::Instant;
 
 use ash::vk;
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{CursorGrabMode, CursorIcon, Window, WindowId};
 
+use crate::layout::ClipRect;
 use crate::os_startup::{self, StartupTimer};
 use crate::renderer::{FrameOutcome, Renderer, RendererError, VulkanBase};
-use crate::shell::Shell;
+use crate::shell::{ImeFocus, Shell};
 use crate::view::calculate_elapsed_us;
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
@@ -47,6 +48,8 @@ pub struct App {
     measure_startup: bool,
     cursor: CursorIcon,
     is_pointer_locked: bool,
+    ime_focus: Option<ImeFocus>,
+    ime_caret: Option<ClipRect>,
     resizes: u64,
     frames_presented: u64,
     failure: Option<String>,
@@ -72,6 +75,8 @@ impl App {
             measure_startup,
             cursor: CursorIcon::Default,
             is_pointer_locked: false,
+            ime_focus: None,
+            ime_caret: None,
             resizes: 0,
             frames_presented: 0,
             failure: None,
@@ -136,6 +141,11 @@ impl ApplicationHandler for App {
                 self.shell.record_modifiers(modifiers.state());
             }
             WindowEvent::KeyboardInput { event, .. } => self.apply_key(&event),
+            WindowEvent::Ime(ime) => {
+                if self.shell.apply_ime(&ime) {
+                    self.request_redraw();
+                }
+            }
             WindowEvent::DroppedFile(path) => self.open_dropped_file(&path),
             _ => {}
         }
@@ -171,6 +181,7 @@ impl ApplicationHandler for App {
             self.request_redraw();
         }
         self.update_pointer_lock();
+        self.update_ime();
         let control_flow = self
             .shell
             .get_escape_deadline()
@@ -404,6 +415,26 @@ impl App {
         }
         window.set_cursor_visible(!has_capture);
         self.is_pointer_locked = has_capture;
+    }
+
+    // @INVARIANT A new field, address bar or tab closes the IME and opens it again, so a half composition never lands in the next one
+    fn update_ime(&mut self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        let focus = self.shell.find_ime_focus();
+        if focus != self.ime_focus {
+            window.set_ime_allowed(false);
+            window.set_ime_allowed(focus.is_some());
+            self.ime_focus = focus;
+        }
+        let caret = self.shell.find_ime_caret();
+        if let Some(rect) = caret.filter(|_| caret != self.ime_caret) {
+            let position = PhysicalPosition::new(rect.min_x, rect.min_y);
+            let size = PhysicalSize::new(rect.get_width(), rect.get_height());
+            window.set_ime_cursor_area(position, size);
+        }
+        self.ime_caret = caret;
     }
 
     fn open_dropped_file(&mut self, path: &Path) {

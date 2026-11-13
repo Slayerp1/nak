@@ -19,14 +19,18 @@ use crate::fetch::{
     FetchedImage, LoadError, LoadResult, LoadTimings, RemoteAddress, WakeProxy, is_nak_address,
     spawn_fetch,
 };
-use crate::layout::{ClipRect, LayoutError, LayoutSolveResult, LayoutSolver, TextSelection};
+use crate::layout::{
+    CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult, LayoutSolver,
+    TextSelection,
+};
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
 use crate::sandbox::{
     GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, RenderFuel, SandboxTrap, verify_nak,
 };
+use crate::text_edit::TextEdit;
 use nak_abi::{
-    FRAME_STATUS_REQUEST_REDRAW, FRAME_STATUS_WANTS_CAPTURE, FrameContext, GpuPrimitive,
-    MAX_IMAGE_BYTES, NAK_FILE_SUFFIX, NakHeader, WireRequest, WireResponse,
+    FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, FrameContext,
+    GpuPrimitive, MAX_IMAGE_BYTES, NAK_FILE_SUFFIX, NakHeader, WireRequest, WireResponse,
 };
 use nak_ui::Tone;
 
@@ -87,8 +91,17 @@ pub struct InputState {
     pub scroll_y: i32,
     pub scroll_remainder: f64,
     pub hot_id: u64,
-    pub status_flags: u32,
+    pub input_flags: u32,
+    pub buttons: u32,
+    pub focused_field: u64,
     pub selection: Option<TextSelection>,
+    pub field_edit: Option<FieldEdit>,
+}
+
+pub struct FieldEdit {
+    pub id: u64,
+    pub edit: TextEdit,
+    pub pending_flags: u32,
 }
 
 pub struct View {
@@ -200,11 +213,11 @@ impl View {
     }
 
     pub fn wants_redraw(&self) -> bool {
-        self.is_running() && self.solver.get_status_flags() & FRAME_STATUS_REQUEST_REDRAW != 0
+        self.is_running() && self.solver.get_output_flags() & FRAME_OUTPUT_REQUEST_REDRAW != 0
     }
 
     pub fn wants_capture(&self) -> bool {
-        self.is_running() && self.solver.get_status_flags() & FRAME_STATUS_WANTS_CAPTURE != 0
+        self.is_running() && self.solver.get_output_flags() & FRAME_OUTPUT_WANTS_CAPTURE != 0
     }
 
     pub fn is_loading(&self) -> bool {
@@ -233,7 +246,80 @@ impl View {
         &self.solver
     }
 
-    pub fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
+    pub fn has_unsent_field_input(&self) -> bool {
+        let field = self.input.field_edit.as_ref();
+        self.is_running()
+            && (field.map_or(0, |field| field.id) != self.input.focused_field
+                || field.is_some_and(|field| field.pending_flags != 0))
+    }
+
+    /// Gives the focus to the text input `id` of the last frame with all of its text selected, and takes it away when the frame has no such field or the View is not running.
+    pub fn focus_field(&mut self, id: u64) {
+        let is_running = self.is_running();
+        let solver = &self.solver;
+        let input = solver.find_text_input(id).filter(|_| is_running);
+        self.input.field_edit = input.map(|input| {
+            let text = solver.get_element_text(input.index);
+            FieldEdit {
+                id,
+                edit: TextEdit::new(text, input.capacity as usize, input.is_multiline),
+                pending_flags: 0,
+            }
+        });
+    }
+
+    /// Moves the caret of the field with focus `step` lines, at `x` inside the line, at the x it kept, or at the x of the caret.
+    pub fn move_field_caret(
+        &mut self,
+        step: isize,
+        x: Option<i32>,
+        extends_selection: bool,
+    ) -> bool {
+        let Some(FieldEdit { id, edit, .. }) = &mut self.input.field_edit else {
+            return false;
+        };
+        let x = x.or(edit.get_desired_x());
+        let caret = edit.get_caret();
+        let atlas = Atlas::new_empty();
+        let target = self.solver.find_field_byte(*id, caret, step, x, &atlas);
+        let Some(CaretTarget { byte, x }) = target else {
+            return false;
+        };
+        let desired_x = (step != 0).then_some(x);
+        edit.place_caret_on_line(byte, desired_x, extends_selection);
+        true
+    }
+
+    /// Scrolls the field with focus under the pointer while its lines can move that way.
+    pub fn scroll_field(&mut self, delta_px: i32, mouse_x: i32, mouse_y: i32) -> bool {
+        let Some(field) = &mut self.input.field_edit else {
+            return false;
+        };
+        let max_scroll_y = self.solver.get_field_max_scroll_y();
+        let is_under_pointer = self.solver.hit_test(mouse_x, mouse_y) == field.id;
+        is_under_pointer && field.edit.scroll_by(delta_px, max_scroll_y)
+    }
+
+    pub fn place_field_caret(
+        &mut self,
+        mouse_x: i32,
+        mouse_y: i32,
+        extends_selection: bool,
+    ) -> bool {
+        let Some(field) = &mut self.input.field_edit else {
+            return false;
+        };
+        let atlas = Atlas::new_empty();
+        let byte = self
+            .solver
+            .hit_test_input_byte(field.id, mouse_x, mouse_y, &atlas);
+        if let Some(byte) = byte {
+            field.edit.place_caret(byte, extends_selection);
+        }
+        byte.is_some()
+    }
+
+    pub fn render(&mut self, mut context: FrameContext, timings: &mut FrameTimings) {
         self.has_unsolved_frame = true;
         self.solve_cache.forget();
         let started = Instant::now();
@@ -263,6 +349,16 @@ impl View {
                 return;
             }
         };
+        if let Some(field) = &mut self.input.field_edit {
+            if field.pending_flags & FRAME_INPUT_TEXT_EDITED != 0
+                && let Some(input) = self.solver.find_text_input(field.id)
+            {
+                instance.write_text_input(input.address, field.edit.get_text());
+            }
+            context.focused_field = field.id;
+            context.input_flags |= mem::take(&mut field.pending_flags);
+        }
+        self.input.focused_field = context.focused_field;
         let result = instance.run_render(context);
         timings.guest_us = calculate_elapsed_us(started);
         timings.guest_fuel = match result {
@@ -278,6 +374,7 @@ impl View {
         };
         self.state = update_after_render(&self.state, result.map(|fuel| fuel.instructions));
         if result.is_err() {
+            self.input.field_edit = None;
             return;
         }
         let pass0_started = Instant::now();
@@ -285,6 +382,7 @@ impl View {
             self.state = ViewState::Failed(ViewError::Layout(error));
         }
         timings.pass0_us = calculate_elapsed_us(pass0_started);
+        self.sync_field_edit();
     }
 
     pub fn solve(
@@ -297,12 +395,19 @@ impl View {
     ) -> LayoutSolveResult {
         self.has_unsolved_frame = false;
         self.view_h = view_rect.max_y - view_rect.min_y;
+        let field = self.input.field_edit.as_ref();
+        let focused_field = field.map(|field| field.edit.to_focused_field(field.id));
+        let has_preedit = field.is_some_and(|field| !field.edit.get_preedit().is_empty());
+        if has_preedit {
+            self.solve_cache.forget();
+        }
         let key = SolveKey {
             view_rect,
             scroll_y: self.input.scroll_y,
             mouse_x,
             mouse_y,
             selection: self.input.selection,
+            focused_field,
         };
         let idle_frames = self
             .solve_cache
@@ -332,7 +437,7 @@ impl View {
                 self.run_solver(key, atlas, out_primitives)
             };
             // @INVARIANT A solve into an empty slice emits and counts no primitive, so its result is never kept
-            let is_kept = atlas.mark() == mark && !out_primitives.is_empty();
+            let is_kept = atlas.mark() == mark && !out_primitives.is_empty() && !has_preedit;
             self.solve_cache.record(key, &solved, is_kept, idle_frames);
             solved
         };
@@ -340,10 +445,18 @@ impl View {
             if !matches!(self.state, ViewState::Failed(_)) {
                 self.state = ViewState::Failed(ViewError::Layout(error));
             }
+            self.input.field_edit = None;
             LayoutSolveResult::default()
         });
         self.content_h = solved.content_h;
         self.clamp_scroll_y();
+        if let Some(field) = &mut self.input.field_edit {
+            field.edit.set_scroll(self.solver.get_field_scroll());
+            // @PERF The kept key takes the scroll this solve settled on, so the next idle frame reuses the solve
+            if let Some(kept) = &mut self.solve_cache.key {
+                kept.focused_field = Some(field.edit.to_focused_field(field.id));
+            }
+        }
         solved
     }
 
@@ -529,16 +642,35 @@ impl View {
             ViewSource::Guest(guest) => Some(guest.instance.view()),
             ViewSource::Remote(_) | ViewSource::Page(_) => None,
         };
+        if let Some(field) = &self.input.field_edit {
+            self.solver.set_preedit(field.edit.get_preedit());
+        }
         self.solver.solve(
             key.view_rect,
             key.scroll_y,
             key.mouse_x,
             key.mouse_y,
             key.selection,
+            key.focused_field,
             arena.as_ref(),
             atlas,
             out_primitives,
         )
+    }
+
+    // @INVARIANT A View that stopped running and a field the guest dropped from its frame lose the focus, and a text the guest wrote into its buffer replaces the copy
+    fn sync_field_edit(&mut self) {
+        let is_running = self.is_running();
+        let solver = &self.solver;
+        let field = self.input.field_edit.take().filter(|_| is_running);
+        self.input.field_edit = field.and_then(|mut field| {
+            let input = solver.find_text_input(field.id)?;
+            let text = solver.get_element_text(input.index);
+            field
+                .edit
+                .sync(text, input.capacity as usize, input.is_multiline);
+            Some(field)
+        });
     }
 
     fn clamp_scroll_y(&mut self) {
@@ -706,6 +838,7 @@ struct SolveKey {
     mouse_x: i32,
     mouse_y: i32,
     selection: Option<TextSelection>,
+    focused_field: Option<FocusedField>,
 }
 
 #[derive(Default)]
@@ -875,9 +1008,11 @@ mod tests {
     use crate::pipeline::{SOLVE_ATLAS_BYTES, build_guests, filter_primitives, read_guest_elf};
     use crate::sandbox::MAX_FIRST_FRAME_INSTRUCTIONS;
     use crate::sandbox::test_support::{
-        TEST_KEY, build_panic_image, counted_loop_image, counted_status_loop_image,
+        TEST_KEY, build_panic_image, counted_loop_image, counted_output_loop_image,
     };
     use nak_abi::{NAK_MAGIC, NAK_WIRE_VERSION, PRIM_KIND_ICON_RGBA, WIRE_STATUS_OK};
+    use nak_ui::id_idx;
+    use winit::event::Ime;
 
     const CACHE_VIEW_W: u16 = 800;
     const CACHE_VIEW_H: u16 = 300;
@@ -957,9 +1092,9 @@ mod tests {
     #[test]
     fn a_guest_that_requests_redraw_and_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_frame()
      {
-        let mut view = open_image(counted_status_loop_image(
+        let mut view = open_image(counted_output_loop_image(
             LOOP_ITERATIONS,
-            FRAME_STATUS_REQUEST_REDRAW,
+            FRAME_OUTPUT_REQUEST_REDRAW,
         ));
         let mut timings = FrameTimings::default();
         for expected in [
@@ -1160,6 +1295,19 @@ mod tests {
         solve_idle_frames(&mut view, wide, NO_POINTER);
         assert_eq!(view.input.scroll_y, CACHE_SCROLL_Y);
 
+        view.focus_field(id_idx("field", 0));
+        let field = view.input.field_edit.as_mut().unwrap();
+        field.edit.insert(&"0123456789".repeat(6));
+        field.pending_flags = FRAME_INPUT_TEXT_EDITED;
+        view.render(viewport, &mut timings);
+        solve_idle_frames(&mut view, wide, NO_POINTER);
+        assert!(view.solver.get_field_scroll()[0] > 0);
+        let field = view.input.field_edit.as_mut().unwrap();
+        field.edit.apply_ime(&Ime::Preedit("é".to_owned(), None));
+        solve_and_compare(&mut view, wide, NO_POINTER, CACHE_PRIMITIVES, 0);
+        let field = view.input.field_edit.as_mut().unwrap();
+        field.edit.apply_ime(&Ime::Disabled);
+
         let (target, pointer) = find_clickable_center(&view);
         solve_idle_frames(&mut view, wide, pointer);
 
@@ -1229,6 +1377,7 @@ mod tests {
             mouse_x: NO_POINTER[0],
             mouse_y: NO_POINTER[1],
             selection: None,
+            focused_field: None,
         };
         let mut slot = vec![0u8; SOLVE_ATLAS_BYTES];
         let mut primitives = vec![GpuPrimitive::default(); CACHE_PRIMITIVES];
@@ -1308,6 +1457,11 @@ mod tests {
             mouse_x,
             mouse_y,
             selection: view.input.selection,
+            focused_field: view
+                .input
+                .field_edit
+                .as_ref()
+                .map(|field| field.edit.to_focused_field(field.id)),
         };
         let base = (PIXELS.len() + slot * SOLVE_ATLAS_BYTES) as u32;
         let mut cached_slot = vec![0u8; SOLVE_ATLAS_BYTES];

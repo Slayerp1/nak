@@ -1,0 +1,327 @@
+#![forbid(unsafe_code)]
+
+use std::mem;
+use std::ops::Range;
+
+use winit::event::{Ime, KeyEvent};
+use winit::keyboard::{Key, NamedKey};
+
+use crate::layout::FocusedField;
+
+const WORD_SEPARATORS: [char; 5] = [' ', '\n', '\\', '/', '.'];
+
+pub struct TextEdit {
+    text: String,
+    caret: usize,
+    anchor: Option<usize>,
+    scroll_x: i32,
+    scroll_y: i32,
+    follows_caret: bool,
+    desired_x: Option<i32>,
+    max_bytes: usize,
+    is_multiline: bool,
+    has_changed: bool,
+    preedit: String,
+}
+
+impl TextEdit {
+    /// Starts with all of `text` selected, and no insertion grows the text past `max_bytes`.
+    pub fn new(text: &str, max_bytes: usize, is_multiline: bool) -> Self {
+        Self {
+            text: text.to_owned(),
+            caret: text.len(),
+            anchor: Some(0),
+            scroll_x: 0,
+            scroll_y: 0,
+            follows_caret: true,
+            desired_x: None,
+            max_bytes,
+            is_multiline,
+            has_changed: false,
+            preedit: String::new(),
+        }
+    }
+
+    pub fn get_text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn get_preedit(&self) -> &str {
+        &self.preedit
+    }
+
+    pub fn get_caret(&self) -> usize {
+        self.caret
+    }
+
+    pub fn get_desired_x(&self) -> Option<i32> {
+        self.desired_x
+    }
+
+    pub fn is_multiline(&self) -> bool {
+        self.is_multiline
+    }
+
+    pub fn to_focused_field(&self, id: u64) -> FocusedField {
+        FocusedField {
+            id,
+            caret: self.caret,
+            anchor: self.anchor.unwrap_or(self.caret),
+            scroll_x: self.scroll_x,
+            scroll_y: self.scroll_y,
+            follows_caret: self.follows_caret,
+        }
+    }
+
+    pub fn set_scroll(&mut self, [scroll_x, scroll_y]: [i32; 2]) {
+        self.scroll_x = scroll_x;
+        self.scroll_y = scroll_y;
+    }
+
+    /// Scrolls the lines of a field by the wheel inside `[0, max_scroll_y]`, which lets the caret leave the view until it moves again, and returns whether they moved.
+    pub fn scroll_by(&mut self, delta_px: i32, max_scroll_y: i32) -> bool {
+        let scroll_y = self
+            .scroll_y
+            .saturating_sub(delta_px)
+            .clamp(0, max_scroll_y);
+        if scroll_y == self.scroll_y {
+            return false;
+        }
+        self.scroll_y = scroll_y;
+        self.follows_caret = false;
+        true
+    }
+
+    pub fn take_change(&mut self) -> bool {
+        mem::take(&mut self.has_changed)
+    }
+
+    pub fn sync(&mut self, text: &str, max_bytes: usize, is_multiline: bool) {
+        self.max_bytes = max_bytes;
+        self.is_multiline = is_multiline;
+        if self.text != text {
+            self.text.replace_range(.., text);
+            self.caret = text.floor_char_boundary(self.caret);
+            self.anchor = self.anchor.map(|anchor| text.floor_char_boundary(anchor));
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.caret = self.text.len();
+    }
+
+    pub fn get_selected_text(&self) -> Option<&str> {
+        let range = self.get_selection()?;
+        Some(&self.text[range])
+    }
+
+    pub fn insert(&mut self, typed: &str) {
+        let range = self.get_selection().unwrap_or(self.caret..self.caret);
+        let free = self.max_bytes.saturating_sub(self.text.len() - range.len());
+        self.replace(range, &typed[..typed.floor_char_boundary(free)]);
+    }
+
+    /// Keeps the line breaks of a field of many lines as `\n`, turns a tab and an inner line break of a field of one line into a space, and drops the line breaks that end the text of one line and every other control character.
+    pub fn paste(&mut self, text: &str) {
+        let is_multiline = self.is_multiline;
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = if is_multiline {
+            text.as_str()
+        } else {
+            text.trim_end_matches('\n')
+        };
+        let kept: String = (text.chars())
+            .filter_map(|ch| match ch {
+                '\n' if is_multiline => Some(ch),
+                '\n' | '\t' => Some(' '),
+                _ => (!ch.is_control()).then_some(ch),
+            })
+            .collect();
+        self.insert(&kept);
+    }
+
+    pub fn apply_ime(&mut self, ime: &Ime) -> bool {
+        match ime {
+            Ime::Preedit(text, _) => self.preedit.replace_range(.., text),
+            Ime::Commit(text) => {
+                self.preedit.clear();
+                self.paste(text);
+            }
+            Ime::Disabled => self.preedit.clear(),
+            Ime::Enabled => return false,
+        }
+        true
+    }
+
+    pub fn place_caret(&mut self, byte: usize, extends_selection: bool) {
+        let to = self.text.floor_char_boundary(byte);
+        self.move_caret(to, extends_selection);
+    }
+
+    /// Keeps `desired_x` for the next move up or down, so a column of moves does not drift left on short lines.
+    pub fn place_caret_on_line(
+        &mut self,
+        byte: usize,
+        desired_x: Option<i32>,
+        extends_selection: bool,
+    ) {
+        self.place_caret(byte, extends_selection);
+        self.desired_x = desired_x;
+    }
+
+    pub fn apply_key(
+        &mut self,
+        event: &KeyEvent,
+        is_shortcut: bool,
+        extends_selection: bool,
+    ) -> bool {
+        match &event.logical_key {
+            Key::Named(NamedKey::ArrowLeft) => {
+                let to = match self.get_selection() {
+                    Some(selection) if !extends_selection => selection.start,
+                    _ if is_shortcut => find_word_start(&self.text, self.caret),
+                    _ => find_previous_char(&self.text, self.caret),
+                };
+                self.move_caret(to, extends_selection);
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                let to = match self.get_selection() {
+                    Some(selection) if !extends_selection => selection.end,
+                    _ if is_shortcut => find_next_word_start(&self.text, self.caret),
+                    _ => find_next_char(&self.text, self.caret),
+                };
+                self.move_caret(to, extends_selection);
+            }
+            Key::Named(NamedKey::Home) => self.move_caret(0, extends_selection),
+            Key::Named(NamedKey::End) => self.move_caret(self.text.len(), extends_selection),
+            Key::Named(NamedKey::Backspace) if is_shortcut => self.delete_to(find_word_start),
+            Key::Named(NamedKey::Backspace) => self.delete_to(find_previous_char),
+            Key::Named(NamedKey::Delete) if is_shortcut => self.delete_to(find_next_word_start),
+            Key::Named(NamedKey::Delete) => self.delete_to(find_next_char),
+            _ if is_shortcut => return false,
+            _ => {
+                let Some(typed) = event
+                    .text
+                    .as_deref()
+                    .filter(|text| !text.chars().any(char::is_control))
+                else {
+                    return false;
+                };
+                self.insert(typed);
+            }
+        }
+        true
+    }
+
+    fn get_selection(&self) -> Option<Range<usize>> {
+        let anchor = self.anchor?;
+        (anchor != self.caret).then(|| anchor.min(self.caret)..anchor.max(self.caret))
+    }
+
+    fn move_caret(&mut self, to: usize, extends_selection: bool) {
+        if extends_selection {
+            self.anchor.get_or_insert(self.caret);
+        } else {
+            self.anchor = None;
+        }
+        self.caret = to;
+        self.follows_caret = true;
+        self.desired_x = None;
+    }
+
+    fn delete_to(&mut self, find_end: fn(&str, usize) -> usize) {
+        let end = find_end(&self.text, self.caret);
+        let range = self.get_selection();
+        self.replace(
+            range.unwrap_or(self.caret.min(end)..self.caret.max(end)),
+            "",
+        );
+    }
+
+    fn replace(&mut self, range: Range<usize>, typed: &str) {
+        self.caret = range.start + typed.len();
+        self.anchor = None;
+        self.follows_caret = true;
+        self.desired_x = None;
+        self.has_changed |= !range.is_empty() || !typed.is_empty();
+        self.text.replace_range(range, typed);
+    }
+}
+
+fn find_previous_char(text: &str, index: usize) -> usize {
+    text[..index]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(start, _)| start)
+}
+
+fn find_next_char(text: &str, index: usize) -> usize {
+    text[index..]
+        .chars()
+        .next()
+        .map_or(index, |ch| index + ch.len_utf8())
+}
+
+fn find_word_start(text: &str, index: usize) -> usize {
+    let head = text[..index].trim_end_matches(WORD_SEPARATORS);
+    head.rfind(WORD_SEPARATORS)
+        .map_or(0, |separator| separator + 1)
+}
+
+fn find_next_word_start(text: &str, index: usize) -> usize {
+    let tail = &text[index..];
+    let word_end = tail.find(WORD_SEPARATORS).unwrap_or(tail.len());
+    let after_word = &tail[word_end..];
+    let separators = after_word.len() - after_word.trim_start_matches(WORD_SEPARATORS).len();
+    index + word_end + separators
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Catches a caret or word jump that lands inside a multi-byte character and panics on the slice.
+    #[test]
+    fn a_greek_path_moves_selects_and_edits_on_character_boundaries() {
+        let mut edit = TextEdit::new("C:\\έργα\\nak\\δοκιμή.nak", usize::MAX, false);
+        assert_eq!(edit.caret, 32);
+
+        edit.move_caret(find_word_start(&edit.text, edit.caret), false);
+        assert_eq!(edit.caret, 29);
+        edit.move_caret(find_word_start(&edit.text, edit.caret), false);
+        assert_eq!(edit.caret, 16);
+        edit.move_caret(find_next_word_start(&edit.text, edit.caret), false);
+        assert_eq!(edit.caret, 29);
+        edit.move_caret(16, false);
+        for _ in 0..2 {
+            edit.move_caret(find_next_char(&edit.text, edit.caret), true);
+        }
+        assert_eq!(edit.get_selection(), Some(16..20));
+        edit.insert("ΔΟΚ");
+        assert_eq!(edit.caret, 22);
+        edit.delete_to(find_previous_char);
+        assert_eq!(edit.text, "C:\\έργα\\nak\\ΔΟκιμή.nak");
+        assert_eq!(edit.caret, 20);
+        edit.move_caret(find_word_start(&edit.text, edit.caret), false);
+        assert_eq!(edit.caret, 16);
+    }
+
+    // Catches an insertion that grows the guest buffer past its capacity or cuts a character in half, which Pass 0 rejects and fails the guest, a text the guest wrote that comes back to it as an edit, and a caret or anchor left inside a character or past the end once the guest rewrites its buffer, and a paste that glues the words of a field of one line together.
+    #[test]
+    fn a_field_copy_stays_inside_the_capacity_and_the_text_the_guest_holds() {
+        let mut edit = TextEdit::new("αβ", 7, false);
+        edit.place_caret(4, false);
+        edit.insert("γδε");
+        assert_eq!(edit.text, "αβγ");
+        assert!(edit.take_change());
+
+        edit.sync("abcd", 7, false);
+        assert!(!edit.take_change());
+        edit.place_caret(1, true);
+        edit.sync("αx", 7, false);
+        assert_eq!((edit.caret, edit.anchor), (0, Some(3)));
+        edit.paste("a\tb\r\nc\n");
+        assert_eq!(edit.text, "a b c");
+    }
+}

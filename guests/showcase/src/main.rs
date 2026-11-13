@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use nak_sdk::{
     FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT, ICON_WARNING,
-    Style, Tone, Ui, Variant, id, id_idx, nak_main,
+    Style, TextBuffer, Tone, Ui, Variant, id, id_idx, nak_main,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -37,6 +37,13 @@ const MORE: u64 = id("more");
 const OPEN_MODAL: u64 = id("open_modal");
 const CLOSE_MODAL: u64 = id("close_modal");
 const MODAL_BACKDROP: u64 = id("modal_backdrop");
+const FIELD_ID_NAME: &str = "field";
+const FOCUS_FIELD: u64 = id("focus_field");
+const SENT: u64 = id("sent");
+const FIELD_BYTES: usize = 64;
+const NOTES: u64 = id("notes");
+const NOTES_BYTES: usize = 1024 * 1024;
+const NOTES_HEIGHT: u16 = 96;
 const MODAL_WIDTH: u16 = 360;
 const PERMILLE_STEP: u32 = 100;
 const PERMILLE_MAX: u32 = 1000;
@@ -85,6 +92,9 @@ const PICTURE_GREEN: u32 = 0x60;
 const OPAQUE_ALPHA: u32 = 0xFF;
 
 static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
+static FIELDS: [TextBuffer<FIELD_BYTES>; 2] = [TextBuffer::new(), TextBuffer::new()];
+static SENT_TEXT: TextBuffer<FIELD_BYTES> = TextBuffer::new();
+static NOTES_TEXT: TextBuffer<NOTES_BYTES> = TextBuffer::new();
 static SECTION: AtomicU32 = AtomicU32::new(ALL);
 static CLICKS: AtomicU32 = AtomicU32::new(0);
 static WARNING_ON: AtomicU32 = AtomicU32::new(0);
@@ -205,6 +215,8 @@ fn write_controls(ui: &mut Ui) {
             });
         }
         ui.separator();
+        write_fields(ui);
+        ui.separator();
         ui.container(Style::new().row().center_cross().gap(8), |ui| {
             ui.badge("Neutral", Tone::Neutral);
             ui.badge("Info", Tone::Info);
@@ -213,6 +225,27 @@ fn write_controls(ui: &mut Ui) {
             ui.badge("Danger", Tone::Danger);
         });
     });
+}
+
+fn write_fields(ui: &mut Ui) {
+    let theme = ui.theme;
+    ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
+        for (index, buffer) in FIELDS.iter().enumerate() {
+            let id = id_idx(FIELD_ID_NAME, index as u32);
+            let field = ui.text_field(id, buffer.get_ref(), "Type and press Enter");
+            if field.submitted {
+                buffer.with_str(|text| SENT_TEXT.set(text));
+                buffer.clear();
+            }
+        }
+        if ui.button(FOCUS_FIELD, "Focus", Variant::Secondary).clicked {
+            ui.request_focus(id_idx(FIELD_ID_NAME, 0));
+        }
+    });
+    let sent = Style::new().id(SENT).font(14).text_color(theme.text_muted);
+    SENT_TEXT.with_str(|text| ui.text(sent, text));
+    let notes = ui.style_text_area(NOTES).h(NOTES_HEIGHT);
+    ui.text_input(notes, NOTES_TEXT.get_ref(), "Notes, up to 1 MB");
 }
 
 fn write_telemetry(ui: &mut Ui, tick: u32) {

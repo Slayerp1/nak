@@ -6,12 +6,13 @@ use nak_sdk::{
     FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
     FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
     FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
-    FRAME_BUTTON_YES, FrameContext, Style, Tone, Ui, id, nak_main,
+    FRAME_BUTTON_YES, FRAME_TYPED_BYTES, FrameContext, Style, TextBuffer, Tone, Ui, get_typed_text,
+    id, nak_main,
 };
 
 const HINT: &str =
     "Click here to send the keys and the mouse to this pane, and hold Esc to take them back.";
-const STATUS_FLAGS: u64 = id("status_flags");
+const INPUT_LINE: u64 = id("input_line");
 const BUTTONS: [Button; 16] = [
     Button::new(FRAME_BUTTON_FORWARD, "Forward (W, Up)"),
     Button::new(FRAME_BUTTON_BACKWARD, "Backward (S, Down)"),
@@ -34,6 +35,8 @@ const BUTTONS: [Button; 16] = [
     Button::new(FRAME_BUTTON_MENU_BACK, "Menu back (Backspace)"),
 ];
 
+static TYPED: TextBuffer<FRAME_TYPED_BYTES> = TextBuffer::new();
+
 struct Button {
     bit: u32,
     label: &'static str,
@@ -47,6 +50,10 @@ impl Button {
 
 fn render(ui: &mut Ui, frame: &FrameContext) {
     ui.request_capture();
+    let typed = get_typed_text(frame);
+    if !typed.is_empty() {
+        TYPED.set(typed);
+    }
     let theme = ui.theme;
     let page = Style::new()
         .col()
@@ -65,7 +72,7 @@ fn render(ui: &mut Ui, frame: &FrameContext) {
         ui.text(hint, HINT);
         ui.container(Style::new().row().wrap().expand_w().gap(8), |ui| {
             for button in &BUTTONS {
-                let tone = if frame.status_flags & button.bit != 0 {
+                let tone = if frame.buttons & button.bit != 0 {
                     Tone::Success
                 } else {
                     Tone::Neutral
@@ -73,19 +80,23 @@ fn render(ui: &mut Ui, frame: &FrameContext) {
                 ui.badge(button.label, tone);
             }
         });
-        let status_flags = Style::new()
-            .id(STATUS_FLAGS)
+        let input_line = Style::new()
+            .id(INPUT_LINE)
             .font(14)
             .text_color(theme.text_muted);
         ui.text(
-            status_flags,
-            format_args!("status_flags {:#010x}", frame.status_flags),
+            input_line,
+            format_args!(
+                "input_flags {:#010x} buttons {:#010x}",
+                frame.input_flags, frame.buttons
+            ),
         );
         let mouse = Style::new().font(14).text_color(theme.text_muted);
         ui.text(
             mouse,
             format_args!("mouse_x {} mouse_y {}", frame.mouse_x, frame.mouse_y),
         );
+        TYPED.with_str(|text| ui.text(mouse, ("typed ", text)));
     });
 }
 

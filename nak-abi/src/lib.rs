@@ -46,12 +46,14 @@ pub const OS_PAGE_BYTES: u32 = 4096;
 pub const ARENA_CODE_OFFSET: u32 = 0x0000_1000;
 
 /// Size in bytes of the `FrameContext` header placed at the start of the Ephemeral Frame Arena
-/// (`[frame_arena_offset .. frame_arena_offset + 64]`, passed in `a0` to `render()`).
-pub const FRAME_CONTEXT_BYTES: u32 = 64;
+/// (`[frame_arena_offset .. frame_arena_offset + 256]`, passed in `a0` to `render()`).
+pub const FRAME_CONTEXT_BYTES: u32 = 256;
 
-/// Byte offset relative to `frame_arena_offset` where `UiElement[0]` starts, immediately after
-/// the 64-byte `FrameContext` cache line.
-pub const FRAME_ELEMENTS_OFFSET: u32 = 64;
+/// Byte offset relative to `frame_arena_offset` where `UiElement[0]` starts, right after
+/// the four cache lines of `FrameContext`.
+pub const FRAME_ELEMENTS_OFFSET: u32 = 256;
+
+pub const FRAME_TYPED_BYTES: usize = 32;
 
 /// Zero-config default Call Stack size (256 KB) embedded by `nak-pack` when not overridden.
 pub const DEFAULT_STACK_SIZE: u32 = 256 * 1024;
@@ -74,40 +76,46 @@ pub const MAX_IMAGE_BYTES: u64 = core::mem::size_of::<NakHeader>() as u64
     + MAX_CODE_RODATA_SIZE as u64
     + MAX_DATA_BSS_SIZE as u64;
 
-/// Set in `FrameContext::status_flags` when the guest exhausts `frame_arena_size` during `render()`.
-pub const FRAME_STATUS_ARENA_OVERFLOW: u32 = 1 << 0;
+/// Set by the Host in `FrameContext::input_flags` while the View has the keys and the mouse, with or without a button held.
+/// The pointer is locked and hidden then, and `FrameContext::mouse_x` and `mouse_y` hold its motion.
+pub const FRAME_INPUT_HAS_CAPTURE: u32 = 1 << 0;
 
-/// Set in `FrameContext::status_flags` when the guest has another frame to show and asks the Host to call `render()` again.
-pub const FRAME_STATUS_REQUEST_REDRAW: u32 = 1 << 3;
+/// Set by the Host in `FrameContext::input_flags` when the Host wrote new text into the buffer of the field `FrameContext::focused_field` since the previous `render()`.
+pub const FRAME_INPUT_TEXT_EDITED: u32 = 1 << 1;
 
-/// Set in `FrameContext::status_flags` when a click inside the View gives the keys and the mouse to the guest.
-pub const FRAME_STATUS_WANTS_CAPTURE: u32 = 1 << 4;
+/// Set by the Host in `FrameContext::input_flags` when Enter was pressed in the field `FrameContext::focused_field`, or Ctrl+Enter in a field with `LAYOUT_WRAP`, since the previous `render()`.
+pub const FRAME_INPUT_TEXT_SUBMITTED: u32 = 1 << 2;
 
-/// Set by the Host in `FrameContext::status_flags` on entry while the View has the keys and the mouse, with or without a button held.
-/// The pointer is locked and hidden then, and `FrameContext::mouse_x` and `mouse_y` carry its motion.
-pub const FRAME_STATUS_HAS_CAPTURE: u32 = 1 << 5;
+/// Set in `FrameContext::output_flags` when the guest exhausts `frame_arena_size` during `render()`.
+pub const FRAME_OUTPUT_ARENA_OVERFLOW: u32 = 1 << 0;
 
-/// The bits of `FrameContext::status_flags` written by the guest, and the only ones the Host reads back.
-pub const FRAME_STATUS_OUTPUT_BITS: u32 =
-    FRAME_STATUS_ARENA_OVERFLOW | FRAME_STATUS_REQUEST_REDRAW | FRAME_STATUS_WANTS_CAPTURE;
+/// Set in `FrameContext::output_flags` when the guest has another frame to show and asks the Host to call `render()` again.
+pub const FRAME_OUTPUT_REQUEST_REDRAW: u32 = 1 << 1;
 
-/// Bits 16 to 31 of `FrameContext::status_flags` on entry hold the buttons pressed while the View has the keys and the mouse, and stay 0 in every other View.
-pub const FRAME_BUTTON_FORWARD: u32 = 1 << 16;
-pub const FRAME_BUTTON_BACKWARD: u32 = 1 << 17;
-pub const FRAME_BUTTON_STRAFE_LEFT: u32 = 1 << 18;
-pub const FRAME_BUTTON_STRAFE_RIGHT: u32 = 1 << 19;
-pub const FRAME_BUTTON_TURN_LEFT: u32 = 1 << 20;
-pub const FRAME_BUTTON_TURN_RIGHT: u32 = 1 << 21;
-pub const FRAME_BUTTON_FIRE: u32 = 1 << 22;
-pub const FRAME_BUTTON_USE: u32 = 1 << 23;
-pub const FRAME_BUTTON_RUN: u32 = 1 << 24;
-pub const FRAME_BUTTON_PREVIOUS_WEAPON: u32 = 1 << 25;
-pub const FRAME_BUTTON_NEXT_WEAPON: u32 = 1 << 26;
-pub const FRAME_BUTTON_ENTER: u32 = 1 << 27;
-pub const FRAME_BUTTON_MENU: u32 = 1 << 28;
-pub const FRAME_BUTTON_MAP: u32 = 1 << 29;
-pub const FRAME_BUTTON_YES: u32 = 1 << 30;
-pub const FRAME_BUTTON_MENU_BACK: u32 = 1 << 31;
+/// Set in `FrameContext::output_flags` when a click inside the View gives the keys and the mouse to the guest.
+pub const FRAME_OUTPUT_WANTS_CAPTURE: u32 = 1 << 2;
+
+/// The bits of `FrameContext::output_flags` the Host reads back.
+pub const FRAME_OUTPUT_BITS: u32 =
+    FRAME_OUTPUT_ARENA_OVERFLOW | FRAME_OUTPUT_REQUEST_REDRAW | FRAME_OUTPUT_WANTS_CAPTURE;
+
+/// The buttons of `FrameContext::buttons`, held while the View has the keys and the mouse and 0 in every other View.
+pub const FRAME_BUTTON_FORWARD: u32 = 1 << 0;
+pub const FRAME_BUTTON_BACKWARD: u32 = 1 << 1;
+pub const FRAME_BUTTON_STRAFE_LEFT: u32 = 1 << 2;
+pub const FRAME_BUTTON_STRAFE_RIGHT: u32 = 1 << 3;
+pub const FRAME_BUTTON_TURN_LEFT: u32 = 1 << 4;
+pub const FRAME_BUTTON_TURN_RIGHT: u32 = 1 << 5;
+pub const FRAME_BUTTON_FIRE: u32 = 1 << 6;
+pub const FRAME_BUTTON_USE: u32 = 1 << 7;
+pub const FRAME_BUTTON_RUN: u32 = 1 << 8;
+pub const FRAME_BUTTON_PREVIOUS_WEAPON: u32 = 1 << 9;
+pub const FRAME_BUTTON_NEXT_WEAPON: u32 = 1 << 10;
+pub const FRAME_BUTTON_ENTER: u32 = 1 << 11;
+pub const FRAME_BUTTON_MENU: u32 = 1 << 12;
+pub const FRAME_BUTTON_MAP: u32 = 1 << 13;
+pub const FRAME_BUTTON_YES: u32 = 1 << 14;
+pub const FRAME_BUTTON_MENU_BACK: u32 = 1 << 15;
 
 pub const LAYOUT_ROW: u32 = 1 << 0;
 pub const LAYOUT_COL: u32 = 1 << 1;
@@ -125,8 +133,13 @@ pub const ANCHOR_RIGHT: u32 = 1 << 9;
 pub const ANCHOR_BOTTOM: u32 = 1 << 10;
 pub const ANCHOR_CENTER_X: u32 = 1 << 11;
 pub const ANCHOR_CENTER_Y: u32 = 1 << 12;
+/// Marks a text input. In a guest frame `text_offset` points at a 4-byte aligned `u32` length followed by `text_len` bytes in `.data + .bss` or the heap, so `text_len` is the capacity.
+/// Pass 0 copies the first `len` bytes and drops `\n` and `\r` from a field without `LAYOUT_WRAP`, and `text_len` becomes the length it kept.
+/// The Host draws the caret and the selection of the field with focus.
+pub const LAYOUT_TEXT_INPUT: u32 = 1 << 14;
 pub const LAYOUT_MASONRY: u32 = 1 << 16;
 pub const LAYOUT_NO_SELECT: u32 = 1 << 17;
+pub const TEXT_INPUT_HEADER_BYTES: usize = size_of::<u32>();
 
 /// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`).
 pub const UI_ELEMENT_HOT_BYTES: usize = 40;
@@ -312,17 +325,16 @@ impl SectionLayout {
     }
 }
 
-/// Shared 64-byte input/output header at the start of the Ephemeral Frame Arena (`frame_arena_offset`, passed in `a0`).
-// @PERF: `align(64)` locks `FrameContext` to exactly 1 L1 cache line (`64B`), preventing false
-// sharing and guaranteeing that the following section at `0x0000_0040` is 64-byte aligned.
-// @INVARIANT: Integer-only fields (`u16`, `i16`, `i32`, `u32`, `u64`) so `rv32im` guests
-// never require hardware FPU instructions or soft-float routines.
+/// Shared 256-byte header at the start of the Ephemeral Frame Arena (`frame_arena_offset`, passed in `a0`), in four cache lines.
+/// The Host writes lines 0 and 1 and `typed` in line 3 before `render()`, the guest writes line 2, and every reserved field is 0 on entry and ignored on read back.
+// @PERF align(64) puts each line on one L1 cache line, so a guest that reads line 0 and writes line 2 touches two lines, and align(256) would also realign the Host stack where run_render takes the struct by value
+// @INVARIANT Integer-only fields so rv32im guests never require hardware FPU instructions or soft-float routines
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct FrameContext {
     pub viewport_w: u16,
     pub viewport_h: u16,
-    /// The pointer relative to the View, or -1 outside it. With `FRAME_STATUS_HAS_CAPTURE` set, the mouse motion in counts since the previous `render()`, saturated at the `i16` limits.
+    /// The pointer relative to the View, or -1 outside it. With `FRAME_INPUT_HAS_CAPTURE` set, the mouse motion in counts since the previous `render()`, saturated at the `i16` limits.
     pub mouse_x: i16,
     /// Like `mouse_x`, on the vertical axis.
     pub mouse_y: i16,
@@ -331,16 +343,33 @@ pub struct FrameContext {
     // @SECURITY: Rounded to millisecond precision in in-process multi-origin mode;
     // full microsecond precision in Process-per-Origin mode.
     pub timestamp_us: u64,
-    /// `render()` runs on a click, a change of `hot_id` and a redraw request. A wheel scroll does not run it, so a guest writes all of its content in every frame.
+    /// `render()` runs on a click, a change of `hot_id`, a redraw request, a change of the field with focus, an edit or an Enter in that field, and typed text. A wheel scroll does not run it, so a guest writes all of its content in every frame.
     pub scroll_y: i32,
-    pub status_flags: u32,
-    pub element_count: u32,
-    /// Counts only the text written down from the top of the Frame Arena.
-    pub frame_bytes_used: u32,
+    /// The `FRAME_INPUT_*` bits.
+    pub input_flags: u32,
+    /// The `FRAME_BUTTON_*` buttons.
+    pub buttons: u32,
+    pub typed_len: u32,
     pub frame_arena_offset: u32,
     pub frame_arena_size: u32,
     pub heap_offset: u32,
     pub heap_size: u32,
+    pub reserved_in1: [u64; 6],
+    pub focused_field: u64,
+    pub reserved_in2: u64,
+    /// The `FRAME_OUTPUT_*` bits.
+    pub output_flags: u32,
+    pub element_count: u32,
+    /// Counts only the text written down from the top of the Frame Arena.
+    pub frame_bytes_used: u32,
+    pub reserved_out0: u32,
+    pub reserved_out1: [u64; 2],
+    /// The id of a text input of this frame that asks for the focus, or 0. The Host moves the focus to it in the active View when neither the address bar nor the capture holds the keys.
+    pub requested_focus: u64,
+    pub reserved_out2: [u64; 3],
+    /// The text typed since the previous `render()` while the View has the keys and the mouse, in the layout of the keyboard and in whole characters, and the rest waits for the next `render()`.
+    pub typed: [u8; FRAME_TYPED_BYTES],
+    pub reserved: [u64; 4],
 }
 
 /// Flat 56-byte UI node emitted by `.nak` guests at the start of the Ephemeral Frame Arena.
@@ -368,6 +397,39 @@ pub struct UiElement {
     pub corner_radius: u16,
     pub border_width: u8,
     pub shadow_blur: u8,
+}
+
+/// A text input buffer of a guest as `text_field` and `text_area` write it, with the address of its `u32` length, its capacity in bytes and its length in this frame.
+#[derive(Copy, Clone)]
+pub struct TextBufferRef {
+    address: u32,
+    capacity: u32,
+    len: u32,
+}
+
+impl TextBufferRef {
+    /// # Safety
+    ///
+    /// `address` is the 4-byte aligned header `{ len: u32, bytes: [u8; capacity] }` of a buffer that lives for the whole run and that the Host may overwrite between two calls of `render()`, and `len` is at most `capacity`.
+    pub const unsafe fn from_raw(address: u32, capacity: u32, len: u32) -> Self {
+        Self {
+            address,
+            capacity,
+            len,
+        }
+    }
+
+    pub const fn get_address(self) -> u32 {
+        self.address
+    }
+
+    pub const fn get_capacity(self) -> u32 {
+        self.capacity
+    }
+
+    pub const fn get_len(self) -> u32 {
+        self.len
+    }
 }
 
 /// 48-byte GPU instance record written directly into mapped VRAM by Pass 4 of the Host layout solver.
@@ -440,11 +502,38 @@ const _: () = {
     assert!(size_of::<NakManifestSection>() == 36);
     assert!(align_of::<NakManifestSection>() == 4);
 
-    // 3. FrameContext: Exactly 1 L1 cache line (64B), 64B-aligned at frame_arena_offset (passed in a0).
-    assert!(size_of::<FrameContext>() == CPU_CACHE_LINE_BYTES);
+    // 3. FrameContext is four L1 cache lines at frame_arena_offset (passed in a0), input in lines 0 and 1 and output in line 2, every offset inside the 12-bit lw immediate
+    assert!(size_of::<FrameContext>() == 4 * CPU_CACHE_LINE_BYTES);
     assert!(align_of::<FrameContext>() == CPU_CACHE_LINE_BYTES);
     assert!(FRAME_CONTEXT_BYTES as usize == size_of::<FrameContext>());
     assert!(FRAME_ELEMENTS_OFFSET == FRAME_CONTEXT_BYTES);
+    assert!(offset_of!(FrameContext, viewport_w) == 0);
+    assert!(offset_of!(FrameContext, viewport_h) == 2);
+    assert!(offset_of!(FrameContext, mouse_x) == 4);
+    assert!(offset_of!(FrameContext, mouse_y) == 6);
+    assert!(offset_of!(FrameContext, hot_id) == 8);
+    assert!(offset_of!(FrameContext, clicked_id) == 16);
+    assert!(offset_of!(FrameContext, timestamp_us) == 24);
+    assert!(offset_of!(FrameContext, scroll_y) == 32);
+    assert!(offset_of!(FrameContext, input_flags) == 36);
+    assert!(offset_of!(FrameContext, buttons) == 40);
+    assert!(offset_of!(FrameContext, typed_len) == 44);
+    assert!(offset_of!(FrameContext, frame_arena_offset) == 48);
+    assert!(offset_of!(FrameContext, frame_arena_size) == 52);
+    assert!(offset_of!(FrameContext, heap_offset) == 56);
+    assert!(offset_of!(FrameContext, heap_size) == 60);
+    assert!(offset_of!(FrameContext, reserved_in1) == 64);
+    assert!(offset_of!(FrameContext, focused_field) == 112);
+    assert!(offset_of!(FrameContext, reserved_in2) == 120);
+    assert!(offset_of!(FrameContext, output_flags) == 128);
+    assert!(offset_of!(FrameContext, element_count) == 132);
+    assert!(offset_of!(FrameContext, frame_bytes_used) == 136);
+    assert!(offset_of!(FrameContext, reserved_out0) == 140);
+    assert!(offset_of!(FrameContext, reserved_out1) == 144);
+    assert!(offset_of!(FrameContext, requested_focus) == 160);
+    assert!(offset_of!(FrameContext, reserved_out2) == 168);
+    assert!(offset_of!(FrameContext, typed) == 192);
+    assert!(offset_of!(FrameContext, reserved) == 224);
     assert!(ARENA_CODE_OFFSET == OS_PAGE_BYTES);
 
     // 4. UiElement: 56B (< 1 cache line), 8B-aligned; Hot/Cold split at 40B.

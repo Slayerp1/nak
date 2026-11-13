@@ -13,10 +13,12 @@ use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
 use crate::renderer::{RING_SLOT_BYTES, VulkanBase};
 use crate::sandbox::test_support::{TEST_KEY, signed_image, test_header};
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
+use crate::text_edit::TextEdit;
 use crate::view::{FrameTimings, GuestAddress, View};
 use nak_abi::{FRAME_ELEMENTS_OFFSET, FrameContext, GpuPrimitive, UiElement};
 
 const SAMPLES_VARIABLE: &str = "NAK_MEASURE_SAMPLES";
+const PASTED_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789\n";
 const DEFAULT_SAMPLES: usize = 10;
 const MEASURED_HELLO_VERIFICATIONS: u64 = 100;
 const MEASURED_LARGE_VERIFICATIONS: u64 = 10;
@@ -150,6 +152,7 @@ fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
                 -1,
                 -1,
                 None,
+                None,
                 Some(&arena),
                 &mut atlas,
                 &mut primitives,
@@ -238,10 +241,10 @@ fn measure_dashboard_render() {
     let element_bytes = frame.element_count * size_of::<UiElement>() as u32;
     let arena_used = FRAME_ELEMENTS_OFFSET + element_bytes + frame.frame_bytes_used;
     println!(
-        "dashboard render: {} elements, {:.2} per card, status_flags {:#x}",
+        "dashboard render: {} elements, {:.2} per card, output_flags {:#x}",
         frame.element_count,
         f64::from(frame.element_count) / DASHBOARD_CARDS as f64,
-        frame.status_flags
+        frame.output_flags
     );
     println!(
         "dashboard render: Frame Arena {arena_used} of {} bytes, {element_bytes} element bytes, {} text bytes",
@@ -269,6 +272,57 @@ fn measure_showcase_render() {
     );
     measure("showcase render()", "instruction", || {
         u64::from(render_guest(&mut instance))
+    });
+}
+
+#[test]
+#[ignore]
+fn measure_paste_into_a_text_area() {
+    let mut instance = load_guest("showcase");
+    let controls = FrameContext {
+        clicked_id: nak_ui::id_idx("section", 1),
+        ..build_view_context()
+    };
+    instance.run_render(controls).unwrap();
+    let mut solver = LayoutSolver::new();
+    solver.capture_and_validate_pass0(&instance.view()).unwrap();
+    let notes = solver.find_text_input(nak_ui::id("notes")).unwrap();
+    let text = PASTED_LINE.repeat(notes.capacity as usize / PASTED_LINE.len());
+    let bytes = text.len() as u64;
+    let mut edit = TextEdit::new("", notes.capacity as usize, true);
+    measure("paste into a text area", "byte", || {
+        edit.select_all();
+        edit.paste(&text);
+        bytes
+    });
+    measure("write of a text area into guest memory", "byte", || {
+        instance.write_text_input(notes.address, edit.get_text());
+        bytes
+    });
+    render_guest(&mut instance);
+    measure("Pass 0 with a full text area", "byte", || {
+        solver.capture_and_validate_pass0(&instance.view()).unwrap();
+        bytes
+    });
+    assert_eq!(solver.get_element_text(notes.index).len(), text.len());
+    let arena = instance.view();
+    let focus = Some(edit.to_focused_field(notes.id));
+    let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
+    measure("Passes 1..4 with a full text area", "byte", || {
+        let solve = solver.solve(
+            view_rect,
+            0,
+            -1,
+            -1,
+            None,
+            focus,
+            Some(&arena),
+            &mut Atlas::new_empty(),
+            &mut primitives,
+        );
+        solve.unwrap();
+        bytes
     });
 }
 
@@ -331,6 +385,7 @@ fn measure_dashboard_draw_on_the_gpu() {
             0,
             -1,
             -1,
+            None,
             None,
             Some(&arena),
             &mut Atlas::new_empty(),
@@ -395,6 +450,7 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
                             0,
                             -1,
                             -1,
+                            None,
                             None,
                             Some(&arena),
                             &mut atlas,

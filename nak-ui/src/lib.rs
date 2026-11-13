@@ -9,9 +9,10 @@ use core::fmt;
 
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT, ICON_WARNING,
-    LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
-    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, UiElement,
+    ANCHOR_RIGHT, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CLOSE,
+    ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT, ICON_WARNING, LAYOUT_COL, LAYOUT_EXPAND_H,
+    LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER,
+    LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WRAP, TextBufferRef, UiElement,
 };
 
 pub const BADGE_FONT_SIZE: u16 = 14;
@@ -20,12 +21,13 @@ pub const BUTTON_HEIGHT: u16 = 32;
 pub const KV_FONT_SIZE: u16 = 14;
 pub const PILL_MIN_WIDTH: u16 = 2 * PILL_PADDING + PILL_CLOSE_SIZE;
 pub const SELECTION_COLOR: u32 = with_alpha(MOCHA_BLUE, SELECTION_ALPHA);
-pub const TEXT_FIELD_PADDING: u16 = 10;
-pub const TEXT_FIELD_FONT_SIZE: u16 = 16;
 pub const U32_DIGITS: usize = 10;
 const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 const ICON_FONT_SIZE: u16 = 20;
+const TEXT_FIELD_PADDING: u16 = 10;
+const TEXT_FIELD_FONT_SIZE: u16 = 16;
+const TEXT_AREA_PADDING_Y: u16 = 6;
 const KV_KEY_WIDTH: u16 = 110;
 const TONE_FILL_ALPHA: u8 = 0x33;
 const MODAL_BACKDROP_ALPHA: u8 = 0xB0;
@@ -65,10 +67,13 @@ pub struct Ui<S> {
     capture_requested: bool,
     hot_id: u64,
     clicked_id: u64,
+    focused_field: u64,
+    input_flags: u32,
+    requested_focus: u64,
 }
 
 impl<S: ElementSink> Ui<S> {
-    pub fn new(sink: S, hot_id: u64, clicked_id: u64) -> Self {
+    pub fn new(sink: S, frame: &FrameContext) -> Self {
         Self {
             theme: &Theme::MOCHA,
             sink,
@@ -77,8 +82,11 @@ impl<S: ElementSink> Ui<S> {
             overflow: false,
             redraw_requested: false,
             capture_requested: false,
-            hot_id,
-            clicked_id,
+            hot_id: frame.hot_id,
+            clicked_id: frame.clicked_id,
+            focused_field: frame.focused_field,
+            input_flags: frame.input_flags,
+            requested_focus: 0,
         }
     }
 
@@ -218,55 +226,46 @@ impl<S: ElementSink> Ui<S> {
         })
     }
 
-    pub fn text_field(&mut self, id: u64, text: &str, cursor: Option<TextCursor>) -> Response {
-        let theme = self.theme;
-        let border = if cursor.is_some() {
-            theme.primary
-        } else {
-            theme.border
-        };
-        let field = Style::new()
-            .row()
-            .expand_w()
-            .no_select()
-            .id(id)
-            .h(BUTTON_HEIGHT)
-            .pad_xy(TEXT_FIELD_PADDING, 0)
-            .radius(6)
-            .bg(theme.surface)
-            .border(border, 1);
-        self.container(field, |ui| {
-            let line = Style::new()
-                .row()
-                .center_cross()
-                .overlay()
-                .anchor_center_y();
-            if let Some(cursor) = cursor
-                && cursor.selection_end_x > cursor.selection_start_x
-            {
-                ui.container(line, |ui| {
-                    ui.node(Style::new().w(cursor.selection_start_x));
-                    let selection = Style::new()
-                        .w(cursor.selection_end_x - cursor.selection_start_x)
-                        .h(cursor.caret_height)
-                        .bg(SELECTION_COLOR);
-                    ui.node(selection);
-                });
-            }
-            // @INVARIANT The text sits in an overlay so Pass 1 leaves it out of the field's intrinsic width and a long path widens nothing in the bar, the field clips its tail
-            ui.container(line, |ui| {
-                let text_style = Style::new()
-                    .font(TEXT_FIELD_FONT_SIZE)
-                    .text_color(theme.text);
-                ui.text(text_style, text);
-            });
-            if let Some(cursor) = cursor {
-                ui.container(line, |ui| {
-                    ui.node(Style::new().w(cursor.caret_x));
-                    ui.node(Style::new().w(1).h(cursor.caret_height).bg(theme.text));
-                });
+    pub fn text_field(&mut self, id: u64, buffer: TextBufferRef, placeholder: &str) -> Response {
+        self.text_input(self.style_text_field(id), buffer, placeholder)
+    }
+
+    /// Enter writes a line break here, and Ctrl+Enter submits.
+    pub fn text_area(&mut self, id: u64, buffer: TextBufferRef, placeholder: &str) -> Response {
+        self.text_input(self.style_text_area(id), buffer, placeholder)
+    }
+
+    /// Writes a text input over `buffer` with a style from `style_text_field` or `style_text_area`, which the Host edits between two frames, with `placeholder` shown while the buffer is empty and the field has no focus.
+    pub fn text_input(
+        &mut self,
+        mut style: Style,
+        buffer: TextBufferRef,
+        placeholder: &str,
+    ) -> Response {
+        style.0.layout_flags |= LAYOUT_TEXT_INPUT;
+        style.0.text_offset = buffer.get_address();
+        style.0.text_len = buffer.get_capacity();
+        let shows_placeholder = buffer.get_len() == 0 && style.0.id != self.focused_field;
+        let mut hint = Style::new()
+            .overlay()
+            .font(TEXT_FIELD_FONT_SIZE)
+            .text_color(self.theme.text_muted);
+        if style.0.layout_flags & LAYOUT_WRAP == 0 {
+            hint = hint.anchor_center_y();
+        }
+        self.container(style, |ui| {
+            if shows_placeholder {
+                ui.text(hint, placeholder);
             }
         })
+    }
+
+    pub fn text_field_copy(&mut self, mut style: Style, text: &str) -> Response
+    where
+        S: HostSink,
+    {
+        style.0.layout_flags |= LAYOUT_TEXT_INPUT;
+        self.text(style, text)
     }
 
     pub fn overlay_at(&mut self, x: i32, y: i32, children: impl FnOnce(&mut Self)) {
@@ -463,11 +462,31 @@ impl<S: ElementSink> Ui<S> {
             .border(self.theme.border, 1)
     }
 
+    /// A field fills the width of its row and takes no width from its text, and its text sits on one line centered in its height.
+    pub fn style_text_field(&self, id: u64) -> Style {
+        self.style_text_input(id)
+            .row()
+            .center_cross()
+            .h(BUTTON_HEIGHT)
+            .pad_xy(TEXT_FIELD_PADDING, 0)
+    }
+
+    /// A text area fills the width of its row, wraps its lines at that width and grows with them unless the style sets a height.
+    pub fn style_text_area(&self, id: u64) -> Style {
+        self.style_text_input(id)
+            .wrap()
+            .pad_xy(TEXT_FIELD_PADDING, TEXT_AREA_PADDING_Y)
+    }
+
     #[inline]
     pub fn respond(&self, id: u64) -> Response {
+        let focused = id != 0 && id == self.focused_field;
         Response {
             hovered: id != 0 && id == self.hot_id,
             clicked: id != 0 && id == self.clicked_id,
+            focused,
+            edited: focused && self.input_flags & FRAME_INPUT_TEXT_EDITED != 0,
+            submitted: focused && self.input_flags & FRAME_INPUT_TEXT_SUBMITTED != 0,
         }
     }
 
@@ -496,8 +515,29 @@ impl<S: ElementSink> Ui<S> {
         self.capture_requested
     }
 
+    /// The Host moves the focus to the text input `id` of this frame in the active View, when neither the address bar nor the capture holds the keys.
+    pub fn request_focus(&mut self, id: u64) {
+        self.requested_focus = id;
+    }
+
+    pub fn get_requested_focus(&self) -> u64 {
+        self.requested_focus
+    }
+
     pub fn into_sink(self) -> S {
         self.sink
+    }
+
+    fn style_text_input(&self, id: u64) -> Style {
+        let theme = self.theme;
+        Style::new()
+            .expand_w()
+            .id(id)
+            .radius(6)
+            .font(TEXT_FIELD_FONT_SIZE)
+            .bg(theme.surface)
+            .border(theme.border, 1)
+            .text_color(theme.text)
     }
 
     #[inline]
@@ -542,6 +582,9 @@ pub trait ElementSink {
 
     fn write_pixels(&mut self, element: &mut UiElement, pixels: &[u32]) -> bool;
 }
+
+/// Implemented by the Host's own sink, whose text inputs hold their text in the frame.
+pub trait HostSink: ElementSink {}
 
 pub trait TextSource {
     fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool;
@@ -781,14 +824,9 @@ impl Default for Style {
 pub struct Response {
     pub hovered: bool,
     pub clicked: bool,
-}
-
-#[derive(Copy, Clone)]
-pub struct TextCursor {
-    pub caret_x: u16,
-    pub caret_height: u16,
-    pub selection_start_x: u16,
-    pub selection_end_x: u16,
+    pub focused: bool,
+    pub edited: bool,
+    pub submitted: bool,
 }
 
 pub struct Theme {

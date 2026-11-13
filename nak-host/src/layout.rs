@@ -4,19 +4,22 @@
 
 use core::fmt::{self, Write};
 use core::hint::cold_path;
+use core::mem;
 use core::ops::{ControlFlow, Range};
 
 use crate::sandbox::GuestArena;
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, FRAME_STATUS_OUTPUT_BITS, GpuPrimitive, ICON_CLOSE, ICON_WARNING, LAYOUT_COL,
-    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
-    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, UiElement,
+    ANCHOR_RIGHT, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive, ICON_CLOSE, ICON_WARNING,
+    LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
+    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WRAP, MAX_FRAME_ARENA_SIZE,
+    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, TEXT_INPUT_HEADER_BYTES, UiElement,
 };
-use nak_ui::{ElementSink, SELECTION_COLOR, TextPart, Ui};
+use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui};
 
 const MAX_MASONRY_COLS: usize = 16;
+const CARET_WIDTH_PX: i64 = 1;
+const PREEDIT_UNDERLINE_PX: i64 = 1;
 const _: () = assert!(
     (MAX_FRAME_ARENA_SIZE as i64) * (i32::MAX as i64) < i64::MAX / 4,
     "the widest text a frame can hold stays far below i64::MAX in 26.6 units"
@@ -153,6 +156,9 @@ pub enum LayoutError {
     MissingArenaForRgbaBuffer {
         index: usize,
     },
+    InvalidTextInput {
+        index: usize,
+    },
     AtlasOverflow {
         requested_bytes: u32,
     },
@@ -238,6 +244,41 @@ impl TextSelection {
     }
 }
 
+/// The text input with focus as the solver draws it, with the caret and the anchor as byte offsets into its text and its scroll in pixels, which keeps the caret in sight while `follows_caret` holds.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct FocusedField {
+    pub id: u64,
+    pub caret: usize,
+    pub anchor: usize,
+    pub scroll_x: i32,
+    pub scroll_y: i32,
+    pub follows_caret: bool,
+}
+
+impl FocusedField {
+    fn to_range(self, text: &str) -> Option<Range<usize>> {
+        let caret = text.floor_char_boundary(self.caret);
+        let anchor = text.floor_char_boundary(self.anchor);
+        (caret != anchor).then(|| caret.min(anchor)..caret.max(anchor))
+    }
+}
+
+/// Where a move of the caret by lines lands, with the x inside the line that the next move keeps.
+pub struct CaretTarget {
+    pub byte: usize,
+    pub x: i32,
+}
+
+/// A text input of the last Pass 0, with the guest address of its length header, its capacity in bytes, and whether it holds many lines.
+#[derive(Copy, Clone)]
+pub struct TextInput {
+    pub id: u64,
+    pub index: usize,
+    pub address: u32,
+    pub capacity: u32,
+    pub is_multiline: bool,
+}
+
 /// Host-side 5-Pass Clay-style Layout Solver.
 #[derive(Default)]
 pub struct LayoutSolver {
@@ -245,9 +286,16 @@ pub struct LayoutSolver {
     snap_text_offsets: Vec<u32>,
     text_scratch: String,
     scratch: Vec<LayoutNodeScratch>,
+    text_inputs: Vec<TextInput>,
     frame_bytes_used: u32,
-    status_flags: u32,
+    output_flags: u32,
+    requested_focus: u64,
     solved_scroll_y: i32,
+    solved_field: Option<SolvedField>,
+    field_lines: Vec<Range<usize>>,
+    solved_caret: Option<ClipRect>,
+    preedit: String,
+    composed: Option<ComposedField>,
 }
 
 impl LayoutSolver {
@@ -259,8 +307,46 @@ impl LayoutSolver {
         &self.elements
     }
 
-    pub fn get_status_flags(&self) -> u32 {
-        self.status_flags
+    pub fn get_output_flags(&self) -> u32 {
+        self.output_flags
+    }
+
+    pub fn get_requested_focus(&self) -> u64 {
+        self.requested_focus
+    }
+
+    pub fn find_text_input(&self, id: u64) -> Option<TextInput> {
+        self.text_inputs
+            .iter()
+            .copied()
+            .find(|input| input.id == id)
+    }
+
+    pub fn find_next_text_input(&self, id: u64, is_backward: bool) -> Option<u64> {
+        let count = self.text_inputs.len();
+        let position = self.text_inputs.iter().position(|input| input.id == id)?;
+        let step = if is_backward { count - 1 } else { 1 };
+        Some(self.text_inputs[(position + step) % count].id)
+    }
+
+    /// The composition of the IME for the text input with focus, drawn by the next `solve` and gone after it.
+    pub fn set_preedit(&mut self, preedit: &str) {
+        self.preedit.replace_range(.., preedit);
+    }
+
+    #[inline]
+    pub fn get_element_text(&self, i: usize) -> &str {
+        if let Some(composed) = &self.composed
+            && composed.index == i
+        {
+            return &composed.text;
+        }
+        let elem = &self.elements[i];
+        if elem.text_len == 0 || (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 {
+            return "";
+        }
+        let start = self.snap_text_offsets[i] as usize;
+        &self.text_scratch[start..start + (elem.text_len as usize)]
     }
 
     pub fn clear(&mut self) {
@@ -268,13 +354,21 @@ impl LayoutSolver {
         self.snap_text_offsets.clear();
         self.text_scratch.clear();
         self.scratch.clear();
+        self.text_inputs.clear();
         self.frame_bytes_used = 0;
-        self.status_flags = 0;
+        self.output_flags = 0;
+        self.requested_focus = 0;
+        self.composed = None;
     }
 
     pub fn begin_host_frame(&mut self, hot_id: u64, clicked_id: u64) -> Ui<&mut LayoutSolver> {
         self.clear();
-        Ui::new(self, hot_id, clicked_id)
+        let frame = FrameContext {
+            hot_id,
+            clicked_id,
+            ..FrameContext::default()
+        };
+        Ui::new(self, &frame)
     }
 
     /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags and every slice, and copies the UTF-8 text into Host memory.
@@ -283,13 +377,15 @@ impl LayoutSolver {
         if result.is_err() {
             cold_path();
             self.elements.clear();
+            // @INVARIANT A text input names its element by index, so no record outlives the elements
+            self.text_inputs.clear();
         }
         result
     }
 
     /// Executes Passes 1, 2, 3, and 4 over the validated snapshot in `O(N)` time with zero heap
     /// allocations (once `scratch` is warm), writing visible `GpuPrimitive`s into `out_primitives`
-    /// until it is full.
+    /// until it is full. The text input named by `focused_field` gets its caret, its selection and a scroll that keeps the caret inside the field while `follows_caret` holds.
     // @PERF The primitives are written straight into the mapped ring slot. Five points keep it fast.
     // (1) The slot is write-combining memory behind PCIe. One read from it costs 1 to 2 µs at Gen1, so
     //     the solver never reads the slot back. It only writes and keeps the `written` cursor in a local.
@@ -310,6 +406,7 @@ impl LayoutSolver {
         mouse_x: i32,
         mouse_y: i32,
         selection: Option<TextSelection>,
+        focused_field: Option<FocusedField>,
         arena: Option<&GuestArena>,
         atlas: &mut impl FontAtlas,
         out_primitives: &mut [GpuPrimitive],
@@ -317,9 +414,15 @@ impl LayoutSolver {
         let n = self.elements.len();
         let mut written = 0usize;
         let mut dropped = 0usize;
+        self.solved_field = None;
+        self.field_lines.clear();
+        self.solved_caret = None;
+        self.composed = None;
+        let preedit = mem::take(&mut self.preedit);
         if n == 0 {
             return Ok(LayoutSolveResult::default());
         }
+        let focused_field = focused_field.map(|focus| self.compose_preedit(focus, &preedit));
         let selected_range = selection.and_then(|selection| selection.to_range(n));
 
         let viewport_w = (view_rect.max_x as i64 - view_rect.min_x as i64).max(0);
@@ -347,19 +450,23 @@ impl LayoutSolver {
                 } else {
                     self.scratch[i].max_child_w
                 };
-                let fills_width = is_wrap && (flags & LAYOUT_EXPAND_W) != 0;
+                // @INVARIANT A wrapping text or a text input that expands takes its width from the parent, so a long text never widens the row it sits in
+                let fills_width = (flags & LAYOUT_EXPAND_W) != 0
+                    && (flags & (LAYOUT_WRAP | LAYOUT_TEXT_INPUT)) != 0;
                 let text_w = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
                     (elem.bg_color & 0xFFFF) as i64
                 } else if elem.text_len > 0 && !fills_width {
                     i64::from(measure_text_width(
                         atlas,
-                        self.element_text(i),
+                        self.get_element_text(i),
                         elem.font_size,
                     ))
                 } else {
                     0
                 };
-                child_content_w.max(text_w) + pad_h
+                let is_sized_field = (flags & LAYOUT_TEXT_INPUT) != 0 && !fills_width;
+                let caret_w = if is_sized_field { CARET_WIDTH_PX } else { 0 };
+                child_content_w.max(text_w + caret_w) + pad_h
             };
             self.scratch[i].w = w;
 
@@ -481,10 +588,10 @@ impl LayoutSolver {
                 };
                 let text_h = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
                     (elem.bg_color >> 16) as i64
-                } else if elem.text_len > 0 {
+                } else if elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0 {
                     let font_size = elem.font_size.max(1);
                     let wrap_limit = if is_wrap { Some(inner_w) } else { None };
-                    count_text_lines(self.element_text(i), font_size, wrap_limit, atlas)
+                    count_text_lines(self.get_element_text(i), font_size, wrap_limit, atlas)
                         * (atlas.line_height(font_size) as i64)
                 } else {
                     0
@@ -518,7 +625,9 @@ impl LayoutSolver {
             let elem = self.elements[i];
             let flags = elem.layout_flags;
             let parent_no_select = i > 0 && self.scratch[elem.parent_idx as usize].no_select;
-            self.scratch[i].no_select = (flags & LAYOUT_NO_SELECT) != 0 || parent_no_select;
+            // @INVARIANT A text input and everything inside it stay out of the page selection, because the field has a separate caret and selection
+            self.scratch[i].no_select =
+                (flags & (LAYOUT_NO_SELECT | LAYOUT_TEXT_INPUT)) != 0 || parent_no_select;
 
             // Step 4A: Finalize `h[i]` (`LAYOUT_EXPAND_H`).
             if i == 0 {
@@ -623,7 +732,7 @@ impl LayoutSolver {
                     self.scratch[p].cursor_y += ch + p_gap;
                 }
 
-                self.scratch[p].clip_rect
+                self.calculate_content_clip(p)
             };
 
             // Step 4C: Initialize `scratch[i]` for `i`'s own children.
@@ -666,6 +775,12 @@ impl LayoutSolver {
             // descendant children, and hit-testing clip against `self_clip`.
             let self_clip = parent_clip.intersect(ClipRect::from_rect_i64(x, y, w, h));
             self.scratch[i].clip_rect = self_clip;
+
+            let is_text_input = (flags & LAYOUT_TEXT_INPUT) != 0;
+            let focus = focused_field.filter(|field| is_text_input && field.id == elem.id);
+            if let Some(focus) = focus {
+                self.solved_field = Some(self.solve_field_scroll(i, focus, &*atlas));
+            }
 
             // Step 4D: Painter's-Order Hit-Testing (`hot_id`).
             if elem.id != 0 && self_clip.contains(mouse_x, mouse_y) {
@@ -730,15 +845,27 @@ impl LayoutSolver {
             }
 
             // Step 4F: Emit `PRIM_KIND_GLYPH_GRAY` instances for visible text.
-            if elem.text_len > 0
+            if (elem.text_len > 0 || focus.is_some())
                 && (flags & LAYOUT_RGBA_BUFFER) == 0
                 && (elem.text_color & 0xFF) != 0
                 && !self_clip.is_empty()
             {
-                let selected_bytes = selected_range
-                    .as_ref()
-                    .and_then(|range| self.find_selected_bytes(i, range));
+                let text = self.get_element_text(i);
+                let selected_bytes = match focus {
+                    Some(focus) => focus.to_range(text),
+                    None => selected_range
+                        .as_ref()
+                        .and_then(|range| self.find_selected_bytes(i, range)),
+                };
+                let caret = focus.map(|focus| text.floor_char_boundary(focus.caret));
+                let caret_line_start = self.solved_field.map_or(0, |field| field.caret_line_start);
+                let preedit = (self.composed.as_ref())
+                    .filter(|composed| composed.index == i)
+                    .map(|composed| composed.preedit.clone());
+                let mut caret_rect = None;
+                let text_clip = self.calculate_content_clip(i);
                 let text_color = elem.text_color;
+                let box_kind = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0);
 
                 self.for_each_visible_element_line(i, atlas, |line| {
                     let mut write = |rect, color, kind_and_offset| {
@@ -746,27 +873,29 @@ impl LayoutSolver {
                             out_primitives,
                             &mut written,
                             &mut dropped,
-                            self_clip,
+                            text_clip,
                             rect,
                             color,
                             kind_and_offset,
                         );
                     };
-                    if let Some(bytes) = &selected_bytes {
+                    let line_end = line.byte_offset + line.text.len();
+                    let measure_to = |byte: usize| {
+                        let prefix = &line.text[..byte - line.byte_offset];
+                        i64::from(measure_text_width(atlas, prefix, line.font_size))
+                    };
+                    let measure_span = |bytes: &Range<usize>| {
                         let start = bytes.start.max(line.byte_offset);
-                        let end = bytes.end.min(line.byte_offset + line.text.len());
-                        if start < end {
-                            let measure_to = |byte: usize| {
-                                let prefix = &line.text[..byte - line.byte_offset];
-                                i64::from(measure_text_width(atlas, prefix, line.font_size))
-                            };
+                        let end = bytes.end.min(line_end);
+                        (start < end).then(|| {
                             let box_x = line.start_x + measure_to(start);
-                            let box_w = line.start_x + measure_to(end) - box_x;
-                            let selection_box =
-                                ClipRect::from_rect_i64(box_x, line.top_y, box_w, line.line_h);
-                            let box_kind = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0);
-                            write(selection_box, SELECTION_COLOR, box_kind);
-                        }
+                            (box_x, line.start_x + measure_to(end) - box_x)
+                        })
+                    };
+                    if let Some((box_x, box_w)) = selected_bytes.as_ref().and_then(&measure_span) {
+                        let selection_box =
+                            ClipRect::from_rect_i64(box_x, line.top_y, box_w, line.line_h);
+                        write(selection_box, SELECTION_COLOR, box_kind);
                     }
 
                     let baseline_y = line.top_y + line.ascent;
@@ -788,7 +917,35 @@ impl LayoutSolver {
                             write(glyph_box, text_color, glyph_kind);
                         }
                     }
+
+                    if let Some((box_x, box_w)) = preedit.as_ref().and_then(&measure_span) {
+                        let underline_y = line.top_y + line.line_h - PREEDIT_UNDERLINE_PX;
+                        let underline = ClipRect::from_rect_i64(
+                            box_x,
+                            underline_y,
+                            box_w,
+                            PREEDIT_UNDERLINE_PX,
+                        );
+                        write(underline, text_color, box_kind);
+                    }
+
+                    if let Some(byte) = caret
+                        && line.byte_offset == caret_line_start
+                    {
+                        let caret_x = line.start_x + measure_to(byte.min(line_end));
+                        let caret_box = ClipRect::from_rect_i64(
+                            caret_x,
+                            line.top_y,
+                            CARET_WIDTH_PX,
+                            line.line_h,
+                        );
+                        write(caret_box, text_color, box_kind);
+                        caret_rect = Some(caret_box);
+                    }
                 });
+                if focus.is_some() {
+                    self.solved_caret = caret_rect;
+                }
             }
         }
 
@@ -801,12 +958,7 @@ impl LayoutSolver {
     }
 
     pub fn hit_test(&self, mouse_x: i32, mouse_y: i32) -> u64 {
-        self.scratch[..self.count_solved_nodes()]
-            .iter()
-            .zip(&self.elements)
-            .rposition(|(scratch, elem)| {
-                elem.id != 0 && scratch.clip_rect.contains(mouse_x, mouse_y)
-            })
+        self.find_hot_index(mouse_x, mouse_y)
             .map_or(0, |index| self.elements[index].id)
     }
 
@@ -814,6 +966,11 @@ impl LayoutSolver {
         self.scratch[..self.count_solved_nodes()]
             .iter()
             .rposition(|scratch| scratch.clip_rect.contains(mouse_x, mouse_y))
+    }
+
+    pub fn is_text_input_at(&self, mouse_x: i32, mouse_y: i32) -> bool {
+        self.find_hot_index(mouse_x, mouse_y)
+            .is_some_and(|index| (self.elements[index].layout_flags & LAYOUT_TEXT_INPUT) != 0)
     }
 
     pub fn hit_test_text_pos(
@@ -865,6 +1022,29 @@ impl LayoutSolver {
         hit_on_line.or(last_line_end).or(first_line_start)
     }
 
+    /// The byte of the text input `field_id` nearest to the pointer, on the last line that starts above it, with the scroll of the last solve.
+    pub fn hit_test_input_byte(
+        &self,
+        field_id: u64,
+        mouse_x: i32,
+        mouse_y: i32,
+        atlas: &impl FontAtlas,
+    ) -> Option<usize> {
+        let index = (0..self.count_solved_nodes()).find(|&index| {
+            let elem = &self.elements[index];
+            elem.id == field_id && (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0
+        })?;
+        let mut byte = None;
+        self.for_each_visible_element_line(index, atlas, |line| {
+            if byte.is_none() || line.top_y <= i64::from(mouse_y) {
+                let line_x = clamp_to_i32(i64::from(mouse_x) - line.start_x);
+                let offset = find_nearest_char_boundary(atlas, line.text, line.font_size, line_x);
+                byte = Some(line.byte_offset + offset);
+            }
+        });
+        byte
+    }
+
     pub fn collect_selected_text(&self, selection: TextSelection) -> Option<String> {
         let range = selection.to_range(self.count_solved_nodes())?;
         let mut selected = String::new();
@@ -878,7 +1058,7 @@ impl LayoutSolver {
                 let shares_line = previous.y < rect.y + rect.h && rect.y < previous.y + previous.h;
                 selected.push(if shares_line { ' ' } else { '\n' });
             }
-            selected.push_str(&self.element_text(i)[bytes]);
+            selected.push_str(&self.get_element_text(i)[bytes]);
             previous_rect = Some(rect);
         }
         (!selected.is_empty()).then_some(selected)
@@ -903,8 +1083,60 @@ impl LayoutSolver {
         }
     }
 
+    /// The scroll in pixels the last solve gave the text input with focus, which the Host keeps for the next one.
+    pub fn get_field_scroll(&self) -> [i32; 2] {
+        self.solved_field.map_or([0, 0], |field| {
+            [field.scroll_x, field.scroll_y].map(clamp_to_i32)
+        })
+    }
+
+    pub fn get_field_max_scroll_y(&self) -> i32 {
+        self.solved_field
+            .map_or(0, |field| clamp_to_i32(field.max_scroll_y))
+    }
+
+    /// Where the caret of the text input `field_id` lands `step` lines from the line of `caret`, at `x` inside the line or at the x of `caret` inside its line, in the layout of the last solve.
+    pub fn find_field_byte(
+        &self,
+        field_id: u64,
+        caret: usize,
+        step: isize,
+        x: Option<i32>,
+        atlas: &impl FontAtlas,
+    ) -> Option<CaretTarget> {
+        let field = self.solved_field?;
+        let elem = self.elements[field.index];
+        if elem.id != field_id {
+            return None;
+        }
+        let text = self.get_element_text(field.index);
+        let font_size = elem.font_size.max(1);
+        let lines = &self.field_lines;
+        let caret_line = lines.iter().rposition(|line| line.start <= caret)?;
+        let line = lines.get(caret_line.checked_add_signed(step)?)?;
+        let x = x.unwrap_or_else(|| {
+            let own = &lines[caret_line];
+            let caret = text.floor_char_boundary(caret).clamp(own.start, own.end);
+            measure_text_width(atlas, &text[own.start..caret], font_size)
+        });
+        let nearest = find_nearest_char_boundary(atlas, &text[line.clone()], font_size, x);
+        Some(CaretTarget {
+            byte: line.start + nearest,
+            x,
+        })
+    }
+
+    pub fn get_caret_rect(&self) -> Option<ClipRect> {
+        self.solved_caret
+    }
+
     fn validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
         self.scratch.clear();
+        self.text_inputs.clear();
+        self.requested_focus = 0;
+        self.composed = None;
+        // @INVARIANT The lines of a field cut the text of the frame they were solved in, so a new snapshot drops the solved field
+        self.solved_field = None;
         let ctx = arena.read_frame_context();
         let frame_bytes_used = ctx.frame_bytes_used;
         if !arena.read_elements(ctx.element_count, frame_bytes_used, &mut self.elements) {
@@ -915,8 +1147,8 @@ impl LayoutSolver {
             });
         }
         self.frame_bytes_used = frame_bytes_used;
-        // @INVARIANT The buttons of the entry stay in the field of a guest that never writes it, so only the output bits are read back
-        self.status_flags = ctx.status_flags & FRAME_STATUS_OUTPUT_BITS;
+        // @SECURITY Pass 0 is the boundary against the guest, so an unknown bit reaches neither the solver nor the DevTools
+        self.output_flags = ctx.output_flags & FRAME_OUTPUT_BITS;
 
         let n = self.elements.len();
         self.snap_text_offsets.clear();
@@ -924,7 +1156,7 @@ impl LayoutSolver {
         self.text_scratch.clear();
 
         for i in 0..n {
-            let elem = &self.elements[i];
+            let elem = self.elements[i];
 
             // @INVARIANT: Root (`i == 0`) must have `parent_idx == u32::MAX`; every node `i > 0`
             // must satisfy `parent_idx < i` so the tree is a topological DAG without cycles.
@@ -949,7 +1181,20 @@ impl LayoutSolver {
                 });
             }
 
-            if (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 {
+            let raw = if (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0 {
+                let Some(raw) = read_text_input(arena, &elem) else {
+                    cold_path();
+                    return Err(LayoutError::InvalidTextInput { index: i });
+                };
+                self.text_inputs.push(TextInput {
+                    id: elem.id,
+                    index: i,
+                    address: elem.text_offset,
+                    capacity: elem.text_len,
+                    is_multiline: (elem.layout_flags & LAYOUT_WRAP) != 0,
+                });
+                raw
+            } else if (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 {
                 // @SECURITY: Require `src_w > 0 && src_h > 0`, 4-byte alignment, and exact byte
                 // length `src_w * src_h * 4 == text_len` so `uber_ui.slang` never reads out-of-bounds
                 // BDA memory when `p.bg_color == 0` or a dimension is zero.
@@ -965,8 +1210,9 @@ impl LayoutSolver {
                         .is_none()
                 {
                     cold_path();
-                    return Err(LayoutError::from_rgba_element(i, elem));
+                    return Err(LayoutError::from_rgba_element(i, &elem));
                 }
+                continue;
             } else if elem.text_len > 0 {
                 let Some(raw) = arena.slice(elem.text_offset, elem.text_len, frame_bytes_used)
                 else {
@@ -977,39 +1223,54 @@ impl LayoutSolver {
                         len: elem.text_len,
                     });
                 };
+                raw
+            } else {
+                continue;
+            };
 
-                // @SECURITY: Cap total snapshotted UTF-8 bytes per frame to `MAX_FRAME_ARENA_SIZE`
-                // so a malicious `.nak` cannot alias 10,000 elements onto a single multi-MB string
-                // to trigger a multi-GB glyph-shaping DoS across Passes 1, 3, and 4.
-                if self.text_scratch.len() + raw.len() > (MAX_FRAME_ARENA_SIZE as usize) {
-                    cold_path();
-                    return Err(LayoutError::TextScratchOverflow);
-                }
-
-                let Ok(text) = core::str::from_utf8(raw) else {
-                    cold_path();
-                    return Err(LayoutError::InvalidUtf8 { index: i });
-                };
-                self.snap_text_offsets[i] = self.text_scratch.len() as u32;
+            // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of text, so a `.nak` that aliases 10,000 elements onto one multi-MB string cannot turn Passes 1, 3 and 4 into gigabytes of glyph work
+            if self.text_scratch.len() + raw.len() > (MAX_FRAME_ARENA_SIZE as usize) {
+                cold_path();
+                return Err(LayoutError::TextScratchOverflow);
+            }
+            let Ok(text) = core::str::from_utf8(raw) else {
+                cold_path();
+                return Err(LayoutError::InvalidUtf8 { index: i });
+            };
+            let start = self.text_scratch.len();
+            self.snap_text_offsets[i] = start as u32;
+            // @INVARIANT A field of one line drops the line breaks its guest wrote, like an input of a browser, so its text and its copy stay on one line
+            if (elem.layout_flags & (LAYOUT_TEXT_INPUT | LAYOUT_WRAP)) == LAYOUT_TEXT_INPUT {
+                let one_line = text.chars().filter(|ch| !matches!(ch, '\n' | '\r'));
+                self.text_scratch.extend(one_line);
+            } else {
                 self.text_scratch.push_str(text);
             }
+            self.elements[i].text_len = (self.text_scratch.len() - start) as u32;
         }
 
+        // @INVARIANT The Host finds the text input with focus by its id, so two fields of one frame never share an id
+        self.text_inputs.sort_unstable_by_key(|input| input.id);
+        if let Some(pair) = self
+            .text_inputs
+            .windows(2)
+            .find(|pair| pair[0].id == pair[1].id)
+        {
+            cold_path();
+            return Err(LayoutError::InvalidTextInput {
+                index: pair[0].index.max(pair[1].index),
+            });
+        }
+        self.text_inputs.sort_unstable_by_key(|input| input.index);
+        // @SECURITY An id that names no text input of this frame never reaches the Host focus
+        self.requested_focus = self
+            .find_text_input(ctx.requested_focus)
+            .map_or(0, |input| input.id);
         Ok(())
     }
 
-    #[inline]
-    fn element_text(&self, i: usize) -> &str {
-        let elem = &self.elements[i];
-        if elem.text_len == 0 || (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 {
-            return "";
-        }
-        let start = self.snap_text_offsets[i] as usize;
-        &self.text_scratch[start..start + (elem.text_len as usize)]
-    }
-
     fn is_element_selectable(&self, index: usize) -> bool {
-        let text = self.element_text(index);
+        let text = self.get_element_text(index);
         !text.is_empty()
             && !self.scratch[index].no_select
             && !text.starts_with(|ch| (ICON_CLOSE..=ICON_WARNING).contains(&ch))
@@ -1030,7 +1291,7 @@ impl LayoutSolver {
         if !is_inside || !self.is_element_selectable(index) {
             return None;
         }
-        let text = self.element_text(index);
+        let text = self.get_element_text(index);
         let start = if index == range.start.element_index {
             text.floor_char_boundary(range.start.byte_offset)
         } else {
@@ -1067,6 +1328,115 @@ impl LayoutSolver {
         heights.into_iter().max().unwrap_or(0) - gap
     }
 
+    // @INVARIANT The preedit goes into a copy of the field text at the caret, so Passes 1 to 4 lay it out while the guest buffer and the snapshot keep their text
+    fn compose_preedit(&mut self, focus: FocusedField, preedit: &str) -> FocusedField {
+        if preedit.is_empty() {
+            return focus;
+        }
+        let index = (0..self.elements.len()).find(|&index| {
+            let elem = &self.elements[index];
+            elem.id == focus.id && (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0
+        });
+        let Some(index) = index else {
+            return focus;
+        };
+        let text = self.get_element_text(index);
+        let caret = text.floor_char_boundary(focus.caret);
+        let end = caret + preedit.len();
+        let text = format!("{}{preedit}{}", &text[..caret], &text[caret..]);
+        self.composed = Some(ComposedField {
+            index,
+            text,
+            preedit: caret..end,
+        });
+        FocusedField {
+            caret: end,
+            anchor: end,
+            ..focus
+        }
+    }
+
+    fn find_hot_index(&self, mouse_x: i32, mouse_y: i32) -> Option<usize> {
+        self.scratch[..self.count_solved_nodes()]
+            .iter()
+            .zip(&self.elements)
+            .rposition(|(scratch, elem)| {
+                elem.id != 0 && scratch.clip_rect.contains(mouse_x, mouse_y)
+            })
+    }
+
+    // @INVARIANT The box inside the padding clips the text, the caret and the children of a field, while its clip_rect stays the outer box, so a press on the padding still finds the field
+    fn calculate_content_clip(&self, index: usize) -> ClipRect {
+        let elem = &self.elements[index];
+        let scratch = &self.scratch[index];
+        if (elem.layout_flags & LAYOUT_TEXT_INPUT) == 0 {
+            return scratch.clip_rect;
+        }
+        let inner_box = ClipRect::from_rect_i64(
+            scratch.x + i64::from(elem.padding[3]),
+            scratch.y + i64::from(elem.padding[0]),
+            scratch.inner_w,
+            scratch.inner_h,
+        );
+        scratch.clip_rect.intersect(inner_box)
+    }
+
+    // @INVARIANT While `follows_caret` holds the scroll keeps the caret inside the field, no scroll leaves empty space after the end of the text, and the glyphs are laid out from byte 0 of the line, so their subpixel phases stay the same at every scroll
+    fn solve_field_scroll(
+        &mut self,
+        index: usize,
+        focus: FocusedField,
+        atlas: &impl FontAtlas,
+    ) -> SolvedField {
+        let elem = self.elements[index];
+        let scratch = self.scratch[index];
+        let mut lines = mem::take(&mut self.field_lines);
+        let text = self.get_element_text(index);
+        let font_size = elem.font_size.max(1);
+        let caret = text.floor_char_boundary(focus.caret);
+        let mut solved = SolvedField {
+            index,
+            ..SolvedField::default()
+        };
+        if (elem.layout_flags & LAYOUT_WRAP) == 0 {
+            let caret_x = i64::from(measure_text_width(atlas, &text[..caret], font_size));
+            let text_w = i64::from(measure_text_width(atlas, text, font_size));
+            let visible_w = (scratch.inner_w - CARET_WIDTH_PX).max(0);
+            solved.scroll_x = i64::from(focus.scroll_x)
+                .clamp(caret_x - visible_w, caret_x)
+                .clamp(0, (text_w - visible_w).max(0));
+            return solved;
+        }
+        for_each_text_line(
+            text,
+            font_size,
+            Some(scratch.inner_w),
+            false,
+            atlas,
+            |line, _, offset| {
+                lines.push(offset..offset + line.len());
+                ControlFlow::Continue(())
+            },
+        );
+        let caret_line = lines
+            .iter()
+            .rposition(|line| line.start <= caret)
+            .unwrap_or(0);
+        solved.caret_line_start = lines.get(caret_line).map_or(0, |line| line.start);
+        let line_h = i64::from(atlas.line_height(font_size));
+        let caret_y = caret_line as i64 * line_h;
+        let mut scroll_y = i64::from(focus.scroll_y);
+        if focus.follows_caret {
+            scroll_y = scroll_y
+                .max(caret_y + line_h - scratch.inner_h)
+                .min(caret_y);
+        }
+        solved.max_scroll_y = (lines.len() as i64 * line_h - scratch.inner_h).max(0);
+        solved.scroll_y = scroll_y.clamp(0, solved.max_scroll_y);
+        self.field_lines = lines;
+        solved
+    }
+
     fn for_each_visible_element_line(
         &self,
         index: usize,
@@ -1076,7 +1446,8 @@ impl LayoutSolver {
         let elem = self.elements[index];
         let flags = elem.layout_flags;
         let scratch = self.scratch[index];
-        if scratch.clip_rect.is_empty() {
+        let clip = self.calculate_content_clip(index);
+        if clip.is_empty() {
             return;
         }
         let font_size = elem.font_size.max(1);
@@ -1097,16 +1468,19 @@ impl LayoutSolver {
             (flags & ALIGN_CENTER_MAIN) != 0
         };
 
-        let text = self.element_text(index);
+        let text = self.get_element_text(index);
         let base_y_offset = if center_v {
             let total_lines = count_text_lines(text, font_size, wrap_limit, atlas);
             (inner_h - total_lines * line_h).max(0) / 2
         } else {
             0
         };
-        let scroll_y = if index == 0 { self.solved_scroll_y } else { 0 };
-        let text_origin_x = scratch.x + (elem.padding[3] as i64);
-        let text_origin_y = scratch.y + (elem.padding[0] as i64) - scroll_y as i64 + base_y_offset;
+        let field = self.solved_field.filter(|field| field.index == index);
+        let scroll_x = field.map_or(0, |field| field.scroll_x);
+        let root_scroll_y = if index == 0 { self.solved_scroll_y } else { 0 };
+        let scroll_y = i64::from(root_scroll_y) + field.map_or(0, |field| field.scroll_y);
+        let text_origin_x = scratch.x + (elem.padding[3] as i64) - scroll_x;
+        let text_origin_y = scratch.y + (elem.padding[0] as i64) - scroll_y + base_y_offset;
 
         let mut line_idx = 0i64;
         for_each_text_line(
@@ -1120,10 +1494,10 @@ impl LayoutSolver {
                 let bottom_y = top_y + line_h;
                 line_idx += 1;
 
-                if top_y >= scratch.clip_rect.max_y as i64 {
+                if top_y >= clip.max_y as i64 {
                     return ControlFlow::Break(());
                 }
-                if bottom_y <= scratch.clip_rect.min_y as i64 {
+                if bottom_y <= clip.min_y as i64 {
                     return ControlFlow::Continue(());
                 }
 
@@ -1189,6 +1563,8 @@ impl ElementSink for &mut LayoutSolver {
     }
 }
 
+impl HostSink for &mut LayoutSolver {}
+
 pub fn measure_text_width(atlas: &impl FontAtlas, text: &str, font_size: u16) -> i32 {
     let mut width = 0i64;
     for_each_text_line(text, font_size.max(1), None, true, atlas, |_, line_w, _| {
@@ -1198,12 +1574,7 @@ pub fn measure_text_width(atlas: &impl FontAtlas, text: &str, font_size: u16) ->
     clamp_to_i32(width)
 }
 
-pub fn find_nearest_char_boundary(
-    atlas: &impl FontAtlas,
-    text: &str,
-    font_size: u16,
-    x: i32,
-) -> usize {
+fn find_nearest_char_boundary(atlas: &impl FontAtlas, text: &str, font_size: u16, x: i32) -> usize {
     let target_26_6 = i64::from(x) * 64;
     let mut pen_x_26_6 = 0i64;
     for (index, ch) in text.char_indices() {
@@ -1225,6 +1596,34 @@ struct ElementLine<'a> {
     line_h: i64,
     ascent: i64,
     font_size: u16,
+}
+
+#[derive(Copy, Clone, Default)]
+struct SolvedField {
+    index: usize,
+    scroll_x: i64,
+    scroll_y: i64,
+    max_scroll_y: i64,
+    caret_line_start: usize,
+}
+
+struct ComposedField {
+    index: usize,
+    text: String,
+    preedit: Range<usize>,
+}
+
+// @SECURITY The header sits 4-byte aligned in .data + .bss or the heap, the sections that outlive the frame, a capacity near u32::MAX fails the checked sum, and only the first len bytes are returned
+fn read_text_input<'a>(arena: &GuestArena<'a>, elem: &UiElement) -> Option<&'a [u8]> {
+    let capacity = elem.text_len;
+    let is_rgba = (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0;
+    if elem.id == 0 || is_rgba || capacity == 0 || (elem.text_offset & 3) != 0 {
+        return None;
+    }
+    let field_bytes = capacity.checked_add(TEXT_INPUT_HEADER_BYTES as u32)?;
+    let field = arena.slice_persistent(elem.text_offset, field_bytes)?;
+    let (header, bytes) = field.split_first_chunk::<TEXT_INPUT_HEADER_BYTES>()?;
+    bytes.get(..u32::from_le_bytes(*header) as usize)
 }
 
 #[inline]
@@ -1388,7 +1787,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::measure::measure;
     use crate::sandbox::test_support::test_header;
-    use nak_abi::{FRAME_ELEMENTS_OFFSET, FrameContext, MAX_ATLAS_SIZE, NakHeader, SectionLayout};
+    use nak_abi::{FRAME_ELEMENTS_OFFSET, MAX_ATLAS_SIZE, NakHeader, SectionLayout};
     use nak_ui::{Style, Tone, Variant, id};
 
     const MEASURED_FRAMES: u64 = 100;
@@ -1398,6 +1797,8 @@ pub(crate) mod tests {
     const HOST_TEXT_COLOR: u32 = 0xCDD6_F4FF;
     const HOST_U32_VALUES: [u32; 4] = [0, 9, 10, u32::MAX];
     const HOST_PROGRESS_WIDTH: u16 = 200;
+    const FIELD: u64 = id("field");
+    const OTHER_FIELD: u64 = id("other_field");
     pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
 
     #[derive(Clone, Debug)]
@@ -1509,6 +1910,14 @@ pub(crate) mod tests {
             self.as_bytes_mut()[start..start + bytes.len()].copy_from_slice(bytes);
             solver.capture_and_validate_pass0(&self.view())
         }
+
+        fn write_text_input(&mut self, offset: u32, len: u32, bytes: &[u8]) {
+            let start = offset as usize;
+            let header_end = start + TEXT_INPUT_HEADER_BYTES;
+            let memory = self.as_bytes_mut();
+            memory[start..header_end].copy_from_slice(&len.to_le_bytes());
+            memory[header_end..header_end + bytes.len()].copy_from_slice(bytes);
+        }
     }
 
     fn measure_text_lines(name: &str, is_selected: bool) {
@@ -1539,7 +1948,9 @@ pub(crate) mod tests {
             let mut emitted = 0;
             for _ in 0..MEASURED_FRAMES {
                 emitted += solver
-                    .solve(viewport, 0, -1, -1, selection, None, &mut atlas, &mut prims)
+                    .solve(
+                        viewport, 0, -1, -1, selection, None, None, &mut atlas, &mut prims,
+                    )
                     .unwrap()
                     .emitted_primitives as u64;
             }
@@ -1693,6 +2104,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 0,
+                None,
                 None,
                 Some(&arena.view()),
                 &mut atlas,
@@ -1856,6 +2268,7 @@ pub(crate) mod tests {
                 0,
                 None,
                 None,
+                None,
                 &mut atlas,
                 &mut prims,
             )
@@ -1864,6 +2277,96 @@ pub(crate) mod tests {
             solved.emitted_primitives, 0,
             "a failed Pass 0 leaves nothing to solve"
         );
+    }
+
+    // Catches a text input header that Pass 0 accepts outside .data + .bss and the heap, with a length past its capacity, or with a capacity past its section or one that wraps u32, a valid field whose text in the snapshot keeps its capacity, and a field of one line that keeps the line breaks its guest wrote or a field of many lines that loses them.
+    #[test]
+    fn pass0_rejects_a_text_input_header_outside_its_contract() {
+        let mut arena = TestArena::new();
+        let layout = arena.layout;
+        let data = layout.data_offset;
+        arena.write_text_input(data, 5, b"hello");
+        arena.write_text_input(data + 16, 9, b"abcdefgh");
+        arena.write_text_input(layout.heap_offset, 3, b"abc");
+        arena.write_text_input(layout.heap_offset + 16, 4, b"a\nb\r");
+        let field = |text_offset: u32, capacity: u32| UiElement {
+            id: FIELD,
+            parent_idx: u32::MAX,
+            layout_flags: LAYOUT_TEXT_INPUT,
+            text_offset,
+            text_len: capacity,
+            ..Default::default()
+        };
+        let frame_end = layout.frame_arena_offset + layout.frame_arena_size;
+        let mut solver = LayoutSolver::new();
+        for (element, frame_bytes_used) in [
+            (field(layout.rodata_offset, 8), 0),
+            (field(frame_end - 16, 8), 16),
+            (field(data + 16, 8), 0),
+            (field(data + 48, 16), 0),
+            (field(data, u32::MAX - 3), 0),
+        ] {
+            assert_eq!(
+                arena.capture(&mut solver, &[element], frame_bytes_used),
+                Err(LayoutError::InvalidTextInput { index: 0 }),
+                "{element:?}"
+            );
+        }
+
+        let root = UiElement {
+            parent_idx: u32::MAX,
+            ..Default::default()
+        };
+        let in_data = UiElement {
+            parent_idx: 0,
+            ..field(data, 8)
+        };
+        let in_heap = UiElement {
+            id: OTHER_FIELD,
+            parent_idx: 0,
+            ..field(layout.heap_offset, 8)
+        };
+        let with_breaks = |id, flags| UiElement {
+            id,
+            parent_idx: 0,
+            layout_flags: LAYOUT_TEXT_INPUT | flags,
+            ..field(layout.heap_offset + 16, 8)
+        };
+        let one_line = with_breaks(id("one_line"), 0);
+        let lines = with_breaks(id("lines"), LAYOUT_WRAP);
+        let elements = [root, in_data, in_heap, one_line, lines];
+        assert_eq!(arena.capture(&mut solver, &elements, 0), Ok(()));
+        let texts = [1, 2, 3, 4].map(|index| solver.get_element_text(index));
+        assert_eq!(texts, ["hello", "abc", "ab", "a\nb\r"]);
+    }
+
+    // Catches a Tab that follows the order of the ids after the duplicate check sorts them, a Shift+Tab that steps forward, and a requested focus that names no text input of the frame.
+    #[test]
+    fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_else() {
+        let mut arena = TestArena::new();
+        let mut elements = [1, 3, 2].map(|id| UiElement {
+            id,
+            parent_idx: 0,
+            layout_flags: LAYOUT_TEXT_INPUT,
+            text_offset: arena.layout.data_offset,
+            text_len: 4,
+            ..Default::default()
+        });
+        elements[0].parent_idx = u32::MAX;
+        let mut solver = LayoutSolver::new();
+        arena.capture(&mut solver, &elements, 0).unwrap();
+        let steps = [false, true].map(|is_backward| solver.find_next_text_input(1, is_backward));
+        assert_eq!(steps, [Some(3), Some(2)]);
+
+        let request_focus = |arena: &mut TestArena, solver: &mut LayoutSolver, id: u64| {
+            let start = arena.layout.frame_arena_offset as usize
+                + core::mem::offset_of!(FrameContext, requested_focus);
+            arena.as_bytes_mut()[start..start + 8].copy_from_slice(&id.to_le_bytes());
+            solver.capture_and_validate_pass0(&arena.view()).unwrap();
+            solver.get_requested_focus()
+        };
+        let kept = [3, 7].map(|id| request_focus(&mut arena, &mut solver, id));
+        assert_eq!(kept, [3, 0]);
     }
 
     // Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields (a panic in debug builds).
@@ -1897,7 +2400,7 @@ pub(crate) mod tests {
         ];
         arena.capture(&mut solver, &wide_text, 0).unwrap();
         solver
-            .solve(viewport, 0, 0, 0, None, None, &mut atlas, &mut prims)
+            .solve(viewport, 0, 0, 0, None, None, None, &mut atlas, &mut prims)
             .unwrap();
         let advance_26_6 = (u16::MAX as i64) * 38;
         let expected_w = ((chars as i64) * advance_26_6 + 63) >> 6;
@@ -1918,7 +2421,7 @@ pub(crate) mod tests {
         }));
         arena.capture(&mut solver, &wide_row, 0).unwrap();
         let solved = solver
-            .solve(viewport, 0, 0, 0, None, None, &mut atlas, &mut prims)
+            .solve(viewport, 0, 0, 0, None, None, None, &mut atlas, &mut prims)
             .unwrap();
         assert_eq!(
             solved.emitted_primitives, 2,
@@ -1986,6 +2489,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 0,
+                None,
                 None,
                 None,
                 &mut atlas,
@@ -2073,6 +2577,7 @@ pub(crate) mod tests {
                 0,
                 None,
                 None,
+                None,
                 &mut atlas,
                 &mut prims,
             )
@@ -2092,6 +2597,7 @@ pub(crate) mod tests {
                 0,
                 None,
                 None,
+                None,
                 &mut atlas,
                 &mut prims,
             )
@@ -2109,6 +2615,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 0,
+                None,
                 None,
                 None,
                 &mut atlas,
@@ -2151,7 +2658,17 @@ pub(crate) mod tests {
         let mut at_end = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let mut past_end = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let content_h = solver
-            .solve(viewport, 0, -1, -1, None, None, &mut atlas, &mut at_end)
+            .solve(
+                viewport,
+                0,
+                -1,
+                -1,
+                None,
+                None,
+                None,
+                &mut atlas,
+                &mut at_end,
+            )
             .unwrap()
             .content_h;
         assert_eq!(content_h, 8_000);
@@ -2161,6 +2678,7 @@ pub(crate) mod tests {
                 content_h - 800,
                 500,
                 790,
+                None,
                 None,
                 None,
                 &mut atlas,
@@ -2173,6 +2691,7 @@ pub(crate) mod tests {
                 content_h + 5_000,
                 500,
                 790,
+                None,
                 None,
                 None,
                 &mut atlas,
@@ -2209,6 +2728,7 @@ pub(crate) mod tests {
                 10,
                 None,
                 None,
+                None,
                 &mut atlas,
                 &mut prims,
             )
@@ -2227,6 +2747,7 @@ pub(crate) mod tests {
                 400_000,
                 500,
                 10,
+                None,
                 None,
                 None,
                 &mut atlas,
@@ -2256,7 +2777,17 @@ pub(crate) mod tests {
             .capture(&mut solver, &build_card_list(10_000), 0)
             .unwrap();
         solver
-            .solve(viewport, 400_000, 500, 10, None, None, &mut atlas, &mut [])
+            .solve(
+                viewport,
+                400_000,
+                500,
+                10,
+                None,
+                None,
+                None,
+                &mut atlas,
+                &mut [],
+            )
             .unwrap();
         assert_eq!(solver.hit_test_index(500, 10), Some(5001));
         let card = solver.get_node_rect(5001);
@@ -2272,7 +2803,7 @@ pub(crate) mod tests {
         });
         assert_eq!(solver.hit_test_index(50, 30), None);
         solver
-            .solve(viewport, 0, 50, 30, None, None, &mut atlas, &mut [])
+            .solve(viewport, 0, 50, 30, None, None, None, &mut atlas, &mut [])
             .unwrap();
         assert_eq!(solver.hit_test(50, 30), 0);
         assert_eq!(solver.hit_test_index(50, 30), Some(1));
@@ -2290,7 +2821,7 @@ pub(crate) mod tests {
             ui.node(Style::new().w(100).h(50));
         });
         let short = solver
-            .solve(viewport, 0, -1, -1, None, None, &mut atlas, &mut [])
+            .solve(viewport, 0, -1, -1, None, None, None, &mut atlas, &mut [])
             .unwrap();
         assert_eq!(short.content_h, 124);
         assert_eq!(solver.get_node_rect(0).h, 800);
@@ -2309,7 +2840,7 @@ pub(crate) mod tests {
         });
         let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
         solver
-            .solve(viewport, 0, -1, -1, None, None, &mut atlas, &mut [])
+            .solve(viewport, 0, -1, -1, None, None, None, &mut atlas, &mut [])
             .unwrap();
         let row = solver.get_node_rect(0);
         let [icon, text, button] = [1, 2, 3].map(|index| solver.get_node_rect(index));
@@ -2329,7 +2860,7 @@ pub(crate) mod tests {
             ui.text(text_style, ("cards: ", 10_000, ""));
             ui.text(text_style, "after");
         });
-        let texts: Vec<&str> = (0..3).map(|index| solver.element_text(index)).collect();
+        let texts: Vec<&str> = (0..3).map(|index| solver.get_element_text(index)).collect();
         assert_eq!(texts, ["", "cards: 10000", "after"]);
     }
 
@@ -2356,7 +2887,7 @@ pub(crate) mod tests {
             .map(|element| element.parent_idx)
             .collect();
         assert_eq!(parents, [u32::MAX, 0, 1, 1, 0, 0]);
-        let texts: Vec<&str> = (0..6).map(|index| solver.element_text(index)).collect();
+        let texts: Vec<&str> = (0..6).map(|index| solver.get_element_text(index)).collect();
         assert_eq!(texts, ["", "", "first", "second", "count 42", "Go"]);
         assert_eq!(solver.elements()[5].id, HOST_BUTTON);
         let glyphs: usize = texts
@@ -2372,6 +2903,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 0,
+                None,
                 None,
                 None,
                 &mut atlas,
@@ -2432,6 +2964,7 @@ pub(crate) mod tests {
                 0,
                 None,
                 None,
+                None,
                 &mut atlas,
                 &mut prims,
             )
@@ -2475,7 +3008,17 @@ pub(crate) mod tests {
         };
 
         let solved = solver
-            .solve(viewport(220), 0, -1, -1, None, None, &mut atlas, &mut [])
+            .solve(
+                viewport(220),
+                0,
+                -1,
+                -1,
+                None,
+                None,
+                None,
+                &mut atlas,
+                &mut [],
+            )
             .unwrap();
         assert_eq!(solved.content_h, 170);
         assert_eq!(
@@ -2483,7 +3026,17 @@ pub(crate) mod tests {
             [[5, 5], [115, 5], [115, 75], [5, 115]]
         );
         let solved = solver
-            .solve(viewport(330), 0, -1, -1, None, None, &mut atlas, &mut [])
+            .solve(
+                viewport(330),
+                0,
+                -1,
+                -1,
+                None,
+                None,
+                None,
+                &mut atlas,
+                &mut [],
+            )
             .unwrap();
         assert_eq!(solved.content_h, 130);
         assert_eq!(
@@ -2511,7 +3064,9 @@ pub(crate) mod tests {
         });
         let viewport = ClipRect::from_viewport(0, 0, 200, 200);
         solver
-            .solve(viewport, 0, -1, -1, None, None, &mut atlas, &mut prims)
+            .solve(
+                viewport, 0, -1, -1, None, None, None, &mut atlas, &mut prims,
+            )
             .unwrap();
         let hit = |x, y, extends_selection| {
             let pos = solver.hit_test_text_pos(x, y, extends_selection, &atlas)?;
@@ -2549,6 +3104,7 @@ pub(crate) mod tests {
                 -1,
                 -1,
                 Some(selection),
+                None,
                 None,
                 &mut atlas,
                 &mut prims,
@@ -2592,6 +3148,7 @@ pub(crate) mod tests {
                 -1,
                 Some(stale),
                 None,
+                None,
                 &mut atlas,
                 &mut prims,
             )
@@ -2602,6 +3159,79 @@ pub(crate) mod tests {
                 .all(|prim| prim.bg_color != SELECTION_COLOR)
         );
         assert_eq!(solver.collect_selected_text(stale), None);
+    }
+
+    // Catches a field whose long text widens the row it expands in, an empty field with no height, a caret left outside the box at the end of a long text, glyphs or a caret painted over the padding, and a press on the padding that misses the field.
+    #[test]
+    fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padding() {
+        let long_text = "0123456789".repeat(20);
+        let mut solver = LayoutSolver::new();
+        let mut atlas = DeterministicAtlas::default();
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let mut ui = solver.begin_host_frame(0, 0);
+        let field = ui.style_text_field(FIELD);
+        let empty = ui.style_text_field(OTHER_FIELD).h(0);
+        ui.container(Style::new().col().w(300), |ui| {
+            ui.container(Style::new().row().w(300).gap(8), |ui| {
+                ui.node(Style::new().w(50).h(20));
+                ui.text_field_copy(field, &long_text);
+                ui.node(Style::new().w(40).h(20));
+            });
+            ui.text_field_copy(empty, "");
+        });
+        let focus = FocusedField {
+            id: FIELD,
+            caret: long_text.len(),
+            anchor: long_text.len(),
+            scroll_x: 0,
+            scroll_y: 0,
+            follows_caret: true,
+        };
+        let viewport = ClipRect::from_viewport(0, 0, 800, 600);
+        let solved = solver
+            .solve(
+                viewport,
+                0,
+                -1,
+                -1,
+                None,
+                Some(focus),
+                None,
+                &mut atlas,
+                &mut prims,
+            )
+            .unwrap();
+        let [label, field, button, empty] = [2, 3, 4, 5].map(|index| solver.get_node_rect(index));
+        assert_eq!(label.w + field.w + button.w + 2 * 8, 300);
+        let [top, _, bottom, _] = solver.elements()[5].padding.map(i32::from);
+        let line_h = atlas.line_height(solver.elements()[5].font_size);
+        assert_eq!(empty.h, top + line_h + bottom);
+
+        let [top, right, bottom, left] = solver.elements()[3].padding.map(i32::from);
+        let inner_right = field.x + field.w - right;
+        let inner_clip = [
+            GpuPrimitive::pack_xy((field.x + left) as u16, (field.y + top) as u16),
+            GpuPrimitive::pack_xy(inner_right as u16, (field.y + field.h - bottom) as u16),
+        ];
+        let caret_w = CARET_WIDTH_PX as f32;
+        let emitted = &prims[..solved.emitted_primitives];
+        let caret = emitted
+            .iter()
+            .find(|prim| prim.kind_and_offset >> 24 == PRIM_KIND_BOX && prim.size[0] == caret_w)
+            .unwrap();
+        assert!(caret.pos[0] + caret_w <= inner_right as f32);
+        let glyphs = emitted
+            .iter()
+            .filter(|prim| prim.kind_and_offset >> 24 == PRIM_KIND_GLYPH_GRAY);
+        assert!(
+            glyphs
+                .chain([caret])
+                .all(|prim| [prim.clip_min_xy, prim.clip_max_xy] == inner_clip)
+        );
+        assert_eq!(
+            solver.hit_test(field.x + left / 2, field.y + field.h / 2),
+            FIELD
+        );
     }
 
     // Catches a default write_text_u32 that drops a digit, writes them in reverse, or mishandles zero and the largest value.
@@ -2615,7 +3245,7 @@ pub(crate) mod tests {
             }
         });
         let texts: Vec<&str> = (1..solver.elements().len())
-            .map(|index| solver.element_text(index))
+            .map(|index| solver.get_element_text(index))
             .collect();
         assert_eq!(texts, HOST_U32_VALUES.map(|value| value.to_string()));
     }
@@ -2634,7 +3264,7 @@ pub(crate) mod tests {
             ui.text(Style::new(), format_args!("count {} of {}", 3, 7));
         });
         let texts: Vec<&str> = (1..solver.elements().len())
-            .map(|index| solver.element_text(index))
+            .map(|index| solver.get_element_text(index))
             .collect();
         assert_eq!(texts, ["owned", "borrowed", "copied", "count 3 of 7"]);
     }
@@ -2650,7 +3280,9 @@ pub(crate) mod tests {
             let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
             let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
             let solved = solver
-                .solve(viewport, 0, -1, -1, None, None, &mut atlas, &mut prims)
+                .solve(
+                    viewport, 0, -1, -1, None, None, None, &mut atlas, &mut prims,
+                )
                 .unwrap();
             assert_eq!(solved.emitted_primitives, drawn, "permille {permille}");
         }
@@ -2689,6 +3321,7 @@ pub(crate) mod tests {
                         400_000,
                         500,
                         10,
+                        None,
                         None,
                         None,
                         &mut atlas,

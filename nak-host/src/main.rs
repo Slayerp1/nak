@@ -8,6 +8,7 @@ pub mod pages;
 pub mod renderer;
 pub mod sandbox;
 pub mod shell;
+pub mod text_edit;
 pub mod view;
 pub mod window;
 

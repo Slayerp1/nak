@@ -15,7 +15,7 @@ pub struct TextEdit {
     caret: usize,
     anchor: Option<usize>,
     unit: TextUnit,
-    unit_origin: Range<usize>,
+    unit_origin: [usize; 2],
     scroll_x: i32,
     scroll_y: i32,
     follows_caret: bool,
@@ -34,7 +34,7 @@ impl TextEdit {
             caret: text.len(),
             anchor: Some(0),
             unit: TextUnit::Char,
-            unit_origin: 0..0,
+            unit_origin: [0, 0],
             scroll_x: 0,
             scroll_y: 0,
             follows_caret: true,
@@ -188,17 +188,13 @@ impl TextEdit {
                 let origin = find_unit_range(&self.text, byte, unit);
                 self.select_range(origin.start, origin.end);
                 self.unit = unit;
-                self.unit_origin = origin;
+                self.unit_origin = [origin.start, origin.end];
             }
             None if self.unit == TextUnit::Char => self.move_caret(byte, true),
             None => {
                 let target = find_unit_range(&self.text, byte, self.unit);
-                let origin = &self.unit_origin;
-                let [anchor, caret] = if target.start < origin.start {
-                    [origin.end, target.start]
-                } else {
-                    [origin.start, target.end.max(origin.end)]
-                };
+                let [anchor, caret] =
+                    extend_unit_selection(self.unit_origin, [target.start, target.end]);
                 self.select_range(anchor, caret);
             }
         }
@@ -332,6 +328,14 @@ pub fn find_unit_range(text: &str, byte: usize, unit: TextUnit) -> Range<usize> 
                 .map_or(text.len(), |index| byte + index);
             start..end
         }
+    }
+}
+
+pub fn extend_unit_selection<T: Ord + Copy>(origin: [T; 2], target: [T; 2]) -> [T; 2] {
+    if target[0] < origin[0] {
+        [origin[1], target[0]]
+    } else {
+        [origin[0], target[1].max(origin[1])]
     }
 }
 

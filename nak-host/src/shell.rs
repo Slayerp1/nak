@@ -24,7 +24,7 @@ use crate::layout::{
 use crate::os_startup::{read_clipboard, write_clipboard};
 use crate::pages::HostPage;
 use crate::renderer::FrameSlot;
-use crate::text_edit::{TextEdit, TextUnit, find_unit_range};
+use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
 use crate::view::{FrameTimings, View, calculate_elapsed_us};
 use capture::Capture;
 use devtools::{
@@ -176,6 +176,7 @@ impl Shell {
                 clicked_view: None,
                 pending_shell_change: false,
                 pending_drop: false,
+                has_left_window: false,
             },
             modifiers: ModifiersState::default(),
             mode: Mode::Idle,
@@ -264,7 +265,7 @@ impl Shell {
 
     pub fn step_auto_scroll(&mut self, now: Instant) {
         self.has_auto_scrolled = false;
-        let Some(auto_scroll) = self.find_auto_scroll() else {
+        let Some(velocity) = self.find_auto_scroll() else {
             self.auto_scrolled_at = None;
             return;
         };
@@ -281,10 +282,10 @@ impl Shell {
             now.duration_since(previous).min(MAX_AUTO_SCROLL_STEP)
         });
         self.auto_scrolled_at = Some(now);
-        let Some(view) = self.get_tab_mut().views.get_mut(auto_scroll.view_index) else {
+        let Some(view) = self.get_tab_mut().views.get_mut(velocity.view_index) else {
             return;
         };
-        view.input.scroll_remainder += auto_scroll.speed * elapsed.as_secs_f64();
+        view.input.scroll_remainder += velocity.speed * elapsed.as_secs_f64();
         let whole = view.input.scroll_remainder.trunc();
         view.input.scroll_remainder -= whole;
         self.has_auto_scrolled = view.scroll_by(-(whole as i32));
@@ -293,6 +294,10 @@ impl Shell {
     pub fn render_frame(&mut self, slot: &mut FrameSlot<'_>) -> Result<ShellFrame, String> {
         if self.exit_requested {
             return Ok(EXIT_FRAME);
+        }
+        if self.input.has_left_window && !matches!(self.mode, Mode::Dragging(_)) {
+            self.input.has_left_window = false;
+            self.record_pointer_left();
         }
         let window_w = slot.viewport_w;
         let window_h = slot.viewport_h;
@@ -388,6 +393,7 @@ impl Shell {
     pub fn record_pointer(&mut self, position: PhysicalPosition<f64>) -> bool {
         let mouse_x = position.x.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
         let mouse_y = position.y.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+        self.input.has_left_window = false;
         if let Mode::Captured(capture) = &mut self.mode {
             capture.hidden_pointer = [mouse_x, mouse_y];
             return false;
@@ -451,7 +457,10 @@ impl Shell {
                 capture.hidden_pointer = [NO_POINTER, NO_POINTER];
                 return false;
             }
-            Mode::Dragging(_) => return false,
+            Mode::Dragging(_) => {
+                self.input.has_left_window = true;
+                return false;
+            }
             _ => {}
         }
         self.input.mouse_x = NO_POINTER;
@@ -838,7 +847,7 @@ impl Shell {
     }
 
     fn has_auto_scroll_room(&self) -> bool {
-        let Some(AutoScroll { view_index, speed }) = self.find_auto_scroll() else {
+        let Some(ScrollVelocity { view_index, speed }) = self.find_auto_scroll() else {
             return false;
         };
         self.get_tab().views.get(view_index).is_some_and(|view| {
@@ -848,25 +857,25 @@ impl Shell {
         })
     }
 
-    fn find_auto_scroll(&self) -> Option<AutoScroll> {
-        let auto_scroll = match self.mode {
+    fn find_auto_scroll(&self) -> Option<ScrollVelocity> {
+        let velocity = match self.mode {
             Mode::Dragging(Drag::Text {
                 view_index: Some(view_index),
                 has_moved: true,
                 ..
-            }) => AutoScroll {
+            }) => ScrollVelocity {
                 view_index,
                 speed: self.calculate_edge_scroll_speed(view_index),
             },
             Mode::Dragging(Drag::Autoscroll {
                 view_index, origin, ..
-            }) => AutoScroll {
+            }) => ScrollVelocity {
                 view_index,
                 speed: self.calculate_middle_scroll_speed(origin),
             },
             _ => return None,
         };
-        (auto_scroll.speed != 0.0).then_some(auto_scroll)
+        (velocity.speed != 0.0).then_some(velocity)
     }
 
     fn calculate_middle_scroll_speed(&self, origin: [i16; 2]) -> f64 {
@@ -1650,8 +1659,7 @@ impl Shell {
         let origin = origin
             .filter(|_| current.is_some_and(|current| current.element_count == element_count));
         let [anchor, focus] = match origin {
-            Some(origin) if target[0] < origin[0] => [origin[1], target[0]],
-            Some(origin) => [origin[0], target[1].max(origin[1])],
+            Some(origin) => extend_unit_selection(origin, target),
             None => target,
         };
         let selection = Some(TextSelection {
@@ -2015,7 +2023,7 @@ impl ClickSeries {
     }
 }
 
-struct AutoScroll {
+struct ScrollVelocity {
     view_index: usize,
     speed: f64,
 }
@@ -2027,6 +2035,7 @@ struct WindowInput {
     clicked_view: Option<ViewClick>,
     pending_shell_change: bool,
     pending_drop: bool,
+    has_left_window: bool,
 }
 
 struct TabStrip {
@@ -2749,6 +2758,15 @@ mod tests {
             shell.collect_text_to_copy().as_deref(),
             Some(files.get_address(0))
         );
+
+        let mut licenses = open_licenses_panes(0);
+        FrameBuffers::new().draw(&mut licenses);
+        let solver = licenses.get_view(0).get_solver();
+        let text = solver.get_element_text(solver.elements().len() - 1);
+        let last_line = text.trim_end().lines().last().unwrap().to_owned();
+        licenses.select_all_text();
+        let copied = licenses.collect_text_to_copy().unwrap();
+        assert!(copied.trim_end().ends_with(&last_line), "{copied}");
     }
 
     // Catches a second press that selects no word, a double click on the right half of a period between letters that selects the word after it, a triple click whose line takes its line break, a drag after a double click that drops the first word or extends by characters, and a press 500 ms after the last that still counts as a double click.
@@ -2900,7 +2918,7 @@ mod tests {
         assert!(copied.trim_end().ends_with(&last_line), "{copied}");
     }
 
-    // Catches a middle press that starts no autoscroll on a scrollable pane, a release inside the dead zone that ends it, a pointer past the dead zone that scrolls nothing or keeps the cursor of the dead zone, and a left press that ends it and still clicks the page or starts a selection.
+    // Catches a middle press that starts no autoscroll on a scrollable pane, a release inside the dead zone that ends it, a pointer past the dead zone that scrolls nothing or keeps the cursor of the dead zone, a left press that ends it and still clicks the page or starts a selection, and a pointer that left the window during a sticky autoscroll and still hovers the page once it ends.
     #[test]
     fn a_middle_press_scrolls_its_pane_past_the_dead_zone_until_the_next_press() {
         let mut shell = open_licenses_panes(0);
@@ -2928,6 +2946,12 @@ mod tests {
         assert_eq!(shell.get_view(0).input.scroll_y, scroll_y);
         assert!(shell.input.clicked_view.is_none());
         assert!(shell.get_view(0).input.selection.is_none());
+
+        assert!(press_middle(&mut shell, true));
+        shell.record_pointer_left();
+        shell.apply_focus_loss();
+        buffers.draw(&mut shell);
+        assert_eq!([shell.input.mouse_x, shell.input.mouse_y], [NO_POINTER; 2]);
     }
 
     // Catches a drop inside the body that opens a new tab where the pane under the pointer shows the home page.

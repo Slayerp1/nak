@@ -16,6 +16,9 @@ use nak_abi::{
 };
 
 mod interpreter;
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod jit;
 #[cfg(test)]
 pub(crate) mod test_support;
 
@@ -337,17 +340,19 @@ impl MmuSandbox {
         Ok(())
     }
 
-    /// Layer 1 software check: `[addr, addr + size)` must lie entirely inside ONE section, using
-    /// exact (not page-rounded) sizes, before any host pointer is formed.
+    /// Layer 1 software check. `[addr, addr + size)` must lie entirely inside ONE section, with
+    /// `.rodata` and `.data + .bss` rounded up to whole pages as committed, before any host pointer is formed.
     #[inline(always)]
     fn check(&self, addr: u32, size: u32, is_write: bool) -> Result<*mut u8, SandboxTrap> {
         let l = &self.layout;
+        let data_bss_pages = l.data_bss_size.next_multiple_of(OS_PAGE_BYTES);
+        let rodata_pages = l.rodata_size.next_multiple_of(OS_PAGE_BYTES);
         // @PERF: Stack first: compiled guests hit spills and locals far more than any other section.
         let allowed = is_inside(addr, size, l.stack_offset, l.stack_top - l.stack_offset)
-            || is_inside(addr, size, l.data_offset, l.data_bss_size)
+            || is_inside(addr, size, l.data_offset, data_bss_pages)
             || is_inside(addr, size, l.frame_arena_offset, l.frame_arena_size)
             || is_inside(addr, size, l.heap_offset, l.heap_size)
-            || (!is_write && is_inside(addr, size, l.rodata_offset, l.rodata_size));
+            || (!is_write && is_inside(addr, size, l.rodata_offset, rodata_pages));
         if !allowed {
             cold_path();
             return Err(SandboxTrap::MemoryAccessViolation {
@@ -504,6 +509,64 @@ mod os {
         unsafe { VirtualFree(alloc_base.cast(), 0, MEM_RELEASE) != 0 }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub(super) mod native_code {
+        use std::io;
+        use std::sync::OnceLock;
+
+        use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+            EXCEPTION_POINTERS, FlushInstructionCache,
+        };
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, VirtualProtect};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        use crate::sandbox::jit::{FAULT_EXIT_PC, claim_fault};
+
+        static FAULT_HANDLER_INSTALLED: OnceLock<bool> = OnceLock::new();
+
+        pub(in crate::sandbox) unsafe fn protect_executable(
+            addr: *mut u8,
+            len: usize,
+        ) -> io::Result<()> {
+            let mut old = 0;
+            // @SAFETY Caller guarantees `[addr, addr + len)` is committed inside our reservation
+            let is_executable =
+                unsafe { VirtualProtect(addr.cast(), len, PAGE_EXECUTE_READ, &mut old) } != 0;
+            if is_executable
+                && unsafe { FlushInstructionCache(GetCurrentProcess(), addr.cast(), len) } != 0
+            {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        pub(in crate::sandbox) fn install_fault_handler() -> bool {
+            *FAULT_HANDLER_INSTALLED.get_or_init(|| {
+                // @SAFETY The handler has the signature the system expects and lives as long as the process
+                !unsafe { AddVectoredExceptionHandler(1, Some(redirect_native_fault)) }.is_null()
+            })
+        }
+
+        unsafe extern "system" fn redirect_native_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+            // @SAFETY The system passes exception and context records that stay valid until the handler returns
+            let (record, context) =
+                unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+            let ip = context.Rip as usize;
+            if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+                && let Some(epilogue) = claim_fault(ip, record.ExceptionInformation[1])
+            {
+                context.Rax = FAULT_EXIT_PC;
+                context.Rdx = ip as u64;
+                context.Rip = epilogue as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            EXCEPTION_CONTINUE_SEARCH
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn query(addr: *const u8) -> super::Protection {
         use super::Protection;
@@ -578,6 +641,89 @@ mod os {
     pub(super) unsafe fn release(alloc_base: *mut u8, len: usize) -> bool {
         // @SAFETY: `[alloc_base, alloc_base + len)` is exactly the mapping returned by `reserve`.
         unsafe { libc::munmap(alloc_base.cast(), len) == 0 }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) mod native_code {
+        use std::io;
+        use std::sync::OnceLock;
+
+        use crate::sandbox::jit::{FAULT_EXIT_PC, claim_fault};
+
+        type SignalAction =
+            unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void);
+        type SignalHandler = unsafe extern "C" fn(libc::c_int);
+
+        const SEGV_MAPERR: libc::c_int = 1;
+        const SEGV_ACCERR: libc::c_int = 2;
+
+        static PREVIOUS_SEGV_ACTION: OnceLock<libc::sigaction> = OnceLock::new();
+        static FAULT_HANDLER_INSTALLED: OnceLock<bool> = OnceLock::new();
+
+        pub(in crate::sandbox) unsafe fn protect_executable(
+            addr: *mut u8,
+            len: usize,
+        ) -> io::Result<()> {
+            // @SAFETY Caller guarantees `[addr, addr + len)` is page aligned inside our mapping
+            unsafe { super::protect(addr, len, libc::PROT_READ | libc::PROT_EXEC) }
+        }
+
+        pub(in crate::sandbox) fn install_fault_handler() -> bool {
+            *FAULT_HANDLER_INSTALLED.get_or_init(|| {
+                // @SAFETY An all zero sigaction is an empty action with an empty mask, and the handler matches the `SA_SIGINFO` signature
+                let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
+                action.sa_sigaction = redirect_native_fault as SignalAction as libc::sighandler_t;
+                action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                let mut previous: libc::sigaction = unsafe { core::mem::zeroed() };
+                let is_installed =
+                    unsafe { libc::sigaction(libc::SIGSEGV, &action, &mut previous) } == 0;
+                if is_installed {
+                    let _ = PREVIOUS_SEGV_ACTION.set(previous);
+                }
+                is_installed
+            })
+        }
+
+        unsafe extern "C" fn redirect_native_fault(
+            signal: libc::c_int,
+            info: *mut libc::siginfo_t,
+            context: *mut libc::c_void,
+        ) {
+            // @SAFETY With `SA_SIGINFO` the kernel passes a siginfo_t and a ucontext_t that stay valid until the handler returns
+            let (code, addr) = unsafe { ((*info).si_code, (*info).si_addr().addr()) };
+            let gregs = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs };
+            let ip = gregs[libc::REG_RIP as usize] as usize;
+            if matches!(code, SEGV_MAPERR | SEGV_ACCERR)
+                && let Some(epilogue) = claim_fault(ip, addr)
+            {
+                gregs[libc::REG_RAX as usize] = FAULT_EXIT_PC as libc::greg_t;
+                gregs[libc::REG_RDX as usize] = ip as libc::greg_t;
+                gregs[libc::REG_RIP as usize] = epilogue as libc::greg_t;
+                return;
+            }
+            let previous = PREVIOUS_SEGV_ACTION
+                .get()
+                .filter(|p| !matches!(p.sa_sigaction, libc::SIG_DFL | libc::SIG_IGN));
+            match previous {
+                // @SAFETY `signal` with `SIG_DFL` is async signal safe
+                None => unsafe {
+                    libc::signal(signal, libc::SIG_DFL);
+                },
+                Some(p) => {
+                    // @SAFETY `sa_sigaction` holds the previous handler, which takes three arguments exactly when `SA_SIGINFO` is set
+                    let handler = core::ptr::with_exposed_provenance::<()>(p.sa_sigaction);
+                    if p.sa_flags & libc::SA_SIGINFO != 0 {
+                        unsafe {
+                            core::mem::transmute::<*const (), SignalAction>(handler)(
+                                signal, info, context,
+                            )
+                        }
+                    } else {
+                        unsafe { core::mem::transmute::<*const (), SignalHandler>(handler)(signal) }
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -796,6 +942,11 @@ mod tests {
 
         assert_eq!(mem.load::<4>(l.rodata_offset), Ok(*b"hell"));
         assert_eq!(mem.load::<8>(l.data_offset), Ok([1, 2, 3, 4, 0, 0, 0, 0]));
+        assert_eq!(
+            mem.load::<4>(l.rodata_offset + OS_PAGE_BYTES - 4),
+            Ok([0; 4])
+        );
+        assert_eq!(mem.store(l.data_offset + OS_PAGE_BYTES - 4, [0; 4]), Ok(()));
 
         let mav = |addr: u32, size: u32, is_write: bool| {
             Some(SandboxTrap::MemoryAccessViolation {
@@ -804,8 +955,8 @@ mod tests {
                 is_write,
             })
         };
-        let rodata_tail = l.rodata_offset + 3;
-        let bss_tail = l.data_offset + 6;
+        let rodata_tail = l.rodata_offset + OS_PAGE_BYTES - 2;
+        let bss_tail = l.data_offset + OS_PAGE_BYTES - 2;
         let below_stack = l.stack_offset - 4;
         let straddle = frame_end - 2;
         let layer1 = [
@@ -821,12 +972,12 @@ mod tests {
                 mav(l.rodata_offset, 1, true),
             ),
             (
-                ".rodata exact size",
+                ".rodata page end",
                 mem.load::<4>(rodata_tail).err(),
                 mav(rodata_tail, 4, false),
             ),
             (
-                ".bss exact size",
+                ".bss page end",
                 mem.store(bss_tail, [0; 4]).err(),
                 mav(bss_tail, 4, true),
             ),

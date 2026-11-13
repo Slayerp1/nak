@@ -14,7 +14,7 @@ pub(super) const A7: usize = 17;
 
 /// `rv32im` interpreter state for one guest; memory is passed in separately for split borrows.
 pub(super) struct Cpu {
-    regs: [u32; 32],
+    pub(super) regs: [u32; 32],
     pc: u32,
     /// Instruction words padded with `0x0000_0000` to `(code_len + 1).next_power_of_two()`.
     code: Box<[u32]>,
@@ -53,8 +53,18 @@ impl Cpu {
         self.regs[RA] = RETURN_SENTINEL_PC;
         self.regs[SP] = mem.layout.stack_top;
         self.regs[A0] = a0;
-        self.pc = mem.layout.entry_pc;
-        let mut remaining = fuel;
+        let entry_pc = mem.layout.entry_pc;
+        self.resume(mem, entry_pc, fuel, fuel)
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        mem: &mut MmuSandbox,
+        pc: u32,
+        mut remaining: u32,
+        fuel: u32,
+    ) -> Result<u32, GuestFault> {
+        self.pc = pc;
         loop {
             if remaining == 0 {
                 cold_path();

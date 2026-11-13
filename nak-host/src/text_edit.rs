@@ -249,6 +249,57 @@ impl TextEdit {
     }
 }
 
+#[derive(Copy, Clone, PartialEq)]
+pub enum TextUnit {
+    Char,
+    Word,
+    Line,
+}
+
+pub fn find_unit_range(text: &str, byte: usize, unit: TextUnit) -> Range<usize> {
+    let byte = text.floor_char_boundary(byte);
+    match unit {
+        TextUnit::Char => byte..byte,
+        TextUnit::Line => {
+            let start = text[..byte].rfind('\n').map_or(0, |index| index + 1);
+            let end = text[byte..]
+                .find('\n')
+                .map_or(text.len(), |index| byte + index);
+            start..end
+        }
+        TextUnit::Word => {
+            let Some(ch) = text[byte..].chars().next() else {
+                return byte..byte;
+            };
+            let is_same_unit: fn(char) -> bool = if is_word_char(ch) {
+                is_word_char
+            } else if is_gap_char(ch) {
+                is_gap_char
+            } else {
+                return byte..byte + ch.len_utf8();
+            };
+            let start = text[..byte]
+                .char_indices()
+                .rev()
+                .take_while(|&(_, ch)| is_same_unit(ch))
+                .last()
+                .map_or(byte, |(index, _)| index);
+            let end = text[byte..]
+                .find(|ch| !is_same_unit(ch))
+                .map_or(text.len(), |index| byte + index);
+            start..end
+        }
+    }
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn is_gap_char(ch: char) -> bool {
+    ch.is_whitespace() && ch != '\n'
+}
+
 fn find_previous_char(text: &str, index: usize) -> usize {
     text[..index]
         .char_indices()

@@ -7,7 +7,7 @@ use std::mem;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use winit::dpi::PhysicalPosition;
 use winit::event::{Ime, KeyEvent, MouseButton, MouseScrollDelta};
@@ -24,7 +24,7 @@ use crate::layout::{
 use crate::os_startup::{read_clipboard, write_clipboard};
 use crate::pages::HostPage;
 use crate::renderer::FrameSlot;
-use crate::text_edit::TextEdit;
+use crate::text_edit::{TextEdit, TextUnit, find_unit_range};
 use crate::view::{FrameTimings, View, calculate_elapsed_us};
 use capture::Capture;
 use devtools::{
@@ -68,6 +68,8 @@ const MENU_WIDTH: u16 = 160;
 const MENU_PADDING: u16 = 4;
 const MENU_GAP: u16 = 2;
 const NO_POINTER: i16 = -1;
+const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
+const MULTI_CLICK_DISTANCE_PX: u16 = 4;
 const SCROLL_FONT_PX: u16 = 16;
 const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
 const SHELL_PRIMITIVES: usize = 16384;
@@ -142,6 +144,7 @@ pub struct Shell {
     pointer_view: Option<usize>,
     body_rect: ClipRect,
     shell_selection: Option<TextSelection>,
+    clicks: Option<ClickSeries>,
     scroll_line_px: f32,
     load_sender: Sender<LoadResult>,
     loads: Receiver<LoadResult>,
@@ -176,6 +179,7 @@ impl Shell {
             pointer_view: None,
             body_rect: ClipRect::default(),
             shell_selection: None,
+            clicks: None,
             scroll_line_px: Atlas::new_empty().line_height(SCROLL_FONT_PX) as f32,
             load_sender,
             loads,
@@ -357,9 +361,11 @@ impl Shell {
                 start_y,
                 start_scroll_y,
             }) => return self.move_scroll_thumb(view_index, start_y, start_scroll_y),
-            Mode::Dragging(Drag::Text { view_index }) => {
-                return self.select_text_to_pointer(view_index, false);
-            }
+            Mode::Dragging(Drag::Text {
+                view_index,
+                unit,
+                origin,
+            }) => return self.select_text_to_pointer(view_index, unit, Some(origin)),
             Mode::Dragging(Drag::Field { view_index }) => {
                 let view = self.get_view_mut(view_index);
                 return view.place_field_caret(mouse_x.into(), mouse_y.into(), true);
@@ -396,15 +402,20 @@ impl Shell {
         &mut self,
         button: MouseButton,
         is_pressed: bool,
+        now: Instant,
         window_w: u32,
         window_h: u32,
     ) -> bool {
         if let Mode::Captured(capture) = &mut self.mode {
             return capture.apply_mouse_button(button, is_pressed);
         }
+        if is_pressed && button != MouseButton::Left {
+            self.clicks = None;
+        }
         match (button, is_pressed) {
             (MouseButton::Left, true) => {
-                self.press_left_button(window_w, window_h);
+                let unit = self.record_click(now);
+                self.press_left_button(unit, window_w, window_h);
                 true
             }
             (MouseButton::Left, false) => self.end_drag(),
@@ -414,6 +425,7 @@ impl Shell {
     }
 
     pub fn apply_focus_loss(&mut self) -> bool {
+        self.clicks = None;
         let ended_drag = self.end_drag();
         self.release_capture() || ended_drag
     }
@@ -989,7 +1001,30 @@ impl Shell {
         }
     }
 
-    fn press_left_button(&mut self, window_w: u32, window_h: u32) {
+    fn record_click(&mut self, now: Instant) -> TextUnit {
+        let position = [self.input.mouse_x, self.input.mouse_y];
+        let unit = match self.clicks {
+            Some(clicks)
+                if now.duration_since(clicks.pressed) < MULTI_CLICK_TIME
+                    && (clicks.position.iter().zip(position))
+                        .all(|(&from, to)| from.abs_diff(to) <= MULTI_CLICK_DISTANCE_PX) =>
+            {
+                match clicks.unit {
+                    TextUnit::Char => TextUnit::Word,
+                    TextUnit::Word | TextUnit::Line => TextUnit::Line,
+                }
+            }
+            _ => TextUnit::Char,
+        };
+        self.clicks = Some(ClickSeries {
+            pressed: now,
+            position,
+            unit,
+        });
+        unit
+    }
+
+    fn press_left_button(&mut self, unit: TextUnit, window_w: u32, window_h: u32) {
         let shell_hot_id = self.find_shell_hot_id();
         self.dismiss_on_press(shell_hot_id);
         if [DIVIDER_X, DIVIDER_Y, DIVIDER_CROSS].contains(&shell_hot_id) {
@@ -1001,7 +1036,7 @@ impl Shell {
             return;
         }
         if shell_hot_id == 0 {
-            self.press_view();
+            self.press_view(unit);
             return;
         }
         self.input.clicked_shell_id = shell_hot_id;
@@ -1012,16 +1047,15 @@ impl Shell {
             self.place_address_caret(self.modifiers.shift_key());
             return;
         }
-        if matches!(self.mode, Mode::Idle) && self.select_text_to_pointer(None, true) {
+        if matches!(self.mode, Mode::Idle) && self.select_text_to_pointer(None, unit, None) {
             self.focus_field(self.get_tab().active_view, 0);
-            self.mode = Mode::Dragging(Drag::Text { view_index: None });
         }
         if self.apply_shell_action(shell_hot_id, window_w, window_h) {
             self.input.pending_shell_change = true;
         }
     }
 
-    fn press_view(&mut self) {
+    fn press_view(&mut self, unit: TextUnit) {
         let view_index = self.find_pointer_view(0);
         if let Some(index) = view_index {
             self.clear_text_selections();
@@ -1047,9 +1081,7 @@ impl Shell {
                 return;
             }
         }
-        if self.select_text_to_pointer(view_index, true) {
-            self.mode = Mode::Dragging(Drag::Text { view_index });
-        }
+        self.select_text_to_pointer(view_index, unit, None);
     }
 
     fn close_tab_under_pointer(&mut self, window_w: u32, window_h: u32) -> bool {
@@ -1399,7 +1431,8 @@ impl Shell {
     fn select_text_to_pointer(
         &mut self,
         view_index: Option<usize>,
-        starts_selection: bool,
+        unit: TextUnit,
+        origin: Option<[TextPos; 2]>,
     ) -> bool {
         let solver = match view_index {
             Some(index) => match self.get_tab().views.get(index) {
@@ -1411,33 +1444,57 @@ impl Shell {
         let mouse_x = i32::from(self.input.mouse_x);
         let mouse_y = i32::from(self.input.mouse_y);
         let atlas = Atlas::new_empty();
-        let extends_selection = !starts_selection;
-        let Some(focus) = solver.hit_test_text_pos(mouse_x, mouse_y, extends_selection, &atlas)
-        else {
+        let extends_selection = origin.is_some();
+        let picks_glyph_cell = unit != TextUnit::Char;
+        let Some(hit) = solver.hit_test_text_pos(
+            mouse_x,
+            mouse_y,
+            extends_selection,
+            picks_glyph_cell,
+            &atlas,
+        ) else {
             return false;
         };
-        let element_count = solver.elements().len();
-        if starts_selection {
-            self.clear_text_selections();
-        }
-        let selection = match view_index {
-            Some(index) => &mut self.get_view_mut(index).input.selection,
-            None => &mut self.shell_selection,
+        let target = if hit.is_on_line {
+            let text = solver.get_element_text(hit.pos.element_index);
+            let range = find_unit_range(text, hit.pos.byte_offset, unit);
+            [range.start, range.end].map(|byte_offset| TextPos {
+                byte_offset,
+                ..hit.pos
+            })
+        } else {
+            [hit.pos; 2]
         };
-        match selection {
-            Some(selection) if selection.element_count == element_count => {
-                if selection.focus == focus {
-                    return false;
-                }
-                selection.focus = focus;
-            }
-            _ => {
-                *selection = Some(TextSelection {
-                    anchor: focus,
-                    focus,
-                    element_count,
-                });
-            }
+        let element_count = solver.elements().len();
+        let current = match view_index {
+            Some(index) => self.get_view(index).input.selection,
+            None => self.shell_selection,
+        };
+        let origin = origin
+            .filter(|_| current.is_some_and(|current| current.element_count == element_count));
+        let [anchor, focus] = match origin {
+            Some(origin) if target[0] < origin[0] => [origin[1], target[0]],
+            Some(origin) => [origin[0], target[1].max(origin[1])],
+            None => target,
+        };
+        let selection = Some(TextSelection {
+            anchor,
+            focus,
+            element_count,
+        });
+        if origin.is_none() {
+            self.clear_text_selections();
+            self.mode = Mode::Dragging(Drag::Text {
+                view_index,
+                unit,
+                origin: target,
+            });
+        } else if current == selection {
+            return false;
+        }
+        match view_index {
+            Some(index) => self.get_view_mut(index).input.selection = selection,
+            None => self.shell_selection = selection,
         }
         true
     }
@@ -1736,6 +1793,8 @@ enum Drag {
     },
     Text {
         view_index: Option<usize>,
+        unit: TextUnit,
+        origin: [TextPos; 2],
     },
     Field {
         view_index: usize,
@@ -1746,6 +1805,13 @@ enum Drag {
 struct ViewClick {
     view_index: usize,
     clicked_id: u64,
+}
+
+#[derive(Copy, Clone)]
+struct ClickSeries {
+    pressed: Instant,
+    position: [i16; 2],
+    unit: TextUnit,
 }
 
 struct WindowInput {
@@ -2083,7 +2149,6 @@ mod tests {
     use std::path::PathBuf;
     use std::process;
     use std::thread;
-    use std::time::Duration;
 
     use super::tab::SplitLayout;
     use super::*;
@@ -2456,6 +2521,53 @@ mod tests {
             shell.collect_text_to_copy().as_deref(),
             Some(files.get_address(0))
         );
+    }
+
+    // Catches a second press that selects no word, a double click on the right half of a period between letters that selects the word after it, a triple click whose line takes its line break, a drag after a double click that drops the first word or extends by characters, and a press 500 ms after the last that still counts as a double click.
+    #[test]
+    fn double_and_triple_clicks_select_a_word_and_a_line_and_a_drag_extends_by_words() {
+        let mut shell = open_licenses_panes(0);
+        FrameBuffers::new().draw(&mut shell);
+        let solver = shell.get_view(0).get_solver();
+        let index = (0..solver.elements().len())
+            .find(|&index| solver.get_element_text(index).starts_with("Copyright"))
+            .unwrap();
+        let text = solver.get_element_text(index);
+        let rect = solver.get_node_rect(index);
+        let font_size = solver.elements()[index].font_size;
+        let x_before = |pattern: &str| {
+            let byte = text.find(pattern).unwrap();
+            rect.x + measure_text_width(&Atlas::new_empty(), &text[..byte], font_size)
+        };
+        let on_period = x_before("com/") - 1;
+        let on_project = x_before("roject") + 1;
+        let on_inter = x_before("nter") + 1;
+        let first_line = text.lines().next().unwrap().to_owned();
+        let y = rect.y + 4;
+        let start = Instant::now();
+        let press_at = |shell: &mut Shell, x: i32, ms: u64| {
+            shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+            let now = start + Duration::from_millis(ms);
+            shell.apply_mouse_button(MouseButton::Left, true, now, 1280, 800);
+            shell.collect_text_to_copy()
+        };
+
+        press_at(&mut shell, on_period, 0);
+        release_left(&mut shell);
+        assert_eq!(press_at(&mut shell, on_period, 100).as_deref(), Some("."));
+        release_left(&mut shell);
+        assert_eq!(press_at(&mut shell, on_period, 200), Some(first_line));
+        release_left(&mut shell);
+        assert_eq!(press_at(&mut shell, on_period, 700), None);
+        release_left(&mut shell);
+
+        press_at(&mut shell, on_project, 800);
+        release_left(&mut shell);
+        let word = press_at(&mut shell, on_project, 900);
+        assert_eq!(word.as_deref(), Some("Project"));
+        shell.record_pointer(PhysicalPosition::new(f64::from(on_inter), f64::from(y)));
+        let words = shell.collect_text_to_copy();
+        assert_eq!(words.as_deref(), Some("Inter Project"));
     }
 
     // Catches a drop inside the body that opens a new tab where the pane under the pointer shows the home page.
@@ -2948,14 +3060,14 @@ mod tests {
         let pill = find_shell_rect(&shell, id_idx(TAB_ID_NAME, 0)).unwrap();
         let on_pill = PhysicalPosition::new(f64::from(pill.x + 10), f64::from(pill.y + 10));
         shell.record_pointer(on_pill);
-        assert!(shell.apply_mouse_button(MouseButton::Middle, true, 1280, 800));
+        assert!(shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
         let serials: Vec<u32> = shell.tabs.iter().map(|tab| tab.serial).collect();
         assert_eq!(serials, [1, 2]);
         assert_eq!(shell.get_tab().serial, 2);
 
         frame.draw(&mut shell);
         shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
-        assert!(!shell.apply_mouse_button(MouseButton::Middle, true, 1280, 800));
+        assert!(!shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
         assert_eq!(shell.tabs.len(), 2);
     }
 
@@ -3102,13 +3214,13 @@ mod tests {
         assert!(release_left(&mut shell));
         apply_key(&mut shell, KeyCode::ArrowUp, true);
         apply_key(&mut shell, KeyCode::KeyW, false);
-        assert!(shell.apply_mouse_button(MouseButton::Right, true, 1280, 800));
+        assert!(shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800));
         buffers.draw(&mut shell);
         assert_eq!(
             read_shown_input(shell.get_view(0)),
             ShownInput::new_captured(forward_fire | FRAME_BUTTON_USE)
         );
-        shell.apply_mouse_button(MouseButton::Right, false, 1280, 800);
+        shell.apply_mouse_button(MouseButton::Right, false, Instant::now(), 1280, 800);
         apply_key(&mut shell, KeyCode::ArrowUp, false);
         assert!(!shell.apply_captured_key(PhysicalKey::Code(KeyCode::KeyS), true, true));
         buffers.draw(&mut shell);
@@ -3180,7 +3292,7 @@ mod tests {
         let pill = find_shell_rect(&shell, id_idx(TAB_ID_NAME, shell.tabs[1].serial)).unwrap();
         let [x, y] = [pill.x + pill.w / 2, pill.y + pill.h / 2];
         assert!(!shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y))));
-        assert!(!shell.apply_mouse_button(MouseButton::Middle, true, 1280, 800));
+        assert!(!shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
         click_at(&mut shell, &mut buffers, 960, 400);
         click_at(&mut shell, &mut buffers, 640, i32::from(BAR_HEIGHT / 2));
         buffers.draw(&mut shell);
@@ -3686,11 +3798,11 @@ mod tests {
     }
 
     fn press_left(shell: &mut Shell) {
-        shell.apply_mouse_button(MouseButton::Left, true, 1280, 800);
+        shell.apply_mouse_button(MouseButton::Left, true, Instant::now(), 1280, 800);
     }
 
     fn release_left(shell: &mut Shell) -> bool {
-        shell.apply_mouse_button(MouseButton::Left, false, 1280, 800)
+        shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), 1280, 800)
     }
 
     fn click_view_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {

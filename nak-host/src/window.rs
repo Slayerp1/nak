@@ -391,9 +391,10 @@ impl App {
             return;
         };
         let is_pressed = state.is_pressed();
+        let now = Instant::now();
         if self
             .shell
-            .apply_mouse_button(button, is_pressed, size.width, size.height)
+            .apply_mouse_button(button, is_pressed, now, size.width, size.height)
         {
             self.request_redraw();
         }

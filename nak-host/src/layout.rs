@@ -244,6 +244,12 @@ impl TextSelection {
     }
 }
 
+#[derive(Copy, Clone)]
+pub struct TextHit {
+    pub pos: TextPos,
+    pub is_on_line: bool,
+}
+
 /// The text input with focus as the solver draws it, with the caret and the anchor as byte offsets into its text and its scroll in pixels, which keeps the caret in sight while `follows_caret` holds.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct FocusedField {
@@ -978,8 +984,9 @@ impl LayoutSolver {
         mouse_x: i32,
         mouse_y: i32,
         extends_selection: bool,
+        picks_glyph_cell: bool,
         atlas: &impl FontAtlas,
-    ) -> Option<TextPos> {
+    ) -> Option<TextHit> {
         if !extends_selection && self.is_no_select_at(mouse_x, mouse_y) {
             return None;
         }
@@ -1001,8 +1008,13 @@ impl LayoutSolver {
                 if mouse_y >= line.top_y && mouse_y < bottom_y {
                     if hit_on_line.is_none() || mouse_x >= line.start_x {
                         let line_x = clamp_to_i32(mouse_x - line.start_x);
-                        let offset =
-                            find_nearest_char_boundary(atlas, line.text, line.font_size, line_x);
+                        let offset = find_nearest_char_boundary(
+                            atlas,
+                            line.text,
+                            line.font_size,
+                            line_x,
+                            picks_glyph_cell,
+                        );
                         hit_on_line = Some(TextPos {
                             element_index: i,
                             byte_offset: line.byte_offset + offset,
@@ -1016,10 +1028,16 @@ impl LayoutSolver {
                 }
             });
         }
-        if !extends_selection {
-            return hit_on_line;
-        }
-        hit_on_line.or(last_line_end).or(first_line_start)
+        let is_on_line = hit_on_line.is_some();
+        let pos = if extends_selection {
+            hit_on_line.or(last_line_end).or(first_line_start)
+        } else {
+            hit_on_line
+        };
+        Some(TextHit {
+            pos: pos?,
+            is_on_line,
+        })
     }
 
     /// The byte of the text input `field_id` nearest to the pointer, on the last line that starts above it, with the scroll of the last solve.
@@ -1038,7 +1056,8 @@ impl LayoutSolver {
         self.for_each_visible_element_line(index, atlas, |line| {
             if byte.is_none() || line.top_y <= i64::from(mouse_y) {
                 let line_x = clamp_to_i32(i64::from(mouse_x) - line.start_x);
-                let offset = find_nearest_char_boundary(atlas, line.text, line.font_size, line_x);
+                let offset =
+                    find_nearest_char_boundary(atlas, line.text, line.font_size, line_x, false);
                 byte = Some(line.byte_offset + offset);
             }
         });
@@ -1119,7 +1138,7 @@ impl LayoutSolver {
             let caret = text.floor_char_boundary(caret).clamp(own.start, own.end);
             measure_text_width(atlas, &text[own.start..caret], font_size)
         });
-        let nearest = find_nearest_char_boundary(atlas, &text[line.clone()], font_size, x);
+        let nearest = find_nearest_char_boundary(atlas, &text[line.clone()], font_size, x, false);
         Some(CaretTarget {
             byte: line.start + nearest,
             x,
@@ -1574,16 +1593,33 @@ pub fn measure_text_width(atlas: &impl FontAtlas, text: &str, font_size: u16) ->
     clamp_to_i32(width)
 }
 
-fn find_nearest_char_boundary(atlas: &impl FontAtlas, text: &str, font_size: u16, x: i32) -> usize {
+fn find_nearest_char_boundary(
+    atlas: &impl FontAtlas,
+    text: &str,
+    font_size: u16,
+    x: i32,
+    picks_glyph_cell: bool,
+) -> usize {
     let target_26_6 = i64::from(x) * 64;
     let mut pen_x_26_6 = 0i64;
     for (index, ch) in text.char_indices() {
         let phase = ((pen_x_26_6 >> 4) & 3) as u8;
         let next_pen = pen_x_26_6 + atlas.glyph_metrics(ch, font_size, phase).advance_26_6 as i64;
-        if 2 * target_26_6 < pen_x_26_6 + next_pen {
+        let is_before = if picks_glyph_cell {
+            target_26_6 < next_pen
+        } else {
+            2 * target_26_6 < pen_x_26_6 + next_pen
+        };
+        if is_before {
             return index;
         }
         pen_x_26_6 = next_pen;
+    }
+    if picks_glyph_cell {
+        return text
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index);
     }
     text.len()
 }
@@ -3069,7 +3105,9 @@ pub(crate) mod tests {
             )
             .unwrap();
         let hit = |x, y, extends_selection| {
-            let pos = solver.hit_test_text_pos(x, y, extends_selection, &atlas)?;
+            let pos = solver
+                .hit_test_text_pos(x, y, extends_selection, false, &atlas)?
+                .pos;
             Some([pos.element_index, pos.byte_offset])
         };
         assert_eq!(hit(12, 4, false), Some([1, 2]));

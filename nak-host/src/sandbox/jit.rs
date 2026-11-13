@@ -12,7 +12,7 @@ use super::interpreter::{Cpu, funct3, funct7, imm_b, imm_i, imm_j, imm_s, imm_u,
 use super::os::{self, native_code};
 use super::{GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES, VerifiedNak};
 use nak_abi::{ARENA_CODE_OFFSET, OS_PAGE_BYTES};
-use x86_64::{Encoder, GuestRegister};
+use x86_64::{Encoder, GuestRegister, HostRegister};
 
 mod x86_64;
 
@@ -382,9 +382,12 @@ impl Translator {
         if funct3(insn) != 0 {
             return false;
         }
-        self.encoder.copy_to_accumulator(self.registers[rs1(insn)]);
-        self.encoder.combine_immediate(x86_64::ADD, imm_i(insn));
-        self.encoder.combine_immediate(x86_64::AND, !1);
+        self.encoder
+            .copy(x86_64::ACCUMULATOR, self.registers[rs1(insn)]);
+        self.encoder
+            .combine_immediate(x86_64::ACCUMULATOR, x86_64::ADD, imm_i(insn));
+        self.encoder
+            .combine_immediate(x86_64::ACCUMULATOR, x86_64::AND, !1);
         for at in self.encoder.check_jump_target(4 * self.code_len) {
             self.exits.push(Fixup { at, index });
         }
@@ -405,9 +408,9 @@ impl Translator {
             7 => x86_64::ABOVE_OR_EQUAL,
             _ => return false,
         };
-        self.encoder.copy_to_accumulator(self.registers[rs1(insn)]);
+        let left = self.encoder.copy_unless_pinned(self.registers[rs1(insn)]);
         self.encoder
-            .combine(x86_64::COMPARE, self.registers[rs2(insn)]);
+            .combine(left, x86_64::COMPARE, self.registers[rs2(insn)]);
         match find_target_index(pc.wrapping_add(imm_b(insn)), self.code_len) {
             Some(target) => {
                 let at = self.encoder.jump_if(condition);
@@ -426,9 +429,16 @@ impl Translator {
             _ => return false,
         };
         let base = self.registers[rs1(insn)];
-        self.encoder
-            .load(width, funct3(insn) & 4 == 0, base, imm_i(insn));
-        if rd(insn) != 0 {
+        // @INVARIANT A faulting load writes no register, so a pinned rd keeps the value the interpreter sees before the instruction
+        let target = self.registers[rd(insn)].get_host();
+        self.encoder.load(
+            target.unwrap_or(x86_64::ACCUMULATOR),
+            width,
+            funct3(insn) & 4 == 0,
+            base,
+            imm_i(insn),
+        );
+        if target.is_none() && rd(insn) != 0 {
             self.encoder.copy_from_accumulator(self.registers[rd(insn)]);
         }
         true
@@ -450,26 +460,36 @@ impl Translator {
         let imm = imm_i(insn);
         let shamt = imm & 31;
         match (funct3(insn), funct7(insn)) {
-            (0, _) => self.compute(insn, |encoder| encoder.combine_immediate(x86_64::ADD, imm)),
+            (0, _) => self.compute_in_place(insn, |encoder, target| {
+                if imm != 0 {
+                    encoder.combine_immediate(target, x86_64::ADD, imm);
+                }
+            }),
             (2, _) => self.compute(insn, |encoder| {
-                encoder.combine_immediate(x86_64::COMPARE, imm);
+                encoder.combine_immediate(x86_64::ACCUMULATOR, x86_64::COMPARE, imm);
                 encoder.set_if(x86_64::LESS);
             }),
             (3, _) => self.compute(insn, |encoder| {
-                encoder.combine_immediate(x86_64::COMPARE, imm);
+                encoder.combine_immediate(x86_64::ACCUMULATOR, x86_64::COMPARE, imm);
                 encoder.set_if(x86_64::BELOW);
             }),
-            (4, _) => self.compute(insn, |encoder| encoder.combine_immediate(x86_64::XOR, imm)),
-            (6, _) => self.compute(insn, |encoder| encoder.combine_immediate(x86_64::OR, imm)),
-            (7, _) => self.compute(insn, |encoder| encoder.combine_immediate(x86_64::AND, imm)),
-            (1, 0x00) => self.compute(insn, |encoder| {
-                encoder.shift_immediate(x86_64::SHIFT_LEFT, shamt)
+            (4, _) => self.compute_in_place(insn, |encoder, target| {
+                encoder.combine_immediate(target, x86_64::XOR, imm)
             }),
-            (5, 0x00) => self.compute(insn, |encoder| {
-                encoder.shift_immediate(x86_64::SHIFT_RIGHT, shamt)
+            (6, _) => self.compute_in_place(insn, |encoder, target| {
+                encoder.combine_immediate(target, x86_64::OR, imm)
             }),
-            (5, 0x20) => self.compute(insn, |encoder| {
-                encoder.shift_immediate(x86_64::SHIFT_RIGHT_ARITHMETIC, shamt);
+            (7, _) => self.compute_in_place(insn, |encoder, target| {
+                encoder.combine_immediate(target, x86_64::AND, imm)
+            }),
+            (1, 0x00) => self.compute_in_place(insn, |encoder, target| {
+                encoder.shift_immediate(target, x86_64::SHIFT_LEFT, shamt)
+            }),
+            (5, 0x00) => self.compute_in_place(insn, |encoder, target| {
+                encoder.shift_immediate(target, x86_64::SHIFT_RIGHT, shamt)
+            }),
+            (5, 0x20) => self.compute_in_place(insn, |encoder, target| {
+                encoder.shift_immediate(target, x86_64::SHIFT_RIGHT_ARITHMETIC, shamt);
             }),
             _ => return false,
         }
@@ -479,28 +499,41 @@ impl Translator {
     fn lower_op(&mut self, insn: u32) -> bool {
         let source = self.registers[rs2(insn)];
         match (funct7(insn), funct3(insn)) {
-            (0x00, 0) => self.compute(insn, |encoder| encoder.combine(x86_64::ADD, source)),
-            (0x20, 0) => self.compute(insn, |encoder| encoder.combine(x86_64::SUB, source)),
+            (0x00, 0) => self.combine_in_place(insn, true, |encoder, target, operand| {
+                encoder.combine(target, x86_64::ADD, operand)
+            }),
+            (0x20, 0) => self.combine_in_place(insn, false, |encoder, target, operand| {
+                encoder.combine(target, x86_64::SUB, operand)
+            }),
             (0x00, 1) => self.compute(insn, |encoder| {
                 encoder.shift_by_register(x86_64::SHIFT_LEFT, source)
             }),
             (0x00, 2) => self.compute(insn, |encoder| {
-                encoder.combine(x86_64::COMPARE, source);
+                encoder.combine(x86_64::ACCUMULATOR, x86_64::COMPARE, source);
                 encoder.set_if(x86_64::LESS);
             }),
             (0x00, 3) => self.compute(insn, |encoder| {
-                encoder.combine(x86_64::COMPARE, source);
+                encoder.combine(x86_64::ACCUMULATOR, x86_64::COMPARE, source);
                 encoder.set_if(x86_64::BELOW);
             }),
-            (0x00, 4) => self.compute(insn, |encoder| encoder.combine(x86_64::XOR, source)),
+            (0x00, 4) => self.combine_in_place(insn, true, |encoder, target, operand| {
+                encoder.combine(target, x86_64::XOR, operand)
+            }),
             (0x00, 5) => self.compute(insn, |encoder| {
                 encoder.shift_by_register(x86_64::SHIFT_RIGHT, source)
             }),
             (0x20, 5) => self.compute(insn, |encoder| {
                 encoder.shift_by_register(x86_64::SHIFT_RIGHT_ARITHMETIC, source);
             }),
-            (0x00, 6) => self.compute(insn, |encoder| encoder.combine(x86_64::OR, source)),
-            (0x00, 7) => self.compute(insn, |encoder| encoder.combine(x86_64::AND, source)),
+            (0x00, 6) => self.combine_in_place(insn, true, |encoder, target, operand| {
+                encoder.combine(target, x86_64::OR, operand)
+            }),
+            (0x00, 7) => self.combine_in_place(insn, true, |encoder, target, operand| {
+                encoder.combine(target, x86_64::AND, operand)
+            }),
+            (0x01, 0) => self.combine_in_place(insn, true, |encoder, target, operand| {
+                encoder.multiply(target, operand)
+            }),
             (0x01, funct3) => self.compute(insn, |encoder| lower_m(encoder, funct3, source)),
             _ => return false,
         }
@@ -509,9 +542,44 @@ impl Translator {
 
     fn compute(&mut self, insn: u32, operation: impl FnOnce(&mut Encoder)) {
         if rd(insn) != 0 {
-            self.encoder.copy_to_accumulator(self.registers[rs1(insn)]);
+            self.encoder
+                .copy(x86_64::ACCUMULATOR, self.registers[rs1(insn)]);
             operation(&mut self.encoder);
             self.encoder.copy_from_accumulator(self.registers[rd(insn)]);
+        }
+    }
+
+    fn compute_in_place(&mut self, insn: u32, operation: impl FnOnce(&mut Encoder, HostRegister)) {
+        let [rd, rs1] = [rd(insn), rs1(insn)];
+        match self.registers[rd].get_host() {
+            Some(host) => {
+                if rd != rs1 {
+                    self.encoder.copy(host, self.registers[rs1]);
+                }
+                operation(&mut self.encoder, host);
+            }
+            None => self.compute(insn, |encoder| operation(encoder, x86_64::ACCUMULATOR)),
+        }
+    }
+
+    // @INVARIANT Copying rs1 into a pinned rd that is also rs2 would destroy rs2 before the operation reads it, so that shape takes rs1 as the operand of a commutative operation and goes through eax for sub
+    fn combine_in_place(
+        &mut self,
+        insn: u32,
+        is_commutative: bool,
+        operation: impl FnOnce(&mut Encoder, HostRegister, GuestRegister),
+    ) {
+        let [rd, rs1, rs2] = [rd(insn), rs1(insn), rs2(insn)];
+        let [first, second] = [rs1, rs2].map(|x| self.registers[x]);
+        let is_rs2_overwritten = rd == rs2 && rd != rs1;
+        match self.registers[rd].get_host() {
+            Some(host) if is_rs2_overwritten && is_commutative => {
+                operation(&mut self.encoder, host, first)
+            }
+            Some(_) if is_rs2_overwritten => self.compute(insn, |encoder| {
+                operation(encoder, x86_64::ACCUMULATOR, second)
+            }),
+            _ => self.compute_in_place(insn, |encoder, target| operation(encoder, target, second)),
         }
     }
 
@@ -649,7 +717,6 @@ fn calculate_loop_weights(words: &[u32]) -> Vec<u64> {
 
 fn lower_m(encoder: &mut Encoder, funct3: u32, source: GuestRegister) {
     match funct3 {
-        0 => encoder.multiply(source),
         1 => encoder.multiply_high(true, source, true),
         2 => encoder.multiply_high(true, source, false),
         3 => encoder.multiply_high(false, source, false),
@@ -773,7 +840,7 @@ mod tests {
     use nak_ui::id;
 
     const FIXED_SEEDS: u64 = 300;
-    const PROLOGUE_REGISTERS: u32 = 8;
+    const PROLOGUE_REGISTERS: u32 = 16;
     const PROLOGUE_WORDS: u32 = 2 * PROLOGUE_REGISTERS;
     const MAX_BODY_WORDS: u32 = 48;
     const RODATA_BYTES: u32 = 3_000;
@@ -1000,18 +1067,24 @@ mod tests {
         while words.len() + 1 < len as usize {
             let index = words.len() as i32;
             match random.draw_below(20) {
-                0..=3 => words.push(r(
-                    random.pick(&R_OPERATIONS),
-                    random.draw_destination(),
-                    random.draw_register(),
-                    random.draw_register(),
-                )),
-                4..=6 => words.push(i(
-                    random.pick(&I_OPERATIONS),
-                    random.draw_destination(),
-                    random.draw_register(),
-                    random.draw_immediate(),
-                )),
+                0..=3 => {
+                    let rd = random.draw_destination();
+                    words.push(r(
+                        random.pick(&R_OPERATIONS),
+                        rd,
+                        random.draw_source(rd),
+                        random.draw_source(rd),
+                    ));
+                }
+                4..=6 => {
+                    let rd = random.draw_destination();
+                    words.push(i(
+                        random.pick(&I_OPERATIONS),
+                        rd,
+                        random.draw_source(rd),
+                        random.draw_immediate(),
+                    ));
+                }
                 7 => words.push(generate_shift(random)),
                 8 => words.push(u(
                     random.pick(&[LUI, AUIPC]),
@@ -1019,7 +1092,11 @@ mod tests {
                     random.draw() >> 12,
                 )),
                 9..=11 => words.push(generate_access(random, |random, base, offset| {
-                    i(random.pick(&LOADS), random.draw_destination(), base, offset)
+                    let rd = match random.draw_below(4) {
+                        0 if !matches!(base, SP | A0) => base,
+                        _ => random.draw_destination(),
+                    };
+                    i(random.pick(&LOADS), rd, base, offset)
                 })),
                 12..=14 => words.push(generate_access(random, |random, base, offset| {
                     s(random.pick(&STORES), base, random.draw_register(), offset)
@@ -1057,7 +1134,7 @@ mod tests {
     fn generate_shift(random: &mut Random) -> u32 {
         let shamt = random.draw_below(32) as i32;
         let rd = random.draw_destination();
-        let rs1 = random.draw_register();
+        let rs1 = random.draw_source(rd);
         match random.draw_below(3) {
             0 => i(SLLI, rd, rs1, shamt),
             1 => i(SRLI, rd, rs1, shamt),
@@ -1213,6 +1290,14 @@ mod tests {
 
         fn draw_register(&mut self) -> usize {
             self.draw_below(32) as usize
+        }
+
+        fn draw_source(&mut self, rd: usize) -> usize {
+            if self.draw_below(3) == 0 {
+                rd
+            } else {
+                self.draw_register()
+            }
         }
 
         fn draw_destination(&mut self) -> usize {

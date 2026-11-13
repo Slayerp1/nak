@@ -17,6 +17,7 @@ pub(super) const GREATER_OR_EQUAL: u8 = 0xD;
 pub(super) const SHIFT_LEFT: u8 = 4;
 pub(super) const SHIFT_RIGHT: u8 = 5;
 pub(super) const SHIFT_RIGHT_ARITHMETIC: u8 = 7;
+pub(super) const ACCUMULATOR: HostRegister = HostRegister(RAX);
 const RAX: u8 = 0;
 const RCX: u8 = 1;
 const RDX: u8 = 2;
@@ -74,8 +75,15 @@ impl Encoder {
         self.code.len()
     }
 
-    pub(super) fn copy_to_accumulator(&mut self, source: GuestRegister) {
-        self.emit_guest_operand(&[0x8B], RAX, source);
+    pub(super) fn copy(&mut self, target: HostRegister, source: GuestRegister) {
+        self.emit_guest_operand(&[0x8B], target.0, source);
+    }
+
+    pub(super) fn copy_unless_pinned(&mut self, operand: GuestRegister) -> HostRegister {
+        operand.get_host().unwrap_or_else(|| {
+            self.copy(ACCUMULATOR, operand);
+            ACCUMULATOR
+        })
     }
 
     pub(super) fn copy_from_accumulator(&mut self, target: GuestRegister) {
@@ -87,12 +95,13 @@ impl Encoder {
         self.code.extend_from_slice(&value.to_le_bytes());
     }
 
-    pub(super) fn combine(&mut self, operation: u8, source: GuestRegister) {
-        self.emit_guest_operand(&[operation], RAX, source);
+    pub(super) fn combine(&mut self, target: HostRegister, operation: u8, source: GuestRegister) {
+        self.emit_guest_operand(&[operation], target.0, source);
     }
 
-    pub(super) fn combine_immediate(&mut self, operation: u8, value: u32) {
-        let modrm = 0xC0 | (operation & 0x38) | RAX;
+    pub(super) fn combine_immediate(&mut self, target: HostRegister, operation: u8, value: u32) {
+        self.emit_rex(0, 0, target.0);
+        let modrm = 0xC0 | (operation & 0x38) | (target.0 & 7);
         match i8::try_from(value as i32) {
             Ok(short) => self.code.extend_from_slice(&[0x83, modrm, short as u8]),
             Err(_) => {
@@ -107,9 +116,10 @@ impl Encoder {
         self.code.extend_from_slice(MOVZX_EAX_AL);
     }
 
-    pub(super) fn shift_immediate(&mut self, shift: u8, amount: u32) {
+    pub(super) fn shift_immediate(&mut self, target: HostRegister, shift: u8, amount: u32) {
+        self.emit_rex(0, 0, target.0);
         self.code
-            .extend_from_slice(&[0xC1, 0xC0 | (shift << 3), amount as u8]);
+            .extend_from_slice(&[0xC1, 0xC0 | (shift << 3) | (target.0 & 7), amount as u8]);
     }
 
     // @INVARIANT The count must sit in cl and rcx may hold a pinned guest register, so edx keeps ecx across the shift
@@ -120,8 +130,8 @@ impl Encoder {
         self.code.extend_from_slice(MOV_ECX_EDX);
     }
 
-    pub(super) fn multiply(&mut self, source: GuestRegister) {
-        self.emit_guest_operand(&[0x0F, 0xAF], RAX, source);
+    pub(super) fn multiply(&mut self, target: HostRegister, source: GuestRegister) {
+        self.emit_guest_operand(&[0x0F, 0xAF], target.0, source);
     }
 
     pub(super) fn multiply_high(
@@ -179,7 +189,14 @@ impl Encoder {
         }
     }
 
-    pub(super) fn load(&mut self, width: u8, is_signed: bool, base: GuestRegister, offset: u32) {
+    pub(super) fn load(
+        &mut self,
+        target: HostRegister,
+        width: u8,
+        is_signed: bool,
+        base: GuestRegister,
+        offset: u32,
+    ) {
         let address = self.locate_arena(base, offset);
         let opcode: &[u8] = match (width, is_signed) {
             (1, true) => &[0x0F, 0xBE],
@@ -188,7 +205,7 @@ impl Encoder {
             (2, false) => &[0x0F, 0xB7],
             _ => &[0x8B],
         };
-        self.emit_arena_operand(opcode, RAX, address);
+        self.emit_arena_operand(opcode, target.0, address);
     }
 
     pub(super) fn store(
@@ -315,13 +332,7 @@ impl Encoder {
             (-2048..2048).contains(&disp),
             "a guest access displacement is a 12-bit immediate"
         );
-        let base = match base.host {
-            Some(host) => host,
-            None => {
-                self.copy_to_accumulator(base);
-                RAX
-            }
-        };
+        let base = self.copy_unless_pinned(base).0;
         ArenaAddress { base, disp }
     }
 
@@ -412,7 +423,15 @@ impl GuestRegister {
         }
         registers
     }
+
+    pub(super) fn get_host(self) -> Option<HostRegister> {
+        self.host.map(HostRegister)
+    }
 }
+
+// @SECURITY Built only here, from eax or a pinned register, so the translator never names r14, r15 or rsp as a target
+#[derive(Copy, Clone)]
+pub(super) struct HostRegister(u8);
 
 #[derive(Copy, Clone)]
 struct ArenaAddress {

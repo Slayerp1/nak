@@ -89,6 +89,7 @@ const DEVTOOLS: u64 = id("devtools");
 const CLOSE: u64 = id("close");
 const DIVIDER_X: u64 = id("divider_x");
 const DIVIDER_Y: u64 = id("divider_y");
+const DIVIDER_CROSS: u64 = id("divider_cross");
 const DISMISS_OPEN_ERROR: u64 = id("dismiss_open_error");
 const ABOUT_CLOSE: u64 = id("about_close");
 // @INVARIANT These five ids give the shell hit test a nonzero id over the window bar, the View bars, the banners, the menu and the About box, which keeps hover and clicks away from the View underneath, and no code compares them
@@ -979,7 +980,7 @@ impl Shell {
     fn press_left_button(&mut self, window_w: u32, window_h: u32) {
         let shell_hot_id = self.find_shell_hot_id();
         self.dismiss_on_press(shell_hot_id);
-        if [DIVIDER_X, DIVIDER_Y].contains(&shell_hot_id) {
+        if [DIVIDER_X, DIVIDER_Y, DIVIDER_CROSS].contains(&shell_hot_id) {
             self.mode = Mode::Dragging(Drag::Divider(shell_hot_id));
             return;
         }
@@ -1087,11 +1088,9 @@ impl Shell {
         let mouse_x = i32::from(self.input.mouse_x);
         let mouse_y = i32::from(self.input.mouse_y);
         let tab = self.get_tab_mut();
-        if divider == DIVIDER_X {
-            tab.move_divider(0, body.min_x, body.max_x, mouse_x)
-        } else {
-            tab.move_divider(1, body.min_y, body.max_y, mouse_y)
-        }
+        let moved_x = divider != DIVIDER_Y && tab.move_divider(0, body.min_x, body.max_x, mouse_x);
+        let moved_y = divider != DIVIDER_X && tab.move_divider(1, body.min_y, body.max_y, mouse_y);
+        moved_x || moved_y
     }
 
     fn start_scrollbar_drag(&mut self, view_index: usize) {
@@ -1611,6 +1610,7 @@ impl Shell {
         match hot_id {
             DIVIDER_X => CursorIcon::ColResize,
             DIVIDER_Y => CursorIcon::RowResize,
+            DIVIDER_CROSS => CursorIcon::Move,
             _ if self.is_text_input_under_pointer() => CursorIcon::Text,
             _ => CursorIcon::Default,
         }
@@ -1886,7 +1886,7 @@ fn write_dividers(
 ) {
     let theme = ui.theme;
     let pick_line_color = |divider| {
-        if highlighted == divider {
+        if highlighted == divider || highlighted == DIVIDER_CROSS {
             theme.primary
         } else {
             theme.border
@@ -1921,6 +1921,16 @@ fn write_dividers(
                 let line = Style::new().h(DIVIDER_LINE_PX).expand_w().bg(line_color);
                 ui.node(line);
             });
+        });
+    }
+    if tab.split.has_cut_x() && tab.split.has_cut_y() {
+        let cross = Style::new()
+            .w(DIVIDER_BAND_PX)
+            .h(DIVIDER_BAND_PX)
+            .id(DIVIDER_CROSS);
+        let [cross_x, cross_y] = [rects[0].max_x - band_offset, rects[0].max_y - band_offset];
+        ui.overlay_at(cross_x, cross_y, |ui| {
+            ui.node(cross);
         });
     }
 }
@@ -3386,6 +3396,63 @@ mod tests {
         let hot_view = shell.find_view_index(SCROLLBAR_ID_NAME, shell.shell_hot_id);
         assert_eq!(hot_view, Some(1));
         assert_eq!(read_thumb_width(&shell, 1), SCROLLBAR_THUMB_PX);
+    }
+
+    // Catches a cross that loses the hit test to a band, a cross that highlights one line, a drag that moves one cut, and a clamped axis that stops the other.
+    #[test]
+    fn the_cross_where_the_dividers_meet_moves_both_cuts() {
+        let read_line_colors = |shell: &Shell| {
+            let elements = shell.shell_solver.elements();
+            [DIVIDER_X, DIVIDER_Y].map(|band_id| {
+                let band = elements
+                    .iter()
+                    .position(|element| element.id == band_id)
+                    .unwrap();
+                elements[band + 1].bg_color
+            })
+        };
+        let read_cut = |shell: &Shell| {
+            let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
+            [pane.max_x, pane.max_y]
+        };
+        let move_pointer = |shell: &mut Shell, buffers: &mut FrameBuffers, [x, y]: [i32; 2]| {
+            shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+            buffers.draw(shell);
+            buffers.draw(shell);
+        };
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_licenses_panes(3);
+        buffers.draw(&mut shell);
+        let [cut_x, cut_y] = read_cut(&shell);
+        let hit = |shell: &Shell, x, y| shell.shell_solver.hit_test(x, y);
+        assert_eq!(hit(&shell, cut_x, cut_y), DIVIDER_CROSS);
+        assert_eq!(hit(&shell, cut_x, cut_y + 40), DIVIDER_X);
+        assert_eq!(hit(&shell, cut_x + 40, cut_y), DIVIDER_Y);
+
+        move_pointer(&mut shell, &mut buffers, [cut_x, cut_y]);
+        assert_eq!(shell.pick_cursor_icon(), CursorIcon::Move);
+        assert_eq!(read_line_colors(&shell), [Theme::MOCHA.primary; 2]);
+
+        press_left(&mut shell);
+        let pointer = [cut_x + 100, cut_y + 50];
+        shell.record_pointer(PhysicalPosition::new(
+            f64::from(pointer[0]),
+            f64::from(pointer[1]),
+        ));
+        assert_eq!(read_cut(&shell), pointer);
+        let body = shell.body_rect;
+        shell.record_pointer(PhysicalPosition::new(
+            f64::from(body.max_x),
+            f64::from(cut_y + 60),
+        ));
+        let [clamped_x, moved_y] = read_cut(&shell);
+        assert!(clamped_x < body.max_x, "{clamped_x}");
+        assert_eq!(moved_y, cut_y + 60);
+        assert!(release_left(&mut shell));
+
+        let inside_last_pane = [(clamped_x + body.max_x) / 2, moved_y + 100];
+        move_pointer(&mut shell, &mut buffers, inside_last_pane);
+        assert_eq!(read_line_colors(&shell), [Theme::MOCHA.border; 2]);
     }
 
     struct GuestFiles {

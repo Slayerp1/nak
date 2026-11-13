@@ -797,6 +797,7 @@ mod tests {
     const ENDURANCE_SECONDS_VARIABLE: &str = "NAK_ENDURANCE_SECONDS";
     const ENDURANCE_SEED_VARIABLE: &str = "NAK_ENDURANCE_SEED";
     const DEFAULT_ENDURANCE_SECONDS: u64 = 60;
+    const ENDURANCE_PROGRESS_INTERVAL: Duration = Duration::from_secs(60);
     const DOOM_IMAGE_VARIABLE: &str = "NAK_DOOM_IMAGE";
     const DOOM_VIEW_W: u16 = 1030;
     const DOOM_VIEW_H: u16 = 700;
@@ -871,16 +872,25 @@ mod tests {
             |value| value.parse().expect("a u64 seed"),
         );
         println!("endurance run from seed {first_seed} for {seconds} s");
+        let print_progress = |programs: u64, instructions: u64| {
+            println!(
+                "compared {programs} programs and {instructions} instructions from seed {first_seed}, next seed {}",
+                first_seed.wrapping_add(programs)
+            );
+        };
         let started = Instant::now();
+        let mut next_progress = ENDURANCE_PROGRESS_INTERVAL;
         let mut programs = 0;
         let mut instructions = 0;
         while started.elapsed() < Duration::from_secs(seconds) {
+            if started.elapsed() >= next_progress {
+                print_progress(programs, instructions);
+                next_progress += ENDURANCE_PROGRESS_INTERVAL;
+            }
             instructions += compare_random_program(first_seed.wrapping_add(programs));
             programs += 1;
         }
-        println!(
-            "compared {programs} programs and {instructions} instructions from seed {first_seed}"
-        );
+        print_progress(programs, instructions);
     }
 
     #[test]

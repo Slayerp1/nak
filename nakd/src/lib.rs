@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -14,9 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nak_abi::{
-    MAX_IMAGE_BYTES, MAX_WIRE_NAME_SIZE, NAK_FILE_SUFFIX, NAK_MAGIC, NAK_WIRE_VERSION, NakHeader,
-    SectionLayout, WIRE_STATUS_NOT_FOUND, WIRE_STATUS_OK, WIRE_STATUS_UNSUPPORTED_VERSION,
-    WireRequest, WireResponse,
+    MAX_IMAGE_BYTES, MAX_SYM_BYTES, MAX_WIRE_NAME_SIZE, NAK_FILE_SUFFIX, NAK_MAGIC,
+    NAK_WIRE_VERSION, NakHeader, SYM_FILE_SUFFIX, SectionLayout, WIRE_STATUS_NOT_FOUND,
+    WIRE_STATUS_OK, WIRE_STATUS_UNSUPPORTED_VERSION, WireRequest, WireResponse, strip_sym_tag,
 };
 
 pub const MAX_ACTIVE_CONNECTIONS: usize = 256;
@@ -27,7 +27,7 @@ const REQUEST_BYTES: usize = size_of::<WireRequest>();
 
 pub struct Server {
     listener: TcpListener,
-    responses: Arc<HashMap<Vec<u8>, Vec<u8>>>,
+    catalog: Arc<Catalog>,
     max_connections: usize,
     io_timeout: Duration,
 }
@@ -43,20 +43,20 @@ impl Server {
             io::Error::new(error.kind(), format!("cannot bind {addr}: {error}"))
         })?;
         let local_addr = listener.local_addr()?;
-        let responses = load_images(dir, local_addr).map_err(|error| {
+        let catalog = load_catalog(dir, local_addr).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!("cannot read {}: {error}", dir.display()),
             )
         })?;
-        let plural = if responses.len() == 1 { "" } else { "s" };
+        let plural = if catalog.images.len() == 1 { "" } else { "s" };
         println!(
             "[nakd] Listening on nak://{local_addr} ({} image{plural})",
-            responses.len()
+            catalog.images.len()
         );
         Ok(Self {
             listener,
-            responses: Arc::new(responses),
+            catalog: Arc::new(catalog),
             max_connections,
             io_timeout,
         })
@@ -80,13 +80,13 @@ impl Server {
                 continue;
             };
             let deadline = Instant::now() + self.io_timeout;
-            let responses = Arc::clone(&self.responses);
+            let catalog = Arc::clone(&self.catalog);
             let io_timeout = self.io_timeout;
             let spawned = thread::Builder::new()
                 .stack_size(CONNECTION_STACK_BYTES)
                 .spawn(move || {
                     let _slot = slot;
-                    answer_request(stream, &responses, deadline, io_timeout);
+                    answer_request(stream, &catalog, deadline, io_timeout);
                 });
             if let Err(error) = spawned {
                 eprintln!("[nakd] cannot start a connection thread: {error}");
@@ -115,7 +115,26 @@ impl Drop for ConnectionSlot {
     }
 }
 
-fn load_images(dir: &Path, local_addr: SocketAddr) -> io::Result<HashMap<Vec<u8>, Vec<u8>>> {
+struct Catalog {
+    images: HashMap<Vec<u8>, Vec<u8>>,
+    symbols: HashMap<Vec<u8>, Vec<u8>>,
+}
+
+impl Catalog {
+    fn find_response(&self, name: &[u8]) -> Option<&Vec<u8>> {
+        match name.strip_suffix(SYM_FILE_SUFFIX.as_bytes()) {
+            Some(stem) => self.symbols.get(stem),
+            None => {
+                let stem = name
+                    .strip_suffix(NAK_FILE_SUFFIX.as_bytes())
+                    .unwrap_or(name);
+                self.images.get(stem)
+            }
+        }
+    }
+}
+
+fn load_catalog(dir: &Path, local_addr: SocketAddr) -> io::Result<Catalog> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -124,32 +143,56 @@ fn load_images(dir: &Path, local_addr: SocketAddr) -> io::Result<HashMap<Vec<u8>
         }
     }
     paths.sort();
-    let mut responses = HashMap::new();
+    let mut catalog = Catalog {
+        images: HashMap::new(),
+        symbols: HashMap::new(),
+    };
     for path in paths {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             println!("[nakd] Skipped {} (the name is not UTF-8)", path.display());
             continue;
         };
+        let stem = name.strip_suffix(NAK_FILE_SUFFIX).unwrap_or(name);
         let loaded = if name.len() > usize::from(MAX_WIRE_NAME_SIZE) {
             Err(format!("the name is over {MAX_WIRE_NAME_SIZE} bytes"))
+        } else if stem.ends_with(SYM_FILE_SUFFIX) {
+            Err(format!(
+                "{SYM_FILE_SUFFIX} at the end of a name is kept for symbol tables"
+            ))
         } else {
             read_image(&path)
         };
-        match loaded {
-            Ok(image) => {
-                let header: NakHeader = bytemuck::pod_read_unaligned(&image[..HEADER_BYTES]);
-                println!(
-                    "[nakd] Loaded {name} ({} B) nak://{local_addr}/{name}#{}",
-                    image.len(),
-                    format_hex(&header.pubkey)
-                );
-                let stem = name.strip_suffix(NAK_FILE_SUFFIX).unwrap_or(name);
-                responses.insert(stem.as_bytes().to_vec(), build_ok_response(&image));
+        let image = match loaded {
+            Ok(image) => image,
+            Err(reason) => {
+                println!("[nakd] Skipped {name} ({reason})");
+                continue;
             }
-            Err(reason) => println!("[nakd] Skipped {name} ({reason})"),
+        };
+        let header: NakHeader = bytemuck::pod_read_unaligned(&image[..HEADER_BYTES]);
+        println!(
+            "[nakd] Loaded {name} ({} B) nak://{local_addr}/{name}#{}",
+            image.len(),
+            format_hex(&header.pubkey)
+        );
+        catalog
+            .images
+            .insert(stem.as_bytes().to_vec(), build_ok_response(&image));
+        let sym_path = path.with_extension("sym");
+        if !sym_path.is_file() {
+            continue;
+        }
+        match read_symbol_table(&sym_path, &header.signature) {
+            Ok(table) => {
+                println!("[nakd] Loaded {stem}{SYM_FILE_SUFFIX} ({} B)", table.len());
+                catalog
+                    .symbols
+                    .insert(stem.as_bytes().to_vec(), build_ok_response(&table));
+            }
+            Err(reason) => println!("[nakd] Skipped {stem}{SYM_FILE_SUFFIX} ({reason})"),
         }
     }
-    Ok(responses)
+    Ok(catalog)
 }
 
 fn read_image(path: &Path) -> Result<Vec<u8>, String> {
@@ -178,14 +221,30 @@ fn read_image(path: &Path) -> Result<Vec<u8>, String> {
     Ok(image)
 }
 
-fn build_ok_response(image: &[u8]) -> Vec<u8> {
+fn read_symbol_table(path: &Path, signature: &[u8; 64]) -> Result<Vec<u8>, String> {
+    let mut table = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(MAX_SYM_BYTES + 1).read_to_end(&mut table))
+        .map_err(|error| error.to_string())?;
+    if table.len() as u64 > MAX_SYM_BYTES {
+        return Err(format!(
+            "over the largest symbol table of {MAX_SYM_BYTES} B"
+        ));
+    }
+    if strip_sym_tag(&table, signature).is_none() {
+        return Err("the tag line is missing or belongs to another build".to_owned());
+    }
+    Ok(table)
+}
+
+fn build_ok_response(body: &[u8]) -> Vec<u8> {
     let header = WireResponse {
         magic: NAK_MAGIC,
         version: NAK_WIRE_VERSION,
         status: WIRE_STATUS_OK,
-        body_size: image.len() as u32,
+        body_size: body.len() as u32,
     };
-    [bytemuck::bytes_of(&header), image].concat()
+    [bytemuck::bytes_of(&header), body].concat()
 }
 
 fn build_empty_response(status: u16) -> WireResponse {
@@ -207,7 +266,7 @@ fn format_hex(bytes: &[u8]) -> String {
 
 fn answer_request(
     mut stream: TcpStream,
-    responses: &HashMap<Vec<u8>, Vec<u8>>,
+    catalog: &Catalog,
     deadline: Instant,
     io_timeout: Duration,
 ) {
@@ -233,14 +292,11 @@ fn answer_request(
     if !read_exact_before(&mut stream, name, deadline) {
         return;
     }
-    let stem = name
-        .strip_suffix(NAK_FILE_SUFFIX.as_bytes())
-        .unwrap_or(name);
     let empty;
     let reply: &[u8] = if request.version != NAK_WIRE_VERSION {
         empty = build_empty_response(WIRE_STATUS_UNSUPPORTED_VERSION);
         bytemuck::bytes_of(&empty)
-    } else if let Some(response) = responses.get(stem) {
+    } else if let Some(response) = catalog.find_response(name) {
         response
     } else {
         empty = build_empty_response(WIRE_STATUS_NOT_FOUND);
@@ -336,6 +392,42 @@ mod tests {
             send_request(addr, REQUEST, SERVED_NAME),
             build_ok_response(&build_test_image())
         );
+        fs::remove_dir_all(dir).expect("remove the test directory");
+    }
+
+    // Catches a table served as an image or an image as a table, a table served beside an image that failed to load or of another build, and a .sym.nak image served under the name of a table.
+    #[test]
+    fn a_name_ending_in_sym_reaches_the_symbol_table_of_its_image_and_nothing_else() {
+        let dir = create_image_dir("symbols");
+        let table = format!("sig {}\n00000000 4 nak_render\n", "00".repeat(16)).into_bytes();
+        let stale = format!("sig {}\n00000000 4 nak_render\n", "ff".repeat(16));
+        fs::write(dir.join("hello.sym"), &table).expect("write hello.sym");
+        fs::write(dir.join("broken.sym"), &table).expect("write broken.sym");
+        fs::write(dir.join("stale.nak"), build_test_image()).expect("write stale.nak");
+        fs::write(dir.join("stale.sym"), stale).expect("write stale.sym");
+        fs::write(dir.join("notes.sym.nak"), build_test_image()).expect("write notes.sym.nak");
+        let addr = start_server(&dir, MAX_ACTIVE_CONNECTIONS, SHORT_IO_TIMEOUT);
+        let fetch = |name: &[u8]| {
+            let request = WireRequest {
+                name_size: name.len() as u16,
+                ..REQUEST
+            };
+            send_request(addr, request, name)
+        };
+
+        assert_eq!(fetch(b"hello.sym"), build_ok_response(&table));
+        assert_eq!(fetch(b"stale"), build_ok_response(&build_test_image()));
+        assert_eq!(fetch(b"hello"), build_ok_response(&build_test_image()));
+        let not_found = bytemuck::bytes_of(&build_empty_response(WIRE_STATUS_NOT_FOUND)).to_vec();
+        for name in [
+            &b"broken.sym"[..],
+            b"hello.sym.nak",
+            b"notes.sym",
+            b"notes.sym.nak",
+            b"stale.sym",
+        ] {
+            assert_eq!(fetch(name), not_found, "{}", String::from_utf8_lossy(name));
+        }
         fs::remove_dir_all(dir).expect("remove the test directory");
     }
 

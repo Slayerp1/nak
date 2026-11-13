@@ -1,5 +1,4 @@
 use std::env;
-use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 #[cfg(unix)]
@@ -7,7 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::ExitCode;
 
-use nak_pack::{Symbol, generate_key, pack};
+use nak_pack::{generate_key, pack};
 
 const USAGE: &str = "usage:
   nak-pack keygen <file>
@@ -60,7 +59,7 @@ fn write_pack(elf_path: &Path, key_path: &Path, out_path: &Path) -> Result<(), S
     fs::write(out_path, &packed.image)
         .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
     let sym_path = out_path.with_extension("sym");
-    fs::write(&sym_path, format_symbols(&packed.symbols))
+    fs::write(&sym_path, packed.format_symbols())
         .map_err(|e| format!("cannot write {}: {e}", sym_path.display()))?;
     println!(
         "wrote {} ({} bytes) and {} ({} symbols)",
@@ -70,12 +69,4 @@ fn write_pack(elf_path: &Path, key_path: &Path, out_path: &Path) -> Result<(), S
         packed.symbols.len()
     );
     Ok(())
-}
-
-fn format_symbols(symbols: &[Symbol]) -> String {
-    let mut text = String::new();
-    for s in symbols {
-        writeln!(text, "{:08x} {} {}", s.addr, s.size, s.name).expect("writing to a String");
-    }
-    text
 }

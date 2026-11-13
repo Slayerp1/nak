@@ -1,12 +1,15 @@
 //! Packages an `rv32im` ELF32 binary into an Ed25519 signed `.nak` image and optional `.sym` symbol table.
 //! Rejects compressed or floating point instructions and checks every allocatable section VMA against `SectionLayout`.
 
+use std::fmt::Write as _;
+
 use bytemuck::{Pod, Zeroable};
 use ed25519_dalek::{Signer, SigningKey};
 
 use nak_abi::{
     ARENA_CODE_OFFSET, HeaderError, NAK_ABI_VERSION, NAK_MAGIC, NAK_SIGNED_HEADER_BYTES, NakHeader,
-    NakManifestSection, OS_PAGE_BYTES, SectionLayout, signed_message_parts,
+    NakManifestSection, OS_PAGE_BYTES, SYM_NAME_BYTES, SYM_TAG_BYTES, SYM_TAG_PREFIX,
+    SectionLayout, signed_message_parts,
 };
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -19,6 +22,7 @@ const SHT_SYMTAB: u32 = 2;
 const SHT_NOBITS: u32 = 8;
 const SHF_ALLOC: u32 = 0x2;
 const STT_FUNC: u8 = 2;
+const STB_LOCAL: u8 = 0;
 const ALLOC_SECTIONS: [&[u8]; 4] = [b".text", b".rodata", b".data", b".bss"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +35,21 @@ pub struct Symbol {
 pub struct Packed {
     pub image: Vec<u8>,
     pub symbols: Vec<Symbol>,
+}
+
+impl Packed {
+    pub fn format_symbols(&self) -> String {
+        let header: NakHeader = bytemuck::pod_read_unaligned(&self.image[..size_of::<NakHeader>()]);
+        let mut text = String::from(SYM_TAG_PREFIX);
+        for byte in &header.signature[..SYM_TAG_BYTES] {
+            write!(text, "{byte:02x}").expect("writing to a String");
+        }
+        text.push('\n');
+        for s in &self.symbols {
+            writeln!(text, "{:08x} {} {}", s.addr, s.size, s.name).expect("writing to a String");
+        }
+        text
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,7 +191,7 @@ fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
 
     let (mut text, mut rodata, mut data, mut bss) = (None, None, None, None);
     let mut manifest = None;
-    let mut symbols = Vec::new();
+    let mut symtab = None;
     for h in &headers {
         let name = read_name(names, h.sh_name, "string table")?;
         if h.sh_flags & SHF_ALLOC != 0 && !ALLOC_SECTIONS.contains(&name) {
@@ -188,11 +207,7 @@ fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
             b".nak_manifest" => (&mut manifest, ".nak_manifest"),
             _ => {
                 if h.sh_type == SHT_SYMTAB {
-                    let strings = headers
-                        .get(h.sh_link as usize)
-                        .ok_or(PackError::MalformedElf("section index"))
-                        .and_then(|s| read_section(elf, s))?;
-                    symbols = collect_functions(read_section(elf, h)?.bytes, strings.bytes)?;
+                    symtab = Some(h);
                 }
                 continue;
             }
@@ -204,6 +219,16 @@ fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
     }
 
     let text = text.ok_or(PackError::MissingSection(".text"))?;
+    let symbols = match symtab {
+        Some(h) => {
+            let strings = headers
+                .get(h.sh_link as usize)
+                .ok_or(PackError::MalformedElf("section index"))
+                .and_then(|s| read_section(elf, s))?;
+            collect_functions(read_section(elf, h)?.bytes, strings.bytes, &text)?
+        }
+        None => Vec::new(),
+    };
     let manifest = manifest.ok_or(PackError::MissingManifest)?;
     if manifest.size as usize != size_of::<NakManifestSection>() {
         return Err(PackError::ManifestSize(manifest.size as usize));
@@ -301,20 +326,41 @@ fn check_vma(section: &'static str, elf: u32, header: u32) -> Result<(), PackErr
     }
 }
 
-fn collect_functions(symtab: &[u8], strings: &[u8]) -> Result<Vec<Symbol>, PackError> {
+fn collect_functions(
+    symtab: &[u8],
+    strings: &[u8],
+    text: &Section<'_>,
+) -> Result<Vec<Symbol>, PackError> {
+    let text_end = u64::from(text.addr) + u64::from(text.size);
     let mut functions = Vec::new();
+    let mut locals = Vec::new();
     for entry in symtab.as_chunks::<{ size_of::<Elf32Sym>() }>().0 {
         let sym: Elf32Sym = bytemuck::pod_read_unaligned(entry);
-        if sym.st_info & 0xF == STT_FUNC {
-            functions.push(Symbol {
-                addr: sym.st_value,
-                size: sym.st_size,
-                name: String::from_utf8_lossy(read_name(strings, sym.st_name, "symbol name")?)
-                    .into_owned(),
-            });
+        let end = u64::from(sym.st_value) + u64::from(sym.st_size);
+        let is_in_text = sym.st_value >= text.addr && end <= text_end;
+        if sym.st_info & 0xF != STT_FUNC || sym.st_value & 3 != 0 || sym.st_size == 0 || !is_in_text
+        {
+            continue;
+        }
+        let name = read_name(strings, sym.st_name, "symbol name")?;
+        if name.is_empty() || !name.iter().all(|byte| SYM_NAME_BYTES.contains(byte)) {
+            continue;
+        }
+        let symbol = Symbol {
+            addr: sym.st_value,
+            size: sym.st_size,
+            name: String::from_utf8_lossy(name).into_owned(),
+        };
+        if sym.st_info >> 4 == STB_LOCAL {
+            locals.push(symbol);
+        } else {
+            functions.push(symbol);
         }
     }
+    functions.append(&mut locals);
+    // @INVARIANT The sort is stable, so a global name stays ahead of a local alias at its address and the dedup keeps the global one
     functions.sort_by_key(|s| s.addr);
+    functions.dedup_by_key(|s| s.addr);
     Ok(functions)
 }
 

@@ -587,7 +587,6 @@ fn write_inspector_box(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, style: St
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
     use super::*;
@@ -639,14 +638,7 @@ mod tests {
         for (address, load_timings) in guests {
             let image = counted_loop_image(1);
             let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-            let guest = View::new(
-                address,
-                image,
-                instance,
-                BTreeMap::new(),
-                12.3,
-                load_timings,
-            );
+            let guest = View::new(address, image, instance, 12.3, load_timings);
             assert_tabs_fit(guest);
         }
     }

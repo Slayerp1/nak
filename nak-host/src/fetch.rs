@@ -13,9 +13,9 @@ use winit::event_loop::EventLoopProxy;
 use crate::sandbox::NakVerifyError;
 use crate::view::calculate_elapsed_us;
 use nak_abi::{
-    MAX_IMAGE_BYTES, MAX_WIRE_NAME_SIZE, NAK_DEFAULT_PORT, NAK_MAGIC, NAK_WIRE_VERSION,
-    WIRE_STATUS_NOT_FOUND, WIRE_STATUS_OK, WIRE_STATUS_UNSUPPORTED_VERSION, WireRequest,
-    WireResponse,
+    MAX_IMAGE_BYTES, MAX_SYM_BYTES, MAX_WIRE_NAME_SIZE, NAK_DEFAULT_PORT, NAK_FILE_SUFFIX,
+    NAK_MAGIC, NAK_WIRE_VERSION, SYM_FILE_SUFFIX, WIRE_STATUS_NOT_FOUND, WIRE_STATUS_OK,
+    WIRE_STATUS_UNSUPPORTED_VERSION, WireRequest, WireResponse,
 };
 
 const NAK_SCHEME: &str = "nak://";
@@ -145,8 +145,8 @@ pub struct LoadTimings {
 }
 
 #[derive(Debug)]
-pub struct FetchedImage {
-    pub image: Vec<u8>,
+pub struct FetchedBody {
+    pub body: Vec<u8>,
     pub timings: LoadTimings,
 }
 
@@ -203,7 +203,12 @@ impl fmt::Display for LoadError {
 
 pub struct LoadResult {
     pub ticket: u64,
-    pub outcome: Result<FetchedImage, LoadError>,
+    pub payload: LoadPayload,
+}
+
+pub enum LoadPayload {
+    Image(Result<FetchedBody, LoadError>),
+    Symbol(Option<String>),
 }
 
 pub fn is_nak_address(text: &str) -> bool {
@@ -216,21 +221,61 @@ pub fn spawn_fetch(
     load_sender: Sender<LoadResult>,
     wake: WakeProxy,
 ) {
+    spawn_load(ticket, load_sender, wake, move || {
+        LoadPayload::Image(fetch_body(
+            &remote,
+            &remote.name,
+            MAX_IMAGE_BYTES,
+            CONNECT_TIMEOUT,
+            READ_TIMEOUT,
+            TOTAL_DEADLINE,
+        ))
+    });
+}
+
+pub fn spawn_load(
+    ticket: u64,
+    load_sender: Sender<LoadResult>,
+    wake: WakeProxy,
+    load: impl FnOnce() -> LoadPayload + Send + 'static,
+) {
     thread::spawn(move || {
-        let outcome = fetch_image(&remote, CONNECT_TIMEOUT, READ_TIMEOUT, TOTAL_DEADLINE);
-        let _ = load_sender.send(LoadResult { ticket, outcome });
+        let payload = load();
+        let _ = load_sender.send(LoadResult { ticket, payload });
         if let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner) {
             let _ = proxy.send_event(());
         }
     });
 }
 
-fn fetch_image(
+pub fn fetch_symbol_table(remote: &RemoteAddress) -> Option<Vec<u8>> {
+    let stem = remote
+        .name
+        .strip_suffix(NAK_FILE_SUFFIX)
+        .unwrap_or(&remote.name);
+    let name = format!("{stem}{SYM_FILE_SUFFIX}");
+    if name.len() > usize::from(MAX_WIRE_NAME_SIZE) {
+        return None;
+    }
+    let fetched = fetch_body(
+        remote,
+        &name,
+        MAX_SYM_BYTES,
+        CONNECT_TIMEOUT,
+        READ_TIMEOUT,
+        TOTAL_DEADLINE,
+    );
+    fetched.ok().map(|fetched| fetched.body)
+}
+
+fn fetch_body(
     remote: &RemoteAddress,
+    name: &str,
+    max_body_bytes: u64,
     connect_timeout: Duration,
     read_timeout: Duration,
     total_deadline: Duration,
-) -> Result<FetchedImage, LoadError> {
+) -> Result<FetchedBody, LoadError> {
     let started = Instant::now();
     let deadline = started + total_deadline;
     let mut addrs: Vec<SocketAddr> = (remote.host.as_str(), remote.port)
@@ -247,21 +292,21 @@ fn fetch_image(
     let request = WireRequest {
         magic: NAK_MAGIC,
         version: NAK_WIRE_VERSION,
-        name_size: remote.name.len() as u16,
+        name_size: name.len() as u16,
     };
     stream
-        .write_all(&[bytemuck::bytes_of(&request), remote.name.as_bytes()].concat())
+        .write_all(&[bytemuck::bytes_of(&request), name.as_bytes()].concat())
         .map_err(|error| LoadError::Io(error.to_string()))?;
     let mut header = [0u8; RESPONSE_BYTES];
     read_exact_until(&mut stream, &mut header[..1], read_timeout, deadline)?;
     let first_byte_us = calculate_elapsed_us(started);
     read_exact_until(&mut stream, &mut header[1..], read_timeout, deadline)?;
     let response: WireResponse = bytemuck::pod_read_unaligned(&header);
-    check_response(&response)?;
-    let mut image = vec![0; response.body_size as usize];
-    read_exact_until(&mut stream, &mut image, read_timeout, deadline)?;
-    Ok(FetchedImage {
-        image,
+    check_response(&response, max_body_bytes)?;
+    let mut body = vec![0; response.body_size as usize];
+    read_exact_until(&mut stream, &mut body, read_timeout, deadline)?;
+    Ok(FetchedBody {
+        body,
         timings: LoadTimings {
             connect_us,
             first_byte_us,
@@ -312,7 +357,7 @@ fn connect_any(
     })
 }
 
-fn check_response(response: &WireResponse) -> Result<(), LoadError> {
+fn check_response(response: &WireResponse, max_body_bytes: u64) -> Result<(), LoadError> {
     if response.magic != NAK_MAGIC {
         return Err(LoadError::BadMagic);
     }
@@ -328,7 +373,7 @@ fn check_response(response: &WireResponse) -> Result<(), LoadError> {
         status => return Err(LoadError::UnknownStatus(status)),
     }
     let body_size = u64::from(response.body_size);
-    if body_size > MAX_IMAGE_BYTES {
+    if body_size > max_body_bytes {
         return Err(LoadError::TooLarge(body_size));
     }
     Ok(())
@@ -515,9 +560,12 @@ pub(crate) mod tests {
     fn fetch_from(
         addr: SocketAddr,
         key: Option<&[u8; KEY_BYTES]>,
-    ) -> Result<FetchedImage, LoadError> {
-        fetch_image(
-            &parse_link(addr, key),
+    ) -> Result<FetchedBody, LoadError> {
+        let remote = parse_link(addr, key);
+        fetch_body(
+            &remote,
+            &remote.name,
+            MAX_IMAGE_BYTES,
             TEST_CONNECT_TIMEOUT,
             TEST_READ_TIMEOUT,
             TEST_DEADLINE,

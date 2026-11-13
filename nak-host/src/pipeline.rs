@@ -13,8 +13,8 @@ use ash::vk;
 use nakd::{IO_TIMEOUT, MAX_ACTIVE_CONNECTIONS, Server};
 
 use crate::atlas::{Atlas, PIXELS};
-use crate::fetch::LoadResult;
 use crate::fetch::tests::parse_link;
+use crate::fetch::{LoadPayload, LoadResult, RemoteAddress};
 use crate::layout::tests::PRIMITIVE_CAPACITY;
 use crate::layout::{ClipRect, FontAtlas, LayoutSolveResult, LayoutSolver};
 use crate::os_startup::StartupTimer;
@@ -490,7 +490,10 @@ fn hello_served_by_nakd_loads_verified_over_nak_and_lays_out_its_frame() {
         .recv_timeout(LOAD_WAIT)
         .expect("the fetch thread reports");
     assert!(view.holds_ticket(result.ticket));
-    view.finish_load(result.outcome);
+    let LoadPayload::Image(outcome) = result.payload else {
+        panic!("the fetch thread reports an image");
+    };
+    view.finish_load(outcome);
     fs::remove_dir_all(&dir).expect("remove the served directory");
 
     let guest = view.get_guest().expect("the image loads");
@@ -528,6 +531,108 @@ fn hello_served_by_nakd_loads_verified_over_nak_and_lays_out_its_frame() {
     );
     assert!(solved.emitted_primitives > 0);
     assert_eq!(view.count_elements(), 5);
+}
+
+// Catches a crash banner that never names the faulting function, a table of another build or with a control character in a name that reaches the banner, and a late table taken by the View a Reload replaced.
+#[test]
+fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
+    build_guests();
+    let hang = nak_pack::pack(&read_guest_elf("hang"), &TEST_KEY).expect("pack the hang ELF");
+    let hello = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the hello ELF");
+    let named = hang.format_symbols();
+    let tables = [
+        ("named", named.clone()),
+        (
+            "flipped",
+            named.replacen("nak_render", "nak_\u{7}render", 1),
+        ),
+        ("foreign", hello.format_symbols()),
+    ];
+    let dir = env::temp_dir().join(format!("nak-pipeline-symbols-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create the served directory");
+    for (stem, table) in &tables {
+        fs::write(dir.join(format!("{stem}.nak")), &hang.image).expect("write the image");
+        fs::write(dir.join(format!("{stem}.sym")), table).expect("write the symbol table");
+    }
+    let bind = "127.0.0.1:0".parse().expect("a loopback address");
+    let server = Server::bind(&dir, bind, MAX_ACTIVE_CONNECTIONS, IO_TIMEOUT).expect("bind nakd");
+    let addr = server.read_local_addr().expect("read the nakd address");
+    thread::spawn(move || server.serve());
+
+    let (load_sender, loads) = mpsc::channel::<LoadResult>();
+    let wake = Arc::new(Mutex::new(None));
+    let crash = |view: &mut View| {
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        view.request_fault_symbol(&load_sender, &wake);
+    };
+    let deliver = |view: &mut View| {
+        let result = loads
+            .recv_timeout(LOAD_WAIT)
+            .expect("the fetch thread reports");
+        let is_held = view.holds_ticket(result.ticket);
+        if is_held {
+            match result.payload {
+                LoadPayload::Image(outcome) => view.finish_load(outcome),
+                LoadPayload::Symbol(symbol) => view.finish_fault_symbol(symbol),
+            }
+        }
+        is_held
+    };
+    let open = |stem: &str| {
+        let remote = RemoteAddress::parse(&format!("nak://{addr}/{stem}")).expect("a test link");
+        let mut view = View::open_remote(remote, &load_sender, &wake);
+        assert!(deliver(&mut view));
+        crash(&mut view);
+        view
+    };
+    let read_banner = |view: &View| view.get_banner().expect("the guest stopped").text;
+    let names_render = |view: &View| read_banner(view).contains("(nak_render+0x");
+
+    let mut local = View::open_file(&dir.join("named.nak")).expect("open the local guest");
+    crash(&mut local);
+    assert!(names_render(&local), "{}", read_banner(&local));
+
+    let mut served = open("named");
+    assert!(!names_render(&served), "{}", read_banner(&served));
+    assert!(deliver(&mut served));
+    assert!(names_render(&served), "{}", read_banner(&served));
+
+    let mut local_foreign =
+        View::open_file(&dir.join("foreign.nak")).expect("open the local guest");
+    crash(&mut local_foreign);
+    let mut bare_views = vec![("local foreign", local_foreign)];
+    for stem in ["flipped", "foreign"] {
+        let mut view = open(stem);
+        assert!(deliver(&mut view));
+        bare_views.push((stem, view));
+    }
+    for (label, view) in &bare_views {
+        let banner = read_banner(view);
+        assert!(
+            banner.contains("pc 0x") && !banner.contains("+0x"),
+            "{label}: {banner}"
+        );
+    }
+
+    let mut reloaded = open("named");
+    assert!(reloaded.reload(&load_sender, &wake));
+    let mut stale_ticket = None;
+    for _ in 0..2 {
+        let result = loads
+            .recv_timeout(LOAD_WAIT)
+            .expect("the fetch thread reports");
+        match result.payload {
+            LoadPayload::Image(outcome) => reloaded.finish_load(outcome),
+            LoadPayload::Symbol(_) => stale_ticket = Some(result.ticket),
+        }
+    }
+    let stale_ticket = stale_ticket.expect("the table asked for before the Reload arrives");
+    crash(&mut reloaded);
+    assert!(!reloaded.holds_ticket(stale_ticket));
+    assert!(deliver(&mut reloaded));
+    assert!(names_render(&reloaded), "{}", read_banner(&reloaded));
+    fs::remove_dir_all(&dir).expect("remove the served directory");
 }
 
 #[test]

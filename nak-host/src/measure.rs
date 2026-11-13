@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::env;
 use std::hint::black_box;
 use std::path::PathBuf;
@@ -187,7 +186,6 @@ fn open_dashboard_view() -> View {
         GuestAddress::File(PathBuf::new()),
         image,
         instance,
-        BTreeMap::new(),
         0.0,
         None,
     );

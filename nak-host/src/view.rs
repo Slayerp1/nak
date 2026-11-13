@@ -3,8 +3,6 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::fs;
 use std::fs::File;
 use std::io::{self, Read};
 use std::mem;
@@ -16,7 +14,7 @@ use std::time::Instant;
 
 use crate::atlas::Atlas;
 use crate::fetch::{
-    FetchedImage, LoadError, LoadResult, LoadTimings, RemoteAddress, WakeProxy, is_nak_address,
+    FetchedBody, LoadError, LoadResult, LoadTimings, RemoteAddress, WakeProxy, is_nak_address,
     spawn_fetch,
 };
 use crate::layout::{
@@ -27,6 +25,7 @@ use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
 use crate::sandbox::{
     GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, RenderFuel, SandboxTrap, verify_nak,
 };
+use crate::symbols::{FaultLookup, read_fault_symbol, spawn_symbol_fetch};
 use crate::text_edit::TextEdit;
 use nak_abi::{
     FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, FrameContext,
@@ -81,11 +80,6 @@ pub struct ScrollThumb {
     pub length: i32,
 }
 
-pub struct Symbol {
-    size: u32,
-    name: String,
-}
-
 #[derive(Default)]
 pub struct InputState {
     pub scroll_y: i32,
@@ -120,7 +114,6 @@ impl View {
         address: GuestAddress,
         image: Vec<u8>,
         instance: NakInstance,
-        symbols: BTreeMap<u32, Symbol>,
         verify_us: f64,
         timings: Option<LoadTimings>,
     ) -> Self {
@@ -128,7 +121,7 @@ impl View {
             instance: Box::new(instance),
             image,
             address,
-            symbols,
+            fault_symbol: FaultSymbol::Unresolved,
             verify_us,
             timings,
         }))
@@ -226,6 +219,10 @@ impl View {
 
     pub fn holds_ticket(&self, ticket: u64) -> bool {
         self.state == ViewState::Loading { ticket }
+            || matches!(
+                &self.source,
+                ViewSource::Guest(guest) if guest.fault_symbol == FaultSymbol::LookingUp { ticket }
+            )
     }
 
     pub fn needs_opening_frame(&self) -> bool {
@@ -509,18 +506,17 @@ impl View {
         true
     }
 
-    pub fn finish_load(&mut self, outcome: Result<FetchedImage, LoadError>) {
+    pub fn finish_load(&mut self, outcome: Result<FetchedBody, LoadError>) {
         let ViewSource::Remote(remote) = &self.source else {
             return;
         };
         let remote = remote.clone();
         let loaded = outcome.and_then(|fetched| {
-            let created = create_instance(&fetched.image, remote.get_key())?;
+            let created = create_instance(&fetched.body, remote.get_key())?;
             Ok(Self::new(
                 GuestAddress::Remote(remote),
-                fetched.image,
+                fetched.body,
                 created.instance,
-                BTreeMap::new(),
                 created.verify_us,
                 Some(fetched.timings),
             ))
@@ -533,6 +529,44 @@ impl View {
                 self.solve_cache.forget();
                 self.state = ViewState::Failed(ViewError::Load(error));
             }
+        }
+    }
+
+    pub fn request_fault_symbol(&mut self, load_sender: &Sender<LoadResult>, wake: &WakeProxy) {
+        let (ViewSource::Guest(guest), ViewState::Failed(ViewError::Guest(fault))) =
+            (&mut self.source, &self.state)
+        else {
+            return;
+        };
+        if guest.fault_symbol != FaultSymbol::Unresolved {
+            return;
+        }
+        let header = guest.read_header();
+        let lookup = FaultLookup {
+            signature: header.signature,
+            pc: fault.pc,
+        };
+        guest.fault_symbol = match &guest.address {
+            GuestAddress::File(path) => FaultSymbol::from(read_fault_symbol(path, &lookup)),
+            GuestAddress::Remote(remote) => {
+                let ticket = NEXT_LOAD_TICKET.fetch_add(1, Ordering::Relaxed);
+                spawn_symbol_fetch(
+                    remote.clone(),
+                    lookup,
+                    ticket,
+                    load_sender.clone(),
+                    Arc::clone(wake),
+                );
+                FaultSymbol::LookingUp { ticket }
+            }
+        };
+    }
+
+    pub fn finish_fault_symbol(&mut self, symbol: Option<String>) {
+        if let ViewSource::Guest(guest) = &mut self.source
+            && matches!(guest.fault_symbol, FaultSymbol::LookingUp { .. })
+        {
+            guest.fault_symbol = FaultSymbol::from(symbol);
         }
     }
 
@@ -612,7 +646,6 @@ impl View {
             GuestAddress::File(path.to_path_buf()),
             image,
             created.instance,
-            read_symbols(path),
             created.verify_us,
             None,
         ))
@@ -679,17 +712,12 @@ impl View {
     }
 
     fn format_location(&self, pc: u32) -> String {
-        let ViewSource::Guest(guest) = &self.source else {
-            return format!("pc 0x{pc:08x}");
-        };
-        let symbol = guest
-            .symbols
-            .range(..=pc)
-            .next_back()
-            .filter(|(addr, symbol)| pc - **addr < symbol.size);
-        match symbol {
-            Some((addr, symbol)) => format!("pc 0x{pc:08x} ({}+0x{:x})", symbol.name, pc - addr),
-            None => format!("pc 0x{pc:08x}"),
+        match &self.source {
+            ViewSource::Guest(Guest {
+                fault_symbol: FaultSymbol::Found(symbol),
+                ..
+            }) => format!("pc 0x{pc:08x} ({symbol})"),
+            _ => format!("pc 0x{pc:08x}"),
         }
     }
 }
@@ -733,7 +761,7 @@ pub struct Guest {
     instance: Box<NakInstance>,
     image: Vec<u8>,
     address: GuestAddress,
-    symbols: BTreeMap<u32, Symbol>,
+    fault_symbol: FaultSymbol,
     verify_us: f64,
     timings: Option<LoadTimings>,
 }
@@ -902,6 +930,20 @@ enum ViewError {
     Load(LoadError),
 }
 
+#[derive(PartialEq, Eq)]
+enum FaultSymbol {
+    Unresolved,
+    LookingUp { ticket: u64 },
+    Found(String),
+    Missing,
+}
+
+impl From<Option<String>> for FaultSymbol {
+    fn from(symbol: Option<String>) -> Self {
+        symbol.map_or(Self::Missing, Self::Found)
+    }
+}
+
 fn read_image_file(path: &Path) -> Result<Vec<u8>, LoadError> {
     let cannot_read = |error: io::Error| LoadError::File(error.to_string());
     let file = File::open(path).map_err(cannot_read)?;
@@ -915,36 +957,6 @@ fn read_image_file(path: &Path) -> Result<Vec<u8>, LoadError> {
         return Err(LoadError::TooLarge(size));
     }
     Ok(image)
-}
-
-fn read_symbols(nak_path: &Path) -> BTreeMap<u32, Symbol> {
-    let mut symbols = BTreeMap::new();
-    let Ok(text) = fs::read_to_string(nak_path.with_extension("sym")) else {
-        return symbols;
-    };
-    for line in text.lines() {
-        let mut fields = line.splitn(3, ' ');
-        let Some(addr) = fields
-            .next()
-            .and_then(|addr| u32::from_str_radix(addr, 16).ok())
-        else {
-            continue;
-        };
-        let Some(size) = fields.next().and_then(|size| size.parse().ok()) else {
-            continue;
-        };
-        let Some(name) = fields.next() else {
-            continue;
-        };
-        symbols.insert(
-            addr,
-            Symbol {
-                size,
-                name: name.to_owned(),
-            },
-        );
-    }
-    symbols
 }
 
 fn read_header(image: &[u8]) -> NakHeader {
@@ -996,6 +1008,7 @@ impl View {
 #[cfg(test)]
 mod tests {
     use std::env;
+    use std::fs;
     use std::process;
     use std::sync::Mutex;
     use std::sync::mpsc;
@@ -1003,6 +1016,7 @@ mod tests {
 
     use super::*;
     use crate::atlas::PIXELS;
+    use crate::fetch::LoadPayload;
     use crate::fetch::tests::{build_header, parse_link, serve_reply};
     use crate::layout::{NodeRect, TextPos};
     use crate::pipeline::{SOLVE_ATLAS_BYTES, build_guests, filter_primitives, read_guest_elf};
@@ -1253,7 +1267,10 @@ mod tests {
                 .recv_timeout(LOAD_WAIT)
                 .expect("the fetch thread reports");
             assert!(view.holds_ticket(result.ticket));
-            view.finish_load(result.outcome);
+            let LoadPayload::Image(outcome) = result.payload else {
+                panic!("the fetch thread reports an image");
+            };
+            view.finish_load(outcome);
         };
         let mismatch = ViewState::Failed(ViewError::Load(LoadError::KeyMismatch));
 
@@ -1407,7 +1424,6 @@ mod tests {
             GuestAddress::File(PathBuf::new()),
             image,
             instance,
-            BTreeMap::new(),
             0.0,
             None,
         )

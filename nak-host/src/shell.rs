@@ -16,7 +16,7 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
 
 use crate::atlas::Atlas;
-use crate::fetch::{LoadResult, RemoteAddress, WakeProxy};
+use crate::fetch::{LoadPayload, LoadResult, RemoteAddress, WakeProxy};
 use crate::layout::{
     ClipRect, FocusedField, FontAtlas, LayoutSolveResult, LayoutSolver, TextSelection,
     measure_text_width,
@@ -205,9 +205,14 @@ impl Shell {
                 else {
                     continue;
                 };
-                views[view_index].finish_load(result.outcome);
-                if tab_index == self.active {
-                    self.render_view_opening_frame(view_index, window_w, window_h);
+                match result.payload {
+                    LoadPayload::Image(outcome) => {
+                        views[view_index].finish_load(outcome);
+                        if tab_index == self.active {
+                            self.render_view_opening_frame(view_index, window_w, window_h);
+                        }
+                    }
+                    LoadPayload::Symbol(symbol) => views[view_index].finish_fault_symbol(symbol),
                 }
                 applied = true;
                 break;
@@ -642,7 +647,9 @@ impl Shell {
     ) -> FrameTimings {
         let context = self.build_frame_context(index, view_rect, has_pointer, clicked_id);
         let mut timings = FrameTimings::default();
-        self.get_view_mut(index).render(context, &mut timings);
+        let view = &mut self.tabs[self.active].views[index];
+        view.render(context, &mut timings);
+        view.request_fault_symbol(&self.load_sender, &self.wake);
         let requested_focus = self.get_view(index).get_solver().get_requested_focus();
         let takes_focus = index == self.get_tab().active_view
             && matches!(self.mode, Mode::Idle | Mode::Dragging(_))
@@ -2083,6 +2090,7 @@ mod tests {
     const THUMB_DRAG_PX: i32 = 100;
     const OFF_GRID_SCROLL_Y: i32 = 151;
     const DIVIDER_PAST_EDGE_X: f64 = 1273.0;
+    const SYMBOL_WAIT: Duration = Duration::from_secs(10);
 
     // Catches a tab id built from the index, which sends a click or Ctrl+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
     #[test]
@@ -2287,6 +2295,34 @@ mod tests {
         shell.apply_shell_action(first_tab, 1280, 800);
         assert_eq!(shell.devtools.timings.guest_fuel.instructions, u32::MAX);
         assert!(shell.get_view(0).get_banner().is_some());
+    }
+
+    // Catches a symbol reply that apply_loads drops or hands to no View, so a served crash never names its function.
+    #[test]
+    fn the_symbol_table_of_a_served_crash_reaches_the_banner_through_the_load_channel() {
+        build_guests();
+        let packed = nak_pack::pack(&read_guest_elf("hang"), &TEST_KEY).unwrap();
+        let dir = env::temp_dir().join(format!("nak-shell-symbols-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("hang.nak"), &packed.image).unwrap();
+        fs::write(dir.join("hang.sym"), packed.format_symbols()).unwrap();
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let server =
+            nakd::Server::bind(&dir, bind, nakd::MAX_ACTIVE_CONNECTIONS, nakd::IO_TIMEOUT).unwrap();
+        let addr = server.read_local_addr().unwrap();
+        thread::spawn(move || server.serve());
+
+        let remote = RemoteAddress::parse(&format!("nak://{addr}/hang")).unwrap();
+        let mut shell = Shell::open_remote(remote);
+        let read_banner = |shell: &Shell| shell.get_view(0).get_banner().map(|banner| banner.text);
+        let give_up = Instant::now() + SYMBOL_WAIT;
+        while !read_banner(&shell).is_some_and(|text| text.contains("(nak_render+0x")) {
+            assert!(Instant::now() < give_up, "{:?}", read_banner(&shell));
+            shell.apply_loads(1280, 800);
+            thread::sleep(ANIMATION_WAIT);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     // Catches a press on page text or on a DevTools row that starts no selection, a drag that keeps the arrow cursor, a press on one surface that leaves the selection of the other in place, a press on a shell button that clears the page selection, a press that closes the address edit and so leaves its drag with a selection counted on the old shell elements, and a drag that outlives a change of tab.

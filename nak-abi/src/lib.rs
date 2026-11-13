@@ -2,6 +2,8 @@
 //! Defines the signed `.nak` header and virtual memory map, the integer `FrameContext` and `UiElement` records written by `rv32im` guests, and the `GpuPrimitive` record consumed by the shader.
 #![no_std]
 
+use core::ops::RangeInclusive;
+
 use bytemuck::{Pod, Zeroable};
 
 /// Magic bytes: 0x15 (ASCII 'NAK': Negative Acknowledge) followed by "NAK".
@@ -22,6 +24,12 @@ pub const NAK_SIGNED_HEADER_BYTES: usize = 96;
 /// Default TCP port for `nak://` (`0x15` = 21 repeated: `2121`, or `9000` in dev).
 pub const NAK_DEFAULT_PORT: u16 = 9000;
 pub const NAK_FILE_SUFFIX: &str = ".nak";
+/// Suffix of the symbol table beside an image, and of a wire request for the symbol table of the image named by the rest.
+pub const SYM_FILE_SUFFIX: &str = ".sym";
+/// First line of a symbol table, followed by the first `SYM_TAG_BYTES` of the image's `NakHeader::signature` in lowercase hex.
+pub const SYM_TAG_PREFIX: &str = "sig ";
+pub const SYM_TAG_BYTES: usize = 16;
+pub const SYM_NAME_BYTES: RangeInclusive<u8> = 0x21..=0x7E;
 
 pub const NAK_WIRE_VERSION: u16 = 1;
 pub const MAX_WIRE_NAME_SIZE: u16 = 255;
@@ -75,6 +83,7 @@ pub const MAX_HEAP_SIZE: u32 = 64 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: u64 = core::mem::size_of::<NakHeader>() as u64
     + MAX_CODE_RODATA_SIZE as u64
     + MAX_DATA_BSS_SIZE as u64;
+pub const MAX_SYM_BYTES: u64 = MAX_CODE_RODATA_SIZE as u64;
 
 /// Set by the Host in `FrameContext::input_flags` while the View has the keys and the mouse, with or without a button held.
 /// The pointer is locked and hidden then, and `FrameContext::mouse_x` and `mouse_y` hold its motion.
@@ -214,6 +223,30 @@ pub fn signed_message_parts(image: &[u8]) -> [&[u8]; 3] {
         &image[..NAK_SIGNED_HEADER_BYTES],
         &image[core::mem::size_of::<NakHeader>()..],
     ]
+}
+
+pub fn strip_sym_tag<'a>(table: &'a [u8], signature: &[u8; 64]) -> Option<&'a [u8]> {
+    let (line, body) = match table.iter().position(|&byte| byte == b'\n') {
+        Some(end) => (&table[..end], &table[end + 1..]),
+        None => (table, &table[table.len()..]),
+    };
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let digits = line.strip_prefix(SYM_TAG_PREFIX.as_bytes())?;
+    let to_hex = |nibble: u8| {
+        if nibble < 10 {
+            b'0' + nibble
+        } else {
+            b'a' + nibble - 10
+        }
+    };
+    let is_this_build = digits.len() == 2 * SYM_TAG_BYTES
+        && digits
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(&signature[..SYM_TAG_BYTES])
+            .all(|(pair, &byte)| *pair == [to_hex(byte >> 4), to_hex(byte & 0xF)]);
+    is_this_build.then_some(body)
 }
 
 /// Rejection reasons for a `NakHeader` whose sizes violate the protocol caps or alignment rules.
@@ -577,4 +610,5 @@ const _: () = {
     assert!(size_of::<WireRequest>() == 8);
     assert!(size_of::<WireResponse>() == 12);
     assert!(MAX_IMAGE_BYTES <= u32::MAX as u64);
+    assert!(MAX_SYM_BYTES <= u32::MAX as u64);
 };

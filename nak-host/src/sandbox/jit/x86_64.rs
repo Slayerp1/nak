@@ -60,6 +60,17 @@ const JMP_RAX: &[u8] = &[0xFF, 0xE0];
 const SUB_RAX_RDX: &[u8] = &[0x48, 0x29, 0xD0];
 const SHR_EAX_1: &[u8] = &[0xD1, 0xE8];
 const ADD_EAX_IMM32: &[u8] = &[0x05];
+const NOPS: [&[u8]; 9] = [
+    &[0x90],
+    &[0x66, 0x90],
+    &[0x0F, 0x1F, 0x00],
+    &[0x0F, 0x1F, 0x40, 0x00],
+    &[0x0F, 0x1F, 0x44, 0x00, 0x00],
+    &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+    &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
+    &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+];
 
 #[derive(Default)]
 pub(super) struct Encoder {
@@ -73,6 +84,15 @@ impl Encoder {
 
     pub(super) fn get_position(&self) -> usize {
         self.code.len()
+    }
+
+    pub(super) fn align(&mut self, alignment: usize) {
+        let mut padding = self.code.len().wrapping_neg() % alignment;
+        while padding > 0 {
+            let nop = NOPS[padding.min(NOPS.len()) - 1];
+            self.code.extend_from_slice(nop);
+            padding -= nop.len();
+        }
     }
 
     pub(super) fn copy(&mut self, target: HostRegister, source: GuestRegister) {
@@ -406,7 +426,7 @@ impl Encoder {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub(super) struct GuestRegister {
     index: u8,
     host: Option<u8>,

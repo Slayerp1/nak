@@ -24,6 +24,8 @@ const MAX_NATIVE_CODE_BYTES: usize = 1 << 30;
 const LOOP_WEIGHT: u64 = 10;
 // @INVARIANT The depth cap keeps every weight and their sum inside u64 for any `.text` the Arena holds
 const MAX_LOOP_DEPTH: u32 = 6;
+const FETCH_BLOCK_BYTES: usize = 64;
+const MAX_KEPT_LOOP_INSTRUCTIONS: u32 = 9;
 // @INVARIANT `jump_through_table` reads `count` at entry + 4 and scales the index by 8
 const _: () = assert!(offset_of!(TableEntry, count) == 4 && size_of::<TableEntry>() == 8);
 const ISSUES_URL: &str = "https://github.com/nak-labs/nak/issues";
@@ -274,10 +276,12 @@ struct TableEntry {
     count: u32,
 }
 
+#[derive(Default)]
 struct Translator {
     encoder: Encoder,
     registers: [GuestRegister; 32],
     is_block_start: Vec<bool>,
+    loop_lengths: Vec<u32>,
     labels: Vec<usize>,
     entries: Vec<TableEntry>,
     jumps: Vec<Fixup>,
@@ -287,6 +291,7 @@ struct Translator {
     code_len: u32,
     epilogue: usize,
     fuel_exit: usize,
+    aligned_until: u32,
 }
 
 impl Translator {
@@ -311,6 +316,7 @@ impl Translator {
             encoder,
             registers,
             is_block_start: mark_block_starts(&words, entry),
+            loop_lengths: calculate_loop_lengths(&words),
             labels: Vec::with_capacity(words.len()),
             entries: Vec::with_capacity(calculate_table_len(code_len)),
             jumps: vec![Fixup {
@@ -323,12 +329,36 @@ impl Translator {
             code_len,
             epilogue,
             fuel_exit,
+            aligned_until: 0,
         };
         for (index, &insn) in (0..).zip(&words) {
+            translator.keep_loop_in_one_block(&words, index);
             translator.emit_instruction(index, insn);
         }
         translator.finish();
         translator
+    }
+
+    // @PERF A loop runs at a speed set by where a 64 byte boundary falls inside it, so each loop that fits one block starts on a boundary, and a loop inside an aligned one already sits in its block
+    fn keep_loop_in_one_block(&mut self, words: &[u32], start: u32) {
+        let length = self.loop_lengths[start as usize];
+        if length == 0 || length > MAX_KEPT_LOOP_INSTRUCTIONS || start < self.aligned_until {
+            return;
+        }
+        let mut scratch = Self {
+            registers: self.registers,
+            is_block_start: core::mem::take(&mut self.is_block_start),
+            code_len: self.code_len,
+            ..Self::default()
+        };
+        for index in start..start + length {
+            scratch.emit_instruction(index, words[index as usize]);
+        }
+        self.is_block_start = scratch.is_block_start;
+        if scratch.encoder.get_position() <= FETCH_BLOCK_BYTES {
+            self.encoder.align(FETCH_BLOCK_BYTES);
+            self.aligned_until = start + length;
+        }
     }
 
     fn emit_instruction(&mut self, index: u32, insn: u32) {
@@ -664,6 +694,18 @@ fn mark_block_starts(words: &[u32], entry: u32) -> Vec<bool> {
     is_block_start
 }
 
+fn calculate_loop_lengths(words: &[u32]) -> Vec<u32> {
+    let code_len = words.len() as u32;
+    let mut loop_lengths = vec![0; words.len()];
+    for (index, &insn) in (0..).zip(words) {
+        if let Some(start) = find_loop_start(insn, index, code_len) {
+            let length = &mut loop_lengths[start as usize];
+            *length = (*length).max(index - start + 1);
+        }
+    }
+    loop_lengths
+}
+
 fn find_target_index(target: u32, code_len: u32) -> Option<u32> {
     let index = target.wrapping_sub(ARENA_CODE_OFFSET) >> 2;
     (target & 3 == 0 && target >= ARENA_CODE_OFFSET && index < code_len).then_some(index)
@@ -692,16 +734,8 @@ fn calculate_loop_weights(words: &[u32]) -> Vec<u64> {
     let code_len = words.len() as u32;
     let mut depth_changes = vec![0i64; words.len() + 1];
     for (index, &insn) in (0..).zip(words) {
-        let pc = ARENA_CODE_OFFSET + 4 * index;
-        let target = match insn & 0x7F {
-            // @PERF A jal that writes a link register is a call to an earlier function and closes no loop
-            0x6F if rd(insn) == 0 => pc.wrapping_add(imm_j(insn)),
-            0x63 => pc.wrapping_add(imm_b(insn)),
-            _ => continue,
-        };
-        if let Some(target) = find_target_index(target, code_len).filter(|&target| target <= index)
-        {
-            depth_changes[target as usize] += 1;
+        if let Some(start) = find_loop_start(insn, index, code_len) {
+            depth_changes[start as usize] += 1;
             depth_changes[index as usize + 1] -= 1;
         }
     }
@@ -713,6 +747,17 @@ fn calculate_loop_weights(words: &[u32]) -> Vec<u64> {
             LOOP_WEIGHT.pow((depth as u32).min(MAX_LOOP_DEPTH))
         })
         .collect()
+}
+
+fn find_loop_start(insn: u32, index: u32, code_len: u32) -> Option<u32> {
+    let pc = ARENA_CODE_OFFSET + 4 * index;
+    let target = match insn & 0x7F {
+        // @PERF A jal that writes a link register is a call to an earlier function and closes no loop
+        0x6F if rd(insn) == 0 => pc.wrapping_add(imm_j(insn)),
+        0x63 => pc.wrapping_add(imm_b(insn)),
+        _ => return None,
+    };
+    find_target_index(target, code_len).filter(|&target| target <= index)
 }
 
 fn lower_m(encoder: &mut Encoder, funct3: u32, source: GuestRegister) {

@@ -187,43 +187,41 @@ fn write_bar(ui: &mut Ui, section: u32) {
 }
 
 fn write_controls(ui: &mut Ui) {
-    ui.container(Style::new().col().expand_w().gap(12), |ui| {
-        ui.container(Style::new().row().center_cross().gap(8), |ui| {
-            ui.button(PRIMARY, "Primary", Variant::Primary);
-            ui.button(SECONDARY, "Secondary", Variant::Secondary);
-            ui.button(GHOST, "Ghost", Variant::Ghost);
-        });
-        ui.separator();
-        ui.container(Style::new().row().gap(4), |ui| {
-            for (index, icon) in ICONS.iter().enumerate() {
-                ui.icon_button(id_idx(ICON_ID_NAME, index as u32), *icon);
-            }
-        });
-        ui.separator();
-        let warning_on = WARNING_ON.load(Ordering::Relaxed) != 0;
-        ui.toggle(WARNING_TOGGLE, "Warning banner", warning_on);
-        if warning_on {
-            ui.banner(Tone::Warning, "A warning raised by the guest.", |ui| {
-                ui.button(DISMISS_WARNING, "Dismiss", Variant::Secondary);
-            });
+    ui.container(Style::new().row().center_cross().gap(8), |ui| {
+        ui.button(PRIMARY, "Primary", Variant::Primary);
+        ui.button(SECONDARY, "Secondary", Variant::Secondary);
+        ui.button(GHOST, "Ghost", Variant::Ghost);
+    });
+    ui.separator();
+    ui.container(Style::new().row().gap(4), |ui| {
+        for (index, icon) in ICONS.iter().enumerate() {
+            ui.icon_button(id_idx(ICON_ID_NAME, index as u32), *icon);
         }
-        let danger_on = DANGER_ON.load(Ordering::Relaxed) != 0;
-        ui.toggle(DANGER_TOGGLE, "Danger banner", danger_on);
-        if danger_on {
-            ui.banner(Tone::Danger, "A failure reported by the guest.", |ui| {
-                ui.button(DISMISS_DANGER, "Dismiss", Variant::Secondary);
-            });
-        }
-        ui.separator();
-        write_fields(ui);
-        ui.separator();
-        ui.container(Style::new().row().center_cross().gap(8), |ui| {
-            ui.badge("Neutral", Tone::Neutral);
-            ui.badge("Info", Tone::Info);
-            ui.badge("Success", Tone::Success);
-            ui.badge("Warning", Tone::Warning);
-            ui.badge("Danger", Tone::Danger);
+    });
+    ui.separator();
+    let warning_on = WARNING_ON.load(Ordering::Relaxed) != 0;
+    ui.toggle(WARNING_TOGGLE, "Warning banner", warning_on);
+    if warning_on {
+        ui.banner(Tone::Warning, "A warning raised by the guest.", |ui| {
+            ui.button(DISMISS_WARNING, "Dismiss", Variant::Secondary);
         });
+    }
+    let danger_on = DANGER_ON.load(Ordering::Relaxed) != 0;
+    ui.toggle(DANGER_TOGGLE, "Danger banner", danger_on);
+    if danger_on {
+        ui.banner(Tone::Danger, "A failure reported by the guest.", |ui| {
+            ui.button(DISMISS_DANGER, "Dismiss", Variant::Secondary);
+        });
+    }
+    ui.separator();
+    write_fields(ui);
+    ui.separator();
+    ui.container(Style::new().row().center_cross().gap(8), |ui| {
+        ui.badge("Neutral", Tone::Neutral);
+        ui.badge("Info", Tone::Info);
+        ui.badge("Success", Tone::Success);
+        ui.badge("Warning", Tone::Warning);
+        ui.badge("Danger", Tone::Danger);
     });
 }
 

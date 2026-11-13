@@ -92,10 +92,9 @@ const DIVIDER_Y: u64 = id("divider_y");
 const DIVIDER_CROSS: u64 = id("divider_cross");
 const DISMISS_OPEN_ERROR: u64 = id("dismiss_open_error");
 const ABOUT_CLOSE: u64 = id("about_close");
-// @INVARIANT These five ids give the shell hit test a nonzero id over the window bar, the View bars, the banners, the menu and the About box, which keeps hover and clicks away from the View underneath, and no code compares them
+// @INVARIANT These four ids give the shell hit test a nonzero id over the window bar, the View bars, the menu and the About box, which keeps hover and clicks away from the View underneath, and no code compares them. A banner carries the id nak-ui gives every banner
 const BAR: u64 = id("bar");
 const VIEW_BAR: u64 = id("view_bar");
-const BANNER: u64 = id("banner");
 const MENU_PANEL: u64 = id("menu_panel");
 const ABOUT_PANEL: u64 = id("about_panel");
 const BAR_STYLE: Style = Style::new()
@@ -1832,26 +1831,27 @@ fn write_cell(
         if !has_banners {
             return;
         }
-        let margin = Style::new().col().expand_w().pad(BODY_PADDING);
-        let banners = Style::new().col().expand_w().gap(BANNER_GAP).id(BANNER);
-        ui.container(margin, |ui| {
-            ui.container(banners, |ui| {
-                if let Some(text) = open_error {
-                    ui.banner(Tone::Danger, text, |ui| {
-                        ui.icon_button(DISMISS_OPEN_ERROR, ICON_CLOSE);
-                    });
-                }
-                if let Some(banner) = &banner {
-                    ui.banner(banner.tone, &banner.text, |ui| {
-                        let reload = id_idx(RELOAD_VIEW_ID_NAME, index as u32);
-                        ui.button(reload, "Reload", Variant::Secondary);
-                        if banner.tone == Tone::Warning {
-                            let resume = id_idx(RESUME_ID_NAME, index as u32);
-                            ui.button(resume, "Resume", Variant::Secondary);
-                        }
-                    });
-                }
-            });
+        let banners = Style::new()
+            .col()
+            .expand_w()
+            .pad(BODY_PADDING)
+            .gap(BANNER_GAP);
+        ui.container(banners, |ui| {
+            if let Some(text) = open_error {
+                ui.banner(Tone::Danger, text, |ui| {
+                    ui.icon_button(DISMISS_OPEN_ERROR, ICON_CLOSE);
+                });
+            }
+            if let Some(banner) = &banner {
+                ui.banner(banner.tone, &banner.text, |ui| {
+                    let reload = id_idx(RELOAD_VIEW_ID_NAME, index as u32);
+                    ui.button(reload, "Reload", Variant::Secondary);
+                    if banner.tone == Tone::Warning {
+                        let resume = id_idx(RESUME_ID_NAME, index as u32);
+                        ui.button(resume, "Resume", Variant::Secondary);
+                    }
+                });
+            }
         });
     });
 }

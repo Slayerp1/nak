@@ -30,6 +30,7 @@ const TEXT_FIELD_FONT_SIZE: u16 = 16;
 const TEXT_AREA_PADDING_Y: u16 = 6;
 const KV_KEY_WIDTH: u16 = 110;
 const TONE_FILL_ALPHA: u8 = 0x33;
+const BANNER_PANEL: u64 = id("nak_ui::banner");
 const MODAL_BACKDROP_ALPHA: u8 = 0xB0;
 const MODAL_PANEL: u64 = 1;
 const PROGRESS_BAR_HEIGHT: u16 = 8;
@@ -289,20 +290,22 @@ impl<S: ElementSink> Ui<S> {
             .row()
             .center_cross()
             .expand_w()
-            .pad(8)
-            .gap(8)
-            .radius(4)
-            .bg(with_alpha(color, TONE_FILL_ALPHA))
-            .border(color, 1);
+            .pad_xy(12, 8)
+            .gap(10)
+            .radius(PANEL_RADIUS)
+            .bg(blend_opaque(theme.surface, color, TONE_FILL_ALPHA))
+            .border(color, 1)
+            .shadow(8)
+            .id(BANNER_PANEL);
         self.container(banner, |ui| {
             if matches!(tone, Tone::Warning | Tone::Danger) {
-                let icon_style = Style::new().font(16).text_color(color);
+                let icon_style = Style::new().font(ICON_FONT_SIZE).text_color(color);
                 ui.text(icon_style, pick_icon_text(ICON_WARNING));
             }
             let message_style = Style::new()
                 .expand_w()
                 .wrap()
-                .font(14)
+                .font(16)
                 .text_color(theme.text);
             ui.text(message_style, text);
             actions(ui);
@@ -924,6 +927,20 @@ const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
 
 const fn replace_zero(hash: u64) -> u64 {
     if hash == 0 { 1 } else { hash }
+}
+
+const fn blend_opaque(base: u32, tint: u32, alpha: u8) -> u32 {
+    let alpha = alpha as u32;
+    let mut blended = 0xFF;
+    let mut shift = 8;
+    while shift < 32 {
+        let tint_channel = (tint >> shift) & 0xFF;
+        let base_channel = (base >> shift) & 0xFF;
+        let channel = (tint_channel * alpha + base_channel * (255 - alpha) + 127) / 255;
+        blended |= channel << shift;
+        shift += 8;
+    }
+    blended
 }
 
 fn clamp_to_u16(value: i32) -> u16 {

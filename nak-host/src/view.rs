@@ -22,9 +22,7 @@ use crate::layout::{
     TextSelection,
 };
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
-use crate::sandbox::{
-    GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, RenderFuel, SandboxTrap, verify_nak,
-};
+use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::symbols::{FaultLookup, read_fault_symbol, spawn_symbol_fetch};
 use crate::text_edit::{TextEdit, TextUnit};
 use nak_abi::{
@@ -33,7 +31,6 @@ use nak_abi::{
 };
 use nak_ui::Tone;
 
-pub(crate) const HOT_FRAME_INSTRUCTIONS: u32 = 9 * MAX_FRAME_INSTRUCTIONS / 10;
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
 const SCROLL_THUMB_MIN_PX: i32 = 32;
 const KEPT_SOLVE_IDLE_FRAMES: u32 = 2;
@@ -69,6 +66,10 @@ pub struct FrameTimings {
 
 pub(crate) fn calculate_elapsed_us(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1e6
+}
+
+pub(crate) const fn calculate_hot_frame_instructions(instruction_limit: u32) -> u32 {
+    9 * (instruction_limit / 10)
 }
 
 pub struct Banner {
@@ -373,7 +374,7 @@ impl View {
             },
             Err(_) => RenderFuel::default(),
         };
-        self.state = update_after_render(&self.state, result.map(|fuel| fuel.instructions));
+        self.state = update_after_render(&self.state, result);
         if result.is_err() {
             self.input.field_edit = None;
             return;
@@ -987,11 +988,11 @@ fn record_host_frame(timings: &mut FrameTimings, started: Instant) {
     timings.pass0_us = 0.0;
 }
 
-fn update_after_render(state: &ViewState, result: Result<u32, GuestFault>) -> ViewState {
+fn update_after_render(state: &ViewState, result: Result<RenderFuel, GuestFault>) -> ViewState {
     match (state, result) {
         (_, Err(fault)) => ViewState::Failed(ViewError::Guest(fault)),
-        (ViewState::Running { hot_frames }, Ok(instructions)) => {
-            if instructions < HOT_FRAME_INSTRUCTIONS {
+        (ViewState::Running { hot_frames }, Ok(fuel)) => {
+            if fuel.instructions < calculate_hot_frame_instructions(fuel.instruction_limit) {
                 ViewState::Running { hot_frames: 0 }
             } else if hot_frames + 1 >= HOT_FRAMES_BEFORE_THROTTLE {
                 ViewState::Throttled
@@ -1027,10 +1028,10 @@ mod tests {
     use crate::fetch::tests::{build_header, parse_link, serve_reply};
     use crate::layout::{NodeRect, TextPos};
     use crate::pipeline::{SOLVE_ATLAS_BYTES, build_guests, filter_primitives, read_guest_elf};
-    use crate::sandbox::MAX_FIRST_FRAME_INSTRUCTIONS;
     use crate::sandbox::test_support::{
         TEST_KEY, build_panic_image, counted_loop_image, counted_output_loop_image,
     };
+    use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
     use nak_abi::{NAK_MAGIC, NAK_WIRE_VERSION, PRIM_KIND_ICON_RGBA, WIRE_STATUS_OK};
     use nak_ui::id_idx;
     use winit::event::Ime;
@@ -1043,19 +1044,29 @@ mod tests {
     const CACHE_SCROLL_Y: i32 = 240;
     const CACHE_SLOT_COUNT: usize = 2;
     const NO_POINTER: [i32; 2] = [-1, -1];
-    const LOOP_ITERATIONS: u32 = 3_200_000;
-    const INIT_LOOP_ITERATIONS: u32 = 5_000_000;
-    const RUNAWAY_INIT_LOOP_ITERATIONS: u32 = 16_500_000;
+    const HOT_FRAME_INSTRUCTIONS: u32 = calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS);
+    const LOOP_ITERATIONS: u32 = (HOT_FRAME_INSTRUCTIONS + MAX_FRAME_INSTRUCTIONS) / 4;
+    const INIT_LOOP_ITERATIONS: u32 =
+        (calculate_hot_frame_instructions(MAX_FIRST_FRAME_INSTRUCTIONS)
+            + MAX_FIRST_FRAME_INSTRUCTIONS)
+            / 4;
+    const RUNAWAY_INIT_LOOP_ITERATIONS: u32 = MAX_FIRST_FRAME_INSTRUCTIONS / 2;
     const LICENSES_VIEW_H: i32 = 200;
     const THUMB_SHIFT_PX: i32 = 10;
     const LOAD_WAIT: Duration = Duration::from_secs(5);
     const OTHER_KEY: [u8; 32] = [0x11; 32];
 
-    // Catches a hot-frame counter that never resets on a cheap frame, a `>` where the limit is `>=`, and a fault that fails to stop a throttled view.
+    // Catches a hot-frame counter that never resets on a cheap frame, a `>` where the limit is `>=`, a first call measured against the limit of a later call, and a fault that fails to stop a throttled view.
     #[test]
     fn three_consecutive_hot_frames_throttle_the_view_and_a_fault_fails_it_from_any_state() {
-        let hot = Ok(HOT_FRAME_INSTRUCTIONS);
-        let sequence = [hot, hot, Ok(1), hot, hot, hot];
+        let fuel = |instructions, instruction_limit| {
+            Ok(RenderFuel {
+                instructions,
+                instruction_limit,
+            })
+        };
+        let hot = fuel(HOT_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS);
+        let sequence = [hot, hot, fuel(1, MAX_FRAME_INSTRUCTIONS), hot, hot, hot];
         let mut state = ViewState::Running { hot_frames: 0 };
         let mut throttled_at = Vec::new();
         for (index, result) in sequence.into_iter().enumerate() {
@@ -1065,6 +1076,17 @@ mod tests {
             }
         }
         assert_eq!(throttled_at, [5]);
+        let fresh = ViewState::Running { hot_frames: 0 };
+        let first_call = |instructions| {
+            update_after_render(&fresh, fuel(instructions, MAX_FIRST_FRAME_INSTRUCTIONS))
+        };
+        assert_eq!(first_call(HOT_FRAME_INSTRUCTIONS), fresh);
+        assert_eq!(
+            first_call(calculate_hot_frame_instructions(
+                MAX_FIRST_FRAME_INSTRUCTIONS
+            )),
+            ViewState::Running { hot_frames: 1 }
+        );
 
         let fault = GuestFault {
             pc: 0x1000,
@@ -1089,6 +1111,7 @@ mod tests {
     fn a_guest_that_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_click() {
         let mut view = open_image(counted_loop_image(LOOP_ITERATIONS));
         let mut timings = FrameTimings::default();
+        view.render(FrameContext::default(), &mut timings);
         let click = FrameContext {
             clicked_id: 1,
             ..FrameContext::default()
@@ -1118,6 +1141,7 @@ mod tests {
             FRAME_OUTPUT_REQUEST_REDRAW,
         ));
         let mut timings = FrameTimings::default();
+        view.render(FrameContext::default(), &mut timings);
         for expected in [
             ViewState::Running { hot_frames: 1 },
             ViewState::Running { hot_frames: 2 },

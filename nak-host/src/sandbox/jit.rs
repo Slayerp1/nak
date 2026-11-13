@@ -3,7 +3,10 @@ use core::cell::Cell;
 use core::cmp::Reverse;
 use core::mem::offset_of;
 use core::ptr::NonNull;
-use std::io;
+use std::env;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::interpreter::{Cpu, funct3, funct7, imm_b, imm_i, imm_j, imm_s, imm_u, rd, rs1, rs2};
 use super::os::{self, native_code};
@@ -13,7 +16,7 @@ use x86_64::{Encoder, GuestRegister};
 
 mod x86_64;
 
-// @INVARIANT Every normal exit ends with `mov eax, pc`, which clears the upper half of `rax`, so the all ones value comes only from the fault handler
+// @INVARIANT Every normal exit writes `eax` last, and a 32 bit write clears the upper half of `rax`, so the all ones value comes only from the fault handler
 pub(super) const FAULT_EXIT_PC: u64 = u64::MAX;
 const REGISTER_BLOCK_BYTES: usize = 128;
 const PAGE_BYTES: usize = OS_PAGE_BYTES as usize;
@@ -23,9 +26,13 @@ const LOOP_WEIGHT: u64 = 10;
 const MAX_LOOP_DEPTH: u32 = 6;
 // @INVARIANT `jump_through_table` reads `count` at entry + 4 and scales the index by 8
 const _: () = assert!(offset_of!(TableEntry, count) == 4 && size_of::<TableEntry>() == 8);
+const ISSUES_URL: &str = "https://github.com/nak-labs/nak/issues";
+const REPORTED_CODE_BYTES: usize = 64;
+const REPORTED_SIGNATURE_BYTES: usize = 8;
 
 thread_local! {
     static NATIVE_RUN: Cell<Option<NativeRun>> = const { Cell::new(None) };
+    static FAULT_ADDRESS: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(super) struct NativeCode {
@@ -35,6 +42,7 @@ pub(super) struct NativeCode {
     table_offset: usize,
     table_len: usize,
     epilogue: usize,
+    signature: [u8; 64],
 }
 
 impl NativeCode {
@@ -53,7 +61,7 @@ impl NativeCode {
         let mut native_fuel = i64::from(fuel);
         let exit = self.run(&mut cpu.regs, &mut native_fuel, mem);
         if exit.pc == FAULT_EXIT_PC {
-            return self.recover_from_fault(cpu, mem, exit.fault_ip, fuel);
+            return self.recover_from_fault(cpu, mem, exit.fault_ip, native_fuel, fuel);
         }
         let pc = exit.pc as u32;
         let count = self.get_table()[((pc - ARENA_CODE_OFFSET) / 4) as usize].count;
@@ -86,6 +94,7 @@ impl NativeCode {
             table_offset,
             table_len: table.len(),
             epilogue: translator.epilogue,
+            signature: image.signature,
         };
         // @SAFETY Code and table stay inside the reservation just made, the code below `code_bytes` and the table from `table_offset`, with the guard page between them left reserved
         unsafe {
@@ -121,8 +130,10 @@ impl NativeCode {
         cpu: &mut Cpu,
         mem: &mut MmuSandbox,
         fault_ip: u64,
+        native_fuel: i64,
         fuel: u32,
     ) -> Result<u32, GuestFault> {
+        let regs_at_fault = cpu.regs;
         if let Some(index) = self.find_fault_index(fault_ip) {
             let pc = ARENA_CODE_OFFSET + 4 * index as u32;
             let result = cpu.resume(mem, pc, 1, fuel);
@@ -131,11 +142,72 @@ impl NativeCode {
                 return result;
             }
         }
+        abort_with_report(&self.format_crash_report(
+            mem,
+            cpu,
+            &regs_at_fault,
+            fault_ip,
+            native_fuel,
+        ))
+    }
+
+    fn format_crash_report(
+        &self,
+        mem: &MmuSandbox,
+        cpu: &Cpu,
+        regs_at_fault: &[u32; 32],
+        fault_ip: u64,
+        native_fuel: i64,
+    ) -> String {
+        let index = self.find_fault_index(fault_ip);
+        let pc = index.map(|index| ARENA_CODE_OFFSET + 4 * index as u32);
+        let word = index.and_then(|index| cpu.code.get(index));
+        let fuel = native_fuel + index.map_or(0, |index| i64::from(self.get_table()[index].count));
+        let fault_offset = FAULT_ADDRESS.get() as i64 - mem.arena_base.as_ptr().addr() as i64;
+        let sign = if fault_offset < 0 { "-" } else { "" };
         let offset = fault_ip as usize - self.base.as_ptr().addr();
-        eprintln!(
-            "nak: native code at offset {offset:#x} faulted where the interpreter does not trap"
+        let start = offset
+            .saturating_sub(REPORTED_CODE_BYTES / 2)
+            .min(self.code_bytes - REPORTED_CODE_BYTES);
+        // @SAFETY The window lies inside the committed code pages, which stay readable for the life of `self`
+        let code = unsafe {
+            core::slice::from_raw_parts(self.base.as_ptr().add(start), REPORTED_CODE_BYTES)
+        };
+        let mut lines = vec![
+            format!("nak {}", env!("CARGO_PKG_VERSION")),
+            format!("os {} {}", env::consts::OS, env::consts::ARCH),
+            format!("cpu {}", read_cpu_name()),
+            format!(
+                "guest signature {}",
+                format_hex(&self.signature[..REPORTED_SIGNATURE_BYTES])
+            ),
+            format!(
+                "pc {}",
+                pc.map_or("unknown".into(), |pc| format!("{pc:#010x}"))
+            ),
+            format!(
+                "word {}",
+                word.map_or("unknown".into(), |word| format!("{word:#010x}"))
+            ),
+            format!(
+                "fault address {sign}{:#x} from the Arena base",
+                fault_offset.unsigned_abs()
+            ),
+            format!("fuel {fuel}"),
+            format!("native code from offset {start:#x} with the fault at {offset:#x}"),
+        ];
+        lines.extend(
+            (start..)
+                .step_by(16)
+                .zip(code.chunks(16))
+                .map(|(at, row)| format!("{at:#x} {}", format_hex(row))),
         );
-        std::process::abort()
+        lines.extend(
+            (0..)
+                .zip(regs_at_fault)
+                .map(|(x, value)| format!("x{x} {value:#010x}")),
+        );
+        lines.join("\n")
     }
 
     fn find_fault_index(&self, fault_ip: u64) -> Option<usize> {
@@ -176,6 +248,7 @@ pub(super) fn claim_fault(ip: usize, addr: usize) -> Option<usize> {
         && addr.wrapping_sub(run.reservation_start) < TOTAL_RESERVE_BYTES;
     is_native_access.then(|| {
         NATIVE_RUN.set(None);
+        FAULT_ADDRESS.set(addr);
         run.epilogue
     })
 }
@@ -592,6 +665,50 @@ fn calculate_table_offset(code_bytes: usize) -> usize {
     code_bytes.next_multiple_of(PAGE_BYTES) + PAGE_BYTES
 }
 
+fn read_cpu_name() -> String {
+    let bytes: Vec<u8> = (0x8000_0002..=0x8000_0004)
+        .flat_map(|leaf| {
+            let registers = core::arch::x86_64::__cpuid(leaf);
+            [registers.eax, registers.ebx, registers.ecx, registers.edx]
+        })
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    String::from_utf8_lossy(&bytes)
+        .trim_matches(['\0', ' '])
+        .to_owned()
+}
+
+fn abort_with_report(report: &str) -> ! {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let path = env::temp_dir().join(format!("nak-crash-{seconds}.txt"));
+    // @SECURITY The name is predictable inside a shared temp folder, so the report never follows a planted symlink or replaces a file
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(report.as_bytes()));
+    let message = match written {
+        Ok(()) => format!(
+            "nak has crashed. A report was written to {}. Please attach this file to a bug report at {ISSUES_URL}.",
+            path.display()
+        ),
+        Err(error) => format!(
+            "nak has crashed and could not write the report to {}: {error}\n{report}",
+            path.display()
+        ),
+    };
+    eprintln!("{message}");
+    crate::os_startup::show_failure(&message);
+    std::process::abort()
+}
+
+fn format_hex(bytes: &[u8]) -> String {
+    let pairs: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    pairs.join(" ")
+}
+
 // @INVARIANT The translated code finds the continuation at `[rsp + 128]` and register `x` at `[rsp + 4*x]`, so one more push here moves both and breaks every exit
 #[unsafe(naked)]
 unsafe extern "sysv64" fn enter_native_code(
@@ -652,13 +769,17 @@ mod tests {
     use crate::sandbox::interpreter::{A0, RA, SP};
     use crate::sandbox::test_support::*;
     use crate::sandbox::{NakInstance, verify_nak};
-    use nak_abi::FrameContext;
+    use nak_abi::{FrameContext, SectionLayout};
     use nak_ui::id;
 
     const FIXED_SEEDS: u64 = 300;
     const PROLOGUE_REGISTERS: u32 = 8;
     const PROLOGUE_WORDS: u32 = 2 * PROLOGUE_REGISTERS;
     const MAX_BODY_WORDS: u32 = 48;
+    const RODATA_BYTES: u32 = 3_000;
+    const DATA_BYTES: u32 = 1_000;
+    const GP: usize = 3;
+    const TP: usize = 4;
     const FUEL_CEILING: u32 = 2_000;
     const RANDOM_FUELS: usize = 8;
     const SPECIAL_VALUES: [u32; 5] = [0, 1, u32::MAX, 0x7FFF_FFFF, 0x8000_0000];
@@ -807,7 +928,7 @@ mod tests {
     fn compare_random_program(seed: u64) -> u64 {
         let mut random = Random { state: seed };
         let words = generate_program(&mut random);
-        let image = sign_code(&words);
+        let image = sign_generated_program(&words);
         let nak = verify_nak(&image).unwrap();
         let ranking = random.shuffle_registers();
         let native = NativeCode::build(&nak, move |_| ranking).unwrap();
@@ -858,8 +979,12 @@ mod tests {
     fn generate_program(random: &mut Random) -> Vec<u32> {
         let len = PROLOGUE_WORDS + 4 + random.draw_below(MAX_BODY_WORDS - 4) + 1;
         let mut words = Vec::with_capacity(len as usize);
-        for _ in 0..PROLOGUE_REGISTERS {
-            let rd = 3 + random.draw_below(29) as usize;
+        let l =
+            SectionLayout::from_header(&test_header(4 * len, RODATA_BYTES, DATA_BYTES)).unwrap();
+        words.extend(li(GP, l.rodata_offset + RODATA_BYTES));
+        words.extend(li(TP, l.data_offset + DATA_BYTES));
+        for _ in 2..PROLOGUE_REGISTERS {
+            let rd = 5 + random.draw_below(27) as usize;
             words.extend(li(if rd == A0 { T4 } else { rd }, random.draw_value()));
         }
         while words.len() + 1 < len as usize {
@@ -934,7 +1059,7 @@ mod tests {
         random: &mut Random,
         build: impl FnOnce(&mut Random, usize, i32) -> u32,
     ) -> u32 {
-        match random.draw_below(16) {
+        match random.draw_below(20) {
             0..=6 => {
                 let offset = -1 - random.draw_below(2048) as i32;
                 build(random, SP, offset)
@@ -943,12 +1068,24 @@ mod tests {
                 let offset = random.draw_below(2048) as i32;
                 build(random, A0, offset)
             }
+            14..=16 => {
+                let base = random.pick(&[GP, TP]);
+                let offset = random.draw_immediate();
+                build(random, base, offset)
+            }
             _ => {
                 let base = random.draw_register();
                 let offset = random.draw_immediate();
                 build(random, base, offset)
             }
         }
+    }
+
+    fn sign_generated_program(words: &[u32]) -> Vec<u8> {
+        let code = words.iter().flat_map(|word| word.to_le_bytes());
+        let sections = (0..RODATA_BYTES + DATA_BYTES).map(|byte| (byte * 0x9D) as u8);
+        let header = test_header(4 * words.len() as u32, RODATA_BYTES, DATA_BYTES);
+        signed_image(header, &code.chain(sections).collect::<Vec<u8>>())
     }
 
     fn draw_jump_offset(random: &mut Random, index: i32, len: u32) -> i32 {
@@ -967,13 +1104,13 @@ mod tests {
     fn compare_renders(image: &[u8], contexts: impl IntoIterator<Item = FrameContext>) {
         let nak = verify_nak(image).unwrap();
         let mut interpreted = NakInstance::new(&nak).unwrap();
+        interpreted.native = None;
         let mut translated = NakInstance::new(&nak).unwrap();
-        let native = NativeCode::new(&nak).unwrap();
+        assert!(translated.native.is_some());
         let l = interpreted.mem.layout;
         for (call, ctx) in contexts.into_iter().enumerate() {
             let expected = interpreted.run_render(ctx);
-            let actual = translated
-                .run_render_with(ctx, |cpu, mem, a0, fuel| native.call(cpu, mem, a0, fuel));
+            let actual = translated.run_render(ctx);
             assert_eq!(actual, expected, "call {call}");
             assert!(
                 is_same_section(

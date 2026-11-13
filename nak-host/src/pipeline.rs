@@ -20,8 +20,8 @@ use crate::layout::{ClipRect, FontAtlas, LayoutSolveResult, LayoutSolver};
 use crate::os_startup::StartupTimer;
 use crate::renderer::{CLEAR_RGBA, RendererError, VulkanBase, read_validation_message_count};
 use crate::sandbox::test_support::TEST_KEY;
-use crate::sandbox::{NakInstance, NakVerifyError, verify_nak};
-use crate::view::{FrameTimings, HOT_FRAME_INSTRUCTIONS, View};
+use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, NakVerifyError, verify_nak};
+use crate::view::{FrameTimings, View, calculate_hot_frame_instructions};
 use nak_abi::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, FRAME_ELEMENTS_OFFSET,
     FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive,
@@ -725,7 +725,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         .expect("the dashboard renders inside its fuel")
         .instructions;
     assert!(
-        instructions < HOT_FRAME_INSTRUCTIONS,
+        instructions < calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS),
         "the dashboard ran {instructions} instructions"
     );
     solver

@@ -5,6 +5,7 @@ use core::fmt;
 use core::hint::cold_path;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::io;
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -17,7 +18,6 @@ use nak_abi::{
 
 mod interpreter;
 #[cfg(target_arch = "x86_64")]
-#[cfg_attr(not(test), allow(dead_code))]
 mod jit;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -25,8 +25,8 @@ pub(crate) mod test_support;
 const HEADER_BYTES: usize = size_of::<NakHeader>();
 
 /// Size of each of the Lower and Upper Guard Pages around the 4 GB Arena.
-// @SECURITY: Covers the full signed 12-bit `rv32im` load/store immediate (`-2048 ..= +2047`), so a
-// future JIT can emit `base + imm` without bounds checks and still land inside the reservation.
+// @SECURITY Covers the full signed 12-bit `rv32im` load/store immediate (`-2048 ..= +2047`), so the
+// JIT emits `base + imm` without bounds checks and still lands inside the reservation.
 const GUARD_BYTES: usize = 64 * 1024;
 const ARENA_BYTES: usize = 1 << 32;
 const TOTAL_RESERVE_BYTES: usize = ARENA_BYTES + 2 * GUARD_BYTES;
@@ -38,9 +38,11 @@ const _: () = assert!(usize::BITS == 64, "the 4 GB Arena requires a 64-bit host"
 const RETURN_SENTINEL_PC: u32 = 0xFFFF_FFFC;
 
 /// Instruction budget of one `render()` call after initialization.
-pub const MAX_FRAME_INSTRUCTIONS: u32 = 7_000_000;
+pub const MAX_FRAME_INSTRUCTIONS: u32 = 35_000_000;
 /// Instruction budget of the first `render()` call of each `NakInstance`, where a guest runs its initialization.
-pub const MAX_FIRST_FRAME_INSTRUCTIONS: u32 = 32_000_000;
+pub const MAX_FIRST_FRAME_INSTRUCTIONS: u32 = 160_000_000;
+
+static IS_JIT_DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// Load-time rejection reasons for an untrusted `.nak` image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +58,8 @@ pub enum NakVerifyError {
 // @SECURITY: Fields are private so `verify_nak` is the only constructor of this type.
 pub struct VerifiedNak<'a> {
     layout: SectionLayout,
+    #[cfg(target_arch = "x86_64")]
+    signature: [u8; 64],
     code: &'a [u8],
     rodata: &'a [u8],
     data: &'a [u8],
@@ -94,10 +98,16 @@ pub fn verify_nak(bytes: &[u8]) -> Result<VerifiedNak<'_>, NakVerifyError> {
 
     Ok(VerifiedNak {
         layout,
+        #[cfg(target_arch = "x86_64")]
+        signature: header.signature,
         code: &bytes[HEADER_BYTES..code_end],
         rodata: &bytes[code_end..rodata_end],
         data: &bytes[rodata_end..],
     })
+}
+
+pub fn disable_jit() {
+    IS_JIT_DISABLED.store(true, Ordering::Relaxed);
 }
 
 /// Runtime guest faults; each one terminates only the offending view.
@@ -154,6 +164,8 @@ pub struct RenderFuel {
 pub struct NakInstance {
     cpu: Cpu,
     mem: MmuSandbox,
+    #[cfg(target_arch = "x86_64")]
+    native: Option<jit::NativeCode>,
     fault: Option<GuestFault>,
     has_rendered: bool,
 }
@@ -163,14 +175,11 @@ impl NakInstance {
         Ok(Self {
             cpu: Cpu::new(image),
             mem: MmuSandbox::new(image)?,
+            #[cfg(target_arch = "x86_64")]
+            native: Self::translate(image),
             fault: None,
             has_rendered: false,
         })
-    }
-
-    /// The first call runs under `MAX_FIRST_FRAME_INSTRUCTIONS` and every later call under `MAX_FRAME_INSTRUCTIONS`.
-    pub fn run_render(&mut self, ctx: FrameContext) -> Result<RenderFuel, GuestFault> {
-        self.run_render_with(ctx, Cpu::call)
     }
 
     pub fn write_text_input(&mut self, address: u32, text: &str) {
@@ -187,11 +196,8 @@ impl NakInstance {
         self.mem.view()
     }
 
-    fn run_render_with(
-        &mut self,
-        ctx: FrameContext,
-        call_guest: impl FnOnce(&mut Cpu, &mut MmuSandbox, u32, u32) -> Result<u32, GuestFault>,
-    ) -> Result<RenderFuel, GuestFault> {
+    /// The first call runs under `MAX_FIRST_FRAME_INSTRUCTIONS` and every later call under `MAX_FRAME_INSTRUCTIONS`.
+    pub fn run_render(&mut self, ctx: FrameContext) -> Result<RenderFuel, GuestFault> {
         if let Some(fault) = self.fault {
             cold_path();
             return Err(fault);
@@ -228,21 +234,38 @@ impl NakInstance {
             MAX_FIRST_FRAME_INSTRUCTIONS
         };
         self.has_rendered = true;
-        let result = call_guest(
-            &mut self.cpu,
-            &mut self.mem,
-            l.frame_arena_offset,
-            instruction_limit,
-        )
-        .map(|instructions| RenderFuel {
-            instructions,
-            instruction_limit,
-        });
+        let result = self
+            .call_guest(l.frame_arena_offset, instruction_limit)
+            .map(|instructions| RenderFuel {
+                instructions,
+                instruction_limit,
+            });
         if let Err(fault) = result {
             cold_path();
             self.fault = Some(fault);
         }
         result
+    }
+
+    fn call_guest(&mut self, a0: u32, fuel: u32) -> Result<u32, GuestFault> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(native) = &self.native {
+            return native.call(&mut self.cpu, &mut self.mem, a0, fuel);
+        }
+        self.cpu.call(&mut self.mem, a0, fuel)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn translate(image: &VerifiedNak<'_>) -> Option<jit::NativeCode> {
+        if IS_JIT_DISABLED.load(Ordering::Relaxed) {
+            return None;
+        }
+        jit::NativeCode::new(image)
+            .inspect_err(|error| {
+                eprintln!("nak: the JIT is off for this process: {error}");
+                disable_jit();
+            })
+            .ok()
     }
 }
 

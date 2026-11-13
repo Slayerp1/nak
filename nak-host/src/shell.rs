@@ -2417,7 +2417,7 @@ mod tests {
     const SHOWCASE_PROGRESS_WIDTH: u16 = 240;
     const SHOWCASE_PROGRESS_HEIGHT: u16 = 8;
     const ANIMATION_WAIT: Duration = Duration::from_millis(20);
-    const HOT_LOOP_ITERATIONS: u32 = 3_200_000;
+    const HOT_LOOP_ITERATIONS: u32 = 16_625_000;
     const THUMB_DRAG_PX: i32 = 100;
     const OFF_GRID_SCROLL_Y: i32 = 151;
     const DIVIDER_PAST_EDGE_X: f64 = 1273.0;

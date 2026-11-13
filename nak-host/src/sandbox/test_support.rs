@@ -146,12 +146,6 @@ pub(crate) fn build_panic_image() -> Vec<u8> {
     sign_code(&[UNIMP])
 }
 
-pub(super) fn load_program(code: &[u32]) -> (MmuSandbox, Cpu) {
-    let image = sign_code(code);
-    let nak = verify_nak(&image).unwrap();
-    (MmuSandbox::new(&nak).unwrap(), Cpu::new(&nak))
-}
-
 pub(super) fn run_program(code: &[u32], fuel: u32) -> GuestRun {
     let image = sign_code(code);
     let nak = verify_nak(&image).unwrap();
@@ -191,9 +185,9 @@ pub(super) fn run_engine(
     }
     let result = call_guest(&mut cpu, &mut mem, l.frame_arena_offset, fuel);
     let mut memory = DefaultHasher::new();
-    for offset in pages {
+    for offset in pages.into_iter().chain([l.data_offset]) {
         mem.load::<{ OS_PAGE_BYTES as usize }>(offset)
-            .unwrap()
+            .ok()
             .hash(&mut memory);
     }
     GuestRun {

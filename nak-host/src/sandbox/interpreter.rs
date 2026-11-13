@@ -17,7 +17,7 @@ pub(super) struct Cpu {
     pub(super) regs: [u32; 32],
     pc: u32,
     /// Instruction words padded with `0x0000_0000` to `(code_len + 1).next_power_of_two()`.
-    code: Box<[u32]>,
+    pub(super) code: Box<[u32]>,
     code_len: u32,
     code_mask: usize,
 }
@@ -332,16 +332,27 @@ mod tests {
     use super::*;
     use crate::measure::measure;
     use crate::sandbox::test_support::*;
+    use crate::sandbox::verify_nak;
 
-    /// The slowest of the three interpreter loops times 0.016 s sizes `MAX_FRAME_INSTRUCTIONS`.
+    /// The slowest of the three loops on the JIT times 0.016 s sizes `MAX_FRAME_INSTRUCTIONS`.
     fn measure_program(name: &str, program: &[u32]) {
-        let (mut mem, mut cpu) = load_program(program);
+        let image = sign_code(program);
+        let nak = verify_nak(&image).unwrap();
+        let (mut mem, mut cpu) = (MmuSandbox::new(&nak).unwrap(), Cpu::new(&nak));
         let a0 = mem.layout.frame_arena_offset;
+        measure_engine(name, || cpu.call(&mut mem, a0, u32::MAX));
+        #[cfg(target_arch = "x86_64")]
+        {
+            let native = crate::sandbox::jit::NativeCode::new(&nak).unwrap();
+            measure_engine(&format!("{name} on the JIT"), || {
+                native.call(&mut cpu, &mut mem, a0, u32::MAX)
+            });
+        }
+    }
+
+    fn measure_engine(name: &str, mut call: impl FnMut() -> Result<u32, GuestFault>) {
         let rate = measure(name, "instruction", || {
-            let executed = cpu
-                .call(&mut mem, a0, u32::MAX)
-                .expect("the loop must return");
-            u64::from(executed)
+            u64::from(call().expect("the loop must return"))
         });
         if let Some(rate) = rate {
             println!("{name}: 16 ms holds {:.0} instructions", rate * 0.016);

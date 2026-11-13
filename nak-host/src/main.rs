@@ -34,7 +34,7 @@ use crate::shell::Shell;
 use crate::view::{GuestAddress, View};
 use crate::window::{App, VulkanStartup};
 
-const USAGE: &str = "usage: nak [file.nak | nak://host[:port]/name[#key]] [--gpu <part of the name>] [--present fifo|mailbox|immediate] [--measure-startup]";
+const USAGE: &str = "usage: nak [file.nak | nak://host[:port]/name[#key]] [--gpu <part of the name>] [--present fifo|mailbox|immediate] [--engine interpreter|jit] [--measure-startup]";
 const USAGE_EXIT_CODE: u8 = 2;
 
 fn main() -> ExitCode {
@@ -57,6 +57,9 @@ fn main() -> ExitCode {
 }
 
 fn run(options: Options, has_display_filter: bool, mut timer: StartupTimer) -> Result<(), String> {
+    if options.uses_interpreter {
+        sandbox::disable_jit();
+    }
     let address = options
         .address
         .map(|arg| match arg.to_str() {
@@ -118,6 +121,7 @@ struct Options {
     address: Option<OsString>,
     name_of_gpu: Option<String>,
     present_mode: Option<vk::PresentModeKHR>,
+    uses_interpreter: bool,
     measure_startup: bool,
 }
 
@@ -125,6 +129,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
     let mut address = None;
     let mut name_of_gpu = None;
     let mut present_mode = None;
+    let mut uses_interpreter = false;
     let mut measure_startup = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -138,6 +143,13 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
                     _ => return None,
                 })
             }
+            Some("--engine") => {
+                uses_interpreter = match args.next()?.to_str()? {
+                    "interpreter" => true,
+                    "jit" => false,
+                    _ => return None,
+                }
+            }
             Some(flag) if flag.starts_with('-') => return None,
             _ if address.is_none() => address = Some(arg),
             _ => return None,
@@ -147,6 +159,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
         address,
         name_of_gpu,
         present_mode,
+        uses_interpreter,
         measure_startup,
     })
 }

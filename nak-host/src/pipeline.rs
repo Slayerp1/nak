@@ -281,28 +281,20 @@ fn unpack_rgba(color: u32) -> [u8; 4] {
     color.to_be_bytes()
 }
 
-fn solve_view(
-    instance: &NakInstance,
-    solver: &mut LayoutSolver,
-    view_rect: ClipRect,
-    scroll_y: i32,
-) -> LayoutSolveResult {
+fn solve_view(solver: &mut LayoutSolver, view_rect: ClipRect, scroll_y: i32) -> LayoutSolveResult {
     let mut dynamic = vec![0u8; SOLVE_ATLAS_BYTES];
     let mut atlas = Atlas::new(&mut dynamic, PIXELS.len() as u32);
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    solver
-        .solve(
-            view_rect,
-            scroll_y,
-            0,
-            0,
-            None,
-            None,
-            Some(&instance.view()),
-            &mut atlas,
-            &mut primitives,
-        )
-        .expect("the frame lays out")
+    solver.solve(
+        view_rect,
+        scroll_y,
+        0,
+        0,
+        None,
+        None,
+        &mut atlas,
+        &mut primitives,
+    )
 }
 
 fn calculate_text_bytes(solver: &LayoutSolver) -> u32 {
@@ -380,19 +372,16 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
     assert_eq!(frame.output_flags, 0);
     let mut atlas = Atlas::new_empty();
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    let solved = solver
-        .solve(
-            ClipRect::from_viewport(0, 0, 800, 600),
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(&instance.view()),
-            &mut atlas,
-            &mut primitives,
-        )
-        .expect("frame 1 lays out");
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, 800, 600),
+        0,
+        0,
+        0,
+        None,
+        None,
+        &mut atlas,
+        &mut primitives,
+    );
     assert!(solved.emitted_primitives > 0);
     let elements = solver.elements();
     assert_eq!(elements.len(), 5);
@@ -777,7 +766,7 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
     let view_rect = ClipRect::from_viewport(0, 0, view_w, view_h);
 
     render_frame(&mut instance, &mut solver, viewport);
-    solve_view(&instance, &mut solver, view_rect, 0);
+    solve_view(&mut solver, view_rect, 0);
     assert_eq!(find_modal_backdrop(&solver), None);
     let open_button = find_element_by_text(&instance, &solver, "Open Modal");
     let [x, y] = calculate_node_center(&solver, open_button);
@@ -789,7 +778,7 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
         ..viewport
     };
     render_frame(&mut instance, &mut solver, open);
-    solve_view(&instance, &mut solver, view_rect, 0);
+    solve_view(&mut solver, view_rect, 0);
     let backdrop = find_modal_backdrop(&solver).expect("Open Modal opens the modal");
     let backdrop_id = solver.elements()[backdrop].id;
     let panel_id = solver.elements()[backdrop + 1].id;
@@ -805,7 +794,7 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
         ..viewport
     };
     render_frame(&mut instance, &mut solver, click_panel);
-    solve_view(&instance, &mut solver, view_rect, 0);
+    solve_view(&mut solver, view_rect, 0);
     assert_eq!(find_modal_backdrop(&solver), Some(backdrop));
 
     let backdrop_click = solver.hit_test(4, 4);
@@ -815,11 +804,11 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
         ..viewport
     };
     render_frame(&mut instance, &mut solver, click_backdrop);
-    solve_view(&instance, &mut solver, view_rect, 0);
+    solve_view(&mut solver, view_rect, 0);
     assert_eq!(find_modal_backdrop(&solver), None);
 
     render_frame(&mut instance, &mut solver, open);
-    let solved = solve_view(&instance, &mut solver, view_rect, SHOWCASE_SCROLL_Y);
+    let solved = solve_view(&mut solver, view_rect, SHOWCASE_SCROLL_Y);
     assert!(solved.content_h > view_h);
     assert!(solver.get_node_rect(1).y < 0);
     let backdrop = find_modal_backdrop(&solver).expect("Open Modal opens the modal again");
@@ -854,7 +843,7 @@ fn showcase_animation_steps_with_the_clock_caps_a_long_gap_and_stops_where_it_wa
     );
 
     render_frame(&mut instance, &mut solver, viewport);
-    solve_view(&instance, &mut solver, view_rect, 0);
+    solve_view(&mut solver, view_rect, 0);
     find_element_by_text(&instance, &solver, "400 / 1000");
     let label = find_element_by_text(&instance, &solver, "Animate");
     let [x, y] = calculate_node_center(&solver, label);
@@ -910,19 +899,16 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
     render_frame(&mut instance, &mut solver, viewport);
     let mut atlas = Atlas::new_empty();
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    let solved = solver
-        .solve(
-            ClipRect::from_viewport(0, 0, 800, 600),
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(&instance.view()),
-            &mut atlas,
-            &mut primitives,
-        )
-        .expect("the frame lays out");
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, 800, 600),
+        0,
+        0,
+        0,
+        None,
+        None,
+        &mut atlas,
+        &mut primitives,
+    );
 
     let first_line_bottom = GREETING_ORIGIN_PX + atlas.line_height(GREETING_FONT_PX);
     let baseline = GREETING_ORIGIN_PX + atlas.ascent(GREETING_FONT_PX);
@@ -995,19 +981,16 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
         primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
             let mut atlas = Atlas::new(slot.atlas_dynamic, slot.atlas_dynamic_base);
-            let solved = solver
-                .solve(
-                    ClipRect::from_viewport(0, 0, VIEW_W.into(), VIEW_H.into()),
-                    0,
-                    0,
-                    0,
-                    None,
-                    None,
-                    Some(&instance.view()),
-                    &mut atlas,
-                    &mut primitives,
-                )
-                .expect("the frame lays out");
+            let solved = solver.solve(
+                ClipRect::from_viewport(0, 0, VIEW_W.into(), VIEW_H.into()),
+                0,
+                0,
+                0,
+                None,
+                None,
+                &mut atlas,
+                &mut primitives,
+            );
             let texel_bytes: Vec<u8> = PICTURE_TEXELS
                 .iter()
                 .flat_map(|texel| texel.to_le_bytes())

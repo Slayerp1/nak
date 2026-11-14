@@ -226,9 +226,7 @@ mod tests {
             let mut ui = solver.begin_host_frame(0, 0);
             HostPage::Home.build(&mut ui);
             let viewport = ClipRect::from_viewport(0, 0, inner_w + 2 * padding, 2000);
-            solver
-                .solve(viewport, 0, -1, -1, None, None, None, &mut atlas, &mut [])
-                .unwrap();
+            solver.solve(viewport, 0, -1, -1, None, None, &mut atlas, &mut []);
             let elements = solver.elements();
             let outer = (elements.iter())
                 .position(|element| element.layout_flags & LAYOUT_WRAP != 0)

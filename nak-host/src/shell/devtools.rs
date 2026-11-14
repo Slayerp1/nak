@@ -815,19 +815,16 @@ mod tests {
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0, 0);
             write_devtools(&mut ui, &devtools, &tab, inspected);
-            solver
-                .solve(
-                    window,
-                    0,
-                    -1,
-                    -1,
-                    None,
-                    None,
-                    None,
-                    &mut Atlas::new_empty(),
-                    &mut [],
-                )
-                .unwrap();
+            solver.solve(
+                window,
+                0,
+                -1,
+                -1,
+                None,
+                None,
+                &mut Atlas::new_empty(),
+                &mut [],
+            );
             let panel = solver.get_node_rect(0);
             let padding = i32::from(DEVTOOLS_PADDING);
             for index in 1..solver.count_solved_nodes() {

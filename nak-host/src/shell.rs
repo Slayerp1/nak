@@ -307,9 +307,9 @@ impl Shell {
         self.has_auto_scrolled = view.scroll_by(-(whole as i32));
     }
 
-    pub fn render_frame(&mut self, slot: &mut FrameSlot<'_>) -> Result<ShellFrame, String> {
+    pub fn render_frame(&mut self, slot: &mut FrameSlot<'_>) -> ShellFrame {
         if self.exit_requested {
-            return Ok(EXIT_FRAME);
+            return EXIT_FRAME;
         }
         if self.input.has_left_window && !matches!(self.mode, Mode::Dragging(_)) {
             self.input.has_left_window = false;
@@ -321,7 +321,7 @@ impl Shell {
         self.body_rect = calculate_body_rect(window_w, window_h);
         self.shell_hot_id = self.find_shell_hot_id();
         let rerun_us = if mem::take(&mut self.input.pending_shell_change) {
-            self.solve_shell_hit_test(window_w, window_h)?
+            self.solve_shell_hit_test(window_w, window_h)
         } else {
             0.0
         };
@@ -364,7 +364,7 @@ impl Shell {
         let shell_started = Instant::now();
         self.build_shell_ui(window_w, clicked_shell_id);
         let shell_solved =
-            self.solve_shell(window_w, window_h, &mut slot.primitives[view_primitives..])?;
+            self.solve_shell(window_w, window_h, &mut slot.primitives[view_primitives..]);
         self.shell_hot_id = shell_solved.hot_id;
         let total_primitives = view_primitives + shell_solved.emitted_primitives;
         let timings = &mut self.devtools.timings;
@@ -373,12 +373,12 @@ impl Shell {
         timings.dropped_primitives = view_dropped + shell_solved.dropped_primitives;
         timings.atlas_used_bytes = atlas.mark() as usize;
         timings.atlas_slot_bytes = slot.atlas_dynamic.len();
-        Ok(ShellFrame {
+        ShellFrame {
             primitive_count: total_primitives,
             exit_requested: false,
             cursor: self.pick_cursor_icon(),
             cycle_present_mode: mem::take(&mut self.devtools.present_mode_requested),
-        })
+        }
     }
 
     pub fn record_renderer_timings(
@@ -1033,14 +1033,14 @@ impl Shell {
             .solve(view_rect, mouse_x.into(), mouse_y.into(), atlas, primitives)
     }
 
-    fn solve_shell_hit_test(&mut self, window_w: u32, window_h: u32) -> Result<f64, String> {
+    fn solve_shell_hit_test(&mut self, window_w: u32, window_h: u32) -> f64 {
         if self.input.mouse_x < 0 || self.input.mouse_y < 0 {
-            return Ok(0.0);
+            return 0.0;
         }
         let hit_test_started = Instant::now();
         self.build_shell_ui(window_w, 0);
-        self.shell_hot_id = self.solve_shell(window_w, window_h, &mut [])?.hot_id;
-        Ok(calculate_elapsed_us(hit_test_started))
+        self.shell_hot_id = self.solve_shell(window_w, window_h, &mut []).hot_id;
+        calculate_elapsed_us(hit_test_started)
     }
 
     fn solve_shell(
@@ -1048,30 +1048,26 @@ impl Shell {
         window_w: u32,
         window_h: u32,
         out_primitives: &mut [GpuPrimitive],
-    ) -> Result<LayoutSolveResult, String> {
+    ) -> LayoutSolveResult {
         let focused_address = self.build_focused_address();
         if let Mode::EditingAddress { edit, .. } = &self.mode {
             self.shell_solver.set_preedit(edit.get_preedit());
         }
-        let solved = self
-            .shell_solver
-            .solve(
-                ClipRect::from_viewport(0, 0, clamp_to_i32(window_w), clamp_to_i32(window_h)),
-                0,
-                self.input.mouse_x.into(),
-                self.input.mouse_y.into(),
-                self.shell_selection,
-                focused_address,
-                None,
-                &mut Atlas::new_empty(),
-                out_primitives,
-            )
-            .map_err(|error| format!("the shell frame fails layout with {error:?}"))?;
+        let solved = self.shell_solver.solve(
+            ClipRect::from_viewport(0, 0, clamp_to_i32(window_w), clamp_to_i32(window_h)),
+            0,
+            self.input.mouse_x.into(),
+            self.input.mouse_y.into(),
+            self.shell_selection,
+            focused_address,
+            &mut Atlas::new_empty(),
+            out_primitives,
+        );
         let scroll = self.shell_solver.get_field_scroll();
         if let Some(edit) = self.get_address_edit_mut() {
             edit.set_scroll(scroll);
         }
-        Ok(solved)
+        solved
     }
 
     fn build_shell_ui(&mut self, window_w: u32, clicked_id: u64) {
@@ -2725,7 +2721,7 @@ mod tests {
                 viewport_w: 1280,
                 viewport_h: 800,
             };
-            shell.render_frame(&mut slot).unwrap()
+            shell.render_frame(&mut slot)
         };
         draw(&mut shell);
         shell.record_pointer(PhysicalPosition::new(900.0, 600.0));
@@ -2753,7 +2749,6 @@ mod tests {
         let mut shell_scratch = vec![GpuPrimitive::default(); SHELL_PRIMITIVES];
         let shell_primitives = shell
             .solve_shell(1280, 800, &mut shell_scratch)
-            .unwrap()
             .emitted_primitives;
         assert_eq!(frame.primitive_count, view_primitives + shell_primitives);
     }
@@ -2801,9 +2796,9 @@ mod tests {
             viewport_w: 1280,
             viewport_h: 800,
         };
-        shell.render_frame(&mut slot).unwrap();
+        shell.render_frame(&mut slot);
         shell.record_pointer(PhysicalPosition::new(200.0, 700.0));
-        shell.render_frame(&mut slot).unwrap();
+        shell.render_frame(&mut slot);
         assert_eq!(shell.find_view_hot_id(0, true), 0);
         assert!(shell.devtools.inspected_element.is_some());
         assert!(shell.record_pointer_left());
@@ -2849,7 +2844,7 @@ mod tests {
         shell.render_opening_frame(400, 300);
         shell.body_rect = calculate_body_rect(400, 300);
         shell.build_shell_ui(400, 0);
-        shell.solve_shell(400, 300, &mut []).unwrap();
+        shell.solve_shell(400, 300, &mut []);
         let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
         let reload = find_shell_rect(&shell, id_idx(RELOAD_VIEW_ID_NAME, 0)).unwrap();
         assert!(
@@ -2933,7 +2928,7 @@ mod tests {
             viewport_w: 1280,
             viewport_h: 800,
         };
-        shell.render_frame(&mut slot).unwrap();
+        shell.render_frame(&mut slot);
         let find_text_rect = |solver: &LayoutSolver, after: usize| {
             let elements = solver.elements();
             let index = (after..elements.len())
@@ -2955,10 +2950,10 @@ mod tests {
             };
             move_to(shell, rect.x);
             press_left(shell);
-            shell.render_frame(slot).unwrap();
+            shell.render_frame(slot);
             move_to(shell, rect.x + 1);
             move_to(shell, rect.x + rect.w);
-            assert_eq!(shell.render_frame(slot).unwrap().cursor, CursorIcon::Text);
+            assert_eq!(shell.render_frame(slot).cursor, CursorIcon::Text);
             assert!(release_left(shell));
         };
 
@@ -2977,12 +2972,12 @@ mod tests {
             PhysicalPosition::new(f64::from(tab_button.x + 4), f64::from(tab_button.y + 4));
         shell.record_pointer(on_tab_button);
         press_left(&mut shell);
-        shell.render_frame(&mut slot).unwrap();
+        shell.render_frame(&mut slot);
         assert!(!release_left(&mut shell));
         assert!(shell.get_view(0).input.selection.is_some());
 
         shell.apply_shell_action(id_idx(ADDRESS_ID_NAME, 0), 1280, 800);
-        shell.render_frame(&mut slot).unwrap();
+        shell.render_frame(&mut slot);
         drag_across(&mut shell, &mut slot, devtools_row);
         assert!(shell.get_view(0).input.selection.is_none());
         let shell_selection = shell.shell_selection.unwrap();
@@ -4573,7 +4568,7 @@ mod tests {
                 viewport_w: 1280,
                 viewport_h: 800,
             };
-            shell.render_frame(&mut slot).unwrap()
+            shell.render_frame(&mut slot)
         }
     }
 

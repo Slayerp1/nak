@@ -134,29 +134,22 @@ fn capture_dashboard() -> CapturedDashboard {
 }
 
 fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
-    let CapturedDashboard {
-        instance,
-        mut solver,
-    } = capture_dashboard();
+    let CapturedDashboard { mut solver, .. } = capture_dashboard();
     let mut atlas = Atlas::new_empty();
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let view_rect = ClipRect::from_viewport(0, 0, view_w, VIEW_H);
-    let arena = instance.view();
     let elements = solver.elements().len();
     let mut solve = |scroll_y| {
-        solver
-            .solve(
-                view_rect,
-                scroll_y,
-                -1,
-                -1,
-                None,
-                None,
-                Some(&arena),
-                &mut atlas,
-                &mut primitives,
-            )
-            .unwrap()
+        solver.solve(
+            view_rect,
+            scroll_y,
+            -1,
+            -1,
+            None,
+            None,
+            &mut atlas,
+            &mut primitives,
+        )
     };
     let content_h = solve(0).content_h;
     let scroll_y = if scroll_share == 0 {
@@ -303,23 +296,20 @@ fn measure_paste_into_a_text_area() {
         bytes
     });
     assert_eq!(solver.get_element_text(notes.index).len(), text.len());
-    let arena = instance.view();
     let focus = Some(edit.to_focused_field(notes.id));
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
     measure("Passes 1..4 with a full text area", "byte", || {
-        let solve = solver.solve(
+        solver.solve(
             view_rect,
             0,
             -1,
             -1,
             None,
             focus,
-            Some(&arena),
             &mut Atlas::new_empty(),
             &mut primitives,
         );
-        solve.unwrap();
         bytes
     });
 }
@@ -369,27 +359,20 @@ fn measure_dashboard_draw_on_the_gpu() {
     let name_of_gpu = env::var(GPU_VARIABLE).ok();
     let mut base = VulkanBase::create(false, name_of_gpu.as_deref(), &mut StartupTimer::start())
         .expect("a GPU renders offscreen");
-    let CapturedDashboard {
-        instance,
-        mut solver,
-    } = capture_dashboard();
-    let arena = instance.view();
+    let CapturedDashboard { mut solver, .. } = capture_dashboard();
     let view_rect =
         ClipRect::from_viewport(0, 0, DRAW_EXTENT.width as i32, DRAW_EXTENT.height as i32);
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
-    let solved = solver
-        .solve(
-            view_rect,
-            0,
-            -1,
-            -1,
-            None,
-            None,
-            Some(&arena),
-            &mut Atlas::new_empty(),
-            &mut primitives,
-        )
-        .unwrap();
+    let solved = solver.solve(
+        view_rect,
+        0,
+        -1,
+        -1,
+        None,
+        None,
+        &mut Atlas::new_empty(),
+        &mut primitives,
+    );
     let count = solved.emitted_primitives;
     println!(
         "dashboard draw: {}, {}, {count} primitives, {} dropped",
@@ -419,11 +402,7 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
     let name_of_gpu = env::var(GPU_VARIABLE).ok();
     let mut base = VulkanBase::create(false, name_of_gpu.as_deref(), &mut StartupTimer::start())
         .expect("a GPU renders offscreen");
-    let CapturedDashboard {
-        instance,
-        mut solver,
-    } = capture_dashboard();
-    let arena = instance.view();
+    let CapturedDashboard { mut solver, .. } = capture_dashboard();
     let view_rect =
         ClipRect::from_viewport(0, 0, DRAW_EXTENT.width as i32, DRAW_EXTENT.height as i32);
     println!(
@@ -442,19 +421,16 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
                 for _ in 0..=samples {
                     let started = Instant::now();
                     let mut atlas = Atlas::new(&mut *slot.atlas_dynamic, slot.atlas_dynamic_base);
-                    let solved = solver
-                        .solve(
-                            view_rect,
-                            0,
-                            -1,
-                            -1,
-                            None,
-                            None,
-                            Some(&arena),
-                            &mut atlas,
-                            &mut *slot.primitives,
-                        )
-                        .unwrap();
+                    let solved = solver.solve(
+                        view_rect,
+                        0,
+                        -1,
+                        -1,
+                        None,
+                        None,
+                        &mut atlas,
+                        &mut *slot.primitives,
+                    );
                     solve_times.push(started.elapsed());
                     count = solved.emitted_primitives;
                 }

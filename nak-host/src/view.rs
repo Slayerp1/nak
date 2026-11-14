@@ -457,7 +457,7 @@ impl View {
             let kept = &self.solve_cache.primitives;
             out_primitives[..kept.len()].copy_from_slice(kept);
             self.solve_cache.idle_frames = COPY_IDLE_FRAMES;
-            Ok(self.solve_cache.result)
+            self.solve_cache.result
         } else {
             let solved = if idle_frames == KEPT_SOLVE_IDLE_FRAMES {
                 let mut kept = mem::take(&mut self.solve_cache.primitives);
@@ -466,10 +466,8 @@ impl View {
                     GpuPrimitive::default(),
                 );
                 let solved = self.run_solver(key, atlas, &mut kept);
-                if let Ok(solved) = &solved {
-                    kept.truncate(solved.emitted_primitives);
-                    out_primitives[..kept.len()].copy_from_slice(&kept);
-                }
+                kept.truncate(solved.emitted_primitives);
+                out_primitives[..kept.len()].copy_from_slice(&kept);
                 self.solve_cache.primitives = kept;
                 solved
             } else {
@@ -477,16 +475,9 @@ impl View {
             };
             // @INVARIANT A solve into an empty slice emits and counts no primitive, so its result is never kept
             let is_kept = atlas.mark() == mark && !out_primitives.is_empty() && !has_preedit;
-            self.solve_cache.record(key, &solved, is_kept, idle_frames);
+            self.solve_cache.record(key, solved, is_kept, idle_frames);
             solved
         };
-        let solved = solved.unwrap_or_else(|error| {
-            if !matches!(self.state, ViewState::Failed(_)) {
-                self.state = ViewState::Failed(ViewError::Layout(error));
-            }
-            self.input.field_edit = None;
-            LayoutSolveResult::default()
-        });
         self.content_h = solved.content_h;
         self.clamp_scroll_y();
         if let Some(field) = &mut self.input.field_edit {
@@ -742,11 +733,7 @@ impl View {
         key: SolveKey,
         atlas: &mut Atlas,
         out_primitives: &mut [GpuPrimitive],
-    ) -> Result<LayoutSolveResult, LayoutError> {
-        let arena = match &self.source {
-            ViewSource::Guest(guest) => Some(guest.instance.view()),
-            ViewSource::Remote(_) | ViewSource::Page(_) => None,
-        };
+    ) -> LayoutSolveResult {
         if let Some(field) = &self.input.field_edit {
             self.solver.set_preedit(field.edit.get_preedit());
         }
@@ -757,7 +744,6 @@ impl View {
             key.mouse_y,
             key.selection,
             key.focused_field,
-            arena.as_ref(),
             atlas,
             out_primitives,
         )
@@ -969,17 +955,16 @@ impl SolveCache {
     fn record(
         &mut self,
         key: SolveKey,
-        solved: &Result<LayoutSolveResult, LayoutError>,
+        solved: LayoutSolveResult,
         is_kept: bool,
         idle_frames: u32,
     ) {
-        match solved {
-            Ok(solved) if is_kept && solved.dropped_primitives == 0 => {
-                self.key = Some(key);
-                self.result = *solved;
-                self.idle_frames = idle_frames;
-            }
-            _ => self.forget(),
+        if is_kept && solved.dropped_primitives == 0 {
+            self.key = Some(key);
+            self.result = solved;
+            self.idle_frames = idle_frames;
+        } else {
+            self.forget();
         }
     }
 
@@ -1115,7 +1100,9 @@ mod tests {
         counted_output_loop_image,
     };
     use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
-    use nak_abi::{NAK_MAGIC, NAK_WIRE_VERSION, PRIM_KIND_ICON_RGBA, WIRE_STATUS_OK};
+    use nak_abi::{
+        LAYOUT_RGBA_BUFFER, NAK_MAGIC, NAK_WIRE_VERSION, PRIM_KIND_ICON_RGBA, WIRE_STATUS_OK,
+    };
     use nak_ui::id_idx;
     use winit::event::Ime;
 
@@ -1505,7 +1492,7 @@ mod tests {
         solve_idle_frames(&mut failed, wide, NO_POINTER);
     }
 
-    // Catches a solve cache that keeps a solve which wrote RGBA pixels, whose kept atlas offsets then point into the slot of the other frame in flight.
+    // Catches a solve cache that keeps a solve which wrote RGBA pixels, whose kept atlas offsets then point into the slot of the other frame in flight, and pixels that reach the atlas different from the buffer of the guest.
     #[test]
     fn idle_frames_with_a_visible_rgba_buffer_point_into_the_atlas_slot_they_are_given() {
         build_guests();
@@ -1539,15 +1526,26 @@ mod tests {
         };
         let mut slot = vec![0u8; SOLVE_ATLAS_BYTES];
         let mut primitives = vec![GpuPrimitive::default(); CACHE_PRIMITIVES];
-        let solved = view
-            .run_solver(
-                key,
-                &mut Atlas::new(&mut slot, PIXELS.len() as u32),
-                &mut primitives,
-            )
-            .unwrap();
+        let solved = view.run_solver(
+            key,
+            &mut Atlas::new(&mut slot, PIXELS.len() as u32),
+            &mut primitives,
+        );
         let emitted = &primitives[..solved.emitted_primitives];
-        assert_eq!(filter_primitives(emitted, PRIM_KIND_ICON_RGBA).len(), 1);
+        let pictures = filter_primitives(emitted, PRIM_KIND_ICON_RGBA);
+        assert_eq!(pictures.len(), 1);
+        let elements = view.solver.elements();
+        let element = elements
+            .iter()
+            .find(|element| element.layout_flags & LAYOUT_RGBA_BUFFER != 0)
+            .unwrap();
+        let frame_bytes_used = view.solver.get_frame_bytes_used();
+        let arena = view.get_guest().unwrap().instance.view();
+        let pixels = arena
+            .slice(element.text_offset, element.text_len, frame_bytes_used)
+            .unwrap();
+        let start = (pictures[0].kind_and_offset & 0x00FF_FFFF) as usize - PIXELS.len();
+        assert_eq!(&slot[start..start + pixels.len()], pixels);
         for frame in 0..CACHE_IDLE_FRAMES {
             solve_and_compare(
                 &mut view,
@@ -1633,9 +1631,7 @@ mod tests {
         let cached_nodes = collect_solved_nodes(&view.solver);
         let mut full_slot = vec![0u8; SOLVE_ATLAS_BYTES];
         let mut full = vec![GpuPrimitive::default(); capacity];
-        let reference = view
-            .run_solver(key, &mut Atlas::new(&mut full_slot, base), &mut full)
-            .unwrap_or_default();
+        let reference = view.run_solver(key, &mut Atlas::new(&mut full_slot, base), &mut full);
         assert_eq!(solved, reference);
         let emitted = reference.emitted_primitives;
         assert_eq!(

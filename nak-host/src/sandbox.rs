@@ -1193,19 +1193,16 @@ mod tests {
 
         let mut atlas = DeterministicAtlas::default();
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-        let solved = solver
-            .solve(
-                ClipRect::from_viewport(0, 0, 800, 600),
-                0,
-                0,
-                0,
-                None,
-                None,
-                Some(&arena),
-                &mut atlas,
-                &mut prims,
-            )
-            .unwrap();
+        let solved = solver.solve(
+            ClipRect::from_viewport(0, 0, 800, 600),
+            0,
+            0,
+            0,
+            None,
+            None,
+            &mut atlas,
+            &mut prims,
+        );
         // The page-aligned `heap_offset` has alpha 0, so the child paints glyphs and no box.
         assert_eq!(solved.emitted_primitives, 1 + text.len());
         assert_eq!(prims[0].size, [800.0, 600.0]);

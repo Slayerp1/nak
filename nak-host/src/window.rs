@@ -285,7 +285,7 @@ impl App {
         let Some(mut slot) = renderer.begin_frame().map_err(|error| error.to_string())? else {
             return Ok(());
         };
-        let frame = self.shell.render_frame(&mut slot)?;
+        let frame = self.shell.render_frame(&mut slot);
         if frame.exit_requested {
             event_loop.exit();
             return Ok(());

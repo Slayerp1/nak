@@ -331,9 +331,9 @@ impl Translator {
             fuel_exit,
             aligned_until: 0,
         };
-        for (index, &insn) in (0..).zip(&words) {
+        for index in 0..code_len {
             translator.keep_loop_in_one_block(&words, index);
-            translator.emit_instruction(index, insn);
+            translator.emit_instruction(&words, index);
         }
         translator.finish();
         translator
@@ -352,7 +352,7 @@ impl Translator {
             ..Self::default()
         };
         for index in start..start + length {
-            scratch.emit_instruction(index, words[index as usize]);
+            scratch.emit_instruction(words, index);
         }
         self.is_block_start = scratch.is_block_start;
         if scratch.encoder.get_position() <= FETCH_BLOCK_BYTES {
@@ -361,7 +361,7 @@ impl Translator {
         }
     }
 
-    fn emit_instruction(&mut self, index: u32, insn: u32) {
+    fn emit_instruction(&mut self, words: &[u32], index: u32) {
         self.labels.push(self.encoder.get_position());
         if self.is_block_start[index as usize] {
             let at = self.encoder.charge_fuel();
@@ -373,17 +373,18 @@ impl Translator {
             code_offset: self.encoder.get_position() as u32,
             count: 0,
         });
-        if !self.lower(index, insn) {
+        if !self.lower(words, index) {
             self.is_block_start[index as usize + 1] = true;
             self.jump_to_exit(index);
         }
     }
 
-    fn lower(&mut self, index: u32, insn: u32) -> bool {
+    fn lower(&mut self, words: &[u32], index: u32) -> bool {
+        let insn = words[index as usize];
         let pc = ARENA_CODE_OFFSET + 4 * index;
         match insn & 0x7F {
             0x37 => self.write_immediate(rd(insn), imm_u(insn)),
-            0x17 => self.write_immediate(rd(insn), pc.wrapping_add(imm_u(insn))),
+            0x17 => self.lower_auipc(words, index, pc),
             0x6F => self.lower_jal(insn, index, pc),
             0x67 => return self.lower_jalr(insn, index, pc),
             0x63 => return self.lower_branch(insn, index, pc),
@@ -397,13 +398,26 @@ impl Translator {
         true
     }
 
+    // @INVARIANT The jalr of a joined pair still gets its code right after the jump, where a jalr from elsewhere lands through the table, so the entries stay in pc order
+    fn lower_auipc(&mut self, words: &[u32], index: u32, pc: u32) {
+        let auipc = words[index as usize];
+        let value = pc.wrapping_add(imm_u(auipc));
+        let is_one_block = !self.is_block_start[index as usize + 1];
+        match find_paired_jump_target(words, index).filter(|_| is_one_block) {
+            Some(target) => {
+                let jalr = words[index as usize + 1];
+                if rd(jalr) != rd(auipc) {
+                    self.write_immediate(rd(auipc), value);
+                }
+                self.link_and_jump(rd(jalr), pc.wrapping_add(8), target);
+            }
+            None => self.write_immediate(rd(auipc), value),
+        }
+    }
+
     fn lower_jal(&mut self, insn: u32, index: u32, pc: u32) {
         match find_target_index(pc.wrapping_add(imm_j(insn)), self.code_len) {
-            Some(target) => {
-                self.write_immediate(rd(insn), pc.wrapping_add(4));
-                let at = self.encoder.jump();
-                self.jumps.push(Fixup { at, index: target });
-            }
+            Some(target) => self.link_and_jump(rd(insn), pc.wrapping_add(4), target),
             None => self.jump_to_exit(index),
         }
     }
@@ -619,6 +633,12 @@ impl Translator {
         }
     }
 
+    fn link_and_jump(&mut self, rd: usize, link: u32, target: u32) {
+        self.write_immediate(rd, link);
+        let at = self.encoder.jump();
+        self.jumps.push(Fixup { at, index: target });
+    }
+
     fn jump_to_exit(&mut self, index: u32) {
         let at = self.encoder.jump();
         self.exits.push(Fixup { at, index });
@@ -679,6 +699,9 @@ fn mark_block_starts(words: &[u32], entry: u32) -> Vec<bool> {
     let mut is_block_start = vec![false; words.len() + 1];
     is_block_start[entry as usize] = true;
     for (index, &insn) in (0..).zip(words) {
+        if let Some(target) = find_paired_jump_target(words, index) {
+            is_block_start[target as usize] = true;
+        }
         let pc = ARENA_CODE_OFFSET + 4 * index;
         let target = match insn & 0x7F {
             0x6F => Some(pc.wrapping_add(imm_j(insn))),
@@ -704,6 +727,19 @@ fn calculate_loop_lengths(words: &[u32]) -> Vec<u32> {
         }
     }
     loop_lengths
+}
+
+fn find_paired_jump_target(words: &[u32], index: u32) -> Option<u32> {
+    let at = index as usize;
+    let [auipc, jalr]: [u32; 2] = words.get(at..at + 2)?.try_into().ok()?;
+    let is_pair = auipc & 0x7F == 0x17
+        && rd(auipc) != 0
+        && jalr & 0x7F == 0x67
+        && funct3(jalr) == 0
+        && rs1(jalr) == rd(auipc);
+    let pc = ARENA_CODE_OFFSET + 4 * index;
+    let target = pc.wrapping_add(imm_u(auipc)).wrapping_add(imm_i(jalr)) & !1;
+    find_target_index(target, words.len() as u32).filter(|_| is_pair)
 }
 
 fn find_target_index(target: u32, code_len: u32) -> Option<u32> {
@@ -896,6 +932,7 @@ mod tests {
     const RANDOM_FUELS: usize = 8;
     const SPECIAL_VALUES: [u32; 5] = [0, 1, u32::MAX, 0x7FFF_FFFF, 0x8000_0000];
     const SPECIAL_IMMEDIATES: [i32; 5] = [0, 1, -1, 2047, -2048];
+    const PAIRED_AUIPC_IMMEDIATES: [u32; 4] = [0, 0, 1, 0xF_FFFF];
     const R_OPERATIONS: [Op; 18] = [
         ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND, MUL, MULH, MULHSU, MULHU, DIV, DIVU, REM,
         REMU,
@@ -1160,7 +1197,8 @@ mod tests {
                     let base = T0 + random.draw_below(5) as usize;
                     let target = random.draw_below(len + 2) as i32 - 1;
                     let offset = 4 * (target - index) + random.pick(&[0, 0, 1, 2]);
-                    words.push(u(AUIPC, base, 0));
+                    let upper = PAIRED_AUIPC_IMMEDIATES[(target & 3) as usize];
+                    words.push(u(AUIPC, base, upper));
                     words.push(i(JALR, random.draw_destination(), base, offset));
                 }
                 _ if random.draw_below(4) == 0 => words.push(draw_odd_word(random)),

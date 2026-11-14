@@ -10,7 +10,7 @@ use core::ops::{ControlFlow, Range};
 use crate::sandbox::GuestArena;
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive, ICON_CLOSE, ICON_WARNING,
+    ANCHOR_RIGHT, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive, ICON_CLOSE, ICON_NEW_VIEW,
     LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
     LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WRAP, MAX_FRAME_ARENA_SIZE,
     PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, TEXT_INPUT_HEADER_BYTES, UiElement,
@@ -1299,7 +1299,7 @@ impl LayoutSolver {
         let text = self.get_element_text(index);
         !text.is_empty()
             && !self.scratch[index].no_select
-            && !text.starts_with(|ch| (ICON_CLOSE..=ICON_WARNING).contains(&ch))
+            && !text.starts_with(|ch| (ICON_CLOSE..=ICON_NEW_VIEW).contains(&ch))
     }
 
     fn is_no_select_at(&self, mouse_x: i32, mouse_y: i32) -> bool {

@@ -7,18 +7,23 @@ use crate::pages::HostPage;
 use crate::text_edit::TextEdit;
 use crate::view::View;
 
+pub(super) const MAX_VIEWS: usize = 4;
 const DIVIDER_SCALE: i64 = 10_000;
 const DIVIDER_CENTER: u16 = 5_000;
+const THREE_COLUMN_DIVIDERS: [u16; 2] = [3_333, 6_667];
+const DIVIDER_STEP: u16 = 500;
 const MIN_PANE_PX: i32 = 160;
 
 pub(super) struct Tab {
     pub(super) serial: u32,
     pub(super) views: Vec<View>,
-    pub(super) split: SplitLayout,
     pub(super) active_view: usize,
     pub(super) open_error: Option<String>,
     pub(super) address_draft: Option<TextEdit>,
+    two_split: TwoSplit,
+    three_split: ThreeSplit,
     dividers: [u16; 2],
+    three_col_dividers: [u16; 2],
 }
 
 impl Tab {
@@ -26,11 +31,13 @@ impl Tab {
         Self {
             serial,
             views: vec![view],
-            split: SplitLayout::Single,
             active_view: 0,
             open_error: None,
             address_draft: None,
+            two_split: TwoSplit::Columns,
+            three_split: ThreeSplit::LeftMain,
             dividers: [DIVIDER_CENTER; 2],
+            three_col_dividers: THREE_COLUMN_DIVIDERS,
         }
     }
 
@@ -39,57 +46,71 @@ impl Tab {
     }
 
     pub(super) fn calculate_pane_rects(&self, area: ClipRect) -> [ClipRect; 4] {
-        let [divider_x, divider_y] = self.dividers;
-        let cut_x = area.min_x + calculate_cut(area.max_x - area.min_x, divider_x);
-        let cut_y = area.min_y + calculate_cut(area.max_y - area.min_y, divider_y);
+        let [cut_x, cut_y] = self.calculate_cuts(area);
+        let [left, right] = split_x(area, cut_x);
+        let [top, bottom] = split_y(area, cut_y);
+        let [top_left, top_right] = split_x(top, cut_x);
+        let [bottom_left, bottom_right] = split_x(bottom, cut_x);
         let empty = ClipRect::default();
-        match self.split {
-            SplitLayout::Single => [area, empty, empty, empty],
-            SplitLayout::Columns => [
-                ClipRect {
-                    max_x: cut_x,
-                    ..area
-                },
-                ClipRect {
-                    min_x: cut_x,
-                    ..area
-                },
-                empty,
-                empty,
-            ],
-            SplitLayout::Rows => [
-                ClipRect {
-                    max_y: cut_y,
-                    ..area
-                },
-                ClipRect {
-                    min_y: cut_y,
-                    ..area
-                },
-                empty,
-                empty,
-            ],
-            SplitLayout::Grid2x2 => [
-                ClipRect {
-                    max_x: cut_x,
-                    max_y: cut_y,
-                    ..area
-                },
-                ClipRect {
-                    min_x: cut_x,
-                    max_y: cut_y,
-                    ..area
-                },
-                ClipRect {
-                    max_x: cut_x,
-                    min_y: cut_y,
-                    ..area
-                },
-                ClipRect {
-                    min_x: cut_x,
-                    min_y: cut_y,
-                    ..area
-                },
+        match (self.views.len(), self.two_split, self.three_split) {
+            (1, ..) => [area, empty, empty, empty],
+            (2, TwoSplit::Columns, _) => [left, right, empty, empty],
+            (2, TwoSplit::Rows, _) => [top, bottom, empty, empty],
+            (3, _, ThreeSplit::LeftMain) => [left, top_right, bottom_right, empty],
+            (3, _, ThreeSplit::RightMain) => [top_left, bottom_left, right, empty],
+            (3, _, ThreeSplit::TopMain) => [top, bottom_left, bottom_right, empty],
+            (3, _, ThreeSplit::BottomMain) => [top_left, top_right, bottom, empty],
+            (3, _, ThreeSplit::ThreeColumns) => {
+                let [cut_0, cut_1] = self.calculate_column_cuts(area);
+                let [first, rest] = split_x(area, cut_0);
+                let [second, third] = split_x(rest, cut_1);
+                [first, second, third, empty]
+            }
+            _ => [top_left, top_right, bottom_left, bottom_right],
+        }
+    }
+
+    pub(super) fn calculate_dividers(&self, area: ClipRect) -> [Option<ClipRect>; 4] {
+        let [cut_x, cut_y] = self.calculate_cuts(area);
+        let [left, right] = split_x(area, cut_x);
+        let [top, bottom] = split_y(area, cut_y);
+        let line_x = |span: ClipRect| {
+            Some(ClipRect {
+                min_x: cut_x,
+                max_x: cut_x,
+                ..span
+            })
+        };
+        let line_y = |span: ClipRect| {
+            Some(ClipRect {
+                min_y: cut_y,
+                max_y: cut_y,
+                ..span
+            })
+        };
+        match (self.views.len(), self.two_split, self.three_split) {
+            (1, ..) => [None; 4],
+            (2, TwoSplit::Columns, _) => [line_x(area), None, None, None],
+            (2, TwoSplit::Rows, _) => [None, line_y(area), None, None],
+            (3, _, ThreeSplit::LeftMain) => [line_x(area), line_y(right), None, None],
+            (3, _, ThreeSplit::RightMain) => [line_x(area), line_y(left), None, None],
+            (3, _, ThreeSplit::TopMain) => [line_x(bottom), line_y(area), None, None],
+            (3, _, ThreeSplit::BottomMain) => [line_x(top), line_y(area), None, None],
+            (3, _, ThreeSplit::ThreeColumns) => {
+                let [line_0, line_1] = self.calculate_column_cuts(area).map(|cut| {
+                    Some(ClipRect {
+                        min_x: cut,
+                        max_x: cut,
+                        ..area
+                    })
+                });
+                [line_0, None, line_1, None]
+            }
+            _ => [
+                line_x(area),
+                line_y(area),
+                None,
+                line_y(area).and_then(line_x),
             ],
         }
     }
@@ -101,145 +122,267 @@ impl Tab {
             .position(|rect| rect.contains(mouse_x, mouse_y))
     }
 
-    pub(super) fn cycle_split(&mut self) -> &'static [usize] {
-        self.split = self.split.cycle();
-        match self.split {
-            SplitLayout::Single => {
-                let kept = self.views.swap_remove(self.active_view);
-                self.views.clear();
-                self.views.push(kept);
-                self.active_view = 0;
-                &[]
-            }
-            SplitLayout::Columns => {
-                self.views.push(View::from_page(HostPage::Home));
-                self.active_view = 1;
-                &[1]
-            }
-            SplitLayout::Rows => &[],
-            SplitLayout::Grid2x2 => {
-                self.views.insert(1, View::from_page(HostPage::Home));
-                self.views.push(View::from_page(HostPage::Home));
-                self.active_view = 1;
-                &[1, 3]
-            }
+    pub(super) fn add_view(&mut self) -> Option<usize> {
+        if self.views.len() == MAX_VIEWS {
+            return None;
+        }
+        self.views.push(View::from_page(HostPage::Home));
+        Some(self.views.len() - 1)
+    }
+
+    pub(super) fn remove_view(&mut self, index: usize) {
+        self.views.remove(index);
+        if index < self.active_view || self.active_view == self.views.len() {
+            self.active_view -= 1;
         }
     }
 
-    pub(super) fn grow_split(&mut self) -> &'static [usize] {
-        match self.split {
-            SplitLayout::Single => {
-                self.split = SplitLayout::Columns;
-                self.views.push(View::from_page(HostPage::Home));
-                &[1]
-            }
-            SplitLayout::Columns => {
-                self.split = SplitLayout::Grid2x2;
-                self.views.push(View::from_page(HostPage::Home));
-                self.views.push(View::from_page(HostPage::Home));
-                &[2, 3]
-            }
-            SplitLayout::Rows => {
-                self.split = SplitLayout::Grid2x2;
-                self.views.insert(1, View::from_page(HostPage::Home));
-                self.views.push(View::from_page(HostPage::Home));
-                if self.active_view == 1 {
-                    self.active_view = 2;
-                }
-                &[1, 3]
-            }
-            SplitLayout::Grid2x2 => &[],
+    pub(super) fn cycle_split(&mut self) {
+        match self.views.len() {
+            2 => self.two_split = self.two_split.cycle(),
+            3 => self.three_split = self.three_split.cycle(),
+            _ => {}
         }
     }
 
-    pub(super) fn move_divider(
-        &mut self,
-        slot: usize,
-        start: i32,
-        end: i32,
-        position: i32,
-    ) -> bool {
-        let Some(divider) = calculate_divider(start, end, position) else {
+    pub(super) fn move_divider(&mut self, slot: usize, area: ClipRect, pointer: [i32; 2]) -> bool {
+        let [pointer_x, pointer_y] = pointer;
+        let span_x = [area.min_x, area.max_x];
+        let span_y = [area.min_y, area.max_y];
+        let [cut_0, cut_1] = self.calculate_column_cuts(area);
+        let is_three_columns = self.is_three_columns();
+        let (target, divider) = match slot {
+            0 if is_three_columns => (
+                &mut self.three_col_dividers[0],
+                calculate_divider(span_x, [area.min_x, cut_1], pointer_x),
+            ),
+            0 => (
+                &mut self.dividers[0],
+                calculate_divider(span_x, span_x, pointer_x),
+            ),
+            1 => (
+                &mut self.dividers[1],
+                calculate_divider(span_y, span_y, pointer_y),
+            ),
+            _ => (
+                &mut self.three_col_dividers[1],
+                calculate_divider(span_x, [cut_0, area.max_x], pointer_x),
+            ),
+        };
+        divider.is_some_and(|divider| mem::replace(target, divider) != divider)
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(super) fn step_divider(&mut self, area: ClipRect, direction: [i32; 2]) -> bool {
+        let [direction_x, direction_y] = direction;
+        let slot = if direction_y != 0 {
+            1
+        } else if self.is_three_columns() && self.active_view > 0 {
+            2
+        } else {
+            0
+        };
+        let Some(line) = self.calculate_dividers(area)[slot] else {
             return false;
         };
-        mem::replace(&mut self.dividers[slot], divider) != divider
+        let step_x = calculate_cut(0, area.max_x - area.min_x, DIVIDER_STEP);
+        let step_y = calculate_cut(0, area.max_y - area.min_y, DIVIDER_STEP);
+        let target = [
+            line.min_x + direction_x * step_x,
+            line.min_y + direction_y * step_y,
+        ];
+        self.move_divider(slot, area, target)
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(super) fn reset_dividers(&mut self) -> bool {
+        let (dividers, centered) = if self.is_three_columns() {
+            (&mut self.three_col_dividers, THREE_COLUMN_DIVIDERS)
+        } else {
+            (&mut self.dividers, [DIVIDER_CENTER; 2])
+        };
+        mem::replace(dividers, centered) != centered
+    }
+
+    fn calculate_cuts(&self, area: ClipRect) -> [i32; 2] {
+        let [divider_x, divider_y] = self.dividers;
+        [
+            calculate_cut(area.min_x, area.max_x, divider_x),
+            calculate_cut(area.min_y, area.max_y, divider_y),
+        ]
+    }
+
+    fn calculate_column_cuts(&self, area: ClipRect) -> [i32; 2] {
+        self.three_col_dividers
+            .map(|divider| calculate_cut(area.min_x, area.max_x, divider))
+    }
+
+    fn is_three_columns(&self) -> bool {
+        self.views.len() == 3 && matches!(self.three_split, ThreeSplit::ThreeColumns)
     }
 }
 
 #[derive(Copy, Clone)]
-pub(super) enum SplitLayout {
-    Single,
+enum TwoSplit {
     Columns,
     Rows,
-    Grid2x2,
 }
 
-impl SplitLayout {
-    pub(super) fn has_cut_x(self) -> bool {
-        matches!(self, Self::Columns | Self::Grid2x2)
-    }
-
-    pub(super) fn has_cut_y(self) -> bool {
-        matches!(self, Self::Rows | Self::Grid2x2)
-    }
-
+impl TwoSplit {
     fn cycle(self) -> Self {
         match self {
-            Self::Single => Self::Columns,
             Self::Columns => Self::Rows,
-            Self::Rows => Self::Grid2x2,
-            Self::Grid2x2 => Self::Single,
+            Self::Rows => Self::Columns,
         }
     }
 }
 
-fn calculate_cut(length: i32, divider: u16) -> i32 {
-    (i64::from(length.max(0)) * i64::from(divider) / DIVIDER_SCALE) as i32
+#[derive(Copy, Clone)]
+enum ThreeSplit {
+    LeftMain,
+    RightMain,
+    TopMain,
+    BottomMain,
+    ThreeColumns,
+}
+
+impl ThreeSplit {
+    fn cycle(self) -> Self {
+        match self {
+            Self::LeftMain => Self::RightMain,
+            Self::RightMain => Self::TopMain,
+            Self::TopMain => Self::BottomMain,
+            Self::BottomMain => Self::ThreeColumns,
+            Self::ThreeColumns => Self::LeftMain,
+        }
+    }
+}
+
+fn calculate_cut(start: i32, end: i32, divider: u16) -> i32 {
+    start + (i64::from((end - start).max(0)) * i64::from(divider) / DIVIDER_SCALE) as i32
 }
 
 // @INVARIANT The fraction rounds up because calculate_cut floors, so the cut lands on the pointer and a clamped pane keeps MIN_PANE_PX
-fn calculate_divider(start: i32, end: i32, position: i32) -> Option<u16> {
-    let length = end - start;
-    if length < 2 * MIN_PANE_PX {
+fn calculate_divider(span: [i32; 2], room: [i32; 2], position: i32) -> Option<u16> {
+    let [start, end] = span;
+    let [low, high] = room;
+    if high - low < 2 * MIN_PANE_PX {
         return None;
     }
-    let offset = i64::from((position - start).clamp(MIN_PANE_PX, length - MIN_PANE_PX));
-    let length = i64::from(length);
+    let offset = i64::from(position.clamp(low + MIN_PANE_PX, high - MIN_PANE_PX) - start);
+    let length = i64::from(end - start);
     Some(((offset * DIVIDER_SCALE + length - 1) / length) as u16)
+}
+
+fn split_x(rect: ClipRect, x: i32) -> [ClipRect; 2] {
+    [ClipRect { max_x: x, ..rect }, ClipRect { min_x: x, ..rect }]
+}
+
+fn split_y(rect: ClipRect, y: i32) -> [ClipRect; 2] {
+    [ClipRect { max_y: y, ..rect }, ClipRect { min_y: y, ..rect }]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Catches a cut that ignores the 36 px bar, panes that overlap or leave a gap at the cut, and a dragged divider that leaves a pane narrower than 160 px.
-    #[test]
-    fn a_grid_splits_the_body_below_the_bar_into_four_touching_panes() {
-        let mut tab = Tab::new(0, View::from_page(HostPage::Home));
-        while tab.views.len() < 4 {
-            tab.cycle_split();
-        }
-        let body = ClipRect::from_viewport(0, 36, 1280, 800 - 36);
-        let pane = |min_x, min_y, max_x, max_y| ClipRect {
-            min_x,
-            min_y,
-            max_x,
-            max_y,
-        };
-        assert_eq!(
-            tab.calculate_pane_rects(body),
-            [
-                pane(0, 36, 640, 418),
-                pane(640, 36, 1280, 418),
-                pane(0, 418, 640, 800),
-                pane(640, 418, 1280, 800),
-            ]
-        );
-        assert_eq!(tab.find_view_at(body, 900, 600), Some(3));
+    const THREE_SPLITS: [ThreeSplit; 5] = [
+        ThreeSplit::LeftMain,
+        ThreeSplit::RightMain,
+        ThreeSplit::TopMain,
+        ThreeSplit::BottomMain,
+        ThreeSplit::ThreeColumns,
+    ];
 
-        tab.move_divider(0, body.min_x, body.max_x, 10);
-        assert_eq!(tab.calculate_pane_rects(body)[0].max_x, 160);
-        tab.move_divider(0, body.min_x, body.max_x, 1270);
-        assert_eq!(tab.calculate_pane_rects(body)[0].max_x, 1280 - 160);
+    // Catches panes that overlap, leave a gap or spill past the body below the 36 px bar for any count of Views and any layout of three, and a divider that runs over a pane, stops short of a pane edge or meets the other in a cross outside the grid.
+    #[test]
+    fn every_layout_tiles_the_body_and_its_dividers_cover_exactly_the_inner_pane_edges() {
+        let body = ClipRect::from_viewport(0, 36, 1280, 800 - 36);
+        let overlaps = |a: ClipRect, b: ClipRect| {
+            a.min_x < b.max_x && b.min_x < a.max_x && a.min_y < b.max_y && b.min_y < a.max_y
+        };
+        let calculate_area =
+            |rect: ClipRect| i64::from(rect.get_width()) * i64::from(rect.get_height());
+        let calculate_perimeter =
+            |rect: ClipRect| 2 * (i64::from(rect.get_width()) + i64::from(rect.get_height()));
+        let mut tab = Tab::new(0, View::from_page(HostPage::Home));
+        for count in 1..=MAX_VIEWS {
+            while tab.views.len() < count {
+                tab.add_view();
+            }
+            for two_split in [TwoSplit::Columns, TwoSplit::Rows] {
+                for three_split in THREE_SPLITS {
+                    tab.two_split = two_split;
+                    tab.three_split = three_split;
+                    let rects = tab.calculate_pane_rects(body);
+                    let panes = &rects[..count];
+                    for (index, &pane) in panes.iter().enumerate() {
+                        assert_eq!(pane.intersect(body), pane);
+                        assert!(
+                            panes[index + 1..]
+                                .iter()
+                                .all(|&other| !overlaps(pane, other))
+                        );
+                    }
+                    let covered: i64 = panes.iter().map(|&pane| calculate_area(pane)).sum();
+                    assert_eq!(covered, calculate_area(body), "{count} views");
+
+                    let dividers = tab.calculate_dividers(body);
+                    let lines: Vec<ClipRect> = dividers[..3].iter().flatten().copied().collect();
+                    assert_eq!(lines.len(), (count - 1).min(2));
+                    assert_eq!(dividers[3].is_some(), count == MAX_VIEWS);
+                    for &line in &lines {
+                        assert!(panes.iter().all(|&pane| !overlaps(line, pane)), "{line:?}");
+                    }
+                    let perimeters: i64 = panes.iter().map(|&pane| calculate_perimeter(pane)).sum();
+                    let drawn: i64 = lines.iter().map(|&line| calculate_perimeter(line)).sum();
+                    assert_eq!(
+                        drawn,
+                        perimeters - calculate_perimeter(body),
+                        "{count} views"
+                    );
+                }
+            }
+        }
+    }
+
+    // Catches a drag or a step of either cut of ThreeColumns that leaves a column narrower than 160 px, a step from View 2 that moves the left cut, and a reset that leaves the columns where they were moved.
+    #[test]
+    fn three_columns_keep_every_column_at_least_160_px_under_drags_steps_and_a_reset() {
+        let body = ClipRect::from_viewport(0, 36, 1280, 800 - 36);
+        let mut tab = Tab::new(0, View::from_page(HostPage::Home));
+        tab.add_view();
+        tab.add_view();
+        tab.three_split = ThreeSplit::ThreeColumns;
+        let read_widths = |tab: &Tab| {
+            let panes = tab.calculate_pane_rects(body);
+            [0, 1, 2].map(|index| panes[index].max_x - panes[index].min_x)
+        };
+        let step_right = |tab: &mut Tab| {
+            for _ in 0..20 {
+                tab.step_divider(body, [1, 0]);
+            }
+        };
+        let centered = tab.calculate_pane_rects(body);
+
+        tab.move_divider(0, body, [body.min_x, 0]);
+        assert_eq!(read_widths(&tab)[0], MIN_PANE_PX);
+        tab.move_divider(2, body, [body.min_x, 0]);
+        assert_eq!(read_widths(&tab)[..2], [MIN_PANE_PX; 2]);
+        tab.active_view = 2;
+        step_right(&mut tab);
+        assert_eq!(
+            read_widths(&tab),
+            [MIN_PANE_PX, 1280 - 2 * MIN_PANE_PX, MIN_PANE_PX]
+        );
+        tab.active_view = 0;
+        step_right(&mut tab);
+        assert_eq!(
+            read_widths(&tab),
+            [1280 - 2 * MIN_PANE_PX, MIN_PANE_PX, MIN_PANE_PX]
+        );
+
+        assert!(tab.reset_dividers());
+        assert_eq!(tab.calculate_pane_rects(body), centered);
     }
 }

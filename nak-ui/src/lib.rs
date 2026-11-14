@@ -10,9 +10,9 @@ use core::fmt;
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
     ANCHOR_RIGHT, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CLOSE,
-    ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT, ICON_WARNING, LAYOUT_COL, LAYOUT_EXPAND_H,
-    LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER,
-    LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WRAP, TextBufferRef, UiElement,
+    ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SPLIT, ICON_WARNING, LAYOUT_COL,
+    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
+    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WRAP, TextBufferRef, UiElement,
 };
 
 pub const BADGE_FONT_SIZE: u16 = 14;
@@ -151,12 +151,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     pub fn icon_button(&mut self, id: u64, icon: char) -> Response {
-        let style = self
-            .style_button(id, Variant::Ghost)
-            .w(BUTTON_HEIGHT)
-            .pad(0)
-            .font(ICON_FONT_SIZE);
-        self.text(style, pick_icon_text(icon))
+        self.text(self.style_icon_button(id), pick_icon_text(icon))
     }
 
     pub fn kv_row(&mut self, key: &str, value: impl TextSource) {
@@ -447,6 +442,13 @@ impl<S: ElementSink> Ui<S> {
             Variant::Secondary => style.text_color(theme.text).border(theme.border, 1),
             Variant::Ghost => style.text_color(theme.text),
         }
+    }
+
+    pub fn style_icon_button(&self, id: u64) -> Style {
+        self.style_button(id, Variant::Ghost)
+            .w(BUTTON_HEIGHT)
+            .pad(0)
+            .font(ICON_FONT_SIZE)
     }
 
     pub fn style_badge(&self, tone: Tone) -> Style {
@@ -932,6 +934,19 @@ pub const fn calculate_pill_label_width(width: u16, active: bool, has_dot: bool)
     width.saturating_sub(taken)
 }
 
+pub const fn pick_icon_text(icon: char) -> &'static str {
+    match icon {
+        ICON_CLOSE => "\u{E000}",
+        ICON_MENU => "\u{E001}",
+        ICON_RELOAD => "\u{E002}",
+        ICON_SPLIT => "\u{E003}",
+        ICON_DEVTOOLS => "\u{E004}",
+        ICON_WARNING => "\u{E005}",
+        ICON_NEW_VIEW => "\u{E006}",
+        _ => "",
+    }
+}
+
 const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
     let mut i = 0;
     while i < bytes.len() {
@@ -962,18 +977,6 @@ const fn blend_opaque(base: u32, tint: u32, alpha: u8) -> u32 {
 
 fn clamp_to_u16(value: i32) -> u16 {
     u16::try_from(value.max(0)).unwrap_or(u16::MAX)
-}
-
-const fn pick_icon_text(icon: char) -> &'static str {
-    match icon {
-        ICON_CLOSE => "\u{E000}",
-        ICON_MENU => "\u{E001}",
-        ICON_RELOAD => "\u{E002}",
-        ICON_SPLIT => "\u{E003}",
-        ICON_DEVTOOLS => "\u{E004}",
-        ICON_WARNING => "\u{E005}",
-        _ => "",
-    }
 }
 
 #[cfg(test)]

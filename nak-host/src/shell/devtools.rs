@@ -752,7 +752,7 @@ mod tests {
 
     fn assert_tabs_fit(guest: View) {
         let mut tab = Tab::new(0, guest);
-        tab.cycle_split();
+        tab.add_view();
         let page = &mut tab.views[1];
         page.render(FrameContext::default(), &mut FrameTimings::default());
         let page_rect = ClipRect::from_viewport(0, 0, 600, 400);

@@ -33,13 +33,13 @@ use devtools::{
 };
 use nak_abi::{
     FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext,
-    GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT,
+    GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SPLIT,
 };
 use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, PILL_FONT_SIZE, PILL_MIN_WIDTH, Style, Theme,
-    Tone, Ui, Variant, calculate_pill_label_width, id, id_idx, with_alpha,
+    Tone, Ui, Variant, calculate_pill_label_width, id, id_idx, pick_icon_text, with_alpha,
 };
-use tab::Tab;
+use tab::{MAX_VIEWS, Tab};
 
 mod capture;
 mod devtools;
@@ -51,8 +51,9 @@ const BAR_PADDING_Y: u16 = (BAR_HEIGHT - BUTTON_HEIGHT) / 2;
 const BAR_GAP: u16 = 4;
 const REVEAL_ZONE_PX: u16 = BAR_HEIGHT / 2;
 const BAR_REVEAL_DURATION: Duration = Duration::from_millis(2500);
-const TAB_ROW_BUTTONS: u32 = 5;
-const TAB_ROW_GAPS: u32 = 6;
+const TAB_ROW_BUTTONS: u32 = 6;
+const TAB_ROW_GAPS: u32 = 7;
+const DISABLED_ALPHA: u8 = 0x60;
 const PILL_MAX_WIDTH: u32 = 220;
 const NEW_TAB_FONT_PX: u16 = 24;
 const BODY_PADDING: u16 = 8;
@@ -90,6 +91,7 @@ const TAB_CLOSE_ID_NAME: &str = "tab_close";
 const RELOAD_VIEW_ID_NAME: &str = "reload_view";
 const ADDRESS_ID_NAME: &str = "address";
 const BAR_RELOAD_ID_NAME: &str = "bar_reload";
+const VIEW_CLOSE_ID_NAME: &str = "view_close";
 const RESUME_ID_NAME: &str = "resume";
 const SCROLLBAR_ID_NAME: &str = "scrollbar";
 const MENU: u64 = id("menu");
@@ -97,12 +99,16 @@ const OPEN_ABOUT: u64 = id("open_about");
 const OPEN_LICENSES: u64 = id("open_licenses");
 const MENU_DEVTOOLS: u64 = id("menu_devtools");
 const NEW_TAB: u64 = id("new_tab");
+const NEW_VIEW: u64 = id("new_view");
 const SPLIT: u64 = id("split");
 const DEVTOOLS: u64 = id("devtools");
 const CLOSE: u64 = id("close");
 const DIVIDER_X: u64 = id("divider_x");
 const DIVIDER_Y: u64 = id("divider_y");
+const DIVIDER_X2: u64 = id("divider_x2");
 const DIVIDER_CROSS: u64 = id("divider_cross");
+// @INVARIANT The order follows the divider slots of the Tab, so the index of a band id here is its slot
+const DIVIDERS: [u64; 4] = [DIVIDER_X, DIVIDER_Y, DIVIDER_X2, DIVIDER_CROSS];
 const DISMISS_OPEN_ERROR: u64 = id("dismiss_open_error");
 const ABOUT_CLOSE: u64 = id("about_close");
 // @INVARIANT These four ids give the shell hit test a nonzero id over the window bar, the View bars, the menu and the About box, which keeps hover and clicks away from the View underneath, and no code compares them. A banner carries the id nak-ui gives every banner
@@ -710,13 +716,9 @@ impl Shell {
         } else if let Some(index) = tab.views.iter().position(View::is_home_page) {
             index
         } else {
-            let added = tab.grow_split();
-            let Some(&index) = added.first() else {
+            let Some(index) = self.add_view(window_w, window_h) else {
                 return;
             };
-            for &added_index in added {
-                self.render_view_opening_frame(added_index, window_w, window_h);
-            }
             index
         };
         self.load_into_view(index, View::open_file(path), window_w, window_h);
@@ -952,7 +954,8 @@ impl Shell {
                 self.open_tab(Ok(View::from_page(HostPage::Home)), window_w, window_h);
                 self.focus_address();
             }
-            SPLIT => self.cycle_split(window_w, window_h),
+            NEW_VIEW => self.open_new_view(window_w, window_h),
+            SPLIT => self.cycle_split(),
             DEVTOOLS | MENU_DEVTOOLS => self.devtools.visible = !self.devtools.visible,
             PRESENT_MODE => self.devtools.present_mode_requested = true,
             DISMISS_OPEN_ERROR => self.get_tab_mut().open_error = None,
@@ -973,6 +976,8 @@ impl Shell {
                     self.reload_view(index, window_w, window_h);
                 } else if let Some(index) = self.find_view_index(RELOAD_VIEW_ID_NAME, id) {
                     self.reload_view(index, window_w, window_h);
+                } else if let Some(index) = self.find_view_index(VIEW_CLOSE_ID_NAME, id) {
+                    self.close_view(index);
                 } else if let Some(index) = self.find_view_index(RESUME_ID_NAME, id) {
                     self.get_view_mut(index).resume();
                 } else {
@@ -1128,13 +1133,16 @@ impl Shell {
                 if capture_hint_w.is_some() {
                     ui.badge(CAPTURE_HINT, Tone::Info);
                 }
-                ui.icon_button(SPLIT, ICON_SPLIT);
+                let view_count = tab.views.len();
+                write_bar_button(ui, NEW_VIEW, ICON_NEW_VIEW, view_count < MAX_VIEWS);
+                let has_layouts = (2..MAX_VIEWS).contains(&view_count);
+                write_bar_button(ui, SPLIT, ICON_SPLIT, has_layouts);
                 ui.icon_button(DEVTOOLS, ICON_DEVTOOLS);
                 ui.icon_button(CLOSE, ICON_CLOSE);
             });
             write_scrollbars(ui, tab, &view_rects, scrolled_view);
             write_cells(ui, tab, &pane_rects, edited, revealed_view);
-            write_dividers(ui, tab, body_rect, &pane_rects, highlighted_divider);
+            write_dividers(ui, tab.calculate_dividers(body_rect), highlighted_divider);
             if tab.views.len() > 1 {
                 write_active_border(ui, pane_rects[tab.active_view]);
             }
@@ -1179,18 +1187,35 @@ impl Shell {
         }
     }
 
-    fn cycle_split(&mut self, window_w: u32, window_h: u32) {
-        self.devtools.inspected_element = None;
-        self.focus_field(self.get_tab().active_view, 0);
-        let added = self.get_tab_mut().cycle_split();
+    fn add_view(&mut self, window_w: u32, window_h: u32) -> Option<usize> {
+        let index = self.get_tab_mut().add_view()?;
+        self.render_view_opening_frame(index, window_w, window_h);
+        Some(index)
+    }
+
+    fn open_new_view(&mut self, window_w: u32, window_h: u32) {
+        let Some(index) = self.add_view(window_w, window_h) else {
+            return;
+        };
+        self.activate_view(index);
+        self.focus_address();
         self.revealed_view = self.find_reveal_zone_view();
-        for &index in added {
-            self.render_view_opening_frame(index, window_w, window_h);
+    }
+
+    fn cycle_split(&mut self) {
+        self.get_tab_mut().cycle_split();
+        self.revealed_view = self.find_reveal_zone_view();
+    }
+
+    fn close_view(&mut self, index: usize) {
+        if self.get_tab().views.len() == 1 {
+            return;
         }
-        if !added.is_empty() {
-            self.close_address_edit();
-            self.focus_address();
-        }
+        self.end_drag();
+        self.close_address_edit();
+        self.devtools.inspected_element = None;
+        self.get_tab_mut().remove_view(index);
+        self.revealed_view = self.find_reveal_zone_view();
     }
 
     fn record_click(&mut self, now: Instant) -> TextUnit {
@@ -1218,7 +1243,7 @@ impl Shell {
     fn press_left_button(&mut self, unit: TextUnit, window_w: u32, window_h: u32) {
         let shell_hot_id = self.find_shell_hot_id();
         self.dismiss_on_press(shell_hot_id);
-        if [DIVIDER_X, DIVIDER_Y, DIVIDER_CROSS].contains(&shell_hot_id) {
+        if DIVIDERS.contains(&shell_hot_id) {
             self.mode = Mode::Dragging(Drag::Divider(shell_hot_id));
             return;
         }
@@ -1357,12 +1382,16 @@ impl Shell {
 
     fn move_divider(&mut self, divider: u64) -> bool {
         let body = self.body_rect;
-        let mouse_x = i32::from(self.input.mouse_x);
-        let mouse_y = i32::from(self.input.mouse_y);
+        let pointer = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
         let tab = self.get_tab_mut();
-        let moved_x = divider != DIVIDER_Y && tab.move_divider(0, body.min_x, body.max_x, mouse_x);
-        let moved_y = divider != DIVIDER_X && tab.move_divider(1, body.min_y, body.max_y, mouse_y);
-        moved_x || moved_y
+        if divider == DIVIDER_CROSS {
+            let moved_x = tab.move_divider(0, body, pointer);
+            return tab.move_divider(1, body, pointer) || moved_x;
+        }
+        DIVIDERS
+            .iter()
+            .position(|&id| id == divider)
+            .is_some_and(|slot| tab.move_divider(slot, body, pointer))
     }
 
     fn start_scrollbar_drag(&mut self, view_index: usize) {
@@ -1923,7 +1952,7 @@ impl Shell {
             _ => self.shell_hot_id,
         };
         match hot_id {
-            DIVIDER_X => CursorIcon::ColResize,
+            DIVIDER_X | DIVIDER_X2 => CursorIcon::ColResize,
             DIVIDER_Y => CursorIcon::RowResize,
             DIVIDER_CROSS => CursorIcon::Move,
             _ if self.is_text_input_under_pointer() => CursorIcon::Text,
@@ -2192,20 +2221,14 @@ fn write_cells(
     edited: Option<&str>,
     revealed_view: Option<usize>,
 ) {
-    let columns = if tab.split.has_cut_x() { 2 } else { 1 };
-    let rows = tab.views.len() / columns;
-    ui.container(Style::new().col(), |ui| {
-        for row in 0..rows {
-            ui.container(Style::new().row(), |ui| {
-                for column in 0..columns {
-                    let index = row * columns + column;
-                    let edited = edited.filter(|_| index == tab.active_view);
-                    let is_revealed = revealed_view == Some(index);
-                    write_cell(ui, tab, index, rects[index], edited, is_revealed);
-                }
-            });
-        }
-    });
+    ui.node(Style::new().expand_w().expand_h());
+    for (index, &rect) in rects.iter().enumerate().take(tab.views.len()) {
+        let edited = edited.filter(|_| index == tab.active_view);
+        let is_revealed = revealed_view == Some(index);
+        ui.overlay_at(rect.min_x, rect.min_y, |ui| {
+            write_cell(ui, tab, index, rect, edited, is_revealed);
+        });
+    }
 }
 
 fn write_cell(
@@ -2231,7 +2254,7 @@ fn write_cell(
     let cell = Style::new().col().w(rect.get_width()).h(rect.get_height());
     ui.container(cell, |ui| {
         if shows_bar {
-            write_view_bar(ui, index, view, edited);
+            write_view_bar(ui, index, view, edited, tab.views.len() > 1);
         }
         if !has_banners {
             return;
@@ -2261,7 +2284,13 @@ fn write_cell(
     });
 }
 
-fn write_view_bar(ui: &mut Ui<&mut LayoutSolver>, index: usize, view: &View, edited: Option<&str>) {
+fn write_view_bar(
+    ui: &mut Ui<&mut LayoutSolver>,
+    index: usize,
+    view: &View,
+    edited: Option<&str>,
+    is_closable: bool,
+) {
     let theme = ui.theme;
     let bar = BAR_STYLE.bg(theme.bg).id(VIEW_BAR);
     let address = view.get_address();
@@ -2279,64 +2308,57 @@ fn write_view_bar(ui: &mut Ui<&mut LayoutSolver>, index: usize, view: &View, edi
         {
             ui.badge(&status, guest.pick_key_tone());
         }
+        if is_closable {
+            ui.icon_button(id_idx(VIEW_CLOSE_ID_NAME, index as u32), ICON_CLOSE);
+        }
     });
 }
 
-fn write_dividers(
-    ui: &mut Ui<&mut LayoutSolver>,
-    tab: &Tab,
-    body_rect: ClipRect,
-    rects: &[ClipRect; 4],
-    highlighted: u64,
-) {
+fn write_bar_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, icon: char, is_enabled: bool) {
+    if is_enabled {
+        ui.icon_button(id, icon);
+        return;
+    }
+    let color = with_alpha(ui.theme.text_muted, DISABLED_ALPHA);
+    let disabled = ui.style_icon_button(0).text_color(color);
+    ui.text(disabled, pick_icon_text(icon));
+}
+
+fn write_dividers(ui: &mut Ui<&mut LayoutSolver>, lines: [Option<ClipRect>; 4], highlighted: u64) {
     let theme = ui.theme;
-    let pick_line_color = |divider| {
-        if highlighted == divider || highlighted == DIVIDER_CROSS {
+    let band_offset = i32::from(DIVIDER_BAND_PX / 2);
+    for (divider, line) in DIVIDERS.into_iter().zip(lines) {
+        let Some(line) = line else {
+            continue;
+        };
+        let line_color = if highlighted == divider || highlighted == DIVIDER_CROSS {
             theme.primary
         } else {
             theme.border
+        };
+        let band = Style::new().center_main().id(divider);
+        if divider == DIVIDER_CROSS {
+            let cross = band.w(DIVIDER_BAND_PX).h(DIVIDER_BAND_PX);
+            ui.overlay_at(line.min_x - band_offset, line.min_y - band_offset, |ui| {
+                ui.node(cross);
+            });
+        } else if line.min_x == line.max_x {
+            let band = band.row().w(DIVIDER_BAND_PX).h(line.get_height());
+            ui.overlay_at(line.min_x - band_offset, line.min_y, |ui| {
+                ui.container(band, |ui| {
+                    let line = Style::new().w(DIVIDER_LINE_PX).expand_h().bg(line_color);
+                    ui.node(line);
+                });
+            });
+        } else {
+            let band = band.col().w(line.get_width()).h(DIVIDER_BAND_PX);
+            ui.overlay_at(line.min_x, line.min_y - band_offset, |ui| {
+                ui.container(band, |ui| {
+                    let line = Style::new().h(DIVIDER_LINE_PX).expand_w().bg(line_color);
+                    ui.node(line);
+                });
+            });
         }
-    };
-    let band_offset = i32::from(DIVIDER_BAND_PX / 2);
-    if tab.split.has_cut_x() {
-        let line_color = pick_line_color(DIVIDER_X);
-        ui.overlay_at(rects[0].max_x - band_offset, body_rect.min_y, |ui| {
-            let band = Style::new()
-                .row()
-                .center_main()
-                .w(DIVIDER_BAND_PX)
-                .h(body_rect.get_height())
-                .id(DIVIDER_X);
-            ui.container(band, |ui| {
-                let line = Style::new().w(DIVIDER_LINE_PX).expand_h().bg(line_color);
-                ui.node(line);
-            });
-        });
-    }
-    if tab.split.has_cut_y() {
-        let line_color = pick_line_color(DIVIDER_Y);
-        ui.overlay_at(body_rect.min_x, rects[0].max_y - band_offset, |ui| {
-            let band = Style::new()
-                .col()
-                .center_main()
-                .w(body_rect.get_width())
-                .h(DIVIDER_BAND_PX)
-                .id(DIVIDER_Y);
-            ui.container(band, |ui| {
-                let line = Style::new().h(DIVIDER_LINE_PX).expand_w().bg(line_color);
-                ui.node(line);
-            });
-        });
-    }
-    if tab.split.has_cut_x() && tab.split.has_cut_y() {
-        let cross = Style::new()
-            .w(DIVIDER_BAND_PX)
-            .h(DIVIDER_BAND_PX)
-            .id(DIVIDER_CROSS);
-        let [cross_x, cross_y] = [rects[0].max_x - band_offset, rects[0].max_y - band_offset];
-        ui.overlay_at(cross_x, cross_y, |ui| {
-            ui.node(cross);
-        });
     }
 }
 
@@ -2477,7 +2499,6 @@ mod tests {
     use std::process;
     use std::thread;
 
-    use super::tab::SplitLayout;
     use super::*;
     use crate::atlas::PIXELS;
     use crate::fetch::{FetchedBody, LoadError, LoadTimings};
@@ -2570,7 +2591,7 @@ mod tests {
         let mut atlas = vec![0u8; 4096];
         let atlas_dynamic_base = PIXELS.len().next_multiple_of(4) as u32;
         for _ in 0..3 {
-            shell.apply_shell_action(SPLIT, 1280, 800);
+            shell.apply_shell_action(NEW_VIEW, 1280, 800);
         }
         let mut draw = |shell: &mut Shell| {
             let mut slot = FrameSlot {
@@ -2618,7 +2639,7 @@ mod tests {
     fn a_picture_past_a_full_dynamic_atlas_is_dropped_and_drawn_once_the_atlas_has_room() {
         let files = GuestFiles::write("full_atlas", 1);
         let mut shell = open_workspace_guest(&files, "showcase");
-        shell.apply_shell_action(SPLIT, 1280, 800);
+        shell.apply_shell_action(NEW_VIEW, 1280, 800);
         let showcase = View::open_file(&files.paths[0]).unwrap();
         shell.load_into_view(1, Ok(showcase), 1280, 800);
         let mut buffers = FrameBuffers::new();
@@ -3092,26 +3113,23 @@ mod tests {
         assert_eq!(collect_addresses(&shell), [files.get_address(1)]);
     }
 
-    // Catches a further file of a drop that replaces the guest the first one loaded, and a grow from Columns that moves the right pane off the top right of the grid.
+    // Catches a further file of a drop that replaces the guest the first one loaded, and a drop that opens a home pane no file fills.
     #[test]
-    fn three_files_dropped_on_a_single_guest_grow_the_split_to_columns_and_then_to_a_grid() {
+    fn three_files_dropped_on_a_single_guest_open_one_view_each() {
         let files = GuestFiles::write("single_guest", 4);
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
         drop_files(&mut shell, 640.0, 400.0, &files.paths[1..3]);
-        assert!(matches!(shell.get_tab().split, SplitLayout::Columns));
         assert_eq!(
             collect_addresses(&shell),
             [files.get_address(1), files.get_address(2)]
         );
         shell.open_dropped_file(&files.paths[3], 1280, 800);
-        assert!(matches!(shell.get_tab().split, SplitLayout::Grid2x2));
         assert_eq!(
             collect_addresses(&shell),
             [
                 files.get_address(1),
                 files.get_address(2),
                 files.get_address(3),
-                HostPage::Home.get_address(),
             ]
         );
         assert_eq!(shell.get_tab().active_view, 0);
@@ -3136,20 +3154,18 @@ mod tests {
         }
     }
 
-    // Catches a second file that grows the split while a home pane is still free, and a third that replaces a guest.
+    // Catches a second file that adds a View while a home pane is still free, and a third that replaces a guest.
     #[test]
-    fn three_files_dropped_on_the_guest_of_columns_fill_the_home_pane_before_the_grid_grows() {
+    fn three_files_dropped_on_the_guest_of_columns_fill_the_home_pane_before_a_view_is_added() {
         let files = GuestFiles::write("columns_guest", 4);
         let mut shell = open_guest_beside_home(&files);
         drop_files(&mut shell, 300.0, 400.0, &files.paths[1..]);
-        assert!(matches!(shell.get_tab().split, SplitLayout::Grid2x2));
         assert_eq!(
             collect_addresses(&shell),
             [
                 files.get_address(1),
                 files.get_address(2),
                 files.get_address(3),
-                HostPage::Home.get_address(),
             ]
         );
     }
@@ -3214,14 +3230,14 @@ mod tests {
         assert_eq!(shell.active, 3);
     }
 
-    // Catches a split that leaves the new pane with no address field on screen, an edit that stays on the first pane, and an Enter that loads into a pane other than the one the address was typed in.
+    // Catches a new View that leaves its pane with no address field on screen, an edit that stays on the first pane, and an Enter that loads into a pane other than the one the address was typed in.
     #[test]
-    fn a_split_opens_the_new_pane_with_its_address_in_edit_and_enter_loads_into_it() {
+    fn a_new_view_opens_with_its_address_in_edit_and_enter_loads_into_it() {
         let files = GuestFiles::write("split_address", 2);
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
         let mut frame = FrameBuffers::new();
         shell.render_opening_frame(1280, 800);
-        shell.apply_shell_action(SPLIT, 1280, 800);
+        shell.apply_shell_action(NEW_VIEW, 1280, 800);
         frame.draw(&mut shell);
         assert_eq!(shell.get_tab().active_view, 1);
         assert!(shell.get_address_edit().is_some());
@@ -3246,7 +3262,7 @@ mod tests {
         let mut shell = Shell::new(View::from_page(HostPage::Licenses));
         let mut frame = FrameBuffers::new();
         shell.render_opening_frame(1280, 800);
-        shell.apply_shell_action(SPLIT, 1280, 800);
+        shell.apply_shell_action(NEW_VIEW, 1280, 800);
         frame.draw(&mut shell);
         let top = f64::from(shell.body_rect.min_y);
         let address = id_idx(ADDRESS_ID_NAME, 0);
@@ -3272,7 +3288,7 @@ mod tests {
         let mut shell = Shell::new(View::from_page(HostPage::Home));
         let mut frame = FrameBuffers::new();
         shell.render_opening_frame(1280, 800);
-        shell.apply_shell_action(SPLIT, 1280, 800);
+        shell.apply_shell_action(NEW_VIEW, 1280, 800);
         shell.get_address_edit_mut().unwrap().insert("typed");
         frame.draw(&mut shell);
         let rect = find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).unwrap();
@@ -3432,7 +3448,7 @@ mod tests {
     fn a_failed_drop_on_another_pane_leaves_no_typed_text_in_its_bar() {
         let mut shell = Shell::new(View::from_page(HostPage::Home));
         shell.render_opening_frame(1280, 800);
-        shell.apply_shell_action(SPLIT, 1280, 800);
+        shell.apply_shell_action(NEW_VIEW, 1280, 800);
         shell.get_address_edit_mut().unwrap().insert("typed");
         let missing = env::temp_dir().join(format!("nak-drop-{}-missing.nak", process::id()));
         drop_files(&mut shell, 300.0, 400.0, &[missing]);
@@ -3447,7 +3463,7 @@ mod tests {
         let mut shell = Shell::new(View::from_page(HostPage::Licenses));
         let mut frame = FrameBuffers::new();
         shell.render_opening_frame(1280, 800);
-        shell.apply_shell_action(SPLIT, 1280, 800);
+        shell.apply_shell_action(NEW_VIEW, 1280, 800);
         frame.draw(&mut shell);
         let panes = shell.get_tab().calculate_pane_rects(shell.body_rect);
         let bar_h = i32::from(BAR_HEIGHT);
@@ -3690,7 +3706,7 @@ mod tests {
         assert!(shell.get_capture().is_none());
 
         let mut shell = open_workspace_guest(&files, "keys");
-        shell.apply_shell_action(SPLIT, 1280, 800);
+        shell.apply_shell_action(NEW_VIEW, 1280, 800);
         shell.load_into_view(1, View::open_file(&files.paths[0]), 1280, 800);
         buffers.draw(&mut shell);
         click_view_element(&mut shell, &mut buffers, INPUT_LINE);
@@ -3988,7 +4004,7 @@ mod tests {
         let unverified = "nak://127.0.0.1:65535/unverified_guest_with_a_long_name.nak";
         let mut shell = Shell::new(open_remote_guest(&verified));
         shell.render_opening_frame(1280, 800);
-        shell.apply_shell_action(SPLIT, 1280, 800);
+        shell.apply_shell_action(NEW_VIEW, 1280, 800);
         shell.load_into_view(1, Ok(open_remote_guest(unverified)), 1280, 800);
         let mut buffers = FrameBuffers::new();
         buffers.draw(&mut shell);
@@ -4005,7 +4021,6 @@ mod tests {
 
         let tab = shell.get_tab_mut();
         tab.views.truncate(1);
-        tab.split = SplitLayout::Single;
         tab.active_view = 0;
         buffers.draw(&mut shell);
         let pill = find_pill(&shell);
@@ -4132,7 +4147,6 @@ mod tests {
         let mut shell = open_licenses_panes(1);
         buffers.draw(&mut shell);
         let left = shell.calculate_view_rects()[0];
-        assert!(shell.get_tab().split.has_cut_x());
         assert_eq!(
             shell
                 .shell_solver
@@ -4331,15 +4345,15 @@ mod tests {
 
     fn open_guest_beside_home(files: &GuestFiles) -> Shell {
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
-        shell.apply_shell_action(SPLIT, 1280, 800);
+        shell.apply_shell_action(NEW_VIEW, 1280, 800);
         shell
     }
 
-    fn open_licenses_panes(splits: usize) -> Shell {
+    fn open_licenses_panes(added_views: usize) -> Shell {
         let mut shell = Shell::new(View::from_page(HostPage::Licenses));
         shell.render_opening_frame(1280, 800);
-        for _ in 0..splits {
-            shell.apply_shell_action(SPLIT, 1280, 800);
+        for _ in 0..added_views {
+            shell.apply_shell_action(NEW_VIEW, 1280, 800);
         }
         for index in 0..shell.get_tab().views.len() {
             let licenses = View::from_page(HostPage::Licenses);
@@ -4379,7 +4393,7 @@ mod tests {
         shell.apply_shell_action(NEW_TAB, 1280, 800);
         let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
         shell.apply_shell_action(first_tab, 1280, 800);
-        shell.apply_shell_action(SPLIT, 1280, 800);
+        shell.apply_shell_action(NEW_VIEW, 1280, 800);
         buffers.draw(&mut shell);
         click_at(&mut shell, buffers, 320, 400);
         apply_key(&mut shell, KeyCode::KeyW, true);

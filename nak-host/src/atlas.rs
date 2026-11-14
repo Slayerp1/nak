@@ -113,7 +113,7 @@ fn calculate_slot(ch: char) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nak_abi::{ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT, ICON_WARNING};
+    use nak_abi::{ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SPLIT, ICON_WARNING};
 
     fn get_entry(size_index: usize, slot: usize, phase: usize) -> GlyphMetrics {
         GLYPHS[(size_index * SLOT_COUNT + slot) * PHASE_COUNT + phase]
@@ -248,6 +248,7 @@ mod tests {
             ICON_SPLIT,
             ICON_DEVTOOLS,
             ICON_WARNING,
+            ICON_NEW_VIEW,
         ] {
             for phase in 0..PHASE_COUNT as u8 {
                 let metrics = atlas.glyph_metrics(icon, 16, phase);

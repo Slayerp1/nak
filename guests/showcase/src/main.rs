@@ -4,8 +4,8 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use nak_sdk::{
-    FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT, ICON_WARNING,
-    Style, TextBuffer, Tone, Ui, Variant, id, id_idx, nak_main,
+    FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SPLIT,
+    ICON_WARNING, Style, TextBuffer, Tone, Ui, Variant, id, id_idx, nak_main,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -16,13 +16,14 @@ const CONTROLS: u32 = 1;
 const TELEMETRY: u32 = 2;
 const MASONRY: u32 = 3;
 const ICON_ID_NAME: &str = "icon";
-const ICONS: [char; 6] = [
+const ICONS: [char; 7] = [
     ICON_CLOSE,
     ICON_MENU,
     ICON_RELOAD,
     ICON_SPLIT,
     ICON_DEVTOOLS,
     ICON_WARNING,
+    ICON_NEW_VIEW,
 ];
 const PRIMARY: u64 = id("primary");
 const SECONDARY: u64 = id("secondary");

@@ -176,6 +176,7 @@ unsafe extern "C" {
     static mut gamestate: c_int;
     static mut wipegamestate: c_int;
     static mut demoplayback: c_uint;
+    static mut advancedemo: c_uint;
     static mut usergame: c_uint;
     static mut singletics: c_uint;
     static mut gametic: c_int;
@@ -346,7 +347,11 @@ unsafe fn advance_game(game: &mut Game, frame: &FrameContext) -> Option<()> {
         }
         mem::swap(&mut game.due_keyups, &mut game.pending_keyups);
         run_doom(TryRunTics)?;
-        if demoplayback == 0 {
+        // @INVARIANT A demo that ran to its end sets advancedemo, and the next RunTic would clear the deferred demo and show the next page, so a running Timedemo takes the advance back and replays the first demo until Stop
+        if demoplayback == 0 && advancedemo != 0 && game.timedemo.is_some() {
+            advancedemo = 0;
+            G_DeferedPlayDemo(FIRST_DEMO.as_ptr().cast_mut());
+        } else if demoplayback == 0 {
             end_timedemo(game, frame.timestamp_us);
         }
         // @INVARIANT A tic that opened a file saved, loaded or listed the saved games, and its drawing waits for the next render so the two costs never share one fuel budget

@@ -28,7 +28,7 @@ use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_rang
 use crate::view::{BarReveal, FrameTimings, Guest, View, calculate_elapsed_us};
 use capture::Capture;
 use devtools::{
-    DEVTOOLS_TABS, DevTools, DevToolsTab, InspectedElement, PRESENT_MODE, write_devtools,
+    DEVTOOLS_TABS, DevTools, DevToolsTab, ENGINE, InspectedElement, PRESENT_MODE, write_devtools,
     write_inspector_boxes,
 };
 use nak_abi::{
@@ -978,6 +978,12 @@ impl Shell {
             OPEN_IN_NEW_VIEW => self.open_view_copy(true, window_w, window_h),
             DEVTOOLS | MENU_DEVTOOLS => self.devtools.visible = !self.devtools.visible,
             PRESENT_MODE => self.devtools.present_mode_requested = true,
+            ENGINE => {
+                let index = self.get_tab().active_view;
+                self.get_view_mut(index).switch_engine();
+                self.devtools.timing_window.forget_last_frame();
+                self.render_view_opening_frame(index, window_w, window_h);
+            }
             DISMISS_OPEN_ERROR => self.get_tab_mut().open_error = None,
             ABOUT_CLOSE => self.about_visible = false,
             CLOSE => self.exit_requested = true,
@@ -2981,7 +2987,7 @@ mod tests {
         assert!(shell.get_view(0).input.selection.is_none());
         let shell_selection = shell.shell_selection.unwrap();
         let selected_row_text = shell.shell_solver.collect_selected_text(shell_selection);
-        assert_eq!(selected_row_text.as_deref(), Some("guest"));
+        assert_eq!(selected_row_text.as_deref(), Some("engine"));
 
         let on_row =
             PhysicalPosition::new(f64::from(devtools_row.x), f64::from(devtools_row.y + 4));

@@ -42,7 +42,7 @@ pub const MAX_FRAME_INSTRUCTIONS: u32 = 35_000_000;
 /// Instruction budget of the first `render()` call of each `NakInstance`, where a guest runs its initialization.
 pub const MAX_FIRST_FRAME_INSTRUCTIONS: u32 = 160_000_000;
 
-static IS_JIT_DISABLED: AtomicBool = AtomicBool::new(false);
+static IS_INTERPRETER_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Load-time rejection reasons for an untrusted `.nak` image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,8 +106,8 @@ pub fn verify_nak(bytes: &[u8]) -> Result<VerifiedNak<'_>, NakVerifyError> {
     })
 }
 
-pub fn disable_jit() {
-    IS_JIT_DISABLED.store(true, Ordering::Relaxed);
+pub fn request_interpreter() {
+    IS_INTERPRETER_REQUESTED.store(true, Ordering::Relaxed);
 }
 
 /// Runtime guest faults; each one terminates only the offending view.
@@ -166,6 +166,7 @@ pub struct NakInstance {
     mem: MmuSandbox,
     #[cfg(target_arch = "x86_64")]
     native: Option<jit::NativeCode>,
+    is_jit_chosen: bool,
     fault: Option<GuestFault>,
     has_rendered: bool,
 }
@@ -177,9 +178,28 @@ impl NakInstance {
             mem: MmuSandbox::new(image)?,
             #[cfg(target_arch = "x86_64")]
             native: Self::translate(image),
+            is_jit_chosen: true,
             fault: None,
             has_rendered: false,
         })
+    }
+
+    pub fn uses_jit(&self) -> bool {
+        self.is_jit_chosen && self.has_native_code()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn has_native_code(&self) -> bool {
+        self.native.is_some()
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn has_native_code(&self) -> bool {
+        false
+    }
+
+    pub fn switch_engine(&mut self) {
+        self.is_jit_chosen = !self.is_jit_chosen;
     }
 
     pub fn write_text_input(&mut self, address: u32, text: &str) {
@@ -249,7 +269,9 @@ impl NakInstance {
 
     fn call_guest(&mut self, a0: u32, fuel: u32) -> Result<u32, GuestFault> {
         #[cfg(target_arch = "x86_64")]
-        if let Some(native) = &self.native {
+        if self.is_jit_chosen
+            && let Some(native) = &self.native
+        {
             return native.call(&mut self.cpu, &mut self.mem, a0, fuel);
         }
         self.cpu.call(&mut self.mem, a0, fuel)
@@ -257,14 +279,11 @@ impl NakInstance {
 
     #[cfg(target_arch = "x86_64")]
     fn translate(image: &VerifiedNak<'_>) -> Option<jit::NativeCode> {
-        if IS_JIT_DISABLED.load(Ordering::Relaxed) {
+        if IS_INTERPRETER_REQUESTED.load(Ordering::Relaxed) {
             return None;
         }
         jit::NativeCode::new(image)
-            .inspect_err(|error| {
-                eprintln!("nak: the JIT is off for this process: {error}");
-                disable_jit();
-            })
+            .inspect_err(|error| eprintln!("nak: the JIT is off for this guest: {error}"))
             .ok()
     }
 }

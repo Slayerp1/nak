@@ -640,6 +640,12 @@ impl View {
         }
     }
 
+    pub fn switch_engine(&mut self) {
+        if let ViewSource::Guest(guest) = &mut self.source {
+            guest.instance.switch_engine();
+        }
+    }
+
     pub fn format_load_status(&self) -> Option<Cow<'static, str>> {
         match (&self.source, &self.state) {
             (ViewSource::Remote(_), ViewState::Loading { .. }) => {
@@ -898,6 +904,14 @@ impl Guest {
 
     pub fn is_verified_by_link(&self) -> bool {
         matches!(&self.address, GuestAddress::Remote(remote) if remote.get_key().is_some())
+    }
+
+    pub fn uses_jit(&self) -> bool {
+        self.instance.uses_jit()
+    }
+
+    pub fn has_native_code(&self) -> bool {
+        self.instance.has_native_code()
     }
 }
 

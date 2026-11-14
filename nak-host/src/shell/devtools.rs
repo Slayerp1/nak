@@ -22,9 +22,10 @@ pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
     DevToolsTab::Network,
 ];
 pub(super) const PRESENT_MODE: u64 = id("present_mode");
+pub(super) const ENGINE: u64 = id("engine");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
 const DEVTOOLS_WIDTH: u16 = 356;
-const DEVTOOLS_HEIGHT: u16 = 486;
+const DEVTOOLS_HEIGHT: u16 = 510;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_CONTENT_WIDTH: u16 = DEVTOOLS_WIDTH - 2 * DEVTOOLS_PADDING;
 const DEVTOOLS_GAP: u16 = 6;
@@ -71,7 +72,7 @@ pub(super) struct DevTools {
     pub(super) timings: FrameTimings,
     pub(super) name_of_gpu: String,
     pub(super) driver_info: String,
-    timing_window: TimingWindow,
+    pub(super) timing_window: TimingWindow,
 }
 
 impl DevTools {
@@ -190,6 +191,10 @@ impl TimingWindow {
         starts_after_pause
     }
 
+    pub(super) fn forget_last_frame(&mut self) {
+        self.last_frame = None;
+    }
+
     fn start_window(&mut self) {
         self.first_frame = None;
         self.frames = 0;
@@ -255,7 +260,9 @@ pub(super) fn write_devtools(
         ui.container(
             Style::new().col().gap(DEVTOOLS_ROW_GAP),
             |ui| match current {
-                DevToolsTab::Performance => write_performance_rows(ui, devtools),
+                DevToolsTab::Performance => {
+                    write_performance_rows(ui, devtools, tab.get_active_view())
+                }
                 DevToolsTab::Elements => write_elements_rows(ui, tab, inspected),
                 DevToolsTab::Memory => write_memory_rows(ui, tab.get_active_view()),
                 DevToolsTab::Network => write_network_rows(ui, tab.get_active_view()),
@@ -309,10 +316,11 @@ impl LayoutFlagName {
     }
 }
 
-fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools) {
+fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, view: &View) {
     let timings = &devtools.timings;
     let timing_window = &devtools.timing_window;
     let shown = &timing_window.shown;
+    write_engine_row(ui, view);
     write_us_row(ui, "guest", shown.guest_us);
     write_instructions_row(ui, shown.guest_fuel);
     write_us_row(ui, "pass 0", shown.pass0_us);
@@ -358,18 +366,37 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools) {
     if timings.dropped_primitives > 0 {
         ui.kv_row("dropped", format_args!("{}", timings.dropped_primitives));
     }
-    ui.kv_row_with("present", |ui| {
-        let button = ui
-            .style_button(PRESENT_MODE, Variant::Secondary)
-            .h(PRESENT_BUTTON_HEIGHT)
-            .pad_xy(PRESENT_BUTTON_PADDING, 0)
-            .font(KV_FONT_SIZE);
-        ui.text(button, timings.present_mode);
-    });
+    write_button_row(ui, "present", PRESENT_MODE, timings.present_mode);
     ui.kv_row("resizes", format_args!("{}", timings.resizes));
     ui.kv_row("frames", format_args!("{}", timings.frames_presented));
     write_wide_row(ui, "device", devtools.name_of_gpu.as_str());
     write_wide_row(ui, "driver", devtools.driver_info.as_str());
+}
+
+fn write_engine_row(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
+    let guest = view.get_guest();
+    let engine = match guest {
+        Some(guest) if guest.uses_jit() => "JIT",
+        Some(_) => "interpreter",
+        None if view.format_load_status().is_some() => "not loaded",
+        None => "host page",
+    };
+    if view.is_running() && guest.is_some_and(|guest| guest.has_native_code()) {
+        write_button_row(ui, "engine", ENGINE, engine);
+    } else {
+        ui.kv_row("engine", engine);
+    }
+}
+
+fn write_button_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, id: u64, label: &str) {
+    ui.kv_row_with(key, |ui| {
+        let button = ui
+            .style_button(id, Variant::Secondary)
+            .h(PRESENT_BUTTON_HEIGHT)
+            .pad_xy(PRESENT_BUTTON_PADDING, 0)
+            .font(KV_FONT_SIZE);
+        ui.text(button, label);
+    });
 }
 
 fn write_instructions_row(ui: &mut Ui<&mut LayoutSolver>, fuel: RenderFuel) {

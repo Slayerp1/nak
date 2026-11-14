@@ -58,7 +58,7 @@ fn main() -> ExitCode {
 
 fn run(options: Options, has_display_filter: bool, mut timer: StartupTimer) -> Result<(), String> {
     if options.uses_interpreter {
-        sandbox::disable_jit();
+        sandbox::request_interpreter();
     }
     let address = options
         .address

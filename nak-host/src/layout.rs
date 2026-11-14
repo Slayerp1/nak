@@ -282,17 +282,178 @@ pub struct TextInput {
     pub is_multiline: bool,
 }
 
-/// Host-side 5-Pass Clay-style Layout Solver.
 #[derive(Default)]
-pub struct LayoutSolver {
+pub struct CapturedFrame {
     elements: Vec<UiElement>,
     snap_text_offsets: Vec<u32>,
     text_scratch: String,
-    scratch: Vec<LayoutNodeScratch>,
     text_inputs: Vec<TextInput>,
     frame_bytes_used: u32,
     output_flags: u32,
     requested_focus: u64,
+}
+
+impl CapturedFrame {
+    /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags and every slice, and copies the UTF-8 text into Host memory.
+    pub fn capture_and_validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
+        let result = self.validate_pass0(arena);
+        if result.is_err() {
+            cold_path();
+            // @INVARIANT A text input names its element by index, so a failed frame keeps no record and a swap moves the records together with their elements
+            self.clear();
+        }
+        result
+    }
+
+    fn clear(&mut self) {
+        self.elements.clear();
+        self.snap_text_offsets.clear();
+        self.text_scratch.clear();
+        self.text_inputs.clear();
+        self.frame_bytes_used = 0;
+        self.output_flags = 0;
+        self.requested_focus = 0;
+    }
+
+    fn validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
+        self.text_inputs.clear();
+        let ctx = arena.read_frame_context();
+        let frame_bytes_used = ctx.frame_bytes_used;
+        if !arena.read_elements(ctx.element_count, frame_bytes_used, &mut self.elements) {
+            cold_path();
+            return Err(LayoutError::FrameArenaOverlap {
+                element_count: ctx.element_count,
+                frame_bytes_used,
+            });
+        }
+        self.frame_bytes_used = frame_bytes_used;
+        // @SECURITY Pass 0 is the boundary against the guest, so an unknown bit reaches neither the solver nor the DevTools
+        self.output_flags = ctx.output_flags & FRAME_OUTPUT_BITS;
+
+        let n = self.elements.len();
+        self.snap_text_offsets.clear();
+        self.snap_text_offsets.resize(n, 0);
+        self.text_scratch.clear();
+
+        for i in 0..n {
+            let elem = self.elements[i];
+
+            // @INVARIANT Root (`i == 0`) must have `parent_idx == u32::MAX` and every node `i > 0` must satisfy `parent_idx < i`, so the tree is a topological DAG without cycles
+            if i == 0 {
+                if elem.parent_idx != u32::MAX {
+                    cold_path();
+                    return Err(LayoutError::InvalidRootParent(elem.parent_idx));
+                }
+            } else if (elem.parent_idx as usize) >= i {
+                cold_path();
+                return Err(LayoutError::InvalidParentIdx {
+                    index: i,
+                    parent_idx: elem.parent_idx,
+                });
+            }
+
+            if (elem.layout_flags & (LAYOUT_ROW | LAYOUT_COL)) == (LAYOUT_ROW | LAYOUT_COL) {
+                cold_path();
+                return Err(LayoutError::ConflictingAxisFlags {
+                    index: i,
+                    flags: elem.layout_flags,
+                });
+            }
+
+            let raw = if (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0 {
+                let Some(raw) = read_text_input(arena, &elem) else {
+                    cold_path();
+                    return Err(LayoutError::InvalidTextInput { index: i });
+                };
+                self.text_inputs.push(TextInput {
+                    id: elem.id,
+                    index: i,
+                    address: elem.text_offset,
+                    capacity: elem.text_len,
+                    is_multiline: (elem.layout_flags & LAYOUT_WRAP) != 0,
+                });
+                raw
+            } else if (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 {
+                // @SECURITY Require `src_w > 0 && src_h > 0`, 4-byte alignment, and exact byte length `src_w * src_h * 4 == text_len` so `uber_ui.slang` never reads out-of-bounds BDA memory when `p.bg_color == 0` or a dimension is zero
+                let src_w = elem.bg_color & 0xFFFF;
+                let src_h = elem.bg_color >> 16;
+                let expected_bytes = (src_w as u64) * (src_h as u64) * 4;
+                if src_w == 0
+                    || src_h == 0
+                    || (elem.text_offset & 3) != 0
+                    || expected_bytes != (elem.text_len as u64)
+                    || arena
+                        .slice(elem.text_offset, elem.text_len, frame_bytes_used)
+                        .is_none()
+                {
+                    cold_path();
+                    return Err(LayoutError::from_rgba_element(i, &elem));
+                }
+                continue;
+            } else if elem.text_len > 0 {
+                let Some(raw) = arena.slice(elem.text_offset, elem.text_len, frame_bytes_used)
+                else {
+                    cold_path();
+                    return Err(LayoutError::TextSliceOutOfBounds {
+                        index: i,
+                        offset: elem.text_offset,
+                        len: elem.text_len,
+                    });
+                };
+                raw
+            } else {
+                continue;
+            };
+
+            // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of text, so a `.nak` that aliases 10,000 elements onto one multi-MB string cannot turn Passes 1, 3 and 4 into gigabytes of glyph work
+            if self.text_scratch.len() + raw.len() > (MAX_FRAME_ARENA_SIZE as usize) {
+                cold_path();
+                return Err(LayoutError::TextScratchOverflow);
+            }
+            let Ok(text) = core::str::from_utf8(raw) else {
+                cold_path();
+                return Err(LayoutError::InvalidUtf8 { index: i });
+            };
+            let start = self.text_scratch.len();
+            self.snap_text_offsets[i] = start as u32;
+            // @INVARIANT A field of one line drops the line breaks its guest wrote, like an input of a browser, so its text and its copy stay on one line
+            if (elem.layout_flags & (LAYOUT_TEXT_INPUT | LAYOUT_WRAP)) == LAYOUT_TEXT_INPUT {
+                let one_line = text.chars().filter(|ch| !matches!(ch, '\n' | '\r'));
+                self.text_scratch.extend(one_line);
+            } else {
+                self.text_scratch.push_str(text);
+            }
+            self.elements[i].text_len = (self.text_scratch.len() - start) as u32;
+        }
+
+        // @INVARIANT The Host finds the text input with focus by its id, so two fields of one frame never share an id
+        self.text_inputs.sort_unstable_by_key(|input| input.id);
+        if let Some(pair) = self
+            .text_inputs
+            .windows(2)
+            .find(|pair| pair[0].id == pair[1].id)
+        {
+            cold_path();
+            return Err(LayoutError::InvalidTextInput {
+                index: pair[0].index.max(pair[1].index),
+            });
+        }
+        self.text_inputs.sort_unstable_by_key(|input| input.index);
+        // @SECURITY An id that names no text input of this frame never reaches the Host focus
+        self.requested_focus = self
+            .text_inputs
+            .iter()
+            .find(|input| input.id == ctx.requested_focus)
+            .map_or(0, |input| input.id);
+        Ok(())
+    }
+}
+
+/// Host-side 5-Pass Clay-style Layout Solver.
+#[derive(Default)]
+pub struct LayoutSolver {
+    frame: CapturedFrame,
+    scratch: Vec<LayoutNodeScratch>,
     solved_scroll_y: i32,
     solved_field: Option<SolvedField>,
     field_lines: Vec<Range<usize>>,
@@ -307,29 +468,35 @@ impl LayoutSolver {
     }
 
     pub fn elements(&self) -> &[UiElement] {
-        &self.elements
+        &self.frame.elements
     }
 
     pub fn get_output_flags(&self) -> u32 {
-        self.output_flags
+        self.frame.output_flags
     }
 
     pub fn get_requested_focus(&self) -> u64 {
-        self.requested_focus
+        self.frame.requested_focus
+    }
+
+    pub fn get_frame_bytes_used(&self) -> u32 {
+        self.frame.frame_bytes_used
     }
 
     pub fn find_text_input(&self, id: u64) -> Option<TextInput> {
-        self.text_inputs
+        self.frame
+            .text_inputs
             .iter()
             .copied()
             .find(|input| input.id == id)
     }
 
     pub fn find_next_text_input(&self, id: u64, is_backward: bool) -> Option<u64> {
-        let count = self.text_inputs.len();
-        let position = self.text_inputs.iter().position(|input| input.id == id)?;
+        let text_inputs = &self.frame.text_inputs;
+        let count = text_inputs.len();
+        let position = text_inputs.iter().position(|input| input.id == id)?;
         let step = if is_backward { count - 1 } else { 1 };
-        Some(self.text_inputs[(position + step) % count].id)
+        Some(text_inputs[(position + step) % count].id)
     }
 
     /// The composition of the IME for the text input with focus, drawn by the next `solve` and gone after it.
@@ -344,23 +511,17 @@ impl LayoutSolver {
         {
             return &composed.text;
         }
-        let elem = &self.elements[i];
+        let elem = &self.frame.elements[i];
         if elem.text_len == 0 || (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 {
             return "";
         }
-        let start = self.snap_text_offsets[i] as usize;
-        &self.text_scratch[start..start + (elem.text_len as usize)]
+        let start = self.frame.snap_text_offsets[i] as usize;
+        &self.frame.text_scratch[start..start + (elem.text_len as usize)]
     }
 
     pub fn clear(&mut self) {
-        self.elements.clear();
-        self.snap_text_offsets.clear();
-        self.text_scratch.clear();
+        self.frame.clear();
         self.scratch.clear();
-        self.text_inputs.clear();
-        self.frame_bytes_used = 0;
-        self.output_flags = 0;
-        self.requested_focus = 0;
         self.composed = None;
     }
 
@@ -374,16 +535,12 @@ impl LayoutSolver {
         Ui::new(self, &frame)
     }
 
-    /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags and every slice, and copies the UTF-8 text into Host memory.
-    pub fn capture_and_validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
-        let result = self.validate_pass0(arena);
-        if result.is_err() {
-            cold_path();
-            self.elements.clear();
-            // @INVARIANT A text input names its element by index, so no record outlives the elements
-            self.text_inputs.clear();
-        }
-        result
+    pub fn swap_frame(&mut self, frame: &mut CapturedFrame) {
+        mem::swap(&mut self.frame, frame);
+        self.scratch.clear();
+        self.composed = None;
+        // @INVARIANT The lines of a field cut the text of the frame they were solved in, so a new snapshot drops the solved field
+        self.solved_field = None;
     }
 
     /// Executes Passes 1, 2, 3, and 4 over the validated snapshot in `O(N)` time with zero heap
@@ -414,7 +571,7 @@ impl LayoutSolver {
         atlas: &mut impl FontAtlas,
         out_primitives: &mut [GpuPrimitive],
     ) -> Result<LayoutSolveResult, LayoutError> {
-        let n = self.elements.len();
+        let n = self.frame.elements.len();
         let mut written = 0usize;
         let mut dropped = 0usize;
         self.solved_field = None;
@@ -438,7 +595,7 @@ impl LayoutSolver {
         // PASS 1 Preferred Widths & Intrusive Sibling List (Reverse N - 1 ..= 0)
         // =========================================================================
         for i in (0..n).rev() {
-            let elem = self.elements[i];
+            let elem = self.frame.elements[i];
             let flags = elem.layout_flags;
 
             let pref = if elem.width > 0 {
@@ -490,7 +647,8 @@ impl LayoutSolver {
                 self.scratch[p].max_child_w = self.scratch[p].max_child_w.max(pref);
                 // @PERF The parent flags are read for an expanding child only. Reading them for every child cost 40 µs per solve of the 100,000 dashboard elements
                 if is_expand_w
-                    && (self.elements[p].layout_flags & (LAYOUT_ROW | LAYOUT_WRAP)) == LAYOUT_ROW
+                    && (self.frame.elements[p].layout_flags & (LAYOUT_ROW | LAYOUT_WRAP))
+                        == LAYOUT_ROW
                 {
                     let basis = elem.width as i64;
                     let extra = self.scratch[p].max_expand_extra.max(pref - basis);
@@ -509,7 +667,7 @@ impl LayoutSolver {
         // PASS 2 Final Widths, Parent Bound & `LAYOUT_EXPAND_W` Shares (Forward 0 .. N)
         // =========================================================================
         for i in 0..n {
-            let elem = self.elements[i];
+            let elem = self.frame.elements[i];
             let flags = elem.layout_flags;
             let is_expand_w = (flags & LAYOUT_EXPAND_W) != 0;
 
@@ -519,7 +677,7 @@ impl LayoutSolver {
                 }
             } else {
                 let p = elem.parent_idx as usize;
-                let p_flags = self.elements[p].layout_flags;
+                let p_flags = self.frame.elements[p].layout_flags;
                 let p_inner_w = self.scratch[p].inner_w;
                 let width = elem.width as i64;
                 if (flags & LAYOUT_OVERLAY) == 0
@@ -554,7 +712,7 @@ impl LayoutSolver {
         // PASS 3: Wrap & Intrinsic Heights (Reverse: N - 1 ..= 0)
         // =========================================================================
         for i in (0..n).rev() {
-            let elem = self.elements[i];
+            let elem = self.frame.elements[i];
             let flags = elem.layout_flags;
             let is_row = (flags & LAYOUT_ROW) != 0;
             let is_wrap = (flags & LAYOUT_WRAP) != 0;
@@ -623,7 +781,7 @@ impl LayoutSolver {
         let mut hot_id = 0u64;
 
         for i in 0..n {
-            let elem = self.elements[i];
+            let elem = self.frame.elements[i];
             let flags = elem.layout_flags;
             let parent_no_select = i > 0 && self.scratch[elem.parent_idx as usize].no_select;
             // @INVARIANT A text input and everything inside it stay out of the page selection, because the field has a separate caret and selection
@@ -637,7 +795,7 @@ impl LayoutSolver {
                 }
             } else if (flags & LAYOUT_EXPAND_H) != 0 {
                 let p = elem.parent_idx as usize;
-                let p_flags = self.elements[p].layout_flags;
+                let p_flags = self.frame.elements[p].layout_flags;
                 if (flags & LAYOUT_OVERLAY) == 0 && (p_flags & LAYOUT_ROW) == 0 {
                     let count = self.scratch[p].remaining_expand_h_count;
                     if count > 0 {
@@ -658,7 +816,7 @@ impl LayoutSolver {
                 view_rect
             } else {
                 let p = elem.parent_idx as usize;
-                let p_elem = self.elements[p];
+                let p_elem = self.frame.elements[p];
                 let p_flags = p_elem.layout_flags;
                 let p_gap = p_elem.gap as i64;
                 let p_is_row = (p_flags & LAYOUT_ROW) != 0;
@@ -825,9 +983,11 @@ impl LayoutSolver {
                                 cold_path();
                                 return Err(LayoutError::MissingArenaForRgbaBuffer { index: i });
                             };
-                            let Some(pixels) =
-                                arena.slice(elem.text_offset, elem.text_len, self.frame_bytes_used)
-                            else {
+                            let Some(pixels) = arena.slice(
+                                elem.text_offset,
+                                elem.text_len,
+                                self.frame.frame_bytes_used,
+                            ) else {
                                 cold_path();
                                 return Err(LayoutError::from_rgba_element(i, &elem));
                             };
@@ -972,7 +1132,7 @@ impl LayoutSolver {
 
     pub fn hit_test(&self, mouse_x: i32, mouse_y: i32) -> u64 {
         self.find_hot_index(mouse_x, mouse_y)
-            .map_or(0, |index| self.elements[index].id)
+            .map_or(0, |index| self.frame.elements[index].id)
     }
 
     pub fn hit_test_index(&self, mouse_x: i32, mouse_y: i32) -> Option<usize> {
@@ -983,7 +1143,7 @@ impl LayoutSolver {
 
     pub fn is_text_input_at(&self, mouse_x: i32, mouse_y: i32) -> bool {
         self.find_hot_index(mouse_x, mouse_y)
-            .is_some_and(|index| (self.elements[index].layout_flags & LAYOUT_TEXT_INPUT) != 0)
+            .is_some_and(|index| (self.frame.elements[index].layout_flags & LAYOUT_TEXT_INPUT) != 0)
     }
 
     pub fn hit_test_text_pos(
@@ -1057,7 +1217,7 @@ impl LayoutSolver {
         atlas: &impl FontAtlas,
     ) -> Option<usize> {
         let index = (0..self.count_solved_nodes()).find(|&index| {
-            let elem = &self.elements[index];
+            let elem = &self.frame.elements[index];
             elem.id == field_id && (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0
         })?;
         let mut byte = None;
@@ -1096,9 +1256,9 @@ impl LayoutSolver {
         (!selected.is_empty()).then_some(selected)
     }
 
-    // @INVARIANT Pass 0 clears the scratch, so a View rendered since its last solve has fewer solved nodes than elements
+    // @INVARIANT A new frame clears the scratch, so a frame taken since the last solve has fewer solved nodes than elements
     pub fn count_solved_nodes(&self) -> usize {
-        self.scratch.len().min(self.elements.len())
+        self.scratch.len().min(self.frame.elements.len())
     }
 
     pub fn get_node_clip(&self, index: usize) -> ClipRect {
@@ -1137,7 +1297,7 @@ impl LayoutSolver {
         atlas: &impl FontAtlas,
     ) -> Option<CaretTarget> {
         let field = self.solved_field?;
-        let elem = self.elements[field.index];
+        let elem = self.frame.elements[field.index];
         if elem.id != field_id {
             return None;
         }
@@ -1162,145 +1322,6 @@ impl LayoutSolver {
         self.solved_caret
     }
 
-    fn validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
-        self.scratch.clear();
-        self.text_inputs.clear();
-        self.requested_focus = 0;
-        self.composed = None;
-        // @INVARIANT The lines of a field cut the text of the frame they were solved in, so a new snapshot drops the solved field
-        self.solved_field = None;
-        let ctx = arena.read_frame_context();
-        let frame_bytes_used = ctx.frame_bytes_used;
-        if !arena.read_elements(ctx.element_count, frame_bytes_used, &mut self.elements) {
-            cold_path();
-            return Err(LayoutError::FrameArenaOverlap {
-                element_count: ctx.element_count,
-                frame_bytes_used,
-            });
-        }
-        self.frame_bytes_used = frame_bytes_used;
-        // @SECURITY Pass 0 is the boundary against the guest, so an unknown bit reaches neither the solver nor the DevTools
-        self.output_flags = ctx.output_flags & FRAME_OUTPUT_BITS;
-
-        let n = self.elements.len();
-        self.snap_text_offsets.clear();
-        self.snap_text_offsets.resize(n, 0);
-        self.text_scratch.clear();
-
-        for i in 0..n {
-            let elem = self.elements[i];
-
-            // @INVARIANT: Root (`i == 0`) must have `parent_idx == u32::MAX`; every node `i > 0`
-            // must satisfy `parent_idx < i` so the tree is a topological DAG without cycles.
-            if i == 0 {
-                if elem.parent_idx != u32::MAX {
-                    cold_path();
-                    return Err(LayoutError::InvalidRootParent(elem.parent_idx));
-                }
-            } else if (elem.parent_idx as usize) >= i {
-                cold_path();
-                return Err(LayoutError::InvalidParentIdx {
-                    index: i,
-                    parent_idx: elem.parent_idx,
-                });
-            }
-
-            if (elem.layout_flags & (LAYOUT_ROW | LAYOUT_COL)) == (LAYOUT_ROW | LAYOUT_COL) {
-                cold_path();
-                return Err(LayoutError::ConflictingAxisFlags {
-                    index: i,
-                    flags: elem.layout_flags,
-                });
-            }
-
-            let raw = if (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0 {
-                let Some(raw) = read_text_input(arena, &elem) else {
-                    cold_path();
-                    return Err(LayoutError::InvalidTextInput { index: i });
-                };
-                self.text_inputs.push(TextInput {
-                    id: elem.id,
-                    index: i,
-                    address: elem.text_offset,
-                    capacity: elem.text_len,
-                    is_multiline: (elem.layout_flags & LAYOUT_WRAP) != 0,
-                });
-                raw
-            } else if (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 {
-                // @SECURITY: Require `src_w > 0 && src_h > 0`, 4-byte alignment, and exact byte
-                // length `src_w * src_h * 4 == text_len` so `uber_ui.slang` never reads out-of-bounds
-                // BDA memory when `p.bg_color == 0` or a dimension is zero.
-                let src_w = elem.bg_color & 0xFFFF;
-                let src_h = elem.bg_color >> 16;
-                let expected_bytes = (src_w as u64) * (src_h as u64) * 4;
-                if src_w == 0
-                    || src_h == 0
-                    || (elem.text_offset & 3) != 0
-                    || expected_bytes != (elem.text_len as u64)
-                    || arena
-                        .slice(elem.text_offset, elem.text_len, frame_bytes_used)
-                        .is_none()
-                {
-                    cold_path();
-                    return Err(LayoutError::from_rgba_element(i, &elem));
-                }
-                continue;
-            } else if elem.text_len > 0 {
-                let Some(raw) = arena.slice(elem.text_offset, elem.text_len, frame_bytes_used)
-                else {
-                    cold_path();
-                    return Err(LayoutError::TextSliceOutOfBounds {
-                        index: i,
-                        offset: elem.text_offset,
-                        len: elem.text_len,
-                    });
-                };
-                raw
-            } else {
-                continue;
-            };
-
-            // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of text, so a `.nak` that aliases 10,000 elements onto one multi-MB string cannot turn Passes 1, 3 and 4 into gigabytes of glyph work
-            if self.text_scratch.len() + raw.len() > (MAX_FRAME_ARENA_SIZE as usize) {
-                cold_path();
-                return Err(LayoutError::TextScratchOverflow);
-            }
-            let Ok(text) = core::str::from_utf8(raw) else {
-                cold_path();
-                return Err(LayoutError::InvalidUtf8 { index: i });
-            };
-            let start = self.text_scratch.len();
-            self.snap_text_offsets[i] = start as u32;
-            // @INVARIANT A field of one line drops the line breaks its guest wrote, like an input of a browser, so its text and its copy stay on one line
-            if (elem.layout_flags & (LAYOUT_TEXT_INPUT | LAYOUT_WRAP)) == LAYOUT_TEXT_INPUT {
-                let one_line = text.chars().filter(|ch| !matches!(ch, '\n' | '\r'));
-                self.text_scratch.extend(one_line);
-            } else {
-                self.text_scratch.push_str(text);
-            }
-            self.elements[i].text_len = (self.text_scratch.len() - start) as u32;
-        }
-
-        // @INVARIANT The Host finds the text input with focus by its id, so two fields of one frame never share an id
-        self.text_inputs.sort_unstable_by_key(|input| input.id);
-        if let Some(pair) = self
-            .text_inputs
-            .windows(2)
-            .find(|pair| pair[0].id == pair[1].id)
-        {
-            cold_path();
-            return Err(LayoutError::InvalidTextInput {
-                index: pair[0].index.max(pair[1].index),
-            });
-        }
-        self.text_inputs.sort_unstable_by_key(|input| input.index);
-        // @SECURITY An id that names no text input of this frame never reaches the Host focus
-        self.requested_focus = self
-            .find_text_input(ctx.requested_focus)
-            .map_or(0, |input| input.id);
-        Ok(())
-    }
-
     fn is_element_selectable(&self, index: usize) -> bool {
         let text = self.get_element_text(index);
         !text.is_empty()
@@ -1311,7 +1332,7 @@ impl LayoutSolver {
     fn is_no_select_at(&self, mouse_x: i32, mouse_y: i32) -> bool {
         self.scratch[..self.count_solved_nodes()]
             .iter()
-            .zip(&self.elements)
+            .zip(&self.frame.elements)
             .rposition(|(scratch, elem)| {
                 (elem.id != 0 || scratch.no_select) && scratch.clip_rect.contains(mouse_x, mouse_y)
             })
@@ -1342,11 +1363,11 @@ impl LayoutSolver {
         if first == 0 {
             return 0;
         }
-        let gap = self.elements[parent].gap as i64;
+        let gap = self.frame.elements[parent].gap as i64;
         let inner_w = self.scratch[parent].inner_w;
         let stride = (self.scratch[first].w + gap).max(1);
         let columns = ((inner_w + gap) / stride).clamp(1, MAX_MASONRY_COLS as i64);
-        let offset_x = if (self.elements[parent].layout_flags & ALIGN_CENTER_MAIN) != 0 {
+        let offset_x = if (self.frame.elements[parent].layout_flags & ALIGN_CENTER_MAIN) != 0 {
             let used_columns = columns.min(self.scratch[parent].child_count);
             (inner_w + gap - used_columns * stride).max(0) / 2
         } else {
@@ -1390,8 +1411,8 @@ impl LayoutSolver {
         if preedit.is_empty() {
             return focus;
         }
-        let index = (0..self.elements.len()).find(|&index| {
-            let elem = &self.elements[index];
+        let index = (0..self.frame.elements.len()).find(|&index| {
+            let elem = &self.frame.elements[index];
             elem.id == focus.id && (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0
         });
         let Some(index) = index else {
@@ -1416,7 +1437,7 @@ impl LayoutSolver {
     fn find_hot_index(&self, mouse_x: i32, mouse_y: i32) -> Option<usize> {
         self.scratch[..self.count_solved_nodes()]
             .iter()
-            .zip(&self.elements)
+            .zip(&self.frame.elements)
             .rposition(|(scratch, elem)| {
                 elem.id != 0 && scratch.clip_rect.contains(mouse_x, mouse_y)
             })
@@ -1424,7 +1445,7 @@ impl LayoutSolver {
 
     // @INVARIANT The box inside the padding clips the text, the caret and the children of a field, while its clip_rect stays the outer box, so a press on the padding still finds the field
     fn calculate_content_clip(&self, index: usize) -> ClipRect {
-        let elem = &self.elements[index];
+        let elem = &self.frame.elements[index];
         let scratch = &self.scratch[index];
         if (elem.layout_flags & LAYOUT_TEXT_INPUT) == 0 {
             return scratch.clip_rect;
@@ -1445,7 +1466,7 @@ impl LayoutSolver {
         focus: FocusedField,
         atlas: &impl FontAtlas,
     ) -> SolvedField {
-        let elem = self.elements[index];
+        let elem = self.frame.elements[index];
         let scratch = self.scratch[index];
         let mut lines = mem::take(&mut self.field_lines);
         let text = self.get_element_text(index);
@@ -1500,7 +1521,7 @@ impl LayoutSolver {
         atlas: &impl FontAtlas,
         mut on_line: impl FnMut(ElementLine<'_>),
     ) {
-        let elem = self.elements[index];
+        let elem = self.frame.elements[index];
         let flags = elem.layout_flags;
         let scratch = self.scratch[index];
         let clip = self.calculate_content_clip(index);
@@ -1580,38 +1601,38 @@ impl LayoutSolver {
 
 impl ElementSink for &mut LayoutSolver {
     fn write_element(&mut self, element: UiElement) -> bool {
-        self.elements.push(element);
-        self.snap_text_offsets.push(element.text_offset);
+        self.frame.elements.push(element);
+        self.frame.snap_text_offsets.push(element.text_offset);
         true
     }
 
     fn write_text(&mut self, element: &mut UiElement, text: &str) -> bool {
-        element.text_offset = self.text_scratch.len() as u32;
+        element.text_offset = self.frame.text_scratch.len() as u32;
         element.text_len = text.len() as u32;
-        self.text_scratch.push_str(text);
+        self.frame.text_scratch.push_str(text);
         true
     }
 
     fn write_text_fmt(&mut self, element: &mut UiElement, args: fmt::Arguments<'_>) -> bool {
-        let start = self.text_scratch.len();
-        let written = fmt::write(&mut self.text_scratch, args).is_ok();
+        let start = self.frame.text_scratch.len();
+        let written = fmt::write(&mut self.frame.text_scratch, args).is_ok();
         element.text_offset = start as u32;
-        element.text_len = (self.text_scratch.len() - start) as u32;
+        element.text_len = (self.frame.text_scratch.len() - start) as u32;
         written
     }
 
     fn write_text_parts(&mut self, element: &mut UiElement, parts: &[TextPart<'_>]) -> bool {
-        let start = self.text_scratch.len();
+        let start = self.frame.text_scratch.len();
         for part in parts {
             match *part {
-                TextPart::Str(text) => self.text_scratch.push_str(text),
+                TextPart::Str(text) => self.frame.text_scratch.push_str(text),
                 TextPart::U32(value) => {
-                    let _ = write!(self.text_scratch, "{value}");
+                    let _ = write!(self.frame.text_scratch, "{value}");
                 }
             }
         }
         element.text_offset = start as u32;
-        element.text_len = (self.text_scratch.len() - start) as u32;
+        element.text_len = (self.frame.text_scratch.len() - start) as u32;
         true
     }
 
@@ -1855,6 +1876,19 @@ const fn clamp_to_i32(value: i64) -> i32 {
         i32::MAX
     } else {
         value as i32
+    }
+}
+
+#[cfg(test)]
+impl LayoutSolver {
+    pub(crate) fn capture_and_validate_pass0(
+        &mut self,
+        arena: &GuestArena,
+    ) -> Result<(), LayoutError> {
+        let mut frame = mem::take(&mut self.frame);
+        let result = frame.capture_and_validate_pass0(arena);
+        self.swap_frame(&mut frame);
+        result
     }
 }
 

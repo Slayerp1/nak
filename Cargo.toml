@@ -33,6 +33,7 @@ skrifa = { version = "0.44", default-features = false, features = ["std"] }
 zeno = "0.3"
 
 [workspace.lints.clippy]
+large_enum_variant = "allow"
 too_many_arguments = "allow"
 
 [profile.dev.package.curve25519-dalek]

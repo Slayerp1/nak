@@ -146,6 +146,11 @@ pub(crate) fn build_panic_image() -> Vec<u8> {
     sign_code(&[UNIMP])
 }
 
+pub(crate) fn build_overlapping_frame_image() -> Vec<u8> {
+    let offset = offset_of!(FrameContext, element_count) as i32;
+    sign_code(&[i(ADDI, T1, ZERO, -1), s(SW, A0, T1, offset), ret()])
+}
+
 pub(super) fn run_program(code: &[u32], fuel: u32) -> GuestRun {
     let image = sign_code(code);
     let nak = verify_nak(&image).unwrap();

@@ -462,15 +462,12 @@ fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
         return;
     };
     let header = guest.read_header();
-    let frame = guest.read_frame_context();
-    let element_bytes = u64::from(frame.element_count) * ELEMENT_BYTES;
-    let tail_bytes = u64::from(frame.frame_bytes_used);
+    let element_count = view.count_elements() as u64;
+    let element_bytes = element_count * ELEMENT_BYTES;
+    let tail_bytes = u64::from(view.get_solver().get_frame_bytes_used());
     ui.kv_row(
         "elements",
-        format_args!(
-            "{} x {ELEMENT_BYTES} B = {element_bytes} B",
-            frame.element_count
-        ),
+        format_args!("{element_count} x {ELEMENT_BYTES} B = {element_bytes} B"),
     );
     ui.kv_row("frame tail", format_args!("{tail_bytes} B"));
     ui.kv_row("frame arena", format_args!("{} B", header.frame_arena_size));

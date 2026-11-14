@@ -18,8 +18,8 @@ use crate::fetch::{
     spawn_fetch,
 };
 use crate::layout::{
-    CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult, LayoutSolver,
-    TextSelection,
+    CapturedFrame, CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult,
+    LayoutSolver, TextSelection,
 };
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
@@ -130,6 +130,7 @@ impl View {
     ) -> Self {
         Self::from_source(ViewSource::Guest(Guest {
             instance: Box::new(instance),
+            spare_frame: CapturedFrame::default(),
             image,
             address,
             fault_symbol: FaultSymbol::Unresolved,
@@ -355,8 +356,8 @@ impl View {
         self.has_unsolved_frame = true;
         self.solve_cache.forget();
         let started = Instant::now();
-        let instance = match &mut self.source {
-            ViewSource::Guest(guest) => &mut guest.instance,
+        let guest = match &mut self.source {
+            ViewSource::Guest(guest) => guest,
             ViewSource::Page(page) => {
                 let page = *page;
                 let mut ui = self
@@ -385,13 +386,15 @@ impl View {
             if field.pending_flags & FRAME_INPUT_TEXT_EDITED != 0
                 && let Some(input) = self.solver.find_text_input(field.id)
             {
-                instance.write_text_input(input.address, field.edit.get_text());
+                guest
+                    .instance
+                    .write_text_input(input.address, field.edit.get_text());
             }
             context.focused_field = field.id;
             context.input_flags |= mem::take(&mut field.pending_flags);
         }
         self.input.focused_field = context.focused_field;
-        let result = instance.run_render(context);
+        let result = guest.instance.run_render(context);
         timings.guest_us = calculate_elapsed_us(started);
         timings.guest_fuel = match result {
             Ok(fuel) => fuel,
@@ -410,8 +413,12 @@ impl View {
             return;
         }
         let pass0_started = Instant::now();
-        if let Err(error) = self.solver.capture_and_validate_pass0(&instance.view()) {
-            self.state = ViewState::Failed(ViewError::Layout(error));
+        match guest
+            .spare_frame
+            .capture_and_validate_pass0(&guest.instance.view())
+        {
+            Ok(()) => self.solver.swap_frame(&mut guest.spare_frame),
+            Err(error) => self.state = ViewState::Failed(ViewError::Layout(error)),
         }
         timings.pass0_us = calculate_elapsed_us(pass0_started);
         self.sync_field_edit();
@@ -823,6 +830,7 @@ impl GuestAddress {
 
 pub struct Guest {
     instance: Box<NakInstance>,
+    spare_frame: CapturedFrame,
     image: Vec<u8>,
     address: GuestAddress,
     fault_symbol: FaultSymbol,
@@ -833,10 +841,6 @@ pub struct Guest {
 impl Guest {
     pub fn read_header(&self) -> NakHeader {
         read_header(&self.image)
-    }
-
-    pub fn read_frame_context(&self) -> FrameContext {
-        self.instance.view().read_frame_context()
     }
 
     pub fn get_image_len(&self) -> usize {
@@ -1084,6 +1088,11 @@ impl View {
     pub(crate) fn rewind_solve_cache_to_first_idle_frame(&mut self) {
         self.solve_cache.idle_frames = 1;
     }
+
+    pub(crate) fn read_guest_frame_context(&self) -> FrameContext {
+        let guest = self.get_guest().expect("the View runs a guest");
+        guest.instance.view().read_frame_context()
+    }
 }
 
 #[cfg(test)]
@@ -1102,7 +1111,8 @@ mod tests {
     use crate::layout::{NodeRect, TextPos};
     use crate::pipeline::{SOLVE_ATLAS_BYTES, build_guests, filter_primitives, read_guest_elf};
     use crate::sandbox::test_support::{
-        TEST_KEY, build_panic_image, counted_loop_image, counted_output_loop_image,
+        TEST_KEY, build_overlapping_frame_image, build_panic_image, counted_loop_image,
+        counted_output_loop_image,
     };
     use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
     use nak_abi::{NAK_MAGIC, NAK_WIRE_VERSION, PRIM_KIND_ICON_RGBA, WIRE_STATUS_OK};
@@ -1268,6 +1278,32 @@ mod tests {
         assert_eq!(timings.guest_fuel.instructions, 0);
         let text = panicked.get_banner().unwrap().text;
         assert!(!text.contains("instructions"), "{text}");
+    }
+
+    // Catches a failed Pass 0 that empties the pane behind the banner or lands in the solver, and a field that keeps the focus on a View that stopped.
+    #[test]
+    fn a_frame_that_fails_pass0_keeps_the_last_frame_that_passed_and_drops_the_field_focus() {
+        build_guests();
+        let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
+        let mut view = open_image(packed.image);
+        let mut timings = FrameTimings::default();
+        view.render(FrameContext::default(), &mut timings);
+        view.focus_field(id_idx("field", 0));
+        assert!(view.input.field_edit.is_some());
+        let passed = view.solver.elements().to_vec();
+        let ViewSource::Guest(guest) = &mut view.source else {
+            unreachable!("the showcase runs as a guest");
+        };
+        let image = build_overlapping_frame_image();
+        *guest.instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+        view.render(FrameContext::default(), &mut timings);
+        let ViewState::Failed(ViewError::Layout(LayoutError::FrameArenaOverlap { .. })) =
+            view.state
+        else {
+            panic!("the frame overlaps its arena, the view is {:?}", view.state);
+        };
+        assert_eq!(view.solver.elements(), passed);
+        assert!(view.input.field_edit.is_none());
     }
 
     // Catches an address bar that hands an about address to the file system, an unknown page that opens anyway, and a view that scrolls content that fits or scrolls past its end.

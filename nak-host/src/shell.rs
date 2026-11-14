@@ -3508,7 +3508,7 @@ mod tests {
         shell.apply_ime(&Ime::Commit("hé".to_owned()));
         buffers.draw(&mut shell);
         assert_eq!(read_view_text(&shell, first), "hé");
-        let context = shell.get_view(0).get_guest().unwrap().read_frame_context();
+        let context = shell.get_view(0).read_guest_frame_context();
         assert_eq!(
             (context.focused_field, context.input_flags),
             (first, FRAME_INPUT_TEXT_EDITED)
@@ -3741,8 +3741,7 @@ mod tests {
             shell.apply_shell_action(close, 1280, 800)
         };
         let read_rects = |shell: &Shell| shell.get_tab().calculate_pane_rects(shell.body_rect);
-        let read_guest_frame =
-            |shell: &Shell| shell.get_view(0).get_guest().unwrap().read_frame_context();
+        let read_guest_frame = |shell: &Shell| shell.get_view(0).read_guest_frame_context();
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
         shell.render_opening_frame(1280, 800);
         let guest_frame = read_guest_frame(&shell);
@@ -4126,7 +4125,7 @@ mod tests {
         let chunks = [0, 1].map(|_| {
             assert!(shell.has_redraw_request());
             buffers.draw(&mut shell);
-            let context = shell.get_view(0).get_guest().unwrap().read_frame_context();
+            let context = shell.get_view(0).read_guest_frame_context();
             String::from_utf8(context.typed[..context.typed_len as usize].to_vec()).unwrap()
         });
         assert_eq!(chunks.concat(), typed);
@@ -4690,8 +4689,7 @@ mod tests {
     }
 
     fn read_frame_clicked_id(shell: &Shell) -> u64 {
-        let guest = shell.get_view(0).get_guest().unwrap();
-        guest.read_frame_context().clicked_id
+        shell.get_view(0).read_guest_frame_context().clicked_id
     }
 
     fn read_field_edit(shell: &Shell) -> &TextEdit {
@@ -4705,7 +4703,7 @@ mod tests {
     }
 
     fn read_frame_motion(shell: &Shell) -> [i16; 2] {
-        let context = shell.get_view(0).get_guest().unwrap().read_frame_context();
+        let context = shell.get_view(0).read_guest_frame_context();
         [context.mouse_x, context.mouse_y]
     }
 

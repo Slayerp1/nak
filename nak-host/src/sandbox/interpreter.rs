@@ -1,5 +1,6 @@
-// @SECURITY: Guest instructions are executed by pure safe Rust; every raw memory access goes through
-// `MmuSandbox::load` / `store` in the parent module, which owns all `unsafe` of the sandbox.
+//! The `rv32im` interpreter, the oracle and the fallback of the sandbox.
+//! Runs one guest call instruction by instruction with an exact fuel count, takes over at the pc of every exit of the JIT, and holds the field decoders, the opcode names and the jump target check that the JIT shares.
+// @SECURITY Guest instructions run in safe Rust, and every raw memory access goes through `MmuSandbox::load` and `store` in the parent module, which owns all `unsafe` of the sandbox
 #![forbid(unsafe_code)]
 
 use core::hint::cold_path;
@@ -11,6 +12,20 @@ pub(super) const RA: usize = 1;
 pub(super) const SP: usize = 2;
 pub(super) const A0: usize = 10;
 pub(super) const A7: usize = 17;
+pub(super) const OP_LUI: u32 = 0x37;
+pub(super) const OP_AUIPC: u32 = 0x17;
+pub(super) const OP_JAL: u32 = 0x6F;
+pub(super) const OP_JALR: u32 = 0x67;
+pub(super) const OP_BRANCH: u32 = 0x63;
+pub(super) const OP_LOAD: u32 = 0x03;
+pub(super) const OP_STORE: u32 = 0x23;
+pub(super) const OP_IMM: u32 = 0x13;
+pub(super) const OP_REG: u32 = 0x33;
+pub(super) const OP_MISC_MEM: u32 = 0x0F;
+pub(super) const OP_SYSTEM: u32 = 0x73;
+pub(super) const ECALL: u32 = 0x0000_0073;
+pub(super) const EBREAK: u32 = 0x0010_0073;
+pub(super) const UNIMP: u32 = 0xC000_1073;
 
 /// `rv32im` interpreter state for one guest; memory is passed in separately for split borrows.
 pub(super) struct Cpu {
@@ -101,25 +116,25 @@ impl Cpu {
         // @SECURITY: The mask also keeps speculative fetches inside `code` (Spectre v1).
         let insn = self.code[(pc.wrapping_sub(ARENA_CODE_OFFSET) >> 2) as usize & self.code_mask];
         let next = pc.wrapping_add(4);
-        match insn & 0x7F {
-            0x37 => self.write_reg(rd(insn), imm_u(insn)),
-            0x17 => self.write_reg(rd(insn), pc.wrapping_add(imm_u(insn))),
-            0x6F => {
+        match decode_opcode(insn) {
+            OP_LUI => self.write_reg(rd(insn), imm_u(insn)),
+            OP_AUIPC => self.write_reg(rd(insn), pc.wrapping_add(imm_u(insn))),
+            OP_JAL => {
                 let target = self.checked_target(pc.wrapping_add(imm_j(insn)))?;
                 self.write_reg(rd(insn), next);
                 return Ok(Flow::Next(target));
             }
-            0x67 => return self.exec_jalr(insn, next),
-            0x63 => return self.exec_branch(insn, pc, next),
-            0x03 => self.exec_load(mem, insn)?,
-            0x23 => self.exec_store(mem, insn)?,
-            0x13 => self.exec_op_imm(insn)?,
-            0x33 => self.exec_op(insn)?,
-            0x0F if funct3(insn) == 0 => {}
-            0x73 => {
+            OP_JALR => return self.exec_jalr(insn, next),
+            OP_BRANCH => return self.exec_branch(insn, pc, next),
+            OP_LOAD => self.exec_load(mem, insn)?,
+            OP_STORE => self.exec_store(mem, insn)?,
+            OP_IMM => self.exec_op_imm(insn)?,
+            OP_REG => self.exec_op(insn)?,
+            OP_MISC_MEM if funct3(insn) == 0 => {}
+            OP_SYSTEM => {
                 return Err(match insn {
-                    0x0000_0073 => SandboxTrap::UnsupportedSyscall(self.regs[A7]),
-                    0x0010_0073 | 0xC000_1073 => SandboxTrap::GuestPanic,
+                    ECALL => SandboxTrap::UnsupportedSyscall(self.regs[A7]),
+                    EBREAK | UNIMP => SandboxTrap::GuestPanic,
                     _ => SandboxTrap::IllegalInstruction(insn),
                 });
             }
@@ -139,10 +154,7 @@ impl Cpu {
     /// Every taken jump lands on an aligned instruction inside `.text` (never in the padding).
     #[inline(always)]
     fn checked_target(&self, target: u32) -> Result<u32, SandboxTrap> {
-        if target & 3 != 0
-            || target < ARENA_CODE_OFFSET
-            || (target - ARENA_CODE_OFFSET) >> 2 >= self.code_len
-        {
+        if find_target_index(target, self.code_len).is_none() {
             cold_path();
             return Err(SandboxTrap::InvalidCodeTarget(target));
         }
@@ -257,6 +269,10 @@ impl Cpu {
     }
 }
 
+pub(super) const fn decode_opcode(insn: u32) -> u32 {
+    insn & 0x7F
+}
+
 pub(super) const fn rd(insn: u32) -> usize {
     ((insn >> 7) & 31) as usize
 }
@@ -301,6 +317,11 @@ pub(super) const fn imm_j(insn: u32) -> u32 {
         | (insn & 0xF_F000)
         | ((insn >> 9) & 0x800)
         | ((insn >> 20) & 0x7FE)
+}
+
+pub(super) fn find_target_index(target: u32, code_len: u32) -> Option<u32> {
+    let index = target.wrapping_sub(ARENA_CODE_OFFSET) >> 2;
+    (target & 3 == 0 && target >= ARENA_CODE_OFFSET && index < code_len).then_some(index)
 }
 
 /// `M` extension with the RISC-V results for division by zero and `i32::MIN / -1` (no trap).

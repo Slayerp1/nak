@@ -1085,6 +1085,7 @@ mod tests {
     const CACHE_SLOT_COUNT: usize = 2;
     const NO_POINTER: [i32; 2] = [-1, -1];
     const HOT_FRAME_INSTRUCTIONS: u32 = calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS);
+    // @INVARIANT The counted loop runs two instructions per iteration, so these two counts land each frame halfway between the hot threshold and the limit
     const LOOP_ITERATIONS: u32 = (HOT_FRAME_INSTRUCTIONS + MAX_FRAME_INSTRUCTIONS) / 4;
     const INIT_LOOP_ITERATIONS: u32 =
         (calculate_hot_frame_instructions(MAX_FIRST_FRAME_INSTRUCTIONS)

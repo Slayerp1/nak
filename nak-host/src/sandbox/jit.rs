@@ -1,3 +1,6 @@
+//! The 1-pass `x86_64` JIT, which translates all of `.text` when a `NakInstance` is created.
+//! Owns the region of each instance (`[code RX][guard page][table R]`), the translator with a fuel charge per block and the 11 pinned guest registers ranked by loop depth, the trampoline into native code, and the claim of a memory fault inside it, so every exit hands the guest to the interpreter at its exact pc, and a fault the interpreter does not reproduce aborts with a report file.
+
 use core::arch::naked_asm;
 use core::cell::Cell;
 use core::cmp::Reverse;
@@ -8,7 +11,11 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::interpreter::{Cpu, funct3, funct7, imm_b, imm_i, imm_j, imm_s, imm_u, rd, rs1, rs2};
+use super::interpreter::{
+    Cpu, OP_AUIPC, OP_BRANCH, OP_IMM, OP_JAL, OP_JALR, OP_LOAD, OP_LUI, OP_MISC_MEM, OP_REG,
+    OP_STORE, decode_opcode, find_target_index, funct3, funct7, imm_b, imm_i, imm_j, imm_s, imm_u,
+    rd, rs1, rs2,
+};
 use super::os::{self, native_code};
 use super::{GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES, VerifiedNak};
 use nak_abi::{ARENA_CODE_OFFSET, OS_PAGE_BYTES};
@@ -384,17 +391,17 @@ impl Translator {
     fn lower(&mut self, words: &[u32], index: u32) -> bool {
         let insn = words[index as usize];
         let pc = ARENA_CODE_OFFSET + 4 * index;
-        match insn & 0x7F {
-            0x37 => self.write_immediate(rd(insn), imm_u(insn)),
-            0x17 => self.lower_auipc(words, index, pc),
-            0x6F => self.lower_jal(insn, index, pc),
-            0x67 => return self.lower_jalr(insn, index, pc),
-            0x63 => return self.lower_branch(insn, index, pc),
-            0x03 => return self.lower_load(insn),
-            0x23 => return self.lower_store(insn),
-            0x13 => return self.lower_op_imm(insn),
-            0x33 => return self.lower_op(insn),
-            0x0F if funct3(insn) == 0 => {}
+        match decode_opcode(insn) {
+            OP_LUI => self.write_immediate(rd(insn), imm_u(insn)),
+            OP_AUIPC => self.lower_auipc(words, index, pc),
+            OP_JAL => self.lower_jal(insn, index, pc),
+            OP_JALR => return self.lower_jalr(insn, index, pc),
+            OP_BRANCH => return self.lower_branch(insn, index, pc),
+            OP_LOAD => return self.lower_load(insn),
+            OP_STORE => return self.lower_store(insn),
+            OP_IMM => return self.lower_op_imm(insn),
+            OP_REG => return self.lower_op(insn),
+            OP_MISC_MEM if funct3(insn) == 0 => {}
             _ => return false,
         }
         true
@@ -705,10 +712,10 @@ fn mark_block_starts(words: &[u32], entry: u32) -> Vec<bool> {
             is_block_start[target as usize] = true;
         }
         let pc = ARENA_CODE_OFFSET + 4 * index;
-        let target = match insn & 0x7F {
-            0x6F => Some(pc.wrapping_add(imm_j(insn))),
-            0x63 => Some(pc.wrapping_add(imm_b(insn))),
-            0x67 => None,
+        let target = match decode_opcode(insn) {
+            OP_JAL => Some(pc.wrapping_add(imm_j(insn))),
+            OP_BRANCH => Some(pc.wrapping_add(imm_b(insn))),
+            OP_JALR => None,
             _ => continue,
         };
         is_block_start[index as usize + 1] = true;
@@ -734,9 +741,9 @@ fn calculate_loop_lengths(words: &[u32]) -> Vec<u32> {
 fn find_paired_jump_target(words: &[u32], index: u32) -> Option<u32> {
     let at = index as usize;
     let [auipc, jalr]: [u32; 2] = words.get(at..at + 2)?.try_into().ok()?;
-    let is_pair = auipc & 0x7F == 0x17
+    let is_pair = decode_opcode(auipc) == OP_AUIPC
         && rd(auipc) != 0
-        && jalr & 0x7F == 0x67
+        && decode_opcode(jalr) == OP_JALR
         && funct3(jalr) == 0
         && rs1(jalr) == rd(auipc);
     let pc = ARENA_CODE_OFFSET + 4 * index;
@@ -744,19 +751,14 @@ fn find_paired_jump_target(words: &[u32], index: u32) -> Option<u32> {
     find_target_index(target, words.len() as u32).filter(|_| is_pair)
 }
 
-fn find_target_index(target: u32, code_len: u32) -> Option<u32> {
-    let index = target.wrapping_sub(ARENA_CODE_OFFSET) >> 2;
-    (target & 3 == 0 && target >= ARENA_CODE_OFFSET && index < code_len).then_some(index)
-}
-
 fn rank_registers(words: &[u32]) -> Vec<usize> {
     let mut uses = [0; 32];
     for (&insn, weight) in words.iter().zip(calculate_loop_weights(words)) {
-        let operands = match insn & 0x7F {
-            0x37 | 0x17 | 0x6F => [rd(insn), 0, 0],
-            0x67 | 0x03 | 0x13 => [rd(insn), rs1(insn), 0],
-            0x63 | 0x23 => [rs1(insn), rs2(insn), 0],
-            0x33 => [rd(insn), rs1(insn), rs2(insn)],
+        let operands = match decode_opcode(insn) {
+            OP_LUI | OP_AUIPC | OP_JAL => [rd(insn), 0, 0],
+            OP_JALR | OP_LOAD | OP_IMM => [rd(insn), rs1(insn), 0],
+            OP_BRANCH | OP_STORE => [rs1(insn), rs2(insn), 0],
+            OP_REG => [rd(insn), rs1(insn), rs2(insn)],
             _ => continue,
         };
         for register in operands {
@@ -777,7 +779,7 @@ fn calculate_loop_weights(words: &[u32]) -> Vec<u64> {
             frames_end = index + 1;
         }
         // @PERF With linker relaxation a tail call is a jal x0 back over the addi sp, sp, -N that sets up the frame of an earlier function
-        let is_tail_call = |start: u32| insn & 0x7F == 0x6F && start < frames_end;
+        let is_tail_call = |start: u32| decode_opcode(insn) == OP_JAL && start < frames_end;
         let start = find_loop_start(insn, index, code_len).filter(|&start| !is_tail_call(start));
         if let Some(start) = start {
             depth_changes[start as usize] += 1;
@@ -796,10 +798,10 @@ fn calculate_loop_weights(words: &[u32]) -> Vec<u64> {
 
 fn find_loop_start(insn: u32, index: u32, code_len: u32) -> Option<u32> {
     let pc = ARENA_CODE_OFFSET + 4 * index;
-    let target = match insn & 0x7F {
+    let target = match decode_opcode(insn) {
         // @PERF A jal that writes a link register is a call to an earlier function and closes no loop
-        0x6F if rd(insn) == 0 => pc.wrapping_add(imm_j(insn)),
-        0x63 => pc.wrapping_add(imm_b(insn)),
+        OP_JAL if rd(insn) == 0 => pc.wrapping_add(imm_j(insn)),
+        OP_BRANCH => pc.wrapping_add(imm_b(insn)),
         _ => return None,
     };
     find_target_index(target, code_len).filter(|&target| target <= index)
@@ -923,7 +925,7 @@ mod tests {
 
     use super::*;
     use crate::pipeline::{build_guests, read_guest_elf};
-    use crate::sandbox::interpreter::{A0, RA, SP};
+    use crate::sandbox::interpreter::{A0, EBREAK, ECALL, OP_SYSTEM, RA, SP, UNIMP};
     use crate::sandbox::test_support::*;
     use crate::sandbox::{NakInstance, verify_nak};
     use nak_abi::{FrameContext, SectionLayout};
@@ -951,7 +953,16 @@ mod tests {
     const STORES: [u32; 3] = [SB, SH, SW];
     const BRANCHES: [u32; 6] = [BEQ, BNE, BLT, BGE, BLTU, BGEU];
     const SYSTEM_WORDS: [u32; 6] = [ECALL, EBREAK, UNIMP, 0, 0x0000_000F, 0x0000_100F];
-    const OPCODES: [u32; 8] = [0x03, 0x0F, 0x13, 0x23, 0x33, 0x63, 0x67, 0x73];
+    const OPCODES: [u32; 8] = [
+        OP_LOAD,
+        OP_MISC_MEM,
+        OP_IMM,
+        OP_STORE,
+        OP_REG,
+        OP_BRANCH,
+        OP_JALR,
+        OP_SYSTEM,
+    ];
     const ENDURANCE_SECONDS_VARIABLE: &str = "NAK_ENDURANCE_SECONDS";
     const ENDURANCE_SEED_VARIABLE: &str = "NAK_ENDURANCE_SEED";
     const DEFAULT_ENDURANCE_SECONDS: u64 = 60;

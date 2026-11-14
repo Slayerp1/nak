@@ -2508,8 +2508,8 @@ mod tests {
     use crate::sandbox::test_support::{
         TEST_KEY, counted_loop_image, counted_output_loop_image, signed_image, test_header,
     };
-    use crate::sandbox::{NakInstance, verify_nak};
-    use crate::view::GuestAddress;
+    use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
+    use crate::view::{GuestAddress, calculate_hot_frame_instructions};
     use nak_abi::{
         FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU,
         FRAME_BUTTON_NEXT_WEAPON, FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_USE,
@@ -2527,7 +2527,9 @@ mod tests {
     const SHOWCASE_PROGRESS_WIDTH: u16 = 240;
     const SHOWCASE_PROGRESS_HEIGHT: u16 = 8;
     const ANIMATION_WAIT: Duration = Duration::from_millis(20);
-    const HOT_LOOP_ITERATIONS: u32 = 16_625_000;
+    // @INVARIANT The counted loop runs two instructions per iteration, so this count lands each frame halfway between the hot threshold and the limit
+    const HOT_LOOP_ITERATIONS: u32 =
+        (calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS) + MAX_FRAME_INSTRUCTIONS) / 4;
     const THUMB_DRAG_PX: i32 = 100;
     const OFF_GRID_SCROLL_Y: i32 = 151;
     const DIVIDER_PAST_EDGE_X: f64 = 1273.0;

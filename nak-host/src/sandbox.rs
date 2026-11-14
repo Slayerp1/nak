@@ -1,5 +1,5 @@
 //! Trust boundary around an untrusted `.nak` guest.
-//! Verifies the Ed25519 signature and `JALR` jump table before loading, reserves an isolated virtual address space with lower and upper guard pages, bounds execution per call with an instruction counter, and exposes guest output through volatile reads on `GuestArena`.
+//! Verifies the Ed25519 signature and `JALR` jump table before loading, reserves an isolated virtual address space with lower and upper guard pages, runs each call on the JIT where the host has it and on the interpreter otherwise under one exact instruction limit, installs the fault handler that turns a fault in native code into an exit, and exposes guest output through volatile reads on `GuestArena`.
 
 use core::fmt;
 use core::hint::cold_path;
@@ -691,8 +691,7 @@ mod os {
         const SEGV_MAPERR: libc::c_int = 1;
         const SEGV_ACCERR: libc::c_int = 2;
 
-        static PREVIOUS_SEGV_ACTION: OnceLock<libc::sigaction> = OnceLock::new();
-        static FAULT_HANDLER_INSTALLED: OnceLock<bool> = OnceLock::new();
+        static PREVIOUS_SEGV_ACTION: OnceLock<Option<libc::sigaction>> = OnceLock::new();
 
         pub(in crate::sandbox) unsafe fn protect_executable(
             addr: *mut u8,
@@ -703,19 +702,19 @@ mod os {
         }
 
         pub(in crate::sandbox) fn install_fault_handler() -> bool {
-            *FAULT_HANDLER_INSTALLED.get_or_init(|| {
-                // @SAFETY An all zero sigaction is an empty action with an empty mask, and the handler matches the `SA_SIGINFO` signature
-                let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
-                action.sa_sigaction = redirect_native_fault as SignalAction as libc::sighandler_t;
-                action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-                let mut previous: libc::sigaction = unsafe { core::mem::zeroed() };
-                let is_installed =
-                    unsafe { libc::sigaction(libc::SIGSEGV, &action, &mut previous) } == 0;
-                if is_installed {
-                    let _ = PREVIOUS_SEGV_ACTION.set(previous);
-                }
-                is_installed
-            })
+            PREVIOUS_SEGV_ACTION
+                .get_or_init(|| {
+                    // @SAFETY An all zero sigaction is an empty action with an empty mask, and the handler matches the `SA_SIGINFO` signature
+                    let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
+                    action.sa_sigaction =
+                        redirect_native_fault as SignalAction as libc::sighandler_t;
+                    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                    let mut previous: libc::sigaction = unsafe { core::mem::zeroed() };
+                    let is_installed =
+                        unsafe { libc::sigaction(libc::SIGSEGV, &action, &mut previous) } == 0;
+                    is_installed.then_some(previous)
+                })
+                .is_some()
         }
 
         unsafe extern "C" fn redirect_native_fault(
@@ -737,6 +736,7 @@ mod os {
             }
             let previous = PREVIOUS_SEGV_ACTION
                 .get()
+                .and_then(Option::as_ref)
                 .filter(|p| !matches!(p.sa_sigaction, libc::SIG_DFL | libc::SIG_IGN));
             match previous {
                 // @SAFETY `signal` with `SIG_DFL` is async signal safe

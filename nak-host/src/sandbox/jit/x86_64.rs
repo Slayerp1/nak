@@ -1,3 +1,6 @@
+//! The `x86_64` encoder of the JIT, the small subset of instructions the translator emits, written straight into a byte buffer.
+//! Never sets `REX.W`, so every write to a guest register leaves its upper half zero, and its types (`GuestRegister`, `HostRegister`, `ArenaAddress`) keep the translator from naming `r14`, `r15` or `rsp` as a target or a guest memory operand other than `[r15 + base + disp]`.
+
 use nak_abi::ARENA_CODE_OFFSET;
 
 use super::REGISTER_BLOCK_BYTES;

@@ -1,11 +1,14 @@
-//! Signed test images and a mini `rv32im` assembler shared by the sandbox tests.
+//! Signed test images, a mini `rv32im` assembler and runs of one program on both engines, shared by the host tests.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::offset_of;
 
 use ed25519_dalek::{Signer, SigningKey};
 
-use super::interpreter::{A0, Cpu, RA};
+use super::interpreter::{
+    A0, Cpu, OP_AUIPC, OP_BRANCH, OP_IMM, OP_JAL, OP_JALR, OP_LOAD, OP_LUI, OP_REG, OP_STORE, RA,
+    UNIMP,
+};
 #[cfg(target_arch = "x86_64")]
 use super::jit::NativeCode;
 use super::{GuestFault, HEADER_BYTES, MmuSandbox, VerifiedNak, verify_nak};
@@ -63,21 +66,21 @@ pub(super) const DIVU: Op = (0x01, 5);
 pub(super) const REM: Op = (0x01, 6);
 pub(super) const REMU: Op = (0x01, 7);
 // I-type `(opcode, funct3)`; `SRAI` also needs `0x400` in its immediate.
-pub(super) const ADDI: Op = (0x13, 0);
-pub(super) const SLLI: Op = (0x13, 1);
-pub(super) const SLTI: Op = (0x13, 2);
-pub(super) const SLTIU: Op = (0x13, 3);
-pub(super) const XORI: Op = (0x13, 4);
-pub(super) const SRLI: Op = (0x13, 5);
-pub(super) const SRAI: Op = (0x13, 5);
-pub(super) const ORI: Op = (0x13, 6);
-pub(super) const ANDI: Op = (0x13, 7);
-pub(super) const LB: Op = (0x03, 0);
-pub(super) const LH: Op = (0x03, 1);
-pub(super) const LW: Op = (0x03, 2);
-pub(super) const LBU: Op = (0x03, 4);
-pub(super) const LHU: Op = (0x03, 5);
-pub(super) const JALR: Op = (0x67, 0);
+pub(super) const ADDI: Op = (OP_IMM, 0);
+pub(super) const SLLI: Op = (OP_IMM, 1);
+pub(super) const SLTI: Op = (OP_IMM, 2);
+pub(super) const SLTIU: Op = (OP_IMM, 3);
+pub(super) const XORI: Op = (OP_IMM, 4);
+pub(super) const SRLI: Op = (OP_IMM, 5);
+pub(super) const SRAI: Op = (OP_IMM, 5);
+pub(super) const ORI: Op = (OP_IMM, 6);
+pub(super) const ANDI: Op = (OP_IMM, 7);
+pub(super) const LB: Op = (OP_LOAD, 0);
+pub(super) const LH: Op = (OP_LOAD, 1);
+pub(super) const LW: Op = (OP_LOAD, 2);
+pub(super) const LBU: Op = (OP_LOAD, 4);
+pub(super) const LHU: Op = (OP_LOAD, 5);
+pub(super) const JALR: Op = (OP_JALR, 0);
 // S-type / B-type `funct3`, U-type opcodes.
 pub(super) const SB: u32 = 0;
 pub(super) const SH: u32 = 1;
@@ -88,12 +91,9 @@ pub(super) const BLT: u32 = 4;
 pub(super) const BGE: u32 = 5;
 pub(super) const BLTU: u32 = 6;
 pub(super) const BGEU: u32 = 7;
-pub(super) const LUI: u32 = 0x37;
-pub(super) const AUIPC: u32 = 0x17;
+pub(super) const LUI: u32 = OP_LUI;
+pub(super) const AUIPC: u32 = OP_AUIPC;
 pub(super) const NOP: u32 = 0x0000_0013;
-pub(super) const ECALL: u32 = 0x0000_0073;
-pub(super) const EBREAK: u32 = 0x0010_0073;
-pub(super) const UNIMP: u32 = 0xC000_1073;
 pub(super) const FLW_FT0_A0: u32 = 0x0005_2007;
 
 pub(crate) fn test_header(code_size: u32, rodata_size: u32, data_size: u32) -> NakHeader {
@@ -203,7 +203,12 @@ pub(super) fn sign_code(code: &[u32]) -> Vec<u8> {
 }
 
 pub(super) const fn r((funct7, funct3): Op, rd: usize, rs1: usize, rs2: usize) -> u32 {
-    funct7 << 25 | (rs2 as u32) << 20 | (rs1 as u32) << 15 | funct3 << 12 | (rd as u32) << 7 | 0x33
+    funct7 << 25
+        | (rs2 as u32) << 20
+        | (rs1 as u32) << 15
+        | funct3 << 12
+        | (rd as u32) << 7
+        | OP_REG
 }
 
 pub(super) const fn i((opcode, funct3): Op, rd: usize, rs1: usize, imm: i32) -> u32 {
@@ -217,7 +222,7 @@ pub(super) const fn s(funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
         | (rs1 as u32) << 15
         | funct3 << 12
         | (imm & 31) << 7
-        | 0x23
+        | OP_STORE
 }
 
 pub(super) const fn b(funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
@@ -229,7 +234,7 @@ pub(super) const fn b(funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
         | funct3 << 12
         | (imm >> 1 & 0xF) << 8
         | (imm >> 11 & 1) << 7
-        | 0x63
+        | OP_BRANCH
 }
 
 pub(super) const fn u(opcode: u32, rd: usize, imm20: u32) -> u32 {
@@ -243,7 +248,7 @@ pub(super) const fn j(rd: usize, imm: i32) -> u32 {
         | (imm >> 11 & 1) << 20
         | (imm >> 12 & 0xFF) << 12
         | (rd as u32) << 7
-        | 0x6F
+        | OP_JAL
 }
 
 pub(super) fn li(rd: usize, value: u32) -> [u32; 2] {
@@ -264,11 +269,10 @@ pub(super) struct GuestRun {
 }
 
 fn assemble_counted_loop(iterations: u32) -> [u32; 4] {
-    let upper = iterations.wrapping_add(0x800) >> 12;
-    let lower = iterations.wrapping_sub(upper << 12) as i32;
+    let [load_upper, add_lower] = li(T0, iterations);
     [
-        u(LUI, T0, upper),
-        i(ADDI, T0, T0, lower),
+        load_upper,
+        add_lower,
         i(ADDI, T0, T0, -1),
         b(BNE, T0, ZERO, -4),
     ]

@@ -24,6 +24,8 @@ const MAX_NATIVE_CODE_BYTES: usize = 1 << 30;
 const LOOP_WEIGHT: u64 = 10;
 // @INVARIANT The depth cap keeps every weight and their sum inside u64 for any `.text` the Arena holds
 const MAX_LOOP_DEPTH: u32 = 6;
+const FRAME_SETUP_MASK: u32 = 0x800F_FFFF;
+const FRAME_SETUP: u32 = 0x8001_0113;
 const FETCH_BLOCK_BYTES: usize = 64;
 const MAX_KEPT_LOOP_INSTRUCTIONS: u32 = 9;
 // @INVARIANT `jump_through_table` reads `count` at entry + 4 and scales the index by 8
@@ -769,8 +771,15 @@ fn rank_registers(words: &[u32]) -> Vec<usize> {
 fn calculate_loop_weights(words: &[u32]) -> Vec<u64> {
     let code_len = words.len() as u32;
     let mut depth_changes = vec![0i64; words.len() + 1];
+    let mut frames_end = 0;
     for (index, &insn) in (0..).zip(words) {
-        if let Some(start) = find_loop_start(insn, index, code_len) {
+        if insn & FRAME_SETUP_MASK == FRAME_SETUP {
+            frames_end = index + 1;
+        }
+        // @PERF With linker relaxation a tail call is a jal x0 back over the addi sp, sp, -N that sets up the frame of an earlier function
+        let is_tail_call = |start: u32| insn & 0x7F == 0x6F && start < frames_end;
+        let start = find_loop_start(insn, index, code_len).filter(|&start| !is_tail_call(start));
+        if let Some(start) = start {
             depth_changes[start as usize] += 1;
             depth_changes[index as usize + 1] -= 1;
         }
@@ -978,6 +987,14 @@ mod tests {
             run_program(&[NOP], 2).result,
             fault(SandboxTrap::GuestPanic)
         );
+    }
+
+    #[test]
+    fn a_backward_jal_over_a_frame_setup_closes_no_loop() {
+        for (insn, weight) in [(i(ADDI, SP, SP, -16), 1), (NOP, LOOP_WEIGHT)] {
+            let words = [NOP, insn, j(ZERO, -8)];
+            assert_eq!(calculate_loop_weights(&words)[0], weight);
+        }
     }
 
     #[test]

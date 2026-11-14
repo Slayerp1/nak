@@ -25,7 +25,7 @@ use crate::os_startup::{read_clipboard, write_clipboard};
 use crate::pages::HostPage;
 use crate::renderer::FrameSlot;
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
-use crate::view::{BarReveal, FrameTimings, Guest, View, calculate_elapsed_us};
+use crate::view::{BarReveal, FrameTimings, Guest, RenderJob, View, calculate_elapsed_us};
 use capture::Capture;
 use devtools::{
     DEVTOOLS_TABS, DevTools, DevToolsTab, ENGINE, InspectedElement, PRESENT_MODE, write_devtools,
@@ -192,7 +192,6 @@ impl Shell {
                 mouse_x: NO_POINTER,
                 mouse_y: NO_POINTER,
                 clicked_shell_id: 0,
-                clicked_view: None,
                 pending_shell_change: false,
                 pending_drop: false,
                 has_left_window: false,
@@ -331,7 +330,6 @@ impl Shell {
             0.0
         };
         let clicked_shell_id = mem::take(&mut self.input.clicked_shell_id);
-        let clicked_view = self.input.clicked_view.take();
         let pointer_view = self.find_pointer_view(self.shell_hot_id);
         self.pointer_view = pointer_view;
 
@@ -346,16 +344,16 @@ impl Shell {
         self.devtools.timings.views_solve_us = 0.0;
         self.devtools.timings.views = view_count;
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
+            self.dispatch_view_render(index, view_rect, pointer_view == Some(index));
+        }
+        self.wait_for_jobs(None);
+        for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
             let has_pointer = pointer_view == Some(index);
-            let clicked_id = clicked_view
-                .filter(|click| click.view_index == index)
-                .map(|click| click.clicked_id);
             let solved = self.update_view(
                 index,
                 view_rect,
                 has_pointer,
                 index == active_view,
-                clicked_id,
                 &mut atlas,
                 &mut slot.primitives[view_primitives..view_capacity],
             );
@@ -794,10 +792,7 @@ impl Shell {
         self.body_rect = calculate_body_rect(window_w, window_h);
         let view_rect = self.calculate_view_rects()[index];
         let has_pointer = self.find_pointer_view(self.shell_hot_id) == Some(index);
-        let rendered = self.render_view(index, view_rect, has_pointer, 0);
-        if index == self.get_tab().active_view {
-            self.devtools.record_guest_timings(&rendered);
-        }
+        self.render_view(index, view_rect, has_pointer, 0);
         // @INVARIANT The throttle counts only frames driven by an event, so the opening frame and a Reload never count toward it
         self.get_view_mut(index).reset_hot_frames();
     }
@@ -816,37 +811,65 @@ impl Shell {
         view_rect: ClipRect,
         has_pointer: bool,
         clicked_id: u64,
-    ) -> FrameTimings {
+    ) {
         let context = self.build_frame_context(index, view_rect, has_pointer, clicked_id);
+        if let Some(ticket) = self.send_view_render(index, context) {
+            self.wait_for_jobs(Some(ticket));
+        }
+    }
+
+    fn send_view_render(&mut self, index: usize, context: FrameContext) -> Option<u64> {
+        let mut timings = FrameTimings::default();
+        let Some(job) = self
+            .get_view_mut(index)
+            .dispatch_render(context, &mut timings)
+        else {
+            if index == self.get_tab().active_view {
+                self.devtools.record_guest_timings(&timings);
+            }
+            return None;
+        };
+        let ticket = job.get_ticket();
+        self.workers.send_job(job);
+        Some(ticket)
+    }
+
+    fn wait_for_jobs(&mut self, ticket: Option<u64>) {
+        while self.workers.has_jobs_in_flight() {
+            let job = self.workers.wait_for_job();
+            let is_awaited = Some(job.get_ticket()) == ticket;
+            self.adopt_view_job(job);
+            if is_awaited {
+                return;
+            }
+        }
+    }
+
+    fn adopt_view_job(&mut self, job: RenderJob) {
+        let ticket = job.get_ticket();
+        let index = (self.get_tab().views.iter())
+            .position(|view| view.holds_job(ticket))
+            .expect("the View that sent a job holds its ticket");
         let mut timings = FrameTimings::default();
         let view = &mut self.tabs[self.active].views[index];
-        if let Some(job) = view.dispatch_render(context, &mut timings) {
-            self.workers.send_job(job);
-            view.adopt_render(self.workers.wait_for_job(), &mut timings);
-        }
+        view.adopt_render(job, &mut timings);
         view.request_fault_symbol(&self.load_sender, &self.wake);
         let requested_focus = self.get_view(index).get_solver().get_requested_focus();
-        let takes_focus = index == self.get_tab().active_view
+        let is_active = index == self.get_tab().active_view;
+        let takes_focus = is_active
             && matches!(self.mode, Mode::Idle | Mode::Dragging(_))
             && self.shell_selection.is_none();
         if requested_focus != 0 && takes_focus {
             self.focus_field(index, requested_focus);
         }
-        timings
+        if is_active {
+            self.devtools.record_guest_timings(&timings);
+        }
     }
 
-    fn update_view(
-        &mut self,
-        index: usize,
-        view_rect: ClipRect,
-        has_pointer: bool,
-        is_active: bool,
-        clicked_id: Option<u64>,
-        atlas: &mut Atlas,
-        primitives: &mut [GpuPrimitive],
-    ) -> LayoutSolveResult {
-        let mut rendered = None;
+    fn dispatch_view_render(&mut self, index: usize, view_rect: ClipRect, has_pointer: bool) {
         let view_hot_id = self.find_view_hot_id(index, has_pointer);
+        let clicked_id = self.get_view_mut(index).input.pending_click.take();
         let capture = self.find_view_capture(index);
         let input_flags = capture.map_or(0, |_| FRAME_INPUT_HAS_CAPTURE);
         let buttons = capture.map_or(0, Capture::calculate_buttons);
@@ -863,13 +886,25 @@ impl Shell {
             input.input_flags = input_flags;
             input.buttons = buttons;
             let clicked_id = clicked_id.unwrap_or(0);
-            rendered = Some(self.render_view(index, view_rect, has_pointer, clicked_id));
+            let context = self.build_frame_context(index, view_rect, has_pointer, clicked_id);
             if let Mode::Captured(capture) = &mut self.mode
                 && capture.view_index == index
             {
                 capture.finish_render();
             }
+            self.send_view_render(index, context);
         }
+    }
+
+    fn update_view(
+        &mut self,
+        index: usize,
+        view_rect: ClipRect,
+        has_pointer: bool,
+        is_active: bool,
+        atlas: &mut Atlas,
+        primitives: &mut [GpuPrimitive],
+    ) -> LayoutSolveResult {
         let mark = atlas.mark();
         let solve_started = Instant::now();
         let mut solved = self.solve_view(index, view_rect, has_pointer, atlas, primitives);
@@ -877,7 +912,7 @@ impl Shell {
         let view = self.get_view_mut(index);
         if solved.hot_id != view.input.hot_id && view.is_running() {
             view.input.hot_id = solved.hot_id;
-            rendered = Some(self.render_view(index, view_rect, has_pointer, 0));
+            self.render_view(index, view_rect, has_pointer, 0);
             // @INVARIANT The second solve of a View rewinds the atlas to the mark of its first, so its RGBA buffers are allocated once per frame and the next View starts after them
             atlas.rewind(mark);
             let solve_started = Instant::now();
@@ -885,14 +920,12 @@ impl Shell {
             solve_us += calculate_elapsed_us(solve_started);
         }
         let view = self.get_view_mut(index);
+        // @INVARIANT A View that does not run takes the hot_id of its solve too, so a pointer that moves inside one element of a stopped pane asks for no frame
         view.input.hot_id = solved.hot_id;
         let elements = view.count_elements();
         let devtools = &mut self.devtools;
         devtools.timings.views_solve_us += solve_us;
         if is_active {
-            if let Some(rendered) = &rendered {
-                devtools.record_guest_timings(rendered);
-            }
             devtools.timings.solve_us = solve_us;
             devtools.timings.elements = elements;
             devtools.timings.primitives = solved.emitted_primitives;
@@ -1355,10 +1388,7 @@ impl Shell {
                 return;
             }
             let clicked_id = self.find_view_hot_id(index, true);
-            self.input.clicked_view = Some(ViewClick {
-                view_index: index,
-                clicked_id,
-            });
+            self.get_view_mut(index).input.pending_click = Some(clicked_id);
             self.focus_field(index, clicked_id);
             let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
             let pressed_unit = (!self.modifiers.shift_key()).then_some(unit);
@@ -2203,12 +2233,6 @@ enum Drag {
 }
 
 #[derive(Copy, Clone)]
-struct ViewClick {
-    view_index: usize,
-    clicked_id: u64,
-}
-
-#[derive(Copy, Clone)]
 struct ClickSeries {
     pressed: Instant,
     position: [i16; 2],
@@ -2231,7 +2255,6 @@ struct WindowInput {
     mouse_x: i16,
     mouse_y: i16,
     clicked_shell_id: u64,
-    clicked_view: Option<ViewClick>,
     pending_shell_change: bool,
     pending_drop: bool,
     has_left_window: bool,
@@ -2632,7 +2655,8 @@ mod tests {
     use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
     use crate::renderer::RING_SLOT_BYTES;
     use crate::sandbox::test_support::{
-        TEST_KEY, counted_loop_image, counted_output_loop_image, signed_image, test_header,
+        TEST_KEY, build_panic_image, counted_loop_image, counted_output_loop_image, signed_image,
+        test_header,
     };
     use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
     use crate::view::{GuestAddress, calculate_hot_frame_instructions};
@@ -2785,6 +2809,41 @@ mod tests {
         let drawn = &buffers.primitives[..frame.primitive_count];
         assert_eq!(filter_primitives(drawn, PRIM_KIND_ICON_RGBA).len(), 1);
         assert_eq!(shell.devtools.timings.dropped_primitives, 0);
+    }
+
+    // Catches a job adopted by a View other than the one that sent it, and panes of one frame that run one after the other.
+    #[test]
+    fn two_panes_that_run_in_one_frame_take_two_workers_and_draw_what_they_draw_one_at_a_time() {
+        let files = GuestFiles::write("two_panes", 2);
+        let showcase = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
+        let open_panes = |files: &GuestFiles| {
+            let mut shell = open_workspace_guest(files, "hello");
+            fs::write(&files.paths[1], &showcase.image).unwrap();
+            shell.apply_shell_action(NEW_VIEW, 1280, 800);
+            shell.load_into_view(1, View::open_file(&files.paths[1]), 1280, 800);
+            shell
+        };
+        let mut buffers = FrameBuffers::new();
+        let mut parallel = open_panes(&files);
+        buffers.draw(&mut parallel);
+        for index in 0..2 {
+            parallel.get_view_mut(index).input.pending_click = Some(0);
+        }
+        let frame = buffers.draw(&mut parallel);
+        assert_eq!(parallel.workers.count_workers(), 2);
+        let drawn = buffers.primitives[..frame.primitive_count].to_vec();
+
+        let mut serial = open_panes(&files);
+        buffers.draw(&mut serial);
+        let rects = serial.calculate_view_rects();
+        for (index, &rect) in rects.iter().enumerate().take(2) {
+            serial.render_view(index, rect, false, 0);
+        }
+        let frame = buffers.draw(&mut serial);
+        assert_eq!(
+            bytemuck::cast_slice::<GpuPrimitive, u8>(&buffers.primitives[..frame.primitive_count]),
+            bytemuck::cast_slice::<GpuPrimitive, u8>(&drawn)
+        );
     }
 
     // Catches a pointer that leaves the window from an element without id while the Elements tab shows its pane, which left the inspector boxes painted with no frame to clear them.
@@ -3210,7 +3269,7 @@ mod tests {
         at += MAX_AUTO_SCROLL_STEP;
         shell.step_auto_scroll(at);
         assert_eq!(shell.get_view(0).input.scroll_y, scroll_y);
-        assert!(shell.input.clicked_view.is_none());
+        assert!(shell.get_view(0).input.pending_click.is_none());
         assert!(shell.get_view(0).input.selection.is_none());
 
         assert!(press_middle(&mut shell, true));
@@ -4155,6 +4214,51 @@ mod tests {
         }
         assert!(!shell.get_view(0).is_running());
         assert!(shell.get_capture().is_none());
+    }
+
+    // Catches a click on a View that has stopped which stays on the View and reaches the guest once Resume lets it run again.
+    #[test]
+    fn a_click_on_a_throttled_view_does_not_reach_its_guest_after_resume() {
+        let files = GuestFiles::write("throttled_click", 1);
+        fs::write(&files.paths[0], counted_loop_image(HOT_LOOP_ITERATIONS)).unwrap();
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        let mut buffers = FrameBuffers::new();
+        shell.render_opening_frame(1280, 800);
+        for _ in 0..3 {
+            click_at(&mut shell, &mut buffers, 640, 400);
+        }
+        assert!(!shell.get_view(0).is_running());
+        click_at(&mut shell, &mut buffers, 640, 400);
+        shell.get_view_mut(0).resume();
+        shell.devtools.timings.guest_fuel.instructions = 0;
+        buffers.draw(&mut shell);
+        assert!(shell.get_view(0).is_running());
+        assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
+    }
+
+    // Catches a stopped View whose hot_id stays where it was when the guest stopped, so every pointer move over another element of its last frame asks for a frame.
+    #[test]
+    fn a_pointer_that_moves_inside_an_element_of_a_stopped_pane_asks_for_no_frame() {
+        let files = GuestFiles::write("stopped_hover", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let view = shell.get_view(0);
+        let solver = view.get_solver();
+        let [x, y] = (0..solver.elements().len())
+            .map(|index| solver.get_node_rect(index))
+            .map(|rect| [rect.x + rect.w / 2, rect.y + rect.h / 2])
+            .find(|&[x, y]| y > 400 && view.hit_test(x, y) != 0)
+            .expect("the showcase shows an element with an id below its banner");
+        let view = shell.get_view_mut(0);
+        view.replace_guest_instance(&build_panic_image());
+        view.input.pending_click = Some(0);
+        buffers.draw(&mut shell);
+        assert!(!shell.get_view(0).is_running());
+        let [x, y] = [x, y].map(f64::from);
+        assert!(shell.record_pointer(PhysicalPosition::new(x, y)));
+        buffers.draw(&mut shell);
+        assert!(!shell.record_pointer(PhysicalPosition::new(x + 1.0, y)));
     }
 
     // Catches a capture hint that the tab strip makes no room for, which pushes the window buttons past the right edge once the pills fill the bar.

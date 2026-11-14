@@ -46,6 +46,10 @@ impl RenderWorkers {
             .expect("the workers take jobs while the shell lives");
     }
 
+    pub fn has_jobs_in_flight(&self) -> bool {
+        self.in_flight > 0
+    }
+
     pub fn wait_for_job(&mut self) -> RenderJob {
         let WorkerReply::Rendered(job) =
             self.replies.recv().expect("a worker sends every job back");
@@ -86,5 +90,12 @@ fn run_worker(queue: &Mutex<Receiver<RenderJob>>, replies: &Sender<WorkerReply>,
     }));
     if finished.is_err() {
         process::abort();
+    }
+}
+
+#[cfg(test)]
+impl RenderWorkers {
+    pub(super) fn count_workers(&self) -> usize {
+        self.spawned
     }
 }

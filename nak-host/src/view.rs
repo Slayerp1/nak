@@ -93,6 +93,7 @@ pub struct InputState {
     pub focused_field: u64,
     pub selection: Option<TextSelection>,
     pub field_edit: Option<FieldEdit>,
+    pub pending_click: Option<u64>,
 }
 
 pub struct FieldEdit {
@@ -253,6 +254,16 @@ impl View {
 
     pub fn is_loading(&self) -> bool {
         matches!(self.state, ViewState::Loading { .. })
+    }
+
+    pub fn holds_job(&self, ticket: u64) -> bool {
+        matches!(
+            &self.source,
+            ViewSource::Guest(Guest {
+                instance: InstanceState::InFlight { ticket: held },
+                ..
+            }) if *held == ticket
+        )
     }
 
     pub fn holds_ticket(&self, ticket: u64) -> bool {
@@ -956,6 +967,10 @@ pub struct RenderJob {
 }
 
 impl RenderJob {
+    pub fn get_ticket(&self) -> u64 {
+        self.ticket
+    }
+
     pub fn run(&mut self) {
         let started = Instant::now();
         self.result = self.instance.run_render(self.context);
@@ -1156,6 +1171,17 @@ impl View {
 
     pub(crate) fn read_guest_frame_context(&self) -> FrameContext {
         self.get_guest_instance().view().read_frame_context()
+    }
+
+    pub(crate) fn replace_guest_instance(&mut self, image: &[u8]) {
+        let ViewSource::Guest(Guest {
+            instance: InstanceState::Ready { instance, .. },
+            ..
+        }) = &mut self.source
+        else {
+            panic!("the View holds the instance of its guest");
+        };
+        **instance = NakInstance::new(&verify_nak(image).unwrap()).unwrap();
     }
 
     fn get_guest_instance(&self) -> &NakInstance {
@@ -1368,15 +1394,7 @@ mod tests {
         view.focus_field(id_idx("field", 0));
         assert!(view.input.field_edit.is_some());
         let passed = view.solver.elements().to_vec();
-        let ViewSource::Guest(Guest {
-            instance: InstanceState::Ready { instance, .. },
-            ..
-        }) = &mut view.source
-        else {
-            unreachable!("the showcase runs as a guest");
-        };
-        let image = build_overlapping_frame_image();
-        **instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+        view.replace_guest_instance(&build_overlapping_frame_image());
         view.render(FrameContext::default(), &mut timings);
         let ViewState::Failed(ViewError::Layout(LayoutError::FrameArenaOverlap { .. })) =
             view.state

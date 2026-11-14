@@ -25,7 +25,7 @@ use crate::os_startup::{read_clipboard, write_clipboard};
 use crate::pages::HostPage;
 use crate::renderer::FrameSlot;
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
-use crate::view::{FrameTimings, View, calculate_elapsed_us};
+use crate::view::{FrameTimings, Guest, View, calculate_elapsed_us};
 use capture::Capture;
 use devtools::{
     DEVTOOLS_TABS, DevTools, DevToolsTab, InspectedElement, PRESENT_MODE, write_devtools,
@@ -36,8 +36,8 @@ use nak_abi::{
     GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_RELOAD, ICON_SPLIT,
 };
 use nak_ui::{
-    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, PILL_MIN_WIDTH, Style, Tone, Ui, Variant, id,
-    id_idx, with_alpha,
+    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, PILL_FONT_SIZE, PILL_MIN_WIDTH, Style, Theme,
+    Tone, Ui, Variant, calculate_pill_label_width, id, id_idx, with_alpha,
 };
 use tab::Tab;
 
@@ -52,7 +52,7 @@ const BAR_GAP: u16 = 4;
 const REVEAL_ZONE_PX: u16 = BAR_HEIGHT / 2;
 const TAB_ROW_BUTTONS: u32 = 5;
 const TAB_ROW_GAPS: u32 = 6;
-const PILL_MAX_WIDTH: u32 = 180;
+const PILL_MAX_WIDTH: u32 = 220;
 const NEW_TAB_FONT_PX: u16 = 24;
 const BODY_PADDING: u16 = 8;
 const BANNER_GAP: u16 = 8;
@@ -82,6 +82,8 @@ const SCROLL_FONT_PX: u16 = 16;
 const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
 const SHELL_PRIMITIVES: usize = 16384;
 const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
+const PILL_TITLE_SEPARATOR: &str = " | ";
+const PILL_TITLE_CUT: &str = "..";
 const TAB_ID_NAME: &str = "tab";
 const TAB_CLOSE_ID_NAME: &str = "tab_close";
 const RELOAD_VIEW_ID_NAME: &str = "reload_view";
@@ -1068,12 +1070,19 @@ impl Shell {
                     .gap(BAR_GAP);
                 ui.container(strip_style, |ui| {
                     for (index, tab) in tabs.iter().enumerate() {
+                        let width = strip.get_pill_width(index);
+                        let is_active = index == active;
+                        let dot_color = pick_trust_color(tab, theme);
+                        let label_width =
+                            calculate_pill_label_width(width, is_active, dot_color.is_some());
+                        let title = fit_pill_title(&atlas, format_tab_title(tab), label_width);
                         ui.tab_pill(
                             id_idx(TAB_ID_NAME, tab.serial),
                             id_idx(TAB_CLOSE_ID_NAME, tab.serial),
-                            &tab.get_active_view().get_title(),
-                            strip.get_pill_width(index),
-                            index == active,
+                            &title,
+                            width,
+                            is_active,
+                            dot_color,
                         );
                     }
                 });
@@ -2078,6 +2087,48 @@ fn calculate_tab_strip(window_w: u32, tab_count: usize, capture_hint_w: Option<u
     }
 }
 
+fn format_tab_title(tab: &Tab) -> Cow<'_, str> {
+    if let [view] = tab.views.as_slice() {
+        return view.get_title();
+    }
+    let titles: Vec<_> = tab.views.iter().map(View::get_title).collect();
+    Cow::Owned(format!(
+        "({}) {}",
+        titles.len(),
+        titles.join(PILL_TITLE_SEPARATOR)
+    ))
+}
+
+fn fit_pill_title<'a>(atlas: &Atlas, title: Cow<'a, str>, width: u16) -> Cow<'a, str> {
+    let width = i32::from(width);
+    if measure_text_width(atlas, &title, PILL_FONT_SIZE) <= width {
+        return title;
+    }
+    let room = width - measure_text_width(atlas, PILL_TITLE_CUT, PILL_FONT_SIZE);
+    let end = title
+        .char_indices()
+        .map(|(index, _)| index)
+        .take_while(|&index| measure_text_width(atlas, &title[..index], PILL_FONT_SIZE) <= room)
+        .last()
+        .unwrap_or(0);
+    Cow::Owned(format!("{}{PILL_TITLE_CUT}", title[..end].trim_end()))
+}
+
+fn pick_trust_color(tab: &Tab, theme: &Theme) -> Option<u32> {
+    let all_verified = tab
+        .views
+        .iter()
+        .filter_map(View::get_guest)
+        .filter(|guest| guest.is_remote())
+        .map(Guest::is_verified_by_link)
+        .reduce(|all, verified| all && verified)?;
+    Some(if all_verified {
+        theme.success
+    } else {
+        theme.text_muted
+    })
+}
+
 // @INVARIANT A shortcut letter matches the logical key while the layout types ASCII and the physical key only on a layout such as Greek, because KeyCode KeyW sits on the Z of AZERTY
 fn is_letter_key(event: &KeyEvent, letter: &str, code: KeyCode) -> bool {
     match &event.logical_key {
@@ -2399,12 +2450,13 @@ mod tests {
     use crate::sandbox::test_support::{
         TEST_KEY, counted_loop_image, counted_output_loop_image, signed_image, test_header,
     };
+    use crate::sandbox::{NakInstance, verify_nak};
+    use crate::view::GuestAddress;
     use nak_abi::{
         FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU,
         FRAME_BUTTON_NEXT_WEAPON, FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_USE,
         FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, PRIM_KIND_ICON_RGBA,
     };
-    use nak_ui::Theme;
     use winit::event::MouseButton;
     use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home};
 
@@ -3875,6 +3927,53 @@ mod tests {
         assert!(find_shell_rect(&shell, pill).unwrap().w < pill_w);
         let close = find_shell_rect(&shell, CLOSE).unwrap();
         assert!(close.x + close.w <= 1280 - i32::from(BAR_PADDING_X));
+    }
+
+    // Catches a split tab whose pill names only the active View, a title that runs past the label of the pill, and a green dot while one nak link of the tab has no key.
+    #[test]
+    fn a_split_tab_pill_lists_every_view_inside_its_label_with_the_dot_of_the_least_trusted_link() {
+        let open_remote_guest = |link: &str| {
+            let image = counted_loop_image(1);
+            let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+            let address = GuestAddress::Remote(RemoteAddress::parse(link).unwrap());
+            View::new(address, image, instance, 0.0, None)
+        };
+        let find_pill = |shell: &Shell| {
+            let pill = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
+            let elements = shell.shell_solver.elements();
+            elements
+                .iter()
+                .position(|element| element.id == pill)
+                .unwrap()
+        };
+        let key = "8f".repeat(32);
+        let verified = format!("nak://127.0.0.1:65535/verified_guest_with_a_long_name.nak#{key}");
+        let unverified = "nak://127.0.0.1:65535/unverified_guest_with_a_long_name.nak";
+        let mut shell = Shell::new(open_remote_guest(&verified));
+        shell.render_opening_frame(1280, 800);
+        shell.apply_shell_action(SPLIT, 1280, 800);
+        shell.load_into_view(1, Ok(open_remote_guest(unverified)), 1280, 800);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let pill = find_pill(&shell);
+        let elements = shell.shell_solver.elements();
+        let title = shell.shell_solver.get_element_text(pill + 2);
+        assert!(
+            title.starts_with("(2) verified_") && title.ends_with(".."),
+            "{title}"
+        );
+        let title_w = measure_text_width(&Atlas::new_empty(), title, PILL_FONT_SIZE);
+        assert!(title_w <= i32::from(elements[pill + 2].width), "{title_w}");
+        assert_eq!(elements[pill + 1].bg_color, Theme::MOCHA.text_muted);
+
+        let tab = shell.get_tab_mut();
+        tab.views.truncate(1);
+        tab.split = SplitLayout::Single;
+        tab.active_view = 0;
+        buffers.draw(&mut shell);
+        let pill = find_pill(&shell);
+        let dot_color = shell.shell_solver.elements()[pill + 1].bg_color;
+        assert_eq!(dot_color, Theme::MOCHA.success);
     }
 
     #[test]

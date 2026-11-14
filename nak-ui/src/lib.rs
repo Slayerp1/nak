@@ -19,6 +19,7 @@ pub const BADGE_FONT_SIZE: u16 = 14;
 pub const BADGE_PADDING_X: u16 = 8;
 pub const BUTTON_HEIGHT: u16 = 32;
 pub const KV_FONT_SIZE: u16 = 14;
+pub const PILL_FONT_SIZE: u16 = 16;
 pub const PILL_MIN_WIDTH: u16 = 2 * PILL_PADDING + PILL_CLOSE_SIZE;
 pub const SELECTION_COLOR: u32 = with_alpha(MOCHA_BLUE, SELECTION_ALPHA);
 pub const U32_DIGITS: usize = 10;
@@ -37,7 +38,7 @@ const PROGRESS_BAR_HEIGHT: u16 = 8;
 const PROGRESS_BAR_RADIUS: u16 = 4;
 const PILL_PADDING: u16 = 6;
 const PILL_GAP: u16 = 4;
-const PILL_FONT_SIZE: u16 = 16;
+const PILL_DOT_SIZE: u16 = 7;
 const PILL_LABEL_MIN_WIDTH: u16 = 80;
 const PILL_CLOSE_SIZE: u16 = 24;
 const PILL_CLOSE_FONT_SIZE: u16 = 14;
@@ -183,6 +184,7 @@ impl<S: ElementSink> Ui<S> {
         label: &str,
         width: u16,
         active: bool,
+        dot_color: Option<u32>,
     ) -> Response {
         let theme = self.theme;
         let hover_id = if self.respond(close_id).hovered {
@@ -200,12 +202,16 @@ impl<S: ElementSink> Ui<S> {
         let pill = if active { pill.bg(theme.surface) } else { pill };
         let label_color = if active { theme.text } else { theme.text_muted };
         let shows_close = active || width >= PILL_LABEL_MIN_WIDTH;
-        let label_width = if shows_close {
-            width.saturating_sub(2 * PILL_PADDING + PILL_GAP + PILL_CLOSE_SIZE)
-        } else {
-            width.saturating_sub(2 * PILL_PADDING)
-        };
+        let label_width = calculate_pill_label_width(width, active, dot_color.is_some());
         self.container(pill, |ui| {
+            if let Some(color) = dot_color {
+                let dot = Style::new()
+                    .w(PILL_DOT_SIZE)
+                    .h(PILL_DOT_SIZE)
+                    .radius(4)
+                    .bg(color);
+                ui.node(dot);
+            }
             if label_width > 0 {
                 let label_style = Style::new()
                     .w(label_width)
@@ -913,6 +919,17 @@ pub const fn id_mix(parent_id: u64, child_id: u64) -> u64 {
 
 pub const fn with_alpha(rgba: u32, alpha: u8) -> u32 {
     (rgba & 0xFFFF_FF00) | alpha as u32
+}
+
+pub const fn calculate_pill_label_width(width: u16, active: bool, has_dot: bool) -> u16 {
+    let mut taken = 2 * PILL_PADDING;
+    if active || width >= PILL_LABEL_MIN_WIDTH {
+        taken += PILL_GAP + PILL_CLOSE_SIZE;
+    }
+    if has_dot {
+        taken += PILL_DOT_SIZE + PILL_GAP;
+    }
+    width.saturating_sub(taken)
 }
 
 const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {

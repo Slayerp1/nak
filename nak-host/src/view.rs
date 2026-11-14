@@ -811,7 +811,7 @@ impl Guest {
     }
 
     pub fn format_key_status(&self) -> Option<Cow<'static, str>> {
-        if !matches!(self.address, GuestAddress::Remote(_)) {
+        if !self.is_remote() {
             return None;
         }
         if self.is_verified_by_link() {
@@ -842,7 +842,11 @@ impl Guest {
         }
     }
 
-    fn is_verified_by_link(&self) -> bool {
+    pub fn is_remote(&self) -> bool {
+        matches!(self.address, GuestAddress::Remote(_))
+    }
+
+    pub fn is_verified_by_link(&self) -> bool {
         matches!(&self.address, GuestAddress::Remote(remote) if remote.get_key().is_some())
     }
 }

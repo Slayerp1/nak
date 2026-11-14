@@ -1,7 +1,5 @@
-//! `style_button`, `style_badge` and `style_panel` return the `Style` of a built-in widget, ready to change and pass to `text` or `container`.
-//! Copy the theme with `let theme = ui.theme;` before a closure that builds styles from it.
-//! The builders and the sink's `write_*` methods are `#[inline]`, opt-level `3` and `"s"` merge them into the caller, and `"z"` keeps them as calls and multiplies the instructions of a frame.
-//! A frame costs about 25 instructions per element, 12 more per digit of a `u32` text, 19 more per tuple such as `("n: ", 7)` and 260 more per `format_args!`, and F12 shows the instructions of the frame next to the limit.
+//! Immediate mode UI builder shared by `rv32im` guests and the host shell.
+//! Emits flat `UiElement` trees and text or pixel slices through `ElementSink` without allocation, while gating host text input helpers behind `HostSink`.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -59,6 +57,8 @@ const MOCHA_GREEN: u32 = 0xA6E3_A1FF;
 const MOCHA_YELLOW: u32 = 0xF9E2_AFFF;
 const MOCHA_RED: u32 = 0xF38B_A8FF;
 
+/// `style_button`, `style_badge` and `style_panel` return a widget `Style` ready to adjust and pass to `text` or `container`, and copying `ui.theme` into a local lets a child closure read colors while borrowing `ui`.
+/// Builders and `ElementSink` writes carry `#[inline]` so `3` and `"s"` fold them into the caller while `"z"` keeps them as calls and multiplies frame instruction counts.
 pub struct Ui<S> {
     pub theme: &'static Theme,
     sink: S,

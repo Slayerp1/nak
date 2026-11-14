@@ -1,3 +1,5 @@
+//! Client implementation of the `nak` TCP wire protocol and `RemoteAddress` link parser.
+//! Fetches remote images and symbol tables on background threads under connect, read, and total deadlines, enforces wire version and payload size bounds before buffering untrusted bytes, and wakes the event loop with ticketed results.
 #![forbid(unsafe_code)]
 
 use std::fmt;

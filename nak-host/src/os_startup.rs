@@ -1,3 +1,6 @@
+//! Host operating system boundary for process startup preparation, window compositor hooks, and clipboard access.
+//! Filters idle or absent Vulkan drivers and implicit layers before instance creation unless overridden by environment variables, tracks startup stage timings from process birth, and wraps native clipboard, cursor, compositor sync, and release error dialogs.
+
 use std::env;
 use std::time::Instant;
 

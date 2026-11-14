@@ -1,5 +1,5 @@
-//! The 1-pass `x86_64` JIT, which translates all of `.text` when a `NakInstance` is created.
-//! Owns the region of each instance (`[code RX][guard page][table R]`), the translator with a fuel charge per block and the 11 pinned guest registers ranked by loop depth, the trampoline into native code, and the claim of a memory fault inside it, so every exit hands the guest to the interpreter at its exact pc, and a fault the interpreter does not reproduce aborts with a report file.
+//! Single pass `x86_64` JIT compiler that translates guest `.text` ahead of execution when a `NakInstance` is created.
+//! Isolates executable code from its read only instruction table behind a guard page, charges fuel per basic block, claims only memory faults inside the Arena reservation, and hands every exit to the interpreter at the exact guest `pc`.
 
 use core::arch::naked_asm;
 use core::cell::Cell;

@@ -1,3 +1,5 @@
+//! Untrusted `.sym` symbol table reader and guest fault `pc` resolver.
+//! Accepts a local or fetched table only when it fits within the ABI size bound and its header tag matches the loaded image signature, requires printable ASCII symbol names, and resolves the innermost function covering the faulting `pc`.
 #![forbid(unsafe_code)]
 
 use std::fs::File;

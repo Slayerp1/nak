@@ -72,7 +72,7 @@ const MENU_GAP: u16 = 2;
 const NO_POINTER: i16 = -1;
 const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
 const MULTI_CLICK_DISTANCE_PX: u16 = 4;
-const RESIZE_REPEAT_INTERVAL: Duration = Duration::from_millis(200);
+const RESIZE_REPEAT_INTERVAL: Duration = Duration::from_millis(120);
 const EDGE_SCROLL_BELT_PX: u16 = 20;
 const EDGE_SCROLL_SPEED_PER_PX: f64 = 20.0;
 const MAX_AUTO_SCROLL_STEP: Duration = Duration::from_millis(50);
@@ -4467,7 +4467,7 @@ mod tests {
 
     // Catches a held resize key that walks the divider at the 30 Hz of the OS repeat, a filter that drops a quick second press, a letter key that steps against its arrow, and an Alt+Shift+0 or a double click on the band that leaves the cut where the keys moved it.
     #[test]
-    fn a_held_resize_key_steps_once_per_200_ms_every_press_steps_and_a_reset_centers_the_cut() {
+    fn a_held_resize_key_steps_once_per_120_ms_every_press_steps_and_a_reset_centers_the_cut() {
         let start = Instant::now();
         let apply_keys = |shell: &mut Shell, keys: &[(KeyCode, bool, u64)]| -> Vec<Option<bool>> {
             keys.iter()

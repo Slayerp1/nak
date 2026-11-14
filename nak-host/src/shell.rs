@@ -25,7 +25,7 @@ use crate::os_startup::{read_clipboard, write_clipboard};
 use crate::pages::HostPage;
 use crate::renderer::FrameSlot;
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
-use crate::view::{FrameTimings, Guest, View, calculate_elapsed_us};
+use crate::view::{BarReveal, FrameTimings, Guest, View, calculate_elapsed_us};
 use capture::Capture;
 use devtools::{
     DEVTOOLS_TABS, DevTools, DevToolsTab, InspectedElement, PRESENT_MODE, write_devtools,
@@ -50,6 +50,7 @@ const BAR_PADDING_X: u16 = 4;
 const BAR_PADDING_Y: u16 = (BAR_HEIGHT - BUTTON_HEIGHT) / 2;
 const BAR_GAP: u16 = 4;
 const REVEAL_ZONE_PX: u16 = BAR_HEIGHT / 2;
+const BAR_REVEAL_DURATION: Duration = Duration::from_millis(2500);
 const TAB_ROW_BUTTONS: u32 = 5;
 const TAB_ROW_GAPS: u32 = 6;
 const PILL_MAX_WIDTH: u32 = 220;
@@ -641,14 +642,45 @@ impl Shell {
         }
     }
 
-    pub fn release_capture_on_escape_hold(&mut self, now: Instant) -> bool {
-        self.get_escape_deadline()
-            .is_some_and(|deadline| now >= deadline)
-            && self.release_capture()
+    pub fn advance_deadlines(&mut self, now: Instant) -> bool {
+        let escape_deadline = self
+            .get_capture()
+            .and_then(|capture| capture.escape_deadline);
+        let released =
+            escape_deadline.is_some_and(|deadline| now >= deadline) && self.release_capture();
+        let mut bar_closed = false;
+        for index in 0..self.get_tab().views.len() {
+            let is_pointer_in_bar = self.is_pointer_in_bar(index);
+            let view = self.get_view_mut(index);
+            match view.bar_reveal {
+                BarReveal::Pending => view.bar_reveal = BarReveal::Until(now + BAR_REVEAL_DURATION),
+                BarReveal::Until(deadline) if now >= deadline => {
+                    view.bar_reveal = BarReveal::None;
+                    if is_pointer_in_bar {
+                        self.revealed_view = Some(index);
+                    } else {
+                        bar_closed = true;
+                    }
+                }
+                BarReveal::None | BarReveal::Until(_) => {}
+            }
+        }
+        released || bar_closed
     }
 
-    pub fn get_escape_deadline(&self) -> Option<Instant> {
-        self.get_capture()?.escape_deadline
+    pub fn get_next_deadline(&self) -> Option<Instant> {
+        let escape_deadline = self
+            .get_capture()
+            .and_then(|capture| capture.escape_deadline);
+        let bar_deadlines = self
+            .get_tab()
+            .views
+            .iter()
+            .filter_map(|view| match view.bar_reveal {
+                BarReveal::Until(deadline) => Some(deadline),
+                BarReveal::None | BarReveal::Pending => None,
+            });
+        escape_deadline.into_iter().chain(bar_deadlines).min()
     }
 
     pub fn open_dropped_file(&mut self, path: &Path, window_w: u32, window_h: u32) {
@@ -1217,6 +1249,7 @@ impl Shell {
     fn press_view(&mut self, unit: TextUnit) {
         let view_index = self.find_pointer_view(0);
         if let Some(index) = view_index {
+            self.get_view_mut(index).bar_reveal = BarReveal::None;
             self.clear_text_selections();
             self.activate_view(index);
             if self.get_view(index).wants_capture() {
@@ -2190,7 +2223,11 @@ fn write_cell(
         .as_deref()
         .filter(|_| index == tab.active_view);
     let has_banners = open_error.is_some() || banner.is_some();
-    let shows_bar = view.is_home_page() || edited.is_some() || is_revealed || has_banners;
+    let shows_bar = view.is_home_page()
+        || edited.is_some()
+        || is_revealed
+        || has_banners
+        || view.bar_reveal != BarReveal::None;
     let cell = Style::new().col().w(rect.get_width()).h(rect.get_height());
     ui.container(cell, |ui| {
         if shows_bar {
@@ -2443,7 +2480,7 @@ mod tests {
     use super::tab::SplitLayout;
     use super::*;
     use crate::atlas::PIXELS;
-    use crate::fetch::LoadError;
+    use crate::fetch::{FetchedBody, LoadError, LoadTimings};
     use crate::layout::NodeRect;
     use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
     use crate::renderer::RING_SLOT_BYTES;
@@ -3703,19 +3740,19 @@ mod tests {
 
         let mut shell = open_captured_keys(&files, &mut buffers);
         apply_key(&mut shell, KeyCode::Escape, true);
-        let deadline = shell.get_escape_deadline().unwrap();
-        assert!(!shell.release_capture_on_escape_hold(deadline - Duration::from_millis(1)));
+        let deadline = shell.get_next_deadline().unwrap();
+        assert!(!shell.advance_deadlines(deadline - Duration::from_millis(1)));
         buffers.draw(&mut shell);
         assert_eq!(
             read_shown_input(shell.get_view(0)),
             ShownInput::new_captured(FRAME_BUTTON_FORWARD | FRAME_BUTTON_MENU)
         );
         apply_key(&mut shell, KeyCode::Escape, false);
-        assert!(!shell.release_capture_on_escape_hold(deadline));
+        assert!(!shell.advance_deadlines(deadline));
         assert!(shell.get_capture().is_some());
         apply_key(&mut shell, KeyCode::Escape, true);
-        let deadline = shell.get_escape_deadline().unwrap();
-        assert!(shell.release_capture_on_escape_hold(deadline));
+        let deadline = shell.get_next_deadline().unwrap();
+        assert!(shell.advance_deadlines(deadline));
         assert_keys_released(&mut shell, &mut buffers);
 
         press_left(&mut shell);
@@ -3974,6 +4011,59 @@ mod tests {
         let pill = find_pill(&shell);
         let dot_color = shell.shell_solver.elements()[pill + 1].bg_color;
         assert_eq!(dot_color, Theme::MOCHA.success);
+    }
+
+    // Catches a nak load that opens no bar, a bar that stays past its deadline or after a click in its pane, a bar that closes under the pointer, and a Reload with the same key that opens the bar again.
+    #[test]
+    fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_stays_under_the_pointer()
+     {
+        let t0 = Instant::now();
+        let t1 = t0 + BAR_REVEAL_DURATION;
+        let fetch_body = || FetchedBody {
+            body: counted_loop_image(1),
+            timings: LoadTimings {
+                connect_us: 0.0,
+                first_byte_us: 0.0,
+                total_us: 0.0,
+            },
+        };
+        let open_loaded_remote = || {
+            let remote = RemoteAddress::parse("nak://127.0.0.1:1/bar.nak").unwrap();
+            let (load_sender, _) = mpsc::channel();
+            let mut view = View::open_remote(remote, &load_sender, &Arc::new(Mutex::new(None)));
+            view.finish_load(Ok(fetch_body()));
+            view
+        };
+        let mut buffers = FrameBuffers::new();
+        let mut shell = Shell::new(open_loaded_remote());
+        shell.render_opening_frame(1280, 800);
+        buffers.draw(&mut shell);
+        assert!(find_shell_rect(&shell, VIEW_BAR).is_some());
+        assert!(!shell.advance_deadlines(t0));
+        assert_eq!(shell.get_next_deadline(), Some(t1));
+        assert!(shell.advance_deadlines(t1));
+        buffers.draw(&mut shell);
+        assert!(find_shell_rect(&shell, VIEW_BAR).is_none());
+
+        shell.load_into_view(0, Ok(open_loaded_remote()), 1280, 800);
+        shell.advance_deadlines(t1);
+        click_at(&mut shell, &mut buffers, 640, 400);
+        assert_eq!(shell.get_next_deadline(), None);
+        buffers.draw(&mut shell);
+        assert!(find_shell_rect(&shell, VIEW_BAR).is_none());
+
+        shell.load_into_view(0, Ok(open_loaded_remote()), 1280, 800);
+        shell.advance_deadlines(t1);
+        shell.record_pointer(PhysicalPosition::new(640.0, 60.0));
+        assert!(!shell.advance_deadlines(t1 + BAR_REVEAL_DURATION));
+        buffers.draw(&mut shell);
+        assert!(find_shell_rect(&shell, VIEW_BAR).is_some());
+
+        shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+        shell.reload_view(0, 1280, 800);
+        shell.get_view_mut(0).finish_load(Ok(fetch_body()));
+        shell.advance_deadlines(t1);
+        assert_eq!(shell.get_next_deadline(), None);
     }
 
     #[test]

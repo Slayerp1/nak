@@ -177,14 +177,14 @@ impl ApplicationHandler for App {
 
     // @INVARIANT Windows repeats only the key pressed last, so a held Esc is timed by the event loop
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.shell.release_capture_on_escape_hold(Instant::now()) {
+        if self.shell.advance_deadlines(Instant::now()) {
             self.request_redraw();
         }
         self.update_pointer_lock();
         self.update_ime();
         let control_flow = self
             .shell
-            .get_escape_deadline()
+            .get_next_deadline()
             .map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         event_loop.set_control_flow(control_flow);
     }

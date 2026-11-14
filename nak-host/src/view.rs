@@ -101,8 +101,16 @@ pub struct FieldEdit {
     pub pending_flags: u32,
 }
 
+#[derive(Copy, Clone, PartialEq)]
+pub enum BarReveal {
+    None,
+    Pending,
+    Until(Instant),
+}
+
 pub struct View {
     pub input: InputState,
+    pub bar_reveal: BarReveal,
     source: ViewSource,
     solver: LayoutSolver,
     state: ViewState,
@@ -169,7 +177,10 @@ impl View {
             Arc::clone(wake),
         );
         let mut view = Self::from_source(ViewSource::Remote(remote));
-        view.state = ViewState::Loading { ticket };
+        view.state = ViewState::Loading {
+            ticket,
+            previous_pubkey: None,
+        };
         view
     }
 
@@ -221,7 +232,7 @@ impl View {
     }
 
     pub fn holds_ticket(&self, ticket: u64) -> bool {
-        self.state == ViewState::Loading { ticket }
+        matches!(self.state, ViewState::Loading { ticket: loading, .. } if loading == ticket)
             || matches!(
                 &self.source,
                 ViewSource::Guest(guest) if guest.fault_symbol == FaultSymbol::LookingUp { ticket }
@@ -500,6 +511,7 @@ impl View {
     }
 
     pub fn reload(&mut self, load_sender: &Sender<LoadResult>, wake: &WakeProxy) -> bool {
+        let previous_pubkey = self.get_guest().map(|guest| guest.read_header().pubkey);
         let remote = match &self.source {
             ViewSource::Page(_) => return false,
             ViewSource::Remote(remote) => remote.clone(),
@@ -512,6 +524,13 @@ impl View {
             },
         };
         *self = Self::open_remote(remote, load_sender, wake);
+        if let ViewState::Loading {
+            previous_pubkey: kept,
+            ..
+        } = &mut self.state
+        {
+            *kept = previous_pubkey;
+        }
         true
     }
 
@@ -520,15 +539,26 @@ impl View {
             return;
         };
         let remote = remote.clone();
+        let previous_pubkey = match self.state {
+            ViewState::Loading {
+                previous_pubkey, ..
+            } => previous_pubkey,
+            _ => None,
+        };
         let loaded = outcome.and_then(|fetched| {
             let created = create_instance(&fetched.body, remote.get_key())?;
-            Ok(Self::new(
+            let pubkey = read_header(&fetched.body).pubkey;
+            let mut view = Self::new(
                 GuestAddress::Remote(remote),
                 fetched.body,
                 created.instance,
                 created.verify_us,
                 Some(fetched.timings),
-            ))
+            );
+            if previous_pubkey != Some(pubkey) {
+                view.bar_reveal = BarReveal::Pending;
+            }
+            Ok(view)
         });
         match loaded {
             Ok(view) => *self = view,
@@ -638,6 +668,7 @@ impl View {
     fn from_source(source: ViewSource) -> Self {
         Self {
             input: InputState::default(),
+            bar_reveal: BarReveal::None,
             source,
             solver: LayoutSolver::new(),
             state: ViewState::Running { hot_frames: 0 },
@@ -929,9 +960,14 @@ enum ViewSource {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ViewState {
-    Running { hot_frames: u32 },
+    Running {
+        hot_frames: u32,
+    },
     Throttled,
-    Loading { ticket: u64 },
+    Loading {
+        ticket: u64,
+        previous_pubkey: Option<[u8; 32]>,
+    },
     Failed(ViewError),
 }
 

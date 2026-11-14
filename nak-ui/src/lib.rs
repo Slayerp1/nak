@@ -696,12 +696,13 @@ impl Style {
         self
     }
 
-    /// Wraps at the width of the parent together with `expand_w`, and at its own width without it.
+    /// Breaks a row or a text into lines at the width of the element. Without `expand_w` the element is as wide as its content on one line, up to the width of the parent.
     pub const fn wrap(mut self) -> Self {
         self.0.layout_flags |= LAYOUT_WRAP;
         self
     }
 
+    /// Places the children in columns as wide as the first child, as many as the width holds, each child in the shortest column.
     pub const fn masonry(mut self) -> Self {
         self.0.layout_flags =
             (self.0.layout_flags & !LAYOUT_COL) | LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_MASONRY;
@@ -713,6 +714,7 @@ impl Style {
         self
     }
 
+    /// Shares the width left in a row equally with the other `expand_w` children and fills the width of any other parent. A width set with `w` is the smallest the element gets.
     pub const fn expand_w(mut self) -> Self {
         self.0.layout_flags |= LAYOUT_EXPAND_W;
         self
@@ -723,11 +725,13 @@ impl Style {
         self
     }
 
+    /// Centers the children along the main axis. A wrapping row centers each line, and a masonry centers its block of columns.
     pub const fn center_main(mut self) -> Self {
         self.0.layout_flags |= ALIGN_CENTER_MAIN;
         self
     }
 
+    /// Centers each child across the main axis. In a wrapping row the child is centered in the height of its line.
     pub const fn center_cross(mut self) -> Self {
         self.0.layout_flags |= ALIGN_CENTER_CROSS;
         self

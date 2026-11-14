@@ -14,20 +14,53 @@ const HEADER_GAP: u16 = 8;
 const ROW_GAP: u16 = 8;
 const KEY_WIDTH: u16 = 160;
 const COLUMN_GAP: u16 = 16;
+const GROUP_WIDTH: u16 = 432;
+const GROUP_GAP: u16 = 16;
 const LICENSE_GAP: u16 = 12;
 const NAME_FONT_PX: u16 = 24;
 const HEADING_FONT_PX: u16 = 20;
 const BODY_FONT_PX: u16 = 16;
 const DETAIL_FONT_PX: u16 = 14;
-const SHORTCUTS: [(&str, &str); 8] = [
-    ("Ctrl+L", "Focus address bar"),
-    ("Ctrl+T", "New tab"),
-    ("Ctrl+W", "Close tab"),
-    ("Middle click", "Close tab under pointer"),
-    ("Ctrl+Tab", "Next tab"),
-    ("Ctrl+Shift+Tab", "Previous tab"),
-    ("F5", "Reload pane"),
-    ("F12", "Toggle DevTools"),
+const SHORTCUT_GROUPS: [ShortcutGroup; 4] = [
+    ShortcutGroup {
+        title: "Tabs",
+        shortcuts: &[
+            ("Ctrl+T", "New tab"),
+            ("Ctrl+Shift+W", "Close tab"),
+            ("Ctrl+Tab", "Next tab"),
+            ("Ctrl+Shift+Tab", "Previous tab"),
+            ("Middle click", "Close tab under pointer"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Views",
+        shortcuts: &[
+            ("Ctrl+\\", "New view"),
+            ("Ctrl+W", "Close view"),
+            ("Ctrl+.", "Next view"),
+            ("Ctrl+,", "Previous view"),
+            ("Alt+1..4", "Select view"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Layout",
+        shortcuts: &[
+            ("Alt+\\", "Next layout"),
+            ("Shift+Alt+\\", "Previous layout"),
+            ("Shift+Alt+Arrow", "Move divider, also WASD"),
+            ("Shift+Alt+0", "Reset dividers"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Page",
+        shortcuts: &[
+            ("Ctrl+L", "Focus address bar"),
+            ("Alt+Enter", "Open address in new tab"),
+            ("Shift+Alt+Enter", "Open address in new view"),
+            ("F5 or Ctrl+R", "Reload view"),
+            ("F12", "Toggle DevTools"),
+        ],
+    },
 ];
 
 #[derive(Copy, Clone)]
@@ -90,6 +123,11 @@ pub fn build_status_page(ui: &mut Ui<&mut LayoutSolver>, address: &str, status: 
     });
 }
 
+struct ShortcutGroup {
+    title: &'static str,
+    shortcuts: &'static [(&'static str, &'static str)],
+}
+
 fn build_home(ui: &mut Ui<&mut LayoutSolver>) {
     let theme = ui.theme;
     let page = Style::new()
@@ -121,16 +159,28 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>) {
 
 fn write_shortcuts(ui: &mut Ui<&mut LayoutSolver>) {
     let theme = ui.theme;
+    let title_style = Style::new().font(HEADING_FONT_PX).text_color(theme.primary);
     let key_style = Style::new()
         .w(KEY_WIDTH)
         .font(HEADING_FONT_PX)
         .text_color(theme.text);
     let value_style = Style::new().font(BODY_FONT_PX).text_color(theme.text_muted);
-    ui.container(Style::new().col().gap(ROW_GAP), |ui| {
-        for &(key, value) in &SHORTCUTS {
-            ui.container(Style::new().row().center_cross().gap(COLUMN_GAP), |ui| {
-                ui.text(key_style, key);
-                ui.text(value_style, value);
+    let pairs = Style::new().row().wrap().center_main().gap(GROUP_GAP);
+    ui.container(pairs, |ui| {
+        for pair in SHORTCUT_GROUPS.chunks(2) {
+            ui.container(pairs, |ui| {
+                for group in pair {
+                    ui.container(Style::new().col().w(GROUP_WIDTH).gap(ROW_GAP), |ui| {
+                        ui.text(title_style, group.title);
+                        for &(key, value) in group.shortcuts {
+                            let row = Style::new().row().center_cross().gap(COLUMN_GAP);
+                            ui.container(row, |ui| {
+                                ui.text(key_style, key);
+                                ui.text(value_style, value);
+                            });
+                        }
+                    });
+                }
             });
         }
     });
@@ -151,4 +201,55 @@ fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
             .text_color(theme.text_muted);
         ui.text(text, INTER_LICENSE);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::tests::DeterministicAtlas;
+    use crate::layout::{ClipRect, NodeRect};
+    use nak_abi::LAYOUT_WRAP;
+
+    #[test]
+    fn the_shortcut_groups_land_in_four_two_or_one_columns_with_every_line_centered() {
+        let pair_w = i32::from(2 * GROUP_WIDTH + GROUP_GAP);
+        let all_w = 2 * pair_w + i32::from(GROUP_GAP);
+        let padding = i32::from(PAGE_PADDING);
+        let cases: [(i32, &[usize]); 3] = [
+            (all_w + 100, &[4]),
+            (pair_w, &[2, 2]),
+            (pair_w - 1, &[1, 1, 1, 1]),
+        ];
+        let mut solver = LayoutSolver::new();
+        let mut atlas = DeterministicAtlas::default();
+        for (inner_w, shape) in cases {
+            let mut ui = solver.begin_host_frame(0, 0);
+            HostPage::Home.build(&mut ui);
+            let viewport = ClipRect::from_viewport(0, 0, inner_w + 2 * padding, 2000);
+            solver
+                .solve(viewport, 0, -1, -1, None, None, None, &mut atlas, &mut [])
+                .unwrap();
+            let elements = solver.elements();
+            let outer = (elements.iter())
+                .position(|element| element.layout_flags & LAYOUT_WRAP != 0)
+                .unwrap();
+            let groups: Vec<NodeRect> = (outer..elements.len())
+                .filter(|&index| {
+                    let parent = elements[index].parent_idx as usize;
+                    parent > outer && elements[parent].parent_idx as usize == outer
+                })
+                .map(|index| solver.get_node_rect(index))
+                .collect();
+            assert_eq!(solver.get_node_rect(outer).w, inner_w.min(all_w));
+            let lines: Vec<&[NodeRect]> = groups.chunk_by(|a, b| a.y == b.y).collect();
+            let found: Vec<usize> = lines.iter().map(|line| line.len()).collect();
+            assert_eq!(found, shape, "inner width {inner_w}");
+            for line in lines {
+                let last = line[line.len() - 1];
+                let left = line[0].x - padding;
+                let right = padding + inner_w - (last.x + last.w);
+                assert!(left.abs_diff(right) <= 1, "inner width {inner_w}");
+            }
+        }
+    }
 }

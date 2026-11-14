@@ -184,6 +184,25 @@ impl View {
         view
     }
 
+    pub fn clone_fresh(
+        &self,
+        load_sender: &Sender<LoadResult>,
+        wake: &WakeProxy,
+    ) -> Result<Self, String> {
+        match &self.source {
+            ViewSource::Page(page) => Ok(Self::from_page(*page)),
+            ViewSource::Remote(remote)
+            | ViewSource::Guest(Guest {
+                address: GuestAddress::Remote(remote),
+                ..
+            }) => Ok(Self::open_remote(remote.clone(), load_sender, wake)),
+            ViewSource::Guest(Guest {
+                address: GuestAddress::File(path),
+                ..
+            }) => Self::open_file(path),
+        }
+    }
+
     pub fn get_title(&self) -> Cow<'_, str> {
         match &self.source {
             ViewSource::Guest(guest) => strip_image_extension(guest.address.get_title()),

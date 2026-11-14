@@ -13,6 +13,14 @@ const DIVIDER_CENTER: u16 = 5_000;
 const THREE_COLUMN_DIVIDERS: [u16; 2] = [3_333, 6_667];
 const DIVIDER_STEP: u16 = 500;
 const MIN_PANE_PX: i32 = 160;
+// @INVARIANT The order follows the declaration of ThreeSplit, so the discriminant of a layout is its index here
+const THREE_SPLITS: [ThreeSplit; 5] = [
+    ThreeSplit::LeftMain,
+    ThreeSplit::RightMain,
+    ThreeSplit::TopMain,
+    ThreeSplit::BottomMain,
+    ThreeSplit::ThreeColumns,
+];
 
 pub(super) struct Tab {
     pub(super) serial: u32,
@@ -137,10 +145,10 @@ impl Tab {
         }
     }
 
-    pub(super) fn cycle_split(&mut self) {
+    pub(super) fn cycle_split(&mut self, is_backward: bool) {
         match self.views.len() {
             2 => self.two_split = self.two_split.cycle(),
-            3 => self.three_split = self.three_split.cycle(),
+            3 => self.three_split = self.three_split.cycle(is_backward),
             _ => {}
         }
     }
@@ -172,7 +180,6 @@ impl Tab {
         divider.is_some_and(|divider| mem::replace(target, divider) != divider)
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(super) fn step_divider(&mut self, area: ClipRect, direction: [i32; 2]) -> bool {
         let [direction_x, direction_y] = direction;
         let slot = if direction_y != 0 {
@@ -194,7 +201,6 @@ impl Tab {
         self.move_divider(slot, area, target)
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(super) fn reset_dividers(&mut self) -> bool {
         let (dividers, centered) = if self.is_three_columns() {
             (&mut self.three_col_dividers, THREE_COLUMN_DIVIDERS)
@@ -247,14 +253,10 @@ enum ThreeSplit {
 }
 
 impl ThreeSplit {
-    fn cycle(self) -> Self {
-        match self {
-            Self::LeftMain => Self::RightMain,
-            Self::RightMain => Self::TopMain,
-            Self::TopMain => Self::BottomMain,
-            Self::BottomMain => Self::ThreeColumns,
-            Self::ThreeColumns => Self::LeftMain,
-        }
+    fn cycle(self, is_backward: bool) -> Self {
+        let count = THREE_SPLITS.len();
+        let step = if is_backward { count - 1 } else { 1 };
+        THREE_SPLITS[(self as usize + step) % count]
     }
 }
 
@@ -285,14 +287,6 @@ fn split_y(rect: ClipRect, y: i32) -> [ClipRect; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const THREE_SPLITS: [ThreeSplit; 5] = [
-        ThreeSplit::LeftMain,
-        ThreeSplit::RightMain,
-        ThreeSplit::TopMain,
-        ThreeSplit::BottomMain,
-        ThreeSplit::ThreeColumns,
-    ];
 
     // Catches panes that overlap, leave a gap or spill past the body below the 36 px bar for any count of Views and any layout of three, and a divider that runs over a pane, stops short of a pane edge or meets the other in a cross outside the grid.
     #[test]

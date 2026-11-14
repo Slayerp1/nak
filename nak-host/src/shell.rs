@@ -72,6 +72,7 @@ const MENU_GAP: u16 = 2;
 const NO_POINTER: i16 = -1;
 const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
 const MULTI_CLICK_DISTANCE_PX: u16 = 4;
+const RESIZE_REPEAT_INTERVAL: Duration = Duration::from_millis(200);
 const EDGE_SCROLL_BELT_PX: u16 = 20;
 const EDGE_SCROLL_SPEED_PER_PX: f64 = 20.0;
 const MAX_AUTO_SCROLL_STEP: Duration = Duration::from_millis(50);
@@ -92,6 +93,7 @@ const RELOAD_VIEW_ID_NAME: &str = "reload_view";
 const ADDRESS_ID_NAME: &str = "address";
 const BAR_RELOAD_ID_NAME: &str = "bar_reload";
 const VIEW_CLOSE_ID_NAME: &str = "view_close";
+const SELECT_VIEW_ID_NAME: &str = "select_view";
 const RESUME_ID_NAME: &str = "resume";
 const SCROLLBAR_ID_NAME: &str = "scrollbar";
 const MENU: u64 = id("menu");
@@ -101,6 +103,9 @@ const MENU_DEVTOOLS: u64 = id("menu_devtools");
 const NEW_TAB: u64 = id("new_tab");
 const NEW_VIEW: u64 = id("new_view");
 const SPLIT: u64 = id("split");
+const PREVIOUS_SPLIT: u64 = id("previous_split");
+const OPEN_IN_NEW_TAB: u64 = id("open_in_new_tab");
+const OPEN_IN_NEW_VIEW: u64 = id("open_in_new_view");
 const DEVTOOLS: u64 = id("devtools");
 const CLOSE: u64 = id("close");
 const DIVIDER_X: u64 = id("divider_x");
@@ -164,6 +169,7 @@ pub struct Shell {
     clicks: Option<ClickSeries>,
     auto_scrolled_at: Option<Instant>,
     has_auto_scrolled: bool,
+    divider_stepped_at: Option<Instant>,
     scroll_line_px: f32,
     load_sender: Sender<LoadResult>,
     loads: Receiver<LoadResult>,
@@ -202,6 +208,7 @@ impl Shell {
             clicks: None,
             auto_scrolled_at: None,
             has_auto_scrolled: false,
+            divider_stepped_at: None,
             scroll_line_px: Atlas::new_empty().line_height(SCROLL_FONT_PX) as f32,
             load_sender,
             loads,
@@ -586,9 +593,16 @@ impl Shell {
             self.select_all_text();
             return true;
         }
+        if let Some(moved) =
+            self.apply_divider_key(event.physical_key, event.repeat, Instant::now())
+        {
+            self.input.pending_shell_change |= moved;
+            return moved;
+        }
+        let shortcut_id = self.find_shortcut_id(event, is_shortcut);
         let changes_shell = if event.repeat {
             false
-        } else if let Some(id) = self.find_shortcut_id(event, is_shortcut) {
+        } else if let Some(id) = shortcut_id {
             self.apply_shell_action(id, window_w, window_h)
         } else {
             match &event.logical_key {
@@ -609,6 +623,9 @@ impl Shell {
         if changes_shell {
             self.input.pending_shell_change = true;
             return true;
+        }
+        if shortcut_id.is_some() {
+            return false;
         }
         if self.apply_field_key(&event.logical_key, is_shortcut) {
             return true;
@@ -955,7 +972,10 @@ impl Shell {
                 self.focus_address();
             }
             NEW_VIEW => self.open_new_view(window_w, window_h),
-            SPLIT => self.cycle_split(),
+            SPLIT => self.cycle_split(false),
+            PREVIOUS_SPLIT => self.cycle_split(true),
+            OPEN_IN_NEW_TAB => self.open_view_copy(false, window_w, window_h),
+            OPEN_IN_NEW_VIEW => self.open_view_copy(true, window_w, window_h),
             DEVTOOLS | MENU_DEVTOOLS => self.devtools.visible = !self.devtools.visible,
             PRESENT_MODE => self.devtools.present_mode_requested = true,
             DISMISS_OPEN_ERROR => self.get_tab_mut().open_error = None,
@@ -977,7 +997,9 @@ impl Shell {
                 } else if let Some(index) = self.find_view_index(RELOAD_VIEW_ID_NAME, id) {
                     self.reload_view(index, window_w, window_h);
                 } else if let Some(index) = self.find_view_index(VIEW_CLOSE_ID_NAME, id) {
-                    self.close_view(index);
+                    self.close_view(index, window_w, window_h);
+                } else if let Some(index) = self.find_view_index(SELECT_VIEW_ID_NAME, id) {
+                    self.activate_view(index);
                 } else if let Some(index) = self.find_view_index(RESUME_ID_NAME, id) {
                     self.get_view_mut(index).resume();
                 } else {
@@ -1202,20 +1224,54 @@ impl Shell {
         self.revealed_view = self.find_reveal_zone_view();
     }
 
-    fn cycle_split(&mut self) {
-        self.get_tab_mut().cycle_split();
+    fn cycle_split(&mut self, is_backward: bool) {
+        self.get_tab_mut().cycle_split(is_backward);
         self.revealed_view = self.find_reveal_zone_view();
     }
 
-    fn close_view(&mut self, index: usize) {
-        if self.get_tab().views.len() == 1 {
+    fn close_view(&mut self, index: usize, window_w: u32, window_h: u32) {
+        if self.get_tab().views.len() > 1 {
+            self.end_drag();
+            self.close_address_edit();
+            self.devtools.inspected_element = None;
+            self.get_tab_mut().remove_view(index);
+            self.revealed_view = self.find_reveal_zone_view();
+        } else if self.tabs.len() > 1 {
+            self.close_tab_at(self.active);
+            self.render_pending_opening_frames(window_w, window_h);
+        } else if self.get_active_view().is_home_page() {
+            self.exit_requested = true;
+        } else {
+            let home = View::from_page(HostPage::Home);
+            self.load_into_view(index, Ok(home), window_w, window_h);
+        }
+    }
+
+    fn open_view_copy(&mut self, in_new_view: bool, window_w: u32, window_h: u32) {
+        let tab = self.get_tab();
+        if in_new_view && tab.views.len() == MAX_VIEWS {
             return;
         }
-        self.end_drag();
-        self.close_address_edit();
-        self.devtools.inspected_element = None;
-        self.get_tab_mut().remove_view(index);
-        self.revealed_view = self.find_reveal_zone_view();
+        let opened = match self.get_address_edit() {
+            Some(edit) => View::open(edit.get_text(), &self.load_sender, &self.wake),
+            None => tab
+                .get_active_view()
+                .clone_fresh(&self.load_sender, &self.wake),
+        };
+        match opened {
+            Ok(view) if in_new_view => {
+                if let Some(index) = self.get_tab_mut().add_view() {
+                    self.load_into_view(index, Ok(view), window_w, window_h);
+                    self.activate_view(index);
+                    self.revealed_view = self.find_reveal_zone_view();
+                }
+            }
+            Ok(view) => {
+                self.close_address_edit();
+                self.open_tab(Ok(view), window_w, window_h);
+            }
+            Err(message) => self.get_tab_mut().open_error = Some(message),
+        }
     }
 
     fn record_click(&mut self, now: Instant) -> TextUnit {
@@ -1244,7 +1300,11 @@ impl Shell {
         let shell_hot_id = self.find_shell_hot_id();
         self.dismiss_on_press(shell_hot_id);
         if DIVIDERS.contains(&shell_hot_id) {
-            self.mode = Mode::Dragging(Drag::Divider(shell_hot_id));
+            if unit == TextUnit::Char {
+                self.mode = Mode::Dragging(Drag::Divider(shell_hot_id));
+            } else {
+                self.input.pending_shell_change |= self.get_tab_mut().reset_dividers();
+            }
             return;
         }
         if let Some(view_index) = self.find_view_index(SCROLLBAR_ID_NAME, shell_hot_id) {
@@ -1394,6 +1454,33 @@ impl Shell {
             .is_some_and(|slot| tab.move_divider(slot, body, pointer))
     }
 
+    fn apply_divider_key(
+        &mut self,
+        key: PhysicalKey,
+        is_repeat: bool,
+        now: Instant,
+    ) -> Option<bool> {
+        let modifiers = self.modifiers;
+        if !modifiers.alt_key() || !modifiers.shift_key() || modifiers.control_key() {
+            return None;
+        }
+        let direction = match key {
+            PhysicalKey::Code(KeyCode::ArrowLeft | KeyCode::KeyA) => [-1, 0],
+            PhysicalKey::Code(KeyCode::ArrowRight | KeyCode::KeyD) => [1, 0],
+            PhysicalKey::Code(KeyCode::ArrowUp | KeyCode::KeyW) => [0, -1],
+            PhysicalKey::Code(KeyCode::ArrowDown | KeyCode::KeyS) => [0, 1],
+            PhysicalKey::Code(KeyCode::Digit0) => return Some(self.get_tab_mut().reset_dividers()),
+            _ => return None,
+        };
+        let last = self.divider_stepped_at;
+        if is_repeat && last.is_some_and(|last| now.duration_since(last) < RESIZE_REPEAT_INTERVAL) {
+            return Some(false);
+        }
+        self.divider_stepped_at = Some(now);
+        let body = self.body_rect;
+        Some(self.get_tab_mut().step_divider(body, direction))
+    }
+
     fn start_scrollbar_drag(&mut self, view_index: usize) {
         let Some(thumb) = self.get_view(view_index).calculate_scroll_thumb() else {
             return;
@@ -1519,19 +1606,40 @@ impl Shell {
 
     fn find_shortcut_id(&self, event: &KeyEvent, is_shortcut: bool) -> Option<u64> {
         let active_view = self.get_tab().active_view as u32;
+        let is_shifted = self.modifiers.shift_key();
+        let is_alt = self.modifiers.alt_key() && !self.modifiers.control_key();
+        let is_key = |code| event.physical_key == PhysicalKey::Code(code);
         match &event.logical_key {
             Key::Named(NamedKey::F5) => Some(id_idx(BAR_RELOAD_ID_NAME, active_view)),
             Key::Named(NamedKey::F12) => Some(DEVTOOLS),
-            Key::Named(NamedKey::Tab) if is_shortcut => {
-                Some(self.pick_cycled_tab_id(self.modifiers.shift_key()))
-            }
+            Key::Named(NamedKey::Tab) if is_shortcut => Some(self.pick_cycled_tab_id(is_shifted)),
+            Key::Named(NamedKey::Enter) if is_alt && is_shifted => Some(OPEN_IN_NEW_VIEW),
+            Key::Named(NamedKey::Enter) if is_alt => Some(OPEN_IN_NEW_TAB),
+            _ if is_alt => match event.physical_key {
+                PhysicalKey::Code(KeyCode::Backslash) if is_shifted => Some(PREVIOUS_SPLIT),
+                PhysicalKey::Code(KeyCode::Backslash) => Some(SPLIT),
+                PhysicalKey::Code(KeyCode::Digit1) => Some(id_idx(SELECT_VIEW_ID_NAME, 0)),
+                PhysicalKey::Code(KeyCode::Digit2) => Some(id_idx(SELECT_VIEW_ID_NAME, 1)),
+                PhysicalKey::Code(KeyCode::Digit3) => Some(id_idx(SELECT_VIEW_ID_NAME, 2)),
+                PhysicalKey::Code(KeyCode::Digit4) => Some(id_idx(SELECT_VIEW_ID_NAME, 3)),
+                _ => None,
+            },
             _ if !is_shortcut => None,
+            _ if is_key(KeyCode::Backslash) => Some(NEW_VIEW),
+            _ if is_key(KeyCode::Comma) => Some(self.pick_cycled_view_id(true)),
+            _ if is_key(KeyCode::Period) => Some(self.pick_cycled_view_id(false)),
             _ if is_letter_key(event, "t", KeyCode::KeyT) => Some(NEW_TAB),
-            _ if is_letter_key(event, "w", KeyCode::KeyW) => {
+            _ if is_letter_key(event, "w", KeyCode::KeyW) && is_shifted => {
                 Some(id_idx(TAB_CLOSE_ID_NAME, self.get_tab().serial))
+            }
+            _ if is_letter_key(event, "w", KeyCode::KeyW) => {
+                Some(id_idx(VIEW_CLOSE_ID_NAME, active_view))
             }
             _ if is_letter_key(event, "l", KeyCode::KeyL) => {
                 Some(id_idx(ADDRESS_ID_NAME, active_view))
+            }
+            _ if is_letter_key(event, "r", KeyCode::KeyR) => {
+                Some(id_idx(BAR_RELOAD_ID_NAME, active_view))
             }
             _ => None,
         }
@@ -1541,6 +1649,14 @@ impl Shell {
         let count = self.tabs.len();
         let step = if is_backward { count - 1 } else { 1 };
         id_idx(TAB_ID_NAME, self.tabs[(self.active + step) % count].serial)
+    }
+
+    fn pick_cycled_view_id(&self, is_backward: bool) -> u64 {
+        let tab = self.get_tab();
+        let count = tab.views.len();
+        let step = if is_backward { count - 1 } else { 1 };
+        let index = (tab.active_view + step) % count;
+        id_idx(SELECT_VIEW_ID_NAME, index as u32)
     }
 
     fn focus_address(&mut self) {
@@ -2536,7 +2652,7 @@ mod tests {
     const SYMBOL_WAIT: Duration = Duration::from_secs(10);
     const CACHE_IDLE_FRAMES: usize = 5;
 
-    // Catches a tab id built from the index, which sends a click or Ctrl+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
+    // Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
     #[test]
     fn closing_a_tab_keeps_the_active_one_by_serial_and_closing_the_last_requests_the_exit() {
         let mut shell = Shell::new(View::from_page(HostPage::Home));
@@ -3607,6 +3723,75 @@ mod tests {
         assert_eq!(shell.active, 2);
     }
 
+    // Catches a new View, a layout change or a switch that replaces the running guest, a previous layout or View that steps forward, a copy that opens a fifth View, changes the View it copies or ignores the typed address, and a Ctrl+W that closes a View other than the active one, takes two presses for a tab of one View, or exits from a guest before it goes home.
+    #[test]
+    fn the_view_keys_leave_the_guest_running_and_ctrl_w_closes_views_then_tabs_then_goes_home() {
+        let files = GuestFiles::write("view_keys", 2);
+        let [guest, typed] = [files.get_address(0), files.get_address(1)];
+        let home = HostPage::Home.get_address();
+        let apply = |shell: &mut Shell, id: u64| shell.apply_shell_action(id, 1280, 800);
+        let close_active_view = |shell: &mut Shell| {
+            let close = id_idx(VIEW_CLOSE_ID_NAME, shell.get_tab().active_view as u32);
+            shell.apply_shell_action(close, 1280, 800)
+        };
+        let read_rects = |shell: &Shell| shell.get_tab().calculate_pane_rects(shell.body_rect);
+        let read_guest_frame =
+            |shell: &Shell| shell.get_view(0).get_guest().unwrap().read_frame_context();
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        shell.render_opening_frame(1280, 800);
+        let guest_frame = read_guest_frame(&shell);
+
+        apply(&mut shell, NEW_VIEW);
+        apply(&mut shell, NEW_VIEW);
+        let left_main = read_rects(&shell);
+        apply(&mut shell, SPLIT);
+        let right_main = read_rects(&shell);
+        apply(&mut shell, PREVIOUS_SPLIT);
+        assert_eq!(read_rects(&shell), left_main);
+        apply(&mut shell, PREVIOUS_SPLIT);
+        assert_ne!(read_rects(&shell), right_main);
+        apply(&mut shell, id_idx(SELECT_VIEW_ID_NAME, 0));
+        let previous = shell.pick_cycled_view_id(true);
+        apply(&mut shell, previous);
+        assert_eq!(shell.get_tab().active_view, 2);
+        let next = shell.pick_cycled_view_id(false);
+        apply(&mut shell, next);
+        assert_eq!(shell.get_tab().active_view, 0);
+
+        apply(&mut shell, OPEN_IN_NEW_VIEW);
+        apply(&mut shell, OPEN_IN_NEW_VIEW);
+        assert_eq!(collect_addresses(&shell), [guest, home, home, guest]);
+        assert_eq!(read_guest_frame(&shell), guest_frame);
+        apply(&mut shell, id_idx(ADDRESS_ID_NAME, 1));
+        shell.get_address_edit_mut().unwrap().insert(typed);
+        apply(&mut shell, OPEN_IN_NEW_TAB);
+        assert_eq!(collect_addresses(&shell), [typed]);
+        assert_eq!(shell.tabs[0].views[1].get_address(), home);
+        assert!(shell.tabs[0].address_draft.is_none());
+        apply(&mut shell, id_idx(ADDRESS_ID_NAME, 0));
+        shell.get_address_edit_mut().unwrap().insert(guest);
+        apply(&mut shell, OPEN_IN_NEW_VIEW);
+        assert_eq!(collect_addresses(&shell), [typed, guest]);
+        apply(&mut shell, OPEN_IN_NEW_TAB);
+        assert_eq!(collect_addresses(&shell), [guest]);
+
+        close_active_view(&mut shell);
+        assert_eq!(collect_addresses(&shell), [typed, guest]);
+        close_active_view(&mut shell);
+        assert_eq!(collect_addresses(&shell), [typed]);
+        close_active_view(&mut shell);
+        assert_eq!(shell.tabs.len(), 1);
+        for _ in 0..3 {
+            close_active_view(&mut shell);
+        }
+        assert_eq!(collect_addresses(&shell), [guest]);
+        close_active_view(&mut shell);
+        assert_eq!(collect_addresses(&shell), [home]);
+        assert!(!shell.exit_requested);
+        close_active_view(&mut shell);
+        assert!(shell.exit_requested);
+    }
+
     // Catches a redraw request that the shell ignores while no input arrives, and a guest that keeps running after it stops asking.
     #[test]
     fn an_animating_guest_runs_every_frame_without_input_and_sleeps_once_it_stops_asking() {
@@ -4272,6 +4457,63 @@ mod tests {
         let inside_last_pane = [(clamped_x + body.max_x) / 2, moved_y + 100];
         move_pointer(&mut shell, &mut buffers, inside_last_pane);
         assert_eq!(read_line_colors(&shell), [Theme::MOCHA.border; 2]);
+    }
+
+    // Catches a held resize key that walks the divider at the 30 Hz of the OS repeat, a filter that drops a quick second press, a letter key that steps against its arrow, and an Alt+Shift+0 or a double click on the band that leaves the cut where the keys moved it.
+    #[test]
+    fn a_held_resize_key_steps_once_per_200_ms_every_press_steps_and_a_reset_centers_the_cut() {
+        let start = Instant::now();
+        let apply_keys = |shell: &mut Shell, keys: &[(KeyCode, bool, u64)]| -> Vec<Option<bool>> {
+            keys.iter()
+                .map(|&(code, is_repeat, ms)| {
+                    let now = start + Duration::from_millis(ms);
+                    shell.apply_divider_key(PhysicalKey::Code(code), is_repeat, now)
+                })
+                .collect()
+        };
+        let read_cut =
+            |shell: &Shell| shell.get_tab().calculate_pane_rects(shell.body_rect)[0].max_x;
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_licenses_panes(1);
+        buffers.draw(&mut shell);
+        let centered = read_cut(&shell);
+        shell.modifiers = ModifiersState::ALT | ModifiersState::SHIFT;
+
+        let moved = apply_keys(
+            &mut shell,
+            &[
+                (KeyCode::ArrowRight, false, 0),
+                (KeyCode::KeyD, false, 10),
+                (KeyCode::KeyD, true, 40),
+                (KeyCode::KeyD, true, 70),
+                (KeyCode::KeyD, true, 100),
+                (KeyCode::KeyD, true, 210),
+                (KeyCode::KeyD, true, 240),
+            ],
+        );
+        assert_eq!(
+            moved,
+            [true, true, false, false, false, true, false].map(Some)
+        );
+        let stepped = read_cut(&shell);
+        assert!(stepped > centered);
+        apply_keys(&mut shell, &[(KeyCode::KeyA, false, 300)]);
+        assert!((centered..stepped).contains(&read_cut(&shell)));
+        assert_eq!(
+            apply_keys(&mut shell, &[(KeyCode::Digit0, false, 400)]),
+            [Some(true)]
+        );
+        assert_eq!(read_cut(&shell), centered);
+
+        apply_keys(&mut shell, &[(KeyCode::ArrowRight, false, 500)]);
+        shell.modifiers = ModifiersState::empty();
+        buffers.draw(&mut shell);
+        shell.record_pointer(PhysicalPosition::new(f64::from(read_cut(&shell)), 400.0));
+        for _ in 0..2 {
+            press_left(&mut shell);
+            release_left(&mut shell);
+        }
+        assert_eq!(read_cut(&shell), centered);
     }
 
     struct GuestFiles {

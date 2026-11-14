@@ -5,4 +5,5 @@
 *.pdb
 *.key
 *.nak
+!/nak-host/riscv-tests/**/*.nak
 *.sym

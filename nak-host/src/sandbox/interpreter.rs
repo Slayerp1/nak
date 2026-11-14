@@ -329,10 +329,17 @@ enum Flow {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+
     use super::*;
     use crate::measure::measure;
     use crate::sandbox::test_support::*;
     use crate::sandbox::verify_nak;
+
+    const RISCV_TEST_IMAGES: usize = 49;
+    const RISCV_TEST_FUEL: u32 = 100_000;
+    const TESTNUM: usize = 3;
 
     /// The slowest of the three loops on the JIT times 0.016 s sizes `MAX_FRAME_INSTRUCTIONS`.
     fn measure_program(name: &str, program: &[u32]) {
@@ -680,5 +687,52 @@ mod tests {
         for (name, code, expected) in traps {
             assert_eq!(run_program(&code, 1_000).result, expected, "{name}");
         }
+    }
+
+    #[test]
+    fn riscv_tests_rv32ui_and_rv32um_pass_on_both_engines() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("riscv-tests");
+        let paths: Vec<_> = ["rv32ui", "rv32um"]
+            .iter()
+            .flat_map(|suite| fs::read_dir(root.join(suite)).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "nak"))
+            .collect();
+        assert_eq!(paths.len(), RISCV_TEST_IMAGES, "{}", root.display());
+        let failures: Vec<String> = paths
+            .iter()
+            .filter_map(|path| {
+                let image = fs::read(path).unwrap();
+                let nak = verify_nak(&image).unwrap();
+                let interpreted = run_engine(&nak, RISCV_TEST_FUEL, Cpu::call);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let native = crate::sandbox::jit::NativeCode::new(&nak).unwrap();
+                    let jit = run_engine(&nak, RISCV_TEST_FUEL, |cpu, mem, a0, fuel| {
+                        native.call(cpu, mem, a0, fuel)
+                    });
+                    if jit != interpreted {
+                        return Some(format!(
+                            "{}: the JIT ended with {:?} at TESTNUM {} and the interpreter with {:?} at TESTNUM {}",
+                            path.display(),
+                            jit.result,
+                            jit.regs[TESTNUM],
+                            interpreted.result,
+                            interpreted.regs[TESTNUM],
+                        ));
+                    }
+                }
+                (interpreted.result.is_err() || interpreted.regs[A0] != 0).then(|| {
+                    format!(
+                        "{}: {:?} with a0 {} at TESTNUM {}",
+                        path.display(),
+                        interpreted.result,
+                        interpreted.regs[A0],
+                        interpreted.regs[TESTNUM],
+                    )
+                })
+            })
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

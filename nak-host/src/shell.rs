@@ -40,10 +40,12 @@ use nak_ui::{
     Tone, Ui, Variant, calculate_pill_label_width, id, id_idx, pick_icon_text, with_alpha,
 };
 use tab::{MAX_VIEWS, Tab};
+use workers::RenderWorkers;
 
 mod capture;
 mod devtools;
 mod tab;
+mod workers;
 
 const BAR_HEIGHT: u16 = 36;
 const BAR_PADDING_X: u16 = 4;
@@ -174,11 +176,13 @@ pub struct Shell {
     load_sender: Sender<LoadResult>,
     loads: Receiver<LoadResult>,
     wake: WakeProxy,
+    workers: RenderWorkers,
 }
 
 impl Shell {
     pub fn new(view: View) -> Self {
         let (load_sender, loads) = mpsc::channel();
+        let wake: WakeProxy = Arc::new(Mutex::new(None));
         Self {
             tabs: vec![Tab::new(0, view)],
             active: 0,
@@ -212,7 +216,8 @@ impl Shell {
             scroll_line_px: Atlas::new_empty().line_height(SCROLL_FONT_PX) as f32,
             load_sender,
             loads,
-            wake: Arc::new(Mutex::new(None)),
+            workers: RenderWorkers::new(Arc::clone(&wake)),
+            wake,
         }
     }
 
@@ -815,7 +820,10 @@ impl Shell {
         let context = self.build_frame_context(index, view_rect, has_pointer, clicked_id);
         let mut timings = FrameTimings::default();
         let view = &mut self.tabs[self.active].views[index];
-        view.render(context, &mut timings);
+        if let Some(job) = view.dispatch_render(context, &mut timings) {
+            self.workers.send_job(job);
+            view.adopt_render(self.workers.wait_for_job(), &mut timings);
+        }
         view.request_fault_symbol(&self.load_sender, &self.wake);
         let requested_focus = self.get_view(index).get_solver().get_requested_focus();
         let takes_focus = index == self.get_tab().active_view

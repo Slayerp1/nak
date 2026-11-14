@@ -129,8 +129,12 @@ impl View {
         timings: Option<LoadTimings>,
     ) -> Self {
         Self::from_source(ViewSource::Guest(Guest {
-            instance: Box::new(instance),
-            spare_frame: CapturedFrame::default(),
+            uses_jit: instance.uses_jit(),
+            has_native_code: instance.has_native_code(),
+            instance: InstanceState::Ready {
+                instance: Box::new(instance),
+                spare_frame: CapturedFrame::default(),
+            },
             image,
             address,
             fault_symbol: FaultSymbol::Unresolved,
@@ -352,20 +356,24 @@ impl View {
         byte.is_some()
     }
 
-    pub fn render(&mut self, mut context: FrameContext, timings: &mut FrameTimings) {
-        self.has_unsolved_frame = true;
-        self.solve_cache.forget();
+    pub fn dispatch_render(
+        &mut self,
+        mut context: FrameContext,
+        timings: &mut FrameTimings,
+    ) -> Option<RenderJob> {
         let started = Instant::now();
         let guest = match &mut self.source {
             ViewSource::Guest(guest) => guest,
             ViewSource::Page(page) => {
                 let page = *page;
+                self.has_unsolved_frame = true;
+                self.solve_cache.forget();
                 let mut ui = self
                     .solver
                     .begin_host_frame(context.hot_id, context.clicked_id);
                 page.build(&mut ui);
                 record_host_frame(timings, started);
-                return;
+                return None;
             }
             ViewSource::Remote(remote) => {
                 let address = remote.format_without_key();
@@ -374,29 +382,52 @@ impl View {
                 } else {
                     NOT_LOADED_STATUS
                 };
+                self.has_unsolved_frame = true;
+                self.solve_cache.forget();
                 let mut ui = self
                     .solver
                     .begin_host_frame(context.hot_id, context.clicked_id);
                 build_status_page(&mut ui, &address, status);
                 record_host_frame(timings, started);
-                return;
+                return None;
             }
+        };
+        let ticket = NEXT_LOAD_TICKET.fetch_add(1, Ordering::Relaxed);
+        let InstanceState::Ready {
+            mut instance,
+            spare_frame,
+        } = mem::replace(&mut guest.instance, InstanceState::InFlight { ticket })
+        else {
+            unreachable!("a View hands out one job at a time");
         };
         if let Some(field) = &mut self.input.field_edit {
             if field.pending_flags & FRAME_INPUT_TEXT_EDITED != 0
                 && let Some(input) = self.solver.find_text_input(field.id)
             {
-                guest
-                    .instance
-                    .write_text_input(input.address, field.edit.get_text());
+                instance.write_text_input(input.address, field.edit.get_text());
             }
             context.focused_field = field.id;
             context.input_flags |= mem::take(&mut field.pending_flags);
         }
         self.input.focused_field = context.focused_field;
-        let result = guest.instance.run_render(context);
-        timings.guest_us = calculate_elapsed_us(started);
-        timings.guest_fuel = match result {
+        Some(RenderJob {
+            ticket,
+            instance,
+            context,
+            frame: spare_frame,
+            result: Ok(RenderFuel::default()),
+            pass0: Ok(()),
+            guest_us: 0.0,
+            pass0_us: 0.0,
+        })
+    }
+
+    pub fn adopt_render(&mut self, mut job: RenderJob, timings: &mut FrameTimings) {
+        self.has_unsolved_frame = true;
+        self.solve_cache.forget();
+        timings.guest_us = job.guest_us;
+        timings.pass0_us = job.pass0_us;
+        timings.guest_fuel = match job.result {
             Ok(fuel) => fuel,
             Err(GuestFault {
                 trap: SandboxTrap::OutOfFuel { instruction_limit },
@@ -407,20 +438,24 @@ impl View {
             },
             Err(_) => RenderFuel::default(),
         };
-        self.state = update_after_render(&self.state, result);
-        if result.is_err() {
-            self.input.field_edit = None;
-            return;
+        self.state = update_after_render(&self.state, job.result);
+        if job.result.is_ok() {
+            match job.pass0 {
+                Ok(()) => self.solver.swap_frame(&mut job.frame),
+                Err(error) => self.state = ViewState::Failed(ViewError::Layout(error)),
+            }
         }
-        let pass0_started = Instant::now();
-        match guest
-            .spare_frame
-            .capture_and_validate_pass0(&guest.instance.view())
-        {
-            Ok(()) => self.solver.swap_frame(&mut guest.spare_frame),
-            Err(error) => self.state = ViewState::Failed(ViewError::Layout(error)),
-        }
-        timings.pass0_us = calculate_elapsed_us(pass0_started);
+        let ViewSource::Guest(guest) = &mut self.source else {
+            unreachable!("only a guest View hands out a job");
+        };
+        assert!(
+            matches!(guest.instance, InstanceState::InFlight { ticket } if ticket == job.ticket),
+            "a View adopts the job it handed out"
+        );
+        guest.instance = InstanceState::Ready {
+            instance: job.instance,
+            spare_frame: job.frame,
+        };
         self.sync_field_edit();
     }
 
@@ -639,8 +674,11 @@ impl View {
     }
 
     pub fn switch_engine(&mut self) {
-        if let ViewSource::Guest(guest) = &mut self.source {
-            guest.instance.switch_engine();
+        if let ViewSource::Guest(guest) = &mut self.source
+            && let InstanceState::Ready { instance, .. } = &mut guest.instance
+        {
+            instance.switch_engine();
+            guest.uses_jit = instance.uses_jit();
         }
     }
 
@@ -815,13 +853,14 @@ impl GuestAddress {
 }
 
 pub struct Guest {
-    instance: Box<NakInstance>,
-    spare_frame: CapturedFrame,
+    instance: InstanceState,
     image: Vec<u8>,
     address: GuestAddress,
     fault_symbol: FaultSymbol,
     verify_us: f64,
     timings: Option<LoadTimings>,
+    uses_jit: bool,
+    has_native_code: bool,
 }
 
 impl Guest {
@@ -897,11 +936,35 @@ impl Guest {
     }
 
     pub fn uses_jit(&self) -> bool {
-        self.instance.uses_jit()
+        self.uses_jit
     }
 
     pub fn has_native_code(&self) -> bool {
-        self.instance.has_native_code()
+        self.has_native_code
+    }
+}
+
+pub struct RenderJob {
+    ticket: u64,
+    instance: Box<NakInstance>,
+    context: FrameContext,
+    frame: CapturedFrame,
+    result: Result<RenderFuel, GuestFault>,
+    pass0: Result<(), LayoutError>,
+    guest_us: f64,
+    pass0_us: f64,
+}
+
+impl RenderJob {
+    pub fn run(&mut self) {
+        let started = Instant::now();
+        self.result = self.instance.run_render(self.context);
+        self.guest_us = calculate_elapsed_us(started);
+        if self.result.is_ok() {
+            let pass0_started = Instant::now();
+            self.pass0 = self.frame.capture_and_validate_pass0(&self.instance.view());
+            self.pass0_us = calculate_elapsed_us(pass0_started);
+        }
     }
 }
 
@@ -978,6 +1041,16 @@ enum ViewSource {
     Guest(Guest),
     Remote(RemoteAddress),
     Page(HostPage),
+}
+
+enum InstanceState {
+    Ready {
+        instance: Box<NakInstance>,
+        spare_frame: CapturedFrame,
+    },
+    InFlight {
+        ticket: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1074,9 +1147,26 @@ impl View {
         self.solve_cache.idle_frames = 1;
     }
 
+    pub(crate) fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
+        if let Some(mut job) = self.dispatch_render(context, timings) {
+            job.run();
+            self.adopt_render(job, timings);
+        }
+    }
+
     pub(crate) fn read_guest_frame_context(&self) -> FrameContext {
-        let guest = self.get_guest().expect("the View runs a guest");
-        guest.instance.view().read_frame_context()
+        self.get_guest_instance().view().read_frame_context()
+    }
+
+    fn get_guest_instance(&self) -> &NakInstance {
+        let Some(Guest {
+            instance: InstanceState::Ready { instance, .. },
+            ..
+        }) = self.get_guest()
+        else {
+            panic!("the View holds the instance of its guest");
+        };
+        instance
     }
 }
 
@@ -1278,11 +1368,15 @@ mod tests {
         view.focus_field(id_idx("field", 0));
         assert!(view.input.field_edit.is_some());
         let passed = view.solver.elements().to_vec();
-        let ViewSource::Guest(guest) = &mut view.source else {
+        let ViewSource::Guest(Guest {
+            instance: InstanceState::Ready { instance, .. },
+            ..
+        }) = &mut view.source
+        else {
             unreachable!("the showcase runs as a guest");
         };
         let image = build_overlapping_frame_image();
-        *guest.instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+        **instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         view.render(FrameContext::default(), &mut timings);
         let ViewState::Failed(ViewError::Layout(LayoutError::FrameArenaOverlap { .. })) =
             view.state
@@ -1540,7 +1634,7 @@ mod tests {
             .find(|element| element.layout_flags & LAYOUT_RGBA_BUFFER != 0)
             .unwrap();
         let frame_bytes_used = view.solver.get_frame_bytes_used();
-        let arena = view.get_guest().unwrap().instance.view();
+        let arena = view.get_guest_instance().view();
         let pixels = arena
             .slice(element.text_offset, element.text_len, frame_bytes_used)
             .unwrap();

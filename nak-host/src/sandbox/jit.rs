@@ -56,6 +56,9 @@ pub(super) struct NativeCode {
     signature: [u8; 64],
 }
 
+// @SAFETY The code region behind `base` is owned by this value and by no other pointer, and a run sets `NATIVE_RUN` and reads `FAULT_ADDRESS` on the thread that calls it, so a move to another thread hands over the code with its fault state
+unsafe impl Send for NativeCode {}
+
 impl NativeCode {
     pub(super) fn new(image: &VerifiedNak<'_>) -> io::Result<Self> {
         Self::build(image, rank_registers)

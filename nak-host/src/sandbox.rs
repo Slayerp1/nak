@@ -296,6 +296,9 @@ struct MmuSandbox {
     layout: SectionLayout,
 }
 
+// @SAFETY The reservation behind `alloc_base` and `arena_base` is owned by this sandbox and by no other pointer, so a move to another thread hands over the whole Arena and every access runs on the thread that holds the sandbox
+unsafe impl Send for MmuSandbox {}
+
 impl MmuSandbox {
     fn new(image: &VerifiedNak<'_>) -> io::Result<Self> {
         let alloc_base = os::reserve(TOTAL_RESERVE_BYTES)?;

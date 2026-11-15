@@ -260,9 +260,32 @@ impl View {
         matches!(
             &self.source,
             ViewSource::Guest(Guest {
-                instance: InstanceState::InFlight { ticket: held },
+                instance: InstanceState::InFlight { ticket: held, .. },
                 ..
             }) if *held == ticket
+        )
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        matches!(
+            &self.source,
+            ViewSource::Guest(Guest {
+                instance: InstanceState::InFlight { .. },
+                ..
+            })
+        )
+    }
+
+    pub fn has_returned_job(&self) -> bool {
+        matches!(
+            &self.source,
+            ViewSource::Guest(Guest {
+                instance: InstanceState::InFlight {
+                    returned: Some(_),
+                    ..
+                },
+                ..
+            })
         )
     }
 
@@ -407,7 +430,13 @@ impl View {
         let InstanceState::Ready {
             mut instance,
             spare_frame,
-        } = mem::replace(&mut guest.instance, InstanceState::InFlight { ticket })
+        } = mem::replace(
+            &mut guest.instance,
+            InstanceState::InFlight {
+                ticket,
+                returned: None,
+            },
+        )
         else {
             unreachable!("a View hands out one job at a time");
         };
@@ -431,6 +460,26 @@ impl View {
             guest_us: 0.0,
             pass0_us: 0.0,
         })
+    }
+
+    pub fn keep_returned_job(&mut self, job: RenderJob) {
+        if let ViewSource::Guest(Guest {
+            instance: InstanceState::InFlight { returned, .. },
+            ..
+        }) = &mut self.source
+        {
+            *returned = Some(job);
+        }
+    }
+
+    pub fn take_returned_job(&mut self) -> Option<RenderJob> {
+        match &mut self.source {
+            ViewSource::Guest(Guest {
+                instance: InstanceState::InFlight { returned, .. },
+                ..
+            }) => returned.take(),
+            _ => None,
+        }
     }
 
     pub fn adopt_render(&mut self, mut job: RenderJob, timings: &mut FrameTimings) {
@@ -459,10 +508,6 @@ impl View {
         let ViewSource::Guest(guest) = &mut self.source else {
             unreachable!("only a guest View hands out a job");
         };
-        assert!(
-            matches!(guest.instance, InstanceState::InFlight { ticket } if ticket == job.ticket),
-            "a View adopts the job it handed out"
-        );
         guest.instance = InstanceState::Ready {
             instance: job.instance,
             spare_frame: job.frame,
@@ -799,6 +844,7 @@ impl View {
     }
 
     // @INVARIANT A View that stopped running and a field the guest dropped from its frame lose the focus, and a text the guest wrote into its buffer replaces the copy
+    // @SECURITY A text typed after the job left stays, cut to the capacity of the new frame, so the next dispatch never writes past the buffer that frame checked
     fn sync_field_edit(&mut self) {
         let is_running = self.is_running();
         let solver = &self.solver;
@@ -806,9 +852,11 @@ impl View {
         self.input.field_edit = field.and_then(|mut field| {
             let input = solver.find_text_input(field.id)?;
             let text = solver.get_element_text(input.index);
+            let keeps_text = field.pending_flags & FRAME_INPUT_TEXT_EDITED != 0;
+            let capacity = input.capacity as usize;
             field
                 .edit
-                .sync(text, input.capacity as usize, input.is_multiline);
+                .sync(text, capacity, input.is_multiline, keeps_text);
             Some(field)
         });
     }
@@ -1065,6 +1113,7 @@ enum InstanceState {
     },
     InFlight {
         ticket: u64,
+        returned: Option<RenderJob>,
     },
 }
 
@@ -1140,6 +1189,8 @@ fn record_host_frame(timings: &mut FrameTimings, started: Instant) {
 
 fn update_after_render(state: &ViewState, result: Result<RenderFuel, GuestFault>) -> ViewState {
     match (state, result) {
+        // @INVARIANT A View whose reload failed keeps its load error, so a job of the old guest that comes back after the reload changes nothing the user reads
+        (ViewState::Failed(ViewError::Load(_)), _) => state.clone(),
         (_, Err(fault)) => ViewState::Failed(ViewError::Guest(fault)),
         (ViewState::Running { hot_frames }, Ok(fuel)) => {
             if fuel.instructions < calculate_hot_frame_instructions(fuel.instruction_limit) {
@@ -1185,14 +1236,14 @@ impl View {
     }
 
     fn get_guest_instance(&self) -> &NakInstance {
-        let Some(Guest {
-            instance: InstanceState::Ready { instance, .. },
-            ..
-        }) = self.get_guest()
-        else {
-            panic!("the View holds the instance of its guest");
-        };
-        instance
+        match self.get_guest().map(|guest| &guest.instance) {
+            Some(InstanceState::Ready { instance, .. })
+            | Some(InstanceState::InFlight {
+                returned: Some(RenderJob { instance, .. }),
+                ..
+            }) => instance,
+            _ => panic!("the View holds the instance of its guest or the job that came back"),
+        }
     }
 }
 
@@ -1243,7 +1294,7 @@ mod tests {
     const LOAD_WAIT: Duration = Duration::from_secs(5);
     const OTHER_KEY: [u8; 32] = [0x11; 32];
 
-    // Catches a hot-frame counter that never resets on a cheap frame, a `>` where the limit is `>=`, a first call measured against the limit of a later call, and a fault that fails to stop a throttled view.
+    // Catches a hot-frame counter that never resets on a cheap frame, a `>` where the limit is `>=`, a first call measured against the limit of a later call, a fault that fails to stop a throttled view, and a fault of the old guest that replaces the load error of a failed reload.
     #[test]
     fn three_consecutive_hot_frames_throttle_the_view_and_a_fault_fails_it_from_any_state() {
         let fuel = |instructions, instruction_limit| {
@@ -1291,6 +1342,8 @@ mod tests {
                 ViewState::Failed(ViewError::Guest(fault))
             );
         }
+        let load_failed = ViewState::Failed(ViewError::Load(LoadError::NotFound));
+        assert_eq!(update_after_render(&load_failed, Err(fault)), load_failed);
     }
 
     // Catches a throttle policy that counts instructions from the wrong source or lets a real guest keep burning its budget past the third click.

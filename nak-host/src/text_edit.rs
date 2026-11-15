@@ -104,10 +104,18 @@ impl TextEdit {
         mem::take(&mut self.has_changed)
     }
 
-    pub fn sync(&mut self, text: &str, max_bytes: usize, is_multiline: bool) {
+    pub fn sync(&mut self, text: &str, max_bytes: usize, is_multiline: bool, keeps_text: bool) {
         self.max_bytes = max_bytes;
         self.is_multiline = is_multiline;
-        if self.text != text {
+        if keeps_text {
+            let len = self.text.floor_char_boundary(max_bytes);
+            if len < self.text.len() {
+                self.text.truncate(len);
+                self.caret = self.caret.min(len);
+                self.anchor = self.anchor.map(|anchor| anchor.min(len));
+                self.unit = TextUnit::Char;
+            }
+        } else if self.text != text {
             self.text.replace_range(.., text);
             self.caret = text.floor_char_boundary(self.caret);
             self.anchor = self.anchor.map(|anchor| text.floor_char_boundary(anchor));
@@ -414,10 +422,10 @@ mod tests {
         assert_eq!(edit.text, "αβγ");
         assert!(edit.take_change());
 
-        edit.sync("abcd", 7, false);
+        edit.sync("abcd", 7, false, false);
         assert!(!edit.take_change());
         edit.place_caret(1, true);
-        edit.sync("αx", 7, false);
+        edit.sync("αx", 7, false, false);
         assert_eq!((edit.caret, edit.anchor), (0, Some(3)));
         edit.paste("a\tb\r\nc\n");
         assert_eq!(edit.text, "a b c");

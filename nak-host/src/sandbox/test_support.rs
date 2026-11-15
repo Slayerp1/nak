@@ -13,11 +13,14 @@ use super::interpreter::{
 use super::jit::NativeCode;
 use super::{GuestFault, HEADER_BYTES, MmuSandbox, VerifiedNak, verify_nak};
 use nak_abi::{
-    FrameContext, NAK_ABI_VERSION, NAK_MAGIC, NAK_SIGNED_HEADER_BYTES, NakHeader, OS_PAGE_BYTES,
+    FRAME_ELEMENTS_OFFSET, FrameContext, LAYOUT_TEXT_INPUT, NAK_ABI_VERSION, NAK_MAGIC,
+    NAK_SIGNED_HEADER_BYTES, NakHeader, OS_PAGE_BYTES, SectionLayout, UiElement,
     signed_message_parts,
 };
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
+const FIELD_STEPS_FLAG: i32 = 28;
+const FIELD_STEPS_TABLE: usize = 32;
 
 // Mini `rv32im` assembler, cross-checked against LLVM golden words in `interpreter::tests`.
 pub(super) const ZERO: usize = 0;
@@ -149,6 +152,58 @@ pub(crate) fn build_panic_image() -> Vec<u8> {
 pub(crate) fn build_overlapping_frame_image() -> Vec<u8> {
     let offset = offset_of!(FrameContext, element_count) as i32;
     sign_code(&[i(ADDI, T1, ZERO, -1), s(SW, A0, T1, offset), ret()])
+}
+
+pub(crate) fn build_field_steps_image(rows: [[u64; 3]; 2]) -> Vec<u8> {
+    let field = |name: usize| (FRAME_ELEMENTS_OFFSET as usize + name) as i32;
+    let focus = offset_of!(FrameContext, requested_focus) as i32;
+    let table: Vec<u8> = rows
+        .as_flattened()
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let data = [&[0u8; FIELD_STEPS_TABLE][..], &table].concat();
+    let assemble = |data_offset: u32| {
+        let [load_upper, add_lower] = li(T0, data_offset);
+        let [flags_upper, flags_lower] = li(T3, LAYOUT_TEXT_INPUT);
+        let row = FIELD_STEPS_TABLE as i32;
+        [
+            load_upper,
+            add_lower,
+            i(LW, T1, T0, FIELD_STEPS_FLAG),
+            i(ADDI, T2, ZERO, 24),
+            r(MUL, T1, T1, T2),
+            r(ADD, T1, T1, T0),
+            i(LW, T2, T1, row),
+            s(SW, A0, T2, field(offset_of!(UiElement, id))),
+            i(LW, T2, T1, row + 4),
+            s(SW, A0, T2, field(offset_of!(UiElement, id)) + 4),
+            i(ADDI, T2, ZERO, -1),
+            s(SW, A0, T2, field(offset_of!(UiElement, parent_idx))),
+            flags_upper,
+            flags_lower,
+            s(SW, A0, T3, field(offset_of!(UiElement, layout_flags))),
+            s(SW, A0, T0, field(offset_of!(UiElement, text_offset))),
+            i(LW, T2, T1, row + 8),
+            s(SW, A0, T2, field(offset_of!(UiElement, text_len))),
+            i(LW, T2, T1, row + 16),
+            s(SW, A0, T2, focus),
+            i(LW, T2, T1, row + 20),
+            s(SW, A0, T2, focus + 4),
+            i(ADDI, T2, ZERO, 1),
+            s(SW, A0, T2, offset_of!(FrameContext, element_count) as i32),
+            s(SW, T0, T2, FIELD_STEPS_FLAG),
+            ret(),
+        ]
+    };
+    let code_size = (assemble(0).len() * 4) as u32;
+    let header = test_header(code_size, 0, data.len() as u32);
+    let layout = SectionLayout::from_header(&header).unwrap();
+    let code: Vec<u8> = assemble(layout.data_offset)
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    signed_image(header, &[code, data].concat())
 }
 
 pub(super) fn run_program(code: &[u32], fuel: u32) -> GuestRun {

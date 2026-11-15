@@ -3,7 +3,6 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-#[cfg(windows)]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -24,6 +23,7 @@ use crate::view::calculate_elapsed_us;
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
 const TRANSITION_FRAMES: u64 = 3;
 const DEFAULT_PRESENT_MODE: vk::PresentModeKHR = vk::PresentModeKHR::MAILBOX;
+const RENDER_DEADLINE: Duration = Duration::from_micros(1500);
 #[cfg(windows)]
 const DEFAULT_REFRESH_PERIOD: Duration = Duration::from_nanos(16_666_667);
 #[cfg(windows)]
@@ -209,6 +209,7 @@ impl App {
             let size = window.inner_size();
             self.shell.render_opening_frame(size.width, size.height);
             self.timer.mark("guest_first_frame");
+            self.shell.set_render_deadline(Some(RENDER_DEADLINE));
         }
         let startup = worker.join();
         let window = window?;
@@ -310,7 +311,7 @@ impl App {
             window.request_redraw();
         }
         #[cfg(target_os = "linux")]
-        if self.present_mode_is_automatic && self.shell.has_redraw_request() {
+        if self.present_mode_is_automatic && self.shell.paces_redraw() {
             renderer.set_present_mode(vk::PresentModeKHR::FIFO);
             self.present_mode_is_automatic = false;
         }
@@ -320,7 +321,7 @@ impl App {
         #[cfg(windows)]
         let wait_us = if is_redraw
             && self.present_mode_is_automatic
-            && self.shell.has_redraw_request()
+            && self.shell.paces_redraw()
             && matches!(outcome, FrameOutcome::Presented)
             && !renderer.has_fifo_swapchain()
         {

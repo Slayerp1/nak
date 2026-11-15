@@ -2,6 +2,7 @@
 //! Routes window input across tabs, panes, address editing, drags, and guest input capture, solves every visible `View` into the shared frame slot, and appends the shell and DevTools primitives into the same draw call.
 #![forbid(unsafe_code)]
 
+use std::array;
 use std::borrow::Cow;
 use std::mem;
 use std::path::Path;
@@ -231,8 +232,12 @@ impl Shell {
         *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(proxy);
     }
 
+    pub fn set_render_deadline(&mut self, deadline: Option<Duration>) {
+        self.workers.set_deadline(deadline);
+    }
+
     pub fn apply_loads(&mut self, window_w: u32, window_h: u32) -> bool {
-        let mut applied = false;
+        let mut applied = self.receive_arrivals();
         while let Ok(result) = self.loads.try_recv() {
             for tab_index in 0..self.tabs.len() {
                 let views = &mut self.tabs[tab_index].views;
@@ -265,6 +270,15 @@ impl Shell {
     }
 
     pub fn has_redraw_request(&self) -> bool {
+        self.has_auto_scrolled
+            || self.has_auto_scroll_room()
+            || (0..self.get_tab().views.len()).any(|index| {
+                let view = self.get_view(index);
+                view.has_returned_job() || (!view.is_in_flight() && self.honors_redraw(index))
+            })
+    }
+
+    pub fn paces_redraw(&self) -> bool {
         self.has_auto_scrolled
             || self.has_auto_scroll_room()
             || (0..self.get_tab().views.len()).any(|index| self.honors_redraw(index))
@@ -343,10 +357,14 @@ impl Shell {
         self.devtools.timings.solve_us = 0.0;
         self.devtools.timings.views_solve_us = 0.0;
         self.devtools.timings.views = view_count;
+        self.workers.start_frame();
+        self.receive_arrivals();
+        let mut awaited = [false; MAX_VIEWS];
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
-            self.dispatch_view_render(index, view_rect, pointer_view == Some(index));
+            awaited[index] =
+                self.dispatch_view_render(index, view_rect, pointer_view == Some(index));
         }
-        self.wait_for_jobs(None);
+        self.wait_for_view_jobs(awaited, true);
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
             let has_pointer = pointer_view == Some(index);
             let solved = self.update_view(
@@ -799,7 +817,8 @@ impl Shell {
 
     fn render_pending_opening_frames(&mut self, window_w: u32, window_h: u32) {
         for index in 0..self.get_tab().views.len() {
-            if self.get_view(index).needs_opening_frame() {
+            let view = self.get_view(index);
+            if view.needs_opening_frame() && !view.is_in_flight() {
                 self.render_view_opening_frame(index, window_w, window_h);
             }
         }
@@ -813,12 +832,11 @@ impl Shell {
         clicked_id: u64,
     ) {
         let context = self.build_frame_context(index, view_rect, has_pointer, clicked_id);
-        if let Some(ticket) = self.send_view_render(index, context) {
-            self.wait_for_jobs(Some(ticket));
-        }
+        self.send_view_render(index, context);
+        self.wait_for_job_out(index);
     }
 
-    fn send_view_render(&mut self, index: usize, context: FrameContext) -> Option<u64> {
+    fn send_view_render(&mut self, index: usize, context: FrameContext) -> bool {
         let mut timings = FrameTimings::default();
         let Some(job) = self
             .get_view_mut(index)
@@ -827,36 +845,70 @@ impl Shell {
             if index == self.get_tab().active_view {
                 self.devtools.record_guest_timings(&timings);
             }
-            return None;
+            return false;
         };
-        let ticket = job.get_ticket();
         self.workers.send_job(job);
-        Some(ticket)
+        true
     }
 
-    fn wait_for_jobs(&mut self, ticket: Option<u64>) {
-        while self.workers.has_jobs_in_flight() {
-            let job = self.workers.wait_for_job();
-            let is_awaited = Some(job.get_ticket()) == ticket;
-            self.adopt_view_job(job);
-            if is_awaited {
+    fn wait_for_view_jobs(&mut self, mut awaited: [bool; MAX_VIEWS], stops_at_deadline: bool) {
+        loop {
+            for (index, is_awaited) in awaited.iter_mut().enumerate() {
+                if *is_awaited && self.get_view(index).has_returned_job() {
+                    *is_awaited = false;
+                    self.adopt_view_job(index);
+                }
+            }
+            if !awaited.contains(&true) {
                 return;
             }
+            let Some(job) = self.workers.receive_job(stops_at_deadline) else {
+                return;
+            };
+            self.deliver_job(job);
         }
     }
 
-    fn adopt_view_job(&mut self, job: RenderJob) {
+    fn wait_for_job_out(&mut self, index: usize) {
+        if self.get_view(index).is_in_flight() {
+            self.wait_for_view_jobs(array::from_fn(|other| other == index), false);
+        }
+    }
+
+    fn receive_arrivals(&mut self) -> bool {
+        let mut has_active_arrival = false;
+        while let Some(job) = self.workers.try_receive_job() {
+            has_active_arrival |= self.deliver_job(job);
+        }
+        has_active_arrival
+    }
+
+    // @INVARIANT An arrival only stores the job in its View, because a swap at that point clears the solve and the hit test of the pane finds nothing until its next solve
+    fn deliver_job(&mut self, job: RenderJob) -> bool {
         let ticket = job.get_ticket();
-        let index = (self.get_tab().views.iter())
-            .position(|view| view.holds_job(ticket))
-            .expect("the View that sent a job holds its ticket");
-        let mut timings = FrameTimings::default();
+        for (tab_index, tab) in self.tabs.iter_mut().enumerate() {
+            if let Some(view) = tab.views.iter_mut().find(|view| view.holds_job(ticket)) {
+                view.keep_returned_job(job);
+                return tab_index == self.active;
+            }
+        }
+        false
+    }
+
+    fn adopt_view_job(&mut self, index: usize) {
         let view = &mut self.tabs[self.active].views[index];
+        let Some(job) = view.take_returned_job() else {
+            return;
+        };
+        let had_unsent_input = view.has_unsent_field_input();
+        let mut timings = FrameTimings::default();
         view.adopt_render(job, &mut timings);
         view.request_fault_symbol(&self.load_sender, &self.wake);
         let requested_focus = self.get_view(index).get_solver().get_requested_focus();
         let is_active = index == self.get_tab().active_view;
+        // @INVARIANT A focus request loses to text typed or a field picked after its job left, read before the adoption because a field the job dropped looks like unsent input after it
         let takes_focus = is_active
+            && !had_unsent_input
             && matches!(self.mode, Mode::Idle | Mode::Dragging(_))
             && self.shell_selection.is_none();
         if requested_focus != 0 && takes_focus {
@@ -867,8 +919,17 @@ impl Shell {
         }
     }
 
-    fn dispatch_view_render(&mut self, index: usize, view_rect: ClipRect, has_pointer: bool) {
+    fn dispatch_view_render(
+        &mut self,
+        index: usize,
+        view_rect: ClipRect,
+        has_pointer: bool,
+    ) -> bool {
         let view_hot_id = self.find_view_hot_id(index, has_pointer);
+        self.adopt_view_job(index);
+        if self.get_view(index).is_in_flight() {
+            return false;
+        }
         let clicked_id = self.get_view_mut(index).input.pending_click.take();
         let capture = self.find_view_capture(index);
         let input_flags = capture.map_or(0, |_| FRAME_INPUT_HAS_CAPTURE);
@@ -892,8 +953,12 @@ impl Shell {
             {
                 capture.finish_render();
             }
-            self.send_view_render(index, context);
+            if self.send_view_render(index, context) {
+                self.workers.arm_deadline();
+                return true;
+            }
         }
+        false
     }
 
     fn update_view(
@@ -910,18 +975,27 @@ impl Shell {
         let mut solved = self.solve_view(index, view_rect, has_pointer, atlas, primitives);
         let mut solve_us = calculate_elapsed_us(solve_started);
         let view = self.get_view_mut(index);
-        if solved.hot_id != view.input.hot_id && view.is_running() {
+        if solved.hot_id != view.input.hot_id && view.is_running() && !view.is_in_flight() {
             view.input.hot_id = solved.hot_id;
-            self.render_view(index, view_rect, has_pointer, 0);
-            // @INVARIANT The second solve of a View rewinds the atlas to the mark of its first, so its RGBA buffers are allocated once per frame and the next View starts after them
-            atlas.rewind(mark);
-            let solve_started = Instant::now();
-            solved = self.solve_view(index, view_rect, has_pointer, atlas, primitives);
-            solve_us += calculate_elapsed_us(solve_started);
+            let context = self.build_frame_context(index, view_rect, has_pointer, 0);
+            if self.send_view_render(index, context) {
+                self.workers.arm_deadline();
+                self.wait_for_view_jobs(array::from_fn(|other| other == index), true);
+            }
+            if !self.get_view(index).is_in_flight() {
+                // @INVARIANT The second solve of a View rewinds the atlas to the mark of its first, so its RGBA buffers are allocated once per frame and the next View starts after them
+                atlas.rewind(mark);
+                let solve_started = Instant::now();
+                solved = self.solve_view(index, view_rect, has_pointer, atlas, primitives);
+                solve_us += calculate_elapsed_us(solve_started);
+            }
         }
         let view = self.get_view_mut(index);
         // @INVARIANT A View that does not run takes the hot_id of its solve too, so a pointer that moves inside one element of a stopped pane asks for no frame
-        view.input.hot_id = solved.hot_id;
+        // @INVARIANT A View whose job is out keeps the hot_id it sent, so a later frame sees the new hover and sends it
+        if !view.is_in_flight() {
+            view.input.hot_id = solved.hot_id;
+        }
         let elements = view.count_elements();
         let devtools = &mut self.devtools;
         devtools.timings.views_solve_us += solve_us;
@@ -1021,6 +1095,7 @@ impl Shell {
             PRESENT_MODE => self.devtools.present_mode_requested = true,
             ENGINE => {
                 let index = self.get_tab().active_view;
+                self.wait_for_job_out(index);
                 self.get_view_mut(index).switch_engine();
                 self.devtools.timing_window.forget_last_frame();
                 self.render_view_opening_frame(index, window_w, window_h);
@@ -1729,8 +1804,14 @@ impl Shell {
 
     // @INVARIANT A blur or an Enter never lets a later key mix into input the guest has not seen, so the pending edit or Enter reaches the guest in one render first
     fn flush_field_input(&mut self, index: usize) {
-        let field = self.get_view(index).input.field_edit.as_ref();
-        if field.is_some_and(|field| field.pending_flags != 0) {
+        let has_pending_flags = |shell: &Self| {
+            let field = shell.get_view(index).input.field_edit.as_ref();
+            field.is_some_and(|field| field.pending_flags != 0)
+        };
+        if has_pending_flags(self) {
+            self.wait_for_job_out(index);
+        }
+        if has_pending_flags(self) {
             let view_rect = self.calculate_view_rects()[index];
             self.render_view(index, view_rect, self.pointer_view == Some(index), 0);
         }
@@ -1783,6 +1864,7 @@ impl Shell {
             Key::Named(NamedKey::Escape) => self.focus_field(index, 0),
             Key::Named(NamedKey::Tab) if !is_shortcut => {
                 let id = field.id;
+                self.wait_for_job_out(index);
                 self.flush_field_input(index);
                 let solver = self.get_view(index).get_solver();
                 if let Some(next) = solver.find_next_text_input(id, self.modifiers.shift_key()) {
@@ -2655,8 +2737,8 @@ mod tests {
     use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
     use crate::renderer::RING_SLOT_BYTES;
     use crate::sandbox::test_support::{
-        TEST_KEY, build_panic_image, counted_loop_image, counted_output_loop_image, signed_image,
-        test_header,
+        TEST_KEY, build_field_steps_image, build_panic_image, counted_loop_image,
+        counted_output_loop_image, signed_image, test_header,
     };
     use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
     use crate::view::{GuestAddress, calculate_hot_frame_instructions};
@@ -2685,6 +2767,9 @@ mod tests {
     const DIVIDER_PAST_EDGE_X: f64 = 1273.0;
     const SYMBOL_WAIT: Duration = Duration::from_secs(10);
     const CACHE_IDLE_FRAMES: usize = 5;
+    const TELEMETRY_SECTION: u64 = id_idx("section", 2);
+    const STEP_FIELD: u64 = id("step_field");
+    const NEXT_STEP_FIELD: u64 = id("next_step_field");
 
     // Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
     #[test]
@@ -4261,6 +4346,309 @@ mod tests {
         assert!(!shell.record_pointer(PhysicalPosition::new(x + 1.0, y)));
     }
 
+    // Catches a pane that goes blank or keeps its old scroll while its job is out past the deadline, and a job that comes back and is never adopted.
+    #[test]
+    fn a_pane_whose_job_misses_the_deadline_draws_its_last_frame_at_the_new_scroll() {
+        let files = GuestFiles::write("missed_deadline", 1);
+        let mut late = open_workspace_guest(&files, "showcase");
+        let mut reference = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        reference.render_opening_frame(1280, 800);
+        let [mut late_buffers, mut reference_buffers] = [FrameBuffers::new(), FrameBuffers::new()];
+        late_buffers.draw(&mut late);
+        reference_buffers.draw(&mut reference);
+        let view = late.get_view_mut(0);
+        view.replace_guest_instance(&counted_loop_image(1));
+        view.input.pending_click = Some(0);
+        late.workers.expire_next_deadline();
+        let frames = [
+            (&mut late, &mut late_buffers),
+            (&mut reference, &mut reference_buffers),
+        ]
+        .map(|(shell, buffers)| {
+            shell.get_view_mut(0).scroll_by(-200);
+            let frame = buffers.draw(shell);
+            buffers.primitives[..frame.primitive_count].to_vec()
+        });
+        assert!(late.get_view(0).is_in_flight());
+        assert_eq!(
+            bytemuck::cast_slice::<GpuPrimitive, u8>(&frames[0]),
+            bytemuck::cast_slice::<GpuPrimitive, u8>(&frames[1])
+        );
+        assert!(wait_for_arrivals(&mut late));
+        late_buffers.draw(&mut late);
+        assert_eq!(late.get_view(0).count_elements(), 0);
+    }
+
+    // Catches a frame that waits for every View whose job is out, which stalls the shell behind a slow pane and keeps a fast pane beside it out of the frame, and a click on the slow pane that a frame takes and drops while its job is out.
+    #[test]
+    fn a_job_out_since_an_earlier_frame_holds_up_no_frame_and_a_fast_pane_lands_beside_it() {
+        let files = GuestFiles::write("stuck_job", 2);
+        let mut shell = open_two_guests(&files);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let rect = shell.calculate_view_rects()[0];
+        let context = shell.build_frame_context(0, rect, false, 0);
+        let mut timings = FrameTimings::default();
+        let _held_job = shell.get_view_mut(0).dispatch_render(context, &mut timings);
+        for index in 0..2 {
+            shell.get_view_mut(index).input.pending_click = Some(0);
+        }
+        buffers.draw(&mut shell);
+        let view = shell.get_view(0);
+        assert!(view.is_in_flight());
+        assert_eq!(view.input.pending_click, Some(0));
+        let view = shell.get_view(1);
+        assert!(!view.is_in_flight() && view.input.pending_click.is_none());
+    }
+
+    // Catches a frame that sends a job and never arms the deadline, which makes every frame of the app wait for all of its guests.
+    #[test]
+    fn a_frame_that_sends_a_job_arms_its_deadline() {
+        let files = GuestFiles::write("armed_deadline", 1);
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        let mut buffers = FrameBuffers::new();
+        shell.render_opening_frame(1280, 800);
+        shell.set_render_deadline(Some(Duration::ZERO));
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        buffers.draw(&mut shell);
+        assert!(shell.workers.receive_job(true).is_none());
+    }
+
+    // Catches an arrival that swaps the frame in, so a click before the next frame hits nothing and drops the field focus, a click or a hover on a View whose job is out that never reaches the guest or reaches it twice, and a background click there that never wakes the guest.
+    #[test]
+    fn a_click_and_a_hover_on_a_view_whose_job_is_out_reach_its_next_job_once() {
+        let files = GuestFiles::write("input_in_flight", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let field = id_idx(FIELD_ID_NAME, 0);
+        click_view_element(&mut shell, &mut buffers, field);
+        buffers.draw(&mut shell);
+        shell.record_pointer_left();
+        shell
+            .get_view_mut(0)
+            .replace_guest_instance(&counted_loop_image(1));
+        buffers.draw_past_deadline(&mut shell);
+        assert!(wait_for_arrivals(&mut shell));
+
+        press_view_element(&mut shell, field);
+        let input = &shell.get_view(0).input;
+        assert_eq!(input.pending_click, Some(field));
+        assert_eq!(input.field_edit.as_ref().map(|field| field.id), Some(field));
+        for sent_id in [field, 0] {
+            buffers.draw_past_deadline(&mut shell);
+            assert!(wait_for_arrivals(&mut shell));
+            let context = shell.get_view(0).read_guest_frame_context();
+            assert_eq!([context.clicked_id, context.hot_id], [sent_id, sent_id]);
+        }
+        press_left(&mut shell);
+        release_left(&mut shell);
+        buffers.draw_past_deadline(&mut shell);
+        assert!(shell.get_view(0).is_in_flight());
+    }
+
+    // Catches a job that a wait for another pane adopts on the spot, after its frame decided what to send, which leaves the click that waited for it without a frame until the next event.
+    #[test]
+    fn a_job_that_comes_back_inside_the_wait_of_another_pane_sends_its_waiting_click_next_frame() {
+        let files = GuestFiles::write("arrival_in_wait", 2);
+        let mut shell = open_two_guests(&files);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        buffers.draw_past_deadline(&mut shell);
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        fs::write(&files.paths[1], counted_loop_image(u32::MAX)).unwrap();
+        shell.reload_view(1, 1280, 800);
+        let view = shell.get_view(0);
+        assert!(view.has_returned_job());
+        assert_eq!(view.input.pending_click, Some(0));
+        assert!(shell.has_redraw_request());
+
+        buffers.draw_past_deadline(&mut shell);
+        let view = shell.get_view(0);
+        assert!(view.is_in_flight());
+        assert_eq!(view.input.pending_click, None);
+    }
+
+    // Catches a View whose job is out that asks for a redraw of its old frame on every vsync or stops pacing the present, a job of a hidden tab that asks for a frame or is adopted behind its tab, a job that the tab never adopts once it shows again, and a View with no elements whose job is out that the return to its tab hands an opening frame.
+    #[test]
+    fn an_animating_view_whose_job_is_out_paces_the_present_and_its_job_waits_for_its_tab() {
+        let files = GuestFiles::write("redraw_in_flight", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        click_view_element(&mut shell, &mut buffers, ANIMATE);
+        let redraw = counted_output_loop_image(1, FRAME_OUTPUT_REQUEST_REDRAW);
+        shell.get_view_mut(0).replace_guest_instance(&redraw);
+        buffers.draw(&mut shell);
+        assert_eq!(shell.get_view(0).count_elements(), 0);
+        buffers.draw_past_deadline(&mut shell);
+        assert!(shell.paces_redraw() && !shell.has_redraw_request());
+
+        shell.apply_shell_action(NEW_TAB, 1280, 800);
+        assert!(!wait_for_arrivals(&mut shell));
+        buffers.draw(&mut shell);
+        assert!(shell.tabs[0].views[0].has_returned_job());
+        let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
+        shell.apply_shell_action(first_tab, 1280, 800);
+        assert!(shell.has_redraw_request());
+        buffers.draw(&mut shell);
+        assert!(!shell.get_view(0).is_in_flight());
+    }
+
+    // Catches captured motion and typed text that the adoption of the job that was out consumes before any job carries them to the guest.
+    #[test]
+    fn the_input_of_a_captured_pane_while_its_job_is_out_reaches_its_next_job() {
+        let files = GuestFiles::write("capture_in_flight", 1);
+        let wants_capture = counted_output_loop_image(1, FRAME_OUTPUT_WANTS_CAPTURE);
+        fs::write(&files.paths[0], wants_capture).unwrap();
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        let mut buffers = FrameBuffers::new();
+        shell.render_opening_frame(1280, 800);
+        click_at(&mut shell, &mut buffers, 640, 400);
+        buffers.draw(&mut shell);
+        shell.record_mouse_motion(1.0, 0.0);
+        buffers.draw_past_deadline(&mut shell);
+        shell.record_mouse_motion(5.0, 3.0);
+        let Mode::Captured(capture) = &mut shell.mode else {
+            unreachable!("the guest holds the capture");
+        };
+        capture.record_text("ab");
+        assert!(wait_for_arrivals(&mut shell));
+        buffers.draw(&mut shell);
+        let context = shell.get_view(0).read_guest_frame_context();
+        assert_eq!([context.mouse_x, context.mouse_y], [5, 3]);
+        assert_eq!(&context.typed[..context.typed_len as usize], b"ab");
+    }
+
+    // Catches a job that comes back to a closed or reloaded View and panics the shell, asks for a frame, or lands in the View that replaced its own and hands it the frame and the instance of the old guest.
+    #[test]
+    fn a_job_out_during_a_close_or_a_reload_is_dropped_when_it_comes_back() {
+        let files = GuestFiles::write("close_reload", 2);
+        let wants_capture = counted_output_loop_image(1, FRAME_OUTPUT_WANTS_CAPTURE);
+        for path in &files.paths {
+            fs::write(path, &wants_capture).unwrap();
+        }
+        let mut shell = open_two_guests(&files);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        for index in 0..2 {
+            shell.get_view_mut(index).input.pending_click = Some(0);
+        }
+        buffers.draw_past_deadline(&mut shell);
+        shell.close_view(1, 1280, 800);
+        fs::write(&files.paths[0], counted_loop_image(u32::MAX)).unwrap();
+        shell.reload_view(0, 1280, 800);
+        assert!(!wait_for_arrivals(&mut shell));
+        let view = shell.get_view(0);
+        assert!(!view.is_in_flight() && !view.wants_capture());
+    }
+
+    // Catches text typed while a job is out that the adoption of that job replaces with the text the job saw, and an Enter on a View whose job is out that panics the shell or submits without that text.
+    #[test]
+    fn text_typed_and_an_enter_while_a_job_is_out_reach_the_guest_together() {
+        let files = GuestFiles::write("typing_in_flight", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        click_view_element(&mut shell, &mut buffers, id_idx(FIELD_ID_NAME, 0));
+        shell.apply_ime(&Ime::Commit("a".to_owned()));
+        buffers.draw_past_deadline(&mut shell);
+        shell.apply_ime(&Ime::Commit("bc".to_owned()));
+        shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
+        let submitted = FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED;
+        let context = shell.get_view(0).read_guest_frame_context();
+        assert_eq!(context.input_flags & submitted, submitted);
+        assert_eq!(read_view_text(&shell, SENT), "abc");
+    }
+
+    // Catches text typed while a job is out that keeps its length when that job moves the field to a smaller buffer, so the next dispatch writes past the buffer and the guest fails.
+    #[test]
+    fn text_typed_while_a_job_shrinks_its_field_is_cut_to_the_new_capacity() {
+        let files = GuestFiles::write("shrinking_field", 1);
+        let image = build_field_steps_image([[STEP_FIELD, 8, 0], [STEP_FIELD, 4, 0]]);
+        fs::write(&files.paths[0], image).unwrap();
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        let mut buffers = FrameBuffers::new();
+        shell.render_opening_frame(1280, 800);
+        buffers.draw(&mut shell);
+        shell.focus_field(0, STEP_FIELD);
+        shell.apply_ime(&Ime::Commit("ab".to_owned()));
+        buffers.draw_past_deadline(&mut shell);
+        shell.apply_ime(&Ime::Commit("cdefg".to_owned()));
+        assert!(wait_for_arrivals(&mut shell));
+        buffers.draw(&mut shell);
+        assert_eq!(read_field_edit(&shell).get_text(), "abcd");
+        buffers.draw(&mut shell);
+        assert!(shell.get_view(0).is_running());
+        assert_eq!(read_view_text(&shell, STEP_FIELD), "abcd");
+    }
+
+    // Catches a Tab on a View whose job is out that looks for the next field in the frame before that job, so the focus lands on a field the job took off the screen.
+    #[test]
+    fn a_tab_on_a_view_whose_job_is_out_looks_for_the_next_field_in_the_frame_of_that_job() {
+        let files = GuestFiles::write("tab_in_flight", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        press_view_element(&mut shell, TELEMETRY_SECTION);
+        buffers.draw_past_deadline(&mut shell);
+        press_view_element(&mut shell, id_idx(FIELD_ID_NAME, 0));
+        assert!(shell.apply_field_key(&Key::Named(NamedKey::Tab), false));
+        assert!(shell.get_view(0).input.field_edit.is_none());
+    }
+
+    // Catches a focus request of a job that drops the field with focus, which the shell refuses because the dropped field looks like unsent input, and a request that takes the focus from a user who typed or left the field while that job was out.
+    #[test]
+    fn a_guest_that_drops_the_field_with_focus_hands_the_focus_to_the_field_it_requests() {
+        let files = GuestFiles::write("form_steps", 1);
+        let rows = [[STEP_FIELD, 8, 0], [NEXT_STEP_FIELD, 8, NEXT_STEP_FIELD]];
+        fs::write(&files.paths[0], build_field_steps_image(rows)).unwrap();
+        let type_text: fn(&mut Shell) = |shell| {
+            shell.apply_ime(&Ime::Commit("x".to_owned()));
+        };
+        let leave_field: fn(&mut Shell) = |shell| {
+            shell.apply_field_key(&Key::Named(NamedKey::Escape), false);
+        };
+        for meanwhile in [None, Some(type_text), Some(leave_field)] {
+            let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+            let mut buffers = FrameBuffers::new();
+            shell.render_opening_frame(1280, 800);
+            buffers.draw(&mut shell);
+            shell.focus_field(0, STEP_FIELD);
+            buffers.draw_past_deadline(&mut shell);
+            if let Some(act) = meanwhile {
+                act(&mut shell);
+            }
+            assert!(wait_for_arrivals(&mut shell));
+            buffers.draw(&mut shell);
+            let focused = shell
+                .get_view(0)
+                .input
+                .field_edit
+                .as_ref()
+                .map(|field| field.id);
+            assert_eq!(focused, meanwhile.is_none().then_some(NEXT_STEP_FIELD));
+        }
+    }
+
+    // Catches an engine switch on a View whose job is out that panics the shell or leaves the guest on the engine it ran on.
+    #[test]
+    fn an_engine_switch_on_a_view_whose_job_is_out_runs_the_next_frame_on_the_other_engine() {
+        let files = GuestFiles::write("engine_in_flight", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let read_uses_jit = |shell: &Shell| shell.get_view(0).get_guest().unwrap().uses_jit();
+        let used_jit = read_uses_jit(&shell);
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        buffers.draw_past_deadline(&mut shell);
+        shell.apply_shell_action(ENGINE, 1280, 800);
+        let view = shell.get_view(0);
+        assert!(!view.is_in_flight() && view.is_running());
+        assert_ne!(read_uses_jit(&shell), used_jit);
+    }
+
     // Catches a capture hint that the tab strip makes no room for, which pushes the window buttons past the right edge once the pills fill the bar.
     #[test]
     fn the_capture_hint_takes_its_room_from_the_tab_pills() {
@@ -4682,6 +5070,11 @@ mod tests {
             };
             shell.render_frame(&mut slot)
         }
+
+        fn draw_past_deadline(&mut self, shell: &mut Shell) -> ShellFrame {
+            shell.workers.expire_next_deadline();
+            self.draw(shell)
+        }
     }
 
     #[derive(Debug, Default, PartialEq)]
@@ -4702,6 +5095,14 @@ mod tests {
     fn open_guest_beside_home(files: &GuestFiles) -> Shell {
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
         shell.apply_shell_action(NEW_VIEW, 1280, 800);
+        shell
+    }
+
+    fn open_two_guests(files: &GuestFiles) -> Shell {
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        shell.render_opening_frame(1280, 800);
+        shell.apply_shell_action(NEW_VIEW, 1280, 800);
+        shell.load_into_view(1, View::open_file(&files.paths[1]), 1280, 800);
         shell
     }
 
@@ -4766,6 +5167,26 @@ mod tests {
         buffers.draw(shell);
         press_left(shell);
         buffers.draw(shell);
+        release_left(shell);
+    }
+
+    fn wait_for_arrivals(shell: &mut Shell) -> bool {
+        while shell.workers.has_jobs_in_flight() {
+            if shell.apply_loads(1280, 800) {
+                return true;
+            }
+            thread::yield_now();
+        }
+        false
+    }
+
+    fn press_view_element(shell: &mut Shell, id: u64) {
+        let view = shell.get_view(0);
+        let rect = view.get_solver().get_node_rect(find_view_element(view, id));
+        let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2];
+        assert_eq!(view.hit_test(x, y), id);
+        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        press_left(shell);
         release_left(shell);
     }
 

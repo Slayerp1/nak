@@ -89,6 +89,7 @@ const SCROLL_FONT_PX: u16 = 16;
 const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
 const SHELL_PRIMITIVES: usize = 16384;
 const RENDER_DEADLINE_MARGIN: Duration = Duration::from_millis(1);
+const HELD_REPLACE_RATIO: f64 = 1.5;
 const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
 const PILL_TITLE_SEPARATOR: &str = " | ";
 const PILL_TITLE_CUT: &str = "..";
@@ -180,6 +181,7 @@ pub struct Shell {
     loads: Receiver<LoadResult>,
     wake: WakeProxy,
     workers: RenderWorkers,
+    held: Option<HeldJob>,
     render_deadline: Option<Duration>,
     awaits_opening_frames: bool,
     has_adopted_job: bool,
@@ -224,6 +226,7 @@ impl Shell {
             loads,
             workers: RenderWorkers::new(Arc::clone(&wake)),
             wake,
+            held: None,
             render_deadline: None,
             awaits_opening_frames: false,
             has_adopted_job: false,
@@ -253,7 +256,13 @@ impl Shell {
         }
         let rest_us = (frame_us - self.deadline_wait_us).max(0.0) + gpu_us;
         let rest_of_frame = Duration::from_secs_f64(rest_us / 1e6);
-        let deadline = refresh_period.saturating_sub(rest_of_frame + RENDER_DEADLINE_MARGIN);
+        let needed = rest_of_frame + RENDER_DEADLINE_MARGIN;
+        let period_ns = refresh_period.as_nanos().max(1);
+        let refreshes = (needed + MIN_RENDER_DEADLINE)
+            .as_nanos()
+            .div_ceil(period_ns)
+            .max(1) as u32;
+        let deadline = (refresh_period * refreshes).saturating_sub(needed);
         self.render_deadline = Some(deadline.max(MIN_RENDER_DEADLINE));
     }
 
@@ -317,7 +326,9 @@ impl Shell {
 
     pub fn render_opening_frame(&mut self, window_w: u32, window_h: u32) {
         let index = self.get_tab().active_view;
-        self.send_view_opening_frame(index, window_w, window_h);
+        if let Some(job) = self.dispatch_view_opening_frame(index, window_w, window_h) {
+            self.get_view_mut(index).run_held_job(job);
+        }
         self.wait_for_job_out(index);
     }
 
@@ -838,12 +849,24 @@ impl Shell {
     }
 
     fn send_view_opening_frame(&mut self, index: usize, window_w: u32, window_h: u32) {
+        if let Some(job) = self.dispatch_view_opening_frame(index, window_w, window_h) {
+            self.workers.send_job(job);
+            self.awaits_opening_frames = true;
+        }
+    }
+
+    fn dispatch_view_opening_frame(
+        &mut self,
+        index: usize,
+        window_w: u32,
+        window_h: u32,
+    ) -> Option<RenderJob> {
         self.devtools.inspected_element = None;
         self.body_rect = calculate_body_rect(window_w, window_h);
         let view_rect = self.calculate_view_rects()[index];
         let has_pointer = self.find_pointer_view(self.shell_hot_id) == Some(index);
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
-        self.awaits_opening_frames |= self.send_view_render(index, context, true);
+        self.dispatch_view_job(index, context, true)
     }
 
     fn send_pending_opening_frames(&mut self, window_w: u32, window_h: u32) {
@@ -857,36 +880,74 @@ impl Shell {
 
     fn render_view(&mut self, index: usize, view_rect: ClipRect, has_pointer: bool) {
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
-        self.send_view_render(index, context, false);
+        if let Some(job) = self.dispatch_view_job(index, context, false) {
+            self.get_view_mut(index).run_held_job(job);
+        }
         self.wait_for_job_out(index);
     }
 
-    fn send_view_render(&mut self, index: usize, context: FrameContext, is_opening: bool) -> bool {
+    fn dispatch_view_job(
+        &mut self,
+        index: usize,
+        context: FrameContext,
+        is_opening: bool,
+    ) -> Option<RenderJob> {
         let mut timings = FrameTimings::default();
-        let Some(job) = self
+        let job = self
             .get_view_mut(index)
-            .dispatch_render(context, is_opening, &mut timings)
-        else {
-            if index == self.get_tab().active_view {
-                self.devtools.record_guest_timings(&timings);
-            }
-            return false;
-        };
-        self.workers.send_job(job);
-        true
+            .dispatch_render(context, is_opening, &mut timings);
+        if job.is_none() && index == self.get_tab().active_view {
+            self.devtools.record_guest_timings(&timings);
+        }
+        job
     }
 
+    // @PERF One awaited JIT job of a frame runs on the main thread while the deadline of the frame has not passed, so a lone pane pays no handoff to a worker, and an interpreter job stays on a worker where the deadline can cut its wait
     fn send_awaited_view_render(&mut self, index: usize, context: FrameContext) -> bool {
-        let is_awaited = self.send_view_render(index, context, false)
-            && !self.get_view(index).renders_past_deadline();
-        if is_awaited {
-            self.workers.arm_deadline(self.render_deadline);
+        let Some(job) = self.dispatch_view_job(index, context, false) else {
+            return false;
+        };
+        let view = self.get_view(index);
+        let is_awaited = !view.renders_past_deadline();
+        let can_hold = is_awaited
+            && view.get_guest().is_some_and(Guest::uses_jit)
+            && !self.workers.has_deadline_passed();
+        let sent = if can_hold {
+            self.hold_heavier_job(HeldJob { index, job })
+        } else {
+            Some(job)
+        };
+        if let Some(job) = sent {
+            self.workers.send_job(job);
+            if is_awaited {
+                self.workers.arm_deadline(self.render_deadline);
+            }
         }
         is_awaited
     }
 
+    fn hold_heavier_job(&mut self, candidate: HeldJob) -> Option<RenderJob> {
+        let Some(held) = self.held.take() else {
+            self.held = Some(candidate);
+            return None;
+        };
+        let read_avg_job_us = |held: &HeldJob| self.get_view(held.index).get_avg_job_us();
+        let replaces = read_avg_job_us(&candidate) > HELD_REPLACE_RATIO * read_avg_job_us(&held);
+        let (kept, sent) = if replaces {
+            (candidate, held)
+        } else {
+            (held, candidate)
+        };
+        self.held = Some(kept);
+        Some(sent.job)
+    }
+
+    // @INVARIANT The held job leaves the shell before the loop, so a wait that a focus request starts inside an adoption runs it and the outer wait adopts it
     fn wait_for_view_jobs(&mut self, mut awaited: [bool; MAX_VIEWS], stops_at_deadline: bool) {
         let started = Instant::now();
+        if let Some(HeldJob { index, job }) = self.held.take() {
+            self.get_view_mut(index).run_held_job(job);
+        }
         loop {
             for (index, is_awaited) in awaited.iter_mut().enumerate() {
                 if *is_awaited && self.get_view(index).has_returned_job() {
@@ -2381,6 +2442,11 @@ struct WindowInput {
     has_left_window: bool,
 }
 
+struct HeldJob {
+    index: usize,
+    job: RenderJob,
+}
+
 struct TabStrip {
     width: u16,
     pill_width: u16,
@@ -2780,7 +2846,7 @@ mod tests {
         counted_output_loop_image, signed_image, test_header,
     };
     use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
-    use crate::view::{GuestAddress, calculate_hot_frame_instructions};
+    use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
     use nak_abi::{
         FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU,
         FRAME_BUTTON_NEXT_WEAPON, FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_USE,
@@ -2936,9 +3002,9 @@ mod tests {
         assert_eq!(shell.devtools.timings.dropped_primitives, 0);
     }
 
-    // Catches a job adopted by a View other than the one that sent it, and panes of one frame that run one after the other.
+    // Catches a job adopted by a View other than the one that sent it, a frame that hands both panes to workers, a pane that the frame leaves out, and a held job and a worker job that draw different frames of the same guest.
     #[test]
-    fn two_panes_that_run_in_one_frame_take_two_workers_and_draw_what_they_draw_one_at_a_time() {
+    fn two_panes_that_run_in_one_frame_take_one_worker_and_draw_what_they_draw_one_at_a_time() {
         let files = GuestFiles::write("two_panes", 2);
         let showcase = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
         let open_panes = |files: &GuestFiles| {
@@ -2955,7 +3021,8 @@ mod tests {
             parallel.get_view_mut(index).input.pending_click = Some(0);
         }
         let frame = buffers.draw(&mut parallel);
-        assert_eq!(parallel.workers.count_workers(), 2);
+        assert_eq!(parallel.workers.count_workers(), 1);
+        assert!((0..2).all(|index| !parallel.get_view(index).is_in_flight()));
         let drawn = buffers.primitives[..frame.primitive_count].to_vec();
 
         let mut serial = open_panes(&files);
@@ -2969,6 +3036,55 @@ mod tests {
             bytemuck::cast_slice::<GpuPrimitive, u8>(&buffers.primitives[..frame.primitive_count]),
             bytemuck::cast_slice::<GpuPrimitive, u8>(&drawn)
         );
+    }
+
+    // Catches a held job picked by the order of the panes, which leaves the heaviest job of the frame on a worker, and a held job that a pane of a close average takes over.
+    #[test]
+    fn the_heavier_pane_holds_its_job_whichever_pane_sends_first_and_only_past_half_again_the_held_one()
+     {
+        let files = GuestFiles::write("heavier_held", 2);
+        let mut shell = open_two_guests(&files);
+        FrameBuffers::new().draw(&mut shell);
+        let mut find_held_index = |order: [usize; 2], avg_job_us: [f64; 2]| {
+            let mut awaited = [false; MAX_VIEWS];
+            for index in order {
+                shell.get_view_mut(index).set_avg_job_us(avg_job_us[index]);
+                let rect = shell.calculate_view_rects()[index];
+                let context = shell.build_frame_context(index, rect, false, 0);
+                awaited[index] = shell.send_awaited_view_render(index, context);
+            }
+            let held_index = shell.held.as_ref().map(|held| held.index);
+            shell.wait_for_view_jobs(awaited, false);
+            held_index
+        };
+        assert_eq!(find_held_index([0, 1], [100.0, 200.0]), Some(1));
+        assert_eq!(find_held_index([1, 0], [100.0, 200.0]), Some(1));
+        assert_eq!(find_held_index([0, 1], [100.0, 130.0]), Some(0));
+    }
+
+    // Catches a lone JIT pane whose awaited job goes to a worker, which pays the handoff in every frame, an interpreter job held on the main thread where the deadline cannot cut its wait, an opening frame at startup that goes to a worker or leaves the next frame waiting for opening frames, and a job of either engine that the frame leaves out.
+    #[test]
+    fn a_lone_pane_runs_its_startup_frame_and_jit_jobs_on_the_main_thread_and_interpreter_jobs_on_a_worker()
+     {
+        let files = GuestFiles::write("held_by_engine", 1);
+        for uses_interpreter in [false, true] {
+            let mut view = View::open_file(&files.paths[0]).unwrap();
+            if uses_interpreter {
+                view.switch_engine();
+            }
+            assert_eq!(view.get_guest().unwrap().uses_jit(), !uses_interpreter);
+            let mut shell = Shell::new(view);
+            let mut buffers = FrameBuffers::new();
+            shell.render_opening_frame(1280, 800);
+            assert_eq!(shell.workers.count_workers(), 0);
+            assert!(!shell.awaits_opening_frames && !shell.get_view(0).is_in_flight());
+            shell.get_view_mut(0).input.pending_click = Some(0);
+            shell.devtools.timings.guest_fuel.instructions = 0;
+            buffers.draw(&mut shell);
+            assert_eq!(shell.workers.count_workers(), usize::from(uses_interpreter));
+            assert!(!shell.get_view(0).is_in_flight());
+            assert!(shell.devtools.timings.guest_fuel.instructions > 0);
+        }
     }
 
     // Catches a pointer that leaves the window from an element without id while the Elements tab shows its pane, which left the inspector boxes painted with no frame to clear them.
@@ -4446,13 +4562,14 @@ mod tests {
         assert!(!view.is_in_flight() && view.input.pending_click.is_none());
     }
 
-    // Catches a frame that sends a job and never arms the deadline, which makes every frame of the app wait for all of its guests.
+    // Catches a frame that sends a job to a worker with no deadline armed, which makes every frame of the app wait for all of its guests.
     #[test]
     fn a_frame_that_sends_a_job_arms_its_deadline() {
         let files = GuestFiles::write("armed_deadline", 1);
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
         let mut buffers = FrameBuffers::new();
         shell.render_opening_frame(1280, 800);
+        shell.get_view_mut(0).switch_engine();
         shell.set_render_deadline(Some(Duration::ZERO));
         shell.get_view_mut(0).input.pending_click = Some(0);
         buffers.draw(&mut shell);
@@ -4703,7 +4820,7 @@ mod tests {
         assert_ne!(read_uses_jit(&shell), used_jit);
     }
 
-    // Catches a View whose last job ran past the deadline that a frame still waits for or whose redraw still waits for its frame to be solved, so a slow animating guest costs the shell a deadline in every frame or runs every second frame, and a View that stays on that path once its jobs turn fast.
+    // Catches a View whose last job ran past the deadline that a frame still waits for or whose redraw still waits for its frame to be solved, so a slow animating guest costs the shell a deadline in every frame or runs every second frame, and a View that stays on that path after its count of fast jobs.
     #[test]
     fn a_redraw_guest_past_the_deadline_sends_a_job_each_frame_with_no_wait_until_its_jobs_turn_fast()
      {
@@ -4729,10 +4846,13 @@ mod tests {
             );
         }
         shell.set_render_deadline(Some(Duration::MAX));
-        shell.wait_for_job_out(0);
+        for _ in 0..SLOW_REDRAW_JOBS {
+            assert!(shell.get_view(0).renders_past_deadline());
+            shell.wait_for_job_out(0);
+            buffers.draw(&mut shell);
+        }
         shell.set_render_deadline(None);
         assert!(!shell.get_view(0).renders_past_deadline());
-        buffers.draw(&mut shell);
         buffers.draw(&mut shell);
         assert!(!shell.get_view(0).is_in_flight());
     }
@@ -4865,9 +4985,10 @@ mod tests {
         assert_eq!(shell.get_view(0).count_elements(), 0);
     }
 
-    // Catches a deadline taken from a frame that adopted no job, which hands a guest with a heavy solve the long deadline of the cheap frame between its adoptions so that it runs every second frame, a rest of the frame that leaves out the time of the GPU, and a frame longer than the refresh period or a period shorter than the floor and the margin that panics or pushes the deadline under its floor.
+    // Catches a deadline taken from a frame that adopted no job, which hands a guest with a heavy solve the long deadline of the cheap frame between its adoptions so that it runs every second frame, a rest of the frame that leaves out the time of the GPU, a rest that fits the period with a deadline short of the end of the period, and a rest that leaves the guest less than the floor before the next refresh or runs past a whole period with a deadline that ends before a refresh the guest can reach.
     #[test]
-    fn the_deadline_comes_from_the_last_frame_that_adopted_a_job_and_stays_on_its_floor() {
+    fn the_deadline_comes_from_the_last_frame_that_adopted_a_job_and_ends_at_the_first_refresh_past_the_floor()
+     {
         let files = GuestFiles::write("deadline_rule", 1);
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
         let mut buffers = FrameBuffers::new();
@@ -4881,18 +5002,21 @@ mod tests {
                     assert!(wait_for_arrivals(shell));
                 }
                 buffers.draw(shell);
+                shell.deadline_wait_us = 0.0;
                 let refresh_period = Duration::from_micros(period_us);
                 shell.update_render_deadline(frame_us, gpu_us, refresh_period);
                 shell.render_deadline
             };
+        let micros = |us| Some(Duration::from_micros(us));
         let with_gpu_time = finish_frame(&mut shell, true, 1_000.0, 2_000.0, 16_667);
+        assert_eq!(with_gpu_time, micros(16_667 - 3_000 - 1_000));
         let adopted = finish_frame(&mut shell, true, 1_000.0, 0.0, 16_667);
-        assert!(with_gpu_time > Some(MIN_RENDER_DEADLINE) && adopted > with_gpu_time);
+        assert_eq!(adopted, micros(16_667 - 1_000 - 1_000));
         assert_eq!(finish_frame(&mut shell, false, 100.0, 0.0, 16_667), adopted);
-        for (frame_us, period_us) in [(20_000.0, 6_944), (3_000.0, 4_167)] {
-            let deadline = finish_frame(&mut shell, true, frame_us, 0.0, period_us);
-            assert_eq!(deadline, Some(MIN_RENDER_DEADLINE));
-        }
+        let next_refresh = finish_frame(&mut shell, true, 5_000.0, 0.0, 6_944);
+        assert_eq!(next_refresh, micros(2 * 6_944 - 5_000 - 1_000));
+        let past_period = finish_frame(&mut shell, true, 20_000.0, 0.0, 6_944);
+        assert_eq!(past_period, micros(4 * 6_944 - 20_000 - 1_000));
     }
 
     // Catches a rest of the frame that keeps the time the frame waited for jobs, so a frame that waited to its deadline hands the next frame a deadline shortened by that wait.

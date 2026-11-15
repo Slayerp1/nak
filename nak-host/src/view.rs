@@ -31,11 +31,13 @@ use nak_abi::{
 };
 use nak_ui::Tone;
 
+pub const SLOW_REDRAW_JOBS: u8 = 32;
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
 const SCROLL_THUMB_MIN_PX: i32 = 32;
 const KEPT_SOLVE_IDLE_FRAMES: u32 = 2;
 const COPY_IDLE_FRAMES: u32 = 3;
 const BACK_UNDER_DEADLINE_RATIO: f64 = 0.75;
+const AVERAGED_JOBS: f64 = 8.0;
 const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
 const VERIFIED_STATUS: &str = "Verified";
@@ -117,7 +119,8 @@ pub struct View {
     solver: LayoutSolver,
     state: ViewState,
     has_unsolved_frame: bool,
-    renders_past_deadline: bool,
+    slow_jobs: u8,
+    avg_job_us: f64,
     content_h: i32,
     view_h: i32,
     solve_cache: SolveCache,
@@ -247,7 +250,11 @@ impl View {
     }
 
     pub fn renders_past_deadline(&self) -> bool {
-        self.renders_past_deadline
+        self.slow_jobs > 0
+    }
+
+    pub fn get_avg_job_us(&self) -> f64 {
+        self.avg_job_us
     }
 
     pub fn wants_redraw(&self) -> bool {
@@ -471,6 +478,16 @@ impl View {
         })
     }
 
+    // @PERF A job run on the main thread takes the frame the solver read last, so Pass 0 writes a buffer still in cache, and a guest fault hands the frame back so the pane keeps it
+    pub fn run_held_job(&mut self, mut job: RenderJob) {
+        self.solver.swap_frame(&mut job.frame);
+        job.run();
+        if job.result.is_err() {
+            self.solver.swap_frame(&mut job.frame);
+        }
+        self.keep_returned_job(job);
+    }
+
     pub fn keep_returned_job(&mut self, job: RenderJob) {
         if let ViewSource::Guest(Guest {
             instance: InstanceState::InFlight { returned, .. },
@@ -514,10 +531,11 @@ impl View {
             Err(_) => RenderFuel::default(),
         };
         self.state = update_after_render(&self.state, job.result);
+        // @INVARIANT A failed Pass 0 leaves an empty pane behind the banner and a guest fault keeps the last frame, the same on the main thread and on a worker
         if job.result.is_ok() {
-            match job.pass0 {
-                Ok(()) => self.solver.swap_frame(&mut job.frame),
-                Err(error) => self.state = ViewState::Failed(ViewError::Layout(error)),
+            self.solver.swap_frame(&mut job.frame);
+            if let Err(error) = job.pass0 {
+                self.state = ViewState::Failed(ViewError::Layout(error));
             }
         }
         // @INVARIANT The throttle counts only frames driven by an event, so the opening frame and a Reload never count toward it
@@ -525,14 +543,29 @@ impl View {
             self.state = ViewState::Running { hot_frames: 0 };
         }
         let render_us = job.guest_us + job.pass0_us;
-        // @PERF A View past the deadline counts as under it again only below three quarters of it, because a guest whose jobs land on the deadline loses one frame of the screen each time it crosses it
-        let ratio = if self.renders_past_deadline {
-            BACK_UNDER_DEADLINE_RATIO
+        self.avg_job_us = if is_opening {
+            render_us
         } else {
-            1.0
+            self.avg_job_us + (render_us - self.avg_job_us) / AVERAGED_JOBS
         };
-        self.renders_past_deadline = !is_opening
-            && deadline.is_some_and(|deadline| render_us >= deadline.as_secs_f64() * 1e6 * ratio);
+        let deadline_us = deadline
+            .filter(|_| !is_opening)
+            .map(|deadline| deadline.as_secs_f64() * 1e6);
+        // @PERF A job past the deadline keeps a View that wants redraw slow for SLOW_REDRAW_JOBS jobs under three quarters of it and any other View for one, because a guest whose slow jobs come between cheap ones loses a frame of the screen each time it crosses back
+        self.slow_jobs = match deadline_us {
+            None => 0,
+            Some(deadline_us) if render_us >= deadline_us => {
+                if self.wants_redraw() {
+                    SLOW_REDRAW_JOBS
+                } else {
+                    1
+                }
+            }
+            Some(deadline_us) if render_us < deadline_us * BACK_UNDER_DEADLINE_RATIO => {
+                self.slow_jobs.saturating_sub(1)
+            }
+            Some(_) => self.slow_jobs,
+        };
         let ViewSource::Guest(guest) = &mut self.source else {
             unreachable!("only a guest View hands out a job");
         };
@@ -812,7 +845,8 @@ impl View {
             solver: LayoutSolver::new(),
             state: ViewState::Running { hot_frames: 0 },
             has_unsolved_frame: false,
-            renders_past_deadline: false,
+            slow_jobs: 0,
+            avg_job_us: 0.0,
             content_h: 0,
             view_h: 0,
             solve_cache: SolveCache::default(),
@@ -1242,10 +1276,17 @@ impl View {
     }
 
     pub(crate) fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
-        if let Some(mut job) = self.dispatch_render(context, false, timings) {
-            job.run();
+        if let Some(job) = self.dispatch_render(context, false, timings) {
+            self.run_held_job(job);
+            let job = self
+                .take_returned_job()
+                .expect("a held job waits in its View");
             self.adopt_render(job, None, timings);
         }
+    }
+
+    pub(crate) fn set_avg_job_us(&mut self, avg_job_us: f64) {
+        self.avg_job_us = avg_job_us;
     }
 
     pub(crate) fn read_guest_frame_context(&self) -> FrameContext {
@@ -1423,27 +1464,44 @@ mod tests {
         }
     }
 
-    // Catches a View past the deadline that counts as under it again at the first job below the deadline, so a guest whose jobs land on the deadline loses a frame of the screen each time it crosses it, and a View under the deadline that the lower limit marks as past it.
+    // Catches a View that wants redraw whose slow state ends at its first fast job, so a guest whose slow jobs come between cheap ones flips between the wait and the pipeline, a View with no redraw that stays slow past one job under three quarters of the deadline, a job between three quarters and the deadline that moves the count, a View under the deadline that the lower limit marks slow, and an opening job or a frame with no deadline that keeps the count.
     #[test]
-    fn a_view_past_the_deadline_stays_past_it_until_a_job_runs_under_three_quarters_of_it() {
-        let mut view = open_image(counted_loop_image(1));
-        let mut timings = FrameTimings::default();
-        view.render(FrameContext::default(), &mut timings);
-        let mut adopt_job_of = |guest_us: f64| {
-            let mut job = view
-                .dispatch_render(FrameContext::default(), false, &mut timings)
-                .expect("a guest View that holds its instance hands out a job");
-            job.run();
-            job.guest_us = guest_us;
-            job.pass0_us = 0.0;
-            view.adopt_render(job, Some(MARK_DEADLINE), &mut timings);
-            view.renders_past_deadline()
-        };
-        assert!(!adopt_job_of(990.0));
-        assert!(adopt_job_of(1010.0));
-        assert!(adopt_job_of(760.0));
-        assert!(!adopt_job_of(740.0));
-        assert!(!adopt_job_of(760.0));
+    fn a_view_that_wants_redraw_stays_slow_for_its_count_of_fast_jobs_and_any_other_view_for_one() {
+        let images = [
+            (counted_loop_image(1), 1),
+            (
+                counted_output_loop_image(1, FRAME_OUTPUT_REQUEST_REDRAW),
+                SLOW_REDRAW_JOBS,
+            ),
+        ];
+        for (image, slow_jobs) in images {
+            let mut view = open_image(image);
+            let mut timings = FrameTimings::default();
+            view.render(FrameContext::default(), &mut timings);
+            let mut adopt_job_of = |guest_us: f64, deadline: Option<Duration>, is_opening: bool| {
+                let mut job = view
+                    .dispatch_render(FrameContext::default(), is_opening, &mut timings)
+                    .expect("a guest View that holds its instance hands out a job");
+                job.run();
+                job.guest_us = guest_us;
+                job.pass0_us = 0.0;
+                view.adopt_render(job, deadline, &mut timings);
+                view.renders_past_deadline()
+            };
+            let deadline = Some(MARK_DEADLINE);
+            assert!(!adopt_job_of(990.0, deadline, false));
+            assert!(adopt_job_of(1010.0, deadline, false));
+            assert!(adopt_job_of(760.0, deadline, false));
+            for _ in 1..slow_jobs {
+                assert!(adopt_job_of(740.0, deadline, false));
+            }
+            assert!(!adopt_job_of(740.0, deadline, false));
+            assert!(!adopt_job_of(760.0, deadline, false));
+            assert!(adopt_job_of(1010.0, deadline, false));
+            assert!(!adopt_job_of(1010.0, None, false));
+            assert!(adopt_job_of(1010.0, deadline, false));
+            assert!(!adopt_job_of(1010.0, deadline, true));
+        }
     }
 
     // Catches a first-call limit that holds on every call or on none, a Reload that keeps the spent first call, a banner or timings that show the limit of another call, and a panic that shows a limit.
@@ -1488,26 +1546,81 @@ mod tests {
         assert!(!text.contains("instructions"), "{text}");
     }
 
-    // Catches a failed Pass 0 that empties the pane behind the banner or lands in the solver, and a field that keeps the focus on a View that stopped.
+    // Catches a held job and a worker job that leave different panes behind a failure, a failed Pass 0 whose elements land in the solver or leave the last frame behind the banner, a guest fault that empties the pane, and a field that keeps the focus on a View that stopped.
     #[test]
-    fn a_frame_that_fails_pass0_keeps_the_last_frame_that_passed_and_drops_the_field_focus() {
+    fn a_failed_pass0_empties_the_pane_and_a_guest_fault_keeps_the_last_frame_on_either_thread() {
         build_guests();
         let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
+        let failures = [
+            (build_overlapping_frame_image(), false),
+            (build_panic_image(), true),
+        ];
+        for runs_held in [true, false] {
+            for (image, keeps_frame) in &failures {
+                let mut view = open_image(packed.image.clone());
+                let mut timings = FrameTimings::default();
+                view.render(FrameContext::default(), &mut timings);
+                view.focus_field(id_idx("field", 0));
+                assert!(view.input.field_edit.is_some());
+                let passed = view.solver.elements().to_vec();
+                view.replace_guest_instance(image);
+                let mut job = view
+                    .dispatch_render(FrameContext::default(), false, &mut timings)
+                    .expect("a guest View that holds its instance hands out a job");
+                if runs_held {
+                    view.run_held_job(job);
+                    job = view
+                        .take_returned_job()
+                        .expect("a held job waits in its View");
+                } else {
+                    job.run();
+                }
+                view.adopt_render(job, None, &mut timings);
+                let ViewState::Failed(error) = &view.state else {
+                    panic!("the guest fails, the view is {:?}", view.state);
+                };
+                assert_eq!(
+                    matches!(error, ViewError::Guest(_)),
+                    *keeps_frame,
+                    "{error:?}"
+                );
+                let shown = if *keeps_frame { passed } else { Vec::new() };
+                assert_eq!(view.solver.elements(), shown);
+                assert!(view.input.field_edit.is_none());
+            }
+        }
+    }
+
+    // Catches a held job that writes the spare frame the way a worker job does, which hands Pass 0 a buffer last touched two frames ago.
+    #[test]
+    fn a_held_job_leaves_the_spare_frame_unwritten_and_a_worker_job_leaves_the_last_frame_there() {
+        build_guests();
+        let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap();
         let mut view = open_image(packed.image);
         let mut timings = FrameTimings::default();
-        view.render(FrameContext::default(), &mut timings);
-        view.focus_field(id_idx("field", 0));
-        assert!(view.input.field_edit.is_some());
-        let passed = view.solver.elements().to_vec();
-        view.replace_guest_instance(&build_overlapping_frame_image());
-        view.render(FrameContext::default(), &mut timings);
-        let ViewState::Failed(ViewError::Layout(LayoutError::FrameArenaOverlap { .. })) =
-            view.state
-        else {
-            panic!("the frame overlaps its arena, the view is {:?}", view.state);
+        let count_spare_elements = |view: &mut View| {
+            let ViewSource::Guest(Guest {
+                instance: InstanceState::Ready { spare_frame, .. },
+                ..
+            }) = &mut view.source
+            else {
+                panic!("the View holds the instance of its guest");
+            };
+            let mut probe = LayoutSolver::new();
+            probe.swap_frame(spare_frame);
+            probe.elements().len()
         };
-        assert_eq!(view.solver.elements(), passed);
-        assert!(view.input.field_edit.is_none());
+        for _ in 0..2 {
+            view.render(FrameContext::default(), &mut timings);
+        }
+        assert!(view.count_elements() > 0);
+        assert_eq!(count_spare_elements(&mut view), 0);
+        let mut job = view
+            .dispatch_render(FrameContext::default(), false, &mut timings)
+            .expect("a guest View that holds its instance hands out a job");
+        job.run();
+        view.adopt_render(job, None, &mut timings);
+        assert_eq!(count_spare_elements(&mut view), view.count_elements());
     }
 
     // Catches an address bar that hands an about address to the file system, an unknown page that opens anyway, and a view that scrolls content that fits or scrolls past its end.

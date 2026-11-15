@@ -100,6 +100,10 @@ impl RenderWorkers {
         }
     }
 
+    pub fn has_deadline_passed(&self) -> bool {
+        self.has_deadline_passed
+    }
+
     fn spawn_worker(&mut self) {
         let queue = Arc::clone(&self.queue);
         let replies = self.reply_sender.clone();

@@ -1,5 +1,5 @@
 //! Host operating system boundary for process startup preparation, window compositor hooks, and clipboard access.
-//! Filters idle or absent Vulkan drivers and implicit layers before instance creation unless overridden by environment variables, tracks startup stage timings from process birth, and wraps native clipboard, cursor, compositor sync, and release error dialogs.
+//! Filters idle or absent Vulkan drivers and implicit layers before instance creation unless overridden by environment variables, raises the main thread above normal priority on Windows, tracks startup stage timings from process birth, and wraps native clipboard, cursor, compositor sync, and release error dialogs.
 
 use std::env;
 use std::time::Instant;
@@ -173,7 +173,10 @@ mod os {
     use windows_sys::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetThreadPriority,
+        THREAD_PRIORITY_ABOVE_NORMAL,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
     #[cfg(not(debug_assertions))]
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
@@ -263,7 +266,11 @@ mod os {
         }
     }
 
-    pub(super) unsafe fn prepare() {}
+    // @PERF The main thread runs above normal priority, because at normal priority it waits whole scheduler quanta behind the busy threads of other programs, and the threads spawned later start at normal priority
+    pub(super) unsafe fn prepare() {
+        // @SAFETY GetCurrentThread returns a pseudo handle of this thread that needs no closing, and SetThreadPriority only changes its scheduling priority
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    }
 
     pub(super) unsafe fn disable_vulkan_drivers(is_display_filter_wanted: bool) -> bool {
         if !is_display_filter_wanted {

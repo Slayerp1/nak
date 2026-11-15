@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::atlas::Atlas;
 use crate::fetch::{
@@ -38,7 +38,7 @@ const COPY_IDLE_FRAMES: u32 = 3;
 const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
 const VERIFIED_STATUS: &str = "Verified";
-static NEXT_LOAD_TICKET: AtomicU64 = AtomicU64::new(1);
+static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct FrameTimings {
@@ -116,6 +116,7 @@ pub struct View {
     solver: LayoutSolver,
     state: ViewState,
     has_unsolved_frame: bool,
+    renders_past_deadline: bool,
     content_h: i32,
     view_h: i32,
     solve_cache: SolveCache,
@@ -175,7 +176,7 @@ impl View {
         load_sender: &Sender<LoadResult>,
         wake: &WakeProxy,
     ) -> Self {
-        let ticket = NEXT_LOAD_TICKET.fetch_add(1, Ordering::Relaxed);
+        let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         spawn_fetch(
             remote.clone(),
             ticket,
@@ -244,6 +245,10 @@ impl View {
         self.has_unsolved_frame
     }
 
+    pub fn renders_past_deadline(&self) -> bool {
+        self.renders_past_deadline
+    }
+
     pub fn wants_redraw(&self) -> bool {
         self.is_running() && self.solver.get_output_flags() & FRAME_OUTPUT_REQUEST_REDRAW != 0
     }
@@ -258,19 +263,23 @@ impl View {
 
     pub fn holds_job(&self, ticket: u64) -> bool {
         matches!(
-            &self.source,
-            ViewSource::Guest(Guest {
-                instance: InstanceState::InFlight { ticket: held, .. },
-                ..
-            }) if *held == ticket
+            self.get_instance_state(),
+            Some(InstanceState::InFlight { ticket: held, .. }) if *held == ticket
         )
     }
 
     pub fn is_in_flight(&self) -> bool {
         matches!(
-            &self.source,
-            ViewSource::Guest(Guest {
-                instance: InstanceState::InFlight { .. },
+            self.get_instance_state(),
+            Some(InstanceState::InFlight { .. })
+        )
+    }
+
+    pub fn is_opening(&self) -> bool {
+        matches!(
+            self.get_instance_state(),
+            Some(InstanceState::InFlight {
+                is_opening: true,
                 ..
             })
         )
@@ -278,18 +287,15 @@ impl View {
 
     pub fn has_returned_job(&self) -> bool {
         matches!(
-            &self.source,
-            ViewSource::Guest(Guest {
-                instance: InstanceState::InFlight {
-                    returned: Some(_),
-                    ..
-                },
+            self.get_instance_state(),
+            Some(InstanceState::InFlight {
+                returned: Some(_),
                 ..
             })
         )
     }
 
-    pub fn holds_ticket(&self, ticket: u64) -> bool {
+    pub fn holds_load_ticket(&self, ticket: u64) -> bool {
         matches!(self.state, ViewState::Loading { ticket: loading, .. } if loading == ticket)
             || matches!(
                 &self.source,
@@ -393,6 +399,7 @@ impl View {
     pub fn dispatch_render(
         &mut self,
         mut context: FrameContext,
+        is_opening: bool,
         timings: &mut FrameTimings,
     ) -> Option<RenderJob> {
         let started = Instant::now();
@@ -426,7 +433,7 @@ impl View {
                 return None;
             }
         };
-        let ticket = NEXT_LOAD_TICKET.fetch_add(1, Ordering::Relaxed);
+        let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         let InstanceState::Ready {
             mut instance,
             spare_frame,
@@ -434,6 +441,7 @@ impl View {
             &mut guest.instance,
             InstanceState::InFlight {
                 ticket,
+                is_opening,
                 returned: None,
             },
         )
@@ -482,7 +490,13 @@ impl View {
         }
     }
 
-    pub fn adopt_render(&mut self, mut job: RenderJob, timings: &mut FrameTimings) {
+    pub fn adopt_render(
+        &mut self,
+        mut job: RenderJob,
+        deadline: Option<Duration>,
+        timings: &mut FrameTimings,
+    ) {
+        let is_opening = self.is_opening();
         self.has_unsolved_frame = true;
         self.solve_cache.forget();
         timings.guest_us = job.guest_us;
@@ -505,6 +519,13 @@ impl View {
                 Err(error) => self.state = ViewState::Failed(ViewError::Layout(error)),
             }
         }
+        // @INVARIANT The throttle counts only frames driven by an event, so the opening frame and a Reload never count toward it
+        if is_opening && self.is_running() {
+            self.state = ViewState::Running { hot_frames: 0 };
+        }
+        let render_us = job.guest_us + job.pass0_us;
+        self.renders_past_deadline = !is_opening
+            && deadline.is_some_and(|deadline| render_us >= deadline.as_secs_f64() * 1e6);
         let ViewSource::Guest(guest) = &mut self.source else {
             unreachable!("only a guest View hands out a job");
         };
@@ -696,7 +717,7 @@ impl View {
         guest.fault_symbol = match &guest.address {
             GuestAddress::File(path) => FaultSymbol::from(read_fault_symbol(path, &lookup)),
             GuestAddress::Remote(remote) => {
-                let ticket = NEXT_LOAD_TICKET.fetch_add(1, Ordering::Relaxed);
+                let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
                 spawn_symbol_fetch(
                     remote.clone(),
                     lookup,
@@ -719,12 +740,6 @@ impl View {
 
     pub fn resume(&mut self) {
         if self.state == ViewState::Throttled {
-            self.state = ViewState::Running { hot_frames: 0 };
-        }
-    }
-
-    pub fn reset_hot_frames(&mut self) {
-        if self.is_running() {
             self.state = ViewState::Running { hot_frames: 0 };
         }
     }
@@ -790,6 +805,7 @@ impl View {
             solver: LayoutSolver::new(),
             state: ViewState::Running { hot_frames: 0 },
             has_unsolved_frame: false,
+            renders_past_deadline: false,
             content_h: 0,
             view_h: 0,
             solve_cache: SolveCache::default(),
@@ -859,6 +875,10 @@ impl View {
                 .sync(text, capacity, input.is_multiline, keeps_text);
             Some(field)
         });
+    }
+
+    fn get_instance_state(&self) -> Option<&InstanceState> {
+        self.get_guest().map(|guest| &guest.instance)
     }
 
     fn clamp_scroll_y(&mut self) {
@@ -1113,6 +1133,7 @@ enum InstanceState {
     },
     InFlight {
         ticket: u64,
+        is_opening: bool,
         returned: Option<RenderJob>,
     },
 }
@@ -1189,7 +1210,7 @@ fn record_host_frame(timings: &mut FrameTimings, started: Instant) {
 
 fn update_after_render(state: &ViewState, result: Result<RenderFuel, GuestFault>) -> ViewState {
     match (state, result) {
-        // @INVARIANT A View whose reload failed keeps its load error, so a job of the old guest that comes back after the reload changes nothing the user reads
+        // @INVARIANT A View whose reload failed keeps its load error when a job of the old guest comes back after the reload
         (ViewState::Failed(ViewError::Load(_)), _) => state.clone(),
         (_, Err(fault)) => ViewState::Failed(ViewError::Guest(fault)),
         (ViewState::Running { hot_frames }, Ok(fuel)) => {
@@ -1214,9 +1235,9 @@ impl View {
     }
 
     pub(crate) fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
-        if let Some(mut job) = self.dispatch_render(context, timings) {
+        if let Some(mut job) = self.dispatch_render(context, false, timings) {
             job.run();
-            self.adopt_render(job, timings);
+            self.adopt_render(job, None, timings);
         }
     }
 
@@ -1559,7 +1580,7 @@ mod tests {
             let result = loads
                 .recv_timeout(LOAD_WAIT)
                 .expect("the fetch thread reports");
-            assert!(view.holds_ticket(result.ticket));
+            assert!(view.holds_load_ticket(result.ticket));
             let LoadPayload::Image(outcome) = result.payload else {
                 panic!("the fetch thread reports an image");
             };

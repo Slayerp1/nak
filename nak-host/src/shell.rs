@@ -48,6 +48,7 @@ mod devtools;
 mod tab;
 mod workers;
 
+pub const MIN_RENDER_DEADLINE: Duration = Duration::from_micros(1500);
 const BAR_HEIGHT: u16 = 36;
 const BAR_PADDING_X: u16 = 4;
 const BAR_PADDING_Y: u16 = (BAR_HEIGHT - BUTTON_HEIGHT) / 2;
@@ -87,6 +88,7 @@ const AUTOSCROLL_DOT_PX: u16 = 4;
 const SCROLL_FONT_PX: u16 = 16;
 const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
 const SHELL_PRIMITIVES: usize = 16384;
+const RENDER_DEADLINE_MARGIN: Duration = Duration::from_millis(1);
 const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
 const PILL_TITLE_SEPARATOR: &str = " | ";
 const PILL_TITLE_CUT: &str = "..";
@@ -178,6 +180,10 @@ pub struct Shell {
     loads: Receiver<LoadResult>,
     wake: WakeProxy,
     workers: RenderWorkers,
+    render_deadline: Option<Duration>,
+    awaits_opening_frames: bool,
+    has_adopted_job: bool,
+    deadline_wait_us: f64,
 }
 
 impl Shell {
@@ -218,6 +224,10 @@ impl Shell {
             loads,
             workers: RenderWorkers::new(Arc::clone(&wake)),
             wake,
+            render_deadline: None,
+            awaits_opening_frames: false,
+            has_adopted_job: false,
+            deadline_wait_us: 0.0,
         }
     }
 
@@ -233,7 +243,18 @@ impl Shell {
     }
 
     pub fn set_render_deadline(&mut self, deadline: Option<Duration>) {
-        self.workers.set_deadline(deadline);
+        self.render_deadline = deadline;
+    }
+
+    // @PERF Only a frame that adopted a job sets the deadline, because a frame that drew from the solve cache has almost no rest and would hand a guest with a heavy solve a deadline it misses every second frame
+    pub fn update_render_deadline(&mut self, frame_us: f64, gpu_us: f64, refresh_period: Duration) {
+        if !self.has_adopted_job || self.render_deadline.is_none() {
+            return;
+        }
+        let rest_us = (frame_us - self.deadline_wait_us).max(0.0) + gpu_us;
+        let rest_of_frame = Duration::from_secs_f64(rest_us / 1e6);
+        let deadline = refresh_period.saturating_sub(rest_of_frame + RENDER_DEADLINE_MARGIN);
+        self.render_deadline = Some(deadline.max(MIN_RENDER_DEADLINE));
     }
 
     pub fn apply_loads(&mut self, window_w: u32, window_h: u32) -> bool {
@@ -243,7 +264,7 @@ impl Shell {
                 let views = &mut self.tabs[tab_index].views;
                 let Some(view_index) = views
                     .iter()
-                    .position(|view| view.holds_ticket(result.ticket))
+                    .position(|view| view.holds_load_ticket(result.ticket))
                 else {
                     continue;
                 };
@@ -251,7 +272,7 @@ impl Shell {
                     LoadPayload::Image(outcome) => {
                         views[view_index].finish_load(outcome);
                         if tab_index == self.active {
-                            self.render_view_opening_frame(view_index, window_w, window_h);
+                            self.send_view_opening_frame(view_index, window_w, window_h);
                         }
                     }
                     LoadPayload::Symbol(symbol) => views[view_index].finish_fault_symbol(symbol),
@@ -264,9 +285,11 @@ impl Shell {
     }
 
     pub fn has_loading_view(&self) -> bool {
-        self.tabs
-            .iter()
-            .any(|tab| tab.views.iter().any(View::is_loading))
+        self.tabs.iter().any(|tab| {
+            tab.views
+                .iter()
+                .any(|view| view.is_loading() || view.is_opening())
+        })
     }
 
     pub fn has_redraw_request(&self) -> bool {
@@ -294,7 +317,8 @@ impl Shell {
 
     pub fn render_opening_frame(&mut self, window_w: u32, window_h: u32) {
         let index = self.get_tab().active_view;
-        self.render_view_opening_frame(index, window_w, window_h);
+        self.send_view_opening_frame(index, window_w, window_h);
+        self.wait_for_job_out(index);
     }
 
     pub fn step_auto_scroll(&mut self, now: Instant) {
@@ -358,11 +382,19 @@ impl Shell {
         self.devtools.timings.views_solve_us = 0.0;
         self.devtools.timings.views = view_count;
         self.workers.start_frame();
+        self.has_adopted_job = false;
+        self.deadline_wait_us = 0.0;
         self.receive_arrivals();
+        let awaits_opening_frames = mem::take(&mut self.awaits_opening_frames);
         let mut awaited = [false; MAX_VIEWS];
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
             awaited[index] =
                 self.dispatch_view_render(index, view_rect, pointer_view == Some(index));
+            // @INVARIANT Only a frame after a handler that sent an opening frame waits for opening frames, so an init past the deadline holds up no frame that other panes or input cause
+            if awaits_opening_frames && self.get_view(index).is_opening() {
+                awaited[index] = true;
+                self.workers.arm_deadline(self.render_deadline);
+            }
         }
         self.wait_for_view_jobs(awaited, true);
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
@@ -805,42 +837,35 @@ impl Shell {
         }
     }
 
-    fn render_view_opening_frame(&mut self, index: usize, window_w: u32, window_h: u32) {
+    fn send_view_opening_frame(&mut self, index: usize, window_w: u32, window_h: u32) {
         self.devtools.inspected_element = None;
         self.body_rect = calculate_body_rect(window_w, window_h);
         let view_rect = self.calculate_view_rects()[index];
         let has_pointer = self.find_pointer_view(self.shell_hot_id) == Some(index);
-        self.render_view(index, view_rect, has_pointer, 0);
-        // @INVARIANT The throttle counts only frames driven by an event, so the opening frame and a Reload never count toward it
-        self.get_view_mut(index).reset_hot_frames();
+        let context = self.build_frame_context(index, view_rect, has_pointer, 0);
+        self.awaits_opening_frames |= self.send_view_render(index, context, true);
     }
 
-    fn render_pending_opening_frames(&mut self, window_w: u32, window_h: u32) {
+    fn send_pending_opening_frames(&mut self, window_w: u32, window_h: u32) {
         for index in 0..self.get_tab().views.len() {
             let view = self.get_view(index);
             if view.needs_opening_frame() && !view.is_in_flight() {
-                self.render_view_opening_frame(index, window_w, window_h);
+                self.send_view_opening_frame(index, window_w, window_h);
             }
         }
     }
 
-    fn render_view(
-        &mut self,
-        index: usize,
-        view_rect: ClipRect,
-        has_pointer: bool,
-        clicked_id: u64,
-    ) {
-        let context = self.build_frame_context(index, view_rect, has_pointer, clicked_id);
-        self.send_view_render(index, context);
+    fn render_view(&mut self, index: usize, view_rect: ClipRect, has_pointer: bool) {
+        let context = self.build_frame_context(index, view_rect, has_pointer, 0);
+        self.send_view_render(index, context, false);
         self.wait_for_job_out(index);
     }
 
-    fn send_view_render(&mut self, index: usize, context: FrameContext) -> bool {
+    fn send_view_render(&mut self, index: usize, context: FrameContext, is_opening: bool) -> bool {
         let mut timings = FrameTimings::default();
         let Some(job) = self
             .get_view_mut(index)
-            .dispatch_render(context, &mut timings)
+            .dispatch_render(context, is_opening, &mut timings)
         else {
             if index == self.get_tab().active_view {
                 self.devtools.record_guest_timings(&timings);
@@ -851,7 +876,17 @@ impl Shell {
         true
     }
 
+    fn send_awaited_view_render(&mut self, index: usize, context: FrameContext) -> bool {
+        let is_awaited = self.send_view_render(index, context, false)
+            && !self.get_view(index).renders_past_deadline();
+        if is_awaited {
+            self.workers.arm_deadline(self.render_deadline);
+        }
+        is_awaited
+    }
+
     fn wait_for_view_jobs(&mut self, mut awaited: [bool; MAX_VIEWS], stops_at_deadline: bool) {
+        let started = Instant::now();
         loop {
             for (index, is_awaited) in awaited.iter_mut().enumerate() {
                 if *is_awaited && self.get_view(index).has_returned_job() {
@@ -860,12 +895,15 @@ impl Shell {
                 }
             }
             if !awaited.contains(&true) {
-                return;
+                break;
             }
             let Some(job) = self.workers.receive_job(stops_at_deadline) else {
-                return;
+                break;
             };
             self.deliver_job(job);
+        }
+        if stops_at_deadline {
+            self.deadline_wait_us += calculate_elapsed_us(started);
         }
     }
 
@@ -896,13 +934,15 @@ impl Shell {
     }
 
     fn adopt_view_job(&mut self, index: usize) {
+        let deadline = self.render_deadline;
         let view = &mut self.tabs[self.active].views[index];
         let Some(job) = view.take_returned_job() else {
             return;
         };
         let had_unsent_input = view.has_unsent_field_input();
         let mut timings = FrameTimings::default();
-        view.adopt_render(job, &mut timings);
+        view.adopt_render(job, deadline, &mut timings);
+        self.has_adopted_job = true;
         view.request_fault_symbol(&self.load_sender, &self.wake);
         let requested_focus = self.get_view(index).get_solver().get_requested_focus();
         let is_active = index == self.get_tab().active_view;
@@ -936,7 +976,9 @@ impl Shell {
         let buttons = capture.map_or(0, Capture::calculate_buttons);
         let has_motion = capture.is_some_and(Capture::has_motion);
         let view = self.get_view(index);
-        let redraws = self.honors_redraw(index) && !view.has_unsolved_frame();
+        // @PERF A View whose last job ran past the deadline sends its next one before its frame is solved, so its render runs beside the solve, the present and the pacing wait
+        let redraws = self.honors_redraw(index)
+            && (!view.has_unsolved_frame() || view.renders_past_deadline());
         let input_changed = view_hot_id != view.input.hot_id
             || input_flags != view.input.input_flags
             || buttons != view.input.buttons
@@ -953,10 +995,7 @@ impl Shell {
             {
                 capture.finish_render();
             }
-            if self.send_view_render(index, context) {
-                self.workers.arm_deadline();
-                return true;
-            }
+            return self.send_awaited_view_render(index, context);
         }
         false
     }
@@ -978,8 +1017,7 @@ impl Shell {
         if solved.hot_id != view.input.hot_id && view.is_running() && !view.is_in_flight() {
             view.input.hot_id = solved.hot_id;
             let context = self.build_frame_context(index, view_rect, has_pointer, 0);
-            if self.send_view_render(index, context) {
-                self.workers.arm_deadline();
+            if self.send_awaited_view_render(index, context) {
                 self.wait_for_view_jobs(array::from_fn(|other| other == index), true);
             }
             if !self.get_view(index).is_in_flight() {
@@ -1098,7 +1136,7 @@ impl Shell {
                 self.wait_for_job_out(index);
                 self.get_view_mut(index).switch_engine();
                 self.devtools.timing_window.forget_last_frame();
-                self.render_view_opening_frame(index, window_w, window_h);
+                self.send_view_opening_frame(index, window_w, window_h);
             }
             DISMISS_OPEN_ERROR => self.get_tab_mut().open_error = None,
             ABOUT_CLOSE => self.about_visible = false,
@@ -1106,10 +1144,10 @@ impl Shell {
             _ => {
                 if let Some(index) = self.find_tab_index(TAB_CLOSE_ID_NAME, id) {
                     self.close_tab_at(index);
-                    self.render_pending_opening_frames(window_w, window_h);
+                    self.send_pending_opening_frames(window_w, window_h);
                 } else if let Some(index) = self.find_tab_index(TAB_ID_NAME, id) {
                     self.select_tab(index);
-                    self.render_pending_opening_frames(window_w, window_h);
+                    self.send_pending_opening_frames(window_w, window_h);
                 } else if let Some(index) = self.find_view_index(ADDRESS_ID_NAME, id) {
                     self.activate_view(index);
                     self.focus_address();
@@ -1323,13 +1361,13 @@ impl Shell {
         let load_sender = self.load_sender.clone();
         let wake = Arc::clone(&self.wake);
         if self.get_view_mut(index).reload(&load_sender, &wake) {
-            self.render_view_opening_frame(index, window_w, window_h);
+            self.send_view_opening_frame(index, window_w, window_h);
         }
     }
 
     fn add_view(&mut self, window_w: u32, window_h: u32) -> Option<usize> {
         let index = self.get_tab_mut().add_view()?;
-        self.render_view_opening_frame(index, window_w, window_h);
+        self.send_view_opening_frame(index, window_w, window_h);
         Some(index)
     }
 
@@ -1356,7 +1394,7 @@ impl Shell {
             self.revealed_view = self.find_reveal_zone_view();
         } else if self.tabs.len() > 1 {
             self.close_tab_at(self.active);
-            self.render_pending_opening_frames(window_w, window_h);
+            self.send_pending_opening_frames(window_w, window_h);
         } else if self.get_active_view().is_home_page() {
             self.exit_requested = true;
         } else {
@@ -1633,7 +1671,8 @@ impl Shell {
         self.tabs.push(Tab::new(self.next_serial, view));
         self.next_serial += 1;
         self.select_tab(self.tabs.len() - 1);
-        self.render_opening_frame(window_w, window_h);
+        let index = self.get_tab().active_view;
+        self.send_view_opening_frame(index, window_w, window_h);
     }
 
     fn open_address(&mut self, window_w: u32, window_h: u32) {
@@ -1658,7 +1697,7 @@ impl Shell {
                 tab.views[index] = view;
                 tab.open_error = None;
                 self.close_address_edit();
-                self.render_view_opening_frame(index, window_w, window_h);
+                self.send_view_opening_frame(index, window_w, window_h);
             }
             Err(message) => tab.open_error = Some(message),
         }
@@ -1813,7 +1852,7 @@ impl Shell {
         }
         if has_pending_flags(self) {
             let view_rect = self.calculate_view_rects()[index];
-            self.render_view(index, view_rect, self.pointer_view == Some(index), 0);
+            self.render_view(index, view_rect, self.pointer_view == Some(index));
         }
     }
 
@@ -2764,8 +2803,9 @@ mod tests {
         (calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS) + MAX_FRAME_INSTRUCTIONS) / 4;
     const THUMB_DRAG_PX: i32 = 100;
     const OFF_GRID_SCROLL_Y: i32 = 151;
+    const HOVER_SCROLL_PX: i32 = 60;
     const DIVIDER_PAST_EDGE_X: f64 = 1273.0;
-    const SYMBOL_WAIT: Duration = Duration::from_secs(10);
+    const LOAD_WAIT: Duration = Duration::from_secs(10);
     const CACHE_IDLE_FRAMES: usize = 5;
     const TELEMETRY_SECTION: u64 = id_idx("section", 2);
     const STEP_FIELD: u64 = id("step_field");
@@ -2922,7 +2962,7 @@ mod tests {
         buffers.draw(&mut serial);
         let rects = serial.calculate_view_rects();
         for (index, &rect) in rects.iter().enumerate().take(2) {
-            serial.render_view(index, rect, false, 0);
+            serial.render_view(index, rect, false);
         }
         let frame = buffers.draw(&mut serial);
         assert_eq!(
@@ -3054,11 +3094,13 @@ mod tests {
 
         let remote = RemoteAddress::parse(&format!("nak://{addr}/hang")).unwrap();
         let mut shell = Shell::open_remote(remote);
+        let mut buffers = FrameBuffers::new();
         let read_banner = |shell: &Shell| shell.get_view(0).get_banner().map(|banner| banner.text);
-        let give_up = Instant::now() + SYMBOL_WAIT;
+        let give_up = Instant::now() + LOAD_WAIT;
         while !read_banner(&shell).is_some_and(|text| text.contains("(nak_render+0x")) {
             assert!(Instant::now() < give_up, "{:?}", read_banner(&shell));
             shell.apply_loads(1280, 800);
+            buffers.draw(&mut shell);
             thread::sleep(ANIMATION_WAIT);
         }
         fs::remove_dir_all(dir).unwrap();
@@ -4020,6 +4062,7 @@ mod tests {
         for reload in [false, true] {
             if reload {
                 shell.reload_view(0, 1280, 800);
+                shell.wait_for_job_out(0);
             }
             shell.devtools.timings.guest_fuel.instructions = 0;
             buffers.draw(&mut shell);
@@ -4389,7 +4432,9 @@ mod tests {
         let rect = shell.calculate_view_rects()[0];
         let context = shell.build_frame_context(0, rect, false, 0);
         let mut timings = FrameTimings::default();
-        let _held_job = shell.get_view_mut(0).dispatch_render(context, &mut timings);
+        let _held_job = shell
+            .get_view_mut(0)
+            .dispatch_render(context, false, &mut timings);
         for index in 0..2 {
             shell.get_view_mut(index).input.pending_click = Some(0);
         }
@@ -4454,11 +4499,18 @@ mod tests {
         let mut shell = open_two_guests(&files);
         let mut buffers = FrameBuffers::new();
         buffers.draw(&mut shell);
+        let rect = shell.calculate_view_rects()[0];
+        let context = shell.build_frame_context(0, rect, false, 0);
+        let mut timings = FrameTimings::default();
+        let held_job = shell
+            .get_view_mut(0)
+            .dispatch_render(context, false, &mut timings);
+        let mut held_job = held_job.expect("a guest View hands out a job");
         shell.get_view_mut(0).input.pending_click = Some(0);
-        buffers.draw_past_deadline(&mut shell);
-        shell.get_view_mut(0).input.pending_click = Some(0);
-        fs::write(&files.paths[1], counted_loop_image(u32::MAX)).unwrap();
+        held_job.run();
+        shell.workers.return_job(held_job);
         shell.reload_view(1, 1280, 800);
+        shell.wait_for_job_out(1);
         let view = shell.get_view(0);
         assert!(view.has_returned_job());
         assert_eq!(view.input.pending_click, Some(0));
@@ -4539,6 +4591,7 @@ mod tests {
         shell.close_view(1, 1280, 800);
         fs::write(&files.paths[0], counted_loop_image(u32::MAX)).unwrap();
         shell.reload_view(0, 1280, 800);
+        buffers.draw(&mut shell);
         assert!(!wait_for_arrivals(&mut shell));
         let view = shell.get_view(0);
         assert!(!view.is_in_flight() && !view.wants_capture());
@@ -4644,9 +4697,227 @@ mod tests {
         shell.get_view_mut(0).input.pending_click = Some(0);
         buffers.draw_past_deadline(&mut shell);
         shell.apply_shell_action(ENGINE, 1280, 800);
+        buffers.draw(&mut shell);
         let view = shell.get_view(0);
         assert!(!view.is_in_flight() && view.is_running());
         assert_ne!(read_uses_jit(&shell), used_jit);
+    }
+
+    // Catches a View whose last job ran past the deadline that a frame still waits for or whose redraw still waits for its frame to be solved, so a slow animating guest costs the shell a deadline in every frame or runs every second frame, and a View that stays on that path once its jobs turn fast.
+    #[test]
+    fn a_redraw_guest_past_the_deadline_sends_a_job_each_frame_with_no_wait_until_its_jobs_turn_fast()
+     {
+        let files = GuestFiles::write("pipelining", 1);
+        let redraw = counted_output_loop_image(1, FRAME_OUTPUT_REQUEST_REDRAW);
+        fs::write(&files.paths[0], redraw).unwrap();
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        let mut buffers = FrameBuffers::new();
+        shell.render_opening_frame(1280, 800);
+        buffers.draw(&mut shell);
+        shell.set_render_deadline(Some(Duration::ZERO));
+        buffers.draw_past_deadline(&mut shell);
+        assert!(wait_for_arrivals(&mut shell));
+        for _ in 0..3 {
+            buffers.draw(&mut shell);
+            let view = shell.get_view(0);
+            assert!(
+                view.renders_past_deadline() && view.is_in_flight() && !view.has_returned_job()
+            );
+            let job = shell.workers.receive_job(true);
+            assert!(
+                shell.deliver_job(job.expect("a frame that waits for no job arms no deadline"))
+            );
+        }
+        shell.set_render_deadline(Some(Duration::MAX));
+        shell.wait_for_job_out(0);
+        shell.set_render_deadline(None);
+        assert!(!shell.get_view(0).renders_past_deadline());
+        buffers.draw(&mut shell);
+        buffers.draw(&mut shell);
+        assert!(!shell.get_view(0).is_in_flight());
+    }
+
+    // Catches a hover on a View whose last job ran past the deadline that the frame waits for after the solve, so a scroll of a slow guest under a still pointer costs the shell a deadline in every frame.
+    #[test]
+    fn a_hover_that_a_scroll_brings_to_a_view_past_the_deadline_leaves_with_no_wait() {
+        let files = GuestFiles::write("hover_past_deadline", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let view = shell.get_view(0);
+        assert!(view.calculate_max_scroll_y() >= HOVER_SCROLL_PX);
+        let solver = view.get_solver();
+        let [x, y] = (0..solver.elements().len())
+            .map(|index| solver.get_node_rect(index))
+            .map(|rect| [rect.x + rect.w / 2, rect.y + rect.h / 2])
+            .find(|&[x, y]| {
+                let [here, below] = [y, y + HOVER_SCROLL_PX].map(|y| view.hit_test(x, y));
+                here != 0 && below != 0 && here != below
+            })
+            .expect("the showcase shows two elements with an id one scroll apart");
+        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        buffers.draw(&mut shell);
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        shell.set_render_deadline(Some(Duration::ZERO));
+        buffers.draw_past_deadline(&mut shell);
+        assert!(wait_for_arrivals(&mut shell));
+        buffers.draw(&mut shell);
+        shell.set_render_deadline(None);
+        assert!(shell.get_view(0).renders_past_deadline());
+        assert!(shell.get_view_mut(0).scroll_by(-HOVER_SCROLL_PX));
+        buffers.draw(&mut shell);
+        assert!(shell.get_view(0).is_in_flight());
+    }
+
+    // Catches an opening frame whose time marks the View slow, so a guest with a heavy init skips the wait of the frame on its first input, and an engine switch that keeps the mark the guest earned on the other engine.
+    #[test]
+    fn an_opening_frame_never_marks_a_view_slow_and_an_engine_switch_clears_the_mark() {
+        let files = GuestFiles::write("opening_mark", 1);
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        let mut buffers = FrameBuffers::new();
+        shell.set_render_deadline(Some(Duration::ZERO));
+        shell.render_opening_frame(1280, 800);
+        assert!(!shell.get_view(0).renders_past_deadline());
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        buffers.draw_past_deadline(&mut shell);
+        shell.wait_for_job_out(0);
+        assert!(shell.get_view(0).renders_past_deadline());
+        shell.apply_shell_action(ENGINE, 1280, 800);
+        shell.wait_for_job_out(0);
+        assert!(!shell.get_view(0).renders_past_deadline());
+    }
+
+    // Catches an engine switch whose opening frame counts toward the throttle, so a guest that runs near its instruction limit is throttled by the switch itself.
+    #[test]
+    fn an_engine_switch_never_counts_its_opening_frame_toward_the_throttle() {
+        let files = GuestFiles::write("engine_throttle", 1);
+        fs::write(&files.paths[0], counted_loop_image(HOT_LOOP_ITERATIONS)).unwrap();
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        let mut buffers = FrameBuffers::new();
+        shell.render_opening_frame(1280, 800);
+        shell.get_view_mut(0).switch_engine();
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        buffers.draw(&mut shell);
+        shell.apply_shell_action(ENGINE, 1280, 800);
+        buffers.draw(&mut shell);
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        buffers.draw(&mut shell);
+        assert!(shell.get_view(0).is_running());
+    }
+
+    // Catches a Reload that waits for its opening frame inside the handler, which freezes the shell for the whole init of a heavy guest.
+    #[test]
+    fn a_reload_leaves_its_handler_at_once_and_the_next_frame_draws_the_new_content() {
+        let files = GuestFiles::write("fast_reload", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        shell.reload_view(0, 1280, 800);
+        assert!(shell.get_view(0).is_opening());
+        FrameBuffers::new().draw(&mut shell);
+        let view = shell.get_view(0);
+        assert!(!view.is_in_flight() && view.count_elements() > 0);
+    }
+
+    // Catches a frame after a handler that neither waits for the opening frame the handler sent nor arms the deadline for it, which leaves even a fast guest blank for a frame, and a frame with no such handler before it that waits for it again, so an init past the deadline costs the shell a deadline in every frame until it ends.
+    #[test]
+    fn an_opening_frame_out_past_the_deadline_holds_up_one_frame_after_its_handler() {
+        let files = GuestFiles::write("opening_once", 1);
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        let mut buffers = FrameBuffers::new();
+        let rect = shell.calculate_view_rects()[0];
+        let context = shell.build_frame_context(0, rect, false, 0);
+        let mut timings = FrameTimings::default();
+        let _held_job = shell
+            .get_view_mut(0)
+            .dispatch_render(context, true, &mut timings);
+        shell.awaits_opening_frames = true;
+        shell.set_render_deadline(Some(Duration::ZERO));
+        buffers.draw(&mut shell);
+        assert!(shell.workers.receive_job(true).is_none());
+        shell.set_render_deadline(None);
+        buffers.draw(&mut shell);
+        assert!(shell.get_view(0).is_opening());
+    }
+
+    // Catches a startup measure that stops before the frame of a remote guest is drawn, because the View left Loading while its opening frame is still out, and one that never stops for a guest whose frame has no elements.
+    #[test]
+    fn a_remote_guest_counts_as_loading_until_its_opening_frame_is_adopted_even_with_no_elements() {
+        let files = GuestFiles::write("remote_opening", 1);
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let server = nakd::Server::bind(
+            &files.directory,
+            bind,
+            nakd::MAX_ACTIVE_CONNECTIONS,
+            nakd::IO_TIMEOUT,
+        )
+        .unwrap();
+        let addr = server.read_local_addr().unwrap();
+        thread::spawn(move || server.serve());
+        let mut shell =
+            Shell::open_remote(RemoteAddress::parse(&format!("nak://{addr}/0")).unwrap());
+        let give_up = Instant::now() + LOAD_WAIT;
+        while !shell.apply_loads(1280, 800) {
+            assert!(Instant::now() < give_up);
+            thread::sleep(ANIMATION_WAIT);
+        }
+        assert!(shell.has_loading_view());
+        FrameBuffers::new().draw(&mut shell);
+        assert!(!shell.has_loading_view());
+        assert_eq!(shell.get_view(0).count_elements(), 0);
+    }
+
+    // Catches a deadline taken from a frame that adopted no job, which hands a guest with a heavy solve the long deadline of the cheap frame between its adoptions so that it runs every second frame, a rest of the frame that leaves out the time of the GPU, and a frame longer than the refresh period or a period shorter than the floor and the margin that panics or pushes the deadline under its floor.
+    #[test]
+    fn the_deadline_comes_from_the_last_frame_that_adopted_a_job_and_stays_on_its_floor() {
+        let files = GuestFiles::write("deadline_rule", 1);
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        let mut buffers = FrameBuffers::new();
+        shell.render_opening_frame(1280, 800);
+        shell.set_render_deadline(Some(MIN_RENDER_DEADLINE));
+        let mut finish_frame =
+            |shell: &mut Shell, adopts: bool, frame_us: f64, gpu_us: f64, period_us: u64| {
+                if adopts {
+                    shell.get_view_mut(0).input.pending_click = Some(0);
+                    buffers.draw_past_deadline(shell);
+                    assert!(wait_for_arrivals(shell));
+                }
+                buffers.draw(shell);
+                let refresh_period = Duration::from_micros(period_us);
+                shell.update_render_deadline(frame_us, gpu_us, refresh_period);
+                shell.render_deadline
+            };
+        let with_gpu_time = finish_frame(&mut shell, true, 1_000.0, 2_000.0, 16_667);
+        let adopted = finish_frame(&mut shell, true, 1_000.0, 0.0, 16_667);
+        assert!(with_gpu_time > Some(MIN_RENDER_DEADLINE) && adopted > with_gpu_time);
+        assert_eq!(finish_frame(&mut shell, false, 100.0, 0.0, 16_667), adopted);
+        for (frame_us, period_us) in [(20_000.0, 6_944), (3_000.0, 4_167)] {
+            let deadline = finish_frame(&mut shell, true, frame_us, 0.0, period_us);
+            assert_eq!(deadline, Some(MIN_RENDER_DEADLINE));
+        }
+    }
+
+    // Catches a rest of the frame that keeps the time the frame waited for jobs, so a frame that waited to its deadline hands the next frame a deadline shortened by that wait.
+    #[test]
+    fn a_frame_that_waits_to_its_deadline_leaves_the_wait_out_of_the_next_deadline() {
+        let files = GuestFiles::write("deadline_wait", 2);
+        let mut shell = open_two_guests(&files);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        buffers.draw_past_deadline(&mut shell);
+        assert!(wait_for_arrivals(&mut shell));
+        let rect = shell.calculate_view_rects()[1];
+        let context = shell.build_frame_context(1, rect, false, 0);
+        let mut timings = FrameTimings::default();
+        let _held_job = shell
+            .get_view_mut(1)
+            .dispatch_render(context, true, &mut timings);
+        shell.awaits_opening_frames = true;
+        let [waited, frame, period] = [5_000, 6_000, 16_667].map(Duration::from_micros);
+        shell.set_render_deadline(Some(waited));
+        buffers.draw(&mut shell);
+        shell.update_render_deadline(frame.as_secs_f64() * 1e6, 0.0, period);
+        let whole_frame_deadline = period - frame - RENDER_DEADLINE_MARGIN;
+        assert!(shell.render_deadline > Some(whole_frame_deadline));
     }
 
     // Catches a capture hint that the tab strip makes no room for, which pushes the window buttons past the right edge once the pills fill the bar.

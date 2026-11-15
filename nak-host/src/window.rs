@@ -17,18 +17,14 @@ use winit::window::{CursorGrabMode, CursorIcon, Window, WindowId};
 use crate::layout::ClipRect;
 use crate::os_startup::{self, StartupTimer};
 use crate::renderer::{FrameOutcome, Renderer, RendererError, VulkanBase};
-use crate::shell::{ImeFocus, Shell};
+use crate::shell::{ImeFocus, MIN_RENDER_DEADLINE, Shell};
 use crate::view::calculate_elapsed_us;
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
 const TRANSITION_FRAMES: u64 = 3;
 const DEFAULT_PRESENT_MODE: vk::PresentModeKHR = vk::PresentModeKHR::MAILBOX;
-const RENDER_DEADLINE: Duration = Duration::from_micros(1500);
-#[cfg(windows)]
 const DEFAULT_REFRESH_PERIOD: Duration = Duration::from_nanos(16_666_667);
-#[cfg(windows)]
 const MILLIHERTZ_PERIOD: Duration = Duration::from_secs(1000);
-#[cfg(windows)]
 const ONE_HZ_IN_MILLIHERTZ: u32 = 1000;
 
 pub struct VulkanStartup {
@@ -209,7 +205,7 @@ impl App {
             let size = window.inner_size();
             self.shell.render_opening_frame(size.width, size.height);
             self.timer.mark("guest_first_frame");
-            self.shell.set_render_deadline(Some(RENDER_DEADLINE));
+            self.shell.set_render_deadline(Some(MIN_RENDER_DEADLINE));
         }
         let startup = worker.join();
         let window = window?;
@@ -332,7 +328,12 @@ impl App {
             wait_us
         };
         match outcome {
-            FrameOutcome::Presented => self.finish_presented_frame(event_loop),
+            FrameOutcome::Presented => {
+                let refresh_period = self.calculate_refresh_period();
+                self.shell
+                    .update_render_deadline(frame_us, gpu_us, refresh_period);
+                self.finish_presented_frame(event_loop);
+            }
             FrameOutcome::SwapchainOutOfDate => self.request_redraw(),
         }
         let needs_timings_frame = self.shell.record_renderer_timings(
@@ -472,7 +473,6 @@ impl App {
         self.window.as_ref().map(|window| window.inner_size())
     }
 
-    #[cfg(windows)]
     fn calculate_refresh_period(&self) -> Duration {
         self.window
             .as_ref()

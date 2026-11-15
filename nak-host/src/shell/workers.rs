@@ -20,7 +20,6 @@ pub struct RenderWorkers {
     wake: WakeProxy,
     spawned: usize,
     in_flight: usize,
-    deadline: Option<Duration>,
     deadline_requests: Option<Sender<DeadlineRequest>>,
     frame_seq: u64,
     is_deadline_armed: bool,
@@ -39,16 +38,11 @@ impl RenderWorkers {
             wake,
             spawned: 0,
             in_flight: 0,
-            deadline: None,
             deadline_requests: None,
             frame_seq: 0,
             is_deadline_armed: false,
             has_deadline_passed: false,
         }
-    }
-
-    pub fn set_deadline(&mut self, deadline: Option<Duration>) {
-        self.deadline = deadline;
     }
 
     pub fn send_job(&mut self, job: RenderJob) {
@@ -67,8 +61,8 @@ impl RenderWorkers {
         self.has_deadline_passed = false;
     }
 
-    pub fn arm_deadline(&mut self) {
-        let Some(deadline) = self.deadline.filter(|_| !self.is_deadline_armed) else {
+    pub fn arm_deadline(&mut self, deadline: Option<Duration>) {
+        let Some(deadline) = deadline.filter(|_| !self.is_deadline_armed) else {
             return;
         };
         let request = DeadlineRequest {
@@ -192,6 +186,13 @@ impl RenderWorkers {
             .send(WorkerReply::Deadline(self.frame_seq + 1))
             .expect("the shell keeps a receiver of its replies");
     }
+
+    pub(super) fn return_job(&mut self, job: RenderJob) {
+        self.in_flight += 1;
+        self.reply_sender
+            .send(WorkerReply::Rendered(job))
+            .expect("the shell keeps a receiver of its replies");
+    }
 }
 
 #[cfg(test)]
@@ -204,13 +205,11 @@ mod tests {
     #[test]
     fn an_armed_deadline_ends_a_wait_that_no_job_ends_and_only_in_its_own_frame() {
         let mut workers = RenderWorkers::new(Arc::new(Mutex::new(None)));
-        workers.set_deadline(Some(Duration::ZERO));
         workers.start_frame();
-        workers.arm_deadline();
-        workers.set_deadline(Some(LATER_DEADLINE));
+        workers.arm_deadline(Some(Duration::ZERO));
         workers.start_frame();
         let armed = Instant::now();
-        workers.arm_deadline();
+        workers.arm_deadline(Some(LATER_DEADLINE));
         assert!(workers.receive_job(true).is_none());
         assert!(armed.elapsed() >= LATER_DEADLINE);
     }

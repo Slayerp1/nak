@@ -478,7 +478,7 @@ fn hello_served_by_nakd_loads_verified_over_nak_and_lays_out_its_frame() {
     let result = loads
         .recv_timeout(LOAD_WAIT)
         .expect("the fetch thread reports");
-    assert!(view.holds_ticket(result.ticket));
+    assert!(view.holds_load_ticket(result.ticket));
     let LoadPayload::Image(outcome) = result.payload else {
         panic!("the fetch thread reports an image");
     };
@@ -559,7 +559,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
         let result = loads
             .recv_timeout(LOAD_WAIT)
             .expect("the fetch thread reports");
-        let is_held = view.holds_ticket(result.ticket);
+        let is_held = view.holds_load_ticket(result.ticket);
         if is_held {
             match result.payload {
                 LoadPayload::Image(outcome) => view.finish_load(outcome),
@@ -618,7 +618,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     }
     let stale_ticket = stale_ticket.expect("the table asked for before the Reload arrives");
     crash(&mut reloaded);
-    assert!(!reloaded.holds_ticket(stale_ticket));
+    assert!(!reloaded.holds_load_ticket(stale_ticket));
     assert!(deliver(&mut reloaded));
     assert!(names_render(&reloaded), "{}", read_banner(&reloaded));
     fs::remove_dir_all(&dir).expect("remove the served directory");

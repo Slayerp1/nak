@@ -1,5 +1,5 @@
-//! Lifecycle and solve cache for a single pane.
-//! Owns a local guest, remote load ticket, or host page, throttles guests that burn near the instruction limit across consecutive frames, and caches solved `GpuPrimitive` slices across idle frames whenever a solve leaves the dynamic RGBA atlas untouched.
+//! Lifecycle, render job handoff, and solve cache for a single pane.
+//! Owns a guest instance, remote load ticket, or host page, lends the guest out in `RenderJob` values and swaps validated snapshots into its solver on adoption, throttles runaway guests, and caches solved `GpuPrimitive` slices across idle frames whenever a solve leaves the dynamic RGBA atlas untouched.
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
@@ -312,9 +312,8 @@ impl View {
     }
 
     pub fn needs_opening_frame(&self) -> bool {
-        let has_failed_guest = matches!(self.source, ViewSource::Guest(_))
-            && matches!(self.state, ViewState::Failed(_));
-        self.solver.elements().is_empty() && !has_failed_guest
+        let has_stopped_guest = matches!(self.source, ViewSource::Guest(_)) && !self.is_running();
+        self.solver.elements().is_empty() && !has_stopped_guest
     }
 
     pub fn count_elements(&self) -> usize {
@@ -479,13 +478,13 @@ impl View {
     }
 
     // @PERF A job run on the main thread takes the frame the solver read last, so Pass 0 writes a buffer still in cache, and a guest fault hands the frame back so the pane keeps it
-    pub fn run_held_job(&mut self, mut job: RenderJob) {
+    pub fn run_held_job(&mut self, mut job: RenderJob) -> RenderJob {
         self.solver.swap_frame(&mut job.frame);
         job.run();
         if job.result.is_err() {
             self.solver.swap_frame(&mut job.frame);
         }
-        self.keep_returned_job(job);
+        job
     }
 
     pub fn keep_returned_job(&mut self, job: RenderJob) {
@@ -584,7 +583,10 @@ impl View {
         atlas: &mut Atlas,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
-        self.has_unsolved_frame = false;
+        // @INVARIANT A solve into an empty slice draws nothing, so the frame stays unsolved and a guest that asks for redraw waits until the frame is drawn
+        if !out_primitives.is_empty() {
+            self.has_unsolved_frame = false;
+        }
         self.view_h = view_rect.max_y - view_rect.min_y;
         let field = self.input.field_edit.as_ref();
         let focused_field = field.map(|field| field.edit.to_focused_field(field.id));
@@ -873,6 +875,10 @@ impl View {
                 true
             }
             Err(error) => {
+                // @INVARIANT A failed reload drops the instance of the old guest, so a job of it that comes back finds no View and is dropped as after a close
+                if let ViewSource::Guest(guest) = &mut self.source {
+                    guest.instance = InstanceState::Dropped;
+                }
                 self.state = ViewState::Failed(ViewError::Load(error));
                 false
             }
@@ -1177,6 +1183,7 @@ enum InstanceState {
         is_opening: bool,
         returned: Option<RenderJob>,
     },
+    Dropped,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1251,8 +1258,6 @@ fn record_host_frame(timings: &mut FrameTimings, started: Instant) {
 
 fn update_after_render(state: &ViewState, result: Result<RenderFuel, GuestFault>) -> ViewState {
     match (state, result) {
-        // @INVARIANT A View whose reload failed keeps its load error when a job of the old guest comes back after the reload
-        (ViewState::Failed(ViewError::Load(_)), _) => state.clone(),
         (_, Err(fault)) => ViewState::Failed(ViewError::Guest(fault)),
         (ViewState::Running { hot_frames }, Ok(fuel)) => {
             if fuel.instructions < calculate_hot_frame_instructions(fuel.instruction_limit) {
@@ -1277,10 +1282,7 @@ impl View {
 
     pub(crate) fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
         if let Some(job) = self.dispatch_render(context, false, timings) {
-            self.run_held_job(job);
-            let job = self
-                .take_returned_job()
-                .expect("a held job waits in its View");
+            let job = self.run_held_job(job);
             self.adopt_render(job, None, timings);
         }
     }
@@ -1364,7 +1366,7 @@ mod tests {
     const OTHER_KEY: [u8; 32] = [0x11; 32];
     const MARK_DEADLINE: Duration = Duration::from_millis(1);
 
-    // Catches a hot-frame counter that never resets on a cheap frame, a `>` where the limit is `>=`, a first call measured against the limit of a later call, a fault that fails to stop a throttled view, and a fault of the old guest that replaces the load error of a failed reload.
+    // Catches a hot-frame counter that never resets on a cheap frame, a `>` where the limit is `>=`, a first call measured against the limit of a later call, and a fault that fails to stop a throttled view.
     #[test]
     fn three_consecutive_hot_frames_throttle_the_view_and_a_fault_fails_it_from_any_state() {
         let fuel = |instructions, instruction_limit| {
@@ -1412,8 +1414,6 @@ mod tests {
                 ViewState::Failed(ViewError::Guest(fault))
             );
         }
-        let load_failed = ViewState::Failed(ViewError::Load(LoadError::NotFound));
-        assert_eq!(update_after_render(&load_failed, Err(fault)), load_failed);
     }
 
     // Catches a throttle policy that counts instructions from the wrong source or lets a real guest keep burning its budget past the third click.
@@ -1568,10 +1568,7 @@ mod tests {
                     .dispatch_render(FrameContext::default(), false, &mut timings)
                     .expect("a guest View that holds its instance hands out a job");
                 if runs_held {
-                    view.run_held_job(job);
-                    job = view
-                        .take_returned_job()
-                        .expect("a held job waits in its View");
+                    job = view.run_held_job(job);
                 } else {
                     job.run();
                 }

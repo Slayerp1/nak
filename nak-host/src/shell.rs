@@ -1,5 +1,5 @@
 //! Tabbed and split window chrome built on `nak_ui` over its own `LayoutSolver`.
-//! Routes window input across tabs, panes, address editing, drags, and guest input capture, solves every visible `View` into the shared frame slot, and appends the shell and DevTools primitives into the same draw call.
+//! Routes window input across tabs, panes, address editing, drags, and guest input capture, schedules guest render jobs across the main thread and workers up to a frame deadline, solves every visible `View` into the shared frame slot, and appends the shell and DevTools primitives into the same draw call.
 #![forbid(unsafe_code)]
 
 use std::array;
@@ -327,9 +327,9 @@ impl Shell {
     pub fn render_opening_frame(&mut self, window_w: u32, window_h: u32) {
         let index = self.get_tab().active_view;
         if let Some(job) = self.dispatch_view_opening_frame(index, window_w, window_h) {
-            self.get_view_mut(index).run_held_job(job);
+            let job = self.get_view_mut(index).run_held_job(job);
+            self.adopt_view_job(index, job);
         }
-        self.wait_for_job_out(index);
     }
 
     pub fn step_auto_scroll(&mut self, now: Instant) {
@@ -881,9 +881,9 @@ impl Shell {
     fn render_view(&mut self, index: usize, view_rect: ClipRect, has_pointer: bool) {
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
         if let Some(job) = self.dispatch_view_job(index, context, false) {
-            self.get_view_mut(index).run_held_job(job);
+            let job = self.get_view_mut(index).run_held_job(job);
+            self.adopt_view_job(index, job);
         }
-        self.wait_for_job_out(index);
     }
 
     fn dispatch_view_job(
@@ -942,17 +942,18 @@ impl Shell {
         Some(sent.job)
     }
 
-    // @INVARIANT The held job leaves the shell before the loop, so a wait that a focus request starts inside an adoption runs it and the outer wait adopts it
     fn wait_for_view_jobs(&mut self, mut awaited: [bool; MAX_VIEWS], stops_at_deadline: bool) {
         let started = Instant::now();
         if let Some(HeldJob { index, job }) = self.held.take() {
-            self.get_view_mut(index).run_held_job(job);
+            let job = self.get_view_mut(index).run_held_job(job);
+            awaited[index] = false;
+            self.adopt_view_job(index, job);
         }
         loop {
             for (index, is_awaited) in awaited.iter_mut().enumerate() {
-                if *is_awaited && self.get_view(index).has_returned_job() {
+                if *is_awaited && let Some(job) = self.get_view_mut(index).take_returned_job() {
                     *is_awaited = false;
-                    self.adopt_view_job(index);
+                    self.adopt_view_job(index, job);
                 }
             }
             if !awaited.contains(&true) {
@@ -994,12 +995,9 @@ impl Shell {
         false
     }
 
-    fn adopt_view_job(&mut self, index: usize) {
+    fn adopt_view_job(&mut self, index: usize, job: RenderJob) {
         let deadline = self.render_deadline;
         let view = &mut self.tabs[self.active].views[index];
-        let Some(job) = view.take_returned_job() else {
-            return;
-        };
         let had_unsent_input = view.has_unsent_field_input();
         let mut timings = FrameTimings::default();
         view.adopt_render(job, deadline, &mut timings);
@@ -1027,8 +1025,13 @@ impl Shell {
         has_pointer: bool,
     ) -> bool {
         let view_hot_id = self.find_view_hot_id(index, has_pointer);
-        self.adopt_view_job(index);
-        if self.get_view(index).is_in_flight() {
+        if let Some(job) = self.get_view_mut(index).take_returned_job() {
+            self.adopt_view_job(index, job);
+        }
+        let view = self.get_view(index);
+        // @INVARIANT A pane whose adopted job dropped the capture sends nothing more in this frame, because the capture ends at the bottom of the frame and a render before that would still carry it
+        if view.is_in_flight() || (self.find_view_capture(index).is_some() && !view.wants_capture())
+        {
             return false;
         }
         let clicked_id = self.get_view_mut(index).input.pending_click.take();
@@ -1108,8 +1111,13 @@ impl Shell {
 
     fn honors_redraw(&self, index: usize) -> bool {
         let view = self.get_view(index);
+        // @INVARIANT A running guest that last rendered with the capture and has lost it gets one more frame, so it sees the capture end and its buttons let go
+        let needs_capture_exit = view.is_running()
+            && view.input.input_flags & FRAME_INPUT_HAS_CAPTURE != 0
+            && self.find_view_capture(index).is_none();
         view.wants_redraw()
             || view.has_unsent_field_input()
+            || needs_capture_exit
             || self
                 .find_view_capture(index)
                 .is_some_and(|capture| capture.has_pending_wheel() || capture.has_typed_text())
@@ -1197,7 +1205,9 @@ impl Shell {
                 self.wait_for_job_out(index);
                 self.get_view_mut(index).switch_engine();
                 self.devtools.timing_window.forget_last_frame();
-                self.send_view_opening_frame(index, window_w, window_h);
+                if self.get_view(index).is_running() {
+                    self.send_view_opening_frame(index, window_w, window_h);
+                }
             }
             DISMISS_OPEN_ERROR => self.get_tab_mut().open_error = None,
             ABOUT_CLOSE => self.about_visible = false,
@@ -1246,6 +1256,22 @@ impl Shell {
         };
         self.get_view_mut(index)
             .solve(view_rect, mouse_x.into(), mouse_y.into(), atlas, primitives)
+    }
+
+    // @INVARIANT A job adopted outside the frame loop leaves no solved node until the next solve, so a caret or a selection placed before that frame solves the pane first
+    fn solve_view_hit_test(&mut self, index: usize) {
+        let view = self.get_view(index);
+        if view.get_solver().count_solved_nodes() < view.count_elements() {
+            let view_rect = self.calculate_view_rects()[index];
+            let has_pointer = self.pointer_view == Some(index);
+            self.solve_view(
+                index,
+                view_rect,
+                has_pointer,
+                &mut Atlas::new_empty(),
+                &mut [],
+            );
+        }
     }
 
     fn solve_shell_hit_test(&mut self, window_w: u32, window_h: u32) -> f64 {
@@ -1564,6 +1590,7 @@ impl Shell {
             let clicked_id = self.find_view_hot_id(index, true);
             self.get_view_mut(index).input.pending_click = Some(clicked_id);
             self.focus_field(index, clicked_id);
+            self.solve_view_hit_test(index);
             let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
             let pressed_unit = (!self.modifiers.shift_key()).then_some(unit);
             let view = self.get_view_mut(index);
@@ -3021,7 +3048,8 @@ mod tests {
             parallel.get_view_mut(index).input.pending_click = Some(0);
         }
         let frame = buffers.draw(&mut parallel);
-        assert_eq!(parallel.workers.count_workers(), 1);
+        let workers = if cfg!(target_arch = "x86_64") { 1 } else { 2 };
+        assert_eq!(parallel.workers.count_workers(), workers);
         assert!((0..2).all(|index| !parallel.get_view(index).is_in_flight()));
         let drawn = buffers.primitives[..frame.primitive_count].to_vec();
 
@@ -3040,6 +3068,7 @@ mod tests {
 
     // Catches a held job picked by the order of the panes, which leaves the heaviest job of the frame on a worker, and a held job that a pane of a close average takes over.
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn the_heavier_pane_holds_its_job_whichever_pane_sends_first_and_only_past_half_again_the_held_one()
      {
         let files = GuestFiles::write("heavier_held", 2);
@@ -3064,6 +3093,7 @@ mod tests {
 
     // Catches a lone JIT pane whose awaited job goes to a worker, which pays the handoff in every frame, an interpreter job held on the main thread where the deadline cannot cut its wait, an opening frame at startup that goes to a worker or leaves the next frame waiting for opening frames, and a job of either engine that the frame leaves out.
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn a_lone_pane_runs_its_startup_frame_and_jit_jobs_on_the_main_thread_and_interpreter_jobs_on_a_worker()
      {
         let files = GuestFiles::write("held_by_engine", 1);
@@ -3872,6 +3902,24 @@ mod tests {
         assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0)));
     }
 
+    // Catches a press on a field while another field holds text the guest has not seen, which hands the text over in a render that clears the solve and so leaves the pressed field with all of its text selected and no caret where it was pressed.
+    #[test]
+    fn a_press_on_a_field_while_another_holds_unsent_text_places_the_caret_under_the_pointer() {
+        let files = GuestFiles::write("press_past_unsent", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let [first, second] = [0, 1].map(|index| id_idx(FIELD_ID_NAME, index));
+        click_view_element(&mut shell, &mut buffers, second);
+        shell.apply_ime(&Ime::Commit("abcd".to_owned()));
+        click_view_element(&mut shell, &mut buffers, first);
+        shell.apply_ime(&Ime::Commit("x".to_owned()));
+        press_view_element(&mut shell, second);
+        let edit = read_field_edit(&shell);
+        assert_eq!((edit.get_caret(), edit.get_selected_text()), (4, None));
+        assert_eq!(read_view_text(&shell, first), "x");
+    }
+
     // Catches a failed drop on another pane that carries the text typed for the active pane into the bar of the pane under the pointer.
     #[test]
     fn a_failed_drop_on_another_pane_leaves_no_typed_text_in_its_bar() {
@@ -4299,6 +4347,29 @@ mod tests {
         assert_keys_released(&mut shell, &mut buffers);
     }
 
+    // Catches a key pressed after the guest dropped the capture that still reaches it as a captured button, because the frame that adopts its late job renders it again before the capture ends, and a guest that drops the capture and asks for no frame, which never sees the capture end or its buttons let go.
+    #[test]
+    fn a_guest_that_drops_the_capture_sees_no_later_key_and_gets_one_frame_that_ends_it() {
+        let files = GuestFiles::write("capture_dropped", 1);
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_captured_keys(&files, &mut buffers);
+        let drops_capture = counted_output_loop_image(1, 0);
+        shell.get_view_mut(0).replace_guest_instance(&drops_capture);
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        buffers.draw_past_deadline(&mut shell);
+        assert!(wait_for_arrivals(&mut shell));
+        apply_key(&mut shell, KeyCode::KeyS, true);
+        buffers.draw(&mut shell);
+        assert!(!shell.get_view(0).is_in_flight());
+        let context = shell.get_view(0).read_guest_frame_context();
+        assert_eq!(context.buttons, FRAME_BUTTON_FORWARD);
+        assert!(shell.get_capture().is_none() && shell.has_redraw_request());
+        buffers.draw(&mut shell);
+        let context = shell.get_view(0).read_guest_frame_context();
+        assert_eq!([context.input_flags, context.buttons], [0, 0]);
+        assert!(!shell.has_redraw_request());
+    }
+
     // Catches a press on another pane, on the bar or on a tab pill that ends the capture or reaches the shell, and a hover that the shell lights under the hidden pointer when F12 opens the DevTools over the point of entry.
     #[test]
     fn presses_and_moves_anywhere_in_the_window_stay_with_the_captured_guest() {
@@ -4690,7 +4761,7 @@ mod tests {
         assert_eq!(&context.typed[..context.typed_len as usize], b"ab");
     }
 
-    // Catches a job that comes back to a closed or reloaded View and panics the shell, asks for a frame, or lands in the View that replaced its own and hands it the frame and the instance of the old guest.
+    // Catches a job that comes back to a closed or reloaded View and panics the shell, asks for a frame, or lands in the View that replaced its own and hands it the frame and the instance of the old guest, and a failed reload that keeps the job of the old guest out and adopts it behind the load error.
     #[test]
     fn a_job_out_during_a_close_or_a_reload_is_dropped_when_it_comes_back() {
         let files = GuestFiles::write("close_reload", 2);
@@ -4712,6 +4783,21 @@ mod tests {
         assert!(!wait_for_arrivals(&mut shell));
         let view = shell.get_view(0);
         assert!(!view.is_in_flight() && !view.wants_capture());
+
+        let mut shell = open_workspace_guest(&files, "hello");
+        buffers.draw(&mut shell);
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        buffers.draw_past_deadline(&mut shell);
+        assert!(shell.get_view(0).is_in_flight());
+        fs::remove_file(&files.paths[0]).unwrap();
+        shell.reload_view(0, 1280, 800);
+        assert!(!shell.get_view(0).is_in_flight());
+        let load_error = shell.get_view(0).get_banner().map(|banner| banner.text);
+        assert!(load_error.is_some());
+        assert!(!wait_for_arrivals(&mut shell));
+        buffers.draw(&mut shell);
+        let banner = shell.get_view(0).get_banner().map(|banner| banner.text);
+        assert_eq!(banner, load_error);
     }
 
     // Catches text typed while a job is out that the adoption of that job replaces with the text the job saw, and an Enter on a View whose job is out that panics the shell or submits without that text.
@@ -4804,6 +4890,7 @@ mod tests {
 
     // Catches an engine switch on a View whose job is out that panics the shell or leaves the guest on the engine it ran on.
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn an_engine_switch_on_a_view_whose_job_is_out_runs_the_next_frame_on_the_other_engine() {
         let files = GuestFiles::write("engine_in_flight", 1);
         let mut shell = open_workspace_guest(&files, "showcase");

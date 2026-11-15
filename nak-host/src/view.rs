@@ -35,6 +35,7 @@ const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
 const SCROLL_THUMB_MIN_PX: i32 = 32;
 const KEPT_SOLVE_IDLE_FRAMES: u32 = 2;
 const COPY_IDLE_FRAMES: u32 = 3;
+const BACK_UNDER_DEADLINE_RATIO: f64 = 0.75;
 const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
 const VERIFIED_STATUS: &str = "Verified";
@@ -524,8 +525,14 @@ impl View {
             self.state = ViewState::Running { hot_frames: 0 };
         }
         let render_us = job.guest_us + job.pass0_us;
+        // @PERF A View past the deadline counts as under it again only below three quarters of it, because a guest whose jobs land on the deadline loses one frame of the screen each time it crosses it
+        let ratio = if self.renders_past_deadline {
+            BACK_UNDER_DEADLINE_RATIO
+        } else {
+            1.0
+        };
         self.renders_past_deadline = !is_opening
-            && deadline.is_some_and(|deadline| render_us >= deadline.as_secs_f64() * 1e6);
+            && deadline.is_some_and(|deadline| render_us >= deadline.as_secs_f64() * 1e6 * ratio);
         let ViewSource::Guest(guest) = &mut self.source else {
             unreachable!("only a guest View hands out a job");
         };
@@ -1314,6 +1321,7 @@ mod tests {
     const THUMB_SHIFT_PX: i32 = 10;
     const LOAD_WAIT: Duration = Duration::from_secs(5);
     const OTHER_KEY: [u8; 32] = [0x11; 32];
+    const MARK_DEADLINE: Duration = Duration::from_millis(1);
 
     // Catches a hot-frame counter that never resets on a cheap frame, a `>` where the limit is `>=`, a first call measured against the limit of a later call, a fault that fails to stop a throttled view, and a fault of the old guest that replaces the load error of a failed reload.
     #[test]
@@ -1413,6 +1421,29 @@ mod tests {
             assert_eq!(view.state, expected);
             assert_eq!(view.wants_redraw(), expected != ViewState::Throttled);
         }
+    }
+
+    // Catches a View past the deadline that counts as under it again at the first job below the deadline, so a guest whose jobs land on the deadline loses a frame of the screen each time it crosses it, and a View under the deadline that the lower limit marks as past it.
+    #[test]
+    fn a_view_past_the_deadline_stays_past_it_until_a_job_runs_under_three_quarters_of_it() {
+        let mut view = open_image(counted_loop_image(1));
+        let mut timings = FrameTimings::default();
+        view.render(FrameContext::default(), &mut timings);
+        let mut adopt_job_of = |guest_us: f64| {
+            let mut job = view
+                .dispatch_render(FrameContext::default(), false, &mut timings)
+                .expect("a guest View that holds its instance hands out a job");
+            job.run();
+            job.guest_us = guest_us;
+            job.pass0_us = 0.0;
+            view.adopt_render(job, Some(MARK_DEADLINE), &mut timings);
+            view.renders_past_deadline()
+        };
+        assert!(!adopt_job_of(990.0));
+        assert!(adopt_job_of(1010.0));
+        assert!(adopt_job_of(760.0));
+        assert!(!adopt_job_of(740.0));
+        assert!(!adopt_job_of(760.0));
     }
 
     // Catches a first-call limit that holds on every call or on none, a Reload that keeps the spent first call, a banner or timings that show the limit of another call, and a panic that shows a limit.

@@ -1289,7 +1289,7 @@ impl Shell {
             .solve(view_rect, mouse_x.into(), mouse_y.into(), atlas, primitives)
     }
 
-    // @INVARIANT A job adopted outside the frame loop leaves no solved node until the next solve, so a caret or a selection placed before that frame solves the pane first
+    // @INVARIANT A job adopted outside the frame loop leaves no solved node until the next solve, so a click, a caret or a selection placed before that frame solves the pane first
     fn solve_view_hit_test(&mut self, index: usize) {
         let view = self.get_view(index);
         if view.get_solver().count_solved_nodes() < view.count_elements() {
@@ -1612,6 +1612,7 @@ impl Shell {
                 self.mode = Mode::Captured(Capture::new(index, hidden_pointer));
                 return;
             }
+            self.solve_view_hit_test(index);
             let clicked_id = self.find_view_hot_id(index, true);
             self.get_view_mut(index).input.pending_click = Some(clicked_id);
             self.focus_field(index, clicked_id);
@@ -3954,6 +3955,34 @@ mod tests {
         let edit = read_field_edit(&shell);
         assert_eq!((edit.get_caret(), edit.get_selected_text()), (4, None));
         assert_eq!(read_view_text(&shell, first), "x");
+    }
+
+    // Catches a press right after an Enter handed the text over in a render outside the frame, which hits nothing in the frame that render left unsolved, so the guest gets a click on nothing and the pressed field gets no focus.
+    #[test]
+    fn a_press_before_the_frame_that_follows_an_enter_reaches_the_field_under_the_pointer() {
+        let files = GuestFiles::write("press_after_enter", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let [first, second] = [0, 1].map(|index| id_idx(FIELD_ID_NAME, index));
+        click_view_element(&mut shell, &mut buffers, first);
+        shell.apply_ime(&Ime::Commit("x".to_owned()));
+        shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
+        buffers.draw(&mut shell);
+        let view = shell.get_view(0);
+        let rect = view
+            .get_solver()
+            .get_node_rect(find_view_element(view, second));
+        let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2].map(f64::from);
+        shell.apply_ime(&Ime::Commit("y".to_owned()));
+        shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
+        shell.record_pointer(PhysicalPosition::new(x, y));
+        press_left(&mut shell);
+        release_left(&mut shell);
+        let focused = shell.get_view(0).input.field_edit.as_ref();
+        assert_eq!(focused.map(|field| field.id), Some(second));
+        buffers.draw(&mut shell);
+        assert_eq!(read_frame_clicked_id(&shell), second);
     }
 
     // Catches a failed drop on another pane that carries the text typed for the active pane into the bar of the pane under the pointer.

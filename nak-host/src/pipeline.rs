@@ -31,7 +31,6 @@ use nak_abi::{
 };
 use nak_ui::U32_DIGITS;
 
-pub(crate) const SOLVE_ATLAS_BYTES: usize = 64 * 1024;
 pub(crate) const GPU_VARIABLE: &str = "NAK_GPU";
 const REQUIRE_GPU_VARIABLE: &str = "NAK_REQUIRE_GPU";
 const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
@@ -282,8 +281,6 @@ fn unpack_rgba(color: u32) -> [u8; 4] {
 }
 
 fn solve_view(solver: &mut LayoutSolver, view_rect: ClipRect, scroll_y: i32) -> LayoutSolveResult {
-    let mut dynamic = vec![0u8; SOLVE_ATLAS_BYTES];
-    let mut atlas = Atlas::new(&mut dynamic, PIXELS.len() as u32);
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     solver.solve(
         view_rect,
@@ -292,7 +289,7 @@ fn solve_view(solver: &mut LayoutSolver, view_rect: ClipRect, scroll_y: i32) -> 
         0,
         None,
         None,
-        &mut atlas,
+        &Atlas::new_empty(),
         &mut primitives,
     )
 }
@@ -370,7 +367,7 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
 
     let frame = render_frame(&mut instance, &mut solver, viewport);
     assert_eq!(frame.output_flags, 0);
-    let mut atlas = Atlas::new_empty();
+    let atlas = Atlas::new_empty();
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 800, 600),
@@ -379,7 +376,7 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
         0,
         None,
         None,
-        &mut atlas,
+        &atlas,
         &mut primitives,
     );
     assert!(solved.emitted_primitives > 0);
@@ -515,7 +512,7 @@ fn hello_served_by_nakd_loads_verified_over_nak_and_lays_out_its_frame() {
         ClipRect::from_viewport(0, 0, 800, 600),
         -1,
         -1,
-        &mut Atlas::new_empty(),
+        &Atlas::new_empty(),
         &mut primitives,
     );
     assert!(solved.emitted_primitives > 0);
@@ -897,7 +894,7 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
         ..FrameContext::default()
     };
     render_frame(&mut instance, &mut solver, viewport);
-    let mut atlas = Atlas::new_empty();
+    let atlas = Atlas::new_empty();
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 800, 600),
@@ -906,7 +903,7 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
         0,
         None,
         None,
-        &mut atlas,
+        &atlas,
         &mut primitives,
     );
 
@@ -988,7 +985,7 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
                 0,
                 None,
                 None,
-                &mut atlas,
+                &atlas,
                 &mut primitives,
             );
             let texel_bytes: Vec<u8> = PICTURE_TEXELS

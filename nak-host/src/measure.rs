@@ -135,7 +135,7 @@ fn capture_dashboard() -> CapturedDashboard {
 
 fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
     let CapturedDashboard { mut solver, .. } = capture_dashboard();
-    let mut atlas = Atlas::new_empty();
+    let atlas = Atlas::new_empty();
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let view_rect = ClipRect::from_viewport(0, 0, view_w, VIEW_H);
     let elements = solver.elements().len();
@@ -147,7 +147,7 @@ fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
             -1,
             None,
             None,
-            &mut atlas,
+            &atlas,
             &mut primitives,
         )
     };
@@ -307,7 +307,7 @@ fn measure_paste_into_a_text_area() {
             -1,
             None,
             focus,
-            &mut Atlas::new_empty(),
+            &Atlas::new_empty(),
             &mut primitives,
         );
         bytes
@@ -370,7 +370,7 @@ fn measure_dashboard_draw_on_the_gpu() {
         -1,
         None,
         None,
-        &mut Atlas::new_empty(),
+        &Atlas::new_empty(),
         &mut primitives,
     );
     let count = solved.emitted_primitives;
@@ -420,7 +420,6 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
             .time_offscreen_draws(DRAW_SLOT, DRAW_EXTENT, samples as u32 + 1, |slot| {
                 for _ in 0..=samples {
                     let started = Instant::now();
-                    let mut atlas = Atlas::new(&mut *slot.atlas_dynamic, slot.atlas_dynamic_base);
                     let solved = solver.solve(
                         view_rect,
                         0,
@@ -428,7 +427,7 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
                         -1,
                         None,
                         None,
-                        &mut atlas,
+                        &Atlas::new_empty(),
                         &mut *slot.primitives,
                     );
                     solve_times.push(started.elapsed());
@@ -463,17 +462,12 @@ fn measure_dashboard_solve_cache() {
     let mut view = open_dashboard_view();
     let elements = view.count_elements() as u64;
     let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
+    let narrower_rect = ClipRect::from_viewport(0, 0, VIEW_W - 1, VIEW_H);
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
-    let mut solve = |view: &mut View, mouse_x| {
-        view.solve(
-            view_rect,
-            mouse_x,
-            -1,
-            &mut Atlas::new_empty(),
-            &mut primitives,
-        )
+    let mut solve = |view: &mut View, view_rect, mouse_x| {
+        view.solve(view_rect, mouse_x, -1, &Atlas::new_empty(), &mut primitives)
     };
-    let solved = solve(&mut view, -1);
+    let solved = solve(&mut view, view_rect, -1);
     println!(
         "dashboard solve cache: {elements} elements, {} primitives kept, {} bytes",
         solved.emitted_primitives,
@@ -481,28 +475,39 @@ fn measure_dashboard_solve_cache() {
     );
     measure("dashboard View::solve, key changes", "element", || {
         for frame in 0..MEASURED_DASHBOARD_FRAMES {
-            let mouse_x = if frame % 2 == 0 { OTHER_NO_POINTER } else { -1 };
-            black_box(solve(&mut view, mouse_x));
+            let rect = if frame % 2 == 0 {
+                narrower_rect
+            } else {
+                view_rect
+            };
+            black_box(solve(&mut view, rect, -1));
         }
         MEASURED_DASHBOARD_FRAMES * elements
     });
-    solve(&mut view, -1);
-    solve(&mut view, -1);
+    solve(&mut view, view_rect, -1);
+    solve(&mut view, view_rect, -1);
     measure(
         "dashboard View::solve, second idle frame",
         "element",
         || {
             for _ in 0..MEASURED_DASHBOARD_FRAMES {
                 view.rewind_solve_cache_to_first_idle_frame();
-                black_box(solve(&mut view, -1));
+                black_box(solve(&mut view, view_rect, -1));
             }
             MEASURED_DASHBOARD_FRAMES * elements
         },
     );
-    solve(&mut view, -1);
+    solve(&mut view, view_rect, -1);
     measure("dashboard View::solve, copy", "element", || {
         for _ in 0..MEASURED_DASHBOARD_FRAMES {
-            black_box(solve(&mut view, -1));
+            black_box(solve(&mut view, view_rect, -1));
+        }
+        MEASURED_DASHBOARD_FRAMES * elements
+    });
+    measure("dashboard View::solve, pointer moves", "element", || {
+        for frame in 0..MEASURED_DASHBOARD_FRAMES {
+            let mouse_x = if frame % 2 == 0 { OTHER_NO_POINTER } else { -1 };
+            black_box(solve(&mut view, view_rect, mouse_x));
         }
         MEASURED_DASHBOARD_FRAMES * elements
     });

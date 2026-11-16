@@ -1098,7 +1098,6 @@ impl Shell {
         atlas: &mut Atlas,
         primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
-        let mark = atlas.mark();
         let solve_started = Instant::now();
         let mut solved = self.solve_view(index, view_rect, has_pointer, atlas, primitives);
         let mut solve_us = calculate_elapsed_us(solve_started);
@@ -1110,14 +1109,14 @@ impl Shell {
                 self.wait_for_view_jobs(array::from_fn(|other| other == index), true);
             }
             if !self.get_view(index).is_in_flight() {
-                // @INVARIANT The second solve of a View rewinds the atlas to the mark of its first, so its RGBA buffers are allocated once per frame and the next View starts after them
-                atlas.rewind(mark);
                 let solve_started = Instant::now();
                 solved = self.solve_view(index, view_rect, has_pointer, atlas, primitives);
                 solve_us += calculate_elapsed_us(solve_started);
             }
         }
         let view = self.get_view_mut(index);
+        // @INVARIANT The pictures of a View are placed once per frame after its last solve, so each takes atlas space once and the next View starts after them
+        solved.dropped_primitives += view.place_images(atlas, primitives);
         // @INVARIANT A View that does not run takes the hot_id of its solve too, so a pointer that moves inside one element of a stopped pane asks for no frame
         // @INVARIANT A View whose job is out keeps the hot_id it sent, so a later frame sees the new hover and sends it
         if !view.is_in_flight() {
@@ -1278,7 +1277,7 @@ impl Shell {
         index: usize,
         view_rect: ClipRect,
         has_pointer: bool,
-        atlas: &mut Atlas,
+        atlas: &Atlas,
         primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         let [mouse_x, mouse_y] = if has_pointer {
@@ -1296,13 +1295,7 @@ impl Shell {
         if view.get_solver().count_solved_nodes() < view.count_elements() {
             let view_rect = self.calculate_view_rects()[index];
             let has_pointer = self.pointer_view == Some(index);
-            self.solve_view(
-                index,
-                view_rect,
-                has_pointer,
-                &mut Atlas::new_empty(),
-                &mut [],
-            );
+            self.solve_view(index, view_rect, has_pointer, &Atlas::new_empty(), &mut []);
         }
     }
 
@@ -1333,7 +1326,7 @@ impl Shell {
             self.input.mouse_y.into(),
             self.shell_selection,
             focused_address,
-            &mut Atlas::new_empty(),
+            &Atlas::new_empty(),
             out_primitives,
         );
         let scroll = self.shell_solver.get_field_scroll();
@@ -3022,13 +3015,10 @@ mod tests {
         let mut view_primitives = 0;
         for (index, rect) in rects.iter().enumerate() {
             let mut scratch = vec![GpuPrimitive::default(); 1024];
-            let solved = shell.get_view_mut(index).solve(
-                *rect,
-                -1,
-                -1,
-                &mut Atlas::new_empty(),
-                &mut scratch,
-            );
+            let solved =
+                shell
+                    .get_view_mut(index)
+                    .solve(*rect, -1, -1, &Atlas::new_empty(), &mut scratch);
             assert!(solved.emitted_primitives > 0);
             let pane = &primitives[view_primitives..view_primitives + solved.emitted_primitives];
             assert!(pane.iter().all(|primitive| {
@@ -3044,7 +3034,7 @@ mod tests {
         assert_eq!(frame.primitive_count, view_primitives + shell_primitives);
     }
 
-    // Catches a full dynamic atlas that fails the pane whose picture no longer fits, and a solve cache that keeps the frame with the dropped picture, so the picture stays missing after the atlas has room again.
+    // Catches a full dynamic atlas that fails the pane whose picture no longer fits, a copy frame that stops counting the dropped picture, a picture primitive drawn with no pixels behind it, and a kept solve that never places the picture again once the atlas has room.
     #[test]
     fn a_picture_past_a_full_dynamic_atlas_is_dropped_and_drawn_once_the_atlas_has_room() {
         let files = GuestFiles::write("full_atlas", 1);
@@ -3057,16 +3047,21 @@ mod tests {
         for index in 0..2 {
             shell.get_view_mut(index).scroll_by(-1_000_000);
         }
+        let mut draw_pictures = |shell: &mut Shell| {
+            let frame = buffers.draw(shell);
+            let drawn = &buffers.primitives[..frame.primitive_count];
+            filter_primitives(drawn, PRIM_KIND_ICON_RGBA).len()
+        };
         for _ in 0..CACHE_IDLE_FRAMES {
-            buffers.draw(&mut shell);
+            assert_eq!(draw_pictures(&mut shell), 1);
+            assert_eq!(shell.devtools.timings.dropped_primitives, 1);
         }
-        assert!(shell.get_view(1).is_running());
-        assert_eq!(shell.devtools.timings.dropped_primitives, 1);
+        let view = shell.get_view(1);
+        assert!(view.is_running() && view.is_copying_kept_solve());
 
         shell.load_into_view(0, Ok(View::from_page(HostPage::Home)), 1280, 800);
-        let frame = buffers.draw(&mut shell);
-        let drawn = &buffers.primitives[..frame.primitive_count];
-        assert_eq!(filter_primitives(drawn, PRIM_KIND_ICON_RGBA).len(), 1);
+        assert_eq!(draw_pictures(&mut shell), 1);
+        assert!(shell.get_view(1).is_copying_kept_solve());
         assert_eq!(shell.devtools.timings.dropped_primitives, 0);
     }
 
@@ -4656,7 +4651,7 @@ mod tests {
         assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
     }
 
-    // Catches a stopped View whose hot_id stays where it was when the guest stopped, so every pointer move over another element of its last frame asks for a frame.
+    // Catches a stopped View whose hot_id stays where it was when the guest stopped, or that a copy of its kept solve takes from an earlier pointer, so every pointer move over another element of its last frame asks for a frame.
     #[test]
     fn a_pointer_that_moves_inside_an_element_of_a_stopped_pane_asks_for_no_frame() {
         let files = GuestFiles::write("stopped_hover", 1);
@@ -4673,12 +4668,46 @@ mod tests {
         let view = shell.get_view_mut(0);
         view.replace_guest_instance(&build_panic_image());
         view.input.pending_click = Some(0);
-        buffers.draw(&mut shell);
+        for _ in 0..CACHE_IDLE_FRAMES {
+            buffers.draw(&mut shell);
+        }
         assert!(!shell.get_view(0).is_running());
         let [x, y] = [x, y].map(f64::from);
         assert!(shell.record_pointer(PhysicalPosition::new(x, y)));
         buffers.draw(&mut shell);
+        assert!(shell.get_view(0).is_copying_kept_solve());
         assert!(!shell.record_pointer(PhysicalPosition::new(x + 1.0, y)));
+    }
+
+    // Catches a pointer that moves to another element of a running guest whose pane copies a kept solve, and that the frame never hands to the guest as the hot_id under it.
+    #[test]
+    fn a_pointer_that_moves_to_another_element_of_a_running_guest_renders_it_with_that_hot_id() {
+        let files = GuestFiles::write("running_hover", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        for _ in 0..CACHE_IDLE_FRAMES {
+            buffers.draw(&mut shell);
+        }
+        let view = shell.get_view(0);
+        assert!(view.is_running() && view.is_copying_kept_solve());
+        let solver = view.get_solver();
+        let mut hot_points = (0..solver.elements().len())
+            .map(|index| solver.get_node_rect(index))
+            .map(|rect| [rect.x + rect.w / 2, rect.y + rect.h / 2])
+            .filter(|&[_, y]| y > 400)
+            .map(|[x, y]| (view.hit_test(x, y), [x, y]))
+            .filter(|&(id, _)| id != 0);
+        let first = hot_points
+            .next()
+            .expect("the showcase shows an element with an id below its banner");
+        let second = hot_points
+            .find(|&(id, _)| id != first.0)
+            .expect("the showcase shows two elements with an id below its banner");
+        for (id, [x, y]) in [first, second] {
+            assert!(shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y))));
+            assert!(buffers.draw_and_detect_render(&mut shell));
+            assert_eq!(shell.get_view(0).read_guest_frame_context().hot_id, id);
+        }
     }
 
     // Catches a pane that goes blank or keeps its old scroll while its job is out past the deadline, and a job that comes back and is never adopted.
@@ -5058,15 +5087,7 @@ mod tests {
         buffers.draw(&mut shell);
         let view = shell.get_view(0);
         assert!(view.calculate_max_scroll_y() >= HOVER_SCROLL_PX);
-        let solver = view.get_solver();
-        let [x, y] = (0..solver.elements().len())
-            .map(|index| solver.get_node_rect(index))
-            .map(|rect| [rect.x + rect.w / 2, rect.y + rect.h / 2])
-            .find(|&[x, y]| {
-                let [here, below] = [y, y + HOVER_SCROLL_PX].map(|y| view.hit_test(x, y));
-                here != 0 && below != 0 && here != below
-            })
-            .expect("the showcase shows two elements with an id one scroll apart");
+        let ([x, y], _) = find_point_a_scroll_moves_onto_another_element(view);
         shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
         buffers.draw(&mut shell);
         shell.get_view_mut(0).input.pending_click = Some(0);
@@ -5079,6 +5100,27 @@ mod tests {
         assert!(shell.get_view_mut(0).scroll_by(-HOVER_SCROLL_PX));
         buffers.draw(&mut shell);
         assert!(shell.get_view(0).is_in_flight());
+    }
+
+    // Catches pictures placed before the second solve of a frame, which that solve then overwrites with primitives that draw nothing, so every picture of the pane blinks off for one frame.
+    #[test]
+    fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_that_frame() {
+        let files = GuestFiles::write("hover_picture", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let view = shell.get_view_mut(0);
+        view.scroll_by(-1_000_000);
+        assert!(view.scroll_by(HOVER_SCROLL_PX));
+        buffers.draw(&mut shell);
+        let ([x, y], below) = find_point_a_scroll_moves_onto_another_element(shell.get_view(0));
+        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        buffers.draw(&mut shell);
+        assert!(shell.get_view_mut(0).scroll_by(-HOVER_SCROLL_PX));
+        let frame = buffers.draw(&mut shell);
+        let drawn = &buffers.primitives[..frame.primitive_count];
+        assert_eq!(filter_primitives(drawn, PRIM_KIND_ICON_RGBA).len(), 1);
+        assert_eq!(shell.get_view(0).read_guest_frame_context().hot_id, below);
     }
 
     // Catches an opening frame whose time marks the View slow, so a guest with a heavy init skips the wait of the frame on its first input, and an engine switch that keeps the mark the guest earned on the other engine.
@@ -5785,6 +5827,18 @@ mod tests {
             thread::yield_now();
         }
         false
+    }
+
+    fn find_point_a_scroll_moves_onto_another_element(view: &View) -> ([i32; 2], u64) {
+        let solver = view.get_solver();
+        (0..solver.elements().len())
+            .map(|index| solver.get_node_rect(index))
+            .map(|rect| [rect.x + rect.w / 2, rect.y + rect.h / 2])
+            .find_map(|[x, y]| {
+                let [here, below] = [y, y + HOVER_SCROLL_PX].map(|y| view.hit_test(x, y));
+                (here != 0 && below != 0 && here != below).then_some(([x, y], below))
+            })
+            .expect("the showcase shows two elements with an id one scroll apart")
     }
 
     fn press_view_element(shell: &mut Shell, id: u64) {

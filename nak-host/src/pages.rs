@@ -221,12 +221,12 @@ mod tests {
             (pair_w - 1, &[1, 1, 1, 1]),
         ];
         let mut solver = LayoutSolver::new();
-        let mut atlas = DeterministicAtlas::default();
+        let atlas = DeterministicAtlas;
         for (inner_w, shape) in cases {
             let mut ui = solver.begin_host_frame(0, 0);
             HostPage::Home.build(&mut ui);
             let viewport = ClipRect::from_viewport(0, 0, inner_w + 2 * padding, 2000);
-            solver.solve(viewport, 0, -1, -1, None, None, &mut atlas, &mut []);
+            solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
             let elements = solver.elements();
             let outer = (elements.iter())
                 .position(|element| element.layout_flags & LAYOUT_WRAP != 0)

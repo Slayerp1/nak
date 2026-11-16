@@ -57,8 +57,14 @@ impl<'a> Atlas<'a> {
         self.cursor
     }
 
-    pub fn rewind(&mut self, mark: u32) {
-        self.cursor = mark;
+    pub fn alloc_rgba_aligned(&mut self, rgba_bytes: &[u8]) -> Option<u32> {
+        let start = (self.cursor as usize).next_multiple_of(ATLAS_WORD_BYTES);
+        let end = start + rgba_bytes.len();
+        self.dynamic
+            .get_mut(start..end)?
+            .copy_from_slice(rgba_bytes);
+        self.cursor = end as u32;
+        Some(self.dynamic_base + start as u32)
     }
 }
 
@@ -78,16 +84,6 @@ impl FontAtlas for Atlas<'_> {
     fn ascent(&self, font_size: u16) -> i32 {
         let [ascent, _] = LINE_METRICS[snap_size_index(font_size)];
         ascent
-    }
-
-    fn alloc_rgba_aligned(&mut self, rgba_bytes: &[u8]) -> Option<u32> {
-        let start = (self.cursor as usize).next_multiple_of(ATLAS_WORD_BYTES);
-        let end = start + rgba_bytes.len();
-        self.dynamic
-            .get_mut(start..end)?
-            .copy_from_slice(rgba_bytes);
-        self.cursor = end as u32;
-        Some(self.dynamic_base + start as u32)
     }
 }
 

@@ -1194,7 +1194,7 @@ mod tests {
             Some(&text[..])
         );
 
-        let mut atlas = DeterministicAtlas::default();
+        let atlas = DeterministicAtlas;
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solver.solve(
             ClipRect::from_viewport(0, 0, 800, 600),
@@ -1203,7 +1203,7 @@ mod tests {
             0,
             None,
             None,
-            &mut atlas,
+            &atlas,
             &mut prims,
         );
         // The page-aligned `heap_offset` has alpha 0, so the child paints glyphs and no box.

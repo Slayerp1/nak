@@ -8,5 +8,8 @@ nak-host=./nak-host
 nak-ui=./nak-ui
 guests=./guests
 
+===> tests
+riscv-tests
+
 ===> tests-breakdown
 split

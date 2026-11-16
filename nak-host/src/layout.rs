@@ -24,6 +24,14 @@ const _: () = assert!(
     (MAX_FRAME_ARENA_SIZE as i64) * (i32::MAX as i64) < i64::MAX / 4,
     "the widest text a frame can hold stays far below i64::MAX in 26.6 units"
 );
+const _: () = assert!(
+    size_of::<IntrinsicNode>() == 40,
+    "Passes 2 to 4 read the intrinsic node of an element in 40 bytes"
+);
+const _: () = assert!(
+    size_of::<ChildWidthMaxima>() == 16,
+    "the two maxima only Pass 1 reads stay out of the intrinsic node"
+);
 
 /// Signed integer clip rectangle in device pixels (min inclusive, max exclusive).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -170,9 +178,8 @@ impl LayoutError {
     }
 }
 
-// @PERF: Kept flat and zero-initializable (`Default`) so Passes 1..4 perform zero heap allocations.
-// @INVARIANT: Because Pass 0 guarantees Root (`0`) has no parent and every child has index `i > 0`,
-// `0` is an unambiguous empty sentinel for `first_child` and `next_sibling`.
+// @PERF A solve never zeroes the scratch, which grows only for a frame with more elements than any before it
+// @INVARIANT Pass 2 resets the three sums that Pass 3 adds into, and a solve writes every other field before it reads it
 #[derive(Copy, Clone, Debug, Default)]
 struct LayoutNodeScratch {
     x: i64,
@@ -181,22 +188,16 @@ struct LayoutNodeScratch {
     h: i64,
     inner_w: i64,
     inner_h: i64,
-    used_child_w: i64,
     used_child_h: i64,
-    max_child_w: i64,
     max_child_h: i64,
-    max_expand_extra: i64,
     remaining_free_w: i64,
     remaining_free_h: i64,
-    remaining_expand_w_count: i64,
-    remaining_expand_h_count: i64,
-    child_count: i64,
+    remaining_expand_w_count: u32,
+    remaining_expand_h_count: u32,
     cursor_x: i64,
     cursor_y: i64,
     line_max_h: i64,
     next_line_start: u32,
-    first_child: u32,
-    next_sibling: u32,
     clip_rect: ClipRect,
     no_select: bool,
 }
@@ -473,6 +474,9 @@ impl CapturedFrame {
 pub struct LayoutSolver {
     frame: CapturedFrame,
     scratch: Vec<LayoutNodeScratch>,
+    solved_node_count: usize,
+    intrinsic: Vec<IntrinsicNode>,
+    child_width_maxima: Vec<ChildWidthMaxima>,
     solved_scroll_y: i32,
     solved_field: Option<SolvedField>,
     field_lines: Vec<Range<usize>>,
@@ -545,7 +549,8 @@ impl LayoutSolver {
 
     pub fn clear(&mut self) {
         self.frame.clear();
-        self.scratch.clear();
+        self.solved_node_count = 0;
+        self.intrinsic.clear();
         self.composed = None;
         self.image_placements.clear();
     }
@@ -562,14 +567,15 @@ impl LayoutSolver {
 
     pub fn swap_frame(&mut self, frame: &mut CapturedFrame) {
         mem::swap(&mut self.frame, frame);
-        self.scratch.clear();
+        self.solved_node_count = 0;
+        self.intrinsic.clear();
         self.composed = None;
         self.image_placements.clear();
         // @INVARIANT The lines of a field cut the text of the frame they were solved in, so a new snapshot drops the solved field
         self.solved_field = None;
     }
 
-    /// Executes Passes 1, 2, 3, and 4 over the validated snapshot in `O(N)` time with zero heap
+    /// Executes Passes 2, 3 and 4 over the validated snapshot, after Pass 1 when the frame is new or a preedit is composed now or was in the last solve, in `O(N)` time with zero heap
     /// allocations (once `scratch` is warm), writing visible `GpuPrimitive`s into `out_primitives`
     /// until it is full. The text input named by `focused_field` gets its caret, its selection and a scroll that keeps the caret inside the field while `follows_caret` holds.
     /// A picture leaves a primitive that draws nothing, which `place_images` fills once the frame has atlas space for its pixels.
@@ -603,7 +609,7 @@ impl LayoutSolver {
         self.solved_field = None;
         self.field_lines.clear();
         self.solved_caret = None;
-        self.composed = None;
+        let was_composed = self.composed.take().is_some();
         self.image_placements.clear();
         let preedit = mem::take(&mut self.preedit);
         if n == 0 {
@@ -615,79 +621,14 @@ impl LayoutSolver {
         let viewport_w = (view_rect.max_x as i64 - view_rect.min_x as i64).max(0);
         let viewport_h = (view_rect.max_y as i64 - view_rect.min_y as i64).max(0);
 
-        self.scratch.clear();
-        self.scratch.resize(n, LayoutNodeScratch::default());
+        if self.scratch.len() < n {
+            self.scratch.resize(n, LayoutNodeScratch::default());
+        }
+        self.solved_node_count = n;
 
-        // =========================================================================
-        // PASS 1 Preferred Widths & Intrusive Sibling List (Reverse N - 1 ..= 0)
-        // =========================================================================
-        for i in (0..n).rev() {
-            let elem = self.frame.elements[i];
-            let flags = elem.layout_flags;
-
-            let pref = if elem.width > 0 {
-                elem.width as i64
-            } else {
-                let is_row = (flags & LAYOUT_ROW) != 0;
-                let is_wrap = (flags & LAYOUT_WRAP) != 0;
-                let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
-                let gaps = (self.scratch[i].child_count - 1).max(0) * (elem.gap as i64);
-                let child_content_w = if is_row && !is_wrap {
-                    // @INVARIANT Pass 2 gives every expanding child its basis plus an equal share, so a row with no width holds the widest expanding content in each share
-                    let expand_count = self.scratch[i].remaining_expand_w_count;
-                    let expand_extra = expand_count * self.scratch[i].max_expand_extra;
-                    self.scratch[i].used_child_w + expand_extra + gaps
-                } else if is_row {
-                    self.scratch[i].used_child_w + gaps
-                } else {
-                    self.scratch[i].max_child_w
-                };
-                // @INVARIANT A wrapping text or a text input that expands takes its width from the parent, so a long text never widens the row it sits in
-                let fills_width = (flags & LAYOUT_EXPAND_W) != 0
-                    && (flags & (LAYOUT_WRAP | LAYOUT_TEXT_INPUT)) != 0;
-                let text_w = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
-                    (elem.bg_color & 0xFFFF) as i64
-                } else if elem.text_len > 0 && !fills_width {
-                    i64::from(measure_text_width(
-                        atlas,
-                        self.get_element_text(i),
-                        elem.font_size,
-                    ))
-                } else {
-                    0
-                };
-                let is_sized_field = (flags & LAYOUT_TEXT_INPUT) != 0 && !fills_width;
-                let caret_w = if is_sized_field { CARET_WIDTH_PX } else { 0 };
-                child_content_w.max(text_w + caret_w) + pad_h
-            };
-            self.scratch[i].w = pref;
-
-            if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
-                let p = elem.parent_idx as usize;
-                let is_expand_w = (flags & LAYOUT_EXPAND_W) != 0;
-                // @INVARIANT: Iterating in reverse (`N - 1` down to `1`) and prepending `i` to
-                // `scratch[p].first_child` constructs the forward sibling list (`c_1 -> c_k`).
-                // Because `i >= 1`, `0` serves as the empty-list sentinel without a custom reset.
-                self.scratch[i].next_sibling = self.scratch[p].first_child;
-                self.scratch[p].first_child = i as u32;
-                self.scratch[p].child_count += 1;
-                self.scratch[p].max_child_w = self.scratch[p].max_child_w.max(pref);
-                // @PERF The parent flags are read for an expanding child only. Reading them for every child cost 40 µs per solve of the 100,000 dashboard elements
-                if is_expand_w
-                    && (self.frame.elements[p].layout_flags & (LAYOUT_ROW | LAYOUT_WRAP))
-                        == LAYOUT_ROW
-                {
-                    let basis = elem.width as i64;
-                    let extra = self.scratch[p].max_expand_extra.max(pref - basis);
-                    self.scratch[p].used_child_w += basis;
-                    self.scratch[p].max_expand_extra = extra;
-                } else {
-                    self.scratch[p].used_child_w += pref;
-                }
-                if is_expand_w {
-                    self.scratch[p].remaining_expand_w_count += 1;
-                }
-            }
+        // @INVARIANT Pass 1 reads only the elements, their texts with the composed preedit and the baked glyph metrics, so the View's rect, the scroll, the pointer, the selection and a focus with no preedit leave its results as they are. A preedit changes the text of its field, so a solve that composes one and the solve after it run Pass 1 again
+        if self.intrinsic.len() != n || was_composed || self.composed.is_some() {
+            self.measure_intrinsic_nodes(atlas);
         }
 
         // =========================================================================
@@ -697,6 +638,12 @@ impl LayoutSolver {
             let elem = self.frame.elements[i];
             let flags = elem.layout_flags;
             let is_expand_w = (flags & LAYOUT_EXPAND_W) != 0;
+            let intrinsic = self.intrinsic[i];
+            self.scratch[i].w = intrinsic.pref_w;
+            self.scratch[i].remaining_expand_w_count = intrinsic.expand_w_count;
+            self.scratch[i].used_child_h = 0;
+            self.scratch[i].max_child_h = 0;
+            self.scratch[i].remaining_expand_h_count = 0;
 
             if i == 0 {
                 if elem.width == 0 || is_expand_w {
@@ -714,7 +661,7 @@ impl LayoutSolver {
                     let count = self.scratch[p].remaining_expand_w_count;
                     if is_expand_w && count > 0 {
                         // @INVARIANT Pass 1 counted the basis of this child in the used width of the row, so the basis plus the share keeps the sum exact to the pixel
-                        let share = self.scratch[p].remaining_free_w / count;
+                        let share = self.scratch[p].remaining_free_w / i64::from(count);
                         self.scratch[i].w = width + share;
                         self.scratch[p].remaining_free_w -= share;
                         self.scratch[p].remaining_expand_w_count -= 1;
@@ -730,9 +677,10 @@ impl LayoutSolver {
             let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
             let inner_w = (self.scratch[i].w - pad_h).max(0);
             self.scratch[i].inner_w = inner_w;
-            let total_gaps_w = (self.scratch[i].child_count - 1).max(0) * (elem.gap as i64);
+            let total_gaps_w =
+                i64::from(intrinsic.child_count.saturating_sub(1)) * (elem.gap as i64);
             self.scratch[i].remaining_free_w =
-                (inner_w - self.scratch[i].used_child_w - total_gaps_w).max(0);
+                (inner_w - intrinsic.used_child_w - total_gaps_w).max(0);
         }
 
         // =========================================================================
@@ -760,7 +708,7 @@ impl LayoutSolver {
                     masonry_h
                 } else if is_row && is_wrap {
                     let mut wrapped_h = 0;
-                    let mut line_start = self.scratch[i].first_child;
+                    let mut line_start = self.intrinsic[i].first_child;
                     while line_start != 0 {
                         let line = self.measure_wrap_line(line_start, inner_w, gap);
                         wrapped_h += line.h + gap;
@@ -770,15 +718,19 @@ impl LayoutSolver {
                 } else if is_row {
                     self.scratch[i].max_child_h
                 } else {
-                    self.scratch[i].used_child_h + (self.scratch[i].child_count - 1).max(0) * gap
+                    let child_count = self.intrinsic[i].child_count;
+                    self.scratch[i].used_child_h + i64::from(child_count.saturating_sub(1)) * gap
                 };
                 let text_h = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
                     (elem.bg_color >> 16) as i64
                 } else if elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0 {
                     let font_size = elem.font_size.max(1);
-                    let wrap_limit = if is_wrap { Some(inner_w) } else { None };
-                    count_text_lines(self.get_element_text(i), font_size, wrap_limit, atlas)
-                        * (atlas.line_height(font_size) as i64)
+                    let lines = if is_wrap {
+                        count_text_lines(self.get_element_text(i), font_size, Some(inner_w), atlas)
+                    } else {
+                        i64::from(self.intrinsic[i].text_lines)
+                    };
+                    lines * (atlas.line_height(font_size) as i64)
                 } else {
                     0
                 };
@@ -826,7 +778,7 @@ impl LayoutSolver {
                 if (flags & LAYOUT_OVERLAY) == 0 && (p_flags & LAYOUT_ROW) == 0 {
                     let count = self.scratch[p].remaining_expand_h_count;
                     if count > 0 {
-                        let share = self.scratch[p].remaining_free_h / count;
+                        let share = self.scratch[p].remaining_free_h / i64::from(count);
                         self.scratch[i].h += share;
                         self.scratch[p].remaining_free_h -= share;
                         self.scratch[p].remaining_expand_h_count -= 1;
@@ -879,7 +831,7 @@ impl LayoutSolver {
                     self.scratch[i].y += self.scratch[p].cursor_y;
                 } else if p_is_row && p_is_wrap {
                     let child = i as u32;
-                    let is_first_line = child == self.scratch[p].first_child;
+                    let is_first_line = child == self.intrinsic[p].first_child;
                     if is_first_line || child == self.scratch[p].next_line_start {
                         let p_inner_w = self.scratch[p].inner_w;
                         let line = self.measure_wrap_line(child, p_inner_w, p_gap);
@@ -937,7 +889,8 @@ impl LayoutSolver {
             let inner_h = (self.scratch[i].h - (pad_top + pad_bottom)).max(0);
             self.scratch[i].inner_h = inner_h;
 
-            let total_gaps_h = (self.scratch[i].child_count - 1).max(0) * (elem.gap as i64);
+            let child_count = self.intrinsic[i].child_count;
+            let total_gaps_h = i64::from(child_count.saturating_sub(1)) * (elem.gap as i64);
             self.scratch[i].remaining_free_h =
                 (inner_h - self.scratch[i].used_child_h - total_gaps_h).max(0);
 
@@ -1163,7 +1116,7 @@ impl LayoutSolver {
     }
 
     pub fn hit_test_index(&self, mouse_x: i32, mouse_y: i32) -> Option<usize> {
-        self.scratch[..self.count_solved_nodes()]
+        self.get_solved_nodes()
             .iter()
             .rposition(|scratch| scratch.clip_rect.contains(mouse_x, mouse_y))
     }
@@ -1283,17 +1236,16 @@ impl LayoutSolver {
         (!selected.is_empty()).then_some(selected)
     }
 
-    // @INVARIANT A new frame clears the scratch, so a frame taken since the last solve has fewer solved nodes than elements
     pub fn count_solved_nodes(&self) -> usize {
-        self.scratch.len().min(self.frame.elements.len())
+        self.solved_node_count
     }
 
     pub fn get_node_clip(&self, index: usize) -> ClipRect {
-        self.scratch[index].clip_rect
+        self.get_solved_nodes()[index].clip_rect
     }
 
     pub fn get_node_rect(&self, index: usize) -> NodeRect {
-        let scratch = &self.scratch[index];
+        let scratch = &self.get_solved_nodes()[index];
         NodeRect {
             x: clamp_to_i32(scratch.x),
             y: clamp_to_i32(scratch.y),
@@ -1349,21 +1301,27 @@ impl LayoutSolver {
         self.solved_caret
     }
 
+    // @INVARIANT A new frame zeroes the count of solved nodes and the scratch keeps the geometry of earlier frames, so every reader outside a solve indexes the scratch through this slice and an index on a frame that was not solved fails
+    fn get_solved_nodes(&self) -> &[LayoutNodeScratch] {
+        &self.scratch[..self.solved_node_count]
+    }
+
     fn is_element_selectable(&self, index: usize) -> bool {
         let text = self.get_element_text(index);
         !text.is_empty()
-            && !self.scratch[index].no_select
+            && !self.get_solved_nodes()[index].no_select
             && !text.starts_with(|ch| (ICON_CLOSE..=ICON_NEW_VIEW).contains(&ch))
     }
 
     fn is_no_select_at(&self, mouse_x: i32, mouse_y: i32) -> bool {
-        self.scratch[..self.count_solved_nodes()]
+        let solved_nodes = self.get_solved_nodes();
+        solved_nodes
             .iter()
             .zip(&self.frame.elements)
             .rposition(|(scratch, elem)| {
                 (elem.id != 0 || scratch.no_select) && scratch.clip_rect.contains(mouse_x, mouse_y)
             })
-            .is_some_and(|index| self.scratch[index].no_select)
+            .is_some_and(|index| solved_nodes[index].no_select)
     }
 
     fn find_selected_bytes(&self, index: usize, range: &Range<TextPos>) -> Option<Range<usize>> {
@@ -1385,8 +1343,94 @@ impl LayoutSolver {
         (start < end).then_some(start..end)
     }
 
+    // @PERF Stays out of line, so `solve` carries only the code that runs on every call
+    #[inline(never)]
+    fn measure_intrinsic_nodes(&mut self, atlas: &impl FontAtlas) {
+        let n = self.frame.elements.len();
+        self.intrinsic.clear();
+        self.intrinsic.resize(n, IntrinsicNode::default());
+        self.child_width_maxima.clear();
+        self.child_width_maxima
+            .resize(n, ChildWidthMaxima::default());
+        for i in (0..n).rev() {
+            let elem = self.frame.elements[i];
+            let flags = elem.layout_flags;
+            // @INVARIANT A wrapping text or a text input that expands takes its width from the parent, so a long text never widens the row it sits in
+            let fills_width =
+                (flags & LAYOUT_EXPAND_W) != 0 && (flags & (LAYOUT_WRAP | LAYOUT_TEXT_INPUT)) != 0;
+            let measures_width = elem.width == 0
+                && elem.text_len > 0
+                && !fills_width
+                && (flags & LAYOUT_RGBA_BUFFER) == 0;
+            let counts_lines = elem.height == 0
+                && (flags & (LAYOUT_RGBA_BUFFER | LAYOUT_WRAP)) == 0
+                && (elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0);
+            let text = if measures_width || counts_lines {
+                let text = self.get_element_text(i);
+                measure_unwrapped_text(atlas, text, elem.font_size, measures_width)
+            } else {
+                UnwrappedText::default()
+            };
+
+            let pref = if elem.width > 0 {
+                elem.width as i64
+            } else {
+                let node = self.intrinsic[i];
+                let maxima = self.child_width_maxima[i];
+                let is_row = (flags & LAYOUT_ROW) != 0;
+                let is_wrap = (flags & LAYOUT_WRAP) != 0;
+                let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
+                let gaps = i64::from(node.child_count.saturating_sub(1)) * (elem.gap as i64);
+                let child_content_w = if is_row && !is_wrap {
+                    // @INVARIANT Pass 2 gives every expanding child its basis plus an equal share, so a row with no width holds the widest expanding content in each share
+                    let expand_extra = i64::from(node.expand_w_count) * maxima.max_expand_extra;
+                    node.used_child_w + expand_extra + gaps
+                } else if is_row {
+                    node.used_child_w + gaps
+                } else {
+                    maxima.max_child_w
+                };
+                let text_w = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
+                    (elem.bg_color & 0xFFFF) as i64
+                } else {
+                    i64::from(text.w)
+                };
+                let is_sized_field = (flags & LAYOUT_TEXT_INPUT) != 0 && !fills_width;
+                let caret_w = if is_sized_field { CARET_WIDTH_PX } else { 0 };
+                child_content_w.max(text_w + caret_w) + pad_h
+            };
+            self.intrinsic[i].pref_w = pref;
+            self.intrinsic[i].text_lines = text.line_count;
+
+            if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
+                let p = elem.parent_idx as usize;
+                let is_expand_w = (flags & LAYOUT_EXPAND_W) != 0;
+                // @INVARIANT Iterating in reverse from `N - 1` down to `1` and prepending `i` to the `first_child` of its parent builds the sibling list in forward order
+                self.intrinsic[i].next_sibling = self.intrinsic[p].first_child;
+                self.intrinsic[p].first_child = i as u32;
+                self.intrinsic[p].child_count += 1;
+                let maxima = &mut self.child_width_maxima[p];
+                maxima.max_child_w = maxima.max_child_w.max(pref);
+                // @PERF The parent flags are read for an expanding child only. Reading them for every child cost 40 µs per solve of the 100,000 dashboard elements
+                if is_expand_w
+                    && (self.frame.elements[p].layout_flags & (LAYOUT_ROW | LAYOUT_WRAP))
+                        == LAYOUT_ROW
+                {
+                    let basis = elem.width as i64;
+                    maxima.max_expand_extra = maxima.max_expand_extra.max(pref - basis);
+                    self.intrinsic[p].used_child_w += basis;
+                } else {
+                    self.intrinsic[p].used_child_w += pref;
+                }
+                if is_expand_w {
+                    self.intrinsic[p].expand_w_count += 1;
+                }
+            }
+        }
+    }
+
     fn place_masonry_children(&mut self, parent: usize) -> i64 {
-        let first = self.scratch[parent].first_child as usize;
+        let first = self.intrinsic[parent].first_child as usize;
         if first == 0 {
             return 0;
         }
@@ -1395,7 +1439,7 @@ impl LayoutSolver {
         let stride = (self.scratch[first].w + gap).max(1);
         let columns = ((inner_w + gap) / stride).clamp(1, MAX_MASONRY_COLS as i64);
         let offset_x = if (self.frame.elements[parent].layout_flags & ALIGN_CENTER_MAIN) != 0 {
-            let used_columns = columns.min(self.scratch[parent].child_count);
+            let used_columns = columns.min(i64::from(self.intrinsic[parent].child_count));
             (inner_w + gap - used_columns * stride).max(0) / 2
         } else {
             0
@@ -1409,7 +1453,7 @@ impl LayoutSolver {
             self.scratch[child].x = offset_x + column as i64 * stride;
             self.scratch[child].y = heights[column];
             heights[column] += self.scratch[child].h + gap;
-            child = self.scratch[child].next_sibling as usize;
+            child = self.intrinsic[child].next_sibling as usize;
         }
         heights.into_iter().max().unwrap_or(0) - gap
     }
@@ -1419,16 +1463,17 @@ impl LayoutSolver {
         let mut line = WrapLine {
             w: first.w,
             h: first.h,
-            next_line_start: first.next_sibling,
+            next_line_start: self.intrinsic[line_start as usize].next_sibling,
         };
         while line.next_line_start != 0 {
-            let child = &self.scratch[line.next_line_start as usize];
+            let child_index = line.next_line_start as usize;
+            let child = &self.scratch[child_index];
             if line.w + gap + child.w > inner_w {
                 break;
             }
             line.w += gap + child.w;
             line.h = line.h.max(child.h);
-            line.next_line_start = child.next_sibling;
+            line.next_line_start = self.intrinsic[child_index].next_sibling;
         }
         line
     }
@@ -1471,7 +1516,7 @@ impl LayoutSolver {
         parent_clip: ClipRect,
     ) -> bool {
         let elem = self.frame.elements[index];
-        let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[index];
+        let LayoutNodeScratch { x, y, w, h, .. } = self.get_solved_nodes()[index];
         let start = self.frame.snap_text_offsets[index] as usize;
         let pixels = start..start + elem.text_len as usize;
         // @SECURITY A host frame copies no pixels, so its RGBA element finds no bytes here and stays out of the atlas
@@ -1492,7 +1537,7 @@ impl LayoutSolver {
     }
 
     fn find_hot_index(&self, mouse_x: i32, mouse_y: i32) -> Option<usize> {
-        self.scratch[..self.count_solved_nodes()]
+        self.get_solved_nodes()
             .iter()
             .zip(&self.frame.elements)
             .rposition(|(scratch, elem)| {
@@ -1580,7 +1625,7 @@ impl LayoutSolver {
     ) {
         let elem = self.frame.elements[index];
         let flags = elem.layout_flags;
-        let scratch = self.scratch[index];
+        let scratch = self.get_solved_nodes()[index];
         let clip = self.calculate_content_clip(index);
         if clip.is_empty() {
             return;
@@ -1701,12 +1746,7 @@ impl ElementSink for &mut LayoutSolver {
 impl HostSink for &mut LayoutSolver {}
 
 pub fn measure_text_width(atlas: &impl FontAtlas, text: &str, font_size: u16) -> i32 {
-    let mut width = 0i64;
-    for_each_text_line(text, font_size.max(1), None, true, atlas, |_, line_w, _| {
-        width = width.max(line_w);
-        ControlFlow::Continue(())
-    });
-    clamp_to_i32(width)
+    measure_unwrapped_text(atlas, text, font_size, true).w
 }
 
 fn find_nearest_char_boundary(
@@ -1775,6 +1815,30 @@ struct WrapLine {
     w: i64,
     h: i64,
     next_line_start: u32,
+}
+
+// @INVARIANT Pass 0 keeps the elements and the text of a frame inside the frame arena, so a count of children, an index and a count of lines all fit a `u32`. Root `0` has no parent and every child has an index above `0`, so `0` ends a list of children
+#[derive(Copy, Clone, Default)]
+struct IntrinsicNode {
+    pref_w: i64,
+    used_child_w: i64,
+    child_count: u32,
+    expand_w_count: u32,
+    text_lines: u32,
+    first_child: u32,
+    next_sibling: u32,
+}
+
+#[derive(Copy, Clone, Default)]
+struct ChildWidthMaxima {
+    max_child_w: i64,
+    max_expand_extra: i64,
+}
+
+#[derive(Default)]
+struct UnwrappedText {
+    w: i32,
+    line_count: u32,
 }
 
 // @SECURITY The header sits 4-byte aligned in .data + .bss or the heap, the sections that outlive the frame, a capacity near u32::MAX fails the checked sum, and only the first len bytes are returned
@@ -1847,6 +1911,32 @@ fn write_flat_primitive(
         border_width: 0.0,
     };
     *written += 1;
+}
+
+fn measure_unwrapped_text(
+    atlas: &impl FontAtlas,
+    text: &str,
+    font_size: u16,
+    needs_width: bool,
+) -> UnwrappedText {
+    let mut width = 0i64;
+    let mut line_count = 0;
+    for_each_text_line(
+        text,
+        font_size.max(1),
+        None,
+        needs_width,
+        atlas,
+        |_, line_w, _| {
+            width = width.max(line_w);
+            line_count += 1;
+            ControlFlow::Continue(())
+        },
+    );
+    UnwrappedText {
+        w: clamp_to_i32(width),
+        line_count,
+    }
 }
 
 fn count_text_lines(
@@ -2122,9 +2212,12 @@ pub(crate) mod tests {
         let viewport = ClipRect::from_viewport(0, 0, 1000, 60_000);
         let atlas = DeterministicAtlas;
         let mut prims = vec![GpuPrimitive::default(); 200_000];
+        let mut spare_frame = CapturedFrame::default();
         measure(name, "primitive", || {
             let mut emitted = 0;
             for _ in 0..MEASURED_FRAMES {
+                solver.swap_frame(&mut spare_frame);
+                solver.swap_frame(&mut spare_frame);
                 emitted += solver
                     .solve(viewport, 0, -1, -1, selection, None, &atlas, &mut prims)
                     .emitted_primitives as u64;
@@ -2153,6 +2246,69 @@ pub(crate) mod tests {
             });
         }
         elements
+    }
+
+    fn build_layout_tour(solver: &mut LayoutSolver) {
+        let words = "word ".repeat(12);
+        let text = Style::new().font(14).text_color(HOST_TEXT_COLOR);
+        let mut ui = solver.begin_host_frame(0, 0);
+        let field = ui.style_text_field(FIELD);
+        let area = ui.style_text_area(OTHER_FIELD);
+        ui.container(Style::new().col().pad(8).gap(8).bg(HOST_ROOT_BG), |ui| {
+            ui.container(Style::new().row().expand_w().gap(8), |ui| {
+                ui.node(Style::new().w(16).h(16).bg(HOST_ROOT_BG));
+                ui.text(text.wrap().expand_w(), &words);
+            });
+            let wrap_row = Style::new().row().wrap().center_main().expand_w().gap(8);
+            ui.container(wrap_row, |ui| {
+                for width in [120, 90, 150, 60] {
+                    ui.node(Style::new().w(width).h(width / 3).bg(HOST_ROOT_BG));
+                }
+            });
+            ui.container(Style::new().masonry().expand_w().gap(8), |ui| {
+                for height in [40, 20, 30, 50] {
+                    ui.node(Style::new().w(100).h(height).bg(HOST_ROOT_BG));
+                }
+            });
+            ui.container(Style::new().col().center_cross().h(120).gap(4), |ui| {
+                ui.node(Style::new().expand_h().w(50).bg(HOST_ROOT_BG));
+                ui.text(text, "between");
+                ui.node(Style::new().expand_h().w(30).bg(HOST_ROOT_BG));
+            });
+            ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
+                ui.text(text, "name");
+                ui.text_field_copy(field, "a field of one line");
+            });
+            ui.text_field_copy(area, &words);
+            ui.rgba_buffer(Style::new(), &[], 64, 32);
+            let corner = Style::new().overlay().anchor_right().w(30).h(30);
+            ui.node(corner.bg(HOST_ROOT_BG));
+            let band = Style::new().overlay().anchor_center_y().expand_w().h(20);
+            ui.node(band.bg(HOST_ROOT_BG));
+        });
+    }
+
+    fn assert_solves_like_a_new_solver(
+        kept: &mut LayoutSolver,
+        mut capture: impl FnMut(&mut LayoutSolver),
+        capacity: usize,
+        solve: impl Fn(&mut LayoutSolver, &mut [GpuPrimitive]) -> LayoutSolveResult,
+    ) {
+        let mut fresh = LayoutSolver::new();
+        capture(&mut fresh);
+        let mut kept_prims = vec![GpuPrimitive::default(); capacity];
+        let mut fresh_prims = vec![GpuPrimitive::default(); capacity];
+        assert_eq!(
+            solve(kept, &mut kept_prims),
+            solve(&mut fresh, &mut fresh_prims)
+        );
+        assert_eq!(kept_prims, fresh_prims);
+        let collect_nodes = |solver: &LayoutSolver| {
+            (0..solver.count_solved_nodes())
+                .map(|index| (solver.get_node_rect(index), solver.get_node_clip(index)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(collect_nodes(kept), collect_nodes(&fresh));
     }
 
     // Catches Pass 0 security boundary bypasses: cycle-forming `parent_idx >= i`, conflicting
@@ -3433,6 +3589,145 @@ pub(crate) mod tests {
         }
     }
 
+    // Catches a solve that keeps a width, a height sum or a child list from an earlier solve of the same frame at another width, at another scroll, with a selection, with a focused field or into an empty slice.
+    #[test]
+    fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
+        let mut kept = LayoutSolver::new();
+        build_layout_tour(&mut kept);
+        let atlas = DeterministicAtlas;
+        let wide = ClipRect::from_viewport(0, 0, 640, 200);
+        let narrow = ClipRect::from_viewport(0, 0, 280, 200);
+        let selection = TextSelection {
+            anchor: TextPos {
+                element_index: 3,
+                byte_offset: 5,
+            },
+            focus: TextPos {
+                element_index: 19,
+                byte_offset: 2,
+            },
+            element_count: kept.elements().len(),
+        };
+        let focus = FocusedField {
+            id: FIELD,
+            caret: 5,
+            anchor: 1,
+            scroll_x: 0,
+            scroll_y: 0,
+            follows_caret: true,
+        };
+        let mut check = |capacity: usize,
+                         view_rect: ClipRect,
+                         scroll_y: i32,
+                         selection: Option<TextSelection>,
+                         focused_field: Option<FocusedField>| {
+            assert_solves_like_a_new_solver(
+                &mut kept,
+                build_layout_tour,
+                capacity,
+                |solver, prims| {
+                    solver.solve(
+                        view_rect,
+                        scroll_y,
+                        100,
+                        100,
+                        selection,
+                        focused_field,
+                        &atlas,
+                        prims,
+                    )
+                },
+            );
+        };
+        check(PRIMITIVE_CAPACITY, wide, 0, None, None);
+        check(PRIMITIVE_CAPACITY, narrow, 0, None, None);
+        check(PRIMITIVE_CAPACITY, wide, 0, None, None);
+        check(PRIMITIVE_CAPACITY, wide, 60, None, None);
+        check(PRIMITIVE_CAPACITY, wide, 60, Some(selection), None);
+        check(PRIMITIVE_CAPACITY, narrow, 0, None, Some(focus));
+        check(0, wide, 60, None, None);
+        check(PRIMITIVE_CAPACITY, narrow, 60, Some(selection), None);
+    }
+
+    // Catches a new frame with as many elements that keeps the widths, the child lists, the widest child or an expand count of the frame it replaced.
+    #[test]
+    fn a_frame_that_replaces_one_with_as_many_elements_lays_out_like_it_does_in_a_new_solver() {
+        let node = |parent_idx, layout_flags, width, height| UiElement {
+            parent_idx,
+            layout_flags,
+            width,
+            height,
+            bg_color: HOST_ROOT_BG,
+            ..Default::default()
+        };
+        let root = node(u32::MAX, LAYOUT_COL, 0, 0);
+        let row_frame = [
+            root,
+            node(0, LAYOUT_ROW, 0, 0),
+            node(1, LAYOUT_EXPAND_H, 60, 20),
+            node(1, 0, 60, 30),
+            node(0, 0, 70, 10),
+        ];
+        let column_frame = [
+            root,
+            node(0, LAYOUT_COL | ALIGN_CENTER_MAIN, 0, 100),
+            node(1, 0, 40, 20),
+            node(1, 0, 40, 30),
+            node(0, 0, 50, 10),
+        ];
+        let mut arena = TestArena::new();
+        let mut kept = LayoutSolver::new();
+        let atlas = DeterministicAtlas;
+        let viewport = ClipRect::from_viewport(0, 0, 400, 300);
+        arena.capture(&mut kept, &row_frame, 0).unwrap();
+        kept.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        arena.capture(&mut kept, &column_frame, 0).unwrap();
+        assert_solves_like_a_new_solver(
+            &mut kept,
+            |solver| arena.capture(solver, &column_frame, 0).unwrap(),
+            PRIMITIVE_CAPACITY,
+            |solver, prims| solver.solve(viewport, 0, -1, -1, None, None, &atlas, prims),
+        );
+    }
+
+    // Catches a solve that composes a preedit with the widths of the solve before it, and a solve after a preedit that keeps the widths of the composed text.
+    #[test]
+    fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
+        let build_field_row = |solver: &mut LayoutSolver| {
+            let mut ui = solver.begin_host_frame(0, 0);
+            let field = Style::new().id(FIELD).font(14).pad(4);
+            ui.container(Style::new().col(), |ui| {
+                ui.container(Style::new().row().gap(8).bg(HOST_ROOT_BG), |ui| {
+                    ui.text_field_copy(field.text_color(HOST_TEXT_COLOR), "abc");
+                    ui.node(Style::new().w(20).h(10).bg(HOST_ROOT_BG));
+                });
+            });
+        };
+        let mut kept = LayoutSolver::new();
+        build_field_row(&mut kept);
+        let atlas = DeterministicAtlas;
+        let viewport = ClipRect::from_viewport(0, 0, 400, 300);
+        let focus = FocusedField {
+            id: FIELD,
+            caret: 3,
+            anchor: 3,
+            scroll_x: 0,
+            scroll_y: 0,
+            follows_caret: true,
+        };
+        for preedit in ["", "xyz", ""] {
+            assert_solves_like_a_new_solver(
+                &mut kept,
+                build_field_row,
+                PRIMITIVE_CAPACITY,
+                |solver, prims| {
+                    solver.set_preedit(preedit);
+                    solver.solve(viewport, 0, -1, -1, None, Some(focus), &atlas, prims)
+                },
+            );
+        }
+    }
+
     #[test]
     #[ignore]
     fn measure_layout_pass0_on_ten_thousand_cards() {
@@ -3458,8 +3753,11 @@ pub(crate) mod tests {
         arena.capture(&mut solver, &elements, 0).unwrap();
         let atlas = DeterministicAtlas;
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let mut spare_frame = CapturedFrame::default();
         measure("layout Passes 1..4, 10,000 cards", "element", || {
             for _ in 0..MEASURED_FRAMES {
+                solver.swap_frame(&mut spare_frame);
+                solver.swap_frame(&mut spare_frame);
                 solver.solve(
                     ClipRect::from_viewport(0, 0, 1000, 800),
                     400_000,

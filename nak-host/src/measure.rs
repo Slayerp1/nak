@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 
 use crate::atlas::Atlas;
-use crate::layout::{ClipRect, LayoutSolver};
+use crate::layout::{CapturedFrame, ClipRect, LayoutSolver};
 use crate::os_startup::StartupTimer;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
 use crate::renderer::{RING_SLOT_BYTES, VulkanBase};
@@ -139,7 +139,10 @@ fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let view_rect = ClipRect::from_viewport(0, 0, view_w, VIEW_H);
     let elements = solver.elements().len();
+    let mut spare_frame = CapturedFrame::default();
     let mut solve = |scroll_y| {
+        solver.swap_frame(&mut spare_frame);
+        solver.swap_frame(&mut spare_frame);
         solver.solve(
             view_rect,
             scroll_y,
@@ -152,11 +155,7 @@ fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
         )
     };
     let content_h = solve(0).content_h;
-    let scroll_y = if scroll_share == 0 {
-        0
-    } else {
-        content_h / scroll_share
-    };
+    let scroll_y = calculate_scroll_y(content_h, scroll_share);
     let solved = solve(scroll_y);
     println!(
         "{name}: {elements} elements, content_h {content_h} px, scroll_y {scroll_y} px, {} primitives emitted, {} dropped",
@@ -168,6 +167,44 @@ fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
         }
         MEASURED_DASHBOARD_FRAMES * elements as u64
     });
+}
+
+fn measure_dashboard_solve_again(name: &str, view_widths: [i32; 2], scroll_shares: [i32; 2]) {
+    let CapturedDashboard { mut solver, .. } = capture_dashboard();
+    let atlas = Atlas::new_empty();
+    let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let elements = solver.elements().len();
+    let mut solve = |state: usize, scroll_y| {
+        let view_rect = ClipRect::from_viewport(0, 0, view_widths[state], VIEW_H);
+        solver.solve(
+            view_rect,
+            scroll_y,
+            -1,
+            -1,
+            None,
+            None,
+            &atlas,
+            &mut primitives,
+        )
+    };
+    let content_h = solve(0, 0).content_h;
+    let scroll_ys = scroll_shares.map(|share| calculate_scroll_y(content_h, share));
+    println!("{name}: {elements} elements, widths {view_widths:?} px, scroll_y {scroll_ys:?} px");
+    measure(name, "element", || {
+        for frame in 0..MEASURED_DASHBOARD_FRAMES {
+            let state = (frame % 2) as usize;
+            solve(state, scroll_ys[state]);
+        }
+        MEASURED_DASHBOARD_FRAMES * elements as u64
+    });
+}
+
+fn calculate_scroll_y(content_h: i32, scroll_share: i32) -> i32 {
+    if scroll_share == 0 {
+        0
+    } else {
+        content_h / scroll_share
+    }
 }
 
 fn open_dashboard_view() -> View {
@@ -299,7 +336,10 @@ fn measure_paste_into_a_text_area() {
     let focus = Some(edit.to_focused_field(notes.id));
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
+    let mut spare_frame = CapturedFrame::default();
     measure("Passes 1..4 with a full text area", "byte", || {
+        solver.swap_frame(&mut spare_frame);
+        solver.swap_frame(&mut spare_frame);
         solver.solve(
             view_rect,
             0,
@@ -350,6 +390,26 @@ fn measure_dashboard_solve_scrolled_to_the_middle() {
         "dashboard Passes 1..4, 1280 px, middle",
         VIEW_W,
         DASHBOARD_SCROLLED_SHARE,
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_solve_again_one_pixel_narrower() {
+    measure_dashboard_solve_again(
+        "dashboard Passes 2..4, 1280 and 1279 px, top",
+        [VIEW_W, VIEW_W - 1],
+        [0, 0],
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_solve_again_at_another_scroll() {
+    measure_dashboard_solve_again(
+        "dashboard Passes 2..4, 1280 px, top and middle",
+        [VIEW_W, VIEW_W],
+        [0, DASHBOARD_SCROLLED_SHARE],
     );
 }
 
@@ -413,12 +473,15 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
     let Some(samples) = prepare_samples("dashboard frame") else {
         return;
     };
+    let mut spare_frame = CapturedFrame::default();
     let mut measure_frame = |memory: &str, base: &mut VulkanBase| {
         let mut solve_times = Vec::new();
         let mut count = 0;
         let mut draw_times = base
             .time_offscreen_draws(DRAW_SLOT, DRAW_EXTENT, samples as u32 + 1, |slot| {
                 for _ in 0..=samples {
+                    solver.swap_frame(&mut spare_frame);
+                    solver.swap_frame(&mut spare_frame);
                     let started = Instant::now();
                     let solved = solver.solve(
                         view_rect,

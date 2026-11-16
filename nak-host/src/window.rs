@@ -116,7 +116,7 @@ impl ApplicationHandler for App {
                     self.request_redraw();
                 }
             }
-            // @INVARIANT CursorLeft leaves a drag running, because Windows keeps the capture while the button is down and sends CursorLeft as soon as the pointer crosses the client edge
+            // CursorLeft leaves a drag running, because Windows keeps the capture while the button is down and sends CursorLeft as soon as the pointer crosses the client edge
             WindowEvent::CursorLeft { .. } => {
                 if self.shell.record_pointer_left() {
                     self.request_redraw();
@@ -171,7 +171,7 @@ impl ApplicationHandler for App {
         }
     }
 
-    // @INVARIANT Windows repeats only the key pressed last, so a held Esc is timed by the event loop
+    // Windows repeats only the key pressed last, so a held Esc is timed by the event loop
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.shell.advance_deadlines(Instant::now()) {
             self.request_redraw();
@@ -313,7 +313,7 @@ impl App {
         }
         let present_mode = renderer.get_present_mode_name();
         let frame_us = calculate_elapsed_us(frame_started) - wait_us;
-        // @INVARIANT On Windows the host paces redraws on MAILBOX with DwmFlush and asks for no FIFO swapchain even when DwmFlush fails, because one FIFO swapchain moves the window to the DXGI present path for every later mode and the picture freezes there after resizes
+        // On Windows the host paces redraws on MAILBOX with DwmFlush and asks for no FIFO swapchain even when DwmFlush fails, because one FIFO swapchain moves the window to the DXGI present path for every later mode and the picture freezes there after resizes
         #[cfg(windows)]
         let wait_us = if is_redraw
             && self.present_mode_is_automatic
@@ -478,7 +478,7 @@ impl App {
             .as_ref()
             .and_then(|window| window.current_monitor())
             .and_then(|monitor| monitor.refresh_rate_millihertz())
-            // @INVARIANT Windows reports 0 or 1 Hz for the default rate of the hardware, so both take the default period
+            // Windows reports 0 or 1 Hz for the default rate of the hardware, so both take the default period
             .filter(|&millihertz| millihertz > ONE_HZ_IN_MILLIHERTZ)
             .map_or(DEFAULT_REFRESH_PERIOD, |millihertz| {
                 MILLIHERTZ_PERIOD / millihertz

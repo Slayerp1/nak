@@ -423,7 +423,7 @@ impl CapturedFrame {
             };
             let start = self.text_scratch.len();
             self.snap_text_offsets[i] = start as u32;
-            // @INVARIANT A field of one line drops the line breaks its guest wrote, like an input of a browser, so its text and its copy stay on one line
+            // A field of one line drops the line breaks its guest wrote, like an input of a browser, so its text and its copy stay on one line
             if (elem.layout_flags & (LAYOUT_TEXT_INPUT | LAYOUT_WRAP)) == LAYOUT_TEXT_INPUT {
                 let one_line = text.chars().filter(|ch| !matches!(ch, '\n' | '\r'));
                 self.text_scratch.extend(one_line);

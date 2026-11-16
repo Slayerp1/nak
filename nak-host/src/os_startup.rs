@@ -540,7 +540,7 @@ mod os {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        // @PERF The start time in /proc/self/stat has CLK_TCK resolution, 10 ms on Debian, so the age at main is the CPU time charged to the process since fork, 0.2 to 0.5 ms above the wall time on a warm start
+        // The start time in /proc/self/stat has CLK_TCK resolution, 10 ms on Debian, so the age at main is the CPU time charged to the process since fork, 0.2 to 0.5 ms above the wall time on a warm start
         if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut now) } != 0 {
             return 0.0;
         }

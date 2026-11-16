@@ -55,13 +55,13 @@ const LAYOUT_FLAG_NAMES: [LayoutFlagName; 15] = [
 ];
 const RING_SLOT_KB: usize = RING_SLOT_BYTES / 1024;
 const TIMING_WINDOW: Duration = Duration::from_millis(500);
-// @INVARIANT The atlas bakes the Greek block and has no U+00B5, so the micro sign of the DevTools rows is the Greek mu U+03BC
+// The atlas bakes the Greek block and has no U+00B5, so the micro sign of the DevTools rows is the Greek mu U+03BC
 const MICROSECONDS: &str = "\u{3bc}s";
 const PERFORMANCE_TAB: u64 = id("performance_tab");
 const ELEMENTS_TAB: u64 = id("elements_tab");
 const MEMORY_TAB: u64 = id("memory_tab");
 const NETWORK_TAB: u64 = id("network_tab");
-// @INVARIANT The panel id gives the shell hit test a nonzero id over the DevTools box, which keeps hover and clicks away from the View underneath, and no code compares it
+// The panel id gives the shell hit test a nonzero id over the DevTools box, which keeps hover and clicks away from the View underneath, and no code compares it
 const DEVTOOLS_PANEL: u64 = id("devtools_panel");
 
 pub(super) struct DevTools {
@@ -101,7 +101,7 @@ impl DevTools {
 
     pub(super) fn add_frame(&mut self, frame_started: Instant) -> bool {
         let starts_after_pause = self.timing_window.add_frame(&self.timings, frame_started);
-        // @INVARIANT The panel of this frame was built before its timings entered the window, so a frame after a pause asks for one more frame to show its own numbers
+        // The panel of this frame was built before its timings entered the window, so a frame after a pause asks for one more frame to show its own numbers
         starts_after_pause && self.is_showing(DevToolsTab::Performance)
     }
 }

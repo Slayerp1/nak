@@ -15,7 +15,7 @@ use nak_abi::{
 };
 
 const ESCAPE_HOLD: Duration = Duration::from_millis(600);
-// @INVARIANT KeyCode names the physical key, so W A S D stay on the same keys under a Greek or an AZERTY layout
+// KeyCode names the physical key, so W A S D stay on the same keys under a Greek or an AZERTY layout
 const BUTTON_INPUTS: [ButtonInput; 21] = [
     ButtonInput::key(KeyCode::KeyW, FRAME_BUTTON_FORWARD),
     ButtonInput::key(KeyCode::ArrowUp, FRAME_BUTTON_FORWARD),
@@ -148,7 +148,7 @@ impl Capture {
             })
     }
 
-    // @INVARIANT A notch reaches the guest as one render with its button lit and the next with it dark, so a guest that reads the edges of the mask sees two notches in a row as two presses
+    // A notch reaches the guest as one render with its button lit and the next with it dark, so a guest that reads the edges of the mask sees two notches in a row as two presses
     pub(super) fn finish_render(&mut self) {
         self.motion = self.motion.map(f64::fract);
         self.typed

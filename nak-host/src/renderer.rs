@@ -816,7 +816,7 @@ impl Renderer {
                 .device_wait_idle()
                 .map_err(fail_in("vkDeviceWaitIdle"))?;
             self.destroy_per_image_objects();
-            // @INVARIANT A present mode change builds the swapchain with a null old_swapchain, because on the RTX 3070 (drivers 610.88 and 621.14) a swapchain built over a retired one with another present mode shows stretched old frames on every later resize, while each acquire and present succeeds and the extent equals the window
+            // A present mode change builds the swapchain with a null old_swapchain, because on the RTX 3070 (drivers 610.88 and 621.14) a swapchain built over a retired one with another present mode shows stretched old frames on every later resize, while each acquire and present succeeds and the extent equals the window
             if self.swapchain_present_mode != self.present_mode {
                 self.swapchain_loader
                     .destroy_swapchain(self.swapchain, None);

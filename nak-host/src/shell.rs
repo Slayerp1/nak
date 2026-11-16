@@ -122,7 +122,7 @@ const DIVIDER_CROSS: u64 = id("divider_cross");
 const DIVIDERS: [u64; 4] = [DIVIDER_X, DIVIDER_Y, DIVIDER_X2, DIVIDER_CROSS];
 const DISMISS_OPEN_ERROR: u64 = id("dismiss_open_error");
 const ABOUT_CLOSE: u64 = id("about_close");
-// @INVARIANT These four ids give the shell hit test a nonzero id over the window bar, the View bars, the menu and the About box, which keeps hover and clicks away from the View underneath, and no code compares them. A banner carries the id nak-ui gives every banner
+// These four ids give the shell hit test a nonzero id over the window bar, the View bars, the menu and the About box, which keeps hover and clicks away from the View underneath, and no code compares them. A banner carries the id the UI builder gives every banner
 const BAR: u64 = id("bar");
 const VIEW_BAR: u64 = id("view_bar");
 const MENU_PANEL: u64 = id("menu_panel");
@@ -315,6 +315,7 @@ impl Shell {
             })
     }
 
+    // @PERF An animating View paces every frame before its redraw time arrives too, so pointer moves between tics still wait for composition and never present at the mouse polling rate
     pub fn paces_redraw(&self) -> bool {
         self.has_auto_scrolled
             || self.has_auto_scroll_room()
@@ -739,6 +740,7 @@ impl Shell {
     pub fn advance_deadlines(&mut self, now: Instant) -> bool {
         let now_us = self.calculate_clock_us(now);
         let advanced_us = mem::replace(&mut self.advanced_us, now_us);
+        // @INVARIANT A timed redraw fires once when the clock crosses it, because a minimized window draws no frame to clear a due redraw and a level check here would spin the event loop
         let redraw_passed = self
             .collect_redraw_times()
             .any(|redraw_at_us| advanced_us < redraw_at_us && redraw_at_us <= now_us);
@@ -1616,6 +1618,7 @@ impl Shell {
             let clicked_id = self.find_view_hot_id(index, true);
             self.get_view_mut(index).input.pending_click = Some(clicked_id);
             self.focus_field(index, clicked_id);
+            // @INVARIANT Leaving an edited field renders a new frame and clears the solve again, so the pane solves here too before the caret or selection is placed
             self.solve_view_hit_test(index);
             let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
             let pressed_unit = (!self.modifiers.shift_key()).then_some(unit);
@@ -2584,7 +2587,7 @@ fn pick_trust_color(tab: &Tab, theme: &Theme) -> Option<u32> {
     })
 }
 
-// @INVARIANT A shortcut letter matches the logical key while the layout types ASCII and the physical key only on a layout such as Greek, because KeyCode KeyW sits on the Z of AZERTY
+// A shortcut letter matches the logical key while the layout types ASCII and the physical key only on a layout such as Greek, because KeyCode KeyW sits on the Z of AZERTY
 fn is_letter_key(event: &KeyEvent, letter: &str, code: KeyCode) -> bool {
     match &event.logical_key {
         Key::Character(text) if text.is_ascii() => text.eq_ignore_ascii_case(letter),
@@ -2926,7 +2929,7 @@ mod tests {
     const LATER_REDRAW_AT_US: u64 = 5_500;
     const LATER_REDRAW_WAKE: Duration = Duration::from_millis(6);
     const CLOCK_MARGIN: Duration = Duration::from_secs(3 * 60 * 60);
-    // @INVARIANT The counted loop runs two instructions per iteration, so this count lands each frame halfway between the hot threshold and the limit
+    // The counted loop runs two instructions per iteration, so this count lands each frame halfway between the hot threshold and the limit
     const HOT_LOOP_ITERATIONS: u32 =
         (calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS) + MAX_FRAME_INSTRUCTIONS) / 4;
     const THUMB_DRAG_PX: i32 = 100;

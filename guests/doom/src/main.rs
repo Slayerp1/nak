@@ -274,7 +274,7 @@ fn render(ui: &mut Ui, frame: &FrameContext) {
         if game.timedemo.is_some() || game.owes_display {
             ui.request_redraw();
         } else {
-            // @INVARIANT The floor keeps the pane waking once the u32 clock of I_GetTime wraps after 34 hours of play
+            // The floor keeps the pane waking once the u32 clock of I_GetTime wraps after 34 hours of play
             let wait_ms = unsafe { nak_doom_calculate_tic_wait_ms() }.max(1) as u64;
             ui.request_redraw_at(frame.timestamp_us + wait_ms * 1000);
         }
@@ -354,14 +354,14 @@ unsafe fn advance_game(game: &mut Game, frame: &FrameContext) -> Option<()> {
         }
         mem::swap(&mut game.due_keyups, &mut game.pending_keyups);
         run_doom(TryRunTics)?;
-        // @INVARIANT A demo that ran to its end sets advancedemo, and the next RunTic would clear the deferred demo and show the next page, so a running Timedemo takes the advance back and replays the first demo until Stop
+        // A demo that ran to its end sets advancedemo, and the next RunTic would clear the deferred demo and show the next page, so a running Timedemo takes the advance back and replays the first demo until Stop
         if demoplayback == 0 && advancedemo != 0 && game.timedemo.is_some() {
             advancedemo = 0;
             G_DeferedPlayDemo(FIRST_DEMO.as_ptr().cast_mut());
         } else if demoplayback == 0 {
             end_timedemo(game, frame.timestamp_us);
         }
-        // @INVARIANT A tic that opened a file saved, loaded or listed the saved games, and its drawing waits for the next render so the two costs never share one fuel budget
+        // A tic that opened a file saved, loaded or listed the saved games, and its drawing waits for the next render so the two costs never share one fuel budget
         if libc::take_file_opened() {
             precache = 1;
             game.owes_display = true;
@@ -374,7 +374,7 @@ unsafe fn advance_game(game: &mut Game, frame: &FrameContext) -> Option<()> {
 unsafe fn draw_tic(game: &mut Game) -> Option<()> {
     unsafe {
         if gamestate == wipegamestate {
-            // @INVARIANT The pause waits for an empty ring, because an Esc still waiting there would close the menu it opens
+            // The pause waits for an empty ring, because an Esc still waiting there would close the menu it opens
             if game.owes_pause && (*KEYS.as_ptr()).is_empty() {
                 game.owes_pause = false;
                 if gamestate == GS_LEVEL && demoplayback == 0 {
@@ -383,7 +383,7 @@ unsafe fn draw_tic(game: &mut Game) -> Option<()> {
             }
             return run_doom(D_Display);
         }
-        // @INVARIANT With wipegamestate already equal to gamestate D_Display draws the new scene without a wipe, and the held picture keeps the old scene on screen until the melt starts in the next tic
+        // With wipegamestate already equal to gamestate D_Display draws the new scene without a wipe, and the held picture keeps the old scene on screen until the melt starts in the next tic
         run_doom(nak_doom_start_wipe)?;
         wipegamestate = gamestate;
         (*SCREEN.as_ptr()).holds_picture = true;
@@ -395,7 +395,7 @@ unsafe fn draw_tic(game: &mut Game) -> Option<()> {
     }
 }
 
-// @INVARIANT singletics makes TryRunTics build and run one tic in every call whatever the clock reads, and after the run NetUpdate builds at most three tics for the time the run took, so the run never moves the clock of DOOM
+// singletics makes TryRunTics build and run one tic in every call whatever the clock reads, and after the run NetUpdate builds at most three tics for the time the run took, so the run never moves the clock of DOOM
 unsafe fn switch_timedemo(game: &mut Game, now_us: u64) {
     if game.timedemo.is_some() {
         unsafe { end_timedemo(game, now_us) };
@@ -425,7 +425,7 @@ unsafe fn end_timedemo(game: &mut Game, now_us: u64) {
     }
 }
 
-// @INVARIANT DOOM keeps only ASCII, and outside the naming of a save the Y button already sends y
+// DOOM keeps only ASCII, and outside the naming of a save the Y button already sends y
 unsafe fn queue_typed_keys(game: &mut Game, frame: &FrameContext, is_naming_save: bool) {
     let keys = unsafe { &mut *KEYS.as_ptr() };
     let typed = get_typed_text(frame)

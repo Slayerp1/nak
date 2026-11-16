@@ -53,6 +53,7 @@ impl RenderWorkers {
         if self.spawned < self.in_flight.min(MAX_WORKERS) {
             self.spawn_worker();
         }
+        // @PERF Sleeping workers wait in the Condvar with the lock released and the push guard drops before notify_one, so a woken worker never blocks on the queue lock
         self.queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

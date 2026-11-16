@@ -1287,6 +1287,7 @@ impl View {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn set_avg_job_us(&mut self, avg_job_us: f64) {
         self.avg_job_us = avg_job_us;
     }

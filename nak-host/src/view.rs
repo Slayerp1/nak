@@ -257,8 +257,15 @@ impl View {
         self.avg_job_us
     }
 
-    pub fn wants_redraw(&self) -> bool {
-        self.is_running() && self.solver.get_output_flags() & FRAME_OUTPUT_REQUEST_REDRAW != 0
+    pub fn is_animating(&self) -> bool {
+        self.is_redraw_due(u64::MAX)
+    }
+
+    pub fn is_redraw_due(&self, clock_us: u64) -> bool {
+        let redraw_at_us = self.solver.get_redraw_at_us();
+        self.is_running()
+            && (self.solver.get_output_flags() & FRAME_OUTPUT_REQUEST_REDRAW != 0
+                || (1..=clock_us).contains(&redraw_at_us))
     }
 
     pub fn wants_capture(&self) -> bool {
@@ -550,11 +557,11 @@ impl View {
         let deadline_us = deadline
             .filter(|_| !is_opening)
             .map(|deadline| deadline.as_secs_f64() * 1e6);
-        // @PERF A job past the deadline keeps a View that wants redraw slow for SLOW_REDRAW_JOBS jobs under three quarters of it and any other View for one, because a guest whose slow jobs come between cheap ones loses a frame of the screen each time it crosses back
+        // @PERF A job past the deadline keeps an animating View slow for SLOW_REDRAW_JOBS jobs under three quarters of it and any other View for one, because a guest whose slow jobs come between cheap ones loses a frame of the screen each time it crosses back
         self.slow_jobs = match deadline_us {
             None => 0,
             Some(deadline_us) if render_us >= deadline_us => {
-                if self.wants_redraw() {
+                if self.is_animating() {
                     SLOW_REDRAW_JOBS
                 } else {
                     1
@@ -1335,8 +1342,8 @@ mod tests {
     use crate::layout::{NodeRect, TextPos};
     use crate::pipeline::{SOLVE_ATLAS_BYTES, build_guests, filter_primitives, read_guest_elf};
     use crate::sandbox::test_support::{
-        TEST_KEY, build_overlapping_frame_image, build_panic_image, counted_loop_image,
-        counted_output_loop_image,
+        TEST_KEY, build_overlapping_frame_image, build_panic_image, build_timed_redraw_image,
+        counted_loop_image, counted_output_loop_image,
     };
     use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
     use nak_abi::{
@@ -1353,6 +1360,7 @@ mod tests {
     const CACHE_SCROLL_Y: i32 = 240;
     const CACHE_SLOT_COUNT: usize = 2;
     const NO_POINTER: [i32; 2] = [-1, -1];
+    const REDRAW_AT_US: u64 = 2_500;
     const HOT_FRAME_INSTRUCTIONS: u32 = calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS);
     // @INVARIANT The counted loop runs two instructions per iteration, so these two counts land each frame halfway between the hot threshold and the limit
     const LOOP_ITERATIONS: u32 = (HOT_FRAME_INSTRUCTIONS + MAX_FRAME_INSTRUCTIONS) / 4;
@@ -1461,19 +1469,20 @@ mod tests {
             view.render(FrameContext::default(), &mut timings);
             assert!(timings.guest_fuel.instructions >= HOT_FRAME_INSTRUCTIONS);
             assert_eq!(view.state, expected);
-            assert_eq!(view.wants_redraw(), expected != ViewState::Throttled);
+            assert_eq!(view.is_animating(), expected != ViewState::Throttled);
         }
     }
 
-    // Catches a View that wants redraw whose slow state ends at its first fast job, so a guest whose slow jobs come between cheap ones flips between the wait and the pipeline, a View with no redraw that stays slow past one job under three quarters of the deadline, a job between three quarters and the deadline that moves the count, a View under the deadline that the lower limit marks slow, and an opening job or a frame with no deadline that keeps the count.
+    // Catches an animating View, by the flag or by a redraw time, whose slow state ends at its first fast job, so a guest whose slow jobs come between cheap ones flips between the wait and the pipeline, a View with no redraw that stays slow past one job under three quarters of the deadline, a job between three quarters and the deadline that moves the count, a View under the deadline that the lower limit marks slow, and an opening job or a frame with no deadline that keeps the count.
     #[test]
-    fn a_view_that_wants_redraw_stays_slow_for_its_count_of_fast_jobs_and_any_other_view_for_one() {
+    fn an_animating_view_stays_slow_for_its_count_of_fast_jobs_and_any_other_view_for_one() {
         let images = [
             (counted_loop_image(1), 1),
             (
                 counted_output_loop_image(1, FRAME_OUTPUT_REQUEST_REDRAW),
                 SLOW_REDRAW_JOBS,
             ),
+            (build_timed_redraw_image(0, REDRAW_AT_US), SLOW_REDRAW_JOBS),
         ];
         for (image, slow_jobs) in images {
             let mut view = open_image(image);

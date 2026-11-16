@@ -255,6 +255,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
         0
     };
     let output_flags = overflow | redraw | capture;
+    let redraw_at_us = ui.get_requested_redraw_at();
     let requested_focus = ui.get_requested_focus();
     let sink = ui.into_sink();
     // @SAFETY ctx is the FrameContext borrowed above and that borrow ended when render returned
@@ -262,6 +263,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
         (*ctx).output_flags = output_flags;
         (*ctx).element_count = element_count;
         (*ctx).frame_bytes_used = arena_end - sink.high;
+        (*ctx).redraw_at_us = redraw_at_us;
         (*ctx).requested_focus = requested_focus;
     }
 }
@@ -360,4 +362,28 @@ impl fmt::Write for ArenaWriter {
 
 fn locate(addr: u32) -> *mut u8 {
     ptr::with_exposed_provenance_mut(addr as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EARLIEST_REDRAW_US: u64 = 5_000;
+    const LATER_REDRAW_US: u64 = 9_000;
+
+    // Catches a redraw time that loses to a later one or to a 0 asked in the same frame, or that never reaches the FrameContext the Host reads.
+    #[test]
+    fn a_frame_hands_the_host_the_earliest_nonzero_redraw_time_it_asked_for() {
+        let mut ctx = FrameContext::default();
+        // @SAFETY ctx is a live FrameContext and the frame writes no element and no text, so the sink never touches an address of the Frame Arena
+        unsafe {
+            run_frame(&mut ctx, |ui, _| {
+                ui.request_redraw_at(LATER_REDRAW_US);
+                ui.request_redraw_at(EARLIEST_REDRAW_US);
+                ui.request_redraw_at(0);
+                ui.request_redraw_at(LATER_REDRAW_US);
+            });
+        }
+        assert_eq!(ctx.redraw_at_us, EARLIEST_REDRAW_US);
+    }
 }

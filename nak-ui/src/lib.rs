@@ -66,6 +66,7 @@ pub struct Ui<S> {
     current_parent: u32,
     overflow: bool,
     redraw_requested: bool,
+    redraw_at_us: u64,
     capture_requested: bool,
     hot_id: u64,
     clicked_id: u64,
@@ -83,6 +84,7 @@ impl<S: ElementSink> Ui<S> {
             current_parent: 0,
             overflow: false,
             redraw_requested: false,
+            redraw_at_us: 0,
             capture_requested: false,
             hot_id: frame.hot_id,
             clicked_id: frame.clicked_id,
@@ -515,6 +517,17 @@ impl<S: ElementSink> Ui<S> {
 
     pub fn has_requested_redraw(&self) -> bool {
         self.redraw_requested
+    }
+
+    /// Asks the Host to call `render()` again once `FrameContext::timestamp_us` has reached `timestamp_us`. The earliest time asked in a frame wins, and 0 asks for nothing.
+    pub fn request_redraw_at(&mut self, timestamp_us: u64) {
+        if timestamp_us != 0 && (self.redraw_at_us == 0 || timestamp_us < self.redraw_at_us) {
+            self.redraw_at_us = timestamp_us;
+        }
+    }
+
+    pub fn get_requested_redraw_at(&self) -> u64 {
+        self.redraw_at_us
     }
 
     /// A guest asks in every frame it wants the keys and the mouse, and a click inside its View then sends them to it.

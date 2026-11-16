@@ -186,6 +186,7 @@ pub struct Shell {
     awaits_opening_frames: bool,
     has_adopted_job: bool,
     deadline_wait_us: f64,
+    advanced_us: u64,
 }
 
 impl Shell {
@@ -231,6 +232,7 @@ impl Shell {
             awaits_opening_frames: false,
             has_adopted_job: false,
             deadline_wait_us: 0.0,
+            advanced_us: 0,
         }
     }
 
@@ -302,18 +304,22 @@ impl Shell {
     }
 
     pub fn has_redraw_request(&self) -> bool {
+        let clock_us = self.calculate_clock_us(Instant::now());
         self.has_auto_scrolled
             || self.has_auto_scroll_room()
             || (0..self.get_tab().views.len()).any(|index| {
                 let view = self.get_view(index);
-                view.has_returned_job() || (!view.is_in_flight() && self.honors_redraw(index))
+                view.has_returned_job()
+                    || (!view.is_in_flight()
+                        && (view.is_redraw_due(clock_us) || self.has_unsent_input(index)))
             })
     }
 
     pub fn paces_redraw(&self) -> bool {
         self.has_auto_scrolled
             || self.has_auto_scroll_room()
-            || (0..self.get_tab().views.len()).any(|index| self.honors_redraw(index))
+            || (0..self.get_tab().views.len())
+                .any(|index| self.get_view(index).is_animating() || self.has_unsent_input(index))
     }
 
     pub fn has_capture(&self) -> bool {
@@ -364,6 +370,7 @@ impl Shell {
         if self.exit_requested {
             return EXIT_FRAME;
         }
+        let clock_us = self.calculate_clock_us(Instant::now());
         if self.input.has_left_window && !matches!(self.mode, Mode::Dragging(_)) {
             self.input.has_left_window = false;
             self.record_pointer_left();
@@ -400,7 +407,7 @@ impl Shell {
         let mut awaited = [false; MAX_VIEWS];
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
             awaited[index] =
-                self.dispatch_view_render(index, view_rect, pointer_view == Some(index));
+                self.dispatch_view_render(index, view_rect, pointer_view == Some(index), clock_us);
             // @INVARIANT Only a frame after a handler that sent an opening frame waits for opening frames, so an init past the deadline holds up no frame that other panes or input cause
             if awaits_opening_frames && self.get_view(index).is_opening() {
                 awaited[index] = true;
@@ -730,6 +737,11 @@ impl Shell {
     }
 
     pub fn advance_deadlines(&mut self, now: Instant) -> bool {
+        let now_us = self.calculate_clock_us(now);
+        let advanced_us = mem::replace(&mut self.advanced_us, now_us);
+        let redraw_passed = self
+            .collect_redraw_times()
+            .any(|redraw_at_us| advanced_us < redraw_at_us && redraw_at_us <= now_us);
         let escape_deadline = self
             .get_capture()
             .and_then(|capture| capture.escape_deadline);
@@ -752,7 +764,7 @@ impl Shell {
                 BarReveal::None | BarReveal::Until(_) => {}
             }
         }
-        released || bar_closed
+        released || bar_closed || redraw_passed
     }
 
     pub fn get_next_deadline(&self) -> Option<Instant> {
@@ -767,7 +779,19 @@ impl Shell {
                 BarReveal::Until(deadline) => Some(deadline),
                 BarReveal::None | BarReveal::Pending => None,
             });
-        escape_deadline.into_iter().chain(bar_deadlines).min()
+        // @SECURITY A guest time near the end of the u64 range gives no wake and no overflow panic
+        let redraw_wakes = self
+            .collect_redraw_times()
+            .filter(|&redraw_at_us| redraw_at_us > self.advanced_us)
+            .filter_map(|redraw_at_us| {
+                self.started
+                    .checked_add(Duration::from_millis(redraw_at_us.div_ceil(1000)))
+            });
+        escape_deadline
+            .into_iter()
+            .chain(bar_deadlines)
+            .chain(redraw_wakes)
+            .min()
     }
 
     pub fn open_dropped_file(&mut self, path: &Path, window_w: u32, window_h: u32) {
@@ -1023,6 +1047,7 @@ impl Shell {
         index: usize,
         view_rect: ClipRect,
         has_pointer: bool,
+        clock_us: u64,
     ) -> bool {
         let view_hot_id = self.find_view_hot_id(index, has_pointer);
         if let Some(job) = self.get_view_mut(index).take_returned_job() {
@@ -1041,7 +1066,7 @@ impl Shell {
         let has_motion = capture.is_some_and(Capture::has_motion);
         let view = self.get_view(index);
         // @PERF A View whose last job ran past the deadline sends its next one before its frame is solved, so its render runs beside the solve, the present and the pacing wait
-        let redraws = self.honors_redraw(index)
+        let redraws = (view.is_redraw_due(clock_us) || self.has_unsent_input(index))
             && (!view.has_unsolved_frame() || view.renders_past_deadline());
         let input_changed = view_hot_id != view.input.hot_id
             || input_flags != view.input.input_flags
@@ -1109,18 +1134,25 @@ impl Shell {
         solved
     }
 
-    fn honors_redraw(&self, index: usize) -> bool {
+    fn has_unsent_input(&self, index: usize) -> bool {
         let view = self.get_view(index);
         // @INVARIANT A running guest that last rendered with the capture and has lost it gets one more frame, so it sees the capture end and its buttons let go
         let needs_capture_exit = view.is_running()
             && view.input.input_flags & FRAME_INPUT_HAS_CAPTURE != 0
             && self.find_view_capture(index).is_none();
-        view.wants_redraw()
-            || view.has_unsent_field_input()
+        view.has_unsent_field_input()
             || needs_capture_exit
             || self
                 .find_view_capture(index)
                 .is_some_and(|capture| capture.has_pending_wheel() || capture.has_typed_text())
+    }
+
+    fn collect_redraw_times(&self) -> impl Iterator<Item = u64> + '_ {
+        self.get_tab()
+            .views
+            .iter()
+            .filter(|view| view.is_running() && !view.is_in_flight())
+            .map(|view| view.get_solver().get_redraw_at_us())
     }
 
     fn has_auto_scroll_room(&self) -> bool {
@@ -2397,7 +2429,7 @@ impl Shell {
             mouse_y,
             hot_id: view.input.hot_id,
             clicked_id,
-            timestamp_us: self.started.elapsed().as_millis() as u64 * 1000,
+            timestamp_us: self.calculate_clock_us(Instant::now()),
             scroll_y: view.input.scroll_y,
             input_flags: view.input.input_flags,
             buttons: view.input.buttons,
@@ -2407,6 +2439,10 @@ impl Shell {
             context.typed_len = capture.copy_typed_text(&mut context.typed);
         }
         context
+    }
+
+    fn calculate_clock_us(&self, instant: Instant) -> u64 {
+        instant.saturating_duration_since(self.started).as_millis() as u64 * 1000
     }
 }
 
@@ -2869,8 +2905,8 @@ mod tests {
     use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
     use crate::renderer::RING_SLOT_BYTES;
     use crate::sandbox::test_support::{
-        TEST_KEY, build_field_steps_image, build_panic_image, counted_loop_image,
-        counted_output_loop_image, signed_image, test_header,
+        TEST_KEY, build_field_steps_image, build_panic_image, build_timed_redraw_image,
+        counted_loop_image, counted_output_loop_image, signed_image, test_header,
     };
     use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
     use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
@@ -2891,6 +2927,11 @@ mod tests {
     const SHOWCASE_PROGRESS_WIDTH: u16 = 240;
     const SHOWCASE_PROGRESS_HEIGHT: u16 = 8;
     const ANIMATION_WAIT: Duration = Duration::from_millis(20);
+    const REDRAW_AT_US: u64 = 2_500;
+    const REDRAW_WAKE: Duration = Duration::from_millis(3);
+    const LATER_REDRAW_AT_US: u64 = 5_500;
+    const LATER_REDRAW_WAKE: Duration = Duration::from_millis(6);
+    const CLOCK_MARGIN: Duration = Duration::from_secs(3 * 60 * 60);
     // @INVARIANT The counted loop runs two instructions per iteration, so this count lands each frame halfway between the hot threshold and the limit
     const HOT_LOOP_ITERATIONS: u32 =
         (calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS) + MAX_FRAME_INSTRUCTIONS) / 4;
@@ -4241,6 +4282,70 @@ mod tests {
         }
     }
 
+    // Catches a redraw time that runs the guest before the clock reaches it or never after, a flag that waits for the time written beside it, a pane waiting for its time that stops pacing the present or asks for a frame, and a guest woken for its time that sees a clock below it.
+    #[test]
+    fn a_guest_runs_once_the_clock_reaches_its_redraw_time_or_in_the_next_frame_with_the_flag_beside_it()
+     {
+        let files = GuestFiles::write("redraw_time", 1);
+        for output_flags in [0, FRAME_OUTPUT_REQUEST_REDRAW] {
+            let mut buffers = FrameBuffers::new();
+            let mut shell = open_timed_redraw_guest(&files, output_flags, &mut buffers);
+            let has_flag = output_flags != 0;
+            assert!(shell.paces_redraw());
+            assert_eq!(shell.has_redraw_request(), has_flag);
+            assert_eq!(buffers.draw_and_detect_render(&mut shell), has_flag);
+
+            shell.started = Instant::now() - REDRAW_WAKE;
+            assert!(shell.has_redraw_request());
+            assert!(buffers.draw_and_detect_render(&mut shell));
+            let context = shell.get_view(0).read_guest_frame_context();
+            assert!(context.timestamp_us >= REDRAW_AT_US);
+        }
+    }
+
+    // Catches a redraw time that outlives the frame a guest wrote after an input, so a guest that dropped its time still runs at the old one and keeps pacing the present.
+    #[test]
+    fn an_input_before_the_redraw_time_runs_the_guest_and_the_time_of_its_new_frame_counts() {
+        let files = GuestFiles::write("redraw_input", 1);
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_timed_redraw_guest(&files, 0, &mut buffers);
+        shell
+            .get_view_mut(0)
+            .replace_guest_instance(&counted_loop_image(1));
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        assert!(buffers.draw_and_detect_render(&mut shell));
+
+        shell.started = Instant::now() - REDRAW_WAKE;
+        assert!(!shell.paces_redraw() && !shell.has_redraw_request());
+        assert!(!buffers.draw_and_detect_render(&mut shell));
+    }
+
+    // Catches a redraw time that wakes the loop on every turn once it has passed, so a minimized window spins, a time that never wakes it or wakes it a millisecond before the guest would see its time, and a wake while the job of the pane is out.
+    #[test]
+    fn a_redraw_time_wakes_the_loop_once_at_its_first_millisecond_and_never_while_the_job_is_out() {
+        let files = GuestFiles::write("redraw_wake", 1);
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_timed_redraw_guest(&files, 0, &mut buffers);
+        let wake = shell.started + REDRAW_WAKE;
+        assert_eq!(shell.get_next_deadline(), Some(wake));
+        assert!(!shell.advance_deadlines(wake - Duration::from_millis(1)));
+        assert!(shell.advance_deadlines(wake));
+        assert!(!shell.advance_deadlines(wake));
+        assert_eq!(shell.get_next_deadline(), None);
+
+        let later = build_timed_redraw_image(0, LATER_REDRAW_AT_US);
+        shell.get_view_mut(0).replace_guest_instance(&later);
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        buffers.draw(&mut shell);
+        let later_wake = shell.started + LATER_REDRAW_WAKE;
+        assert_eq!(shell.get_next_deadline(), Some(later_wake));
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        buffers.draw_past_deadline(&mut shell);
+        assert!(shell.get_view(0).is_in_flight());
+        assert_eq!(shell.get_next_deadline(), None);
+        assert!(!shell.advance_deadlines(later_wake));
+    }
+
     // Catches a click that gives the keys to a guest that never asked for them, an entering click that reaches the guest as clicked_id or starts a text selection, a click inside the capture that reaches the guest as clicked_id, buttons that reach the pane beside the captured one, buttons that miss a key or a mouse button, drop a button another key or click still holds or take a key repeat for a press, and an entry that leaves the guest without the capture bit until a key goes down.
     #[test]
     fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_change_of_its_buttons_runs_it() {
@@ -5557,6 +5662,12 @@ mod tests {
             shell.workers.expire_next_deadline();
             self.draw(shell)
         }
+
+        fn draw_and_detect_render(&mut self, shell: &mut Shell) -> bool {
+            shell.devtools.timings.guest_fuel.instructions = 0;
+            self.draw(shell);
+            shell.devtools.timings.guest_fuel.instructions > 0
+        }
     }
 
     #[derive(Debug, Default, PartialEq)]
@@ -5624,6 +5735,20 @@ mod tests {
         fs::write(&files.paths[0], packed.image).unwrap();
         let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
         shell.render_opening_frame(1280, 800);
+        shell
+    }
+
+    fn open_timed_redraw_guest(
+        files: &GuestFiles,
+        output_flags: u32,
+        buffers: &mut FrameBuffers,
+    ) -> Shell {
+        let image = build_timed_redraw_image(output_flags, REDRAW_AT_US);
+        fs::write(&files.paths[0], image).unwrap();
+        let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+        shell.started = Instant::now() + CLOCK_MARGIN;
+        shell.render_opening_frame(1280, 800);
+        buffers.draw(&mut shell);
         shell
     }
 

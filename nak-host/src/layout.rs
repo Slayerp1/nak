@@ -289,6 +289,7 @@ pub struct CapturedFrame {
     text_inputs: Vec<TextInput>,
     frame_bytes_used: u32,
     output_flags: u32,
+    redraw_at_us: u64,
     requested_focus: u64,
 }
 
@@ -312,6 +313,7 @@ impl CapturedFrame {
         self.text_inputs.clear();
         self.frame_bytes_used = 0;
         self.output_flags = 0;
+        self.redraw_at_us = 0;
         self.requested_focus = 0;
     }
 
@@ -329,6 +331,7 @@ impl CapturedFrame {
         self.frame_bytes_used = frame_bytes_used;
         // @SECURITY Pass 0 is the boundary against the guest, so an unknown bit reaches neither the solver nor the DevTools
         self.output_flags = ctx.output_flags & FRAME_OUTPUT_BITS;
+        self.redraw_at_us = ctx.redraw_at_us;
 
         let n = self.elements.len();
         self.snap_text_offsets.clear();
@@ -490,6 +493,10 @@ impl LayoutSolver {
 
     pub fn get_output_flags(&self) -> u32 {
         self.frame.output_flags
+    }
+
+    pub fn get_redraw_at_us(&self) -> u64 {
+        self.frame.redraw_at_us
     }
 
     pub fn get_requested_focus(&self) -> u64 {

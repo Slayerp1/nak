@@ -145,6 +145,25 @@ pub(crate) fn counted_output_loop_image(iterations: u32, output_flags: u32) -> V
     sign_code(&[&assemble_counted_loop(iterations)[..], &request].concat())
 }
 
+pub(crate) fn build_timed_redraw_image(output_flags: u32, redraw_at_us: u64) -> Vec<u8> {
+    let flags = offset_of!(FrameContext, output_flags) as i32;
+    let redraw_at = offset_of!(FrameContext, redraw_at_us) as i32;
+    let words = [
+        (output_flags, flags),
+        (redraw_at_us as u32, redraw_at),
+        ((redraw_at_us >> 32) as u32, redraw_at + 4),
+    ];
+    let code: Vec<u32> = words
+        .into_iter()
+        .flat_map(|(value, offset)| {
+            let [upper, lower] = li(T1, value);
+            [upper, lower, s(SW, A0, T1, offset)]
+        })
+        .chain([ret()])
+        .collect();
+    sign_code(&code)
+}
+
 pub(crate) fn build_panic_image() -> Vec<u8> {
     sign_code(&[UNIMP])
 }

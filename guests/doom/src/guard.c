@@ -93,6 +93,12 @@ void exit(int status)
 
 void nak_doom_create(void) { doomgeneric_Create(1, arguments); }
 void nak_doom_read_tic(void) { nak_doom_tic = I_GetTime(); }
+
+int nak_doom_calculate_tic_wait_ms(void)
+{
+    unsigned next_tic_ms = (((unsigned)I_GetTime() + 1) * 1000 + TICRATE - 1) / TICRATE;
+    return (int)(next_tic_ms - (unsigned)I_GetTimeMS());
+}
 void nak_doom_start_wipe(void) { wipe_StartScreen(0, 0, SCREENWIDTH, SCREENHEIGHT); }
 void nak_doom_end_wipe(void) { wipe_EndScreen(0, 0, SCREENWIDTH, SCREENHEIGHT); }
 void nak_doom_step_wipe(void) { nak_doom_wipe_done = wipe_ScreenWipe(wipe_Melt, 0, 0, SCREENWIDTH, SCREENHEIGHT, 1); }

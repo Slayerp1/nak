@@ -397,7 +397,10 @@ pub struct FrameContext {
     /// Counts only the text written down from the top of the Frame Arena.
     pub frame_bytes_used: u32,
     pub reserved_out0: u32,
-    pub reserved_out1: [u64; 2],
+    /// 0 asks for no timed redraw. Any other value asks the Host to call `render()` again once `timestamp_us` has reached it.
+    /// `FRAME_OUTPUT_REQUEST_REDRAW` asks for the next frame and wins when both are set. Every input on the list of `scroll_y` still runs `render()` earlier, and the time written in that frame replaces this one.
+    pub redraw_at_us: u64,
+    pub reserved_out1: u64,
     /// The id of a text input of this frame that asks for the focus, or 0. The Host moves the focus to it in the active View when neither the address bar nor the capture holds the keys.
     pub requested_focus: u64,
     pub reserved_out2: [u64; 3],
@@ -563,7 +566,8 @@ const _: () = {
     assert!(offset_of!(FrameContext, element_count) == 132);
     assert!(offset_of!(FrameContext, frame_bytes_used) == 136);
     assert!(offset_of!(FrameContext, reserved_out0) == 140);
-    assert!(offset_of!(FrameContext, reserved_out1) == 144);
+    assert!(offset_of!(FrameContext, redraw_at_us) == 144);
+    assert!(offset_of!(FrameContext, reserved_out1) == 152);
     assert!(offset_of!(FrameContext, requested_focus) == 160);
     assert!(offset_of!(FrameContext, reserved_out2) == 168);
     assert!(offset_of!(FrameContext, typed) == 192);

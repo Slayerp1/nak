@@ -153,6 +153,7 @@ unsafe extern "C" {
     fn nak_doom_guard(call: unsafe extern "C" fn()) -> c_int;
     fn nak_doom_create();
     fn nak_doom_read_tic();
+    fn nak_doom_calculate_tic_wait_ms() -> c_int;
     fn nak_doom_start_wipe();
     fn nak_doom_end_wipe();
     fn nak_doom_step_wipe();
@@ -270,7 +271,13 @@ fn render(ui: &mut Ui, frame: &FrameContext) {
         .record_frames(frame.timestamp_us, drawn_frames);
     write_page(ui, frame, game);
     if game.stop.is_none() {
-        ui.request_redraw();
+        if game.timedemo.is_some() || game.owes_display {
+            ui.request_redraw();
+        } else {
+            // @INVARIANT The floor keeps the pane waking once the u32 clock of I_GetTime wraps after 34 hours of play
+            let wait_ms = unsafe { nak_doom_calculate_tic_wait_ms() }.max(1) as u64;
+            ui.request_redraw_at(frame.timestamp_us + wait_ms * 1000);
+        }
         if frame.hot_id != TIMEDEMO_BUTTON {
             ui.request_capture();
         }

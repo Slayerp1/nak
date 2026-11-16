@@ -49,12 +49,8 @@ impl<'a> Atlas<'a> {
         }
     }
 
-    pub fn new_empty() -> Atlas<'static> {
-        Atlas::new(&mut [], PIXELS.len() as u32)
-    }
-
-    pub fn mark(&self) -> u32 {
-        self.cursor
+    pub fn get_used_bytes(&self) -> usize {
+        self.cursor as usize
     }
 
     pub fn alloc_rgba_aligned(&mut self, rgba_bytes: &[u8]) -> Option<u32> {
@@ -68,7 +64,10 @@ impl<'a> Atlas<'a> {
     }
 }
 
-impl FontAtlas for Atlas<'_> {
+/// The glyph metrics baked into the binary, which every solve measures text with.
+pub struct BakedAtlas;
+
+impl FontAtlas for BakedAtlas {
     fn glyph_metrics(&self, ch: char, font_size: u16, subpixel_phase: u8) -> GlyphMetrics {
         let entry_index = (snap_size_index(font_size) * SLOT_COUNT + calculate_slot(ch))
             * PHASE_COUNT
@@ -173,7 +172,7 @@ mod tests {
                 "{phases:?} differ in advance"
             );
         }
-        let atlas = Atlas::new_empty();
+        let atlas = BakedAtlas;
         for font_size in FONT_SIZES {
             for phase in 0..PHASE_COUNT as u8 {
                 let space = atlas.glyph_metrics(' ', font_size, phase);
@@ -187,7 +186,7 @@ mod tests {
 
     #[test]
     fn codepoints_outside_the_charset_and_holes_in_the_greek_block_render_the_notdef_tofu() {
-        let atlas = Atlas::new_empty();
+        let atlas = BakedAtlas;
         for (size_index, font_size) in FONT_SIZES.into_iter().enumerate() {
             for phase in 0..PHASE_COUNT {
                 let notdef = get_entry(size_index, SLOT_NOTDEF, phase);
@@ -212,13 +211,13 @@ mod tests {
 
     #[test]
     fn ascent_and_line_height_at_16_px_round_the_font_line_metrics() {
-        let atlas = Atlas::new_empty();
+        let atlas = BakedAtlas;
         assert_eq!((atlas.ascent(16), atlas.line_height(16)), (16, 19));
     }
 
     #[test]
     fn phase_3_of_h_moves_its_ink_three_quarters_of_a_pixel_right_and_keeps_its_coverage() {
-        let atlas = Atlas::new_empty();
+        let atlas = BakedAtlas;
         let phase_0 = atlas.glyph_metrics('H', 16, 0);
         let phase_3 = atlas.glyph_metrics('H', 16, 3);
         let coverage_0 = f64::from(calculate_coverage(phase_0));
@@ -236,7 +235,7 @@ mod tests {
 
     #[test]
     fn the_icons_keep_their_ink_inside_the_one_em_icon_box() {
-        let atlas = Atlas::new_empty();
+        let atlas = BakedAtlas;
         for icon in [
             ICON_CLOSE,
             ICON_MENU,
@@ -267,8 +266,8 @@ mod tests {
     #[test]
     fn rgba_allocations_land_word_aligned_after_the_baked_pixels_and_fail_past_the_dynamic_slot() {
         assert!(PIXELS.len().is_multiple_of(ATLAS_WORD_BYTES));
-        assert_eq!(Atlas::new_empty().alloc_rgba_aligned(&[0; 4]), None);
         let base = PIXELS.len() as u32;
+        assert_eq!(Atlas::new(&mut [], base).alloc_rgba_aligned(&[0; 4]), None);
         let mut dynamic = [0u8; 64];
         let mut atlas = Atlas::new(&mut dynamic, base);
         assert_eq!(atlas.alloc_rgba_aligned(&[1; 5]), Some(base));

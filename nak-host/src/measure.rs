@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 
-use crate::atlas::Atlas;
-use crate::layout::{CapturedFrame, ClipRect, LayoutSolver};
+use crate::atlas::BakedAtlas;
+use crate::layout::{ClipRect, LayoutSolver};
 use crate::os_startup::StartupTimer;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
 use crate::renderer::{RING_SLOT_BYTES, VulkanBase};
@@ -135,14 +135,11 @@ fn capture_dashboard() -> CapturedDashboard {
 
 fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
     let CapturedDashboard { mut solver, .. } = capture_dashboard();
-    let atlas = Atlas::new_empty();
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let view_rect = ClipRect::from_viewport(0, 0, view_w, VIEW_H);
     let elements = solver.elements().len();
-    let mut spare_frame = CapturedFrame::default();
     let mut solve = |scroll_y| {
-        solver.swap_frame(&mut spare_frame);
-        solver.swap_frame(&mut spare_frame);
+        solver.forget_solve();
         solver.solve(
             view_rect,
             scroll_y,
@@ -150,7 +147,7 @@ fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
             -1,
             None,
             None,
-            &atlas,
+            &BakedAtlas,
             &mut primitives,
         )
     };
@@ -171,7 +168,6 @@ fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
 
 fn measure_dashboard_solve_again(name: &str, view_widths: [i32; 2], scroll_shares: [i32; 2]) {
     let CapturedDashboard { mut solver, .. } = capture_dashboard();
-    let atlas = Atlas::new_empty();
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let elements = solver.elements().len();
     let mut solve = |state: usize, scroll_y| {
@@ -183,7 +179,7 @@ fn measure_dashboard_solve_again(name: &str, view_widths: [i32; 2], scroll_share
             -1,
             None,
             None,
-            &atlas,
+            &BakedAtlas,
             &mut primitives,
         )
     };
@@ -336,10 +332,8 @@ fn measure_paste_into_a_text_area() {
     let focus = Some(edit.to_focused_field(notes.id));
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
-    let mut spare_frame = CapturedFrame::default();
     measure("Passes 1..4 with a full text area", "byte", || {
-        solver.swap_frame(&mut spare_frame);
-        solver.swap_frame(&mut spare_frame);
+        solver.forget_solve();
         solver.solve(
             view_rect,
             0,
@@ -347,7 +341,7 @@ fn measure_paste_into_a_text_area() {
             -1,
             None,
             focus,
-            &Atlas::new_empty(),
+            &BakedAtlas,
             &mut primitives,
         );
         bytes
@@ -430,7 +424,7 @@ fn measure_dashboard_draw_on_the_gpu() {
         -1,
         None,
         None,
-        &Atlas::new_empty(),
+        &BakedAtlas,
         &mut primitives,
     );
     let count = solved.emitted_primitives;
@@ -473,15 +467,13 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
     let Some(samples) = prepare_samples("dashboard frame") else {
         return;
     };
-    let mut spare_frame = CapturedFrame::default();
     let mut measure_frame = |memory: &str, base: &mut VulkanBase| {
         let mut solve_times = Vec::new();
         let mut count = 0;
         let mut draw_times = base
             .time_offscreen_draws(DRAW_SLOT, DRAW_EXTENT, samples as u32 + 1, |slot| {
                 for _ in 0..=samples {
-                    solver.swap_frame(&mut spare_frame);
-                    solver.swap_frame(&mut spare_frame);
+                    solver.forget_solve();
                     let started = Instant::now();
                     let solved = solver.solve(
                         view_rect,
@@ -490,7 +482,7 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
                         -1,
                         None,
                         None,
-                        &Atlas::new_empty(),
+                        &BakedAtlas,
                         &mut *slot.primitives,
                     );
                     solve_times.push(started.elapsed());
@@ -527,9 +519,8 @@ fn measure_dashboard_solve_cache() {
     let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
     let narrower_rect = ClipRect::from_viewport(0, 0, VIEW_W - 1, VIEW_H);
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
-    let mut solve = |view: &mut View, view_rect, mouse_x| {
-        view.solve(view_rect, mouse_x, -1, &Atlas::new_empty(), &mut primitives)
-    };
+    let mut solve =
+        |view: &mut View, view_rect, mouse_x| view.solve(view_rect, mouse_x, -1, &mut primitives);
     let solved = solve(&mut view, view_rect, -1);
     println!(
         "dashboard solve cache: {elements} elements, {} primitives kept, {} bytes",

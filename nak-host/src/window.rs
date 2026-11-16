@@ -431,6 +431,8 @@ impl App {
             window.set_ime_allowed(false);
             window.set_ime_allowed(focus.is_some());
             self.ime_focus = focus;
+            // Wayland text-input-v3 drops the cursor rectangle on enable, so the caret is sent again even where it did not move
+            self.ime_caret = None;
         }
         let caret = self.shell.find_ime_caret();
         if let Some(rect) = caret.filter(|_| caret != self.ime_caret) {

@@ -12,7 +12,7 @@ use std::time::Duration;
 use ash::vk;
 use nakd::{IO_TIMEOUT, MAX_ACTIVE_CONNECTIONS, Server};
 
-use crate::atlas::{Atlas, PIXELS};
+use crate::atlas::{Atlas, BakedAtlas, PIXELS};
 use crate::fetch::tests::parse_link;
 use crate::fetch::{LoadPayload, LoadResult, RemoteAddress};
 use crate::layout::tests::PRIMITIVE_CAPACITY;
@@ -289,7 +289,7 @@ fn solve_view(solver: &mut LayoutSolver, view_rect: ClipRect, scroll_y: i32) -> 
         0,
         None,
         None,
-        &Atlas::new_empty(),
+        &BakedAtlas,
         &mut primitives,
     )
 }
@@ -367,7 +367,7 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
 
     let frame = render_frame(&mut instance, &mut solver, viewport);
     assert_eq!(frame.output_flags, 0);
-    let atlas = Atlas::new_empty();
+    let atlas = BakedAtlas;
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 800, 600),
@@ -512,7 +512,6 @@ fn hello_served_by_nakd_loads_verified_over_nak_and_lays_out_its_frame() {
         ClipRect::from_viewport(0, 0, 800, 600),
         -1,
         -1,
-        &Atlas::new_empty(),
         &mut primitives,
     );
     assert!(solved.emitted_primitives > 0);
@@ -894,7 +893,7 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
         ..FrameContext::default()
     };
     render_frame(&mut instance, &mut solver, viewport);
-    let atlas = Atlas::new_empty();
+    let atlas = BakedAtlas;
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 800, 600),
@@ -985,7 +984,7 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
                 0,
                 None,
                 None,
-                &atlas,
+                &BakedAtlas,
                 &mut primitives,
             );
             let texel_bytes: Vec<u8> = PICTURE_TEXELS

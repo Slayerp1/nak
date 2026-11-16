@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use crate::atlas::Atlas;
+use crate::atlas::{Atlas, BakedAtlas};
 use crate::fetch::{
     FetchedBody, LoadError, LoadResult, LoadTimings, RemoteAddress, WakeProxy, is_nak_address,
     spawn_fetch,
@@ -369,8 +369,9 @@ impl View {
         };
         let x = x.or(edit.get_desired_x());
         let caret = edit.get_caret();
-        let atlas = Atlas::new_empty();
-        let target = self.solver.find_field_byte(*id, caret, step, x, &atlas);
+        let target = self
+            .solver
+            .find_field_byte(*id, caret, step, x, &BakedAtlas);
         let Some(CaretTarget { byte, x }) = target else {
             return false;
         };
@@ -400,10 +401,13 @@ impl View {
         };
         let unit = pressed_unit.unwrap_or(field.edit.get_selection_unit());
         let picks_glyph_cell = unit != TextUnit::Char;
-        let atlas = Atlas::new_empty();
-        let byte =
-            self.solver
-                .hit_test_input_byte(field.id, mouse_x, mouse_y, picks_glyph_cell, &atlas);
+        let byte = self.solver.hit_test_input_byte(
+            field.id,
+            mouse_x,
+            mouse_y,
+            picks_glyph_cell,
+            &BakedAtlas,
+        );
         if let Some(byte) = byte {
             field.edit.place_caret_by_unit(byte, pressed_unit);
         }
@@ -587,7 +591,6 @@ impl View {
         view_rect: ClipRect,
         mouse_x: i32,
         mouse_y: i32,
-        atlas: &Atlas,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         // @INVARIANT A solve into an empty slice draws nothing, so the frame stays unsolved and a guest that asks for redraw waits until the frame is drawn
@@ -628,13 +631,13 @@ impl View {
                     self.solve_cache.result.emitted_primitives,
                     GpuPrimitive::default(),
                 );
-                let solved = self.run_solver(key, pointer, atlas, &mut kept);
+                let solved = self.run_solver(key, pointer, &mut kept);
                 kept.truncate(solved.emitted_primitives);
                 out_primitives[..kept.len()].copy_from_slice(&kept);
                 self.solve_cache.primitives = kept;
                 solved
             } else {
-                self.run_solver(key, pointer, atlas, out_primitives)
+                self.run_solver(key, pointer, out_primitives)
             };
             // @INVARIANT A solve into an empty slice emits and counts no primitive, so its result is never kept
             let is_kept = !out_primitives.is_empty() && !has_preedit;
@@ -904,7 +907,6 @@ impl View {
         &mut self,
         key: SolveKey,
         [mouse_x, mouse_y]: [i32; 2],
-        atlas: &Atlas,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         if let Some(field) = &self.input.field_edit {
@@ -917,7 +919,7 @@ impl View {
             mouse_y,
             key.selection,
             key.focused_field,
-            atlas,
+            &BakedAtlas,
             out_primitives,
         )
     }
@@ -1669,7 +1671,7 @@ mod tests {
             let mut view = View::from_page(page);
             view.render(FrameContext::default(), &mut timings);
             let view_rect = ClipRect::from_viewport(0, 72, 1280, view_h);
-            view.solve(view_rect, -1, -1, &Atlas::new_empty(), &mut []);
+            view.solve(view_rect, -1, -1, &mut []);
             view.scroll_by(-1_000_000);
             view
         };
@@ -1687,7 +1689,7 @@ mod tests {
             let mut view = View::from_page(page);
             view.render(FrameContext::default(), &mut timings);
             let view_rect = ClipRect::from_viewport(0, 72, 1280, view_h);
-            view.solve(view_rect, -1, -1, &Atlas::new_empty(), &mut []);
+            view.solve(view_rect, -1, -1, &mut []);
             view
         };
         assert_eq!(
@@ -1855,13 +1857,7 @@ mod tests {
         };
         let wide = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), CACHE_VIEW_H.into());
         view.render(viewport, &mut FrameTimings::default());
-        view.solve(
-            wide,
-            NO_POINTER[0],
-            NO_POINTER[1],
-            &Atlas::new_empty(),
-            &mut [],
-        );
+        view.solve(wide, NO_POINTER[0], NO_POINTER[1], &mut []);
         view.scroll_by(-1_000_000);
         let element = view
             .solver
@@ -2003,13 +1999,7 @@ mod tests {
         let mut atlas_slot = vec![0u8; SOLVE_ATLAS_BYTES];
         let mut primitives = vec![GpuPrimitive::default(); capacity];
         let [mouse_x, mouse_y] = pointer;
-        let solved = view.solve(
-            view_rect,
-            mouse_x,
-            mouse_y,
-            &Atlas::new_empty(),
-            &mut primitives,
-        );
+        let solved = view.solve(view_rect, mouse_x, mouse_y, &mut primitives);
         let dropped = view.place_images(
             &mut Atlas::new(&mut atlas_slot, atlas_base),
             &mut primitives,
@@ -2017,7 +2007,7 @@ mod tests {
         let cached_nodes = collect_solved_nodes(&view.solver);
         let mut full_slot = vec![0u8; SOLVE_ATLAS_BYTES];
         let mut full = vec![GpuPrimitive::default(); capacity];
-        let reference = view.run_solver(key, pointer, &Atlas::new_empty(), &mut full);
+        let reference = view.run_solver(key, pointer, &mut full);
         let full_dropped =
             view.place_images(&mut Atlas::new(&mut full_slot, atlas_base), &mut full);
         assert_eq!(solved, reference);

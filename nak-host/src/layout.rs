@@ -549,10 +549,7 @@ impl LayoutSolver {
 
     pub fn clear(&mut self) {
         self.frame.clear();
-        self.solved_node_count = 0;
-        self.intrinsic.clear();
-        self.composed = None;
-        self.image_placements.clear();
+        self.forget_solve();
     }
 
     pub fn begin_host_frame(&mut self, hot_id: u64, clicked_id: u64) -> Ui<&mut LayoutSolver> {
@@ -567,12 +564,18 @@ impl LayoutSolver {
 
     pub fn swap_frame(&mut self, frame: &mut CapturedFrame) {
         mem::swap(&mut self.frame, frame);
+        self.forget_solve();
+    }
+
+    /// Leaves the frame unsolved, so the next `solve` runs Pass 1 again and no reader finds the nodes, the field or the caret of the solve before.
+    pub(crate) fn forget_solve(&mut self) {
         self.solved_node_count = 0;
         self.intrinsic.clear();
         self.composed = None;
         self.image_placements.clear();
-        // @INVARIANT The lines of a field cut the text of the frame they were solved in, so a new snapshot drops the solved field
+        // @INVARIANT The lines of a field cut the text of the frame they were solved in, so a frame left unsolved drops the solved field and its caret
         self.solved_field = None;
+        self.solved_caret = None;
     }
 
     /// Executes Passes 2, 3 and 4 over the validated snapshot, after Pass 1 when the frame is new or a preedit is composed now or was in the last solve, in `O(N)` time with zero heap
@@ -1358,13 +1361,11 @@ impl LayoutSolver {
             // @INVARIANT A wrapping text or a text input that expands takes its width from the parent, so a long text never widens the row it sits in
             let fills_width =
                 (flags & LAYOUT_EXPAND_W) != 0 && (flags & (LAYOUT_WRAP | LAYOUT_TEXT_INPUT)) != 0;
-            let measures_width = elem.width == 0
-                && elem.text_len > 0
-                && !fills_width
-                && (flags & LAYOUT_RGBA_BUFFER) == 0;
-            let counts_lines = elem.height == 0
-                && (flags & (LAYOUT_RGBA_BUFFER | LAYOUT_WRAP)) == 0
-                && (elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0);
+            let has_text = elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0;
+            let measures_width =
+                elem.width == 0 && has_text && !fills_width && (flags & LAYOUT_RGBA_BUFFER) == 0;
+            let counts_lines =
+                elem.height == 0 && has_text && (flags & (LAYOUT_RGBA_BUFFER | LAYOUT_WRAP)) == 0;
             let text = if measures_width || counts_lines {
                 let text = self.get_element_text(i);
                 measure_unwrapped_text(atlas, text, elem.font_size, measures_width)
@@ -2212,12 +2213,10 @@ pub(crate) mod tests {
         let viewport = ClipRect::from_viewport(0, 0, 1000, 60_000);
         let atlas = DeterministicAtlas;
         let mut prims = vec![GpuPrimitive::default(); 200_000];
-        let mut spare_frame = CapturedFrame::default();
         measure(name, "primitive", || {
             let mut emitted = 0;
             for _ in 0..MEASURED_FRAMES {
-                solver.swap_frame(&mut spare_frame);
-                solver.swap_frame(&mut spare_frame);
+                solver.forget_solve();
                 emitted += solver
                     .solve(viewport, 0, -1, -1, selection, None, &atlas, &mut prims)
                     .emitted_primitives as u64;
@@ -3690,42 +3689,53 @@ pub(crate) mod tests {
         );
     }
 
-    // Catches a solve that composes a preedit with the widths of the solve before it, and a solve after a preedit that keeps the widths of the composed text.
+    // Catches a solve that composes a preedit with the widths of the solve before it, a solve after a preedit that keeps the widths of the composed text, and an empty field sized by its text that squeezes a preedit into the width of its caret.
     #[test]
     fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
-        let build_field_row = |solver: &mut LayoutSolver| {
+        let build_field_row = |solver: &mut LayoutSolver, text: &str| {
             let mut ui = solver.begin_host_frame(0, 0);
             let field = Style::new().id(FIELD).font(14).pad(4);
             ui.container(Style::new().col(), |ui| {
                 ui.container(Style::new().row().gap(8).bg(HOST_ROOT_BG), |ui| {
-                    ui.text_field_copy(field.text_color(HOST_TEXT_COLOR), "abc");
+                    ui.text_field_copy(field.text_color(HOST_TEXT_COLOR), text);
                     ui.node(Style::new().w(20).h(10).bg(HOST_ROOT_BG));
                 });
             });
         };
-        let mut kept = LayoutSolver::new();
-        build_field_row(&mut kept);
         let atlas = DeterministicAtlas;
         let viewport = ClipRect::from_viewport(0, 0, 400, 300);
-        let focus = FocusedField {
+        let focus_at = |caret| FocusedField {
             id: FIELD,
-            caret: 3,
-            anchor: 3,
+            caret,
+            anchor: caret,
             scroll_x: 0,
             scroll_y: 0,
             follows_caret: true,
         };
+        let mut kept = LayoutSolver::new();
+        build_field_row(&mut kept, "abc");
         for preedit in ["", "xyz", ""] {
             assert_solves_like_a_new_solver(
                 &mut kept,
-                build_field_row,
+                |solver| build_field_row(solver, "abc"),
                 PRIMITIVE_CAPACITY,
                 |solver, prims| {
                     solver.set_preedit(preedit);
-                    solver.solve(viewport, 0, -1, -1, None, Some(focus), &atlas, prims)
+                    solver.solve(viewport, 0, -1, -1, None, Some(focus_at(3)), &atlas, prims)
                 },
             );
         }
+
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let mut solve_field_w = |text: &str, preedit| {
+            let mut solver = LayoutSolver::new();
+            build_field_row(&mut solver, text);
+            solver.set_preedit(preedit);
+            let focus = Some(focus_at(text.len()));
+            solver.solve(viewport, 0, -1, -1, None, focus, &atlas, &mut prims);
+            solver.get_node_rect(2).w
+        };
+        assert_eq!(solve_field_w("", "xyz"), solve_field_w("xyz", ""));
     }
 
     #[test]
@@ -3753,11 +3763,9 @@ pub(crate) mod tests {
         arena.capture(&mut solver, &elements, 0).unwrap();
         let atlas = DeterministicAtlas;
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-        let mut spare_frame = CapturedFrame::default();
         measure("layout Passes 1..4, 10,000 cards", "element", || {
             for _ in 0..MEASURED_FRAMES {
-                solver.swap_frame(&mut spare_frame);
-                solver.swap_frame(&mut spare_frame);
+                solver.forget_solve();
                 solver.solve(
                     ClipRect::from_viewport(0, 0, 1000, 800),
                     400_000,

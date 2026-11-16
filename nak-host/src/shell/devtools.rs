@@ -620,7 +620,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::atlas::Atlas;
+    use crate::atlas::BakedAtlas;
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
 
@@ -780,7 +780,7 @@ mod tests {
         let page = &mut tab.views[1];
         page.render(FrameContext::default(), &mut FrameTimings::default());
         let page_rect = ClipRect::from_viewport(0, 0, 600, 400);
-        page.solve(page_rect, -1, -1, &Atlas::new_empty(), &mut []);
+        page.solve(page_rect, -1, -1, &mut []);
         tab.active_view = 0;
         let inspected = Some(InspectedElement {
             serial: 0,
@@ -815,7 +815,7 @@ mod tests {
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0, 0);
             write_devtools(&mut ui, &devtools, &tab, inspected);
-            solver.solve(window, 0, -1, -1, None, None, &Atlas::new_empty(), &mut []);
+            solver.solve(window, 0, -1, -1, None, None, &BakedAtlas, &mut []);
             let panel = solver.get_node_rect(0);
             let padding = i32::from(DEVTOOLS_PADDING);
             for index in 1..solver.count_solved_nodes() {

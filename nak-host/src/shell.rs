@@ -16,7 +16,7 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
 
-use crate::atlas::Atlas;
+use crate::atlas::{Atlas, BakedAtlas};
 use crate::fetch::{LoadPayload, LoadResult, RemoteAddress, WakeProxy};
 use crate::layout::{
     ClipRect, FocusedField, FontAtlas, LayoutSolveResult, LayoutSolver, TextPos, TextSelection,
@@ -222,7 +222,7 @@ impl Shell {
             auto_scrolled_at: None,
             has_auto_scrolled: false,
             divider_stepped_at: None,
-            scroll_line_px: Atlas::new_empty().line_height(SCROLL_FONT_PX) as f32,
+            scroll_line_px: BakedAtlas.line_height(SCROLL_FONT_PX) as f32,
             load_sender,
             loads,
             workers: RenderWorkers::new(Arc::clone(&wake)),
@@ -443,7 +443,7 @@ impl Shell {
         timings.shell_us = rerun_us + calculate_elapsed_us(shell_started);
         timings.total_primitives = total_primitives;
         timings.dropped_primitives = view_dropped + shell_solved.dropped_primitives;
-        timings.atlas_used_bytes = atlas.mark() as usize;
+        timings.atlas_used_bytes = atlas.get_used_bytes();
         timings.atlas_slot_bytes = slot.atlas_dynamic.len();
         ShellFrame {
             primitive_count: total_primitives,
@@ -1101,7 +1101,7 @@ impl Shell {
         primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         let solve_started = Instant::now();
-        let mut solved = self.solve_view(index, view_rect, has_pointer, atlas, primitives);
+        let mut solved = self.solve_view(index, view_rect, has_pointer, primitives);
         let mut solve_us = calculate_elapsed_us(solve_started);
         let view = self.get_view_mut(index);
         if solved.hot_id != view.input.hot_id && view.is_running() && !view.is_in_flight() {
@@ -1112,7 +1112,7 @@ impl Shell {
             }
             if !self.get_view(index).is_in_flight() {
                 let solve_started = Instant::now();
-                solved = self.solve_view(index, view_rect, has_pointer, atlas, primitives);
+                solved = self.solve_view(index, view_rect, has_pointer, primitives);
                 solve_us += calculate_elapsed_us(solve_started);
             }
         }
@@ -1279,7 +1279,6 @@ impl Shell {
         index: usize,
         view_rect: ClipRect,
         has_pointer: bool,
-        atlas: &Atlas,
         primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         let [mouse_x, mouse_y] = if has_pointer {
@@ -1288,7 +1287,7 @@ impl Shell {
             [NO_POINTER, NO_POINTER]
         };
         self.get_view_mut(index)
-            .solve(view_rect, mouse_x.into(), mouse_y.into(), atlas, primitives)
+            .solve(view_rect, mouse_x.into(), mouse_y.into(), primitives)
     }
 
     // @INVARIANT A job adopted outside the frame loop leaves no solved node until the next solve, so a click, a caret or a selection placed before that frame solves the pane first
@@ -1297,7 +1296,7 @@ impl Shell {
         if view.get_solver().count_solved_nodes() < view.count_elements() {
             let view_rect = self.calculate_view_rects()[index];
             let has_pointer = self.pointer_view == Some(index);
-            self.solve_view(index, view_rect, has_pointer, &Atlas::new_empty(), &mut []);
+            self.solve_view(index, view_rect, has_pointer, &mut []);
         }
     }
 
@@ -1328,7 +1327,7 @@ impl Shell {
             self.input.mouse_y.into(),
             self.shell_selection,
             focused_address,
-            &Atlas::new_empty(),
+            &BakedAtlas,
             out_primitives,
         );
         let scroll = self.shell_solver.get_field_scroll();
@@ -1339,7 +1338,6 @@ impl Shell {
     }
 
     fn build_shell_ui(&mut self, window_w: u32, clicked_id: u64) {
-        let atlas = Atlas::new_empty();
         let view_rects = self.calculate_view_rects();
         let revealed_view = self.revealed_view;
         let tabs = &self.tabs;
@@ -1368,7 +1366,7 @@ impl Shell {
             _ => None,
         };
         let capture_hint_w = self.has_capture().then(|| {
-            measure_text_width(&atlas, CAPTURE_HINT, BADGE_FONT_SIZE) as u32
+            measure_text_width(&BakedAtlas, CAPTURE_HINT, BADGE_FONT_SIZE) as u32
                 + 2 * u32::from(BADGE_PADDING_X)
         });
         let strip = calculate_tab_strip(window_w, tabs.len(), capture_hint_w);
@@ -1404,7 +1402,7 @@ impl Shell {
                         let dot_color = pick_trust_color(tab, theme);
                         let label_width =
                             calculate_pill_label_width(width, is_active, dot_color.is_some());
-                        let title = fit_pill_title(&atlas, format_tab_title(tab), label_width);
+                        let title = fit_pill_title(format_tab_title(tab), label_width);
                         ui.tab_pill(
                             id_idx(TAB_ID_NAME, tab.serial),
                             id_idx(TAB_CLOSE_ID_NAME, tab.serial),
@@ -1616,10 +1614,15 @@ impl Shell {
             }
             self.solve_view_hit_test(index);
             let clicked_id = self.find_view_hot_id(index, true);
-            self.get_view_mut(index).input.pending_click = Some(clicked_id);
-            self.focus_field(index, clicked_id);
-            // @INVARIANT Leaving an edited field renders a new frame and clears the solve again, so the pane solves here too before the caret or selection is placed
-            self.solve_view_hit_test(index);
+            let view = self.get_view_mut(index);
+            view.input.pending_click = Some(clicked_id);
+            let focused_id = view.input.field_edit.as_ref().map_or(0, |field| field.id);
+            if focused_id != clicked_id {
+                // @INVARIANT Leaving an edited field renders a new frame and clears the solve again, so the pane solves with no field in focus before the pressed field takes the focus and keeps the scroll it was drawn with
+                self.focus_field(index, 0);
+                self.solve_view_hit_test(index);
+                self.get_view_mut(index).focus_field(clicked_id);
+            }
             let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
             let pressed_unit = (!self.modifiers.shift_key()).then_some(unit);
             let view = self.get_view_mut(index);
@@ -2073,7 +2076,7 @@ impl Shell {
             self.input.mouse_x.into(),
             self.input.mouse_y.into(),
             unit != TextUnit::Char,
-            &Atlas::new_empty(),
+            &BakedAtlas,
         ) else {
             return false;
         };
@@ -2096,7 +2099,6 @@ impl Shell {
         };
         let mouse_x = i32::from(self.input.mouse_x);
         let mouse_y = i32::from(self.input.mouse_y);
-        let atlas = Atlas::new_empty();
         let extends_selection = origin.is_some();
         let picks_glyph_cell = unit != TextUnit::Char;
         let Some(hit) = solver.hit_test_text_pos(
@@ -2104,7 +2106,7 @@ impl Shell {
             mouse_y,
             extends_selection,
             picks_glyph_cell,
-            &atlas,
+            &BakedAtlas,
         ) else {
             return false;
         };
@@ -2557,16 +2559,18 @@ fn format_tab_title(tab: &Tab) -> Cow<'_, str> {
     ))
 }
 
-fn fit_pill_title<'a>(atlas: &Atlas, title: Cow<'a, str>, width: u16) -> Cow<'a, str> {
+fn fit_pill_title<'a>(title: Cow<'a, str>, width: u16) -> Cow<'a, str> {
     let width = i32::from(width);
-    if measure_text_width(atlas, &title, PILL_FONT_SIZE) <= width {
+    if measure_text_width(&BakedAtlas, &title, PILL_FONT_SIZE) <= width {
         return title;
     }
-    let room = width - measure_text_width(atlas, PILL_TITLE_CUT, PILL_FONT_SIZE);
+    let room = width - measure_text_width(&BakedAtlas, PILL_TITLE_CUT, PILL_FONT_SIZE);
     let end = title
         .char_indices()
         .map(|(index, _)| index)
-        .take_while(|&index| measure_text_width(atlas, &title[..index], PILL_FONT_SIZE) <= room)
+        .take_while(|&index| {
+            measure_text_width(&BakedAtlas, &title[..index], PILL_FONT_SIZE) <= room
+        })
         .last()
         .unwrap_or(0);
     Cow::Owned(format!("{}{PILL_TITLE_CUT}", title[..end].trim_end()))
@@ -3019,10 +3023,7 @@ mod tests {
         let mut view_primitives = 0;
         for (index, rect) in rects.iter().enumerate() {
             let mut scratch = vec![GpuPrimitive::default(); 1024];
-            let solved =
-                shell
-                    .get_view_mut(index)
-                    .solve(*rect, -1, -1, &Atlas::new_empty(), &mut scratch);
+            let solved = shell.get_view_mut(index).solve(*rect, -1, -1, &mut scratch);
             assert!(solved.emitted_primitives > 0);
             let pane = &primitives[view_primitives..view_primitives + solved.emitted_primitives];
             assert!(pane.iter().all(|primitive| {
@@ -3421,7 +3422,7 @@ mod tests {
         let font_size = solver.elements()[index].font_size;
         let x_before = |pattern: &str| {
             let byte = text.find(pattern).unwrap();
-            rect.x + measure_text_width(&Atlas::new_empty(), &text[..byte], font_size)
+            rect.x + measure_text_width(&BakedAtlas, &text[..byte], font_size)
         };
         let on_period = x_before("com/") - 1;
         let on_project = x_before("roject") + 1;
@@ -3469,7 +3470,7 @@ mod tests {
         let rect = solver.get_node_rect(index.unwrap());
         let x_before = |pattern: &str| {
             let before = &text[..text.find(pattern).unwrap()];
-            let width = measure_text_width(&Atlas::new_empty(), before, element.font_size);
+            let width = measure_text_width(&BakedAtlas, before, element.font_size);
             rect.x + i32::from(element.padding[3]) + width
         };
         let on_about = x_before(":") - 1;
@@ -3942,21 +3943,32 @@ mod tests {
         assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0)));
     }
 
-    // Catches a press on a field while another field holds text the guest has not seen, which hands the text over in a render that clears the solve and so leaves the pressed field with all of its text selected and no caret where it was pressed.
+    // Catches a press on a field while another field holds text the guest has not seen, which hands the text over in a render that clears the solve, so the pressed field keeps all of its text selected with no caret, or scrolls to the end of its text before the caret lands under the pointer.
     #[test]
     fn a_press_on_a_field_while_another_holds_unsent_text_places_the_caret_under_the_pointer() {
         let files = GuestFiles::write("press_past_unsent", 1);
         let mut shell = open_workspace_guest(&files, "showcase");
         let mut buffers = FrameBuffers::new();
         buffers.draw(&mut shell);
-        let [first, second] = [0, 1].map(|index| id_idx(FIELD_ID_NAME, index));
-        click_view_element(&mut shell, &mut buffers, second);
-        shell.apply_ime(&Ime::Commit("abcd".to_owned()));
+        let first = id_idx(FIELD_ID_NAME, 0);
+        click_view_element(&mut shell, &mut buffers, NOTES);
+        shell.apply_ime(&Ime::Commit(
+            "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl".to_owned(),
+        ));
         click_view_element(&mut shell, &mut buffers, first);
         shell.apply_ime(&Ime::Commit("x".to_owned()));
-        press_view_element(&mut shell, second);
+        let view = shell.get_view(0);
+        let notes = view
+            .get_solver()
+            .get_node_rect(find_view_element(view, NOTES));
+        let [x, y] = [notes.x + notes.w / 2, notes.y + 1];
+        assert_eq!(view.hit_test(x, y), NOTES);
+        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        press_left(&mut shell);
+        release_left(&mut shell);
         let edit = read_field_edit(&shell);
-        assert_eq!((edit.get_caret(), edit.get_selected_text()), (4, None));
+        assert_eq!((edit.get_caret(), edit.get_selected_text()), (1, None));
+        assert_eq!(edit.to_focused_field(NOTES).scroll_y, 0);
         assert_eq!(read_view_text(&shell, first), "x");
     }
 
@@ -5363,7 +5375,7 @@ mod tests {
             title.starts_with("(2) verified_") && title.ends_with(".."),
             "{title}"
         );
-        let title_w = measure_text_width(&Atlas::new_empty(), title, PILL_FONT_SIZE);
+        let title_w = measure_text_width(&BakedAtlas, title, PILL_FONT_SIZE);
         assert!(title_w <= i32::from(elements[pill + 2].width), "{title_w}");
         assert_eq!(elements[pill + 1].bg_color, Theme::MOCHA.text_muted);
 

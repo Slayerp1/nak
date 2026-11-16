@@ -193,25 +193,26 @@ pub struct NakManifestSection {
 // `0..64` metadata in 1 cache line and aligning `pubkey` (`64`) and `signature` (`96`) for AVX2 loads.
 // @SECURITY: `signature` covers `NakHeader[0..96]` (including `permissions`, `app_id`,
 // `app_version`, and all per-section sizes) plus all payload sections with `NAK_SIG_DOMAIN`.
+#[rustfmt::skip]
 #[repr(C, align(32))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct NakHeader {
-    pub magic: [u8; 4],
-    pub abi_version: u16,
-    pub flags: u16,
-    pub permissions: u32,
-    pub app_version: u32,
-    pub app_id: [u8; 16],
-    pub entry_offset: u32,
-    pub code_size: u32,
-    pub rodata_size: u32,
-    pub data_size: u32,
-    pub bss_size: u32,
-    pub stack_size: u32,
-    pub frame_arena_size: u32,
-    pub heap_size: u32,
-    pub pubkey: [u8; 32],
-    pub signature: [u8; 64],
+    pub magic            : [u8; 4],
+    pub abi_version      : u16,
+    pub flags            : u16,
+    pub permissions      : u32,
+    pub app_version      : u32,
+    pub app_id           : [u8; 16],
+    pub entry_offset     : u32,
+    pub code_size        : u32,
+    pub rodata_size      : u32,
+    pub data_size        : u32,
+    pub bss_size         : u32,
+    pub stack_size       : u32,
+    pub frame_arena_size : u32,
+    pub heap_size        : u32,
+    pub pubkey           : [u8; 32],
+    pub signature        : [u8; 64],
 }
 
 /// Splits a complete `.nak` image into the 3 chunks whose concatenation is the signed message:
@@ -363,50 +364,51 @@ impl SectionLayout {
 /// The Host writes lines 0 and 1 and `typed` in line 3 before `render()`, the guest writes line 2, and every reserved field is 0 on entry and ignored on read back.
 // @PERF align(64) puts each line on one L1 cache line, so a guest that reads line 0 and writes line 2 touches two lines, and align(256) would also realign the Host stack where run_render takes the struct by value
 // @INVARIANT Integer-only fields so rv32im guests never require hardware FPU instructions or soft-float routines
+#[rustfmt::skip]
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct FrameContext {
-    pub viewport_w: u16,
-    pub viewport_h: u16,
+    pub viewport_w         : u16,
+    pub viewport_h         : u16,
     /// The pointer relative to the View, or -1 outside it. With `FRAME_INPUT_HAS_CAPTURE` set, the mouse motion in counts since the previous `render()`, saturated at the `i16` limits.
-    pub mouse_x: i16,
+    pub mouse_x            : i16,
     /// Like `mouse_x`, on the vertical axis.
-    pub mouse_y: i16,
-    pub hot_id: u64,
-    pub clicked_id: u64,
+    pub mouse_y            : i16,
+    pub hot_id             : u64,
+    pub clicked_id         : u64,
     // @SECURITY: Rounded to millisecond precision in in-process multi-origin mode;
     // full microsecond precision in Process-per-Origin mode.
-    pub timestamp_us: u64,
+    pub timestamp_us       : u64,
     /// `render()` runs on a click, a change of `hot_id`, a redraw request, a change of the field with focus, an edit or an Enter in that field, and typed text. A wheel scroll does not run it, so a guest writes all of its content in every frame.
-    pub scroll_y: i32,
+    pub scroll_y           : i32,
     /// The `FRAME_INPUT_*` bits.
-    pub input_flags: u32,
+    pub input_flags        : u32,
     /// The `FRAME_BUTTON_*` buttons.
-    pub buttons: u32,
-    pub typed_len: u32,
-    pub frame_arena_offset: u32,
-    pub frame_arena_size: u32,
-    pub heap_offset: u32,
-    pub heap_size: u32,
-    pub reserved_in1: [u64; 6],
-    pub focused_field: u64,
-    pub reserved_in2: u64,
+    pub buttons            : u32,
+    pub typed_len          : u32,
+    pub frame_arena_offset : u32,
+    pub frame_arena_size   : u32,
+    pub heap_offset        : u32,
+    pub heap_size          : u32,
+    pub reserved_in1       : [u64; 6],
+    pub focused_field      : u64,
+    pub reserved_in2       : u64,
     /// The `FRAME_OUTPUT_*` bits.
-    pub output_flags: u32,
-    pub element_count: u32,
+    pub output_flags       : u32,
+    pub element_count      : u32,
     /// Counts only the text written down from the top of the Frame Arena.
-    pub frame_bytes_used: u32,
-    pub reserved_out0: u32,
+    pub frame_bytes_used   : u32,
+    pub reserved_out0      : u32,
     /// 0 asks for no timed redraw. Any other value asks the Host to call `render()` again once `timestamp_us` has reached it.
     /// `FRAME_OUTPUT_REQUEST_REDRAW` asks for the next frame and wins when both are set. Every input on the list of `scroll_y` still runs `render()` earlier, and the time written in that frame replaces this one.
-    pub redraw_at_us: u64,
-    pub reserved_out1: u64,
+    pub redraw_at_us       : u64,
+    pub reserved_out1      : u64,
     /// The id of a text input of this frame that asks for the focus, or 0. The Host moves the focus to it in the active View when neither the address bar nor the capture holds the keys.
-    pub requested_focus: u64,
-    pub reserved_out2: [u64; 3],
+    pub requested_focus    : u64,
+    pub reserved_out2      : [u64; 3],
     /// The text typed since the previous `render()` while the View has the keys and the mouse, in the layout of the keyboard and in whole characters, and the rest waits for the next `render()`.
-    pub typed: [u8; FRAME_TYPED_BYTES],
-    pub reserved: [u64; 4],
+    pub typed              : [u8; FRAME_TYPED_BYTES],
+    pub reserved           : [u64; 4],
 }
 
 /// Flat 56-byte UI node emitted by `.nak` guests at the start of the Ephemeral Frame Arena.
@@ -415,25 +417,26 @@ pub struct FrameContext {
 // Passes 0..3) and Cold (`40..56B`, Pass 4 only).
 // @INVARIANT: For every element at index `i > 0`, `parent_idx < i` (topological DAG order).
 // The root element (`i == 0`) uses `parent_idx == u32::MAX`.
+#[rustfmt::skip]
 #[repr(C, align(8))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct UiElement {
-    pub id: u64,
-    pub parent_idx: u32,
-    pub layout_flags: u32,
-    pub text_offset: u32,
-    pub text_len: u32,
-    pub width: u16,
-    pub height: u16,
-    pub padding: [u16; 4],
-    pub font_size: u16,
-    pub gap: u16,
-    pub bg_color: u32,
-    pub border_color: u32,
-    pub text_color: u32,
-    pub corner_radius: u16,
-    pub border_width: u8,
-    pub shadow_blur: u8,
+    pub id            : u64,
+    pub parent_idx    : u32,
+    pub layout_flags  : u32,
+    pub text_offset   : u32,
+    pub text_len      : u32,
+    pub width         : u16,
+    pub height        : u16,
+    pub padding       : [u16; 4],
+    pub font_size     : u16,
+    pub gap           : u16,
+    pub bg_color      : u32,
+    pub border_color  : u32,
+    pub text_color    : u32,
+    pub corner_radius : u16,
+    pub border_width  : u8,
+    pub shadow_blur   : u8,
 }
 
 /// A text input buffer of a guest as `text_field` and `text_area` write it, with the address of its `u32` length, its capacity in bytes and its length in this frame.
@@ -473,19 +476,20 @@ impl TextBufferRef {
 // @PERF: `align(16)` keeps `size_of == 48` (`3 * 16B`, matching Slang's scalar layout stride)
 // while allowing 128-bit SIMD stores (`xmm` / `vec4`) into the mapped Vulkan BDA buffer.
 // @INVARIANT: Must match `struct GpuPrimitive` in `nak/shaders/uber_ui.slang` byte-for-byte.
+#[rustfmt::skip]
 #[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuPrimitive {
-    pub pos: [f32; 2],
-    pub size: [f32; 2],
-    pub bg_color: u32,
-    pub border_color: u32,
-    pub radius: f32,
-    pub shadow_blur: f32,
-    pub clip_min_xy: u32,
-    pub clip_max_xy: u32,
-    pub kind_and_offset: u32,
-    pub border_width: f32,
+    pub pos             : [f32; 2],
+    pub size            : [f32; 2],
+    pub bg_color        : u32,
+    pub border_color    : u32,
+    pub radius          : f32,
+    pub shadow_blur     : f32,
+    pub clip_min_xy     : u32,
+    pub clip_max_xy     : u32,
+    pub kind_and_offset : u32,
+    pub border_width    : f32,
 }
 
 impl GpuPrimitive {

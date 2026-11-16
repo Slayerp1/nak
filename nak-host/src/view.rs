@@ -43,28 +43,29 @@ const NOT_LOADED_STATUS: &str = "Not loaded";
 const VERIFIED_STATUS: &str = "Verified";
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
+#[rustfmt::skip]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct FrameTimings {
-    pub guest_fuel: RenderFuel,
-    pub guest_us: f64,
-    pub pass0_us: f64,
-    pub solve_us: f64,
-    pub elements: usize,
-    pub primitives: usize,
-    pub views: usize,
-    pub views_solve_us: f64,
-    pub shell_us: f64,
-    pub total_primitives: usize,
-    pub dropped_primitives: usize,
-    pub atlas_used_bytes: usize,
-    pub atlas_slot_bytes: usize,
-    pub record_submit_us: f64,
-    pub gpu_us: f64,
-    pub frame_us: f64,
-    pub wait_us: f64,
-    pub present_mode: &'static str,
-    pub resizes: u64,
-    pub frames_presented: u64,
+    pub guest_fuel         : RenderFuel,
+    pub guest_us           : f64,
+    pub pass0_us           : f64,
+    pub solve_us           : f64,
+    pub elements           : usize,
+    pub primitives         : usize,
+    pub views              : usize,
+    pub views_solve_us     : f64,
+    pub shell_us           : f64,
+    pub total_primitives   : usize,
+    pub dropped_primitives : usize,
+    pub atlas_used_bytes   : usize,
+    pub atlas_slot_bytes   : usize,
+    pub record_submit_us   : f64,
+    pub gpu_us             : f64,
+    pub frame_us           : f64,
+    pub wait_us            : f64,
+    pub present_mode       : &'static str,
+    pub resizes            : u64,
+    pub frames_presented   : u64,
 }
 
 pub(crate) fn calculate_elapsed_us(started: Instant) -> f64 {
@@ -112,18 +113,19 @@ pub enum BarReveal {
     Until(Instant),
 }
 
+#[rustfmt::skip]
 pub struct View {
-    pub input: InputState,
-    pub bar_reveal: BarReveal,
-    source: ViewSource,
-    solver: LayoutSolver,
-    state: ViewState,
-    has_unsolved_frame: bool,
-    slow_jobs: u8,
-    avg_job_us: f64,
-    content_h: i32,
-    view_h: i32,
-    solve_cache: SolveCache,
+    pub input              : InputState,
+    pub bar_reveal         : BarReveal,
+    source                 : ViewSource,
+    solver                 : LayoutSolver,
+    state                  : ViewState,
+    has_unsolved_frame     : bool,
+    slow_jobs              : u8,
+    avg_job_us             : f64,
+    content_h              : i32,
+    view_h                 : i32,
+    solve_cache            : SolveCache,
 }
 
 impl View {

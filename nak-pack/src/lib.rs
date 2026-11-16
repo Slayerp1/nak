@@ -91,38 +91,40 @@ pub fn generate_key() -> [u8; 32] {
     key
 }
 
+#[rustfmt::skip]
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct Elf32Ehdr {
-    e_ident: [u8; 16],
-    e_type: u16,
-    e_machine: u16,
-    e_version: u32,
-    e_entry: u32,
-    e_phoff: u32,
-    e_shoff: u32,
-    e_flags: u32,
-    e_ehsize: u16,
-    e_phentsize: u16,
-    e_phnum: u16,
-    e_shentsize: u16,
-    e_shnum: u16,
-    e_shstrndx: u16,
+    e_ident     : [u8; 16],
+    e_type      : u16,
+    e_machine   : u16,
+    e_version   : u32,
+    e_entry     : u32,
+    e_phoff     : u32,
+    e_shoff     : u32,
+    e_flags     : u32,
+    e_ehsize    : u16,
+    e_phentsize : u16,
+    e_phnum     : u16,
+    e_shentsize : u16,
+    e_shnum     : u16,
+    e_shstrndx  : u16,
 }
 
+#[rustfmt::skip]
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct Elf32Shdr {
-    sh_name: u32,
-    sh_type: u32,
-    sh_flags: u32,
-    sh_addr: u32,
-    sh_offset: u32,
-    sh_size: u32,
-    sh_link: u32,
-    sh_info: u32,
-    sh_addralign: u32,
-    sh_entsize: u32,
+    sh_name      : u32,
+    sh_type      : u32,
+    sh_flags     : u32,
+    sh_addr      : u32,
+    sh_offset    : u32,
+    sh_size      : u32,
+    sh_link      : u32,
+    sh_info      : u32,
+    sh_addralign : u32,
+    sh_entsize   : u32,
 }
 
 #[repr(C)]

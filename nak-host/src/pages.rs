@@ -21,13 +21,14 @@ const NAME_FONT_PX: u16 = 24;
 const HEADING_FONT_PX: u16 = 20;
 const BODY_FONT_PX: u16 = 16;
 const DETAIL_FONT_PX: u16 = 14;
+#[rustfmt::skip]
 const SHORTCUT_GROUPS: [ShortcutGroup; 4] = [
     ShortcutGroup {
         title: "Tabs",
         shortcuts: &[
-            ("Ctrl+T", "New tab"),
+            ("Ctrl+T",       "New tab"),
             ("Ctrl+Shift+W", "Close tab"),
-            ("Ctrl+Tab", "Next tab"),
+            ("Ctrl+Tab",     "Next tab"),
             ("Ctrl+Shift+Tab", "Previous tab"),
             ("Middle click", "Close tab under pointer"),
         ],
@@ -36,29 +37,29 @@ const SHORTCUT_GROUPS: [ShortcutGroup; 4] = [
         title: "Views",
         shortcuts: &[
             ("Ctrl+\\", "New view"),
-            ("Ctrl+W", "Close view"),
-            ("Ctrl+.", "Next view"),
-            ("Ctrl+,", "Previous view"),
+            ("Ctrl+W",  "Close view"),
+            ("Ctrl+.",  "Next view"),
+            ("Ctrl+,",  "Previous view"),
             ("Alt+1..4", "Select view"),
         ],
     },
     ShortcutGroup {
         title: "Layout",
         shortcuts: &[
-            ("Alt+\\", "Next layout"),
-            ("Shift+Alt+\\", "Previous layout"),
-            ("Shift+Alt+Arrow", "Move divider, also WASD"),
-            ("Shift+Alt+0", "Reset dividers"),
+            ("Alt+\\",           "Next layout"),
+            ("Shift+Alt+\\",     "Previous layout"),
+            ("Shift+Alt+Arrow",  "Move divider, also WASD"),
+            ("Shift+Alt+0",      "Reset dividers"),
         ],
     },
     ShortcutGroup {
         title: "Page",
         shortcuts: &[
-            ("Ctrl+L", "Focus address bar"),
-            ("Alt+Enter", "Open address in new tab"),
+            ("Ctrl+L",          "Focus address bar"),
+            ("Alt+Enter",       "Open address in new tab"),
             ("Shift+Alt+Enter", "Open address in new view"),
-            ("F5 or Ctrl+R", "Reload view"),
-            ("F12", "Toggle DevTools"),
+            ("F5 or Ctrl+R",    "Reload view"),
+            ("F12",             "Toggle DevTools"),
         ],
     },
 ];

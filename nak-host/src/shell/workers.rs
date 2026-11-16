@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
 use std::process;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,8 +14,8 @@ use crate::view::RenderJob;
 const MAX_WORKERS: usize = 4;
 
 pub struct RenderWorkers {
-    jobs: Sender<RenderJob>,
-    queue: Arc<Mutex<Receiver<RenderJob>>>,
+    queue: Arc<Mutex<JobQueue>>,
+    job_ready: Arc<Condvar>,
     reply_sender: Sender<WorkerReply>,
     replies: Receiver<WorkerReply>,
     wake: WakeProxy,
@@ -28,11 +29,13 @@ pub struct RenderWorkers {
 
 impl RenderWorkers {
     pub fn new(wake: WakeProxy) -> Self {
-        let (jobs, queue) = mpsc::channel();
         let (reply_sender, replies) = mpsc::channel();
         Self {
-            jobs,
-            queue: Arc::new(Mutex::new(queue)),
+            queue: Arc::new(Mutex::new(JobQueue {
+                jobs: VecDeque::new(),
+                is_closed: false,
+            })),
+            job_ready: Arc::new(Condvar::new()),
             reply_sender,
             replies,
             wake,
@@ -50,9 +53,12 @@ impl RenderWorkers {
         if self.spawned < self.in_flight.min(MAX_WORKERS) {
             self.spawn_worker();
         }
-        self.jobs
-            .send(job)
-            .expect("the workers take jobs while the shell lives");
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .jobs
+            .push_back(job);
+        self.job_ready.notify_one();
     }
 
     pub fn start_frame(&mut self) {
@@ -106,9 +112,10 @@ impl RenderWorkers {
 
     fn spawn_worker(&mut self) {
         let queue = Arc::clone(&self.queue);
+        let job_ready = Arc::clone(&self.job_ready);
         let replies = self.reply_sender.clone();
         let wake = Arc::clone(&self.wake);
-        thread::spawn(move || run_worker(&queue, &replies, &wake));
+        thread::spawn(move || run_worker(&queue, &job_ready, &replies, &wake));
         self.spawned += 1;
     }
 
@@ -127,6 +134,21 @@ impl RenderWorkers {
     }
 }
 
+impl Drop for RenderWorkers {
+    fn drop(&mut self) {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_closed = true;
+        self.job_ready.notify_all();
+    }
+}
+
+struct JobQueue {
+    jobs: VecDeque<RenderJob>,
+    is_closed: bool,
+}
+
 enum WorkerReply {
     Rendered(RenderJob),
     Deadline(u64),
@@ -138,12 +160,15 @@ struct DeadlineRequest {
 }
 
 // @INVARIANT A panic inside a job aborts the process, because the View that handed the job out would wait for it forever
-fn run_worker(queue: &Mutex<Receiver<RenderJob>>, replies: &Sender<WorkerReply>, wake: &WakeProxy) {
+fn run_worker(
+    queue: &Mutex<JobQueue>,
+    job_ready: &Condvar,
+    replies: &Sender<WorkerReply>,
+    wake: &WakeProxy,
+) {
     let finished = panic::catch_unwind(AssertUnwindSafe(|| {
         loop {
-            // @PERF The guard of the lock drops at the end of this statement, so the workers run their jobs side by side
-            let job = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
-            let Ok(mut job) = job else {
+            let Some(mut job) = take_next_job(queue, job_ready) else {
                 return;
             };
             job.run();
@@ -158,6 +183,15 @@ fn run_worker(queue: &Mutex<Receiver<RenderJob>>, replies: &Sender<WorkerReply>,
     if finished.is_err() {
         process::abort();
     }
+}
+
+fn take_next_job(queue: &Mutex<JobQueue>, job_ready: &Condvar) -> Option<RenderJob> {
+    let queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+    job_ready
+        .wait_while(queue, |queue| queue.jobs.is_empty() && !queue.is_closed)
+        .unwrap_or_else(PoisonError::into_inner)
+        .jobs
+        .pop_front()
 }
 
 // @PERF The expiry is a thread that sleeps, because a timed receive on Windows rounds a wait of 1.5 ms up to the 15.6 ms system tick

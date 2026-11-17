@@ -4817,7 +4817,7 @@ pub(crate) mod tests {
         assert_eq!(lit, [PAINT_HOVER_BG; 3]);
     }
 
-    // Catches an active tab that changes under the pointer, a button with no id that lights with the ancestor that owns it, a pill around its pressed close button that keeps its hover paint, a component that takes the kept paint of another variant or of the other state of a toggle, and a button that keeps the paint of the theme set before it.
+    // Catches an active tab that changes under the pointer, a button or a toggle with no id that lights with the ancestor that owns it, a pill around its pressed close button that keeps its hover paint, a component that takes the kept paint of another variant or of the other state of a toggle, and a button that keeps the paint of the theme set before it.
     #[test]
     fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_with() {
         let mut solver = LayoutSolver::new();
@@ -4827,6 +4827,7 @@ pub(crate) mod tests {
             ui.tab_pill(OTHER_TAB, OTHER_TAB_CLOSE, "other", 160, false, None);
             let off = ui.style_button(0, Variant::Secondary);
             ui.text(off, "off");
+            ui.toggle(0, "", false);
             ui.button(PRIMARY_BUTTON, "go", Variant::Primary);
             ui.toggle(TOGGLE_ON, "", true);
             ui.toggle(TOGGLE_OFF, "", false);

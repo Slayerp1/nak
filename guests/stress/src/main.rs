@@ -4,13 +4,15 @@
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use nak_sdk::{FrameContext, Style, Ui, heap_alloc, nak_main};
+use nak_sdk::{FrameContext, Paint, Style, Ui, heap_alloc, nak_main};
 
 const NODES: u32 = 100;
 const NUMBERS: u32 = 100;
+const PAINTS: u32 = 30;
 const FRAME_ARENA_SIZE: u32 = 4096;
 const OVERSIZED_PART_LEN: usize = FRAME_ARENA_SIZE as usize + 1;
 const OVERSIZED_PARTS_PERIOD: u32 = 3;
+const PAINTS_PERIOD: u32 = 4;
 
 static COUNTER_ADDR: AtomicU32 = AtomicU32::new(0);
 
@@ -28,7 +30,9 @@ fn render(ui: &mut Ui, _ctx: &FrameContext) {
         frames
     };
     ui.text(Style::new(), format_args!("frames: {frames} at {addr:#x}"));
-    if frames.is_multiple_of(OVERSIZED_PARTS_PERIOD) {
+    if frames.is_multiple_of(PAINTS_PERIOD) {
+        write_paints(ui);
+    } else if frames.is_multiple_of(OVERSIZED_PARTS_PERIOD) {
         write_oversized_parts(ui, frames);
     } else if frames.is_multiple_of(2) {
         write_numbers(ui);
@@ -48,6 +52,14 @@ fn write_nodes(ui: &mut Ui) {
 fn write_numbers(ui: &mut Ui) {
     for offset in 0..NUMBERS {
         ui.text(Style::new(), u32::MAX - offset);
+    }
+}
+
+fn write_paints(ui: &mut Ui) {
+    for color in 1..=PAINTS {
+        let hover = Paint::new().bg(color);
+        let active = Paint::new().radius(color as u16);
+        ui.node(Style::new().w(8).h(8).hover(hover).active(active));
     }
 }
 

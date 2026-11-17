@@ -149,6 +149,12 @@ impl ElementSink for ArenaSink {
 impl ArenaSink {
     #[inline(never)]
     fn write_ext_record(&mut self, record: &[u32]) -> u32 {
+        if record
+            .first()
+            .is_none_or(|&mask| count_ext_record_words(mask) != record.len())
+        {
+            return 0;
+        }
         let ext_idx = self.find_ext(record);
         if ext_idx != 0 {
             return ext_idx;
@@ -157,7 +163,7 @@ impl ArenaSink {
         if len > self.ext_capacity && !self.grow_ext_table() {
             return 0;
         }
-        // @SAFETY the table has room for len words at ext_start, which lies 4-byte aligned in the committed Frame Arena above high
+        // @SAFETY the table has room for len words at ext_start, which lies 4-byte aligned in the committed Frame Arena above high, because a record of the length its mask names is at most 9 words and one growth adds at least 16
         unsafe {
             let end = locate(self.ext_start)
                 .cast::<u32>()

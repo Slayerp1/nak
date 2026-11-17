@@ -23,11 +23,11 @@ use crate::sandbox::test_support::TEST_KEY;
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, NakVerifyError, verify_nak};
 use crate::view::{FrameTimings, View, calculate_hot_frame_instructions};
 use nak_abi::{
-    ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, EXT_IDX_SHIFT, FRAME_ELEMENTS_OFFSET,
-    FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive,
-    LAYOUT_RGBA_BUFFER, LAYOUT_WRAP, NAK_SIGNED_HEADER_BYTES, NakHeader, NakManifestSection,
-    OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, PRIM_KIND_SHADOW,
-    SectionLayout, UiElement, WireRequest, WireResponse,
+    ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, EXT_ACTIVE_PAINT, EXT_HOVER_PAINT, EXT_IDX_SHIFT,
+    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
+    GpuPrimitive, LAYOUT_RGBA_BUFFER, LAYOUT_WRAP, NAK_SIGNED_HEADER_BYTES, NakHeader,
+    NakManifestSection, OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
+    PRIM_KIND_SHADOW, SectionLayout, UiElement, WireRequest, WireResponse, count_ext_record_words,
 };
 use nak_ui::U32_DIGITS;
 
@@ -133,6 +133,8 @@ const SHOWCASE_START_US: u64 = 1_000_000;
 const SHOWCASE_FRAME_STEPS: u64 = 20;
 const SHOWCASE_GAP_US: u64 = 10_000_000;
 const SERVED_NAME: &str = "hello.nak";
+const STRESS_PAINTS: usize = 30;
+const STRESS_LARGEST_EXT_WORDS: usize = 256;
 const DASHBOARD_VIEW_W: u16 = 1280;
 const DASHBOARD_VIEW_H: u16 = 800;
 const DASHBOARD_CARDS: usize = 10_000;
@@ -622,8 +624,9 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     fs::remove_dir_all(&dir).expect("remove the served directory");
 }
 
+// Catches an overflow that leaves half an element or text behind, a heap counter that starts again between frames, a paint with no room in the ext table that drops the elements after it or raises the overflow flag, and a table that loses or moves its records when it grows.
 #[test]
-fn stress_guest_overflows_the_frame_arena_cleanly_and_keeps_its_heap_counter_across_frames() {
+fn stress_guest_overflows_cleanly_keeps_its_heap_counter_and_its_elements_when_paints_lack_room() {
     build_guests();
     let elf = read_guest_elf("stress");
     let packed = nak_pack::pack(&elf, &TEST_KEY).expect("pack the stress ELF");
@@ -694,6 +697,49 @@ fn stress_guest_overflows_the_frame_arena_cleanly_and_keeps_its_heap_counter_acr
         format!("frames: 3 at {addr:#x}")
     );
     assert_eq!(calculate_text_bytes(&solver), frame.frame_bytes_used);
+
+    let frame = render_frame(&mut instance, &mut solver, viewport);
+    assert_eq!(frame.output_flags & FRAME_OUTPUT_ARENA_OVERFLOW, 0);
+    assert_eq!(frame.element_count as usize, 1 + STRESS_PAINTS);
+    let record_words = count_ext_record_words(EXT_HOVER_PAINT | EXT_ACTIVE_PAINT);
+    let painted = STRESS_LARGEST_EXT_WORDS / record_words;
+    assert_eq!(frame.ext_count as usize, painted * record_words);
+    let view = instance.view();
+    let table = view
+        .slice(
+            frame.ext_offset,
+            frame.ext_count * 4,
+            frame.frame_bytes_used,
+        )
+        .expect("the ext table is readable");
+    let words: Vec<u32> = table
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .collect();
+    let colors: Vec<[u32; 2]> = solver.elements()[1..]
+        .iter()
+        .map(
+            |element| match (element.layout_flags >> EXT_IDX_SHIFT) as usize {
+                0 => [0; 2],
+                ext_idx => {
+                    let record = &words[ext_idx - 1..][..record_words];
+                    [record[1], record[record_words - 1]]
+                }
+            },
+        )
+        .collect();
+    let expected: Vec<[u32; 2]> = (1..=STRESS_PAINTS as u32)
+        .map(|color| {
+            if color as usize <= painted {
+                [color; 2]
+            } else {
+                [0; 2]
+            }
+        })
+        .collect();
+    assert_eq!(colors, expected);
 }
 
 // Catches card values with their digits in the wrong order, a wrong text length, a number that overwrites the one before it, a dashboard frame that crosses the hot mark, a sink that writes the record of every button again where 10,000 buttons share one, and an ext table that starts unaligned after the odd digits of the first value.

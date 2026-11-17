@@ -443,7 +443,7 @@ pub struct FrameContext {
     /// The `FRAME_OUTPUT_*` bits.
     pub output_flags       : u32,
     pub element_count      : u32,
-    /// Counts only the text written down from the top of the Frame Arena.
+    /// Counts the text and the ext table written down from the top of the Frame Arena.
     pub frame_bytes_used   : u32,
     pub reserved_out0      : u32,
     /// 0 asks for no timed redraw. Any other value asks the Host to call `render()` again once `timestamp_us` has reached it.

@@ -26,30 +26,30 @@ const SHORTCUT_GROUPS: [ShortcutGroup; 4] = [
     ShortcutGroup {
         title: "Tabs",
         shortcuts: &[
-            ("Ctrl+T",       "New tab"),
-            ("Ctrl+Shift+W", "Close tab"),
-            ("Ctrl+Tab",     "Next tab"),
+            ("Ctrl+T",         "New tab"),
+            ("Ctrl+Shift+W",   "Close tab"),
+            ("Ctrl+Tab",       "Next tab"),
             ("Ctrl+Shift+Tab", "Previous tab"),
-            ("Middle click", "Close tab under pointer"),
+            ("Middle click",   "Close tab under pointer"),
         ],
     },
     ShortcutGroup {
         title: "Views",
         shortcuts: &[
-            ("Ctrl+\\", "New view"),
-            ("Ctrl+W",  "Close view"),
-            ("Ctrl+.",  "Next view"),
-            ("Ctrl+,",  "Previous view"),
+            ("Ctrl+\\",  "New view"),
+            ("Ctrl+W",   "Close view"),
+            ("Ctrl+.",   "Next view"),
+            ("Ctrl+,",   "Previous view"),
             ("Alt+1..4", "Select view"),
         ],
     },
     ShortcutGroup {
         title: "Layout",
         shortcuts: &[
-            ("Alt+\\",           "Next layout"),
-            ("Shift+Alt+\\",     "Previous layout"),
-            ("Shift+Alt+Arrow",  "Move divider, also WASD"),
-            ("Shift+Alt+0",      "Reset dividers"),
+            ("Alt+\\",          "Next layout"),
+            ("Shift+Alt+\\",    "Previous layout"),
+            ("Shift+Alt+Arrow", "Move divider, also WASD"),
+            ("Shift+Alt+0",     "Reset dividers"),
         ],
     },
     ShortcutGroup {

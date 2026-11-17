@@ -157,34 +157,34 @@ pub struct ImeFocus {
 
 #[rustfmt::skip]
 pub struct Shell {
-    tabs                 : Vec<Tab>,
-    active               : usize,
-    next_serial          : u32,
-    shell_solver         : LayoutSolver,
-    input                : WindowInput,
-    modifiers            : ModifiersState,
-    mode                 : Mode,
-    revealed_view        : Option<usize>,
-    exit_requested       : bool,
-    menu_visible         : bool,
-    about_visible        : bool,
-    devtools             : DevTools,
-    started              : Instant,
-    shell_hot_id         : u64,
-    pointer_view         : Option<usize>,
-    body_rect            : ClipRect,
-    shell_selection      : Option<TextSelection>,
-    clicks               : Option<ClickSeries>,
-    auto_scrolled_at     : Option<Instant>,
-    has_auto_scrolled    : bool,
-    divider_stepped_at   : Option<Instant>,
-    scroll_line_px       : f32,
-    load_sender          : Sender<LoadResult>,
-    loads                : Receiver<LoadResult>,
-    wake                 : WakeProxy,
-    workers              : RenderWorkers,
-    held                 : Option<HeldJob>,
-    render_deadline      : Option<Duration>,
+    tabs                  : Vec<Tab>,
+    active                : usize,
+    next_serial           : u32,
+    shell_solver          : LayoutSolver,
+    input                 : WindowInput,
+    modifiers             : ModifiersState,
+    mode                  : Mode,
+    revealed_view         : Option<usize>,
+    exit_requested        : bool,
+    menu_visible          : bool,
+    about_visible         : bool,
+    devtools              : DevTools,
+    started               : Instant,
+    shell_hot_id          : u64,
+    pointer_view          : Option<usize>,
+    body_rect             : ClipRect,
+    shell_selection       : Option<TextSelection>,
+    clicks                : Option<ClickSeries>,
+    auto_scrolled_at      : Option<Instant>,
+    has_auto_scrolled     : bool,
+    divider_stepped_at    : Option<Instant>,
+    scroll_line_px        : f32,
+    load_sender           : Sender<LoadResult>,
+    loads                 : Receiver<LoadResult>,
+    wake                  : WakeProxy,
+    workers               : RenderWorkers,
+    held                  : Option<HeldJob>,
+    render_deadline       : Option<Duration>,
     awaits_opening_frames : bool,
     has_adopted_job       : bool,
     deadline_wait_us      : f64,
@@ -523,7 +523,7 @@ impl Shell {
                     *has_moved |= is_past_click;
                 }
                 let selected = self.select_text_to_pointer(view_index, unit, Some(origin));
-                return selected || self.has_auto_scroll_room();
+                return selected || self.has_auto_scroll_room() || self.has_hover_changed();
             }
             Mode::Dragging(Drag::Autoscroll { origin, .. }) => {
                 let is_past_deadzone = (origin.iter().zip([mouse_x, mouse_y]))
@@ -1642,7 +1642,8 @@ impl Shell {
                 return;
             }
             self.solve_view_hit_test(index);
-            let clicked_id = self.find_view_hot_id(index, true);
+            let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+            let clicked_id = self.get_view(index).hit_test(mouse_x, mouse_y);
             let view = self.get_view_mut(index);
             view.input.pending_click = Some(clicked_id);
             view.input.pressed_id = clicked_id;
@@ -1653,7 +1654,6 @@ impl Shell {
                 self.solve_view_hit_test(index);
                 self.get_view_mut(index).focus_field(clicked_id);
             }
-            let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
             let pressed_unit = (!self.modifiers.shift_key()).then_some(unit);
             let view = self.get_view_mut(index);
             if view.place_field_caret(mouse_x, mouse_y, pressed_unit) {
@@ -2328,10 +2328,6 @@ impl Shell {
             self.input.mouse_x.into(),
             self.input.mouse_y.into(),
         )
-    }
-
-    fn find_view_hot_id(&self, index: usize, has_pointer: bool) -> u64 {
-        self.find_view_hover_ids(index, has_pointer)[0]
     }
 
     // @INVARIANT The solve of a frame can put another element under a still pointer, so a guest that reads a hover and has no job out renders once more with the hover of that solve
@@ -3243,7 +3239,7 @@ mod tests {
         shell.render_frame(&mut slot);
         shell.record_pointer(PhysicalPosition::new(200.0, 700.0));
         shell.render_frame(&mut slot);
-        assert_eq!(shell.find_view_hot_id(0, true), 0);
+        assert_eq!(shell.get_view(0).hit_test(200, 700), 0);
         assert!(shell.devtools.inspected_element.is_some());
         assert!(shell.record_pointer_left());
     }
@@ -4939,6 +4935,39 @@ l";
         assert!(shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
         assert!(release_left(&mut shell));
         assert_eq!(shell.get_view(0).input.pressed_id, 0);
+    }
+
+    // Catches a text drag that leaves a painted element past the end of its text, where the selection stays the same, and keeps the element painted with no frame until the release.
+    #[test]
+    fn a_text_drag_that_leaves_the_hover_card_past_its_text_repaints_the_card_at_rest() {
+        let files = GuestFiles::write("drag_hover", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let view = shell.get_view(0);
+        let card = find_view_element(view, id("hover_card"));
+        let [card, line] = [card, card + 1].map(|index| view.get_solver().get_node_rect(index));
+        let y = f64::from(line.y + line.h / 2);
+        let mut draw_card = |shell: &mut Shell| {
+            let frame = buffers.draw(shell);
+            buffers.primitives[..frame.primitive_count]
+                .iter()
+                .copied()
+                .find(|prim| {
+                    prim.kind_and_offset >> 24 == PRIM_KIND_BOX
+                        && prim.pos == [card.x as f32, card.y as f32]
+                        && prim.size == [card.w as f32, card.h as f32]
+                })
+        };
+        shell.record_pointer(PhysicalPosition::new(1200.0, 700.0));
+        let rest = draw_card(&mut shell);
+        shell.record_pointer(PhysicalPosition::new(f64::from(line.x + line.w - 1), y));
+        press_left(&mut shell);
+        assert!(rest.is_some() && draw_card(&mut shell) != rest);
+        let past_card = f64::from(card.x + card.w + 40);
+        assert!(shell.record_pointer(PhysicalPosition::new(past_card, y)));
+        assert!(matches!(shell.mode, Mode::Dragging(Drag::Text { .. })));
+        assert_eq!(draw_card(&mut shell), rest);
     }
 
     // Catches a hover that runs a guest whose last frame read no hover, a pointer on another element of such a guest that asks for no frame or leaves the old paint, a guest that read a hover and is not rendered when the element under the pointer changes, and a frame that hands it another id than the one under the pointer.

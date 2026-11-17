@@ -385,7 +385,8 @@ impl<S: ElementSink> Ui<S> {
         } else {
             TOGGLE_OFF_PAINT
         };
-        let ext_idx = self.declare_component_paint(slot, Paint::new().bg(hover_bg), Paint::new());
+        let ext_idx =
+            self.declare_component_paint(id, slot, Paint::new().bg(hover_bg), Paint::new());
         let row = Style::new().row().center_cross().gap(8).no_select().id(id);
         self.container(row, |ui| {
             let track = Style::new()
@@ -461,13 +462,8 @@ impl<S: ElementSink> Ui<S> {
             Variant::Primary => PRIMARY_PAINT,
             Variant::Secondary | Variant::Ghost => SURFACE_PAINT,
         };
-        // @INVARIANT An element with no id lights with the ancestor that owns it, so a button with no id names no paint and stays at rest
-        let ext_idx = if id == 0 {
-            0
-        } else {
-            let hover = Paint::new().bg(hover_bg);
-            self.declare_component_paint(slot, hover, Paint::new().bg(active_bg))
-        };
+        let hover = Paint::new().bg(hover_bg);
+        let ext_idx = self.declare_component_paint(id, slot, hover, Paint::new().bg(active_bg));
         let style = Style::new()
             .center_main()
             .center_cross()
@@ -630,8 +626,18 @@ impl<S: ElementSink> Ui<S> {
 
     // @PERF The paint of a component is written at the first element of a frame that needs it and every later one takes it with one load, so a frame with no button and no toggle keeps an empty ext table
     // @INVARIANT A guest that sets another theme between two components gets the paints of that theme, because the kept indices belong to the theme they were written for
+    // @INVARIANT An element with no id lights with the ancestor that owns it, so a component with no id names no paint and stays at rest
     #[inline(always)]
-    fn declare_component_paint(&mut self, slot: usize, hover: Paint, active: Paint) -> u32 {
+    fn declare_component_paint(
+        &mut self,
+        id: u64,
+        slot: usize,
+        hover: Paint,
+        active: Paint,
+    ) -> u32 {
+        if id == 0 {
+            return 0;
+        }
         let has_theme = core::ptr::eq(self.theme, self.painted_theme);
         let ext_idx = self.component_paints[slot];
         if has_theme && ext_idx != 0 {
@@ -675,15 +681,11 @@ impl<S: ElementSink> Ui<S> {
             }
             core::hint::cold_path();
         }
-        let ext_idx = if self.overflow {
+        if self.overflow {
             0
         } else {
             self.sink.write_ext(record)
-        };
-        if ext_idx == 0 {
-            self.overflow = true;
         }
-        ext_idx
     }
 
     #[inline]
@@ -1001,7 +1003,7 @@ impl Default for Style {
     }
 }
 
-/// A `Style` with the paint the Host shows on it under the pointer and while pressed. `Ui::container`, `Ui::node` and `Ui::text` take it like a `Style` and write its paint for that one element, and `Ui::bake` writes it once for the elements of a loop.
+/// A `Style` with the paint the Host shows on it under the pointer and while pressed. The builders of `Ui` take it like a `Style` and write its paint for that one element, and `Ui::bake` writes it once for the elements of a loop.
 #[derive(Copy, Clone)]
 pub struct PaintedStyle {
     style: Style,
@@ -1072,7 +1074,7 @@ impl Paint {
     }
 }
 
-/// What `Ui::container`, `Ui::node` and `Ui::text` build an element from, a `Style` as it is or a `PaintedStyle` whose paint is written first.
+/// What the builders of `Ui` build an element from, a `Style` as it is or a `PaintedStyle` whose paint is written first.
 pub trait IntoStyle {
     fn into_style<S: ElementSink>(self, ui: &mut Ui<S>) -> Style;
 }
@@ -1162,12 +1164,12 @@ pub enum Tone {
 }
 
 /// FNV-1a 64 of `name`, with 0 mapped to 1 because the Host hit tests only elements whose id is not 0.
-/// Ids are global within a frame, and two elements with the same id share hover and click.
+/// Ids are global within a frame. Two elements with the same id share the click, `is_hovered` and the pressed state, and the Host paints a declared hover on the one under the pointer.
 pub const fn id(name: &str) -> u64 {
     replace_zero(hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes()))
 }
 
-/// Ids are global within a frame, and two elements with the same id share hover and click.
+/// Ids are global within a frame. Two elements with the same id share the click, `is_hovered` and the pressed state, and the Host paints a declared hover on the one under the pointer.
 #[inline]
 pub const fn id_idx(name: &str, idx: u32) -> u64 {
     let hash = hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes());

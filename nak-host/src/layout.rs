@@ -179,7 +179,7 @@ impl LayoutError {
 }
 
 // @PERF A solve never zeroes the scratch, which grows only for a frame with more elements than any before it
-// @INVARIANT Pass 2 resets the three sums that Pass 3 adds into, and a solve writes every other field before it reads it
+// @INVARIANT Pass 2 resets the three sums that Pass 3 adds into. Measure writes every size field and place writes every position, cursor, line, clip and selection field before the same part reads it, so a part that a solve skips leaves what it wrote for the same inputs
 #[derive(Copy, Clone, Debug, Default)]
 struct LayoutNodeScratch {
     x: i64,
@@ -470,20 +470,25 @@ impl CapturedFrame {
 }
 
 /// Host-side 5-Pass Clay-style Layout Solver.
+#[rustfmt::skip]
 #[derive(Default)]
 pub struct LayoutSolver {
-    frame: CapturedFrame,
-    scratch: Vec<LayoutNodeScratch>,
-    solved_node_count: usize,
-    intrinsic: Vec<IntrinsicNode>,
-    child_width_maxima: Vec<ChildWidthMaxima>,
-    solved_scroll_y: i32,
-    solved_field: Option<SolvedField>,
-    field_lines: Vec<Range<usize>>,
-    solved_caret: Option<ClipRect>,
-    preedit: String,
-    composed: Option<ComposedField>,
-    image_placements: Vec<ImagePlacement>,
+    frame              : CapturedFrame,
+    scratch            : Vec<LayoutNodeScratch>,
+    solved_node_count  : usize,
+    intrinsic          : Vec<IntrinsicNode>,
+    child_width_maxima : Vec<ChildWidthMaxima>,
+    expand_h_indices   : Vec<u32>,
+    measure_key        : Option<[i64; 2]>,
+    content_h          : i32,
+    place_key          : Option<PlaceKey>,
+    visible_indices    : Vec<u32>,
+    solved_field       : Option<SolvedField>,
+    field_lines        : Vec<Range<usize>>,
+    solved_caret       : Option<ClipRect>,
+    preedit            : String,
+    composed           : Option<ComposedField>,
+    image_placements   : Vec<ImagePlacement>,
 }
 
 impl LayoutSolver {
@@ -567,10 +572,13 @@ impl LayoutSolver {
         self.forget_solve();
     }
 
-    /// Leaves the frame unsolved, so the next `solve` runs Pass 1 again and no reader finds the nodes, the field or the caret of the solve before.
+    /// Leaves the frame unsolved, so the next `solve` runs every part again and no reader finds the nodes, the visible elements, the field or the caret of the solve before.
     pub(crate) fn forget_solve(&mut self) {
         self.solved_node_count = 0;
         self.intrinsic.clear();
+        self.measure_key = None;
+        self.place_key = None;
+        self.visible_indices.clear();
         self.composed = None;
         self.image_placements.clear();
         // @INVARIANT The lines of a field cut the text of the frame they were solved in, so a frame left unsolved drops the solved field and its caret
@@ -578,23 +586,10 @@ impl LayoutSolver {
         self.solved_caret = None;
     }
 
-    /// Executes Passes 2, 3 and 4 over the validated snapshot, after Pass 1 when the frame is new or a preedit is composed now or was in the last solve, in `O(N)` time with zero heap
-    /// allocations (once `scratch` is warm), writing visible `GpuPrimitive`s into `out_primitives`
-    /// until it is full. The text input named by `focused_field` gets its caret, its selection and a scroll that keeps the caret inside the field while `follows_caret` holds.
+    /// Lays out the validated snapshot and writes its visible `GpuPrimitive`s into `out_primitives` until it is full, with zero heap allocations once `scratch` is warm.
+    /// A part runs only when its inputs changed since it last ran. Pass 1 runs for a new frame and when a preedit is composed now or was in the last solve, `measure_elements` for another size of the View, and `place_elements` for another rect or clamped scroll, so a solve that moves the pointer, the selection or the caret hit tests and emits over the visible elements.
+    /// The text input named by `focused_field` gets its caret, its selection and a scroll that keeps the caret inside the field while `follows_caret` holds.
     /// A picture leaves a primitive that draws nothing, which `place_images` fills once the frame has atlas space for its pixels.
-    // @PERF The primitives are written straight into the mapped ring slot. Five points keep it fast.
-    // (1) The slot is write-combining memory behind PCIe. One read from it costs 1 to 2 µs at Gen1, so
-    //     the solver never reads the slot back. It only writes and keeps the `written` cursor in a local.
-    // (2) The writes happen one primitive at a time inside Pass 4, so the transfer over the link runs
-    //     while the solver computes the next primitive. A `Vec` with one memcpy at the end measured
-    //     12 % slower at 17,074 primitives (880 µs against 775 µs on the RTX 3070).
-    // (3) The store kind makes no difference. memcpy, SSE2 aligned stores, SSE2 and AVX2 non-temporal
-    //     stores all measured 23 GB/s into the BAR and 31 GB/s into system memory from 512 KB to 4 MB.
-    // (4) The bandwidth is the link's. The GPU idles at PCIe Gen1 and P8 with about 3 GB/s into the
-    //     BAR and reaches Gen4 with 23 GB/s only under GPU load. No host code changes that.
-    // (5) The slots are zeroed once at creation, so the `&mut [GpuPrimitive]` over the ring slot and the
-    //     `&mut [u8]` over the atlas slot stay valid for the whole run.
-    // A change that buffers the primitives before the slot or reads the slot back brings the cost back.
     pub fn solve(
         &mut self,
         view_rect: ClipRect,
@@ -607,8 +602,6 @@ impl LayoutSolver {
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         let n = self.frame.elements.len();
-        let mut written = 0usize;
-        let mut dropped = 0usize;
         self.solved_field = None;
         self.field_lines.clear();
         self.solved_caret = None;
@@ -619,7 +612,6 @@ impl LayoutSolver {
             return LayoutSolveResult::default();
         }
         let focused_field = focused_field.map(|focus| self.compose_preedit(focus, &preedit));
-        let selected_range = selection.and_then(|selection| selection.to_range(n));
 
         let viewport_w = (view_rect.max_x as i64 - view_rect.min_x as i64).max(0);
         let viewport_h = (view_rect.max_y as i64 - view_rect.min_y as i64).max(0);
@@ -632,460 +624,39 @@ impl LayoutSolver {
         // @INVARIANT Pass 1 reads only the elements, their texts with the composed preedit and the baked glyph metrics, so the View's rect, the scroll, the pointer, the selection and a focus with no preedit leave its results as they are. A preedit changes the text of its field, so a solve that composes one and the solve after it run Pass 1 again
         if self.intrinsic.len() != n || was_composed || self.composed.is_some() {
             self.measure_intrinsic_nodes(atlas);
+            self.measure_key = None;
         }
-
-        // =========================================================================
-        // PASS 2 Final Widths, Parent Bound & `LAYOUT_EXPAND_W` Shares (Forward 0 .. N)
-        // =========================================================================
-        for i in 0..n {
-            let elem = self.frame.elements[i];
-            let flags = elem.layout_flags;
-            let is_expand_w = (flags & LAYOUT_EXPAND_W) != 0;
-            let intrinsic = self.intrinsic[i];
-            self.scratch[i].w = intrinsic.pref_w;
-            self.scratch[i].remaining_expand_w_count = intrinsic.expand_w_count;
-            self.scratch[i].used_child_h = 0;
-            self.scratch[i].max_child_h = 0;
-            self.scratch[i].remaining_expand_h_count = 0;
-
-            if i == 0 {
-                if elem.width == 0 || is_expand_w {
-                    self.scratch[0].w = viewport_w;
-                }
-            } else {
-                let p = elem.parent_idx as usize;
-                let p_flags = self.frame.elements[p].layout_flags;
-                let p_inner_w = self.scratch[p].inner_w;
-                let width = elem.width as i64;
-                if (flags & LAYOUT_OVERLAY) == 0
-                    && (p_flags & LAYOUT_ROW) != 0
-                    && (p_flags & LAYOUT_WRAP) == 0
-                {
-                    let count = self.scratch[p].remaining_expand_w_count;
-                    if is_expand_w && count > 0 {
-                        // @INVARIANT Pass 1 counted the basis of this child in the used width of the row, so the basis plus the share keeps the sum exact to the pixel
-                        let share = self.scratch[p].remaining_free_w / i64::from(count);
-                        self.scratch[i].w = width + share;
-                        self.scratch[p].remaining_free_w -= share;
-                        self.scratch[p].remaining_expand_w_count -= 1;
-                    }
-                } else if is_expand_w {
-                    self.scratch[i].w = width.max(p_inner_w);
-                } else if elem.width == 0 && (flags & LAYOUT_RGBA_BUFFER) == 0 {
-                    // @INVARIANT The shader stretches a pixel buffer over its box, so a buffer keeps the width of its pixels past the parent
-                    self.scratch[i].w = self.scratch[i].w.min(p_inner_w);
-                }
-            }
-
-            let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
-            let inner_w = (self.scratch[i].w - pad_h).max(0);
-            self.scratch[i].inner_w = inner_w;
-            let total_gaps_w =
-                i64::from(intrinsic.child_count.saturating_sub(1)) * (elem.gap as i64);
-            self.scratch[i].remaining_free_w =
-                (inner_w - intrinsic.used_child_w - total_gaps_w).max(0);
+        let measure_key = [viewport_w, viewport_h];
+        if self.measure_key != Some(measure_key) {
+            self.measure_elements(viewport_w, viewport_h, atlas);
+            self.measure_key = Some(measure_key);
+            self.place_key = None;
         }
-
-        // =========================================================================
-        // PASS 3: Wrap & Intrinsic Heights (Reverse: N - 1 ..= 0)
-        // =========================================================================
-        for i in (0..n).rev() {
-            let elem = self.frame.elements[i];
-            let flags = elem.layout_flags;
-            let is_row = (flags & LAYOUT_ROW) != 0;
-            let is_wrap = (flags & LAYOUT_WRAP) != 0;
-            let is_masonry = is_row && is_wrap && (flags & LAYOUT_MASONRY) != 0;
-            let masonry_h = if is_masonry {
-                self.place_masonry_children(i)
-            } else {
-                0
-            };
-
-            let h = if elem.height > 0 {
-                elem.height as i64
-            } else {
-                let pad_v = (elem.padding[0] as i64) + (elem.padding[2] as i64);
-                let gap = elem.gap as i64;
-                let inner_w = self.scratch[i].inner_w;
-                let child_content_h = if is_masonry {
-                    masonry_h
-                } else if is_row && is_wrap {
-                    let mut wrapped_h = 0;
-                    let mut line_start = self.intrinsic[i].first_child;
-                    while line_start != 0 {
-                        let line = self.measure_wrap_line(line_start, inner_w, gap);
-                        wrapped_h += line.h + gap;
-                        line_start = line.next_line_start;
-                    }
-                    (wrapped_h - gap).max(0)
-                } else if is_row {
-                    self.scratch[i].max_child_h
-                } else {
-                    let child_count = self.intrinsic[i].child_count;
-                    self.scratch[i].used_child_h + i64::from(child_count.saturating_sub(1)) * gap
-                };
-                let text_h = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
-                    (elem.bg_color >> 16) as i64
-                } else if elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0 {
-                    let font_size = elem.font_size.max(1);
-                    let lines = if is_wrap {
-                        count_text_lines(self.get_element_text(i), font_size, Some(inner_w), atlas)
-                    } else {
-                        i64::from(self.intrinsic[i].text_lines)
-                    };
-                    lines * (atlas.line_height(font_size) as i64)
-                } else {
-                    0
-                };
-                child_content_h.max(text_h) + pad_v
-            };
-            self.scratch[i].h = h;
-
-            if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
-                let p = elem.parent_idx as usize;
-                self.scratch[p].used_child_h += h;
-                self.scratch[p].max_child_h = self.scratch[p].max_child_h.max(h);
-                if (flags & LAYOUT_EXPAND_H) != 0 {
-                    self.scratch[p].remaining_expand_h_count += 1;
-                }
-            }
+        // @INVARIANT Place runs at a scroll inside the content, so a View whose content lost height draws its end in this frame and the hit test lands on what is drawn
+        let scroll_y = scroll_y.clamp(0, (self.content_h - clamp_to_i32(viewport_h)).max(0));
+        let place_key = PlaceKey {
+            view_rect,
+            scroll_y,
+        };
+        if self.place_key != Some(place_key) {
+            self.place_elements(place_key);
+            self.place_key = Some(place_key);
         }
-
-        // @INVARIANT The content height is the root as Pass 3 measured it, because Pass 4A stretches the root to the viewport and that height would allow no scroll
-        let content_h = clamp_to_i32(self.scratch[0].h);
-        // @INVARIANT Pass 4 draws at a scroll inside the content, so a View whose content lost height draws its end in this frame and the hit test lands on what is drawn
-        let scroll_y = scroll_y.clamp(0, (content_h - clamp_to_i32(viewport_h)).max(0));
-        self.solved_scroll_y = scroll_y;
-
-        // =========================================================================
-        // PASS 4: Final Heights, Alignment, Culling, Hit-Testing & VRAM Emit (0 .. N)
-        // =========================================================================
-        let mut hot_id = 0u64;
-
-        for i in 0..n {
-            let elem = self.frame.elements[i];
-            let flags = elem.layout_flags;
-            let parent_no_select = i > 0 && self.scratch[elem.parent_idx as usize].no_select;
-            // @INVARIANT A text input and everything inside it stay out of the page selection, because the field has a separate caret and selection
-            self.scratch[i].no_select =
-                (flags & (LAYOUT_NO_SELECT | LAYOUT_TEXT_INPUT)) != 0 || parent_no_select;
-
-            // Step 4A: Finalize `h[i]` (`LAYOUT_EXPAND_H`).
-            if i == 0 {
-                if elem.height == 0 || (flags & LAYOUT_EXPAND_H) != 0 {
-                    self.scratch[0].h = viewport_h;
-                }
-            } else if (flags & LAYOUT_EXPAND_H) != 0 {
-                let p = elem.parent_idx as usize;
-                let p_flags = self.frame.elements[p].layout_flags;
-                if (flags & LAYOUT_OVERLAY) == 0 && (p_flags & LAYOUT_ROW) == 0 {
-                    let count = self.scratch[p].remaining_expand_h_count;
-                    if count > 0 {
-                        let share = self.scratch[p].remaining_free_h / i64::from(count);
-                        self.scratch[i].h += share;
-                        self.scratch[p].remaining_free_h -= share;
-                        self.scratch[p].remaining_expand_h_count -= 1;
-                    }
-                } else if (flags & LAYOUT_OVERLAY) != 0 || (p_flags & LAYOUT_WRAP) == 0 {
-                    self.scratch[i].h = self.scratch[i].h.max(self.scratch[p].inner_h);
-                }
-            }
-
-            // Step 4B: Position `(x[i], y[i])` and advance parent cursor.
-            let parent_clip = if i == 0 {
-                self.scratch[0].x = view_rect.min_x as i64;
-                self.scratch[0].y = view_rect.min_y as i64;
-                view_rect
-            } else {
-                let p = elem.parent_idx as usize;
-                let p_elem = self.frame.elements[p];
-                let p_flags = p_elem.layout_flags;
-                let p_gap = p_elem.gap as i64;
-                let p_is_row = (p_flags & LAYOUT_ROW) != 0;
-                let p_is_wrap = (p_flags & LAYOUT_WRAP) != 0;
-                let p_align_cross = (p_flags & ALIGN_CENTER_CROSS) != 0;
-
-                let cw = self.scratch[i].w;
-                let ch = self.scratch[i].h;
-
-                if (flags & LAYOUT_OVERLAY) != 0 {
-                    let p_inner_x = self.scratch[p].x + (p_elem.padding[3] as i64);
-                    let p_inner_y = self.scratch[p].y + (p_elem.padding[0] as i64);
-                    let free_w = (self.scratch[p].inner_w - cw).max(0);
-                    let free_h = (self.scratch[p].inner_h - ch).max(0);
-                    let anchor_x = if (flags & ANCHOR_CENTER_X) != 0 {
-                        free_w / 2
-                    } else if (flags & ANCHOR_RIGHT) != 0 {
-                        free_w
-                    } else {
-                        0
-                    };
-                    let anchor_y = if (flags & ANCHOR_CENTER_Y) != 0 {
-                        free_h / 2
-                    } else if (flags & ANCHOR_BOTTOM) != 0 {
-                        free_h
-                    } else {
-                        0
-                    };
-                    self.scratch[i].x = p_inner_x + anchor_x;
-                    self.scratch[i].y = p_inner_y + anchor_y;
-                } else if p_is_row && p_is_wrap && (p_flags & LAYOUT_MASONRY) != 0 {
-                    self.scratch[i].x += self.scratch[p].cursor_x;
-                    self.scratch[i].y += self.scratch[p].cursor_y;
-                } else if p_is_row && p_is_wrap {
-                    let child = i as u32;
-                    let is_first_line = child == self.intrinsic[p].first_child;
-                    if is_first_line || child == self.scratch[p].next_line_start {
-                        let p_inner_w = self.scratch[p].inner_w;
-                        let line = self.measure_wrap_line(child, p_inner_w, p_gap);
-                        if !is_first_line {
-                            self.scratch[p].cursor_y += self.scratch[p].line_max_h + p_gap;
-                        }
-                        let center_x = if (p_flags & ALIGN_CENTER_MAIN) != 0 {
-                            (p_inner_w - line.w).max(0) / 2
-                        } else {
-                            0
-                        };
-                        self.scratch[p].cursor_x =
-                            self.scratch[p].x + (p_elem.padding[3] as i64) + center_x;
-                        self.scratch[p].line_max_h = line.h;
-                        self.scratch[p].next_line_start = line.next_line_start;
-                    } else {
-                        self.scratch[p].cursor_x += p_gap;
-                    }
-                    let cross_off = if p_align_cross {
-                        (self.scratch[p].line_max_h - ch).max(0) / 2
-                    } else {
-                        0
-                    };
-                    self.scratch[i].x = self.scratch[p].cursor_x;
-                    self.scratch[i].y = self.scratch[p].cursor_y + cross_off;
-                    self.scratch[p].cursor_x += cw;
-                } else if p_is_row {
-                    let cross_off = if p_align_cross {
-                        (self.scratch[p].inner_h - ch).max(0) / 2
-                    } else {
-                        0
-                    };
-                    self.scratch[i].x = self.scratch[p].cursor_x;
-                    self.scratch[i].y = self.scratch[p].cursor_y + cross_off;
-                    self.scratch[p].cursor_x += cw + p_gap;
-                } else {
-                    let cross_off = if p_align_cross {
-                        (self.scratch[p].inner_w - cw).max(0) / 2
-                    } else {
-                        0
-                    };
-                    self.scratch[i].x = self.scratch[p].cursor_x + cross_off;
-                    self.scratch[i].y = self.scratch[p].cursor_y;
-                    self.scratch[p].cursor_y += ch + p_gap;
-                }
-
-                self.calculate_content_clip(p)
-            };
-
-            // Step 4C: Initialize `scratch[i]` for `i`'s own children.
-            let pad_top = elem.padding[0] as i64;
-            let pad_bottom = elem.padding[2] as i64;
-            let pad_left = elem.padding[3] as i64;
-
-            let inner_h = (self.scratch[i].h - (pad_top + pad_bottom)).max(0);
-            self.scratch[i].inner_h = inner_h;
-
-            let child_count = self.intrinsic[i].child_count;
-            let total_gaps_h = i64::from(child_count.saturating_sub(1)) * (elem.gap as i64);
-            self.scratch[i].remaining_free_h =
-                (inner_h - self.scratch[i].used_child_h - total_gaps_h).max(0);
-
-            let mut start_x = self.scratch[i].x + pad_left;
-            let mut start_y = self.scratch[i].y + pad_top;
-            if i == 0 {
-                start_y -= scroll_y as i64;
-            }
-
-            if (flags & ALIGN_CENTER_MAIN) != 0 {
-                let is_row = (flags & LAYOUT_ROW) != 0;
-                let is_wrap = (flags & LAYOUT_WRAP) != 0;
-                if is_row && !is_wrap && self.scratch[i].remaining_expand_w_count == 0 {
-                    start_x += self.scratch[i].remaining_free_w / 2;
-                } else if !is_row && self.scratch[i].remaining_expand_h_count == 0 {
-                    start_y += self.scratch[i].remaining_free_h / 2;
-                }
-            }
-            self.scratch[i].cursor_x = start_x;
-            self.scratch[i].cursor_y = start_y;
-
-            let x = self.scratch[i].x;
-            let y = self.scratch[i].y;
-            let w = self.scratch[i].w;
-            let h = self.scratch[i].h;
-
-            // @INVARIANT: Element `i`'s own box/icon primitive clips against `parent_clip` (so its
-            // outer SDF drop shadow is not sliced off by its own bounds), whereas `i`'s glyphs,
-            // descendant children, and hit-testing clip against `self_clip`.
-            let self_clip = parent_clip.intersect(ClipRect::from_rect_i64(x, y, w, h));
-            self.scratch[i].clip_rect = self_clip;
-
-            let is_text_input = (flags & LAYOUT_TEXT_INPUT) != 0;
-            let focus = focused_field.filter(|field| is_text_input && field.id == elem.id);
-            if let Some(focus) = focus {
-                self.solved_field = Some(self.solve_field_scroll(i, focus, atlas));
-            }
-
-            // Step 4D: Painter's-Order Hit-Testing (`hot_id`).
-            if elem.id != 0 && self_clip.contains(mouse_x, mouse_y) {
-                hot_id = elem.id;
-            }
-            if out_primitives.is_empty() {
-                continue;
-            }
-
-            // Step 4E: Viewport Culling & `GpuPrimitive` Emission.
-            if w > 0 && h > 0 && !parent_clip.is_empty() {
-                let is_rgba_buf = (flags & LAYOUT_RGBA_BUFFER) != 0;
-                let has_visible_box = is_rgba_buf
-                    || (elem.bg_color & 0xFF) != 0
-                    || (elem.border_width > 0 && (elem.border_color & 0xFF) != 0)
-                    || elem.shadow_blur > 0;
-
-                if has_visible_box {
-                    let shadow_pad = (elem.shadow_blur as i64) * 2;
-                    let expanded_box = ClipRect::from_rect_i64(
-                        x - shadow_pad,
-                        y - shadow_pad,
-                        w + shadow_pad * 2,
-                        h + shadow_pad * 2,
-                    );
-
-                    let is_visible = !parent_clip.intersect(expanded_box).is_empty();
-                    if is_visible && written == out_primitives.len() {
-                        dropped += 1;
-                    } else if is_visible {
-                        if is_rgba_buf {
-                            if !self.record_image_placement(i, written, parent_clip) {
-                                dropped += 1;
-                                continue;
-                            }
-                            out_primitives[written] = GpuPrimitive::default();
-                        } else {
-                            out_primitives[written] =
-                                build_box_primitive(elem, x, y, w, h, parent_clip, PRIM_KIND_BOX);
-                        }
-                        written += 1;
-                    }
-                }
-            }
-
-            // Step 4F: Emit `PRIM_KIND_GLYPH_GRAY` instances for visible text.
-            if (elem.text_len > 0 || focus.is_some())
-                && (flags & LAYOUT_RGBA_BUFFER) == 0
-                && (elem.text_color & 0xFF) != 0
-                && !self_clip.is_empty()
-            {
-                let text = self.get_element_text(i);
-                let selected_bytes = match focus {
-                    Some(focus) => focus.to_range(text),
-                    None => selected_range
-                        .as_ref()
-                        .and_then(|range| self.find_selected_bytes(i, range)),
-                };
-                let caret = focus.map(|focus| text.floor_char_boundary(focus.caret));
-                let caret_line_start = self.solved_field.map_or(0, |field| field.caret_line_start);
-                let preedit = (self.composed.as_ref())
-                    .filter(|composed| composed.index == i)
-                    .map(|composed| composed.preedit.clone());
-                let mut caret_rect = None;
-                let text_clip = self.calculate_content_clip(i);
-                let text_color = elem.text_color;
-                let box_kind = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0);
-
-                self.for_each_visible_element_line(i, atlas, |line| {
-                    let mut write = |rect, color, kind_and_offset| {
-                        write_flat_primitive(
-                            out_primitives,
-                            &mut written,
-                            &mut dropped,
-                            text_clip,
-                            rect,
-                            color,
-                            kind_and_offset,
-                        );
-                    };
-                    let line_end = line.byte_offset + line.text.len();
-                    let measure_to = |byte: usize| {
-                        let prefix = &line.text[..byte - line.byte_offset];
-                        i64::from(measure_text_width(atlas, prefix, line.font_size))
-                    };
-                    let measure_span = |bytes: &Range<usize>| {
-                        let start = bytes.start.max(line.byte_offset);
-                        let end = bytes.end.min(line_end);
-                        (start < end).then(|| {
-                            let box_x = line.start_x + measure_to(start);
-                            (box_x, line.start_x + measure_to(end) - box_x)
-                        })
-                    };
-                    if let Some((box_x, box_w)) = selected_bytes.as_ref().and_then(&measure_span) {
-                        let selection_box =
-                            ClipRect::from_rect_i64(box_x, line.top_y, box_w, line.line_h);
-                        write(selection_box, SELECTION_COLOR, box_kind);
-                    }
-
-                    let baseline_y = line.top_y + line.ascent;
-                    let mut pen_x_26_6 = 0i64;
-                    for ch in line.text.chars() {
-                        let phase = ((pen_x_26_6 >> 4) & 3) as u8;
-                        let m = atlas.glyph_metrics(ch, line.font_size, phase);
-                        let gx = line.start_x + (pen_x_26_6 >> 6) + (m.bearing_x as i64);
-                        let gy = baseline_y - (m.bearing_y as i64);
-                        pen_x_26_6 += m.advance_26_6 as i64;
-
-                        if m.width > 0 && m.height > 0 {
-                            let glyph_box =
-                                ClipRect::from_rect_i64(gx, gy, m.width.into(), m.height.into());
-                            let glyph_kind = GpuPrimitive::pack_kind_and_offset(
-                                PRIM_KIND_GLYPH_GRAY,
-                                m.atlas_offset,
-                            );
-                            write(glyph_box, text_color, glyph_kind);
-                        }
-                    }
-
-                    if let Some((box_x, box_w)) = preedit.as_ref().and_then(&measure_span) {
-                        let underline_y = line.top_y + line.line_h - PREEDIT_UNDERLINE_PX;
-                        let underline = ClipRect::from_rect_i64(
-                            box_x,
-                            underline_y,
-                            box_w,
-                            PREEDIT_UNDERLINE_PX,
-                        );
-                        write(underline, text_color, box_kind);
-                    }
-
-                    if let Some(byte) = caret
-                        && line.byte_offset == caret_line_start
-                    {
-                        let caret_x = line.start_x + measure_to(byte.min(line_end));
-                        let caret_box = ClipRect::from_rect_i64(
-                            caret_x,
-                            line.top_y,
-                            CARET_WIDTH_PX,
-                            line.line_h,
-                        );
-                        write(caret_box, text_color, box_kind);
-                        caret_rect = Some(caret_box);
-                    }
-                });
-                if focus.is_some() {
-                    self.solved_caret = caret_rect;
-                }
-            }
+        if let Some(focus) = focused_field
+            && let Some(index) = self.find_field_index(focus.id)
+        {
+            self.solved_field = Some(self.solve_field_scroll(index, focus, atlas));
         }
-
+        let hot_id = self.hit_test(mouse_x, mouse_y);
+        let emitted = if out_primitives.is_empty() {
+            LayoutSolveResult::default()
+        } else {
+            self.emit_primitives(view_rect, selection, focused_field, atlas, out_primitives)
+        };
         LayoutSolveResult {
             hot_id,
-            emitted_primitives: written,
-            dropped_primitives: dropped,
-            content_h,
+            content_h: self.content_h,
+            ..emitted
         }
     }
 
@@ -1119,9 +690,7 @@ impl LayoutSolver {
     }
 
     pub fn hit_test_index(&self, mouse_x: i32, mouse_y: i32) -> Option<usize> {
-        self.get_solved_nodes()
-            .iter()
-            .rposition(|scratch| scratch.clip_rect.contains(mouse_x, mouse_y))
+        self.find_topmost_visible(|_, node| node.clip_rect.contains(mouse_x, mouse_y))
     }
 
     pub fn is_text_input_at(&self, mouse_x: i32, mouse_y: i32) -> bool {
@@ -1145,7 +714,7 @@ impl LayoutSolver {
         let mut hit_on_line = None;
         let mut last_line_end = None;
         let mut first_line_start = None;
-        for i in 0..self.count_solved_nodes() {
+        for i in self.visible_indices.iter().map(|&index| index as usize) {
             if !self.is_element_selectable(i) {
                 continue;
             }
@@ -1199,10 +768,9 @@ impl LayoutSolver {
         picks_glyph_cell: bool,
         atlas: &impl FontAtlas,
     ) -> Option<usize> {
-        let index = (0..self.count_solved_nodes()).find(|&index| {
-            let elem = &self.frame.elements[index];
-            elem.id == field_id && (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0
-        })?;
+        let index = self
+            .find_field_index(field_id)
+            .filter(|&index| index < self.count_solved_nodes())?;
         let mut byte = None;
         self.for_each_visible_element_line(index, atlas, |line| {
             if byte.is_none() || line.top_y <= i64::from(mouse_y) {
@@ -1317,14 +885,34 @@ impl LayoutSolver {
     }
 
     fn is_no_select_at(&self, mouse_x: i32, mouse_y: i32) -> bool {
+        self.find_topmost_visible(|index, node| {
+            (self.frame.elements[index].id != 0 || node.no_select)
+                && node.clip_rect.contains(mouse_x, mouse_y)
+        })
+        .is_some_and(|index| self.get_solved_nodes()[index].no_select)
+    }
+
+    fn find_topmost_visible(
+        &self,
+        is_hit: impl Fn(usize, &LayoutNodeScratch) -> bool,
+    ) -> Option<usize> {
         let solved_nodes = self.get_solved_nodes();
-        solved_nodes
+        self.visible_indices
             .iter()
-            .zip(&self.frame.elements)
-            .rposition(|(scratch, elem)| {
-                (elem.id != 0 || scratch.no_select) && scratch.clip_rect.contains(mouse_x, mouse_y)
+            .rev()
+            .map(|&index| index as usize)
+            .find(|&index| is_hit(index, &solved_nodes[index]))
+    }
+
+    fn find_field_index(&self, id: u64) -> Option<usize> {
+        self.find_text_input(id)
+            .map(|input| input.index)
+            .or_else(|| {
+                self.frame
+                    .elements
+                    .iter()
+                    .position(|elem| elem.id == id && (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0)
             })
-            .is_some_and(|index| solved_nodes[index].no_select)
     }
 
     fn find_selected_bytes(&self, index: usize, range: &Range<TextPos>) -> Option<Range<usize>> {
@@ -1355,9 +943,13 @@ impl LayoutSolver {
         self.child_width_maxima.clear();
         self.child_width_maxima
             .resize(n, ChildWidthMaxima::default());
+        self.expand_h_indices.clear();
         for i in (0..n).rev() {
             let elem = self.frame.elements[i];
             let flags = elem.layout_flags;
+            if i > 0 && (flags & LAYOUT_EXPAND_H) != 0 {
+                self.expand_h_indices.push(i as u32);
+            }
             // @INVARIANT A wrapping text or a text input that expands takes its width from the parent, so a long text never widens the row it sits in
             let fills_width =
                 (flags & LAYOUT_EXPAND_W) != 0 && (flags & (LAYOUT_WRAP | LAYOUT_TEXT_INPUT)) != 0;
@@ -1430,7 +1022,498 @@ impl LayoutSolver {
         }
     }
 
-    fn place_masonry_children(&mut self, parent: usize) -> i64 {
+    // @PERF Stays out of line, so `solve` carries only the decisions
+    #[inline(never)]
+    fn measure_elements(&mut self, viewport_w: i64, viewport_h: i64, atlas: &impl FontAtlas) {
+        let n = self.frame.elements.len();
+
+        // =========================================================================
+        // PASS 2 Final Widths, Parent Bound & `LAYOUT_EXPAND_W` Shares (Forward 0 .. N)
+        // =========================================================================
+        for i in 0..n {
+            let elem = self.frame.elements[i];
+            let flags = elem.layout_flags;
+            let is_expand_w = (flags & LAYOUT_EXPAND_W) != 0;
+            let intrinsic = self.intrinsic[i];
+            self.scratch[i].w = intrinsic.pref_w;
+            self.scratch[i].remaining_expand_w_count = intrinsic.expand_w_count;
+            self.scratch[i].used_child_h = 0;
+            self.scratch[i].max_child_h = 0;
+            self.scratch[i].remaining_expand_h_count = 0;
+
+            if i == 0 {
+                if elem.width == 0 || is_expand_w {
+                    self.scratch[0].w = viewport_w;
+                }
+            } else {
+                let p = elem.parent_idx as usize;
+                let p_flags = self.frame.elements[p].layout_flags;
+                let p_inner_w = self.scratch[p].inner_w;
+                let width = elem.width as i64;
+                if (flags & LAYOUT_OVERLAY) == 0
+                    && (p_flags & LAYOUT_ROW) != 0
+                    && (p_flags & LAYOUT_WRAP) == 0
+                {
+                    let count = self.scratch[p].remaining_expand_w_count;
+                    if is_expand_w && count > 0 {
+                        // @INVARIANT Pass 1 counted the basis of this child in the used width of the row, so the basis plus the share keeps the sum exact to the pixel
+                        let share = self.scratch[p].remaining_free_w / i64::from(count);
+                        self.scratch[i].w = width + share;
+                        self.scratch[p].remaining_free_w -= share;
+                        self.scratch[p].remaining_expand_w_count -= 1;
+                    }
+                } else if is_expand_w {
+                    self.scratch[i].w = width.max(p_inner_w);
+                } else if elem.width == 0 && (flags & LAYOUT_RGBA_BUFFER) == 0 {
+                    // @INVARIANT The shader stretches a pixel buffer over its box, so a buffer keeps the width of its pixels past the parent
+                    self.scratch[i].w = self.scratch[i].w.min(p_inner_w);
+                }
+            }
+
+            let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
+            let inner_w = (self.scratch[i].w - pad_h).max(0);
+            self.scratch[i].inner_w = inner_w;
+            let total_gaps_w =
+                i64::from(intrinsic.child_count.saturating_sub(1)) * (elem.gap as i64);
+            self.scratch[i].remaining_free_w =
+                (inner_w - intrinsic.used_child_w - total_gaps_w).max(0);
+        }
+
+        // =========================================================================
+        // PASS 3 Wrap & Intrinsic Heights (Reverse N - 1 ..= 0)
+        // =========================================================================
+        for i in (0..n).rev() {
+            let elem = self.frame.elements[i];
+            let flags = elem.layout_flags;
+            let is_row = (flags & LAYOUT_ROW) != 0;
+            let is_wrap = (flags & LAYOUT_WRAP) != 0;
+            let is_masonry = is_row && is_wrap && (flags & LAYOUT_MASONRY) != 0;
+
+            let h = if elem.height > 0 {
+                elem.height as i64
+            } else {
+                let pad_v = (elem.padding[0] as i64) + (elem.padding[2] as i64);
+                let gap = elem.gap as i64;
+                let inner_w = self.scratch[i].inner_w;
+                let child_content_h = if is_masonry {
+                    self.place_masonry_children(i, 0, 0)
+                } else if is_row && is_wrap {
+                    let mut wrapped_h = 0;
+                    let mut line_start = self.intrinsic[i].first_child;
+                    while line_start != 0 {
+                        let line = self.measure_wrap_line(line_start, inner_w, gap);
+                        wrapped_h += line.h + gap;
+                        line_start = line.next_line_start;
+                    }
+                    (wrapped_h - gap).max(0)
+                } else if is_row {
+                    self.scratch[i].max_child_h
+                } else {
+                    let child_count = self.intrinsic[i].child_count;
+                    self.scratch[i].used_child_h + i64::from(child_count.saturating_sub(1)) * gap
+                };
+                let text_h = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
+                    (elem.bg_color >> 16) as i64
+                } else if elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0 {
+                    let font_size = elem.font_size.max(1);
+                    let lines = if is_wrap {
+                        count_text_lines(self.get_element_text(i), font_size, Some(inner_w), atlas)
+                    } else {
+                        i64::from(self.intrinsic[i].text_lines)
+                    };
+                    lines * (atlas.line_height(font_size) as i64)
+                } else {
+                    0
+                };
+                child_content_h.max(text_h) + pad_v
+            };
+            self.scratch[i].h = h;
+            self.calculate_inner_height(i);
+
+            if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
+                let p = elem.parent_idx as usize;
+                self.scratch[p].used_child_h += h;
+                self.scratch[p].max_child_h = self.scratch[p].max_child_h.max(h);
+                if (flags & LAYOUT_EXPAND_H) != 0 {
+                    self.scratch[p].remaining_expand_h_count += 1;
+                }
+            }
+        }
+
+        // @INVARIANT The content height is the root as Pass 3 measured it, because the root then stretches to the viewport and that height would allow no scroll
+        self.content_h = clamp_to_i32(self.scratch[0].h);
+        let root = self.frame.elements[0];
+        if root.height == 0 || (root.layout_flags & LAYOUT_EXPAND_H) != 0 {
+            self.scratch[0].h = viewport_h;
+            self.calculate_inner_height(0);
+        }
+        // @INVARIANT Pass 1 lists every node with `LAYOUT_EXPAND_H` in descending order, so this walk from the end of the list reaches a parent before its expanding children, and a parent without the flag keeps the height Pass 3 gave it
+        for position in (0..self.expand_h_indices.len()).rev() {
+            let i = self.expand_h_indices[position] as usize;
+            let elem = self.frame.elements[i];
+            let flags = elem.layout_flags;
+            let p = elem.parent_idx as usize;
+            let p_flags = self.frame.elements[p].layout_flags;
+            if (flags & LAYOUT_OVERLAY) == 0 && (p_flags & LAYOUT_ROW) == 0 {
+                let count = self.scratch[p].remaining_expand_h_count;
+                if count > 0 {
+                    let share = self.scratch[p].remaining_free_h / i64::from(count);
+                    self.scratch[i].h += share;
+                    self.scratch[p].remaining_free_h -= share;
+                    self.scratch[p].remaining_expand_h_count -= 1;
+                }
+            } else if (flags & LAYOUT_OVERLAY) != 0 || (p_flags & LAYOUT_WRAP) == 0 {
+                self.scratch[i].h = self.scratch[i].h.max(self.scratch[p].inner_h);
+            }
+            self.calculate_inner_height(i);
+        }
+    }
+
+    #[inline(always)]
+    fn calculate_inner_height(&mut self, index: usize) {
+        let elem = &self.frame.elements[index];
+        let pad_v = (elem.padding[0] as i64) + (elem.padding[2] as i64);
+        let inner_h = (self.scratch[index].h - pad_v).max(0);
+        self.scratch[index].inner_h = inner_h;
+        let child_count = self.intrinsic[index].child_count;
+        let total_gaps_h = i64::from(child_count.saturating_sub(1)) * (elem.gap as i64);
+        self.scratch[index].remaining_free_h =
+            (inner_h - self.scratch[index].used_child_h - total_gaps_h).max(0);
+    }
+
+    // @PERF Stays out of line, so `solve` carries only the decisions
+    #[inline(never)]
+    fn place_elements(&mut self, placed: PlaceKey) {
+        let PlaceKey {
+            view_rect,
+            scroll_y,
+        } = placed;
+        let n = self.frame.elements.len();
+        self.visible_indices.clear();
+        for i in 0..n {
+            let elem = self.frame.elements[i];
+            let flags = elem.layout_flags;
+            let parent_no_select = i > 0 && self.scratch[elem.parent_idx as usize].no_select;
+            // @INVARIANT A text input and everything inside it stay out of the page selection, because the field has a separate caret and selection
+            self.scratch[i].no_select =
+                (flags & (LAYOUT_NO_SELECT | LAYOUT_TEXT_INPUT)) != 0 || parent_no_select;
+
+            let parent_clip = if i == 0 {
+                self.scratch[0].x = view_rect.min_x as i64;
+                self.scratch[0].y = view_rect.min_y as i64;
+                view_rect
+            } else {
+                let p = elem.parent_idx as usize;
+                let p_elem = self.frame.elements[p];
+                let p_flags = p_elem.layout_flags;
+                let p_gap = p_elem.gap as i64;
+                let p_is_row = (p_flags & LAYOUT_ROW) != 0;
+                let p_is_wrap = (p_flags & LAYOUT_WRAP) != 0;
+                let p_align_cross = (p_flags & ALIGN_CENTER_CROSS) != 0;
+
+                let cw = self.scratch[i].w;
+                let ch = self.scratch[i].h;
+
+                if (flags & LAYOUT_OVERLAY) != 0 {
+                    let p_inner_x = self.scratch[p].x + (p_elem.padding[3] as i64);
+                    let p_inner_y = self.scratch[p].y + (p_elem.padding[0] as i64);
+                    let free_w = (self.scratch[p].inner_w - cw).max(0);
+                    let free_h = (self.scratch[p].inner_h - ch).max(0);
+                    let anchor_x = if (flags & ANCHOR_CENTER_X) != 0 {
+                        free_w / 2
+                    } else if (flags & ANCHOR_RIGHT) != 0 {
+                        free_w
+                    } else {
+                        0
+                    };
+                    let anchor_y = if (flags & ANCHOR_CENTER_Y) != 0 {
+                        free_h / 2
+                    } else if (flags & ANCHOR_BOTTOM) != 0 {
+                        free_h
+                    } else {
+                        0
+                    };
+                    self.scratch[i].x = p_inner_x + anchor_x;
+                    self.scratch[i].y = p_inner_y + anchor_y;
+                } else if p_is_row && p_is_wrap && (p_flags & LAYOUT_MASONRY) != 0 {
+                    // @INVARIANT The cursor step of the masonry parent placed this child, because the parent comes first in index order
+                } else if p_is_row && p_is_wrap {
+                    let child = i as u32;
+                    let is_first_line = child == self.intrinsic[p].first_child;
+                    if is_first_line || child == self.scratch[p].next_line_start {
+                        let p_inner_w = self.scratch[p].inner_w;
+                        let line = self.measure_wrap_line(child, p_inner_w, p_gap);
+                        if !is_first_line {
+                            self.scratch[p].cursor_y += self.scratch[p].line_max_h + p_gap;
+                        }
+                        let center_x = if (p_flags & ALIGN_CENTER_MAIN) != 0 {
+                            (p_inner_w - line.w).max(0) / 2
+                        } else {
+                            0
+                        };
+                        self.scratch[p].cursor_x =
+                            self.scratch[p].x + (p_elem.padding[3] as i64) + center_x;
+                        self.scratch[p].line_max_h = line.h;
+                        self.scratch[p].next_line_start = line.next_line_start;
+                    } else {
+                        self.scratch[p].cursor_x += p_gap;
+                    }
+                    let cross_off = if p_align_cross {
+                        (self.scratch[p].line_max_h - ch).max(0) / 2
+                    } else {
+                        0
+                    };
+                    self.scratch[i].x = self.scratch[p].cursor_x;
+                    self.scratch[i].y = self.scratch[p].cursor_y + cross_off;
+                    self.scratch[p].cursor_x += cw;
+                } else if p_is_row {
+                    let cross_off = if p_align_cross {
+                        (self.scratch[p].inner_h - ch).max(0) / 2
+                    } else {
+                        0
+                    };
+                    self.scratch[i].x = self.scratch[p].cursor_x;
+                    self.scratch[i].y = self.scratch[p].cursor_y + cross_off;
+                    self.scratch[p].cursor_x += cw + p_gap;
+                } else {
+                    let cross_off = if p_align_cross {
+                        (self.scratch[p].inner_w - cw).max(0) / 2
+                    } else {
+                        0
+                    };
+                    self.scratch[i].x = self.scratch[p].cursor_x + cross_off;
+                    self.scratch[i].y = self.scratch[p].cursor_y;
+                    self.scratch[p].cursor_y += ch + p_gap;
+                }
+
+                self.calculate_content_clip(p)
+            };
+
+            let mut start_x = self.scratch[i].x + (elem.padding[3] as i64);
+            let mut start_y = self.scratch[i].y + (elem.padding[0] as i64);
+            if i == 0 {
+                start_y -= scroll_y as i64;
+            }
+
+            let is_row = (flags & LAYOUT_ROW) != 0;
+            let is_wrap = (flags & LAYOUT_WRAP) != 0;
+            // @INVARIANT Measure leaves the expand counts and the free space after the expanding children took their shares, and the last share takes all that is left, so a line with expanding children centers by 0
+            if (flags & ALIGN_CENTER_MAIN) != 0 {
+                if is_row && !is_wrap && self.scratch[i].remaining_expand_w_count == 0 {
+                    start_x += self.scratch[i].remaining_free_w / 2;
+                } else if !is_row && self.scratch[i].remaining_expand_h_count == 0 {
+                    start_y += self.scratch[i].remaining_free_h / 2;
+                }
+            }
+            self.scratch[i].cursor_x = start_x;
+            self.scratch[i].cursor_y = start_y;
+            if is_row && is_wrap && (flags & LAYOUT_MASONRY) != 0 {
+                self.place_masonry_children(i, start_x, start_y);
+            }
+
+            let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[i];
+            // @INVARIANT The box of an element clips against the clip of its parent, so a drop shadow reaches past the box, while the glyphs, the children and the hit test of the element clip against its `clip_rect`
+            let self_clip = parent_clip.intersect(ClipRect::from_rect_i64(x, y, w, h));
+            self.scratch[i].clip_rect = self_clip;
+
+            // @INVARIANT The visible list holds every element whose box grown by its shadow meets the parent clip, which includes every element with a clip that is not empty, so emit and the hit tests find in it all they draw or hit
+            if !self_clip.is_empty() || (elem.shadow_blur > 0 && w > 0 && h > 0) {
+                let shadow_pad = (elem.shadow_blur as i64) * 2;
+                let shadow_box = ClipRect::from_rect_i64(
+                    x - shadow_pad,
+                    y - shadow_pad,
+                    w + shadow_pad * 2,
+                    h + shadow_pad * 2,
+                );
+                if !parent_clip.intersect(shadow_box).is_empty() {
+                    self.visible_indices.push(i as u32);
+                }
+            }
+        }
+    }
+
+    // @PERF Stays out of line, so `solve` carries only the decisions
+    // @PERF The primitives are written straight into the mapped ring slot. Five points keep it fast.
+    // (1) The slot is write-combining memory behind PCIe. One read from it costs 1 to 2 µs at Gen1, so
+    //     the solver never reads the slot back. It only writes and keeps the `written` cursor in a local.
+    // (2) The writes happen one primitive at a time inside this loop, so the transfer over the link runs
+    //     while the solver computes the next primitive. A `Vec` with one memcpy at the end measured
+    //     12 % slower at 17,074 primitives (880 µs against 775 µs on the RTX 3070).
+    // (3) The store kind makes no difference. memcpy, SSE2 aligned stores, SSE2 and AVX2 non-temporal
+    //     stores all measured 23 GB/s into the BAR and 31 GB/s into system memory from 512 KB to 4 MB.
+    // (4) The bandwidth is the link's. The GPU idles at PCIe Gen1 and P8 with about 3 GB/s into the
+    //     BAR and reaches Gen4 with 23 GB/s only under GPU load. No host code changes that.
+    // (5) The slots are zeroed once at creation, so the `&mut [GpuPrimitive]` over the ring slot and the
+    //     `&mut [u8]` over the atlas slot stay valid for the whole run.
+    // A change that buffers the primitives before the slot or reads the slot back brings the cost back.
+    #[inline(never)]
+    fn emit_primitives(
+        &mut self,
+        view_rect: ClipRect,
+        selection: Option<TextSelection>,
+        focused_field: Option<FocusedField>,
+        atlas: &impl FontAtlas,
+        out_primitives: &mut [GpuPrimitive],
+    ) -> LayoutSolveResult {
+        let mut written = 0usize;
+        let mut dropped = 0usize;
+        let n = self.frame.elements.len();
+        let selected_range = selection.and_then(|selection| selection.to_range(n));
+
+        for position in 0..self.visible_indices.len() {
+            let i = self.visible_indices[position] as usize;
+            let elem = self.frame.elements[i];
+            let flags = elem.layout_flags;
+            let LayoutNodeScratch {
+                x,
+                y,
+                w,
+                h,
+                clip_rect: self_clip,
+                ..
+            } = self.scratch[i];
+            let parent_clip = if i == 0 {
+                view_rect
+            } else {
+                self.calculate_content_clip(elem.parent_idx as usize)
+            };
+            let is_text_input = (flags & LAYOUT_TEXT_INPUT) != 0;
+            let focus = focused_field.filter(|field| is_text_input && field.id == elem.id);
+
+            let is_rgba_buf = (flags & LAYOUT_RGBA_BUFFER) != 0;
+            let has_visible_box = is_rgba_buf
+                || (elem.bg_color & 0xFF) != 0
+                || (elem.border_width > 0 && (elem.border_color & 0xFF) != 0)
+                || elem.shadow_blur > 0;
+            // @INVARIANT Place lists an element only when its box grown by its shadow meets the parent clip, so every listed box is visible
+            if has_visible_box && written == out_primitives.len() {
+                dropped += 1;
+            } else if has_visible_box {
+                if is_rgba_buf {
+                    if !self.record_image_placement(i, written, parent_clip) {
+                        dropped += 1;
+                        continue;
+                    }
+                    out_primitives[written] = GpuPrimitive::default();
+                } else {
+                    out_primitives[written] =
+                        build_box_primitive(elem, x, y, w, h, parent_clip, PRIM_KIND_BOX);
+                }
+                written += 1;
+            }
+
+            if (elem.text_len > 0 || focus.is_some())
+                && (flags & LAYOUT_RGBA_BUFFER) == 0
+                && (elem.text_color & 0xFF) != 0
+                && !self_clip.is_empty()
+            {
+                let text = self.get_element_text(i);
+                let selected_bytes = match focus {
+                    Some(focus) => focus.to_range(text),
+                    None => selected_range
+                        .as_ref()
+                        .and_then(|range| self.find_selected_bytes(i, range)),
+                };
+                let caret = focus.map(|focus| text.floor_char_boundary(focus.caret));
+                let caret_line_start = self.solved_field.map_or(0, |field| field.caret_line_start);
+                let preedit = (self.composed.as_ref())
+                    .filter(|composed| composed.index == i)
+                    .map(|composed| composed.preedit.clone());
+                let mut caret_rect = None;
+                let text_clip = self.calculate_content_clip(i);
+                let text_color = elem.text_color;
+                let box_kind = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0);
+
+                self.for_each_visible_element_line(i, atlas, |line| {
+                    let mut write = |rect, color, kind_and_offset| {
+                        write_flat_primitive(
+                            out_primitives,
+                            &mut written,
+                            &mut dropped,
+                            text_clip,
+                            rect,
+                            color,
+                            kind_and_offset,
+                        );
+                    };
+                    let line_end = line.byte_offset + line.text.len();
+                    let measure_to = |byte: usize| {
+                        let prefix = &line.text[..byte - line.byte_offset];
+                        i64::from(measure_text_width(atlas, prefix, line.font_size))
+                    };
+                    let measure_span = |bytes: &Range<usize>| {
+                        let start = bytes.start.max(line.byte_offset);
+                        let end = bytes.end.min(line_end);
+                        (start < end).then(|| {
+                            let box_x = line.start_x + measure_to(start);
+                            (box_x, line.start_x + measure_to(end) - box_x)
+                        })
+                    };
+                    if let Some((box_x, box_w)) = selected_bytes.as_ref().and_then(&measure_span) {
+                        let selection_box =
+                            ClipRect::from_rect_i64(box_x, line.top_y, box_w, line.line_h);
+                        write(selection_box, SELECTION_COLOR, box_kind);
+                    }
+
+                    let baseline_y = line.top_y + line.ascent;
+                    let mut pen_x_26_6 = 0i64;
+                    for ch in line.text.chars() {
+                        let phase = ((pen_x_26_6 >> 4) & 3) as u8;
+                        let m = atlas.glyph_metrics(ch, line.font_size, phase);
+                        let gx = line.start_x + (pen_x_26_6 >> 6) + (m.bearing_x as i64);
+                        let gy = baseline_y - (m.bearing_y as i64);
+                        pen_x_26_6 += m.advance_26_6 as i64;
+
+                        if m.width > 0 && m.height > 0 {
+                            let glyph_box =
+                                ClipRect::from_rect_i64(gx, gy, m.width.into(), m.height.into());
+                            let glyph_kind = GpuPrimitive::pack_kind_and_offset(
+                                PRIM_KIND_GLYPH_GRAY,
+                                m.atlas_offset,
+                            );
+                            write(glyph_box, text_color, glyph_kind);
+                        }
+                    }
+
+                    if let Some((box_x, box_w)) = preedit.as_ref().and_then(&measure_span) {
+                        let underline_y = line.top_y + line.line_h - PREEDIT_UNDERLINE_PX;
+                        let underline = ClipRect::from_rect_i64(
+                            box_x,
+                            underline_y,
+                            box_w,
+                            PREEDIT_UNDERLINE_PX,
+                        );
+                        write(underline, text_color, box_kind);
+                    }
+
+                    if let Some(byte) = caret
+                        && line.byte_offset == caret_line_start
+                    {
+                        let caret_x = line.start_x + measure_to(byte.min(line_end));
+                        let caret_box = ClipRect::from_rect_i64(
+                            caret_x,
+                            line.top_y,
+                            CARET_WIDTH_PX,
+                            line.line_h,
+                        );
+                        write(caret_box, text_color, box_kind);
+                        caret_rect = Some(caret_box);
+                    }
+                });
+                if focus.is_some() {
+                    self.solved_caret = caret_rect;
+                }
+            }
+        }
+
+        LayoutSolveResult {
+            emitted_primitives: written,
+            dropped_primitives: dropped,
+            ..LayoutSolveResult::default()
+        }
+    }
+
+    fn place_masonry_children(&mut self, parent: usize, origin_x: i64, origin_y: i64) -> i64 {
         let first = self.intrinsic[parent].first_child as usize;
         if first == 0 {
             return 0;
@@ -1451,8 +1534,8 @@ impl LayoutSolver {
             let column = (0..columns as usize)
                 .min_by_key(|&column| heights[column])
                 .unwrap_or(0);
-            self.scratch[child].x = offset_x + column as i64 * stride;
-            self.scratch[child].y = heights[column];
+            self.scratch[child].x = origin_x + offset_x + column as i64 * stride;
+            self.scratch[child].y = origin_y + heights[column];
             heights[column] += self.scratch[child].h + gap;
             child = self.intrinsic[child].next_sibling as usize;
         }
@@ -1484,11 +1567,7 @@ impl LayoutSolver {
         if preedit.is_empty() {
             return focus;
         }
-        let index = (0..self.frame.elements.len()).find(|&index| {
-            let elem = &self.frame.elements[index];
-            elem.id == focus.id && (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0
-        });
-        let Some(index) = index else {
+        let Some(index) = self.find_field_index(focus.id) else {
             return focus;
         };
         let text = self.get_element_text(index);
@@ -1538,12 +1617,9 @@ impl LayoutSolver {
     }
 
     fn find_hot_index(&self, mouse_x: i32, mouse_y: i32) -> Option<usize> {
-        self.get_solved_nodes()
-            .iter()
-            .zip(&self.frame.elements)
-            .rposition(|(scratch, elem)| {
-                elem.id != 0 && scratch.clip_rect.contains(mouse_x, mouse_y)
-            })
+        self.find_topmost_visible(|index, node| {
+            self.frame.elements[index].id != 0 && node.clip_rect.contains(mouse_x, mouse_y)
+        })
     }
 
     // @INVARIANT The box inside the padding clips the text, the caret and the children of a field, while its clip_rect stays the outer box, so a press on the padding still finds the field
@@ -1658,7 +1734,10 @@ impl LayoutSolver {
         };
         let field = self.solved_field.filter(|field| field.index == index);
         let scroll_x = field.map_or(0, |field| field.scroll_x);
-        let root_scroll_y = if index == 0 { self.solved_scroll_y } else { 0 };
+        let root_scroll_y = match self.place_key {
+            Some(placed) if index == 0 => placed.scroll_y,
+            _ => 0,
+        };
         let scroll_y = i64::from(root_scroll_y) + field.map_or(0, |field| field.scroll_y);
         let text_origin_x = scratch.x + (elem.padding[3] as i64) - scroll_x;
         let text_origin_y = scratch.y + (elem.padding[0] as i64) - scroll_y + base_y_offset;
@@ -1816,6 +1895,12 @@ struct WrapLine {
     w: i64,
     h: i64,
     next_line_start: u32,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct PlaceKey {
+    view_rect: ClipRect,
+    scroll_y: i32,
 }
 
 // @INVARIANT Pass 0 keeps the elements and the text of a frame inside the frame arena, so a count of children, an index and a count of lines all fit a `u32`. Root `0` has no parent and every child has an index above `0`, so `0` ends a list of children
@@ -2252,7 +2337,7 @@ pub(crate) mod tests {
         let text = Style::new().font(14).text_color(HOST_TEXT_COLOR);
         let mut ui = solver.begin_host_frame(0, 0);
         let field = ui.style_text_field(FIELD);
-        let area = ui.style_text_area(OTHER_FIELD);
+        let area = ui.style_text_area(OTHER_FIELD).h(32);
         ui.container(Style::new().col().pad(8).gap(8).bg(HOST_ROOT_BG), |ui| {
             ui.container(Style::new().row().expand_w().gap(8), |ui| {
                 ui.node(Style::new().w(16).h(16).bg(HOST_ROOT_BG));
@@ -2291,23 +2376,35 @@ pub(crate) mod tests {
         kept: &mut LayoutSolver,
         mut capture: impl FnMut(&mut LayoutSolver),
         capacity: usize,
-        solve: impl Fn(&mut LayoutSolver, &mut [GpuPrimitive]) -> LayoutSolveResult,
+        pointer: [i32; 2],
+        solve: impl Fn(&mut LayoutSolver, [i32; 2], &mut [GpuPrimitive]) -> LayoutSolveResult,
     ) {
         let mut fresh = LayoutSolver::new();
         capture(&mut fresh);
         let mut kept_prims = vec![GpuPrimitive::default(); capacity];
         let mut fresh_prims = vec![GpuPrimitive::default(); capacity];
         assert_eq!(
-            solve(kept, &mut kept_prims),
-            solve(&mut fresh, &mut fresh_prims)
+            solve(kept, pointer, &mut kept_prims),
+            solve(&mut fresh, pointer, &mut fresh_prims)
         );
         assert_eq!(kept_prims, fresh_prims);
-        let collect_nodes = |solver: &LayoutSolver| {
-            (0..solver.count_solved_nodes())
+        let [mouse_x, mouse_y] = pointer;
+        let collect_state = |solver: &LayoutSolver| {
+            let nodes = (0..solver.count_solved_nodes())
                 .map(|index| (solver.get_node_rect(index), solver.get_node_clip(index)))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            let field = (
+                solver.get_field_scroll(),
+                solver.get_field_max_scroll_y(),
+                solver.get_caret_rect(),
+            );
+            let hit = (
+                solver.hit_test(mouse_x, mouse_y),
+                solver.hit_test_index(mouse_x, mouse_y),
+            );
+            (nodes, field, hit)
         };
-        assert_eq!(collect_nodes(kept), collect_nodes(&fresh));
+        assert_eq!(collect_state(kept), collect_state(&fresh));
     }
 
     // Catches Pass 0 security boundary bypasses: cycle-forming `parent_idx >= i`, conflicting
@@ -3084,7 +3181,7 @@ pub(crate) mod tests {
         assert_eq!(capped[..], prims[..5]);
     }
 
-    // Catches an index hit test that skips id 0 elements or reads a stale scratch, and a node rect or clip that misses the scroll offset.
+    // Catches an index hit test that skips id 0 elements or finds an element of a solve that was forgotten, swapped out or cleared, and a node rect or clip that misses the scroll offset.
     #[test]
     fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
         let mut arena = TestArena::new();
@@ -3102,6 +3199,11 @@ pub(crate) mod tests {
             solver.get_node_clip(5001),
             ClipRect::from_viewport(0, 0, 1000, 80)
         );
+        solver.forget_solve();
+        assert_eq!(solver.hit_test_index(500, 10), None);
+        solver.solve(viewport, 400_000, 500, 10, None, None, &atlas, &mut []);
+        solver.swap_frame(&mut CapturedFrame::default());
+        assert_eq!(solver.hit_test_index(500, 10), None);
 
         let mut ui = solver.begin_host_frame(0, 0);
         ui.container(Style::new().col().pad(10), |ui| {
@@ -3127,6 +3229,51 @@ pub(crate) mod tests {
         let short = solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
         assert_eq!(short.content_h, 124);
         assert_eq!(solver.get_node_rect(0).h, 800);
+    }
+
+    // Catches an expanding child that takes its share of the parent height before the parent took its share, a share that loses the odd pixel, a root with a fixed height stretched to the viewport, a column that centers children that took all its free height, and a list of expanding nodes kept from the frame before.
+    #[test]
+    fn expanding_children_share_the_final_height_of_their_parent_down_the_tree() {
+        let mut solver = LayoutSolver::new();
+        let atlas = DeterministicAtlas;
+        let viewport = ClipRect::from_viewport(0, 0, 400, 500);
+        let node = |height| Style::new().w(10).h(height);
+        for _ in 0..2 {
+            let mut ui = solver.begin_host_frame(0, 0);
+            ui.container(Style::new().col().h(300), |ui| {
+                ui.node(node(40));
+                let column = Style::new().col().center_main().expand_h().w(100);
+                ui.container(column, |ui| {
+                    ui.node(node(10).expand_h());
+                    ui.node(node(10).expand_h());
+                    ui.node(node(3));
+                });
+                ui.node(node(10).expand_h());
+                ui.container(Style::new().col().center_main().h(60), |ui| {
+                    ui.node(node(20));
+                });
+            });
+            solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+            let spans: Vec<[i32; 2]> = (1..9)
+                .map(|index| {
+                    let rect = solver.get_node_rect(index);
+                    [rect.y, rect.h]
+                })
+                .collect();
+            assert_eq!(
+                spans,
+                [
+                    [0, 40],
+                    [40, 106],
+                    [40, 51],
+                    [91, 52],
+                    [143, 3],
+                    [146, 94],
+                    [240, 60],
+                    [260, 20]
+                ]
+            );
+        }
     }
 
     #[test]
@@ -3477,7 +3624,7 @@ pub(crate) mod tests {
         assert_eq!(solver.collect_selected_text(stale), None);
     }
 
-    // Catches a field whose long text widens the row it expands in, an empty field with no height, a caret left outside the box at the end of a long text, glyphs or a caret painted over the padding, and a press on the padding that misses the field.
+    // Catches a field whose long text widens the row it expands in, an empty field with no height, a caret left outside the box at the end of a long text, glyphs or a caret painted over the padding, a press on the padding that misses the field, and a solve into an empty slice that drops the scroll of the field.
     #[test]
     fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padding() {
         let long_text = "0123456789".repeat(20);
@@ -3536,6 +3683,9 @@ pub(crate) mod tests {
             solver.hit_test(field.x + left / 2, field.y + field.h / 2),
             FIELD
         );
+        let scroll = solver.get_field_scroll();
+        solver.solve(viewport, 0, -1, -1, None, Some(focus), &atlas, &mut []);
+        assert_eq!(solver.get_field_scroll(), scroll);
     }
 
     // Catches a default write_text_u32 that drops a digit, writes them in reverse, or mishandles zero and the largest value.
@@ -3588,7 +3738,7 @@ pub(crate) mod tests {
         }
     }
 
-    // Catches a solve that keeps a width, a height sum or a child list from an earlier solve of the same frame at another width, at another scroll, with a selection, with a focused field or into an empty slice.
+    // Catches a solve that skips measure, place or the field scroll while its inputs changed, or keeps a size, a position, a caret, a field scroll or a hit from an earlier solve of the same frame.
     #[test]
     fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
         let mut kept = LayoutSolver::new();
@@ -3596,6 +3746,10 @@ pub(crate) mod tests {
         let atlas = DeterministicAtlas;
         let wide = ClipRect::from_viewport(0, 0, 640, 200);
         let narrow = ClipRect::from_viewport(0, 0, 280, 200);
+        let short = ClipRect::from_viewport(0, 0, 280, 150);
+        let moved = ClipRect::from_viewport(30, 20, 280, 150);
+        let pointer = [100, 100];
+        let other_pointer = [60, 110];
         let selection = TextSelection {
             anchor: TextPos {
                 element_index: 3,
@@ -3608,28 +3762,40 @@ pub(crate) mod tests {
             element_count: kept.elements().len(),
         };
         let focus = FocusedField {
-            id: FIELD,
+            id: OTHER_FIELD,
             caret: 5,
             anchor: 1,
             scroll_x: 0,
             scroll_y: 0,
             follows_caret: true,
         };
+        let moved_caret = FocusedField {
+            caret: 50,
+            anchor: 50,
+            ..focus
+        };
+        let scrolled = FocusedField {
+            scroll_y: 13,
+            follows_caret: false,
+            ..focus
+        };
         let mut check = |capacity: usize,
                          view_rect: ClipRect,
                          scroll_y: i32,
+                         pointer: [i32; 2],
                          selection: Option<TextSelection>,
                          focused_field: Option<FocusedField>| {
             assert_solves_like_a_new_solver(
                 &mut kept,
                 build_layout_tour,
                 capacity,
-                |solver, prims| {
+                pointer,
+                |solver, [mouse_x, mouse_y], prims| {
                     solver.solve(
                         view_rect,
                         scroll_y,
-                        100,
-                        100,
+                        mouse_x,
+                        mouse_y,
                         selection,
                         focused_field,
                         &atlas,
@@ -3638,14 +3804,25 @@ pub(crate) mod tests {
                 },
             );
         };
-        check(PRIMITIVE_CAPACITY, wide, 0, None, None);
-        check(PRIMITIVE_CAPACITY, narrow, 0, None, None);
-        check(PRIMITIVE_CAPACITY, wide, 0, None, None);
-        check(PRIMITIVE_CAPACITY, wide, 60, None, None);
-        check(PRIMITIVE_CAPACITY, wide, 60, Some(selection), None);
-        check(PRIMITIVE_CAPACITY, narrow, 0, None, Some(focus));
-        check(0, wide, 60, None, None);
-        check(PRIMITIVE_CAPACITY, narrow, 60, Some(selection), None);
+        let full = PRIMITIVE_CAPACITY;
+        let end = 10_000;
+        check(full, wide, 0, pointer, None, None);
+        check(full, wide, 0, pointer, None, None);
+        check(full, narrow, 0, pointer, None, None);
+        check(full, short, 0, pointer, None, None);
+        check(full, moved, 0, pointer, None, None);
+        check(full, moved, 60, pointer, None, None);
+        check(full, moved, end, pointer, None, None);
+        check(full, moved, end, pointer, None, None);
+        check(full, moved, end, other_pointer, None, None);
+        check(full, moved, end, other_pointer, Some(selection), None);
+        check(full, moved, end, other_pointer, None, Some(focus));
+        check(full, moved, end, other_pointer, None, Some(moved_caret));
+        check(full, moved, end, other_pointer, None, Some(scrolled));
+        check(0, moved, end, other_pointer, None, Some(moved_caret));
+        check(full, moved, end, other_pointer, None, Some(moved_caret));
+        check(5, moved, end, other_pointer, None, Some(scrolled));
+        check(full, moved, end, other_pointer, None, Some(scrolled));
     }
 
     // Catches a new frame with as many elements that keeps the widths, the child lists, the widest child or an expand count of the frame it replaced.
@@ -3685,7 +3862,10 @@ pub(crate) mod tests {
             &mut kept,
             |solver| arena.capture(solver, &column_frame, 0).unwrap(),
             PRIMITIVE_CAPACITY,
-            |solver, prims| solver.solve(viewport, 0, -1, -1, None, None, &atlas, prims),
+            [-1, -1],
+            |solver, [mouse_x, mouse_y], prims| {
+                solver.solve(viewport, 0, mouse_x, mouse_y, None, None, &atlas, prims)
+            },
         );
     }
 
@@ -3719,9 +3899,11 @@ pub(crate) mod tests {
                 &mut kept,
                 |solver| build_field_row(solver, "abc"),
                 PRIMITIVE_CAPACITY,
-                |solver, prims| {
+                [-1, -1],
+                |solver, [mouse_x, mouse_y], prims| {
                     solver.set_preedit(preedit);
-                    solver.solve(viewport, 0, -1, -1, None, Some(focus_at(3)), &atlas, prims)
+                    let focus = Some(focus_at(3));
+                    solver.solve(viewport, 0, mouse_x, mouse_y, None, focus, &atlas, prims)
                 },
             );
         }

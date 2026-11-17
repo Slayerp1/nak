@@ -620,11 +620,7 @@ impl View {
             let cache = &mut self.solve_cache;
             out_primitives[..cache.primitives.len()].copy_from_slice(&cache.primitives);
             cache.idle_frames = COPY_IDLE_FRAMES;
-            // @PERF A hit test that finds nothing walks every element, so a copy runs it only for a pointer that moved from where the kept hot_id was found
-            if cache.hot_pointer != pointer {
-                cache.hot_pointer = pointer;
-                cache.result.hot_id = self.solver.hit_test(mouse_x, mouse_y);
-            }
+            cache.result.hot_id = self.solver.hit_test(mouse_x, mouse_y);
             cache.result
         } else {
             let solved = if idle_frames == KEPT_SOLVE_IDLE_FRAMES {
@@ -643,8 +639,7 @@ impl View {
             };
             // @INVARIANT A solve into an empty slice emits and counts no primitive, so its result is never kept
             let is_kept = !out_primitives.is_empty() && !has_preedit;
-            self.solve_cache
-                .record(key, pointer, solved, is_kept, idle_frames);
+            self.solve_cache.record(key, solved, is_kept, idle_frames);
             solved
         };
         self.content_h = solved.content_h;
@@ -1150,7 +1145,6 @@ struct SolveKey {
 struct SolveCache {
     key: Option<SolveKey>,
     result: LayoutSolveResult,
-    hot_pointer: [i32; 2],
     idle_frames: u32,
     primitives: Vec<GpuPrimitive>,
 }
@@ -1167,7 +1161,6 @@ impl SolveCache {
     fn record(
         &mut self,
         key: SolveKey,
-        pointer: [i32; 2],
         solved: LayoutSolveResult,
         is_kept: bool,
         idle_frames: u32,
@@ -1175,7 +1168,6 @@ impl SolveCache {
         if is_kept && solved.dropped_primitives == 0 {
             self.key = Some(key);
             self.result = solved;
-            self.hot_pointer = pointer;
             self.idle_frames = idle_frames;
         } else {
             self.forget();

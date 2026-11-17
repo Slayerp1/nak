@@ -28,6 +28,8 @@ const VIEW_W: i32 = 1280;
 const NARROW_VIEW_W: i32 = 900;
 const VIEW_H: i32 = 800;
 const DASHBOARD_SCROLLED_SHARE: i32 = 2;
+const POINTERS_OUTSIDE: [[i32; 2]; 2] = [[-1, -1]; 2];
+const POINTERS_OVER_TWO_CARDS: [[i32; 2]; 2] = [[126, 100], [358, 100]];
 const MEASURED_DASHBOARD_FRAMES: u64 = 10;
 const OTHER_NO_POINTER: i32 = -2;
 const VIEW_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
@@ -166,17 +168,23 @@ fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
     });
 }
 
-fn measure_dashboard_solve_again(name: &str, view_widths: [i32; 2], scroll_shares: [i32; 2]) {
+fn measure_dashboard_solve_again(
+    name: &str,
+    view_widths: [i32; 2],
+    scroll_shares: [i32; 2],
+    pointers: [[i32; 2]; 2],
+) {
     let CapturedDashboard { mut solver, .. } = capture_dashboard();
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let elements = solver.elements().len();
     let mut solve = |state: usize, scroll_y| {
         let view_rect = ClipRect::from_viewport(0, 0, view_widths[state], VIEW_H);
+        let [mouse_x, mouse_y] = pointers[state];
         solver.solve(
             view_rect,
             scroll_y,
-            -1,
-            -1,
+            mouse_x,
+            mouse_y,
             None,
             None,
             &BakedAtlas,
@@ -185,7 +193,9 @@ fn measure_dashboard_solve_again(name: &str, view_widths: [i32; 2], scroll_share
     };
     let content_h = solve(0, 0).content_h;
     let scroll_ys = scroll_shares.map(|share| calculate_scroll_y(content_h, share));
-    println!("{name}: {elements} elements, widths {view_widths:?} px, scroll_y {scroll_ys:?} px");
+    println!(
+        "{name}: {elements} elements, widths {view_widths:?} px, scroll_y {scroll_ys:?} px, pointers {pointers:?}"
+    );
     measure(name, "element", || {
         for frame in 0..MEASURED_DASHBOARD_FRAMES {
             let state = (frame % 2) as usize;
@@ -394,6 +404,7 @@ fn measure_dashboard_solve_again_one_pixel_narrower() {
         "dashboard Passes 2..4, 1280 and 1279 px, top",
         [VIEW_W, VIEW_W - 1],
         [0, 0],
+        POINTERS_OUTSIDE,
     );
 }
 
@@ -401,9 +412,21 @@ fn measure_dashboard_solve_again_one_pixel_narrower() {
 #[ignore]
 fn measure_dashboard_solve_again_at_another_scroll() {
     measure_dashboard_solve_again(
-        "dashboard Passes 2..4, 1280 px, top and middle",
+        "dashboard place and emit, 1280 px, top and middle",
         [VIEW_W, VIEW_W],
         [0, DASHBOARD_SCROLLED_SHARE],
+        POINTERS_OUTSIDE,
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_solve_again_at_another_pointer() {
+    measure_dashboard_solve_again(
+        "dashboard hit test and emit, 1280 px, top, two cards",
+        [VIEW_W, VIEW_W],
+        [0, 0],
+        POINTERS_OVER_TWO_CARDS,
     );
 }
 

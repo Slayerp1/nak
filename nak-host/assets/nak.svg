@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#2c3038"/>
+      <stop offset="45%" stop-color="#17191e"/>
+      <stop offset="100%" stop-color="#0b0c0f"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#eef1f6"/>
+      <stop offset="30%" stop-color="#767d8a"/>
+      <stop offset="72%" stop-color="#262930"/>
+      <stop offset="100%" stop-color="#3c404a"/>
+    </linearGradient>
+    <linearGradient id="metal" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="50%" stop-color="#d5dae2"/>
+      <stop offset="100%" stop-color="#7b8290"/>
+    </linearGradient>
+    <filter id="shadow" x="-18%" y="-18%" width="136%" height="140%">
+      <feDropShadow dx="1" dy="5" stdDeviation="4" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+    <mask id="cut">
+      <rect x="0" y="0" width="256" height="256" fill="white"/>
+      <polygon points="64.6,128 94.1,125.0 100.6,122.5 155.4,122.5 161.9,125.0 191.4,128 161.9,131.0 155.4,133.5 100.6,133.5 94.1,131.0" fill="black" transform="rotate(-45 128 128)"/>
+    </mask>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#bg)" stroke="url(#rim)" stroke-width="2.8"/>
+  <rect x="14.5" y="14.5" width="227" height="227" rx="49.5" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="1"/>
+  <g filter="url(#shadow)" mask="url(#cut)">
+    <polygon points="64,60 104,60 152,159 152,60 192,60 192,196 152,196 104,97 104,196 64,196" fill="url(#metal)"/>
+  </g>
+</svg>

@@ -12,7 +12,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::raw_window_handle::HasWindowHandle;
-use winit::window::{CursorGrabMode, CursorIcon, Window, WindowId};
+use winit::window::{CursorGrabMode, CursorIcon, Icon, Window, WindowId};
 
 use crate::layout::ClipRect;
 use crate::os_startup::{self, StartupTimer};
@@ -21,6 +21,8 @@ use crate::shell::{ImeFocus, MIN_RENDER_DEADLINE, Shell};
 use crate::view::calculate_elapsed_us;
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
+const WINDOW_ICON_SIZE: u32 = 48;
+const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../assets/nak-48.rgba");
 const TRANSITION_FRAMES: u64 = 3;
 const DEFAULT_PRESENT_MODE: vk::PresentModeKHR = vk::PresentModeKHR::MAILBOX;
 const DEFAULT_REFRESH_PERIOD: Duration = Duration::from_nanos(16_666_667);
@@ -248,8 +250,15 @@ impl App {
     }
 
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<Arc<Window>, String> {
+        let icon = Icon::from_rgba(
+            WINDOW_ICON_RGBA.to_vec(),
+            WINDOW_ICON_SIZE,
+            WINDOW_ICON_SIZE,
+        )
+        .map_err(|error| format!("invalid window icon: {error}"))?;
         let attributes = Window::default_attributes()
             .with_title(&self.title)
+            .with_window_icon(Some(icon))
             .with_inner_size(INITIAL_SIZE)
             .with_visible(false);
         let window = event_loop

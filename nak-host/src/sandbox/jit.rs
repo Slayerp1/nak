@@ -1360,6 +1360,7 @@ mod tests {
             viewport_h: DOOM_VIEW_H,
             timestamp_us: START_US + call * FRAME_US,
             hot_id,
+            hover_ids: [hot_id, 0, 0, 0, 0, 0],
             clicked_id,
             ..FrameContext::default()
         }

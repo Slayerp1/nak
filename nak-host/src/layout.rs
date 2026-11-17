@@ -485,6 +485,7 @@ pub struct LayoutSolver {
     solved_node_count  : usize,
     intrinsic          : Vec<IntrinsicNode>,
     child_width_maxima : Vec<ChildWidthMaxima>,
+    min_widths         : Vec<MinWidthNode>,
     expand_h_indices   : Vec<u32>,
     measure_key        : Option<[i64; 2]>,
     content_h          : i32,
@@ -953,6 +954,8 @@ impl LayoutSolver {
         self.child_width_maxima
             .resize(n, ChildWidthMaxima::default());
         self.expand_h_indices.clear();
+        // @INVARIANT The minimum widths follow the elements and their texts, so every run of Pass 1 drops them and the next row in deficit measures them again
+        self.min_widths.clear();
         for i in (0..n).rev() {
             let elem = self.frame.elements[i];
             let flags = elem.layout_flags;
@@ -1079,13 +1082,13 @@ impl LayoutSolver {
                 {
                     let count = self.scratch[p].remaining_expand_w_count;
                     if is_expand_w && count > 0 {
-                        // @INVARIANT Pass 1 counted the basis of this child in the used width of the row, so the basis plus the share keeps the sum exact to the pixel
-                        let share = self.scratch[p].remaining_free_w / i64::from(count);
+                        // @INVARIANT Pass 1 counted the basis of this child in the used width of the row, so the basis plus the share keeps the sum exact to the pixel. In a row in deficit the share is 0 and the free width stays negative for the fit children after it
+                        let share = self.scratch[p].remaining_free_w.max(0) / i64::from(count);
                         self.scratch[i].w = width + share;
                         self.scratch[p].remaining_free_w -= share;
                         self.scratch[p].remaining_expand_w_count -= 1;
-                    } else if is_permille {
-                        // @INVARIANT The row wrote the width of every permille child into the `inner_w` of the child in its own visit, which comes first, and no visit reads the `inner_w` of a node before the visit of that node writes it below
+                    } else if is_permille || self.scratch[p].remaining_free_w < 0 {
+                        // @INVARIANT The row wrote the width of every permille child, and in deficit the width of every child with neither flag, into the `inner_w` of the child in its own visit, which comes first. No visit reads the `inner_w` of a node before the visit of that node writes it below, and the count of the row sends every expanding child to the share above
                         self.scratch[i].w = self.scratch[i].inner_w;
                     }
                 } else if is_permille {
@@ -1107,7 +1110,11 @@ impl LayoutSolver {
             if intrinsic.permille_child_count > 0 {
                 free_w -= self.hand_out_permille_widths(i, inner_w);
             }
-            self.scratch[i].remaining_free_w = free_w.max(0);
+            if free_w < 0 && (flags & (LAYOUT_ROW | LAYOUT_WRAP)) == LAYOUT_ROW {
+                self.hand_out_shrunk_widths(i, -free_w);
+            }
+            // @INVARIANT The free width keeps its sign, so the fit children of a row in deficit find it negative, and the share and the centering of a row read it through `.max(0)`. A column and a wrap row store a value with no meaning for them, which no visit reads
+            self.scratch[i].remaining_free_w = free_w;
         }
 
         // =========================================================================
@@ -1234,6 +1241,78 @@ impl LayoutSolver {
         width_before
     }
 
+    // @PERF Stays cold and out of line like `hand_out_permille_widths`, so the Pass 2 loop pays one check for a node whose children fit
+    // @INVARIANT Every minimum width lies between 0 and the preferred width, and an expanding child counts its basis on both sides, so the rooms of the children with neither flag add up to `room_w`, the running sum hands out exactly `loss_w`, which is 0 when `room_w` is 0, and no loss passes the room of its child
+    #[cold]
+    #[inline(never)]
+    fn hand_out_shrunk_widths(&mut self, row: usize, deficit: i64) {
+        if self.min_widths.is_empty() {
+            self.measure_min_widths();
+        }
+        let room_w = self.intrinsic[row].used_child_w - self.min_widths[row].child_min_w;
+        let loss_w = i128::from(deficit.min(room_w));
+        let mut room_before = 0;
+        let mut loss_before = 0;
+        let mut child = self.intrinsic[row].first_child as usize;
+        while child != 0 {
+            let flags = self.frame.elements[child].layout_flags;
+            if (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == 0 {
+                let pref_w = self.intrinsic[child].pref_w;
+                let room_after = room_before + i128::from(pref_w - self.min_widths[child].min_w);
+                let loss_after = loss_w * room_after / i128::from(room_w.max(1));
+                self.scratch[child].inner_w = pref_w - (loss_after - loss_before) as i64;
+                room_before = room_after;
+                loss_before = loss_after;
+            }
+            child = self.intrinsic[child].next_sibling as usize;
+        }
+    }
+
+    // @PERF Runs for the first row in deficit after a Pass 1, so a frame whose rows all fit pays nothing for the minimum widths. Written into Pass 1 they left a fresh frame of the 100,006 element dashboard 8 to 10 % slower
+    // @INVARIANT The reverse order hands every node the minimum of its children before its own visit. A node with a text that does not wrap or with a pixel buffer keeps its preferred width, which for a leaf is its text, its caret and its padding
+    #[cold]
+    #[inline(never)]
+    fn measure_min_widths(&mut self) {
+        let n = self.frame.elements.len();
+        self.min_widths.resize(n, MinWidthNode::default());
+        for i in (0..n).rev() {
+            let elem = self.frame.elements[i];
+            let flags = elem.layout_flags;
+            let pref_w = self.intrinsic[i].pref_w;
+            let has_text = elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0;
+            let keeps_pref_w =
+                (flags & LAYOUT_RGBA_BUFFER) != 0 || (has_text && (flags & LAYOUT_WRAP) == 0);
+            let min_w = if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
+                0
+            } else if elem.width > 0 {
+                elem.width as i64
+            } else if keeps_pref_w {
+                pref_w
+            } else {
+                let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
+                let gaps = if (flags & (LAYOUT_ROW | LAYOUT_WRAP)) == LAYOUT_ROW {
+                    i64::from(self.intrinsic[i].child_count.saturating_sub(1)) * (elem.gap as i64)
+                } else {
+                    0
+                };
+                (self.min_widths[i].child_min_w + gaps + pad_h).min(pref_w)
+            };
+            self.min_widths[i].min_w = min_w;
+            if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
+                let p = elem.parent_idx as usize;
+                let p_flags = self.frame.elements[p].layout_flags;
+                let child_min_w = &mut self.min_widths[p].child_min_w;
+                if (p_flags & (LAYOUT_ROW | LAYOUT_WRAP)) != LAYOUT_ROW {
+                    *child_min_w = (*child_min_w).max(min_w);
+                } else if (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W {
+                    *child_min_w += elem.width as i64;
+                } else {
+                    *child_min_w += min_w;
+                }
+            }
+        }
+    }
+
     // @PERF Stays out of line, so `solve` carries only the decisions
     #[inline(never)]
     fn place_elements(&mut self, placed: PlaceKey) {
@@ -1353,7 +1432,7 @@ impl LayoutSolver {
             // @INVARIANT Measure leaves the expand counts and the free space after the expanding children took their shares, and the last share takes all that is left, so a line with expanding children centers by 0
             if (flags & ALIGN_CENTER_MAIN) != 0 {
                 if is_row && !is_wrap && self.scratch[i].remaining_expand_w_count == 0 {
-                    start_x += self.scratch[i].remaining_free_w / 2;
+                    start_x += self.scratch[i].remaining_free_w.max(0) / 2;
                 } else if !is_row && self.scratch[i].remaining_expand_h_count == 0 {
                     start_y += self.scratch[i].remaining_free_h / 2;
                 }
@@ -1979,6 +2058,12 @@ struct ChildWidthMaxima {
     max_expand_extra: i64,
 }
 
+#[derive(Copy, Clone, Default)]
+struct MinWidthNode {
+    min_w: i64,
+    child_min_w: i64,
+}
+
 #[derive(Default)]
 struct UnwrappedText {
     w: i32,
@@ -2283,7 +2368,7 @@ pub(crate) mod tests {
     impl TestArena {
         fn new() -> Self {
             let mut header = test_header(4, 4096, 64);
-            header.frame_arena_size = 4 * 1024 * 1024;
+            header.frame_arena_size = 8 * 1024 * 1024;
             header.heap_size = 16 * 1024;
             let layout = SectionLayout::from_header(&header).unwrap();
             let len = (layout.heap_offset + layout.heap_size) as usize;
@@ -2436,6 +2521,10 @@ pub(crate) mod tests {
             ui.node(corner.bg(HOST_ROOT_BG));
             let band = Style::new().overlay().anchor_center_y().expand_w().h(20);
             ui.node(band.bg(HOST_ROOT_BG));
+            ui.container(Style::new().row().gap(8), |ui| {
+                ui.text(text.wrap(), &words);
+                ui.text(text, "end");
+            });
         });
     }
 
@@ -2887,7 +2976,7 @@ pub(crate) mod tests {
         assert_eq!(kept, [3, 0]);
     }
 
-    // Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields, and nested rows of expanding children whose preferred width doubles per level past `i64` (a panic in debug builds).
+    // Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields, nested rows of expanding children whose preferred width doubles per level past `i64`, and the losses of a row of 100,000 shrinking children past `i64` (a panic in debug builds).
     #[test]
     fn passes_1_to_4_survive_u16_extremes_without_overflow() {
         let mut arena = TestArena::new();
@@ -2965,6 +3054,26 @@ pub(crate) mod tests {
         arena.capture(&mut solver, &nested_rows, 0).unwrap();
         solver.solve(viewport, 0, 0, 0, None, None, &atlas, &mut prims);
         assert_eq!(solver.get_node_rect(0).w, 1000);
+
+        let mut shrinking_row = vec![UiElement {
+            parent_idx: u32::MAX,
+            layout_flags: LAYOUT_ROW,
+            gap: u16::MAX,
+            ..Default::default()
+        }];
+        shrinking_row.extend((0..100_000).map(|_| UiElement {
+            parent_idx: 0,
+            layout_flags: LAYOUT_WRAP,
+            text_offset: layout.rodata_offset,
+            text_len: 8,
+            font_size: u16::MAX,
+            padding: [0, u16::MAX, 0, u16::MAX],
+            ..Default::default()
+        }));
+        arena.capture(&mut solver, &shrinking_row, 0).unwrap();
+        solver.solve(viewport, 0, 0, 0, None, None, &atlas, &mut prims);
+        let min_w = 2 * i32::from(u16::MAX);
+        assert!((1..=100_000).all(|index| solver.get_node_rect(index).w == min_w));
     }
 
     // Catches pixel loss in `LAYOUT_EXPAND_W` / `LAYOUT_EXPAND_H` when integer division has a
@@ -3565,6 +3674,109 @@ pub(crate) mod tests {
         );
     }
 
+    // Catches a row too narrow for a paragraph and a button that pushes the button past its edge, a button that gives up width to the paragraph, and a paragraph that keeps its shrunk width once its row fits again.
+    #[test]
+    fn a_paragraph_beside_a_button_in_a_narrow_row_wraps_and_leaves_the_button_whole() {
+        let mut solver = LayoutSolver::new();
+        let atlas = DeterministicAtlas;
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            ui.container(Style::new().row().gap(8), |ui| {
+                ui.text(Style::new().wrap().font(10), &"word ".repeat(10));
+                ui.button(HOST_BUTTON, "Go", Variant::Secondary);
+            });
+        });
+        let mut solve_row = |view_w| {
+            let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
+            solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+            [1, 2, 3].map(|index| solver.get_node_rect(index))
+        };
+        let wide = solve_row(1000);
+        let [row, text, button] = solve_row(200);
+        assert_eq!(button.w, wide[2].w);
+        assert_eq!(button.x + button.w, row.x + row.w);
+        assert!(text.h > wide[1].h);
+        assert_eq!(solve_row(1000), wide);
+    }
+
+    // Catches a running sum replaced by a product per child that loses the odd pixel, a column that sums the minimums of its children or counts its gaps, a row that shrinks below its summed minimum, a text with no wrap or a picture that shrinks, a deficit past the room that pushes a child below its minimum, a centered row in deficit that shifts its children or counts an overlay in its room, an expanding child that takes a negative share or counts in the room, and a permille child that loses its share.
+    #[test]
+    fn a_row_in_deficit_shrinks_each_fit_child_in_proportion_to_its_room_above_its_minimum() {
+        let mut solver = LayoutSolver::new();
+        let atlas = DeterministicAtlas;
+        let wrap = Style::new().wrap().font(10);
+        let long = "word ".repeat(10);
+        let short = "word ".repeat(4);
+        let node = |width| Style::new().w(width).h(10);
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            ui.container(Style::new().row().w(306).pad(3).gap(7), |ui| {
+                ui.container(Style::new().col().pad(5).gap(6), |ui| {
+                    ui.text(wrap, &long);
+                    ui.node(node(40));
+                    ui.node(node(20));
+                });
+                ui.container(Style::new().row().pad(5).gap(4), |ui| {
+                    ui.text(wrap, &short);
+                    ui.node(node(20));
+                });
+            });
+            ui.container(Style::new().row().center_main().w(200).gap(8), |ui| {
+                ui.text(Style::new().font(10), "label");
+                ui.text(wrap, &long);
+                ui.node(Style::new().overlay().w(40).h(10));
+            });
+            ui.container(Style::new().row().w(50).gap(8), |ui| {
+                ui.text(wrap.pad(2), &long);
+                ui.node(node(60));
+            });
+            ui.container(Style::new().row().w(330).gap(8), |ui| {
+                ui.container(Style::new().col().expand_w(), |ui| {
+                    ui.text(wrap, &long);
+                    ui.node(node(30));
+                });
+                ui.text(wrap, &long);
+                ui.text(wrap, &short);
+            });
+            ui.container(Style::new().row().w(200).gap(8), |ui| {
+                ui.node(Style::new().w_permille(500).h(10));
+                ui.text(wrap, &long);
+                ui.rgba_buffer(Style::new(), &[], 30, 10);
+            });
+        });
+        let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
+        solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        let widths = [2, 6, 7, 10, 11, 14, 15, 17, 20, 21, 23, 24, 25]
+            .map(|index| solver.get_node_rect(index).w);
+        assert_eq!(
+            widths,
+            [193, 100, 66, 30, 162, 4, 60, 0, 225, 89, 100, 54, 30]
+        );
+        assert_eq!(solver.get_node_rect(10).x, 0);
+    }
+
+    // Catches a row walk that skips a row in deficit where no child has room, which leaves its children the widths of an earlier frame because the scratch is never zeroed, and a Pass 1 that keeps the minimum widths measured for the frame before.
+    #[test]
+    fn a_row_in_deficit_keeps_no_width_and_no_minimum_of_an_earlier_frame() {
+        let mut solver = LayoutSolver::new();
+        let atlas = DeterministicAtlas;
+        let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
+        let wrapping = ([Style::new().wrap(); 2], [46, 46]);
+        let fixed = ([Style::new().w(70), Style::new().w(50)], [70, 50]);
+        for (children, widths) in [wrapping, fixed, wrapping] {
+            let mut ui = solver.begin_host_frame(0, 0);
+            ui.container(Style::new().col(), |ui| {
+                ui.container(Style::new().row().w(100).gap(8), |ui| {
+                    for child in children {
+                        ui.text(child.font(10), "word word word");
+                    }
+                });
+            });
+            solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+            assert_eq!([2, 3].map(|index| solver.get_node_rect(index).w), widths);
+        }
+    }
+
     // Catches parts joined out of order, a number in the middle that loses its digits, and an empty part that moves the offset of the next text.
     #[test]
     fn a_host_text_of_three_parts_with_a_number_in_the_middle_and_an_empty_part_lands_as_one_text()
@@ -4080,7 +4292,7 @@ pub(crate) mod tests {
         );
     }
 
-    // Catches a solve that composes a preedit with the widths of the solve before it, a solve after a preedit that keeps the widths of the composed text, and an empty field sized by its text that squeezes a preedit into the width of its caret.
+    // Catches a solve that composes a preedit with the widths or the minimum widths of the solve before it, a solve after a preedit that keeps the widths of the composed text, and an empty field sized by its text that squeezes a preedit into the width of its caret or shrinks in a row in deficit.
     #[test]
     fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
         let build_field_row = |solver: &mut LayoutSolver, text: &str| {
@@ -4090,6 +4302,7 @@ pub(crate) mod tests {
                 ui.container(Style::new().row().gap(8).bg(HOST_ROOT_BG), |ui| {
                     ui.text_field_copy(field.text_color(HOST_TEXT_COLOR), text);
                     ui.node(Style::new().w(20).h(10).bg(HOST_ROOT_BG));
+                    ui.text(Style::new().wrap().font(14), &"word ".repeat(20));
                 });
             });
         };

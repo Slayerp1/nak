@@ -1171,16 +1171,12 @@ impl Shell {
         let speed = velocity.speed;
         let view = self.get_tab().views.get(velocity.view_index);
         view.is_some_and(|view| {
-            let solver = view.get_solver();
-            let [scroll_y, max_scroll_y] = if velocity.scrolls_field {
-                [
-                    solver.get_field_scroll()[1],
-                    solver.get_field_max_scroll_y(),
-                ]
-            } else {
-                [view.input.scroll_y, view.calculate_max_scroll_y()]
-            };
-            (speed < 0.0 && scroll_y > 0) || (speed > 0.0 && scroll_y < max_scroll_y)
+            if velocity.scrolls_field {
+                return view.has_field_scroll_room(speed);
+            }
+            let scroll_y = view.input.scroll_y;
+            (speed < 0.0 && scroll_y > 0)
+                || (speed > 0.0 && scroll_y < view.calculate_max_scroll_y())
         })
     }
 
@@ -1213,9 +1209,9 @@ impl Shell {
     }
 
     fn calculate_field_scroll_speed(&self, index: usize) -> f64 {
-        let mouse_y = i32::from(self.input.mouse_y);
+        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
         let view = self.get_tab().views.get(index);
-        let overshoot = view.map_or(0, |view| view.calculate_field_overshoot(mouse_y));
+        let overshoot = view.map_or(0, |view| view.calculate_field_overshoot(mouse_x, mouse_y));
         f64::from(overshoot) * EDGE_SCROLL_SPEED_PER_PX
     }
 
@@ -3974,72 +3970,93 @@ mod tests {
         assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0)));
     }
 
-    // Catches a drag past the top or bottom edge of a text area that scrolls nothing once the pointer rests, jumps a whole line when the next one shows, keeps asking for frames once the lines reach the end, or stops before the first or last line is selected.
+    // Catches a drag past an edge of a field that scrolls nothing once the pointer rests, jumps to the caret on a pointer move, keeps asking for frames once the text reaches its end, or stops before the first or last byte is selected, for a text area that scrolls its lines and for a field of one line that scrolls sideways.
     #[test]
-    fn a_field_drag_past_an_edge_of_a_text_area_scrolls_it_to_its_first_and_last_line() {
-        let files = GuestFiles::write("field_drag_scroll", 1);
-        let mut shell = open_workspace_guest(&files, "showcase");
-        let mut buffers = FrameBuffers::new();
-        buffers.draw(&mut shell);
-        click_view_element(&mut shell, &mut buffers, NOTES);
-        let text = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl";
-        shell.apply_ime(&Ime::Commit(text.to_owned()));
-        buffers.draw(&mut shell);
-        let view = shell.get_view(0);
-        let solver = view.get_solver();
-        let notes = solver.get_node_rect(find_view_element(view, NOTES));
-        let max_scroll_y = solver.get_field_max_scroll_y();
-        let read_scroll_y = |shell: &Shell| read_field_edit(shell).to_focused_field(NOTES).scroll_y;
-        let move_to = |shell: &mut Shell, x: i32, y: i32| {
-            shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
-        };
-        let mut at = Instant::now();
-        let step = |shell: &mut Shell, buffers: &mut FrameBuffers, at: &mut Instant| {
-            *at += MAX_AUTO_SCROLL_STEP;
-            shell.step_auto_scroll(*at);
-            buffers.draw(shell);
-        };
-        let scroll_to_rest = |shell: &mut Shell, buffers: &mut FrameBuffers, at: &mut Instant| {
-            let mut steps = 0;
-            while shell.has_auto_scrolled || shell.has_auto_scroll_room() {
-                assert!(steps < 100, "the field scroll never stops");
-                steps += 1;
-                step(shell, buffers, at);
-            }
-        };
-        assert!(max_scroll_y > 0);
-        assert_eq!(read_scroll_y(&shell), max_scroll_y);
+    fn a_field_drag_past_an_edge_scrolls_a_text_area_and_a_field_of_one_line_to_both_ends() {
+        let lines = "a
+b
+c
+d
+e
+f
+g
+h
+i
+j
+k
+l";
+        let wide_line = "W".repeat(64);
+        let one_line_field = id_idx(FIELD_ID_NAME, 0);
+        for (field, typed, axis) in [(NOTES, lines, 1), (one_line_field, wide_line.as_str(), 0)] {
+            let files = GuestFiles::write("field_drag_scroll", 1);
+            let mut shell = open_workspace_guest(&files, "showcase");
+            let mut buffers = FrameBuffers::new();
+            buffers.draw(&mut shell);
+            click_view_element(&mut shell, &mut buffers, field);
+            shell.apply_ime(&Ime::Commit(typed.to_owned()));
+            buffers.draw(&mut shell);
+            let text = read_view_text(&shell, field).to_owned();
+            let view = shell.get_view(0);
+            let solver = view.get_solver();
+            let rect = solver.get_node_rect(find_view_element(view, field));
+            let max_scroll = solver.get_field_max_scroll()[axis];
+            let read_scroll = |shell: &Shell| {
+                let focus = read_field_edit(shell).to_focused_field(field);
+                [focus.scroll_x, focus.scroll_y][axis]
+            };
+            let move_to = |shell: &mut Shell, [x, y]: [i32; 2]| {
+                shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+            };
+            let mut at = Instant::now();
+            let step = |shell: &mut Shell, buffers: &mut FrameBuffers, at: &mut Instant| {
+                *at += MAX_AUTO_SCROLL_STEP;
+                shell.step_auto_scroll(*at);
+                buffers.draw(shell);
+            };
+            let scroll_to_rest =
+                |shell: &mut Shell, buffers: &mut FrameBuffers, at: &mut Instant| {
+                    let mut steps = 0;
+                    while shell.has_auto_scrolled || shell.has_auto_scroll_room() {
+                        assert!(steps < 100, "the field scroll never stops");
+                        steps += 1;
+                        step(shell, buffers, at);
+                    }
+                };
+            assert!(max_scroll > 0);
+            assert_eq!(read_scroll(&shell), max_scroll);
 
-        move_to(&mut shell, notes.x + notes.w / 2, notes.y + notes.h / 2);
-        press_left(&mut shell);
-        move_to(&mut shell, notes.x + notes.w / 2, notes.y - 1);
-        assert!(shell.has_auto_scroll_room());
-        step(&mut shell, &mut buffers, &mut at);
-        step(&mut shell, &mut buffers, &mut at);
-        let step_px = (EDGE_SCROLL_SPEED_PER_PX * MAX_AUTO_SCROLL_STEP.as_secs_f64()) as i32;
-        assert_eq!(read_scroll_y(&shell), max_scroll_y - step_px);
-        move_to(&mut shell, notes.x + notes.w / 2 + 1, notes.y - 1);
-        buffers.draw(&mut shell);
-        assert_eq!(read_scroll_y(&shell), max_scroll_y - step_px);
+            let past_first_click = 2 * i32::from(MULTI_CLICK_DISTANCE_PX);
+            let middle = [rect.x + rect.w / 2 + past_first_click, rect.y + rect.h / 2];
+            let mut before_start = middle;
+            before_start[axis] = [rect.x, rect.y][axis] - 1;
+            move_to(&mut shell, middle);
+            press_left(&mut shell);
+            move_to(&mut shell, before_start);
+            assert!(shell.has_auto_scroll_room());
+            step(&mut shell, &mut buffers, &mut at);
+            step(&mut shell, &mut buffers, &mut at);
+            let step_px = (EDGE_SCROLL_SPEED_PER_PX * MAX_AUTO_SCROLL_STEP.as_secs_f64()) as i32;
+            assert_eq!(read_scroll(&shell), max_scroll - step_px);
+            before_start[1 - axis] += 1;
+            move_to(&mut shell, before_start);
+            buffers.draw(&mut shell);
+            assert_eq!(read_scroll(&shell), max_scroll - step_px);
 
-        move_to(&mut shell, notes.x - 50, notes.y - 4000);
-        scroll_to_rest(&mut shell, &mut buffers, &mut at);
-        assert_eq!(
-            (read_scroll_y(&shell), read_field_edit(&shell).get_caret()),
-            (0, 0)
-        );
+            move_to(&mut shell, [rect.x - 4000, rect.y - 4000]);
+            scroll_to_rest(&mut shell, &mut buffers, &mut at);
+            let caret = read_field_edit(&shell).get_caret();
+            assert_eq!((read_scroll(&shell), caret), (0, 0));
 
-        move_to(&mut shell, notes.x + notes.w + 50, notes.y + notes.h + 4000);
-        scroll_to_rest(&mut shell, &mut buffers, &mut at);
-        let edit = read_field_edit(&shell);
-        assert_eq!(
-            (read_scroll_y(&shell), edit.get_caret()),
-            (max_scroll_y, text.len())
-        );
-        assert!(
-            edit.get_selected_text()
-                .is_some_and(|selected| selected.ends_with("k\nl"))
-        );
+            move_to(&mut shell, [rect.x + rect.w + 4000, rect.y + rect.h + 4000]);
+            scroll_to_rest(&mut shell, &mut buffers, &mut at);
+            let edit = read_field_edit(&shell);
+            assert_eq!(
+                (read_scroll(&shell), edit.get_caret()),
+                (max_scroll, text.len())
+            );
+            let selected = edit.get_selected_text().unwrap();
+            assert!(text.ends_with(selected));
+        }
     }
 
     // Catches a press on a field while another field holds text the guest has not seen, which hands the text over in a render that clears the solve, so the pressed field keeps all of its text selected with no caret, or scrolls to the end of its text before the caret lands under the pointer.

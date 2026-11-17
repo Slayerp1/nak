@@ -839,9 +839,11 @@ impl LayoutSolver {
         })
     }
 
-    pub fn get_field_max_scroll_y(&self) -> i32 {
-        self.solved_field
-            .map_or(0, |field| clamp_to_i32(field.max_scroll_y))
+    /// How far the text input with focus can scroll on each axis, in pixels. A field of one line scrolls sideways and a wrapping field scrolls its lines, so one of the two is 0.
+    pub fn get_field_max_scroll(&self) -> [i32; 2] {
+        self.solved_field.map_or([0, 0], |field| {
+            [field.max_scroll_x, field.max_scroll_y].map(clamp_to_i32)
+        })
     }
 
     /// Where the caret of the text input `field_id` lands `step` lines from the line of `caret`, at `x` inside the line or at the x of `caret` inside its line, in the layout of the last solve.
@@ -1710,9 +1712,12 @@ impl LayoutSolver {
             let caret_x = i64::from(measure_text_width(atlas, &text[..caret], font_size));
             let text_w = i64::from(measure_text_width(atlas, text, font_size));
             let visible_w = (scratch.inner_w - CARET_WIDTH_PX).max(0);
-            solved.scroll_x = i64::from(focus.scroll_x)
-                .clamp(caret_x - visible_w, caret_x)
-                .clamp(0, (text_w - visible_w).max(0));
+            let mut scroll_x = i64::from(focus.scroll_x);
+            if focus.follows_caret {
+                scroll_x = scroll_x.clamp(caret_x - visible_w, caret_x);
+            }
+            solved.max_scroll_x = (text_w - visible_w).max(0);
+            solved.scroll_x = scroll_x.clamp(0, solved.max_scroll_x);
             return solved;
         }
         for_each_text_line(
@@ -1926,6 +1931,7 @@ struct SolvedField {
     index: usize,
     scroll_x: i64,
     scroll_y: i64,
+    max_scroll_x: i64,
     max_scroll_y: i64,
     caret_line_start: usize,
 }
@@ -2456,7 +2462,7 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>();
             let field = (
                 solver.get_field_scroll(),
-                solver.get_field_max_scroll_y(),
+                solver.get_field_max_scroll(),
                 solver.get_caret_rect(),
             );
             let hit = (

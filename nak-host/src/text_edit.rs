@@ -86,21 +86,24 @@ impl TextEdit {
         self.scroll_y = scroll_y;
     }
 
-    /// Scrolls the lines of a field by the wheel inside `[0, max_scroll_y]`, which lets the caret leave the view until it moves again, and returns whether they moved.
-    pub fn scroll_by(&mut self, delta_px: i32, max_scroll_y: i32) -> bool {
-        let scroll_y = self
-            .scroll_y
-            .saturating_sub(delta_px)
-            .clamp(0, max_scroll_y);
-        if scroll_y == self.scroll_y {
+    /// Scrolls a field on the axis it scrolls, the lines of a multi-line field and a field of one line sideways, inside `[0, max_scroll]` of that axis. The caret may leave the view until it moves again. Returns whether the text moved.
+    pub fn scroll_by(&mut self, delta_px: i32, max_scroll: [i32; 2]) -> bool {
+        let [max_scroll_x, max_scroll_y] = max_scroll;
+        let (scroll, max_scroll) = if self.is_multiline {
+            (&mut self.scroll_y, max_scroll_y)
+        } else {
+            (&mut self.scroll_x, max_scroll_x)
+        };
+        let target = scroll.saturating_sub(delta_px).clamp(0, max_scroll);
+        if target == *scroll {
             return false;
         }
-        self.scroll_y = scroll_y;
+        *scroll = target;
         self.follows_caret = false;
         true
     }
 
-    /// Lets the caret leave the view until it moves again, which a drag past the top or bottom edge of a field needs, because it scrolls the lines by time and a scroll that followed the caret would jump a whole line each time the next one shows.
+    /// Lets the caret leave the view until it moves again, which a drag past an edge of a field needs, because it scrolls the text by time and a scroll that followed the caret would jump to it on every step.
     pub fn stop_following_caret(&mut self) {
         self.follows_caret = false;
     }

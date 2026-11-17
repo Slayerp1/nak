@@ -20,11 +20,16 @@ use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui};
 
 const MAX_MASONRY_COLS: usize = 16;
 const MAX_PERMILLE: u16 = 1000;
+const MAX_PREF_W: i64 = 1 << 40;
 const CARET_WIDTH_PX: i64 = 1;
 const PREEDIT_UNDERLINE_PX: i64 = 1;
 const _: () = assert!(
     (MAX_FRAME_ARENA_SIZE as i64) * (i32::MAX as i64) < i64::MAX / 4,
     "the widest text a frame can hold stays far below i64::MAX in 26.6 units"
+);
+const _: () = assert!(
+    (MAX_FRAME_ARENA_SIZE as i64 / size_of::<UiElement>() as i64) * MAX_PREF_W < i64::MAX / 4,
+    "the preferred widths of all the elements a frame can hold add up far below i64::MAX"
 );
 const _: () = assert!(
     size_of::<IntrinsicNode>() == 40,
@@ -994,7 +999,8 @@ impl LayoutSolver {
                 };
                 let is_sized_field = (flags & LAYOUT_TEXT_INPUT) != 0 && !fills_width;
                 let caret_w = if is_sized_field { CARET_WIDTH_PX } else { 0 };
-                child_content_w.max(text_w + caret_w) + pad_h
+                // @INVARIANT A row with no width doubles the widest expanding content of its children at every level of nesting, so every preferred width is cut at `MAX_PREF_W` and the sums and the product of the widths of a frame stay inside `i64` in Passes 1 to 4
+                (child_content_w.max(text_w + caret_w) + pad_h).min(MAX_PREF_W)
             };
             self.intrinsic[i].pref_w = pref;
             self.intrinsic[i].text_lines = text.line_count;
@@ -2875,7 +2881,7 @@ pub(crate) mod tests {
         assert_eq!(kept, [3, 0]);
     }
 
-    // Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields (a panic in debug builds).
+    // Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields, and nested rows of expanding children whose preferred width doubles per level past `i64` (a panic in debug builds).
     #[test]
     fn passes_1_to_4_survive_u16_extremes_without_overflow() {
         let mut arena = TestArena::new();
@@ -2929,6 +2935,30 @@ pub(crate) mod tests {
             solved.emitted_primitives, 2,
             "root and first child visible, the rest culled"
         );
+
+        let mut nested_rows = vec![UiElement {
+            parent_idx: u32::MAX,
+            layout_flags: LAYOUT_ROW,
+            ..Default::default()
+        }];
+        for row in (0..120).step_by(2) {
+            for layout_flags in [LAYOUT_EXPAND_W, LAYOUT_ROW | LAYOUT_EXPAND_W] {
+                nested_rows.push(UiElement {
+                    parent_idx: row,
+                    layout_flags,
+                    ..Default::default()
+                });
+            }
+        }
+        nested_rows.push(UiElement {
+            parent_idx: 120,
+            width: u16::MAX,
+            height: 10,
+            ..Default::default()
+        });
+        arena.capture(&mut solver, &nested_rows, 0).unwrap();
+        solver.solve(viewport, 0, 0, 0, None, None, &atlas, &mut prims);
+        assert_eq!(solver.get_node_rect(0).w, 1000);
     }
 
     // Catches pixel loss in `LAYOUT_EXPAND_W` / `LAYOUT_EXPAND_H` when integer division has a

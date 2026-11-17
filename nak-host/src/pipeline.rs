@@ -138,9 +138,8 @@ const STRESS_LARGEST_EXT_WORDS: usize = 256;
 const DASHBOARD_VIEW_W: u16 = 1280;
 const DASHBOARD_VIEW_H: u16 = 800;
 const DASHBOARD_CARDS: usize = 10_000;
-const DASHBOARD_CARD_ELEMENTS: usize = 10;
-const DASHBOARD_PAGE_ELEMENTS: usize = 6;
-const DASHBOARD_COUNT_LABEL_INDEX: usize = 4;
+const DASHBOARD_ELEMENTS: usize = 106_269;
+const DASHBOARD_SCROLL_Y: i32 = 500;
 const DASHBOARD_VALUE_OFFSET: usize = 4;
 const DASHBOARD_VALUE_DIGITS: [usize; 3] = [1, 2, 5];
 const LOAD_WAIT: Duration = Duration::from_secs(5);
@@ -764,25 +763,41 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     solver
         .capture_and_validate_pass0(&instance.view())
         .expect("the frame passes Pass 0");
+    let count_idx = solver
+        .elements()
+        .iter()
+        .position(|element| element.layout_flags & nak_abi::LAYOUT_TEXT_INPUT != 0)
+        .expect("the dashboard bar has a count field");
+    let count_elem = solver.elements()[count_idx];
+    let count_bytes = instance
+        .view()
+        .slice(count_elem.text_offset + 4, count_elem.text_len, 0)
+        .expect("the count field slice is readable");
+    assert_eq!(count_bytes, b"10000");
     assert_eq!(
-        read_element_text(&instance, &solver, DASHBOARD_COUNT_LABEL_INDEX),
-        format!("{DASHBOARD_CARDS} cards")
+        read_element_text(&instance, &solver, count_idx + 1),
+        "cards"
+    );
+    let last_text_idx = solver.elements().len() - 2;
+    assert_eq!(
+        read_element_text(&instance, &solver, last_text_idx),
+        "clicks: 0"
     );
     let elements = solver.elements();
-    assert_eq!(
-        elements.len(),
-        DASHBOARD_CARD_ELEMENTS * DASHBOARD_CARDS + DASHBOARD_PAGE_ELEMENTS
-    );
+    assert_eq!(elements.len(), DASHBOARD_ELEMENTS);
     let records: BTreeSet<u32> = elements
         .iter()
         .map(|element| element.layout_flags >> EXT_IDX_SHIFT)
         .filter(|&ext_idx| ext_idx != 0)
         .collect();
     let ext_count = instance.view().read_frame_context().ext_count;
-    assert_eq!((records.len(), ext_count), (1, 9));
+    assert_eq!((records.len(), ext_count), (2, 14));
     let grid = elements
         .iter()
-        .position(|element| element.layout_flags & LAYOUT_WRAP != 0)
+        .position(|element| {
+            element.layout_flags & (nak_abi::LAYOUT_ROW | LAYOUT_WRAP)
+                == (nak_abi::LAYOUT_ROW | LAYOUT_WRAP)
+        })
         .expect("the dashboard lays its cards out in a wrapping grid");
     let panels: Vec<usize> = (grid + 1..elements.len())
         .filter(|&index| elements[index].parent_idx as usize == grid)
@@ -800,6 +815,38 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
             .iter()
             .all(|digits| digit_counts.contains(digits))
     );
+    let view_rect = ClipRect::from_viewport(
+        0,
+        0,
+        i32::from(DASHBOARD_VIEW_W),
+        i32::from(DASHBOARD_VIEW_H),
+    );
+    solve_view(&mut solver, view_rect, 0);
+    let pinned_bar = solver
+        .elements()
+        .iter()
+        .position(|element| {
+            element.parent_idx == 0 && element.layout_flags & nak_abi::LAYOUT_OVERLAY != 0
+        })
+        .expect("the dashboard pins its bar over the cards");
+    let bar_rect = solver.get_node_rect(pinned_bar);
+    assert_eq!(
+        [bar_rect.x, bar_rect.y, bar_rect.w, bar_rect.h],
+        [0, 0, 1280, 52]
+    );
+    assert_eq!(solver.get_node_rect(pinned_bar + 2).h, 24);
+    let card0_rect = solver.get_node_rect(panels[0]);
+    assert_eq!([card0_rect.x, card0_rect.y, card0_rect.w], [16, 52, 220]);
+    let card_heights: Vec<i32> = panels[..8]
+        .iter()
+        .map(|&panel| solver.get_node_rect(panel).h)
+        .collect();
+    assert_eq!(card_heights, [166, 259, 225, 180, 256, 180, 309, 258]);
+
+    solve_view(&mut solver, view_rect, DASHBOARD_SCROLL_Y);
+    let scrolled_bar = solver.get_node_rect(pinned_bar);
+    assert_eq!([scrolled_bar.y, scrolled_bar.h], [0, 52]);
+    assert_eq!(solver.get_node_rect(panels[0]).y, 52 - DASHBOARD_SCROLL_Y);
 }
 
 // Catches a guest that emits the modal anywhere but last under the root, and a solver that scrolls an overlay child of the root or lets a click inside the panel reach the backdrop

@@ -88,8 +88,9 @@ pub struct Ui<S> {
 
 impl<S: ElementSink> Ui<S> {
     pub fn new(sink: S, frame: &FrameContext) -> Self {
+        let theme = &Theme::MOCHA;
         Self {
-            theme: &Theme::MOCHA,
+            theme,
             sink,
             count: 0,
             current_parent: 0,
@@ -103,7 +104,7 @@ impl<S: ElementSink> Ui<S> {
             input_flags: frame.input_flags,
             requested_focus: 0,
             component_paints: [0; COMPONENT_PAINTS],
-            painted_theme: &Theme::MOCHA,
+            painted_theme: theme,
         }
     }
 
@@ -618,21 +619,17 @@ impl<S: ElementSink> Ui<S> {
     // @INVARIANT A guest that sets another theme between two components gets the paints of that theme, because the kept indices belong to the theme they were written for
     #[inline(always)]
     fn declare_component_paint(&mut self, slot: usize, hover: Paint, active: Paint) -> u32 {
-        if !core::ptr::eq(self.theme, self.painted_theme) {
+        let has_theme = core::ptr::eq(self.theme, self.painted_theme);
+        let ext_idx = self.component_paints[slot];
+        if has_theme && ext_idx != 0 {
+            return ext_idx;
+        }
+        // @PERF The reset for another theme sits in this cold branch, because ahead of the hit test it cost 12 instructions on every button of the dashboard
+        core::hint::cold_path();
+        if !has_theme {
             self.painted_theme = self.theme;
             self.component_paints = [0; COMPONENT_PAINTS];
         }
-        let ext_idx = self.component_paints[slot];
-        if ext_idx != 0 {
-            return ext_idx;
-        }
-        self.write_component_paint(slot, hover, active)
-    }
-
-    // @PERF Cold, so the first write of a paint lies away from the path every later component of the frame takes
-    #[cold]
-    #[inline(always)]
-    fn write_component_paint(&mut self, slot: usize, hover: Paint, active: Paint) -> u32 {
         let ext_idx = self.write_paint(hover, active);
         self.component_paints[slot] = ext_idx;
         ext_idx

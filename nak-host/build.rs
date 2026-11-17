@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::iter;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use skrifa::instance::{LocationRef, Size};
 use skrifa::metrics::GlyphMetrics;
@@ -50,6 +50,16 @@ const PHASE_COUNT: u8 = 4;
 const PHASE_STEP_PX: f32 = 0.25;
 const UNITS_PER_PX_26_6: i32 = 64;
 const ATLAS_WORD_BYTES: usize = 4;
+const ICON_FILE_PATHS: [&str; 2] = ["assets/nak.ico", "assets/nak-file.ico"];
+const ICO_HEADER_BYTES: usize = 6;
+const ICO_ENTRY_BYTES: usize = 16;
+const GROUP_ENTRY_SHARED_BYTES: usize = 12;
+const RT_ICON: u16 = 3;
+const RT_GROUP_ICON: u16 = 14;
+const RESOURCE_HEADER_BYTES: u32 = 32;
+const RESOURCE_ORDINAL_MARK: u16 = 0xFFFF;
+const RESOURCE_HEADER_TAIL_BYTES: usize = 16;
+const RESOURCE_ALIGN_BYTES: usize = 4;
 
 fn main() {
     println!("cargo:rerun-if-changed={FONT_PATH}");
@@ -112,6 +122,10 @@ fn main() {
         build_table_source(&glyph_table, &line_metrics),
     )
     .expect("write atlas_table.rs");
+    // link.exe and lld-link take a .res file as a linker input, and GNU ld needs it compiled to COFF first
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        write_icon_resources(&out);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -235,6 +249,49 @@ fn build_table_source(glyph_table: &[GlyphRow], line_metrics: &[[i32; 2]]) -> St
         glyph_table.len(),
         line_metrics.len(),
     )
+}
+
+// Explorer numbers the icon groups of an exe in resource id order, so nak.ico is index 0 and nak-file.ico index 1
+fn write_icon_resources(out: &Path) {
+    let mut resources = Vec::new();
+    append_resource(&mut resources, 0, 0, &[]);
+    let mut next_icon_id = 1u16;
+    for (group_id, path) in (1u16..).zip(ICON_FILE_PATHS) {
+        println!("cargo:rerun-if-changed={path}");
+        let ico = fs::read(path).expect("read the icon file");
+        let image_count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+        let mut group = ico[..ICO_HEADER_BYTES].to_vec();
+        let (entries, _) = ico[ICO_HEADER_BYTES..].as_chunks::<ICO_ENTRY_BYTES>();
+        for entry in &entries[..image_count] {
+            let size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+            let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+            append_resource(
+                &mut resources,
+                RT_ICON,
+                next_icon_id,
+                &ico[offset..offset + size],
+            );
+            group.extend_from_slice(&entry[..GROUP_ENTRY_SHARED_BYTES]);
+            group.extend_from_slice(&next_icon_id.to_le_bytes());
+            next_icon_id += 1;
+        }
+        append_resource(&mut resources, RT_GROUP_ICON, group_id, &group);
+    }
+    let path = out.join("nak.res");
+    fs::write(&path, resources).expect("write nak.res");
+    println!("cargo:rustc-link-arg-bins={}", path.display());
+}
+
+fn append_resource(resources: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
+    resources.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    resources.extend_from_slice(&RESOURCE_HEADER_BYTES.to_le_bytes());
+    for ordinal in [kind, id] {
+        resources.extend_from_slice(&RESOURCE_ORDINAL_MARK.to_le_bytes());
+        resources.extend_from_slice(&ordinal.to_le_bytes());
+    }
+    resources.extend_from_slice(&[0; RESOURCE_HEADER_TAIL_BYTES]);
+    resources.extend_from_slice(data);
+    resources.resize(resources.len().next_multiple_of(RESOURCE_ALIGN_BYTES), 0);
 }
 
 struct ScreenOutline(Vec<Command>);

@@ -3,6 +3,7 @@
 pub mod atlas;
 pub mod fetch;
 pub mod layout;
+pub mod os_associations;
 pub mod os_startup;
 pub mod pages;
 pub mod renderer;
@@ -34,19 +35,27 @@ use crate::shell::Shell;
 use crate::view::{GuestAddress, View};
 use crate::window::{App, VulkanStartup};
 
-const USAGE: &str = "usage: nak [file.nak | nak://host[:port]/name[#key]] [--gpu <part of the name>] [--present fifo|mailbox|immediate] [--engine interpreter|jit] [--measure-startup]";
+const USAGE: &str = "usage: nak [file.nak | nak://host[:port]/name[#key]] [--gpu <part of the name>] [--present fifo|mailbox|immediate] [--engine interpreter|jit] [--measure-startup]\n       nak --register | --unregister";
 const USAGE_EXIT_CODE: u8 = 2;
 
 fn main() -> ExitCode {
     let timer = StartupTimer::start();
-    let Some(options) = parse_options(env::args_os().skip(1)) else {
-        eprintln!("{USAGE}");
-        os_startup::show_failure(USAGE);
-        return ExitCode::from(USAGE_EXIT_CODE);
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let result = match args.as_slice() {
+        [flag] if flag == "--register" => os_associations::register(),
+        [flag] if flag == "--unregister" => os_associations::unregister(),
+        _ => {
+            let Some(options) = parse_options(args.into_iter()) else {
+                eprintln!("{USAGE}");
+                os_startup::show_failure(USAGE);
+                return ExitCode::from(USAGE_EXIT_CODE);
+            };
+            // @SAFETY No other thread exists yet, so the environment writes inside prepare race no reader
+            let has_display_filter = unsafe { os_startup::prepare(options.name_of_gpu.is_none()) };
+            run(options, has_display_filter, timer)
+        }
     };
-    // @SAFETY No other thread exists yet, so the environment writes inside prepare race no reader
-    let has_display_filter = unsafe { os_startup::prepare(options.name_of_gpu.is_none()) };
-    match run(options, has_display_filter, timer) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("nak: {message}");
@@ -150,10 +159,26 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
                     _ => return None,
                 }
             }
+            // @SECURITY The registered open commands put the file or link after this sentinel, so a crafted link reaches nothing but the address
+            Some("--") if address.is_none() => {
+                address = args.next();
+                if args.next().is_some() {
+                    return None;
+                }
+            }
             Some(flag) if flag.starts_with('-') => return None,
             _ if address.is_none() => address = Some(arg),
             _ => return None,
         }
+    }
+    let is_unsafe_address = |arg: &OsString| {
+        let bytes = arg.as_encoded_bytes();
+        bytes
+            .iter()
+            .any(|&byte| byte == b'"' || byte.is_ascii_control())
+    };
+    if address.as_ref().is_some_and(is_unsafe_address) {
+        return None;
     }
     Some(Options {
         address,
@@ -162,4 +187,27 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
         uses_interpreter,
         measure_startup,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use super::{Options, parse_options};
+
+    fn parse(args: &[&str]) -> Option<Options> {
+        parse_options(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn a_link_after_the_sentinel_is_one_address_and_nothing_else() {
+        let flag_as_address = parse(&["--", "--gpu"]).unwrap();
+        assert_eq!(flag_as_address.address, Some(OsString::from("--gpu")));
+        assert!(flag_as_address.name_of_gpu.is_none());
+        assert!(parse(&["--", "nak://host/app", "--gpu", "x"]).is_none());
+        assert!(parse(&["hello.nak", "--", "other.nak"]).is_none());
+        assert!(parse(&["hello.nak", "--"]).is_none());
+        assert!(parse(&["--", "nak://host/app\" --gpu \"x"]).is_none());
+        assert!(parse(&["--", "nak://host/app\n--gpu"]).is_none());
+    }
 }

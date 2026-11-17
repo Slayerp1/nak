@@ -265,7 +265,9 @@ fn write_telemetry(ui: &mut Ui, tick: u32) {
     ui.container(Style::new().row().gap(24), |ui| {
         ui.container(Style::new().row().center_cross().gap(8), |ui| {
             ui.button(LESS, "-", Variant::Secondary);
-            ui.progress_bar(PROGRESS_WIDTH, permille as u16, tone);
+            ui.container(Style::new().col().w(PROGRESS_WIDTH), |ui| {
+                ui.progress_bar(permille as u16, tone);
+            });
             ui.button(MORE, "+", Variant::Secondary);
             let value = Style::new().font(14).text_color(theme.text_muted);
             ui.text(value, (permille, " / ", PERMILLE_MAX));

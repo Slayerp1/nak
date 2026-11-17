@@ -2946,7 +2946,8 @@ mod tests {
     use nak_abi::{
         FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU,
         FRAME_BUTTON_NEXT_WEAPON, FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_USE,
-        FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, PRIM_KIND_ICON_RGBA,
+        FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, LAYOUT_WIDTH_PERMILLE,
+        PRIM_KIND_ICON_RGBA,
     };
     use winit::event::MouseButton;
     use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home};
@@ -2957,8 +2958,6 @@ mod tests {
     const FOCUS_FIELD: u64 = id("focus_field");
     const SENT: u64 = id("sent");
     const NOTES: u64 = id("notes");
-    const SHOWCASE_PROGRESS_WIDTH: u16 = 240;
-    const SHOWCASE_PROGRESS_HEIGHT: u16 = 8;
     const ANIMATION_WAIT: Duration = Duration::from_millis(20);
     const REDRAW_AT_US: u64 = 2_500;
     const REDRAW_WAKE: Duration = Duration::from_millis(3);
@@ -4341,16 +4340,16 @@ mod tests {
 
         click_view_element(&mut shell, &mut buffers, ANIMATE);
         assert!(shell.has_redraw_request());
-        let mut fill_widths = Vec::new();
+        let mut permilles = Vec::new();
         for _ in 0..2 {
             thread::sleep(ANIMATION_WAIT);
             shell.devtools.timings.guest_fuel.instructions = 0;
             buffers.draw(&mut shell);
             assert!(shell.devtools.timings.guest_fuel.instructions > 0);
             assert!(shell.has_redraw_request());
-            fill_widths.push(read_progress_fill_width(shell.get_view(0)));
+            permilles.push(read_progress_permille(shell.get_view(0)));
         }
-        assert_ne!(fill_widths[0], fill_widths[1]);
+        assert_ne!(permilles[0], permilles[1]);
 
         click_view_element(&mut shell, &mut buffers, ANIMATE);
         assert!(!shell.has_redraw_request());
@@ -4372,14 +4371,11 @@ mod tests {
 
         shell.apply_shell_action(NEW_TAB, 1280, 800);
         assert!(!shell.has_redraw_request());
-        let fill_width = read_progress_fill_width(&shell.tabs[0].views[0]);
+        let permille = read_progress_permille(&shell.tabs[0].views[0]);
         for _ in 0..2 {
             thread::sleep(ANIMATION_WAIT);
             buffers.draw(&mut shell);
-            assert_eq!(
-                read_progress_fill_width(&shell.tabs[0].views[0]),
-                fill_width
-            );
+            assert_eq!(read_progress_permille(&shell.tabs[0].views[0]), permille);
         }
 
         let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
@@ -4387,7 +4383,7 @@ mod tests {
         assert!(shell.has_redraw_request());
         thread::sleep(ANIMATION_WAIT);
         buffers.draw(&mut shell);
-        assert_ne!(read_progress_fill_width(shell.get_view(0)), fill_width);
+        assert_ne!(read_progress_permille(shell.get_view(0)), permille);
     }
 
     // Catches a redraw request from the opening frame that runs the guest again before that frame was ever solved, which throws the opening render away and counts it toward the throttle, at startup and on Reload.
@@ -6073,19 +6069,13 @@ mod tests {
             .expect("the view shows the element")
     }
 
-    fn read_progress_fill_width(view: &View) -> u16 {
-        let elements = view.get_solver().elements();
-        let track = elements
+    fn read_progress_permille(view: &View) -> u16 {
+        view.get_solver()
+            .elements()
             .iter()
-            .position(|element| {
-                element.width == SHOWCASE_PROGRESS_WIDTH
-                    && element.height == SHOWCASE_PROGRESS_HEIGHT
-            })
-            .expect("the showcase shows its progress bar");
-        elements
-            .get(track + 1)
-            .filter(|fill| fill.parent_idx as usize == track)
-            .map_or(0, |fill| fill.width)
+            .find(|element| (element.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0)
+            .expect("the showcase shows its progress bar")
+            .width
     }
 
     fn find_shell_rect(shell: &Shell, id: u64) -> Option<NodeRect> {

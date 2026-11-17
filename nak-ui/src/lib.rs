@@ -10,7 +10,8 @@ use nak_abi::{
     ANCHOR_RIGHT, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CLOSE,
     ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SPLIT, ICON_WARNING, LAYOUT_COL,
     LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
-    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WRAP, TextBufferRef, UiElement,
+    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP,
+    TextBufferRef, UiElement,
 };
 
 pub const BADGE_FONT_SIZE: u16 = 14;
@@ -392,20 +393,18 @@ impl<S: ElementSink> Ui<S> {
         self.text(style, label)
     }
 
-    /// `width` is in pixels.
-    pub fn progress_bar(&mut self, width: u16, permille: u16, tone: Tone) {
+    /// The track fills the width its parent gives it, and the fill takes `permille` thousandths of the track.
+    pub fn progress_bar(&mut self, permille: u16, tone: Tone) {
         let theme = self.theme;
-        let fill_width = u32::from(width) * u32::from(permille.min(1000)) / 1000;
-        let fill_width = u16::try_from(fill_width).unwrap_or(width);
         let track = Style::new()
-            .row()
-            .w(width)
+            .col()
+            .expand_w()
             .h(PROGRESS_BAR_HEIGHT)
             .radius(PROGRESS_BAR_RADIUS)
             .bg(theme.surface_hover);
         self.container(track, |ui| {
             let fill = Style::new()
-                .w(fill_width)
+                .w_permille(permille)
                 .h(PROGRESS_BAR_HEIGHT)
                 .radius(PROGRESS_BAR_RADIUS)
                 .bg(theme.pick_tone_color(tone));
@@ -782,6 +781,14 @@ impl Style {
 
     pub const fn w(mut self, px: u16) -> Self {
         self.0.width = px;
+        self.0.layout_flags &= !LAYOUT_WIDTH_PERMILLE;
+        self
+    }
+
+    /// Sets the width in thousandths of the inner width of the parent. In a parent with no width and no `expand_w`, it is a share of the width the other children give that parent.
+    pub const fn w_permille(mut self, permille: u16) -> Self {
+        self.0.width = permille;
+        self.0.layout_flags |= LAYOUT_WIDTH_PERMILLE;
         self
     }
 

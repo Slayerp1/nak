@@ -142,6 +142,8 @@ pub const ANCHOR_RIGHT: u32 = 1 << 9;
 pub const ANCHOR_BOTTOM: u32 = 1 << 10;
 pub const ANCHOR_CENTER_X: u32 = 1 << 11;
 pub const ANCHOR_CENTER_Y: u32 = 1 << 12;
+/// Reads `width` as thousandths (`0..=1000`) of the inner width of the parent, and a value above 1000 counts as 1000.
+pub const LAYOUT_WIDTH_PERMILLE: u32 = 1 << 13;
 /// Marks a text input. In a guest frame `text_offset` points at a 4-byte aligned `u32` length followed by `text_len` bytes in `.data + .bss` or the heap, so `text_len` is the capacity.
 /// Pass 0 copies the first `len` bytes and drops `\n` and `\r` from a field without `LAYOUT_WRAP`, and `text_len` becomes the length it kept.
 /// The Host draws the caret and the selection of the field with focus.

@@ -12,12 +12,14 @@ use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
     ANCHOR_RIGHT, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive, ICON_CLOSE, ICON_NEW_VIEW,
     LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
-    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WRAP, MAX_FRAME_ARENA_SIZE,
-    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, TEXT_INPUT_HEADER_BYTES, UiElement,
+    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP,
+    MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
+    TEXT_INPUT_HEADER_BYTES, UiElement,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui};
 
 const MAX_MASONRY_COLS: usize = 16;
+const MAX_PERMILLE: u16 = 1000;
 const CARET_WIDTH_PX: i64 = 1;
 const PREEDIT_UNDERLINE_PX: i64 = 1;
 const _: () = assert!(
@@ -965,7 +967,9 @@ impl LayoutSolver {
                 UnwrappedText::default()
             };
 
-            let pref = if elem.width > 0 {
+            let pref = if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
+                0
+            } else if elem.width > 0 {
                 elem.width as i64
             } else {
                 let node = self.intrinsic[i];
@@ -997,14 +1001,15 @@ impl LayoutSolver {
 
             if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
                 let p = elem.parent_idx as usize;
-                let is_expand_w = (flags & LAYOUT_EXPAND_W) != 0;
+                let is_expand_w =
+                    (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
                 // @INVARIANT Iterating in reverse from `N - 1` down to `1` and prepending `i` to the `first_child` of its parent builds the sibling list in forward order
                 self.intrinsic[i].next_sibling = self.intrinsic[p].first_child;
                 self.intrinsic[p].first_child = i as u32;
                 self.intrinsic[p].child_count += 1;
                 let maxima = &mut self.child_width_maxima[p];
                 maxima.max_child_w = maxima.max_child_w.max(pref);
-                // @PERF The parent flags are read for an expanding child only. Reading them for every child cost 40 µs per solve of the 100,000 dashboard elements
+                // @PERF The parent flags are read for an expanding or a permille child only. Reading them for every child cost 40 µs per solve of the 100,000 dashboard elements
                 if is_expand_w
                     && (self.frame.elements[p].layout_flags & (LAYOUT_ROW | LAYOUT_WRAP))
                         == LAYOUT_ROW
@@ -1017,6 +1022,12 @@ impl LayoutSolver {
                 }
                 if is_expand_w {
                     self.intrinsic[p].expand_w_count += 1;
+                }
+                if (flags & LAYOUT_WIDTH_PERMILLE) != 0
+                    && (self.frame.elements[p].layout_flags & (LAYOUT_ROW | LAYOUT_WRAP))
+                        == LAYOUT_ROW
+                {
+                    self.intrinsic[p].permille_child_count += 1;
                 }
             }
         }
@@ -1033,7 +1044,9 @@ impl LayoutSolver {
         for i in 0..n {
             let elem = self.frame.elements[i];
             let flags = elem.layout_flags;
-            let is_expand_w = (flags & LAYOUT_EXPAND_W) != 0;
+            let is_permille = (flags & LAYOUT_WIDTH_PERMILLE) != 0;
+            let is_expand_w =
+                (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
             let intrinsic = self.intrinsic[i];
             self.scratch[i].w = intrinsic.pref_w;
             self.scratch[i].remaining_expand_w_count = intrinsic.expand_w_count;
@@ -1042,7 +1055,9 @@ impl LayoutSolver {
             self.scratch[i].remaining_expand_h_count = 0;
 
             if i == 0 {
-                if elem.width == 0 || is_expand_w {
+                if is_permille {
+                    self.scratch[0].w = calculate_permille_width(viewport_w, elem.width);
+                } else if elem.width == 0 || is_expand_w {
                     self.scratch[0].w = viewport_w;
                 }
             } else {
@@ -1061,7 +1076,12 @@ impl LayoutSolver {
                         self.scratch[i].w = width + share;
                         self.scratch[p].remaining_free_w -= share;
                         self.scratch[p].remaining_expand_w_count -= 1;
+                    } else if is_permille {
+                        // @INVARIANT The row wrote the width of every permille child into the `inner_w` of the child in its own visit, which comes first, and no visit reads the `inner_w` of a node before the visit of that node writes it below
+                        self.scratch[i].w = self.scratch[i].inner_w;
                     }
+                } else if is_permille {
+                    self.scratch[i].w = calculate_permille_width(p_inner_w, elem.width);
                 } else if is_expand_w {
                     self.scratch[i].w = width.max(p_inner_w);
                 } else if elem.width == 0 && (flags & LAYOUT_RGBA_BUFFER) == 0 {
@@ -1075,8 +1095,11 @@ impl LayoutSolver {
             self.scratch[i].inner_w = inner_w;
             let total_gaps_w =
                 i64::from(intrinsic.child_count.saturating_sub(1)) * (elem.gap as i64);
-            self.scratch[i].remaining_free_w =
-                (inner_w - intrinsic.used_child_w - total_gaps_w).max(0);
+            let mut free_w = inner_w - intrinsic.used_child_w - total_gaps_w;
+            if intrinsic.permille_child_count > 0 {
+                free_w -= self.hand_out_permille_widths(i, inner_w);
+            }
+            self.scratch[i].remaining_free_w = free_w.max(0);
         }
 
         // =========================================================================
@@ -1179,6 +1202,28 @@ impl LayoutSolver {
         let total_gaps_h = i64::from(child_count.saturating_sub(1)) * (elem.gap as i64);
         self.scratch[index].remaining_free_h =
             (inner_h - self.scratch[index].used_child_h - total_gaps_h).max(0);
+    }
+
+    // @PERF Stays cold and out of line, so the Pass 2 loop keeps its registers and its stack frame for the rows with no permille child, the lesson of `record_image_placement` in Pass 4
+    #[cold]
+    #[inline(never)]
+    fn hand_out_permille_widths(&mut self, row: usize, inner_w: i64) -> i64 {
+        let mut permille_before = 0;
+        let mut width_before = 0;
+        let mut child = self.intrinsic[row].first_child as usize;
+        while child != 0 {
+            let elem = self.frame.elements[child];
+            if (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0 {
+                let permille_after = permille_before + i128::from(elem.width.min(MAX_PERMILLE));
+                let width_after = i128::from(inner_w) * permille_after / i128::from(MAX_PERMILLE);
+                let width_after = i64::try_from(width_after).unwrap_or(i64::MAX);
+                self.scratch[child].inner_w = width_after - width_before;
+                permille_before = permille_after;
+                width_before = width_after;
+            }
+            child = self.intrinsic[child].next_sibling as usize;
+        }
+        width_before
     }
 
     // @PERF Stays out of line, so `solve` carries only the decisions
@@ -1913,6 +1958,7 @@ struct IntrinsicNode {
     text_lines: u32,
     first_child: u32,
     next_sibling: u32,
+    permille_child_count: u32,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -2132,6 +2178,10 @@ fn for_each_text_line<'a>(
     }
 }
 
+fn calculate_permille_width(inner_w: i64, permille: u16) -> i64 {
+    inner_w * i64::from(permille.min(MAX_PERMILLE)) / i64::from(MAX_PERMILLE)
+}
+
 const fn clamp_to_i32(value: i64) -> i32 {
     if value < i32::MIN as i64 {
         i32::MIN
@@ -2174,7 +2224,6 @@ pub(crate) mod tests {
     const HOST_ROOT_BG: u32 = 0x1E1E_2EFF;
     const HOST_TEXT_COLOR: u32 = 0xCDD6_F4FF;
     const HOST_U32_VALUES: [u32; 4] = [0, 9, 10, u32::MAX];
-    const HOST_PROGRESS_WIDTH: u16 = 200;
     const FIELD: u64 = id("field");
     const OTHER_FIELD: u64 = id("other_field");
     pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
@@ -2365,6 +2414,12 @@ pub(crate) mod tests {
             });
             ui.text_field_copy(area, &words);
             ui.rgba_buffer(Style::new(), &[], 64, 32);
+            ui.container(Style::new().row().expand_w().gap(8), |ui| {
+                for permille in [333, 250] {
+                    ui.node(Style::new().w_permille(permille).h(12).bg(HOST_ROOT_BG));
+                }
+                ui.node(Style::new().expand_w().h(12).bg(HOST_ROOT_BG));
+            });
             let corner = Style::new().overlay().anchor_right().w(30).h(30);
             ui.node(corner.bg(HOST_ROOT_BG));
             let band = Style::new().overlay().anchor_center_y().expand_w().h(20);
@@ -3354,6 +3409,126 @@ pub(crate) mod tests {
         assert!(wide.w >= wide_content.w && narrow.w >= narrow_content.w);
     }
 
+    // Catches a row that leaves the widths of its permille children in the free width of its expanding children, a share computed per child that loses the odd pixel, a permille child that drops the width its row wrote, and a permille above 1000 that is not cut to the whole row.
+    #[test]
+    fn a_row_hands_its_permille_children_their_shares_before_its_expanding_children_take_the_rest()
+    {
+        let mut solver = LayoutSolver::new();
+        let atlas = DeterministicAtlas;
+        let row = Style::new().row().w(1003 + 2 * 4).pad(4);
+        let share = |permille| Style::new().w_permille(permille).h(10);
+        let expanding = Style::new().expand_w().h(10);
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            ui.container(row.gap(7), |ui| {
+                ui.node(share(300));
+                ui.node(expanding);
+            });
+            ui.container(row.gap(7), |ui| {
+                ui.node(share(333));
+                ui.node(share(333));
+                ui.node(expanding);
+            });
+            ui.container(row, |ui| {
+                for permille in [333, 333, 334] {
+                    ui.node(share(permille));
+                }
+            });
+            ui.container(row, |ui| {
+                ui.node(share(1500));
+            });
+        });
+        let viewport = ClipRect::from_viewport(0, 0, 1200, 800);
+        solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        let widths = [2, 3, 5, 6, 7, 9, 10, 11, 13].map(|index| solver.get_node_rect(index).w);
+        assert_eq!(widths, [300, 696, 333, 334, 322, 333, 334, 336, 1003]);
+    }
+
+    // Catches a permille child of a column, a wrap row or an overlay that takes the width of the row walk or counts in the free width of its row, an overlay above 1000 that is not cut to its parent, a root that ignores the flag, and a parent with no width that counts a permille child in its own width.
+    #[test]
+    fn a_permille_child_takes_its_share_of_the_inner_width_of_any_other_parent_and_the_root_of_the_viewport()
+     {
+        let mut solver = LayoutSolver::new();
+        let atlas = DeterministicAtlas;
+        let share = |permille| Style::new().w_permille(permille).h(10);
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col().w_permille(750), |ui| {
+            ui.container(Style::new().col().w(403), |ui| {
+                ui.node(share(250));
+            });
+            ui.container(Style::new().row().wrap().w(403), |ui| {
+                ui.node(share(500));
+            });
+            ui.container(Style::new().row().w(403), |ui| {
+                ui.node(Style::new().expand_w().h(10));
+                ui.node(share(1500).overlay());
+            });
+            ui.container(Style::new().col(), |ui| {
+                ui.node(Style::new().w(400).h(10));
+                ui.node(share(500));
+            });
+        });
+        let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
+        solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        let widths = [0, 2, 4, 6, 7, 10].map(|index| solver.get_node_rect(index).w);
+        assert_eq!(widths, [750, 100, 201, 403, 403, 200]);
+    }
+
+    // Catches a row walk that skips a permille child of 0, which then keeps the width it got in an earlier solve because the scratch is never zeroed, and a permille child that keeps the width of an earlier size of its row.
+    #[test]
+    fn a_permille_child_of_a_row_follows_its_row_and_keeps_no_width_of_an_earlier_solve() {
+        let mut solver = LayoutSolver::new();
+        let atlas = DeterministicAtlas;
+        let build_row = |solver: &mut LayoutSolver, permille| {
+            let mut ui = solver.begin_host_frame(0, 0);
+            ui.container(Style::new().row(), |ui| {
+                ui.node(Style::new().w_permille(permille).h(10));
+                ui.node(Style::new().expand_w().h(10));
+            });
+        };
+        let solve_share = |solver: &mut LayoutSolver, view_w| {
+            let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
+            solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+            solver.get_node_rect(1).w
+        };
+        build_row(&mut solver, 500);
+        assert_eq!(solve_share(&mut solver, 1000), 500);
+        assert_eq!(solve_share(&mut solver, 600), 300);
+        build_row(&mut solver, 0);
+        assert_eq!(solve_share(&mut solver, 600), 0);
+    }
+
+    // Catches an element with both the permille and the expand flag that counts as an expanding child of its row, so the real expanding child loses its width or a centered row stops centering.
+    #[test]
+    fn an_element_with_the_permille_and_the_expand_flag_is_a_permille_child_of_its_row() {
+        let mut solver = LayoutSolver::new();
+        let atlas = DeterministicAtlas;
+        let fit = Style::new().w(100).h(10);
+        let both = Style::new().w_permille(250).expand_w().h(10);
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            ui.container(Style::new().row().w(400).gap(10), |ui| {
+                ui.node(fit);
+                ui.node(both);
+                ui.node(Style::new().expand_w().h(10));
+            });
+            ui.container(Style::new().row().center_main().w(400).gap(10), |ui| {
+                ui.node(fit);
+                ui.node(both);
+            });
+        });
+        let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
+        solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        let spans = [2, 3, 4, 6, 7].map(|index| {
+            let rect = solver.get_node_rect(index);
+            [rect.x, rect.w]
+        });
+        assert_eq!(
+            spans,
+            [[0, 100], [110, 100], [220, 180], [95, 100], [205, 100]]
+        );
+    }
+
     // Catches parts joined out of order, a number in the middle that loses its digits, and an empty part that moves the offset of the next text.
     #[test]
     fn a_host_text_of_three_parts_with_a_number_in_the_middle_and_an_empty_part_lands_as_one_text()
@@ -3728,7 +3903,7 @@ pub(crate) mod tests {
         for (permille, drawn) in [(0, 1), (500, 2)] {
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0, 0);
-            ui.progress_bar(HOST_PROGRESS_WIDTH, permille, Tone::Success);
+            ui.progress_bar(permille, Tone::Success);
             assert_eq!(ui.get_element_count(), 2);
             let atlas = DeterministicAtlas;
             let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];

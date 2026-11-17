@@ -11,7 +11,8 @@ use crate::view::{FrameTimings, View};
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
     ANCHOR_RIGHT, GpuPrimitive, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY,
-    LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WRAP, UiElement,
+    LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WIDTH_PERMILLE,
+    LAYOUT_WRAP, UiElement,
 };
 use nak_ui::{KV_FONT_SIZE, Style, TextSource, Ui, Variant, id, with_alpha};
 
@@ -37,22 +38,23 @@ const INSPECTOR_CONTENT_ALPHA: u8 = 0x55;
 const INSPECTOR_PADDING_ALPHA: u8 = 0x44;
 const ELEMENT_BYTES: u64 = size_of::<UiElement>() as u64;
 #[rustfmt::skip]
-const LAYOUT_FLAG_NAMES: [LayoutFlagName; 15] = [
-    LayoutFlagName::new(LAYOUT_ROW,          "ROW"),
-    LayoutFlagName::new(LAYOUT_COL,          "COL"),
-    LayoutFlagName::new(LAYOUT_WRAP,         "WRAP"),
-    LayoutFlagName::new(LAYOUT_EXPAND_W,     "EXPAND_W"),
-    LayoutFlagName::new(LAYOUT_EXPAND_H,     "EXPAND_H"),
-    LayoutFlagName::new(ALIGN_CENTER_MAIN,   "CENTER_MAIN"),
-    LayoutFlagName::new(ALIGN_CENTER_CROSS,  "CENTER_CROSS"),
-    LayoutFlagName::new(LAYOUT_RGBA_BUFFER,  "RGBA_BUFFER"),
-    LayoutFlagName::new(LAYOUT_OVERLAY,      "OVERLAY"),
-    LayoutFlagName::new(ANCHOR_RIGHT,        "ANCHOR_RIGHT"),
-    LayoutFlagName::new(ANCHOR_BOTTOM,       "ANCHOR_BOTTOM"),
-    LayoutFlagName::new(ANCHOR_CENTER_X,     "ANCHOR_CENTER_X"),
-    LayoutFlagName::new(ANCHOR_CENTER_Y,     "ANCHOR_CENTER_Y"),
-    LayoutFlagName::new(LAYOUT_MASONRY,      "MASONRY"),
-    LayoutFlagName::new(LAYOUT_NO_SELECT,    "NO_SELECT"),
+const LAYOUT_FLAG_NAMES: [LayoutFlagName; 16] = [
+    LayoutFlagName::new(LAYOUT_ROW,            "ROW"),
+    LayoutFlagName::new(LAYOUT_COL,            "COL"),
+    LayoutFlagName::new(LAYOUT_WRAP,           "WRAP"),
+    LayoutFlagName::new(LAYOUT_EXPAND_W,       "EXPAND_W"),
+    LayoutFlagName::new(LAYOUT_EXPAND_H,       "EXPAND_H"),
+    LayoutFlagName::new(ALIGN_CENTER_MAIN,     "CENTER_MAIN"),
+    LayoutFlagName::new(ALIGN_CENTER_CROSS,    "CENTER_CROSS"),
+    LayoutFlagName::new(LAYOUT_RGBA_BUFFER,    "RGBA_BUFFER"),
+    LayoutFlagName::new(LAYOUT_OVERLAY,        "OVERLAY"),
+    LayoutFlagName::new(ANCHOR_RIGHT,          "ANCHOR_RIGHT"),
+    LayoutFlagName::new(ANCHOR_BOTTOM,         "ANCHOR_BOTTOM"),
+    LayoutFlagName::new(ANCHOR_CENTER_X,       "ANCHOR_CENTER_X"),
+    LayoutFlagName::new(ANCHOR_CENTER_Y,       "ANCHOR_CENTER_Y"),
+    LayoutFlagName::new(LAYOUT_WIDTH_PERMILLE, "WIDTH_PERMILLE"),
+    LayoutFlagName::new(LAYOUT_MASONRY,        "MASONRY"),
+    LayoutFlagName::new(LAYOUT_NO_SELECT,      "NO_SELECT"),
 ];
 const RING_SLOT_KB: usize = RING_SLOT_BYTES / 1024;
 const TIMING_WINDOW: Duration = Duration::from_millis(500);

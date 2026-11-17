@@ -7,7 +7,6 @@ const CARD_COUNT: u32 = 10_000;
 const CARD_COUNT_LABEL: &str = "10000 cards";
 const CARD_WIDTH: u16 = 220;
 const CARD_PADDING: u16 = 12;
-const CARD_INNER_WIDTH: u16 = CARD_WIDTH - 2 * CARD_PADDING;
 const OPEN_ID_NAME: &str = "open";
 const TITLES: [&str; 8] = [
     "Requests",
@@ -82,7 +81,7 @@ fn write_card(ui: &mut Ui, index: u32) {
         let value_style = Style::new().font(24).text_color(theme.text);
         ui.text(value_style, value);
         ui.text(Style::new().font(14).text_color(delta_color), delta);
-        ui.progress_bar(CARD_INNER_WIDTH, permille, status.tone);
+        ui.progress_bar(permille, status.tone);
         ui.container(Style::new().row().gap(8), |ui| {
             ui.button(id_idx(OPEN_ID_NAME, index), "Open", Variant::Secondary);
         });

@@ -9,12 +9,12 @@ use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
     ANCHOR_RIGHT, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
     EXT_HOVER_PAINT, EXT_IDX_SHIFT, EXT_PAINT_BG, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH,
-    EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, FRAME_INPUT_TEXT_EDITED,
-    FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW,
-    ICON_RELOAD, ICON_SPLIT, ICON_WARNING, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW,
-    LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, MAX_EXT_WORDS, TextBufferRef, UiElement,
-    count_ext_record_words,
+    EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, FRAME_HOVER_IDS,
+    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CLOSE, ICON_DEVTOOLS,
+    ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SPLIT, ICON_WARNING, LAYOUT_COL, LAYOUT_EXPAND_H,
+    LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER,
+    LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, MAX_EXT_WORDS,
+    TextBufferRef, UiElement, count_ext_record_words,
 };
 
 pub const BADGE_FONT_SIZE: u16 = 14;
@@ -77,7 +77,8 @@ pub struct Ui<S> {
     redraw_requested: bool,
     redraw_at_us: u64,
     capture_requested: bool,
-    hot_id: u64,
+    hover_wake_requested: bool,
+    hover_ids: [u64; FRAME_HOVER_IDS],
     clicked_id: u64,
     focused_field: u64,
     input_flags: u32,
@@ -98,7 +99,8 @@ impl<S: ElementSink> Ui<S> {
             redraw_requested: false,
             redraw_at_us: 0,
             capture_requested: false,
-            hot_id: frame.hot_id,
+            hover_wake_requested: false,
+            hover_ids: frame.hover_ids,
             clicked_id: frame.clicked_id,
             focused_field: frame.focused_field,
             input_flags: frame.input_flags,
@@ -529,11 +531,22 @@ impl<S: ElementSink> Ui<S> {
             .pad_xy(TEXT_FIELD_PADDING, TEXT_AREA_PADDING_Y)
     }
 
+    /// Whether the pointer is over the element `id` or over an element inside it. Reading it asks the Host to call `render()` again whenever the element under the pointer changes, so a hover that only changes how an element looks goes into `Style::hover`, which costs no `render()`.
+    /// The Host sends the id under the pointer and the ids of up to `FRAME_HOVER_IDS - 1` ancestors, so an element with more ids between it and the pointer reads false.
+    #[inline]
+    pub fn is_hovered(&mut self, id: u64) -> bool {
+        self.hover_wake_requested = true;
+        id != 0 && self.hover_ids.contains(&id)
+    }
+
+    pub fn has_requested_hover_wake(&self) -> bool {
+        self.hover_wake_requested
+    }
+
     #[inline]
     pub fn respond(&self, id: u64) -> Response {
         let focused = id != 0 && id == self.focused_field;
         Response {
-            hovered: id != 0 && id == self.hot_id,
             clicked: id != 0 && id == self.clicked_id,
             focused,
             edited: focused && self.input_flags & FRAME_INPUT_TEXT_EDITED != 0,
@@ -1068,7 +1081,6 @@ impl IntoStyle for PaintedStyle {
 
 #[derive(Copy, Clone)]
 pub struct Response {
-    pub hovered: bool,
     pub clicked: bool,
     pub focused: bool,
     pub edited: bool,

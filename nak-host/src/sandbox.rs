@@ -236,6 +236,7 @@ impl NakInstance {
             input_flags: ctx.input_flags,
             buttons: ctx.buttons,
             typed_len: ctx.typed_len,
+            hover_ids: ctx.hover_ids,
             focused_field: ctx.focused_field,
             typed: ctx.typed,
             frame_arena_offset: l.frame_arena_offset,
@@ -857,8 +858,8 @@ mod tests {
     use crate::layout::{ClipRect, LayoutSolver};
     use crate::measure::measure;
     use nak_abi::{
-        ARENA_CODE_OFFSET, FRAME_TYPED_BYTES, GpuPrimitive, LAYOUT_COL, NAK_SIGNED_HEADER_BYTES,
-        PRIM_KIND_GLYPH_GRAY,
+        ARENA_CODE_OFFSET, FRAME_HOVER_IDS, FRAME_TYPED_BYTES, GpuPrimitive, LAYOUT_COL,
+        NAK_SIGNED_HEADER_BYTES, PRIM_KIND_GLYPH_GRAY,
     };
 
     const MEASURED_SANDBOXES: u64 = 1_000;
@@ -1167,6 +1168,7 @@ mod tests {
                 input_flags: u32::MAX,
                 buttons: u32::MAX,
                 typed_len: u32::MAX,
+                hover_ids: [u64::MAX; FRAME_HOVER_IDS],
                 focused_field: u64::MAX,
                 typed: [u8::MAX; FRAME_TYPED_BYTES],
                 frame_arena_offset: l.frame_arena_offset,

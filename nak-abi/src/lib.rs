@@ -62,6 +62,8 @@ pub const FRAME_CONTEXT_BYTES: u32 = 256;
 pub const FRAME_ELEMENTS_OFFSET: u32 = 256;
 
 pub const FRAME_TYPED_BYTES: usize = 32;
+/// The ids `FrameContext::hover_ids` holds.
+pub const FRAME_HOVER_IDS: usize = 6;
 
 /// Zero-config default Call Stack size (256 KB) embedded by `nak-pack` when not overridden.
 pub const DEFAULT_STACK_SIZE: u32 = 256 * 1024;
@@ -104,9 +106,14 @@ pub const FRAME_OUTPUT_REQUEST_REDRAW: u32 = 1 << 1;
 /// Set in `FrameContext::output_flags` when a click inside the View gives the keys and the mouse to the guest.
 pub const FRAME_OUTPUT_WANTS_CAPTURE: u32 = 1 << 2;
 
+/// Set in `FrameContext::output_flags` when the guest read the hover of an element in this frame, so the Host calls `render()` again when the element under the pointer changes. A guest that leaves it clear runs no code when the hover changes, and the Host paints its declared hover and pressed states by itself.
+pub const FRAME_OUTPUT_HOVER_WAKE: u32 = 1 << 3;
+
 /// The bits of `FrameContext::output_flags` the Host reads back.
-pub const FRAME_OUTPUT_BITS: u32 =
-    FRAME_OUTPUT_ARENA_OVERFLOW | FRAME_OUTPUT_REQUEST_REDRAW | FRAME_OUTPUT_WANTS_CAPTURE;
+pub const FRAME_OUTPUT_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
+    | FRAME_OUTPUT_REQUEST_REDRAW
+    | FRAME_OUTPUT_WANTS_CAPTURE
+    | FRAME_OUTPUT_HOVER_WAKE;
 
 /// The buttons of `FrameContext::buttons`, held while the View has the keys and the mouse and 0 in every other View.
 pub const FRAME_BUTTON_FORWARD: u32 = 1 << 0;
@@ -409,12 +416,13 @@ pub struct FrameContext {
     pub mouse_x            : i16,
     /// Like `mouse_x`, on the vertical axis.
     pub mouse_y            : i16,
+    /// The id under the pointer as of the last `render()` the Host ran, which is also `hover_ids[0]`. It follows the pointer only in a guest that sets `FRAME_OUTPUT_HOVER_WAKE`.
     pub hot_id             : u64,
     pub clicked_id         : u64,
     // @SECURITY: Rounded to millisecond precision in in-process multi-origin mode;
     // full microsecond precision in Process-per-Origin mode.
     pub timestamp_us       : u64,
-    /// `render()` runs on a click, a change of `hot_id`, a redraw request, a change of the field with focus, an edit or an Enter in that field, and typed text. A wheel scroll does not run it, so a guest writes all of its content in every frame.
+    /// `render()` runs on a click, a redraw request, a change of the field with focus, an edit or an Enter in that field, typed text, and a change of the hover when the last frame set `FRAME_OUTPUT_HOVER_WAKE`. A wheel scroll does not run it, so a guest writes all of its content in every frame.
     pub scroll_y           : i32,
     /// The `FRAME_INPUT_*` bits.
     pub input_flags        : u32,
@@ -425,7 +433,8 @@ pub struct FrameContext {
     pub frame_arena_size   : u32,
     pub heap_offset        : u32,
     pub heap_size          : u32,
-    pub reserved_in1       : [u64; 6],
+    /// The id under the pointer and then the ids of its ancestors that have one, nearest first, with 0 in the slots left. A tree with more ids above the pointer loses the outermost ones.
+    pub hover_ids          : [u64; FRAME_HOVER_IDS],
     pub focused_field      : u64,
     pub reserved_in2       : u64,
     /// The `FRAME_OUTPUT_*` bits.
@@ -601,7 +610,7 @@ const _: () = {
     assert!(offset_of!(FrameContext, frame_arena_size) == 52);
     assert!(offset_of!(FrameContext, heap_offset) == 56);
     assert!(offset_of!(FrameContext, heap_size) == 60);
-    assert!(offset_of!(FrameContext, reserved_in1) == 64);
+    assert!(offset_of!(FrameContext, hover_ids) == 64);
     assert!(offset_of!(FrameContext, focused_field) == 112);
     assert!(offset_of!(FrameContext, reserved_in2) == 120);
     assert!(offset_of!(FrameContext, output_flags) == 128);

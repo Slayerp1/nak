@@ -13,11 +13,12 @@ use nak_abi::{
     ANCHOR_RIGHT, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
     EXT_HOVER_PAINT, EXT_IDX_SHIFT, EXT_MASK_BITS, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
     EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
-    EXT_PAINT_TEXT_COLOR, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive, ICON_CLOSE, ICON_NEW_VIEW,
-    LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
-    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP,
-    MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
-    TEXT_INPUT_HEADER_BYTES, UiElement, count_ext_record_words,
+    EXT_PAINT_TEXT_COLOR, FRAME_HOVER_IDS, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive,
+    ICON_CLOSE, ICON_NEW_VIEW, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY,
+    LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT,
+    LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, TEXT_INPUT_HEADER_BYTES, UiElement,
+    count_ext_record_words,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui, find_ext_record};
 
@@ -596,9 +597,12 @@ impl LayoutSolver {
 
     pub fn begin_host_frame(&mut self, hot_id: u64, clicked_id: u64) -> Ui<&mut LayoutSolver> {
         self.clear();
+        let mut hover_ids = [0; FRAME_HOVER_IDS];
+        hover_ids[0] = hot_id;
         let frame = FrameContext {
             hot_id,
             clicked_id,
+            hover_ids,
             ..FrameContext::default()
         };
         Ui::new(self, &frame)
@@ -742,6 +746,26 @@ impl LayoutSolver {
     pub fn hit_test(&self, mouse_x: i32, mouse_y: i32) -> u64 {
         self.find_hot_index(mouse_x, mouse_y)
             .map_or(0, |index| self.frame.elements[index].id)
+    }
+
+    /// The id under the pointer and then the ids of its ancestors that have one, nearest first, with 0 in the slots left.
+    pub fn find_hover_ids(&self, mouse_x: i32, mouse_y: i32) -> [u64; FRAME_HOVER_IDS] {
+        let mut hover_ids = [0; FRAME_HOVER_IDS];
+        let Some(mut index) = self.find_hot_index(mouse_x, mouse_y) else {
+            return hover_ids;
+        };
+        let mut count = 0;
+        loop {
+            let elem = &self.frame.elements[index];
+            if elem.id != 0 {
+                hover_ids[count] = elem.id;
+                count += 1;
+            }
+            if index == 0 || count == FRAME_HOVER_IDS {
+                return hover_ids;
+            }
+            index = elem.parent_idx as usize;
+        }
     }
 
     pub fn hit_test_index(&self, mouse_x: i32, mouse_y: i32) -> Option<usize> {
@@ -2475,10 +2499,15 @@ impl LayoutSolver {
         self.swap_frame(&mut frame);
         result
     }
+
+    pub(crate) fn raise_output_flags(&mut self, output_flags: u32) {
+        self.frame.output_flags |= output_flags;
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::array;
     use std::borrow::Cow;
 
     use bytemuck::{Pod, Zeroable};
@@ -2488,7 +2517,7 @@ pub(crate) mod tests {
     use crate::measure::measure;
     use crate::sandbox::test_support::test_header;
     use nak_abi::{FRAME_ELEMENTS_OFFSET, NakHeader, SectionLayout};
-    use nak_ui::{Paint, Style, Theme, Tone, Variant, id};
+    use nak_ui::{Paint, Style, Theme, Tone, Variant, id, id_idx};
 
     const MEASURED_FRAMES: u64 = 100;
     const MEASURED_TEXT_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789";
@@ -4833,6 +4862,51 @@ pub(crate) mod tests {
             OTHER_THEME.primary_hover,
         ];
         assert_eq!(hover_bgs, expected);
+    }
+
+    // Catches hover ids that start above the element under the pointer, come outermost first, take an element with no id, keep an id past the sixth or stay set with the pointer outside.
+    #[test]
+    fn the_hover_ids_are_the_id_under_the_pointer_and_its_nearest_five_ancestors_with_one() {
+        let mut solver = LayoutSolver::new();
+        let ids: [u64; 8] = array::from_fn(|depth| id_idx("level", depth as u32));
+        let mut ui = solver.begin_host_frame(0, 0);
+        fn write_level(ui: &mut Ui<&mut LayoutSolver>, ids: &[u64]) {
+            let Some((&id, inner)) = ids.split_first() else {
+                ui.node(Style::new().w(20).h(20).bg(PAINT_REST_BG));
+                return;
+            };
+            ui.container(Style::new().col().pad(4).id(id), |ui| {
+                ui.container(Style::new().col().pad(4), |ui| write_level(ui, inner));
+            });
+        }
+        write_level(&mut ui, &ids);
+        solve_painted(&mut solver, NO_POINTER, 0);
+        let innermost = solver.elements().len() - 1;
+        let [x, y] = calculate_center(&solver, innermost);
+        let nearest_first: [u64; FRAME_HOVER_IDS] = array::from_fn(|slot| ids[7 - slot]);
+        assert_eq!(solver.find_hover_ids(x, y), nearest_first);
+        let on_second_level = [solver.get_node_rect(2).x + 1, solver.get_node_rect(2).y + 1];
+        assert_eq!(
+            solver.find_hover_ids(on_second_level[0], on_second_level[1]),
+            [ids[1], ids[0], 0, 0, 0, 0]
+        );
+        assert_eq!(solver.find_hover_ids(-1, -1), [0; FRAME_HOVER_IDS]);
+    }
+
+    // Catches an is_hovered that reads only the id under the pointer, answers for the id 0, or leaves the wake unasked, and a frame of the Host that hands its hot id to no hover id.
+    #[test]
+    fn is_hovered_reads_every_hover_id_and_asks_for_the_wake() {
+        let mut solver = LayoutSolver::new();
+        let frame = FrameContext {
+            hover_ids: [CARD_BUTTON, CARD, 0, 0, 0, 0],
+            ..FrameContext::default()
+        };
+        let mut ui = Ui::new(&mut solver, &frame);
+        assert!(!ui.has_requested_hover_wake());
+        let hovered = [CARD_BUTTON, CARD, ROW, 0].map(|id| ui.is_hovered(id));
+        assert_eq!(hovered, [true, true, false, false]);
+        assert!(ui.has_requested_hover_wake());
+        assert!(solver.begin_host_frame(ROW, 0).is_hovered(ROW));
     }
 
     // Catches a solve that skips measure, place or the field scroll while its inputs changed, or keeps a size, a position, a caret, a field scroll, a hit or a hover chain from an earlier solve of the same frame.

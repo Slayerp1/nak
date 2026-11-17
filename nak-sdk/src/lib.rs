@@ -327,7 +327,12 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
     } else {
         0
     };
-    let output_flags = overflow | redraw | capture;
+    let hover_wake = if ui.has_requested_hover_wake() {
+        FRAME_OUTPUT_HOVER_WAKE
+    } else {
+        0
+    };
+    let output_flags = overflow | redraw | capture | hover_wake;
     let redraw_at_us = ui.get_requested_redraw_at();
     let requested_focus = ui.get_requested_focus();
     let sink = ui.into_sink();

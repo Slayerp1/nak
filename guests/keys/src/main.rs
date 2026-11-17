@@ -13,6 +13,8 @@ use nak_sdk::{
 const HINT: &str =
     "Click here to send the keys and the mouse to this pane, and hold Esc to take them back.";
 const INPUT_LINE: u64 = id("input_line");
+const HOVERED_LABEL: &str = "pointer on the input line";
+const NOT_HOVERED_LABEL: &str = "pointer off the input line";
 const BUTTONS: [Button; 16] = [
     Button::new(FRAME_BUTTON_FORWARD, "Forward (W, Up)"),
     Button::new(FRAME_BUTTON_BACKWARD, "Backward (S, Down)"),
@@ -97,6 +99,12 @@ fn render(ui: &mut Ui, frame: &FrameContext) {
             format_args!("mouse_x {} mouse_y {}", frame.mouse_x, frame.mouse_y),
         );
         TYPED.with_str(|text| ui.text(mouse, ("typed ", text)));
+        let hover = if ui.is_hovered(INPUT_LINE) {
+            HOVERED_LABEL
+        } else {
+            NOT_HOVERED_LABEL
+        };
+        ui.text(mouse, hover);
     });
 }
 

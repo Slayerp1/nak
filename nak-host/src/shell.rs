@@ -33,8 +33,9 @@ use devtools::{
     write_inspector_boxes,
 };
 use nak_abi::{
-    FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext,
-    GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SPLIT,
+    FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
+    FrameContext, GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD,
+    ICON_SPLIT,
 };
 use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, PILL_FONT_SIZE, PILL_MIN_WIDTH, Style, Theme,
@@ -1063,7 +1064,7 @@ impl Shell {
         has_pointer: bool,
         clock_us: u64,
     ) -> bool {
-        let view_hot_id = self.find_view_hot_id(index, has_pointer);
+        let hover_ids = self.find_view_hover_ids(index, has_pointer);
         if let Some(job) = self.get_view_mut(index).take_returned_job() {
             self.adopt_view_job(index, job);
         }
@@ -1082,13 +1083,14 @@ impl Shell {
         // @PERF A View whose last job ran past the deadline sends its next one before its frame is solved, so its render runs beside the solve, the present and the pacing wait
         let redraws = (view.is_redraw_due(clock_us) || self.has_unsent_input(index))
             && (!view.has_unsolved_frame() || view.renders_past_deadline());
-        let input_changed = view_hot_id != view.input.hot_id
+        // @PERF A change of the hover renders only a guest whose last frame read a hover, and every other guest keeps its frame while the Host paints the declared states
+        let input_changed = (view.wants_hover_wake() && hover_ids != view.input.hover_ids)
             || input_flags != view.input.input_flags
             || buttons != view.input.buttons
             || has_motion;
         if (clicked_id.is_some() || input_changed || redraws) && view.is_running() {
             let input = &mut self.get_view_mut(index).input;
-            input.hot_id = view_hot_id;
+            input.hover_ids = hover_ids;
             input.input_flags = input_flags;
             input.buttons = buttons;
             let clicked_id = clicked_id.unwrap_or(0);
@@ -1115,9 +1117,8 @@ impl Shell {
         let solve_started = Instant::now();
         let mut solved = self.solve_view(index, view_rect, has_pointer, primitives);
         let mut solve_us = calculate_elapsed_us(solve_started);
-        let view = self.get_view_mut(index);
-        if solved.hot_id != view.input.hot_id && view.is_running() && !view.is_in_flight() {
-            view.input.hot_id = solved.hot_id;
+        if let Some(hover_ids) = self.find_unsent_view_hover(index, has_pointer) {
+            self.get_view_mut(index).input.hover_ids = hover_ids;
             let context = self.build_frame_context(index, view_rect, has_pointer, 0);
             if self.send_awaited_view_render(index, context) {
                 self.wait_for_view_jobs(array::from_fn(|other| other == index), true);
@@ -1131,11 +1132,6 @@ impl Shell {
         let view = self.get_view_mut(index);
         // @INVARIANT The pictures of a View are placed once per frame after its last solve, so each takes atlas space once and the next View starts after them
         solved.dropped_primitives += view.place_images(atlas, primitives);
-        // @INVARIANT A View that does not run takes the hot_id of its solve too, so a pointer that moves inside one element of a stopped pane asks for no frame
-        // @INVARIANT A View whose job is out keeps the hot_id it sent, so a later frame sees the new hover and sends it
-        if !view.is_in_flight() {
-            view.input.hot_id = solved.hot_id;
-        }
         let elements = view.count_elements();
         let devtools = &mut self.devtools;
         devtools.timings.views_solve_us += solve_us;
@@ -2302,8 +2298,14 @@ impl Shell {
         shell_hot_id != self.shell_hot_id
             || pointer_view != self.pointer_view
             || (0..self.get_tab().views.len()).any(|index| {
-                let view_hot_id = self.find_view_hot_id(index, pointer_view == Some(index));
-                view_hot_id != self.get_view(index).input.hot_id
+                let view = self.get_view(index);
+                // @INVARIANT A frame is asked when the element under the pointer is no longer the one the pane was painted with, whatever the guest was last told
+                let hot_index = (pointer_view == Some(index))
+                    .then(|| {
+                        view.find_hot_index(self.input.mouse_x.into(), self.input.mouse_y.into())
+                    })
+                    .flatten();
+                hot_index != view.get_solved_hot_index()
             })
     }
 
@@ -2329,11 +2331,30 @@ impl Shell {
     }
 
     fn find_view_hot_id(&self, index: usize, has_pointer: bool) -> u64 {
+        self.find_view_hover_ids(index, has_pointer)[0]
+    }
+
+    // @INVARIANT The solve of a frame can put another element under a still pointer, so a guest that reads a hover and has no job out renders once more with the hover of that solve
+    // @PERF A guest that read no hover returns before the hit test, so its pane pays nothing here
+    fn find_unsent_view_hover(
+        &self,
+        index: usize,
+        has_pointer: bool,
+    ) -> Option<[u64; FRAME_HOVER_IDS]> {
+        let view = self.get_view(index);
+        if !view.wants_hover_wake() || view.is_in_flight() {
+            return None;
+        }
+        let hover_ids = self.find_view_hover_ids(index, has_pointer);
+        (hover_ids != view.input.hover_ids).then_some(hover_ids)
+    }
+
+    fn find_view_hover_ids(&self, index: usize, has_pointer: bool) -> [u64; FRAME_HOVER_IDS] {
         if !has_pointer {
-            return 0;
+            return [0; FRAME_HOVER_IDS];
         }
         self.get_view(index)
-            .hit_test(self.input.mouse_x.into(), self.input.mouse_y.into())
+            .find_hover_ids(self.input.mouse_x.into(), self.input.mouse_y.into())
     }
 
     fn update_inspected_element(&mut self) -> bool {
@@ -2468,7 +2489,8 @@ impl Shell {
             viewport_h: view_rect.get_height(),
             mouse_x,
             mouse_y,
-            hot_id: view.input.hot_id,
+            hot_id: view.input.hover_ids[0],
+            hover_ids: view.input.hover_ids,
             clicked_id,
             timestamp_us: self.calculate_clock_us(Instant::now()),
             scroll_y: view.input.scroll_y,
@@ -2958,8 +2980,8 @@ mod tests {
     use nak_abi::{
         FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU,
         FRAME_BUTTON_NEXT_WEAPON, FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_USE,
-        FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, LAYOUT_WIDTH_PERMILLE,
-        PRIM_KIND_BOX, PRIM_KIND_ICON_RGBA,
+        FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
+        LAYOUT_WIDTH_PERMILLE, PRIM_KIND_BOX, PRIM_KIND_ICON_RGBA,
     };
     use winit::event::MouseButton;
     use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home};
@@ -3937,6 +3959,8 @@ mod tests {
 
         shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
         shell.apply_ime(&Ime::Commit("x".to_owned()));
+        buffers.draw(&mut shell);
+        assert!(shell.has_redraw_request());
         buffers.draw(&mut shell);
         assert_eq!(
             [read_view_text(&shell, SENT), read_view_text(&shell, first)],
@@ -4917,34 +4941,56 @@ l";
         assert_eq!(shell.get_view(0).input.pressed_id, 0);
     }
 
-    // Catches a pointer that moves to another element of a running guest whose pane copies a kept solve, and that the frame never hands to the guest as the hot_id under it.
+    // Catches a hover that runs a guest whose last frame read no hover, a pointer on another element of such a guest that asks for no frame or leaves the old paint, a guest that read a hover and is not rendered when the element under the pointer changes, and a frame that hands it another id than the one under the pointer.
     #[test]
-    fn a_pointer_that_moves_to_another_element_of_a_running_guest_renders_it_with_that_hot_id() {
-        let files = GuestFiles::write("running_hover", 1);
+    fn a_hover_renders_only_a_guest_whose_last_frame_read_one() {
+        let files = GuestFiles::write("hover_wake", 1);
         let mut shell = open_workspace_guest(&files, "showcase");
         let mut buffers = FrameBuffers::new();
         for _ in 0..CACHE_IDLE_FRAMES {
             buffers.draw(&mut shell);
         }
         let view = shell.get_view(0);
-        assert!(view.is_running() && view.is_copying_kept_solve());
+        assert!(view.is_running() && view.is_copying_kept_solve() && !view.wants_hover_wake());
+        let sent = view.read_guest_frame_context();
         let solver = view.get_solver();
         let mut hot_points = (0..solver.elements().len())
             .map(|index| solver.get_node_rect(index))
             .map(|rect| [rect.x + rect.w / 2, rect.y + rect.h / 2])
             .filter(|&[_, y]| y > 400)
-            .map(|[x, y]| (view.hit_test(x, y), [x, y]))
-            .filter(|&(id, _)| id != 0);
+            .map(|[x, y]| (view.find_hot_index(x, y), [x, y]))
+            .filter(|&(hot_index, _)| hot_index.is_some());
         let first = hot_points
             .next()
             .expect("the showcase shows an element with an id below its banner");
         let second = hot_points
-            .find(|&(id, _)| id != first.0)
+            .find(|&(hot_index, _)| hot_index != first.0)
             .expect("the showcase shows two elements with an id below its banner");
-        for (id, [x, y]) in [first, second] {
+        for (hot_index, [x, y]) in [first, second] {
             assert!(shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y))));
+            assert!(!buffers.draw_and_detect_render(&mut shell));
+            let view = shell.get_view(0);
+            assert_eq!(view.get_solved_hot_index(), hot_index);
+            assert_eq!(view.read_guest_frame_context(), sent);
+        }
+
+        let mut shell = open_workspace_guest(&files, "keys");
+        buffers.draw(&mut shell);
+        let view = shell.get_view(0);
+        assert!(view.wants_hover_wake());
+        let input_line = id("input_line");
+        let line = view
+            .get_solver()
+            .get_node_rect(find_view_element(view, input_line));
+        let on_line = [line.x + line.w / 2, line.y + line.h / 2].map(f64::from);
+        let off_line = [on_line[0], f64::from(line.y + line.h + 200)];
+        let mut expected = [0; FRAME_HOVER_IDS];
+        for (point, hot_id) in [(on_line, input_line), (off_line, 0)] {
+            assert!(shell.record_pointer(PhysicalPosition::new(point[0], point[1])));
             assert!(buffers.draw_and_detect_render(&mut shell));
-            assert_eq!(shell.get_view(0).read_guest_frame_context().hot_id, id);
+            expected[0] = hot_id;
+            let context = shell.get_view(0).read_guest_frame_context();
+            assert_eq!((context.hot_id, context.hover_ids), (hot_id, expected));
         }
     }
 
@@ -5030,9 +5076,9 @@ l";
         click_view_element(&mut shell, &mut buffers, field);
         buffers.draw(&mut shell);
         shell.record_pointer_left();
-        shell
-            .get_view_mut(0)
-            .replace_guest_instance(&counted_loop_image(1));
+        let view = shell.get_view_mut(0);
+        view.replace_guest_instance(&counted_output_loop_image(1, FRAME_OUTPUT_HOVER_WAKE));
+        view.input.pending_click = Some(0);
         buffers.draw_past_deadline(&mut shell);
         assert!(wait_for_arrivals(&mut shell));
 
@@ -5335,7 +5381,9 @@ l";
         buffers.draw(&mut shell);
         shell.set_render_deadline(None);
         assert!(shell.get_view(0).renders_past_deadline());
-        assert!(shell.get_view_mut(0).scroll_by(-HOVER_SCROLL_PX));
+        let view = shell.get_view_mut(0);
+        view.raise_hover_wake();
+        assert!(view.scroll_by(-HOVER_SCROLL_PX));
         buffers.draw(&mut shell);
         assert!(shell.get_view(0).is_in_flight());
     }
@@ -5353,8 +5401,11 @@ l";
         buffers.draw(&mut shell);
         let ([x, y], below) = find_point_a_scroll_moves_onto_another_element(shell.get_view(0));
         shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        shell.get_view_mut(0).raise_hover_wake();
         buffers.draw(&mut shell);
-        assert!(shell.get_view_mut(0).scroll_by(-HOVER_SCROLL_PX));
+        let view = shell.get_view_mut(0);
+        view.raise_hover_wake();
+        assert!(view.scroll_by(-HOVER_SCROLL_PX));
         let frame = buffers.draw(&mut shell);
         let drawn = &buffers.primitives[..frame.primitive_count];
         assert_eq!(filter_primitives(drawn, PRIM_KIND_ICON_RGBA).len(), 1);

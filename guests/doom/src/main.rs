@@ -278,7 +278,7 @@ fn render(ui: &mut Ui, frame: &FrameContext) {
             let wait_ms = unsafe { nak_doom_calculate_tic_wait_ms() }.max(1) as u64;
             ui.request_redraw_at(frame.timestamp_us + wait_ms * 1000);
         }
-        if frame.hot_id != TIMEDEMO_BUTTON {
+        if !ui.is_hovered(TIMEDEMO_BUTTON) {
             ui.request_capture();
         }
     }

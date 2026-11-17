@@ -26,8 +26,9 @@ use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_na
 use crate::symbols::{FaultLookup, read_fault_symbol, spawn_symbol_fetch};
 use crate::text_edit::{TextEdit, TextUnit};
 use nak_abi::{
-    FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, FrameContext,
-    GpuPrimitive, MAX_IMAGE_BYTES, NAK_FILE_SUFFIX, NakHeader, WireRequest, WireResponse,
+    FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
+    FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, GpuPrimitive, MAX_IMAGE_BYTES, NAK_FILE_SUFFIX,
+    NakHeader, WireRequest, WireResponse,
 };
 use nak_ui::Tone;
 
@@ -91,7 +92,8 @@ pub struct ScrollThumb {
 pub struct InputState {
     pub scroll_y: i32,
     pub scroll_remainder: f64,
-    pub hot_id: u64,
+    /// The hover the guest was last rendered with, `FrameContext::hover_ids` of that frame.
+    pub hover_ids: [u64; FRAME_HOVER_IDS],
     pub input_flags: u32,
     pub buttons: u32,
     pub focused_field: u64,
@@ -126,6 +128,7 @@ pub struct View {
     avg_job_us             : f64,
     content_h              : i32,
     view_h                 : i32,
+    solved_hot_index       : Option<u32>,
     solve_cache            : SolveCache,
 }
 
@@ -275,6 +278,11 @@ impl View {
         self.is_running() && self.solver.get_output_flags() & FRAME_OUTPUT_WANTS_CAPTURE != 0
     }
 
+    /// Whether the last frame of the guest read a hover, so a change of the element under the pointer renders it again.
+    pub fn wants_hover_wake(&self) -> bool {
+        self.is_running() && self.solver.get_output_flags() & FRAME_OUTPUT_HOVER_WAKE != 0
+    }
+
     pub fn is_loading(&self) -> bool {
         matches!(self.state, ViewState::Loading { .. })
     }
@@ -332,6 +340,20 @@ impl View {
 
     pub fn hit_test(&self, mouse_x: i32, mouse_y: i32) -> u64 {
         self.solver.hit_test(mouse_x, mouse_y)
+    }
+
+    pub fn find_hot_index(&self, mouse_x: i32, mouse_y: i32) -> Option<u32> {
+        let hot_index = self.solver.find_hot_index(mouse_x, mouse_y);
+        hot_index.map(|index| index as u32)
+    }
+
+    pub fn find_hover_ids(&self, mouse_x: i32, mouse_y: i32) -> [u64; FRAME_HOVER_IDS] {
+        self.solver.find_hover_ids(mouse_x, mouse_y)
+    }
+
+    /// The hot element of the last solve, the one the pane is painted with.
+    pub fn get_solved_hot_index(&self) -> Option<u32> {
+        self.solved_hot_index
     }
 
     pub fn get_solver(&self) -> &LayoutSolver {
@@ -686,6 +708,7 @@ impl View {
             solved
         };
         self.content_h = solved.content_h;
+        self.solved_hot_index = solved.hot_index;
         self.clamp_scroll_y();
         if let Some(field) = &mut self.input.field_edit {
             field.edit.set_scroll(self.solver.get_field_scroll());
@@ -909,6 +932,7 @@ impl View {
             avg_job_us: 0.0,
             content_h: 0,
             view_h: 0,
+            solved_hot_index: None,
             solve_cache: SolveCache::default(),
         }
     }
@@ -1345,6 +1369,10 @@ impl View {
 
     pub(crate) fn is_copying_kept_solve(&self) -> bool {
         self.solve_cache.idle_frames == COPY_IDLE_FRAMES
+    }
+
+    pub(crate) fn raise_hover_wake(&mut self) {
+        self.solver.raise_output_flags(FRAME_OUTPUT_HOVER_WAKE);
     }
 
     pub(crate) fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {

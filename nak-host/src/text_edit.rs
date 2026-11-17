@@ -100,6 +100,11 @@ impl TextEdit {
         true
     }
 
+    /// Lets the caret leave the view until it moves again, which a drag past the top or bottom edge of a field needs, because it scrolls the lines by time and a scroll that followed the caret would jump a whole line each time the next one shows.
+    pub fn stop_following_caret(&mut self) {
+        self.follows_caret = false;
+    }
+
     pub fn take_change(&mut self) -> bool {
         mem::take(&mut self.has_changed)
     }

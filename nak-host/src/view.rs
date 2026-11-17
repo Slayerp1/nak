@@ -384,12 +384,27 @@ impl View {
 
     /// Scrolls the field with focus under the pointer while its lines can move that way.
     pub fn scroll_field(&mut self, delta_px: i32, mouse_x: i32, mouse_y: i32) -> bool {
-        let Some(field) = &mut self.input.field_edit else {
-            return false;
-        };
+        let hot_id = self.solver.hit_test(mouse_x, mouse_y);
+        let field = self.input.field_edit.as_ref();
+        field.is_some_and(|field| field.id == hot_id) && self.scroll_field_by(delta_px)
+    }
+
+    pub fn scroll_field_by(&mut self, delta_px: i32) -> bool {
         let max_scroll_y = self.solver.get_field_max_scroll_y();
-        let is_under_pointer = self.solver.hit_test(mouse_x, mouse_y) == field.id;
-        is_under_pointer && field.edit.scroll_by(delta_px, max_scroll_y)
+        let field = self.input.field_edit.as_mut();
+        field.is_some_and(|field| field.edit.scroll_by(delta_px, max_scroll_y))
+    }
+
+    pub fn calculate_field_overshoot(&self, mouse_y: i32) -> i32 {
+        let solver = &self.solver;
+        let field = self.input.field_edit.as_ref();
+        let input = field
+            .and_then(|field| solver.find_text_input(field.id))
+            .filter(|input| input.is_multiline && input.index < solver.count_solved_nodes());
+        input.map_or(0, |input| {
+            let clip = solver.get_node_clip(input.index);
+            (mouse_y - (clip.max_y - 1)).max(0) - (clip.min_y - mouse_y).max(0)
+        })
     }
 
     pub fn place_field_caret(
@@ -398,6 +413,7 @@ impl View {
         mouse_y: i32,
         pressed_unit: Option<TextUnit>,
     ) -> bool {
+        let is_past_edge = self.calculate_field_overshoot(mouse_y) != 0;
         let Some(field) = &mut self.input.field_edit else {
             return false;
         };
@@ -412,6 +428,9 @@ impl View {
         );
         if let Some(byte) = byte {
             field.edit.place_caret_by_unit(byte, pressed_unit);
+            if is_past_edge {
+                field.edit.stop_following_caret();
+            }
         }
         byte.is_some()
     }

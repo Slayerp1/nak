@@ -714,7 +714,7 @@ impl Style {
         self
     }
 
-    /// Places the children in columns as wide as the first child, as many as the width holds, each child in the shortest column.
+    /// Places the children in columns as wide as the first child, as many as the width holds, each child in the shortest column. A child with both `w` and `expand_w` takes `w` as the narrowest column, and the columns share the whole width.
     pub const fn masonry(mut self) -> Self {
         self.0.layout_flags =
             (self.0.layout_flags & !LAYOUT_COL) | LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_MASONRY;
@@ -726,7 +726,7 @@ impl Style {
         self
     }
 
-    /// Shares the width left in a row equally with the other `expand_w` children and fills the width of any other parent. A width set with `w` is the smallest the element gets.
+    /// Shares the width left in a row equally with the other `expand_w` children and fills the width of any other parent. A width set with `w` is the smallest the element gets. In a masonry a child with `w` fills its column.
     pub const fn expand_w(mut self) -> Self {
         self.0.layout_flags |= LAYOUT_EXPAND_W;
         self

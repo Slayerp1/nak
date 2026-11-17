@@ -295,13 +295,13 @@ fn write_masonry(ui: &mut Ui) {
     let theme = ui.theme;
     ui.container(Style::new().masonry().expand_w().gap(12), |ui| {
         for card in &CARDS {
-            let panel = ui.style_panel().col().pad(12).gap(8).w(CARD_WIDTH);
-            ui.container(panel, |ui| {
+            let panel = ui.style_panel().col().pad(12).gap(8);
+            ui.container(panel.w(CARD_WIDTH).expand_w(), |ui| {
                 let title = Style::new().font(16).text_color(theme.text);
                 ui.text(title, card.title);
                 let line = Style::new().font(14).text_color(theme.text_muted);
                 for text in &CARD_LINES[..card.line_count] {
-                    ui.text(line, *text);
+                    ui.text(line.wrap().expand_w(), *text);
                 }
             });
         }

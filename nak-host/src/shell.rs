@@ -5988,14 +5988,16 @@ l";
 
     fn find_point_a_scroll_moves_onto_another_element(view: &View) -> ([i32; 2], u64) {
         let solver = view.get_solver();
+        let below_bar_y = solver.get_node_rect(0).y + i32::from(BAR_HEIGHT);
         (0..solver.elements().len())
             .map(|index| solver.get_node_rect(index))
             .map(|rect| [rect.x + rect.w / 2, rect.y + rect.h / 2])
+            .filter(|&[_, y]| y >= below_bar_y)
             .find_map(|[x, y]| {
                 let [here, below] = [y, y + HOVER_SCROLL_PX].map(|y| view.hit_test(x, y));
                 (here != 0 && below != 0 && here != below).then_some(([x, y], below))
             })
-            .expect("the showcase shows two elements with an id one scroll apart")
+            .expect("the showcase shows two elements with an id one scroll apart below its bar")
     }
 
     fn press_view_element(shell: &mut Shell, id: u64) {

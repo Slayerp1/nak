@@ -18,6 +18,7 @@ use nak_abi::{
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui};
 
+const MASONRY_FLAGS: u32 = LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_MASONRY;
 const MAX_MASONRY_COLS: usize = 16;
 const MAX_PERMILLE: u16 = 1000;
 const MAX_PREF_W: i64 = 1 << 40;
@@ -1094,7 +1095,15 @@ impl LayoutSolver {
                 } else if is_permille {
                     self.scratch[i].w = calculate_permille_width(p_inner_w, elem.width);
                 } else if is_expand_w {
-                    self.scratch[i].w = width.max(p_inner_w);
+                    if (flags & LAYOUT_OVERLAY) == 0
+                        && width > 0
+                        && (p_flags & MASONRY_FLAGS) == MASONRY_FLAGS
+                    {
+                        let gap = self.frame.elements[p].gap as i64;
+                        self.scratch[i].w = calculate_masonry_column_width(p_inner_w, gap, width);
+                    } else {
+                        self.scratch[i].w = width.max(p_inner_w);
+                    }
                 } else if elem.width == 0 && (flags & LAYOUT_RGBA_BUFFER) == 0 {
                     // @INVARIANT The shader stretches a pixel buffer over its box, so a buffer keeps the width of its pixels past the parent
                     self.scratch[i].w = self.scratch[i].w.min(p_inner_w);
@@ -2279,6 +2288,15 @@ fn calculate_permille_width(inner_w: i64, permille: u16) -> i64 {
     inner_w * i64::from(permille.min(MAX_PERMILLE)) / i64::from(MAX_PERMILLE)
 }
 
+// @PERF Stays cold and out of line like `hand_out_permille_widths`, so the Pass 2 loop keeps its registers for the elements that are no fluid masonry card
+// @INVARIANT For the first card of a masonry `place_masonry_children` finds this count of columns from the stride of this width, so the columns fill the inner width up to a remainder below their count
+#[cold]
+#[inline(never)]
+fn calculate_masonry_column_width(inner_w: i64, gap: i64, min_w: i64) -> i64 {
+    let columns = ((inner_w + gap) / (min_w + gap)).clamp(1, MAX_MASONRY_COLS as i64);
+    ((inner_w - (columns - 1) * gap) / columns).max(min_w)
+}
+
 const fn clamp_to_i32(value: i64) -> i32 {
     if value < i32::MIN as i64 {
         i32::MIN
@@ -2497,7 +2515,7 @@ pub(crate) mod tests {
             });
             ui.container(Style::new().masonry().expand_w().gap(8), |ui| {
                 for height in [40, 20, 30, 50] {
-                    ui.node(Style::new().w(100).h(height).bg(HOST_ROOT_BG));
+                    ui.node(Style::new().w(100).expand_w().h(height).bg(HOST_ROOT_BG));
                 }
             });
             ui.container(Style::new().col().center_cross().h(120).gap(4), |ui| {
@@ -2976,7 +2994,7 @@ pub(crate) mod tests {
         assert_eq!(kept, [3, 0]);
     }
 
-    // Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields, nested rows of expanding children whose preferred width doubles per level past `i64`, and the losses of a row of 100,000 shrinking children past `i64` (a panic in debug builds).
+    // Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields, nested rows of expanding children whose preferred width doubles per level past `i64`, the losses of a row of 100,000 shrinking children past `i64` (a panic in debug builds), and the column of a fluid masonry card at the widest width and gap.
     #[test]
     fn passes_1_to_4_survive_u16_extremes_without_overflow() {
         let mut arena = TestArena::new();
@@ -3074,6 +3092,13 @@ pub(crate) mod tests {
         solver.solve(viewport, 0, 0, 0, None, None, &atlas, &mut prims);
         let min_w = 2 * i32::from(u16::MAX);
         assert!((1..=100_000).all(|index| solver.get_node_rect(index).w == min_w));
+
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().masonry().gap(u16::MAX), |ui| {
+            ui.node(Style::new().w(u16::MAX).expand_w().h(10));
+        });
+        solver.solve(viewport, 0, 0, 0, None, None, &atlas, &mut prims);
+        assert_eq!(solver.get_node_rect(1).w, i32::from(u16::MAX));
     }
 
     // Catches pixel loss in `LAYOUT_EXPAND_W` / `LAYOUT_EXPAND_H` when integer division has a
@@ -3948,6 +3973,75 @@ pub(crate) mod tests {
         assert!((first.x - 5).abs_diff(600 - 5 - (last.x + last.w)) <= 1);
     }
 
+    // Catches a fluid card that keeps its own width or takes the whole masonry, a column width that counts one gap too many, a count of columns that wants a gap after the last column, a card below its width in a masonry narrower than one column, a card text that keeps its lines on a resize, and an overlay of a masonry that takes a column width.
+    #[test]
+    fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_their_text_again()
+     {
+        let mut solver = LayoutSolver::new();
+        let atlas = DeterministicAtlas;
+        let card = Style::new().col().w(100).expand_w();
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            ui.container(Style::new().masonry().expand_w().pad(5).gap(10), |ui| {
+                ui.container(card, |ui| {
+                    ui.text(Style::new().wrap().expand_w().font(10), &"word ".repeat(8));
+                });
+                for height in [60, 80, 50] {
+                    ui.node(card.h(height));
+                }
+                ui.node(Style::new().overlay().w(50).expand_w().h(4));
+            });
+        });
+        let mut solve_at = |view_w| {
+            let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
+            let solved = solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+            let cards = [2, 4, 5, 6].map(|index| {
+                let rect = solver.get_node_rect(index);
+                [rect.x, rect.w]
+            });
+            let [text_card, overlay] = [2, 7].map(|index| solver.get_node_rect(index));
+            (cards, text_card.h, solved.content_h, overlay.w)
+        };
+        let three_columns = [[5, 101], [116, 101], [227, 101], [5, 101]];
+        assert_eq!(solve_at(335), (three_columns, 39, 109, 325));
+        let two_columns = [[5, 125], [140, 125], [5, 125], [140, 125]];
+        assert_eq!(solve_at(270), (two_columns, 26, 130, 260));
+        assert_eq!(solve_at(90), ([[5, 100]; 4], 39, 269, 80));
+    }
+
+    // Catches more than 16 columns, a division by zero for an expanding child with no width in a masonry with no gap, and a column width given to a child of a column with a stray masonry bit or of a wrap row with no masonry flag.
+    #[test]
+    fn a_fluid_masonry_stops_at_sixteen_columns_and_only_a_masonry_child_with_a_width_takes_a_column()
+     {
+        let mut solver = LayoutSolver::new();
+        let atlas = DeterministicAtlas;
+        let fluid = Style::new().w(20).expand_w().h(10);
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            ui.container(Style::new().masonry().w(1000).gap(4), |ui| {
+                for _ in 0..17 {
+                    ui.node(fluid);
+                }
+            });
+            ui.container(Style::new().masonry().w(300), |ui| {
+                ui.node(Style::new().expand_w().h(10));
+                ui.node(Style::new().expand_w().h(10));
+            });
+            for parent in [Style::new().masonry().col(), Style::new().row().wrap()] {
+                ui.container(parent.w(300).gap(10), |ui| {
+                    ui.node(fluid);
+                });
+            }
+        });
+        let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
+        solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        let rect = |index| solver.get_node_rect(index);
+        assert!((2..19).all(|index| rect(index).w == 58));
+        assert_eq!([rect(17).x, rect(18).x, rect(18).y], [930, 0, 14]);
+        assert_eq!([20, 21, 23, 25].map(|index| rect(index).w), [300; 4]);
+        assert_eq!(rect(21).y - rect(20).y, 10);
+    }
+
     // Catches a text hit on the wrong byte of a wrapped line, a press on a button under a transparent overlay that starts a selection, a press on empty space that starts one, a drag that stops over a button or above the text, a backward drag that copies nothing, a highlight box drawn over its glyphs, and a selection that outlives a change in the element count.
     #[test]
     fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_glyphs() {
@@ -4384,6 +4478,51 @@ pub(crate) mod tests {
                 );
             }
             MEASURED_FRAMES * elements.len() as u64
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_layout_solve_on_ten_thousand_fluid_cards() {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().masonry().gap(8), |ui| {
+            let card = Style::new().col().w(200).expand_w().pad(8).bg(HOST_ROOT_BG);
+            let text = Style::new().wrap().expand_w().font(14);
+            for _ in 0..10_000 {
+                ui.container(card, |ui| {
+                    ui.text(text.text_color(HOST_TEXT_COLOR), MEASURED_TEXT_LINE);
+                });
+            }
+        });
+        let elements = solver.elements().len() as u64;
+        let atlas = DeterministicAtlas;
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let mut solve = |solver: &mut LayoutSolver, view_w, scroll_y| {
+            let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
+            solver.solve(viewport, scroll_y, -1, -1, None, None, &atlas, &mut prims)
+        };
+        let scrolls = [0, solve(&mut solver, 1000, 0).content_h / 2];
+        measure("layout Passes 1..4, 10,000 fluid cards", "element", || {
+            for _ in 0..MEASURED_FRAMES {
+                solver.forget_solve();
+                solve(&mut solver, 1000, 0);
+            }
+            MEASURED_FRAMES * elements
+        });
+        let name = "layout place and emit, 10,000 fluid cards, top and middle";
+        measure(name, "element", || {
+            for frame in 0..MEASURED_FRAMES {
+                solve(&mut solver, 1000, scrolls[(frame % 2) as usize]);
+            }
+            MEASURED_FRAMES * elements
+        });
+        let name = "layout Passes 2..4, 10,000 fluid cards, 1000 and 999 px";
+        measure(name, "element", || {
+            for frame in 0..MEASURED_FRAMES {
+                solve(&mut solver, 1000 - (frame % 2) as i32, 0);
+            }
+            MEASURED_FRAMES * elements
         });
     }
 

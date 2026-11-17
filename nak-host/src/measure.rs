@@ -15,6 +15,7 @@ use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::text_edit::TextEdit;
 use crate::view::{FrameTimings, GuestAddress, View};
 use nak_abi::{FRAME_ELEMENTS_OFFSET, FrameContext, GpuPrimitive, UiElement};
+use nak_ui::id_idx;
 
 const SAMPLES_VARIABLE: &str = "NAK_MEASURE_SAMPLES";
 const PASTED_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789\n";
@@ -30,6 +31,8 @@ const VIEW_H: i32 = 800;
 const DASHBOARD_SCROLLED_SHARE: i32 = 2;
 const POINTERS_OUTSIDE: [[i32; 2]; 2] = [[-1, -1]; 2];
 const POINTERS_OVER_TWO_CARDS: [[i32; 2]; 2] = [[126, 100], [358, 100]];
+const POINTER_OUTSIDE: [i32; 2] = [-1, -1];
+const OPEN_ID_NAME: &str = "open";
 const MEASURED_DASHBOARD_FRAMES: u64 = 10;
 const OTHER_NO_POINTER: i32 = -2;
 const VIEW_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
@@ -135,18 +138,20 @@ fn capture_dashboard() -> CapturedDashboard {
     CapturedDashboard { instance, solver }
 }
 
-fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32) {
+fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32, pointer: [i32; 2]) {
     let CapturedDashboard { mut solver, .. } = capture_dashboard();
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let view_rect = ClipRect::from_viewport(0, 0, view_w, VIEW_H);
     let elements = solver.elements().len();
+    let [mouse_x, mouse_y] = pointer;
     let mut solve = |scroll_y| {
         solver.forget_solve();
         solver.solve(
             view_rect,
             scroll_y,
-            -1,
-            -1,
+            mouse_x,
+            mouse_y,
+            0,
             None,
             None,
             &BakedAtlas,
@@ -185,6 +190,7 @@ fn measure_dashboard_solve_again(
             scroll_y,
             mouse_x,
             mouse_y,
+            0,
             None,
             None,
             &BakedAtlas,
@@ -203,6 +209,21 @@ fn measure_dashboard_solve_again(
         }
         MEASURED_DASHBOARD_FRAMES * elements as u64
     });
+}
+
+fn find_open_button_centers() -> [[i32; 2]; 2] {
+    let CapturedDashboard { mut solver, .. } = capture_dashboard();
+    let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
+    solver.solve(view_rect, 0, -1, -1, 0, None, None, &BakedAtlas, &mut []);
+    [0, 1].map(|card| {
+        let open = id_idx(OPEN_ID_NAME, card);
+        let index = solver
+            .elements()
+            .iter()
+            .position(|element| element.id == open);
+        let rect = solver.get_node_rect(index.unwrap());
+        [rect.x + rect.w / 2, rect.y + rect.h / 2]
+    })
 }
 
 fn calculate_scroll_y(content_h: i32, scroll_share: i32) -> i32 {
@@ -275,10 +296,11 @@ fn measure_dashboard_render() {
     let element_bytes = frame.element_count * size_of::<UiElement>() as u32;
     let arena_used = FRAME_ELEMENTS_OFFSET + element_bytes + frame.frame_bytes_used;
     println!(
-        "dashboard render: {} elements, {:.2} per card, output_flags {:#x}",
+        "dashboard render: {} elements, {:.2} per card, output_flags {:#x}, ext_count {}",
         frame.element_count,
         f64::from(frame.element_count) / DASHBOARD_CARDS as f64,
-        frame.output_flags
+        frame.output_flags,
+        frame.ext_count
     );
     println!(
         "dashboard render: Frame Arena {arena_used} of {} bytes, {element_bytes} element bytes, {} text bytes",
@@ -349,6 +371,7 @@ fn measure_paste_into_a_text_area() {
             0,
             -1,
             -1,
+            0,
             None,
             focus,
             &BakedAtlas,
@@ -378,13 +401,23 @@ fn measure_dashboard_pass0() {
 #[test]
 #[ignore]
 fn measure_dashboard_solve_at_the_top() {
-    measure_dashboard_solve("dashboard Passes 1..4, 1280 px, top", VIEW_W, 0);
+    measure_dashboard_solve(
+        "dashboard Passes 1..4, 1280 px, top",
+        VIEW_W,
+        0,
+        POINTER_OUTSIDE,
+    );
 }
 
 #[test]
 #[ignore]
 fn measure_dashboard_solve_narrow_at_the_top() {
-    measure_dashboard_solve("dashboard Passes 1..4, 900 px, top", NARROW_VIEW_W, 0);
+    measure_dashboard_solve(
+        "dashboard Passes 1..4, 900 px, top",
+        NARROW_VIEW_W,
+        0,
+        POINTER_OUTSIDE,
+    );
 }
 
 #[test]
@@ -394,6 +427,7 @@ fn measure_dashboard_solve_scrolled_to_the_middle() {
         "dashboard Passes 1..4, 1280 px, middle",
         VIEW_W,
         DASHBOARD_SCROLLED_SHARE,
+        POINTER_OUTSIDE,
     );
 }
 
@@ -432,6 +466,29 @@ fn measure_dashboard_solve_again_at_another_pointer() {
 
 #[test]
 #[ignore]
+fn measure_dashboard_solve_on_an_open_button() {
+    let [on_open, _] = find_open_button_centers();
+    measure_dashboard_solve(
+        "dashboard Passes 1..4 with the owners, 1280 px, top, on an Open button",
+        VIEW_W,
+        0,
+        on_open,
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_solve_again_between_two_open_buttons() {
+    measure_dashboard_solve_again(
+        "dashboard hit test and emit with paint, 1280 px, top, two Open buttons",
+        [VIEW_W, VIEW_W],
+        [0, 0],
+        find_open_button_centers(),
+    );
+}
+
+#[test]
+#[ignore]
 fn measure_dashboard_draw_on_the_gpu() {
     let name_of_gpu = env::var(GPU_VARIABLE).ok();
     let mut base = VulkanBase::create(false, name_of_gpu.as_deref(), &mut StartupTimer::start())
@@ -445,6 +502,7 @@ fn measure_dashboard_draw_on_the_gpu() {
         0,
         -1,
         -1,
+        0,
         None,
         None,
         &BakedAtlas,
@@ -503,6 +561,7 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
                         0,
                         -1,
                         -1,
+                        0,
                         None,
                         None,
                         &BakedAtlas,

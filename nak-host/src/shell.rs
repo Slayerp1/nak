@@ -203,6 +203,7 @@ impl Shell {
                 mouse_x: NO_POINTER,
                 mouse_y: NO_POINTER,
                 clicked_shell_id: 0,
+                pressed_shell_id: 0,
                 pending_shell_change: false,
                 pending_drop: false,
                 has_left_window: false,
@@ -585,13 +586,15 @@ impl Shell {
         if let Mode::Captured(capture) = &mut self.mode {
             return capture.apply_mouse_button(button, is_pressed);
         }
+        // @INVARIANT A left release drops every pressed id before a drag can take the release, so an autoscroll that began under a held button leaves no element painted as pressed
+        let was_pressed = button == MouseButton::Left && !is_pressed && self.release_pressed_ids();
         if let Mode::Dragging(Drag::Autoscroll {
             moved_past_deadzone,
             ..
         }) = self.mode
         {
             let ends = is_pressed || (button == MouseButton::Middle && moved_past_deadzone);
-            return ends && self.end_autoscroll();
+            return (ends && self.end_autoscroll()) || was_pressed;
         }
         if is_pressed && button != MouseButton::Left {
             self.clicks = None;
@@ -602,7 +605,7 @@ impl Shell {
                 self.press_left_button(unit, window_w, window_h);
                 true
             }
-            (MouseButton::Left, false) => self.end_drag(),
+            (MouseButton::Left, false) => self.end_drag() || was_pressed,
             (MouseButton::Middle, true) => {
                 self.close_tab_under_pointer(window_w, window_h) || self.start_autoscroll()
             }
@@ -612,8 +615,9 @@ impl Shell {
 
     pub fn apply_focus_loss(&mut self) -> bool {
         self.clicks = None;
+        let was_pressed = self.release_pressed_ids();
         let ended_drag = self.end_drag();
-        self.release_capture() || ended_drag
+        self.release_capture() || ended_drag || was_pressed
     }
 
     pub fn record_modifiers(&mut self, modifiers: ModifiersState) {
@@ -1352,6 +1356,7 @@ impl Shell {
             0,
             self.input.mouse_x.into(),
             self.input.mouse_y.into(),
+            self.input.pressed_shell_id,
             self.shell_selection,
             focused_address,
             &BakedAtlas,
@@ -1611,6 +1616,7 @@ impl Shell {
             return;
         }
         self.input.clicked_shell_id = shell_hot_id;
+        self.input.pressed_shell_id = shell_hot_id;
         if self.is_active_address(shell_hot_id)
             && let Mode::EditingAddress { is_dragging, .. } = &mut self.mode
         {
@@ -1643,6 +1649,7 @@ impl Shell {
             let clicked_id = self.find_view_hot_id(index, true);
             let view = self.get_view_mut(index);
             view.input.pending_click = Some(clicked_id);
+            view.input.pressed_id = clicked_id;
             let focused_id = view.input.field_edit.as_ref().map_or(0, |field| field.id);
             if focused_id != clicked_id {
                 // @INVARIANT Leaving an edited field renders a new frame and clears the solve again, so the pane solves with no field in focus before the pressed field takes the focus and keeps the scroll it was drawn with
@@ -1716,6 +1723,14 @@ impl Shell {
             Mode::EditingAddress { is_dragging, .. } => mem::take(is_dragging),
             _ => false,
         }
+    }
+
+    fn release_pressed_ids(&mut self) -> bool {
+        let mut was_pressed = mem::take(&mut self.input.pressed_shell_id) != 0;
+        for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
+            was_pressed |= mem::take(&mut view.input.pressed_id) != 0;
+        }
+        was_pressed
     }
 
     fn dismiss_on_press(&mut self, shell_clicked_id: u64) {
@@ -2527,6 +2542,7 @@ struct WindowInput {
     mouse_x: i16,
     mouse_y: i16,
     clicked_shell_id: u64,
+    pressed_shell_id: u64,
     pending_shell_change: bool,
     pending_drop: bool,
     has_left_window: bool,
@@ -2943,7 +2959,7 @@ mod tests {
         FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU,
         FRAME_BUTTON_NEXT_WEAPON, FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_USE,
         FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, LAYOUT_WIDTH_PERMILLE,
-        PRIM_KIND_ICON_RGBA,
+        PRIM_KIND_BOX, PRIM_KIND_ICON_RGBA,
     };
     use winit::event::MouseButton;
     use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home};
@@ -3381,7 +3397,8 @@ mod tests {
         shell.record_pointer(on_tab_button);
         press_left(&mut shell);
         shell.render_frame(&mut slot);
-        assert!(!release_left(&mut shell));
+        assert!(!matches!(shell.mode, Mode::Dragging(_)));
+        assert!(release_left(&mut shell));
         assert!(shell.get_view(0).input.selection.is_some());
 
         shell.apply_shell_action(id_idx(ADDRESS_ID_NAME, 0), 1280, 800);
@@ -3397,7 +3414,8 @@ mod tests {
         shell.record_pointer(on_row);
         press_left(&mut shell);
         shell.apply_shell_action(NEW_TAB, 1280, 800);
-        assert!(!release_left(&mut shell));
+        assert!(!matches!(shell.mode, Mode::Dragging(_)));
+        assert!(release_left(&mut shell));
     }
 
     // Catches a Ctrl+A that leaves a DevTools selection for Ctrl+C to copy first, a select all that takes the button labels or misses the first or the last text of the page, and a Ctrl+A that skips the address in edit and selects the page.
@@ -4831,9 +4849,72 @@ l";
         assert!(!shell.get_view(0).is_running());
         let [x, y] = [x, y].map(f64::from);
         assert!(shell.record_pointer(PhysicalPosition::new(x, y)));
-        buffers.draw(&mut shell);
+        for _ in 0..CACHE_IDLE_FRAMES {
+            buffers.draw(&mut shell);
+        }
         assert!(shell.get_view(0).is_copying_kept_solve());
         assert!(!shell.record_pointer(PhysicalPosition::new(x + 1.0, y)));
+    }
+
+    // Catches a press that paints no active state, an active paint kept after a drag off the pressed button, a release or a focus loss that keeps the pressed id or asks for no frame, a release that renders the guest again, the same on a button of the chrome, a release with nothing pressed that asks for a frame, and a left release under a middle autoscroll that keeps the pressed id.
+    #[test]
+    fn a_press_paints_its_button_until_the_release_which_repaints_it_with_no_render_of_the_guest() {
+        let files = GuestFiles::write("pressed_paint", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let view = shell.get_view(0);
+        let button = view
+            .get_solver()
+            .get_node_rect(find_view_element(view, id("primary")));
+        let elements = shell.shell_solver.elements();
+        let menu = elements
+            .iter()
+            .position(|element| element.id == MENU)
+            .unwrap();
+        let menu = shell.shell_solver.get_node_rect(menu);
+        let off = PhysicalPosition::new(1200.0, 700.0);
+        for rect in [button, menu] {
+            let on = [rect.x + rect.w / 2, rect.y + rect.h / 2].map(f64::from);
+            let on = PhysicalPosition::new(on[0], on[1]);
+            let mut draw_box = |shell: &mut Shell| {
+                let frame = buffers.draw(shell);
+                buffers.primitives[..frame.primitive_count]
+                    .iter()
+                    .copied()
+                    .find(|prim| {
+                        prim.kind_and_offset >> 24 == PRIM_KIND_BOX
+                            && prim.pos == [rect.x as f32, rect.y as f32]
+                            && prim.size == [rect.w as f32, rect.h as f32]
+                    })
+            };
+            shell.record_pointer(off);
+            let rest = draw_box(&mut shell);
+            shell.record_pointer(on);
+            let hovered = draw_box(&mut shell);
+            press_left(&mut shell);
+            let pressed = draw_box(&mut shell);
+            assert!(pressed.is_some() && pressed != hovered && hovered != rest);
+            assert!(shell.record_pointer(off));
+            assert_eq!(draw_box(&mut shell), rest);
+            assert!(shell.record_pointer(on));
+            assert_eq!(draw_box(&mut shell), pressed);
+            assert!(release_left(&mut shell));
+            shell.devtools.timings.guest_fuel.instructions = 0;
+            assert_eq!(draw_box(&mut shell), hovered);
+            assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
+            assert!(!release_left(&mut shell));
+            press_left(&mut shell);
+            draw_box(&mut shell);
+            assert!(shell.apply_focus_loss());
+            assert_eq!(draw_box(&mut shell), hovered);
+        }
+        let on_button = [button.x + button.w / 2, button.y + button.h / 2].map(f64::from);
+        shell.record_pointer(PhysicalPosition::new(on_button[0], on_button[1]));
+        press_left(&mut shell);
+        assert!(shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
+        assert!(release_left(&mut shell));
+        assert_eq!(shell.get_view(0).input.pressed_id, 0);
     }
 
     // Catches a pointer that moves to another element of a running guest whose pane copies a kept solve, and that the frame never hands to the guest as the hot_id under it.

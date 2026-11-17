@@ -1201,6 +1201,7 @@ mod tests {
             0,
             0,
             0,
+            0,
             None,
             None,
             &atlas,

@@ -1,5 +1,5 @@
 //! Immediate mode UI builder shared by `rv32im` guests and the host shell.
-//! Emits flat `UiElement` trees and text or pixel slices through `ElementSink` without allocation, while gating host text input helpers behind `HostSink`.
+//! Emits flat `UiElement` trees with their text or pixel slices and their paint records through `ElementSink` without allocation, while gating host text input helpers behind `HostSink`.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -7,11 +7,14 @@ use core::fmt;
 
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CLOSE,
-    ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SPLIT, ICON_WARNING, LAYOUT_COL,
-    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
-    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP,
-    TextBufferRef, UiElement,
+    ANCHOR_RIGHT, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
+    EXT_HOVER_PAINT, EXT_IDX_SHIFT, EXT_PAINT_BG, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH,
+    EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, FRAME_INPUT_TEXT_EDITED,
+    FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW,
+    ICON_RELOAD, ICON_SPLIT, ICON_WARNING, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW,
+    LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, MAX_EXT_WORDS, TextBufferRef, UiElement,
+    count_ext_record_words,
 };
 
 pub const BADGE_FONT_SIZE: u16 = 14;
@@ -57,6 +60,11 @@ const MOCHA_SAPPHIRE: u32 = 0x74C7_ECFF;
 const MOCHA_GREEN: u32 = 0xA6E3_A1FF;
 const MOCHA_YELLOW: u32 = 0xF9E2_AFFF;
 const MOCHA_RED: u32 = 0xF38B_A8FF;
+const PRIMARY_PAINT: usize = 0;
+const SURFACE_PAINT: usize = 1;
+const TOGGLE_ON_PAINT: usize = 2;
+const TOGGLE_OFF_PAINT: usize = 3;
+const COMPONENT_PAINTS: usize = 4;
 
 /// `style_button`, `style_badge` and `style_panel` return a widget `Style` ready to adjust and pass to `text` or `container`, and copying `ui.theme` into a local lets a child closure read colors while borrowing `ui`.
 /// Builders and `ElementSink` writes carry `#[inline]` so `3` and `"s"` fold them into the caller while `"z"` keeps them as calls and multiplies frame instruction counts.
@@ -74,6 +82,8 @@ pub struct Ui<S> {
     focused_field: u64,
     input_flags: u32,
     requested_focus: u64,
+    component_paints: [u32; COMPONENT_PAINTS],
+    painted_theme: &'static Theme,
 }
 
 impl<S: ElementSink> Ui<S> {
@@ -92,12 +102,18 @@ impl<S: ElementSink> Ui<S> {
             focused_field: frame.focused_field,
             input_flags: frame.input_flags,
             requested_focus: 0,
+            component_paints: [0; COMPONENT_PAINTS],
+            painted_theme: &Theme::MOCHA,
         }
     }
 
     /// The root scrolls vertically by itself, and no other container scrolls.
     #[inline]
-    pub fn container(&mut self, style: Style, children: impl FnOnce(&mut Self)) -> Response {
+    pub fn container(
+        &mut self,
+        style: impl IntoStyle,
+        children: impl FnOnce(&mut Self),
+    ) -> Response {
         let index = self.count;
         let response = self.node(style);
         let parent = self.current_parent;
@@ -108,14 +124,14 @@ impl<S: ElementSink> Ui<S> {
     }
 
     #[inline]
-    pub fn node(&mut self, style: Style) -> Response {
+    pub fn node(&mut self, style: impl IntoStyle) -> Response {
         let element = self.build_element(style);
         self.emit(element)
     }
 
     /// In a guest a `&str` is written as its address and has to live until `render()` returns, `text_copy` takes text from the stack, a number or `format_args!` is written into the arena, and every part of a tuple such as `("clicks: ", clicks)` is copied into the arena, a `&str` from the stack included.
     #[inline]
-    pub fn text(&mut self, style: Style, text: impl TextSource) -> Response {
+    pub fn text(&mut self, style: impl IntoStyle, text: impl TextSource) -> Response {
         let mut element = self.build_element(style);
         if !self.overflow && !text.write_into(&mut self.sink, &mut element) {
             self.overflow = true;
@@ -123,7 +139,7 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element)
     }
 
-    pub fn text_copy(&mut self, style: Style, text: &str) -> Response {
+    pub fn text_copy(&mut self, style: impl IntoStyle, text: &str) -> Response {
         let mut element = self.build_element(style);
         if !text.is_empty() && !self.overflow && !self.sink.write_text_copy(&mut element, text) {
             self.overflow = true;
@@ -135,7 +151,7 @@ impl<S: ElementSink> Ui<S> {
     /// In a guest the slice is written as its address and has to live until `render()` returns, so it lives in `.rodata`, `.data`, `.bss` or the heap, because the Host reads no slice on the stack.
     pub fn rgba_buffer(
         &mut self,
-        style: Style,
+        style: impl IntoStyle,
         pixels: &[u32],
         width: u16,
         height: u16,
@@ -149,12 +165,21 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element)
     }
 
+    /// Writes the paint of `style` into the ext table of the frame and returns a `Style` that names it. Called once before a loop, it gives every element of the loop its paint with no write per element.
+    #[inline(always)]
+    pub fn bake(&mut self, style: PaintedStyle) -> Style {
+        let ext_idx = self.write_paint(style.hover, style.active);
+        style.style.ext(ext_idx)
+    }
+
     pub fn button(&mut self, id: u64, label: &str, variant: Variant) -> Response {
-        self.text(self.style_button(id, variant), label)
+        let style = self.style_button(id, variant);
+        self.text(style, label)
     }
 
     pub fn icon_button(&mut self, id: u64, icon: char) -> Response {
-        self.text(self.style_icon_button(id), pick_icon_text(icon))
+        let style = self.style_icon_button(id);
+        self.text(style, pick_icon_text(icon))
     }
 
     pub fn kv_row(&mut self, key: &str, value: impl TextSource) {
@@ -185,19 +210,17 @@ impl<S: ElementSink> Ui<S> {
         dot_color: Option<u32>,
     ) -> Response {
         let theme = self.theme;
-        let hover_id = if self.respond(close_id).hovered {
-            close_id
-        } else {
-            id
-        };
         let pill = self
-            .style_button(hover_id, Variant::Ghost)
-            .id(id)
+            .style_button(id, Variant::Ghost)
             .row()
             .w(width)
             .pad_xy(PILL_PADDING, 0)
             .gap(PILL_GAP);
-        let pill = if active { pill.bg(theme.surface) } else { pill };
+        let pill = if active {
+            pill.bg(theme.surface).no_paint()
+        } else {
+            pill
+        };
         let label_color = if active { theme.text } else { theme.text_muted };
         let shows_close = active || width >= PILL_LABEL_MIN_WIDTH;
         let label_width = calculate_pill_label_width(width, active, dot_color.is_some());
@@ -349,16 +372,26 @@ impl<S: ElementSink> Ui<S> {
 
     pub fn toggle(&mut self, id: u64, label: &str, on: bool) -> Response {
         let theme = self.theme;
-        let hovered = self.respond(id).hovered;
-        let track_bg = match (on, hovered) {
-            (true, false) => theme.primary,
-            (true, true) => theme.primary_hover,
-            (false, false) => theme.surface_hover,
-            (false, true) => theme.surface_active,
+        let [track_bg, hover_bg] = if on {
+            [theme.primary, theme.primary_hover]
+        } else {
+            [theme.surface_hover, theme.surface_active]
         };
+        let slot = if on {
+            TOGGLE_ON_PAINT
+        } else {
+            TOGGLE_OFF_PAINT
+        };
+        let ext_idx = self.declare_component_paint(slot, Paint::new().bg(hover_bg), Paint::new());
         let row = Style::new().row().center_cross().gap(8).no_select().id(id);
         self.container(row, |ui| {
-            let track = Style::new().w(40).h(22).pad(3).radius(11).bg(track_bg);
+            let track = Style::new()
+                .w(40)
+                .h(22)
+                .pad(3)
+                .radius(11)
+                .bg(track_bg)
+                .ext(ext_idx);
             ui.container(track, |ui| {
                 let knob = Style::new()
                     .overlay()
@@ -412,21 +445,25 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
-    /// For a button of another size, `ui.text(ui.style_button(id, variant).h(24).pad_xy(8, 0).font(12), label)`.
-    pub fn style_button(&self, id: u64, variant: Variant) -> Style {
+    /// For a button of another size, `let style = ui.style_button(id, variant).h(24).pad_xy(8, 0).font(12)` and then `ui.text(style, label)`.
+    /// The Host paints the hover and the pressed `bg` of the variant. With an `id` of 0 the button has neither, and `no_paint` removes them from a button with another `bg`.
+    pub fn style_button(&mut self, id: u64, variant: Variant) -> Style {
         let theme = self.theme;
-        let [rest_bg, hovered_bg, clicked_bg] = match variant {
+        let [rest_bg, hover_bg, active_bg] = match variant {
             Variant::Primary => [theme.primary, theme.primary_hover, theme.primary_active],
             Variant::Secondary => [theme.surface, theme.surface_hover, theme.surface_active],
             Variant::Ghost => [TRANSPARENT, theme.surface_hover, theme.surface_active],
         };
-        let response = self.respond(id);
-        let bg = if response.clicked {
-            clicked_bg
-        } else if response.hovered {
-            hovered_bg
+        let slot = match variant {
+            Variant::Primary => PRIMARY_PAINT,
+            Variant::Secondary | Variant::Ghost => SURFACE_PAINT,
+        };
+        // @INVARIANT An element with no id lights with the ancestor that owns it, so a button with no id names no paint and stays at rest
+        let ext_idx = if id == 0 {
+            0
         } else {
-            rest_bg
+            let hover = Paint::new().bg(hover_bg);
+            self.declare_component_paint(slot, hover, Paint::new().bg(active_bg))
         };
         let style = Style::new()
             .center_main()
@@ -437,7 +474,8 @@ impl<S: ElementSink> Ui<S> {
             .pad_xy(12, 0)
             .font(14)
             .radius(6)
-            .bg(bg);
+            .bg(rest_bg)
+            .ext(ext_idx);
         match variant {
             Variant::Primary => style.text_color(theme.on_primary),
             Variant::Secondary => style.text_color(theme.text).border(theme.border, 1),
@@ -445,7 +483,7 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    pub fn style_icon_button(&self, id: u64) -> Style {
+    pub fn style_icon_button(&mut self, id: u64) -> Style {
         self.style_button(id, Variant::Ghost)
             .w(BUTTON_HEIGHT)
             .pad(0)
@@ -564,7 +602,8 @@ impl<S: ElementSink> Ui<S> {
     }
 
     #[inline]
-    fn build_element(&self, style: Style) -> UiElement {
+    fn build_element(&mut self, style: impl IntoStyle) -> UiElement {
+        let style = style.into_style(self);
         UiElement {
             parent_idx: if self.count == 0 {
                 u32::MAX
@@ -573,6 +612,59 @@ impl<S: ElementSink> Ui<S> {
             },
             ..style.0
         }
+    }
+
+    // @PERF The paint of a component is written at the first element of a frame that needs it and every later one takes it with one load, so a frame with no button and no toggle keeps an empty ext table
+    // @INVARIANT A guest that sets another theme between two components gets the paints of that theme, because the kept indices belong to the theme they were written for
+    #[inline(always)]
+    fn declare_component_paint(&mut self, slot: usize, hover: Paint, active: Paint) -> u32 {
+        if !core::ptr::eq(self.theme, self.painted_theme) {
+            self.painted_theme = self.theme;
+            self.component_paints = [0; COMPONENT_PAINTS];
+        }
+        let ext_idx = self.component_paints[slot];
+        if ext_idx != 0 {
+            return ext_idx;
+        }
+        self.write_component_paint(slot, hover, active)
+    }
+
+    // @PERF Cold, so the first write of a paint lies away from the path every later component of the frame takes
+    #[cold]
+    #[inline(always)]
+    fn write_component_paint(&mut self, slot: usize, hover: Paint, active: Paint) -> u32 {
+        let ext_idx = self.write_paint(hover, active);
+        self.component_paints[slot] = ext_idx;
+        ext_idx
+    }
+
+    // @PERF Joins its caller and reaches the sink with no call that takes the Ui, because a call with the Ui inside a loop of the guest keeps the fields of the Ui in memory for every element of that loop
+    #[inline(always)]
+    fn write_paint(&mut self, hover: Paint, active: Paint) -> u32 {
+        if (hover.fields | active.fields) == 0 {
+            return 0;
+        }
+        let hover_mask = EXT_HOVER_PAINT | hover.fields << EXT_HOVER_FIELDS_SHIFT;
+        let active_mask = EXT_ACTIVE_PAINT | active.fields << EXT_ACTIVE_FIELDS_SHIFT;
+        let [h0, h1, h2, h3] = hover.block;
+        let [a0, a1, a2, a3] = active.block;
+        let (record, len) = match (hover.fields != 0, active.fields != 0) {
+            (true, true) => (
+                [hover_mask | active_mask, h0, h1, h2, h3, a0, a1, a2, a3],
+                9,
+            ),
+            (true, false) => ([hover_mask, h0, h1, h2, h3, 0, 0, 0, 0], 5),
+            _ => ([active_mask, a0, a1, a2, a3, 0, 0, 0, 0], 5),
+        };
+        let ext_idx = if self.overflow {
+            0
+        } else {
+            self.sink.write_ext(&record[..len])
+        };
+        if ext_idx == 0 {
+            self.overflow = true;
+        }
+        ext_idx
     }
 
     #[inline]
@@ -604,6 +696,9 @@ pub trait ElementSink {
     }
 
     fn write_pixels(&mut self, element: &mut UiElement, pixels: &[u32]) -> bool;
+
+    /// Writes an ext record into the ext table, or finds an equal one there, and returns its `ext_idx`, or 0 when the record found no room.
+    fn write_ext(&mut self, record: &[u32]) -> u32;
 }
 
 /// Implemented by the Host's own sink, whose text inputs hold their text in the frame.
@@ -847,11 +942,130 @@ impl Style {
         self.0.id = id;
         self
     }
+
+    /// The Host paints `paint` while the element with an id under the pointer is this element or lies inside it, and an element with no id follows its nearest ancestor with an id. It comes after every other call of the builder and replaces a paint the `Style` already names.
+    pub const fn hover(self, paint: Paint) -> PaintedStyle {
+        PaintedStyle {
+            style: self,
+            hover: paint,
+            active: Paint::new(),
+        }
+    }
+
+    /// The Host paints `paint` over the hover paint while the element is hovered and the element under the pointer is the one pressed. It comes after every other call of the builder and replaces a paint the `Style` already names.
+    pub const fn active(self, paint: Paint) -> PaintedStyle {
+        PaintedStyle {
+            style: self,
+            hover: Paint::new(),
+            active: paint,
+        }
+    }
+
+    /// Removes the paint a `Style` names, such as the hover and the pressed `bg` of `style_button`.
+    pub const fn no_paint(self) -> Self {
+        self.ext(0)
+    }
+
+    const fn ext(mut self, ext_idx: u32) -> Self {
+        self.0.layout_flags =
+            (self.0.layout_flags & !(MAX_EXT_WORDS << EXT_IDX_SHIFT)) | ext_idx << EXT_IDX_SHIFT;
+        self
+    }
 }
 
 impl Default for Style {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A `Style` with the paint the Host shows on it under the pointer and while pressed. `Ui::container`, `Ui::node` and `Ui::text` take it like a `Style` and write its paint for that one element, and `Ui::bake` writes it once for the elements of a loop.
+#[derive(Copy, Clone)]
+pub struct PaintedStyle {
+    style: Style,
+    hover: Paint,
+    active: Paint,
+}
+
+impl PaintedStyle {
+    pub const fn hover(mut self, paint: Paint) -> Self {
+        self.hover = paint;
+        self
+    }
+
+    pub const fn active(mut self, paint: Paint) -> Self {
+        self.active = paint;
+        self
+    }
+}
+
+/// The fields of an element that one state replaces, and a field it does not name stays as the `Style` has it.
+#[derive(Copy, Clone, Default)]
+pub struct Paint {
+    fields: u32,
+    block: [u32; 4],
+}
+
+impl Paint {
+    pub const fn new() -> Self {
+        Self {
+            fields: 0,
+            block: [0; 4],
+        }
+    }
+
+    pub const fn bg(mut self, rgba: u32) -> Self {
+        self.block[0] = rgba;
+        self.fields |= EXT_PAINT_BG;
+        self
+    }
+
+    pub const fn border(mut self, rgba: u32, px: u8) -> Self {
+        let [radius_low, radius_high, _, shadow] = self.block[3].to_le_bytes();
+        self.block[1] = rgba;
+        self.block[3] = u32::from_le_bytes([radius_low, radius_high, px, shadow]);
+        self.fields |= EXT_PAINT_BORDER_COLOR | EXT_PAINT_BORDER_WIDTH;
+        self
+    }
+
+    pub const fn text_color(mut self, rgba: u32) -> Self {
+        self.block[2] = rgba;
+        self.fields |= EXT_PAINT_TEXT_COLOR;
+        self
+    }
+
+    pub const fn radius(mut self, px: u16) -> Self {
+        let [_, _, border_width, shadow] = self.block[3].to_le_bytes();
+        let [radius_low, radius_high] = px.to_le_bytes();
+        self.block[3] = u32::from_le_bytes([radius_low, radius_high, border_width, shadow]);
+        self.fields |= EXT_PAINT_RADIUS;
+        self
+    }
+
+    pub const fn shadow(mut self, px: u8) -> Self {
+        let [radius_low, radius_high, border_width, _] = self.block[3].to_le_bytes();
+        self.block[3] = u32::from_le_bytes([radius_low, radius_high, border_width, px]);
+        self.fields |= EXT_PAINT_SHADOW;
+        self
+    }
+}
+
+/// What `Ui::container`, `Ui::node` and `Ui::text` build an element from, a `Style` as it is or a `PaintedStyle` whose paint is written first.
+pub trait IntoStyle {
+    fn into_style<S: ElementSink>(self, ui: &mut Ui<S>) -> Style;
+}
+
+impl IntoStyle for Style {
+    #[inline(always)]
+    fn into_style<S: ElementSink>(self, _ui: &mut Ui<S>) -> Style {
+        self
+    }
+}
+
+impl IntoStyle for PaintedStyle {
+    #[inline(always)]
+    fn into_style<S: ElementSink>(self, ui: &mut Ui<S>) -> Style {
+        ui.bake(self)
     }
 }
 
@@ -969,6 +1183,23 @@ pub const fn pick_icon_text(icon: char) -> &'static str {
         ICON_NEW_VIEW => "\u{E006}",
         _ => "",
     }
+}
+
+/// The word of `table` where a record equal to `record` starts. The table holds whole records, so the scan steps from one mask word to the next.
+// @PERF Compares word by word, because the equality of two slices of u32 can become a memcmp call on rv32im
+pub fn find_ext_record(table: &[u32], record: &[u32]) -> Option<usize> {
+    let mut start = 0;
+    while let Some(candidate) = table.get(start..start + record.len()) {
+        if candidate
+            .iter()
+            .zip(record)
+            .all(|(word, wanted)| word == wanted)
+        {
+            return Some(start);
+        }
+        start += count_ext_record_words(candidate[0]);
+    }
+    None
 }
 
 const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {

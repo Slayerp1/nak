@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use nak_sdk::{
     FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SPLIT,
-    ICON_WARNING, Style, TextBuffer, Tone, Ui, Variant, id, id_idx, nak_main,
+    ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, id, id_idx, nak_main,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -28,6 +28,8 @@ const ICONS: [char; 7] = [
 const PRIMARY: u64 = id("primary");
 const SECONDARY: u64 = id("secondary");
 const GHOST: u64 = id("ghost");
+const HOVER_CARD: u64 = id("hover_card");
+const CARD_BUTTON: u64 = id("card_button");
 const WARNING_TOGGLE: u64 = id("warning_toggle");
 const DANGER_TOGGLE: u64 = id("danger_toggle");
 const DISMISS_WARNING: u64 = id("dismiss_warning");
@@ -133,7 +135,7 @@ fn render(ui: &mut Ui, ctx: &FrameContext) {
 
 fn apply_click(clicked_id: u64, tick: u32) {
     match clicked_id {
-        PRIMARY | SECONDARY | GHOST => {
+        PRIMARY | SECONDARY | GHOST | CARD_BUTTON => {
             CLICKS.store(CLICKS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         WARNING_TOGGLE => flip(&WARNING_ON),
@@ -223,6 +225,14 @@ fn write_controls(ui: &mut Ui) {
         ui.badge("Success", Tone::Success);
         ui.badge("Warning", Tone::Warning);
         ui.badge("Danger", Tone::Danger);
+    });
+    let theme = ui.theme;
+    let card = ui.style_panel().col().pad(12).gap(8).id(HOVER_CARD);
+    let hover = Paint::new().border(theme.primary, 2).shadow(8);
+    ui.container(card.hover(hover), |ui| {
+        let line = Style::new().font(14).text_color(theme.text_muted);
+        ui.text(line, "The Host paints this card under the pointer.");
+        ui.button(CARD_BUTTON, "Press", Variant::Primary);
     });
 }
 

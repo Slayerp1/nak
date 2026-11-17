@@ -98,6 +98,7 @@ pub struct InputState {
     pub selection: Option<TextSelection>,
     pub field_edit: Option<FieldEdit>,
     pub pending_click: Option<u64>,
+    pub pressed_id: u64,
 }
 
 pub struct FieldEdit {
@@ -639,11 +640,15 @@ impl View {
         if has_preedit {
             self.solve_cache.forget();
         }
+        let hot_index = self.solver.find_hot_index(mouse_x, mouse_y);
+        let hot_id = hot_index.map_or(0, |index| self.solver.elements()[index].id);
         let key = SolveKey {
             view_rect,
             scroll_y: self.input.scroll_y,
             selection: self.input.selection,
             focused_field,
+            hot_index: hot_index.map(|index| index as u32),
+            is_pressed: self.is_pressed(hot_id),
         };
         let pointer = [mouse_x, mouse_y];
         let idle_frames = self
@@ -653,7 +658,6 @@ impl View {
             let cache = &mut self.solve_cache;
             out_primitives[..cache.primitives.len()].copy_from_slice(&cache.primitives);
             cache.idle_frames = COPY_IDLE_FRAMES;
-            cache.result.hot_id = self.solver.hit_test(mouse_x, mouse_y);
             cache.result
         } else {
             let solved = if idle_frames == KEPT_SOLVE_IDLE_FRAMES {
@@ -673,6 +677,12 @@ impl View {
             // @INVARIANT A solve into an empty slice emits and counts no primitive, so its result is never kept
             let is_kept = !out_primitives.is_empty() && !has_preedit;
             self.solve_cache.record(key, solved, is_kept, idle_frames);
+            let is_pressed = self.is_pressed(solved.hot_id);
+            // @INVARIANT A solve that placed again found its hot element after the hit test of the key, so the kept key takes the hot index and the pressed bit this solve painted with
+            if let Some(kept) = &mut self.solve_cache.key {
+                kept.hot_index = solved.hot_index;
+                kept.is_pressed = is_pressed;
+            }
             solved
         };
         self.content_h = solved.content_h;
@@ -947,11 +957,16 @@ impl View {
             key.scroll_y,
             mouse_x,
             mouse_y,
+            self.input.pressed_id,
             key.selection,
             key.focused_field,
             &BakedAtlas,
             out_primitives,
         )
+    }
+
+    fn is_pressed(&self, hot_id: u64) -> bool {
+        self.input.pressed_id != 0 && hot_id == self.input.pressed_id
     }
 
     // @INVARIANT A View that stopped running and a field the guest dropped from its frame lose the focus, and a text the guest wrote into its buffer replaces the copy
@@ -1172,6 +1187,8 @@ struct SolveKey {
     scroll_y: i32,
     selection: Option<TextSelection>,
     focused_field: Option<FocusedField>,
+    hot_index: Option<u32>,
+    is_pressed: bool,
 }
 
 #[derive(Default)]
@@ -1914,9 +1931,9 @@ mod tests {
         assert!(view.is_copying_kept_solve());
     }
 
-    // Catches a copy of a kept solve that hands back the hot_id of the pointer the solve was kept at, and a solve key that still holds the pointer, which solves the pane again for every move of the pointer.
+    // Catches a solve key that holds the pointer, which solves the pane again for every move inside one element, a key without the hot index or the pressed bit, which copies the paint of the element the pointer left, and a kept key with the hot index from before a solve that placed again, which keeps a still pointer from copying after a scroll.
     #[test]
-    fn a_pointer_that_moves_over_a_kept_solve_keeps_the_copy_and_takes_the_hot_id_under_it() {
+    fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one() {
         let mut view = open_showcase("nak-solve-pointer");
         let viewport = FrameContext {
             viewport_w: CACHE_VIEW_W,
@@ -1932,18 +1949,21 @@ mod tests {
         assert_eq!(view.hit_test(beside_first[0], beside_first[1]), first_id);
         let (second_id, second) = find_clickable_center(&view, first_id);
         view.render(viewport, &mut timings);
-        for _ in 0..COPY_IDLE_FRAMES {
-            solve_and_compare(&mut view, wide, first, CACHE_PRIMITIVES, 0);
-        }
-        for (pointer, hot_id) in [
-            (NO_POINTER, 0),
-            (beside_first, first_id),
-            (second, second_id),
-        ] {
-            let compared = solve_and_compare(&mut view, wide, pointer, CACHE_PRIMITIVES, 0);
-            assert!(view.is_copying_kept_solve());
-            assert_eq!(compared.solved.hot_id, hot_id);
-        }
+        solve_idle_frames(&mut view, wide, first);
+        let at_first = solve_and_compare(&mut view, wide, beside_first, CACHE_PRIMITIVES, 0);
+        assert!(view.is_copying_kept_solve());
+        assert_eq!(at_first.solved.hot_id, first_id);
+        let at_second = solve_and_compare(&mut view, wide, second, CACHE_PRIMITIVES, 0);
+        assert!(!view.is_copying_kept_solve());
+        assert_eq!(at_second.solved.hot_id, second_id);
+        assert_ne!(at_second.primitives, at_first.primitives);
+        view.input.pressed_id = second_id;
+        solve_idle_frames(&mut view, wide, second);
+        view.input.pressed_id = 0;
+        view.input.scroll_y = CACHE_SCROLL_Y;
+        assert_eq!(view.hit_test(second[0], second[1]), second_id);
+        solve_idle_frames(&mut view, wide, second);
+        assert_ne!(view.hit_test(second[0], second[1]), second_id);
     }
 
     fn open_showcase(name: &str) -> View {
@@ -2021,6 +2041,8 @@ mod tests {
                 .field_edit
                 .as_ref()
                 .map(|field| field.edit.to_focused_field(field.id)),
+            hot_index: None,
+            is_pressed: false,
         };
         let atlas_base = (PIXELS.len() + slot * SOLVE_ATLAS_BYTES) as u32;
         let mut atlas_slot = vec![0u8; SOLVE_ATLAS_BYTES];

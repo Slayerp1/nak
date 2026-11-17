@@ -150,6 +150,34 @@ pub const LAYOUT_WIDTH_PERMILLE: u32 = 1 << 13;
 pub const LAYOUT_TEXT_INPUT: u32 = 1 << 14;
 pub const LAYOUT_MASONRY: u32 = 1 << 16;
 pub const LAYOUT_NO_SELECT: u32 = 1 << 17;
+/// Shift of `ext_idx` in `UiElement::layout_flags`. An `ext_idx` of 0 names no record, and `1..=MAX_EXT_WORDS` names the record that starts at word `ext_idx - 1` of the ext table.
+pub const EXT_IDX_SHIFT: u32 = 20;
+/// The most `u32` words an ext table at `FrameContext::ext_offset` holds, which is also the largest `ext_idx`.
+pub const MAX_EXT_WORDS: u32 = 4095;
+/// Set in the mask word of an ext record when a block of 4 words with the paint of the element under the pointer follows the mask.
+pub const EXT_HOVER_PAINT: u32 = 1 << 0;
+/// Set in the mask word of an ext record when a block of 4 words with the paint of the pressed element follows, after the hover block when both are there.
+pub const EXT_ACTIVE_PAINT: u32 = 1 << 1;
+/// Shift of the six field bits of the hover block in the mask word.
+pub const EXT_HOVER_FIELDS_SHIFT: u32 = 2;
+/// Shift of the six field bits of the active block in the mask word.
+pub const EXT_ACTIVE_FIELDS_SHIFT: u32 = 8;
+/// Field bit of a paint block whose word 0 replaces `bg_color`. A picture keeps its `bg_color`, which holds its size.
+pub const EXT_PAINT_BG: u32 = 1 << 0;
+/// Field bit of a paint block whose word 1 replaces `border_color`.
+pub const EXT_PAINT_BORDER_COLOR: u32 = 1 << 1;
+/// Field bit of a paint block whose word 2 replaces `text_color`.
+pub const EXT_PAINT_TEXT_COLOR: u32 = 1 << 2;
+/// Field bit of a paint block whose bits 0 to 15 of word 3 replace `corner_radius`. Word 3 holds bytes 52 to 56 of `UiElement` as a little endian `u32`.
+pub const EXT_PAINT_RADIUS: u32 = 1 << 3;
+/// Field bit of a paint block whose bits 16 to 23 of word 3 replace `border_width`.
+pub const EXT_PAINT_BORDER_WIDTH: u32 = 1 << 4;
+/// Field bit of a paint block whose bits 24 to 31 of word 3 replace `shadow_blur`.
+pub const EXT_PAINT_SHADOW: u32 = 1 << 5;
+/// The bits of an ext mask word the Host knows, and a mask with any other bit fails Pass 0.
+pub const EXT_MASK_BITS: u32 = (1 << 14) - 1;
+/// The words of one paint block of an ext record.
+pub const EXT_PAINT_BLOCK_WORDS: usize = 4;
 pub const TEXT_INPUT_HEADER_BYTES: usize = size_of::<u32>();
 
 /// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`).
@@ -215,6 +243,11 @@ pub struct NakHeader {
     pub heap_size        : u32,
     pub pubkey           : [u8; 32],
     pub signature        : [u8; 64],
+}
+
+/// The words of the ext record that starts with `mask`, the mask word and one paint block for each component the mask names.
+pub const fn count_ext_record_words(mask: u32) -> usize {
+    1 + EXT_PAINT_BLOCK_WORDS * (mask & (EXT_HOVER_PAINT | EXT_ACTIVE_PAINT)).count_ones() as usize
 }
 
 /// Splits a complete `.nak` image into the 3 chunks whose concatenation is the signed message:
@@ -404,7 +437,10 @@ pub struct FrameContext {
     /// 0 asks for no timed redraw. Any other value asks the Host to call `render()` again once `timestamp_us` has reached it.
     /// `FRAME_OUTPUT_REQUEST_REDRAW` asks for the next frame and wins when both are set. Every input on the list of `scroll_y` still runs `render()` earlier, and the time written in that frame replaces this one.
     pub redraw_at_us       : u64,
-    pub reserved_out1      : u64,
+    /// The guest address of the ext table, `ext_count` words of `u32` 4-byte aligned in the last `frame_bytes_used` bytes of the Frame Arena, or 0 with no table. A table the Host cannot read counts as empty.
+    pub ext_offset         : u32,
+    /// The words of the ext table, at most `MAX_EXT_WORDS`.
+    pub ext_count          : u32,
     /// The id of a text input of this frame that asks for the focus, or 0. The Host moves the focus to it in the active View when neither the address bar nor the capture holds the keys.
     pub requested_focus    : u64,
     pub reserved_out2      : [u64; 3],
@@ -573,7 +609,8 @@ const _: () = {
     assert!(offset_of!(FrameContext, frame_bytes_used) == 136);
     assert!(offset_of!(FrameContext, reserved_out0) == 140);
     assert!(offset_of!(FrameContext, redraw_at_us) == 144);
-    assert!(offset_of!(FrameContext, reserved_out1) == 152);
+    assert!(offset_of!(FrameContext, ext_offset) == 152);
+    assert!(offset_of!(FrameContext, ext_count) == 156);
     assert!(offset_of!(FrameContext, requested_focus) == 160);
     assert!(offset_of!(FrameContext, reserved_out2) == 168);
     assert!(offset_of!(FrameContext, typed) == 192);
@@ -585,6 +622,8 @@ const _: () = {
     assert!(size_of::<UiElement>() <= CPU_CACHE_LINE_BYTES);
     assert!(align_of::<UiElement>() == 8);
     assert!(offset_of!(UiElement, bg_color) == UI_ELEMENT_HOT_BYTES);
+    assert!(MAX_EXT_WORDS == u32::MAX >> EXT_IDX_SHIFT);
+    assert!(LAYOUT_NO_SELECT < 1 << EXT_IDX_SHIFT);
 
     // 5. GpuPrimitive: 48B (3 x 16B SIMD registers), 16B-aligned; matches uber_ui.slang.
     assert!(size_of::<GpuPrimitive>() == 48);

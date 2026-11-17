@@ -818,7 +818,7 @@ mod tests {
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0, 0);
             write_devtools(&mut ui, &devtools, &tab, inspected);
-            solver.solve(window, 0, -1, -1, None, None, &BakedAtlas, &mut []);
+            solver.solve(window, 0, -1, -1, 0, None, None, &BakedAtlas, &mut []);
             let panel = solver.get_node_rect(0);
             let padding = i32::from(DEVTOOLS_PADDING);
             for index in 1..solver.count_solved_nodes() {

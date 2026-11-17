@@ -23,7 +23,7 @@ use crate::sandbox::test_support::TEST_KEY;
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, NakVerifyError, verify_nak};
 use crate::view::{FrameTimings, View, calculate_hot_frame_instructions};
 use nak_abi::{
-    ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, FRAME_ELEMENTS_OFFSET,
+    ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, EXT_IDX_SHIFT, FRAME_ELEMENTS_OFFSET,
     FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive,
     LAYOUT_RGBA_BUFFER, LAYOUT_WRAP, NAK_SIGNED_HEADER_BYTES, NakHeader, NakManifestSection,
     OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, PRIM_KIND_SHADOW,
@@ -287,6 +287,7 @@ fn solve_view(solver: &mut LayoutSolver, view_rect: ClipRect, scroll_y: i32) -> 
         scroll_y,
         0,
         0,
+        0,
         None,
         None,
         &BakedAtlas,
@@ -371,6 +372,7 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 800, 600),
+        0,
         0,
         0,
         0,
@@ -694,7 +696,7 @@ fn stress_guest_overflows_the_frame_arena_cleanly_and_keeps_its_heap_counter_acr
     assert_eq!(calculate_text_bytes(&solver), frame.frame_bytes_used);
 }
 
-// Catches card values with their digits in the wrong order, a wrong text length, a number that overwrites the one before it, and a dashboard frame that crosses the hot mark.
+// Catches card values with their digits in the wrong order, a wrong text length, a number that overwrites the one before it, a dashboard frame that crosses the hot mark, a sink that writes the record of every button again where 10,000 buttons share one, and an ext table that starts unaligned after the odd digits of the first value.
 #[test]
 fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_decimal() {
     let mut instance = create_guest_instance("dashboard");
@@ -725,6 +727,13 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         elements.len(),
         DASHBOARD_CARD_ELEMENTS * DASHBOARD_CARDS + DASHBOARD_PAGE_ELEMENTS
     );
+    let records: BTreeSet<u32> = elements
+        .iter()
+        .map(|element| element.layout_flags >> EXT_IDX_SHIFT)
+        .filter(|&ext_idx| ext_idx != 0)
+        .collect();
+    let ext_count = instance.view().read_frame_context().ext_count;
+    assert_eq!((records.len(), ext_count), (1, 9));
     let grid = elements
         .iter()
         .position(|element| element.layout_flags & LAYOUT_WRAP != 0)
@@ -900,6 +909,7 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
         0,
         0,
         0,
+        0,
         None,
         None,
         &atlas,
@@ -979,6 +989,7 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
             let mut atlas = Atlas::new(slot.atlas_dynamic, slot.atlas_dynamic_base);
             let solved = solver.solve(
                 ClipRect::from_viewport(0, 0, VIEW_W.into(), VIEW_H.into()),
+                0,
                 0,
                 0,
                 0,

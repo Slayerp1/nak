@@ -10,13 +10,16 @@ use core::ops::{ControlFlow, Range};
 use crate::sandbox::GuestArena;
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive, ICON_CLOSE, ICON_NEW_VIEW,
+    ANCHOR_RIGHT, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
+    EXT_HOVER_PAINT, EXT_IDX_SHIFT, EXT_MASK_BITS, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
+    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
+    EXT_PAINT_TEXT_COLOR, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive, ICON_CLOSE, ICON_NEW_VIEW,
     LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
     LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP,
-    MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
-    TEXT_INPUT_HEADER_BYTES, UiElement,
+    MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
+    TEXT_INPUT_HEADER_BYTES, UiElement, count_ext_record_words,
 };
-use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui};
+use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui, find_ext_record};
 
 const MASONRY_FLAGS: u32 = LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_MASONRY;
 const MAX_MASONRY_COLS: usize = 16;
@@ -24,6 +27,7 @@ const MAX_PERMILLE: u16 = 1000;
 const MAX_PREF_W: i64 = 1 << 40;
 const CARET_WIDTH_PX: i64 = 1;
 const PREEDIT_UNDERLINE_PX: i64 = 1;
+const NO_OWNER: u32 = u32::MAX;
 const _: () = assert!(
     (MAX_FRAME_ARENA_SIZE as i64) * (i32::MAX as i64) < i64::MAX / 4,
     "the widest text a frame can hold stays far below i64::MAX in 26.6 units"
@@ -172,6 +176,9 @@ pub enum LayoutError {
     InvalidTextInput {
         index: usize,
     },
+    InvalidElementExt {
+        index: usize,
+    },
 }
 
 impl LayoutError {
@@ -214,6 +221,7 @@ struct LayoutNodeScratch {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayoutSolveResult {
     pub hot_id: u64,
+    pub hot_index: Option<u32>,
     pub emitted_primitives: usize,
     pub dropped_primitives: usize,
     pub content_h: i32,
@@ -295,6 +303,7 @@ pub struct CapturedFrame {
     text_scratch: String,
     rgba_scratch: Vec<u8>,
     text_inputs: Vec<TextInput>,
+    ext_words: Vec<u32>,
     frame_bytes_used: u32,
     output_flags: u32,
     redraw_at_us: u64,
@@ -302,7 +311,7 @@ pub struct CapturedFrame {
 }
 
 impl CapturedFrame {
-    /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags and every slice, and copies the UTF-8 text and the RGBA pixels into Host memory.
+    /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags, every slice and every ext record, and copies the UTF-8 text, the RGBA pixels and the ext table into Host memory.
     pub fn capture_and_validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
         let result = self.validate_pass0(arena);
         if result.is_err() {
@@ -319,6 +328,7 @@ impl CapturedFrame {
         self.text_scratch.clear();
         self.rgba_scratch.clear();
         self.text_inputs.clear();
+        self.ext_words.clear();
         self.frame_bytes_used = 0;
         self.output_flags = 0;
         self.redraw_at_us = 0;
@@ -346,6 +356,16 @@ impl CapturedFrame {
         self.snap_text_offsets.resize(n, 0);
         self.text_scratch.clear();
         self.rgba_scratch.clear();
+        self.ext_words.clear();
+        // @SECURITY The ext table is copied once, so a guest sharing the Frame Arena cannot change a record between this check and the paint, and a table that is unaligned, too long or outside the readable tail counts as empty
+        let ext_table = ((ctx.ext_offset & 3) == 0 && ctx.ext_count <= MAX_EXT_WORDS)
+            .then(|| arena.slice(ctx.ext_offset, ctx.ext_count * 4, frame_bytes_used))
+            .flatten();
+        if let Some(bytes) = ext_table {
+            let words = bytes.as_chunks::<4>().0.iter();
+            self.ext_words
+                .extend(words.map(|word| u32::from_le_bytes(*word)));
+        }
 
         for i in 0..n {
             let elem = self.elements[i];
@@ -370,6 +390,12 @@ impl CapturedFrame {
                     index: i,
                     flags: elem.layout_flags,
                 });
+            }
+
+            let ext_idx = elem.layout_flags >> EXT_IDX_SHIFT;
+            if ext_idx != 0 && !is_ext_record_valid(&self.ext_words, ext_idx as usize) {
+                cold_path();
+                return Err(LayoutError::InvalidElementExt { index: i });
             }
 
             let raw = if (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0 {
@@ -487,11 +513,13 @@ pub struct LayoutSolver {
     intrinsic          : Vec<IntrinsicNode>,
     child_width_maxima : Vec<ChildWidthMaxima>,
     min_widths         : Vec<MinWidthNode>,
+    owners             : Vec<u32>,
     expand_h_indices   : Vec<u32>,
     measure_key        : Option<[i64; 2]>,
     content_h          : i32,
     place_key          : Option<PlaceKey>,
     visible_indices    : Vec<u32>,
+    hover_chain        : Vec<u32>,
     solved_field       : Option<SolvedField>,
     field_lines        : Vec<Range<usize>>,
     solved_caret       : Option<ClipRect>,
@@ -605,6 +633,7 @@ impl LayoutSolver {
         scroll_y: i32,
         mouse_x: i32,
         mouse_y: i32,
+        pressed_id: u64,
         selection: Option<TextSelection>,
         focused_field: Option<FocusedField>,
         atlas: &impl FontAtlas,
@@ -656,14 +685,25 @@ impl LayoutSolver {
         {
             self.solved_field = Some(self.solve_field_scroll(index, focus, atlas));
         }
-        let hot_id = self.hit_test(mouse_x, mouse_y);
+        let hot_index = self.find_hot_index(mouse_x, mouse_y);
+        let hot_id = hot_index.map_or(0, |index| self.frame.elements[index].id);
+        let is_pressed = pressed_id != 0 && hot_id == pressed_id;
         let emitted = if out_primitives.is_empty() {
             LayoutSolveResult::default()
         } else {
-            self.emit_primitives(view_rect, selection, focused_field, atlas, out_primitives)
+            self.emit_primitives(
+                view_rect,
+                selection,
+                focused_field,
+                hot_index,
+                is_pressed,
+                atlas,
+                out_primitives,
+            )
         };
         LayoutSolveResult {
             hot_id,
+            hot_index: hot_index.map(|index| index as u32),
             content_h: self.content_h,
             ..emitted
         }
@@ -691,6 +731,12 @@ impl LayoutSolver {
             };
         }
         dropped
+    }
+
+    pub fn find_hot_index(&self, mouse_x: i32, mouse_y: i32) -> Option<usize> {
+        self.find_topmost_visible(|index, node| {
+            self.frame.elements[index].id != 0 && node.clip_rect.contains(mouse_x, mouse_y)
+        })
     }
 
     pub fn hit_test(&self, mouse_x: i32, mouse_y: i32) -> u64 {
@@ -957,6 +1003,8 @@ impl LayoutSolver {
         self.expand_h_indices.clear();
         // @INVARIANT The minimum widths follow the elements and their texts, so every run of Pass 1 drops them and the next row in deficit measures them again
         self.min_widths.clear();
+        // @INVARIANT The owners follow the ids and the parents of the elements, so every run of Pass 1 drops them and the next paint finds them again
+        self.owners.clear();
         for i in (0..n).rev() {
             let elem = self.frame.elements[i];
             let flags = elem.layout_flags;
@@ -1493,6 +1541,8 @@ impl LayoutSolver {
         view_rect: ClipRect,
         selection: Option<TextSelection>,
         focused_field: Option<FocusedField>,
+        hot_index: Option<usize>,
+        is_pressed: bool,
         atlas: &impl FontAtlas,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
@@ -1500,10 +1550,16 @@ impl LayoutSolver {
         let mut dropped = 0usize;
         let n = self.frame.elements.len();
         let selected_range = selection.and_then(|selection| selection.to_range(n));
+        if let Some(hot_index) = hot_index {
+            self.collect_hover_chain(hot_index);
+        }
 
         for position in 0..self.visible_indices.len() {
             let i = self.visible_indices[position] as usize;
-            let elem = self.frame.elements[i];
+            let mut elem = self.frame.elements[i];
+            if (elem.layout_flags >> EXT_IDX_SHIFT) != 0 && hot_index.is_some() {
+                self.apply_paint(i, is_pressed, &mut elem);
+            }
             let flags = elem.layout_flags;
             let LayoutNodeScratch {
                 x,
@@ -1531,7 +1587,7 @@ impl LayoutSolver {
                 dropped += 1;
             } else if has_visible_box {
                 if is_rgba_buf {
-                    if !self.record_image_placement(i, written, parent_clip) {
+                    if !self.record_image_placement(i, &elem, written, parent_clip) {
                         dropped += 1;
                         continue;
                     }
@@ -1733,10 +1789,10 @@ impl LayoutSolver {
     fn record_image_placement(
         &mut self,
         index: usize,
+        elem: &UiElement,
         primitive_index: usize,
         parent_clip: ClipRect,
     ) -> bool {
-        let elem = self.frame.elements[index];
         let LayoutNodeScratch { x, y, w, h, .. } = self.get_solved_nodes()[index];
         let start = self.frame.snap_text_offsets[index] as usize;
         let pixels = start..start + elem.text_len as usize;
@@ -1751,16 +1807,72 @@ impl LayoutSolver {
         }
         self.image_placements.push(ImagePlacement {
             primitive_index,
-            primitive: build_box_primitive(elem, x, y, w, h, parent_clip, PRIM_KIND_ICON_RGBA),
+            primitive: build_box_primitive(*elem, x, y, w, h, parent_clip, PRIM_KIND_ICON_RGBA),
             pixels,
         });
         true
     }
 
-    fn find_hot_index(&self, mouse_x: i32, mouse_y: i32) -> Option<usize> {
-        self.find_topmost_visible(|index, node| {
-            self.frame.elements[index].id != 0 && node.clip_rect.contains(mouse_x, mouse_y)
-        })
+    // @PERF Stays cold and out of line like `record_image_placement`, so the emit loop keeps its registers for the elements with no paint
+    #[cold]
+    #[inline(never)]
+    fn apply_paint(&mut self, index: usize, is_pressed: bool, elem: &mut UiElement) {
+        if self.owners.is_empty() {
+            self.collect_owners();
+        }
+        let owner = self.owners[index];
+        if self
+            .hover_chain
+            .binary_search_by(|probe| owner.cmp(probe))
+            .is_err()
+        {
+            return;
+        }
+        let record = &self.frame.ext_words[(elem.layout_flags >> EXT_IDX_SHIFT) as usize - 1..];
+        let has_hover = (record[0] & EXT_HOVER_PAINT) != 0;
+        if has_hover {
+            paint_fields(elem, record[0] >> EXT_HOVER_FIELDS_SHIFT, &record[1..]);
+        }
+        if is_pressed && (record[0] & EXT_ACTIVE_PAINT) != 0 {
+            let start = if has_hover {
+                1 + EXT_PAINT_BLOCK_WORDS
+            } else {
+                1
+            };
+            paint_fields(elem, record[0] >> EXT_ACTIVE_FIELDS_SHIFT, &record[start..]);
+        }
+    }
+
+    // @INVARIANT Pass 0 keeps every parent before its children, so one forward loop hands each element without an id the owner of its parent
+    #[cold]
+    #[inline(never)]
+    fn collect_owners(&mut self) {
+        for (i, elem) in self.frame.elements.iter().enumerate() {
+            let owner = if elem.id != 0 {
+                i as u32
+            } else if i == 0 {
+                NO_OWNER
+            } else {
+                self.owners[elem.parent_idx as usize]
+            };
+            self.owners.push(owner);
+        }
+    }
+
+    // @INVARIANT The walk climbs to lower indices, so the chain falls and the paint finds an owner on it by a binary search
+    fn collect_hover_chain(&mut self, hot_index: usize) {
+        self.hover_chain.clear();
+        let mut index = hot_index;
+        loop {
+            let elem = &self.frame.elements[index];
+            if elem.id != 0 {
+                self.hover_chain.push(index as u32);
+            }
+            if index == 0 {
+                return;
+            }
+            index = elem.parent_idx as usize;
+        }
     }
 
     // @INVARIANT The box inside the padding clips the text, the caret and the children of a field, while its clip_rect stays the outer box, so a press on the padding still finds the field
@@ -1965,6 +2077,18 @@ impl ElementSink for &mut LayoutSolver {
     fn write_pixels(&mut self, _element: &mut UiElement, _pixels: &[u32]) -> bool {
         true
     }
+
+    fn write_ext(&mut self, record: &[u32]) -> u32 {
+        let table = &mut self.frame.ext_words;
+        if let Some(start) = find_ext_record(table, record) {
+            return start as u32 + 1;
+        }
+        if table.len() + record.len() > MAX_EXT_WORDS as usize {
+            return 0;
+        }
+        table.extend_from_slice(record);
+        (table.len() - record.len()) as u32 + 1
+    }
 }
 
 impl HostSink for &mut LayoutSolver {}
@@ -2079,6 +2203,16 @@ struct UnwrappedText {
     line_count: u32,
 }
 
+// @SECURITY A record lies whole inside the table and its mask names a component and no unknown bit, so the paint reads every block it names inside the copy
+fn is_ext_record_valid(ext_words: &[u32], ext_idx: usize) -> bool {
+    let Some(&mask) = ext_words.get(ext_idx - 1) else {
+        return false;
+    };
+    let has_component = (mask & (EXT_HOVER_PAINT | EXT_ACTIVE_PAINT)) != 0;
+    let end = ext_idx - 1 + count_ext_record_words(mask);
+    (mask & !EXT_MASK_BITS) == 0 && has_component && end <= ext_words.len()
+}
+
 // @SECURITY The header sits 4-byte aligned in .data + .bss or the heap, the sections that outlive the frame, a capacity near u32::MAX fails the checked sum, and only the first len bytes are returned
 fn read_text_input<'a>(arena: &GuestArena<'a>, elem: &UiElement) -> Option<&'a [u8]> {
     let capacity = elem.text_len;
@@ -2090,6 +2224,29 @@ fn read_text_input<'a>(arena: &GuestArena<'a>, elem: &UiElement) -> Option<&'a [
     let field = arena.slice_persistent(elem.text_offset, field_bytes)?;
     let (header, bytes) = field.split_first_chunk::<TEXT_INPUT_HEADER_BYTES>()?;
     bytes.get(..u32::from_le_bytes(*header) as usize)
+}
+
+// @INVARIANT A picture keeps its bg_color, which holds the size of its pixels
+fn paint_fields(elem: &mut UiElement, fields: u32, block: &[u32]) {
+    let [radius_low, radius_high, border_width, shadow_blur] = block[3].to_le_bytes();
+    if (fields & EXT_PAINT_BG) != 0 && (elem.layout_flags & LAYOUT_RGBA_BUFFER) == 0 {
+        elem.bg_color = block[0];
+    }
+    if (fields & EXT_PAINT_BORDER_COLOR) != 0 {
+        elem.border_color = block[1];
+    }
+    if (fields & EXT_PAINT_TEXT_COLOR) != 0 {
+        elem.text_color = block[2];
+    }
+    if (fields & EXT_PAINT_RADIUS) != 0 {
+        elem.corner_radius = u16::from_le_bytes([radius_low, radius_high]);
+    }
+    if (fields & EXT_PAINT_BORDER_WIDTH) != 0 {
+        elem.border_width = border_width;
+    }
+    if (fields & EXT_PAINT_SHADOW) != 0 {
+        elem.shadow_blur = shadow_blur;
+    }
 }
 
 #[inline(always)]
@@ -2331,7 +2488,7 @@ pub(crate) mod tests {
     use crate::measure::measure;
     use crate::sandbox::test_support::test_header;
     use nak_abi::{FRAME_ELEMENTS_OFFSET, NakHeader, SectionLayout};
-    use nak_ui::{Style, Tone, Variant, id};
+    use nak_ui::{Paint, Style, Theme, Tone, Variant, id};
 
     const MEASURED_FRAMES: u64 = 100;
     const MEASURED_TEXT_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789";
@@ -2341,6 +2498,29 @@ pub(crate) mod tests {
     const HOST_U32_VALUES: [u32; 4] = [0, 9, 10, u32::MAX];
     const FIELD: u64 = id("field");
     const OTHER_FIELD: u64 = id("other_field");
+    const CARD: u64 = id("card");
+    const CARD_BUTTON: u64 = id("card_button");
+    const ROW: u64 = id("row");
+    const OTHER_ROW: u64 = id("other_row");
+    const PRESS_ONLY: u64 = id("press_only");
+    const PICTURE: u64 = id("picture");
+    const TAB: u64 = id("tab");
+    const TAB_CLOSE: u64 = id("tab_close");
+    const OTHER_TAB: u64 = id("other_tab");
+    const OTHER_TAB_CLOSE: u64 = id("other_tab_close");
+    const PRIMARY_BUTTON: u64 = id("primary_button");
+    const OTHER_PRIMARY_BUTTON: u64 = id("other_primary_button");
+    const TOGGLE_ON: u64 = id("toggle_on");
+    const TOGGLE_OFF: u64 = id("toggle_off");
+    const PAINT_REST_BG: u32 = 0x3132_44FF;
+    const PAINT_HOVER_BG: u32 = 0x4547_5AFF;
+    const PAINT_ACTIVE_BG: u32 = 0x585B_70FF;
+    const PAINT_BORDER: u32 = 0x89B4_FAFF;
+    const NO_POINTER: [i32; 2] = [-1, -1];
+    const OTHER_THEME: Theme = Theme {
+        primary_hover: PAINT_BORDER,
+        ..Theme::MOCHA
+    };
     pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
 
     #[derive(Clone, Debug)]
@@ -2381,6 +2561,7 @@ pub(crate) mod tests {
         lines: Vec<Line>,
         header: NakHeader,
         layout: SectionLayout,
+        ext: [u32; 2],
     }
 
     impl TestArena {
@@ -2394,6 +2575,7 @@ pub(crate) mod tests {
                 lines: vec![Line([0; 64]); len.div_ceil(64)],
                 header,
                 layout,
+                ext: [0, 0],
             }
         }
 
@@ -2406,9 +2588,12 @@ pub(crate) mod tests {
         }
 
         fn write_frame_header(&mut self, element_count: u32, frame_bytes_used: u32) {
+            let [ext_offset, ext_count] = self.ext;
             let ctx = FrameContext {
                 element_count,
                 frame_bytes_used,
+                ext_offset,
+                ext_count,
                 ..Default::default()
             };
             let start = self.layout.frame_arena_offset as usize;
@@ -2427,6 +2612,12 @@ pub(crate) mod tests {
             let bytes: &[u8] = bytemuck::cast_slice(elements);
             self.as_bytes_mut()[start..start + bytes.len()].copy_from_slice(bytes);
             solver.capture_and_validate_pass0(&self.view())
+        }
+
+        fn write_words(&mut self, offset: u32, words: &[u32]) {
+            let start = offset as usize;
+            let bytes: &[u8] = bytemuck::cast_slice(words);
+            self.as_bytes_mut()[start..start + bytes.len()].copy_from_slice(bytes);
         }
 
         fn write_text_input(&mut self, offset: u32, len: u32, bytes: &[u8]) {
@@ -2467,7 +2658,7 @@ pub(crate) mod tests {
             for _ in 0..MEASURED_FRAMES {
                 solver.forget_solve();
                 emitted += solver
-                    .solve(viewport, 0, -1, -1, selection, None, &atlas, &mut prims)
+                    .solve(viewport, 0, -1, -1, 0, selection, None, &atlas, &mut prims)
                     .emitted_primitives as u64;
             }
             emitted
@@ -2506,6 +2697,13 @@ pub(crate) mod tests {
             ui.container(Style::new().row().expand_w().gap(8), |ui| {
                 ui.node(Style::new().w(16).h(16).bg(HOST_ROOT_BG));
                 ui.text(text.wrap().expand_w(), &words);
+                let card = Style::new().row().pad(4).bg(HOST_ROOT_BG).id(CARD);
+                ui.container(
+                    card.hover(Paint::new().border(PAINT_BORDER, 2).shadow(6)),
+                    |ui| {
+                        ui.button(CARD_BUTTON, "go", Variant::Primary);
+                    },
+                );
             });
             let wrap_row = Style::new().row().wrap().center_main().expand_w().gap(8);
             ui.container(wrap_row, |ui| {
@@ -2544,6 +2742,54 @@ pub(crate) mod tests {
                 ui.text(text, "end");
             });
         });
+    }
+
+    fn solve_painted(
+        solver: &mut LayoutSolver,
+        [mouse_x, mouse_y]: [i32; 2],
+        pressed_id: u64,
+    ) -> Vec<GpuPrimitive> {
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let viewport = ClipRect::from_viewport(0, 0, 400, 300);
+        let solved = solver.solve(
+            viewport,
+            0,
+            mouse_x,
+            mouse_y,
+            pressed_id,
+            None,
+            None,
+            &DeterministicAtlas,
+            &mut prims,
+        );
+        prims.truncate(solved.emitted_primitives);
+        prims
+    }
+
+    fn collect_boxes(prims: &[GpuPrimitive]) -> Vec<GpuPrimitive> {
+        let is_box = |prim: &&GpuPrimitive| prim.kind_and_offset >> 24 == PRIM_KIND_BOX;
+        prims.iter().filter(is_box).copied().collect()
+    }
+
+    fn find_box(prims: &[GpuPrimitive], rect: NodeRect) -> GpuPrimitive {
+        *prims
+            .iter()
+            .find(|prim| {
+                prim.kind_and_offset >> 24 == PRIM_KIND_BOX
+                    && prim.pos == [rect.x as f32, rect.y as f32]
+                    && prim.size == [rect.w as f32, rect.h as f32]
+            })
+            .expect("the element draws a box")
+    }
+
+    fn calculate_center(solver: &LayoutSolver, index: usize) -> [i32; 2] {
+        let rect = solver.get_node_rect(index);
+        [rect.x + rect.w / 2, rect.y + rect.h / 2]
+    }
+
+    fn find_element(solver: &LayoutSolver, id: u64) -> usize {
+        let elements = solver.elements();
+        elements.iter().position(|elem| elem.id == id).unwrap()
     }
 
     fn assert_solves_like_a_new_solver(
@@ -2705,6 +2951,7 @@ pub(crate) mod tests {
         let mut prims = vec![stale; PRIMITIVE_CAPACITY];
         let solved = solver.solve(
             ClipRect::from_viewport(0, 0, 800, 600),
+            0,
             0,
             0,
             0,
@@ -2893,6 +3140,7 @@ pub(crate) mod tests {
             0,
             0,
             0,
+            0,
             None,
             None,
             &atlas,
@@ -3024,7 +3272,7 @@ pub(crate) mod tests {
             },
         ];
         arena.capture(&mut solver, &wide_text, 0).unwrap();
-        solver.solve(viewport, 0, 0, 0, None, None, &atlas, &mut prims);
+        solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
         let advance_26_6 = (u16::MAX as i64) * 38;
         let expected_w = ((chars as i64) * advance_26_6 + 63) >> 6;
         assert_eq!(prims[1].size[0] as i64, expected_w);
@@ -3043,7 +3291,7 @@ pub(crate) mod tests {
             ..Default::default()
         }));
         arena.capture(&mut solver, &wide_row, 0).unwrap();
-        let solved = solver.solve(viewport, 0, 0, 0, None, None, &atlas, &mut prims);
+        let solved = solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
         assert_eq!(
             solved.emitted_primitives, 2,
             "root and first child visible, the rest culled"
@@ -3070,7 +3318,7 @@ pub(crate) mod tests {
             ..Default::default()
         });
         arena.capture(&mut solver, &nested_rows, 0).unwrap();
-        solver.solve(viewport, 0, 0, 0, None, None, &atlas, &mut prims);
+        solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
         assert_eq!(solver.get_node_rect(0).w, 1000);
 
         let mut shrinking_row = vec![UiElement {
@@ -3089,7 +3337,7 @@ pub(crate) mod tests {
             ..Default::default()
         }));
         arena.capture(&mut solver, &shrinking_row, 0).unwrap();
-        solver.solve(viewport, 0, 0, 0, None, None, &atlas, &mut prims);
+        solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
         let min_w = 2 * i32::from(u16::MAX);
         assert!((1..=100_000).all(|index| solver.get_node_rect(index).w == min_w));
 
@@ -3097,7 +3345,7 @@ pub(crate) mod tests {
         ui.container(Style::new().masonry().gap(u16::MAX), |ui| {
             ui.node(Style::new().w(u16::MAX).expand_w().h(10));
         });
-        solver.solve(viewport, 0, 0, 0, None, None, &atlas, &mut prims);
+        solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
         assert_eq!(solver.get_node_rect(1).w, i32::from(u16::MAX));
     }
 
@@ -3157,6 +3405,7 @@ pub(crate) mod tests {
         arena.capture(&mut solver, &elements, 0).unwrap();
         solver.solve(
             ClipRect::from_viewport(0, 0, 1000, 600),
+            0,
             0,
             0,
             0,
@@ -3244,6 +3493,7 @@ pub(crate) mod tests {
             0,
             0,
             0,
+            0,
             None,
             None,
             &atlas,
@@ -3262,6 +3512,7 @@ pub(crate) mod tests {
             0,
             0,
             0,
+            0,
             None,
             None,
             &atlas,
@@ -3277,6 +3528,7 @@ pub(crate) mod tests {
         // pushing the footer down to `y = 220`, `width = 300`.
         solver.solve(
             ClipRect::from_viewport(0, 0, 300, 600),
+            0,
             0,
             0,
             0,
@@ -3321,7 +3573,7 @@ pub(crate) mod tests {
         let mut at_end = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let mut past_end = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let content_h = solver
-            .solve(viewport, 0, -1, -1, None, None, &atlas, &mut at_end)
+            .solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut at_end)
             .content_h;
         assert_eq!(content_h, 8_000);
         let end = solver.solve(
@@ -3329,6 +3581,7 @@ pub(crate) mod tests {
             content_h - 800,
             500,
             790,
+            0,
             None,
             None,
             &atlas,
@@ -3339,6 +3592,7 @@ pub(crate) mod tests {
             content_h + 5_000,
             500,
             790,
+            0,
             None,
             None,
             &atlas,
@@ -3371,6 +3625,7 @@ pub(crate) mod tests {
             400_000,
             500,
             10,
+            0,
             None,
             None,
             &atlas,
@@ -3389,6 +3644,7 @@ pub(crate) mod tests {
             400_000,
             500,
             10,
+            0,
             None,
             None,
             &atlas,
@@ -3398,6 +3654,7 @@ pub(crate) mod tests {
             capped_res,
             LayoutSolveResult {
                 hot_id: 5001,
+                hot_index: Some(5001),
                 emitted_primitives: 5,
                 dropped_primitives: 8,
                 content_h: 800_000,
@@ -3416,7 +3673,7 @@ pub(crate) mod tests {
         arena
             .capture(&mut solver, &build_card_list(10_000), 0)
             .unwrap();
-        solver.solve(viewport, 400_000, 500, 10, None, None, &atlas, &mut []);
+        solver.solve(viewport, 400_000, 500, 10, 0, None, None, &atlas, &mut []);
         assert_eq!(solver.hit_test_index(500, 10), Some(5001));
         let card = solver.get_node_rect(5001);
         assert_eq!([card.y, card.h], [0, 80]);
@@ -3426,7 +3683,7 @@ pub(crate) mod tests {
         );
         solver.forget_solve();
         assert_eq!(solver.hit_test_index(500, 10), None);
-        solver.solve(viewport, 400_000, 500, 10, None, None, &atlas, &mut []);
+        solver.solve(viewport, 400_000, 500, 10, 0, None, None, &atlas, &mut []);
         solver.swap_frame(&mut CapturedFrame::default());
         assert_eq!(solver.hit_test_index(500, 10), None);
 
@@ -3435,7 +3692,7 @@ pub(crate) mod tests {
             ui.node(Style::new().w(100).h(50));
         });
         assert_eq!(solver.hit_test_index(50, 30), None);
-        solver.solve(viewport, 0, 50, 30, None, None, &atlas, &mut []);
+        solver.solve(viewport, 0, 50, 30, 0, None, None, &atlas, &mut []);
         assert_eq!(solver.hit_test(50, 30), 0);
         assert_eq!(solver.hit_test_index(50, 30), Some(1));
     }
@@ -3451,7 +3708,7 @@ pub(crate) mod tests {
             ui.node(Style::new().w(100).h(50));
             ui.node(Style::new().w(100).h(50));
         });
-        let short = solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        let short = solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
         assert_eq!(short.content_h, 124);
         assert_eq!(solver.get_node_rect(0).h, 800);
     }
@@ -3478,7 +3735,7 @@ pub(crate) mod tests {
                     ui.node(node(20));
                 });
             });
-            solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+            solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
             let spans: Vec<[i32; 2]> = (1..9)
                 .map(|index| {
                     let rect = solver.get_node_rect(index);
@@ -3518,7 +3775,7 @@ pub(crate) mod tests {
             ui.node(Style::new().w(80).h(24));
         });
         let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-        solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
         let row = solver.get_node_rect(0);
         let [icon, text, cards, button] = [1, 2, 3, 8].map(|index| solver.get_node_rect(index));
         assert_eq!(icon.w + text.w + cards.w + button.w + 3 * 8 + 2 * 8, row.w);
@@ -3549,7 +3806,7 @@ pub(crate) mod tests {
             });
         });
         let viewport = ClipRect::from_viewport(0, 0, 500, 800);
-        solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
         let [section, filling, hugging, sized, frame, pixels] =
             [1, 3, 4, 6, 8, 9].map(|index| solver.get_node_rect(index));
         assert_eq!([section.w, filling.w, hugging.w], [500, 500, 500]);
@@ -3572,7 +3829,7 @@ pub(crate) mod tests {
             });
         });
         let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-        solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
         let [row, wide, wide_content, narrow, narrow_content] =
             [1, 2, 3, 4, 5].map(|index| solver.get_node_rect(index));
         assert_eq!(wide.w + narrow.w + 8 + 2 * 4, row.w);
@@ -3609,7 +3866,7 @@ pub(crate) mod tests {
             });
         });
         let viewport = ClipRect::from_viewport(0, 0, 1200, 800);
-        solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
         let widths = [2, 3, 5, 6, 7, 9, 10, 11, 13].map(|index| solver.get_node_rect(index).w);
         assert_eq!(widths, [300, 696, 333, 334, 322, 333, 334, 336, 1003]);
     }
@@ -3639,7 +3896,7 @@ pub(crate) mod tests {
             });
         });
         let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-        solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
         let widths = [0, 2, 4, 6, 7, 10].map(|index| solver.get_node_rect(index).w);
         assert_eq!(widths, [750, 100, 201, 403, 403, 200]);
     }
@@ -3658,7 +3915,7 @@ pub(crate) mod tests {
         };
         let solve_share = |solver: &mut LayoutSolver, view_w| {
             let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
-            solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+            solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
             solver.get_node_rect(1).w
         };
         build_row(&mut solver, 500);
@@ -3688,7 +3945,7 @@ pub(crate) mod tests {
             });
         });
         let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-        solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
         let spans = [2, 3, 4, 6, 7].map(|index| {
             let rect = solver.get_node_rect(index);
             [rect.x, rect.w]
@@ -3713,7 +3970,7 @@ pub(crate) mod tests {
         });
         let mut solve_row = |view_w| {
             let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
-            solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+            solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
             [1, 2, 3].map(|index| solver.get_node_rect(index))
         };
         let wide = solve_row(1000);
@@ -3770,7 +4027,7 @@ pub(crate) mod tests {
             });
         });
         let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-        solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
         let widths = [2, 6, 7, 10, 11, 14, 15, 17, 20, 21, 23, 24, 25]
             .map(|index| solver.get_node_rect(index).w);
         assert_eq!(
@@ -3797,7 +4054,7 @@ pub(crate) mod tests {
                     }
                 });
             });
-            solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+            solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
             assert_eq!([2, 3].map(|index| solver.get_node_rect(index).w), widths);
         }
     }
@@ -3852,6 +4109,7 @@ pub(crate) mod tests {
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solver.solve(
             ClipRect::from_viewport(0, 0, 400, 300),
+            0,
             0,
             0,
             0,
@@ -3911,6 +4169,7 @@ pub(crate) mod tests {
             0,
             0,
             0,
+            0,
             None,
             None,
             &atlas,
@@ -3954,20 +4213,20 @@ pub(crate) mod tests {
             })
         };
 
-        let solved = solver.solve(viewport(220), 0, -1, -1, None, None, &atlas, &mut []);
+        let solved = solver.solve(viewport(220), 0, -1, -1, 0, None, None, &atlas, &mut []);
         assert_eq!(solved.content_h, 170);
         assert_eq!(
             read_positions(&solver),
             [[5, 5], [115, 5], [115, 75], [5, 115]]
         );
-        let solved = solver.solve(viewport(330), 0, -1, -1, None, None, &atlas, &mut []);
+        let solved = solver.solve(viewport(330), 0, -1, -1, 0, None, None, &atlas, &mut []);
         assert_eq!(solved.content_h, 130);
         assert_eq!(
             read_positions(&solver),
             [[5, 5], [115, 5], [225, 5], [115, 75]]
         );
         let wide = viewport(600);
-        solver.solve(wide, 0, -1, -1, None, None, &atlas, &mut []);
+        solver.solve(wide, 0, -1, -1, 0, None, None, &atlas, &mut []);
         let [first, .., last] = [1, 2, 3, 4].map(|index| solver.get_node_rect(index));
         assert!(read_positions(&solver).iter().all(|&[_, y]| y == 5));
         assert!((first.x - 5).abs_diff(600 - 5 - (last.x + last.w)) <= 1);
@@ -3994,7 +4253,7 @@ pub(crate) mod tests {
         });
         let mut solve_at = |view_w| {
             let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
-            let solved = solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+            let solved = solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
             let cards = [2, 4, 5, 6].map(|index| {
                 let rect = solver.get_node_rect(index);
                 [rect.x, rect.w]
@@ -4034,7 +4293,7 @@ pub(crate) mod tests {
             }
         });
         let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-        solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
         let rect = |index| solver.get_node_rect(index);
         assert!((2..19).all(|index| rect(index).w == 58));
         assert_eq!([rect(17).x, rect(18).x, rect(18).y], [930, 0, 14]);
@@ -4060,7 +4319,7 @@ pub(crate) mod tests {
             ui.node(Style::new().overlay().w(36).h(100));
         });
         let viewport = ClipRect::from_viewport(0, 0, 200, 200);
-        solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut prims);
+        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
         let hit = |x, y, extends_selection| {
             let pos = solver
                 .hit_test_text_pos(x, y, extends_selection, false, &atlas)?
@@ -4097,6 +4356,7 @@ pub(crate) mod tests {
             0,
             -1,
             -1,
+            0,
             Some(selection),
             None,
             &atlas,
@@ -4132,7 +4392,17 @@ pub(crate) mod tests {
             element_count: 8,
             ..selection
         };
-        let solved = solver.solve(viewport, 0, -1, -1, Some(stale), None, &atlas, &mut prims);
+        let solved = solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            Some(stale),
+            None,
+            &atlas,
+            &mut prims,
+        );
         assert!(
             prims[..solved.emitted_primitives]
                 .iter()
@@ -4168,7 +4438,17 @@ pub(crate) mod tests {
             follows_caret: true,
         };
         let viewport = ClipRect::from_viewport(0, 0, 800, 600);
-        let solved = solver.solve(viewport, 0, -1, -1, None, Some(focus), &atlas, &mut prims);
+        let solved = solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            Some(focus),
+            &atlas,
+            &mut prims,
+        );
         let [label, field, button, empty] = [2, 3, 4, 5].map(|index| solver.get_node_rect(index));
         assert_eq!(label.w + field.w + button.w + 2 * 8, 300);
         let [top, _, bottom, _] = solver.elements()[5].padding.map(i32::from);
@@ -4201,7 +4481,7 @@ pub(crate) mod tests {
             FIELD
         );
         let scroll = solver.get_field_scroll();
-        solver.solve(viewport, 0, -1, -1, None, Some(focus), &atlas, &mut []);
+        solver.solve(viewport, 0, -1, -1, 0, None, Some(focus), &atlas, &mut []);
         assert_eq!(solver.get_field_scroll(), scroll);
     }
 
@@ -4250,12 +4530,312 @@ pub(crate) mod tests {
             let atlas = DeterministicAtlas;
             let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
             let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-            let solved = solver.solve(viewport, 0, -1, -1, None, None, &atlas, &mut prims);
+            let solved = solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
             assert_eq!(solved.emitted_primitives, drawn, "permille {permille}");
         }
     }
 
-    // Catches a solve that skips measure, place or the field scroll while its inputs changed, or keeps a size, a position, a caret, a field scroll or a hit from an earlier solve of the same frame.
+    // Catches an ext_idx that Pass 0 accepts at or past the end of the table, with an unknown bit or no component in its mask, or with a record that runs past the table, and a table that is unaligned, longer than 4,095 words or outside the readable tail that still lends its records to the elements.
+    #[test]
+    fn pass0_rejects_an_ext_record_outside_its_contract_and_a_table_it_cannot_read() {
+        let mut arena = TestArena::new();
+        let layout = arena.layout;
+        let frame_end = layout.frame_arena_offset + layout.frame_arena_size;
+        let frame_bytes_used = (MAX_EXT_WORDS + 2) * 4;
+        let table = frame_end - frame_bytes_used;
+        arena.write_words(table, &vec![0; (MAX_EXT_WORDS + 2) as usize]);
+        let hover_bg = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
+        let rejected = Err(LayoutError::InvalidElementExt { index: 2 });
+        let mut solver = LayoutSolver::new();
+        for (offset, mask, ext_count, ext_idx, expected) in [
+            (table, hover_bg, 5, 1, Ok(())),
+            (table, hover_bg, 5, 6, rejected.clone()),
+            (
+                table,
+                hover_bg | (EXT_MASK_BITS + 1),
+                5,
+                1,
+                rejected.clone(),
+            ),
+            (
+                table,
+                EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT,
+                5,
+                1,
+                rejected.clone(),
+            ),
+            (table, hover_bg | EXT_ACTIVE_PAINT, 5, 1, rejected.clone()),
+            (table + 1, hover_bg, 5, 1, rejected.clone()),
+            (table, hover_bg, MAX_EXT_WORDS + 1, 1, rejected.clone()),
+            (layout.stack_offset, hover_bg, 5, 1, rejected.clone()),
+        ] {
+            arena.write_words(table, &[0; 5]);
+            arena.write_words(offset, &[mask, PAINT_HOVER_BG, 0, 0, 0]);
+            arena.ext = [offset, ext_count];
+            let root = UiElement {
+                parent_idx: u32::MAX,
+                ..Default::default()
+            };
+            let plain = UiElement {
+                parent_idx: 0,
+                ..Default::default()
+            };
+            let painted = UiElement {
+                layout_flags: ext_idx << EXT_IDX_SHIFT,
+                ..plain
+            };
+            let result = arena.capture(&mut solver, &[root, plain, painted], frame_bytes_used);
+            assert_eq!(result, expected, "{offset} {mask:#x} {ext_count} {ext_idx}");
+        }
+    }
+
+    // Catches a card that loses its hover while the pointer is on a child with or without an id, a hover that needs the owner to be the hot element, a chain without the ancestors of the hot element, a hover block read at the field shift of the active block, an active paint with no press, after a drag off the pressed button or under the hover fields it does not name, and a paint that outlives the pointer.
+    #[test]
+    fn a_card_lights_under_its_children_and_its_button_shows_its_active_paint_only_while_pressed_under_the_pointer()
+     {
+        let build = |solver: &mut LayoutSolver| {
+            let mut ui = solver.begin_host_frame(0, 0);
+            ui.container(Style::new().col().pad(8), |ui| {
+                let card = Style::new()
+                    .col()
+                    .pad(8)
+                    .gap(8)
+                    .radius(10)
+                    .bg(PAINT_REST_BG);
+                let lit = Paint::new().border(PAINT_BORDER, 2).shadow(6);
+                ui.container(card.id(CARD).hover(lit), |ui| {
+                    let line = Style::new().font(14).text_color(HOST_TEXT_COLOR);
+                    ui.text(line, "a line of text");
+                    let button = line.id(CARD_BUTTON).pad(4).bg(PAINT_REST_BG);
+                    let hover = Paint::new().bg(PAINT_HOVER_BG).border(PAINT_BORDER, 1);
+                    let active = Paint::new().bg(PAINT_ACTIVE_BG);
+                    ui.text(button.hover(hover).active(active), "go");
+                });
+            });
+        };
+        let mut solver = LayoutSolver::new();
+        build(&mut solver);
+        let rest: [GpuPrimitive; 2] = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0))
+            .try_into()
+            .unwrap();
+        let [card, button] = rest;
+        let lit_card = GpuPrimitive {
+            border_color: PAINT_BORDER,
+            border_width: 2.0,
+            shadow_blur: 6.0,
+            ..card
+        };
+        let hovered_button = GpuPrimitive {
+            bg_color: PAINT_HOVER_BG,
+            border_color: PAINT_BORDER,
+            border_width: 1.0,
+            ..button
+        };
+        let pressed_button = GpuPrimitive {
+            bg_color: PAINT_ACTIVE_BG,
+            ..hovered_button
+        };
+        let on_text = calculate_center(&solver, 2);
+        let on_button = calculate_center(&solver, 3);
+        for (pointer, pressed_id, expected) in [
+            (on_button, 0, [lit_card, hovered_button]),
+            (on_text, 0, [lit_card, button]),
+            (on_button, CARD_BUTTON, [lit_card, pressed_button]),
+            (on_text, CARD_BUTTON, [lit_card, button]),
+            (NO_POINTER, CARD_BUTTON, rest),
+        ] {
+            let boxes = collect_boxes(&solve_painted(&mut solver, pointer, pressed_id));
+            assert_eq!(boxes, expected, "{pointer:?} {pressed_id}");
+        }
+        let mut at_rest = LayoutSolver::new();
+        build(&mut at_rest);
+        assert_eq!(
+            bytemuck::cast_slice::<GpuPrimitive, u8>(&solve_painted(&mut solver, NO_POINTER, 0)),
+            bytemuck::cast_slice::<GpuPrimitive, u8>(&solve_painted(&mut at_rest, NO_POINTER, 0))
+        );
+    }
+
+    // Catches an owner taken as the element itself, which leaves a track with no id dark under the label of its row, an element with no id that lights under another owner, an element with no owner that lights, an active block read past the record when no hover block comes before it, an active paint that shows under the pointer with no press, a baked Style that names no record, and a table that takes a record again where an equal one lies after another record.
+    #[test]
+    fn an_element_with_no_id_lights_with_its_nearest_ancestor_with_an_id_and_with_no_other() {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col().pad(8).gap(8), |ui| {
+            let block = Style::new().w(40).h(20).bg(PAINT_REST_BG);
+            let lit = Paint::new().bg(PAINT_HOVER_BG);
+            let pressed = Paint::new().bg(PAINT_ACTIVE_BG);
+            let press_only = ui.bake(block.id(PRESS_ONLY).active(pressed));
+            let track = ui.bake(block.hover(lit));
+            for row in [ROW, OTHER_ROW] {
+                ui.container(Style::new().row().gap(8).id(row), |ui| {
+                    ui.node(track);
+                    ui.text(Style::new().font(14).text_color(HOST_TEXT_COLOR), "label");
+                });
+            }
+            ui.node(block.hover(lit));
+            ui.node(press_only);
+        });
+        assert_eq!(solver.frame.ext_words.len(), 10);
+        let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
+        let [track, other_track, ownerless, press_only] = rest[..] else {
+            panic!("four boxes, {rest:?}");
+        };
+        let on_label = calculate_center(&solver, 3);
+        let lit_track = GpuPrimitive {
+            bg_color: PAINT_HOVER_BG,
+            ..track
+        };
+        assert_eq!(
+            collect_boxes(&solve_painted(&mut solver, on_label, 0)),
+            [lit_track, other_track, ownerless, press_only]
+        );
+        let on_press_only = calculate_center(&solver, 8);
+        assert_eq!(
+            collect_boxes(&solve_painted(&mut solver, on_press_only, 0)),
+            rest
+        );
+        let pressed = GpuPrimitive {
+            bg_color: PAINT_ACTIVE_BG,
+            ..press_only
+        };
+        assert_eq!(
+            collect_boxes(&solve_painted(&mut solver, on_press_only, PRESS_ONLY)),
+            [track, other_track, ownerless, pressed]
+        );
+    }
+
+    // Catches a picture that takes the bg of its hover into the word that holds the size of its pixels, and a placement that builds the picture from the element at rest.
+    #[test]
+    fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_size_word() {
+        let mut arena = TestArena::new();
+        let layout = arena.layout;
+        let frame_end = layout.frame_arena_offset + layout.frame_arena_size;
+        let pixels = frame_end - 16;
+        let table = pixels - 20;
+        arena.write_words(pixels, &[0xFF; 4]);
+        let fields = EXT_PAINT_BG | EXT_PAINT_BORDER_COLOR | EXT_PAINT_BORDER_WIDTH;
+        let mask = EXT_HOVER_PAINT | fields << EXT_HOVER_FIELDS_SHIFT;
+        let width_word = u32::from_le_bytes([0, 0, 3, 0]);
+        arena.write_words(table, &[mask, PAINT_HOVER_BG, PAINT_BORDER, 0, width_word]);
+        arena.ext = [table, 5];
+        let size_word = 2 | 2 << 16;
+        let elements = [
+            UiElement {
+                parent_idx: u32::MAX,
+                layout_flags: LAYOUT_COL,
+                padding: [8; 4],
+                ..Default::default()
+            },
+            UiElement {
+                id: PICTURE,
+                parent_idx: 0,
+                layout_flags: LAYOUT_RGBA_BUFFER | 1 << EXT_IDX_SHIFT,
+                text_offset: pixels,
+                text_len: 16,
+                width: 20,
+                height: 20,
+                bg_color: size_word,
+                ..Default::default()
+            },
+        ];
+        let mut solver = LayoutSolver::new();
+        arena.capture(&mut solver, &elements, 36).unwrap();
+        let mut place = |pointer| {
+            let mut prims = solve_painted(&mut solver, pointer, 0);
+            assert_eq!(solver.place_images(&mut prims, |_| Some(0)), 0);
+            prims
+                .into_iter()
+                .find(|prim| prim.kind_and_offset >> 24 == PRIM_KIND_ICON_RGBA)
+                .unwrap()
+        };
+        let rest = place(NO_POINTER);
+        assert_eq!(rest.bg_color, size_word);
+        let on_picture = [18, 18];
+        let lit = GpuPrimitive {
+            border_color: PAINT_BORDER,
+            border_width: 3.0,
+            ..rest
+        };
+        assert_eq!(place(on_picture), lit);
+    }
+
+    // Catches a paint that follows the owners of an earlier frame, which Pass 1 of a new frame with as many elements drops.
+    #[test]
+    fn each_frame_paints_by_its_own_owners_while_the_ids_move_between_its_elements() {
+        let mut solver = LayoutSolver::new();
+        let mut lit = Vec::new();
+        for [root, row, child] in [[0, ROW, 0], [0, 0, PRESS_ONLY], [CARD, 0, 0]] {
+            let mut ui = solver.begin_host_frame(0, 0);
+            ui.container(Style::new().col().pad(8).id(root), |ui| {
+                ui.container(Style::new().row().pad(4).id(row), |ui| {
+                    let block = Style::new().w(40).h(20).bg(PAINT_REST_BG).id(child);
+                    ui.node(block.hover(Paint::new().bg(PAINT_HOVER_BG)));
+                });
+            });
+            solve_painted(&mut solver, NO_POINTER, 0);
+            let on_child = calculate_center(&solver, 2);
+            let boxes = collect_boxes(&solve_painted(&mut solver, on_child, 0));
+            lit.push(boxes[0].bg_color);
+        }
+        assert_eq!(lit, [PAINT_HOVER_BG; 3]);
+    }
+
+    // Catches an active tab that changes under the pointer, a button with no id that lights with the ancestor that owns it, a pill around its pressed close button that keeps its hover paint, a component that takes the kept paint of another variant or of the other state of a toggle, and a button that keeps the paint of the theme set before it.
+    #[test]
+    fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_with() {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().row().wrap().gap(8).id(ROW), |ui| {
+            ui.tab_pill(TAB, TAB_CLOSE, "active", 160, true, None);
+            ui.tab_pill(OTHER_TAB, OTHER_TAB_CLOSE, "other", 160, false, None);
+            let off = ui.style_button(0, Variant::Secondary);
+            ui.text(off, "off");
+            ui.button(PRIMARY_BUTTON, "go", Variant::Primary);
+            ui.toggle(TOGGLE_ON, "", true);
+            ui.toggle(TOGGLE_OFF, "", false);
+            ui.theme = &OTHER_THEME;
+            ui.button(OTHER_PRIMARY_BUTTON, "go", Variant::Primary);
+        });
+        let rest = solve_painted(&mut solver, NO_POINTER, 0);
+        let [tab, other_tab, other_close] =
+            [TAB, OTHER_TAB, OTHER_TAB_CLOSE].map(|id| find_element(&solver, id));
+        let on_tab = calculate_center(&solver, tab + 1);
+        assert_eq!(solve_painted(&mut solver, on_tab, 0), rest);
+        let on_close = calculate_center(&solver, other_close);
+        let [tab_rect, close_rect] =
+            [other_tab, other_close].map(|index| solver.get_node_rect(index));
+        let hovered = solve_painted(&mut solver, on_close, 0);
+        let pressed = solve_painted(&mut solver, on_close, OTHER_TAB_CLOSE);
+        let [hovered_tab, pressed_tab, pressed_close] = [
+            find_box(&hovered, tab_rect),
+            find_box(&pressed, tab_rect),
+            find_box(&pressed, close_rect),
+        ];
+        let theme = Theme::MOCHA;
+        assert_eq!(hovered_tab.bg_color, theme.surface_hover);
+        assert_eq!(pressed_tab.bg_color, theme.surface_active);
+        assert_eq!(pressed_close.bg_color, theme.surface_active);
+        let [primary, track_on, track_off, other_primary] = [
+            find_element(&solver, PRIMARY_BUTTON),
+            find_element(&solver, TOGGLE_ON) + 1,
+            find_element(&solver, TOGGLE_OFF) + 1,
+            find_element(&solver, OTHER_PRIMARY_BUTTON),
+        ];
+        let hover_bgs = [primary, track_on, track_off, other_primary].map(|index| {
+            let rect = solver.get_node_rect(index);
+            let on_element = calculate_center(&solver, index);
+            find_box(&solve_painted(&mut solver, on_element, 0), rect).bg_color
+        });
+        let expected = [
+            theme.primary_hover,
+            theme.primary_hover,
+            theme.surface_active,
+            OTHER_THEME.primary_hover,
+        ];
+        assert_eq!(hover_bgs, expected);
+    }
+
+    // Catches a solve that skips measure, place or the field scroll while its inputs changed, or keeps a size, a position, a caret, a field scroll, a hit or a hover chain from an earlier solve of the same frame.
     #[test]
     fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
         let mut kept = LayoutSolver::new();
@@ -4267,6 +4847,15 @@ pub(crate) mod tests {
         let moved = ClipRect::from_viewport(30, 20, 280, 150);
         let pointer = [100, 100];
         let other_pointer = [60, 110];
+        let mut probe = LayoutSolver::new();
+        build_layout_tour(&mut probe);
+        probe.solve(wide, 0, -1, -1, 0, None, None, &atlas, &mut []);
+        let on_button = calculate_center(&probe, find_element(&probe, CARD_BUTTON));
+        let on_card = calculate_center(&probe, find_element(&probe, CARD));
+        let on_card = [
+            on_card[0],
+            probe.get_node_rect(find_element(&probe, CARD)).y + 1,
+        ];
         let selection = TextSelection {
             anchor: TextPos {
                 element_index: 3,
@@ -4301,7 +4890,8 @@ pub(crate) mod tests {
                          scroll_y: i32,
                          pointer: [i32; 2],
                          selection: Option<TextSelection>,
-                         focused_field: Option<FocusedField>| {
+                         focused_field: Option<FocusedField>,
+                         pressed_id: u64| {
             assert_solves_like_a_new_solver(
                 &mut kept,
                 build_layout_tour,
@@ -4313,6 +4903,7 @@ pub(crate) mod tests {
                         scroll_y,
                         mouse_x,
                         mouse_y,
+                        pressed_id,
                         selection,
                         focused_field,
                         &atlas,
@@ -4323,23 +4914,27 @@ pub(crate) mod tests {
         };
         let full = PRIMITIVE_CAPACITY;
         let end = 10_000;
-        check(full, wide, 0, pointer, None, None);
-        check(full, wide, 0, pointer, None, None);
-        check(full, narrow, 0, pointer, None, None);
-        check(full, short, 0, pointer, None, None);
-        check(full, moved, 0, pointer, None, None);
-        check(full, moved, 60, pointer, None, None);
-        check(full, moved, end, pointer, None, None);
-        check(full, moved, end, pointer, None, None);
-        check(full, moved, end, other_pointer, None, None);
-        check(full, moved, end, other_pointer, Some(selection), None);
-        check(full, moved, end, other_pointer, None, Some(focus));
-        check(full, moved, end, other_pointer, None, Some(moved_caret));
-        check(full, moved, end, other_pointer, None, Some(scrolled));
-        check(0, moved, end, other_pointer, None, Some(moved_caret));
-        check(full, moved, end, other_pointer, None, Some(moved_caret));
-        check(5, moved, end, other_pointer, None, Some(scrolled));
-        check(full, moved, end, other_pointer, None, Some(scrolled));
+        check(full, wide, 0, pointer, None, None, 0);
+        check(full, wide, 0, pointer, None, None, 0);
+        check(full, wide, 0, on_button, None, None, 0);
+        check(full, wide, 0, on_button, None, None, CARD_BUTTON);
+        check(full, wide, 0, on_card, None, None, CARD_BUTTON);
+        check(full, narrow, 0, on_card, None, None, CARD_BUTTON);
+        check(full, narrow, 0, pointer, None, None, 0);
+        check(full, short, 0, pointer, None, None, 0);
+        check(full, moved, 0, pointer, None, None, 0);
+        check(full, moved, 60, pointer, None, None, 0);
+        check(full, moved, end, pointer, None, None, 0);
+        check(full, moved, end, pointer, None, None, 0);
+        check(full, moved, end, other_pointer, None, None, 0);
+        check(full, moved, end, other_pointer, Some(selection), None, 0);
+        check(full, moved, end, other_pointer, None, Some(focus), 0);
+        check(full, moved, end, other_pointer, None, Some(moved_caret), 0);
+        check(full, moved, end, other_pointer, None, Some(scrolled), 0);
+        check(0, moved, end, other_pointer, None, Some(moved_caret), 0);
+        check(full, moved, end, other_pointer, None, Some(moved_caret), 0);
+        check(5, moved, end, other_pointer, None, Some(scrolled), 0);
+        check(full, moved, end, other_pointer, None, Some(scrolled), 0);
     }
 
     // Catches a new frame with as many elements that keeps the widths, the child lists, the widest child or an expand count of the frame it replaced.
@@ -4373,7 +4968,7 @@ pub(crate) mod tests {
         let atlas = DeterministicAtlas;
         let viewport = ClipRect::from_viewport(0, 0, 400, 300);
         arena.capture(&mut kept, &row_frame, 0).unwrap();
-        kept.solve(viewport, 0, -1, -1, None, None, &atlas, &mut []);
+        kept.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
         arena.capture(&mut kept, &column_frame, 0).unwrap();
         assert_solves_like_a_new_solver(
             &mut kept,
@@ -4381,7 +4976,7 @@ pub(crate) mod tests {
             PRIMITIVE_CAPACITY,
             [-1, -1],
             |solver, [mouse_x, mouse_y], prims| {
-                solver.solve(viewport, 0, mouse_x, mouse_y, None, None, &atlas, prims)
+                solver.solve(viewport, 0, mouse_x, mouse_y, 0, None, None, &atlas, prims)
             },
         );
     }
@@ -4421,7 +5016,7 @@ pub(crate) mod tests {
                 |solver, [mouse_x, mouse_y], prims| {
                     solver.set_preedit(preedit);
                     let focus = Some(focus_at(3));
-                    solver.solve(viewport, 0, mouse_x, mouse_y, None, focus, &atlas, prims)
+                    solver.solve(viewport, 0, mouse_x, mouse_y, 0, None, focus, &atlas, prims)
                 },
             );
         }
@@ -4432,7 +5027,7 @@ pub(crate) mod tests {
             build_field_row(&mut solver, text);
             solver.set_preedit(preedit);
             let focus = Some(focus_at(text.len()));
-            solver.solve(viewport, 0, -1, -1, None, focus, &atlas, &mut prims);
+            solver.solve(viewport, 0, -1, -1, 0, None, focus, &atlas, &mut prims);
             solver.get_node_rect(2).w
         };
         assert_eq!(solve_field_w("", "xyz"), solve_field_w("xyz", ""));
@@ -4471,6 +5066,7 @@ pub(crate) mod tests {
                     400_000,
                     500,
                     10,
+                    0,
                     None,
                     None,
                     &atlas,
@@ -4500,7 +5096,9 @@ pub(crate) mod tests {
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let mut solve = |solver: &mut LayoutSolver, view_w, scroll_y| {
             let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
-            solver.solve(viewport, scroll_y, -1, -1, None, None, &atlas, &mut prims)
+            solver.solve(
+                viewport, scroll_y, -1, -1, 0, None, None, &atlas, &mut prims,
+            )
         };
         let scrolls = [0, solve(&mut solver, 1000, 0).content_h / 2];
         measure("layout Passes 1..4, 10,000 fluid cards", "element", || {

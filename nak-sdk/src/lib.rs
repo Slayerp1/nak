@@ -13,6 +13,9 @@ pub use nak_ui::*;
 
 pub const MB: u32 = 1024 * 1024;
 const ELEMENT_BYTES: u32 = size_of::<UiElement>() as u32;
+const EXT_WORD_BYTES: u32 = size_of::<u32>() as u32;
+const FIRST_EXT_WORDS: u32 = 16;
+const EXT_GROWTH: u32 = 4;
 const FNV128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
@@ -24,9 +27,13 @@ static HEAP_USED: AtomicU32 = AtomicU32::new(0);
 /// A mutable buffer in `.data`, `.bss` or the heap passed to two `text` calls in one frame shows its last contents in both elements, because the Host reads the bytes after `render()` returns.
 pub type Ui = nak_ui::Ui<ArenaSink>;
 
+#[derive(Clone, Copy)]
 pub struct ArenaSink {
     low: u32,
     high: u32,
+    ext_start: u32,
+    ext_len: u32,
+    ext_capacity: u32,
 }
 
 impl ElementSink for ArenaSink {
@@ -115,9 +122,45 @@ impl ElementSink for ArenaSink {
         element.text_len = size_of_val(pixels) as u32;
         true
     }
+
+    // @PERF Writes through a copy of the sink, because a call that takes the address of the sink inside the Ui keeps its low and high marks in memory for every element of the loop the call sits in
+    #[inline(always)]
+    fn write_ext(&mut self, record: &[u32]) -> u32 {
+        let mut sink = *self;
+        let ext_idx = sink.write_ext_record(record);
+        *self = sink;
+        ext_idx
+    }
 }
 
 impl ArenaSink {
+    #[inline(never)]
+    fn write_ext_record(&mut self, record: &[u32]) -> u32 {
+        if self.ext_len > 0 {
+            // @SAFETY the table holds ext_len words written by this sink at the 4-byte aligned ext_start inside the committed Frame Arena, and nothing writes them while the slice lives
+            let table = unsafe {
+                core::slice::from_raw_parts(locate(self.ext_start).cast(), self.ext_len as usize)
+            };
+            if let Some(start) = find_ext_record(table, record) {
+                return start as u32 + 1;
+            }
+        }
+        let len = self.ext_len + record.len() as u32;
+        if len > self.ext_capacity && !self.grow_ext_table() {
+            return 0;
+        }
+        // @SAFETY the table has room for len words at ext_start, which lies 4-byte aligned in the committed Frame Arena above high
+        unsafe {
+            let end = locate(self.ext_start)
+                .cast::<u32>()
+                .add(self.ext_len as usize);
+            ptr::copy_nonoverlapping(record.as_ptr(), end, record.len());
+        }
+        let ext_idx = self.ext_len + 1;
+        self.ext_len = len;
+        ext_idx
+    }
+
     #[inline]
     fn push_bytes_down(&mut self, text: &str) -> bool {
         if text.len() > self.calculate_free_text_bytes() as usize {
@@ -148,6 +191,33 @@ impl ArenaSink {
     #[inline]
     fn calculate_free_text_bytes(&self) -> u32 {
         (self.high - self.low).saturating_sub(ELEMENT_BYTES)
+    }
+
+    // @INVARIANT An ext_idx counts from the start of the table, so a table that moves down into a larger block keeps every index it handed out, and its old block stays unused inside frame_bytes_used
+    fn grow_ext_table(&mut self) -> bool {
+        let capacity = match self.ext_capacity {
+            0 => FIRST_EXT_WORDS,
+            MAX_EXT_WORDS => return false,
+            capacity => (capacity * EXT_GROWTH).min(MAX_EXT_WORDS),
+        };
+        let bytes = capacity * EXT_WORD_BYTES + (self.high & (EXT_WORD_BYTES - 1));
+        if bytes > self.calculate_free_text_bytes() {
+            return false;
+        }
+        self.high -= bytes;
+        if self.ext_len > 0 {
+            // @SAFETY the new block lies below the old high inside the free part of the committed Frame Arena and the old table lies at or above it
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    locate(self.ext_start).cast::<u32>(),
+                    locate(self.high).cast::<u32>(),
+                    self.ext_len as usize,
+                );
+            }
+        }
+        self.ext_start = self.high;
+        self.ext_capacity = capacity;
+        true
     }
 }
 
@@ -235,6 +305,9 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
     let sink = ArenaSink {
         low: frame.frame_arena_offset + FRAME_ELEMENTS_OFFSET,
         high: arena_end,
+        ext_start: 0,
+        ext_len: 0,
+        ext_capacity: 0,
     };
     let mut ui = Ui::new(sink, frame);
     render(&mut ui, frame);
@@ -264,6 +337,8 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
         (*ctx).element_count = element_count;
         (*ctx).frame_bytes_used = arena_end - sink.high;
         (*ctx).redraw_at_us = redraw_at_us;
+        (*ctx).ext_offset = sink.ext_start;
+        (*ctx).ext_count = sink.ext_len;
         (*ctx).requested_focus = requested_focus;
     }
 }

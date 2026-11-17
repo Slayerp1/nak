@@ -171,7 +171,7 @@ impl<S: ElementSink> Ui<S> {
     /// Writes the paint of `style` into the ext table of the frame and returns a `Style` that names it. Called once before a loop, it gives every element of the loop its paint with no write per element.
     #[inline(always)]
     pub fn bake(&mut self, style: PaintedStyle) -> Style {
-        let ext_idx = self.write_paint(style.hover, style.active);
+        let ext_idx = self.write_paint(style.hover, style.active, true);
         style.style.ext(ext_idx)
     }
 
@@ -643,14 +643,15 @@ impl<S: ElementSink> Ui<S> {
             self.painted_theme = self.theme;
             self.component_paints = [0; COMPONENT_PAINTS];
         }
-        let ext_idx = self.write_paint(hover, active);
+        let ext_idx = self.write_paint(hover, active, false);
         self.component_paints[slot] = ext_idx;
         ext_idx
     }
 
     // @PERF Joins its caller and reaches the sink with no call that takes the Ui, because a call with the Ui inside a loop of the guest keeps the fields of the Ui in memory for every element of that loop
+    // @PERF A paint the guest writes for every element of a loop finds its record with no call, and a component leaves the search to the call that writes its paint once per frame, because the search at every site of a component took a frame with two kinds of button per card from 4.66 M to 7.81 M instructions
     #[inline(always)]
-    fn write_paint(&mut self, hover: Paint, active: Paint) -> u32 {
+    fn write_paint(&mut self, hover: Paint, active: Paint, finds_inline: bool) -> u32 {
         if (hover.fields | active.fields) == 0 {
             return 0;
         }
@@ -666,10 +667,18 @@ impl<S: ElementSink> Ui<S> {
             (true, false) => ([hover_mask, h0, h1, h2, h3, 0, 0, 0, 0], 5),
             _ => ([active_mask, a0, a1, a2, a3, 0, 0, 0, 0], 5),
         };
+        let record = &record[..len];
+        if finds_inline {
+            let ext_idx = self.sink.find_ext(record);
+            if ext_idx != 0 {
+                return ext_idx;
+            }
+            core::hint::cold_path();
+        }
         let ext_idx = if self.overflow {
             0
         } else {
-            self.sink.write_ext(&record[..len])
+            self.sink.write_ext(record)
         };
         if ext_idx == 0 {
             self.overflow = true;
@@ -706,6 +715,9 @@ pub trait ElementSink {
     }
 
     fn write_pixels(&mut self, element: &mut UiElement, pixels: &[u32]) -> bool;
+
+    /// The `ext_idx` of the record of the ext table equal to `record`, or 0 when the table holds none.
+    fn find_ext(&self, record: &[u32]) -> u32;
 
     /// Writes an ext record into the ext table, or finds an equal one there, and returns its `ext_idx`, or 0 when the record found no room.
     fn write_ext(&mut self, record: &[u32]) -> u32;
@@ -1194,9 +1206,10 @@ pub const fn pick_icon_text(icon: char) -> &'static str {
     }
 }
 
-/// The word of `table` where a record equal to `record` starts. The table holds whole records, so the scan steps from one mask word to the next.
+/// The `ext_idx` of the record of `table` equal to `record`, or 0 when the table holds none. The table holds whole records, so the scan steps from one mask word to the next.
 // @PERF Compares word by word, because the equality of two slices of u32 can become a memcmp call on rv32im
-pub fn find_ext_record(table: &[u32], record: &[u32]) -> Option<usize> {
+#[inline(always)]
+pub fn find_ext_idx(table: &[u32], record: &[u32]) -> u32 {
     let mut start = 0;
     while let Some(candidate) = table.get(start..start + record.len()) {
         if candidate
@@ -1204,11 +1217,11 @@ pub fn find_ext_record(table: &[u32], record: &[u32]) -> Option<usize> {
             .zip(record)
             .all(|(word, wanted)| word == wanted)
         {
-            return Some(start);
+            return start as u32 + 1;
         }
         start += count_ext_record_words(candidate[0]);
     }
-    None
+    0
 }
 
 const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {

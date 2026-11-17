@@ -253,8 +253,11 @@ pub struct NakHeader {
 }
 
 /// The words of the ext record that starts with `mask`, the mask word and one paint block for each component the mask names.
+// @PERF Adds the component bits one by one, because rv32im has no instruction for count_ones and a guest runs this for every record its search steps over
 pub const fn count_ext_record_words(mask: u32) -> usize {
-    1 + EXT_PAINT_BLOCK_WORDS * (mask & (EXT_HOVER_PAINT | EXT_ACTIVE_PAINT)).count_ones() as usize
+    let has_hover = mask & EXT_HOVER_PAINT != 0;
+    let has_active = mask & EXT_ACTIVE_PAINT != 0;
+    1 + EXT_PAINT_BLOCK_WORDS * (has_hover as usize + has_active as usize)
 }
 
 /// Splits a complete `.nak` image into the 3 chunks whose concatenation is the signed message:

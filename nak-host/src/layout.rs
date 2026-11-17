@@ -20,7 +20,7 @@ use nak_abi::{
     PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, TEXT_INPUT_HEADER_BYTES, UiElement,
     count_ext_record_words,
 };
-use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui, find_ext_record};
+use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui, find_ext_idx};
 
 const MASONRY_FLAGS: u32 = LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_MASONRY;
 const MAX_MASONRY_COLS: usize = 16;
@@ -2102,11 +2102,16 @@ impl ElementSink for &mut LayoutSolver {
         true
     }
 
+    fn find_ext(&self, record: &[u32]) -> u32 {
+        find_ext_idx(&self.frame.ext_words, record)
+    }
+
     fn write_ext(&mut self, record: &[u32]) -> u32 {
-        let table = &mut self.frame.ext_words;
-        if let Some(start) = find_ext_record(table, record) {
-            return start as u32 + 1;
+        let ext_idx = self.find_ext(record);
+        if ext_idx != 0 {
+            return ext_idx;
         }
+        let table = &mut self.frame.ext_words;
         if table.len() + record.len() > MAX_EXT_WORDS as usize {
             return 0;
         }
@@ -4684,7 +4689,7 @@ pub(crate) mod tests {
         );
     }
 
-    // Catches an owner taken as the element itself, which leaves a track with no id dark under the label of its row, an element with no id that lights under another owner, an element with no owner that lights, an active block read past the record when no hover block comes before it, an active paint that shows under the pointer with no press, a baked Style that names no record, and a table that takes a record again where an equal one lies after another record.
+    // Catches an owner taken as the element itself, which leaves a track with no id dark under the label of its row, an element with no id that lights under another owner, an element with no owner that lights, an active block read past the record when no hover block comes before it, an active paint that shows under the pointer with no press, a baked Style that names no record, a table that takes a record again where an equal one lies after another record, and a paint that names another record than the equal one it found.
     #[test]
     fn an_element_with_no_id_lights_with_its_nearest_ancestor_with_an_id_and_with_no_other() {
         let mut solver = LayoutSolver::new();
@@ -4705,6 +4710,9 @@ pub(crate) mod tests {
             ui.node(press_only);
         });
         assert_eq!(solver.frame.ext_words.len(), 10);
+        let [baked, found] =
+            [2, 7].map(|index| solver.elements()[index].layout_flags >> EXT_IDX_SHIFT);
+        assert_eq!([baked, found], [6, 6]);
         let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
         let [track, other_track, ownerless, press_only] = rest[..] else {
             panic!("four boxes, {rest:?}");

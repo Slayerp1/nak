@@ -123,6 +123,19 @@ impl ElementSink for ArenaSink {
         true
     }
 
+    // @PERF Joins its caller and reads the two marks of the table in place, so a paint written for every element of a loop finds its record with no call
+    #[inline(always)]
+    fn find_ext(&self, record: &[u32]) -> u32 {
+        if self.ext_len == 0 {
+            return 0;
+        }
+        // @SAFETY the table holds ext_len words written by this sink at the 4-byte aligned ext_start inside the committed Frame Arena, and nothing writes them while the slice lives
+        let table = unsafe {
+            core::slice::from_raw_parts(locate(self.ext_start).cast(), self.ext_len as usize)
+        };
+        find_ext_idx(table, record)
+    }
+
     // @PERF Writes through a copy of the sink, because a call that takes the address of the sink inside the Ui keeps its low and high marks in memory for every element of the loop the call sits in
     #[inline(always)]
     fn write_ext(&mut self, record: &[u32]) -> u32 {
@@ -136,14 +149,9 @@ impl ElementSink for ArenaSink {
 impl ArenaSink {
     #[inline(never)]
     fn write_ext_record(&mut self, record: &[u32]) -> u32 {
-        if self.ext_len > 0 {
-            // @SAFETY the table holds ext_len words written by this sink at the 4-byte aligned ext_start inside the committed Frame Arena, and nothing writes them while the slice lives
-            let table = unsafe {
-                core::slice::from_raw_parts(locate(self.ext_start).cast(), self.ext_len as usize)
-            };
-            if let Some(start) = find_ext_record(table, record) {
-                return start as u32 + 1;
-            }
+        let ext_idx = self.find_ext(record);
+        if ext_idx != 0 {
+            return ext_idx;
         }
         let len = self.ext_len + record.len() as u32;
         if len > self.ext_capacity && !self.grow_ext_table() {

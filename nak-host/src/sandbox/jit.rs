@@ -7,8 +7,9 @@ use core::cmp::Reverse;
 use core::mem::offset_of;
 use core::ptr::NonNull;
 use std::env;
-use std::fs::OpenOptions;
+use std::fs::{DirBuilder, OpenOptions};
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::interpreter::{
@@ -17,7 +18,9 @@ use super::interpreter::{
     rd, rs1, rs2,
 };
 use super::os::{self, native_code};
-use super::{GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES, VerifiedNak};
+use super::{CRASH_DIR, GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES, VerifiedNak};
+use crate::data_dir::{CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX};
+use crate::os_startup::{restrict_dir_to_owner, restrict_file_to_owner};
 use nak_abi::{ARENA_CODE_OFFSET, OS_PAGE_BYTES};
 use x86_64::{Encoder, GuestRegister, HostRegister};
 
@@ -843,26 +846,35 @@ fn abort_with_report(report: &str) -> ! {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
-    let path = env::temp_dir().join(format!("nak-crash-{seconds}.txt"));
-    // @SECURITY The name is predictable inside a shared temp folder, so the report never follows a planted symlink or replaces a file
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .and_then(|mut file| file.write_all(report.as_bytes()));
+    let process_id = std::process::id();
+    let file_name = format!("{CRASH_REPORT_PREFIX}{seconds}-{process_id}{CRASH_REPORT_SUFFIX}");
+    let written = CRASH_DIR
+        .get()
+        .and_then(|dir| write_report(dir, &file_name, report).ok())
+        .map_or_else(|| write_report(&env::temp_dir(), &file_name, report), Ok);
     let message = match written {
-        Ok(()) => format!(
+        Ok(path) => format!(
             "nak has crashed. A report was written to {}. Please attach this file to a bug report at {ISSUES_URL}.",
             path.display()
         ),
-        Err(error) => format!(
-            "nak has crashed and could not write the report to {}: {error}\n{report}",
-            path.display()
-        ),
+        Err(error) => format!("nak has crashed and {error}\n{report}"),
     };
     eprintln!("{message}");
     crate::os_startup::show_failure(&message);
     std::process::abort()
+}
+
+fn write_report(dir: &Path, file_name: &str, report: &str) -> Result<PathBuf, String> {
+    let path = dir.join(file_name);
+    // @SECURITY The name is predictable inside a shared temp folder, so the report never follows a planted symlink or replaces a file
+    restrict_dir_to_owner(DirBuilder::new().recursive(true))
+        .create(dir)
+        .and_then(|()| {
+            restrict_file_to_owner(OpenOptions::new().write(true).create_new(true)).open(&path)
+        })
+        .and_then(|mut file| file.write_all(report.as_bytes()))
+        .map_err(|error| format!("could not write the report to {}: {error}", path.display()))?;
+    Ok(path)
 }
 
 fn format_hex(bytes: &[u8]) -> String {

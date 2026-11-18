@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::atlas::{Atlas, BakedAtlas};
 use crate::fetch::{
     FetchedBody, LoadError, LoadResult, LoadTimings, RemoteAddress, WakeProxy, is_nak_address,
-    spawn_fetch,
+    spawn_fetch, spawn_symbol_fetch,
 };
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult,
@@ -24,7 +24,8 @@ use crate::layout::{
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::scroll::Glide;
-use crate::symbols::{FaultLookup, read_fault_symbol, spawn_symbol_fetch};
+use crate::settings::SettingsState;
+use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
 use crate::text_edit::{TextEdit, TextUnit};
 use nak_abi::{
     FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
@@ -249,6 +250,10 @@ impl View {
 
     pub fn is_home_page(&self) -> bool {
         matches!(self.source, ViewSource::Page(HostPage::Home))
+    }
+
+    pub fn is_settings_page(&self) -> bool {
+        matches!(self.source, ViewSource::Page(HostPage::Settings))
     }
 
     pub fn is_running(&self) -> bool {
@@ -499,19 +504,14 @@ impl View {
         &mut self,
         mut context: FrameContext,
         is_opening: bool,
+        settings: &SettingsState,
         timings: &mut FrameTimings,
     ) -> Option<RenderJob> {
         let started = Instant::now();
         let guest = match &mut self.source {
             ViewSource::Guest(guest) => guest,
-            ViewSource::Page(page) => {
-                let page = *page;
-                self.has_unsolved_frame = true;
-                self.solve_cache.forget();
-                let mut ui = self
-                    .solver
-                    .begin_host_frame(context.hot_id, context.clicked_id);
-                page.build(&mut ui);
+            ViewSource::Page(_) => {
+                self.build_page(settings);
                 record_host_frame(timings, started);
                 return None;
             }
@@ -567,6 +567,16 @@ impl View {
             guest_us: 0.0,
             pass0_us: 0.0,
         })
+    }
+
+    pub fn build_page(&mut self, settings: &SettingsState) {
+        let ViewSource::Page(page) = self.source else {
+            return;
+        };
+        self.has_unsolved_frame = true;
+        self.solve_cache.forget();
+        let mut ui = self.solver.begin_host_frame(0, 0);
+        page.build(&mut ui, settings);
     }
 
     // @PERF A job run on the main thread takes the frame the solver read last, so Pass 0 writes a buffer still in cache, and a guest fault hands the frame back so the pane keeps it
@@ -917,41 +927,48 @@ impl View {
         }
     }
 
-    pub fn request_fault_symbol(&mut self, load_sender: &Sender<LoadResult>, wake: &WakeProxy) {
-        let (ViewSource::Guest(guest), ViewState::Failed(ViewError::Guest(fault))) =
-            (&mut self.source, &self.state)
-        else {
-            return;
-        };
-        if guest.fault_symbol != FaultSymbol::Unresolved {
-            return;
+    pub fn request_symbol_table(&mut self, load_sender: &Sender<LoadResult>, wake: &WakeProxy) {
+        if let ViewSource::Guest(guest) = &mut self.source
+            && guest.fault_symbol == FaultSymbol::Unresolved
+            && let GuestAddress::Remote(remote) = &guest.address
+        {
+            guest.fault_symbol = start_symbol_fetch(remote, load_sender, wake);
         }
-        let header = guest.read_header();
-        let lookup = FaultLookup {
-            signature: header.signature,
-            pc: fault.pc,
+    }
+
+    pub fn request_fault_symbol(&mut self, load_sender: &Sender<LoadResult>, wake: &WakeProxy) {
+        let Some(lookup) = self.find_fault_lookup() else {
+            return;
         };
-        guest.fault_symbol = match &guest.address {
-            GuestAddress::File(path) => FaultSymbol::from(read_fault_symbol(path, &lookup)),
-            GuestAddress::Remote(remote) => {
-                let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-                spawn_symbol_fetch(
-                    remote.clone(),
-                    lookup,
-                    ticket,
-                    load_sender.clone(),
-                    Arc::clone(wake),
-                );
-                FaultSymbol::LookingUp { ticket }
+        let ViewSource::Guest(guest) = &mut self.source else {
+            return;
+        };
+        guest.fault_symbol = match (&guest.fault_symbol, &guest.address) {
+            (FaultSymbol::Fetched(table), _) => {
+                FaultSymbol::from(find_fault_symbol(table, &lookup))
             }
+            (FaultSymbol::Unresolved, GuestAddress::File(path)) => {
+                FaultSymbol::from(read_fault_symbol(path, &lookup))
+            }
+            (FaultSymbol::Unresolved, GuestAddress::Remote(remote)) => {
+                start_symbol_fetch(remote, load_sender, wake)
+            }
+            _ => return,
         };
     }
 
-    pub fn finish_fault_symbol(&mut self, symbol: Option<String>) {
+    pub fn finish_symbol_table(&mut self, table: Option<Vec<u8>>) {
+        let lookup = self.find_fault_lookup();
         if let ViewSource::Guest(guest) = &mut self.source
             && matches!(guest.fault_symbol, FaultSymbol::LookingUp { .. })
         {
-            guest.fault_symbol = FaultSymbol::from(symbol);
+            guest.fault_symbol = match (table, lookup) {
+                (Some(table), Some(lookup)) => {
+                    FaultSymbol::from(find_fault_symbol(&table, &lookup))
+                }
+                (Some(table), None) => FaultSymbol::Fetched(table),
+                (None, _) => FaultSymbol::Missing,
+            };
         }
     }
 
@@ -1130,6 +1147,18 @@ impl View {
         Some(ScrollThumb {
             offset: offset as i32,
             length: length as i32,
+        })
+    }
+
+    fn find_fault_lookup(&self) -> Option<FaultLookup> {
+        let (ViewSource::Guest(guest), ViewState::Failed(ViewError::Guest(fault))) =
+            (&self.source, &self.state)
+        else {
+            return None;
+        };
+        Some(FaultLookup {
+            signature: guest.read_header().signature,
+            pc: fault.pc,
         })
     }
 
@@ -1411,6 +1440,7 @@ enum ViewError {
 enum FaultSymbol {
     Unresolved,
     LookingUp { ticket: u64 },
+    Fetched(Vec<u8>),
     Found(String),
     Missing,
 }
@@ -1438,6 +1468,21 @@ fn read_image_file(path: &Path) -> Result<Vec<u8>, LoadError> {
 
 fn read_header(image: &[u8]) -> NakHeader {
     bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()])
+}
+
+fn start_symbol_fetch(
+    remote: &RemoteAddress,
+    load_sender: &Sender<LoadResult>,
+    wake: &WakeProxy,
+) -> FaultSymbol {
+    let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+    spawn_symbol_fetch(
+        remote.clone(),
+        ticket,
+        load_sender.clone(),
+        Arc::clone(wake),
+    );
+    FaultSymbol::LookingUp { ticket }
 }
 
 fn strip_image_extension(name: Cow<'_, str>) -> Cow<'_, str> {
@@ -1489,8 +1534,16 @@ impl View {
         self.solver.raise_output_flags(FRAME_OUTPUT_HOVER_WAKE);
     }
 
+    pub(crate) fn is_fetching_symbol_table(&self) -> bool {
+        matches!(
+            self.get_guest().map(|guest| &guest.fault_symbol),
+            Some(FaultSymbol::LookingUp { .. })
+        )
+    }
+
     pub(crate) fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
-        if let Some(job) = self.dispatch_render(context, false, timings) {
+        let settings = SettingsState::default();
+        if let Some(job) = self.dispatch_render(context, false, &settings, timings) {
             let job = self.run_held_job(job);
             self.adopt_render(job, None, timings);
         }
@@ -1693,7 +1746,12 @@ mod tests {
             view.render(FrameContext::default(), &mut timings);
             let mut adopt_job_of = |guest_us: f64, deadline: Option<Duration>, is_opening: bool| {
                 let mut job = view
-                    .dispatch_render(FrameContext::default(), is_opening, &mut timings)
+                    .dispatch_render(
+                        FrameContext::default(),
+                        is_opening,
+                        &SettingsState::default(),
+                        &mut timings,
+                    )
                     .expect("a guest View that holds its instance hands out a job");
                 job.run();
                 job.guest_us = guest_us;
@@ -1778,7 +1836,12 @@ mod tests {
                 let passed = view.solver.elements().to_vec();
                 view.replace_guest_instance(image);
                 let mut job = view
-                    .dispatch_render(FrameContext::default(), false, &mut timings)
+                    .dispatch_render(
+                        FrameContext::default(),
+                        false,
+                        &SettingsState::default(),
+                        &mut timings,
+                    )
                     .expect("a guest View that holds its instance hands out a job");
                 if runs_held {
                     job = view.run_held_job(job);
@@ -1826,7 +1889,12 @@ mod tests {
         assert!(view.count_elements() > 0);
         assert_eq!(count_spare_elements(&mut view), 0);
         let mut job = view
-            .dispatch_render(FrameContext::default(), false, &mut timings)
+            .dispatch_render(
+                FrameContext::default(),
+                false,
+                &SettingsState::default(),
+                &mut timings,
+            )
             .expect("a guest View that holds its instance hands out a job");
         job.run();
         view.adopt_render(job, None, &mut timings);

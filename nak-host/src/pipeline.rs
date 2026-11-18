@@ -565,7 +565,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
         if is_held {
             match result.payload {
                 LoadPayload::Image(outcome) => view.finish_load(outcome),
-                LoadPayload::Symbol(symbol) => view.finish_fault_symbol(symbol),
+                LoadPayload::Symbol(table) => view.finish_symbol_table(table),
             }
         }
         is_held

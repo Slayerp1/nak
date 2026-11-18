@@ -130,6 +130,11 @@ impl ApplicationHandler for App {
                     self.request_redraw();
                 }
             }
+            WindowEvent::Focused(true) | WindowEvent::CursorEntered { .. } => {
+                if self.shell.refresh_settings() {
+                    self.request_redraw();
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.shell.scroll(delta, Instant::now()) {
                     self.request_redraw();

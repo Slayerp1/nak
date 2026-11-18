@@ -1,9 +1,17 @@
-//! Registers nak for the current user as the opener of `.nak` files and nak links, in the Windows registry under HKEY_CURRENT_USER and in XDG desktop entries on Linux, with no administrator rights.
+//! Registers nak for the current user as the opener of `.nak` files and nak links, and reads back whether those entries open this nak, in the Windows registry under HKEY_CURRENT_USER and in XDG desktop entries on Linux, with no administrator rights.
 //! Every open command it writes puts the file or link after a `--` sentinel, so `parse_options` takes it as the one address of the launch.
 
 use std::env;
 
-pub use os::{register, unregister};
+pub use os::{read_registration, register, unregister};
+
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub enum Registration {
+    #[default]
+    NotRegistered,
+    RegisteredToThisNak,
+    RegisteredToAnotherPath,
+}
 
 fn read_exe_path() -> Result<String, String> {
     let exe =
@@ -13,6 +21,33 @@ fn read_exe_path() -> Result<String, String> {
         .map_err(|exe| format!("the path {} is not valid Unicode", exe.to_string_lossy()))
 }
 
+fn compare_registration<const N: usize>(
+    found: &[Option<String>; N],
+    expected: &[String; N],
+    ignores_case: bool,
+) -> Registration {
+    if found.iter().all(Option::is_none) {
+        return Registration::NotRegistered;
+    }
+    let fold = |text: &str| {
+        if ignores_case {
+            text.to_lowercase()
+        } else {
+            text.to_owned()
+        }
+    };
+    let is_this_nak = found.iter().zip(expected).all(|(found, expected)| {
+        found
+            .as_deref()
+            .is_some_and(|found| fold(found) == fold(expected))
+    });
+    if is_this_nak {
+        Registration::RegisteredToThisNak
+    } else {
+        Registration::RegisteredToAnotherPath
+    }
+}
+
 #[cfg(windows)]
 mod os {
     use std::path::Path;
@@ -20,14 +55,15 @@ mod os {
 
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, REG_SZ, RegDeleteTreeW, RegSetKeyValueW,
+        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
     };
     use windows_sys::Win32::UI::Shell::{
         SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify,
     };
 
-    use super::read_exe_path;
+    use super::{Registration, compare_registration, read_exe_path};
 
+    const IGNORES_PATH_CASE: bool = true;
     const EXTENSION_KEY: &str = "Software\\Classes\\.nak";
     const FILE_TYPE_KEY: &str = "Software\\Classes\\nak.file";
     const SCHEME_KEY: &str = "Software\\Classes\\nak";
@@ -41,6 +77,26 @@ mod os {
     const DEFAULT_VALUE_NAME: &str = "";
     const APP_ICON_INDEX: u32 = 0;
     const FILE_ICON_INDEX: u32 = 1;
+    const OPEN_COMMAND_KEY: &str = "shell\\open\\command";
+
+    pub fn read_registration() -> Registration {
+        let exe = read_exe_path().unwrap_or_default();
+        let read_command = |key: &str| read_value(&format!("{key}\\{OPEN_COMMAND_KEY}"));
+        let found = [
+            read_command(FILE_TYPE_KEY),
+            read_command(SCHEME_KEY),
+            build_application_key(&exe).and_then(|key| read_command(&key)),
+            read_value(EXTENSION_KEY),
+        ];
+        let command = format_open_command(&exe);
+        let expected = [
+            command.clone(),
+            command.clone(),
+            command,
+            FILE_TYPE_NAME.to_owned(),
+        ];
+        compare_registration(&found, &expected, IGNORES_PATH_CASE)
+    }
 
     pub fn register() -> Result<(), String> {
         let exe = read_exe_path()?;
@@ -100,12 +156,60 @@ mod os {
     fn write_opener(key: &str, exe: &str, icon_index: u32) -> Result<(), String> {
         let icon = format!("\"{exe}\",{icon_index}");
         write_value(&format!("{key}\\DefaultIcon"), DEFAULT_VALUE_NAME, &icon)?;
-        let command = format!("\"{exe}\" -- \"%1\"");
         write_value(
-            &format!("{key}\\shell\\open\\command"),
+            &format!("{key}\\{OPEN_COMMAND_KEY}"),
             DEFAULT_VALUE_NAME,
-            &command,
+            &format_open_command(exe),
         )
+    }
+
+    fn format_open_command(exe: &str) -> String {
+        format!("\"{exe}\" -- \"%1\"")
+    }
+
+    // A value that is there and cannot be read counts as found, so it shows as another registration
+    fn read_value(key: &str) -> Option<String> {
+        let wide_key = encode_wide(key);
+        let wide_name = encode_wide(DEFAULT_VALUE_NAME);
+        let mut data_bytes = 0u32;
+        // @SAFETY The key and name are NUL terminated UTF 16 buffers that outlive the call, and a null data pointer asks only for the byte count
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                wide_key.as_ptr(),
+                wide_name.as_ptr(),
+                RRF_RT_REG_SZ,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut data_bytes,
+            )
+        };
+        match status {
+            ERROR_SUCCESS => {}
+            ERROR_FILE_NOT_FOUND => return None,
+            _ => return Some(String::new()),
+        }
+        let mut data = vec![0u16; (data_bytes as usize).div_ceil(size_of::<u16>())];
+        // @SAFETY The data buffer holds at least data_bytes bytes and outlives the call, and the call writes no more than the count it is given
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                wide_key.as_ptr(),
+                wide_name.as_ptr(),
+                RRF_RT_REG_SZ,
+                ptr::null_mut(),
+                data.as_mut_ptr().cast(),
+                &mut data_bytes,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Some(String::new());
+        }
+        let len = data
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(data.len());
+        Some(String::from_utf16_lossy(&data[..len]))
     }
 
     fn write_value(key: &str, name: &str, data: &str) -> Result<(), String> {
@@ -151,14 +255,15 @@ mod os {
 
 #[cfg(target_os = "linux")]
 mod os {
-    use std::env;
     use std::fs;
     use std::io::ErrorKind;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::Command;
 
-    use super::read_exe_path;
+    use super::{Registration, compare_registration, read_exe_path};
+    use crate::os_startup::find_data_home;
 
+    const IGNORES_PATH_CASE: bool = false;
     const APPLICATIONS_DIR: &str = "applications";
     const MIME_DIR: &str = "mime";
     const MIME_PACKAGES_DIR: &str = "mime/packages";
@@ -167,6 +272,8 @@ mod os {
     const MIME_PACKAGE_NAME: &str = "nak.xml";
     const FILE_MIME_TYPE: &str = "application/x-nak";
     const LINK_MIME_TYPE: &str = "x-scheme-handler/nak";
+    const FILE_FIELD_CODE: &str = "%f";
+    const LINK_FIELD_CODE: &str = "%u";
     const EXEC_RESERVED_CHARACTERS: [char; 5] = ['"', '`', '$', '\\', '%'];
     const MIME_PACKAGE: &str = concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
@@ -177,6 +284,32 @@ mod os {
         "  </mime-type>\n",
         "</mime-info>\n",
     );
+
+    // A file that is there and cannot be read counts as found, and the MIME package names no path of nak, so only its presence is compared
+    pub fn read_registration() -> Registration {
+        let Ok(data_home) = find_data_home() else {
+            return Registration::NotRegistered;
+        };
+        let exe = read_exe_path().unwrap_or_default();
+        let applications = data_home.join(APPLICATIONS_DIR);
+        let read_text = |path: &Path| match fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(_) => Some(String::new()),
+        };
+        let mime_package = data_home.join(MIME_PACKAGES_DIR).join(MIME_PACKAGE_NAME);
+        let found = [
+            read_text(&applications.join(FILE_ENTRY_NAME)),
+            read_text(&applications.join(LINK_ENTRY_NAME)),
+            read_text(&mime_package).map(|_| MIME_PACKAGE.to_owned()),
+        ];
+        let expected = [
+            format_desktop_entry(&exe, FILE_FIELD_CODE, FILE_MIME_TYPE),
+            format_desktop_entry(&exe, LINK_FIELD_CODE, LINK_MIME_TYPE),
+            MIME_PACKAGE.to_owned(),
+        ];
+        compare_registration(&found, &expected, IGNORES_PATH_CASE)
+    }
 
     // A file manager fills %u with a file URI and %f with a path, so files and links get one entry each
     pub fn register() -> Result<(), String> {
@@ -196,9 +329,9 @@ mod os {
             fs::create_dir_all(dir)
                 .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
         }
-        let file_entry = format_desktop_entry(&exe, "%f", FILE_MIME_TYPE);
+        let file_entry = format_desktop_entry(&exe, FILE_FIELD_CODE, FILE_MIME_TYPE);
         write_file(&applications.join(FILE_ENTRY_NAME), &file_entry)?;
-        let link_entry = format_desktop_entry(&exe, "%u", LINK_MIME_TYPE);
+        let link_entry = format_desktop_entry(&exe, LINK_FIELD_CODE, LINK_MIME_TYPE);
         write_file(&applications.join(LINK_ENTRY_NAME), &link_entry)?;
         write_file(&packages.join(MIME_PACKAGE_NAME), MIME_PACKAGE)?;
         update_databases(&data_home)
@@ -224,18 +357,6 @@ mod os {
             update_databases(&data_home)?;
         }
         Ok(())
-    }
-
-    fn find_data_home() -> Result<PathBuf, String> {
-        let xdg_data_home = env::var_os("XDG_DATA_HOME").map(PathBuf::from);
-        if let Some(dir) = xdg_data_home.filter(|dir| dir.is_absolute()) {
-            return Ok(dir);
-        }
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute())
-            .ok_or("HOME is not set")?;
-        Ok(home.join(".local/share"))
     }
 
     fn format_desktop_entry(exe: &str, field_code: &str, mime_type: &str) -> String {
@@ -267,5 +388,47 @@ mod os {
             return Err(format!("{tool} {} failed with {status}", dir.display()));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_every_entry_of_this_nak_registers_it_and_only_no_entry_leaves_it_unregistered() {
+        let expected = [
+            "\"C:\\Users\\Ζωή\\nak.exe\" -- \"%1\"".to_owned(),
+            "nak.file".to_owned(),
+        ];
+        let other_case = [
+            Some("\"c:\\users\\ΖΩΉ\\NAK.EXE\" -- \"%1\"".to_owned()),
+            Some("NAK.FILE".to_owned()),
+        ];
+        assert_eq!(
+            compare_registration(&other_case, &expected, true),
+            Registration::RegisteredToThisNak
+        );
+        assert_eq!(
+            compare_registration(&other_case, &expected, false),
+            Registration::RegisteredToAnotherPath
+        );
+        assert_eq!(
+            compare_registration(&[None, None], &expected, true),
+            Registration::NotRegistered
+        );
+        let partial = [other_case[0].clone(), None];
+        assert_eq!(
+            compare_registration(&partial, &expected, true),
+            Registration::RegisteredToAnotherPath
+        );
+        let moved = [
+            Some("\"D:\\nak\\nak.exe\" -- \"%1\"".to_owned()),
+            other_case[1].clone(),
+        ];
+        assert_eq!(
+            compare_registration(&moved, &expected, true),
+            Registration::RegisteredToAnotherPath
+        );
     }
 }

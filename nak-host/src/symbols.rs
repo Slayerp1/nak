@@ -6,11 +6,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::str;
-use std::sync::mpsc::Sender;
 
-use crate::fetch::{
-    LoadPayload, LoadResult, RemoteAddress, WakeProxy, fetch_symbol_table, spawn_load,
-};
 use nak_abi::{MAX_SYM_BYTES, SYM_FILE_SUFFIX, SYM_NAME_BYTES, strip_sym_tag};
 
 const MAX_SHOWN_NAME_BYTES: usize = 256;
@@ -28,19 +24,6 @@ pub fn read_fault_symbol(nak_path: &Path, lookup: &FaultLookup) -> Option<String
         .and_then(|file| file.take(MAX_SYM_BYTES + 1).read_to_end(&mut table))
         .ok()?;
     find_fault_symbol(&table, lookup)
-}
-
-pub fn spawn_symbol_fetch(
-    remote: RemoteAddress,
-    lookup: FaultLookup,
-    ticket: u64,
-    load_sender: Sender<LoadResult>,
-    wake: WakeProxy,
-) {
-    spawn_load(ticket, load_sender, wake, move || {
-        let table = fetch_symbol_table(&remote);
-        LoadPayload::Symbol(table.and_then(|table| find_fault_symbol(&table, &lookup)))
-    });
 }
 
 // @SECURITY The table is unsigned and may come from any server, so it reaches the banner only when its tag names the loaded image and it stays within MAX_SYM_BYTES, and the name it gives is printable ASCII with no space, cut at MAX_SHOWN_NAME_BYTES

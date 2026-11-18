@@ -210,7 +210,7 @@ pub struct LoadResult {
 
 pub enum LoadPayload {
     Image(Result<FetchedBody, LoadError>),
-    Symbol(Option<String>),
+    Symbol(Option<Vec<u8>>),
 }
 
 pub fn is_nak_address(text: &str) -> bool {
@@ -235,7 +235,18 @@ pub fn spawn_fetch(
     });
 }
 
-pub fn spawn_load(
+pub fn spawn_symbol_fetch(
+    remote: RemoteAddress,
+    ticket: u64,
+    load_sender: Sender<LoadResult>,
+    wake: WakeProxy,
+) {
+    spawn_load(ticket, load_sender, wake, move || {
+        LoadPayload::Symbol(fetch_symbol_table(&remote))
+    });
+}
+
+fn spawn_load(
     ticket: u64,
     load_sender: Sender<LoadResult>,
     wake: WakeProxy,
@@ -250,7 +261,7 @@ pub fn spawn_load(
     });
 }
 
-pub fn fetch_symbol_table(remote: &RemoteAddress) -> Option<Vec<u8>> {
+fn fetch_symbol_table(remote: &RemoteAddress) -> Option<Vec<u8>> {
     let stem = remote
         .name
         .strip_suffix(NAK_FILE_SUFFIX)

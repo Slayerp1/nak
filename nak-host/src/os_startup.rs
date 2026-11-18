@@ -1,5 +1,5 @@
-//! Host operating system boundary for process startup preparation, window compositor hooks, clipboard access, and the scroll settings of the user.
-//! Filters idle or absent Vulkan drivers and implicit layers before instance creation unless overridden by environment variables, raises the main thread above normal priority on Windows, tracks startup stage timings from process birth, reads the wheel and animation settings once at startup, and wraps native clipboard, cursor, compositor sync, and release error dialogs.
+//! Host operating system boundary for process startup preparation, window compositor hooks, clipboard access, the scroll settings of the user, and the folder of user data.
+//! Filters idle or absent Vulkan drivers and implicit layers before instance creation unless overridden by environment variables, raises the main thread above normal priority on Windows, tracks startup stage timings from process birth, reads the wheel and animation settings once at startup, finds the data home of the user, opens data files and folders with owner-only permissions on Linux, and wraps native clipboard, cursor, compositor sync, the file manager, and release error dialogs.
 
 use std::env;
 use std::time::Instant;
@@ -9,7 +9,11 @@ use winit::raw_window_handle::RawWindowHandle;
 
 #[cfg(windows)]
 pub use os::wait_for_composition;
-pub use os::{read_clipboard, read_scroll_preferences, show_failure, write_clipboard};
+pub use os::{
+    IS_SMOOTH_SCROLL_SETTABLE, find_data_home, open_in_shell, read_clipboard,
+    read_scroll_preferences, restrict_dir_to_owner, restrict_file_to_owner, show_failure,
+    write_clipboard,
+};
 
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("nak builds for Windows and Linux");
@@ -155,6 +159,10 @@ unsafe fn disable_implicit_vulkan_layers() {
 #[cfg(windows)]
 mod os {
     use std::env;
+    use std::fs::{DirBuilder, OpenOptions};
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
     use std::ptr;
     use std::slice;
     use std::thread;
@@ -177,8 +185,10 @@ mod os {
         GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetThreadPriority,
         THREAD_PRIORITY_ABOVE_NORMAL,
     };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+        GetCursorPos, SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SW_SHOWNORMAL,
+        SystemParametersInfoW,
     };
     #[cfg(not(debug_assertions))]
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
@@ -188,6 +198,10 @@ mod os {
     use super::DRIVER_FILTER_VARIABLE;
     use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences, WheelStep};
 
+    pub const IS_SMOOTH_SCROLL_SETTABLE: bool = true;
+    const DATA_HOME_VARIABLE: &str = "LOCALAPPDATA";
+    const SHELL_OPEN_OPERATION: &str = "open";
+    const SHELL_EXECUTE_ERROR_LIMIT: usize = 32;
     const CF_UNICODETEXT: u32 = 13;
     const WHEEL_PAGESCROLL: u32 = u32::MAX;
     const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
@@ -286,7 +300,44 @@ mod os {
         ScrollPreferences {
             is_smooth: !has_animation || is_animated != 0,
             wheel_step,
+            track_pages: false,
         }
+    }
+
+    pub fn find_data_home() -> Result<PathBuf, String> {
+        env::var_os(DATA_HOME_VARIABLE)
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .ok_or_else(|| format!("{DATA_HOME_VARIABLE} is not set"))
+    }
+
+    pub fn restrict_file_to_owner(options: &mut OpenOptions) -> &mut OpenOptions {
+        options
+    }
+
+    pub fn restrict_dir_to_owner(builder: &mut DirBuilder) -> &mut DirBuilder {
+        builder
+    }
+
+    pub fn open_in_shell(path: &Path) -> Result<(), String> {
+        let operation: Vec<u16> = SHELL_OPEN_OPERATION.encode_utf16().chain([0]).collect();
+        let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // @SAFETY Both strings end in a null and outlive the call, and the window, the parameters and the directory may be null
+        let instance = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if instance as usize > SHELL_EXECUTE_ERROR_LIMIT {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        Err(format!("cannot open {}: {error}", path.display()))
     }
 
     pub fn wait_for_composition(frame_started: Instant, period: Duration) {
@@ -486,9 +537,11 @@ mod os {
 mod os {
     use std::collections::HashMap;
     use std::env;
-    use std::fs;
+    use std::fs::{self, DirBuilder, OpenOptions};
     use std::os::fd::AsRawFd;
-    use std::path::Path;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     use std::thread;
@@ -509,6 +562,11 @@ mod os {
     use super::DRIVER_FILTER_VARIABLE;
     use crate::scroll::ScrollPreferences;
 
+    pub const IS_SMOOTH_SCROLL_SETTABLE: bool = false;
+    const OWNER_FILE_MODE: u32 = 0o600;
+    const OWNER_DIR_MODE: u32 = 0o700;
+    const DATA_HOME_IN_HOME: &str = ".local/share";
+    const FILE_OPENER: &str = "xdg-open";
     const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(1);
     const WHOLE_PROPERTY_UNITS: u32 = u32::MAX / 4;
     const FILE_TABLE_SLOTS: u64 = 1024;
@@ -541,6 +599,37 @@ mod os {
     // The glide stays off on Linux while its frames are paced on FIFO, the present path where Xwayland can freeze
     pub fn read_scroll_preferences() -> ScrollPreferences {
         ScrollPreferences::default()
+    }
+
+    pub fn find_data_home() -> Result<PathBuf, String> {
+        let xdg_data_home = env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+        if let Some(dir) = xdg_data_home.filter(|dir| dir.is_absolute()) {
+            return Ok(dir);
+        }
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .ok_or("HOME is not set")?;
+        Ok(home.join(DATA_HOME_IN_HOME))
+    }
+
+    pub fn restrict_file_to_owner(options: &mut OpenOptions) -> &mut OpenOptions {
+        options.mode(OWNER_FILE_MODE)
+    }
+
+    pub fn restrict_dir_to_owner(builder: &mut DirBuilder) -> &mut DirBuilder {
+        builder.mode(OWNER_DIR_MODE)
+    }
+
+    pub fn open_in_shell(path: &Path) -> Result<(), String> {
+        let mut opener = Command::new(FILE_OPENER)
+            .arg(path)
+            .spawn()
+            .map_err(|error| {
+                format!("cannot open {} with {FILE_OPENER}: {error}", path.display())
+            })?;
+        thread::spawn(move || opener.wait());
+        Ok(())
     }
 
     pub(super) unsafe fn prepare() {

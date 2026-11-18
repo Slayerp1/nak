@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub mod atlas;
+pub mod data_dir;
 pub mod fetch;
 pub mod layout;
 pub mod os_associations;
@@ -9,6 +10,7 @@ pub mod pages;
 pub mod renderer;
 pub mod sandbox;
 pub mod scroll;
+pub mod settings;
 pub mod shell;
 pub mod symbols;
 pub mod text_edit;
@@ -29,14 +31,16 @@ use std::thread;
 use ash::vk;
 use winit::event_loop::EventLoop;
 
+use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, find_data_dir};
 use crate::os_startup::StartupTimer;
 use crate::pages::HostPage;
 use crate::renderer::{RendererError, VulkanBase};
+use crate::settings::{Settings, SettingsState};
 use crate::shell::Shell;
 use crate::view::{GuestAddress, View};
 use crate::window::{App, VulkanStartup};
 
-const USAGE: &str = "usage: nak [file.nak | nak://host[:port]/name[#key]] [--gpu <part of the name>] [--present fifo|mailbox|immediate] [--engine interpreter|jit] [--measure-startup]\n       nak --register | --unregister";
+const USAGE: &str = "usage: nak [file.nak | nak://host[:port]/name[#key]] [--gpu <part of the name>] [--present fifo|mailbox|immediate] [--engine interpreter|jit] [--data-dir <path>] [--measure-startup]\n       nak --register | --unregister";
 const USAGE_EXIT_CODE: u8 = 2;
 
 fn main() -> ExitCode {
@@ -106,7 +110,24 @@ fn run(options: Options, has_display_filter: bool, mut timer: StartupTimer) -> R
             return Err(format!("cannot open the event loop: {error}"));
         }
     };
-    shell.set_scroll_preferences(os_startup::read_scroll_preferences());
+    let exe = env::current_exe().ok();
+    let data_home = os_startup::find_data_home().ok();
+    let data_dir = find_data_dir(
+        options.data_dir.as_deref(),
+        env::var_os(DATA_DIR_VARIABLE).as_deref(),
+        exe.as_deref().and_then(Path::parent),
+        data_home.as_deref(),
+    );
+    if let Some(data_dir) = &data_dir {
+        sandbox::set_crash_dir(data_dir.path.join(CRASHES_DIR_NAME));
+    }
+    let os_defaults = Settings {
+        scroll: os_startup::read_scroll_preferences(),
+        ..Settings::default()
+    };
+    let mut settings = SettingsState::read(os_defaults, data_dir);
+    settings.reads_os_registration = true;
+    shell.set_settings(settings);
     shell.install_wake(event_loop.create_proxy());
     let mut app = App::new(
         shell,
@@ -133,6 +154,7 @@ struct Options {
     name_of_gpu: Option<String>,
     present_mode: Option<vk::PresentModeKHR>,
     uses_interpreter: bool,
+    data_dir: Option<PathBuf>,
     measure_startup: bool,
 }
 
@@ -141,6 +163,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
     let mut name_of_gpu = None;
     let mut present_mode = None;
     let mut uses_interpreter = false;
+    let mut data_dir = None;
     let mut measure_startup = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -160,6 +183,9 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
                     "jit" => false,
                     _ => return None,
                 }
+            }
+            Some("--data-dir") => {
+                data_dir = Some(PathBuf::from(args.next().filter(|path| !path.is_empty())?))
             }
             // @SECURITY The registered open commands put the file or link after this sentinel, so a crafted link reaches nothing but the address
             Some("--") if address.is_none() => {
@@ -187,6 +213,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
         name_of_gpu,
         present_mode,
         uses_interpreter,
+        data_dir,
         measure_startup,
     })
 }
@@ -194,6 +221,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::path::PathBuf;
 
     use super::{Options, parse_options};
 
@@ -211,5 +239,14 @@ mod tests {
         assert!(parse(&["hello.nak", "--"]).is_none());
         assert!(parse(&["--", "nak://host/app\" --gpu \"x"]).is_none());
         assert!(parse(&["--", "nak://host/app\n--gpu"]).is_none());
+    }
+
+    #[test]
+    fn the_data_dir_flag_needs_a_path() {
+        assert!(parse(&["--data-dir", ""]).is_none());
+        assert!(parse(&["--data-dir"]).is_none());
+        let options = parse(&["--data-dir", "profile", "hello.nak"]).unwrap();
+        assert_eq!(options.data_dir, Some(PathBuf::from("profile")));
+        assert_eq!(options.address, Some(OsString::from("hello.nak")));
     }
 }

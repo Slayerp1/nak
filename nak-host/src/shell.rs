@@ -23,9 +23,10 @@ use crate::layout::{
     measure_text_width,
 };
 use crate::os_startup::{read_clipboard, write_clipboard};
-use crate::pages::HostPage;
+use crate::pages::{DISABLED_ALPHA, HostPage, find_settings_action};
 use crate::renderer::FrameSlot;
-use crate::scroll::{Glide, ScrollPreferences, WheelStep};
+use crate::scroll::{Glide, WheelStep};
+use crate::settings::{CloseLastView, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
 use crate::view::{BarReveal, FrameTimings, Guest, RenderJob, View, calculate_elapsed_us};
 use capture::Capture;
@@ -59,7 +60,6 @@ const REVEAL_ZONE_PX: u16 = BAR_HEIGHT / 2;
 const BAR_REVEAL_DURATION: Duration = Duration::from_millis(2500);
 const TAB_ROW_BUTTONS: u32 = 6;
 const TAB_ROW_GAPS: u32 = 7;
-const DISABLED_ALPHA: u8 = 0x60;
 const PILL_MAX_WIDTH: u32 = 220;
 const NEW_TAB_FONT_PX: u16 = 24;
 const BODY_PADDING: u16 = 8;
@@ -75,6 +75,10 @@ const ABOUT_PADDING: u16 = 12;
 const MENU_WIDTH: u16 = 160;
 const MENU_PADDING: u16 = 4;
 const MENU_GAP: u16 = 2;
+const MENU_FONT_PX: u16 = 16;
+const WARNING_DOT_PX: u16 = 8;
+const BAR_DOT_INSET: u16 = 4;
+const MENU_DOT_INSET: u16 = 12;
 const NO_POINTER: i16 = -1;
 const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
 const MULTI_CLICK_DISTANCE_PX: u16 = 4;
@@ -110,6 +114,7 @@ const SCROLLBAR_ID_NAME: &str = "scrollbar";
 const MENU: u64 = id("menu");
 const OPEN_ABOUT: u64 = id("open_about");
 const OPEN_LICENSES: u64 = id("open_licenses");
+const OPEN_SETTINGS: u64 = id("open_settings");
 const MENU_DEVTOOLS: u64 = id("menu_devtools");
 const NEW_TAB: u64 = id("new_tab");
 const NEW_VIEW: u64 = id("new_view");
@@ -184,7 +189,7 @@ pub struct Shell {
     glided_at             : Option<Instant>,
     divider_stepped_at    : Option<Instant>,
     scroll_line_px        : f32,
-    scroll_preferences    : ScrollPreferences,
+    settings              : SettingsState,
     fractional_wheel_at   : Option<Instant>,
     load_sender           : Sender<LoadResult>,
     loads                 : Receiver<LoadResult>,
@@ -234,7 +239,7 @@ impl Shell {
             glided_at: None,
             divider_stepped_at: None,
             scroll_line_px: BakedAtlas.line_height(SCROLL_FONT_PX) as f32,
-            scroll_preferences: ScrollPreferences::default(),
+            settings: SettingsState::default(),
             fractional_wheel_at: None,
             load_sender,
             loads,
@@ -264,8 +269,21 @@ impl Shell {
         self.render_deadline = deadline;
     }
 
-    pub fn set_scroll_preferences(&mut self, preferences: ScrollPreferences) {
-        self.scroll_preferences = preferences;
+    pub fn set_settings(&mut self, settings: SettingsState) {
+        self.settings = settings;
+    }
+
+    pub fn refresh_settings(&mut self) -> bool {
+        let has_settings_page =
+            (self.tabs.iter()).any(|tab| tab.views.iter().any(View::is_settings_page));
+        let has_read_file = self.settings.read_changed_file();
+        let has_new_reports = has_settings_page && self.settings.scan_crash_reports();
+        let has_new_registration = has_settings_page && self.settings.refresh_registration();
+        let has_changed = has_read_file || has_new_reports || has_new_registration;
+        if has_changed {
+            self.rebuild_from_settings();
+        }
+        has_changed
     }
 
     // @PERF Only a frame that adopted a job sets the deadline, because a frame that drew from the solve cache has almost no rest and would hand a guest with a heavy solve a deadline it misses every second frame
@@ -299,12 +317,16 @@ impl Shell {
                 };
                 match result.payload {
                     LoadPayload::Image(outcome) => {
-                        views[view_index].finish_load(outcome);
+                        let view = &mut views[view_index];
+                        view.finish_load(outcome);
+                        if self.settings.values.fetches_symbols_on_load {
+                            view.request_symbol_table(&self.load_sender, &self.wake);
+                        }
                         if tab_index == self.active {
                             self.send_view_opening_frame(view_index, window_w, window_h);
                         }
                     }
-                    LoadPayload::Symbol(symbol) => views[view_index].finish_fault_symbol(symbol),
+                    LoadPayload::Symbol(table) => views[view_index].finish_symbol_table(table),
                 }
                 applied = true;
                 break;
@@ -699,7 +721,7 @@ impl Shell {
         if delta_px == 0 {
             return false;
         }
-        if is_notch && self.scroll_preferences.is_smooth {
+        if is_notch && self.settings.values.scroll.is_smooth {
             self.start_glide_clock(now);
             return self
                 .get_view_mut(index)
@@ -960,6 +982,10 @@ impl Shell {
         window_h: u32,
     ) -> Option<RenderJob> {
         self.devtools.inspected_element = None;
+        if self.get_view(index).is_settings_page() {
+            self.settings.scan_crash_reports();
+            self.settings.refresh_registration();
+        }
         self.body_rect = calculate_body_rect(window_w, window_h);
         let view_rect = self.calculate_view_rects()[index];
         let has_pointer = self.find_pointer_view(self.shell_hot_id) == Some(index);
@@ -992,9 +1018,8 @@ impl Shell {
         is_opening: bool,
     ) -> Option<RenderJob> {
         let mut timings = FrameTimings::default();
-        let job = self
-            .get_view_mut(index)
-            .dispatch_render(context, is_opening, &mut timings);
+        let view = &mut self.tabs[self.active].views[index];
+        let job = view.dispatch_render(context, is_opening, &self.settings, &mut timings);
         if job.is_none() && index == self.get_tab().active_view {
             self.devtools.record_guest_timings(&timings);
         }
@@ -1294,7 +1319,7 @@ impl Shell {
     }
 
     fn calculate_wheel_px(&self, index: usize, lines: f32) -> f64 {
-        let notch_px = match self.scroll_preferences.wheel_step {
+        let notch_px = match self.settings.values.scroll.wheel_step {
             WheelStep::Lines(count) => f64::from(count) * f64::from(self.scroll_line_px),
             WheelStep::Page => f64::from(self.get_view(index).calculate_page_step_px()),
         };
@@ -1322,7 +1347,7 @@ impl Shell {
             Key::Named(NamedKey::Home | NamedKey::End) => 0,
             _ => return false,
         };
-        let glides = self.scroll_preferences.is_smooth;
+        let glides = self.settings.values.scroll.is_smooth;
         if glides {
             self.start_glide_clock(now);
         }
@@ -1362,6 +1387,10 @@ impl Shell {
             OPEN_LICENSES => {
                 let licenses = View::from_page(HostPage::Licenses);
                 self.open_tab(Ok(licenses), window_w, window_h);
+            }
+            OPEN_SETTINGS => {
+                let settings = View::from_page(HostPage::Settings);
+                self.open_tab(Ok(settings), window_w, window_h);
             }
             NEW_TAB => {
                 self.open_tab(Ok(View::from_page(HostPage::Home)), window_w, window_h);
@@ -1482,6 +1511,8 @@ impl Shell {
     fn build_shell_ui(&mut self, window_w: u32, clicked_id: u64) {
         let view_rects = self.calculate_view_rects();
         let revealed_view = self.revealed_view;
+        let has_settings_warning = self.settings.get_banner().is_some();
+        let always_shows_address_bar = self.settings.values.always_shows_address_bar;
         let tabs = &self.tabs;
         let active = self.active;
         let tab = &tabs[active];
@@ -1533,7 +1564,15 @@ impl Shell {
         ui.container(Style::new().col(), |ui| {
             let bar = BAR_STYLE.bg(theme.bg).id(BAR);
             ui.container(bar, |ui| {
-                ui.icon_button(MENU, ICON_MENU);
+                ui.container(Style::new(), |ui| {
+                    ui.icon_button(MENU, ICON_MENU);
+                    if has_settings_warning {
+                        write_warning_dot(
+                            ui,
+                            Style::new().overlay().anchor_right().pad(BAR_DOT_INSET),
+                        );
+                    }
+                });
                 let strip_style = Style::new()
                     .row()
                     .w(strip.width)
@@ -1575,7 +1614,14 @@ impl Shell {
                 ui.icon_button(CLOSE, ICON_CLOSE);
             });
             write_scrollbars(ui, tab, &view_rects, scrolled_view);
-            write_cells(ui, tab, &pane_rects, edited, revealed_view);
+            write_cells(
+                ui,
+                tab,
+                &pane_rects,
+                edited,
+                revealed_view,
+                always_shows_address_bar,
+            );
             write_dividers(ui, tab.calculate_dividers(body_rect), highlighted_divider);
             if tab.views.len() > 1 {
                 write_active_border(ui, pane_rects[tab.active_view]);
@@ -1605,7 +1651,9 @@ impl Shell {
                 });
             }
             if menu_visible {
-                ui.overlay_at(BAR_PADDING_X.into(), BAR_HEIGHT.into(), write_menu);
+                ui.overlay_at(BAR_PADDING_X.into(), BAR_HEIGHT.into(), |ui| {
+                    write_menu(ui, has_settings_warning);
+                });
             }
             if let Some(origin) = autoscroll_origin {
                 write_autoscroll_ring(ui, origin);
@@ -1648,14 +1696,19 @@ impl Shell {
             self.devtools.inspected_element = None;
             self.get_tab_mut().remove_view(index);
             self.revealed_view = self.find_reveal_zone_view();
-        } else if self.tabs.len() > 1 {
-            self.close_tab_at(self.active);
-            self.send_pending_opening_frames(window_w, window_h);
-        } else if self.get_active_view().is_home_page() {
-            self.exit_requested = true;
-        } else {
+            return;
+        }
+        let shows_home_first = match self.settings.values.close_last_view {
+            CloseLastView::HomeOnLastTab => self.tabs.len() == 1,
+            CloseLastView::HomeOnEveryTab => true,
+            CloseLastView::Close => false,
+        };
+        if shows_home_first && !self.get_view(index).is_home_page() {
             let home = View::from_page(HostPage::Home);
             self.load_into_view(index, Ok(home), window_w, window_h);
+        } else {
+            self.close_tab_at(self.active);
+            self.send_pending_opening_frames(window_w, window_h);
         }
     }
 
@@ -1760,6 +1813,14 @@ impl Shell {
             self.solve_view_hit_test(index);
             let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
             let clicked_id = self.get_view(index).hit_test(mouse_x, mouse_y);
+            if self.get_view(index).is_settings_page()
+                && let Some(action) = find_settings_action(clicked_id)
+            {
+                self.get_view_mut(index).input.pressed_id = clicked_id;
+                self.settings.apply_action(action);
+                self.rebuild_from_settings();
+                return;
+            }
             let view = self.get_view_mut(index);
             view.input.pending_click = Some(clicked_id);
             view.input.pressed_id = clicked_id;
@@ -1916,7 +1977,8 @@ impl Shell {
         let start_y = i32::from(self.input.mouse_y);
         let pointer = start_y - self.calculate_view_rects()[view_index].min_y;
         let is_on_thumb = (thumb.offset..thumb.offset + thumb.length).contains(&pointer);
-        if !is_on_thumb && self.modifiers.shift_key() {
+        let steps_pages = self.settings.values.scroll.track_pages ^ self.modifiers.shift_key();
+        if !is_on_thumb && steps_pages {
             let has_stepped = self.step_scrollbar_track(view_index, now);
             self.mode = Mode::Dragging(Drag::ScrollbarTrack {
                 view_index,
@@ -1942,7 +2004,7 @@ impl Shell {
     fn step_scrollbar_track(&mut self, view_index: usize, now: Instant) -> bool {
         let pane_y = self.calculate_view_rects()[view_index].min_y;
         let pointer_y = i32::from(self.input.mouse_y) - pane_y;
-        let glides = self.scroll_preferences.is_smooth;
+        let glides = self.settings.values.scroll.is_smooth;
         if glides {
             self.start_glide_clock(now);
         }
@@ -2015,6 +2077,16 @@ impl Shell {
             }
             Err(message) => tab.open_error = Some(message),
         }
+    }
+
+    // @INVARIANT A change of the address bar setting moves the views and their bars, so the reveal of an old bar is dropped and the shell solves again before the next frame looks for the view under the pointer
+    fn rebuild_from_settings(&mut self) {
+        let settings = &self.settings;
+        for view in self.tabs.iter_mut().flat_map(|tab| tab.views.iter_mut()) {
+            view.build_page(settings);
+        }
+        self.revealed_view = self.find_reveal_zone_view();
+        self.input.pending_shell_change = true;
     }
 
     fn close_tab_at(&mut self, index: usize) {
@@ -2400,9 +2472,10 @@ impl Shell {
 
     fn calculate_view_rects(&self) -> [ClipRect; 4] {
         let tab = self.get_tab();
+        let always_shows_address_bar = self.settings.values.always_shows_address_bar;
         let mut rects = tab.calculate_pane_rects(self.body_rect);
         for (rect, view) in rects.iter_mut().zip(&tab.views) {
-            if view.is_home_page() {
+            if is_bar_always_shown(view, always_shows_address_bar) {
                 rect.min_y = (rect.min_y + i32::from(BAR_HEIGHT)).min(rect.max_y);
             }
         }
@@ -2438,7 +2511,8 @@ impl Shell {
             }
             index
         };
-        (!tab.views[index].is_home_page()).then_some(index)
+        let always_shows_address_bar = self.settings.values.always_shows_address_bar;
+        (!is_bar_always_shown(&tab.views[index], always_shows_address_bar)).then_some(index)
     }
 
     fn is_pointer_in_bar(&self, view_index: usize) -> bool {
@@ -2847,19 +2921,32 @@ fn build_whole_selection(element_count: usize) -> Option<TextSelection> {
     })
 }
 
+fn is_bar_always_shown(view: &View, always_shows_address_bar: bool) -> bool {
+    always_shows_address_bar || view.is_home_page()
+}
+
 fn write_cells(
     ui: &mut Ui<&mut LayoutSolver>,
     tab: &Tab,
     rects: &[ClipRect; 4],
     edited: Option<&str>,
     revealed_view: Option<usize>,
+    always_shows_address_bar: bool,
 ) {
     ui.node(Style::new().expand_w().expand_h());
     for (index, &rect) in rects.iter().enumerate().take(tab.views.len()) {
         let edited = edited.filter(|_| index == tab.active_view);
         let is_revealed = revealed_view == Some(index);
         ui.overlay_at(rect.min_x, rect.min_y, |ui| {
-            write_cell(ui, tab, index, rect, edited, is_revealed);
+            write_cell(
+                ui,
+                tab,
+                index,
+                rect,
+                edited,
+                is_revealed,
+                always_shows_address_bar,
+            );
         });
     }
 }
@@ -2871,6 +2958,7 @@ fn write_cell(
     rect: ClipRect,
     edited: Option<&str>,
     is_revealed: bool,
+    always_shows_address_bar: bool,
 ) {
     let view = &tab.views[index];
     let banner = view.get_banner();
@@ -2879,7 +2967,7 @@ fn write_cell(
         .as_deref()
         .filter(|_| index == tab.active_view);
     let has_banners = open_error.is_some() || banner.is_some();
-    let shows_bar = view.is_home_page()
+    let shows_bar = is_bar_always_shown(view, always_shows_address_bar)
         || edited.is_some()
         || is_revealed
         || has_banners
@@ -3070,7 +3158,7 @@ fn write_autoscroll_ring(ui: &mut Ui<&mut LayoutSolver>, origin: [i16; 2]) {
     });
 }
 
-fn write_menu(ui: &mut Ui<&mut LayoutSolver>) {
+fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool) {
     let panel = ui
         .style_panel()
         .col()
@@ -3079,12 +3167,37 @@ fn write_menu(ui: &mut Ui<&mut LayoutSolver>) {
         .gap(MENU_GAP)
         .id(MENU_PANEL);
     ui.container(panel, |ui| {
-        let about = ui.style_button(OPEN_ABOUT, Variant::Ghost).expand_w();
+        ui.container(Style::new().col().expand_w(), |ui| {
+            let settings = style_menu_item(ui, OPEN_SETTINGS);
+            ui.text(settings, "Settings");
+            if has_settings_warning {
+                let place = Style::new().overlay().anchor_right().anchor_center_y();
+                write_warning_dot(ui, place.pad_xy(MENU_DOT_INSET, 0));
+            }
+        });
+        let about = style_menu_item(ui, OPEN_ABOUT);
         ui.text(about, "About");
-        let licenses = ui.style_button(OPEN_LICENSES, Variant::Ghost).expand_w();
+        let licenses = style_menu_item(ui, OPEN_LICENSES);
         ui.text(licenses, "Licenses");
-        let devtools = ui.style_button(MENU_DEVTOOLS, Variant::Ghost).expand_w();
+        let devtools = style_menu_item(ui, MENU_DEVTOOLS);
         ui.text(devtools, "DevTools");
+    });
+}
+
+fn style_menu_item(ui: &mut Ui<&mut LayoutSolver>, id: u64) -> Style {
+    ui.style_button(id, Variant::Ghost)
+        .expand_w()
+        .font(MENU_FONT_PX)
+}
+
+fn write_warning_dot(ui: &mut Ui<&mut LayoutSolver>, place: Style) {
+    let dot = Style::new()
+        .w(WARNING_DOT_PX)
+        .h(WARNING_DOT_PX)
+        .radius(WARNING_DOT_PX / 2)
+        .bg(ui.theme.pick_tone_color(Tone::Warning));
+    ui.container(place, |ui| {
+        ui.node(dot);
     });
 }
 
@@ -3134,6 +3247,8 @@ mod tests {
 
     use super::*;
     use crate::atlas::PIXELS;
+    use crate::data_dir::DataDir;
+    use crate::data_dir::tests::TempDir;
     use crate::fetch::{FetchedBody, LoadError, LoadTimings};
     use crate::layout::NodeRect;
     use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
@@ -3143,7 +3258,8 @@ mod tests {
         counted_loop_image, counted_output_loop_image, signed_image, test_header,
     };
     use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
-    use crate::scroll::DEFAULT_WHEEL_LINES;
+    use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences};
+    use crate::settings::{Settings, SettingsAction};
     use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
     use nak_abi::{
         FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU,
@@ -3181,6 +3297,7 @@ mod tests {
     const SMOOTH_SCROLL: ScrollPreferences = ScrollPreferences {
         is_smooth: true,
         wheel_step: WheelStep::Lines(DEFAULT_WHEEL_LINES),
+        track_pages: false,
     };
     const GLIDE_FRAME: Duration = Duration::from_micros(16_667);
     const GLIDE_REFRESH_RATES: [u32; 3] = [60, 144, 240];
@@ -3532,6 +3649,70 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn the_symbol_table_comes_with_the_load_under_on_load_and_with_the_fault_under_on_fault() {
+        build_guests();
+        let packed = nak_pack::pack(&read_guest_elf("hang"), &TEST_KEY).unwrap();
+        let dir = TempDir::create("shell-symbol-fetch");
+        let table_path = dir.path.join("hang.sym");
+        let table = packed.format_symbols();
+        fs::write(dir.path.join("hang.nak"), &packed.image).unwrap();
+        fs::write(&table_path, &table).unwrap();
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let server = nakd::Server::bind(
+            &dir.path,
+            bind,
+            nakd::MAX_ACTIVE_CONNECTIONS,
+            nakd::IO_TIMEOUT,
+        )
+        .unwrap();
+        let addr = server.read_local_addr().unwrap();
+        thread::spawn(move || server.serve());
+
+        let open = |fetches_symbols_on_load: bool| {
+            let remote = RemoteAddress::parse(&format!("nak://{addr}/hang")).unwrap();
+            let mut shell = Shell::open_remote(remote);
+            shell.settings.values.fetches_symbols_on_load = fetches_symbols_on_load;
+            shell
+        };
+        let apply_next_load = |shell: &mut Shell| {
+            let result = shell.loads.recv_timeout(LOAD_WAIT).unwrap();
+            let is_table = matches!(result.payload, LoadPayload::Symbol(_));
+            shell.load_sender.send(result).unwrap();
+            assert!(shell.apply_loads(1280, 800));
+            is_table
+        };
+        let read_banner = |shell: &Shell| shell.get_view(0).get_banner().unwrap().text;
+        let mut buffers = FrameBuffers::new();
+
+        let mut before_fault = open(true);
+        assert!(!apply_next_load(&mut before_fault));
+        assert!(apply_next_load(&mut before_fault));
+        fs::remove_file(&table_path).unwrap();
+        buffers.draw(&mut before_fault);
+        let banner = read_banner(&before_fault);
+        assert!(banner.contains("(nak_render+0x"), "{banner}");
+
+        fs::write(&table_path, &table).unwrap();
+        let mut after_fault = open(true);
+        assert!(!apply_next_load(&mut after_fault));
+        buffers.draw(&mut after_fault);
+        let banner = read_banner(&after_fault);
+        assert!(
+            banner.contains("pc 0x") && !banner.contains("+0x"),
+            "{banner}"
+        );
+        assert!(apply_next_load(&mut after_fault));
+        let banner = read_banner(&after_fault);
+        assert!(banner.contains("(nak_render+0x"), "{banner}");
+
+        let mut on_fault = open(false);
+        assert!(!apply_next_load(&mut on_fault));
+        assert!(!on_fault.get_view(0).is_fetching_symbol_table());
+        buffers.draw(&mut on_fault);
+        assert!(on_fault.get_view(0).is_fetching_symbol_table());
+    }
+
     // Catches a press on page text or on a DevTools row that starts no selection, a drag that keeps the arrow cursor, a press on one surface that leaves the selection of the other in place, a press on a shell button that clears the page selection, a press that closes the address edit and so leaves its drag with a selection counted on the old shell elements, and a drag that outlives a change of tab.
     #[test]
     fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() {
@@ -3842,7 +4023,7 @@ mod tests {
             let frame = Duration::from_secs(1) / hz;
             let mut buffers = FrameBuffers::new();
             let [mut gliding, mut stepped] = [0, 1].map(|_| open_scrolled_licenses(&mut buffers));
-            gliding.set_scroll_preferences(SMOOTH_SCROLL);
+            gliding.settings.values.scroll = SMOOTH_SCROLL;
             let notch_px = gliding.calculate_wheel_px(0, 1.0) as i32;
             let start = Instant::now();
             let notch_at = |ms: u64| start + Duration::from_millis(ms);
@@ -3879,7 +4060,7 @@ mod tests {
     fn a_notch_back_from_the_end_glides_one_whole_notch_from_any_distance() {
         let mut buffers = FrameBuffers::new();
         let mut shell = open_scrolled_licenses(&mut buffers);
-        shell.set_scroll_preferences(SMOOTH_SCROLL);
+        shell.settings.values.scroll = SMOOTH_SCROLL;
         let max_scroll_y = shell.get_view(0).calculate_max_scroll_y();
         let notch_px = shell.calculate_wheel_px(0, 1.0) as i32;
         let read_scroll_y = |shell: &Shell| shell.get_view(0).input.scroll_y;
@@ -3921,7 +4102,7 @@ mod tests {
     fn a_whole_line_delta_inside_the_swipe_window_scrolls_at_once_and_one_past_it_glides() {
         let mut buffers = FrameBuffers::new();
         let mut shell = open_scrolled_licenses(&mut buffers);
-        shell.set_scroll_preferences(SMOOTH_SCROLL);
+        shell.settings.values.scroll = SMOOTH_SCROLL;
         let notch_px = shell.calculate_wheel_px(0, 1.0) as i32;
         let read_scroll_y = |shell: &Shell| shell.get_view(0).input.scroll_y;
         let at = Instant::now();
@@ -3954,7 +4135,7 @@ mod tests {
             "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl".to_owned(),
         ));
         buffers.draw(&mut shell);
-        shell.set_scroll_preferences(SMOOTH_SCROLL);
+        shell.settings.values.scroll = SMOOTH_SCROLL;
         let read_scroll_y = |shell: &Shell| read_field_edit(shell).to_focused_field(NOTES).scroll_y;
         let max_scroll_y = shell.get_view(0).get_solver().get_field_max_scroll()[1];
         assert!(max_scroll_y > 0);
@@ -3980,7 +4161,7 @@ mod tests {
     fn a_shift_press_below_the_thumb_steps_by_pages_until_the_thumb_covers_the_pointer() {
         let mut buffers = FrameBuffers::new();
         let mut shell = open_scrolled_licenses(&mut buffers);
-        shell.set_scroll_preferences(SMOOTH_SCROLL);
+        shell.settings.values.scroll = SMOOTH_SCROLL;
         let rect = shell.calculate_view_rects()[0];
         let pointer_y = rect.max_y - 40;
         let band_x = f64::from(rect.max_x - i32::from(SCROLLBAR_BAND_PX / 2));
@@ -4028,12 +4209,206 @@ mod tests {
         assert_eq!(shell.get_next_deadline(), None);
     }
 
+    #[test]
+    fn with_track_pages_a_plain_press_steps_a_page_and_a_shift_press_jumps() {
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_scrolled_licenses(&mut buffers);
+        shell.settings.values.scroll.track_pages = true;
+        let rect = shell.calculate_view_rects()[0];
+        let pointer_y = rect.max_y - 40;
+        let pointer_in_pane = pointer_y - rect.min_y;
+        let band_x = f64::from(rect.max_x - i32::from(SCROLLBAR_BAND_PX / 2));
+        shell.record_pointer(PhysicalPosition::new(band_x, f64::from(pointer_y)));
+        buffers.draw(&mut shell);
+        let page_px = shell.get_view(0).calculate_page_step_px();
+
+        press_left(&mut shell);
+        assert!(matches!(
+            shell.mode,
+            Mode::Dragging(Drag::ScrollbarTrack { .. })
+        ));
+        assert_eq!(shell.get_view(0).input.scroll_y, page_px);
+        release_left(&mut shell);
+        buffers.draw(&mut shell);
+        let thumb = shell.get_view(0).calculate_scroll_thumb().unwrap();
+        assert!(pointer_in_pane >= thumb.offset + thumb.length);
+
+        shell.record_modifiers(ModifiersState::SHIFT);
+        press_left(&mut shell);
+        assert!(matches!(shell.mode, Mode::Dragging(Drag::Scrollbar { .. })));
+        assert!(shell.get_view(0).input.scroll_y > page_px);
+    }
+
+    #[test]
+    fn a_settings_button_writes_the_file_and_rebuilds_the_pages_of_every_tab() {
+        let dir = TempDir::create("shell-settings-click");
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
+        shell.set_settings(read_temp_settings(&dir));
+        shell.render_opening_frame(1280, 800);
+        shell.apply_shell_action(OPEN_SETTINGS, 1280, 800);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let scroll_by_page = find_settings_button(shell.get_view(0), SettingsAction::ScrollByPage);
+
+        press_view_element(&mut shell, scroll_by_page.unwrap());
+        let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
+        assert_eq!(written, "scrollbar_track=page\n");
+        assert!(shell.settings.values.scroll.track_pages);
+        let settings_page = shell.get_view(0);
+        assert!(find_settings_button(settings_page, SettingsAction::ScrollByPage).is_none());
+        assert!(find_settings_button(settings_page, SettingsAction::JumpToClickedSpot).is_some());
+        let home = shell.tabs[0].views[0].get_solver();
+        assert!(
+            (0..home.elements().len())
+                .any(|index| home.get_element_text(index) == "Jump to clicked spot")
+        );
+    }
+
+    #[test]
+    fn a_focus_reads_a_changed_settings_file_and_new_crash_reports_while_the_page_is_open() {
+        let dir = TempDir::create("shell-settings-refresh");
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
+        shell.set_settings(read_temp_settings(&dir));
+        assert!(!shell.refresh_settings());
+        fs::write(dir.path.join("settings.cfg"), "wheel_lines=7\n").unwrap();
+        assert!(shell.refresh_settings());
+        assert!(matches!(
+            shell.settings.values.scroll.wheel_step,
+            WheelStep::Lines(7)
+        ));
+        let crashes = dir.path.join("crashes");
+        fs::create_dir(&crashes).unwrap();
+        fs::write(crashes.join("nak-crash-5-1.txt"), "").unwrap();
+        assert!(!shell.refresh_settings());
+        assert!(shell.settings.crashes.is_none());
+
+        shell.apply_shell_action(OPEN_SETTINGS, 1280, 800);
+        assert_eq!(shell.settings.crashes.as_ref().unwrap().count, 1);
+        fs::write(crashes.join("nak-crash-9-1.txt"), "").unwrap();
+        assert!(shell.refresh_settings());
+        let reports = shell.settings.crashes.as_ref().unwrap();
+        assert_eq!(reports.latest, crashes.join("nak-crash-9-1.txt"));
+        assert!(!shell.refresh_settings());
+    }
+
+    #[test]
+    fn a_settings_message_puts_a_warning_dot_on_the_menu_button_and_on_the_settings_item() {
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
+        let mut buffers = FrameBuffers::new();
+        shell.apply_shell_action(MENU, 1280, 800);
+        let find_dots = |shell: &Shell| -> Vec<NodeRect> {
+            let solver = &shell.shell_solver;
+            (0..solver.elements().len())
+                .filter(|&index| solver.elements()[index].bg_color == Theme::MOCHA.warning)
+                .map(|index| solver.get_node_rect(index))
+                .collect()
+        };
+        buffers.draw(&mut shell);
+        assert!(find_dots(&shell).is_empty());
+
+        shell.settings.apply_action(SettingsAction::ScrollByPage);
+        assert!(shell.settings.get_banner().is_some());
+        buffers.draw(&mut shell);
+        let dots = find_dots(&shell);
+        assert_eq!(dots.len(), 2);
+        let holders = [MENU, OPEN_SETTINGS].map(|id| find_shell_rect(&shell, id).unwrap());
+        for (dot, holder) in dots.iter().zip(holders) {
+            assert!(holder.x <= dot.x && dot.x + dot.w <= holder.x + holder.w);
+            assert!(holder.y <= dot.y && dot.y + dot.h <= holder.y + holder.h);
+        }
+    }
+
+    #[test]
+    fn each_close_last_view_choice_shows_home_first_or_closes_the_tab_and_the_last_tab_exits() {
+        let close_until_exit = |close_last_view: CloseLastView, tab_count: usize| -> Vec<String> {
+            let mut shell = Shell::new(View::from_page(HostPage::Licenses));
+            shell.settings.values.close_last_view = close_last_view;
+            for _ in 1..tab_count {
+                shell.apply_shell_action(OPEN_LICENSES, 1280, 800);
+            }
+            let mut steps = Vec::new();
+            while !shell.exit_requested && steps.len() < 5 {
+                let close = id_idx(VIEW_CLOSE_ID_NAME, shell.get_tab().active_view as u32);
+                shell.apply_shell_action(close, 1280, 800);
+                let address = shell.get_active_view().get_address();
+                steps.push(if shell.exit_requested {
+                    "exit".to_owned()
+                } else {
+                    format!("{} {address}", shell.tabs.len())
+                });
+            }
+            steps
+        };
+        let on_last_tab = CloseLastView::HomeOnLastTab;
+        let on_every_tab = CloseLastView::HomeOnEveryTab;
+        let home = "1 about:home";
+        let licenses = "1 about:licenses";
+        assert_eq!(close_until_exit(on_last_tab, 1), [home, "exit"]);
+        assert_eq!(close_until_exit(on_last_tab, 2), [licenses, home, "exit"]);
+        assert_eq!(close_until_exit(on_every_tab, 1), [home, "exit"]);
+        let every_tab_steps = ["2 about:home", licenses, home, "exit"];
+        assert_eq!(close_until_exit(on_every_tab, 2), every_tab_steps);
+        let close = CloseLastView::Close;
+        assert_eq!(close_until_exit(close, 1), ["exit"]);
+        assert_eq!(close_until_exit(close, 2), [licenses, "exit"]);
+
+        let mut shell = Shell::new(View::from_page(HostPage::Licenses));
+        shell.settings.values.close_last_view = close;
+        shell.apply_shell_action(NEW_VIEW, 1280, 800);
+        shell.apply_shell_action(id_idx(VIEW_CLOSE_ID_NAME, 1), 1280, 800);
+        assert_eq!(collect_addresses(&shell), ["about:licenses"]);
+        assert!(!shell.exit_requested);
+    }
+
+    #[test]
+    fn an_always_visible_address_bar_moves_every_view_below_it_and_reveals_nothing() {
+        let mut shell = Shell::new(View::from_page(HostPage::Licenses));
+        let mut frame = FrameBuffers::new();
+        shell.render_opening_frame(1280, 800);
+        shell.settings.values.always_shows_address_bar = true;
+        frame.draw(&mut shell);
+        let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
+        let view_top = shell.get_view(0).get_solver().get_node_rect(0).y;
+        assert_eq!(view_top, pane.min_y + i32::from(BAR_HEIGHT));
+        let address = find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).unwrap();
+        assert!(address.y >= pane.min_y && address.y < pane.min_y + i32::from(BAR_HEIGHT));
+
+        shell.record_pointer(PhysicalPosition::new(300.0, 10.0));
+        assert_eq!(shell.revealed_view, None);
+        shell.settings.values.always_shows_address_bar = false;
+        shell.record_pointer(PhysicalPosition::new(300.0, 12.0));
+        assert_eq!(shell.revealed_view, Some(0));
+    }
+
+    #[test]
+    fn a_click_on_always_visible_moves_the_settings_view_below_its_bar_in_the_same_press() {
+        let dir = TempDir::create("shell-settings-address-bar");
+        let mut shell = Shell::new(View::from_page(HostPage::Settings));
+        shell.set_settings(read_temp_settings(&dir));
+        shell.render_opening_frame(1280, 800);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
+        assert_eq!(shell.calculate_view_rects()[0].min_y, pane.min_y);
+        let settings_page = shell.get_view(0);
+        let always = find_settings_button(settings_page, SettingsAction::AlwaysShowAddressBar);
+
+        press_view_element(&mut shell, always.unwrap());
+        let below_bar = pane.min_y + i32::from(BAR_HEIGHT);
+        assert_eq!(shell.calculate_view_rects()[0].min_y, below_bar);
+        let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
+        assert_eq!(written, "address_bar=always\n");
+        buffers.draw(&mut shell);
+        assert_eq!(shell.get_view(0).get_solver().get_node_rect(0).y, below_bar);
+        assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).is_some());
+    }
+
     // Catches a page key that a focused field loses to the page, and a PageDown, Space or End that leaves the active pane where it was.
     #[test]
     fn page_keys_move_the_active_pane_and_leave_a_focused_field_alone() {
         let files = GuestFiles::write("scroll_keys", 1);
         let mut shell = open_workspace_guest(&files, "showcase");
-        shell.set_scroll_preferences(SMOOTH_SCROLL);
+        shell.settings.values.scroll = SMOOTH_SCROLL;
         let mut buffers = FrameBuffers::new();
         buffers.draw(&mut shell);
         click_view_element(&mut shell, &mut buffers, NOTES);
@@ -4045,7 +4420,7 @@ mod tests {
         assert_eq!(shell.get_view(0).input.scroll_y, 0);
 
         let mut shell = open_scrolled_licenses(&mut buffers);
-        shell.set_scroll_preferences(SMOOTH_SCROLL);
+        shell.settings.values.scroll = SMOOTH_SCROLL;
         let view = shell.get_view(0);
         let [page_px, max_scroll_y] =
             [view.calculate_page_step_px(), view.calculate_max_scroll_y()];
@@ -4066,7 +4441,7 @@ mod tests {
     fn a_tab_switch_in_the_middle_of_a_glide_brings_the_page_to_its_destination() {
         let mut buffers = FrameBuffers::new();
         let mut shell = open_scrolled_licenses(&mut buffers);
-        shell.set_scroll_preferences(SMOOTH_SCROLL);
+        shell.settings.values.scroll = SMOOTH_SCROLL;
         let notch_px = shell.calculate_wheel_px(0, 1.0) as i32;
         let mut at = Instant::now();
         assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), at));
@@ -5489,9 +5864,12 @@ l";
         let rect = shell.calculate_view_rects()[0];
         let context = shell.build_frame_context(0, rect, false, 0);
         let mut timings = FrameTimings::default();
-        let _held_job = shell
-            .get_view_mut(0)
-            .dispatch_render(context, false, &mut timings);
+        let _held_job = shell.get_view_mut(0).dispatch_render(
+            context,
+            false,
+            &SettingsState::default(),
+            &mut timings,
+        );
         for index in 0..2 {
             shell.get_view_mut(index).input.pending_click = Some(0);
         }
@@ -5560,9 +5938,12 @@ l";
         let rect = shell.calculate_view_rects()[0];
         let context = shell.build_frame_context(0, rect, false, 0);
         let mut timings = FrameTimings::default();
-        let held_job = shell
-            .get_view_mut(0)
-            .dispatch_render(context, false, &mut timings);
+        let held_job = shell.get_view_mut(0).dispatch_render(
+            context,
+            false,
+            &SettingsState::default(),
+            &mut timings,
+        );
         let mut held_job = held_job.expect("a guest View hands out a job");
         shell.get_view_mut(0).input.pending_click = Some(0);
         held_job.run();
@@ -5921,9 +6302,12 @@ l";
         let rect = shell.calculate_view_rects()[0];
         let context = shell.build_frame_context(0, rect, false, 0);
         let mut timings = FrameTimings::default();
-        let _held_job = shell
-            .get_view_mut(0)
-            .dispatch_render(context, true, &mut timings);
+        let _held_job = shell.get_view_mut(0).dispatch_render(
+            context,
+            true,
+            &SettingsState::default(),
+            &mut timings,
+        );
         shell.awaits_opening_frames = true;
         shell.set_render_deadline(Some(Duration::ZERO));
         buffers.draw(&mut shell);
@@ -6007,9 +6391,12 @@ l";
         let rect = shell.calculate_view_rects()[1];
         let context = shell.build_frame_context(1, rect, false, 0);
         let mut timings = FrameTimings::default();
-        let _held_job = shell
-            .get_view_mut(1)
-            .dispatch_render(context, true, &mut timings);
+        let _held_job = shell.get_view_mut(1).dispatch_render(
+            context,
+            true,
+            &SettingsState::default(),
+            &mut timings,
+        );
         shell.awaits_opening_frames = true;
         let [waited, frame, period] = [5_000, 6_000, 16_667].map(Duration::from_micros);
         shell.set_render_deadline(Some(waited));
@@ -6707,6 +7094,20 @@ l";
             .find(|element| (element.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0)
             .expect("the showcase shows its progress bar")
             .width
+    }
+
+    fn read_temp_settings(dir: &TempDir) -> SettingsState {
+        let data_dir = DataDir {
+            path: dir.path.clone(),
+            source: "--data-dir",
+        };
+        SettingsState::read(Settings::default(), Some(data_dir))
+    }
+
+    fn find_settings_button(view: &View, action: SettingsAction) -> Option<u64> {
+        (view.get_solver().elements().iter())
+            .map(|element| element.id)
+            .find(|&id| find_settings_action(id) == Some(action))
     }
 
     fn find_shell_rect(shell: &Shell, id: u64) -> Option<NodeRect> {

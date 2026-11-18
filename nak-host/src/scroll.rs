@@ -92,6 +92,7 @@ impl Glide {
 pub struct ScrollPreferences {
     pub is_smooth: bool,
     pub wheel_step: WheelStep,
+    pub track_pages: bool,
 }
 
 impl Default for ScrollPreferences {
@@ -99,6 +100,7 @@ impl Default for ScrollPreferences {
         Self {
             is_smooth: false,
             wheel_step: WheelStep::Lines(DEFAULT_WHEEL_LINES),
+            track_pages: false,
         }
     }
 }

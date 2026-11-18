@@ -4,6 +4,7 @@
 
 use core::fmt::{self, Write};
 use core::hint::cold_path;
+use core::iter;
 use core::mem;
 use core::ops::{ControlFlow, Range};
 
@@ -234,6 +235,16 @@ pub struct NodeRect {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+}
+
+impl NodeRect {
+    fn calculate_distance_squared(self, x: i32, y: i32) -> u128 {
+        let [x, y] = [x, y].map(i64::from);
+        let [left, top, w, h] = [self.x, self.y, self.w, self.h].map(i64::from);
+        let dx = u128::from((left - x).max(x + 1 - left - w).max(0).unsigned_abs());
+        let dy = u128::from((top - y).max(y + 1 - top - h).max(0).unsigned_abs());
+        dx * dx + dy * dy
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -788,53 +799,40 @@ impl LayoutSolver {
         if !extends_selection && self.is_no_select_at(mouse_x, mouse_y) {
             return None;
         }
+        let index = self.find_selectable_text_at(mouse_x, mouse_y, atlas)?;
         let mouse_x = i64::from(mouse_x);
         let mouse_y = i64::from(mouse_y);
         let mut hit_on_line = None;
         let mut last_line_end = None;
         let mut first_line_start = None;
-        for i in self.visible_indices.iter().map(|&index| index as usize) {
-            if !self.is_element_selectable(i) {
-                continue;
+        self.for_each_visible_element_line(index, atlas, |line| {
+            first_line_start.get_or_insert(line.byte_offset);
+            let bottom_y = line.top_y + line.line_h;
+            if mouse_y >= line.top_y && mouse_y < bottom_y {
+                let line_x = clamp_to_i32(mouse_x - line.start_x);
+                let offset = find_nearest_char_boundary(
+                    atlas,
+                    line.text,
+                    line.font_size,
+                    line_x,
+                    picks_glyph_cell,
+                );
+                hit_on_line = Some(line.byte_offset + offset);
+            } else if mouse_y >= bottom_y {
+                last_line_end = Some(line.byte_offset + line.text.len());
             }
-            self.for_each_visible_element_line(i, atlas, |line| {
-                first_line_start.get_or_insert(TextPos {
-                    element_index: i,
-                    byte_offset: line.byte_offset,
-                });
-                let bottom_y = line.top_y + line.line_h;
-                if mouse_y >= line.top_y && mouse_y < bottom_y {
-                    if hit_on_line.is_none() || mouse_x >= line.start_x {
-                        let line_x = clamp_to_i32(mouse_x - line.start_x);
-                        let offset = find_nearest_char_boundary(
-                            atlas,
-                            line.text,
-                            line.font_size,
-                            line_x,
-                            picks_glyph_cell,
-                        );
-                        hit_on_line = Some(TextPos {
-                            element_index: i,
-                            byte_offset: line.byte_offset + offset,
-                        });
-                    }
-                } else if mouse_y >= bottom_y {
-                    last_line_end = Some(TextPos {
-                        element_index: i,
-                        byte_offset: line.byte_offset + line.text.len(),
-                    });
-                }
-            });
-        }
-        let is_on_line = hit_on_line.is_some();
-        let pos = if extends_selection {
+        });
+        let byte_offset = if extends_selection {
             hit_on_line.or(last_line_end).or(first_line_start)
         } else {
             hit_on_line
         };
         Some(TextHit {
-            pos: pos?,
-            is_on_line,
+            pos: TextPos {
+                element_index: index,
+                byte_offset: byte_offset?,
+            },
+            is_on_line: hit_on_line.is_some(),
         })
     }
 
@@ -983,6 +981,114 @@ impl LayoutSolver {
             .rev()
             .map(|&index| index as usize)
             .find(|&index| is_hit(index, &solved_nodes[index]))
+    }
+
+    fn find_selectable_text_at(
+        &self,
+        mouse_x: i32,
+        mouse_y: i32,
+        atlas: &impl FontAtlas,
+    ) -> Option<usize> {
+        let visible = &self.visible_indices;
+        let empty = HitTreeNode {
+            is_text: false,
+            first_child: None,
+            next_sibling: None,
+            nearest_text_distance: u128::MAX,
+        };
+        let mut nodes = vec![empty; visible.len()];
+        for position in (0..visible.len()).rev() {
+            let index = visible[position] as usize;
+            if self.is_element_selectable(index) && self.has_visible_line(index, atlas) {
+                nodes[position].is_text = true;
+                nodes[position].nearest_text_distance = self
+                    .get_node_rect(index)
+                    .calculate_distance_squared(mouse_x, mouse_y);
+            }
+            let node = nodes[position];
+            if !node.holds_text() {
+                continue;
+            }
+            let Some(parent) = self.find_parent_position(position) else {
+                continue;
+            };
+            nodes[position].next_sibling = nodes[parent].first_child;
+            nodes[parent].first_child = Some(position as u32);
+            nodes[parent].nearest_text_distance = nodes[parent]
+                .nearest_text_distance
+                .min(node.nearest_text_distance);
+        }
+        let start = self.find_topmost_visible(|index, node| {
+            let elem = &self.frame.elements[index];
+            let is_filled =
+                (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 || (elem.bg_color & 0xFF) != 0;
+            (elem.id != 0 || elem.text_len > 0 || is_filled)
+                && node.clip_rect.contains(mouse_x, mouse_y)
+        });
+        let mut position = start
+            .and_then(|index| visible.binary_search(&(index as u32)).ok())
+            .unwrap_or(0);
+        while !nodes.get(position)?.holds_text() {
+            position = self.find_parent_position(position)?;
+        }
+        while !nodes[position].is_text {
+            position = self.find_child_for_pointer(&nodes, position, mouse_x, mouse_y)?;
+        }
+        Some(visible[position] as usize)
+    }
+
+    fn find_child_for_pointer(
+        &self,
+        nodes: &[HitTreeNode],
+        parent: usize,
+        mouse_x: i32,
+        mouse_y: i32,
+    ) -> Option<usize> {
+        let children = || {
+            iter::successors(nodes[parent].first_child, |&child| {
+                nodes[child as usize].next_sibling
+            })
+            .map(|child| child as usize)
+        };
+        let element_of = |position: usize| self.visible_indices[position] as usize;
+        let node_of = |position: usize| &self.get_solved_nodes()[element_of(position)];
+        let flags_of = |position: usize| self.frame.elements[element_of(position)].layout_flags;
+        let in_flow = || children().filter(|&child| (flags_of(child) & LAYOUT_OVERLAY) == 0);
+        let top = |child: usize| node_of(child).y;
+        let Some(line) = in_flow()
+            .filter(|&child| top(child) <= i64::from(mouse_y))
+            .max_by_key(|&child| top(child))
+            .or_else(|| in_flow().min_by_key(|&child| top(child)))
+        else {
+            return children().min_by_key(|&child| nodes[child].nearest_text_distance);
+        };
+        let flags = flags_of(parent);
+        if (flags & LAYOUT_ROW) == 0 {
+            return Some(line);
+        }
+        let is_masonry = (flags & MASONRY_FLAGS) == MASONRY_FLAGS;
+        let line_node = node_of(line);
+        let distance = |child: usize| {
+            self.get_node_rect(element_of(child))
+                .calculate_distance_squared(mouse_x, mouse_y)
+        };
+        in_flow()
+            .filter(|&child| {
+                let node = node_of(child);
+                is_masonry || (node.y < line_node.y + line_node.h && line_node.y < node.y + node.h)
+            })
+            .min_by_key(|&child| distance(child))
+    }
+
+    fn find_parent_position(&self, position: usize) -> Option<usize> {
+        let parent = self.frame.elements[self.visible_indices[position] as usize].parent_idx;
+        self.visible_indices[..position].binary_search(&parent).ok()
+    }
+
+    fn has_visible_line(&self, index: usize, atlas: &impl FontAtlas) -> bool {
+        let mut has_line = false;
+        self.for_each_visible_element_line(index, atlas, |_| has_line = true);
+        has_line
     }
 
     fn find_field_index(&self, id: u64) -> Option<usize> {
@@ -2166,6 +2272,20 @@ struct ElementLine<'a> {
     font_size: u16,
 }
 
+#[derive(Copy, Clone)]
+struct HitTreeNode {
+    is_text: bool,
+    first_child: Option<u32>,
+    next_sibling: Option<u32>,
+    nearest_text_distance: u128,
+}
+
+impl HitTreeNode {
+    fn holds_text(self) -> bool {
+        self.is_text || self.first_child.is_some()
+    }
+}
+
 #[derive(Copy, Clone, Default)]
 struct SolvedField {
     index: usize,
@@ -2827,6 +2947,22 @@ pub(crate) mod tests {
     fn find_element(solver: &LayoutSolver, id: u64) -> usize {
         let elements = solver.elements();
         elements.iter().position(|elem| elem.id == id).unwrap()
+    }
+
+    fn find_text_hit(
+        solver: &LayoutSolver,
+        [mouse_x, mouse_y]: [i32; 2],
+        extends_selection: bool,
+    ) -> Option<(&str, usize)> {
+        let hit = solver.hit_test_text_pos(
+            mouse_x,
+            mouse_y,
+            extends_selection,
+            false,
+            &DeterministicAtlas,
+        )?;
+        let text = solver.get_element_text(hit.pos.element_index);
+        Some((text, hit.pos.byte_offset))
     }
 
     fn assert_solves_like_a_new_solver(
@@ -4446,6 +4582,89 @@ pub(crate) mod tests {
                 .all(|prim| prim.bg_color != SELECTION_COLOR)
         );
         assert_eq!(solver.collect_selected_text(stale), None);
+    }
+
+    // Catches a drag through the empty space of a card that jumps to a text of the card beside it at the same height, a press there that starts a selection in that card, a drag between cards or past the last one that lands in another column, a transparent overlay or a hollow frame with a text that keeps a drag away from the text under it, an `overlay_at` box that reaches back to the corner of its parent and wins over the pane under the pointer, a text whose lines the clip hides that takes the hit from the visible text before it, and a drag past the short last row of a grid that jumps back to the row above.
+    #[test]
+    fn a_text_hit_resolves_inside_the_box_under_the_pointer() {
+        let style = Style::new().font(10).text_color(HOST_TEXT_COLOR);
+        let card = Style::new().col().w(60).gap(8).bg(PAINT_REST_BG);
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().row().gap(12), |ui| {
+            ui.container(card, |ui| {
+                ui.node(Style::new().h(2));
+                ui.text(style, "left");
+            });
+            ui.container(card, |ui| {
+                ui.text(style, "mid");
+            });
+            ui.container(card, |ui| {
+                ui.text(style, "top");
+                ui.text(style, "low");
+            });
+        });
+        solve_painted(&mut solver, NO_POINTER, 0);
+        assert_eq!(find_text_hit(&solver, [150, 16], true), Some(("top", 3)));
+        assert_eq!(find_text_hit(&solver, [150, 16], false), None);
+        assert_eq!(find_text_hit(&solver, [140, 5], true), Some(("top", 0)));
+        assert_eq!(find_text_hit(&solver, [250, 16], true), Some(("top", 3)));
+
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            ui.node(Style::new().h(30));
+            ui.text(style, "page");
+            let frame = Style::new().overlay().w(200).h(100).border(PAINT_BORDER, 1);
+            ui.container(frame, |ui| {
+                ui.text(style, "fps");
+            });
+        });
+        solve_painted(&mut solver, NO_POINTER, 0);
+        assert_eq!(find_text_hit(&solver, [5, 35], false), Some(("page", 1)));
+        assert_eq!(find_text_hit(&solver, [100, 60], true), Some(("page", 4)));
+
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            ui.overlay_at(0, 0, |ui| {
+                ui.container(Style::new().col().w(100).h(50), |ui| {
+                    ui.text(style, "left");
+                });
+            });
+            ui.overlay_at(100, 0, |ui| {
+                ui.container(Style::new().col().w(100).h(100), |ui| {
+                    ui.text(style, "right");
+                });
+            });
+        });
+        solve_painted(&mut solver, NO_POINTER, 0);
+        assert_eq!(find_text_hit(&solver, [20, 60], true), Some(("left", 4)));
+
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            ui.container(Style::new().col().h(30), |ui| {
+                ui.text(style, "head");
+                ui.text(style.pad(20), "tail");
+            });
+        });
+        solve_painted(&mut solver, NO_POINTER, 0);
+        assert_eq!(find_text_hit(&solver, [5, 25], true), Some(("head", 4)));
+        assert_eq!(find_text_hit(&solver, [5, 25], false), None);
+        assert_eq!(find_text_hit(&solver, [5, 40], true), Some(("head", 4)));
+
+        let tile = Style::new().col().w(60).h(40).bg(PAINT_REST_BG);
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            ui.container(Style::new().row().wrap().w(210).gap(12), |ui| {
+                for text in ["c0", "c1", "c2", "c3"] {
+                    ui.container(tile, |ui| {
+                        ui.text(style, text);
+                    });
+                }
+            });
+        });
+        solve_painted(&mut solver, NO_POINTER, 0);
+        assert_eq!(find_text_hit(&solver, [160, 60], true), Some(("c3", 2)));
+        assert_eq!(find_text_hit(&solver, [160, 110], true), Some(("c3", 2)));
     }
 
     // Catches a field whose long text widens the row it expands in, an empty field with no height, a caret left outside the box at the end of a long text, glyphs or a caret painted over the padding, a press on the padding that misses the field, and a solve into an empty slice that drops the scroll of the field.

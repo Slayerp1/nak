@@ -15,21 +15,27 @@ fn read_exe_path() -> Result<String, String> {
 
 #[cfg(windows)]
 mod os {
+    use std::path::Path;
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
         HKEY_CURRENT_USER, REG_SZ, RegDeleteTreeW, RegSetKeyValueW,
     };
-    use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+    use windows_sys::Win32::UI::Shell::{
+        SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify,
+    };
 
     use super::read_exe_path;
 
     const EXTENSION_KEY: &str = "Software\\Classes\\.nak";
     const FILE_TYPE_KEY: &str = "Software\\Classes\\nak.file";
     const SCHEME_KEY: &str = "Software\\Classes\\nak";
+    const APPLICATIONS_KEY: &str = "Software\\Classes\\Applications";
     const FILE_TYPE_NAME: &str = "nak.file";
     const FILE_TYPE_DESCRIPTION: &str = "NAK application";
+    const APP_NAME: &str = "NAK";
+    const FRIENDLY_APP_VALUE_NAME: &str = "FriendlyAppName";
     const SCHEME_DESCRIPTION: &str = "URL:nak";
     const URL_PROTOCOL_VALUE_NAME: &str = "URL Protocol";
     const DEFAULT_VALUE_NAME: &str = "";
@@ -39,8 +45,18 @@ mod os {
     pub fn register() -> Result<(), String> {
         let exe = read_exe_path()?;
         write_value(EXTENSION_KEY, DEFAULT_VALUE_NAME, FILE_TYPE_NAME)?;
+        write_value(
+            &format!("{EXTENSION_KEY}\\OpenWithProgids"),
+            FILE_TYPE_NAME,
+            "",
+        )?;
         write_value(FILE_TYPE_KEY, DEFAULT_VALUE_NAME, FILE_TYPE_DESCRIPTION)?;
         write_opener(FILE_TYPE_KEY, &exe, FILE_ICON_INDEX)?;
+        // Explorer pins UserChoice to Applications\nak.exe when the user first picked nak.exe in Open With, so that key gets the file icon and sentinel too
+        if let Some(application_key) = build_application_key(&exe) {
+            write_value(&application_key, FRIENDLY_APP_VALUE_NAME, APP_NAME)?;
+            write_opener(&application_key, &exe, FILE_ICON_INDEX)?;
+        }
         write_value(SCHEME_KEY, DEFAULT_VALUE_NAME, SCHEME_DESCRIPTION)?;
         write_value(SCHEME_KEY, URL_PROTOCOL_VALUE_NAME, "")?;
         write_opener(SCHEME_KEY, &exe, APP_ICON_INDEX)?;
@@ -49,8 +65,14 @@ mod os {
     }
 
     pub fn unregister() -> Result<(), String> {
+        let application_key = read_exe_path()
+            .ok()
+            .and_then(|exe| build_application_key(&exe));
         let mut has_removed = false;
-        for key in [EXTENSION_KEY, FILE_TYPE_KEY, SCHEME_KEY] {
+        for key in [EXTENSION_KEY, FILE_TYPE_KEY, SCHEME_KEY]
+            .into_iter()
+            .chain(application_key.as_deref())
+        {
             let wide_key = encode_wide(key);
             // @SAFETY The key name is a NUL terminated UTF 16 buffer that outlives the call
             let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide_key.as_ptr()) };
@@ -68,6 +90,11 @@ mod os {
             notify_shell();
         }
         Ok(())
+    }
+
+    fn build_application_key(exe: &str) -> Option<String> {
+        let name = Path::new(exe).file_name()?.to_str()?;
+        Some(format!("{APPLICATIONS_KEY}\\{name}"))
     }
 
     fn write_opener(key: &str, exe: &str, icon_index: u32) -> Result<(), String> {
@@ -110,7 +137,7 @@ mod os {
         unsafe {
             SHChangeNotify(
                 SHCNE_ASSOCCHANGED as i32,
-                SHCNF_IDLIST,
+                SHCNF_IDLIST | SHCNF_FLUSH,
                 ptr::null(),
                 ptr::null(),
             )

@@ -8,6 +8,7 @@ pub mod os_startup;
 pub mod pages;
 pub mod renderer;
 pub mod sandbox;
+pub mod scroll;
 pub mod shell;
 pub mod symbols;
 pub mod text_edit;
@@ -76,7 +77,7 @@ fn run(options: Options, has_display_filter: bool, mut timer: StartupTimer) -> R
             None => Ok(GuestAddress::File(PathBuf::from(arg))),
         })
         .transpose()?;
-    let shell = match address {
+    let mut shell = match address {
         None => Shell::new(View::from_page(HostPage::Home)),
         Some(GuestAddress::File(path)) => Shell::new(open_guest(&path, &mut timer)?),
         Some(GuestAddress::Remote(remote)) => Shell::open_remote(remote),
@@ -105,6 +106,7 @@ fn run(options: Options, has_display_filter: bool, mut timer: StartupTimer) -> R
             return Err(format!("cannot open the event loop: {error}"));
         }
     };
+    shell.set_scroll_preferences(os_startup::read_scroll_preferences());
     shell.install_wake(event_loop.create_proxy());
     let mut app = App::new(
         shell,

@@ -55,11 +55,14 @@ const SHORTCUT_GROUPS: [ShortcutGroup; 4] = [
     ShortcutGroup {
         title: "Page",
         shortcuts: &[
-            ("Ctrl+L",          "Focus address bar"),
-            ("Alt+Enter",       "Open address in new tab"),
-            ("Shift+Alt+Enter", "Open address in new view"),
-            ("F5 or Ctrl+R",    "Reload view"),
-            ("F12",             "Toggle DevTools"),
+            ("Ctrl+L",            "Focus address bar"),
+            ("Alt+Enter",         "Open address in new tab"),
+            ("Shift+Alt+Enter",   "Open address in new view"),
+            ("F5 or Ctrl+R",      "Reload view"),
+            ("F12",               "Toggle DevTools"),
+            ("PgUp/PgDn",         "Scroll by page, also Space"),
+            ("Home/End",          "Scroll to top or bottom"),
+            ("Shift+click track", "Scroll by page toward pointer"),
         ],
     },
 ];

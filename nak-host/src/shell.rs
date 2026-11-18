@@ -25,6 +25,7 @@ use crate::layout::{
 use crate::os_startup::{read_clipboard, write_clipboard};
 use crate::pages::HostPage;
 use crate::renderer::FrameSlot;
+use crate::scroll::{Glide, ScrollPreferences, WheelStep};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
 use crate::view::{BarReveal, FrameTimings, Guest, RenderJob, View, calculate_elapsed_us};
 use capture::Capture;
@@ -88,6 +89,9 @@ const AUTOSCROLL_RING_PX: u16 = 22;
 const AUTOSCROLL_DOT_PX: u16 = 4;
 const SCROLL_FONT_PX: u16 = 16;
 const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
+const SWIPE_WINDOW: Duration = Duration::from_millis(80);
+const TRACK_REPEAT_DELAY: Duration = Duration::from_millis(350);
+const TRACK_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
 const SHELL_PRIMITIVES: usize = 16384;
 const RENDER_DEADLINE_MARGIN: Duration = Duration::from_millis(1);
 const HELD_REPLACE_RATIO: f64 = 1.5;
@@ -177,8 +181,11 @@ pub struct Shell {
     clicks                : Option<ClickSeries>,
     auto_scrolled_at      : Option<Instant>,
     has_auto_scrolled     : bool,
+    glided_at             : Option<Instant>,
     divider_stepped_at    : Option<Instant>,
     scroll_line_px        : f32,
+    scroll_preferences    : ScrollPreferences,
+    fractional_wheel_at   : Option<Instant>,
     load_sender           : Sender<LoadResult>,
     loads                 : Receiver<LoadResult>,
     wake                  : WakeProxy,
@@ -224,8 +231,11 @@ impl Shell {
             clicks: None,
             auto_scrolled_at: None,
             has_auto_scrolled: false,
+            glided_at: None,
             divider_stepped_at: None,
             scroll_line_px: BakedAtlas.line_height(SCROLL_FONT_PX) as f32,
+            scroll_preferences: ScrollPreferences::default(),
+            fractional_wheel_at: None,
             load_sender,
             loads,
             workers: RenderWorkers::new(Arc::clone(&wake)),
@@ -252,6 +262,10 @@ impl Shell {
 
     pub fn set_render_deadline(&mut self, deadline: Option<Duration>) {
         self.render_deadline = deadline;
+    }
+
+    pub fn set_scroll_preferences(&mut self, preferences: ScrollPreferences) {
+        self.scroll_preferences = preferences;
     }
 
     // @PERF Only a frame that adopted a job sets the deadline, because a frame that drew from the solve cache has almost no rest and would hand a guest with a heavy solve a deadline it misses every second frame
@@ -311,6 +325,7 @@ impl Shell {
         let clock_us = self.calculate_clock_us(Instant::now());
         self.has_auto_scrolled
             || self.has_auto_scroll_room()
+            || self.has_active_glide()
             || (0..self.get_tab().views.len()).any(|index| {
                 let view = self.get_view(index);
                 view.has_returned_job()
@@ -323,6 +338,7 @@ impl Shell {
     pub fn paces_redraw(&self) -> bool {
         self.has_auto_scrolled
             || self.has_auto_scroll_room()
+            || self.has_active_glide()
             || (0..self.get_tab().views.len())
                 .any(|index| self.get_view(index).is_animating() || self.has_unsent_input(index))
     }
@@ -374,8 +390,23 @@ impl Shell {
             view.place_field_caret(mouse_x, mouse_y, None);
             view.scroll_field_by(delta_px)
         } else {
+            view.input.glide = Glide::default();
             view.scroll_by(delta_px)
         };
+    }
+
+    pub fn step_scroll_glides(&mut self, now: Instant) {
+        if !self.has_active_glide() {
+            self.glided_at = None;
+            return;
+        }
+        let elapsed = self.glided_at.map_or(Duration::ZERO, |previous| {
+            now.duration_since(previous).min(MAX_AUTO_SCROLL_STEP)
+        });
+        for view in &mut self.get_tab_mut().views {
+            view.step_glides(elapsed);
+        }
+        self.glided_at = Some(now);
     }
 
     pub fn render_frame(&mut self, slot: &mut FrameSlot<'_>) -> ShellFrame {
@@ -604,7 +635,7 @@ impl Shell {
         match (button, is_pressed) {
             (MouseButton::Left, true) => {
                 let unit = self.record_click(now);
-                self.press_left_button(unit, window_w, window_h);
+                self.press_left_button(unit, now, window_w, window_h);
                 true
             }
             (MouseButton::Left, false) => self.end_drag() || was_pressed,
@@ -626,7 +657,8 @@ impl Shell {
         self.modifiers = modifiers;
     }
 
-    pub fn scroll(&mut self, delta: MouseScrollDelta) -> bool {
+    // A whole LineDelta inside SWIPE_WINDOW of a fractional one belongs to the same touchpad swipe, because a quick swipe on Windows also sends packets of whole lines
+    pub fn scroll(&mut self, delta: MouseScrollDelta, now: Instant) -> bool {
         if let Mode::Captured(capture) = &mut self.mode {
             return capture.record_wheel(delta, SCROLL_LINES_PER_NOTCH * self.scroll_line_px);
         }
@@ -640,21 +672,41 @@ impl Shell {
         else {
             return false;
         };
-        let line_px = self.scroll_line_px;
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        let view = self.get_view_mut(index);
-        let delta_px = match delta {
+        let (wheel_px, is_notch) = match delta {
             MouseScrollDelta::LineDelta(_, lines) => {
-                (lines * SCROLL_LINES_PER_NOTCH * line_px) as i32
+                let is_fractional = lines.fract() != 0.0;
+                let is_swipe = is_fractional
+                    || self
+                        .fractional_wheel_at
+                        .is_some_and(|at| now.duration_since(at) < SWIPE_WINDOW);
+                if is_fractional {
+                    self.fractional_wheel_at = Some(now);
+                }
+                (self.calculate_wheel_px(index, lines), !is_swipe)
             }
-            MouseScrollDelta::PixelDelta(position) => {
-                view.input.scroll_remainder += position.y;
-                let whole = view.input.scroll_remainder.trunc();
-                view.input.scroll_remainder -= whole;
-                whole as i32
-            }
+            MouseScrollDelta::PixelDelta(position) => (position.y, false),
         };
-        view.scroll_field(delta_px, mouse_x, mouse_y) || view.scroll_by(delta_px)
+        let delta_px = if is_notch {
+            wheel_px as i32
+        } else {
+            let input = &mut self.get_view_mut(index).input;
+            input.scroll_remainder += wheel_px;
+            let whole = input.scroll_remainder.trunc();
+            input.scroll_remainder -= whole;
+            whole as i32
+        };
+        if delta_px == 0 {
+            return false;
+        }
+        if is_notch && self.scroll_preferences.is_smooth {
+            self.start_glide_clock(now);
+            return self
+                .get_view_mut(index)
+                .glide_by_wheel(delta_px, mouse_x, mouse_y);
+        }
+        self.get_view_mut(index)
+            .scroll_by_wheel(delta_px, mouse_x, mouse_y)
     }
 
     pub fn apply_key_press(&mut self, event: &KeyEvent, window_w: u32, window_h: u32) -> bool {
@@ -719,7 +771,7 @@ impl Shell {
         let extends_selection = self.modifiers.shift_key();
         self.edit_focused_text(|edit| {
             Self::apply_text_key(edit, event, is_shortcut, extends_selection)
-        })
+        }) || self.apply_scroll_key(&event.logical_key, Instant::now())
     }
 
     pub fn apply_key_release(&mut self, event: &KeyEvent) -> bool {
@@ -763,6 +815,7 @@ impl Shell {
             .and_then(|capture| capture.escape_deadline);
         let released =
             escape_deadline.is_some_and(|deadline| now >= deadline) && self.release_capture();
+        let track_stepped = self.advance_scrollbar_track(now);
         let mut bar_closed = false;
         for index in 0..self.get_tab().views.len() {
             let is_pointer_in_bar = self.is_pointer_in_bar(index);
@@ -780,13 +833,17 @@ impl Shell {
                 BarReveal::None | BarReveal::Until(_) => {}
             }
         }
-        released || bar_closed || redraw_passed
+        released || track_stepped || bar_closed || redraw_passed
     }
 
     pub fn get_next_deadline(&self) -> Option<Instant> {
         let escape_deadline = self
             .get_capture()
             .and_then(|capture| capture.escape_deadline);
+        let track_step = match self.mode {
+            Mode::Dragging(Drag::ScrollbarTrack { next_step_at, .. }) => next_step_at,
+            _ => None,
+        };
         let bar_deadlines = self
             .get_tab()
             .views
@@ -805,6 +862,7 @@ impl Shell {
             });
         escape_deadline
             .into_iter()
+            .chain(track_step)
             .chain(bar_deadlines)
             .chain(redraw_wakes)
             .min()
@@ -1224,6 +1282,60 @@ impl Shell {
         f64::from(distance.signum()) * speed
     }
 
+    fn has_active_glide(&self) -> bool {
+        self.get_tab().views.iter().any(View::has_glide)
+    }
+
+    // The clock of the glides starts at the input that starts the first of them, so its first frame already moves
+    fn start_glide_clock(&mut self, now: Instant) {
+        if !self.has_active_glide() {
+            self.glided_at = Some(now);
+        }
+    }
+
+    fn calculate_wheel_px(&self, index: usize, lines: f32) -> f64 {
+        let notch_px = match self.scroll_preferences.wheel_step {
+            WheelStep::Lines(count) => f64::from(count) * f64::from(self.scroll_line_px),
+            WheelStep::Page => f64::from(self.get_view(index).calculate_page_step_px()),
+        };
+        f64::from(lines) * notch_px
+    }
+
+    fn apply_scroll_key(&mut self, key: &Key, now: Instant) -> bool {
+        let modifiers = self.modifiers;
+        let view = self.get_active_view();
+        if self.get_address_edit().is_some()
+            || view.input.field_edit.is_some()
+            || modifiers.control_key()
+            || modifiers.alt_key()
+        {
+            return false;
+        }
+        let line_px = self.scroll_line_px as i32;
+        let page_px = view.calculate_page_step_px();
+        let delta_px = match key {
+            Key::Named(NamedKey::ArrowUp) => line_px,
+            Key::Named(NamedKey::ArrowDown) => -line_px,
+            Key::Named(NamedKey::PageUp) => page_px,
+            Key::Named(NamedKey::Space) if modifiers.shift_key() => page_px,
+            Key::Named(NamedKey::PageDown | NamedKey::Space) => -page_px,
+            Key::Named(NamedKey::Home | NamedKey::End) => 0,
+            _ => return false,
+        };
+        let glides = self.scroll_preferences.is_smooth;
+        if glides {
+            self.start_glide_clock(now);
+        }
+        let index = self.get_tab().active_view;
+        let view = self.get_view_mut(index);
+        match key {
+            Key::Named(NamedKey::Home) => view.scroll_page_to(0, glides),
+            Key::Named(NamedKey::End) => view.scroll_page_to(i32::MAX, glides),
+            _ if glides => view.glide_by(delta_px),
+            _ => view.scroll_by(delta_px),
+        }
+    }
+
     fn calculate_edge_scroll_speed(&self, index: usize) -> f64 {
         let rect = self.calculate_view_rects()[index];
         let mouse_y = i32::from(self.input.mouse_y);
@@ -1384,7 +1496,9 @@ impl Shell {
             _ => self.shell_hot_id,
         };
         let scrolled_view = match self.mode {
-            Mode::Dragging(Drag::Scrollbar { view_index, .. }) => Some(view_index),
+            Mode::Dragging(
+                Drag::Scrollbar { view_index, .. } | Drag::ScrollbarTrack { view_index, .. },
+            ) => Some(view_index),
             Mode::Dragging(_)
             | Mode::EditingAddress {
                 is_dragging: true, ..
@@ -1594,7 +1708,7 @@ impl Shell {
         unit
     }
 
-    fn press_left_button(&mut self, unit: TextUnit, window_w: u32, window_h: u32) {
+    fn press_left_button(&mut self, unit: TextUnit, now: Instant, window_w: u32, window_h: u32) {
         let shell_hot_id = self.find_shell_hot_id();
         self.dismiss_on_press(shell_hot_id);
         if DIVIDERS.contains(&shell_hot_id) {
@@ -1606,7 +1720,7 @@ impl Shell {
             return;
         }
         if let Some(view_index) = self.find_view_index(SCROLLBAR_ID_NAME, shell_hot_id) {
-            self.start_scrollbar_drag(view_index);
+            self.start_scrollbar_drag(view_index, now);
             return;
         }
         if shell_hot_id == 0 {
@@ -1689,6 +1803,7 @@ impl Shell {
             origin: [self.input.mouse_x, self.input.mouse_y],
             moved_past_deadzone: false,
         });
+        self.get_view_mut(index).input.glide = Glide::default();
         true
     }
 
@@ -1794,24 +1909,63 @@ impl Shell {
         Some(self.get_tab_mut().step_divider(body, direction))
     }
 
-    fn start_scrollbar_drag(&mut self, view_index: usize) {
+    fn start_scrollbar_drag(&mut self, view_index: usize, now: Instant) {
         let Some(thumb) = self.get_view(view_index).calculate_scroll_thumb() else {
             return;
         };
         let start_y = i32::from(self.input.mouse_y);
         let pointer = start_y - self.calculate_view_rects()[view_index].min_y;
-        let view = self.get_view_mut(view_index);
-        if !(thumb.offset..thumb.offset + thumb.length).contains(&pointer) {
-            let scroll_y = view.input.scroll_y;
-            view.drag_scroll_thumb(scroll_y, pointer - thumb.offset - thumb.length / 2);
+        let is_on_thumb = (thumb.offset..thumb.offset + thumb.length).contains(&pointer);
+        if !is_on_thumb && self.modifiers.shift_key() {
+            let has_stepped = self.step_scrollbar_track(view_index, now);
+            self.mode = Mode::Dragging(Drag::ScrollbarTrack {
+                view_index,
+                next_step_at: has_stepped.then_some(now + TRACK_REPEAT_DELAY),
+            });
+        } else {
+            let view = self.get_view_mut(view_index);
+            view.input.glide = Glide::default();
+            if !is_on_thumb {
+                let scroll_y = view.input.scroll_y;
+                view.drag_scroll_thumb(scroll_y, pointer - thumb.offset - thumb.length / 2);
+            }
+            let start_scroll_y = view.input.scroll_y;
+            self.mode = Mode::Dragging(Drag::Scrollbar {
+                view_index,
+                start_y,
+                start_scroll_y,
+            });
         }
-        let start_scroll_y = view.input.scroll_y;
-        self.mode = Mode::Dragging(Drag::Scrollbar {
-            view_index,
-            start_y,
-            start_scroll_y,
-        });
         self.activate_view(view_index);
+    }
+
+    fn step_scrollbar_track(&mut self, view_index: usize, now: Instant) -> bool {
+        let pane_y = self.calculate_view_rects()[view_index].min_y;
+        let pointer_y = i32::from(self.input.mouse_y) - pane_y;
+        let glides = self.scroll_preferences.is_smooth;
+        if glides {
+            self.start_glide_clock(now);
+        }
+        let view = self.get_tab_mut().views.get_mut(view_index);
+        view.is_some_and(|view| view.step_track_page(pointer_y, glides))
+    }
+
+    fn advance_scrollbar_track(&mut self, now: Instant) -> bool {
+        let Mode::Dragging(Drag::ScrollbarTrack {
+            view_index,
+            next_step_at: Some(step_at),
+        }) = self.mode
+        else {
+            return false;
+        };
+        if now < step_at {
+            return false;
+        }
+        let has_stepped = self.step_scrollbar_track(view_index, now);
+        if let Mode::Dragging(Drag::ScrollbarTrack { next_step_at, .. }) = &mut self.mode {
+            *next_step_at = has_stepped.then_some(now + TRACK_REPEAT_INTERVAL);
+        }
+        has_stepped
     }
 
     fn move_scroll_thumb(&mut self, view_index: usize, start_y: i32, start_scroll_y: i32) -> bool {
@@ -1886,8 +2040,12 @@ impl Shell {
         }
     }
 
+    // @INVARIANT A tab that hides takes its glides to their destinations, so a page never moves by itself when its tab comes back
     fn leave_active_tab(&mut self) {
         self.apply_ime(&Ime::Disabled);
+        for view in &mut self.get_tab_mut().views {
+            view.finish_glides();
+        }
         if let Mode::EditingAddress { edit, .. } = mem::replace(&mut self.mode, Mode::Idle) {
             self.get_tab_mut().address_draft = Some(edit);
         }
@@ -2320,7 +2478,12 @@ impl Shell {
         if shell_hot_id != 0
             || matches!(
                 self.mode,
-                Mode::Dragging(Drag::Divider(_) | Drag::Scrollbar { .. } | Drag::Autoscroll { .. })
+                Mode::Dragging(
+                    Drag::Divider(_)
+                        | Drag::Scrollbar { .. }
+                        | Drag::ScrollbarTrack { .. }
+                        | Drag::Autoscroll { .. }
+                )
             )
         {
             return None;
@@ -2395,7 +2558,9 @@ impl Shell {
             | Mode::EditingAddress {
                 is_dragging: true, ..
             } => return CursorIcon::Text,
-            Mode::Dragging(Drag::Scrollbar { .. }) => return CursorIcon::Default,
+            Mode::Dragging(Drag::Scrollbar { .. } | Drag::ScrollbarTrack { .. }) => {
+                return CursorIcon::Default;
+            }
             Mode::Dragging(Drag::Autoscroll { origin, .. }) => {
                 let speed = self.calculate_middle_scroll_speed(origin);
                 return if speed < 0.0 {
@@ -2521,6 +2686,10 @@ enum Drag {
         view_index: usize,
         start_y: i32,
         start_scroll_y: i32,
+    },
+    ScrollbarTrack {
+        view_index: usize,
+        next_step_at: Option<Instant>,
     },
     Text {
         view_index: Option<usize>,
@@ -2974,6 +3143,7 @@ mod tests {
         counted_loop_image, counted_output_loop_image, signed_image, test_header,
     };
     use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
+    use crate::scroll::DEFAULT_WHEEL_LINES;
     use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
     use nak_abi::{
         FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU,
@@ -2982,7 +3152,7 @@ mod tests {
         LAYOUT_WIDTH_PERMILLE, PRIM_KIND_BOX, PRIM_KIND_ICON_RGBA,
     };
     use winit::event::MouseButton;
-    use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home};
+    use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home, PageDown, Space};
 
     const ANIMATE: u64 = id("animate");
     const INPUT_LINE: u64 = id("input_line");
@@ -3008,6 +3178,12 @@ mod tests {
     const TELEMETRY_SECTION: u64 = id_idx("section", 2);
     const STEP_FIELD: u64 = id("step_field");
     const NEXT_STEP_FIELD: u64 = id("next_step_field");
+    const SMOOTH_SCROLL: ScrollPreferences = ScrollPreferences {
+        is_smooth: true,
+        wheel_step: WheelStep::Lines(DEFAULT_WHEEL_LINES),
+    };
+    const GLIDE_FRAME: Duration = Duration::from_micros(16_667);
+    const GLIDE_REFRESH_RATES: [u32; 3] = [60, 144, 240];
 
     // Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
     #[test]
@@ -3658,6 +3834,251 @@ mod tests {
         assert_eq!([shell.input.mouse_x, shell.input.mouse_y], [NO_POINTER; 2]);
     }
 
+    // Catches a glide that loses or adds pixels against the same notches with no glide, one that jumps a whole notch in its first frame, and one that never comes to rest, at three refresh rates.
+    #[test]
+    fn wheel_notches_glide_to_the_pixel_the_same_notches_reach_at_once_and_stop() {
+        let notches = [(0, -1.0), (20, -1.0), (40, -1.0), (120, 1.0)];
+        for hz in GLIDE_REFRESH_RATES {
+            let frame = Duration::from_secs(1) / hz;
+            let mut buffers = FrameBuffers::new();
+            let [mut gliding, mut stepped] = [0, 1].map(|_| open_scrolled_licenses(&mut buffers));
+            gliding.set_scroll_preferences(SMOOTH_SCROLL);
+            let notch_px = gliding.calculate_wheel_px(0, 1.0) as i32;
+            let start = Instant::now();
+            let notch_at = |ms: u64| start + Duration::from_millis(ms);
+            for (ms, lines) in notches {
+                stepped.scroll(MouseScrollDelta::LineDelta(0.0, lines), notch_at(ms));
+            }
+            let mut at = start;
+            let mut sent = 0;
+            let mut frames = 0;
+            while sent < notches.len() || gliding.has_active_glide() {
+                while let Some(&(ms, lines)) =
+                    notches.get(sent).filter(|&&(ms, _)| notch_at(ms) <= at)
+                {
+                    gliding.scroll(MouseScrollDelta::LineDelta(0.0, lines), notch_at(ms));
+                    sent += 1;
+                }
+                step_glide_frame(&mut gliding, &mut buffers, &mut at, frame);
+                frames += 1;
+                assert!(frames < 1000, "the glide never stops at {hz} Hz");
+                if frames == 1 {
+                    assert!(gliding.get_view(0).input.scroll_y < notch_px, "{hz} Hz");
+                }
+            }
+            assert_eq!(
+                gliding.get_view(0).input.scroll_y,
+                stepped.get_view(0).input.scroll_y,
+                "{hz} Hz"
+            );
+        }
+    }
+
+    // Catches a glide that keeps pushing into the end of the page once it lands there, so a notch back from the end moves less than a notch or nothing, at any distance from the end and any refresh rate, and a notch past the end that piles up behind it.
+    #[test]
+    fn a_notch_back_from_the_end_glides_one_whole_notch_from_any_distance() {
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_scrolled_licenses(&mut buffers);
+        shell.set_scroll_preferences(SMOOTH_SCROLL);
+        let max_scroll_y = shell.get_view(0).calculate_max_scroll_y();
+        let notch_px = shell.calculate_wheel_px(0, 1.0) as i32;
+        let read_scroll_y = |shell: &Shell| shell.get_view(0).input.scroll_y;
+        let notch = |shell: &mut Shell, lines, at| {
+            shell.scroll(MouseScrollDelta::LineDelta(0.0, lines), at)
+        };
+        for hz in GLIDE_REFRESH_RATES {
+            let frame = Duration::from_secs(1) / hz;
+            for offset in 1..=notch_px {
+                shell.get_view_mut(0).input.scroll_y = max_scroll_y - offset;
+                let mut at = Instant::now();
+                let mut frames = 0;
+                let mut step = |shell: &mut Shell, at: &mut Instant| {
+                    assert!(frames < 200, "the glide never stops at {hz} Hz");
+                    frames += 1;
+                    *at += frame;
+                    shell.step_scroll_glides(*at);
+                };
+                assert!(notch(&mut shell, -1.0, at));
+                assert!(!notch(&mut shell, -1.0, at));
+                while read_scroll_y(&shell) < max_scroll_y {
+                    step(&mut shell, &mut at);
+                }
+                assert!(notch(&mut shell, 1.0, at));
+                while shell.has_active_glide() {
+                    step(&mut shell, &mut at);
+                }
+                assert_eq!(
+                    read_scroll_y(&shell),
+                    max_scroll_y - notch_px,
+                    "{hz} Hz, {offset} px from the end"
+                );
+            }
+        }
+    }
+
+    // Catches touchpad packets under a pixel that are each cut to nothing, a whole packet of a touchpad swipe that waits for a glide, and a wheel notch past the swipe that moves at once.
+    #[test]
+    fn a_whole_line_delta_inside_the_swipe_window_scrolls_at_once_and_one_past_it_glides() {
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_scrolled_licenses(&mut buffers);
+        shell.set_scroll_preferences(SMOOTH_SCROLL);
+        let notch_px = shell.calculate_wheel_px(0, 1.0) as i32;
+        let read_scroll_y = |shell: &Shell| shell.get_view(0).input.scroll_y;
+        let at = Instant::now();
+        for _ in 0..10 {
+            shell.scroll(MouseScrollDelta::LineDelta(0.0, -0.01), at);
+        }
+        assert_eq!(read_scroll_y(&shell), 5);
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -0.5), at));
+        let after_swipe = read_scroll_y(&shell);
+        assert!(after_swipe > 0);
+        let inside_swipe = at + SWIPE_WINDOW / 2;
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), inside_swipe));
+        assert_eq!(read_scroll_y(&shell), after_swipe + notch_px);
+        assert!(!shell.has_active_glide());
+        let past_swipe = at + SWIPE_WINDOW * 2;
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), past_swipe));
+        assert_eq!(read_scroll_y(&shell), after_swipe + notch_px);
+        assert!(shell.has_active_glide());
+    }
+
+    // Catches a notch over a focused text area that glides the page, and a glide of the area that keeps pulling its lines once a typed character moves the caret.
+    #[test]
+    fn a_notch_glides_a_focused_text_area_until_a_typed_character_moves_the_caret() {
+        let files = GuestFiles::write("text_area_glide", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        click_view_element(&mut shell, &mut buffers, NOTES);
+        shell.apply_ime(&Ime::Commit(
+            "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl".to_owned(),
+        ));
+        buffers.draw(&mut shell);
+        shell.set_scroll_preferences(SMOOTH_SCROLL);
+        let read_scroll_y = |shell: &Shell| read_field_edit(shell).to_focused_field(NOTES).scroll_y;
+        let max_scroll_y = shell.get_view(0).get_solver().get_field_max_scroll()[1];
+        assert!(max_scroll_y > 0);
+        assert_eq!(read_scroll_y(&shell), max_scroll_y);
+
+        let mut at = Instant::now();
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0), at));
+        step_glide_frame(&mut shell, &mut buffers, &mut at, GLIDE_FRAME);
+        step_glide_frame(&mut shell, &mut buffers, &mut at, GLIDE_FRAME);
+        assert!(read_scroll_y(&shell) < max_scroll_y);
+        assert!(shell.has_active_glide());
+        assert_eq!(shell.get_view(0).input.scroll_y, 0);
+
+        shell.apply_ime(&Ime::Commit("x".to_owned()));
+        assert!(!shell.has_active_glide());
+        step_glide_frame(&mut shell, &mut buffers, &mut at, GLIDE_FRAME);
+        let max_scroll_y = shell.get_view(0).get_solver().get_field_max_scroll()[1];
+        assert_eq!(read_scroll_y(&shell), max_scroll_y);
+    }
+
+    // Catches a Shift press on the track that jumps or steps more than a page, a repeat that starts before its delay, runs past the pointer or never stops, and a release that leaves the repeat running.
+    #[test]
+    fn a_shift_press_below_the_thumb_steps_by_pages_until_the_thumb_covers_the_pointer() {
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_scrolled_licenses(&mut buffers);
+        shell.set_scroll_preferences(SMOOTH_SCROLL);
+        let rect = shell.calculate_view_rects()[0];
+        let pointer_y = rect.max_y - 40;
+        let band_x = f64::from(rect.max_x - i32::from(SCROLLBAR_BAND_PX / 2));
+        shell.record_pointer(PhysicalPosition::new(band_x, f64::from(pointer_y)));
+        buffers.draw(&mut shell);
+        let view = shell.get_view(0);
+        let page_px = view.calculate_page_step_px();
+        assert!(view.calculate_max_scroll_y() > page_px);
+        let read_destination = |shell: &Shell| {
+            let input = &shell.get_view(0).input;
+            input.glide.calculate_destination(input.scroll_y)
+        };
+
+        shell.record_modifiers(ModifiersState::SHIFT);
+        let pressed_at = Instant::now();
+        shell.apply_mouse_button(MouseButton::Left, true, pressed_at, 1280, 800);
+        assert_eq!(shell.get_view(0).input.scroll_y, 0);
+        assert_eq!(read_destination(&shell), page_px);
+        assert_eq!(
+            shell.get_next_deadline(),
+            Some(pressed_at + TRACK_REPEAT_DELAY)
+        );
+
+        let mut at = pressed_at;
+        let mut first_repeat_at = None;
+        let mut frames = 0;
+        while shell.get_next_deadline().is_some() || shell.has_active_glide() {
+            assert!(frames < 200, "the track repeat never stops");
+            frames += 1;
+            at += GLIDE_FRAME;
+            if shell.advance_deadlines(at) && first_repeat_at.is_none() {
+                first_repeat_at = Some(at);
+                assert!(read_destination(&shell) > page_px);
+            }
+            shell.step_scroll_glides(at);
+            buffers.draw(&mut shell);
+        }
+        assert!(
+            first_repeat_at.is_some_and(|repeat_at| repeat_at >= pressed_at + TRACK_REPEAT_DELAY)
+        );
+        let thumb = shell.get_view(0).calculate_scroll_thumb().unwrap();
+        let pointer_in_pane = pointer_y - rect.min_y;
+        assert!((thumb.offset..thumb.offset + thumb.length).contains(&pointer_in_pane));
+        assert!(release_left(&mut shell));
+        assert_eq!(shell.get_next_deadline(), None);
+    }
+
+    // Catches a page key that a focused field loses to the page, and a PageDown, Space or End that leaves the active pane where it was.
+    #[test]
+    fn page_keys_move_the_active_pane_and_leave_a_focused_field_alone() {
+        let files = GuestFiles::write("scroll_keys", 1);
+        let mut shell = open_workspace_guest(&files, "showcase");
+        shell.set_scroll_preferences(SMOOTH_SCROLL);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        click_view_element(&mut shell, &mut buffers, NOTES);
+        let at = Instant::now();
+        for key in [PageDown, Space, End] {
+            assert!(!shell.apply_scroll_key(&Key::Named(key), at));
+        }
+        assert!(!shell.has_active_glide());
+        assert_eq!(shell.get_view(0).input.scroll_y, 0);
+
+        let mut shell = open_scrolled_licenses(&mut buffers);
+        shell.set_scroll_preferences(SMOOTH_SCROLL);
+        let view = shell.get_view(0);
+        let [page_px, max_scroll_y] =
+            [view.calculate_page_step_px(), view.calculate_max_scroll_y()];
+        let mut at = Instant::now();
+        let mut press = |shell: &mut Shell, key| {
+            assert!(shell.apply_scroll_key(&Key::Named(key), at));
+            glide_to_rest(shell, &mut buffers, &mut at);
+            shell.get_view(0).input.scroll_y
+        };
+        assert_eq!(press(&mut shell, PageDown), page_px);
+        assert_eq!(press(&mut shell, Space), (2 * page_px).min(max_scroll_y));
+        assert_eq!(press(&mut shell, Home), 0);
+        assert_eq!(press(&mut shell, End), max_scroll_y);
+    }
+
+    // Catches a tab switch that leaves a glide halfway, so the page moves by itself when its tab comes back.
+    #[test]
+    fn a_tab_switch_in_the_middle_of_a_glide_brings_the_page_to_its_destination() {
+        let mut buffers = FrameBuffers::new();
+        let mut shell = open_scrolled_licenses(&mut buffers);
+        shell.set_scroll_preferences(SMOOTH_SCROLL);
+        let notch_px = shell.calculate_wheel_px(0, 1.0) as i32;
+        let mut at = Instant::now();
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), at));
+        step_glide_frame(&mut shell, &mut buffers, &mut at, GLIDE_FRAME);
+        step_glide_frame(&mut shell, &mut buffers, &mut at, GLIDE_FRAME);
+        assert!((1..notch_px).contains(&shell.get_view(0).input.scroll_y));
+        shell.apply_shell_action(NEW_TAB, 1280, 800);
+        shell.apply_shell_action(id_idx(TAB_ID_NAME, shell.tabs[0].serial), 1280, 800);
+        assert!(!shell.has_active_glide());
+        assert_eq!(shell.get_view(0).input.scroll_y, notch_px);
+    }
+
     // Catches a drop inside the body that opens a new tab where the pane under the pointer shows the home page.
     #[test]
     fn a_file_dropped_on_a_home_pane_loads_into_it() {
@@ -4004,10 +4425,10 @@ mod tests {
         buffers.draw(&mut shell);
         let read_scroll_y = |shell: &Shell| read_field_edit(shell).to_focused_field(NOTES).scroll_y;
         assert!(read_scroll_y(&shell) > 0);
-        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0)));
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0), Instant::now()));
         buffers.draw(&mut shell);
         assert_eq!(read_scroll_y(&shell), 0);
-        assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0)));
+        assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0), Instant::now()));
     }
 
     // Catches a drag past an edge of a field that scrolls nothing once the pointer rests, jumps to the caret on a pointer move, keeps asking for frames once the text reaches its end, or stops before the first or last byte is selected, for a text area that scrolls its lines and for a field of one line that scrolls sideways.
@@ -4740,7 +5161,7 @@ l";
         let mut buffers = FrameBuffers::new();
         let mut shell = open_captured_keys(&files, &mut buffers);
         let held = FRAME_BUTTON_FORWARD;
-        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -2.0)));
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -2.0), Instant::now()));
         for shown in [FRAME_BUTTON_NEXT_WEAPON, 0, FRAME_BUTTON_NEXT_WEAPON, 0] {
             assert!(shell.has_redraw_request());
             buffers.draw(&mut shell);
@@ -4751,8 +5172,8 @@ l";
         }
         assert!(!shell.has_redraw_request());
 
-        assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, 0.5)));
-        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 0.5)));
+        assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, 0.5), Instant::now()));
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 0.5), Instant::now()));
         buffers.draw(&mut shell);
         assert_eq!(
             read_shown_input(shell.get_view(0)),
@@ -4761,7 +5182,7 @@ l";
         buffers.draw(&mut shell);
         let notch_px = f64::from(SCROLL_LINES_PER_NOTCH * shell.scroll_line_px);
         let swipe = PhysicalPosition::new(0.0, notch_px);
-        assert!(shell.scroll(MouseScrollDelta::PixelDelta(swipe)));
+        assert!(shell.scroll(MouseScrollDelta::PixelDelta(swipe), Instant::now()));
         buffers.draw(&mut shell);
         assert_eq!(
             read_shown_input(shell.get_view(0)),
@@ -4771,7 +5192,7 @@ l";
 
         apply_key(&mut shell, KeyCode::KeyR, true);
         buffers.draw(&mut shell);
-        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0)));
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now()));
         for _ in 0..2 {
             assert!(shell.has_redraw_request());
             buffers.draw(&mut shell);
@@ -5773,7 +6194,7 @@ l";
         assert!(release_left(&mut shell));
 
         let scroll_y = shell.get_view(0).input.scroll_y;
-        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0)));
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now()));
         assert!(shell.get_view(0).input.scroll_y > scroll_y);
     }
 
@@ -6073,6 +6494,34 @@ l";
         }
         shell.close_address_edit();
         shell
+    }
+
+    fn open_scrolled_licenses(buffers: &mut FrameBuffers) -> Shell {
+        let mut shell = open_licenses_panes(0);
+        buffers.draw(&mut shell);
+        shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+        buffers.draw(&mut shell);
+        shell
+    }
+
+    fn step_glide_frame(
+        shell: &mut Shell,
+        buffers: &mut FrameBuffers,
+        at: &mut Instant,
+        frame: Duration,
+    ) {
+        *at += frame;
+        shell.step_scroll_glides(*at);
+        buffers.draw(shell);
+    }
+
+    fn glide_to_rest(shell: &mut Shell, buffers: &mut FrameBuffers, at: &mut Instant) {
+        let mut frames = 0;
+        while shell.has_active_glide() {
+            assert!(frames < 100, "the glide never stops");
+            frames += 1;
+            step_glide_frame(shell, buffers, at, GLIDE_FRAME);
+        }
     }
 
     fn drop_files(shell: &mut Shell, mouse_x: f64, mouse_y: f64, paths: &[PathBuf]) {

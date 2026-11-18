@@ -23,6 +23,7 @@ use crate::layout::{
 };
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
+use crate::scroll::Glide;
 use crate::symbols::{FaultLookup, read_fault_symbol, spawn_symbol_fetch};
 use crate::text_edit::{TextEdit, TextUnit};
 use nak_abi::{
@@ -35,6 +36,8 @@ use nak_ui::Tone;
 pub const SLOW_REDRAW_JOBS: u8 = 32;
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
 const SCROLL_THUMB_MIN_PX: i32 = 32;
+const PAGE_STEP_EIGHTHS: i32 = 7;
+const GLIDE_JUMP_PANES: i32 = 2;
 const KEPT_SOLVE_IDLE_FRAMES: u32 = 2;
 const COPY_IDLE_FRAMES: u32 = 3;
 const BACK_UNDER_DEADLINE_RATIO: f64 = 0.75;
@@ -92,6 +95,7 @@ pub struct ScrollThumb {
 pub struct InputState {
     pub scroll_y: i32,
     pub scroll_remainder: f64,
+    pub glide: Glide,
     /// The hover the guest was last rendered with, `FrameContext::hover_ids` of that frame.
     pub hover_ids: [u64; FRAME_HOVER_IDS],
     pub input_flags: u32,
@@ -409,12 +413,27 @@ impl View {
         true
     }
 
-    /// Scrolls the field with focus under the pointer while its lines can move that way.
-    pub fn scroll_field(&mut self, delta_px: i32, mouse_x: i32, mouse_y: i32) -> bool {
-        let hot_id = self.solver.hit_test(mouse_x, mouse_y);
-        let field = self.input.field_edit.as_ref();
-        field.is_some_and(|field| field.id == hot_id && field.edit.is_multiline())
-            && self.scroll_field_by(delta_px)
+    /// Scrolls the text area with focus under the pointer while its lines can move that way, and the page otherwise, at once and with the distance its glide had left.
+    pub fn scroll_by_wheel(&mut self, delta_px: i32, mouse_x: i32, mouse_y: i32) -> bool {
+        let max_scroll = self.solver.get_field_max_scroll();
+        if let Some(field) = self.find_wheel_field(mouse_x, mouse_y) {
+            let pending_px = field.edit.finish_glide();
+            if field
+                .edit
+                .scroll_by(delta_px.saturating_add(pending_px), max_scroll)
+            {
+                return true;
+            }
+        }
+        let pending_px = self.input.glide.finish();
+        self.scroll_by(delta_px.saturating_add(pending_px))
+    }
+
+    pub fn glide_by_wheel(&mut self, delta_px: i32, mouse_x: i32, mouse_y: i32) -> bool {
+        let max_scroll = self.solver.get_field_max_scroll();
+        let field = self.find_wheel_field(mouse_x, mouse_y);
+        field.is_some_and(|field| field.edit.glide_by(delta_px, max_scroll))
+            || self.glide_by(delta_px)
     }
 
     pub fn scroll_field_by(&mut self, delta_px: i32) -> bool {
@@ -741,17 +760,7 @@ impl View {
     }
 
     pub fn calculate_scroll_thumb(&self) -> Option<ScrollThumb> {
-        if self.content_h <= self.view_h || self.view_h <= SCROLL_THUMB_MIN_PX {
-            return None;
-        }
-        let view_h = i64::from(self.view_h);
-        let content_h = i64::from(self.content_h);
-        let length = (view_h * view_h / content_h).max(i64::from(SCROLL_THUMB_MIN_PX));
-        let offset = i64::from(self.input.scroll_y) * (view_h - length) / (content_h - view_h);
-        Some(ScrollThumb {
-            offset: offset as i32,
-            length: length as i32,
-        })
+        self.calculate_scroll_thumb_at(self.input.scroll_y)
     }
 
     pub fn drag_scroll_thumb(&mut self, start_scroll_y: i32, shift_px: i32) -> bool {
@@ -763,7 +772,88 @@ impl View {
         let target = i64::from(start_scroll_y) + i64::from(shift_px) * range / track;
         let scroll_y = self.input.scroll_y;
         self.input.scroll_y = target.clamp(0, range) as i32;
+        self.input.glide = Glide::default();
         self.input.scroll_y != scroll_y
+    }
+
+    pub fn glide_by(&mut self, delta_px: i32) -> bool {
+        let max_scroll_y = self.calculate_max_scroll_y();
+        self.input
+            .glide
+            .add(delta_px, self.input.scroll_y, max_scroll_y)
+    }
+
+    /// Moves the page to `target_y`. A glide covers two pane heights at most and the page jumps over the rest at once.
+    pub fn scroll_page_to(&mut self, target_y: i32, glides: bool) -> bool {
+        let max_scroll_y = self.calculate_max_scroll_y();
+        let target_y = target_y.clamp(0, max_scroll_y);
+        let glide_px = if glides {
+            GLIDE_JUMP_PANES * self.view_h
+        } else {
+            0
+        };
+        let scroll_y = self.input.scroll_y;
+        self.input.scroll_y = scroll_y.clamp(
+            target_y.saturating_sub(glide_px),
+            target_y.saturating_add(glide_px),
+        );
+        self.input.glide = Glide::default();
+        let input = &mut self.input;
+        let has_glide = input
+            .glide
+            .add(input.scroll_y - target_y, input.scroll_y, max_scroll_y);
+        input.scroll_y != scroll_y || has_glide
+    }
+
+    /// Moves the page one page step toward `pointer_y` on its scrollbar track, and returns false once the thumb at the destination of the page covers the pointer.
+    pub fn step_track_page(&mut self, pointer_y: i32, glides: bool) -> bool {
+        let destination_y = self.input.glide.calculate_destination(self.input.scroll_y);
+        let destination_y = destination_y.clamp(0, self.calculate_max_scroll_y());
+        let Some(thumb) = self.calculate_scroll_thumb_at(destination_y) else {
+            return false;
+        };
+        let page_px = self.calculate_page_step_px();
+        let delta_px = if pointer_y < thumb.offset {
+            page_px
+        } else if pointer_y >= thumb.offset + thumb.length {
+            -page_px
+        } else {
+            return false;
+        };
+        if glides {
+            self.glide_by(delta_px)
+        } else {
+            self.scroll_by(delta_px)
+        }
+    }
+
+    pub fn step_glides(&mut self, elapsed: Duration) {
+        let max_scroll_y = self.calculate_max_scroll_y();
+        let input = &mut self.input;
+        input.glide.step(elapsed, &mut input.scroll_y, max_scroll_y);
+        let max_scroll = self.solver.get_field_max_scroll();
+        if let Some(field) = &mut self.input.field_edit {
+            field.edit.step_glide(elapsed, max_scroll);
+        }
+    }
+
+    pub fn finish_glides(&mut self) {
+        let pending_px = self.input.glide.finish();
+        self.scroll_by(pending_px);
+        let max_scroll = self.solver.get_field_max_scroll();
+        if let Some(field) = &mut self.input.field_edit {
+            let pending_px = field.edit.finish_glide();
+            field.edit.scroll_by(pending_px, max_scroll);
+        }
+    }
+
+    pub fn has_glide(&self) -> bool {
+        let field = self.input.field_edit.as_ref();
+        self.input.glide.is_active() || field.is_some_and(|field| field.edit.has_glide())
+    }
+
+    pub fn calculate_page_step_px(&self) -> i32 {
+        self.view_h * PAGE_STEP_EIGHTHS / 8
     }
 
     pub fn reload(&mut self, load_sender: &Sender<LoadResult>, wake: &WakeProxy) -> bool {
@@ -1021,6 +1111,26 @@ impl View {
 
     fn clamp_scroll_y(&mut self) {
         self.input.scroll_y = self.input.scroll_y.clamp(0, self.calculate_max_scroll_y());
+    }
+
+    fn find_wheel_field(&mut self, mouse_x: i32, mouse_y: i32) -> Option<&mut FieldEdit> {
+        let hot_id = self.solver.hit_test(mouse_x, mouse_y);
+        let field = self.input.field_edit.as_mut();
+        field.filter(|field| field.id == hot_id && field.edit.is_multiline())
+    }
+
+    fn calculate_scroll_thumb_at(&self, scroll_y: i32) -> Option<ScrollThumb> {
+        if self.content_h <= self.view_h || self.view_h <= SCROLL_THUMB_MIN_PX {
+            return None;
+        }
+        let view_h = i64::from(self.view_h);
+        let content_h = i64::from(self.content_h);
+        let length = (view_h * view_h / content_h).max(i64::from(SCROLL_THUMB_MIN_PX));
+        let offset = i64::from(scroll_y) * (view_h - length) / (content_h - view_h);
+        Some(ScrollThumb {
+            offset: offset as i32,
+            length: length as i32,
+        })
     }
 
     fn format_location(&self, pc: u32) -> String {

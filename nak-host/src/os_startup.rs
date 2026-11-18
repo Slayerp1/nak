@@ -1,5 +1,5 @@
-//! Host operating system boundary for process startup preparation, window compositor hooks, and clipboard access.
-//! Filters idle or absent Vulkan drivers and implicit layers before instance creation unless overridden by environment variables, raises the main thread above normal priority on Windows, tracks startup stage timings from process birth, and wraps native clipboard, cursor, compositor sync, and release error dialogs.
+//! Host operating system boundary for process startup preparation, window compositor hooks, clipboard access, and the scroll settings of the user.
+//! Filters idle or absent Vulkan drivers and implicit layers before instance creation unless overridden by environment variables, raises the main thread above normal priority on Windows, tracks startup stage timings from process birth, reads the wheel and animation settings once at startup, and wraps native clipboard, cursor, compositor sync, and release error dialogs.
 
 use std::env;
 use std::time::Instant;
@@ -9,7 +9,7 @@ use winit::raw_window_handle::RawWindowHandle;
 
 #[cfg(windows)]
 pub use os::wait_for_composition;
-pub use os::{read_clipboard, show_failure, write_clipboard};
+pub use os::{read_clipboard, read_scroll_preferences, show_failure, write_clipboard};
 
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("nak builds for Windows and Linux");
@@ -177,15 +177,19 @@ mod os {
         GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetThreadPriority,
         THREAD_PRIORITY_ABOVE_NORMAL,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+    };
     #[cfg(not(debug_assertions))]
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     use windows_sys::core::BOOL;
     use winit::raw_window_handle::RawWindowHandle;
 
     use super::DRIVER_FILTER_VARIABLE;
+    use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences, WheelStep};
 
     const CF_UNICODETEXT: u32 = 13;
+    const WHEEL_PAGESCROLL: u32 = u32::MAX;
     const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
     const FILETIME_TICKS_PER_MS: f64 = 10_000.0;
     const SHORTEST_COMPOSITION_WAIT: Duration = Duration::from_millis(1);
@@ -254,6 +258,34 @@ mod os {
             });
             CloseClipboard();
             text
+        }
+    }
+
+    // Animation effects turned off in the settings of Windows turn the glide off, and a setting of 0 lines scrolls one, because a wheel that moves nothing looks broken
+    pub fn read_scroll_preferences() -> ScrollPreferences {
+        let mut is_animated = BOOL::from(true);
+        let mut wheel_lines = DEFAULT_WHEEL_LINES;
+        // @SAFETY Each action writes one BOOL or one u32 into the local it points at
+        let (has_animation, has_wheel_lines) = unsafe {
+            (
+                SystemParametersInfoW(
+                    SPI_GETCLIENTAREAANIMATION,
+                    0,
+                    (&raw mut is_animated).cast(),
+                    0,
+                ) != 0,
+                SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut wheel_lines).cast(), 0)
+                    != 0,
+            )
+        };
+        let wheel_step = match wheel_lines {
+            _ if !has_wheel_lines => WheelStep::Lines(DEFAULT_WHEEL_LINES),
+            WHEEL_PAGESCROLL => WheelStep::Page,
+            lines => WheelStep::Lines(lines.max(1)),
+        };
+        ScrollPreferences {
+            is_smooth: !has_animation || is_animated != 0,
+            wheel_step,
         }
     }
 
@@ -475,6 +507,7 @@ mod os {
     use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME};
 
     use super::DRIVER_FILTER_VARIABLE;
+    use crate::scroll::ScrollPreferences;
 
     const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(1);
     const WHOLE_PROPERTY_UNITS: u32 = u32::MAX / 4;
@@ -503,6 +536,11 @@ mod os {
 
     pub fn read_clipboard() -> Option<String> {
         Clipboard::get()?.read()
+    }
+
+    // The glide stays off on Linux while its frames are paced on FIFO, the present path where Xwayland can freeze
+    pub fn read_scroll_preferences() -> ScrollPreferences {
+        ScrollPreferences::default()
     }
 
     pub(super) unsafe fn prepare() {

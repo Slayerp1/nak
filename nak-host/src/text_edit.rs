@@ -2,11 +2,13 @@
 
 use std::mem;
 use std::ops::Range;
+use std::time::Duration;
 
 use winit::event::{Ime, KeyEvent};
 use winit::keyboard::{Key, NamedKey};
 
 use crate::layout::FocusedField;
+use crate::scroll::Glide;
 
 const WORD_SEPARATORS: [char; 5] = [' ', '\n', '\\', '/', '.'];
 
@@ -16,8 +18,8 @@ pub struct TextEdit {
     anchor: Option<usize>,
     unit: TextUnit,
     unit_origin: [usize; 2],
-    scroll_x: i32,
-    scroll_y: i32,
+    scroll: [i32; 2],
+    glide: Glide,
     follows_caret: bool,
     desired_x: Option<i32>,
     max_bytes: usize,
@@ -35,8 +37,8 @@ impl TextEdit {
             anchor: Some(0),
             unit: TextUnit::Char,
             unit_origin: [0, 0],
-            scroll_x: 0,
-            scroll_y: 0,
+            scroll: [0, 0],
+            glide: Glide::default(),
             follows_caret: true,
             desired_x: None,
             max_bytes,
@@ -75,32 +77,51 @@ impl TextEdit {
             id,
             caret: self.caret,
             anchor: self.anchor.unwrap_or(self.caret),
-            scroll_x: self.scroll_x,
-            scroll_y: self.scroll_y,
+            scroll_x: self.scroll[0],
+            scroll_y: self.scroll[1],
             follows_caret: self.follows_caret,
         }
     }
 
-    pub fn set_scroll(&mut self, [scroll_x, scroll_y]: [i32; 2]) {
-        self.scroll_x = scroll_x;
-        self.scroll_y = scroll_y;
+    pub fn set_scroll(&mut self, scroll: [i32; 2]) {
+        self.scroll = scroll;
     }
 
     /// Scrolls a field on the axis it scrolls, the lines of a multi-line field and a field of one line sideways, inside `[0, max_scroll]` of that axis. The caret may leave the view until it moves again. Returns whether the text moved.
     pub fn scroll_by(&mut self, delta_px: i32, max_scroll: [i32; 2]) -> bool {
-        let [max_scroll_x, max_scroll_y] = max_scroll;
-        let (scroll, max_scroll) = if self.is_multiline {
-            (&mut self.scroll_y, max_scroll_y)
-        } else {
-            (&mut self.scroll_x, max_scroll_x)
-        };
-        let target = scroll.saturating_sub(delta_px).clamp(0, max_scroll);
+        let axis = self.get_scroll_axis();
+        let scroll = &mut self.scroll[axis];
+        let target = scroll.saturating_sub(delta_px).clamp(0, max_scroll[axis]);
         if target == *scroll {
             return false;
         }
         *scroll = target;
         self.follows_caret = false;
         true
+    }
+
+    /// Adds `delta_px` to the glide of the axis the field scrolls while its text can move that way, and lets the caret leave the view until it moves again.
+    pub fn glide_by(&mut self, delta_px: i32, max_scroll: [i32; 2]) -> bool {
+        let axis = self.get_scroll_axis();
+        let is_added = self
+            .glide
+            .add(delta_px, self.scroll[axis], max_scroll[axis]);
+        self.follows_caret &= !is_added;
+        is_added
+    }
+
+    pub fn step_glide(&mut self, elapsed: Duration, max_scroll: [i32; 2]) {
+        let axis = self.get_scroll_axis();
+        self.glide
+            .step(elapsed, &mut self.scroll[axis], max_scroll[axis]);
+    }
+
+    pub fn finish_glide(&mut self) -> i32 {
+        self.glide.finish()
+    }
+
+    pub fn has_glide(&self) -> bool {
+        self.glide.is_active()
     }
 
     /// Lets the caret leave the view until it moves again, which a drag past an edge of a field needs, because it scrolls the text by time and a scroll that followed the caret would jump to it on every step.
@@ -272,7 +293,7 @@ impl TextEdit {
             self.anchor = None;
         }
         self.caret = to;
-        self.follows_caret = true;
+        self.follow_caret();
         self.desired_x = None;
         self.unit = TextUnit::Char;
     }
@@ -280,7 +301,7 @@ impl TextEdit {
     fn select_range(&mut self, anchor: usize, caret: usize) {
         self.anchor = Some(anchor);
         self.caret = caret;
-        self.follows_caret = true;
+        self.follow_caret();
         self.desired_x = None;
     }
 
@@ -297,10 +318,20 @@ impl TextEdit {
         self.caret = range.start + typed.len();
         self.anchor = None;
         self.unit = TextUnit::Char;
-        self.follows_caret = true;
+        self.follow_caret();
         self.desired_x = None;
         self.has_changed |= !range.is_empty() || !typed.is_empty();
         self.text.replace_range(range, typed);
+    }
+
+    // A caret that moves wins over a glide of the scroll, so typing, an arrow or a click in the field stops it
+    fn follow_caret(&mut self) {
+        self.follows_caret = true;
+        self.glide = Glide::default();
+    }
+
+    fn get_scroll_axis(&self) -> usize {
+        usize::from(self.is_multiline)
     }
 }
 

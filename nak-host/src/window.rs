@@ -131,7 +131,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.shell.scroll(delta) {
+                if self.shell.scroll(delta, Instant::now()) {
                     self.request_redraw();
                 }
             }
@@ -285,6 +285,7 @@ impl App {
     ) -> Result<(), String> {
         let frame_started = Instant::now();
         self.shell.step_auto_scroll(frame_started);
+        self.shell.step_scroll_glides(frame_started);
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
         };

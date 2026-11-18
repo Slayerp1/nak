@@ -141,7 +141,7 @@ const DASHBOARD_VIEW_H: u16 = 800;
 const DASHBOARD_CARDS: usize = 10_000;
 const DASHBOARD_CARD_ELEMENTS: usize = 10;
 const DASHBOARD_CARDS_WITH_NOTE: usize = DASHBOARD_CARDS / 8 * 5;
-const DASHBOARD_PAGE_ELEMENTS: usize = 19;
+const DASHBOARD_PAGE_ELEMENTS: usize = 20;
 const DASHBOARD_SCROLL_Y: i32 = 500;
 const DASHBOARD_VALUE_OFFSET: usize = 4;
 const DASHBOARD_VALUE_DIGITS: [usize; 3] = [1, 2, 5];
@@ -800,7 +800,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         .filter(|&ext_idx| ext_idx != 0)
         .collect();
     let ext_count = instance.view().read_frame_context().ext_count;
-    assert_eq!((records.len(), ext_count), (2, 18));
+    assert_eq!((records.len(), ext_count), (3, 27));
     let grid = elements
         .iter()
         .position(|element| {
@@ -838,11 +838,11 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     let bar_rect = solver.get_node_rect(pinned_bar);
     assert_eq!(
         [bar_rect.x, bar_rect.y, bar_rect.w, bar_rect.h],
-        [0, 0, 1280, 52]
+        [0, 0, 1280, 66]
     );
-    assert_eq!(solver.get_node_rect(pinned_bar + 2).h, 24);
+    assert_eq!(solver.get_node_rect(pinned_bar + 2).h, 38);
     let card0_rect = solver.get_node_rect(panels[0]);
-    assert_eq!([card0_rect.x, card0_rect.y, card0_rect.w], [16, 52, 220]);
+    assert_eq!([card0_rect.x, card0_rect.y, card0_rect.w], [16, 66, 220]);
     let card_heights: Vec<i32> = panels[..8]
         .iter()
         .map(|&panel| solver.get_node_rect(panel).h)
@@ -851,8 +851,8 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
 
     solve_view(&mut solver, view_rect, DASHBOARD_SCROLL_Y);
     let scrolled_bar = solver.get_node_rect(pinned_bar);
-    assert_eq!([scrolled_bar.y, scrolled_bar.h], [0, 52]);
-    assert_eq!(solver.get_node_rect(panels[0]).y, 52 - DASHBOARD_SCROLL_Y);
+    assert_eq!([scrolled_bar.y, scrolled_bar.h], [0, 66]);
+    assert_eq!(solver.get_node_rect(panels[0]).y, 66 - DASHBOARD_SCROLL_Y);
 }
 
 // Catches a guest that emits the modal anywhere but last under the root, and a solver that scrolls an overlay child of the root or lets a click inside the panel reach the backdrop

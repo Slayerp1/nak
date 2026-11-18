@@ -10,8 +10,7 @@ const MAX_CARD_COUNT: u32 = 25_000;
 const COUNT_FIELD_BYTES: usize = 16;
 const COUNT_FIELD_WIDTH: u16 = 68;
 const COUNT_FIELD_HEIGHT: u16 = 24;
-const LAYOUT_PILL_HEIGHT: u16 = 24;
-const LAYOUT_PILL_PADDING_X: u16 = 8;
+const BAR_ROW_HEIGHT: u16 = 38;
 const CARD_WIDTH: u16 = 220;
 const CARD_PADDING: u16 = 12;
 const GRID_LAYOUT: u32 = 0;
@@ -97,7 +96,7 @@ fn render(ui: &mut Ui, ctx: &FrameContext) {
     ui.container(Style::new().col().bg(theme.bg), |ui| {
         let page = Style::new().col().expand_w().pad(16).gap(12);
         ui.container(page, |ui| {
-            ui.node(Style::new().h(24));
+            ui.node(Style::new().h(BAR_ROW_HEIGHT));
             let board = if masonry {
                 Style::new().masonry().expand_w().gap(12)
             } else {
@@ -185,7 +184,12 @@ fn write_pinned_bar(ui: &mut Ui, layout: u32, live: bool, clicks: u32) {
         .id(BAR_BACKDROP);
     ui.container(backdrop, |ui| {
         ui.node(Style::new().h(16));
-        let row = Style::new().row().center_cross().pad_xy(16, 0).gap(12);
+        let row = Style::new()
+            .row()
+            .center_cross()
+            .h(BAR_ROW_HEIGHT)
+            .pad_xy(16, 0)
+            .gap(12);
         ui.container(row, |ui| {
             ui.text(Style::new().font(20).text_color(theme.text), "Dashboard");
             ui.container(Style::new().row().center_cross().gap(6), |ui| {
@@ -204,28 +208,16 @@ fn write_pinned_bar(ui: &mut Ui, layout: u32, live: bool, clicks: u32) {
                 ui.text_input(count_field, COUNT_TEXT.get_ref(), "");
                 ui.text(Style::new().font(16).text_color(theme.text_muted), "cards");
             });
-            write_layout_pill(ui, GRID_PILL, "Grid", layout == GRID_LAYOUT);
-            write_layout_pill(ui, MASONRY_PILL, "Masonry", layout == MASONRY_LAYOUT);
+            ui.container(ui.style_pill_group(), |ui| {
+                ui.selectable_pill(GRID_PILL, "Grid", layout == GRID_LAYOUT);
+                ui.selectable_pill(MASONRY_PILL, "Masonry", layout == MASONRY_LAYOUT);
+            });
             ui.toggle(LIVE_TOGGLE, "Live", live);
             let counter = Style::new().font(16).text_color(theme.text);
             ui.text(counter, ("clicks: ", clicks));
         });
         ui.node(Style::new().h(12));
     });
-}
-
-fn write_layout_pill(ui: &mut Ui, id: u64, label: &str, is_selected: bool) {
-    let variant = if is_selected {
-        Variant::Secondary
-    } else {
-        Variant::Ghost
-    };
-    let pill = ui
-        .style_button(id, variant)
-        .h(LAYOUT_PILL_HEIGHT)
-        .pad_xy(LAYOUT_PILL_PADDING_X, 0)
-        .font(16);
-    ui.text(pill, label);
 }
 
 fn write_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {

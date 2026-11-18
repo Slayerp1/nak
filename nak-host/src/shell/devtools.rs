@@ -14,7 +14,7 @@ use nak_abi::{
     LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WIDTH_PERMILLE,
     LAYOUT_WRAP, UiElement,
 };
-use nak_ui::{KV_FONT_SIZE, Style, TextSource, Ui, Variant, id, with_alpha};
+use nak_ui::{KV_FONT_SIZE, Style, Ui, Variant, id, with_alpha};
 
 pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
     DevToolsTab::Performance,
@@ -25,13 +25,13 @@ pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
 pub(super) const PRESENT_MODE: u64 = id("present_mode");
 pub(super) const ENGINE: u64 = id("engine");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
-const DEVTOOLS_WIDTH: u16 = 356;
-const DEVTOOLS_HEIGHT: u16 = 510;
+const DEVTOOLS_WIDTH: u16 = 400;
+const DEVTOOLS_HEIGHT: u16 = 560;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_CONTENT_WIDTH: u16 = DEVTOOLS_WIDTH - 2 * DEVTOOLS_PADDING;
 const DEVTOOLS_GAP: u16 = 6;
 const DEVTOOLS_ROW_GAP: u16 = 2;
-const PRESENT_BUTTON_HEIGHT: u16 = 22;
+const PRESENT_BUTTON_HEIGHT: u16 = 24;
 const PRESENT_BUTTON_PADDING: u16 = 8;
 const GAUGE_HEIGHT: u16 = 8;
 const INSPECTOR_CONTENT_ALPHA: u8 = 0x55;
@@ -261,7 +261,7 @@ pub(super) fn write_devtools(
             }
         });
         ui.container(
-            Style::new().col().gap(DEVTOOLS_ROW_GAP),
+            Style::new().col().expand_w().gap(DEVTOOLS_ROW_GAP),
             |ui| match current {
                 DevToolsTab::Performance => {
                     write_performance_rows(ui, devtools, tab.get_active_view())
@@ -372,8 +372,8 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
     write_button_row(ui, "present", PRESENT_MODE, timings.present_mode);
     ui.kv_row("resizes", format_args!("{}", timings.resizes));
     ui.kv_row("frames", format_args!("{}", timings.frames_presented));
-    write_wide_row(ui, "device", devtools.name_of_gpu.as_str());
-    write_wide_row(ui, "driver", devtools.driver_info.as_str());
+    ui.kv_row("device", devtools.name_of_gpu.as_str());
+    ui.kv_row("driver", devtools.driver_info.as_str());
 }
 
 fn write_engine_row(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
@@ -444,11 +444,7 @@ fn write_elements_rows(
         "rect",
         format_args!("x {}, y {}, w {}, h {}", rect.x, rect.y, rect.w, rect.h),
     );
-    write_wide_row(
-        ui,
-        "flags",
-        format_args!("{}", format_layout_flags(element.layout_flags)),
-    );
+    ui.kv_row("flags", &format_layout_flags(element.layout_flags));
     let [top, right, bottom, left] = element.padding;
     ui.kv_row("padding", format_args!("{top} {right} {bottom} {left}"));
     ui.kv_row("gap", format_args!("{}", element.gap));
@@ -470,10 +466,13 @@ fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     let tail_bytes = u64::from(view.get_solver().get_frame_bytes_used());
     ui.kv_row(
         "elements",
-        format_args!("{element_count} x {ELEMENT_BYTES} B = {element_bytes} B"),
+        format_args!(
+            "{element_count} x {ELEMENT_BYTES} B = {} KB",
+            element_bytes.div_ceil(1024)
+        ),
     );
-    ui.kv_row("frame tail", format_args!("{tail_bytes} B"));
-    ui.kv_row("frame arena", format_args!("{} B", header.frame_arena_size));
+    write_kb_row(ui, "frame tail", tail_bytes);
+    write_kb_row(ui, "frame arena", u64::from(header.frame_arena_size));
     write_frame_gauge(
         ui,
         element_bytes,
@@ -482,9 +481,12 @@ fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     );
     ui.kv_row(
         "heap",
-        format_args!("{} B, usage: guest-side", header.heap_size),
+        format_args!(
+            "{} KB, usage: guest-side",
+            u64::from(header.heap_size).div_ceil(1024)
+        ),
     );
-    ui.kv_row("stack", format_args!("{} B", header.stack_size));
+    write_kb_row(ui, "stack", u64::from(header.stack_size));
 }
 
 fn write_frame_gauge(
@@ -527,11 +529,7 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
         return;
     };
     let header = guest.read_header();
-    write_wide_row(
-        ui,
-        "address",
-        format_args!("{}", guest.format_address_without_key()),
-    );
+    ui.kv_row("address", &guest.format_address_without_key());
     if let Some(status) = guest.format_key_status() {
         ui.kv_row_with("key", |ui| ui.badge(&status, guest.pick_key_tone()));
     }
@@ -545,12 +543,12 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     {
         ui.kv_row("TX / RX", format_args!("{tx} B / {rx} B"));
     }
-    ui.kv_row("image", format_args!("{} B", guest.get_image_len()));
-    ui.kv_row("code", format_args!("{} B", header.code_size));
-    ui.kv_row("rodata", format_args!("{} B", header.rodata_size));
-    ui.kv_row("data", format_args!("{} B", header.data_size));
-    ui.kv_row("bss", format_args!("{} B", header.bss_size));
-    write_wide_row(ui, "app id", &format_hex(&header.app_id));
+    write_kb_row(ui, "image", guest.get_image_len() as u64);
+    write_kb_row(ui, "code", u64::from(header.code_size));
+    write_kb_row(ui, "rodata", u64::from(header.rodata_size));
+    write_kb_row(ui, "data", u64::from(header.data_size));
+    write_kb_row(ui, "bss", u64::from(header.bss_size));
+    ui.kv_row("app id", &format_hex(&header.app_id));
     ui.kv_row("app version", header.app_version);
     ui.kv_row("pubkey", &format_hex(&header.pubkey[..8]));
     write_us_row(ui, "verify", guest.get_verify_us());
@@ -561,22 +559,16 @@ fn write_unloaded_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, page_source:
         ui.kv_row("source", page_source);
         return;
     };
-    write_wide_row(ui, "address", &view.get_address());
-    write_wide_row(ui, "load", &status);
-}
-
-fn write_wide_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: impl TextSource) {
-    ui.kv_row_with(key, |_| {});
-    let value_style = Style::new()
-        .wrap()
-        .w(DEVTOOLS_CONTENT_WIDTH)
-        .font(KV_FONT_SIZE)
-        .text_color(ui.theme.text);
-    ui.text(value_style, value);
+    ui.kv_row("address", &view.get_address());
+    ui.kv_row("load", &status);
 }
 
 fn write_us_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, us: f64) {
     ui.kv_row(key, format_args!("{us:.1} {MICROSECONDS}"));
+}
+
+fn write_kb_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, bytes: u64) {
+    ui.kv_row(key, format_args!("{} KB", bytes.div_ceil(1024)));
 }
 
 fn format_layout_flags(flags: u32) -> String {
@@ -638,9 +630,9 @@ mod tests {
     const LONG_NAME_OF_GPU: &str = "NVIDIA GeForce RTX 4090 Laptop GPU";
     const LONG_DRIVER_INFO: &str = "2026.04.17 (AMD proprietary shader compiler)";
 
-    // Catches a DevTools row at 14 px that runs into the right or the bottom padding of the panel, for a guest pane, for an element of a host page, with the dropped row shown and with long GPU and driver names.
+    // Catches a DevTools row at 16 px that runs into the right or the bottom padding of the panel, for a guest pane, for an element of a host page, with the dropped row shown and with long GPU and driver names.
     #[test]
-    fn every_devtools_tab_fits_inside_the_panel_at_14_px() {
+    fn every_devtools_tab_fits_inside_the_panel_at_16_px() {
         let key = "8f".repeat(32);
         let remote = |link: &str| GuestAddress::Remote(RemoteAddress::parse(link).unwrap());
         let slowest = LoadTimings {

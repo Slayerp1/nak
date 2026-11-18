@@ -20,7 +20,7 @@ use nak_abi::{
 pub const BADGE_FONT_SIZE: u16 = 14;
 pub const BADGE_PADDING_X: u16 = 8;
 pub const BUTTON_HEIGHT: u16 = 32;
-pub const KV_FONT_SIZE: u16 = 14;
+pub const KV_FONT_SIZE: u16 = 16;
 pub const PILL_FONT_SIZE: u16 = 16;
 pub const PILL_MIN_WIDTH: u16 = 2 * PILL_PADDING + PILL_CLOSE_SIZE;
 pub const SELECTION_COLOR: u32 = with_alpha(MOCHA_BLUE, SELECTION_ALPHA);
@@ -31,7 +31,7 @@ const ICON_FONT_SIZE: u16 = 20;
 const TEXT_FIELD_PADDING: u16 = 10;
 const TEXT_FIELD_FONT_SIZE: u16 = 16;
 const TEXT_AREA_PADDING_Y: u16 = 6;
-const KV_KEY_WIDTH: u16 = 110;
+const KV_KEY_WIDTH: u16 = 120;
 const TONE_FILL_ALPHA: u8 = 0x33;
 const BANNER_PANEL: u64 = id("nak_ui::banner");
 const MODAL_BACKDROP_ALPHA: u8 = 0xB0;
@@ -186,21 +186,18 @@ impl<S: ElementSink> Ui<S> {
     }
 
     pub fn kv_row(&mut self, key: &str, value: impl TextSource) {
-        self.kv_row_with(key, |ui| {
-            let value_style = Style::new().font(KV_FONT_SIZE).text_color(ui.theme.text);
+        self.write_kv_row(Style::new(), key, |ui| {
+            let value_style = Style::new()
+                .wrap()
+                .expand_w()
+                .font(KV_FONT_SIZE)
+                .text_color(ui.theme.text);
             ui.text(value_style, value);
         });
     }
 
     pub fn kv_row_with(&mut self, key: &str, value: impl FnOnce(&mut Self)) {
-        self.container(Style::new().row().center_cross().gap(8), |ui| {
-            let key_style = Style::new()
-                .w(KV_KEY_WIDTH)
-                .font(KV_FONT_SIZE)
-                .text_color(ui.theme.text_muted);
-            ui.text(key_style, key);
-            value(ui);
-        });
+        self.write_kv_row(Style::new().center_cross(), key, value);
     }
 
     pub fn tab_pill(
@@ -411,7 +408,7 @@ impl<S: ElementSink> Ui<S> {
                 ui.node(knob);
             });
             if !label.is_empty() {
-                ui.text(Style::new().font(14).text_color(theme.text), label);
+                ui.text(Style::new().font(16).text_color(theme.text), label);
             }
         })
     }
@@ -597,6 +594,17 @@ impl<S: ElementSink> Ui<S> {
 
     pub fn into_sink(self) -> S {
         self.sink
+    }
+
+    fn write_kv_row(&mut self, row: Style, key: &str, value: impl FnOnce(&mut Self)) {
+        self.container(row.row().expand_w().gap(8), |ui| {
+            let key_style = Style::new()
+                .w(KV_KEY_WIDTH)
+                .font(KV_FONT_SIZE)
+                .text_color(ui.theme.text_muted);
+            ui.text(key_style, key);
+            value(ui);
+        });
     }
 
     fn style_text_input(&self, id: u64) -> Style {

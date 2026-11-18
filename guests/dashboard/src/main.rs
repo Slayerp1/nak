@@ -8,7 +8,7 @@ use nak_sdk::{FrameContext, MB, Style, TextBuffer, Tone, Ui, Variant, id, id_idx
 const DEFAULT_CARD_COUNT: u32 = 10_000;
 const MAX_CARD_COUNT: u32 = 25_000;
 const COUNT_FIELD_BYTES: usize = 16;
-const COUNT_FIELD_WIDTH: u16 = 60;
+const COUNT_FIELD_WIDTH: u16 = 68;
 const COUNT_FIELD_HEIGHT: u16 = 24;
 const CARD_WIDTH: u16 = 220;
 const CARD_PADDING: u16 = 12;
@@ -195,18 +195,18 @@ fn write_pinned_bar(ui: &mut Ui, layout: u32, live: bool, clicks: u32) {
                     .h(COUNT_FIELD_HEIGHT)
                     .pad_xy(8, 0)
                     .radius(6)
-                    .font(14)
+                    .font(16)
                     .bg(theme.surface)
                     .border(theme.border, 1)
                     .text_color(theme.text);
                 ui.text_input(count_field, COUNT_TEXT.get_ref(), "");
-                ui.text(Style::new().font(14).text_color(theme.text_muted), "cards");
+                ui.text(Style::new().font(16).text_color(theme.text_muted), "cards");
             });
             ui.selectable_pill(GRID_PILL, "Grid", layout == GRID_LAYOUT);
             ui.selectable_pill(MASONRY_PILL, "Masonry", layout == MASONRY_LAYOUT);
             ui.toggle(LIVE_TOGGLE, "Live", live);
-            let muted = Style::new().font(14).text_color(theme.text_muted);
-            ui.text(muted, ("clicks: ", clicks));
+            let counter = Style::new().font(16).text_color(theme.text);
+            ui.text(counter, ("clicks: ", clicks));
         });
         ui.node(Style::new().h(12));
     });

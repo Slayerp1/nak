@@ -1,5 +1,5 @@
-//! Host operating system boundary for process startup preparation, window compositor hooks, clipboard access, the scroll settings of the user, and the folder of user data.
-//! Filters idle or absent Vulkan drivers and implicit layers before instance creation unless overridden by environment variables, raises the main thread above normal priority on Windows, tracks startup stage timings from process birth, reads the wheel and animation settings once at startup, finds the data home of the user, opens data files and folders with owner-only permissions on Linux, and wraps native clipboard, cursor, compositor sync, the file manager, and release error dialogs.
+//! Host operating system boundary for process startup preparation, window compositor hooks, clipboard access, the scroll settings of the user, the folder of user data, and the file manager.
+//! Filters idle or absent Vulkan drivers and implicit layers before instance creation unless overridden by environment variables, raises the main thread above normal priority on Windows, tracks startup stage timings from process birth, reads the wheel and animation settings once at startup, and wraps native clipboard, cursor, compositor sync, and release error dialogs.
 
 use std::env;
 use std::time::Instant;

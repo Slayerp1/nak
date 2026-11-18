@@ -143,6 +143,7 @@ fn rename_with_retries(from: &Path, to: &Path) -> io::Result<()> {
 pub(crate) mod tests {
     use std::cell::Cell;
     use std::env;
+    use std::fs::{File, TryLockError};
     use std::process;
 
     use super::*;
@@ -226,6 +227,7 @@ pub(crate) mod tests {
             first,
             FileStamp::from_metadata(&fs::metadata(&path).unwrap())
         );
+        fs::write(dir.join("state.cfg.tmp"), b"half").unwrap();
         let second = update_atomically(&dir, "state.cfg", true, |current| {
             assert_eq!(current, Some(&b"one"[..]));
             Ok(b"three".to_vec())
@@ -238,6 +240,19 @@ pub(crate) mod tests {
             FileStamp::from_metadata(&fs::metadata(&path).unwrap())
         );
         assert_eq!(read_file_names(&dir), ["state.cfg", "state.cfg.lock"]);
+    }
+
+    #[test]
+    fn an_update_holds_the_lock_of_its_file_until_it_returns() {
+        let root = TempDir::create("update-lock");
+        let lock_path = root.path.join("state.cfg.lock");
+        update_atomically(&root.path, "state.cfg", false, |_| {
+            let second = File::open(&lock_path).unwrap();
+            assert!(matches!(second.try_lock(), Err(TryLockError::WouldBlock)));
+            Ok(Vec::new())
+        })
+        .unwrap();
+        File::open(&lock_path).unwrap().try_lock().unwrap();
     }
 
     #[test]

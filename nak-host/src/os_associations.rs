@@ -23,23 +23,21 @@ fn read_exe_path() -> Result<String, String> {
 
 fn compare_registration<const N: usize>(
     found: &[Option<String>; N],
-    expected: &[String; N],
+    expected: &[&str; N],
+    nak_entries: usize,
     ignores_case: bool,
 ) -> Registration {
-    if found.iter().all(Option::is_none) {
+    if found[..nak_entries].iter().all(Option::is_none) {
         return Registration::NotRegistered;
     }
-    let fold = |text: &str| {
-        if ignores_case {
-            text.to_lowercase()
-        } else {
-            text.to_owned()
-        }
-    };
-    let is_this_nak = found.iter().zip(expected).all(|(found, expected)| {
-        found
-            .as_deref()
-            .is_some_and(|found| fold(found) == fold(expected))
+    let is_this_nak = found.iter().zip(expected).all(|(found, &expected)| {
+        found.as_deref().is_some_and(|found| {
+            if ignores_case {
+                found.to_lowercase() == expected.to_lowercase()
+            } else {
+                found == expected
+            }
+        })
     });
     if is_this_nak {
         Registration::RegisteredToThisNak
@@ -64,6 +62,8 @@ mod os {
     use super::{Registration, compare_registration, read_exe_path};
 
     const IGNORES_PATH_CASE: bool = true;
+    // Explorer also writes the Applications key of the exe at an Open With choice, so that entry comes last and only the three before it make a registration
+    const NAK_ENTRIES: usize = 3;
     const EXTENSION_KEY: &str = "Software\\Classes\\.nak";
     const FILE_TYPE_KEY: &str = "Software\\Classes\\nak.file";
     const SCHEME_KEY: &str = "Software\\Classes\\nak";
@@ -85,17 +85,12 @@ mod os {
         let found = [
             read_command(FILE_TYPE_KEY),
             read_command(SCHEME_KEY),
-            build_application_key(&exe).and_then(|key| read_command(&key)),
             read_value(EXTENSION_KEY),
+            build_application_key(&exe).and_then(|key| read_command(&key)),
         ];
         let command = format_open_command(&exe);
-        let expected = [
-            command.clone(),
-            command.clone(),
-            command,
-            FILE_TYPE_NAME.to_owned(),
-        ];
-        compare_registration(&found, &expected, IGNORES_PATH_CASE)
+        let expected = [command.as_str(), &command, FILE_TYPE_NAME, &command];
+        compare_registration(&found, &expected, NAK_ENTRIES, IGNORES_PATH_CASE)
     }
 
     pub fn register() -> Result<(), String> {
@@ -303,12 +298,10 @@ mod os {
             read_text(&applications.join(LINK_ENTRY_NAME)),
             read_text(&mime_package).map(|_| MIME_PACKAGE.to_owned()),
         ];
-        let expected = [
-            format_desktop_entry(&exe, FILE_FIELD_CODE, FILE_MIME_TYPE),
-            format_desktop_entry(&exe, LINK_FIELD_CODE, LINK_MIME_TYPE),
-            MIME_PACKAGE.to_owned(),
-        ];
-        compare_registration(&found, &expected, IGNORES_PATH_CASE)
+        let file_entry = format_desktop_entry(&exe, FILE_FIELD_CODE, FILE_MIME_TYPE);
+        let link_entry = format_desktop_entry(&exe, LINK_FIELD_CODE, LINK_MIME_TYPE);
+        let expected = [file_entry.as_str(), &link_entry, MIME_PACKAGE];
+        compare_registration(&found, &expected, found.len(), IGNORES_PATH_CASE)
     }
 
     // A file manager fills %u with a file URI and %f with a path, so files and links get one entry each
@@ -396,30 +389,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_every_entry_of_this_nak_registers_it_and_only_no_entry_leaves_it_unregistered() {
-        let expected = [
-            "\"C:\\Users\\Ζωή\\nak.exe\" -- \"%1\"".to_owned(),
-            "nak.file".to_owned(),
-        ];
+    fn only_every_entry_of_this_nak_registers_it_and_no_entry_of_nak_leaves_it_unregistered() {
+        let expected = ["\"C:\\Users\\Ζωή\\nak.exe\" -- \"%1\"", "nak.file"];
         let other_case = [
             Some("\"c:\\users\\ΖΩΉ\\NAK.EXE\" -- \"%1\"".to_owned()),
             Some("NAK.FILE".to_owned()),
         ];
         assert_eq!(
-            compare_registration(&other_case, &expected, true),
+            compare_registration(&other_case, &expected, 2, true),
             Registration::RegisteredToThisNak
         );
         assert_eq!(
-            compare_registration(&other_case, &expected, false),
+            compare_registration(&other_case, &expected, 2, false),
             Registration::RegisteredToAnotherPath
         );
         assert_eq!(
-            compare_registration(&[None, None], &expected, true),
+            compare_registration(&[None, None], &expected, 2, true),
             Registration::NotRegistered
         );
         let partial = [other_case[0].clone(), None];
         assert_eq!(
-            compare_registration(&partial, &expected, true),
+            compare_registration(&partial, &expected, 2, true),
             Registration::RegisteredToAnotherPath
         );
         let moved = [
@@ -427,7 +417,16 @@ mod tests {
             other_case[1].clone(),
         ];
         assert_eq!(
-            compare_registration(&moved, &expected, true),
+            compare_registration(&moved, &expected, 2, true),
+            Registration::RegisteredToAnotherPath
+        );
+        let made_by_explorer = [None, moved[0].clone()];
+        assert_eq!(
+            compare_registration(&made_by_explorer, &expected, 1, true),
+            Registration::NotRegistered
+        );
+        assert_eq!(
+            compare_registration(&made_by_explorer, &expected, 2, true),
             Registration::RegisteredToAnotherPath
         );
     }

@@ -64,6 +64,34 @@ pub enum CloseLastView {
     Close,
 }
 
+#[derive(PartialEq)]
+pub struct CrashReports {
+    pub count: usize,
+    pub latest: PathBuf,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum SettingsAction {
+    ToggleSmoothScroll,
+    DecreaseWheelLines,
+    IncreaseWheelLines,
+    JumpToClickedSpot,
+    ScrollByPage,
+    UseSystemScroll,
+    ShowHomeOnLastTab,
+    ShowHomeOnEveryTab,
+    NeverShowHome,
+    AutoHideAddressBar,
+    AlwaysShowAddressBar,
+    FetchSymbolsOnFault,
+    FetchSymbolsOnLoad,
+    Register,
+    Unregister,
+    OpenLatestCrashReport,
+    OpenCrashReports,
+    OpenDataDir,
+}
+
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct SettingsState {
@@ -254,9 +282,8 @@ impl SettingsState {
     }
 
     fn set_text(&mut self, text: String) {
-        let lines = split_lines(&text);
-        self.values = calculate_values(self.os_defaults, &lines);
-        self.invalid_values = format_invalid_values(self.os_defaults, &lines);
+        self.values = self.os_defaults;
+        self.invalid_values = apply_known_keys(&mut self.values, &split_lines(&text));
         self.text = text;
     }
 
@@ -264,34 +291,6 @@ impl SettingsState {
         let data_dir = self.data_dir.as_ref()?;
         Some(data_dir.path.join(CRASHES_DIR_NAME))
     }
-}
-
-#[derive(PartialEq)]
-pub struct CrashReports {
-    pub count: usize,
-    pub latest: PathBuf,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub enum SettingsAction {
-    ToggleSmoothScroll,
-    DecreaseWheelLines,
-    IncreaseWheelLines,
-    JumpToClickedSpot,
-    ScrollByPage,
-    UseSystemScroll,
-    ShowHomeOnLastTab,
-    ShowHomeOnEveryTab,
-    NeverShowHome,
-    AutoHideAddressBar,
-    AlwaysShowAddressBar,
-    FetchSymbolsOnFault,
-    FetchSymbolsOnLoad,
-    Register,
-    Unregister,
-    OpenLatestCrashReport,
-    OpenCrashReports,
-    OpenDataDir,
 }
 
 struct KeyChange<'a> {
@@ -355,79 +354,40 @@ fn find_value<'a>(lines: &[&'a str], key: &str) -> Option<&'a str> {
     line.split_once(KEY_END).map(|(_, value)| value.trim())
 }
 
-fn calculate_values(os_defaults: Settings, lines: &[&str]) -> Settings {
-    let mut values = os_defaults;
-    for key in KNOWN_KEYS {
-        if let Some(value) = find_value(lines, key) {
-            apply_value(&mut values, key, value);
-        }
-    }
-    values
-}
-
-fn format_invalid_values(os_defaults: Settings, lines: &[&str]) -> Option<String> {
-    let mut checked = os_defaults;
+fn apply_known_keys(values: &mut Settings, lines: &[&str]) -> Option<String> {
     let invalid: Vec<String> = KNOWN_KEYS
         .into_iter()
         .filter_map(|key| {
             let value = find_value(lines, key)?;
-            let is_valid = apply_value(&mut checked, key, value);
-            (!is_valid).then(|| format!("{key}{KEY_END}{value}"))
+            let applied = apply_value(values, key, value);
+            applied.is_none().then(|| format!("{key}{KEY_END}{value}"))
         })
         .collect();
     (!invalid.is_empty()).then(|| format!("{INVALID_VALUE_WARNING} {}", invalid.join(", ")))
 }
 
-fn apply_value(values: &mut Settings, key: &str, value: &str) -> bool {
+fn apply_value(values: &mut Settings, key: &str, value: &str) -> Option<()> {
     let scroll = &mut values.scroll;
     match key {
         SMOOTH_SCROLL_KEY if IS_SMOOTH_SCROLL_SETTABLE => {
-            let Some(is_smooth) = parse_switch(value) else {
-                return false;
-            };
-            scroll.is_smooth = is_smooth;
+            scroll.is_smooth = parse_choice(value, OFF, ON)?;
         }
-        WHEEL_LINES_KEY => {
-            let Some(wheel_step) = parse_wheel_step(value) else {
-                return false;
-            };
-            scroll.wheel_step = wheel_step;
-        }
-        SCROLLBAR_TRACK_KEY => {
-            let Some(track_pages) = parse_track(value) else {
-                return false;
-            };
-            scroll.track_pages = track_pages;
-        }
-        CLOSE_LAST_VIEW_KEY => {
-            let Some(close_last_view) = parse_close_last_view(value) else {
-                return false;
-            };
-            values.close_last_view = close_last_view;
-        }
+        WHEEL_LINES_KEY => scroll.wheel_step = parse_wheel_step(value)?,
+        SCROLLBAR_TRACK_KEY => scroll.track_pages = parse_choice(value, SPOT, PAGE)?,
+        CLOSE_LAST_VIEW_KEY => values.close_last_view = parse_close_last_view(value)?,
         ADDRESS_BAR_KEY => {
-            let Some(always_shows_address_bar) = parse_address_bar(value) else {
-                return false;
-            };
-            values.always_shows_address_bar = always_shows_address_bar;
+            values.always_shows_address_bar = parse_choice(value, AUTO_HIDE, ALWAYS)?;
         }
         SYMBOL_FETCH_KEY => {
-            let Some(fetches_symbols_on_load) = parse_symbol_fetch(value) else {
-                return false;
-            };
-            values.fetches_symbols_on_load = fetches_symbols_on_load;
+            values.fetches_symbols_on_load = parse_choice(value, ON_FAULT, ON_LOAD)?;
         }
         _ => {}
     }
-    true
+    Some(())
 }
 
-fn parse_switch(value: &str) -> Option<bool> {
-    match value {
-        ON => Some(true),
-        OFF => Some(false),
-        _ => None,
-    }
+fn parse_choice(value: &str, word_of_false: &str, word_of_true: &str) -> Option<bool> {
+    (value == word_of_false || value == word_of_true).then_some(value == word_of_true)
 }
 
 fn parse_wheel_step(value: &str) -> Option<WheelStep> {
@@ -440,35 +400,11 @@ fn parse_wheel_step(value: &str) -> Option<WheelStep> {
         .then_some(WheelStep::Lines(lines))
 }
 
-fn parse_track(value: &str) -> Option<bool> {
-    match value {
-        PAGE => Some(true),
-        SPOT => Some(false),
-        _ => None,
-    }
-}
-
 fn parse_close_last_view(value: &str) -> Option<CloseLastView> {
     match value {
         HOME_ON_LAST_TAB => Some(CloseLastView::HomeOnLastTab),
         HOME_ON_EVERY_TAB => Some(CloseLastView::HomeOnEveryTab),
         CLOSE => Some(CloseLastView::Close),
-        _ => None,
-    }
-}
-
-fn parse_address_bar(value: &str) -> Option<bool> {
-    match value {
-        ALWAYS => Some(true),
-        AUTO_HIDE => Some(false),
-        _ => None,
-    }
-}
-
-fn parse_symbol_fetch(value: &str) -> Option<bool> {
-    match value {
-        ON_LOAD => Some(true),
-        ON_FAULT => Some(false),
         _ => None,
     }
 }
@@ -521,7 +457,7 @@ fn parse_report_seconds(name: &str) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
 
     use super::*;
@@ -538,12 +474,16 @@ mod tests {
         fetches_symbols_on_load: false,
     };
 
-    fn read_settings(dir: &TempDir) -> SettingsState {
+    pub(crate) fn read_temp_settings(dir: &TempDir, os_defaults: Settings) -> SettingsState {
         let data_dir = DataDir {
             path: dir.path.clone(),
             source: "--data-dir",
         };
-        SettingsState::read(OS_DEFAULTS, Some(data_dir))
+        SettingsState::read(os_defaults, Some(data_dir))
+    }
+
+    fn read_settings(dir: &TempDir) -> SettingsState {
+        read_temp_settings(dir, OS_DEFAULTS)
     }
 
     fn read_stamp(dir: &TempDir) -> Option<FileStamp> {
@@ -573,7 +513,11 @@ mod tests {
             state.get_banner(),
             IS_SMOOTH_SCROLL_SETTABLE.then_some(warning.as_str())
         );
-        let read_values = |text: &str| calculate_values(OS_DEFAULTS, &split_lines(text)).scroll;
+        let read_values = |text: &str| {
+            let mut values = OS_DEFAULTS;
+            apply_known_keys(&mut values, &split_lines(text));
+            values.scroll
+        };
         assert!(matches!(
             read_values("wheel_lines = 10").wheel_step,
             WheelStep::Lines(10)
@@ -698,11 +642,7 @@ mod tests {
             },
             ..OS_DEFAULTS
         };
-        let data_dir = DataDir {
-            path: dir.path.clone(),
-            source: "--data-dir",
-        };
-        let mut state = SettingsState::read(os_page_lines, Some(data_dir));
+        let mut state = read_temp_settings(&dir, os_page_lines);
         let mut press = |action| {
             state.apply_action(action);
             fs::read_to_string(&path).unwrap()

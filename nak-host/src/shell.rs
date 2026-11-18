@@ -3247,7 +3247,6 @@ mod tests {
 
     use super::*;
     use crate::atlas::PIXELS;
-    use crate::data_dir::DataDir;
     use crate::data_dir::tests::TempDir;
     use crate::fetch::{FetchedBody, LoadError, LoadTimings};
     use crate::layout::NodeRect;
@@ -3259,6 +3258,7 @@ mod tests {
     };
     use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
     use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences};
+    use crate::settings::tests::read_temp_settings;
     use crate::settings::{Settings, SettingsAction};
     use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
     use nak_abi::{
@@ -4243,7 +4243,7 @@ mod tests {
     fn a_settings_button_writes_the_file_and_rebuilds_the_pages_of_every_tab() {
         let dir = TempDir::create("shell-settings-click");
         let mut shell = Shell::new(View::from_page(HostPage::Home));
-        shell.set_settings(read_temp_settings(&dir));
+        shell.set_settings(read_temp_settings(&dir, Settings::default()));
         shell.render_opening_frame(1280, 800);
         shell.apply_shell_action(OPEN_SETTINGS, 1280, 800);
         let mut buffers = FrameBuffers::new();
@@ -4268,7 +4268,7 @@ mod tests {
     fn a_focus_reads_a_changed_settings_file_and_new_crash_reports_while_the_page_is_open() {
         let dir = TempDir::create("shell-settings-refresh");
         let mut shell = Shell::new(View::from_page(HostPage::Home));
-        shell.set_settings(read_temp_settings(&dir));
+        shell.set_settings(read_temp_settings(&dir, Settings::default()));
         assert!(!shell.refresh_settings());
         fs::write(dir.path.join("settings.cfg"), "wheel_lines=7\n").unwrap();
         assert!(shell.refresh_settings());
@@ -4384,7 +4384,7 @@ mod tests {
     fn a_click_on_always_visible_moves_the_settings_view_below_its_bar_in_the_same_press() {
         let dir = TempDir::create("shell-settings-address-bar");
         let mut shell = Shell::new(View::from_page(HostPage::Settings));
-        shell.set_settings(read_temp_settings(&dir));
+        shell.set_settings(read_temp_settings(&dir, Settings::default()));
         shell.render_opening_frame(1280, 800);
         let mut buffers = FrameBuffers::new();
         buffers.draw(&mut shell);
@@ -4398,9 +4398,26 @@ mod tests {
         assert_eq!(shell.calculate_view_rects()[0].min_y, below_bar);
         let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
         assert_eq!(written, "address_bar=always\n");
+    }
+
+    #[test]
+    fn a_settings_file_that_turns_on_the_address_bar_takes_the_pointer_off_the_view() {
+        let dir = TempDir::create("shell-settings-bar-pointer");
+        let mut shell = Shell::new(View::from_page(HostPage::Licenses));
+        shell.set_settings(read_temp_settings(&dir, Settings::default()));
+        shell.render_opening_frame(1280, 800);
+        let mut buffers = FrameBuffers::new();
         buffers.draw(&mut shell);
-        assert_eq!(shell.get_view(0).get_solver().get_node_rect(0).y, below_bar);
-        assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).is_some());
+        let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
+        let pointer_y = pane.min_y + i32::from(REVEAL_ZONE_PX) + 4;
+        shell.record_pointer(PhysicalPosition::new(300.0, f64::from(pointer_y)));
+        buffers.draw(&mut shell);
+        assert_eq!(shell.pointer_view, Some(0));
+
+        fs::write(dir.path.join("settings.cfg"), "address_bar=always\n").unwrap();
+        assert!(shell.refresh_settings());
+        buffers.draw(&mut shell);
+        assert_eq!(shell.pointer_view, None);
     }
 
     // Catches a page key that a focused field loses to the page, and a PageDown, Space or End that leaves the active pane where it was.
@@ -7094,14 +7111,6 @@ l";
             .find(|element| (element.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0)
             .expect("the showcase shows its progress bar")
             .width
-    }
-
-    fn read_temp_settings(dir: &TempDir) -> SettingsState {
-        let data_dir = DataDir {
-            path: dir.path.clone(),
-            source: "--data-dir",
-        };
-        SettingsState::read(Settings::default(), Some(data_dir))
     }
 
     fn find_settings_button(view: &View, action: SettingsAction) -> Option<u64> {

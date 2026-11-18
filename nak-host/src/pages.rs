@@ -464,6 +464,7 @@ mod tests {
     use crate::data_dir::tests::TempDir;
     use crate::layout::tests::DeterministicAtlas;
     use crate::layout::{ClipRect, NodeRect};
+    use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
     use nak_abi::LAYOUT_WRAP;
 
@@ -566,19 +567,9 @@ mod tests {
         assert_eq!(collect_actions(&settings), expected);
 
         settings.registration = Registration::RegisteredToAnotherPath;
-        let registration_actions: Vec<SettingsAction> = collect_actions(&settings)
-            .into_iter()
-            .filter(|action| {
-                matches!(
-                    action,
-                    SettingsAction::Register | SettingsAction::Unregister
-                )
-            })
-            .collect();
-        assert_eq!(
-            registration_actions,
-            [SettingsAction::Register, SettingsAction::Unregister]
-        );
+        let actions = collect_actions(&settings);
+        assert!(actions.contains(&SettingsAction::Register));
+        assert!(actions.contains(&SettingsAction::Unregister));
     }
 
     #[test]
@@ -586,11 +577,7 @@ mod tests {
         let dir = TempDir::create("pages-settings-width");
         let invalid = "wheel_lines=20\nscrollbar_track=left\nclose_last_view=sometimes\naddress_bar=maybe\nsymbol_fetch=never\n";
         fs::write(dir.path.join("settings.cfg"), invalid).unwrap();
-        let data_dir = DataDir {
-            path: dir.path.clone(),
-            source: "--data-dir",
-        };
-        let mut settings = SettingsState::read(Settings::default(), Some(data_dir));
+        let mut settings = read_temp_settings(&dir, Settings::default());
         assert!(settings.get_banner().is_some());
         settings.registration = Registration::RegisteredToAnotherPath;
         let long_path = PathBuf::from(

@@ -1,0 +1,798 @@
+use std::env;
+use std::fs;
+use std::process;
+use std::sync::Mutex;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use super::*;
+use crate::atlas::PIXELS;
+use crate::fetch::LoadPayload;
+use crate::fetch::tests::{build_header, parse_link, serve_reply};
+use crate::layout::{NodeRect, TextPos};
+use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
+use crate::sandbox::test_support::{
+    TEST_KEY, build_overlapping_frame_image, build_panic_image, build_timed_redraw_image,
+    counted_loop_image, counted_output_loop_image,
+};
+use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
+use nak_abi::{
+    LAYOUT_RGBA_BUFFER, NAK_MAGIC, NAK_WIRE_VERSION, PRIM_KIND_ICON_RGBA, WIRE_STATUS_OK,
+};
+use nak_ui::id_idx;
+use winit::event::Ime;
+
+const CACHE_VIEW_W: u16 = 800;
+const CACHE_VIEW_H: u16 = 300;
+const CACHE_NARROW_VIEW_W: u16 = 560;
+const CACHE_PRIMITIVES: usize = 8192;
+const CACHE_IDLE_FRAMES: usize = 5;
+const CACHE_SCROLL_Y: i32 = 240;
+const CACHE_SLOT_COUNT: usize = 2;
+const SOLVE_ATLAS_BYTES: usize = 64 * 1024;
+const NO_POINTER: [i32; 2] = [-1, -1];
+const REDRAW_AT_US: u64 = 2_500;
+const HOT_FRAME_INSTRUCTIONS: u32 = calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS);
+// The counted loop runs two instructions per iteration, so these two counts land each frame halfway between the hot threshold and the limit
+const LOOP_ITERATIONS: u32 = (HOT_FRAME_INSTRUCTIONS + MAX_FRAME_INSTRUCTIONS) / 4;
+const INIT_LOOP_ITERATIONS: u32 = (calculate_hot_frame_instructions(MAX_FIRST_FRAME_INSTRUCTIONS)
+    + MAX_FIRST_FRAME_INSTRUCTIONS)
+    / 4;
+const RUNAWAY_INIT_LOOP_ITERATIONS: u32 = MAX_FIRST_FRAME_INSTRUCTIONS / 2;
+const LICENSES_VIEW_H: i32 = 200;
+const THUMB_SHIFT_PX: i32 = 10;
+const LOAD_WAIT: Duration = Duration::from_secs(5);
+const OTHER_KEY: [u8; 32] = [0x11; 32];
+const MARK_DEADLINE: Duration = Duration::from_millis(1);
+
+impl View {
+    pub(crate) fn rewind_solve_cache_to_first_idle_frame(&mut self) {
+        self.solve_cache.idle_frames = 1;
+    }
+
+    pub(crate) fn is_copying_kept_solve(&self) -> bool {
+        self.solve_cache.idle_frames == COPY_IDLE_FRAMES
+    }
+
+    pub(crate) fn raise_hover_wake(&mut self) {
+        self.solver.raise_output_flags(FRAME_OUTPUT_HOVER_WAKE);
+    }
+
+    pub(crate) fn is_fetching_symbol_table(&self) -> bool {
+        matches!(
+            self.get_guest().map(|guest| &guest.fault_symbol),
+            Some(FaultSymbol::LookingUp { .. })
+        )
+    }
+
+    pub(crate) fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
+        let settings = SettingsState::default();
+        if let Some(job) = self.dispatch_render(context, false, &settings, timings) {
+            let job = self.run_held_job(job);
+            self.adopt_render(job, None, timings);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn set_avg_job_us(&mut self, avg_job_us: f64) {
+        self.avg_job_us = avg_job_us;
+    }
+
+    pub(crate) fn read_guest_frame_context(&self) -> FrameContext {
+        self.get_guest_instance().view().read_frame_context()
+    }
+
+    pub(crate) fn replace_guest_instance(&mut self, image: &[u8]) {
+        let ViewSource::Guest(Guest {
+            instance: InstanceState::Ready { instance, .. },
+            ..
+        }) = &mut self.source
+        else {
+            panic!("the View holds the instance of its guest");
+        };
+        **instance = NakInstance::new(&verify_nak(image).unwrap()).unwrap();
+    }
+
+    fn get_guest_instance(&self) -> &NakInstance {
+        match self.get_guest().map(|guest| &guest.instance) {
+            Some(InstanceState::Ready { instance, .. })
+            | Some(InstanceState::InFlight {
+                returned: Some(RenderJob { instance, .. }),
+                ..
+            }) => instance,
+            _ => panic!("the View holds the instance of its guest or the job that came back"),
+        }
+    }
+}
+
+// Catches a hot-frame counter that never resets on a cheap frame, a `>` where the limit is `>=`, a first call measured against the limit of a later call, and a fault that fails to stop a throttled view.
+#[test]
+fn three_consecutive_hot_frames_throttle_the_view_and_a_fault_fails_it_from_any_state() {
+    let fuel = |instructions, instruction_limit| {
+        Ok(RenderFuel {
+            instructions,
+            instruction_limit,
+        })
+    };
+    let hot = fuel(HOT_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS);
+    let sequence = [hot, hot, fuel(1, MAX_FRAME_INSTRUCTIONS), hot, hot, hot];
+    let mut state = ViewState::Running { hot_frames: 0 };
+    let mut throttled_at = Vec::new();
+    for (index, result) in sequence.into_iter().enumerate() {
+        state = update_after_render(&state, result);
+        if state == ViewState::Throttled {
+            throttled_at.push(index);
+        }
+    }
+    assert_eq!(throttled_at, [5]);
+    let fresh = ViewState::Running { hot_frames: 0 };
+    let first_call = |instructions| {
+        update_after_render(&fresh, fuel(instructions, MAX_FIRST_FRAME_INSTRUCTIONS))
+    };
+    assert_eq!(first_call(HOT_FRAME_INSTRUCTIONS), fresh);
+    assert_eq!(
+        first_call(calculate_hot_frame_instructions(
+            MAX_FIRST_FRAME_INSTRUCTIONS
+        )),
+        ViewState::Running { hot_frames: 1 }
+    );
+
+    let fault = GuestFault {
+        pc: 0x1000,
+        trap: SandboxTrap::OutOfFuel {
+            instruction_limit: MAX_FRAME_INSTRUCTIONS,
+        },
+    };
+    for state in [
+        ViewState::Running { hot_frames: 2 },
+        ViewState::Throttled,
+        ViewState::Failed(ViewError::Layout(LayoutError::TextScratchOverflow)),
+    ] {
+        assert_eq!(
+            update_after_render(&state, Err(fault)),
+            ViewState::Failed(ViewError::Guest(fault))
+        );
+    }
+}
+
+// Catches a throttle policy that counts instructions from the wrong source or lets a real guest keep burning its budget past the third click.
+#[test]
+fn a_guest_that_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_click() {
+    let mut view = open_image(counted_loop_image(LOOP_ITERATIONS));
+    let mut timings = FrameTimings::default();
+    view.render(FrameContext::default(), &mut timings);
+    let click = FrameContext {
+        clicked_id: 1,
+        ..FrameContext::default()
+    };
+    for expected in [
+        ViewState::Running { hot_frames: 1 },
+        ViewState::Running { hot_frames: 2 },
+        ViewState::Throttled,
+    ] {
+        view.render(click, &mut timings);
+        assert!(
+            (HOT_FRAME_INSTRUCTIONS..MAX_FRAME_INSTRUCTIONS)
+                .contains(&timings.guest_fuel.instructions),
+            "the loop ran {} instructions",
+            timings.guest_fuel.instructions
+        );
+        assert_eq!(view.state, expected);
+    }
+}
+
+// Catches a redraw request that keeps a guest running past the throttle and a throttled view that still asks for frames.
+#[test]
+fn a_guest_that_requests_redraw_and_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_frame()
+ {
+    let mut view = open_image(counted_output_loop_image(
+        LOOP_ITERATIONS,
+        FRAME_OUTPUT_REQUEST_REDRAW,
+    ));
+    let mut timings = FrameTimings::default();
+    view.render(FrameContext::default(), &mut timings);
+    for expected in [
+        ViewState::Running { hot_frames: 1 },
+        ViewState::Running { hot_frames: 2 },
+        ViewState::Throttled,
+    ] {
+        view.render(FrameContext::default(), &mut timings);
+        assert!(timings.guest_fuel.instructions >= HOT_FRAME_INSTRUCTIONS);
+        assert_eq!(view.state, expected);
+        assert_eq!(view.is_animating(), expected != ViewState::Throttled);
+    }
+}
+
+// Catches an animating View, by the flag or by a redraw time, whose slow state ends at its first fast job, so a guest whose slow jobs come between cheap ones flips between the wait and the pipeline, a View with no redraw that stays slow past one job under three quarters of the deadline, a job between three quarters and the deadline that moves the count, a View under the deadline that the lower limit marks slow, and an opening job or a frame with no deadline that keeps the count.
+#[test]
+fn an_animating_view_stays_slow_for_its_count_of_fast_jobs_and_any_other_view_for_one() {
+    let images = [
+        (counted_loop_image(1), 1),
+        (
+            counted_output_loop_image(1, FRAME_OUTPUT_REQUEST_REDRAW),
+            SLOW_REDRAW_JOBS,
+        ),
+        (build_timed_redraw_image(0, REDRAW_AT_US), SLOW_REDRAW_JOBS),
+    ];
+    for (image, slow_jobs) in images {
+        let mut view = open_image(image);
+        let mut timings = FrameTimings::default();
+        view.render(FrameContext::default(), &mut timings);
+        let mut adopt_job_of = |guest_us: f64, deadline: Option<Duration>, is_opening: bool| {
+            let mut job = view
+                .dispatch_render(
+                    FrameContext::default(),
+                    is_opening,
+                    &SettingsState::default(),
+                    &mut timings,
+                )
+                .expect("a guest View that holds its instance hands out a job");
+            job.run();
+            job.guest_us = guest_us;
+            job.pass0_us = 0.0;
+            view.adopt_render(job, deadline, &mut timings);
+            view.renders_past_deadline()
+        };
+        let deadline = Some(MARK_DEADLINE);
+        assert!(!adopt_job_of(990.0, deadline, false));
+        assert!(adopt_job_of(1010.0, deadline, false));
+        assert!(adopt_job_of(760.0, deadline, false));
+        for _ in 1..slow_jobs {
+            assert!(adopt_job_of(740.0, deadline, false));
+        }
+        assert!(!adopt_job_of(740.0, deadline, false));
+        assert!(!adopt_job_of(760.0, deadline, false));
+        assert!(adopt_job_of(1010.0, deadline, false));
+        assert!(!adopt_job_of(1010.0, None, false));
+        assert!(adopt_job_of(1010.0, deadline, false));
+        assert!(!adopt_job_of(1010.0, deadline, true));
+    }
+}
+
+// Catches a first-call limit that holds on every call or on none, a Reload that keeps the spent first call, a banner or timings that show the limit of another call, and a panic that shows a limit.
+#[test]
+fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_later_one_under_the_frame_limit()
+ {
+    let path = env::temp_dir().join(format!("nak-first-frame-{}.nak", process::id()));
+    fs::write(&path, counted_loop_image(INIT_LOOP_ITERATIONS)).unwrap();
+    let mut view = View::open_file(&path).unwrap();
+    let (load_sender, _loads) = mpsc::channel();
+    let wake = Arc::new(Mutex::new(None));
+    let mut timings = FrameTimings::default();
+    view.render(FrameContext::default(), &mut timings);
+    assert_eq!(view.state, ViewState::Running { hot_frames: 1 });
+    assert_eq!(
+        timings.guest_fuel.instruction_limit,
+        MAX_FIRST_FRAME_INSTRUCTIONS
+    );
+    view.render(FrameContext::default(), &mut timings);
+    assert_out_of_fuel(&view, &timings, MAX_FRAME_INSTRUCTIONS);
+    assert!(view.reload(&load_sender, &wake));
+    view.render(FrameContext::default(), &mut timings);
+    fs::remove_file(&path).unwrap();
+    assert!(view.is_running(), "{:?}", view.state);
+    assert_eq!(
+        timings.guest_fuel.instruction_limit,
+        MAX_FIRST_FRAME_INSTRUCTIONS
+    );
+
+    let mut runaway = open_image(counted_loop_image(RUNAWAY_INIT_LOOP_ITERATIONS));
+    runaway.render(FrameContext::default(), &mut timings);
+    assert_out_of_fuel(&runaway, &timings, MAX_FIRST_FRAME_INSTRUCTIONS);
+
+    let mut panicked = open_image(build_panic_image());
+    panicked.render(FrameContext::default(), &mut timings);
+    let ViewState::Failed(ViewError::Guest(fault)) = panicked.state else {
+        panic!("the guest panics, the view is {:?}", panicked.state);
+    };
+    assert_eq!(fault.trap, SandboxTrap::GuestPanic);
+    assert_eq!(timings.guest_fuel.instructions, 0);
+    let text = panicked.get_banner().unwrap().text;
+    assert!(!text.contains("instructions"), "{text}");
+}
+
+// Catches a held job and a worker job that leave different panes behind a failure, a failed Pass 0 whose elements land in the solver or leave the last frame behind the banner, a guest fault that empties the pane, and a field that keeps the focus on a View that stopped.
+#[test]
+fn a_failed_pass0_empties_the_pane_and_a_guest_fault_keeps_the_last_frame_on_either_thread() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
+    let failures = [
+        (build_overlapping_frame_image(), false),
+        (build_panic_image(), true),
+    ];
+    for runs_held in [true, false] {
+        for (image, keeps_frame) in &failures {
+            let mut view = open_image(packed.image.clone());
+            let mut timings = FrameTimings::default();
+            view.render(FrameContext::default(), &mut timings);
+            view.focus_field(id_idx("field", 0));
+            assert!(view.input.field_edit.is_some());
+            let passed = view.solver.elements().to_vec();
+            view.replace_guest_instance(image);
+            let mut job = view
+                .dispatch_render(
+                    FrameContext::default(),
+                    false,
+                    &SettingsState::default(),
+                    &mut timings,
+                )
+                .expect("a guest View that holds its instance hands out a job");
+            if runs_held {
+                job = view.run_held_job(job);
+            } else {
+                job.run();
+            }
+            view.adopt_render(job, None, &mut timings);
+            let ViewState::Failed(error) = &view.state else {
+                panic!("the guest fails, the view is {:?}", view.state);
+            };
+            assert_eq!(
+                matches!(error, ViewError::Guest(_)),
+                *keeps_frame,
+                "{error:?}"
+            );
+            let shown = if *keeps_frame { passed } else { Vec::new() };
+            assert_eq!(view.solver.elements(), shown);
+            assert!(view.input.field_edit.is_none());
+        }
+    }
+}
+
+// Catches a held job that writes the spare frame the way a worker job does, which hands Pass 0 a buffer last touched two frames ago.
+#[test]
+fn a_held_job_leaves_the_spare_frame_unwritten_and_a_worker_job_leaves_the_last_frame_there() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap();
+    let mut view = open_image(packed.image);
+    let mut timings = FrameTimings::default();
+    let count_spare_elements = |view: &mut View| {
+        let ViewSource::Guest(Guest {
+            instance: InstanceState::Ready { spare_frame, .. },
+            ..
+        }) = &mut view.source
+        else {
+            panic!("the View holds the instance of its guest");
+        };
+        let mut probe = LayoutSolver::new();
+        probe.swap_frame(spare_frame);
+        probe.elements().len()
+    };
+    for _ in 0..2 {
+        view.render(FrameContext::default(), &mut timings);
+    }
+    assert!(view.count_elements() > 0);
+    assert_eq!(count_spare_elements(&mut view), 0);
+    let mut job = view
+        .dispatch_render(
+            FrameContext::default(),
+            false,
+            &SettingsState::default(),
+            &mut timings,
+        )
+        .expect("a guest View that holds its instance hands out a job");
+    job.run();
+    view.adopt_render(job, None, &mut timings);
+    assert_eq!(count_spare_elements(&mut view), view.count_elements());
+}
+
+// Catches an address bar that hands an about address to the file system, an unknown page that opens anyway, and a view that scrolls content that fits or scrolls past its end.
+#[test]
+fn about_addresses_open_pages_paths_open_guests_and_the_scroll_stops_at_the_content() {
+    let (load_sender, _) = mpsc::channel();
+    let wake = Arc::new(Mutex::new(None));
+    let licenses = View::open("about:licenses", &load_sender, &wake).unwrap();
+    assert!(matches!(
+        licenses.source,
+        ViewSource::Page(HostPage::Licenses)
+    ));
+    assert_eq!(licenses.get_title(), "Licenses");
+    assert!(View::open("about:nothing", &load_sender, &wake).is_err());
+
+    let path = env::temp_dir().join(format!("nak-view-test-{}.nak", process::id()));
+    fs::write(&path, counted_loop_image(1)).unwrap();
+    let opened = View::open(path.to_str().unwrap(), &load_sender, &wake);
+    fs::remove_file(&path).unwrap();
+    assert!(matches!(opened.unwrap().source, ViewSource::Guest(_)));
+
+    let mut timings = FrameTimings::default();
+    let mut scroll_to_end = |page, view_h| {
+        let mut view = View::from_page(page);
+        view.render(FrameContext::default(), &mut timings);
+        let view_rect = ClipRect::from_viewport(0, 72, 1280, view_h);
+        view.solve(view_rect, -1, -1, &mut []);
+        view.scroll_by(-1_000_000);
+        view
+    };
+    let home = scroll_to_end(HostPage::Home, 728);
+    assert_eq!(home.input.scroll_y, 0);
+    let licenses = scroll_to_end(HostPage::Licenses, 300);
+    assert!(licenses.content_h > 300);
+    assert_eq!(licenses.input.scroll_y, licenses.content_h - 300);
+}
+
+#[test]
+fn the_scroll_thumb_spans_the_pane_keeps_its_minimum_and_moves_the_content_by_its_shift() {
+    let mut timings = FrameTimings::default();
+    let mut open_page = |page, view_h| {
+        let mut view = View::from_page(page);
+        view.render(FrameContext::default(), &mut timings);
+        let view_rect = ClipRect::from_viewport(0, 72, 1280, view_h);
+        view.solve(view_rect, -1, -1, &mut []);
+        view
+    };
+    assert_eq!(
+        open_page(HostPage::Home, 728).calculate_scroll_thumb(),
+        None
+    );
+
+    let mut licenses = open_page(HostPage::Licenses, LICENSES_VIEW_H);
+    let range = licenses.content_h - LICENSES_VIEW_H;
+    assert!(
+        LICENSES_VIEW_H * LICENSES_VIEW_H / licenses.content_h < SCROLL_THUMB_MIN_PX,
+        "content_h {}",
+        licenses.content_h
+    );
+    let top = licenses.calculate_scroll_thumb().unwrap();
+    assert_eq!(top.offset, 0);
+    assert_eq!(top.length, SCROLL_THUMB_MIN_PX);
+    licenses.input.scroll_y = range;
+    let end = licenses.calculate_scroll_thumb().unwrap();
+    assert_eq!(end.offset + end.length, LICENSES_VIEW_H);
+
+    let track = LICENSES_VIEW_H - SCROLL_THUMB_MIN_PX;
+    let start = range / 3;
+    licenses.input.scroll_y = start;
+    assert!(!licenses.drag_scroll_thumb(start, 0));
+    assert_eq!(licenses.input.scroll_y, start);
+    assert!(licenses.drag_scroll_thumb(start, THUMB_SHIFT_PX));
+    assert_eq!(
+        licenses.input.scroll_y,
+        start + THUMB_SHIFT_PX * range / track
+    );
+    assert!(licenses.drag_scroll_thumb(start, -LICENSES_VIEW_H));
+    assert_eq!(licenses.input.scroll_y, 0);
+    assert!(licenses.drag_scroll_thumb(start, 2 * LICENSES_VIEW_H));
+    assert_eq!(licenses.input.scroll_y, range);
+
+    let short = open_page(HostPage::Licenses, SCROLL_THUMB_MIN_PX);
+    assert_eq!(short.calculate_scroll_thumb(), None);
+}
+
+#[test]
+fn a_nak_link_opens_only_under_the_key_it_names_and_a_reload_checks_the_key_again() {
+    let image = counted_loop_image(1);
+    let pubkey = read_header(&image).pubkey;
+    let mut reply = build_header(
+        NAK_MAGIC,
+        NAK_WIRE_VERSION,
+        WIRE_STATUS_OK,
+        image.len() as u32,
+    );
+    reply.extend_from_slice(&image);
+    let addr = serve_reply(reply, false);
+    let (load_sender, loads) = mpsc::channel::<LoadResult>();
+    let wake = Arc::new(Mutex::new(None));
+    let finish = |view: &mut View| {
+        let result = loads
+            .recv_timeout(LOAD_WAIT)
+            .expect("the fetch thread reports");
+        assert!(view.holds_load_ticket(result.ticket));
+        let LoadPayload::Image(outcome) = result.payload else {
+            panic!("the fetch thread reports an image");
+        };
+        view.finish_load(outcome);
+    };
+    let mismatch = ViewState::Failed(ViewError::Load(LoadError::KeyMismatch));
+
+    let mut other = View::open_remote(parse_link(addr, Some(&OTHER_KEY)), &load_sender, &wake);
+    finish(&mut other);
+    assert_eq!(other.state, mismatch);
+    assert!(!other.is_running());
+    assert!(other.reload(&load_sender, &wake));
+    assert!(other.is_loading());
+    finish(&mut other);
+    assert_eq!(other.state, mismatch);
+
+    let mut named = View::open_remote(parse_link(addr, Some(&pubkey)), &load_sender, &wake);
+    finish(&mut named);
+    assert!(named.is_running(), "{:?}", named.state);
+}
+
+// Catches a solve cache that hands back primitives, a result or a solver state that a full solve of the same state would not give, after an event that changes the content or an input of the solve.
+#[test]
+fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
+    let path = env::temp_dir().join(format!("nak-solve-cache-{}.nak", process::id()));
+    fs::write(&path, &packed.image).unwrap();
+    let mut view = View::open_file(&path).unwrap();
+    let viewport = FrameContext {
+        viewport_w: CACHE_VIEW_W,
+        viewport_h: CACHE_VIEW_H,
+        ..FrameContext::default()
+    };
+    let wide = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), CACHE_VIEW_H.into());
+    let narrow = ClipRect::from_viewport(0, 0, CACHE_NARROW_VIEW_W.into(), CACHE_VIEW_H.into());
+    let mut timings = FrameTimings::default();
+
+    view.render(viewport, &mut timings);
+    solve_idle_frames(&mut view, wide, NO_POINTER);
+
+    view.input.scroll_y = CACHE_SCROLL_Y;
+    solve_idle_frames(&mut view, wide, NO_POINTER);
+    assert_eq!(view.input.scroll_y, CACHE_SCROLL_Y);
+
+    view.focus_field(id_idx("field", 0));
+    let field = view.input.field_edit.as_mut().unwrap();
+    field.edit.insert(&"0123456789".repeat(6));
+    field.pending_flags = FRAME_INPUT_TEXT_EDITED;
+    view.render(viewport, &mut timings);
+    solve_idle_frames(&mut view, wide, NO_POINTER);
+    assert!(view.solver.get_field_scroll()[0] > 0);
+    let field = view.input.field_edit.as_mut().unwrap();
+    field.edit.apply_ime(&Ime::Preedit("é".to_owned(), None));
+    solve_and_compare(&mut view, wide, NO_POINTER, CACHE_PRIMITIVES, 0);
+    let field = view.input.field_edit.as_mut().unwrap();
+    field.edit.apply_ime(&Ime::Disabled);
+
+    let (target, pointer) = find_clickable_center(&view, 0);
+    solve_idle_frames(&mut view, wide, pointer);
+
+    let click = FrameContext {
+        clicked_id: target,
+        ..viewport
+    };
+    view.render(click, &mut timings);
+    solve_idle_frames(&mut view, wide, pointer);
+
+    view.render(viewport, &mut timings);
+    solve_idle_frames(&mut view, wide, pointer);
+
+    solve_idle_frames(&mut view, narrow, NO_POINTER);
+
+    view.input.selection = Some(find_text_selection(&view));
+    solve_idle_frames(&mut view, narrow, NO_POINTER);
+
+    let (load_sender, _loads) = mpsc::channel();
+    let wake = Arc::new(Mutex::new(None));
+    assert!(view.reload(&load_sender, &wake));
+    fs::remove_file(&path).unwrap();
+    view.render(viewport, &mut timings);
+    solve_idle_frames(&mut view, wide, NO_POINTER);
+
+    let squeezed_capacity = view.solve_cache.result.emitted_primitives / 2;
+    let squeezed = solve_and_compare(&mut view, wide, NO_POINTER, squeezed_capacity, 0);
+    assert!(squeezed.solved.dropped_primitives > 0);
+    assert_ne!(view.solve_cache.idle_frames, COPY_IDLE_FRAMES);
+    solve_idle_frames(&mut view, wide, NO_POINTER);
+
+    let remote = RemoteAddress::parse("nak://127.0.0.1:9/absent.nak").unwrap();
+    let mut failed = View::from_source(ViewSource::Remote(remote));
+    failed.render(viewport, &mut timings);
+    solve_idle_frames(&mut failed, wide, NO_POINTER);
+    failed.finish_load(Err(LoadError::Connect(String::new())));
+    solve_idle_frames(&mut failed, wide, NO_POINTER);
+}
+
+// Catches a kept solve whose picture keeps the atlas offset of the slot it was first solved in, a copy frame that places no picture, a solve with a picture that is never kept, and pixels that reach the atlas different from the buffer of the guest.
+#[test]
+fn idle_frames_with_a_visible_rgba_buffer_point_into_the_atlas_slot_they_are_given() {
+    let mut view = open_showcase("nak-solve-slots");
+    let viewport = FrameContext {
+        viewport_w: CACHE_VIEW_W,
+        viewport_h: CACHE_VIEW_H,
+        ..FrameContext::default()
+    };
+    let wide = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), CACHE_VIEW_H.into());
+    view.render(viewport, &mut FrameTimings::default());
+    view.solve(wide, NO_POINTER[0], NO_POINTER[1], &mut []);
+    view.scroll_by(-1_000_000);
+    let element = view
+        .solver
+        .elements()
+        .iter()
+        .find(|element| element.layout_flags & LAYOUT_RGBA_BUFFER != 0)
+        .unwrap();
+    let frame_bytes_used = view.solver.get_frame_bytes_used();
+    let arena = view.get_guest_instance().view();
+    let pixels = arena
+        .slice(element.text_offset, element.text_len, frame_bytes_used)
+        .unwrap()
+        .to_vec();
+    for frame in 0..CACHE_IDLE_FRAMES {
+        let slot = frame % CACHE_SLOT_COUNT;
+        let compared = solve_and_compare(&mut view, wide, NO_POINTER, CACHE_PRIMITIVES, slot);
+        let emitted = &compared.primitives[..compared.solved.emitted_primitives];
+        let pictures = filter_primitives(emitted, PRIM_KIND_ICON_RGBA);
+        assert_eq!(pictures.len(), 1);
+        let start = ((pictures[0].kind_and_offset & 0x00FF_FFFF) - compared.atlas_base) as usize;
+        assert_eq!(
+            compared.atlas_slot.get(start..start + pixels.len()),
+            Some(&pixels[..])
+        );
+    }
+    assert!(view.is_copying_kept_solve());
+}
+
+// Catches a solve key that holds the pointer, which solves the pane again for every move inside one element, a key without the hot index or the pressed bit, which copies the paint of the element the pointer left, and a kept key with the hot index from before a solve that placed again, which keeps a still pointer from copying after a scroll.
+#[test]
+fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one() {
+    let mut view = open_showcase("nak-solve-pointer");
+    let viewport = FrameContext {
+        viewport_w: CACHE_VIEW_W,
+        viewport_h: CACHE_VIEW_H,
+        ..FrameContext::default()
+    };
+    let wide = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), CACHE_VIEW_H.into());
+    let mut timings = FrameTimings::default();
+    view.render(viewport, &mut timings);
+    solve_idle_frames(&mut view, wide, NO_POINTER);
+    let (first_id, first) = find_clickable_center(&view, 0);
+    let beside_first = [first[0] + 1, first[1]];
+    assert_eq!(view.hit_test(beside_first[0], beside_first[1]), first_id);
+    let (second_id, second) = find_clickable_center(&view, first_id);
+    view.render(viewport, &mut timings);
+    solve_idle_frames(&mut view, wide, first);
+    let at_first = solve_and_compare(&mut view, wide, beside_first, CACHE_PRIMITIVES, 0);
+    assert!(view.is_copying_kept_solve());
+    assert_eq!(at_first.solved.hot_id, first_id);
+    let at_second = solve_and_compare(&mut view, wide, second, CACHE_PRIMITIVES, 0);
+    assert!(!view.is_copying_kept_solve());
+    assert_eq!(at_second.solved.hot_id, second_id);
+    assert_ne!(at_second.primitives, at_first.primitives);
+    view.input.pressed_id = second_id;
+    solve_idle_frames(&mut view, wide, second);
+    view.input.pressed_id = 0;
+    view.input.scroll_y = CACHE_SCROLL_Y;
+    assert_eq!(view.hit_test(second[0], second[1]), second_id);
+    solve_idle_frames(&mut view, wide, second);
+    assert_ne!(view.hit_test(second[0], second[1]), second_id);
+}
+
+fn open_showcase(name: &str) -> View {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
+    let path = env::temp_dir().join(format!("{name}-{}.nak", process::id()));
+    fs::write(&path, &packed.image).unwrap();
+    let view = View::open_file(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    view
+}
+
+fn open_image(image: Vec<u8>) -> View {
+    let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+    View::new(
+        GuestAddress::File(PathBuf::new()),
+        image,
+        instance,
+        0.0,
+        None,
+    )
+}
+
+fn assert_out_of_fuel(view: &View, timings: &FrameTimings, instruction_limit: u32) {
+    let ViewState::Failed(ViewError::Guest(fault)) = view.state else {
+        panic!("the guest runs out of fuel, the view is {:?}", view.state);
+    };
+    assert_eq!(fault.trap, SandboxTrap::OutOfFuel { instruction_limit });
+    assert_eq!(
+        timings.guest_fuel,
+        RenderFuel {
+            instructions: instruction_limit,
+            instruction_limit,
+        }
+    );
+    let text = view.get_banner().unwrap().text;
+    let limit = format!("ran past {instruction_limit} instructions");
+    assert!(text.contains(&limit), "{text}");
+}
+
+fn solve_idle_frames(view: &mut View, view_rect: ClipRect, pointer: [i32; 2]) {
+    let copies = (0..CACHE_IDLE_FRAMES)
+        .filter(|&frame| {
+            let slot = frame % CACHE_SLOT_COUNT;
+            solve_and_compare(view, view_rect, pointer, CACHE_PRIMITIVES, slot);
+            view.solve_cache.idle_frames == COPY_IDLE_FRAMES
+        })
+        .count();
+    assert_eq!(
+        copies,
+        CACHE_IDLE_FRAMES - usize::try_from(COPY_IDLE_FRAMES).unwrap()
+    );
+}
+
+struct ComparedFrame {
+    solved: LayoutSolveResult,
+    primitives: Vec<GpuPrimitive>,
+    atlas_slot: Vec<u8>,
+    atlas_base: u32,
+}
+
+fn solve_and_compare(
+    view: &mut View,
+    view_rect: ClipRect,
+    pointer: [i32; 2],
+    capacity: usize,
+    slot: usize,
+) -> ComparedFrame {
+    let key = SolveKey {
+        view_rect,
+        scroll_y: view.input.scroll_y,
+        selection: view.input.selection,
+        focused_field: view
+            .input
+            .field_edit
+            .as_ref()
+            .map(|field| field.edit.to_focused_field(field.id)),
+        hot_index: None,
+        is_pressed: false,
+    };
+    let atlas_base = (PIXELS.len() + slot * SOLVE_ATLAS_BYTES) as u32;
+    let mut atlas_slot = vec![0u8; SOLVE_ATLAS_BYTES];
+    let mut primitives = vec![GpuPrimitive::default(); capacity];
+    let [mouse_x, mouse_y] = pointer;
+    let solved = view.solve(view_rect, mouse_x, mouse_y, &mut primitives);
+    let dropped = view.place_images(
+        &mut Atlas::new(&mut atlas_slot, atlas_base),
+        &mut primitives,
+    );
+    let cached_nodes = collect_solved_nodes(&view.solver);
+    let mut full_slot = vec![0u8; SOLVE_ATLAS_BYTES];
+    let mut full = vec![GpuPrimitive::default(); capacity];
+    let reference = view.run_solver(key, pointer, &mut full);
+    let full_dropped = view.place_images(&mut Atlas::new(&mut full_slot, atlas_base), &mut full);
+    assert_eq!(solved, reference);
+    assert_eq!(dropped, full_dropped);
+    let emitted = reference.emitted_primitives;
+    assert_eq!(
+        bytemuck::cast_slice::<GpuPrimitive, u8>(&primitives[..emitted]),
+        bytemuck::cast_slice::<GpuPrimitive, u8>(&full[..emitted])
+    );
+    assert_eq!(atlas_slot, full_slot);
+    assert_eq!(cached_nodes, collect_solved_nodes(&view.solver));
+    ComparedFrame {
+        solved,
+        primitives,
+        atlas_slot,
+        atlas_base,
+    }
+}
+
+fn collect_solved_nodes(solver: &LayoutSolver) -> Vec<(NodeRect, ClipRect)> {
+    (0..solver.count_solved_nodes())
+        .map(|index| (solver.get_node_rect(index), solver.get_node_clip(index)))
+        .collect()
+}
+
+fn find_clickable_center(view: &View, skipped_id: u64) -> (u64, [i32; 2]) {
+    let solver = &view.solver;
+    (1..solver.count_solved_nodes())
+        .filter(|&index| solver.elements()[index].id != 0)
+        .find_map(|index| {
+            let clip = solver.get_node_clip(index);
+            let center = [(clip.min_x + clip.max_x) / 2, (clip.min_y + clip.max_y) / 2];
+            let id = solver.hit_test(center[0], center[1]);
+            (!clip.is_empty() && id != 0 && id != skipped_id).then_some((id, center))
+        })
+        .expect("the showcase shows a clickable element")
+}
+
+fn find_text_selection(view: &View) -> TextSelection {
+    let solver = &view.solver;
+    let element_index = (0..solver.count_solved_nodes())
+        .find(|&index| {
+            solver.elements()[index].text_len > 8 && !solver.get_node_clip(index).is_empty()
+        })
+        .expect("the showcase shows text");
+    TextSelection {
+        anchor: TextPos {
+            element_index,
+            byte_offset: 0,
+        },
+        focus: TextPos {
+            element_index,
+            byte_offset: 4,
+        },
+        element_count: solver.elements().len(),
+    }
+}

@@ -917,6 +917,7 @@ impl Shell {
         }
     }
 
+    // Keeps input.hover_ids as they are because wait_for_job_out ahead of a flush can clear the solve, and update_view sends the new hover before the frame draws
     fn render_view(&mut self, index: usize, view_rect: ClipRect, has_pointer: bool) {
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
         if let Some(job) = self.dispatch_view_job(index, context, false) {

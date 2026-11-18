@@ -25,9 +25,10 @@ use crate::view::{FrameTimings, View, calculate_hot_frame_instructions};
 use nak_abi::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, EXT_ACTIVE_PAINT, EXT_HOVER_PAINT, EXT_IDX_SHIFT,
     FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
-    GpuPrimitive, LAYOUT_RGBA_BUFFER, LAYOUT_WRAP, NAK_SIGNED_HEADER_BYTES, NakHeader,
-    NakManifestSection, OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
-    PRIM_KIND_SHADOW, SectionLayout, UiElement, WireRequest, WireResponse, count_ext_record_words,
+    GpuPrimitive, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WRAP,
+    NAK_SIGNED_HEADER_BYTES, NakHeader, NakManifestSection, OS_PAGE_BYTES, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, PRIM_KIND_SHADOW, SectionLayout,
+    TEXT_INPUT_HEADER_BYTES, UiElement, WireRequest, WireResponse, count_ext_record_words,
 };
 use nak_ui::U32_DIGITS;
 
@@ -138,7 +139,9 @@ const STRESS_LARGEST_EXT_WORDS: usize = 256;
 const DASHBOARD_VIEW_W: u16 = 1280;
 const DASHBOARD_VIEW_H: u16 = 800;
 const DASHBOARD_CARDS: usize = 10_000;
-const DASHBOARD_ELEMENTS: usize = 106_269;
+const DASHBOARD_CARD_ELEMENTS: usize = 10;
+const DASHBOARD_CARDS_WITH_NOTE: usize = DASHBOARD_CARDS / 8 * 5;
+const DASHBOARD_PAGE_ELEMENTS: usize = 19;
 const DASHBOARD_SCROLL_Y: i32 = 500;
 const DASHBOARD_VALUE_OFFSET: usize = 4;
 const DASHBOARD_VALUE_DIGITS: [usize; 3] = [1, 2, 5];
@@ -741,7 +744,7 @@ fn stress_guest_overflows_cleanly_keeps_its_heap_counter_and_its_elements_when_p
     assert_eq!(colors, expected);
 }
 
-// Catches card values with their digits in the wrong order, a wrong text length, a number that overwrites the one before it, a dashboard frame that crosses the hot mark, a sink that writes the record of every button again where 10,000 buttons share one, and an ext table that starts unaligned after the odd digits of the first value.
+// Catches card values with their digits in the wrong order, a wrong text length, a number that overwrites the one before it, a dashboard frame that crosses the hot mark, a sink that writes the record of every button again where 10,000 buttons share one, an ext table that starts unaligned after the odd digits of the first value, a count field or clicks label with the wrong text, a bar that scrolls away with the cards, and a card whose height leaves out a line of its title or note.
 #[test]
 fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_decimal() {
     let mut instance = create_guest_instance("dashboard");
@@ -766,12 +769,13 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     let count_idx = solver
         .elements()
         .iter()
-        .position(|element| element.layout_flags & nak_abi::LAYOUT_TEXT_INPUT != 0)
+        .position(|element| element.layout_flags & LAYOUT_TEXT_INPUT != 0)
         .expect("the dashboard bar has a count field");
     let count_elem = solver.elements()[count_idx];
+    let count_text_offset = count_elem.text_offset + TEXT_INPUT_HEADER_BYTES as u32;
     let count_bytes = instance
         .view()
-        .slice(count_elem.text_offset + 4, count_elem.text_len, 0)
+        .slice(count_text_offset, count_elem.text_len, 0)
         .expect("the count field slice is readable");
     assert_eq!(count_bytes, b"10000");
     assert_eq!(
@@ -784,7 +788,12 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         "clicks: 0"
     );
     let elements = solver.elements();
-    assert_eq!(elements.len(), DASHBOARD_ELEMENTS);
+    assert_eq!(
+        elements.len(),
+        DASHBOARD_CARD_ELEMENTS * DASHBOARD_CARDS
+            + DASHBOARD_CARDS_WITH_NOTE
+            + DASHBOARD_PAGE_ELEMENTS
+    );
     let records: BTreeSet<u32> = elements
         .iter()
         .map(|element| element.layout_flags >> EXT_IDX_SHIFT)
@@ -795,8 +804,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     let grid = elements
         .iter()
         .position(|element| {
-            element.layout_flags & (nak_abi::LAYOUT_ROW | LAYOUT_WRAP)
-                == (nak_abi::LAYOUT_ROW | LAYOUT_WRAP)
+            element.layout_flags & (LAYOUT_ROW | LAYOUT_WRAP) == (LAYOUT_ROW | LAYOUT_WRAP)
         })
         .expect("the dashboard lays its cards out in a wrapping grid");
     let panels: Vec<usize> = (grid + 1..elements.len())
@@ -825,9 +833,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     let pinned_bar = solver
         .elements()
         .iter()
-        .position(|element| {
-            element.parent_idx == 0 && element.layout_flags & nak_abi::LAYOUT_OVERLAY != 0
-        })
+        .position(|element| element.parent_idx == 0 && element.layout_flags & LAYOUT_OVERLAY != 0)
         .expect("the dashboard pins its bar over the cards");
     let bar_rect = solver.get_node_rect(pinned_bar);
     assert_eq!(

@@ -101,7 +101,7 @@ pub struct SettingsState {
     pub registration          : Registration,
     pub reads_os_registration : bool,
     os_defaults               : Settings,
-    stamp                     : Option<FileStamp>,
+    seen_file                 : SeenFile,
     text                      : String,
     error                     : Option<String>,
     invalid_values            : Option<String>,
@@ -176,11 +176,12 @@ impl SettingsState {
         let Some(data_dir) = &self.data_dir else {
             return false;
         };
-        let metadata = fs::metadata(data_dir.path.join(SETTINGS_FILE_NAME));
-        let stamp = metadata
-            .ok()
-            .map(|metadata| FileStamp::from_metadata(&metadata));
-        if stamp == self.stamp {
+        let on_disk = match fs::metadata(data_dir.path.join(SETTINGS_FILE_NAME)) {
+            Ok(metadata) => SeenFile::Present(FileStamp::from_metadata(&metadata)),
+            Err(error) if error.kind() == ErrorKind::NotFound => SeenFile::Missing,
+            Err(_) => SeenFile::Unread,
+        };
+        if on_disk == self.seen_file {
             return false;
         }
         self.error = self.read_file().err();
@@ -221,10 +222,11 @@ impl SettingsState {
             return Ok(());
         };
         let path = data_dir.path.join(SETTINGS_FILE_NAME);
+        self.seen_file = SeenFile::Unread;
         let mut file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                self.stamp = None;
+                self.seen_file = SeenFile::Missing;
                 self.set_text(String::new());
                 return Ok(());
             }
@@ -236,7 +238,7 @@ impl SettingsState {
             .and_then(|metadata| file.read_to_end(&mut bytes).map(|_| metadata))
             .map_err(|error| format_file_error("read", &path, &error))?;
         let text = decode_text(&bytes, &path)?.to_owned();
-        self.stamp = Some(FileStamp::from_metadata(&metadata));
+        self.seen_file = SeenFile::Present(FileStamp::from_metadata(&metadata));
         self.set_text(text);
         Ok(())
     }
@@ -254,7 +256,8 @@ impl SettingsState {
             Some(data_dir) => {
                 let path = data_dir.path.join(SETTINGS_FILE_NAME);
                 update_atomically(&data_dir.path, SETTINGS_FILE_NAME, false, |current| {
-                    let text = decode_text(current.unwrap_or_default(), &path)?;
+                    let text = decode_text(current.unwrap_or_default(), &path)
+                        .inspect_err(|_| self.seen_file = SeenFile::Unread)?;
                     let text = format_lines(&split_lines(text), changes);
                     let bytes = text.clone().into_bytes();
                     written_text = Some(text);
@@ -266,7 +269,7 @@ impl SettingsState {
         let text = written_text.unwrap_or_else(|| format_lines(&split_lines(&self.text), changes));
         match written {
             Ok(stamp) => {
-                self.stamp = Some(stamp);
+                self.seen_file = SeenFile::Present(stamp);
                 self.error = None;
             }
             Err(error) => self.error = Some(error),
@@ -291,6 +294,14 @@ impl SettingsState {
         let data_dir = self.data_dir.as_ref()?;
         Some(data_dir.path.join(CRASHES_DIR_NAME))
     }
+}
+
+#[derive(Debug, Default, PartialEq)]
+enum SeenFile {
+    #[default]
+    Unread,
+    Missing,
+    Present(FileStamp),
 }
 
 struct KeyChange<'a> {
@@ -486,9 +497,9 @@ pub(crate) mod tests {
         read_temp_settings(dir, OS_DEFAULTS)
     }
 
-    fn read_stamp(dir: &TempDir) -> Option<FileStamp> {
+    fn read_seen_file(dir: &TempDir) -> SeenFile {
         let metadata = fs::metadata(dir.path.join(SETTINGS_FILE_NAME)).unwrap();
-        Some(FileStamp::from_metadata(&metadata))
+        SeenFile::Present(FileStamp::from_metadata(&metadata))
     }
 
     fn delete_key(state: &mut SettingsState, key: &str) {
@@ -507,7 +518,7 @@ pub(crate) mod tests {
         ));
         assert!(state.values.scroll.is_smooth);
         assert!(state.values.scroll.track_pages);
-        assert_eq!(state.stamp, read_stamp(&dir));
+        assert_eq!(state.seen_file, read_seen_file(&dir));
         let warning = format!("{INVALID_VALUE_WARNING} smooth_scroll=maybe");
         assert_eq!(
             state.get_banner(),
@@ -551,21 +562,21 @@ pub(crate) mod tests {
             state.values.scroll.wheel_step,
             WheelStep::Lines(3)
         ));
-        assert_eq!(state.stamp, read_stamp(&dir));
+        assert_eq!(state.seen_file, read_seen_file(&dir));
         state.write_key(WHEEL_LINES_KEY, "7");
         assert_eq!(fs::read_to_string(&path).unwrap(), "wheel_lines=7\n");
         assert!(matches!(
             state.values.scroll.wheel_step,
             WheelStep::Lines(7)
         ));
-        assert_eq!(state.stamp, read_stamp(&dir));
+        assert_eq!(state.seen_file, read_seen_file(&dir));
         delete_key(&mut state, WHEEL_LINES_KEY);
         assert_eq!(fs::read(&path).unwrap(), b"");
         assert!(matches!(
             state.values.scroll.wheel_step,
             WheelStep::Lines(3)
         ));
-        assert_eq!(state.stamp, read_stamp(&dir));
+        assert_eq!(state.seen_file, read_seen_file(&dir));
         assert!(state.get_banner().is_none());
     }
 
@@ -588,7 +599,7 @@ pub(crate) mod tests {
         );
         assert!(matches!(state.values.scroll.wheel_step, WheelStep::Page));
         assert_eq!(state.values.scroll.is_smooth, !IS_SMOOTH_SCROLL_SETTABLE);
-        assert_eq!(state.stamp, read_stamp(&dir));
+        assert_eq!(state.seen_file, read_seen_file(&dir));
         delete_key(&mut state, SMOOTH_SCROLL_KEY);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
@@ -726,6 +737,26 @@ pub(crate) mod tests {
             WheelStep::Lines(3)
         ));
         assert!(!state.read_changed_file());
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_read_is_read_again_once_it_is_removed() {
+        let dir = TempDir::create("settings-unread");
+        let path = dir.path.join(SETTINGS_FILE_NAME);
+        fs::write(&path, b"wheel_lines=\xff\xff\n").unwrap();
+        let mut state = read_settings(&dir);
+        assert!(state.get_banner().is_some());
+        fs::remove_file(&path).unwrap();
+        assert!(state.read_changed_file());
+        assert!(state.get_banner().is_none());
+        assert!(!state.read_changed_file());
+
+        fs::write(&path, b"wheel_lines=\xff\xff\n").unwrap();
+        state.apply_action(SettingsAction::ScrollByPage);
+        assert!(state.get_banner().is_some());
+        fs::remove_file(&path).unwrap();
+        assert!(state.read_changed_file());
+        assert!(state.get_banner().is_none());
     }
 
     #[test]

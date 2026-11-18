@@ -7,6 +7,7 @@ use crate::os::associations::Registration;
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, SettingsAction, SettingsState};
+use nak_abi::RELEASE_DATE;
 use nak_ui::{Style, Tone, Ui, Variant, blend_opaque, id, id_mix, with_alpha};
 
 pub const ABOUT_SCHEME: &str = "about:";
@@ -230,11 +231,12 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
         ui.container(header, |ui| {
             let name = Style::new().font(NAME_FONT_PX).text_color(theme.text);
             ui.text(name, "nak");
-            let version = Style::new().font(BODY_FONT_PX).text_color(theme.text_muted);
-            ui.text(
-                version,
-                format_args!("version {}", env!("CARGO_PKG_VERSION")),
-            );
+            let version = Style::new().font(BODY_FONT_PX).text_color(theme.text);
+            let number = env!("CARGO_PKG_VERSION");
+            match RELEASE_DATE {
+                Some(date) => ui.text(version, format_args!("version {number} ({date})")),
+                None => ui.text(version, format_args!("version {number}")),
+            };
             let invite = Style::new().font(BODY_FONT_PX).text_color(theme.text);
             ui.text(
                 invite,

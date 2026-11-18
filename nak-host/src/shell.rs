@@ -40,12 +40,11 @@ use nak_abi::{
 use nak_ui::{Style, id, id_idx};
 use tab::{MAX_VIEWS, Tab};
 use ui::{
-    ABOUT_CLOSE, ADDRESS_ID_NAME, BAR_RELOAD_ID_NAME, CLOSE, DEVTOOLS, DISMISS_OPEN_ERROR,
-    DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, MENU, MENU_DEVTOOLS, NEW_TAB,
-    NEW_VIEW, OPEN_ABOUT, OPEN_LICENSES, OPEN_SETTINGS, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME,
-    SCROLLBAR_ID_NAME, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, write_about,
-    write_active_border, write_autoscroll_ring, write_cells, write_dividers, write_menu,
-    write_scrollbars, write_window_bar,
+    ADDRESS_ID_NAME, BAR_RELOAD_ID_NAME, CLOSE, DEVTOOLS, DISMISS_OPEN_ERROR, DIVIDER_CROSS,
+    DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, MENU, MENU_DEVTOOLS, NEW_TAB, NEW_VIEW,
+    OPEN_LICENSES, OPEN_SETTINGS, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, SCROLLBAR_ID_NAME, SPLIT,
+    TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, write_active_border, write_autoscroll_ring,
+    write_cells, write_dividers, write_menu, write_scrollbars, write_window_bar,
 };
 use workers::RenderWorkers;
 
@@ -114,7 +113,6 @@ pub struct Shell {
     revealed_view         : Option<usize>,
     exit_requested        : bool,
     menu_visible          : bool,
-    about_visible         : bool,
     devtools              : DevTools,
     started               : Instant,
     shell_hot_id          : u64,
@@ -164,7 +162,6 @@ impl Shell {
             revealed_view: None,
             exit_requested: false,
             menu_visible: false,
-            about_visible: false,
             devtools: DevTools::new(),
             started: Instant::now(),
             shell_hot_id: 0,
@@ -1323,7 +1320,6 @@ impl Shell {
         }
         match id {
             MENU => self.menu_visible = !self.menu_visible,
-            OPEN_ABOUT => self.about_visible = true,
             OPEN_LICENSES => {
                 let licenses = View::from_page(HostPage::Licenses);
                 self.open_tab(Ok(licenses), window_w, window_h);
@@ -1353,7 +1349,6 @@ impl Shell {
                 }
             }
             DISMISS_OPEN_ERROR => self.get_tab_mut().open_error = None,
-            ABOUT_CLOSE => self.about_visible = false,
             CLOSE => self.exit_requested = true,
             _ => {
                 if let Some(index) = self.find_tab_index(TAB_CLOSE_ID_NAME, id) {
@@ -1482,7 +1477,6 @@ impl Shell {
         };
         let has_capture = self.has_capture();
         let menu_visible = self.menu_visible;
-        let about_visible = self.about_visible;
         let devtools = &self.devtools;
         let inspected = self
             .find_inspected_element()
@@ -1528,17 +1522,12 @@ impl Shell {
                     view_rects[inspected.view_index],
                 );
             }
-            if about_visible || devtools.visible {
+            if devtools.visible {
                 ui.container(Style::new().overlay().col().expand_w().expand_h(), |ui| {
                     ui.node(Style::new().h(BAR_HEIGHT));
                     let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
                     ui.container(layer, |ui| {
-                        if about_visible {
-                            write_about(ui);
-                        }
-                        if devtools.visible {
-                            write_devtools(ui, devtools, tab, inspected);
-                        }
+                        write_devtools(ui, devtools, tab, inspected);
                     });
                 });
             }

@@ -1959,6 +1959,35 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
     assert_eq!(solver.collect_selected_text(stale), None);
 }
 
+// Catches an icon of the shared set that a press selects as text, the icons added last included
+#[test]
+fn a_press_on_an_icon_starts_no_selection() {
+    let style = Style::new().font(10).text_color(HOST_TEXT_COLOR);
+    let icons: Vec<String> = (0..ICON_COUNT)
+        .filter_map(|offset| char::from_u32(ICON_CLOSE as u32 + offset))
+        .map(String::from)
+        .collect();
+    let mut solver = LayoutSolver::new();
+    let atlas = DeterministicAtlas;
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), |ui| {
+        for icon in &icons {
+            ui.text(style, icon.as_str());
+        }
+    });
+    let viewport = ClipRect::from_viewport(0, 0, 200, 200);
+    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
+    for index in 1..=icons.len() {
+        let rect = solver.get_node_rect(index);
+        let hit = solver.hit_test_text_pos(rect.x + 1, rect.y + 1, false, false, &atlas);
+        assert!(
+            hit.is_none(),
+            "the icon of element {index} starts a selection"
+        );
+    }
+}
+
 // Catches a drag through the empty space of a card that jumps to a text of the card beside it at the same height, a press there that starts a selection in that card, a drag between cards or past the last one that lands in another column, a transparent overlay or a hollow frame with a text that keeps a drag away from the text under it, an `overlay_at` box that reaches back to the corner of its parent and wins over the pane under the pointer, a text whose lines the clip hides that takes the hit from the visible text before it, and a drag past the short last row of a grid that jumps back to the row above.
 #[test]
 fn a_text_hit_resolves_inside_the_box_under_the_pointer() {

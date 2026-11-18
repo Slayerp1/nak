@@ -213,7 +213,9 @@ pub const ICON_SPLIT: char = '\u{E003}';
 pub const ICON_DEVTOOLS: char = '\u{E004}';
 pub const ICON_WARNING: char = '\u{E005}';
 pub const ICON_NEW_VIEW: char = '\u{E006}';
-pub const ICON_COUNT: u32 = 7;
+pub const ICON_SETTINGS: char = '\u{E007}';
+pub const ICON_LICENSES: char = '\u{E008}';
+pub const ICON_COUNT: u32 = 9;
 
 /// App identity and runtime sizes that `nak_main!` places in the non-alloc `.nak_manifest` ELF section for `nak-pack`.
 #[repr(C)]

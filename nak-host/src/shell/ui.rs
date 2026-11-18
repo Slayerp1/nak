@@ -8,7 +8,10 @@ use crate::atlas::BakedAtlas;
 use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
 use crate::pages::DISABLED_ALPHA;
 use crate::view::{BarReveal, Guest, View};
-use nak_abi::{ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SPLIT};
+use nak_abi::{
+    ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SETTINGS,
+    ICON_SPLIT,
+};
 use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, PILL_FONT_SIZE, PILL_MIN_WIDTH, Style, Theme,
     Tone, Ui, Variant, calculate_pill_label_width, id, id_idx, pick_icon_text, with_alpha,
@@ -27,7 +30,6 @@ pub(super) const VIEW_CLOSE_ID_NAME: &str = "view_close";
 pub(super) const RESUME_ID_NAME: &str = "resume";
 pub(super) const SCROLLBAR_ID_NAME: &str = "scrollbar";
 pub(super) const MENU: u64 = id("menu");
-pub(super) const OPEN_ABOUT: u64 = id("open_about");
 pub(super) const OPEN_LICENSES: u64 = id("open_licenses");
 pub(super) const OPEN_SETTINGS: u64 = id("open_settings");
 pub(super) const MENU_DEVTOOLS: u64 = id("menu_devtools");
@@ -43,12 +45,10 @@ pub(super) const DIVIDER_CROSS: u64 = id("divider_cross");
 // @INVARIANT The order follows the divider slots of the Tab, so the index of a band id here is its slot
 pub(super) const DIVIDERS: [u64; 4] = [DIVIDER_X, DIVIDER_Y, DIVIDER_X2, DIVIDER_CROSS];
 pub(super) const DISMISS_OPEN_ERROR: u64 = id("dismiss_open_error");
-pub(super) const ABOUT_CLOSE: u64 = id("about_close");
-// These four ids give the shell hit test a nonzero id over the window bar, the View bars, the menu and the About box, which keeps hover and clicks away from the View underneath, and no code compares them. A banner carries the id the UI builder gives every banner
+// These three ids give the shell hit test a nonzero id over the window bar, the View bars and the menu, which keeps hover and clicks away from the View underneath, and no code compares them. A banner carries the id the UI builder gives every banner
 pub(super) const VIEW_BAR: u64 = id("view_bar");
 const BAR: u64 = id("bar");
 const MENU_PANEL: u64 = id("menu_panel");
-const ABOUT_PANEL: u64 = id("about_panel");
 const BAR_PADDING_Y: u16 = (BAR_HEIGHT - BUTTON_HEIGHT) / 2;
 const BAR_GAP: u16 = 4;
 const TAB_ROW_BUTTONS: u32 = 6;
@@ -59,15 +59,15 @@ const BANNER_GAP: u16 = 8;
 const DIVIDER_BAND_PX: u16 = 8;
 const DIVIDER_LINE_PX: u16 = 2;
 const SCROLLBAR_REST_ALPHA: u8 = 0x80;
-const ABOUT_WIDTH: u16 = 320;
-const ABOUT_PADDING: u16 = 12;
 const MENU_WIDTH: u16 = 160;
 const MENU_PADDING: u16 = 4;
 const MENU_GAP: u16 = 2;
 const MENU_FONT_PX: u16 = 16;
+const MENU_ICON_PX: u16 = 20;
+const MENU_ICON_GAP: u16 = 10;
+const MENU_ITEM_PADDING_X: u16 = 8;
 const WARNING_DOT_PX: u16 = 8;
 const BAR_DOT_INSET: u16 = 4;
-const MENU_DOT_INSET: u16 = 12;
 const AUTOSCROLL_RING_PX: u16 = 22;
 const AUTOSCROLL_DOT_PX: u16 = 4;
 const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
@@ -265,24 +265,6 @@ pub(super) fn write_active_border(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect
     });
 }
 
-pub(super) fn write_about(ui: &mut Ui<&mut LayoutSolver>) {
-    let theme = ui.theme;
-    let panel = ui
-        .style_panel()
-        .row()
-        .center_cross()
-        .overlay()
-        .anchor_center()
-        .w(ABOUT_WIDTH)
-        .pad(ABOUT_PADDING)
-        .id(ABOUT_PANEL);
-    ui.container(panel, |ui| {
-        let heading = Style::new().expand_w().font(16).text_color(theme.text);
-        ui.text(heading, format_args!("nak {}", env!("CARGO_PKG_VERSION")));
-        ui.icon_button(ABOUT_CLOSE, ICON_CLOSE);
-    });
-}
-
 pub(super) fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool) {
     ui.overlay_at(BAR_PADDING_X.into(), BAR_HEIGHT.into(), |ui| {
         let panel = ui
@@ -293,20 +275,15 @@ pub(super) fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: b
             .gap(MENU_GAP)
             .id(MENU_PANEL);
         ui.container(panel, |ui| {
-            ui.container(Style::new().col().expand_w(), |ui| {
-                let settings = style_menu_item(ui, OPEN_SETTINGS);
-                ui.text(settings, "Settings");
-                if has_settings_warning {
-                    let place = Style::new().overlay().anchor_right().anchor_center_y();
-                    write_warning_dot(ui, place.pad_xy(MENU_DOT_INSET, 0));
-                }
-            });
-            let about = style_menu_item(ui, OPEN_ABOUT);
-            ui.text(about, "About");
-            let licenses = style_menu_item(ui, OPEN_LICENSES);
-            ui.text(licenses, "Licenses");
-            let devtools = style_menu_item(ui, MENU_DEVTOOLS);
-            ui.text(devtools, "DevTools");
+            write_menu_item(
+                ui,
+                OPEN_SETTINGS,
+                ICON_SETTINGS,
+                "Settings",
+                has_settings_warning,
+            );
+            write_menu_item(ui, OPEN_LICENSES, ICON_LICENSES, "Licenses", false);
+            write_menu_item(ui, MENU_DEVTOOLS, ICON_DEVTOOLS, "DevTools", false);
         });
     });
 }
@@ -509,10 +486,29 @@ fn write_bar_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, icon: char, is_enab
     ui.text(disabled, pick_icon_text(icon));
 }
 
-fn style_menu_item(ui: &mut Ui<&mut LayoutSolver>, id: u64) -> Style {
-    ui.style_button(id, Variant::Ghost)
+fn write_menu_item(
+    ui: &mut Ui<&mut LayoutSolver>,
+    id: u64,
+    icon: char,
+    label: &str,
+    has_warning: bool,
+) {
+    let color = ui.theme.text;
+    let item = ui
+        .style_button(id, Variant::Ghost)
+        .row()
         .expand_w()
-        .font(MENU_FONT_PX)
+        .pad_xy(MENU_ITEM_PADDING_X, 0)
+        .gap(MENU_ICON_GAP);
+    ui.container(item, |ui| {
+        let icon_style = Style::new().font(MENU_ICON_PX).text_color(color);
+        ui.text(icon_style, pick_icon_text(icon));
+        let label_style = Style::new().expand_w().font(MENU_FONT_PX).text_color(color);
+        ui.text(label_style, label);
+        if has_warning {
+            write_warning_dot(ui, Style::new());
+        }
+    });
 }
 
 fn write_warning_dot(ui: &mut Ui<&mut LayoutSolver>, place: Style) {

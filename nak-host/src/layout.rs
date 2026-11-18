@@ -15,7 +15,7 @@ use nak_abi::{
     EXT_HOVER_PAINT, EXT_IDX_SHIFT, EXT_MASK_BITS, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
     EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
     EXT_PAINT_TEXT_COLOR, FRAME_HOVER_IDS, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive,
-    ICON_CLOSE, ICON_NEW_VIEW, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY,
+    ICON_CLOSE, ICON_COUNT, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY,
     LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT,
     LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX,
     PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, TEXT_INPUT_HEADER_BYTES, UiElement,
@@ -964,7 +964,9 @@ impl LayoutSolver {
         let text = self.get_element_text(index);
         !text.is_empty()
             && !self.get_solved_nodes()[index].no_select
-            && !text.starts_with(|ch| (ICON_CLOSE..=ICON_NEW_VIEW).contains(&ch))
+            && !text.starts_with(|ch| {
+                (ICON_CLOSE as u32..ICON_CLOSE as u32 + ICON_COUNT).contains(&u32::from(ch))
+            })
     }
 
     fn is_no_select_at(&self, mouse_x: i32, mouse_y: i32) -> bool {

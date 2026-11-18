@@ -1,4 +1,4 @@
-//! Binary contract shared by guests, packager, daemon, and host.
+//! Binary contract and release date shared by guests, packager, daemon, and host.
 //! Defines the signed `.nak` header and virtual memory map, the integer `FrameContext` and `UiElement` records written by `rv32im` guests, and the `GpuPrimitive` record consumed by the shader.
 #![no_std]
 
@@ -11,6 +11,8 @@ pub const NAK_MAGIC: [u8; 4] = [0x15, b'N', b'A', b'K'];
 
 /// Current ABI version enforced by the `nak` client.
 pub const NAK_ABI_VERSION: u16 = 1;
+
+pub const RELEASE_DATE: Option<&str> = None;
 
 /// Domain separation prefix prepended to `NakHeader[0..96]` and all payload sections
 /// when computing or verifying the Ed25519 signature.

@@ -859,8 +859,7 @@ fn abort_with_report(report: &str) -> ! {
         ),
         Err(error) => format!("nak has crashed and {error}\n{report}"),
     };
-    eprintln!("{message}");
-    crate::os_startup::show_failure(&message);
+    crate::os_startup::report_failure(&message, |_| eprintln!("{message}"));
     std::process::abort()
 }
 

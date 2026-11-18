@@ -1,5 +1,5 @@
-//! Host operating system boundary for process startup preparation, window compositor hooks, clipboard access, the scroll settings of the user, the folder of user data, and the file manager.
-//! Filters idle or absent Vulkan drivers and implicit layers before instance creation unless overridden by environment variables, raises the main thread above normal priority on Windows, tracks startup stage timings from process birth, reads the wheel and animation settings once at startup, and wraps native clipboard, cursor, compositor sync, and release error dialogs.
+//! Host operating system boundary for process startup preparation, window compositor hooks, clipboard access, the scroll settings of the user, the folder of user data, the file manager, and the console of the parent shell.
+//! Filters idle or absent Vulkan drivers and implicit layers before instance creation unless overridden by environment variables, raises the main thread above normal priority on Windows, tracks startup stage timings from process birth, reads the wheel and animation settings once at startup, and wraps native clipboard, cursor, compositor sync, the parent console for the text printed before exit, and release error dialogs.
 
 use std::env;
 use std::time::Instant;
@@ -10,9 +10,9 @@ use winit::raw_window_handle::RawWindowHandle;
 #[cfg(windows)]
 pub use os::wait_for_composition;
 pub use os::{
-    IS_SMOOTH_SCROLL_SETTABLE, find_data_home, open_in_shell, read_clipboard,
-    read_scroll_preferences, restrict_dir_to_owner, restrict_file_to_owner, show_failure,
-    write_clipboard,
+    IS_SMOOTH_SCROLL_SETTABLE, find_data_home, open_in_shell, print_to_parent_console,
+    read_clipboard, read_scroll_preferences, report_failure, restrict_dir_to_owner,
+    restrict_file_to_owner, write_clipboard,
 };
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -97,12 +97,14 @@ impl StartupTimer {
     }
 
     pub fn print(&self) {
-        for mark in &self.marks {
-            eprintln!("{}\t{:.2}", mark.stage, mark.ms);
-        }
-        for call in &self.calls {
-            eprintln!("time\t{}\t{:.2}", call.call, call.ms);
-        }
+        os::print_to_parent_console(|_| {
+            for mark in &self.marks {
+                eprintln!("{}\t{:.2}", mark.stage, mark.ms);
+            }
+            for call in &self.calls {
+                eprintln!("time\t{}\t{:.2}", call.call, call.ms);
+            }
+        });
     }
 }
 
@@ -160,20 +162,27 @@ unsafe fn disable_implicit_vulkan_layers() {
 mod os {
     use std::env;
     use std::fs::{DirBuilder, OpenOptions};
-    use std::io;
+    use std::io::{self, Write};
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
     use std::ptr;
     use std::slice;
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use windows_sys::Win32::Foundation::{FILETIME, GlobalFree, POINT};
+    use windows_sys::Win32::Foundation::{FILETIME, GlobalFree, INVALID_HANDLE_VALUE, POINT};
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, EnumDisplayDevicesW, ScreenToClient,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, ENABLE_VIRTUAL_TERMINAL_PROCESSING, FreeConsole,
+        GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE,
+        SetConsoleMode, SetStdHandle,
     };
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -202,6 +211,8 @@ mod os {
     const DATA_HOME_VARIABLE: &str = "LOCALAPPDATA";
     const SHELL_OPEN_OPERATION: &str = "open";
     const SHELL_EXECUTE_ERROR_LIMIT: usize = 32;
+    const CONSOLE_OUTPUT: &str = "CONOUT$";
+    const PRINTED_STREAMS: [STD_HANDLE; 2] = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
     const CF_UNICODETEXT: u32 = 13;
     const WHEEL_PAGESCROLL: u32 = u32::MAX;
     const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
@@ -212,22 +223,15 @@ mod os {
     const PCI_VENDOR_PREFIX: &str = "PCI\\VEN_";
     const VENDOR_DIGITS: usize = 4;
 
-    #[cfg(not(debug_assertions))]
-    pub fn show_failure(message: &str) {
-        let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
-        let caption: Vec<u16> = "nak".encode_utf16().chain([0]).collect();
-        unsafe {
-            MessageBoxW(
-                ptr::null_mut(),
-                text.as_ptr(),
-                caption.as_ptr(),
-                MB_OK | MB_ICONERROR,
-            )
-        };
+    pub fn report_failure(message: &str, print: impl FnOnce(bool)) {
+        if !attach_and_print(print) {
+            show_failure(message);
+        }
     }
 
-    #[cfg(debug_assertions)]
-    pub fn show_failure(_message: &str) {}
+    pub fn print_to_parent_console(print: impl FnOnce(bool)) {
+        attach_and_print(print);
+    }
 
     pub fn write_clipboard(text: &str) {
         let utf16: Vec<u16> = text.encode_utf16().chain([0]).collect();
@@ -418,6 +422,83 @@ mod os {
         now.saturating_sub(created) as f64 / FILETIME_TICKS_PER_MS
     }
 
+    // The release nak is a GUI program, so it joins the console of the shell that started it only for the text it prints right before it exits, because a console held while the window lives would close nak on Ctrl+C
+    fn attach_and_print(print: impl FnOnce(bool)) -> bool {
+        // @SAFETY GetStdHandle and GetFileType only read the standard handles of this process, and a failed AttachConsole leaves the process as it was
+        let (originals, is_redirected, is_attached) = unsafe {
+            let originals = PRINTED_STREAMS.map(|stream| GetStdHandle(stream));
+            let is_redirected = originals.map(|handle| {
+                !handle.is_null()
+                    && handle != INVALID_HANDLE_VALUE
+                    && GetFileType(handle) != FILE_TYPE_UNKNOWN
+            });
+            let is_attached = AttachConsole(ATTACH_PARENT_PROCESS) != 0;
+            (originals, is_redirected, is_attached)
+        };
+        let console = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(CONSOLE_OUTPUT)
+            .ok();
+        let mut original_mode = None;
+        let mut has_vt = true;
+        if let Some(console) = &console {
+            let handle = console.as_raw_handle();
+            let mut mode = 0;
+            // @SAFETY The CONOUT$ handle stays open until the standard handles point back at the originals, and the mode calls read and write one u32
+            unsafe {
+                for (stream, is_redirected) in PRINTED_STREAMS.into_iter().zip(is_redirected) {
+                    if !is_redirected {
+                        SetStdHandle(stream, handle);
+                    }
+                }
+                has_vt = GetConsoleMode(handle, &mut mode) != 0
+                    && (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0
+                        || SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0);
+            }
+            if has_vt && mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0 {
+                original_mode = Some(mode);
+            }
+        }
+        print(has_vt);
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        // The console belongs to the parent shell, so its mode goes back, and the standard handles with it, before the console is freed
+        if let Some(console) = console {
+            // @SAFETY The CONOUT$ handle is still open, and the originals are the standard handles this process had on entry
+            unsafe {
+                if let Some(mode) = original_mode {
+                    SetConsoleMode(console.as_raw_handle(), mode);
+                }
+                for (stream, original) in PRINTED_STREAMS.into_iter().zip(originals) {
+                    SetStdHandle(stream, original);
+                }
+            }
+        }
+        if is_attached {
+            unsafe { FreeConsole() };
+        }
+        let [_, is_error_redirected] = is_redirected;
+        is_attached || is_error_redirected
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn show_failure(message: &str) {
+        let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
+        let caption: Vec<u16> = "nak".encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            )
+        };
+    }
+
+    #[cfg(debug_assertions)]
+    fn show_failure(_message: &str) {}
+
     struct DisplayAdapter {
         vendor: Option<u16>,
         is_attached: bool,
@@ -583,7 +664,13 @@ mod os {
     const WRITEBACK_CONNECTOR: &str = "-Writeback-";
     const DISCONNECTED: &str = "disconnected";
 
-    pub fn show_failure(_message: &str) {}
+    pub fn report_failure(_message: &str, print: impl FnOnce(bool)) {
+        print(true);
+    }
+
+    pub fn print_to_parent_console(print: impl FnOnce(bool)) {
+        print(true);
+    }
 
     // The clipboard is the X11 CLIPBOARD selection, and on Wayland, Xwayland and the compositor pass it to and from Wayland windows
     pub fn write_clipboard(text: &str) {

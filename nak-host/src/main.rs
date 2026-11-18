@@ -23,12 +23,15 @@ mod measure;
 mod pipeline;
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fmt::{self, Write as _};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 
 use ash::vk;
+use nak_abi::RELEASE_DATE;
 use winit::event_loop::EventLoop;
 
 use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, find_data_dir};
@@ -40,31 +43,66 @@ use crate::shell::Shell;
 use crate::view::{GuestAddress, View};
 use crate::window::{App, VulkanStartup};
 
-const USAGE: &str = "usage: nak [file.nak | nak://host[:port]/name[#key]] [--gpu <part of the name>] [--present fifo|mailbox|immediate] [--engine interpreter|jit] [--data-dir <path>] [--measure-startup]\n       nak --register | --unregister";
 const USAGE_EXIT_CODE: u8 = 2;
+const DESCRIPTION: &str = "Runs .nak apps from a file or a nak:// address.";
+const ADDRESS_USAGE: &str = "nak [options] [<file.nak> | nak://host[:port]/name[#key]]";
+const ERROR_LABEL: &str = "error:";
+const EXPERIMENTAL_LABEL: &str = "[Experimental]";
+const HEADING_STYLE: &str = "1";
+const FLAG_STYLE: &str = "32";
+const EXPERIMENTAL_STYLE: &str = "36";
+const ERROR_STYLE: &str = "1;91";
+const SHORT_NAME_WIDTH: usize = 4;
+const DESCRIPTION_GAP: usize = 4;
+const SHORT_FLAG_CHARS: usize = 2;
+const MAX_SUGGESTION_DISTANCE: usize = 2;
+const PRESENT_MODES: &str = "fifo, mailbox or immediate";
+const ENGINES: &str = "jit or interpreter";
+#[rustfmt::skip]
+const FLAGS: [Flag; 9] = [
+    Flag { id: FlagId::DataDir,        name: "--data-dir",        short_name: None,       placeholder: Some("<path>"),   section: "OPTIONS",     is_experimental: false, description: "keep settings and data here (or NAK_DATA_DIR)" },
+    Flag { id: FlagId::Help,           name: "--help",            short_name: Some("-h"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print this help" },
+    Flag { id: FlagId::Version,        name: "--version",         short_name: Some("-V"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print the version" },
+    Flag { id: FlagId::Register,       name: "--register",        short_name: None,       placeholder: None,             section: "SYSTEM",      is_experimental: false, description: "open .nak files and nak:// links with this nak" },
+    Flag { id: FlagId::Unregister,     name: "--unregister",      short_name: None,       placeholder: None,             section: "SYSTEM",      is_experimental: false, description: "undo --register" },
+    Flag { id: FlagId::Gpu,            name: "--gpu",             short_name: None,       placeholder: Some("<name>"),   section: "DIAGNOSTICS", is_experimental: false, description: "use the GPU whose name contains this text" },
+    Flag { id: FlagId::Present,        name: "--present",         short_name: None,       placeholder: Some("<mode>"),   section: "DIAGNOSTICS", is_experimental: false, description: "fifo, mailbox or immediate, automatic by default" },
+    Flag { id: FlagId::Engine,         name: "--engine",          short_name: None,       placeholder: Some("<engine>"), section: "DIAGNOSTICS", is_experimental: false, description: "jit or interpreter, jit by default" },
+    Flag { id: FlagId::MeasureStartup, name: "--measure-startup", short_name: None,       placeholder: None,             section: "DIAGNOSTICS", is_experimental: false, description: "time the startup stages, exit after the first frame" },
+];
 
 fn main() -> ExitCode {
     let timer = StartupTimer::start();
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
-    let result = match args.as_slice() {
-        [flag] if flag == "--register" => os_associations::register(),
-        [flag] if flag == "--unregister" => os_associations::unregister(),
-        _ => {
-            let Some(options) = parse_options(args.into_iter()) else {
-                eprintln!("{USAGE}");
-                os_startup::show_failure(USAGE);
-                return ExitCode::from(USAGE_EXIT_CODE);
-            };
+    let result = match parse_options(env::args_os().skip(1).collect()) {
+        Ok(Action::PrintHelp) => {
+            print_text(format_help);
+            return ExitCode::SUCCESS;
+        }
+        Ok(Action::PrintVersion) => {
+            print_text(|_| format_version() + "\n");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Action::Register) => os_associations::register(),
+        Ok(Action::Unregister) => os_associations::unregister(),
+        Ok(Action::Open(options)) => {
             // @SAFETY No other thread exists yet, so the environment writes inside prepare race no reader
             let has_display_filter = unsafe { os_startup::prepare(options.name_of_gpu.is_none()) };
             run(options, has_display_filter, timer)
+        }
+        Err(error) => {
+            report_error(&error.to_string(), |has_colors| {
+                format_usage_error(&error, has_colors)
+            });
+            return ExitCode::from(USAGE_EXIT_CODE);
         }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("nak: {message}");
-            os_startup::show_failure(&message);
+            report_error(&message, |has_colors| {
+                let label = paint(ERROR_LABEL, ERROR_STYLE, has_colors);
+                format!("{label} {message}\n")
+            });
             ExitCode::FAILURE
         }
     }
@@ -149,6 +187,7 @@ fn open_guest(path: &Path, timer: &mut StartupTimer) -> Result<View, String> {
     Ok(view)
 }
 
+#[derive(Default)]
 struct Options {
     address: Option<OsString>,
     name_of_gpu: Option<String>,
@@ -158,95 +197,507 @@ struct Options {
     measure_startup: bool,
 }
 
-fn parse_options(mut args: impl Iterator<Item = OsString>) -> Option<Options> {
-    let mut address = None;
-    let mut name_of_gpu = None;
-    let mut present_mode = None;
-    let mut uses_interpreter = false;
-    let mut data_dir = None;
-    let mut measure_startup = false;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--measure-startup") => measure_startup = true,
-            Some("--gpu") => name_of_gpu = Some(args.next()?.into_string().ok()?),
-            Some("--present") => {
-                present_mode = Some(match args.next()?.to_str()? {
-                    "fifo" => vk::PresentModeKHR::FIFO,
-                    "mailbox" => vk::PresentModeKHR::MAILBOX,
-                    "immediate" => vk::PresentModeKHR::IMMEDIATE,
-                    _ => return None,
-                })
-            }
-            Some("--engine") => {
-                uses_interpreter = match args.next()?.to_str()? {
-                    "interpreter" => true,
-                    "jit" => false,
-                    _ => return None,
+enum Action {
+    Open(Options),
+    PrintHelp,
+    PrintVersion,
+    Register,
+    Unregister,
+}
+
+enum UsageError {
+    UnknownFlag {
+        arg: OsString,
+        suggestion: Option<&'static str>,
+    },
+    MissingValue(&'static str),
+    InvalidValue {
+        name_of_flag: &'static str,
+        value: OsString,
+        choices: &'static str,
+    },
+    SecondAddress(OsString),
+    RepeatedFlag(&'static str),
+    RegistrationWithArguments(&'static str),
+    UnsafeAddress(OsString),
+}
+
+impl fmt::Display for UsageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownFlag { arg, suggestion } => {
+                write!(f, "unknown option '{}'", arg.display())?;
+                match suggestion {
+                    Some(name) => write!(f, "\n  did you mean '{name}'?"),
+                    None => Ok(()),
                 }
             }
-            Some("--data-dir") => {
-                data_dir = Some(PathBuf::from(args.next().filter(|path| !path.is_empty())?))
+            Self::MissingValue(name_of_flag) => write!(f, "{name_of_flag} needs a value"),
+            Self::InvalidValue {
+                name_of_flag,
+                value,
+                choices,
+            } => write!(
+                f,
+                "{name_of_flag} takes {choices}, got '{}'",
+                value.display()
+            ),
+            Self::SecondAddress(arg) => write!(
+                f,
+                "nak opens one address, and '{}' starts a second",
+                arg.display()
+            ),
+            Self::RepeatedFlag(name_of_flag) => write!(f, "{name_of_flag} is given twice"),
+            Self::RegistrationWithArguments(name_of_flag) => {
+                write!(f, "{name_of_flag} takes no other arguments")
             }
-            // @SECURITY The registered open commands put the file or link after this sentinel, so a crafted link reaches nothing but the address
-            Some("--") if address.is_none() => {
-                address = args.next();
-                if args.next().is_some() {
-                    return None;
-                }
+            Self::UnsafeAddress(arg) => {
+                write!(
+                    f,
+                    "the address {arg:?} holds a quote or a control character"
+                )
             }
-            Some(flag) if flag.starts_with('-') => return None,
-            _ if address.is_none() => address = Some(arg),
-            _ => return None,
         }
     }
-    let is_unsafe_address = |arg: &OsString| {
-        let bytes = arg.as_encoded_bytes();
-        bytes
-            .iter()
-            .any(|&byte| byte == b'"' || byte.is_ascii_control())
-    };
-    if address.as_ref().is_some_and(is_unsafe_address) {
-        return None;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FlagId {
+    DataDir,
+    Help,
+    Version,
+    Register,
+    Unregister,
+    Gpu,
+    Present,
+    Engine,
+    MeasureStartup,
+}
+
+struct Flag {
+    id: FlagId,
+    name: &'static str,
+    short_name: Option<&'static str>,
+    placeholder: Option<&'static str>,
+    section: &'static str,
+    is_experimental: bool,
+    description: &'static str,
+}
+
+impl Flag {
+    fn calculate_width(&self) -> usize {
+        let placeholder_width = self
+            .placeholder
+            .map_or(0, |placeholder| placeholder.len() + 1);
+        self.name.len() + placeholder_width
     }
-    Some(Options {
-        address,
-        name_of_gpu,
-        present_mode,
-        uses_interpreter,
-        data_dir,
-        measure_startup,
+}
+
+fn parse_options(args: Vec<OsString>) -> Result<Action, UsageError> {
+    let is_alone = args.len() == 1;
+    let mut args = args.into_iter().peekable();
+    let mut options = Options::default();
+    let mut given_flags = Vec::new();
+    let mut action = None;
+    let mut first_error = None;
+    while let Some(arg) = args.next() {
+        let result = if arg == "--" {
+            // @SECURITY The registered open commands put the file or link after this sentinel, so a crafted link reaches nothing but the address
+            let slot = match options.address {
+                Some(_) => Err(UsageError::SecondAddress(arg)),
+                None => Ok(()),
+            };
+            args.by_ref().fold(slot, |result, arg| {
+                result.and(place_address(&mut options.address, arg))
+            })
+        } else if !is_flag(&arg) {
+            place_address(&mut options.address, arg)
+        } else if let Some(flag) = find_flag(&arg) {
+            let value = flag
+                .placeholder
+                .and_then(|_| args.next_if(|next| !is_flag(next)));
+            if given_flags.contains(&flag.id) {
+                Err(UsageError::RepeatedFlag(flag.name))
+            } else {
+                given_flags.push(flag.id);
+                apply_flag(flag, value, is_alone, &mut options)
+                    .map(|chosen| action = action.take().or(chosen))
+            }
+        } else {
+            Err(UsageError::UnknownFlag {
+                suggestion: suggest_flag(&arg),
+                arg,
+            })
+        };
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+        }
+    }
+    if let Some(action) = action {
+        return Ok(action);
+    }
+    first_error.map_or(Ok(Action::Open(options)), Err)
+}
+
+fn is_flag(arg: &OsStr) -> bool {
+    arg.as_encoded_bytes().starts_with(b"-")
+}
+
+fn place_address(address: &mut Option<OsString>, arg: OsString) -> Result<(), UsageError> {
+    let is_unsafe = arg
+        .as_encoded_bytes()
+        .iter()
+        .any(|&byte| byte == b'"' || byte.is_ascii_control());
+    match address {
+        Some(_) => Err(UsageError::SecondAddress(arg)),
+        None if is_unsafe => Err(UsageError::UnsafeAddress(arg)),
+        None => {
+            *address = Some(arg);
+            Ok(())
+        }
+    }
+}
+
+fn apply_flag(
+    flag: &'static Flag,
+    value: Option<OsString>,
+    is_alone: bool,
+    options: &mut Options,
+) -> Result<Option<Action>, UsageError> {
+    let value = value
+        .filter(|value| !value.is_empty())
+        .ok_or(UsageError::MissingValue(flag.name));
+    match flag.id {
+        FlagId::Help => return Ok(Some(Action::PrintHelp)),
+        FlagId::Version => return Ok(Some(Action::PrintVersion)),
+        FlagId::Register if is_alone => return Ok(Some(Action::Register)),
+        FlagId::Unregister if is_alone => return Ok(Some(Action::Unregister)),
+        FlagId::Register | FlagId::Unregister => {
+            return Err(UsageError::RegistrationWithArguments(flag.name));
+        }
+        FlagId::DataDir => options.data_dir = Some(PathBuf::from(value?)),
+        FlagId::Gpu => options.name_of_gpu = Some(value?.to_string_lossy().into_owned()),
+        FlagId::Present => {
+            let value = value?;
+            options.present_mode = Some(match value.to_str() {
+                Some("fifo") => vk::PresentModeKHR::FIFO,
+                Some("mailbox") => vk::PresentModeKHR::MAILBOX,
+                Some("immediate") => vk::PresentModeKHR::IMMEDIATE,
+                _ => {
+                    return Err(UsageError::InvalidValue {
+                        name_of_flag: flag.name,
+                        value,
+                        choices: PRESENT_MODES,
+                    });
+                }
+            });
+        }
+        FlagId::Engine => {
+            let value = value?;
+            options.uses_interpreter = match value.to_str() {
+                Some("interpreter") => true,
+                Some("jit") => false,
+                _ => {
+                    return Err(UsageError::InvalidValue {
+                        name_of_flag: flag.name,
+                        value,
+                        choices: ENGINES,
+                    });
+                }
+            };
+        }
+        FlagId::MeasureStartup => options.measure_startup = true,
+    }
+    Ok(None)
+}
+
+fn find_flag(arg: &OsStr) -> Option<&'static Flag> {
+    FLAGS.iter().find(|flag| {
+        arg == flag.name || flag.short_name.is_some_and(|short_name| arg == short_name)
     })
+}
+
+fn suggest_flag(arg: &OsStr) -> Option<&'static str> {
+    let arg = arg.to_str()?;
+    // Every short flag is one edit away from -h, so a short flag is matched with its case ignored
+    if arg.chars().count() == SHORT_FLAG_CHARS {
+        return FLAGS
+            .iter()
+            .filter_map(|flag| flag.short_name)
+            .find(|short_name| short_name.eq_ignore_ascii_case(arg));
+    }
+    FLAGS
+        .iter()
+        .map(|flag| flag.name)
+        .filter(|name| calculate_edit_distance(arg, name) <= MAX_SUGGESTION_DISTANCE)
+        .min_by_key(|name| calculate_edit_distance(arg, name))
+}
+
+fn calculate_edit_distance(from: &str, to: &str) -> usize {
+    let to: Vec<char> = to.chars().collect();
+    let mut row: Vec<usize> = (0..=to.len()).collect();
+    for (i, from_char) in from.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, &to_char) in to.iter().enumerate() {
+            let substitution = diagonal + usize::from(from_char != to_char);
+            diagonal = row[j + 1];
+            row[j + 1] = substitution.min(row[j] + 1).min(diagonal + 1);
+        }
+    }
+    row[to.len()]
+}
+
+fn print_text(format_text: impl FnOnce(bool) -> String) {
+    os_startup::print_to_parent_console(|has_vt| {
+        let mut stdout = io::stdout();
+        let text = format_text(has_vt && supports_colors(&stdout));
+        let _ = stdout.write_all(text.as_bytes());
+    });
+}
+
+fn report_error(message: &str, format_report: impl FnOnce(bool) -> String) {
+    os_startup::report_failure(message, |has_vt| {
+        let mut stderr = io::stderr();
+        let report = format_report(has_vt && supports_colors(&stderr));
+        let _ = stderr.write_all(report.as_bytes());
+    });
+}
+
+fn supports_colors(stream: &impl IsTerminal) -> bool {
+    stream.is_terminal()
+        && env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+        && env::var_os("TERM").is_none_or(|term| term != "dumb")
+}
+
+fn format_help(has_colors: bool) -> String {
+    let mut help = format!(
+        "{}\n{DESCRIPTION}\n\n{}",
+        format_version(),
+        format_usage(has_colors)
+    );
+    let width = FLAGS.iter().map(Flag::calculate_width).max().unwrap_or(0);
+    let mut section = "";
+    for flag in &FLAGS {
+        if flag.section != section {
+            section = flag.section;
+            let _ = writeln!(help, "\n{}", paint(section, HEADING_STYLE, has_colors));
+        }
+        let _ = writeln!(help, "{}", format_flag_row(flag, width, has_colors));
+    }
+    help
+}
+
+fn format_flag_row(flag: &Flag, width: usize, has_colors: bool) -> String {
+    let short_name = match flag.short_name {
+        Some(short_name) => format!("{}, ", paint(short_name, FLAG_STYLE, has_colors)),
+        None => " ".repeat(SHORT_NAME_WIDTH),
+    };
+    let placeholder = flag
+        .placeholder
+        .map(|placeholder| format!(" {placeholder}"))
+        .unwrap_or_default();
+    let label = if flag.is_experimental {
+        paint(EXPERIMENTAL_LABEL, EXPERIMENTAL_STYLE, has_colors) + " "
+    } else {
+        String::new()
+    };
+    format!(
+        "  {short_name}{name}{placeholder}{gap}{label}{description}",
+        name = paint(flag.name, FLAG_STYLE, has_colors),
+        gap = " ".repeat(width - flag.calculate_width() + DESCRIPTION_GAP),
+        description = flag.description,
+    )
+}
+
+fn format_usage(has_colors: bool) -> String {
+    format!(
+        "{heading}\n  {ADDRESS_USAGE}\n  nak {register} | {unregister}\n",
+        heading = paint("USAGE", HEADING_STYLE, has_colors),
+        register = paint("--register", FLAG_STYLE, has_colors),
+        unregister = paint("--unregister", FLAG_STYLE, has_colors),
+    )
+}
+
+fn format_usage_error(error: &UsageError, has_colors: bool) -> String {
+    format!(
+        "{label} {error}\n\n{usage}\nRun 'nak --help' for every option.\n",
+        label = paint(ERROR_LABEL, ERROR_STYLE, has_colors),
+        usage = format_usage(has_colors),
+    )
+}
+
+fn format_version() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    match RELEASE_DATE {
+        Some(date) => format!("nak {version} ({date})"),
+        None => format!("nak {version}"),
+    }
+}
+
+fn paint(text: &str, style: &str, has_colors: bool) -> String {
+    if has_colors {
+        format!("\x1b[{style}m{text}\x1b[0m")
+    } else {
+        text.to_owned()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::iter;
     use std::path::PathBuf;
 
-    use super::{Options, parse_options};
+    use super::{Action, FLAGS, Options, UsageError, format_help, parse_options};
 
-    fn parse(args: &[&str]) -> Option<Options> {
-        parse_options(args.iter().map(OsString::from))
+    const MAX_HELP_COLUMNS: usize = 80;
+
+    fn parse(args: &[&str]) -> Result<Action, UsageError> {
+        parse_options(args.iter().map(OsString::from).collect())
+    }
+
+    fn expect_options(args: &[&str]) -> Options {
+        match parse(args) {
+            Ok(Action::Open(options)) => options,
+            _ => panic!("{args:?} opens no address"),
+        }
+    }
+
+    fn find_suggestion(arg: &str) -> Option<&'static str> {
+        match parse(&[arg]) {
+            Err(UsageError::UnknownFlag { suggestion, .. }) => suggestion,
+            _ => panic!("{arg} is a known flag"),
+        }
     }
 
     #[test]
     fn a_link_after_the_sentinel_is_one_address_and_nothing_else() {
-        let flag_as_address = parse(&["--", "--gpu"]).unwrap();
+        let flag_as_address = expect_options(&["--", "--gpu"]);
         assert_eq!(flag_as_address.address, Some(OsString::from("--gpu")));
         assert!(flag_as_address.name_of_gpu.is_none());
-        assert!(parse(&["--", "nak://host/app", "--gpu", "x"]).is_none());
-        assert!(parse(&["hello.nak", "--", "other.nak"]).is_none());
-        assert!(parse(&["hello.nak", "--"]).is_none());
-        assert!(parse(&["--", "nak://host/app\" --gpu \"x"]).is_none());
-        assert!(parse(&["--", "nak://host/app\n--gpu"]).is_none());
+        assert!(expect_options(&["--"]).address.is_none());
+        assert!(matches!(
+            parse(&["--", "nak://host/app", "--gpu", "x"]),
+            Err(UsageError::SecondAddress(_))
+        ));
+        assert!(matches!(
+            parse(&["hello.nak", "--", "other.nak"]),
+            Err(UsageError::SecondAddress(_))
+        ));
+        assert!(matches!(
+            parse(&["hello.nak", "--"]),
+            Err(UsageError::SecondAddress(_))
+        ));
+        assert!(matches!(
+            parse(&["--", "nak://host/app\" --gpu \"x"]),
+            Err(UsageError::UnsafeAddress(_))
+        ));
+        assert!(matches!(
+            parse(&["--", "nak://host/app\n--gpu"]),
+            Err(UsageError::UnsafeAddress(_))
+        ));
+    }
+
+    #[test]
+    fn a_value_or_an_address_never_starts_with_a_dash() {
+        assert!(matches!(
+            parse(&["--data-dir", "-x"]),
+            Err(UsageError::MissingValue("--data-dir"))
+        ));
+        assert!(matches!(
+            parse(&["--gpu", "--measure-startup"]),
+            Err(UsageError::MissingValue("--gpu"))
+        ));
+        assert!(matches!(
+            parse(&["-x"]),
+            Err(UsageError::UnknownFlag { .. })
+        ));
     }
 
     #[test]
     fn the_data_dir_flag_needs_a_path() {
-        assert!(parse(&["--data-dir", ""]).is_none());
-        assert!(parse(&["--data-dir"]).is_none());
-        let options = parse(&["--data-dir", "profile", "hello.nak"]).unwrap();
+        assert!(matches!(
+            parse(&["--data-dir", ""]),
+            Err(UsageError::MissingValue(_))
+        ));
+        assert!(matches!(
+            parse(&["--data-dir"]),
+            Err(UsageError::MissingValue(_))
+        ));
+        let options = expect_options(&["--data-dir", "profile", "hello.nak"]);
         assert_eq!(options.data_dir, Some(PathBuf::from("profile")));
         assert_eq!(options.address, Some(OsString::from("hello.nak")));
+    }
+
+    #[test]
+    fn help_and_version_before_the_sentinel_win_over_any_error() {
+        assert!(matches!(parse(&["--gpu", "--help"]), Ok(Action::PrintHelp)));
+        assert!(matches!(
+            parse(&["--data-dir", "-h"]),
+            Ok(Action::PrintHelp)
+        ));
+        assert!(matches!(
+            parse(&["--present", "vsync", "a.nak", "b.nak", "--help"]),
+            Ok(Action::PrintHelp)
+        ));
+        assert!(matches!(
+            parse(&["--register", "-V"]),
+            Ok(Action::PrintVersion)
+        ));
+        assert!(matches!(
+            parse(&["hello.nak", "--", "--help"]),
+            Err(UsageError::SecondAddress(_))
+        ));
+        assert_eq!(
+            expect_options(&["--", "-h"]).address,
+            Some(OsString::from("-h"))
+        );
+    }
+
+    #[test]
+    fn register_and_unregister_act_only_when_alone() {
+        assert!(matches!(parse(&["--register"]), Ok(Action::Register)));
+        assert!(matches!(parse(&["--unregister"]), Ok(Action::Unregister)));
+        assert!(matches!(
+            parse(&["hello.nak", "--register"]),
+            Err(UsageError::RegistrationWithArguments("--register"))
+        ));
+        assert!(matches!(parse(&["--", "--register"]), Ok(Action::Open(_))));
+    }
+
+    #[test]
+    fn a_short_flag_is_matched_by_case_and_a_long_one_by_spelling() {
+        assert_eq!(find_suggestion("-v"), Some("-V"));
+        assert_eq!(find_suggestion("-H"), Some("-h"));
+        assert_eq!(find_suggestion("-x"), None);
+        assert_eq!(find_suggestion("-gpu"), Some("--gpu"));
+        assert_eq!(find_suggestion("--gpuu"), Some("--gpu"));
+    }
+
+    #[test]
+    fn every_line_of_the_help_fits_in_80_columns() {
+        for line in format_help(false).lines() {
+            assert!(line.chars().count() <= MAX_HELP_COLUMNS, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_flag_table_names_each_flag_once_and_every_placeholder_is_read() {
+        for (at, flag) in FLAGS.iter().enumerate() {
+            assert!(
+                FLAGS[..at].iter().all(|earlier| earlier.id != flag.id),
+                "{}",
+                flag.name
+            );
+            let args: Vec<&str> = iter::once(flag.name)
+                .chain(flag.placeholder.map(|_| "x"))
+                .collect();
+            assert!(
+                !matches!(parse(&args), Err(UsageError::MissingValue(_))),
+                "{}",
+                flag.name
+            );
+        }
     }
 }

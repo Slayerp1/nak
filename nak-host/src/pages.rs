@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
+use std::env;
+
 use crate::layout::LayoutSolver;
 use crate::os_associations::Registration;
 use crate::os_startup::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, SettingsAction, SettingsState};
-use nak_ui::{Style, Tone, Ui, Variant, id, with_alpha};
+use nak_ui::{Style, Tone, Ui, Variant, blend_opaque, id, id_mix, with_alpha};
 
 pub const ABOUT_SCHEME: &str = "about:";
 pub const DISABLED_ALPHA: u8 = 0x60;
@@ -23,13 +25,27 @@ const COLUMN_GAP: u16 = 16;
 const GROUP_WIDTH: u16 = 432;
 const GROUP_GAP: u16 = 16;
 const LICENSE_GAP: u16 = 12;
-const SECTION_GAP: u16 = 32;
-const SETTING_GAP: u16 = 16;
-const LABEL_GAP: u16 = 4;
+const SETTINGS_PADDING_Y: u16 = 40;
+const SECTION_GAP: u16 = 36;
+const HEADING_GAP: u16 = 12;
+const HEADING_INDENT: u16 = 4;
+const CARD_RADIUS: u16 = 12;
+const CARD_BG_ALPHA: u8 = 0x80;
+const SETTING_PADDING_X: u16 = 20;
+const SETTING_PADDING_Y: u16 = 14;
+const SETTING_COLUMN_GAP: u16 = 24;
+const LABEL_GAP: u16 = 3;
 const CONTROL_GAP: u16 = 8;
-const WHEEL_LINES_WIDTH: u16 = 56;
+const STEPPER_RADIUS: u16 = 8;
+const STEP_BUTTON_RADIUS: u16 = 7;
+const STEP_BUTTON_WIDTH: u16 = 40;
+const STEP_BUTTON_HEIGHT: u16 = 38;
+const STEP_VALUE_WIDTH: u16 = 64;
 const NAME_FONT_PX: u16 = 24;
+const TITLE_FONT_PX: u16 = 28;
 const HEADING_FONT_PX: u16 = 20;
+const LABEL_FONT_PX: u16 = 18;
+const STEP_FONT_PX: u16 = 20;
 const BODY_FONT_PX: u16 = 16;
 const DETAIL_FONT_PX: u16 = 14;
 const TRACK_SHORTCUT: &str = "Shift+click track";
@@ -40,7 +56,6 @@ const DECREASE_WHEEL_LINES: u64 = id("settings_decrease_wheel_lines");
 const INCREASE_WHEEL_LINES: u64 = id("settings_increase_wheel_lines");
 const JUMP_TO_CLICKED_SPOT: u64 = id("settings_jump_to_clicked_spot");
 const SCROLL_BY_PAGE: u64 = id("settings_scroll_by_page");
-const USE_SYSTEM_SCROLL: u64 = id("settings_use_system_scroll");
 const SHOW_HOME_ON_LAST_TAB: u64 = id("settings_show_home_on_last_tab");
 const SHOW_HOME_ON_EVERY_TAB: u64 = id("settings_show_home_on_every_tab");
 const NEVER_SHOW_HOME: u64 = id("settings_never_show_home");
@@ -53,6 +68,8 @@ const UNREGISTER: u64 = id("settings_unregister");
 const OPEN_LATEST_CRASH_REPORT: u64 = id("settings_open_latest_crash_report");
 const OPEN_CRASH_REPORTS: u64 = id("settings_open_crash_reports");
 const OPEN_DATA_DIR: u64 = id("settings_open_data_dir");
+const RESET_TO_DEFAULTS: u64 = id("settings_reset_to_defaults");
+const SELECTED_OPTION: u64 = id("settings_selected_option");
 #[rustfmt::skip]
 const SHORTCUT_GROUPS: [ShortcutGroup; 4] = [
     ShortcutGroup {
@@ -170,7 +187,6 @@ pub fn find_settings_action(id: u64) -> Option<SettingsAction> {
         INCREASE_WHEEL_LINES => SettingsAction::IncreaseWheelLines,
         JUMP_TO_CLICKED_SPOT => SettingsAction::JumpToClickedSpot,
         SCROLL_BY_PAGE => SettingsAction::ScrollByPage,
-        USE_SYSTEM_SCROLL => SettingsAction::UseSystemScroll,
         SHOW_HOME_ON_LAST_TAB => SettingsAction::ShowHomeOnLastTab,
         SHOW_HOME_ON_EVERY_TAB => SettingsAction::ShowHomeOnEveryTab,
         NEVER_SHOW_HOME => SettingsAction::NeverShowHome,
@@ -183,6 +199,7 @@ pub fn find_settings_action(id: u64) -> Option<SettingsAction> {
         OPEN_LATEST_CRASH_REPORT => SettingsAction::OpenLatestCrashReport,
         OPEN_CRASH_REPORTS => SettingsAction::OpenCrashReports,
         OPEN_DATA_DIR => SettingsAction::OpenDataDir,
+        RESET_TO_DEFAULTS => SettingsAction::ResetToDefaults,
         _ => return None,
     };
     Some(action)
@@ -191,6 +208,12 @@ pub fn find_settings_action(id: u64) -> Option<SettingsAction> {
 struct ShortcutGroup {
     title: &'static str,
     shortcuts: &'static [(&'static str, &'static str)],
+}
+
+struct Choice {
+    id: u64,
+    label: &'static str,
+    is_selected: bool,
 }
 
 fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
@@ -278,10 +301,12 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
     let page = Style::new()
         .col()
         .center_cross()
-        .pad(PAGE_PADDING)
+        .pad_xy(PAGE_PADDING, SETTINGS_PADDING_Y)
         .bg(theme.surface);
     ui.container(page, |ui| {
         ui.container(Style::new().col().gap(SECTION_GAP), |ui| {
+            let title = Style::new().font(TITLE_FONT_PX).text_color(theme.text);
+            ui.text(title, "Settings");
             if let Some(banner) = settings.get_banner() {
                 ui.banner(Tone::Warning, banner, |_| {});
             }
@@ -294,94 +319,157 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
 }
 
 fn write_scroll_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
-    let theme = ui.theme;
     let scroll = settings.values.scroll;
-    ui.container(Style::new().col().expand_w().gap(SETTING_GAP), |ui| {
-        let heading = Style::new().row().center_cross().expand_w().gap(COLUMN_GAP);
-        ui.container(heading, |ui| {
-            write_heading(ui, "Scroll");
-            ui.node(Style::new().expand_w());
-            let has_keys = settings.has_scroll_keys();
-            write_button(ui, USE_SYSTEM_SCROLL, "Use system settings", has_keys);
-        });
+    write_section(ui, "Scroll", |ui| {
         if IS_SMOOTH_SCROLL_SETTABLE {
-            write_setting(ui, "Smooth scrolling", None, |ui| {
+            write_setting(ui, "Smooth scrolling", &[], |ui| {
                 ui.toggle(SMOOTH_SCROLL_TOGGLE, "", scroll.is_smooth);
             });
+            write_separator(ui);
         }
-        write_setting(ui, "Scroll speed (lines per notch)", None, |ui| {
-            let can_decrease = !matches!(scroll.wheel_step, WheelStep::Lines(0 | 1));
-            write_button(ui, DECREASE_WHEEL_LINES, "-", can_decrease);
-            let value = Style::new()
-                .w(WHEEL_LINES_WIDTH)
-                .center_main()
-                .font(BODY_FONT_PX)
-                .text_color(theme.text);
-            match scroll.wheel_step {
-                WheelStep::Lines(lines) => ui.text(value, lines),
-                WheelStep::Page => ui.text(value, "Page"),
-            };
-            let can_increase = matches!(scroll.wheel_step, WheelStep::Lines(_));
-            write_button(ui, INCREASE_WHEEL_LINES, "+", can_increase);
+        let speed_note = match scroll.wheel_step {
+            WheelStep::Lines(_) => "Lines per wheel notch",
+            WheelStep::Page => "One page per wheel notch",
+        };
+        write_setting(ui, "Scroll speed", &[speed_note], |ui| {
+            write_wheel_step(ui, scroll.wheel_step);
         });
-        let track_note = Some("Shift+click does the other one");
-        write_setting(ui, "Click on the scrollbar track", track_note, |ui| {
-            let page = scroll.track_pages;
-            write_option(ui, JUMP_TO_CLICKED_SPOT, JUMP_TO_CLICKED_SPOT_LABEL, !page);
-            write_option(ui, SCROLL_BY_PAGE, "Scroll by page", page);
+        write_separator(ui);
+        let page = scroll.track_pages;
+        let track_note = if page {
+            "Shift+click jumps to the spot"
+        } else {
+            "Shift+click moves one page"
+        };
+        write_setting(ui, "Click on the scrollbar track", &[track_note], |ui| {
+            write_choices(
+                ui,
+                &[
+                    Choice {
+                        id: JUMP_TO_CLICKED_SPOT,
+                        label: "Jump to the spot",
+                        is_selected: !page,
+                    },
+                    Choice {
+                        id: SCROLL_BY_PAGE,
+                        label: "Move one page",
+                        is_selected: page,
+                    },
+                ],
+            );
         });
     });
 }
 
 fn write_tab_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
     let values = settings.values;
-    ui.container(Style::new().col().expand_w().gap(SETTING_GAP), |ui| {
-        write_heading(ui, "Tabs and views");
-        let close_label = "Show Home before closing the last view of a tab";
-        let close_note = Some("Applies to Ctrl+W");
-        write_setting(ui, close_label, close_note, |ui| {
-            let close = values.close_last_view;
-            let on_last_tab = close == CloseLastView::HomeOnLastTab;
-            write_option(ui, SHOW_HOME_ON_LAST_TAB, "On the last tab", on_last_tab);
-            let on_every_tab = close == CloseLastView::HomeOnEveryTab;
-            write_option(ui, SHOW_HOME_ON_EVERY_TAB, "On every tab", on_every_tab);
-            write_option(ui, NEVER_SHOW_HOME, "Never", close == CloseLastView::Close);
+    write_section(ui, "Tabs and views", |ui| {
+        let close = values.close_last_view;
+        let close_note = match close {
+            CloseLastView::HomeOnLastTab => {
+                "On the last tab Ctrl+W shows Home first, so nak stays open"
+            }
+            CloseLastView::HomeOnEveryTab => {
+                "Ctrl+W shows Home first, and a second Ctrl+W closes the tab"
+            }
+            CloseLastView::Close => "Ctrl+W closes the tab, and on the last tab it closes nak",
+        };
+        let close_label = "Show Home before Ctrl+W closes a tab";
+        write_setting(ui, close_label, &[close_note], |ui| {
+            write_choices(
+                ui,
+                &[
+                    Choice {
+                        id: SHOW_HOME_ON_LAST_TAB,
+                        label: "Last tab",
+                        is_selected: close == CloseLastView::HomeOnLastTab,
+                    },
+                    Choice {
+                        id: SHOW_HOME_ON_EVERY_TAB,
+                        label: "Every tab",
+                        is_selected: close == CloseLastView::HomeOnEveryTab,
+                    },
+                    Choice {
+                        id: NEVER_SHOW_HOME,
+                        label: "Never",
+                        is_selected: close == CloseLastView::Close,
+                    },
+                ],
+            );
         });
-        write_setting(ui, "Address bar", None, |ui| {
-            let always = values.always_shows_address_bar;
-            write_option(ui, AUTO_HIDE_ADDRESS_BAR, "Auto-hide", !always);
-            write_option(ui, ALWAYS_SHOW_ADDRESS_BAR, "Always visible", always);
+        write_separator(ui);
+        let always = values.always_shows_address_bar;
+        write_setting(ui, "Address bar", &[], |ui| {
+            write_choices(
+                ui,
+                &[
+                    Choice {
+                        id: AUTO_HIDE_ADDRESS_BAR,
+                        label: "Auto-hide",
+                        is_selected: !always,
+                    },
+                    Choice {
+                        id: ALWAYS_SHOW_ADDRESS_BAR,
+                        label: "Always shown",
+                        is_selected: always,
+                    },
+                ],
+            );
         });
     });
 }
 
 fn write_guest_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
-    ui.container(Style::new().col().expand_w().gap(SETTING_GAP), |ui| {
-        write_heading(ui, "Guests");
-        let fetch_label = "Fetch the symbol table of a nak:// guest";
-        let fetch_note = Some("It names the function where a guest stopped");
-        write_setting(ui, fetch_label, fetch_note, |ui| {
-            let on_load = settings.values.fetches_symbols_on_load;
-            write_option(ui, FETCH_SYMBOLS_ON_FAULT, "When it stops", !on_load);
-            write_option(ui, FETCH_SYMBOLS_ON_LOAD, "On every load", on_load);
+    let on_load = settings.values.fetches_symbols_on_load;
+    write_section(ui, "Guests", |ui| {
+        let symbols_note = if on_load {
+            "Symbols turn a crash address into a function name, even when the server is gone by then"
+        } else {
+            "Symbols turn a crash address into a function name"
+        };
+        let symbols_label = "Download debug symbols of nak:// guests";
+        write_setting(ui, symbols_label, &[symbols_note], |ui| {
+            write_choices(
+                ui,
+                &[
+                    Choice {
+                        id: FETCH_SYMBOLS_ON_FAULT,
+                        label: "After a crash",
+                        is_selected: !on_load,
+                    },
+                    Choice {
+                        id: FETCH_SYMBOLS_ON_LOAD,
+                        label: "With every load",
+                        is_selected: on_load,
+                    },
+                ],
+            );
         });
     });
 }
 
 fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
-    ui.container(Style::new().col().expand_w().gap(SETTING_GAP), |ui| {
-        write_heading(ui, "System");
+    write_section(ui, "System", |ui| {
         let registration = settings.registration;
-        let state = match registration {
-            Registration::RegisteredToThisNak => "Registered to this nak",
-            Registration::NotRegistered => "Not registered",
-            Registration::RegisteredToAnotherPath => "Registered to another path",
+        let is_registered_here = registration == Registration::RegisteredToThisNak;
+        let registration_note = match registration {
+            Registration::RegisteredToThisNak => env::current_exe().map_or_else(
+                |_| "This copy of nak opens them now".to_owned(),
+                |path| path.display().to_string(),
+            ),
+            Registration::NotRegistered => "No program opens them now".to_owned(),
+            Registration::RegisteredToAnotherPath => {
+                "Another copy of nak opens them now".to_owned()
+            }
         };
-        write_setting(ui, ".nak files and nak:// links", Some(state), |ui| {
-            let can_register = registration != Registration::RegisteredToThisNak;
-            write_button(ui, REGISTER, "Register", can_register);
-            let can_unregister = registration != Registration::NotRegistered;
-            write_button(ui, UNREGISTER, "Unregister", can_unregister);
+        let registration_label = "Open .nak files and nak:// links with this copy of nak";
+        write_setting(ui, registration_label, &[&registration_note], |ui| {
+            let id = if is_registered_here {
+                UNREGISTER
+            } else {
+                REGISTER
+            };
+            ui.toggle(id, "", is_registered_here);
         });
         if let Some(crashes) = &settings.crashes {
             let noun = if crashes.count == 1 {
@@ -389,68 +477,172 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsStat
             } else {
                 "reports"
             };
-            let latest = crashes.latest.file_name().unwrap_or_default();
-            let summary = format!("{} {noun}, latest {}", crashes.count, latest.display());
-            write_setting(ui, "Crash reports", Some(&summary), |ui| {
+            let summary = format!("{} {noun} in the data folder", crashes.count);
+            write_separator(ui);
+            write_setting(ui, "nak crash reports", &[&summary], |ui| {
                 write_button(ui, OPEN_LATEST_CRASH_REPORT, "Open latest", true);
                 write_button(ui, OPEN_CRASH_REPORTS, "Open folder", true);
             });
         }
-        let location = match &settings.data_dir {
-            Some(data_dir) => format!("{} ({})", data_dir.path.display(), data_dir.source),
-            None => "unavailable".to_owned(),
-        };
-        write_setting(ui, "Data folder", Some(&location), |ui| {
-            if settings.data_dir.is_some() {
-                write_button(ui, OPEN_DATA_DIR, "Open folder", true);
+        write_separator(ui);
+        match &settings.data_dir {
+            Some(data_dir) => {
+                let path = data_dir.path.display().to_string();
+                write_setting(ui, "Data folder", &[&path, data_dir.source], |ui| {
+                    write_button(ui, OPEN_DATA_DIR, "Open folder", true);
+                });
             }
+            None => write_setting(ui, "Data folder", &["Unavailable"], |_| {}),
+        }
+        write_separator(ui);
+        let has_keys = settings.has_known_keys();
+        let reset_note = if has_keys {
+            "Scroll, tabs and guest settings go back to the defaults"
+        } else {
+            "Nothing to reset"
+        };
+        let kept_note = "File links and the data folder stay as they are";
+        write_setting(ui, "Reset to defaults", &[reset_note, kept_note], |ui| {
+            write_button(ui, RESET_TO_DEFAULTS, "Reset", has_keys);
         });
     });
 }
 
-fn write_heading(ui: &mut Ui<&mut LayoutSolver>, title: &str) {
-    let heading = Style::new()
-        .font(HEADING_FONT_PX)
-        .text_color(ui.theme.primary);
-    ui.text(heading, title);
+fn write_section(
+    ui: &mut Ui<&mut LayoutSolver>,
+    title: &str,
+    settings: impl FnOnce(&mut Ui<&mut LayoutSolver>),
+) {
+    let theme = ui.theme;
+    ui.container(Style::new().col().expand_w().gap(HEADING_GAP), |ui| {
+        let heading = Style::new()
+            .pad_xy(HEADING_INDENT, 0)
+            .font(HEADING_FONT_PX)
+            .text_color(theme.primary);
+        ui.text(heading, title);
+        let card = Style::new()
+            .col()
+            .expand_w()
+            .pad(1)
+            .radius(CARD_RADIUS)
+            .bg(blend_opaque(theme.surface, theme.bg, CARD_BG_ALPHA))
+            .border(theme.surface_hover, 1);
+        ui.container(card, settings);
+    });
 }
 
 fn write_setting(
     ui: &mut Ui<&mut LayoutSolver>,
     label: &str,
-    explanation: Option<&str>,
+    notes: &[&str],
     controls: impl FnOnce(&mut Ui<&mut LayoutSolver>),
 ) {
-    let text = Style::new()
-        .wrap()
-        .font(BODY_FONT_PX)
-        .text_color(ui.theme.text);
-    let row = Style::new().row().center_cross().expand_w().gap(COLUMN_GAP);
+    let theme = ui.theme;
+    let row = Style::new()
+        .row()
+        .center_cross()
+        .expand_w()
+        .pad_xy(SETTING_PADDING_X, SETTING_PADDING_Y)
+        .gap(SETTING_COLUMN_GAP);
     ui.container(row, |ui| {
-        ui.container(Style::new().col().gap(LABEL_GAP), |ui| {
-            ui.text(text, label);
-            if let Some(explanation) = explanation {
-                ui.text(text, explanation);
+        ui.container(Style::new().col().expand_w().gap(LABEL_GAP), |ui| {
+            let label_style = Style::new()
+                .wrap()
+                .font(LABEL_FONT_PX)
+                .text_color(theme.text);
+            ui.text(label_style, label);
+            let note_style = Style::new()
+                .wrap()
+                .expand_w()
+                .font(BODY_FONT_PX)
+                .text_color(theme.text);
+            for note in notes {
+                ui.text(note_style, *note);
             }
         });
-        ui.node(Style::new().expand_w());
         ui.container(Style::new().row().center_cross().gap(CONTROL_GAP), controls);
     });
 }
 
+fn write_separator(ui: &mut Ui<&mut LayoutSolver>) {
+    let line = Style::new().expand_w().h(1).bg(ui.theme.surface_hover);
+    ui.node(line);
+}
+
+fn write_choices(ui: &mut Ui<&mut LayoutSolver>, choices: &[Choice]) {
+    let group = ui.style_pill_group();
+    ui.container(group, |ui| {
+        for choice in choices {
+            let id = if choice.is_selected {
+                id_mix(choice.id, SELECTED_OPTION)
+            } else {
+                choice.id
+            };
+            ui.selectable_pill(id, choice.label, choice.is_selected);
+        }
+    });
+}
+
+fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
+    let theme = ui.theme;
+    let stepper = Style::new()
+        .row()
+        .pad(1)
+        .radius(STEPPER_RADIUS)
+        .bg(theme.bg)
+        .border(theme.surface_active, 1);
+    ui.container(stepper, |ui| {
+        let can_decrease = !matches!(wheel_step, WheelStep::Lines(0 | 1));
+        write_step_button(ui, DECREASE_WHEEL_LINES, "-", can_decrease);
+        let divider = Style::new()
+            .w(1)
+            .h(STEP_BUTTON_HEIGHT)
+            .bg(theme.surface_active);
+        ui.node(divider);
+        let value = Style::new()
+            .w(STEP_VALUE_WIDTH)
+            .h(STEP_BUTTON_HEIGHT)
+            .center_main()
+            .center_cross()
+            .font(BODY_FONT_PX)
+            .text_color(theme.text);
+        match wheel_step {
+            WheelStep::Lines(lines) => ui.text(value, lines),
+            WheelStep::Page => ui.text(value, "Page"),
+        };
+        ui.node(divider);
+        let can_increase = matches!(wheel_step, WheelStep::Lines(_));
+        write_step_button(ui, INCREASE_WHEEL_LINES, "+", can_increase);
+    });
+}
+
+fn write_step_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, sign: &str, is_enabled: bool) {
+    let style = pick_button_style(ui, id, Variant::Ghost, is_enabled)
+        .w(STEP_BUTTON_WIDTH)
+        .h(STEP_BUTTON_HEIGHT)
+        .pad(0)
+        .radius(STEP_BUTTON_RADIUS)
+        .font(STEP_FONT_PX);
+    ui.text(style, sign);
+}
+
 fn write_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, label: &str, is_enabled: bool) {
-    let style = if is_enabled {
-        ui.style_button(id, Variant::Secondary)
-    } else {
-        let color = with_alpha(ui.theme.text_muted, DISABLED_ALPHA);
-        ui.style_button(0, Variant::Secondary).text_color(color)
-    };
+    let style = pick_button_style(ui, id, Variant::Secondary, is_enabled);
     ui.text(style.font(BODY_FONT_PX), label);
 }
 
-fn write_option(ui: &mut Ui<&mut LayoutSolver>, id: u64, label: &str, is_selected: bool) {
-    let id = if is_selected { 0 } else { id };
-    ui.selectable_pill(id, label, is_selected);
+fn pick_button_style(
+    ui: &mut Ui<&mut LayoutSolver>,
+    id: u64,
+    variant: Variant,
+    is_enabled: bool,
+) -> Style {
+    if is_enabled {
+        ui.style_button(id, variant)
+    } else {
+        let color = with_alpha(ui.theme.text_muted, DISABLED_ALPHA);
+        ui.style_button(0, variant).text_color(color)
+    }
 }
 
 #[cfg(test)]
@@ -569,7 +761,12 @@ mod tests {
         settings.registration = Registration::RegisteredToAnotherPath;
         let actions = collect_actions(&settings);
         assert!(actions.contains(&SettingsAction::Register));
-        assert!(actions.contains(&SettingsAction::Unregister));
+        assert!(!actions.contains(&SettingsAction::Unregister));
+
+        let dir = TempDir::create("pages-settings-reset");
+        fs::write(dir.path.join("settings.cfg"), "address_bar=always\n").unwrap();
+        let with_keys = read_temp_settings(&dir, Settings::default());
+        assert!(collect_actions(&with_keys).contains(&SettingsAction::ResetToDefaults));
     }
 
     #[test]
@@ -589,7 +786,7 @@ mod tests {
         });
         settings.data_dir = Some(DataDir {
             path: long_path,
-            source: "portable nak-data",
+            source: "The nak-data folder next to the program",
         });
 
         let mut solver = LayoutSolver::new();

@@ -181,10 +181,12 @@ fn write_bar(ui: &mut Ui, section: u32) {
     ui.container(Style::new().row().center_cross().gap(8), |ui| {
         ui.text(Style::new().font(20).text_color(theme.text), "Showcase");
         ui.badge(VERSION, Tone::Info);
-        for (index, label) in SECTION_LABELS.iter().enumerate() {
-            let index = index as u32;
-            ui.selectable_pill(id_idx(SECTION_ID_NAME, index), label, index == section);
-        }
+        ui.container(ui.style_pill_group(), |ui| {
+            for (index, label) in SECTION_LABELS.iter().enumerate() {
+                let index = index as u32;
+                ui.selectable_pill(id_idx(SECTION_ID_NAME, index), label, index == section);
+            }
+        });
         ui.button(OPEN_MODAL, "Open Modal", Variant::Primary);
     });
 }

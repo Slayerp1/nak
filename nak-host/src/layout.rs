@@ -224,6 +224,7 @@ struct LayoutNodeScratch {
 pub struct LayoutSolveResult {
     pub hot_id: u64,
     pub hot_index: Option<u32>,
+    pub is_hot_pressable: bool,
     pub emitted_primitives: usize,
     pub dropped_primitives: usize,
     pub content_h: i32,
@@ -532,6 +533,7 @@ pub struct LayoutSolver {
     place_key          : Option<PlaceKey>,
     visible_indices    : Vec<u32>,
     hover_chain        : Vec<u32>,
+    is_hot_pressable   : bool,
     solved_field       : Option<SolvedField>,
     field_lines        : Vec<Range<usize>>,
     solved_caret       : Option<ClipRect>,
@@ -658,6 +660,7 @@ impl LayoutSolver {
         self.solved_field = None;
         self.field_lines.clear();
         self.solved_caret = None;
+        self.is_hot_pressable = false;
         let was_composed = self.composed.take().is_some();
         self.image_placements.clear();
         let preedit = mem::take(&mut self.preedit);
@@ -719,6 +722,7 @@ impl LayoutSolver {
         LayoutSolveResult {
             hot_id,
             hot_index: hot_index.map(|index| index as u32),
+            is_hot_pressable: self.is_hot_pressable,
             content_h: self.content_h,
             ..emitted
         }
@@ -1959,6 +1963,9 @@ impl LayoutSolver {
             return;
         }
         let record = &self.frame.ext_words[(elem.layout_flags >> EXT_IDX_SHIFT) as usize - 1..];
+        if (record[0] & EXT_ACTIVE_PAINT) != 0 && self.hover_chain[0] == owner {
+            self.is_hot_pressable = true;
+        }
         let has_hover = (record[0] & EXT_HOVER_PAINT) != 0;
         if has_hover {
             paint_fields(elem, record[0] >> EXT_HOVER_FIELDS_SHIFT, &record[1..]);
@@ -3828,6 +3835,7 @@ pub(crate) mod tests {
             LayoutSolveResult {
                 hot_id: 5001,
                 hot_index: Some(5001),
+                is_hot_pressable: false,
                 emitted_primitives: 5,
                 dropped_primitives: 8,
                 content_h: 800_000,
@@ -4909,6 +4917,33 @@ pub(crate) mod tests {
             bytemuck::cast_slice::<GpuPrimitive, u8>(&solve_painted(&mut solver, NO_POINTER, 0)),
             bytemuck::cast_slice::<GpuPrimitive, u8>(&solve_painted(&mut at_rest, NO_POINTER, 0))
         );
+    }
+
+    #[test]
+    fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_and_a_hover_alone_does_not()
+     {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col().pad(8).gap(8), |ui| {
+            ui.button(PRESS_ONLY, "go", Variant::Secondary);
+            ui.toggle(ROW, "Live", true);
+            let text = Style::new().font(14).text_color(HOST_TEXT_COLOR);
+            let lit = Paint::new().bg(PAINT_HOVER_BG);
+            ui.text(text.id(CARD).hover(lit), "hover only");
+            ui.text(text, "plain");
+        });
+        solve_painted(&mut solver, NO_POINTER, 0);
+        let points = [1, 3, 5, 6, 7].map(|index| calculate_center(&solver, index));
+        let found = points.map(|[mouse_x, mouse_y]| {
+            let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+            let viewport = ClipRect::from_viewport(0, 0, 400, 300);
+            let atlas = DeterministicAtlas;
+            let solved = solver.solve(
+                viewport, 0, mouse_x, mouse_y, 0, None, None, &atlas, &mut prims,
+            );
+            solved.is_hot_pressable
+        });
+        assert_eq!(found, [true, true, true, false, false]);
     }
 
     // Catches an owner taken as the element itself, which leaves a track with no id dark under the label of its row, an element with no id that lights under another owner, an element with no owner that lights, an active block read past the record when no hover block comes before it, an active paint that shows under the pointer with no press, a baked Style that names no record, a table that takes a record again where an equal one lies after another record, and a paint that names another record than the equal one it found.

@@ -10,6 +10,8 @@ const MAX_CARD_COUNT: u32 = 25_000;
 const COUNT_FIELD_BYTES: usize = 16;
 const COUNT_FIELD_WIDTH: u16 = 68;
 const COUNT_FIELD_HEIGHT: u16 = 24;
+const LAYOUT_PILL_HEIGHT: u16 = 24;
+const LAYOUT_PILL_PADDING_X: u16 = 8;
 const CARD_WIDTH: u16 = 220;
 const CARD_PADDING: u16 = 12;
 const GRID_LAYOUT: u32 = 0;
@@ -202,14 +204,28 @@ fn write_pinned_bar(ui: &mut Ui, layout: u32, live: bool, clicks: u32) {
                 ui.text_input(count_field, COUNT_TEXT.get_ref(), "");
                 ui.text(Style::new().font(16).text_color(theme.text_muted), "cards");
             });
-            ui.selectable_pill(GRID_PILL, "Grid", layout == GRID_LAYOUT);
-            ui.selectable_pill(MASONRY_PILL, "Masonry", layout == MASONRY_LAYOUT);
+            write_layout_pill(ui, GRID_PILL, "Grid", layout == GRID_LAYOUT);
+            write_layout_pill(ui, MASONRY_PILL, "Masonry", layout == MASONRY_LAYOUT);
             ui.toggle(LIVE_TOGGLE, "Live", live);
             let counter = Style::new().font(16).text_color(theme.text);
             ui.text(counter, ("clicks: ", clicks));
         });
         ui.node(Style::new().h(12));
     });
+}
+
+fn write_layout_pill(ui: &mut Ui, id: u64, label: &str, is_selected: bool) {
+    let variant = if is_selected {
+        Variant::Secondary
+    } else {
+        Variant::Ghost
+    };
+    let pill = ui
+        .style_button(id, variant)
+        .h(LAYOUT_PILL_HEIGHT)
+        .pad_xy(LAYOUT_PILL_PADDING_X, 0)
+        .font(16);
+    ui.text(pill, label);
 }
 
 fn write_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {

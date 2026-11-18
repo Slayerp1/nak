@@ -25,8 +25,8 @@ pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
 pub(super) const PRESENT_MODE: u64 = id("present_mode");
 pub(super) const ENGINE: u64 = id("engine");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
-const DEVTOOLS_WIDTH: u16 = 400;
-const DEVTOOLS_HEIGHT: u16 = 560;
+const DEVTOOLS_WIDTH: u16 = 440;
+const DEVTOOLS_HEIGHT: u16 = 576;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_CONTENT_WIDTH: u16 = DEVTOOLS_WIDTH - 2 * DEVTOOLS_PADDING;
 const DEVTOOLS_GAP: u16 = 6;
@@ -256,7 +256,7 @@ pub(super) fn write_devtools(
         .bg(with_alpha(ui.theme.surface, DEVTOOLS_ALPHA))
         .id(DEVTOOLS_PANEL);
     ui.container(panel, |ui| {
-        ui.container(Style::new().row().gap(DEVTOOLS_ROW_GAP), |ui| {
+        ui.container(ui.style_pill_group(), |ui| {
             for devtools_tab in DEVTOOLS_TABS {
                 ui.selectable_pill(
                     devtools_tab.get_id(),

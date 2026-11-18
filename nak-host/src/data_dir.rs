@@ -14,9 +14,10 @@ pub const DATA_DIR_VARIABLE: &str = "NAK_DATA_DIR";
 pub const CRASHES_DIR_NAME: &str = "crashes";
 pub const CRASH_REPORT_PREFIX: &str = "nak-crash-";
 pub const CRASH_REPORT_SUFFIX: &str = ".txt";
-const FLAG_SOURCE: &str = "--data-dir";
-const PORTABLE_SOURCE: &str = "portable nak-data";
-const DEFAULT_SOURCE: &str = "default";
+const FLAG_SOURCE: &str = "Set by --data-dir";
+const VARIABLE_SOURCE: &str = "Set by NAK_DATA_DIR";
+const PORTABLE_SOURCE: &str = "The nak-data folder next to the program";
+const DEFAULT_SOURCE: &str = "Default location";
 const PORTABLE_DIR_NAME: &str = "nak-data";
 const DATA_HOME_DIR_NAME: &str = "nak";
 const LOCK_EXTENSION: &str = "lock";
@@ -54,7 +55,7 @@ pub fn find_data_dir(
         return build_named_dir(path, FLAG_SOURCE);
     }
     if let Some(value) = variable.filter(|value| !value.is_empty()) {
-        return build_named_dir(Path::new(value), DATA_DIR_VARIABLE);
+        return build_named_dir(Path::new(value), VARIABLE_SOURCE);
     }
     let portable = exe_dir.map(|dir| dir.join(PORTABLE_DIR_NAME));
     if let Some(path) = portable.filter(|path| path.is_dir()) {
@@ -188,17 +189,17 @@ pub(crate) mod tests {
         };
         let found = find(Some(&flag), variable.as_os_str());
         assert_eq!(found.path, flag);
-        assert_eq!(found.source, "--data-dir");
+        assert_eq!(found.source, FLAG_SOURCE);
         let found = find(None, variable.as_os_str());
         assert_eq!(found.path, variable);
-        assert_eq!(found.source, "NAK_DATA_DIR");
+        assert_eq!(found.source, VARIABLE_SOURCE);
         let found = find(None, empty);
         assert_eq!(found.path, home.join("nak"));
-        assert_eq!(found.source, "default");
+        assert_eq!(found.source, DEFAULT_SOURCE);
         fs::create_dir(exe.path.join("nak-data")).unwrap();
         let found = find(None, empty);
         assert_eq!(found.path, exe.path.join("nak-data"));
-        assert_eq!(found.source, "portable nak-data");
+        assert_eq!(found.source, PORTABLE_SOURCE);
         assert_eq!(find(Some(&flag), empty).path, flag);
         assert!(find_data_dir(None, Some(empty), None, None).is_none());
     }

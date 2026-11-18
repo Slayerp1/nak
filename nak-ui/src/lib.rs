@@ -44,6 +44,10 @@ const PILL_DOT_SIZE: u16 = 7;
 const PILL_LABEL_MIN_WIDTH: u16 = 80;
 const PILL_CLOSE_SIZE: u16 = 24;
 const PILL_CLOSE_FONT_SIZE: u16 = 14;
+const SELECTABLE_PILL_PADDING_X: u16 = 14;
+const SELECTABLE_PILL_RADIUS: u16 = 7;
+const PILL_GROUP_SPACING: u16 = 3;
+const PILL_GROUP_RADIUS: u16 = 10;
 const SELECTION_ALPHA: u8 = 0x55;
 const PANEL_RADIUS: u16 = 8;
 const TRANSPARENT: u32 = 0x0000_0000;
@@ -377,18 +381,18 @@ impl<S: ElementSink> Ui<S> {
 
     pub fn toggle(&mut self, id: u64, label: &str, on: bool) -> Response {
         let theme = self.theme;
-        let [track_bg, hover_bg] = if on {
-            [theme.primary, theme.primary_hover]
+        let [track_bg, hover_bg, active_bg] = if on {
+            [theme.primary, theme.primary_hover, theme.primary_active]
         } else {
-            [theme.surface_hover, theme.surface_active]
+            [theme.surface_hover, theme.surface_active, theme.border]
         };
         let slot = if on {
             TOGGLE_ON_PAINT
         } else {
             TOGGLE_OFF_PAINT
         };
-        let ext_idx =
-            self.declare_component_paint(id, slot, Paint::new().bg(hover_bg), Paint::new());
+        let hover = Paint::new().bg(hover_bg);
+        let ext_idx = self.declare_component_paint(id, slot, hover, Paint::new().bg(active_bg));
         let row = Style::new().row().center_cross().gap(8).no_select().id(id);
         self.container(row, |ui| {
             let track = Style::new()
@@ -420,14 +424,14 @@ impl<S: ElementSink> Ui<S> {
 
     pub fn selectable_pill(&mut self, id: u64, label: &str, selected: bool) -> Response {
         let variant = if selected {
-            Variant::Secondary
+            Variant::Primary
         } else {
             Variant::Ghost
         };
         let style = self
             .style_button(id, variant)
-            .h(24)
-            .pad_xy(8, 0)
+            .pad_xy(SELECTABLE_PILL_PADDING_X, 0)
+            .radius(SELECTABLE_PILL_RADIUS)
             .font(KV_FONT_SIZE);
         self.text(style, label)
     }
@@ -511,6 +515,18 @@ impl<S: ElementSink> Ui<S> {
             .radius(PANEL_RADIUS)
             .bg(self.theme.surface)
             .border(self.theme.border, 1)
+    }
+
+    pub fn style_pill_group(&self) -> Style {
+        Style::new()
+            .row()
+            .wrap()
+            .center_cross()
+            .gap(PILL_GROUP_SPACING)
+            .pad(PILL_GROUP_SPACING)
+            .radius(PILL_GROUP_RADIUS)
+            .bg(self.theme.bg)
+            .border(self.theme.surface_active, 1)
     }
 
     /// A field fills the width of its row and takes no width from its text, and its text sits on one line centered in its height.
@@ -1197,6 +1213,20 @@ pub const fn with_alpha(rgba: u32, alpha: u8) -> u32 {
     (rgba & 0xFFFF_FF00) | alpha as u32
 }
 
+pub const fn blend_opaque(base: u32, tint: u32, alpha: u8) -> u32 {
+    let alpha = alpha as u32;
+    let mut blended = 0xFF;
+    let mut shift = 8;
+    while shift < 32 {
+        let tint_channel = (tint >> shift) & 0xFF;
+        let base_channel = (base >> shift) & 0xFF;
+        let channel = (tint_channel * alpha + base_channel * (255 - alpha) + 127) / 255;
+        blended |= channel << shift;
+        shift += 8;
+    }
+    blended
+}
+
 pub const fn calculate_pill_label_width(width: u16, active: bool, has_dot: bool) -> u16 {
     let mut taken = 2 * PILL_PADDING;
     if active || width >= PILL_LABEL_MIN_WIDTH {
@@ -1251,20 +1281,6 @@ const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
 
 const fn replace_zero(hash: u64) -> u64 {
     if hash == 0 { 1 } else { hash }
-}
-
-const fn blend_opaque(base: u32, tint: u32, alpha: u8) -> u32 {
-    let alpha = alpha as u32;
-    let mut blended = 0xFF;
-    let mut shift = 8;
-    while shift < 32 {
-        let tint_channel = (tint >> shift) & 0xFF;
-        let base_channel = (base >> shift) & 0xFF;
-        let channel = (tint_channel * alpha + base_channel * (255 - alpha) + 127) / 255;
-        blended |= channel << shift;
-        shift += 8;
-    }
-    blended
 }
 
 fn clamp_to_u16(value: i32) -> u16 {

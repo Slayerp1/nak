@@ -20,7 +20,6 @@ const SCROLLBAR_TRACK_KEY: &str = "scrollbar_track";
 const CLOSE_LAST_VIEW_KEY: &str = "close_last_view";
 const ADDRESS_BAR_KEY: &str = "address_bar";
 const SYMBOL_FETCH_KEY: &str = "symbol_fetch";
-const SCROLL_KEYS: [&str; 3] = [SMOOTH_SCROLL_KEY, WHEEL_LINES_KEY, SCROLLBAR_TRACK_KEY];
 const KNOWN_KEYS: [&str; 6] = [
     SMOOTH_SCROLL_KEY,
     WHEEL_LINES_KEY,
@@ -77,7 +76,6 @@ pub enum SettingsAction {
     IncreaseWheelLines,
     JumpToClickedSpot,
     ScrollByPage,
-    UseSystemScroll,
     ShowHomeOnLastTab,
     ShowHomeOnEveryTab,
     NeverShowHome,
@@ -90,6 +88,7 @@ pub enum SettingsAction {
     OpenLatestCrashReport,
     OpenCrashReports,
     OpenDataDir,
+    ResetToDefaults,
 }
 
 #[rustfmt::skip]
@@ -136,9 +135,6 @@ impl SettingsState {
             }
             SettingsAction::JumpToClickedSpot => self.write_key(SCROLLBAR_TRACK_KEY, SPOT),
             SettingsAction::ScrollByPage => self.write_key(SCROLLBAR_TRACK_KEY, PAGE),
-            SettingsAction::UseSystemScroll => {
-                self.write_keys(&SCROLL_KEYS.map(|key| KeyChange { key, value: None }));
-            }
             SettingsAction::ShowHomeOnLastTab => {
                 self.write_key(CLOSE_LAST_VIEW_KEY, HOME_ON_LAST_TAB);
             }
@@ -168,6 +164,9 @@ impl SettingsState {
                         .and_then(|()| open_in_shell(&data_dir.path));
                     self.error = opened.err();
                 }
+            }
+            SettingsAction::ResetToDefaults => {
+                self.write_keys(&KNOWN_KEYS.map(|key| KeyChange { key, value: None }));
             }
         }
     }
@@ -207,10 +206,10 @@ impl SettingsState {
         has_changed
     }
 
-    pub fn has_scroll_keys(&self) -> bool {
+    pub fn has_known_keys(&self) -> bool {
         split_lines(&self.text)
             .iter()
-            .any(|line| read_key(line).is_some_and(|key| SCROLL_KEYS.contains(&key)))
+            .any(|line| read_key(line).is_some_and(|key| KNOWN_KEYS.contains(&key)))
     }
 
     pub fn get_banner(&self) -> Option<&str> {
@@ -684,28 +683,31 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn use_system_settings_removes_the_scroll_keys_in_one_write_and_names_an_invalid_value() {
-        let dir = TempDir::create("settings-system");
+    fn reset_to_defaults_removes_the_known_keys_in_one_write_and_keeps_comments_and_unknown_keys() {
+        let dir = TempDir::create("settings-reset");
         let path = dir.path.join(SETTINGS_FILE_NAME);
-        let text = "# mine\nwheel_lines=20\nfuture_key=1\nscrollbar_track=left\n";
+        let text =
+            "# mine\nwheel_lines=20\nfuture_key=1\nscrollbar_track=left\naddress_bar=always\n";
         fs::write(&path, text).unwrap();
         let mut state = read_settings(&dir);
         assert_eq!(
             state.get_banner().unwrap(),
             "Invalid value in settings.cfg, default used for wheel_lines=20, scrollbar_track=left"
         );
-        assert!(state.has_scroll_keys());
+        assert!(state.has_known_keys());
         state.apply_action(SettingsAction::ScrollByPage);
         assert!(state.values.scroll.track_pages);
+        assert!(state.values.always_shows_address_bar);
         assert_eq!(
             state.get_banner().unwrap(),
             "Invalid value in settings.cfg, default used for wheel_lines=20"
         );
-        state.apply_action(SettingsAction::UseSystemScroll);
+        state.apply_action(SettingsAction::ResetToDefaults);
         assert_eq!(fs::read_to_string(&path).unwrap(), "# mine\nfuture_key=1\n");
-        assert!(!state.has_scroll_keys());
+        assert!(!state.has_known_keys());
         assert!(state.get_banner().is_none());
         assert!(!state.values.scroll.track_pages);
+        assert!(!state.values.always_shows_address_bar);
     }
 
     #[test]
@@ -787,7 +789,6 @@ pub(crate) mod tests {
         assert_eq!(state.values.close_last_view, CloseLastView::HomeOnEveryTab);
         assert!(state.values.always_shows_address_bar);
         assert!(state.values.fetches_symbols_on_load);
-        assert!(!state.has_scroll_keys());
 
         state.apply_action(SettingsAction::NeverShowHome);
         state.apply_action(SettingsAction::AutoHideAddressBar);
@@ -796,8 +797,6 @@ pub(crate) mod tests {
         assert!(!state.values.always_shows_address_bar);
         assert!(!state.values.fetches_symbols_on_load);
         state.apply_action(SettingsAction::ShowHomeOnLastTab);
-        state.apply_action(SettingsAction::ScrollByPage);
-        state.apply_action(SettingsAction::UseSystemScroll);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "close_last_view=home_on_last_tab\naddress_bar=auto_hide\nsymbol_fetch=on_fault\n"

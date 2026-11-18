@@ -800,7 +800,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         .filter(|&ext_idx| ext_idx != 0)
         .collect();
     let ext_count = instance.view().read_frame_context().ext_count;
-    assert_eq!((records.len(), ext_count), (2, 14));
+    assert_eq!((records.len(), ext_count), (2, 18));
     let grid = elements
         .iter()
         .position(|element| {

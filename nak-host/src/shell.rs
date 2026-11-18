@@ -480,6 +480,7 @@ impl Shell {
             }
         }
         self.wait_for_view_jobs(awaited, true);
+        let mut is_view_hot_pressable = false;
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
             let has_pointer = pointer_view == Some(index);
             let solved = self.update_view(
@@ -492,6 +493,7 @@ impl Shell {
             );
             view_primitives += solved.emitted_primitives;
             view_dropped += solved.dropped_primitives;
+            is_view_hot_pressable |= has_pointer && solved.is_hot_pressable;
         }
         self.release_lost_capture();
         self.end_lost_autoscroll();
@@ -512,7 +514,7 @@ impl Shell {
         ShellFrame {
             primitive_count: total_primitives,
             exit_requested: false,
-            cursor: self.pick_cursor_icon(),
+            cursor: self.pick_cursor_icon(is_view_hot_pressable || shell_solved.is_hot_pressable),
             cycle_present_mode: mem::take(&mut self.devtools.present_mode_requested),
         }
     }
@@ -2625,7 +2627,7 @@ impl Shell {
         })
     }
 
-    fn pick_cursor_icon(&self) -> CursorIcon {
+    fn pick_cursor_icon(&self, is_hot_pressable: bool) -> CursorIcon {
         let hot_id = match self.mode {
             Mode::Dragging(Drag::Divider(divider)) => divider,
             Mode::Dragging(Drag::Text { .. } | Drag::Field { .. })
@@ -2652,6 +2654,7 @@ impl Shell {
             DIVIDER_Y => CursorIcon::RowResize,
             DIVIDER_CROSS => CursorIcon::Move,
             _ if self.is_text_input_under_pointer() => CursorIcon::Text,
+            _ if is_hot_pressable => CursorIcon::Pointer,
             _ => CursorIcon::Default,
         }
     }
@@ -6708,7 +6711,7 @@ l";
         assert_eq!(hit(&shell, cut_x + 40, cut_y), DIVIDER_Y);
 
         move_pointer(&mut shell, &mut buffers, [cut_x, cut_y]);
-        assert_eq!(shell.pick_cursor_icon(), CursorIcon::Move);
+        assert_eq!(shell.pick_cursor_icon(false), CursorIcon::Move);
         assert_eq!(read_line_colors(&shell), [Theme::MOCHA.primary; 2]);
 
         press_left(&mut shell);

@@ -379,106 +379,13 @@ fn assert_solves_like_a_new_solver(
     assert_eq!(collect_state(kept), collect_state(&fresh));
 }
 
-// Catches Pass 0 security boundary bypasses: cycle-forming `parent_idx >= i`, conflicting
-// row/col flags, double-ended frame arena overlap, `u32` addition overflow on `text_offset`,
-// and zero-dimension `LAYOUT_RGBA_BUFFER` attacks.
+// Catches Pass 0 rejecting a picture, a text, a text input or an ext record at the edge where its rejection in the hostile .nak suite starts, a picture that loses its pixels or its paint once placed, a field of one line that keeps the line breaks its guest wrote or a field of many lines that loses them, and a failed frame that leaves elements to solve.
 #[test]
-fn pass0_rejects_malformed_dag_arena_overlap_and_rgba_bypasses() {
+fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let mut arena = TestArena::new();
     let layout = arena.layout;
     let mut solver = LayoutSolver::new();
 
-    // 1. Root with `parent_idx != u32::MAX` must fail.
-    assert_eq!(
-        arena.capture(&mut solver, &[UiElement::default()], 0),
-        Err(LayoutError::InvalidRootParent(0))
-    );
-
-    // 2. Child with `parent_idx >= i` (forward reference / self-cycle) must fail.
-    let cycle = [
-        UiElement {
-            parent_idx: u32::MAX,
-            ..Default::default()
-        },
-        UiElement {
-            parent_idx: 1,
-            ..Default::default()
-        },
-    ];
-    assert_eq!(
-        arena.capture(&mut solver, &cycle, 0),
-        Err(LayoutError::InvalidParentIdx {
-            index: 1,
-            parent_idx: 1
-        })
-    );
-
-    // 3. Simultaneous `LAYOUT_ROW | LAYOUT_COL` must fail.
-    let bad_axis = [UiElement {
-        parent_idx: u32::MAX,
-        layout_flags: LAYOUT_ROW | LAYOUT_COL,
-        ..Default::default()
-    }];
-    assert_eq!(
-        arena.capture(&mut solver, &bad_axis, 0),
-        Err(LayoutError::ConflictingAxisFlags {
-            index: 0,
-            flags: LAYOUT_ROW | LAYOUT_COL
-        })
-    );
-
-    // 4. Double-ended Frame Arena overlap (`64 + element_count * 56 + frame_bytes_used > size`).
-    let root_only = [UiElement {
-        parent_idx: u32::MAX,
-        ..Default::default()
-    }];
-    assert_eq!(
-        arena.capture(&mut solver, &root_only, layout.frame_arena_size),
-        Err(LayoutError::FrameArenaOverlap {
-            element_count: 1,
-            frame_bytes_used: layout.frame_arena_size,
-        })
-    );
-
-    // 5. `u32` wrap-around on `text_offset + text_len` (`0xFFFF_FFF0 + 0x20`) must fail.
-    let overflow_text = [UiElement {
-        parent_idx: u32::MAX,
-        text_offset: 0xFFFF_FFF0,
-        text_len: 0x20,
-        ..Default::default()
-    }];
-    assert_eq!(
-        arena.capture(&mut solver, &overflow_text, 0),
-        Err(LayoutError::TextSliceOutOfBounds {
-            index: 0,
-            offset: 0xFFFF_FFF0,
-            len: 0x20
-        })
-    );
-
-    // 6. `LAYOUT_RGBA_BUFFER` with `bg_color == 0` (`src_w = 0, src_h = 0, text_len = 0`)
-    // must fail so `uber_ui.slang` never falls back to reading `p.size` words from `pc.atlas`.
-    let zero_rgba = [UiElement {
-        parent_idx: u32::MAX,
-        layout_flags: LAYOUT_RGBA_BUFFER,
-        text_offset: layout.rodata_offset,
-        width: 320,
-        height: 200,
-        ..Default::default()
-    }];
-    assert_eq!(
-        arena.capture(&mut solver, &zero_rgba, 0),
-        Err(LayoutError::InvalidRgbaBuffer {
-            index: 0,
-            src_w: 0,
-            src_h: 0,
-            offset: layout.rodata_offset,
-            len: 0,
-        })
-    );
-
-    // 7. Valid `LAYOUT_RGBA_BUFFER` (`4x2` pixels = 32 bytes, 4B-aligned in `.rodata`) leaves a primitive
-    // that draws nothing, and placing it writes `PRIM_KIND_ICON_RGBA` over its pixels at a 4-byte-aligned `atlas_offset`.
     let rodata = layout.rodata_offset as usize;
     arena.as_bytes_mut()[rodata..rodata + 32].fill(0xFF);
     let valid_rgba = [UiElement {
@@ -526,126 +433,38 @@ fn pass0_rejects_malformed_dag_arena_overlap_and_rgba_bypasses() {
     assert_eq!(prims[0].bg_color, 4 | (2 << 16));
     assert_eq!(prims[0].border_color, 0xCBA6F7FF);
 
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..Default::default()
+    };
     let text = |text_offset: u32, text_len: u32| UiElement {
-        parent_idx: u32::MAX,
         text_offset,
         text_len,
-        ..Default::default()
-    };
-    let rgba = |text_offset: u32, text_len: u32, src_w: u32, src_h: u32| UiElement {
-        parent_idx: u32::MAX,
-        layout_flags: LAYOUT_RGBA_BUFFER,
-        bg_color: src_w | (src_h << 16),
-        text_offset,
-        text_len,
-        ..Default::default()
-    };
-    let out_of_bounds = |offset: u32, len: u32| {
-        Err(LayoutError::TextSliceOutOfBounds {
-            index: 0,
-            offset,
-            len,
-        })
+        ..root
     };
     let frame_end = layout.frame_arena_offset + layout.frame_arena_size;
-    let bad_utf8 = layout.rodata_offset + 64;
-    arena.as_bytes_mut()[bad_utf8 as usize..bad_utf8 as usize + 4].fill(0xFF);
-    let slices = [
-        (
-            "text in the Call Stack",
-            vec![text(layout.stack_offset, 4)],
-            0,
-            out_of_bounds(layout.stack_offset, 4),
-        ),
-        (
-            "text in the guard page below .data",
-            vec![text(layout.data_offset - 4, 4)],
-            0,
-            out_of_bounds(layout.data_offset - 4, 4),
-        ),
-        (
-            "text one byte past the exact .rodata size",
-            vec![text(layout.rodata_offset, 4097)],
-            0,
-            out_of_bounds(layout.rodata_offset, 4097),
-        ),
-        (
-            "text one byte below the frame tail",
-            vec![text(frame_end - 17, 16)],
-            16,
-            out_of_bounds(frame_end - 17, 16),
-        ),
-        (
-            "text in the frame tail",
-            vec![text(frame_end - 16, 16)],
-            16,
-            Ok(()),
-        ),
-        (
-            "text in .data + .bss",
-            vec![text(layout.data_offset, 64)],
-            0,
-            Ok(()),
-        ),
-        (
-            "text in the heap",
-            vec![text(layout.heap_offset, 8)],
-            0,
-            Ok(()),
-        ),
-        (
-            "invalid UTF-8",
-            vec![text(bad_utf8, 4)],
-            0,
-            Err(LayoutError::InvalidUtf8 { index: 0 }),
-        ),
-        (
-            "misaligned RGBA buffer",
-            vec![rgba(layout.rodata_offset + 2, 4, 1, 1)],
-            0,
-            Err(LayoutError::InvalidRgbaBuffer {
-                index: 0,
-                src_w: 1,
-                src_h: 1,
-                offset: layout.rodata_offset + 2,
-                len: 4,
-            }),
-        ),
-        (
-            "RGBA length mismatch",
-            vec![rgba(layout.rodata_offset, 8, 2, 2)],
-            0,
-            Err(LayoutError::InvalidRgbaBuffer {
-                index: 0,
-                src_w: 2,
-                src_h: 2,
-                offset: layout.rodata_offset,
-                len: 8,
-            }),
-        ),
-    ];
-    for (name, elements, frame_bytes_used, expected) in slices {
-        assert_eq!(
-            arena.capture(&mut solver, &elements, frame_bytes_used),
-            expected,
-            "{name}"
-        );
-    }
-
-    let tail = layout.frame_arena_size - FRAME_ELEMENTS_OFFSET - 17 * size_of::<UiElement>() as u32;
-    let mut aliased = vec![text(frame_end - tail, tail)];
-    aliased.extend((1..17).map(|_| UiElement {
-        parent_idx: 0,
-        ..text(frame_end - tail, tail)
-    }));
     assert_eq!(
-        arena.capture(&mut solver, &aliased, tail),
-        Err(LayoutError::TextScratchOverflow),
-        "17 elements aliasing the whole frame tail"
+        arena.capture(&mut solver, &[text(frame_end - 16, 16)], 16),
+        Ok(()),
+        "text in the frame tail"
+    );
+    assert_eq!(
+        arena.capture(&mut solver, &[text(layout.data_offset, 64)], 0),
+        Ok(()),
+        "text in .data + .bss"
+    );
+    assert_eq!(
+        arena.capture(&mut solver, &[text(layout.heap_offset, 8)], 0),
+        Ok(()),
+        "text in the heap"
     );
 
     let pixel_bytes = 32 * 32 * 4;
-    let picture = rgba(layout.rodata_offset, pixel_bytes, 32, 32);
+    let picture = UiElement {
+        layout_flags: LAYOUT_RGBA_BUFFER,
+        bg_color: 32 | (32 << 16),
+        ..text(layout.rodata_offset, pixel_bytes)
+    };
     let mut pictures = vec![picture; (MAX_FRAME_ARENA_SIZE / pixel_bytes) as usize];
     pictures[1..]
         .iter_mut()
@@ -655,36 +474,50 @@ fn pass0_rejects_malformed_dag_arena_overlap_and_rgba_bypasses() {
         Ok(()),
         "elements aliasing one buffer up to the pixel limit"
     );
-    pictures.push(pictures[1]);
-    assert_eq!(
-        arena.capture(&mut solver, &pictures, 0),
-        Err(LayoutError::RgbaScratchOverflow),
-        "one element past the pixel limit"
-    );
 
-    let overlap = |element_count: u32, frame_bytes_used: u32| {
-        Err(LayoutError::FrameArenaOverlap {
-            element_count,
-            frame_bytes_used,
-        })
+    arena.write_text_input(layout.data_offset, 5, b"hello");
+    arena.write_text_input(layout.heap_offset, 3, b"abc");
+    arena.write_text_input(layout.heap_offset + 16, 4, b"a\nb\r");
+    let field = |id: u64, text_offset: u32, flags: u32| UiElement {
+        id,
+        parent_idx: 0,
+        layout_flags: LAYOUT_TEXT_INPUT | flags,
+        ..text(text_offset, 8)
     };
-    let count_fill = layout.frame_arena_size / size_of::<UiElement>() as u32;
-    arena.write_frame_header(count_fill, 0);
+    let fields = [
+        root,
+        field(FIELD, layout.data_offset, 0),
+        field(OTHER_FIELD, layout.heap_offset, 0),
+        field(id("one_line"), layout.heap_offset + 16, 0),
+        field(id("lines"), layout.heap_offset + 16, LAYOUT_WRAP),
+    ];
+    assert_eq!(arena.capture(&mut solver, &fields, 0), Ok(()));
+    let texts = [1, 2, 3, 4].map(|index| solver.get_element_text(index));
+    assert_eq!(texts, ["hello", "abc", "ab", "a\nb\r"]);
+
+    let frame_bytes_used = (MAX_EXT_WORDS + 2) * 4;
+    let table = frame_end - frame_bytes_used;
+    let hover_bg = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
+    arena.write_words(table, &[hover_bg, PAINT_HOVER_BG, 0, 0, 0]);
+    arena.ext = [table, 5];
+    let plain = UiElement {
+        parent_idx: 0,
+        ..Default::default()
+    };
+    let painted = UiElement {
+        layout_flags: 1 << EXT_IDX_SHIFT,
+        ..plain
+    };
     assert_eq!(
-        solver.capture_and_validate_pass0(&arena.view()),
-        overlap(count_fill, 0),
-        "elements alone overflow the Frame Arena"
-    );
-    arena.write_frame_header(0x0492_4925, 0);
-    assert_eq!(
-        solver.capture_and_validate_pass0(&arena.view()),
-        overlap(0x0492_4925, 0),
-        "element_count * 56 wraps u32"
+        arena.capture(&mut solver, &[root, plain, painted], frame_bytes_used),
+        Ok(()),
+        "a record that fits its table"
     );
 
-    assert_eq!(
-        arena.capture(&mut solver, &[text(layout.stack_offset, 5)], 0),
-        out_of_bounds(layout.stack_offset, 5)
+    assert!(
+        arena
+            .capture(&mut solver, &[text(layout.stack_offset, 4)], 0)
+            .is_err()
     );
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 800, 600),
@@ -701,67 +534,6 @@ fn pass0_rejects_malformed_dag_arena_overlap_and_rgba_bypasses() {
         solved.emitted_primitives, 0,
         "a failed Pass 0 leaves nothing to solve"
     );
-}
-
-// Catches a text input header that Pass 0 accepts outside .data + .bss and the heap, with a length past its capacity, or with a capacity past its section or one that wraps u32, a valid field whose text in the snapshot keeps its capacity, and a field of one line that keeps the line breaks its guest wrote or a field of many lines that loses them.
-#[test]
-fn pass0_rejects_a_text_input_header_outside_its_contract() {
-    let mut arena = TestArena::new();
-    let layout = arena.layout;
-    let data = layout.data_offset;
-    arena.write_text_input(data, 5, b"hello");
-    arena.write_text_input(data + 16, 9, b"abcdefgh");
-    arena.write_text_input(layout.heap_offset, 3, b"abc");
-    arena.write_text_input(layout.heap_offset + 16, 4, b"a\nb\r");
-    let field = |text_offset: u32, capacity: u32| UiElement {
-        id: FIELD,
-        parent_idx: u32::MAX,
-        layout_flags: LAYOUT_TEXT_INPUT,
-        text_offset,
-        text_len: capacity,
-        ..Default::default()
-    };
-    let frame_end = layout.frame_arena_offset + layout.frame_arena_size;
-    let mut solver = LayoutSolver::new();
-    for (element, frame_bytes_used) in [
-        (field(layout.rodata_offset, 8), 0),
-        (field(frame_end - 16, 8), 16),
-        (field(data + 16, 8), 0),
-        (field(data + 48, 16), 0),
-        (field(data, u32::MAX - 3), 0),
-    ] {
-        assert_eq!(
-            arena.capture(&mut solver, &[element], frame_bytes_used),
-            Err(LayoutError::InvalidTextInput { index: 0 }),
-            "{element:?}"
-        );
-    }
-
-    let root = UiElement {
-        parent_idx: u32::MAX,
-        ..Default::default()
-    };
-    let in_data = UiElement {
-        parent_idx: 0,
-        ..field(data, 8)
-    };
-    let in_heap = UiElement {
-        id: OTHER_FIELD,
-        parent_idx: 0,
-        ..field(layout.heap_offset, 8)
-    };
-    let with_breaks = |id, flags| UiElement {
-        id,
-        parent_idx: 0,
-        layout_flags: LAYOUT_TEXT_INPUT | flags,
-        ..field(layout.heap_offset + 16, 8)
-    };
-    let one_line = with_breaks(id("one_line"), 0);
-    let lines = with_breaks(id("lines"), LAYOUT_WRAP);
-    let elements = [root, in_data, in_heap, one_line, lines];
-    assert_eq!(arena.capture(&mut solver, &elements, 0), Ok(()));
-    let texts = [1, 2, 3, 4].map(|index| solver.get_element_text(index));
-    assert_eq!(texts, ["hello", "abc", "ab", "a\nb\r"]);
 }
 
 // Catches a Tab that follows the order of the ids after the duplicate check sorts them, a Shift+Tab that steps forward, and a requested focus that names no text input of the frame.
@@ -2192,60 +1964,6 @@ fn a_progress_bar_always_writes_its_fill_and_draws_it_only_past_zero_width() {
         let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
         let solved = solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
         assert_eq!(solved.emitted_primitives, drawn, "permille {permille}");
-    }
-}
-
-// Catches an ext_idx that Pass 0 accepts at or past the end of the table, with an unknown bit or no component in its mask, or with a record that runs past the table, and a table that is unaligned, longer than 4,095 words or outside the readable tail that still lends its records to the elements.
-#[test]
-fn pass0_rejects_an_ext_record_outside_its_contract_and_a_table_it_cannot_read() {
-    let mut arena = TestArena::new();
-    let layout = arena.layout;
-    let frame_end = layout.frame_arena_offset + layout.frame_arena_size;
-    let frame_bytes_used = (MAX_EXT_WORDS + 2) * 4;
-    let table = frame_end - frame_bytes_used;
-    arena.write_words(table, &vec![0; (MAX_EXT_WORDS + 2) as usize]);
-    let hover_bg = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
-    let rejected = Err(LayoutError::InvalidElementExt { index: 2 });
-    let mut solver = LayoutSolver::new();
-    for (offset, mask, ext_count, ext_idx, expected) in [
-        (table, hover_bg, 5, 1, Ok(())),
-        (table, hover_bg, 5, 6, rejected.clone()),
-        (
-            table,
-            hover_bg | (EXT_MASK_BITS + 1),
-            5,
-            1,
-            rejected.clone(),
-        ),
-        (
-            table,
-            EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT,
-            5,
-            1,
-            rejected.clone(),
-        ),
-        (table, hover_bg | EXT_ACTIVE_PAINT, 5, 1, rejected.clone()),
-        (table + 1, hover_bg, 5, 1, rejected.clone()),
-        (table, hover_bg, MAX_EXT_WORDS + 1, 1, rejected.clone()),
-        (layout.stack_offset, hover_bg, 5, 1, rejected.clone()),
-    ] {
-        arena.write_words(table, &[0; 5]);
-        arena.write_words(offset, &[mask, PAINT_HOVER_BG, 0, 0, 0]);
-        arena.ext = [offset, ext_count];
-        let root = UiElement {
-            parent_idx: u32::MAX,
-            ..Default::default()
-        };
-        let plain = UiElement {
-            parent_idx: 0,
-            ..Default::default()
-        };
-        let painted = UiElement {
-            layout_flags: ext_idx << EXT_IDX_SHIFT,
-            ..plain
-        };
-        let result = arena.capture(&mut solver, &[root, plain, painted], frame_bytes_used);
-        assert_eq!(result, expected, "{offset} {mask:#x} {ext_count} {ext_idx}");
     }
 }
 

@@ -5,9 +5,9 @@ use std::mem::offset_of;
 
 use ed25519_dalek::{Signer, SigningKey};
 
+pub(crate) use super::interpreter::{A0, A7, EBREAK, ECALL, UNIMP};
 use super::interpreter::{
-    A0, Cpu, OP_AUIPC, OP_BRANCH, OP_IMM, OP_JAL, OP_JALR, OP_LOAD, OP_LUI, OP_REG, OP_STORE, RA,
-    UNIMP,
+    Cpu, OP_AUIPC, OP_BRANCH, OP_IMM, OP_JAL, OP_JALR, OP_LOAD, OP_LUI, OP_REG, OP_STORE, RA,
 };
 #[cfg(target_arch = "x86_64")]
 use super::jit::NativeCode;
@@ -23,81 +23,81 @@ const FIELD_STEPS_FLAG: i32 = 28;
 const FIELD_STEPS_TABLE: usize = 32;
 
 // Mini `rv32im` assembler, cross-checked against LLVM golden words in `interpreter::tests`.
-pub(super) const ZERO: usize = 0;
-pub(super) const T0: usize = 5;
-pub(super) const T1: usize = 6;
-pub(super) const T2: usize = 7;
-pub(super) const S0: usize = 8;
-pub(super) const S1: usize = 9;
-pub(super) const A1: usize = 11;
-pub(super) const A2: usize = 12;
-pub(super) const A3: usize = 13;
-pub(super) const A4: usize = 14;
-pub(super) const A5: usize = 15;
-pub(super) const A6: usize = 16;
-pub(super) const S2: usize = 18;
-pub(super) const S3: usize = 19;
-pub(super) const S4: usize = 20;
-pub(super) const S5: usize = 21;
-pub(super) const S6: usize = 22;
-pub(super) const S7: usize = 23;
-pub(super) const S8: usize = 24;
-pub(super) const S9: usize = 25;
-pub(super) const S10: usize = 26;
-pub(super) const S11: usize = 27;
-pub(super) const T3: usize = 28;
-pub(super) const T4: usize = 29;
+pub(crate) const ZERO: usize = 0;
+pub(crate) const T0: usize = 5;
+pub(crate) const T1: usize = 6;
+pub(crate) const T2: usize = 7;
+pub(crate) const S0: usize = 8;
+pub(crate) const S1: usize = 9;
+pub(crate) const A1: usize = 11;
+pub(crate) const A2: usize = 12;
+pub(crate) const A3: usize = 13;
+pub(crate) const A4: usize = 14;
+pub(crate) const A5: usize = 15;
+pub(crate) const A6: usize = 16;
+pub(crate) const S2: usize = 18;
+pub(crate) const S3: usize = 19;
+pub(crate) const S4: usize = 20;
+pub(crate) const S5: usize = 21;
+pub(crate) const S6: usize = 22;
+pub(crate) const S7: usize = 23;
+pub(crate) const S8: usize = 24;
+pub(crate) const S9: usize = 25;
+pub(crate) const S10: usize = 26;
+pub(crate) const S11: usize = 27;
+pub(crate) const T3: usize = 28;
+pub(crate) const T4: usize = 29;
 
-pub(super) type Op = (u32, u32);
+pub(crate) type Op = (u32, u32);
 // R-type `(funct7, funct3)`.
-pub(super) const ADD: Op = (0x00, 0);
-pub(super) const SUB: Op = (0x20, 0);
-pub(super) const SLL: Op = (0x00, 1);
-pub(super) const SLT: Op = (0x00, 2);
-pub(super) const SLTU: Op = (0x00, 3);
-pub(super) const XOR: Op = (0x00, 4);
-pub(super) const SRL: Op = (0x00, 5);
-pub(super) const SRA: Op = (0x20, 5);
-pub(super) const OR: Op = (0x00, 6);
-pub(super) const AND: Op = (0x00, 7);
-pub(super) const MUL: Op = (0x01, 0);
-pub(super) const MULH: Op = (0x01, 1);
-pub(super) const MULHSU: Op = (0x01, 2);
-pub(super) const MULHU: Op = (0x01, 3);
-pub(super) const DIV: Op = (0x01, 4);
-pub(super) const DIVU: Op = (0x01, 5);
-pub(super) const REM: Op = (0x01, 6);
-pub(super) const REMU: Op = (0x01, 7);
+pub(crate) const ADD: Op = (0x00, 0);
+pub(crate) const SUB: Op = (0x20, 0);
+pub(crate) const SLL: Op = (0x00, 1);
+pub(crate) const SLT: Op = (0x00, 2);
+pub(crate) const SLTU: Op = (0x00, 3);
+pub(crate) const XOR: Op = (0x00, 4);
+pub(crate) const SRL: Op = (0x00, 5);
+pub(crate) const SRA: Op = (0x20, 5);
+pub(crate) const OR: Op = (0x00, 6);
+pub(crate) const AND: Op = (0x00, 7);
+pub(crate) const MUL: Op = (0x01, 0);
+pub(crate) const MULH: Op = (0x01, 1);
+pub(crate) const MULHSU: Op = (0x01, 2);
+pub(crate) const MULHU: Op = (0x01, 3);
+pub(crate) const DIV: Op = (0x01, 4);
+pub(crate) const DIVU: Op = (0x01, 5);
+pub(crate) const REM: Op = (0x01, 6);
+pub(crate) const REMU: Op = (0x01, 7);
 // I-type `(opcode, funct3)`; `SRAI` also needs `0x400` in its immediate.
-pub(super) const ADDI: Op = (OP_IMM, 0);
-pub(super) const SLLI: Op = (OP_IMM, 1);
-pub(super) const SLTI: Op = (OP_IMM, 2);
-pub(super) const SLTIU: Op = (OP_IMM, 3);
-pub(super) const XORI: Op = (OP_IMM, 4);
-pub(super) const SRLI: Op = (OP_IMM, 5);
-pub(super) const SRAI: Op = (OP_IMM, 5);
-pub(super) const ORI: Op = (OP_IMM, 6);
-pub(super) const ANDI: Op = (OP_IMM, 7);
-pub(super) const LB: Op = (OP_LOAD, 0);
-pub(super) const LH: Op = (OP_LOAD, 1);
-pub(super) const LW: Op = (OP_LOAD, 2);
-pub(super) const LBU: Op = (OP_LOAD, 4);
-pub(super) const LHU: Op = (OP_LOAD, 5);
-pub(super) const JALR: Op = (OP_JALR, 0);
+pub(crate) const ADDI: Op = (OP_IMM, 0);
+pub(crate) const SLLI: Op = (OP_IMM, 1);
+pub(crate) const SLTI: Op = (OP_IMM, 2);
+pub(crate) const SLTIU: Op = (OP_IMM, 3);
+pub(crate) const XORI: Op = (OP_IMM, 4);
+pub(crate) const SRLI: Op = (OP_IMM, 5);
+pub(crate) const SRAI: Op = (OP_IMM, 5);
+pub(crate) const ORI: Op = (OP_IMM, 6);
+pub(crate) const ANDI: Op = (OP_IMM, 7);
+pub(crate) const LB: Op = (OP_LOAD, 0);
+pub(crate) const LH: Op = (OP_LOAD, 1);
+pub(crate) const LW: Op = (OP_LOAD, 2);
+pub(crate) const LBU: Op = (OP_LOAD, 4);
+pub(crate) const LHU: Op = (OP_LOAD, 5);
+pub(crate) const JALR: Op = (OP_JALR, 0);
 // S-type / B-type `funct3`, U-type opcodes.
-pub(super) const SB: u32 = 0;
-pub(super) const SH: u32 = 1;
-pub(super) const SW: u32 = 2;
-pub(super) const BEQ: u32 = 0;
-pub(super) const BNE: u32 = 1;
-pub(super) const BLT: u32 = 4;
-pub(super) const BGE: u32 = 5;
-pub(super) const BLTU: u32 = 6;
-pub(super) const BGEU: u32 = 7;
-pub(super) const LUI: u32 = OP_LUI;
-pub(super) const AUIPC: u32 = OP_AUIPC;
-pub(super) const NOP: u32 = 0x0000_0013;
-pub(super) const FLW_FT0_A0: u32 = 0x0005_2007;
+pub(crate) const SB: u32 = 0;
+pub(crate) const SH: u32 = 1;
+pub(crate) const SW: u32 = 2;
+pub(crate) const BEQ: u32 = 0;
+pub(crate) const BNE: u32 = 1;
+pub(crate) const BLT: u32 = 4;
+pub(crate) const BGE: u32 = 5;
+pub(crate) const BLTU: u32 = 6;
+pub(crate) const BGEU: u32 = 7;
+pub(crate) const LUI: u32 = OP_LUI;
+pub(crate) const AUIPC: u32 = OP_AUIPC;
+pub(crate) const NOP: u32 = 0x0000_0013;
+pub(crate) const FLW_FT0_A0: u32 = 0x0005_2007;
 
 pub(crate) fn test_header(code_size: u32, rodata_size: u32, data_size: u32) -> NakHeader {
     NakHeader {
@@ -114,7 +114,7 @@ pub(crate) fn test_header(code_size: u32, rodata_size: u32, data_size: u32) -> N
 }
 
 /// Writes the signature over `signed_message_parts(image)` exactly as `nak-pack` does.
-pub(super) fn resign(image: &mut [u8]) {
+pub(crate) fn resign(image: &mut [u8]) {
     let message = signed_message_parts(image).concat();
     let signature = SigningKey::from_bytes(&TEST_KEY).sign(&message);
     image[NAK_SIGNED_HEADER_BYTES..HEADER_BYTES].copy_from_slice(&signature.to_bytes());
@@ -276,12 +276,12 @@ pub(super) fn run_engine(
     }
 }
 
-pub(super) fn sign_code(code: &[u32]) -> Vec<u8> {
+pub(crate) fn sign_code(code: &[u32]) -> Vec<u8> {
     let payload: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
     signed_image(test_header(payload.len() as u32, 0, 0), &payload)
 }
 
-pub(super) const fn r((funct7, funct3): Op, rd: usize, rs1: usize, rs2: usize) -> u32 {
+pub(crate) const fn r((funct7, funct3): Op, rd: usize, rs1: usize, rs2: usize) -> u32 {
     funct7 << 25
         | (rs2 as u32) << 20
         | (rs1 as u32) << 15
@@ -290,11 +290,11 @@ pub(super) const fn r((funct7, funct3): Op, rd: usize, rs1: usize, rs2: usize) -
         | OP_REG
 }
 
-pub(super) const fn i((opcode, funct3): Op, rd: usize, rs1: usize, imm: i32) -> u32 {
+pub(crate) const fn i((opcode, funct3): Op, rd: usize, rs1: usize, imm: i32) -> u32 {
     (imm as u32) << 20 | (rs1 as u32) << 15 | funct3 << 12 | (rd as u32) << 7 | opcode
 }
 
-pub(super) const fn s(funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
+pub(crate) const fn s(funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
     let imm = imm as u32;
     (imm >> 5) << 25
         | (rs2 as u32) << 20
@@ -304,7 +304,7 @@ pub(super) const fn s(funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
         | OP_STORE
 }
 
-pub(super) const fn b(funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
+pub(crate) const fn b(funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
     let imm = imm as u32;
     (imm >> 12 & 1) << 31
         | (imm >> 5 & 0x3F) << 25
@@ -316,11 +316,11 @@ pub(super) const fn b(funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
         | OP_BRANCH
 }
 
-pub(super) const fn u(opcode: u32, rd: usize, imm20: u32) -> u32 {
+pub(crate) const fn u(opcode: u32, rd: usize, imm20: u32) -> u32 {
     imm20 << 12 | (rd as u32) << 7 | opcode
 }
 
-pub(super) const fn j(rd: usize, imm: i32) -> u32 {
+pub(crate) const fn j(rd: usize, imm: i32) -> u32 {
     let imm = imm as u32;
     (imm >> 20 & 1) << 31
         | (imm >> 1 & 0x3FF) << 21
@@ -330,13 +330,13 @@ pub(super) const fn j(rd: usize, imm: i32) -> u32 {
         | OP_JAL
 }
 
-pub(super) fn li(rd: usize, value: u32) -> [u32; 2] {
+pub(crate) fn li(rd: usize, value: u32) -> [u32; 2] {
     let lo = ((value & 0xFFF) as i32) << 20 >> 20;
     let hi = value.wrapping_sub(lo as u32) >> 12;
     [u(LUI, rd, hi), i(ADDI, rd, rd, lo)]
 }
 
-pub(super) const fn ret() -> u32 {
+pub(crate) const fn ret() -> u32 {
     i(JALR, ZERO, RA, 0)
 }
 

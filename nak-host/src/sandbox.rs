@@ -856,9 +856,7 @@ enum Protection {
 #[cfg(test)]
 mod tests {
     use core::mem::offset_of;
-    use std::time::Instant;
 
-    use super::interpreter::A0;
     use super::test_support::*;
     use super::*;
     use crate::layout::tests::{DeterministicAtlas, PRIMITIVE_CAPACITY};
@@ -866,112 +864,10 @@ mod tests {
     use crate::measure::measure;
     use nak_abi::{
         ARENA_CODE_OFFSET, FRAME_HOVER_IDS, FRAME_TYPED_BYTES, GpuPrimitive, LAYOUT_COL,
-        NAK_SIGNED_HEADER_BYTES, PRIM_KIND_GLYPH_GRAY,
+        PRIM_KIND_GLYPH_GRAY,
     };
 
     const MEASURED_SANDBOXES: u64 = 1_000;
-
-    #[test]
-    fn header_verifier_rejects_bad_signatures_unaligned_buffers_and_cap_bypasses() {
-        let code = [0x13u8, 0, 0, 0, 0x67, 0x80, 0, 0]; // nop; ret
-        let rodata = b"hello";
-        let data = [1u8, 2, 3, 4];
-        let payload = [&code[..], rodata, &data].concat();
-        let base = test_header(8, 5, 4);
-        let image = signed_image(base, &payload);
-
-        // An odd buffer address must verify: `from_bytes` would panic on `align(32)`.
-        let mut shifted = vec![0u8];
-        shifted.extend_from_slice(&image);
-        let verified = verify_nak(&shifted[1..]).expect("valid image at an odd address");
-        assert_eq!(verified.layout, SectionLayout::from_header(&base).unwrap());
-        assert_eq!(
-            (verified.code, verified.rodata, verified.data),
-            (&code[..], &rodata[..], &data[..])
-        );
-
-        let flipped = |offset: usize, mask: u8| {
-            let mut img = image.clone();
-            img[offset] ^= mask;
-            img
-        };
-        let resigned = |mutate: fn(&mut NakHeader)| {
-            let mut header = base;
-            mutate(&mut header);
-            signed_image(header, &payload)
-        };
-        let mut trailing = image.clone();
-        trailing.push(0);
-        resign(&mut trailing);
-
-        let heap_size_byte1 = offset_of!(NakHeader, heap_size) + 1;
-        let cases: [(&str, Vec<u8>, NakVerifyError); 11] = [
-            (
-                "truncated header",
-                image[..HEADER_BYTES - 1].to_vec(),
-                NakVerifyError::TooShort {
-                    len: HEADER_BYTES - 1,
-                },
-            ),
-            (
-                "signature bit flip",
-                flipped(NAK_SIGNED_HEADER_BYTES + 7, 0x01),
-                NakVerifyError::BadSignature,
-            ),
-            // heap_size 0 -> 4096 still passes the caps, so only header coverage can reject it.
-            (
-                "unsigned heap_size flip",
-                flipped(heap_size_byte1, 0x10),
-                NakVerifyError::BadSignature,
-            ),
-            (
-                ".data payload bit flip",
-                flipped(image.len() - 1, 0x01),
-                NakVerifyError::BadSignature,
-            ),
-            (
-                "signed nonzero flags",
-                resigned(|h| h.flags = 1),
-                NakVerifyError::Header(HeaderError::UnsupportedFlags(1)),
-            ),
-            (
-                "u32 wrap of code + rodata",
-                resigned(|h| (h.code_size, h.rodata_size) = (0xFFFF_F000, 0x2000)),
-                NakVerifyError::Header(HeaderError::CodeRodataTooLarge),
-            ),
-            (
-                "misaligned entry",
-                resigned(|h| h.entry_offset = 2),
-                NakVerifyError::Header(HeaderError::InvalidEntryOffset(2)),
-            ),
-            (
-                "entry == code_size",
-                resigned(|h| h.entry_offset = 8),
-                NakVerifyError::Header(HeaderError::InvalidEntryOffset(8)),
-            ),
-            (
-                "heap not page multiple",
-                resigned(|h| h.heap_size = 4097),
-                NakVerifyError::Header(HeaderError::InvalidHeapSize(4097)),
-            ),
-            (
-                "stack below 1 page",
-                resigned(|h| h.stack_size = 0),
-                NakVerifyError::Header(HeaderError::InvalidStackSize(0)),
-            ),
-            (
-                "signed trailing byte",
-                trailing,
-                NakVerifyError::LengthMismatch {
-                    expected: image.len() as u64,
-                    actual: image.len() as u64 + 1,
-                },
-            ),
-        ];
-        for (name, bytes, expected) in cases {
-            assert_eq!(verify_nak(&bytes).err(), Some(expected), "{name}");
-        }
-    }
 
     /// Layer 2: protection the OS MMU enforces at `arena_base + offset` (negative = Lower Guard).
     fn query_host_protection(sandbox: &MmuSandbox, offset: i64) -> Protection {
@@ -1105,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn end_to_end_guest_render_writes_ui_elements_and_terminates_infinite_loops_on_fuel() {
+    fn end_to_end_guest_render_writes_ui_elements() {
         let text = b"hello";
         let template_words = (2 * size_of::<UiElement>() / 4) as u32;
         let program_words = 14u32;
@@ -1224,26 +1120,31 @@ mod tests {
                 .iter()
                 .all(|p| p.kind_and_offset >> 24 == PRIM_KIND_GLYPH_GRAY)
         );
+    }
 
-        let hang = signed_image(test_header(4, 0, 0), &j(ZERO, 0).to_le_bytes());
-        let mut instance = NakInstance::new(&verify_nak(&hang).unwrap()).unwrap();
+    // Catches a fault that a later run_render forgets, and a later run_render that runs the guest again before it returns the fault.
+    #[test]
+    fn a_fault_sticks_and_a_later_render_never_runs_the_guest_again() {
+        let header = test_header(20, 0, 4);
+        let l = SectionLayout::from_header(&header).unwrap();
+        let code = [
+            u(LUI, T0, l.data_offset >> 12),
+            i(LW, T1, T0, 0),
+            i(ADDI, T1, T1, 1),
+            s(SW, T0, T1, 0),
+            UNIMP,
+        ];
+        let payload = [code.map(u32::to_le_bytes).as_flattened(), &[0; 4]].concat();
+        let image = signed_image(header, &payload);
+        let mut instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let fault = Err(GuestFault {
-            pc: ARENA_CODE_OFFSET,
-            trap: SandboxTrap::OutOfFuel {
-                instruction_limit: MAX_FIRST_FRAME_INSTRUCTIONS,
-            },
+            pc: ARENA_CODE_OFFSET + 16,
+            trap: SandboxTrap::GuestPanic,
         });
-        let started = Instant::now();
         assert_eq!(instance.run_render(FrameContext::default()), fault);
-        let first_call = started.elapsed();
-        let started = Instant::now();
         assert_eq!(instance.run_render(FrameContext::default()), fault);
-        let second_call = started.elapsed();
-        assert!(
-            second_call < first_call / 10,
-            "a sticky fault must return without running the guest again ({second_call:?} vs {first_call:?})"
-        );
-        println!("OutOfFuel after {MAX_FIRST_FRAME_INSTRUCTIONS} instructions in {first_call:?}");
+        let runs = instance.view().slice_persistent(l.data_offset, 4);
+        assert_eq!(runs, Some(&1u32.to_le_bytes()[..]));
     }
 
     #[test]

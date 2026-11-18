@@ -10,8 +10,8 @@ use nak_abi::ARENA_CODE_OFFSET;
 
 pub(super) const RA: usize = 1;
 pub(super) const SP: usize = 2;
-pub(super) const A0: usize = 10;
-pub(super) const A7: usize = 17;
+pub(crate) const A0: usize = 10;
+pub(crate) const A7: usize = 17;
 pub(super) const OP_LUI: u32 = 0x37;
 pub(super) const OP_AUIPC: u32 = 0x17;
 pub(super) const OP_JAL: u32 = 0x6F;
@@ -23,9 +23,9 @@ pub(super) const OP_IMM: u32 = 0x13;
 pub(super) const OP_REG: u32 = 0x33;
 pub(super) const OP_MISC_MEM: u32 = 0x0F;
 pub(super) const OP_SYSTEM: u32 = 0x73;
-pub(super) const ECALL: u32 = 0x0000_0073;
-pub(super) const EBREAK: u32 = 0x0010_0073;
-pub(super) const UNIMP: u32 = 0xC000_1073;
+pub(crate) const ECALL: u32 = 0x0000_0073;
+pub(crate) const EBREAK: u32 = 0x0010_0073;
+pub(crate) const UNIMP: u32 = 0xC000_1073;
 
 /// `rv32im` interpreter state for one guest; memory is passed in separately for split borrows.
 pub(super) struct Cpu {
@@ -639,75 +639,6 @@ mod tests {
         let GuestRun { result, regs, .. } = run_program(&p2, 100);
         assert_eq!(result, Ok(5), "the UNIMP word is jumped over");
         assert_eq!(regs[A0], pc(3), "link register of jalr ra, ra, 12");
-
-        use SandboxTrap::*;
-        let fault = |index: u32, trap: SandboxTrap| {
-            Err(GuestFault {
-                pc: pc(index),
-                trap,
-            })
-        };
-        let slli_rv64 = i(SLLI, A0, A0, 32);
-        let traps = [
-            (
-                "JALR outside .text",
-                vec![u(LUI, T0, 0x80001), i(JALR, ZERO, T0, 0)],
-                fault(1, InvalidCodeTarget(0x8000_1000)),
-            ),
-            (
-                "misaligned JALR",
-                vec![u(LUI, T0, 1), i(ADDI, T0, T0, 2), i(JALR, ZERO, T0, 0)],
-                fault(2, InvalidCodeTarget(0x1002)),
-            ),
-            (
-                "branch below .text",
-                vec![b(BEQ, ZERO, ZERO, -8)],
-                fault(0, InvalidCodeTarget(0xFF8)),
-            ),
-            (
-                "JAL into the padding",
-                vec![j(ZERO, 4)],
-                fault(0, InvalidCodeTarget(0x1004)),
-            ),
-            ("UNIMP", vec![UNIMP], fault(0, GuestPanic)),
-            ("EBREAK", vec![EBREAK], fault(0, GuestPanic)),
-            ("zero word", vec![0], fault(0, GuestPanic)),
-            (
-                "ECALL",
-                vec![i(ADDI, A7, ZERO, 7), ECALL],
-                fault(1, UnsupportedSyscall(7)),
-            ),
-            (
-                "F extension",
-                vec![FLW_FT0_A0],
-                fault(0, IllegalInstruction(FLW_FT0_A0)),
-            ),
-            (
-                "RV64 shamt[5]",
-                vec![slli_rv64],
-                fault(0, IllegalInstruction(slli_rv64)),
-            ),
-            (
-                "load from the Null Page",
-                vec![i(LW, A0, ZERO, 0)],
-                fault(
-                    0,
-                    MemoryAccessViolation {
-                        addr: 0,
-                        size: 4,
-                        is_write: false,
-                    },
-                ),
-            ),
-            (
-                "fall-through past a power-of-two code length",
-                vec![NOP; 4],
-                fault(4, GuestPanic),
-            ),
-        ];
-        for (name, code, expected) in traps {
-            assert_eq!(run_program(&code, 1_000).result, expected, "{name}");
-        }
     }
 
     #[test]

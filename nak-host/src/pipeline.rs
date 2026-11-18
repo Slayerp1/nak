@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
@@ -14,21 +15,31 @@ use nakd::{IO_TIMEOUT, MAX_ACTIVE_CONNECTIONS, Server};
 
 use crate::atlas::{Atlas, BakedAtlas, PIXELS};
 use crate::fetch::tests::parse_link;
-use crate::fetch::{LoadPayload, LoadResult, RemoteAddress};
+use crate::fetch::{LoadError, LoadPayload, LoadResult, RemoteAddress};
 use crate::layout::tests::PRIMITIVE_CAPACITY;
-use crate::layout::{ClipRect, FontAtlas, LayoutSolveResult, LayoutSolver};
+use crate::layout::{ClipRect, FontAtlas, LayoutError, LayoutSolveResult, LayoutSolver};
 use crate::os::startup::StartupTimer;
 use crate::renderer::{CLEAR_RGBA, RendererError, VulkanBase, read_validation_message_count};
-use crate::sandbox::test_support::TEST_KEY;
-use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, NakVerifyError, verify_nak};
-use crate::view::{FrameTimings, View, calculate_hot_frame_instructions};
+use crate::sandbox::test_support::{
+    A0, A7, ADDI, BEQ, BNE, EBREAK, ECALL, FLW_FT0_A0, JALR, LUI, LW, NOP, SLLI, SW, T0, T1, T2,
+    TEST_KEY, UNIMP, ZERO, b, i, j, li, resign, ret, s, sign_code, signed_image, test_header, u,
+};
+use crate::sandbox::{
+    GuestFault, MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS, NakInstance, NakVerifyError,
+    SandboxTrap, verify_nak,
+};
+use crate::view::{
+    FrameTimings, View, ViewError, calculate_hot_frame_instructions, create_instance,
+};
 use nak_abi::{
-    ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, EXT_ACTIVE_PAINT, EXT_HOVER_PAINT, EXT_IDX_SHIFT,
-    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
-    GpuPrimitive, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WRAP,
-    NAK_SIGNED_HEADER_BYTES, NakHeader, NakManifestSection, OS_PAGE_BYTES, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, PRIM_KIND_SHADOW, SectionLayout,
-    TEXT_INPUT_HEADER_BYTES, UiElement, WireRequest, WireResponse, count_ext_record_words,
+    ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
+    EXT_HOVER_PAINT, EXT_IDX_SHIFT, EXT_MASK_BITS, EXT_PAINT_BG, FRAME_ELEMENTS_OFFSET,
+    FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive,
+    HeaderError, LAYOUT_COL, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT,
+    LAYOUT_WRAP, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, NAK_ABI_VERSION, NakHeader,
+    NakManifestSection, OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
+    PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_BYTES, UiElement, WireRequest, WireResponse,
+    count_ext_record_words,
 };
 use nak_ui::U32_DIGITS;
 
@@ -146,6 +157,10 @@ const DASHBOARD_SCROLL_Y: i32 = 500;
 const DASHBOARD_VALUE_OFFSET: usize = 4;
 const DASHBOARD_VALUE_DIGITS: [usize; 3] = [1, 2, 5];
 const LOAD_WAIT: Duration = Duration::from_secs(5);
+const OFF_CURVE_PUBKEY: [u8; 32] = [0x02; 32];
+const OTHER_PUBKEY: [u8; 32] = [0x2A; 32];
+const PASS0_FRAME_ARENA_SIZE: u32 = 256 * 1024;
+const PASS0_DATA_BYTES: usize = 64;
 
 pub(crate) fn build_guests() {
     static BUILD_GUESTS: Once = Once::new();
@@ -330,6 +345,528 @@ fn calculate_node_center(solver: &LayoutSolver, index: usize) -> [i32; 2] {
     [rect.x + rect.w / 2, rect.y + rect.h / 2]
 }
 
+struct HostileImage {
+    name: String,
+    image: Vec<u8>,
+    expected: ViewError,
+}
+
+impl HostileImage {
+    fn new(name: &str, image: Vec<u8>, expected: ViewError) -> Self {
+        Self {
+            name: name.to_owned(),
+            image,
+            expected,
+        }
+    }
+}
+
+fn build_verify_rows() -> Vec<HostileImage> {
+    let code = [NOP, ret()].map(u32::to_le_bytes);
+    let payload = [code.as_flattened(), b"hello", &[1, 2, 3, 4]].concat();
+    let base = test_header(8, 5, 4);
+    let image = signed_image(base, &payload);
+    let resigned = |mutate: fn(&mut NakHeader)| {
+        let mut header = base;
+        mutate(&mut header);
+        signed_image(header, &payload)
+    };
+    let mut trailing = image.clone();
+    trailing.push(0);
+    resign(&mut trailing);
+    let rejected = |error| ViewError::Load(LoadError::Verify(error));
+    let capped = |error| rejected(NakVerifyError::Header(error));
+    let mut rows = vec![
+        HostileImage::new(
+            "truncated header",
+            image[..HEADER_BYTES - 1].to_vec(),
+            rejected(NakVerifyError::TooShort {
+                len: HEADER_BYTES - 1,
+            }),
+        ),
+        HostileImage::new(
+            "bad magic",
+            resigned(|h| h.magic = [0; 4]),
+            capped(HeaderError::BadMagic),
+        ),
+        HostileImage::new(
+            "next ABI version",
+            resigned(|h| h.abi_version = NAK_ABI_VERSION + 1),
+            capped(HeaderError::UnsupportedAbiVersion(NAK_ABI_VERSION + 1)),
+        ),
+        HostileImage::new(
+            "signed nonzero flags",
+            resigned(|h| h.flags = 1),
+            capped(HeaderError::UnsupportedFlags(1)),
+        ),
+        HostileImage::new(
+            "u32 wrap of code + rodata",
+            resigned(|h| (h.code_size, h.rodata_size) = (0xFFFF_F000, 0x2000)),
+            capped(HeaderError::CodeRodataTooLarge),
+        ),
+        HostileImage::new(
+            "u32 wrap of data + bss",
+            resigned(|h| h.bss_size = u32::MAX),
+            capped(HeaderError::DataBssTooLarge),
+        ),
+        HostileImage::new(
+            "empty code",
+            resigned(|h| h.code_size = 0),
+            capped(HeaderError::InvalidCodeSize(0)),
+        ),
+        HostileImage::new(
+            "misaligned entry",
+            resigned(|h| h.entry_offset = 2),
+            capped(HeaderError::InvalidEntryOffset(2)),
+        ),
+        HostileImage::new(
+            "entry at the end of the code",
+            resigned(|h| h.entry_offset = 8),
+            capped(HeaderError::InvalidEntryOffset(8)),
+        ),
+        HostileImage::new(
+            "stack below one page",
+            resigned(|h| h.stack_size = 0),
+            capped(HeaderError::InvalidStackSize(0)),
+        ),
+        HostileImage::new(
+            "empty Frame Arena",
+            resigned(|h| h.frame_arena_size = 0),
+            capped(HeaderError::InvalidFrameArenaSize(0)),
+        ),
+        HostileImage::new(
+            "heap off a page multiple",
+            resigned(|h| h.heap_size = 4097),
+            capped(HeaderError::InvalidHeapSize(4097)),
+        ),
+        HostileImage::new(
+            "signed trailing byte",
+            trailing,
+            rejected(NakVerifyError::LengthMismatch {
+                expected: image.len() as u64,
+                actual: image.len() as u64 + 1,
+            }),
+        ),
+        HostileImage::new(
+            "pubkey off the curve",
+            resigned(|h| h.pubkey = OFF_CURVE_PUBKEY),
+            rejected(NakVerifyError::InvalidPubkey),
+        ),
+    ];
+    rows.extend(build_bit_flip_rows(&image));
+    rows
+}
+
+fn build_bit_flip_rows(image: &[u8]) -> Vec<HostileImage> {
+    (0..image.len())
+        .map(|offset| {
+            let mut flipped = image.to_vec();
+            flipped[offset] ^= 1 << (offset % 8);
+            let mut signed = flipped.clone();
+            resign(&mut signed);
+            let error = verify_nak(&signed)
+                .err()
+                .unwrap_or(NakVerifyError::BadSignature);
+            HostileImage::new(
+                &format!("bit {} of byte {offset}", offset % 8),
+                flipped,
+                ViewError::Load(LoadError::Verify(error)),
+            )
+        })
+        .collect()
+}
+
+fn build_execution_rows() -> Vec<HostileImage> {
+    use SandboxTrap::*;
+    let stop = |index: u32, trap| {
+        ViewError::Guest(GuestFault {
+            pc: ARENA_CODE_OFFSET + 4 * index,
+            trap,
+        })
+    };
+    let run =
+        |name: &str, code: &[u32], expected| HostileImage::new(name, sign_code(code), expected);
+    let slli_rv64 = i(SLLI, A0, A0, 32);
+    let fuel = OutOfFuel {
+        instruction_limit: MAX_FIRST_FRAME_INSTRUCTIONS,
+    };
+    let mut rows = vec![
+        run(
+            "JALR outside .text",
+            &[u(LUI, T0, 0x80001), i(JALR, ZERO, T0, 0)],
+            stop(1, InvalidCodeTarget(0x8000_1000)),
+        ),
+        run(
+            "misaligned JALR",
+            &[u(LUI, T0, 1), i(ADDI, T0, T0, 2), i(JALR, ZERO, T0, 0)],
+            stop(2, InvalidCodeTarget(0x1002)),
+        ),
+        run(
+            "branch below .text",
+            &[b(BEQ, ZERO, ZERO, -8)],
+            stop(0, InvalidCodeTarget(0xFF8)),
+        ),
+        run(
+            "JAL into the padding",
+            &[j(ZERO, 4)],
+            stop(0, InvalidCodeTarget(0x1004)),
+        ),
+        run("UNIMP", &[UNIMP], stop(0, GuestPanic)),
+        run("EBREAK", &[EBREAK], stop(0, GuestPanic)),
+        run("zero word", &[0], stop(0, GuestPanic)),
+        run("fall-through past the code", &[NOP; 4], stop(4, GuestPanic)),
+        run(
+            "ECALL",
+            &[i(ADDI, A7, ZERO, 7), ECALL],
+            stop(1, UnsupportedSyscall(7)),
+        ),
+        run(
+            "F extension",
+            &[FLW_FT0_A0],
+            stop(0, IllegalInstruction(FLW_FT0_A0)),
+        ),
+        run(
+            "RV64 shamt[5]",
+            &[slli_rv64],
+            stop(0, IllegalInstruction(slli_rv64)),
+        ),
+        run("endless loop", &[j(ZERO, 0)], stop(0, fuel)),
+    ];
+    let mut header = test_header(12, 4, 4);
+    header.heap_size = OS_PAGE_BYTES;
+    let l = SectionLayout::from_header(&header).expect("a valid layout");
+    let access = |name: &str, addr: u32, word: u32, is_write: bool| {
+        let [upper, lower] = li(T0, addr);
+        let code = [upper, lower, word].map(u32::to_le_bytes);
+        let image = signed_image(header, &[code.as_flattened(), &[0; 8]].concat());
+        let trap = MemoryAccessViolation {
+            addr,
+            size: 4,
+            is_write,
+        };
+        HostileImage::new(name, image, stop(2, trap))
+    };
+    let load = |place: &str, addr: u32| {
+        access(
+            &format!("load from the {place}"),
+            addr,
+            i(LW, T1, T0, 0),
+            false,
+        )
+    };
+    let frame_end = l.frame_arena_offset + l.frame_arena_size;
+    rows.extend([
+        access(
+            "store to .rodata",
+            l.rodata_offset,
+            s(SW, T0, ZERO, 0),
+            true,
+        ),
+        load("Null Page", 0),
+        load("guard page after .rodata", l.data_offset - OS_PAGE_BYTES),
+        load("guard page after .bss", l.stack_offset - OS_PAGE_BYTES),
+        load("guard page above the stack", l.stack_top),
+        load("guard page after the Frame Arena", frame_end),
+        load("end of the heap", l.heap_offset + l.heap_size),
+    ]);
+    rows
+}
+
+fn build_pass0_rows() -> Vec<HostileImage> {
+    let mut header = test_header(0, PASS0_FRAME_ARENA_SIZE, PASS0_DATA_BYTES as u32);
+    header.frame_arena_size = PASS0_FRAME_ARENA_SIZE;
+    let assemble = |rodata_offset: u32| {
+        let [rodata_upper, rodata_lower] = li(T0, rodata_offset);
+        let [words_upper, words_lower] = li(T1, PASS0_FRAME_ARENA_SIZE / 4);
+        [
+            rodata_upper,
+            rodata_lower,
+            words_upper,
+            words_lower,
+            i(LW, T2, T0, 0),
+            s(SW, A0, T2, 0),
+            i(ADDI, T0, T0, 4),
+            i(ADDI, A0, A0, 4),
+            i(ADDI, T1, T1, -1),
+            b(BNE, T1, ZERO, -20),
+            ret(),
+        ]
+    };
+    header.code_size = (assemble(0).len() * 4) as u32;
+    let l = SectionLayout::from_header(&header).expect("a valid layout");
+    let code = assemble(l.rodata_offset).map(u32::to_le_bytes);
+    let image = |frame: &[u8], data: [u8; PASS0_DATA_BYTES]| {
+        signed_image(header, &[code.as_flattened(), frame, &data].concat())
+    };
+    let frame = |elements: &[UiElement], frame_bytes_used: u32| {
+        let ctx = FrameContext {
+            element_count: elements.len() as u32,
+            frame_bytes_used,
+            ..FrameContext::default()
+        };
+        build_frame(ctx, elements)
+    };
+    let row = |name: &str, elements: &[UiElement], frame_bytes_used: u32, error| {
+        let image = image(&frame(elements, frame_bytes_used), [0; PASS0_DATA_BYTES]);
+        HostileImage::new(name, image, ViewError::Layout(error))
+    };
+    let frame_end = l.frame_arena_offset + l.frame_arena_size;
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let child = UiElement {
+        parent_idx: 0,
+        ..UiElement::default()
+    };
+    let text = |text_offset: u32, text_len: u32| UiElement {
+        text_offset,
+        text_len,
+        ..root
+    };
+    let slice = |name: &str, offset: u32, len: u32, frame_bytes_used: u32| {
+        let error = LayoutError::TextSliceOutOfBounds {
+            index: 0,
+            offset,
+            len,
+        };
+        row(name, &[text(offset, len)], frame_bytes_used, error)
+    };
+    let rgba = |text_offset: u32, text_len: u32, src_w: u32, src_h: u32| UiElement {
+        layout_flags: LAYOUT_RGBA_BUFFER,
+        bg_color: src_w | (src_h << 16),
+        ..text(text_offset, text_len)
+    };
+    let picture = |name: &str, offset: u32, len: u32, src_w: u32, src_h: u32| {
+        let error = LayoutError::InvalidRgbaBuffer {
+            index: 0,
+            src_w,
+            src_h,
+            offset,
+            len,
+        };
+        row(name, &[rgba(offset, len, src_w, src_h)], 0, error)
+    };
+    let invalid_field = LayoutError::InvalidTextInput { index: 0 };
+    let input = |text_offset: u32, capacity: u32| UiElement {
+        id: 1,
+        layout_flags: LAYOUT_TEXT_INPUT,
+        ..text(text_offset, capacity)
+    };
+    let field = |name: &str, offset: u32, capacity: u32, frame_bytes_used: u32| {
+        let elements = [input(offset, capacity)];
+        row(name, &elements, frame_bytes_used, invalid_field.clone())
+    };
+    let overlap = |name: &str, element_count: u32| {
+        let ctx = FrameContext {
+            element_count,
+            ..FrameContext::default()
+        };
+        let image = image(&build_frame(ctx, &[]), [0; PASS0_DATA_BYTES]);
+        let error = LayoutError::FrameArenaOverlap {
+            element_count,
+            frame_bytes_used: 0,
+        };
+        HostileImage::new(name, image, ViewError::Layout(error))
+    };
+    let tail = l.frame_arena_size / 2;
+    let mut aliases =
+        vec![text(frame_end - tail, tail); (MAX_FRAME_ARENA_SIZE / tail + 1) as usize];
+    aliases[1..]
+        .iter_mut()
+        .for_each(|alias| alias.parent_idx = 0);
+    let pixel_bytes = 32 * 32 * 4;
+    let mut pictures = vec![
+        rgba(l.rodata_offset, pixel_bytes, 32, 32);
+        (MAX_FRAME_ARENA_SIZE / pixel_bytes + 1) as usize
+    ];
+    pictures[1..]
+        .iter_mut()
+        .for_each(|picture| picture.parent_idx = 0);
+    let mut bad_utf8 = [0; PASS0_DATA_BYTES];
+    bad_utf8[32..36].fill(0xFF);
+    let mut long_text = [0; PASS0_DATA_BYTES];
+    long_text[16..20].copy_from_slice(&9u32.to_le_bytes());
+    let mut rows = vec![
+        row(
+            "root with a parent",
+            &[child],
+            0,
+            LayoutError::InvalidRootParent(0),
+        ),
+        row(
+            "child that names itself as parent",
+            &[
+                root,
+                UiElement {
+                    parent_idx: 1,
+                    ..child
+                },
+            ],
+            0,
+            LayoutError::InvalidParentIdx {
+                index: 1,
+                parent_idx: 1,
+            },
+        ),
+        row(
+            "row and column at once",
+            &[UiElement {
+                layout_flags: LAYOUT_ROW | LAYOUT_COL,
+                ..root
+            }],
+            0,
+            LayoutError::ConflictingAxisFlags {
+                index: 0,
+                flags: LAYOUT_ROW | LAYOUT_COL,
+            },
+        ),
+        row(
+            "frame tail over the elements",
+            &[root],
+            l.frame_arena_size,
+            LayoutError::FrameArenaOverlap {
+                element_count: 1,
+                frame_bytes_used: l.frame_arena_size,
+            },
+        ),
+        overlap(
+            "elements past the Frame Arena",
+            l.frame_arena_size / size_of::<UiElement>() as u32,
+        ),
+        overlap("element count whose size wraps u32", 0x0492_4925),
+        slice("u32 wrap of a text slice", 0xFFFF_FFF0, 0x20, 0),
+        slice("text in the Call Stack", l.stack_offset, 4, 0),
+        slice("text in the guard below .data", l.data_offset - 4, 4, 0),
+        slice("text past .rodata", l.rodata_offset, l.rodata_size + 1, 0),
+        slice("text one byte below the frame tail", frame_end - 17, 16, 16),
+        HostileImage::new(
+            "invalid UTF-8",
+            image(&frame(&[text(l.data_offset + 32, 4)], 0), bad_utf8),
+            ViewError::Layout(LayoutError::InvalidUtf8 { index: 0 }),
+        ),
+        row(
+            "elements that alias the frame tail past the text snapshot",
+            &aliases,
+            tail,
+            LayoutError::TextScratchOverflow,
+        ),
+        picture("RGBA buffer of zero size", l.rodata_offset, 0, 0, 0),
+        picture("misaligned RGBA buffer", l.rodata_offset + 2, 4, 1, 1),
+        picture("RGBA length off its size", l.rodata_offset, 8, 2, 2),
+        row(
+            "pictures that alias one buffer past the pixel snapshot",
+            &pictures,
+            0,
+            LayoutError::RgbaScratchOverflow,
+        ),
+        field("text input in .rodata", l.rodata_offset, 8, 0),
+        field("text input in the frame tail", frame_end - 16, 8, 16),
+        field("text input past .data and .bss", l.data_offset + 48, 16, 0),
+        field("text input that wraps u32", l.data_offset, u32::MAX - 3, 0),
+        HostileImage::new(
+            "text input longer than its capacity",
+            image(&frame(&[input(l.data_offset + 16, 8)], 0), long_text),
+            ViewError::Layout(invalid_field.clone()),
+        ),
+    ];
+    let ext_bytes = (MAX_EXT_WORDS + 2) * 4;
+    let table = frame_end - ext_bytes;
+    let ext = |name: &str, ext_offset: u32, ext_count: u32, mask: u32, ext_idx: u32| {
+        let painted = UiElement {
+            layout_flags: ext_idx << EXT_IDX_SHIFT,
+            ..child
+        };
+        let ctx = FrameContext {
+            element_count: 3,
+            frame_bytes_used: ext_bytes,
+            ext_offset,
+            ext_count,
+            ..FrameContext::default()
+        };
+        let mut frame = build_frame(ctx, &[root, child, painted]);
+        let record = (table - l.frame_arena_offset) as usize;
+        frame[record..record + 4].copy_from_slice(&mask.to_le_bytes());
+        let error = LayoutError::InvalidElementExt { index: 2 };
+        let image = image(&frame, [0; PASS0_DATA_BYTES]);
+        HostileImage::new(name, image, ViewError::Layout(error))
+    };
+    let bg = EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
+    let hover = EXT_HOVER_PAINT | bg;
+    let unknown = hover | (EXT_MASK_BITS + 1);
+    let active = hover | EXT_ACTIVE_PAINT;
+    rows.extend([
+        ext("ext_idx past the table", table, 5, hover, 6),
+        ext("unknown bit in an ext mask", table, 5, unknown, 1),
+        ext("ext mask with no component", table, 5, bg, 1),
+        ext("ext record past the table", table, 5, active, 1),
+        ext("unaligned ext table", table + 1, 5, hover, 1),
+        ext("ext table too long", table, MAX_EXT_WORDS + 1, hover, 1),
+        ext("ext table in the Call Stack", l.stack_offset, 5, hover, 1),
+    ]);
+    rows
+}
+
+fn build_frame(ctx: FrameContext, elements: &[UiElement]) -> Vec<u8> {
+    let mut frame = vec![0; PASS0_FRAME_ARENA_SIZE as usize];
+    let elements: &[u8] = bytemuck::cast_slice(elements);
+    frame[..FRAME_ELEMENTS_OFFSET as usize].copy_from_slice(bytemuck::bytes_of(&ctx));
+    frame[FRAME_ELEMENTS_OFFSET as usize..][..elements.len()].copy_from_slice(elements);
+    frame
+}
+
+fn run_through_guards(image: &[u8]) -> Vec<Result<(), ViewError>> {
+    let mut unaligned = vec![0];
+    unaligned.extend_from_slice(image);
+    let create = || create_instance(&unaligned[1..], None).map(|created| created.instance);
+    let jit = match create() {
+        Ok(instance) => instance,
+        Err(error) => return vec![Err(ViewError::Load(error))],
+    };
+    assert_eq!(
+        jit.uses_jit(),
+        cfg!(target_arch = "x86_64"),
+        "the JIT translates every image that verifies"
+    );
+    let mut instances = vec![jit];
+    if cfg!(target_arch = "x86_64") {
+        let mut interpreter = create().expect("an image that verified once verifies again");
+        interpreter.switch_engine();
+        instances.push(interpreter);
+    }
+    instances.into_iter().map(render_first_frame).collect()
+}
+
+fn render_first_frame(mut instance: NakInstance) -> Result<(), ViewError> {
+    instance
+        .run_render(FrameContext::default())
+        .map_err(ViewError::Guest)?;
+    LayoutSolver::new()
+        .capture_and_validate_pass0(&instance.view())
+        .map_err(ViewError::Layout)
+}
+
+fn load_over_nak_with_another_key(image: &[u8]) -> Option<String> {
+    let dir = env::temp_dir().join(format!("nak-pipeline-hostile-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create the served directory");
+    fs::write(dir.join(SERVED_NAME), image).expect("write the served image");
+    let bind = "127.0.0.1:0".parse().expect("a loopback address");
+    let server = Server::bind(&dir, bind, MAX_ACTIVE_CONNECTIONS, IO_TIMEOUT).expect("bind nakd");
+    let addr = server.read_local_addr().expect("read the nakd address");
+    thread::spawn(move || server.serve());
+    let (load_sender, loads) = mpsc::channel::<LoadResult>();
+    let remote = parse_link(addr, Some(&OTHER_PUBKEY));
+    let mut view = View::open_remote(remote, &load_sender, &Arc::new(Mutex::new(None)));
+    let result = loads.recv().expect("the fetch thread reports");
+    let LoadPayload::Image(outcome) = result.payload else {
+        panic!("the fetch thread reports an image");
+    };
+    view.finish_load(outcome);
+    fs::remove_dir_all(&dir).expect("remove the served directory");
+    view.format_load_status().map(Cow::into_owned)
+}
+
 #[test]
 fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_zero_copy_text() {
     build_guests();
@@ -432,31 +969,34 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
     assert_eq!(entry.addr, ARENA_CODE_OFFSET + header.entry_offset);
 }
 
+// Catches a hostile .nak that verifies, runs or passes Pass 0, or that stops at another guard or with another error than its row names, an image at an odd address that fails to verify, and a JIT that stops where the interpreter does not.
 #[test]
-fn flipping_one_bit_in_any_byte_of_the_packed_hello_image_fails_verification() {
-    build_guests();
-    let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the hello ELF");
-    let mut tampered = packed.image;
-    verify_nak(&tampered).expect("the untouched image verifies");
-    let mut misjudged = Vec::new();
-    for offset in 0..tampered.len() {
-        let mask = 1 << (offset % 8);
-        tampered[offset] ^= mask;
-        let rejection = verify_nak(&tampered).err();
-        let is_expected = match rejection {
-            None => false,
-            Some(NakVerifyError::BadSignature) => true,
-            Some(_) => offset < NAK_SIGNED_HEADER_BYTES,
-        };
-        if !is_expected {
-            misjudged.push(format!("{offset} {rejection:?}"));
-        }
-        tampered[offset] ^= mask;
-    }
+fn every_hostile_image_stops_at_its_guard_on_both_engines() {
+    let rows = [
+        build_verify_rows(),
+        build_execution_rows(),
+        build_pass0_rows(),
+    ];
+    let misjudged: Vec<String> = rows
+        .iter()
+        .flatten()
+        .filter_map(|row| {
+            let stops = run_through_guards(&row.image);
+            let is_stopped = stops
+                .iter()
+                .all(|stop| stop.as_ref().err() == Some(&row.expected));
+            (!is_stopped).then(|| format!("{}: {stops:?}", row.name))
+        })
+        .collect();
     assert!(
         misjudged.is_empty(),
-        "bit flips at {misjudged:?} of {} bytes verify or fail without BadSignature",
-        tampered.len()
+        "rows that miss their guard, with the stop on each engine:\n{}",
+        misjudged.join("\n")
+    );
+    assert_eq!(
+        load_over_nak_with_another_key(&sign_code(&[ret()])),
+        Some(LoadError::KeyMismatch.to_string()),
+        "an image that nakd serves under a link with another key"
     );
 }
 

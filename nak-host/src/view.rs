@@ -1328,12 +1328,22 @@ impl RenderJob {
     }
 }
 
-struct CreatedInstance {
-    instance: NakInstance,
+pub(crate) struct CreatedInstance {
+    pub(crate) instance: NakInstance,
     verify_us: f64,
 }
 
-fn create_instance(image: &[u8], key: Option<&[u8; 32]>) -> Result<CreatedInstance, LoadError> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ViewError {
+    Guest(GuestFault),
+    Layout(LayoutError),
+    Load(LoadError),
+}
+
+pub(crate) fn create_instance(
+    image: &[u8],
+    key: Option<&[u8; 32]>,
+) -> Result<CreatedInstance, LoadError> {
     let verify_started = Instant::now();
     let verified = verify_nak(image).map_err(LoadError::Verify)?;
     let verify_us = calculate_elapsed_us(verify_started);
@@ -1427,13 +1437,6 @@ enum ViewState {
         previous_pubkey: Option<[u8; 32]>,
     },
     Failed(ViewError),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ViewError {
-    Guest(GuestFault),
-    Layout(LayoutError),
-    Load(LoadError),
 }
 
 #[derive(PartialEq, Eq)]

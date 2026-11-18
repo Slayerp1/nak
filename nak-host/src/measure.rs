@@ -7,7 +7,7 @@ use ash::vk;
 
 use crate::atlas::BakedAtlas;
 use crate::layout::{ClipRect, LayoutSolver};
-use crate::os_startup::StartupTimer;
+use crate::os::startup::StartupTimer;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
 use crate::renderer::{RING_SLOT_BYTES, VulkanBase};
 use crate::sandbox::test_support::{TEST_KEY, signed_image, test_header};

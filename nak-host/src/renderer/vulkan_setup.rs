@@ -6,7 +6,7 @@ use ash::{Device, Entry, Instance, ext, khr, vk};
 use winit::dpi::PhysicalSize;
 
 use super::{PIPELINE_FORMAT, RendererError, VALIDATION_LAYER};
-use crate::os_startup::StartupTimer;
+use crate::os::startup::StartupTimer;
 
 const FALLBACK_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 pub(super) static VALIDATION_MESSAGES: AtomicU32 = AtomicU32::new(0);

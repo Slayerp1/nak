@@ -4,8 +4,7 @@ pub mod atlas;
 pub mod data_dir;
 pub mod fetch;
 pub mod layout;
-pub mod os_associations;
-pub mod os_startup;
+pub mod os;
 pub mod pages;
 pub mod renderer;
 pub mod sandbox;
@@ -35,7 +34,7 @@ use nak_abi::RELEASE_DATE;
 use winit::event_loop::EventLoop;
 
 use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, find_data_dir};
-use crate::os_startup::StartupTimer;
+use crate::os::startup::StartupTimer;
 use crate::pages::HostPage;
 use crate::renderer::{RendererError, VulkanBase};
 use crate::settings::{Settings, SettingsState};
@@ -82,11 +81,11 @@ fn main() -> ExitCode {
             print_text(|_| format_version() + "\n");
             return ExitCode::SUCCESS;
         }
-        Ok(Action::Register) => os_associations::register(),
-        Ok(Action::Unregister) => os_associations::unregister(),
+        Ok(Action::Register) => os::associations::register(),
+        Ok(Action::Unregister) => os::associations::unregister(),
         Ok(Action::Open(options)) => {
             // @SAFETY No other thread exists yet, so the environment writes inside prepare race no reader
-            let has_display_filter = unsafe { os_startup::prepare(options.name_of_gpu.is_none()) };
+            let has_display_filter = unsafe { os::startup::prepare(options.name_of_gpu.is_none()) };
             run(options, has_display_filter, timer)
         }
         Err(error) => {
@@ -132,7 +131,7 @@ fn run(options: Options, has_display_filter: bool, mut timer: StartupTimer) -> R
         let mut base = VulkanBase::create(validation, name_of_gpu.as_deref(), &mut worker_timer);
         if has_display_filter && matches!(base, Err(RendererError::NoSuitableGpu { .. })) {
             // @SAFETY The variable removed is the one prepare set before VK_LOADER_LAYERS_DISABLE, and unsetenv moves only the entries after it, which only the loader reads and only on this thread. Windows also locks its environment block, and glibc from 2.41 keeps getenv safe against unsetenv
-            unsafe { os_startup::remove_driver_filter() };
+            unsafe { os::startup::remove_driver_filter() };
             base = VulkanBase::create(validation, name_of_gpu.as_deref(), &mut worker_timer);
         }
         VulkanStartup {
@@ -149,7 +148,7 @@ fn run(options: Options, has_display_filter: bool, mut timer: StartupTimer) -> R
         }
     };
     let exe = env::current_exe().ok();
-    let data_home = os_startup::find_data_home().ok();
+    let data_home = os::files::find_data_home().ok();
     let data_dir = find_data_dir(
         options.data_dir.as_deref(),
         env::var_os(DATA_DIR_VARIABLE).as_deref(),
@@ -160,7 +159,7 @@ fn run(options: Options, has_display_filter: bool, mut timer: StartupTimer) -> R
         sandbox::set_crash_dir(data_dir.path.join(CRASHES_DIR_NAME));
     }
     let os_defaults = Settings {
-        scroll: os_startup::read_scroll_preferences(),
+        scroll: os::desktop::read_scroll_preferences(),
         ..Settings::default()
     };
     let mut settings = SettingsState::read(os_defaults, data_dir);
@@ -449,7 +448,7 @@ fn calculate_edit_distance(from: &str, to: &str) -> usize {
 }
 
 fn print_text(format_text: impl FnOnce(bool) -> String) {
-    os_startup::print_to_parent_console(|has_vt| {
+    os::startup::print_to_parent_console(|has_vt| {
         let mut stdout = io::stdout();
         let text = format_text(has_vt && supports_colors(&stdout));
         let _ = stdout.write_all(text.as_bytes());
@@ -457,7 +456,7 @@ fn print_text(format_text: impl FnOnce(bool) -> String) {
 }
 
 fn report_error(message: &str, format_report: impl FnOnce(bool) -> String) {
-    os_startup::report_failure(message, |has_vt| {
+    os::startup::report_failure(message, |has_vt| {
         let mut stderr = io::stderr();
         let report = format_report(has_vt && supports_colors(&stderr));
         let _ = stderr.write_all(report.as_bytes());

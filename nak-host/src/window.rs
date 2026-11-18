@@ -15,7 +15,8 @@ use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{CursorGrabMode, CursorIcon, Icon, Window, WindowId};
 
 use crate::layout::ClipRect;
-use crate::os_startup::{self, StartupTimer};
+use crate::os::desktop;
+use crate::os::startup::StartupTimer;
 use crate::renderer::{FrameOutcome, Renderer, RendererError, VulkanBase};
 use crate::shell::{ImeFocus, MIN_RENDER_DEADLINE, Shell};
 use crate::view::calculate_elapsed_us;
@@ -337,7 +338,7 @@ impl App {
             && !renderer.has_fifo_swapchain()
         {
             let composition_started = Instant::now();
-            os_startup::wait_for_composition(frame_started, self.calculate_refresh_period());
+            desktop::wait_for_composition(frame_started, self.calculate_refresh_period());
             wait_us + calculate_elapsed_us(composition_started)
         } else {
             wait_us
@@ -466,7 +467,7 @@ impl App {
         let position = window
             .window_handle()
             .ok()
-            .and_then(|handle| os_startup::read_cursor_position(handle.as_raw()));
+            .and_then(|handle| desktop::read_cursor_position(handle.as_raw()));
         match position {
             Some(position) => self.shell.record_pointer(position),
             None => self.shell.record_pointer_left(),
@@ -506,7 +507,7 @@ impl App {
         if let Some(window) = &self.window
             && let Ok(handle) = window.window_handle()
         {
-            os_startup::set_transitions_disabled(handle.as_raw(), disabled);
+            desktop::set_transitions_disabled(handle.as_raw(), disabled);
         }
     }
 

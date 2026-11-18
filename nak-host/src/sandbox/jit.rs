@@ -20,7 +20,7 @@ use super::interpreter::{
 use super::os::{self, native_code};
 use super::{CRASH_DIR, GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES, VerifiedNak};
 use crate::data_dir::{CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX};
-use crate::os_startup::{restrict_dir_to_owner, restrict_file_to_owner};
+use crate::os::files::{restrict_dir_to_owner, restrict_file_to_owner};
 use nak_abi::{ARENA_CODE_OFFSET, OS_PAGE_BYTES};
 use x86_64::{Encoder, GuestRegister, HostRegister};
 
@@ -859,7 +859,7 @@ fn abort_with_report(report: &str) -> ! {
         ),
         Err(error) => format!("nak has crashed and {error}\n{report}"),
     };
-    crate::os_startup::report_failure(&message, |_| eprintln!("{message}"));
+    crate::os::startup::report_failure(&message, |_| eprintln!("{message}"));
     std::process::abort()
 }
 

@@ -19,7 +19,7 @@ use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::window::Window;
 
 use crate::atlas::PIXELS;
-use crate::os_startup::StartupTimer;
+use crate::os::startup::StartupTimer;
 use crate::view::calculate_elapsed_us;
 use nak_abi::GpuPrimitive;
 use nak_ui::Theme;

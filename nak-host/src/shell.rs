@@ -21,7 +21,7 @@ use crate::fetch::{LoadPayload, LoadResult, RemoteAddress, WakeProxy};
 use crate::layout::{
     ClipRect, FocusedField, FontAtlas, LayoutSolveResult, LayoutSolver, TextPos, TextSelection,
 };
-use crate::os_startup::{read_clipboard, write_clipboard};
+use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::pages::{HostPage, find_settings_action};
 use crate::renderer::FrameSlot;
 use crate::scroll::{Glide, WheelStep};

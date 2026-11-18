@@ -3,8 +3,8 @@
 use std::env;
 
 use crate::layout::LayoutSolver;
-use crate::os_associations::Registration;
-use crate::os_startup::IS_SMOOTH_SCROLL_SETTABLE;
+use crate::os::associations::Registration;
+use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, SettingsAction, SettingsState};
 use nak_ui::{Style, Tone, Ui, Variant, blend_opaque, id, id_mix, with_alpha};

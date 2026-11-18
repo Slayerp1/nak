@@ -9,8 +9,9 @@ use crate::data_dir::{
     CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX, CRASHES_DIR_NAME, DataDir, FileStamp,
     create_data_dir, format_file_error, update_atomically,
 };
-use crate::os_associations::{Registration, read_registration, register, unregister};
-use crate::os_startup::{IS_SMOOTH_SCROLL_SETTABLE, open_in_shell};
+use crate::os::associations::{Registration, read_registration, register, unregister};
+use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
+use crate::os::files::open_in_shell;
 use crate::scroll::{ScrollPreferences, WheelStep};
 
 const SETTINGS_FILE_NAME: &str = "settings.cfg";

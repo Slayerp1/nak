@@ -8,7 +8,7 @@ use std::path::{self, Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use crate::os_startup::{restrict_dir_to_owner, restrict_file_to_owner};
+use crate::os::files::{restrict_dir_to_owner, restrict_file_to_owner};
 
 pub const DATA_DIR_VARIABLE: &str = "NAK_DATA_DIR";
 pub const CRASHES_DIR_NAME: &str = "crashes";

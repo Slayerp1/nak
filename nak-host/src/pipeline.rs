@@ -17,7 +17,7 @@ use crate::fetch::tests::parse_link;
 use crate::fetch::{LoadPayload, LoadResult, RemoteAddress};
 use crate::layout::tests::PRIMITIVE_CAPACITY;
 use crate::layout::{ClipRect, FontAtlas, LayoutSolveResult, LayoutSolver};
-use crate::os_startup::StartupTimer;
+use crate::os::startup::StartupTimer;
 use crate::renderer::{CLEAR_RGBA, RendererError, VulkanBase, read_validation_message_count};
 use crate::sandbox::test_support::TEST_KEY;
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, NakVerifyError, verify_nak};

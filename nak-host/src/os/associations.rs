@@ -256,7 +256,7 @@ mod os {
     use std::process::Command;
 
     use super::{Registration, compare_registration, read_exe_path};
-    use crate::os_startup::find_data_home;
+    use crate::os::files::find_data_home;
 
     const IGNORES_PATH_CASE: bool = false;
     const APPLICATIONS_DIR: &str = "applications";

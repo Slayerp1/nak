@@ -2327,9 +2327,10 @@ fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_a
         let lit = Paint::new().bg(PAINT_HOVER_BG);
         ui.text(text.id(CARD).hover(lit), "hover only");
         ui.text(text, "plain");
+        ui.tab_pill(TAB, TAB_CLOSE, "tab", 160, false, None);
     });
     solve_painted(&mut solver, NO_POINTER, 0);
-    let points = [1, 3, 5, 6, 7].map(|index| calculate_center(&solver, index));
+    let points = [1, 3, 5, 6, 7, 9, 10].map(|index| calculate_center(&solver, index));
     let found = points.map(|[mouse_x, mouse_y]| {
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let viewport = ClipRect::from_viewport(0, 0, 400, 300);
@@ -2339,7 +2340,7 @@ fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_a
         );
         solved.is_hot_pressable
     });
-    assert_eq!(found, [true, true, true, false, false]);
+    assert_eq!(found, [true, true, true, false, false, false, true]);
 }
 
 // Catches an owner taken as the element itself, which leaves a track with no id dark under the label of its row, an element with no id that lights under another owner, an element with no owner that lights, an active block read past the record when no hover block comes before it, an active paint that shows under the pointer with no press, a baked Style that names no record, a table that takes a record again where an equal one lies after another record, and a paint that names another record than the equal one it found.
@@ -2469,7 +2470,7 @@ fn each_frame_paints_by_its_own_owners_while_the_ids_move_between_its_elements()
     assert_eq!(lit, [PAINT_HOVER_BG; 3]);
 }
 
-// Catches an active tab that changes under the pointer, a button or a toggle with no id that lights with the ancestor that owns it, a pill around its pressed close button that keeps its hover paint, a component that takes the kept paint of another variant or of the other state of a toggle, and a button that keeps the paint of the theme set before it.
+// Catches an active tab that changes under the pointer, a button or a toggle with no id that lights with the ancestor that owns it, a button around a pressed button that keeps its hover paint, an inactive tab that darkens under its pressed close button, a component that takes the kept paint of another variant or of the other state of a toggle, and a button that keeps the paint of the theme set before it.
 #[test]
 fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_with() {
     let mut solver = LayoutSolver::new();
@@ -2477,6 +2478,10 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
     ui.container(Style::new().row().wrap().gap(8).id(ROW), |ui| {
         ui.tab_pill(TAB, TAB_CLOSE, "active", 160, true, None);
         ui.tab_pill(OTHER_TAB, OTHER_TAB_CLOSE, "other", 160, false, None);
+        let frame = ui.style_button(CARD, Variant::Secondary).row().h(40).pad(4);
+        ui.container(frame, |ui| {
+            ui.button(CARD_BUTTON, "in", Variant::Ghost);
+        });
         let off = ui.style_button(0, Variant::Secondary);
         ui.text(off, "off");
         ui.toggle(0, "", false);
@@ -2502,8 +2507,13 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
     ];
     let theme = Theme::MOCHA;
     assert_eq!(hovered_tab.bg_color, theme.surface_hover);
-    assert_eq!(pressed_tab.bg_color, theme.surface_active);
+    assert_eq!(pressed_tab.bg_color, theme.surface_hover);
     assert_eq!(pressed_close.bg_color, theme.surface_active);
+    let [frame, frame_button] = [CARD, CARD_BUTTON].map(|id| find_element(&solver, id));
+    let on_frame_button = calculate_center(&solver, frame_button);
+    let pressed = solve_painted(&mut solver, on_frame_button, CARD_BUTTON);
+    let pressed_frame = find_box(&pressed, solver.get_node_rect(frame));
+    assert_eq!(pressed_frame.bg_color, theme.surface_active);
     let [primary, track_on, track_off, other_primary] = [
         find_element(&solver, PRIMARY_BUTTON),
         find_element(&solver, TOGGLE_ON) + 1,

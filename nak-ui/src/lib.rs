@@ -20,6 +20,7 @@ use nak_abi::{
 pub const BADGE_FONT_SIZE: u16 = 14;
 pub const BADGE_PADDING_X: u16 = 8;
 pub const BUTTON_HEIGHT: u16 = 32;
+pub const ICON_FONT_SIZE: u16 = 20;
 pub const KV_FONT_SIZE: u16 = 16;
 pub const PILL_FONT_SIZE: u16 = 16;
 pub const PILL_MIN_WIDTH: u16 = 2 * PILL_PADDING + PILL_CLOSE_SIZE;
@@ -27,7 +28,6 @@ pub const SELECTION_COLOR: u32 = with_alpha(MOCHA_BLUE, SELECTION_ALPHA);
 pub const U32_DIGITS: usize = 10;
 const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
-const ICON_FONT_SIZE: u16 = 20;
 const TEXT_FIELD_PADDING: u16 = 10;
 const TEXT_FIELD_FONT_SIZE: u16 = 16;
 const TEXT_AREA_PADDING_Y: u16 = 6;
@@ -228,7 +228,7 @@ impl<S: ElementSink> Ui<S> {
         let pill = if active {
             pill.bg(theme.surface).no_paint()
         } else {
-            pill
+            self.bake(pill.hover(Paint::new().bg(theme.surface_hover)))
         };
         let label_color = if active { theme.text } else { theme.text_muted };
         let shows_close = active || width >= PILL_LABEL_MIN_WIDTH;

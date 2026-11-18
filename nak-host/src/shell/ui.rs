@@ -13,8 +13,9 @@ use nak_abi::{
     ICON_SPLIT,
 };
 use nak_ui::{
-    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, PILL_FONT_SIZE, PILL_MIN_WIDTH, Style, Theme,
-    Tone, Ui, Variant, calculate_pill_label_width, id, id_idx, pick_icon_text, with_alpha,
+    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ICON_FONT_SIZE, PILL_FONT_SIZE,
+    PILL_MIN_WIDTH, Style, Theme, Tone, Ui, Variant, calculate_pill_label_width, id, id_idx,
+    pick_icon_text, with_alpha,
 };
 
 pub(super) const BAR_PADDING_X: u16 = 4;
@@ -63,7 +64,6 @@ const MENU_WIDTH: u16 = 160;
 const MENU_PADDING: u16 = 4;
 const MENU_GAP: u16 = 2;
 const MENU_FONT_PX: u16 = 16;
-const MENU_ICON_PX: u16 = 20;
 const MENU_ICON_GAP: u16 = 10;
 const MENU_ITEM_PADDING_X: u16 = 8;
 const WARNING_DOT_PX: u16 = 8;
@@ -501,7 +501,7 @@ fn write_menu_item(
         .pad_xy(MENU_ITEM_PADDING_X, 0)
         .gap(MENU_ICON_GAP);
     ui.container(item, |ui| {
-        let icon_style = Style::new().font(MENU_ICON_PX).text_color(color);
+        let icon_style = Style::new().font(ICON_FONT_SIZE).text_color(color);
         ui.text(icon_style, pick_icon_text(icon));
         let label_style = Style::new().expand_w().font(MENU_FONT_PX).text_color(color);
         ui.text(label_style, label);

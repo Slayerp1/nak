@@ -4,11 +4,14 @@ use std::path::PathBuf;
 use std::process;
 use std::thread;
 
+use super::ui::{
+    BAR_PADDING_X, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX, VIEW_BAR,
+};
 use super::*;
 use crate::atlas::PIXELS;
 use crate::data_dir::tests::TempDir;
 use crate::fetch::{FetchedBody, LoadError, LoadTimings};
-use crate::layout::NodeRect;
+use crate::layout::{NodeRect, measure_text_width};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::test_support::{
@@ -26,6 +29,7 @@ use nak_abi::{
     FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
     LAYOUT_WIDTH_PERMILLE, PRIM_KIND_BOX, PRIM_KIND_ICON_RGBA,
 };
+use nak_ui::{PILL_FONT_SIZE, Theme};
 use winit::event::MouseButton;
 use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home, PageDown, Space};
 

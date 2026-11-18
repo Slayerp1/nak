@@ -20,10 +20,9 @@ use crate::atlas::{Atlas, BakedAtlas};
 use crate::fetch::{LoadPayload, LoadResult, RemoteAddress, WakeProxy};
 use crate::layout::{
     ClipRect, FocusedField, FontAtlas, LayoutSolveResult, LayoutSolver, TextPos, TextSelection,
-    measure_text_width,
 };
 use crate::os_startup::{read_clipboard, write_clipboard};
-use crate::pages::{DISABLED_ALPHA, HostPage, find_settings_action};
+use crate::pages::{HostPage, find_settings_action};
 use crate::renderer::FrameSlot;
 use crate::scroll::{Glide, WheelStep};
 use crate::settings::{CloseLastView, SettingsState};
@@ -36,49 +35,31 @@ use devtools::{
 };
 use nak_abi::{
     FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
-    FrameContext, GpuPrimitive, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD,
-    ICON_SPLIT,
+    FrameContext, GpuPrimitive,
 };
-use nak_ui::{
-    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, PILL_FONT_SIZE, PILL_MIN_WIDTH, Style, Theme,
-    Tone, Ui, Variant, calculate_pill_label_width, id, id_idx, pick_icon_text, with_alpha,
-};
+use nak_ui::{Style, id, id_idx};
 use tab::{MAX_VIEWS, Tab};
+use ui::{
+    ABOUT_CLOSE, ADDRESS_ID_NAME, BAR_RELOAD_ID_NAME, CLOSE, DEVTOOLS, DISMISS_OPEN_ERROR,
+    DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, MENU, MENU_DEVTOOLS, NEW_TAB,
+    NEW_VIEW, OPEN_ABOUT, OPEN_LICENSES, OPEN_SETTINGS, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME,
+    SCROLLBAR_ID_NAME, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, write_about,
+    write_active_border, write_autoscroll_ring, write_cells, write_dividers, write_menu,
+    write_scrollbars, write_window_bar,
+};
 use workers::RenderWorkers;
 
 mod capture;
 mod devtools;
 mod tab;
+mod ui;
 mod workers;
 
 pub const MIN_RENDER_DEADLINE: Duration = Duration::from_micros(1500);
 const BAR_HEIGHT: u16 = 36;
-const BAR_PADDING_X: u16 = 4;
-const BAR_PADDING_Y: u16 = (BAR_HEIGHT - BUTTON_HEIGHT) / 2;
-const BAR_GAP: u16 = 4;
 const REVEAL_ZONE_PX: u16 = BAR_HEIGHT / 2;
 const BAR_REVEAL_DURATION: Duration = Duration::from_millis(2500);
-const TAB_ROW_BUTTONS: u32 = 6;
-const TAB_ROW_GAPS: u32 = 7;
-const PILL_MAX_WIDTH: u32 = 220;
-const NEW_TAB_FONT_PX: u16 = 24;
 const BODY_PADDING: u16 = 8;
-const BANNER_GAP: u16 = 8;
-const DIVIDER_BAND_PX: u16 = 8;
-const DIVIDER_LINE_PX: u16 = 2;
-const SCROLLBAR_BAND_PX: u16 = 14;
-const SCROLLBAR_THUMB_PX: u16 = 6;
-const SCROLLBAR_HOT_THUMB_PX: u16 = 10;
-const SCROLLBAR_REST_ALPHA: u8 = 0x80;
-const ABOUT_WIDTH: u16 = 320;
-const ABOUT_PADDING: u16 = 12;
-const MENU_WIDTH: u16 = 160;
-const MENU_PADDING: u16 = 4;
-const MENU_GAP: u16 = 2;
-const MENU_FONT_PX: u16 = 16;
-const WARNING_DOT_PX: u16 = 8;
-const BAR_DOT_INSET: u16 = 4;
-const MENU_DOT_INSET: u16 = 12;
 const NO_POINTER: i16 = -1;
 const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
 const MULTI_CLICK_DISTANCE_PX: u16 = 4;
@@ -89,8 +70,6 @@ const MAX_AUTO_SCROLL_STEP: Duration = Duration::from_millis(50);
 const AUTOSCROLL_DEADZONE_PX: u16 = 15;
 const AUTOSCROLL_EXPONENT: f64 = 2.2;
 const AUTOSCROLL_SPEED_FACTOR: f64 = 0.02;
-const AUTOSCROLL_RING_PX: u16 = 22;
-const AUTOSCROLL_DOT_PX: u16 = 4;
 const SCROLL_FONT_PX: u16 = 16;
 const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
 const SWIPE_WINDOW: Duration = Duration::from_millis(80);
@@ -99,51 +78,10 @@ const TRACK_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
 const SHELL_PRIMITIVES: usize = 16384;
 const RENDER_DEADLINE_MARGIN: Duration = Duration::from_millis(1);
 const HELD_REPLACE_RATIO: f64 = 1.5;
-const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
-const PILL_TITLE_SEPARATOR: &str = " | ";
-const PILL_TITLE_CUT: &str = "..";
-const TAB_ID_NAME: &str = "tab";
-const TAB_CLOSE_ID_NAME: &str = "tab_close";
-const RELOAD_VIEW_ID_NAME: &str = "reload_view";
-const ADDRESS_ID_NAME: &str = "address";
-const BAR_RELOAD_ID_NAME: &str = "bar_reload";
-const VIEW_CLOSE_ID_NAME: &str = "view_close";
 const SELECT_VIEW_ID_NAME: &str = "select_view";
-const RESUME_ID_NAME: &str = "resume";
-const SCROLLBAR_ID_NAME: &str = "scrollbar";
-const MENU: u64 = id("menu");
-const OPEN_ABOUT: u64 = id("open_about");
-const OPEN_LICENSES: u64 = id("open_licenses");
-const OPEN_SETTINGS: u64 = id("open_settings");
-const MENU_DEVTOOLS: u64 = id("menu_devtools");
-const NEW_TAB: u64 = id("new_tab");
-const NEW_VIEW: u64 = id("new_view");
-const SPLIT: u64 = id("split");
 const PREVIOUS_SPLIT: u64 = id("previous_split");
 const OPEN_IN_NEW_TAB: u64 = id("open_in_new_tab");
 const OPEN_IN_NEW_VIEW: u64 = id("open_in_new_view");
-const DEVTOOLS: u64 = id("devtools");
-const CLOSE: u64 = id("close");
-const DIVIDER_X: u64 = id("divider_x");
-const DIVIDER_Y: u64 = id("divider_y");
-const DIVIDER_X2: u64 = id("divider_x2");
-const DIVIDER_CROSS: u64 = id("divider_cross");
-// @INVARIANT The order follows the divider slots of the Tab, so the index of a band id here is its slot
-const DIVIDERS: [u64; 4] = [DIVIDER_X, DIVIDER_Y, DIVIDER_X2, DIVIDER_CROSS];
-const DISMISS_OPEN_ERROR: u64 = id("dismiss_open_error");
-const ABOUT_CLOSE: u64 = id("about_close");
-// These four ids give the shell hit test a nonzero id over the window bar, the View bars, the menu and the About box, which keeps hover and clicks away from the View underneath, and no code compares them. A banner carries the id the UI builder gives every banner
-const BAR: u64 = id("bar");
-const VIEW_BAR: u64 = id("view_bar");
-const MENU_PANEL: u64 = id("menu_panel");
-const ABOUT_PANEL: u64 = id("about_panel");
-const BAR_STYLE: Style = Style::new()
-    .row()
-    .center_cross()
-    .expand_w()
-    .h(BAR_HEIGHT)
-    .pad_xy(BAR_PADDING_X, BAR_PADDING_Y)
-    .gap(BAR_GAP);
 const EXIT_FRAME: ShellFrame = ShellFrame {
     primitive_count: 0,
     exit_requested: true,
@@ -1542,11 +1480,7 @@ impl Shell {
             Mode::EditingAddress { edit, .. } => Some(edit.get_text()),
             _ => None,
         };
-        let capture_hint_w = self.has_capture().then(|| {
-            measure_text_width(&BakedAtlas, CAPTURE_HINT, BADGE_FONT_SIZE) as u32
-                + 2 * u32::from(BADGE_PADDING_X)
-        });
-        let strip = calculate_tab_strip(window_w, tabs.len(), capture_hint_w);
+        let has_capture = self.has_capture();
         let menu_visible = self.menu_visible;
         let about_visible = self.about_visible;
         let devtools = &self.devtools;
@@ -1562,59 +1496,15 @@ impl Shell {
         let mut ui = self
             .shell_solver
             .begin_host_frame(self.shell_hot_id, clicked_id);
-        let theme = ui.theme;
         ui.container(Style::new().col(), |ui| {
-            let bar = BAR_STYLE.bg(theme.bg).id(BAR);
-            ui.container(bar, |ui| {
-                ui.container(Style::new(), |ui| {
-                    ui.icon_button(MENU, ICON_MENU);
-                    if has_settings_warning {
-                        write_warning_dot(
-                            ui,
-                            Style::new().overlay().anchor_right().pad(BAR_DOT_INSET),
-                        );
-                    }
-                });
-                let strip_style = Style::new()
-                    .row()
-                    .w(strip.width)
-                    .h(BUTTON_HEIGHT)
-                    .gap(BAR_GAP);
-                ui.container(strip_style, |ui| {
-                    for (index, tab) in tabs.iter().enumerate() {
-                        let width = strip.get_pill_width(index);
-                        let is_active = index == active;
-                        let dot_color = pick_trust_color(tab, theme);
-                        let label_width =
-                            calculate_pill_label_width(width, is_active, dot_color.is_some());
-                        let title = fit_pill_title(format_tab_title(tab), label_width);
-                        ui.tab_pill(
-                            id_idx(TAB_ID_NAME, tab.serial),
-                            id_idx(TAB_CLOSE_ID_NAME, tab.serial),
-                            &title,
-                            width,
-                            is_active,
-                            dot_color,
-                        );
-                    }
-                });
-                let new_tab = ui
-                    .style_button(NEW_TAB, Variant::Ghost)
-                    .w(BUTTON_HEIGHT)
-                    .pad(0)
-                    .font(NEW_TAB_FONT_PX);
-                ui.text(new_tab, "+");
-                ui.node(Style::new().expand_w());
-                if capture_hint_w.is_some() {
-                    ui.badge(CAPTURE_HINT, Tone::Info);
-                }
-                let view_count = tab.views.len();
-                write_bar_button(ui, NEW_VIEW, ICON_NEW_VIEW, view_count < MAX_VIEWS);
-                let has_layouts = (2..MAX_VIEWS).contains(&view_count);
-                write_bar_button(ui, SPLIT, ICON_SPLIT, has_layouts);
-                ui.icon_button(DEVTOOLS, ICON_DEVTOOLS);
-                ui.icon_button(CLOSE, ICON_CLOSE);
-            });
+            write_window_bar(
+                ui,
+                tabs,
+                active,
+                window_w,
+                has_capture,
+                has_settings_warning,
+            );
             write_scrollbars(ui, tab, &view_rects, scrolled_view);
             write_cells(
                 ui,
@@ -1653,9 +1543,7 @@ impl Shell {
                 });
             }
             if menu_visible {
-                ui.overlay_at(BAR_PADDING_X.into(), BAR_HEIGHT.into(), |ui| {
-                    write_menu(ui, has_settings_warning);
-                });
+                write_menu(ui, has_settings_warning);
             }
             if let Some(origin) = autoscroll_origin {
                 write_autoscroll_ring(ui, origin);
@@ -2819,88 +2707,6 @@ struct HeldJob {
     job: RenderJob,
 }
 
-struct TabStrip {
-    width: u16,
-    pill_width: u16,
-    wider_pills: usize,
-}
-
-impl TabStrip {
-    fn get_pill_width(&self, index: usize) -> u16 {
-        self.pill_width + u16::from(index < self.wider_pills)
-    }
-}
-
-fn calculate_tab_strip(window_w: u32, tab_count: usize, capture_hint_w: Option<u32>) -> TabStrip {
-    let tab_count = tab_count as u32;
-    let gap = u32::from(BAR_GAP);
-    let fixed = 2 * u32::from(BAR_PADDING_X)
-        + TAB_ROW_BUTTONS * u32::from(BUTTON_HEIGHT)
-        + TAB_ROW_GAPS * gap
-        + capture_hint_w.map_or(0, |width| width + gap);
-    let space = window_w.saturating_sub(fixed);
-    let pills_space = space.saturating_sub((tab_count - 1) * gap);
-    let share = pills_space / tab_count;
-    let pill_width = share.clamp(u32::from(PILL_MIN_WIDTH), PILL_MAX_WIDTH);
-    let wider_pills = if pill_width == share && pill_width < PILL_MAX_WIDTH {
-        pills_space % tab_count
-    } else {
-        0
-    };
-    let width = (tab_count * pill_width + wider_pills + (tab_count - 1) * gap)
-        .min(space)
-        .max(1);
-    TabStrip {
-        width: clamp_to_u16(width),
-        pill_width: clamp_to_u16(pill_width),
-        wider_pills: wider_pills as usize,
-    }
-}
-
-fn format_tab_title(tab: &Tab) -> Cow<'_, str> {
-    if let [view] = tab.views.as_slice() {
-        return view.get_title();
-    }
-    let titles: Vec<_> = tab.views.iter().map(View::get_title).collect();
-    Cow::Owned(format!(
-        "({}) {}",
-        titles.len(),
-        titles.join(PILL_TITLE_SEPARATOR)
-    ))
-}
-
-fn fit_pill_title<'a>(title: Cow<'a, str>, width: u16) -> Cow<'a, str> {
-    let width = i32::from(width);
-    if measure_text_width(&BakedAtlas, &title, PILL_FONT_SIZE) <= width {
-        return title;
-    }
-    let room = width - measure_text_width(&BakedAtlas, PILL_TITLE_CUT, PILL_FONT_SIZE);
-    let end = title
-        .char_indices()
-        .map(|(index, _)| index)
-        .take_while(|&index| {
-            measure_text_width(&BakedAtlas, &title[..index], PILL_FONT_SIZE) <= room
-        })
-        .last()
-        .unwrap_or(0);
-    Cow::Owned(format!("{}{PILL_TITLE_CUT}", title[..end].trim_end()))
-}
-
-fn pick_trust_color(tab: &Tab, theme: &Theme) -> Option<u32> {
-    let all_verified = tab
-        .views
-        .iter()
-        .filter_map(View::get_guest)
-        .filter(|guest| guest.is_remote())
-        .map(Guest::is_verified_by_link)
-        .reduce(|all, verified| all && verified)?;
-    Some(if all_verified {
-        theme.success
-    } else {
-        theme.text_muted
-    })
-}
-
 // A shortcut letter matches the logical key while the layout types ASCII and the physical key only on a layout such as Greek, because KeyCode KeyW sits on the Z of AZERTY
 fn is_letter_key(event: &KeyEvent, letter: &str, code: KeyCode) -> bool {
     match &event.logical_key {
@@ -2928,300 +2734,6 @@ fn is_bar_always_shown(view: &View, always_shows_address_bar: bool) -> bool {
     always_shows_address_bar || view.is_home_page()
 }
 
-fn write_cells(
-    ui: &mut Ui<&mut LayoutSolver>,
-    tab: &Tab,
-    rects: &[ClipRect; 4],
-    edited: Option<&str>,
-    revealed_view: Option<usize>,
-    always_shows_address_bar: bool,
-) {
-    ui.node(Style::new().expand_w().expand_h());
-    for (index, &rect) in rects.iter().enumerate().take(tab.views.len()) {
-        let edited = edited.filter(|_| index == tab.active_view);
-        let is_revealed = revealed_view == Some(index);
-        ui.overlay_at(rect.min_x, rect.min_y, |ui| {
-            write_cell(
-                ui,
-                tab,
-                index,
-                rect,
-                edited,
-                is_revealed,
-                always_shows_address_bar,
-            );
-        });
-    }
-}
-
-fn write_cell(
-    ui: &mut Ui<&mut LayoutSolver>,
-    tab: &Tab,
-    index: usize,
-    rect: ClipRect,
-    edited: Option<&str>,
-    is_revealed: bool,
-    always_shows_address_bar: bool,
-) {
-    let view = &tab.views[index];
-    let banner = view.get_banner();
-    let open_error = tab
-        .open_error
-        .as_deref()
-        .filter(|_| index == tab.active_view);
-    let has_banners = open_error.is_some() || banner.is_some();
-    let shows_bar = is_bar_always_shown(view, always_shows_address_bar)
-        || edited.is_some()
-        || is_revealed
-        || has_banners
-        || view.bar_reveal != BarReveal::None;
-    let cell = Style::new().col().w(rect.get_width()).h(rect.get_height());
-    ui.container(cell, |ui| {
-        if shows_bar {
-            write_view_bar(ui, index, view, edited, tab.views.len() > 1);
-        }
-        if !has_banners {
-            return;
-        }
-        let banners = Style::new()
-            .col()
-            .expand_w()
-            .pad(BODY_PADDING)
-            .gap(BANNER_GAP);
-        ui.container(banners, |ui| {
-            if let Some(text) = open_error {
-                ui.banner(Tone::Danger, text, |ui| {
-                    ui.icon_button(DISMISS_OPEN_ERROR, ICON_CLOSE);
-                });
-            }
-            if let Some(banner) = &banner {
-                ui.banner(banner.tone, &banner.text, |ui| {
-                    let reload = id_idx(RELOAD_VIEW_ID_NAME, index as u32);
-                    ui.button(reload, "Reload", Variant::Secondary);
-                    if banner.tone == Tone::Warning {
-                        let resume = id_idx(RESUME_ID_NAME, index as u32);
-                        ui.button(resume, "Resume", Variant::Secondary);
-                    }
-                });
-            }
-        });
-    });
-}
-
-fn write_view_bar(
-    ui: &mut Ui<&mut LayoutSolver>,
-    index: usize,
-    view: &View,
-    edited: Option<&str>,
-    is_closable: bool,
-) {
-    let theme = ui.theme;
-    let bar = BAR_STYLE.bg(theme.bg).id(VIEW_BAR);
-    let address = view.get_address();
-    ui.container(bar, |ui| {
-        ui.icon_button(id_idx(BAR_RELOAD_ID_NAME, index as u32), ICON_RELOAD);
-        let field = ui.style_text_field(id_idx(ADDRESS_ID_NAME, index as u32));
-        let field = if edited.is_some() {
-            field.border(theme.primary, 1)
-        } else {
-            field
-        };
-        ui.text_field_copy(field, edited.unwrap_or(&address));
-        if let Some(guest) = view.get_guest()
-            && let Some(status) = guest.format_key_status()
-        {
-            ui.badge(&status, guest.pick_key_tone());
-        }
-        if is_closable {
-            ui.icon_button(id_idx(VIEW_CLOSE_ID_NAME, index as u32), ICON_CLOSE);
-        }
-    });
-}
-
-fn write_bar_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, icon: char, is_enabled: bool) {
-    if is_enabled {
-        ui.icon_button(id, icon);
-        return;
-    }
-    let color = with_alpha(ui.theme.text_muted, DISABLED_ALPHA);
-    let disabled = ui.style_icon_button(0).text_color(color);
-    ui.text(disabled, pick_icon_text(icon));
-}
-
-fn write_dividers(ui: &mut Ui<&mut LayoutSolver>, lines: [Option<ClipRect>; 4], highlighted: u64) {
-    let theme = ui.theme;
-    let band_offset = i32::from(DIVIDER_BAND_PX / 2);
-    for (divider, line) in DIVIDERS.into_iter().zip(lines) {
-        let Some(line) = line else {
-            continue;
-        };
-        let line_color = if highlighted == divider || highlighted == DIVIDER_CROSS {
-            theme.primary
-        } else {
-            theme.border
-        };
-        let band = Style::new().center_main().id(divider);
-        if divider == DIVIDER_CROSS {
-            let cross = band.w(DIVIDER_BAND_PX).h(DIVIDER_BAND_PX);
-            ui.overlay_at(line.min_x - band_offset, line.min_y - band_offset, |ui| {
-                ui.node(cross);
-            });
-        } else if line.min_x == line.max_x {
-            let band = band.row().w(DIVIDER_BAND_PX).h(line.get_height());
-            ui.overlay_at(line.min_x - band_offset, line.min_y, |ui| {
-                ui.container(band, |ui| {
-                    let line = Style::new().w(DIVIDER_LINE_PX).expand_h().bg(line_color);
-                    ui.node(line);
-                });
-            });
-        } else {
-            let band = band.col().w(line.get_width()).h(DIVIDER_BAND_PX);
-            ui.overlay_at(line.min_x, line.min_y - band_offset, |ui| {
-                ui.container(band, |ui| {
-                    let line = Style::new().h(DIVIDER_LINE_PX).expand_w().bg(line_color);
-                    ui.node(line);
-                });
-            });
-        }
-    }
-}
-
-fn write_scrollbars(
-    ui: &mut Ui<&mut LayoutSolver>,
-    tab: &Tab,
-    rects: &[ClipRect; 4],
-    highlighted: Option<usize>,
-) {
-    let theme = ui.theme;
-    for (index, (view, &rect)) in tab.views.iter().zip(rects).enumerate() {
-        let Some(thumb) = view.calculate_scroll_thumb() else {
-            continue;
-        };
-        let is_highlighted = highlighted == Some(index);
-        let width = if is_highlighted {
-            SCROLLBAR_HOT_THUMB_PX
-        } else {
-            SCROLLBAR_THUMB_PX
-        };
-        let color = if is_highlighted {
-            theme.text_muted
-        } else {
-            with_alpha(theme.text_muted, SCROLLBAR_REST_ALPHA)
-        };
-        let band_x = rect.max_x - i32::from(SCROLLBAR_BAND_PX);
-        ui.overlay_at(band_x, rect.min_y, |ui| {
-            let band = Style::new()
-                .col()
-                .center_cross()
-                .w(SCROLLBAR_BAND_PX)
-                .h(rect.get_height())
-                .id(id_idx(SCROLLBAR_ID_NAME, index as u32));
-            ui.container(band, |ui| {
-                ui.node(Style::new().h(clamp_to_u16(thumb.offset as u32)));
-                let bar = Style::new()
-                    .w(width)
-                    .h(clamp_to_u16(thumb.length as u32))
-                    .radius(width / 2)
-                    .bg(color);
-                ui.node(bar);
-            });
-        });
-    }
-}
-
-fn write_active_border(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect) {
-    let border = Style::new()
-        .w(rect.get_width())
-        .h(rect.get_height())
-        .border(ui.theme.primary, 1);
-    ui.overlay_at(rect.min_x, rect.min_y, |ui| {
-        ui.node(border);
-    });
-}
-
-fn write_autoscroll_ring(ui: &mut Ui<&mut LayoutSolver>, origin: [i16; 2]) {
-    let color = ui.theme.text;
-    let ring = Style::new()
-        .center_main()
-        .center_cross()
-        .w(AUTOSCROLL_RING_PX)
-        .h(AUTOSCROLL_RING_PX)
-        .radius(AUTOSCROLL_RING_PX / 2)
-        .border(color, 2);
-    let dot = Style::new()
-        .w(AUTOSCROLL_DOT_PX)
-        .h(AUTOSCROLL_DOT_PX)
-        .radius(AUTOSCROLL_DOT_PX / 2)
-        .bg(color);
-    let [x, y] = origin.map(|value| i32::from(value) - i32::from(AUTOSCROLL_RING_PX / 2));
-    ui.overlay_at(x, y, |ui| {
-        ui.container(ring, |ui| {
-            ui.node(dot);
-        });
-    });
-}
-
-fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool) {
-    let panel = ui
-        .style_panel()
-        .col()
-        .w(MENU_WIDTH)
-        .pad(MENU_PADDING)
-        .gap(MENU_GAP)
-        .id(MENU_PANEL);
-    ui.container(panel, |ui| {
-        ui.container(Style::new().col().expand_w(), |ui| {
-            let settings = style_menu_item(ui, OPEN_SETTINGS);
-            ui.text(settings, "Settings");
-            if has_settings_warning {
-                let place = Style::new().overlay().anchor_right().anchor_center_y();
-                write_warning_dot(ui, place.pad_xy(MENU_DOT_INSET, 0));
-            }
-        });
-        let about = style_menu_item(ui, OPEN_ABOUT);
-        ui.text(about, "About");
-        let licenses = style_menu_item(ui, OPEN_LICENSES);
-        ui.text(licenses, "Licenses");
-        let devtools = style_menu_item(ui, MENU_DEVTOOLS);
-        ui.text(devtools, "DevTools");
-    });
-}
-
-fn style_menu_item(ui: &mut Ui<&mut LayoutSolver>, id: u64) -> Style {
-    ui.style_button(id, Variant::Ghost)
-        .expand_w()
-        .font(MENU_FONT_PX)
-}
-
-fn write_warning_dot(ui: &mut Ui<&mut LayoutSolver>, place: Style) {
-    let dot = Style::new()
-        .w(WARNING_DOT_PX)
-        .h(WARNING_DOT_PX)
-        .radius(WARNING_DOT_PX / 2)
-        .bg(ui.theme.pick_tone_color(Tone::Warning));
-    ui.container(place, |ui| {
-        ui.node(dot);
-    });
-}
-
-fn write_about(ui: &mut Ui<&mut LayoutSolver>) {
-    let theme = ui.theme;
-    let panel = ui
-        .style_panel()
-        .row()
-        .center_cross()
-        .overlay()
-        .anchor_center()
-        .w(ABOUT_WIDTH)
-        .pad(ABOUT_PADDING)
-        .id(ABOUT_PANEL);
-    ui.container(panel, |ui| {
-        let heading = Style::new().expand_w().font(16).text_color(theme.text);
-        ui.text(heading, format_args!("nak {}", env!("CARGO_PKG_VERSION")));
-        ui.icon_button(ABOUT_CLOSE, ICON_CLOSE);
-    });
-}
-
 fn calculate_body_rect(window_w: u32, window_h: u32) -> ClipRect {
     let body_h = window_h.saturating_sub(BAR_HEIGHT.into());
     ClipRect::from_viewport(
@@ -3234,10 +2746,6 @@ fn calculate_body_rect(window_w: u32, window_h: u32) -> ClipRect {
 
 fn clamp_to_i32(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
-}
-
-fn clamp_to_u16(value: u32) -> u16 {
-    u16::try_from(value).unwrap_or(u16::MAX)
 }
 
 #[cfg(test)]

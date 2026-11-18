@@ -267,6 +267,10 @@ impl View {
         self.is_redraw_due(u64::MAX)
     }
 
+    pub fn requests_every_frame(&self) -> bool {
+        self.is_running() && self.solver.get_output_flags() & FRAME_OUTPUT_REQUEST_REDRAW != 0
+    }
+
     pub fn is_redraw_due(&self, clock_us: u64) -> bool {
         let redraw_at_us = self.solver.get_redraw_at_us();
         self.is_running()

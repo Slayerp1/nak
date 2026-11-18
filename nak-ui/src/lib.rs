@@ -186,12 +186,17 @@ impl<S: ElementSink> Ui<S> {
     }
 
     pub fn kv_row(&mut self, key: &str, value: impl TextSource) {
+        let color = self.theme.text;
+        self.kv_row_colored(key, value, color);
+    }
+
+    pub fn kv_row_colored(&mut self, key: &str, value: impl TextSource, color: u32) {
         self.write_kv_row(Style::new(), key, |ui| {
             let value_style = Style::new()
                 .wrap()
                 .expand_w()
                 .font(KV_FONT_SIZE)
-                .text_color(ui.theme.text);
+                .text_color(color);
             ui.text(value_style, value);
         });
     }

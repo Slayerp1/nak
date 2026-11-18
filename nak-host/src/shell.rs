@@ -256,6 +256,7 @@ impl Shell {
 
     // @PERF Only a frame that adopted a job sets the deadline, because a frame that drew from the solve cache has almost no rest and would hand a guest with a heavy solve a deadline it misses every second frame
     pub fn update_render_deadline(&mut self, frame_us: f64, gpu_us: f64, refresh_period: Duration) {
+        self.devtools.refresh_period = Some(refresh_period);
         if !self.has_adopted_job || self.render_deadline.is_none() {
             return;
         }

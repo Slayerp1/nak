@@ -14,7 +14,7 @@ use nak_abi::{
     LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WIDTH_PERMILLE,
     LAYOUT_WRAP, UiElement,
 };
-use nak_ui::{KV_FONT_SIZE, Style, Ui, Variant, id, with_alpha};
+use nak_ui::{KV_FONT_SIZE, Style, Tone, Ui, Variant, id, with_alpha};
 
 pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
     DevToolsTab::Performance,
@@ -36,6 +36,9 @@ const PRESENT_BUTTON_PADDING: u16 = 8;
 const GAUGE_HEIGHT: u16 = 8;
 const INSPECTOR_CONTENT_ALPHA: u8 = 0x55;
 const INSPECTOR_PADDING_ALPHA: u8 = 0x44;
+const FRAME_SUCCESS_PERIOD_SHARE: f64 = 0.75;
+const FPS_SUCCESS_RATE_SHARE: f64 = 0.95;
+const FPS_WARNING_RATE_SHARE: f64 = 0.75;
 const ELEMENT_BYTES: u64 = size_of::<UiElement>() as u64;
 #[rustfmt::skip]
 const LAYOUT_FLAG_NAMES: [LayoutFlagName; 16] = [
@@ -76,6 +79,7 @@ pub(super) struct DevTools {
     pub(super) name_of_gpu: String,
     pub(super) driver_info: String,
     pub(super) timing_window: TimingWindow,
+    pub(super) refresh_period: Option<Duration>,
 }
 
 impl DevTools {
@@ -89,6 +93,7 @@ impl DevTools {
             name_of_gpu: String::new(),
             driver_info: String::new(),
             timing_window: TimingWindow::default(),
+            refresh_period: None,
         }
     }
 
@@ -345,15 +350,28 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
     write_us_row(ui, "shell", shown.shell_us);
     write_us_row(ui, "record+submit", shown.record_submit_us);
     write_us_row(ui, "gpu", shown.gpu_us);
-    ui.kv_row(
+    let theme = ui.theme;
+    let refresh_period = devtools.refresh_period;
+    let frame_color = refresh_period.map_or(theme.text, |period| {
+        theme.pick_tone_color(pick_frame_tone(timing_window.shown_frame_max_us, period))
+    });
+    ui.kv_row_colored(
         "frame",
         format_args!(
             "{:.1}, max {:.1} {MICROSECONDS}",
             shown.frame_us, timing_window.shown_frame_max_us
         ),
+        frame_color,
     );
     match timing_window.shown_fps {
-        Some(fps) => ui.kv_row("fps", format_args!("{fps:.1}")),
+        Some(fps) => {
+            let fps_color = refresh_period
+                .filter(|_| view.requests_every_frame())
+                .map_or(theme.text, |period| {
+                    theme.pick_tone_color(pick_fps_tone(fps, period))
+                });
+            ui.kv_row_colored("fps", format_args!("{fps:.1}"), fps_color);
+        }
         None => ui.kv_row("fps", "1 frame"),
     }
     write_us_row(ui, "wait", shown.wait_us);
@@ -571,6 +589,28 @@ fn write_kb_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, bytes: u64) {
     ui.kv_row(key, format_args!("{} KB", bytes.div_ceil(1024)));
 }
 
+fn pick_frame_tone(frame_max_us: f64, refresh_period: Duration) -> Tone {
+    let period_us = refresh_period.as_secs_f64() * 1e6;
+    if frame_max_us <= period_us * FRAME_SUCCESS_PERIOD_SHARE {
+        Tone::Success
+    } else if frame_max_us <= period_us {
+        Tone::Warning
+    } else {
+        Tone::Danger
+    }
+}
+
+fn pick_fps_tone(fps: f64, refresh_period: Duration) -> Tone {
+    let refresh_rate = 1.0 / refresh_period.as_secs_f64();
+    if fps >= refresh_rate * FPS_SUCCESS_RATE_SHARE {
+        Tone::Success
+    } else if fps >= refresh_rate * FPS_WARNING_RATE_SHARE {
+        Tone::Warning
+    } else {
+        Tone::Danger
+    }
+}
+
 fn format_layout_flags(flags: u32) -> String {
     let capacity = LAYOUT_FLAG_NAMES
         .iter()
@@ -736,6 +776,45 @@ mod tests {
             window.shown,
             frame(100.0, 5_000_000, MAX_FRAME_INSTRUCTIONS)
         );
+    }
+
+    // Catches a frame or fps tone on the wrong side of its limit, limits that ignore the refresh period, and 140 fps on a 144 Hz screen shown as missed frames.
+    #[test]
+    fn the_frame_and_fps_tones_follow_the_refresh_period_of_the_screen() {
+        let at_60_hz = Duration::from_nanos(16_666_667);
+        let at_144_hz = Duration::from_nanos(6_944_444);
+        let frames = [
+            (12_400.0, at_60_hz, Tone::Success),
+            (12_600.0, at_60_hz, Tone::Warning),
+            (16_600.0, at_60_hz, Tone::Warning),
+            (16_700.0, at_60_hz, Tone::Danger),
+            (5_200.0, at_144_hz, Tone::Success),
+            (5_300.0, at_144_hz, Tone::Warning),
+            (6_900.0, at_144_hz, Tone::Warning),
+            (7_000.0, at_144_hz, Tone::Danger),
+        ];
+        for (frame_max_us, period, tone) in frames {
+            assert!(
+                pick_frame_tone(frame_max_us, period) == tone,
+                "a frame of {frame_max_us} us at {period:?}"
+            );
+        }
+        let rates = [
+            (57.5, at_60_hz, Tone::Success),
+            (56.5, at_60_hz, Tone::Warning),
+            (45.5, at_60_hz, Tone::Warning),
+            (44.5, at_60_hz, Tone::Danger),
+            (140.0, at_144_hz, Tone::Success),
+            (136.0, at_144_hz, Tone::Warning),
+            (108.5, at_144_hz, Tone::Warning),
+            (107.5, at_144_hz, Tone::Danger),
+        ];
+        for (fps, period, tone) in rates {
+            assert!(
+                pick_fps_tone(fps, period) == tone,
+                "{fps} fps at {period:?}"
+            );
+        }
     }
 
     fn build_window_timings(

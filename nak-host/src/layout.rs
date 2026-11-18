@@ -2136,8 +2136,7 @@ fn find_nearest_char_boundary(
     let target_26_6 = i64::from(x) * 64;
     let mut pen_x_26_6 = 0i64;
     for (index, ch) in text.char_indices() {
-        let phase = ((pen_x_26_6 >> 4) & 3) as u8;
-        let next_pen = pen_x_26_6 + atlas.glyph_metrics(ch, font_size, phase).advance_26_6 as i64;
+        let next_pen = pen_x_26_6 + atlas.glyph_metrics(ch, font_size, 0).advance_26_6 as i64;
         let is_before = if picks_glyph_cell {
             target_26_6 < next_pen
         } else {
@@ -2380,9 +2379,9 @@ fn count_text_lines(
     lines
 }
 
-// @INVARIANT: Passes 1, 3, and 4 all use `for_each_text_line` with the identical `26.6` fixed-point
-// advance accumulator (`(pen_x_26_6 + 63) >> 6`) so subpixel advances (`0.25 px`, `0.50 px`, `0.75 px`)
-// never cause Pass 4 glyph positions to diverge from Pass 1/3 box widths or line-break points.
+// @INVARIANT Passes 1, 3 and 4 all measure text through `for_each_text_line` with one `26.6` fixed point pen
+// rounded up by `(pen + 63) >> 6`, so subpixel advances never move a Pass 4 glyph off the widths and line breaks
+// of Passes 1 and 3. The four subpixel phases of a glyph share one advance, so every walk reads the advance of phase 0
 fn for_each_text_line<'a>(
     text: &'a str,
     font_size: u16,
@@ -2391,81 +2390,85 @@ fn for_each_text_line<'a>(
     atlas: &impl FontAtlas,
     mut on_line: impl FnMut(&'a str, i64, usize) -> ControlFlow<()>,
 ) {
+    let advance_26_6 = |ch: char| atlas.glyph_metrics(ch, font_size, 0).advance_26_6 as i64;
     let mut para_offset = 0usize;
     for para in text.split('\n') {
-        let current_para_offset = para_offset;
+        let para_start = para_offset;
         para_offset += para.len() + 1;
         let Some(limit_px) = max_width_px else {
-            let mut pen_x_26_6 = 0i64;
-            if need_width {
-                for ch in para.chars() {
-                    let phase = ((pen_x_26_6 >> 4) & 3) as u8;
-                    pen_x_26_6 += atlas.glyph_metrics(ch, font_size, phase).advance_26_6 as i64;
-                }
-            }
-            if on_line(para, (pen_x_26_6 + 63) >> 6, current_para_offset).is_break() {
+            let pen_26_6 = if need_width {
+                para.chars().map(advance_26_6).sum()
+            } else {
+                0
+            };
+            if on_line(para, (pen_26_6 + 63) >> 6, para_start).is_break() {
                 return;
             }
             continue;
         };
 
         if para.is_empty() {
-            if on_line("", 0, current_para_offset).is_break() {
+            if on_line("", 0, para_start).is_break() {
                 return;
             }
             continue;
         }
 
-        let limit_px = limit_px.max(1);
+        let limit_26_6 = limit_px.max(1).saturating_mul(64);
+        let bytes = para.as_bytes();
+        let mut cur = 0usize;
         let mut line_start = 0usize;
-        while line_start < para.len() {
-            let rem = &para[line_start..];
-            let mut line_pen_26_6 = 0i64;
-            let mut last_break_trim_end: Option<(usize, i64)> = None;
-            let mut last_break_next_start: usize = 0;
-            let mut prev_was_space = false;
-            let mut split_at: Option<(usize, i64, usize)> = None;
-
-            for (byte_idx, ch) in rem.char_indices() {
-                let ch_len = ch.len_utf8();
-                let phase = ((line_pen_26_6 >> 4) & 3) as u8;
-                let adv = atlas.glyph_metrics(ch, font_size, phase).advance_26_6 as i64;
-                let next_pen = line_pen_26_6 + adv;
-                let next_px = (next_pen + 63) >> 6;
-
-                if byte_idx > 0 && next_px > limit_px {
-                    if let Some((trim_end, trim_pen)) = last_break_trim_end {
-                        split_at = Some((trim_end, (trim_pen + 63) >> 6, last_break_next_start));
-                    } else {
-                        split_at = Some((byte_idx, (line_pen_26_6 + 63) >> 6, byte_idx));
-                    }
-                    break;
+        let mut pen_26_6 = 0i64;
+        let mut word_start = 0usize;
+        let mut word_start_pen_26_6 = 0i64;
+        let mut last_break: Option<(usize, i64)> = None;
+        while cur < bytes.len() {
+            let byte = bytes[cur];
+            if byte.is_ascii_graphic() {
+                let adv = advance_26_6(char::from(byte));
+                if pen_26_6 + adv <= limit_26_6 {
+                    pen_26_6 += adv;
+                    cur += 1;
+                    continue;
                 }
-
-                if ch == ' ' {
-                    if !prev_was_space {
-                        last_break_trim_end = Some((byte_idx, line_pen_26_6));
-                    }
-                    last_break_next_start = byte_idx + ch_len;
-                    prev_was_space = true;
-                } else {
-                    prev_was_space = false;
-                }
-                line_pen_26_6 = next_pen;
             }
-
-            let line_offset = current_para_offset + line_start;
-            if let Some((emit_end, width_px, next_start)) = split_at {
-                if on_line(&rem[..emit_end], width_px, line_offset).is_break() {
-                    return;
-                }
-                line_start += next_start;
+            let ch = if byte.is_ascii() {
+                char::from(byte)
             } else {
-                if on_line(rem, (line_pen_26_6 + 63) >> 6, line_offset).is_break() {
-                    return;
+                para[cur..].chars().next().unwrap_or_default()
+            };
+            let adv = advance_26_6(ch);
+            if cur > line_start && pen_26_6 + adv > limit_26_6 {
+                if let Some((trim_end, trim_pen)) = last_break.take() {
+                    let line = &para[line_start..trim_end];
+                    if on_line(line, (trim_pen + 63) >> 6, para_start + line_start).is_break() {
+                        return;
+                    }
+                    line_start = word_start;
+                    pen_26_6 -= word_start_pen_26_6;
                 }
-                break;
+                if cur > line_start && pen_26_6 + adv > limit_26_6 {
+                    let line = &para[line_start..cur];
+                    if on_line(line, (pen_26_6 + 63) >> 6, para_start + line_start).is_break() {
+                        return;
+                    }
+                    line_start = cur;
+                    pen_26_6 = 0;
+                }
             }
+            if ch == ' ' {
+                if last_break.is_none() || cur > word_start {
+                    last_break = Some((cur, pen_26_6));
+                }
+                word_start = cur + 1;
+                word_start_pen_26_6 = pen_26_6 + adv;
+            }
+            pen_26_6 += adv;
+            cur += ch.len_utf8();
+        }
+        let line = &para[line_start..];
+        if on_line(line, (pen_26_6 + 63) >> 6, para_start + line_start).is_break() {
+            return;
         }
     }
 }

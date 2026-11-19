@@ -56,7 +56,9 @@ pub const BADGE_PADDING_X: u16 = 8;
 pub const BUTTON_FONT_SIZE: u16 = 16;
 /// The height of `Ui::button`, `Ui::icon_button`, `Ui::selectable_pill`, `Ui::tab_pill` and `Ui::text_field`, in pixels. An icon button is as wide as it is tall.
 pub const BUTTON_HEIGHT: u16 = 32;
-/// The alpha out of 255 that a disabled button or toggle draws its colors with.
+/// The width and the height of the box of a checkbox, in pixels.
+pub const CHECKBOX_SIZE: u16 = 18;
+/// The alpha out of 255 that a disabled button, toggle or checkbox draws its colors with.
 pub const DISABLED_ALPHA: u8 = 0x60;
 /// The font size of the icon of `Ui::icon_button` and `Ui::banner`, in pixels.
 pub const ICON_FONT_SIZE: u16 = 20;
@@ -79,7 +81,6 @@ pub const U32_DIGITS: usize = 10;
 const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 const BADGE_HEIGHT: u16 = 26;
-const CHECKBOX_SIZE: u16 = 18;
 const CHECKBOX_RADIUS: u16 = 4;
 const CHECK_MARK_FONT_SIZE: u16 = 16;
 const TEXT_FIELD_PADDING: u16 = 10;
@@ -440,6 +441,11 @@ impl<S: ElementSink> Ui<S> {
         self.element(Style::new().expand_w().h(1).bg(self.theme.border));
     }
 
+    /// Writes an empty element that takes the free width of a row, pushing the siblings after it to the end of the row.
+    pub fn spacer(&mut self) {
+        self.element(Style::new().expand_w());
+    }
+
     /// Writes a backdrop over all of its parent with the id `backdrop_id`, and a panel `width` pixels wide centered on it that holds the elements `children` writes. A guest writes it as the last child of the root, so it covers the page and lies above the rest.
     /// Clicking the backdrop triggers `backdrop_id`. The panel has the id `child_id(backdrop_id, 1)`, so a press inside it clicks neither.
     pub fn modal(
@@ -477,7 +483,7 @@ impl<S: ElementSink> Ui<S> {
         self.write_toggle(id, label, on)
     }
 
-    /// Writes a box 18 pixels square, filled and with a check mark when `checked`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips its state on `clicked`. An `id` of 0 writes a disabled checkbox.
+    /// Writes a box `CHECKBOX_SIZE` pixels square, filled and with a check mark when `checked`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips its state on `clicked`. An `id` of 0 writes a disabled checkbox.
     /// The box takes the colors and the hover of the switch of `toggle`, and an empty `label` writes the box with nothing beside it.
     pub fn checkbox(&mut self, id: u64, label: impl TextSource, checked: bool) -> Response {
         let label = self.write_label(label);

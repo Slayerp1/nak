@@ -41,10 +41,10 @@ pub use nak_abi::{
     TextBufferRef,
 };
 pub use nak_ui::{
-    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, DISABLED_ALPHA, Ext,
-    ICON_FONT_SIZE, IntoStyle, KV_FONT_SIZE, PILL_GROUP_SPACING, Paint, Response, Style,
-    TOGGLE_HEIGHT, TOGGLE_WIDTH, TextSource, Theme, Tone, Variant, blend_opaque, child_id, id,
-    item_id, pick_icon_text, premultiply, with_alpha,
+    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, CHECKBOX_SIZE,
+    DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, KV_FONT_SIZE, PILL_GROUP_SPACING, Paint,
+    Response, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextSource, Theme, Tone, Variant, blend_opaque,
+    child_id, id, item_id, pick_icon_text, premultiply, with_alpha,
 };
 
 #[doc(hidden)]

@@ -537,7 +537,7 @@ fn write_frame_gauge(
                 .h(GAUGE_HEIGHT)
                 .bg(theme.primary),
         );
-        ui.element(Style::new().expand_w());
+        ui.spacer();
         ui.element(
             Style::new()
                 .w_permille(tail_permille as u16)

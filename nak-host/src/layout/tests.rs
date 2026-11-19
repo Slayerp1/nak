@@ -9,7 +9,8 @@ use crate::measure::measure;
 use crate::sandbox::test_support::test_header;
 use nak_abi::{FRAME_ELEMENTS_OFFSET, NakHeader, SectionLayout};
 use nak_ui::{
-    DISABLED_ALPHA, IntoStyle, Paint, Style, Theme, Tone, Variant, id, item_id, with_alpha,
+    CHECKBOX_SIZE, DISABLED_ALPHA, IntoStyle, Paint, Style, Theme, Tone, Variant, id, item_id,
+    with_alpha,
 };
 
 const MEASURED_FRAMES: u64 = 100;
@@ -2731,6 +2732,70 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
     assert_eq!(solve_at(beside), (vec![lit_card, button], true));
     let mut ui = solver.begin_host_frame(DISABLED_ID, 0);
     assert!(!ui.is_hovered(DISABLED_ID));
+}
+
+// Catches a spacer that sets expand_h or draws a primitive or leaves free width before the trailing sibling, and a checkbox whose empty label adds a gap or whose unchecked state draws a glyph or whose disabled form loses DISABLED_ID or its enabled size.
+#[test]
+fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().expand_w().gap(8), |ui| {
+        ui.container(Style::new().row().expand_w().gap(8), |ui| {
+            ui.checkbox(TOGGLE_OFF, "", false);
+            ui.spacer();
+            ui.checkbox(TOGGLE_ON, "Done", true);
+        });
+        ui.checkbox(0, "Done", true);
+    });
+    let elements = solver.elements();
+    let spacer_index = 4;
+    assert_eq!(elements[spacer_index].layout_flags, LAYOUT_EXPAND_W);
+    let [bare, enabled, disabled] = [
+        find_element(&solver, TOGGLE_OFF),
+        find_element(&solver, TOGGLE_ON),
+        9,
+    ];
+    assert_eq!(elements[disabled].id, DISABLED_ID);
+    assert_eq!(elements[disabled].ext_idx(), 0);
+    let fade = |color| with_alpha(color, DISABLED_ALPHA);
+    let theme = Theme::MOCHA;
+    assert_eq!(
+        [
+            elements[disabled + 1].bg_color,
+            elements[disabled + 2].text_color,
+            elements[disabled + 3].text_color,
+        ],
+        [
+            fade(theme.primary),
+            fade(theme.on_primary),
+            fade(theme.text_muted),
+        ]
+    );
+    let atlas = DeterministicAtlas;
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    for view_w in [400, 280] {
+        let viewport = ClipRect::from_viewport(0, 0, view_w, 200);
+        let solved = solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
+        let box_size = i32::from(CHECKBOX_SIZE);
+        let bare_rect = solver.get_node_rect(bare);
+        assert_eq!([bare_rect.w, bare_rect.h], [box_size, box_size]);
+        let enabled_rect = solver.get_node_rect(enabled);
+        let disabled_rect = solver.get_node_rect(disabled);
+        assert_eq!(
+            [enabled_rect.w, enabled_rect.h],
+            [disabled_rect.w, disabled_rect.h]
+        );
+        assert_eq!(enabled_rect.x + enabled_rect.w, view_w);
+        assert_eq!(
+            solver.get_node_rect(spacer_index).w,
+            view_w - box_size - enabled_rect.w - 16
+        );
+        // Three checkbox boxes plus two check marks plus eight glyph primitives for the two "Done" labels, and zero primitives from the spacer or the unchecked mark.
+        assert_eq!(solved.emitted_primitives, 13);
+    }
+    let tight = ClipRect::from_viewport(0, 0, 40, 200);
+    solver.solve(tight, 0, -1, -1, 0, None, None, &atlas, &mut prims);
+    assert_eq!(solver.get_node_rect(spacer_index).w, 0);
 }
 
 // Catches a hover walk that tests only the element under the pointer for `DISABLED_ID`, so a control with an id inside a disabled container hands the id of the container to the guest as a hover and lights the card past it.

@@ -170,7 +170,7 @@ fn is_shown(section: u32, wanted: u32) -> bool {
 
 fn write_bar(ui: &mut Ui, section: u32) {
     let theme = ui.theme;
-    ui.container(Style::new().row().center_cross().gap(8), |ui| {
+    ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
         ui.text(Style::new().font(20).text_color(theme.text), "Showcase");
         ui.badge(VERSION, Tone::Info);
         ui.container(ui.style_pill_group(), |ui| {
@@ -179,6 +179,7 @@ fn write_bar(ui: &mut Ui, section: u32) {
                 ui.selectable_pill(item_id(SECTION_ID_NAME, index), label, index == section);
             }
         });
+        ui.spacer();
         ui.button(OPEN_MODAL, "Open Modal", Variant::Primary);
     });
 }

@@ -123,7 +123,7 @@ pub(super) fn write_window_bar(
             }
         });
         ui.icon_button(NEW_TAB, ICON_PLUS);
-        ui.element(Style::new().expand_w());
+        ui.spacer();
         if has_capture {
             ui.badge(CAPTURE_HINT, Tone::Info);
         }

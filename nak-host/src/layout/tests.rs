@@ -8,7 +8,9 @@ use crate::atlas::{Atlas, PIXELS};
 use crate::measure::measure;
 use crate::sandbox::test_support::test_header;
 use nak_abi::{FRAME_ELEMENTS_OFFSET, NakHeader, SectionLayout};
-use nak_ui::{IntoStyle, Paint, Style, Theme, Tone, Variant, id, id_idx};
+use nak_ui::{
+    DISABLED_ALPHA, IntoStyle, Paint, Style, Theme, Tone, Variant, id, id_idx, with_alpha,
+};
 
 const MEASURED_FRAMES: u64 = 100;
 const MEASURED_TEXT_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789";
@@ -2407,7 +2409,7 @@ fn each_frame_paints_by_its_own_owners_while_the_ids_move_between_its_elements()
     assert_eq!(lit, [PAINT_HOVER_BG; 3]);
 }
 
-// Catches an active tab that changes under the pointer, a button or a toggle with no id that lights with the ancestor that owns it, a button around a pressed button that keeps its hover paint, an inactive tab that darkens under its pressed close button, a component that takes the kept paint of another variant or of the other state of a toggle, and a button that keeps the paint of the theme set before it.
+// Catches an active tab that changes under the pointer, a button around a pressed button that keeps its hover paint, an inactive tab that darkens under its pressed close button, a component that takes the kept paint of another variant or of the other state of a toggle, and a button that keeps the paint of the theme set before it.
 #[test]
 fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_with() {
     let mut solver = LayoutSolver::new();
@@ -2419,9 +2421,6 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
         ui.container(frame, |ui| {
             ui.button(CARD_BUTTON, "in", Variant::Ghost);
         });
-        let off = ui.style_button(0, Variant::Secondary);
-        ui.text(off, "off");
-        ui.toggle(0, "", false);
         ui.button(PRIMARY_BUTTON, "go", Variant::Primary);
         ui.toggle(TOGGLE_ON, "", true);
         ui.toggle(TOGGLE_OFF, "", false);
@@ -2469,6 +2468,151 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
         OTHER_THEME.primary_hover,
     ];
     assert_eq!(hover_bgs, expected);
+}
+
+// Catches a button or a toggle with an id of 0 that keeps the id 0 its ancestor owns, names a record, keeps the colors of the enabled control or fades another color, changes its size when it turns off, and a component with an id that changes with it.
+#[test]
+fn a_component_with_an_id_of_0_is_disabled_in_the_faded_colors_of_its_state_at_its_enabled_size() {
+    let fade = |color| with_alpha(color, DISABLED_ALPHA);
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().gap(8).id(ROW), |ui| {
+        for variant in [Variant::Primary, Variant::Secondary, Variant::Ghost] {
+            ui.button(CARD_BUTTON, "go", variant);
+            ui.button(0, "go", variant);
+        }
+        for on in [false, true] {
+            ui.toggle(TOGGLE_ON, "Live", on);
+            ui.toggle(0, "Live", on);
+        }
+    });
+    solve_painted(&mut solver, NO_POINTER, 0);
+    let elements = solver.elements();
+    let collect_indices = |is_wanted: fn(&UiElement) -> bool| -> Vec<usize> {
+        (0..elements.len())
+            .filter(|&index| is_wanted(&elements[index]))
+            .collect()
+    };
+    assert_eq!(
+        collect_indices(|elem| elem.id == DISABLED_ID),
+        [2, 4, 6, 11, 19]
+    );
+    assert_eq!(
+        collect_indices(|elem| elem.get_ext_idx() != 0),
+        [1, 3, 5, 8, 16]
+    );
+    let read_colors = |index: usize| {
+        let elem = elements[index];
+        [elem.bg_color, elem.text_color, elem.border_color]
+    };
+    let read_toggle_colors = |row: usize| {
+        let [track, knob, label] = [row + 1, row + 2, row + 3].map(|index| elements[index]);
+        [track.bg_color, knob.bg_color, label.text_color]
+    };
+    let Theme {
+        primary,
+        on_primary,
+        surface,
+        surface_hover,
+        text,
+        text_muted,
+        border,
+        ..
+    } = Theme::MOCHA;
+    assert_eq!(read_colors(1), [primary, on_primary, 0]);
+    assert_eq!(read_colors(2), [fade(primary), fade(on_primary), 0]);
+    assert_eq!(read_colors(3), [surface, text, border]);
+    assert_eq!(
+        read_colors(4),
+        [fade(surface), fade(text_muted), fade(border)]
+    );
+    assert_eq!(read_colors(5), [0, text, 0]);
+    assert_eq!(read_colors(6), [0, fade(text_muted), 0]);
+    assert_eq!(read_toggle_colors(7), [surface_hover, text, text]);
+    assert_eq!(
+        read_toggle_colors(11),
+        [fade(surface_hover), fade(text), fade(text_muted)]
+    );
+    assert_eq!(read_toggle_colors(15), [primary, on_primary, text]);
+    assert_eq!(
+        read_toggle_colors(19),
+        [fade(primary), fade(on_primary), fade(text_muted)]
+    );
+    for [enabled, disabled] in [[1, 2], [3, 4], [5, 6], [7, 11], [15, 19]] {
+        let [enabled, disabled] = [enabled, disabled].map(|index| solver.get_node_rect(index));
+        assert_eq!([enabled.w, enabled.h], [disabled.w, disabled.h]);
+    }
+}
+
+// Catches a disabled button that lights the card around it, shows the card as pressable, hands its own id or the ids of its ancestors to the guest as a hover, or hit tests as the card, and a card that stops lighting beside it.
+#[test]
+fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_beside_it() {
+    let lit = Paint::new().border(PAINT_BORDER, 2);
+    let pressed = Paint::new().bg(PAINT_ACTIVE_BG);
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().pad(8), |ui| {
+        let card = Style::new().row().pad(8).gap(8).bg(PAINT_REST_BG).id(CARD);
+        ui.container(card.hover(lit).active(pressed), |ui| {
+            ui.button(0, "off", Variant::Secondary);
+            ui.text(Style::new().font(14).text_color(HOST_TEXT_COLOR), "beside");
+        });
+    });
+    let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
+    let [on_button, beside] = [2, 3].map(|index| calculate_center(&solver, index));
+    let [mouse_x, mouse_y] = on_button;
+    assert_eq!(solver.hit_test(mouse_x, mouse_y), DISABLED_ID);
+    assert_eq!(
+        solver.find_hover_ids(mouse_x, mouse_y),
+        [0; FRAME_HOVER_IDS]
+    );
+    let [card, button] = rest[..] else {
+        panic!("two boxes, {rest:?}");
+    };
+    let lit_card = GpuPrimitive {
+        border_color: PAINT_BORDER,
+        border_width: 2.0,
+        ..card
+    };
+    let mut solve_at = |[mouse_x, mouse_y]: [i32; 2]| {
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let viewport = ClipRect::from_viewport(0, 0, 400, 300);
+        let atlas = DeterministicAtlas;
+        let solved = solver.solve(
+            viewport, 0, mouse_x, mouse_y, 0, None, None, &atlas, &mut prims,
+        );
+        let boxes = collect_boxes(&prims[..solved.emitted_primitives]);
+        (boxes, solved.is_hot_pressable)
+    };
+    assert_eq!(solve_at(on_button), (rest.clone(), false));
+    assert_eq!(solve_at(beside), (vec![lit_card, button], true));
+}
+
+// Catches a hover walk that tests only the element under the pointer for `DISABLED_ID`, so a control with an id inside a disabled container hands the id of the container to the guest as a hover and lights the card past it.
+#[test]
+fn a_disabled_container_hides_itself_and_the_card_past_it_from_the_hover_of_a_control_inside_it() {
+    let lit = Paint::new().border(PAINT_BORDER, 2);
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().pad(8), |ui| {
+        let card = Style::new().row().pad(8).bg(PAINT_REST_BG).id(CARD);
+        ui.container(card.hover(lit), |ui| {
+            let off = ui.style_button(0, Variant::Ghost).h(60).pad(8);
+            ui.container(off, |ui| {
+                ui.button(CARD_BUTTON, "on", Variant::Secondary);
+            });
+        });
+    });
+    let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
+    let [mouse_x, mouse_y] = calculate_center(&solver, 3);
+    assert_eq!(solver.hit_test(mouse_x, mouse_y), CARD_BUTTON);
+    let mut hover_ids = [0; FRAME_HOVER_IDS];
+    hover_ids[0] = CARD_BUTTON;
+    assert_eq!(solver.find_hover_ids(mouse_x, mouse_y), hover_ids);
+    let lit_boxes = collect_boxes(&solve_painted(&mut solver, [mouse_x, mouse_y], 0));
+    assert_eq!(lit_boxes.len(), rest.len());
+    assert_eq!(lit_boxes[0], rest[0]);
+    assert_ne!(lit_boxes.last(), rest.last());
 }
 
 // Catches a builder that resets the parts set before it, a bound written into the other half of its word or into another word, a merge that drops a paint block or a bound of its base, mixes a new bound with the one of its base or keeps a block that `Paint::NONE` removed, a record left with no component, a Style with nothing new that names another record than its base, and buttons with one sized style that write their record twice.

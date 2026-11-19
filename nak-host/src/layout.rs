@@ -11,7 +11,7 @@ use core::ops::{ControlFlow, Range};
 use crate::sandbox::GuestArena;
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
+    ANCHOR_RIGHT, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
     EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
     EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
     EXT_SIZING_BLOCK_WORDS, FRAME_HOVER_IDS, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive,
@@ -776,7 +776,7 @@ impl LayoutSolver {
             .map_or(0, |index| self.frame.elements[index].id)
     }
 
-    /// The id under the pointer and then the ids of its ancestors that have one, nearest first, with 0 in the slots left.
+    /// The id under the pointer and then the ids of its ancestors that have one, nearest first, with 0 in the slots left. The walk ends at a disabled control, so one under the pointer gives all zeros, and one above the pointer leaves itself and the ancestors past it out.
     pub fn find_hover_ids(&self, mouse_x: i32, mouse_y: i32) -> [u64; FRAME_HOVER_IDS] {
         let mut hover_ids = [0; FRAME_HOVER_IDS];
         let Some(mut index) = self.find_hot_index(mouse_x, mouse_y) else {
@@ -785,6 +785,9 @@ impl LayoutSolver {
         let mut count = 0;
         loop {
             let elem = &self.frame.elements[index];
+            if elem.id == DISABLED_ID {
+                return hover_ids;
+            }
             if elem.id != 0 {
                 hover_ids[count] = elem.id;
                 count += 1;
@@ -2379,11 +2382,15 @@ impl LayoutSolver {
     }
 
     // @INVARIANT The walk climbs to lower indices, so the chain falls and the paint finds an owner on it by a binary search
+    // @INVARIANT The walk ends at a disabled control. Under the pointer it leaves the chain empty, so the card around it stays at rest and shows no Pointer, and above the pointer it cuts off the ancestors past it
     fn collect_hover_chain(&mut self, hot_index: usize) {
         self.hover_chain.clear();
         let mut index = hot_index;
         loop {
             let elem = &self.frame.elements[index];
+            if elem.id == DISABLED_ID {
+                return;
+            }
             if elem.id != 0 {
                 self.hover_chain.push(index as u32);
             }
@@ -2821,10 +2828,12 @@ fn read_size_bounds(ext_words: &[u32], elem: &UiElement) -> SizeBounds {
 }
 
 // @SECURITY The header sits 4-byte aligned in .data + .bss or the heap, the sections that outlive the frame, a capacity near u32::MAX fails the checked sum, and only the first len bytes are returned
+// @INVARIANT No field has `DISABLED_ID`, so the focused field never has the id that every disabled control answers for
 fn read_text_input<'a>(arena: &GuestArena<'a>, elem: &UiElement) -> Option<&'a [u8]> {
     let capacity = elem.text_len;
     let is_rgba = (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0;
-    if elem.id == 0 || is_rgba || capacity == 0 || (elem.text_offset & 3) != 0 {
+    let has_field_id = elem.id != 0 && elem.id != DISABLED_ID;
+    if !has_field_id || is_rgba || capacity == 0 || (elem.text_offset & 3) != 0 {
         return None;
     }
     let field_bytes = capacity.checked_add(TEXT_INPUT_HEADER_BYTES as u32)?;

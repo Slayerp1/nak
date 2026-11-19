@@ -34,8 +34,8 @@ use devtools::{
     write_inspector_boxes,
 };
 use nak_abi::{
-    FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
-    FrameContext, GpuPrimitive,
+    DISABLED_ID, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED,
+    FRAME_INPUT_TEXT_SUBMITTED, FrameContext, GpuPrimitive,
 };
 use nak_ui::{Style, id, id_idx};
 use tab::{MAX_VIEWS, Tab};
@@ -1655,6 +1655,9 @@ impl Shell {
             self.start_scrollbar_drag(view_index, now);
             return;
         }
+        if shell_hot_id == DISABLED_ID {
+            return;
+        }
         if shell_hot_id == 0 {
             self.press_view(unit);
             return;
@@ -1692,6 +1695,10 @@ impl Shell {
             self.solve_view_hit_test(index);
             let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
             let clicked_id = self.get_view(index).hit_test(mouse_x, mouse_y);
+            // A disabled control takes the press once the View is active, so no click, no pressed paint, no change of focus and no new selection follow
+            if clicked_id == DISABLED_ID {
+                return;
+            }
             if self.get_view(index).is_settings_page()
                 && let Some(action) = find_settings_action(clicked_id)
             {

@@ -10,9 +10,9 @@ use crate::sandbox::RenderFuel;
 use crate::view::{FrameTimings, View};
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, GpuPrimitive, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY,
-    LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_WIDTH_PERMILLE,
-    LAYOUT_WRAP, UiElement,
+    ANCHOR_RIGHT, DISABLED_ID, GpuPrimitive, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW,
+    LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, UiElement,
 };
 use nak_ui::{KV_FONT_SIZE, Style, Tone, Ui, Variant, id, with_alpha};
 
@@ -468,8 +468,10 @@ fn write_elements_rows(
     ui.kv_row("gap", format_args!("{}", element.gap));
     ui.kv_row("font", format_args!("{}", element.font_size));
     ui.kv_row("text", format_args!("{} B", element.text_len));
-    if element.id != 0 {
-        ui.kv_row("id", format_args!("{:016x}", element.id));
+    match element.id {
+        0 => {}
+        DISABLED_ID => ui.kv_row("id", "disabled"),
+        id => ui.kv_row("id", format_args!("{id:016x}")),
     }
 }
 

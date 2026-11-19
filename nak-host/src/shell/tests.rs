@@ -15,8 +15,9 @@ use crate::layout::{NodeRect, measure_text_width};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::test_support::{
-    TEST_KEY, build_field_steps_image, build_panic_image, build_timed_redraw_image,
-    counted_loop_image, counted_output_loop_image, signed_image, test_header,
+    TEST_KEY, build_field_steps_image, build_panic_image, build_static_frame_image,
+    build_timed_redraw_image, counted_loop_image, counted_output_loop_image, signed_image,
+    test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences};
@@ -26,8 +27,9 @@ use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructio
 use nak_abi::{
     FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU,
     FRAME_BUTTON_NEXT_WEAPON, FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_USE,
-    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
-    LAYOUT_WIDTH_PERMILLE, PRIM_KIND_BOX, PRIM_KIND_ICON_RGBA,
+    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, LAYOUT_COL,
+    LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, PRIM_KIND_BOX, PRIM_KIND_ICON_RGBA,
+    UiElement,
 };
 use nak_ui::{PILL_FONT_SIZE, Theme};
 use winit::event::MouseButton;
@@ -57,6 +59,8 @@ const CACHE_IDLE_FRAMES: usize = 5;
 const TELEMETRY_SECTION: u64 = id_idx("section", 2);
 const STEP_FIELD: u64 = id("step_field");
 const NEXT_STEP_FIELD: u64 = id("next_step_field");
+const CARD: u64 = id("card");
+const STATIC_FIELD: u64 = id("static_field");
 const SMOOTH_SCROLL: ScrollPreferences = ScrollPreferences {
     is_smooth: true,
     wheel_step: WheelStep::Lines(DEFAULT_WHEEL_LINES),
@@ -1725,6 +1729,70 @@ fn a_press_before_the_frame_that_follows_an_enter_reaches_the_field_under_the_po
     assert_eq!(focused.map(|field| field.id), Some(second));
     buffers.draw(&mut shell);
     assert_eq!(read_frame_clicked_id(&shell), second);
+}
+
+// Catches a press on a disabled control that clicks it or the card around it, paints it as pressed or takes the focus from a field, a press beside it that stops clicking the card, and a press on a disabled button of the bar that clicks it or reaches the View.
+#[test]
+fn a_press_on_a_disabled_control_clicks_nothing_and_a_press_beside_it_clicks_its_card() {
+    let files = GuestFiles::write("disabled_press", 1);
+    let mut shell = open_disabled_card(&files);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, STATIC_FIELD);
+    let view = shell.get_view(0);
+    let [disabled, beside] = [2, 3].map(|index| view.get_solver().get_node_rect(index));
+    let [x, y] = [disabled.x + disabled.w / 2, disabled.y + disabled.h / 2];
+    assert_eq!(view.hit_test(x, y), DISABLED_ID);
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    let input = &shell.get_view(0).input;
+    assert_eq!((input.pending_click, input.pressed_id), (None, 0));
+    assert_eq!(
+        input.field_edit.as_ref().map(|field| field.id),
+        Some(STATIC_FIELD)
+    );
+    release_left(&mut shell);
+    let [x, y] = [beside.x + beside.w / 2, beside.y + beside.h / 2];
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    let input = &shell.get_view(0).input;
+    assert_eq!((input.pending_click, input.pressed_id), (Some(CARD), CARD));
+    release_left(&mut shell);
+    buffers.draw(&mut shell);
+    let split = find_shell_rect(&shell, DISABLED_ID).expect("one pane leaves Split disabled");
+    let [x, y] = [split.x + split.w / 2, split.y + split.h / 2];
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    assert_eq!(
+        (shell.input.clicked_shell_id, shell.input.pressed_shell_id),
+        (0, 0)
+    );
+    let input = &shell.get_view(0).input;
+    assert_eq!((input.pending_click, input.pressed_id), (None, 0));
+}
+
+// Catches an Elements tab that prints the id of a disabled control as a hex number.
+#[test]
+fn the_elements_tab_reads_disabled_for_the_id_of_a_disabled_control() {
+    let files = GuestFiles::write("disabled_inspected", 1);
+    let mut shell = open_disabled_card(&files);
+    shell.apply_shell_action(DEVTOOLS, 1280, 800);
+    shell.apply_shell_action(DevToolsTab::Elements.get_id(), 1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let view = shell.get_view(0);
+    let disabled = view.get_solver().get_node_rect(2);
+    let [x, y] = [disabled.x + disabled.w / 2, disabled.y + disabled.h / 2];
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    buffers.draw(&mut shell);
+    let solver = &shell.shell_solver;
+    let key = (0..solver.elements().len())
+        .position(|index| solver.get_element_text(index) == "id")
+        .expect("the Elements tab shows an id row");
+    assert_eq!(solver.get_element_text(key + 1), "disabled");
 }
 
 // Catches a failed drop on another pane that carries the text typed for the active pane into the bar of the pane under the pointer.
@@ -3714,6 +3782,48 @@ fn open_timed_redraw_guest(
     shell.started = Instant::now() + CLOCK_MARGIN;
     shell.render_opening_frame(1280, 800);
     buffers.draw(&mut shell);
+    shell
+}
+
+fn open_disabled_card(files: &GuestFiles) -> Shell {
+    let block = UiElement {
+        parent_idx: 1,
+        width: 80,
+        height: 32,
+        ..UiElement::default()
+    };
+    let frame = [
+        UiElement {
+            parent_idx: u32::MAX,
+            layout_flags: LAYOUT_COL,
+            padding: [100, 8, 8, 8],
+            gap: 8,
+            ..UiElement::default()
+        },
+        UiElement {
+            id: CARD,
+            parent_idx: 0,
+            layout_flags: LAYOUT_ROW,
+            padding: [8; 4],
+            gap: 8,
+            ..UiElement::default()
+        },
+        UiElement {
+            id: DISABLED_ID,
+            ..block
+        },
+        block,
+        UiElement {
+            id: STATIC_FIELD,
+            parent_idx: 0,
+            layout_flags: LAYOUT_TEXT_INPUT,
+            width: 200,
+            ..block
+        },
+    ];
+    fs::write(&files.paths[0], build_static_frame_image(&frame)).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.render_opening_frame(1280, 800);
     shell
 }
 

@@ -6,7 +6,6 @@ use super::tab::{MAX_VIEWS, Tab};
 use super::{BAR_HEIGHT, BODY_PADDING, is_bar_always_shown};
 use crate::atlas::BakedAtlas;
 use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
-use crate::pages::DISABLED_ALPHA;
 use crate::view::{BarReveal, Guest, View};
 use nak_abi::{
     ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SETTINGS,
@@ -136,9 +135,12 @@ pub(super) fn write_window_bar(
             ui.badge(CAPTURE_HINT, Tone::Info);
         }
         let view_count = tabs[active].views.len();
-        write_bar_button(ui, NEW_VIEW, ICON_NEW_VIEW, view_count < MAX_VIEWS);
+        ui.icon_button(
+            if view_count < MAX_VIEWS { NEW_VIEW } else { 0 },
+            ICON_NEW_VIEW,
+        );
         let has_layouts = (2..MAX_VIEWS).contains(&view_count);
-        write_bar_button(ui, SPLIT, ICON_SPLIT, has_layouts);
+        ui.icon_button(if has_layouts { SPLIT } else { 0 }, ICON_SPLIT);
         ui.icon_button(DEVTOOLS, ICON_DEVTOOLS);
         ui.icon_button(CLOSE, ICON_CLOSE);
     });
@@ -474,16 +476,6 @@ fn write_view_bar(
             ui.icon_button(id_idx(VIEW_CLOSE_ID_NAME, index as u32), ICON_CLOSE);
         }
     });
-}
-
-fn write_bar_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, icon: char, is_enabled: bool) {
-    if is_enabled {
-        ui.icon_button(id, icon);
-        return;
-    }
-    let color = with_alpha(ui.theme.text_muted, DISABLED_ALPHA);
-    let disabled = ui.style_icon_button(0).text_color(color);
-    ui.text(disabled, pick_icon_text(icon));
 }
 
 fn write_menu_item(

@@ -8,10 +8,9 @@ use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, SettingsAction, SettingsState};
 use nak_abi::RELEASE_DATE;
-use nak_ui::{Style, Tone, Ui, Variant, blend_opaque, id, id_mix, with_alpha};
+use nak_ui::{Style, Tone, Ui, Variant, id, id_mix};
 
 pub const ABOUT_SCHEME: &str = "about:";
-pub const DISABLED_ALPHA: u8 = 0x60;
 const HOME_ADDRESS: &str = "about:home";
 const LICENSES_ADDRESS: &str = "about:licenses";
 const SETTINGS_ADDRESS: &str = "about:settings";
@@ -31,7 +30,6 @@ const SECTION_GAP: u16 = 36;
 const HEADING_GAP: u16 = 12;
 const HEADING_INDENT: u16 = 4;
 const CARD_RADIUS: u16 = 12;
-const CARD_BG_ALPHA: u8 = 0x80;
 const SETTING_PADDING_X: u16 = 20;
 const SETTING_PADDING_Y: u16 = 14;
 const SETTING_COLUMN_GAP: u16 = 24;
@@ -527,7 +525,7 @@ fn write_section(
             .expand_w()
             .pad(1)
             .radius(CARD_RADIUS)
-            .bg(blend_opaque(theme.surface, theme.bg, CARD_BG_ALPHA))
+            .bg(theme.card)
             .border(theme.surface_hover, 1);
         ui.container(card, settings);
     });
@@ -619,7 +617,9 @@ fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
 }
 
 fn write_step_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, sign: &str, is_enabled: bool) {
-    let style = pick_button_style(ui, id, Variant::Ghost, is_enabled)
+    let id = if is_enabled { id } else { 0 };
+    let style = ui
+        .style_button(id, Variant::Ghost)
         .w(STEP_BUTTON_WIDTH)
         .h(STEP_BUTTON_HEIGHT)
         .pad(0)
@@ -629,22 +629,9 @@ fn write_step_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, sign: &str, is_ena
 }
 
 fn write_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, label: &str, is_enabled: bool) {
-    let style = pick_button_style(ui, id, Variant::Secondary, is_enabled);
+    let id = if is_enabled { id } else { 0 };
+    let style = ui.style_button(id, Variant::Secondary);
     ui.text(style.font(BODY_FONT_PX), label);
-}
-
-fn pick_button_style(
-    ui: &mut Ui<&mut LayoutSolver>,
-    id: u64,
-    variant: Variant,
-    is_enabled: bool,
-) -> Style {
-    if is_enabled {
-        ui.style_button(id, variant)
-    } else {
-        let color = with_alpha(ui.theme.text_muted, DISABLED_ALPHA);
-        ui.style_button(0, variant).text_color(color)
-    }
 }
 
 #[cfg(test)]

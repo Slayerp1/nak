@@ -7,7 +7,7 @@ use core::fmt;
 
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
+    ANCHOR_RIGHT, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
     EXT_HOVER_PAINT, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
     EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
     EXT_SIZING_BLOCK_WORDS, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
@@ -21,6 +21,7 @@ use nak_abi::{
 pub const BADGE_FONT_SIZE: u16 = 14;
 pub const BADGE_PADDING_X: u16 = 8;
 pub const BUTTON_HEIGHT: u16 = 32;
+pub const DISABLED_ALPHA: u8 = 0x60;
 pub const ICON_FONT_SIZE: u16 = 20;
 pub const KV_FONT_SIZE: u16 = 16;
 pub const PILL_FONT_SIZE: u16 = 16;
@@ -53,6 +54,7 @@ const SELECTION_ALPHA: u8 = 0x55;
 const PANEL_RADIUS: u16 = 8;
 const TRANSPARENT: u32 = 0x0000_0000;
 const MOCHA_CRUST: u32 = 0x1111_1BFF;
+const MOCHA_MANTLE: u32 = 0x1818_25FF;
 const MOCHA_BASE: u32 = 0x1E1E_2EFF;
 const MOCHA_SURFACE0: u32 = 0x3132_44FF;
 const MOCHA_SURFACE1: u32 = 0x4547_5AFF;
@@ -76,6 +78,14 @@ const PAINT_FIELDS: u32 = EXT_PAINT_BG
     | EXT_PAINT_RADIUS
     | EXT_PAINT_BORDER_WIDTH
     | EXT_PAINT_SHADOW;
+const BUTTON_STYLE: Style = Style::new()
+    .center_main()
+    .center_cross()
+    .no_select()
+    .h(BUTTON_HEIGHT)
+    .pad_xy(12, 0)
+    .font(14)
+    .radius(6);
 const _: () = assert!(size_of::<Style>() == size_of::<UiElement>());
 
 /// `style_button`, `style_badge` and `style_panel` return a widget `Style` ready to adjust and pass to `text` or `container`, and copying `ui.theme` into a local lets a child closure read colors while borrowing `ui`.
@@ -407,19 +417,25 @@ impl<S: ElementSink> Ui<S> {
 
     pub fn toggle(&mut self, id: u64, label: &str, on: bool) -> Response {
         let theme = self.theme;
-        let [track_bg, hover_bg, active_bg] = if on {
-            [theme.primary, theme.primary_hover, theme.primary_active]
+        let (row_id, ext_idx, [track_bg, knob_bg, label_color]) = if id == 0 {
+            (DISABLED_ID, 0, pick_disabled_toggle_colors(theme, on))
         } else {
-            [theme.surface_hover, theme.surface_active, theme.border]
+            let [track_bg, knob_bg, hover_bg, active_bg] = pick_toggle_colors(theme, on);
+            let slot = if on {
+                TOGGLE_ON_PAINT
+            } else {
+                TOGGLE_OFF_PAINT
+            };
+            let hover = Paint::new().bg(hover_bg);
+            let ext_idx = self.declare_component_paint(slot, hover, Paint::new().bg(active_bg));
+            (id, ext_idx, [track_bg, knob_bg, theme.text])
         };
-        let slot = if on {
-            TOGGLE_ON_PAINT
-        } else {
-            TOGGLE_OFF_PAINT
-        };
-        let hover = Paint::new().bg(hover_bg);
-        let ext_idx = self.declare_component_paint(id, slot, hover, Paint::new().bg(active_bg));
-        let row = Style::new().row().center_cross().gap(8).no_select().id(id);
+        let row = Style::new()
+            .row()
+            .center_cross()
+            .gap(8)
+            .no_select()
+            .id(row_id);
         self.container(row, |ui| {
             let track = Style::new()
                 .w(40)
@@ -434,16 +450,12 @@ impl<S: ElementSink> Ui<S> {
                     .anchor_center_y()
                     .w(16)
                     .h(16)
-                    .radius(8);
-                let knob = if on {
-                    knob.anchor_right().bg(theme.on_primary)
-                } else {
-                    knob.bg(theme.text)
-                };
-                ui.node(knob);
+                    .radius(8)
+                    .bg(knob_bg);
+                ui.node(if on { knob.anchor_right() } else { knob });
             });
             if !label.is_empty() {
-                ui.text(Style::new().font(16).text_color(theme.text), label);
+                ui.text(Style::new().font(16).text_color(label_color), label);
             }
         })
     }
@@ -482,9 +494,13 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// For a button of another size, `let style = ui.style_button(id, variant).h(24).pad_xy(8, 0).font(12)` and then `ui.text(style, label)`.
-    /// The Host paints the hover and the pressed `bg` of the variant. With an `id` of 0 the button has neither, and `.hover(Paint::NONE)` and `.active(Paint::NONE)` remove them from a button with another `bg`.
+    /// The Host paints the hover and the pressed `bg` of the variant, and `.hover(Paint::NONE)` and `.active(Paint::NONE)` remove them from a button with another `bg`.
+    /// An `id` of 0 gives a disabled button of the same size in the colors of its variant at `DISABLED_ALPHA`. The Host shows no hover, no pressed paint and no `Pointer` over it, and a press on it clicks nothing, the card around it included.
     pub fn style_button(&mut self, id: u64, variant: Variant) -> Style {
         let theme = self.theme;
+        if id == 0 {
+            return style_disabled_button(theme, variant);
+        }
         let [rest_bg, hover_bg, active_bg] = match variant {
             Variant::Primary => [theme.primary, theme.primary_hover, theme.primary_active],
             Variant::Secondary => [theme.surface, theme.surface_hover, theme.surface_active],
@@ -495,18 +511,8 @@ impl<S: ElementSink> Ui<S> {
             Variant::Secondary | Variant::Ghost => SURFACE_PAINT,
         };
         let hover = Paint::new().bg(hover_bg);
-        let ext_idx = self.declare_component_paint(id, slot, hover, Paint::new().bg(active_bg));
-        let style = Style::new()
-            .center_main()
-            .center_cross()
-            .no_select()
-            .id(id)
-            .h(BUTTON_HEIGHT)
-            .pad_xy(12, 0)
-            .font(14)
-            .radius(6)
-            .bg(rest_bg)
-            .ext(ext_idx);
+        let ext_idx = self.declare_component_paint(slot, hover, Paint::new().bg(active_bg));
+        let style = BUTTON_STYLE.id(id).bg(rest_bg).ext(ext_idx);
         match variant {
             Variant::Primary => style.text_color(theme.on_primary),
             Variant::Secondary => style.text_color(theme.text).border(theme.border, 1),
@@ -681,18 +687,8 @@ impl<S: ElementSink> Ui<S> {
 
     // @PERF The paint of a component is written at the first element of a frame that needs it and every later one takes it with one load, so a frame with no button and no toggle keeps an empty ext table
     // @INVARIANT A guest that sets another theme between two components gets the paints of that theme, because the kept indices belong to the theme they were written for
-    // @INVARIANT An element with no id lights with the ancestor that owns it, so a component with no id names no paint and stays at rest
     #[inline(always)]
-    fn declare_component_paint(
-        &mut self,
-        id: u64,
-        slot: usize,
-        hover: Paint,
-        active: Paint,
-    ) -> u32 {
-        if id == 0 {
-            return 0;
-        }
+    fn declare_component_paint(&mut self, slot: usize, hover: Paint, active: Paint) -> u32 {
         let has_theme = core::ptr::eq(self.theme, self.painted_theme);
         let ext_idx = self.component_paints[slot];
         if has_theme && ext_idx != 0 {
@@ -1220,6 +1216,7 @@ pub struct Response {
 
 pub struct Theme {
     pub bg: u32,
+    pub card: u32,
     pub surface: u32,
     pub surface_hover: u32,
     pub surface_active: u32,
@@ -1238,6 +1235,7 @@ pub struct Theme {
 impl Theme {
     pub const MOCHA: Self = Self {
         bg: MOCHA_CRUST,
+        card: MOCHA_MANTLE,
         surface: MOCHA_BASE,
         surface_hover: MOCHA_SURFACE0,
         surface_active: MOCHA_SURFACE1,
@@ -1429,6 +1427,49 @@ fn merge_bounds(base: u32, min: u16, max: u16) -> u32 {
         base & 0xFFFF_0000
     };
     min | max
+}
+
+const fn style_disabled_button(theme: &Theme, variant: Variant) -> Style {
+    let style = BUTTON_STYLE.id(DISABLED_ID);
+    match variant {
+        Variant::Primary => style
+            .bg(with_alpha(theme.primary, DISABLED_ALPHA))
+            .text_color(with_alpha(theme.on_primary, DISABLED_ALPHA)),
+        Variant::Secondary => style
+            .bg(with_alpha(theme.surface, DISABLED_ALPHA))
+            .text_color(with_alpha(theme.text_muted, DISABLED_ALPHA))
+            .border(with_alpha(theme.border, DISABLED_ALPHA), 1),
+        Variant::Ghost => style
+            .bg(TRANSPARENT)
+            .text_color(with_alpha(theme.text_muted, DISABLED_ALPHA)),
+    }
+}
+
+const fn pick_toggle_colors(theme: &Theme, on: bool) -> [u32; 4] {
+    if on {
+        [
+            theme.primary,
+            theme.on_primary,
+            theme.primary_hover,
+            theme.primary_active,
+        ]
+    } else {
+        [
+            theme.surface_hover,
+            theme.text,
+            theme.surface_active,
+            theme.border,
+        ]
+    }
+}
+
+const fn pick_disabled_toggle_colors(theme: &Theme, on: bool) -> [u32; 3] {
+    let [track_bg, knob_bg, _, _] = pick_toggle_colors(theme, on);
+    [
+        with_alpha(track_bg, DISABLED_ALPHA),
+        with_alpha(knob_bg, DISABLED_ALPHA),
+        with_alpha(theme.text_muted, DISABLED_ALPHA),
+    ]
 }
 
 const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {

@@ -21,6 +21,7 @@ use nak_abi::{
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
 const FIELD_STEPS_FLAG: i32 = 28;
 const FIELD_STEPS_TABLE: usize = 32;
+const STATIC_FIELD_BYTES: usize = 16;
 
 // Mini `rv32im` assembler, cross-checked against LLVM golden words in `interpreter::tests`.
 pub(crate) const ZERO: usize = 0;
@@ -222,6 +223,52 @@ pub(crate) fn build_field_steps_image(rows: [[u64; 3]; 2]) -> Vec<u8> {
         .iter()
         .flat_map(|word| word.to_le_bytes())
         .collect();
+    signed_image(header, &[code, data].concat())
+}
+
+/// A guest whose `render()` copies `elements` from `.data` into its frame, with every text input of them on one empty buffer at the start of `.data`.
+pub(crate) fn build_static_frame_image(elements: &[UiElement]) -> Vec<u8> {
+    let words = size_of_val(elements) / 4;
+    assert!(
+        FRAME_ELEMENTS_OFFSET as usize + 4 * words <= 2048,
+        "one SW holds a 12-bit signed offset"
+    );
+    let element_count = offset_of!(FrameContext, element_count) as i32;
+    let assemble = |data_offset: u32| {
+        let copy = (0..words as i32).flat_map(|word| {
+            let source = STATIC_FIELD_BYTES as i32 + 4 * word;
+            let target = FRAME_ELEMENTS_OFFSET as i32 + 4 * word;
+            [i(LW, T2, T0, source), s(SW, A0, T2, target)]
+        });
+        li(T0, data_offset)
+            .into_iter()
+            .chain(copy)
+            .chain([
+                i(ADDI, T2, ZERO, elements.len() as i32),
+                s(SW, A0, T2, element_count),
+                ret(),
+            ])
+            .collect::<Vec<u32>>()
+    };
+    let data_size = (STATIC_FIELD_BYTES + words * 4) as u32;
+    let header = test_header((assemble(0).len() * 4) as u32, 0, data_size);
+    let layout = SectionLayout::from_header(&header).unwrap();
+    let frame: Vec<UiElement> = elements
+        .iter()
+        .map(|&element| match element.layout_flags & LAYOUT_TEXT_INPUT {
+            0 => element,
+            _ => UiElement {
+                text_offset: layout.data_offset,
+                text_len: (STATIC_FIELD_BYTES - 4) as u32,
+                ..element
+            },
+        })
+        .collect();
+    let code: Vec<u8> = assemble(layout.data_offset)
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let data = [&[0u8; STATIC_FIELD_BYTES][..], bytemuck::cast_slice(&frame)].concat();
     signed_image(header, &[code, data].concat())
 }
 

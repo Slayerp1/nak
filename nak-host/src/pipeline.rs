@@ -32,14 +32,14 @@ use crate::view::{
     FrameTimings, View, ViewError, calculate_hot_frame_instructions, create_instance,
 };
 use nak_abi::{
-    ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
-    EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_PAINT_BG, EXT_SIZING, FRAME_ELEMENTS_OFFSET,
-    FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive,
-    HeaderError, LAYOUT_COL, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT,
-    LAYOUT_WRAP, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, NAK_ABI_VERSION, NakHeader,
-    NakManifestSection, OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
-    PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_BYTES, UiElement, WireRequest, WireResponse,
-    count_ext_record_words,
+    ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, DISABLED_ID, EXT_ACTIVE_PAINT,
+    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_PAINT_BG, EXT_SIZING,
+    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
+    GpuPrimitive, HeaderError, LAYOUT_COL, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW,
+    LAYOUT_TEXT_INPUT, LAYOUT_WRAP, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, NAK_ABI_VERSION,
+    NakHeader, NakManifestSection, OS_PAGE_BYTES, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
+    PRIM_KIND_ICON_RGBA, PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_BYTES, UiElement,
+    WireRequest, WireResponse, count_ext_record_words,
 };
 use nak_ui::U32_DIGITS;
 
@@ -765,6 +765,15 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         field("text input in the frame tail", frame_end - 16, 8, 16),
         field("text input past .data and .bss", l.data_offset + 48, 16, 0),
         field("text input that wraps u32", l.data_offset, u32::MAX - 3, 0),
+        row(
+            "text input with the id of a disabled control",
+            &[UiElement {
+                id: DISABLED_ID,
+                ..input(l.data_offset, 8)
+            }],
+            0,
+            invalid_field.clone(),
+        ),
         HostileImage::new(
             "text input longer than its capacity",
             image(&frame(&[input(l.data_offset + 16, 8)], 0), long_text),

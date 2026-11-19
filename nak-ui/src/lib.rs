@@ -461,16 +461,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     pub fn selectable_pill(&mut self, id: u64, label: &str, selected: bool) -> Response {
-        let variant = if selected {
-            Variant::Primary
-        } else {
-            Variant::Ghost
-        };
-        let style = self
-            .style_button(id, variant)
-            .pad_xy(SELECTABLE_PILL_PADDING_X, 0)
-            .radius(SELECTABLE_PILL_RADIUS)
-            .font(KV_FONT_SIZE);
+        let style = self.style_selectable_pill(id, selected);
         self.text(style, label)
     }
 
@@ -559,6 +550,19 @@ impl<S: ElementSink> Ui<S> {
             .radius(PILL_GROUP_RADIUS)
             .bg(self.theme.bg)
             .border(self.theme.surface_active, 1)
+    }
+
+    /// For pills that fill the lines of a group too narrow for them, `let style = ui.style_selectable_pill(id, selected).expand_w()` and then `ui.text(style, label)`.
+    pub fn style_selectable_pill(&mut self, id: u64, selected: bool) -> Style {
+        let variant = if selected {
+            Variant::Primary
+        } else {
+            Variant::Ghost
+        };
+        self.style_button(id, variant)
+            .pad_xy(SELECTABLE_PILL_PADDING_X, 0)
+            .radius(SELECTABLE_PILL_RADIUS)
+            .font(KV_FONT_SIZE)
     }
 
     /// A field fills the width of its row and takes no width from its text, and its text sits on one line centered in its height.

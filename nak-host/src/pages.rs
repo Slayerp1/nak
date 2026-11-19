@@ -8,7 +8,7 @@ use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, SettingsAction, SettingsState};
 use nak_abi::RELEASE_DATE;
-use nak_ui::{Style, Tone, Ui, Variant, id, id_mix};
+use nak_ui::{Ext, Style, Tone, Ui, Variant, id, id_mix};
 
 pub const ABOUT_SCHEME: &str = "about:";
 const HOME_ADDRESS: &str = "about:home";
@@ -26,6 +26,7 @@ const GROUP_WIDTH: u16 = 432;
 const GROUP_GAP: u16 = 16;
 const LICENSE_GAP: u16 = 12;
 const SETTINGS_PADDING_Y: u16 = 40;
+const SETTINGS_MAX_WIDTH: u16 = 720;
 const SECTION_GAP: u16 = 36;
 const HEADING_GAP: u16 = 12;
 const HEADING_INDENT: u16 = 4;
@@ -33,6 +34,8 @@ const CARD_RADIUS: u16 = 12;
 const SETTING_PADDING_X: u16 = 20;
 const SETTING_PADDING_Y: u16 = 14;
 const SETTING_COLUMN_GAP: u16 = 24;
+const SETTING_MIN_HEIGHT: u16 = 68;
+const SETTING_TEXT_MIN_WIDTH: u16 = 230;
 const LABEL_GAP: u16 = 3;
 const CONTROL_GAP: u16 = 8;
 const STEPPER_RADIUS: u16 = 8;
@@ -69,6 +72,17 @@ const OPEN_CRASH_REPORTS: u64 = id("settings_open_crash_reports");
 const OPEN_DATA_DIR: u64 = id("settings_open_data_dir");
 const RESET_TO_DEFAULTS: u64 = id("settings_reset_to_defaults");
 const SELECTED_OPTION: u64 = id("settings_selected_option");
+const SETTING_ROW: Style<Ext> = Style::new()
+    .row()
+    .center_cross()
+    .expand_w()
+    .pad_xy(SETTING_PADDING_X, SETTING_PADDING_Y)
+    .min_h(SETTING_MIN_HEIGHT);
+const SETTING_TEXT: Style<Ext> = Style::new()
+    .col()
+    .expand_w()
+    .gap(LABEL_GAP)
+    .min_w(SETTING_TEXT_MIN_WIDTH);
 #[rustfmt::skip]
 const SHORTCUT_GROUPS: [ShortcutGroup; 4] = [
     ShortcutGroup {
@@ -215,6 +229,12 @@ struct Choice {
     is_selected: bool,
 }
 
+#[derive(Copy, Clone)]
+struct SettingStyles {
+    row: Style,
+    text: Style,
+}
+
 fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
     let theme = ui.theme;
     let page = Style::new()
@@ -303,26 +323,39 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
         .center_cross()
         .pad_xy(PAGE_PADDING, SETTINGS_PADDING_Y)
         .bg(theme.surface);
+    let column = Style::new()
+        .col()
+        .expand_w()
+        .gap(SECTION_GAP)
+        .max_w(SETTINGS_MAX_WIDTH);
+    let styles = SettingStyles {
+        row: ui.bake(SETTING_ROW),
+        text: ui.bake(SETTING_TEXT),
+    };
     ui.container(page, |ui| {
-        ui.container(Style::new().col().gap(SECTION_GAP), |ui| {
+        ui.container(column, |ui| {
             let title = Style::new().font(TITLE_FONT_PX).text_color(theme.text);
             ui.text(title, "Settings");
             if let Some(banner) = settings.get_banner() {
                 ui.banner(Tone::Warning, banner, |_| {});
             }
-            write_scroll_settings(ui, settings);
-            write_tab_settings(ui, settings);
-            write_guest_settings(ui, settings);
-            write_system_settings(ui, settings);
+            write_scroll_settings(ui, styles, settings);
+            write_tab_settings(ui, styles, settings);
+            write_guest_settings(ui, styles, settings);
+            write_system_settings(ui, styles, settings);
         });
     });
 }
 
-fn write_scroll_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
+fn write_scroll_settings(
+    ui: &mut Ui<&mut LayoutSolver>,
+    styles: SettingStyles,
+    settings: &SettingsState,
+) {
     let scroll = settings.values.scroll;
     write_section(ui, "Scroll", |ui| {
         if IS_SMOOTH_SCROLL_SETTABLE {
-            write_setting(ui, "Smooth scrolling", &[], |ui| {
+            write_setting(ui, styles, "Smooth scrolling", &[], |ui| {
                 ui.toggle(SMOOTH_SCROLL_TOGGLE, "", scroll.is_smooth);
             });
             write_separator(ui);
@@ -331,7 +364,7 @@ fn write_scroll_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsStat
             WheelStep::Lines(_) => "Lines per wheel notch",
             WheelStep::Page => "One page per wheel notch",
         };
-        write_setting(ui, "Scroll speed", &[speed_note], |ui| {
+        write_setting(ui, styles, "Scroll speed", &[speed_note], |ui| {
             write_wheel_step(ui, scroll.wheel_step);
         });
         write_separator(ui);
@@ -341,7 +374,8 @@ fn write_scroll_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsStat
         } else {
             "Shift+click moves one page"
         };
-        write_setting(ui, "Click on the scrollbar track", &[track_note], |ui| {
+        let track_label = "Click on the scrollbar track";
+        write_setting(ui, styles, track_label, &[track_note], |ui| {
             write_choices(
                 ui,
                 &[
@@ -361,7 +395,11 @@ fn write_scroll_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsStat
     });
 }
 
-fn write_tab_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
+fn write_tab_settings(
+    ui: &mut Ui<&mut LayoutSolver>,
+    styles: SettingStyles,
+    settings: &SettingsState,
+) {
     let values = settings.values;
     write_section(ui, "Tabs and views", |ui| {
         let close = values.close_last_view;
@@ -375,7 +413,7 @@ fn write_tab_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) 
             CloseLastView::Close => "Ctrl+W closes the tab, and on the last tab it closes nak",
         };
         let close_label = "Show Home before Ctrl+W closes a tab";
-        write_setting(ui, close_label, &[close_note], |ui| {
+        write_setting(ui, styles, close_label, &[close_note], |ui| {
             write_choices(
                 ui,
                 &[
@@ -399,7 +437,7 @@ fn write_tab_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) 
         });
         write_separator(ui);
         let always = values.always_shows_address_bar;
-        write_setting(ui, "Address bar", &[], |ui| {
+        write_setting(ui, styles, "Address bar", &[], |ui| {
             write_choices(
                 ui,
                 &[
@@ -419,7 +457,11 @@ fn write_tab_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) 
     });
 }
 
-fn write_guest_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
+fn write_guest_settings(
+    ui: &mut Ui<&mut LayoutSolver>,
+    styles: SettingStyles,
+    settings: &SettingsState,
+) {
     let on_load = settings.values.fetches_symbols_on_load;
     write_section(ui, "Guests", |ui| {
         let symbols_note = if on_load {
@@ -428,7 +470,7 @@ fn write_guest_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState
             "Symbols turn a crash address into a function name"
         };
         let symbols_label = "Download debug symbols of nak:// guests";
-        write_setting(ui, symbols_label, &[symbols_note], |ui| {
+        write_setting(ui, styles, symbols_label, &[symbols_note], |ui| {
             write_choices(
                 ui,
                 &[
@@ -448,7 +490,11 @@ fn write_guest_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState
     });
 }
 
-fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
+fn write_system_settings(
+    ui: &mut Ui<&mut LayoutSolver>,
+    styles: SettingStyles,
+    settings: &SettingsState,
+) {
     write_section(ui, "System", |ui| {
         let registration = settings.registration;
         let is_registered_here = registration == Registration::RegisteredToThisNak;
@@ -463,7 +509,8 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsStat
             }
         };
         let registration_label = "Open .nak files and nak:// links with this copy of nak";
-        write_setting(ui, registration_label, &[&registration_note], |ui| {
+        let notes = [registration_note.as_str()];
+        write_setting(ui, styles, registration_label, &notes, |ui| {
             let id = if is_registered_here {
                 UNREGISTER
             } else {
@@ -479,7 +526,7 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsStat
             };
             let summary = format!("{} {noun} in the data folder", crashes.count);
             write_separator(ui);
-            write_setting(ui, "nak crash reports", &[&summary], |ui| {
+            write_setting(ui, styles, "nak crash reports", &[&summary], |ui| {
                 write_button(ui, OPEN_LATEST_CRASH_REPORT, "Open latest", true);
                 write_button(ui, OPEN_CRASH_REPORTS, "Open folder", true);
             });
@@ -488,11 +535,12 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsStat
         match &settings.data_dir {
             Some(data_dir) => {
                 let path = data_dir.path.display().to_string();
-                write_setting(ui, "Data folder", &[&path, data_dir.source], |ui| {
+                let notes = [path.as_str(), data_dir.source];
+                write_setting(ui, styles, "Data folder", &notes, |ui| {
                     write_button(ui, OPEN_DATA_DIR, "Open folder", true);
                 });
             }
-            None => write_setting(ui, "Data folder", &["Unavailable"], |_| {}),
+            None => write_setting(ui, styles, "Data folder", &["Unavailable"], |_| {}),
         }
         write_separator(ui);
         let has_keys = settings.has_known_keys();
@@ -502,7 +550,8 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsStat
             "Nothing to reset"
         };
         let kept_note = "File links and the data folder stay as they are";
-        write_setting(ui, "Reset to defaults", &[reset_note, kept_note], |ui| {
+        let notes = [reset_note, kept_note];
+        write_setting(ui, styles, "Reset to defaults", &notes, |ui| {
             write_button(ui, RESET_TO_DEFAULTS, "Reset", has_keys);
         });
     });
@@ -533,34 +582,38 @@ fn write_section(
 
 fn write_setting(
     ui: &mut Ui<&mut LayoutSolver>,
+    styles: SettingStyles,
     label: &str,
     notes: &[&str],
     controls: impl FnOnce(&mut Ui<&mut LayoutSolver>),
 ) {
     let theme = ui.theme;
-    let row = Style::new()
+    let lines = Style::new()
         .row()
+        .wrap()
         .center_cross()
         .expand_w()
-        .pad_xy(SETTING_PADDING_X, SETTING_PADDING_Y)
         .gap(SETTING_COLUMN_GAP);
-    ui.container(row, |ui| {
-        ui.container(Style::new().col().expand_w().gap(LABEL_GAP), |ui| {
-            let label_style = Style::new()
-                .wrap()
-                .font(LABEL_FONT_PX)
-                .text_color(theme.text);
-            ui.text(label_style, label);
-            let note_style = Style::new()
-                .wrap()
-                .expand_w()
-                .font(BODY_FONT_PX)
-                .text_color(theme.text);
-            for note in notes {
-                ui.text(note_style, *note);
-            }
+    // A wrap row stacks its lines from its top, so the row around it centers one line of text and controls in the least height
+    ui.container(styles.row, |ui| {
+        ui.container(lines, |ui| {
+            ui.container(styles.text, |ui| {
+                let label_style = Style::new()
+                    .wrap()
+                    .font(LABEL_FONT_PX)
+                    .text_color(theme.text);
+                ui.text(label_style, label);
+                let note_style = Style::new()
+                    .wrap()
+                    .expand_w()
+                    .font(BODY_FONT_PX)
+                    .text_color(theme.text);
+                for note in notes {
+                    ui.text(note_style, *note);
+                }
+            });
+            ui.container(Style::new().row().center_cross().gap(CONTROL_GAP), controls);
         });
-        ui.container(Style::new().row().center_cross().gap(CONTROL_GAP), controls);
     });
 }
 
@@ -578,7 +631,8 @@ fn write_choices(ui: &mut Ui<&mut LayoutSolver>, choices: &[Choice]) {
             } else {
                 choice.id
             };
-            ui.selectable_pill(id, choice.label, choice.is_selected);
+            let pill = ui.style_selectable_pill(id, choice.is_selected);
+            ui.text(pill.expand_w(), choice.label);
         }
     });
 }
@@ -647,9 +701,12 @@ mod tests {
     use crate::layout::{ClipRect, NodeRect};
     use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
-    use nak_abi::LAYOUT_WRAP;
+    use nak_abi::{DISABLED_ID, LAYOUT_EXPAND_W, LAYOUT_ROW, LAYOUT_WRAP, UiElement};
 
-    const PANE_WIDTH: i32 = 640;
+    const PANE_WIDTHS: [i32; 5] = [320, 480, 640, 900, 1400];
+    const NARROW_PANE: i32 = 320;
+    const WIDE_PANE: i32 = 1400;
+    const PANE_HEIGHT: i32 = 4000;
 
     #[test]
     fn the_shortcut_groups_land_in_four_two_or_one_columns_with_every_line_centered() {
@@ -692,6 +749,7 @@ mod tests {
         }
     }
 
+    // Catches a settings button that keeps its action while the action can change nothing, a disabled button the page repaints over the disabled look of style_button or gives a record, and a press on a disabled button that lands on an id with an action
     #[test]
     fn a_settings_button_carries_its_action_only_while_the_action_can_change_something() {
         let collect_actions = |settings: &SettingsState| -> Vec<SettingsAction> {
@@ -716,6 +774,7 @@ mod tests {
         ];
         let expected: Vec<SettingsAction> = smooth.into_iter().chain(at_start).collect();
         assert_eq!(collect_actions(&settings), expected);
+        assert_disabled_buttons(&settings, &[Variant::Secondary]);
 
         let scroll = &mut settings.values.scroll;
         scroll.wheel_step = WheelStep::Page;
@@ -746,6 +805,7 @@ mod tests {
         ];
         let expected: Vec<SettingsAction> = smooth.into_iter().chain(at_page).collect();
         assert_eq!(collect_actions(&settings), expected);
+        assert_disabled_buttons(&settings, &[Variant::Ghost, Variant::Secondary]);
 
         settings.registration = Registration::RegisteredToAnotherPath;
         let actions = collect_actions(&settings);
@@ -756,14 +816,202 @@ mod tests {
         fs::write(dir.path.join("settings.cfg"), "address_bar=always\n").unwrap();
         let with_keys = read_temp_settings(&dir, Settings::default());
         assert!(collect_actions(&with_keys).contains(&SettingsAction::ResetToDefaults));
+        assert_disabled_buttons(&with_keys, &[]);
     }
 
+    // Catches a settings column with no cap, a capped column the page does not center, and a column that keeps its cap in a narrower pane and runs past it
     #[test]
-    fn every_element_of_the_settings_page_stays_inside_a_narrow_pane() {
+    fn the_settings_column_stops_at_its_cap_centered_in_a_wide_pane_and_fills_a_narrow_one() {
+        let padding = i32::from(PAGE_PADDING);
+        for pane_w in PANE_WIDTHS {
+            let solver = solve_settings_page(&SettingsState::default(), pane_w);
+            let column = solver.get_node_rect(1);
+            let expected_w = (pane_w - 2 * padding).min(i32::from(SETTINGS_MAX_WIDTH));
+            assert_eq!(column.w, expected_w, "pane {pane_w}");
+            let right = pane_w - (column.x + column.w);
+            assert!(column.x.abs_diff(right) <= 1, "pane {pane_w} at {column:?}");
+            for setting in collect_settings(&solver) {
+                assert_eq!([setting.card.x, setting.card.w], [column.x, column.w]);
+            }
+        }
+    }
+
+    // Catches a setting whose controls leave the card or the pane, a row that keeps its controls beside a text squeezed under its least width, a row that stacks while its text and its controls fit side by side, controls off the middle of the text beside them, stacked controls that do not start the second line, a stacked text that does not take the first line whole, a row under its least height, a row with no note among them, and a line of text and controls off the middle of its row
+    #[test]
+    fn a_setting_keeps_its_controls_beside_its_text_while_they_fit_and_below_it_in_the_card() {
         let dir = TempDir::create("pages-settings-width");
+        let settings = read_settings_with_long_texts(&dir);
+        let wide = solve_settings_page(&settings, WIDE_PANE);
+        let wide_settings = collect_settings(&wide);
+        let controls_widths: Vec<i32> = wide_settings.iter().map(|s| s.controls.w).collect();
+        let symbols = find_setting_index(&wide, &wide_settings, FETCH_SYMBOLS_ON_LOAD);
+        let gap = i32::from(SETTING_COLUMN_GAP);
+        let text_min_w = i32::from(SETTING_TEXT_MIN_WIDTH);
+        for pane_w in PANE_WIDTHS {
+            let solver = solve_settings_page(&settings, pane_w);
+            let solved = collect_settings(&solver);
+            assert_eq!(solved.len(), controls_widths.len(), "pane {pane_w}");
+            for (index, (setting, &controls_w)) in solved.iter().zip(&controls_widths).enumerate() {
+                let SolvedSetting {
+                    card,
+                    row,
+                    lines,
+                    text,
+                    controls,
+                    ..
+                } = *setting;
+                let at = format!("setting {index} in pane {pane_w}");
+                assert!(row.h >= i32::from(SETTING_MIN_HEIGHT), "{at} at {row:?}");
+                let below = row.y + row.h - (lines.y + lines.h);
+                assert!((lines.y - row.y).abs_diff(below) <= 1, "{at} at {lines:?}");
+                for &element in &setting.descendants {
+                    let rect = solver.get_node_rect(element);
+                    assert!(
+                        rect.x >= card.x && rect.x + rect.w <= (card.x + card.w).min(pane_w),
+                        "{at}, element {element} at {rect:?} leaves the card at {card:?}"
+                    );
+                }
+                let is_side_by_side = text_min_w + gap + controls_w <= lines.w;
+                if is_side_by_side {
+                    assert_eq!(controls.x + controls.w, lines.x + lines.w, "{at}");
+                    let text_w = lines.w - gap - controls.w;
+                    assert_eq!([text.x, text.w], [lines.x, text_w], "{at}");
+                    let text_middle = 2 * text.y + text.h;
+                    let controls_middle = 2 * controls.y + controls.h;
+                    assert!(text_middle.abs_diff(controls_middle) <= 1, "{at}");
+                } else {
+                    assert_eq!([text.x, text.w], [lines.x, lines.w], "{at}");
+                    assert_eq!(controls.x, lines.x, "{at}");
+                    assert!(controls.y >= text.y + text.h + gap, "{at}");
+                }
+                if index == symbols && pane_w == WIDE_PANE {
+                    assert!(is_side_by_side, "{at}");
+                }
+                if index == symbols && pane_w == NARROW_PANE {
+                    assert!(!is_side_by_side, "{at}");
+                }
+            }
+        }
+    }
+
+    // Catches pills that keep their own width when their group wraps them, a line of pills that stops short of the edge of the group, and a group that breaks its pills at other widths than theirs
+    #[test]
+    fn the_three_pills_of_the_close_setting_fill_one_line_then_two_and_one_then_one_per_line() {
+        let settings = SettingsState::default();
+        let wide = find_close_pills(&solve_settings_page(&settings, WIDE_PANE));
+        let pad = wide.pills[0].x - wide.group.x;
+        let spacing = wide.pills[1].x - (wide.pills[0].x + wide.pills[0].w);
+        let [first, second, third] = [0, 1, 2].map(|pill| wide.pills[pill].w);
+        let narrow = find_close_pills(&solve_settings_page(&settings, NARROW_PANE));
+        let group_to_pane = NARROW_PANE - narrow.group.w;
+        let one_line = first + spacing + second + spacing + third;
+        let two_and_one = first + spacing + second;
+        let one_per_line = two_and_one.min(second + spacing + third) - 1;
+        assert!(one_per_line >= first.max(second).max(third));
+        let cases: [(i32, &[usize]); 4] = [
+            (WIDE_PANE, &[3]),
+            (group_to_pane + one_line + 2 * pad, &[3]),
+            (group_to_pane + two_and_one + 2 * pad, &[2, 1]),
+            (group_to_pane + one_per_line + 2 * pad, &[1, 1, 1]),
+        ];
+        for (pane_w, shape) in cases {
+            let SolvedPillGroup { group, pills } =
+                find_close_pills(&solve_settings_page(&settings, pane_w));
+            let lines: Vec<&[NodeRect]> = pills.chunk_by(|a, b| a.y == b.y).collect();
+            let found: Vec<usize> = lines.iter().map(|line| line.len()).collect();
+            assert_eq!(found, shape, "pane {pane_w}");
+            for line in lines {
+                let last = line[line.len() - 1];
+                assert_eq!(line[0].x, group.x + pad, "pane {pane_w}");
+                assert_eq!(last.x + last.w, group.x + group.w - pad, "pane {pane_w}");
+            }
+        }
+    }
+
+    struct SolvedSetting {
+        card: NodeRect,
+        row: NodeRect,
+        lines: NodeRect,
+        text: NodeRect,
+        controls: NodeRect,
+        descendants: Vec<usize>,
+    }
+
+    struct SolvedPillGroup {
+        group: NodeRect,
+        pills: Vec<NodeRect>,
+    }
+
+    fn solve_settings_page(settings: &SettingsState, pane_w: i32) -> LayoutSolver {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        HostPage::Settings.build(&mut ui, settings);
+        let viewport = ClipRect::from_viewport(0, 0, pane_w, PANE_HEIGHT);
+        solver.solve(viewport, 0, -1, -1, 0, None, None, &BakedAtlas, &mut []);
+        solver
+    }
+
+    fn collect_settings(solver: &LayoutSolver) -> Vec<SolvedSetting> {
+        let elements = solver.elements();
+        let is_inside = |index: usize, ancestor: usize| {
+            let mut parent = index;
+            while parent > ancestor {
+                parent = elements[parent].parent_idx as usize;
+            }
+            parent == ancestor
+        };
+        let lines_flags = LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_EXPAND_W;
+        (0..elements.len())
+            .filter(|&index| elements[index].layout_flags & lines_flags == lines_flags)
+            .map(|lines| {
+                let row = elements[lines].parent_idx as usize;
+                let card = elements[row].parent_idx as usize;
+                let children: Vec<usize> = (lines + 1..elements.len())
+                    .filter(|&index| elements[index].parent_idx as usize == lines)
+                    .collect();
+                SolvedSetting {
+                    card: solver.get_node_rect(card),
+                    row: solver.get_node_rect(row),
+                    lines: solver.get_node_rect(lines),
+                    text: solver.get_node_rect(children[0]),
+                    controls: solver.get_node_rect(children[1]),
+                    descendants: (row + 1..elements.len())
+                        .take_while(|&index| is_inside(index, row))
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    fn find_setting_index(solver: &LayoutSolver, settings: &[SolvedSetting], id: u64) -> usize {
+        let elements = solver.elements();
+        (settings.iter())
+            .position(|setting| (setting.descendants.iter()).any(|&index| elements[index].id == id))
+            .expect("a setting holds the control")
+    }
+
+    fn find_close_pills(solver: &LayoutSolver) -> SolvedPillGroup {
+        let settings = collect_settings(solver);
+        let close = &settings[find_setting_index(solver, &settings, NEVER_SHOW_HOME)];
+        let elements = solver.elements();
+        let pills: Vec<usize> = (close.descendants.iter().copied())
+            .filter(|&index| elements[index].id != 0 && elements[index].text_len > 0)
+            .collect();
+        assert_eq!(pills.len(), 3);
+        let group = elements[pills[0]].parent_idx as usize;
+        SolvedPillGroup {
+            group: solver.get_node_rect(group),
+            pills: pills
+                .iter()
+                .map(|&index| solver.get_node_rect(index))
+                .collect(),
+        }
+    }
+
+    fn read_settings_with_long_texts(dir: &TempDir) -> SettingsState {
         let invalid = "wheel_lines=20\nscrollbar_track=left\nclose_last_view=sometimes\naddress_bar=maybe\nsymbol_fetch=never\n";
         fs::write(dir.path.join("settings.cfg"), invalid).unwrap();
-        let mut settings = read_temp_settings(&dir, Settings::default());
+        let mut settings = read_temp_settings(dir, Settings::default());
         assert!(settings.get_banner().is_some());
         settings.registration = Registration::RegisteredToAnotherPath;
         let long_path = PathBuf::from(
@@ -777,18 +1025,34 @@ mod tests {
             path: long_path,
             source: "The nak-data folder next to the program",
         });
+        settings
+    }
 
-        let mut solver = LayoutSolver::new();
-        let mut ui = solver.begin_host_frame(0, 0);
-        HostPage::Settings.build(&mut ui, &settings);
-        let viewport = ClipRect::from_viewport(0, 0, PANE_WIDTH, 2000);
-        solver.solve(viewport, 0, -1, -1, 0, None, None, &BakedAtlas, &mut []);
-        for index in 0..solver.elements().len() {
-            let rect = solver.get_node_rect(index);
-            assert!(
-                rect.x >= 0 && rect.x + rect.w <= PANE_WIDTH,
-                "element {index} at {rect:?}"
+    fn assert_disabled_buttons(settings: &SettingsState, variants: &[Variant]) {
+        let solver = solve_settings_page(settings, WIDE_PANE);
+        let disabled: Vec<usize> = (0..solver.elements().len())
+            .filter(|&index| solver.elements()[index].id == DISABLED_ID)
+            .collect();
+        assert_eq!(disabled.len(), variants.len());
+        let read_look = |element: UiElement| {
+            let colors = [element.bg_color, element.border_color, element.text_color];
+            (colors, element.get_ext_idx())
+        };
+        for (&index, &variant) in disabled.iter().zip(variants) {
+            let mut look_solver = LayoutSolver::new();
+            let mut ui = look_solver.begin_host_frame(0, 0);
+            let look = ui.style_button(0, variant);
+            ui.node(look);
+            let expected = read_look(look_solver.elements()[0]);
+            assert_eq!(
+                read_look(solver.elements()[index]),
+                expected,
+                "element {index}"
             );
+            let rect = solver.get_node_rect(index);
+            let pressed = solver.hit_test(rect.x + rect.w / 2, rect.y + rect.h / 2);
+            assert_eq!(pressed, DISABLED_ID, "element {index}");
+            assert!(find_settings_action(pressed).is_none());
         }
     }
 }

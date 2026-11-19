@@ -25,15 +25,16 @@ pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
 pub(super) const PRESENT_MODE: u64 = id("present_mode");
 pub(super) const ENGINE: u64 = id("engine");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
-const DEVTOOLS_WIDTH: u16 = 440;
+const DEVTOOLS_MIN_WIDTH: u16 = 440;
+const DEVTOOLS_MAX_WIDTH: u16 = 496;
 const DEVTOOLS_HEIGHT: u16 = 576;
 const DEVTOOLS_PADDING: u16 = 8;
-const DEVTOOLS_CONTENT_WIDTH: u16 = DEVTOOLS_WIDTH - 2 * DEVTOOLS_PADDING;
 const DEVTOOLS_GAP: u16 = 6;
 const DEVTOOLS_ROW_GAP: u16 = 2;
 const PRESENT_BUTTON_HEIGHT: u16 = 24;
 const PRESENT_BUTTON_PADDING: u16 = 8;
 const GAUGE_HEIGHT: u16 = 8;
+const WHOLE_GAUGE_PERMILLE: u64 = 1000;
 const INSPECTOR_CONTENT_ALPHA: u8 = 0x55;
 const INSPECTOR_PADDING_ALPHA: u8 = 0x44;
 const FRAME_SUCCESS_PERIOD_SHARE: f64 = 0.75;
@@ -249,12 +250,14 @@ pub(super) fn write_devtools(
         .overlay()
         .anchor_right()
         .anchor_bottom()
-        .w(DEVTOOLS_WIDTH)
+        .expand_w()
         .h(DEVTOOLS_HEIGHT)
         .pad(DEVTOOLS_PADDING)
         .gap(DEVTOOLS_GAP)
         .bg(with_alpha(ui.theme.surface, DEVTOOLS_ALPHA))
-        .id(DEVTOOLS_PANEL);
+        .id(DEVTOOLS_PANEL)
+        .min_w(DEVTOOLS_MIN_WIDTH)
+        .max_w(DEVTOOLS_MAX_WIDTH);
     ui.container(panel, |ui| {
         ui.container(ui.style_pill_group(), |ui| {
             for devtools_tab in DEVTOOLS_TABS {
@@ -516,27 +519,28 @@ fn write_frame_gauge(
     arena_bytes: u64,
 ) {
     let theme = ui.theme;
-    let width = u64::from(DEVTOOLS_CONTENT_WIDTH);
     let arena_bytes = arena_bytes.max(1);
-    let left = (element_bytes * width / arena_bytes).min(width);
-    let right = (tail_bytes * width / arena_bytes).min(width - left);
+    let element_permille =
+        (element_bytes * WHOLE_GAUGE_PERMILLE / arena_bytes).min(WHOLE_GAUGE_PERMILLE);
+    let tail_permille = (tail_bytes * WHOLE_GAUGE_PERMILLE / arena_bytes)
+        .min(WHOLE_GAUGE_PERMILLE - element_permille);
     let gauge = Style::new()
         .row()
-        .w(DEVTOOLS_CONTENT_WIDTH)
+        .expand_w()
         .h(GAUGE_HEIGHT)
         .radius(2)
         .bg(theme.surface_hover);
     ui.container(gauge, |ui| {
         ui.node(
             Style::new()
-                .w(left as u16)
+                .w_permille(element_permille as u16)
                 .h(GAUGE_HEIGHT)
                 .bg(theme.primary),
         );
         ui.node(Style::new().expand_w());
         ui.node(
             Style::new()
-                .w(right as u16)
+                .w_permille(tail_permille as u16)
                 .h(GAUGE_HEIGHT)
                 .bg(theme.warning),
         );
@@ -666,13 +670,14 @@ mod tests {
     use crate::sandbox::{
         MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak,
     };
+    use crate::shell::BODY_PADDING;
     use crate::view::GuestAddress;
     use nak_abi::FrameContext;
 
     const LONG_NAME_OF_GPU: &str = "NVIDIA GeForce RTX 4090 Laptop GPU";
     const LONG_DRIVER_INFO: &str = "2026.04.17 (AMD proprietary shader compiler)";
 
-    // Catches a DevTools row at 16 px that runs into the right or the bottom padding of the panel, for a guest pane, for an element of a host page, with the dropped row shown and with long GPU and driver names.
+    // Catches a DevTools row at 16 px that runs into the right or the bottom padding of the panel at its least or its most width, for a guest pane, for an element of a host page, with the dropped row shown and with long GPU and driver names.
     #[test]
     fn every_devtools_tab_fits_inside_the_panel_at_16_px() {
         let key = "8f".repeat(32);
@@ -819,6 +824,63 @@ mod tests {
         }
     }
 
+    // Catches a panel with one width on every window, a panel under its least or over its most width, a panel off the right edge of a window with room for it, a gauge that keeps a fixed width in a wider panel, and gauge parts measured on another width than the bar
+    #[test]
+    fn the_panel_takes_the_window_room_between_its_least_and_most_width_and_the_gauge_follows() {
+        let image = counted_loop_image(1);
+        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+        let address = GuestAddress::File(PathBuf::from("guests/hello.nak"));
+        let tab = Tab::new(0, View::new(address, image, instance, 12.3, None));
+        let mut devtools = DevTools::new();
+        devtools.tab = DevToolsTab::Memory;
+        let body = i32::from(BODY_PADDING);
+        let padding = i32::from(DEVTOOLS_PADDING);
+        let [least, most] = [DEVTOOLS_MIN_WIDTH, DEVTOOLS_MAX_WIDTH].map(i32::from);
+        for window_w in [least, (least + most) / 2 + 2 * body, most + 400] {
+            let room = window_w - 2 * body;
+            let mut solver = LayoutSolver::new();
+            let mut ui = solver.begin_host_frame(0, 0);
+            let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
+            ui.container(layer, |ui| write_devtools(ui, &devtools, &tab, None));
+            let window = ClipRect::from_viewport(0, 0, window_w, 800);
+            solver.solve(window, 0, -1, -1, 0, None, None, &BakedAtlas, &mut []);
+            let panel = solver.get_node_rect(1);
+            assert_eq!(panel.w, room.clamp(least, most), "window {window_w}");
+            if room >= least {
+                assert_eq!(panel.x + panel.w, window_w - body, "window {window_w}");
+            }
+            let first_part = (solver.elements().iter())
+                .position(|element| element.layout_flags & LAYOUT_WIDTH_PERMILLE != 0)
+                .expect("the Memory tab of a guest has a frame gauge");
+            let gauge = solver.elements()[first_part].parent_idx as usize;
+            let bar = solver.get_node_rect(gauge);
+            assert_eq!(bar.w, panel.w - 2 * padding, "window {window_w}");
+            let parts_w: i32 = (first_part..first_part + 3)
+                .map(|part| solver.get_node_rect(part).w)
+                .sum();
+            assert_eq!(parts_w, bar.w, "window {window_w}");
+
+            let mut solver = LayoutSolver::new();
+            let mut ui = solver.begin_host_frame(0, 0);
+            let column = Style::new().col().w(bar.w as u16);
+            ui.container(column, |ui| write_frame_gauge(ui, 300, 250, 1000));
+            solver.solve(window, 0, -1, -1, 0, None, None, &BakedAtlas, &mut []);
+            let [element_part, free_part, tail_part] =
+                [2, 3, 4].map(|part| solver.get_node_rect(part).w);
+            assert_eq!(element_part, bar.w * 300 / 1000, "window {window_w}");
+            assert_eq!(
+                element_part + tail_part,
+                bar.w * 550 / 1000,
+                "window {window_w}"
+            );
+            assert_eq!(
+                element_part + free_part + tail_part,
+                bar.w,
+                "window {window_w}"
+            );
+        }
+    }
+
     fn build_window_timings(
         frame_us: f64,
         instructions: u32,
@@ -884,9 +946,13 @@ mod tests {
         devtools.add_frame(started);
         devtools.add_frame(started + Duration::from_millis(1));
         devtools.timings = timings;
-        let window = ClipRect::from_viewport(0, 0, 800, 600);
+        let windows = [DEVTOOLS_MIN_WIDTH, DEVTOOLS_MAX_WIDTH]
+            .map(|width| ClipRect::from_viewport(0, 0, i32::from(width), 600));
 
-        for devtools_tab in DEVTOOLS_TABS {
+        for (devtools_tab, window) in DEVTOOLS_TABS
+            .into_iter()
+            .flat_map(|devtools_tab| windows.map(|window| (devtools_tab, window)))
+        {
             devtools.tab = devtools_tab;
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0, 0);

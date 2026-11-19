@@ -552,7 +552,6 @@ impl<S: ElementSink> Ui<S> {
             .border(self.theme.surface_active, 1)
     }
 
-    /// For pills that fill the lines of a group too narrow for them, `let style = ui.style_selectable_pill(id, selected).expand_w()` and then `ui.text(style, label)`.
     pub fn style_selectable_pill(&mut self, id: u64, selected: bool) -> Style {
         let variant = if selected {
             Variant::Primary
@@ -894,12 +893,13 @@ impl<E: Copy> Style<E> {
     }
 
     /// Breaks a row or a text into lines at the width of the element. Without `expand_w` the element is as wide as its content on one line, up to the width of the parent.
+    /// The lines of a row start at its top. In a row taller than its lines they stay there, so a row with a `min_h` that wants its lines in the middle sits inside a parent that centers it.
     pub const fn wrap(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_WRAP;
         self
     }
 
-    /// Places the children in columns as wide as the first child, as many as the width holds, each child in the shortest column. A child with both `w` and `expand_w` takes `w` as the narrowest column, and the columns share the whole width.
+    /// Places the children in columns as wide as the first child, as many as the width holds, each child in the shortest column. A child with `expand_w` and a `w` or a `min_w` takes it as the narrowest column, and the columns share the whole width.
     pub const fn masonry(mut self) -> Self {
         self.element.layout_flags =
             (self.element.layout_flags & !LAYOUT_COL) | LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_MASONRY;

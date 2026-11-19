@@ -622,7 +622,6 @@ impl LayoutSolver {
 
     pub fn begin_host_frame(&mut self, hot_id: u64, clicked_id: u64) -> Ui<&mut LayoutSolver> {
         self.clear();
-        // @INVARIANT The hit test of the shell keeps `DISABLED_ID`, so the pointer on a disabled button of the bar gives it here, and no builder gets it as its hot id
         let hot_id = if hot_id == DISABLED_ID { 0 } else { hot_id };
         let mut hover_ids = [0; FRAME_HOVER_IDS];
         hover_ids[0] = hot_id;
@@ -1431,7 +1430,6 @@ impl LayoutSolver {
         }
     }
 
-    // @PERF Stays out of line and apart from `measure_widths`, for the reason written there
     #[inline(never)]
     fn measure_heights(&mut self, viewport_h: i64, atlas: &impl FontAtlas) {
         let n = self.frame.elements.len();
@@ -2388,7 +2386,6 @@ impl LayoutSolver {
     }
 
     // @INVARIANT The walk climbs to lower indices, so the chain falls and the paint finds an owner on it by a binary search
-    // @INVARIANT The walk ends at a disabled control. Under the pointer it leaves the chain empty, so the card around it stays at rest and shows no Pointer, and above the pointer it cuts off the ancestors past it
     fn collect_hover_chain(&mut self, hot_index: usize) {
         self.hover_chain.clear();
         let mut index = hot_index;

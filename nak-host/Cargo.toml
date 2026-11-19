@@ -19,6 +19,7 @@ nak-ui.workspace = true
 ash.workspace = true
 bytemuck.workspace = true
 ed25519-dalek.workspace = true
+png.workspace = true
 winit.workspace = true
 
 [dev-dependencies]

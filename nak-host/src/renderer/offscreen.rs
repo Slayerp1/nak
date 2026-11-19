@@ -1,68 +1,26 @@
-use std::ptr;
 use std::slice;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use ash::{Device, vk};
 
-use super::vulkan_setup::{
-    VALIDATION_MESSAGES, create_image_view, create_mapped_buffer, fail_in, find_memory_type,
-};
+use super::vulkan_setup::{create_image_view, create_mapped_buffer, fail_in, find_memory_type};
 use super::{FrameSlot, RendererError, VulkanBase};
-use crate::atlas::PIXELS;
 
 impl VulkanBase {
-    pub(crate) fn has_validation(&self) -> bool {
-        self.debug.is_some()
-    }
-
-    pub(crate) fn move_buffers_to_system_memory(&mut self) -> Result<bool, RendererError> {
-        let mut memory_properties = unsafe {
-            self.instance
-                .get_physical_device_memory_properties(self.physical_device)
-        };
-        let types =
-            &mut memory_properties.memory_types[..memory_properties.memory_type_count as usize];
-        for memory_type in types.iter_mut() {
-            if memory_type
-                .property_flags
-                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            {
-                memory_type.property_flags &= !vk::MemoryPropertyFlags::HOST_VISIBLE;
-            }
-        }
-        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        if !types
-            .iter()
-            .any(|memory_type| memory_type.property_flags.contains(host))
-        {
-            return Ok(false);
-        }
-        let ring = create_mapped_buffer(&self.device, &memory_properties, self.ring.size)?;
-        let atlas = create_mapped_buffer(&self.device, &memory_properties, self.atlas.size)?;
-        unsafe { self.device.queue_wait_idle(self.queue) }.map_err(fail_in("vkQueueWaitIdle"))?;
-        // @SAFETY The queue is idle, so no draw reads the old buffers, and the new ones have the sizes of the old
-        unsafe {
-            self.ring.destroy(&self.device);
-            self.atlas.destroy(&self.device);
-            ptr::copy_nonoverlapping(PIXELS.as_ptr(), atlas.mapped.as_ptr(), PIXELS.len());
-            ring.mapped.write_bytes(0, ring.size);
-            atlas
-                .mapped
-                .add(PIXELS.len())
-                .write_bytes(0, atlas.size - PIXELS.len());
-        }
-        self.ring = ring;
-        self.atlas = atlas;
-        Ok(true)
-    }
-
     pub(crate) fn render_offscreen(
         &mut self,
         slot: usize,
         extent: vk::Extent2D,
         fill: impl FnOnce(FrameSlot<'_>) -> usize,
     ) -> Result<Vec<u8>, RendererError> {
+        let limits = unsafe {
+            self.instance
+                .get_physical_device_properties(self.physical_device)
+        }
+        .limits;
+        let max_side = limits.max_image_dimension2_d;
+        if extent.width > max_side || extent.height > max_side {
+            return Err(RendererError::ImageTooLarge { max_side });
+        }
         unsafe { self.device.queue_wait_idle(self.queue) }.map_err(fail_in("vkQueueWaitIdle"))?;
         let primitive_count = fill(self.open_slot(slot, extent));
 
@@ -74,7 +32,7 @@ impl VulkanBase {
         let readback = create_mapped_buffer(
             &self.device,
             &memory_properties,
-            (extent.width * extent.height * 4) as usize,
+            extent.width as usize * extent.height as usize * 4,
         )?;
 
         let to_attachment = [target.build_attachment_barrier()];
@@ -164,107 +122,6 @@ impl VulkanBase {
         Ok(pixels)
     }
 
-    pub(crate) fn time_offscreen_draws(
-        &mut self,
-        slot: usize,
-        extent: vk::Extent2D,
-        draws: u32,
-        fill: impl FnOnce(FrameSlot<'_>) -> usize,
-    ) -> Result<Vec<Duration>, RendererError> {
-        if self.timestamps.is_none() {
-            return Ok(Vec::new());
-        }
-        unsafe { self.device.queue_wait_idle(self.queue) }.map_err(fail_in("vkQueueWaitIdle"))?;
-        let primitive_count = fill(self.open_slot(slot, extent));
-        let target = self.create_offscreen_target(extent)?;
-        let query_count = draws * 2;
-        let query_info = vk::QueryPoolCreateInfo::default()
-            .query_type(vk::QueryType::TIMESTAMP)
-            .query_count(query_count);
-        let pool = unsafe { self.device.create_query_pool(&query_info, None) }
-            .map_err(fail_in("vkCreateQueryPool"))?;
-
-        let to_attachment = [target.build_attachment_barrier()];
-        let between_draws = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)];
-        let command_buffer = self.command_buffers[slot];
-        let command_buffers =
-            [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
-        let submit = vk::SubmitInfo2::default().command_buffer_infos(&command_buffers);
-        // @SAFETY The queue is idle before this submit and the wait below drains it, so the command buffer, the ring slot and the query pool are free on both ends
-        unsafe {
-            self.device
-                .begin_command_buffer(
-                    command_buffer,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(fail_in("vkBeginCommandBuffer"))?;
-            self.device
-                .cmd_reset_query_pool(command_buffer, pool, 0, query_count);
-            self.device.cmd_pipeline_barrier2(
-                command_buffer,
-                &vk::DependencyInfo::default().image_memory_barriers(&to_attachment),
-            );
-            for draw in 0..draws {
-                self.device.cmd_write_timestamp2(
-                    command_buffer,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    pool,
-                    draw * 2,
-                );
-                self.record_draw(
-                    command_buffer,
-                    target.view,
-                    extent,
-                    slot,
-                    primitive_count as u32,
-                );
-                self.device.cmd_write_timestamp2(
-                    command_buffer,
-                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-                    pool,
-                    draw * 2 + 1,
-                );
-                self.device.cmd_pipeline_barrier2(
-                    command_buffer,
-                    &vk::DependencyInfo::default().memory_barriers(&between_draws),
-                );
-            }
-            self.device
-                .end_command_buffer(command_buffer)
-                .map_err(fail_in("vkEndCommandBuffer"))?;
-            self.device
-                .queue_submit2(self.queue, &[submit], vk::Fence::null())
-                .map_err(fail_in("vkQueueSubmit2"))?;
-            self.device
-                .queue_wait_idle(self.queue)
-                .map_err(fail_in("vkQueueWaitIdle"))?;
-        }
-        let mut ticks = vec![0u64; query_count as usize];
-        unsafe {
-            self.device
-                .get_query_pool_results(pool, 0, &mut ticks, vk::QueryResultFlags::TYPE_64)
-        }
-        .map_err(fail_in("vkGetQueryPoolResults"))?;
-        unsafe {
-            self.device.destroy_query_pool(pool, None);
-            target.destroy(&self.device);
-        }
-        let period_ns = f64::from(self.timestamp_period_ns);
-        Ok(ticks
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|[start, end]| {
-                Duration::from_nanos((end.saturating_sub(*start) as f64 * period_ns) as u64)
-            })
-            .collect())
-    }
-
     fn create_offscreen_target(
         &self,
         extent: vk::Extent2D,
@@ -310,10 +167,6 @@ impl VulkanBase {
     }
 }
 
-pub(crate) fn read_validation_message_count() -> u32 {
-    VALIDATION_MESSAGES.load(Ordering::Relaxed)
-}
-
 fn build_color_range() -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -357,6 +210,178 @@ impl OffscreenTarget {
             device.destroy_image_view(self.view, None);
             device.destroy_image(self.image, None);
             device.free_memory(self.memory, None);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::ptr;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use ash::vk;
+
+    use crate::atlas::PIXELS;
+    use crate::renderer::vulkan_setup::{VALIDATION_MESSAGES, create_mapped_buffer, fail_in};
+    use crate::renderer::{FrameSlot, RendererError, VulkanBase};
+
+    pub(crate) fn read_validation_message_count() -> u32 {
+        VALIDATION_MESSAGES.load(Ordering::Relaxed)
+    }
+
+    impl VulkanBase {
+        pub(crate) fn has_validation(&self) -> bool {
+            self.debug.is_some()
+        }
+
+        pub(crate) fn move_buffers_to_system_memory(&mut self) -> Result<bool, RendererError> {
+            let mut memory_properties = unsafe {
+                self.instance
+                    .get_physical_device_memory_properties(self.physical_device)
+            };
+            let types =
+                &mut memory_properties.memory_types[..memory_properties.memory_type_count as usize];
+            for memory_type in types.iter_mut() {
+                if memory_type
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                {
+                    memory_type.property_flags &= !vk::MemoryPropertyFlags::HOST_VISIBLE;
+                }
+            }
+            let host =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            if !types
+                .iter()
+                .any(|memory_type| memory_type.property_flags.contains(host))
+            {
+                return Ok(false);
+            }
+            let ring = create_mapped_buffer(&self.device, &memory_properties, self.ring.size)?;
+            let atlas = create_mapped_buffer(&self.device, &memory_properties, self.atlas.size)?;
+            unsafe { self.device.queue_wait_idle(self.queue) }
+                .map_err(fail_in("vkQueueWaitIdle"))?;
+            // @SAFETY The queue is idle, so no draw reads the old buffers, and the new ones have the sizes of the old
+            unsafe {
+                self.ring.destroy(&self.device);
+                self.atlas.destroy(&self.device);
+                ptr::copy_nonoverlapping(PIXELS.as_ptr(), atlas.mapped.as_ptr(), PIXELS.len());
+                ring.mapped.write_bytes(0, ring.size);
+                atlas
+                    .mapped
+                    .add(PIXELS.len())
+                    .write_bytes(0, atlas.size - PIXELS.len());
+            }
+            self.ring = ring;
+            self.atlas = atlas;
+            Ok(true)
+        }
+
+        pub(crate) fn time_offscreen_draws(
+            &mut self,
+            slot: usize,
+            extent: vk::Extent2D,
+            draws: u32,
+            fill: impl FnOnce(FrameSlot<'_>) -> usize,
+        ) -> Result<Vec<Duration>, RendererError> {
+            if self.timestamps.is_none() {
+                return Ok(Vec::new());
+            }
+            unsafe { self.device.queue_wait_idle(self.queue) }
+                .map_err(fail_in("vkQueueWaitIdle"))?;
+            let primitive_count = fill(self.open_slot(slot, extent));
+            let target = self.create_offscreen_target(extent)?;
+            let query_count = draws * 2;
+            let query_info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(query_count);
+            let pool = unsafe { self.device.create_query_pool(&query_info, None) }
+                .map_err(fail_in("vkCreateQueryPool"))?;
+
+            let to_attachment = [target.build_attachment_barrier()];
+            let between_draws = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)];
+            let command_buffer = self.command_buffers[slot];
+            let command_buffers =
+                [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
+            let submit = vk::SubmitInfo2::default().command_buffer_infos(&command_buffers);
+            // @SAFETY The queue is idle before this submit and the wait below drains it, so the command buffer, the ring slot and the query pool are free on both ends
+            unsafe {
+                self.device
+                    .begin_command_buffer(
+                        command_buffer,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )
+                    .map_err(fail_in("vkBeginCommandBuffer"))?;
+                self.device
+                    .cmd_reset_query_pool(command_buffer, pool, 0, query_count);
+                self.device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_attachment),
+                );
+                for draw in 0..draws {
+                    self.device.cmd_write_timestamp2(
+                        command_buffer,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        pool,
+                        draw * 2,
+                    );
+                    self.record_draw(
+                        command_buffer,
+                        target.view,
+                        extent,
+                        slot,
+                        primitive_count as u32,
+                    );
+                    self.device.cmd_write_timestamp2(
+                        command_buffer,
+                        vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                        pool,
+                        draw * 2 + 1,
+                    );
+                    self.device.cmd_pipeline_barrier2(
+                        command_buffer,
+                        &vk::DependencyInfo::default().memory_barriers(&between_draws),
+                    );
+                }
+                self.device
+                    .end_command_buffer(command_buffer)
+                    .map_err(fail_in("vkEndCommandBuffer"))?;
+                self.device
+                    .queue_submit2(self.queue, &[submit], vk::Fence::null())
+                    .map_err(fail_in("vkQueueSubmit2"))?;
+                self.device
+                    .queue_wait_idle(self.queue)
+                    .map_err(fail_in("vkQueueWaitIdle"))?;
+            }
+            let mut ticks = vec![0u64; query_count as usize];
+            unsafe {
+                self.device.get_query_pool_results(
+                    pool,
+                    0,
+                    &mut ticks,
+                    vk::QueryResultFlags::TYPE_64,
+                )
+            }
+            .map_err(fail_in("vkGetQueryPoolResults"))?;
+            unsafe {
+                self.device.destroy_query_pool(pool, None);
+                target.destroy(&self.device);
+            }
+            let period_ns = f64::from(self.timestamp_period_ns);
+            Ok(ticks
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[start, end]| {
+                    Duration::from_nanos((end.saturating_sub(*start) as f64 * period_ns) as u64)
+                })
+                .collect())
         }
     }
 }

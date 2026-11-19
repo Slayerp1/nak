@@ -9,6 +9,7 @@ pub mod os;
 pub mod pages;
 pub mod renderer;
 pub mod sandbox;
+pub mod screenshot;
 pub mod scroll;
 pub mod settings;
 pub mod shell;
@@ -29,6 +30,7 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc;
 use std::thread;
 
 use ash::vk;
@@ -36,10 +38,12 @@ use nak_abi::RELEASE_DATE;
 use winit::event_loop::EventLoop;
 
 use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, find_data_dir};
+use crate::fetch::WakeProxy;
 use crate::frame_log::format_frame_log;
 use crate::os::startup::StartupTimer;
 use crate::pages::HostPage;
 use crate::renderer::{RendererError, VulkanBase};
+use crate::screenshot::{DEFAULT_PAGE_SIZE, PageSize, wait_for_load, write_screenshot};
 use crate::settings::{Settings, SettingsState};
 use crate::shell::Shell;
 use crate::view::{GuestAddress, View};
@@ -60,10 +64,19 @@ const SHORT_FLAG_CHARS: usize = 2;
 const MAX_SUGGESTION_DISTANCE: usize = 2;
 const PRESENT_MODES: &str = "fifo, mailbox or immediate";
 const ENGINES: &str = "jit or interpreter";
+const PAGE_SIZES: &str = "a size like 1280x800";
+const WINDOW_FLAGS: [FlagId; 4] = [
+    FlagId::Present,
+    FlagId::FrameLog,
+    FlagId::MeasureStartup,
+    FlagId::MeasureResize,
+];
 #[rustfmt::skip]
-const FLAGS: [Flag; 11] = [
+const FLAGS: [Flag; 13] = [
     Flag { id: FlagId::DataDir,        name: "--data-dir",        short_name: None,       placeholder: Some("<path>"),   section: "OPTIONS",     is_experimental: false, description: "keep settings and data here (or NAK_DATA_DIR)" },
     Flag { id: FlagId::Help,           name: "--help",            short_name: Some("-h"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print this help" },
+    Flag { id: FlagId::Screenshot,     name: "--screenshot",      short_name: None,       placeholder: Some("<png>"),    section: "OPTIONS",     is_experimental: false, description: "write the first frame to <png>, then exit" },
+    Flag { id: FlagId::Size,           name: "--size",            short_name: None,       placeholder: Some("<W>x<H>"),  section: "OPTIONS",     is_experimental: false, description: "the page size of --screenshot, 1280x800 by default" },
     Flag { id: FlagId::Version,        name: "--version",         short_name: Some("-V"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print the version" },
     Flag { id: FlagId::Register,       name: "--register",        short_name: None,       placeholder: None,             section: "SYSTEM",      is_experimental: false, description: "open .nak files and nak:// links with this nak" },
     Flag { id: FlagId::Unregister,     name: "--unregister",      short_name: None,       placeholder: None,             section: "SYSTEM",      is_experimental: false, description: "undo --register" },
@@ -112,17 +125,25 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(options: Options, has_display_filter: bool, mut timer: StartupTimer) -> Result<(), String> {
+fn run(
+    mut options: Options,
+    has_display_filter: bool,
+    mut timer: StartupTimer,
+) -> Result<(), String> {
     if options.uses_interpreter {
         sandbox::request_interpreter();
     }
     let address = options
         .address
+        .take()
         .map(|arg| match arg.to_str() {
             Some(text) => GuestAddress::parse(text),
             None => Ok(GuestAddress::File(PathBuf::from(arg))),
         })
         .transpose()?;
+    if let Some(png_path) = &options.screenshot {
+        return run_screenshot(&options, address, png_path, has_display_filter, timer);
+    }
     let mut shell = match address {
         None => Shell::new(View::from_page(HostPage::Home)),
         Some(GuestAddress::File(path)) => Shell::new(open_guest(&path, &mut timer)?),
@@ -133,12 +154,12 @@ fn run(options: Options, has_display_filter: bool, mut timer: StartupTimer) -> R
     let name_of_gpu = options.name_of_gpu;
     let mut worker_timer = timer.split();
     let worker = thread::spawn(move || {
-        let mut base = VulkanBase::create(validation, name_of_gpu.as_deref(), &mut worker_timer);
-        if has_display_filter && matches!(base, Err(RendererError::NoSuitableGpu { .. })) {
-            // @SAFETY The variable removed is the one prepare set before VK_LOADER_LAYERS_DISABLE, and unsetenv moves only the entries after it, which only the loader reads and only on this thread. Windows also locks its environment block, and glibc from 2.41 keeps getenv safe against unsetenv
-            unsafe { os::startup::remove_driver_filter() };
-            base = VulkanBase::create(validation, name_of_gpu.as_deref(), &mut worker_timer);
-        }
+        let base = create_vulkan_base(
+            validation,
+            name_of_gpu.as_deref(),
+            has_display_filter,
+            &mut worker_timer,
+        );
         VulkanStartup {
             base,
             timer: worker_timer,
@@ -152,22 +173,7 @@ fn run(options: Options, has_display_filter: bool, mut timer: StartupTimer) -> R
             return Err(format!("cannot open the event loop: {error}"));
         }
     };
-    let exe = env::current_exe().ok();
-    let data_home = os::files::find_data_home().ok();
-    let data_dir = find_data_dir(
-        options.data_dir.as_deref(),
-        env::var_os(DATA_DIR_VARIABLE).as_deref(),
-        exe.as_deref().and_then(Path::parent),
-        data_home.as_deref(),
-    );
-    if let Some(data_dir) = &data_dir {
-        sandbox::set_crash_dir(data_dir.path.join(CRASHES_DIR_NAME));
-    }
-    let os_defaults = Settings {
-        scroll: os::desktop::read_scroll_preferences(),
-        ..Settings::default()
-    };
-    let mut settings = SettingsState::read(os_defaults, data_dir);
+    let mut settings = read_settings(options.data_dir.as_deref());
     settings.reads_os_registration = true;
     shell.set_settings(settings);
     shell.install_wake(event_loop.create_proxy());
@@ -189,6 +195,65 @@ fn run(options: Options, has_display_filter: bool, mut timer: StartupTimer) -> R
         .map_or(Ok(()), |path| write_frame_log(path, &mut app));
     ran.map_err(|error| format!("the event loop failed: {error}"))?;
     app.take_failure().map_or(written, Err)
+}
+
+fn run_screenshot(
+    options: &Options,
+    address: Option<GuestAddress>,
+    png_path: &Path,
+    has_display_filter: bool,
+    mut timer: StartupTimer,
+) -> Result<(), String> {
+    let (load_sender, loads) = mpsc::channel();
+    let mut view = match address {
+        None => View::from_page(HostPage::Home),
+        Some(GuestAddress::File(path)) => open_guest(&path, &mut timer)?,
+        Some(GuestAddress::Remote(remote)) => {
+            View::open_remote(remote, &load_sender, &WakeProxy::default())
+        }
+    };
+    let validation = cfg!(debug_assertions);
+    let name_of_gpu = options.name_of_gpu.as_deref();
+    let mut base = create_vulkan_base(validation, name_of_gpu, has_display_filter, &mut timer)
+        .map_err(|error| error.to_string())?;
+    let settings = read_settings(options.data_dir.as_deref());
+    wait_for_load(&mut view, &loads);
+    let size = options.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
+    write_screenshot(&mut view, &mut base, &settings, size, png_path)
+}
+
+fn create_vulkan_base(
+    validation: bool,
+    name_of_gpu: Option<&str>,
+    has_display_filter: bool,
+    timer: &mut StartupTimer,
+) -> Result<VulkanBase, RendererError> {
+    let base = VulkanBase::create(validation, name_of_gpu, timer);
+    if has_display_filter && matches!(base, Err(RendererError::NoSuitableGpu { .. })) {
+        // @SAFETY The variable removed is the one prepare set before VK_LOADER_LAYERS_DISABLE, and unsetenv moves only the entries after it, which only the loader reads and only on this thread. Windows also locks its environment block, and glibc from 2.41 keeps getenv safe against unsetenv
+        unsafe { os::startup::remove_driver_filter() };
+        return VulkanBase::create(validation, name_of_gpu, timer);
+    }
+    base
+}
+
+fn read_settings(data_dir_flag: Option<&Path>) -> SettingsState {
+    let exe = env::current_exe().ok();
+    let data_home = os::files::find_data_home().ok();
+    let data_dir = find_data_dir(
+        data_dir_flag,
+        env::var_os(DATA_DIR_VARIABLE).as_deref(),
+        exe.as_deref().and_then(Path::parent),
+        data_home.as_deref(),
+    );
+    if let Some(data_dir) = &data_dir {
+        sandbox::set_crash_dir(data_dir.path.join(CRASHES_DIR_NAME));
+    }
+    let os_defaults = Settings {
+        scroll: os::desktop::read_scroll_preferences(),
+        ..Settings::default()
+    };
+    SettingsState::read(os_defaults, data_dir)
 }
 
 fn open_guest(path: &Path, timer: &mut StartupTimer) -> Result<View, String> {
@@ -214,6 +279,8 @@ struct Options {
     frame_log: Option<PathBuf>,
     measure_startup: bool,
     measure_resize: bool,
+    screenshot: Option<PathBuf>,
+    page_size: Option<PageSize>,
 }
 
 enum Action {
@@ -239,6 +306,8 @@ enum UsageError {
     RepeatedFlag(&'static str),
     RegistrationWithArguments(&'static str),
     UnsafeAddress(OsString),
+    SizeWithoutScreenshot,
+    WindowFlagWithScreenshot(&'static str),
 }
 
 impl fmt::Display for UsageError {
@@ -276,6 +345,13 @@ impl fmt::Display for UsageError {
                     "the address {arg:?} holds a quote or a control character"
                 )
             }
+            Self::SizeWithoutScreenshot => f.write_str("--size works only with --screenshot"),
+            Self::WindowFlagWithScreenshot(name_of_flag) => {
+                write!(
+                    f,
+                    "{name_of_flag} needs a window, and --screenshot opens none"
+                )
+            }
         }
     }
 }
@@ -293,6 +369,8 @@ enum FlagId {
     FrameLog,
     MeasureStartup,
     MeasureResize,
+    Screenshot,
+    Size,
 }
 
 struct Flag {
@@ -357,7 +435,21 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, UsageError> {
     if let Some(action) = action {
         return Ok(action);
     }
-    first_error.map_or(Ok(Action::Open(options)), Err)
+    first_error
+        .or_else(|| find_screenshot_conflict(&given_flags))
+        .map_or(Ok(Action::Open(options)), Err)
+}
+
+fn find_screenshot_conflict(given_flags: &[FlagId]) -> Option<UsageError> {
+    if !given_flags.contains(&FlagId::Screenshot) {
+        return given_flags
+            .contains(&FlagId::Size)
+            .then_some(UsageError::SizeWithoutScreenshot);
+    }
+    let window_flag = FLAGS
+        .iter()
+        .find(|flag| WINDOW_FLAGS.contains(&flag.id) && given_flags.contains(&flag.id))?;
+    Some(UsageError::WindowFlagWithScreenshot(window_flag.name))
 }
 
 fn is_flag(arg: &OsStr) -> bool {
@@ -430,6 +522,17 @@ fn apply_flag(
         FlagId::FrameLog => options.frame_log = Some(PathBuf::from(value?)),
         FlagId::MeasureStartup => options.measure_startup = true,
         FlagId::MeasureResize => options.measure_resize = true,
+        FlagId::Screenshot => options.screenshot = Some(PathBuf::from(value?)),
+        FlagId::Size => {
+            let value = value?;
+            options.page_size = Some(value.to_str().and_then(PageSize::parse).ok_or(
+                UsageError::InvalidValue {
+                    name_of_flag: flag.name,
+                    value,
+                    choices: PAGE_SIZES,
+                },
+            )?);
+        }
     }
     Ok(None)
 }
@@ -572,7 +675,7 @@ mod tests {
     use std::iter;
     use std::path::PathBuf;
 
-    use super::{Action, FLAGS, Options, UsageError, format_help, parse_options};
+    use super::{Action, FLAGS, Options, PageSize, UsageError, format_help, parse_options};
 
     const MAX_HELP_COLUMNS: usize = 80;
 
@@ -672,6 +775,42 @@ mod tests {
         assert!(matches!(
             parse(&["--frame-log", "a.tsv", "--frame-log", "b.tsv"]),
             Err(UsageError::RepeatedFlag("--frame-log"))
+        ));
+    }
+
+    // Catches a page size with a zero side, a missing side or a side past u16 that the parser takes, and a page size or a window flag that a screenshot run drops without a word
+    #[test]
+    fn a_screenshot_takes_a_page_size_and_refuses_the_flags_of_a_window() {
+        let options =
+            expect_options(&["--screenshot", "page.png", "--size", "640x480", "hello.nak"]);
+        assert_eq!(options.screenshot, Some(PathBuf::from("page.png")));
+        assert_eq!(
+            options.page_size,
+            Some(PageSize {
+                width: 640,
+                height: 480
+            })
+        );
+        assert_eq!(options.address, Some(OsString::from("hello.nak")));
+        for size in ["0x480", "640x0", "640", "640x", "640x480x2", "70000x480"] {
+            assert!(
+                matches!(
+                    parse(&["--screenshot", "page.png", "--size", size]),
+                    Err(UsageError::InvalidValue {
+                        name_of_flag: "--size",
+                        ..
+                    })
+                ),
+                "{size}"
+            );
+        }
+        assert!(matches!(
+            parse(&["--size", "640x480", "hello.nak"]),
+            Err(UsageError::SizeWithoutScreenshot)
+        ));
+        assert!(matches!(
+            parse(&["--measure-startup", "--screenshot", "page.png"]),
+            Err(UsageError::WindowFlagWithScreenshot("--measure-startup"))
         ));
     }
 

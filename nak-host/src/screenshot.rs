@@ -1,0 +1,124 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::Path;
+use std::sync::mpsc::Receiver;
+
+use ash::vk;
+use png::{BitDepth, ColorType, Encoder, EncodingError};
+
+use crate::atlas::Atlas;
+use crate::fetch::{LoadPayload, LoadResult};
+use crate::layout::ClipRect;
+use crate::renderer::{FrameSlot, VulkanBase};
+use crate::settings::SettingsState;
+use crate::view::{FrameTimings, View};
+use nak_abi::FrameContext;
+
+pub const DEFAULT_PAGE_SIZE: PageSize = PageSize {
+    width: 1280,
+    height: 800,
+};
+const SIZE_SEPARATOR: char = 'x';
+const NO_POINTER: i16 = -1;
+const RING_SLOT: usize = 0;
+const BGRA_BYTES: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageSize {
+    pub width: u16,
+    pub height: u16,
+}
+
+impl PageSize {
+    pub fn parse(text: &str) -> Option<Self> {
+        let (width, height) = text.split_once(SIZE_SEPARATOR)?;
+        let size = Self {
+            width: width.parse().ok()?,
+            height: height.parse().ok()?,
+        };
+        (size.width > 0 && size.height > 0).then_some(size)
+    }
+}
+
+pub fn wait_for_load(view: &mut View, loads: &Receiver<LoadResult>) {
+    while view.is_loading() {
+        let Ok(result) = loads.recv() else {
+            return;
+        };
+        if let LoadPayload::Image(outcome) = result.payload
+            && view.holds_load_ticket(result.ticket)
+        {
+            view.finish_load(outcome);
+        }
+    }
+}
+
+/// Renders the opening frame of the View, draws it into an offscreen image of the page size and writes that image to `path` as an RGB PNG.
+pub fn write_screenshot(
+    view: &mut View,
+    base: &mut VulkanBase,
+    settings: &SettingsState,
+    size: PageSize,
+    path: &Path,
+) -> Result<(), String> {
+    let context = FrameContext {
+        viewport_w: size.width,
+        viewport_h: size.height,
+        mouse_x: NO_POINTER,
+        mouse_y: NO_POINTER,
+        ..FrameContext::default()
+    };
+    let mut timings = FrameTimings::default();
+    if let Some(job) = view.dispatch_render(context, true, settings, &mut timings) {
+        let job = view.run_held_job(job);
+        view.adopt_render(job, None, &mut timings);
+    }
+    if let Some(banner) = view.get_banner() {
+        return Err(format!("{}: {}", view.get_address(), banner.text));
+    }
+    let extent = vk::Extent2D {
+        width: size.width.into(),
+        height: size.height.into(),
+    };
+    let page_rect = ClipRect::from_viewport(0, 0, size.width.into(), size.height.into());
+    let pixels = base
+        .render_offscreen(RING_SLOT, extent, |slot| {
+            let FrameSlot {
+                primitives,
+                atlas_dynamic,
+                atlas_dynamic_base,
+                ..
+            } = slot;
+            let pointer = NO_POINTER.into();
+            let solved = view.solve(page_rect, pointer, pointer, primitives);
+            let mut atlas = Atlas::new(atlas_dynamic, atlas_dynamic_base);
+            view.place_images(&mut atlas, primitives);
+            solved.emitted_primitives
+        })
+        .map_err(|error| format!("cannot draw the page, {error}"))?;
+    let png = encode_png(size, &convert_bgra_to_rgb(&pixels))
+        .map_err(|error| format!("cannot encode the PNG, {error}"))?;
+    fs::write(path, png).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+// The window shows the page opaque over the clear color, so the PNG drops the alpha channel
+fn convert_bgra_to_rgb(pixels: &[u8]) -> Vec<u8> {
+    pixels
+        .as_chunks::<BGRA_BYTES>()
+        .0
+        .iter()
+        .flat_map(|&[blue, green, red, _]| [red, green, blue])
+        .collect()
+}
+
+fn encode_png(size: PageSize, rgb: &[u8]) -> Result<Vec<u8>, EncodingError> {
+    let mut bytes = Vec::new();
+    let mut encoder = Encoder::new(&mut bytes, size.width.into(), size.height.into());
+    encoder.set_color(ColorType::Rgb);
+    encoder.set_depth(BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(rgb)?;
+    writer.finish()?;
+    Ok(bytes)
+}

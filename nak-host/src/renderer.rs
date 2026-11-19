@@ -1,5 +1,5 @@
 //! Vulkan renderer built on Buffer Device Address and dynamic rendering with zero descriptor sets.
-//! Gates physical device selection on required core features, maps a persistent ring of `GpuPrimitive` and dynamic RGBA atlas slots, passes buffer addresses through push constants, and draws all visible guest views and the host shell in a single instanced `vkCmdDraw`.
+//! Gates physical device selection on required core features, maps a persistent ring of `GpuPrimitive` and dynamic RGBA atlas slots, passes buffer addresses through push constants, and draws all visible guest views and the host shell in a single instanced `vkCmdDraw`, into the swapchain or into an offscreen image read back for `--screenshot`.
 
 use std::ffi::{CStr, c_char};
 use std::fmt;
@@ -24,7 +24,7 @@ use crate::view::calculate_elapsed_us;
 use nak_abi::GpuPrimitive;
 use nak_ui::Theme;
 #[cfg(test)]
-pub(crate) use offscreen::read_validation_message_count;
+pub(crate) use offscreen::test_support::read_validation_message_count;
 use vulkan_setup::{
     DebugMessenger, Gpu, MappedBuffer, VALIDATION_MESSAGES, build_messenger_info,
     choose_composite_alpha, choose_extent, choose_surface_format, create_binary_semaphore,
@@ -32,7 +32,6 @@ use vulkan_setup::{
     format_summary_of_gpu, has_validation_layer,
 };
 
-#[cfg(test)]
 mod offscreen;
 mod vulkan_setup;
 
@@ -89,6 +88,9 @@ pub enum RendererError {
     UnsupportedWindowSystem,
     NoPresentSupport,
     NoSurfaceFormat,
+    ImageTooLarge {
+        max_side: u32,
+    },
 }
 
 impl fmt::Display for RendererError {
@@ -128,6 +130,9 @@ impl fmt::Display for RendererError {
             }
             Self::NoSurfaceFormat => {
                 f.write_str("no surface format with sRGB nonlinear color space")
+            }
+            Self::ImageTooLarge { max_side } => {
+                write!(f, "the GPU draws images up to {max_side} pixels on a side")
             }
         }
     }

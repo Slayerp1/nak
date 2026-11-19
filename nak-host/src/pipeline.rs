@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
+use std::io::Cursor;
 use std::mem::offset_of;
 use std::path::Path;
 use std::process::{self, Command};
@@ -22,12 +23,15 @@ use crate::os::startup::StartupTimer;
 use crate::renderer::{CLEAR_RGBA, RendererError, VulkanBase, read_validation_message_count};
 use crate::sandbox::test_support::{
     A0, A7, ADDI, BEQ, BNE, EBREAK, ECALL, FLW_FT0_A0, JALR, LUI, LW, NOP, SLLI, SW, T0, T1, T2,
-    TEST_KEY, UNIMP, ZERO, b, i, j, li, resign, ret, s, sign_code, signed_image, test_header, u,
+    TEST_KEY, UNIMP, ZERO, b, build_panic_image, i, j, li, resign, ret, s, sign_code, signed_image,
+    test_header, u,
 };
 use crate::sandbox::{
     GuestFault, MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS, NakInstance, NakVerifyError,
     SandboxTrap, verify_nak,
 };
+use crate::screenshot::{PageSize, write_screenshot};
+use crate::settings::SettingsState;
 use crate::view::{
     FrameTimings, View, ViewError, calculate_hot_frame_instructions, create_instance,
 };
@@ -162,6 +166,14 @@ const OFF_CURVE_PUBKEY: [u8; 32] = [0x02; 32];
 const OTHER_PUBKEY: [u8; 32] = [0x2A; 32];
 const PASS0_FRAME_ARENA_SIZE: u32 = 256 * 1024;
 const PASS0_DATA_BYTES: usize = 64;
+const SCREENSHOT_SIZE: PageSize = PageSize {
+    width: 640,
+    height: 400,
+};
+const HELLO_GAP_PX: i32 = 8;
+const HELLO_BUTTON_SIZE: [i32; 2] = [120, 32];
+const HELLO_BUTTON_RGB: [u8; 3] = [0x89, 0xB4, 0xFA];
+const RGB_BYTES: usize = 3;
 
 pub(crate) fn build_guests() {
     static BUILD_GUESTS: Once = Once::new();
@@ -1856,4 +1868,89 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
         blended_pixels > 0,
         "no ink pixel is covered by a single glyph"
     );
+}
+
+// Catches a PNG with red and blue swapped, with its sides or rows swapped, and a guest that stops on its first frame and still leaves an image behind
+#[test]
+fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_that_stops_leaves_no_file()
+ {
+    let name_of_gpu = env::var(GPU_VARIABLE).ok();
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    let mut base =
+        match VulkanBase::create(true, name_of_gpu.as_deref(), &mut StartupTimer::start()) {
+            Ok(base) => base,
+            Err(RendererError::Load(_) | RendererError::NoSuitableGpu { .. }) if !requires_gpu => {
+                eprintln!("skipped");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+    build_guests();
+    let dir = env::temp_dir().join(format!("nak-pipeline-screenshot-{}", process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let hello = dir.join("hello.nak");
+    let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the guest ELF");
+    fs::write(&hello, packed.image).unwrap();
+    let stopping = dir.join("stopping.nak");
+    fs::write(&stopping, build_panic_image()).unwrap();
+    let settings = SettingsState::default();
+
+    let hello_png = dir.join("hello.png");
+    let mut view = View::open_file(&hello).expect("hello opens");
+    write_screenshot(&mut view, &mut base, &settings, SCREENSHOT_SIZE, &hello_png)
+        .expect("the screenshot of hello is written");
+    let stopping_png = dir.join("stopping.png");
+    let mut view = View::open_file(&stopping).expect("the stopping guest opens");
+    let stopped = write_screenshot(
+        &mut view,
+        &mut base,
+        &settings,
+        SCREENSHOT_SIZE,
+        &stopping_png,
+    );
+    let validated = base.has_validation();
+    drop(base);
+
+    let decoder = png::Decoder::new(Cursor::new(fs::read(&hello_png).unwrap()));
+    let mut reader = decoder.read_info().expect("the PNG header reads");
+    let mut rgb = vec![
+        0;
+        reader
+            .output_buffer_size()
+            .expect("the image fits in memory")
+    ];
+    let info = reader.next_frame(&mut rgb).expect("the PNG decodes");
+    let has_stopping_png = stopping_png.exists();
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        [info.width, info.height],
+        [SCREENSHOT_SIZE.width.into(), SCREENSHOT_SIZE.height.into()]
+    );
+    assert_eq!(info.color_type, png::ColorType::Rgb);
+    let button_center = [
+        GREETING_ORIGIN_PX + HELLO_BUTTON_SIZE[0] / 2,
+        GREETING_ORIGIN_PX
+            + BakedAtlas.line_height(GREETING_FONT_PX)
+            + HELLO_GAP_PX
+            + HELLO_BUTTON_SIZE[1] / 2,
+    ];
+    let index =
+        (button_center[1] as usize * info.width as usize + button_center[0] as usize) * RGB_BYTES;
+    let at_button = &rgb[index..index + RGB_BYTES];
+    assert!(
+        at_button
+            .iter()
+            .zip(HELLO_BUTTON_RGB)
+            .all(|(&actual, expected)| actual.abs_diff(expected) <= CHANNEL_TOLERANCE),
+        "the button center is {at_button:?}"
+    );
+    let message = stopped.expect_err("a guest that stops on its first frame fails the screenshot");
+    assert!(message.contains("stopping.nak"), "{message}");
+    assert!(!has_stopping_png, "a guest that stops leaves no image");
+    if validated {
+        assert_eq!(read_validation_message_count(), 0);
+    } else {
+        assert!(!requires_gpu, "the validation layer is missing");
+        eprintln!("validation skipped");
+    }
 }

@@ -2544,7 +2544,7 @@ fn a_component_with_an_id_of_0_is_disabled_in_the_faded_colors_of_its_state_at_i
     }
 }
 
-// Catches a disabled button that lights the card around it, shows the card as pressable, hands its own id or the ids of its ancestors to the guest as a hover, or hit tests as the card, and a card that stops lighting beside it.
+// Catches a disabled button that lights the card around it, shows the card as pressable, hands its own id or the ids of its ancestors to the guest as a hover, or hit tests as the card, a card that stops lighting beside it, and a host frame that takes the id of a disabled button of the bar as its hot id.
 #[test]
 fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_beside_it() {
     let lit = Paint::new().border(PAINT_BORDER, 2);
@@ -2586,6 +2586,8 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
     };
     assert_eq!(solve_at(on_button), (rest.clone(), false));
     assert_eq!(solve_at(beside), (vec![lit_card, button], true));
+    let mut ui = solver.begin_host_frame(DISABLED_ID, 0);
+    assert!(!ui.is_hovered(DISABLED_ID));
 }
 
 // Catches a hover walk that tests only the element under the pointer for `DISABLED_ID`, so a control with an id inside a disabled container hands the id of the container to the guest as a hover and lights the card past it.
@@ -3002,7 +3004,7 @@ fn capped_children_of_a_wrap_row_share_each_line_up_to_their_caps_and_a_lone_one
     }
 }
 
-// Catches a wrapping text with a `max_w` that starts its line at the whole width and pushes its sibling below, a wrapping text with no `max_w` that shares a line, an expanding column that starts its line at a content width past the row or at no width, and one with a `min_w` that starts its line at its content width.
+// Catches a wrapping text with a `max_w` that starts its line at the whole width and pushes its sibling below, a wrapping text with no `max_w` that shares a line, an expanding column that starts its line at a content width past the row or at no width, one with a `min_w` that starts its line at its content width, and a row that wraps inside a wrap row and takes a whole line like a text that wraps.
 #[test]
 fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
     let mut solver = LayoutSolver::new();
@@ -3035,6 +3037,13 @@ fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
             });
             ui.node(Style::new().w(200).h(20));
         });
+        ui.container(Style::new().row().wrap().w(300).gap(10), |ui| {
+            ui.node(Style::new().w(100).h(20));
+            ui.container(Style::new().row().wrap().expand_w(), |ui| {
+                ui.node(Style::new().w(60).h(20));
+                ui.node(Style::new().w(60).h(20));
+            });
+        });
     });
     let viewport = ClipRect::from_viewport(0, 0, 400, 300);
     solver.solve(
@@ -3047,6 +3056,11 @@ fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
         None,
         &DeterministicAtlas,
         &mut [],
+    );
+    let wrap_row_beside_its_sibling = collect_spans(&solver, 18..20);
+    assert_eq!(
+        wrap_row_beside_its_sibling,
+        [[0, 132, 100], [110, 132, 190]]
     );
     let text_beside_its_sibling = collect_spans(&solver, 2..4);
     let text_over_its_sibling = collect_spans(&solver, 5..7);

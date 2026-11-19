@@ -622,6 +622,8 @@ impl LayoutSolver {
 
     pub fn begin_host_frame(&mut self, hot_id: u64, clicked_id: u64) -> Ui<&mut LayoutSolver> {
         self.clear();
+        // @INVARIANT The hit test of the shell keeps `DISABLED_ID`, so the pointer on a disabled button of the bar gives it here, and no builder gets it as its hot id
+        let hot_id = if hot_id == DISABLED_ID { 0 } else { hot_id };
         let mut hover_ids = [0; FRAME_HOVER_IDS];
         hover_ids[0] = hot_id;
         let frame = FrameContext {
@@ -1630,12 +1632,13 @@ impl LayoutSolver {
     fn hand_out_line_widths(&mut self, row: usize, inner_w: i64) {
         let gap = i64::from(self.frame.elements[row].gap);
         let mut line_start = self.intrinsic[row].first_child as usize;
-        while line_start != 0 {
-            let mut line_w = self.write_line_basis(line_start, inner_w);
+        let mut next_basis = (line_start != 0).then(|| self.write_line_basis(line_start, inner_w));
+        while let Some(mut line_w) = next_basis.take() {
             let mut next_line_start = self.intrinsic[line_start].next_sibling as usize;
             while next_line_start != 0 {
                 let basis = self.write_line_basis(next_line_start, inner_w);
                 if line_w + gap + basis > inner_w {
+                    next_basis = Some(basis);
                     break;
                 }
                 line_w += gap + basis;
@@ -1677,7 +1680,10 @@ impl LayoutSolver {
             return self.calculate_bounded_child_width(child, inner_w);
         }
         let bounds = read_size_bounds(&self.frame.ext_words, &elem);
-        let fills_width = (flags & (LAYOUT_WRAP | LAYOUT_TEXT_INPUT)) != 0;
+        // @INVARIANT Only a field and a text that wraps start at the whole line, the two that Pass 1 measures with no width of their text. A row that wraps starts at the width of its content like any other container
+        let is_wrapping_text =
+            elem.text_len > 0 && (flags & (LAYOUT_WRAP | LAYOUT_RGBA_BUFFER)) == LAYOUT_WRAP;
+        let fills_width = (flags & LAYOUT_TEXT_INPUT) != 0 || is_wrapping_text;
         let basis = if elem.width > 0 || bounds.min_w > 0 {
             bounds.calculate_basis(&elem)
         } else if fills_width {

@@ -47,6 +47,55 @@ namespace DashboardMeasure
         public double[] CallMs;
     }
 
+    public sealed class ScreenChangeRun
+    {
+        public int Sent;
+        public double ElapsedMs;
+        public string StopReason;
+        public double[] PressMs;
+        public double[] ReleaseMs;
+        public double[] ChangeMs;
+        public double[] BeforeChangeMs;
+        public double[] CaptureMs;
+        public double[] SampleIntervalMs;
+    }
+
+    public sealed class ChangeSearch
+    {
+        public string StopReason;
+        public ScreenRect Changed;
+    }
+
+    public sealed class ScreenGrabber : IDisposable
+    {
+        readonly int width;
+        readonly int height;
+        readonly IntPtr screen;
+        readonly IntPtr memory;
+        readonly IntPtr bitmap;
+        readonly IntPtr previous;
+
+        public ScreenGrabber(int width, int height)
+        {
+            this.width = width;
+            this.height = height;
+            screen = Desktop.GetScreenContext();
+            memory = Desktop.CreateMemoryContext(screen);
+            bitmap = Desktop.CreateScreenBitmap(screen, width, height);
+            previous = Desktop.SelectIntoContext(memory, bitmap);
+        }
+
+        public int[] Capture(int left, int top)
+        {
+            return Desktop.CopyScreenPixels(screen, memory, bitmap, previous, left, top, width, height);
+        }
+
+        public void Dispose()
+        {
+            Desktop.ReleaseGrabber(screen, memory, bitmap, previous);
+        }
+    }
+
     public sealed class FillShareSampler
     {
         const double STOP_CHECK_MS = 20.0;
@@ -125,6 +174,20 @@ namespace DashboardMeasure
         const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
         const uint TIMER_ALL_ACCESS = 0x001F0003;
         const uint INFINITE = 0xFFFFFFFF;
+        const uint MOUSEEVENTF_MOVE = 0x0001;
+        const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+        const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
+        const uint WM_NCHITTEST = 0x0084;
+        const uint SMTO_ABORTIFHUNG = 0x0002;
+        const uint HIT_TEST_TIMEOUT_MS = 1000;
+        const long HTBOTTOMRIGHT = 17;
+        const int SM_XVIRTUALSCREEN = 76;
+        const int SM_YVIRTUALSCREEN = 77;
+        const int SM_CXVIRTUALSCREEN = 78;
+        const int SM_CYVIRTUALSCREEN = 79;
+        const int ABSOLUTE_RANGE = 65536;
+        const int ABSOLUTE_MOVE_SLACK_PX = 1;
+        const int CORNER_SEARCH_PX = 24;
         const int MIN_TRACK_WIDTH = 100;
         const int FOREGROUND_WAIT_MS = 1500;
         const double SPIN_BELOW_MS = 0.5;
@@ -415,6 +478,241 @@ namespace DashboardMeasure
             return run;
         }
 
+        public static int[] FindResizeCorner(IntPtr window)
+        {
+            NativeRect rect;
+            GetWindowRect(window, out rect);
+            for (int inset = 1; inset <= CORNER_SEARCH_PX; inset++)
+            {
+                int x = rect.Right - inset;
+                int y = rect.Bottom - inset;
+                IntPtr packed = new IntPtr((y << 16) | (x & 0xFFFF));
+                IntPtr answer;
+                if (SendMessageTimeout(window, WM_NCHITTEST, IntPtr.Zero, packed, SMTO_ABORTIFHUNG, HIT_TEST_TIMEOUT_MS, out answer) == IntPtr.Zero)
+                {
+                    return null;
+                }
+                if (answer.ToInt64() == HTBOTTOMRIGHT && IsWindowAt(window, x, y))
+                {
+                    return new[] { x, y };
+                }
+            }
+            return null;
+        }
+
+        public static InputRun RunEdgeDrag(IntPtr window, int cornerX, int cornerY, int minWidth, int maxWidth, int minHeight, int maxHeight, int stepsPerSweep, double intervalMs, double seconds, double hoverSettleMs)
+        {
+            var run = new InputRun();
+            int[] cursorBefore = ReadCursor();
+            bool isPressed = false;
+            var clock = Stopwatch.StartNew();
+            try
+            {
+                run.StopReason = PutCursor(window, cornerX, cornerY);
+                if (run.StopReason != null)
+                {
+                    return run;
+                }
+                WaitUntil(clock, hoverSettleMs);
+                run.StopReason = FindHeldCursorRefusal(window, cornerX, cornerY);
+                if (run.StopReason != null)
+                {
+                    return run;
+                }
+                SendMouse(MOUSEEVENTF_LEFTDOWN, 0);
+                isPressed = true;
+                int placedX = cornerX;
+                int placedY = cornerY;
+                double startMs = clock.Elapsed.TotalMilliseconds;
+                double limitMs = startMs + seconds * 1000.0;
+                double nextMs = startMs + intervalMs;
+                while (nextMs < limitMs)
+                {
+                    WaitUntil(clock, nextMs);
+                    run.StopReason = FindDraggedCursorRefusal(window, placedX, placedY);
+                    if (run.StopReason != null)
+                    {
+                        break;
+                    }
+                    int phase = (run.Sent + 1) % (2 * stepsPerSweep);
+                    int position = phase <= stepsPerSweep ? phase : 2 * stepsPerSweep - phase;
+                    placedX = cornerX - (maxWidth - minWidth) * position / stepsPerSweep;
+                    placedY = cornerY - (maxHeight - minHeight) * position / stepsPerSweep;
+                    SendAbsoluteMove(placedX, placedY);
+                    run.Sent++;
+                    nextMs += intervalMs;
+                }
+                run.ElapsedMs = clock.Elapsed.TotalMilliseconds - startMs;
+            }
+            finally
+            {
+                if (isPressed)
+                {
+                    SendMouse(MOUSEEVENTF_LEFTUP, 0);
+                }
+                RestoreCursor(cursorBefore);
+            }
+            return run;
+        }
+
+        public static ScreenRect FindChangedRect(ScreenImage before, ScreenImage after, int tolerance)
+        {
+            int minX = before.Width, minY = before.Height, maxX = -1, maxY = -1;
+            for (int y = 0; y < before.Height; y++)
+            {
+                for (int x = 0; x < before.Width; x++)
+                {
+                    int index = y * before.Width + x;
+                    if (IsNear(before.Pixels[index], after.Pixels[index], tolerance))
+                    {
+                        continue;
+                    }
+                    minX = Math.Min(minX, x);
+                    maxX = Math.Max(maxX, x);
+                    minY = Math.Min(minY, y);
+                    maxY = Math.Max(maxY, y);
+                }
+            }
+            if (maxX < 0)
+            {
+                return new ScreenRect(before.Left, before.Top, 0, 0);
+            }
+            return new ScreenRect(before.Left + minX, before.Top + minY, maxX - minX + 1, maxY - minY + 1);
+        }
+
+        public static ChangeSearch FindChangeOfOneClick(IntPtr window, int x, int y, ScreenRect band, double settleMs, double holdMs, double afterMs)
+        {
+            var search = new ChangeSearch();
+            int[] cursorBefore = ReadCursor();
+            var clock = Stopwatch.StartNew();
+            try
+            {
+                search.StopReason = PutCursor(window, x, y);
+                if (search.StopReason != null)
+                {
+                    return search;
+                }
+                WaitUntil(clock, settleMs);
+                ScreenImage before = CaptureScreen(band.X, band.Y, band.Width, band.Height);
+                search.StopReason = FindHeldCursorRefusal(window, x, y);
+                if (search.StopReason != null)
+                {
+                    return search;
+                }
+                double pressAtMs = clock.Elapsed.TotalMilliseconds;
+                SendMouse(MOUSEEVENTF_LEFTDOWN, 0);
+                WaitUntil(clock, pressAtMs + holdMs);
+                SendMouse(MOUSEEVENTF_LEFTUP, 0);
+                WaitUntil(clock, pressAtMs + afterMs);
+                search.StopReason = FindHeldCursorRefusal(window, x, y);
+                if (search.StopReason != null)
+                {
+                    return search;
+                }
+                ScreenImage after = CaptureScreen(band.X, band.Y, band.Width, band.Height);
+                search.Changed = FindChangedRect(before, after, 0);
+            }
+            finally
+            {
+                RestoreCursor(cursorBefore);
+            }
+            return search;
+        }
+
+        public static ScreenChangeRun RunClicksWatchingScreen(IntPtr window, int x, int y, int count, double settleMs, double holdMs, double intervalMs, ScreenRect watched, double leadMs, double watchMs)
+        {
+            var run = new ScreenChangeRun
+            {
+                PressMs = new double[count],
+                ReleaseMs = new double[count],
+                ChangeMs = new double[count],
+                BeforeChangeMs = new double[count],
+            };
+            for (int index = 0; index < count; index++)
+            {
+                run.ChangeMs[index] = -1.0;
+                run.BeforeChangeMs[index] = -1.0;
+            }
+            var captureMs = new List<double>();
+            var sampleIntervalMs = new List<double>();
+            int[] cursorBefore = ReadCursor();
+            int clicksToWatch = count;
+            var clock = Stopwatch.StartNew();
+            var watcher = new Thread(() =>
+            {
+                using (var grabber = new ScreenGrabber(watched.Width, watched.Height))
+                {
+                    for (int index = 0; index < Volatile.Read(ref clicksToWatch); index++)
+                    {
+                        double pressAtMs = settleMs + index * intervalMs;
+                        WaitUntil(clock, pressAtMs - leadMs);
+                        if (index >= Volatile.Read(ref clicksToWatch))
+                        {
+                            break;
+                        }
+                        int[] baseline = null;
+                        double lastMidMs = -1.0;
+                        while (clock.Elapsed.TotalMilliseconds < pressAtMs + holdMs + watchMs)
+                        {
+                            double startedMs = clock.Elapsed.TotalMilliseconds;
+                            int[] pixels = grabber.Capture(watched.X, watched.Y);
+                            double endedMs = clock.Elapsed.TotalMilliseconds;
+                            double midMs = (startedMs + endedMs) / 2.0;
+                            captureMs.Add(endedMs - startedMs);
+                            if (lastMidMs >= 0.0)
+                            {
+                                sampleIntervalMs.Add(midMs - lastMidMs);
+                            }
+                            if (baseline == null)
+                            {
+                                baseline = pixels;
+                            }
+                            else if (!HasSamePixels(baseline, pixels))
+                            {
+                                run.ChangeMs[index] = midMs;
+                                run.BeforeChangeMs[index] = lastMidMs;
+                                break;
+                            }
+                            lastMidMs = midMs;
+                        }
+                    }
+                }
+            });
+            watcher.IsBackground = true;
+            watcher.Start();
+            try
+            {
+                run.StopReason = PutCursor(window, x, y);
+                for (int index = 0; index < count && run.StopReason == null; index++)
+                {
+                    double pressAtMs = settleMs + index * intervalMs;
+                    WaitUntil(clock, pressAtMs);
+                    run.StopReason = FindHeldCursorRefusal(window, x, y);
+                    if (run.StopReason != null)
+                    {
+                        break;
+                    }
+                    SendMouse(MOUSEEVENTF_LEFTDOWN, 0);
+                    run.PressMs[index] = clock.Elapsed.TotalMilliseconds;
+                    WaitUntil(clock, pressAtMs + holdMs);
+                    SendMouse(MOUSEEVENTF_LEFTUP, 0);
+                    run.ReleaseMs[index] = clock.Elapsed.TotalMilliseconds;
+                    run.Sent++;
+                }
+                WaitUntil(clock, clock.Elapsed.TotalMilliseconds + intervalMs);
+            }
+            finally
+            {
+                Volatile.Write(ref clicksToWatch, run.Sent);
+                RestoreCursor(cursorBefore);
+                watcher.Join();
+            }
+            run.ElapsedMs = clock.Elapsed.TotalMilliseconds;
+            run.CaptureMs = captureMs.ToArray();
+            run.SampleIntervalMs = sampleIntervalMs.ToArray();
+            return run;
+        }
+
         public static InputRun RunWheel(IntPtr window, int x, int y, int notchDelta, double notchesPerSecond, double seconds)
         {
             var run = new InputRun();
@@ -519,6 +817,91 @@ namespace DashboardMeasure
                 return "another window covers the point " + x + "," + y;
             }
             return null;
+        }
+
+        internal static IntPtr GetScreenContext()
+        {
+            return GetDC(IntPtr.Zero);
+        }
+
+        internal static IntPtr CreateMemoryContext(IntPtr screen)
+        {
+            return CreateCompatibleDC(screen);
+        }
+
+        internal static IntPtr CreateScreenBitmap(IntPtr screen, int width, int height)
+        {
+            return CreateCompatibleBitmap(screen, width, height);
+        }
+
+        internal static IntPtr SelectIntoContext(IntPtr context, IntPtr item)
+        {
+            return SelectObject(context, item);
+        }
+
+        internal static int[] CopyScreenPixels(IntPtr screen, IntPtr memory, IntPtr bitmap, IntPtr previous, int left, int top, int width, int height)
+        {
+            BitBlt(memory, 0, 0, width, height, screen, left, top, SRCCOPY);
+            SelectObject(memory, previous);
+            var header = new BitmapInfoHeader
+            {
+                Size = (uint)Marshal.SizeOf(typeof(BitmapInfoHeader)),
+                Width = width,
+                Height = -height,
+                Planes = 1,
+                BitCount = 32,
+            };
+            var pixels = new int[width * height];
+            GetDIBits(memory, bitmap, 0, (uint)height, pixels, ref header, 0);
+            SelectObject(memory, bitmap);
+            return pixels;
+        }
+
+        internal static void ReleaseGrabber(IntPtr screen, IntPtr memory, IntPtr bitmap, IntPtr previous)
+        {
+            SelectObject(memory, previous);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+            ReleaseDC(IntPtr.Zero, screen);
+        }
+
+        static string FindDraggedCursorRefusal(IntPtr window, int x, int y)
+        {
+            int[] cursor = ReadCursor();
+            if (Math.Abs(cursor[0] - x) > ABSOLUTE_MOVE_SLACK_PX || Math.Abs(cursor[1] - y) > ABSOLUTE_MOVE_SLACK_PX)
+            {
+                return "the cursor left " + x + "," + y + " for " + cursor[0] + "," + cursor[1];
+            }
+            if (GetForegroundWindow() != window)
+            {
+                return "the foreground window is " + DescribeForeground();
+            }
+            return null;
+        }
+
+        static void SendAbsoluteMove(int x, int y)
+        {
+            int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            int dx = (int)(((long)(x - left) * ABSOLUTE_RANGE + width - 1) / width);
+            int dy = (int)(((long)(y - top) * ABSOLUTE_RANGE + height - 1) / height);
+            var move = new MouseInput { Dx = dx, Dy = dy, Flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK };
+            var inputs = new[] { new Input { Type = INPUT_MOUSE, Mouse = move } };
+            SendInput(1, inputs, Marshal.SizeOf(typeof(Input)));
+        }
+
+        static bool HasSamePixels(int[] first, int[] second)
+        {
+            for (int index = 0; index < first.Length; index++)
+            {
+                if (first[index] != second[index])
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         static string FindHeldCursorRefusal(IntPtr window, int x, int y)
@@ -713,6 +1096,12 @@ namespace DashboardMeasure
 
         [DllImport("user32.dll")]
         static extern uint GetDpiForSystem();
+
+        [DllImport("user32.dll")]
+        static extern int GetSystemMetrics(int index);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wide, IntPtr packed, uint flags, uint timeoutMs, out IntPtr result);
 
         [DllImport("user32.dll")]
         static extern IntPtr GetDC(IntPtr window);

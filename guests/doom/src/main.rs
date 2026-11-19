@@ -11,8 +11,8 @@ use nak_sdk::{
     FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
     FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
     FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
-    FRAME_BUTTON_YES, FRAME_INPUT_HAS_CAPTURE, FrameContext, MB, Style, Tone, Ui, Variant,
-    get_typed_text, id, nak_main,
+    FRAME_BUTTON_YES, FRAME_INPUT_HAS_CAPTURE, FrameContext, MB, Style, Tone, Ui, Variant, id,
+    nak_main, typed_text,
 };
 
 mod libc;
@@ -428,7 +428,7 @@ unsafe fn end_timedemo(game: &mut Game, now_us: u64) {
 // DOOM keeps only ASCII, and outside the naming of a save the Y button already sends y
 unsafe fn queue_typed_keys(game: &mut Game, frame: &FrameContext, is_naming_save: bool) {
     let keys = unsafe { &mut *KEYS.as_ptr() };
-    let typed = get_typed_text(frame)
+    let typed = typed_text(frame)
         .bytes()
         .filter(|byte| byte.is_ascii() && (is_naming_save || !matches!(byte, b'y' | b'Y')));
     for key in typed.map(|byte| byte.to_ascii_lowercase()) {
@@ -549,12 +549,12 @@ fn write_hud(ui: &mut Ui, frame: &FrameContext, hud: &HudForm, width: u16, game:
             if hud.shows_title {
                 ui.text(text, OUTSIDE_LEVEL_TITLE);
             }
-            ui.node(spacer);
+            ui.element(spacer);
             if frame.input_flags & FRAME_INPUT_HAS_CAPTURE == 0 {
                 ui.text(text.text_color(theme.text_muted), hud.play_hint);
             }
         }
-        ui.node(spacer);
+        ui.element(spacer);
         if !is_player_game {
             write_timedemo_controls(ui, hud, game);
         }
@@ -574,7 +574,7 @@ fn write_level_stats(ui: &mut Ui, hud: &HudForm, text: Style, spacer: Style) {
             .unwrap_or_default();
         ui.text(text, title);
     }
-    ui.node(spacer);
+    ui.element(spacer);
     let counts = [
         [stats.kills, stats.total_kills],
         [stats.items, stats.total_items],

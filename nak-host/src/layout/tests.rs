@@ -9,7 +9,7 @@ use crate::measure::measure;
 use crate::sandbox::test_support::test_header;
 use nak_abi::{FRAME_ELEMENTS_OFFSET, NakHeader, SectionLayout};
 use nak_ui::{
-    DISABLED_ALPHA, IntoStyle, Paint, Style, Theme, Tone, Variant, id, id_idx, with_alpha,
+    DISABLED_ALPHA, IntoStyle, Paint, Style, Theme, Tone, Variant, id, item_id, with_alpha,
 };
 
 const MEASURED_FRAMES: u64 = 100;
@@ -160,7 +160,7 @@ impl TestArena {
 
     fn write_text_input(&mut self, offset: u32, len: u32, bytes: &[u8]) {
         let start = offset as usize;
-        let header_end = start + TEXT_INPUT_HEADER_BYTES;
+        let header_end = start + TEXT_INPUT_HEADER_SIZE;
         let memory = self.as_bytes_mut();
         memory[start..header_end].copy_from_slice(&len.to_le_bytes());
         memory[header_end..header_end + bytes.len()].copy_from_slice(bytes);
@@ -279,7 +279,7 @@ fn build_layout_tour(solver: &mut LayoutSolver) {
     let area = ui.style_text_area(OTHER_FIELD).h(32);
     ui.container(Style::new().col().pad(8).gap(8).bg(HOST_ROOT_BG), |ui| {
         ui.container(Style::new().row().expand_w().gap(8), |ui| {
-            ui.node(Style::new().w(16).h(16).bg(HOST_ROOT_BG));
+            ui.element(Style::new().w(16).h(16).bg(HOST_ROOT_BG));
             ui.text(text.wrap().expand_w(), &words);
             let card = Style::new().row().pad(4).bg(HOST_ROOT_BG).id(CARD);
             ui.container(
@@ -292,18 +292,18 @@ fn build_layout_tour(solver: &mut LayoutSolver) {
         let wrap_row = Style::new().row().wrap().center_main().expand_w().gap(8);
         ui.container(wrap_row, |ui| {
             for width in [120, 90, 150, 60] {
-                ui.node(Style::new().w(width).h(width / 3).bg(HOST_ROOT_BG));
+                ui.element(Style::new().w(width).h(width / 3).bg(HOST_ROOT_BG));
             }
         });
         ui.container(Style::new().masonry().expand_w().gap(8), |ui| {
             for height in [40, 20, 30, 50] {
-                ui.node(Style::new().w(100).expand_w().h(height).bg(HOST_ROOT_BG));
+                ui.element(Style::new().w(100).expand_w().h(height).bg(HOST_ROOT_BG));
             }
         });
         ui.container(Style::new().col().center_cross().h(120).gap(4), |ui| {
-            ui.node(Style::new().expand_h().w(50).bg(HOST_ROOT_BG));
+            ui.element(Style::new().expand_h().w(50).bg(HOST_ROOT_BG));
             ui.text(text, "between");
-            ui.node(Style::new().expand_h().w(30).bg(HOST_ROOT_BG));
+            ui.element(Style::new().expand_h().w(30).bg(HOST_ROOT_BG));
         });
         ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
             ui.text(text, "name");
@@ -313,14 +313,14 @@ fn build_layout_tour(solver: &mut LayoutSolver) {
         ui.rgba_buffer(Style::new(), &[], 64, 32);
         ui.container(Style::new().row().expand_w().gap(8), |ui| {
             for permille in [333, 250] {
-                ui.node(Style::new().w_permille(permille).h(12).bg(HOST_ROOT_BG));
+                ui.element(Style::new().w_permille(permille).h(12).bg(HOST_ROOT_BG));
             }
-            ui.node(Style::new().expand_w().h(12).bg(HOST_ROOT_BG));
+            ui.element(Style::new().expand_w().h(12).bg(HOST_ROOT_BG));
         });
         let corner = Style::new().overlay().anchor_right().w(30).h(30);
-        ui.node(corner.bg(HOST_ROOT_BG));
+        ui.element(corner.bg(HOST_ROOT_BG));
         let band = Style::new().overlay().anchor_center_y().expand_w().h(20);
-        ui.node(band.bg(HOST_ROOT_BG));
+        ui.element(band.bg(HOST_ROOT_BG));
         ui.container(Style::new().row().gap(8), |ui| {
             ui.text(text.wrap(), &words);
             ui.text(text, "end");
@@ -330,13 +330,13 @@ fn build_layout_tour(solver: &mut LayoutSolver) {
 
 fn write_widths_with_no_sharing(ui: &mut Ui<&mut LayoutSolver>) {
     let node = Style::new().h(10).bg(HOST_ROOT_BG);
-    ui.node(node.w(300).max_w(200));
-    ui.node(node.w(100).min_w(150));
+    ui.element(node.w(300).max_w(200));
+    ui.element(node.w(100).min_w(150));
     ui.text(Style::new().font(10).max_w(50), &"word ".repeat(10));
-    ui.node(node.w(100).min_w(150).max_w(120));
+    ui.element(node.w(100).min_w(150).max_w(120));
     ui.container(Style::new().col().w(500), |ui| {
-        ui.node(node.expand_w().max_w(320));
-        ui.node(node.w_permille(800).max_w(300));
+        ui.element(node.expand_w().max_w(320));
+        ui.element(node.w_permille(800).max_w(300));
     });
     ui.container(Style::new().col().w(100), |ui| {
         ui.text(Style::new().font(10).min_w(180), "ab");
@@ -346,33 +346,33 @@ fn write_widths_with_no_sharing(ui: &mut Ui<&mut LayoutSolver>) {
 fn write_rows_that_share_up_to_caps(ui: &mut Ui<&mut LayoutSolver>) {
     let expanding = Style::new().expand_w().h(10).bg(HOST_ROOT_BG);
     ui.container(Style::new().row().w(2000), |ui| {
-        ui.node(expanding);
-        ui.node(expanding.max_w(600));
-        ui.node(expanding);
+        ui.element(expanding);
+        ui.element(expanding.max_w(600));
+        ui.element(expanding);
     });
     ui.container(Style::new().row().w(1001), |ui| {
-        ui.node(expanding.max_w(100));
-        ui.node(expanding.max_w(700));
-        ui.node(expanding);
+        ui.element(expanding.max_w(100));
+        ui.element(expanding.max_w(700));
+        ui.element(expanding);
     });
     ui.container(Style::new().row().w(500), |ui| {
-        ui.node(expanding.min_w(120));
-        ui.node(expanding);
+        ui.element(expanding.min_w(120));
+        ui.element(expanding);
     });
     ui.container(Style::new().row().center_main().w(1000), |ui| {
-        ui.node(expanding.max_w(200));
-        ui.node(expanding.max_w(200));
+        ui.element(expanding.max_w(200));
+        ui.element(expanding.max_w(200));
     });
     ui.container(Style::new().row().center_main().w(1000), |ui| {
-        ui.node(Style::new().w_permille(500).max_w(150).h(10));
-        ui.node(expanding.max_w(200));
-        ui.node(expanding.max_w(200));
+        ui.element(Style::new().w_permille(500).max_w(150).h(10));
+        ui.element(expanding.max_w(200));
+        ui.element(expanding.max_w(200));
     });
     ui.container(Style::new().row(), |ui| {
         ui.container(Style::new().col().expand_w().min_w(120), |ui| {
-            ui.node(Style::new().w(150).h(10));
+            ui.element(Style::new().w(150).h(10));
         });
-        ui.node(expanding.w(40));
+        ui.element(expanding.w(40));
     });
 }
 
@@ -381,31 +381,31 @@ fn write_row_in_deficit_with_a_least_width(ui: &mut Ui<&mut LayoutSolver>) {
     ui.container(Style::new().row().w(250), |ui| {
         ui.text(wrap.min_w(120), &"word ".repeat(4));
         ui.text(wrap, &"word ".repeat(10));
-        ui.node(Style::new().expand_w().min_w(60).h(10));
+        ui.element(Style::new().expand_w().min_w(60).h(10));
     });
 }
 
 fn write_heights_with_bounds(ui: &mut Ui<&mut LayoutSolver>) {
     let node = Style::new().w(10).bg(HOST_ROOT_BG);
     let expanding = node.h(10).expand_h();
-    ui.node(node.h(20).min_h(30));
+    ui.element(node.h(20).min_h(30));
     ui.container(Style::new().col().max_h(50), |ui| {
-        ui.node(node.h(40));
-        ui.node(node.h(40));
+        ui.element(node.h(40));
+        ui.element(node.h(40));
     });
     ui.container(Style::new().row().h(80), |ui| {
-        ui.node(node.expand_h().max_h(50));
+        ui.element(node.expand_h().max_h(50));
     });
     ui.container(Style::new().col().h(101), |ui| {
-        ui.node(expanding.max_h(30));
-        ui.node(expanding);
-        ui.node(expanding);
+        ui.element(expanding.max_h(30));
+        ui.element(expanding);
+        ui.element(expanding);
     });
     ui.container(Style::new().col().center_main().h(100), |ui| {
-        ui.node(expanding.max_h(20));
-        ui.node(expanding.max_h(30));
+        ui.element(expanding.max_h(20));
+        ui.element(expanding.max_h(30));
     });
-    ui.node(node.overlay().expand_h().max_h(70));
+    ui.element(node.overlay().expand_h().max_h(70));
 }
 
 fn write_fluid_masonry<E: Copy>(ui: &mut Ui<&mut LayoutSolver>, card: Style<E>)
@@ -414,7 +414,7 @@ where
 {
     ui.container(Style::new().masonry().expand_w().gap(10), |ui| {
         for height in [40, 60, 30, 50, 20] {
-            ui.node(card.h(height));
+            ui.element(card.h(height));
         }
     });
 }
@@ -422,17 +422,17 @@ where
 fn write_wrap_row_of_every_kind(ui: &mut Ui<&mut LayoutSolver>, row: Style) {
     let words = "word ".repeat(8);
     ui.container(row, |ui| {
-        ui.node(Style::new().w(90).h(10));
-        ui.node(Style::new().w(40).expand_w().expand_h().h(10));
-        ui.node(Style::new().min_w(30).max_w(120).expand_w().h(10));
+        ui.element(Style::new().w(90).h(10));
+        ui.element(Style::new().w(40).expand_w().expand_h().h(10));
+        ui.element(Style::new().min_w(30).max_w(120).expand_w().h(10));
         ui.text(Style::new().wrap().font(10), &words);
         ui.text(Style::new().wrap().expand_w().max_w(150).font(10), &words);
-        ui.node(Style::new().w_permille(300).h(10));
+        ui.element(Style::new().w_permille(300).h(10));
         ui.container(Style::new().col().expand_w(), |ui| {
-            ui.node(Style::new().w(70).h(10));
+            ui.element(Style::new().w(70).h(10));
         });
         ui.text(Style::new().wrap().expand_w().font(10), "ab cd");
-        ui.node(Style::new().expand_w().h(10));
+        ui.element(Style::new().expand_w().h(10));
     });
 }
 
@@ -494,7 +494,7 @@ fn find_element(solver: &LayoutSolver, id: u64) -> usize {
 }
 
 fn read_record(solver: &LayoutSolver, index: usize) -> &[u32] {
-    match solver.elements()[index].get_ext_idx() as usize {
+    match solver.elements()[index].ext_idx() as usize {
         0 => &[],
         ext_idx => {
             let record = &solver.frame.ext_words[ext_idx - 1..];
@@ -735,7 +735,7 @@ fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_e
 
     let request_focus = |arena: &mut TestArena, solver: &mut LayoutSolver, id: u64| {
         let start = arena.layout.frame_arena_offset as usize
-            + core::mem::offset_of!(FrameContext, requested_focus);
+            + core::mem::offset_of!(FrameContext, requested_focus_id);
         arena.as_bytes_mut()[start..start + 8].copy_from_slice(&id.to_le_bytes());
         solver.capture_and_validate_pass0(&arena.view()).unwrap();
         solver.get_requested_focus()
@@ -936,7 +936,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
 
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().masonry().gap(u16::MAX), |ui| {
-        ui.node(Style::new().w(u16::MAX).expand_w().h(10));
+        ui.element(Style::new().w(u16::MAX).expand_w().h(10));
     });
     solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
     assert_eq!(solver.get_node_rect(1).w, i32::from(u16::MAX));
@@ -951,15 +951,15 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     ui.container(Style::new().col().max_w(u16::MAX).max_h(u16::MAX), |ui| {
         ui.container(Style::new().row().w(u16::MAX).h(u16::MAX), |ui| {
             for _ in 0..3 {
-                ui.node(least_above_most.expand_w().expand_h());
+                ui.element(least_above_most.expand_w().expand_h());
             }
-            ui.node(widest.expand_w().expand_h());
+            ui.element(widest.expand_w().expand_h());
         });
         ui.container(Style::new().col().w(u16::MAX).h(u16::MAX), |ui| {
-            ui.node(least_above_most.expand_h());
-            ui.node(widest.expand_w().expand_h());
+            ui.element(least_above_most.expand_h());
+            ui.element(widest.expand_w().expand_h());
         });
-        ui.node(least_above_most.w_permille(1000));
+        ui.element(least_above_most.w_permille(1000));
         let line = Style::new()
             .row()
             .wrap()
@@ -967,10 +967,10 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
             .gap(u16::MAX)
             .pad(u16::MAX);
         ui.container(line, |ui| {
-            ui.node(least_above_most.expand_w().expand_h());
-            ui.node(widest.w(u16::MAX).expand_w().expand_h());
+            ui.element(least_above_most.expand_w().expand_h());
+            ui.element(widest.w(u16::MAX).expand_w().expand_h());
             ui.text(widest.wrap().expand_w().font(u16::MAX), "a b");
-            ui.node(Style::new().expand_w().expand_h());
+            ui.element(Style::new().expand_w().expand_h());
         });
     });
     solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
@@ -990,7 +990,7 @@ fn a_row_of_permille_children_past_i32_max_gives_every_child_its_share() {
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().row(), |ui| {
         for _ in 0..3_000 {
-            ui.node(Style::new().w_permille(1000).h(10));
+            ui.element(Style::new().w_permille(1000).h(10));
         }
     });
     let viewport = ClipRect::from_viewport(0, 0, 1_000_000, 600);
@@ -1012,7 +1012,7 @@ fn a_masonry_whose_columns_pass_i32_max_places_its_first_cards_and_stops_the_res
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().masonry().gap(1), |ui| {
         for _ in 0..cards {
-            ui.node(Style::new().w(100).h(u16::MAX));
+            ui.element(Style::new().w(100).h(u16::MAX));
         }
     });
     let viewport = ClipRect::from_viewport(0, 0, 202, 600);
@@ -1374,7 +1374,7 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
 
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col().pad(10), |ui| {
-        ui.node(Style::new().w(100).h(50));
+        ui.element(Style::new().w(100).h(50));
     });
     assert_eq!(solver.hit_test_index(50, 30), None);
     solver.solve(viewport, 0, 50, 30, 0, None, None, &atlas, &mut []);
@@ -1390,8 +1390,8 @@ fn a_short_tree_reports_its_own_height_while_its_root_stretches_to_the_viewport(
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col().pad(10).gap(4), |ui| {
-        ui.node(Style::new().w(100).h(50));
-        ui.node(Style::new().w(100).h(50));
+        ui.element(Style::new().w(100).h(50));
+        ui.element(Style::new().w(100).h(50));
     });
     let short = solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
     assert_eq!(short.content_h, 124);
@@ -1408,16 +1408,16 @@ fn expanding_children_share_the_final_height_of_their_parent_down_the_tree() {
     for _ in 0..2 {
         let mut ui = solver.begin_host_frame(0, 0);
         ui.container(Style::new().col().h(300), |ui| {
-            ui.node(node(40));
+            ui.element(node(40));
             let column = Style::new().col().center_main().expand_h().w(100);
             ui.container(column, |ui| {
-                ui.node(node(10).expand_h());
-                ui.node(node(10).expand_h());
-                ui.node(node(3));
+                ui.element(node(10).expand_h());
+                ui.element(node(10).expand_h());
+                ui.element(node(3));
             });
-            ui.node(node(10).expand_h());
+            ui.element(node(10).expand_h());
             ui.container(Style::new().col().center_main().h(60), |ui| {
-                ui.node(node(20));
+                ui.element(node(20));
             });
         });
         solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
@@ -1450,14 +1450,14 @@ fn an_expanding_wrap_text_and_wrap_row_share_the_free_width_of_a_row_and_break_i
     let message = "word ".repeat(40);
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().row().w(400).pad(8).gap(8), |ui| {
-        ui.node(Style::new().w(16).h(16));
+        ui.element(Style::new().w(16).h(16));
         ui.text(Style::new().wrap().expand_w().font(14), &message);
         ui.container(Style::new().row().wrap().expand_w().gap(8), |ui| {
             for _ in 0..4 {
-                ui.node(Style::new().w(60).h(10));
+                ui.element(Style::new().w(60).h(10));
             }
         });
-        ui.node(Style::new().w(80).h(24));
+        ui.element(Style::new().w(80).h(24));
     });
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
@@ -1477,12 +1477,12 @@ fn a_child_wider_than_its_parent_stops_at_the_parent_unless_it_sets_a_width_or_h
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().col().expand_w(), |ui| {
-            ui.node(Style::new().w(800).h(20));
+            ui.element(Style::new().w(800).h(20));
             ui.text(Style::new().wrap().expand_w().font(14), &paragraph);
             ui.text(Style::new().wrap().font(14), &paragraph);
         });
         ui.container(Style::new().col().w(200), |ui| {
-            ui.node(Style::new().w(300).expand_w().h(10));
+            ui.element(Style::new().w(300).expand_w().h(10));
         });
         ui.container(Style::new().col().w(100), |ui| {
             ui.container(Style::new().col(), |ui| {
@@ -1508,7 +1508,7 @@ fn a_row_without_a_width_gives_each_expanding_child_room_for_the_widest_one() {
         ui.container(Style::new().row().pad(4).gap(8), |ui| {
             for width in [120, 40] {
                 ui.container(Style::new().col().expand_w(), |ui| {
-                    ui.node(Style::new().w(width).h(10));
+                    ui.element(Style::new().w(width).h(10));
                 });
             }
         });
@@ -1532,21 +1532,21 @@ fn a_row_hands_its_permille_children_their_shares_before_its_expanding_children_
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
         ui.container(row.gap(7), |ui| {
-            ui.node(share(300));
-            ui.node(expanding);
+            ui.element(share(300));
+            ui.element(expanding);
         });
         ui.container(row.gap(7), |ui| {
-            ui.node(share(333));
-            ui.node(share(333));
-            ui.node(expanding);
+            ui.element(share(333));
+            ui.element(share(333));
+            ui.element(expanding);
         });
         ui.container(row, |ui| {
             for permille in [333, 333, 334] {
-                ui.node(share(permille));
+                ui.element(share(permille));
             }
         });
         ui.container(row, |ui| {
-            ui.node(share(1500));
+            ui.element(share(1500));
         });
     });
     let viewport = ClipRect::from_viewport(0, 0, 1200, 800);
@@ -1565,18 +1565,18 @@ fn a_permille_child_takes_its_share_of_the_inner_width_of_any_other_parent_and_t
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col().w_permille(750), |ui| {
         ui.container(Style::new().col().w(403), |ui| {
-            ui.node(share(250));
+            ui.element(share(250));
         });
         ui.container(Style::new().row().wrap().w(403), |ui| {
-            ui.node(share(500));
+            ui.element(share(500));
         });
         ui.container(Style::new().row().w(403), |ui| {
-            ui.node(Style::new().expand_w().h(10));
-            ui.node(share(1500).overlay());
+            ui.element(Style::new().expand_w().h(10));
+            ui.element(share(1500).overlay());
         });
         ui.container(Style::new().col(), |ui| {
-            ui.node(Style::new().w(400).h(10));
-            ui.node(share(500));
+            ui.element(Style::new().w(400).h(10));
+            ui.element(share(500));
         });
     });
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
@@ -1593,8 +1593,8 @@ fn a_permille_child_of_a_row_follows_its_row_and_keeps_no_width_of_an_earlier_so
     let build_row = |solver: &mut LayoutSolver, permille| {
         let mut ui = solver.begin_host_frame(0, 0);
         ui.container(Style::new().row(), |ui| {
-            ui.node(Style::new().w_permille(permille).h(10));
-            ui.node(Style::new().expand_w().h(10));
+            ui.element(Style::new().w_permille(permille).h(10));
+            ui.element(Style::new().expand_w().h(10));
         });
     };
     let solve_share = |solver: &mut LayoutSolver, view_w| {
@@ -1619,13 +1619,13 @@ fn an_element_with_the_permille_and_the_expand_flag_is_a_permille_child_of_its_r
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().row().w(400).gap(10), |ui| {
-            ui.node(fit);
-            ui.node(both);
-            ui.node(Style::new().expand_w().h(10));
+            ui.element(fit);
+            ui.element(both);
+            ui.element(Style::new().expand_w().h(10));
         });
         ui.container(Style::new().row().center_main().w(400).gap(10), |ui| {
-            ui.node(fit);
-            ui.node(both);
+            ui.element(fit);
+            ui.element(both);
         });
     });
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
@@ -1679,33 +1679,33 @@ fn a_row_in_deficit_shrinks_each_fit_child_in_proportion_to_its_room_above_its_m
         ui.container(Style::new().row().w(306).pad(3).gap(7), |ui| {
             ui.container(Style::new().col().pad(5).gap(6), |ui| {
                 ui.text(wrap, &long);
-                ui.node(node(40));
-                ui.node(node(20));
+                ui.element(node(40));
+                ui.element(node(20));
             });
             ui.container(Style::new().row().pad(5).gap(4), |ui| {
                 ui.text(wrap, &short);
-                ui.node(node(20));
+                ui.element(node(20));
             });
         });
         ui.container(Style::new().row().center_main().w(200).gap(8), |ui| {
             ui.text(Style::new().font(10), "label");
             ui.text(wrap, &long);
-            ui.node(Style::new().overlay().w(40).h(10));
+            ui.element(Style::new().overlay().w(40).h(10));
         });
         ui.container(Style::new().row().w(50).gap(8), |ui| {
             ui.text(wrap.pad(2), &long);
-            ui.node(node(60));
+            ui.element(node(60));
         });
         ui.container(Style::new().row().w(330).gap(8), |ui| {
             ui.container(Style::new().col().expand_w(), |ui| {
                 ui.text(wrap, &long);
-                ui.node(node(30));
+                ui.element(node(30));
             });
             ui.text(wrap, &long);
             ui.text(wrap, &short);
         });
         ui.container(Style::new().row().w(200).gap(8), |ui| {
-            ui.node(Style::new().w_permille(500).h(10));
+            ui.element(Style::new().w_permille(500).h(10));
             ui.text(wrap, &long);
             ui.rgba_buffer(Style::new(), &[], 30, 10);
         });
@@ -1772,7 +1772,7 @@ fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and
         ui.text(text_style, format_args!("count {}", 42));
         ui.button(HOST_BUTTON, "Go", Variant::Secondary);
     });
-    assert_eq!(ui.get_element_count(), 6);
+    assert_eq!(ui.element_count(), 6);
 
     let parents: Vec<u32> = solver
         .elements()
@@ -1819,8 +1819,8 @@ fn overlays_leave_the_flow_untouched_and_land_at_the_inner_origin_the_center_and
         .gap(8)
         .bg(HOST_ROOT_BG);
     ui.container(root, |ui| {
-        ui.node(Style::new().overlay().expand_w().h(20).bg(HOST_ROOT_BG));
-        ui.node(Style::new().w(100).h(50).bg(HOST_ROOT_BG));
+        ui.element(Style::new().overlay().expand_w().h(20).bg(HOST_ROOT_BG));
+        ui.element(Style::new().w(100).h(50).bg(HOST_ROOT_BG));
         let centered = Style::new()
             .col()
             .center_main()
@@ -1831,10 +1831,10 @@ fn overlays_leave_the_flow_untouched_and_land_at_the_inner_origin_the_center_and
             .h(60)
             .bg(HOST_ROOT_BG);
         ui.container(centered, |ui| {
-            ui.node(Style::new().w(40).h(20).bg(HOST_ROOT_BG));
-            ui.node(Style::new().overlay().expand_h().w(20).bg(HOST_ROOT_BG));
+            ui.element(Style::new().w(40).h(20).bg(HOST_ROOT_BG));
+            ui.element(Style::new().overlay().expand_h().w(20).bg(HOST_ROOT_BG));
         });
-        ui.node(
+        ui.element(
             Style::new()
                 .overlay()
                 .anchor_right()
@@ -1884,7 +1884,7 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().masonry().center_main().pad(5).gap(10), |ui| {
         for height in [100, 60, 80, 50] {
-            ui.node(Style::new().w(100).h(height));
+            ui.element(Style::new().w(100).h(height));
         }
     });
     let atlas = DeterministicAtlas;
@@ -1928,9 +1928,9 @@ fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_
                 ui.text(Style::new().wrap().expand_w().font(10), &"word ".repeat(8));
             });
             for height in [60, 80, 50] {
-                ui.node(card.h(height));
+                ui.element(card.h(height));
             }
-            ui.node(Style::new().overlay().w(50).expand_w().h(4));
+            ui.element(Style::new().overlay().w(50).expand_w().h(4));
         });
     });
     let mut solve_at = |view_w| {
@@ -1960,16 +1960,16 @@ fn a_fluid_masonry_stops_at_sixteen_columns_and_only_a_masonry_child_with_a_widt
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().masonry().w(1000).gap(4), |ui| {
             for _ in 0..17 {
-                ui.node(fluid);
+                ui.element(fluid);
             }
         });
         ui.container(Style::new().masonry().w(300), |ui| {
-            ui.node(Style::new().expand_w().h(10));
-            ui.node(Style::new().expand_w().h(10));
+            ui.element(Style::new().expand_w().h(10));
+            ui.element(Style::new().expand_w().h(10));
         });
         for parent in [Style::new().masonry().col(), Style::new().row().wrap()] {
             ui.container(parent.w(300).gap(10), |ui| {
-                ui.node(fluid);
+                ui.element(fluid);
             });
         }
     });
@@ -1997,7 +1997,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
             ui.button(HOST_BUTTON, "Skip", Variant::Secondary);
         });
         ui.text(style, "καλημέρα");
-        ui.node(Style::new().overlay().w(36).h(100));
+        ui.element(Style::new().overlay().w(36).h(100));
     });
     let viewport = ClipRect::from_viewport(0, 0, 200, 200);
     solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
@@ -2130,7 +2130,7 @@ fn a_text_hit_resolves_inside_the_box_under_the_pointer() {
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().row().gap(12), |ui| {
         ui.container(card, |ui| {
-            ui.node(Style::new().h(2));
+            ui.element(Style::new().h(2));
             ui.text(style, "left");
         });
         ui.container(card, |ui| {
@@ -2149,7 +2149,7 @@ fn a_text_hit_resolves_inside_the_box_under_the_pointer() {
 
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
-        ui.node(Style::new().h(30));
+        ui.element(Style::new().h(30));
         ui.text(style, "page");
         let frame = Style::new().overlay().w(200).h(100).border(PAINT_BORDER, 1);
         ui.container(frame, |ui| {
@@ -2216,9 +2216,9 @@ fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padd
     let empty = ui.style_text_field(OTHER_FIELD).h(0);
     ui.container(Style::new().col().w(300), |ui| {
         ui.container(Style::new().row().w(300).gap(8), |ui| {
-            ui.node(Style::new().w(50).h(20));
+            ui.element(Style::new().w(50).h(20));
             ui.text_field_copy(field, &long_text);
-            ui.node(Style::new().w(40).h(20));
+            ui.element(Style::new().w(40).h(20));
         });
         ui.text_field_copy(empty, "");
     });
@@ -2319,7 +2319,7 @@ fn a_progress_bar_always_writes_its_fill_and_draws_it_only_past_zero_width() {
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0, 0);
         ui.progress_bar(permille, Tone::Success);
-        assert_eq!(ui.get_element_count(), 2);
+        assert_eq!(ui.element_count(), 2);
         let atlas = DeterministicAtlas;
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
@@ -2436,15 +2436,15 @@ fn an_element_with_no_id_lights_with_its_nearest_ancestor_with_an_id_and_with_no
         let track = ui.bake(block.hover(lit));
         for row in [ROW, OTHER_ROW] {
             ui.container(Style::new().row().gap(8).id(row), |ui| {
-                ui.node(track);
+                ui.element(track);
                 ui.text(Style::new().font(14).text_color(HOST_TEXT_COLOR), "label");
             });
         }
-        ui.node(block.hover(lit));
-        ui.node(press_only);
+        ui.element(block.hover(lit));
+        ui.element(press_only);
     });
     assert_eq!(solver.frame.ext_words.len(), 10);
-    let [baked, found] = [2, 7].map(|index| solver.elements()[index].get_ext_idx());
+    let [baked, found] = [2, 7].map(|index| solver.elements()[index].ext_idx());
     assert_eq!([baked, found], [6, 6]);
     let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
     let [track, other_track, ownerless, press_only] = rest[..] else {
@@ -2541,7 +2541,7 @@ fn each_frame_paints_by_its_own_owners_while_the_ids_move_between_its_elements()
         ui.container(Style::new().col().pad(8).id(root), |ui| {
             ui.container(Style::new().row().pad(4).id(row), |ui| {
                 let block = Style::new().w(40).h(20).bg(PAINT_REST_BG).id(child);
-                ui.node(block.hover(Paint::new().bg(PAINT_HOVER_BG)));
+                ui.element(block.hover(Paint::new().bg(PAINT_HOVER_BG)));
             });
         });
         solve_painted(&mut solver, NO_POINTER, 0);
@@ -2641,7 +2641,7 @@ fn a_component_with_an_id_of_0_is_disabled_in_the_faded_colors_of_its_state_at_i
         [2, 4, 6, 11, 19]
     );
     assert_eq!(
-        collect_indices(|elem| elem.get_ext_idx() != 0),
+        collect_indices(|elem| elem.ext_idx() != 0),
         [1, 3, 5, 8, 16]
     );
     let read_colors = |index: usize| {
@@ -2790,22 +2790,22 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
             .w(100)
             .hover(lit)
             .row();
-        ui.node(sized);
-        ui.node(reordered);
+        ui.element(sized);
+        ui.element(reordered);
         for index in 0..2 {
-            let button = ui.style_button(id_idx("sized_button", index), Variant::Secondary);
-            ui.node(button.min_w(120));
+            let button = ui.style_button(item_id("sized_button", index), Variant::Secondary);
+            ui.element(button.min_w(120));
         }
         let button = ui.style_button(CARD_BUTTON, Variant::Secondary);
-        ui.node(button);
-        ui.node(button.hover(lit));
-        ui.node(button.hover(Paint::NONE));
-        ui.node(button.hover(Paint::NONE).active(Paint::NONE));
-        ui.node(button.hover(Paint::NONE).active(Paint::NONE).max_h(40));
-        ui.node(button.min_w(0));
+        ui.element(button);
+        ui.element(button.hover(lit));
+        ui.element(button.hover(Paint::NONE));
+        ui.element(button.hover(Paint::NONE).active(Paint::NONE));
+        ui.element(button.hover(Paint::NONE).active(Paint::NONE).max_h(40));
+        ui.element(button.min_w(0));
         let baked = Style::new().hover(lit).active(pressed);
         let baked = ui.bake(baked.min_w(100).max_w(300).min_h(20).max_h(50));
-        ui.node(baked.active(Paint::NONE).min_w(140).max_h(70));
+        ui.element(baked.active(Paint::NONE).min_w(140).max_h(70));
     });
     let theme = Theme::MOCHA;
     let hover = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
@@ -2846,7 +2846,7 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
     assert_eq!(records, expected);
     let elements = solver.elements();
     assert_eq!(elements[1], elements[2]);
-    let [first, second, base, kept] = [3, 4, 5, 10].map(|index| elements[index].get_ext_idx());
+    let [first, second, base, kept] = [3, 4, 5, 10].map(|index| elements[index].ext_idx());
     assert_eq!([first, kept], [second, base]);
     assert_eq!(solver.frame.ext_words.len(), 76);
 }
@@ -2858,7 +2858,7 @@ fn a_frame_whose_records_hold_only_bounds_builds_no_owners_table() {
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col().pad(8).id(ROW), |ui| {
         let block = Style::new().w(40).h(20).bg(PAINT_REST_BG).id(CARD);
-        ui.node(block.min_w(40));
+        ui.element(block.min_w(40));
     });
     let rest = solve_painted(&mut solver, NO_POINTER, 0);
     let on_block = calculate_center(&solver, 1);
@@ -3081,11 +3081,11 @@ fn the_expanding_children_of_a_wrap_row_break_lines_at_their_widths_and_fill_eac
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().row().wrap().gap(10), |ui| {
         for width in [100, 100, 100, 250] {
-            ui.node(Style::new().w(width).expand_w().h(20));
+            ui.element(Style::new().w(width).expand_w().h(20));
         }
-        ui.node(Style::new().w(200).h(20));
-        ui.node(Style::new().w(180).h(20));
-        ui.node(Style::new().w(100).expand_w().h(20));
+        ui.element(Style::new().w(200).h(20));
+        ui.element(Style::new().w(180).h(20));
+        ui.element(Style::new().w(100).expand_w().h(20));
     });
     let viewport = ClipRect::from_viewport(0, 0, 400, 300);
     solver.solve(
@@ -3120,7 +3120,7 @@ fn capped_children_of_a_wrap_row_share_each_line_up_to_their_caps_and_a_lone_one
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().row().wrap().center_main().gap(10), |ui| {
         for _ in 0..3 {
-            ui.node(Style::new().min_w(100).max_w(150).expand_w().h(20));
+            ui.element(Style::new().min_w(100).max_w(150).expand_w().h(20));
         }
     });
     let all_on_one_line = [[0, 0, 127], [137, 0, 127], [274, 0, 126]];
@@ -3159,14 +3159,14 @@ fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
         let node = Style::new().w(100).h(20);
         ui.container(line, |ui| {
             ui.text(text.max_w(200), &words);
-            ui.node(node);
+            ui.element(node);
         });
         ui.container(line, |ui| {
             ui.text(text, &words);
-            ui.node(node);
+            ui.element(node);
         });
         ui.container(Style::new().row().wrap().w(300).gap(10), |ui| {
-            ui.node(Style::new().w(50).h(20));
+            ui.element(Style::new().w(50).h(20));
             ui.container(Style::new().col().expand_w(), |ui| {
                 ui.text(Style::new().font(10), "ab");
             });
@@ -3176,15 +3176,15 @@ fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
         });
         ui.container(Style::new().row().wrap().w(300).gap(10), |ui| {
             ui.container(Style::new().col().min_w(40).expand_w(), |ui| {
-                ui.node(Style::new().w(100).h(10));
+                ui.element(Style::new().w(100).h(10));
             });
-            ui.node(Style::new().w(200).h(20));
+            ui.element(Style::new().w(200).h(20));
         });
         ui.container(Style::new().row().wrap().w(300).gap(10), |ui| {
-            ui.node(Style::new().w(100).h(20));
+            ui.element(Style::new().w(100).h(20));
             ui.container(Style::new().row().wrap().expand_w(), |ui| {
-                ui.node(Style::new().w(60).h(20));
-                ui.node(Style::new().w(60).h(20));
+                ui.element(Style::new().w(60).h(20));
+                ui.element(Style::new().w(60).h(20));
             });
         });
     });
@@ -3230,22 +3230,22 @@ fn a_child_of_a_wrap_row_that_expands_in_height_fills_its_line_inside_its_bounds
     ui.container(Style::new().col(), |ui| {
         let line = Style::new().row().wrap().w(400).gap(10);
         ui.container(line, |ui| {
-            ui.node(node(20).expand_h());
-            ui.node(node(60));
-            ui.node(node(10).expand_h().max_h(30));
-            ui.node(node(15).expand_h());
-            ui.node(node(35));
+            ui.element(node(20).expand_h());
+            ui.element(node(60));
+            ui.element(node(10).expand_h().max_h(30));
+            ui.element(node(15).expand_h());
+            ui.element(node(35));
         });
         ui.container(line.h(100), |ui| {
-            ui.node(node(10).expand_h());
-            ui.node(node(40));
+            ui.element(node(10).expand_h());
+            ui.element(node(40));
         });
         ui.container(line, |ui| {
             ui.container(Style::new().col().w(100).expand_h(), |ui| {
-                ui.node(Style::new().w(10).h(10).expand_h());
-                ui.node(Style::new().w(10).h(5));
+                ui.element(Style::new().w(10).h(10).expand_h());
+                ui.element(Style::new().w(10).h(5));
             });
-            ui.node(node(50));
+            ui.element(node(50));
         });
     });
     let viewport = ClipRect::from_viewport(0, 0, 400, 600);
@@ -3340,11 +3340,11 @@ fn each_line_of_a_wrap_row_with_an_uncapped_expanding_child_ends_at_its_edge_at_
 #[test]
 fn the_hover_ids_are_the_id_under_the_pointer_and_its_nearest_five_ancestors_with_one() {
     let mut solver = LayoutSolver::new();
-    let ids: [u64; 8] = array::from_fn(|depth| id_idx("level", depth as u32));
+    let ids: [u64; 8] = array::from_fn(|depth| item_id("level", depth as u32));
     let mut ui = solver.begin_host_frame(0, 0);
     fn write_level(ui: &mut Ui<&mut LayoutSolver>, ids: &[u64]) {
         let Some((&id, inner)) = ids.split_first() else {
-            ui.node(Style::new().w(20).h(20).bg(PAINT_REST_BG));
+            ui.element(Style::new().w(20).h(20).bg(PAINT_REST_BG));
             return;
         };
         ui.container(Style::new().col().pad(4).id(id), |ui| {
@@ -3536,7 +3536,7 @@ fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
         ui.container(Style::new().col(), |ui| {
             ui.container(Style::new().row().gap(8).bg(HOST_ROOT_BG), |ui| {
                 ui.text_field_copy(field.text_color(HOST_TEXT_COLOR), text);
-                ui.node(Style::new().w(20).h(10).bg(HOST_ROOT_BG));
+                ui.element(Style::new().w(20).h(10).bg(HOST_ROOT_BG));
                 ui.text(Style::new().wrap().font(14), &"word ".repeat(20));
             });
         });
@@ -3648,7 +3648,7 @@ fn measure_layout_solve_on_ten_thousand_fluid_cards_with_a_baked_max_w() {
         let card = ui.bake(card.max_w(320));
         let text = Style::new().wrap().expand_w().font(14);
         for index in 0..10_000 {
-            ui.container(card.id(id_idx("card", index)), |ui| {
+            ui.container(card.id(item_id("card", index)), |ui| {
                 ui.text(text.text_color(HOST_TEXT_COLOR), MEASURED_TEXT_LINE);
             });
         }

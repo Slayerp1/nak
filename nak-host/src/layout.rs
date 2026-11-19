@@ -18,7 +18,7 @@ use nak_abi::{
     ICON_CLOSE, ICON_COUNT, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED,
     LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW,
     LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE,
-    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, TEXT_INPUT_HEADER_BYTES, UiElement,
+    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, TEXT_INPUT_HEADER_SIZE, UiElement,
     count_ext_record_words,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui, find_ext_idx};
@@ -447,7 +447,7 @@ impl CapturedFrame {
                 });
             }
 
-            let ext_idx = elem.get_ext_idx();
+            let ext_idx = elem.ext_idx();
             if ext_idx != 0 {
                 let Some(mask) = read_valid_ext_mask(&self.ext_words, ext_idx as usize) else {
                     cold_path();
@@ -547,7 +547,7 @@ impl CapturedFrame {
         self.requested_focus = self
             .text_inputs
             .iter()
-            .find(|input| input.id == ctx.requested_focus)
+            .find(|input| input.id == ctx.requested_focus_id)
             .map_or(0, |input| input.id);
         // @PERF One check over the text of the whole frame. A check per text made Pass 0 of the 10,000 card dashboard 15 % slower
         match String::from_utf8(mem::take(text_bytes)) {
@@ -690,7 +690,7 @@ impl LayoutSolver {
         let mut hover_ids = [0; FRAME_HOVER_IDS];
         hover_ids[0] = hot_id;
         let frame = FrameContext {
-            hot_id,
+            hover_id: hot_id,
             clicked_id,
             hover_ids,
             ..FrameContext::default()
@@ -2198,7 +2198,7 @@ impl LayoutSolver {
         for position in 0..self.visible_indices.len() {
             let i = self.visible_indices[position] as usize;
             let mut elem = self.frame.elements[i];
-            if elem.get_ext_idx() != 0 && hot_index.is_some() {
+            if elem.ext_idx() != 0 && hot_index.is_some() {
                 self.apply_paint(i, is_pressed, &mut elem);
             }
             let flags = elem.layout_flags;
@@ -2467,7 +2467,7 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn apply_paint(&mut self, index: usize, is_pressed: bool, elem: &mut UiElement) {
-        let record_start = elem.get_ext_idx() as usize - 1;
+        let record_start = elem.ext_idx() as usize - 1;
         let mask = self.frame.ext_words[record_start];
         if (mask & (EXT_HOVER_PAINT | EXT_ACTIVE_PAINT)) == 0 {
             return;
@@ -2700,7 +2700,7 @@ impl LayoutSolver {
 
 impl ElementSink for &mut LayoutSolver {
     fn write_element(&mut self, mut element: UiElement) -> bool {
-        let ext_idx = element.get_ext_idx() as usize;
+        let ext_idx = element.ext_idx() as usize;
         if ext_idx != 0 && (self.frame.ext_words[ext_idx - 1] & EXT_SIZING) != 0 {
             element.layout_flags |= LAYOUT_HOST_SIZED;
         }
@@ -2747,12 +2747,12 @@ impl ElementSink for &mut LayoutSolver {
         &self.frame.ext_words
     }
 
-    fn find_ext(&self, record: &[u32]) -> u32 {
+    fn find_ext_idx(&self, record: &[u32]) -> u32 {
         find_ext_idx(&self.frame.ext_words, record)
     }
 
     fn write_ext(&mut self, record: &[u32]) -> u32 {
-        let ext_idx = self.find_ext(record);
+        let ext_idx = self.find_ext_idx(record);
         if ext_idx != 0 {
             return ext_idx;
         }
@@ -2962,7 +2962,7 @@ fn read_size_bounds(ext_words: &[u32], elem: &UiElement) -> SizeBounds {
     if (elem.layout_flags & LAYOUT_HOST_SIZED) == 0 {
         return NO_SIZE_BOUNDS;
     }
-    SizeBounds::read_sizing_block(ext_words, elem.get_ext_idx() as usize)
+    SizeBounds::read_sizing_block(ext_words, elem.ext_idx() as usize)
 }
 
 // @SECURITY The header sits 4-byte aligned in .data + .bss or the heap, the sections that outlive the frame, a capacity near u32::MAX fails the checked sum, and only the first len bytes are returned
@@ -2974,9 +2974,9 @@ fn read_text_input<'a>(arena: &GuestArena<'a>, elem: &UiElement) -> Option<&'a [
     if !has_field_id || is_rgba || capacity == 0 || (elem.text_offset & 3) != 0 {
         return None;
     }
-    let field_bytes = capacity.checked_add(TEXT_INPUT_HEADER_BYTES as u32)?;
+    let field_bytes = capacity.checked_add(TEXT_INPUT_HEADER_SIZE as u32)?;
     let field = arena.slice_persistent(elem.text_offset, field_bytes)?;
-    let (header, bytes) = field.split_first_chunk::<TEXT_INPUT_HEADER_BYTES>()?;
+    let (header, bytes) = field.split_first_chunk::<TEXT_INPUT_HEADER_SIZE>()?;
     bytes.get(..u32::from_le_bytes(*header) as usize)
 }
 

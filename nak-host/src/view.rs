@@ -29,7 +29,7 @@ use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
 use crate::text_edit::{TextEdit, TextUnit};
 use nak_abi::{
     FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
-    FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, GpuPrimitive, MAX_IMAGE_BYTES, NAK_FILE_SUFFIX,
+    FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, GpuPrimitive, MAX_IMAGE_SIZE, NAK_FILE_SUFFIX,
     NakHeader, WireRequest, WireResponse,
 };
 use nak_ui::Tone;
@@ -526,7 +526,7 @@ impl View {
                 self.solve_cache.forget();
                 let mut ui = self
                     .solver
-                    .begin_host_frame(context.hot_id, context.clicked_id);
+                    .begin_host_frame(context.hover_id, context.clicked_id);
                 build_status_page(&mut ui, &address, status);
                 record_host_frame(timings, started);
                 return None;
@@ -553,10 +553,10 @@ impl View {
             {
                 instance.write_text_input(input.address, field.edit.get_text());
             }
-            context.focused_field = field.id;
+            context.focused_id = field.id;
             context.input_flags |= mem::take(&mut field.pending_flags);
         }
-        self.input.focused_field = context.focused_field;
+        self.input.focused_field = context.focused_id;
         Some(RenderJob {
             ticket,
             instance,
@@ -1459,10 +1459,10 @@ fn read_image_file(path: &Path) -> Result<Vec<u8>, LoadError> {
     let file = File::open(path).map_err(cannot_read)?;
     let mut image = Vec::new();
     (&file)
-        .take(MAX_IMAGE_BYTES + 1)
+        .take(MAX_IMAGE_SIZE + 1)
         .read_to_end(&mut image)
         .map_err(cannot_read)?;
-    if image.len() as u64 > MAX_IMAGE_BYTES {
+    if image.len() as u64 > MAX_IMAGE_SIZE {
         let size = file.metadata().map_err(cannot_read)?.len();
         return Err(LoadError::TooLarge(size));
     }

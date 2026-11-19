@@ -15,7 +15,7 @@ use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::text_edit::TextEdit;
 use crate::view::{FrameTimings, GuestAddress, View};
 use nak_abi::{FRAME_ELEMENTS_OFFSET, FrameContext, GpuPrimitive, UiElement};
-use nak_ui::id_idx;
+use nak_ui::item_id;
 
 const SAMPLES_VARIABLE: &str = "NAK_MEASURE_SAMPLES";
 const PASTED_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789\n";
@@ -235,7 +235,7 @@ fn find_open_button_centers() -> [[i32; 2]; 2] {
     let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
     solver.solve(view_rect, 0, -1, -1, 0, None, None, &BakedAtlas, &mut []);
     [0, 1].map(|card| {
-        let open = id_idx(OPEN_ID_NAME, card);
+        let open = item_id(OPEN_ID_NAME, card);
         let index = solver
             .elements()
             .iter()
@@ -372,7 +372,7 @@ fn measure_showcase_solve_at_the_top() {
 fn measure_paste_into_a_text_area() {
     let mut instance = load_guest("showcase");
     let controls = FrameContext {
-        clicked_id: nak_ui::id_idx("section", 1),
+        clicked_id: nak_ui::item_id("section", 1),
         ..build_view_context()
     };
     instance.run_render(controls).unwrap();

@@ -3,7 +3,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use nak_sdk::{FrameContext, MB, Style, TextBuffer, Tone, Ui, Variant, id, id_idx, nak_main};
+use nak_sdk::{FrameContext, MB, Style, TextBuffer, Tone, Ui, Variant, id, item_id, nak_main};
 
 const DEFAULT_CARD_COUNT: u32 = 10_000;
 const MAX_CARD_COUNT: u32 = 25_000;
@@ -70,7 +70,7 @@ fn render(ui: &mut Ui, ctx: &FrameContext) {
         INITIALIZED.store(1, Ordering::Relaxed);
         write_u32_into_count_text(DEFAULT_CARD_COUNT);
     }
-    let is_count_focused = ctx.focused_field == COUNT_FIELD;
+    let is_count_focused = ctx.focused_id == COUNT_FIELD;
     let was_count_focused = COUNT_FOCUSED.load(Ordering::Relaxed) != 0;
     COUNT_FOCUSED.store(u32::from(is_count_focused), Ordering::Relaxed);
     if ui.respond(COUNT_FIELD).submitted || (was_count_focused && !is_count_focused) {
@@ -96,7 +96,7 @@ fn render(ui: &mut Ui, ctx: &FrameContext) {
     ui.container(Style::new().col().bg(theme.bg), |ui| {
         let page = Style::new().col().expand_w().pad(16).gap(12);
         ui.container(page, |ui| {
-            ui.node(Style::new().h(BAR_ROW_HEIGHT));
+            ui.element(Style::new().h(BAR_ROW_HEIGHT));
             let board = if masonry {
                 Style::new().masonry().expand_w().gap(12)
             } else {
@@ -183,7 +183,7 @@ fn write_pinned_bar(ui: &mut Ui, layout: u32, live: bool, clicks: u32) {
         .bg(theme.bg)
         .id(BAR_BACKDROP);
     ui.container(backdrop, |ui| {
-        ui.node(Style::new().h(16));
+        ui.element(Style::new().h(16));
         let row = Style::new()
             .row()
             .center_cross()
@@ -205,7 +205,7 @@ fn write_pinned_bar(ui: &mut Ui, layout: u32, live: bool, clicks: u32) {
                     .bg(theme.surface)
                     .border(theme.border, 1)
                     .text_color(theme.text);
-                ui.text_input(count_field, COUNT_TEXT.get_ref(), "");
+                ui.text_input(count_field, &COUNT_TEXT, "");
                 ui.text(Style::new().font(16).text_color(theme.text_muted), "cards");
             });
             ui.container(ui.style_pill_group(), |ui| {
@@ -216,7 +216,7 @@ fn write_pinned_bar(ui: &mut Ui, layout: u32, live: bool, clicks: u32) {
             let counter = Style::new().font(16).text_color(theme.text);
             ui.text(counter, ("clicks: ", clicks));
         });
-        ui.node(Style::new().h(12));
+        ui.element(Style::new().h(12));
     });
 }
 
@@ -266,7 +266,7 @@ fn write_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {
             ui.text(note_style, note);
         }
         ui.container(Style::new().row().gap(8), |ui| {
-            ui.button(id_idx(OPEN_ID_NAME, index), "Open", Variant::Secondary);
+            ui.button(item_id(OPEN_ID_NAME, index), "Open", Variant::Secondary);
         });
     });
 }

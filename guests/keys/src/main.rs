@@ -6,8 +6,8 @@ use nak_sdk::{
     FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
     FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
     FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
-    FRAME_BUTTON_YES, FRAME_TYPED_BYTES, FrameContext, Style, TextBuffer, Tone, Ui, get_typed_text,
-    id, nak_main,
+    FRAME_BUTTON_YES, FRAME_TYPED_SIZE, FrameContext, Style, TextBuffer, Tone, Ui, id, nak_main,
+    typed_text,
 };
 
 const HINT: &str =
@@ -37,7 +37,7 @@ const BUTTONS: [Button; 16] = [
     Button::new(FRAME_BUTTON_MENU_BACK, "Menu back (Backspace)"),
 ];
 
-static TYPED: TextBuffer<FRAME_TYPED_BYTES> = TextBuffer::new();
+static TYPED: TextBuffer<FRAME_TYPED_SIZE> = TextBuffer::new();
 
 struct Button {
     bit: u32,
@@ -52,7 +52,7 @@ impl Button {
 
 fn render(ui: &mut Ui, frame: &FrameContext) {
     ui.request_capture();
-    let typed = get_typed_text(frame);
+    let typed = typed_text(frame);
     if !typed.is_empty() {
         TYPED.set(typed);
     }

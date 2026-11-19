@@ -7,8 +7,8 @@ use bytemuck::{Pod, Zeroable};
 use ed25519_dalek::{Signer, SigningKey};
 
 use nak_abi::{
-    ARENA_CODE_OFFSET, HeaderError, NAK_ABI_VERSION, NAK_MAGIC, NAK_SIGNED_HEADER_BYTES, NakHeader,
-    NakManifestSection, OS_PAGE_BYTES, SYM_NAME_BYTES, SYM_TAG_BYTES, SYM_TAG_PREFIX,
+    ABI_VERSION, ARENA_CODE_OFFSET, HeaderError, NAK_MAGIC, NakHeader, NakManifestSection,
+    OS_PAGE_SIZE, SIGNED_HEADER_SIZE, SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX, SYM_TAG_SIZE,
     SectionLayout, signed_message_parts,
 };
 
@@ -41,7 +41,7 @@ impl Packed {
     pub fn format_symbols(&self) -> String {
         let header: NakHeader = bytemuck::pod_read_unaligned(&self.image[..size_of::<NakHeader>()]);
         let mut text = String::from(SYM_TAG_PREFIX);
-        for byte in &header.signature[..SYM_TAG_BYTES] {
+        for byte in &header.signature[..SYM_TAG_SIZE] {
             write!(text, "{byte:02x}").expect("writing to a String");
         }
         text.push('\n');
@@ -266,7 +266,7 @@ fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32]) -> Result<NakHeader, Pac
     };
     let header = NakHeader {
         magic: NAK_MAGIC,
-        abi_version: NAK_ABI_VERSION,
+        abi_version: ABI_VERSION,
         flags: 0,
         permissions: m.permissions,
         app_version: m.app_version,
@@ -312,7 +312,7 @@ fn build_image(header: &NakHeader, guest: &GuestElf<'_>, key: &SigningKey) -> Ve
     }
     image.resize(data_end, 0);
     let signature = key.sign(&signed_message_parts(&image).concat());
-    image[NAK_SIGNED_HEADER_BYTES..size_of::<NakHeader>()].copy_from_slice(&signature.to_bytes());
+    image[SIGNED_HEADER_SIZE..size_of::<NakHeader>()].copy_from_slice(&signature.to_bytes());
     image
 }
 
@@ -345,7 +345,7 @@ fn collect_functions(
             continue;
         }
         let name = read_name(strings, sym.st_name, "symbol name")?;
-        if name.is_empty() || !name.iter().all(|byte| SYM_NAME_BYTES.contains(byte)) {
+        if name.is_empty() || !name.iter().all(|byte| SYM_NAME_BYTE_RANGE.contains(byte)) {
             continue;
         }
         let symbol = Symbol {
@@ -404,7 +404,7 @@ fn read_pod<T: Pod>(bytes: &[u8], offset: usize, what: &'static str) -> Result<T
 }
 
 fn round_up_to_page(size: u32) -> u32 {
-    size.checked_next_multiple_of(OS_PAGE_BYTES).unwrap_or(size)
+    size.checked_next_multiple_of(OS_PAGE_SIZE).unwrap_or(size)
 }
 
 #[cfg(test)]
@@ -470,18 +470,18 @@ mod tests {
             (
                 ".rodata linked one page higher",
                 rodata + offset_of!(Elf32Shdr, sh_addr),
-                rodata_addr + OS_PAGE_BYTES,
+                rodata_addr + OS_PAGE_SIZE,
                 PackError::LayoutMismatch {
                     section: ".rodata",
-                    elf: rodata_addr + OS_PAGE_BYTES,
+                    elf: rodata_addr + OS_PAGE_SIZE,
                     header: rodata_addr,
                 },
             ),
             (
                 "heap above the cap",
                 manifest_bytes + offset_of!(NakManifestSection, heap_size),
-                MAX_HEAP_SIZE + OS_PAGE_BYTES,
-                PackError::Header(HeaderError::InvalidHeapSize(MAX_HEAP_SIZE + OS_PAGE_BYTES)),
+                MAX_HEAP_SIZE + OS_PAGE_SIZE,
+                PackError::Header(HeaderError::InvalidHeapSize(MAX_HEAP_SIZE + OS_PAGE_SIZE)),
             ),
             (
                 "manifest of the old 12 byte size",

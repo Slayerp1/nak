@@ -102,7 +102,7 @@ pub struct Ui<S> {
     hover_wake_requested: bool,
     hover_ids: [u64; FRAME_HOVER_IDS],
     clicked_id: u64,
-    focused_field: u64,
+    focused_id: u64,
     input_flags: u32,
     requested_focus: u64,
     component_paints: [u32; COMPONENT_PAINTS],
@@ -124,7 +124,7 @@ impl<S: ElementSink> Ui<S> {
             hover_wake_requested: false,
             hover_ids: frame.hover_ids,
             clicked_id: frame.clicked_id,
-            focused_field: frame.focused_field,
+            focused_id: frame.focused_id,
             input_flags: frame.input_flags,
             requested_focus: 0,
             component_paints: [0; COMPONENT_PAINTS],
@@ -140,7 +140,7 @@ impl<S: ElementSink> Ui<S> {
         children: impl FnOnce(&mut Self),
     ) -> Response {
         let index = self.count;
-        let response = self.node(style);
+        let response = self.element(style);
         let parent = self.current_parent;
         self.current_parent = index;
         children(self);
@@ -149,7 +149,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     #[inline]
-    pub fn node(&mut self, style: impl IntoStyle) -> Response {
+    pub fn element(&mut self, style: impl IntoStyle) -> Response {
         let element = self.build_element(style);
         self.emit(element)
     }
@@ -194,7 +194,7 @@ impl<S: ElementSink> Ui<S> {
     #[inline(always)]
     pub fn bake(&mut self, style: Style<Ext>) -> Style {
         let Style { element, ext } = style;
-        let base_ext_idx = element.get_ext_idx();
+        let base_ext_idx = element.ext_idx();
         let has_bounds = (ext.min_w | ext.max_w | ext.min_h | ext.max_h) != 0;
         let ext_idx = if base_ext_idx == 0 && !has_bounds {
             let hover = ext.hover.unwrap_or(Paint::NONE);
@@ -271,7 +271,7 @@ impl<S: ElementSink> Ui<S> {
                     .h(PILL_DOT_SIZE)
                     .radius(4)
                     .bg(color);
-                ui.node(dot);
+                ui.element(dot);
             }
             if label_width > 0 {
                 let label_style = Style::new()
@@ -294,12 +294,22 @@ impl<S: ElementSink> Ui<S> {
         })
     }
 
-    pub fn text_field(&mut self, id: u64, buffer: TextBufferRef, placeholder: &str) -> Response {
+    pub fn text_field(
+        &mut self,
+        id: u64,
+        buffer: impl Into<TextBufferRef>,
+        placeholder: &str,
+    ) -> Response {
         self.text_input(self.style_text_field(id), buffer, placeholder)
     }
 
     /// Enter writes a line break here, and Ctrl+Enter submits.
-    pub fn text_area(&mut self, id: u64, buffer: TextBufferRef, placeholder: &str) -> Response {
+    pub fn text_area(
+        &mut self,
+        id: u64,
+        buffer: impl Into<TextBufferRef>,
+        placeholder: &str,
+    ) -> Response {
         self.text_input(self.style_text_area(id), buffer, placeholder)
     }
 
@@ -308,26 +318,10 @@ impl<S: ElementSink> Ui<S> {
     pub fn text_input(
         &mut self,
         style: impl IntoStyle,
-        buffer: TextBufferRef,
+        buffer: impl Into<TextBufferRef>,
         placeholder: &str,
     ) -> Response {
-        let mut style = style.into_style(self);
-        style.element.layout_flags |= LAYOUT_TEXT_INPUT;
-        style.element.text_offset = buffer.get_address();
-        style.element.text_len = buffer.get_capacity();
-        let shows_placeholder = buffer.get_len() == 0 && style.element.id != self.focused_field;
-        let mut hint = Style::new()
-            .overlay()
-            .font(TEXT_FIELD_FONT_SIZE)
-            .text_color(self.theme.text_muted);
-        if style.element.layout_flags & LAYOUT_WRAP == 0 {
-            hint = hint.anchor_center_y();
-        }
-        self.container(style, |ui| {
-            if shows_placeholder {
-                ui.text(hint, placeholder);
-            }
-        })
+        self.write_text_input(style, buffer.into(), placeholder)
     }
 
     pub fn text_field_copy(&mut self, style: impl IntoStyle, text: &str) -> Response
@@ -341,9 +335,9 @@ impl<S: ElementSink> Ui<S> {
 
     pub fn overlay_at(&mut self, x: i32, y: i32, children: impl FnOnce(&mut Self)) {
         self.container(Style::new().overlay().col(), |ui| {
-            ui.node(Style::new().h(clamp_to_u16(y)));
+            ui.element(Style::new().h(clamp_to_u16(y)));
             ui.container(Style::new().row(), |ui| {
-                ui.node(Style::new().w(clamp_to_u16(x)));
+                ui.element(Style::new().w(clamp_to_u16(x)));
                 children(ui);
             });
         });
@@ -383,7 +377,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     pub fn separator(&mut self) {
-        self.node(Style::new().expand_w().h(1).bg(self.theme.border));
+        self.element(Style::new().expand_w().h(1).bg(self.theme.border));
     }
 
     pub fn modal(
@@ -407,7 +401,7 @@ impl<S: ElementSink> Ui<S> {
             .w(width)
             .pad(16)
             .gap(12)
-            .id(id_mix(backdrop_id, MODAL_PANEL));
+            .id(child_id(backdrop_id, MODAL_PANEL));
         self.container(backdrop, |ui| {
             ui.container(panel, children);
         })
@@ -450,7 +444,7 @@ impl<S: ElementSink> Ui<S> {
                     .h(16)
                     .radius(8)
                     .bg(knob_bg);
-                ui.node(if on { knob.anchor_right() } else { knob });
+                ui.element(if on { knob.anchor_right() } else { knob });
             });
             if !label.is_empty() {
                 ui.text(Style::new().font(16).text_color(label_color), label);
@@ -478,7 +472,7 @@ impl<S: ElementSink> Ui<S> {
                 .h(PROGRESS_BAR_HEIGHT)
                 .radius(PROGRESS_BAR_RADIUS)
                 .bg(theme.pick_tone_color(tone));
-            ui.node(fill);
+            ui.element(fill);
         });
     }
 
@@ -592,7 +586,7 @@ impl<S: ElementSink> Ui<S> {
 
     #[inline]
     pub fn respond(&self, id: u64) -> Response {
-        let focused = id != 0 && id == self.focused_field;
+        let focused = id != 0 && id == self.focused_id;
         Response {
             clicked: id != 0 && id == self.clicked_id,
             focused,
@@ -601,7 +595,7 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    pub fn get_element_count(&self) -> u32 {
+    pub fn element_count(&self) -> u32 {
         self.count
     }
 
@@ -624,7 +618,7 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    pub fn get_requested_redraw_at(&self) -> u64 {
+    pub fn requested_redraw_at(&self) -> u64 {
         self.redraw_at_us
     }
 
@@ -642,7 +636,7 @@ impl<S: ElementSink> Ui<S> {
         self.requested_focus = id;
     }
 
-    pub fn get_requested_focus(&self) -> u64 {
+    pub fn requested_focus(&self) -> u64 {
         self.requested_focus
     }
 
@@ -671,6 +665,31 @@ impl<S: ElementSink> Ui<S> {
             .bg(theme.surface)
             .border(theme.border, 1)
             .text_color(theme.text)
+    }
+
+    fn write_text_input(
+        &mut self,
+        style: impl IntoStyle,
+        buffer: TextBufferRef,
+        placeholder: &str,
+    ) -> Response {
+        let mut style = style.into_style(self);
+        style.element.layout_flags |= LAYOUT_TEXT_INPUT;
+        style.element.text_offset = buffer.address();
+        style.element.text_len = buffer.capacity();
+        let shows_placeholder = buffer.is_empty() && style.element.id != self.focused_id;
+        let mut hint = Style::new()
+            .overlay()
+            .font(TEXT_FIELD_FONT_SIZE)
+            .text_color(self.theme.text_muted);
+        if style.element.layout_flags & LAYOUT_WRAP == 0 {
+            hint = hint.anchor_center_y();
+        }
+        self.container(style, |ui| {
+            if shows_placeholder {
+                ui.text(hint, placeholder);
+            }
+        })
     }
 
     #[inline]
@@ -727,7 +746,7 @@ impl<S: ElementSink> Ui<S> {
         };
         let record = &record[..len];
         if finds_inline {
-            let ext_idx = self.sink.find_ext(record);
+            let ext_idx = self.sink.find_ext_idx(record);
             if ext_idx != 0 {
                 return ext_idx;
             }
@@ -774,7 +793,7 @@ pub trait ElementSink {
     fn ext_table(&self) -> &[u32];
 
     /// The `ext_idx` of the record of the ext table equal to `record`, or 0 when the table holds none.
-    fn find_ext(&self, record: &[u32]) -> u32;
+    fn find_ext_idx(&self, record: &[u32]) -> u32;
 
     /// Writes an ext record into the ext table, or finds an equal one there, and returns its `ext_idx`, or 0 when the record found no room.
     fn write_ext(&mut self, record: &[u32]) -> u32;
@@ -1288,13 +1307,13 @@ pub const fn id(name: &str) -> u64 {
 
 /// Ids are global within a frame. Two elements with the same id share the click, `is_hovered` and the pressed state, and the Host paints a declared hover on the one under the pointer.
 #[inline]
-pub const fn id_idx(name: &str, idx: u32) -> u64 {
+pub const fn item_id(name: &str, idx: u32) -> u64 {
     let hash = hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes());
     replace_zero((hash ^ idx as u64).wrapping_mul(FNV64_PRIME))
 }
 
-pub const fn id_mix(parent_id: u64, child_id: u64) -> u64 {
-    replace_zero(hash_fnv1a_64(parent_id, &child_id.to_le_bytes()))
+pub const fn child_id(parent_id: u64, id: u64) -> u64 {
+    replace_zero(hash_fnv1a_64(parent_id, &id.to_le_bytes()))
 }
 
 pub const fn with_alpha(rgba: u32, alpha: u8) -> u32 {
@@ -1503,12 +1522,12 @@ mod tests {
     const INDEXED_NAMES: [&str; 2] = ["open", "hide"];
     const INDEX_COUNT: u32 = 10_000;
 
-    // Catches an id_idx that maps two indices or two names with the same index to one id, or returns the id 0 that the Host never hit tests.
+    // Catches an item_id that maps two indices or two names with the same index to one id, or returns the id 0 that the Host never hit tests.
     #[test]
-    fn id_idx_gives_every_name_and_index_its_own_nonzero_id() {
+    fn item_id_gives_every_name_and_index_a_separate_nonzero_id() {
         let mut ids: Vec<u64> = INDEXED_NAMES
             .iter()
-            .flat_map(|name| (0..INDEX_COUNT).map(|idx| id_idx(name, idx)))
+            .flat_map(|name| (0..INDEX_COUNT).map(|idx| item_id(name, idx)))
             .collect();
         assert!(ids.iter().all(|&id| id != 0));
         ids.sort_unstable();

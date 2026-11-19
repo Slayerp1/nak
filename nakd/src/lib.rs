@@ -14,9 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nak_abi::{
-    MAX_IMAGE_BYTES, MAX_SYM_BYTES, MAX_WIRE_NAME_SIZE, NAK_FILE_SUFFIX, NAK_MAGIC,
-    NAK_WIRE_VERSION, NakHeader, SYM_FILE_SUFFIX, SectionLayout, WIRE_STATUS_NOT_FOUND,
-    WIRE_STATUS_OK, WIRE_STATUS_UNSUPPORTED_VERSION, WireRequest, WireResponse, strip_sym_tag,
+    MAX_IMAGE_SIZE, MAX_SYM_SIZE, MAX_WIRE_NAME_SIZE, NAK_FILE_SUFFIX, NAK_MAGIC, NakHeader,
+    SYM_FILE_SUFFIX, SectionLayout, WIRE_STATUS_NOT_FOUND, WIRE_STATUS_OK,
+    WIRE_STATUS_UNSUPPORTED_VERSION, WIRE_VERSION, WireRequest, WireResponse, strip_sym_tag,
 };
 
 pub const MAX_ACTIVE_CONNECTIONS: usize = 256;
@@ -197,9 +197,9 @@ fn load_catalog(dir: &Path, local_addr: SocketAddr) -> io::Result<Catalog> {
 
 fn read_image(path: &Path) -> Result<Vec<u8>, String> {
     let size = fs::metadata(path).map_err(|error| error.to_string())?.len();
-    if size > MAX_IMAGE_BYTES {
+    if size > MAX_IMAGE_SIZE {
         return Err(format!(
-            "{size} B and the largest valid image is {MAX_IMAGE_BYTES} B"
+            "{size} B and the largest valid image is {MAX_IMAGE_SIZE} B"
         ));
     }
     let image = fs::read(path).map_err(|error| error.to_string())?;
@@ -224,12 +224,10 @@ fn read_image(path: &Path) -> Result<Vec<u8>, String> {
 fn read_symbol_table(path: &Path, signature: &[u8; 64]) -> Result<Vec<u8>, String> {
     let mut table = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(MAX_SYM_BYTES + 1).read_to_end(&mut table))
+        .and_then(|file| file.take(MAX_SYM_SIZE + 1).read_to_end(&mut table))
         .map_err(|error| error.to_string())?;
-    if table.len() as u64 > MAX_SYM_BYTES {
-        return Err(format!(
-            "over the largest symbol table of {MAX_SYM_BYTES} B"
-        ));
+    if table.len() as u64 > MAX_SYM_SIZE {
+        return Err(format!("over the largest symbol table of {MAX_SYM_SIZE} B"));
     }
     if strip_sym_tag(&table, signature).is_none() {
         return Err("the tag line is missing or belongs to another build".to_owned());
@@ -240,7 +238,7 @@ fn read_symbol_table(path: &Path, signature: &[u8; 64]) -> Result<Vec<u8>, Strin
 fn build_ok_response(body: &[u8]) -> Vec<u8> {
     let header = WireResponse {
         magic: NAK_MAGIC,
-        version: NAK_WIRE_VERSION,
+        version: WIRE_VERSION,
         status: WIRE_STATUS_OK,
         body_size: body.len() as u32,
     };
@@ -250,7 +248,7 @@ fn build_ok_response(body: &[u8]) -> Vec<u8> {
 fn build_empty_response(status: u16) -> WireResponse {
     WireResponse {
         magic: NAK_MAGIC,
-        version: NAK_WIRE_VERSION,
+        version: WIRE_VERSION,
         status,
         body_size: 0,
     }
@@ -293,7 +291,7 @@ fn answer_request(
         return;
     }
     let empty;
-    let reply: &[u8] = if request.version != NAK_WIRE_VERSION {
+    let reply: &[u8] = if request.version != WIRE_VERSION {
         empty = build_empty_response(WIRE_STATUS_UNSUPPORTED_VERSION);
         bytemuck::bytes_of(&empty)
     } else if let Some(response) = catalog.find_response(name) {
@@ -330,7 +328,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use nak_abi::{NAK_ABI_VERSION, OS_PAGE_BYTES};
+    use nak_abi::{ABI_VERSION, OS_PAGE_SIZE};
 
     const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
     const SHORT_IO_TIMEOUT: Duration = Duration::from_millis(200);
@@ -338,7 +336,7 @@ mod tests {
     const SERVED_NAME: &[u8] = b"hello.nak";
     const REQUEST: WireRequest = WireRequest {
         magic: NAK_MAGIC,
-        version: NAK_WIRE_VERSION,
+        version: WIRE_VERSION,
         name_size: SERVED_NAME.len() as u16,
     };
 
@@ -380,7 +378,7 @@ mod tests {
         }
 
         let future = WireRequest {
-            version: NAK_WIRE_VERSION + 1,
+            version: WIRE_VERSION + 1,
             ..REQUEST
         };
         assert_eq!(
@@ -491,7 +489,7 @@ mod tests {
     fn build_test_image() -> Vec<u8> {
         let header = NakHeader {
             magic: NAK_MAGIC,
-            abi_version: NAK_ABI_VERSION,
+            abi_version: ABI_VERSION,
             flags: 0,
             permissions: 0,
             app_version: 1,
@@ -501,8 +499,8 @@ mod tests {
             rodata_size: 0,
             data_size: 0,
             bss_size: 0,
-            stack_size: OS_PAGE_BYTES,
-            frame_arena_size: OS_PAGE_BYTES,
+            stack_size: OS_PAGE_SIZE,
+            frame_arena_size: OS_PAGE_SIZE,
             heap_size: 0,
             pubkey: [7; 32],
             signature: [0; 64],

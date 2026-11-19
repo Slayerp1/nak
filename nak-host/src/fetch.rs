@@ -15,9 +15,9 @@ use winit::event_loop::EventLoopProxy;
 use crate::sandbox::NakVerifyError;
 use crate::view::calculate_elapsed_us;
 use nak_abi::{
-    MAX_IMAGE_BYTES, MAX_SYM_BYTES, MAX_WIRE_NAME_SIZE, NAK_DEFAULT_PORT, NAK_FILE_SUFFIX,
-    NAK_MAGIC, NAK_WIRE_VERSION, SYM_FILE_SUFFIX, WIRE_STATUS_NOT_FOUND, WIRE_STATUS_OK,
-    WIRE_STATUS_UNSUPPORTED_VERSION, WireRequest, WireResponse,
+    DEFAULT_PORT, MAX_IMAGE_SIZE, MAX_SYM_SIZE, MAX_WIRE_NAME_SIZE, NAK_FILE_SUFFIX, NAK_MAGIC,
+    SYM_FILE_SUFFIX, WIRE_STATUS_NOT_FOUND, WIRE_STATUS_OK, WIRE_STATUS_UNSUPPORTED_VERSION,
+    WIRE_VERSION, WireRequest, WireResponse,
 };
 
 const NAK_SCHEME: &str = "nak://";
@@ -83,7 +83,7 @@ impl RemoteAddress {
             return Err(format!("{text} names no host"));
         }
         let port = match port {
-            None => NAK_DEFAULT_PORT,
+            None => DEFAULT_PORT,
             Some(port) => port
                 .parse()
                 .ok()
@@ -119,7 +119,7 @@ impl RemoteAddress {
         } else {
             out.write_str(&self.host)?;
         }
-        if self.port != NAK_DEFAULT_PORT {
+        if self.port != DEFAULT_PORT {
             write!(out, ":{}", self.port)?;
         }
         write!(out, "/{}", self.name)
@@ -176,7 +176,7 @@ impl fmt::Display for LoadError {
             Self::File(error) => write!(f, "cannot read the file: {error}"),
             Self::TooLarge(size) => write!(
                 f,
-                "the image is {size} bytes and the largest valid image is {MAX_IMAGE_BYTES} bytes"
+                "the image is {size} bytes and the largest valid image is {MAX_IMAGE_SIZE} bytes"
             ),
             Self::Resolve(error) => write!(f, "cannot resolve the host: {error}"),
             Self::Connect(error) => write!(f, "cannot connect to the server: {error}"),
@@ -189,7 +189,7 @@ impl fmt::Display for LoadError {
             Self::NotFound => f.write_str("the server has no image of that name"),
             Self::UnsupportedVersion(version) => write!(
                 f,
-                "the server speaks wire version {version} and this client speaks {NAK_WIRE_VERSION}"
+                "the server speaks wire version {version} and this client speaks {WIRE_VERSION}"
             ),
             Self::UnknownStatus(status) => {
                 write!(f, "the server answered with the unknown status {status}")
@@ -227,7 +227,7 @@ pub fn spawn_fetch(
         LoadPayload::Image(fetch_body(
             &remote,
             &remote.name,
-            MAX_IMAGE_BYTES,
+            MAX_IMAGE_SIZE,
             CONNECT_TIMEOUT,
             READ_TIMEOUT,
             TOTAL_DEADLINE,
@@ -273,7 +273,7 @@ fn fetch_symbol_table(remote: &RemoteAddress) -> Option<Vec<u8>> {
     let fetched = fetch_body(
         remote,
         &name,
-        MAX_SYM_BYTES,
+        MAX_SYM_SIZE,
         CONNECT_TIMEOUT,
         READ_TIMEOUT,
         TOTAL_DEADLINE,
@@ -304,7 +304,7 @@ fn fetch_body(
         .map_err(|error| LoadError::Io(error.to_string()))?;
     let request = WireRequest {
         magic: NAK_MAGIC,
-        version: NAK_WIRE_VERSION,
+        version: WIRE_VERSION,
         name_size: name.len() as u16,
     };
     stream
@@ -375,7 +375,7 @@ fn check_response(response: &WireResponse, max_body_bytes: u64) -> Result<(), Lo
         return Err(LoadError::BadMagic);
     }
     match response.status {
-        WIRE_STATUS_OK if response.version != NAK_WIRE_VERSION => {
+        WIRE_STATUS_OK if response.version != WIRE_VERSION => {
             return Err(LoadError::UnsupportedVersion(response.version));
         }
         WIRE_STATUS_OK => {}
@@ -440,11 +440,11 @@ pub(crate) mod tests {
             assert_eq!(fetch_from(addr, None).err(), Some(expected));
         };
         expect(
-            build_header(*b"HTTP", NAK_WIRE_VERSION, WIRE_STATUS_OK, 0),
+            build_header(*b"HTTP", WIRE_VERSION, WIRE_STATUS_OK, 0),
             true,
             LoadError::BadMagic,
         );
-        let future = NAK_WIRE_VERSION + 1;
+        let future = WIRE_VERSION + 1;
         expect(
             build_header(NAK_MAGIC, future, WIRE_STATUS_OK, 0),
             true,
@@ -456,17 +456,17 @@ pub(crate) mod tests {
             LoadError::UnsupportedVersion(future),
         );
         expect(
-            build_header(NAK_MAGIC, NAK_WIRE_VERSION, WIRE_STATUS_NOT_FOUND, 0),
+            build_header(NAK_MAGIC, WIRE_VERSION, WIRE_STATUS_NOT_FOUND, 0),
             true,
             LoadError::NotFound,
         );
-        let oversized = MAX_IMAGE_BYTES as u32 + 1;
+        let oversized = MAX_IMAGE_SIZE as u32 + 1;
         expect(
-            build_header(NAK_MAGIC, NAK_WIRE_VERSION, WIRE_STATUS_OK, oversized),
+            build_header(NAK_MAGIC, WIRE_VERSION, WIRE_STATUS_OK, oversized),
             true,
             LoadError::TooLarge(u64::from(oversized)),
         );
-        let mut truncated = build_header(NAK_MAGIC, NAK_WIRE_VERSION, WIRE_STATUS_OK, 100);
+        let mut truncated = build_header(NAK_MAGIC, WIRE_VERSION, WIRE_STATUS_OK, 100);
         truncated.extend_from_slice(&[0; 10]);
         expect(truncated, false, LoadError::Truncated);
         expect(Vec::new(), true, LoadError::TimedOut);
@@ -474,7 +474,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_server_sending_one_byte_at_a_time_runs_into_the_total_deadline() {
-        let mut reply = build_header(NAK_MAGIC, NAK_WIRE_VERSION, WIRE_STATUS_OK, 100);
+        let mut reply = build_header(NAK_MAGIC, WIRE_VERSION, WIRE_STATUS_OK, 100);
         reply.extend_from_slice(&[0; 100]);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the test server");
         let addr = listener.local_addr().expect("read the test server address");
@@ -499,7 +499,7 @@ pub(crate) mod tests {
     #[test]
     fn a_link_key_is_all_64_hex_digits_or_the_link_does_not_parse() {
         let plain = RemoteAddress::parse("nak://127.0.0.1/hello.nak").unwrap();
-        assert_eq!((plain.port, plain.get_key()), (NAK_DEFAULT_PORT, None));
+        assert_eq!((plain.port, plain.get_key()), (DEFAULT_PORT, None));
         assert_eq!(plain.to_string(), "nak://127.0.0.1/hello.nak");
 
         let upper = format!("NAK://[::1]:9100/hello.nak#{}", "AB".repeat(KEY_BYTES));
@@ -578,7 +578,7 @@ pub(crate) mod tests {
         fetch_body(
             &remote,
             &remote.name,
-            MAX_IMAGE_BYTES,
+            MAX_IMAGE_SIZE,
             TEST_CONNECT_TIMEOUT,
             TEST_READ_TIMEOUT,
             TEST_DEADLINE,

@@ -531,14 +531,14 @@ fn write_frame_gauge(
         .radius(2)
         .bg(theme.surface_hover);
     ui.container(gauge, |ui| {
-        ui.node(
+        ui.element(
             Style::new()
                 .w_permille(element_permille as u16)
                 .h(GAUGE_HEIGHT)
                 .bg(theme.primary),
         );
-        ui.node(Style::new().expand_w());
-        ui.node(
+        ui.element(Style::new().expand_w());
+        ui.element(
             Style::new()
                 .w_permille(tail_permille as u16)
                 .h(GAUGE_HEIGHT)
@@ -652,7 +652,7 @@ fn write_inspector_box(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, style: St
     }
     ui.overlay_at(rect.min_x, rect.min_y, |ui| {
         let size = style.w(rect.get_width()).h(rect.get_height());
-        ui.node(size);
+        ui.element(size);
     });
 }
 

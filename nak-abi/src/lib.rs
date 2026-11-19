@@ -10,7 +10,7 @@ use bytemuck::{Pod, Zeroable};
 pub const NAK_MAGIC: [u8; 4] = [0x15, b'N', b'A', b'K'];
 
 /// Current ABI version enforced by the `nak` client.
-pub const NAK_ABI_VERSION: u16 = 1;
+pub const ABI_VERSION: u16 = 1;
 
 pub const RELEASE_DATE: Option<&str> = None;
 
@@ -18,34 +18,34 @@ pub const RELEASE_DATE: Option<&str> = None;
 /// when computing or verifying the Ed25519 signature.
 // @SECURITY: Binds every signature to the `.nak` v1 format so a signature produced by the same key
 // for another protocol (or a future `nak-v2` layout) can never verify as a `.nak` v1 image.
-pub const NAK_SIG_DOMAIN: &[u8; 7] = b"nak-v1\0";
+pub const SIG_DOMAIN: &[u8; 7] = b"nak-v1\0";
 
 /// Leading `NakHeader` bytes covered by the signature (every field except `signature` itself).
-pub const NAK_SIGNED_HEADER_BYTES: usize = 96;
+pub const SIGNED_HEADER_SIZE: usize = 96;
 
 /// Default TCP port for `nak://` (`0x15` = 21 repeated: `2121`, or `9000` in dev).
-pub const NAK_DEFAULT_PORT: u16 = 9000;
+pub const DEFAULT_PORT: u16 = 9000;
 pub const NAK_FILE_SUFFIX: &str = ".nak";
 /// Suffix of the symbol table beside an image, and of a wire request for the symbol table of the image named by the rest.
 pub const SYM_FILE_SUFFIX: &str = ".sym";
-/// First line of a symbol table, followed by the first `SYM_TAG_BYTES` of the image's `NakHeader::signature` in lowercase hex.
+/// First line of a symbol table, followed by the first `SYM_TAG_SIZE` of the image's `NakHeader::signature` in lowercase hex.
 pub const SYM_TAG_PREFIX: &str = "sig ";
-pub const SYM_TAG_BYTES: usize = 16;
-pub const SYM_NAME_BYTES: RangeInclusive<u8> = 0x21..=0x7E;
+pub const SYM_TAG_SIZE: usize = 16;
+pub const SYM_NAME_BYTE_RANGE: RangeInclusive<u8> = 0x21..=0x7E;
 
-pub const NAK_WIRE_VERSION: u16 = 1;
+pub const WIRE_VERSION: u16 = 1;
 pub const MAX_WIRE_NAME_SIZE: u16 = 255;
 pub const WIRE_STATUS_OK: u16 = 0;
 pub const WIRE_STATUS_NOT_FOUND: u16 = 1;
 pub const WIRE_STATUS_UNSUPPORTED_VERSION: u16 = 2;
 
 /// Hardware L1 data cache line size (x86-64 / ARM64 / RISC-V).
-pub const CPU_CACHE_LINE_BYTES: usize = 64;
+pub const CPU_CACHE_LINE_SIZE: usize = 64;
 
 /// Hardware MMU page granularity (4 KB = 4096 bytes) on x86-64 / ARM64 / RISC-V.
 /// Every Arena section (`PROT_NONE`, `PROT_READ`, `PROT_READ | PROT_WRITE`, `MAP_SHARED`)
-/// is aligned to `OS_PAGE_BYTES`.
-pub const OS_PAGE_BYTES: u32 = 4096;
+/// is aligned to `OS_PAGE_SIZE`.
+pub const OS_PAGE_SIZE: u32 = 4096;
 
 /// Fixed Arena byte offset of the guest `.text` VMA (`0x0000_1000`). `.rodata` starts on the next page boundary after the code.
 // @SAFETY: The first 4 KB page (`0x0000_0000 .. 0x0000_1000`) is kept unmapped (`PROT_NONE` /
@@ -57,13 +57,13 @@ pub const ARENA_CODE_OFFSET: u32 = 0x0000_1000;
 
 /// Size in bytes of the `FrameContext` header placed at the start of the Ephemeral Frame Arena
 /// (`[frame_arena_offset .. frame_arena_offset + 256]`, passed in `a0` to `render()`).
-pub const FRAME_CONTEXT_BYTES: u32 = 256;
+pub const FRAME_CONTEXT_SIZE: u32 = 256;
 
 /// Byte offset relative to `frame_arena_offset` where `UiElement[0]` starts, right after
 /// the four cache lines of `FrameContext`.
 pub const FRAME_ELEMENTS_OFFSET: u32 = 256;
 
-pub const FRAME_TYPED_BYTES: usize = 32;
+pub const FRAME_TYPED_SIZE: usize = 32;
 /// The ids `FrameContext::hover_ids` holds.
 pub const FRAME_HOVER_IDS: usize = 6;
 
@@ -84,19 +84,19 @@ pub const MAX_STACK_SIZE: u32 = 4 * 1024 * 1024;
 pub const MAX_FRAME_ARENA_SIZE: u32 = 16 * 1024 * 1024;
 /// Protocol hard upper limit for the Persistent App Heap (64 MB).
 pub const MAX_HEAP_SIZE: u32 = 64 * 1024 * 1024;
-pub const MAX_IMAGE_BYTES: u64 = core::mem::size_of::<NakHeader>() as u64
+pub const MAX_IMAGE_SIZE: u64 = core::mem::size_of::<NakHeader>() as u64
     + MAX_CODE_RODATA_SIZE as u64
     + MAX_DATA_BSS_SIZE as u64;
-pub const MAX_SYM_BYTES: u64 = MAX_CODE_RODATA_SIZE as u64;
+pub const MAX_SYM_SIZE: u64 = MAX_CODE_RODATA_SIZE as u64;
 
 /// Set by the Host in `FrameContext::input_flags` while the View has the keys and the mouse, with or without a button held.
 /// The pointer is locked and hidden then, and `FrameContext::mouse_x` and `mouse_y` hold its motion.
 pub const FRAME_INPUT_HAS_CAPTURE: u32 = 1 << 0;
 
-/// Set by the Host in `FrameContext::input_flags` when the Host wrote new text into the buffer of the field `FrameContext::focused_field` since the previous `render()`.
+/// Set by the Host in `FrameContext::input_flags` when the Host wrote new text into the buffer of the field `FrameContext::focused_id` since the previous `render()`.
 pub const FRAME_INPUT_TEXT_EDITED: u32 = 1 << 1;
 
-/// Set by the Host in `FrameContext::input_flags` when Enter was pressed in the field `FrameContext::focused_field`, or Ctrl+Enter in a field with `LAYOUT_WRAP`, since the previous `render()`.
+/// Set by the Host in `FrameContext::input_flags` when Enter was pressed in the field `FrameContext::focused_id`, or Ctrl+Enter in a field with `LAYOUT_WRAP`, since the previous `render()`.
 pub const FRAME_INPUT_TEXT_SUBMITTED: u32 = 1 << 2;
 
 /// Set in `FrameContext::output_flags` when the guest exhausts `frame_arena_size` during `render()`.
@@ -196,10 +196,10 @@ pub const EXT_MASK_BITS: u32 = (1 << 15) - 1;
 pub const EXT_PAINT_BLOCK_WORDS: usize = 4;
 pub const EXT_SIZING_BLOCK_WORDS: usize = 4;
 pub const MAX_EXT_RECORD_WORDS: usize = count_ext_record_words(EXT_MASK_BITS);
-pub const TEXT_INPUT_HEADER_BYTES: usize = size_of::<u32>();
+pub const TEXT_INPUT_HEADER_SIZE: usize = size_of::<u32>();
 
 /// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`).
-pub const UI_ELEMENT_HOT_BYTES: usize = 40;
+pub const UI_ELEMENT_HOT_SIZE: usize = 40;
 
 /// SDF rounded box with solid inner border and optional inline drop shadow.
 pub const PRIM_KIND_BOX: u32 = 0;
@@ -242,7 +242,7 @@ pub struct NakManifestSection {
 // @PERF: `align(32)` keeps `size_of == 160` (`5 * 32B`, zero tail padding) while placing
 // `0..64` metadata in 1 cache line and aligning `pubkey` (`64`) and `signature` (`96`) for AVX2 loads.
 // @SECURITY: `signature` covers `NakHeader[0..96]` (including `permissions`, `app_id`,
-// `app_version`, and all per-section sizes) plus all payload sections with `NAK_SIG_DOMAIN`.
+// `app_version`, and all per-section sizes) plus all payload sections with `SIG_DOMAIN`.
 #[rustfmt::skip]
 #[repr(C, align(32))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -276,13 +276,13 @@ pub const fn count_ext_record_words(mask: u32) -> usize {
 }
 
 /// Splits a complete `.nak` image into the 3 chunks whose concatenation is the signed message:
-/// `NAK_SIG_DOMAIN || image[0..96] || image[160..]`.
+/// `SIG_DOMAIN || image[0..96] || image[160..]`.
 ///
 /// Panics if `image` is shorter than `size_of::<NakHeader>()`; callers check the length first.
 pub fn signed_message_parts(image: &[u8]) -> [&[u8]; 3] {
     [
-        NAK_SIG_DOMAIN,
-        &image[..NAK_SIGNED_HEADER_BYTES],
+        SIG_DOMAIN,
+        &image[..SIGNED_HEADER_SIZE],
         &image[core::mem::size_of::<NakHeader>()..],
     ]
 }
@@ -301,12 +301,12 @@ pub fn strip_sym_tag<'a>(table: &'a [u8], signature: &[u8; 64]) -> Option<&'a [u
             b'a' + nibble - 10
         }
     };
-    let is_this_build = digits.len() == 2 * SYM_TAG_BYTES
+    let is_this_build = digits.len() == 2 * SYM_TAG_SIZE
         && digits
             .as_chunks::<2>()
             .0
             .iter()
-            .zip(&signature[..SYM_TAG_BYTES])
+            .zip(&signature[..SYM_TAG_SIZE])
             .all(|(pair, &byte)| *pair == [to_hex(byte >> 4), to_hex(byte & 0xF)]);
     is_this_build.then_some(body)
 }
@@ -364,7 +364,7 @@ impl SectionLayout {
         if !matches!(h.magic, NAK_MAGIC) {
             return Err(HeaderError::BadMagic);
         }
-        if h.abi_version != NAK_ABI_VERSION {
+        if h.abi_version != ABI_VERSION {
             return Err(HeaderError::UnsupportedAbiVersion(h.abi_version));
         }
         if h.flags != 0 {
@@ -384,10 +384,10 @@ impl SectionLayout {
         if h.entry_offset >= h.code_size || h.entry_offset & 3 != 0 {
             return Err(HeaderError::InvalidEntryOffset(h.entry_offset));
         }
-        if !is_page_multiple_in(h.stack_size, OS_PAGE_BYTES, MAX_STACK_SIZE) {
+        if !is_page_multiple_in(h.stack_size, OS_PAGE_SIZE, MAX_STACK_SIZE) {
             return Err(HeaderError::InvalidStackSize(h.stack_size));
         }
-        if !is_page_multiple_in(h.frame_arena_size, OS_PAGE_BYTES, MAX_FRAME_ARENA_SIZE) {
+        if !is_page_multiple_in(h.frame_arena_size, OS_PAGE_SIZE, MAX_FRAME_ARENA_SIZE) {
             return Err(HeaderError::InvalidFrameArenaSize(h.frame_arena_size));
         }
         if !is_page_multiple_in(h.heap_size, 0, MAX_HEAP_SIZE) {
@@ -397,12 +397,12 @@ impl SectionLayout {
         // @INVARIANT: The caps above bound every offset below `2^27`, so this `u32` arithmetic cannot
         // overflow (proven at compile time by the worst-case header in the contract block).
         let rodata_offset = align_up_page(ARENA_CODE_OFFSET + h.code_size);
-        let data_offset = rodata_offset + align_up_page(h.rodata_size) + OS_PAGE_BYTES;
+        let data_offset = rodata_offset + align_up_page(h.rodata_size) + OS_PAGE_SIZE;
         let data_bss_size = h.data_size + h.bss_size;
-        let stack_offset = data_offset + align_up_page(data_bss_size) + OS_PAGE_BYTES;
+        let stack_offset = data_offset + align_up_page(data_bss_size) + OS_PAGE_SIZE;
         let stack_top = stack_offset + h.stack_size;
-        let frame_arena_offset = stack_top + OS_PAGE_BYTES;
-        let heap_offset = frame_arena_offset + h.frame_arena_size + OS_PAGE_BYTES;
+        let frame_arena_offset = stack_top + OS_PAGE_SIZE;
+        let heap_offset = frame_arena_offset + h.frame_arena_size + OS_PAGE_SIZE;
 
         Ok(Self {
             entry_pc: ARENA_CODE_OFFSET + h.entry_offset,
@@ -435,7 +435,7 @@ pub struct FrameContext {
     /// Like `mouse_x`, on the vertical axis.
     pub mouse_y            : i16,
     /// The id under the pointer as of the last `render()` the Host ran, which is also `hover_ids[0]`. It follows the pointer only in a guest that sets `FRAME_OUTPUT_HOVER_WAKE`.
-    pub hot_id             : u64,
+    pub hover_id           : u64,
     pub clicked_id         : u64,
     // @SECURITY: Rounded to millisecond precision in in-process multi-origin mode;
     // full microsecond precision in Process-per-Origin mode.
@@ -453,7 +453,7 @@ pub struct FrameContext {
     pub heap_size          : u32,
     /// The id under the pointer and then the ids of its ancestors that have one, nearest first, with 0 in the slots left. A tree with more ids above the pointer loses the outermost ones.
     pub hover_ids          : [u64; FRAME_HOVER_IDS],
-    pub focused_field      : u64,
+    pub focused_id         : u64,
     pub reserved_in2       : u64,
     /// The `FRAME_OUTPUT_*` bits.
     pub output_flags       : u32,
@@ -469,10 +469,10 @@ pub struct FrameContext {
     /// The words of the ext table, at most `MAX_EXT_WORDS`.
     pub ext_count          : u32,
     /// The id of a text input of this frame that asks for the focus, or 0. The Host moves the focus to it in the active View when neither the address bar nor the capture holds the keys.
-    pub requested_focus    : u64,
+    pub requested_focus_id : u64,
     pub reserved_out2      : [u64; 3],
     /// The text typed since the previous `render()` while the View has the keys and the mouse, in the layout of the keyboard and in whole characters, and the rest waits for the next `render()`.
-    pub typed              : [u8; FRAME_TYPED_BYTES],
+    pub typed              : [u8; FRAME_TYPED_SIZE],
     pub reserved           : [u64; 4],
 }
 
@@ -505,7 +505,7 @@ pub struct UiElement {
 }
 
 impl UiElement {
-    pub const fn get_ext_idx(&self) -> u32 {
+    pub const fn ext_idx(&self) -> u32 {
         self.layout_flags >> EXT_IDX_SHIFT
     }
 
@@ -535,16 +535,20 @@ impl TextBufferRef {
         }
     }
 
-    pub const fn get_address(self) -> u32 {
+    pub const fn address(self) -> u32 {
         self.address
     }
 
-    pub const fn get_capacity(self) -> u32 {
+    pub const fn capacity(self) -> u32 {
         self.capacity
     }
 
-    pub const fn get_len(self) -> u32 {
+    pub const fn len(self) -> u32 {
         self.len
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
     }
 }
 
@@ -598,11 +602,11 @@ pub struct WireResponse {
 }
 
 const fn align_up_page(x: u32) -> u32 {
-    (x + (OS_PAGE_BYTES - 1)) & !(OS_PAGE_BYTES - 1)
+    (x + (OS_PAGE_SIZE - 1)) & !(OS_PAGE_SIZE - 1)
 }
 
 const fn is_page_multiple_in(size: u32, min: u32, max: u32) -> bool {
-    size >= min && size <= max && size.is_multiple_of(OS_PAGE_BYTES)
+    size >= min && size <= max && size.is_multiple_of(OS_PAGE_SIZE)
 }
 
 // Unified Compile-Time ABI, Alignment & Cache-Line Contract Verification.
@@ -612,23 +616,23 @@ const _: () = {
     // 1. NakHeader: 160B (2.5 cache lines), 32B-aligned; metadata fits in first 64B cache line.
     assert!(size_of::<NakHeader>() == 160);
     assert!(align_of::<NakHeader>() == 32);
-    assert!(offset_of!(NakHeader, pubkey) == CPU_CACHE_LINE_BYTES);
-    assert!(offset_of!(NakHeader, signature) == NAK_SIGNED_HEADER_BYTES);
+    assert!(offset_of!(NakHeader, pubkey) == CPU_CACHE_LINE_SIZE);
+    assert!(offset_of!(NakHeader, signature) == SIGNED_HEADER_SIZE);
 
     // 2. NakManifestSection is the 36B ELF metadata section that nak-pack reads unaligned.
     assert!(size_of::<NakManifestSection>() == 36);
     assert!(align_of::<NakManifestSection>() == 4);
 
     // 3. FrameContext is four L1 cache lines at frame_arena_offset (passed in a0), input in lines 0 and 1 and output in line 2, every offset inside the 12-bit lw immediate
-    assert!(size_of::<FrameContext>() == 4 * CPU_CACHE_LINE_BYTES);
-    assert!(align_of::<FrameContext>() == CPU_CACHE_LINE_BYTES);
-    assert!(FRAME_CONTEXT_BYTES as usize == size_of::<FrameContext>());
-    assert!(FRAME_ELEMENTS_OFFSET == FRAME_CONTEXT_BYTES);
+    assert!(size_of::<FrameContext>() == 4 * CPU_CACHE_LINE_SIZE);
+    assert!(align_of::<FrameContext>() == CPU_CACHE_LINE_SIZE);
+    assert!(FRAME_CONTEXT_SIZE as usize == size_of::<FrameContext>());
+    assert!(FRAME_ELEMENTS_OFFSET == FRAME_CONTEXT_SIZE);
     assert!(offset_of!(FrameContext, viewport_w) == 0);
     assert!(offset_of!(FrameContext, viewport_h) == 2);
     assert!(offset_of!(FrameContext, mouse_x) == 4);
     assert!(offset_of!(FrameContext, mouse_y) == 6);
-    assert!(offset_of!(FrameContext, hot_id) == 8);
+    assert!(offset_of!(FrameContext, hover_id) == 8);
     assert!(offset_of!(FrameContext, clicked_id) == 16);
     assert!(offset_of!(FrameContext, timestamp_us) == 24);
     assert!(offset_of!(FrameContext, scroll_y) == 32);
@@ -640,7 +644,7 @@ const _: () = {
     assert!(offset_of!(FrameContext, heap_offset) == 56);
     assert!(offset_of!(FrameContext, heap_size) == 60);
     assert!(offset_of!(FrameContext, hover_ids) == 64);
-    assert!(offset_of!(FrameContext, focused_field) == 112);
+    assert!(offset_of!(FrameContext, focused_id) == 112);
     assert!(offset_of!(FrameContext, reserved_in2) == 120);
     assert!(offset_of!(FrameContext, output_flags) == 128);
     assert!(offset_of!(FrameContext, element_count) == 132);
@@ -649,23 +653,23 @@ const _: () = {
     assert!(offset_of!(FrameContext, redraw_at_us) == 144);
     assert!(offset_of!(FrameContext, ext_offset) == 152);
     assert!(offset_of!(FrameContext, ext_count) == 156);
-    assert!(offset_of!(FrameContext, requested_focus) == 160);
+    assert!(offset_of!(FrameContext, requested_focus_id) == 160);
     assert!(offset_of!(FrameContext, reserved_out2) == 168);
     assert!(offset_of!(FrameContext, typed) == 192);
     assert!(offset_of!(FrameContext, reserved) == 224);
-    assert!(ARENA_CODE_OFFSET == OS_PAGE_BYTES);
+    assert!(ARENA_CODE_OFFSET == OS_PAGE_SIZE);
 
     // 4. UiElement: 56B (< 1 cache line), 8B-aligned; Hot/Cold split at 40B.
     assert!(size_of::<UiElement>() == 56);
-    assert!(size_of::<UiElement>() <= CPU_CACHE_LINE_BYTES);
+    assert!(size_of::<UiElement>() <= CPU_CACHE_LINE_SIZE);
     assert!(align_of::<UiElement>() == 8);
-    assert!(offset_of!(UiElement, bg_color) == UI_ELEMENT_HOT_BYTES);
+    assert!(offset_of!(UiElement, bg_color) == UI_ELEMENT_HOT_SIZE);
     assert!(MAX_EXT_WORDS == u32::MAX >> EXT_IDX_SHIFT);
     assert!(LAYOUT_HOST_SIZED < 1 << EXT_IDX_SHIFT);
 
     // 5. GpuPrimitive: 48B (3 x 16B SIMD registers), 16B-aligned; matches uber_ui.slang.
     assert!(size_of::<GpuPrimitive>() == 48);
-    assert!(size_of::<GpuPrimitive>() <= CPU_CACHE_LINE_BYTES);
+    assert!(size_of::<GpuPrimitive>() <= CPU_CACHE_LINE_SIZE);
     assert!(align_of::<GpuPrimitive>() == 16);
     assert!(offset_of!(GpuPrimitive, kind_and_offset) == 40);
     assert!(offset_of!(GpuPrimitive, border_width) == 44);
@@ -674,7 +678,7 @@ const _: () = {
     // evaluates without `u32` overflow and keeps the whole layout below `2^27`.
     let max_header = NakHeader {
         magic: NAK_MAGIC,
-        abi_version: NAK_ABI_VERSION,
+        abi_version: ABI_VERSION,
         flags: 0,
         permissions: 0,
         app_version: 0,
@@ -697,6 +701,6 @@ const _: () = {
 
     assert!(size_of::<WireRequest>() == 8);
     assert!(size_of::<WireResponse>() == 12);
-    assert!(MAX_IMAGE_BYTES <= u32::MAX as u64);
-    assert!(MAX_SYM_BYTES <= u32::MAX as u64);
+    assert!(MAX_IMAGE_SIZE <= u32::MAX as u64);
+    assert!(MAX_SYM_SIZE <= u32::MAX as u64);
 };

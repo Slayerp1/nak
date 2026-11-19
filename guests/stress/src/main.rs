@@ -46,7 +46,7 @@ fn render(ui: &mut Ui, _ctx: &FrameContext) {
 
 fn write_nodes(ui: &mut Ui) {
     for _ in 0..NODES {
-        ui.node(Style::new().w(8).h(8));
+        ui.element(Style::new().w(8).h(8));
     }
 }
 
@@ -61,7 +61,7 @@ fn write_paints(ui: &mut Ui) {
     for color in 1..=PAINTS {
         let hover = Paint::new().bg(color);
         let active = Paint::new().radius(color as u16);
-        ui.node(sized.hover(hover).active(active));
+        ui.element(sized.hover(hover).active(active));
     }
 }
 
@@ -69,7 +69,7 @@ fn write_oversized_parts(ui: &mut Ui, frames: u32) {
     let oversized = [b' '; OVERSIZED_PART_LEN];
     let text = core::str::from_utf8(&oversized).unwrap_or_default();
     ui.text(Style::new(), (text, frames));
-    ui.node(Style::new().w(8).h(8));
+    ui.element(Style::new().w(8).h(8));
 }
 
 nak_main!(render, frame_arena_size = FRAME_ARENA_SIZE);

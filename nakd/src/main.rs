@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::vec;
 
-use nak_abi::{NAK_DEFAULT_PORT, RELEASE_DATE};
+use nak_abi::{DEFAULT_PORT, RELEASE_DATE};
 use nakd::{IO_TIMEOUT, MAX_ACTIVE_CONNECTIONS, Server};
 
 const USAGE_EXIT_CODE: u8 = 2;
@@ -114,7 +114,7 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, String> {
         return Err(error);
     }
     let dir = dir.ok_or("nakd needs the folder to serve")?;
-    let address = SocketAddr::new(ip.unwrap_or(DEFAULT_IP), port.unwrap_or(NAK_DEFAULT_PORT));
+    let address = SocketAddr::new(ip.unwrap_or(DEFAULT_IP), port.unwrap_or(DEFAULT_PORT));
     Ok(Action::Serve { dir, address })
 }
 
@@ -162,7 +162,7 @@ fn format_help(has_colors: bool) -> String {
     let _ = writeln!(help, "{}", paint("OPTIONS", HEADING_STYLE, has_colors));
     let _ = writeln!(
         help,
-        "      {} <N>     the port to listen on, {NAK_DEFAULT_PORT} by default",
+        "      {} <N>     the port to listen on, {DEFAULT_PORT} by default",
         flag("--port")
     );
     let _ = writeln!(

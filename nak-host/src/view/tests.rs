@@ -16,10 +16,8 @@ use crate::sandbox::test_support::{
     counted_loop_image, counted_output_loop_image,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
-use nak_abi::{
-    LAYOUT_RGBA_BUFFER, NAK_MAGIC, NAK_WIRE_VERSION, PRIM_KIND_ICON_RGBA, WIRE_STATUS_OK,
-};
-use nak_ui::id_idx;
+use nak_abi::{LAYOUT_RGBA_BUFFER, NAK_MAGIC, PRIM_KIND_ICON_RGBA, WIRE_STATUS_OK, WIRE_VERSION};
+use nak_ui::item_id;
 use winit::event::Ime;
 
 const CACHE_VIEW_W: u16 = 800;
@@ -305,7 +303,7 @@ fn a_failed_pass0_empties_the_pane_and_a_guest_fault_keeps_the_last_frame_on_eit
             let mut view = open_image(packed.image.clone());
             let mut timings = FrameTimings::default();
             view.render(FrameContext::default(), &mut timings);
-            view.focus_field(id_idx("field", 0));
+            view.focus_field(item_id("field", 0));
             assert!(view.input.field_edit.is_some());
             let passed = view.solver.elements().to_vec();
             view.replace_guest_instance(image);
@@ -462,12 +460,7 @@ fn the_scroll_thumb_spans_the_pane_keeps_its_minimum_and_moves_the_content_by_it
 fn a_nak_link_opens_only_under_the_key_it_names_and_a_reload_checks_the_key_again() {
     let image = counted_loop_image(1);
     let pubkey = read_header(&image).pubkey;
-    let mut reply = build_header(
-        NAK_MAGIC,
-        NAK_WIRE_VERSION,
-        WIRE_STATUS_OK,
-        image.len() as u32,
-    );
+    let mut reply = build_header(NAK_MAGIC, WIRE_VERSION, WIRE_STATUS_OK, image.len() as u32);
     reply.extend_from_slice(&image);
     let addr = serve_reply(reply, false);
     let (load_sender, loads) = mpsc::channel::<LoadResult>();
@@ -522,7 +515,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     solve_idle_frames(&mut view, wide, NO_POINTER);
     assert_eq!(view.input.scroll_y, CACHE_SCROLL_Y);
 
-    view.focus_field(id_idx("field", 0));
+    view.focus_field(item_id("field", 0));
     let field = view.input.field_edit.as_mut().unwrap();
     field.edit.insert(&"0123456789".repeat(6));
     field.pending_flags = FRAME_INPUT_TEXT_EDITED;

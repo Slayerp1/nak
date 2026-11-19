@@ -13,7 +13,7 @@ use nak_abi::{
 };
 use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ICON_FONT_SIZE, PILL_FONT_SIZE,
-    PILL_MIN_WIDTH, Style, Theme, Tone, Ui, Variant, calculate_pill_label_width, id, id_idx,
+    PILL_MIN_WIDTH, Style, Theme, Tone, Ui, Variant, calculate_pill_label_width, id, item_id,
     pick_icon_text, with_alpha,
 };
 
@@ -115,8 +115,8 @@ pub(super) fn write_window_bar(
                 let label_width = calculate_pill_label_width(width, is_active, dot_color.is_some());
                 let title = fit_pill_title(format_tab_title(tab), label_width);
                 ui.tab_pill(
-                    id_idx(TAB_ID_NAME, tab.serial),
-                    id_idx(TAB_CLOSE_ID_NAME, tab.serial),
+                    item_id(TAB_ID_NAME, tab.serial),
+                    item_id(TAB_CLOSE_ID_NAME, tab.serial),
                     &title,
                     width,
                     is_active,
@@ -130,7 +130,7 @@ pub(super) fn write_window_bar(
             .pad(0)
             .font(NEW_TAB_FONT_PX);
         ui.text(new_tab, "+");
-        ui.node(Style::new().expand_w());
+        ui.element(Style::new().expand_w());
         if has_capture {
             ui.badge(CAPTURE_HINT, Tone::Info);
         }
@@ -175,15 +175,15 @@ pub(super) fn write_scrollbars(
                 .center_cross()
                 .w(SCROLLBAR_BAND_PX)
                 .h(rect.get_height())
-                .id(id_idx(SCROLLBAR_ID_NAME, index as u32));
+                .id(item_id(SCROLLBAR_ID_NAME, index as u32));
             ui.container(band, |ui| {
-                ui.node(Style::new().h(clamp_to_u16(thumb.offset as u32)));
+                ui.element(Style::new().h(clamp_to_u16(thumb.offset as u32)));
                 let bar = Style::new()
                     .w(width)
                     .h(clamp_to_u16(thumb.length as u32))
                     .radius(width / 2)
                     .bg(color);
-                ui.node(bar);
+                ui.element(bar);
             });
         });
     }
@@ -197,7 +197,7 @@ pub(super) fn write_cells(
     revealed_view: Option<usize>,
     always_shows_address_bar: bool,
 ) {
-    ui.node(Style::new().expand_w().expand_h());
+    ui.element(Style::new().expand_w().expand_h());
     for (index, &rect) in rects.iter().enumerate().take(tab.views.len()) {
         let edited = edited.filter(|_| index == tab.active_view);
         let is_revealed = revealed_view == Some(index);
@@ -235,14 +235,14 @@ pub(super) fn write_dividers(
         if divider == DIVIDER_CROSS {
             let cross = band.w(DIVIDER_BAND_PX).h(DIVIDER_BAND_PX);
             ui.overlay_at(line.min_x - band_offset, line.min_y - band_offset, |ui| {
-                ui.node(cross);
+                ui.element(cross);
             });
         } else if line.min_x == line.max_x {
             let band = band.row().w(DIVIDER_BAND_PX).h(line.get_height());
             ui.overlay_at(line.min_x - band_offset, line.min_y, |ui| {
                 ui.container(band, |ui| {
                     let line = Style::new().w(DIVIDER_LINE_PX).expand_h().bg(line_color);
-                    ui.node(line);
+                    ui.element(line);
                 });
             });
         } else {
@@ -250,7 +250,7 @@ pub(super) fn write_dividers(
             ui.overlay_at(line.min_x, line.min_y - band_offset, |ui| {
                 ui.container(band, |ui| {
                     let line = Style::new().h(DIVIDER_LINE_PX).expand_w().bg(line_color);
-                    ui.node(line);
+                    ui.element(line);
                 });
             });
         }
@@ -263,7 +263,7 @@ pub(super) fn write_active_border(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect
         .h(rect.get_height())
         .border(ui.theme.primary, 1);
     ui.overlay_at(rect.min_x, rect.min_y, |ui| {
-        ui.node(border);
+        ui.element(border);
     });
 }
 
@@ -307,7 +307,7 @@ pub(super) fn write_autoscroll_ring(ui: &mut Ui<&mut LayoutSolver>, origin: [i16
     let [x, y] = origin.map(|value| i32::from(value) - i32::from(AUTOSCROLL_RING_PX / 2));
     ui.overlay_at(x, y, |ui| {
         ui.container(ring, |ui| {
-            ui.node(dot);
+            ui.element(dot);
         });
     });
 }
@@ -436,10 +436,10 @@ fn write_cell(
             }
             if let Some(banner) = &banner {
                 ui.banner(banner.tone, &banner.text, |ui| {
-                    let reload = id_idx(RELOAD_VIEW_ID_NAME, index as u32);
+                    let reload = item_id(RELOAD_VIEW_ID_NAME, index as u32);
                     ui.button(reload, "Reload", Variant::Secondary);
                     if banner.tone == Tone::Warning {
-                        let resume = id_idx(RESUME_ID_NAME, index as u32);
+                        let resume = item_id(RESUME_ID_NAME, index as u32);
                         ui.button(resume, "Resume", Variant::Secondary);
                     }
                 });
@@ -459,8 +459,8 @@ fn write_view_bar(
     let bar = BAR_STYLE.bg(theme.bg).id(VIEW_BAR);
     let address = view.get_address();
     ui.container(bar, |ui| {
-        ui.icon_button(id_idx(BAR_RELOAD_ID_NAME, index as u32), ICON_RELOAD);
-        let field = ui.style_text_field(id_idx(ADDRESS_ID_NAME, index as u32));
+        ui.icon_button(item_id(BAR_RELOAD_ID_NAME, index as u32), ICON_RELOAD);
+        let field = ui.style_text_field(item_id(ADDRESS_ID_NAME, index as u32));
         let field = if edited.is_some() {
             field.border(theme.primary, 1)
         } else {
@@ -473,7 +473,7 @@ fn write_view_bar(
             ui.badge(&status, guest.pick_key_tone());
         }
         if is_closable {
-            ui.icon_button(id_idx(VIEW_CLOSE_ID_NAME, index as u32), ICON_CLOSE);
+            ui.icon_button(item_id(VIEW_CLOSE_ID_NAME, index as u32), ICON_CLOSE);
         }
     });
 }
@@ -510,7 +510,7 @@ fn write_warning_dot(ui: &mut Ui<&mut LayoutSolver>, place: Style) {
         .radius(WARNING_DOT_PX / 2)
         .bg(ui.theme.pick_tone_color(Tone::Warning));
     ui.container(place, |ui| {
-        ui.node(dot);
+        ui.element(dot);
     });
 }
 

@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::Path;
 use std::str;
 
-use nak_abi::{MAX_SYM_BYTES, SYM_FILE_SUFFIX, SYM_NAME_BYTES, strip_sym_tag};
+use nak_abi::{MAX_SYM_SIZE, SYM_FILE_SUFFIX, SYM_NAME_BYTE_RANGE, strip_sym_tag};
 
 const MAX_SHOWN_NAME_BYTES: usize = 256;
 const CUT_NAME_MARK: &str = "...";
@@ -21,14 +21,14 @@ pub struct FaultLookup {
 pub fn read_fault_symbol(nak_path: &Path, lookup: &FaultLookup) -> Option<String> {
     let mut table = Vec::new();
     File::open(nak_path.with_extension(SYM_FILE_SUFFIX.trim_start_matches('.')))
-        .and_then(|file| file.take(MAX_SYM_BYTES + 1).read_to_end(&mut table))
+        .and_then(|file| file.take(MAX_SYM_SIZE + 1).read_to_end(&mut table))
         .ok()?;
     find_fault_symbol(&table, lookup)
 }
 
-// @SECURITY The table is unsigned and may come from any server, so it reaches the banner only when its tag names the loaded image and it stays within MAX_SYM_BYTES, and the name it gives is printable ASCII with no space, cut at MAX_SHOWN_NAME_BYTES
+// @SECURITY The table is unsigned and may come from any server, so it reaches the banner only when its tag names the loaded image and it stays within MAX_SYM_SIZE, and the name it gives is printable ASCII with no space, cut at MAX_SHOWN_NAME_BYTES
 pub fn find_fault_symbol(table: &[u8], lookup: &FaultLookup) -> Option<String> {
-    if table.len() as u64 > MAX_SYM_BYTES {
+    if table.len() as u64 > MAX_SYM_SIZE {
         return None;
     }
     let body = strip_sym_tag(table, &lookup.signature)?;
@@ -76,7 +76,7 @@ fn parse_symbol_line(line: &str) -> Option<SymbolLine<'_>> {
     let addr = u32::from_str_radix(fields.next()?, 16).ok()?;
     let size = fields.next()?.parse().ok().filter(|&size: &u32| size > 0)?;
     let name = fields.next().filter(|name| {
-        !name.is_empty() && name.bytes().all(|byte| SYM_NAME_BYTES.contains(&byte))
+        !name.is_empty() && name.bytes().all(|byte| SYM_NAME_BYTE_RANGE.contains(&byte))
     })?;
     Some(SymbolLine { addr, size, name })
 }
@@ -84,7 +84,7 @@ fn parse_symbol_line(line: &str) -> Option<SymbolLine<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nak_abi::{SYM_TAG_BYTES, SYM_TAG_PREFIX};
+    use nak_abi::{SYM_TAG_PREFIX, SYM_TAG_SIZE};
 
     const SIGNATURE: [u8; 64] = [0xA5; 64];
     const PC: u32 = 0x1010;
@@ -98,7 +98,7 @@ mod tests {
         };
         let build = |tag: &[u8], lines: &[&str]| {
             let mut table = String::from(SYM_TAG_PREFIX);
-            for byte in &tag[..SYM_TAG_BYTES] {
+            for byte in &tag[..SYM_TAG_SIZE] {
                 table.push_str(&format!("{byte:02x}"));
             }
             table.push('\n');

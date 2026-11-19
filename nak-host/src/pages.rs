@@ -8,7 +8,7 @@ use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, SettingsAction, SettingsState};
 use nak_abi::RELEASE_DATE;
-use nak_ui::{Ext, Style, Tone, Ui, Variant, id, id_mix};
+use nak_ui::{Ext, Style, Tone, Ui, Variant, child_id, id};
 
 pub const ABOUT_SCHEME: &str = "about:";
 const HOME_ADDRESS: &str = "about:home";
@@ -633,7 +633,7 @@ fn write_setting_text(
 
 fn write_separator(ui: &mut Ui<&mut LayoutSolver>) {
     let line = Style::new().expand_w().h(1).bg(ui.theme.surface_hover);
-    ui.node(line);
+    ui.element(line);
 }
 
 fn write_choices(ui: &mut Ui<&mut LayoutSolver>, choices: &[Choice]) {
@@ -641,7 +641,7 @@ fn write_choices(ui: &mut Ui<&mut LayoutSolver>, choices: &[Choice]) {
     ui.container(group, |ui| {
         for choice in choices {
             let id = if choice.is_selected {
-                id_mix(choice.id, SELECTED_OPTION)
+                child_id(choice.id, SELECTED_OPTION)
             } else {
                 choice.id
             };
@@ -666,7 +666,7 @@ fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
             .w(1)
             .h(STEP_BUTTON_HEIGHT)
             .bg(theme.surface_active);
-        ui.node(divider);
+        ui.element(divider);
         let value = Style::new()
             .w(STEP_VALUE_WIDTH)
             .h(STEP_BUTTON_HEIGHT)
@@ -678,7 +678,7 @@ fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
             WheelStep::Lines(lines) => ui.text(value, lines),
             WheelStep::Page => ui.text(value, "Page"),
         };
-        ui.node(divider);
+        ui.element(divider);
         let can_increase = matches!(wheel_step, WheelStep::Lines(_));
         write_step_button(ui, INCREASE_WHEEL_LINES, "+", can_increase);
     });
@@ -1092,13 +1092,13 @@ mod tests {
         assert_eq!(disabled.len(), variants.len());
         let read_look = |element: UiElement| {
             let colors = [element.bg_color, element.border_color, element.text_color];
-            (colors, element.get_ext_idx())
+            (colors, element.ext_idx())
         };
         for (&index, &variant) in disabled.iter().zip(variants) {
             let mut look_solver = LayoutSolver::new();
             let mut ui = look_solver.begin_host_frame(0, 0);
             let look = ui.style_button(0, variant);
-            ui.node(look);
+            ui.element(look);
             let expected = read_look(look_solver.elements()[0]);
             assert_eq!(
                 read_look(solver.elements()[index]),

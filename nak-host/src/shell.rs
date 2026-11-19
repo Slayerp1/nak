@@ -38,7 +38,7 @@ use nak_abi::{
     DISABLED_ID, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED,
     FRAME_INPUT_TEXT_SUBMITTED, FrameContext, GpuPrimitive,
 };
-use nak_ui::{Style, id, id_idx};
+use nak_ui::{Style, id, item_id};
 use tab::{MAX_VIEWS, Tab};
 use ui::{
     ADDRESS_ID_NAME, BAR_RELOAD_ID_NAME, CLOSE, DEVTOOLS, DISMISS_OPEN_ERROR, DIVIDER_CROSS,
@@ -759,7 +759,7 @@ impl Shell {
     pub fn find_ime_focus(&self) -> Option<ImeFocus> {
         let tab = self.get_tab();
         let field_id = match &self.mode {
-            Mode::EditingAddress { .. } => id_idx(ADDRESS_ID_NAME, tab.active_view as u32),
+            Mode::EditingAddress { .. } => item_id(ADDRESS_ID_NAME, tab.active_view as u32),
             Mode::Captured(_) => return None,
             Mode::Idle | Mode::Dragging(_) => tab.get_active_view().input.field_edit.as_ref()?.id,
         };
@@ -1565,7 +1565,7 @@ impl Shell {
             }
             if devtools.visible {
                 ui.container(Style::new().overlay().col().expand_w().expand_h(), |ui| {
-                    ui.node(Style::new().h(BAR_HEIGHT));
+                    ui.element(Style::new().h(BAR_HEIGHT));
                     let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
                     ui.container(layer, |ui| {
                         write_devtools(ui, devtools, tab, inspected);
@@ -1772,7 +1772,7 @@ impl Shell {
         let Some(index) = self.find_pill_tab_index(self.find_shell_hot_id()) else {
             return false;
         };
-        let close_id = id_idx(TAB_CLOSE_ID_NAME, self.tabs[index].serial);
+        let close_id = item_id(TAB_CLOSE_ID_NAME, self.tabs[index].serial);
         self.apply_shell_action(close_id, window_w, window_h);
         self.input.pending_shell_change = true;
         true
@@ -2068,11 +2068,11 @@ impl Shell {
     fn find_tab_index(&self, id_name: &str, clicked_id: u64) -> Option<usize> {
         self.tabs
             .iter()
-            .position(|tab| id_idx(id_name, tab.serial) == clicked_id)
+            .position(|tab| item_id(id_name, tab.serial) == clicked_id)
     }
 
     fn find_view_index(&self, id_name: &str, clicked_id: u64) -> Option<usize> {
-        (0..self.get_tab().views.len()).find(|&index| id_idx(id_name, index as u32) == clicked_id)
+        (0..self.get_tab().views.len()).find(|&index| item_id(id_name, index as u32) == clicked_id)
     }
 
     fn find_shortcut_id(&self, event: &KeyEvent, is_shortcut: bool) -> Option<u64> {
@@ -2081,7 +2081,7 @@ impl Shell {
         let is_alt = self.modifiers.alt_key() && !self.modifiers.control_key();
         let is_key = |code| event.physical_key == PhysicalKey::Code(code);
         match &event.logical_key {
-            Key::Named(NamedKey::F5) => Some(id_idx(BAR_RELOAD_ID_NAME, active_view)),
+            Key::Named(NamedKey::F5) => Some(item_id(BAR_RELOAD_ID_NAME, active_view)),
             Key::Named(NamedKey::F12) => Some(DEVTOOLS),
             Key::Named(NamedKey::Tab) if is_shortcut => Some(self.pick_cycled_tab_id(is_shifted)),
             Key::Named(NamedKey::Enter) if is_alt && is_shifted => Some(OPEN_IN_NEW_VIEW),
@@ -2089,10 +2089,10 @@ impl Shell {
             _ if is_alt => match event.physical_key {
                 PhysicalKey::Code(KeyCode::Backslash) if is_shifted => Some(PREVIOUS_SPLIT),
                 PhysicalKey::Code(KeyCode::Backslash) => Some(SPLIT),
-                PhysicalKey::Code(KeyCode::Digit1) => Some(id_idx(SELECT_VIEW_ID_NAME, 0)),
-                PhysicalKey::Code(KeyCode::Digit2) => Some(id_idx(SELECT_VIEW_ID_NAME, 1)),
-                PhysicalKey::Code(KeyCode::Digit3) => Some(id_idx(SELECT_VIEW_ID_NAME, 2)),
-                PhysicalKey::Code(KeyCode::Digit4) => Some(id_idx(SELECT_VIEW_ID_NAME, 3)),
+                PhysicalKey::Code(KeyCode::Digit1) => Some(item_id(SELECT_VIEW_ID_NAME, 0)),
+                PhysicalKey::Code(KeyCode::Digit2) => Some(item_id(SELECT_VIEW_ID_NAME, 1)),
+                PhysicalKey::Code(KeyCode::Digit3) => Some(item_id(SELECT_VIEW_ID_NAME, 2)),
+                PhysicalKey::Code(KeyCode::Digit4) => Some(item_id(SELECT_VIEW_ID_NAME, 3)),
                 _ => None,
             },
             _ if !is_shortcut => None,
@@ -2101,16 +2101,16 @@ impl Shell {
             _ if is_key(KeyCode::Period) => Some(self.pick_cycled_view_id(false)),
             _ if is_letter_key(event, "t", KeyCode::KeyT) => Some(NEW_TAB),
             _ if is_letter_key(event, "w", KeyCode::KeyW) && is_shifted => {
-                Some(id_idx(TAB_CLOSE_ID_NAME, self.get_tab().serial))
+                Some(item_id(TAB_CLOSE_ID_NAME, self.get_tab().serial))
             }
             _ if is_letter_key(event, "w", KeyCode::KeyW) => {
-                Some(id_idx(VIEW_CLOSE_ID_NAME, active_view))
+                Some(item_id(VIEW_CLOSE_ID_NAME, active_view))
             }
             _ if is_letter_key(event, "l", KeyCode::KeyL) => {
-                Some(id_idx(ADDRESS_ID_NAME, active_view))
+                Some(item_id(ADDRESS_ID_NAME, active_view))
             }
             _ if is_letter_key(event, "r", KeyCode::KeyR) => {
-                Some(id_idx(BAR_RELOAD_ID_NAME, active_view))
+                Some(item_id(BAR_RELOAD_ID_NAME, active_view))
             }
             _ => None,
         }
@@ -2119,7 +2119,7 @@ impl Shell {
     fn pick_cycled_tab_id(&self, is_backward: bool) -> u64 {
         let count = self.tabs.len();
         let step = if is_backward { count - 1 } else { 1 };
-        id_idx(TAB_ID_NAME, self.tabs[(self.active + step) % count].serial)
+        item_id(TAB_ID_NAME, self.tabs[(self.active + step) % count].serial)
     }
 
     fn pick_cycled_view_id(&self, is_backward: bool) -> u64 {
@@ -2127,7 +2127,7 @@ impl Shell {
         let count = tab.views.len();
         let step = if is_backward { count - 1 } else { 1 };
         let index = (tab.active_view + step) % count;
-        id_idx(SELECT_VIEW_ID_NAME, index as u32)
+        item_id(SELECT_VIEW_ID_NAME, index as u32)
     }
 
     fn focus_address(&mut self) {
@@ -2263,7 +2263,7 @@ impl Shell {
     }
 
     fn place_address_caret(&mut self, pressed_unit: Option<TextUnit>) -> bool {
-        let address = id_idx(ADDRESS_ID_NAME, self.get_tab().active_view as u32);
+        let address = item_id(ADDRESS_ID_NAME, self.get_tab().active_view as u32);
         let Mode::EditingAddress { edit, .. } = &mut self.mode else {
             return false;
         };
@@ -2389,12 +2389,12 @@ impl Shell {
 
     fn build_focused_address(&self) -> Option<FocusedField> {
         let edit = self.get_address_edit()?;
-        let address = id_idx(ADDRESS_ID_NAME, self.get_tab().active_view as u32);
+        let address = item_id(ADDRESS_ID_NAME, self.get_tab().active_view as u32);
         Some(edit.to_focused_field(address))
     }
 
     fn is_active_address(&self, shell_id: u64) -> bool {
-        shell_id == id_idx(ADDRESS_ID_NAME, self.get_tab().active_view as u32)
+        shell_id == item_id(ADDRESS_ID_NAME, self.get_tab().active_view as u32)
     }
 
     fn calculate_view_rects(&self) -> [ClipRect; 4] {
@@ -2654,7 +2654,7 @@ impl Shell {
             viewport_h: view_rect.get_height(),
             mouse_x,
             mouse_y,
-            hot_id: view.input.hover_ids[0],
+            hover_id: view.input.hover_ids[0],
             hover_ids: view.input.hover_ids,
             clicked_id,
             timestamp_us: self.calculate_clock_us(Instant::now()),

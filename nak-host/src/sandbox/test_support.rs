@@ -13,9 +13,8 @@ use super::interpreter::{
 use super::jit::NativeCode;
 use super::{GuestFault, HEADER_BYTES, MmuSandbox, VerifiedNak, verify_nak};
 use nak_abi::{
-    FRAME_ELEMENTS_OFFSET, FrameContext, LAYOUT_TEXT_INPUT, NAK_ABI_VERSION, NAK_MAGIC,
-    NAK_SIGNED_HEADER_BYTES, NakHeader, OS_PAGE_BYTES, SectionLayout, UiElement,
-    signed_message_parts,
+    ABI_VERSION, FRAME_ELEMENTS_OFFSET, FrameContext, LAYOUT_TEXT_INPUT, NAK_MAGIC, NakHeader,
+    OS_PAGE_SIZE, SIGNED_HEADER_SIZE, SectionLayout, UiElement, signed_message_parts,
 };
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
@@ -103,12 +102,12 @@ pub(crate) const FLW_FT0_A0: u32 = 0x0005_2007;
 pub(crate) fn test_header(code_size: u32, rodata_size: u32, data_size: u32) -> NakHeader {
     NakHeader {
         magic: NAK_MAGIC,
-        abi_version: NAK_ABI_VERSION,
+        abi_version: ABI_VERSION,
         code_size,
         rodata_size,
         data_size,
-        stack_size: OS_PAGE_BYTES,
-        frame_arena_size: OS_PAGE_BYTES,
+        stack_size: OS_PAGE_SIZE,
+        frame_arena_size: OS_PAGE_SIZE,
         pubkey: SigningKey::from_bytes(&TEST_KEY).verifying_key().to_bytes(),
         ..bytemuck::Zeroable::zeroed()
     }
@@ -118,7 +117,7 @@ pub(crate) fn test_header(code_size: u32, rodata_size: u32, data_size: u32) -> N
 pub(crate) fn resign(image: &mut [u8]) {
     let message = signed_message_parts(image).concat();
     let signature = SigningKey::from_bytes(&TEST_KEY).sign(&message);
-    image[NAK_SIGNED_HEADER_BYTES..HEADER_BYTES].copy_from_slice(&signature.to_bytes());
+    image[SIGNED_HEADER_SIZE..HEADER_BYTES].copy_from_slice(&signature.to_bytes());
 }
 
 pub(crate) fn signed_image(header: NakHeader, payload: &[u8]) -> Vec<u8> {
@@ -176,7 +175,7 @@ pub(crate) fn build_overlapping_frame_image() -> Vec<u8> {
 
 pub(crate) fn build_field_steps_image(rows: [[u64; 3]; 2]) -> Vec<u8> {
     let field = |name: usize| (FRAME_ELEMENTS_OFFSET as usize + name) as i32;
-    let focus = offset_of!(FrameContext, requested_focus) as i32;
+    let focus = offset_of!(FrameContext, requested_focus_id) as i32;
     let table: Vec<u8> = rows
         .as_flattened()
         .iter()
@@ -305,14 +304,14 @@ pub(super) fn run_engine(
     let (mut mem, mut cpu) = (MmuSandbox::new(nak).unwrap(), Cpu::new(nak));
     let l = mem.layout;
     let pages = [l.stack_offset, l.frame_arena_offset];
-    let pattern: Vec<u8> = (0..OS_PAGE_BYTES).map(|byte| (byte * 0x9D) as u8).collect();
+    let pattern: Vec<u8> = (0..OS_PAGE_SIZE).map(|byte| (byte * 0x9D) as u8).collect();
     for offset in pages {
         mem.store_bytes(offset, &pattern).unwrap();
     }
     let result = call_guest(&mut cpu, &mut mem, l.frame_arena_offset, fuel);
     let mut memory = DefaultHasher::new();
     for offset in pages.into_iter().chain([l.data_offset]) {
-        mem.load::<{ OS_PAGE_BYTES as usize }>(offset)
+        mem.load::<{ OS_PAGE_SIZE as usize }>(offset)
             .ok()
             .hash(&mut memory);
     }

@@ -1,5 +1,5 @@
 //! Guest runtime and `ArenaSink` over the Frame Arena and bump `.heap` without `alloc`.
-//! Provides the `nak_main!` entry point and reexports `nak_abi` and `nak_ui` for `rv32im` guests.
+//! Provides the `nak_main!` entry point and re-exports the parts of `nak_abi` and `nak_ui` an `rv32im` guest uses.
 #![no_std]
 
 use core::cell::{Cell, UnsafeCell};
@@ -8,8 +8,31 @@ use core::mem::offset_of;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-pub use nak_abi::*;
-pub use nak_ui::*;
+use nak_abi::{
+    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_HOVER_WAKE,
+    FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS,
+    TEXT_INPUT_HEADER_SIZE, UiElement, count_ext_record_words,
+};
+use nak_ui::{ElementSink, TextPart, U32_DIGITS, find_ext_idx};
+
+pub use nak_abi::{
+    DEFAULT_FRAME_ARENA_SIZE, DEFAULT_HEAP_SIZE, DEFAULT_STACK_SIZE, DISABLED_ID,
+    FRAME_BUTTON_BACKWARD, FRAME_BUTTON_ENTER, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD,
+    FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
+    FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
+    FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
+    FRAME_BUTTON_YES, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED,
+    FRAME_INPUT_TEXT_SUBMITTED, FRAME_TYPED_SIZE, FrameContext, ICON_CLOSE, ICON_DEVTOOLS,
+    ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING,
+    MAX_FRAME_ARENA_SIZE, MAX_HEAP_SIZE, MAX_STACK_SIZE, TextBufferRef,
+};
+pub use nak_ui::{
+    Ext, IntoStyle, Paint, Response, Style, TextSource, Theme, Tone, Variant, blend_opaque,
+    child_id, id, item_id, pick_icon_text, with_alpha,
+};
+
+#[doc(hidden)]
+pub use nak_abi::NakManifestSection;
 
 pub const MB: u32 = 1024 * 1024;
 const ELEMENT_BYTES: u32 = size_of::<UiElement>() as u32;
@@ -135,7 +158,7 @@ impl ElementSink for ArenaSink {
 
     // @PERF Joins its caller and reads the two marks of the table in place, so a paint written for every element of a loop finds its record with no call
     #[inline(always)]
-    fn find_ext(&self, record: &[u32]) -> u32 {
+    fn find_ext_idx(&self, record: &[u32]) -> u32 {
         if self.ext_len == 0 {
             return 0;
         }
@@ -161,7 +184,7 @@ impl ArenaSink {
         {
             return 0;
         }
-        let ext_idx = self.find_ext(record);
+        let ext_idx = self.find_ext_idx(record);
         if ext_idx != 0 {
             return ext_idx;
         }
@@ -256,7 +279,7 @@ impl<const N: usize> TextBuffer<N> {
     pub const fn new() -> Self {
         const {
             assert!(N > 0 && N <= u32::MAX as usize);
-            assert!(offset_of!(Self, bytes) == TEXT_INPUT_HEADER_BYTES);
+            assert!(offset_of!(Self, bytes) == TEXT_INPUT_HEADER_SIZE);
         }
         Self {
             len: Cell::new(0),
@@ -300,11 +323,13 @@ impl<const N: usize> TextBuffer<N> {
         bytes[..len].copy_from_slice(&text.as_bytes()[..len]);
         self.len.set(len as u32);
     }
+}
 
-    pub fn get_ref(&'static self) -> TextBufferRef {
-        let address = ptr::from_ref(self).addr() as u32;
+impl<const N: usize> From<&'static TextBuffer<N>> for TextBufferRef {
+    fn from(buffer: &'static TextBuffer<N>) -> Self {
+        let address = ptr::from_ref(buffer).addr() as u32;
         // @SAFETY a TextBuffer is the 4-byte aligned header of N bytes, len stays at most N, and the static borrow keeps it alive for the whole run
-        unsafe { TextBufferRef::from_raw(address, N as u32, self.len() as u32) }
+        unsafe { TextBufferRef::from_raw(address, N as u32, buffer.len() as u32) }
     }
 }
 
@@ -331,7 +356,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
     };
     let mut ui = Ui::new(sink, frame);
     render(&mut ui, frame);
-    let element_count = ui.get_element_count();
+    let element_count = ui.element_count();
     let overflow = if ui.has_overflowed() {
         FRAME_OUTPUT_ARENA_OVERFLOW
     } else {
@@ -353,8 +378,8 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
         0
     };
     let output_flags = overflow | redraw | capture | hover_wake;
-    let redraw_at_us = ui.get_requested_redraw_at();
-    let requested_focus = ui.get_requested_focus();
+    let redraw_at_us = ui.requested_redraw_at();
+    let requested_focus = ui.requested_focus();
     let sink = ui.into_sink();
     // @SAFETY ctx is the FrameContext borrowed above and that borrow ended when render returned
     unsafe {
@@ -364,7 +389,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
         (*ctx).redraw_at_us = redraw_at_us;
         (*ctx).ext_offset = sink.ext_start;
         (*ctx).ext_count = sink.ext_len;
-        (*ctx).requested_focus = requested_focus;
+        (*ctx).requested_focus_id = requested_focus;
     }
 }
 
@@ -383,8 +408,8 @@ pub fn heap_alloc(size: u32, align: u32) -> Option<*mut u8> {
     Some(locate(start))
 }
 
-pub fn get_typed_text(frame: &FrameContext) -> &str {
-    let len = (frame.typed_len as usize).min(FRAME_TYPED_BYTES);
+pub fn typed_text(frame: &FrameContext) -> &str {
+    let len = (frame.typed_len as usize).min(FRAME_TYPED_SIZE);
     // @SAFETY the Host writes whole characters of a str into typed
     unsafe { core::str::from_utf8_unchecked(&frame.typed[..len]) }
 }

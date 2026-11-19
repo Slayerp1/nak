@@ -56,7 +56,7 @@ const HOVER_SCROLL_PX: i32 = 60;
 const DIVIDER_PAST_EDGE_X: f64 = 1273.0;
 const LOAD_WAIT: Duration = Duration::from_secs(10);
 const CACHE_IDLE_FRAMES: usize = 5;
-const TELEMETRY_SECTION: u64 = id_idx("section", 2);
+const TELEMETRY_SECTION: u64 = item_id("section", 2);
 const STEP_FIELD: u64 = id("step_field");
 const NEXT_STEP_FIELD: u64 = id("next_step_field");
 const CARD: u64 = id("card");
@@ -76,14 +76,14 @@ fn closing_a_tab_keeps_the_active_one_by_serial_and_closing_the_last_requests_th
     for _ in 0..2 {
         shell.apply_shell_action(NEW_TAB, 1280, 800);
     }
-    shell.apply_shell_action(id_idx(TAB_ID_NAME, 1), 1280, 800);
+    shell.apply_shell_action(item_id(TAB_ID_NAME, 1), 1280, 800);
 
-    shell.apply_shell_action(id_idx(TAB_CLOSE_ID_NAME, 0), 1280, 800);
+    shell.apply_shell_action(item_id(TAB_CLOSE_ID_NAME, 0), 1280, 800);
     assert_eq!(shell.tabs[shell.active].serial, 1);
-    shell.apply_shell_action(id_idx(TAB_CLOSE_ID_NAME, 1), 1280, 800);
+    shell.apply_shell_action(item_id(TAB_CLOSE_ID_NAME, 1), 1280, 800);
     assert_eq!(shell.tabs[shell.active].serial, 2);
     assert!(!shell.exit_requested);
-    shell.apply_shell_action(id_idx(TAB_CLOSE_ID_NAME, 2), 1280, 800);
+    shell.apply_shell_action(item_id(TAB_CLOSE_ID_NAME, 2), 1280, 800);
     assert!(shell.exit_requested);
     assert_eq!(shell.tabs.len(), 1);
 }
@@ -390,7 +390,7 @@ fn a_long_load_error_wraps_inside_its_pane_and_keeps_the_reload_button_inside() 
     shell.build_shell_ui(400, 0);
     shell.solve_shell(400, 300, &mut []);
     let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
-    let reload = find_shell_rect(&shell, id_idx(RELOAD_VIEW_ID_NAME, 0)).unwrap();
+    let reload = find_shell_rect(&shell, item_id(RELOAD_VIEW_ID_NAME, 0)).unwrap();
     assert!(
         reload.x >= pane.min_x && reload.x + reload.w <= pane.max_x,
         "the Reload button at x {} w {} leaves the pane from {} to {}",
@@ -410,7 +410,7 @@ fn a_failed_guest_does_not_run_again_when_its_tab_comes_back() {
     assert!(shell.get_view(0).get_banner().is_some());
     shell.apply_shell_action(NEW_TAB, 1280, 800);
     shell.devtools.timings.guest_fuel.instructions = u32::MAX;
-    let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
+    let first_tab = item_id(TAB_ID_NAME, shell.tabs[0].serial);
     shell.apply_shell_action(first_tab, 1280, 800);
     assert_eq!(shell.active, 0);
     assert_eq!(shell.devtools.timings.guest_fuel.instructions, u32::MAX);
@@ -422,7 +422,7 @@ fn a_failed_guest_does_not_run_again_when_its_tab_comes_back() {
     assert!(shell.get_view(0).get_banner().is_some());
     shell.apply_shell_action(NEW_TAB, 1280, 800);
     shell.devtools.timings.guest_fuel.instructions = u32::MAX;
-    let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
+    let first_tab = item_id(TAB_ID_NAME, shell.tabs[0].serial);
     shell.apply_shell_action(first_tab, 1280, 800);
     assert_eq!(shell.devtools.timings.guest_fuel.instructions, u32::MAX);
     assert!(shell.get_view(0).get_banner().is_some());
@@ -587,7 +587,7 @@ fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() 
     assert!(release_left(&mut shell));
     assert!(shell.get_view(0).input.selection.is_some());
 
-    shell.apply_shell_action(id_idx(ADDRESS_ID_NAME, 0), 1280, 800);
+    shell.apply_shell_action(item_id(ADDRESS_ID_NAME, 0), 1280, 800);
     shell.render_frame(&mut slot);
     drag_across(&mut shell, &mut slot, devtools_row);
     assert!(shell.get_view(0).input.selection.is_none());
@@ -620,7 +620,7 @@ fn ctrl_a_selects_the_whole_page_without_its_button_labels_and_stays_inside_an_e
     );
     assert!(!copied.contains("Open Modal"), "{copied}");
 
-    shell.apply_shell_action(id_idx(ADDRESS_ID_NAME, 0), 1280, 800);
+    shell.apply_shell_action(item_id(ADDRESS_ID_NAME, 0), 1280, 800);
     shell.get_address_edit_mut().unwrap().place_caret(0, false);
     shell.select_all_text();
     assert_eq!(
@@ -689,7 +689,7 @@ fn double_and_triple_clicks_select_a_word_and_a_line_and_a_drag_extends_by_words
 #[test]
 fn the_address_selects_by_word_and_line_and_a_drag_or_a_shift_press_extends_by_words() {
     let mut shell = open_licenses_panes(0);
-    let address = id_idx(ADDRESS_ID_NAME, 0);
+    let address = item_id(ADDRESS_ID_NAME, 0);
     shell.apply_shell_action(address, 1280, 800);
     FrameBuffers::new().draw(&mut shell);
     let solver = &shell.shell_solver;
@@ -1132,7 +1132,7 @@ fn each_close_last_view_choice_shows_home_first_or_closes_the_tab_and_the_last_t
         }
         let mut steps = Vec::new();
         while !shell.exit_requested && steps.len() < 5 {
-            let close = id_idx(VIEW_CLOSE_ID_NAME, shell.get_tab().active_view as u32);
+            let close = item_id(VIEW_CLOSE_ID_NAME, shell.get_tab().active_view as u32);
             shell.apply_shell_action(close, 1280, 800);
             let address = shell.get_active_view().get_address();
             steps.push(if shell.exit_requested {
@@ -1159,7 +1159,7 @@ fn each_close_last_view_choice_shows_home_first_or_closes_the_tab_and_the_last_t
     let mut shell = Shell::new(View::from_page(HostPage::Licenses));
     shell.settings.values.close_last_view = close;
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.apply_shell_action(id_idx(VIEW_CLOSE_ID_NAME, 1), 1280, 800);
+    shell.apply_shell_action(item_id(VIEW_CLOSE_ID_NAME, 1), 1280, 800);
     assert_eq!(collect_addresses(&shell), ["about:licenses"]);
     assert!(!shell.exit_requested);
 }
@@ -1174,7 +1174,7 @@ fn an_always_visible_address_bar_moves_every_view_below_it_and_reveals_nothing()
     let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
     let view_top = shell.get_view(0).get_solver().get_node_rect(0).y;
     assert_eq!(view_top, pane.min_y + i32::from(BAR_HEIGHT));
-    let address = find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).unwrap();
+    let address = find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
     assert!(address.y >= pane.min_y && address.y < pane.min_y + i32::from(BAR_HEIGHT));
 
     shell.record_pointer(PhysicalPosition::new(300.0, 10.0));
@@ -1269,7 +1269,7 @@ fn a_tab_switch_in_the_middle_of_a_glide_brings_the_page_to_its_destination() {
     step_glide_frame(&mut shell, &mut buffers, &mut at, GLIDE_FRAME);
     assert!((1..notch_px).contains(&shell.get_view(0).input.scroll_y));
     shell.apply_shell_action(NEW_TAB, 1280, 800);
-    shell.apply_shell_action(id_idx(TAB_ID_NAME, shell.tabs[0].serial), 1280, 800);
+    shell.apply_shell_action(item_id(TAB_ID_NAME, shell.tabs[0].serial), 1280, 800);
     assert!(!shell.has_active_glide());
     assert_eq!(shell.get_view(0).input.scroll_y, notch_px);
 }
@@ -1422,8 +1422,8 @@ fn a_new_view_opens_with_its_address_in_edit_and_enter_loads_into_it() {
     frame.draw(&mut shell);
     assert_eq!(shell.get_tab().active_view, 1);
     assert!(shell.get_address_edit().is_some());
-    assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 1)).is_some());
-    assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).is_none());
+    assert!(find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 1)).is_some());
+    assert!(find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).is_none());
 
     shell
         .get_address_edit_mut()
@@ -1446,7 +1446,7 @@ fn the_top_of_a_loaded_view_reveals_its_bar_on_entering_the_zone() {
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
     frame.draw(&mut shell);
     let top = f64::from(shell.body_rect.min_y);
-    let address = id_idx(ADDRESS_ID_NAME, 0);
+    let address = item_id(ADDRESS_ID_NAME, 0);
 
     shell.record_pointer(PhysicalPosition::new(300.0, top + 30.0));
     assert_eq!(shell.revealed_view, None);
@@ -1472,7 +1472,7 @@ fn a_press_on_the_address_of_another_pane_makes_it_active_and_edits_its_address(
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
     shell.get_address_edit_mut().unwrap().insert("typed");
     frame.draw(&mut shell);
-    let rect = find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).unwrap();
+    let rect = find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
     let on_address = PhysicalPosition::new(f64::from(rect.x + 20), f64::from(rect.y + 4));
     shell.record_pointer(on_address);
     press_left(&mut shell);
@@ -1488,11 +1488,11 @@ fn a_press_acts_where_it_lands_when_the_pointer_moves_before_the_next_frame() {
     let mut buffers = FrameBuffers::new();
     let mut shell = Shell::new(View::from_page(HostPage::Home));
     shell.render_opening_frame(1280, 800);
-    shell.apply_shell_action(id_idx(ADDRESS_ID_NAME, 0), 1280, 800);
+    shell.apply_shell_action(item_id(ADDRESS_ID_NAME, 0), 1280, 800);
     let edit = shell.get_address_edit_mut().unwrap();
     edit.insert("nak://example.test/an/address/long/enough/to/drag/across");
     buffers.draw(&mut shell);
-    let field = find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).unwrap();
+    let field = find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
     let field_y = f64::from(field.y + field.h / 2);
     shell.record_pointer(PhysicalPosition::new(f64::from(field.x + 40), field_y));
     press_left(&mut shell);
@@ -1524,7 +1524,7 @@ fn the_address_keeps_its_scroll_when_the_caret_moves_inside_it_and_shows_the_tex
     let mut buffers = FrameBuffers::new();
     let mut shell = Shell::new(View::from_page(HostPage::Home));
     shell.render_opening_frame(1280, 800);
-    shell.apply_shell_action(id_idx(ADDRESS_ID_NAME, 0), 1280, 800);
+    shell.apply_shell_action(item_id(ADDRESS_ID_NAME, 0), 1280, 800);
     let segment = "segment/";
     let address = format!("nak://example.test/{}", segment.repeat(40));
     shell.get_address_edit_mut().unwrap().insert(&address);
@@ -1539,7 +1539,7 @@ fn the_address_keeps_its_scroll_when_the_caret_moves_inside_it_and_shows_the_tex
         at_end.scroll_x
     );
 
-    let field = find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).unwrap();
+    let field = find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
     let on_field = [field.x + field.w / 2, field.y + field.h / 2].map(f64::from);
     shell.record_pointer(PhysicalPosition::new(on_field[0], on_field[1]));
     assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::Text);
@@ -1554,7 +1554,7 @@ fn showcase_fields_hand_every_edit_and_enter_to_the_guest_before_the_focus_moves
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let [first, second] = [0, 1].map(|index| id_idx(FIELD_ID_NAME, index));
+    let [first, second] = [0, 1].map(|index| item_id(FIELD_ID_NAME, index));
     click_view_element(&mut shell, &mut buffers, first);
     let empty_caret = shell.find_ime_caret().unwrap();
     shell.apply_ime(&Ime::Preedit("ά".to_owned(), None));
@@ -1567,7 +1567,7 @@ fn showcase_fields_hand_every_edit_and_enter_to_the_guest_before_the_focus_moves
     assert_eq!(read_view_text(&shell, first), "hé");
     let context = shell.get_view(0).read_guest_frame_context();
     assert_eq!(
-        (context.focused_field, context.input_flags),
+        (context.focused_id, context.input_flags),
         (first, FRAME_INPUT_TEXT_EDITED)
     );
 
@@ -1642,7 +1642,7 @@ j
 k
 l";
     let wide_line = "W".repeat(64);
-    let one_line_field = id_idx(FIELD_ID_NAME, 0);
+    let one_line_field = item_id(FIELD_ID_NAME, 0);
     for (field, typed, axis) in [(NOTES, lines, 1), (one_line_field, wide_line.as_str(), 0)] {
         let files = GuestFiles::write("field_drag_scroll", 1);
         let mut shell = open_workspace_guest(&files, "showcase");
@@ -1721,7 +1721,7 @@ fn a_press_on_a_field_while_another_holds_unsent_text_places_the_caret_under_the
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let first = id_idx(FIELD_ID_NAME, 0);
+    let first = item_id(FIELD_ID_NAME, 0);
     click_view_element(&mut shell, &mut buffers, NOTES);
     shell.apply_ime(&Ime::Commit(
         "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl".to_owned(),
@@ -1750,7 +1750,7 @@ fn a_press_before_the_frame_that_follows_an_enter_reaches_the_field_under_the_po
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let [first, second] = [0, 1].map(|index| id_idx(FIELD_ID_NAME, index));
+    let [first, second] = [0, 1].map(|index| item_id(FIELD_ID_NAME, index));
     click_view_element(&mut shell, &mut buffers, first);
     shell.apply_ime(&Ime::Commit("x".to_owned()));
     shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
@@ -1864,9 +1864,9 @@ fn a_home_view_starts_below_its_bar_and_a_loaded_view_keeps_its_rect_when_the_ba
     assert_eq!(find_view_top(&shell, 1), panes[1].min_y + bar_h);
     assert_eq!(find_view_top(&shell, 0), panes[0].min_y);
 
-    shell.apply_shell_action(id_idx(ADDRESS_ID_NAME, 0), 1280, 800);
+    shell.apply_shell_action(item_id(ADDRESS_ID_NAME, 0), 1280, 800);
     frame.draw(&mut shell);
-    let address = find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).unwrap();
+    let address = find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
     assert!(address.y >= panes[0].min_y && address.y < panes[0].min_y + bar_h);
     assert_eq!(find_view_top(&shell, 0), panes[0].min_y);
 }
@@ -1882,7 +1882,7 @@ fn a_view_with_a_banner_shows_its_bar() {
     frame.draw(&mut shell);
     assert!(shell.get_tab().open_error.is_some());
     assert!(shell.get_address_edit().is_none() && shell.revealed_view.is_none());
-    assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).is_some());
+    assert!(find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).is_some());
 }
 
 // Catches a banner whose 8 px margin takes the hits, so a press beside the banner never reaches the View.
@@ -1910,13 +1910,13 @@ fn the_window_bar_reveals_the_bar_of_the_top_pane_under_the_pointer() {
     shell.record_pointer(PhysicalPosition::new(900.0, 10.0));
     assert_eq!(shell.revealed_view, Some(1));
     frame.draw(&mut shell);
-    assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 1)).is_some());
+    assert!(find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 1)).is_some());
 
     assert!(shell.record_pointer(PhysicalPosition::new(300.0, 10.0)));
     assert_eq!(shell.revealed_view, Some(0));
     frame.draw(&mut shell);
-    assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 0)).is_some());
-    assert!(find_shell_rect(&shell, id_idx(ADDRESS_ID_NAME, 1)).is_none());
+    assert!(find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).is_some());
+    assert!(find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 1)).is_none());
 }
 
 // Catches a bar opened from the window bar that closes as the pointer moves down into it, or stays open once the pointer is below its 36 px.
@@ -1967,7 +1967,7 @@ fn a_middle_click_on_a_pill_closes_that_tab_and_on_a_view_closes_nothing() {
         shell.apply_shell_action(NEW_TAB, 1280, 800);
     }
     frame.draw(&mut shell);
-    let pill = find_shell_rect(&shell, id_idx(TAB_ID_NAME, 0)).unwrap();
+    let pill = find_shell_rect(&shell, item_id(TAB_ID_NAME, 0)).unwrap();
     let on_pill = PhysicalPosition::new(f64::from(pill.x + 10), f64::from(pill.y + 10));
     shell.record_pointer(on_pill);
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
@@ -1988,7 +1988,7 @@ fn the_previous_tab_shortcut_steps_back_and_wraps_to_the_last_tab() {
     for _ in 0..2 {
         shell.apply_shell_action(NEW_TAB, 1280, 800);
     }
-    shell.apply_shell_action(id_idx(TAB_ID_NAME, 1), 1280, 800);
+    shell.apply_shell_action(item_id(TAB_ID_NAME, 1), 1280, 800);
     let previous = shell.pick_cycled_tab_id(true);
     shell.apply_shell_action(previous, 1280, 800);
     assert_eq!(shell.active, 0);
@@ -2005,7 +2005,7 @@ fn the_view_keys_leave_the_guest_running_and_ctrl_w_closes_views_then_tabs_then_
     let home = HostPage::Home.get_address();
     let apply = |shell: &mut Shell, id: u64| shell.apply_shell_action(id, 1280, 800);
     let close_active_view = |shell: &mut Shell| {
-        let close = id_idx(VIEW_CLOSE_ID_NAME, shell.get_tab().active_view as u32);
+        let close = item_id(VIEW_CLOSE_ID_NAME, shell.get_tab().active_view as u32);
         shell.apply_shell_action(close, 1280, 800)
     };
     let read_rects = |shell: &Shell| shell.get_tab().calculate_pane_rects(shell.body_rect);
@@ -2023,7 +2023,7 @@ fn the_view_keys_leave_the_guest_running_and_ctrl_w_closes_views_then_tabs_then_
     assert_eq!(read_rects(&shell), left_main);
     apply(&mut shell, PREVIOUS_SPLIT);
     assert_ne!(read_rects(&shell), right_main);
-    apply(&mut shell, id_idx(SELECT_VIEW_ID_NAME, 0));
+    apply(&mut shell, item_id(SELECT_VIEW_ID_NAME, 0));
     let previous = shell.pick_cycled_view_id(true);
     apply(&mut shell, previous);
     assert_eq!(shell.get_tab().active_view, 2);
@@ -2035,13 +2035,13 @@ fn the_view_keys_leave_the_guest_running_and_ctrl_w_closes_views_then_tabs_then_
     apply(&mut shell, OPEN_IN_NEW_VIEW);
     assert_eq!(collect_addresses(&shell), [guest, home, home, guest]);
     assert_eq!(read_guest_frame(&shell), guest_frame);
-    apply(&mut shell, id_idx(ADDRESS_ID_NAME, 1));
+    apply(&mut shell, item_id(ADDRESS_ID_NAME, 1));
     shell.get_address_edit_mut().unwrap().insert(typed);
     apply(&mut shell, OPEN_IN_NEW_TAB);
     assert_eq!(collect_addresses(&shell), [typed]);
     assert_eq!(shell.tabs[0].views[1].get_address(), home);
     assert!(shell.tabs[0].address_draft.is_none());
-    apply(&mut shell, id_idx(ADDRESS_ID_NAME, 0));
+    apply(&mut shell, item_id(ADDRESS_ID_NAME, 0));
     shell.get_address_edit_mut().unwrap().insert(guest);
     apply(&mut shell, OPEN_IN_NEW_VIEW);
     assert_eq!(collect_addresses(&shell), [typed, guest]);
@@ -2114,7 +2114,7 @@ fn an_animating_guest_sleeps_behind_another_tab_and_runs_again_when_its_tab_come
         assert_eq!(read_progress_permille(&shell.tabs[0].views[0]), permille);
     }
 
-    let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
+    let first_tab = item_id(TAB_ID_NAME, shell.tabs[0].serial);
     shell.apply_shell_action(first_tab, 1280, 800);
     assert!(shell.has_redraw_request());
     thread::sleep(ANIMATION_WAIT);
@@ -2308,7 +2308,7 @@ fn every_way_out_of_the_capture_runs_the_guest_once_more_with_no_button_held() {
     );
     assert!(shell.get_capture().is_none());
     assert_eq!(shell.tabs.len(), 3);
-    let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
+    let first_tab = item_id(TAB_ID_NAME, shell.tabs[0].serial);
     shell.apply_shell_action(first_tab, 1280, 800);
     assert_keys_released(&mut shell, &mut buffers);
 
@@ -2351,7 +2351,7 @@ fn presses_and_moves_anywhere_in_the_window_stay_with_the_captured_guest() {
     let files = GuestFiles::write("capture_presses", 1);
     let mut buffers = FrameBuffers::new();
     let mut shell = open_captured_keys(&files, &mut buffers);
-    let pill = find_shell_rect(&shell, id_idx(TAB_ID_NAME, shell.tabs[1].serial)).unwrap();
+    let pill = find_shell_rect(&shell, item_id(TAB_ID_NAME, shell.tabs[1].serial)).unwrap();
     let [x, y] = [pill.x + pill.w / 2, pill.y + pill.h / 2];
     assert!(!shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y))));
     assert!(!shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
@@ -2699,7 +2699,7 @@ fn a_hover_renders_only_a_guest_whose_last_frame_read_one() {
         assert!(buffers.draw_and_detect_render(&mut shell));
         expected[0] = hot_id;
         let context = shell.get_view(0).read_guest_frame_context();
-        assert_eq!((context.hot_id, context.hover_ids), (hot_id, expected));
+        assert_eq!((context.hover_id, context.hover_ids), (hot_id, expected));
     }
 }
 
@@ -2784,7 +2784,7 @@ fn a_click_and_a_hover_on_a_view_whose_job_is_out_reach_its_next_job_once() {
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let field = id_idx(FIELD_ID_NAME, 0);
+    let field = item_id(FIELD_ID_NAME, 0);
     click_view_element(&mut shell, &mut buffers, field);
     buffers.draw(&mut shell);
     shell.record_pointer_left();
@@ -2802,7 +2802,7 @@ fn a_click_and_a_hover_on_a_view_whose_job_is_out_reach_its_next_job_once() {
         buffers.draw_past_deadline(&mut shell);
         assert!(wait_for_arrivals(&mut shell));
         let context = shell.get_view(0).read_guest_frame_context();
-        assert_eq!([context.clicked_id, context.hot_id], [sent_id, sent_id]);
+        assert_eq!([context.clicked_id, context.hover_id], [sent_id, sent_id]);
     }
     press_left(&mut shell);
     release_left(&mut shell);
@@ -2862,7 +2862,7 @@ fn an_animating_view_whose_job_is_out_paces_the_present_and_its_job_waits_for_it
     assert!(!wait_for_arrivals(&mut shell));
     buffers.draw(&mut shell);
     assert!(shell.tabs[0].views[0].has_returned_job());
-    let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
+    let first_tab = item_id(TAB_ID_NAME, shell.tabs[0].serial);
     shell.apply_shell_action(first_tab, 1280, 800);
     assert!(shell.has_redraw_request());
     buffers.draw(&mut shell);
@@ -2940,7 +2940,7 @@ fn text_typed_and_an_enter_while_a_job_is_out_reach_the_guest_together() {
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    click_view_element(&mut shell, &mut buffers, id_idx(FIELD_ID_NAME, 0));
+    click_view_element(&mut shell, &mut buffers, item_id(FIELD_ID_NAME, 0));
     shell.apply_ime(&Ime::Commit("a".to_owned()));
     buffers.draw_past_deadline(&mut shell);
     shell.apply_ime(&Ime::Commit("bc".to_owned()));
@@ -2982,7 +2982,7 @@ fn a_tab_on_a_view_whose_job_is_out_looks_for_the_next_field_in_the_frame_of_tha
     buffers.draw(&mut shell);
     press_view_element(&mut shell, TELEMETRY_SECTION);
     buffers.draw_past_deadline(&mut shell);
-    press_view_element(&mut shell, id_idx(FIELD_ID_NAME, 0));
+    press_view_element(&mut shell, item_id(FIELD_ID_NAME, 0));
     assert!(shell.apply_field_key(&Key::Named(NamedKey::Tab), false));
     assert!(shell.get_view(0).input.field_edit.is_none());
 }
@@ -3119,7 +3119,7 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     let frame = buffers.draw(&mut shell);
     let drawn = &buffers.primitives[..frame.primitive_count];
     assert_eq!(filter_primitives(drawn, PRIM_KIND_ICON_RGBA).len(), 1);
-    assert_eq!(shell.get_view(0).read_guest_frame_context().hot_id, below);
+    assert_eq!(shell.get_view(0).read_guest_frame_context().hover_id, below);
 }
 
 // Catches an opening frame whose time marks the View slow, so a guest with a heavy init skips the wait of the frame on its first input, and an engine switch that keeps the mark the guest earned on the other engine.
@@ -3290,10 +3290,10 @@ fn the_capture_hint_takes_its_room_from_the_tab_pills() {
     for _ in 0..7 {
         shell.apply_shell_action(NEW_TAB, 1280, 800);
     }
-    shell.apply_shell_action(id_idx(TAB_ID_NAME, 0), 1280, 800);
+    shell.apply_shell_action(item_id(TAB_ID_NAME, 0), 1280, 800);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let pill = id_idx(TAB_ID_NAME, 0);
+    let pill = item_id(TAB_ID_NAME, 0);
     let pill_w = find_shell_rect(&shell, pill).unwrap().w;
     click_at(&mut shell, &mut buffers, 640, 400);
     assert!(shell.get_capture().is_some());
@@ -3312,7 +3312,7 @@ fn a_split_tab_pill_lists_every_view_inside_its_label_with_the_dot_of_the_least_
         View::new(address, image, instance, 0.0, None)
     };
     let find_pill = |shell: &Shell| {
-        let pill = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
+        let pill = item_id(TAB_ID_NAME, shell.tabs[0].serial);
         let elements = shell.shell_solver.elements();
         elements
             .iter()
@@ -3499,7 +3499,7 @@ fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() 
         elements[band + 1].bg_color
     };
     let read_thumb_width = |shell: &Shell, index: usize| {
-        let band_id = id_idx(SCROLLBAR_ID_NAME, index as u32);
+        let band_id = item_id(SCROLLBAR_ID_NAME, index as u32);
         let elements = shell.shell_solver.elements();
         let band = elements
             .iter()
@@ -3870,7 +3870,7 @@ fn open_disabled_card(files: &GuestFiles) -> Shell {
 fn open_captured_keys(files: &GuestFiles, buffers: &mut FrameBuffers) -> Shell {
     let mut shell = open_workspace_guest(files, "keys");
     shell.apply_shell_action(NEW_TAB, 1280, 800);
-    let first_tab = id_idx(TAB_ID_NAME, shell.tabs[0].serial);
+    let first_tab = item_id(TAB_ID_NAME, shell.tabs[0].serial);
     shell.apply_shell_action(first_tab, 1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
     buffers.draw(&mut shell);

@@ -19,7 +19,7 @@ fn render(ui: &mut Ui, _ctx: &FrameContext) {
             .h(32)
             .bg(0x89B4_FAFF)
             .radius(6);
-        if ui.node(button).clicked {
+        if ui.element(button).clicked {
             CLICKS.store(CLICKS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         let clicks = CLICKS.load(Ordering::Relaxed);

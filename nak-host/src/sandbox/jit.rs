@@ -21,7 +21,7 @@ use super::os::{self, native_code};
 use super::{CRASH_DIR, GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES, VerifiedNak};
 use crate::data_dir::{CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX};
 use crate::os::files::{restrict_dir_to_owner, restrict_file_to_owner};
-use nak_abi::{ARENA_CODE_OFFSET, OS_PAGE_BYTES};
+use nak_abi::{ARENA_CODE_OFFSET, OS_PAGE_SIZE};
 use x86_64::{Encoder, GuestRegister, HostRegister};
 
 mod x86_64;
@@ -29,7 +29,7 @@ mod x86_64;
 // @INVARIANT Every normal exit writes `eax` last, and a 32 bit write clears the upper half of `rax`, so the all ones value comes only from the fault handler
 pub(super) const FAULT_EXIT_PC: u64 = u64::MAX;
 const REGISTER_BLOCK_BYTES: usize = 128;
-const PAGE_BYTES: usize = OS_PAGE_BYTES as usize;
+const PAGE_BYTES: usize = OS_PAGE_SIZE as usize;
 const MAX_NATIVE_CODE_BYTES: usize = 1 << 30;
 const LOOP_WEIGHT: u64 = 10;
 const FRAME_SETUP_MASK: u32 = 0x800F_FFFF;
@@ -1380,7 +1380,7 @@ mod tests {
             viewport_w: DOOM_VIEW_W,
             viewport_h: DOOM_VIEW_H,
             timestamp_us: START_US + call * FRAME_US,
-            hot_id,
+            hover_id: hot_id,
             hover_ids: [hot_id, 0, 0, 0, 0, 0],
             clicked_id,
             ..FrameContext::default()

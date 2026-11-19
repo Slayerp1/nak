@@ -11,7 +11,7 @@ use nak_abi::{
     FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
     FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
     FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
-    FRAME_BUTTON_YES, FRAME_TYPED_BYTES,
+    FRAME_BUTTON_YES, FRAME_TYPED_SIZE,
 };
 
 const ESCAPE_HOLD: Duration = Duration::from_millis(600);
@@ -128,8 +128,8 @@ impl Capture {
         !self.typed.is_empty()
     }
 
-    pub(super) fn copy_typed_text(&self, typed: &mut [u8; FRAME_TYPED_BYTES]) -> u32 {
-        let len = self.typed.floor_char_boundary(FRAME_TYPED_BYTES);
+    pub(super) fn copy_typed_text(&self, typed: &mut [u8; FRAME_TYPED_SIZE]) -> u32 {
+        let len = self.typed.floor_char_boundary(FRAME_TYPED_SIZE);
         typed[..len].copy_from_slice(&self.typed.as_bytes()[..len]);
         len as u32
     }
@@ -153,7 +153,7 @@ impl Capture {
     pub(super) fn finish_render(&mut self) {
         self.motion = self.motion.map(f64::fract);
         self.typed
-            .drain(..self.typed.floor_char_boundary(FRAME_TYPED_BYTES));
+            .drain(..self.typed.floor_char_boundary(FRAME_TYPED_SIZE));
         self.is_wheel_lit = !self.is_wheel_lit && self.pending_notches != 0;
         if self.is_wheel_lit {
             self.pending_notches -= self.pending_notches.signum();

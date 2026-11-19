@@ -14,8 +14,8 @@ use ed25519_dalek::{Signature, VerifyingKey};
 
 use interpreter::Cpu;
 use nak_abi::{
-    FRAME_ELEMENTS_OFFSET, FrameContext, HeaderError, NakHeader, OS_PAGE_BYTES, SectionLayout,
-    TEXT_INPUT_HEADER_BYTES, UiElement, signed_message_parts,
+    FRAME_ELEMENTS_OFFSET, FrameContext, HeaderError, NakHeader, OS_PAGE_SIZE, SectionLayout,
+    TEXT_INPUT_HEADER_SIZE, UiElement, signed_message_parts,
 };
 
 mod interpreter;
@@ -211,7 +211,7 @@ impl NakInstance {
 
     pub fn write_text_input(&mut self, address: u32, text: &str) {
         let header = (text.len() as u32).to_le_bytes();
-        let bytes_address = address + TEXT_INPUT_HEADER_BYTES as u32;
+        let bytes_address = address + TEXT_INPUT_HEADER_SIZE as u32;
         // @INVARIANT Pass 0 of the last frame checked the whole buffer at address inside .data + .bss or the heap, and text fits its capacity
         self.mem
             .store(address, header)
@@ -236,7 +236,7 @@ impl NakInstance {
             viewport_h: ctx.viewport_h,
             mouse_x: ctx.mouse_x,
             mouse_y: ctx.mouse_y,
-            hot_id: ctx.hot_id,
+            hover_id: ctx.hover_id,
             clicked_id: ctx.clicked_id,
             timestamp_us: ctx.timestamp_us,
             scroll_y: ctx.scroll_y,
@@ -244,7 +244,7 @@ impl NakInstance {
             buttons: ctx.buttons,
             typed_len: ctx.typed_len,
             hover_ids: ctx.hover_ids,
-            focused_field: ctx.focused_field,
+            focused_id: ctx.focused_id,
             typed: ctx.typed,
             frame_arena_offset: l.frame_arena_offset,
             frame_arena_size: l.frame_arena_size,
@@ -324,13 +324,13 @@ impl MmuSandbox {
         unsafe {
             sandbox.commit_section(
                 l.rodata_offset,
-                l.rodata_size.next_multiple_of(OS_PAGE_BYTES),
+                l.rodata_size.next_multiple_of(OS_PAGE_SIZE),
                 image.rodata,
                 true,
             )?;
             sandbox.commit_section(
                 l.data_offset,
-                l.data_bss_size.next_multiple_of(OS_PAGE_BYTES),
+                l.data_bss_size.next_multiple_of(OS_PAGE_SIZE),
                 image.data,
                 false,
             )?;
@@ -409,8 +409,8 @@ impl MmuSandbox {
     #[inline(always)]
     fn check(&self, addr: u32, size: u32, is_write: bool) -> Result<*mut u8, SandboxTrap> {
         let l = &self.layout;
-        let data_bss_pages = l.data_bss_size.next_multiple_of(OS_PAGE_BYTES);
-        let rodata_pages = l.rodata_size.next_multiple_of(OS_PAGE_BYTES);
+        let data_bss_pages = l.data_bss_size.next_multiple_of(OS_PAGE_SIZE);
+        let rodata_pages = l.rodata_size.next_multiple_of(OS_PAGE_SIZE);
         // @PERF: Stack first: compiled guests hit spills and locals far more than any other section.
         let allowed = is_inside(addr, size, l.stack_offset, l.stack_top - l.stack_offset)
             || is_inside(addr, size, l.data_offset, data_bss_pages)
@@ -454,7 +454,7 @@ pub struct GuestArena<'a> {
 
 impl<'a> GuestArena<'a> {
     pub fn read_frame_context(&self) -> FrameContext {
-        // @SAFETY `base` and `frame_arena_offset` are page aligned and the Frame Arena is committed, so the `FRAME_CONTEXT_BYTES` bytes are readable through a 64-byte aligned pointer.
+        // @SAFETY `base` and `frame_arena_offset` are page aligned and the Frame Arena is committed, so the `FRAME_CONTEXT_SIZE` bytes are readable through a 64-byte aligned pointer.
         unsafe {
             self.locate(self.layout.frame_arena_offset)
                 .cast::<FrameContext>()
@@ -863,7 +863,7 @@ mod tests {
     use crate::layout::{ClipRect, LayoutSolver};
     use crate::measure::measure;
     use nak_abi::{
-        ARENA_CODE_OFFSET, FRAME_HOVER_IDS, FRAME_TYPED_BYTES, GpuPrimitive, LAYOUT_COL,
+        ARENA_CODE_OFFSET, FRAME_HOVER_IDS, FRAME_TYPED_SIZE, GpuPrimitive, LAYOUT_COL,
         PRIM_KIND_GLYPH_GRAY,
     };
 
@@ -894,7 +894,7 @@ mod tests {
 
         let mut header = test_header(4, 5, 4);
         header.bss_size = 4;
-        header.heap_size = OS_PAGE_BYTES;
+        header.heap_size = OS_PAGE_SIZE;
         let image = signed_image(header, &[&NOP[..], b"hello", &[1, 2, 3, 4]].concat());
         let mut mem = MmuSandbox::new(&verify_nak(&image).unwrap()).unwrap();
         let l = mem.layout;
@@ -903,10 +903,10 @@ mod tests {
         assert_eq!(mem.load::<4>(l.rodata_offset), Ok(*b"hell"));
         assert_eq!(mem.load::<8>(l.data_offset), Ok([1, 2, 3, 4, 0, 0, 0, 0]));
         assert_eq!(
-            mem.load::<4>(l.rodata_offset + OS_PAGE_BYTES - 4),
+            mem.load::<4>(l.rodata_offset + OS_PAGE_SIZE - 4),
             Ok([0; 4])
         );
-        assert_eq!(mem.store(l.data_offset + OS_PAGE_BYTES - 4, [0; 4]), Ok(()));
+        assert_eq!(mem.store(l.data_offset + OS_PAGE_SIZE - 4, [0; 4]), Ok(()));
 
         let mav = |addr: u32, size: u32, is_write: bool| {
             Some(SandboxTrap::MemoryAccessViolation {
@@ -915,8 +915,8 @@ mod tests {
                 is_write,
             })
         };
-        let rodata_tail = l.rodata_offset + OS_PAGE_BYTES - 2;
-        let bss_tail = l.data_offset + OS_PAGE_BYTES - 2;
+        let rodata_tail = l.rodata_offset + OS_PAGE_SIZE - 2;
+        let bss_tail = l.data_offset + OS_PAGE_SIZE - 2;
         let below_stack = l.stack_offset - 4;
         let straddle = frame_end - 2;
         let layer1 = [
@@ -967,7 +967,7 @@ mod tests {
         }
 
         use Protection::*;
-        let page = OS_PAGE_BYTES as i64;
+        let page = OS_PAGE_SIZE as i64;
         let layer2 = [
             (-(GUARD_BYTES as i64), NoAccess, "Lower Guard start"),
             (-1, NoAccess, "Lower Guard end"),
@@ -1064,7 +1064,7 @@ mod tests {
                 viewport_h: u16::MAX,
                 mouse_x: -1,
                 mouse_y: -1,
-                hot_id: u64::MAX,
+                hover_id: u64::MAX,
                 clicked_id: u64::MAX,
                 timestamp_us: u64::MAX,
                 scroll_y: -1,
@@ -1072,8 +1072,8 @@ mod tests {
                 buttons: u32::MAX,
                 typed_len: u32::MAX,
                 hover_ids: [u64::MAX; FRAME_HOVER_IDS],
-                focused_field: u64::MAX,
-                typed: [u8::MAX; FRAME_TYPED_BYTES],
+                focused_id: u64::MAX,
+                typed: [u8::MAX; FRAME_TYPED_SIZE],
                 frame_arena_offset: l.frame_arena_offset,
                 frame_arena_size: l.frame_arena_size,
                 heap_offset: l.heap_offset,

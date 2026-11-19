@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use nak_sdk::{
     FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SPLIT,
-    ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, id, id_idx, nak_main,
+    ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, id, item_id, nak_main,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -160,7 +160,7 @@ fn apply_click(clicked_id: u64, tick: u32) {
         CLOSE_MODAL | MODAL_BACKDROP => MODAL_OPEN.store(0, Ordering::Relaxed),
         _ => {
             for index in 0..SECTION_LABELS.len() as u32 {
-                if clicked_id == id_idx(SECTION_ID_NAME, index) {
+                if clicked_id == item_id(SECTION_ID_NAME, index) {
                     SECTION.store(index, Ordering::Relaxed);
                 }
             }
@@ -184,7 +184,7 @@ fn write_bar(ui: &mut Ui, section: u32) {
         ui.container(ui.style_pill_group(), |ui| {
             for (index, label) in SECTION_LABELS.iter().enumerate() {
                 let index = index as u32;
-                ui.selectable_pill(id_idx(SECTION_ID_NAME, index), label, index == section);
+                ui.selectable_pill(item_id(SECTION_ID_NAME, index), label, index == section);
             }
         });
         ui.button(OPEN_MODAL, "Open Modal", Variant::Primary);
@@ -200,7 +200,7 @@ fn write_controls(ui: &mut Ui) {
     ui.separator();
     ui.container(Style::new().row().gap(4), |ui| {
         for (index, icon) in ICONS.iter().enumerate() {
-            ui.icon_button(id_idx(ICON_ID_NAME, index as u32), *icon);
+            ui.icon_button(item_id(ICON_ID_NAME, index as u32), *icon);
         }
     });
     ui.separator();
@@ -242,21 +242,21 @@ fn write_fields(ui: &mut Ui) {
     let theme = ui.theme;
     ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
         for (index, buffer) in FIELDS.iter().enumerate() {
-            let id = id_idx(FIELD_ID_NAME, index as u32);
-            let field = ui.text_field(id, buffer.get_ref(), "Type and press Enter");
+            let id = item_id(FIELD_ID_NAME, index as u32);
+            let field = ui.text_field(id, buffer, "Type and press Enter");
             if field.submitted {
                 buffer.with_str(|text| SENT_TEXT.set(text));
                 buffer.clear();
             }
         }
         if ui.button(FOCUS_FIELD, "Focus", Variant::Secondary).clicked {
-            ui.request_focus(id_idx(FIELD_ID_NAME, 0));
+            ui.request_focus(item_id(FIELD_ID_NAME, 0));
         }
     });
     let sent = Style::new().id(SENT).font(14).text_color(theme.text_muted);
     SENT_TEXT.with_str(|text| ui.text(sent, text));
     let notes = ui.style_text_area(NOTES).h(NOTES_HEIGHT);
-    ui.text_input(notes, NOTES_TEXT.get_ref(), "Notes, up to 1 MB");
+    ui.text_input(notes, &NOTES_TEXT, "Notes, up to 1 MB");
 }
 
 fn write_telemetry(ui: &mut Ui, tick: u32) {
@@ -287,7 +287,7 @@ fn write_telemetry(ui: &mut Ui, tick: u32) {
         });
         ui.container(Style::new().col().gap(4), |ui| {
             ui.kv_row("clicks", CLICKS.load(Ordering::Relaxed));
-            let elements = ui.get_element_count();
+            let elements = ui.element_count();
             ui.kv_row("elements", elements);
         });
     });

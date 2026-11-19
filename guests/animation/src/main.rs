@@ -12,6 +12,7 @@ const SPIN_STEP_US: u64 = 125_000;
 const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
 const TRACK_WIDTH: u16 = 400;
 const DOT_SIZE: u16 = 24;
+const PLAY_WIDTH: u16 = 80;
 const TRAVEL: u64 = (TRACK_WIDTH - DOT_SIZE) as u64;
 
 struct App {
@@ -45,7 +46,8 @@ fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
             ui.progress_bar(fill, Tone::Info);
             ui.container(Style::new().row().gap(8), |ui| {
                 let label = if app.running { "Pause" } else { "Play" };
-                ui.button(PAUSE, label, Variant::Primary);
+                let play = ui.style_button(PAUSE, Variant::Primary).w(PLAY_WIDTH);
+                ui.text(play, label);
                 ui.button(RESTART, "Restart", Variant::Secondary);
             });
         });

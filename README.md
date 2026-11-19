@@ -14,7 +14,7 @@
 * [`nak-ui`](./nak-ui): `#![no_std]` immediate-mode UI builder shared by the guests and the host shell (`Ui<S: ElementSink>`, `Style`, `Theme`, `button`, `icon_button`, `kv_row`, `tab_pill`, `text_field`, `style_panel`).
 * [`nak-sdk`](./nak-sdk): `#![no_std]` guest side of the builder without `alloc` (`ArenaSink` over the Frame Arena, `nak_main!`, `heap_alloc`, the guest linker script).
 * [`nak-pack`](./nak-pack): `rv32im` ELF to `ed25519`-signed `.nak` packager (ELF32 reader, `.nak_manifest`, layout cross-check, `.sym` sidecar).
-* [`guests`](./guests): `rv32im` guest apps (`hello`, `stress`, `hang`, `keys`, `showcase`, `dashboard`, `doom`).
+* [`guests`](./guests): `rv32im` guest apps (`hello`, `counter`, `form`, `animation`, `stress`, `hang`, `keys`, `showcase`, `dashboard`, `doom`).
 * [`nakd`](./nakd): `nak://` server daemon.
 * [`nak-host`](./nak-host): Native `nak` client (MMU sandbox, 5-pass layout solver, AOT font and icon atlas baked by `build.rs`, Vulkan BDA renderer, `winit` window and the shell).
 * [`scripts`](./scripts): `measure-counters.sh`, the Linux `perf stat` runner of the measure tests.

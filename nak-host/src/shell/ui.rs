@@ -37,7 +37,6 @@ pub(super) const NEW_TAB: u64 = id("new_tab");
 pub(super) const NEW_VIEW: u64 = id("new_view");
 pub(super) const SPLIT: u64 = id("split");
 pub(super) const DEVTOOLS: u64 = id("devtools");
-pub(super) const CLOSE: u64 = id("close");
 pub(super) const DIVIDER_X: u64 = id("divider_x");
 pub(super) const DIVIDER_Y: u64 = id("divider_y");
 pub(super) const DIVIDER_X2: u64 = id("divider_x2");
@@ -51,8 +50,8 @@ const BAR: u64 = id("bar");
 const MENU_PANEL: u64 = id("menu_panel");
 const BAR_PADDING_Y: u16 = (BAR_HEIGHT - BUTTON_HEIGHT) / 2;
 const BAR_GAP: u16 = 4;
-const TAB_ROW_BUTTONS: u32 = 6;
-const TAB_ROW_GAPS: u32 = 7;
+const TAB_ROW_BUTTONS: u32 = 5;
+const TAB_ROW_GAPS: u32 = 6;
 const PILL_MAX_WIDTH: u32 = 220;
 const BANNER_GAP: u16 = 8;
 const DIVIDER_BAND_PX: u16 = 8;
@@ -136,7 +135,6 @@ pub(super) fn write_window_bar(
         let has_layouts = (2..MAX_VIEWS).contains(&view_count);
         ui.icon_button(if has_layouts { SPLIT } else { 0 }, ICON_SPLIT);
         ui.icon_button(DEVTOOLS, ICON_DEVTOOLS);
-        ui.icon_button(CLOSE, ICON_CLOSE);
     });
 }
 

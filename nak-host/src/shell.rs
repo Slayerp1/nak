@@ -41,9 +41,9 @@ use nak_abi::{
 use nak_ui::{Style, id, item_id};
 use tab::{MAX_VIEWS, Tab};
 use ui::{
-    ADDRESS_ID_NAME, BAR_RELOAD_ID_NAME, CLOSE, DEVTOOLS, DISMISS_OPEN_ERROR, DIVIDER_CROSS,
-    DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, MENU, MENU_DEVTOOLS, NEW_TAB, NEW_VIEW,
-    OPEN_LICENSES, OPEN_SETTINGS, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, SCROLLBAR_ID_NAME, SPLIT,
+    ADDRESS_ID_NAME, BAR_RELOAD_ID_NAME, DEVTOOLS, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X,
+    DIVIDER_X2, DIVIDER_Y, DIVIDERS, MENU, MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES,
+    OPEN_SETTINGS, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, SCROLLBAR_ID_NAME, SPLIT,
     TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, write_active_border, write_autoscroll_ring,
     write_cells, write_dividers, write_menu, write_scrollbars, write_window_bar,
 };
@@ -1390,7 +1390,6 @@ impl Shell {
                 }
             }
             DISMISS_OPEN_ERROR => self.get_tab_mut().open_error = None,
-            CLOSE => self.exit_requested = true,
             _ => {
                 if let Some(index) = self.find_tab_index(TAB_CLOSE_ID_NAME, id) {
                     self.close_tab_at(index);

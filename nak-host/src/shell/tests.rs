@@ -3303,8 +3303,8 @@ fn the_capture_hint_takes_its_room_from_the_tab_pills() {
     click_at(&mut shell, &mut buffers, 640, 400);
     assert!(shell.get_capture().is_some());
     assert!(find_shell_rect(&shell, pill).unwrap().w < pill_w);
-    let close = find_shell_rect(&shell, CLOSE).unwrap();
-    assert!(close.x + close.w <= 1280 - i32::from(BAR_PADDING_X));
+    let devtools = find_shell_rect(&shell, DEVTOOLS).unwrap();
+    assert!(devtools.x + devtools.w <= 1280 - i32::from(BAR_PADDING_X));
 }
 
 // Catches a split tab whose pill names only the active View, a title that runs past the label of the pill, and a green dot while one nak link of the tab has no key.

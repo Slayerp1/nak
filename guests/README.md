@@ -74,7 +74,7 @@ nak_main!(render, state: App = App { clicks: 0 }, frame_arena_size = 4 * MB, hea
 - The first element is the root. Only the root scrolls.
 - A `Style` sets the layout and the look, as in `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`.
 - Sizes are device pixels. Colors are `0xRRGGBBAA`.
-- An element takes presses only with an id made with `id("save")` or `item_id("row", i)`. Passing `DISABLED_ID` disables a button, toggle or checkbox, while 0 leaves an element with its parent.
+- An element takes presses only with an id made with `id("save")` or `item_id("row", i)`. Passing `DISABLED_ID` disables a button, icon button, pill, toggle or checkbox, while 0 leaves an element with its parent.
 - A builder returns a `Response` with `clicked`, `focused`, `edited` and `submitted`.
 - `ui.request_redraw()` asks for the next frame, for an animation.
 - `ui.request_redraw_at(frame.timestamp_us + 500_000)` asks for one frame half a second later.
@@ -88,7 +88,7 @@ nak_main!(render, state: App = App { clicks: 0 }, frame_arena_size = 4 * MB, hea
 - **A click comes mid-frame.** `clicked` is true while `render` runs. Elements written before the check show the state from before the click. `showcase` changes its state at the top of `render`, from `frame.clicked_id`.
 - **Enter comes mid-frame too.** `ui.respond(FIELD).submitted` at the top of `render` reads an Enter in the field `FIELD` before the field is written.
 - **Shared ids.** Two elements with one id share clicks and hover. A loop uses `item_id`.
-- **Text inputs.** `ui.text_field(id, &BUFFER, "placeholder")` takes a `static BUFFER: TextBuffer<N>`. Its id is not 0 and is unique among the fields of the frame. The Host refuses a frame that breaks this.
+- **Text inputs.** `ui.text_field(id, &BUFFER, "placeholder")` takes a `static BUFFER: TextBuffer<N>`. Its id is neither 0 nor `DISABLED_ID` and is unique among the fields of the frame. The Host refuses a frame that breaks this.
 - **The viewport.** `frame.viewport_w` is the width when the frame was made, and a resize runs no `render`. Widths come from `expand_w`, `w_permille`, `wrap` and `masonry`.
 - **Font sizes.** The Host has the sizes 12, 14, 16, 20 and 24 and draws the nearest one.
 - **Characters.** The Host draws printable ASCII, Greek and the `ICON_*` characters. Any other character draws as an empty box.

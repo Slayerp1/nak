@@ -258,15 +258,16 @@ pub const ICON_CHECK: char = '\u{E00B}';
 pub const ICON_COUNT: u32 = 12;
 
 /// App identity and runtime sizes that `nak_main!` places in the non-alloc `.nak_manifest` ELF section for `nak-pack`.
+#[rustfmt::skip]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct NakManifestSection {
-    pub app_id: [u8; 16],
-    pub app_version: u32,
-    pub permissions: u32,
-    pub stack_size: u32,
-    pub frame_arena_size: u32,
-    pub heap_size: u32,
+    pub app_id           : [u8; 16],
+    pub app_version      : u32,
+    pub permissions      : u32,
+    pub stack_size       : u32,
+    pub frame_arena_size : u32,
+    pub heap_size        : u32,
 }
 
 /// Fixed 160-byte header at the start of every `.nak` binary image.
@@ -374,19 +375,20 @@ pub enum HeaderError {
 // @INVARIANT: `.rodata` and `.data` VMAs are baked into guest code by the linker (`AUIPC`), so
 // `nak-pack` must link `.rodata` at `rodata_offset`, `.data` at `data_offset`, and `.bss` at exactly
 // `data_offset + NakHeader::data_size`. This function is the single source of truth for both sides.
+#[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SectionLayout {
-    pub entry_pc: u32,
-    pub rodata_offset: u32,
-    pub rodata_size: u32,
-    pub data_offset: u32,
-    pub data_bss_size: u32,
-    pub stack_offset: u32,
-    pub stack_top: u32,
-    pub frame_arena_offset: u32,
-    pub frame_arena_size: u32,
-    pub heap_offset: u32,
-    pub heap_size: u32,
+    pub entry_pc           : u32,
+    pub rodata_offset      : u32,
+    pub rodata_size        : u32,
+    pub data_offset        : u32,
+    pub data_bss_size      : u32,
+    pub stack_offset       : u32,
+    pub stack_top          : u32,
+    pub frame_arena_offset : u32,
+    pub frame_arena_size   : u32,
+    pub heap_offset        : u32,
+    pub heap_size          : u32,
 }
 
 impl SectionLayout {
@@ -474,7 +476,7 @@ pub struct FrameContext {
     pub mouse_y            : i16,
     /// The id under the pointer as of the last `render()` the Host ran, which is also `hover_ids[0]`. It follows the pointer only in a guest that sets `FRAME_OUTPUT_HOVER_WAKE`.
     pub hover_id           : u64,
-    /// The id of the element the left button pressed since the previous `render()`, or 0. It is the element under the pointer drawn last among those whose id is not 0, so a press on a child with an id clicks the child and leaves its parent unclicked. The Host sets it on the press of the button.
+    /// The id of the element the left button pressed since the previous `render()`, or 0. It is the element under the pointer drawn last among those whose id is not 0, or 0 when that element has `DISABLED_ID`, so a press on an enabled or disabled child leaves its parent unclicked. The Host sets it on the press of the button.
     pub clicked_id         : u64,
     /// Microseconds since `nak` started, in whole milliseconds. It never goes back, and `Ui::request_redraw_at` takes a time on the same clock.
     // @SECURITY: Rounded to millisecond precision in in-process multi-origin mode;
@@ -496,7 +498,7 @@ pub struct FrameContext {
     pub heap_offset        : u32,
     /// The bytes of the Persistent App Heap, the `heap_size` of `nak_main!` rounded up to a 4 KB page.
     pub heap_size          : u32,
-    /// The id under the pointer and then the ids of its ancestors that have one, nearest first, with 0 in the slots left. A tree with more ids above the pointer loses the outermost ones.
+    /// The id under the pointer and then the ids of its ancestors that have one, nearest first, with 0 in the slots left. The walk stops at `DISABLED_ID`, so a disabled element under the pointer leaves all zeros and one above the pointer leaves itself and the ancestors past it out. A tree with more ids above the pointer loses the outermost ones.
     pub hover_ids          : [u64; FRAME_HOVER_IDS],
     /// The id of the text input with the focus, or 0.
     pub focused_id         : u64,

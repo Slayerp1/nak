@@ -58,7 +58,7 @@ pub const BUTTON_FONT_SIZE: u16 = 16;
 pub const BUTTON_HEIGHT: u16 = 32;
 /// The width and the height of the box of a checkbox, in pixels.
 pub const CHECKBOX_SIZE: u16 = 18;
-/// The alpha out of 255 that a disabled button, toggle or checkbox draws its colors with.
+/// The alpha out of 255 that a disabled button, icon button, pill, toggle or checkbox draws its colors with.
 pub const DISABLED_ALPHA: u8 = 0x60;
 /// The font size of the icon of `Ui::icon_button` and `Ui::banner`, in pixels.
 pub const ICON_FONT_SIZE: u16 = 20;
@@ -139,24 +139,25 @@ const _: () = assert!(size_of::<Style>() == size_of::<UiElement>());
 
 /// `style_button`, `style_badge` and `style_panel` return a widget `Style` ready to adjust and pass to `text` or `container`, and copying `ui.theme` into a local lets a child closure read colors while borrowing `ui`.
 /// Builders and `ElementSink` writes carry `#[inline]`, so an `opt-level` of `3` or `"s"` folds them into the caller, while `"z"` keeps them as calls and multiplies the instructions of a frame.
+#[rustfmt::skip]
 pub struct Ui<S> {
     /// The colors the components take, `Theme::MOCHA` at the start of every frame. A guest that sets another `&'static Theme` changes the components written after it.
-    pub theme: &'static Theme,
-    sink: S,
-    count: u32,
-    current_parent: u32,
-    overflow: bool,
-    redraw_requested: bool,
-    redraw_at_us: u64,
-    capture_requested: bool,
-    hover_wake_requested: bool,
-    hover_ids: [u64; FRAME_HOVER_IDS],
-    clicked_id: u64,
-    focused_id: u64,
-    input_flags: u32,
-    requested_focus: u64,
-    component_paints: [u32; COMPONENT_PAINTS],
-    painted_theme: &'static Theme,
+    pub theme            : &'static Theme,
+    sink                 : S,
+    count                : u32,
+    current_parent       : u32,
+    overflow             : bool,
+    redraw_requested     : bool,
+    redraw_at_us         : u64,
+    capture_requested    : bool,
+    hover_wake_requested : bool,
+    hover_ids            : [u64; FRAME_HOVER_IDS],
+    clicked_id           : u64,
+    focused_id           : u64,
+    input_flags          : u32,
+    requested_focus      : u64,
+    component_paints     : [u32; COMPONENT_PAINTS],
+    painted_theme        : &'static Theme,
 }
 
 impl<S: ElementSink> Ui<S> {
@@ -593,7 +594,8 @@ impl<S: ElementSink> Ui<S> {
             .pad_xy(TEXT_FIELD_PADDING, TEXT_AREA_PADDING_Y)
     }
 
-    /// Whether the pointer is over the element `id` or over an element inside it. Reading it asks the Host to call `render()` again whenever the element under the pointer changes, so a hover that only changes how an element looks goes into `Style::hover`, which costs no `render()`.
+    /// Whether the pointer is over the element `id` or over an element inside it. An `id` of 0 or `DISABLED_ID` reads false.
+    /// Reading it asks the Host to call `render()` again whenever the element under the pointer changes, so a hover that only changes how an element looks goes into `Style::hover`, which costs no `render()`.
     /// The Host sends the id under the pointer and the ids of up to `FRAME_HOVER_IDS - 1` ancestors, so an element with more ids between it and the pointer reads false.
     #[inline]
     pub fn is_hovered(&mut self, id: u64) -> bool {
@@ -1278,7 +1280,7 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Sets the id that presses, `Response`, hover paints and `Ui::is_hovered` know the element by. An element with the id 0 takes no press, and a press on it lands on the element with an id drawn below it, such as its parent.
+    /// Sets the id that presses, `Response`, hover paints and `Ui::is_hovered` know the element by. An element with the id 0 has no id of its own, so hover and presses on it pass to the element with an id drawn below it, such as its parent. An element with `DISABLED_ID` stops hover and presses at itself without reporting either to the guest or to its ancestors.
     pub const fn id(mut self, id: u64) -> Self {
         self.element.id = id;
         self
@@ -1286,7 +1288,7 @@ impl<E: Copy> Style<E> {
 }
 
 impl Style {
-    /// The Host paints `paint` while the element with an id under the pointer is this element or lies inside it, and an element with no id follows its nearest ancestor with an id. Each call sets its own part of the record, the last call for a part wins, what the `Style` already names (from `style_button` or `bake`) stays, and `Paint::NONE` removes the hover.
+    /// The Host paints `paint` while the element with an id under the pointer is this element or lies inside it without `DISABLED_ID` in between, and an element with the id 0 follows its nearest ancestor with an id. Each call sets its own part of the record, the last call for a part wins, what the `Style` already names (from `style_button` or `bake`) stays, and `Paint::NONE` removes the hover.
     pub const fn hover(self, paint: Paint) -> Style<Ext> {
         self.to_ext().hover(paint)
     }
@@ -1383,14 +1385,15 @@ impl Default for Style {
 }
 
 /// The parts of the ext record a `Style` sets on top of the record it already names. A paint of `None` keeps the one of that record and an empty `Paint` removes it, and a bound of 0 keeps its bound.
+#[rustfmt::skip]
 #[derive(Copy, Clone)]
 pub struct Ext {
-    hover: Option<Paint>,
-    active: Option<Paint>,
-    min_w: u16,
-    max_w: u16,
-    min_h: u16,
-    max_h: u16,
+    hover  : Option<Paint>,
+    active : Option<Paint>,
+    min_w  : u16,
+    max_w  : u16,
+    min_h  : u16,
+    max_h  : u16,
 }
 
 /// The fields of an element that one state replaces, and a field it does not name stays as the `Style` has it.
@@ -1488,37 +1491,38 @@ pub struct Response {
 }
 
 /// The colors of the components, each `0xRRGGBBAA`.
+#[rustfmt::skip]
 pub struct Theme {
     /// The page behind everything.
-    pub bg: u32,
+    pub bg             : u32,
     /// A card on the page, a shade between `bg` and `surface`.
-    pub card: u32,
+    pub card           : u32,
     /// A button, a panel or a text input at rest.
-    pub surface: u32,
+    pub surface        : u32,
     /// A surface under the pointer.
-    pub surface_hover: u32,
+    pub surface_hover  : u32,
     /// A surface pressed.
-    pub surface_active: u32,
+    pub surface_active : u32,
     /// Borders and separators.
-    pub border: u32,
+    pub border         : u32,
     /// The main text.
-    pub text: u32,
+    pub text           : u32,
     /// Labels, hints and placeholders.
-    pub text_muted: u32,
+    pub text_muted     : u32,
     /// A primary button, a toggle that is on, and `Tone::Info`.
-    pub primary: u32,
+    pub primary        : u32,
     /// The primary color under the pointer.
-    pub primary_hover: u32,
+    pub primary_hover  : u32,
     /// The primary color pressed.
-    pub primary_active: u32,
+    pub primary_active : u32,
     /// Text over the primary color.
-    pub on_primary: u32,
+    pub on_primary     : u32,
     /// `Tone::Success`.
-    pub success: u32,
+    pub success        : u32,
     /// `Tone::Warning`.
-    pub warning: u32,
+    pub warning        : u32,
     /// `Tone::Danger`.
-    pub danger: u32,
+    pub danger         : u32,
 }
 
 impl Theme {
@@ -1687,13 +1691,14 @@ struct WrittenText {
 }
 
 /// The row, the colors and the hover record of a toggle or a checkbox in one state, `fill` for the track or the box and `mark` for the knob or the check mark.
+#[rustfmt::skip]
 #[derive(Copy, Clone)]
 struct SwitchPaint {
-    row: Style,
-    ext_idx: u32,
-    fill: u32,
-    mark: u32,
-    label: u32,
+    row     : Style,
+    ext_idx : u32,
+    fill    : u32,
+    mark    : u32,
+    label   : u32,
 }
 
 /// The record a `Style<Ext>` names once merged with the record of its base, with a `len` of 0 when no component is left.

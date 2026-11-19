@@ -201,6 +201,52 @@ fn measure_text_lines(name: &str, is_selected: bool) {
     });
 }
 
+fn measure_card_board(board: Style, cards: &str) {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(board, |ui| {
+        let card = Style::new().col().w(200).expand_w().pad(8).bg(HOST_ROOT_BG);
+        let text = Style::new().wrap().expand_w().font(14);
+        for _ in 0..10_000 {
+            ui.container(card, |ui| {
+                ui.text(text.text_color(HOST_TEXT_COLOR), MEASURED_TEXT_LINE);
+            });
+        }
+    });
+    let elements = solver.elements().len() as u64;
+    let atlas = DeterministicAtlas;
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let mut solve = |solver: &mut LayoutSolver, view_w, scroll_y| {
+        let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
+        solver.solve(
+            viewport, scroll_y, -1, -1, 0, None, None, &atlas, &mut prims,
+        )
+    };
+    let scrolls = [0, solve(&mut solver, 1000, 0).content_h / 2];
+    let name = format!("layout Passes 1..4, 10,000 {cards}");
+    measure(&name, "element", || {
+        for _ in 0..MEASURED_FRAMES {
+            solver.forget_solve();
+            solve(&mut solver, 1000, 0);
+        }
+        MEASURED_FRAMES * elements
+    });
+    let name = format!("layout place and emit, 10,000 {cards}, top and middle");
+    measure(&name, "element", || {
+        for frame in 0..MEASURED_FRAMES {
+            solve(&mut solver, 1000, scrolls[(frame % 2) as usize]);
+        }
+        MEASURED_FRAMES * elements
+    });
+    let name = format!("layout Passes 2..4, 10,000 {cards}, 1000 and 999 px");
+    measure(&name, "element", || {
+        for frame in 0..MEASURED_FRAMES {
+            solve(&mut solver, 1000 - (frame % 2) as i32, 0);
+        }
+        MEASURED_FRAMES * elements
+    });
+}
+
 fn build_card_list(cards: usize) -> Vec<UiElement> {
     let mut elements = Vec::with_capacity(cards + 1);
     elements.push(UiElement {
@@ -369,6 +415,32 @@ where
             ui.node(card.h(height));
         }
     });
+}
+
+fn write_wrap_row_of_every_kind(ui: &mut Ui<&mut LayoutSolver>, row: Style) {
+    let words = "word ".repeat(8);
+    ui.container(row, |ui| {
+        ui.node(Style::new().w(90).h(10));
+        ui.node(Style::new().w(40).expand_w().expand_h().h(10));
+        ui.node(Style::new().min_w(30).max_w(120).expand_w().h(10));
+        ui.text(Style::new().wrap().font(10), &words);
+        ui.text(Style::new().wrap().expand_w().max_w(150).font(10), &words);
+        ui.node(Style::new().w_permille(300).h(10));
+        ui.container(Style::new().col().expand_w(), |ui| {
+            ui.node(Style::new().w(70).h(10));
+        });
+        ui.text(Style::new().wrap().expand_w().font(10), "ab cd");
+        ui.node(Style::new().expand_w().h(10));
+    });
+}
+
+fn collect_spans(solver: &LayoutSolver, indices: Range<usize>) -> Vec<[i32; 3]> {
+    indices
+        .map(|index| {
+            let rect = solver.get_node_rect(index);
+            [rect.x, rect.y, rect.w]
+        })
+        .collect()
 }
 
 fn solve_painted(
@@ -670,7 +742,7 @@ fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_e
     assert_eq!(kept, [3, 0]);
 }
 
-// Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields, nested rows of expanding children whose preferred width doubles per level past `i64`, the losses of a row of 100,000 shrinking children past `i64` (a panic in debug builds), the column of a fluid masonry card at the widest width and gap, and size bounds at the `u16` extremes with the least above the most on both axes, which a `clamp` turns into a panic.
+// Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields, nested rows of expanding children whose preferred width doubles per level past `i64`, the losses of a row of 100,000 shrinking children past `i64` (a panic in debug builds), the column of a fluid masonry card at the widest width and gap, size bounds at the `u16` extremes with the least above the most on both axes, which a `clamp` turns into a panic, and the same bounds on the expanding children of a wrap row whose gap and padding are at the extremes.
 #[test]
 fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     let mut arena = TestArena::new();
@@ -795,13 +867,25 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
             ui.node(widest.expand_w().expand_h());
         });
         ui.node(least_above_most.w_permille(1000));
+        let line = Style::new()
+            .row()
+            .wrap()
+            .w(u16::MAX)
+            .gap(u16::MAX)
+            .pad(u16::MAX);
+        ui.container(line, |ui| {
+            ui.node(least_above_most.expand_w().expand_h());
+            ui.node(widest.w(u16::MAX).expand_w().expand_h());
+            ui.text(widest.wrap().expand_w().font(u16::MAX), "a b");
+            ui.node(Style::new().expand_w().expand_h());
+        });
     });
     solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
-    let least = [2, 3, 4, 7, 9].map(|index| {
+    let least = [2, 3, 4, 7, 9, 11].map(|index| {
         let rect = solver.get_node_rect(index);
         [rect.w, rect.h]
     });
-    assert_eq!(least, [[i32::from(u16::MAX); 2]; 5]);
+    assert_eq!(least, [[i32::from(u16::MAX); 2]; 6]);
 }
 
 // Catches pixel loss in `LAYOUT_EXPAND_W` / `LAYOUT_EXPAND_H` when integer division has a
@@ -2607,7 +2691,7 @@ fn fluid_masonry_cards_with_a_least_width_land_where_cards_of_that_width_land() 
     assert_eq!(collect_cards(&mut least), cards);
 }
 
-// Catches a helper that writes the widths of the capped children of a row and leaves another expanding child of that row the `inner_w` of an earlier solve or frame, and any read of a bound that depends on what an earlier solve left in the scratch.
+// Catches a helper that writes the widths of the capped children of a row and leaves another expanding child of that row the `inner_w` of an earlier solve or frame, the same for an expanding child of a wrap row whose lines move with the width, and any read of a bound that depends on what an earlier solve left in the scratch.
 #[test]
 fn a_frame_with_bounds_solved_after_another_frame_lays_out_like_a_new_solver() {
     let build_bounded_tour = |solver: &mut LayoutSolver| {
@@ -2619,6 +2703,7 @@ fn a_frame_with_bounds_solved_after_another_frame_lays_out_like_a_new_solver() {
             write_heights_with_bounds(ui);
             let card = Style::new().col().min_w(220).expand_w().bg(HOST_ROOT_BG);
             write_fluid_masonry(ui, card);
+            write_wrap_row_of_every_kind(ui, Style::new().row().wrap().expand_w().gap(10));
         });
     };
     let atlas = DeterministicAtlas;
@@ -2698,6 +2783,256 @@ fn pass0_sets_the_sized_bit_from_the_record_and_a_bit_a_guest_writes_sizes_nothi
     let rects = collect_rects(&plain);
     assert_eq!([rects[3].w, rects[3].h], [160, 30]);
     assert_eq!(collect_rects(&guest_bits), rects);
+}
+
+// Catches an expanding child of a wrap row that takes the whole inner width and starts a line of one, a line broken without its gaps, a free width that loses the pixels left or goes to a child of another line, and a line with no expanding child whose children grow.
+#[test]
+fn the_expanding_children_of_a_wrap_row_break_lines_at_their_widths_and_fill_each_line() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().row().wrap().gap(10), |ui| {
+        for width in [100, 100, 100, 250] {
+            ui.node(Style::new().w(width).expand_w().h(20));
+        }
+        ui.node(Style::new().w(200).h(20));
+        ui.node(Style::new().w(180).h(20));
+        ui.node(Style::new().w(100).expand_w().h(20));
+    });
+    let viewport = ClipRect::from_viewport(0, 0, 400, 300);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &DeterministicAtlas,
+        &mut [],
+    );
+    let pixels_left_on_the_first = [[0, 0, 127], [137, 0, 127], [274, 0, 126]];
+    let whole_line = [[0, 30, 400]];
+    let no_expanding_child = [[0, 60, 200], [210, 60, 180]];
+    let whole_line_below = [[0, 90, 400]];
+    let expected = [
+        &pixels_left_on_the_first[..],
+        &whole_line,
+        &no_expanding_child,
+        &whole_line_below,
+    ]
+    .concat();
+    assert_eq!(collect_spans(&solver, 1..8), expected);
+}
+
+// Catches a capped child of a wrap row that takes a share past its cap or gives the pixels left to a later child, a least width left out of the basis of a line, and the only child of a line that stops short of its cap or ignores `center_main`.
+#[test]
+fn capped_children_of_a_wrap_row_share_each_line_up_to_their_caps_and_a_lone_one_is_centered() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().row().wrap().center_main().gap(10), |ui| {
+        for _ in 0..3 {
+            ui.node(Style::new().min_w(100).max_w(150).expand_w().h(20));
+        }
+    });
+    let all_on_one_line = [[0, 0, 127], [137, 0, 127], [274, 0, 126]];
+    let two_and_one = [[0, 0, 145], [155, 0, 145], [75, 30, 150]];
+    let one_per_line = [[25, 0, 150], [25, 30, 150], [25, 60, 150]];
+    for (view_w, expected) in [
+        (400, all_on_one_line),
+        (300, two_and_one),
+        (200, one_per_line),
+    ] {
+        let viewport = ClipRect::from_viewport(0, 0, view_w, 300);
+        solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &DeterministicAtlas,
+            &mut [],
+        );
+        assert_eq!(collect_spans(&solver, 1..4), expected, "row of {view_w}");
+    }
+}
+
+// Catches a wrapping text with a `max_w` that starts its line at the whole width and pushes its sibling below, a wrapping text with no `max_w` that shares a line, an expanding column that starts its line at a content width past the row or at no width, and one with a `min_w` that starts its line at its content width.
+#[test]
+fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
+    let mut solver = LayoutSolver::new();
+    let words = "word ".repeat(12);
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), |ui| {
+        let line = Style::new().row().wrap().expand_w().gap(10);
+        let text = Style::new().wrap().expand_w().font(10);
+        let node = Style::new().w(100).h(20);
+        ui.container(line, |ui| {
+            ui.text(text.max_w(200), &words);
+            ui.node(node);
+        });
+        ui.container(line, |ui| {
+            ui.text(text, &words);
+            ui.node(node);
+        });
+        ui.container(Style::new().row().wrap().w(300).gap(10), |ui| {
+            ui.node(Style::new().w(50).h(20));
+            ui.container(Style::new().col().expand_w(), |ui| {
+                ui.text(Style::new().font(10), "ab");
+            });
+            ui.container(Style::new().col().expand_w(), |ui| {
+                ui.text(Style::new().font(10), &"word ".repeat(30));
+            });
+        });
+        ui.container(Style::new().row().wrap().w(300).gap(10), |ui| {
+            ui.container(Style::new().col().min_w(40).expand_w(), |ui| {
+                ui.node(Style::new().w(100).h(10));
+            });
+            ui.node(Style::new().w(200).h(20));
+        });
+    });
+    let viewport = ClipRect::from_viewport(0, 0, 400, 300);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &DeterministicAtlas,
+        &mut [],
+    );
+    let text_beside_its_sibling = collect_spans(&solver, 2..4);
+    let text_over_its_sibling = collect_spans(&solver, 5..7);
+    let columns = [8, 9, 11, 14, 16].map(|index| {
+        let rect = solver.get_node_rect(index);
+        [rect.x, rect.y, rect.w]
+    });
+    assert_eq!(text_beside_its_sibling, [[0, 0, 200], [210, 0, 100]]);
+    assert_eq!(text_over_its_sibling, [[0, 26, 400], [0, 49, 100]]);
+    let content_cut_to_the_row = [[0, 69, 50], [60, 69, 240], [0, 99, 300]];
+    let least_width_beside_its_sibling = [[0, 112, 90], [100, 112, 200]];
+    assert_eq!(
+        columns.to_vec(),
+        [&content_cut_to_the_row[..], &least_width_beside_its_sibling].concat()
+    );
+}
+
+// Catches a child of a wrap row that expands in height and keeps its own height on its line, a stretch past its `max_h`, a stretch to the height of another line or of the row, a wrap row with a fixed height that stretches nothing, and a stretched child whose expanding child keeps the free height it had before the stretch.
+#[test]
+fn a_child_of_a_wrap_row_that_expands_in_height_fills_its_line_inside_its_bounds() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    let node = |height| Style::new().w(100).h(height);
+    ui.container(Style::new().col(), |ui| {
+        let line = Style::new().row().wrap().w(400).gap(10);
+        ui.container(line, |ui| {
+            ui.node(node(20).expand_h());
+            ui.node(node(60));
+            ui.node(node(10).expand_h().max_h(30));
+            ui.node(node(15).expand_h());
+            ui.node(node(35));
+        });
+        ui.container(line.h(100), |ui| {
+            ui.node(node(10).expand_h());
+            ui.node(node(40));
+        });
+        ui.container(line, |ui| {
+            ui.container(Style::new().col().w(100).expand_h(), |ui| {
+                ui.node(Style::new().w(10).h(10).expand_h());
+                ui.node(Style::new().w(10).h(5));
+            });
+            ui.node(node(50));
+        });
+    });
+    let viewport = ClipRect::from_viewport(0, 0, 400, 600);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &DeterministicAtlas,
+        &mut [],
+    );
+    let spans = (1..15)
+        .map(|index| {
+            let rect = solver.get_node_rect(index);
+            [rect.y, rect.h]
+        })
+        .collect::<Vec<_>>();
+    let two_lines = [[0, 105], [0, 60], [0, 60], [0, 30], [70, 35], [70, 35]];
+    let fixed_height = [[105, 100], [105, 40], [105, 40]];
+    let stretched_column = [[205, 50], [205, 50], [205, 45], [250, 5], [205, 50]];
+    let expected = [&two_lines[..], &fixed_height, &stretched_column].concat();
+    assert_eq!(spans, expected);
+}
+
+// Catches Pass 2 and `measure_wrap_line` breaking a wrap row at different children, which leaves a line that holds an uncapped expanding child short of the right edge or pushes a child of a shared line past it, at any width from 60 to 700 px.
+#[test]
+fn each_line_of_a_wrap_row_with_an_uncapped_expanding_child_ends_at_its_edge_at_every_width() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    write_wrap_row_of_every_kind(&mut ui, Style::new().row().wrap().pad(5).gap(6));
+    let children = (1..solver.elements().len())
+        .filter(|&index| solver.elements()[index].parent_idx == 0)
+        .collect::<Vec<_>>();
+    let is_uncapped = |solver: &LayoutSolver, index: usize| {
+        let elem = &solver.elements()[index];
+        let is_expanding =
+            (elem.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
+        is_expanding && read_size_bounds(&solver.frame.ext_words, elem).max_w == i64::MAX
+    };
+    let mut filled_shared_lines = 0;
+    for inner_w in 60..=700 {
+        let viewport = ClipRect::from_viewport(0, 0, inner_w + 10, 800);
+        solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &DeterministicAtlas,
+            &mut [],
+        );
+        let mut lines: Vec<Vec<usize>> = Vec::new();
+        for &child in &children {
+            let y = solver.get_node_rect(child).y;
+            match lines.last_mut() {
+                Some(line) if solver.get_node_rect(line[0]).y == y => line.push(child),
+                _ => lines.push(vec![child]),
+            }
+        }
+        let right_edge = 5 + inner_w;
+        let end = |index: usize| {
+            let rect = solver.get_node_rect(index);
+            rect.x + rect.w
+        };
+        for line in &lines {
+            let has_uncapped = line.iter().any(|&child| is_uncapped(&solver, child));
+            if has_uncapped {
+                assert_eq!(
+                    end(line[line.len() - 1]),
+                    right_edge,
+                    "inner width {inner_w}"
+                );
+            }
+            if line.len() > 1 {
+                assert!(
+                    line.iter().all(|&child| end(child) <= right_edge),
+                    "inner width {inner_w}"
+                );
+                filled_shared_lines += usize::from(has_uncapped);
+            }
+        }
+    }
+    assert!(filled_shared_lines > 600);
 }
 
 // Catches hover ids that start above the element under the pointer, come outermost first, take an element with no id, keep an id past the sixth or stay set with the pointer outside.
@@ -2990,48 +3325,16 @@ fn measure_layout_solve_on_ten_thousand_cards() {
 #[test]
 #[ignore]
 fn measure_layout_solve_on_ten_thousand_fluid_cards() {
-    let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
-    ui.container(Style::new().masonry().gap(8), |ui| {
-        let card = Style::new().col().w(200).expand_w().pad(8).bg(HOST_ROOT_BG);
-        let text = Style::new().wrap().expand_w().font(14);
-        for _ in 0..10_000 {
-            ui.container(card, |ui| {
-                ui.text(text.text_color(HOST_TEXT_COLOR), MEASURED_TEXT_LINE);
-            });
-        }
-    });
-    let elements = solver.elements().len() as u64;
-    let atlas = DeterministicAtlas;
-    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    let mut solve = |solver: &mut LayoutSolver, view_w, scroll_y| {
-        let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
-        solver.solve(
-            viewport, scroll_y, -1, -1, 0, None, None, &atlas, &mut prims,
-        )
-    };
-    let scrolls = [0, solve(&mut solver, 1000, 0).content_h / 2];
-    measure("layout Passes 1..4, 10,000 fluid cards", "element", || {
-        for _ in 0..MEASURED_FRAMES {
-            solver.forget_solve();
-            solve(&mut solver, 1000, 0);
-        }
-        MEASURED_FRAMES * elements
-    });
-    let name = "layout place and emit, 10,000 fluid cards, top and middle";
-    measure(name, "element", || {
-        for frame in 0..MEASURED_FRAMES {
-            solve(&mut solver, 1000, scrolls[(frame % 2) as usize]);
-        }
-        MEASURED_FRAMES * elements
-    });
-    let name = "layout Passes 2..4, 10,000 fluid cards, 1000 and 999 px";
-    measure(name, "element", || {
-        for frame in 0..MEASURED_FRAMES {
-            solve(&mut solver, 1000 - (frame % 2) as i32, 0);
-        }
-        MEASURED_FRAMES * elements
-    });
+    measure_card_board(Style::new().masonry().gap(8), "fluid cards");
+}
+
+#[test]
+#[ignore]
+fn measure_layout_solve_on_ten_thousand_cards_that_fill_wrap_lines() {
+    measure_card_board(
+        Style::new().row().wrap().gap(8),
+        "cards that fill wrap lines",
+    );
 }
 
 #[test]

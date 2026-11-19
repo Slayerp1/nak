@@ -1279,6 +1279,7 @@ impl LayoutSolver {
     }
 
     // @PERF Stays cold and out of line like `measure_sized_intrinsic_node`, so the Pass 2 loop keeps for a child without `LAYOUT_HOST_SIZED` the branches and the registers it had before the bounds. With bounds the basis takes the place of `width`, so the masonry branch is written again here with it
+    // @INVARIANT With no bounds a child that does not expand gets here the width of its branch in `measure_widths`, so `write_line_basis` reads here the width the visit of any such child gives it
     #[cold]
     #[inline(never)]
     fn calculate_bounded_child_width(&self, index: usize, p_inner_w: i64) -> i64 {
@@ -1289,8 +1290,14 @@ impl LayoutSolver {
             return bounds.cut_width(calculate_permille_width(p_inner_w, elem.width));
         }
         if (flags & LAYOUT_EXPAND_W) != 0 {
-            let basis = bounds.calculate_basis(&elem);
             let parent = &self.frame.elements[elem.parent_idx as usize];
+            if (flags & LAYOUT_OVERLAY) == 0
+                && (parent.layout_flags & MASONRY_FLAGS) == (LAYOUT_ROW | LAYOUT_WRAP)
+            {
+                // @INVARIANT A wrap row with an expanding child ran `hand_out_line_widths` in its own visit of this measure, which comes first, and it wrote the width of this child here
+                return self.scratch[index].inner_w;
+            }
+            let basis = bounds.calculate_basis(&elem);
             if (flags & LAYOUT_OVERLAY) == 0
                 && basis > 0
                 && (parent.layout_flags & MASONRY_FLAGS) == MASONRY_FLAGS
@@ -1381,6 +1388,11 @@ impl LayoutSolver {
                     {
                         let gap = self.frame.elements[p].gap as i64;
                         self.scratch[i].w = calculate_masonry_column_width(p_inner_w, gap, width);
+                    } else if (flags & LAYOUT_OVERLAY) == 0
+                        && (p_flags & MASONRY_FLAGS) == (LAYOUT_ROW | LAYOUT_WRAP)
+                    {
+                        // @INVARIANT A wrap row with an expanding child ran `hand_out_line_widths` in its own visit of this measure, which comes first, and it wrote the width of this child here
+                        self.scratch[i].w = self.scratch[i].inner_w;
                     } else {
                         self.scratch[i].w = width.max(p_inner_w);
                     }
@@ -1396,12 +1408,18 @@ impl LayoutSolver {
             let total_gaps_w =
                 i64::from(intrinsic.child_count.saturating_sub(1)) * (elem.gap as i64);
             let mut free_w = inner_w - intrinsic.used_child_w - total_gaps_w;
-            if intrinsic.handed_out_child_count > 0 && (flags & LAYOUT_ROW) != 0 {
-                free_w -= self.hand_out_permille_widths(i, inner_w);
-                free_w -= self.hand_out_expanding_widths(i, free_w);
-            }
-            if free_w < 0 && (flags & (LAYOUT_ROW | LAYOUT_WRAP)) == LAYOUT_ROW {
-                self.hand_out_shrunk_widths(i, -free_w);
+            if (flags & LAYOUT_ROW) != 0 {
+                if intrinsic.handed_out_child_count > 0 {
+                    free_w -= self.hand_out_permille_widths(i, inner_w);
+                    free_w -= self.hand_out_expanding_widths(i, free_w);
+                }
+                if (flags & LAYOUT_WRAP) == 0 && free_w < 0 {
+                    self.hand_out_shrunk_widths(i, -free_w);
+                } else if (flags & (LAYOUT_WRAP | LAYOUT_MASONRY)) == LAYOUT_WRAP
+                    && self.scratch[i].remaining_expand_w_count > 0
+                {
+                    self.hand_out_line_widths(i, inner_w);
+                }
             }
             // @INVARIANT The free width keeps its sign, so the fit children of a row in deficit find it negative, and the share and the centering of a row read it through `.max(0)`. A column and a wrap row store a value with no meaning for them, which no visit reads
             self.scratch[i].remaining_free_w = free_w;
@@ -1511,6 +1529,10 @@ impl LayoutSolver {
                     h = self.cut_height_to_bounds(i, h);
                 }
                 self.scratch[i].h = h;
+            } else if (p_flags & LAYOUT_MASONRY) == 0
+                && self.scratch[p].remaining_expand_h_count > 0
+            {
+                self.stretch_to_line_heights(p);
             }
             self.calculate_inner_height(i);
         }
@@ -1573,7 +1595,8 @@ impl LayoutSolver {
         }
         let free = free_w.max(0);
         let handed_w = self.hand_out_free_space(
-            row,
+            self.intrinsic[row].first_child as usize,
+            0,
             free,
             |solver, child| {
                 let elem = &solver.frame.elements[child];
@@ -1598,13 +1621,79 @@ impl LayoutSolver {
         handed_w
     }
 
+    // @INVARIANT Every child ends at least as wide as its basis, and the widths of a line of two or more children add up to at most `inner_w`, so `measure_wrap_line` finds these lines again from the final widths in Pass 3 and in `place_elements`
+    #[cold]
+    #[inline(never)]
+    fn hand_out_line_widths(&mut self, row: usize, inner_w: i64) {
+        let gap = i64::from(self.frame.elements[row].gap);
+        let mut line_start = self.intrinsic[row].first_child as usize;
+        while line_start != 0 {
+            let mut line_w = self.write_line_basis(line_start, inner_w);
+            let mut next_line_start = self.intrinsic[line_start].next_sibling as usize;
+            while next_line_start != 0 {
+                let basis = self.write_line_basis(next_line_start, inner_w);
+                if line_w + gap + basis > inner_w {
+                    break;
+                }
+                line_w += gap + basis;
+                next_line_start = self.intrinsic[next_line_start].next_sibling as usize;
+            }
+            let free = (inner_w - line_w).max(0);
+            if free > 0 {
+                self.hand_out_free_space(
+                    line_start,
+                    next_line_start,
+                    free,
+                    |solver, child| {
+                        let elem = &solver.frame.elements[child];
+                        if (elem.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE))
+                            != LAYOUT_EXPAND_W
+                        {
+                            return None;
+                        }
+                        let max_w = read_size_bounds(&solver.frame.ext_words, elem).max_w;
+                        let basis = solver.scratch[child].inner_w;
+                        Some(if max_w == i64::MAX {
+                            free
+                        } else {
+                            max_w.max(basis) - basis
+                        })
+                    },
+                    |solver, child, share| solver.scratch[child].inner_w += share,
+                );
+            }
+            line_start = next_line_start;
+        }
+    }
+
+    // The basis of an expanding child waits in its `inner_w` for the share of its line, so a line with no free width leaves every such child at its basis
+    fn write_line_basis(&mut self, child: usize, inner_w: i64) -> i64 {
+        let elem = self.frame.elements[child];
+        let flags = elem.layout_flags;
+        if (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) != LAYOUT_EXPAND_W {
+            return self.calculate_bounded_child_width(child, inner_w);
+        }
+        let bounds = read_size_bounds(&self.frame.ext_words, &elem);
+        let fills_width = (flags & (LAYOUT_WRAP | LAYOUT_TEXT_INPUT)) != 0;
+        let basis = if elem.width > 0 || bounds.min_w > 0 {
+            bounds.calculate_basis(&elem)
+        } else if fills_width {
+            inner_w.min(bounds.max_w)
+        } else {
+            self.intrinsic[child].pref_w.min(inner_w)
+        };
+        self.scratch[child].inner_w = basis;
+        basis
+    }
+
     // @INVARIANT The walk reaches the first expanding child of the column before the others, so every share lands before any of them computes its inner height
     #[cold]
     #[inline(never)]
     fn hand_out_expanding_heights(&mut self, column: usize) {
         let free = self.scratch[column].remaining_free_h;
         let handed_h = self.hand_out_free_space(
-            column,
+            self.intrinsic[column].first_child as usize,
+            0,
             free,
             |solver, child| {
                 let elem = &solver.frame.elements[child];
@@ -1625,18 +1714,43 @@ impl LayoutSolver {
         self.scratch[column].remaining_free_h -= handed_h;
     }
 
+    // @PERF Runs in the walk after Pass 3 at the first child of the row that expands in height, so the Pass 3 loop pays nothing for it. A test in the loop kept the masked flags of every element alive and cost a store and a reload per element
+    // @INVARIANT The walk reaches the first child of the row that expands in height before the others and before any of their descendants, so every stretch lands before any of them computes its inner height, and this helper computes no inner height
+    #[cold]
+    #[inline(never)]
+    fn stretch_to_line_heights(&mut self, row: usize) {
+        let gap = i64::from(self.frame.elements[row].gap);
+        let inner_w = self.scratch[row].inner_w;
+        let mut child = self.intrinsic[row].first_child;
+        while child != 0 {
+            let line = self.measure_wrap_line(child, inner_w, gap);
+            while child != line.next_line_start {
+                let index = child as usize;
+                let elem = &self.frame.elements[index];
+                if (elem.layout_flags & LAYOUT_EXPAND_H) != 0 {
+                    let h = self.scratch[index].h.max(line.h);
+                    self.scratch[index].h =
+                        read_size_bounds(&self.frame.ext_words, elem).cut_height(h);
+                }
+                child = self.intrinsic[index].next_sibling;
+            }
+        }
+        self.scratch[row].remaining_expand_h_count = 0;
+    }
+
     // @INVARIANT The greatest level whose shares capped at their rooms fit `free` leaves fewer pixels than there are children with room above that level, so one pixel each to the first of them hands out all of `free` while any child has room, and no share passes its room
     fn hand_out_free_space(
         &mut self,
-        parent: usize,
+        first: usize,
+        end: usize,
         free: i64,
         find_room: impl Fn(&Self, usize) -> Option<i64>,
         mut add_share: impl FnMut(&mut Self, usize, i64),
     ) -> i64 {
         let calculate_fill = |solver: &Self, level: i64| {
             let mut fill = 0i128;
-            let mut child = solver.intrinsic[parent].first_child as usize;
-            while child != 0 {
+            let mut child = first;
+            while child != end {
                 if let Some(room) = find_room(solver, child) {
                     fill += i128::from(room.min(level));
                 }
@@ -1644,23 +1758,39 @@ impl LayoutSolver {
             }
             fill
         };
+        let mut count = 0;
+        let mut is_capped = false;
+        let mut child = first;
+        while child != end {
+            if let Some(room) = find_room(self, child) {
+                count += 1;
+                is_capped |= room < free;
+            }
+            child = self.intrinsic[child].next_sibling as usize;
+        }
         let mut level = 0;
         let mut level_fill = 0;
-        let mut highest = free;
-        while level < highest {
-            let probe = level + (highest - level + 1) / 2;
-            let fill = calculate_fill(self, probe);
-            if fill <= i128::from(free) {
-                level = probe;
-                level_fill = fill as i64;
-            } else {
-                highest = probe - 1;
+        // @PERF With no room below `free` the greatest level is `free / count`, so a line of children with no cap walks twice. The search walked them `log2(free)` times, and 10,000 cards in the lines of a wrap row solved 6 % slower
+        if is_capped {
+            let mut highest = free;
+            while level < highest {
+                let probe = level + (highest - level + 1) / 2;
+                let fill = calculate_fill(self, probe);
+                if fill <= i128::from(free) {
+                    level = probe;
+                    level_fill = fill as i64;
+                } else {
+                    highest = probe - 1;
+                }
             }
+        } else {
+            level = free / i64::max(count, 1);
+            level_fill = level * count;
         }
         let mut left = free - level_fill;
         let mut handed = 0;
-        let mut child = self.intrinsic[parent].first_child as usize;
-        while child != 0 {
+        let mut child = first;
+        while child != end {
             if let Some(room) = find_room(self, child) {
                 let extra = i64::from(left > 0 && room > level);
                 let share = room.min(level) + extra;

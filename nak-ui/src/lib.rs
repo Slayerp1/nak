@@ -911,12 +911,15 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Shares the width left in a row equally with the other `expand_w` children and fills the width of any other parent. A width set with `w` is the smallest the element gets. In a masonry a child with `w` fills its column.
+    /// Shares the width left in a row equally with the other `expand_w` children. Fills the width of a column, and an overlay fills the width of its parent. A width set with `w` is the smallest the element gets.
+    /// A wrapping row breaks its lines at the `w`, the `min_w` or the content width of each child. A wrapping text with no `max_w` takes a whole line. The width left on each line goes to its `expand_w` children.
+    /// In a masonry a child with `w` fills its column.
     pub const fn expand_w(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_EXPAND_W;
         self
     }
 
+    /// Shares the height left in a column equally with the other `expand_h` children. Fills the height of a row, and an overlay fills the height of its parent. In a wrapping row the element fills the height of its line.
     pub const fn expand_h(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_EXPAND_H;
         self
@@ -1083,7 +1086,7 @@ impl Style {
         self.to_ext_style().min_w(px)
     }
 
-    /// The Host makes the element at most `px` wide, also when it expands or its content is wider, and its `min_w` wins where it is larger. In a row with no wrap the width a capped child leaves goes to the other expanding children, and `center_main` centers what none of them takes. A bound of 0 keeps the bound the `Style` already names. A style with bounds for the elements of a loop is baked once before the loop with `Ui::bake`.
+    /// The Host makes the element at most `px` wide, also when it expands or its content is wider, and its `min_w` wins where it is larger. In a row, and on each line of a wrapping row, the width a capped child leaves goes to the other expanding children. `center_main` centers what none of them takes. A bound of 0 keeps the bound the `Style` already names. A style with bounds for the elements of a loop is baked once before the loop with `Ui::bake`.
     pub const fn max_w(self, px: u16) -> Style<Ext> {
         self.to_ext_style().max_w(px)
     }

@@ -249,7 +249,13 @@ pub const ICON_NEW_VIEW: char = '\u{E006}';
 pub const ICON_SETTINGS: char = '\u{E007}';
 /// A page with a folded corner and two lines.
 pub const ICON_LICENSES: char = '\u{E008}';
-pub const ICON_COUNT: u32 = 9;
+/// A horizontal bar, as wide as the bar of `ICON_PLUS`.
+pub const ICON_MINUS: char = '\u{E009}';
+/// A plus.
+pub const ICON_PLUS: char = '\u{E00A}';
+/// A check mark.
+pub const ICON_CHECK: char = '\u{E00B}';
+pub const ICON_COUNT: u32 = 12;
 
 /// App identity and runtime sizes that `nak_main!` places in the non-alloc `.nak_manifest` ELF section for `nak-pack`.
 #[repr(C)]

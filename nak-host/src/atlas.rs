@@ -108,10 +108,6 @@ fn calculate_slot(ch: char) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nak_abi::{
-        ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SETTINGS,
-        ICON_SPLIT, ICON_WARNING,
-    };
 
     fn get_entry(size_index: usize, slot: usize, phase: usize) -> GlyphMetrics {
         GLYPHS[(size_index * SLOT_COUNT + slot) * PHASE_COUNT + phase]
@@ -239,17 +235,7 @@ mod tests {
     #[test]
     fn the_icons_keep_their_ink_inside_the_one_em_icon_box() {
         let atlas = BakedAtlas;
-        for icon in [
-            ICON_CLOSE,
-            ICON_MENU,
-            ICON_RELOAD,
-            ICON_SPLIT,
-            ICON_DEVTOOLS,
-            ICON_WARNING,
-            ICON_NEW_VIEW,
-            ICON_SETTINGS,
-            ICON_LICENSES,
-        ] {
+        for icon in (ICON_FIRST..=ICON_LAST).filter_map(char::from_u32) {
             for phase in 0..PHASE_COUNT as u8 {
                 let metrics = atlas.glyph_metrics(icon, 16, phase);
                 assert!(metrics.width > 0 && metrics.height > 0, "{metrics:?}");

@@ -2729,7 +2729,11 @@ impl ElementSink for &mut LayoutSolver {
         for part in parts {
             match *part {
                 TextPart::Str(text) => self.frame.text_scratch.push_str(text),
+                TextPart::Char(character) => self.frame.text_scratch.push(character),
                 TextPart::U32(value) => {
+                    let _ = write!(self.frame.text_scratch, "{value}");
+                }
+                TextPart::I32(value) => {
                     let _ = write!(self.frame.text_scratch, "{value}");
                 }
             }

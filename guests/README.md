@@ -31,10 +31,28 @@ nak-sdk = { path = "../../nak-sdk" }
 
 [`guests/.cargo/config.toml`](.cargo/config.toml) sets the target and the linker script `link.x` of `nak-sdk`. A guest outside `guests/` needs a copy of that file in its `.cargo/` folder.
 
-`src/main.rs` starts with `#![no_std]` and `#![no_main]`. It defines `fn render(ui: &mut Ui, frame: &FrameContext)` and ends with `nak_main!(render);`. The sizes of the memory regions are optional arguments of `nak_main!`.
+`src/main.rs` starts with `#![no_std]` and `#![no_main]`. A guest with no state defines `fn render(ui: &mut Ui, frame: &FrameContext)` and ends with `nak_main!(render);`.
+
+A guest with state keeps it in a struct. `nak_main!` holds one value of it for the whole run and passes it to `render`.
 
 ```rust
-nak_main!(render, frame_arena_size = 4 * MB, heap_size = 8 * MB);
+struct App {
+    clicks: u32,
+}
+
+fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
+    if ui.button(ADD, "Add", Variant::Primary).clicked {
+        app.clicks += 1;
+    }
+}
+
+nak_main!(render, state: App = App { clicks: 0 });
+```
+
+The sizes of the memory regions are optional last arguments of `nak_main!`.
+
+```rust
+nak_main!(render, state: App = App { clicks: 0 }, frame_arena_size = 4 * MB, heap_size = 8 * MB);
 ```
 
 ## 3. How a frame works
@@ -43,7 +61,7 @@ nak_main!(render, frame_arena_size = 4 * MB, heap_size = 8 * MB);
 - It also calls it on a change in a text field, and on a hover change after `ui.is_hovered`.
 - Resizes, wheel scrolling, and normal pointer moves do not run guest code. The Host lays the last frame out again.
 - `ui.request_capture()` asks for the keys and the mouse. A guest that holds them also runs on each mouse move, wheel turn, typed character and change of `frame.buttons`.
-- `render` writes the whole page every time. State lives in `static` items or in memory from `heap_alloc`.
+- `render` writes the whole page every time. State lives in the `App` of `nak_main!`.
 - `ui.container(style, |ui| ...)` writes an element. The elements of the closure become its children.
 - The first element is the root. Only the root scrolls.
 - A `Style` sets the layout and the look, as in `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`.
@@ -57,9 +75,10 @@ nak_main!(render, frame_arena_size = 4 * MB, heap_size = 8 * MB);
 
 - **Invisible text.** `Style::new()` has a `text_color` of 0, and text with an alpha of 0 is not drawn. Set `text_color`, for example to `ui.theme.text`.
 - **Text on the stack.** `ui.text` writes a `&str` as its address, and the Host reads it after `render` returns. A string literal or a `static` works. A `&str` into a local array stops the page with `TextSliceOutOfBounds`.
-- **Copied text.** `ui.text_copy`, `format_args!`, a `u32` and a tuple such as `("clicks ", clicks)` are copied into the frame. They take text from the stack.
-- **One buffer, many lines.** A `static` buffer passed to `ui.text` twice in one frame shows its last contents in both elements.
+- **Copied text.** `ui.text_copy`, `format_args!`, a `char`, a `u32`, an `i32` and a tuple such as `("clicks ", clicks)` are copied into the frame. They take text from the stack.
+- **One buffer, many lines.** A `static` buffer passed to `ui.text` twice in one frame shows its last contents in both elements. `ui.text_copy` keeps the contents of the moment.
 - **A click comes mid-frame.** `clicked` is true while `render` runs. Elements written before the check show the state from before the click. `showcase` changes its state at the top of `render`, from `frame.clicked_id`.
+- **Enter comes mid-frame too.** `ui.respond(FIELD).submitted` at the top of `render` reads an Enter in the field `FIELD` before the field is written.
 - **Shared ids.** Two elements with one id share clicks and hover. A loop uses `item_id`.
 - **Text inputs.** `ui.text_field(id, &BUFFER, "placeholder")` takes a `static BUFFER: TextBuffer<N>`. Its id is not 0 and is unique among the fields of the frame. The Host refuses a frame that breaks this.
 - **The viewport.** `frame.viewport_w` is the width when the frame was made, and a resize runs no `render`. Widths come from `expand_w`, `w_permille`, `wrap` and `masonry`.
@@ -67,12 +86,65 @@ nak_main!(render, frame_arena_size = 4 * MB, heap_size = 8 * MB);
 - **Characters.** The Host draws printable ASCII, Greek and the `ICON_*` characters. Any other character draws as an empty box.
 - **A full Frame Arena.** Elements past the end of the Frame Arena are dropped with no error. It is 1 MB unless `frame_arena_size` sets more. `ui.has_overflowed()` reports the loss.
 - **Instruction budget.** One `render` runs at most 35,000,000 instructions, and the first one 160,000,000. A guest past the budget stops with `OutOfFuel`.
-- **Atomics.** `riscv32im` has no atomic read-modify-write, so `AtomicU32::fetch_add` does not exist. `hello` uses `load` and `store`.
-- **Pictures.** `ui.rgba_buffer` takes premultiplied `0xRRGGBBAA` pixels. `Style` colors have straight alpha.
+- **Text field buffers.** The `TextBuffer` of a text field is a `static`, because the Host writes into it between two frames. A `TextBuffer` that only holds text to show can be a field of `App`.
+- **Large arrays.** One field of `App` that is not zero puts the whole `App` into the `.nak` file. A large array of zeros goes in a separate `static` or on the heap.
+- **Pictures.** `ui.rgba_buffer` takes premultiplied `0xRRGGBBAA` pixels. `Style` colors have straight alpha, and `premultiply` turns one into a pixel.
+- **Charts and drawings.** `nak-ui` has no line, path or gradient. The guest draws a chart into pixels and shows them with `ui.rgba_buffer`.
+- **Floats.** `riscv32im` has no FPU, so `f32` and `f64` run as integer code. An `f32` add costs about 60 instructions, a multiply 45 and a divide 95. `f64` costs about twice that.
+- **Math functions.** `core` has no `sin` on stable Rust. The `libm` crate has it, and `libm::sinf` costs about 1,350 instructions.
 
 A guest stops when it breaks a rule of the frame, panics or runs past its budget. Its View then shows a banner with the reason.
 
-## 5. Build
+## 5. Patterns
+
+A list of text buffers in a `static`, as in `showcase`.
+
+```rust
+static ROWS: [TextBuffer<64>; 32] = [const { TextBuffer::new() }; 32];
+```
+
+A canvas on the heap, made in the first frame. The heap is 1 MB unless `heap_size` sets more.
+
+```rust
+struct App {
+    pixels: &'static mut [u32],
+}
+
+fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
+    if app.pixels.is_empty() {
+        app.pixels = heap_alloc_slice(WIDTH * HEIGHT, 0).unwrap_or_default();
+    }
+    ui.rgba_buffer(Style::new(), app.pixels, WIDTH as u16, HEIGHT as u16);
+}
+
+nak_main!(render, state: App = App { pixels: &mut [] });
+```
+
+A label that sits beside its controls and moves above them on a narrow page. The label column keeps at least 320 pixels, and the row breaks when the controls no longer fit beside it.
+
+```rust
+ui.container(Style::new().row().wrap().center_cross().expand_w().gap(16), |ui| {
+    ui.container(Style::new().col().expand_w().min_w(320), |ui| {
+        ui.text(Style::new().wrap().expand_w().font(16).text_color(theme.text), "Smooth scrolling");
+    });
+    ui.container(Style::new().row().gap(8), |ui| {
+        ui.toggle(SMOOTH, "", smooth);
+    });
+});
+```
+
+A label centered on the height `y` of a chart. The box is `2 * H` tall and centers its text, so its middle falls on `y` for any font size.
+
+```rust
+const H: i32 = 20;
+ui.overlay_at(0, y - H, |ui| {
+    ui.container(Style::new().row().h(2 * H as u16).center_cross(), |ui| {
+        ui.text(Style::new().font(14).text_color(theme.text_muted), "50 ms");
+    });
+});
+```
+
+## 6. Build
 
 ```bash
 cd guests
@@ -82,7 +154,7 @@ cd ..
 
 The ELF is `guests/target/riscv32im-unknown-none-elf/release/hello`. Without `-p` every guest of the workspace is built.
 
-## 6. Sign and pack
+## 7. Sign and pack
 
 Make a signing key once. `keygen` refuses to overwrite a file. Keep the key secret.
 
@@ -97,7 +169,7 @@ mkdir dist
 cargo run --release -p nak-pack -- pack guests/target/riscv32im-unknown-none-elf/release/hello --key guest.key --out dist/hello.nak
 ```
 
-## 7. Run
+## 8. Run
 
 Open the file in a window.
 
@@ -125,7 +197,7 @@ cargo run --release -p nak-host -- nak://127.0.0.1:9000/hello
 
 The part after `#` in the printed address is optional. With it, `nak` refuses an image signed by another key.
 
-## 8. Headless screenshots
+## 9. Headless screenshots
 
 `--screenshot` loads the app, draws its first frame offscreen, writes a PNG and exits. The image contains only the guest page, without window chrome. `--size` sets the page size, 1280x800 by default.
 

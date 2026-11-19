@@ -6,7 +6,7 @@
 //! A guest is a `#![no_std]` and `#![no_main]` binary for `riscv32im-unknown-none-elf` that depends on `nak-sdk`.
 //! It defines a `render` function and hands it to `nak_main!`.
 //! The Host calls `render` when the page needs a new frame, and `render` writes the whole page into its `Ui` every time, with the input of that frame in its `FrameContext`.
-//! State that lives from one frame to the next sits in `static` items, atomics for numbers and `TextBuffer` for text, or in memory from `heap_alloc`.
+//! State that lives from one frame to the next sits in a struct that `nak_main!` keeps and hands `render` as `&mut`, and the `TextBuffer` of a text field sits in a `static`.
 //! The guest below is `guests/hello` of the repository, and `guests/README.md` builds, signs, serves and runs it.
 //!
 //! The parts of a page are the builders of `Ui` in `nak_ui`, where the frame, the styles, the ids and the components are explained.
@@ -35,13 +35,16 @@ pub use nak_abi::{
     FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
     FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
     FRAME_BUTTON_YES, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED,
-    FRAME_INPUT_TEXT_SUBMITTED, FRAME_TYPED_SIZE, FrameContext, ICON_CLOSE, ICON_DEVTOOLS,
-    ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING,
-    MAX_FRAME_ARENA_SIZE, MAX_HEAP_SIZE, MAX_STACK_SIZE, TextBufferRef,
+    FRAME_INPUT_TEXT_SUBMITTED, FRAME_TYPED_SIZE, FrameContext, ICON_CHECK, ICON_CLOSE,
+    ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
+    ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, MAX_FRAME_ARENA_SIZE, MAX_HEAP_SIZE, MAX_STACK_SIZE,
+    TextBufferRef,
 };
 pub use nak_ui::{
-    Ext, IntoStyle, Paint, Response, Style, TextSource, Theme, Tone, Variant, blend_opaque,
-    child_id, id, item_id, pick_icon_text, with_alpha,
+    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, DISABLED_ALPHA, Ext,
+    ICON_FONT_SIZE, IntoStyle, KV_FONT_SIZE, PILL_GROUP_SPACING, Paint, Response, Style,
+    TOGGLE_HEIGHT, TOGGLE_WIDTH, TextSource, Theme, Tone, Variant, blend_opaque, child_id, id,
+    item_id, pick_icon_text, premultiply, with_alpha,
 };
 
 #[doc(hidden)]
@@ -128,17 +131,42 @@ impl ElementSink for ArenaSink {
         true
     }
 
+    // @PERF Joins its caller, because with four kinds of part the inliner left the loop as a call and a tuple at a single site took 43 instructions more in the dashboard
+    #[inline(always)]
     fn write_text_parts(&mut self, element: &mut UiElement, parts: &[TextPart<'_>]) -> bool {
         let end = self.high;
         for part in parts.iter().rev() {
             let pushed = match *part {
                 TextPart::Str(text) => self.push_bytes_down(text),
                 TextPart::U32(value) => self.push_digits_down(value),
+                TextPart::Char(character) => {
+                    let mut sink = *self;
+                    let pushed = sink.push_char_part_down(character);
+                    *self = sink;
+                    pushed
+                }
+                TextPart::I32(value) => {
+                    let mut sink = *self;
+                    let pushed = sink.push_i32_down(value);
+                    *self = sink;
+                    pushed
+                }
             };
             if !pushed {
                 self.high = end;
                 return false;
             }
+        }
+        element.text_offset = self.high;
+        element.text_len = end - self.high;
+        true
+    }
+
+    #[inline]
+    fn write_text_char(&mut self, element: &mut UiElement, character: char) -> bool {
+        let end = self.high;
+        if !self.push_char_down(character) {
+            return false;
         }
         element.text_offset = self.high;
         element.text_len = end - self.high;
@@ -231,6 +259,42 @@ impl ArenaSink {
         true
     }
 
+    // @PERF Sits out of line like push_i32_down, because their arms inside the loop of write_text_parts kept a tuple of numbers and strings from folding at its site, 115 instructions more per frame in showcase
+    #[inline(never)]
+    fn push_char_part_down(&mut self, character: char) -> bool {
+        self.push_char_down(character)
+    }
+
+    // @PERF Encodes by hand, because the copy of a length known only at run time links memmove into the guest
+    #[inline]
+    fn push_char_down(&mut self, character: char) -> bool {
+        let code = u32::from(character);
+        let len = character.len_utf8() as u32;
+        if self.calculate_free_text_bytes() < len {
+            return false;
+        }
+        self.high -= len;
+        let lead = match len {
+            1 => code,
+            2 => 0xC0 | code >> 6,
+            3 => 0xE0 | code >> 12,
+            _ => 0xF0 | code >> 18,
+        };
+        // @SAFETY the check above keeps len free bytes below the old high inside the committed Frame Arena
+        unsafe { locate(self.high).write(lead as u8) };
+        for index in 1..len {
+            let continuation = 0x80 | (code >> (6 * (len - 1 - index))) & 0x3F;
+            // @SAFETY index is below len, inside the bytes checked above
+            unsafe { locate(self.high + index).write(continuation as u8) };
+        }
+        true
+    }
+
+    #[inline(never)]
+    fn push_i32_down(&mut self, value: i32) -> bool {
+        self.push_digits_down(value.unsigned_abs()) && (value >= 0 || self.push_bytes_down("-"))
+    }
+
     #[inline]
     fn push_digits_down(&mut self, mut value: u32) -> bool {
         if self.calculate_free_text_bytes() < U32_DIGITS as u32 {
@@ -295,6 +359,7 @@ unsafe impl<const N: usize> Sync for TextBuffer<N> {}
 
 impl<const N: usize> TextBuffer<N> {
     /// An empty buffer of `N` bytes, for a `static`. An `N` of 0 fails to compile.
+    /// A `static` list of buffers repeats `const { TextBuffer::new() }` in an array, as `guests/README.md` shows.
     pub const fn new() -> Self {
         const {
             assert!(N > 0 && N <= u32::MAX as usize);
@@ -304,6 +369,27 @@ impl<const N: usize> TextBuffer<N> {
             len: Cell::new(0),
             bytes: UnsafeCell::new([0; N]),
             is_borrowed: Cell::new(false),
+        }
+    }
+
+    /// A buffer of `N` bytes that holds `text`, for a `static` that starts with text. A `text` longer than `N` bytes fails to compile.
+    /// A `static` buffer with text lies in `.data` and adds its `N` bytes to the `.nak`, so it suits a single field. An array of buffers that starts mostly empty goes in `.bss` with `new` and gets its text with `set`.
+    pub const fn from_text(text: &str) -> Self {
+        let source = text.as_bytes();
+        assert!(
+            source.len() <= N,
+            "the text of a TextBuffer is longer than N bytes"
+        );
+        let mut bytes = [0; N];
+        let mut index = 0;
+        while index < source.len() {
+            bytes[index] = source[index];
+            index += 1;
+        }
+        Self {
+            len: Cell::new(source.len() as u32),
+            bytes: UnsafeCell::new(bytes),
+            ..Self::new()
         }
     }
 
@@ -317,8 +403,8 @@ impl<const N: usize> TextBuffer<N> {
         self.len() == 0
     }
 
-    /// Passes the buffer's text to `read` and returns its result. A `set` or `clear` inside `read` panics.
-    /// The `&str` points into the buffer, so an element that `Ui::text` writes from it shows the text the buffer holds when `render()` returns.
+    /// Passes the buffer's text to `read` and returns its result. A `set` or `clear` of this buffer inside `read` panics, and other buffers stay free to change.
+    /// The `&str` points into the buffer, and an element that `Ui::text` writes from it keeps the length of the text at that moment. A `set` later in the same frame shows the new bytes cut to the old length, and a cut through a character of several bytes, such as Greek after ASCII, fails the whole frame with `InvalidUtf8`.
     pub fn with_str<R>(&self, read: impl FnOnce(&str) -> R) -> R {
         let was_borrowed = self.is_borrowed.replace(true);
         // @SAFETY set panics while is_borrowed is set, and the Host writes only between two calls of render(), so nothing writes the bytes while read holds them
@@ -330,13 +416,13 @@ impl<const N: usize> TextBuffer<N> {
         result
     }
 
-    /// Empties the buffer, and panics inside `with_str`.
+    /// Empties the buffer, and panics inside the `with_str` of this buffer.
     pub fn clear(&self) {
         self.set("");
     }
 
     /// Replaces the text of the buffer with `text`.
-    /// Cuts `text` at the last character boundary that fits `N` bytes, and panics inside `with_str`.
+    /// Cuts `text` at the last character boundary that fits `N` bytes, and panics inside the `with_str` of this buffer.
     pub fn set(&self, text: &str) {
         assert!(
             !self.is_borrowed.get(),
@@ -355,6 +441,12 @@ impl<const N: usize> From<&'static TextBuffer<N>> for TextBufferRef {
         let address = ptr::from_ref(buffer).addr() as u32;
         // @SAFETY a TextBuffer is the 4-byte aligned header of N bytes, len stays at most N, and the static borrow keeps it alive for the whole run
         unsafe { TextBufferRef::from_raw(address, N as u32, buffer.len() as u32) }
+    }
+}
+
+impl<const N: usize> TextSource for &TextBuffer<N> {
+    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+        self.with_str(|text| text.is_empty() || sink.write_text(element, text))
     }
 }
 
@@ -420,7 +512,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
 
 /// Bump allocation in the Persistent App Heap that survives across frames and is never freed.
 /// Returns the address of `size` bytes aligned to `align`, or `None` when `align` is not a power of two or `heap_size` has no room left.
-/// Memory once handed out stays taken for the whole run, so a guest allocates its buffers once and keeps the pointers in `static` items.
+/// Memory once handed out stays taken for the whole run, so a guest allocates its buffers once and keeps them in its `App`. `heap_alloc_slice` hands out a typed slice with no `unsafe`.
 pub fn heap_alloc(size: u32, align: u32) -> Option<*mut u8> {
     if !align.is_power_of_two() {
         return None;
@@ -433,6 +525,19 @@ pub fn heap_alloc(size: u32, align: u32) -> Option<*mut u8> {
     }
     HEAP_USED.store(end - base, Ordering::Relaxed);
     Some(locate(start))
+}
+
+/// A slice of `len` copies of `fill` in the Persistent App Heap, for a buffer whose size the guest learns as it runs, such as the pixels of a chart, or for a list that grows past the `App`.
+/// Returns `None` when the heap has no room left. The slice stays taken for the whole run, so a guest keeps it in a field of its `App` that starts as `&mut []`.
+pub fn heap_alloc_slice<T: Copy>(len: usize, fill: T) -> Option<&'static mut [T]> {
+    let size = u32::try_from(size_of::<T>().checked_mul(len)?).ok()?;
+    let start = heap_alloc(size, align_of::<T>() as u32)?.cast::<T>();
+    for index in 0..len {
+        // @SAFETY heap_alloc handed out size bytes aligned for T, which hold len values of T
+        unsafe { start.add(index).write(fill) };
+    }
+    // @SAFETY every one of the len values was written above, and heap_alloc never hands these bytes out again, so this is the one reference to them
+    Some(unsafe { core::slice::from_raw_parts_mut(start, len) })
 }
 
 /// The text typed since the previous `render()` in the View with the capture, from `FrameContext::typed`, at most `FRAME_TYPED_SIZE` bytes.
@@ -468,20 +573,17 @@ pub const fn create_default_manifest(app_id: [u8; 16]) -> NakManifestSection {
     }
 }
 
-/// Makes `render`, a function of `&mut Ui` and `&FrameContext`, the entry point of the guest.
+/// Makes `render` the entry point of the guest. `nak_main!(render)` takes a `render` of a `&mut Ui` and a `&FrameContext`.
+/// With `state`, the type of the state, `=` and its first value after `render`, it keeps one value for the whole run and passes it to `render` as a third argument `&mut App`. The first value is a constant expression, and `guests/README.md` shows both forms.
+/// The `App` is one symbol, so a single field that is not zero puts the whole `App` into `.data` of the `.nak`. A large array of zeros goes in a `static` of its own or on the heap with `heap_alloc_slice`.
+/// The `TextBuffer` of a text field stays in a `static`, because the Host writes into it between two frames. A `TextBuffer` that only holds text to show is a field of the `App` like any other.
 /// Defines `nak_render` and the panic handler, so a guest binary calls it exactly once.
-/// Takes `stack_size`, `frame_arena_size` and `heap_size` in bytes (defaults 256 KB, 1 MB and 1 MB), the Frame Arena holds at most 16 MB (about 299,000 elements), and `nak-pack` rounds each size up to a 4 KB page.
+/// Takes `stack_size`, `frame_arena_size` and `heap_size` in bytes as its last arguments (defaults 256 KB, 1 MB and 1 MB), the Frame Arena holds at most 16 MB (about 299,000 elements), and `nak-pack` rounds each size up to a 4 KB page.
 /// The stack holds at most 4 MB and the heap at most 64 MB. `app_version` is a `u32` written into the header of the `.nak`, 1 by default.
 /// A panic stops the guest with `GuestPanic`, and the View keeps its last frame under a banner with the trap.
 #[macro_export]
 macro_rules! nak_main {
-    ($render:path $(, $field:ident = $value:expr)* $(,)?) => {
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn nak_render(ctx: *mut $crate::FrameContext) {
-            // @SAFETY the Host calls nak_render once per frame with a0 pointing at the FrameContext it wrote at frame_arena_offset
-            unsafe { $crate::run_frame(ctx, $render) }
-        }
-
+    (@runtime $($field:ident = $value:expr),*) => {
         #[panic_handler]
         fn nak_panic(_: &core::panic::PanicInfo) -> ! {
             // @SAFETY unimp only raises an illegal instruction trap that the Host reports as GuestPanic
@@ -496,6 +598,27 @@ macro_rules! nak_main {
                 ..$crate::create_default_manifest($crate::calculate_app_id(env!("CARGO_PKG_NAME")))
             };
         };
+    };
+    ($render:path, state: $state:ty = $init:expr $(, $field:ident = $value:expr)* $(,)?) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn nak_render(ctx: *mut $crate::FrameContext) {
+            static mut NAK_STATE: $state = $init;
+            // @SAFETY the guest runs on one thread and safe code cannot call the unsafe nak_render, so this is the one reference to NAK_STATE while render runs
+            let state = unsafe { &mut *(&raw mut NAK_STATE) };
+            // @SAFETY the Host calls nak_render once per frame with a0 pointing at the FrameContext it wrote at frame_arena_offset
+            unsafe { $crate::run_frame(ctx, |ui, frame| $render(ui, frame, state)) }
+        }
+
+        $crate::nak_main!(@runtime $($field = $value),*);
+    };
+    ($render:path $(, $field:ident = $value:expr)* $(,)?) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn nak_render(ctx: *mut $crate::FrameContext) {
+            // @SAFETY the Host calls nak_render once per frame with a0 pointing at the FrameContext it wrote at frame_arena_offset
+            unsafe { $crate::run_frame(ctx, $render) }
+        }
+
+        $crate::nak_main!(@runtime $($field = $value),*);
     };
 }
 

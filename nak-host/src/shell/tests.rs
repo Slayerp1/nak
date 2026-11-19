@@ -1547,7 +1547,7 @@ fn the_address_keeps_its_scroll_when_the_caret_moves_inside_it_and_shows_the_tex
     assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::Default);
 }
 
-// Catches a composition that misses the field, reaches the guest before its commit or leaves the IME window at the old caret, committed text that misses the guest buffer or FRAME_INPUT_TEXT_EDITED, a host copy that keeps the text a guest cleared on submit, a key right after Enter that joins the submitted text, a Tab or a blur that drops an edit the guest has not seen, a Tab to the wrong field, and a focus request the shell ignores.
+// Catches a composition that misses the field, reaches the guest before its commit or leaves the IME window at the old caret, committed text that misses the guest buffer or FRAME_INPUT_TEXT_EDITED, a host copy that keeps the text a guest cleared on submit, a key right after Enter that joins the submitted text, a Tab or a blur that drops an edit the guest has not seen, a Tab to the wrong field or one that leaves the text of the next field unselected, and a focus request the shell ignores or that selects the text so typing replaces it.
 #[test]
 fn showcase_fields_hand_every_edit_and_enter_to_the_guest_before_the_focus_moves() {
     let files = GuestFiles::write("text_field", 1);
@@ -1593,6 +1593,11 @@ fn showcase_fields_hand_every_edit_and_enter_to_the_guest_before_the_focus_moves
     click_view_element(&mut shell, &mut buffers, FOCUS_FIELD);
     let focused = shell.get_view(0).input.field_edit.as_ref();
     assert_eq!(focused.map(|field| field.id), Some(first));
+    let edit = read_field_edit(&shell);
+    assert_eq!((edit.get_caret(), edit.get_selected_text()), (2, None));
+
+    shell.apply_field_key(&Key::Named(NamedKey::Tab), false);
+    assert_eq!(read_field_edit(&shell).get_selected_text(), Some("z"));
 }
 
 // Catches line breaks that miss the guest buffer of a text area, an Enter that submits in place of a new line, moves up and down that drift left over a short line, Home and End that leave the line, and a wheel over an overflowing area that scrolls the page.

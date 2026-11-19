@@ -8,8 +8,8 @@ use crate::atlas::BakedAtlas;
 use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
 use crate::view::{BarReveal, Guest, View};
 use nak_abi::{
-    ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SETTINGS,
-    ICON_SPLIT,
+    ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
+    ICON_SETTINGS, ICON_SPLIT,
 };
 use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ICON_FONT_SIZE, PILL_FONT_SIZE,
@@ -54,7 +54,6 @@ const BAR_GAP: u16 = 4;
 const TAB_ROW_BUTTONS: u32 = 6;
 const TAB_ROW_GAPS: u32 = 7;
 const PILL_MAX_WIDTH: u32 = 220;
-const NEW_TAB_FONT_PX: u16 = 24;
 const BANNER_GAP: u16 = 8;
 const DIVIDER_BAND_PX: u16 = 8;
 const DIVIDER_LINE_PX: u16 = 2;
@@ -124,12 +123,7 @@ pub(super) fn write_window_bar(
                 );
             }
         });
-        let new_tab = ui
-            .style_button(NEW_TAB, Variant::Ghost)
-            .w(BUTTON_HEIGHT)
-            .pad(0)
-            .font(NEW_TAB_FONT_PX);
-        ui.text(new_tab, "+");
+        ui.icon_button(NEW_TAB, ICON_PLUS);
         ui.element(Style::new().expand_w());
         if has_capture {
             ui.badge(CAPTURE_HINT, Tone::Info);

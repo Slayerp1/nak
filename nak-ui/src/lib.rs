@@ -41,17 +41,19 @@ use nak_abi::{
     EXT_HOVER_PAINT, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
     EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
     EXT_SIZING_BLOCK_WORDS, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
-    FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD,
-    ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW,
-    LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, MAX_EXT_RECORD_WORDS, TextBufferRef,
-    UiElement, count_ext_record_words,
+    FrameContext, ICON_CHECK, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS,
+    ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, LAYOUT_COL,
+    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
+    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP,
+    MAX_EXT_RECORD_WORDS, TextBufferRef, UiElement, count_ext_record_words,
 };
 
 /// The font size of `Ui::badge`, in pixels.
-pub const BADGE_FONT_SIZE: u16 = 14;
+pub const BADGE_FONT_SIZE: u16 = 16;
 /// The left and the right padding of `Ui::badge`, in pixels.
 pub const BADGE_PADDING_X: u16 = 8;
+/// The font size of the label of `Ui::button` and of `Ui::style_button`, in pixels.
+pub const BUTTON_FONT_SIZE: u16 = 16;
 /// The height of `Ui::button`, `Ui::icon_button`, `Ui::selectable_pill`, `Ui::tab_pill` and `Ui::text_field`, in pixels. An icon button is as wide as it is tall.
 pub const BUTTON_HEIGHT: u16 = 32;
 /// The alpha out of 255 that a disabled button or toggle draws its colors with.
@@ -62,14 +64,24 @@ pub const ICON_FONT_SIZE: u16 = 20;
 pub const KV_FONT_SIZE: u16 = 16;
 /// The font size of the label of `Ui::tab_pill`, in pixels.
 pub const PILL_FONT_SIZE: u16 = 16;
+/// The padding of `Ui::style_pill_group` and the room between two of its pills, in pixels.
+pub const PILL_GROUP_SPACING: u16 = 3;
 /// The narrowest `Ui::tab_pill` in pixels, its padding and its close button.
 pub const PILL_MIN_WIDTH: u16 = 2 * PILL_PADDING + PILL_CLOSE_SIZE;
 /// The color the Host paints behind selected text, `0xRRGGBBAA`.
 pub const SELECTION_COLOR: u32 = with_alpha(MOCHA_BLUE, SELECTION_ALPHA);
+/// The height of the switch of `Ui::toggle`, in pixels.
+pub const TOGGLE_HEIGHT: u16 = 22;
+/// The width of the switch of `Ui::toggle`, in pixels.
+pub const TOGGLE_WIDTH: u16 = 40;
 /// The most decimal digits of a `u32`, the room a sink needs for a number.
 pub const U32_DIGITS: usize = 10;
 const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
+const BADGE_HEIGHT: u16 = 26;
+const CHECKBOX_SIZE: u16 = 18;
+const CHECKBOX_RADIUS: u16 = 4;
+const CHECK_MARK_FONT_SIZE: u16 = 16;
 const TEXT_FIELD_PADDING: u16 = 10;
 const TEXT_FIELD_FONT_SIZE: u16 = 16;
 const TEXT_AREA_PADDING_Y: u16 = 6;
@@ -88,7 +100,6 @@ const PILL_CLOSE_SIZE: u16 = 24;
 const PILL_CLOSE_FONT_SIZE: u16 = 14;
 const SELECTABLE_PILL_PADDING_X: u16 = 14;
 const SELECTABLE_PILL_RADIUS: u16 = 7;
-const PILL_GROUP_SPACING: u16 = 3;
 const PILL_GROUP_RADIUS: u16 = 10;
 const SELECTION_ALPHA: u8 = 0x55;
 const PANEL_RADIUS: u16 = 8;
@@ -124,7 +135,7 @@ const BUTTON_STYLE: Style = Style::new()
     .no_select()
     .h(BUTTON_HEIGHT)
     .pad_xy(12, 0)
-    .font(14)
+    .font(BUTTON_FONT_SIZE)
     .radius(6);
 const _: () = assert!(size_of::<Style>() == size_of::<UiElement>());
 
@@ -198,9 +209,9 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element)
     }
 
-    /// Writes an element that shows `text`, a `&str`, a `u32`, a `format_args!` or a tuple of two to four parts such as `("clicks ", clicks)`.
+    /// Writes an element that shows `text`, a `&str`, a `char`, a `u32`, an `i32`, a `format_args!` or a tuple of two to four parts such as `("clicks ", clicks)`.
     /// In a guest a `&str` is written as its address and has to live until `render()` returns. A string literal or a `static` lives long enough. A `&str` into a local array fails the frame with `TextSliceOutOfBounds`, because the Host reads no text on the stack, and `text_copy` takes that text.
-    /// A number, a `format_args!` and every part of a tuple are copied into the Frame Arena, a `&str` from the stack included.
+    /// A `char`, a number, a `format_args!` and every part of a tuple are copied into the Frame Arena, a `&str` from the stack included.
     /// A buffer in `.data`, `.bss` or the heap passed to two `text` calls in one frame shows its last contents in both elements, because the Host reads the bytes after `render()` returns.
     /// The Host draws printable ASCII, Greek and the `ICON_*` characters. Any other character draws as an empty box.
     #[inline]
@@ -213,6 +224,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Like `text`, with a copy of `text` written into the Frame Arena, so `text` may live on the stack or change later in the frame. Each call copies the bytes again.
+    /// A buffer in `.data`, `.bss` or the heap that `render` writes again after this element goes through `text_copy`, because `text` points at the buffer and the Host reads it after `render()` returns.
     pub fn text_copy(&mut self, style: impl IntoStyle, text: &str) -> Response {
         let mut element = self.build_element(style);
         if !text.is_empty() && !self.overflow && !self.sink.write_text_copy(&mut element, text) {
@@ -225,6 +237,8 @@ impl<S: ElementSink> Ui<S> {
     /// Premultiplied means each color channel is already multiplied by the alpha, unlike the straight alpha of a `Style` color.
     /// In a guest the slice is written as its address and has to live until `render()` returns, so it lives in `.rodata`, `.data`, `.bss` or the heap, because the Host reads no slice on the stack.
     /// A slice of another length, or a `width` or `height` of 0, fails the frame with `InvalidRgbaBuffer`. The pixels of all the pictures of one frame add up to at most 16 MB, and more fails the frame with `RgbaScratchOverflow`.
+    /// The Host copies the pixels when `render()` returns and draws that copy until the next `render()`, so a buffer changed in place shows the change from the next frame on.
+    /// The pictures of all the Views of a window share 2 MB of the atlas when the window is drawn, 524,288 pixels such as a chart of 1,747 by 300. A picture past that room is not drawn, and only the `dropped` row of DevTools shows it.
     pub fn rgba_buffer(
         &mut self,
         style: impl IntoStyle,
@@ -261,8 +275,8 @@ impl<S: ElementSink> Ui<S> {
         Style { element, ext: () }.ext(ext_idx)
     }
 
-    /// Writes a button with `label` in the colors of `variant`, 32 pixels tall. An `id` of 0 writes a disabled button. `label` lives until `render()` returns, as in `text`.
-    pub fn button(&mut self, id: u64, label: &str, variant: Variant) -> Response {
+    /// Writes a button `BUTTON_HEIGHT` pixels tall with `label` at `BUTTON_FONT_SIZE` pixels in the colors of `variant`. An `id` of 0 writes a disabled button. `label` is any `TextSource`, as in `text`.
+    pub fn button(&mut self, id: u64, label: impl TextSource, variant: Variant) -> Response {
         let style = self.style_button(id, variant);
         self.text(style, label)
     }
@@ -408,38 +422,15 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a small rounded label in the color of `tone` over a faint fill of that color.
-    pub fn badge(&mut self, label: &str, tone: Tone) {
+    /// A badge has no id and takes no press. A badge that does is `ui.text(ui.style_badge(tone).id(id), label)`.
+    pub fn badge(&mut self, label: impl TextSource, tone: Tone) {
         self.text(self.style_badge(tone), label);
     }
 
     /// Writes a row as wide as its parent with `text` over a fill of the color of `tone`, a warning icon first for `Tone::Warning` and `Tone::Danger`, and the elements `actions` writes at its end.
-    pub fn banner(&mut self, tone: Tone, text: &str, actions: impl FnOnce(&mut Self)) {
-        let theme = self.theme;
-        let color = theme.pick_tone_color(tone);
-        let banner = Style::new()
-            .row()
-            .center_cross()
-            .expand_w()
-            .pad_xy(12, 8)
-            .gap(10)
-            .radius(PANEL_RADIUS)
-            .bg(blend_opaque(theme.surface, color, TONE_FILL_ALPHA))
-            .border(color, 1)
-            .shadow(8)
-            .id(BANNER_PANEL);
-        self.container(banner, |ui| {
-            if matches!(tone, Tone::Warning | Tone::Danger) {
-                let icon_style = Style::new().font(ICON_FONT_SIZE).text_color(color);
-                ui.text(icon_style, pick_icon_text(ICON_WARNING));
-            }
-            let message_style = Style::new()
-                .expand_w()
-                .wrap()
-                .font(16)
-                .text_color(theme.text);
-            ui.text(message_style, text);
-            actions(ui);
-        });
+    pub fn banner(&mut self, tone: Tone, text: impl TextSource, actions: impl FnOnce(&mut Self)) {
+        let message = self.write_label(text);
+        self.write_banner(tone, message, actions);
     }
 
     /// Writes a line one pixel tall in `Theme::border` across the width of a column.
@@ -477,53 +468,21 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a switch, on when `on`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips its state on `clicked`. An `id` of 0 writes a disabled toggle.
-    pub fn toggle(&mut self, id: u64, label: &str, on: bool) -> Response {
-        let theme = self.theme;
-        let (row_id, ext_idx, [track_bg, knob_bg, label_color]) = if id == 0 {
-            (DISABLED_ID, 0, pick_disabled_toggle_colors(theme, on))
-        } else {
-            let [track_bg, knob_bg, hover_bg, active_bg] = pick_toggle_colors(theme, on);
-            let slot = if on {
-                TOGGLE_ON_PAINT
-            } else {
-                TOGGLE_OFF_PAINT
-            };
-            let hover = Paint::new().bg(hover_bg);
-            let ext_idx = self.declare_component_paint(slot, hover, Paint::new().bg(active_bg));
-            (id, ext_idx, [track_bg, knob_bg, theme.text])
-        };
-        let row = Style::new()
-            .row()
-            .center_cross()
-            .gap(8)
-            .no_select()
-            .id(row_id);
-        self.container(row, |ui| {
-            let track = Style::new()
-                .w(40)
-                .h(22)
-                .pad(3)
-                .radius(11)
-                .bg(track_bg)
-                .ext(ext_idx);
-            ui.container(track, |ui| {
-                let knob = Style::new()
-                    .overlay()
-                    .anchor_center_y()
-                    .w(16)
-                    .h(16)
-                    .radius(8)
-                    .bg(knob_bg);
-                ui.element(if on { knob.anchor_right() } else { knob });
-            });
-            if !label.is_empty() {
-                ui.text(Style::new().font(16).text_color(label_color), label);
-            }
-        })
+    /// The switch is `TOGGLE_WIDTH` by `TOGGLE_HEIGHT` pixels, and an empty `label` writes the switch with nothing beside it.
+    pub fn toggle(&mut self, id: u64, label: impl TextSource, on: bool) -> Response {
+        let label = self.write_label(label);
+        self.write_toggle(id, label, on)
+    }
+
+    /// Writes a box 18 pixels square, filled and with a check mark when `checked`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips its state on `clicked`. An `id` of 0 writes a disabled checkbox.
+    /// The box takes the colors and the hover of the switch of `toggle`, and an empty `label` writes the box with nothing beside it.
+    pub fn checkbox(&mut self, id: u64, label: impl TextSource, checked: bool) -> Response {
+        let label = self.write_label(label);
+        self.write_checkbox(id, label, checked)
     }
 
     /// Writes one choice of a pill group, in the primary colors when `selected` and as a ghost button otherwise. The pills go inside a container with `style_pill_group`.
-    pub fn selectable_pill(&mut self, id: u64, label: &str, selected: bool) -> Response {
+    pub fn selectable_pill(&mut self, id: u64, label: impl TextSource, selected: bool) -> Response {
         let style = self.style_selectable_pill(id, selected);
         self.text(style, label)
     }
@@ -548,6 +507,7 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
+    /// The `Style` of `button`, `BUTTON_HEIGHT` pixels tall with its text at `BUTTON_FONT_SIZE` pixels.
     /// For a button of another size, `let style = ui.style_button(id, variant).h(24).pad_xy(8, 0).font(12)` and then `ui.text(style, label)`.
     /// The Host paints the hover and the pressed `bg` of the variant, and `.hover(Paint::NONE)` and `.active(Paint::NONE)` remove them from a button with another `bg`.
     /// An `id` of 0 gives a disabled button of the same size in the colors of its variant at `DISABLED_ALPHA`. The Host shows no hover, no pressed paint and no `Pointer` over it, and a press on it clicks nothing, the card around it included.
@@ -590,9 +550,9 @@ impl<S: ElementSink> Ui<S> {
             .center_main()
             .center_cross()
             .no_select()
-            .h(24)
+            .h(BADGE_HEIGHT)
             .pad_xy(BADGE_PADDING_X, 0)
-            .radius(12)
+            .radius(BADGE_HEIGHT / 2)
             .font(BADGE_FONT_SIZE)
             .bg(with_alpha(color, TONE_FILL_ALPHA))
             .border(color, 1)
@@ -608,6 +568,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// The `Style` of the wrapping row that holds the pills of `selectable_pill`.
+    /// It has a padding and a gap of `PILL_GROUP_SPACING` pixels, a border of 1 pixel drawn over the outer pixel of that padding, and corners of radius 10.
     pub fn style_pill_group(&self) -> Style {
         Style::new()
             .row()
@@ -663,6 +624,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// The `Response` of the element `id` in this frame, the one its builder returned. An `id` of 0 gets a `Response` with every flag false.
+    /// It reads the input the frame started with, so it answers the same at the top of `render`, before the element is written, as `ui.respond(FIELD).submitted` does for a text field.
     #[inline]
     pub fn respond(&self, id: u64) -> Response {
         let focused = id != 0 && id == self.focused_id;
@@ -719,6 +681,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// The Host moves the focus to the text input `id` of this frame in the active View, when neither the address bar nor the capture holds the keys. An id that names no text input of the frame moves nothing.
+    /// The caret goes after the last character with nothing selected, so typing adds to the text. Tab into a field selects all of its text.
     pub fn request_focus(&mut self, id: u64) {
         self.requested_focus = id;
     }
@@ -731,6 +694,137 @@ impl<S: ElementSink> Ui<S> {
     /// Ends the frame and hands the sink back.
     pub fn into_sink(self) -> S {
         self.sink
+    }
+
+    // @PERF A component writes its label first and hands its body the place of the text in two words, because a Style of 56 bytes passed to the body took 80 instructions more per toggle in showcase
+    fn write_label(&mut self, label: impl TextSource) -> WrittenText {
+        let mut element = Style::new().element;
+        if !self.overflow && !label.write_into(&mut self.sink, &mut element) {
+            self.overflow = true;
+        }
+        WrittenText {
+            offset: element.text_offset,
+            len: element.text_len,
+        }
+    }
+
+    fn emit_label(&mut self, style: Style, label: WrittenText) -> Response {
+        let mut element = self.build_element(style);
+        element.text_offset = label.offset;
+        element.text_len = label.len;
+        self.emit(element)
+    }
+
+    fn write_banner(&mut self, tone: Tone, message: WrittenText, actions: impl FnOnce(&mut Self)) {
+        let theme = self.theme;
+        let color = theme.pick_tone_color(tone);
+        let banner = Style::new()
+            .row()
+            .center_cross()
+            .expand_w()
+            .pad_xy(12, 8)
+            .gap(10)
+            .radius(PANEL_RADIUS)
+            .bg(blend_opaque(theme.surface, color, TONE_FILL_ALPHA))
+            .border(color, 1)
+            .shadow(8)
+            .id(BANNER_PANEL);
+        self.container(banner, |ui| {
+            if matches!(tone, Tone::Warning | Tone::Danger) {
+                let icon_style = Style::new().font(ICON_FONT_SIZE).text_color(color);
+                ui.text(icon_style, pick_icon_text(ICON_WARNING));
+            }
+            let message_style = Style::new()
+                .expand_w()
+                .wrap()
+                .font(16)
+                .text_color(theme.text);
+            ui.emit_label(message_style, message);
+            actions(ui);
+        });
+    }
+
+    fn write_toggle(&mut self, id: u64, label: WrittenText, on: bool) -> Response {
+        let paint = self.declare_switch_paint(id, on);
+        self.container(paint.row, |ui| {
+            let track = Style::new()
+                .w(TOGGLE_WIDTH)
+                .h(TOGGLE_HEIGHT)
+                .pad(3)
+                .radius(TOGGLE_HEIGHT / 2)
+                .bg(paint.fill)
+                .ext(paint.ext_idx);
+            ui.container(track, |ui| {
+                let knob = Style::new()
+                    .overlay()
+                    .anchor_center_y()
+                    .w(16)
+                    .h(16)
+                    .radius(8)
+                    .bg(paint.mark);
+                ui.element(if on { knob.anchor_right() } else { knob });
+            });
+            if label.len > 0 {
+                ui.emit_label(Style::new().font(16).text_color(paint.label), label);
+            }
+        })
+    }
+
+    fn write_checkbox(&mut self, id: u64, label: WrittenText, checked: bool) -> Response {
+        let paint = self.declare_switch_paint(id, checked);
+        self.container(paint.row, |ui| {
+            let check_box = Style::new()
+                .row()
+                .center_main()
+                .center_cross()
+                .w(CHECKBOX_SIZE)
+                .h(CHECKBOX_SIZE)
+                .radius(CHECKBOX_RADIUS)
+                .bg(paint.fill)
+                .ext(paint.ext_idx);
+            ui.container(check_box, |ui| {
+                if checked {
+                    let mark = Style::new()
+                        .font(CHECK_MARK_FONT_SIZE)
+                        .text_color(paint.mark);
+                    ui.text(mark, pick_icon_text(ICON_CHECK));
+                }
+            });
+            if label.len > 0 {
+                ui.emit_label(Style::new().font(16).text_color(paint.label), label);
+            }
+        })
+    }
+
+    #[inline(always)]
+    fn declare_switch_paint(&mut self, id: u64, on: bool) -> SwitchPaint {
+        let theme = self.theme;
+        let (row_id, ext_idx, [fill, mark, label]) = if id == 0 {
+            (DISABLED_ID, 0, pick_disabled_toggle_colors(theme, on))
+        } else {
+            let [fill, mark, hover_bg, active_bg] = pick_toggle_colors(theme, on);
+            let slot = if on {
+                TOGGLE_ON_PAINT
+            } else {
+                TOGGLE_OFF_PAINT
+            };
+            let hover = Paint::new().bg(hover_bg);
+            let ext_idx = self.declare_component_paint(slot, hover, Paint::new().bg(active_bg));
+            (id, ext_idx, [fill, mark, theme.text])
+        };
+        let row = Style::new()
+            .row()
+            .center_cross()
+            .gap(8)
+            .no_select()
+            .id(row_id);
+        SwitchPaint {
+            row,
+            ext_idx,
+            fill,
+            mark,
+            label,
+        }
     }
 
     fn write_kv_row(&mut self, row: Style, key: &str, value: impl FnOnce(&mut Self)) {
@@ -879,6 +973,11 @@ pub trait ElementSink {
     /// Points `element` at a copy of `parts` joined in order.
     fn write_text_parts(&mut self, element: &mut UiElement, parts: &[TextPart<'_>]) -> bool;
 
+    /// Points `element` at a copy of `character`.
+    fn write_text_char(&mut self, element: &mut UiElement, character: char) -> bool {
+        self.write_text_parts(element, &[TextPart::Char(character)])
+    }
+
     /// Points `element` at `value` in decimal.
     fn write_text_u32(&mut self, element: &mut UiElement, value: u32) -> bool {
         self.write_text_parts(element, &[TextPart::U32(value)])
@@ -900,7 +999,7 @@ pub trait ElementSink {
 /// Implemented by the Host's own sink, whose text inputs hold their text in the frame.
 pub trait HostSink: ElementSink {}
 
-/// What `Ui::text` shows. It is implemented for a reference to anything that is `AsRef<str>`, for `u32`, for the `fmt::Arguments` of `format_args!`, and for tuples of two to four parts that are each a `&str` or a `u32`.
+/// What `Ui::text` shows. It is implemented for a reference to anything that is `AsRef<str>`, for `char`, `u32` and `i32`, for the `fmt::Arguments` of `format_args!`, and for tuples of two to four parts that are each a `&str`, a `char`, a `u32` or an `i32`.
 pub trait TextSource {
     /// Writes the text into `sink` for `element`, and returns false when the sink has no room.
     fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool;
@@ -913,9 +1012,21 @@ impl<T: AsRef<str> + ?Sized> TextSource for &T {
     }
 }
 
+impl TextSource for char {
+    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+        sink.write_text_char(element, self)
+    }
+}
+
 impl TextSource for u32 {
     fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         sink.write_text_u32(element, self)
+    }
+}
+
+impl TextSource for i32 {
+    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+        sink.write_text_parts(element, &[TextPart::I32(self)])
     }
 }
 
@@ -953,8 +1064,12 @@ impl<'a, A: Into<TextPart<'a>>, B: Into<TextPart<'a>>, C: Into<TextPart<'a>>, D:
 pub enum TextPart<'a> {
     /// A string, copied into the frame.
     Str(&'a str),
+    /// A character, copied into the frame.
+    Char(char),
     /// A number, written in decimal.
     U32(u32),
+    /// A number, written in decimal with a `-` when it is negative.
+    I32(i32),
 }
 
 impl<'a> From<&'a str> for TextPart<'a> {
@@ -963,9 +1078,21 @@ impl<'a> From<&'a str> for TextPart<'a> {
     }
 }
 
+impl From<char> for TextPart<'_> {
+    fn from(character: char) -> Self {
+        Self::Char(character)
+    }
+}
+
 impl From<u32> for TextPart<'_> {
     fn from(value: u32) -> Self {
         Self::U32(value)
+    }
+}
+
+impl From<i32> for TextPart<'_> {
+    fn from(value: i32) -> Self {
+        Self::I32(value)
     }
 }
 
@@ -1038,6 +1165,7 @@ impl<E: Copy> Style<E> {
     }
 
     /// Shares the width left in a row equally with the other `expand_w` children. Fills the width of a column, and an overlay fills the width of its parent. A width set with `w` is the smallest the element gets.
+    /// A wrapping text with `expand_w` adds no width to its parent and takes the width the parent has.
     /// A wrapping row breaks its lines at the `w`, the `min_w` or the content width of each child. A wrapping text or a text field with no `w` and no `min_w` takes a whole line, up to its `max_w`. The width left on each line goes to its `expand_w` children.
     /// In a masonry a child with `w` or `min_w` fills its column.
     pub const fn expand_w(mut self) -> Self {
@@ -1100,6 +1228,7 @@ impl<E: Copy> Style<E> {
     }
 
     /// Sets the width in pixels, padding and border included, and clears `w_permille`. A width of 0 lets the content set it.
+    /// The element keeps this width also in a parent narrower than it, and the part past the parent is cut off.
     pub const fn w(mut self, px: u16) -> Self {
         self.element.width = px;
         self.element.layout_flags &= !LAYOUT_WIDTH_PERMILLE;
@@ -1107,6 +1236,7 @@ impl<E: Copy> Style<E> {
     }
 
     /// Sets the width in thousandths of the inner width of the parent, and a value above 1000 counts as 1000. In a parent with no width and no `expand_w`, it is a share of the width the other children give that parent.
+    /// The element keeps that share with `expand_w` too, which gives it none of the width left in a row.
     pub const fn w_permille(mut self, permille: u16) -> Self {
         self.element.width = permille;
         self.element.layout_flags |= LAYOUT_WIDTH_PERMILLE;
@@ -1138,6 +1268,7 @@ impl<E: Copy> Style<E> {
     }
 
     /// Sets the font size of the text in pixels. The Host draws the baked size nearest it, 12, 14, 16, 20 or 24, with a tie going to the larger size, so 18 draws at 20 and 0 draws at 12.
+    /// A line of text is 15, 17, 19, 24 and 29 pixels tall at those five sizes.
     pub const fn font(mut self, px: u16) -> Self {
         self.element.font_size = px;
         self
@@ -1150,6 +1281,7 @@ impl<E: Copy> Style<E> {
     }
 
     /// Sets the color and the width in pixels of a border drawn inside the edge of the element.
+    /// The border takes no room. It is drawn over the outer pixels of the padding, so `pad(8)` with a border of 1 pixel leaves 7 pixels between the border and the content.
     pub const fn border(mut self, rgba: u32, px: u8) -> Self {
         self.element.border_color = rgba;
         self.element.border_width = px;
@@ -1181,77 +1313,39 @@ impl<E: Copy> Style<E> {
     }
 }
 
-// Stable Rust has no const trait methods (`const_trait_impl`), so a const fn cannot call a method of `E`, and the six builders of the record are written for `Style<Ext>` and again for `Style`
-impl Style<Ext> {
-    /// Like `Style::hover`.
-    pub const fn hover(mut self, paint: Paint) -> Self {
-        self.ext.hover = Some(paint);
-        self
-    }
-
-    /// Like `Style::active`.
-    pub const fn active(mut self, paint: Paint) -> Self {
-        self.ext.active = Some(paint);
-        self
-    }
-
-    /// Like `Style::min_w`.
-    pub const fn min_w(mut self, px: u16) -> Self {
-        self.ext.min_w = px;
-        self
-    }
-
-    /// Like `Style::max_w`.
-    pub const fn max_w(mut self, px: u16) -> Self {
-        self.ext.max_w = px;
-        self
-    }
-
-    /// Like `Style::min_h`.
-    pub const fn min_h(mut self, px: u16) -> Self {
-        self.ext.min_h = px;
-        self
-    }
-
-    /// Like `Style::max_h`.
-    pub const fn max_h(mut self, px: u16) -> Self {
-        self.ext.max_h = px;
-        self
-    }
-}
-
 impl Style {
     /// The Host paints `paint` while the element with an id under the pointer is this element or lies inside it, and an element with no id follows its nearest ancestor with an id. Each call sets its own part of the record, the last call for a part wins, what the `Style` already names (from `style_button` or `bake`) stays, and `Paint::NONE` removes the hover.
     pub const fn hover(self, paint: Paint) -> Style<Ext> {
-        self.to_ext_style().hover(paint)
+        self.to_ext().hover(paint)
     }
 
     /// The Host paints `paint` over the hover paint while the element is hovered and the element under the pointer is the one pressed, and shows the `Pointer` over it. What the `Style` already names stays, and `Paint::NONE` removes the pressed paint and the `Pointer` with it.
     pub const fn active(self, paint: Paint) -> Style<Ext> {
-        self.to_ext_style().active(paint)
+        self.to_ext().active(paint)
     }
 
     /// The Host makes the element at least `px` wide, also where its parent is narrower or its `max_w` is smaller. A bound of 0 keeps the bound the `Style` already names. A style with bounds for the elements of a loop is baked once before the loop with `Ui::bake`.
     pub const fn min_w(self, px: u16) -> Style<Ext> {
-        self.to_ext_style().min_w(px)
+        self.to_ext().min_w(px)
     }
 
     /// The Host makes the element at most `px` wide, also when it expands or its content is wider, and its `min_w` wins where it is larger. In a row, and on each line of a wrapping row, the width a capped child leaves goes to the other expanding children. `center_main` centers what none of them takes. A bound of 0 keeps the bound the `Style` already names. A style with bounds for the elements of a loop is baked once before the loop with `Ui::bake`.
     pub const fn max_w(self, px: u16) -> Style<Ext> {
-        self.to_ext_style().max_w(px)
+        self.to_ext().max_w(px)
     }
 
     /// The Host makes the element at least `px` tall, also where its parent is shorter or its `max_h` is smaller. A bound of 0 keeps the bound the `Style` already names. A style with bounds for the elements of a loop is baked once before the loop with `Ui::bake`.
     pub const fn min_h(self, px: u16) -> Style<Ext> {
-        self.to_ext_style().min_h(px)
+        self.to_ext().min_h(px)
     }
 
     /// The Host makes the element at most `px` tall, also when it expands or its content is taller, and its `min_h` wins where it is larger. In a column the height a capped child leaves goes to the other expanding children, and `center_main` centers what none of them takes. A bound of 0 keeps the bound the `Style` already names. A style with bounds for the elements of a loop is baked once before the loop with `Ui::bake`.
     pub const fn max_h(self, px: u16) -> Style<Ext> {
-        self.to_ext_style().max_h(px)
+        self.to_ext().max_h(px)
     }
 
-    const fn to_ext_style(self) -> Style<Ext> {
+    /// This style as a `Style<Ext>` with no paint and no bound, so the two arms of an `if` that sets `min_w` in one arm have one type. A guest that holds a `&mut Ui` turns a `Style<Ext>` into a `Style` with `Ui::bake`.
+    pub const fn to_ext(self) -> Style<Ext> {
         Style {
             element: self.element,
             ext: Ext {
@@ -1267,6 +1361,45 @@ impl Style {
 
     const fn ext(mut self, ext_idx: u32) -> Self {
         self.element.set_ext_idx(ext_idx);
+        self
+    }
+}
+
+// Stable Rust has no const trait methods (`const_trait_impl`), so a const fn cannot call a method of `E`, and the six builders of the record are written for `Style<Ext>` and again for `Style`
+impl Style<Ext> {
+    /// Like the `hover` of `Style` above, on a style that already carries a record.
+    pub const fn hover(mut self, paint: Paint) -> Self {
+        self.ext.hover = Some(paint);
+        self
+    }
+
+    /// Like the `active` of `Style` above, on a style that already carries a record.
+    pub const fn active(mut self, paint: Paint) -> Self {
+        self.ext.active = Some(paint);
+        self
+    }
+
+    /// Like the `min_w` of `Style` above, on a style that already carries a record.
+    pub const fn min_w(mut self, px: u16) -> Self {
+        self.ext.min_w = px;
+        self
+    }
+
+    /// Like the `max_w` of `Style` above, on a style that already carries a record.
+    pub const fn max_w(mut self, px: u16) -> Self {
+        self.ext.max_w = px;
+        self
+    }
+
+    /// Like the `min_h` of `Style` above, on a style that already carries a record.
+    pub const fn min_h(mut self, px: u16) -> Self {
+        self.ext.min_h = px;
+        self
+    }
+
+    /// Like the `max_h` of `Style` above, on a style that already carries a record.
+    pub const fn max_h(mut self, px: u16) -> Self {
+        self.ext.max_h = px;
         self
     }
 }
@@ -1513,6 +1646,19 @@ pub const fn blend_opaque(base: u32, tint: u32, alpha: u8) -> u32 {
     blended
 }
 
+/// `rgba` with straight alpha, such as a color of `Theme`, as the premultiplied pixel `Ui::rgba_buffer` takes, each color channel multiplied by the alpha and rounded.
+pub const fn premultiply(rgba: u32) -> u32 {
+    let alpha = rgba & 0xFF;
+    let mut premultiplied = alpha;
+    let mut shift = 8;
+    while shift < 32 {
+        let channel = (rgba >> shift) & 0xFF;
+        premultiplied |= ((channel * alpha + 127) / 255) << shift;
+        shift += 8;
+    }
+    premultiplied
+}
+
 /// The width in pixels `Ui::tab_pill` leaves for its label in a tab `width` pixels wide.
 pub const fn calculate_pill_label_width(width: u16, active: bool, has_dot: bool) -> u16 {
     let mut taken = 2 * PILL_PADDING;
@@ -1537,6 +1683,9 @@ pub const fn pick_icon_text(icon: char) -> &'static str {
         ICON_NEW_VIEW => "\u{E006}",
         ICON_SETTINGS => "\u{E007}",
         ICON_LICENSES => "\u{E008}",
+        ICON_MINUS => "\u{E009}",
+        ICON_PLUS => "\u{E00A}",
+        ICON_CHECK => "\u{E00B}",
         _ => "",
     }
 }
@@ -1557,6 +1706,22 @@ pub fn find_ext_idx(table: &[u32], record: &[u32]) -> u32 {
         start += count_ext_record_words(candidate[0]);
     }
     0
+}
+
+#[derive(Copy, Clone)]
+struct WrittenText {
+    offset: u32,
+    len: u32,
+}
+
+/// The row, the colors and the hover record of a toggle or a checkbox in one state, `fill` for the track or the box and `mark` for the knob or the check mark.
+#[derive(Copy, Clone)]
+struct SwitchPaint {
+    row: Style,
+    ext_idx: u32,
+    fill: u32,
+    mark: u32,
+    label: u32,
 }
 
 /// The record a `Style<Ext>` names once merged with the record of its base, with a `len` of 0 when no component is left.

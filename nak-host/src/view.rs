@@ -380,7 +380,7 @@ impl View {
                 || field.is_some_and(|field| field.pending_flags != 0))
     }
 
-    /// Gives the focus to the text input `id` of the last frame with all of its text selected, and takes it away when the frame has no such field or the View is not running.
+    /// Gives the focus to the text input `id` of the last frame with all of its text selected, as Tab does, and takes it away when the frame has no such field or the View is not running.
     pub fn focus_field(&mut self, id: u64) {
         let is_running = self.is_running();
         let solver = &self.solver;
@@ -393,6 +393,14 @@ impl View {
                 pending_flags: 0,
             }
         });
+    }
+
+    /// Puts the caret of the field with focus after its last character with nothing selected, so text typed after a `request_focus` of the guest goes to the end of the field.
+    pub fn place_field_caret_at_end(&mut self) {
+        if let Some(field) = self.input.field_edit.as_mut() {
+            let end = field.edit.get_text().len();
+            field.edit.place_caret(end, false);
+        }
     }
 
     /// Moves the caret of the field with focus `step` lines, at `x` inside the line, at the x it kept, or at the x of the caret.

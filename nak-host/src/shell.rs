@@ -1112,8 +1112,8 @@ impl Shell {
             && !had_unsent_input
             && matches!(self.mode, Mode::Idle | Mode::Dragging(_))
             && self.shell_selection.is_none();
-        if requested_focus != 0 && takes_focus {
-            self.focus_field(index, requested_focus);
+        if requested_focus != 0 && takes_focus && self.focus_field(index, requested_focus) {
+            self.get_view_mut(index).place_field_caret_at_end();
         }
         if is_active {
             self.devtools.record_guest_timings(&timings);
@@ -2149,13 +2149,14 @@ impl Shell {
         }
     }
 
-    fn focus_field(&mut self, index: usize, id: u64) {
+    fn focus_field(&mut self, index: usize, id: u64) -> bool {
         let field = self.get_view(index).input.field_edit.as_ref();
         if field.map_or(0, |field| field.id) == id {
-            return;
+            return false;
         }
         self.flush_field_input(index);
         self.get_view_mut(index).focus_field(id);
+        true
     }
 
     // @INVARIANT A blur or an Enter never lets a later key mix into input the guest has not seen, so the pending edit or Enter reaches the guest in one render first
@@ -2217,7 +2218,9 @@ impl Shell {
                 field.pending_flags |= FRAME_INPUT_TEXT_SUBMITTED;
                 self.flush_field_input(index);
             }
-            Key::Named(NamedKey::Escape) => self.focus_field(index, 0),
+            Key::Named(NamedKey::Escape) => {
+                self.focus_field(index, 0);
+            }
             Key::Named(NamedKey::Tab) if !is_shortcut => {
                 let id = field.id;
                 self.wait_for_job_out(index);

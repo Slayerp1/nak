@@ -1,11 +1,10 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{AtomicU32, Ordering};
-
 use nak_sdk::{
-    FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SPLIT,
-    ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, id, item_id, nak_main,
+    FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS,
+    ICON_RELOAD, ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, id,
+    item_id, nak_main, pick_icon_text,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -32,6 +31,7 @@ const HOVER_CARD: u64 = id("hover_card");
 const CARD_BUTTON: u64 = id("card_button");
 const WARNING_TOGGLE: u64 = id("warning_toggle");
 const DANGER_TOGGLE: u64 = id("danger_toggle");
+const CHECKBOX: u64 = id("checkbox");
 const DISMISS_WARNING: u64 = id("dismiss_warning");
 const DISMISS_DANGER: u64 = id("dismiss_danger");
 const ANIMATE: u64 = id("animate");
@@ -44,6 +44,7 @@ const FIELD_ID_NAME: &str = "field";
 const FOCUS_FIELD: u64 = id("focus_field");
 const SENT: u64 = id("sent");
 const FIELD_BYTES: usize = 64;
+const FIELD_COUNT: usize = 2;
 const NOTES: u64 = id("notes");
 const NOTES_BYTES: usize = 1024 * 1024;
 const NOTES_HEIGHT: u16 = 96;
@@ -95,81 +96,72 @@ const PICTURE_GREEN: u32 = 0x60;
 const OPAQUE_ALPHA: u32 = 0xFF;
 
 static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
-static FIELDS: [TextBuffer<FIELD_BYTES>; 2] = [TextBuffer::new(), TextBuffer::new()];
-static SENT_TEXT: TextBuffer<FIELD_BYTES> = TextBuffer::new();
+static FIELDS: [TextBuffer<FIELD_BYTES>; FIELD_COUNT] = [const { TextBuffer::new() }; FIELD_COUNT];
 static NOTES_TEXT: TextBuffer<NOTES_BYTES> = TextBuffer::new();
-static SECTION: AtomicU32 = AtomicU32::new(ALL);
-static CLICKS: AtomicU32 = AtomicU32::new(0);
-static WARNING_ON: AtomicU32 = AtomicU32::new(0);
-static DANGER_ON: AtomicU32 = AtomicU32::new(0);
-static PERMILLE: AtomicU32 = AtomicU32::new(400);
-static ANIMATE_ON: AtomicU32 = AtomicU32::new(0);
-static LAST_ANIMATION_TICK: AtomicU32 = AtomicU32::new(0);
-static MODAL_OPEN: AtomicU32 = AtomicU32::new(0);
 
-fn render(ui: &mut Ui, ctx: &FrameContext) {
+struct App {
+    section: u32,
+    clicks: u32,
+    warning_on: bool,
+    danger_on: bool,
+    checked: bool,
+    permille: u32,
+    animate_on: bool,
+    last_animation_tick: u32,
+    modal_open: bool,
+    sent: TextBuffer<FIELD_BYTES>,
+}
+
+fn render(ui: &mut Ui, ctx: &FrameContext, app: &mut App) {
     let tick = (ctx.timestamp_us / ANIMATION_STEP_US) as u32;
-    apply_click(ctx.clicked_id, tick);
-    let section = SECTION.load(Ordering::Relaxed);
+    apply_click(app, ctx.clicked_id, tick);
+    let section = app.section;
     let root = Style::new().col().bg(ui.theme.bg);
     ui.container(root, |ui| {
         let page = Style::new().col().expand_w().pad(16).gap(12);
         ui.container(page, |ui| {
             write_bar(ui, section);
             if is_shown(section, CONTROLS) {
-                write_controls(ui);
+                write_controls(ui, app);
             }
             if is_shown(section, TELEMETRY) {
-                write_telemetry(ui, tick);
+                write_telemetry(ui, app, tick);
             }
             if is_shown(section, MASONRY) {
                 write_masonry(ui);
                 write_picture(ui);
             }
         });
-        if MODAL_OPEN.load(Ordering::Relaxed) != 0 {
+        if app.modal_open {
             write_modal(ui);
         }
     });
 }
 
-fn apply_click(clicked_id: u64, tick: u32) {
+fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
     match clicked_id {
-        PRIMARY | SECONDARY | GHOST | CARD_BUTTON => {
-            CLICKS.store(CLICKS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
-        }
-        WARNING_TOGGLE => flip(&WARNING_ON),
-        DANGER_TOGGLE => flip(&DANGER_ON),
+        PRIMARY | SECONDARY | GHOST | CARD_BUTTON => app.clicks += 1,
+        WARNING_TOGGLE => app.warning_on = !app.warning_on,
+        DANGER_TOGGLE => app.danger_on = !app.danger_on,
+        CHECKBOX => app.checked = !app.checked,
         ANIMATE => {
-            flip(&ANIMATE_ON);
-            LAST_ANIMATION_TICK.store(tick, Ordering::Relaxed);
+            app.animate_on = !app.animate_on;
+            app.last_animation_tick = tick;
         }
-        DISMISS_WARNING => WARNING_ON.store(0, Ordering::Relaxed),
-        DISMISS_DANGER => DANGER_ON.store(0, Ordering::Relaxed),
-        LESS => {
-            let permille = PERMILLE
-                .load(Ordering::Relaxed)
-                .saturating_sub(PERMILLE_STEP);
-            PERMILLE.store(permille, Ordering::Relaxed);
-        }
-        MORE => {
-            let permille = (PERMILLE.load(Ordering::Relaxed) + PERMILLE_STEP).min(PERMILLE_MAX);
-            PERMILLE.store(permille, Ordering::Relaxed);
-        }
-        OPEN_MODAL => MODAL_OPEN.store(1, Ordering::Relaxed),
-        CLOSE_MODAL | MODAL_BACKDROP => MODAL_OPEN.store(0, Ordering::Relaxed),
+        DISMISS_WARNING => app.warning_on = false,
+        DISMISS_DANGER => app.danger_on = false,
+        LESS => app.permille = app.permille.saturating_sub(PERMILLE_STEP),
+        MORE => app.permille = (app.permille + PERMILLE_STEP).min(PERMILLE_MAX),
+        OPEN_MODAL => app.modal_open = true,
+        CLOSE_MODAL | MODAL_BACKDROP => app.modal_open = false,
         _ => {
             for index in 0..SECTION_LABELS.len() as u32 {
                 if clicked_id == item_id(SECTION_ID_NAME, index) {
-                    SECTION.store(index, Ordering::Relaxed);
+                    app.section = index;
                 }
             }
         }
     }
-}
-
-fn flip(flag: &AtomicU32) {
-    flag.store(1 - flag.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
 fn is_shown(section: u32, wanted: u32) -> bool {
@@ -191,7 +183,7 @@ fn write_bar(ui: &mut Ui, section: u32) {
     });
 }
 
-fn write_controls(ui: &mut Ui) {
+fn write_controls(ui: &mut Ui, app: &App) {
     ui.container(Style::new().row().center_cross().gap(8), |ui| {
         ui.button(PRIMARY, "Primary", Variant::Primary);
         ui.button(SECONDARY, "Secondary", Variant::Secondary);
@@ -204,22 +196,21 @@ fn write_controls(ui: &mut Ui) {
         }
     });
     ui.separator();
-    let warning_on = WARNING_ON.load(Ordering::Relaxed) != 0;
-    ui.toggle(WARNING_TOGGLE, "Warning banner", warning_on);
-    if warning_on {
+    ui.toggle(WARNING_TOGGLE, "Warning banner", app.warning_on);
+    if app.warning_on {
         ui.banner(Tone::Warning, "A warning raised by the guest.", |ui| {
             ui.button(DISMISS_WARNING, "Dismiss", Variant::Secondary);
         });
     }
-    let danger_on = DANGER_ON.load(Ordering::Relaxed) != 0;
-    ui.toggle(DANGER_TOGGLE, "Danger banner", danger_on);
-    if danger_on {
+    ui.toggle(DANGER_TOGGLE, "Danger banner", app.danger_on);
+    if app.danger_on {
         ui.banner(Tone::Danger, "A failure reported by the guest.", |ui| {
             ui.button(DISMISS_DANGER, "Dismiss", Variant::Secondary);
         });
     }
+    ui.checkbox(CHECKBOX, "Checkbox", app.checked);
     ui.separator();
-    write_fields(ui);
+    write_fields(ui, &app.sent);
     ui.separator();
     ui.container(Style::new().row().center_cross().gap(8), |ui| {
         ui.badge("Neutral", Tone::Neutral);
@@ -238,14 +229,14 @@ fn write_controls(ui: &mut Ui) {
     });
 }
 
-fn write_fields(ui: &mut Ui) {
+fn write_fields(ui: &mut Ui, sent_text: &TextBuffer<FIELD_BYTES>) {
     let theme = ui.theme;
     ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
         for (index, buffer) in FIELDS.iter().enumerate() {
             let id = item_id(FIELD_ID_NAME, index as u32);
             let field = ui.text_field(id, buffer, "Type and press Enter");
             if field.submitted {
-                buffer.with_str(|text| SENT_TEXT.set(text));
+                buffer.with_str(|text| sent_text.set(text));
                 buffer.clear();
             }
         }
@@ -254,19 +245,19 @@ fn write_fields(ui: &mut Ui) {
         }
     });
     let sent = Style::new().id(SENT).font(14).text_color(theme.text_muted);
-    SENT_TEXT.with_str(|text| ui.text(sent, text));
+    ui.text(sent, sent_text);
     let notes = ui.style_text_area(NOTES).h(NOTES_HEIGHT);
     ui.text_input(notes, &NOTES_TEXT, "Notes, up to 1 MB");
 }
 
-fn write_telemetry(ui: &mut Ui, tick: u32) {
+fn write_telemetry(ui: &mut Ui, app: &mut App, tick: u32) {
     let theme = ui.theme;
-    let animating = ANIMATE_ON.load(Ordering::Relaxed) != 0;
+    let animating = app.animate_on;
     if animating {
         ui.request_redraw();
-        advance_permille(tick);
+        advance_permille(app, tick);
     }
-    let permille = PERMILLE.load(Ordering::Relaxed);
+    let permille = app.permille;
     let tone = if permille < 600 {
         Tone::Success
     } else if permille < 850 {
@@ -276,31 +267,29 @@ fn write_telemetry(ui: &mut Ui, tick: u32) {
     };
     ui.container(Style::new().row().gap(24), |ui| {
         ui.container(Style::new().row().center_cross().gap(8), |ui| {
-            ui.button(LESS, "-", Variant::Secondary);
+            ui.button(LESS, pick_icon_text(ICON_MINUS), Variant::Secondary);
             ui.container(Style::new().col().w(PROGRESS_WIDTH), |ui| {
                 ui.progress_bar(permille as u16, tone);
             });
-            ui.button(MORE, "+", Variant::Secondary);
+            ui.button(MORE, pick_icon_text(ICON_PLUS), Variant::Secondary);
             let value = Style::new().font(14).text_color(theme.text_muted);
             ui.text(value, (permille, " / ", PERMILLE_MAX));
             ui.toggle(ANIMATE, "Animate", animating);
         });
         ui.container(Style::new().col().gap(4), |ui| {
-            ui.kv_row("clicks", CLICKS.load(Ordering::Relaxed));
+            ui.kv_row("clicks", app.clicks);
             let elements = ui.element_count();
             ui.kv_row("elements", elements);
         });
     });
 }
 
-fn advance_permille(tick: u32) {
-    let previous_tick = LAST_ANIMATION_TICK.load(Ordering::Relaxed);
-    LAST_ANIMATION_TICK.store(tick, Ordering::Relaxed);
+fn advance_permille(app: &mut App, tick: u32) {
     let step = tick
-        .wrapping_sub(previous_tick)
+        .wrapping_sub(app.last_animation_tick)
         .min(MAX_ANIMATION_FRAME_STEP);
-    let permille = (PERMILLE.load(Ordering::Relaxed) + step) % (PERMILLE_MAX + 1);
-    PERMILLE.store(permille, Ordering::Relaxed);
+    app.last_animation_tick = tick;
+    app.permille = (app.permille + step) % (PERMILLE_MAX + 1);
 }
 
 fn write_masonry(ui: &mut Ui) {
@@ -362,4 +351,18 @@ struct Card {
     line_count: usize,
 }
 
-nak_main!(render);
+nak_main!(
+    render,
+    state: App = App {
+        section: ALL,
+        clicks: 0,
+        warning_on: false,
+        danger_on: false,
+        checked: false,
+        permille: 400,
+        animate_on: false,
+        last_animation_tick: 0,
+        modal_open: false,
+        sent: TextBuffer::new(),
+    }
+);

@@ -1,4 +1,4 @@
-//! Registers nak for the current user as the opener of `.nak` files and nak links, and reads back whether those entries open this nak, in the Windows registry under HKEY_CURRENT_USER and in XDG desktop entries on Linux, with no administrator rights.
+//! Registers nak for the current user as the opener of `.nak` files and nak links, and reads back whether those entries open this nak, in the Windows registry under HKEY_CURRENT_USER and in XDG desktop entries with hicolor icons on Linux, with no administrator rights.
 //! Every open command it writes puts the file or link after a `--` sentinel, so `parse_options` takes it as the one address of the launch.
 
 use std::env;
@@ -258,10 +258,37 @@ mod os {
     use super::{Registration, compare_registration, read_exe_path};
     use crate::os::files::find_data_home;
 
+    macro_rules! hicolor_icon {
+        ($path:literal) => {
+            (
+                $path,
+                include_bytes!(concat!("../../assets/hicolor/", $path)).as_slice(),
+            )
+        };
+    }
+
     const IGNORES_PATH_CASE: bool = false;
     const APPLICATIONS_DIR: &str = "applications";
     const MIME_DIR: &str = "mime";
     const MIME_PACKAGES_DIR: &str = "mime/packages";
+    const ICONS_DIR: &str = "icons/hicolor";
+    const ICON_CACHE_NAME: &str = "icon-theme.cache";
+    const HICOLOR_ICONS: [(&str, &[u8]); 14] = [
+        hicolor_icon!("16x16/apps/nak.png"),
+        hicolor_icon!("16x16/mimetypes/application-x-nak.png"),
+        hicolor_icon!("24x24/apps/nak.png"),
+        hicolor_icon!("24x24/mimetypes/application-x-nak.png"),
+        hicolor_icon!("32x32/apps/nak.png"),
+        hicolor_icon!("32x32/mimetypes/application-x-nak.png"),
+        hicolor_icon!("48x48/apps/nak.png"),
+        hicolor_icon!("48x48/mimetypes/application-x-nak.png"),
+        hicolor_icon!("64x64/apps/nak.png"),
+        hicolor_icon!("64x64/mimetypes/application-x-nak.png"),
+        hicolor_icon!("128x128/apps/nak.png"),
+        hicolor_icon!("128x128/mimetypes/application-x-nak.png"),
+        hicolor_icon!("256x256/apps/nak.png"),
+        hicolor_icon!("256x256/mimetypes/application-x-nak.png"),
+    ];
     const FILE_ENTRY_NAME: &str = "nak.desktop";
     const LINK_ENTRY_NAME: &str = "nak-link.desktop";
     const MIME_PACKAGE_NAME: &str = "nak.xml";
@@ -317,27 +344,30 @@ mod os {
         }
         let data_home = find_data_home()?;
         let applications = data_home.join(APPLICATIONS_DIR);
-        let packages = data_home.join(MIME_PACKAGES_DIR);
-        for dir in [&applications, &packages] {
-            fs::create_dir_all(dir)
-                .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
-        }
         let file_entry = format_desktop_entry(&exe, FILE_FIELD_CODE, FILE_MIME_TYPE);
-        write_file(&applications.join(FILE_ENTRY_NAME), &file_entry)?;
+        write_file(&applications.join(FILE_ENTRY_NAME), file_entry)?;
         let link_entry = format_desktop_entry(&exe, LINK_FIELD_CODE, LINK_MIME_TYPE);
-        write_file(&applications.join(LINK_ENTRY_NAME), &link_entry)?;
-        write_file(&packages.join(MIME_PACKAGE_NAME), MIME_PACKAGE)?;
+        write_file(&applications.join(LINK_ENTRY_NAME), link_entry)?;
+        let mime_package = data_home.join(MIME_PACKAGES_DIR).join(MIME_PACKAGE_NAME);
+        write_file(&mime_package, MIME_PACKAGE)?;
+        let icons = data_home.join(ICONS_DIR);
+        for (name, png) in HICOLOR_ICONS {
+            write_file(&icons.join(name), png)?;
+        }
         update_databases(&data_home)
     }
 
     pub fn unregister() -> Result<(), String> {
         let data_home = find_data_home()?;
         let applications = data_home.join(APPLICATIONS_DIR);
+        let icons = data_home.join(ICONS_DIR);
         let files = [
             applications.join(FILE_ENTRY_NAME),
             applications.join(LINK_ENTRY_NAME),
             data_home.join(MIME_PACKAGES_DIR).join(MIME_PACKAGE_NAME),
-        ];
+        ]
+        .into_iter()
+        .chain(HICOLOR_ICONS.map(|(name, _)| icons.join(name)));
         let mut has_removed = false;
         for path in files {
             match fs::remove_file(&path) {
@@ -359,21 +389,38 @@ mod os {
              Name=NAK\n\
              Exec=\"{exe}\" -- {field_code}\n\
              MimeType={mime_type};\n\
+             Icon=nak\n\
              NoDisplay=true\n"
         )
     }
 
-    fn write_file(path: &Path, text: &str) -> Result<(), String> {
-        fs::write(path, text).map_err(|error| format!("cannot write {}: {error}", path.display()))
+    fn write_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), String> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)
+                .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+        }
+        fs::write(path, contents)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))
     }
 
     fn update_databases(data_home: &Path) -> Result<(), String> {
-        run_database_update("update-mime-database", &data_home.join(MIME_DIR))?;
-        run_database_update("update-desktop-database", &data_home.join(APPLICATIONS_DIR))
+        run_database_update("update-mime-database", &[], &data_home.join(MIME_DIR))?;
+        run_database_update(
+            "update-desktop-database",
+            &[],
+            &data_home.join(APPLICATIONS_DIR),
+        )?;
+        let icons = data_home.join(ICONS_DIR);
+        if icons.join(ICON_CACHE_NAME).exists() {
+            let flags = ["--force", "--ignore-theme-index", "--quiet"];
+            run_database_update("gtk-update-icon-cache", &flags, &icons)?;
+        }
+        Ok(())
     }
 
-    fn run_database_update(tool: &str, dir: &Path) -> Result<(), String> {
+    fn run_database_update(tool: &str, flags: &[&str], dir: &Path) -> Result<(), String> {
         let status = Command::new(tool)
+            .args(flags)
             .arg(dir)
             .status()
             .map_err(|error| format!("cannot run {tool}: {error}"))?;

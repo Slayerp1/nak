@@ -278,10 +278,24 @@ fn write_telemetry(ui: &mut Ui, app: &mut App, tick: u32) {
             ui.toggle(ANIMATE, "Animate", animating);
         });
         ui.container(Style::new().col().expand_w().gap(4), |ui| {
-            ui.kv_row("clicks", app.clicks);
+            write_stat_row(ui, "clicks", app.clicks);
             let elements = ui.element_count();
-            ui.kv_row("elements", elements);
+            write_stat_row(ui, "elements", elements);
         });
+    });
+}
+
+fn write_stat_row(ui: &mut Ui, label: &str, value: u32) {
+    let theme = ui.theme;
+    ui.container(Style::new().row().expand_w().gap(8), |ui| {
+        let key_style = Style::new().w(120).font(16).text_color(theme.text_muted);
+        ui.text(key_style, label);
+        let value_style = Style::new()
+            .wrap()
+            .expand_w()
+            .font(16)
+            .text_color(theme.text);
+        ui.text(value_style, value);
     });
 }
 

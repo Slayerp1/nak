@@ -42,7 +42,7 @@ pub use nak_abi::{
 };
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, CHECKBOX_SIZE,
-    DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, KV_FONT_SIZE, PILL_GROUP_SPACING, Paint,
+    DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, PILL_FONT_SIZE, PILL_GROUP_SPACING, Paint,
     Response, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextSource, Theme, Tone, Variant, blend_opaque,
     child_id, id, item_id, pick_icon_text, premultiply, with_alpha,
 };
@@ -439,7 +439,7 @@ impl<const N: usize> TextBuffer<N> {
 impl<const N: usize> From<&'static TextBuffer<N>> for TextBufferRef {
     fn from(buffer: &'static TextBuffer<N>) -> Self {
         let address = ptr::from_ref(buffer).addr() as u32;
-        // @SAFETY a TextBuffer is the 4-byte aligned header of N bytes, len stays at most N, and the static borrow keeps it alive for the whole run
+        // @SAFETY a TextBuffer is the 4 byte aligned header of N bytes and len stays at most N. The static lifetime is load bearing even for state in bss or heap because the Host writes edited UTF 8 bytes to this raw address before the next render, so a shorter borrow of a TextBuffer inside an App enum or Option would let safe Rust replace that variant later in render and have the Host overwrite a function pointer or bool
         unsafe { TextBufferRef::from_raw(address, N as u32, buffer.len() as u32) }
     }
 }

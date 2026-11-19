@@ -62,9 +62,7 @@ pub const CHECKBOX_SIZE: u16 = 18;
 pub const DISABLED_ALPHA: u8 = 0x60;
 /// The font size of the icon of `Ui::icon_button` and `Ui::banner`, in pixels.
 pub const ICON_FONT_SIZE: u16 = 20;
-/// The font size of `Ui::kv_row` and `Ui::selectable_pill`, in pixels.
-pub const KV_FONT_SIZE: u16 = 16;
-/// The font size of the label of `Ui::tab_pill`, in pixels.
+/// The font size of the label of `Ui::selectable_pill` and `Ui::tab_pill`, in pixels.
 pub const PILL_FONT_SIZE: u16 = 16;
 /// The padding of `Ui::style_pill_group` and the room between two of its pills, in pixels.
 pub const PILL_GROUP_SPACING: u16 = 3;
@@ -86,7 +84,6 @@ const CHECK_MARK_FONT_SIZE: u16 = 16;
 const TEXT_FIELD_PADDING: u16 = 10;
 const TEXT_FIELD_FONT_SIZE: u16 = 16;
 const TEXT_AREA_PADDING_Y: u16 = 6;
-const KV_KEY_WIDTH: u16 = 120;
 const TONE_FILL_ALPHA: u8 = 0x33;
 const BANNER_PANEL: u64 = id("nak_ui::banner");
 const MODAL_BACKDROP_ALPHA: u8 = 0xB0;
@@ -287,30 +284,6 @@ impl<S: ElementSink> Ui<S> {
     pub fn icon_button(&mut self, id: u64, icon: char) -> Response {
         let style = self.style_icon_button(id);
         self.text(style, pick_icon_text(icon))
-    }
-
-    /// Writes a row as wide as its parent, with `key` in a column 120 pixels wide in `Theme::text_muted` and `value` after it in `Theme::text`, wrapping at the width left.
-    /// The parent needs a `w` or `expand_w`, because a parent sized by its content leaves `value` 0 pixels and the value draws nothing.
-    pub fn kv_row(&mut self, key: &str, value: impl TextSource) {
-        let color = self.theme.text;
-        self.kv_row_colored(key, value, color);
-    }
-
-    /// Like `kv_row`, with `value` in `color`.
-    pub fn kv_row_colored(&mut self, key: &str, value: impl TextSource, color: u32) {
-        self.write_kv_row(Style::new(), key, |ui| {
-            let value_style = Style::new()
-                .wrap()
-                .expand_w()
-                .font(KV_FONT_SIZE)
-                .text_color(color);
-            ui.text(value_style, value);
-        });
-    }
-
-    /// Like `kv_row`, with the elements `value` writes after the key, centered on it across the row.
-    pub fn kv_row_with(&mut self, key: &str, value: impl FnOnce(&mut Self)) {
-        self.write_kv_row(Style::new().center_cross(), key, value);
     }
 
     /// Writes a tab of the window bar of the Host shell, `width` pixels wide, with a dot in `dot_color` when given, `label` in the width `calculate_pill_label_width` leaves, and a close button with `close_id` when `active` or 80 pixels wide or more.
@@ -600,7 +573,7 @@ impl<S: ElementSink> Ui<S> {
         self.style_button(id, variant)
             .pad_xy(SELECTABLE_PILL_PADDING_X, 0)
             .radius(SELECTABLE_PILL_RADIUS)
-            .font(KV_FONT_SIZE)
+            .font(PILL_FONT_SIZE)
     }
 
     /// A field fills the width of its row and takes no width from its text, and its text sits on one line centered in its height.
@@ -834,17 +807,6 @@ impl<S: ElementSink> Ui<S> {
             mark,
             label,
         }
-    }
-
-    fn write_kv_row(&mut self, row: Style, key: &str, value: impl FnOnce(&mut Self)) {
-        self.container(row.row().expand_w().gap(8), |ui| {
-            let key_style = Style::new()
-                .w(KV_KEY_WIDTH)
-                .font(KV_FONT_SIZE)
-                .text_color(ui.theme.text_muted);
-            ui.text(key_style, key);
-            value(ui);
-        });
     }
 
     fn style_text_input(&self, id: u64) -> Style {

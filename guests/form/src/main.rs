@@ -1,7 +1,9 @@
 #![no_std]
 #![no_main]
 
-use nak_sdk::{FrameContext, Style, TextBuffer, Tone, Ui, Variant, id, item_id, nak_main};
+use nak_sdk::{
+    FrameContext, Style, TextBuffer, TextSource, Tone, Ui, Variant, id, item_id, nak_main,
+};
 
 const NAME: u64 = id("name");
 const MESSAGE: u64 = id("message");
@@ -102,9 +104,23 @@ fn write_summary(ui: &mut Ui, app: &App) {
     let rows = Style::new().col().w(FORM_WIDTH).gap(8);
     ui.container(rows, |ui| {
         ui.banner(Tone::Success, "Thanks, the form was sent.", |_| {});
-        ui.kv_row("Name", &app.sent_name);
-        ui.kv_row("Plan", PLANS[app.sent_plan as usize]);
-        ui.kv_row("Forms sent", app.sent_count);
+        write_summary_row(ui, "Name", &app.sent_name);
+        write_summary_row(ui, "Plan", PLANS[app.sent_plan as usize]);
+        write_summary_row(ui, "Forms sent", app.sent_count);
+    });
+}
+
+fn write_summary_row(ui: &mut Ui, label: &str, value: impl TextSource) {
+    let theme = ui.theme;
+    ui.container(Style::new().row().expand_w().gap(8), |ui| {
+        let key_style = Style::new().w(120).font(16).text_color(theme.text_muted);
+        ui.text(key_style, label);
+        let value_style = Style::new()
+            .wrap()
+            .expand_w()
+            .font(16)
+            .text_color(theme.text);
+        ui.text(value_style, value);
     });
 }
 

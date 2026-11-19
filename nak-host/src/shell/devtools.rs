@@ -14,7 +14,7 @@ use nak_abi::{
     LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW,
     LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, UiElement,
 };
-use nak_ui::{KV_FONT_SIZE, Style, Tone, Ui, Variant, id, with_alpha};
+use nak_ui::{Style, TextSource, Tone, Ui, Variant, id, with_alpha};
 
 pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
     DevToolsTab::Performance,
@@ -31,6 +31,8 @@ const DEVTOOLS_HEIGHT: u16 = 576;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_GAP: u16 = 6;
 const DEVTOOLS_ROW_GAP: u16 = 2;
+const DEVTOOLS_FONT_SIZE: u16 = 16;
+const DEVTOOLS_KEY_WIDTH: u16 = 120;
 const PRESENT_BUTTON_HEIGHT: u16 = 24;
 const PRESENT_BUTTON_PADDING: u16 = 8;
 const GAUGE_HEIGHT: u16 = 8;
@@ -336,14 +338,16 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
     write_instructions_row(ui, shown.guest_fuel);
     write_us_row(ui, "pass 0", shown.pass0_us);
     write_us_row(ui, "solve", shown.solve_us);
-    ui.kv_row(
+    write_row(
+        ui,
         "view",
         format_args!(
             "{} elements, {} prims",
             timings.elements, timings.primitives
         ),
     );
-    ui.kv_row(
+    write_row(
+        ui,
         "views",
         format_args!(
             "{} panes, {:.1} {MICROSECONDS}",
@@ -358,7 +362,8 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
     let frame_color = refresh_period.map_or(theme.text, |period| {
         theme.pick_tone_color(pick_frame_tone(timing_window.shown_frame_max_us, period))
     });
-    ui.kv_row_colored(
+    write_colored_row(
+        ui,
         "frame",
         format_args!(
             "{:.1}, max {:.1} {MICROSECONDS}",
@@ -373,28 +378,37 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
                 .map_or(theme.text, |period| {
                     theme.pick_tone_color(pick_fps_tone(fps, period))
                 });
-            ui.kv_row_colored("fps", format_args!("{fps:.1}"), fps_color);
+            write_colored_row(ui, "fps", format_args!("{fps:.1}"), fps_color);
         }
-        None => ui.kv_row("fps", "1 frame"),
+        None => write_row(ui, "fps", "1 frame"),
     }
     write_us_row(ui, "wait", shown.wait_us);
-    ui.kv_row("draws", "1, descriptors: 0");
+    write_row(ui, "draws", "1, descriptors: 0");
     let ring_used_kb = (timings.total_primitives * size_of::<GpuPrimitive>()).div_ceil(1024);
-    ui.kv_row("ring", format_args!("{ring_used_kb} / {RING_SLOT_KB} KB"));
+    write_row(
+        ui,
+        "ring",
+        format_args!("{ring_used_kb} / {RING_SLOT_KB} KB"),
+    );
     let atlas_used_kb = timings.atlas_used_bytes.div_ceil(1024);
     let atlas_slot_kb = timings.atlas_slot_bytes / 1024;
-    ui.kv_row(
+    write_row(
+        ui,
         "atlas",
         format_args!("{atlas_used_kb} / {atlas_slot_kb} KB"),
     );
     if timings.dropped_primitives > 0 {
-        ui.kv_row("dropped", format_args!("{}", timings.dropped_primitives));
+        write_row(
+            ui,
+            "dropped",
+            format_args!("{}", timings.dropped_primitives),
+        );
     }
     write_button_row(ui, "present", PRESENT_MODE, timings.present_mode);
-    ui.kv_row("resizes", format_args!("{}", timings.resizes));
-    ui.kv_row("frames", format_args!("{}", timings.frames_presented));
-    ui.kv_row("device", devtools.name_of_gpu.as_str());
-    ui.kv_row("driver", devtools.driver_info.as_str());
+    write_row(ui, "resizes", format_args!("{}", timings.resizes));
+    write_row(ui, "frames", format_args!("{}", timings.frames_presented));
+    write_row(ui, "device", devtools.name_of_gpu.as_str());
+    write_row(ui, "driver", devtools.driver_info.as_str());
 }
 
 fn write_engine_row(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
@@ -408,17 +422,17 @@ fn write_engine_row(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     if view.is_running() && guest.is_some_and(|guest| guest.has_native_code()) {
         write_button_row(ui, "engine", ENGINE, engine);
     } else {
-        ui.kv_row("engine", engine);
+        write_row(ui, "engine", engine);
     }
 }
 
 fn write_button_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, id: u64, label: &str) {
-    ui.kv_row_with(key, |ui| {
+    write_row_with(ui, Style::new().center_cross(), key, |ui| {
         let button = ui
             .style_button(id, Variant::Secondary)
             .h(PRESENT_BUTTON_HEIGHT)
             .pad_xy(PRESENT_BUTTON_PADDING, 0)
-            .font(KV_FONT_SIZE);
+            .font(DEVTOOLS_FONT_SIZE);
         ui.text(button, label);
     });
 }
@@ -429,11 +443,12 @@ fn write_instructions_row(ui: &mut Ui<&mut LayoutSolver>, fuel: RenderFuel) {
         instruction_limit,
     } = fuel;
     match (u64::from(instructions) * 100).checked_div(u64::from(instruction_limit)) {
-        Some(share) => ui.kv_row(
+        Some(share) => write_row(
+            ui,
             "instructions",
             format_args!("{instructions} / {instruction_limit} ({share} %)"),
         ),
-        None => ui.kv_row("instructions", instructions),
+        None => write_row(ui, "instructions", instructions),
     }
 }
 
@@ -443,13 +458,14 @@ fn write_elements_rows(
     inspected: Option<InspectedElement>,
 ) {
     let Some(inspected) = inspected else {
-        ui.kv_row("element", "none, point at a pane");
+        write_row(ui, "element", "none, point at a pane");
         return;
     };
     let solver = tab.views[inspected.view_index].get_solver();
     let element = solver.elements()[inspected.element_index];
     let rect = solver.get_node_rect(inspected.element_index);
-    ui.kv_row(
+    write_row(
+        ui,
         "element",
         format_args!(
             "{} in pane {}",
@@ -457,24 +473,25 @@ fn write_elements_rows(
         ),
     );
     if element.parent_idx == u32::MAX {
-        ui.kv_row("parent", "none, the root");
+        write_row(ui, "parent", "none, the root");
     } else {
-        ui.kv_row("parent", element.parent_idx);
+        write_row(ui, "parent", element.parent_idx);
     }
-    ui.kv_row(
+    write_row(
+        ui,
         "rect",
         format_args!("x {}, y {}, w {}, h {}", rect.x, rect.y, rect.w, rect.h),
     );
-    ui.kv_row("flags", &format_layout_flags(element.layout_flags));
+    write_row(ui, "flags", &format_layout_flags(element.layout_flags));
     let [top, right, bottom, left] = element.padding;
-    ui.kv_row("padding", format_args!("{top} {right} {bottom} {left}"));
-    ui.kv_row("gap", format_args!("{}", element.gap));
-    ui.kv_row("font", format_args!("{}", element.font_size));
-    ui.kv_row("text", format_args!("{} B", element.text_len));
+    write_row(ui, "padding", format_args!("{top} {right} {bottom} {left}"));
+    write_row(ui, "gap", format_args!("{}", element.gap));
+    write_row(ui, "font", format_args!("{}", element.font_size));
+    write_row(ui, "text", format_args!("{} B", element.text_len));
     match element.id {
         0 => {}
-        DISABLED_ID => ui.kv_row("id", "disabled"),
-        id => ui.kv_row("id", format_args!("{id:016x}")),
+        DISABLED_ID => write_row(ui, "id", "disabled"),
+        id => write_row(ui, "id", format_args!("{id:016x}")),
     }
 }
 
@@ -487,7 +504,8 @@ fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     let element_count = view.count_elements() as u64;
     let element_bytes = element_count * ELEMENT_BYTES;
     let tail_bytes = u64::from(view.get_solver().get_frame_bytes_used());
-    ui.kv_row(
+    write_row(
+        ui,
         "elements",
         format_args!(
             "{element_count} x {ELEMENT_BYTES} B = {} KB",
@@ -502,7 +520,8 @@ fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
         tail_bytes,
         u64::from(header.frame_arena_size),
     );
-    ui.kv_row(
+    write_row(
+        ui,
         "heap",
         format_args!(
             "{} KB, usage: guest-side",
@@ -553,9 +572,11 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
         return;
     };
     let header = guest.read_header();
-    ui.kv_row("address", &guest.format_address_without_key());
+    write_row(ui, "address", &guest.format_address_without_key());
     if let Some(status) = guest.format_key_status() {
-        ui.kv_row_with("key", |ui| ui.badge(&status, guest.pick_key_tone()));
+        write_row_with(ui, Style::new().center_cross(), "key", |ui| {
+            ui.badge(&status, guest.pick_key_tone());
+        });
     }
     if let Some(timings) = guest.get_timings() {
         write_us_row(ui, "connect", timings.connect_us);
@@ -565,34 +586,70 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     if let Some(tx) = guest.calculate_tx_bytes()
         && let Some(rx) = guest.calculate_rx_bytes()
     {
-        ui.kv_row("TX / RX", format_args!("{tx} B / {rx} B"));
+        write_row(ui, "TX / RX", format_args!("{tx} B / {rx} B"));
     }
     write_kb_row(ui, "image", guest.get_image_len() as u64);
     write_kb_row(ui, "code", u64::from(header.code_size));
     write_kb_row(ui, "rodata", u64::from(header.rodata_size));
     write_kb_row(ui, "data", u64::from(header.data_size));
     write_kb_row(ui, "bss", u64::from(header.bss_size));
-    ui.kv_row("app id", &format_hex(&header.app_id));
-    ui.kv_row("app version", header.app_version);
-    ui.kv_row("pubkey", &format_hex(&header.pubkey[..8]));
+    write_row(ui, "app id", &format_hex(&header.app_id));
+    write_row(ui, "app version", header.app_version);
+    write_row(ui, "pubkey", &format_hex(&header.pubkey[..8]));
     write_us_row(ui, "verify", guest.get_verify_us());
 }
 
 fn write_unloaded_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, page_source: &str) {
     let Some(status) = view.format_load_status() else {
-        ui.kv_row("source", page_source);
+        write_row(ui, "source", page_source);
         return;
     };
-    ui.kv_row("address", &view.get_address());
-    ui.kv_row("load", &status);
+    write_row(ui, "address", &view.get_address());
+    write_row(ui, "load", &status);
 }
 
 fn write_us_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, us: f64) {
-    ui.kv_row(key, format_args!("{us:.1} {MICROSECONDS}"));
+    write_row(ui, key, format_args!("{us:.1} {MICROSECONDS}"));
 }
 
 fn write_kb_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, bytes: u64) {
-    ui.kv_row(key, format_args!("{} KB", bytes.div_ceil(1024)));
+    write_row(ui, key, format_args!("{} KB", bytes.div_ceil(1024)));
+}
+
+fn write_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: impl TextSource) {
+    write_colored_row(ui, key, value, ui.theme.text);
+}
+
+fn write_colored_row(
+    ui: &mut Ui<&mut LayoutSolver>,
+    key: &str,
+    value: impl TextSource,
+    color: u32,
+) {
+    write_row_with(ui, Style::new(), key, |ui| {
+        let value_style = Style::new()
+            .wrap()
+            .expand_w()
+            .font(DEVTOOLS_FONT_SIZE)
+            .text_color(color);
+        ui.text(value_style, value);
+    });
+}
+
+fn write_row_with(
+    ui: &mut Ui<&mut LayoutSolver>,
+    row: Style,
+    key: &str,
+    value: impl FnOnce(&mut Ui<&mut LayoutSolver>),
+) {
+    ui.container(row.row().expand_w().gap(8), |ui| {
+        let key_style = Style::new()
+            .w(DEVTOOLS_KEY_WIDTH)
+            .font(DEVTOOLS_FONT_SIZE)
+            .text_color(ui.theme.text_muted);
+        ui.text(key_style, key);
+        value(ui);
+    });
 }
 
 fn pick_frame_tone(frame_max_us: f64, refresh_period: Duration) -> Tone {

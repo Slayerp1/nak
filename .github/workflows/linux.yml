@@ -20,7 +20,7 @@ jobs:
       - name: Install system packages
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+          apt-get install -y --no-install-recommends ca-certificates curl git python3 build-essential pkg-config libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
 
       - name: Install Rust
         run: |
@@ -38,6 +38,7 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo fmt --manifest-path guests/Cargo.toml --all --check
+          python3 scripts/check-alignment.py
           cargo fmt --manifest-path guests/doom/Cargo.toml --all --check
 
       - name: Clippy

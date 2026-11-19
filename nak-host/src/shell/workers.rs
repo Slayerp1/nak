@@ -13,18 +13,19 @@ use crate::view::RenderJob;
 
 const MAX_WORKERS: usize = 4;
 
+#[rustfmt::skip]
 pub struct RenderWorkers {
-    queue: Arc<Mutex<JobQueue>>,
-    job_ready: Arc<Condvar>,
-    reply_sender: Sender<WorkerReply>,
-    replies: Receiver<WorkerReply>,
-    wake: WakeProxy,
-    spawned: usize,
-    in_flight: usize,
-    deadline_requests: Option<Sender<DeadlineRequest>>,
-    frame_seq: u64,
-    is_deadline_armed: bool,
-    has_deadline_passed: bool,
+    queue               : Arc<Mutex<JobQueue>>,
+    job_ready           : Arc<Condvar>,
+    reply_sender        : Sender<WorkerReply>,
+    replies             : Receiver<WorkerReply>,
+    wake                : WakeProxy,
+    spawned             : usize,
+    in_flight           : usize,
+    deadline_requests   : Option<Sender<DeadlineRequest>>,
+    frame_seq           : u64,
+    is_deadline_armed   : bool,
+    has_deadline_passed : bool,
 }
 
 impl RenderWorkers {

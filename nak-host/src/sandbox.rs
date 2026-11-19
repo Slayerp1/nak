@@ -59,13 +59,14 @@ pub enum NakVerifyError {
 
 /// A `.nak` image whose header caps, exact payload length, and Ed25519 signature were verified.
 // @SECURITY: Fields are private so `verify_nak` is the only constructor of this type.
+#[rustfmt::skip]
 pub struct VerifiedNak<'a> {
-    layout: SectionLayout,
+    layout    : SectionLayout,
     #[cfg(target_arch = "x86_64")]
-    signature: [u8; 64],
-    code: &'a [u8],
-    rodata: &'a [u8],
-    data: &'a [u8],
+    signature : [u8; 64],
+    code      : &'a [u8],
+    rodata    : &'a [u8],
+    data      : &'a [u8],
 }
 
 /// Parses and verifies an untrusted `.nak` image straight from a network buffer of any alignment.
@@ -168,14 +169,15 @@ pub struct RenderFuel {
 }
 
 /// The first trap is sticky. Every later `run_render` returns it until the shell replaces the instance.
+#[rustfmt::skip]
 pub struct NakInstance {
-    cpu: Cpu,
-    mem: MmuSandbox,
+    cpu           : Cpu,
+    mem           : MmuSandbox,
     #[cfg(target_arch = "x86_64")]
-    native: Option<jit::NativeCode>,
-    is_jit_chosen: bool,
-    fault: Option<GuestFault>,
-    has_rendered: bool,
+    native        : Option<jit::NativeCode>,
+    is_jit_chosen : bool,
+    fault         : Option<GuestFault>,
+    has_rendered  : bool,
 }
 
 impl NakInstance {

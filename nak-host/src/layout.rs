@@ -156,14 +156,15 @@ impl ClipRect {
 }
 
 /// Subpixel-hinted glyph metrics returned by the 1D Font Atlas.
+#[rustfmt::skip]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GlyphMetrics {
-    pub advance_26_6: i32,
-    pub bearing_x: i16,
-    pub bearing_y: i16,
-    pub width: u16,
-    pub height: u16,
-    pub atlas_offset: u32,
+    pub advance_26_6 : i32,
+    pub bearing_x    : i16,
+    pub bearing_y    : i16,
+    pub width        : u16,
+    pub height       : u16,
+    pub atlas_offset : u32,
 }
 
 /// The baked glyph metrics of the 1D BDA atlas that the 5-Pass Layout Solver reads. A solve writes nothing into the atlas, and the pictures of a frame reach it through `LayoutSolver::place_images`.
@@ -230,37 +231,39 @@ impl LayoutError {
 // @INVARIANT Pass 2 resets the three sums that Pass 3 adds into. Measure writes every size field and place writes every position, cursor, line, clip and selection field before the same part reads it, so a part that a solve skips leaves what it wrote for the same inputs
 // @PERF Every solve walks this table for every element, so its sizes and positions stay `i32` and an element takes 84 bytes. A field widened to `i64` brings back the memory traffic, and a clamp added to a hot loop costs two compares and two moves per store, which on the 10,000 card dashboard ate the whole gain
 // @INVARIANT Every stored size lies between 0 and `MAX_PX`, every cursor between `-2 * MAX_PX` and `MAX_PX`, and every position at most one size past the cursor it comes from, so the sums of the hot loops stay inside `i32` with no clamp. A cursor, a sum of children and a height gather many values and are cut when they are stored, at `MAX_PX`, or at `i32::MAX` for the used width of Pass 1. A sum cut there holds for its sign only, so a reader that needs the exact sum adds it again in `i64`
+#[rustfmt::skip]
 #[derive(Copy, Clone, Debug, Default)]
 struct LayoutNodeScratch {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    inner_w: i32,
-    inner_h: i32,
-    used_child_h: i32,
-    max_child_h: i32,
-    remaining_free_w: i32,
-    remaining_free_h: i32,
-    remaining_expand_w_count: u32,
-    remaining_expand_h_count: u32,
-    cursor_x: i32,
-    cursor_y: i32,
-    line_max_h: i32,
-    next_line_start: u32,
-    clip_rect: ClipRect,
-    no_select: bool,
+    x                        : i32,
+    y                        : i32,
+    w                        : i32,
+    h                        : i32,
+    inner_w                  : i32,
+    inner_h                  : i32,
+    used_child_h             : i32,
+    max_child_h              : i32,
+    remaining_free_w         : i32,
+    remaining_free_h         : i32,
+    remaining_expand_w_count : u32,
+    remaining_expand_h_count : u32,
+    cursor_x                 : i32,
+    cursor_y                 : i32,
+    line_max_h               : i32,
+    next_line_start          : u32,
+    clip_rect                : ClipRect,
+    no_select                : bool,
 }
 
 /// Resolved output from a 5-Pass Layout solve.
+#[rustfmt::skip]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayoutSolveResult {
-    pub hot_id: u64,
-    pub hot_index: Option<u32>,
-    pub is_hot_pressable: bool,
-    pub emitted_primitives: usize,
-    pub dropped_primitives: usize,
-    pub content_h: i32,
+    pub hot_id             : u64,
+    pub hot_index          : Option<u32>,
+    pub is_hot_pressable   : bool,
+    pub emitted_primitives : usize,
+    pub dropped_primitives : usize,
+    pub content_h          : i32,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -308,14 +311,15 @@ pub struct TextHit {
 }
 
 /// The text input with focus as the solver draws it, with the caret and the anchor as byte offsets into its text and its scroll in pixels, which keeps the caret in sight while `follows_caret` holds.
+#[rustfmt::skip]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct FocusedField {
-    pub id: u64,
-    pub caret: usize,
-    pub anchor: usize,
-    pub scroll_x: i32,
-    pub scroll_y: i32,
-    pub follows_caret: bool,
+    pub id            : u64,
+    pub caret         : usize,
+    pub anchor        : usize,
+    pub scroll_x      : i32,
+    pub scroll_y      : i32,
+    pub follows_caret : bool,
 }
 
 impl FocusedField {
@@ -333,27 +337,29 @@ pub struct CaretTarget {
 }
 
 /// A text input of the last Pass 0, with the guest address of its length header, its capacity in bytes, and whether it holds many lines.
+#[rustfmt::skip]
 #[derive(Copy, Clone)]
 pub struct TextInput {
-    pub id: u64,
-    pub index: usize,
-    pub address: u32,
-    pub capacity: u32,
-    pub is_multiline: bool,
+    pub id           : u64,
+    pub index        : usize,
+    pub address      : u32,
+    pub capacity     : u32,
+    pub is_multiline : bool,
 }
 
+#[rustfmt::skip]
 #[derive(Default)]
 pub struct CapturedFrame {
-    elements: Vec<UiElement>,
-    snap_text_offsets: Vec<u32>,
-    text_scratch: String,
-    rgba_scratch: Vec<u8>,
-    text_inputs: Vec<TextInput>,
-    ext_words: Vec<u32>,
-    frame_bytes_used: u32,
-    output_flags: u32,
-    redraw_at_us: u64,
-    requested_focus: u64,
+    elements          : Vec<UiElement>,
+    snap_text_offsets : Vec<u32>,
+    text_scratch      : String,
+    rgba_scratch      : Vec<u8>,
+    text_inputs       : Vec<TextInput>,
+    ext_words         : Vec<u32>,
+    frame_bytes_used  : u32,
+    output_flags      : u32,
+    redraw_at_us      : u64,
+    requested_focus   : u64,
 }
 
 impl CapturedFrame {
@@ -2805,14 +2811,15 @@ fn find_nearest_char_boundary(
     text.len()
 }
 
+#[rustfmt::skip]
 struct ElementLine<'a> {
-    text: &'a str,
-    byte_offset: usize,
-    start_x: i64,
-    top_y: i64,
-    line_h: i64,
-    ascent: i64,
-    font_size: u16,
+    text        : &'a str,
+    byte_offset : usize,
+    start_x     : i64,
+    top_y       : i64,
+    line_h      : i64,
+    ascent      : i64,
+    font_size   : u16,
 }
 
 #[derive(Copy, Clone)]
@@ -2829,14 +2836,15 @@ impl HitTreeNode {
     }
 }
 
+#[rustfmt::skip]
 #[derive(Copy, Clone, Default)]
 struct SolvedField {
-    index: usize,
-    scroll_x: i64,
-    scroll_y: i64,
-    max_scroll_x: i64,
-    max_scroll_y: i64,
-    caret_line_start: usize,
+    index            : usize,
+    scroll_x         : i64,
+    scroll_y         : i64,
+    max_scroll_x     : i64,
+    max_scroll_y     : i64,
+    caret_line_start : usize,
 }
 
 struct ComposedField {
@@ -2865,16 +2873,17 @@ struct PlaceKey {
 
 // @INVARIANT Pass 0 keeps the elements and the text of a frame inside the frame arena, so a count of children, an index and a count of lines all fit a `u32`. Root `0` has no parent and every child has an index above `0`, so `0` ends a list of children
 // @PERF Passes 2 to 4 read this node of every element in every solve, so its widths stay `i32` and an element takes 32 bytes. Widened to `i64` the node takes 40 bytes again
+#[rustfmt::skip]
 #[derive(Copy, Clone, Default)]
 struct IntrinsicNode {
-    pref_w: i32,
-    used_child_w: i32,
-    child_count: u32,
-    expand_w_count: u32,
-    text_lines: u32,
-    first_child: u32,
-    next_sibling: u32,
-    handed_out_child_count: u32,
+    pref_w                 : i32,
+    used_child_w           : i32,
+    child_count            : u32,
+    expand_w_count         : u32,
+    text_lines             : u32,
+    first_child            : u32,
+    next_sibling           : u32,
+    handed_out_child_count : u32,
 }
 
 // @PERF Pass 1 writes the maxima of every parent of a new frame, so they stay `i32` like the widths they come from and a parent takes 8 bytes

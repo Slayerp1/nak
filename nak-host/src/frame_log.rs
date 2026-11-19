@@ -13,14 +13,15 @@ const HEADER: &str = concat!(
     "resizes\tpresented\tscroll_y\telements\tprimitives\n",
 );
 
+#[rustfmt::skip]
 pub struct FrameRecord {
-    pub at_us: f64,
-    pub cause: &'static str,
-    pub input: Option<&'static str>,
-    pub input_to_present_us: f64,
-    pub has_rendered_guest: bool,
-    pub scroll_y: i32,
-    pub timings: FrameTimings,
+    pub at_us               : f64,
+    pub cause               : &'static str,
+    pub input               : Option<&'static str>,
+    pub input_to_present_us : f64,
+    pub has_rendered_guest  : bool,
+    pub scroll_y            : i32,
+    pub timings             : FrameTimings,
 }
 
 pub fn format_frame_log(records: &[FrameRecord]) -> String {

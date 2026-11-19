@@ -89,23 +89,25 @@ const KEY_BACKSPACE: u8 = 0x7F; // Backspace
 const KEY_RSHIFT: u8 = 0x80 + 0x36; // Shift
 const KEY_PREVIOUS_WEAPON: u8 = b'['; // Q
 const KEY_NEXT_WEAPON: u8 = b']'; // R
+#[rustfmt::skip]
 const BUTTON_KEYS: [ButtonKey; 16] = [
-    ButtonKey::new(FRAME_BUTTON_FORWARD, KEY_UPARROW),
-    ButtonKey::new(FRAME_BUTTON_BACKWARD, KEY_DOWNARROW),
-    ButtonKey::new(FRAME_BUTTON_STRAFE_LEFT, KEY_STRAFE_L),
-    ButtonKey::new(FRAME_BUTTON_STRAFE_RIGHT, KEY_STRAFE_R),
-    ButtonKey::new(FRAME_BUTTON_TURN_LEFT, KEY_LEFTARROW),
-    ButtonKey::new(FRAME_BUTTON_TURN_RIGHT, KEY_RIGHTARROW),
-    ButtonKey::new(FRAME_BUTTON_FIRE, KEY_FIRE),
-    ButtonKey::new(FRAME_BUTTON_USE, KEY_USE),
-    ButtonKey::new(FRAME_BUTTON_RUN, KEY_RSHIFT),
+    ButtonKey::new(FRAME_BUTTON_FORWARD,         KEY_UPARROW),
+    ButtonKey::new(FRAME_BUTTON_BACKWARD,        KEY_DOWNARROW),
+    ButtonKey::new(FRAME_BUTTON_STRAFE_LEFT,     KEY_STRAFE_L),
+    ButtonKey::new(FRAME_BUTTON_STRAFE_RIGHT,    KEY_STRAFE_R),
+    ButtonKey::new(FRAME_BUTTON_TURN_LEFT,       KEY_LEFTARROW),
+    ButtonKey::new(FRAME_BUTTON_TURN_RIGHT,      KEY_RIGHTARROW),
+    ButtonKey::new(FRAME_BUTTON_FIRE,            KEY_FIRE),
+    ButtonKey::new(FRAME_BUTTON_USE,             KEY_USE),
+    ButtonKey::new(FRAME_BUTTON_RUN,             KEY_RSHIFT),
     ButtonKey::new(FRAME_BUTTON_PREVIOUS_WEAPON, KEY_PREVIOUS_WEAPON),
-    ButtonKey::new(FRAME_BUTTON_NEXT_WEAPON, KEY_NEXT_WEAPON),
-    ButtonKey::new(FRAME_BUTTON_ENTER, KEY_ENTER),
-    ButtonKey::new(FRAME_BUTTON_MENU, KEY_ESCAPE),
-    ButtonKey::new(FRAME_BUTTON_MAP, KEY_TAB),
-    ButtonKey::new(FRAME_BUTTON_YES, b'y'), // Y
-    ButtonKey::new(FRAME_BUTTON_MENU_BACK, KEY_BACKSPACE),
+    ButtonKey::new(FRAME_BUTTON_NEXT_WEAPON,     KEY_NEXT_WEAPON),
+    ButtonKey::new(FRAME_BUTTON_ENTER,           KEY_ENTER),
+    ButtonKey::new(FRAME_BUTTON_MENU,            KEY_ESCAPE),
+    ButtonKey::new(FRAME_BUTTON_MAP,             KEY_TAB),
+    ButtonKey::new(FRAME_BUTTON_YES,             b'y'), // Y
+    ButtonKey::new(FRAME_BUTTON_MENU_BACK,       KEY_BACKSPACE),
+
 ];
 const SAVE_NAMING_BUTTONS: u32 = FRAME_BUTTON_ENTER | FRAME_BUTTON_MENU | FRAME_BUTTON_MENU_BACK;
 const EMPTY_KEY_RING: KeyRing = KeyRing {
@@ -639,20 +641,21 @@ impl<T> Global<T> {
     }
 }
 
+#[rustfmt::skip]
 struct Game {
-    stop: Option<Stop>,
-    is_wiping: bool,
-    owes_pause: bool,
-    owes_display: bool,
-    last_tic: c_int,
-    has_capture: bool,
-    buttons: u32,
-    motion_x: c_int,
-    timedemo: Option<TimedemoRun>,
-    bench_fps: Option<u32>,
-    pending_keyups: KeyRing,
-    due_keyups: KeyRing,
-    draw_rate: DrawRate,
+    stop           : Option<Stop>,
+    is_wiping      : bool,
+    owes_pause     : bool,
+    owes_display   : bool,
+    last_tic       : c_int,
+    has_capture    : bool,
+    buttons        : u32,
+    motion_x       : c_int,
+    timedemo       : Option<TimedemoRun>,
+    bench_fps      : Option<u32>,
+    pending_keyups : KeyRing,
+    due_keyups     : KeyRing,
+    draw_rate      : DrawRate,
 }
 
 struct TimedemoRun {
@@ -660,18 +663,19 @@ struct TimedemoRun {
     first_tic: c_int,
 }
 
+#[rustfmt::skip]
 struct HudForm {
-    height: u16,
-    padding_x: u16,
-    gap: u16,
-    font_size: u16,
-    counter_font_size: u16,
-    badge_height: u16,
-    badge_padding_x: u16,
-    shows_title: bool,
-    count_labels: [&'static str; 3],
-    count_separator: &'static str,
-    play_hint: &'static str,
+    height            : u16,
+    padding_x         : u16,
+    gap               : u16,
+    font_size         : u16,
+    counter_font_size : u16,
+    badge_height      : u16,
+    badge_padding_x   : u16,
+    shows_title       : bool,
+    count_labels      : [&'static str; 3],
+    count_separator   : &'static str,
+    play_hint         : &'static str,
 }
 
 #[derive(Copy, Clone)]
@@ -761,16 +765,17 @@ impl ButtonKey {
     }
 }
 
+#[rustfmt::skip]
 #[repr(C)]
 struct DoomHud {
-    title: *const c_char,
-    kills: c_int,
-    total_kills: c_int,
-    items: c_int,
-    total_items: c_int,
-    secrets: c_int,
-    total_secrets: c_int,
-    level_tics: c_int,
+    title         : *const c_char,
+    kills         : c_int,
+    total_kills   : c_int,
+    items         : c_int,
+    total_items   : c_int,
+    secrets       : c_int,
+    total_secrets : c_int,
+    level_tics    : c_int,
 }
 
 nak_main!(render, heap_size = 10 * MB);

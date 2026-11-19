@@ -92,20 +92,21 @@ pub struct ScrollThumb {
     pub length: i32,
 }
 
+#[rustfmt::skip]
 #[derive(Default)]
 pub struct InputState {
-    pub scroll_y: i32,
-    pub scroll_remainder: f64,
-    pub glide: Glide,
+    pub scroll_y         : i32,
+    pub scroll_remainder : f64,
+    pub glide            : Glide,
     /// The hover the guest was last rendered with, `FrameContext::hover_ids` of that frame.
-    pub hover_ids: [u64; FRAME_HOVER_IDS],
-    pub input_flags: u32,
-    pub buttons: u32,
-    pub focused_field: u64,
-    pub selection: Option<TextSelection>,
-    pub field_edit: Option<FieldEdit>,
-    pub pending_click: Option<u64>,
-    pub pressed_id: u64,
+    pub hover_ids        : [u64; FRAME_HOVER_IDS],
+    pub input_flags      : u32,
+    pub buttons          : u32,
+    pub focused_field    : u64,
+    pub selection        : Option<TextSelection>,
+    pub field_edit       : Option<FieldEdit>,
+    pub pending_click    : Option<u64>,
+    pub pressed_id       : u64,
 }
 
 pub struct FieldEdit {
@@ -123,18 +124,18 @@ pub enum BarReveal {
 
 #[rustfmt::skip]
 pub struct View {
-    pub input              : InputState,
-    pub bar_reveal         : BarReveal,
-    source                 : ViewSource,
-    solver                 : LayoutSolver,
-    state                  : ViewState,
-    has_unsolved_frame     : bool,
-    slow_jobs              : u8,
-    avg_job_us             : f64,
-    content_h              : i32,
-    view_h                 : i32,
-    solved_hot_index       : Option<u32>,
-    solve_cache            : SolveCache,
+    pub input          : InputState,
+    pub bar_reveal     : BarReveal,
+    source             : ViewSource,
+    solver             : LayoutSolver,
+    state              : ViewState,
+    has_unsolved_frame : bool,
+    slow_jobs          : u8,
+    avg_job_us         : f64,
+    content_h          : i32,
+    view_h             : i32,
+    solved_hot_index   : Option<u32>,
+    solve_cache        : SolveCache,
 }
 
 impl View {
@@ -1216,15 +1217,16 @@ impl GuestAddress {
     }
 }
 
+#[rustfmt::skip]
 pub struct Guest {
-    instance: InstanceState,
-    image: Vec<u8>,
-    address: GuestAddress,
-    fault_symbol: FaultSymbol,
-    verify_us: f64,
-    timings: Option<LoadTimings>,
-    uses_jit: bool,
-    has_native_code: bool,
+    instance        : InstanceState,
+    image           : Vec<u8>,
+    address         : GuestAddress,
+    fault_symbol    : FaultSymbol,
+    verify_us       : f64,
+    timings         : Option<LoadTimings>,
+    uses_jit        : bool,
+    has_native_code : bool,
 }
 
 impl Guest {
@@ -1308,15 +1310,16 @@ impl Guest {
     }
 }
 
+#[rustfmt::skip]
 pub struct RenderJob {
-    ticket: u64,
-    instance: Box<NakInstance>,
-    context: FrameContext,
-    frame: CapturedFrame,
-    result: Result<RenderFuel, GuestFault>,
-    pass0: Result<(), LayoutError>,
-    guest_us: f64,
-    pass0_us: f64,
+    ticket   : u64,
+    instance : Box<NakInstance>,
+    context  : FrameContext,
+    frame    : CapturedFrame,
+    result   : Result<RenderFuel, GuestFault>,
+    pass0    : Result<(), LayoutError>,
+    guest_us : f64,
+    pass0_us : f64,
 }
 
 impl RenderJob {
@@ -1366,14 +1369,15 @@ pub(crate) fn create_instance(
     })
 }
 
+#[rustfmt::skip]
 #[derive(Copy, Clone, PartialEq)]
 struct SolveKey {
-    view_rect: ClipRect,
-    scroll_y: i32,
-    selection: Option<TextSelection>,
-    focused_field: Option<FocusedField>,
-    hot_index: Option<u32>,
-    is_pressed: bool,
+    view_rect     : ClipRect,
+    scroll_y      : i32,
+    selection     : Option<TextSelection>,
+    focused_field : Option<FocusedField>,
+    hot_index     : Option<u32>,
+    is_pressed    : bool,
 }
 
 #[derive(Default)]

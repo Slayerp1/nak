@@ -55,31 +55,15 @@ const ANIMATION_STEP_US: u64 = 2_000;
 const MAX_ANIMATION_FRAME_STEP: u32 = 50;
 const PROGRESS_WIDTH: u16 = 240;
 const CARD_WIDTH: u16 = 220;
+#[rustfmt::skip]
 const CARDS: [Card; 6] = [
-    Card {
-        title: "Card 1",
-        line_count: 1,
-    },
-    Card {
-        title: "Card 2",
-        line_count: 5,
-    },
-    Card {
-        title: "Card 3",
-        line_count: 2,
-    },
-    Card {
-        title: "Card 4",
-        line_count: 4,
-    },
-    Card {
-        title: "Card 5",
-        line_count: 3,
-    },
-    Card {
-        title: "Card 6",
-        line_count: 1,
-    },
+    Card { title: "Card 1", line_count: 1 },
+    Card { title: "Card 2", line_count: 5 },
+    Card { title: "Card 3", line_count: 2 },
+    Card { title: "Card 4", line_count: 4 },
+    Card { title: "Card 5", line_count: 3 },
+    Card { title: "Card 6", line_count: 1 },
+
 ];
 const CARD_LINES: [&str; 5] = [
     "Each card goes to the shortest column.",
@@ -99,17 +83,18 @@ static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
 static FIELDS: [TextBuffer<FIELD_BYTES>; FIELD_COUNT] = [const { TextBuffer::new() }; FIELD_COUNT];
 static NOTES_TEXT: TextBuffer<NOTES_BYTES> = TextBuffer::new();
 
+#[rustfmt::skip]
 struct App {
-    section: u32,
-    clicks: u32,
-    warning_on: bool,
-    danger_on: bool,
-    checked: bool,
-    permille: u32,
-    animate_on: bool,
-    last_animation_tick: u32,
-    modal_open: bool,
-    sent: TextBuffer<FIELD_BYTES>,
+    section             : u32,
+    clicks              : u32,
+    warning_on          : bool,
+    danger_on           : bool,
+    checked             : bool,
+    permille            : u32,
+    animate_on          : bool,
+    last_animation_tick : u32,
+    modal_open          : bool,
+    sent                : TextBuffer<FIELD_BYTES>,
 }
 
 fn render(ui: &mut Ui, ctx: &FrameContext, app: &mut App) {

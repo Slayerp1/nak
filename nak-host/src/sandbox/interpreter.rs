@@ -28,13 +28,14 @@ pub(crate) const EBREAK: u32 = 0x0010_0073;
 pub(crate) const UNIMP: u32 = 0xC000_1073;
 
 /// `rv32im` interpreter state for one guest; memory is passed in separately for split borrows.
+#[rustfmt::skip]
 pub(super) struct Cpu {
-    pub(super) regs: [u32; 32],
-    pc: u32,
+    pub(super) regs : [u32; 32],
+    pc              : u32,
     /// Instruction words padded with `0x0000_0000` to `(code_len + 1).next_power_of_two()`.
-    pub(super) code: Box<[u32]>,
-    code_len: u32,
-    code_mask: usize,
+    pub(super) code : Box<[u32]>,
+    code_len        : u32,
+    code_mask       : usize,
 }
 
 impl Cpu {

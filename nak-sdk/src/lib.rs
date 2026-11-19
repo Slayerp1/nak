@@ -70,13 +70,14 @@ static HEAP_USED: AtomicU32 = AtomicU32::new(0);
 pub type Ui = nak_ui::Ui<ArenaSink>;
 
 /// The sink of `Ui` in a guest. It writes the elements up from the start of the Frame Arena and the text and the ext records down from its end, and the frame is full where the two meet.
+#[rustfmt::skip]
 #[derive(Clone, Copy)]
 pub struct ArenaSink {
-    low: u32,
-    high: u32,
-    ext_start: u32,
-    ext_len: u32,
-    ext_capacity: u32,
+    low          : u32,
+    high         : u32,
+    ext_start    : u32,
+    ext_len      : u32,
+    ext_capacity : u32,
 }
 
 impl ElementSink for ArenaSink {

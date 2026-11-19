@@ -42,16 +42,17 @@ const BUTTON_INPUTS: [ButtonInput; 21] = [
 ];
 const _: () = assert!(BUTTON_INPUTS.len() <= u32::BITS as usize);
 
+#[rustfmt::skip]
 pub(super) struct Capture {
-    pub(super) view_index: usize,
-    pub(super) escape_deadline: Option<Instant>,
-    pub(super) hidden_pointer: [i16; 2],
-    held_inputs: u32,
-    motion: [f64; 2],
-    wheel_remainder: f32,
-    pending_notches: i32,
-    is_wheel_lit: bool,
-    typed: String,
+    pub(super) view_index      : usize,
+    pub(super) escape_deadline : Option<Instant>,
+    pub(super) hidden_pointer  : [i16; 2],
+    held_inputs                : u32,
+    motion                     : [f64; 2],
+    wheel_remainder            : f32,
+    pending_notches            : i32,
+    is_wheel_lit               : bool,
+    typed                      : String,
 }
 
 impl Capture {

@@ -54,14 +54,15 @@ const ALERTING: Status = Status {
 
 static COUNT_TEXT: TextBuffer<COUNT_FIELD_BYTES> = TextBuffer::new();
 
+#[rustfmt::skip]
 struct App {
-    is_initialized: bool,
-    card_count: u32,
-    layout: Layout,
-    live: bool,
-    step: u32,
-    clicks: u32,
-    was_count_focused: bool,
+    is_initialized    : bool,
+    card_count        : u32,
+    layout            : Layout,
+    live              : bool,
+    step              : u32,
+    clicks            : u32,
+    was_count_focused : bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]

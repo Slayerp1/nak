@@ -127,15 +127,16 @@ struct Elf32Shdr {
     sh_entsize   : u32,
 }
 
+#[rustfmt::skip]
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct Elf32Sym {
-    st_name: u32,
-    st_value: u32,
-    st_size: u32,
-    st_info: u8,
-    st_other: u8,
-    st_shndx: u16,
+    st_name  : u32,
+    st_value : u32,
+    st_size  : u32,
+    st_info  : u8,
+    st_other : u8,
+    st_shndx : u16,
 }
 
 #[derive(Copy, Clone)]
@@ -145,14 +146,15 @@ struct Section<'a> {
     bytes: &'a [u8],
 }
 
+#[rustfmt::skip]
 struct GuestElf<'a> {
-    entry: u32,
-    text: Section<'a>,
-    rodata: Option<Section<'a>>,
-    data: Option<Section<'a>>,
-    bss: Option<Section<'a>>,
-    manifest: NakManifestSection,
-    symbols: Vec<Symbol>,
+    entry    : u32,
+    text     : Section<'a>,
+    rodata   : Option<Section<'a>>,
+    data     : Option<Section<'a>>,
+    bss      : Option<Section<'a>>,
+    manifest : NakManifestSection,
+    symbols  : Vec<Symbol>,
 }
 
 fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {

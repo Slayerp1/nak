@@ -15,26 +15,25 @@ const HINT: &str =
 const INPUT_LINE: u64 = id("input_line");
 const HOVERED_LABEL: &str = "pointer on the input line";
 const NOT_HOVERED_LABEL: &str = "pointer off the input line";
+#[rustfmt::skip]
 const BUTTONS: [Button; 16] = [
-    Button::new(FRAME_BUTTON_FORWARD, "Forward (W, Up)"),
-    Button::new(FRAME_BUTTON_BACKWARD, "Backward (S, Down)"),
-    Button::new(FRAME_BUTTON_STRAFE_LEFT, "Strafe left (A)"),
-    Button::new(FRAME_BUTTON_STRAFE_RIGHT, "Strafe right (D)"),
-    Button::new(FRAME_BUTTON_TURN_LEFT, "Turn left (Left)"),
-    Button::new(FRAME_BUTTON_TURN_RIGHT, "Turn right (Right)"),
-    Button::new(FRAME_BUTTON_FIRE, "Fire (Space, left click)"),
-    Button::new(FRAME_BUTTON_USE, "Use (E, right click)"),
-    Button::new(FRAME_BUTTON_RUN, "Run (Shift)"),
-    Button::new(
-        FRAME_BUTTON_PREVIOUS_WEAPON,
-        "Previous weapon (Q, wheel up)",
-    ),
-    Button::new(FRAME_BUTTON_NEXT_WEAPON, "Next weapon (R, wheel down)"),
-    Button::new(FRAME_BUTTON_ENTER, "Enter (Enter)"),
-    Button::new(FRAME_BUTTON_MENU, "Menu (Esc)"),
-    Button::new(FRAME_BUTTON_MAP, "Map (Tab)"),
-    Button::new(FRAME_BUTTON_YES, "Yes (Y)"),
-    Button::new(FRAME_BUTTON_MENU_BACK, "Menu back (Backspace)"),
+    Button::new(FRAME_BUTTON_FORWARD,         "Forward (W, Up)"),
+    Button::new(FRAME_BUTTON_BACKWARD,        "Backward (S, Down)"),
+    Button::new(FRAME_BUTTON_STRAFE_LEFT,     "Strafe left (A)"),
+    Button::new(FRAME_BUTTON_STRAFE_RIGHT,    "Strafe right (D)"),
+    Button::new(FRAME_BUTTON_TURN_LEFT,       "Turn left (Left)"),
+    Button::new(FRAME_BUTTON_TURN_RIGHT,      "Turn right (Right)"),
+    Button::new(FRAME_BUTTON_FIRE,            "Fire (Space, left click)"),
+    Button::new(FRAME_BUTTON_USE,             "Use (E, right click)"),
+    Button::new(FRAME_BUTTON_RUN,             "Run (Shift)"),
+    Button::new(FRAME_BUTTON_PREVIOUS_WEAPON, "Previous weapon (Q, wheel up)"),
+    Button::new(FRAME_BUTTON_NEXT_WEAPON,     "Next weapon (R, wheel down)"),
+    Button::new(FRAME_BUTTON_ENTER,           "Enter (Enter)"),
+    Button::new(FRAME_BUTTON_MENU,            "Menu (Esc)"),
+    Button::new(FRAME_BUTTON_MAP,             "Map (Tab)"),
+    Button::new(FRAME_BUTTON_YES,             "Yes (Y)"),
+    Button::new(FRAME_BUTTON_MENU_BACK,       "Menu back (Backspace)"),
+
 ];
 
 static TYPED: TextBuffer<FRAME_TYPED_SIZE> = TextBuffer::new();

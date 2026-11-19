@@ -11,15 +11,16 @@ use crate::os::startup::StartupTimer;
 const FALLBACK_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 pub(super) static VALIDATION_MESSAGES: AtomicU32 = AtomicU32::new(0);
 
+#[rustfmt::skip]
 pub(super) struct Gpu {
-    pub(super) physical_device: vk::PhysicalDevice,
-    pub(super) queue_family: u32,
-    pub(super) timestamp_valid_bits: u32,
-    pub(super) timestamp_period: f32,
-    pub(super) name: String,
-    pub(super) api_version: u32,
-    pub(super) driver_info: String,
-    device_type: vk::PhysicalDeviceType,
+    pub(super) physical_device      : vk::PhysicalDevice,
+    pub(super) queue_family         : u32,
+    pub(super) timestamp_valid_bits : u32,
+    pub(super) timestamp_period     : f32,
+    pub(super) name                 : String,
+    pub(super) api_version          : u32,
+    pub(super) driver_info          : String,
+    device_type                     : vk::PhysicalDeviceType,
 }
 
 pub(super) struct DebugMessenger {
@@ -27,12 +28,13 @@ pub(super) struct DebugMessenger {
     pub(super) messenger: vk::DebugUtilsMessengerEXT,
 }
 
+#[rustfmt::skip]
 pub(super) struct MappedBuffer {
-    pub(super) buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    pub(super) mapped: NonNull<u8>,
-    pub(super) size: usize,
-    pub(super) address: vk::DeviceAddress,
+    pub(super) buffer  : vk::Buffer,
+    memory             : vk::DeviceMemory,
+    pub(super) mapped  : NonNull<u8>,
+    pub(super) size    : usize,
+    pub(super) address : vk::DeviceAddress,
 }
 
 impl MappedBuffer {

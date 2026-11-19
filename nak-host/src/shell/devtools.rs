@@ -73,16 +73,17 @@ const NETWORK_TAB: u64 = id("network_tab");
 // The panel id gives the shell hit test a nonzero id over the DevTools box, which keeps hover and clicks away from the View underneath, and no code compares it
 const DEVTOOLS_PANEL: u64 = id("devtools_panel");
 
+#[rustfmt::skip]
 pub(super) struct DevTools {
-    pub(super) visible: bool,
-    pub(super) tab: DevToolsTab,
-    pub(super) inspected_element: Option<InspectedElement>,
-    pub(super) present_mode_requested: bool,
-    pub(super) timings: FrameTimings,
-    pub(super) name_of_gpu: String,
-    pub(super) driver_info: String,
-    pub(super) timing_window: TimingWindow,
-    pub(super) refresh_period: Option<Duration>,
+    pub(super) visible                : bool,
+    pub(super) tab                    : DevToolsTab,
+    pub(super) inspected_element      : Option<InspectedElement>,
+    pub(super) present_mode_requested : bool,
+    pub(super) timings                : FrameTimings,
+    pub(super) name_of_gpu            : String,
+    pub(super) driver_info            : String,
+    pub(super) timing_window          : TimingWindow,
+    pub(super) refresh_period         : Option<Duration>,
 }
 
 impl DevTools {
@@ -152,17 +153,18 @@ pub(super) struct InspectedElement {
     pub(super) element_index: usize,
 }
 
+#[rustfmt::skip]
 #[derive(Default)]
 pub(super) struct TimingWindow {
-    pub(super) shown: FrameTimings,
-    pub(super) shown_frame_max_us: f64,
-    pub(super) shown_fps: Option<f64>,
-    first_frame: Option<Instant>,
-    last_frame: Option<Instant>,
-    frames: u32,
-    sum: FrameTimings,
-    frame_max_us: f64,
-    shows_open_window: bool,
+    pub(super) shown              : FrameTimings,
+    pub(super) shown_frame_max_us : f64,
+    pub(super) shown_fps          : Option<f64>,
+    first_frame                   : Option<Instant>,
+    last_frame                    : Option<Instant>,
+    frames                        : u32,
+    sum                           : FrameTimings,
+    frame_max_us                  : f64,
+    shows_open_window             : bool,
 }
 
 impl TimingWindow {

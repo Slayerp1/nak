@@ -2731,14 +2731,15 @@ struct ScrollVelocity {
     scrolls_field: bool,
 }
 
+#[rustfmt::skip]
 struct WindowInput {
-    mouse_x: i16,
-    mouse_y: i16,
-    clicked_shell_id: u64,
-    pressed_shell_id: u64,
-    pending_shell_change: bool,
-    pending_drop: bool,
-    has_left_window: bool,
+    mouse_x              : i16,
+    mouse_y              : i16,
+    clicked_shell_id     : u64,
+    pressed_shell_id     : u64,
+    pending_shell_change : bool,
+    pending_drop         : bool,
+    has_left_window      : bool,
 }
 
 struct HeldJob {

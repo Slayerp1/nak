@@ -97,12 +97,13 @@ mod os {
         Clipboard::get()?.read()
     }
 
+    #[rustfmt::skip]
     struct Clipboard {
-        connection: Arc<RustConnection>,
-        window: Window,
-        atoms: ClipboardAtoms,
-        copied_text: Arc<Mutex<String>>,
-        fetched_texts: Mutex<Receiver<Option<String>>>,
+        connection    : Arc<RustConnection>,
+        window        : Window,
+        atoms         : ClipboardAtoms,
+        copied_text   : Arc<Mutex<String>>,
+        fetched_texts : Mutex<Receiver<Option<String>>>,
     }
 
     impl Clipboard {

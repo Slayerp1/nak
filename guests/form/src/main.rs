@@ -21,13 +21,14 @@ const MESSAGE_HEIGHT: u16 = 96;
 static NAME_TEXT: TextBuffer<NAME_BYTES> = TextBuffer::new();
 static MESSAGE_TEXT: TextBuffer<MESSAGE_BYTES> = TextBuffer::new();
 
+#[rustfmt::skip]
 struct App {
-    plan: u32,
-    newsletter: bool,
-    public: bool,
-    sent_count: u32,
-    sent_name: TextBuffer<NAME_BYTES>,
-    sent_plan: u32,
+    plan       : u32,
+    newsletter : bool,
+    public     : bool,
+    sent_count : u32,
+    sent_name  : TextBuffer<NAME_BYTES>,
+    sent_plan  : u32,
 }
 
 fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {

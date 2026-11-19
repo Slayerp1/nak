@@ -40,26 +40,27 @@ pub struct VulkanStartup {
     pub timer: StartupTimer,
 }
 
+#[rustfmt::skip]
 pub struct App {
-    renderer: Option<Renderer>,
-    window: Option<Arc<Window>>,
-    worker: Option<JoinHandle<VulkanStartup>>,
-    shell: Shell,
-    title: String,
-    timer: StartupTimer,
-    present_mode: vk::PresentModeKHR,
-    present_mode_is_automatic: bool,
-    measure_startup: bool,
-    measure_resize: bool,
-    resize_run: Option<ResizeRun>,
-    cursor: CursorIcon,
-    is_pointer_locked: bool,
-    ime_focus: Option<ImeFocus>,
-    ime_caret: Option<ClipRect>,
-    resizes: u64,
-    frames_presented: u64,
-    waiting_input: Option<WaitingInput>,
-    failure: Option<String>,
+    renderer                  : Option<Renderer>,
+    window                    : Option<Arc<Window>>,
+    worker                    : Option<JoinHandle<VulkanStartup>>,
+    shell                     : Shell,
+    title                     : String,
+    timer                     : StartupTimer,
+    present_mode              : vk::PresentModeKHR,
+    present_mode_is_automatic : bool,
+    measure_startup           : bool,
+    measure_resize            : bool,
+    resize_run                : Option<ResizeRun>,
+    cursor                    : CursorIcon,
+    is_pointer_locked         : bool,
+    ime_focus                 : Option<ImeFocus>,
+    ime_caret                 : Option<ClipRect>,
+    resizes                   : u64,
+    frames_presented          : u64,
+    waiting_input             : Option<WaitingInput>,
+    failure                   : Option<String>,
 }
 
 impl App {
@@ -596,13 +597,14 @@ struct WaitingInput {
     arrived: Instant,
 }
 
+#[rustfmt::skip]
 struct ResizeRun {
-    sweep_starts_at: Instant,
-    ends_at: Instant,
-    requested_at: Instant,
-    requested_sizes: u32,
-    awaited_size: Option<PhysicalSize<u32>>,
-    resizes_before: Option<u64>,
+    sweep_starts_at : Instant,
+    ends_at         : Instant,
+    requested_at    : Instant,
+    requested_sizes : u32,
+    awaited_size    : Option<PhysicalSize<u32>>,
+    resizes_before  : Option<u64>,
 }
 
 impl ResizeRun {

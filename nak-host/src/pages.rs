@@ -984,13 +984,14 @@ mod tests {
         }
     }
 
+    #[rustfmt::skip]
     struct SolvedSetting {
-        card: NodeRect,
-        row: NodeRect,
-        lines: NodeRect,
-        text: NodeRect,
-        controls: NodeRect,
-        descendants: Vec<usize>,
+        card        : NodeRect,
+        row         : NodeRect,
+        lines       : NodeRect,
+        text        : NodeRect,
+        controls    : NodeRect,
+        descendants : Vec<usize>,
     }
 
     struct SolvedPillGroup {

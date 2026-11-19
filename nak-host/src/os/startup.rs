@@ -430,13 +430,14 @@ mod os {
 
     const FILE_TABLE_SLOTS: u64 = 1024;
     const DRM_CLASS: &str = "/sys/class/drm";
+    #[rustfmt::skip]
     const VULKAN_DRIVERS_BY_KERNEL_DRIVER: [(&str, &[&str]); 6] = [
-        ("*intel*", &["i915", "xe"]),
-        ("*radeon*", &["amdgpu", "radeon"]),
-        ("*nouveau*", &["nouveau"]),
-        ("*virtio*", &["virtio_gpu"]),
+        ("*intel*",     &["i915", "xe"]),
+        ("*radeon*",    &["amdgpu", "radeon"]),
+        ("*nouveau*",   &["nouveau"]),
+        ("*virtio*",    &["virtio_gpu"]),
         ("*gfxstream*", &["virtio_gpu"]),
-        ("*nvidia*", &["nvidia"]),
+        ("*nvidia*",    &["nvidia"]),
     ];
     const SOFTWARE_VULKAN_DRIVER: &str = "*lvp*";
     const WRITEBACK_CONNECTOR: &str = "-Writeback-";

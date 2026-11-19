@@ -22,16 +22,17 @@ const THREE_SPLITS: [ThreeSplit; 5] = [
     ThreeSplit::ThreeColumns,
 ];
 
+#[rustfmt::skip]
 pub(super) struct Tab {
-    pub(super) serial: u32,
-    pub(super) views: Vec<View>,
-    pub(super) active_view: usize,
-    pub(super) open_error: Option<String>,
-    pub(super) address_draft: Option<TextEdit>,
-    two_split: TwoSplit,
-    three_split: ThreeSplit,
-    dividers: [u16; 2],
-    three_col_dividers: [u16; 2],
+    pub(super) serial        : u32,
+    pub(super) views         : Vec<View>,
+    pub(super) active_view   : usize,
+    pub(super) open_error    : Option<String>,
+    pub(super) address_draft : Option<TextEdit>,
+    two_split                : TwoSplit,
+    three_split              : ThreeSplit,
+    dividers                 : [u16; 2],
+    three_col_dividers       : [u16; 2],
 }
 
 impl Tab {

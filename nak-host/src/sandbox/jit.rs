@@ -47,14 +47,15 @@ thread_local! {
     static FAULT_ADDRESS: Cell<usize> = const { Cell::new(0) };
 }
 
+#[rustfmt::skip]
 pub(super) struct NativeCode {
-    base: NonNull<u8>,
-    len: usize,
-    code_bytes: usize,
-    table_offset: usize,
-    table_len: usize,
-    epilogue: usize,
-    signature: [u8; 64],
+    base         : NonNull<u8>,
+    len          : usize,
+    code_bytes   : usize,
+    table_offset : usize,
+    table_len    : usize,
+    epilogue     : usize,
+    signature    : [u8; 64],
 }
 
 // @SAFETY The code region behind `base` is owned by this value and by no other pointer, and a run sets `NATIVE_RUN` and reads `FAULT_ADDRESS` on the thread that calls it, so a move to another thread hands over the code with its fault state
@@ -289,22 +290,23 @@ struct TableEntry {
     count: u32,
 }
 
+#[rustfmt::skip]
 #[derive(Default)]
 struct Translator {
-    encoder: Encoder,
-    registers: [GuestRegister; 32],
-    is_block_start: Vec<bool>,
-    loop_lengths: Vec<u32>,
-    labels: Vec<usize>,
-    entries: Vec<TableEntry>,
-    jumps: Vec<Fixup>,
-    exits: Vec<Fixup>,
-    charges: Vec<Fixup>,
-    table_references: Vec<usize>,
-    code_len: u32,
-    epilogue: usize,
-    fuel_exit: usize,
-    aligned_until: u32,
+    encoder          : Encoder,
+    registers        : [GuestRegister; 32],
+    is_block_start   : Vec<bool>,
+    loop_lengths     : Vec<u32>,
+    labels           : Vec<usize>,
+    entries          : Vec<TableEntry>,
+    jumps            : Vec<Fixup>,
+    exits            : Vec<Fixup>,
+    charges          : Vec<Fixup>,
+    table_references : Vec<usize>,
+    code_len         : u32,
+    epilogue         : usize,
+    fuel_exit        : usize,
+    aligned_until    : u32,
 }
 
 impl Translator {

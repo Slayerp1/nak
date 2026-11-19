@@ -12,20 +12,21 @@ use crate::scroll::Glide;
 
 const WORD_SEPARATORS: [char; 5] = [' ', '\n', '\\', '/', '.'];
 
+#[rustfmt::skip]
 pub struct TextEdit {
-    text: String,
-    caret: usize,
-    anchor: Option<usize>,
-    unit: TextUnit,
-    unit_origin: [usize; 2],
-    scroll: [i32; 2],
-    glide: Glide,
-    follows_caret: bool,
-    desired_x: Option<i32>,
-    max_bytes: usize,
-    is_multiline: bool,
-    has_changed: bool,
-    preedit: String,
+    text          : String,
+    caret         : usize,
+    anchor        : Option<usize>,
+    unit          : TextUnit,
+    unit_origin   : [usize; 2],
+    scroll        : [i32; 2],
+    glide         : Glide,
+    follows_caret : bool,
+    desired_x     : Option<i32>,
+    max_bytes     : usize,
+    is_multiline  : bool,
+    has_changed   : bool,
+    preedit       : String,
 }
 
 impl TextEdit {

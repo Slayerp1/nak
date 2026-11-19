@@ -269,18 +269,19 @@ fn write_frame_log(path: &Path, app: &mut App) -> Result<(), String> {
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
+#[rustfmt::skip]
 #[derive(Default)]
 struct Options {
-    address: Option<OsString>,
-    name_of_gpu: Option<String>,
-    present_mode: Option<vk::PresentModeKHR>,
-    uses_interpreter: bool,
-    data_dir: Option<PathBuf>,
-    frame_log: Option<PathBuf>,
-    measure_startup: bool,
-    measure_resize: bool,
-    screenshot: Option<PathBuf>,
-    page_size: Option<PageSize>,
+    address          : Option<OsString>,
+    name_of_gpu      : Option<String>,
+    present_mode     : Option<vk::PresentModeKHR>,
+    uses_interpreter : bool,
+    data_dir         : Option<PathBuf>,
+    frame_log        : Option<PathBuf>,
+    measure_startup  : bool,
+    measure_resize   : bool,
+    screenshot       : Option<PathBuf>,
+    page_size        : Option<PageSize>,
 }
 
 enum Action {
@@ -373,14 +374,15 @@ enum FlagId {
     Size,
 }
 
+#[rustfmt::skip]
 struct Flag {
-    id: FlagId,
-    name: &'static str,
-    short_name: Option<&'static str>,
-    placeholder: Option<&'static str>,
-    section: &'static str,
-    is_experimental: bool,
-    description: &'static str,
+    id              : FlagId,
+    name            : &'static str,
+    short_name      : Option<&'static str>,
+    placeholder     : Option<&'static str>,
+    section         : &'static str,
+    is_experimental : bool,
+    description     : &'static str,
 }
 
 impl Flag {

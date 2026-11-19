@@ -282,12 +282,14 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a square ghost button with the `ICON_*` character `icon`. Any other character writes an empty button.
+    /// An `id` of 0 writes a disabled button, as in `style_button`.
     pub fn icon_button(&mut self, id: u64, icon: char) -> Response {
         let style = self.style_icon_button(id);
         self.text(style, pick_icon_text(icon))
     }
 
     /// Writes a row as wide as its parent, with `key` in a column 120 pixels wide in `Theme::text_muted` and `value` after it in `Theme::text`, wrapping at the width left.
+    /// The parent needs a `w` or `expand_w`, because a parent sized by its content leaves `value` 0 pixels and the value draws nothing.
     pub fn kv_row(&mut self, key: &str, value: impl TextSource) {
         let color = self.theme.text;
         self.kv_row_colored(key, value, color);
@@ -469,6 +471,7 @@ impl<S: ElementSink> Ui<S> {
 
     /// Writes a switch, on when `on`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips its state on `clicked`. An `id` of 0 writes a disabled toggle.
     /// The switch is `TOGGLE_WIDTH` by `TOGGLE_HEIGHT` pixels, and an empty `label` writes the switch with nothing beside it.
+    /// Over an enabled toggle the Host shows the `Pointer` and paints the switch in its hover color, and in its pressed color while the row is pressed.
     pub fn toggle(&mut self, id: u64, label: impl TextSource, on: bool) -> Response {
         let label = self.write_label(label);
         self.write_toggle(id, label, on)
@@ -1519,7 +1522,7 @@ pub struct Response {
 pub struct Theme {
     /// The page behind everything.
     pub bg: u32,
-    /// A card on the page.
+    /// A card on the page, a shade between `bg` and `surface`.
     pub card: u32,
     /// A button, a panel or a text input at rest.
     pub surface: u32,

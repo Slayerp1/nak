@@ -223,7 +223,7 @@ fn write_controls(ui: &mut Ui, app: &App) {
     let card = ui.style_panel().col().pad(12).gap(8).id(HOVER_CARD);
     let hover = Paint::new().border(theme.primary, 2).shadow(8);
     ui.container(card.hover(hover), |ui| {
-        let line = Style::new().font(14).text_color(theme.text_muted);
+        let line = Style::new().font(16).text_color(theme.text_muted);
         ui.text(line, "The Host paints this card under the pointer.");
         ui.button(CARD_BUTTON, "Press", Variant::Primary);
     });
@@ -244,7 +244,7 @@ fn write_fields(ui: &mut Ui, sent_text: &TextBuffer<FIELD_BYTES>) {
             ui.request_focus(item_id(FIELD_ID_NAME, 0));
         }
     });
-    let sent = Style::new().id(SENT).font(14).text_color(theme.text_muted);
+    let sent = Style::new().id(SENT).font(16).text_color(theme.text);
     ui.text(sent, sent_text);
     let notes = ui.style_text_area(NOTES).h(NOTES_HEIGHT);
     ui.text_input(notes, &NOTES_TEXT, "Notes, up to 1 MB");
@@ -265,18 +265,18 @@ fn write_telemetry(ui: &mut Ui, app: &mut App, tick: u32) {
     } else {
         Tone::Danger
     };
-    ui.container(Style::new().row().gap(24), |ui| {
+    ui.container(Style::new().row().expand_w().gap(24), |ui| {
         ui.container(Style::new().row().center_cross().gap(8), |ui| {
             ui.button(LESS, pick_icon_text(ICON_MINUS), Variant::Secondary);
             ui.container(Style::new().col().w(PROGRESS_WIDTH), |ui| {
                 ui.progress_bar(permille as u16, tone);
             });
             ui.button(MORE, pick_icon_text(ICON_PLUS), Variant::Secondary);
-            let value = Style::new().font(14).text_color(theme.text_muted);
+            let value = Style::new().font(16).text_color(theme.text);
             ui.text(value, (permille, " / ", PERMILLE_MAX));
             ui.toggle(ANIMATE, "Animate", animating);
         });
-        ui.container(Style::new().col().gap(4), |ui| {
+        ui.container(Style::new().col().expand_w().gap(4), |ui| {
             ui.kv_row("clicks", app.clicks);
             let elements = ui.element_count();
             ui.kv_row("elements", elements);
@@ -300,7 +300,7 @@ fn write_masonry(ui: &mut Ui) {
             ui.container(panel.w(CARD_WIDTH).expand_w(), |ui| {
                 let title = Style::new().font(16).text_color(theme.text);
                 ui.text(title, card.title);
-                let line = Style::new().font(14).text_color(theme.text_muted);
+                let line = Style::new().font(16).text_color(theme.text_muted);
                 for text in &CARD_LINES[..card.line_count] {
                     ui.text(line.wrap().expand_w(), *text);
                 }
@@ -340,7 +340,7 @@ fn write_modal(ui: &mut Ui) {
     let theme = ui.theme;
     ui.modal(MODAL_BACKDROP, MODAL_WIDTH, |ui| {
         ui.text(Style::new().font(20).text_color(theme.text), "Modal");
-        let body = Style::new().font(14).text_color(theme.text_muted);
+        let body = Style::new().font(16).text_color(theme.text_muted);
         ui.text(body, "Close it here or click outside.");
         ui.button(CLOSE_MODAL, "Close", Variant::Primary);
     });

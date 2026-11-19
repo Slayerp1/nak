@@ -102,6 +102,8 @@ fn a_frame_after_a_pause_asks_for_one_more_frame_only_while_the_performance_rows
             "Mailbox",
             0,
             0,
+            None,
+            0.0,
             start + Duration::from_millis(ms),
         )
     };
@@ -114,6 +116,44 @@ fn a_frame_after_a_pause_asks_for_one_more_frame_only_while_the_performance_rows
     assert!(!record(&mut shell, 2010));
     shell.devtools.visible = false;
     assert!(!record(&mut shell, 3000));
+}
+
+// Catches a cause out of its order of precedence, a resize or a scroll compared with a frame other than the one before, and a frame log that misses a frame or its guest render and scroll position.
+#[test]
+fn each_frame_takes_the_first_of_resize_input_guest_render_and_scroll_as_its_cause() {
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    shell.start_frame_log();
+    let start = Instant::now();
+    let frames = [
+        (1, Some("move"), true, 10),
+        (1, Some("move"), true, 20),
+        (1, Some("press"), true, 30),
+        (1, Some("release"), true, 40),
+        (1, Some("wheel"), true, 50),
+        (1, None, true, 60),
+        (1, None, false, 70),
+        (1, None, false, 70),
+    ];
+    for (resizes, input, has_adopted_job, scroll_y) in frames {
+        shell.has_adopted_job = has_adopted_job;
+        shell.get_view_mut(0).input.scroll_y = scroll_y;
+        shell.record_renderer_timings(0.0, 0.0, 0.0, 0.0, "Mailbox", resizes, 0, input, 0.0, start);
+    }
+    let log = shell.take_frame_log().expect("the log was started");
+    let causes: Vec<_> = log.iter().map(|record| record.cause).collect();
+    assert_eq!(
+        causes,
+        [
+            "resize", "move", "press", "release", "wheel", "guest", "scroll", "other"
+        ]
+    );
+    let rendered: Vec<_> = log.iter().map(|record| record.has_rendered_guest).collect();
+    assert_eq!(
+        rendered,
+        frames.map(|(_, _, has_adopted_job, _)| has_adopted_job)
+    );
+    let scrolls: Vec<_> = log.iter().map(|record| record.scroll_y).collect();
+    assert_eq!(scrolls, frames.map(|(_, _, _, scroll_y)| scroll_y));
 }
 
 // Catches a View cursor that advances by the count of the first solve of a View when its second solve wrote a different count, or a View slice that runs into the shell reserve, which overlaps or drops primitives between panes.

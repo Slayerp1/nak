@@ -14,11 +14,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{CursorGrabMode, CursorIcon, Icon, Window, WindowId};
 
+use crate::frame_log::FrameRecord;
 use crate::layout::ClipRect;
 use crate::os::desktop;
-use crate::os::startup::StartupTimer;
+use crate::os::startup::{StartupTimer, print_to_parent_console};
 use crate::renderer::{FrameOutcome, Renderer, RendererError, VulkanBase};
-use crate::shell::{ImeFocus, MIN_RENDER_DEADLINE, Shell};
+use crate::shell::{BAR_HEIGHT, ImeFocus, MIN_RENDER_DEADLINE, Shell};
 use crate::view::calculate_elapsed_us;
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
@@ -29,6 +30,12 @@ const DEFAULT_PRESENT_MODE: vk::PresentModeKHR = vk::PresentModeKHR::MAILBOX;
 const DEFAULT_REFRESH_PERIOD: Duration = Duration::from_nanos(16_666_667);
 const MILLIHERTZ_PERIOD: Duration = Duration::from_secs(1000);
 const ONE_HZ_IN_MILLIHERTZ: u32 = 1000;
+const LARGEST_RESIZE_PAGE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
+const SMALLEST_RESIZE_PAGE: PhysicalSize<u32> = PhysicalSize::new(800, 500);
+const RESIZE_STEPS_PER_SWEEP: u32 = 60;
+const RESIZE_INTERVAL: Duration = Duration::from_millis(16);
+const RESIZE_SETTLE_TIME: Duration = Duration::from_secs(3);
+const RESIZE_RUN_TIME: Duration = Duration::from_secs(20);
 
 pub struct VulkanStartup {
     pub base: Result<VulkanBase, RendererError>,
@@ -45,12 +52,15 @@ pub struct App {
     present_mode: vk::PresentModeKHR,
     present_mode_is_automatic: bool,
     measure_startup: bool,
+    measure_resize: bool,
+    resize_run: Option<ResizeRun>,
     cursor: CursorIcon,
     is_pointer_locked: bool,
     ime_focus: Option<ImeFocus>,
     ime_caret: Option<ClipRect>,
     resizes: u64,
     frames_presented: u64,
+    waiting_input: Option<WaitingInput>,
     failure: Option<String>,
 }
 
@@ -61,6 +71,7 @@ impl App {
         timer: StartupTimer,
         present_mode: Option<vk::PresentModeKHR>,
         measure_startup: bool,
+        measure_resize: bool,
     ) -> Self {
         Self {
             renderer: None,
@@ -72,18 +83,25 @@ impl App {
             present_mode: present_mode.unwrap_or(DEFAULT_PRESENT_MODE),
             present_mode_is_automatic: present_mode.is_none(),
             measure_startup,
+            measure_resize,
+            resize_run: None,
             cursor: CursorIcon::Default,
             is_pointer_locked: false,
             ime_focus: None,
             ime_caret: None,
             resizes: 0,
             frames_presented: 0,
+            waiting_input: None,
             failure: None,
         }
     }
 
     pub fn take_failure(&mut self) -> Option<String> {
         self.failure.take()
+    }
+
+    pub fn take_frame_log(&mut self) -> Option<Vec<FrameRecord>> {
+        self.shell.take_frame_log()
     }
 }
 
@@ -105,18 +123,12 @@ impl ApplicationHandler for App {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(_) => {
-                self.resizes += 1;
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.mark_swapchain_stale();
-                }
-                // @PERF The frame is drawn inside the size message because request_redraw is a WM_PAINT that waits for an empty queue and the DWM stretches the previous frame until then
-                self.draw(event_loop, false);
-            }
+            WindowEvent::Resized(_) => self.apply_resize(event_loop),
             WindowEvent::RedrawRequested => self.draw(event_loop, true),
             WindowEvent::CursorMoved { position, .. } => {
+                let arrived = Instant::now();
                 if self.shell.record_pointer(position) {
-                    self.request_redraw();
+                    self.request_input_frame("move", arrived);
                 }
             }
             // CursorLeft leaves a drag running, because Windows keeps the capture while the button is down and sends CursorLeft as soon as the pointer crosses the client edge
@@ -137,8 +149,9 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.shell.scroll(delta, Instant::now()) {
-                    self.request_redraw();
+                let arrived = Instant::now();
+                if self.shell.scroll(delta, arrived) {
+                    self.request_input_frame("wheel", arrived);
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -181,16 +194,20 @@ impl ApplicationHandler for App {
 
     // Windows repeats only the key pressed last, so a held Esc is timed by the event loop
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.shell.advance_deadlines(Instant::now()) {
+        let now = Instant::now();
+        if self.shell.advance_deadlines(now) {
             self.request_redraw();
         }
+        let resize_wake = self.step_resize_run(event_loop, now);
         self.update_pointer_lock();
         self.update_ime();
-        let control_flow = self
+        let deadline = self
             .shell
             .get_next_deadline()
-            .map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
-        event_loop.set_control_flow(control_flow);
+            .into_iter()
+            .chain(resize_wake)
+            .min();
+        event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
@@ -284,6 +301,15 @@ impl App {
         }
     }
 
+    fn apply_resize(&mut self, event_loop: &ActiveEventLoop) {
+        self.resizes += 1;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.mark_swapchain_stale();
+        }
+        // @PERF The frame is drawn inside the size message because request_redraw is a WM_PAINT that waits for an empty queue and the DWM stretches the previous frame until then
+        self.draw(event_loop, false);
+    }
+
     fn render_frame(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -298,6 +324,8 @@ impl App {
         let Some(mut slot) = renderer.begin_frame().map_err(|error| error.to_string())? else {
             return Ok(());
         };
+        let input = self.waiting_input.take();
+        let frame_size = PhysicalSize::new(slot.viewport_w, slot.viewport_h);
         let frame = self.shell.render_frame(&mut slot);
         if frame.exit_requested {
             event_loop.exit();
@@ -312,6 +340,7 @@ impl App {
         let outcome = renderer
             .end_frame(frame.primitive_count)
             .map_err(|error| error.to_string())?;
+        let input_to_present_us = input.map_or(0.0, |input| calculate_elapsed_us(input.arrived));
         let record_submit_us = renderer.get_record_submit_us();
         let wait_us = renderer.get_wait_us();
         let gpu_us = renderer.get_gpu_time_us();
@@ -348,7 +377,7 @@ impl App {
                 let refresh_period = self.calculate_refresh_period();
                 self.shell
                     .update_render_deadline(frame_us, gpu_us, refresh_period);
-                self.finish_presented_frame(event_loop);
+                self.finish_presented_frame(event_loop, frame_size);
             }
             FrameOutcome::SwapchainOutOfDate => self.request_redraw(),
         }
@@ -360,6 +389,8 @@ impl App {
             present_mode,
             self.resizes,
             self.frames_presented,
+            input.map(|input| input.kind),
+            input_to_present_us,
             frame_started,
         );
         if needs_timings_frame {
@@ -369,10 +400,17 @@ impl App {
         Ok(())
     }
 
-    fn finish_presented_frame(&mut self, event_loop: &ActiveEventLoop) {
+    fn finish_presented_frame(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        frame_size: PhysicalSize<u32>,
+    ) {
         self.frames_presented += 1;
         if self.frames_presented == 1 {
             self.timer.mark("first_present");
+        }
+        if let Some(run) = &mut self.resize_run {
+            run.record_presented(frame_size);
         }
         if self.measure_startup && !self.shell.has_loading_view() {
             if self.frames_presented > 1 {
@@ -381,6 +419,9 @@ impl App {
             self.timer.print();
             event_loop.exit();
         } else {
+            if self.measure_resize && self.resize_run.is_none() && !self.shell.has_loading_view() {
+                self.resize_run = Some(ResizeRun::new(Instant::now()));
+            }
             if (2..TRANSITION_FRAMES).contains(&self.frames_presented)
                 || self.shell.has_redraw_request()
             {
@@ -390,6 +431,33 @@ impl App {
                 self.set_transitions_disabled(false);
             }
         }
+    }
+
+    fn step_resize_run(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> Option<Instant> {
+        let run = self.resize_run.as_mut().filter(|_| !event_loop.exiting())?;
+        if now >= run.ends_at {
+            run.print(self.resizes);
+            event_loop.exit();
+            return None;
+        }
+        let Some(size) = run.find_next_size(now) else {
+            return Some(run.calculate_wake_time());
+        };
+        let window = self.window.as_ref()?;
+        let before = window.inner_size();
+        let applied = window.request_inner_size(size);
+        // A compositor that keeps the old size draws no frame for the request, so the run awaits none and goes on
+        let awaited_size = (applied != Some(before)).then(|| applied.unwrap_or(size));
+        run.record_request(awaited_size, now, self.resizes);
+        let Some(applied) = applied else {
+            // Windows holds back the Resized of a size asked for inside a handler until the loop wakes again
+            return Some(now);
+        };
+        // Wayland applies the size inside the call, rounded to its scale, and sends no Resized for it
+        if applied != before {
+            self.apply_resize(event_loop);
+        }
+        self.resize_run.as_ref().map(ResizeRun::calculate_wake_time)
     }
 
     fn apply_key(&mut self, event: &KeyEvent) {
@@ -415,7 +483,7 @@ impl App {
             .shell
             .apply_mouse_button(button, is_pressed, now, size.width, size.height)
         {
-            self.request_redraw();
+            self.request_input_frame(if is_pressed { "press" } else { "release" }, now);
         }
     }
 
@@ -517,8 +585,198 @@ impl App {
         }
     }
 
+    fn request_input_frame(&mut self, kind: &'static str, arrived: Instant) {
+        self.waiting_input
+            .get_or_insert(WaitingInput { kind, arrived });
+        self.request_redraw();
+    }
+
     fn fail(&mut self, event_loop: &ActiveEventLoop, message: String) {
         self.failure = Some(message);
         event_loop.exit();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WaitingInput {
+    kind: &'static str,
+    arrived: Instant,
+}
+
+struct ResizeRun {
+    sweep_starts_at: Instant,
+    ends_at: Instant,
+    requested_at: Instant,
+    requested_sizes: u32,
+    awaited_size: Option<PhysicalSize<u32>>,
+    resizes_before: Option<u64>,
+}
+
+impl ResizeRun {
+    fn new(started: Instant) -> Self {
+        let sweep_starts_at = started + RESIZE_SETTLE_TIME;
+        Self {
+            sweep_starts_at,
+            ends_at: sweep_starts_at + RESIZE_RUN_TIME,
+            requested_at: started,
+            requested_sizes: 0,
+            awaited_size: None,
+            resizes_before: None,
+        }
+    }
+
+    // @INVARIANT Request 0 is the largest size, asked for at once and held for the settle time, so a script can click the page before the sweep, and request n after it is step n of the sweep
+    fn find_next_size(&self, now: Instant) -> Option<PhysicalSize<u32>> {
+        let is_due =
+            self.awaited_size.is_none() && now < self.ends_at && now >= self.calculate_due_time();
+        is_due.then(|| calculate_resize_size(self.requested_sizes))
+    }
+
+    fn calculate_wake_time(&self) -> Instant {
+        match self.awaited_size {
+            Some(_) => self.ends_at,
+            None => self.ends_at.min(self.calculate_due_time()),
+        }
+    }
+
+    fn calculate_due_time(&self) -> Instant {
+        match self.requested_sizes {
+            0 => self.requested_at,
+            1 => self.sweep_starts_at,
+            _ => self.requested_at + RESIZE_INTERVAL,
+        }
+    }
+
+    fn record_request(
+        &mut self,
+        awaited_size: Option<PhysicalSize<u32>>,
+        now: Instant,
+        resizes: u64,
+    ) {
+        if self.requested_sizes == 1 {
+            self.resizes_before = Some(resizes);
+        }
+        self.requested_sizes += 1;
+        self.requested_at = now;
+        self.awaited_size = awaited_size;
+    }
+
+    fn record_presented(&mut self, frame_size: PhysicalSize<u32>) {
+        if self.awaited_size == Some(frame_size) {
+            self.awaited_size = None;
+        }
+    }
+
+    fn print(&self, resizes: u64) {
+        let sizes_requested = self.requested_sizes.saturating_sub(1);
+        let resizes_drawn = self.resizes_before.map_or(0, |before| resizes - before);
+        print_to_parent_console(|_| {
+            eprintln!("sizes_requested\t{sizes_requested}");
+            eprintln!("resizes_drawn\t{resizes_drawn}");
+        });
+    }
+}
+
+fn calculate_resize_size(step: u32) -> PhysicalSize<u32> {
+    let phase = step % (2 * RESIZE_STEPS_PER_SWEEP);
+    let position = phase.min(2 * RESIZE_STEPS_PER_SWEEP - phase);
+    let shrink = |largest: u32, smallest: u32| {
+        largest - (largest - smallest) * position / RESIZE_STEPS_PER_SWEEP
+    };
+    PhysicalSize::new(
+        shrink(LARGEST_RESIZE_PAGE.width, SMALLEST_RESIZE_PAGE.width),
+        shrink(LARGEST_RESIZE_PAGE.height, SMALLEST_RESIZE_PAGE.height) + u32::from(BAR_HEIGHT),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+    use crate::pages::HostPage;
+    use crate::view::View;
+
+    fn build_app() -> App {
+        let worker = thread::spawn(|| VulkanStartup {
+            base: Err(RendererError::NoSuitableGpu {
+                summaries_of_gpus: Vec::new(),
+            }),
+            timer: StartupTimer::start(),
+        });
+        let shell = Shell::new(View::from_page(HostPage::Home));
+        App::new(shell, worker, StartupTimer::start(), None, false, false)
+    }
+
+    // Catches a later event that replaces the one waiting, which hides the wait of the first, and a frame that leaves the input waiting, which charges it to the next frame again.
+    #[test]
+    fn the_first_input_waits_until_a_frame_takes_it() {
+        let mut app = build_app();
+        let arrived = Instant::now();
+        app.request_input_frame("move", arrived);
+        app.request_input_frame("press", arrived + Duration::from_millis(3));
+        let taken = app.waiting_input.take().expect("an input waits");
+        assert_eq!((taken.kind, taken.arrived), ("move", arrived));
+        assert!(app.waiting_input.take().is_none());
+        app.request_input_frame("wheel", arrived + Duration::from_millis(5));
+        assert_eq!(app.waiting_input.map(|input| input.kind), Some("wheel"));
+    }
+
+    // Catches a path that starts, turns or comes back at another size than the sweep of the resize benchmark, a turn that repeats the smallest size, and a step that leaves the sizes of the sweep.
+    #[test]
+    fn the_resize_path_turns_at_step_60_and_is_back_at_its_first_size_at_step_120() {
+        let bar = u32::from(BAR_HEIGHT);
+        assert_eq!(calculate_resize_size(0), PhysicalSize::new(1280, 800 + bar));
+        assert_eq!(calculate_resize_size(1), PhysicalSize::new(1272, 795 + bar));
+        assert_eq!(calculate_resize_size(60), PhysicalSize::new(800, 500 + bar));
+        assert_eq!(calculate_resize_size(61), calculate_resize_size(59));
+        assert_eq!(calculate_resize_size(120), calculate_resize_size(0));
+        for step in 0..=240 {
+            let size = calculate_resize_size(step);
+            assert!(
+                (800..=1280).contains(&size.width)
+                    && (500 + bar..=800 + bar).contains(&size.height),
+                "step {step} gives {size:?}"
+            );
+        }
+    }
+
+    // Catches a sweep that starts before the settle time is over, a size asked for before 16 ms have passed or before a frame of the size asked for last was presented, a frame of another size taken for that frame, a refused size that stalls the run, the resizes of the settle time counted as drawn, a wake time that spins, and a size asked for after the run ended.
+    #[test]
+    fn the_run_settles_at_the_largest_size_then_asks_for_a_size_every_16_ms_once_the_last_was_presented()
+     {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut run = ResizeRun::new(start);
+        let settle = run.find_next_size(start);
+        assert_eq!(settle, Some(calculate_resize_size(0)));
+        run.record_request(settle, start, 1);
+        assert_eq!(run.find_next_size(at(40)), None);
+        assert_eq!(run.calculate_wake_time(), at(23_000));
+        run.record_presented(calculate_resize_size(5));
+        assert_eq!(run.find_next_size(at(40)), None);
+        run.record_presented(calculate_resize_size(0));
+        assert_eq!(run.find_next_size(at(2_999)), None);
+        assert_eq!(run.calculate_wake_time(), at(3_000));
+        let first = run.find_next_size(at(3_000));
+        assert_eq!(first, Some(calculate_resize_size(1)));
+        run.record_request(first, at(3_000), 4);
+        run.record_presented(calculate_resize_size(1));
+        assert_eq!(run.find_next_size(at(3_015)), None);
+        assert_eq!(run.calculate_wake_time(), at(3_016));
+        assert_eq!(
+            run.find_next_size(at(3_016)),
+            Some(calculate_resize_size(2))
+        );
+        run.record_request(None, at(3_016), 5);
+        assert_eq!(
+            run.find_next_size(at(3_032)),
+            Some(calculate_resize_size(3))
+        );
+        assert_eq!(run.resizes_before, Some(4));
+        run.record_request(Some(calculate_resize_size(3)), at(22_990), 5);
+        run.record_presented(calculate_resize_size(3));
+        assert_eq!(run.calculate_wake_time(), at(23_000));
+        assert_eq!(run.find_next_size(at(23_000)), None);
     }
 }

@@ -3,6 +3,7 @@
 pub mod atlas;
 pub mod data_dir;
 pub mod fetch;
+pub mod frame_log;
 pub mod layout;
 pub mod os;
 pub mod pages;
@@ -24,6 +25,7 @@ mod pipeline;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
+use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -34,6 +36,7 @@ use nak_abi::RELEASE_DATE;
 use winit::event_loop::EventLoop;
 
 use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, find_data_dir};
+use crate::frame_log::format_frame_log;
 use crate::os::startup::StartupTimer;
 use crate::pages::HostPage;
 use crate::renderer::{RendererError, VulkanBase};
@@ -58,7 +61,7 @@ const MAX_SUGGESTION_DISTANCE: usize = 2;
 const PRESENT_MODES: &str = "fifo, mailbox or immediate";
 const ENGINES: &str = "jit or interpreter";
 #[rustfmt::skip]
-const FLAGS: [Flag; 9] = [
+const FLAGS: [Flag; 11] = [
     Flag { id: FlagId::DataDir,        name: "--data-dir",        short_name: None,       placeholder: Some("<path>"),   section: "OPTIONS",     is_experimental: false, description: "keep settings and data here (or NAK_DATA_DIR)" },
     Flag { id: FlagId::Help,           name: "--help",            short_name: Some("-h"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print this help" },
     Flag { id: FlagId::Version,        name: "--version",         short_name: Some("-V"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print the version" },
@@ -67,7 +70,9 @@ const FLAGS: [Flag; 9] = [
     Flag { id: FlagId::Gpu,            name: "--gpu",             short_name: None,       placeholder: Some("<name>"),   section: "DIAGNOSTICS", is_experimental: false, description: "use the GPU whose name contains this text" },
     Flag { id: FlagId::Present,        name: "--present",         short_name: None,       placeholder: Some("<mode>"),   section: "DIAGNOSTICS", is_experimental: false, description: "fifo, mailbox or immediate, automatic by default" },
     Flag { id: FlagId::Engine,         name: "--engine",          short_name: None,       placeholder: Some("<engine>"), section: "DIAGNOSTICS", is_experimental: false, description: "jit or interpreter, jit by default" },
+    Flag { id: FlagId::FrameLog,       name: "--frame-log",       short_name: None,       placeholder: Some("<file>"),   section: "DIAGNOSTICS", is_experimental: false, description: "write the times of every frame to this file at exit" },
     Flag { id: FlagId::MeasureStartup, name: "--measure-startup", short_name: None,       placeholder: None,             section: "DIAGNOSTICS", is_experimental: false, description: "time the startup stages, exit after the first frame" },
+    Flag { id: FlagId::MeasureResize,  name: "--measure-resize",  short_name: None,       placeholder: None,             section: "DIAGNOSTICS", is_experimental: false, description: "resize along the benchmark path for 20 s, then exit" },
 ];
 
 fn main() -> ExitCode {
@@ -166,17 +171,24 @@ fn run(options: Options, has_display_filter: bool, mut timer: StartupTimer) -> R
     settings.reads_os_registration = true;
     shell.set_settings(settings);
     shell.install_wake(event_loop.create_proxy());
+    if options.frame_log.is_some() {
+        shell.start_frame_log();
+    }
     let mut app = App::new(
         shell,
         worker,
         timer,
         options.present_mode,
         options.measure_startup,
+        options.measure_resize,
     );
-    event_loop
-        .run_app(&mut app)
-        .map_err(|error| format!("the event loop failed: {error}"))?;
-    app.take_failure().map_or(Ok(()), Err)
+    let ran = event_loop.run_app(&mut app);
+    let written = options
+        .frame_log
+        .as_deref()
+        .map_or(Ok(()), |path| write_frame_log(path, &mut app));
+    ran.map_err(|error| format!("the event loop failed: {error}"))?;
+    app.take_failure().map_or(written, Err)
 }
 
 fn open_guest(path: &Path, timer: &mut StartupTimer) -> Result<View, String> {
@@ -186,6 +198,12 @@ fn open_guest(path: &Path, timer: &mut StartupTimer) -> Result<View, String> {
     Ok(view)
 }
 
+fn write_frame_log(path: &Path, app: &mut App) -> Result<(), String> {
+    let records = app.take_frame_log().unwrap_or_default();
+    fs::write(path, format_frame_log(&records))
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
 #[derive(Default)]
 struct Options {
     address: Option<OsString>,
@@ -193,7 +211,9 @@ struct Options {
     present_mode: Option<vk::PresentModeKHR>,
     uses_interpreter: bool,
     data_dir: Option<PathBuf>,
+    frame_log: Option<PathBuf>,
     measure_startup: bool,
+    measure_resize: bool,
 }
 
 enum Action {
@@ -270,7 +290,9 @@ enum FlagId {
     Gpu,
     Present,
     Engine,
+    FrameLog,
     MeasureStartup,
+    MeasureResize,
 }
 
 struct Flag {
@@ -405,7 +427,9 @@ fn apply_flag(
                 }
             };
         }
+        FlagId::FrameLog => options.frame_log = Some(PathBuf::from(value?)),
         FlagId::MeasureStartup => options.measure_startup = true,
+        FlagId::MeasureResize => options.measure_resize = true,
     }
     Ok(None)
 }
@@ -627,6 +651,28 @@ mod tests {
         let options = expect_options(&["--data-dir", "profile", "hello.nak"]);
         assert_eq!(options.data_dir, Some(PathBuf::from("profile")));
         assert_eq!(options.address, Some(OsString::from("hello.nak")));
+    }
+
+    // Catches a frame log file or a resize run that the parser drops, a resize run that takes the address as its value, a frame log with no file, and a second frame log that replaces the first.
+    #[test]
+    fn the_frame_log_takes_one_file_and_the_resize_run_takes_no_value() {
+        let options = expect_options(&[
+            "--frame-log",
+            "frames.tsv",
+            "--measure-resize",
+            "dashboard.nak",
+        ]);
+        assert_eq!(options.frame_log, Some(PathBuf::from("frames.tsv")));
+        assert!(options.measure_resize);
+        assert_eq!(options.address, Some(OsString::from("dashboard.nak")));
+        assert!(matches!(
+            parse(&["--frame-log", "--measure-resize"]),
+            Err(UsageError::MissingValue("--frame-log"))
+        ));
+        assert!(matches!(
+            parse(&["--frame-log", "a.tsv", "--frame-log", "b.tsv"]),
+            Err(UsageError::RepeatedFlag("--frame-log"))
+        ));
     }
 
     #[test]

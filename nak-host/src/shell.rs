@@ -18,6 +18,7 @@ use winit::window::CursorIcon;
 
 use crate::atlas::{Atlas, BakedAtlas};
 use crate::fetch::{LoadPayload, LoadResult, RemoteAddress, WakeProxy};
+use crate::frame_log::{FrameRecord, RESERVED_FRAMES};
 use crate::layout::{
     ClipRect, FocusedField, FontAtlas, LayoutSolveResult, LayoutSolver, TextPos, TextSelection,
 };
@@ -55,7 +56,7 @@ mod ui;
 mod workers;
 
 pub const MIN_RENDER_DEADLINE: Duration = Duration::from_micros(1500);
-const BAR_HEIGHT: u16 = 36;
+pub const BAR_HEIGHT: u16 = 36;
 const REVEAL_ZONE_PX: u16 = BAR_HEIGHT / 2;
 const BAR_REVEAL_DURATION: Duration = Duration::from_millis(2500);
 const BODY_PADDING: u16 = 8;
@@ -137,6 +138,7 @@ pub struct Shell {
     has_adopted_job       : bool,
     deadline_wait_us      : f64,
     advanced_us           : u64,
+    frame_log             : Option<Vec<FrameRecord>>,
 }
 
 impl Shell {
@@ -186,6 +188,7 @@ impl Shell {
             has_adopted_job: false,
             deadline_wait_us: 0.0,
             advanced_us: 0,
+            frame_log: None,
         }
     }
 
@@ -206,6 +209,14 @@ impl Shell {
 
     pub fn set_settings(&mut self, settings: SettingsState) {
         self.settings = settings;
+    }
+
+    pub fn start_frame_log(&mut self) {
+        self.frame_log = Some(Vec::with_capacity(RESERVED_FRAMES));
+    }
+
+    pub fn take_frame_log(&mut self) -> Option<Vec<FrameRecord>> {
+        self.frame_log.take()
     }
 
     pub fn refresh_settings(&mut self) -> bool {
@@ -463,9 +474,12 @@ impl Shell {
         present_mode: &'static str,
         resizes: u64,
         frames_presented: u64,
+        input: Option<&'static str>,
+        input_to_present_us: f64,
         frame_started: Instant,
     ) -> bool {
         let timings = &mut self.devtools.timings;
+        let has_resized = resizes != timings.resizes;
         timings.record_submit_us = record_submit_us;
         timings.gpu_us = gpu_us;
         timings.frame_us = frame_us;
@@ -473,6 +487,7 @@ impl Shell {
         timings.present_mode = present_mode;
         timings.resizes = resizes;
         timings.frames_presented = frames_presented;
+        self.record_frame(has_resized, input, input_to_present_us, frame_started);
         self.devtools.add_frame(frame_started)
     }
 
@@ -864,6 +879,32 @@ impl Shell {
 }
 
 impl Shell {
+    fn record_frame(
+        &mut self,
+        has_resized: bool,
+        input: Option<&'static str>,
+        input_to_present_us: f64,
+        frame_started: Instant,
+    ) {
+        let Some(mut frame_log) = self.frame_log.take() else {
+            return;
+        };
+        let scroll_y = self.get_active_view().input.scroll_y;
+        let has_scrolled = (frame_log.last()).is_some_and(|last| last.scroll_y != scroll_y);
+        let has_rendered_guest = self.has_adopted_job;
+        let since_start = frame_started.saturating_duration_since(self.started);
+        frame_log.push(FrameRecord {
+            at_us: since_start.as_secs_f64() * 1e6,
+            cause: pick_frame_cause(has_resized, input, has_rendered_guest, has_scrolled),
+            input,
+            input_to_present_us,
+            has_rendered_guest,
+            scroll_y,
+            timings: self.devtools.timings,
+        });
+        self.frame_log = Some(frame_log);
+    }
+
     fn get_tab(&self) -> &Tab {
         &self.tabs[self.active]
     }
@@ -2742,6 +2783,21 @@ fn calculate_body_rect(window_w: u32, window_h: u32) -> ClipRect {
 
 fn clamp_to_i32(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
+}
+
+fn pick_frame_cause(
+    has_resized: bool,
+    input: Option<&'static str>,
+    has_rendered_guest: bool,
+    has_scrolled: bool,
+) -> &'static str {
+    match input {
+        _ if has_resized => "resize",
+        Some(kind) => kind,
+        None if has_rendered_guest => "guest",
+        None if has_scrolled => "scroll",
+        None => "other",
+    }
 }
 
 #[cfg(test)]

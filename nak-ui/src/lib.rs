@@ -1,7 +1,37 @@
 //! Immediate mode UI builder shared by `rv32im` guests and the host shell.
 //! Emits flat `UiElement` trees with their text or pixel slices and their ext records through `ElementSink` without allocation, while gating host text input helpers behind `HostSink`.
+//!
+//! A guest reaches this crate through `nak_sdk`, whose `nak_main!` hands `render` a fresh `Ui` in every frame.
+//! The quick start of `nak_sdk` shows a whole guest.
+//!
+//! # The frame
+//!
+//! A frame is a tree of elements written in order. The first element is the root.
+//! `Ui::container` writes an element and runs its closure, and the elements the closure writes become its children.
+//! The Host lays the tree out after `render` returns, so a guest never learns a size or a position, and a window resize re-runs Host layout without calling guest code.
+//! The root scrolls vertically when its content is taller than the View, and no other element scrolls.
+//!
+//! # Styles
+//!
+//! Every builder takes a `Style`, a chain of `const` methods such as `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`.
+//! Sizes are integer device pixels with no display scaling.
+//! Colors are `0xRRGGBBAA` with straight alpha, so `0xFF00_0080` is a half transparent red.
+//! An element with neither `row` nor `col` lays its children out in a column.
+//! A `Style::new` has a `text_color` of 0, and text in a color whose alpha is 0 is not drawn, so text elements need `text_color`.
+//!
+//! # Ids and input
+//!
+//! An element takes presses and hover only with an id other than 0, made with `id`, `item_id` or `child_id`.
+//! Every builder returns the `Response` of its element, which reports the press, the focus and the edits of this frame.
+//! The Host paints a hover or pressed `Paint` by itself and calls `render` for a press, a redraw request or a change of a text field, so a frame that only reads its state costs no guest code between two inputs.
+//!
+//! # Components
+//!
+//! `Ui::button`, `Ui::toggle`, `Ui::text_field`, `Ui::banner` and the other components are made of the same elements and take their colors from `Ui::theme`.
+//! The `style_*` methods return the `Style` of a component, for a variant of it written with `Ui::text` or `Ui::container`.
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 use core::fmt;
 
@@ -18,15 +48,25 @@ use nak_abi::{
     UiElement, count_ext_record_words,
 };
 
+/// The font size of `Ui::badge`, in pixels.
 pub const BADGE_FONT_SIZE: u16 = 14;
+/// The left and the right padding of `Ui::badge`, in pixels.
 pub const BADGE_PADDING_X: u16 = 8;
+/// The height of `Ui::button`, `Ui::icon_button`, `Ui::selectable_pill`, `Ui::tab_pill` and `Ui::text_field`, in pixels. An icon button is as wide as it is tall.
 pub const BUTTON_HEIGHT: u16 = 32;
+/// The alpha out of 255 that a disabled button or toggle draws its colors with.
 pub const DISABLED_ALPHA: u8 = 0x60;
+/// The font size of the icon of `Ui::icon_button` and `Ui::banner`, in pixels.
 pub const ICON_FONT_SIZE: u16 = 20;
+/// The font size of `Ui::kv_row` and `Ui::selectable_pill`, in pixels.
 pub const KV_FONT_SIZE: u16 = 16;
+/// The font size of the label of `Ui::tab_pill`, in pixels.
 pub const PILL_FONT_SIZE: u16 = 16;
+/// The narrowest `Ui::tab_pill` in pixels, its padding and its close button.
 pub const PILL_MIN_WIDTH: u16 = 2 * PILL_PADDING + PILL_CLOSE_SIZE;
+/// The color the Host paints behind selected text, `0xRRGGBBAA`.
 pub const SELECTION_COLOR: u32 = with_alpha(MOCHA_BLUE, SELECTION_ALPHA);
+/// The most decimal digits of a `u32`, the room a sink needs for a number.
 pub const U32_DIGITS: usize = 10;
 const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -89,8 +129,9 @@ const BUTTON_STYLE: Style = Style::new()
 const _: () = assert!(size_of::<Style>() == size_of::<UiElement>());
 
 /// `style_button`, `style_badge` and `style_panel` return a widget `Style` ready to adjust and pass to `text` or `container`, and copying `ui.theme` into a local lets a child closure read colors while borrowing `ui`.
-/// Builders and `ElementSink` writes carry `#[inline]` so `3` and `"s"` fold them into the caller while `"z"` keeps them as calls and multiplies frame instruction counts.
+/// Builders and `ElementSink` writes carry `#[inline]`, so an `opt-level` of `3` or `"s"` folds them into the caller, while `"z"` keeps them as calls and multiplies the instructions of a frame.
 pub struct Ui<S> {
+    /// The colors the components take, `Theme::MOCHA` at the start of every frame. A guest that sets another `&'static Theme` changes the components written after it.
     pub theme: &'static Theme,
     sink: S,
     count: u32,
@@ -110,6 +151,7 @@ pub struct Ui<S> {
 }
 
 impl<S: ElementSink> Ui<S> {
+    /// Starts a frame that writes into `sink` and answers from the input of `frame`. `nak_sdk` calls it before `render`, so a guest never does.
     pub fn new(sink: S, frame: &FrameContext) -> Self {
         let theme = &Theme::MOCHA;
         Self {
@@ -132,7 +174,8 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    /// The root scrolls vertically by itself, and no other container scrolls.
+    /// Writes an element with `style`, runs `children`, and makes the elements they write its children.
+    /// The root scrolls vertically by itself, and no other container scrolls, so the part of a child past the edges of its container is cut off.
     #[inline]
     pub fn container(
         &mut self,
@@ -148,13 +191,18 @@ impl<S: ElementSink> Ui<S> {
         response
     }
 
+    /// Writes an element with no text and no children, such as a box, a line or a spacer.
     #[inline]
     pub fn element(&mut self, style: impl IntoStyle) -> Response {
         let element = self.build_element(style);
         self.emit(element)
     }
 
-    /// In a guest a `&str` is written as its address and has to live until `render()` returns, `text_copy` takes text from the stack, a number or `format_args!` is written into the arena, and every part of a tuple such as `("clicks: ", clicks)` is copied into the arena, a `&str` from the stack included.
+    /// Writes an element that shows `text`, a `&str`, a `u32`, a `format_args!` or a tuple of two to four parts such as `("clicks ", clicks)`.
+    /// In a guest a `&str` is written as its address and has to live until `render()` returns. A string literal or a `static` lives long enough. A `&str` into a local array fails the frame with `TextSliceOutOfBounds`, because the Host reads no text on the stack, and `text_copy` takes that text.
+    /// A number, a `format_args!` and every part of a tuple are copied into the Frame Arena, a `&str` from the stack included.
+    /// A buffer in `.data`, `.bss` or the heap passed to two `text` calls in one frame shows its last contents in both elements, because the Host reads the bytes after `render()` returns.
+    /// The Host draws printable ASCII, Greek and the `ICON_*` characters. Any other character draws as an empty box.
     #[inline]
     pub fn text(&mut self, style: impl IntoStyle, text: impl TextSource) -> Response {
         let mut element = self.build_element(style);
@@ -164,6 +212,7 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element)
     }
 
+    /// Like `text`, with a copy of `text` written into the Frame Arena, so `text` may live on the stack or change later in the frame. Each call copies the bytes again.
     pub fn text_copy(&mut self, style: impl IntoStyle, text: &str) -> Response {
         let mut element = self.build_element(style);
         if !text.is_empty() && !self.overflow && !self.sink.write_text_copy(&mut element, text) {
@@ -172,8 +221,10 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element)
     }
 
-    /// `pixels` holds `width * height` premultiplied `0xRRGGBBAA` words in rows, and the element takes that size unless the style sets `w` and `h`.
+    /// Writes a picture. `pixels` holds `width * height` premultiplied `0xRRGGBBAA` words in rows, and the element takes that size unless the style sets `w` and `h`, which scale it to the nearest pixel.
+    /// Premultiplied means each color channel is already multiplied by the alpha, unlike the straight alpha of a `Style` color.
     /// In a guest the slice is written as its address and has to live until `render()` returns, so it lives in `.rodata`, `.data`, `.bss` or the heap, because the Host reads no slice on the stack.
+    /// A slice of another length, or a `width` or `height` of 0, fails the frame with `InvalidRgbaBuffer`. The pixels of all the pictures of one frame add up to at most 16 MB, and more fails the frame with `RgbaScratchOverflow`.
     pub fn rgba_buffer(
         &mut self,
         style: impl IntoStyle,
@@ -210,21 +261,25 @@ impl<S: ElementSink> Ui<S> {
         Style { element, ext: () }.ext(ext_idx)
     }
 
+    /// Writes a button with `label` in the colors of `variant`, 32 pixels tall. An `id` of 0 writes a disabled button. `label` lives until `render()` returns, as in `text`.
     pub fn button(&mut self, id: u64, label: &str, variant: Variant) -> Response {
         let style = self.style_button(id, variant);
         self.text(style, label)
     }
 
+    /// Writes a square ghost button with the `ICON_*` character `icon`. Any other character writes an empty button.
     pub fn icon_button(&mut self, id: u64, icon: char) -> Response {
         let style = self.style_icon_button(id);
         self.text(style, pick_icon_text(icon))
     }
 
+    /// Writes a row as wide as its parent, with `key` in a column 120 pixels wide in `Theme::text_muted` and `value` after it in `Theme::text`, wrapping at the width left.
     pub fn kv_row(&mut self, key: &str, value: impl TextSource) {
         let color = self.theme.text;
         self.kv_row_colored(key, value, color);
     }
 
+    /// Like `kv_row`, with `value` in `color`.
     pub fn kv_row_colored(&mut self, key: &str, value: impl TextSource, color: u32) {
         self.write_kv_row(Style::new(), key, |ui| {
             let value_style = Style::new()
@@ -236,10 +291,12 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
+    /// Like `kv_row`, with the elements `value` writes after the key, centered on it across the row.
     pub fn kv_row_with(&mut self, key: &str, value: impl FnOnce(&mut Self)) {
         self.write_kv_row(Style::new().center_cross(), key, value);
     }
 
+    /// Writes a tab of the window bar of the Host shell, `width` pixels wide, with a dot in `dot_color` when given, `label` in the width `calculate_pill_label_width` leaves, and a close button with `close_id` when `active` or 80 pixels wide or more.
     pub fn tab_pill(
         &mut self,
         id: u64,
@@ -294,6 +351,7 @@ impl<S: ElementSink> Ui<S> {
         })
     }
 
+    /// Writes a text input of one line over `buffer` with the style of `style_text_field`. The rules of `text_input` hold.
     pub fn text_field(
         &mut self,
         id: u64,
@@ -303,6 +361,7 @@ impl<S: ElementSink> Ui<S> {
         self.text_input(self.style_text_field(id), buffer, placeholder)
     }
 
+    /// Writes a text input of many lines over `buffer` with the style of `style_text_area`. The rules of `text_input` hold.
     /// Enter writes a line break here, and Ctrl+Enter submits.
     pub fn text_area(
         &mut self,
@@ -315,6 +374,9 @@ impl<S: ElementSink> Ui<S> {
 
     /// Writes a text input over `buffer` with a style from `style_text_field` or `style_text_area`, which the Host edits between two frames, with `placeholder` shown while the buffer is empty and the field has no focus.
     /// The field needs an `id` other than 0 that no other field of the frame has. The Host refuses a frame that breaks this, so a text input has no disabled form.
+    /// In a guest `buffer` is a `&'static TextBuffer` of `nak_sdk`. A buffer outside `.data`, `.bss` and the heap fails the frame with `InvalidTextInput`.
+    /// A style without `wrap` keeps the text on one line, and the Host drops the line breaks of its buffer from what it draws.
+    /// The `Response` reports the focus of the field, an edit by the Host and an Enter since the previous `render()`.
     pub fn text_input(
         &mut self,
         style: impl IntoStyle,
@@ -324,6 +386,7 @@ impl<S: ElementSink> Ui<S> {
         self.write_text_input(style, buffer.into(), placeholder)
     }
 
+    /// Writes a text input that holds a copy of `text` in the frame, for the Host and its sink. A guest writes `text_field`.
     pub fn text_field_copy(&mut self, style: impl IntoStyle, text: &str) -> Response
     where
         S: HostSink,
@@ -333,6 +396,7 @@ impl<S: ElementSink> Ui<S> {
         self.text(style, text)
     }
 
+    /// Writes an overlay over its parent and runs `children` in a row starting `x` pixels right and `y` pixels down from the top-left of the parent's inner box. A negative value counts as 0.
     pub fn overlay_at(&mut self, x: i32, y: i32, children: impl FnOnce(&mut Self)) {
         self.container(Style::new().overlay().col(), |ui| {
             ui.element(Style::new().h(clamp_to_u16(y)));
@@ -343,10 +407,12 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
+    /// Writes a small rounded label in the color of `tone` over a faint fill of that color.
     pub fn badge(&mut self, label: &str, tone: Tone) {
         self.text(self.style_badge(tone), label);
     }
 
+    /// Writes a row as wide as its parent with `text` over a fill of the color of `tone`, a warning icon first for `Tone::Warning` and `Tone::Danger`, and the elements `actions` writes at its end.
     pub fn banner(&mut self, tone: Tone, text: &str, actions: impl FnOnce(&mut Self)) {
         let theme = self.theme;
         let color = theme.pick_tone_color(tone);
@@ -376,10 +442,13 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
+    /// Writes a line one pixel tall in `Theme::border` across the width of a column.
     pub fn separator(&mut self) {
         self.element(Style::new().expand_w().h(1).bg(self.theme.border));
     }
 
+    /// Writes a backdrop over all of its parent with the id `backdrop_id`, and a panel `width` pixels wide centered on it that holds the elements `children` writes. A guest writes it as the last child of the root, so it covers the page and lies above the rest.
+    /// Clicking the backdrop triggers `backdrop_id`. The panel has the id `child_id(backdrop_id, 1)`, so a press inside it clicks neither.
     pub fn modal(
         &mut self,
         backdrop_id: u64,
@@ -407,6 +476,7 @@ impl<S: ElementSink> Ui<S> {
         })
     }
 
+    /// Writes a switch, on when `on`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips its state on `clicked`. An `id` of 0 writes a disabled toggle.
     pub fn toggle(&mut self, id: u64, label: &str, on: bool) -> Response {
         let theme = self.theme;
         let (row_id, ext_idx, [track_bg, knob_bg, label_color]) = if id == 0 {
@@ -452,12 +522,14 @@ impl<S: ElementSink> Ui<S> {
         })
     }
 
+    /// Writes one choice of a pill group, in the primary colors when `selected` and as a ghost button otherwise. The pills go inside a container with `style_pill_group`.
     pub fn selectable_pill(&mut self, id: u64, label: &str, selected: bool) -> Response {
         let style = self.style_selectable_pill(id, selected);
         self.text(style, label)
     }
 
-    /// The track fills the width its parent gives it, and the fill takes `permille` thousandths of the track.
+    /// Writes a bar 8 pixels tall filled in the color of `tone`.
+    /// The track fills the width its parent gives it, and the fill takes `permille` thousandths of the track. A `permille` above 1000 fills the whole track.
     pub fn progress_bar(&mut self, permille: u16, tone: Tone) {
         let theme = self.theme;
         let track = Style::new()
@@ -503,6 +575,7 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
+    /// The `Style` of `icon_button`, a ghost button as wide as it is tall with the font of an icon.
     pub fn style_icon_button(&mut self, id: u64) -> Style {
         self.style_button(id, Variant::Ghost)
             .w(BUTTON_HEIGHT)
@@ -510,6 +583,7 @@ impl<S: ElementSink> Ui<S> {
             .font(ICON_FONT_SIZE)
     }
 
+    /// The `Style` of `badge` in the color of `tone`.
     pub fn style_badge(&self, tone: Tone) -> Style {
         let color = self.theme.pick_tone_color(tone);
         Style::new()
@@ -525,6 +599,7 @@ impl<S: ElementSink> Ui<S> {
             .text_color(color)
     }
 
+    /// A rounded box in `Theme::surface` with a border in `Theme::border`, for a card or a panel.
     pub fn style_panel(&self) -> Style {
         Style::new()
             .radius(PANEL_RADIUS)
@@ -532,6 +607,7 @@ impl<S: ElementSink> Ui<S> {
             .border(self.theme.border, 1)
     }
 
+    /// The `Style` of the wrapping row that holds the pills of `selectable_pill`.
     pub fn style_pill_group(&self) -> Style {
         Style::new()
             .row()
@@ -544,6 +620,7 @@ impl<S: ElementSink> Ui<S> {
             .border(self.theme.surface_active, 1)
     }
 
+    /// The `Style` of `selectable_pill`.
     pub fn style_selectable_pill(&mut self, id: u64, selected: bool) -> Style {
         let variant = if selected {
             Variant::Primary
@@ -580,10 +657,12 @@ impl<S: ElementSink> Ui<S> {
         id != 0 && self.hover_ids.contains(&id)
     }
 
+    /// Whether this frame called `is_hovered`. `nak_sdk` reads it when `render` returns.
     pub fn has_requested_hover_wake(&self) -> bool {
         self.hover_wake_requested
     }
 
+    /// The `Response` of the element `id` in this frame, the one its builder returned. An `id` of 0 gets a `Response` with every flag false.
     #[inline]
     pub fn respond(&self, id: u64) -> Response {
         let focused = id != 0 && id == self.focused_id;
@@ -595,18 +674,23 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
+    /// The elements written so far in this frame.
     pub fn element_count(&self) -> u32 {
         self.count
     }
 
+    /// Whether a write found the Frame Arena full. The elements and the text written after that are dropped, and the Host draws the elements that fit with no error.
+    /// A guest that writes more elements and text than `frame_arena_size` holds raises it in `nak_main!`.
     pub fn has_overflowed(&self) -> bool {
         self.overflow
     }
 
+    /// Asks the Host to call `render()` again for the next frame the display shows. An animation asks in every frame it wants one more.
     pub fn request_redraw(&mut self) {
         self.redraw_requested = true;
     }
 
+    /// Whether this frame called `request_redraw`.
     pub fn has_requested_redraw(&self) -> bool {
         self.redraw_requested
     }
@@ -618,28 +702,33 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
+    /// The earliest time this frame passed to `request_redraw_at`, or 0.
     pub fn requested_redraw_at(&self) -> u64 {
         self.redraw_at_us
     }
 
     /// A guest asks in every frame it wants the keys and the mouse, and a click inside its View then sends them to it.
+    /// The Host then locks and hides the pointer and sends the keys as `FrameContext::buttons`, the mouse motion as `mouse_x` and `mouse_y`, and the text as `typed`, until Escape is held for 600 ms or the window loses the focus.
     pub fn request_capture(&mut self) {
         self.capture_requested = true;
     }
 
+    /// Whether this frame called `request_capture`.
     pub fn has_requested_capture(&self) -> bool {
         self.capture_requested
     }
 
-    /// The Host moves the focus to the text input `id` of this frame in the active View, when neither the address bar nor the capture holds the keys.
+    /// The Host moves the focus to the text input `id` of this frame in the active View, when neither the address bar nor the capture holds the keys. An id that names no text input of the frame moves nothing.
     pub fn request_focus(&mut self, id: u64) {
         self.requested_focus = id;
     }
 
+    /// The id this frame passed to `request_focus`, or 0.
     pub fn requested_focus(&self) -> u64 {
         self.requested_focus
     }
 
+    /// Ends the frame and hands the sink back.
     pub fn into_sink(self) -> S {
         self.sink
     }
@@ -770,23 +859,32 @@ impl<S: ElementSink> Ui<S> {
     }
 }
 
+/// Where `Ui` writes the elements, the text, the pixels and the ext records of a frame. `nak_sdk::ArenaSink` writes into the Frame Arena of a guest and the Host shell has a sink of the Host, so a guest never implements it.
+/// Every write returns false when the sink has no room, and `Ui` then drops the rest of the frame.
 pub trait ElementSink {
+    /// Writes `element` after the elements written before it.
     fn write_element(&mut self, element: UiElement) -> bool;
 
+    /// Points `element` at `text` where it lies.
     fn write_text(&mut self, element: &mut UiElement, text: &str) -> bool;
 
+    /// Points `element` at a copy of `text` that lasts until the frame ends.
     fn write_text_copy(&mut self, element: &mut UiElement, text: &str) -> bool {
         self.write_text(element, text)
     }
 
+    /// Points `element` at the text of `args`, formatted into the sink.
     fn write_text_fmt(&mut self, element: &mut UiElement, args: fmt::Arguments<'_>) -> bool;
 
+    /// Points `element` at a copy of `parts` joined in order.
     fn write_text_parts(&mut self, element: &mut UiElement, parts: &[TextPart<'_>]) -> bool;
 
+    /// Points `element` at `value` in decimal.
     fn write_text_u32(&mut self, element: &mut UiElement, value: u32) -> bool {
         self.write_text_parts(element, &[TextPart::U32(value)])
     }
 
+    /// Points `element` at `pixels` where they lie.
     fn write_pixels(&mut self, element: &mut UiElement, pixels: &[u32]) -> bool;
 
     /// The words of the ext table of the frame, whole records one after another.
@@ -802,7 +900,9 @@ pub trait ElementSink {
 /// Implemented by the Host's own sink, whose text inputs hold their text in the frame.
 pub trait HostSink: ElementSink {}
 
+/// What `Ui::text` shows. It is implemented for a reference to anything that is `AsRef<str>`, for `u32`, for the `fmt::Arguments` of `format_args!`, and for tuples of two to four parts that are each a `&str` or a `u32`.
 pub trait TextSource {
+    /// Writes the text into `sink` for `element`, and returns false when the sink has no room.
     fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool;
 }
 
@@ -848,9 +948,12 @@ impl<'a, A: Into<TextPart<'a>>, B: Into<TextPart<'a>>, C: Into<TextPart<'a>>, D:
     }
 }
 
+/// One part of a tuple passed to `Ui::text`.
 #[derive(Copy, Clone)]
 pub enum TextPart<'a> {
+    /// A string, copied into the frame.
     Str(&'a str),
+    /// A number, written in decimal.
     U32(u32),
 }
 
@@ -866,6 +969,8 @@ impl From<u32> for TextPart<'_> {
     }
 }
 
+/// The layout and the look of one element, built with `const` methods that each return the changed `Style`, so a `const` can hold a whole style.
+/// A `Style<Ext>` also carries a hover or a pressed `Paint` or a size bound. The builders of `Ui` write that part into the ext table of the frame before the element, and `Ui::bake` writes it once for the elements of a loop.
 #[derive(Copy, Clone)]
 pub struct Style<E = ()> {
     element: UiElement,
@@ -873,6 +978,7 @@ pub struct Style<E = ()> {
 }
 
 impl Style {
+    /// A style with every field 0, which lays its children out in a column, takes the size of its content and draws no fill, no border and no text.
     pub const fn new() -> Self {
         Self {
             element: UiElement {
@@ -899,11 +1005,13 @@ impl Style {
 }
 
 impl<E: Copy> Style<E> {
+    /// Lays the children out left to right, the main axis of a row.
     pub const fn row(mut self) -> Self {
         self.element.layout_flags = (self.element.layout_flags & !LAYOUT_COL) | LAYOUT_ROW;
         self
     }
 
+    /// Lays the children out top to bottom, the main axis of a column. An element with neither `row` nor `col` is a column.
     pub const fn col(mut self) -> Self {
         self.element.layout_flags = (self.element.layout_flags & !LAYOUT_ROW) | LAYOUT_COL;
         self
@@ -923,6 +1031,7 @@ impl<E: Copy> Style<E> {
         self
     }
 
+    /// Keeps the text of the element and of everything inside it out of a selection made with the pointer.
     pub const fn no_select(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_NO_SELECT;
         self
@@ -954,100 +1063,118 @@ impl<E: Copy> Style<E> {
         self
     }
 
+    /// Takes the element out of the flow of its parent. It takes no room from its siblings and lies over the inner box of the parent, at its top left or where an `anchor_*` puts it. An overlay written after its siblings is drawn above them.
     pub const fn overlay(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_OVERLAY;
         self
     }
 
+    /// Puts an overlay against the right edge of the inner box of its parent.
     pub const fn anchor_right(mut self) -> Self {
         self.element.layout_flags |= ANCHOR_RIGHT;
         self
     }
 
+    /// Puts an overlay against the bottom edge of the inner box of its parent.
     pub const fn anchor_bottom(mut self) -> Self {
         self.element.layout_flags |= ANCHOR_BOTTOM;
         self
     }
 
+    /// Centers an overlay across the width of the inner box of its parent.
     pub const fn anchor_center_x(mut self) -> Self {
         self.element.layout_flags |= ANCHOR_CENTER_X;
         self
     }
 
+    /// Centers an overlay across the height of the inner box of its parent.
     pub const fn anchor_center_y(mut self) -> Self {
         self.element.layout_flags |= ANCHOR_CENTER_Y;
         self
     }
 
+    /// Centers an overlay in the inner box of its parent.
     pub const fn anchor_center(mut self) -> Self {
         self.element.layout_flags |= ANCHOR_CENTER_X | ANCHOR_CENTER_Y;
         self
     }
 
+    /// Sets the width in pixels, padding and border included, and clears `w_permille`. A width of 0 lets the content set it.
     pub const fn w(mut self, px: u16) -> Self {
         self.element.width = px;
         self.element.layout_flags &= !LAYOUT_WIDTH_PERMILLE;
         self
     }
 
-    /// Sets the width in thousandths of the inner width of the parent. In a parent with no width and no `expand_w`, it is a share of the width the other children give that parent.
+    /// Sets the width in thousandths of the inner width of the parent, and a value above 1000 counts as 1000. In a parent with no width and no `expand_w`, it is a share of the width the other children give that parent.
     pub const fn w_permille(mut self, permille: u16) -> Self {
         self.element.width = permille;
         self.element.layout_flags |= LAYOUT_WIDTH_PERMILLE;
         self
     }
 
+    /// Sets the height in pixels, padding and border included. A height of 0 lets the content set it.
     pub const fn h(mut self, px: u16) -> Self {
         self.element.height = px;
         self
     }
 
+    /// Sets the padding of all four sides in pixels, the room between the edge of the element and its content.
     pub const fn pad(mut self, px: u16) -> Self {
         self.element.padding = [px; 4];
         self
     }
 
+    /// Sets the left and the right padding to `x` pixels and the top and the bottom padding to `y` pixels.
     pub const fn pad_xy(mut self, x: u16, y: u16) -> Self {
         self.element.padding = [y, x, y, x];
         self
     }
 
+    /// Sets the room in pixels between two children along the main axis, and between two lines of a wrapping row or two columns of a masonry.
     pub const fn gap(mut self, px: u16) -> Self {
         self.element.gap = px;
         self
     }
 
+    /// Sets the font size of the text in pixels. The Host draws the baked size nearest it, 12, 14, 16, 20 or 24, with a tie going to the larger size, so 18 draws at 20 and 0 draws at 12.
     pub const fn font(mut self, px: u16) -> Self {
         self.element.font_size = px;
         self
     }
 
+    /// Sets the fill color, `0xRRGGBBAA` with straight alpha. An alpha of 0 draws no fill.
     pub const fn bg(mut self, rgba: u32) -> Self {
         self.element.bg_color = rgba;
         self
     }
 
+    /// Sets the color and the width in pixels of a border drawn inside the edge of the element.
     pub const fn border(mut self, rgba: u32, px: u8) -> Self {
         self.element.border_color = rgba;
         self.element.border_width = px;
         self
     }
 
+    /// Sets the color of the text, `0xRRGGBBAA`. Text in a color whose alpha is 0, the color of `Style::new`, is not drawn.
     pub const fn text_color(mut self, rgba: u32) -> Self {
         self.element.text_color = rgba;
         self
     }
 
+    /// Sets the radius of the corners in pixels.
     pub const fn radius(mut self, px: u16) -> Self {
         self.element.corner_radius = px;
         self
     }
 
+    /// Draws a black shadow at 40 % alpha around the element, blurred over `px` pixels. 0 draws none.
     pub const fn shadow(mut self, px: u8) -> Self {
         self.element.shadow_blur = px;
         self
     }
 
+    /// Sets the id that presses, `Response`, hover paints and `Ui::is_hovered` know the element by. An element with the id 0 takes no press, and a press on it lands on the element with an id drawn below it, such as its parent.
     pub const fn id(mut self, id: u64) -> Self {
         self.element.id = id;
         self
@@ -1056,31 +1183,37 @@ impl<E: Copy> Style<E> {
 
 // Stable Rust has no const trait methods (`const_trait_impl`), so a const fn cannot call a method of `E`, and the six builders of the record are written for `Style<Ext>` and again for `Style`
 impl Style<Ext> {
+    /// Like `Style::hover`.
     pub const fn hover(mut self, paint: Paint) -> Self {
         self.ext.hover = Some(paint);
         self
     }
 
+    /// Like `Style::active`.
     pub const fn active(mut self, paint: Paint) -> Self {
         self.ext.active = Some(paint);
         self
     }
 
+    /// Like `Style::min_w`.
     pub const fn min_w(mut self, px: u16) -> Self {
         self.ext.min_w = px;
         self
     }
 
+    /// Like `Style::max_w`.
     pub const fn max_w(mut self, px: u16) -> Self {
         self.ext.max_w = px;
         self
     }
 
+    /// Like `Style::min_h`.
     pub const fn min_h(mut self, px: u16) -> Self {
         self.ext.min_h = px;
         self
     }
 
+    /// Like `Style::max_h`.
     pub const fn max_h(mut self, px: u16) -> Self {
         self.ext.max_h = px;
         self
@@ -1163,8 +1296,10 @@ pub struct Paint {
 }
 
 impl Paint {
+    /// An empty paint. Passed to `Style::hover` or `Style::active`, it removes that paint from the `Style`.
     pub const NONE: Self = Self::new();
 
+    /// An empty paint with no overrides.
     pub const fn new() -> Self {
         Self {
             fields: 0,
@@ -1172,12 +1307,14 @@ impl Paint {
         }
     }
 
+    /// Replaces the fill color while the state lasts. A picture keeps its pixels.
     pub const fn bg(mut self, rgba: u32) -> Self {
         self.block[0] = rgba;
         self.fields |= EXT_PAINT_BG;
         self
     }
 
+    /// Replaces the border color and width while the state lasts.
     pub const fn border(mut self, rgba: u32, px: u8) -> Self {
         let [radius_low, radius_high, _, shadow] = self.block[3].to_le_bytes();
         self.block[1] = rgba;
@@ -1186,12 +1323,14 @@ impl Paint {
         self
     }
 
+    /// Replaces the text color while the state lasts.
     pub const fn text_color(mut self, rgba: u32) -> Self {
         self.block[2] = rgba;
         self.fields |= EXT_PAINT_TEXT_COLOR;
         self
     }
 
+    /// Replaces the corner radius while the state lasts.
     pub const fn radius(mut self, px: u16) -> Self {
         let [_, _, border_width, shadow] = self.block[3].to_le_bytes();
         let [radius_low, radius_high] = px.to_le_bytes();
@@ -1200,6 +1339,7 @@ impl Paint {
         self
     }
 
+    /// Replaces the shadow blur while the state lasts.
     pub const fn shadow(mut self, px: u8) -> Self {
         let [radius_low, radius_high, border_width, _] = self.block[3].to_le_bytes();
         self.block[3] = u32::from_le_bytes([radius_low, radius_high, border_width, px]);
@@ -1210,6 +1350,7 @@ impl Paint {
 
 /// What the builders of `Ui` build an element from, a `Style` as it is or a `Style<Ext>` whose record is written first.
 pub trait IntoStyle {
+    /// Turns `self` into a `Style`, after writing its ext record into the frame of `ui`.
     fn into_style<S: ElementSink>(self, ui: &mut Ui<S>) -> Style;
 }
 
@@ -1227,33 +1368,56 @@ impl IntoStyle for Style<Ext> {
     }
 }
 
+/// What happened to an element since the previous `render()`, as every builder of `Ui` returns it.
 #[derive(Copy, Clone)]
 pub struct Response {
+    /// The left button pressed the element since the previous `render()`. Elements written before the check in this `render()` were written with the state from before the press.
+    /// A guest that changes its state on a click and wants the whole frame to show the change matches `FrameContext::clicked_id` at the top of `render`.
     pub clicked: bool,
+    /// The element is the text input with the focus.
     pub focused: bool,
+    /// The Host changed the text of the focused text input.
     pub edited: bool,
+    /// Enter was pressed in the focused text input, or Ctrl+Enter in a text area.
     pub submitted: bool,
 }
 
+/// The colors of the components, each `0xRRGGBBAA`.
 pub struct Theme {
+    /// The page behind everything.
     pub bg: u32,
+    /// A card on the page.
     pub card: u32,
+    /// A button, a panel or a text input at rest.
     pub surface: u32,
+    /// A surface under the pointer.
     pub surface_hover: u32,
+    /// A surface pressed.
     pub surface_active: u32,
+    /// Borders and separators.
     pub border: u32,
+    /// The main text.
     pub text: u32,
+    /// Labels, hints and placeholders.
     pub text_muted: u32,
+    /// A primary button, a toggle that is on, and `Tone::Info`.
     pub primary: u32,
+    /// The primary color under the pointer.
     pub primary_hover: u32,
+    /// The primary color pressed.
     pub primary_active: u32,
+    /// Text over the primary color.
     pub on_primary: u32,
+    /// `Tone::Success`.
     pub success: u32,
+    /// `Tone::Warning`.
     pub warning: u32,
+    /// `Tone::Danger`.
     pub danger: u32,
 }
 
 impl Theme {
+    /// A dark theme on the Catppuccin Mocha palette, the theme of every frame unless the guest sets `Ui::theme`.
     pub const MOCHA: Self = Self {
         bg: MOCHA_CRUST,
         card: MOCHA_MANTLE,
@@ -1272,6 +1436,7 @@ impl Theme {
         danger: MOCHA_RED,
     };
 
+    /// The color of `tone` in this theme, `text_muted` for `Tone::Neutral`.
     pub fn pick_tone_color(&self, tone: Tone) -> u32 {
         match tone {
             Tone::Neutral => self.text_muted,
@@ -1283,19 +1448,29 @@ impl Theme {
     }
 }
 
+/// The look of a button.
 #[derive(Copy, Clone)]
 pub enum Variant {
+    /// Filled with `Theme::primary`, for the main action.
     Primary,
+    /// Filled with `Theme::surface` with a border.
     Secondary,
+    /// No fill until the pointer is over it.
     Ghost,
 }
 
+/// The color of a badge, a banner or a progress bar, picked by `Theme::pick_tone_color`.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Tone {
+    /// `Theme::text_muted`.
     Neutral,
+    /// `Theme::primary`.
     Info,
+    /// `Theme::success`.
     Success,
+    /// `Theme::warning`.
     Warning,
+    /// `Theme::danger`.
     Danger,
 }
 
@@ -1305,6 +1480,7 @@ pub const fn id(name: &str) -> u64 {
     replace_zero(hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes()))
 }
 
+/// The id of item `idx` of the list `name`, for the elements a loop writes, with 0 mapped to 1 like `id`.
 /// Ids are global within a frame. Two elements with the same id share the click, `is_hovered` and the pressed state, and the Host paints a declared hover on the one under the pointer.
 #[inline]
 pub const fn item_id(name: &str, idx: u32) -> u64 {
@@ -1312,14 +1488,17 @@ pub const fn item_id(name: &str, idx: u32) -> u64 {
     replace_zero((hash ^ idx as u64).wrapping_mul(FNV64_PRIME))
 }
 
+/// The id of the part `id` inside the element `parent_id`, for a component that gives each of its parts an id, with 0 mapped to 1 like `id`.
 pub const fn child_id(parent_id: u64, id: u64) -> u64 {
     replace_zero(hash_fnv1a_64(parent_id, &id.to_le_bytes()))
 }
 
+/// `rgba` with its alpha byte replaced by `alpha`.
 pub const fn with_alpha(rgba: u32, alpha: u8) -> u32 {
     (rgba & 0xFFFF_FF00) | alpha as u32
 }
 
+/// The opaque color that `tint` drawn at `alpha` out of 255 over `base` gives. The alpha bytes of `base` and `tint` are ignored.
 pub const fn blend_opaque(base: u32, tint: u32, alpha: u8) -> u32 {
     let alpha = alpha as u32;
     let mut blended = 0xFF;
@@ -1334,6 +1513,7 @@ pub const fn blend_opaque(base: u32, tint: u32, alpha: u8) -> u32 {
     blended
 }
 
+/// The width in pixels `Ui::tab_pill` leaves for its label in a tab `width` pixels wide.
 pub const fn calculate_pill_label_width(width: u16, active: bool, has_dot: bool) -> u16 {
     let mut taken = 2 * PILL_PADDING;
     if active || width >= PILL_LABEL_MIN_WIDTH {
@@ -1345,6 +1525,7 @@ pub const fn calculate_pill_label_width(width: u16, active: bool, has_dot: bool)
     width.saturating_sub(taken)
 }
 
+/// The single-character string that `Ui::text` draws as `icon`, or `""` if `icon` is not an `ICON_*` constant.
 pub const fn pick_icon_text(icon: char) -> &'static str {
     match icon {
         ICON_CLOSE => "\u{E000}",

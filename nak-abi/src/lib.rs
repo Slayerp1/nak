@@ -63,15 +63,16 @@ pub const FRAME_CONTEXT_SIZE: u32 = 256;
 /// the four cache lines of `FrameContext`.
 pub const FRAME_ELEMENTS_OFFSET: u32 = 256;
 
+/// The bytes of `FrameContext::typed`, the most typed text one `render()` receives. Text typed past it waits for the next `render()`.
 pub const FRAME_TYPED_SIZE: usize = 32;
 /// The ids `FrameContext::hover_ids` holds.
 pub const FRAME_HOVER_IDS: usize = 6;
 
-/// Zero-config default Call Stack size (256 KB) embedded by `nak-pack` when not overridden.
+/// Default Call Stack size when `nak_main!` omits `stack_size`, 256 KB.
 pub const DEFAULT_STACK_SIZE: u32 = 256 * 1024;
-/// Zero-config default Ephemeral Frame Arena size (1 MB) embedded by `nak-pack`.
+/// Default Frame Arena size when `nak_main!` omits `frame_arena_size`, 1 MB.
 pub const DEFAULT_FRAME_ARENA_SIZE: u32 = 1024 * 1024;
-/// Zero-config default Persistent App Heap size (1 MB) embedded by `nak-pack`.
+/// Default Persistent App Heap size when `nak_main!` omits `heap_size`, 1 MB.
 pub const DEFAULT_HEAP_SIZE: u32 = 1024 * 1024;
 
 /// Protocol hard upper limit for `.text` + `.rodata` combined (16 MB).
@@ -117,25 +118,40 @@ pub const FRAME_OUTPUT_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
     | FRAME_OUTPUT_WANTS_CAPTURE
     | FRAME_OUTPUT_HOVER_WAKE;
 
-/// The buttons of `FrameContext::buttons`, held while the View has the keys and the mouse and 0 in every other View.
+/// Held while W or the up arrow is down. Every `FRAME_BUTTON_*` bit is set in `FrameContext::buttons` of the View with the capture and is 0 in every other View.
 pub const FRAME_BUTTON_FORWARD: u32 = 1 << 0;
+/// Held while S or the down arrow is down.
 pub const FRAME_BUTTON_BACKWARD: u32 = 1 << 1;
+/// Held while A is down.
 pub const FRAME_BUTTON_STRAFE_LEFT: u32 = 1 << 2;
+/// Held while D is down.
 pub const FRAME_BUTTON_STRAFE_RIGHT: u32 = 1 << 3;
+/// Held while the left arrow is down.
 pub const FRAME_BUTTON_TURN_LEFT: u32 = 1 << 4;
+/// Held while the right arrow is down.
 pub const FRAME_BUTTON_TURN_RIGHT: u32 = 1 << 5;
+/// Held while Space or the left mouse button is down.
 pub const FRAME_BUTTON_FIRE: u32 = 1 << 6;
+/// Held while E or the right mouse button is down.
 pub const FRAME_BUTTON_USE: u32 = 1 << 7;
+/// Held while either Shift is down.
 pub const FRAME_BUTTON_RUN: u32 = 1 << 8;
+/// Held while Q is down, and set for one `render()` per notch of the wheel turned up, with a `render()` in between where it is clear.
 pub const FRAME_BUTTON_PREVIOUS_WEAPON: u32 = 1 << 9;
+/// Held while R is down, and set for one `render()` per notch of the wheel turned down, with a `render()` in between where it is clear.
 pub const FRAME_BUTTON_NEXT_WEAPON: u32 = 1 << 10;
+/// Held while Enter is down.
 pub const FRAME_BUTTON_ENTER: u32 = 1 << 11;
+/// Held while Escape is down. Escape held for 600 ms also ends the capture.
 pub const FRAME_BUTTON_MENU: u32 = 1 << 12;
+/// Held while Tab is down.
 pub const FRAME_BUTTON_MAP: u32 = 1 << 13;
+/// Held while Y is down.
 pub const FRAME_BUTTON_YES: u32 = 1 << 14;
+/// Held while Backspace is down.
 pub const FRAME_BUTTON_MENU_BACK: u32 = 1 << 15;
 
-/// The id `nak-ui` gives a disabled control. The Host returns it from its hit test like any id, paints no hover and no press for it, and hands it to no guest as the hot id, a hover id or a click.
+/// The id `nak-ui` gives a disabled control. The Host returns it from its hit test like any id, paints no hover and no press for it, and hands it to no guest as `FrameContext::hover_id`, in `FrameContext::hover_ids` or as `FrameContext::clicked_id`.
 pub const DISABLED_ID: u64 = u64::MAX;
 
 pub const LAYOUT_ROW: u32 = 1 << 0;
@@ -215,14 +231,23 @@ pub const PRIM_KIND_SHADOW: u32 = 3;
 pub const MAX_ATLAS_SIZE: u32 = 16 * 1024 * 1024;
 
 pub const FONT_SIZES: [u16; 5] = [12, 14, 16, 20, 24];
+/// A cross. Every `ICON_*` is a Private Use Area character the Host bakes into its glyph atlas at every font size, drawn in the `text_color` of its element.
 pub const ICON_CLOSE: char = '\u{E000}';
+/// Three horizontal bars.
 pub const ICON_MENU: char = '\u{E001}';
+/// A circular arrow.
 pub const ICON_RELOAD: char = '\u{E002}';
+/// A square split by a vertical line.
 pub const ICON_SPLIT: char = '\u{E003}';
+/// Angle brackets around a slash, the DevTools mark.
 pub const ICON_DEVTOOLS: char = '\u{E004}';
+/// A warning triangle.
 pub const ICON_WARNING: char = '\u{E005}';
+/// A plus inside a square.
 pub const ICON_NEW_VIEW: char = '\u{E006}';
+/// A gear.
 pub const ICON_SETTINGS: char = '\u{E007}';
+/// A page with a folded corner and two lines.
 pub const ICON_LICENSES: char = '\u{E008}';
 pub const ICON_COUNT: u32 = 9;
 
@@ -422,13 +447,20 @@ impl SectionLayout {
 
 /// Shared 256-byte header at the start of the Ephemeral Frame Arena (`frame_arena_offset`, passed in `a0`), in four cache lines.
 /// The Host writes lines 0 and 1 and `typed` in line 3 before `render()`, the guest writes line 2, and every reserved field is 0 on entry and ignored on read back.
+/// A guest on `nak-sdk` reads the input fields from the `&FrameContext` its `render` gets, and `Ui` writes the output fields when `render` returns.
+///
+/// The Host calls `render()` for the first frame, on a press in the View, on a redraw request, on a change of the field with focus, an edit or an Enter in that field, and on a change of the hover when the last frame set `FRAME_OUTPUT_HOVER_WAKE`.
+/// In the View with the capture it also calls it when the capture starts or ends, a button changes, the mouse moves, the wheel turns or text is typed.
+/// Window resizes, page wheel scrolling, and pointer moves outside capture do not run guest code, so a guest writes all of its content in every frame and leaves sizes to the Host.
 // @PERF align(64) puts each line on one L1 cache line, so a guest that reads line 0 and writes line 2 touches two lines, and align(256) would also realign the Host stack where run_render takes the struct by value
 // @INVARIANT Integer-only fields so rv32im guests never require hardware FPU instructions or soft-float routines
 #[rustfmt::skip]
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct FrameContext {
+    /// The width of the page area of the View in pixels when the Host built this frame. A resize lays the last frame out again with no `render()`, so a layout computed from it is stale after a resize.
     pub viewport_w         : u16,
+    /// Like `viewport_w`, the height.
     pub viewport_h         : u16,
     /// The pointer relative to the View, or -1 outside it. With `FRAME_INPUT_HAS_CAPTURE` set, the mouse motion in counts since the previous `render()`, saturated at the `i16` limits.
     pub mouse_x            : i16,
@@ -436,33 +468,44 @@ pub struct FrameContext {
     pub mouse_y            : i16,
     /// The id under the pointer as of the last `render()` the Host ran, which is also `hover_ids[0]`. It follows the pointer only in a guest that sets `FRAME_OUTPUT_HOVER_WAKE`.
     pub hover_id           : u64,
+    /// The id of the element the left button pressed since the previous `render()`, or 0. It is the element under the pointer drawn last among those whose id is not 0, so a press on a child with an id clicks the child and leaves its parent unclicked. The Host sets it on the press of the button.
     pub clicked_id         : u64,
+    /// Microseconds since `nak` started, in whole milliseconds. It never goes back, and `Ui::request_redraw_at` takes a time on the same clock.
     // @SECURITY: Rounded to millisecond precision in in-process multi-origin mode;
     // full microsecond precision in Process-per-Origin mode.
     pub timestamp_us       : u64,
-    /// `render()` runs on a click, a redraw request, a change of the field with focus, an edit or an Enter in that field, typed text, and a change of the hover when the last frame set `FRAME_OUTPUT_HOVER_WAKE`. A wheel scroll does not run it, so a guest writes all of its content in every frame.
+    /// How far the page of the View is scrolled down, in pixels from the top. A wheel scroll moves the page without calling `render()`, so this holds the offset from the last `render()` call.
     pub scroll_y           : i32,
     /// The `FRAME_INPUT_*` bits.
     pub input_flags        : u32,
-    /// The `FRAME_BUTTON_*` buttons.
+    /// The `FRAME_BUTTON_*` bits held in this frame, all 0 in a View without the capture.
     pub buttons            : u32,
+    /// The bytes of `typed` that hold text, at most `FRAME_TYPED_SIZE`.
     pub typed_len          : u32,
+    /// The guest address of this `FrameContext` and the start of the Frame Arena.
     pub frame_arena_offset : u32,
+    /// The bytes of the Frame Arena, the `frame_arena_size` of `nak_main!` rounded up to a 4 KB page.
     pub frame_arena_size   : u32,
+    /// The guest address of the Persistent App Heap.
     pub heap_offset        : u32,
+    /// The bytes of the Persistent App Heap, the `heap_size` of `nak_main!` rounded up to a 4 KB page.
     pub heap_size          : u32,
     /// The id under the pointer and then the ids of its ancestors that have one, nearest first, with 0 in the slots left. A tree with more ids above the pointer loses the outermost ones.
     pub hover_ids          : [u64; FRAME_HOVER_IDS],
+    /// The id of the text input with the focus, or 0.
     pub focused_id         : u64,
+    /// Reserved, 0.
     pub reserved_in2       : u64,
     /// The `FRAME_OUTPUT_*` bits.
     pub output_flags       : u32,
+    /// The elements written from `FRAME_ELEMENTS_OFFSET` up.
     pub element_count      : u32,
     /// Counts the text and the ext table written down from the top of the Frame Arena.
     pub frame_bytes_used   : u32,
+    /// Reserved, 0.
     pub reserved_out0      : u32,
     /// 0 asks for no timed redraw. Any other value asks the Host to call `render()` again once `timestamp_us` has reached it.
-    /// `FRAME_OUTPUT_REQUEST_REDRAW` asks for the next frame and wins when both are set. Every input on the list of `scroll_y` still runs `render()` earlier, and the time written in that frame replaces this one.
+    /// `FRAME_OUTPUT_REQUEST_REDRAW` asks for the next frame and wins when both are set. Any input event listed on `FrameContext` still runs `render()` earlier, and the time written in that frame replaces this one.
     pub redraw_at_us       : u64,
     /// The guest address of the ext table, `ext_count` words of `u32` 4-byte aligned in the last `frame_bytes_used` bytes of the Frame Arena, or 0 with no table. A table the Host cannot read counts as empty.
     pub ext_offset         : u32,
@@ -470,9 +513,11 @@ pub struct FrameContext {
     pub ext_count          : u32,
     /// The id of a text input of this frame that asks for the focus, or 0. The Host moves the focus to it in the active View when neither the address bar nor the capture holds the keys.
     pub requested_focus_id : u64,
+    /// Reserved, 0.
     pub reserved_out2      : [u64; 3],
     /// The text typed since the previous `render()` while the View has the keys and the mouse, in the layout of the keyboard and in whole characters, and the rest waits for the next `render()`.
     pub typed              : [u8; FRAME_TYPED_SIZE],
+    /// Reserved, 0.
     pub reserved           : [u64; 4],
 }
 
@@ -535,18 +580,22 @@ impl TextBufferRef {
         }
     }
 
+    /// The guest address of the `u32` length in front of the bytes.
     pub const fn address(self) -> u32 {
         self.address
     }
 
+    /// The bytes the buffer holds at most.
     pub const fn capacity(self) -> u32 {
         self.capacity
     }
 
+    /// The bytes of text in the buffer when this reference was made.
     pub const fn len(self) -> u32 {
         self.len
     }
 
+    /// Whether `len` is 0.
     pub const fn is_empty(self) -> bool {
         self.len == 0
     }

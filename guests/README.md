@@ -1,0 +1,140 @@
+# Writing a guest
+
+A guest is a `.nak` app that `nak` runs in its sandbox. It is a `#![no_std]` Rust binary for `riscv32im-unknown-none-elf`, signed with an Ed25519 key. It draws its page with `nak-sdk`, which re-exports the builder of `nak-ui` and the input types of `nak-abi`.
+
+Good starting points are [`hello`](hello/src/main.rs) (the smallest guest) and [`showcase`](showcase/src/main.rs) (which uses every component).
+
+The API reference is the rustdoc of the three crates. Build it, then open `target/doc/nak_sdk/index.html`.
+
+```bash
+cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi
+```
+
+Every command below runs from the repository root, on Windows and on Linux.
+
+## 1. Set up
+
+Install the target once.
+
+```bash
+rustup target add riscv32im-unknown-none-elf
+```
+
+## 2. Create the crate
+
+Copy `guests/hello` to `guests/<name>` and set `name = "<name>"` in its `Cargo.toml`. Add `"<name>"` to `members` in [`guests/Cargo.toml`](Cargo.toml). The crate has one dependency.
+
+```toml
+[dependencies]
+nak-sdk = { path = "../../nak-sdk" }
+```
+
+[`guests/.cargo/config.toml`](.cargo/config.toml) sets the target and the linker script `link.x` of `nak-sdk`. A guest outside `guests/` needs a copy of that file in its `.cargo/` folder.
+
+`src/main.rs` starts with `#![no_std]` and `#![no_main]`. It defines `fn render(ui: &mut Ui, frame: &FrameContext)` and ends with `nak_main!(render);`. The sizes of the memory regions are optional arguments of `nak_main!`.
+
+```rust
+nak_main!(render, frame_arena_size = 4 * MB, heap_size = 8 * MB);
+```
+
+## 3. How a frame works
+
+- `nak` calls `render` for the first frame, on a press in the View and on a redraw request.
+- It also calls it on a change in a text field, and on a hover change after `ui.is_hovered`.
+- Resizes, wheel scrolling, and normal pointer moves do not run guest code. The Host lays the last frame out again.
+- `ui.request_capture()` asks for the keys and the mouse. A guest that holds them also runs on each mouse move, wheel turn, typed character and change of `frame.buttons`.
+- `render` writes the whole page every time. State lives in `static` items or in memory from `heap_alloc`.
+- `ui.container(style, |ui| ...)` writes an element. The elements of the closure become its children.
+- The first element is the root. Only the root scrolls.
+- A `Style` sets the layout and the look, as in `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`.
+- Sizes are device pixels. Colors are `0xRRGGBBAA`.
+- An element takes presses only with an id other than 0. `id("save")` names one element, and `item_id("row", i)` the elements of a loop.
+- A builder returns a `Response` with `clicked`, `focused`, `edited` and `submitted`.
+- `ui.request_redraw()` asks for the next frame, for an animation.
+- `ui.request_redraw_at(frame.timestamp_us + 500_000)` asks for one frame half a second later.
+
+## 4. Common pitfalls
+
+- **Invisible text.** `Style::new()` has a `text_color` of 0, and text with an alpha of 0 is not drawn. Set `text_color`, for example to `ui.theme.text`.
+- **Text on the stack.** `ui.text` writes a `&str` as its address, and the Host reads it after `render` returns. A string literal or a `static` works. A `&str` into a local array stops the page with `TextSliceOutOfBounds`.
+- **Copied text.** `ui.text_copy`, `format_args!`, a `u32` and a tuple such as `("clicks ", clicks)` are copied into the frame. They take text from the stack.
+- **One buffer, many lines.** A `static` buffer passed to `ui.text` twice in one frame shows its last contents in both elements.
+- **A click comes mid-frame.** `clicked` is true while `render` runs. Elements written before the check show the state from before the click. `showcase` changes its state at the top of `render`, from `frame.clicked_id`.
+- **Shared ids.** Two elements with one id share clicks and hover. A loop uses `item_id`.
+- **Text inputs.** `ui.text_field(id, &BUFFER, "placeholder")` takes a `static BUFFER: TextBuffer<N>`. Its id is not 0 and is unique among the fields of the frame. The Host refuses a frame that breaks this.
+- **The viewport.** `frame.viewport_w` is the width when the frame was made, and a resize runs no `render`. Widths come from `expand_w`, `w_permille`, `wrap` and `masonry`.
+- **Font sizes.** The Host has the sizes 12, 14, 16, 20 and 24 and draws the nearest one.
+- **Characters.** The Host draws printable ASCII, Greek and the `ICON_*` characters. Any other character draws as an empty box.
+- **A full Frame Arena.** Elements past the end of the Frame Arena are dropped with no error. It is 1 MB unless `frame_arena_size` sets more. `ui.has_overflowed()` reports the loss.
+- **Instruction budget.** One `render` runs at most 35,000,000 instructions, and the first one 160,000,000. A guest past the budget stops with `OutOfFuel`.
+- **Atomics.** `riscv32im` has no atomic read-modify-write, so `AtomicU32::fetch_add` does not exist. `hello` uses `load` and `store`.
+- **Pictures.** `ui.rgba_buffer` takes premultiplied `0xRRGGBBAA` pixels. `Style` colors have straight alpha.
+
+A guest stops when it breaks a rule of the frame, panics or runs past its budget. Its View then shows a banner with the reason.
+
+## 5. Build
+
+```bash
+cd guests
+cargo build --release -p hello
+cd ..
+```
+
+The ELF is `guests/target/riscv32im-unknown-none-elf/release/hello`. Without `-p` every guest of the workspace is built.
+
+## 6. Sign and pack
+
+Make a signing key once. `keygen` refuses to overwrite a file. Keep the key secret.
+
+```bash
+cargo run --release -p nak-pack -- keygen guest.key
+```
+
+Pack the ELF into a `.nak`. The symbol table `dist/hello.sym` is written beside it.
+
+```bash
+mkdir dist
+cargo run --release -p nak-pack -- pack guests/target/riscv32im-unknown-none-elf/release/hello --key guest.key --out dist/hello.nak
+```
+
+## 7. Run
+
+Open the file in a window.
+
+```bash
+cargo run --release -p nak-host -- dist/hello.nak
+```
+
+Or serve the folder with `nakd`. It loads every `.nak` in the folder at startup and prints each address.
+
+```bash
+cargo run --release -p nakd -- dist
+```
+
+```text
+[nakd] Loaded hello.nak (1038 B) nak://127.0.0.1:9000/hello.nak#<64 hex digits of the public key>
+[nakd] Loaded hello.sym (61 B)
+[nakd] Listening on nak://127.0.0.1:9000 (1 image)
+```
+
+Open the app from a second terminal. Restart `nakd` after repacking.
+
+```bash
+cargo run --release -p nak-host -- nak://127.0.0.1:9000/hello
+```
+
+The part after `#` in the printed address is optional. With it, `nak` refuses an image signed by another key.
+
+## 8. Headless screenshots
+
+`--screenshot` loads the app, draws its first frame offscreen, writes a PNG and exits. The image contains only the guest page, without window chrome. `--size` sets the page size, 1280x800 by default.
+
+```bash
+cargo run --release -p nak-host -- --screenshot dist/hello.png --size 640x400 dist/hello.nak
+```
+
+It also takes a `nak://` address. On success it prints nothing and exits with 0. A guest that stops on its first frame makes it exit with 1 and print the reason.
+
+```text
+error: hang.nak: the guest stopped with OutOfFuel at pc 0x00001000, one render() ran past 160000000 instructions
+```

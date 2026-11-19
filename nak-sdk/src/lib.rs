@@ -1,6 +1,19 @@
 //! Guest runtime and `ArenaSink` over the Frame Arena and bump `.heap` without `alloc`.
 //! Provides the `nak_main!` entry point and re-exports the parts of `nak_abi` and `nak_ui` an `rv32im` guest uses.
+//!
+//! # Quick start
+//!
+//! A guest is a `#![no_std]` and `#![no_main]` binary for `riscv32im-unknown-none-elf` that depends on `nak-sdk`.
+//! It defines a `render` function and hands it to `nak_main!`.
+//! The Host calls `render` when the page needs a new frame, and `render` writes the whole page into its `Ui` every time, with the input of that frame in its `FrameContext`.
+//! State that lives from one frame to the next sits in `static` items, atomics for numbers and `TextBuffer` for text, or in memory from `heap_alloc`.
+//! The guest below is `guests/hello` of the repository, and `guests/README.md` builds, signs, serves and runs it.
+//!
+//! The parts of a page are the builders of `Ui` in `nak_ui`, where the frame, the styles, the ids and the components are explained.
+//!
+#![doc = concat!("```rust,ignore\n", include_str!("../../guests/hello/src/main.rs"), "```")]
 #![no_std]
+#![deny(missing_docs)]
 
 use core::cell::{Cell, UnsafeCell};
 use core::fmt;
@@ -34,6 +47,7 @@ pub use nak_ui::{
 #[doc(hidden)]
 pub use nak_abi::NakManifestSection;
 
+/// One mebibyte, for the sizes of `nak_main!`, as in `frame_arena_size = 4 * MB`.
 pub const MB: u32 = 1024 * 1024;
 const ELEMENT_BYTES: u32 = size_of::<UiElement>() as u32;
 const EXT_WORD_BYTES: u32 = size_of::<u32>() as u32;
@@ -47,10 +61,12 @@ static HEAP_OFFSET: AtomicU32 = AtomicU32::new(0);
 static HEAP_SIZE: AtomicU32 = AtomicU32::new(0);
 static HEAP_USED: AtomicU32 = AtomicU32::new(0);
 
+/// The builder a guest writes its frame with, `nak_ui::Ui` over the Frame Arena.
 /// The Host reads the bytes of `text` after `render()` returns, so text built on the stack goes through `text_copy`.
 /// A mutable buffer in `.data`, `.bss` or the heap passed to two `text` calls in one frame shows its last contents in both elements, because the Host reads the bytes after `render()` returns.
 pub type Ui = nak_ui::Ui<ArenaSink>;
 
+/// The sink of `Ui` in a guest. It writes the elements up from the start of the Frame Arena and the text and the ext records down from its end, and the frame is full where the two meet.
 #[derive(Clone, Copy)]
 pub struct ArenaSink {
     low: u32,
@@ -265,6 +281,8 @@ impl ArenaSink {
 }
 
 /// A text input buffer in a `static`, a `u32` length in front of `N` bytes, which the Host edits between two calls of `render()`.
+/// `Ui::text_field`, `Ui::text_area` and `Ui::text_input` take a `&'static TextBuffer`, and the guest reads what the user typed with `with_str`.
+/// The text is UTF-8 and the Host stops an edit at `N` bytes.
 #[repr(C, align(4))]
 pub struct TextBuffer<const N: usize> {
     len: Cell<u32>,
@@ -276,6 +294,7 @@ pub struct TextBuffer<const N: usize> {
 unsafe impl<const N: usize> Sync for TextBuffer<N> {}
 
 impl<const N: usize> TextBuffer<N> {
+    /// An empty buffer of `N` bytes, for a `static`. An `N` of 0 fails to compile.
     pub const fn new() -> Self {
         const {
             assert!(N > 0 && N <= u32::MAX as usize);
@@ -288,14 +307,18 @@ impl<const N: usize> TextBuffer<N> {
         }
     }
 
+    /// The bytes of text in the buffer.
     pub fn len(&self) -> usize {
         (self.len.get() as usize).min(N)
     }
 
+    /// Whether the buffer holds no text.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Passes the buffer's text to `read` and returns its result. A `set` or `clear` inside `read` panics.
+    /// The `&str` points into the buffer, so an element that `Ui::text` writes from it shows the text the buffer holds when `render()` returns.
     pub fn with_str<R>(&self, read: impl FnOnce(&str) -> R) -> R {
         let was_borrowed = self.is_borrowed.replace(true);
         // @SAFETY set panics while is_borrowed is set, and the Host writes only between two calls of render(), so nothing writes the bytes while read holds them
@@ -307,10 +330,12 @@ impl<const N: usize> TextBuffer<N> {
         result
     }
 
+    /// Empties the buffer, and panics inside `with_str`.
     pub fn clear(&self) {
         self.set("");
     }
 
+    /// Replaces the text of the buffer with `text`.
     /// Cuts `text` at the last character boundary that fits `N` bytes, and panics inside `with_str`.
     pub fn set(&self, text: &str) {
         assert!(
@@ -394,6 +419,8 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
 }
 
 /// Bump allocation in the Persistent App Heap that survives across frames and is never freed.
+/// Returns the address of `size` bytes aligned to `align`, or `None` when `align` is not a power of two or `heap_size` has no room left.
+/// Memory once handed out stays taken for the whole run, so a guest allocates its buffers once and keeps the pointers in `static` items.
 pub fn heap_alloc(size: u32, align: u32) -> Option<*mut u8> {
     if !align.is_power_of_two() {
         return None;
@@ -408,6 +435,8 @@ pub fn heap_alloc(size: u32, align: u32) -> Option<*mut u8> {
     Some(locate(start))
 }
 
+/// The text typed since the previous `render()` in the View with the capture, from `FrameContext::typed`, at most `FRAME_TYPED_SIZE` bytes.
+/// It is empty in a View without the capture, whose text inputs get the typing through the Host.
 pub fn typed_text(frame: &FrameContext) -> &str {
     let len = (frame.typed_len as usize).min(FRAME_TYPED_SIZE);
     // @SAFETY the Host writes whole characters of a str into typed
@@ -439,8 +468,11 @@ pub const fn create_default_manifest(app_id: [u8; 16]) -> NakManifestSection {
     }
 }
 
+/// Makes `render`, a function of `&mut Ui` and `&FrameContext`, the entry point of the guest.
 /// Defines `nak_render` and the panic handler, so a guest binary calls it exactly once.
 /// Takes `stack_size`, `frame_arena_size` and `heap_size` in bytes (defaults 256 KB, 1 MB and 1 MB), the Frame Arena holds at most 16 MB (about 299,000 elements), and `nak-pack` rounds each size up to a 4 KB page.
+/// The stack holds at most 4 MB and the heap at most 64 MB. `app_version` is a `u32` written into the header of the `.nak`, 1 by default.
+/// A panic stops the guest with `GuestPanic`, and the View keeps its last frame under a banner with the trap.
 #[macro_export]
 macro_rules! nak_main {
     ($render:path $(, $field:ident = $value:expr)* $(,)?) => {

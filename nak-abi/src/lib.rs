@@ -159,6 +159,8 @@ pub const LAYOUT_WIDTH_PERMILLE: u32 = 1 << 13;
 pub const LAYOUT_TEXT_INPUT: u32 = 1 << 14;
 pub const LAYOUT_MASONRY: u32 = 1 << 16;
 pub const LAYOUT_NO_SELECT: u32 = 1 << 17;
+/// Set by the Host on its copy of an element whose ext record holds a `Sizing` block. A guest that writes it changes nothing, because the Host reads a `Sizing` block only from a record whose mask names one.
+pub const LAYOUT_HOST_SIZED: u32 = 1 << 19;
 /// Shift of `ext_idx` in `UiElement::layout_flags`. An `ext_idx` of 0 names no record, and `1..=MAX_EXT_WORDS` names the record that starts at word `ext_idx - 1` of the ext table.
 pub const EXT_IDX_SHIFT: u32 = 20;
 /// The most `u32` words an ext table at `FrameContext::ext_offset` holds, which is also the largest `ext_idx`.
@@ -656,7 +658,7 @@ const _: () = {
     assert!(align_of::<UiElement>() == 8);
     assert!(offset_of!(UiElement, bg_color) == UI_ELEMENT_HOT_BYTES);
     assert!(MAX_EXT_WORDS == u32::MAX >> EXT_IDX_SHIFT);
-    assert!(LAYOUT_NO_SELECT < 1 << EXT_IDX_SHIFT);
+    assert!(LAYOUT_HOST_SIZED < 1 << EXT_IDX_SHIFT);
 
     // 5. GpuPrimitive: 48B (3 x 16B SIMD registers), 16B-aligned; matches uber_ui.slang.
     assert!(size_of::<GpuPrimitive>() == 48);

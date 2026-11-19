@@ -8,7 +8,7 @@ use crate::atlas::{Atlas, PIXELS};
 use crate::measure::measure;
 use crate::sandbox::test_support::test_header;
 use nak_abi::{FRAME_ELEMENTS_OFFSET, NakHeader, SectionLayout};
-use nak_ui::{Paint, Style, Theme, Tone, Variant, id, id_idx};
+use nak_ui::{IntoStyle, Paint, Style, Theme, Tone, Variant, id, id_idx};
 
 const MEASURED_FRAMES: u64 = 100;
 const MEASURED_TEXT_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789";
@@ -277,6 +277,91 @@ fn build_layout_tour(solver: &mut LayoutSolver) {
             ui.text(text.wrap(), &words);
             ui.text(text, "end");
         });
+    });
+}
+
+fn write_widths_with_no_sharing(ui: &mut Ui<&mut LayoutSolver>) {
+    let node = Style::new().h(10).bg(HOST_ROOT_BG);
+    ui.node(node.w(300).max_w(200));
+    ui.node(node.w(100).min_w(150));
+    ui.text(Style::new().font(10).max_w(50), &"word ".repeat(10));
+    ui.node(node.w(100).min_w(150).max_w(120));
+    ui.container(Style::new().col().w(500), |ui| {
+        ui.node(node.expand_w().max_w(320));
+        ui.node(node.w_permille(800).max_w(300));
+    });
+    ui.container(Style::new().col().w(100), |ui| {
+        ui.text(Style::new().font(10).min_w(180), "ab");
+    });
+}
+
+fn write_rows_that_share_up_to_caps(ui: &mut Ui<&mut LayoutSolver>) {
+    let expanding = Style::new().expand_w().h(10).bg(HOST_ROOT_BG);
+    ui.container(Style::new().row().w(2000), |ui| {
+        ui.node(expanding);
+        ui.node(expanding.max_w(600));
+        ui.node(expanding);
+    });
+    ui.container(Style::new().row().w(1001), |ui| {
+        ui.node(expanding.max_w(100));
+        ui.node(expanding.max_w(700));
+        ui.node(expanding);
+    });
+    ui.container(Style::new().row().w(500), |ui| {
+        ui.node(expanding.min_w(120));
+        ui.node(expanding);
+    });
+    ui.container(Style::new().row().center_main().w(1000), |ui| {
+        ui.node(expanding.max_w(200));
+        ui.node(expanding.max_w(200));
+    });
+    ui.container(Style::new().row().center_main().w(1000), |ui| {
+        ui.node(Style::new().w_permille(500).max_w(150).h(10));
+        ui.node(expanding.max_w(200));
+        ui.node(expanding.max_w(200));
+    });
+}
+
+fn write_row_in_deficit_with_a_least_width(ui: &mut Ui<&mut LayoutSolver>) {
+    let wrap = Style::new().wrap().font(10);
+    ui.container(Style::new().row().w(250), |ui| {
+        ui.text(wrap.min_w(120), &"word ".repeat(4));
+        ui.text(wrap, &"word ".repeat(10));
+        ui.node(Style::new().expand_w().min_w(60).h(10));
+    });
+}
+
+fn write_heights_with_bounds(ui: &mut Ui<&mut LayoutSolver>) {
+    let node = Style::new().w(10).bg(HOST_ROOT_BG);
+    let expanding = node.h(10).expand_h();
+    ui.node(node.h(20).min_h(30));
+    ui.container(Style::new().col().max_h(50), |ui| {
+        ui.node(node.h(40));
+        ui.node(node.h(40));
+    });
+    ui.container(Style::new().row().h(80), |ui| {
+        ui.node(node.expand_h().max_h(50));
+    });
+    ui.container(Style::new().col().h(101), |ui| {
+        ui.node(expanding.max_h(30));
+        ui.node(expanding);
+        ui.node(expanding);
+    });
+    ui.container(Style::new().col().center_main().h(100), |ui| {
+        ui.node(expanding.max_h(20));
+        ui.node(expanding.max_h(30));
+    });
+    ui.node(node.overlay().expand_h().max_h(70));
+}
+
+fn write_fluid_masonry<E: Copy>(ui: &mut Ui<&mut LayoutSolver>, card: Style<E>)
+where
+    Style<E>: IntoStyle,
+{
+    ui.container(Style::new().masonry().expand_w().gap(10), |ui| {
+        for height in [40, 60, 30, 50, 20] {
+            ui.node(card.h(height));
+        }
     });
 }
 
@@ -579,7 +664,7 @@ fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_e
     assert_eq!(kept, [3, 0]);
 }
 
-// Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields, nested rows of expanding children whose preferred width doubles per level past `i64`, the losses of a row of 100,000 shrinking children past `i64` (a panic in debug builds), and the column of a fluid masonry card at the widest width and gap.
+// Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields, nested rows of expanding children whose preferred width doubles per level past `i64`, the losses of a row of 100,000 shrinking children past `i64` (a panic in debug builds), the column of a fluid masonry card at the widest width and gap, and size bounds at the `u16` extremes with the least above the most on both axes, which a `clamp` turns into a panic.
 #[test]
 fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     let mut arena = TestArena::new();
@@ -684,6 +769,33 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     });
     solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
     assert_eq!(solver.get_node_rect(1).w, i32::from(u16::MAX));
+
+    let least_above_most = Style::new()
+        .min_w(u16::MAX)
+        .max_w(1)
+        .min_h(u16::MAX)
+        .max_h(1);
+    let widest = Style::new().max_w(u16::MAX).max_h(u16::MAX);
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().max_w(u16::MAX).max_h(u16::MAX), |ui| {
+        ui.container(Style::new().row().w(u16::MAX).h(u16::MAX), |ui| {
+            for _ in 0..3 {
+                ui.node(least_above_most.expand_w().expand_h());
+            }
+            ui.node(widest.expand_w().expand_h());
+        });
+        ui.container(Style::new().col().w(u16::MAX).h(u16::MAX), |ui| {
+            ui.node(least_above_most.expand_h());
+            ui.node(widest.expand_w().expand_h());
+        });
+        ui.node(least_above_most.w_permille(1000));
+    });
+    solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
+    let least = [2, 3, 4, 7, 9].map(|index| {
+        let rect = solver.get_node_rect(index);
+        [rect.w, rect.h]
+    });
+    assert_eq!(least, [[i32::from(u16::MAX); 2]; 5]);
 }
 
 // Catches pixel loss in `LAYOUT_EXPAND_W` / `LAYOUT_EXPAND_H` when integer division has a
@@ -2375,6 +2487,211 @@ fn a_frame_whose_records_hold_only_bounds_builds_no_owners_table() {
     assert!(solver.owners.is_empty());
 }
 
+// Catches a preferred width that ignores its bounds, a cut written with the bounds swapped or with `clamp`, which leaves the most or panics when the least is above it, an expanding or a permille child of a column that passes its `max_w`, a text that a narrow parent squeezes below its `min_w`, and a root that keeps the whole viewport past its `max_w`.
+#[test]
+fn an_element_takes_its_width_inside_its_bounds_and_its_least_wins_over_its_most_and_its_parent() {
+    let mut solver = LayoutSolver::new();
+    let atlas = DeterministicAtlas;
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().max_w(600), write_widths_with_no_sharing);
+    let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
+    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    let widths: [i32; 10] = array::from_fn(|index| solver.get_node_rect(index).w);
+    assert_eq!(widths, [600, 200, 150, 50, 150, 500, 320, 300, 100, 180]);
+}
+
+// Catches a capped child that takes an equal share past its cap, a share that loses the pixels left or hands them to a child with no room, a least width left out of the basis, a row whose capped children leave the free width uncentered, a helper that leaves the count of its row above 0 or what it handed out in the free width, and a permille child that passes its `max_w` or leaves its uncut width out of the free width.
+#[test]
+fn a_row_hands_its_free_width_to_its_expanding_children_up_to_their_caps_exact_to_the_pixel() {
+    let mut solver = LayoutSolver::new();
+    let atlas = DeterministicAtlas;
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), write_rows_that_share_up_to_caps);
+    let viewport = ClipRect::from_viewport(0, 0, 2100, 800);
+    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    let spans = [2, 3, 4, 6, 7, 8, 10, 11, 13, 14, 16, 17, 18].map(|index| {
+        let rect = solver.get_node_rect(index);
+        [rect.x, rect.w]
+    });
+    let search_in_the_middle = [[0, 700], [700, 600], [1300, 700]];
+    let pixel_left_on_the_first_with_room = [[0, 100], [100, 451], [551, 450]];
+    let least_plus_share = [[0, 310], [310, 190]];
+    let capped_and_centered = [[300, 200], [500, 200]];
+    let permille_beside_them = [[225, 150], [375, 200], [575, 200]];
+    let expected = [
+        &search_in_the_middle[..],
+        &pixel_left_on_the_first_with_room,
+        &least_plus_share,
+        &capped_and_centered,
+        &permille_beside_them,
+    ]
+    .concat();
+    assert_eq!(spans.to_vec(), expected);
+}
+
+// Catches a minimum width that ignores `min_w`, so a child with a least width shrinks below it beside a sibling that keeps its room, and a basis that counts on one side of the room of a row in deficit.
+#[test]
+fn a_child_with_a_least_width_keeps_it_in_a_row_in_deficit_while_its_siblings_shrink() {
+    let mut solver = LayoutSolver::new();
+    let atlas = DeterministicAtlas;
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), write_row_in_deficit_with_a_least_width);
+    let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
+    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    let widths = [2, 3, 4].map(|index| solver.get_node_rect(index).w);
+    assert_eq!(widths, [120, 70, 60]);
+}
+
+// Catches a height that ignores its bounds and a content height that keeps the uncut heights, an overlay, a stretched child of a row or a root that passes its `max_h`, a share of a column that passes a cap, loses the pixel left or lands twice, and a column whose capped children leave the free height uncentered.
+#[test]
+fn heights_stay_inside_their_bounds_and_a_column_shares_its_free_height_up_to_the_caps() {
+    let mut solver = LayoutSolver::new();
+    let atlas = DeterministicAtlas;
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().max_h(500), write_heights_with_bounds);
+    let viewport = ClipRect::from_viewport(0, 0, 400, 600);
+    let solved = solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    assert_eq!(solved.content_h, 361);
+    let spans = [0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14].map(|index| {
+        let rect = solver.get_node_rect(index);
+        [rect.y, rect.h]
+    });
+    let root_and_bounded = [[0, 500], [0, 30], [30, 50]];
+    let stretched_in_a_row = [[80, 80], [80, 50]];
+    let column_shares = [[160, 101], [160, 30], [190, 36], [226, 35]];
+    let capped_and_centered = [[261, 100], [286, 20], [306, 30]];
+    let overlay = [[0, 70]];
+    let expected = [
+        &root_and_bounded[..],
+        &stretched_in_a_row,
+        &column_shares,
+        &capped_and_centered,
+        &overlay,
+    ]
+    .concat();
+    assert_eq!(spans.to_vec(), expected);
+}
+
+// Catches a fluid masonry card that finds its column from its `width` field and skips its `min_w`, so a card with only a least width spans the whole masonry.
+#[test]
+fn fluid_masonry_cards_with_a_least_width_land_where_cards_of_that_width_land() {
+    let atlas = DeterministicAtlas;
+    let viewport = ClipRect::from_viewport(0, 0, 700, 800);
+    let collect_cards = |solver: &mut LayoutSolver| {
+        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+        (2..7)
+            .map(|index| solver.get_node_rect(index))
+            .collect::<Vec<_>>()
+    };
+    let card = Style::new().col().expand_w().bg(HOST_ROOT_BG);
+    let mut sized = LayoutSolver::new();
+    let mut ui = sized.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), |ui| {
+        write_fluid_masonry(ui, card.w(220))
+    });
+    let mut least = LayoutSolver::new();
+    let mut ui = least.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), |ui| {
+        write_fluid_masonry(ui, card.min_w(220));
+    });
+    let cards = collect_cards(&mut sized);
+    assert!(cards.iter().all(|card| card.w == 226));
+    assert_eq!(collect_cards(&mut least), cards);
+}
+
+// Catches a helper that writes the widths of the capped children of a row and leaves another expanding child of that row the `inner_w` of an earlier solve or frame, and any read of a bound that depends on what an earlier solve left in the scratch.
+#[test]
+fn a_frame_with_bounds_solved_after_another_frame_lays_out_like_a_new_solver() {
+    let build_bounded_tour = |solver: &mut LayoutSolver| {
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col().max_w(1800).max_h(2000), |ui| {
+            write_widths_with_no_sharing(ui);
+            write_rows_that_share_up_to_caps(ui);
+            write_row_in_deficit_with_a_least_width(ui);
+            write_heights_with_bounds(ui);
+            let card = Style::new().col().min_w(220).expand_w().bg(HOST_ROOT_BG);
+            write_fluid_masonry(ui, card);
+        });
+    };
+    let atlas = DeterministicAtlas;
+    let mut kept = LayoutSolver::new();
+    build_layout_tour(&mut kept);
+    let tour_view = ClipRect::from_viewport(0, 0, 640, 200);
+    kept.solve(tour_view, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    build_bounded_tour(&mut kept);
+    for view_w in [2100, 900, 2100] {
+        let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
+        assert_solves_like_a_new_solver(
+            &mut kept,
+            build_bounded_tour,
+            PRIMITIVE_CAPACITY,
+            NO_POINTER,
+            |solver, [mouse_x, mouse_y], prims| {
+                solver.solve(viewport, 0, mouse_x, mouse_y, 0, None, None, &atlas, prims)
+            },
+        );
+    }
+}
+
+// Catches a reader that trusts the sized bit a guest wrote, which goes before the table for an element with no record and into the paint block of a record with paints only, and a Pass 0 that never sets the bit, which leaves the bounds of a guest record unread.
+#[test]
+fn pass0_sets_the_sized_bit_from_the_record_and_a_bit_a_guest_writes_sizes_nothing() {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let frame_bytes_used = 40;
+    let table = layout.frame_arena_offset + layout.frame_arena_size - frame_bytes_used;
+    let hover_bg = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
+    let paint_record = [hover_bg, PAINT_HOVER_BG, PAINT_BORDER, 0, 0];
+    let sizing_record = [EXT_SIZING, 120 | 160 << 16, 30 | 40 << 16, 0, 0];
+    arena.write_words(table, &[paint_record, sizing_record].concat());
+    arena.ext = [table, 10];
+    let node = |ext_idx| {
+        let mut elem = UiElement {
+            parent_idx: 0,
+            width: 200,
+            height: 20,
+            bg_color: HOST_ROOT_BG,
+            ..Default::default()
+        };
+        elem.set_ext_idx(ext_idx);
+        elem
+    };
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: LAYOUT_COL,
+        ..Default::default()
+    };
+    let plain = [root, node(0), node(1), node(6)];
+    let guest_bits = plain.map(|elem| UiElement {
+        layout_flags: elem.layout_flags | LAYOUT_HOST_SIZED,
+        ..elem
+    });
+    let mut solver = LayoutSolver::new();
+    let mut collect_rects = |elements: &[UiElement]| {
+        arena
+            .capture(&mut solver, elements, frame_bytes_used)
+            .unwrap();
+        let viewport = ClipRect::from_viewport(0, 0, 400, 300);
+        solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &DeterministicAtlas,
+            &mut [],
+        );
+        (0..4)
+            .map(|index| solver.get_node_rect(index))
+            .collect::<Vec<_>>()
+    };
+    let rects = collect_rects(&plain);
+    assert_eq!([rects[3].w, rects[3].h], [160, 30]);
+    assert_eq!(collect_rects(&guest_bits), rects);
+}
+
 // Catches hover ids that start above the element under the pointer, come outermost first, take an element with no id, keep an id past the sixth or stay set with the pointer outside.
 #[test]
 fn the_hover_ids_are_the_id_under_the_pointer_and_its_nearest_five_ancestors_with_one() {
@@ -2707,6 +3024,46 @@ fn measure_layout_solve_on_ten_thousand_fluid_cards() {
         }
         MEASURED_FRAMES * elements
     });
+}
+
+#[test]
+#[ignore]
+fn measure_layout_solve_on_ten_thousand_fluid_cards_with_a_baked_max_w() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().masonry().gap(8), |ui| {
+        let card = Style::new().col().w(200).expand_w().pad(8).bg(HOST_ROOT_BG);
+        let card = ui.bake(card.max_w(320));
+        let text = Style::new().wrap().expand_w().font(14);
+        for index in 0..10_000 {
+            ui.container(card.id(id_idx("card", index)), |ui| {
+                ui.text(text.text_color(HOST_TEXT_COLOR), MEASURED_TEXT_LINE);
+            });
+        }
+    });
+    let elements = solver.elements().len() as u64;
+    let atlas = DeterministicAtlas;
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
+    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
+    let on_card = calculate_center(&solver, 1);
+    let pointers = [
+        ("pointer outside", NO_POINTER),
+        ("pointer on a card", on_card),
+    ];
+    for (pointer_name, [mouse_x, mouse_y]) in pointers {
+        let name =
+            format!("layout Passes 1..4, 10,000 fluid cards with a baked max_w, {pointer_name}");
+        measure(&name, "element", || {
+            for _ in 0..MEASURED_FRAMES {
+                solver.forget_solve();
+                solver.solve(
+                    viewport, 0, mouse_x, mouse_y, 0, None, None, &atlas, &mut prims,
+                );
+            }
+            MEASURED_FRAMES * elements
+        });
+    }
 }
 
 #[test]

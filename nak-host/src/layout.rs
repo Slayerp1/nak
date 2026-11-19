@@ -14,11 +14,12 @@ use nak_abi::{
     ANCHOR_RIGHT, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
     EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
     EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
-    FRAME_HOVER_IDS, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive, ICON_CLOSE, ICON_COUNT,
-    LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
-    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP,
-    MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
-    TEXT_INPUT_HEADER_BYTES, UiElement, count_ext_record_words,
+    EXT_SIZING_BLOCK_WORDS, FRAME_HOVER_IDS, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive,
+    ICON_CLOSE, ICON_COUNT, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED,
+    LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW,
+    LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE,
+    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, TEXT_INPUT_HEADER_BYTES, UiElement,
+    count_ext_record_words,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui, find_ext_idx};
 
@@ -29,6 +30,12 @@ const MAX_PREF_W: i64 = 1 << 40;
 const CARET_WIDTH_PX: i64 = 1;
 const PREEDIT_UNDERLINE_PX: i64 = 1;
 const NO_OWNER: u32 = u32::MAX;
+const NO_SIZE_BOUNDS: SizeBounds = SizeBounds {
+    min_w: 0,
+    max_w: i64::MAX,
+    min_h: 0,
+    max_h: i64::MAX,
+};
 const _: () = assert!(
     (MAX_FRAME_ARENA_SIZE as i64) * (i32::MAX as i64) < i64::MAX / 4,
     "the widest text a frame can hold stays far below i64::MAX in 26.6 units"
@@ -405,9 +412,15 @@ impl CapturedFrame {
             }
 
             let ext_idx = elem.get_ext_idx();
-            if ext_idx != 0 && !is_ext_record_valid(&self.ext_words, ext_idx as usize) {
-                cold_path();
-                return Err(LayoutError::InvalidElementExt { index: i });
+            if ext_idx != 0 {
+                let Some(mask) = read_valid_ext_mask(&self.ext_words, ext_idx as usize) else {
+                    cold_path();
+                    return Err(LayoutError::InvalidElementExt { index: i });
+                };
+                // @PERF Pass 0 sets the bit and leaves in place a bit the guest wrote. Clearing it was one more test on every element and cost 2 % of Pass 0 on the dashboard. `read_sizing_block` reads a block only behind the mask of the record, so a bit of the guest sizes nothing
+                if (mask & EXT_SIZING) != 0 {
+                    self.elements[i].layout_flags |= LAYOUT_HOST_SIZED;
+                }
             }
 
             let raw = if (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0 {
@@ -640,7 +653,7 @@ impl LayoutSolver {
     }
 
     /// Lays out the validated snapshot and writes its visible `GpuPrimitive`s into `out_primitives` until it is full, with zero heap allocations once `scratch` is warm.
-    /// A part runs only when its inputs changed since it last ran. Pass 1 runs for a new frame and when a preedit is composed now or was in the last solve, `measure_elements` for another size of the View, and `place_elements` for another rect or clamped scroll, so a solve that moves the pointer, the selection or the caret hit tests and emits over the visible elements.
+    /// A part runs only when its inputs changed since it last ran. Pass 1 runs for a new frame and when a preedit is composed now or was in the last solve, `measure_widths` and `measure_heights` for another size of the View, and `place_elements` for another rect or clamped scroll, so a solve that moves the pointer, the selection or the caret hit tests and emits over the visible elements.
     /// The text input named by `focused_field` gets its caret, its selection and a scroll that keeps the caret inside the field while `follows_caret` holds.
     /// A picture leaves a primitive that draws nothing, which `place_images` fills once the frame has atlas space for its pixels.
     pub fn solve(
@@ -683,7 +696,8 @@ impl LayoutSolver {
         }
         let measure_key = [viewport_w, viewport_h];
         if self.measure_key != Some(measure_key) {
-            self.measure_elements(viewport_w, viewport_h, atlas);
+            self.measure_widths(viewport_w);
+            self.measure_heights(viewport_h, atlas);
             self.measure_key = Some(measure_key);
             self.place_key = None;
         }
@@ -1141,96 +1155,166 @@ impl LayoutSolver {
         // @INVARIANT The owners follow the ids and the parents of the elements, so every run of Pass 1 drops them and the next paint finds them again
         self.owners.clear();
         for i in (0..n).rev() {
-            let elem = self.frame.elements[i];
-            let flags = elem.layout_flags;
-            if i > 0 && (flags & LAYOUT_EXPAND_H) != 0 {
-                self.expand_h_indices.push(i as u32);
+            if (self.frame.elements[i].layout_flags & LAYOUT_HOST_SIZED) != 0 {
+                self.measure_sized_intrinsic_node(i, atlas);
+            } else {
+                self.measure_intrinsic_node::<false>(i, atlas);
             }
-            // @INVARIANT A wrapping text or a text input that expands takes its width from the parent, so a long text never widens the row it sits in
-            let fills_width =
-                (flags & LAYOUT_EXPAND_W) != 0 && (flags & (LAYOUT_WRAP | LAYOUT_TEXT_INPUT)) != 0;
-            let has_text = elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0;
-            let measures_width =
-                elem.width == 0 && has_text && !fills_width && (flags & LAYOUT_RGBA_BUFFER) == 0;
-            let counts_lines =
-                elem.height == 0 && has_text && (flags & (LAYOUT_RGBA_BUFFER | LAYOUT_WRAP)) == 0;
-            let text = if measures_width || counts_lines {
-                let text = self.get_element_text(i);
-                measure_unwrapped_text(atlas, text, elem.font_size, measures_width)
-            } else {
-                UnwrappedText::default()
-            };
+        }
+    }
 
-            let pref = if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
-                0
-            } else if elem.width > 0 {
-                elem.width as i64
-            } else {
-                let node = self.intrinsic[i];
-                let maxima = self.child_width_maxima[i];
-                let is_row = (flags & LAYOUT_ROW) != 0;
-                let is_wrap = (flags & LAYOUT_WRAP) != 0;
-                let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
-                let gaps = i64::from(node.child_count.saturating_sub(1)) * (elem.gap as i64);
-                let child_content_w = if is_row && !is_wrap {
-                    // @INVARIANT Pass 2 gives every expanding child its basis plus an equal share, so a row with no width holds the widest expanding content in each share
-                    let expand_extra = i64::from(node.expand_w_count) * maxima.max_expand_extra;
-                    node.used_child_w + expand_extra + gaps
-                } else if is_row {
-                    node.used_child_w + gaps
-                } else {
-                    maxima.max_child_w
-                };
-                let text_w = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
-                    (elem.bg_color & 0xFFFF) as i64
-                } else {
-                    i64::from(text.w)
-                };
-                let is_sized_field = (flags & LAYOUT_TEXT_INPUT) != 0 && !fills_width;
-                let caret_w = if is_sized_field { CARET_WIDTH_PX } else { 0 };
-                // @INVARIANT A row with no width doubles the widest expanding content of its children at every level of nesting, so every preferred width is cut at `MAX_PREF_W` and the sums and the product of the widths of a frame stay inside `i64` in Passes 1 to 4
-                (child_content_w.max(text_w + caret_w) + pad_h).min(MAX_PREF_W)
-            };
-            self.intrinsic[i].pref_w = pref;
-            self.intrinsic[i].text_lines = text.line_count;
+    // @PERF Stays cold and out of line, so the Pass 1 loop keeps for an element without `LAYOUT_HOST_SIZED` the code and the registers it had before the bounds, with one test of the bit. Read inside the loop, the bounds took it past the 100 uses of `self` that LLVM follows to prove that a store into a `Vec` changes no field of `self`, and every element reloaded the length and the pointer of `intrinsic` before each of its stores
+    #[cold]
+    #[inline(never)]
+    fn measure_sized_intrinsic_node(&mut self, i: usize, atlas: &impl FontAtlas) {
+        self.measure_intrinsic_node::<true>(i, atlas);
+    }
 
-            if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
-                let p = elem.parent_idx as usize;
-                let is_expand_w =
-                    (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
-                // @INVARIANT Iterating in reverse from `N - 1` down to `1` and prepending `i` to the `first_child` of its parent builds the sibling list in forward order
-                self.intrinsic[i].next_sibling = self.intrinsic[p].first_child;
-                self.intrinsic[p].first_child = i as u32;
-                self.intrinsic[p].child_count += 1;
-                let maxima = &mut self.child_width_maxima[p];
-                maxima.max_child_w = maxima.max_child_w.max(pref);
-                // @PERF The parent flags are read for an expanding or a permille child only. Reading them for every child cost 40 µs per solve of the 100,000 dashboard elements
-                if is_expand_w
-                    && (self.frame.elements[p].layout_flags & (LAYOUT_ROW | LAYOUT_WRAP))
-                        == LAYOUT_ROW
+    #[inline(always)]
+    fn measure_intrinsic_node<const IS_SIZED: bool>(&mut self, i: usize, atlas: &impl FontAtlas) {
+        let elem = self.frame.elements[i];
+        let flags = elem.layout_flags;
+        if i > 0 && (flags & LAYOUT_EXPAND_H) != 0 {
+            self.expand_h_indices.push(i as u32);
+        }
+        // @INVARIANT A wrapping text or a text input that expands takes its width from the parent, so a long text never widens the row it sits in
+        let fills_width =
+            (flags & LAYOUT_EXPAND_W) != 0 && (flags & (LAYOUT_WRAP | LAYOUT_TEXT_INPUT)) != 0;
+        let has_text = elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0;
+        let measures_width =
+            elem.width == 0 && has_text && !fills_width && (flags & LAYOUT_RGBA_BUFFER) == 0;
+        let counts_lines =
+            elem.height == 0 && has_text && (flags & (LAYOUT_RGBA_BUFFER | LAYOUT_WRAP)) == 0;
+        let text = if measures_width || counts_lines {
+            let text = self.get_element_text(i);
+            measure_unwrapped_text(atlas, text, elem.font_size, measures_width)
+        } else {
+            UnwrappedText::default()
+        };
+
+        let mut pref = if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
+            0
+        } else if elem.width > 0 {
+            elem.width as i64
+        } else {
+            let node = self.intrinsic[i];
+            let maxima = self.child_width_maxima[i];
+            let is_row = (flags & LAYOUT_ROW) != 0;
+            let is_wrap = (flags & LAYOUT_WRAP) != 0;
+            let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
+            let gaps = i64::from(node.child_count.saturating_sub(1)) * (elem.gap as i64);
+            let child_content_w = if is_row && !is_wrap {
+                // @INVARIANT Pass 2 gives every expanding child its basis plus an equal share, or with a width bound at least the smaller of that share and its room up to `max_w`, so a row with no width holds the content of every expanding child
+                let expand_extra = i64::from(node.expand_w_count) * maxima.max_expand_extra;
+                node.used_child_w + expand_extra + gaps
+            } else if is_row {
+                node.used_child_w + gaps
+            } else {
+                maxima.max_child_w
+            };
+            let text_w = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
+                (elem.bg_color & 0xFFFF) as i64
+            } else {
+                i64::from(text.w)
+            };
+            let is_sized_field = (flags & LAYOUT_TEXT_INPUT) != 0 && !fills_width;
+            let caret_w = if is_sized_field { CARET_WIDTH_PX } else { 0 };
+            // @INVARIANT A row with no width doubles the widest expanding content of its children at every level of nesting, so every preferred width is cut at `MAX_PREF_W` and the sums and the product of the widths of a frame stay inside `i64` in Passes 1 to 4
+            (child_content_w.max(text_w + caret_w) + pad_h).min(MAX_PREF_W)
+        };
+        let mut basis = elem.width as i64;
+        let bounds = if IS_SIZED {
+            read_size_bounds(&self.frame.ext_words, &elem)
+        } else {
+            NO_SIZE_BOUNDS
+        };
+        if IS_SIZED {
+            if (flags & LAYOUT_WIDTH_PERMILLE) == 0 {
+                pref = bounds.cut_width(pref);
+            }
+            basis = calculate_basis(&self.frame.ext_words, &elem);
+        }
+        self.intrinsic[i].pref_w = pref;
+        self.intrinsic[i].text_lines = text.line_count;
+
+        if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
+            let p = elem.parent_idx as usize;
+            let is_expand_w =
+                (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
+            // @INVARIANT Iterating in reverse from `N - 1` down to `1` and prepending `i` to the `first_child` of its parent builds the sibling list in forward order
+            self.intrinsic[i].next_sibling = self.intrinsic[p].first_child;
+            self.intrinsic[p].first_child = i as u32;
+            self.intrinsic[p].child_count += 1;
+            let maxima = &mut self.child_width_maxima[p];
+            maxima.max_child_w = maxima.max_child_w.max(pref);
+            // @PERF The parent flags are read for an expanding or a permille child only. Reading them for every child cost 40 µs per solve of the 100,000 dashboard elements
+            if is_expand_w
+                && (self.frame.elements[p].layout_flags & (LAYOUT_ROW | LAYOUT_WRAP)) == LAYOUT_ROW
+            {
+                maxima.max_expand_extra = maxima.max_expand_extra.max(pref - basis);
+                self.intrinsic[p].used_child_w += basis;
+            } else {
+                self.intrinsic[p].used_child_w += pref;
+            }
+            if is_expand_w {
+                self.intrinsic[p].expand_w_count += 1;
+            }
+            if (flags & LAYOUT_WIDTH_PERMILLE) != 0
+                && (self.frame.elements[p].layout_flags & (LAYOUT_ROW | LAYOUT_WRAP)) == LAYOUT_ROW
+            {
+                self.intrinsic[p].handed_out_child_count += 1;
+            }
+            let wants_width_share = is_expand_w && bounds.has_width_bound();
+            let wants_height_share = (flags & LAYOUT_EXPAND_H) != 0 && bounds.max_h != i64::MAX;
+            if IS_SIZED && (wants_width_share || wants_height_share) {
+                let p_flags = self.frame.elements[p].layout_flags;
+                let is_row = (p_flags & LAYOUT_ROW) != 0;
+                if (wants_width_share && is_row && (p_flags & LAYOUT_WRAP) == 0)
+                    || (wants_height_share && !is_row)
                 {
-                    let basis = elem.width as i64;
-                    maxima.max_expand_extra = maxima.max_expand_extra.max(pref - basis);
-                    self.intrinsic[p].used_child_w += basis;
-                } else {
-                    self.intrinsic[p].used_child_w += pref;
-                }
-                if is_expand_w {
-                    self.intrinsic[p].expand_w_count += 1;
-                }
-                if (flags & LAYOUT_WIDTH_PERMILLE) != 0
-                    && (self.frame.elements[p].layout_flags & (LAYOUT_ROW | LAYOUT_WRAP))
-                        == LAYOUT_ROW
-                {
-                    self.intrinsic[p].permille_child_count += 1;
+                    self.intrinsic[p].handed_out_child_count += 1;
                 }
             }
         }
     }
 
-    // @PERF Stays out of line, so `solve` carries only the decisions
+    // @PERF Stays cold and out of line like `measure_sized_intrinsic_node`, so the Pass 2 loop keeps for a child without `LAYOUT_HOST_SIZED` the branches and the registers it had before the bounds. With bounds the basis takes the place of `width`, so the masonry branch is written again here with it
+    #[cold]
     #[inline(never)]
-    fn measure_elements(&mut self, viewport_w: i64, viewport_h: i64, atlas: &impl FontAtlas) {
+    fn calculate_bounded_child_width(&self, index: usize, p_inner_w: i64) -> i64 {
+        let elem = self.frame.elements[index];
+        let flags = elem.layout_flags;
+        let bounds = read_size_bounds(&self.frame.ext_words, &elem);
+        if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
+            return bounds.cut_width(calculate_permille_width(p_inner_w, elem.width));
+        }
+        if (flags & LAYOUT_EXPAND_W) != 0 {
+            let basis = calculate_basis(&self.frame.ext_words, &elem);
+            let parent = &self.frame.elements[elem.parent_idx as usize];
+            if (flags & LAYOUT_OVERLAY) == 0
+                && basis > 0
+                && (parent.layout_flags & MASONRY_FLAGS) == MASONRY_FLAGS
+            {
+                return calculate_masonry_column_width(p_inner_w, parent.gap as i64, basis);
+            }
+            return bounds.cut_width(basis.max(p_inner_w));
+        }
+        let pref_w = self.intrinsic[index].pref_w;
+        if elem.width == 0 && (flags & LAYOUT_RGBA_BUFFER) == 0 {
+            return pref_w.min(p_inner_w).max(bounds.min_w);
+        }
+        pref_w
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cut_height_to_bounds(&self, index: usize, h: i64) -> i64 {
+        read_size_bounds(&self.frame.ext_words, &self.frame.elements[index]).cut_height(h)
+    }
+
+    // @PERF Stays out of line, so `solve` carries only the decisions. Pass 2 and Pass 3 are two functions because LLVM follows at most 100 uses of `self` to prove that a store into a `Vec` changes no field of `self`. As one function they passed that count and reloaded the pointers and the lengths of `scratch` and `intrinsic` after their stores, and the drag row of the dashboard was 3 % slower
+    #[inline(never)]
+    fn measure_widths(&mut self, viewport_w: i64) {
         let n = self.frame.elements.len();
 
         // =========================================================================
@@ -1255,6 +1339,10 @@ impl LayoutSolver {
                 } else if elem.width == 0 || is_expand_w {
                     self.scratch[0].w = viewport_w;
                 }
+                if (flags & LAYOUT_HOST_SIZED) != 0 {
+                    self.scratch[0].w =
+                        read_size_bounds(&self.frame.ext_words, &elem).cut_width(self.scratch[0].w);
+                }
             } else {
                 let p = elem.parent_idx as usize;
                 let p_flags = self.frame.elements[p].layout_flags;
@@ -1271,10 +1359,14 @@ impl LayoutSolver {
                         self.scratch[i].w = width + share;
                         self.scratch[p].remaining_free_w -= share;
                         self.scratch[p].remaining_expand_w_count -= 1;
-                    } else if is_permille || self.scratch[p].remaining_free_w < 0 {
-                        // @INVARIANT The row wrote the width of every permille child, and in deficit the width of every child with neither flag, into the `inner_w` of the child in its own visit, which comes first. No visit reads the `inner_w` of a node before the visit of that node writes it below, and the count of the row sends every expanding child to the share above
+                    } else if (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) != 0
+                        || self.scratch[p].remaining_free_w < 0
+                    {
+                        // @INVARIANT The row wrote into the `inner_w` of the child in its own visit, which comes first, the width of every permille child, the width of every expanding child when `hand_out_expanding_widths` set the count of the row to 0, and in deficit the width of every child with neither flag. No visit reads the `inner_w` of a node before the visit of that node writes it below, and a count above 0 sends every expanding child to the share above
                         self.scratch[i].w = self.scratch[i].inner_w;
                     }
+                } else if (flags & LAYOUT_HOST_SIZED) != 0 {
+                    self.scratch[i].w = self.calculate_bounded_child_width(i, p_inner_w);
                 } else if is_permille {
                     self.scratch[i].w = calculate_permille_width(p_inner_w, elem.width);
                 } else if is_expand_w {
@@ -1299,8 +1391,9 @@ impl LayoutSolver {
             let total_gaps_w =
                 i64::from(intrinsic.child_count.saturating_sub(1)) * (elem.gap as i64);
             let mut free_w = inner_w - intrinsic.used_child_w - total_gaps_w;
-            if intrinsic.permille_child_count > 0 {
+            if intrinsic.handed_out_child_count > 0 && (flags & LAYOUT_ROW) != 0 {
                 free_w -= self.hand_out_permille_widths(i, inner_w);
+                free_w -= self.hand_out_expanding_widths(i, free_w);
             }
             if free_w < 0 && (flags & (LAYOUT_ROW | LAYOUT_WRAP)) == LAYOUT_ROW {
                 self.hand_out_shrunk_widths(i, -free_w);
@@ -1308,6 +1401,12 @@ impl LayoutSolver {
             // @INVARIANT The free width keeps its sign, so the fit children of a row in deficit find it negative, and the share and the centering of a row read it through `.max(0)`. A column and a wrap row store a value with no meaning for them, which no visit reads
             self.scratch[i].remaining_free_w = free_w;
         }
+    }
+
+    // @PERF Stays out of line and apart from `measure_widths`, for the reason written there
+    #[inline(never)]
+    fn measure_heights(&mut self, viewport_h: i64, atlas: &impl FontAtlas) {
+        let n = self.frame.elements.len();
 
         // =========================================================================
         // PASS 3 Wrap & Intrinsic Heights (Reverse N - 1 ..= 0)
@@ -1319,7 +1418,7 @@ impl LayoutSolver {
             let is_wrap = (flags & LAYOUT_WRAP) != 0;
             let is_masonry = is_row && is_wrap && (flags & LAYOUT_MASONRY) != 0;
 
-            let h = if elem.height > 0 {
+            let mut h = if elem.height > 0 {
                 elem.height as i64
             } else {
                 let pad_v = (elem.padding[0] as i64) + (elem.padding[2] as i64);
@@ -1357,6 +1456,9 @@ impl LayoutSolver {
                 };
                 child_content_h.max(text_h) + pad_v
             };
+            if (flags & LAYOUT_HOST_SIZED) != 0 {
+                h = self.cut_height_to_bounds(i, h);
+            }
             self.scratch[i].h = h;
             self.calculate_inner_height(i);
 
@@ -1374,7 +1476,8 @@ impl LayoutSolver {
         self.content_h = clamp_to_i32(self.scratch[0].h);
         let root = self.frame.elements[0];
         if root.height == 0 || (root.layout_flags & LAYOUT_EXPAND_H) != 0 {
-            self.scratch[0].h = viewport_h;
+            self.scratch[0].h =
+                read_size_bounds(&self.frame.ext_words, &root).cut_height(viewport_h);
             self.calculate_inner_height(0);
         }
         // @INVARIANT Pass 1 lists every node with `LAYOUT_EXPAND_H` in descending order, so this walk from the end of the list reaches a parent before its expanding children, and a parent without the flag keeps the height Pass 3 gave it
@@ -1386,14 +1489,20 @@ impl LayoutSolver {
             let p_flags = self.frame.elements[p].layout_flags;
             if (flags & LAYOUT_OVERLAY) == 0 && (p_flags & LAYOUT_ROW) == 0 {
                 let count = self.scratch[p].remaining_expand_h_count;
-                if count > 0 {
+                if count > 0 && self.intrinsic[p].handed_out_child_count > 0 {
+                    self.hand_out_expanding_heights(p);
+                } else if count > 0 {
                     let share = self.scratch[p].remaining_free_h / i64::from(count);
                     self.scratch[i].h += share;
                     self.scratch[p].remaining_free_h -= share;
                     self.scratch[p].remaining_expand_h_count -= 1;
                 }
             } else if (flags & LAYOUT_OVERLAY) != 0 || (p_flags & LAYOUT_WRAP) == 0 {
-                self.scratch[i].h = self.scratch[i].h.max(self.scratch[p].inner_h);
+                let mut h = self.scratch[i].h.max(self.scratch[p].inner_h);
+                if (flags & LAYOUT_HOST_SIZED) != 0 {
+                    h = read_size_bounds(&self.frame.ext_words, &elem).cut_height(h);
+                }
+                self.scratch[i].h = h;
             }
             self.calculate_inner_height(i);
         }
@@ -1411,12 +1520,13 @@ impl LayoutSolver {
             (inner_h - self.scratch[index].used_child_h - total_gaps_h).max(0);
     }
 
-    // @PERF Stays cold and out of line, so the Pass 2 loop keeps its registers and its stack frame for the rows with no permille child, the lesson of `record_image_placement` in Pass 4
+    // @PERF Stays cold and out of line, so the Pass 2 loop keeps its registers and its stack frame for the rows that hand out no width, the lesson of `record_image_placement` in Pass 4
     #[cold]
     #[inline(never)]
     fn hand_out_permille_widths(&mut self, row: usize, inner_w: i64) -> i64 {
         let mut permille_before = 0;
         let mut width_before = 0;
+        let mut handed_w = 0;
         let mut child = self.intrinsic[row].first_child as usize;
         while child != 0 {
             let elem = self.frame.elements[child];
@@ -1424,13 +1534,131 @@ impl LayoutSolver {
                 let permille_after = permille_before + i128::from(elem.width.min(MAX_PERMILLE));
                 let width_after = i128::from(inner_w) * permille_after / i128::from(MAX_PERMILLE);
                 let width_after = i64::try_from(width_after).unwrap_or(i64::MAX);
-                self.scratch[child].inner_w = width_after - width_before;
+                let width = read_size_bounds(&self.frame.ext_words, &elem)
+                    .cut_width(width_after - width_before);
+                self.scratch[child].inner_w = width;
+                handed_w += width;
                 permille_before = permille_after;
                 width_before = width_after;
             }
             child = self.intrinsic[child].next_sibling as usize;
         }
-        width_before
+        handed_w
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn hand_out_expanding_widths(&mut self, row: usize, free_w: i64) -> i64 {
+        let is_expanding = |elem: &UiElement| {
+            (elem.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W
+        };
+        let mut has_width_bound = false;
+        let mut child = self.intrinsic[row].first_child as usize;
+        while child != 0 && !has_width_bound {
+            let elem = &self.frame.elements[child];
+            has_width_bound = is_expanding(elem)
+                && read_size_bounds(&self.frame.ext_words, elem).has_width_bound();
+            child = self.intrinsic[child].next_sibling as usize;
+        }
+        if !has_width_bound {
+            return 0;
+        }
+        let free = free_w.max(0);
+        let handed_w = self.hand_out_free_space(
+            row,
+            free,
+            |solver, child| {
+                let elem = &solver.frame.elements[child];
+                if !is_expanding(elem) {
+                    return None;
+                }
+                let bounds = read_size_bounds(&solver.frame.ext_words, elem);
+                let basis = calculate_basis(&solver.frame.ext_words, elem);
+                Some(if bounds.max_w == i64::MAX {
+                    free
+                } else {
+                    bounds.max_w.max(basis) - basis
+                })
+            },
+            |solver, child, share| {
+                let basis = calculate_basis(&solver.frame.ext_words, &solver.frame.elements[child]);
+                solver.scratch[child].inner_w = basis + share;
+            },
+        );
+        self.scratch[row].remaining_expand_w_count = 0;
+        handed_w
+    }
+
+    // @INVARIANT The walk reaches the first expanding child of the column before the others, so every share lands before any of them computes its inner height
+    #[cold]
+    #[inline(never)]
+    fn hand_out_expanding_heights(&mut self, column: usize) {
+        let free = self.scratch[column].remaining_free_h;
+        let handed_h = self.hand_out_free_space(
+            column,
+            free,
+            |solver, child| {
+                let elem = &solver.frame.elements[child];
+                if (elem.layout_flags & LAYOUT_EXPAND_H) == 0 {
+                    return None;
+                }
+                let max_h = read_size_bounds(&solver.frame.ext_words, elem).max_h;
+                let h = solver.scratch[child].h;
+                Some(if max_h == i64::MAX {
+                    free
+                } else {
+                    max_h.max(h) - h
+                })
+            },
+            |solver, child, share| solver.scratch[child].h += share,
+        );
+        self.scratch[column].remaining_expand_h_count = 0;
+        self.scratch[column].remaining_free_h -= handed_h;
+    }
+
+    // @INVARIANT The greatest level whose shares capped at their rooms fit `free` leaves fewer pixels than there are children with room above that level, so one pixel each to the first of them hands out all of `free` while any child has room, and no share passes its room
+    fn hand_out_free_space(
+        &mut self,
+        parent: usize,
+        free: i64,
+        find_room: impl Fn(&Self, usize) -> Option<i64>,
+        mut add_share: impl FnMut(&mut Self, usize, i64),
+    ) -> i64 {
+        let calculate_fill = |solver: &Self, level: i64| {
+            let mut fill = 0i128;
+            let mut child = solver.intrinsic[parent].first_child as usize;
+            while child != 0 {
+                if let Some(room) = find_room(solver, child) {
+                    fill += i128::from(room.min(level));
+                }
+                child = solver.intrinsic[child].next_sibling as usize;
+            }
+            fill
+        };
+        let mut level = 0;
+        let mut highest = free;
+        while level < highest {
+            let probe = level + (highest - level + 1) / 2;
+            if calculate_fill(self, probe) <= i128::from(free) {
+                level = probe;
+            } else {
+                highest = probe - 1;
+            }
+        }
+        let mut left = free - calculate_fill(self, level) as i64;
+        let mut handed = 0;
+        let mut child = self.intrinsic[parent].first_child as usize;
+        while child != 0 {
+            if let Some(room) = find_room(self, child) {
+                let extra = i64::from(left > 0 && room > level);
+                let share = room.min(level) + extra;
+                left -= extra;
+                handed += share;
+                add_share(self, child, share);
+            }
+            child = self.intrinsic[child].next_sibling as usize;
+        }
+        handed
     }
 
     // @PERF Stays cold and out of line like `hand_out_permille_widths`, so the Pass 2 loop pays one check for a node whose children fit
@@ -1474,7 +1702,7 @@ impl LayoutSolver {
             let has_text = elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0;
             let keeps_pref_w =
                 (flags & LAYOUT_RGBA_BUFFER) != 0 || (has_text && (flags & LAYOUT_WRAP) == 0);
-            let min_w = if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
+            let mut min_w = if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
                 0
             } else if elem.width > 0 {
                 elem.width as i64
@@ -1489,17 +1717,25 @@ impl LayoutSolver {
                 };
                 (self.min_widths[i].child_min_w + gaps + pad_h).min(pref_w)
             };
+            if (flags & (LAYOUT_HOST_SIZED | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_HOST_SIZED {
+                min_w = read_size_bounds(&self.frame.ext_words, &elem)
+                    .cut_width(min_w)
+                    .min(pref_w);
+            }
             self.min_widths[i].min_w = min_w;
             if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
                 let p = elem.parent_idx as usize;
                 let p_flags = self.frame.elements[p].layout_flags;
-                let child_min_w = &mut self.min_widths[p].child_min_w;
+                let is_expand_w =
+                    (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
                 if (p_flags & (LAYOUT_ROW | LAYOUT_WRAP)) != LAYOUT_ROW {
+                    let child_min_w = &mut self.min_widths[p].child_min_w;
                     *child_min_w = (*child_min_w).max(min_w);
-                } else if (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W {
-                    *child_min_w += elem.width as i64;
+                } else if is_expand_w {
+                    let basis = calculate_basis(&self.frame.ext_words, &elem);
+                    self.min_widths[p].child_min_w += basis;
                 } else {
-                    *child_min_w += min_w;
+                    self.min_widths[p].child_min_w += min_w;
                 }
             }
         }
@@ -1621,7 +1857,7 @@ impl LayoutSolver {
 
             let is_row = (flags & LAYOUT_ROW) != 0;
             let is_wrap = (flags & LAYOUT_WRAP) != 0;
-            // @INVARIANT Measure leaves the expand counts and the free space after the expanding children took their shares, and the last share takes all that is left, so a line with expanding children centers by 0
+            // @INVARIANT Measure leaves the expand counts and the free space after the expanding children took their shares. The last share takes all that is left, and a helper that hands out capped shares leaves what no child had room for, so a line with expanding children centers by 0 or by what their caps left
             if (flags & ALIGN_CENTER_MAIN) != 0 {
                 if is_row && !is_wrap && self.scratch[i].remaining_expand_w_count == 0 {
                     start_x += self.scratch[i].remaining_free_w.max(0) / 2;
@@ -2181,7 +2417,11 @@ impl LayoutSolver {
 }
 
 impl ElementSink for &mut LayoutSolver {
-    fn write_element(&mut self, element: UiElement) -> bool {
+    fn write_element(&mut self, mut element: UiElement) -> bool {
+        let ext_idx = element.get_ext_idx() as usize;
+        if ext_idx != 0 && (self.frame.ext_words[ext_idx - 1] & EXT_SIZING) != 0 {
+            element.layout_flags |= LAYOUT_HOST_SIZED;
+        }
         self.frame.elements.push(element);
         self.frame.snap_text_offsets.push(element.text_offset);
         true
@@ -2347,7 +2587,7 @@ struct IntrinsicNode {
     text_lines: u32,
     first_child: u32,
     next_sibling: u32,
-    permille_child_count: u32,
+    handed_out_child_count: u32,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -2362,6 +2602,55 @@ struct MinWidthNode {
     child_min_w: i64,
 }
 
+#[derive(Copy, Clone)]
+struct SizeBounds {
+    min_w: i64,
+    max_w: i64,
+    min_h: i64,
+    max_h: i64,
+}
+
+impl SizeBounds {
+    // @SECURITY A guest can write `LAYOUT_HOST_SIZED` itself, on an element with no record or with a record that holds no sizing block, where the last 4 words of the record lie in a paint block or before the table. So the block is read only behind the mask of a record, which Pass 0 checked whole
+    #[cold]
+    #[inline(never)]
+    fn read_sizing_block(ext_words: &[u32], ext_idx: usize) -> Self {
+        let mask = if ext_idx == 0 {
+            0
+        } else {
+            ext_words[ext_idx - 1]
+        };
+        if (mask & EXT_SIZING) == 0 {
+            return NO_SIZE_BOUNDS;
+        }
+        let block = ext_idx - 1 + count_ext_record_words(mask) - EXT_SIZING_BLOCK_WORDS;
+        let [width_word, height_word] = [ext_words[block], ext_words[block + 1]];
+        let read_most = |word: u32| match word >> 16 {
+            0 => i64::MAX,
+            most => i64::from(most),
+        };
+        Self {
+            min_w: i64::from(width_word & 0xFFFF),
+            max_w: read_most(width_word),
+            min_h: i64::from(height_word & 0xFFFF),
+            max_h: read_most(height_word),
+        }
+    }
+
+    // The least wins over the most, so a guest that writes `min > max` gets its least and no panic
+    fn cut_width(self, w: i64) -> i64 {
+        w.min(self.max_w).max(self.min_w)
+    }
+
+    fn cut_height(self, h: i64) -> i64 {
+        h.min(self.max_h).max(self.min_h)
+    }
+
+    fn has_width_bound(self) -> bool {
+        self.min_w > 0 || self.max_w != i64::MAX
+    }
+}
+
 #[derive(Default)]
 struct UnwrappedText {
     w: i32,
@@ -2370,16 +2659,27 @@ struct UnwrappedText {
 
 // @SECURITY A record lies whole inside the table, its mask names a component and no unknown bit, and the reserved words of its sizing block are 0, so every block it names is read inside the copy
 // @INVARIANT The sizing block comes last in a record, so its two reserved words end the record
-fn is_ext_record_valid(ext_words: &[u32], ext_idx: usize) -> bool {
-    let Some(&mask) = ext_words.get(ext_idx - 1) else {
-        return false;
-    };
+fn read_valid_ext_mask(ext_words: &[u32], ext_idx: usize) -> Option<u32> {
+    let mask = *ext_words.get(ext_idx - 1)?;
     let has_component = (mask & (EXT_HOVER_PAINT | EXT_ACTIVE_PAINT | EXT_SIZING)) != 0;
     let end = ext_idx - 1 + count_ext_record_words(mask);
     if (mask & !EXT_MASK_BITS) != 0 || !has_component || end > ext_words.len() {
-        return false;
+        return None;
     }
-    (mask & EXT_SIZING) == 0 || ext_words[end - 2..end] == [0, 0]
+    ((mask & EXT_SIZING) == 0 || ext_words[end - 2..end] == [0, 0]).then_some(mask)
+}
+
+// @INVARIANT Pass 0 and the host sink set `LAYOUT_HOST_SIZED` on every element whose record holds a sizing block, so an element without the bit has no bounds and pays one test of its flags
+#[inline(always)]
+fn read_size_bounds(ext_words: &[u32], elem: &UiElement) -> SizeBounds {
+    if (elem.layout_flags & LAYOUT_HOST_SIZED) == 0 {
+        return NO_SIZE_BOUNDS;
+    }
+    SizeBounds::read_sizing_block(ext_words, elem.get_ext_idx() as usize)
+}
+
+fn calculate_basis(ext_words: &[u32], elem: &UiElement) -> i64 {
+    read_size_bounds(ext_words, elem).cut_width(elem.width as i64)
 }
 
 // @SECURITY The header sits 4-byte aligned in .data + .bss or the heap, the sections that outlive the frame, a capacity near u32::MAX fails the checked sum, and only the first len bytes are returned
@@ -2622,9 +2922,9 @@ fn calculate_permille_width(inner_w: i64, permille: u16) -> i64 {
 // @INVARIANT For the first card of a masonry `place_masonry_children` finds this count of columns from the stride of this width, so the columns fill the inner width up to a remainder below their count
 #[cold]
 #[inline(never)]
-fn calculate_masonry_column_width(inner_w: i64, gap: i64, min_w: i64) -> i64 {
-    let columns = ((inner_w + gap) / (min_w + gap)).clamp(1, MAX_MASONRY_COLS as i64);
-    ((inner_w - (columns - 1) * gap) / columns).max(min_w)
+fn calculate_masonry_column_width(inner_w: i64, gap: i64, narrowest_w: i64) -> i64 {
+    let columns = ((inner_w + gap) / (narrowest_w + gap)).clamp(1, MAX_MASONRY_COLS as i64);
+    ((inner_w - (columns - 1) * gap) / columns).max(narrowest_w)
 }
 
 const fn clamp_to_i32(value: i64) -> i32 {

@@ -1078,18 +1078,22 @@ impl Style {
         self.to_ext_style().active(paint)
     }
 
+    /// The Host makes the element at least `px` wide, also where its parent is narrower or its `max_w` is smaller. A bound of 0 keeps the bound the `Style` already names. A style with bounds for the elements of a loop is baked once before the loop with `Ui::bake`.
     pub const fn min_w(self, px: u16) -> Style<Ext> {
         self.to_ext_style().min_w(px)
     }
 
+    /// The Host makes the element at most `px` wide, also when it expands or its content is wider, and its `min_w` wins where it is larger. In a row with no wrap the width a capped child leaves goes to the other expanding children, and `center_main` centers what none of them takes. A bound of 0 keeps the bound the `Style` already names. A style with bounds for the elements of a loop is baked once before the loop with `Ui::bake`.
     pub const fn max_w(self, px: u16) -> Style<Ext> {
         self.to_ext_style().max_w(px)
     }
 
+    /// The Host makes the element at least `px` tall, also where its parent is shorter or its `max_h` is smaller. A bound of 0 keeps the bound the `Style` already names. A style with bounds for the elements of a loop is baked once before the loop with `Ui::bake`.
     pub const fn min_h(self, px: u16) -> Style<Ext> {
         self.to_ext_style().min_h(px)
     }
 
+    /// The Host makes the element at most `px` tall, also when it expands or its content is taller, and its `min_h` wins where it is larger. In a column the height a capped child leaves goes to the other expanding children, and `center_main` centers what none of them takes. A bound of 0 keeps the bound the `Style` already names. A style with bounds for the elements of a loop is baked once before the loop with `Ui::bake`.
     pub const fn max_h(self, px: u16) -> Style<Ext> {
         self.to_ext_style().max_h(px)
     }

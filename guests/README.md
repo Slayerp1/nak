@@ -2,13 +2,21 @@
 
 A guest is a `.nak` app that `nak` runs in its sandbox. It is a `#![no_std]` Rust binary for `riscv32im-unknown-none-elf`, signed with an Ed25519 key. It draws its page with `nak-sdk`, which re-exports the builder of `nak-ui` and the input types of `nak-abi`.
 
-Good starting points are [`hello`](hello/src/main.rs) (the smallest guest) and [`showcase`](showcase/src/main.rs) (which uses every component).
-
 The API reference is the rustdoc of the three crates. Build it, then open `target/doc/nak_sdk/index.html`.
 
 ```bash
 cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi
 ```
+
+## Examples
+
+Each example is one short file, written to be read from top to bottom.
+
+- [`hello`](hello/src/main.rs) is the smallest guest.
+- [`counter`](counter/src/main.rs) keeps a number in its `App` and changes it at the top of `render`.
+- [`form`](form/src/main.rs) has two text inputs, a pill group, a checkbox, a toggle and a submit button.
+- [`animation`](animation/src/main.rs) moves a dot with `ui.request_redraw()` and `frame.timestamp_us`.
+- [`showcase`](showcase/src/main.rs) uses every component.
 
 Every command below runs from the repository root, on Windows and on Linux.
 

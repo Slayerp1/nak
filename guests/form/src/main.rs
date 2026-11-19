@@ -1,0 +1,121 @@
+#![no_std]
+#![no_main]
+
+use nak_sdk::{FrameContext, Style, TextBuffer, Tone, Ui, Variant, id, item_id, nak_main};
+
+const NAME: u64 = id("name");
+const MESSAGE: u64 = id("message");
+const NEWSLETTER: u64 = id("newsletter");
+const PUBLIC: u64 = id("public");
+const SUBMIT: u64 = id("submit");
+const PLAN_ID_NAME: &str = "plan";
+const PLANS: [&str; 3] = ["Free", "Pro", "Team"];
+const NAME_BYTES: usize = 64;
+const MESSAGE_BYTES: usize = 280;
+const FORM_WIDTH: u16 = 560;
+const MESSAGE_HEIGHT: u16 = 96;
+
+static NAME_TEXT: TextBuffer<NAME_BYTES> = TextBuffer::new();
+static MESSAGE_TEXT: TextBuffer<MESSAGE_BYTES> = TextBuffer::new();
+
+struct App {
+    plan: u32,
+    newsletter: bool,
+    public: bool,
+    sent_count: u32,
+    sent_name: TextBuffer<NAME_BYTES>,
+    sent_plan: u32,
+}
+
+fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
+    apply_click(app, frame.clicked_id);
+    if ui.respond(NAME).submitted || frame.clicked_id == SUBMIT {
+        submit(app);
+    }
+    let theme = ui.theme;
+    let root = Style::new().col().pad(24).gap(16).bg(theme.bg);
+    ui.container(root, |ui| {
+        ui.text(Style::new().font(24).text_color(theme.text), "Sign up");
+        let panel = ui.style_panel().col().w(FORM_WIDTH).pad(24).gap(16);
+        ui.container(panel, |ui| {
+            write_fields(ui);
+            write_choices(ui, app);
+            let submit = if NAME_TEXT.is_empty() { 0 } else { SUBMIT };
+            ui.button(submit, "Submit", Variant::Primary);
+        });
+        if app.sent_count > 0 {
+            write_summary(ui, app);
+        }
+    });
+}
+
+fn apply_click(app: &mut App, clicked_id: u64) {
+    match clicked_id {
+        NEWSLETTER => app.newsletter = !app.newsletter,
+        PUBLIC => app.public = !app.public,
+        _ => {
+            for index in 0..PLANS.len() as u32 {
+                if clicked_id == item_id(PLAN_ID_NAME, index) {
+                    app.plan = index;
+                }
+            }
+        }
+    }
+}
+
+fn submit(app: &mut App) {
+    if NAME_TEXT.is_empty() {
+        return;
+    }
+    NAME_TEXT.with_str(|name| app.sent_name.set(name));
+    app.sent_plan = app.plan;
+    app.sent_count += 1;
+    NAME_TEXT.clear();
+    MESSAGE_TEXT.clear();
+}
+
+fn write_fields(ui: &mut Ui) {
+    let label = Style::new().font(16).text_color(ui.theme.text);
+    ui.text(label, "Name");
+    ui.text_field(NAME, &NAME_TEXT, "Type your name and press Enter");
+    ui.text(label, "Message");
+    let message = ui.style_text_area(MESSAGE).h(MESSAGE_HEIGHT);
+    ui.text_input(message, &MESSAGE_TEXT, "Anything you want to add");
+    let used = MESSAGE_TEXT.len() as u32;
+    ui.text(label, (used, " / ", MESSAGE_BYTES as u32, " bytes"));
+}
+
+fn write_choices(ui: &mut Ui, app: &App) {
+    let label = Style::new().font(16).text_color(ui.theme.text);
+    ui.text(label, "Plan");
+    ui.container(ui.style_pill_group(), |ui| {
+        for (index, plan) in PLANS.iter().enumerate() {
+            let index = index as u32;
+            ui.selectable_pill(item_id(PLAN_ID_NAME, index), *plan, index == app.plan);
+        }
+    });
+    ui.checkbox(NEWSLETTER, "Send me the newsletter", app.newsletter);
+    ui.toggle(PUBLIC, "Show my name on the public list", app.public);
+}
+
+fn write_summary(ui: &mut Ui, app: &App) {
+    let rows = Style::new().col().w(FORM_WIDTH).gap(8);
+    ui.container(rows, |ui| {
+        ui.banner(Tone::Success, "Thanks, the form was sent.", |_| {});
+        ui.kv_row("Name", &app.sent_name);
+        ui.kv_row("Plan", PLANS[app.sent_plan as usize]);
+        ui.kv_row("Forms sent", app.sent_count);
+    });
+}
+
+nak_main!(
+    render,
+    state: App = App {
+        plan: 0,
+        newsletter: true,
+        public: false,
+        sent_count: 0,
+        sent_name: TextBuffer::new(),
+        sent_plan: 0,
+    }
+);

@@ -12,14 +12,13 @@ use crate::sandbox::GuestArena;
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
     ANCHOR_RIGHT, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
-    EXT_HOVER_PAINT, EXT_IDX_SHIFT, EXT_MASK_BITS, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
-    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
-    EXT_PAINT_TEXT_COLOR, FRAME_HOVER_IDS, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive,
-    ICON_CLOSE, ICON_COUNT, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY,
-    LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT,
-    LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, TEXT_INPUT_HEADER_BYTES, UiElement,
-    count_ext_record_words,
+    EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
+    EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
+    FRAME_HOVER_IDS, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive, ICON_CLOSE, ICON_COUNT,
+    LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
+    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP,
+    MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
+    TEXT_INPUT_HEADER_BYTES, UiElement, count_ext_record_words,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui, find_ext_idx};
 
@@ -405,7 +404,7 @@ impl CapturedFrame {
                 });
             }
 
-            let ext_idx = elem.layout_flags >> EXT_IDX_SHIFT;
+            let ext_idx = elem.get_ext_idx();
             if ext_idx != 0 && !is_ext_record_valid(&self.ext_words, ext_idx as usize) {
                 cold_path();
                 return Err(LayoutError::InvalidElementExt { index: i });
@@ -1693,7 +1692,7 @@ impl LayoutSolver {
         for position in 0..self.visible_indices.len() {
             let i = self.visible_indices[position] as usize;
             let mut elem = self.frame.elements[i];
-            if (elem.layout_flags >> EXT_IDX_SHIFT) != 0 && hot_index.is_some() {
+            if elem.get_ext_idx() != 0 && hot_index.is_some() {
                 self.apply_paint(i, is_pressed, &mut elem);
             }
             let flags = elem.layout_flags;
@@ -1953,6 +1952,11 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn apply_paint(&mut self, index: usize, is_pressed: bool, elem: &mut UiElement) {
+        let record_start = elem.get_ext_idx() as usize - 1;
+        let mask = self.frame.ext_words[record_start];
+        if (mask & (EXT_HOVER_PAINT | EXT_ACTIVE_PAINT)) == 0 {
+            return;
+        }
         if self.owners.is_empty() {
             self.collect_owners();
         }
@@ -1964,21 +1968,21 @@ impl LayoutSolver {
         {
             return;
         }
-        let record = &self.frame.ext_words[(elem.layout_flags >> EXT_IDX_SHIFT) as usize - 1..];
-        if (record[0] & EXT_ACTIVE_PAINT) != 0 && self.hover_chain[0] == owner {
+        let record = &self.frame.ext_words[record_start..];
+        if (mask & EXT_ACTIVE_PAINT) != 0 && self.hover_chain[0] == owner {
             self.is_hot_pressable = true;
         }
-        let has_hover = (record[0] & EXT_HOVER_PAINT) != 0;
+        let has_hover = (mask & EXT_HOVER_PAINT) != 0;
         if has_hover {
-            paint_fields(elem, record[0] >> EXT_HOVER_FIELDS_SHIFT, &record[1..]);
+            paint_fields(elem, mask >> EXT_HOVER_FIELDS_SHIFT, &record[1..]);
         }
-        if is_pressed && (record[0] & EXT_ACTIVE_PAINT) != 0 {
+        if is_pressed && (mask & EXT_ACTIVE_PAINT) != 0 {
             let start = if has_hover {
                 1 + EXT_PAINT_BLOCK_WORDS
             } else {
                 1
             };
-            paint_fields(elem, record[0] >> EXT_ACTIVE_FIELDS_SHIFT, &record[start..]);
+            paint_fields(elem, mask >> EXT_ACTIVE_FIELDS_SHIFT, &record[start..]);
         }
     }
 
@@ -2217,6 +2221,10 @@ impl ElementSink for &mut LayoutSolver {
         true
     }
 
+    fn ext_table(&self) -> &[u32] {
+        &self.frame.ext_words
+    }
+
     fn find_ext(&self, record: &[u32]) -> u32 {
         find_ext_idx(&self.frame.ext_words, record)
     }
@@ -2360,14 +2368,18 @@ struct UnwrappedText {
     line_count: u32,
 }
 
-// @SECURITY A record lies whole inside the table and its mask names a component and no unknown bit, so the paint reads every block it names inside the copy
+// @SECURITY A record lies whole inside the table, its mask names a component and no unknown bit, and the reserved words of its sizing block are 0, so every block it names is read inside the copy
+// @INVARIANT The sizing block comes last in a record, so its two reserved words end the record
 fn is_ext_record_valid(ext_words: &[u32], ext_idx: usize) -> bool {
     let Some(&mask) = ext_words.get(ext_idx - 1) else {
         return false;
     };
-    let has_component = (mask & (EXT_HOVER_PAINT | EXT_ACTIVE_PAINT)) != 0;
+    let has_component = (mask & (EXT_HOVER_PAINT | EXT_ACTIVE_PAINT | EXT_SIZING)) != 0;
     let end = ext_idx - 1 + count_ext_record_words(mask);
-    (mask & !EXT_MASK_BITS) == 0 && has_component && end <= ext_words.len()
+    if (mask & !EXT_MASK_BITS) != 0 || !has_component || end > ext_words.len() {
+        return false;
+    }
+    (mask & EXT_SIZING) == 0 || ext_words[end - 2..end] == [0, 0]
 }
 
 // @SECURITY The header sits 4-byte aligned in .data + .bss or the heap, the sections that outlive the frame, a capacity near u32::MAX fails the checked sum, and only the first len bytes are returned

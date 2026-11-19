@@ -9,6 +9,7 @@ use nak_sdk::{FrameContext, Paint, Style, Ui, heap_alloc, nak_main};
 const NODES: u32 = 100;
 const NUMBERS: u32 = 100;
 const PAINTS: u32 = 30;
+const PAINT_MIN_W: u16 = 8;
 const FRAME_ARENA_SIZE: u32 = 4096;
 const OVERSIZED_PART_LEN: usize = FRAME_ARENA_SIZE as usize + 1;
 const OVERSIZED_PARTS_PERIOD: u32 = 3;
@@ -56,10 +57,11 @@ fn write_numbers(ui: &mut Ui) {
 }
 
 fn write_paints(ui: &mut Ui) {
+    let sized = ui.bake(Style::new().w(8).h(8).min_w(PAINT_MIN_W));
     for color in 1..=PAINTS {
         let hover = Paint::new().bg(color);
         let active = Paint::new().radius(color as u16);
-        ui.node(Style::new().w(8).h(8).hover(hover).active(active));
+        ui.node(sized.hover(hover).active(active));
     }
 }
 

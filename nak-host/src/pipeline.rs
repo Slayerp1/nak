@@ -33,7 +33,7 @@ use crate::view::{
 };
 use nak_abi::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
-    EXT_HOVER_PAINT, EXT_IDX_SHIFT, EXT_MASK_BITS, EXT_PAINT_BG, FRAME_ELEMENTS_OFFSET,
+    EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_PAINT_BG, EXT_SIZING, FRAME_ELEMENTS_OFFSET,
     FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive,
     HeaderError, LAYOUT_COL, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT,
     LAYOUT_WRAP, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, NAK_ABI_VERSION, NakHeader,
@@ -146,6 +146,7 @@ const SHOWCASE_FRAME_STEPS: u64 = 20;
 const SHOWCASE_GAP_US: u64 = 10_000_000;
 const SERVED_NAME: &str = "hello.nak";
 const STRESS_PAINTS: usize = 30;
+const STRESS_PAINT_MIN_W: u32 = 8;
 const STRESS_LARGEST_EXT_WORDS: usize = 256;
 const DASHBOARD_VIEW_W: u16 = 1280;
 const DASHBOARD_VIEW_H: u16 = 800;
@@ -772,11 +773,9 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     ];
     let ext_bytes = (MAX_EXT_WORDS + 2) * 4;
     let table = frame_end - ext_bytes;
-    let ext = |name: &str, ext_offset: u32, ext_count: u32, mask: u32, ext_idx: u32| {
-        let painted = UiElement {
-            layout_flags: ext_idx << EXT_IDX_SHIFT,
-            ..child
-        };
+    let ext = |name: &str, ext_offset: u32, ext_count: u32, record: &[u32], ext_idx: u32| {
+        let mut painted = child;
+        painted.set_ext_idx(ext_idx);
         let ctx = FrameContext {
             element_count: 3,
             frame_bytes_used: ext_bytes,
@@ -785,8 +784,9 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             ..FrameContext::default()
         };
         let mut frame = build_frame(ctx, &[root, child, painted]);
-        let record = (table - l.frame_arena_offset) as usize;
-        frame[record..record + 4].copy_from_slice(&mask.to_le_bytes());
+        let start = (table - l.frame_arena_offset) as usize;
+        let record: &[u8] = bytemuck::cast_slice(record);
+        frame[start..start + record.len()].copy_from_slice(record);
         let error = LayoutError::InvalidElementExt { index: 2 };
         let image = image(&frame, [0; PASS0_DATA_BYTES]);
         HostileImage::new(name, image, ViewError::Layout(error))
@@ -795,14 +795,19 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     let hover = EXT_HOVER_PAINT | bg;
     let unknown = hover | (EXT_MASK_BITS + 1);
     let active = hover | EXT_ACTIVE_PAINT;
+    let sized = [EXT_SIZING, 120 | 720 << 16, 68, 0, 0];
+    let reserved = [EXT_SIZING, 120 | 720 << 16, 68, 0, 1];
+    let stack = l.stack_offset;
     rows.extend([
-        ext("ext_idx past the table", table, 5, hover, 6),
-        ext("unknown bit in an ext mask", table, 5, unknown, 1),
-        ext("ext mask with no component", table, 5, bg, 1),
-        ext("ext record past the table", table, 5, active, 1),
-        ext("unaligned ext table", table + 1, 5, hover, 1),
-        ext("ext table too long", table, MAX_EXT_WORDS + 1, hover, 1),
-        ext("ext table in the Call Stack", l.stack_offset, 5, hover, 1),
+        ext("ext_idx past the table", table, 5, &[hover], 6),
+        ext("unknown bit in an ext mask", table, 5, &[unknown], 1),
+        ext("ext mask with no component", table, 5, &[bg], 1),
+        ext("ext record past the table", table, 5, &[active], 1),
+        ext("unaligned ext table", table + 1, 5, &[hover], 1),
+        ext("ext table too long", table, MAX_EXT_WORDS + 1, &[hover], 1),
+        ext("ext table in the Call Stack", stack, 5, &[hover], 1),
+        ext("Sizing record past the table", table, 4, &sized, 1),
+        ext("Sizing record with a reserved bit", table, 5, &reserved, 1),
     ]);
     rows
 }
@@ -1166,7 +1171,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     fs::remove_dir_all(&dir).expect("remove the served directory");
 }
 
-// Catches an overflow that leaves half an element or text behind, a heap counter that starts again between frames, a paint with no room in the ext table that drops the elements after it or raises the overflow flag, and a table that loses or moves its records when it grows.
+// Catches an overflow that leaves half an element or text behind, a heap counter that starts again between frames, a paint with no room in the ext table that drops the elements after it or raises the overflow flag, a table that loses or moves its longest records when it grows, and paints written on a baked bound that lose the bound.
 #[test]
 fn stress_guest_overflows_cleanly_keeps_its_heap_counter_and_its_elements_when_paints_lack_room() {
     build_guests();
@@ -1243,9 +1248,13 @@ fn stress_guest_overflows_cleanly_keeps_its_heap_counter_and_its_elements_when_p
     let frame = render_frame(&mut instance, &mut solver, viewport);
     assert_eq!(frame.output_flags & FRAME_OUTPUT_ARENA_OVERFLOW, 0);
     assert_eq!(frame.element_count as usize, 1 + STRESS_PAINTS);
-    let record_words = count_ext_record_words(EXT_HOVER_PAINT | EXT_ACTIVE_PAINT);
-    let painted = STRESS_LARGEST_EXT_WORDS / record_words;
-    assert_eq!(frame.ext_count as usize, painted * record_words);
+    let bound_words = count_ext_record_words(EXT_SIZING);
+    let record_words = count_ext_record_words(EXT_HOVER_PAINT | EXT_ACTIVE_PAINT | EXT_SIZING);
+    let painted = (STRESS_LARGEST_EXT_WORDS - bound_words) / record_words;
+    assert_eq!(
+        frame.ext_count as usize,
+        bound_words + painted * record_words
+    );
     let view = instance.view();
     let table = view
         .slice(
@@ -1260,24 +1269,22 @@ fn stress_guest_overflows_cleanly_keeps_its_heap_counter_and_its_elements_when_p
         .iter()
         .map(|word| u32::from_le_bytes(*word))
         .collect();
-    let colors: Vec<[u32; 2]> = solver.elements()[1..]
+    let colors: Vec<[u32; 3]> = solver.elements()[1..]
         .iter()
-        .map(
-            |element| match (element.layout_flags >> EXT_IDX_SHIFT) as usize {
-                0 => [0; 2],
-                ext_idx => {
-                    let record = &words[ext_idx - 1..][..record_words];
-                    [record[1], record[record_words - 1]]
-                }
-            },
-        )
+        .map(|element| match element.get_ext_idx() as usize {
+            0 => [0; 3],
+            ext_idx => {
+                let record = &words[ext_idx - 1..][..record_words];
+                [record[1], record[8], record[9]]
+            }
+        })
         .collect();
-    let expected: Vec<[u32; 2]> = (1..=STRESS_PAINTS as u32)
+    let expected: Vec<[u32; 3]> = (1..=STRESS_PAINTS as u32)
         .map(|color| {
             if color as usize <= painted {
-                [color; 2]
+                [color, color, STRESS_PAINT_MIN_W]
             } else {
-                [0; 2]
+                [0; 3]
             }
         })
         .collect();
@@ -1336,7 +1343,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     );
     let records: BTreeSet<u32> = elements
         .iter()
-        .map(|element| element.layout_flags >> EXT_IDX_SHIFT)
+        .map(UiElement::get_ext_idx)
         .filter(|&ext_idx| ext_idx != 0)
         .collect();
     let ext_count = instance.view().read_frame_context().ext_count;

@@ -16,6 +16,7 @@ const ELEMENT_BYTES: u32 = size_of::<UiElement>() as u32;
 const EXT_WORD_BYTES: u32 = size_of::<u32>() as u32;
 const FIRST_EXT_WORDS: u32 = 16;
 const EXT_GROWTH: u32 = 4;
+const _: () = assert!(MAX_EXT_RECORD_WORDS as u32 <= FIRST_EXT_WORDS);
 const FNV128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
@@ -123,17 +124,22 @@ impl ElementSink for ArenaSink {
         true
     }
 
+    #[inline(always)]
+    fn ext_table(&self) -> &[u32] {
+        if self.ext_len == 0 {
+            return &[];
+        }
+        // @SAFETY the table holds ext_len words written by this sink at the 4-byte aligned ext_start inside the committed Frame Arena, and nothing writes them while the slice lives
+        unsafe { core::slice::from_raw_parts(locate(self.ext_start).cast(), self.ext_len as usize) }
+    }
+
     // @PERF Joins its caller and reads the two marks of the table in place, so a paint written for every element of a loop finds its record with no call
     #[inline(always)]
     fn find_ext(&self, record: &[u32]) -> u32 {
         if self.ext_len == 0 {
             return 0;
         }
-        // @SAFETY the table holds ext_len words written by this sink at the 4-byte aligned ext_start inside the committed Frame Arena, and nothing writes them while the slice lives
-        let table = unsafe {
-            core::slice::from_raw_parts(locate(self.ext_start).cast(), self.ext_len as usize)
-        };
-        find_ext_idx(table, record)
+        find_ext_idx(self.ext_table(), record)
     }
 
     // @PERF Writes through a copy of the sink, because a call that takes the address of the sink inside the Ui keeps its low and high marks in memory for every element of the loop the call sits in
@@ -163,7 +169,7 @@ impl ArenaSink {
         if len > self.ext_capacity && !self.grow_ext_table() {
             return 0;
         }
-        // @SAFETY the table has room for len words at ext_start, which lies 4-byte aligned in the committed Frame Arena above high, because a record of the length its mask names is at most 9 words and one growth adds at least 16
+        // @SAFETY the table has room for len words at ext_start, which lies 4-byte aligned in the committed Frame Arena above high, because a record of the length its mask names holds at most MAX_EXT_RECORD_WORDS and one growth adds at least FIRST_EXT_WORDS
         unsafe {
             let end = locate(self.ext_start)
                 .cast::<u32>()

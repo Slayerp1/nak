@@ -183,10 +183,14 @@ pub const EXT_PAINT_RADIUS: u32 = 1 << 3;
 pub const EXT_PAINT_BORDER_WIDTH: u32 = 1 << 4;
 /// Field bit of a paint block whose bits 24 to 31 of word 3 replace `shadow_blur`.
 pub const EXT_PAINT_SHADOW: u32 = 1 << 5;
+/// Set in the mask word of an ext record when a sizing block of 4 words follows the paint blocks, word 0 `min_w | max_w << 16`, word 1 `min_h | max_h << 16`, words 2 and 3 zero, and a bound of 0 is not set.
+pub const EXT_SIZING: u32 = 1 << 14;
 /// The bits of an ext mask word the Host knows, and a mask with any other bit fails Pass 0.
-pub const EXT_MASK_BITS: u32 = (1 << 14) - 1;
+pub const EXT_MASK_BITS: u32 = (1 << 15) - 1;
 /// The words of one paint block of an ext record.
 pub const EXT_PAINT_BLOCK_WORDS: usize = 4;
+pub const EXT_SIZING_BLOCK_WORDS: usize = 4;
+pub const MAX_EXT_RECORD_WORDS: usize = count_ext_record_words(EXT_MASK_BITS);
 pub const TEXT_INPUT_HEADER_BYTES: usize = size_of::<u32>();
 
 /// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`).
@@ -256,12 +260,14 @@ pub struct NakHeader {
     pub signature        : [u8; 64],
 }
 
-/// The words of the ext record that starts with `mask`, the mask word and one paint block for each component the mask names.
+/// The words of the ext record that starts with `mask`, the mask word and one block for each component the mask names.
 // @PERF Adds the component bits one by one, because rv32im has no instruction for count_ones and a guest runs this for every record its search steps over
 pub const fn count_ext_record_words(mask: u32) -> usize {
     let has_hover = mask & EXT_HOVER_PAINT != 0;
     let has_active = mask & EXT_ACTIVE_PAINT != 0;
+    let has_sizing = mask & EXT_SIZING != 0;
     1 + EXT_PAINT_BLOCK_WORDS * (has_hover as usize + has_active as usize)
+        + EXT_SIZING_BLOCK_WORDS * has_sizing as usize
 }
 
 /// Splits a complete `.nak` image into the 3 chunks whose concatenation is the signed message:
@@ -491,6 +497,17 @@ pub struct UiElement {
     pub corner_radius : u16,
     pub border_width  : u8,
     pub shadow_blur   : u8,
+}
+
+impl UiElement {
+    pub const fn get_ext_idx(&self) -> u32 {
+        self.layout_flags >> EXT_IDX_SHIFT
+    }
+
+    pub const fn set_ext_idx(&mut self, ext_idx: u32) {
+        self.layout_flags =
+            (self.layout_flags & !(MAX_EXT_WORDS << EXT_IDX_SHIFT)) | ext_idx << EXT_IDX_SHIFT;
+    }
 }
 
 /// A text input buffer of a guest as `text_field` and `text_area` write it, with the address of its `u32` length, its capacity in bytes and its length in this frame.

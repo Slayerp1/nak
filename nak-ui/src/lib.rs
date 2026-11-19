@@ -1,5 +1,5 @@
 //! Immediate mode UI builder shared by `rv32im` guests and the host shell.
-//! Emits flat `UiElement` trees with their text or pixel slices and their paint records through `ElementSink` without allocation, while gating host text input helpers behind `HostSink`.
+//! Emits flat `UiElement` trees with their text or pixel slices and their ext records through `ElementSink` without allocation, while gating host text input helpers behind `HostSink`.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -8,13 +8,14 @@ use core::fmt;
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
     ANCHOR_RIGHT, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
-    EXT_HOVER_PAINT, EXT_IDX_SHIFT, EXT_PAINT_BG, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH,
-    EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, FRAME_HOVER_IDS,
-    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CLOSE, ICON_DEVTOOLS,
-    ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING,
-    LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
-    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP,
-    MAX_EXT_WORDS, TextBufferRef, UiElement, count_ext_record_words,
+    EXT_HOVER_PAINT, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
+    EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
+    EXT_SIZING_BLOCK_WORDS, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
+    FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_RELOAD,
+    ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW,
+    LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, MAX_EXT_RECORD_WORDS, TextBufferRef,
+    UiElement, count_ext_record_words,
 };
 
 pub const BADGE_FONT_SIZE: u16 = 14;
@@ -69,6 +70,13 @@ const SURFACE_PAINT: usize = 1;
 const TOGGLE_ON_PAINT: usize = 2;
 const TOGGLE_OFF_PAINT: usize = 3;
 const COMPONENT_PAINTS: usize = 4;
+const PAINT_FIELDS: u32 = EXT_PAINT_BG
+    | EXT_PAINT_BORDER_COLOR
+    | EXT_PAINT_TEXT_COLOR
+    | EXT_PAINT_RADIUS
+    | EXT_PAINT_BORDER_WIDTH
+    | EXT_PAINT_SHADOW;
+const _: () = assert!(size_of::<Style>() == size_of::<UiElement>());
 
 /// `style_button`, `style_badge` and `style_panel` return a widget `Style` ready to adjust and pass to `text` or `container`, and copying `ui.theme` into a local lets a child closure read colors while borrowing `ui`.
 /// Builders and `ElementSink` writes carry `#[inline]` so `3` and `"s"` fold them into the caller while `"z"` keeps them as calls and multiplies frame instruction counts.
@@ -172,11 +180,24 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element)
     }
 
-    /// Writes the paint of `style` into the ext table of the frame and returns a `Style` that names it. Called once before a loop, it gives every element of the loop its paint with no write per element.
+    /// Writes the record of `style` into the ext table of the frame and returns a `Style` that names it. Called once before a loop, it gives every element of the loop its paint and its bounds with no write per element.
     #[inline(always)]
-    pub fn bake(&mut self, style: PaintedStyle) -> Style {
-        let ext_idx = self.write_paint(style.hover, style.active, true);
-        style.style.ext(ext_idx)
+    pub fn bake(&mut self, style: Style<Ext>) -> Style {
+        let Style { element, ext } = style;
+        let base_ext_idx = element.get_ext_idx();
+        let has_bounds = (ext.min_w | ext.max_w | ext.min_h | ext.max_h) != 0;
+        let ext_idx = if base_ext_idx == 0 && !has_bounds {
+            let hover = ext.hover.unwrap_or(Paint::NONE);
+            let active = ext.active.unwrap_or(Paint::NONE);
+            self.write_paint(hover, active, true)
+        } else {
+            let merged = merge_ext_record(self.sink.ext_table(), base_ext_idx, ext);
+            match merged.words.get(..merged.len) {
+                Some(record) if !record.is_empty() && !self.overflow => self.sink.write_ext(record),
+                _ => 0,
+            }
+        };
+        Style { element, ext: () }.ext(ext_idx)
     }
 
     pub fn button(&mut self, id: u64, label: &str, variant: Variant) -> Response {
@@ -226,9 +247,12 @@ impl<S: ElementSink> Ui<S> {
             .pad_xy(PILL_PADDING, 0)
             .gap(PILL_GAP);
         let pill = if active {
-            pill.bg(theme.surface).no_paint()
+            pill.bg(theme.surface)
+                .hover(Paint::NONE)
+                .active(Paint::NONE)
         } else {
-            self.bake(pill.hover(Paint::new().bg(theme.surface_hover)))
+            pill.hover(Paint::new().bg(theme.surface_hover))
+                .active(Paint::NONE)
         };
         let label_color = if active { theme.text } else { theme.text_muted };
         let shows_close = active || width >= PILL_LABEL_MIN_WIDTH;
@@ -275,19 +299,20 @@ impl<S: ElementSink> Ui<S> {
     /// Writes a text input over `buffer` with a style from `style_text_field` or `style_text_area`, which the Host edits between two frames, with `placeholder` shown while the buffer is empty and the field has no focus.
     pub fn text_input(
         &mut self,
-        mut style: Style,
+        style: impl IntoStyle,
         buffer: TextBufferRef,
         placeholder: &str,
     ) -> Response {
-        style.0.layout_flags |= LAYOUT_TEXT_INPUT;
-        style.0.text_offset = buffer.get_address();
-        style.0.text_len = buffer.get_capacity();
-        let shows_placeholder = buffer.get_len() == 0 && style.0.id != self.focused_field;
+        let mut style = style.into_style(self);
+        style.element.layout_flags |= LAYOUT_TEXT_INPUT;
+        style.element.text_offset = buffer.get_address();
+        style.element.text_len = buffer.get_capacity();
+        let shows_placeholder = buffer.get_len() == 0 && style.element.id != self.focused_field;
         let mut hint = Style::new()
             .overlay()
             .font(TEXT_FIELD_FONT_SIZE)
             .text_color(self.theme.text_muted);
-        if style.0.layout_flags & LAYOUT_WRAP == 0 {
+        if style.element.layout_flags & LAYOUT_WRAP == 0 {
             hint = hint.anchor_center_y();
         }
         self.container(style, |ui| {
@@ -297,11 +322,12 @@ impl<S: ElementSink> Ui<S> {
         })
     }
 
-    pub fn text_field_copy(&mut self, mut style: Style, text: &str) -> Response
+    pub fn text_field_copy(&mut self, style: impl IntoStyle, text: &str) -> Response
     where
         S: HostSink,
     {
-        style.0.layout_flags |= LAYOUT_TEXT_INPUT;
+        let mut style = style.into_style(self);
+        style.element.layout_flags |= LAYOUT_TEXT_INPUT;
         self.text(style, text)
     }
 
@@ -456,7 +482,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// For a button of another size, `let style = ui.style_button(id, variant).h(24).pad_xy(8, 0).font(12)` and then `ui.text(style, label)`.
-    /// The Host paints the hover and the pressed `bg` of the variant. With an `id` of 0 the button has neither, and `no_paint` removes them from a button with another `bg`.
+    /// The Host paints the hover and the pressed `bg` of the variant. With an `id` of 0 the button has neither, and `.hover(Paint::NONE)` and `.active(Paint::NONE)` remove them from a button with another `bg`.
     pub fn style_button(&mut self, id: u64, variant: Variant) -> Style {
         let theme = self.theme;
         let [rest_bg, hover_bg, active_bg] = match variant {
@@ -649,7 +675,7 @@ impl<S: ElementSink> Ui<S> {
             } else {
                 self.current_parent
             },
-            ..style.0
+            ..style.element
         }
     }
 
@@ -684,7 +710,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     // @PERF Joins its caller and reaches the sink with no call that takes the Ui, because a call with the Ui inside a loop of the guest keeps the fields of the Ui in memory for every element of that loop
-    // @PERF A paint the guest writes for every element of a loop finds its record with no call, and a component leaves the search to the call that writes its paint once per frame, because the search at every site of a component took a frame with two kinds of button per card from 4.66 M to 7.81 M instructions
+    // @PERF A paint the guest writes on a Style that names no record and sets no bound finds its record with no call for every element of a loop, and a component leaves the search to the call that writes its paint once per frame, because the search at every site of a component took a frame with two kinds of button per card from 4.66 M to 7.81 M instructions
     #[inline(always)]
     fn write_paint(&mut self, hover: Paint, active: Paint, finds_inline: bool) -> u32 {
         if (hover.fields | active.fields) == 0 {
@@ -746,6 +772,9 @@ pub trait ElementSink {
     }
 
     fn write_pixels(&mut self, element: &mut UiElement, pixels: &[u32]) -> bool;
+
+    /// The words of the ext table of the frame, whole records one after another.
+    fn ext_table(&self) -> &[u32];
 
     /// The `ext_idx` of the record of the ext table equal to `record`, or 0 when the table holds none.
     fn find_ext(&self, record: &[u32]) -> u32;
@@ -822,206 +851,265 @@ impl From<u32> for TextPart<'_> {
 }
 
 #[derive(Copy, Clone)]
-pub struct Style(UiElement);
+pub struct Style<E = ()> {
+    element: UiElement,
+    ext: E,
+}
 
 impl Style {
     pub const fn new() -> Self {
-        Self(UiElement {
-            id: 0,
-            parent_idx: 0,
-            layout_flags: 0,
-            text_offset: 0,
-            text_len: 0,
-            width: 0,
-            height: 0,
-            padding: [0; 4],
-            font_size: 0,
-            gap: 0,
-            bg_color: 0,
-            border_color: 0,
-            text_color: 0,
-            corner_radius: 0,
-            border_width: 0,
-            shadow_blur: 0,
-        })
+        Self {
+            element: UiElement {
+                id: 0,
+                parent_idx: 0,
+                layout_flags: 0,
+                text_offset: 0,
+                text_len: 0,
+                width: 0,
+                height: 0,
+                padding: [0; 4],
+                font_size: 0,
+                gap: 0,
+                bg_color: 0,
+                border_color: 0,
+                text_color: 0,
+                corner_radius: 0,
+                border_width: 0,
+                shadow_blur: 0,
+            },
+            ext: (),
+        }
     }
+}
 
+impl<E: Copy> Style<E> {
     pub const fn row(mut self) -> Self {
-        self.0.layout_flags = (self.0.layout_flags & !LAYOUT_COL) | LAYOUT_ROW;
+        self.element.layout_flags = (self.element.layout_flags & !LAYOUT_COL) | LAYOUT_ROW;
         self
     }
 
     pub const fn col(mut self) -> Self {
-        self.0.layout_flags = (self.0.layout_flags & !LAYOUT_ROW) | LAYOUT_COL;
+        self.element.layout_flags = (self.element.layout_flags & !LAYOUT_ROW) | LAYOUT_COL;
         self
     }
 
     /// Breaks a row or a text into lines at the width of the element. Without `expand_w` the element is as wide as its content on one line, up to the width of the parent.
     pub const fn wrap(mut self) -> Self {
-        self.0.layout_flags |= LAYOUT_WRAP;
+        self.element.layout_flags |= LAYOUT_WRAP;
         self
     }
 
     /// Places the children in columns as wide as the first child, as many as the width holds, each child in the shortest column. A child with both `w` and `expand_w` takes `w` as the narrowest column, and the columns share the whole width.
     pub const fn masonry(mut self) -> Self {
-        self.0.layout_flags =
-            (self.0.layout_flags & !LAYOUT_COL) | LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_MASONRY;
+        self.element.layout_flags =
+            (self.element.layout_flags & !LAYOUT_COL) | LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_MASONRY;
         self
     }
 
     pub const fn no_select(mut self) -> Self {
-        self.0.layout_flags |= LAYOUT_NO_SELECT;
+        self.element.layout_flags |= LAYOUT_NO_SELECT;
         self
     }
 
     /// Shares the width left in a row equally with the other `expand_w` children and fills the width of any other parent. A width set with `w` is the smallest the element gets. In a masonry a child with `w` fills its column.
     pub const fn expand_w(mut self) -> Self {
-        self.0.layout_flags |= LAYOUT_EXPAND_W;
+        self.element.layout_flags |= LAYOUT_EXPAND_W;
         self
     }
 
     pub const fn expand_h(mut self) -> Self {
-        self.0.layout_flags |= LAYOUT_EXPAND_H;
+        self.element.layout_flags |= LAYOUT_EXPAND_H;
         self
     }
 
     /// Centers the children along the main axis. A wrapping row centers each line, and a masonry centers its block of columns.
     pub const fn center_main(mut self) -> Self {
-        self.0.layout_flags |= ALIGN_CENTER_MAIN;
+        self.element.layout_flags |= ALIGN_CENTER_MAIN;
         self
     }
 
     /// Centers each child across the main axis. In a wrapping row the child is centered in the height of its line.
     pub const fn center_cross(mut self) -> Self {
-        self.0.layout_flags |= ALIGN_CENTER_CROSS;
+        self.element.layout_flags |= ALIGN_CENTER_CROSS;
         self
     }
 
     pub const fn overlay(mut self) -> Self {
-        self.0.layout_flags |= LAYOUT_OVERLAY;
+        self.element.layout_flags |= LAYOUT_OVERLAY;
         self
     }
 
     pub const fn anchor_right(mut self) -> Self {
-        self.0.layout_flags |= ANCHOR_RIGHT;
+        self.element.layout_flags |= ANCHOR_RIGHT;
         self
     }
 
     pub const fn anchor_bottom(mut self) -> Self {
-        self.0.layout_flags |= ANCHOR_BOTTOM;
+        self.element.layout_flags |= ANCHOR_BOTTOM;
         self
     }
 
     pub const fn anchor_center_x(mut self) -> Self {
-        self.0.layout_flags |= ANCHOR_CENTER_X;
+        self.element.layout_flags |= ANCHOR_CENTER_X;
         self
     }
 
     pub const fn anchor_center_y(mut self) -> Self {
-        self.0.layout_flags |= ANCHOR_CENTER_Y;
+        self.element.layout_flags |= ANCHOR_CENTER_Y;
         self
     }
 
     pub const fn anchor_center(mut self) -> Self {
-        self.0.layout_flags |= ANCHOR_CENTER_X | ANCHOR_CENTER_Y;
+        self.element.layout_flags |= ANCHOR_CENTER_X | ANCHOR_CENTER_Y;
         self
     }
 
     pub const fn w(mut self, px: u16) -> Self {
-        self.0.width = px;
-        self.0.layout_flags &= !LAYOUT_WIDTH_PERMILLE;
+        self.element.width = px;
+        self.element.layout_flags &= !LAYOUT_WIDTH_PERMILLE;
         self
     }
 
     /// Sets the width in thousandths of the inner width of the parent. In a parent with no width and no `expand_w`, it is a share of the width the other children give that parent.
     pub const fn w_permille(mut self, permille: u16) -> Self {
-        self.0.width = permille;
-        self.0.layout_flags |= LAYOUT_WIDTH_PERMILLE;
+        self.element.width = permille;
+        self.element.layout_flags |= LAYOUT_WIDTH_PERMILLE;
         self
     }
 
     pub const fn h(mut self, px: u16) -> Self {
-        self.0.height = px;
+        self.element.height = px;
         self
     }
 
     pub const fn pad(mut self, px: u16) -> Self {
-        self.0.padding = [px; 4];
+        self.element.padding = [px; 4];
         self
     }
 
     pub const fn pad_xy(mut self, x: u16, y: u16) -> Self {
-        self.0.padding = [y, x, y, x];
+        self.element.padding = [y, x, y, x];
         self
     }
 
     pub const fn gap(mut self, px: u16) -> Self {
-        self.0.gap = px;
+        self.element.gap = px;
         self
     }
 
     pub const fn font(mut self, px: u16) -> Self {
-        self.0.font_size = px;
+        self.element.font_size = px;
         self
     }
 
     pub const fn bg(mut self, rgba: u32) -> Self {
-        self.0.bg_color = rgba;
+        self.element.bg_color = rgba;
         self
     }
 
     pub const fn border(mut self, rgba: u32, px: u8) -> Self {
-        self.0.border_color = rgba;
-        self.0.border_width = px;
+        self.element.border_color = rgba;
+        self.element.border_width = px;
         self
     }
 
     pub const fn text_color(mut self, rgba: u32) -> Self {
-        self.0.text_color = rgba;
+        self.element.text_color = rgba;
         self
     }
 
     pub const fn radius(mut self, px: u16) -> Self {
-        self.0.corner_radius = px;
+        self.element.corner_radius = px;
         self
     }
 
     pub const fn shadow(mut self, px: u8) -> Self {
-        self.0.shadow_blur = px;
+        self.element.shadow_blur = px;
         self
     }
 
     pub const fn id(mut self, id: u64) -> Self {
-        self.0.id = id;
+        self.element.id = id;
+        self
+    }
+}
+
+// Stable Rust has no const trait methods (`const_trait_impl`), so a const fn cannot call a method of `E`, and the six builders of the record are written for `Style<Ext>` and again for `Style`
+impl Style<Ext> {
+    pub const fn hover(mut self, paint: Paint) -> Self {
+        self.ext.hover = Some(paint);
         self
     }
 
-    /// The Host paints `paint` while the element with an id under the pointer is this element or lies inside it, and an element with no id follows its nearest ancestor with an id. It comes after every other call of the builder and replaces a paint the `Style` already names.
-    pub const fn hover(self, paint: Paint) -> PaintedStyle {
-        PaintedStyle {
-            style: self,
-            hover: paint,
-            active: Paint::new(),
-        }
+    pub const fn active(mut self, paint: Paint) -> Self {
+        self.ext.active = Some(paint);
+        self
     }
 
-    /// The Host paints `paint` over the hover paint while the element is hovered and the element under the pointer is the one pressed. It comes after every other call of the builder and replaces a paint the `Style` already names.
-    pub const fn active(self, paint: Paint) -> PaintedStyle {
-        PaintedStyle {
-            style: self,
-            hover: Paint::new(),
-            active: paint,
-        }
+    pub const fn min_w(mut self, px: u16) -> Self {
+        self.ext.min_w = px;
+        self
     }
 
-    /// Removes the paint a `Style` names, such as the hover and the pressed `bg` of `style_button`.
-    pub const fn no_paint(self) -> Self {
-        self.ext(0)
+    pub const fn max_w(mut self, px: u16) -> Self {
+        self.ext.max_w = px;
+        self
+    }
+
+    pub const fn min_h(mut self, px: u16) -> Self {
+        self.ext.min_h = px;
+        self
+    }
+
+    pub const fn max_h(mut self, px: u16) -> Self {
+        self.ext.max_h = px;
+        self
+    }
+}
+
+impl Style {
+    /// The Host paints `paint` while the element with an id under the pointer is this element or lies inside it, and an element with no id follows its nearest ancestor with an id. Each call sets its own part of the record, the last call for a part wins, what the `Style` already names (from `style_button` or `bake`) stays, and `Paint::NONE` removes the hover.
+    pub const fn hover(self, paint: Paint) -> Style<Ext> {
+        self.to_ext_style().hover(paint)
+    }
+
+    /// The Host paints `paint` over the hover paint while the element is hovered and the element under the pointer is the one pressed, and shows the `Pointer` over it. What the `Style` already names stays, and `Paint::NONE` removes the pressed paint and the `Pointer` with it.
+    pub const fn active(self, paint: Paint) -> Style<Ext> {
+        self.to_ext_style().active(paint)
+    }
+
+    pub const fn min_w(self, px: u16) -> Style<Ext> {
+        self.to_ext_style().min_w(px)
+    }
+
+    pub const fn max_w(self, px: u16) -> Style<Ext> {
+        self.to_ext_style().max_w(px)
+    }
+
+    pub const fn min_h(self, px: u16) -> Style<Ext> {
+        self.to_ext_style().min_h(px)
+    }
+
+    pub const fn max_h(self, px: u16) -> Style<Ext> {
+        self.to_ext_style().max_h(px)
+    }
+
+    const fn to_ext_style(self) -> Style<Ext> {
+        Style {
+            element: self.element,
+            ext: Ext {
+                hover: None,
+                active: None,
+                min_w: 0,
+                max_w: 0,
+                min_h: 0,
+                max_h: 0,
+            },
+        }
     }
 
     const fn ext(mut self, ext_idx: u32) -> Self {
-        self.0.layout_flags =
-            (self.0.layout_flags & !(MAX_EXT_WORDS << EXT_IDX_SHIFT)) | ext_idx << EXT_IDX_SHIFT;
+        self.element.set_ext_idx(ext_idx);
         self
     }
 }
@@ -1032,24 +1120,15 @@ impl Default for Style {
     }
 }
 
-/// A `Style` with the paint the Host shows on it under the pointer and while pressed. The builders of `Ui` take it like a `Style` and write its paint for that one element, and `Ui::bake` writes it once for the elements of a loop.
+/// The parts of the ext record a `Style` sets on top of the record it already names. A paint of `None` keeps the one of that record and an empty `Paint` removes it, and a bound of 0 keeps its bound.
 #[derive(Copy, Clone)]
-pub struct PaintedStyle {
-    style: Style,
-    hover: Paint,
-    active: Paint,
-}
-
-impl PaintedStyle {
-    pub const fn hover(mut self, paint: Paint) -> Self {
-        self.hover = paint;
-        self
-    }
-
-    pub const fn active(mut self, paint: Paint) -> Self {
-        self.active = paint;
-        self
-    }
+pub struct Ext {
+    hover: Option<Paint>,
+    active: Option<Paint>,
+    min_w: u16,
+    max_w: u16,
+    min_h: u16,
+    max_h: u16,
 }
 
 /// The fields of an element that one state replaces, and a field it does not name stays as the `Style` has it.
@@ -1060,6 +1139,8 @@ pub struct Paint {
 }
 
 impl Paint {
+    pub const NONE: Self = Self::new();
+
     pub const fn new() -> Self {
         Self {
             fields: 0,
@@ -1103,7 +1184,7 @@ impl Paint {
     }
 }
 
-/// What the builders of `Ui` build an element from, a `Style` as it is or a `PaintedStyle` whose paint is written first.
+/// What the builders of `Ui` build an element from, a `Style` as it is or a `Style<Ext>` whose record is written first.
 pub trait IntoStyle {
     fn into_style<S: ElementSink>(self, ui: &mut Ui<S>) -> Style;
 }
@@ -1115,7 +1196,7 @@ impl IntoStyle for Style {
     }
 }
 
-impl IntoStyle for PaintedStyle {
+impl IntoStyle for Style<Ext> {
     #[inline(always)]
     fn into_style<S: ElementSink>(self, ui: &mut Ui<S>) -> Style {
         ui.bake(self)
@@ -1269,6 +1350,78 @@ pub fn find_ext_idx(table: &[u32], record: &[u32]) -> u32 {
         start += count_ext_record_words(candidate[0]);
     }
     0
+}
+
+/// The record a `Style<Ext>` names once merged with the record of its base, with a `len` of 0 when no component is left.
+struct MergedRecord {
+    words: [u32; MAX_EXT_RECORD_WORDS],
+    len: usize,
+}
+
+// @PERF Takes the table and returns the record by value, because a call that takes the address of the Ui or of its sink inside a loop of the guest keeps their fields in memory for every element of that loop
+#[cold]
+#[inline(never)]
+fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord {
+    let base: &[u32] = match base_ext_idx {
+        0 => &[],
+        ext_idx => table.get(ext_idx as usize - 1..).unwrap_or_default(),
+    };
+    let base_mask = base.first().copied().unwrap_or(0);
+    let base_blocks = base.get(1..).unwrap_or_default();
+    let mut blocks = base_blocks
+        .as_chunks::<EXT_PAINT_BLOCK_WORDS>()
+        .0
+        .iter()
+        .copied();
+    let mut words = [0; MAX_EXT_RECORD_WORDS];
+    let mut len = 1;
+    let mut merge_paint = |paint: Option<Paint>, component: u32, fields_shift: u32| {
+        let base_paint = match base_mask & component {
+            0 => Paint::NONE,
+            _ => Paint {
+                fields: (base_mask >> fields_shift) & PAINT_FIELDS,
+                block: blocks.next().unwrap_or_default(),
+            },
+        };
+        let paint = paint.unwrap_or(base_paint);
+        if paint.fields != 0 {
+            words[0] |= component | paint.fields << fields_shift;
+            words[len..len + EXT_PAINT_BLOCK_WORDS].copy_from_slice(&paint.block);
+            len += EXT_PAINT_BLOCK_WORDS;
+        }
+    };
+    merge_paint(ext.hover, EXT_HOVER_PAINT, EXT_HOVER_FIELDS_SHIFT);
+    merge_paint(ext.active, EXT_ACTIVE_PAINT, EXT_ACTIVE_FIELDS_SHIFT);
+    let [base_width, base_height, _, _] = match base_mask & EXT_SIZING {
+        0 => [0; EXT_SIZING_BLOCK_WORDS],
+        _ => blocks.next().unwrap_or_default(),
+    };
+    let width = merge_bounds(base_width, ext.min_w, ext.max_w);
+    let height = merge_bounds(base_height, ext.min_h, ext.max_h);
+    if (width | height) != 0 {
+        words[0] |= EXT_SIZING;
+        words[len] = width;
+        words[len + 1] = height;
+        len += EXT_SIZING_BLOCK_WORDS;
+    }
+    if words[0] == 0 {
+        len = 0;
+    }
+    MergedRecord { words, len }
+}
+
+fn merge_bounds(base: u32, min: u16, max: u16) -> u32 {
+    let min = if min != 0 {
+        u32::from(min)
+    } else {
+        base & 0xFFFF
+    };
+    let max = if max != 0 {
+        u32::from(max) << 16
+    } else {
+        base & 0xFFFF_0000
+    };
+    min | max
 }
 
 const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {

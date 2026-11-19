@@ -328,6 +328,16 @@ fn find_element(solver: &LayoutSolver, id: u64) -> usize {
     elements.iter().position(|elem| elem.id == id).unwrap()
 }
 
+fn read_record(solver: &LayoutSolver, index: usize) -> &[u32] {
+    match solver.elements()[index].get_ext_idx() as usize {
+        0 => &[],
+        ext_idx => {
+            let record = &solver.frame.ext_words[ext_idx - 1..];
+            &record[..count_ext_record_words(record[0])]
+        }
+    }
+}
+
 fn find_text_hit(
     solver: &LayoutSolver,
     [mouse_x, mouse_y]: [i32; 2],
@@ -379,7 +389,7 @@ fn assert_solves_like_a_new_solver(
     assert_eq!(collect_state(kept), collect_state(&fresh));
 }
 
-// Catches Pass 0 rejecting a picture, a text, a text input or an ext record at the edge where its rejection in the hostile .nak suite starts, a picture that loses its pixels or its paint once placed, a field of one line that keeps the line breaks its guest wrote or a field of many lines that loses them, and a failed frame that leaves elements to solve.
+// Catches Pass 0 rejecting a picture, a text, a text input, an ext record or a record with only bounds at the edge where its rejection in the hostile .nak suite starts, a picture that loses its pixels or its paint once placed, a field of one line that keeps the line breaks its guest wrote or a field of many lines that loses them, and a failed frame that leaves elements to solve.
 #[test]
 fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let mut arena = TestArena::new();
@@ -504,14 +514,18 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         parent_idx: 0,
         ..Default::default()
     };
-    let painted = UiElement {
-        layout_flags: 1 << EXT_IDX_SHIFT,
-        ..plain
-    };
+    let mut painted = plain;
+    painted.set_ext_idx(1);
     assert_eq!(
         arena.capture(&mut solver, &[root, plain, painted], frame_bytes_used),
         Ok(()),
         "a record that fits its table"
+    );
+    arena.write_words(table, &[EXT_SIZING, 120 | 720 << 16, 68, 0, 0]);
+    assert_eq!(
+        arena.capture(&mut solver, &[root, plain, painted], frame_bytes_used),
+        Ok(()),
+        "a record with only bounds that fits its table"
     );
 
     assert!(
@@ -2046,9 +2060,10 @@ fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_a
         ui.text(text.id(CARD).hover(lit), "hover only");
         ui.text(text, "plain");
         ui.tab_pill(TAB, TAB_CLOSE, "tab", 160, false, None);
+        ui.tab_pill(OTHER_TAB, OTHER_TAB_CLOSE, "active", 160, true, None);
     });
     solve_painted(&mut solver, NO_POINTER, 0);
-    let points = [1, 3, 5, 6, 7, 9, 10].map(|index| calculate_center(&solver, index));
+    let points = [1, 3, 5, 6, 7, 9, 10, 12].map(|index| calculate_center(&solver, index));
     let found = points.map(|[mouse_x, mouse_y]| {
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let viewport = ClipRect::from_viewport(0, 0, 400, 300);
@@ -2058,7 +2073,7 @@ fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_a
         );
         solved.is_hot_pressable
     });
-    assert_eq!(found, [true, true, true, false, false, false, true]);
+    assert_eq!(found, [true, true, true, false, false, false, true, false]);
 }
 
 // Catches an owner taken as the element itself, which leaves a track with no id dark under the label of its row, an element with no id that lights under another owner, an element with no owner that lights, an active block read past the record when no hover block comes before it, an active paint that shows under the pointer with no press, a baked Style that names no record, a table that takes a record again where an equal one lies after another record, and a paint that names another record than the equal one it found.
@@ -2082,7 +2097,7 @@ fn an_element_with_no_id_lights_with_its_nearest_ancestor_with_an_id_and_with_no
         ui.node(press_only);
     });
     assert_eq!(solver.frame.ext_words.len(), 10);
-    let [baked, found] = [2, 7].map(|index| solver.elements()[index].layout_flags >> EXT_IDX_SHIFT);
+    let [baked, found] = [2, 7].map(|index| solver.elements()[index].get_ext_idx());
     assert_eq!([baked, found], [6, 6]);
     let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
     let [track, other_track, ownerless, press_only] = rest[..] else {
@@ -2127,6 +2142,18 @@ fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_size_word() 
     arena.write_words(table, &[mask, PAINT_HOVER_BG, PAINT_BORDER, 0, width_word]);
     arena.ext = [table, 5];
     let size_word = 2 | 2 << 16;
+    let mut picture = UiElement {
+        id: PICTURE,
+        parent_idx: 0,
+        layout_flags: LAYOUT_RGBA_BUFFER,
+        text_offset: pixels,
+        text_len: 16,
+        width: 20,
+        height: 20,
+        bg_color: size_word,
+        ..Default::default()
+    };
+    picture.set_ext_idx(1);
     let elements = [
         UiElement {
             parent_idx: u32::MAX,
@@ -2134,17 +2161,7 @@ fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_size_word() 
             padding: [8; 4],
             ..Default::default()
         },
-        UiElement {
-            id: PICTURE,
-            parent_idx: 0,
-            layout_flags: LAYOUT_RGBA_BUFFER | 1 << EXT_IDX_SHIFT,
-            text_offset: pixels,
-            text_len: 16,
-            width: 20,
-            height: 20,
-            bg_color: size_word,
-            ..Default::default()
-        },
+        picture,
     ];
     let mut solver = LayoutSolver::new();
     arena.capture(&mut solver, &elements, 36).unwrap();
@@ -2250,6 +2267,112 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
         OTHER_THEME.primary_hover,
     ];
     assert_eq!(hover_bgs, expected);
+}
+
+// Catches a builder that resets the parts set before it, a bound written into the other half of its word or into another word, a merge that drops a paint block or a bound of its base, mixes a new bound with the one of its base or keeps a block that `Paint::NONE` removed, a record left with no component, a Style with nothing new that names another record than its base, and buttons with one sized style that write their record twice.
+#[test]
+fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_names() {
+    let lit = Paint::new().bg(PAINT_HOVER_BG);
+    let pressed = Paint::new().bg(PAINT_ACTIVE_BG);
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), |ui| {
+        let sized = Style::new()
+            .row()
+            .hover(lit)
+            .w(100)
+            .min_w(80)
+            .active(pressed)
+            .max_w(400)
+            .pad(4)
+            .min_h(20)
+            .id(CARD)
+            .max_h(60);
+        let reordered = Style::new()
+            .max_h(60)
+            .id(CARD)
+            .min_h(20)
+            .pad(4)
+            .max_w(400)
+            .active(pressed)
+            .min_w(80)
+            .w(100)
+            .hover(lit)
+            .row();
+        ui.node(sized);
+        ui.node(reordered);
+        for index in 0..2 {
+            let button = ui.style_button(id_idx("sized_button", index), Variant::Secondary);
+            ui.node(button.min_w(120));
+        }
+        let button = ui.style_button(CARD_BUTTON, Variant::Secondary);
+        ui.node(button);
+        ui.node(button.hover(lit));
+        ui.node(button.hover(Paint::NONE));
+        ui.node(button.hover(Paint::NONE).active(Paint::NONE));
+        ui.node(button.hover(Paint::NONE).active(Paint::NONE).max_h(40));
+        ui.node(button.min_w(0));
+        let baked = Style::new().hover(lit).active(pressed);
+        let baked = ui.bake(baked.min_w(100).max_w(300).min_h(20).max_h(50));
+        ui.node(baked.active(Paint::NONE).min_w(140).max_h(70));
+    });
+    let theme = Theme::MOCHA;
+    let hover = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
+    let active = EXT_ACTIVE_PAINT | EXT_PAINT_BG << EXT_ACTIVE_FIELDS_SHIFT;
+    let [lit, pressed] = [[PAINT_HOVER_BG, 0, 0, 0], [PAINT_ACTIVE_BG, 0, 0, 0]];
+    let [rest_hover, rest_active] = [
+        [theme.surface_hover, 0, 0, 0],
+        [theme.surface_active, 0, 0, 0],
+    ];
+    let records = [1, 3, 5, 6, 7, 8, 9, 11].map(|index| read_record(&solver, index).to_vec());
+    let expected = [
+        [
+            &[hover | active | EXT_SIZING][..],
+            &lit,
+            &pressed,
+            &[80 | 400 << 16, 20 | 60 << 16, 0, 0],
+        ]
+        .concat(),
+        [
+            &[hover | active | EXT_SIZING][..],
+            &rest_hover,
+            &rest_active,
+            &[120, 0, 0, 0],
+        ]
+        .concat(),
+        [&[hover | active][..], &rest_hover, &rest_active].concat(),
+        [&[hover | active][..], &lit, &rest_active].concat(),
+        [&[active][..], &rest_active].concat(),
+        Vec::new(),
+        vec![EXT_SIZING, 0, 40 << 16, 0, 0],
+        [
+            &[hover | EXT_SIZING][..],
+            &lit,
+            &[140 | 300 << 16, 20 | 70 << 16, 0, 0],
+        ]
+        .concat(),
+    ];
+    assert_eq!(records, expected);
+    let elements = solver.elements();
+    assert_eq!(elements[1], elements[2]);
+    let [first, second, base, kept] = [3, 4, 5, 10].map(|index| elements[index].get_ext_idx());
+    assert_eq!([first, kept], [second, base]);
+    assert_eq!(solver.frame.ext_words.len(), 76);
+}
+
+// Catches a paint pass that builds the owners table for a frame whose records hold only bounds, which walks every element of the frame.
+#[test]
+fn a_frame_whose_records_hold_only_bounds_builds_no_owners_table() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().pad(8).id(ROW), |ui| {
+        let block = Style::new().w(40).h(20).bg(PAINT_REST_BG).id(CARD);
+        ui.node(block.min_w(40));
+    });
+    let rest = solve_painted(&mut solver, NO_POINTER, 0);
+    let on_block = calculate_center(&solver, 1);
+    assert_eq!(solve_painted(&mut solver, on_block, 0), rest);
+    assert!(solver.owners.is_empty());
 }
 
 // Catches hover ids that start above the element under the pointer, come outermost first, take an element with no id, keep an id past the sixth or stay set with the pointer outside.

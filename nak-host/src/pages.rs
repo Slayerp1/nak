@@ -540,7 +540,11 @@ fn write_system_settings(
                     write_button(ui, OPEN_DATA_DIR, "Open folder", true);
                 });
             }
-            None => write_setting(ui, styles, "Data folder", &["Unavailable"], |_| {}),
+            None => {
+                ui.container(styles.row, |ui| {
+                    write_setting_text(ui, styles, "Data folder", &["Unavailable"]);
+                });
+            }
         }
         write_separator(ui);
         let has_keys = settings.has_known_keys();
@@ -587,7 +591,6 @@ fn write_setting(
     notes: &[&str],
     controls: impl FnOnce(&mut Ui<&mut LayoutSolver>),
 ) {
-    let theme = ui.theme;
     let lines = Style::new()
         .row()
         .wrap()
@@ -597,23 +600,34 @@ fn write_setting(
     // A wrap row stacks its lines from its top, so the row around it centers one line of text and controls in the least height
     ui.container(styles.row, |ui| {
         ui.container(lines, |ui| {
-            ui.container(styles.text, |ui| {
-                let label_style = Style::new()
-                    .wrap()
-                    .font(LABEL_FONT_PX)
-                    .text_color(theme.text);
-                ui.text(label_style, label);
-                let note_style = Style::new()
-                    .wrap()
-                    .expand_w()
-                    .font(BODY_FONT_PX)
-                    .text_color(theme.text);
-                for note in notes {
-                    ui.text(note_style, *note);
-                }
-            });
-            ui.container(Style::new().row().center_cross().gap(CONTROL_GAP), controls);
+            write_setting_text(ui, styles, label, notes);
+            let controls_style = Style::new().row().wrap().center_cross().gap(CONTROL_GAP);
+            ui.container(controls_style, controls);
         });
+    });
+}
+
+fn write_setting_text(
+    ui: &mut Ui<&mut LayoutSolver>,
+    styles: SettingStyles,
+    label: &str,
+    notes: &[&str],
+) {
+    let theme = ui.theme;
+    ui.container(styles.text, |ui| {
+        let label_style = Style::new()
+            .wrap()
+            .font(LABEL_FONT_PX)
+            .text_color(theme.text);
+        ui.text(label_style, label);
+        let note_style = Style::new()
+            .wrap()
+            .expand_w()
+            .font(BODY_FONT_PX)
+            .text_color(theme.text);
+        for note in notes {
+            ui.text(note_style, *note);
+        }
     });
 }
 
@@ -701,7 +715,10 @@ mod tests {
     use crate::layout::{ClipRect, NodeRect};
     use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
-    use nak_abi::{DISABLED_ID, LAYOUT_EXPAND_W, LAYOUT_ROW, LAYOUT_WRAP, UiElement};
+    use nak_abi::{
+        DISABLED_ID, LAYOUT_COL, LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED, LAYOUT_ROW, LAYOUT_WRAP,
+        UiElement,
+    };
 
     const PANE_WIDTHS: [i32; 5] = [320, 480, 640, 900, 1400];
     const NARROW_PANE: i32 = 320;
@@ -836,9 +853,9 @@ mod tests {
         }
     }
 
-    // Catches a setting whose controls leave the card or the pane, a row that keeps its controls beside a text squeezed under its least width, a row that stacks while its text and its controls fit side by side, controls off the middle of the text beside them, stacked controls that do not start the second line, a stacked text that does not take the first line whole, a row under its least height, a row with no note among them, and a line of text and controls off the middle of its row
+    // Catches a setting whose controls or their buttons leave its lines, a row that keeps its controls beside a text squeezed under its least width, a row that stacks while its text and its controls fit side by side, controls off the middle of the text beside them, stacked controls that do not start the second line, a stacked text that does not take the first line whole, a row under its least height, a row with no note among them, and a line of text and controls off the middle of its row
     #[test]
-    fn a_setting_keeps_its_controls_beside_its_text_while_they_fit_and_below_it_in_the_card() {
+    fn a_setting_keeps_its_controls_beside_its_text_while_they_fit_and_below_it_inside_its_lines() {
         let dir = TempDir::create("pages-settings-width");
         let settings = read_settings_with_long_texts(&dir);
         let wide = solve_settings_page(&settings, WIDE_PANE);
@@ -853,7 +870,6 @@ mod tests {
             assert_eq!(solved.len(), controls_widths.len(), "pane {pane_w}");
             for (index, (setting, &controls_w)) in solved.iter().zip(&controls_widths).enumerate() {
                 let SolvedSetting {
-                    card,
                     row,
                     lines,
                     text,
@@ -867,8 +883,8 @@ mod tests {
                 for &element in &setting.descendants {
                     let rect = solver.get_node_rect(element);
                     assert!(
-                        rect.x >= card.x && rect.x + rect.w <= (card.x + card.w).min(pane_w),
-                        "{at}, element {element} at {rect:?} leaves the card at {card:?}"
+                        rect.x >= lines.x && rect.x + rect.w <= lines.x + lines.w,
+                        "{at}, element {element} at {rect:?} leaves its lines at {lines:?}"
                     );
                 }
                 let is_side_by_side = text_min_w + gap + controls_w <= lines.w;
@@ -892,6 +908,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Catches a setting with no controls that still writes their container, which takes the gap beside the text in a wide pane and a second line under it in a narrow one
+    #[test]
+    fn a_setting_with_no_controls_gives_its_whole_row_to_its_text() {
+        let settings = SettingsState::default();
+        assert!(settings.data_dir.is_none());
+        let row_flags = LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_HOST_SIZED;
+        let text_flags = LAYOUT_COL | LAYOUT_EXPAND_W | LAYOUT_HOST_SIZED;
+        let padding = i32::from(SETTING_PADDING_X);
+        let mut heights = Vec::new();
+        for pane_w in PANE_WIDTHS {
+            let solver = solve_settings_page(&settings, pane_w);
+            let elements = solver.elements();
+            let collect_inside = |row: usize| -> Vec<usize> {
+                (row + 1..elements.len())
+                    .take_while(|&index| elements[index].parent_idx as usize >= row)
+                    .collect()
+            };
+            let bare: Vec<usize> = (0..elements.len())
+                .filter(|&row| {
+                    elements[row].layout_flags & row_flags == LAYOUT_ROW | LAYOUT_HOST_SIZED
+                })
+                .filter(|&row| {
+                    collect_inside(row)
+                        .iter()
+                        .all(|&index| elements[index].id == 0)
+                })
+                .collect();
+            assert_eq!(bare.len(), 1, "pane {pane_w}");
+            let text = (collect_inside(bare[0]).into_iter())
+                .find(|&index| elements[index].layout_flags & text_flags == text_flags)
+                .expect("the setting holds its text");
+            let row = solver.get_node_rect(bare[0]);
+            let text = solver.get_node_rect(text);
+            let expected = [row.x + padding, row.w - 2 * padding];
+            assert_eq!([text.x, text.w], expected, "pane {pane_w}");
+            heights.push(row.h);
+        }
+        assert_eq!(heights, [heights[0]; PANE_WIDTHS.len()]);
     }
 
     // Catches pills that keep their own width when their group wraps them, a line of pills that stops short of the edge of the group, and a group that breaks its pills at other widths than theirs

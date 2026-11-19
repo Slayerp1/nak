@@ -250,19 +250,16 @@ impl<S: ElementSink> Ui<S> {
         dot_color: Option<u32>,
     ) -> Response {
         let theme = self.theme;
-        let pill = self
-            .style_button(id, Variant::Ghost)
+        let pill = BUTTON_STYLE
+            .id(id)
             .row()
             .w(width)
             .pad_xy(PILL_PADDING, 0)
             .gap(PILL_GAP);
         let pill = if active {
             pill.bg(theme.surface)
-                .hover(Paint::NONE)
-                .active(Paint::NONE)
         } else {
-            pill.hover(Paint::new().bg(theme.surface_hover))
-                .active(Paint::NONE)
+            self.bake(pill.hover(Paint::new().bg(theme.surface_hover)))
         };
         let label_color = if active { theme.text } else { theme.text_muted };
         let shows_close = active || width >= PILL_LABEL_MIN_WIDTH;
@@ -307,6 +304,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a text input over `buffer` with a style from `style_text_field` or `style_text_area`, which the Host edits between two frames, with `placeholder` shown while the buffer is empty and the field has no focus.
+    /// The field needs an `id` other than 0 that no other field of the frame has. The Host refuses a frame that breaks this, so a text input has no disabled form.
     pub fn text_input(
         &mut self,
         style: impl IntoStyle,
@@ -899,7 +897,7 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Places the children in columns as wide as the first child, as many as the width holds, each child in the shortest column. A child with `expand_w` and a `w` or a `min_w` takes it as the narrowest column, and the columns share the whole width.
+    /// Places the children in columns as wide as the first child, as many as the width holds, each child in the shortest column. A child with `expand_w` and a `w` or a `min_w` takes it as the narrowest column, and the columns share the whole width, also past the `max_w` of a child.
     pub const fn masonry(mut self) -> Self {
         self.element.layout_flags =
             (self.element.layout_flags & !LAYOUT_COL) | LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_MASONRY;
@@ -912,8 +910,8 @@ impl<E: Copy> Style<E> {
     }
 
     /// Shares the width left in a row equally with the other `expand_w` children. Fills the width of a column, and an overlay fills the width of its parent. A width set with `w` is the smallest the element gets.
-    /// A wrapping row breaks its lines at the `w`, the `min_w` or the content width of each child. A wrapping text with no `max_w` takes a whole line. The width left on each line goes to its `expand_w` children.
-    /// In a masonry a child with `w` fills its column.
+    /// A wrapping row breaks its lines at the `w`, the `min_w` or the content width of each child. A wrapping text or a text field with no `w` and no `min_w` takes a whole line, up to its `max_w`. The width left on each line goes to its `expand_w` children.
+    /// In a masonry a child with `w` or `min_w` fills its column.
     pub const fn expand_w(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_EXPAND_W;
         self

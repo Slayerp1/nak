@@ -1,34 +1,46 @@
 //! Immediate mode UI builder shared by `rv32im` guests and the host shell.
-//! Emits flat `UiElement` trees with their text or pixel slices and their ext records through `ElementSink` without allocation, while gating host text input helpers behind `HostSink`.
+//! Emits flat `UiElement` trees with their text or pixel slices and ext records through
+//! `ElementSink` without allocation, while gating host text input helpers behind `HostSink`.
 //!
-//! A guest reaches this crate through `nak_sdk`, whose `nak_main!` hands `render` a fresh `Ui` in every frame.
-//! The quick start of `nak_sdk` shows a whole guest.
+//! Guests use this crate through `nak_sdk`, which passes a fresh `Ui` to `render` on every frame
+//! (see `nak_sdk` for a complete example).
 //!
 //! # The frame
 //!
-//! A frame is a tree of elements written in order. The first element is the root.
-//! `Ui::container` writes an element and runs its closure, and the elements the closure writes become its children.
-//! The Host lays the tree out after `render` returns, so a guest never learns a size or a position, and a window resize re-runs Host layout without calling guest code.
-//! The root scrolls vertically when its content is taller than the View, and no other element scrolls.
+//! A frame is a tree of elements emitted in order, starting with the root element.
+//! `Ui::container` emits an element and runs its closure, making every element emitted inside the
+//! closure its child.
+//! Layout runs on the Host after `render` returns, so guests never query sizes or coordinates, and
+//! window resizes re-run Host layout without invoking guest code.
+//! Only the root element scrolls vertically when its content exceeds the View height.
 //!
 //! # Styles
 //!
-//! Every builder takes a `Style`, a chain of `const` methods such as `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`.
-//! Sizes are integer device pixels with no display scaling.
-//! Colors are `0xRRGGBBAA` with straight alpha, so `0xFF00_0080` is a half transparent red.
-//! An element with neither `row` nor `col` lays its children out in a column.
-//! A `Style::new` has a `text_color` of 0, and text in a color whose alpha is 0 is not drawn, so text elements need `text_color`.
+//! Every builder takes a `Style` configured via `const` methods such as
+//! `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`.
+//! Sizes are integer device pixels with no display scaling, and colors are straight-alpha
+//! `0xRRGGBBAA` (`0xFF00_0080` is half-transparent red).
+//! Containers default to column layout unless `row` is set.
+//! `Style::new()` starts with a transparent `text_color` (`0`), so text elements must set
+//! `text_color` (such as `ui.theme.text`) to be visible.
 //!
 //! # Ids and input
 //!
-//! An element takes presses and hover only with an id made with `id`, `item_id` or `child_id`, while 0 leaves it with its parent and `DISABLED_ID` disables it.
-//! Every builder returns the `Response` of its element, which reports the press, the focus and the edits of this frame.
-//! The Host paints a hover or pressed `Paint` by itself and calls `render` for a press, a redraw request or a change of a text field, so a frame that only reads its state costs no guest code between two inputs.
+//! Interactive elements use ids created with `id`, `item_id`, or `child_id`. An id of `0`
+//! delegates hover and presses to the nearest ancestor with an id, while `DISABLED_ID` disables
+//! the element and stops both hover and presses.
+//! Every builder returns a `Response` reporting whether the element was clicked, focused, edited,
+//! or submitted in this frame.
+//! The Host applies hover and active `Paint` states on its own and calls `render` on presses, text
+//! edits, or redraw requests, keeping idle pages at zero guest CPU cost.
 //!
 //! # Components
 //!
-//! `Ui::button`, `Ui::toggle`, `Ui::text_field`, `Ui::banner` and the other components are made of the same elements and take their colors from `Ui::theme`.
-//! The `style_*` methods return the `Style` of a component, for a variant of it written with `Ui::text` or `Ui::container`.
+//! Built-in components (`Ui::button`, `Ui::icon_button`, `Ui::checkbox`, `Ui::toggle`,
+//! `Ui::text_field`, `Ui::banner`, and others) compose the same primitives using colors from
+//! `Ui::theme`.
+//! Each `style_*` method returns the base `Style` of its component so callers can customize
+//! dimensions or colors before emitting it with `Ui::text` or `Ui::container`.
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -594,9 +606,13 @@ impl<S: ElementSink> Ui<S> {
             .pad_xy(TEXT_FIELD_PADDING, TEXT_AREA_PADDING_Y)
     }
 
-    /// Whether the pointer is over the element `id` or over an element inside it. An `id` of 0 or `DISABLED_ID` reads false.
-    /// Reading it asks the Host to call `render()` again whenever the element under the pointer changes, so a hover that only changes how an element looks goes into `Style::hover`, which costs no `render()`.
-    /// The Host sends the id under the pointer and the ids of up to `FRAME_HOVER_IDS - 1` ancestors, so an element with more ids between it and the pointer reads false.
+    /// Whether the pointer is over the element `id` or over an element inside it. An `id` of 0 or
+    /// `DISABLED_ID` reads false.
+    /// Reading it asks the Host to call `render()` again whenever the element under the pointer
+    /// changes, so a hover that only changes how an element looks goes into `Style::hover`, which
+    /// costs no `render()`.
+    /// The Host sends the id under the pointer and the ids of up to `FRAME_HOVER_IDS - 1`
+    /// ancestors, so an element with more ids between it and the pointer reads false.
     #[inline]
     pub fn is_hovered(&mut self, id: u64) -> bool {
         self.hover_wake_requested = true;
@@ -1280,7 +1296,10 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Sets the id that presses, `Response`, hover paints and `Ui::is_hovered` know the element by. An element with the id 0 has no id of its own, so hover and presses on it pass to the element with an id drawn below it, such as its parent. An element with `DISABLED_ID` stops hover and presses at itself without reporting either to the guest or to its ancestors.
+    /// Sets the id that presses, `Response`, hover paints, and `Ui::is_hovered` know the element
+    /// by. An element with the id 0 has no id of its own, so hover and presses on it pass to the
+    /// element with an id drawn below it, such as its parent. An element with `DISABLED_ID` stops
+    /// hover and presses at itself without reporting either to the guest or to its ancestors.
     pub const fn id(mut self, id: u64) -> Self {
         self.element.id = id;
         self
@@ -1288,7 +1307,11 @@ impl<E: Copy> Style<E> {
 }
 
 impl Style {
-    /// The Host paints `paint` while the element with an id under the pointer is this element or lies inside it without `DISABLED_ID` in between, and an element with the id 0 follows its nearest ancestor with an id. Each call sets its own part of the record, the last call for a part wins, what the `Style` already names (from `style_button` or `bake`) stays, and `Paint::NONE` removes the hover.
+    /// The Host paints `paint` while the element with an id under the pointer is this element or
+    /// lies inside it without `DISABLED_ID` in between, and an element with the id 0 follows its
+    /// nearest ancestor with an id. Each call sets its own part of the record, the last call for a
+    /// part wins, what the `Style` already names (from `style_button` or `bake`) stays, and
+    /// `Paint::NONE` removes the hover.
     pub const fn hover(self, paint: Paint) -> Style<Ext> {
         self.to_ext().hover(paint)
     }

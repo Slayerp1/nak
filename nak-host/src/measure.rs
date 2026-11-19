@@ -34,6 +34,7 @@ const POINTERS_OVER_TWO_CARDS: [[i32; 2]; 2] = [[126, 100], [358, 100]];
 const POINTER_OUTSIDE: [i32; 2] = [-1, -1];
 const OPEN_ID_NAME: &str = "open";
 const MEASURED_DASHBOARD_FRAMES: u64 = 10;
+const MEASURED_SHOWCASE_FRAMES: u64 = 1000;
 const OTHER_NO_POINTER: i32 = -2;
 const VIEW_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
 const DRAW_EXTENT: vk::Extent2D = vk::Extent2D {
@@ -139,7 +140,25 @@ fn capture_dashboard() -> CapturedDashboard {
 }
 
 fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32, pointer: [i32; 2]) {
-    let CapturedDashboard { mut solver, .. } = capture_dashboard();
+    let CapturedDashboard { solver, .. } = capture_dashboard();
+    measure_fresh_solve(
+        name,
+        solver,
+        view_w,
+        scroll_share,
+        pointer,
+        MEASURED_DASHBOARD_FRAMES,
+    );
+}
+
+fn measure_fresh_solve(
+    name: &str,
+    mut solver: LayoutSolver,
+    view_w: i32,
+    scroll_share: i32,
+    pointer: [i32; 2],
+    frames: u64,
+) {
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let view_rect = ClipRect::from_viewport(0, 0, view_w, VIEW_H);
     let elements = solver.elements().len();
@@ -166,10 +185,10 @@ fn measure_dashboard_solve(name: &str, view_w: i32, scroll_share: i32, pointer: 
         solved.emitted_primitives, solved.dropped_primitives
     );
     measure(name, "element", || {
-        for _ in 0..MEASURED_DASHBOARD_FRAMES {
+        for _ in 0..frames {
             solve(scroll_y);
         }
-        MEASURED_DASHBOARD_FRAMES * elements as u64
+        frames * elements as u64
     });
 }
 
@@ -329,6 +348,23 @@ fn measure_showcase_render() {
     measure("showcase render()", "instruction", || {
         u64::from(render_guest(&mut instance))
     });
+}
+
+#[test]
+#[ignore]
+fn measure_showcase_solve_at_the_top() {
+    let mut instance = load_guest("showcase");
+    render_guest(&mut instance);
+    let mut solver = LayoutSolver::new();
+    solver.capture_and_validate_pass0(&instance.view()).unwrap();
+    measure_fresh_solve(
+        "showcase Passes 1..4, 1280 px, top",
+        solver,
+        VIEW_W,
+        0,
+        POINTER_OUTSIDE,
+        MEASURED_SHOWCASE_FRAMES,
+    );
 }
 
 #[test]

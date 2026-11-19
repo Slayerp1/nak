@@ -26,7 +26,8 @@ use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui, find_ext_idx}
 const MASONRY_FLAGS: u32 = LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_MASONRY;
 const MAX_MASONRY_COLS: usize = 16;
 const MAX_PERMILLE: u16 = 1000;
-const MAX_PREF_W: i64 = 1 << 40;
+// The bound of every size and position the solver stores. Three of them and the paddings of an element add up inside `i32`, and the page of 10,000 dashboard cards is 604,570 px
+const MAX_PX: i32 = 1 << 29;
 const CARET_WIDTH_PX: i64 = 1;
 const PREEDIT_UNDERLINE_PX: i64 = 1;
 const NO_OWNER: u32 = u32::MAX;
@@ -41,16 +42,29 @@ const _: () = assert!(
     "the widest text a frame can hold stays far below i64::MAX in 26.6 units"
 );
 const _: () = assert!(
-    (MAX_FRAME_ARENA_SIZE as i64 / size_of::<UiElement>() as i64) * MAX_PREF_W < i64::MAX / 4,
-    "the preferred widths of all the elements a frame can hold add up far below i64::MAX"
+    (MAX_FRAME_ARENA_SIZE as i64 / size_of::<UiElement>() as i64) * (i32::MAX as i64)
+        < i64::MAX / 4,
+    "the stored sizes of all the elements a frame can hold add up far below i64::MAX"
 );
 const _: () = assert!(
-    size_of::<IntrinsicNode>() == 40,
-    "Passes 2 to 4 read the intrinsic node of an element in 40 bytes"
+    3 * (MAX_PX as i64) + 4 * (u16::MAX as i64) <= i32::MAX as i64,
+    "three stored sizes or positions and four paddings of an element add up inside i32"
 );
 const _: () = assert!(
-    size_of::<ChildWidthMaxima>() == 16,
+    size_of::<LayoutNodeScratch>() == 84,
+    "Passes 2 to 4 walk the scratch of an element in 84 bytes"
+);
+const _: () = assert!(
+    size_of::<IntrinsicNode>() == 32,
+    "Passes 2 to 4 read the intrinsic node of an element in 32 bytes"
+);
+const _: () = assert!(
+    size_of::<ChildWidthMaxima>() == 8,
     "the two maxima only Pass 1 reads stay out of the intrinsic node"
+);
+const _: () = assert!(
+    size_of::<MinWidthNode>() == 8,
+    "a row in deficit reads the two minimum widths of an element in 8 bytes"
 );
 
 /// Signed integer clip rectangle in device pixels (min inclusive, max exclusive).
@@ -118,7 +132,18 @@ impl ClipRect {
         GpuPrimitive::pack_xy(self.max_x as u16, self.max_y as u16)
     }
 
-    /// Computes `x + w` and `y + h` in `i64` and clamps every edge into `i32`, the one place a layout value meets a clip.
+    /// The box of a node of the solver, whose position and size lie inside `MAX_PX`, so `x + w` and `y + h` stay inside `i32`.
+    #[inline]
+    const fn from_rect(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self {
+            min_x: x,
+            min_y: y,
+            max_x: if w > 0 { x + w } else { x },
+            max_y: if h > 0 { y + h } else { y },
+        }
+    }
+
+    /// Computes `x + w` and `y + h` in `i64` and clamps every edge into `i32`, for a box placed from a text whose pen or scroll can pass `i32`.
     #[inline]
     const fn from_rect_i64(x: i64, y: i64, w: i64, h: i64) -> Self {
         Self {
@@ -203,23 +228,25 @@ impl LayoutError {
 
 // @PERF A solve never zeroes the scratch, which grows only for a frame with more elements than any before it
 // @INVARIANT Pass 2 resets the three sums that Pass 3 adds into. Measure writes every size field and place writes every position, cursor, line, clip and selection field before the same part reads it, so a part that a solve skips leaves what it wrote for the same inputs
+// @PERF Every solve walks this table for every element, so its sizes and positions stay `i32` and an element takes 84 bytes. A field widened to `i64` brings back the memory traffic, and a clamp added to a hot loop costs two compares and two moves per store, which on the 10,000 card dashboard ate the whole gain
+// @INVARIANT Every stored size lies between 0 and `MAX_PX`, every cursor between `-2 * MAX_PX` and `MAX_PX`, and every position at most one size past the cursor it comes from, so the sums of the hot loops stay inside `i32` with no clamp. A cursor, a sum of children and a height gather many values and are cut when they are stored, at `MAX_PX`, or at `i32::MAX` for the used width of Pass 1. A sum cut there holds for its sign only, so a reader that needs the exact sum adds it again in `i64`
 #[derive(Copy, Clone, Debug, Default)]
 struct LayoutNodeScratch {
-    x: i64,
-    y: i64,
-    w: i64,
-    h: i64,
-    inner_w: i64,
-    inner_h: i64,
-    used_child_h: i64,
-    max_child_h: i64,
-    remaining_free_w: i64,
-    remaining_free_h: i64,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    inner_w: i32,
+    inner_h: i32,
+    used_child_h: i32,
+    max_child_h: i32,
+    remaining_free_w: i32,
+    remaining_free_h: i32,
     remaining_expand_w_count: u32,
     remaining_expand_h_count: u32,
-    cursor_x: i64,
-    cursor_y: i64,
-    line_max_h: i64,
+    cursor_x: i32,
+    cursor_y: i32,
+    line_max_h: i32,
     next_line_start: u32,
     clip_rect: ClipRect,
     no_select: bool,
@@ -682,8 +709,8 @@ impl LayoutSolver {
         }
         let focused_field = focused_field.map(|focus| self.compose_preedit(focus, &preedit));
 
-        let viewport_w = (view_rect.max_x as i64 - view_rect.min_x as i64).max(0);
-        let viewport_h = (view_rect.max_y as i64 - view_rect.min_y as i64).max(0);
+        let viewport_w = (view_rect.max_x as i64 - view_rect.min_x as i64).clamp(0, MAX_PX.into());
+        let viewport_h = (view_rect.max_y as i64 - view_rect.min_y as i64).clamp(0, MAX_PX.into());
 
         if self.scratch.len() < n {
             self.scratch.resize(n, LayoutNodeScratch::default());
@@ -703,7 +730,7 @@ impl LayoutSolver {
             self.place_key = None;
         }
         // @INVARIANT Place runs at a scroll inside the content, so a View whose content lost height draws its end in this frame and the hit test lands on what is drawn
-        let scroll_y = scroll_y.clamp(0, (self.content_h - clamp_to_i32(viewport_h)).max(0));
+        let scroll_y = scroll_y.clamp(0, (self.content_h - viewport_h as i32).max(0));
         let place_key = PlaceKey {
             view_rect,
             scroll_y,
@@ -916,10 +943,10 @@ impl LayoutSolver {
     pub fn get_node_rect(&self, index: usize) -> NodeRect {
         let scratch = &self.get_solved_nodes()[index];
         NodeRect {
-            x: clamp_to_i32(scratch.x),
-            y: clamp_to_i32(scratch.y),
-            w: clamp_to_i32(scratch.w),
-            h: clamp_to_i32(scratch.h),
+            x: scratch.x,
+            y: scratch.y,
+            w: scratch.w,
+            h: scratch.h,
         }
     }
 
@@ -1079,7 +1106,7 @@ impl LayoutSolver {
         let in_flow = || children().filter(|&child| (flags_of(child) & LAYOUT_OVERLAY) == 0);
         let top = |child: usize| node_of(child).y;
         let Some(line) = in_flow()
-            .filter(|&child| top(child) <= i64::from(mouse_y))
+            .filter(|&child| top(child) <= mouse_y)
             .max_by_key(|&child| top(child))
             .or_else(|| in_flow().min_by_key(|&child| top(child)))
         else {
@@ -1090,15 +1117,19 @@ impl LayoutSolver {
             return Some(line);
         }
         let is_masonry = (flags & MASONRY_FLAGS) == MASONRY_FLAGS;
-        let line_node = node_of(line);
+        let span = |child: usize| {
+            let node = node_of(child);
+            [i64::from(node.y), i64::from(node.y) + i64::from(node.h)]
+        };
+        let [line_top, line_bottom] = span(line);
         let distance = |child: usize| {
             self.get_node_rect(element_of(child))
                 .calculate_distance_squared(mouse_x, mouse_y)
         };
         in_flow()
             .filter(|&child| {
-                let node = node_of(child);
-                is_masonry || (node.y < line_node.y + line_node.h && line_node.y < node.y + node.h)
+                let [child_top, child_bottom] = span(child);
+                is_masonry || (child_top < line_bottom && line_top < child_bottom)
             })
             .min_by_key(|&child| distance(child))
     }
@@ -1209,12 +1240,13 @@ impl LayoutSolver {
             let gaps = i64::from(node.child_count.saturating_sub(1)) * (elem.gap as i64);
             let child_content_w = if is_row && !is_wrap {
                 // @INVARIANT Pass 2 gives every expanding child its basis plus an equal share, or with a width bound at least the smaller of that share and its room up to `max_w`, so a row with no width holds the content of every expanding child
-                let expand_extra = i64::from(node.expand_w_count) * maxima.max_expand_extra;
-                node.used_child_w + expand_extra + gaps
+                let expand_extra =
+                    i64::from(node.expand_w_count) * i64::from(maxima.max_expand_extra);
+                i64::from(node.used_child_w) + expand_extra + gaps
             } else if is_row {
-                node.used_child_w + gaps
+                i64::from(node.used_child_w) + gaps
             } else {
-                maxima.max_child_w
+                i64::from(maxima.max_child_w)
             };
             let text_w = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
                 (elem.bg_color & 0xFFFF) as i64
@@ -1223,8 +1255,8 @@ impl LayoutSolver {
             };
             let is_sized_field = (flags & LAYOUT_TEXT_INPUT) != 0 && !fills_width;
             let caret_w = if is_sized_field { CARET_WIDTH_PX } else { 0 };
-            // @INVARIANT A row with no width doubles the widest expanding content of its children at every level of nesting, so every preferred width is cut at `MAX_PREF_W` and the sums and the product of the widths of a frame stay inside `i64` in Passes 1 to 4
-            (child_content_w.max(text_w + caret_w) + pad_h).min(MAX_PREF_W)
+            // @INVARIANT A row with no width doubles the widest expanding content of its children at every level of nesting, so every preferred width is cut at `MAX_PX`. A used width cut at `i32::MAX` lies above that cut, so the preferred width of its row comes out the same
+            (child_content_w.max(text_w + caret_w) + pad_h).min(MAX_PX.into())
         };
         let mut basis = elem.width as i64;
         let bounds = if IS_SIZED {
@@ -1238,7 +1270,9 @@ impl LayoutSolver {
             }
             basis = bounds.calculate_basis(&elem);
         }
-        self.intrinsic[i].pref_w = pref;
+        // The preferred width is cut at `MAX_PX` above or is a `u16` width, and the bounds of `Sizing` are `u16` too, so it fits the field with no clamp
+        let pref_w = pref as i32;
+        self.intrinsic[i].pref_w = pref_w;
         self.intrinsic[i].text_lines = text.line_count;
 
         if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
@@ -1250,15 +1284,18 @@ impl LayoutSolver {
             self.intrinsic[p].first_child = i as u32;
             self.intrinsic[p].child_count += 1;
             let maxima = &mut self.child_width_maxima[p];
-            maxima.max_child_w = maxima.max_child_w.max(pref);
+            maxima.max_child_w = maxima.max_child_w.max(pref_w);
             // @PERF The parent flags are read for an expanding or a permille child only. Reading them for every child cost 40 µs per solve of the 100,000 dashboard elements
             if is_expand_w
                 && (self.frame.elements[p].layout_flags & (LAYOUT_ROW | LAYOUT_WRAP)) == LAYOUT_ROW
             {
-                maxima.max_expand_extra = maxima.max_expand_extra.max(pref - basis);
-                self.intrinsic[p].used_child_w += basis;
+                // The basis is a `u16` width cut by `u16` bounds, so the extra and the basis fit `i32` with no clamp
+                maxima.max_expand_extra = maxima.max_expand_extra.max((pref - basis) as i32);
+                let used_child_w = &mut self.intrinsic[p].used_child_w;
+                *used_child_w = used_child_w.saturating_add(basis as i32);
             } else {
-                self.intrinsic[p].used_child_w += pref;
+                let used_child_w = &mut self.intrinsic[p].used_child_w;
+                *used_child_w = used_child_w.saturating_add(pref_w);
             }
             if is_expand_w {
                 self.intrinsic[p].expand_w_count += 1;
@@ -1299,7 +1336,7 @@ impl LayoutSolver {
                 && (parent.layout_flags & MASONRY_FLAGS) == (LAYOUT_ROW | LAYOUT_WRAP)
             {
                 // @INVARIANT A wrap row with an expanding child ran `hand_out_line_widths` in its own visit of this measure, which comes first, and it wrote the width of this child here
-                return self.scratch[index].inner_w;
+                return i64::from(self.scratch[index].inner_w);
             }
             let basis = bounds.calculate_basis(&elem);
             if (flags & LAYOUT_OVERLAY) == 0
@@ -1310,7 +1347,7 @@ impl LayoutSolver {
             }
             return bounds.cut_width(basis.max(p_inner_w));
         }
-        let pref_w = self.intrinsic[index].pref_w;
+        let pref_w = i64::from(self.intrinsic[index].pref_w);
         if elem.width == 0 && (flags & LAYOUT_RGBA_BUFFER) == 0 {
             return pref_w.min(p_inner_w).max(bounds.min_w);
         }
@@ -1352,26 +1389,28 @@ impl LayoutSolver {
 
             if i == 0 {
                 if is_permille {
-                    self.scratch[0].w = calculate_permille_width(viewport_w, elem.width);
+                    let w = calculate_permille_width(viewport_w, elem.width);
+                    self.scratch[0].w = clamp_to_px(w);
                 } else if elem.width == 0 || is_expand_w {
-                    self.scratch[0].w = viewport_w;
+                    self.scratch[0].w = clamp_to_px(viewport_w);
                 }
                 if (flags & LAYOUT_HOST_SIZED) != 0 {
-                    self.scratch[0].w = self.cut_width_to_bounds(0, self.scratch[0].w);
+                    let w = self.cut_width_to_bounds(0, i64::from(self.scratch[0].w));
+                    self.scratch[0].w = clamp_to_px(w);
                 }
             } else {
                 let p = elem.parent_idx as usize;
                 let p_flags = self.frame.elements[p].layout_flags;
                 let p_inner_w = self.scratch[p].inner_w;
-                let width = elem.width as i64;
+                let width = i32::from(elem.width);
                 if (flags & LAYOUT_OVERLAY) == 0
                     && (p_flags & LAYOUT_ROW) != 0
                     && (p_flags & LAYOUT_WRAP) == 0
                 {
                     let count = self.scratch[p].remaining_expand_w_count;
                     if is_expand_w && count > 0 {
-                        // @INVARIANT Pass 1 counted the basis of this child in the used width of the row, so the basis plus the share keeps the sum exact to the pixel. In a row in deficit the share is 0 and the free width stays negative for the fit children after it
-                        let share = self.scratch[p].remaining_free_w.max(0) / i64::from(count);
+                        // @INVARIANT Pass 1 counted the basis of this child in the used width of the row, so the basis plus the share keeps the sum exact to the pixel and inside the inner width of the row. In a row in deficit the share is 0 and the free width stays negative for the fit children after it
+                        let share = self.scratch[p].remaining_free_w.max(0) / count as i32;
                         self.scratch[i].w = width + share;
                         self.scratch[p].remaining_free_w -= share;
                         self.scratch[p].remaining_expand_w_count -= 1;
@@ -1382,16 +1421,21 @@ impl LayoutSolver {
                         self.scratch[i].w = self.scratch[i].inner_w;
                     }
                 } else if (flags & LAYOUT_HOST_SIZED) != 0 {
-                    self.scratch[i].w = self.calculate_bounded_child_width(i, p_inner_w);
+                    let w = self.calculate_bounded_child_width(i, p_inner_w.into());
+                    self.scratch[i].w = clamp_to_px(w);
                 } else if is_permille {
-                    self.scratch[i].w = calculate_permille_width(p_inner_w, elem.width);
+                    // A permille share is at most the inner width of the parent
+                    let w = calculate_permille_width(p_inner_w.into(), elem.width);
+                    self.scratch[i].w = w as i32;
                 } else if is_expand_w {
                     if (flags & LAYOUT_OVERLAY) == 0
                         && width > 0
                         && (p_flags & MASONRY_FLAGS) == MASONRY_FLAGS
                     {
                         let gap = self.frame.elements[p].gap as i64;
-                        self.scratch[i].w = calculate_masonry_column_width(p_inner_w, gap, width);
+                        // A column is at most the inner width of the masonry or the width of the card
+                        let w = calculate_masonry_column_width(p_inner_w.into(), gap, width.into());
+                        self.scratch[i].w = w as i32;
                     } else if (flags & LAYOUT_OVERLAY) == 0
                         && (p_flags & MASONRY_FLAGS) == (LAYOUT_ROW | LAYOUT_WRAP)
                     {
@@ -1406,27 +1450,30 @@ impl LayoutSolver {
                 }
             }
 
-            let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
+            let pad_h = i32::from(elem.padding[1]) + i32::from(elem.padding[3]);
             let inner_w = (self.scratch[i].w - pad_h).max(0);
             self.scratch[i].inner_w = inner_w;
+            let inner_w = i64::from(inner_w);
             let total_gaps_w =
                 i64::from(intrinsic.child_count.saturating_sub(1)) * (elem.gap as i64);
-            let mut free_w = inner_w - intrinsic.used_child_w - total_gaps_w;
+            let used_child_w = i64::from(intrinsic.used_child_w);
+            let mut free_w = inner_w - used_child_w - total_gaps_w;
             if (flags & LAYOUT_ROW) != 0 {
                 if intrinsic.handed_out_child_count > 0 {
                     free_w -= self.hand_out_permille_widths(i, inner_w);
                     free_w -= self.hand_out_expanding_widths(i, free_w);
                 }
+                // @INVARIANT The inner width stays at `MAX_PX` or below, so a used width cut at `i32::MAX` leaves the free width negative and the row shrinks its children as it does with the exact sum. The cut sum holds for its sign only, and `hand_out_shrunk_widths` adds the exact used width again
                 if (flags & LAYOUT_WRAP) == 0 && free_w < 0 {
-                    self.hand_out_shrunk_widths(i, -free_w);
+                    self.hand_out_shrunk_widths(i, used_child_w + free_w);
                 } else if (flags & (LAYOUT_WRAP | LAYOUT_MASONRY)) == LAYOUT_WRAP
                     && self.scratch[i].remaining_expand_w_count > 0
                 {
                     self.hand_out_line_widths(i, inner_w);
                 }
             }
-            // @INVARIANT The free width keeps its sign, so the fit children of a row in deficit find it negative, and the share and the centering of a row read it through `.max(0)`. A column and a wrap row store a value with no meaning for them, which no visit reads
-            self.scratch[i].remaining_free_w = free_w;
+            // @INVARIANT The free width keeps its sign, so the fit children of a row in deficit find it negative, and the share and the centering of a row read it through `.max(0)`. A column and a wrap row store a value with no meaning for them, which no visit reads. It is at most the inner width, so only its low side is cut
+            self.scratch[i].remaining_free_w = free_w.max(-2 * i64::from(MAX_PX)) as i32;
         }
     }
 
@@ -1449,7 +1496,7 @@ impl LayoutSolver {
             } else {
                 let pad_v = (elem.padding[0] as i64) + (elem.padding[2] as i64);
                 let gap = elem.gap as i64;
-                let inner_w = self.scratch[i].inner_w;
+                let inner_w = i64::from(self.scratch[i].inner_w);
                 let child_content_h = if is_masonry {
                     self.place_masonry_children(i, 0, 0)
                 } else if is_row && is_wrap {
@@ -1462,10 +1509,11 @@ impl LayoutSolver {
                     }
                     (wrapped_h - gap).max(0)
                 } else if is_row {
-                    self.scratch[i].max_child_h
+                    i64::from(self.scratch[i].max_child_h)
                 } else {
                     let child_count = self.intrinsic[i].child_count;
-                    self.scratch[i].used_child_h + i64::from(child_count.saturating_sub(1)) * gap
+                    let gaps = i64::from(child_count.saturating_sub(1)) * gap;
+                    i64::from(self.scratch[i].used_child_h) + gaps
                 };
                 let text_h = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
                     (elem.bg_color >> 16) as i64
@@ -1485,12 +1533,13 @@ impl LayoutSolver {
             if (flags & LAYOUT_HOST_SIZED) != 0 {
                 h = self.cut_height_to_bounds(i, h);
             }
+            let h = h.min(MAX_PX.into()) as i32;
             self.scratch[i].h = h;
             self.calculate_inner_height(i);
 
             if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
                 let p = elem.parent_idx as usize;
-                self.scratch[p].used_child_h += h;
+                self.scratch[p].used_child_h = (self.scratch[p].used_child_h + h).min(MAX_PX);
                 self.scratch[p].max_child_h = self.scratch[p].max_child_h.max(h);
                 if (flags & LAYOUT_EXPAND_H) != 0 {
                     self.scratch[p].remaining_expand_h_count += 1;
@@ -1499,14 +1548,14 @@ impl LayoutSolver {
         }
 
         // @INVARIANT The content height is the root as Pass 3 measured it, because the root then stretches to the viewport and that height would allow no scroll
-        self.content_h = clamp_to_i32(self.scratch[0].h);
+        self.content_h = self.scratch[0].h;
         let root = self.frame.elements[0];
         if root.height == 0 || (root.layout_flags & LAYOUT_EXPAND_H) != 0 {
             let mut h = viewport_h;
             if (root.layout_flags & LAYOUT_HOST_SIZED) != 0 {
                 h = self.cut_height_to_bounds(0, h);
             }
-            self.scratch[0].h = h;
+            self.scratch[0].h = clamp_to_px(h);
             self.calculate_inner_height(0);
         }
         // @INVARIANT Pass 1 lists every node with `LAYOUT_EXPAND_H` in descending order, so this walk from the end of the list reaches a parent before its expanding children, and a parent without the flag keeps the height Pass 3 gave it
@@ -1521,17 +1570,18 @@ impl LayoutSolver {
                 if count > 0 && self.intrinsic[p].handed_out_child_count > 0 {
                     self.hand_out_expanding_heights(p);
                 } else if count > 0 {
-                    let share = self.scratch[p].remaining_free_h / i64::from(count);
-                    self.scratch[i].h += share;
-                    self.scratch[p].remaining_free_h -= share;
+                    let free_h = i64::from(self.scratch[p].remaining_free_h);
+                    let share = free_h / i64::from(count);
+                    self.scratch[i].h = clamp_to_px(i64::from(self.scratch[i].h) + share);
+                    self.scratch[p].remaining_free_h = clamp_to_px(free_h - share);
                     self.scratch[p].remaining_expand_h_count -= 1;
                 }
             } else if (flags & LAYOUT_OVERLAY) != 0 || (p_flags & LAYOUT_WRAP) == 0 {
-                let mut h = self.scratch[i].h.max(self.scratch[p].inner_h);
+                let mut h = i64::from(self.scratch[i].h.max(self.scratch[p].inner_h));
                 if (flags & LAYOUT_HOST_SIZED) != 0 {
                     h = self.cut_height_to_bounds(i, h);
                 }
-                self.scratch[i].h = h;
+                self.scratch[i].h = clamp_to_px(h);
             } else if (p_flags & LAYOUT_MASONRY) == 0
                 && self.scratch[p].remaining_expand_h_count > 0
             {
@@ -1544,19 +1594,21 @@ impl LayoutSolver {
     #[inline(always)]
     fn calculate_inner_height(&mut self, index: usize) {
         let elem = &self.frame.elements[index];
-        let pad_v = (elem.padding[0] as i64) + (elem.padding[2] as i64);
+        let pad_v = i32::from(elem.padding[0]) + i32::from(elem.padding[2]);
         let inner_h = (self.scratch[index].h - pad_v).max(0);
         self.scratch[index].inner_h = inner_h;
         let child_count = self.intrinsic[index].child_count;
         let total_gaps_h = i64::from(child_count.saturating_sub(1)) * (elem.gap as i64);
+        let used_child_h = i64::from(self.scratch[index].used_child_h);
         self.scratch[index].remaining_free_h =
-            (inner_h - self.scratch[index].used_child_h - total_gaps_h).max(0);
+            (i64::from(inner_h) - used_child_h - total_gaps_h).max(0) as i32;
     }
 
     // @PERF Stays cold and out of line, so the Pass 2 loop keeps its registers and its stack frame for the rows that hand out no width, the lesson of `record_image_placement` in Pass 4
     #[cold]
     #[inline(never)]
     fn hand_out_permille_widths(&mut self, row: usize, inner_w: i64) -> i64 {
+        // The running widths stay `i64` because a row of many permille children runs past `i32`, and only the width handed to each child is stored
         let mut permille_before = 0;
         let mut width_before = 0;
         let mut handed_w = 0;
@@ -1569,7 +1621,7 @@ impl LayoutSolver {
                 let width_after = i64::try_from(width_after).unwrap_or(i64::MAX);
                 let width = read_size_bounds(&self.frame.ext_words, &elem)
                     .cut_width(width_after - width_before);
-                self.scratch[child].inner_w = width;
+                self.scratch[child].inner_w = clamp_to_px(width);
                 handed_w += width;
                 permille_before = permille_after;
                 width_before = width_after;
@@ -1617,7 +1669,7 @@ impl LayoutSolver {
             |solver, child, share| {
                 let elem = &solver.frame.elements[child];
                 let basis = read_size_bounds(&solver.frame.ext_words, elem).calculate_basis(elem);
-                solver.scratch[child].inner_w = basis + share;
+                solver.scratch[child].inner_w = clamp_to_px(basis + share);
             },
         );
         self.scratch[row].remaining_expand_w_count = 0;
@@ -1656,14 +1708,17 @@ impl LayoutSolver {
                             return None;
                         }
                         let max_w = read_size_bounds(&solver.frame.ext_words, elem).max_w;
-                        let basis = solver.scratch[child].inner_w;
+                        let basis = i64::from(solver.scratch[child].inner_w);
                         Some(if max_w == i64::MAX {
                             free
                         } else {
                             max_w.max(basis) - basis
                         })
                     },
-                    |solver, child, share| solver.scratch[child].inner_w += share,
+                    |solver, child, share| {
+                        let w = i64::from(solver.scratch[child].inner_w) + share;
+                        solver.scratch[child].inner_w = clamp_to_px(w);
+                    },
                 );
             }
             line_start = next_line_start;
@@ -1687,9 +1742,9 @@ impl LayoutSolver {
         } else if fills_width {
             inner_w.min(bounds.max_w)
         } else {
-            self.intrinsic[child].pref_w.min(inner_w)
+            i64::from(self.intrinsic[child].pref_w).min(inner_w)
         };
-        self.scratch[child].inner_w = basis;
+        self.scratch[child].inner_w = clamp_to_px(basis);
         basis
     }
 
@@ -1697,7 +1752,7 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn hand_out_expanding_heights(&mut self, column: usize) {
-        let free = self.scratch[column].remaining_free_h;
+        let free = i64::from(self.scratch[column].remaining_free_h);
         let handed_h = self.hand_out_free_space(
             self.intrinsic[column].first_child as usize,
             0,
@@ -1708,17 +1763,20 @@ impl LayoutSolver {
                     return None;
                 }
                 let max_h = read_size_bounds(&solver.frame.ext_words, elem).max_h;
-                let h = solver.scratch[child].h;
+                let h = i64::from(solver.scratch[child].h);
                 Some(if max_h == i64::MAX {
                     free
                 } else {
                     max_h.max(h) - h
                 })
             },
-            |solver, child, share| solver.scratch[child].h += share,
+            |solver, child, share| {
+                let h = i64::from(solver.scratch[child].h) + share;
+                solver.scratch[child].h = clamp_to_px(h);
+            },
         );
         self.scratch[column].remaining_expand_h_count = 0;
-        self.scratch[column].remaining_free_h -= handed_h;
+        self.scratch[column].remaining_free_h = clamp_to_px(free - handed_h);
     }
 
     // @PERF Runs in the walk after Pass 3 at the first child of the row that expands in height, so the Pass 3 loop pays nothing for it. A test in the loop kept the masked flags of every element alive and cost a store and a reload per element
@@ -1727,7 +1785,7 @@ impl LayoutSolver {
     #[inline(never)]
     fn stretch_to_line_heights(&mut self, row: usize) {
         let gap = i64::from(self.frame.elements[row].gap);
-        let inner_w = self.scratch[row].inner_w;
+        let inner_w = i64::from(self.scratch[row].inner_w);
         let mut child = self.intrinsic[row].first_child;
         while child != 0 {
             let line = self.measure_wrap_line(child, inner_w, gap);
@@ -1735,9 +1793,9 @@ impl LayoutSolver {
                 let index = child as usize;
                 let elem = &self.frame.elements[index];
                 if (elem.layout_flags & LAYOUT_EXPAND_H) != 0 {
-                    let h = self.scratch[index].h.max(line.h);
-                    self.scratch[index].h =
-                        read_size_bounds(&self.frame.ext_words, elem).cut_height(h);
+                    let h = i64::from(self.scratch[index].h).max(line.h);
+                    let h = read_size_bounds(&self.frame.ext_words, elem).cut_height(h);
+                    self.scratch[index].h = clamp_to_px(h);
                 }
                 child = self.intrinsic[index].next_sibling;
             }
@@ -1811,25 +1869,45 @@ impl LayoutSolver {
     }
 
     // @PERF Stays cold and out of line like `hand_out_permille_widths`, so the Pass 2 loop pays one check for a node whose children fit
-    // @INVARIANT Every minimum width lies between 0 and the preferred width, and an expanding child counts its basis on both sides, so the rooms of the children with neither flag add up to `room_w`, the running sum hands out exactly `loss_w`, which is 0 when `room_w` is 0, and no loss passes the room of its child
+    // @INVARIANT The used width of Pass 1 and the minimum width of the children are cut when they are stored and hold for their sign only, so the first walk adds the used width and the room of the children again in `i64`, with a basis for an expanding child and a preferred width for every other child as Pass 1 does
+    // @INVARIANT Every minimum width lies between 0 and the preferred width, so the rooms of the children with neither flag add up to `room_w`, the running sum hands out exactly `loss_w`, which is 0 when `room_w` is 0, and no loss passes the room of its child
     #[cold]
     #[inline(never)]
-    fn hand_out_shrunk_widths(&mut self, row: usize, deficit: i64) {
+    fn hand_out_shrunk_widths(&mut self, row: usize, children_w: i64) {
         if self.min_widths.is_empty() {
             self.measure_min_widths();
         }
-        let room_w = self.intrinsic[row].used_child_w - self.min_widths[row].child_min_w;
-        let loss_w = i128::from(deficit.min(room_w));
+        let first = self.intrinsic[row].first_child as usize;
+        let mut used_w = 0;
+        let mut room_w = 0;
+        let mut child = first;
+        while child != 0 {
+            let elem = &self.frame.elements[child];
+            let flags = elem.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE);
+            let pref_w = i64::from(self.intrinsic[child].pref_w);
+            if flags == LAYOUT_EXPAND_W {
+                used_w += read_size_bounds(&self.frame.ext_words, elem).calculate_basis(elem);
+            } else {
+                used_w += pref_w;
+            }
+            if flags == 0 {
+                room_w += pref_w - i64::from(self.min_widths[child].min_w);
+            }
+            child = self.intrinsic[child].next_sibling as usize;
+        }
+        let loss_w = i128::from((used_w - children_w).min(room_w));
         let mut room_before = 0;
         let mut loss_before = 0;
-        let mut child = self.intrinsic[row].first_child as usize;
+        let mut child = first;
         while child != 0 {
             let flags = self.frame.elements[child].layout_flags;
             if (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == 0 {
-                let pref_w = self.intrinsic[child].pref_w;
-                let room_after = room_before + i128::from(pref_w - self.min_widths[child].min_w);
+                let pref_w = i64::from(self.intrinsic[child].pref_w);
+                let min_w = i64::from(self.min_widths[child].min_w);
+                let room_after = room_before + i128::from(pref_w - min_w);
                 let loss_after = loss_w * room_after / i128::from(room_w.max(1));
-                self.scratch[child].inner_w = pref_w - (loss_after - loss_before) as i64;
+                let w = pref_w - (loss_after - loss_before) as i64;
+                self.scratch[child].inner_w = clamp_to_px(w);
                 room_before = room_after;
                 loss_before = loss_after;
             }
@@ -1847,7 +1925,7 @@ impl LayoutSolver {
         for i in (0..n).rev() {
             let elem = self.frame.elements[i];
             let flags = elem.layout_flags;
-            let pref_w = self.intrinsic[i].pref_w;
+            let pref_w = i64::from(self.intrinsic[i].pref_w);
             let has_text = elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0;
             let keeps_pref_w =
                 (flags & LAYOUT_RGBA_BUFFER) != 0 || (has_text && (flags & LAYOUT_WRAP) == 0);
@@ -1864,25 +1942,29 @@ impl LayoutSolver {
                 } else {
                     0
                 };
-                (self.min_widths[i].child_min_w + gaps + pad_h).min(pref_w)
+                // @INVARIANT A minimum width of the children cut at `MAX_PX` lies at or above the preferred width, so the cut leaves the minimum width of the node as it is with the exact sum
+                let child_min_w = i64::from(self.min_widths[i].child_min_w);
+                (child_min_w + gaps + pad_h).min(pref_w)
             };
             let bounds = read_size_bounds(&self.frame.ext_words, &elem);
             if (flags & (LAYOUT_HOST_SIZED | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_HOST_SIZED {
                 min_w = bounds.cut_width(min_w).min(pref_w);
             }
+            let min_w = clamp_to_px(min_w);
             self.min_widths[i].min_w = min_w;
             if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
                 let p = elem.parent_idx as usize;
                 let p_flags = self.frame.elements[p].layout_flags;
                 let is_expand_w =
                     (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
+                let child_min_w = &mut self.min_widths[p].child_min_w;
                 if (p_flags & (LAYOUT_ROW | LAYOUT_WRAP)) != LAYOUT_ROW {
-                    let child_min_w = &mut self.min_widths[p].child_min_w;
                     *child_min_w = (*child_min_w).max(min_w);
                 } else if is_expand_w {
-                    self.min_widths[p].child_min_w += bounds.calculate_basis(&elem);
+                    let sum = i64::from(*child_min_w) + bounds.calculate_basis(&elem);
+                    *child_min_w = clamp_to_px(sum);
                 } else {
-                    self.min_widths[p].child_min_w += min_w;
+                    *child_min_w = clamp_to_px(i64::from(*child_min_w) + i64::from(min_w));
                 }
             }
         }
@@ -1906,14 +1988,14 @@ impl LayoutSolver {
                 (flags & (LAYOUT_NO_SELECT | LAYOUT_TEXT_INPUT)) != 0 || parent_no_select;
 
             let parent_clip = if i == 0 {
-                self.scratch[0].x = view_rect.min_x as i64;
-                self.scratch[0].y = view_rect.min_y as i64;
+                self.scratch[0].x = view_rect.min_x.clamp(-MAX_PX, MAX_PX);
+                self.scratch[0].y = view_rect.min_y.clamp(-MAX_PX, MAX_PX);
                 view_rect
             } else {
                 let p = elem.parent_idx as usize;
                 let p_elem = self.frame.elements[p];
                 let p_flags = p_elem.layout_flags;
-                let p_gap = p_elem.gap as i64;
+                let p_gap = i32::from(p_elem.gap);
                 let p_is_row = (p_flags & LAYOUT_ROW) != 0;
                 let p_is_wrap = (p_flags & LAYOUT_WRAP) != 0;
                 let p_align_cross = (p_flags & ALIGN_CENTER_CROSS) != 0;
@@ -1922,8 +2004,8 @@ impl LayoutSolver {
                 let ch = self.scratch[i].h;
 
                 if (flags & LAYOUT_OVERLAY) != 0 {
-                    let p_inner_x = self.scratch[p].x + (p_elem.padding[3] as i64);
-                    let p_inner_y = self.scratch[p].y + (p_elem.padding[0] as i64);
+                    let p_inner_x = self.scratch[p].x + i32::from(p_elem.padding[3]);
+                    let p_inner_y = self.scratch[p].y + i32::from(p_elem.padding[0]);
                     let free_w = (self.scratch[p].inner_w - cw).max(0);
                     let free_h = (self.scratch[p].inner_h - ch).max(0);
                     let anchor_x = if (flags & ANCHOR_CENTER_X) != 0 {
@@ -1940,8 +2022,8 @@ impl LayoutSolver {
                     } else {
                         0
                     };
-                    self.scratch[i].x = p_inner_x + anchor_x;
-                    self.scratch[i].y = p_inner_y + anchor_y;
+                    self.scratch[i].x = (p_inner_x + anchor_x).min(MAX_PX);
+                    self.scratch[i].y = (p_inner_y + anchor_y).min(MAX_PX);
                 } else if p_is_row && p_is_wrap && (p_flags & LAYOUT_MASONRY) != 0 {
                     // @INVARIANT The cursor step of the masonry parent placed this child, because the parent comes first in index order
                 } else if p_is_row && p_is_wrap {
@@ -1949,21 +2031,25 @@ impl LayoutSolver {
                     let is_first_line = child == self.intrinsic[p].first_child;
                     if is_first_line || child == self.scratch[p].next_line_start {
                         let p_inner_w = self.scratch[p].inner_w;
-                        let line = self.measure_wrap_line(child, p_inner_w, p_gap);
+                        let line =
+                            self.measure_wrap_line(child, i64::from(p_inner_w), i64::from(p_gap));
                         if !is_first_line {
-                            self.scratch[p].cursor_y += self.scratch[p].line_max_h + p_gap;
+                            let cursor_y =
+                                self.scratch[p].cursor_y + self.scratch[p].line_max_h + p_gap;
+                            self.scratch[p].cursor_y = cursor_y.min(MAX_PX);
                         }
                         let center_x = if (p_flags & ALIGN_CENTER_MAIN) != 0 {
-                            (p_inner_w - line.w).max(0) / 2
+                            (i64::from(p_inner_w) - line.w).max(0) as i32 / 2
                         } else {
                             0
                         };
-                        self.scratch[p].cursor_x =
-                            self.scratch[p].x + (p_elem.padding[3] as i64) + center_x;
-                        self.scratch[p].line_max_h = line.h;
+                        let p_inner_x = self.scratch[p].x + i32::from(p_elem.padding[3]);
+                        self.scratch[p].cursor_x = (p_inner_x + center_x).min(MAX_PX);
+                        // The height of a line is the tallest stored height in it
+                        self.scratch[p].line_max_h = line.h as i32;
                         self.scratch[p].next_line_start = line.next_line_start;
                     } else {
-                        self.scratch[p].cursor_x += p_gap;
+                        self.scratch[p].cursor_x = (self.scratch[p].cursor_x + p_gap).min(MAX_PX);
                     }
                     let cross_off = if p_align_cross {
                         (self.scratch[p].line_max_h - ch).max(0) / 2
@@ -1972,7 +2058,7 @@ impl LayoutSolver {
                     };
                     self.scratch[i].x = self.scratch[p].cursor_x;
                     self.scratch[i].y = self.scratch[p].cursor_y + cross_off;
-                    self.scratch[p].cursor_x += cw;
+                    self.scratch[p].cursor_x = (self.scratch[p].cursor_x + cw).min(MAX_PX);
                 } else if p_is_row {
                     let cross_off = if p_align_cross {
                         (self.scratch[p].inner_h - ch).max(0) / 2
@@ -1981,7 +2067,7 @@ impl LayoutSolver {
                     };
                     self.scratch[i].x = self.scratch[p].cursor_x;
                     self.scratch[i].y = self.scratch[p].cursor_y + cross_off;
-                    self.scratch[p].cursor_x += cw + p_gap;
+                    self.scratch[p].cursor_x = (self.scratch[p].cursor_x + cw + p_gap).min(MAX_PX);
                 } else {
                     let cross_off = if p_align_cross {
                         (self.scratch[p].inner_w - cw).max(0) / 2
@@ -1990,16 +2076,16 @@ impl LayoutSolver {
                     };
                     self.scratch[i].x = self.scratch[p].cursor_x + cross_off;
                     self.scratch[i].y = self.scratch[p].cursor_y;
-                    self.scratch[p].cursor_y += ch + p_gap;
+                    self.scratch[p].cursor_y = (self.scratch[p].cursor_y + ch + p_gap).min(MAX_PX);
                 }
 
                 self.calculate_content_clip(p)
             };
 
-            let mut start_x = self.scratch[i].x + (elem.padding[3] as i64);
-            let mut start_y = self.scratch[i].y + (elem.padding[0] as i64);
+            let mut start_x = self.scratch[i].x + i32::from(elem.padding[3]);
+            let mut start_y = self.scratch[i].y + i32::from(elem.padding[0]);
             if i == 0 {
-                start_y -= scroll_y as i64;
+                start_y -= scroll_y;
             }
 
             let is_row = (flags & LAYOUT_ROW) != 0;
@@ -2012,21 +2098,21 @@ impl LayoutSolver {
                     start_y += self.scratch[i].remaining_free_h / 2;
                 }
             }
-            self.scratch[i].cursor_x = start_x;
-            self.scratch[i].cursor_y = start_y;
+            self.scratch[i].cursor_x = start_x.min(MAX_PX);
+            self.scratch[i].cursor_y = start_y.min(MAX_PX);
             if is_row && is_wrap && (flags & LAYOUT_MASONRY) != 0 {
-                self.place_masonry_children(i, start_x, start_y);
+                self.place_masonry_children(i, i64::from(start_x), i64::from(start_y));
             }
 
             let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[i];
             // @INVARIANT The box of an element clips against the clip of its parent, so a drop shadow reaches past the box, while the glyphs, the children and the hit test of the element clip against its `clip_rect`
-            let self_clip = parent_clip.intersect(ClipRect::from_rect_i64(x, y, w, h));
+            let self_clip = parent_clip.intersect(ClipRect::from_rect(x, y, w, h));
             self.scratch[i].clip_rect = self_clip;
 
             // @INVARIANT The visible list holds every element whose box grown by its shadow meets the parent clip, which includes every element with a clip that is not empty, so emit and the hit tests find in it all they draw or hit
             if !self_clip.is_empty() || (elem.shadow_blur > 0 && w > 0 && h > 0) {
-                let shadow_pad = (elem.shadow_blur as i64) * 2;
-                let shadow_box = ClipRect::from_rect_i64(
+                let shadow_pad = i32::from(elem.shadow_blur) * 2;
+                let shadow_box = ClipRect::from_rect(
                     x - shadow_pad,
                     y - shadow_pad,
                     w + shadow_pad * 2,
@@ -2179,9 +2265,16 @@ impl LayoutSolver {
                         let gy = baseline_y - (m.bearing_y as i64);
                         pen_x_26_6 += m.advance_26_6 as i64;
 
-                        if m.width > 0 && m.height > 0 {
-                            let glyph_box =
-                                ClipRect::from_rect_i64(gx, gy, m.width.into(), m.height.into());
+                        // @INVARIANT A glyph beside the clip of its text draws nothing, and a visible line crosses that clip, so the box of every glyph written lies near the clip and inside `i32`
+                        let is_beside_clip = gx >= i64::from(text_clip.max_x)
+                            || gx + i64::from(m.width) <= i64::from(text_clip.min_x);
+                        if m.width > 0 && m.height > 0 && !is_beside_clip {
+                            let glyph_box = ClipRect::from_rect(
+                                gx as i32,
+                                gy as i32,
+                                m.width.into(),
+                                m.height.into(),
+                            );
                             let glyph_kind = GpuPrimitive::pack_kind_and_offset(
                                 PRIM_KIND_GLYPH_GRAY,
                                 m.atlas_offset,
@@ -2234,8 +2327,8 @@ impl LayoutSolver {
             return 0;
         }
         let gap = self.frame.elements[parent].gap as i64;
-        let inner_w = self.scratch[parent].inner_w;
-        let stride = (self.scratch[first].w + gap).max(1);
+        let inner_w = i64::from(self.scratch[parent].inner_w);
+        let stride = (i64::from(self.scratch[first].w) + gap).max(1);
         let columns = ((inner_w + gap) / stride).clamp(1, MAX_MASONRY_COLS as i64);
         let offset_x = if (self.frame.elements[parent].layout_flags & ALIGN_CENTER_MAIN) != 0 {
             let used_columns = columns.min(i64::from(self.intrinsic[parent].child_count));
@@ -2243,15 +2336,17 @@ impl LayoutSolver {
         } else {
             0
         };
+        // The column heights stay `i64` because a tall masonry runs past `MAX_PX`, and only the position of each card is cut when it is stored
         let mut heights = [0i64; MAX_MASONRY_COLS];
         let mut child = first;
         while child != 0 {
             let column = (0..columns as usize)
                 .min_by_key(|&column| heights[column])
                 .unwrap_or(0);
-            self.scratch[child].x = origin_x + offset_x + column as i64 * stride;
-            self.scratch[child].y = origin_y + heights[column];
-            heights[column] += self.scratch[child].h + gap;
+            let x = origin_x + offset_x + column as i64 * stride;
+            self.scratch[child].x = x.min(MAX_PX.into()) as i32;
+            self.scratch[child].y = (origin_y + heights[column]).min(MAX_PX.into()) as i32;
+            heights[column] += i64::from(self.scratch[child].h) + gap;
             child = self.intrinsic[child].next_sibling as usize;
         }
         heights.into_iter().max().unwrap_or(0) - gap
@@ -2260,18 +2355,18 @@ impl LayoutSolver {
     fn measure_wrap_line(&self, line_start: u32, inner_w: i64, gap: i64) -> WrapLine {
         let first = &self.scratch[line_start as usize];
         let mut line = WrapLine {
-            w: first.w,
-            h: first.h,
+            w: i64::from(first.w),
+            h: i64::from(first.h),
             next_line_start: self.intrinsic[line_start as usize].next_sibling,
         };
         while line.next_line_start != 0 {
             let child_index = line.next_line_start as usize;
             let child = &self.scratch[child_index];
-            if line.w + gap + child.w > inner_w {
+            if line.w + gap + i64::from(child.w) > inner_w {
                 break;
             }
-            line.w += gap + child.w;
-            line.h = line.h.max(child.h);
+            line.w += gap + i64::from(child.w);
+            line.h = line.h.max(i64::from(child.h));
             line.next_line_start = self.intrinsic[child_index].next_sibling;
         }
         line
@@ -2411,9 +2506,9 @@ impl LayoutSolver {
         if (elem.layout_flags & LAYOUT_TEXT_INPUT) == 0 {
             return scratch.clip_rect;
         }
-        let inner_box = ClipRect::from_rect_i64(
-            scratch.x + i64::from(elem.padding[3]),
-            scratch.y + i64::from(elem.padding[0]),
+        let inner_box = ClipRect::from_rect(
+            scratch.x + i32::from(elem.padding[3]),
+            scratch.y + i32::from(elem.padding[0]),
             scratch.inner_w,
             scratch.inner_h,
         );
@@ -2429,6 +2524,7 @@ impl LayoutSolver {
     ) -> SolvedField {
         let elem = self.frame.elements[index];
         let scratch = self.scratch[index];
+        let [inner_w, inner_h] = [scratch.inner_w, scratch.inner_h].map(i64::from);
         let mut lines = mem::take(&mut self.field_lines);
         let text = self.get_element_text(index);
         let font_size = elem.font_size.max(1);
@@ -2440,7 +2536,7 @@ impl LayoutSolver {
         if (elem.layout_flags & LAYOUT_WRAP) == 0 {
             let caret_x = i64::from(measure_text_width(atlas, &text[..caret], font_size));
             let text_w = i64::from(measure_text_width(atlas, text, font_size));
-            let visible_w = (scratch.inner_w - CARET_WIDTH_PX).max(0);
+            let visible_w = (inner_w - CARET_WIDTH_PX).max(0);
             let mut scroll_x = i64::from(focus.scroll_x);
             if focus.follows_caret {
                 scroll_x = scroll_x.clamp(caret_x - visible_w, caret_x);
@@ -2452,7 +2548,7 @@ impl LayoutSolver {
         for_each_text_line(
             text,
             font_size,
-            Some(scratch.inner_w),
+            Some(inner_w),
             false,
             atlas,
             |line, _, offset| {
@@ -2469,11 +2565,9 @@ impl LayoutSolver {
         let caret_y = caret_line as i64 * line_h;
         let mut scroll_y = i64::from(focus.scroll_y);
         if focus.follows_caret {
-            scroll_y = scroll_y
-                .max(caret_y + line_h - scratch.inner_h)
-                .min(caret_y);
+            scroll_y = scroll_y.max(caret_y + line_h - inner_h).min(caret_y);
         }
-        solved.max_scroll_y = (lines.len() as i64 * line_h - scratch.inner_h).max(0);
+        solved.max_scroll_y = (lines.len() as i64 * line_h - inner_h).max(0);
         solved.scroll_y = scroll_y.clamp(0, solved.max_scroll_y);
         self.field_lines = lines;
         solved
@@ -2495,8 +2589,8 @@ impl LayoutSolver {
         let font_size = elem.font_size.max(1);
         let line_h = atlas.line_height(font_size) as i64;
         let ascent = atlas.ascent(font_size) as i64;
-        let inner_w = scratch.inner_w;
-        let inner_h = scratch.inner_h;
+        let inner_w = i64::from(scratch.inner_w);
+        let inner_h = i64::from(scratch.inner_h);
         let wrap_limit = ((flags & LAYOUT_WRAP) != 0).then_some(inner_w);
         let is_row = (flags & LAYOUT_ROW) != 0;
         let center_h = if is_row {
@@ -2524,8 +2618,9 @@ impl LayoutSolver {
             _ => 0,
         };
         let scroll_y = i64::from(root_scroll_y) + field.map_or(0, |field| field.scroll_y);
-        let text_origin_x = scratch.x + (elem.padding[3] as i64) - scroll_x;
-        let text_origin_y = scratch.y + (elem.padding[0] as i64) - scroll_y + base_y_offset;
+        let text_origin_x = i64::from(scratch.x) + (elem.padding[3] as i64) - scroll_x;
+        let text_origin_y =
+            i64::from(scratch.y) + (elem.padding[0] as i64) - scroll_y + base_y_offset;
 
         let mut line_idx = 0i64;
         for_each_text_line(
@@ -2728,10 +2823,11 @@ struct PlaceKey {
 }
 
 // @INVARIANT Pass 0 keeps the elements and the text of a frame inside the frame arena, so a count of children, an index and a count of lines all fit a `u32`. Root `0` has no parent and every child has an index above `0`, so `0` ends a list of children
+// @PERF Passes 2 to 4 read this node of every element in every solve, so its widths stay `i32` and an element takes 32 bytes. Widened to `i64` the node takes 40 bytes again
 #[derive(Copy, Clone, Default)]
 struct IntrinsicNode {
-    pref_w: i64,
-    used_child_w: i64,
+    pref_w: i32,
+    used_child_w: i32,
     child_count: u32,
     expand_w_count: u32,
     text_lines: u32,
@@ -2740,16 +2836,18 @@ struct IntrinsicNode {
     handed_out_child_count: u32,
 }
 
+// @PERF Pass 1 writes the maxima of every parent of a new frame, so they stay `i32` like the widths they come from and a parent takes 8 bytes
 #[derive(Copy, Clone, Default)]
 struct ChildWidthMaxima {
-    max_child_w: i64,
-    max_expand_extra: i64,
+    max_child_w: i32,
+    max_expand_extra: i32,
 }
 
+// The minimum widths stay `i32` like the preferred widths they are cut from. The sum over the children of a row stops at `MAX_PX`, and `hand_out_shrunk_widths` adds the exact room again
 #[derive(Copy, Clone, Default)]
 struct MinWidthNode {
-    min_w: i64,
-    child_min_w: i64,
+    min_w: i32,
+    child_min_w: i32,
 }
 
 #[derive(Copy, Clone)]
@@ -2871,10 +2969,10 @@ fn paint_fields(elem: &mut UiElement, fields: u32, block: &[u32]) {
 #[inline(always)]
 fn build_box_primitive(
     elem: UiElement,
-    x: i64,
-    y: i64,
-    w: i64,
-    h: i64,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
     parent_clip: ClipRect,
     kind: u32,
 ) -> GpuPrimitive {
@@ -3075,6 +3173,11 @@ fn calculate_permille_width(inner_w: i64, permille: u16) -> i64 {
 fn calculate_masonry_column_width(inner_w: i64, gap: i64, narrowest_w: i64) -> i64 {
     let columns = ((inner_w + gap) / (narrowest_w + gap)).clamp(1, MAX_MASONRY_COLS as i64);
     ((inner_w - (columns - 1) * gap) / columns).max(narrowest_w)
+}
+
+// The store of a cold helper, which computes a size in `i64` and writes it back into a table of the solver
+fn clamp_to_px(value: i64) -> i32 {
+    value.clamp(0, MAX_PX.into()) as i32
 }
 
 const fn clamp_to_i32(value: i64) -> i32 {

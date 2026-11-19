@@ -890,6 +890,58 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     assert_eq!(least, [[i32::from(u16::MAX); 2]; 6]);
 }
 
+// The running permille widths stay wide and only the stored width and position of a child are cut. Held in `i32` they stopped at `i32::MAX`, handed the children after it a width of 0 and wrapped their positions
+#[test]
+fn a_row_of_permille_children_past_i32_max_gives_every_child_its_share() {
+    let mut solver = LayoutSolver::new();
+    let atlas = DeterministicAtlas;
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().row(), |ui| {
+        for _ in 0..3_000 {
+            ui.node(Style::new().w_permille(1000).h(10));
+        }
+    });
+    let viewport = ClipRect::from_viewport(0, 0, 1_000_000, 600);
+    solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
+    assert!((1..=3_000).all(|index| solver.get_node_rect(index).w == 1_000_000));
+    let xs: Vec<i32> = (1..=3_000)
+        .map(|index| solver.get_node_rect(index).x)
+        .collect();
+    assert!(xs.is_sorted() && xs[2_999] > 1_000_000);
+}
+
+// The column heights of a masonry stay wide and a stored height or position is cut at the bound. Summed in `i32` they overflowed on a tall page and panicked or wrapped the cards below to negative positions
+#[test]
+fn a_masonry_whose_columns_pass_i32_max_places_its_first_cards_and_stops_the_rest_at_the_edge() {
+    let cards = 65_538;
+    let mut solver = LayoutSolver::new();
+    let atlas = DeterministicAtlas;
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().masonry().gap(1), |ui| {
+        for _ in 0..cards {
+            ui.node(Style::new().w(100).h(u16::MAX));
+        }
+    });
+    let viewport = ClipRect::from_viewport(0, 0, 202, 600);
+    let solved = solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
+    let stride = 101;
+    let step = i32::from(u16::MAX) + 1;
+    let first_cards = [1, 2, 3, 4].map(|index| {
+        let rect = solver.get_node_rect(index);
+        [rect.x, rect.y]
+    });
+    assert_eq!(
+        first_cards,
+        [[0, 0], [stride, 0], [0, step], [stride, step]]
+    );
+    let ys: Vec<i32> = (1..=cards)
+        .map(|index| solver.get_node_rect(index).y)
+        .collect();
+    assert!(ys.is_sorted() && solved.content_h >= ys[cards - 1] && ys[cards - 1] > step);
+}
+
 // Catches pixel loss in `LAYOUT_EXPAND_W` / `LAYOUT_EXPAND_H` when integer division has a
 // non-zero remainder (`100 / 3`) or an expanding child whose content takes more than an equal
 // share, and verifies cross-axis expand (`LAYOUT_EXPAND_W` in `LAYOUT_COL`).

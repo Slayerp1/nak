@@ -686,6 +686,15 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         .for_each(|picture| picture.parent_idx = 0);
     let mut bad_utf8 = [0; PASS0_DATA_BYTES];
     bad_utf8[32..36].fill(0xFF);
+    let mut split_char = [0; PASS0_DATA_BYTES];
+    split_char[32..34].copy_from_slice("é".as_bytes());
+    let split_texts = [
+        text(l.data_offset + 32, 1),
+        UiElement {
+            parent_idx: 0,
+            ..text(l.data_offset + 33, 1)
+        },
+    ];
     let mut long_text = [0; PASS0_DATA_BYTES];
     long_text[16..20].copy_from_slice(&9u32.to_le_bytes());
     let mut rows = vec![
@@ -744,6 +753,11 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         HostileImage::new(
             "invalid UTF-8",
             image(&frame(&[text(l.data_offset + 32, 4)], 0), bad_utf8),
+            ViewError::Layout(LayoutError::InvalidUtf8 { index: 0 }),
+        ),
+        HostileImage::new(
+            "two texts that are UTF-8 only together",
+            image(&frame(&split_texts, 0), split_char),
             ViewError::Layout(LayoutError::InvalidUtf8 { index: 0 }),
         ),
         row(

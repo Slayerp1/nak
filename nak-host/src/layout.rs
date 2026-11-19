@@ -359,11 +359,15 @@ pub struct CapturedFrame {
 impl CapturedFrame {
     /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags, every slice and every ext record, and copies the UTF-8 text, the RGBA pixels and the ext table into Host memory.
     pub fn capture_and_validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
-        let result = self.validate_pass0(arena);
+        let mut text_bytes = mem::take(&mut self.text_scratch).into_bytes();
+        let result = self.validate_pass0(arena, &mut text_bytes);
         if result.is_err() {
             cold_path();
             // @INVARIANT A text input names its element by index, so a failed frame keeps no record and a swap moves the records together with their elements
             self.clear();
+            text_bytes.clear();
+            // `validate_pass0` moves the text into `text_scratch` as its last step, so a failed frame hands its bytes back here, and once cleared they keep their allocation
+            self.text_scratch = String::from_utf8(text_bytes).unwrap_or_default();
         }
         result
     }
@@ -381,7 +385,11 @@ impl CapturedFrame {
         self.requested_focus = 0;
     }
 
-    fn validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
+    fn validate_pass0(
+        &mut self,
+        arena: &GuestArena,
+        text_bytes: &mut Vec<u8>,
+    ) -> Result<(), LayoutError> {
         self.text_inputs.clear();
         let ctx = arena.read_frame_context();
         let frame_bytes_used = ctx.frame_bytes_used;
@@ -400,7 +408,7 @@ impl CapturedFrame {
         let n = self.elements.len();
         self.snap_text_offsets.clear();
         self.snap_text_offsets.resize(n, 0);
-        self.text_scratch.clear();
+        text_bytes.clear();
         self.rgba_scratch.clear();
         self.ext_words.clear();
         // @SECURITY The ext table is copied once, so a guest sharing the Frame Arena cannot change a record between this check and the paint, and a table that is unaligned, too long or outside the readable tail counts as empty
@@ -413,6 +421,7 @@ impl CapturedFrame {
                 .extend(words.map(|word| u32::from_le_bytes(*word)));
         }
 
+        let mut has_invalid_text = false;
         for i in 0..n {
             let elem = self.elements[i];
 
@@ -499,24 +508,26 @@ impl CapturedFrame {
             };
 
             // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of text, so a `.nak` that aliases 10,000 elements onto one multi-MB string cannot turn Passes 1, 3 and 4 into gigabytes of glyph work
-            if self.text_scratch.len() + raw.len() > (MAX_FRAME_ARENA_SIZE as usize) {
+            if text_bytes.len() + raw.len() > (MAX_FRAME_ARENA_SIZE as usize) {
                 cold_path();
                 return Err(LayoutError::TextScratchOverflow);
             }
-            let Ok(text) = core::str::from_utf8(raw) else {
-                cold_path();
-                return Err(LayoutError::InvalidUtf8 { index: i });
-            };
-            let start = self.text_scratch.len();
+            let start = text_bytes.len();
             self.snap_text_offsets[i] = start as u32;
-            // A field of one line drops the line breaks its guest wrote, like an input of a browser, so its text and its copy stay on one line
+            text_bytes.extend_from_slice(raw);
+            // @SECURITY One check after the loop covers the whole buffer, and a text that starts on a continuation byte passes it when the text before it ends with the start of that character. The flag rejects such a text, so every text starts and ends on a character boundary, which the slices of `get_element_text` need
+            has_invalid_text |= text_bytes
+                .get(start)
+                .is_some_and(|byte| (byte & 0xC0) == 0x80);
+            // A field of one line drops the line breaks its guest wrote, like an input of a browser, so its text and its copy stay on one line. The check comes first, so a character that a line break cuts fails the frame
             if (elem.layout_flags & (LAYOUT_TEXT_INPUT | LAYOUT_WRAP)) == LAYOUT_TEXT_INPUT {
-                let one_line = text.chars().filter(|ch| !matches!(ch, '\n' | '\r'));
-                self.text_scratch.extend(one_line);
-            } else {
-                self.text_scratch.push_str(text);
+                if str::from_utf8(&text_bytes[start..]).is_ok() {
+                    remove_line_breaks(text_bytes, start);
+                } else {
+                    has_invalid_text = true;
+                }
             }
-            self.elements[i].text_len = (self.text_scratch.len() - start) as u32;
+            self.elements[i].text_len = (text_bytes.len() - start) as u32;
         }
 
         // @INVARIANT The Host finds the text input with focus by its id, so two fields of one frame never share an id
@@ -538,7 +549,20 @@ impl CapturedFrame {
             .iter()
             .find(|input| input.id == ctx.requested_focus)
             .map_or(0, |input| input.id);
-        Ok(())
+        // @PERF One check over the text of the whole frame. A check per text made Pass 0 of the 10,000 card dashboard 15 % slower
+        match String::from_utf8(mem::take(text_bytes)) {
+            Ok(text) if !has_invalid_text => {
+                self.text_scratch = text;
+                Ok(())
+            }
+            checked => {
+                cold_path();
+                *text_bytes = checked.map_or_else(|error| error.into_bytes(), String::into_bytes);
+                Err(LayoutError::InvalidUtf8 {
+                    index: self.find_invalid_text(text_bytes),
+                })
+            }
+        }
     }
 
     // @PERF Stays out of line so the Pass 0 loop keeps its size for the elements that hold no pixels. Inlined, Pass 0 of 100,000 elements with no RGBA buffer measured 11 % slower
@@ -552,6 +576,19 @@ impl CapturedFrame {
         self.snap_text_offsets[index] = self.rgba_scratch.len() as u32;
         self.rgba_scratch.extend_from_slice(pixels);
         Ok(())
+    }
+
+    // The offset of a picture points into the pixels, so a picture stays out of the walk
+    #[cold]
+    #[inline(never)]
+    fn find_invalid_text(&self, text_bytes: &[u8]) -> usize {
+        let is_invalid = |(elem, &start): (&UiElement, &u32)| {
+            let range = start as usize..start as usize + elem.text_len as usize;
+            (elem.layout_flags & LAYOUT_RGBA_BUFFER) == 0
+                && str::from_utf8(&text_bytes[range]).is_err()
+        };
+        let mut texts = self.elements.iter().zip(&self.snap_text_offsets);
+        texts.position(is_invalid).unwrap_or_default()
     }
 }
 
@@ -2941,6 +2978,16 @@ fn read_text_input<'a>(arena: &GuestArena<'a>, elem: &UiElement) -> Option<&'a [
     let field = arena.slice_persistent(elem.text_offset, field_bytes)?;
     let (header, bytes) = field.split_first_chunk::<TEXT_INPUT_HEADER_BYTES>()?;
     bytes.get(..u32::from_le_bytes(*header) as usize)
+}
+
+fn remove_line_breaks(text_bytes: &mut Vec<u8>, start: usize) {
+    let mut end = start;
+    for at in start..text_bytes.len() {
+        let byte = text_bytes[at];
+        text_bytes[end] = byte;
+        end += usize::from(!matches!(byte, b'\n' | b'\r'));
+    }
+    text_bytes.truncate(end);
 }
 
 // @INVARIANT A picture keeps its bg_color, which holds the size of its pixels

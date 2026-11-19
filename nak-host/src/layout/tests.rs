@@ -744,6 +744,97 @@ fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_e
     assert_eq!(kept, [3, 0]);
 }
 
+// Catches a Pass 0 that accepts a frame whose last text ends inside a character, that drops the line breaks of a field of one line before its check so the character they cut joins again, that names an element other than the first text that is not UTF-8 by itself, that reads the pixels of a picture as text while it looks for that element, or that rejects texts and fields with characters of two to four bytes.
+#[test]
+fn pass0_names_the_first_text_that_is_not_utf8_by_itself() {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let pieces: [&[u8]; 6] = [
+        b"ab",
+        &[0x80, b'c'],
+        &[b'a', 0xFF, b'b'],
+        &[0xE2, 0x82],
+        "é€😀".as_bytes(),
+        &[0xFF],
+    ];
+    for (k, piece) in pieces.iter().enumerate() {
+        let start = (layout.heap_offset as usize) + 16 * k;
+        arena.as_bytes_mut()[start..start + piece.len()].copy_from_slice(piece);
+    }
+    let split_field_offset = layout.heap_offset + 256;
+    let field_offset = split_field_offset + 16;
+    arena.write_text_input(split_field_offset, 3, &[0xC3, b'\n', 0xA9]);
+    arena.write_text_input(field_offset, 5, "x\r\né".as_bytes());
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..Default::default()
+    };
+    let text = |k: usize| UiElement {
+        parent_idx: 0,
+        text_offset: layout.heap_offset + 16 * k as u32,
+        text_len: pieces[k].len() as u32,
+        ..Default::default()
+    };
+    let field = |text_offset: u32| UiElement {
+        id: FIELD,
+        parent_idx: 0,
+        layout_flags: LAYOUT_TEXT_INPUT,
+        text_offset,
+        text_len: 8,
+        ..Default::default()
+    };
+    let picture = UiElement {
+        parent_idx: 0,
+        layout_flags: LAYOUT_RGBA_BUFFER,
+        bg_color: 1 | (1 << 16),
+        text_offset: layout.rodata_offset,
+        text_len: 4,
+        ..Default::default()
+    };
+    let mut solver = LayoutSolver::new();
+    let rejected = [
+        (
+            "a continuation byte at the start",
+            vec![text(0), text(1)],
+            2,
+        ),
+        (
+            "a bad byte in the middle",
+            vec![text(0), text(2), text(0)],
+            2,
+        ),
+        (
+            "the last text cut in a character",
+            vec![text(0), text(3)],
+            2,
+        ),
+        (
+            "a bad text before a bad field",
+            vec![text(5), field(split_field_offset)],
+            1,
+        ),
+        (
+            "a line break that cuts a character",
+            vec![text(0), field(split_field_offset)],
+            2,
+        ),
+        (
+            "a picture between two texts",
+            vec![text(4), picture, text(5)],
+            3,
+        ),
+    ];
+    for (name, children, index) in rejected {
+        let elements = [&[root][..], &children].concat();
+        let result = arena.capture(&mut solver, &elements, 0);
+        assert_eq!(result, Err(LayoutError::InvalidUtf8 { index }), "{name}");
+    }
+    let elements = [root, text(4), picture, text(0), field(field_offset)];
+    assert_eq!(arena.capture(&mut solver, &elements, 0), Ok(()));
+    let texts = [1, 3, 4].map(|index| solver.get_element_text(index));
+    assert_eq!(texts, ["é€😀", "ab", "xé"]);
+}
+
 // Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields, nested rows of expanding children whose preferred width doubles per level past `i64`, the losses of a row of 100,000 shrinking children past `i64` (a panic in debug builds), the column of a fluid masonry card at the widest width and gap, size bounds at the `u16` extremes with the least above the most on both axes, which a `clamp` turns into a panic, and the same bounds on the expanding children of a wrap row whose gap and padding are at the extremes.
 #[test]
 fn passes_1_to_4_survive_u16_extremes_without_overflow() {

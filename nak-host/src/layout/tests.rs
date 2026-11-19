@@ -7,10 +7,13 @@ use super::*;
 use crate::atlas::{Atlas, PIXELS};
 use crate::measure::measure;
 use crate::sandbox::test_support::test_header;
-use nak_abi::{FRAME_ELEMENTS_OFFSET, NakHeader, SectionLayout};
+use nak_abi::{
+    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, ICON_PLUS,
+    NakHeader, SectionLayout,
+};
 use nak_ui::{
-    CHECKBOX_SIZE, DISABLED_ALPHA, IntoStyle, Paint, Style, Theme, Tone, Variant, id, item_id,
-    with_alpha,
+    BUTTON_HEIGHT, CHECKBOX_SIZE, DISABLED_ALPHA, ICON_FONT_SIZE, IntoStyle, Paint, Style, Theme,
+    Tone, Variant, id, item_id, with_alpha,
 };
 
 const MEASURED_FRAMES: u64 = 100;
@@ -2614,20 +2617,20 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
     assert_eq!(hover_bgs, expected);
 }
 
-// Catches a button or a toggle with an id of 0 that keeps the id 0 its ancestor owns, names a record, keeps the colors of the enabled control or fades another color, changes its size when it turns off, and a component with an id that changes with it.
+// Catches a button or a toggle with DISABLED_ID that names a record, keeps the colors of the enabled control or fades another color, changes its size when it turns off, and a component with an id that changes with it.
 #[test]
-fn a_component_with_an_id_of_0_is_disabled_in_the_faded_colors_of_its_state_at_its_enabled_size() {
+fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_its_enabled_size() {
     let fade = |color| with_alpha(color, DISABLED_ALPHA);
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col().gap(8).id(ROW), |ui| {
         for variant in [Variant::Primary, Variant::Secondary, Variant::Ghost] {
             ui.button(CARD_BUTTON, "go", variant);
-            ui.button(0, "go", variant);
+            ui.button(DISABLED_ID, "go", variant);
         }
         for on in [false, true] {
             ui.toggle(TOGGLE_ON, "Live", on);
-            ui.toggle(0, "Live", on);
+            ui.toggle(DISABLED_ID, "Live", on);
         }
     });
     solve_painted(&mut solver, NO_POINTER, 0);
@@ -2698,7 +2701,7 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
     ui.container(Style::new().col().pad(8), |ui| {
         let card = Style::new().row().pad(8).gap(8).bg(PAINT_REST_BG).id(CARD);
         ui.container(card.hover(lit).active(pressed), |ui| {
-            ui.button(0, "off", Variant::Secondary);
+            ui.button(DISABLED_ID, "off", Variant::Secondary);
             ui.text(Style::new().font(14).text_color(HOST_TEXT_COLOR), "beside");
         });
     });
@@ -2745,7 +2748,7 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
             ui.spacer();
             ui.checkbox(TOGGLE_ON, "Done", true);
         });
-        ui.checkbox(0, "Done", true);
+        ui.checkbox(DISABLED_ID, "Done", true);
     });
     let elements = solver.elements();
     let spacer_index = 4;
@@ -2798,6 +2801,48 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
     assert_eq!(solver.get_node_rect(spacer_index).w, 0);
 }
 
+// Catches an icon_button that ignores its variant, a button with an id of 0 that turns disabled and swallows its parent card click, and a Ui that lets DISABLED_ID answer as clicked, focused or hovered.
+#[test]
+fn icon_button_takes_its_variant_and_id_0_delegates_to_its_card_while_disabled_id_answers_false() {
+    let mut solver = LayoutSolver::new();
+    let frame = FrameContext {
+        hover_ids: [DISABLED_ID, 0, 0, 0, 0, 0],
+        clicked_id: DISABLED_ID,
+        focused_id: DISABLED_ID,
+        input_flags: FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED,
+        ..FrameContext::default()
+    };
+    let mut ui = Ui::new(&mut solver, &frame);
+    assert!(!ui.is_hovered(DISABLED_ID));
+    let disabled_response = ui.respond(DISABLED_ID);
+    assert!(!disabled_response.clicked && !disabled_response.focused);
+    ui.container(Style::new().col().gap(8), |ui| {
+        let card = Style::new().row().pad(8).gap(8).bg(PAINT_REST_BG).id(CARD);
+        ui.container(card.hover(Paint::new().bg(PAINT_HOVER_BG)), |ui| {
+            ui.button(0, "Open", Variant::Secondary);
+            ui.icon_button(CARD_BUTTON, ICON_PLUS, Variant::Secondary);
+        });
+    });
+    let theme = Theme::MOCHA;
+    let icon_index = find_element(&solver, CARD_BUTTON);
+    let icon_elem = solver.elements()[icon_index];
+    assert_eq!(icon_elem.font_size, ICON_FONT_SIZE);
+    assert_eq!(icon_elem.bg_color, theme.surface);
+    assert_eq!(icon_elem.border_color, theme.border);
+    solve_painted(&mut solver, NO_POINTER, 0);
+    let icon_rect = solver.get_node_rect(icon_index);
+    let square = i32::from(BUTTON_HEIGHT);
+    assert_eq!([icon_rect.w, icon_rect.h], [square, square]);
+    let [on_passive_button, _] = [2, icon_index].map(|index| calculate_center(&solver, index));
+    assert_eq!(
+        solver.hit_test(on_passive_button[0], on_passive_button[1]),
+        CARD
+    );
+    let hovered = solve_painted(&mut solver, on_passive_button, 0);
+    let card_rect = solver.get_node_rect(1);
+    assert_eq!(find_box(&hovered, card_rect).bg_color, PAINT_HOVER_BG);
+}
+
 // Catches a hover walk that tests only the element under the pointer for `DISABLED_ID`, so a control with an id inside a disabled container hands the id of the container to the guest as a hover and lights the card past it.
 #[test]
 fn a_disabled_container_hides_itself_and_the_card_past_it_from_the_hover_of_a_control_inside_it() {
@@ -2807,7 +2852,7 @@ fn a_disabled_container_hides_itself_and_the_card_past_it_from_the_hover_of_a_co
     ui.container(Style::new().col().pad(8), |ui| {
         let card = Style::new().row().pad(8).bg(PAINT_REST_BG).id(CARD);
         ui.container(card.hover(lit), |ui| {
-            let off = ui.style_button(0, Variant::Ghost).h(60).pad(8);
+            let off = ui.style_button(DISABLED_ID, Variant::Ghost).h(60).pad(8);
             ui.container(off, |ui| {
                 ui.button(CARD_BUTTON, "on", Variant::Secondary);
             });

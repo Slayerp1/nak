@@ -4,7 +4,7 @@
 use nak_sdk::{
     FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS,
     ICON_RELOAD, ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, id,
-    item_id, nak_main, pick_icon_text,
+    item_id, nak_main,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -193,7 +193,7 @@ fn write_controls(ui: &mut Ui, app: &App) {
     ui.separator();
     ui.container(Style::new().row().gap(4), |ui| {
         for (index, icon) in ICONS.iter().enumerate() {
-            ui.icon_button(item_id(ICON_ID_NAME, index as u32), *icon);
+            ui.icon_button(item_id(ICON_ID_NAME, index as u32), *icon, Variant::Ghost);
         }
     });
     ui.separator();
@@ -268,11 +268,11 @@ fn write_telemetry(ui: &mut Ui, app: &mut App, tick: u32) {
     };
     ui.container(Style::new().row().expand_w().gap(24), |ui| {
         ui.container(Style::new().row().center_cross().gap(8), |ui| {
-            ui.button(LESS, pick_icon_text(ICON_MINUS), Variant::Secondary);
+            ui.icon_button(LESS, ICON_MINUS, Variant::Secondary);
             ui.container(Style::new().col().w(PROGRESS_WIDTH), |ui| {
                 ui.progress_bar(permille as u16, tone);
             });
-            ui.button(MORE, pick_icon_text(ICON_PLUS), Variant::Secondary);
+            ui.icon_button(MORE, ICON_PLUS, Variant::Secondary);
             let value = Style::new().font(16).text_color(theme.text);
             ui.text(value, (permille, " / ", PERMILLE_MAX));
             ui.toggle(ANIMATE, "Animate", animating);

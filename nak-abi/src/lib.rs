@@ -151,7 +151,7 @@ pub const FRAME_BUTTON_YES: u32 = 1 << 14;
 /// Held while Backspace is down.
 pub const FRAME_BUTTON_MENU_BACK: u32 = 1 << 15;
 
-/// The id `nak-ui` gives a disabled control. The Host returns it from its hit test like any id, paints no hover and no press for it, and hands it to no guest as `FrameContext::hover_id`, in `FrameContext::hover_ids` or as `FrameContext::clicked_id`.
+/// The id of a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `selectable_pill`, `toggle` or `checkbox` draws it disabled, and the Host paints no hover and no press for it and hands it to no guest as `FrameContext::hover_id`, in `FrameContext::hover_ids` or as `FrameContext::clicked_id`.
 pub const DISABLED_ID: u64 = u64::MAX;
 
 pub const LAYOUT_ROW: u32 = 1 << 0;

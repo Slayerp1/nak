@@ -8,8 +8,8 @@ use crate::atlas::BakedAtlas;
 use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
 use crate::view::{BarReveal, Guest, View};
 use nak_abi::{
-    ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
-    ICON_SETTINGS, ICON_SPLIT,
+    DISABLED_ID, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_PLUS,
+    ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT,
 };
 use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ICON_FONT_SIZE, PILL_FONT_SIZE,
@@ -95,7 +95,7 @@ pub(super) fn write_window_bar(
     let bar = BAR_STYLE.bg(theme.bg).id(BAR);
     ui.container(bar, |ui| {
         ui.container(Style::new(), |ui| {
-            ui.icon_button(MENU, ICON_MENU);
+            ui.icon_button(MENU, ICON_MENU, Variant::Ghost);
             if has_settings_warning {
                 write_warning_dot(ui, Style::new().overlay().anchor_right().pad(BAR_DOT_INSET));
             }
@@ -122,19 +122,28 @@ pub(super) fn write_window_bar(
                 );
             }
         });
-        ui.icon_button(NEW_TAB, ICON_PLUS);
+        ui.icon_button(NEW_TAB, ICON_PLUS, Variant::Ghost);
         ui.spacer();
         if has_capture {
             ui.badge(CAPTURE_HINT, Tone::Info);
         }
         let view_count = tabs[active].views.len();
         ui.icon_button(
-            if view_count < MAX_VIEWS { NEW_VIEW } else { 0 },
+            if view_count < MAX_VIEWS {
+                NEW_VIEW
+            } else {
+                DISABLED_ID
+            },
             ICON_NEW_VIEW,
+            Variant::Ghost,
         );
         let has_layouts = (2..MAX_VIEWS).contains(&view_count);
-        ui.icon_button(if has_layouts { SPLIT } else { 0 }, ICON_SPLIT);
-        ui.icon_button(DEVTOOLS, ICON_DEVTOOLS);
+        ui.icon_button(
+            if has_layouts { SPLIT } else { DISABLED_ID },
+            ICON_SPLIT,
+            Variant::Ghost,
+        );
+        ui.icon_button(DEVTOOLS, ICON_DEVTOOLS, Variant::Ghost);
     });
 }
 
@@ -423,7 +432,7 @@ fn write_cell(
         ui.container(banners, |ui| {
             if let Some(text) = open_error {
                 ui.banner(Tone::Danger, text, |ui| {
-                    ui.icon_button(DISMISS_OPEN_ERROR, ICON_CLOSE);
+                    ui.icon_button(DISMISS_OPEN_ERROR, ICON_CLOSE, Variant::Ghost);
                 });
             }
             if let Some(banner) = &banner {
@@ -451,7 +460,11 @@ fn write_view_bar(
     let bar = BAR_STYLE.bg(theme.bg).id(VIEW_BAR);
     let address = view.get_address();
     ui.container(bar, |ui| {
-        ui.icon_button(item_id(BAR_RELOAD_ID_NAME, index as u32), ICON_RELOAD);
+        ui.icon_button(
+            item_id(BAR_RELOAD_ID_NAME, index as u32),
+            ICON_RELOAD,
+            Variant::Ghost,
+        );
         let field = ui.style_text_field(item_id(ADDRESS_ID_NAME, index as u32));
         let field = if edited.is_some() {
             field.border(theme.primary, 1)
@@ -465,7 +478,11 @@ fn write_view_bar(
             ui.badge(&status, guest.pick_key_tone());
         }
         if is_closable {
-            ui.icon_button(item_id(VIEW_CLOSE_ID_NAME, index as u32), ICON_CLOSE);
+            ui.icon_button(
+                item_id(VIEW_CLOSE_ID_NAME, index as u32),
+                ICON_CLOSE,
+                Variant::Ghost,
+            );
         }
     });
 }

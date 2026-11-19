@@ -21,7 +21,7 @@
 //!
 //! # Ids and input
 //!
-//! An element takes presses and hover only with an id other than 0, made with `id`, `item_id` or `child_id`.
+//! An element takes presses and hover only with an id made with `id`, `item_id` or `child_id`, while 0 leaves it with its parent and `DISABLED_ID` disables it.
 //! Every builder returns the `Response` of its element, which reports the press, the focus and the edits of this frame.
 //! The Host paints a hover or pressed `Paint` by itself and calls `render` for a press, a redraw request or a change of a text field, so a frame that only reads its state costs no guest code between two inputs.
 //!
@@ -162,6 +162,7 @@ pub struct Ui<S> {
 impl<S: ElementSink> Ui<S> {
     /// Starts a frame that writes into `sink` and answers from the input of `frame`. `nak_sdk` calls it before `render`, so a guest never does.
     pub fn new(sink: S, frame: &FrameContext) -> Self {
+        let clear_disabled = |id| if id == DISABLED_ID { 0 } else { id };
         let theme = &Theme::MOCHA;
         Self {
             theme,
@@ -173,9 +174,9 @@ impl<S: ElementSink> Ui<S> {
             redraw_at_us: 0,
             capture_requested: false,
             hover_wake_requested: false,
-            hover_ids: frame.hover_ids,
-            clicked_id: frame.clicked_id,
-            focused_id: frame.focused_id,
+            hover_ids: frame.hover_ids.map(clear_disabled),
+            clicked_id: clear_disabled(frame.clicked_id),
+            focused_id: clear_disabled(frame.focused_id),
             input_flags: frame.input_flags,
             requested_focus: 0,
             component_paints: [0; COMPONENT_PAINTS],
@@ -273,16 +274,16 @@ impl<S: ElementSink> Ui<S> {
         Style { element, ext: () }.ext(ext_idx)
     }
 
-    /// Writes a button `BUTTON_HEIGHT` pixels tall with `label` at `BUTTON_FONT_SIZE` pixels in the colors of `variant`. An `id` of 0 writes a disabled button. `label` is any `TextSource`, as in `text`.
+    /// Writes a button `BUTTON_HEIGHT` pixels tall with `label` at `BUTTON_FONT_SIZE` pixels in the colors of `variant`. Passing `DISABLED_ID` as `id` writes a disabled button. `label` is any `TextSource`, as in `text`.
     pub fn button(&mut self, id: u64, label: impl TextSource, variant: Variant) -> Response {
         let style = self.style_button(id, variant);
         self.text(style, label)
     }
 
-    /// Writes a square ghost button with the `ICON_*` character `icon`. Any other character writes an empty button.
-    /// An `id` of 0 writes a disabled button, as in `style_button`.
-    pub fn icon_button(&mut self, id: u64, icon: char) -> Response {
-        let style = self.style_icon_button(id);
+    /// Writes a square button in the colors of `variant` with the `ICON_*` character `icon` at `ICON_FONT_SIZE` pixels. Any other character writes an empty button.
+    /// Passing `DISABLED_ID` as `id` writes a disabled button, as in `style_button`.
+    pub fn icon_button(&mut self, id: u64, icon: char, variant: Variant) -> Response {
+        let style = self.style_icon_button(id, variant);
         self.text(style, pick_icon_text(icon))
     }
 
@@ -363,7 +364,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a text input over `buffer` with a style from `style_text_field` or `style_text_area`, which the Host edits between two frames, with `placeholder` shown while the buffer is empty and the field has no focus.
-    /// The field needs an `id` other than 0 that no other field of the frame has. The Host refuses a frame that breaks this, so a text input has no disabled form.
+    /// The field needs an `id` other than 0 and `DISABLED_ID` that no other field of the frame has. The Host refuses a frame that breaks this, so a text input has no disabled form.
     /// In a guest `buffer` is a `&'static TextBuffer` of `nak_sdk`. A buffer outside `.data`, `.bss` and the heap fails the frame with `InvalidTextInput`.
     /// A style without `wrap` keeps the text on one line, and the Host drops the line breaks of its buffer from what it draws.
     /// The `Response` reports the focus of the field, an edit by the Host and an Enter since the previous `render()`.
@@ -448,7 +449,7 @@ impl<S: ElementSink> Ui<S> {
         })
     }
 
-    /// Writes a switch, on when `on`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips its state on `clicked`. An `id` of 0 writes a disabled toggle.
+    /// Writes a switch, on when `on`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips its state on `clicked`. Passing `DISABLED_ID` as `id` writes a disabled toggle.
     /// The switch is `TOGGLE_WIDTH` by `TOGGLE_HEIGHT` pixels, and an empty `label` writes the switch with nothing beside it.
     /// Over an enabled toggle the Host shows the `Pointer` and paints the switch in its hover color, and in its pressed color while the row is pressed.
     pub fn toggle(&mut self, id: u64, label: impl TextSource, on: bool) -> Response {
@@ -456,14 +457,14 @@ impl<S: ElementSink> Ui<S> {
         self.write_toggle(id, label, on)
     }
 
-    /// Writes a box `CHECKBOX_SIZE` pixels square, filled and with a check mark when `checked`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips its state on `clicked`. An `id` of 0 writes a disabled checkbox.
+    /// Writes a box `CHECKBOX_SIZE` pixels square, filled and with a check mark when `checked`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips its state on `clicked`. Passing `DISABLED_ID` as `id` writes a disabled checkbox.
     /// The box takes the colors and the hover of the switch of `toggle`, and an empty `label` writes the box with nothing beside it.
     pub fn checkbox(&mut self, id: u64, label: impl TextSource, checked: bool) -> Response {
         let label = self.write_label(label);
         self.write_checkbox(id, label, checked)
     }
 
-    /// Writes one choice of a pill group, in the primary colors when `selected` and as a ghost button otherwise. The pills go inside a container with `style_pill_group`.
+    /// Writes one choice of a pill group, in the primary colors when `selected` and as a ghost button otherwise. Passing `DISABLED_ID` as `id` writes a disabled pill. The pills go inside a container with `style_pill_group`.
     pub fn selectable_pill(&mut self, id: u64, label: impl TextSource, selected: bool) -> Response {
         let style = self.style_selectable_pill(id, selected);
         self.text(style, label)
@@ -492,10 +493,10 @@ impl<S: ElementSink> Ui<S> {
     /// The `Style` of `button`, `BUTTON_HEIGHT` pixels tall with its text at `BUTTON_FONT_SIZE` pixels.
     /// For a button of another size, `let style = ui.style_button(id, variant).h(24).pad_xy(8, 0).font(12)` and then `ui.text(style, label)`.
     /// The Host paints the hover and the pressed `bg` of the variant, and `.hover(Paint::NONE)` and `.active(Paint::NONE)` remove them from a button with another `bg`.
-    /// An `id` of 0 gives a disabled button of the same size in the colors of its variant at `DISABLED_ALPHA`. The Host shows no hover, no pressed paint and no `Pointer` over it, and a press on it clicks nothing, the card around it included.
+    /// Passing `DISABLED_ID` gives a disabled button of the same size in the colors of its variant at `DISABLED_ALPHA`. The Host shows no hover, no pressed paint and no `Pointer` over it, and a press on it clicks nothing, the card around it included.
     pub fn style_button(&mut self, id: u64, variant: Variant) -> Style {
         let theme = self.theme;
-        if id == 0 {
+        if id == DISABLED_ID {
             return style_disabled_button(theme, variant);
         }
         let [rest_bg, hover_bg, active_bg] = match variant {
@@ -517,9 +518,9 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    /// The `Style` of `icon_button`, a ghost button as wide as it is tall with the font of an icon.
-    pub fn style_icon_button(&mut self, id: u64) -> Style {
-        self.style_button(id, Variant::Ghost)
+    /// The `Style` of `icon_button`, a button in the colors of `variant` as wide as it is tall with the font of an icon.
+    pub fn style_icon_button(&mut self, id: u64, variant: Variant) -> Style {
+        self.style_button(id, variant)
             .w(BUTTON_HEIGHT)
             .pad(0)
             .font(ICON_FONT_SIZE)
@@ -605,7 +606,7 @@ impl<S: ElementSink> Ui<S> {
         self.hover_wake_requested
     }
 
-    /// The `Response` of the element `id` in this frame, the one its builder returned. An `id` of 0 gets a `Response` with every flag false.
+    /// The `Response` of the element `id` in this frame, the one its builder returned. An `id` of 0 or `DISABLED_ID` gets a `Response` with every flag false.
     /// It reads the input the frame started with, so it answers the same at the top of `render`, before the element is written, as `ui.respond(FIELD).submitted` does for a text field.
     #[inline]
     pub fn respond(&self, id: u64) -> Response {
@@ -781,7 +782,7 @@ impl<S: ElementSink> Ui<S> {
     #[inline(always)]
     fn declare_switch_paint(&mut self, id: u64, on: bool) -> SwitchPaint {
         let theme = self.theme;
-        let (row_id, ext_idx, [fill, mark, label]) = if id == 0 {
+        let (row_id, ext_idx, [fill, mark, label]) = if id == DISABLED_ID {
             (DISABLED_ID, 0, pick_disabled_toggle_colors(theme, on))
         } else {
             let [fill, mark, hover_bg, active_bg] = pick_toggle_colors(theme, on);

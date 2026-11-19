@@ -7,7 +7,7 @@ use crate::os::associations::Registration;
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, SettingsAction, SettingsState};
-use nak_abi::{ICON_MINUS, ICON_PLUS, RELEASE_DATE};
+use nak_abi::{DISABLED_ID, ICON_MINUS, ICON_PLUS, RELEASE_DATE};
 use nak_ui::{Ext, Style, Tone, Ui, Variant, child_id, id, pick_icon_text};
 
 pub const ABOUT_SCHEME: &str = "about:";
@@ -685,7 +685,7 @@ fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
 }
 
 fn write_step_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, icon: char, is_enabled: bool) {
-    let id = if is_enabled { id } else { 0 };
+    let id = if is_enabled { id } else { DISABLED_ID };
     let style = ui
         .style_button(id, Variant::Ghost)
         .w(STEP_BUTTON_WIDTH)
@@ -697,7 +697,7 @@ fn write_step_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, icon: char, is_ena
 }
 
 fn write_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, label: &str, is_enabled: bool) {
-    let id = if is_enabled { id } else { 0 };
+    let id = if is_enabled { id } else { DISABLED_ID };
     let style = ui.style_button(id, Variant::Secondary);
     ui.text(style.font(BODY_FONT_PX), label);
 }
@@ -1097,7 +1097,7 @@ mod tests {
         for (&index, &variant) in disabled.iter().zip(variants) {
             let mut look_solver = LayoutSolver::new();
             let mut ui = look_solver.begin_host_frame(0, 0);
-            let look = ui.style_button(0, variant);
+            let look = ui.style_button(DISABLED_ID, variant);
             ui.element(look);
             let expected = read_look(look_solver.elements()[0]);
             assert_eq!(

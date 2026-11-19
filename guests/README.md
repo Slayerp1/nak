@@ -74,7 +74,7 @@ nak_main!(render, state: App = App { clicks: 0 }, frame_arena_size = 4 * MB, hea
 - The first element is the root. Only the root scrolls.
 - A `Style` sets the layout and the look, as in `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`.
 - Sizes are device pixels. Colors are `0xRRGGBBAA`.
-- An element takes presses only with an id other than 0. `id("save")` names one element, and `item_id("row", i)` the elements of a loop.
+- An element takes presses only with an id made with `id("save")` or `item_id("row", i)`. Passing `DISABLED_ID` disables a button, toggle or checkbox, while 0 leaves an element with its parent.
 - A builder returns a `Response` with `clicked`, `focused`, `edited` and `submitted`.
 - `ui.request_redraw()` asks for the next frame, for an animation.
 - `ui.request_redraw_at(frame.timestamp_us + 500_000)` asks for one frame half a second later.

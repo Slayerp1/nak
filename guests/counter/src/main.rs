@@ -1,9 +1,7 @@
 #![no_std]
 #![no_main]
 
-use nak_sdk::{
-    FrameContext, ICON_MINUS, ICON_PLUS, Style, Ui, Variant, id, nak_main, pick_icon_text,
-};
+use nak_sdk::{DISABLED_ID, FrameContext, ICON_MINUS, ICON_PLUS, Style, Ui, Variant, id, nak_main};
 
 const MINUS: u64 = id("minus");
 const PLUS: u64 = id("plus");
@@ -33,9 +31,9 @@ fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
             let number = Style::new().font(24).text_color(theme.text);
             ui.text(number, app.count);
             ui.container(Style::new().row().center_cross().gap(8), |ui| {
-                ui.button(MINUS, pick_icon_text(ICON_MINUS), Variant::Secondary);
-                ui.button(PLUS, pick_icon_text(ICON_PLUS), Variant::Primary);
-                let reset = if app.count == 0 { 0 } else { RESET };
+                ui.icon_button(MINUS, ICON_MINUS, Variant::Secondary);
+                ui.icon_button(PLUS, ICON_PLUS, Variant::Primary);
+                let reset = if app.count == 0 { DISABLED_ID } else { RESET };
                 ui.button(reset, "Reset", Variant::Ghost);
             });
             let line = Style::new().font(16).text_color(theme.text);

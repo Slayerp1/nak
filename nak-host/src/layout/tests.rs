@@ -320,6 +320,12 @@ fn write_rows_that_share_up_to_caps(ui: &mut Ui<&mut LayoutSolver>) {
         ui.node(expanding.max_w(200));
         ui.node(expanding.max_w(200));
     });
+    ui.container(Style::new().row(), |ui| {
+        ui.container(Style::new().col().expand_w().min_w(120), |ui| {
+            ui.node(Style::new().w(150).h(10));
+        });
+        ui.node(expanding.w(40));
+    });
 }
 
 fn write_row_in_deficit_with_a_least_width(ui: &mut Ui<&mut LayoutSolver>) {
@@ -2500,7 +2506,7 @@ fn an_element_takes_its_width_inside_its_bounds_and_its_least_wins_over_its_most
     assert_eq!(widths, [600, 200, 150, 50, 150, 500, 320, 300, 100, 180]);
 }
 
-// Catches a capped child that takes an equal share past its cap, a share that loses the pixels left or hands them to a child with no room, a least width left out of the basis, a row whose capped children leave the free width uncentered, a helper that leaves the count of its row above 0 or what it handed out in the free width, and a permille child that passes its `max_w` or leaves its uncut width out of the free width.
+// Catches a capped child that takes an equal share past its cap, a share that loses the pixels left or hands them to a child with no room, a least width left out of the basis, a row whose capped children leave the free width uncentered, a helper that leaves the count of its row above 0 or what it handed out in the free width, a permille child that passes its `max_w` or leaves its uncut width out of the free width, and a row with no width that measures the content of an expanding child past its `width` field where its basis is its `min_w`.
 #[test]
 fn a_row_hands_its_free_width_to_its_expanding_children_up_to_their_caps_exact_to_the_pixel() {
     let mut solver = LayoutSolver::new();
@@ -2509,7 +2515,7 @@ fn a_row_hands_its_free_width_to_its_expanding_children_up_to_their_caps_exact_t
     ui.container(Style::new().col(), write_rows_that_share_up_to_caps);
     let viewport = ClipRect::from_viewport(0, 0, 2100, 800);
     solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
-    let spans = [2, 3, 4, 6, 7, 8, 10, 11, 13, 14, 16, 17, 18].map(|index| {
+    let spans = [2, 3, 4, 6, 7, 8, 10, 11, 13, 14, 16, 17, 18, 20, 22].map(|index| {
         let rect = solver.get_node_rect(index);
         [rect.x, rect.w]
     });
@@ -2518,12 +2524,14 @@ fn a_row_hands_its_free_width_to_its_expanding_children_up_to_their_caps_exact_t
     let least_plus_share = [[0, 310], [310, 190]];
     let capped_and_centered = [[300, 200], [500, 200]];
     let permille_beside_them = [[225, 150], [375, 200], [575, 200]];
+    let row_with_no_width = [[0, 150], [150, 70]];
     let expected = [
         &search_in_the_middle[..],
         &pixel_left_on_the_first_with_room,
         &least_plus_share,
         &capped_and_centered,
         &permille_beside_them,
+        &row_with_no_width,
     ]
     .concat();
     assert_eq!(spans.to_vec(), expected);

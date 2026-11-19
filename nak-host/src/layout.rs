@@ -1232,7 +1232,7 @@ impl LayoutSolver {
             if (flags & LAYOUT_WIDTH_PERMILLE) == 0 {
                 pref = bounds.cut_width(pref);
             }
-            basis = calculate_basis(&self.frame.ext_words, &elem);
+            basis = bounds.calculate_basis(&elem);
         }
         self.intrinsic[i].pref_w = pref;
         self.intrinsic[i].text_lines = text.line_count;
@@ -1289,7 +1289,7 @@ impl LayoutSolver {
             return bounds.cut_width(calculate_permille_width(p_inner_w, elem.width));
         }
         if (flags & LAYOUT_EXPAND_W) != 0 {
-            let basis = calculate_basis(&self.frame.ext_words, &elem);
+            let basis = bounds.calculate_basis(&elem);
             let parent = &self.frame.elements[elem.parent_idx as usize];
             if (flags & LAYOUT_OVERLAY) == 0
                 && basis > 0
@@ -1304,6 +1304,12 @@ impl LayoutSolver {
             return pref_w.min(p_inner_w).max(bounds.min_w);
         }
         pref_w
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cut_width_to_bounds(&self, index: usize, w: i64) -> i64 {
+        read_size_bounds(&self.frame.ext_words, &self.frame.elements[index]).cut_width(w)
     }
 
     #[cold]
@@ -1340,8 +1346,7 @@ impl LayoutSolver {
                     self.scratch[0].w = viewport_w;
                 }
                 if (flags & LAYOUT_HOST_SIZED) != 0 {
-                    self.scratch[0].w =
-                        read_size_bounds(&self.frame.ext_words, &elem).cut_width(self.scratch[0].w);
+                    self.scratch[0].w = self.cut_width_to_bounds(0, self.scratch[0].w);
                 }
             } else {
                 let p = elem.parent_idx as usize;
@@ -1476,8 +1481,11 @@ impl LayoutSolver {
         self.content_h = clamp_to_i32(self.scratch[0].h);
         let root = self.frame.elements[0];
         if root.height == 0 || (root.layout_flags & LAYOUT_EXPAND_H) != 0 {
-            self.scratch[0].h =
-                read_size_bounds(&self.frame.ext_words, &root).cut_height(viewport_h);
+            let mut h = viewport_h;
+            if (root.layout_flags & LAYOUT_HOST_SIZED) != 0 {
+                h = self.cut_height_to_bounds(0, h);
+            }
+            self.scratch[0].h = h;
             self.calculate_inner_height(0);
         }
         // @INVARIANT Pass 1 lists every node with `LAYOUT_EXPAND_H` in descending order, so this walk from the end of the list reaches a parent before its expanding children, and a parent without the flag keeps the height Pass 3 gave it
@@ -1500,7 +1508,7 @@ impl LayoutSolver {
             } else if (flags & LAYOUT_OVERLAY) != 0 || (p_flags & LAYOUT_WRAP) == 0 {
                 let mut h = self.scratch[i].h.max(self.scratch[p].inner_h);
                 if (flags & LAYOUT_HOST_SIZED) != 0 {
-                    h = read_size_bounds(&self.frame.ext_words, &elem).cut_height(h);
+                    h = self.cut_height_to_bounds(i, h);
                 }
                 self.scratch[i].h = h;
             }
@@ -1573,7 +1581,7 @@ impl LayoutSolver {
                     return None;
                 }
                 let bounds = read_size_bounds(&solver.frame.ext_words, elem);
-                let basis = calculate_basis(&solver.frame.ext_words, elem);
+                let basis = bounds.calculate_basis(elem);
                 Some(if bounds.max_w == i64::MAX {
                     free
                 } else {
@@ -1581,7 +1589,8 @@ impl LayoutSolver {
                 })
             },
             |solver, child, share| {
-                let basis = calculate_basis(&solver.frame.ext_words, &solver.frame.elements[child]);
+                let elem = &solver.frame.elements[child];
+                let basis = read_size_bounds(&solver.frame.ext_words, elem).calculate_basis(elem);
                 solver.scratch[child].inner_w = basis + share;
             },
         );
@@ -1636,16 +1645,19 @@ impl LayoutSolver {
             fill
         };
         let mut level = 0;
+        let mut level_fill = 0;
         let mut highest = free;
         while level < highest {
             let probe = level + (highest - level + 1) / 2;
-            if calculate_fill(self, probe) <= i128::from(free) {
+            let fill = calculate_fill(self, probe);
+            if fill <= i128::from(free) {
                 level = probe;
+                level_fill = fill as i64;
             } else {
                 highest = probe - 1;
             }
         }
-        let mut left = free - calculate_fill(self, level) as i64;
+        let mut left = free - level_fill;
         let mut handed = 0;
         let mut child = self.intrinsic[parent].first_child as usize;
         while child != 0 {
@@ -1717,10 +1729,9 @@ impl LayoutSolver {
                 };
                 (self.min_widths[i].child_min_w + gaps + pad_h).min(pref_w)
             };
+            let bounds = read_size_bounds(&self.frame.ext_words, &elem);
             if (flags & (LAYOUT_HOST_SIZED | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_HOST_SIZED {
-                min_w = read_size_bounds(&self.frame.ext_words, &elem)
-                    .cut_width(min_w)
-                    .min(pref_w);
+                min_w = bounds.cut_width(min_w).min(pref_w);
             }
             self.min_widths[i].min_w = min_w;
             if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
@@ -1732,8 +1743,7 @@ impl LayoutSolver {
                     let child_min_w = &mut self.min_widths[p].child_min_w;
                     *child_min_w = (*child_min_w).max(min_w);
                 } else if is_expand_w {
-                    let basis = calculate_basis(&self.frame.ext_words, &elem);
-                    self.min_widths[p].child_min_w += basis;
+                    self.min_widths[p].child_min_w += bounds.calculate_basis(&elem);
                 } else {
                     self.min_widths[p].child_min_w += min_w;
                 }
@@ -2612,8 +2622,6 @@ struct SizeBounds {
 
 impl SizeBounds {
     // @SECURITY A guest can write `LAYOUT_HOST_SIZED` itself, on an element with no record or with a record that holds no sizing block, where the last 4 words of the record lie in a paint block or before the table. So the block is read only behind the mask of a record, which Pass 0 checked whole
-    #[cold]
-    #[inline(never)]
     fn read_sizing_block(ext_words: &[u32], ext_idx: usize) -> Self {
         let mask = if ext_idx == 0 {
             0
@@ -2646,6 +2654,10 @@ impl SizeBounds {
         h.min(self.max_h).max(self.min_h)
     }
 
+    fn calculate_basis(self, elem: &UiElement) -> i64 {
+        self.cut_width(i64::from(elem.width))
+    }
+
     fn has_width_bound(self) -> bool {
         self.min_w > 0 || self.max_w != i64::MAX
     }
@@ -2676,10 +2688,6 @@ fn read_size_bounds(ext_words: &[u32], elem: &UiElement) -> SizeBounds {
         return NO_SIZE_BOUNDS;
     }
     SizeBounds::read_sizing_block(ext_words, elem.get_ext_idx() as usize)
-}
-
-fn calculate_basis(ext_words: &[u32], elem: &UiElement) -> i64 {
-    read_size_bounds(ext_words, elem).cut_width(elem.width as i64)
 }
 
 // @SECURITY The header sits 4-byte aligned in .data + .bss or the heap, the sections that outlive the frame, a capacity near u32::MAX fails the checked sum, and only the first len bytes are returned

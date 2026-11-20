@@ -1,9 +1,12 @@
 //! Signed test images, a mini `rv32im` assembler and runs of one program on both engines, shared by the host tests.
 
+use std::env;
+use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::offset_of;
 
 use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha256};
 
 pub(crate) use super::interpreter::{A0, A7, EBREAK, ECALL, UNIMP};
 use super::interpreter::{
@@ -11,13 +14,15 @@ use super::interpreter::{
 };
 #[cfg(target_arch = "x86_64")]
 use super::jit::NativeCode;
-use super::{GuestFault, HEADER_BYTES, MmuSandbox, VerifiedNak, verify_nak};
+use super::{GuestFault, MmuSandbox, VerifiedNak, verify_nak};
 use nak_abi::{
     ABI_VERSION, FRAME_ELEMENTS_OFFSET, FrameContext, LAYOUT_TEXT_INPUT, NAK_MAGIC, NakHeader,
-    OS_PAGE_SIZE, SIGNED_HEADER_SIZE, SectionLayout, UiElement, signed_message_parts,
+    OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SectionLayout, UiElement,
 };
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
+pub(crate) const DOOM_IMAGE_VARIABLE: &str = "NAK_DOOM_IMAGE";
+const HEADER_BYTES: usize = size_of::<NakHeader>();
 const FIELD_STEPS_FLAG: i32 = 28;
 const FIELD_STEPS_TABLE: usize = 32;
 const STATIC_FIELD_BYTES: usize = 16;
@@ -113,11 +118,35 @@ pub(crate) fn test_header(code_size: u32, rodata_size: u32, data_size: u32) -> N
     }
 }
 
-/// Writes the signature over `signed_message_parts(image)` exactly as `nak-pack` does.
+/// Writes the signature over the signed message of `image` as `nak-pack` does, also for a header the Host rejects,
+/// as the owner of a hostile key would. The payload is the code, `.rodata` and `.data` the header names, cut at the end
+/// of a shorter image, and the bytes after it are the trailing TLV.
 pub(crate) fn resign(image: &mut [u8]) {
-    let message = signed_message_parts(image).concat();
+    let header: NakHeader = bytemuck::pod_read_unaligned(&image[..HEADER_BYTES]);
+    let sections = header.code_size as u64 + header.rodata_size as u64 + header.data_size as u64;
+    let rest = &image[HEADER_BYTES..];
+    let (payload, trailing_tlv) = rest.split_at(sections.min(rest.len() as u64) as usize);
+    let message = [
+        &SIG_DOMAIN[..],
+        &image[..SIGNED_HEADER_SIZE],
+        &Sha256::digest(payload)[..],
+        trailing_tlv,
+    ]
+    .concat();
     let signature = SigningKey::from_bytes(&TEST_KEY).sign(&message);
     image[SIGNED_HEADER_SIZE..HEADER_BYTES].copy_from_slice(&signature.to_bytes());
+}
+
+/// The image `NAK_DOOM_IMAGE` names, or `None` with a line on stdout when the variable is not set. A path that cannot be
+/// read fails the test, so a typo never turns a DOOM run into a skip.
+pub(crate) fn read_doom_image() -> Option<Vec<u8>> {
+    let Some(path) = env::var_os(DOOM_IMAGE_VARIABLE) else {
+        println!("{DOOM_IMAGE_VARIABLE} is not set, so the doom run is skipped");
+        return None;
+    };
+    let image = fs::read(&path)
+        .unwrap_or_else(|error| panic!("{DOOM_IMAGE_VARIABLE} names {}: {error}", path.display()));
+    Some(image)
 }
 
 pub(crate) fn signed_image(header: NakHeader, payload: &[u8]) -> Vec<u8> {

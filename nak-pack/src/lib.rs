@@ -1,15 +1,19 @@
-//! Packages an `rv32im` ELF32 binary into an Ed25519 signed `.nak` image and optional `.sym` symbol table.
+//! Packages an `rv32im` ELF32 binary into an Ed25519 signed `.nak` image with its title and description as signed
+//! TLV records, and an optional `.sym` symbol table.
 //! Rejects compressed or floating point instructions and checks every allocatable section VMA against `SectionLayout`.
 
 use std::fmt::Write as _;
 
 use bytemuck::{Pod, Zeroable};
 use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha256};
 
 use nak_abi::{
-    ABI_VERSION, ARENA_CODE_OFFSET, HeaderError, NAK_MAGIC, NakHeader, NakManifestSection,
-    OS_PAGE_SIZE, SIGNED_HEADER_SIZE, SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX, SYM_TAG_SIZE,
-    SectionLayout, signed_message_parts,
+    ABI_VERSION, ARENA_CODE_OFFSET, HeaderError, MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE,
+    MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_SIZE, SIG_DOMAIN,
+    SIGNED_HEADER_SIZE, SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX, SYM_TAG_SIZE, SectionLayout,
+    TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, parse_nak_envelope, read_padded_metadata,
+    validate_metadata_str,
 };
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -35,6 +39,13 @@ pub struct Symbol {
 pub struct Packed {
     pub image: Vec<u8>,
     pub symbols: Vec<Symbol>,
+}
+
+/// A title or a description given here replaces the one of the `.nak_manifest` of the ELF.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct PackOptions<'a> {
+    pub title: Option<&'a str>,
+    pub description: Option<&'a str>,
 }
 
 impl Packed {
@@ -65,6 +76,8 @@ pub enum PackError {
     ManifestSize(usize),
     DuplicateSection(&'static str),
     InvalidEntry(u32),
+    InvalidTitle(MetadataTextError),
+    InvalidDescription(MetadataTextError),
     Header(HeaderError),
     LayoutMismatch {
         section: &'static str,
@@ -75,11 +88,41 @@ pub enum PackError {
 
 /// The ELF must be linked with the `link.x` of `nak-sdk`, or the layout cross-check rejects it.
 pub fn pack(elf: &[u8], key: &[u8; 32]) -> Result<Packed, PackError> {
+    pack_with_options(elf, key, PackOptions::default())
+}
+
+/// Like `pack`, where a title or a description of `options` replaces the one of the `.nak_manifest`.
+pub fn pack_with_options(
+    elf: &[u8],
+    key: &[u8; 32],
+    options: PackOptions<'_>,
+) -> Result<Packed, PackError> {
     let guest = read_elf32(elf)?;
+    let title = read_padded_metadata(&guest.manifest.title).map_err(PackError::InvalidTitle)?;
+    let description =
+        read_padded_metadata(&guest.manifest.description).map_err(PackError::InvalidDescription)?;
+    let title = match options.title {
+        Some(text) => Some(
+            validate_metadata_str(text.as_bytes(), MAX_TITLE_SIZE)
+                .map_err(PackError::InvalidTitle)?,
+        ),
+        None => title,
+    };
+    let description = match options.description {
+        Some(text) => Some(
+            validate_metadata_str(text.as_bytes(), MAX_DESCRIPTION_SIZE)
+                .map_err(PackError::InvalidDescription)?,
+        ),
+        None => description,
+    };
     let signing_key = SigningKey::from_bytes(key);
     let header = build_header(&guest, signing_key.verifying_key().to_bytes())?;
+    let mut image = build_image(&header, &guest);
+    write_tlv_record(&mut image, TLV_TAG_TITLE, title);
+    write_tlv_record(&mut image, TLV_TAG_DESCRIPTION, description);
+    sign_image(&mut image, &signing_key);
     Ok(Packed {
-        image: build_image(&header, &guest, &signing_key),
+        image,
         symbols: guest.symbols,
     })
 }
@@ -297,25 +340,43 @@ fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32]) -> Result<NakHeader, Pac
     Ok(header)
 }
 
-fn build_image(header: &NakHeader, guest: &GuestElf<'_>, key: &SigningKey) -> Vec<u8> {
-    let text_end = size_of::<NakHeader>() + header.code_size as usize;
-    let rodata_end = text_end + header.rodata_size as usize;
-    let data_end = rodata_end + header.data_size as usize;
-    let mut image = Vec::with_capacity(data_end);
-    image.extend_from_slice(bytemuck::bytes_of(header));
-    image.extend_from_slice(guest.text.bytes);
-    image.resize(text_end, 0);
-    if let Some(rodata) = guest.rodata {
-        image.extend_from_slice(rodata.bytes);
+/// The header followed by `.text`, `.rodata` and `.data`, each padded with zeros to its size in the header.
+fn build_image(header: &NakHeader, guest: &GuestElf<'_>) -> Vec<u8> {
+    let sections = [
+        (Some(guest.text), header.code_size),
+        (guest.rodata, header.rodata_size),
+        (guest.data, header.data_size),
+    ];
+    let mut image = bytemuck::bytes_of(header).to_vec();
+    for (section, size) in sections {
+        let end = image.len() + size as usize;
+        image.extend_from_slice(section.map_or(&[], |section| section.bytes));
+        image.resize(end, 0);
     }
-    image.resize(rodata_end, 0);
-    if let Some(data) = guest.data {
-        image.extend_from_slice(data.bytes);
-    }
-    image.resize(data_end, 0);
-    let signature = key.sign(&signed_message_parts(&image).concat());
-    image[SIGNED_HEADER_SIZE..size_of::<NakHeader>()].copy_from_slice(&signature.to_bytes());
     image
+}
+
+fn write_tlv_record(image: &mut Vec<u8>, tag: u16, value: Option<&str>) {
+    if let Some(value) = value {
+        image.extend_from_slice(&tag.to_le_bytes());
+        image.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        image.extend_from_slice(value.as_bytes());
+    }
+}
+
+/// Signs `SIG_DOMAIN || image[0..96] || SHA-256(payload) || trailing TLV`, with the payload and the TLV records as
+/// `parse_nak_envelope` finds them.
+fn sign_image(image: &mut [u8], key: &SigningKey) {
+    let envelope = parse_nak_envelope(image).expect("an image nak-pack built parses");
+    let message = [
+        &SIG_DOMAIN[..],
+        &image[..SIGNED_HEADER_SIZE],
+        &Sha256::digest(envelope.payload)[..],
+        envelope.trailing_tlv,
+    ]
+    .concat();
+    let signature = key.sign(&message);
+    image[SIGNED_HEADER_SIZE..size_of::<NakHeader>()].copy_from_slice(&signature.to_bytes());
 }
 
 fn check_vma(section: &'static str, elf: u32, header: u32) -> Result<(), PackError> {
@@ -417,7 +478,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use nak_abi::MAX_HEAP_SIZE;
+    use nak_abi::{MAX_HEAP_SIZE, TLV_HEADER_SIZE};
 
     const TEST_KEY: [u8; 32] = [0x15; 32];
     const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
@@ -466,8 +527,8 @@ mod tests {
             (
                 "misaligned entry",
                 offset_of!(Elf32Ehdr, e_entry),
-                0x1002,
-                PackError::InvalidEntry(0x1002),
+                ARENA_CODE_OFFSET + 2,
+                PackError::InvalidEntry(ARENA_CODE_OFFSET + 2),
             ),
             (
                 ".rodata linked one page higher",
@@ -486,10 +547,10 @@ mod tests {
                 PackError::Header(HeaderError::InvalidHeapSize(MAX_HEAP_SIZE + OS_PAGE_SIZE)),
             ),
             (
-                "manifest of the old 12 byte size",
+                "manifest of the 36 byte size of ABI v1",
                 manifest + offset_of!(Elf32Shdr, sh_size),
-                12,
-                PackError::ManifestSize(12),
+                36,
+                PackError::ManifestSize(36),
             ),
             (
                 ".shstrtab renamed to .rodata",
@@ -507,6 +568,72 @@ mod tests {
             pack(&elf[..elf.len() / 2], &TEST_KEY).err(),
             Some(PackError::MalformedElf("section table")),
             "ELF cut to half its length"
+        );
+    }
+
+    // Catches a title or a description that misses the signed TLV records, an option that loses to the manifest, and a
+    // manifest field or an option that carries hidden bytes or a BiDi control into the image.
+    #[test]
+    fn the_title_and_the_description_of_the_manifest_or_the_options_become_signed_tlv_records() {
+        build_guests();
+        let elf = read_guest_elf("hello");
+        let manifest = read_u32(
+            &elf,
+            find_section_header(&elf, ".nak_manifest") + offset_of!(Elf32Shdr, sh_offset),
+        );
+        let title_at = manifest as usize + offset_of!(NakManifestSection, title);
+        let description_at = manifest as usize + offset_of!(NakManifestSection, description);
+        let mut titled = elf.clone();
+        titled[title_at..title_at + 5].copy_from_slice(b"Hello");
+        titled[description_at..description_at + 4].copy_from_slice(b"Demo");
+        let read_back = |elf: &[u8], options: PackOptions<'_>| {
+            let image = pack_with_options(elf, &TEST_KEY, options).unwrap().image;
+            let envelope = parse_nak_envelope(&image).unwrap();
+            let titles = envelope
+                .title
+                .map(str::to_owned)
+                .zip(envelope.description.map(str::to_owned));
+            (titles, envelope.trailing_tlv.len())
+        };
+        assert_eq!(
+            read_back(&elf, PackOptions::default()),
+            (None, 0),
+            "an ELF with no title"
+        );
+        let records = 2 * TLV_HEADER_SIZE + "Hello".len() + "Demo".len();
+        assert_eq!(
+            read_back(&titled, PackOptions::default()),
+            (Some(("Hello".to_owned(), "Demo".to_owned())), records),
+            "the title and the description of the manifest"
+        );
+        let options = PackOptions {
+            title: Some("Γεια"),
+            description: None,
+        };
+        let records = 2 * TLV_HEADER_SIZE + "Γεια".len() + "Demo".len();
+        assert_eq!(
+            read_back(&titled, options),
+            (Some(("Γεια".to_owned(), "Demo".to_owned())), records),
+            "an option over the title of the manifest"
+        );
+
+        let mut hidden = titled.clone();
+        hidden[title_at + 7] = b'x';
+        assert_eq!(
+            pack(&hidden, &TEST_KEY).err(),
+            Some(PackError::InvalidTitle(MetadataTextError::BytesAfterNul)),
+            "a byte after the zero that ends the title of the manifest"
+        );
+        let options = PackOptions {
+            title: None,
+            description: Some("left\u{202E}right"),
+        };
+        assert_eq!(
+            pack_with_options(&titled, &TEST_KEY, options).err(),
+            Some(PackError::InvalidDescription(
+                MetadataTextError::ForbiddenChar('\u{202E}')
+            )),
+            "a BiDi override in the description of the options"
         );
     }
 

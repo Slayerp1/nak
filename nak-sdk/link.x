@@ -2,13 +2,14 @@ ENTRY(nak_render)
 
 SECTIONS
 {
-  . = 0x1000;
+  . = 0x10000;
   .text : { *(.text .text.*) . = ALIGN(4); }
 
-  . = ALIGN(4096);
+  . = ALIGN(16384);
   .rodata : { *(.rodata .rodata.* .srodata .srodata.*) }
 
-  . = ALIGN(4096) + 0x1000;
+  . = ALIGN(16384) + 16384;
+  . = ALIGN(65536);
   .data : { *(.data .data.* .sdata .sdata.*) }
   .bss (NOLOAD) : { *(.bss .bss.* .sbss .sbss.*) *(COMMON) }
 

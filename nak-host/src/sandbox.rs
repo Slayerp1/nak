@@ -1,9 +1,13 @@
 //! Trust boundary around an untrusted `.nak` guest.
-//! Verifies the Ed25519 signature and `JALR` jump table before loading, reserves an isolated virtual address space with lower and upper guard pages, runs each call on the JIT where the host has it and on the interpreter otherwise under one exact instruction limit, installs the fault handler that turns a fault in native code into an exit, and exposes guest output through volatile reads on `GuestArena`.
+//! Verifies the Ed25519 signature and `JALR` jump table before loading, reserves an isolated virtual address space with
+//! lower and upper guard pages, runs each call on the JIT where the host has it and on the interpreter otherwise under one
+//! exact instruction limit, and installs the fault handler that turns a fault in native code into an exit.
+//! Guest output reaches the Host only as copies that `copy_from_guest` makes for `GuestArena`.
 
 use core::fmt;
 use core::hint::cold_path;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::io;
@@ -11,11 +15,14 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use ed25519_dalek::{Signature, VerifyingKey};
+use sha2::{Digest, Sha256};
 
 use interpreter::Cpu;
 use nak_abi::{
-    FRAME_ELEMENTS_OFFSET, FrameContext, HeaderError, NakHeader, OS_PAGE_SIZE, SectionLayout,
-    TEXT_INPUT_HEADER_SIZE, UiElement, signed_message_parts,
+    EnvelopeError, FRAME_ELEMENTS_OFFSET, FrameContext, MAX_DESCRIPTION_SIZE, MAX_EXT_WORDS,
+    MAX_TITLE_SIZE, NakEnvelope, OS_PAGE_SIZE, PAYLOAD_HASH_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
+    SIGNED_PREFIX_SIZE, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, UiElement,
+    parse_nak_envelope,
 };
 
 mod interpreter;
@@ -24,8 +31,6 @@ mod jit;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-const HEADER_BYTES: usize = size_of::<NakHeader>();
-
 /// Size of each of the Lower and Upper Guard Pages around the 4 GB Arena.
 // @SECURITY Covers the full signed 12-bit `rv32im` load/store immediate (`-2048 ..= +2047`), so the
 // JIT emits `base + imm` without bounds checks and still lands inside the reservation.
@@ -33,6 +38,15 @@ const GUARD_BYTES: usize = 64 * 1024;
 const ARENA_BYTES: usize = 1 << 32;
 const TOTAL_RESERVE_BYTES: usize = ARENA_BYTES + 2 * GUARD_BYTES;
 const _: () = assert!(usize::BITS == 64, "the 4 GB Arena requires a 64-bit host");
+const SIGNED_MESSAGE_STACK_SIZE: usize = 1024;
+/// The shortest copy that `copy_from_guest` hands to the AVX loads where the CPU has them.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const WIDE_COPY_MIN_BYTES: usize = 4096;
+const _: () = assert!(
+    SIGNED_PREFIX_SIZE + 2 * TLV_HEADER_SIZE + MAX_TITLE_SIZE + MAX_DESCRIPTION_SIZE
+        <= SIGNED_MESSAGE_STACK_SIZE,
+    "the signed message of an app with the longest title and description fits the stack buffer"
+);
 
 /// Return address the Host plants in `ra`; a guest `ret` to it ends the call.
 // @SECURITY: Never a valid code target (far above `.text`), so only `JALR` can reach it and only
@@ -50,64 +64,47 @@ static CRASH_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Load-time rejection reasons for an untrusted `.nak` image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NakVerifyError {
-    TooShort { len: usize },
-    Header(HeaderError),
-    LengthMismatch { expected: u64, actual: u64 },
+    Envelope(EnvelopeError),
     InvalidPubkey,
     BadSignature,
 }
 
-/// A `.nak` image whose header caps, exact payload length, and Ed25519 signature were verified.
-// @SECURITY: Fields are private so `verify_nak` is the only constructor of this type.
-#[rustfmt::skip]
+/// A `.nak` image whose envelope, header caps, TLV records and Ed25519 signature were verified.
+// @SECURITY The field is private, so `verify_nak` is the only constructor of this type.
 pub struct VerifiedNak<'a> {
-    layout    : SectionLayout,
-    #[cfg(target_arch = "x86_64")]
-    signature : [u8; 64],
-    code      : &'a [u8],
-    rodata    : &'a [u8],
-    data      : &'a [u8],
+    envelope: NakEnvelope<'a>,
 }
 
 /// Parses and verifies an untrusted `.nak` image straight from a network buffer of any alignment.
 pub fn verify_nak(bytes: &[u8]) -> Result<VerifiedNak<'_>, NakVerifyError> {
-    if bytes.len() < HEADER_BYTES {
-        return Err(NakVerifyError::TooShort { len: bytes.len() });
-    }
-    // @SECURITY: `pod_read_unaligned` copies out of the buffer; `bytemuck::from_bytes` would panic
-    // (remote DoS) because network buffers are not aligned to `NakHeader`'s `align(32)`.
-    let header: NakHeader = bytemuck::pod_read_unaligned(&bytes[..HEADER_BYTES]);
-    let layout = SectionLayout::from_header(&header).map_err(NakVerifyError::Header)?;
-
-    let code_end = HEADER_BYTES + header.code_size as usize;
-    let rodata_end = code_end + header.rodata_size as usize;
-    let expected = (rodata_end as u64) + (header.data_size as u64);
-    if bytes.len() as u64 != expected {
-        return Err(NakVerifyError::LengthMismatch {
-            expected,
-            actual: bytes.len() as u64,
-        });
-    }
-
-    let key =
-        VerifyingKey::from_bytes(&header.pubkey).map_err(|_| NakVerifyError::InvalidPubkey)?;
-    let signature = Signature::from_bytes(&header.signature);
-    // @PERF: One contiguous copy of the payload per load; `verify_stream` (feature `hazmat`) skips
-    // the small-order checks of `verify_strict`, so streaming is not an option.
-    let message = signed_message_parts(bytes).concat();
-    // @SECURITY: `verify_strict` rejects small-order public keys (weak keys) and small-order `R`,
+    let envelope = parse_nak_envelope(bytes).map_err(NakVerifyError::Envelope)?;
+    let key = VerifyingKey::from_bytes(&envelope.header.pubkey)
+        .map_err(|_| NakVerifyError::InvalidPubkey)?;
+    let signature = Signature::from_bytes(&envelope.header.signature);
+    // @PERF The message of an app with the longest title and description fits the stack, so a load allocates nothing for it
+    let mut on_stack = [0; SIGNED_MESSAGE_STACK_SIZE];
+    let mut on_heap = Vec::new();
+    let message_len = SIGNED_PREFIX_SIZE + envelope.trailing_tlv.len();
+    let message = match on_stack.get_mut(..message_len) {
+        Some(message) => message,
+        None => {
+            cold_path();
+            on_heap.resize(message_len, 0);
+            &mut on_heap[..]
+        }
+    };
+    let (domain, rest) = message.split_at_mut(SIG_DOMAIN.len());
+    let (signed_header, rest) = rest.split_at_mut(SIGNED_HEADER_SIZE);
+    let (payload_hash, trailing_tlv) = rest.split_at_mut(PAYLOAD_HASH_SIZE);
+    domain.copy_from_slice(SIG_DOMAIN);
+    signed_header.copy_from_slice(&bytes[..SIGNED_HEADER_SIZE]);
+    payload_hash.copy_from_slice(&Sha256::digest(envelope.payload));
+    trailing_tlv.copy_from_slice(envelope.trailing_tlv);
+    // @SECURITY `verify_strict` rejects small-order public keys (weak keys) and small-order `R`,
     // closing the forgery paths that plain `verify` leaves open.
-    key.verify_strict(&message, &signature)
+    key.verify_strict(message, &signature)
         .map_err(|_| NakVerifyError::BadSignature)?;
-
-    Ok(VerifiedNak {
-        layout,
-        #[cfg(target_arch = "x86_64")]
-        signature: header.signature,
-        code: &bytes[HEADER_BYTES..code_end],
-        rodata: &bytes[code_end..rodata_end],
-        data: &bytes[rodata_end..],
-    })
+    Ok(VerifiedNak { envelope })
 }
 
 pub fn request_interpreter() {
@@ -318,22 +315,23 @@ impl MmuSandbox {
             alloc_base,
             // @SAFETY: `GUARD_BYTES < TOTAL_RESERVE_BYTES`, so the offset stays inside the reservation.
             arena_base: unsafe { alloc_base.add(GUARD_BYTES) },
-            layout: image.layout,
+            layout: image.envelope.layout,
         };
-        let l = image.layout;
-        // @SAFETY: Every range comes from a validated `SectionLayout` (page-aligned offsets, whole
-        // layout below `2^27`), so each one is page-aligned and inside the 4 GB Arena.
+        let l = image.envelope.layout;
+        // @SAFETY Every range comes from a validated `SectionLayout` with page aligned offsets, whose sections below the
+        // stack end under `2^27` and whose stack fills `[stack_offset .. STACK_TOP)`, so each range is page aligned and
+        // inside the 4 GB Arena of `TOTAL_RESERVE_BYTES`.
         unsafe {
             sandbox.commit_section(
                 l.rodata_offset,
                 l.rodata_size.next_multiple_of(OS_PAGE_SIZE),
-                image.rodata,
+                image.envelope.rodata,
                 true,
             )?;
             sandbox.commit_section(
                 l.data_offset,
                 l.data_bss_size.next_multiple_of(OS_PAGE_SIZE),
-                image.data,
+                image.envelope.data,
                 false,
             )?;
             sandbox.commit_section(l.stack_offset, l.stack_top - l.stack_offset, &[], false)?;
@@ -427,7 +425,8 @@ impl MmuSandbox {
                 is_write,
             });
         }
-        // @SAFETY: `addr < 2^27` inside a committed section, well within the reservation.
+        // @SAFETY `addr` lies inside a committed section below `STACK_TOP`, so the pointer stays inside the reservation
+        // of `TOTAL_RESERVE_BYTES`.
         Ok(unsafe { self.arena_base.as_ptr().add(addr as usize) })
     }
 }
@@ -447,7 +446,8 @@ impl Drop for MmuSandbox {
     }
 }
 
-/// Every range it hands out was checked against the `SectionLayout`, so no slice spans an uncommitted page.
+/// Copies guest bytes into Host memory, each range checked against the `SectionLayout` first, and hands out no
+/// reference into guest memory.
 pub struct GuestArena<'a> {
     base: NonNull<u8>,
     layout: SectionLayout,
@@ -456,11 +456,16 @@ pub struct GuestArena<'a> {
 
 impl<'a> GuestArena<'a> {
     pub fn read_frame_context(&self) -> FrameContext {
-        // @SAFETY `base` and `frame_arena_offset` are page aligned and the Frame Arena is committed, so the `FRAME_CONTEXT_SIZE` bytes are readable through a 64-byte aligned pointer.
+        let mut ctx = MaybeUninit::<FrameContext>::uninit();
+        // @SAFETY The Frame Arena is committed and starts with the `FRAME_CONTEXT_SIZE` bytes of the FrameContext, and
+        // any bytes make a valid `FrameContext`.
         unsafe {
-            self.locate(self.layout.frame_arena_offset)
-                .cast::<FrameContext>()
-                .read_volatile()
+            copy_from_guest(
+                ctx.as_mut_ptr().cast(),
+                self.locate(self.layout.frame_arena_offset),
+                size_of::<FrameContext>(),
+            );
+            ctx.assume_init()
         }
     }
 
@@ -477,41 +482,98 @@ impl<'a> GuestArena<'a> {
         }
         out.clear();
         out.reserve(count as usize);
-        let first = self
-            .locate(self.layout.frame_arena_offset + FRAME_ELEMENTS_OFFSET)
-            .cast::<UiElement>();
-        // @SECURITY One volatile copy per element, so a guest sharing the Output Region cannot change `parent_idx` or `text_len` between Pass 0 and Pass 4.
-        // @SAFETY `frame_fits` proved every element lies inside the committed Frame Arena, and the 256-byte header keeps the 8-byte alignment of `UiElement`.
-        for i in 0..count as usize {
-            out.push(unsafe { first.add(i).read_volatile() });
+        let first = self.locate(self.layout.frame_arena_offset + FRAME_ELEMENTS_OFFSET);
+        // @SECURITY One copy of the elements, so a guest sharing the Output Region cannot change `parent_idx` or
+        // `text_len` between Pass 0 and Pass 4.
+        // @SAFETY `frame_fits` proved every element lies inside the committed Frame Arena, `out` has room for `count`
+        // elements, and any bytes make a valid `UiElement`.
+        unsafe {
+            let len = count as usize * size_of::<UiElement>();
+            copy_from_guest(out.as_mut_ptr().cast(), first, len);
+            out.set_len(count as usize);
         }
         true
     }
 
-    /// Readable sections are `.rodata`, `.data + .bss`, the last `frame_bytes_used` bytes of the Frame Arena, and the heap.
-    pub fn slice(&self, offset: u32, len: u32, frame_bytes_used: u32) -> Option<&'a [u8]> {
-        let l = &self.layout;
-        let tail = frame_bytes_used.min(l.frame_arena_size);
-        let tail_offset = l.frame_arena_offset + l.frame_arena_size - tail;
-        // @SECURITY The Call Stack is excluded. Its bytes are dead once `render()` returns, so a slice there could only reference stale or attacker-recycled memory.
-        let allowed = is_inside(offset, len, l.rodata_offset, l.rodata_size)
-            || is_inside(offset, len, l.data_offset, l.data_bss_size)
-            || is_inside(offset, len, tail_offset, tail)
-            || is_inside(offset, len, l.heap_offset, l.heap_size);
-        if !allowed {
+    /// Replaces `out` with the `count` words at `offset` in a readable section, and leaves it empty and returns
+    /// `false` when the table is unaligned, longer than `MAX_EXT_WORDS` or outside the readable sections.
+    pub fn read_ext_words(
+        &self,
+        offset: u32,
+        count: u32,
+        frame_bytes_used: u32,
+        out: &mut Vec<u32>,
+    ) -> bool {
+        out.clear();
+        let len = count.saturating_mul(size_of::<u32>() as u32);
+        let src = ((offset & 3) == 0 && count <= MAX_EXT_WORDS)
+            .then(|| self.find_readable(offset, len, frame_bytes_used))
+            .flatten();
+        let Some(src) = src else {
             cold_path();
-            return None;
+            return false;
+        };
+        out.reserve(count as usize);
+        // @SAFETY `find_readable` proved the `len` bytes lie inside one committed section, `out` has room for `count`
+        // words, and any bytes make a valid `u32`.
+        unsafe {
+            copy_from_guest(out.as_mut_ptr().cast(), src, len as usize);
+            out.set_len(count as usize);
         }
-        // @SAFETY The range lies inside one committed section and the borrow keeps the guest from running while the slice lives.
-        Some(unsafe { core::slice::from_raw_parts(self.locate(offset), len as usize) })
+        true
     }
 
-    /// Readable sections that outlive the frame and that the guest writes, `.data + .bss` and the heap.
-    pub fn slice_persistent(&self, offset: u32, len: u32) -> Option<&'a [u8]> {
-        let l = &self.layout;
-        let is_persistent = is_inside(offset, len, l.data_offset, l.data_bss_size)
-            || is_inside(offset, len, l.heap_offset, l.heap_size);
-        is_persistent.then(|| self.slice(offset, len, 0)).flatten()
+    /// Appends the `len` bytes at `offset` to `out`. The readable sections are `.rodata`, `.data + .bss`, the last
+    /// `frame_bytes_used` bytes of the Frame Arena, and the heap.
+    #[inline(always)]
+    pub fn append_slice(
+        &self,
+        offset: u32,
+        len: u32,
+        frame_bytes_used: u32,
+        max_out: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), AppendError> {
+        let Some(src) = self.find_readable(offset, len, frame_bytes_used) else {
+            cold_path();
+            return Err(AppendError::InvalidRange);
+        };
+        append_from_guest(src, len as usize, max_out, out)
+    }
+
+    /// Appends the text of the text input at `offset` to `out`. Its buffer holds a `u32` length and then `capacity`
+    /// bytes in `.data + .bss` or the heap, the sections that outlive the frame.
+    // @SECURITY The length is read once, so a guest sharing the buffer cannot change it between the check against the
+    // capacity and the copy.
+    pub fn append_text_input(
+        &self,
+        offset: u32,
+        capacity: u32,
+        max_out: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), AppendError> {
+        let field = capacity
+            .checked_add(TEXT_INPUT_HEADER_SIZE as u32)
+            .filter(|_| (offset & 3) == 0 && capacity > 0)
+            .and_then(|field_bytes| self.find_persistent(offset, field_bytes));
+        let Some(field) = field else {
+            cold_path();
+            return Err(AppendError::InvalidRange);
+        };
+        let mut header = [0; TEXT_INPUT_HEADER_SIZE];
+        // @SAFETY `find_persistent` proved the header and the `capacity` bytes after it lie inside one committed section
+        unsafe { copy_from_guest(header.as_mut_ptr(), field, TEXT_INPUT_HEADER_SIZE) };
+        let len = u32::from_le_bytes(header);
+        if len > capacity {
+            cold_path();
+            return Err(AppendError::InvalidRange);
+        }
+        append_from_guest(
+            field.wrapping_add(TEXT_INPUT_HEADER_SIZE),
+            len as usize,
+            max_out,
+            out,
+        )
     }
 
     fn frame_fits(&self, count: u32, frame_bytes_used: u32) -> bool {
@@ -521,9 +583,60 @@ impl<'a> GuestArena<'a> {
         used <= self.layout.frame_arena_size as u64
     }
 
+    #[inline(always)]
+    fn find_readable(&self, offset: u32, len: u32, frame_bytes_used: u32) -> Option<*const u8> {
+        let l = &self.layout;
+        let tail = frame_bytes_used.min(l.frame_arena_size);
+        let tail_offset = l.frame_arena_offset + l.frame_arena_size - tail;
+        // @SECURITY The Call Stack is excluded. Its bytes are dead once `render()` returns, so a read there could only
+        // reach stale or attacker-recycled memory.
+        let is_readable = is_inside(offset, len, l.rodata_offset, l.rodata_size)
+            || is_inside(offset, len, l.data_offset, l.data_bss_size)
+            || is_inside(offset, len, tail_offset, tail)
+            || is_inside(offset, len, l.heap_offset, l.heap_size);
+        is_readable.then(|| self.locate(offset))
+    }
+
+    fn find_persistent(&self, offset: u32, len: u32) -> Option<*const u8> {
+        let l = &self.layout;
+        let is_persistent = is_inside(offset, len, l.data_offset, l.data_bss_size)
+            || is_inside(offset, len, l.heap_offset, l.heap_size);
+        is_persistent.then(|| self.locate(offset))
+    }
+
     fn locate(&self, offset: u32) -> *const u8 {
         self.base.as_ptr().wrapping_add(offset as usize)
     }
+}
+
+/// Why `GuestArena::append_slice` or `GuestArena::append_text_input` copied nothing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AppendError {
+    /// The bytes lie outside the sections the call reads, or the length of a text input passes its capacity.
+    InvalidRange,
+    /// The copy would take the output past its `max_out` bytes.
+    OutputFull,
+}
+
+/// Appends the `len` guest bytes at `src` to `out` unless that takes `out` past `max_out` bytes.
+#[inline(always)]
+fn append_from_guest(
+    src: *const u8,
+    len: usize,
+    max_out: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), AppendError> {
+    if out.len() + len > max_out {
+        cold_path();
+        return Err(AppendError::OutputFull);
+    }
+    out.reserve(len);
+    // @SAFETY The caller proved the `len` bytes at `src` lie inside one committed section, and `out` has room for them
+    unsafe {
+        copy_from_guest(out.as_mut_ptr().add(out.len()), src, len);
+        out.set_len(out.len() + len);
+    }
+    Ok(())
 }
 
 #[inline(always)]
@@ -532,6 +645,364 @@ fn is_inside(addr: u32, size: u32, section_offset: u32, section_len: u32) -> boo
     let start = addr as u64;
     let end = start + size as u64;
     start >= section_offset as u64 && end <= (section_offset as u64) + (section_len as u64)
+}
+
+/// Copies the `len` guest bytes at `src` to `dst` through loads the compiler can neither merge nor elide, and forms no
+/// reference to guest memory.
+///
+/// # Safety
+///
+/// `src .. src + len` is committed and readable, and `dst .. dst + len` is writable Host memory apart from it.
+// @PERF Two overlapping moves under 64 bytes, four 16 byte loads in one `asm!` per 64 bytes and the AVX blocks from
+// 4 KB took Pass 0 of the dashboard 47 % down from one volatile read per element and a `memcpy` per text. `rep movsb`
+// was 7 % slower, and the 128-bit blocks lost to the AVX of the Windows `memcpy` on a buffer that fits the L2 cache.
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+#[inline(always)]
+unsafe fn copy_from_guest(dst: *mut u8, src: *const u8, len: usize) {
+    use guest_loads::{Chunk16, load1, load2, load4, load8, load16, load64};
+
+    // @SAFETY Every load and store below stays inside `[0 .. len)` of its buffer, which the caller proved valid.
+    unsafe {
+        let store16 =
+            |at: usize, chunk: Chunk16| dst.add(at).cast::<Chunk16>().write_unaligned(chunk);
+        let copy64 = |at: usize| {
+            let [a, b, c, d] = load64(src.add(at));
+            store16(at, a);
+            store16(at + 16, b);
+            store16(at + 32, c);
+            store16(at + 48, d);
+        };
+        // @PERF The short lengths come first. On the dashboard 78 % of the texts are under 16 bytes and 60 % are 4 to 7,
+        // which reach their loads after three tests.
+        if len < 16 {
+            if len >= 4 {
+                if len >= 8 {
+                    let (a, b) = (load8(src), load8(src.add(len - 8)));
+                    dst.cast::<u64>().write_unaligned(a);
+                    dst.add(len - 8).cast::<u64>().write_unaligned(b);
+                } else {
+                    let (a, b) = (load4(src), load4(src.add(len - 4)));
+                    dst.cast::<u32>().write_unaligned(a);
+                    dst.add(len - 4).cast::<u32>().write_unaligned(b);
+                }
+            } else if len >= 2 {
+                let (a, b) = (load2(src), load2(src.add(len - 2)));
+                dst.cast::<u16>().write_unaligned(a);
+                dst.add(len - 2).cast::<u16>().write_unaligned(b);
+            } else if len == 1 {
+                dst.write(load1(src));
+            }
+        } else if len < 64 {
+            if len > 32 {
+                let (a, b) = (load16(src), load16(src.add(16)));
+                let (c, d) = (load16(src.add(len - 32)), load16(src.add(len - 16)));
+                store16(0, a);
+                store16(16, b);
+                store16(len - 32, c);
+                store16(len - 16, d);
+            } else {
+                let (a, b) = (load16(src), load16(src.add(len - 16)));
+                store16(0, a);
+                store16(len - 16, b);
+            }
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            if len >= WIDE_COPY_MIN_BYTES && guest_loads::has_wide_loads() {
+                guest_loads::copy_wide_blocks(dst, src, len);
+                return;
+            }
+            let last = len - 64;
+            let mut at = 0;
+            while at < last {
+                copy64(at);
+                at += 64;
+            }
+            copy64(last);
+        }
+    }
+}
+
+/// Copies the `len` guest bytes at `src` to `dst` one volatile read at a time, on hosts without the loads in `asm!`
+/// and under Miri.
+///
+/// # Safety
+///
+/// `src .. src + len` is committed and readable, and `dst .. dst + len` is writable Host memory apart from it.
+#[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[inline(always)]
+unsafe fn copy_from_guest(dst: *mut u8, src: *const u8, len: usize) {
+    for at in 0..len {
+        // @SAFETY `at < len`, so both bytes lie inside the ranges the caller proved valid
+        unsafe { dst.add(at).write(src.add(at).read_volatile()) };
+    }
+}
+
+/// The loads of `copy_from_guest` in `asm!`, so LLVM sees no read of guest memory it could widen, repeat or drop.
+/// Each one reads the bytes at `p` that its name counts, and its caller proves them readable.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod guest_loads {
+    use core::arch::asm;
+    use core::arch::x86_64::{__m128i, __m256i, __m512i};
+
+    pub(super) type Chunk16 = __m128i;
+
+    /// Whether the CPU has the AVX loads of `copy_wide_blocks`. The detection runs once and is read from a cache after.
+    #[inline(always)]
+    pub(super) fn has_wide_loads() -> bool {
+        is_x86_feature_detected!("avx")
+    }
+
+    /// Copies `len` bytes, at least 256, with AVX-512 on a CPU that keeps its clock under it and with AVX on any other.
+    ///
+    /// # Safety
+    ///
+    /// As `copy_from_guest`, on a CPU where `has_wide_loads` holds.
+    pub(super) unsafe fn copy_wide_blocks(dst: *mut u8, src: *const u8, len: usize) {
+        // @SAFETY The caller proved both ranges valid and the CPU has AVX, and AVX-512 is used only where it is detected
+        unsafe {
+            if has_full_clock_avx512() {
+                copy_blocks_avx512(dst, src, len);
+            } else {
+                copy_blocks_avx(dst, src, len);
+            }
+        }
+    }
+
+    /// Whether the CPU has AVX-512F with BF16 and VBMI2, a Zen 4, a Sapphire Rapids or a later core.
+    // @PERF The Intel cores from Skylake-SP to Rocket Lake lower their clock for milliseconds after 512-bit
+    // instructions. Cooper Lake has BF16 without VBMI2, and Ice Lake, Tiger Lake and Rocket Lake have VBMI2 without
+    // BF16, so the pair leaves all of them on AVX. The std detection reads `cpuid` once and caches the flags.
+    #[inline(always)]
+    fn has_full_clock_avx512() -> bool {
+        is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bf16")
+            && is_x86_feature_detected!("avx512vbmi2")
+    }
+
+    /// Copies `len` bytes, at least 128, in blocks of 128 with the last block overlapping.
+    ///
+    /// # Safety
+    ///
+    /// As `copy_from_guest`, on a CPU with AVX.
+    #[target_feature(enable = "avx")]
+    pub(super) unsafe fn copy_blocks_avx(dst: *mut u8, src: *const u8, len: usize) {
+        unsafe {
+            let copy128 = |at: usize| {
+                let (a, b, c, d): (__m256i, __m256i, __m256i, __m256i);
+                asm!(
+                    "vmovdqu {a}, ymmword ptr [{p}]",
+                    "vmovdqu {b}, ymmword ptr [{p} + 32]",
+                    "vmovdqu {c}, ymmword ptr [{p} + 64]",
+                    "vmovdqu {d}, ymmword ptr [{p} + 96]",
+                    p = in(reg) src.add(at),
+                    a = out(ymm_reg) a,
+                    b = out(ymm_reg) b,
+                    c = out(ymm_reg) c,
+                    d = out(ymm_reg) d,
+                    options(nostack, readonly, preserves_flags),
+                );
+                let out = dst.add(at).cast::<__m256i>();
+                out.write_unaligned(a);
+                out.add(1).write_unaligned(b);
+                out.add(2).write_unaligned(c);
+                out.add(3).write_unaligned(d);
+            };
+            let last = len - 128;
+            let mut at = 0;
+            while at < last {
+                copy128(at);
+                at += 128;
+            }
+            copy128(last);
+        }
+    }
+
+    /// Copies `len` bytes, at least 256, in blocks of 256 with the last block overlapping.
+    ///
+    /// # Safety
+    ///
+    /// As `copy_from_guest`, on a CPU with AVX-512F.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn copy_blocks_avx512(dst: *mut u8, src: *const u8, len: usize) {
+        unsafe {
+            let copy256 = |at: usize| {
+                let (a, b, c, d): (__m512i, __m512i, __m512i, __m512i);
+                asm!(
+                    "vmovdqu64 {a}, zmmword ptr [{p}]",
+                    "vmovdqu64 {b}, zmmword ptr [{p} + 64]",
+                    "vmovdqu64 {c}, zmmword ptr [{p} + 128]",
+                    "vmovdqu64 {d}, zmmword ptr [{p} + 192]",
+                    p = in(reg) src.add(at),
+                    a = out(zmm_reg) a,
+                    b = out(zmm_reg) b,
+                    c = out(zmm_reg) c,
+                    d = out(zmm_reg) d,
+                    options(nostack, readonly, preserves_flags),
+                );
+                let out = dst.add(at).cast::<__m512i>();
+                out.write_unaligned(a);
+                out.add(1).write_unaligned(b);
+                out.add(2).write_unaligned(c);
+                out.add(3).write_unaligned(d);
+            };
+            let last = len - 256;
+            let mut at = 0;
+            while at < last {
+                copy256(at);
+                at += 256;
+            }
+            copy256(last);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn load64(p: *const u8) -> [Chunk16; 4] {
+        let (a, b, c, d);
+        unsafe {
+            asm!(
+                "movdqu {a}, xmmword ptr [{p}]",
+                "movdqu {b}, xmmword ptr [{p} + 16]",
+                "movdqu {c}, xmmword ptr [{p} + 32]",
+                "movdqu {d}, xmmword ptr [{p} + 48]",
+                p = in(reg) p,
+                a = out(xmm_reg) a,
+                b = out(xmm_reg) b,
+                c = out(xmm_reg) c,
+                d = out(xmm_reg) d,
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+        [a, b, c, d]
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn load16(p: *const u8) -> Chunk16 {
+        let v;
+        unsafe {
+            asm!("movdqu {v}, xmmword ptr [{p}]", p = in(reg) p, v = out(xmm_reg) v,
+                options(nostack, readonly, preserves_flags));
+        }
+        v
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn load8(p: *const u8) -> u64 {
+        let v;
+        unsafe {
+            asm!("mov {v}, qword ptr [{p}]", p = in(reg) p, v = out(reg) v,
+                options(nostack, readonly, preserves_flags));
+        }
+        v
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn load4(p: *const u8) -> u32 {
+        let v;
+        unsafe {
+            asm!("mov {v:e}, dword ptr [{p}]", p = in(reg) p, v = out(reg) v,
+                options(nostack, readonly, preserves_flags));
+        }
+        v
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn load2(p: *const u8) -> u16 {
+        let v: u32;
+        unsafe {
+            asm!("movzx {v:e}, word ptr [{p}]", p = in(reg) p, v = out(reg) v,
+                options(nostack, readonly, preserves_flags));
+        }
+        v as u16
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn load1(p: *const u8) -> u8 {
+        let v: u32;
+        unsafe {
+            asm!("movzx {v:e}, byte ptr [{p}]", p = in(reg) p, v = out(reg) v,
+                options(nostack, readonly, preserves_flags));
+        }
+        v as u8
+    }
+}
+
+/// The loads of `copy_from_guest` in `asm!` over NEON registers, so LLVM sees no read of guest memory it could widen,
+/// repeat or drop.
+/// Each one reads the bytes at `p` that its name counts, and its caller proves them readable.
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+mod guest_loads {
+    use core::arch::aarch64::uint8x16_t;
+    use core::arch::asm;
+
+    pub(super) type Chunk16 = uint8x16_t;
+
+    #[inline(always)]
+    pub(super) unsafe fn load64(p: *const u8) -> [Chunk16; 4] {
+        let (a, b, c, d);
+        unsafe {
+            asm!(
+                "ldp {a:q}, {b:q}, [{p}]",
+                "ldp {c:q}, {d:q}, [{p}, #32]",
+                p = in(reg) p,
+                a = out(vreg) a,
+                b = out(vreg) b,
+                c = out(vreg) c,
+                d = out(vreg) d,
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+        [a, b, c, d]
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn load16(p: *const u8) -> Chunk16 {
+        let v;
+        unsafe {
+            asm!("ldr {v:q}, [{p}]", p = in(reg) p, v = out(vreg) v,
+                options(nostack, readonly, preserves_flags));
+        }
+        v
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn load8(p: *const u8) -> u64 {
+        let v;
+        unsafe {
+            asm!("ldr {v}, [{p}]", p = in(reg) p, v = out(reg) v,
+                options(nostack, readonly, preserves_flags));
+        }
+        v
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn load4(p: *const u8) -> u32 {
+        let v: u32;
+        unsafe {
+            asm!("ldr {v:w}, [{p}]", p = in(reg) p, v = out(reg) v,
+                options(nostack, readonly, preserves_flags));
+        }
+        v
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn load2(p: *const u8) -> u16 {
+        let v: u32;
+        unsafe {
+            asm!("ldrh {v:w}, [{p}]", p = in(reg) p, v = out(reg) v,
+                options(nostack, readonly, preserves_flags));
+        }
+        v as u16
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn load1(p: *const u8) -> u8 {
+        let v: u32;
+        unsafe {
+            asm!("ldrb {v:w}, [{p}]", p = in(reg) p, v = out(reg) v,
+                options(nostack, readonly, preserves_flags));
+        }
+        v as u8
+    }
 }
 
 #[cfg(windows)]
@@ -823,7 +1294,7 @@ mod os {
 
 #[cfg(test)]
 impl<'a> GuestArena<'a> {
-    pub(crate) fn from_slice(bytes: &'a [u8], header: &NakHeader) -> Self {
+    pub(crate) fn from_slice(bytes: &'a [u8], header: &nak_abi::NakHeader) -> Self {
         let layout = SectionLayout::from_header(header).expect("valid test header");
         let heap_end = (layout.heap_offset as usize) + (layout.heap_size as usize);
         assert!(
@@ -842,6 +1313,13 @@ impl<'a> GuestArena<'a> {
             layout,
             _mem: PhantomData,
         }
+    }
+
+    /// The bytes `append_slice` copies, read in place for a test that compares guest memory.
+    pub(crate) fn slice(&self, offset: u32, len: u32, frame_bytes_used: u32) -> Option<&'a [u8]> {
+        let src = self.find_readable(offset, len, frame_bytes_used)?;
+        // @SAFETY The range lies inside one committed section and the borrow keeps the guest from running while the slice lives
+        Some(unsafe { core::slice::from_raw_parts(src, len as usize) })
     }
 }
 
@@ -1124,6 +1602,57 @@ mod tests {
         );
     }
 
+    // Catches a copy that drops, repeats or shifts a byte at a size class boundary of the loads of copy_from_guest or of
+    // a block loop of the AVX loads, or writes a byte outside its destination.
+    #[test]
+    fn copy_from_guest_copies_every_length_exactly_and_writes_nothing_around_it() {
+        let ladder = 0..=4 * 64;
+        let wide_threshold = 4000..=4400;
+        assert_copies(copy_from_guest, ladder.chain(wide_threshold));
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx") {
+                assert_copies(guest_loads::copy_blocks_avx, 128..=1100);
+            }
+            if is_x86_feature_detected!("avx512f") {
+                assert_copies(guest_loads::copy_blocks_avx512, 256..=1300);
+            }
+        }
+    }
+
+    fn assert_copies(
+        copy: unsafe fn(*mut u8, *const u8, usize),
+        lens: impl Iterator<Item = usize>,
+    ) {
+        const GUARD: u8 = 0xAA;
+        const MARGIN: usize = 16;
+        let source: Vec<u8> = (0..4500u32).map(|byte| (byte * 0x9D + 7) as u8).collect();
+        for len in lens {
+            for start in 0..MARGIN {
+                let mut destination = vec![GUARD; MARGIN + len + MARGIN];
+                // @SAFETY Both ranges lie inside their vectors, and the caller passes a wide copy only where the CPU has it
+                unsafe {
+                    copy(
+                        destination[MARGIN..].as_mut_ptr(),
+                        source[start..].as_ptr(),
+                        len,
+                    )
+                };
+                let (head, rest) = destination.split_at(MARGIN);
+                let (body, tail) = rest.split_at(len);
+                assert_eq!(
+                    body,
+                    &source[start..start + len],
+                    "{len} bytes from offset {start}"
+                );
+                assert!(
+                    head.iter().chain(tail).all(|&byte| byte == GUARD),
+                    "{len} bytes from offset {start}"
+                );
+            }
+        }
+    }
+
     // Catches a fault that a later run_render forgets, and a later run_render that runs the guest again before it returns the fault.
     #[test]
     fn a_fault_sticks_and_a_later_render_never_runs_the_guest_again() {
@@ -1145,7 +1674,7 @@ mod tests {
         });
         assert_eq!(instance.run_render(FrameContext::default()), fault);
         assert_eq!(instance.run_render(FrameContext::default()), fault);
-        let runs = instance.view().slice_persistent(l.data_offset, 4);
+        let runs = instance.view().slice(l.data_offset, 4, 0);
         assert_eq!(runs, Some(&1u32.to_le_bytes()[..]));
     }
 

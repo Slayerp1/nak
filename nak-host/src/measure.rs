@@ -10,7 +10,7 @@ use crate::layout::{ClipRect, LayoutSolver};
 use crate::os::startup::StartupTimer;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
 use crate::renderer::{RING_SLOT_BYTES, VulkanBase};
-use crate::sandbox::test_support::{TEST_KEY, signed_image, test_header};
+use crate::sandbox::test_support::{TEST_KEY, read_doom_image, signed_image, test_header};
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::text_edit::TextEdit;
 use crate::view::{FrameTimings, GuestAddress, View};
@@ -298,6 +298,21 @@ fn measure_verify_nak_4mb() {
         &payload,
     );
     let name = format!("verify_nak, synthetic image of {} bytes", image.len());
+    measure(&name, "verification", || {
+        for _ in 0..MEASURED_LARGE_VERIFICATIONS {
+            verify_nak(black_box(&image)).unwrap();
+        }
+        MEASURED_LARGE_VERIFICATIONS
+    });
+}
+
+#[test]
+#[ignore]
+fn measure_verify_nak_doom() {
+    let Some(image) = read_doom_image() else {
+        return;
+    };
+    let name = format!("verify_nak, doom.nak of {} bytes", image.len());
     measure(&name, "verification", || {
         for _ in 0..MEASURED_LARGE_VERIFICATIONS {
             verify_nak(black_box(&image)).unwrap();

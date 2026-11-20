@@ -9,7 +9,7 @@ use crate::measure::measure;
 use crate::sandbox::test_support::test_header;
 use nak_abi::{
     FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, ICON_PLUS,
-    NakHeader, SectionLayout,
+    NakHeader, SectionLayout, TEXT_INPUT_HEADER_SIZE,
 };
 use nak_ui::{
     BUTTON_HEIGHT, CHECKBOX_SIZE, DISABLED_ALPHA, ICON_FONT_SIZE, IntoStyle, Paint, Style, Theme,
@@ -169,6 +169,32 @@ impl TestArena {
         memory[start..header_end].copy_from_slice(&len.to_le_bytes());
         memory[header_end..header_end + bytes.len()].copy_from_slice(bytes);
     }
+}
+
+fn measure_rgba_buffer_pass0(width: u32, height: u32) {
+    let bytes = width * height * 4;
+    let mut arena = TestArena::new();
+    let frame_end = arena.layout.frame_arena_offset + arena.layout.frame_arena_size;
+    let pixels = frame_end - bytes;
+    arena.as_bytes_mut()[pixels as usize..frame_end as usize].fill(0x5A);
+    let picture = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: LAYOUT_RGBA_BUFFER,
+        text_offset: pixels,
+        text_len: bytes,
+        bg_color: width | (height << 16),
+        ..UiElement::default()
+    };
+    let mut solver = LayoutSolver::new();
+    arena.capture(&mut solver, &[picture], bytes).unwrap();
+    let view = arena.view();
+    let name = format!("Pass 0 of one {width}x{height} rgba_buffer");
+    measure(&name, "byte", || {
+        for _ in 0..MEASURED_FRAMES {
+            solver.capture_and_validate_pass0(&view).unwrap();
+        }
+        MEASURED_FRAMES * u64::from(bytes)
+    });
 }
 
 fn measure_text_lines(name: &str, is_selected: bool) {
@@ -3687,6 +3713,18 @@ fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
         solver.get_node_rect(2).w
     };
     assert_eq!(solve_field_w("", "xyz"), solve_field_w("xyz", ""));
+}
+
+#[test]
+#[ignore]
+fn measure_rgba_buffer_320x200_pass0() {
+    measure_rgba_buffer_pass0(320, 200);
+}
+
+#[test]
+#[ignore]
+fn measure_rgba_buffer_1024x512_pass0() {
+    measure_rgba_buffer_pass0(1024, 512);
 }
 
 #[test]

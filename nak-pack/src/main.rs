@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::vec;
 
 use nak_abi::RELEASE_DATE;
-use nak_pack::{generate_key, pack};
+use nak_pack::{PackOptions, generate_key, pack_with_options};
 
 const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Packs an rv32im ELF into a signed .nak app.";
@@ -30,7 +30,19 @@ const ANSI_TERMINAL_VARIABLES: [&str; 5] = [
 fn main() -> ExitCode {
     let result = match parse_command(env::args_os().skip(1).collect()) {
         Ok(Action::WriteKey(path)) => write_key(&path),
-        Ok(Action::WritePack { elf, key, out }) => write_pack(&elf, &key, &out),
+        Ok(Action::WritePack {
+            elf,
+            key,
+            out,
+            title,
+            description,
+        }) => {
+            let options = PackOptions {
+                title: title.as_deref(),
+                description: description.as_deref(),
+            };
+            write_pack(&elf, &key, &out, options)
+        }
         Ok(Action::PrintHelp) => {
             let mut stdout = io::stdout();
             let _ = stdout.write_all(format_help(supports_colors(&stdout)).as_bytes());
@@ -71,7 +83,12 @@ fn write_key(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_pack(elf_path: &Path, key_path: &Path, out_path: &Path) -> Result<(), String> {
+fn write_pack(
+    elf_path: &Path,
+    key_path: &Path,
+    out_path: &Path,
+    options: PackOptions<'_>,
+) -> Result<(), String> {
     let elf = fs::read(elf_path).map_err(|e| format!("cannot read {}: {e}", elf_path.display()))?;
     let key = fs::read(key_path).map_err(|e| format!("cannot read {}: {e}", key_path.display()))?;
     let key: [u8; 32] = key.as_slice().try_into().map_err(|_| {
@@ -81,7 +98,8 @@ fn write_pack(elf_path: &Path, key_path: &Path, out_path: &Path) -> Result<(), S
             key.len()
         )
     })?;
-    let packed = pack(&elf, &key).map_err(|e| format!("{}: {e:?}", elf_path.display()))?;
+    let packed = pack_with_options(&elf, &key, options)
+        .map_err(|e| format!("{}: {e:?}", elf_path.display()))?;
     fs::write(out_path, &packed.image)
         .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
     let sym_path = out_path.with_extension("sym");
@@ -103,6 +121,8 @@ enum Action {
         elf: PathBuf,
         key: PathBuf,
         out: PathBuf,
+        title: Option<String>,
+        description: Option<String>,
     },
     PrintHelp,
     PrintVersion,
@@ -113,6 +133,8 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
     let mut words = Vec::new();
     let mut key = None;
     let mut out = None;
+    let mut title = None;
+    let mut description = None;
     let mut action = None;
     let mut first_error = None;
     while let Some(arg) = args.next() {
@@ -127,6 +149,8 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
             }
             Some(flag @ "--key") => read_path(flag, &mut args, &mut key),
             Some(flag @ "--out") => read_path(flag, &mut args, &mut out),
+            Some(flag @ "--title") => read_text(flag, &mut args, &mut title),
+            Some(flag @ "--description") => read_text(flag, &mut args, &mut description),
             _ if is_flag(&arg) => Err(format!("unknown option '{}'", arg.display())),
             _ => {
                 words.push(PathBuf::from(arg));
@@ -148,16 +172,31 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
         .next()
         .ok_or("nak-pack needs a command, keygen or pack")?;
     let action = match command.to_str() {
-        Some("keygen") if key.is_none() && out.is_none() => Action::WriteKey(
-            words
-                .next()
-                .ok_or("keygen needs the file to write the key to")?,
-        ),
-        Some("keygen") => return Err("keygen takes no --key or --out".to_owned()),
+        Some("keygen")
+            if [
+                key.is_none(),
+                out.is_none(),
+                title.is_none(),
+                description.is_none(),
+            ]
+            .iter()
+            .all(|&is_absent| is_absent) =>
+        {
+            Action::WriteKey(
+                words
+                    .next()
+                    .ok_or("keygen needs the file to write the key to")?,
+            )
+        }
+        Some("keygen") => {
+            return Err("keygen takes no --key, --out, --title or --description".to_owned());
+        }
         Some("pack") => Action::WritePack {
             elf: words.next().ok_or("pack needs the ELF file")?,
             key: key.ok_or("pack needs --key <file>")?,
             out: out.ok_or("pack needs --out <nak>")?,
+            title,
+            description,
         },
         _ => return Err(format!("unknown command '{}'", command.display())),
     };
@@ -177,6 +216,24 @@ fn read_path(
         .filter(|arg| !arg.is_empty())
         .ok_or_else(|| format!("{flag} needs a path"))?;
     match path.replace(PathBuf::from(arg)) {
+        Some(_) => Err(format!("{flag} is given twice")),
+        None => Ok(()),
+    }
+}
+
+fn read_text(
+    flag: &str,
+    args: &mut Peekable<vec::IntoIter<OsString>>,
+    text: &mut Option<String>,
+) -> Result<(), String> {
+    let arg = args
+        .next_if(|next| !is_flag(next))
+        .filter(|arg| !arg.is_empty())
+        .ok_or_else(|| format!("{flag} needs a text"))?;
+    let arg = arg
+        .into_string()
+        .map_err(|_| format!("{flag} needs a text in UTF-8"))?;
+    match text.replace(arg) {
         Some(_) => Err(format!("{flag} is given twice")),
         None => Ok(()),
     }
@@ -208,25 +265,35 @@ fn format_help(has_colors: bool) -> String {
     let _ = writeln!(help, "{}", heading("COMMANDS"));
     let _ = writeln!(
         help,
-        "  {}           write a new 32 byte signing key to <file>",
+        "  {}                 write a new 32 byte signing key to <file>",
         name("keygen")
     );
     let _ = writeln!(
         help,
-        "  {}             sign <elf> into <nak> and its symbols into a .sym",
+        "  {}                   sign <elf> into <nak> and its symbols into a .sym",
         name("pack")
     );
     let _ = writeln!(help);
     let _ = writeln!(help, "{}", heading("OPTIONS"));
     let _ = writeln!(
         help,
-        "  {}, {}       print this help",
+        "  {} <text>         the title of the app, which replaces the title in its ELF",
+        name("--title")
+    );
+    let _ = writeln!(
+        help,
+        "  {} <text>   the description of the app, which replaces the one in its ELF",
+        name("--description")
+    );
+    let _ = writeln!(
+        help,
+        "  {}, {}             print this help",
         name("-h"),
         name("--help")
     );
     let _ = writeln!(
         help,
-        "  {}, {}    print the version",
+        "  {}, {}          print the version",
         name("-V"),
         name("--version")
     );
@@ -236,12 +303,14 @@ fn format_help(has_colors: bool) -> String {
 fn format_usage(has_colors: bool) -> String {
     let name = |text: &str| paint(text, NAME_STYLE, has_colors);
     format!(
-        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak>\n",
+        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>]\n",
         heading = paint("USAGE", HEADING_STYLE, has_colors),
         keygen = name("keygen"),
         pack = name("pack"),
         key = name("--key"),
         out = name("--out"),
+        title = name("--title"),
+        description = name("--description"),
     )
 }
 
@@ -283,7 +352,7 @@ mod tests {
     fn the_key_and_the_out_go_in_any_order_and_only_once() {
         assert!(matches!(
             parse(&["pack", "a.elf", "--out", "a.nak", "--key", "dev.key"]),
-            Ok(Action::WritePack { elf, key, out })
+            Ok(Action::WritePack { elf, key, out, title: None, description: None })
                 if elf.as_os_str() == "a.elf" && key.as_os_str() == "dev.key" && out.as_os_str() == "a.nak"
         ));
         assert!(matches!(
@@ -304,5 +373,35 @@ mod tests {
         assert!(
             matches!(parse(&["keygen", "./-o"]), Ok(Action::WriteKey(path)) if path.as_os_str() == "./-o")
         );
+    }
+
+    // Catches a title or a description that the pack drops, one that keygen takes, and one given twice.
+    #[test]
+    fn the_title_and_the_description_reach_the_pack_once_and_never_keygen() {
+        let args = [
+            "pack",
+            "a.elf",
+            "--key",
+            "k",
+            "--out",
+            "a.nak",
+            "--title",
+            "Ναι",
+            "--description",
+            "Δύο λέξεις",
+        ];
+        assert!(matches!(
+            parse(&args),
+            Ok(Action::WritePack { title: Some(title), description: Some(description), .. })
+                if title == "Ναι" && description == "Δύο λέξεις"
+        ));
+        assert!(matches!(
+            parse(&["keygen", "k", "--title", "Ναι"]),
+            Err(message) if message == "keygen takes no --key, --out, --title or --description"
+        ));
+        assert!(matches!(
+            parse(&["pack", "a.elf", "--key", "k", "--out", "a.nak", "--title", "A", "--title", "B"]),
+            Err(message) if message == "--title is given twice"
+        ));
     }
 }

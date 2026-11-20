@@ -40,7 +40,7 @@ pub(super) struct Cpu {
 
 impl Cpu {
     pub(super) fn new(image: &VerifiedNak<'_>) -> Self {
-        let words = image.code.as_chunks::<4>().0;
+        let words = image.envelope.code.as_chunks::<4>().0;
         // @SECURITY: The `+ 1` guarantees a `0x0000_0000` word after the last instruction, so
         // sequential fall-through always hits `GuestPanic`. Without it, a power-of-two `code_len`
         // would wrap through `code_mask` back to `code[0]`: an infinite loop with no jump at all.

@@ -63,6 +63,12 @@ The sizes of the memory regions are optional last arguments of `nak_main!`.
 nak_main!(render, state: App = App { clicks: 0 }, frame_arena_size = 4 * MB, heap_size = 8 * MB);
 ```
 
+The title and the description of the app are optional last arguments too, 1 to 128 and 1 to 512 bytes of UTF-8. A control, BiDi or line separator character fails the build.
+
+```rust
+nak_main!(render, state: App = App { clicks: 0 }, title = "Counter", description = "Counts the clicks of one button.");
+```
+
 ## 3. How a frame works
 
 - `nak` calls `render` for the first frame, on a press in the View and on a redraw request.
@@ -170,7 +176,7 @@ Make a signing key once. `keygen` refuses to overwrite a file. Keep the key secr
 cargo run --release -p nak-pack -- keygen guest.key
 ```
 
-Pack the ELF into a `.nak`. The symbol table `dist/hello.sym` is written beside it.
+Pack the ELF into a `.nak`. The symbol table `dist/hello.sym` is written beside it. `--title` and `--description` replace the ones of `nak_main!`.
 
 ```bash
 mkdir dist
@@ -192,7 +198,7 @@ cargo run --release -p nakd -- dist
 ```
 
 ```text
-[nakd] Loaded hello.nak (1038 B) nak://127.0.0.1:9000/hello.nak#<64 hex digits of the public key>
+[nakd] Loaded hello.nak (1050 B) nak://127.0.0.1:9000/hello.nak#<64 hex digits of the public key>
 [nakd] Loaded hello.sym (61 B)
 [nakd] Listening on nak://127.0.0.1:9000 (1 image)
 ```
@@ -216,5 +222,5 @@ cargo run --release -p nak-host -- --screenshot dist/hello.png --size 640x400 di
 It also takes a `nak://` address. On success it prints nothing and exits with 0. A guest that stops on its first frame makes it exit with 1 and print the reason.
 
 ```text
-error: hang.nak: the guest stopped with OutOfFuel at pc 0x00001000, one render() ran past 160000000 instructions
+error: hang.nak: the guest stopped with OutOfFuel at pc 0x00010000, one render() ran past 160000000 instructions
 ```

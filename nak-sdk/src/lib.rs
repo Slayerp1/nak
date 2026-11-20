@@ -599,18 +599,6 @@ pub const fn calculate_app_id(name: &str) -> [u8; 16] {
     hash.to_le_bytes()
 }
 
-#[doc(hidden)]
-pub const fn create_default_manifest(app_id: [u8; 16]) -> NakManifestSection {
-    NakManifestSection {
-        app_id,
-        app_version: 1,
-        permissions: 0,
-        stack_size: DEFAULT_STACK_SIZE,
-        frame_arena_size: DEFAULT_FRAME_ARENA_SIZE,
-        heap_size: DEFAULT_HEAP_SIZE,
-    }
-}
-
 /// Declares the guest entry point (`nak_render`), panic handler (`GuestPanic`), and
 /// `.nak_manifest` section. Call once per guest binary.
 /// `nak_main!(render)` registers `fn(&mut Ui, &FrameContext)`. Passing a state type and constant
@@ -622,7 +610,9 @@ pub const fn create_default_manifest(app_id: [u8; 16]) -> NakManifestSection {
 /// frames, whereas display-only `TextBuffer` values may live inside `App`.
 /// Optional trailing region overrides accept `stack_size` (default 256 KB, max 4 MB),
 /// `frame_arena_size` (default 1 MB, max 16 MB), `heap_size` (default 1 MB, max 64 MB), and
-/// `app_version` (default 1), with memory sizes rounded up to 4 KB pages by `nak-pack`.
+/// `app_version` (default 1), with memory sizes rounded up to 16 KB pages by `nak-pack`.
+/// `title` (1 to 128 bytes) and `description` (1 to 512 bytes) name the app, and an empty literal
+/// or one with a control, BiDi or line or paragraph separator character fails the build.
 /// Panicking traps the guest with `GuestPanic` and keeps the last rendered frame under the error
 /// banner.
 #[macro_export]
@@ -637,10 +627,9 @@ macro_rules! nak_main {
         const _: () = {
             #[used]
             #[unsafe(link_section = ".nak_manifest")]
-            static NAK_MANIFEST: $crate::NakManifestSection = $crate::NakManifestSection {
-                $($field: $value,)*
-                ..$crate::create_default_manifest($crate::calculate_app_id(env!("CARGO_PKG_NAME")))
-            };
+            static NAK_MANIFEST: $crate::NakManifestSection =
+                $crate::NakManifestSection::new($crate::calculate_app_id(env!("CARGO_PKG_NAME")))
+                    $(.$field($value))*;
         };
     };
     ($render:path, state: $state:ty = $init:expr $(, $field:ident = $value:expr)* $(,)?) => {

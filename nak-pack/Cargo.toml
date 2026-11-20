@@ -14,6 +14,7 @@ nak-abi.workspace = true
 bytemuck.workspace = true
 ed25519-dalek = { workspace = true, features = ["zeroize"] }
 getrandom.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

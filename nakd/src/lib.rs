@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use nak_abi::{
     MAX_IMAGE_SIZE, MAX_SYM_SIZE, MAX_WIRE_NAME_SIZE, NAK_FILE_SUFFIX, NAK_MAGIC, NakHeader,
-    SYM_FILE_SUFFIX, SectionLayout, WIRE_STATUS_NOT_FOUND, WIRE_STATUS_OK,
-    WIRE_STATUS_UNSUPPORTED_VERSION, WIRE_VERSION, WireRequest, WireResponse, strip_sym_tag,
+    SYM_FILE_SUFFIX, WIRE_STATUS_NOT_FOUND, WIRE_STATUS_OK, WIRE_STATUS_UNSUPPORTED_VERSION,
+    WIRE_VERSION, WireRequest, WireResponse, parse_nak_envelope, strip_sym_tag,
 };
 
 pub const MAX_ACTIVE_CONNECTIONS: usize = 256;
@@ -203,21 +203,7 @@ fn read_image(path: &Path) -> Result<Vec<u8>, String> {
         ));
     }
     let image = fs::read(path).map_err(|error| error.to_string())?;
-    if image.len() < HEADER_BYTES {
-        return Err(format!("{} B is shorter than the header", image.len()));
-    }
-    let header: NakHeader = bytemuck::pod_read_unaligned(&image[..HEADER_BYTES]);
-    SectionLayout::from_header(&header).map_err(|error| format!("{error:?}"))?;
-    let expected = HEADER_BYTES as u64
-        + u64::from(header.code_size)
-        + u64::from(header.rodata_size)
-        + u64::from(header.data_size);
-    if image.len() as u64 != expected {
-        return Err(format!(
-            "{} B and the header gives {expected} B",
-            image.len()
-        ));
-    }
+    parse_nak_envelope(&image).map_err(|error| format!("{error:?}"))?;
     Ok(image)
 }
 

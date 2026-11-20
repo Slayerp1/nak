@@ -46,7 +46,11 @@ for test in "${tests[@]}"; do
     for pass in "${passes[@]}"; do
         count_events "$test" "$pass" "$work/run" > "$work/out"
         NAK_MEASURE_SAMPLES=0 count_events "$test" "$pass" "$work/floor" > /dev/null
-        read -r units unit < <(sed -n 's/.*: \([0-9]*\) \([a-z]*\)s in [0-9]* runs$/\1 \2/p' "$work/out")
+        read -r units unit < <(sed -n 's/.*: \([0-9]*\) \([a-z]*\)s in [0-9]* runs$/\1 \2/p' "$work/out") || true
+        if [[ -z "${units:-}" ]]; then
+            echo "$test printed no units, so it is skipped (a test that needs NAK_DOOM_IMAGE skips without it)"
+            continue 2
+        fi
         if [[ "$pass" == "${passes[0]}" ]]; then
             grep -F ' ms best' "$work/out"
             printf '%-26s %16s %16s %16s %14s\n' event run floor difference "per $unit"

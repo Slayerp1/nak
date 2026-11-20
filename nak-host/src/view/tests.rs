@@ -16,7 +16,10 @@ use crate::sandbox::test_support::{
     counted_loop_image, counted_output_loop_image,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
-use nak_abi::{LAYOUT_RGBA_BUFFER, NAK_MAGIC, PRIM_KIND_ICON_RGBA, WIRE_STATUS_OK, WIRE_VERSION};
+use nak_abi::{
+    ARENA_CODE_OFFSET, LAYOUT_RGBA_BUFFER, NAK_MAGIC, PRIM_KIND_ICON_RGBA, WIRE_STATUS_OK,
+    WIRE_VERSION,
+};
 use nak_ui::item_id;
 use winit::event::Ime;
 
@@ -136,7 +139,7 @@ fn three_consecutive_hot_frames_throttle_the_view_and_a_fault_fails_it_from_any_
     );
 
     let fault = GuestFault {
-        pc: 0x1000,
+        pc: ARENA_CODE_OFFSET,
         trap: SandboxTrap::OutOfFuel {
             instruction_limit: MAX_FRAME_INSTRUCTIONS,
         },

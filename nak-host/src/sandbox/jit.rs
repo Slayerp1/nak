@@ -110,7 +110,7 @@ impl NativeCode {
             table_offset,
             table_len: table.len(),
             epilogue: translator.epilogue,
-            signature: image.signature,
+            signature: image.envelope.header.signature,
         };
         // @SAFETY Code and table stay inside the reservation just made, the code below `code_bytes` and the table from `table_offset`, with the guard page between them left reserved
         unsafe {
@@ -312,6 +312,7 @@ struct Translator {
 impl Translator {
     fn translate(image: &VerifiedNak<'_>, rank: impl FnOnce(&[u32]) -> Vec<usize>) -> Self {
         let words: Vec<u32> = image
+            .envelope
             .code
             .as_chunks::<4>()
             .0
@@ -319,7 +320,7 @@ impl Translator {
             .map(|word| u32::from_le_bytes(*word))
             .collect();
         let code_len = words.len() as u32;
-        let entry = (image.layout.entry_pc - ARENA_CODE_OFFSET) / 4;
+        let entry = (image.envelope.layout.entry_pc - ARENA_CODE_OFFSET) / 4;
         let registers = GuestRegister::pin(&rank(&words));
         let mut encoder = Encoder::default();
         let prologue = encoder.emit_prologue(&registers);
@@ -935,7 +936,6 @@ unsafe extern "sysv64" fn enter_native_code(
 #[cfg(test)]
 mod tests {
     use std::env;
-    use std::fs;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use super::*;
@@ -982,7 +982,6 @@ mod tests {
     const ENDURANCE_SEED_VARIABLE: &str = "NAK_ENDURANCE_SEED";
     const DEFAULT_ENDURANCE_SECONDS: u64 = 60;
     const ENDURANCE_PROGRESS_INTERVAL: Duration = Duration::from_secs(60);
-    const DOOM_IMAGE_VARIABLE: &str = "NAK_DOOM_IMAGE";
     const DOOM_VIEW_W: u16 = 1030;
     const DOOM_VIEW_H: u16 = 700;
     const DOOM_SHORT_CALLS: u64 = 3;
@@ -1365,16 +1364,6 @@ mod tests {
         let right = right.view();
         let bytes = left.slice(offset, len, len);
         bytes.is_some() && bytes == right.slice(offset, len, len)
-    }
-
-    fn read_doom_image() -> Option<Vec<u8>> {
-        let image = env::var_os(DOOM_IMAGE_VARIABLE).and_then(|path| fs::read(path).ok());
-        if image.is_none() {
-            println!(
-                "{DOOM_IMAGE_VARIABLE} names no readable image, so the doom comparison is skipped"
-            );
-        }
-        image
     }
 
     fn create_doom_context(call: u64, hot_id: u64, clicked_id: u64) -> FrameContext {

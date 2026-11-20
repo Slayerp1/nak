@@ -38,12 +38,13 @@ use crate::view::{
 use nak_abi::{
     ABI_VERSION, ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, DISABLED_ID, EXT_ACTIVE_PAINT,
     EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_PAINT_BG, EXT_SIZING,
-    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
-    GpuPrimitive, HeaderError, LAYOUT_COL, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW,
-    LAYOUT_TEXT_INPUT, LAYOUT_WRAP, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, NakHeader,
+    EnvelopeError, FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW,
+    FrameContext, GpuPrimitive, HeaderError, LAYOUT_COL, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER,
+    LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WRAP, MAX_DESCRIPTION_SIZE, MAX_EXT_WORDS,
+    MAX_FRAME_ARENA_SIZE, MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION, MetadataTextError, NakHeader,
     NakManifestSection, OS_PAGE_SIZE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
-    PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, UiElement, WireRequest, WireResponse,
-    count_ext_record_words,
+    PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION,
+    TLV_TAG_TITLE, UiElement, WireRequest, WireResponse, count_ext_record_words,
 };
 use nak_ui::U32_DIGITS;
 
@@ -149,9 +150,9 @@ const SHOWCASE_START_US: u64 = 1_000_000;
 const SHOWCASE_FRAME_STEPS: u64 = 20;
 const SHOWCASE_GAP_US: u64 = 10_000_000;
 const SERVED_NAME: &str = "hello.nak";
-const STRESS_PAINTS: usize = 30;
+const STRESS_PAINTS: usize = 100;
 const STRESS_PAINT_MIN_W: u32 = 8;
-const STRESS_LARGEST_EXT_WORDS: usize = 256;
+const STRESS_LARGEST_EXT_WORDS: usize = 1024;
 const DASHBOARD_VIEW_W: u16 = 1280;
 const DASHBOARD_VIEW_H: u16 = 800;
 const DASHBOARD_CARDS: usize = 10_000;
@@ -163,6 +164,8 @@ const DASHBOARD_VALUE_OFFSET: usize = 4;
 const DASHBOARD_VALUE_DIGITS: [usize; 3] = [1, 2, 5];
 const LOAD_WAIT: Duration = Duration::from_secs(5);
 const OFF_CURVE_PUBKEY: [u8; 32] = [0x02; 32];
+const UNKNOWN_CRITICAL_TAG: u16 = 0x8001;
+const UNKNOWN_INFORMATIONAL_TAG: u16 = 0x007F;
 const OTHER_PUBKEY: [u8; 32] = [0x2A; 32];
 const PASS0_FRAME_ARENA_SIZE: u32 = 256 * 1024;
 const PASS0_DATA_BYTES: usize = 64;
@@ -378,22 +381,24 @@ fn build_verify_rows() -> Vec<HostileImage> {
     let code = [NOP, ret()].map(u32::to_le_bytes);
     let payload = [code.as_flattened(), b"hello", &[1, 2, 3, 4]].concat();
     let base = test_header(8, 5, 4);
-    let image = signed_image(base, &payload);
+    let title = build_tlv_record(TLV_TAG_TITLE, b"hello");
+    let image = signed_image(base, &[&payload[..], &title].concat());
     let resigned = |mutate: fn(&mut NakHeader)| {
         let mut header = base;
         mutate(&mut header);
         signed_image(header, &payload)
     };
-    let mut trailing = image.clone();
+    let mut trailing = signed_image(base, &payload);
     trailing.push(0);
     resign(&mut trailing);
     let rejected = |error| ViewError::Load(LoadError::Verify(error));
-    let capped = |error| rejected(NakVerifyError::Header(error));
+    let unwrapped = |error| rejected(NakVerifyError::Envelope(error));
+    let capped = |error| unwrapped(EnvelopeError::Header(error));
     let mut rows = vec![
         HostileImage::new(
             "truncated header",
             image[..HEADER_BYTES - 1].to_vec(),
-            rejected(NakVerifyError::TooShort {
+            unwrapped(EnvelopeError::TooShort {
                 len: HEADER_BYTES - 1,
             }),
         ),
@@ -408,9 +413,24 @@ fn build_verify_rows() -> Vec<HostileImage> {
             capped(HeaderError::UnsupportedAbiVersion(ABI_VERSION + 1)),
         ),
         HostileImage::new(
+            "ABI version before the oldest one",
+            resigned(|h| h.abi_version = MIN_ABI_VERSION - 1),
+            capped(HeaderError::UnsupportedAbiVersion(MIN_ABI_VERSION - 1)),
+        ),
+        HostileImage::new(
             "signed nonzero flags",
             resigned(|h| h.flags = 1),
             capped(HeaderError::UnsupportedFlags(1)),
+        ),
+        HostileImage::new(
+            "permission the Host does not know",
+            resigned(|h| h.permissions = 1),
+            capped(HeaderError::UnsupportedPermissions(1)),
+        ),
+        HostileImage::new(
+            "app version at u32::MAX",
+            resigned(|h| h.app_version = u32::MAX),
+            capped(HeaderError::InvalidAppVersion(u32::MAX)),
         ),
         HostileImage::new(
             "u32 wrap of code + rodata",
@@ -455,10 +475,7 @@ fn build_verify_rows() -> Vec<HostileImage> {
         HostileImage::new(
             "signed trailing byte",
             trailing,
-            rejected(NakVerifyError::LengthMismatch {
-                expected: image.len() as u64,
-                actual: image.len() as u64 + 1,
-            }),
+            unwrapped(EnvelopeError::MalformedTlv),
         ),
         HostileImage::new(
             "pubkey off the curve",
@@ -466,8 +483,107 @@ fn build_verify_rows() -> Vec<HostileImage> {
             rejected(NakVerifyError::InvalidPubkey),
         ),
     ];
+    rows.extend(build_tlv_rows(base, &payload));
     rows.extend(build_bit_flip_rows(&image));
     rows
+}
+
+fn build_tlv_rows(header: NakHeader, payload: &[u8]) -> Vec<HostileImage> {
+    let trailed = |name: &str, records: &[&[u8]], error| {
+        let image = signed_image(header, &[payload, &records.concat()].concat());
+        HostileImage::new(
+            name,
+            image,
+            ViewError::Load(LoadError::Verify(NakVerifyError::Envelope(error))),
+        )
+    };
+    let title = |text: &[u8]| build_tlv_record(TLV_TAG_TITLE, text);
+    let bad_title = |name: &str, text: &[u8], error| {
+        trailed(name, &[&title(text)], EnvelopeError::InvalidTitle(error))
+    };
+    let oversized_len = MAX_TRAILING_TLV_SIZE + 1 - TLV_HEADER_SIZE;
+    let oversized = build_tlv_record(UNKNOWN_INFORMATIONAL_TAG, &vec![b'a'; oversized_len]);
+    let mut cut = title(b"hello");
+    cut.truncate(cut.len() - 1);
+    let description = build_tlv_record(TLV_TAG_DESCRIPTION, b"words");
+    let long_description = vec![b'a'; MAX_DESCRIPTION_SIZE + 1];
+    let filler_len = MAX_TRAILING_TLV_SIZE - title(b"hello").len() - TLV_HEADER_SIZE;
+    let filler = build_tlv_record(UNKNOWN_INFORMATIONAL_TAG, &vec![b'l'; filler_len]);
+    vec![
+        trailed(
+            "trailing TLV past 64 KB",
+            &[&oversized],
+            EnvelopeError::TrailingTlvTooLarge(MAX_TRAILING_TLV_SIZE + 1),
+        ),
+        trailed("TLV record cut short", &[&cut], EnvelopeError::MalformedTlv),
+        trailed(
+            "TLV tag 0",
+            &[&build_tlv_record(0, b"x")],
+            EnvelopeError::ReservedTlvTag(0),
+        ),
+        trailed(
+            "TLV tag 0 with the critical bit",
+            &[&build_tlv_record(0x8000, b"x")],
+            EnvelopeError::ReservedTlvTag(0x8000),
+        ),
+        trailed(
+            "title twice",
+            &[&title(b"one"), &title(b"two")],
+            EnvelopeError::NonAscendingTlvTag(TLV_TAG_TITLE),
+        ),
+        trailed(
+            "description before the title",
+            &[&description, &title(b"hello")],
+            EnvelopeError::NonAscendingTlvTag(TLV_TAG_TITLE),
+        ),
+        trailed(
+            "unknown critical TLV tag",
+            &[&build_tlv_record(UNKNOWN_CRITICAL_TAG, b"x")],
+            EnvelopeError::UnsupportedCriticalTag(UNKNOWN_CRITICAL_TAG),
+        ),
+        bad_title("empty title", b"", MetadataTextError::Empty),
+        bad_title(
+            "title of invalid UTF-8",
+            &[b'a', 0xFF],
+            MetadataTextError::InvalidUtf8,
+        ),
+        bad_title(
+            "title with a C0 control",
+            b"a\x07b",
+            MetadataTextError::ForbiddenChar('\u{7}'),
+        ),
+        bad_title(
+            "title with a C1 control",
+            "a\u{85}b".as_bytes(),
+            MetadataTextError::ForbiddenChar('\u{85}'),
+        ),
+        bad_title(
+            "title with a BiDi override",
+            "a\u{202E}b".as_bytes(),
+            MetadataTextError::ForbiddenChar('\u{202E}'),
+        ),
+        trailed(
+            "description past 512 bytes",
+            &[&build_tlv_record(TLV_TAG_DESCRIPTION, &long_description)],
+            EnvelopeError::InvalidDescription(MetadataTextError::TooLong(MAX_DESCRIPTION_SIZE + 1)),
+        ),
+        HostileImage::new(
+            "unknown informational TLV tag that fills the 64 KB, skipped",
+            signed_image(
+                test_header(4, 0, 0),
+                &[&UNIMP.to_le_bytes()[..], &title(b"hello"), &filler].concat(),
+            ),
+            ViewError::Guest(GuestFault {
+                pc: ARENA_CODE_OFFSET,
+                trap: SandboxTrap::GuestPanic,
+            }),
+        ),
+    ]
+}
+
+fn build_tlv_record(tag: u16, value: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(value.len()).expect("a test TLV value fits u32");
+    [&tag.to_le_bytes()[..], &len.to_le_bytes(), value].concat()
 }
 
 fn build_bit_flip_rows(image: &[u8]) -> Vec<HostileImage> {
@@ -511,18 +627,22 @@ fn build_execution_rows() -> Vec<HostileImage> {
         ),
         run(
             "misaligned JALR",
-            &[u(LUI, T0, 1), i(ADDI, T0, T0, 2), i(JALR, ZERO, T0, 0)],
-            stop(2, InvalidCodeTarget(0x1002)),
+            &[
+                u(LUI, T0, ARENA_CODE_OFFSET >> 12),
+                i(ADDI, T0, T0, 2),
+                i(JALR, ZERO, T0, 0),
+            ],
+            stop(2, InvalidCodeTarget(ARENA_CODE_OFFSET + 2)),
         ),
         run(
             "branch below .text",
             &[b(BEQ, ZERO, ZERO, -8)],
-            stop(0, InvalidCodeTarget(0xFF8)),
+            stop(0, InvalidCodeTarget(ARENA_CODE_OFFSET - 8)),
         ),
         run(
             "JAL into the padding",
             &[j(ZERO, 4)],
-            stop(0, InvalidCodeTarget(0x1004)),
+            stop(0, InvalidCodeTarget(ARENA_CODE_OFFSET + 4)),
         ),
         run("UNIMP", &[UNIMP], stop(0, GuestPanic)),
         run("EBREAK", &[EBREAK], stop(0, GuestPanic)),
@@ -568,6 +688,7 @@ fn build_execution_rows() -> Vec<HostileImage> {
         )
     };
     let frame_end = l.frame_arena_offset + l.frame_arena_size;
+    let bss_end = l.data_offset + l.data_bss_size.next_multiple_of(OS_PAGE_SIZE);
     rows.extend([
         access(
             "store to .rodata",
@@ -577,10 +698,11 @@ fn build_execution_rows() -> Vec<HostileImage> {
         ),
         load("Null Page", 0),
         load("guard page after .rodata", l.data_offset - OS_PAGE_SIZE),
-        load("guard page after .bss", l.stack_offset - OS_PAGE_SIZE),
-        load("guard page above the stack", l.stack_top),
+        load("guard page after .bss", bss_end),
         load("guard page after the Frame Arena", frame_end),
         load("end of the heap", l.heap_offset + l.heap_size),
+        load("guard page below the stack", l.stack_offset - 4),
+        load("guard page above the stack", l.stack_top),
     ]);
     rows
 }
@@ -995,10 +1117,10 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
     tampered[code_size..code_size + 4].copy_from_slice(&(header.code_size + 4).to_le_bytes());
     assert_eq!(
         verify_nak(&tampered).err(),
-        Some(NakVerifyError::LengthMismatch {
+        Some(NakVerifyError::Envelope(EnvelopeError::TruncatedPayload {
             expected: image.len() as u64 + 4,
             actual: image.len() as u64,
-        })
+        }))
     );
 
     let entry = packed

@@ -30,6 +30,7 @@ winit = "0.30"
 x11rb = { version = "0.13", default-features = false }
 libc = { version = "0.2", default-features = false }
 png = "0.18"
+sha2 = { version = "0.10", default-features = false }
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
 zeno = "0.3"
 

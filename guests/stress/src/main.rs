@@ -6,11 +6,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use nak_sdk::{FrameContext, Paint, Style, Ui, heap_alloc, nak_main};
 
-const NODES: u32 = 100;
-const NUMBERS: u32 = 100;
-const PAINTS: u32 = 30;
+const NODES: u32 = 400;
+const NUMBERS: u32 = 400;
+const PAINTS: u32 = 100;
 const PAINT_MIN_W: u16 = 8;
-const FRAME_ARENA_SIZE: u32 = 4096;
+const FRAME_ARENA_SIZE: u32 = 16 * 1024;
 const OVERSIZED_PART_LEN: usize = FRAME_ARENA_SIZE as usize + 1;
 const OVERSIZED_PARTS_PERIOD: u32 = 3;
 const PAINTS_PERIOD: u32 = 4;

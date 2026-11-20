@@ -745,6 +745,7 @@ dependencies = [
  "nak-ui",
  "nakd",
  "png",
+ "sha2",
  "skrifa",
  "windows-sys 0.61.2",
  "winit",
@@ -760,6 +761,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.3.4",
  "nak-abi",
+ "sha2",
 ]
 
 [[package]]

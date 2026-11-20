@@ -1,5 +1,7 @@
 //! Integer layout solver shared by `.nak` guests and the host shell.
-//! Validates the `parent_idx < i` tree order and copies guest slices out of shared memory, resolves intrinsic and final widths, wraps text, resolves heights, and emits culled `GpuPrimitive` records straight into the frame slot.
+//! Validates the `parent_idx < i` tree order and copies the guest frame out of shared memory through `GuestArena`,
+//! resolves intrinsic and final widths, wraps text, resolves heights, and emits culled `GpuPrimitive` records straight
+//! into the frame slot.
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};
@@ -8,7 +10,7 @@ use core::iter;
 use core::mem;
 use core::ops::{ControlFlow, Range};
 
-use crate::sandbox::GuestArena;
+use crate::sandbox::{AppendError, GuestArena};
 use nak_abi::{
     ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
     ANCHOR_RIGHT, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
@@ -18,14 +20,16 @@ use nak_abi::{
     ICON_CLOSE, ICON_COUNT, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED,
     LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW,
     LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE,
-    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, TEXT_INPUT_HEADER_SIZE, UiElement,
-    count_ext_record_words,
+    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, UiElement, count_ext_record_words,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui, find_ext_idx};
 
 const MASONRY_FLAGS: u32 = LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_MASONRY;
 const MAX_MASONRY_COLS: usize = 16;
 const MAX_PERMILLE: u16 = 1000;
+// @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of text, so a `.nak` that aliases
+// 10,000 elements onto one multi-MB string cannot turn Passes 1, 3 and 4 into gigabytes of glyph work.
+const MAX_TEXT_BYTES: usize = MAX_FRAME_ARENA_SIZE as usize;
 // The bound of every size and position the solver stores. Three of them and the paddings of an element add up inside `i32`, and the page of 10,000 dashboard cards is 604,570 px
 const MAX_PX: i32 = 1 << 29;
 const CARET_WIDTH_PX: i64 = 1;
@@ -416,16 +420,14 @@ impl CapturedFrame {
         self.snap_text_offsets.resize(n, 0);
         text_bytes.clear();
         self.rgba_scratch.clear();
-        self.ext_words.clear();
-        // @SECURITY The ext table is copied once, so a guest sharing the Frame Arena cannot change a record between this check and the paint, and a table that is unaligned, too long or outside the readable tail counts as empty
-        let ext_table = ((ctx.ext_offset & 3) == 0 && ctx.ext_count <= MAX_EXT_WORDS)
-            .then(|| arena.slice(ctx.ext_offset, ctx.ext_count * 4, frame_bytes_used))
-            .flatten();
-        if let Some(bytes) = ext_table {
-            let words = bytes.as_chunks::<4>().0.iter();
-            self.ext_words
-                .extend(words.map(|word| u32::from_le_bytes(*word)));
-        }
+        // @SECURITY The ext table is copied once, so a guest sharing the Frame Arena cannot change a record between this check
+        // and the paint. A table that is unaligned, too long or outside the readable sections leaves `ext_words` empty
+        let _ = arena.read_ext_words(
+            ctx.ext_offset,
+            ctx.ext_count,
+            frame_bytes_used,
+            &mut self.ext_words,
+        );
 
         let mut has_invalid_text = false;
         for i in 0..n {
@@ -465,75 +467,35 @@ impl CapturedFrame {
                 }
             }
 
-            let raw = if (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0 {
-                let Some(raw) = read_text_input(arena, &elem) else {
-                    cold_path();
-                    return Err(LayoutError::InvalidTextInput { index: i });
-                };
-                self.text_inputs.push(TextInput {
-                    id: elem.id,
-                    index: i,
-                    address: elem.text_offset,
-                    capacity: elem.text_len,
-                    is_multiline: (elem.layout_flags & LAYOUT_WRAP) != 0,
-                });
-                raw
+            if (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0 {
+                self.capture_text_input(arena, i, text_bytes, &mut has_invalid_text)?;
             } else if (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 {
-                // @SECURITY Require `src_w > 0 && src_h > 0`, 4-byte alignment, and exact byte length `src_w * src_h * 4 == text_len` so `uber_ui.slang` never reads out-of-bounds BDA memory when `p.bg_color == 0` or a dimension is zero
-                let src_w = elem.bg_color & 0xFFFF;
-                let src_h = elem.bg_color >> 16;
-                let expected_bytes = (src_w as u64) * (src_h as u64) * 4;
-                if src_w == 0
-                    || src_h == 0
-                    || (elem.text_offset & 3) != 0
-                    || expected_bytes != (elem.text_len as u64)
-                {
-                    cold_path();
-                    return Err(LayoutError::from_rgba_element(i, &elem));
-                }
-                let Some(pixels) = arena.slice(elem.text_offset, elem.text_len, frame_bytes_used)
-                else {
-                    cold_path();
-                    return Err(LayoutError::from_rgba_element(i, &elem));
-                };
-                self.copy_rgba_pixels(i, pixels)?;
-                continue;
+                self.copy_rgba_pixels(arena, i, frame_bytes_used)?;
             } else if elem.text_len > 0 {
-                let Some(raw) = arena.slice(elem.text_offset, elem.text_len, frame_bytes_used)
-                else {
+                let start = text_bytes.len();
+                let copied = arena.append_slice(
+                    elem.text_offset,
+                    elem.text_len,
+                    frame_bytes_used,
+                    MAX_TEXT_BYTES,
+                    text_bytes,
+                );
+                if let Err(error) = copied {
                     cold_path();
-                    return Err(LayoutError::TextSliceOutOfBounds {
-                        index: i,
-                        offset: elem.text_offset,
-                        len: elem.text_len,
+                    return Err(match error {
+                        AppendError::InvalidRange => LayoutError::TextSliceOutOfBounds {
+                            index: i,
+                            offset: elem.text_offset,
+                            len: elem.text_len,
+                        },
+                        AppendError::OutputFull => LayoutError::TextScratchOverflow,
                     });
-                };
-                raw
-            } else {
-                continue;
-            };
-
-            // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of text, so a `.nak` that aliases 10,000 elements onto one multi-MB string cannot turn Passes 1, 3 and 4 into gigabytes of glyph work
-            if text_bytes.len() + raw.len() > (MAX_FRAME_ARENA_SIZE as usize) {
-                cold_path();
-                return Err(LayoutError::TextScratchOverflow);
-            }
-            let start = text_bytes.len();
-            self.snap_text_offsets[i] = start as u32;
-            text_bytes.extend_from_slice(raw);
-            // @SECURITY One check after the loop covers the whole buffer, and a text that starts on a continuation byte passes it when the text before it ends with the start of that character. The flag rejects such a text, so every text starts and ends on a character boundary, which the slices of `get_element_text` need
-            has_invalid_text |= text_bytes
-                .get(start)
-                .is_some_and(|byte| (byte & 0xC0) == 0x80);
-            // A field of one line drops the line breaks its guest wrote, like an input of a browser, so its text and its copy stay on one line. The check comes first, so a character that a line break cuts fails the frame
-            if (elem.layout_flags & (LAYOUT_TEXT_INPUT | LAYOUT_WRAP)) == LAYOUT_TEXT_INPUT {
-                if str::from_utf8(&text_bytes[start..]).is_ok() {
-                    remove_line_breaks(text_bytes, start);
-                } else {
-                    has_invalid_text = true;
                 }
+                // @PERF `append_slice` copies exactly `text_len` bytes, so the element keeps its `text_len` and the loop
+                // writes no cache line of `elements`
+                self.snap_text_offsets[i] = start as u32;
+                has_invalid_text |= is_continuation_byte_at(text_bytes, start);
             }
-            self.elements[i].text_len = (text_bytes.len() - start) as u32;
         }
 
         // @INVARIANT The Host finds the text input with focus by its id, so two fields of one frame never share an id
@@ -571,16 +533,99 @@ impl CapturedFrame {
         }
     }
 
-    // @PERF Stays out of line so the Pass 0 loop keeps its size for the elements that hold no pixels. Inlined, Pass 0 of 100,000 elements with no RGBA buffer measured 11 % slower
+    // @PERF Stays out of line so the Pass 0 loop keeps its size for the elements that hold no pixels. Inlined, Pass 0 of
+    // 100,000 elements with no RGBA buffer measured 11 % slower. It reads the element itself, since a reference to the
+    // copy in the loop would put that copy of every element on the stack.
     #[inline(never)]
-    fn copy_rgba_pixels(&mut self, index: usize, pixels: &[u8]) -> Result<(), LayoutError> {
-        // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of pixels, so a `.nak` that aliases 10,000 elements onto one 4 MB buffer cannot turn Pass 0 into gigabytes of memcpy
-        if self.rgba_scratch.len() + pixels.len() > (MAX_FRAME_ARENA_SIZE as usize) {
+    fn copy_rgba_pixels(
+        &mut self,
+        arena: &GuestArena,
+        index: usize,
+        frame_bytes_used: u32,
+    ) -> Result<(), LayoutError> {
+        let elem = self.elements[index];
+        // @SECURITY Require `src_w > 0 && src_h > 0`, 4-byte alignment, and exact byte length `src_w * src_h * 4 == text_len`
+        // so `uber_ui.slang` never reads out-of-bounds BDA memory when `p.bg_color == 0` or a dimension is zero.
+        let src_w = elem.bg_color & 0xFFFF;
+        let src_h = elem.bg_color >> 16;
+        let expected_bytes = (src_w as u64) * (src_h as u64) * 4;
+        if src_w == 0
+            || src_h == 0
+            || (elem.text_offset & 3) != 0
+            || expected_bytes != (elem.text_len as u64)
+        {
             cold_path();
-            return Err(LayoutError::RgbaScratchOverflow);
+            return Err(LayoutError::from_rgba_element(index, &elem));
         }
-        self.snap_text_offsets[index] = self.rgba_scratch.len() as u32;
-        self.rgba_scratch.extend_from_slice(pixels);
+        let start = self.rgba_scratch.len();
+        // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of pixels, so a `.nak` that
+        // aliases 10,000 elements onto one 4 MB buffer cannot turn Pass 0 into gigabytes of memcpy.
+        let copied = arena.append_slice(
+            elem.text_offset,
+            elem.text_len,
+            frame_bytes_used,
+            MAX_FRAME_ARENA_SIZE as usize,
+            &mut self.rgba_scratch,
+        );
+        match copied {
+            Ok(()) => {
+                self.snap_text_offsets[index] = start as u32;
+                Ok(())
+            }
+            Err(AppendError::InvalidRange) => {
+                cold_path();
+                Err(LayoutError::from_rgba_element(index, &elem))
+            }
+            Err(AppendError::OutputFull) => {
+                cold_path();
+                Err(LayoutError::RgbaScratchOverflow)
+            }
+        }
+    }
+
+    // @PERF Stays out of line like `copy_rgba_pixels`, so the copy of a text input and its record stay out of the Pass 0
+    // loop of the texts.
+    #[inline(never)]
+    fn capture_text_input(
+        &mut self,
+        arena: &GuestArena,
+        index: usize,
+        text_bytes: &mut Vec<u8>,
+        has_invalid_text: &mut bool,
+    ) -> Result<(), LayoutError> {
+        let elem = self.elements[index];
+        let start = text_bytes.len();
+        let copied = if is_text_input_element(&elem) {
+            arena.append_text_input(elem.text_offset, elem.text_len, MAX_TEXT_BYTES, text_bytes)
+        } else {
+            Err(AppendError::InvalidRange)
+        };
+        if let Err(error) = copied {
+            cold_path();
+            return Err(match error {
+                AppendError::InvalidRange => LayoutError::InvalidTextInput { index },
+                AppendError::OutputFull => LayoutError::TextScratchOverflow,
+            });
+        }
+        self.text_inputs.push(TextInput {
+            id: elem.id,
+            index,
+            address: elem.text_offset,
+            capacity: elem.text_len,
+            is_multiline: (elem.layout_flags & LAYOUT_WRAP) != 0,
+        });
+        self.snap_text_offsets[index] = start as u32;
+        *has_invalid_text |= is_continuation_byte_at(text_bytes, start);
+        // A field of one line drops the line breaks its guest wrote, like an input of a browser, so its text and its copy
+        // stay on one line. The check comes first, so a character that a line break cuts fails the frame.
+        if (elem.layout_flags & LAYOUT_WRAP) == 0 {
+            if str::from_utf8(&text_bytes[start..]).is_ok() {
+                remove_line_breaks(text_bytes, start);
+            } else {
+                *has_invalid_text = true;
+            }
+        }
+        self.elements[index].text_len = (text_bytes.len() - start) as u32;
         Ok(())
     }
 
@@ -2978,19 +3023,20 @@ fn read_size_bounds(ext_words: &[u32], elem: &UiElement) -> SizeBounds {
     SizeBounds::read_sizing_block(ext_words, elem.ext_idx() as usize)
 }
 
-// @SECURITY The header sits 4-byte aligned in .data + .bss or the heap, the sections that outlive the frame, a capacity near u32::MAX fails the checked sum, and only the first len bytes are returned
 // @INVARIANT No field has `DISABLED_ID`, so the focused field never has the id that every disabled control answers for
-fn read_text_input<'a>(arena: &GuestArena<'a>, elem: &UiElement) -> Option<&'a [u8]> {
-    let capacity = elem.text_len;
+fn is_text_input_element(elem: &UiElement) -> bool {
     let is_rgba = (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0;
-    let has_field_id = elem.id != 0 && elem.id != DISABLED_ID;
-    if !has_field_id || is_rgba || capacity == 0 || (elem.text_offset & 3) != 0 {
-        return None;
-    }
-    let field_bytes = capacity.checked_add(TEXT_INPUT_HEADER_SIZE as u32)?;
-    let field = arena.slice_persistent(elem.text_offset, field_bytes)?;
-    let (header, bytes) = field.split_first_chunk::<TEXT_INPUT_HEADER_SIZE>()?;
-    bytes.get(..u32::from_le_bytes(*header) as usize)
+    elem.id != 0 && elem.id != DISABLED_ID && !is_rgba
+}
+
+// @SECURITY One check after the loop covers the whole buffer, and a text that starts on a continuation byte passes it when
+// the text before it ends with the start of that character. The flag rejects such a text, so every text starts and ends
+// on a character boundary, which the slices of `get_element_text` need.
+#[inline(always)]
+fn is_continuation_byte_at(text_bytes: &[u8], start: usize) -> bool {
+    text_bytes
+        .get(start)
+        .is_some_and(|byte| (byte & 0xC0) == 0x80)
 }
 
 fn remove_line_breaks(text_bytes: &mut Vec<u8>, start: usize) {

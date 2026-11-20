@@ -19,7 +19,7 @@ use crate::fetch::tests::parse_link;
 use crate::fetch::{LoadError, LoadPayload, LoadResult, RemoteAddress};
 use crate::layout::tests::PRIMITIVE_CAPACITY;
 use crate::layout::{
-    ClipRect, FontAtlas, LayoutError, LayoutSolveResult, LayoutSolver, OVERLAY, RGBA_BUFFER_LEAF,
+    ClipRect, FontAtlas, LayoutError, LayoutSolveResult, LayoutSolver, OVERLAY, PIXELS_LEAF,
     TEXT_INPUT_LEAF,
 };
 use crate::os::startup::StartupTimer;
@@ -50,7 +50,7 @@ use nak_abi::{
     LEAF_KIND_SHIFT, MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS,
     MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE, MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION,
     MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK,
-    PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
+    PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS,
     PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION,
     TLV_TAG_TITLE, UiElement, WATCH_BOX_AND_VIS, WATCH_SHIFT, WireRequest, WireResponse,
     count_ext_record_words,
@@ -129,7 +129,7 @@ const PICTURE: GpuPrimitive = GpuPrimitive {
     shadow_blur: 0.0,
     clip_min_xy: GpuPrimitive::pack_xy(0, 0),
     clip_max_xy: GpuPrimitive::pack_xy(VIEW_W, VIEW_H),
-    kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_ICON_RGBA, 0),
+    kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_PIXELS, 0),
     border_width: 0.0,
 };
 const PICTURE_TEXELS: [u32; 4] = [0xF38B_A8FF, 0xA6E3_A1FF, 0x89B4_FAFF, 0xFAB3_87FF];
@@ -352,7 +352,7 @@ fn find_element_by_text(instance: &NakInstance, solver: &LayoutSolver, text: &st
         .find(|&index| {
             let element = solver.elements()[index];
             element.text_len > 0
-                && element.layout_flags & LEAF_KIND_MASK != RGBA_BUFFER_LEAF
+                && element.layout_flags & LEAF_KIND_MASK != PIXELS_LEAF
                 && read_element_text(instance, solver, index) == text
         })
         .unwrap_or_else(|| panic!("no element shows {text:?}"))
@@ -777,12 +777,12 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         row(name, &[text(offset, len)], frame_bytes_used, error)
     };
     let rgba = |text_offset: u32, text_len: u32, src_w: u32, src_h: u32| UiElement {
-        layout_flags: RGBA_BUFFER_LEAF,
+        layout_flags: PIXELS_LEAF,
         bg_color: src_w | (src_h << 16),
         ..text(text_offset, text_len)
     };
     let picture = |name: &str, offset: u32, len: u32, src_w: u32, src_h: u32| {
-        let error = LayoutError::InvalidRgbaBuffer {
+        let error = LayoutError::InvalidPixels {
             index: 0,
             src_w,
             src_h,
@@ -958,14 +958,14 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             tail,
             LayoutError::TextScratchOverflow,
         ),
-        picture("RGBA buffer of zero size", l.rodata_offset, 0, 0, 0),
-        picture("misaligned RGBA buffer", l.rodata_offset + 2, 4, 1, 1),
+        picture("pixels of zero size", l.rodata_offset, 0, 0, 0),
+        picture("misaligned pixels", l.rodata_offset + 2, 4, 1, 1),
         picture("RGBA length off its size", l.rodata_offset, 8, 2, 2),
         row(
             "pictures that alias one buffer past the pixel snapshot",
             &pictures,
             0,
-            LayoutError::RgbaScratchOverflow,
+            LayoutError::PixelScratchOverflow,
         ),
         field("text input in .rodata", l.rodata_offset, 8, 0),
         field("text input in the frame tail", frame_end - 16, 8, 16),
@@ -1930,7 +1930,7 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
                 .expect("the picture fits the dynamic region");
             let picture = GpuPrimitive {
                 kind_and_offset: GpuPrimitive::pack_kind_and_offset(
-                    PRIM_KIND_ICON_RGBA,
+                    PRIM_KIND_PIXELS,
                     picture_offset,
                 ),
                 ..PICTURE

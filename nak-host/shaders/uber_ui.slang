@@ -119,7 +119,7 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         return unpack_premul(p.bg_color) * shadow_mask;
     }
 
-    // KIND 0 (SDF Rounded Box) & KIND 2 (1D Color Icon / Emoji / Framebuffer with SDF Box/Border/Shadow)
+    // KIND 0 (SDF Rounded Box) & KIND 2 (Pixels with SDF Box/Border/Shadow)
     float fill_alpha = 1.0 - smoothstep(-0.5, 0.5, dist);
 
     float4 card_pm = float4(0.0);

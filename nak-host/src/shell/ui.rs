@@ -12,9 +12,9 @@ use nak_abi::{
     ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT,
 };
 use nak_ui::{
-    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ICON_FONT_SIZE, PILL_FONT_SIZE,
-    PILL_MIN_WIDTH, Style, Theme, Tone, Ui, Variant, calculate_pill_label_width, id, item_id,
-    pick_icon_text, with_alpha,
+    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ICON_FONT_SIZE, Style, TAB_FONT_SIZE,
+    TAB_MIN_WIDTH, Theme, Tone, Ui, Variant, calculate_tab_label_width, icon_text, id, item_id,
+    with_alpha,
 };
 
 pub(super) const BAR_PADDING_X: u16 = 4;
@@ -52,7 +52,7 @@ const BAR_PADDING_Y: u16 = (BAR_HEIGHT - BUTTON_HEIGHT) / 2;
 const BAR_GAP: u16 = 4;
 const TAB_ROW_BUTTONS: u32 = 5;
 const TAB_ROW_GAPS: u32 = 6;
-const PILL_MAX_WIDTH: u32 = 220;
+const TAB_MAX_WIDTH: u32 = 220;
 const BANNER_GAP: u16 = 8;
 const DIVIDER_BAND_PX: u16 = 8;
 const DIVIDER_LINE_PX: u16 = 2;
@@ -68,8 +68,8 @@ const BAR_DOT_INSET: u16 = 4;
 const AUTOSCROLL_RING_PX: u16 = 22;
 const AUTOSCROLL_DOT_PX: u16 = 4;
 const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
-const PILL_TITLE_SEPARATOR: &str = " | ";
-const PILL_TITLE_CUT: &str = "..";
+const TAB_TITLE_SEPARATOR: &str = " | ";
+const TAB_TITLE_CUT: &str = "..";
 const BAR_STYLE: Style = Style::new()
     .row()
     .center_cross()
@@ -107,12 +107,12 @@ pub(super) fn write_window_bar(
             .gap(BAR_GAP);
         ui.container(strip_style, |ui| {
             for (index, tab) in tabs.iter().enumerate() {
-                let width = strip.get_pill_width(index);
+                let width = strip.tab_width(index);
                 let is_active = index == active;
                 let dot_color = pick_trust_color(tab, theme);
-                let label_width = calculate_pill_label_width(width, is_active, dot_color.is_some());
-                let title = fit_pill_title(format_tab_title(tab), label_width);
-                ui.tab_pill(
+                let label_width = calculate_tab_label_width(width, is_active, dot_color.is_some());
+                let title = fit_tab_title(format_tab_title(tab), label_width);
+                ui.tab(
                     item_id(TAB_ID_NAME, tab.serial),
                     item_id(TAB_CLOSE_ID_NAME, tab.serial),
                     &title,
@@ -170,7 +170,7 @@ pub(super) fn write_scrollbars(
             with_alpha(theme.text_muted, SCROLLBAR_REST_ALPHA)
         };
         let band_x = rect.max_x - i32::from(SCROLLBAR_BAND_PX);
-        ui.overlay_at(band_x, rect.min_y, |ui| {
+        write_overlay_at(ui, band_x, rect.min_y, |ui| {
             let band = Style::new()
                 .col()
                 .center_cross()
@@ -202,7 +202,7 @@ pub(super) fn write_cells(
     for (index, &rect) in rects.iter().enumerate().take(tab.views.len()) {
         let edited = edited.filter(|_| index == tab.active_view);
         let is_revealed = revealed_view == Some(index);
-        ui.overlay_at(rect.min_x, rect.min_y, |ui| {
+        write_overlay_at(ui, rect.min_x, rect.min_y, |ui| {
             write_cell(
                 ui,
                 tab,
@@ -235,12 +235,17 @@ pub(super) fn write_dividers(
         let band = Style::new().center_main().id(divider);
         if divider == DIVIDER_CROSS {
             let cross = band.w(DIVIDER_BAND_PX).h(DIVIDER_BAND_PX);
-            ui.overlay_at(line.min_x - band_offset, line.min_y - band_offset, |ui| {
-                ui.element(cross);
-            });
+            write_overlay_at(
+                ui,
+                line.min_x - band_offset,
+                line.min_y - band_offset,
+                |ui| {
+                    ui.element(cross);
+                },
+            );
         } else if line.min_x == line.max_x {
             let band = band.row().w(DIVIDER_BAND_PX).h(line.get_height());
-            ui.overlay_at(line.min_x - band_offset, line.min_y, |ui| {
+            write_overlay_at(ui, line.min_x - band_offset, line.min_y, |ui| {
                 ui.container(band, |ui| {
                     let line = Style::new().w(DIVIDER_LINE_PX).expand_h().bg(line_color);
                     ui.element(line);
@@ -248,7 +253,7 @@ pub(super) fn write_dividers(
             });
         } else {
             let band = band.col().w(line.get_width()).h(DIVIDER_BAND_PX);
-            ui.overlay_at(line.min_x, line.min_y - band_offset, |ui| {
+            write_overlay_at(ui, line.min_x, line.min_y - band_offset, |ui| {
                 ui.container(band, |ui| {
                     let line = Style::new().h(DIVIDER_LINE_PX).expand_w().bg(line_color);
                     ui.element(line);
@@ -263,13 +268,13 @@ pub(super) fn write_active_border(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect
         .w(rect.get_width())
         .h(rect.get_height())
         .border(ui.theme.primary, 1);
-    ui.overlay_at(rect.min_x, rect.min_y, |ui| {
+    write_overlay_at(ui, rect.min_x, rect.min_y, |ui| {
         ui.element(border);
     });
 }
 
 pub(super) fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool) {
-    ui.overlay_at(BAR_PADDING_X.into(), BAR_HEIGHT.into(), |ui| {
+    write_overlay_at(ui, BAR_PADDING_X.into(), BAR_HEIGHT.into(), |ui| {
         let panel = ui
             .style_panel()
             .col()
@@ -306,22 +311,31 @@ pub(super) fn write_autoscroll_ring(ui: &mut Ui<&mut LayoutSolver>, origin: [i16
         .radius(AUTOSCROLL_DOT_PX / 2)
         .bg(color);
     let [x, y] = origin.map(|value| i32::from(value) - i32::from(AUTOSCROLL_RING_PX / 2));
-    ui.overlay_at(x, y, |ui| {
+    write_overlay_at(ui, x, y, |ui| {
         ui.container(ring, |ui| {
             ui.element(dot);
         });
     });
 }
 
+pub(super) fn write_overlay_at(
+    ui: &mut Ui<&mut LayoutSolver>,
+    x: i32,
+    y: i32,
+    children: impl FnOnce(&mut Ui<&mut LayoutSolver>),
+) {
+    ui.container(Style::new().overlay().row().offset(x, y), children);
+}
+
 struct TabStrip {
     width: u16,
-    pill_width: u16,
-    wider_pills: usize,
+    base_tab_width: u16,
+    wider_tabs: usize,
 }
 
 impl TabStrip {
-    fn get_pill_width(&self, index: usize) -> u16 {
-        self.pill_width + u16::from(index < self.wider_pills)
+    fn tab_width(&self, index: usize) -> u16 {
+        self.base_tab_width + u16::from(index < self.wider_tabs)
     }
 }
 
@@ -333,21 +347,21 @@ fn calculate_tab_strip(window_w: u32, tab_count: usize, capture_hint_w: Option<u
         + TAB_ROW_GAPS * gap
         + capture_hint_w.map_or(0, |width| width + gap);
     let space = window_w.saturating_sub(fixed);
-    let pills_space = space.saturating_sub((tab_count - 1) * gap);
-    let share = pills_space / tab_count;
-    let pill_width = share.clamp(u32::from(PILL_MIN_WIDTH), PILL_MAX_WIDTH);
-    let wider_pills = if pill_width == share && pill_width < PILL_MAX_WIDTH {
-        pills_space % tab_count
+    let tabs_space = space.saturating_sub((tab_count - 1) * gap);
+    let share = tabs_space / tab_count;
+    let base_tab_width = share.clamp(u32::from(TAB_MIN_WIDTH), TAB_MAX_WIDTH);
+    let wider_tabs = if base_tab_width == share && base_tab_width < TAB_MAX_WIDTH {
+        tabs_space % tab_count
     } else {
         0
     };
-    let width = (tab_count * pill_width + wider_pills + (tab_count - 1) * gap)
+    let width = (tab_count * base_tab_width + wider_tabs + (tab_count - 1) * gap)
         .min(space)
         .max(1);
     TabStrip {
         width: clamp_to_u16(width),
-        pill_width: clamp_to_u16(pill_width),
-        wider_pills: wider_pills as usize,
+        base_tab_width: clamp_to_u16(base_tab_width),
+        wider_tabs: wider_tabs as usize,
     }
 }
 
@@ -359,25 +373,25 @@ fn format_tab_title(tab: &Tab) -> Cow<'_, str> {
     Cow::Owned(format!(
         "({}) {}",
         titles.len(),
-        titles.join(PILL_TITLE_SEPARATOR)
+        titles.join(TAB_TITLE_SEPARATOR)
     ))
 }
 
-fn fit_pill_title<'a>(title: Cow<'a, str>, width: u16) -> Cow<'a, str> {
+fn fit_tab_title<'a>(title: Cow<'a, str>, width: u16) -> Cow<'a, str> {
     let width = i32::from(width);
-    if measure_text_width(&BakedAtlas, &title, PILL_FONT_SIZE) <= width {
+    if measure_text_width(&BakedAtlas, &title, TAB_FONT_SIZE) <= width {
         return title;
     }
-    let room = width - measure_text_width(&BakedAtlas, PILL_TITLE_CUT, PILL_FONT_SIZE);
+    let room = width - measure_text_width(&BakedAtlas, TAB_TITLE_CUT, TAB_FONT_SIZE);
     let end = title
         .char_indices()
         .map(|(index, _)| index)
         .take_while(|&index| {
-            measure_text_width(&BakedAtlas, &title[..index], PILL_FONT_SIZE) <= room
+            measure_text_width(&BakedAtlas, &title[..index], TAB_FONT_SIZE) <= room
         })
         .last()
         .unwrap_or(0);
-    Cow::Owned(format!("{}{PILL_TITLE_CUT}", title[..end].trim_end()))
+    Cow::Owned(format!("{}{TAB_TITLE_CUT}", title[..end].trim_end()))
 }
 
 fn pick_trust_color(tab: &Tab, theme: &Theme) -> Option<u32> {
@@ -503,7 +517,7 @@ fn write_menu_item(
         .gap(MENU_ICON_GAP);
     ui.container(item, |ui| {
         let icon_style = Style::new().font(ICON_FONT_SIZE).text_color(color);
-        ui.text(icon_style, pick_icon_text(icon));
+        ui.text(icon_style, icon_text(icon));
         let label_style = Style::new().expand_w().font(MENU_FONT_PX).text_color(color);
         ui.text(label_style, label);
         if has_warning {
@@ -517,7 +531,7 @@ fn write_warning_dot(ui: &mut Ui<&mut LayoutSolver>, place: Style) {
         .w(WARNING_DOT_PX)
         .h(WARNING_DOT_PX)
         .radius(WARNING_DOT_PX / 2)
-        .bg(ui.theme.pick_tone_color(Tone::Warning));
+        .bg(ui.theme.tone_color(Tone::Warning));
     ui.container(place, |ui| {
         ui.element(dot);
     });

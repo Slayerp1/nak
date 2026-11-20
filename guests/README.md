@@ -103,8 +103,8 @@ nak_main!(render, state: App = App { clicks: 0 }, title = "Counter", description
 - **Instruction budget.** One `render` runs at most 35,000,000 instructions, and the first one 160,000,000. A guest past the budget stops with `OutOfFuel`.
 - **Text field buffers.** The `TextBuffer` of a text field is a `static`, because the Host writes into it between two frames. A `TextBuffer` that only holds text to show can be a field of `App`.
 - **Large arrays.** One field of `App` that is not zero puts the whole `App` into the `.nak` file. A large array of zeros goes in a separate `static` or on the heap.
-- **Pictures.** `ui.rgba_buffer` takes premultiplied `0xRRGGBBAA` pixels. `Style` colors have straight alpha, and `premultiply` turns one into a pixel.
-- **Charts and drawings.** `nak-ui` has no line, path or gradient. The guest draws a chart into pixels and shows them with `ui.rgba_buffer`.
+- **Pictures.** `ui.pixels` takes premultiplied `0xRRGGBBAA` pixels. `Style` colors have straight alpha, and `premultiply` turns one into a pixel.
+- **Charts and drawings.** `nak-ui` has no line, path or gradient. The guest draws a chart into pixels and shows them with `ui.pixels`.
 - **Floats.** `riscv32im` has no FPU, so `f32` and `f64` run as integer code. An `f32` add costs about 60 instructions, a multiply 45 and a divide 95. `f64` costs about twice that.
 - **Math functions.** `core` has no `sin` on stable Rust. The `libm` crate has it, and `libm::sinf` costs about 1,350 instructions.
 
@@ -129,7 +129,7 @@ fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
     if app.pixels.is_empty() {
         app.pixels = heap_alloc_slice(WIDTH * HEIGHT, 0).unwrap_or_default();
     }
-    ui.rgba_buffer(Style::new(), app.pixels, WIDTH as u16, HEIGHT as u16);
+    ui.pixels(Style::new(), app.pixels, WIDTH as u16, HEIGHT as u16);
 }
 
 nak_main!(render, state: App = App { pixels: &mut [] });
@@ -152,7 +152,7 @@ A label centered on the height `y` of a chart. The box is `2 * H` tall and cente
 
 ```rust
 const H: i32 = 20;
-ui.overlay_at(0, y - H, |ui| {
+ui.container(Style::new().overlay().offset(0, y - H), |ui| {
     ui.container(Style::new().row().h(2 * H as u16).center_cross(), |ui| {
         ui.text(Style::new().font(14).text_color(theme.text_muted), "50 ms");
     });

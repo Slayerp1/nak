@@ -252,10 +252,10 @@ pub const LEAF_BOX: u32 = 0;
 /// Pass 0 copies the first `len` bytes and drops `\n` and `\r` from a field without `LAYOUT_TEXT_WRAP`, and `text_len`
 /// becomes the length it kept. The Host draws the caret and the selection of the field with focus.
 pub const LEAF_TEXT_INPUT: u32 = 1;
-/// Indicates that `text_offset` and `text_len` reference a 4-byte-aligned premultiplied
-/// `0xRRGGBBAA` pixel buffer in the Arena (`bg_color` packs `src_w | (src_h << 16)`),
-/// emitted by Pass 4 as `PRIM_KIND_ICON_RGBA` with full SDF rounded corners, border, and shadow.
-pub const LEAF_RGBA_BUFFER: u32 = 2;
+/// Marks the pixels of `Ui::pixels`. `text_offset` and `text_len` reference a 4-byte-aligned buffer of premultiplied
+/// `0xRRGGBBAA` pixels in the Arena (`bg_color` packs `src_w | (src_h << 16)`), emitted by Pass 4 as `PRIM_KIND_PIXELS`
+/// with full SDF rounded corners, border, and shadow.
+pub const LEAF_PIXELS: u32 = 2;
 pub const LEAF_IMAGE: u32 = 3;
 pub const LAYOUT_TEXT_WRAP: u32 = 1 << 26;
 pub const LAYOUT_NO_SELECT: u32 = 1 << 27;
@@ -359,10 +359,10 @@ pub const UI_ELEMENT_HOT_SIZE: usize = 40;
 pub const PRIM_KIND_BOX: u32 = 0;
 /// 1D grayscale glyph (1 byte/px coverage in `AtlasBuffer`, premultiplied with `bg_color`).
 pub const PRIM_KIND_GLYPH_GRAY: u32 = 1;
-/// 1D color icon, emoji, or raw framebuffer (`u32` premultiplied `0xRRGGBBAA` words, 4B-aligned).
+/// The pixels of a `LEAF_PIXELS` element (`u32` premultiplied `0xRRGGBBAA` words, 4B-aligned).
 /// When `bg_color != 0`, it packs `src_w | (src_h << 16)` for nearest-neighbor scaling,
 /// while `border_color`, `radius`, `border_width`, and `shadow_blur` apply standard SDF styling.
-pub const PRIM_KIND_ICON_RGBA: u32 = 2;
+pub const PRIM_KIND_PIXELS: u32 = 2;
 /// Standalone SDF drop shadow (uses `bg_color` for shadow color/alpha).
 pub const PRIM_KIND_SHADOW: u32 = 3;
 

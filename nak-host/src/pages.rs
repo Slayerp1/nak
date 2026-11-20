@@ -8,7 +8,7 @@ use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, SettingsAction, SettingsState};
 use nak_abi::{DISABLED_ID, ICON_MINUS, ICON_PLUS, RELEASE_DATE};
-use nak_ui::{Ext, Style, Tone, Ui, Variant, child_id, id, pick_icon_text};
+use nak_ui::{Ext, Style, Tone, Ui, Variant, child_id, icon_text, id};
 
 pub const ABOUT_SCHEME: &str = "about:";
 const HOME_ADDRESS: &str = "about:home";
@@ -693,7 +693,7 @@ fn write_step_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, icon: char, is_ena
         .pad(0)
         .radius(STEP_BUTTON_RADIUS)
         .font(STEP_FONT_PX);
-    ui.text(style, pick_icon_text(icon));
+    ui.text(style, icon_text(icon));
 }
 
 fn write_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, label: &str, is_enabled: bool) {

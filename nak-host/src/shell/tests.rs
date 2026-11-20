@@ -28,9 +28,9 @@ use nak_abi::{
     CONTAINER_COL, CONTAINER_ROW, FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD,
     FRAME_BUTTON_MENU, FRAME_BUTTON_NEXT_WEAPON, FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_USE,
     FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
-    LAYOUT_WIDTH_PERMILLE, PRIM_KIND_BOX, PRIM_KIND_ICON_RGBA, UiElement,
+    LAYOUT_WIDTH_PERMILLE, PRIM_KIND_BOX, PRIM_KIND_PIXELS, UiElement,
 };
-use nak_ui::{PILL_FONT_SIZE, Theme};
+use nak_ui::{TAB_FONT_SIZE, Theme};
 use winit::event::MouseButton;
 use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home, PageDown, Space};
 
@@ -219,7 +219,7 @@ fn a_picture_past_a_full_dynamic_atlas_is_dropped_and_drawn_once_the_atlas_has_r
     let mut draw_pictures = |shell: &mut Shell| {
         let frame = buffers.draw(shell);
         let drawn = &buffers.primitives[..frame.primitive_count];
-        filter_primitives(drawn, PRIM_KIND_ICON_RGBA).len()
+        filter_primitives(drawn, PRIM_KIND_PIXELS).len()
     };
     for _ in 0..CACHE_IDLE_FRAMES {
         assert_eq!(draw_pictures(&mut shell), 1);
@@ -1962,18 +1962,19 @@ fn the_window_bar_reveals_nothing_while_the_menu_is_open() {
     assert_eq!(shell.revealed_view, None);
 }
 
-// Catches a middle click that closes the active tab where the pointer is on another pill, moves the active tab off the one in use, or closes a tab from a press on a View.
+// Catches a middle click that closes the active tab where the pointer is on another tab, moves the active tab off the one in use,
+// or closes a tab from a press on a View.
 #[test]
-fn a_middle_click_on_a_pill_closes_that_tab_and_on_a_view_closes_nothing() {
+fn a_middle_click_on_a_tab_closes_that_tab_and_on_a_view_closes_nothing() {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
     let mut frame = FrameBuffers::new();
     for _ in 0..2 {
         shell.apply_shell_action(NEW_TAB, 1280, 800);
     }
     frame.draw(&mut shell);
-    let pill = find_shell_rect(&shell, item_id(TAB_ID_NAME, 0)).unwrap();
-    let on_pill = PhysicalPosition::new(f64::from(pill.x + 10), f64::from(pill.y + 10));
-    shell.record_pointer(on_pill);
+    let tab_rect = find_shell_rect(&shell, item_id(TAB_ID_NAME, 0)).unwrap();
+    let on_tab = PhysicalPosition::new(f64::from(tab_rect.x + 10), f64::from(tab_rect.y + 10));
+    shell.record_pointer(on_tab);
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
     let serials: Vec<u32> = shell.tabs.iter().map(|tab| tab.serial).collect();
     assert_eq!(serials, [1, 2]);
@@ -2349,14 +2350,15 @@ fn a_guest_that_drops_the_capture_sees_no_later_key_and_gets_one_frame_that_ends
     assert!(!shell.has_redraw_request());
 }
 
-// Catches a press on another pane, on the bar or on a tab pill that ends the capture or reaches the shell, and a hover that the shell lights under the hidden pointer when F12 opens the DevTools over the point of entry.
+// Catches a press on another pane, on the bar or on a tab that ends the capture or reaches the shell, and a hover that the shell
+// lights under the hidden pointer when F12 opens the DevTools over the point of entry.
 #[test]
 fn presses_and_moves_anywhere_in_the_window_stay_with_the_captured_guest() {
     let files = GuestFiles::write("capture_presses", 1);
     let mut buffers = FrameBuffers::new();
     let mut shell = open_captured_keys(&files, &mut buffers);
-    let pill = find_shell_rect(&shell, item_id(TAB_ID_NAME, shell.tabs[1].serial)).unwrap();
-    let [x, y] = [pill.x + pill.w / 2, pill.y + pill.h / 2];
+    let tab_rect = find_shell_rect(&shell, item_id(TAB_ID_NAME, shell.tabs[1].serial)).unwrap();
+    let [x, y] = [tab_rect.x + tab_rect.w / 2, tab_rect.y + tab_rect.h / 2];
     assert!(!shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y))));
     assert!(!shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
     click_at(&mut shell, &mut buffers, 960, 400);
@@ -3122,7 +3124,7 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     assert!(view.scroll_by(-HOVER_SCROLL_PX));
     let frame = buffers.draw(&mut shell);
     let drawn = &buffers.primitives[..frame.primitive_count];
-    assert_eq!(filter_primitives(drawn, PRIM_KIND_ICON_RGBA).len(), 1);
+    assert_eq!(filter_primitives(drawn, PRIM_KIND_PIXELS).len(), 1);
     assert_eq!(shell.get_view(0).read_guest_frame_context().hover_id, below);
 }
 
@@ -3286,9 +3288,10 @@ fn a_frame_that_waits_to_its_deadline_leaves_the_wait_out_of_the_next_deadline()
     assert!(shell.render_deadline > Some(whole_frame_deadline));
 }
 
-// Catches a capture hint that the tab strip makes no room for, which pushes the window buttons past the right edge once the pills fill the bar.
+// Catches a capture hint that the tab strip makes no room for, which pushes the window buttons past the right edge once the tabs
+// fill the bar.
 #[test]
-fn the_capture_hint_takes_its_room_from_the_tab_pills() {
+fn the_capture_hint_takes_its_room_from_the_tabs() {
     let files = GuestFiles::write("capture_hint", 1);
     let mut shell = open_workspace_guest(&files, "keys");
     for _ in 0..7 {
@@ -3297,30 +3300,31 @@ fn the_capture_hint_takes_its_room_from_the_tab_pills() {
     shell.apply_shell_action(item_id(TAB_ID_NAME, 0), 1280, 800);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let pill = item_id(TAB_ID_NAME, 0);
-    let pill_w = find_shell_rect(&shell, pill).unwrap().w;
+    let tab_id = item_id(TAB_ID_NAME, 0);
+    let tab_w = find_shell_rect(&shell, tab_id).unwrap().w;
     click_at(&mut shell, &mut buffers, 640, 400);
     assert!(shell.get_capture().is_some());
-    assert!(find_shell_rect(&shell, pill).unwrap().w < pill_w);
+    assert!(find_shell_rect(&shell, tab_id).unwrap().w < tab_w);
     let devtools = find_shell_rect(&shell, DEVTOOLS).unwrap();
     assert!(devtools.x + devtools.w <= 1280 - i32::from(BAR_PADDING_X));
 }
 
-// Catches a split tab whose pill names only the active View, a title that runs past the label of the pill, and a green dot while one nak link of the tab has no key.
+// Catches a split tab that names only the active View, a title that runs past the label of the tab, and a green dot while one nak
+// link of the tab has no key.
 #[test]
-fn a_split_tab_pill_lists_every_view_inside_its_label_with_the_dot_of_the_least_trusted_link() {
+fn a_split_tab_lists_every_view_inside_its_label_with_the_dot_of_the_least_trusted_link() {
     let open_remote_guest = |link: &str| {
         let image = counted_loop_image(1);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let address = GuestAddress::Remote(RemoteAddress::parse(link).unwrap());
         View::new(address, image, instance, 0.0, None)
     };
-    let find_pill = |shell: &Shell| {
-        let pill = item_id(TAB_ID_NAME, shell.tabs[0].serial);
+    let find_tab_element = |shell: &Shell| {
+        let tab_id = item_id(TAB_ID_NAME, shell.tabs[0].serial);
         let elements = shell.shell_solver.elements();
         elements
             .iter()
-            .position(|element| element.id == pill)
+            .position(|element| element.id == tab_id)
             .unwrap()
     };
     let key = "8f".repeat(32);
@@ -3332,23 +3336,26 @@ fn a_split_tab_pill_lists_every_view_inside_its_label_with_the_dot_of_the_least_
     shell.load_into_view(1, Ok(open_remote_guest(unverified)), 1280, 800);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let pill = find_pill(&shell);
+    let tab_index = find_tab_element(&shell);
     let elements = shell.shell_solver.elements();
-    let title = shell.shell_solver.get_element_text(pill + 2);
+    let title = shell.shell_solver.get_element_text(tab_index + 2);
     assert!(
         title.starts_with("(2) verified_") && title.ends_with(".."),
         "{title}"
     );
-    let title_w = measure_text_width(&BakedAtlas, title, PILL_FONT_SIZE);
-    assert!(title_w <= i32::from(elements[pill + 2].width), "{title_w}");
-    assert_eq!(elements[pill + 1].bg_color, Theme::MOCHA.text_muted);
+    let title_w = measure_text_width(&BakedAtlas, title, TAB_FONT_SIZE);
+    assert!(
+        title_w <= i32::from(elements[tab_index + 2].width),
+        "{title_w}"
+    );
+    assert_eq!(elements[tab_index + 1].bg_color, Theme::MOCHA.text_muted);
 
     let tab = shell.get_tab_mut();
     tab.views.truncate(1);
     tab.active_view = 0;
     buffers.draw(&mut shell);
-    let pill = find_pill(&shell);
-    let dot_color = shell.shell_solver.elements()[pill + 1].bg_color;
+    let tab_index = find_tab_element(&shell);
+    let dot_color = shell.shell_solver.elements()[tab_index + 1].bg_color;
     assert_eq!(dot_color, Theme::MOCHA.success);
 }
 

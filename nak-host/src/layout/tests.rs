@@ -173,7 +173,7 @@ impl TestArena {
     }
 }
 
-fn measure_rgba_buffer_pass0(width: u32, height: u32) {
+fn measure_pixels_pass0(width: u32, height: u32) {
     let bytes = width * height * 4;
     let mut arena = TestArena::new();
     let frame_end = arena.layout.frame_arena_offset + arena.layout.frame_arena_size;
@@ -181,7 +181,7 @@ fn measure_rgba_buffer_pass0(width: u32, height: u32) {
     arena.as_bytes_mut()[pixels as usize..frame_end as usize].fill(0x5A);
     let picture = UiElement {
         parent_idx: u32::MAX,
-        layout_flags: RGBA_BUFFER_LEAF,
+        layout_flags: PIXELS_LEAF,
         text_offset: pixels,
         text_len: bytes,
         bg_color: width | (height << 16),
@@ -190,7 +190,7 @@ fn measure_rgba_buffer_pass0(width: u32, height: u32) {
     let mut solver = LayoutSolver::new();
     arena.capture(&mut solver, &[picture], bytes).unwrap();
     let view = arena.view();
-    let name = format!("Pass 0 of one {width}x{height} rgba_buffer");
+    let name = format!("Pass 0 of one {width}x{height} pixels element");
     measure(&name, "byte", || {
         for _ in 0..MEASURED_FRAMES {
             solver.capture_and_validate_pass0(&view).unwrap();
@@ -342,7 +342,7 @@ fn build_layout_tour(solver: &mut LayoutSolver) {
             ui.text_field_copy(field, "a field of one line");
         });
         ui.text_field_copy(area, &words);
-        ui.rgba_buffer(Style::new(), &[], 64, 32);
+        ui.pixels(Style::new(), &[], 64, 32);
         ui.container(Style::new().row().expand_w().gap(8), |ui| {
             for permille in [333, 250] {
                 ui.element(Style::new().w_permille(permille).h(12).bg(HOST_ROOT_BG));
@@ -614,7 +614,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     arena.as_bytes_mut()[rodata..rodata + 32].fill(0xFF);
     let valid_rgba = [UiElement {
         parent_idx: u32::MAX,
-        layout_flags: RGBA_BUFFER_LEAF,
+        layout_flags: PIXELS_LEAF,
         bg_color: 4 | (2 << 16),
         border_color: 0xCBA6F7FF,
         border_width: 2,
@@ -650,7 +650,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let mut slot = Atlas::new(&mut dynamic, base);
     let dropped = solver.place_images(&mut prims, |pixels| slot.alloc_rgba_aligned(pixels));
     assert_eq!(dropped, 0);
-    assert_eq!(prims[0].kind_and_offset >> 24, PRIM_KIND_ICON_RGBA);
+    assert_eq!(prims[0].kind_and_offset >> 24, PRIM_KIND_PIXELS);
     let offset = prims[0].kind_and_offset & 0x00FF_FFFF;
     assert_eq!(offset & 3, 0);
     assert_eq!(dynamic[(offset - base) as usize..][..32], [0xFF; 32]);
@@ -685,7 +685,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
 
     let pixel_bytes = 32 * 32 * 4;
     let picture = UiElement {
-        layout_flags: RGBA_BUFFER_LEAF,
+        layout_flags: PIXELS_LEAF,
         bg_color: 32 | (32 << 16),
         ..text(layout.rodata_offset, pixel_bytes)
     };
@@ -880,7 +880,7 @@ fn pass0_names_the_first_text_that_is_not_utf8_by_itself() {
     };
     let picture = UiElement {
         parent_idx: 0,
-        layout_flags: RGBA_BUFFER_LEAF,
+        layout_flags: PIXELS_LEAF,
         bg_color: 1 | (1 << 16),
         text_offset: layout.rodata_offset,
         text_len: 4,
@@ -1581,7 +1581,7 @@ fn a_child_wider_than_its_parent_stops_at_the_parent_unless_it_sets_a_width_or_h
         });
         ui.container(Style::new().col().w(100), |ui| {
             ui.container(Style::new().col(), |ui| {
-                ui.rgba_buffer(Style::new(), &[], 160, 10);
+                ui.pixels(Style::new(), &[], 160, 10);
             });
         });
     });
@@ -1802,7 +1802,7 @@ fn a_row_in_deficit_shrinks_each_fit_child_in_proportion_to_its_room_above_its_m
         ui.container(Style::new().row().w(200).gap(8), |ui| {
             ui.element(Style::new().w_permille(500).h(10));
             ui.text(wrap, &long);
-            ui.rgba_buffer(Style::new(), &[], 30, 10);
+            ui.pixels(Style::new(), &[], 30, 10);
         });
     });
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
@@ -2216,7 +2216,11 @@ fn a_press_on_an_icon_starts_no_selection() {
     }
 }
 
-// Catches a drag through the empty space of a card that jumps to a text of the card beside it at the same height, a press there that starts a selection in that card, a drag between cards or past the last one that lands in another column, a transparent overlay or a hollow frame with a text that keeps a drag away from the text under it, an `overlay_at` box that reaches back to the corner of its parent and wins over the pane under the pointer, a text whose lines the clip hides that takes the hit from the visible text before it, and a drag past the short last row of a grid that jumps back to the row above.
+// Catches a drag through the empty space of a card that jumps to a text of the card beside it at the same height, a press there
+// that starts a selection in that card, a drag between cards or past the last one that lands in another column, a transparent
+// overlay or a hollow frame with a text that keeps a drag away from the text under it, an overlay box at an offset that reaches
+// back to the corner of its parent and wins over the pane under the pointer, a text whose lines the clip hides that takes the hit
+// from the visible text before it, and a drag past the short last row of a grid that jumps back to the row above.
 #[test]
 fn a_text_hit_resolves_inside_the_box_under_the_pointer() {
     let style = Style::new().font(10).text_color(HOST_TEXT_COLOR);
@@ -2257,12 +2261,12 @@ fn a_text_hit_resolves_inside_the_box_under_the_pointer() {
 
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
-        ui.overlay_at(0, 0, |ui| {
+        ui.container(Style::new().overlay().row().offset(0, 0), |ui| {
             ui.container(Style::new().col().w(100).h(50), |ui| {
                 ui.text(style, "left");
             });
         });
-        ui.overlay_at(100, 0, |ui| {
+        ui.container(Style::new().overlay().row().offset(100, 0), |ui| {
             ui.container(Style::new().col().w(100).h(100), |ui| {
                 ui.text(style, "right");
             });
@@ -2501,8 +2505,8 @@ fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_a
         let lit = Paint::new().bg(PAINT_HOVER_BG);
         ui.text(text.id(CARD).hover(lit), "hover only");
         ui.text(text, "plain");
-        ui.tab_pill(TAB, TAB_CLOSE, "tab", 160, false, None);
-        ui.tab_pill(OTHER_TAB, OTHER_TAB_CLOSE, "active", 160, true, None);
+        ui.tab(TAB, TAB_CLOSE, "tab", 160, false, None);
+        ui.tab(OTHER_TAB, OTHER_TAB_CLOSE, "active", 160, true, None);
     });
     solve_painted(&mut solver, NO_POINTER, 0);
     let points = [1, 3, 5, 6, 7, 9, 10, 12].map(|index| calculate_center(&solver, index));
@@ -2587,7 +2591,7 @@ fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_size_word() 
     let mut picture = UiElement {
         id: PICTURE,
         parent_idx: 0,
-        layout_flags: RGBA_BUFFER_LEAF,
+        layout_flags: PIXELS_LEAF,
         text_offset: pixels,
         text_len: 16,
         width: 20,
@@ -2612,7 +2616,7 @@ fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_size_word() 
         assert_eq!(solver.place_images(&mut prims, |_| Some(0)), 0);
         prims
             .into_iter()
-            .find(|prim| prim.kind_and_offset >> 24 == PRIM_KIND_ICON_RGBA)
+            .find(|prim| prim.kind_and_offset >> 24 == PRIM_KIND_PIXELS)
             .unwrap()
     };
     let rest = place(NO_POINTER);
@@ -2653,8 +2657,8 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().row().wrap().gap(8).id(ROW), |ui| {
-        ui.tab_pill(TAB, TAB_CLOSE, "active", 160, true, None);
-        ui.tab_pill(OTHER_TAB, OTHER_TAB_CLOSE, "other", 160, false, None);
+        ui.tab(TAB, TAB_CLOSE, "active", 160, true, None);
+        ui.tab(OTHER_TAB, OTHER_TAB_CLOSE, "other", 160, false, None);
         let frame = ui.style_button(CARD, Variant::Secondary).row().h(40).pad(4);
         ui.container(frame, |ui| {
             ui.button(CARD_BUTTON, "in", Variant::Ghost);
@@ -3596,7 +3600,7 @@ fn each_line_of_a_wrap_row_with_an_uncapped_expanding_child_ends_at_its_edge_at_
 
 // Catches a stack that pushes a button below a field that fits beside it, keeps a field with a `min_w` on the line of its
 // button below the sum of their widths, keeps the decision of an earlier width, gives the pixels left on its one line to
-// no child or past its edge, stretches a lone child short of its line, and packs two pills on one line.
+// no child or past its edge, stretches a lone child short of its line, and packs two choices on one line.
 #[test]
 fn a_stack_holds_its_children_on_one_line_while_they_fit_and_one_per_line_below() {
     let mut solver = LayoutSolver::new();
@@ -3634,7 +3638,11 @@ fn a_stack_holds_its_children_on_one_line_while_they_fit_and_one_per_line_below(
     let whole_lines = vec![[0, 0, 345], [0, 28, 345], [0, 56, 345]];
     for (view_w, expected) in [(400, shared), (346, at_preferred), (345, whole_lines)] {
         solve_at(&mut solver, view_w, 0);
-        assert_eq!(collect_spans(&solver, 2..5), expected, "pills in {view_w}");
+        assert_eq!(
+            collect_spans(&solver, 2..5),
+            expected,
+            "choices in {view_w}"
+        );
     }
 
     let mut ui = solver.begin_host_frame(0, 0);
@@ -3827,7 +3835,7 @@ fn line_gap_sets_the_room_between_two_lines_and_gap_the_room_inside_a_line() {
     assert_eq!(heights, [44, 60, 42]);
 }
 
-// Catches an `overlay_at` row that starts away from its offset inside the inner box of its parent, an offset that ignores
+// Catches an overlay row that starts away from its offset inside the inner box of its parent, an offset that ignores
 // the anchors or cuts a negative offset at 0, thousandths read against the other size of the parent, and a record with an
 // offset that a second overlay finds and shares.
 #[test]
@@ -3835,13 +3843,13 @@ fn an_offset_moves_an_overlay_from_where_its_anchors_put_it() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().pad(10).w(220).h(120), |ui| {
-        ui.overlay_at(30, 40, |ui| {
+        ui.container(Style::new().overlay().row().offset(30, 40), |ui| {
             ui.element(Style::new().w(20).h(20));
         });
         let corner = Style::new().overlay().w(20).h(20);
         ui.element(corner.anchor_right().offset(-15, 5));
         ui.element(corner.anchor_bottom().offset_permille(500, -250));
-        ui.overlay_at(30, 40, |ui| {
+        ui.container(Style::new().overlay().row().offset(30, 40), |ui| {
             ui.element(Style::new().w(20).h(20));
         });
     });
@@ -4124,14 +4132,14 @@ fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
 
 #[test]
 #[ignore]
-fn measure_rgba_buffer_320x200_pass0() {
-    measure_rgba_buffer_pass0(320, 200);
+fn measure_pixels_320x200_pass0() {
+    measure_pixels_pass0(320, 200);
 }
 
 #[test]
 #[ignore]
-fn measure_rgba_buffer_1024x512_pass0() {
-    measure_rgba_buffer_pass0(1024, 512);
+fn measure_pixels_1024x512_pass0() {
+    measure_pixels_pass0(1024, 512);
 }
 
 #[test]

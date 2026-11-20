@@ -25,17 +25,17 @@ use nak_abi::{
     HEADING_LEVEL_SHIFT, ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
     LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT, LAYOUT_RESERVED_BITS,
     LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM,
-    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_RGBA_BUFFER,
+    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS,
     LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE,
     MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, PLACEMENT_MASK,
-    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
+    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS,
     UiElement, WATCH_MASK, count_ext_record_words, count_ext_words_before,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui, find_ext_idx};
 
 pub(crate) const OVERLAY: u32 = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
 pub(crate) const TEXT_INPUT_LEAF: u32 = LEAF_TEXT_INPUT << LEAF_KIND_SHIFT;
-pub(crate) const RGBA_BUFFER_LEAF: u32 = LEAF_RGBA_BUFFER << LEAF_KIND_SHIFT;
+pub(crate) const PIXELS_LEAF: u32 = LEAF_PIXELS << LEAF_KIND_SHIFT;
 // The bits of `layout_flags` this Host does not lay out yet, the placements from `PLACEMENT_STICKY_Y` up, and the bits of
 // the Host
 const UNSUPPORTED_LAYOUT_BITS: u32 = (PLACEMENT_MASK & !OVERLAY)
@@ -70,7 +70,7 @@ static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
         0,
     ),
     element_bytes(
-        CONTAINER_WRAP_STACK | ALIGN_END << CROSS_ALIGN_SHIFT | LEAF_RGBA_BUFFER << LEAF_KIND_SHIFT,
+        CONTAINER_WRAP_STACK | ALIGN_END << CROSS_ALIGN_SHIFT | LEAF_PIXELS << LEAF_KIND_SHIFT,
         0,
         MAX_ROLE,
         MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT,
@@ -266,14 +266,14 @@ pub enum LayoutError {
         index: usize,
     },
     TextScratchOverflow,
-    InvalidRgbaBuffer {
+    InvalidPixels {
         index: usize,
         src_w: u32,
         src_h: u32,
         offset: u32,
         len: u32,
     },
-    RgbaScratchOverflow,
+    PixelScratchOverflow,
     InvalidTextInput {
         index: usize,
     },
@@ -310,8 +310,8 @@ impl LayoutError {
         }
     }
 
-    fn from_rgba_element(index: usize, bg_color: u32, offset: u32, len: u32) -> Self {
-        Self::InvalidRgbaBuffer {
+    fn from_pixels_element(index: usize, bg_color: u32, offset: u32, len: u32) -> Self {
+        Self::InvalidPixels {
             index,
             src_w: bg_color & 0xFFFF,
             src_h: bg_color >> 16,
@@ -657,7 +657,7 @@ impl CapturedFrame {
     fn find_invalid_text(&self, text_bytes: &[u8]) -> usize {
         let is_invalid = |(elem, &start): (&UiElement, &u32)| {
             let range = start as usize..start as usize + elem.text_len as usize;
-            (elem.layout_flags & LEAF_KIND_MASK) != RGBA_BUFFER_LEAF
+            (elem.layout_flags & LEAF_KIND_MASK) != PIXELS_LEAF
                 && str::from_utf8(&text_bytes[range]).is_err()
         };
         let mut texts = self.elements().iter().zip(&self.snap_text_offsets);
@@ -745,7 +745,7 @@ impl LayoutSolver {
             return &composed.text;
         }
         let elem = &self.frame.elements()[i];
-        if elem.text_len == 0 || is_rgba_buffer(elem.layout_flags) {
+        if elem.text_len == 0 || is_pixels(elem.layout_flags) {
             return "";
         }
         let start = self.frame.snap_text_offsets[i] as usize;
@@ -893,10 +893,7 @@ impl LayoutSolver {
                 continue;
             };
             out_primitives[placement.primitive_index] = GpuPrimitive {
-                kind_and_offset: GpuPrimitive::pack_kind_and_offset(
-                    PRIM_KIND_ICON_RGBA,
-                    atlas_offset,
-                ),
+                kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_PIXELS, atlas_offset),
                 ..placement.primitive
             };
         }
@@ -1183,7 +1180,7 @@ impl LayoutSolver {
         }
         let start = self.find_topmost_visible(|index, node| {
             let elem = &self.frame.elements()[index];
-            let is_filled = is_rgba_buffer(elem.layout_flags) || (elem.bg_color & 0xFF) != 0;
+            let is_filled = is_pixels(elem.layout_flags) || (elem.bg_color & 0xFF) != 0;
             (elem.id != 0 || elem.text_len > 0 || is_filled)
                 && node.clip_rect.contains(mouse_x, mouse_y)
         });
@@ -1328,11 +1325,9 @@ impl LayoutSolver {
         let fills_width = (flags & LAYOUT_EXPAND_W) != 0
             && ((flags & LAYOUT_TEXT_WRAP) != 0 || is_text_input(flags));
         let has_text = elem.text_len > 0 || is_text_input(flags);
-        let measures_width = elem.width == 0 && has_text && !fills_width && !is_rgba_buffer(flags);
-        let counts_lines = elem.height == 0
-            && has_text
-            && !is_rgba_buffer(flags)
-            && (flags & LAYOUT_TEXT_WRAP) == 0;
+        let measures_width = elem.width == 0 && has_text && !fills_width && !is_pixels(flags);
+        let counts_lines =
+            elem.height == 0 && has_text && !is_pixels(flags) && (flags & LAYOUT_TEXT_WRAP) == 0;
         let text = if measures_width || counts_lines {
             let text = self.get_element_text(i);
             measure_unwrapped_text(atlas, text, elem.font_size, measures_width)
@@ -1359,7 +1354,7 @@ impl LayoutSolver {
             } else {
                 i64::from(maxima.max_child_w)
             };
-            let text_w = if is_rgba_buffer(flags) {
+            let text_w = if is_pixels(flags) {
                 (elem.bg_color & 0xFFFF) as i64
             } else {
                 i64::from(text.w)
@@ -1459,7 +1454,7 @@ impl LayoutSolver {
             return bounds.cut_width(basis.max(p_inner_w));
         }
         let pref_w = i64::from(self.intrinsic[index].pref_w);
-        if elem.width == 0 && !is_rgba_buffer(flags) {
+        if elem.width == 0 && !is_pixels(flags) {
             return pref_w.min(p_inner_w).max(bounds.min_w);
         }
         pref_w
@@ -1551,7 +1546,7 @@ impl LayoutSolver {
                     } else {
                         self.scratch[i].w = width.max(p_inner_w);
                     }
-                } else if elem.width == 0 && !is_rgba_buffer(flags) {
+                } else if elem.width == 0 && !is_pixels(flags) {
                     // @INVARIANT The shader stretches a pixel buffer over its box, so a buffer keeps the width of its pixels past the parent
                     self.scratch[i].w = self.scratch[i].w.min(p_inner_w);
                 }
@@ -1632,7 +1627,7 @@ impl LayoutSolver {
                     let gaps = i64::from(child_count.saturating_sub(1)) * gap;
                     i64::from(self.scratch[i].used_child_h) + gaps
                 };
-                let text_h = if is_rgba_buffer(flags) {
+                let text_h = if is_pixels(flags) {
                     (elem.bg_color >> 16) as i64
                 } else if elem.text_len > 0 || is_text_input(flags) {
                     let font_size = elem.font_size.max(1);
@@ -1914,7 +1909,7 @@ impl LayoutSolver {
         // In a stack they start at their preferred width and take the free width of the one line, so a button beside a field
         // stays on its line until the `min_w` of the field passes the room
         let is_wrapping_text =
-            elem.text_len > 0 && (flags & LAYOUT_TEXT_WRAP) != 0 && !is_rgba_buffer(flags);
+            elem.text_len > 0 && (flags & LAYOUT_TEXT_WRAP) != 0 && !is_pixels(flags);
         let fills_width = is_text_input(flags) || is_wrapping_text;
         let basis = if elem.width > 0 || bounds.min_w > 0 {
             bounds.calculate_basis(&elem)
@@ -2135,8 +2130,7 @@ impl LayoutSolver {
             let flags = elem.layout_flags;
             let pref_w = i64::from(self.intrinsic[i].pref_w);
             let has_text = elem.text_len > 0 || is_text_input(flags);
-            let keeps_pref_w =
-                is_rgba_buffer(flags) || (has_text && (flags & LAYOUT_TEXT_WRAP) == 0);
+            let keeps_pref_w = is_pixels(flags) || (has_text && (flags & LAYOUT_TEXT_WRAP) == 0);
             let mut min_w = if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
                 0
             } else if elem.width > 0 {
@@ -2328,8 +2322,8 @@ impl LayoutSolver {
             let is_text_input = is_text_input(flags);
             let focus = focused_field.filter(|field| is_text_input && field.id == elem.id);
 
-            let is_rgba_buf = is_rgba_buffer(flags);
-            let has_visible_box = is_rgba_buf
+            let shows_pixels = is_pixels(flags);
+            let has_visible_box = shows_pixels
                 || (elem.bg_color & 0xFF) != 0
                 || (elem.border_width > 0 && (elem.border_color & 0xFF) != 0)
                 || elem.shadow_blur > 0;
@@ -2337,7 +2331,7 @@ impl LayoutSolver {
             if has_visible_box && written == out_primitives.len() {
                 dropped += 1;
             } else if has_visible_box {
-                if is_rgba_buf {
+                if shows_pixels {
                     if !self.record_image_placement(i, &elem, written, parent_clip) {
                         dropped += 1;
                         continue;
@@ -2351,7 +2345,7 @@ impl LayoutSolver {
             }
 
             if (elem.text_len > 0 || focus.is_some())
-                && !is_rgba_buffer(flags)
+                && !is_pixels(flags)
                 && (elem.text_color & 0xFF) != 0
                 && !self_clip.is_empty()
             {
@@ -2739,7 +2733,7 @@ impl LayoutSolver {
         }
         self.image_placements.push(ImagePlacement {
             primitive_index,
-            primitive: build_box_primitive(*elem, x, y, w, h, parent_clip, PRIM_KIND_ICON_RGBA),
+            primitive: build_box_primitive(*elem, x, y, w, h, parent_clip, PRIM_KIND_PIXELS),
             pixels,
         });
         true
@@ -3296,7 +3290,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
                 elem.text_len,
                 elem.layout_flags,
             )?;
-        } else if leaf_kind == RGBA_BUFFER_LEAF {
+        } else if leaf_kind == PIXELS_LEAF {
             self.copy_rgba_pixels(arena, index, elem.bg_color, elem.text_offset, elem.text_len)?;
         } else if elem.text_len > 0 {
             let start = self.text_bytes.len();
@@ -3328,7 +3322,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
 
 impl Pass0Visitor<'_> {
     // @PERF Stays out of line so the Pass 0 loop keeps its size for the elements that hold no pixels. Inlined, Pass 0 of
-    // 100,000 elements with no RGBA buffer measured 11 % slower. It takes the fields it reads by value, since a
+    // 100,000 elements with no pixels measured 11 % slower. It takes the fields it reads by value, since a
     // reference to the element of the loop would put every element on the stack.
     #[inline(never)]
     fn copy_rgba_pixels(
@@ -3346,7 +3340,9 @@ impl Pass0Visitor<'_> {
         let expected_bytes = (src_w as u64) * (src_h as u64) * 4;
         if src_w == 0 || src_h == 0 || (offset & 3) != 0 || expected_bytes != (len as u64) {
             cold_path();
-            return Err(LayoutError::from_rgba_element(index, bg_color, offset, len));
+            return Err(LayoutError::from_pixels_element(
+                index, bg_color, offset, len,
+            ));
         }
         let start = self.rgba_scratch.len();
         // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of pixels, so a `.nak` that
@@ -3365,11 +3361,13 @@ impl Pass0Visitor<'_> {
             }
             Err(AppendError::InvalidRange) => {
                 cold_path();
-                Err(LayoutError::from_rgba_element(index, bg_color, offset, len))
+                Err(LayoutError::from_pixels_element(
+                    index, bg_color, offset, len,
+                ))
             }
             Err(AppendError::OutputFull) => {
                 cold_path();
-                Err(LayoutError::RgbaScratchOverflow)
+                Err(LayoutError::PixelScratchOverflow)
             }
         }
     }
@@ -3508,7 +3506,7 @@ const fn hands_out_line_widths(flags: u32) -> bool {
 }
 
 // @INVARIANT Pass 0 lets through only `PLACEMENT_FLOW` and `PLACEMENT_OVERLAY`, and the leaf kinds `LEAF_BOX`,
-// `LEAF_TEXT_INPUT` and `LEAF_RGBA_BUFFER`, so the low bit of the placement and the two bits of the leaf kind name each
+// `LEAF_TEXT_INPUT` and `LEAF_PIXELS`, so the low bit of the placement and the two bits of the leaf kind name each
 // value. A test of the whole field made the place and emit row of the dashboard 4 % slower, so a value opened in Pass 0
 // with that bit set changes these tests first
 #[inline(always)]
@@ -3522,8 +3520,8 @@ const fn is_text_input(flags: u32) -> bool {
 }
 
 #[inline(always)]
-const fn is_rgba_buffer(flags: u32) -> bool {
-    (flags & RGBA_BUFFER_LEAF) != 0
+const fn is_pixels(flags: u32) -> bool {
+    (flags & PIXELS_LEAF) != 0
 }
 
 #[inline(always)]
@@ -3659,7 +3657,7 @@ fn remove_line_breaks(text_bytes: &mut Vec<u8>, start: usize) {
 // @INVARIANT A picture keeps its bg_color, which holds the size of its pixels
 fn paint_fields(elem: &mut UiElement, fields: u32, block: &[u32]) {
     let [radius_low, radius_high, border_width, shadow_blur] = block[3].to_le_bytes();
-    if (fields & EXT_PAINT_BG) != 0 && !is_rgba_buffer(elem.layout_flags) {
+    if (fields & EXT_PAINT_BG) != 0 && !is_pixels(elem.layout_flags) {
         elem.bg_color = block[0];
     }
     if (fields & EXT_PAINT_BORDER_COLOR) != 0 {

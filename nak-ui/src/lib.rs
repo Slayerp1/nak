@@ -60,7 +60,7 @@ use nak_abi::{
     ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS,
     ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
     LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT,
-    LEAF_RGBA_BUFFER, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS,
+    LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS,
     PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX,
     ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextBufferRef,
     UiElement, count_ext_record_words, count_ext_words_before,
@@ -72,7 +72,7 @@ pub const BADGE_FONT_SIZE: u16 = 16;
 pub const BADGE_PADDING_X: u16 = 8;
 /// The font size of the label of `Ui::button` and of `Ui::style_button`, in pixels.
 pub const BUTTON_FONT_SIZE: u16 = 16;
-/// The height of `Ui::button`, `Ui::icon_button`, `Ui::choice`, `Ui::tab_pill` and `Ui::text_field`, in pixels. An icon button is
+/// The height of `Ui::button`, `Ui::icon_button`, `Ui::choice`, `Ui::tab` and `Ui::text_field`, in pixels. An icon button is
 /// as wide as it is tall.
 pub const BUTTON_HEIGHT: u16 = 32;
 /// The width and the height of the box of a checkbox, in pixels.
@@ -86,12 +86,12 @@ pub const ID_PLAIN_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
 /// The words at the start of the ext table that `find_ext_idx` looks at for an equal record, so a frame with
 /// thousands of records keeps every search short. A record past them is written again.
 pub const MAX_EXT_DEDUP_WORDS: usize = 512;
-/// The font size of the label of `Ui::choice` and `Ui::tab_pill`, in pixels.
-pub const PILL_FONT_SIZE: u16 = 16;
+/// The font size of the label of `Ui::tab`, in pixels.
+pub const TAB_FONT_SIZE: u16 = 16;
 /// The padding of `Ui::style_choice_group` and the room between two of its choices, in pixels.
 pub const CHOICE_GROUP_SPACING: u16 = 3;
-/// The narrowest `Ui::tab_pill` in pixels, its padding and its close button.
-pub const PILL_MIN_WIDTH: u16 = 2 * PILL_PADDING + PILL_CLOSE_SIZE;
+/// The narrowest `Ui::tab` in pixels, its padding and its close button.
+pub const TAB_MIN_WIDTH: u16 = 2 * TAB_PADDING + TAB_CLOSE_SIZE;
 /// The color the Host paints behind selected text, `0xRRGGBBAA`.
 pub const SELECTION_COLOR: u32 = with_alpha(MOCHA_BLUE, SELECTION_ALPHA);
 /// The height of the switch of `Ui::toggle`, in pixels.
@@ -115,12 +115,12 @@ const MODAL_BACKDROP_ALPHA: u8 = 0xB0;
 const MODAL_PANEL: u64 = 1;
 const PROGRESS_BAR_HEIGHT: u16 = 8;
 const PROGRESS_BAR_RADIUS: u16 = 4;
-const PILL_PADDING: u16 = 6;
-const PILL_GAP: u16 = 4;
-const PILL_DOT_SIZE: u16 = 7;
-const PILL_LABEL_MIN_WIDTH: u16 = 80;
-const PILL_CLOSE_SIZE: u16 = 24;
-const PILL_CLOSE_FONT_SIZE: u16 = 14;
+const TAB_PADDING: u16 = 6;
+const TAB_GAP: u16 = 4;
+const TAB_DOT_SIZE: u16 = 7;
+const TAB_LABEL_MIN_WIDTH: u16 = 80;
+const TAB_CLOSE_SIZE: u16 = 24;
+const TAB_CLOSE_FONT_SIZE: u16 = 14;
 const CHOICE_PADDING_X: u16 = 14;
 const CHOICE_RADIUS: u16 = 7;
 const CHOICE_GROUP_RADIUS: u16 = 10;
@@ -262,10 +262,11 @@ impl<S: ElementSink> Ui<S> {
     /// Writes a picture. `pixels` holds `width * height` premultiplied `0xRRGGBBAA` words in rows, and the element takes that size unless the style sets `w` and `h`, which scale it to the nearest pixel.
     /// Premultiplied means each color channel is already multiplied by the alpha, unlike the straight alpha of a `Style` color.
     /// In a guest the slice is written as its address and has to live until `render()` returns, so it lives in `.rodata`, `.data`, `.bss` or the heap, because the Host reads no slice on the stack.
-    /// A slice of another length, or a `width` or `height` of 0, fails the frame with `InvalidRgbaBuffer`. The pixels of all the pictures of one frame add up to at most 16 MB, and more fails the frame with `RgbaScratchOverflow`.
+    /// A slice of another length, or a `width` or `height` of 0, fails the frame with `InvalidPixels`. The pixels of all the
+    /// pictures of one frame add up to at most 16 MB, and more fails the frame with `PixelScratchOverflow`.
     /// The Host copies the pixels when `render()` returns and draws that copy until the next `render()`, so a buffer changed in place shows the change from the next frame on.
     /// The pictures of all the Views of a window share 2 MB of the atlas when the window is drawn, 524,288 pixels such as a chart of 1,747 by 300. A picture past that room is not drawn, and only the `dropped` row of DevTools shows it.
-    pub fn rgba_buffer(
+    pub fn pixels(
         &mut self,
         style: impl IntoStyle,
         pixels: &[u32],
@@ -273,7 +274,7 @@ impl<S: ElementSink> Ui<S> {
         height: u16,
     ) -> Response {
         let mut element = self.build_element(style);
-        element.layout_flags = with_leaf_kind(element.layout_flags, LEAF_RGBA_BUFFER);
+        element.layout_flags = with_leaf_kind(element.layout_flags, LEAF_PIXELS);
         element.role = ROLE_IMAGE;
         element.bg_color = u32::from(width) | u32::from(height) << 16;
         if !self.overflow && !self.sink.write_pixels(&mut element, pixels) {
@@ -314,11 +315,12 @@ impl<S: ElementSink> Ui<S> {
     /// Passing `DISABLED_ID` as `id` writes a disabled button, as in `style_button`.
     pub fn icon_button(&mut self, id: u64, icon: char, variant: Variant) -> Response {
         let style = self.style_icon_button(id, variant);
-        self.text(style, pick_icon_text(icon))
+        self.text(style, icon_text(icon))
     }
 
-    /// Writes a tab of the window bar of the Host shell, `width` pixels wide, with a dot in `dot_color` when given, `label` in the width `calculate_pill_label_width` leaves, and a close button with `close_id` when `active` or 80 pixels wide or more.
-    pub fn tab_pill(
+    /// Writes a tab of the window bar of the Host shell, `width` pixels wide, with a dot in `dot_color` when given, `label` in
+    /// the width `calculate_tab_label_width` leaves, and a close button with `close_id` when `active` or 80 pixels wide or more.
+    pub fn tab(
         &mut self,
         id: u64,
         close_id: u64,
@@ -328,26 +330,26 @@ impl<S: ElementSink> Ui<S> {
         dot_color: Option<u32>,
     ) -> Response {
         let theme = self.theme;
-        let pill = BUTTON_STYLE
+        let tab = BUTTON_STYLE
             .id(id)
             .row()
             .w(width)
-            .pad_xy(PILL_PADDING, 0)
-            .gap(PILL_GAP)
+            .pad_xy(TAB_PADDING, 0)
+            .gap(TAB_GAP)
             .role(ROLE_TAB);
-        let pill = if active {
-            pill.bg(theme.surface).a11y(A11Y_SELECTED)
+        let tab = if active {
+            tab.bg(theme.surface).a11y(A11Y_SELECTED)
         } else {
-            self.bake(pill.hover(Paint::new().bg(theme.surface_hover)))
+            self.bake(tab.hover(Paint::new().bg(theme.surface_hover)))
         };
         let label_color = if active { theme.text } else { theme.text_muted };
-        let shows_close = active || width >= PILL_LABEL_MIN_WIDTH;
-        let label_width = calculate_pill_label_width(width, active, dot_color.is_some());
-        self.container(pill, |ui| {
+        let shows_close = active || width >= TAB_LABEL_MIN_WIDTH;
+        let label_width = calculate_tab_label_width(width, active, dot_color.is_some());
+        self.container(tab, |ui| {
             if let Some(color) = dot_color {
                 let dot = Style::new()
-                    .w(PILL_DOT_SIZE)
-                    .h(PILL_DOT_SIZE)
+                    .w(TAB_DOT_SIZE)
+                    .h(TAB_DOT_SIZE)
                     .radius(4)
                     .bg(color);
                 ui.element(dot);
@@ -355,7 +357,7 @@ impl<S: ElementSink> Ui<S> {
             if label_width > 0 {
                 let label_style = Style::new()
                     .w(label_width)
-                    .font(PILL_FONT_SIZE)
+                    .font(TAB_FONT_SIZE)
                     .text_color(label_color);
                 ui.text(label_style, label);
             }
@@ -364,12 +366,12 @@ impl<S: ElementSink> Ui<S> {
             }
             let close = ui
                 .style_button(close_id, Variant::Ghost)
-                .w(PILL_CLOSE_SIZE)
-                .h(PILL_CLOSE_SIZE)
+                .w(TAB_CLOSE_SIZE)
+                .h(TAB_CLOSE_SIZE)
                 .pad(0)
                 .radius(4)
-                .font(PILL_CLOSE_FONT_SIZE);
-            ui.text(close, pick_icon_text(ICON_CLOSE));
+                .font(TAB_CLOSE_FONT_SIZE);
+            ui.text(close, icon_text(ICON_CLOSE));
         })
     }
 
@@ -415,13 +417,6 @@ impl<S: ElementSink> Ui<S> {
     {
         let style = style.into_style(self).text_input_leaf();
         self.text(style, text)
-    }
-
-    /// Writes an overlay row `x` pixels right and `y` pixels down from the top-left of the parent's inner box and runs `children`
-    /// in it. A negative value counts as 0, and a value past 65,535 counts as 65,535.
-    pub fn overlay_at(&mut self, x: i32, y: i32, children: impl FnOnce(&mut Self)) {
-        let [x, y] = [x, y].map(|value| i32::from(clamp_to_u16(value)));
-        self.container(Style::new().overlay().row().offset(x, y), children);
     }
 
     /// Writes a small rounded label in the color of `tone` over a faint fill of that color.
@@ -515,7 +510,7 @@ impl<S: ElementSink> Ui<S> {
                 .w_permille(permille)
                 .h(PROGRESS_BAR_HEIGHT)
                 .radius(PROGRESS_BAR_RADIUS)
-                .bg(theme.pick_tone_color(tone));
+                .bg(theme.tone_color(tone));
             ui.element(fill);
         });
     }
@@ -558,7 +553,7 @@ impl<S: ElementSink> Ui<S> {
 
     /// The `Style` of `badge` in the color of `tone`.
     pub fn style_badge(&self, tone: Tone) -> Style {
-        let color = self.theme.pick_tone_color(tone);
+        let color = self.theme.tone_color(tone);
         Style::new()
             .center_main()
             .center_cross()
@@ -606,7 +601,6 @@ impl<S: ElementSink> Ui<S> {
         self.style_button(id, variant)
             .pad_xy(CHOICE_PADDING_X, 0)
             .radius(CHOICE_RADIUS)
-            .font(PILL_FONT_SIZE)
             .a11y(a11y_flags)
     }
 
@@ -744,7 +738,7 @@ impl<S: ElementSink> Ui<S> {
 
     fn write_banner(&mut self, tone: Tone, message: WrittenText, actions: impl FnOnce(&mut Self)) {
         let theme = self.theme;
-        let color = theme.pick_tone_color(tone);
+        let color = theme.tone_color(tone);
         let banner = Style::new()
             .row()
             .center_cross()
@@ -760,7 +754,7 @@ impl<S: ElementSink> Ui<S> {
         self.container(banner, |ui| {
             if matches!(tone, Tone::Warning | Tone::Danger) {
                 let icon_style = Style::new().font(ICON_FONT_SIZE).text_color(color);
-                ui.text(icon_style, pick_icon_text(ICON_WARNING));
+                ui.text(icon_style, icon_text(ICON_WARNING));
             }
             let message_style = Style::new()
                 .expand_w()
@@ -815,7 +809,7 @@ impl<S: ElementSink> Ui<S> {
                     let mark = Style::new()
                         .font(CHECK_MARK_FONT_SIZE)
                         .text_color(paint.mark);
-                    ui.text(mark, pick_icon_text(ICON_CHECK));
+                    ui.text(mark, icon_text(ICON_CHECK));
                 }
             });
             if label.len > 0 {
@@ -1718,7 +1712,7 @@ impl Theme {
     };
 
     /// The color of `tone` in this theme, `text_muted` for `Tone::Neutral`.
-    pub fn pick_tone_color(&self, tone: Tone) -> u32 {
+    pub fn tone_color(&self, tone: Tone) -> u32 {
         match tone {
             Tone::Neutral => self.text_muted,
             Tone::Info => self.primary,
@@ -1740,7 +1734,7 @@ pub enum Variant {
     Ghost,
 }
 
-/// The color of a badge, a banner or a progress bar, picked by `Theme::pick_tone_color`.
+/// The color of a badge, a banner or a progress bar, picked by `Theme::tone_color`.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Tone {
     /// `Theme::text_muted`.
@@ -1808,7 +1802,8 @@ pub const fn blend_opaque(base: u32, tint: u32, alpha: u8) -> u32 {
     blended
 }
 
-/// `rgba` with straight alpha, such as a color of `Theme`, as the premultiplied pixel `Ui::rgba_buffer` takes, each color channel multiplied by the alpha and rounded.
+/// `rgba` with straight alpha, such as a color of `Theme`, as the premultiplied pixel `Ui::pixels` takes, each color channel
+/// multiplied by the alpha and rounded.
 pub const fn premultiply(rgba: u32) -> u32 {
     let alpha = rgba & 0xFF;
     let mut premultiplied = alpha;
@@ -1821,20 +1816,20 @@ pub const fn premultiply(rgba: u32) -> u32 {
     premultiplied
 }
 
-/// The width in pixels `Ui::tab_pill` leaves for its label in a tab `width` pixels wide.
-pub const fn calculate_pill_label_width(width: u16, active: bool, has_dot: bool) -> u16 {
-    let mut taken = 2 * PILL_PADDING;
-    if active || width >= PILL_LABEL_MIN_WIDTH {
-        taken += PILL_GAP + PILL_CLOSE_SIZE;
+/// The width in pixels `Ui::tab` leaves for its label in a tab `width` pixels wide.
+pub const fn calculate_tab_label_width(width: u16, active: bool, has_dot: bool) -> u16 {
+    let mut taken = 2 * TAB_PADDING;
+    if active || width >= TAB_LABEL_MIN_WIDTH {
+        taken += TAB_GAP + TAB_CLOSE_SIZE;
     }
     if has_dot {
-        taken += PILL_DOT_SIZE + PILL_GAP;
+        taken += TAB_DOT_SIZE + TAB_GAP;
     }
     width.saturating_sub(taken)
 }
 
 /// The single-character string that `Ui::text` draws as `icon`, or `""` if `icon` is not an `ICON_*` constant.
-pub const fn pick_icon_text(icon: char) -> &'static str {
+pub const fn icon_text(icon: char) -> &'static str {
     match icon {
         ICON_CLOSE => "\u{E000}",
         ICON_MENU => "\u{E001}",
@@ -2043,10 +2038,6 @@ const fn calculate_item_tag(name: &str) -> u32 {
 
 const fn replace_zero(hash: u64) -> u64 {
     if hash == 0 { 1 } else { hash }
-}
-
-fn clamp_to_u16(value: i32) -> u16 {
-    u16::try_from(value.max(0)).unwrap_or(u16::MAX)
 }
 
 const fn with_container_mode(flags: u32, mode: u32) -> u32 {

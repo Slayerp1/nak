@@ -11,7 +11,7 @@
 ## Workspace Layout
 
 * [`nak-abi`](./nak-abi): `#![no_std]` shared ABI (`NakHeader`, `NakManifestSection`, `FrameContext`, `UiElement`, `GpuPrimitive`).
-* [`nak-ui`](./nak-ui): `#![no_std]` immediate-mode UI builder shared by the guests and the host shell (`Ui<S: ElementSink>`, `Style`, `Theme`, `button`, `icon_button`, `checkbox`, `tab_pill`, `text_field`, `style_panel`).
+* [`nak-ui`](./nak-ui): `#![no_std]` immediate-mode UI builder shared by the guests and the host shell (`Ui<S: ElementSink>`, `Style`, `Theme`, `button`, `icon_button`, `checkbox`, `tab`, `text_field`, `style_panel`).
 * [`nak-sdk`](./nak-sdk): `#![no_std]` guest side of the builder without `alloc` (`ArenaSink` over the Frame Arena, `nak_main!`, `heap_alloc`, the guest linker script).
 * [`nak-pack`](./nak-pack): `rv32im` ELF to `ed25519`-signed `.nak` packager (ELF32 reader, `.nak_manifest`, layout cross-check, `.sym` sidecar).
 * [`guests`](./guests): `rv32im` guest apps (`hello`, `counter`, `form`, `animation`, `stress`, `hang`, `keys`, `showcase`, `dashboard`, `doom`).

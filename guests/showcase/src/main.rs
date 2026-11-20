@@ -318,7 +318,7 @@ fn write_picture(ui: &mut Ui) {
         let picture = Style::new()
             .w(PICTURE_WIDTH * PICTURE_SCALE)
             .h(PICTURE_HEIGHT * PICTURE_SCALE);
-        ui.rgba_buffer(picture, &PICTURE, PICTURE_WIDTH, PICTURE_HEIGHT);
+        ui.pixels(picture, &PICTURE, PICTURE_WIDTH, PICTURE_HEIGHT);
     });
 }
 

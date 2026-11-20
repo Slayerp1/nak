@@ -1768,7 +1768,7 @@ impl Shell {
     }
 
     fn close_tab_under_pointer(&mut self, window_w: u32, window_h: u32) -> bool {
-        let Some(index) = self.find_pill_tab_index(self.find_shell_hot_id()) else {
+        let Some(index) = self.find_tab_by_id(self.find_shell_hot_id()) else {
             return false;
         };
         let close_id = item_id(TAB_CLOSE_ID_NAME, self.tabs[index].serial);
@@ -1837,10 +1837,11 @@ impl Shell {
         if shell_clicked_id != MENU && mem::take(&mut self.menu_visible) {
             self.input.pending_shell_change = true;
         }
-        // @INVARIANT A press on a tab pill or on the new tab button leaves the typed address open, so the tab switch can keep it in its tab
+        // @INVARIANT A press on a tab or on the new tab button leaves the typed address open, so the tab switch can keep it in
+        // its tab
         if ![DISMISS_OPEN_ERROR, NEW_TAB].contains(&shell_clicked_id)
             && !self.is_active_address(shell_clicked_id)
-            && self.find_pill_tab_index(shell_clicked_id).is_none()
+            && self.find_tab_by_id(shell_clicked_id).is_none()
         {
             self.close_address_edit();
         }
@@ -2059,7 +2060,7 @@ impl Shell {
         self.revealed_view = self.find_reveal_zone_view();
     }
 
-    fn find_pill_tab_index(&self, shell_id: u64) -> Option<usize> {
+    fn find_tab_by_id(&self, shell_id: u64) -> Option<usize> {
         self.find_tab_index(TAB_CLOSE_ID_NAME, shell_id)
             .or_else(|| self.find_tab_index(TAB_ID_NAME, shell_id))
     }

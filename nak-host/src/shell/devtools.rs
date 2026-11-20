@@ -4,6 +4,7 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use super::tab::Tab;
+use super::ui::write_overlay_at;
 use crate::layout::{ClipRect, LayoutSolver};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::RenderFuel;
@@ -14,7 +15,7 @@ use nak_abi::{
     CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK,
     CROSS_ALIGN_SHIFT, DISABLED_ID, GpuPrimitive, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
     LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT,
-    LEAF_RGBA_BUFFER, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, PLACEMENT_MASK,
+    LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, PLACEMENT_MASK,
     PLACEMENT_OVERLAY, PLACEMENT_SHIFT, UiElement,
 };
 use nak_ui::{Style, TextSource, Tone, Ui, Variant, id, with_alpha};
@@ -60,7 +61,7 @@ const LAYOUT_FLAG_NAMES: [LayoutFlagName; 21] = [
     LayoutFlagName::new(CROSS_ALIGN_MASK,      ALIGN_CENTER << CROSS_ALIGN_SHIFT,        "CENTER_CROSS"),
     LayoutFlagName::new(CROSS_ALIGN_MASK,      ALIGN_END << CROSS_ALIGN_SHIFT,           "END_CROSS"),
     LayoutFlagName::new(LEAF_KIND_MASK,        LEAF_TEXT_INPUT << LEAF_KIND_SHIFT,       "TEXT_INPUT"),
-    LayoutFlagName::new(LEAF_KIND_MASK,        LEAF_RGBA_BUFFER << LEAF_KIND_SHIFT,      "RGBA_BUFFER"),
+    LayoutFlagName::new(LEAF_KIND_MASK,        LEAF_PIXELS << LEAF_KIND_SHIFT,           "PIXELS"),
     LayoutFlagName::new(PLACEMENT_MASK,        PLACEMENT_OVERLAY << PLACEMENT_SHIFT,     "OVERLAY"),
     LayoutFlagName::new(ANCHOR_INLINE_END,     ANCHOR_INLINE_END,                        "ANCHOR_INLINE_END"),
     LayoutFlagName::new(ANCHOR_BLOCK_END,      ANCHOR_BLOCK_END,                         "ANCHOR_BLOCK_END"),
@@ -371,7 +372,7 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
     let theme = ui.theme;
     let refresh_period = devtools.refresh_period;
     let frame_color = refresh_period.map_or(theme.text, |period| {
-        theme.pick_tone_color(pick_frame_tone(timing_window.shown_frame_max_us, period))
+        theme.tone_color(pick_frame_tone(timing_window.shown_frame_max_us, period))
     });
     write_colored_row(
         ui,
@@ -387,7 +388,7 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
             let fps_color = refresh_period
                 .filter(|_| view.requests_every_frame())
                 .map_or(theme.text, |period| {
-                    theme.pick_tone_color(pick_fps_tone(fps, period))
+                    theme.tone_color(pick_fps_tone(fps, period))
                 });
             write_colored_row(ui, "fps", format_args!("{fps:.1}"), fps_color);
         }
@@ -718,7 +719,7 @@ fn write_inspector_box(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, style: St
     if rect.is_empty() {
         return;
     }
-    ui.overlay_at(rect.min_x, rect.min_y, |ui| {
+    write_overlay_at(ui, rect.min_x, rect.min_y, |ui| {
         let size = style.w(rect.get_width()).h(rect.get_height());
         ui.element(size);
     });

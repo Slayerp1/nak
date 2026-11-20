@@ -480,7 +480,7 @@ fn write_page(ui: &mut Ui, frame: &FrameContext, game: &Game) {
             None => {
                 let picture = Style::new().w(picture_w).h(picture_h);
                 let pixels = unsafe { &(*SCREEN.as_ptr()).pixels };
-                ui.rgba_buffer(picture, pixels, SCREEN_WIDTH, SCREEN_HEIGHT);
+                ui.pixels(picture, pixels, SCREEN_WIDTH, SCREEN_HEIGHT);
             }
             Some(stop) => write_stop_card(ui, stop, picture_w, picture_h),
         }

@@ -14,7 +14,7 @@ Each example is one short file, written to be read from top to bottom.
 
 - [`hello`](hello/src/main.rs) is the smallest guest.
 - [`counter`](counter/src/main.rs) keeps a number in its `App` and changes it at the top of `render`.
-- [`form`](form/src/main.rs) has two text inputs, a pill group, a checkbox, a toggle and a submit button.
+- [`form`](form/src/main.rs) has two text inputs, a choice group, a checkbox, a toggle and a submit button.
 - [`animation`](animation/src/main.rs) moves a dot with `ui.request_redraw()` and `frame.timestamp_us`.
 - [`showcase`](showcase/src/main.rs) uses every component.
 
@@ -80,7 +80,7 @@ nak_main!(render, state: App = App { clicks: 0 }, title = "Counter", description
 - The first element is the root. Only the root scrolls.
 - A `Style` sets the layout and the look, as in `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`.
 - Sizes are device pixels. Colors are `0xRRGGBBAA`.
-- An element takes presses only with an id made with `id("save")` or `item_id("row", i)`. Passing `DISABLED_ID` disables a button, icon button, pill, toggle or checkbox, while 0 leaves an element with its parent.
+- An element takes presses only with an id made with `id("save")` or `item_id("row", i)`. Passing `DISABLED_ID` disables a button, icon button, choice, toggle or checkbox, while 0 leaves an element with its parent.
 - A builder returns a `Response` with `clicked`, `focused`, `edited` and `submitted`.
 - `ui.request_redraw()` asks for the next frame, for an animation.
 - `ui.request_redraw_at(frame.timestamp_us + 500_000)` asks for one frame half a second later.

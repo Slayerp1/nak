@@ -39,20 +39,21 @@ use crate::view::{
     FrameTimings, View, ViewError, calculate_hot_frame_instructions, create_instance,
 };
 use nak_abi::{
-    A11Y_KNOWN_BITS, ABI_VERSION, ALIGN_BASELINE, ALIGN_END, ARENA_CODE_OFFSET, CONTAINER_GRID,
+    A11Y_KNOWN_BITS, ABI_VERSION, ALIGN_BASELINE, ARENA_CODE_OFFSET, CONTAINER_GRID,
     CONTAINER_MODE_MASK, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CROSS_ALIGN_SHIFT,
     DEFAULT_FRAME_ARENA_SIZE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT,
-    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_PAINT_BG, EXT_SIZING,
-    EnvelopeError, FONT_STYLE_MASK, FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW,
-    FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HeaderError,
-    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y,
-    LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT,
-    MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_ROLE,
-    MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION, MetadataTextError, NakHeader, NakManifestSection,
-    OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, PRIM_KIND_SHADOW, SectionLayout,
-    TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, UiElement,
-    WATCH_BOX_AND_VIS, WATCH_SHIFT, WireRequest, WireResponse, count_ext_record_words,
+    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE,
+    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING, EnvelopeError, FONT_STYLE_MASK,
+    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
+    GpuPrimitive, HEADING_LEVEL_MASK, HeaderError, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
+    LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS,
+    MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE, MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION,
+    MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK,
+    PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
+    PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION,
+    TLV_TAG_TITLE, UiElement, WATCH_BOX_AND_VIS, WATCH_SHIFT, WireRequest, WireResponse,
+    count_ext_record_words,
 };
 use nak_ui::U32_DIGITS;
 
@@ -888,7 +889,6 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             },
         ),
         flags("container mode the Host does not lay out", CONTAINER_GRID),
-        flags("main alignment at the end", ALIGN_END << MAIN_ALIGN_SHIFT),
         flags(
             "cross alignment on the baseline",
             ALIGN_BASELINE << CROSS_ALIGN_SHIFT,
@@ -988,8 +988,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     ];
     let ext_bytes = (MAX_EXT_RECORD_WORDS * size_of::<u32>()) as u32;
     let table = frame_end - ext_bytes;
-    let ext_image = |ext_offset: u32, ext_count: u32, record: &[u32], ext_idx: u32| {
-        let painted = UiElement { ext_idx, ..child };
+    let ext_image = |ext_offset: u32, ext_count: u32, record: &[u32], painted: UiElement| {
         let ctx = FrameContext {
             element_count: 3,
             frame_bytes_used: ext_bytes,
@@ -1005,22 +1004,45 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     };
     let ext = |name: &str, ext_offset: u32, ext_count: u32, record: &[u32], ext_idx: u32| {
         let error = LayoutError::InvalidElementExt { index: 2 };
-        let image = ext_image(ext_offset, ext_count, record, ext_idx);
+        let painted = UiElement { ext_idx, ..child };
+        let image = ext_image(ext_offset, ext_count, record, painted);
+        HostileImage::new(name, image, ViewError::Layout(error))
+    };
+    let offset = |name: &str, record: &[u32]| {
+        let error = LayoutError::InvalidElementExt { index: 2 };
+        let overlay = UiElement {
+            layout_flags: OVERLAY,
+            ext_idx: 1,
+            ..child
+        };
+        let image = ext_image(table, record.len() as u32, record, overlay);
         HostileImage::new(name, image, ViewError::Layout(error))
     };
     let bg = EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
     let hover = EXT_HOVER_PAINT | bg;
-    let unknown = hover | (EXT_MASK_BITS + 1);
+    let unknown = hover | ((EXT_MASK_BITS + 1) & !EXT_MASK_BITS);
     let active = hover | EXT_ACTIVE_PAINT;
     let sized = [EXT_SIZING, 120 | 720 << 16, 68, 0, 0];
     let reserved = [EXT_SIZING, 120 | 720 << 16, 68, 0, 1];
+    let line_gap_reserved = [EXT_SIZING, 120 | 720 << 16, 68, 1 << 16, 0];
+    let shifted = [EXT_OFFSET, 0, 0];
+    let px_past = (MAX_OFFSET_PX + 1) as u32;
+    let permille_past = [EXT_OFFSET | EXT_OFFSET_Y_PERMILLE, 0, 10_001];
     let stack = l.stack_offset;
     let ext_table = |name: &str, ext_offset: u32, ext_count: u32| {
         let error = LayoutError::InvalidExtTable {
             ext_offset,
             ext_count,
         };
-        let image = ext_image(ext_offset, ext_count, &[hover], 1);
+        let image = ext_image(
+            ext_offset,
+            ext_count,
+            &[hover],
+            UiElement {
+                ext_idx: 1,
+                ..child
+            },
+        );
         HostileImage::new(name, image, ViewError::Layout(error))
     };
     rows.extend([
@@ -1034,6 +1056,30 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ext_table("ext offset with no table", table, 0),
         ext("Sizing record past the table", table, 4, &sized, 1),
         ext("Sizing record with a reserved bit", table, 5, &reserved, 1),
+        ext(
+            "Sizing record with a bit above its line gap",
+            table,
+            5,
+            &line_gap_reserved,
+            1,
+        ),
+        ext("offset on an element in the flow", table, 3, &shifted, 1),
+        ext(
+            "thousandths with no offset",
+            table,
+            5,
+            &[hover | EXT_OFFSET_X_PERMILLE],
+            1,
+        ),
+        offset(
+            "offset past the bounds of a position",
+            &[EXT_OFFSET, px_past, 0],
+        ),
+        offset(
+            "offset past -(1 << 29) pixels",
+            &[EXT_OFFSET, 0, px_past.wrapping_neg()],
+        ),
+        offset("offset past 10,000 thousandths", &permille_past),
     ]);
     rows
 }

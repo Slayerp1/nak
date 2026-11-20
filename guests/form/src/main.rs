@@ -96,10 +96,10 @@ fn write_fields(ui: &mut Ui) {
 fn write_choices(ui: &mut Ui, app: &App) {
     let label = Style::new().font(16).text_color(ui.theme.text);
     ui.text(label, "Plan");
-    ui.container(ui.style_pill_group(), |ui| {
+    ui.container(ui.style_choice_group(), |ui| {
         for (index, plan) in PLANS.iter().enumerate() {
             let index = index as u32;
-            ui.selectable_pill(item_id(PLAN_ID_NAME, index), *plan, index == app.plan);
+            ui.choice(item_id(PLAN_ID_NAME, index), *plan, index == app.plan);
         }
     });
     ui.checkbox(NEWSLETTER, "Send me the newsletter", app.newsletter);

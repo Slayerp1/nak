@@ -16,6 +16,8 @@ use nak_ui::{
     Tone, Variant, id, item_id, with_alpha,
 };
 
+const CENTER_MAIN: u32 = ALIGN_CENTER << MAIN_ALIGN_SHIFT;
+const CENTER_CROSS: u32 = ALIGN_CENTER << CROSS_ALIGN_SHIFT;
 const MEASURED_FRAMES: u64 = 100;
 const MEASURED_TEXT_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789";
 const HOST_BUTTON: u64 = id("go");
@@ -475,6 +477,19 @@ fn collect_spans(solver: &LayoutSolver, indices: Range<usize>) -> Vec<[i32; 3]> 
         .collect()
 }
 
+fn collect_listed_spans(solver: &LayoutSolver, indices: &[usize]) -> Vec<[i32; 3]> {
+    indices
+        .iter()
+        .flat_map(|&index| collect_spans(solver, index..index + 1))
+        .collect()
+}
+
+fn solve_at(solver: &mut LayoutSolver, view_w: i32, scroll_y: i32) {
+    let viewport = ClipRect::from_viewport(0, 0, view_w, 300);
+    let atlas = DeterministicAtlas;
+    solver.solve(viewport, scroll_y, -1, -1, 0, None, None, &atlas, &mut []);
+}
+
 fn solve_painted(
     solver: &mut LayoutSolver,
     [mouse_x, mouse_y]: [i32; 2],
@@ -584,7 +599,11 @@ fn assert_solves_like_a_new_solver(
     assert_eq!(collect_state(kept), collect_state(&fresh));
 }
 
-// Catches Pass 0 rejecting a picture, a text, a text input, an ext record or a record with only bounds at the edge where its rejection in the hostile .nak suite starts, a picture that loses its pixels or its paint once placed, a field of one line that keeps the line breaks its guest wrote or a field of many lines that loses them, and a failed frame that leaves elements to solve.
+// Catches Pass 0 rejecting a picture, a text, a text input, an ext record, a record with only bounds, a record with every block,
+// a line gap and offsets, or a stack aligned at the end at the edge where its rejection in the hostile .nak suite starts, a
+// sizing or an offset block read at another word, a picture that loses its pixels or its paint once placed, a field of one line
+// that keeps the line breaks its guest wrote or a field of many lines that loses them, and a failed frame that leaves elements to
+// solve.
 #[test]
 fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let mut arena = TestArena::new();
@@ -721,6 +740,52 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         arena.capture(&mut solver, &[root, plain, painted], frame_bytes_used),
         Ok(()),
         "a record with only bounds that fits its table"
+    );
+    let active_bg = EXT_ACTIVE_PAINT | EXT_PAINT_BG << EXT_ACTIVE_FIELDS_SHIFT;
+    let offset_bits = EXT_OFFSET | EXT_OFFSET_X_PERMILLE;
+    let full = [
+        hover_bg | active_bg | EXT_SIZING | offset_bits,
+        PAINT_HOVER_BG,
+        0,
+        0,
+        0,
+        PAINT_ACTIVE_BG,
+        0,
+        0,
+        0,
+        120 | 720 << 16,
+        68,
+        u32::from(u16::MAX),
+        0,
+        (-MAX_OFFSET_PERMILLE) as u32,
+        MAX_OFFSET_PX as u32,
+    ];
+    arena.write_words(table, &full);
+    arena.ext = [table, full.len() as u32];
+    let overlaid = UiElement {
+        layout_flags: OVERLAY,
+        ..painted
+    };
+    assert_eq!(
+        arena.capture(&mut solver, &[root, plain, overlaid], frame_bytes_used),
+        Ok(()),
+        "a record with every block, a line gap and offsets at their bounds"
+    );
+    let viewport = ClipRect::from_viewport(0, 0, 800, 600);
+    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    let rect = solver.get_node_rect(2);
+    assert_eq!([rect.x, rect.y, rect.w, rect.h], [-8000, MAX_PX, 120, 68]);
+    arena.ext = [0, 0];
+    let aligned = UiElement {
+        layout_flags: CONTAINER_WRAP_STACK
+            | ALIGN_SPACE_BETWEEN << MAIN_ALIGN_SHIFT
+            | ALIGN_END << CROSS_ALIGN_SHIFT,
+        ..root
+    };
+    assert_eq!(
+        arena.capture(&mut solver, &[aligned], 0),
+        Ok(()),
+        "a stack that spreads its children and puts them at the end of its cross axis"
     );
 
     assert!(
@@ -3527,6 +3592,291 @@ fn each_line_of_a_wrap_row_with_an_uncapped_expanding_child_ends_at_its_edge_at_
         }
     }
     assert!(filled_shared_lines > 600);
+}
+
+// Catches a stack that pushes a button below a field that fits beside it, keeps a field with a `min_w` on the line of its
+// button below the sum of their widths, keeps the decision of an earlier width, gives the pixels left on its one line to
+// no child or past its edge, stretches a lone child short of its line, and packs two pills on one line.
+#[test]
+fn a_stack_holds_its_children_on_one_line_while_they_fit_and_one_per_line_below() {
+    let mut solver = LayoutSolver::new();
+    let field_beside = |solver: &mut LayoutSolver, min_w: u16| {
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new(), |ui| {
+            ui.container(Style::new().row_or_col().gap(8).expand_w(), |ui| {
+                let field = ui.style_text_field(FIELD);
+                ui.text_field_copy(field.min_w(min_w), "");
+                ui.element(Style::new().w(80).h(32));
+            });
+        });
+    };
+    field_beside(&mut solver, 0);
+    solve_at(&mut solver, 400, 0);
+    assert_eq!(collect_spans(&solver, 2..4), [[0, 0, 312], [320, 0, 80]]);
+    field_beside(&mut solver, 200);
+    let stacked = [[0, 0, 287], [0, 40, 80]];
+    let one_line = [[0, 0, 200], [208, 0, 80]];
+    for (view_w, expected) in [(287, stacked), (288, one_line), (287, stacked)] {
+        solve_at(&mut solver, view_w, 0);
+        assert_eq!(collect_spans(&solver, 2..4), expected, "stack of {view_w}");
+    }
+
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new(), |ui| {
+        ui.container(Style::new().row_or_col().gap(8).expand_w(), |ui| {
+            for width in [150, 120, 60] {
+                ui.element(Style::new().w(width).expand_w().h(20));
+            }
+        });
+    });
+    let shared = vec![[0, 0, 168], [176, 0, 138], [322, 0, 78]];
+    let at_preferred = vec![[0, 0, 150], [158, 0, 120], [286, 0, 60]];
+    let whole_lines = vec![[0, 0, 345], [0, 28, 345], [0, 56, 345]];
+    for (view_w, expected) in [(400, shared), (346, at_preferred), (345, whole_lines)] {
+        solve_at(&mut solver, view_w, 0);
+        assert_eq!(collect_spans(&solver, 2..5), expected, "pills in {view_w}");
+    }
+
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new(), |ui| {
+        ui.container(Style::new().row_or_col().gap(10).expand_w(), |ui| {
+            for _ in 0..3 {
+                ui.element(Style::new().w(100).h(20));
+            }
+        });
+    });
+    solve_at(&mut solver, 250, 0);
+    let one_per_line = [[0, 0, 100], [0, 30, 100], [0, 60, 100]];
+    assert_eq!(collect_spans(&solver, 2..5), one_per_line);
+    assert_eq!(solver.get_node_rect(1).h, 80);
+    solve_at(&mut solver, 320, 0);
+    let one_line = [[0, 0, 100], [110, 0, 100], [220, 0, 100]];
+    assert_eq!(collect_spans(&solver, 2..5), one_line);
+    assert_eq!(solver.get_node_rect(1).h, 20);
+}
+
+// Catches a spread that leaves its last child short of the end or past it, a remainder that opens a seam before the last
+// child, a lone child that leaves the start, a column that spreads along its width, a line of a wrap row that spreads by
+// the free width or the count of another line, and a place that runs alone and starts the count of a spread past its first
+// child.
+#[test]
+fn space_between_puts_the_first_child_at_the_start_and_the_last_at_the_end_of_each_line() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().gap(5), |ui| {
+        ui.container(Style::new().row().space_between().expand_w(), |ui| {
+            ui.element(Style::new().w(50).h(10));
+            ui.element(Style::new().w(70).h(10));
+        });
+        ui.container(Style::new().row().space_between().gap(10).w(301), |ui| {
+            for _ in 0..3 {
+                ui.element(Style::new().w(50).h(10));
+            }
+        });
+        ui.container(Style::new().row().space_between().expand_w(), |ui| {
+            ui.element(Style::new().w(50).h(10));
+        });
+        ui.container(Style::new().space_between().h(100), |ui| {
+            ui.element(Style::new().w(50).h(30));
+            ui.element(Style::new().w(50).h(30));
+        });
+        let wrap_row = Style::new().row().wrap().space_between().gap(10).expand_w();
+        ui.container(wrap_row, |ui| {
+            for _ in 0..3 {
+                ui.element(Style::new().w(100).h(20));
+            }
+        });
+        ui.element(Style::new().h(400));
+    });
+    let children = [2, 3, 5, 6, 7, 9, 11, 12, 14, 15, 16];
+    let at_the_top = [
+        [0, 0, 50],
+        [230, 0, 70],
+        [0, 15, 50],
+        [125, 15, 50],
+        [251, 15, 50],
+        [0, 30, 50],
+        [0, 45, 50],
+        [0, 115, 50],
+        [0, 150, 100],
+        [200, 150, 100],
+        [0, 180, 100],
+    ];
+    let scrolled = at_the_top.map(|[x, y, w]| [x, y - 10, w]);
+    for (scroll_y, expected) in [(0, at_the_top), (10, scrolled), (0, at_the_top)] {
+        solve_at(&mut solver, 300, scroll_y);
+        let spans = collect_listed_spans(&solver, &children);
+        assert_eq!(spans, expected, "scroll of {scroll_y}");
+    }
+}
+
+// Catches an end alignment that leaves the children at the start or takes the free room of another line, a masonry that
+// keeps its columns at the start, and a cross alignment at the end that stops short of the bottom of a row or of a line or
+// of the right edge of a column.
+#[test]
+fn end_alignments_put_the_children_against_the_end_of_each_axis() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().gap(5), |ui| {
+        let row = Style::new().row().end_main().end_cross().expand_w().h(40);
+        ui.container(row, |ui| {
+            ui.element(Style::new().w(50).h(10));
+            ui.element(Style::new().w(70).h(20));
+        });
+        ui.container(Style::new().end_main().end_cross().w(100).h(60), |ui| {
+            ui.element(Style::new().w(50).h(10));
+            ui.element(Style::new().w(30).h(20));
+        });
+        let wrap_row = Style::new().row().wrap().end_main().end_cross().gap(10);
+        ui.container(wrap_row.expand_w(), |ui| {
+            ui.element(Style::new().w(100).h(20));
+            ui.element(Style::new().w(100).h(10));
+            ui.element(Style::new().w(150).h(20));
+        });
+        ui.container(Style::new().masonry().end_main().gap(10).expand_w(), |ui| {
+            ui.element(Style::new().w(100).h(20));
+            ui.element(Style::new().w(100).h(20));
+        });
+    });
+    solve_at(&mut solver, 300, 0);
+    let children = [2, 3, 5, 6, 8, 9, 10, 12, 13];
+    let expected = [
+        [180, 30, 50],
+        [230, 20, 70],
+        [50, 75, 50],
+        [70, 85, 30],
+        [90, 110, 100],
+        [200, 120, 100],
+        [150, 140, 150],
+        [90, 165, 100],
+        [200, 165, 100],
+    ];
+    assert_eq!(collect_listed_spans(&solver, &children), expected);
+}
+
+// Catches a text that leaves the start of its lines or of its height at an end alignment, and a text with space between
+// that moves its line off the start.
+#[test]
+fn a_text_at_the_end_lies_against_the_end_and_a_spread_text_stays_at_the_start() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new(), |ui| {
+        let text = Style::new().w(200).h(40).font(10);
+        ui.text(text.end_cross().end_main(), "abcd");
+        ui.text(text.space_between(), "abcd");
+    });
+    solve_at(&mut solver, 300, 0);
+    let starts = [1, 2].map(|index| {
+        let mut start = None;
+        solver.for_each_visible_element_line(index, &DeterministicAtlas, |line| {
+            start = Some([line.start_x, line.top_y]);
+        });
+        start
+    });
+    assert_eq!(starts, [Some([176, 27]), Some([0, 40])]);
+}
+
+// Catches a line gap that changes the room between two children of a line, leaves the room between two lines of a wrap
+// row, of a stack or between two cards of a column of a masonry at `gap`, a `line_gap(0)` that counts as no line gap, and
+// a height of a row that leaves its line gaps out.
+#[test]
+fn line_gap_sets_the_room_between_two_lines_and_gap_the_room_inside_a_line() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new(), |ui| {
+        ui.container(
+            Style::new().row().wrap().gap(10).line_gap(4).expand_w(),
+            |ui| {
+                for _ in 0..3 {
+                    ui.element(Style::new().w(100).h(20));
+                }
+            },
+        );
+        ui.container(
+            Style::new().row_or_col().gap(10).line_gap(0).expand_w(),
+            |ui| {
+                for _ in 0..3 {
+                    ui.element(Style::new().w(110).h(20));
+                }
+            },
+        );
+        ui.container(
+            Style::new().masonry().gap(10).line_gap(2).expand_w(),
+            |ui| {
+                for h in [20, 30, 20] {
+                    ui.element(Style::new().w(100).h(h));
+                }
+            },
+        );
+    });
+    solve_at(&mut solver, 300, 0);
+    let children = [2, 3, 4, 6, 7, 8, 10, 11, 12];
+    let expected = [
+        [0, 0, 100],
+        [110, 0, 100],
+        [0, 24, 100],
+        [0, 44, 110],
+        [0, 64, 110],
+        [0, 84, 110],
+        [0, 104, 100],
+        [110, 104, 100],
+        [0, 126, 100],
+    ];
+    assert_eq!(collect_listed_spans(&solver, &children), expected);
+    let heights = [1, 5, 9].map(|index| solver.get_node_rect(index).h);
+    assert_eq!(heights, [44, 60, 42]);
+}
+
+// Catches an `overlay_at` row that starts away from its offset inside the inner box of its parent, an offset that ignores
+// the anchors or cuts a negative offset at 0, thousandths read against the other size of the parent, and a record with an
+// offset that a second overlay finds and shares.
+#[test]
+fn an_offset_moves_an_overlay_from_where_its_anchors_put_it() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().pad(10).w(220).h(120), |ui| {
+        ui.overlay_at(30, 40, |ui| {
+            ui.element(Style::new().w(20).h(20));
+        });
+        let corner = Style::new().overlay().w(20).h(20);
+        ui.element(corner.anchor_right().offset(-15, 5));
+        ui.element(corner.anchor_bottom().offset_permille(500, -250));
+        ui.overlay_at(30, 40, |ui| {
+            ui.element(Style::new().w(20).h(20));
+        });
+    });
+    solve_at(&mut solver, 300, 0);
+    let corners = [1, 2, 3, 4, 5, 6].map(|index| {
+        let rect = solver.get_node_rect(index);
+        [rect.x, rect.y]
+    });
+    assert_eq!(
+        corners,
+        [[40, 50], [40, 50], [175, 15], [110, 65], [40, 50], [40, 50]]
+    );
+    let elements = solver.elements();
+    assert_ne!(elements[1].ext_idx, elements[5].ext_idx);
+    assert_eq!(read_record(&solver, 1), read_record(&solver, 5));
+}
+
+// Catches a merge onto a baked offset that drops its offset block, reads a block of the base at another word, or writes a
+// line gap the base and the style never set.
+#[test]
+fn a_style_on_a_baked_offset_keeps_the_offset_and_the_paint_of_its_base() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    let hover = Paint::new().bg(PAINT_HOVER_BG);
+    let base = ui.bake(Style::new().overlay().offset(7, -9).hover(hover));
+    ui.container(Style::new(), |ui| {
+        ui.element(base.min_w(30));
+        ui.element(base.line_gap(3));
+    });
+    let mask = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT | EXT_SIZING | EXT_OFFSET;
+    let up = (-9i32) as u32;
+    let bounded = [mask, PAINT_HOVER_BG, 0, 0, 0, 30, 0, 0, 0, 7, up];
+    let spaced = [mask, PAINT_HOVER_BG, 0, 0, 0, 0, 0, 4, 0, 7, up];
+    assert_eq!(read_record(&solver, 1), bounded);
+    assert_eq!(read_record(&solver, 2), spaced);
 }
 
 // Catches hover ids that start above the element under the pointer, come outermost first, take an element with no id, keep an id past the sixth or stay set with the pointer outside.

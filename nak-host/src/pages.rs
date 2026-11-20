@@ -637,7 +637,7 @@ fn write_separator(ui: &mut Ui<&mut LayoutSolver>) {
 }
 
 fn write_choices(ui: &mut Ui<&mut LayoutSolver>, choices: &[Choice]) {
-    let group = ui.style_pill_group();
+    let group = ui.style_choice_group();
     ui.container(group, |ui| {
         for choice in choices {
             let id = if choice.is_selected {
@@ -645,8 +645,8 @@ fn write_choices(ui: &mut Ui<&mut LayoutSolver>, choices: &[Choice]) {
             } else {
                 choice.id
             };
-            let pill = ui.style_selectable_pill(id, choice.is_selected);
-            ui.text(pill.expand_w(), choice.label);
+            let style = ui.style_choice(id, choice.is_selected);
+            ui.text(style.expand_w(), choice.label);
         }
     });
 }
@@ -953,30 +953,28 @@ mod tests {
         assert_eq!(heights, [heights[0]; PANE_WIDTHS.len()]);
     }
 
-    // Catches pills that keep their own width when their group wraps them, a line of pills that stops short of the edge of the group, and a group that breaks its pills at other widths than theirs
+    // Catches choices that keep their own width when their group stacks them, a line of choices that stops short of the edge of
+    // the group, a group that stacks its choices at another width than the sum of theirs, and a group that packs two choices on
+    // one line
     #[test]
-    fn the_three_pills_of_the_close_setting_fill_one_line_then_two_and_one_then_one_per_line() {
+    fn the_three_choices_of_the_close_setting_fill_one_line_then_one_per_line() {
         let settings = SettingsState::default();
-        let wide = find_close_pills(&solve_settings_page(&settings, WIDE_PANE));
-        let pad = wide.pills[0].x - wide.group.x;
-        let spacing = wide.pills[1].x - (wide.pills[0].x + wide.pills[0].w);
-        let [first, second, third] = [0, 1, 2].map(|pill| wide.pills[pill].w);
-        let narrow = find_close_pills(&solve_settings_page(&settings, NARROW_PANE));
+        let wide = find_close_choices(&solve_settings_page(&settings, WIDE_PANE));
+        let pad = wide.choices[0].x - wide.group.x;
+        let spacing = wide.choices[1].x - (wide.choices[0].x + wide.choices[0].w);
+        let [first, second, third] = [0, 1, 2].map(|choice| wide.choices[choice].w);
+        let narrow = find_close_choices(&solve_settings_page(&settings, NARROW_PANE));
         let group_to_pane = NARROW_PANE - narrow.group.w;
         let one_line = first + spacing + second + spacing + third;
-        let two_and_one = first + spacing + second;
-        let one_per_line = two_and_one.min(second + spacing + third) - 1;
-        assert!(one_per_line >= first.max(second).max(third));
-        let cases: [(i32, &[usize]); 4] = [
+        let cases: [(i32, &[usize]); 3] = [
             (WIDE_PANE, &[3]),
             (group_to_pane + one_line + 2 * pad, &[3]),
-            (group_to_pane + two_and_one + 2 * pad, &[2, 1]),
-            (group_to_pane + one_per_line + 2 * pad, &[1, 1, 1]),
+            (group_to_pane + one_line + 2 * pad - 1, &[1, 1, 1]),
         ];
         for (pane_w, shape) in cases {
-            let SolvedPillGroup { group, pills } =
-                find_close_pills(&solve_settings_page(&settings, pane_w));
-            let lines: Vec<&[NodeRect]> = pills.chunk_by(|a, b| a.y == b.y).collect();
+            let SolvedChoiceGroup { group, choices } =
+                find_close_choices(&solve_settings_page(&settings, pane_w));
+            let lines: Vec<&[NodeRect]> = choices.chunk_by(|a, b| a.y == b.y).collect();
             let found: Vec<usize> = lines.iter().map(|line| line.len()).collect();
             assert_eq!(found, shape, "pane {pane_w}");
             for line in lines {
@@ -997,9 +995,9 @@ mod tests {
         descendants : Vec<usize>,
     }
 
-    struct SolvedPillGroup {
+    struct SolvedChoiceGroup {
         group: NodeRect,
-        pills: Vec<NodeRect>,
+        choices: Vec<NodeRect>,
     }
 
     fn solve_settings_page(settings: &SettingsState, pane_w: i32) -> LayoutSolver {
@@ -1051,18 +1049,18 @@ mod tests {
             .expect("a setting holds the control")
     }
 
-    fn find_close_pills(solver: &LayoutSolver) -> SolvedPillGroup {
+    fn find_close_choices(solver: &LayoutSolver) -> SolvedChoiceGroup {
         let settings = collect_settings(solver);
         let close = &settings[find_setting_index(solver, &settings, NEVER_SHOW_HOME)];
         let elements = solver.elements();
-        let pills: Vec<usize> = (close.descendants.iter().copied())
+        let choices: Vec<usize> = (close.descendants.iter().copied())
             .filter(|&index| elements[index].id != 0 && elements[index].text_len > 0)
             .collect();
-        assert_eq!(pills.len(), 3);
-        let group = elements[pills[0]].parent_idx as usize;
-        SolvedPillGroup {
+        assert_eq!(choices.len(), 3);
+        let group = elements[choices[0]].parent_idx as usize;
+        SolvedChoiceGroup {
             group: solver.get_node_rect(group),
-            pills: pills
+            choices: choices
                 .iter()
                 .map(|&index| solver.get_node_rect(index))
                 .collect(),

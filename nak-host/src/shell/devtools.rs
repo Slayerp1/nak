@@ -9,12 +9,13 @@ use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::RenderFuel;
 use crate::view::{FrameTimings, View};
 use nak_abi::{
-    ALIGN_CENTER, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END,
-    CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
-    CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DISABLED_ID, GpuPrimitive, LAYOUT_EXPAND_H,
-    LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, LEAF_RGBA_BUFFER, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT,
-    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, UiElement,
+    ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
+    ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_MODE_MASK, CONTAINER_ROW,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK,
+    CROSS_ALIGN_SHIFT, DISABLED_ID, GpuPrimitive, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT,
+    LEAF_RGBA_BUFFER, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, PLACEMENT_MASK,
+    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, UiElement,
 };
 use nak_ui::{Style, TextSource, Tone, Ui, Variant, id, with_alpha};
 
@@ -46,24 +47,28 @@ const FPS_SUCCESS_RATE_SHARE: f64 = 0.95;
 const FPS_WARNING_RATE_SHARE: f64 = 0.75;
 const ELEMENT_BYTES: u64 = size_of::<UiElement>() as u64;
 #[rustfmt::skip]
-const LAYOUT_FLAG_NAMES: [LayoutFlagName; 17] = [
-    LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_ROW,                         "ROW"),
-    LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_WRAP_GREEDY,                 "WRAP_GREEDY"),
-    LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_WRAP_MASONRY,                "WRAP_MASONRY"),
-    LayoutFlagName::new(LAYOUT_EXPAND_W,       LAYOUT_EXPAND_W,                       "EXPAND_W"),
-    LayoutFlagName::new(LAYOUT_EXPAND_H,       LAYOUT_EXPAND_H,                       "EXPAND_H"),
-    LayoutFlagName::new(MAIN_ALIGN_MASK,       ALIGN_CENTER << MAIN_ALIGN_SHIFT,      "CENTER_MAIN"),
-    LayoutFlagName::new(CROSS_ALIGN_MASK,      ALIGN_CENTER << CROSS_ALIGN_SHIFT,     "CENTER_CROSS"),
-    LayoutFlagName::new(LEAF_KIND_MASK,        LEAF_TEXT_INPUT << LEAF_KIND_SHIFT,    "TEXT_INPUT"),
-    LayoutFlagName::new(LEAF_KIND_MASK,        LEAF_RGBA_BUFFER << LEAF_KIND_SHIFT,   "RGBA_BUFFER"),
-    LayoutFlagName::new(PLACEMENT_MASK,        PLACEMENT_OVERLAY << PLACEMENT_SHIFT,  "OVERLAY"),
-    LayoutFlagName::new(ANCHOR_INLINE_END,     ANCHOR_INLINE_END,                     "ANCHOR_INLINE_END"),
-    LayoutFlagName::new(ANCHOR_BLOCK_END,      ANCHOR_BLOCK_END,                      "ANCHOR_BLOCK_END"),
-    LayoutFlagName::new(ANCHOR_CENTER_INLINE,  ANCHOR_CENTER_INLINE,                  "ANCHOR_CENTER_INLINE"),
-    LayoutFlagName::new(ANCHOR_CENTER_BLOCK,   ANCHOR_CENTER_BLOCK,                   "ANCHOR_CENTER_BLOCK"),
-    LayoutFlagName::new(LAYOUT_WIDTH_PERMILLE, LAYOUT_WIDTH_PERMILLE,                 "WIDTH_PERMILLE"),
-    LayoutFlagName::new(LAYOUT_TEXT_WRAP,      LAYOUT_TEXT_WRAP,                      "TEXT_WRAP"),
-    LayoutFlagName::new(LAYOUT_NO_SELECT,      LAYOUT_NO_SELECT,                      "NO_SELECT"),
+const LAYOUT_FLAG_NAMES: [LayoutFlagName; 21] = [
+    LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_ROW,                            "ROW"),
+    LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_WRAP_GREEDY,                    "WRAP_GREEDY"),
+    LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_WRAP_MASONRY,                   "WRAP_MASONRY"),
+    LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_WRAP_STACK,                     "WRAP_STACK"),
+    LayoutFlagName::new(LAYOUT_EXPAND_W,       LAYOUT_EXPAND_W,                          "EXPAND_W"),
+    LayoutFlagName::new(LAYOUT_EXPAND_H,       LAYOUT_EXPAND_H,                          "EXPAND_H"),
+    LayoutFlagName::new(MAIN_ALIGN_MASK,       ALIGN_CENTER << MAIN_ALIGN_SHIFT,         "CENTER_MAIN"),
+    LayoutFlagName::new(MAIN_ALIGN_MASK,       ALIGN_END << MAIN_ALIGN_SHIFT,            "END_MAIN"),
+    LayoutFlagName::new(MAIN_ALIGN_MASK,       ALIGN_SPACE_BETWEEN << MAIN_ALIGN_SHIFT,  "SPACE_BETWEEN"),
+    LayoutFlagName::new(CROSS_ALIGN_MASK,      ALIGN_CENTER << CROSS_ALIGN_SHIFT,        "CENTER_CROSS"),
+    LayoutFlagName::new(CROSS_ALIGN_MASK,      ALIGN_END << CROSS_ALIGN_SHIFT,           "END_CROSS"),
+    LayoutFlagName::new(LEAF_KIND_MASK,        LEAF_TEXT_INPUT << LEAF_KIND_SHIFT,       "TEXT_INPUT"),
+    LayoutFlagName::new(LEAF_KIND_MASK,        LEAF_RGBA_BUFFER << LEAF_KIND_SHIFT,      "RGBA_BUFFER"),
+    LayoutFlagName::new(PLACEMENT_MASK,        PLACEMENT_OVERLAY << PLACEMENT_SHIFT,     "OVERLAY"),
+    LayoutFlagName::new(ANCHOR_INLINE_END,     ANCHOR_INLINE_END,                        "ANCHOR_INLINE_END"),
+    LayoutFlagName::new(ANCHOR_BLOCK_END,      ANCHOR_BLOCK_END,                         "ANCHOR_BLOCK_END"),
+    LayoutFlagName::new(ANCHOR_CENTER_INLINE,  ANCHOR_CENTER_INLINE,                     "ANCHOR_CENTER_INLINE"),
+    LayoutFlagName::new(ANCHOR_CENTER_BLOCK,   ANCHOR_CENTER_BLOCK,                      "ANCHOR_CENTER_BLOCK"),
+    LayoutFlagName::new(LAYOUT_WIDTH_PERMILLE, LAYOUT_WIDTH_PERMILLE,                    "WIDTH_PERMILLE"),
+    LayoutFlagName::new(LAYOUT_TEXT_WRAP,      LAYOUT_TEXT_WRAP,                         "TEXT_WRAP"),
+    LayoutFlagName::new(LAYOUT_NO_SELECT,      LAYOUT_NO_SELECT,                         "NO_SELECT"),
 ];
 const RING_SLOT_KB: usize = RING_SLOT_BYTES / 1024;
 const TIMING_WINDOW: Duration = Duration::from_millis(500);
@@ -266,9 +271,9 @@ pub(super) fn write_devtools(
         .min_w(DEVTOOLS_MIN_WIDTH)
         .max_w(DEVTOOLS_MAX_WIDTH);
     ui.container(panel, |ui| {
-        ui.container(ui.style_pill_group(), |ui| {
+        ui.container(ui.style_choice_group(), |ui| {
             for devtools_tab in DEVTOOLS_TABS {
-                ui.selectable_pill(
+                ui.choice(
                     devtools_tab.get_id(),
                     devtools_tab.get_label(),
                     devtools_tab == current,

@@ -48,21 +48,22 @@
 use core::fmt;
 
 use nak_abi::{
-    A11Y_MODAL, A11Y_SELECTED, A11Y_TOGGLED, ALIGN_CENTER, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
-    ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW,
-    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
-    DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
-    EXT_HOVER_PAINT, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
-    EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
-    EXT_SIZING_BLOCK_WORDS, FONT_PX_MASK, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED,
-    FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CHECK, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES,
-    ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT,
-    ICON_WARNING, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP,
-    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_RGBA_BUFFER, LEAF_TEXT_INPUT,
-    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY,
-    PLACEMENT_SHIFT, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE,
-    ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextBufferRef, UiElement,
-    count_ext_record_words,
+    A11Y_MODAL, A11Y_SELECTED, A11Y_TOGGLED, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN,
+    ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL,
+    CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
+    CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DISABLED_ID,
+    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_OFFSET,
+    EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
+    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
+    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, FONT_PX_MASK,
+    FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CHECK,
+    ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS,
+    ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT,
+    LEAF_RGBA_BUFFER, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS,
+    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX,
+    ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextBufferRef,
+    UiElement, count_ext_record_words, count_ext_words_before,
 };
 
 /// The font size of `Ui::badge`, in pixels.
@@ -71,21 +72,22 @@ pub const BADGE_FONT_SIZE: u16 = 16;
 pub const BADGE_PADDING_X: u16 = 8;
 /// The font size of the label of `Ui::button` and of `Ui::style_button`, in pixels.
 pub const BUTTON_FONT_SIZE: u16 = 16;
-/// The height of `Ui::button`, `Ui::icon_button`, `Ui::selectable_pill`, `Ui::tab_pill` and `Ui::text_field`, in pixels. An icon button is as wide as it is tall.
+/// The height of `Ui::button`, `Ui::icon_button`, `Ui::choice`, `Ui::tab_pill` and `Ui::text_field`, in pixels. An icon button is
+/// as wide as it is tall.
 pub const BUTTON_HEIGHT: u16 = 32;
 /// The width and the height of the box of a checkbox, in pixels.
 pub const CHECKBOX_SIZE: u16 = 18;
-/// The alpha out of 255 that a disabled button, icon button, pill, toggle or checkbox draws its colors with.
+/// The alpha out of 255 that a disabled button, icon button, choice, toggle or checkbox draws its colors with.
 pub const DISABLED_ALPHA: u8 = 0x60;
 /// The font size of the icon of `Ui::icon_button` and `Ui::banner`, in pixels.
 pub const ICON_FONT_SIZE: u16 = 20;
 /// The words at the start of the ext table that `find_ext_idx` looks at for an equal record, so a frame with
 /// thousands of records keeps every search short. A record past them is written again.
 pub const MAX_EXT_DEDUP_WORDS: usize = 512;
-/// The font size of the label of `Ui::selectable_pill` and `Ui::tab_pill`, in pixels.
+/// The font size of the label of `Ui::choice` and `Ui::tab_pill`, in pixels.
 pub const PILL_FONT_SIZE: u16 = 16;
-/// The padding of `Ui::style_pill_group` and the room between two of its pills, in pixels.
-pub const PILL_GROUP_SPACING: u16 = 3;
+/// The padding of `Ui::style_choice_group` and the room between two of its choices, in pixels.
+pub const CHOICE_GROUP_SPACING: u16 = 3;
 /// The narrowest `Ui::tab_pill` in pixels, its padding and its close button.
 pub const PILL_MIN_WIDTH: u16 = 2 * PILL_PADDING + PILL_CLOSE_SIZE;
 /// The color the Host paints behind selected text, `0xRRGGBBAA`.
@@ -116,9 +118,9 @@ const PILL_DOT_SIZE: u16 = 7;
 const PILL_LABEL_MIN_WIDTH: u16 = 80;
 const PILL_CLOSE_SIZE: u16 = 24;
 const PILL_CLOSE_FONT_SIZE: u16 = 14;
-const SELECTABLE_PILL_PADDING_X: u16 = 14;
-const SELECTABLE_PILL_RADIUS: u16 = 7;
-const PILL_GROUP_RADIUS: u16 = 10;
+const CHOICE_PADDING_X: u16 = 14;
+const CHOICE_RADIUS: u16 = 7;
+const CHOICE_GROUP_RADIUS: u16 = 10;
 const SELECTION_ALPHA: u8 = 0x55;
 const PANEL_RADIUS: u16 = 8;
 const TRANSPARENT: u32 = 0x0000_0000;
@@ -282,8 +284,10 @@ impl<S: ElementSink> Ui<S> {
     pub fn bake(&mut self, style: Style<Ext>) -> Style {
         let Style { element, ext } = style;
         let base_ext_idx = element.ext_idx;
-        let has_bounds = (ext.min_w | ext.max_w | ext.min_h | ext.max_h) != 0;
-        let ext_idx = if base_ext_idx == 0 && !has_bounds {
+        let has_layout = (ext.min_w | ext.max_w | ext.min_h | ext.max_h | ext.line_gap_plus_one)
+            != 0
+            || ext.offset_mask != 0;
+        let ext_idx = if base_ext_idx == 0 && !has_layout {
             let hover = ext.hover.unwrap_or(Paint::NONE);
             let active = ext.active.unwrap_or(Paint::NONE);
             self.write_paint(hover, active, true)
@@ -410,15 +414,11 @@ impl<S: ElementSink> Ui<S> {
         self.text(style, text)
     }
 
-    /// Writes an overlay over its parent and runs `children` in a row starting `x` pixels right and `y` pixels down from the top-left of the parent's inner box. A negative value counts as 0.
+    /// Writes an overlay row `x` pixels right and `y` pixels down from the top-left of the parent's inner box and runs `children`
+    /// in it. A negative value counts as 0, and a value past 65,535 counts as 65,535.
     pub fn overlay_at(&mut self, x: i32, y: i32, children: impl FnOnce(&mut Self)) {
-        self.container(Style::new().overlay().col(), |ui| {
-            ui.element(Style::new().h(clamp_to_u16(y)));
-            ui.container(Style::new().row(), |ui| {
-                ui.element(Style::new().w(clamp_to_u16(x)));
-                children(ui);
-            });
-        });
+        let [x, y] = [x, y].map(|value| i32::from(clamp_to_u16(value)));
+        self.container(Style::new().overlay().row().offset(x, y), children);
     }
 
     /// Writes a small rounded label in the color of `tone` over a faint fill of that color.
@@ -489,9 +489,10 @@ impl<S: ElementSink> Ui<S> {
         self.write_checkbox(id, label, checked)
     }
 
-    /// Writes one choice of a pill group, in the primary colors when `selected` and as a ghost button otherwise. Passing `DISABLED_ID` as `id` writes a disabled pill. The pills go inside a container with `style_pill_group`.
-    pub fn selectable_pill(&mut self, id: u64, label: impl TextSource, selected: bool) -> Response {
-        let style = self.style_selectable_pill(id, selected);
+    /// Writes one choice of a choice group, in the primary colors when `selected` and as a ghost button otherwise. Passing
+    /// `DISABLED_ID` as `id` writes a disabled choice. The choices go inside a container with `style_choice_group`.
+    pub fn choice(&mut self, id: u64, label: impl TextSource, selected: bool) -> Response {
+        let style = self.style_choice(id, selected);
         self.text(style, label)
     }
 
@@ -576,31 +577,32 @@ impl<S: ElementSink> Ui<S> {
             .border(self.theme.border, 1)
     }
 
-    /// The `Style` of the wrapping row that holds the pills of `selectable_pill`.
-    /// It has a padding and a gap of `PILL_GROUP_SPACING` pixels, a border of 1 pixel drawn over the outer pixel of that padding, and corners of radius 10.
-    pub fn style_pill_group(&self) -> Style {
+    /// The `Style` of the group that holds the choices of `choice`, one row when they fit and one choice on each line when
+    /// they do not. `ui.style_choice_group().row().wrap()` breaks the row into lines with as many choices on each as fit.
+    /// It has a padding and a gap of `CHOICE_GROUP_SPACING` pixels, a border of 1 pixel drawn over the outer pixel of that
+    /// padding, and corners of radius 10.
+    pub fn style_choice_group(&self) -> Style {
         Style::new()
-            .row()
-            .wrap()
+            .row_or_col()
             .center_cross()
-            .gap(PILL_GROUP_SPACING)
-            .pad(PILL_GROUP_SPACING)
-            .radius(PILL_GROUP_RADIUS)
+            .gap(CHOICE_GROUP_SPACING)
+            .pad(CHOICE_GROUP_SPACING)
+            .radius(CHOICE_GROUP_RADIUS)
             .bg(self.theme.bg)
             .border(self.theme.surface_active, 1)
     }
 
-    /// The `Style` of `selectable_pill`.
+    /// The `Style` of `choice`.
     #[inline]
-    pub fn style_selectable_pill(&mut self, id: u64, selected: bool) -> Style {
+    pub fn style_choice(&mut self, id: u64, selected: bool) -> Style {
         let (variant, a11y_flags) = if selected {
             (Variant::Primary, A11Y_SELECTED)
         } else {
             (Variant::Ghost, 0)
         };
         self.style_button(id, variant)
-            .pad_xy(SELECTABLE_PILL_PADDING_X, 0)
-            .radius(SELECTABLE_PILL_RADIUS)
+            .pad_xy(CHOICE_PADDING_X, 0)
+            .radius(CHOICE_RADIUS)
             .font(PILL_FONT_SIZE)
             .a11y(a11y_flags)
     }
@@ -1172,6 +1174,18 @@ impl<E: Copy> Style<E> {
         self
     }
 
+    /// Lays the children out left to right on one line when their widths and gaps fit the inner width, and one child on each
+    /// line, top to bottom, when they do not.
+    /// The `expand_w` children share the width left on the one line, and each one takes a whole line, up to its `max_w`, when the
+    /// children stack.
+    /// A text field or a wrapping text with `expand_w` and no `w` starts at its padding, so its `min_w` is the width below which
+    /// the group stacks.
+    pub const fn row_or_col(mut self) -> Self {
+        self.element.layout_flags =
+            with_container_mode(self.element.layout_flags, CONTAINER_WRAP_STACK);
+        self
+    }
+
     /// Places the children in columns as wide as the first child, as many as the width holds, each child in the shortest column. A child with `expand_w` and a `w` or a `min_w` takes it as the narrowest column, and the columns share the whole width, also past the `max_w` of a child.
     pub const fn masonry(mut self) -> Self {
         self.element.layout_flags =
@@ -1207,10 +1221,35 @@ impl<E: Copy> Style<E> {
         self
     }
 
+    /// Puts the children against the end of the main axis, the right edge of a row and the bottom of a column. A wrapping row
+    /// puts each line against the end, and a masonry its block of columns.
+    pub const fn end_main(mut self) -> Self {
+        let flags = self.element.layout_flags & !MAIN_ALIGN_MASK;
+        self.element.layout_flags = flags | ALIGN_END << MAIN_ALIGN_SHIFT;
+        self
+    }
+
+    /// Puts the first child at the start of the main axis and the last at its end, with the room left shared out between the
+    /// children, on each line of a wrapping row.
+    /// One child, a row with no room left, a masonry and a text stay at the start.
+    pub const fn space_between(mut self) -> Self {
+        let flags = self.element.layout_flags & !MAIN_ALIGN_MASK;
+        self.element.layout_flags = flags | ALIGN_SPACE_BETWEEN << MAIN_ALIGN_SHIFT;
+        self
+    }
+
     /// Centers each child across the main axis. In a wrapping row the child is centered in the height of its line.
     pub const fn center_cross(mut self) -> Self {
         let flags = self.element.layout_flags & !CROSS_ALIGN_MASK;
         self.element.layout_flags = flags | ALIGN_CENTER << CROSS_ALIGN_SHIFT;
+        self
+    }
+
+    /// Puts each child against the end of the cross axis, the bottom of a row and the right edge of a column. In a wrapping row
+    /// the child sits at the bottom of its line.
+    pub const fn end_cross(mut self) -> Self {
+        let flags = self.element.layout_flags & !CROSS_ALIGN_MASK;
+        self.element.layout_flags = flags | ALIGN_END << CROSS_ALIGN_SHIFT;
         self
     }
 
@@ -1285,7 +1324,8 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Sets the room in pixels between two children along the main axis, and between two lines of a wrapping row or two columns of a masonry.
+    /// Sets the room in pixels between two children along the main axis, and between two lines of a wrapping row or a stack and
+    /// two columns of a masonry, unless `line_gap` sets the room between two lines.
     pub const fn gap(mut self, px: u16) -> Self {
         self.element.gap = px;
         self
@@ -1375,6 +1415,27 @@ impl Style {
         self.to_ext().max_h(px)
     }
 
+    /// Sets the room in pixels between two lines of a wrapping row or of a stack and between two cards of a column of a masonry,
+    /// so `gap` sets only the room between two children on a line. A style with a line gap for the elements of a loop is baked
+    /// once before the loop with `Ui::bake`.
+    pub const fn line_gap(self, px: u16) -> Style<Ext> {
+        self.to_ext().line_gap(px)
+    }
+
+    /// Moves an overlay `x` pixels right and `y` pixels down from where its anchors put it, and a negative value moves it left or
+    /// up.
+    /// A guest frame with an offset on an element that is no overlay, or with an offset past `1 << 29` pixels, fails with
+    /// `InvalidElementExt`.
+    pub const fn offset(self, x: i32, y: i32) -> Style<Ext> {
+        self.to_ext().offset(x, y)
+    }
+
+    /// Moves an overlay `x` thousandths of the inner width and `y` thousandths of the inner height of its parent from where its
+    /// anchors put it, from -10,000 to 10,000.
+    pub const fn offset_permille(self, x: i32, y: i32) -> Style<Ext> {
+        self.to_ext().offset_permille(x, y)
+    }
+
     /// This style as a `Style<Ext>` with no paint and no bound, so the two arms of an `if` that sets `min_w` in one arm have one type. A guest that holds a `&mut Ui` turns a `Style<Ext>` into a `Style` with `Ui::bake`.
     pub const fn to_ext(self) -> Style<Ext> {
         Style {
@@ -1386,6 +1447,9 @@ impl Style {
                 max_w: 0,
                 min_h: 0,
                 max_h: 0,
+                line_gap_plus_one: 0,
+                offset_mask: 0,
+                offset: [0; 2],
             },
         }
     }
@@ -1449,6 +1513,27 @@ impl Style<Ext> {
         self.ext.max_h = px;
         self
     }
+
+    /// Like the `line_gap` of `Style` above, on a style that already carries a record.
+    pub const fn line_gap(mut self, px: u16) -> Self {
+        let px = if px > u16::MAX - 1 { u16::MAX - 1 } else { px };
+        self.ext.line_gap_plus_one = px + 1;
+        self
+    }
+
+    /// Like the `offset` of `Style` above, on a style that already carries a record.
+    pub const fn offset(mut self, x: i32, y: i32) -> Self {
+        self.ext.offset_mask = EXT_OFFSET;
+        self.ext.offset = [x as u32, y as u32];
+        self
+    }
+
+    /// Like the `offset_permille` of `Style` above, on a style that already carries a record.
+    pub const fn offset_permille(mut self, x: i32, y: i32) -> Self {
+        self.ext.offset_mask = EXT_OFFSET | EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE;
+        self.ext.offset = [x as u32, y as u32];
+        self
+    }
 }
 
 impl Default for Style {
@@ -1457,16 +1542,21 @@ impl Default for Style {
     }
 }
 
-/// The parts of the ext record a `Style` sets on top of the record it already names. A paint of `None` keeps the one of that record and an empty `Paint` removes it, and a bound of 0 keeps its bound.
+/// The parts of the ext record a `Style` sets on top of the record it already names. A paint of `None` keeps the one of that
+/// record and an empty `Paint` removes it. A bound of 0 keeps the bound of that record. A line gap or an offset that the
+/// style sets replaces the one of that record, and a style that sets neither keeps both.
 #[rustfmt::skip]
 #[derive(Copy, Clone)]
 pub struct Ext {
-    hover  : Option<Paint>,
-    active : Option<Paint>,
-    min_w  : u16,
-    max_w  : u16,
-    min_h  : u16,
-    max_h  : u16,
+    hover             : Option<Paint>,
+    active            : Option<Paint>,
+    min_w             : u16,
+    max_w             : u16,
+    min_h             : u16,
+    max_h             : u16,
+    line_gap_plus_one : u16,
+    offset_mask       : u32,
+    offset            : [u32; 2],
 }
 
 /// The fields of an element that one state replaces, and a field it does not name stays as the `Style` has it.
@@ -1741,9 +1831,13 @@ pub const fn pick_icon_text(icon: char) -> &'static str {
 
 /// The `ext_idx` of the record of `table` equal to `record` among the records in its first `MAX_EXT_DEDUP_WORDS`
 /// words, or 0 when they hold none. The table holds whole records, so the scan steps from one mask word to the next.
+/// A record with `EXT_OFFSET` moves one overlay, so it gets 0 with no scan and is written again for every overlay.
 // @PERF Compares word by word, because the equality of two slices of u32 can become a memcmp call on rv32im
 #[inline(always)]
 pub fn find_ext_idx(table: &[u32], record: &[u32]) -> u32 {
+    if record.first().is_some_and(|&mask| (mask & EXT_OFFSET) != 0) {
+        return 0;
+    }
     let table = table.get(..MAX_EXT_DEDUP_WORDS).unwrap_or(table);
     let mut start = 0;
     while let Some(candidate) = table.get(start..start + record.len()) {
@@ -1791,12 +1885,14 @@ fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord 
         ext_idx => table.get(ext_idx as usize - 1..).unwrap_or_default(),
     };
     let base_mask = base.first().copied().unwrap_or(0);
-    let base_blocks = base.get(1..).unwrap_or_default();
-    let mut blocks = base_blocks
-        .as_chunks::<EXT_PAINT_BLOCK_WORDS>()
-        .0
-        .iter()
-        .copied();
+    // The blocks of a record follow the order of their bits, so each one starts after the blocks of the bits below it
+    let read_base = |component: u32, word: usize| match base_mask & component {
+        0 => 0,
+        _ => base
+            .get(count_ext_words_before(base_mask, component) + word)
+            .copied()
+            .unwrap_or(0),
+    };
     let mut words = [0; MAX_EXT_RECORD_WORDS];
     let mut len = 1;
     let mut merge_paint = |paint: Option<Paint>, component: u32, fields_shift: u32| {
@@ -1804,7 +1900,7 @@ fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord 
             0 => Paint::NONE,
             _ => Paint {
                 fields: (base_mask >> fields_shift) & PAINT_FIELDS,
-                block: blocks.next().unwrap_or_default(),
+                block: [0, 1, 2, 3].map(|word| read_base(component, word)),
             },
         };
         let paint = paint.unwrap_or(base_paint);
@@ -1816,18 +1912,32 @@ fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord 
     };
     merge_paint(ext.hover, EXT_HOVER_PAINT, EXT_HOVER_FIELDS_SHIFT);
     merge_paint(ext.active, EXT_ACTIVE_PAINT, EXT_ACTIVE_FIELDS_SHIFT);
-    let [base_width, base_height, _, _] = match base_mask & EXT_SIZING {
-        0 => [0; EXT_SIZING_BLOCK_WORDS],
-        _ => blocks.next().unwrap_or_default(),
+    let width = merge_bounds(read_base(EXT_SIZING, 0), ext.min_w, ext.max_w);
+    let height = merge_bounds(read_base(EXT_SIZING, 1), ext.min_h, ext.max_h);
+    let line_gap = match ext.line_gap_plus_one {
+        0 => read_base(EXT_SIZING, 2) & 0xFFFF,
+        plus_one => u32::from(plus_one),
     };
-    let width = merge_bounds(base_width, ext.min_w, ext.max_w);
-    let height = merge_bounds(base_height, ext.min_h, ext.max_h);
-    if (width | height) != 0 {
+    if (width | height | line_gap) != 0 {
         words[0] |= EXT_SIZING;
         words[len] = width;
         words[len + 1] = height;
+        words[len + 2] = line_gap;
         len += EXT_SIZING_BLOCK_WORDS;
     }
+    let (offset_mask, offset) = match ext.offset_mask {
+        0 => (
+            base_mask & (EXT_OFFSET | EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE),
+            [read_base(EXT_OFFSET, 0), read_base(EXT_OFFSET, 1)],
+        ),
+        mask => (mask, ext.offset),
+    };
+    if (offset_mask & EXT_OFFSET) != 0 {
+        words[0] |= offset_mask;
+        words[len..len + EXT_OFFSET_BLOCK_WORDS].copy_from_slice(&offset);
+        len += EXT_OFFSET_BLOCK_WORDS;
+    }
+
     if words[0] == 0 {
         len = 0;
     }

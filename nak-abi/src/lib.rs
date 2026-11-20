@@ -184,7 +184,9 @@ pub const FRAME_BUTTON_YES: u32 = 1 << 14;
 /// Held while Backspace is down.
 pub const FRAME_BUTTON_MENU_BACK: u32 = 1 << 15;
 
-/// The id of a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `selectable_pill`, `toggle` or `checkbox` draws it disabled, and the Host paints no hover and no press for it and hands it to no guest as `FrameContext::hover_id`, in `FrameContext::hover_ids` or as `FrameContext::clicked_id`.
+/// The id of a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `choice`, `toggle` or `checkbox`
+/// draws it disabled, and the Host paints no hover and no press for it and hands it to no guest as `FrameContext::hover_id`, in
+/// `FrameContext::hover_ids` or as `FrameContext::clicked_id`.
 pub const DISABLED_ID: u64 = u64::MAX;
 
 /// The `CONTAINER_*` values are numbered in the order Hosts implement them, so the modes one Host lays out run from 0 to
@@ -322,13 +324,31 @@ pub const EXT_PAINT_RADIUS: u32 = 1 << 3;
 pub const EXT_PAINT_BORDER_WIDTH: u32 = 1 << 4;
 /// Field bit of a paint block whose bits 24 to 31 of word 3 replace `shadow_blur`.
 pub const EXT_PAINT_SHADOW: u32 = 1 << 5;
-/// Set in the mask word of an ext record when a sizing block of 4 words follows the paint blocks, word 0 `min_w | max_w << 16`, word 1 `min_h | max_h << 16`, words 2 and 3 zero, and a bound of 0 is not set.
+/// Set in the mask word of an ext record when a sizing block of 4 words follows the paint blocks, word 0 `min_w | max_w << 16`,
+/// word 1 `min_h | max_h << 16`, the low 16 bits of word 2 the gap between two lines plus one, the high 16 bits of word 2
+/// and word 3 zero. A bound of 0 is not set, and a word 2 of 0 leaves the gap between two lines at `UiElement::gap`.
 pub const EXT_SIZING: u32 = 1 << 14;
+/// Set in the mask word of an overlay whose ext record ends with an offset block of 2 words, the `i32` offsets `x` and `y`
+/// that move the overlay from where its anchors put it. An offset is in pixels up to `MAX_OFFSET_PX` either way, or with
+/// `EXT_OFFSET_X_PERMILLE` or `EXT_OFFSET_Y_PERMILLE` in thousandths of the inner width or height of the parent up to
+/// `MAX_OFFSET_PERMILLE` either way. The search for an equal record skips a record with an offset.
+pub const EXT_OFFSET: u32 = 1 << 16;
+/// Reads the `x` of an offset block in thousandths of the inner width of the parent.
+pub const EXT_OFFSET_X_PERMILLE: u32 = 1 << 19;
+/// Reads the `y` of an offset block in thousandths of the inner height of the parent.
+pub const EXT_OFFSET_Y_PERMILLE: u32 = 1 << 20;
+/// The largest offset in pixels of an offset block, and its negative the smallest.
+pub const MAX_OFFSET_PX: i32 = 1 << 29;
+/// The largest offset in thousandths of an offset block, ten inner widths or heights of the parent, and its negative the
+/// smallest.
+pub const MAX_OFFSET_PERMILLE: i32 = 10_000;
 /// The bits of an ext mask word the Host knows, and a mask with any other bit fails Pass 0.
-pub const EXT_MASK_BITS: u32 = (1 << 15) - 1;
+pub const EXT_MASK_BITS: u32 =
+    ((1 << 15) - 1) | EXT_OFFSET | EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE;
 /// The words of one paint block of an ext record.
 pub const EXT_PAINT_BLOCK_WORDS: usize = 4;
 pub const EXT_SIZING_BLOCK_WORDS: usize = 4;
+pub const EXT_OFFSET_BLOCK_WORDS: usize = 2;
 pub const MAX_EXT_RECORD_WORDS: usize = count_ext_record_words(EXT_MASK_BITS);
 pub const TEXT_INPUT_HEADER_SIZE: usize = size_of::<u32>();
 
@@ -484,13 +504,22 @@ pub struct NakHeader {
 }
 
 /// The words of the ext record that starts with `mask`, the mask word and one block for each component the mask names.
-// @PERF Adds the component bits one by one, because rv32im has no instruction for count_ones and a guest runs this for every record its search steps over
+// @PERF Adds the component bits one by one, because rv32im has no instruction for count_ones and a guest runs this for
+// every record its search steps over
 pub const fn count_ext_record_words(mask: u32) -> usize {
     let has_hover = mask & EXT_HOVER_PAINT != 0;
     let has_active = mask & EXT_ACTIVE_PAINT != 0;
     let has_sizing = mask & EXT_SIZING != 0;
+    let has_offset = mask & EXT_OFFSET != 0;
     1 + EXT_PAINT_BLOCK_WORDS * (has_hover as usize + has_active as usize)
         + EXT_SIZING_BLOCK_WORDS * has_sizing as usize
+        + EXT_OFFSET_BLOCK_WORDS * has_offset as usize
+}
+
+/// The words of the ext record that starts with `mask` before the block of `component`, the mask word included, since the
+/// blocks follow the order of their bits.
+pub const fn count_ext_words_before(mask: u32, component: u32) -> usize {
+    count_ext_record_words(mask & (component - 1))
 }
 
 /// Whether `ch` is a character a title or a description of an app never holds. These are the C0 and C1 controls,

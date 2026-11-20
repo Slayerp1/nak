@@ -11,8 +11,8 @@ const COUNT_FIELD_HEIGHT: u16 = 24;
 const BAR_ROW_HEIGHT: u16 = 38;
 const CARD_WIDTH: u16 = 220;
 const CARD_PADDING: u16 = 12;
-const GRID_PILL: u64 = id("grid");
-const MASONRY_PILL: u64 = id("masonry");
+const GRID_CHOICE: u64 = id("grid");
+const MASONRY_CHOICE: u64 = id("masonry");
 const LIVE_TOGGLE: u64 = id("live");
 const COUNT_FIELD: u64 = id("count");
 const BAR_BACKDROP: u64 = id("bar_backdrop");
@@ -114,8 +114,8 @@ fn render(ui: &mut Ui, ctx: &FrameContext, app: &mut App) {
 fn apply_click(app: &mut App, clicked_id: u64) {
     match clicked_id {
         0 | COUNT_FIELD | BAR_BACKDROP => {}
-        GRID_PILL => app.layout = Layout::Grid,
-        MASONRY_PILL => app.layout = Layout::Masonry,
+        GRID_CHOICE => app.layout = Layout::Grid,
+        MASONRY_CHOICE => app.layout = Layout::Masonry,
         LIVE_TOGGLE => app.live = !app.live,
         _ => app.clicks = app.clicks.wrapping_add(1),
     }
@@ -195,9 +195,9 @@ fn write_pinned_bar(ui: &mut Ui, app: &App) {
                 ui.text_input(count_field, &COUNT_TEXT, "");
                 ui.text(Style::new().font(16).text_color(theme.text_muted), "cards");
             });
-            ui.container(ui.style_pill_group(), |ui| {
-                ui.selectable_pill(GRID_PILL, "Grid", app.layout == Layout::Grid);
-                ui.selectable_pill(MASONRY_PILL, "Masonry", app.layout == Layout::Masonry);
+            ui.container(ui.style_choice_group(), |ui| {
+                ui.choice(GRID_CHOICE, "Grid", app.layout == Layout::Grid);
+                ui.choice(MASONRY_CHOICE, "Masonry", app.layout == Layout::Masonry);
             });
             ui.toggle(LIVE_TOGGLE, "Live", app.live);
             let counter = Style::new().font(16).text_color(theme.text);

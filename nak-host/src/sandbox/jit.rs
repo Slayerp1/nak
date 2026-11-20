@@ -1332,8 +1332,8 @@ mod tests {
         assert!(translated.native.is_some());
         let l = interpreted.mem.layout;
         for (call, ctx) in contexts.into_iter().enumerate() {
-            let expected = interpreted.run_render(ctx);
-            let actual = translated.run_render(ctx);
+            let expected = interpreted.run_render(ctx, &[]);
+            let actual = translated.run_render(ctx, &[]);
             assert_eq!(actual, expected, "call {call}");
             assert!(
                 is_same_section(

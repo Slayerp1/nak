@@ -1,5 +1,6 @@
 use std::array;
 use std::borrow::Cow;
+use std::mem::offset_of;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -9,7 +10,7 @@ use crate::measure::measure;
 use crate::sandbox::test_support::test_header;
 use nak_abi::{
     FONT_PX_MASK, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
-    ICON_PLUS, NakHeader, SectionLayout, TEXT_INPUT_HEADER_SIZE,
+    FRAME_OUTPUT_HOLD, ICON_PLUS, NakHeader, SectionLayout, TEXT_INPUT_HEADER_SIZE,
 };
 use nak_ui::{
     BUTTON_HEIGHT, CHECKBOX_SIZE, DISABLED_ALPHA, ICON_FONT_SIZE, IntoStyle, Paint, Style, Theme,
@@ -101,15 +102,15 @@ impl LayoutSolver {
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct Line([u8; 64]);
 
-struct TestArena {
+pub(crate) struct TestArena {
     lines: Vec<Line>,
     header: NakHeader,
-    layout: SectionLayout,
+    pub(crate) layout: SectionLayout,
     ext: [u32; 2],
 }
 
 impl TestArena {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut header = test_header(4, 4096, 64);
         header.frame_arena_size = 8 * 1024 * 1024;
         header.heap_size = 16 * 1024;
@@ -127,7 +128,7 @@ impl TestArena {
         bytemuck::cast_slice_mut(&mut self.lines)
     }
 
-    fn view(&self) -> GuestArena<'_> {
+    pub(crate) fn view(&self) -> GuestArena<'_> {
         GuestArena::from_slice(bytemuck::cast_slice(&self.lines), &self.header)
     }
 
@@ -145,7 +146,7 @@ impl TestArena {
         self.as_bytes_mut()[start..end].copy_from_slice(bytemuck::bytes_of(&ctx));
     }
 
-    fn capture(
+    pub(crate) fn capture(
         &mut self,
         solver: &mut LayoutSolver,
         elements: &[UiElement],
@@ -164,7 +165,7 @@ impl TestArena {
         self.as_bytes_mut()[start..start + bytes.len()].copy_from_slice(bytes);
     }
 
-    fn write_text_input(&mut self, offset: u32, len: u32, bytes: &[u8]) {
+    pub(crate) fn write_text_input(&mut self, offset: u32, len: u32, bytes: &[u8]) {
         let start = offset as usize;
         let header_end = start + TEXT_INPUT_HEADER_SIZE;
         let memory = self.as_bytes_mut();
@@ -597,6 +598,66 @@ fn assert_solves_like_a_new_solver(
         (nodes, field, hit)
     };
     assert_eq!(collect_state(kept), collect_state(&fresh));
+}
+
+// Catches a reserved output bit or field that Pass 0 lets through, a text in the input region that Pass 0 cannot read, and
+// elements that Pass 0 lets reach into the input region the Host wrote.
+#[test]
+fn pass0_refuses_reserved_output_and_counts_the_input_region_of_the_host() {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let mut solver = LayoutSolver::new();
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..Default::default()
+    };
+    let context = layout.frame_arena_offset as usize;
+    let reserved: [(usize, &[u8]); 6] = [
+        (
+            offset_of!(FrameContext, output_flags),
+            &FRAME_OUTPUT_HOLD.to_le_bytes(),
+        ),
+        (offset_of!(FrameContext, sqe_count), &1u32.to_le_bytes()),
+        (offset_of!(FrameContext, reserved_out0), &1u32.to_le_bytes()),
+        (offset_of!(FrameContext, title_offset), &1u32.to_le_bytes()),
+        (offset_of!(FrameContext, title_len), &1u32.to_le_bytes()),
+        (offset_of!(FrameContext, wake_at_us), &1u64.to_le_bytes()),
+    ];
+    for (offset, value) in reserved {
+        arena.capture(&mut solver, &[root], 0).unwrap();
+        arena.as_bytes_mut()[context + offset..context + offset + value.len()]
+            .copy_from_slice(value);
+        let refused = solver.capture_and_validate_pass0(&arena.view());
+        assert_eq!(
+            refused,
+            Err(LayoutError::InvalidFrameOutput),
+            "field at {offset}"
+        );
+    }
+
+    let arena_end = layout.frame_arena_offset + layout.frame_arena_size;
+    let text_at = arena_end - 8;
+    arena.as_bytes_mut()[text_at as usize..arena_end as usize].copy_from_slice(b"from env");
+    let text = UiElement {
+        text_offset: text_at,
+        text_len: 8,
+        ..root
+    };
+    let outside = arena.capture(&mut solver, &[text], 0);
+    assert!(matches!(
+        outside,
+        Err(LayoutError::TextSliceOutOfBounds { .. })
+    ));
+    solver
+        .capture_and_validate_pass0(&arena.view().with_host_input_bytes(8))
+        .unwrap();
+    assert_eq!(solver.get_element_text(0), "from env");
+    let crowded = layout.frame_arena_size - FRAME_ELEMENTS_OFFSET - 56;
+    let overlap = solver.capture_and_validate_pass0(&arena.view().with_host_input_bytes(crowded));
+    assert!(matches!(
+        overlap,
+        Err(LayoutError::FrameArenaOverlap { .. })
+    ));
 }
 
 // Catches Pass 0 rejecting a picture, a text, a text input, an ext record, a record with only bounds, a record with every block,

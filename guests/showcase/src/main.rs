@@ -47,6 +47,7 @@ const FIELD_BYTES: usize = 64;
 const FIELD_COUNT: usize = 2;
 const NOTES: u64 = id("notes");
 const NOTES_BYTES: usize = 1024 * 1024;
+const FIRST_PERMILLE: u32 = 400;
 const NOTES_HEIGHT: u16 = 96;
 const MODAL_WIDTH: u16 = 360;
 const PERMILLE_STEP: u32 = 100;
@@ -80,11 +81,11 @@ const PICTURE_GREEN: u32 = 0x60;
 const OPAQUE_ALPHA: u32 = 0xFF;
 
 static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
-static FIELDS: [TextBuffer<FIELD_BYTES>; FIELD_COUNT] = [const { TextBuffer::new() }; FIELD_COUNT];
-static NOTES_TEXT: TextBuffer<NOTES_BYTES> = TextBuffer::new();
-
+// @PERF The App starts all zeros and takes its first values in the first frame, because one other value puts the whole App
+// with its 1 MB of notes into the .data of the .nak
 #[rustfmt::skip]
 struct App {
+    is_initialized      : bool,
     section             : u32,
     clicks              : u32,
     warning_on          : bool,
@@ -95,9 +96,15 @@ struct App {
     last_animation_tick : u32,
     modal_open          : bool,
     sent                : TextBuffer<FIELD_BYTES>,
+    fields              : [TextBuffer<FIELD_BYTES>; FIELD_COUNT],
+    notes               : TextBuffer<NOTES_BYTES>,
 }
 
 fn render(ui: &mut Ui, ctx: &FrameContext, app: &mut App) {
+    if !app.is_initialized {
+        app.is_initialized = true;
+        app.permille = FIRST_PERMILLE;
+    }
     let tick = (ctx.timestamp_us / ANIMATION_STEP_US) as u32;
     apply_click(app, ctx.clicked_id, tick);
     let section = app.section;
@@ -169,7 +176,7 @@ fn write_bar(ui: &mut Ui, section: u32) {
     });
 }
 
-fn write_controls(ui: &mut Ui, app: &App) {
+fn write_controls(ui: &mut Ui, app: &mut App) {
     ui.container(Style::new().row().center_cross().gap(8), |ui| {
         ui.button(PRIMARY, "Primary", Variant::Primary);
         ui.button(SECONDARY, "Secondary", Variant::Secondary);
@@ -196,7 +203,7 @@ fn write_controls(ui: &mut Ui, app: &App) {
     }
     ui.checkbox(CHECKBOX, "Checkbox", app.checked);
     ui.separator();
-    write_fields(ui, &app.sent);
+    write_fields(ui, app);
     ui.separator();
     ui.container(Style::new().row().center_cross().gap(8), |ui| {
         ui.badge("Neutral", Tone::Neutral);
@@ -215,15 +222,15 @@ fn write_controls(ui: &mut Ui, app: &App) {
     });
 }
 
-fn write_fields(ui: &mut Ui, sent_text: &TextBuffer<FIELD_BYTES>) {
+fn write_fields(ui: &mut Ui, app: &mut App) {
     let theme = ui.theme;
     ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
-        for (index, buffer) in FIELDS.iter().enumerate() {
+        for index in 0..FIELD_COUNT {
             let id = item_id(FIELD_ID_NAME, index as u32);
-            let field = ui.text_field(id, buffer, "Type and press Enter");
+            let field = ui.text_field(id, &mut app.fields[index], "Type and press Enter");
             if field.submitted {
-                buffer.with_str(|text| sent_text.set(text));
-                buffer.clear();
+                app.sent.set(app.fields[index].as_str());
+                app.fields[index].clear();
             }
         }
         if ui.button(FOCUS_FIELD, "Focus", Variant::Secondary).clicked {
@@ -231,9 +238,9 @@ fn write_fields(ui: &mut Ui, sent_text: &TextBuffer<FIELD_BYTES>) {
         }
     });
     let sent = Style::new().id(SENT).font(16).text_color(theme.text);
-    ui.text(sent, sent_text);
+    ui.text(sent, &app.sent);
     let notes = ui.style_text_area(NOTES).h(NOTES_HEIGHT);
-    ui.text_input(notes, &NOTES_TEXT, "Notes, up to 1 MB");
+    ui.text_input(notes, &mut app.notes, "Notes, up to 1 MB");
 }
 
 fn write_telemetry(ui: &mut Ui, app: &mut App, tick: u32) {
@@ -354,15 +361,18 @@ struct Card {
 nak_main!(
     render,
     state: App = App {
+        is_initialized: false,
         section: ALL,
         clicks: 0,
         warning_on: false,
         danger_on: false,
         checked: false,
-        permille: 400,
+        permille: 0,
         animate_on: false,
         last_animation_tick: 0,
         modal_open: false,
         sent: TextBuffer::new(),
+        fields: [const { TextBuffer::new() }; FIELD_COUNT],
+        notes: TextBuffer::new(),
     }
 );

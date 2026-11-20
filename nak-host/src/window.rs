@@ -12,11 +12,12 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::raw_window_handle::HasWindowHandle;
-use winit::window::{CursorGrabMode, CursorIcon, Window, WindowId};
+use winit::window::{CursorGrabMode, CursorIcon, Theme, Window, WindowId};
 
 use crate::frame_log::FrameRecord;
 use crate::layout::ClipRect;
 use crate::os::desktop;
+use crate::os::environment::read_environment;
 use crate::os::startup::{StartupTimer, print_to_parent_console};
 use crate::renderer::{FrameOutcome, Renderer, RendererError, VulkanBase};
 use crate::shell::{BAR_HEIGHT, ImeFocus, MIN_RENDER_DEADLINE, Shell};
@@ -227,6 +228,8 @@ impl App {
         let window = self.create_window(event_loop);
         if let Ok(window) = &window {
             let size = window.inner_size();
+            let is_dark = window.theme() == Some(Theme::Dark);
+            self.shell.set_environment(read_environment(is_dark));
             self.shell.render_opening_frame(size.width, size.height);
             self.timer.mark("guest_first_frame");
             self.shell.set_render_deadline(Some(MIN_RENDER_DEADLINE));

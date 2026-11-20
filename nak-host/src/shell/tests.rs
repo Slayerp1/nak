@@ -11,6 +11,7 @@ use super::*;
 use crate::atlas::PIXELS;
 use crate::data_dir::tests::TempDir;
 use crate::fetch::{FetchedBody, LoadError, LoadTimings};
+use crate::input_region::HostEnvironment;
 use crate::layout::{NodeRect, TEXT_INPUT_LEAF, measure_text_width};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::RING_SLOT_BYTES;
@@ -23,12 +24,14 @@ use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences};
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
+use crate::view::SentEvent;
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
 use nak_abi::{
-    CONTAINER_COL, CONTAINER_ROW, FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD,
-    FRAME_BUTTON_MENU, FRAME_BUTTON_NEXT_WEAPON, FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_USE,
-    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
-    LAYOUT_WIDTH_PERMILLE, PRIM_KIND_BOX, PRIM_KIND_PIXELS, UiElement,
+    CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED,
+    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, HID_KEY_A,
+    HID_KEY_ARROW_UP, HID_KEY_ESCAPE, HID_KEY_SPACE, HID_KEY_W, LAYOUT_WIDTH_PERMILLE,
+    POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX,
+    PRIM_KIND_PIXELS, UiElement, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
 };
 use nak_ui::{TAB_FONT_SIZE, Theme};
 use winit::event::MouseButton;
@@ -2221,9 +2224,9 @@ fn a_redraw_time_wakes_the_loop_once_at_its_first_millisecond_and_never_while_th
     assert!(!shell.advance_deadlines(later_wake));
 }
 
-// Catches a click that gives the keys to a guest that never asked for them, an entering click that reaches the guest as clicked_id or starts a text selection, a click inside the capture that reaches the guest as clicked_id, buttons that reach the pane beside the captured one, buttons that miss a key or a mouse button, drop a button another key or click still holds or take a key repeat for a press, and an entry that leaves the guest without the capture bit until a key goes down.
+// Catches a click that gives the keys to a guest that never asked for them, an entering click that reaches the guest as clicked_id or starts a text selection, a click inside the capture that reaches the guest as clicked_id, keys that reach the pane beside the captured one, a key or a mouse button that never reaches the guest or stays held after its release, and an entry that leaves the guest without the capture bit until a key goes down.
 #[test]
-fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_change_of_its_buttons_runs_it() {
+fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_key_and_button_reaches_it() {
     let files = GuestFiles::write("capture_entry", 1);
     let mut buffers = FrameBuffers::new();
     let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
@@ -2241,16 +2244,15 @@ fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_change_of_its_butt
     assert_eq!(read_frame_clicked_id(&shell), 0);
     assert_eq!(
         read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(0)
+        ShownInput::new_captured(&[], 0)
     );
 
     press_left(&mut shell);
     apply_key(&mut shell, KeyCode::KeyW, true);
     buffers.draw(&mut shell);
-    let forward_fire = FRAME_BUTTON_FORWARD | FRAME_BUTTON_FIRE;
     assert_eq!(
         read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(forward_fire)
+        ShownInput::new_captured(&[HID_KEY_W], POINTER_BUTTON_PRIMARY)
     );
     assert_eq!(read_frame_clicked_id(&shell), 0);
     assert_eq!(read_shown_input(shell.get_view(1)), ShownInput::default());
@@ -2262,19 +2264,19 @@ fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_change_of_its_butt
     buffers.draw(&mut shell);
     assert_eq!(
         read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(forward_fire | FRAME_BUTTON_USE)
+        ShownInput::new_captured(&[HID_KEY_SPACE, HID_KEY_ARROW_UP], POINTER_BUTTON_SECONDARY)
     );
     shell.apply_mouse_button(MouseButton::Right, false, Instant::now(), 1280, 800);
     apply_key(&mut shell, KeyCode::ArrowUp, false);
-    assert!(!shell.apply_captured_key(PhysicalKey::Code(KeyCode::KeyS), true, true));
+    assert!(!apply_key(&mut shell, KeyCode::KeyS, false));
     buffers.draw(&mut shell);
     assert_eq!(
         read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(FRAME_BUTTON_FIRE)
+        ShownInput::new_captured(&[HID_KEY_SPACE], 0)
     );
 }
 
-// Catches a way out of the capture that leaves the keys with the guest or leaves its last buttons held in the guest, a file drop that keeps the capture or lands away from its drop point, a short Esc that ends the capture or never reaches the guest, and a press right after the Esc that finds no pointer.
+// Catches a way out of the capture that leaves the keys with the guest or leaves its last keys held in the guest, a file drop that keeps the capture or lands away from its drop point, a short Esc that ends the capture or never reaches the guest, and a press right after the Esc that finds no pointer.
 #[test]
 fn every_way_out_of_the_capture_runs_the_guest_once_more_with_no_button_held() {
     let files = GuestFiles::write("capture_exits", 1);
@@ -2287,7 +2289,7 @@ fn every_way_out_of_the_capture_runs_the_guest_once_more_with_no_button_held() {
     buffers.draw(&mut shell);
     assert_eq!(
         read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(FRAME_BUTTON_FORWARD | FRAME_BUTTON_MENU)
+        ShownInput::new_captured(&[HID_KEY_W, HID_KEY_ESCAPE], 0)
     );
     apply_key(&mut shell, KeyCode::Escape, false);
     assert!(!shell.advance_deadlines(deadline));
@@ -2327,9 +2329,9 @@ fn every_way_out_of_the_capture_runs_the_guest_once_more_with_no_button_held() {
     assert_keys_released(&mut shell, &mut buffers);
 }
 
-// Catches a key pressed after the guest dropped the capture that still reaches it as a captured button, because the frame that adopts its late job renders it again before the capture ends, and a guest that drops the capture and asks for no frame, which never sees the capture end or its buttons let go.
+// Catches a key pressed after the guest dropped the capture that reaches it with the capture bit, because the frame that adopts its late job renders it again before the capture ends, a key that the end of the capture loses, and a guest that drops the capture and asks for no frame, which never sees the capture end or its keys let go.
 #[test]
-fn a_guest_that_drops_the_capture_sees_no_later_key_and_gets_one_frame_that_ends_it() {
+fn a_guest_that_drops_the_capture_gets_one_frame_that_ends_it_with_its_keys_let_go() {
     let files = GuestFiles::write("capture_dropped", 1);
     let mut buffers = FrameBuffers::new();
     let mut shell = open_captured_keys(&files, &mut buffers);
@@ -2338,15 +2340,20 @@ fn a_guest_that_drops_the_capture_sees_no_later_key_and_gets_one_frame_that_ends
     shell.get_view_mut(0).input.pending_click = Some(0);
     buffers.draw_past_deadline(&mut shell);
     assert!(wait_for_arrivals(&mut shell));
-    apply_key(&mut shell, KeyCode::KeyS, true);
+    assert!(apply_key(&mut shell, KeyCode::KeyS, true));
     buffers.draw(&mut shell);
     assert!(!shell.get_view(0).is_in_flight());
     let context = shell.get_view(0).read_guest_frame_context();
-    assert_eq!(context.buttons, FRAME_BUTTON_FORWARD);
+    assert_eq!(context.scancodes_down, scancode_bits(&[HID_KEY_W]));
     assert!(shell.get_capture().is_none() && shell.has_redraw_request());
     buffers.draw(&mut shell);
     let context = shell.get_view(0).read_guest_frame_context();
-    assert_eq!([context.input_flags, context.buttons], [0, 0]);
+    assert_eq!(context.input_flags, 0);
+    assert_eq!(context.scancodes_down, [0; 4]);
+    let kinds: Vec<_> = (shell.get_view(0).read_guest_events().iter())
+        .map(|sent| sent.event.kind)
+        .collect();
+    assert_eq!(kinds, [EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_KEY_UP]);
     assert!(!shell.has_redraw_request());
 }
 
@@ -2360,7 +2367,8 @@ fn presses_and_moves_anywhere_in_the_window_stay_with_the_captured_guest() {
     let tab_rect = find_shell_rect(&shell, item_id(TAB_ID_NAME, shell.tabs[1].serial)).unwrap();
     let [x, y] = [tab_rect.x + tab_rect.w / 2, tab_rect.y + tab_rect.h / 2];
     assert!(!shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y))));
-    assert!(!shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
+    assert!(shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
+    assert!(shell.apply_mouse_button(MouseButton::Middle, false, Instant::now(), 1280, 800));
     click_at(&mut shell, &mut buffers, 960, 400);
     click_at(&mut shell, &mut buffers, 640, i32::from(BAR_HEIGHT / 2));
     buffers.draw(&mut shell);
@@ -2368,7 +2376,7 @@ fn presses_and_moves_anywhere_in_the_window_stay_with_the_captured_guest() {
     assert_eq!(shell.tabs.len(), 2);
     assert_eq!(
         read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(FRAME_BUTTON_FORWARD)
+        ShownInput::new_captured(&[HID_KEY_W], 0)
     );
 
     let mut shell = open_workspace_guest(&files, "keys");
@@ -2380,35 +2388,37 @@ fn presses_and_moves_anywhere_in_the_window_stay_with_the_captured_guest() {
     assert_eq!(shell.shell_hot_id, 0);
 }
 
-// Catches motion that reaches the guest twice or never, a pointer position or -1 handed to a captured guest as motion, a fraction of a count that is lost, a frame requested for every raw event, motion past the i16 range that wraps, motion that reaches a guest without the capture, and an exit that gives back no pointer or one that left the window.
+// Catches motion that reaches the guest twice or never, a fraction of a sixteenth of a count that is lost, a frame requested for every raw event, motion past the i32 range that wraps, motion that reaches a guest without the capture, a pointer that moves away from the point where it was locked, and an exit that gives back no pointer or one that left the window.
 #[test]
-fn the_mouse_motion_reaches_the_captured_guest_once_in_whole_counts() {
+fn the_mouse_motion_reaches_the_captured_guest_once_in_sixteenths_of_a_count() {
     let files = GuestFiles::write("capture_motion", 1);
     let mut buffers = FrameBuffers::new();
     let mut shell = open_captured_keys(&files, &mut buffers);
-    assert_eq!(read_frame_motion(&shell), [0, 0]);
+    let rect = shell.calculate_view_rects()[0];
+    let entry = [320 - rect.min_x, 400 - rect.min_y];
     assert!(shell.record_mouse_motion(3.5, -2.0));
-    assert!(!shell.record_mouse_motion(1.0, 0.0));
+    assert!(!shell.record_mouse_motion(1.03125, 0.0));
     buffers.draw(&mut shell);
-    assert_eq!(read_frame_motion(&shell), [4, -2]);
+    assert_eq!(read_frame_motion(&shell), entry.map(|axis| axis as i16));
+    let moves = read_pointer_moves(&shell);
+    assert_eq!(moves, [[entry[0] * 16, entry[1] * 16, 72, -32]]);
+    assert!(shell.record_mouse_motion(0.03125, 0.0));
     apply_key(&mut shell, KeyCode::KeyS, true);
     buffers.draw(&mut shell);
     assert_eq!(
-        read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(FRAME_BUTTON_FORWARD | FRAME_BUTTON_BACKWARD)
+        read_pointer_moves(&shell),
+        [[entry[0] * 16, entry[1] * 16, 1, 0]]
     );
-    assert_eq!(read_frame_motion(&shell), [0, 0]);
-    assert!(shell.record_mouse_motion(0.5, 0.0));
-    assert!(!shell.record_mouse_motion(40_000.0, 0.0));
+    assert!(shell.record_mouse_motion(1.0, 0.0));
+    assert!(!shell.record_mouse_motion(1e12, 0.0));
     buffers.draw(&mut shell);
-    assert_eq!(read_frame_motion(&shell), [i16::MAX, 0]);
+    assert_eq!(read_pointer_moves(&shell)[0][2], i32::MAX);
 
     assert!(shell.apply_focus_loss());
     assert!(!shell.record_mouse_motion(5.0, 5.0));
     buffers.draw(&mut shell);
-    let rect = shell.calculate_view_rects()[0];
-    let entry = [320 - rect.min_x, 400 - rect.min_y].map(|axis| axis as i16);
-    assert_eq!(read_frame_motion(&shell), entry);
+    assert_eq!(read_frame_motion(&shell), entry.map(|axis| axis as i16));
+    assert!(read_pointer_moves(&shell).is_empty());
 
     let mut shell = open_captured_keys(&files, &mut buffers);
     assert!(!shell.record_pointer_left());
@@ -2417,76 +2427,53 @@ fn the_mouse_motion_reaches_the_captured_guest_once_in_whole_counts() {
     assert_eq!(read_frame_motion(&shell), [NO_POINTER, NO_POINTER]);
 }
 
-// Catches a second notch lost to a guest that reads the edges of the mask, a lit wheel button that stays on screen in a guest that asks for no redraw, a fraction of a notch that is lost, a touchpad scroll that changes no weapon, and a notch under a held R that keeps the frames coming forever.
+// Catches a turn of the wheel lost or sent twice, a fraction of a line that is lost, a sign that scrolls the wrong way, a touchpad scroll that reaches the guest in lines, and a turn that keeps the frames coming once it was sent.
 #[test]
-fn each_wheel_notch_reaches_the_captured_guest_as_one_press_and_release() {
+fn every_turn_of_the_wheel_reaches_the_captured_guest_in_sixteenths_of_its_unit() {
     let files = GuestFiles::write("capture_wheel", 1);
     let mut buffers = FrameBuffers::new();
     let mut shell = open_captured_keys(&files, &mut buffers);
-    let held = FRAME_BUTTON_FORWARD;
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -2.0), Instant::now()));
-    for shown in [FRAME_BUTTON_NEXT_WEAPON, 0, FRAME_BUTTON_NEXT_WEAPON, 0] {
-        assert!(shell.has_redraw_request());
-        buffers.draw(&mut shell);
-        assert_eq!(
-            read_shown_input(shell.get_view(0)),
-            ShownInput::new_captured(held | shown)
-        );
-    }
-    assert!(!shell.has_redraw_request());
-
-    assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, 0.5), Instant::now()));
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 0.5), Instant::now()));
-    buffers.draw(&mut shell);
-    assert_eq!(
-        read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(held | FRAME_BUTTON_PREVIOUS_WEAPON)
-    );
-    buffers.draw(&mut shell);
-    let notch_px = f64::from(SCROLL_LINES_PER_NOTCH * shell.scroll_line_px);
-    let swipe = PhysicalPosition::new(0.0, notch_px);
+    let swipe = PhysicalPosition::new(0.0, 10.5);
     assert!(shell.scroll(MouseScrollDelta::PixelDelta(swipe), Instant::now()));
+    assert!(shell.has_redraw_request());
     buffers.draw(&mut shell);
-    assert_eq!(
-        read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(held | FRAME_BUTTON_PREVIOUS_WEAPON)
-    );
-    buffers.draw(&mut shell);
-
-    apply_key(&mut shell, KeyCode::KeyR, true);
-    buffers.draw(&mut shell);
-    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now()));
-    for _ in 0..2 {
-        assert!(shell.has_redraw_request());
-        buffers.draw(&mut shell);
-    }
+    let wheels: Vec<_> = (shell.get_view(0).read_guest_events().iter())
+        .filter_map(|sent| sent.event.wheel())
+        .map(|wheel| [wheel.dy_subpx, i32::from(wheel.unit)])
+        .collect();
+    let [line, pixel] = [WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL].map(i32::from);
+    assert_eq!(wheels, [[32, line], [-8, line], [-168, pixel]]);
     assert!(!shell.has_redraw_request());
-    apply_key(&mut shell, KeyCode::KeyR, false);
-    buffers.draw(&mut shell);
-    assert_eq!(
-        read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(held)
-    );
 }
 
-// Catches typed text cut inside a character at the 32-byte limit of one render, text lost when it waits past one render, and a queue that keeps waking the guest once it is empty.
+// Catches typed text cut inside a character, text that waits past the render after it, a key that loses its text or its text that loses the key, and a queue that keeps waking the guest once it is empty.
 #[test]
-fn typed_text_reaches_a_captured_guest_in_whole_characters_over_as_many_renders_as_it_needs() {
+fn typed_text_reaches_a_captured_guest_whole_with_its_key() {
     let files = GuestFiles::write("capture_typed", 1);
     let mut buffers = FrameBuffers::new();
     let mut shell = open_captured_keys(&files, &mut buffers);
     let typed = format!("a{}", "αβγδεζηθικλμνξοπρστυ");
-    let Mode::Captured(capture) = &mut shell.mode else {
-        unreachable!("the keys guest holds the capture");
-    };
-    assert!(capture.record_text(&typed));
-    let chunks = [0, 1].map(|_| {
-        assert!(shell.has_redraw_request());
-        buffers.draw(&mut shell);
-        let context = shell.get_view(0).read_guest_frame_context();
-        String::from_utf8(context.typed[..context.typed_len as usize].to_vec()).unwrap()
-    });
-    assert_eq!(chunks.concat(), typed);
+    let key = Key::Character("a".into());
+    assert!(shell.apply_captured_key(
+        PhysicalKey::Code(KeyCode::KeyA),
+        &key,
+        Some(&typed),
+        true,
+        false
+    ));
+    assert!(shell.has_redraw_request());
+    buffers.draw(&mut shell);
+    let events = shell.get_view(0).read_guest_events();
+    let key_down = events[0].event.key().unwrap();
+    assert_eq!(events[0].event.kind, EVENT_KEY_DOWN);
+    assert_eq!(
+        [key_down.scancode, key_down.logical_key as u16],
+        [HID_KEY_A.into(), 'a' as u16]
+    );
+    assert_eq!(events[1].event.kind, EVENT_TEXT_COMMITTED);
+    assert_eq!(events[1].text, typed);
     assert!(!shell.has_redraw_request());
 }
 
@@ -2889,15 +2876,20 @@ fn the_input_of_a_captured_pane_while_its_job_is_out_reaches_its_next_job() {
     shell.record_mouse_motion(1.0, 0.0);
     buffers.draw_past_deadline(&mut shell);
     shell.record_mouse_motion(5.0, 3.0);
-    let Mode::Captured(capture) = &mut shell.mode else {
-        unreachable!("the guest holds the capture");
-    };
-    capture.record_text("ab");
+    let key = Key::Character("a".into());
+    shell.apply_captured_key(
+        PhysicalKey::Code(KeyCode::KeyA),
+        &key,
+        Some("ab"),
+        true,
+        false,
+    );
     assert!(wait_for_arrivals(&mut shell));
     buffers.draw(&mut shell);
-    let context = shell.get_view(0).read_guest_frame_context();
-    assert_eq!([context.mouse_x, context.mouse_y], [5, 3]);
-    assert_eq!(&context.typed[..context.typed_len as usize], b"ab");
+    let events = shell.get_view(0).read_guest_events();
+    let pointer = events[0].event.pointer().unwrap();
+    assert_eq!([pointer.delta_x, pointer.delta_y], [80, 48]);
+    assert_eq!(events[2].text, "ab");
 }
 
 // Catches a job that comes back to a closed or reloaded View and panics the shell, asks for a frame, or lands in the View that replaced its own and hands it the frame and the instance of the old guest, and a failed reload that keeps the job of the old guest out and adopts it behind the load error.
@@ -2957,7 +2949,7 @@ fn text_typed_and_an_enter_while_a_job_is_out_reach_the_guest_together() {
     assert_eq!(read_view_text(&shell, SENT), "abc");
 }
 
-// Catches text typed while a job is out that keeps its length when that job moves the field to a smaller buffer, so the next dispatch writes past the buffer and the guest fails.
+// Catches text typed while a job is out that keeps its length when that job moves the field to a smaller buffer, so the next splice reaches past the buffer the guest holds.
 #[test]
 fn text_typed_while_a_job_shrinks_its_field_is_cut_to_the_new_capacity() {
     let files = GuestFiles::write("shrinking_field", 1);
@@ -2976,7 +2968,163 @@ fn text_typed_while_a_job_shrinks_its_field_is_cut_to_the_new_capacity() {
     assert_eq!(read_field_edit(&shell).get_text(), "abcd");
     buffers.draw(&mut shell);
     assert!(shell.get_view(0).is_running());
-    assert_eq!(read_view_text(&shell, STEP_FIELD), "abcd");
+    let sent = shell.get_view(0).read_guest_splice().unwrap();
+    assert_eq!(
+        [sent.splice.base_len, sent.splice.start, sent.splice.removed],
+        [0, 0, 0]
+    );
+    assert_eq!(sent.inserted, "abcd");
+}
+
+// Catches a key that reaches a guest only under the capture, a key or text that reaches a page of the Host, a key whose text is
+// lost, and a field that takes the focus while the guest still holds a key it will never see go up.
+#[test]
+fn keys_reach_the_active_guest_without_the_capture_and_let_go_when_a_field_takes_them() {
+    let files = GuestFiles::write("keys_without_capture", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "showcase");
+    buffers.draw(&mut shell);
+    let key = Key::Character("w".into());
+    assert!(shell.send_key_press(0, PhysicalKey::Code(KeyCode::KeyW), &key, Some("w"), false));
+    assert!(shell.has_redraw_request());
+    buffers.draw(&mut shell);
+    let context = shell.get_view(0).read_guest_frame_context();
+    assert_eq!(context.input_flags & FRAME_INPUT_HAS_CAPTURE, 0);
+    assert_eq!(context.scancodes_down, scancode_bits(&[HID_KEY_W]));
+    let events = shell.get_view(0).read_guest_events();
+    let kinds: Vec<_> = events.iter().map(|sent| sent.event.kind).collect();
+    assert_eq!(kinds, [EVENT_KEY_DOWN, EVENT_TEXT_COMMITTED]);
+    assert_eq!(events[1].text, "w");
+
+    assert!(shell.focus_field(0, item_id(FIELD_ID_NAME, 0)));
+    buffers.draw(&mut shell);
+    let context = shell.get_view(0).read_guest_frame_context();
+    assert_eq!(context.scancodes_down, [0; 4]);
+    let kinds: Vec<_> = (shell.get_view(0).read_guest_events().iter())
+        .map(|sent| sent.event.kind)
+        .collect();
+    assert_eq!(kinds, [EVENT_KEY_UP]);
+
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    shell.render_opening_frame(1280, 800);
+    assert!(!shell.send_key_press(0, PhysicalKey::Code(KeyCode::KeyW), &key, Some("w"), false));
+    assert!(!shell.get_view(0).input.queue.has_waking_events());
+}
+
+// Catches an edit the focus leaves behind before a render carried it, which the next field drops, or which reaches the guest
+// under the id of the field with the focus.
+#[test]
+fn an_edit_of_a_field_the_focus_left_reaches_its_guest_in_the_next_render() {
+    let files = GuestFiles::write("departed_edit", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "showcase");
+    buffers.draw(&mut shell);
+    let [first, second] = [0, 1].map(|index| item_id(FIELD_ID_NAME, index));
+    assert!(shell.focus_field(0, first));
+    shell.apply_ime(&Ime::Commit("ab".to_owned()));
+    shell.get_view_mut(0).focus_field(second);
+    shell.apply_ime(&Ime::Commit("c".to_owned()));
+    buffers.draw(&mut shell);
+    let context = shell.get_view(0).read_guest_frame_context();
+    assert_eq!(context.focused_id, second);
+    assert_eq!(
+        shell
+            .get_view(0)
+            .read_guest_splice()
+            .unwrap()
+            .splice
+            .field_id,
+        first
+    );
+    assert_eq!(read_view_text(&shell, first), "ab");
+    assert!(shell.has_redraw_request());
+    buffers.draw(&mut shell);
+    assert_eq!(read_view_text(&shell, second), "c");
+    assert_eq!(read_view_text(&shell, first), "ab");
+}
+
+// Catches an opening frame with no environment, an environment that a later frame repeats, and a locale the guest reads from
+// the wrong place.
+#[test]
+fn the_opening_frame_of_a_guest_receives_the_environment_once() {
+    let files = GuestFiles::write("environment", 1);
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("keys"), &TEST_KEY).unwrap();
+    fs::write(&files.paths[0], packed.image).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.set_environment(HostEnvironment {
+        locale: "el-GR".to_owned(),
+        utc_offset_minutes: 120,
+        env_flags: ENV_DARK,
+    });
+    shell.render_opening_frame(1280, 800);
+    let events = shell.get_view(0).read_guest_events();
+    let environment = events[0].event.environment().unwrap();
+    assert_eq!(events[0].text, "el-GR");
+    let read = [
+        environment.utc_offset_minutes as u16,
+        environment.env_flags,
+        environment.host_abi_version,
+    ];
+    assert_eq!(read, [120, ENV_DARK, nak_abi::ABI_VERSION]);
+    let key = Key::Character("w".into());
+    shell.send_key_press(0, PhysicalKey::Code(KeyCode::KeyW), &key, None, false);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let kinds: Vec<_> = (shell.get_view(0).read_guest_events().iter())
+        .map(|sent| sent.event.kind)
+        .collect();
+    assert_eq!(kinds, [EVENT_KEY_DOWN]);
+}
+
+// Catches a wheel over a page that cannot scroll that never reaches its guest, and one that reaches it in place of scrolling
+// a page that can.
+#[test]
+fn a_wheel_reaches_the_guest_only_over_a_page_that_cannot_scroll() {
+    let files = GuestFiles::write("wheel_to_guest", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "keys");
+    buffers.draw(&mut shell);
+    assert_eq!(shell.get_view(0).calculate_max_scroll_y(), 0);
+    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now()));
+    buffers.draw(&mut shell);
+    let wheels: Vec<_> = (shell.get_view(0).read_guest_events().iter())
+        .filter_map(|sent| sent.event.wheel())
+        .map(|wheel| wheel.dy_subpx)
+        .collect();
+    assert_eq!(wheels, [16]);
+
+    let mut shell = open_workspace_guest(&files, "showcase");
+    buffers.draw(&mut shell);
+    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    assert!(shell.get_view(0).calculate_max_scroll_y() > 0);
+    shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now());
+    assert!(!shell.get_view(0).input.queue.has_waking_events());
+}
+
+// Catches a paste past the room of one input region that is lost, sent once and cut, or that keeps the frames coming once
+// the guest holds all of it.
+#[test]
+fn a_paste_past_the_room_of_one_frame_reaches_the_guest_whole_over_several_frames() {
+    let files = GuestFiles::write("long_paste", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "showcase");
+    buffers.draw(&mut shell);
+    assert!(shell.focus_field(0, NOTES));
+    let budget = (nak_abi::DEFAULT_FRAME_ARENA_SIZE / nak_abi::MAX_HOST_INPUT_DIVISOR) as usize;
+    let pasted = "αβγ 0123456789\n".repeat(budget / 8);
+    assert!(shell.edit_focused_text(|edit| {
+        edit.paste(&pasted);
+        true
+    }));
+    let mut frames = 0;
+    while shell.has_redraw_request() && frames < 8 {
+        buffers.draw(&mut shell);
+        frames += 1;
+    }
+    assert!(frames >= 3, "{frames} frames");
+    assert_eq!(read_view_text(&shell, NOTES), pasted);
 }
 
 // Catches a Tab on a View whose job is out that looks for the next field in the frame before that job, so the focus lands on a field the job took off the screen.
@@ -3729,13 +3877,16 @@ impl FrameBuffers {
 #[derive(Debug, Default, PartialEq)]
 struct ShownInput {
     input_flags: u32,
-    buttons: u32,
+    scancodes: [u64; 2],
+    buttons: u8,
 }
 
 impl ShownInput {
-    fn new_captured(buttons: u32) -> Self {
+    fn new_captured(scancodes: &[u8], buttons: u8) -> Self {
+        let [low, high, ..] = scancode_bits(scancodes);
         Self {
             input_flags: FRAME_INPUT_HAS_CAPTURE,
+            scancodes: [low, high],
             buttons,
         }
     }
@@ -3890,7 +4041,7 @@ fn open_captured_keys(files: &GuestFiles, buffers: &mut FrameBuffers) -> Shell {
     buffers.draw(&mut shell);
     assert_eq!(
         read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(FRAME_BUTTON_FORWARD)
+        ShownInput::new_captured(&[HID_KEY_W], 0)
     );
     shell
 }
@@ -3954,7 +4105,36 @@ fn click_view_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {
 }
 
 fn apply_key(shell: &mut Shell, code: KeyCode, is_pressed: bool) -> bool {
-    shell.apply_captured_key(PhysicalKey::Code(code), is_pressed, false)
+    shell.apply_captured_key(
+        PhysicalKey::Code(code),
+        &Key::Dead(None),
+        None,
+        is_pressed,
+        false,
+    )
+}
+
+fn scancode_bits(scancodes: &[u8]) -> [u64; 4] {
+    let mut bits = [0; 4];
+    for &scancode in scancodes {
+        bits[usize::from(scancode / 64)] |= 1 << (scancode % 64);
+    }
+    bits
+}
+
+fn read_pointer_moves(shell: &Shell) -> Vec<[i32; 4]> {
+    (shell.get_view(0).read_guest_events().iter())
+        .filter_map(|sent: &SentEvent| sent.event.pointer())
+        .filter(|pointer| pointer.action == POINTER_ACTION_MOVE)
+        .map(|pointer| {
+            [
+                pointer.x_subpx,
+                pointer.y_subpx,
+                pointer.delta_x,
+                pointer.delta_y,
+            ]
+        })
+        .collect()
 }
 
 fn assert_keys_released(shell: &mut Shell, buffers: &mut FrameBuffers) {
@@ -3997,13 +4177,16 @@ fn read_shown_input(view: &View) -> ShownInput {
         element_count: solver.elements().len(),
     };
     let text = solver.collect_selected_text(selection).unwrap();
-    let (input_flags, buttons) = text
-        .strip_prefix("input_flags 0x")
-        .and_then(|rest| rest.split_once(" buttons 0x"))
-        .unwrap();
+    let words: Vec<&str> = text.split(' ').collect();
+    let read_hex = |word: &str| u64::from_str_radix(word.trim_start_matches("0x"), 16).unwrap();
+    assert_eq!(
+        [words[0], words[2], words[5]],
+        ["input_flags", "scancodes", "buttons"]
+    );
     ShownInput {
-        input_flags: u32::from_str_radix(input_flags, 16).unwrap(),
-        buttons: u32::from_str_radix(buttons, 16).unwrap(),
+        input_flags: read_hex(words[1]) as u32,
+        scancodes: [read_hex(words[3]), read_hex(words[4])],
+        buttons: read_hex(words[6]) as u8,
     }
 }
 

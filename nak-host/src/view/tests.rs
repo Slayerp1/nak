@@ -9,7 +9,8 @@ use super::*;
 use crate::atlas::PIXELS;
 use crate::fetch::LoadPayload;
 use crate::fetch::tests::{build_header, parse_link, serve_reply};
-use crate::layout::{NodeRect, PIXELS_LEAF, TextPos};
+use crate::layout::tests::TestArena;
+use crate::layout::{NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::sandbox::test_support::{
     TEST_KEY, build_overlapping_frame_image, build_panic_image, build_timed_redraw_image,
@@ -17,7 +18,8 @@ use crate::sandbox::test_support::{
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use nak_abi::{
-    ARENA_CODE_OFFSET, LEAF_KIND_MASK, NAK_MAGIC, PRIM_KIND_PIXELS, WIRE_STATUS_OK, WIRE_VERSION,
+    ARENA_CODE_OFFSET, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, NAK_MAGIC, PRIM_KIND_PIXELS, UiElement,
+    WIRE_STATUS_OK, WIRE_VERSION,
 };
 use nak_ui::item_id;
 use winit::event::Ime;
@@ -44,6 +46,8 @@ const THUMB_SHIFT_PX: i32 = 10;
 const LOAD_WAIT: Duration = Duration::from_secs(5);
 const OTHER_KEY: [u8; 32] = [0x11; 32];
 const MARK_DEADLINE: Duration = Duration::from_millis(1);
+const SPLICE_FIELD: u64 = 7;
+const SPLICE_CAPACITY: usize = 32;
 
 impl View {
     pub(crate) fn rewind_solve_cache_to_first_idle_frame(&mut self) {
@@ -80,6 +84,57 @@ impl View {
 
     pub(crate) fn read_guest_frame_context(&self) -> FrameContext {
         self.get_guest_instance().view().read_frame_context()
+    }
+
+    /// The splice the last frame of the guest received, read back from the start of its input region.
+    pub(crate) fn read_guest_splice(&self) -> Option<SentSplice> {
+        let arena = self.get_guest_instance().view();
+        let context = arena.read_frame_context();
+        let submitted = nak_abi::FRAME_INPUT_TEXT_EDITED | nak_abi::FRAME_INPUT_TEXT_SUBMITTED;
+        if context.input_flags & submitted == 0 {
+            return None;
+        }
+        let input_base = context.calculate_input_base();
+        let header = arena.slice(input_base, size_of::<TextSplice>() as u32, 0)?;
+        let splice: TextSplice = bytemuck::pod_read_unaligned(header);
+        let bytes_offset = input_base + size_of::<TextSplice>() as u32;
+        let inserted = arena.slice(bytes_offset, splice.inserted_len, 0)?;
+        Some(SentSplice {
+            splice,
+            inserted: String::from_utf8(inserted.to_vec()).unwrap(),
+        })
+    }
+
+    /// The events the last frame of the guest received, read back from its input region.
+    pub(crate) fn read_guest_events(&self) -> Vec<SentEvent> {
+        let arena = self.get_guest_instance().view();
+        let context = arena.read_frame_context();
+        let len = context.events_count * size_of::<nak_abi::InputEvent>() as u32;
+        let bytes = arena
+            .slice(context.events_offset, len, 0)
+            .unwrap_or_default();
+        let (chunks, _) = bytes.as_chunks::<{ size_of::<nak_abi::InputEvent>() }>();
+        let events: Vec<nak_abi::InputEvent> = chunks
+            .iter()
+            .map(|chunk| bytemuck::pod_read_unaligned(chunk))
+            .collect();
+        let read_text = |offset, len| {
+            let bytes = arena.slice(offset, len, 0).unwrap_or_default();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        };
+        events
+            .into_iter()
+            .map(|event| {
+                let text = if let Some(text) = event.text_committed() {
+                    read_text(text.text_offset, text.text_len)
+                } else if let Some(environment) = event.environment() {
+                    read_text(environment.locale_offset, environment.locale_len)
+                } else {
+                    String::new()
+                };
+                SentEvent { event, text }
+            })
+            .collect()
     }
 
     pub(crate) fn replace_guest_instance(&mut self, image: &[u8]) {
@@ -641,6 +696,58 @@ fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one()
     assert_eq!(view.hit_test(second[0], second[1]), second_id);
     solve_idle_frames(&mut view, wide, second);
     assert_ne!(view.hit_test(second[0], second[1]), second_id);
+}
+
+// Catches a prefix that stops inside a character, a suffix that starts inside one, a field of one line whose dropped line
+// breaks shrink the bytes the splice removes, a long insertion that goes whole past the room it has, and a guest write in
+// the middle of the parts that the Host overwrites.
+#[test]
+fn the_splice_of_an_edit_starts_and_ends_on_character_boundaries_and_goes_in_parts() {
+    let mut arena = TestArena::new();
+    let buffer = arena.layout.data_offset;
+    let mut solver = LayoutSolver::new();
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let field = |flags| UiElement {
+        id: SPLICE_FIELD,
+        parent_idx: 0,
+        layout_flags: TEXT_INPUT_LEAF | flags,
+        text_offset: buffer,
+        text_len: SPLICE_CAPACITY as u32,
+        ..UiElement::default()
+    };
+    let mut build = |old: &str, new: &str, flags: u32, max_inserted: usize| {
+        arena.write_text_input(buffer, old.len() as u32, old.as_bytes());
+        arena
+            .capture(&mut solver, &[root, field(flags)], 0)
+            .unwrap();
+        let mut edit = FieldEdit {
+            id: SPLICE_FIELD,
+            edit: TextEdit::new(new, SPLICE_CAPACITY, flags != 0),
+            pending_flags: FRAME_INPUT_TEXT_EDITED,
+            expected_text: None,
+        };
+        let splice = build_text_splice(&mut edit, &solver, max_inserted).unwrap();
+        let start = splice.start as usize;
+        let inserted = &new[start..start + splice.inserted_len as usize];
+        let row = [splice.base_len, splice.start, splice.removed];
+        (row, inserted.to_owned(), edit)
+    };
+    let (row, inserted, _) = build("α", "β", LAYOUT_TEXT_WRAP, usize::MAX);
+    assert_eq!((row, inserted.as_str()), ([2, 0, 2], "β"));
+    let (row, inserted, _) = build("α", "ı", LAYOUT_TEXT_WRAP, usize::MAX);
+    assert_eq!((row, inserted.as_str()), ([2, 0, 2], "ı"));
+    let (row, inserted, _) = build("hello", "help me", LAYOUT_TEXT_WRAP, usize::MAX);
+    assert_eq!((row, inserted.as_str()), ([5, 3, 2], "p me"));
+    let (row, inserted, _) = build("a\nb", "abc", 0, usize::MAX);
+    assert_eq!((row, inserted.as_str()), ([3, 0, 3], "abc"));
+    let (row, inserted, mut edit) = build("x", "xαβγ", LAYOUT_TEXT_WRAP, 3);
+    assert_eq!((row, inserted.as_str()), ([1, 1, 0], "α"));
+    assert!(!edit.has_guest_written("xα"));
+    edit.expected_text = Some("xα".to_owned());
+    assert!(edit.has_guest_written("y"));
 }
 
 fn open_showcase(name: &str) -> View {

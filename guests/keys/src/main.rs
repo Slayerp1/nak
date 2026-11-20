@@ -2,12 +2,11 @@
 #![no_main]
 
 use nak_sdk::{
-    FRAME_BUTTON_BACKWARD, FRAME_BUTTON_ENTER, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD,
-    FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
-    FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
-    FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
-    FRAME_BUTTON_YES, FRAME_TYPED_SIZE, FrameContext, Style, TextBuffer, Tone, Ui, id, nak_main,
-    typed_text,
+    FrameContext, HID_KEY_A, HID_KEY_ARROW_DOWN, HID_KEY_ARROW_LEFT, HID_KEY_ARROW_RIGHT,
+    HID_KEY_ARROW_UP, HID_KEY_BACKSPACE, HID_KEY_D, HID_KEY_E, HID_KEY_ENTER, HID_KEY_ESCAPE,
+    HID_KEY_Q, HID_KEY_R, HID_KEY_S, HID_KEY_SHIFT_LEFT, HID_KEY_SPACE, HID_KEY_TAB, HID_KEY_W,
+    HID_KEY_Y, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, Style, TextBuffer, Tone, Ui, id,
+    nak_main, read_events, read_input_text,
 };
 
 const HINT: &str =
@@ -15,46 +14,66 @@ const HINT: &str =
 const INPUT_LINE: u64 = id("input_line");
 const HOVERED_LABEL: &str = "pointer on the input line";
 const NOT_HOVERED_LABEL: &str = "pointer off the input line";
+const TYPED_BYTES: usize = 64;
 #[rustfmt::skip]
-const BUTTONS: [Button; 16] = [
-    Button::new(FRAME_BUTTON_FORWARD,         "Forward (W, Up)"),
-    Button::new(FRAME_BUTTON_BACKWARD,        "Backward (S, Down)"),
-    Button::new(FRAME_BUTTON_STRAFE_LEFT,     "Strafe left (A)"),
-    Button::new(FRAME_BUTTON_STRAFE_RIGHT,    "Strafe right (D)"),
-    Button::new(FRAME_BUTTON_TURN_LEFT,       "Turn left (Left)"),
-    Button::new(FRAME_BUTTON_TURN_RIGHT,      "Turn right (Right)"),
-    Button::new(FRAME_BUTTON_FIRE,            "Fire (Space, left click)"),
-    Button::new(FRAME_BUTTON_USE,             "Use (E, right click)"),
-    Button::new(FRAME_BUTTON_RUN,             "Run (Shift)"),
-    Button::new(FRAME_BUTTON_PREVIOUS_WEAPON, "Previous weapon (Q, wheel up)"),
-    Button::new(FRAME_BUTTON_NEXT_WEAPON,     "Next weapon (R, wheel down)"),
-    Button::new(FRAME_BUTTON_ENTER,           "Enter (Enter)"),
-    Button::new(FRAME_BUTTON_MENU,            "Menu (Esc)"),
-    Button::new(FRAME_BUTTON_MAP,             "Map (Tab)"),
-    Button::new(FRAME_BUTTON_YES,             "Yes (Y)"),
-    Button::new(FRAME_BUTTON_MENU_BACK,       "Menu back (Backspace)"),
-
+const KEYS: [Key; 17] = [
+    Key::new(HID_KEY_W,           "W"),
+    Key::new(HID_KEY_A,           "A"),
+    Key::new(HID_KEY_S,           "S"),
+    Key::new(HID_KEY_D,           "D"),
+    Key::new(HID_KEY_ARROW_UP,    "Up"),
+    Key::new(HID_KEY_ARROW_DOWN,  "Down"),
+    Key::new(HID_KEY_ARROW_LEFT,  "Left"),
+    Key::new(HID_KEY_ARROW_RIGHT, "Right"),
+    Key::new(HID_KEY_SPACE,       "Space"),
+    Key::new(HID_KEY_E,           "E"),
+    Key::new(HID_KEY_SHIFT_LEFT,  "Shift"),
+    Key::new(HID_KEY_Q,           "Q"),
+    Key::new(HID_KEY_R,           "R"),
+    Key::new(HID_KEY_ENTER,       "Enter"),
+    Key::new(HID_KEY_ESCAPE,      "Esc"),
+    Key::new(HID_KEY_TAB,         "Tab"),
+    Key::new(HID_KEY_Y,           "Y"),
+];
+const BACKSPACE: Key = Key::new(HID_KEY_BACKSPACE, "Backspace");
+#[rustfmt::skip]
+const BUTTONS: [MouseButton; 2] = [
+    MouseButton::new(POINTER_BUTTON_PRIMARY,   "Left click"),
+    MouseButton::new(POINTER_BUTTON_SECONDARY, "Right click"),
 ];
 
-static TYPED: TextBuffer<FRAME_TYPED_SIZE> = TextBuffer::new();
+struct Keys {
+    buttons: u8,
+    motion: [i32; 2],
+    wheel: i32,
+    typed: TextBuffer<TYPED_BYTES>,
+}
 
-struct Button {
-    bit: u32,
+struct Key {
+    scancode: u8,
     label: &'static str,
 }
 
-impl Button {
-    const fn new(bit: u32, label: &'static str) -> Self {
+impl Key {
+    const fn new(scancode: u8, label: &'static str) -> Self {
+        Self { scancode, label }
+    }
+}
+
+struct MouseButton {
+    bit: u8,
+    label: &'static str,
+}
+
+impl MouseButton {
+    const fn new(bit: u8, label: &'static str) -> Self {
         Self { bit, label }
     }
 }
 
-fn render(ui: &mut Ui, frame: &FrameContext) {
+fn render(ui: &mut Ui, frame: &FrameContext, keys: &mut Keys) {
     ui.request_capture();
-    let typed = typed_text(frame);
-    if !typed.is_empty() {
-        TYPED.set(typed);
-    }
+    read_input(frame, keys);
     let theme = ui.theme;
     let page = Style::new()
         .col()
@@ -68,43 +87,72 @@ fn render(ui: &mut Ui, frame: &FrameContext) {
         let hint = Style::new()
             .wrap()
             .expand_w()
-            .font(14)
+            .font(16)
             .text_color(theme.text_muted);
         ui.text(hint, HINT);
         ui.container(Style::new().row().wrap().expand_w().gap(8), |ui| {
+            for key in KEYS.iter().chain([&BACKSPACE]) {
+                ui.badge(key.label, pick_tone(frame.is_scancode_down(key.scancode)));
+            }
             for button in &BUTTONS {
-                let tone = if frame.buttons & button.bit != 0 {
-                    Tone::Success
-                } else {
-                    Tone::Neutral
-                };
-                ui.badge(button.label, tone);
+                ui.badge(button.label, pick_tone(keys.buttons & button.bit != 0));
             }
         });
-        let input_line = Style::new()
-            .id(INPUT_LINE)
-            .font(14)
-            .text_color(theme.text_muted);
+        let input_line = Style::new().id(INPUT_LINE).font(16).text_color(theme.text);
         ui.text(
             input_line,
             format_args!(
-                "input_flags {:#010x} buttons {:#010x}",
-                frame.input_flags, frame.buttons
+                "input_flags {:#010x} scancodes {:#018x} {:#018x} buttons {:#04x}",
+                frame.input_flags, frame.scancodes_down[0], frame.scancodes_down[1], keys.buttons
             ),
         );
-        let mouse = Style::new().font(14).text_color(theme.text_muted);
+        let line = Style::new().font(16).text_color(theme.text);
         ui.text(
-            mouse,
-            format_args!("mouse_x {} mouse_y {}", frame.mouse_x, frame.mouse_y),
+            line,
+            format_args!(
+                "mouse_x {} mouse_y {} motion {} {} wheel {}",
+                frame.mouse_x, frame.mouse_y, keys.motion[0], keys.motion[1], keys.wheel
+            ),
         );
-        TYPED.with_str(|text| ui.text(mouse, ("typed ", text)));
+        ui.text(line, ("typed ", keys.typed.as_str()));
         let hover = if ui.is_hovered(INPUT_LINE) {
             HOVERED_LABEL
         } else {
             NOT_HOVERED_LABEL
         };
-        ui.text(mouse, hover);
+        ui.text(line, hover);
     });
 }
 
-nak_main!(render);
+fn read_input(frame: &FrameContext, keys: &mut Keys) {
+    for event in read_events(frame) {
+        if let Some(pointer) = event.pointer() {
+            keys.buttons = pointer.buttons;
+            keys.motion[0] = keys.motion[0].wrapping_add(pointer.delta_x);
+            keys.motion[1] = keys.motion[1].wrapping_add(pointer.delta_y);
+        } else if let Some(wheel) = event.wheel() {
+            keys.wheel = keys.wheel.wrapping_add(wheel.dy_subpx);
+        } else if let Some(text) = event.text_committed() {
+            keys.typed
+                .set(read_input_text(frame, text.text_offset, text.text_len));
+        }
+    }
+}
+
+fn pick_tone(is_held: bool) -> Tone {
+    if is_held {
+        Tone::Success
+    } else {
+        Tone::Neutral
+    }
+}
+
+nak_main!(
+    render,
+    state: Keys = Keys {
+        buttons: 0,
+        motion: [0; 2],
+        wheel: 0,
+        typed: TextBuffer::new(),
+    }
+);

@@ -7,12 +7,12 @@ use core::mem;
 use core::slice;
 
 use nak_sdk::{
-    FRAME_BUTTON_BACKWARD, FRAME_BUTTON_ENTER, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD,
-    FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
-    FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
-    FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
-    FRAME_BUTTON_YES, FRAME_INPUT_HAS_CAPTURE, FrameContext, MB, Style, Tone, Ui, Variant, id,
-    nak_main, typed_text,
+    EVENT_KEY_DOWN, FRAME_INPUT_HAS_CAPTURE, FrameContext, HID_KEY_A, HID_KEY_ARROW_DOWN,
+    HID_KEY_ARROW_LEFT, HID_KEY_ARROW_RIGHT, HID_KEY_ARROW_UP, HID_KEY_BACKSPACE, HID_KEY_D,
+    HID_KEY_E, HID_KEY_ENTER, HID_KEY_ESCAPE, HID_KEY_Q, HID_KEY_R, HID_KEY_S, HID_KEY_SHIFT_LEFT,
+    HID_KEY_SHIFT_RIGHT, HID_KEY_SPACE, HID_KEY_TAB, HID_KEY_W, HID_KEY_Y, MB,
+    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, Style, Tone, Ui, Variant, WHEEL_UNIT_PIXEL,
+    id, nak_main, read_events, read_input_text,
 };
 
 mod libc;
@@ -72,7 +72,10 @@ const CLOCK_BASE_MS: u32 = 1_000;
 const TICS_PER_SECOND: c_int = 35;
 const GS_LEVEL: c_int = 0;
 const MOUSE_TURN_NUMERATOR: c_int = 5;
-const MOUSE_TURN_DENOMINATOR: c_int = 4;
+// The motion comes in sixteenths of a count, so 4 * 16 keeps the turn of one count of the mouse
+const MOUSE_TURN_DENOMINATOR: c_int = 64;
+const WHEEL_SUBPX_PER_LINE: i32 = 16;
+const WHEEL_SUBPX_PER_NOTCH_PX: i32 = 48 * 16;
 const MAX_MOUSE_TURN_PER_TIC: c_int = 2048;
 const KEY_RIGHTARROW: u8 = 0xAE; // Right arrow
 const KEY_LEFTARROW: u8 = 0xAC; // Left arrow
@@ -89,27 +92,65 @@ const KEY_BACKSPACE: u8 = 0x7F; // Backspace
 const KEY_RSHIFT: u8 = 0x80 + 0x36; // Shift
 const KEY_PREVIOUS_WEAPON: u8 = b'['; // Q
 const KEY_NEXT_WEAPON: u8 = b']'; // R
+const BUTTON_FORWARD: u32 = 1 << 0;
+const BUTTON_BACKWARD: u32 = 1 << 1;
+const BUTTON_STRAFE_LEFT: u32 = 1 << 2;
+const BUTTON_STRAFE_RIGHT: u32 = 1 << 3;
+const BUTTON_TURN_LEFT: u32 = 1 << 4;
+const BUTTON_TURN_RIGHT: u32 = 1 << 5;
+const BUTTON_FIRE: u32 = 1 << 6;
+const BUTTON_USE: u32 = 1 << 7;
+const BUTTON_RUN: u32 = 1 << 8;
+const BUTTON_PREVIOUS_WEAPON: u32 = 1 << 9;
+const BUTTON_NEXT_WEAPON: u32 = 1 << 10;
+const BUTTON_ENTER: u32 = 1 << 11;
+const BUTTON_MENU: u32 = 1 << 12;
+const BUTTON_MAP: u32 = 1 << 13;
+const BUTTON_YES: u32 = 1 << 14;
+const BUTTON_MENU_BACK: u32 = 1 << 15;
 #[rustfmt::skip]
 const BUTTON_KEYS: [ButtonKey; 16] = [
-    ButtonKey::new(FRAME_BUTTON_FORWARD,         KEY_UPARROW),
-    ButtonKey::new(FRAME_BUTTON_BACKWARD,        KEY_DOWNARROW),
-    ButtonKey::new(FRAME_BUTTON_STRAFE_LEFT,     KEY_STRAFE_L),
-    ButtonKey::new(FRAME_BUTTON_STRAFE_RIGHT,    KEY_STRAFE_R),
-    ButtonKey::new(FRAME_BUTTON_TURN_LEFT,       KEY_LEFTARROW),
-    ButtonKey::new(FRAME_BUTTON_TURN_RIGHT,      KEY_RIGHTARROW),
-    ButtonKey::new(FRAME_BUTTON_FIRE,            KEY_FIRE),
-    ButtonKey::new(FRAME_BUTTON_USE,             KEY_USE),
-    ButtonKey::new(FRAME_BUTTON_RUN,             KEY_RSHIFT),
-    ButtonKey::new(FRAME_BUTTON_PREVIOUS_WEAPON, KEY_PREVIOUS_WEAPON),
-    ButtonKey::new(FRAME_BUTTON_NEXT_WEAPON,     KEY_NEXT_WEAPON),
-    ButtonKey::new(FRAME_BUTTON_ENTER,           KEY_ENTER),
-    ButtonKey::new(FRAME_BUTTON_MENU,            KEY_ESCAPE),
-    ButtonKey::new(FRAME_BUTTON_MAP,             KEY_TAB),
-    ButtonKey::new(FRAME_BUTTON_YES,             b'y'), // Y
-    ButtonKey::new(FRAME_BUTTON_MENU_BACK,       KEY_BACKSPACE),
-
+    ButtonKey::new(BUTTON_FORWARD,         KEY_UPARROW),
+    ButtonKey::new(BUTTON_BACKWARD,        KEY_DOWNARROW),
+    ButtonKey::new(BUTTON_STRAFE_LEFT,     KEY_STRAFE_L),
+    ButtonKey::new(BUTTON_STRAFE_RIGHT,    KEY_STRAFE_R),
+    ButtonKey::new(BUTTON_TURN_LEFT,       KEY_LEFTARROW),
+    ButtonKey::new(BUTTON_TURN_RIGHT,      KEY_RIGHTARROW),
+    ButtonKey::new(BUTTON_FIRE,            KEY_FIRE),
+    ButtonKey::new(BUTTON_USE,             KEY_USE),
+    ButtonKey::new(BUTTON_RUN,             KEY_RSHIFT),
+    ButtonKey::new(BUTTON_PREVIOUS_WEAPON, KEY_PREVIOUS_WEAPON),
+    ButtonKey::new(BUTTON_NEXT_WEAPON,     KEY_NEXT_WEAPON),
+    ButtonKey::new(BUTTON_ENTER,           KEY_ENTER),
+    ButtonKey::new(BUTTON_MENU,            KEY_ESCAPE),
+    ButtonKey::new(BUTTON_MAP,             KEY_TAB),
+    ButtonKey::new(BUTTON_YES,             b'y'),
+    ButtonKey::new(BUTTON_MENU_BACK,       KEY_BACKSPACE),
 ];
-const SAVE_NAMING_BUTTONS: u32 = FRAME_BUTTON_ENTER | FRAME_BUTTON_MENU | FRAME_BUTTON_MENU_BACK;
+// The scancode names the place of the key, so W A S D stay on the same keys under a Greek or an AZERTY layout
+#[rustfmt::skip]
+const HELD_KEYS: [HeldKey; 19] = [
+    HeldKey::new(HID_KEY_W,           BUTTON_FORWARD),
+    HeldKey::new(HID_KEY_ARROW_UP,    BUTTON_FORWARD),
+    HeldKey::new(HID_KEY_S,           BUTTON_BACKWARD),
+    HeldKey::new(HID_KEY_ARROW_DOWN,  BUTTON_BACKWARD),
+    HeldKey::new(HID_KEY_A,           BUTTON_STRAFE_LEFT),
+    HeldKey::new(HID_KEY_D,           BUTTON_STRAFE_RIGHT),
+    HeldKey::new(HID_KEY_ARROW_LEFT,  BUTTON_TURN_LEFT),
+    HeldKey::new(HID_KEY_ARROW_RIGHT, BUTTON_TURN_RIGHT),
+    HeldKey::new(HID_KEY_SPACE,       BUTTON_FIRE),
+    HeldKey::new(HID_KEY_E,           BUTTON_USE),
+    HeldKey::new(HID_KEY_SHIFT_LEFT,  BUTTON_RUN),
+    HeldKey::new(HID_KEY_SHIFT_RIGHT, BUTTON_RUN),
+    HeldKey::new(HID_KEY_Q,           BUTTON_PREVIOUS_WEAPON),
+    HeldKey::new(HID_KEY_R,           BUTTON_NEXT_WEAPON),
+    HeldKey::new(HID_KEY_ENTER,       BUTTON_ENTER),
+    HeldKey::new(HID_KEY_ESCAPE,      BUTTON_MENU),
+    HeldKey::new(HID_KEY_TAB,         BUTTON_MAP),
+    HeldKey::new(HID_KEY_Y,           BUTTON_YES),
+    HeldKey::new(HID_KEY_BACKSPACE,   BUTTON_MENU_BACK),
+];
+const SAVE_NAMING_BUTTONS: u32 = BUTTON_ENTER | BUTTON_MENU | BUTTON_MENU_BACK;
 const EMPTY_KEY_RING: KeyRing = KeyRing {
     events: [KeyEvent {
         key: 0,
@@ -127,7 +168,13 @@ static GAME: Global<Game> = Global::new(Game {
     last_tic: 0,
     has_capture: false,
     buttons: 0,
+    mouse_buttons: 0,
     motion_x: 0,
+    wheel: Wheel {
+        subpx: 0,
+        pending_notches: 0,
+        is_lit: false,
+    },
     timedemo: None,
     bench_fps: None,
     pending_keyups: EMPTY_KEY_RING,
@@ -273,7 +320,7 @@ fn render(ui: &mut Ui, frame: &FrameContext) {
         .record_frames(frame.timestamp_us, drawn_frames);
     write_page(ui, frame, game);
     if game.stop.is_none() {
-        if game.timedemo.is_some() || game.owes_display {
+        if game.timedemo.is_some() || game.owes_display || game.wheel.is_pending() {
             ui.request_redraw();
         } else {
             // The floor keeps the pane waking once the u32 clock of I_GetTime wraps after 34 hours of play
@@ -293,23 +340,25 @@ fn run_doom(call: unsafe extern "C" fn()) -> Option<()> {
 unsafe fn advance_game(game: &mut Game, frame: &FrameContext) -> Option<()> {
     unsafe {
         let is_naming_save = saveStringEnter != 0;
+        let has_capture = frame.input_flags & FRAME_INPUT_HAS_CAPTURE != 0;
+        let motion_x = read_input(game, frame, is_naming_save, has_capture);
+        let held = calculate_held_buttons(game, frame, has_capture);
         // @INVARIANT While a save is named the buttons keep only Enter, Esc and Backspace, and the restricted value is the one kept, so a W held at the start sends its keyup and the end sends no keyup without its keydown
         let buttons = if is_naming_save {
-            frame.buttons & SAVE_NAMING_BUTTONS
+            held & SAVE_NAMING_BUTTONS
         } else {
-            frame.buttons
+            held
         };
-        queue_typed_keys(game, frame, is_naming_save);
         queue_button_changes(game.buttons, buttons);
         game.buttons = buttons;
-        let has_capture = frame.input_flags & FRAME_INPUT_HAS_CAPTURE != 0;
+        game.wheel.finish_render();
         if game.has_capture != has_capture {
             game.owes_pause = game.has_capture;
         }
         game.has_capture = has_capture;
         game.motion_x = if has_capture {
             game.motion_x
-                .saturating_add(c_int::from(frame.mouse_x) * MOUSE_TURN_NUMERATOR)
+                .saturating_add(motion_x.saturating_mul(MOUSE_TURN_NUMERATOR))
         } else {
             0
         };
@@ -427,12 +476,76 @@ unsafe fn end_timedemo(game: &mut Game, now_us: u64) {
     }
 }
 
-// DOOM keeps only ASCII, and outside the naming of a save the Y button already sends y
-unsafe fn queue_typed_keys(game: &mut Game, frame: &FrameContext, is_naming_save: bool) {
+// Reads the events of the frame into the mouse buttons and the wheel of the game. A save being named takes the typed text, and
+// outside the naming every ASCII key goes to DOOM as a key of its layout (weapons, map, cheats), with y left to the Y button.
+// Returns the motion of the mouse in sixteenths of a count.
+fn read_input(
+    game: &mut Game,
+    frame: &FrameContext,
+    is_naming_save: bool,
+    has_capture: bool,
+) -> c_int {
+    let mut motion_x: c_int = 0;
+    for event in read_events(frame) {
+        if let Some(pointer) = event.pointer() {
+            game.mouse_buttons = pointer.buttons;
+            motion_x = motion_x.saturating_add(pointer.delta_x);
+        } else if let Some(wheel) = event.wheel()
+            && has_capture
+        {
+            let notch_subpx = if wheel.unit == WHEEL_UNIT_PIXEL {
+                WHEEL_SUBPX_PER_NOTCH_PX
+            } else {
+                WHEEL_SUBPX_PER_LINE
+            };
+            game.wheel.add(wheel.dy_subpx, notch_subpx);
+        } else if let Some(text) = event.text_committed()
+            && has_capture
+            && is_naming_save
+        {
+            let typed = read_input_text(frame, text.text_offset, text.text_len);
+            unsafe { queue_typed_keys(game, typed) };
+        } else if let Some(key) = event.key()
+            && has_capture
+            && !is_naming_save
+            && event.kind == EVENT_KEY_DOWN
+            && key.repeat == 0
+            && let Some(character) = char::from_u32(key.logical_key)
+            && character.is_ascii()
+            && !matches!(character, 'y' | 'Y')
+        {
+            let mut typed = [0; 4];
+            unsafe { queue_typed_keys(game, character.encode_utf8(&mut typed)) };
+        }
+    }
+    motion_x
+}
+
+fn calculate_held_buttons(game: &Game, frame: &FrameContext, has_capture: bool) -> u32 {
+    if !has_capture {
+        return 0;
+    }
+    let keys = HELD_KEYS
+        .iter()
+        .filter(|held| frame.is_scancode_down(held.scancode))
+        .fold(0, |buttons, held| buttons | held.button);
+    let fire = if game.mouse_buttons & POINTER_BUTTON_PRIMARY != 0 {
+        BUTTON_FIRE
+    } else {
+        0
+    };
+    let use_button = if game.mouse_buttons & POINTER_BUTTON_SECONDARY != 0 {
+        BUTTON_USE
+    } else {
+        0
+    };
+    keys | fire | use_button | game.wheel.calculate_button()
+}
+
+// DOOM keeps only ASCII
+unsafe fn queue_typed_keys(game: &mut Game, typed: &str) {
     let keys = unsafe { &mut *KEYS.as_ptr() };
-    let typed = typed_text(frame)
-        .bytes()
-        .filter(|byte| byte.is_ascii() && (is_naming_save || !matches!(byte, b'y' | b'Y')));
+    let typed = typed.bytes().filter(u8::is_ascii);
     for key in typed.map(|byte| byte.to_ascii_lowercase()) {
         keys.push(KeyEvent {
             key,
@@ -650,7 +763,9 @@ struct Game {
     last_tic       : c_int,
     has_capture    : bool,
     buttons        : u32,
+    mouse_buttons  : u8,
     motion_x       : c_int,
+    wheel          : Wheel,
     timedemo       : Option<TimedemoRun>,
     bench_fps      : Option<u32>,
     pending_keyups : KeyRing,
@@ -762,6 +877,56 @@ struct ButtonKey {
 impl ButtonKey {
     const fn new(button: u32, key: u8) -> Self {
         Self { button, key }
+    }
+}
+
+struct HeldKey {
+    scancode: u8,
+    button: u32,
+}
+
+impl HeldKey {
+    const fn new(scancode: u8, button: u32) -> Self {
+        Self { scancode, button }
+    }
+}
+
+// A notch reaches DOOM as one render with its weapon button lit and the next with it dark, so two notches in a row change the
+// weapon twice
+struct Wheel {
+    subpx: i32,
+    pending_notches: i32,
+    is_lit: bool,
+}
+
+impl Wheel {
+    fn add(&mut self, dy_subpx: i32, notch_subpx: i32) {
+        self.subpx = self.subpx.saturating_add(dy_subpx);
+        let notches = self.subpx / notch_subpx;
+        self.subpx -= notches * notch_subpx;
+        self.pending_notches = self.pending_notches.saturating_add(notches);
+    }
+
+    fn calculate_button(&self) -> u32 {
+        if self.is_lit {
+            return 0;
+        }
+        match self.pending_notches.signum() {
+            1 => BUTTON_NEXT_WEAPON,
+            -1 => BUTTON_PREVIOUS_WEAPON,
+            _ => 0,
+        }
+    }
+
+    fn finish_render(&mut self) {
+        self.is_lit = !self.is_lit && self.pending_notches != 0;
+        if self.is_lit {
+            self.pending_notches -= self.pending_notches.signum();
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        self.pending_notches != 0 || self.is_lit
     }
 }
 

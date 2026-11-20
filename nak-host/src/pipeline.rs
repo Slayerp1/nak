@@ -232,7 +232,7 @@ fn render_frame(
     solver: &mut LayoutSolver,
     ctx: FrameContext,
 ) -> FrameContext {
-    instance.run_render(ctx).expect("the frame renders");
+    instance.run_render(ctx, &[]).expect("the frame renders");
     let view = instance.view();
     solver
         .capture_and_validate_pass0(&view)
@@ -1116,7 +1116,7 @@ fn run_through_guards(image: &[u8]) -> Vec<Result<(), ViewError>> {
 
 fn render_first_frame(mut instance: NakInstance) -> Result<(), ViewError> {
     instance
-        .run_render(FrameContext::default())
+        .run_render(FrameContext::default(), &[])
         .map_err(ViewError::Guest)?;
     LayoutSolver::new()
         .capture_and_validate_pass0(&instance.view())
@@ -1575,7 +1575,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     };
 
     let instructions = instance
-        .run_render(viewport)
+        .run_render(viewport, &[])
         .expect("the dashboard renders inside its fuel")
         .instructions;
     assert!(

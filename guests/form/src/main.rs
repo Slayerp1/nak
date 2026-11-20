@@ -18,20 +18,27 @@ const MESSAGE_BYTES: usize = 280;
 const FORM_WIDTH: u16 = 560;
 const MESSAGE_HEIGHT: u16 = 96;
 
-static NAME_TEXT: TextBuffer<NAME_BYTES> = TextBuffer::new();
-static MESSAGE_TEXT: TextBuffer<MESSAGE_BYTES> = TextBuffer::new();
-
+// @PERF The App starts all zeros and takes its first values in the first frame, because one other value puts the whole App
+// and its text buffers into the .data of the .nak
 #[rustfmt::skip]
 struct App {
-    plan       : u32,
-    newsletter : bool,
-    public     : bool,
-    sent_count : u32,
-    sent_name  : TextBuffer<NAME_BYTES>,
-    sent_plan  : u32,
+    is_initialized : bool,
+    plan           : u32,
+    newsletter     : bool,
+    public         : bool,
+    sent_count     : u32,
+    sent_name      : TextBuffer<NAME_BYTES>,
+    sent_plan      : u32,
+    name           : TextBuffer<NAME_BYTES>,
+    message        : TextBuffer<MESSAGE_BYTES>,
 }
 
 fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
+    if !app.is_initialized {
+        app.is_initialized = true;
+        app.newsletter = true;
+    }
+    ui.sync_text(NAME, &mut app.name);
     apply_click(app, frame.clicked_id);
     if ui.respond(NAME).submitted || frame.clicked_id == SUBMIT {
         submit(app);
@@ -42,9 +49,9 @@ fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
         ui.text(Style::new().font(24).text_color(theme.text), "Sign up");
         let panel = ui.style_panel().col().w(FORM_WIDTH).pad(24).gap(16);
         ui.container(panel, |ui| {
-            write_fields(ui);
+            write_fields(ui, app);
             write_choices(ui, app);
-            let submit = if NAME_TEXT.is_empty() {
+            let submit = if app.name.is_empty() {
                 DISABLED_ID
             } else {
                 SUBMIT
@@ -72,24 +79,24 @@ fn apply_click(app: &mut App, clicked_id: u64) {
 }
 
 fn submit(app: &mut App) {
-    if NAME_TEXT.is_empty() {
+    if app.name.is_empty() {
         return;
     }
-    NAME_TEXT.with_str(|name| app.sent_name.set(name));
+    app.sent_name.set(app.name.as_str());
     app.sent_plan = app.plan;
     app.sent_count += 1;
-    NAME_TEXT.clear();
-    MESSAGE_TEXT.clear();
+    app.name.clear();
+    app.message.clear();
 }
 
-fn write_fields(ui: &mut Ui) {
+fn write_fields(ui: &mut Ui, app: &mut App) {
     let label = Style::new().font(16).text_color(ui.theme.text);
     ui.text(label, "Name");
-    ui.text_field(NAME, &NAME_TEXT, "Type your name and press Enter");
+    ui.text_field(NAME, &mut app.name, "Type your name and press Enter");
     ui.text(label, "Message");
     let message = ui.style_text_area(MESSAGE).h(MESSAGE_HEIGHT);
-    ui.text_input(message, &MESSAGE_TEXT, "Anything you want to add");
-    let used = MESSAGE_TEXT.len() as u32;
+    ui.text_input(message, &mut app.message, "Anything you want to add");
+    let used = app.message.len() as u32;
     ui.text(label, (used, " / ", MESSAGE_BYTES as u32, " bytes"));
 }
 
@@ -133,11 +140,14 @@ fn write_summary_row(ui: &mut Ui, label: &str, value: impl TextSource) {
 nak_main!(
     render,
     state: App = App {
+        is_initialized: false,
         plan: 0,
-        newsletter: true,
+        newsletter: false,
         public: false,
         sent_count: 0,
         sent_name: TextBuffer::new(),
         sent_plan: 0,
+        name: TextBuffer::new(),
+        message: TextBuffer::new(),
     }
 );

@@ -20,10 +20,10 @@ use sha2::{Digest, Sha256};
 use crate::layout::CacheAlignedElement;
 use interpreter::Cpu;
 use nak_abi::{
-    EnvelopeError, FRAME_ELEMENTS_OFFSET, FrameContext, MAX_DESCRIPTION_SIZE, MAX_EXT_WORDS,
-    MAX_TITLE_SIZE, NakEnvelope, OS_PAGE_SIZE, PAYLOAD_HASH_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE,
-    SIGNED_PREFIX_SIZE, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, UiElement,
-    parse_nak_envelope,
+    DEFAULT_SCALE_PERMILLE, EnvelopeError, FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN,
+    MAX_DESCRIPTION_SIZE, MAX_EXT_WORDS, MAX_HOST_INPUT_DIVISOR, MAX_TITLE_SIZE, NakEnvelope,
+    OS_PAGE_SIZE, PAYLOAD_HASH_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SIGNED_PREFIX_SIZE,
+    SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, UiElement, parse_nak_envelope,
 };
 
 mod interpreter;
@@ -169,13 +169,14 @@ pub struct RenderFuel {
 /// The first trap is sticky. Every later `run_render` returns it until the shell replaces the instance.
 #[rustfmt::skip]
 pub struct NakInstance {
-    cpu           : Cpu,
-    mem           : MmuSandbox,
+    cpu              : Cpu,
+    mem              : MmuSandbox,
     #[cfg(target_arch = "x86_64")]
-    native        : Option<jit::NativeCode>,
-    is_jit_chosen : bool,
-    fault         : Option<GuestFault>,
-    has_rendered  : bool,
+    native           : Option<jit::NativeCode>,
+    is_jit_chosen    : bool,
+    fault            : Option<GuestFault>,
+    has_rendered     : bool,
+    host_input_bytes : u32,
 }
 
 impl NakInstance {
@@ -188,6 +189,7 @@ impl NakInstance {
             is_jit_chosen: true,
             fault: None,
             has_rendered: false,
+            host_input_bytes: 0,
         })
     }
 
@@ -209,53 +211,75 @@ impl NakInstance {
         self.is_jit_chosen = !self.is_jit_chosen;
     }
 
-    pub fn write_text_input(&mut self, address: u32, text: &str) {
-        let header = (text.len() as u32).to_le_bytes();
-        let bytes_address = address + TEXT_INPUT_HEADER_SIZE as u32;
-        // @INVARIANT Pass 0 of the last frame checked the whole buffer at address inside .data + .bss or the heap, and text fits its capacity
-        self.mem
-            .store(address, header)
-            .and_then(|()| self.mem.store_bytes(bytes_address, text.as_bytes()))
-            .expect("the text fits the buffer Pass 0 checked");
+    /// Pass 0 of the frame reads the input region with the length the Host wrote, never the length the guest leaves in its `FrameContext`.
+    pub fn view(&self) -> GuestArena<'_> {
+        self.mem.view(self.host_input_bytes)
     }
 
-    pub fn view(&self) -> GuestArena<'_> {
-        self.mem.view()
+    /// The most bytes `run_render` takes as the input region of a frame.
+    pub fn calculate_input_budget(&self) -> u32 {
+        let budget = self.mem.layout.frame_arena_size / MAX_HOST_INPUT_DIVISOR;
+        budget & !(HOST_INPUT_ALIGN - 1)
+    }
+
+    /// The guest address right past the Frame Arena, where the input region ends.
+    pub fn calculate_arena_end(&self) -> u32 {
+        let l = self.mem.layout;
+        l.frame_arena_offset + l.frame_arena_size
     }
 
     /// The first call runs under `MAX_FIRST_FRAME_INSTRUCTIONS` and every later call under `MAX_FRAME_INSTRUCTIONS`.
-    pub fn run_render(&mut self, ctx: FrameContext) -> Result<RenderFuel, GuestFault> {
+    /// `input` is the input region, which ends at `calculate_arena_end`, at most `calculate_input_budget` bytes and a multiple of `HOST_INPUT_ALIGN`.
+    pub fn run_render(
+        &mut self,
+        ctx: FrameContext,
+        input: &[u8],
+    ) -> Result<RenderFuel, GuestFault> {
         if let Some(fault) = self.fault {
             cold_path();
             return Err(fault);
         }
         let l = self.mem.layout;
+        let host_input_bytes = input.len() as u32;
+        assert!(
+            host_input_bytes <= self.calculate_input_budget()
+                && host_input_bytes.is_multiple_of(HOST_INPUT_ALIGN),
+            "the input region fits the budget of the Frame Arena"
+        );
         // @SECURITY Only the input fields of the caller pass and the Host's layout fills the section fields, so line 2 and every reserved field reach the guest as 0 and an old FrameContext passed again hands no stale output to a guest that does not write it
         let ctx = FrameContext {
             viewport_w: ctx.viewport_w,
             viewport_h: ctx.viewport_h,
+            scale_permille: DEFAULT_SCALE_PERMILLE,
+            modifiers: ctx.modifiers,
             mouse_x: ctx.mouse_x,
             mouse_y: ctx.mouse_y,
+            input_flags: ctx.input_flags,
             hover_id: ctx.hover_id,
             clicked_id: ctx.clicked_id,
-            timestamp_us: ctx.timestamp_us,
-            scroll_y: ctx.scroll_y,
-            input_flags: ctx.input_flags,
-            buttons: ctx.buttons,
-            typed_len: ctx.typed_len,
-            hover_ids: ctx.hover_ids,
             focused_id: ctx.focused_id,
-            typed: ctx.typed,
+            timestamp_us: ctx.timestamp_us,
             frame_arena_offset: l.frame_arena_offset,
             frame_arena_size: l.frame_arena_size,
             heap_offset: l.heap_offset,
             heap_size: l.heap_size,
+            hover_ids: ctx.hover_ids,
+            events_offset: ctx.events_offset,
+            events_count: ctx.events_count,
+            scancodes_down: ctx.scancodes_down,
+            wall_clock_ms: ctx.wall_clock_ms,
+            host_input_bytes,
             ..FrameContext::default()
         };
         let ctx_bytes = bytemuck::cast::<FrameContext, [u8; size_of::<FrameContext>()]>(ctx);
         self.mem
             .store(l.frame_arena_offset, ctx_bytes)
-            .expect("the FrameContext lies inside the committed Frame Arena");
+            .and_then(|()| {
+                self.mem
+                    .store_bytes(self.calculate_arena_end() - host_input_bytes, input)
+            })
+            .expect("the FrameContext and the input region lie inside the committed Frame Arena");
+        self.host_input_bytes = host_input_bytes;
         let instruction_limit = if self.has_rendered {
             MAX_FRAME_INSTRUCTIONS
         } else {
@@ -343,10 +367,11 @@ impl MmuSandbox {
     }
 
     /// Borrowing the sandbox for the view guarantees the guest is not running while the solver reads.
-    fn view(&self) -> GuestArena<'_> {
+    fn view(&self, host_input_bytes: u32) -> GuestArena<'_> {
         GuestArena {
             base: self.arena_base,
             layout: self.layout,
+            host_input_bytes,
             _mem: PhantomData,
         }
     }
@@ -452,6 +477,7 @@ impl Drop for MmuSandbox {
 pub struct GuestArena<'a> {
     base: NonNull<u8>,
     layout: SectionLayout,
+    host_input_bytes: u32,
     _mem: PhantomData<&'a [u8]>,
 }
 
@@ -470,7 +496,7 @@ impl<'a> GuestArena<'a> {
         }
     }
 
-    /// `ElementsRead::Overlap` when `count` elements and the `frame_bytes_used` tail would overlap in the Frame Arena.
+    /// `ElementsRead::Overlap` when `count` elements, the `frame_bytes_used` tail and the input region would overlap in the Frame Arena.
     /// Otherwise loads each element once from the guest, checks its bytes against `check` in the registers that hold it,
     /// stores it into `out` and hands it there to `visitor`, in order.
     pub fn read_elements<V: ElementVisitor>(
@@ -498,19 +524,26 @@ impl<'a> GuestArena<'a> {
         unsafe { visit_elements(self, first, count, check, out, visitor) }
     }
 
+    /// The bytes at the top of the Frame Arena that Pass 0 reads, the `frame_bytes_used` of the guest and the input region of the
+    /// Host, summed in `u64` and cut to the Frame Arena.
+    pub fn calculate_readable_tail(&self, frame_bytes_used: u32) -> u32 {
+        let tail = (frame_bytes_used as u64) + (self.host_input_bytes as u64);
+        tail.min(self.layout.frame_arena_size as u64) as u32
+    }
+
     /// Replaces `out` with the `count` words at `offset` in a readable section, and leaves it empty and returns
     /// `false` when the table is unaligned, longer than `MAX_EXT_WORDS` or outside the readable sections.
     pub fn read_ext_words(
         &self,
         offset: u32,
         count: u32,
-        frame_bytes_used: u32,
+        readable_tail: u32,
         out: &mut Vec<u32>,
     ) -> bool {
         out.clear();
         let len = count.saturating_mul(size_of::<u32>() as u32);
         let src = ((offset & 3) == 0 && count <= MAX_EXT_WORDS)
-            .then(|| self.find_readable(offset, len, frame_bytes_used))
+            .then(|| self.find_readable(offset, len, readable_tail))
             .flatten();
         let Some(src) = src else {
             cold_path();
@@ -527,17 +560,17 @@ impl<'a> GuestArena<'a> {
     }
 
     /// Appends the `len` bytes at `offset` to `out`. The readable sections are `.rodata`, `.data + .bss`, the last
-    /// `frame_bytes_used` bytes of the Frame Arena, and the heap.
+    /// `readable_tail` bytes of the Frame Arena from `calculate_readable_tail`, and the heap.
     #[inline(always)]
     pub fn append_slice(
         &self,
         offset: u32,
         len: u32,
-        frame_bytes_used: u32,
+        readable_tail: u32,
         max_out: usize,
         out: &mut Vec<u8>,
     ) -> Result<(), AppendError> {
-        let Some(src) = self.find_readable(offset, len, frame_bytes_used) else {
+        let Some(src) = self.find_readable(offset, len, readable_tail) else {
             cold_path();
             return Err(AppendError::InvalidRange);
         };
@@ -582,14 +615,15 @@ impl<'a> GuestArena<'a> {
     fn frame_fits(&self, count: u32, frame_bytes_used: u32) -> bool {
         let used = (FRAME_ELEMENTS_OFFSET as u64)
             + (count as u64) * (size_of::<UiElement>() as u64)
-            + (frame_bytes_used as u64);
+            + (frame_bytes_used as u64)
+            + (self.host_input_bytes as u64);
         used <= self.layout.frame_arena_size as u64
     }
 
     #[inline(always)]
-    fn find_readable(&self, offset: u32, len: u32, frame_bytes_used: u32) -> Option<*const u8> {
+    fn find_readable(&self, offset: u32, len: u32, readable_tail: u32) -> Option<*const u8> {
         let l = &self.layout;
-        let tail = frame_bytes_used.min(l.frame_arena_size);
+        let tail = readable_tail.min(l.frame_arena_size);
         let tail_offset = l.frame_arena_offset + l.frame_arena_size - tail;
         // @SECURITY The Call Stack is excluded. Its bytes are dead once `render()` returns, so a read there could only
         // reach stale or attacker-recycled memory.
@@ -1913,13 +1947,23 @@ impl<'a> GuestArena<'a> {
         Self {
             base: NonNull::from(bytes).cast(),
             layout,
+            host_input_bytes: 0,
             _mem: PhantomData,
+        }
+    }
+
+    /// The view of a frame whose Host wrote an input region of `host_input_bytes`.
+    pub(crate) fn with_host_input_bytes(self, host_input_bytes: u32) -> Self {
+        Self {
+            host_input_bytes,
+            ..self
         }
     }
 
     /// The bytes `append_slice` copies, read in place for a test that compares guest memory.
     pub(crate) fn slice(&self, offset: u32, len: u32, frame_bytes_used: u32) -> Option<&'a [u8]> {
-        let src = self.find_readable(offset, len, frame_bytes_used)?;
+        let readable_tail = self.calculate_readable_tail(frame_bytes_used);
+        let src = self.find_readable(offset, len, readable_tail)?;
         // @SAFETY The range lies inside one committed section and the borrow keeps the guest from running while the slice lives
         Some(unsafe { core::slice::from_raw_parts(src, len as usize) })
     }
@@ -1945,8 +1989,7 @@ mod tests {
     use crate::layout::{ClipRect, LayoutSolver};
     use crate::measure::measure;
     use nak_abi::{
-        ARENA_CODE_OFFSET, CONTAINER_COL, FRAME_HOVER_IDS, FRAME_TYPED_SIZE, GpuPrimitive,
-        PRIM_KIND_GLYPH_GRAY,
+        ARENA_CODE_OFFSET, CONTAINER_COL, FRAME_HOVER_IDS, GpuPrimitive, PRIM_KIND_GLYPH_GRAY,
     };
 
     const MEASURED_SANDBOXES: u64 = 1_000;
@@ -2134,7 +2177,9 @@ mod tests {
 
         let stale: FrameContext = bytemuck::cast([u8::MAX; size_of::<FrameContext>()]);
         assert_eq!(
-            instance.run_render(stale).map(|fuel| fuel.instructions),
+            instance
+                .run_render(stale, &[])
+                .map(|fuel| fuel.instructions),
             Ok(4 + 6 * template_words + 4)
         );
 
@@ -2144,18 +2189,20 @@ mod tests {
             FrameContext {
                 viewport_w: u16::MAX,
                 viewport_h: u16::MAX,
+                scale_permille: DEFAULT_SCALE_PERMILLE,
+                modifiers: u16::MAX,
                 mouse_x: -1,
                 mouse_y: -1,
+                input_flags: u32::MAX,
                 hover_id: u64::MAX,
                 clicked_id: u64::MAX,
-                timestamp_us: u64::MAX,
-                scroll_y: -1,
-                input_flags: u32::MAX,
-                buttons: u32::MAX,
-                typed_len: u32::MAX,
-                hover_ids: [u64::MAX; FRAME_HOVER_IDS],
                 focused_id: u64::MAX,
-                typed: [u8::MAX; FRAME_TYPED_SIZE],
+                timestamp_us: u64::MAX,
+                hover_ids: [u64::MAX; FRAME_HOVER_IDS],
+                events_offset: u32::MAX,
+                events_count: u32::MAX,
+                scancodes_down: [u64::MAX; 4],
+                wall_clock_ms: u64::MAX,
                 frame_arena_offset: l.frame_arena_offset,
                 frame_arena_size: l.frame_arena_size,
                 heap_offset: l.heap_offset,
@@ -2369,8 +2416,8 @@ mod tests {
             pc: ARENA_CODE_OFFSET + 16,
             trap: SandboxTrap::GuestPanic,
         });
-        assert_eq!(instance.run_render(FrameContext::default()), fault);
-        assert_eq!(instance.run_render(FrameContext::default()), fault);
+        assert_eq!(instance.run_render(FrameContext::default(), &[]), fault);
+        assert_eq!(instance.run_render(FrameContext::default(), &[]), fault);
         let runs = instance.view().slice(l.data_offset, 4, 0);
         assert_eq!(runs, Some(&1u32.to_le_bytes()[..]));
     }

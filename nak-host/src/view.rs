@@ -17,6 +17,7 @@ use crate::fetch::{
     FetchedBody, LoadError, LoadResult, LoadTimings, RemoteAddress, WakeProxy, is_nak_address,
     spawn_fetch, spawn_symbol_fetch,
 };
+use crate::input_region::{HostEnvironment, InputQueue, write_input_region};
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult,
     LayoutSolver, TextSelection,
@@ -31,9 +32,9 @@ use crate::text_edit::{TextEdit, TextUnit};
 use nak_abi::{
     FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
     FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, GpuPrimitive, MAX_IMAGE_SIZE, NAK_FILE_SUFFIX,
-    NakHeader, WireRequest, WireResponse,
+    NakHeader, TextSplice, WireRequest, WireResponse,
 };
-use nak_ui::Tone;
+use nak_ui::{TextSpliceInput, Tone};
 
 pub const SLOW_REDRAW_JOBS: u8 = 32;
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
@@ -47,6 +48,7 @@ const AVERAGED_JOBS: f64 = 8.0;
 const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
 const VERIFIED_STATUS: &str = "Verified";
+const SPLICE_HEADER_BYTES: u32 = size_of::<TextSplice>() as u32;
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
 #[rustfmt::skip]
@@ -102,10 +104,12 @@ pub struct InputState {
     /// The hover the guest was last rendered with, `FrameContext::hover_ids` of that frame.
     pub hover_ids        : [u64; FRAME_HOVER_IDS],
     pub input_flags      : u32,
-    pub buttons          : u32,
     pub focused_field    : u64,
     pub selection        : Option<TextSelection>,
     pub field_edit       : Option<FieldEdit>,
+    /// The edit or the Enter of a field the focus left before a `render()` carried it, sent ahead of the field with focus.
+    pub departed_edit    : Option<FieldEdit>,
+    pub queue            : InputQueue,
     pub pending_click    : Option<u64>,
     pub pressed_id       : u64,
 }
@@ -114,6 +118,17 @@ pub struct FieldEdit {
     pub id: u64,
     pub edit: TextEdit,
     pub pending_flags: u32,
+    /// The text the next Pass 0 shows while a long edit goes to the guest in parts, and any other text there means the guest wrote its buffer.
+    expected_text: Option<String>,
+}
+
+impl FieldEdit {
+    /// Whether a long edit was going to the guest in parts and the guest buffer now holds a text other than the part sent.
+    fn has_guest_written(&mut self, text: &str) -> bool {
+        self.expected_text
+            .take()
+            .is_some_and(|expected| expected != text)
+    }
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -137,6 +152,7 @@ pub struct View {
     view_h             : i32,
     solved_hot_index   : Option<u32>,
     solve_cache        : SolveCache,
+    input_bytes        : Vec<u8>,
 }
 
 impl View {
@@ -379,22 +395,57 @@ impl View {
         let field = self.input.field_edit.as_ref();
         self.is_running()
             && (field.map_or(0, |field| field.id) != self.input.focused_field
-                || field.is_some_and(|field| field.pending_flags != 0))
+                || field.is_some_and(|field| field.pending_flags != 0)
+                || self.input.departed_edit.is_some())
+    }
+
+    /// Whether the guest of this View has events waiting that run its next `render()`.
+    pub fn has_unsent_events(&self) -> bool {
+        self.is_running() && self.input.queue.has_waking_events()
+    }
+
+    /// Whether this View runs a guest that takes keys, text and pointer events, which a page of the Host never does.
+    pub fn accepts_guest_input(&self) -> bool {
+        self.get_guest().is_some() && self.is_running()
+    }
+
+    /// Whether a wheel at `mouse_x` and `mouse_y` inside the View reaches the guest, because neither the page nor a focused text area under the pointer can scroll.
+    pub fn passes_wheel_to_guest(&self, mouse_x: i32, mouse_y: i32) -> bool {
+        let hot_id = self.solver.hit_test(mouse_x, mouse_y);
+        let field = self.input.field_edit.as_ref();
+        let has_field = field.is_some_and(|field| field.id == hot_id && field.edit.is_multiline());
+        self.accepts_guest_input() && self.calculate_max_scroll_y() == 0 && !has_field
+    }
+
+    /// Starts the input of a new guest with the environment of the user ahead of any event, for its opening frame.
+    pub fn start_guest_input(&mut self, environment: &HostEnvironment) {
+        if self.get_guest().is_some() {
+            self.input.queue.clear();
+            self.input.queue.push_environment_first(environment);
+        }
     }
 
     /// Gives the focus to the text input `id` of the last frame with all of its text selected, as Tab does, and takes it away when the frame has no such field or the View is not running.
+    /// An edit or an Enter of the field the focus leaves waits for the next `render()`, which carries it ahead of the new field.
     pub fn focus_field(&mut self, id: u64) {
         let is_running = self.is_running();
         let solver = &self.solver;
         let input = solver.find_text_input(id).filter(|_| is_running);
-        self.input.field_edit = input.map(|input| {
+        let new_field = input.map(|input| {
             let text = solver.get_element_text(input.index);
             FieldEdit {
                 id,
                 edit: TextEdit::new(text, input.capacity as usize, input.is_multiline),
                 pending_flags: 0,
+                expected_text: None,
             }
         });
+        let old_field = mem::replace(&mut self.input.field_edit, new_field);
+        // @INVARIANT An edit already waiting for a render keeps its place, so the edit of an older field is never dropped for a newer one
+        if self.input.departed_edit.is_none() {
+            self.input.departed_edit =
+                old_field.filter(|field| field.pending_flags != 0 && field.id != id && is_running);
+        }
     }
 
     /// Puts the caret of the field with focus after its last character with nothing selected, so text typed after a `request_focus` of the guest goes to the end of the field.
@@ -544,7 +595,7 @@ impl View {
         };
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         let InstanceState::Ready {
-            mut instance,
+            instance,
             spare_frame,
         } = mem::replace(
             &mut guest.instance,
@@ -557,20 +608,56 @@ impl View {
         else {
             unreachable!("a View hands out one job at a time");
         };
-        if let Some(field) = &mut self.input.field_edit {
-            if field.pending_flags & FRAME_INPUT_TEXT_EDITED != 0
-                && let Some(input) = self.solver.find_text_input(field.id)
-            {
-                instance.write_text_input(input.address, field.edit.get_text());
+        let budget = instance.calculate_input_budget();
+        let max_inserted = budget.saturating_sub(SPLICE_HEADER_BYTES) as usize;
+        let input = &mut self.input;
+        context.focused_id = input.field_edit.as_ref().map_or(0, |field| field.id);
+        let sent_field = match input.departed_edit.as_mut() {
+            Some(departed) => Some(departed),
+            None => input.field_edit.as_mut(),
+        };
+        // @INVARIANT The TEXT_EDITED and TEXT_SUBMITTED bits go out only with a splice, so a guest never reads an event as one
+        let splice = sent_field.and_then(|field| {
+            let splice = build_text_splice(field, &self.solver, max_inserted);
+            if splice.is_none() {
+                field.pending_flags = 0;
+            } else if field.expected_text.is_some() {
+                context.input_flags |= FRAME_INPUT_TEXT_EDITED;
+            } else {
+                context.input_flags |= mem::take(&mut field.pending_flags);
             }
-            context.focused_id = field.id;
-            context.input_flags |= mem::take(&mut field.pending_flags);
+            splice
+        });
+        let sent_field = input.departed_edit.as_ref().or(input.field_edit.as_ref());
+        let splice_input = splice.zip(sent_field).map(|(splice, field)| {
+            let start = splice.start as usize;
+            TextSpliceInput {
+                splice,
+                inserted: &field.edit.get_text()[start..start + splice.inserted_len as usize],
+            }
+        });
+        let mut input_bytes = mem::take(&mut self.input_bytes);
+        write_input_region(
+            splice_input.as_ref(),
+            &mut input.queue,
+            budget,
+            instance.calculate_arena_end(),
+            &mut context,
+            &mut input_bytes,
+        );
+        if input
+            .departed_edit
+            .as_ref()
+            .is_some_and(|field| field.expected_text.is_none())
+        {
+            input.departed_edit = None;
         }
-        self.input.focused_field = context.focused_id;
+        input.focused_field = context.focused_id;
         Some(RenderJob {
             ticket,
             instance,
             context,
+            input: input_bytes,
             frame: spare_frame,
             result: Ok(RenderFuel::default()),
             pass0: Ok(()),
@@ -692,6 +779,7 @@ impl View {
             instance: job.instance,
             spare_frame: job.frame,
         };
+        self.input_bytes = job.input;
         self.sync_field_edit();
     }
 
@@ -1063,6 +1151,7 @@ impl View {
             view_h: 0,
             solved_hot_index: None,
             solve_cache: SolveCache::default(),
+            input_bytes: Vec::new(),
         }
     }
 
@@ -1123,20 +1212,29 @@ impl View {
     }
 
     // @INVARIANT A View that stopped running and a field the guest dropped from its frame lose the focus, and a text the guest wrote into its buffer replaces the copy
-    // @SECURITY A text typed after the job left stays, cut to the capacity of the new frame, so the next dispatch never writes past the buffer that frame checked
+    // @INVARIANT A text typed after the job left stays, cut to the capacity of the new frame, so the next splice never reaches past the buffer that frame checked
     fn sync_field_edit(&mut self) {
         let is_running = self.is_running();
         let solver = &self.solver;
         let field = self.input.field_edit.take().filter(|_| is_running);
         self.input.field_edit = field.and_then(|mut field| {
             let input = solver.find_text_input(field.id)?;
-            let text = solver.get_element_text(input.index);
+            let text = solver.get_frame_text(input.index);
+            if field.has_guest_written(text) {
+                field.pending_flags &= !FRAME_INPUT_TEXT_EDITED;
+            }
             let keeps_text = field.pending_flags & FRAME_INPUT_TEXT_EDITED != 0;
             let capacity = input.capacity as usize;
             field
                 .edit
                 .sync(text, capacity, input.is_multiline, keeps_text);
             Some(field)
+        });
+        let departed = self.input.departed_edit.take().filter(|_| is_running);
+        self.input.departed_edit = departed.filter(|field| {
+            solver.find_text_input(field.id).is_some_and(|input| {
+                field.expected_text.as_deref() == Some(solver.get_frame_text(input.index))
+            })
         });
     }
 
@@ -1324,6 +1422,7 @@ pub struct RenderJob {
     ticket   : u64,
     instance : Box<NakInstance>,
     context  : FrameContext,
+    input    : Vec<u8>,
     frame    : CapturedFrame,
     result   : Result<RenderFuel, GuestFault>,
     pass0    : Result<(), LayoutError>,
@@ -1339,7 +1438,7 @@ impl RenderJob {
 
     pub fn run(&mut self) {
         let started = Instant::now();
-        self.result = self.instance.run_render(self.context);
+        self.result = self.instance.run_render(self.context, &self.input);
         self.guest_us = calculate_elapsed_us(started);
         if self.result.is_ok() {
             let pass0_started = Instant::now();
@@ -1528,6 +1627,62 @@ fn record_host_frame(timings: &mut FrameTimings, started: Instant) {
     timings.pass0_us = 0.0;
 }
 
+// The bytes the two texts share at the start and the end decide the splice, the start backed and the end moved forward to
+// character boundaries. A field of one line whose Pass 0 dropped line breaks gets the whole text, because the length of its
+// guest buffer is not the length of its text then. An insertion past `max_inserted` goes in part, and the field keeps the text
+// the next Pass 0 shows.
+fn build_text_splice(
+    field: &mut FieldEdit,
+    solver: &LayoutSolver,
+    max_inserted: usize,
+) -> Option<TextSplice> {
+    if field.pending_flags == 0 {
+        return None;
+    }
+    let input = solver.find_text_input(field.id)?;
+    let old = solver.get_frame_text(input.index);
+    let new = field.edit.get_text();
+    let base_len = input.guest_len;
+    let [start, old_end, new_end] = if field.pending_flags & FRAME_INPUT_TEXT_EDITED == 0 {
+        [0; 3]
+    } else if (old.len() as u32) < base_len {
+        [0, base_len as usize, new.len()]
+    } else {
+        let shared = old.len().min(new.len());
+        let mut prefix = (old.bytes().zip(new.bytes()))
+            .take_while(|(old_byte, new_byte)| old_byte == new_byte)
+            .count();
+        while !old.is_char_boundary(prefix) {
+            prefix -= 1;
+        }
+        let mut suffix = (old.bytes().rev().zip(new.bytes().rev()))
+            .take(shared - prefix)
+            .take_while(|(old_byte, new_byte)| old_byte == new_byte)
+            .count();
+        while !old.is_char_boundary(old.len() - suffix) {
+            suffix -= 1;
+        }
+        [prefix, old.len() - suffix, new.len() - suffix]
+    };
+    let inserted = &new[start..new_end];
+    let cut = inserted.floor_char_boundary(max_inserted);
+    field.expected_text = (cut < inserted.len()).then(|| {
+        let kept_after = if (old.len() as u32) < base_len {
+            ""
+        } else {
+            &old[old_end..]
+        };
+        [&old[..start], &inserted[..cut], kept_after].concat()
+    });
+    Some(TextSplice {
+        field_id: field.id,
+        base_len,
+        start: start as u32,
+        removed: (old_end - start) as u32,
+        inserted_len: cut as u32,
+    })
+}
+
 fn update_after_render(state: &ViewState, result: Result<RenderFuel, GuestFault>) -> ViewState {
     match (state, result) {
         (_, Err(fault)) => ViewState::Failed(ViewError::Guest(fault)),
@@ -1544,6 +1699,20 @@ fn update_after_render(state: &ViewState, result: Result<RenderFuel, GuestFault>
         }
         (state, Ok(_)) => state.clone(),
     }
+}
+
+/// An event of the input region of the last frame of a guest with the text it points at, as a test reads it back.
+#[cfg(test)]
+pub(crate) struct SentEvent {
+    pub(crate) event: nak_abi::InputEvent,
+    pub(crate) text: String,
+}
+
+/// The `TextSplice` of the input region of the last frame of a guest with the text it inserts, as a test reads it back.
+#[cfg(test)]
+pub(crate) struct SentSplice {
+    pub(crate) splice: TextSplice,
+    pub(crate) inserted: String,
 }
 
 #[cfg(test)]

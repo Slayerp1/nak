@@ -1,58 +1,44 @@
 #![forbid(unsafe_code)]
 
-use std::mem;
 use std::time::{Duration, Instant};
 
-use winit::event::{MouseButton, MouseScrollDelta};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::event::MouseScrollDelta;
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
 use nak_abi::{
-    FRAME_BUTTON_BACKWARD, FRAME_BUTTON_ENTER, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD,
-    FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
-    FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
-    FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
-    FRAME_BUTTON_YES, FRAME_TYPED_SIZE,
+    HID_KEY_0, HID_KEY_1, HID_KEY_2, HID_KEY_3, HID_KEY_4, HID_KEY_5, HID_KEY_6, HID_KEY_7,
+    HID_KEY_8, HID_KEY_9, HID_KEY_A, HID_KEY_ALT_LEFT, HID_KEY_ALT_RIGHT, HID_KEY_ARROW_DOWN,
+    HID_KEY_ARROW_LEFT, HID_KEY_ARROW_RIGHT, HID_KEY_ARROW_UP, HID_KEY_B, HID_KEY_BACKQUOTE,
+    HID_KEY_BACKSLASH, HID_KEY_BACKSPACE, HID_KEY_BRACKET_LEFT, HID_KEY_BRACKET_RIGHT, HID_KEY_C,
+    HID_KEY_CAPS_LOCK, HID_KEY_COMMA, HID_KEY_CONTEXT_MENU, HID_KEY_CONTROL_LEFT,
+    HID_KEY_CONTROL_RIGHT, HID_KEY_CONVERT, HID_KEY_D, HID_KEY_DELETE, HID_KEY_E, HID_KEY_END,
+    HID_KEY_ENTER, HID_KEY_EQUAL, HID_KEY_ESCAPE, HID_KEY_F, HID_KEY_F1, HID_KEY_F2, HID_KEY_F3,
+    HID_KEY_F4, HID_KEY_F5, HID_KEY_F6, HID_KEY_F7, HID_KEY_F8, HID_KEY_F9, HID_KEY_F10,
+    HID_KEY_F11, HID_KEY_F12, HID_KEY_F13, HID_KEY_F14, HID_KEY_F15, HID_KEY_F16, HID_KEY_F17,
+    HID_KEY_F18, HID_KEY_F19, HID_KEY_F20, HID_KEY_F21, HID_KEY_F22, HID_KEY_F23, HID_KEY_F24,
+    HID_KEY_G, HID_KEY_H, HID_KEY_HOME, HID_KEY_I, HID_KEY_INSERT, HID_KEY_INTL_BACKSLASH,
+    HID_KEY_INTL_RO, HID_KEY_INTL_YEN, HID_KEY_J, HID_KEY_K, HID_KEY_KANA_MODE, HID_KEY_L,
+    HID_KEY_LANG1, HID_KEY_LANG2, HID_KEY_M, HID_KEY_MINUS, HID_KEY_N, HID_KEY_NON_CONVERT,
+    HID_KEY_NUM_LOCK, HID_KEY_NUMPAD_0, HID_KEY_NUMPAD_1, HID_KEY_NUMPAD_2, HID_KEY_NUMPAD_3,
+    HID_KEY_NUMPAD_4, HID_KEY_NUMPAD_5, HID_KEY_NUMPAD_6, HID_KEY_NUMPAD_7, HID_KEY_NUMPAD_8,
+    HID_KEY_NUMPAD_9, HID_KEY_NUMPAD_ADD, HID_KEY_NUMPAD_COMMA, HID_KEY_NUMPAD_DECIMAL,
+    HID_KEY_NUMPAD_DIVIDE, HID_KEY_NUMPAD_ENTER, HID_KEY_NUMPAD_EQUAL, HID_KEY_NUMPAD_MULTIPLY,
+    HID_KEY_NUMPAD_SUBTRACT, HID_KEY_O, HID_KEY_P, HID_KEY_PAGE_DOWN, HID_KEY_PAGE_UP,
+    HID_KEY_PAUSE, HID_KEY_PERIOD, HID_KEY_PRINT_SCREEN, HID_KEY_Q, HID_KEY_QUOTE, HID_KEY_R,
+    HID_KEY_S, HID_KEY_SCROLL_LOCK, HID_KEY_SEMICOLON, HID_KEY_SHIFT_LEFT, HID_KEY_SHIFT_RIGHT,
+    HID_KEY_SLASH, HID_KEY_SPACE, HID_KEY_SUPER_LEFT, HID_KEY_SUPER_RIGHT, HID_KEY_T, HID_KEY_TAB,
+    HID_KEY_U, HID_KEY_V, HID_KEY_W, HID_KEY_X, HID_KEY_Y, HID_KEY_Z, KEY_NAMED_BIT, MOD_ALT,
+    MOD_CTRL, MOD_SHIFT, MOD_SUPER, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL, WheelEvent,
 };
 
 const ESCAPE_HOLD: Duration = Duration::from_millis(600);
-// KeyCode names the physical key, so W A S D stay on the same keys under a Greek or an AZERTY layout
-#[rustfmt::skip]
-const BUTTON_INPUTS: [ButtonInput; 21] = [
-    ButtonInput::key(KeyCode::KeyW,         FRAME_BUTTON_FORWARD),
-    ButtonInput::key(KeyCode::ArrowUp,      FRAME_BUTTON_FORWARD),
-    ButtonInput::key(KeyCode::KeyS,         FRAME_BUTTON_BACKWARD),
-    ButtonInput::key(KeyCode::ArrowDown,    FRAME_BUTTON_BACKWARD),
-    ButtonInput::key(KeyCode::KeyA,         FRAME_BUTTON_STRAFE_LEFT),
-    ButtonInput::key(KeyCode::KeyD,         FRAME_BUTTON_STRAFE_RIGHT),
-    ButtonInput::key(KeyCode::ArrowLeft,    FRAME_BUTTON_TURN_LEFT),
-    ButtonInput::key(KeyCode::ArrowRight,   FRAME_BUTTON_TURN_RIGHT),
-    ButtonInput::key(KeyCode::Space,        FRAME_BUTTON_FIRE),
-    ButtonInput::key(KeyCode::KeyE,         FRAME_BUTTON_USE),
-    ButtonInput::key(KeyCode::ShiftLeft,    FRAME_BUTTON_RUN),
-    ButtonInput::key(KeyCode::ShiftRight,   FRAME_BUTTON_RUN),
-    ButtonInput::key(KeyCode::KeyQ,         FRAME_BUTTON_PREVIOUS_WEAPON),
-    ButtonInput::key(KeyCode::KeyR,         FRAME_BUTTON_NEXT_WEAPON),
-    ButtonInput::key(KeyCode::Enter,        FRAME_BUTTON_ENTER),
-    ButtonInput::key(KeyCode::Escape,       FRAME_BUTTON_MENU),
-    ButtonInput::key(KeyCode::Tab,          FRAME_BUTTON_MAP),
-    ButtonInput::key(KeyCode::KeyY,         FRAME_BUTTON_YES),
-    ButtonInput::key(KeyCode::Backspace,    FRAME_BUTTON_MENU_BACK),
-    ButtonInput::click(MouseButton::Left,   FRAME_BUTTON_FIRE),
-    ButtonInput::click(MouseButton::Right,  FRAME_BUTTON_USE),
-];
-const _: () = assert!(BUTTON_INPUTS.len() <= u32::BITS as usize);
+const SUBPX_PER_UNIT: f64 = 16.0;
 
-#[rustfmt::skip]
 pub(super) struct Capture {
-    pub(super) view_index      : usize,
-    pub(super) escape_deadline : Option<Instant>,
-    pub(super) hidden_pointer  : [i16; 2],
-    held_inputs                : u32,
-    motion                     : [f64; 2],
-    wheel_remainder            : f32,
-    pending_notches            : i32,
-    is_wheel_lit               : bool,
-    typed                      : String,
+    pub(super) view_index: usize,
+    pub(super) escape_deadline: Option<Instant>,
+    pub(super) hidden_pointer: [i16; 2],
+    motion_remainder: [f64; 2],
 }
 
 impl Capture {
@@ -61,157 +47,253 @@ impl Capture {
             view_index,
             escape_deadline: None,
             hidden_pointer,
-            held_inputs: 0,
-            motion: [0.0; 2],
-            wheel_remainder: 0.0,
-            pending_notches: 0,
-            is_wheel_lit: false,
-            typed: String::new(),
+            motion_remainder: [0.0; 2],
         }
     }
 
-    pub(super) fn apply_key(
-        &mut self,
-        key: PhysicalKey,
-        is_pressed: bool,
-        is_repeat: bool,
-    ) -> bool {
-        let PhysicalKey::Code(code) = key else {
-            return false;
-        };
-        if is_repeat {
-            return false;
-        }
-        if code == KeyCode::Escape {
+    /// Starts the hold of Escape that ends the capture on a first press, and stops it on the release.
+    pub(super) fn apply_escape_key(&mut self, key: PhysicalKey, is_pressed: bool, is_repeat: bool) {
+        if key == PhysicalKey::Code(KeyCode::Escape) && !is_repeat {
             self.escape_deadline = is_pressed.then(|| Instant::now() + ESCAPE_HOLD);
         }
-        self.update_held_input(InputSource::Key(code), is_pressed)
     }
 
-    pub(super) fn record_text(&mut self, text: &str) -> bool {
-        let queued = self.typed.len();
-        self.typed
-            .extend(text.chars().filter(|ch| !ch.is_control()));
-        self.typed.len() != queued
-    }
-
-    pub(super) fn apply_mouse_button(&mut self, button: MouseButton, is_pressed: bool) -> bool {
-        self.update_held_input(InputSource::Click(button), is_pressed)
-    }
-
-    pub(super) fn record_motion(&mut self, delta_x: f64, delta_y: f64) -> bool {
-        let had_motion = self.has_motion();
-        self.motion[0] += delta_x;
-        self.motion[1] += delta_y;
-        !had_motion && self.has_motion()
-    }
-
-    pub(super) fn record_wheel(&mut self, delta: MouseScrollDelta, notch_px: f32) -> bool {
-        self.wheel_remainder += match delta {
-            MouseScrollDelta::LineDelta(_, notches) => notches,
-            MouseScrollDelta::PixelDelta(position) => position.y as f32 / notch_px,
-        };
-        let notches = self.wheel_remainder.trunc();
-        self.wheel_remainder -= notches;
-        self.pending_notches = self.pending_notches.saturating_sub(notches as i32);
-        notches != 0.0
-    }
-
-    pub(super) fn has_motion(&self) -> bool {
-        self.motion.iter().any(|axis| axis.abs() >= 1.0)
-    }
-
-    pub(super) fn has_pending_wheel(&self) -> bool {
-        self.pending_notches != 0 || self.is_wheel_lit
-    }
-
-    pub(super) fn has_typed_text(&self) -> bool {
-        !self.typed.is_empty()
-    }
-
-    pub(super) fn copy_typed_text(&self, typed: &mut [u8; FRAME_TYPED_SIZE]) -> u32 {
-        let len = self.typed.floor_char_boundary(FRAME_TYPED_SIZE);
-        typed[..len].copy_from_slice(&self.typed.as_bytes()[..len]);
-        len as u32
-    }
-
-    pub(super) fn calculate_frame_motion(&self) -> [i16; 2] {
-        self.motion
-            .map(|axis| axis.trunc().clamp(i16::MIN.into(), i16::MAX.into()) as i16)
-    }
-
-    pub(super) fn calculate_buttons(&self) -> u32 {
-        BUTTON_INPUTS
-            .iter()
-            .enumerate()
-            .filter(|&(slot, _)| self.held_inputs & 1 << slot != 0)
-            .fold(self.calculate_wheel_button(), |buttons, (_, input)| {
-                buttons | input.button
-            })
-    }
-
-    // A notch reaches the guest as one render with its button lit and the next with it dark, so a guest that reads the edges of the mask sees two notches in a row as two presses
-    pub(super) fn finish_render(&mut self) {
-        self.motion = self.motion.map(f64::fract);
-        self.typed
-            .drain(..self.typed.floor_char_boundary(FRAME_TYPED_SIZE));
-        self.is_wheel_lit = !self.is_wheel_lit && self.pending_notches != 0;
-        if self.is_wheel_lit {
-            self.pending_notches -= self.pending_notches.signum();
-        }
-    }
-
-    fn calculate_wheel_button(&self) -> u32 {
-        if self.is_wheel_lit {
-            return 0;
-        }
-        match self.pending_notches.signum() {
-            1 => FRAME_BUTTON_NEXT_WEAPON,
-            -1 => FRAME_BUTTON_PREVIOUS_WEAPON,
-            _ => 0,
-        }
-    }
-
-    fn update_held_input(&mut self, source: InputSource, is_pressed: bool) -> bool {
-        let Some(slot) = BUTTON_INPUTS
-            .iter()
-            .position(|input| input.source == source)
-        else {
-            return false;
-        };
-        let bit = 1 << slot;
-        let held_inputs = if is_pressed {
-            self.held_inputs | bit
-        } else {
-            self.held_inputs & !bit
-        };
-        mem::replace(&mut self.held_inputs, held_inputs) != held_inputs
+    /// The motion of the mouse in whole sixteenths of a count, with the fraction left kept for the next motion.
+    pub(super) fn take_motion(&mut self, delta_x: f64, delta_y: f64) -> [i32; 2] {
+        let delta = [delta_x, delta_y];
+        [0, 1].map(|axis| {
+            let subpx = self.motion_remainder[axis] + delta[axis] * SUBPX_PER_UNIT;
+            let whole = subpx.trunc();
+            self.motion_remainder[axis] = subpx - whole;
+            whole.clamp(i32::MIN.into(), i32::MAX.into()) as i32
+        })
     }
 }
 
-struct ButtonInput {
-    source: InputSource,
-    button: u32,
+/// The USB HID usage of the place of `key` on the keyboard, or `None` for a key the table leaves out.
+pub(super) fn find_hid_scancode(key: PhysicalKey) -> Option<u8> {
+    let PhysicalKey::Code(code) = key else {
+        return None;
+    };
+    Some(match code {
+        KeyCode::KeyA => HID_KEY_A,
+        KeyCode::KeyB => HID_KEY_B,
+        KeyCode::KeyC => HID_KEY_C,
+        KeyCode::KeyD => HID_KEY_D,
+        KeyCode::KeyE => HID_KEY_E,
+        KeyCode::KeyF => HID_KEY_F,
+        KeyCode::KeyG => HID_KEY_G,
+        KeyCode::KeyH => HID_KEY_H,
+        KeyCode::KeyI => HID_KEY_I,
+        KeyCode::KeyJ => HID_KEY_J,
+        KeyCode::KeyK => HID_KEY_K,
+        KeyCode::KeyL => HID_KEY_L,
+        KeyCode::KeyM => HID_KEY_M,
+        KeyCode::KeyN => HID_KEY_N,
+        KeyCode::KeyO => HID_KEY_O,
+        KeyCode::KeyP => HID_KEY_P,
+        KeyCode::KeyQ => HID_KEY_Q,
+        KeyCode::KeyR => HID_KEY_R,
+        KeyCode::KeyS => HID_KEY_S,
+        KeyCode::KeyT => HID_KEY_T,
+        KeyCode::KeyU => HID_KEY_U,
+        KeyCode::KeyV => HID_KEY_V,
+        KeyCode::KeyW => HID_KEY_W,
+        KeyCode::KeyX => HID_KEY_X,
+        KeyCode::KeyY => HID_KEY_Y,
+        KeyCode::KeyZ => HID_KEY_Z,
+        KeyCode::Digit0 => HID_KEY_0,
+        KeyCode::Digit1 => HID_KEY_1,
+        KeyCode::Digit2 => HID_KEY_2,
+        KeyCode::Digit3 => HID_KEY_3,
+        KeyCode::Digit4 => HID_KEY_4,
+        KeyCode::Digit5 => HID_KEY_5,
+        KeyCode::Digit6 => HID_KEY_6,
+        KeyCode::Digit7 => HID_KEY_7,
+        KeyCode::Digit8 => HID_KEY_8,
+        KeyCode::Digit9 => HID_KEY_9,
+        KeyCode::Enter => HID_KEY_ENTER,
+        KeyCode::Escape => HID_KEY_ESCAPE,
+        KeyCode::Backspace => HID_KEY_BACKSPACE,
+        KeyCode::Tab => HID_KEY_TAB,
+        KeyCode::Space => HID_KEY_SPACE,
+        KeyCode::Minus => HID_KEY_MINUS,
+        KeyCode::Equal => HID_KEY_EQUAL,
+        KeyCode::BracketLeft => HID_KEY_BRACKET_LEFT,
+        KeyCode::BracketRight => HID_KEY_BRACKET_RIGHT,
+        KeyCode::Backslash => HID_KEY_BACKSLASH,
+        KeyCode::Semicolon => HID_KEY_SEMICOLON,
+        KeyCode::Quote => HID_KEY_QUOTE,
+        KeyCode::Backquote => HID_KEY_BACKQUOTE,
+        KeyCode::Comma => HID_KEY_COMMA,
+        KeyCode::Period => HID_KEY_PERIOD,
+        KeyCode::Slash => HID_KEY_SLASH,
+        KeyCode::CapsLock => HID_KEY_CAPS_LOCK,
+        KeyCode::PrintScreen => HID_KEY_PRINT_SCREEN,
+        KeyCode::ScrollLock => HID_KEY_SCROLL_LOCK,
+        KeyCode::Pause => HID_KEY_PAUSE,
+        KeyCode::Insert => HID_KEY_INSERT,
+        KeyCode::Home => HID_KEY_HOME,
+        KeyCode::PageUp => HID_KEY_PAGE_UP,
+        KeyCode::Delete => HID_KEY_DELETE,
+        KeyCode::End => HID_KEY_END,
+        KeyCode::PageDown => HID_KEY_PAGE_DOWN,
+        KeyCode::ArrowRight => HID_KEY_ARROW_RIGHT,
+        KeyCode::ArrowLeft => HID_KEY_ARROW_LEFT,
+        KeyCode::ArrowDown => HID_KEY_ARROW_DOWN,
+        KeyCode::ArrowUp => HID_KEY_ARROW_UP,
+        KeyCode::NumLock => HID_KEY_NUM_LOCK,
+        KeyCode::NumpadDivide => HID_KEY_NUMPAD_DIVIDE,
+        KeyCode::NumpadMultiply => HID_KEY_NUMPAD_MULTIPLY,
+        KeyCode::NumpadSubtract => HID_KEY_NUMPAD_SUBTRACT,
+        KeyCode::NumpadAdd => HID_KEY_NUMPAD_ADD,
+        KeyCode::NumpadEnter => HID_KEY_NUMPAD_ENTER,
+        KeyCode::NumpadDecimal => HID_KEY_NUMPAD_DECIMAL,
+        KeyCode::IntlBackslash => HID_KEY_INTL_BACKSLASH,
+        KeyCode::ContextMenu => HID_KEY_CONTEXT_MENU,
+        KeyCode::NumpadEqual => HID_KEY_NUMPAD_EQUAL,
+        KeyCode::NumpadComma => HID_KEY_NUMPAD_COMMA,
+        KeyCode::IntlRo => HID_KEY_INTL_RO,
+        KeyCode::KanaMode => HID_KEY_KANA_MODE,
+        KeyCode::IntlYen => HID_KEY_INTL_YEN,
+        KeyCode::Convert => HID_KEY_CONVERT,
+        KeyCode::NonConvert => HID_KEY_NON_CONVERT,
+        KeyCode::Lang1 => HID_KEY_LANG1,
+        KeyCode::Lang2 => HID_KEY_LANG2,
+        KeyCode::ControlLeft => HID_KEY_CONTROL_LEFT,
+        KeyCode::ShiftLeft => HID_KEY_SHIFT_LEFT,
+        KeyCode::AltLeft => HID_KEY_ALT_LEFT,
+        KeyCode::SuperLeft => HID_KEY_SUPER_LEFT,
+        KeyCode::ControlRight => HID_KEY_CONTROL_RIGHT,
+        KeyCode::ShiftRight => HID_KEY_SHIFT_RIGHT,
+        KeyCode::AltRight => HID_KEY_ALT_RIGHT,
+        KeyCode::SuperRight => HID_KEY_SUPER_RIGHT,
+        KeyCode::Numpad0 => HID_KEY_NUMPAD_0,
+        KeyCode::Numpad1 => HID_KEY_NUMPAD_1,
+        KeyCode::Numpad2 => HID_KEY_NUMPAD_2,
+        KeyCode::Numpad3 => HID_KEY_NUMPAD_3,
+        KeyCode::Numpad4 => HID_KEY_NUMPAD_4,
+        KeyCode::Numpad5 => HID_KEY_NUMPAD_5,
+        KeyCode::Numpad6 => HID_KEY_NUMPAD_6,
+        KeyCode::Numpad7 => HID_KEY_NUMPAD_7,
+        KeyCode::Numpad8 => HID_KEY_NUMPAD_8,
+        KeyCode::Numpad9 => HID_KEY_NUMPAD_9,
+        KeyCode::F1 => HID_KEY_F1,
+        KeyCode::F2 => HID_KEY_F2,
+        KeyCode::F3 => HID_KEY_F3,
+        KeyCode::F4 => HID_KEY_F4,
+        KeyCode::F5 => HID_KEY_F5,
+        KeyCode::F6 => HID_KEY_F6,
+        KeyCode::F7 => HID_KEY_F7,
+        KeyCode::F8 => HID_KEY_F8,
+        KeyCode::F9 => HID_KEY_F9,
+        KeyCode::F10 => HID_KEY_F10,
+        KeyCode::F11 => HID_KEY_F11,
+        KeyCode::F12 => HID_KEY_F12,
+        KeyCode::F13 => HID_KEY_F13,
+        KeyCode::F14 => HID_KEY_F14,
+        KeyCode::F15 => HID_KEY_F15,
+        KeyCode::F16 => HID_KEY_F16,
+        KeyCode::F17 => HID_KEY_F17,
+        KeyCode::F18 => HID_KEY_F18,
+        KeyCode::F19 => HID_KEY_F19,
+        KeyCode::F20 => HID_KEY_F20,
+        KeyCode::F21 => HID_KEY_F21,
+        KeyCode::F22 => HID_KEY_F22,
+        KeyCode::F23 => HID_KEY_F23,
+        KeyCode::F24 => HID_KEY_F24,
+        _ => return None,
+    })
 }
 
-impl ButtonInput {
-    const fn key(code: KeyCode, button: u32) -> Self {
-        Self {
-            source: InputSource::Key(code),
-            button,
+/// The `KeyEvent::logical_key` of `key` in the layout of the keyboard.
+pub(super) fn calculate_logical_key(key: &Key) -> u32 {
+    match key {
+        Key::Named(named) => {
+            find_named_hid_usage(*named).map_or(0, |usage| KEY_NAMED_BIT | u32::from(usage))
         }
-    }
-
-    const fn click(mouse_button: MouseButton, button: u32) -> Self {
-        Self {
-            source: InputSource::Click(mouse_button),
-            button,
+        Key::Character(text) => {
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(character), None) => character.into(),
+                _ => 0,
+            }
         }
+        _ => 0,
     }
 }
 
-#[derive(PartialEq)]
-enum InputSource {
-    Key(KeyCode),
-    Click(MouseButton),
+pub(super) fn calculate_modifiers(modifiers: ModifiersState) -> u16 {
+    [
+        (modifiers.shift_key(), MOD_SHIFT),
+        (modifiers.control_key(), MOD_CTRL),
+        (modifiers.alt_key(), MOD_ALT),
+        (modifiers.super_key(), MOD_SUPER),
+    ]
+    .iter()
+    .filter(|(is_held, _)| *is_held)
+    .fold(0, |bits, (_, bit)| bits | bit)
+}
+
+// winit moves the content right and down for a positive delta, which scrolls toward the start of the page, so the signs turn
+pub(super) fn calculate_wheel(delta: MouseScrollDelta) -> WheelEvent {
+    let (unit, [x, y]) = match delta {
+        MouseScrollDelta::LineDelta(x, y) => (WHEEL_UNIT_LINE, [f64::from(x), f64::from(y)]),
+        MouseScrollDelta::PixelDelta(position) => (WHEEL_UNIT_PIXEL, [position.x, position.y]),
+    };
+    let [dx_subpx, dy_subpx] = [x, y].map(|axis| {
+        (-axis * SUBPX_PER_UNIT)
+            .round()
+            .clamp(i32::MIN.into(), i32::MAX.into()) as i32
+    });
+    WheelEvent {
+        dx_subpx,
+        dy_subpx,
+        unit,
+        ..WheelEvent::default()
+    }
+}
+
+fn find_named_hid_usage(key: NamedKey) -> Option<u8> {
+    Some(match key {
+        NamedKey::Enter => HID_KEY_ENTER,
+        NamedKey::Tab => HID_KEY_TAB,
+        NamedKey::Escape => HID_KEY_ESCAPE,
+        NamedKey::Backspace => HID_KEY_BACKSPACE,
+        NamedKey::Delete => HID_KEY_DELETE,
+        NamedKey::Space => HID_KEY_SPACE,
+        NamedKey::ArrowUp => HID_KEY_ARROW_UP,
+        NamedKey::ArrowDown => HID_KEY_ARROW_DOWN,
+        NamedKey::ArrowLeft => HID_KEY_ARROW_LEFT,
+        NamedKey::ArrowRight => HID_KEY_ARROW_RIGHT,
+        NamedKey::Home => HID_KEY_HOME,
+        NamedKey::End => HID_KEY_END,
+        NamedKey::PageUp => HID_KEY_PAGE_UP,
+        NamedKey::PageDown => HID_KEY_PAGE_DOWN,
+        NamedKey::F1 => HID_KEY_F1,
+        NamedKey::F2 => HID_KEY_F2,
+        NamedKey::F3 => HID_KEY_F3,
+        NamedKey::F4 => HID_KEY_F4,
+        NamedKey::F5 => HID_KEY_F5,
+        NamedKey::F6 => HID_KEY_F6,
+        NamedKey::F7 => HID_KEY_F7,
+        NamedKey::F8 => HID_KEY_F8,
+        NamedKey::F9 => HID_KEY_F9,
+        NamedKey::F10 => HID_KEY_F10,
+        NamedKey::F11 => HID_KEY_F11,
+        NamedKey::F12 => HID_KEY_F12,
+        NamedKey::F13 => HID_KEY_F13,
+        NamedKey::F14 => HID_KEY_F14,
+        NamedKey::F15 => HID_KEY_F15,
+        NamedKey::F16 => HID_KEY_F16,
+        NamedKey::F17 => HID_KEY_F17,
+        NamedKey::F18 => HID_KEY_F18,
+        NamedKey::F19 => HID_KEY_F19,
+        NamedKey::F20 => HID_KEY_F20,
+        NamedKey::F21 => HID_KEY_F21,
+        NamedKey::F22 => HID_KEY_F22,
+        NamedKey::F23 => HID_KEY_F23,
+        NamedKey::F24 => HID_KEY_F24,
+        _ => return None,
+    })
 }

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 
 use crate::atlas::BakedAtlas;
+use crate::input_region::{InputQueue, write_input_region};
 use crate::layout::{ClipRect, LayoutSolver};
 use crate::os::startup::StartupTimer;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
@@ -14,8 +15,11 @@ use crate::sandbox::test_support::{TEST_KEY, read_doom_image, signed_image, test
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::text_edit::TextEdit;
 use crate::view::{FrameTimings, GuestAddress, View};
-use nak_abi::{FRAME_ELEMENTS_OFFSET, FrameContext, GpuPrimitive, UiElement};
-use nak_ui::item_id;
+use nak_abi::{
+    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FrameContext, GpuPrimitive, TextSplice,
+    UiElement,
+};
+use nak_ui::{TextSpliceInput, item_id};
 
 const SAMPLES_VARIABLE: &str = "NAK_MEASURE_SAMPLES";
 const PASTED_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789\n";
@@ -126,9 +130,59 @@ fn build_view_context() -> FrameContext {
 
 fn render_guest(instance: &mut NakInstance) -> u32 {
     instance
-        .run_render(build_view_context())
+        .run_render(build_view_context(), &[])
         .expect("the guest renders inside its fuel")
         .instructions
+}
+
+// Sends `text` to the text input `id` as the View does, in splices that fit the input region of each frame, the first one
+// replacing the whole buffer, with the render and the Pass 0 of every frame
+fn send_text_in_splices(
+    instance: &mut NakInstance,
+    solver: &mut LayoutSolver,
+    id: u64,
+    text: &str,
+) {
+    let budget = instance.calculate_input_budget();
+    let max_inserted = (budget - size_of::<TextSplice>() as u32) as usize;
+    let mut input = Vec::new();
+    let mut sent = 0;
+    loop {
+        let field = solver.find_text_input(id).unwrap();
+        let rest = &text[sent..];
+        let cut = rest.floor_char_boundary(max_inserted);
+        let splice = TextSpliceInput {
+            splice: TextSplice {
+                field_id: id,
+                base_len: field.guest_len,
+                start: sent as u32,
+                removed: if sent == 0 { field.guest_len } else { 0 },
+                inserted_len: cut as u32,
+            },
+            inserted: &rest[..cut],
+        };
+        let mut context = FrameContext {
+            input_flags: FRAME_INPUT_TEXT_EDITED,
+            focused_id: id,
+            ..build_view_context()
+        };
+        let arena_end = instance.calculate_arena_end();
+        let mut queue = InputQueue::default();
+        write_input_region(
+            Some(&splice),
+            &mut queue,
+            budget,
+            arena_end,
+            &mut context,
+            &mut input,
+        );
+        instance.run_render(context, &input).unwrap();
+        solver.capture_and_validate_pass0(&instance.view()).unwrap();
+        sent += cut;
+        if sent == text.len() {
+            return;
+        }
+    }
 }
 
 fn capture_dashboard() -> CapturedDashboard {
@@ -390,7 +444,7 @@ fn measure_paste_into_a_text_area() {
         clicked_id: nak_ui::item_id("section", 1),
         ..build_view_context()
     };
-    instance.run_render(controls).unwrap();
+    instance.run_render(controls, &[]).unwrap();
     let mut solver = LayoutSolver::new();
     solver.capture_and_validate_pass0(&instance.view()).unwrap();
     let notes = solver.find_text_input(nak_ui::id("notes")).unwrap();
@@ -402,8 +456,8 @@ fn measure_paste_into_a_text_area() {
         edit.paste(&text);
         bytes
     });
-    measure("write of a text area into guest memory", "byte", || {
-        instance.write_text_input(notes.address, edit.get_text());
+    measure("splice of a text area into guest memory", "byte", || {
+        send_text_in_splices(&mut instance, &mut solver, notes.id, edit.get_text());
         bytes
     });
     render_guest(&mut instance);

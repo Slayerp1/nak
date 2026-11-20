@@ -9,7 +9,7 @@
 //! Whenever the page needs a new frame, the Host calls `render` with a fresh `Ui` builder and the
 //! frame's `FrameContext`, and `render` emits the whole page from scratch.
 //! Persistent app state lives in a struct held by `nak_main!` and passed to `render` as `&mut App`,
-//! while `TextBuffer` values for text inputs live in `static` items.
+//! the `TextBuffer` of every text input included.
 //!
 //! See `nak_ui` for the layout model, styles, element ids, and built-in components, and
 //! `guests/README.md` for building, signing, serving, and running the `guests/hello` example below.
@@ -18,7 +18,6 @@
 #![no_std]
 #![deny(missing_docs)]
 
-use core::cell::{Cell, UnsafeCell};
 use core::fmt;
 use core::mem::offset_of;
 use core::ptr;
@@ -29,25 +28,49 @@ use nak_abi::{
     FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS,
     TEXT_INPUT_HEADER_SIZE, UiElement, count_ext_record_words,
 };
-use nak_ui::{ElementSink, TextPart, U32_DIGITS, find_ext_idx};
+use nak_ui::{ElementSink, TextPart, TextSpliceInput, U32_DIGITS, find_ext_idx};
 
 pub use nak_abi::{
-    DEFAULT_FRAME_ARENA_SIZE, DEFAULT_HEAP_SIZE, DEFAULT_STACK_SIZE, DISABLED_ID,
-    FRAME_BUTTON_BACKWARD, FRAME_BUTTON_ENTER, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD,
-    FRAME_BUTTON_MAP, FRAME_BUTTON_MENU, FRAME_BUTTON_MENU_BACK, FRAME_BUTTON_NEXT_WEAPON,
-    FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_RUN, FRAME_BUTTON_STRAFE_LEFT,
-    FRAME_BUTTON_STRAFE_RIGHT, FRAME_BUTTON_TURN_LEFT, FRAME_BUTTON_TURN_RIGHT, FRAME_BUTTON_USE,
-    FRAME_BUTTON_YES, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED,
-    FRAME_INPUT_TEXT_SUBMITTED, FRAME_TYPED_SIZE, FrameContext, ICON_CHECK, ICON_CLOSE,
+    DEFAULT_FRAME_ARENA_SIZE, DEFAULT_HEAP_SIZE, DEFAULT_STACK_SIZE, DISABLED_ID, ENV_DARK,
+    ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION, EVENT_ENVIRONMENT, EVENT_KEY_DOWN, EVENT_KEY_UP,
+    EVENT_POINTER, EVENT_TEXT_COMMITTED, EVENT_WHEEL, EnvironmentEvent, FRAME_HOVER_IDS,
+    FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext,
+    HID_KEY_0, HID_KEY_1, HID_KEY_2, HID_KEY_3, HID_KEY_4, HID_KEY_5, HID_KEY_6, HID_KEY_7,
+    HID_KEY_8, HID_KEY_9, HID_KEY_A, HID_KEY_ALT_LEFT, HID_KEY_ALT_RIGHT, HID_KEY_ARROW_DOWN,
+    HID_KEY_ARROW_LEFT, HID_KEY_ARROW_RIGHT, HID_KEY_ARROW_UP, HID_KEY_B, HID_KEY_BACKQUOTE,
+    HID_KEY_BACKSLASH, HID_KEY_BACKSPACE, HID_KEY_BRACKET_LEFT, HID_KEY_BRACKET_RIGHT, HID_KEY_C,
+    HID_KEY_CAPS_LOCK, HID_KEY_COMMA, HID_KEY_CONTEXT_MENU, HID_KEY_CONTROL_LEFT,
+    HID_KEY_CONTROL_RIGHT, HID_KEY_CONVERT, HID_KEY_D, HID_KEY_DELETE, HID_KEY_E, HID_KEY_END,
+    HID_KEY_ENTER, HID_KEY_EQUAL, HID_KEY_ESCAPE, HID_KEY_F, HID_KEY_F1, HID_KEY_F2, HID_KEY_F3,
+    HID_KEY_F4, HID_KEY_F5, HID_KEY_F6, HID_KEY_F7, HID_KEY_F8, HID_KEY_F9, HID_KEY_F10,
+    HID_KEY_F11, HID_KEY_F12, HID_KEY_F13, HID_KEY_F14, HID_KEY_F15, HID_KEY_F16, HID_KEY_F17,
+    HID_KEY_F18, HID_KEY_F19, HID_KEY_F20, HID_KEY_F21, HID_KEY_F22, HID_KEY_F23, HID_KEY_F24,
+    HID_KEY_G, HID_KEY_H, HID_KEY_HOME, HID_KEY_I, HID_KEY_INSERT, HID_KEY_INTL_BACKSLASH,
+    HID_KEY_INTL_RO, HID_KEY_INTL_YEN, HID_KEY_J, HID_KEY_K, HID_KEY_KANA_MODE, HID_KEY_L,
+    HID_KEY_LANG1, HID_KEY_LANG2, HID_KEY_M, HID_KEY_MINUS, HID_KEY_N, HID_KEY_NON_CONVERT,
+    HID_KEY_NUM_LOCK, HID_KEY_NUMPAD_0, HID_KEY_NUMPAD_1, HID_KEY_NUMPAD_2, HID_KEY_NUMPAD_3,
+    HID_KEY_NUMPAD_4, HID_KEY_NUMPAD_5, HID_KEY_NUMPAD_6, HID_KEY_NUMPAD_7, HID_KEY_NUMPAD_8,
+    HID_KEY_NUMPAD_9, HID_KEY_NUMPAD_ADD, HID_KEY_NUMPAD_COMMA, HID_KEY_NUMPAD_DECIMAL,
+    HID_KEY_NUMPAD_DIVIDE, HID_KEY_NUMPAD_ENTER, HID_KEY_NUMPAD_EQUAL, HID_KEY_NUMPAD_MULTIPLY,
+    HID_KEY_NUMPAD_SUBTRACT, HID_KEY_O, HID_KEY_P, HID_KEY_PAGE_DOWN, HID_KEY_PAGE_UP,
+    HID_KEY_PAUSE, HID_KEY_PERIOD, HID_KEY_PRINT_SCREEN, HID_KEY_Q, HID_KEY_QUOTE, HID_KEY_R,
+    HID_KEY_S, HID_KEY_SCROLL_LOCK, HID_KEY_SEMICOLON, HID_KEY_SHIFT_LEFT, HID_KEY_SHIFT_RIGHT,
+    HID_KEY_SLASH, HID_KEY_SPACE, HID_KEY_SUPER_LEFT, HID_KEY_SUPER_RIGHT, HID_KEY_T, HID_KEY_TAB,
+    HID_KEY_U, HID_KEY_V, HID_KEY_W, HID_KEY_X, HID_KEY_Y, HID_KEY_Z, ICON_CHECK, ICON_CLOSE,
     ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
-    ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, MAX_FRAME_ARENA_SIZE, MAX_HEAP_SIZE, MAX_STACK_SIZE,
-    TextBufferRef,
+    ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, InputEvent, KEY_NAMED_BIT, KeyEvent,
+    MAX_FRAME_ARENA_SIZE, MAX_HEAP_SIZE, MAX_STACK_SIZE, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
+    POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_ENTER, POINTER_ACTION_LEAVE,
+    POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_BACK, POINTER_BUTTON_FORWARD,
+    POINTER_BUTTON_MIDDLE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, POINTER_KIND_MOUSE,
+    POINTER_KIND_PEN, POINTER_KIND_TOUCH, PointerEvent, TextCommittedEvent, TextSplice,
+    WHEEL_UNIT_LINE, WHEEL_UNIT_PAGE, WHEEL_UNIT_PIXEL, WheelEvent,
 };
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, CHECKBOX_SIZE,
     CHOICE_GROUP_SPACING, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, Response, Style,
-    TOGGLE_HEIGHT, TOGGLE_WIDTH, TextSource, Theme, Tone, Variant, blend_opaque, child_id,
-    clicked_item, icon_text, id, item_id, premultiply, with_alpha,
+    TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInputBuffer, TextSource, Theme, Tone, Variant, blend_opaque,
+    child_id, clicked_item, icon_text, id, item_id, premultiply, with_alpha,
 };
 
 #[doc(hidden)]
@@ -66,6 +89,8 @@ const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 static HEAP_OFFSET: AtomicU32 = AtomicU32::new(0);
 static HEAP_SIZE: AtomicU32 = AtomicU32::new(0);
 static HEAP_USED: AtomicU32 = AtomicU32::new(0);
+static FRAME_GEN: AtomicU32 = AtomicU32::new(0);
+static TEXT_SPLICE_OFFSET: AtomicU32 = AtomicU32::new(0);
 
 /// Guest UI builder backed by the Frame Arena (`nak_ui::Ui<ArenaSink>`).
 /// Because the Host reads `text` slices after `render()` returns, build stack or temporary strings
@@ -256,6 +281,25 @@ impl ElementSink for ArenaSink {
         *self = sink;
         ext_idx
     }
+
+    fn read_text_splice(&self) -> Option<TextSpliceInput<'_>> {
+        let offset = TEXT_SPLICE_OFFSET.load(Ordering::Relaxed);
+        if offset == 0 {
+            return None;
+        }
+        // @SAFETY run_frame stores the address of the TextSplice at the 8-byte aligned start of the input region, which the
+        // Host wrote before render() and the guest never writes
+        let splice = unsafe { locate(offset).cast::<nak_abi::TextSplice>().read() };
+        let bytes_offset = offset + size_of::<nak_abi::TextSplice>() as u32;
+        // @SAFETY the inserted_len bytes after the TextSplice lie inside the input region and hold valid UTF-8 from the Host
+        let inserted = unsafe {
+            core::str::from_utf8_unchecked(core::slice::from_raw_parts(
+                locate(bytes_offset),
+                splice.inserted_len as usize,
+            ))
+        };
+        Some(TextSpliceInput { splice, inserted })
+    }
 }
 
 impl ArenaSink {
@@ -389,61 +433,52 @@ impl ArenaSink {
     }
 }
 
-/// Fixed-capacity UTF-8 text input buffer (`u32` byte length followed by `N` bytes) edited in
-/// place by the Host between `render()` calls.
-/// Pass `&'static TextBuffer<N>` to `Ui::text_field`, `Ui::text_area`, or `Ui::text_input`, and
-/// inspect its current text with `with_str`.
-/// The Host caps user edits at `N` bytes on a UTF-8 character boundary.
+/// Fixed-capacity UTF-8 text buffer of a text input, a `u32` byte length followed by `N` bytes, kept in the `App`.
+/// Pass `&mut app.buffer` to `Ui::text_field`, `Ui::text_area` or `Ui::text_input`, which puts the edit of the user into it, and
+/// read its text with `as_str`. A `set` or a `clear` of the guest in the same frame wins over the edit of the user.
+/// A buffer of more than a few bytes keeps the `App` it lives in all zeros at the start, because one field with another value
+/// puts the whole `App` into the `.data` of the `.nak`.
 #[repr(C, align(4))]
 pub struct TextBuffer<const N: usize> {
-    len: Cell<u32>,
-    bytes: UnsafeCell<[u8; N]>,
-    is_borrowed: Cell<bool>,
+    len: u32,
+    bytes: [u8; N],
+    wrote_gen: u32,
 }
 
-// @SAFETY a guest runs on one thread, and the Host writes the buffer only between two calls of render()
-unsafe impl<const N: usize> Sync for TextBuffer<N> {}
-
 impl<const N: usize> TextBuffer<N> {
-    /// Creates an empty `N`-byte buffer (`N == 0` fails to compile), usable in `static` items and
-    /// `const` array initializers.
+    /// Creates an empty `N`-byte buffer (`N == 0` fails to compile), usable in a `const` initializer of the `App`.
     pub const fn new() -> Self {
         const {
             assert!(N > 0 && N <= u32::MAX as usize);
             assert!(offset_of!(Self, bytes) == TEXT_INPUT_HEADER_SIZE);
         }
         Self {
-            len: Cell::new(0),
-            bytes: UnsafeCell::new([0; N]),
-            is_borrowed: Cell::new(false),
+            len: 0,
+            bytes: [0; N],
+            wrote_gen: 0,
         }
     }
 
-    /// Creates an `N`-byte buffer initialized with `text` (`text.len() > N` fails to compile).
-    /// Non-empty `static` buffers are placed in `.data` and add `N` bytes to the `.nak` image, so
-    /// large arrays that start mostly empty belong in `.bss` via `new` and `set`.
+    /// Creates an `N`-byte buffer holding `text` (`text.len() > N` fails to compile), which puts the `App` into `.data`.
     pub const fn from_text(text: &str) -> Self {
         let source = text.as_bytes();
         assert!(
             source.len() <= N,
             "the text of a TextBuffer is longer than N bytes"
         );
-        let mut bytes = [0; N];
+        let mut buffer = Self::new();
         let mut index = 0;
         while index < source.len() {
-            bytes[index] = source[index];
+            buffer.bytes[index] = source[index];
             index += 1;
         }
-        Self {
-            len: Cell::new(source.len() as u32),
-            bytes: UnsafeCell::new(bytes),
-            ..Self::new()
-        }
+        buffer.len = source.len() as u32;
+        buffer
     }
 
     /// Current UTF-8 byte length of the buffer.
     pub fn len(&self) -> usize {
-        (self.len.get() as usize).min(N)
+        (self.len as usize).min(N)
     }
 
     /// Returns `true` when the buffer is empty.
@@ -451,59 +486,77 @@ impl<const N: usize> TextBuffer<N> {
         self.len() == 0
     }
 
-    /// Borrows the buffer's UTF-8 text for the duration of `read` and returns its result.
-    /// Re-entrant `set` or `clear` on this buffer panics while other buffers remain free to mutate.
-    /// `Ui::text` records the current byte address and length without copying, so mutating this
-    /// buffer later in the same frame overwrites the displayed bytes at the old length (and fails
-    /// Pass 0 with `InvalidUtf8` if the old length splits a multi-byte character such as Greek
-    /// after ASCII). Use `Ui::text_copy` when mutating the buffer later in the same frame.
-    pub fn with_str<R>(&self, read: impl FnOnce(&str) -> R) -> R {
-        let was_borrowed = self.is_borrowed.replace(true);
-        // @SAFETY set panics while is_borrowed is set, and the Host writes only between render()
-        // calls, so nothing mutates the bytes while read holds them
-        let bytes: &[u8; N] = unsafe { &*self.bytes.get() };
-        // @SAFETY both the Host and set truncate on a UTF-8 character boundary with len <= N
-        let text = unsafe { core::str::from_utf8_unchecked(&bytes[..self.len()]) };
-        let result = read(text);
-        self.is_borrowed.set(was_borrowed);
-        result
+    /// The text of the buffer. `Ui::text` writes its address and length with no copy, so a change of the buffer later in the
+    /// same frame shows in that element too, and `Ui::text_copy` keeps the text of the moment.
+    pub fn as_str(&self) -> &str {
+        // @SAFETY set and apply_splice keep the first len bytes valid UTF-8 cut on a character boundary, and nothing else
+        // writes them
+        unsafe { core::str::from_utf8_unchecked(&self.bytes[..self.len()]) }
     }
 
-    /// Clears the buffer, panicking if called inside `with_str` on the same buffer.
-    pub fn clear(&self) {
+    /// Clears the buffer.
+    pub fn clear(&mut self) {
         self.set("");
     }
 
-    /// Replaces the buffer contents with `text`, truncated to the last UTF-8 character boundary
-    /// within `N` bytes. Panics if called inside `with_str` on the same buffer.
-    pub fn set(&self, text: &str) {
-        assert!(
-            !self.is_borrowed.get(),
-            "a TextBuffer changed inside its with_str"
-        );
+    /// Replaces the text of the buffer with `text`, cut to the last UTF-8 character boundary within `N` bytes.
+    pub fn set(&mut self, text: &str) {
         let len = text.floor_char_boundary(N);
-        // @SAFETY with_str is not running, so no reference into the bytes is alive
-        let bytes: &mut [u8; N] = unsafe { &mut *self.bytes.get() };
-        bytes[..len].copy_from_slice(&text.as_bytes()[..len]);
-        self.len.set(len as u32);
+        self.bytes[..len].copy_from_slice(&text.as_bytes()[..len]);
+        self.len = len as u32;
+        self.wrote_gen = FRAME_GEN.load(Ordering::Relaxed);
+    }
+
+    fn apply_splice_in_frame(
+        &mut self,
+        splice: &nak_abi::TextSplice,
+        inserted: &str,
+        frame_gen: u32,
+    ) {
+        if self.wrote_gen == frame_gen || self.len != splice.base_len {
+            return;
+        }
+        let len = self.len();
+        let text = self.as_str();
+        let start = splice.start as usize;
+        let end = start.saturating_add(splice.removed as usize);
+        let fits = end <= len
+            && text.is_char_boundary(start)
+            && text.is_char_boundary(end)
+            && len - (end - start) + inserted.len() <= N;
+        if !fits {
+            return;
+        }
+        let inserted_end = start + inserted.len();
+        self.bytes.copy_within(end..len, inserted_end);
+        self.bytes[start..inserted_end].copy_from_slice(inserted.as_bytes());
+        self.len = (len - (end - start) + inserted.len()) as u32;
+        self.wrote_gen = frame_gen;
     }
 }
 
-impl<const N: usize> From<&'static TextBuffer<N>> for TextBufferRef {
-    fn from(buffer: &'static TextBuffer<N>) -> Self {
-        let address = ptr::from_ref(buffer).addr() as u32;
-        // @SAFETY TextBuffer is a 4-byte aligned header of N bytes with len <= N. The 'static
-        // bound is load-bearing even for .bss or .heap state because the Host writes edited UTF-8
-        // bytes to this raw address before the next render(), so a shorter borrow inside an App
-        // enum or Option would let safe Rust overwrite that variant later in render() and have the
-        // Host clobber a function pointer or bool
-        unsafe { TextBufferRef::from_raw(address, N as u32, buffer.len() as u32) }
+impl<const N: usize> TextInputBuffer for TextBuffer<N> {
+    fn address(&self) -> u32 {
+        ptr::from_ref(self).addr() as u32
+    }
+
+    fn capacity(&self) -> u32 {
+        N as u32
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn apply_splice(&mut self, splice: &nak_abi::TextSplice, inserted: &str) {
+        self.apply_splice_in_frame(splice, inserted, FRAME_GEN.load(Ordering::Relaxed));
     }
 }
 
 impl<const N: usize> TextSource for &TextBuffer<N> {
     fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
-        self.with_str(|text| text.is_empty() || sink.write_text(element, text))
+        let text = self.as_str();
+        text.is_empty() || sink.write_text(element, text)
     }
 }
 
@@ -522,10 +575,19 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
     let frame = unsafe { &*ctx };
     HEAP_OFFSET.store(frame.heap_offset, Ordering::Relaxed);
     HEAP_SIZE.store(frame.heap_size, Ordering::Relaxed);
-    let arena_end = frame.frame_arena_offset + frame.frame_arena_size;
+    let frame_gen = match FRAME_GEN.load(Ordering::Relaxed).wrapping_add(1) {
+        0 => 1,
+        frame_gen => frame_gen,
+    };
+    FRAME_GEN.store(frame_gen, Ordering::Relaxed);
+    let usable_end = frame.calculate_input_base();
+    let has_splice = frame.input_flags & (FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED)
+        != 0
+        && frame.host_input_bytes as usize >= size_of::<nak_abi::TextSplice>();
+    TEXT_SPLICE_OFFSET.store(if has_splice { usable_end } else { 0 }, Ordering::Relaxed);
     let sink = ArenaSink {
         low: frame.frame_arena_offset + FRAME_ELEMENTS_OFFSET,
-        high: arena_end,
+        high: usable_end,
         ext_start: 0,
         ext_len: 0,
         ext_capacity: 0,
@@ -561,7 +623,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
     unsafe {
         (*ctx).output_flags = output_flags;
         (*ctx).element_count = element_count;
-        (*ctx).frame_bytes_used = arena_end - sink.high;
+        (*ctx).frame_bytes_used = usable_end - sink.high;
         (*ctx).redraw_at_us = redraw_at_us;
         (*ctx).ext_offset = sink.ext_start;
         (*ctx).ext_count = sink.ext_len;
@@ -603,14 +665,34 @@ pub fn heap_alloc_slice<T: Copy>(len: usize, fill: T) -> Option<&'static mut [T]
     Some(unsafe { core::slice::from_raw_parts_mut(start, len) })
 }
 
-/// UTF-8 text typed since the previous `render()` while the View holds input capture
-/// (`FrameContext::typed`, up to `FRAME_TYPED_SIZE` bytes).
-/// Empty when the View does not hold capture, where text input widgets are edited directly by the
-/// Host.
-pub fn typed_text(frame: &FrameContext) -> &str {
-    let len = (frame.typed_len as usize).min(FRAME_TYPED_SIZE);
-    // @SAFETY the Host writes whole characters of a str into typed
-    unsafe { core::str::from_utf8_unchecked(&frame.typed[..len]) }
+/// The events of the input region of `frame`, oldest first.
+pub fn read_events(frame: &FrameContext) -> &[InputEvent] {
+    if frame.events_count == 0 {
+        return &[];
+    }
+    // @SAFETY the Host wrote events_count 4-byte aligned events at events_offset inside the input region, which the guest
+    // never writes and which lives until render() returns
+    unsafe {
+        core::slice::from_raw_parts(
+            locate(frame.events_offset).cast::<InputEvent>(),
+            frame.events_count as usize,
+        )
+    }
+}
+
+/// The UTF-8 text at `offset` of the input region of `frame`, the `text_offset` and `text_len` of a `TextCommittedEvent` or the
+/// `locale_offset` and `locale_len` of an `EnvironmentEvent`, or an empty text for a range outside the input region. It lives
+/// until `render` returns, so `Ui::text` takes it with no copy.
+pub fn read_input_text(frame: &FrameContext, offset: u32, len: u32) -> &str {
+    let input_base = frame.calculate_input_base();
+    let arena_end = frame.frame_arena_offset + frame.frame_arena_size;
+    if len == 0 || offset < input_base || len > arena_end - offset {
+        return "";
+    }
+    // @SAFETY the range lies inside the input region, where the Host points every text of an event at whole characters of UTF-8
+    unsafe {
+        core::str::from_utf8_unchecked(core::slice::from_raw_parts(locate(offset), len as usize))
+    }
 }
 
 #[doc(hidden)]
@@ -631,10 +713,8 @@ pub const fn calculate_app_id(name: &str) -> [u8; 16] {
 /// `nak_main!(render)` registers `fn(&mut Ui, &FrameContext)`. Passing a state type and constant
 /// initializer after `render` holds one instance across frames and passes `&mut App` as the third
 /// argument to `render` (see `guests/README.md` for examples).
-/// Non-zero initializers place the entire `App` symbol into `.data` in the `.nak` image, so keep
-/// large zeroed arrays in a separate `static` or allocate them with `heap_alloc_slice`. Text
-/// input `TextBuffer` values must live in `static` items because the Host edits them between
-/// frames, whereas display-only `TextBuffer` values may live inside `App`.
+/// Non-zero initializers place the entire `App` symbol into `.data` in the `.nak` image, so an `App`
+/// with a large `TextBuffer` or array starts all zeros and sets its other values in the first frame.
 /// Optional trailing region overrides accept `stack_size` (default 256 KB, max 4 MB),
 /// `frame_arena_size` (default 1 MB, max 16 MB), `heap_size` (default 1 MB, max 64 MB), and
 /// `app_version` (default 1), with memory sizes rounded up to 16 KB pages by `nak-pack`.
@@ -714,6 +794,8 @@ mod tests {
 
     const EARLIEST_REDRAW_US: u64 = 5_000;
     const LATER_REDRAW_US: u64 = 9_000;
+    const WRITTEN_FRAME: u32 = 5;
+    const NEXT_FRAME: u32 = 6;
 
     // Catches a redraw time that loses to a later one or to a 0 asked in the same frame, or that
     // never reaches the FrameContext the Host reads.
@@ -731,5 +813,30 @@ mod tests {
             });
         }
         assert_eq!(ctx.redraw_at_us, EARLIEST_REDRAW_US);
+    }
+
+    // Catches a splice applied to a buffer that changed under it, one cut inside a character or past the capacity, one applied
+    // twice in a frame, and one that wins over a write of the guest earlier in the same frame.
+    #[test]
+    fn a_splice_goes_into_the_buffer_it_was_made_for_once_per_frame() {
+        let splice = |base_len, start, removed, inserted: &str| nak_abi::TextSplice {
+            field_id: 1,
+            base_len,
+            start,
+            removed,
+            inserted_len: inserted.len() as u32,
+        };
+        let mut buffer = TextBuffer::<8>::from_text("aβc");
+        buffer.apply_splice_in_frame(&splice(3, 1, 2, "x"), "x", NEXT_FRAME);
+        buffer.apply_splice_in_frame(&splice(4, 2, 1, "x"), "x", NEXT_FRAME);
+        buffer.apply_splice_in_frame(&splice(4, 1, 2, "1234567"), "1234567", NEXT_FRAME);
+        assert_eq!(buffer.as_str(), "aβc");
+        buffer.wrote_gen = WRITTEN_FRAME;
+        buffer.apply_splice_in_frame(&splice(4, 1, 2, "x"), "x", WRITTEN_FRAME);
+        assert_eq!(buffer.as_str(), "aβc");
+        buffer.apply_splice_in_frame(&splice(4, 1, 2, "xy"), "xy", NEXT_FRAME);
+        assert_eq!(buffer.as_str(), "axyc");
+        buffer.apply_splice_in_frame(&splice(4, 4, 0, "z"), "z", NEXT_FRAME);
+        assert_eq!(buffer.as_str(), "axyc");
     }
 }

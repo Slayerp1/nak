@@ -62,7 +62,7 @@ use nak_abi::{
     LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT,
     LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS,
     PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX,
-    ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextBufferRef,
+    ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice,
     UiElement, count_ext_record_words, count_ext_words_before,
 };
 
@@ -180,7 +180,8 @@ pub struct Ui<S> {
     hover_ids            : [u64; FRAME_HOVER_IDS],
     clicked_id           : u64,
     focused_id           : u64,
-    input_flags          : u32,
+    splice_field_id      : u64,
+    splice_flags         : u32,
     requested_focus      : u64,
     component_paints     : [u32; COMPONENT_PAINTS],
     painted_theme        : &'static Theme,
@@ -191,6 +192,13 @@ impl<S: ElementSink> Ui<S> {
     pub fn new(sink: S, frame: &FrameContext) -> Self {
         let clear_disabled = |id| if id == DISABLED_ID { 0 } else { id };
         let theme = &Theme::MOCHA;
+        let splice = sink.read_text_splice();
+        let splice_field_id = splice.as_ref().map_or(0, |input| input.splice.field_id);
+        let splice_flags = if splice.is_some() {
+            frame.input_flags & (FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED)
+        } else {
+            0
+        };
         Self {
             theme,
             sink,
@@ -204,7 +212,8 @@ impl<S: ElementSink> Ui<S> {
             hover_ids: frame.hover_ids.map(clear_disabled),
             clicked_id: clear_disabled(frame.clicked_id),
             focused_id: clear_disabled(frame.focused_id),
-            input_flags: frame.input_flags,
+            splice_field_id,
+            splice_flags,
             requested_focus: 0,
             component_paints: [0; COMPONENT_PAINTS],
             painted_theme: theme,
@@ -379,7 +388,7 @@ impl<S: ElementSink> Ui<S> {
     pub fn text_field(
         &mut self,
         id: u64,
-        buffer: impl Into<TextBufferRef>,
+        buffer: &mut impl TextInputBuffer,
         placeholder: &str,
     ) -> Response {
         self.text_input(self.style_text_field(id), buffer, placeholder)
@@ -390,24 +399,31 @@ impl<S: ElementSink> Ui<S> {
     pub fn text_area(
         &mut self,
         id: u64,
-        buffer: impl Into<TextBufferRef>,
+        buffer: &mut impl TextInputBuffer,
         placeholder: &str,
     ) -> Response {
         self.text_input(self.style_text_area(id), buffer, placeholder)
     }
 
-    /// Writes a text input over `buffer` with a style from `style_text_field` or `style_text_area`, which the Host edits between two frames, with `placeholder` shown while the buffer is empty and the field has no focus.
+    /// Writes a text input over `buffer` with a style from `style_text_field` or `style_text_area`, with `placeholder` shown while the buffer is empty and the field has no focus.
+    /// The edit the user made since the previous `render()` goes into `buffer` first, unless the guest wrote `buffer` earlier in this frame, and a write after the call wins over it.
     /// The field needs an `id` other than 0 and `DISABLED_ID` that no other field of the frame has. The Host refuses a frame that breaks this, so a text input has no disabled form.
-    /// In a guest `buffer` is a `&'static TextBuffer` of `nak_sdk`. A buffer outside `.data`, `.bss` and the heap fails the frame with `InvalidTextInput`.
+    /// In a guest `buffer` is a `TextBuffer` of `nak_sdk` inside the `App`. A buffer outside `.data`, `.bss` and the heap fails the frame with `InvalidTextInput`.
     /// A style without `wrap` keeps the text on one line, and the Host drops the line breaks of its buffer from what it draws.
-    /// The `Response` reports the focus of the field, an edit by the Host and an Enter since the previous `render()`.
+    /// The `Response` reports the focus of the field, an edit by the user and an Enter since the previous `render()`.
     pub fn text_input(
         &mut self,
         style: impl IntoStyle,
-        buffer: impl Into<TextBufferRef>,
+        buffer: &mut impl TextInputBuffer,
         placeholder: &str,
     ) -> Response {
-        self.write_text_input(style, buffer.into(), placeholder)
+        self.write_text_input(style, buffer, placeholder)
+    }
+
+    /// Puts the edit the user made in the field `id` since the previous `render()` into `buffer`, for a guest that reads the
+    /// text before it writes the field. The field written later in the frame then leaves `buffer` as this call left it.
+    pub fn sync_text(&self, id: u64, buffer: &mut impl TextInputBuffer) {
+        self.apply_text_splice(id, buffer);
     }
 
     /// Writes a text input that holds a copy of `text` in the frame, for the Host and its sink. A guest writes `text_field`.
@@ -642,12 +658,11 @@ impl<S: ElementSink> Ui<S> {
     /// It reads the input the frame started with, so it answers the same at the top of `render`, before the element is written, as `ui.respond(FIELD).submitted` does for a text field.
     #[inline]
     pub fn respond(&self, id: u64) -> Response {
-        let focused = id != 0 && id == self.focused_id;
+        let is_spliced = id == self.splice_field_id;
         Response {
-            clicked: id != 0 && id == self.clicked_id,
-            focused,
-            edited: focused && self.input_flags & FRAME_INPUT_TEXT_EDITED != 0,
-            submitted: focused && self.input_flags & FRAME_INPUT_TEXT_SUBMITTED != 0,
+            edited: is_spliced & (self.splice_flags & FRAME_INPUT_TEXT_EDITED != 0),
+            submitted: is_spliced & (self.splice_flags & FRAME_INPUT_TEXT_SUBMITTED != 0),
+            ..self.respond_to_press(id)
         }
     }
 
@@ -691,7 +706,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// A guest asks in every frame it wants the keys and the mouse, and a click inside its View then sends them to it.
-    /// The Host then locks and hides the pointer and sends the keys as `FrameContext::buttons`, the mouse motion as `mouse_x` and `mouse_y`, and the text as `typed`, until Escape is held for 600 ms or the window loses the focus.
+    /// The Host then locks and hides the pointer and sends every key, the text and the mouse motion as events, until Escape is held for 600 ms or the window loses the focus.
     pub fn request_capture(&mut self) {
         self.capture_requested = true;
     }
@@ -866,10 +881,11 @@ impl<S: ElementSink> Ui<S> {
     fn write_text_input(
         &mut self,
         style: impl IntoStyle,
-        buffer: TextBufferRef,
+        buffer: &mut impl TextInputBuffer,
         placeholder: &str,
     ) -> Response {
         let mut style = style.into_style(self).text_input_leaf();
+        self.apply_text_splice(style.element.id, buffer);
         style.element.text_offset = buffer.address();
         style.element.text_len = buffer.capacity();
         let shows_placeholder = buffer.is_empty() && style.element.id != self.focused_id;
@@ -880,11 +896,22 @@ impl<S: ElementSink> Ui<S> {
         if style.element.layout_flags & LAYOUT_TEXT_WRAP == 0 {
             hint = hint.anchor_center_y();
         }
+        let id = style.element.id;
         self.container(style, |ui| {
             if shows_placeholder {
                 ui.text(hint, placeholder);
             }
-        })
+        });
+        self.respond(id)
+    }
+
+    fn apply_text_splice(&self, id: u64, buffer: &mut impl TextInputBuffer) {
+        if id != self.splice_field_id || self.splice_flags & FRAME_INPUT_TEXT_EDITED == 0 {
+            return;
+        }
+        if let Some(input) = self.sink.read_text_splice() {
+            buffer.apply_splice(&input.splice, input.inserted);
+        }
     }
 
     #[inline]
@@ -961,7 +988,19 @@ impl<S: ElementSink> Ui<S> {
         } else {
             self.overflow = true;
         }
-        self.respond(element.id)
+        self.respond_to_press(element.id)
+    }
+
+    // @PERF Only a text input takes an edit or an Enter, so the element of every other builder skips the compare with the field of the splice, which cost the dashboard 3 instructions per card
+    #[inline]
+    fn respond_to_press(&self, id: u64) -> Response {
+        let focused = (id != 0) & (id == self.focused_id);
+        Response {
+            clicked: (id != 0) & (id == self.clicked_id),
+            focused,
+            edited: focused & (self.splice_flags & FRAME_INPUT_TEXT_EDITED != 0),
+            submitted: focused & (self.splice_flags & FRAME_INPUT_TEXT_SUBMITTED != 0),
+        }
     }
 }
 
@@ -1006,6 +1045,36 @@ pub trait ElementSink {
 
     /// Writes an ext record into the ext table, or finds an equal one there, and returns its `ext_idx`, or 0 when the record found no room.
     fn write_ext(&mut self, record: &[u32]) -> u32;
+
+    /// The `TextSplice` of the input region of this frame with its inserted text, or `None` when the frame has none.
+    fn read_text_splice(&self) -> Option<TextSpliceInput<'_>> {
+        None
+    }
+}
+
+/// A `TextSplice` and the text it inserts, as `ElementSink::read_text_splice` reads it.
+pub struct TextSpliceInput<'a> {
+    /// The field, the length the edit starts from and the bytes it replaces.
+    pub splice: TextSplice,
+    /// The `inserted_len` bytes of the splice.
+    pub inserted: &'a str,
+}
+
+/// The text buffer of a text input, which `Ui::text_input` points the Host at and puts the edits of the user into.
+/// `nak_sdk::TextBuffer` is the buffer of a guest.
+pub trait TextInputBuffer {
+    /// The guest address of the `u32` length in front of the bytes.
+    fn address(&self) -> u32;
+
+    /// The bytes the buffer holds at most.
+    fn capacity(&self) -> u32;
+
+    /// Whether the buffer holds no text.
+    fn is_empty(&self) -> bool;
+
+    /// Replaces the `removed` bytes from `start` with `inserted` once per frame, while the buffer holds `splice.base_len` bytes
+    /// and the guest wrote it nowhere else in this frame.
+    fn apply_splice(&mut self, splice: &TextSplice, inserted: &str);
 }
 
 /// Implemented by the Host's own sink, whose text inputs hold their text in the frame.
@@ -1650,9 +1719,9 @@ pub struct Response {
     pub clicked: bool,
     /// The element is the text input with the focus.
     pub focused: bool,
-    /// The Host changed the text of the focused text input.
+    /// The user changed the text of this text input since the previous `render()`, also when the focus left it since.
     pub edited: bool,
-    /// Enter was pressed in the focused text input, or Ctrl+Enter in a text area.
+    /// Enter was pressed in this text input, or Ctrl+Enter in a text area, since the previous `render()`.
     pub submitted: bool,
 }
 

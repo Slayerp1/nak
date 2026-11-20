@@ -72,9 +72,10 @@ nak_main!(render, state: App = App { clicks: 0 }, title = "Counter", description
 ## 3. How a frame works
 
 - `nak` calls `render` for the first frame, on a press in the View and on a redraw request.
-- It also calls it on a change in a text field, and on a hover change after `ui.is_hovered`.
+- It also calls it on a change in a text field, on a key or typed text, and on a hover change after `ui.is_hovered`.
 - Resizes, wheel scrolling, and normal pointer moves do not run guest code. The Host lays the last frame out again.
-- `ui.request_capture()` asks for the keys and the mouse. A guest that holds them also runs on each mouse move, wheel turn, typed character and change of `frame.buttons`.
+- `ui.request_capture()` asks for the keys and the mouse. A guest that holds them also runs on each mouse move and wheel turn.
+- `read_events(frame)` gives the keys, the text, the pointer and the wheel of the frame. `frame.is_scancode_down(HID_KEY_W)` is true while W is held.
 - `render` writes the whole page every time. State lives in the `App` of `nak_main!`.
 - `ui.container(style, |ui| ...)` writes an element. The elements of the closure become its children.
 - The first element is the root. Only the root scrolls.
@@ -91,18 +92,18 @@ nak_main!(render, state: App = App { clicks: 0 }, title = "Counter", description
 - **Invisible text.** `Style::new()` has a `text_color` of 0, and text with an alpha of 0 is not drawn. Set `text_color`, for example to `ui.theme.text`.
 - **Text on the stack.** `ui.text` writes a `&str` as its address, and the Host reads it after `render` returns. A string literal or a `static` works. A `&str` into a local array stops the page with `TextSliceOutOfBounds`.
 - **Copied text.** `ui.text_copy`, `format_args!`, a `char`, a `u32`, an `i32` and a tuple such as `("clicks ", clicks)` are copied into the frame. They take text from the stack.
-- **One buffer, many lines.** A `static` buffer passed to `ui.text` twice in one frame shows its last contents in both elements. `ui.text_copy` keeps the contents of the moment.
+- **One buffer, many lines.** A buffer passed to `ui.text` twice in one frame shows its last contents in both elements. `ui.text_copy` keeps the contents of the moment.
 - **A click comes mid-frame.** `clicked` is true while `render` runs. Elements written before the check show the state from before the click. `showcase` changes its state at the top of `render`, from `frame.clicked_id`.
 - **Enter comes mid-frame too.** `ui.respond(FIELD).submitted` at the top of `render` reads an Enter in the field `FIELD` before the field is written.
 - **Shared ids.** Two elements with one id share clicks and hover. A loop uses `item_id`.
-- **Text inputs.** `ui.text_field(id, &BUFFER, "placeholder")` takes a `static BUFFER: TextBuffer<N>`. Its id is neither 0 nor `DISABLED_ID` and is unique among the fields of the frame. The Host refuses a frame that breaks this.
+- **Text inputs.** `ui.text_field(id, &mut app.name, "placeholder")` takes a `TextBuffer<N>` of the `App`. Its id is neither 0 nor `DISABLED_ID` and is unique among the fields of the frame. The Host refuses a frame that breaks this.
+- **Reading a field early.** `ui.sync_text(id, &mut app.name)` puts the typing of the user into the buffer before the field is written. A `set` or `clear` in the same frame wins over the typing.
 - **The viewport.** `frame.viewport_w` is the width when the frame was made, and a resize runs no `render`. Widths come from `expand_w`, `w_permille`, `wrap` and `masonry`.
 - **Font sizes.** The Host has the sizes 12, 14, 16, 20 and 24 and draws the nearest one.
 - **Characters.** The Host draws printable ASCII, Greek and the `ICON_*` characters. Any other character draws as an empty box.
 - **A full Frame Arena.** Elements past the end of the Frame Arena are dropped with no error. It is 1 MB unless `frame_arena_size` sets more. `ui.has_overflowed()` reports the loss.
 - **Instruction budget.** One `render` runs at most 35,000,000 instructions, and the first one 160,000,000. A guest past the budget stops with `OutOfFuel`.
-- **Text field buffers.** The `TextBuffer` of a text field is a `static`, because the Host writes into it between two frames. A `TextBuffer` that only holds text to show can be a field of `App`.
-- **Large arrays.** One field of `App` that is not zero puts the whole `App` into the `.nak` file. A large array of zeros goes in a separate `static` or on the heap.
+- **Large arrays and buffers.** One field of `App` that is not zero puts the whole `App` into the `.nak` file. An `App` with a large buffer starts all zeros and sets its other values in the first frame.
 - **Pictures.** `ui.pixels` takes premultiplied `0xRRGGBBAA` pixels. `Style` colors have straight alpha, and `premultiply` turns one into a pixel.
 - **Charts and drawings.** `nak-ui` has no line, path or gradient. The guest draws a chart into pixels and shows them with `ui.pixels`.
 - **Floats.** `riscv32im` has no FPU, so `f32` and `f64` run as integer code. An `f32` add costs about 60 instructions, a multiply 45 and a divide 95. `f64` costs about twice that.
@@ -112,10 +113,14 @@ A guest stops when it breaks a rule of the frame, panics or runs past its budget
 
 ## 5. Patterns
 
-A list of text buffers in a `static`, as in `showcase`.
+A list of text fields in the `App`, as in `showcase`.
 
 ```rust
-static ROWS: [TextBuffer<64>; 32] = [const { TextBuffer::new() }; 32];
+struct App {
+    rows: [TextBuffer<64>; 32],
+}
+
+nak_main!(render, state: App = App { rows: [const { TextBuffer::new() }; 32] });
 ```
 
 A canvas on the heap, made in the first frame. The heap is 1 MB unless `heap_size` sets more.

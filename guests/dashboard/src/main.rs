@@ -52,8 +52,6 @@ const ALERTING: Status = Status {
     label: "alert",
 };
 
-static COUNT_TEXT: TextBuffer<COUNT_FIELD_BYTES> = TextBuffer::new();
-
 #[rustfmt::skip]
 struct App {
     is_initialized    : bool,
@@ -63,6 +61,7 @@ struct App {
     step              : u32,
     clicks            : u32,
     was_count_focused : bool,
+    count_text        : TextBuffer<COUNT_FIELD_BYTES>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -74,8 +73,9 @@ enum Layout {
 fn render(ui: &mut Ui, ctx: &FrameContext, app: &mut App) {
     if !app.is_initialized {
         app.is_initialized = true;
-        write_u32_into_count_text(DEFAULT_CARD_COUNT);
+        write_u32_into_count_text(&mut app.count_text, DEFAULT_CARD_COUNT);
     }
+    ui.sync_text(COUNT_FIELD, &mut app.count_text);
     let is_count_focused = ctx.focused_id == COUNT_FIELD;
     let was_count_focused = app.was_count_focused;
     app.was_count_focused = is_count_focused;
@@ -122,10 +122,10 @@ fn apply_click(app: &mut App, clicked_id: u64) {
 }
 
 fn apply_count_input(app: &mut App) {
-    if let Some(count) = COUNT_TEXT.with_str(parse_card_count) {
+    if let Some(count) = parse_card_count(app.count_text.as_str()) {
         app.card_count = count.clamp(1, MAX_CARD_COUNT);
     }
-    write_u32_into_count_text(app.card_count);
+    write_u32_into_count_text(&mut app.count_text, app.card_count);
 }
 
 fn parse_card_count(text: &str) -> Option<u32> {
@@ -145,7 +145,7 @@ fn parse_card_count(text: &str) -> Option<u32> {
     (acc > 0).then_some(acc)
 }
 
-fn write_u32_into_count_text(mut value: u32) {
+fn write_u32_into_count_text(count_text: &mut TextBuffer<COUNT_FIELD_BYTES>, mut value: u32) {
     let mut buf = [b'0'; 10];
     let mut pos = buf.len();
     while value > 0 {
@@ -157,11 +157,11 @@ fn write_u32_into_count_text(mut value: u32) {
         pos -= 1;
     }
     if let Ok(text) = core::str::from_utf8(&buf[pos..]) {
-        COUNT_TEXT.set(text);
+        count_text.set(text);
     }
 }
 
-fn write_pinned_bar(ui: &mut Ui, app: &App) {
+fn write_pinned_bar(ui: &mut Ui, app: &mut App) {
     let theme = ui.theme;
     let backdrop = Style::new()
         .overlay()
@@ -192,7 +192,7 @@ fn write_pinned_bar(ui: &mut Ui, app: &App) {
                     .bg(theme.surface)
                     .border(theme.border, 1)
                     .text_color(theme.text);
-                ui.text_input(count_field, &COUNT_TEXT, "");
+                ui.text_input(count_field, &mut app.count_text, "");
                 ui.text(Style::new().font(16).text_color(theme.text_muted), "cards");
             });
             ui.container(ui.style_choice_group(), |ui| {
@@ -288,6 +288,7 @@ nak_main!(
         step: 0,
         clicks: 0,
         was_count_focused: false,
+        count_text: TextBuffer::new(),
     },
     frame_arena_size = 16 * MB
 );

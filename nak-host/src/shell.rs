@@ -8,7 +8,7 @@ use std::mem;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use winit::dpi::PhysicalPosition;
 use winit::event::{Ime, KeyEvent, MouseButton, MouseScrollDelta};
@@ -19,6 +19,7 @@ use winit::window::CursorIcon;
 use crate::atlas::{Atlas, BakedAtlas};
 use crate::fetch::{LoadPayload, LoadResult, RemoteAddress, WakeProxy};
 use crate::frame_log::{FrameRecord, RESERVED_FRAMES};
+use crate::input_region::HostEnvironment;
 use crate::layout::{
     ClipRect, FocusedField, FontAtlas, LayoutSolveResult, LayoutSolver, TextPos, TextSelection,
 };
@@ -29,14 +30,17 @@ use crate::scroll::{Glide, WheelStep};
 use crate::settings::{CloseLastView, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
 use crate::view::{BarReveal, FrameTimings, Guest, RenderJob, View, calculate_elapsed_us};
-use capture::Capture;
+use capture::{
+    Capture, calculate_logical_key, calculate_modifiers, calculate_wheel, find_hid_scancode,
+};
 use devtools::{
     DEVTOOLS_TABS, DevTools, DevToolsTab, ENGINE, InspectedElement, PRESENT_MODE, write_devtools,
     write_inspector_boxes,
 };
 use nak_abi::{
     DISABLED_ID, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED,
-    FRAME_INPUT_TEXT_SUBMITTED, FrameContext, GpuPrimitive,
+    FRAME_INPUT_TEXT_SUBMITTED, FrameContext, GpuPrimitive, POINTER_ACTION_CANCEL,
+    POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_KIND_MOUSE, PointerEvent,
 };
 use nak_ui::{Style, clicked_item, id, item_id};
 use tab::{MAX_VIEWS, Tab};
@@ -71,7 +75,6 @@ const AUTOSCROLL_DEADZONE_PX: u16 = 15;
 const AUTOSCROLL_EXPONENT: f64 = 2.2;
 const AUTOSCROLL_SPEED_FACTOR: f64 = 0.02;
 const SCROLL_FONT_PX: u16 = 16;
-const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
 const SWIPE_WINDOW: Duration = Duration::from_millis(80);
 const TRACK_REPEAT_DELAY: Duration = Duration::from_millis(350);
 const TRACK_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
@@ -82,6 +85,7 @@ const SELECT_VIEW_ID_NAME: &str = "select_view";
 const PREVIOUS_SPLIT: u64 = id("previous_split");
 const OPEN_IN_NEW_TAB: u64 = id("open_in_new_tab");
 const OPEN_IN_NEW_VIEW: u64 = id("open_in_new_view");
+const SUBPX_PER_PX: i32 = 16;
 const EXIT_FRAME: ShellFrame = ShellFrame {
     primitive_count: 0,
     exit_requested: true,
@@ -139,6 +143,7 @@ pub struct Shell {
     deadline_wait_us      : f64,
     advanced_us           : u64,
     frame_log             : Option<Vec<FrameRecord>>,
+    environment           : HostEnvironment,
 }
 
 impl Shell {
@@ -158,6 +163,8 @@ impl Shell {
                 pending_shell_change: false,
                 pending_drop: false,
                 has_left_window: false,
+                pointer_buttons: 0,
+                pointer_guest_view: None,
             },
             modifiers: ModifiersState::default(),
             mode: Mode::Idle,
@@ -189,6 +196,7 @@ impl Shell {
             deadline_wait_us: 0.0,
             advanced_us: 0,
             frame_log: None,
+            environment: HostEnvironment::default(),
         }
     }
 
@@ -205,6 +213,11 @@ impl Shell {
 
     pub fn set_render_deadline(&mut self, deadline: Option<Duration>) {
         self.render_deadline = deadline;
+    }
+
+    /// The environment the opening frame of every guest receives from now on.
+    pub fn set_environment(&mut self, environment: HostEnvironment) {
+        self.environment = environment;
     }
 
     pub fn set_settings(&mut self, settings: SettingsState) {
@@ -509,6 +522,7 @@ impl Shell {
         }
         self.input.mouse_x = mouse_x;
         self.input.mouse_y = mouse_y;
+        self.send_pointer_drag();
         match self.mode {
             Mode::Dragging(Drag::Divider(divider)) => return self.move_divider(divider),
             Mode::Dragging(Drag::Scrollbar {
@@ -575,11 +589,19 @@ impl Shell {
         self.has_hover_changed() || bar_closed
     }
 
+    /// Sends the raw motion of the mouse to the captured guest, and asks for a frame only when its queue was empty.
     pub fn record_mouse_motion(&mut self, delta_x: f64, delta_y: f64) -> bool {
-        match &mut self.mode {
-            Mode::Captured(capture) => capture.record_motion(delta_x, delta_y),
-            _ => false,
+        let Mode::Captured(capture) = &mut self.mode else {
+            return false;
+        };
+        let index = capture.view_index;
+        let delta = capture.take_motion(delta_x, delta_y);
+        if delta == [0, 0] {
+            return false;
         }
+        let had_events = self.get_view(index).has_unsent_events();
+        self.send_pointer_event(index, POINTER_ACTION_MOVE, 0, delta);
+        !had_events
     }
 
     pub fn apply_mouse_button(
@@ -590,8 +612,12 @@ impl Shell {
         window_w: u32,
         window_h: u32,
     ) -> bool {
-        if let Mode::Captured(capture) = &mut self.mode {
-            return capture.apply_mouse_button(button, is_pressed);
+        if let Mode::Captured(capture) = &self.mode {
+            let index = capture.view_index;
+            return self.send_pointer_button(index, button, is_pressed);
+        }
+        if !is_pressed {
+            self.release_guest_button(button);
         }
         // @INVARIANT A left release drops every pressed id before a drag can take the release, so an autoscroll that began under a held button leaves no element painted as pressed
         let was_pressed = button == MouseButton::Left && !is_pressed && self.release_pressed_ids();
@@ -616,6 +642,10 @@ impl Shell {
             (MouseButton::Middle, true) => {
                 self.close_tab_under_pointer(window_w, window_h) || self.start_autoscroll()
             }
+            (MouseButton::Right, true) => {
+                let index = self.find_pointer_view(self.find_shell_hot_id());
+                index.is_some_and(|index| self.send_pointer_button(index, button, true))
+            }
             _ => false,
         }
     }
@@ -624,7 +654,9 @@ impl Shell {
         self.clicks = None;
         let was_pressed = self.release_pressed_ids();
         let ended_drag = self.end_drag();
-        self.release_capture() || ended_drag || was_pressed
+        let released_keys = self.release_held_keys();
+        self.cancel_pointer_buttons();
+        self.release_capture() || ended_drag || was_pressed || released_keys
     }
 
     pub fn record_modifiers(&mut self, modifiers: ModifiersState) {
@@ -633,8 +665,9 @@ impl Shell {
 
     // A whole LineDelta inside SWIPE_WINDOW of a fractional one belongs to the same touchpad swipe, because a quick swipe on Windows also sends packets of whole lines
     pub fn scroll(&mut self, delta: MouseScrollDelta, now: Instant) -> bool {
-        if let Mode::Captured(capture) = &mut self.mode {
-            return capture.record_wheel(delta, SCROLL_LINES_PER_NOTCH * self.scroll_line_px);
+        if let Mode::Captured(capture) = &self.mode {
+            let index = capture.view_index;
+            return self.send_wheel(index, delta);
         }
         if self.end_autoscroll() {
             return true;
@@ -647,6 +680,11 @@ impl Shell {
             return false;
         };
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let rect = self.calculate_view_rects()[index];
+        let [view_x, view_y] = [mouse_x - rect.min_x, mouse_y - rect.min_y];
+        if self.get_view(index).passes_wheel_to_guest(view_x, view_y) {
+            return self.send_wheel(index, delta);
+        }
         let (wheel_px, is_notch) = match delta {
             MouseScrollDelta::LineDelta(_, lines) => {
                 let is_fractional = lines.fract() != 0.0;
@@ -684,12 +722,16 @@ impl Shell {
     }
 
     pub fn apply_key_press(&mut self, event: &KeyEvent, window_w: u32, window_h: u32) -> bool {
-        if let Mode::Captured(capture) = &mut self.mode
-            && event.logical_key != Key::Named(NamedKey::F12)
+        let text = event.text.as_deref();
+        if matches!(self.mode, Mode::Captured(_)) && event.logical_key != Key::Named(NamedKey::F12)
         {
-            let text = event.text.as_deref().unwrap_or_default();
-            let is_typed = !event.repeat && capture.record_text(text);
-            return capture.apply_key(event.physical_key, true, event.repeat) || is_typed;
+            return self.apply_captured_key(
+                event.physical_key,
+                &event.logical_key,
+                text,
+                true,
+                event.repeat,
+            );
         }
         if event.logical_key == Key::Named(NamedKey::Escape) && self.end_autoscroll() {
             return true;
@@ -743,13 +785,38 @@ impl Shell {
             return true;
         }
         let extends_selection = self.modifiers.shift_key();
-        self.edit_focused_text(|edit| {
-            Self::apply_text_key(edit, event, is_shortcut, extends_selection)
-        }) || self.apply_scroll_key(&event.logical_key, Instant::now())
+        let holds_keys =
+            self.get_address_edit().is_some() || self.get_active_view().input.field_edit.is_some();
+        if holds_keys {
+            return self.edit_focused_text(|edit| {
+                Self::apply_text_key(edit, event, is_shortcut, extends_selection)
+            });
+        }
+        // @INVARIANT A key that scrolled the page never runs the guest, and one that left the page where it was reaches it
+        if self.apply_scroll_key(&event.logical_key, Instant::now()) {
+            return true;
+        }
+        let index = self.get_tab().active_view;
+        self.send_key_press(
+            index,
+            event.physical_key,
+            &event.logical_key,
+            text,
+            event.repeat,
+        )
     }
 
     pub fn apply_key_release(&mut self, event: &KeyEvent) -> bool {
-        self.apply_captured_key(event.physical_key, false, event.repeat)
+        if matches!(self.mode, Mode::Captured(_)) {
+            return self.apply_captured_key(
+                event.physical_key,
+                &event.logical_key,
+                None,
+                false,
+                event.repeat,
+            );
+        }
+        self.send_key_release(self.get_tab().active_view, event.physical_key)
     }
 
     pub fn apply_ime(&mut self, ime: &Ime) -> bool {
@@ -968,6 +1035,8 @@ impl Shell {
         let view_rect = self.calculate_view_rects()[index];
         let has_pointer = self.find_pointer_view(self.shell_hot_id) == Some(index);
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
+        let environment = self.environment.clone();
+        self.get_view_mut(index).start_guest_input(&environment);
         self.dispatch_view_job(index, context, true)
     }
 
@@ -1140,8 +1209,6 @@ impl Shell {
         let clicked_id = self.get_view_mut(index).input.pending_click.take();
         let capture = self.find_view_capture(index);
         let input_flags = capture.map_or(0, |_| FRAME_INPUT_HAS_CAPTURE);
-        let buttons = capture.map_or(0, Capture::calculate_buttons);
-        let has_motion = capture.is_some_and(Capture::has_motion);
         let view = self.get_view(index);
         // @PERF A View whose last job ran past the deadline sends its next one before its frame is solved, so its render runs beside the solve, the present and the pacing wait
         let redraws = (view.is_redraw_due(clock_us) || self.has_unsent_input(index))
@@ -1149,20 +1216,13 @@ impl Shell {
         // @PERF A change of the hover renders only a guest whose last frame read a hover, and every other guest keeps its frame while the Host paints the declared states
         let input_changed = (view.wants_hover_wake() && hover_ids != view.input.hover_ids)
             || input_flags != view.input.input_flags
-            || buttons != view.input.buttons
-            || has_motion;
+            || view.has_unsent_events();
         if (clicked_id.is_some() || input_changed || redraws) && view.is_running() {
             let input = &mut self.get_view_mut(index).input;
             input.hover_ids = hover_ids;
             input.input_flags = input_flags;
-            input.buttons = buttons;
             let clicked_id = clicked_id.unwrap_or(0);
             let context = self.build_frame_context(index, view_rect, has_pointer, clicked_id);
-            if let Mode::Captured(capture) = &mut self.mode
-                && capture.view_index == index
-            {
-                capture.finish_render();
-            }
             return self.send_awaited_view_render(index, context);
         }
         false
@@ -1212,11 +1272,7 @@ impl Shell {
         let needs_capture_exit = view.is_running()
             && view.input.input_flags & FRAME_INPUT_HAS_CAPTURE != 0
             && self.find_view_capture(index).is_none();
-        view.has_unsent_field_input()
-            || needs_capture_exit
-            || self
-                .find_view_capture(index)
-                .is_some_and(|capture| capture.has_pending_wheel() || capture.has_typed_text())
+        view.has_unsent_field_input() || needs_capture_exit || view.has_unsent_events()
     }
 
     fn collect_redraw_times(&self) -> impl Iterator<Item = u64> + '_ {
@@ -1747,6 +1803,7 @@ impl Shell {
                 self.rebuild_from_settings();
                 return;
             }
+            self.send_pointer_button(index, MouseButton::Left, true);
             let view = self.get_view_mut(index);
             view.input.pending_click = Some(clicked_id);
             view.input.pressed_id = clicked_id;
@@ -1853,6 +1910,7 @@ impl Shell {
             let previous = mem::replace(&mut tab.active_view, index);
             self.close_address_edit();
             self.focus_field(previous, 0);
+            self.release_held_keys();
         }
     }
 
@@ -2042,6 +2100,7 @@ impl Shell {
     // @INVARIANT A tab that hides takes its glides to their destinations, so a page never moves by itself when its tab comes back
     fn leave_active_tab(&mut self) {
         self.apply_ime(&Ime::Disabled);
+        self.release_held_keys();
         for view in &mut self.get_tab_mut().views {
             view.finish_glides();
         }
@@ -2132,6 +2191,7 @@ impl Shell {
 
     fn focus_address(&mut self) {
         self.focus_field(self.get_tab().active_view, 0);
+        self.release_held_keys();
         if let Some(edit) = self.get_address_edit_mut() {
             edit.select_all();
             return;
@@ -2156,6 +2216,9 @@ impl Shell {
         }
         self.flush_field_input(index);
         self.get_view_mut(index).focus_field(id);
+        if id != 0 {
+            self.release_held_keys();
+        }
         true
     }
 
@@ -2605,6 +2668,8 @@ impl Shell {
             return false;
         };
         let [mouse_x, mouse_y] = capture.hidden_pointer.map(f64::from);
+        self.release_held_keys();
+        self.cancel_pointer_buttons();
         self.mode = Mode::Idle;
         self.record_pointer(PhysicalPosition::new(mouse_x, mouse_y));
         true
@@ -2622,11 +2687,158 @@ impl Shell {
         }
     }
 
-    fn apply_captured_key(&mut self, key: PhysicalKey, is_pressed: bool, is_repeat: bool) -> bool {
-        match &mut self.mode {
-            Mode::Captured(capture) => capture.apply_key(key, is_pressed, is_repeat),
-            _ => false,
+    fn apply_captured_key(
+        &mut self,
+        key: PhysicalKey,
+        logical_key: &Key,
+        text: Option<&str>,
+        is_pressed: bool,
+        is_repeat: bool,
+    ) -> bool {
+        let Mode::Captured(capture) = &mut self.mode else {
+            return false;
+        };
+        capture.apply_escape_key(key, is_pressed, is_repeat);
+        let index = capture.view_index;
+        if is_pressed {
+            self.send_key_press(index, key, logical_key, text, is_repeat)
+        } else {
+            self.send_key_release(index, key)
         }
+    }
+
+    // Keys reach a running guest only, and a key with no USB HID usage still sends its text
+    fn send_key_press(
+        &mut self,
+        index: usize,
+        key: PhysicalKey,
+        logical_key: &Key,
+        text: Option<&str>,
+        is_repeat: bool,
+    ) -> bool {
+        let modifiers = calculate_modifiers(self.modifiers);
+        let scancode = find_hid_scancode(key);
+        let view = self.get_view_mut(index);
+        if !view.accepts_guest_input() {
+            return false;
+        }
+        let queue = &mut view.input.queue;
+        if let Some(scancode) = scancode {
+            let logical_key = calculate_logical_key(logical_key);
+            queue.press_key(scancode, logical_key, is_repeat, modifiers);
+        }
+        let is_typed = queue.push_text(text.unwrap_or_default(), modifiers);
+        scancode.is_some() || is_typed
+    }
+
+    fn send_key_release(&mut self, index: usize, key: PhysicalKey) -> bool {
+        let modifiers = calculate_modifiers(self.modifiers);
+        let scancode = find_hid_scancode(key);
+        let view = self.get_view_mut(index);
+        scancode.is_some_and(|scancode| view.input.queue.release_key(scancode, modifiers))
+    }
+
+    // @INVARIANT A guest that loses the keys sees every key it holds let go, so no key stays down in it
+    fn release_held_keys(&mut self) -> bool {
+        let modifiers = calculate_modifiers(self.modifiers);
+        let mut released = false;
+        for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
+            released |= view.input.queue.release_all_keys(modifiers);
+        }
+        released
+    }
+
+    // The guest that saw a button go down sees it go up, so a press that began in a View ends there
+    fn send_pointer_button(&mut self, index: usize, button: MouseButton, is_pressed: bool) -> bool {
+        let Some((bit, number)) = find_pointer_button(button) else {
+            return false;
+        };
+        if is_pressed {
+            if !self.get_view(index).accepts_guest_input()
+                || self
+                    .input
+                    .pointer_guest_view
+                    .is_some_and(|view| view != index)
+            {
+                return false;
+            }
+            self.input.pointer_guest_view = Some(index);
+            self.input.pointer_buttons |= bit;
+            self.send_pointer_event(index, POINTER_ACTION_DOWN, number, [0, 0]);
+            return true;
+        }
+        self.release_guest_button(button)
+    }
+
+    fn release_guest_button(&mut self, button: MouseButton) -> bool {
+        let Some((bit, number)) = find_pointer_button(button) else {
+            return false;
+        };
+        let Some(index) = self.input.pointer_guest_view else {
+            return false;
+        };
+        if self.input.pointer_buttons & bit == 0 {
+            return false;
+        }
+        self.input.pointer_buttons &= !bit;
+        self.send_pointer_event(index, POINTER_ACTION_UP, number, [0, 0]);
+        if self.input.pointer_buttons == 0 {
+            self.input.pointer_guest_view = None;
+        }
+        true
+    }
+
+    fn send_pointer_drag(&mut self) {
+        if let Some(index) = self.input.pointer_guest_view
+            && !matches!(self.mode, Mode::Captured(_))
+        {
+            self.send_pointer_event(index, POINTER_ACTION_MOVE, 0, [0, 0]);
+        }
+    }
+
+    fn cancel_pointer_buttons(&mut self) {
+        if let Some(index) = self.input.pointer_guest_view.take() {
+            self.input.pointer_buttons = 0;
+            self.send_pointer_event(index, POINTER_ACTION_CANCEL, 0, [0, 0]);
+        }
+    }
+
+    // @PERF Outside the capture only a press runs the guest, so a release and a drag reach it with its next render and the Host paints the pressed state alone
+    fn send_pointer_event(&mut self, index: usize, action: u8, button: u8, delta: [i32; 2]) {
+        let rect = self.calculate_view_rects()[index];
+        let capture = self.find_view_capture(index);
+        let wakes = capture.is_some() || action == POINTER_ACTION_DOWN;
+        let [x, y] = match capture {
+            Some(capture) => capture.hidden_pointer,
+            None => [self.input.mouse_x, self.input.mouse_y],
+        };
+        let pointer = PointerEvent {
+            x_subpx: (i32::from(x) - rect.min_x) * SUBPX_PER_PX,
+            y_subpx: (i32::from(y) - rect.min_y) * SUBPX_PER_PX,
+            delta_x: delta[0],
+            delta_y: delta[1],
+            pointer_kind: POINTER_KIND_MOUSE,
+            buttons: self.input.pointer_buttons,
+            action,
+            button,
+            ..PointerEvent::default()
+        };
+        let modifiers = calculate_modifiers(self.modifiers);
+        let view = self.get_view_mut(index);
+        if view.accepts_guest_input() {
+            view.input.queue.push_pointer(pointer, modifiers, wakes);
+        }
+    }
+
+    fn send_wheel(&mut self, index: usize, delta: MouseScrollDelta) -> bool {
+        let wheel = calculate_wheel(delta);
+        let modifiers = calculate_modifiers(self.modifiers);
+        let view = self.get_view_mut(index);
+        if !view.accepts_guest_input() || [wheel.dx_subpx, wheel.dy_subpx] == [0, 0] {
+            return false;
+        }
+        view.input.queue.push_wheel(wheel, modifiers);
+        true
     }
 
     fn find_view_capture(&self, view_index: usize) -> Option<&Capture> {
@@ -2642,7 +2854,10 @@ impl Shell {
         clicked_id: u64,
     ) -> FrameContext {
         let [mouse_x, mouse_y] = if let Some(capture) = self.find_view_capture(index) {
-            capture.calculate_frame_motion()
+            [
+                (i32::from(capture.hidden_pointer[0]) - view_rect.min_x) as i16,
+                (i32::from(capture.hidden_pointer[1]) - view_rect.min_y) as i16,
+            ]
         } else if has_pointer {
             [
                 (i32::from(self.input.mouse_x) - view_rect.min_x) as i16,
@@ -2652,7 +2867,7 @@ impl Shell {
             [NO_POINTER, NO_POINTER]
         };
         let view = self.get_view(index);
-        let mut context = FrameContext {
+        FrameContext {
             viewport_w: view_rect.get_width(),
             viewport_h: view_rect.get_height(),
             mouse_x,
@@ -2661,15 +2876,11 @@ impl Shell {
             hover_ids: view.input.hover_ids,
             clicked_id,
             timestamp_us: self.calculate_clock_us(Instant::now()),
-            scroll_y: view.input.scroll_y,
             input_flags: view.input.input_flags,
-            buttons: view.input.buttons,
+            modifiers: calculate_modifiers(self.modifiers),
+            wall_clock_ms: read_wall_clock_ms(),
             ..FrameContext::default()
-        };
-        if let Some(capture) = self.find_view_capture(index) {
-            context.typed_len = capture.copy_typed_text(&mut context.typed);
         }
-        context
     }
 
     fn calculate_clock_us(&self, instant: Instant) -> u64 {
@@ -2741,6 +2952,9 @@ struct WindowInput {
     pending_shell_change : bool,
     pending_drop         : bool,
     has_left_window      : bool,
+    pointer_buttons      : u8,
+    /// The guest View that saw the buttons of `pointer_buttons` go down.
+    pointer_guest_view   : Option<usize>,
 }
 
 struct HeldJob {
@@ -2749,6 +2963,23 @@ struct HeldJob {
 }
 
 // A shortcut letter matches the logical key while the layout types ASCII and the physical key only on a layout such as Greek, because KeyCode KeyW sits on the Z of AZERTY
+fn find_pointer_button(button: MouseButton) -> Option<(u8, u8)> {
+    let number = match button {
+        MouseButton::Left => 1,
+        MouseButton::Right => 2,
+        MouseButton::Middle => 3,
+        MouseButton::Back => 4,
+        MouseButton::Forward => 5,
+        MouseButton::Other(_) => return None,
+    };
+    Some((1 << (number - 1), number))
+}
+
+fn read_wall_clock_ms() -> u64 {
+    let since_epoch = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    since_epoch.map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
 fn is_letter_key(event: &KeyEvent, letter: &str, code: KeyCode) -> bool {
     match &event.logical_key {
         Key::Character(text) if text.is_ascii() => text.eq_ignore_ascii_case(letter),

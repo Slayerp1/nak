@@ -4,6 +4,7 @@ compile_error!("nak builds for Windows and Linux");
 pub mod associations;
 pub mod clipboard;
 pub mod desktop;
+pub mod environment;
 pub mod files;
 #[cfg(target_os = "linux")]
 mod rtkit;

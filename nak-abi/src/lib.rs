@@ -94,8 +94,6 @@ pub const FRAME_CONTEXT_SIZE: u32 = 256;
 /// the four cache lines of `FrameContext`.
 pub const FRAME_ELEMENTS_OFFSET: u32 = 256;
 
-/// The bytes of `FrameContext::typed`, the most typed text one `render()` receives. Text typed past it waits for the next `render()`.
-pub const FRAME_TYPED_SIZE: usize = 32;
 /// The ids `FrameContext::hover_ids` holds.
 pub const FRAME_HOVER_IDS: usize = 6;
 
@@ -122,67 +120,234 @@ pub const MAX_IMAGE_SIZE: u64 = core::mem::size_of::<NakHeader>() as u64
     + MAX_TRAILING_TLV_SIZE as u64;
 pub const MAX_SYM_SIZE: u64 = MAX_CODE_RODATA_SIZE as u64;
 
+/// The bytes of the input region at the top of the Frame Arena are at most `frame_arena_size / MAX_HOST_INPUT_DIVISOR`.
+pub const MAX_HOST_INPUT_DIVISOR: u32 = 4;
+/// `FrameContext::host_input_bytes` and every block of the input region start on a multiple of these bytes.
+pub const HOST_INPUT_ALIGN: u32 = 8;
+/// The `FrameContext::scale_permille` of every frame until the Host scales the page.
+pub const DEFAULT_SCALE_PERMILLE: u16 = 1000;
+
 /// Set by the Host in `FrameContext::input_flags` while the View has the keys and the mouse, with or without a button held.
-/// The pointer is locked and hidden then, and `FrameContext::mouse_x` and `mouse_y` hold its motion.
+/// The pointer is locked and hidden then, `FrameContext::mouse_x` and `mouse_y` hold the point where it was locked, and its
+/// motion arrives in the `delta_x` and `delta_y` of `EVENT_POINTER`.
 pub const FRAME_INPUT_HAS_CAPTURE: u32 = 1 << 0;
-
-/// Set by the Host in `FrameContext::input_flags` when the Host wrote new text into the buffer of the field `FrameContext::focused_id` since the previous `render()`.
+/// Set by the Host in `FrameContext::input_flags` when the user edited the text of the field `TextSplice::field_id` since the
+/// previous `render()`. The `TextSplice` of the edit starts the input region.
 pub const FRAME_INPUT_TEXT_EDITED: u32 = 1 << 1;
-
-/// Set by the Host in `FrameContext::input_flags` when Enter was pressed in the field `FrameContext::focused_id`, or
-/// Ctrl+Enter in a field with `LAYOUT_TEXT_WRAP`, since the previous `render()`.
+/// Set by the Host in `FrameContext::input_flags` when Enter was pressed in the field `TextSplice::field_id`, or Ctrl+Enter in a
+/// field with `LAYOUT_TEXT_WRAP`, since the previous `render()`. A `TextSplice` starts the input region.
 pub const FRAME_INPUT_TEXT_SUBMITTED: u32 = 1 << 2;
+/// Reserved for the frame of a View the window no longer shows.
+pub const FRAME_INPUT_HIDDEN: u32 = 1 << 3;
+/// Reserved for the first frame of a View the window shows again.
+pub const FRAME_INPUT_SHOWN: u32 = 1 << 4;
+/// Reserved for the frame after the route of the View changed.
+pub const FRAME_INPUT_ROUTE_CHANGED: u32 = 1 << 5;
+/// Reserved for a dismissed top layer.
+pub const FRAME_INPUT_DISMISSED: u32 = 1 << 6;
+/// Reserved for the last frame before the View closes.
+pub const FRAME_INPUT_CLOSING: u32 = 1 << 7;
 
 /// Set in `FrameContext::output_flags` when the guest exhausts `frame_arena_size` during `render()`.
 pub const FRAME_OUTPUT_ARENA_OVERFLOW: u32 = 1 << 0;
-
 /// Set in `FrameContext::output_flags` when the guest has another frame to show and asks the Host to call `render()` again.
 pub const FRAME_OUTPUT_REQUEST_REDRAW: u32 = 1 << 1;
-
 /// Set in `FrameContext::output_flags` when a click inside the View gives the keys and the mouse to the guest.
 pub const FRAME_OUTPUT_WANTS_CAPTURE: u32 = 1 << 2;
-
 /// Set in `FrameContext::output_flags` when the guest read the hover of an element in this frame, so the Host calls `render()` again when the element under the pointer changes. A guest that leaves it clear runs no code when the hover changes, and the Host paints its declared hover and pressed states by itself.
 pub const FRAME_OUTPUT_HOVER_WAKE: u32 = 1 << 3;
-
-/// The bits of `FrameContext::output_flags` the Host reads back.
-pub const FRAME_OUTPUT_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
+/// Reserved for a frame the Host holds back until the data it waits for arrives.
+pub const FRAME_OUTPUT_HOLD: u32 = 1 << 4;
+/// Reserved for a View that asks before it closes with work the user has not saved.
+pub const FRAME_OUTPUT_UNSAVED_WORK: u32 = 1 << 5;
+/// The bits of `FrameContext::output_flags` this Host reads. Pass 0 refuses a frame that sets any other bit.
+pub const FRAME_OUTPUT_ACTIVE_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
     | FRAME_OUTPUT_REQUEST_REDRAW
     | FRAME_OUTPUT_WANTS_CAPTURE
     | FRAME_OUTPUT_HOVER_WAKE;
 
-/// Held while W or the up arrow is down. Every `FRAME_BUTTON_*` bit is set in `FrameContext::buttons` of the View with the capture and is 0 in every other View.
-pub const FRAME_BUTTON_FORWARD: u32 = 1 << 0;
-/// Held while S or the down arrow is down.
-pub const FRAME_BUTTON_BACKWARD: u32 = 1 << 1;
-/// Held while A is down.
-pub const FRAME_BUTTON_STRAFE_LEFT: u32 = 1 << 2;
-/// Held while D is down.
-pub const FRAME_BUTTON_STRAFE_RIGHT: u32 = 1 << 3;
-/// Held while the left arrow is down.
-pub const FRAME_BUTTON_TURN_LEFT: u32 = 1 << 4;
-/// Held while the right arrow is down.
-pub const FRAME_BUTTON_TURN_RIGHT: u32 = 1 << 5;
-/// Held while Space or the left mouse button is down.
-pub const FRAME_BUTTON_FIRE: u32 = 1 << 6;
-/// Held while E or the right mouse button is down.
-pub const FRAME_BUTTON_USE: u32 = 1 << 7;
-/// Held while either Shift is down.
-pub const FRAME_BUTTON_RUN: u32 = 1 << 8;
-/// Held while Q is down, and set for one `render()` per notch of the wheel turned up, with a `render()` in between where it is clear.
-pub const FRAME_BUTTON_PREVIOUS_WEAPON: u32 = 1 << 9;
-/// Held while R is down, and set for one `render()` per notch of the wheel turned down, with a `render()` in between where it is clear.
-pub const FRAME_BUTTON_NEXT_WEAPON: u32 = 1 << 10;
-/// Held while Enter is down.
-pub const FRAME_BUTTON_ENTER: u32 = 1 << 11;
-/// Held while Escape is down. Escape held for 600 ms also ends the capture.
-pub const FRAME_BUTTON_MENU: u32 = 1 << 12;
-/// Held while Tab is down.
-pub const FRAME_BUTTON_MAP: u32 = 1 << 13;
-/// Held while Y is down.
-pub const FRAME_BUTTON_YES: u32 = 1 << 14;
-/// Held while Backspace is down.
-pub const FRAME_BUTTON_MENU_BACK: u32 = 1 << 15;
+/// The `MOD_*` bits of `FrameContext::modifiers` and `InputEvent::modifiers`.
+pub const MOD_SHIFT: u16 = 1 << 0;
+pub const MOD_CTRL: u16 = 1 << 1;
+pub const MOD_ALT: u16 = 1 << 2;
+pub const MOD_SUPER: u16 = 1 << 3;
+
+/// The `InputEvent::kind` of a key pressed or repeated, read with `InputEvent::key`.
+pub const EVENT_KEY_DOWN: u16 = 1;
+/// The `InputEvent::kind` of a key let go, read with `InputEvent::key`.
+pub const EVENT_KEY_UP: u16 = 2;
+/// The `InputEvent::kind` of text typed or composed, read with `InputEvent::text_committed`.
+pub const EVENT_TEXT_COMMITTED: u16 = 3;
+/// The `InputEvent::kind` of a pointer that moved, pressed or let go, read with `InputEvent::pointer`.
+pub const EVENT_POINTER: u16 = 4;
+/// The `InputEvent::kind` of a turn of the wheel, read with `InputEvent::wheel`.
+pub const EVENT_WHEEL: u16 = 5;
+/// The `InputEvent::kind` of the locale, the time zone and the display preferences, read with `InputEvent::environment`. It
+/// arrives in the first frame.
+pub const EVENT_ENVIRONMENT: u16 = 6;
+/// Reserved for a gamepad.
+pub const EVENT_GAMEPAD: u16 = 7;
+/// Reserved for files dropped on the View.
+pub const EVENT_DROP: u16 = 8;
+
+/// Set in `KeyEvent::logical_key` for a named key, with the `HID_KEY_*` usage of that key in the low bits. Without it the
+/// value is the Unicode scalar of the key in the layout of the keyboard, or 0.
+pub const KEY_NAMED_BIT: u32 = 0x8000_0000;
+
+/// The `PointerEvent::pointer_kind` values.
+pub const POINTER_KIND_MOUSE: u8 = 0;
+pub const POINTER_KIND_TOUCH: u8 = 1;
+pub const POINTER_KIND_PEN: u8 = 2;
+/// The bits of `PointerEvent::buttons`, and `PointerEvent::button` is the bit index plus 1.
+pub const POINTER_BUTTON_PRIMARY: u8 = 1 << 0;
+pub const POINTER_BUTTON_SECONDARY: u8 = 1 << 1;
+pub const POINTER_BUTTON_MIDDLE: u8 = 1 << 2;
+pub const POINTER_BUTTON_BACK: u8 = 1 << 3;
+pub const POINTER_BUTTON_FORWARD: u8 = 1 << 4;
+/// The `PointerEvent::action` values.
+pub const POINTER_ACTION_MOVE: u8 = 0;
+pub const POINTER_ACTION_DOWN: u8 = 1;
+pub const POINTER_ACTION_UP: u8 = 2;
+pub const POINTER_ACTION_ENTER: u8 = 3;
+pub const POINTER_ACTION_LEAVE: u8 = 4;
+pub const POINTER_ACTION_CANCEL: u8 = 5;
+/// The `WheelEvent::unit` values.
+pub const WHEEL_UNIT_PIXEL: u8 = 0;
+pub const WHEEL_UNIT_LINE: u8 = 1;
+pub const WHEEL_UNIT_PAGE: u8 = 2;
+/// The bits of `EnvironmentEvent::env_flags`.
+pub const ENV_DARK: u16 = 1 << 0;
+pub const ENV_REDUCED_MOTION: u16 = 1 << 1;
+pub const ENV_HIGH_CONTRAST: u16 = 1 << 2;
+
+/// The USB HID usages of page `0x07` that `KeyEvent::scancode` and `FrameContext::scancodes_down` name. A scancode names the
+/// place of the key, so W A S D stay on the same keys under a Greek or an AZERTY layout.
+pub const HID_KEY_A: u8 = 0x04;
+pub const HID_KEY_B: u8 = 0x05;
+pub const HID_KEY_C: u8 = 0x06;
+pub const HID_KEY_D: u8 = 0x07;
+pub const HID_KEY_E: u8 = 0x08;
+pub const HID_KEY_F: u8 = 0x09;
+pub const HID_KEY_G: u8 = 0x0A;
+pub const HID_KEY_H: u8 = 0x0B;
+pub const HID_KEY_I: u8 = 0x0C;
+pub const HID_KEY_J: u8 = 0x0D;
+pub const HID_KEY_K: u8 = 0x0E;
+pub const HID_KEY_L: u8 = 0x0F;
+pub const HID_KEY_M: u8 = 0x10;
+pub const HID_KEY_N: u8 = 0x11;
+pub const HID_KEY_O: u8 = 0x12;
+pub const HID_KEY_P: u8 = 0x13;
+pub const HID_KEY_Q: u8 = 0x14;
+pub const HID_KEY_R: u8 = 0x15;
+pub const HID_KEY_S: u8 = 0x16;
+pub const HID_KEY_T: u8 = 0x17;
+pub const HID_KEY_U: u8 = 0x18;
+pub const HID_KEY_V: u8 = 0x19;
+pub const HID_KEY_W: u8 = 0x1A;
+pub const HID_KEY_X: u8 = 0x1B;
+pub const HID_KEY_Y: u8 = 0x1C;
+pub const HID_KEY_Z: u8 = 0x1D;
+pub const HID_KEY_1: u8 = 0x1E;
+pub const HID_KEY_2: u8 = 0x1F;
+pub const HID_KEY_3: u8 = 0x20;
+pub const HID_KEY_4: u8 = 0x21;
+pub const HID_KEY_5: u8 = 0x22;
+pub const HID_KEY_6: u8 = 0x23;
+pub const HID_KEY_7: u8 = 0x24;
+pub const HID_KEY_8: u8 = 0x25;
+pub const HID_KEY_9: u8 = 0x26;
+pub const HID_KEY_0: u8 = 0x27;
+pub const HID_KEY_ENTER: u8 = 0x28;
+pub const HID_KEY_ESCAPE: u8 = 0x29;
+pub const HID_KEY_BACKSPACE: u8 = 0x2A;
+pub const HID_KEY_TAB: u8 = 0x2B;
+pub const HID_KEY_SPACE: u8 = 0x2C;
+pub const HID_KEY_MINUS: u8 = 0x2D;
+pub const HID_KEY_EQUAL: u8 = 0x2E;
+pub const HID_KEY_BRACKET_LEFT: u8 = 0x2F;
+pub const HID_KEY_BRACKET_RIGHT: u8 = 0x30;
+pub const HID_KEY_BACKSLASH: u8 = 0x31;
+pub const HID_KEY_SEMICOLON: u8 = 0x33;
+pub const HID_KEY_QUOTE: u8 = 0x34;
+pub const HID_KEY_BACKQUOTE: u8 = 0x35;
+pub const HID_KEY_COMMA: u8 = 0x36;
+pub const HID_KEY_PERIOD: u8 = 0x37;
+pub const HID_KEY_SLASH: u8 = 0x38;
+pub const HID_KEY_CAPS_LOCK: u8 = 0x39;
+pub const HID_KEY_F1: u8 = 0x3A;
+pub const HID_KEY_F2: u8 = 0x3B;
+pub const HID_KEY_F3: u8 = 0x3C;
+pub const HID_KEY_F4: u8 = 0x3D;
+pub const HID_KEY_F5: u8 = 0x3E;
+pub const HID_KEY_F6: u8 = 0x3F;
+pub const HID_KEY_F7: u8 = 0x40;
+pub const HID_KEY_F8: u8 = 0x41;
+pub const HID_KEY_F9: u8 = 0x42;
+pub const HID_KEY_F10: u8 = 0x43;
+pub const HID_KEY_F11: u8 = 0x44;
+pub const HID_KEY_F12: u8 = 0x45;
+pub const HID_KEY_PRINT_SCREEN: u8 = 0x46;
+pub const HID_KEY_SCROLL_LOCK: u8 = 0x47;
+pub const HID_KEY_PAUSE: u8 = 0x48;
+pub const HID_KEY_INSERT: u8 = 0x49;
+pub const HID_KEY_HOME: u8 = 0x4A;
+pub const HID_KEY_PAGE_UP: u8 = 0x4B;
+pub const HID_KEY_DELETE: u8 = 0x4C;
+pub const HID_KEY_END: u8 = 0x4D;
+pub const HID_KEY_PAGE_DOWN: u8 = 0x4E;
+pub const HID_KEY_ARROW_RIGHT: u8 = 0x4F;
+pub const HID_KEY_ARROW_LEFT: u8 = 0x50;
+pub const HID_KEY_ARROW_DOWN: u8 = 0x51;
+pub const HID_KEY_ARROW_UP: u8 = 0x52;
+pub const HID_KEY_NUM_LOCK: u8 = 0x53;
+pub const HID_KEY_NUMPAD_DIVIDE: u8 = 0x54;
+pub const HID_KEY_NUMPAD_MULTIPLY: u8 = 0x55;
+pub const HID_KEY_NUMPAD_SUBTRACT: u8 = 0x56;
+pub const HID_KEY_NUMPAD_ADD: u8 = 0x57;
+pub const HID_KEY_NUMPAD_ENTER: u8 = 0x58;
+pub const HID_KEY_NUMPAD_1: u8 = 0x59;
+pub const HID_KEY_NUMPAD_2: u8 = 0x5A;
+pub const HID_KEY_NUMPAD_3: u8 = 0x5B;
+pub const HID_KEY_NUMPAD_4: u8 = 0x5C;
+pub const HID_KEY_NUMPAD_5: u8 = 0x5D;
+pub const HID_KEY_NUMPAD_6: u8 = 0x5E;
+pub const HID_KEY_NUMPAD_7: u8 = 0x5F;
+pub const HID_KEY_NUMPAD_8: u8 = 0x60;
+pub const HID_KEY_NUMPAD_9: u8 = 0x61;
+pub const HID_KEY_NUMPAD_0: u8 = 0x62;
+pub const HID_KEY_NUMPAD_DECIMAL: u8 = 0x63;
+pub const HID_KEY_INTL_BACKSLASH: u8 = 0x64;
+pub const HID_KEY_CONTEXT_MENU: u8 = 0x65;
+pub const HID_KEY_NUMPAD_EQUAL: u8 = 0x67;
+pub const HID_KEY_F13: u8 = 0x68;
+pub const HID_KEY_F14: u8 = 0x69;
+pub const HID_KEY_F15: u8 = 0x6A;
+pub const HID_KEY_F16: u8 = 0x6B;
+pub const HID_KEY_F17: u8 = 0x6C;
+pub const HID_KEY_F18: u8 = 0x6D;
+pub const HID_KEY_F19: u8 = 0x6E;
+pub const HID_KEY_F20: u8 = 0x6F;
+pub const HID_KEY_F21: u8 = 0x70;
+pub const HID_KEY_F22: u8 = 0x71;
+pub const HID_KEY_F23: u8 = 0x72;
+pub const HID_KEY_F24: u8 = 0x73;
+pub const HID_KEY_NUMPAD_COMMA: u8 = 0x85;
+pub const HID_KEY_INTL_RO: u8 = 0x87;
+pub const HID_KEY_KANA_MODE: u8 = 0x88;
+pub const HID_KEY_INTL_YEN: u8 = 0x89;
+pub const HID_KEY_CONVERT: u8 = 0x8A;
+pub const HID_KEY_NON_CONVERT: u8 = 0x8B;
+pub const HID_KEY_LANG1: u8 = 0x90;
+pub const HID_KEY_LANG2: u8 = 0x91;
+pub const HID_KEY_CONTROL_LEFT: u8 = 0xE0;
+pub const HID_KEY_SHIFT_LEFT: u8 = 0xE1;
+pub const HID_KEY_ALT_LEFT: u8 = 0xE2;
+pub const HID_KEY_SUPER_LEFT: u8 = 0xE3;
+pub const HID_KEY_CONTROL_RIGHT: u8 = 0xE4;
+pub const HID_KEY_SHIFT_RIGHT: u8 = 0xE5;
+pub const HID_KEY_ALT_RIGHT: u8 = 0xE6;
+pub const HID_KEY_SUPER_RIGHT: u8 = 0xE7;
 
 /// The id of a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `choice`, `toggle` or `checkbox`
 /// draws it disabled, and the Host paints no hover and no press for it and hands it to no guest as `FrameContext::hover_id`, in
@@ -843,12 +1008,20 @@ impl SectionLayout {
 }
 
 /// Shared 256-byte header at the start of the Ephemeral Frame Arena (`frame_arena_offset`, passed in `a0`), in four cache lines.
-/// The Host writes lines 0 and 1 and `typed` in line 3 before `render()`, the guest writes line 2, and every reserved field is 0 on entry and ignored on read back.
+/// The Host writes lines 0, 1 and 3 before `render()` and the guest writes line 2. Pass 0 refuses a frame that sets a reserved
+/// output bit or a reserved output field, and the reserved input fields reach the guest as 0.
 /// A guest on `nak-sdk` reads the input fields from the `&FrameContext` its `render` gets, and `Ui` writes the output fields when `render` returns.
 ///
-/// The Host calls `render()` for the first frame, on a press in the View, on a redraw request, on a change of the field with focus, an edit or an Enter in that field, and on a change of the hover when the last frame set `FRAME_OUTPUT_HOVER_WAKE`.
-/// In the View with the capture it also calls it when the capture starts or ends, a button changes, the mouse moves, the wheel turns or text is typed.
+/// The Host calls `render()` for the first frame, on a press in the View, on a redraw request, on a change of the field with focus,
+/// an edit or an Enter in that field, on a key or text the active View receives, and on a change of the hover when the last frame
+/// set `FRAME_OUTPUT_HOVER_WAKE`. In the View with the capture it also calls it when the capture starts or ends, the mouse moves or
+/// the wheel turns.
 /// Window resizes, page wheel scrolling, and pointer moves outside capture do not run guest code, so a guest writes all of its content in every frame and leaves sizes to the Host.
+///
+/// The input region is the last `host_input_bytes` bytes of the Frame Arena, `input_base = frame_arena_offset + frame_arena_size -
+/// host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes when `FRAME_INPUT_TEXT_EDITED` or
+/// `FRAME_INPUT_TEXT_SUBMITTED` is set (always at `input_base`), the `InputEvent` array at `events_offset`, and the texts the
+/// events point at. Every `*_offset` of the input region is a guest address, 0 when its length or count is 0.
 // @PERF align(64) puts each line on one L1 cache line, so a guest that reads line 0 and writes line 2 touches two lines, and align(256) would also realign the Host stack where run_render takes the struct by value
 // @INVARIANT Integer-only fields so rv32im guests never require hardware FPU instructions or soft-float routines
 #[rustfmt::skip]
@@ -859,26 +1032,26 @@ pub struct FrameContext {
     pub viewport_w         : u16,
     /// Like `viewport_w`, the height.
     pub viewport_h         : u16,
-    /// The pointer relative to the View, or -1 outside it. With `FRAME_INPUT_HAS_CAPTURE` set, the mouse motion in counts since the previous `render()`, saturated at the `i16` limits.
+    /// The logical pixels per thousand device pixels, `DEFAULT_SCALE_PERMILLE`.
+    pub scale_permille     : u16,
+    /// The `MOD_*` keys held when the Host built this frame.
+    pub modifiers          : u16,
+    /// The pointer relative to the View, or -1 outside it. With `FRAME_INPUT_HAS_CAPTURE` set, the point where the pointer was locked.
     pub mouse_x            : i16,
     /// Like `mouse_x`, on the vertical axis.
     pub mouse_y            : i16,
+    /// The `FRAME_INPUT_*` bits.
+    pub input_flags        : u32,
     /// The id under the pointer as of the last `render()` the Host ran, which is also `hover_ids[0]`. It follows the pointer only in a guest that sets `FRAME_OUTPUT_HOVER_WAKE`.
     pub hover_id           : u64,
     /// The id of the element the left button pressed since the previous `render()`, or 0. It is the element under the pointer drawn last among those whose id is not 0, or 0 when that element has `DISABLED_ID`, so a press on an enabled or disabled child leaves its parent unclicked. The Host sets it on the press of the button.
     pub clicked_id         : u64,
+    /// The id of the text input with the focus, or 0.
+    pub focused_id         : u64,
     /// Microseconds since `nak` started, in whole milliseconds. It never goes back, and `Ui::request_redraw_at` takes a time on the same clock.
     // @SECURITY: Rounded to millisecond precision in in-process multi-origin mode;
     // full microsecond precision in Process-per-Origin mode.
     pub timestamp_us       : u64,
-    /// How far the page of the View is scrolled down, in pixels from the top. A wheel scroll moves the page without calling `render()`, so this holds the offset from the last `render()` call.
-    pub scroll_y           : i32,
-    /// The `FRAME_INPUT_*` bits.
-    pub input_flags        : u32,
-    /// The `FRAME_BUTTON_*` bits held in this frame, all 0 in a View without the capture.
-    pub buttons            : u32,
-    /// The bytes of `typed` that hold text, at most `FRAME_TYPED_SIZE`.
-    pub typed_len          : u32,
     /// The guest address of this `FrameContext` and the start of the Frame Arena.
     pub frame_arena_offset : u32,
     /// The bytes of the Frame Arena, the `frame_arena_size` of `nak_main!` rounded up to a 16 KB page.
@@ -889,35 +1062,212 @@ pub struct FrameContext {
     pub heap_size          : u32,
     /// The id under the pointer and then the ids of its ancestors that have one, nearest first, with 0 in the slots left. The walk stops at `DISABLED_ID`, so a disabled element under the pointer leaves all zeros and one above the pointer leaves itself and the ancestors past it out. A tree with more ids above the pointer loses the outermost ones.
     pub hover_ids          : [u64; FRAME_HOVER_IDS],
-    /// The id of the text input with the focus, or 0.
-    pub focused_id         : u64,
+    /// Reserved for the route of the View in the input region, 0.
+    pub route_offset       : u32,
     /// Reserved, 0.
-    pub reserved_in2       : u64,
+    pub route_len          : u32,
+    /// The guest address of the `InputEvent` array in the input region, oldest first.
+    pub events_offset      : u32,
+    /// The events at `events_offset`. Events that do not fit the input region wait for the next `render()` in their order.
+    pub events_count       : u32,
     /// The `FRAME_OUTPUT_*` bits.
     pub output_flags       : u32,
     /// The elements written from `FRAME_ELEMENTS_OFFSET` up.
     pub element_count      : u32,
-    /// Counts the text and the ext table written down from the top of the Frame Arena.
+    /// Counts the text and the ext table written down from the bottom of the input region.
     pub frame_bytes_used   : u32,
+    /// The guest address of the ext table, `ext_count` words of `u32` 4-byte aligned in `.rodata`, `.data + .bss`, the
+    /// heap, the last `frame_bytes_used` bytes below the input region or the input region, or 0 with no table. A table the
+    /// Host cannot read fails the frame.
+    pub ext_offset         : u32,
+    /// The words of the ext table, at most `MAX_EXT_WORDS`.
+    pub ext_count          : u32,
+    /// Reserved for submissions to the Host, 0.
+    pub sqe_offset         : u32,
+    /// Reserved, 0.
+    pub sqe_count          : u32,
     /// Reserved, 0.
     pub reserved_out0      : u32,
     /// 0 asks for no timed redraw. Any other value asks the Host to call `render()` again once `timestamp_us` has reached it.
     /// `FRAME_OUTPUT_REQUEST_REDRAW` asks for the next frame and wins when both are set. Any input event listed on `FrameContext` still runs `render()` earlier, and the time written in that frame replaces this one.
     pub redraw_at_us       : u64,
-    /// The guest address of the ext table, `ext_count` words of `u32` 4-byte aligned in `.rodata`, `.data + .bss`, the
-    /// heap or the last `frame_bytes_used` bytes of the Frame Arena, or 0 with no table. A table the Host cannot read fails
-    /// the frame.
-    pub ext_offset         : u32,
-    /// The words of the ext table, at most `MAX_EXT_WORDS`.
-    pub ext_count          : u32,
+    /// Reserved for a wake of a hidden View, 0.
+    pub wake_at_us         : u64,
     /// The id of a text input of this frame that asks for the focus, or 0. The Host moves the focus to it in the active View when neither the address bar nor the capture holds the keys.
     pub requested_focus_id : u64,
+    /// Reserved for the title of the View, 0.
+    pub title_offset       : u32,
     /// Reserved, 0.
-    pub reserved_out2      : [u64; 3],
-    /// The text typed since the previous `render()` while the View has the keys and the mouse, in the layout of the keyboard and in whole characters, and the rest waits for the next `render()`.
-    pub typed              : [u8; FRAME_TYPED_SIZE],
+    pub title_len          : u32,
+    /// One bit for each `HID_KEY_*` scancode held while this View receives the keys, scancode `n` at bit `n % 64` of word `n / 64`.
+    pub scancodes_down     : [u64; 4],
+    /// Reserved for completions of the Host, 0.
+    pub cqe_offset         : u32,
     /// Reserved, 0.
-    pub reserved           : [u64; 4],
+    pub cqe_count          : u32,
+    /// Reserved for the boxes the guest watches, 0.
+    pub watch_offset       : u32,
+    /// Reserved, 0.
+    pub watch_count        : u32,
+    /// Milliseconds since 1970-01-01 UTC when the Host built this frame. It can go back when the clock of the computer is set.
+    pub wall_clock_ms      : u64,
+    /// The bytes of the input region at the top of the Frame Arena, a multiple of `HOST_INPUT_ALIGN` and at most
+    /// `frame_arena_size / MAX_HOST_INPUT_DIVISOR`. The guest writes no byte there and none above it.
+    pub host_input_bytes   : u32,
+    /// Reserved, 0.
+    pub reserved_in        : u32,
+}
+
+impl FrameContext {
+    /// Whether the key at `scancode`, a `HID_KEY_*`, is held.
+    #[inline]
+    pub const fn is_scancode_down(&self, scancode: u8) -> bool {
+        (self.scancodes_down[(scancode / 64) as usize] >> (scancode % 64)) & 1 != 0
+    }
+
+    /// The guest address where the input region starts.
+    #[inline]
+    pub const fn calculate_input_base(&self) -> u32 {
+        self.frame_arena_offset + self.frame_arena_size - self.host_input_bytes
+    }
+}
+
+/// The edit of a text input since the previous `render()`, at the start of the input region with its `inserted_len` bytes of
+/// UTF-8 after it. The guest replaces the `removed` bytes from `start` with them only while its buffer holds `base_len` bytes,
+/// and `start` and `start + removed` fall on character boundaries.
+#[rustfmt::skip]
+#[repr(C, align(8))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct TextSplice {
+    /// The id of the text input the edit and the Enter belong to, also after the focus left it.
+    pub field_id     : u64,
+    pub base_len     : u32,
+    pub start        : u32,
+    pub removed      : u32,
+    pub inserted_len : u32,
+}
+
+/// One event of the input region, an `EVENT_*` kind, the `MOD_*` keys held and 28 bytes of payload read with the method of the kind.
+/// A guest skips a kind it does not know.
+#[repr(C, align(4))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct InputEvent {
+    pub kind: u16,
+    pub modifiers: u16,
+    pub payload: [u32; 7],
+}
+
+impl InputEvent {
+    /// The key of an `EVENT_KEY_DOWN` or an `EVENT_KEY_UP`.
+    #[inline]
+    pub fn key(&self) -> Option<KeyEvent> {
+        matches!(self.kind, EVENT_KEY_DOWN | EVENT_KEY_UP).then(|| bytemuck::cast(self.payload))
+    }
+
+    /// The text of an `EVENT_TEXT_COMMITTED`.
+    #[inline]
+    pub fn text_committed(&self) -> Option<TextCommittedEvent> {
+        (self.kind == EVENT_TEXT_COMMITTED).then(|| bytemuck::cast(self.payload))
+    }
+
+    /// The pointer of an `EVENT_POINTER`.
+    #[inline]
+    pub fn pointer(&self) -> Option<PointerEvent> {
+        (self.kind == EVENT_POINTER).then(|| bytemuck::cast(self.payload))
+    }
+
+    /// The wheel of an `EVENT_WHEEL`.
+    #[inline]
+    pub fn wheel(&self) -> Option<WheelEvent> {
+        (self.kind == EVENT_WHEEL).then(|| bytemuck::cast(self.payload))
+    }
+
+    /// The environment of an `EVENT_ENVIRONMENT`.
+    #[inline]
+    pub fn environment(&self) -> Option<EnvironmentEvent> {
+        (self.kind == EVENT_ENVIRONMENT).then(|| bytemuck::cast(self.payload))
+    }
+}
+
+/// The payload of `EVENT_KEY_DOWN` and `EVENT_KEY_UP`.
+#[rustfmt::skip]
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct KeyEvent {
+    /// The `HID_KEY_*` place of the key.
+    pub scancode    : u16,
+    /// 1 for a key held long enough to repeat, 0 for the first press and for a release.
+    pub repeat      : u8,
+    pub reserved0   : u8,
+    /// The Unicode scalar of the key in the layout of the keyboard, `KEY_NAMED_BIT` with the `HID_KEY_*` usage of a named key
+    /// (Enter, Tab, Escape, Backspace, Delete, Space, the arrows, Home, End, Page Up, Page Down, F1 to F24), or 0.
+    pub logical_key : u32,
+    pub reserved    : [u32; 5],
+}
+
+/// The payload of `EVENT_TEXT_COMMITTED`, `text_len` bytes of UTF-8 at the guest address `text_offset` in the input region.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct TextCommittedEvent {
+    pub text_offset: u32,
+    pub text_len: u32,
+    pub reserved: [u32; 5],
+}
+
+/// The payload of `EVENT_POINTER`. Positions and motion are in sixteenths: `x_subpx` and `y_subpx` of a logical pixel of the View,
+/// the point where the pointer was locked under the capture. Under the capture `delta_x` and `delta_y` hold the motion in
+/// sixteenths of a count of the mouse, with no DPI and no acceleration, and they are 0 outside it.
+#[rustfmt::skip]
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PointerEvent {
+    pub x_subpx      : i32,
+    pub y_subpx      : i32,
+    pub delta_x      : i32,
+    pub delta_y      : i32,
+    pub pointer_id   : u16,
+    /// A `POINTER_KIND_*`.
+    pub pointer_kind : u8,
+    /// The `POINTER_BUTTON_*` bits held after this event.
+    pub buttons      : u8,
+    pub pressure     : u16,
+    pub tilt_x       : i8,
+    pub tilt_y       : i8,
+    /// A `POINTER_ACTION_*`.
+    pub action       : u8,
+    /// The button of a press or a release, 1 to 5 for the bits of `POINTER_BUTTON_*` in order, 0 for a move.
+    pub button       : u8,
+    pub reserved0    : u16,
+}
+
+/// The payload of `EVENT_WHEEL`, in sixteenths of the `WHEEL_UNIT_*` of `unit`. A positive `dy_subpx` scrolls down toward the end
+/// of a page and a positive `dx_subpx` scrolls right. It arrives under the capture and in a View whose page cannot scroll.
+#[rustfmt::skip]
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct WheelEvent {
+    pub dx_subpx  : i32,
+    pub dy_subpx  : i32,
+    pub unit      : u8,
+    pub reserved0 : [u8; 3],
+    pub reserved  : [u32; 4],
+}
+
+/// The payload of `EVENT_ENVIRONMENT`, with the BCP 47 locale of the user at the guest address `locale_offset` in the input region.
+#[rustfmt::skip]
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct EnvironmentEvent {
+    pub locale_offset      : u32,
+    pub locale_len         : u32,
+    /// The minutes the local time is ahead of UTC.
+    pub utc_offset_minutes : i16,
+    /// The `ENV_*` bits.
+    pub env_flags          : u16,
+    /// The `ABI_VERSION` of the Host.
+    pub host_abi_version   : u16,
+    pub reserved0          : u16,
+    pub reserved           : [u32; 3],
 }
 
 /// Flat 64-byte UI node emitted by `.nak` guests at the start of the Ephemeral Frame Arena.
@@ -957,47 +1307,6 @@ pub struct UiElement {
     /// The `DIR_*` direction in bits 0 and 1 and the heading level from `HEADING_LEVEL_SHIFT`.
     pub dir_and_level : u8,
     pub a11y_flags    : u16,
-}
-
-/// A text input buffer of a guest as `text_field` and `text_area` write it, with the address of its `u32` length, its capacity in bytes and its length in this frame.
-#[derive(Copy, Clone)]
-pub struct TextBufferRef {
-    address: u32,
-    capacity: u32,
-    len: u32,
-}
-
-impl TextBufferRef {
-    /// # Safety
-    ///
-    /// `address` is the 4-byte aligned header `{ len: u32, bytes: [u8; capacity] }` of a buffer that lives for the whole run and that the Host may overwrite between two calls of `render()`, and `len` is at most `capacity`.
-    pub const unsafe fn from_raw(address: u32, capacity: u32, len: u32) -> Self {
-        Self {
-            address,
-            capacity,
-            len,
-        }
-    }
-
-    /// The guest address of the `u32` length in front of the bytes.
-    pub const fn address(self) -> u32 {
-        self.address
-    }
-
-    /// The bytes the buffer holds at most.
-    pub const fn capacity(self) -> u32 {
-        self.capacity
-    }
-
-    /// The bytes of text in the buffer when this reference was made.
-    pub const fn len(self) -> u32 {
-        self.len
-    }
-
-    /// Whether `len` is 0.
-    pub const fn is_empty(self) -> bool {
-        self.len == 0
-    }
 }
 
 /// 48-byte GPU instance record written directly into mapped VRAM by Pass 4 of the Host layout solver.
@@ -1114,40 +1423,66 @@ const _: () = {
     assert!(offset_of!(NakManifestSection, description) == 164);
     assert!(SIGNED_PREFIX_SIZE == 135);
 
-    // 3. FrameContext is four L1 cache lines at frame_arena_offset (passed in a0), input in lines 0 and 1 and output in line 2, every offset inside the 12-bit lw immediate
+    // 3. FrameContext is four L1 cache lines at frame_arena_offset (passed in a0), input in lines 0, 1 and 3 and output in line 2, every offset inside the 12-bit lw immediate
     assert!(size_of::<FrameContext>() == 4 * CPU_CACHE_LINE_SIZE);
     assert!(align_of::<FrameContext>() == CPU_CACHE_LINE_SIZE);
     assert!(FRAME_CONTEXT_SIZE as usize == size_of::<FrameContext>());
     assert!(FRAME_ELEMENTS_OFFSET == FRAME_CONTEXT_SIZE);
     assert!(offset_of!(FrameContext, viewport_w) == 0);
     assert!(offset_of!(FrameContext, viewport_h) == 2);
-    assert!(offset_of!(FrameContext, mouse_x) == 4);
-    assert!(offset_of!(FrameContext, mouse_y) == 6);
-    assert!(offset_of!(FrameContext, hover_id) == 8);
-    assert!(offset_of!(FrameContext, clicked_id) == 16);
-    assert!(offset_of!(FrameContext, timestamp_us) == 24);
-    assert!(offset_of!(FrameContext, scroll_y) == 32);
-    assert!(offset_of!(FrameContext, input_flags) == 36);
-    assert!(offset_of!(FrameContext, buttons) == 40);
-    assert!(offset_of!(FrameContext, typed_len) == 44);
+    assert!(offset_of!(FrameContext, scale_permille) == 4);
+    assert!(offset_of!(FrameContext, modifiers) == 6);
+    assert!(offset_of!(FrameContext, mouse_x) == 8);
+    assert!(offset_of!(FrameContext, mouse_y) == 10);
+    assert!(offset_of!(FrameContext, input_flags) == 12);
+    assert!(offset_of!(FrameContext, hover_id) == 16);
+    assert!(offset_of!(FrameContext, clicked_id) == 24);
+    assert!(offset_of!(FrameContext, focused_id) == 32);
+    assert!(offset_of!(FrameContext, timestamp_us) == 40);
     assert!(offset_of!(FrameContext, frame_arena_offset) == 48);
     assert!(offset_of!(FrameContext, frame_arena_size) == 52);
     assert!(offset_of!(FrameContext, heap_offset) == 56);
     assert!(offset_of!(FrameContext, heap_size) == 60);
     assert!(offset_of!(FrameContext, hover_ids) == 64);
-    assert!(offset_of!(FrameContext, focused_id) == 112);
-    assert!(offset_of!(FrameContext, reserved_in2) == 120);
+    assert!(offset_of!(FrameContext, route_offset) == 112);
+    assert!(offset_of!(FrameContext, route_len) == 116);
+    assert!(offset_of!(FrameContext, events_offset) == 120);
+    assert!(offset_of!(FrameContext, events_count) == 124);
     assert!(offset_of!(FrameContext, output_flags) == 128);
     assert!(offset_of!(FrameContext, element_count) == 132);
     assert!(offset_of!(FrameContext, frame_bytes_used) == 136);
-    assert!(offset_of!(FrameContext, reserved_out0) == 140);
-    assert!(offset_of!(FrameContext, redraw_at_us) == 144);
-    assert!(offset_of!(FrameContext, ext_offset) == 152);
-    assert!(offset_of!(FrameContext, ext_count) == 156);
-    assert!(offset_of!(FrameContext, requested_focus_id) == 160);
-    assert!(offset_of!(FrameContext, reserved_out2) == 168);
-    assert!(offset_of!(FrameContext, typed) == 192);
-    assert!(offset_of!(FrameContext, reserved) == 224);
+    assert!(offset_of!(FrameContext, ext_offset) == 140);
+    assert!(offset_of!(FrameContext, ext_count) == 144);
+    assert!(offset_of!(FrameContext, sqe_offset) == 148);
+    assert!(offset_of!(FrameContext, sqe_count) == 152);
+    assert!(offset_of!(FrameContext, reserved_out0) == 156);
+    assert!(offset_of!(FrameContext, redraw_at_us) == 160);
+    assert!(offset_of!(FrameContext, wake_at_us) == 168);
+    assert!(offset_of!(FrameContext, requested_focus_id) == 176);
+    assert!(offset_of!(FrameContext, title_offset) == 184);
+    assert!(offset_of!(FrameContext, title_len) == 188);
+    assert!(offset_of!(FrameContext, scancodes_down) == 192);
+    assert!(offset_of!(FrameContext, cqe_offset) == 224);
+    assert!(offset_of!(FrameContext, cqe_count) == 228);
+    assert!(offset_of!(FrameContext, watch_offset) == 232);
+    assert!(offset_of!(FrameContext, watch_count) == 236);
+    assert!(offset_of!(FrameContext, wall_clock_ms) == 240);
+    assert!(offset_of!(FrameContext, host_input_bytes) == 248);
+    assert!(offset_of!(FrameContext, reserved_in) == 252);
+    assert!(size_of::<TextSplice>() == 24 && align_of::<TextSplice>() == 8);
+    assert!(size_of::<InputEvent>() == 32 && align_of::<InputEvent>() == 4);
+    assert!(size_of::<KeyEvent>() == 28 && size_of::<TextCommittedEvent>() == 28);
+    assert!(size_of::<PointerEvent>() == 28 && size_of::<WheelEvent>() == 28);
+    assert!(size_of::<EnvironmentEvent>() == 28);
+    assert!(
+        offset_of!(PointerEvent, pointer_id) + 4 == 20
+            && offset_of!(PointerEvent, action) + 4 == 28
+    );
+    assert!(offset_of!(EnvironmentEvent, host_abi_version) + 4 == 16);
+    assert!(
+        (size_of::<TextSplice>() as u32).is_multiple_of(HOST_INPUT_ALIGN)
+            && (size_of::<InputEvent>() as u32).is_multiple_of(HOST_INPUT_ALIGN)
+    );
     assert!(ARENA_CODE_OFFSET == SHARED_SECTION_ALIGN);
     assert!(SHARED_SECTION_ALIGN.is_multiple_of(OS_PAGE_SIZE));
     assert!(STACK_TOP.is_multiple_of(SHARED_SECTION_ALIGN));

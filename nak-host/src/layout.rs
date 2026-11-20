@@ -21,7 +21,7 @@ use nak_abi::{
     EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE,
     EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH,
     EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, FONT_STYLE_MASK,
-    FRAME_HOVER_IDS, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK,
+    FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK,
     HEADING_LEVEL_SHIFT, ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
     LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT, LAYOUT_RESERVED_BITS,
     LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM,
@@ -284,6 +284,7 @@ pub enum LayoutError {
         ext_offset: u32,
         ext_count: u32,
     },
+    InvalidFrameOutput,
 }
 
 impl LayoutError {
@@ -434,13 +435,13 @@ pub struct CaretTarget {
     pub x: i32,
 }
 
-/// A text input of the last Pass 0, with the guest address of its length header, its capacity in bytes, and whether it holds many lines.
+/// A text input of the last Pass 0, with the length its guest buffer held before Pass 0 dropped the line breaks of a field of one line, its capacity in bytes, and whether it holds many lines.
 #[rustfmt::skip]
 #[derive(Copy, Clone)]
 pub struct TextInput {
     pub id           : u64,
     pub index        : usize,
-    pub address      : u32,
+    pub guest_len    : u32,
     pub capacity     : u32,
     pub is_multiline : bool,
 }
@@ -507,10 +508,19 @@ impl CapturedFrame {
     ) -> Result<(), LayoutError> {
         self.text_inputs.clear();
         let ctx = arena.read_frame_context();
+        // @SECURITY A reserved output bit or field fails the frame, so a guest built for a later Host never runs here with a part of its output dropped
+        let has_reserved_output = (ctx.output_flags & !FRAME_OUTPUT_ACTIVE_BITS) != 0
+            || (ctx.sqe_offset | ctx.sqe_count | ctx.reserved_out0) != 0
+            || (ctx.title_offset | ctx.title_len) != 0
+            || ctx.wake_at_us != 0;
+        if has_reserved_output {
+            cold_path();
+            return Err(LayoutError::InvalidFrameOutput);
+        }
         let frame_bytes_used = ctx.frame_bytes_used;
         self.frame_bytes_used = frame_bytes_used;
-        // @SECURITY Pass 0 is the boundary against the guest, so an unknown bit reaches neither the solver nor the DevTools
-        self.output_flags = ctx.output_flags & FRAME_OUTPUT_BITS;
+        let readable_tail = arena.calculate_readable_tail(frame_bytes_used);
+        self.output_flags = ctx.output_flags;
         self.redraw_at_us = ctx.redraw_at_us;
 
         text_bytes.clear();
@@ -524,7 +534,7 @@ impl CapturedFrame {
             arena.read_ext_words(
                 ctx.ext_offset,
                 ctx.ext_count,
-                frame_bytes_used,
+                readable_tail,
                 &mut self.ext_words,
             )
         };
@@ -542,7 +552,7 @@ impl CapturedFrame {
             text_bytes: &mut *text_bytes,
             rgba_scratch: &mut self.rgba_scratch,
             text_inputs: &mut self.text_inputs,
-            frame_bytes_used,
+            readable_tail,
             has_invalid_text: false,
         };
         let read = arena.read_elements(
@@ -744,6 +754,11 @@ impl LayoutSolver {
         {
             return &composed.text;
         }
+        self.get_frame_text(i)
+    }
+
+    /// The text Pass 0 copied for the element `i`, with no IME preedit composed into it.
+    pub fn get_frame_text(&self, i: usize) -> &str {
         let elem = &self.frame.elements()[i];
         if elem.text_len == 0 || is_pixels(elem.layout_flags) {
             return "";
@@ -3224,7 +3239,7 @@ struct Pass0Visitor<'a> {
     text_bytes        : &'a mut Vec<u8>,
     rgba_scratch      : &'a mut Vec<u8>,
     text_inputs       : &'a mut Vec<TextInput>,
-    frame_bytes_used  : u32,
+    readable_tail     : u32,
     has_invalid_text  : bool,
 }
 
@@ -3297,7 +3312,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
             let copied = arena.append_slice(
                 elem.text_offset,
                 elem.text_len,
-                self.frame_bytes_used,
+                self.readable_tail,
                 MAX_TEXT_BYTES,
                 self.text_bytes,
             );
@@ -3350,7 +3365,7 @@ impl Pass0Visitor<'_> {
         let copied = arena.append_slice(
             offset,
             len,
-            self.frame_bytes_used,
+            self.readable_tail,
             MAX_FRAME_ARENA_SIZE as usize,
             self.rgba_scratch,
         );
@@ -3401,7 +3416,7 @@ impl Pass0Visitor<'_> {
         self.text_inputs.push(TextInput {
             id,
             index,
-            address,
+            guest_len: (text_bytes.len() - start) as u32,
             capacity,
             is_multiline: (flags & LAYOUT_TEXT_WRAP) != 0,
         });

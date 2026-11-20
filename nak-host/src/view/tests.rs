@@ -216,7 +216,7 @@ fn an_animating_view_stays_slow_for_its_count_of_fast_jobs_and_any_other_view_fo
         let mut view = open_image(image);
         let mut timings = FrameTimings::default();
         view.render(FrameContext::default(), &mut timings);
-        let mut adopt_job_of = |guest_us: f64, deadline: Option<Duration>, is_opening: bool| {
+        let mut adopt_job_of = |cost_us: f64, deadline: Option<Duration>, is_opening: bool| {
             let mut job = view
                 .dispatch_render(
                     FrameContext::default(),
@@ -226,8 +226,7 @@ fn an_animating_view_stays_slow_for_its_count_of_fast_jobs_and_any_other_view_fo
                 )
                 .expect("a guest View that holds its instance hands out a job");
             job.run();
-            job.guest_us = guest_us;
-            job.pass0_us = 0.0;
+            job.cost_us = cost_us;
             view.adopt_render(job, deadline, &mut timings);
             view.renders_past_deadline()
         };

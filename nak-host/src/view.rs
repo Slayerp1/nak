@@ -21,6 +21,7 @@ use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult,
     LayoutSolver, TextSelection,
 };
+use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::scroll::Glide;
@@ -575,6 +576,7 @@ impl View {
             pass0: Ok(()),
             guest_us: 0.0,
             pass0_us: 0.0,
+            cost_us: 0.0,
         })
     }
 
@@ -591,7 +593,14 @@ impl View {
     // @PERF A job run on the main thread takes the frame the solver read last, so Pass 0 writes a buffer still in cache, and a guest fault hands the frame back so the pane keeps it
     pub fn run_held_job(&mut self, mut job: RenderJob) -> RenderJob {
         self.solver.swap_frame(&mut job.frame);
+        // @PERF A held job costs the CPU time of the main thread where the OS has a fine clock, because one preemption
+        // inside a fast job would mark an animating View slow for SLOW_REDRAW_JOBS jobs and send its next jobs to a worker.
+        // A worker job keeps the wall time, since the frame waits for the moment it arrives.
+        let thread_started_us = read_thread_cpu_us();
         job.run();
+        if let Some((started_us, ended_us)) = thread_started_us.zip(read_thread_cpu_us()) {
+            job.cost_us = ended_us - started_us;
+        }
         if job.result.is_err() {
             self.solver.swap_frame(&mut job.frame);
         }
@@ -652,11 +661,11 @@ impl View {
         if is_opening && self.is_running() {
             self.state = ViewState::Running { hot_frames: 0 };
         }
-        let render_us = job.guest_us + job.pass0_us;
+        let cost_us = job.cost_us;
         self.avg_job_us = if is_opening {
-            render_us
+            cost_us
         } else {
-            self.avg_job_us + (render_us - self.avg_job_us) / AVERAGED_JOBS
+            self.avg_job_us + (cost_us - self.avg_job_us) / AVERAGED_JOBS
         };
         let deadline_us = deadline
             .filter(|_| !is_opening)
@@ -664,14 +673,14 @@ impl View {
         // @PERF A job past the deadline keeps an animating View slow for SLOW_REDRAW_JOBS jobs under three quarters of it and any other View for one, because a guest whose slow jobs come between cheap ones loses a frame of the screen each time it crosses back
         self.slow_jobs = match deadline_us {
             None => 0,
-            Some(deadline_us) if render_us >= deadline_us => {
+            Some(deadline_us) if cost_us >= deadline_us => {
                 if self.is_animating() {
                     SLOW_REDRAW_JOBS
                 } else {
                     1
                 }
             }
-            Some(deadline_us) if render_us < deadline_us * BACK_UNDER_DEADLINE_RATIO => {
+            Some(deadline_us) if cost_us < deadline_us * BACK_UNDER_DEADLINE_RATIO => {
                 self.slow_jobs.saturating_sub(1)
             }
             Some(_) => self.slow_jobs,
@@ -1320,6 +1329,7 @@ pub struct RenderJob {
     pass0    : Result<(), LayoutError>,
     guest_us : f64,
     pass0_us : f64,
+    cost_us  : f64,
 }
 
 impl RenderJob {
@@ -1336,6 +1346,7 @@ impl RenderJob {
             self.pass0 = self.frame.capture_and_validate_pass0(&self.instance.view());
             self.pass0_us = calculate_elapsed_us(pass0_started);
         }
+        self.cost_us = self.guest_us + self.pass0_us;
     }
 }
 

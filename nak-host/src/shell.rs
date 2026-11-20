@@ -38,7 +38,7 @@ use nak_abi::{
     DISABLED_ID, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED,
     FRAME_INPUT_TEXT_SUBMITTED, FrameContext, GpuPrimitive,
 };
-use nak_ui::{Style, id, item_id};
+use nak_ui::{Style, clicked_item, id, item_id};
 use tab::{MAX_VIEWS, Tab};
 use ui::{
     ADDRESS_ID_NAME, BAR_RELOAD_ID_NAME, DEVTOOLS, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X,
@@ -2065,13 +2065,13 @@ impl Shell {
     }
 
     fn find_tab_index(&self, id_name: &str, clicked_id: u64) -> Option<usize> {
-        self.tabs
-            .iter()
-            .position(|tab| item_id(id_name, tab.serial) == clicked_id)
+        let serial = clicked_item(clicked_id, id_name)?;
+        self.tabs.iter().position(|tab| tab.serial == serial)
     }
 
     fn find_view_index(&self, id_name: &str, clicked_id: u64) -> Option<usize> {
-        (0..self.get_tab().views.len()).find(|&index| item_id(id_name, index as u32) == clicked_id)
+        let index = clicked_item(clicked_id, id_name)? as usize;
+        (index < self.get_tab().views.len()).then_some(index)
     }
 
     fn find_shortcut_id(&self, event: &KeyEvent, is_shortcut: bool) -> Option<u64> {

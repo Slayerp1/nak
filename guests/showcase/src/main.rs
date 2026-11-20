@@ -3,8 +3,8 @@
 
 use nak_sdk::{
     FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS,
-    ICON_RELOAD, ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, id,
-    item_id, nak_main,
+    ICON_RELOAD, ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant,
+    clicked_item, id, item_id, nak_main,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -140,10 +140,10 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
         OPEN_MODAL => app.modal_open = true,
         CLOSE_MODAL | MODAL_BACKDROP => app.modal_open = false,
         _ => {
-            for index in 0..SECTION_LABELS.len() as u32 {
-                if clicked_id == item_id(SECTION_ID_NAME, index) {
-                    app.section = index;
-                }
+            if let Some(section) = clicked_item(clicked_id, SECTION_ID_NAME)
+                && section < SECTION_LABELS.len() as u32
+            {
+                app.section = section;
             }
         }
     }

@@ -82,6 +82,7 @@ nak_main!(render, state: App = App { clicks: 0 }, title = "Counter", description
 - Sizes are device pixels. Colors are `0xRRGGBBAA`.
 - An element takes presses only with an id made with `id("save")` or `item_id("row", i)`. Passing `DISABLED_ID` disables a button, icon button, choice, toggle or checkbox, while 0 leaves an element with its parent.
 - A builder returns a `Response` with `clicked`, `focused`, `edited` and `submitted`.
+- `clicked_item(frame.clicked_id, "row")` gives the `i` of the clicked `item_id("row", i)`, and `None` for any other click.
 - `ui.request_redraw()` asks for the next frame, for an animation.
 - `ui.request_redraw_at(frame.timestamp_us + 500_000)` asks for one frame half a second later.
 

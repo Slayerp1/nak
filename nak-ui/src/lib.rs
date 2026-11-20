@@ -81,6 +81,8 @@ pub const CHECKBOX_SIZE: u16 = 18;
 pub const DISABLED_ALPHA: u8 = 0x60;
 /// The font size of the icon of `Ui::icon_button` and `Ui::banner`, in pixels.
 pub const ICON_FONT_SIZE: u16 = 20;
+/// The bits an `id` or a `child_id` can hold. Bit 63 is 1 in every `item_id` and in no other id, so the two kinds never meet.
+pub const ID_PLAIN_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
 /// The words at the start of the ext table that `find_ext_idx` looks at for an equal record, so a frame with
 /// thousands of records keeps every search short. A record past them is written again.
 pub const MAX_EXT_DEDUP_WORDS: usize = 512;
@@ -100,6 +102,7 @@ pub const TOGGLE_WIDTH: u16 = 40;
 pub const U32_DIGITS: usize = 10;
 const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
+const ITEM_TAG_BIT: u32 = 1 << 31;
 const BADGE_HEIGHT: u16 = 26;
 const CHECKBOX_RADIUS: u16 = 4;
 const CHECK_MARK_FONT_SIZE: u16 = 16;
@@ -652,6 +655,12 @@ impl<S: ElementSink> Ui<S> {
             edited: focused && self.input_flags & FRAME_INPUT_TEXT_EDITED != 0,
             submitted: focused && self.input_flags & FRAME_INPUT_TEXT_SUBMITTED != 0,
         }
+    }
+
+    /// The `idx` of the `item_id(name, idx)` clicked in this frame, read with `clicked_item`.
+    #[inline]
+    pub fn clicked_item(&self, name: &str) -> Option<u32> {
+        clicked_item(self.clicked_id, name)
     }
 
     /// The elements written so far in this frame.
@@ -1746,23 +1755,37 @@ pub enum Tone {
     Danger,
 }
 
-/// FNV-1a 64 of `name`, with 0 mapped to 1 because the Host hit tests only elements whose id is not 0.
-/// Ids are global within a frame. Two elements with the same id share the click, `is_hovered` and the pressed state, and the Host paints a declared hover on the one under the pointer.
+/// FNV-1a 64 of `name` within `ID_PLAIN_MASK`, with 0 mapped to 1 because the Host hit tests only elements whose id is not 0.
+/// Ids are global within a frame. Two elements with the same id share the click, `is_hovered` and the pressed state, and the
+/// Host paints a declared hover on the one under the pointer.
 pub const fn id(name: &str) -> u64 {
-    replace_zero(hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes()))
+    replace_zero(hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes()) & ID_PLAIN_MASK)
 }
 
-/// The id of item `idx` of the list `name`, for the elements a loop writes, with 0 mapped to 1 like `id`.
-/// Ids are global within a frame. Two elements with the same id share the click, `is_hovered` and the pressed state, and the Host paints a declared hover on the one under the pointer.
+/// The id of item `idx` of the list `name`, with the tag of `name` in the upper 32 bits and `idx` in the lower 32 bits.
+/// The tag is the XOR of the two halves of FNV-1a 64 of `name` with bit 31 set, and `0xFFFF_FFFF` becomes `0xFFFF_FFFE`
+/// so that no item is `DISABLED_ID`. Two names with the same tag share their ids, about one pair in two billion.
+/// Ids are global within a frame. Two elements with the same id share the click, `is_hovered` and the pressed state, and the
+/// Host paints a declared hover on the one under the pointer.
 #[inline]
 pub const fn item_id(name: &str, idx: u32) -> u64 {
-    let hash = hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes());
-    replace_zero((hash ^ idx as u64).wrapping_mul(FNV64_PRIME))
+    ((calculate_item_tag(name) as u64) << 32) | idx as u64
 }
 
-/// The id of the part `id` inside the element `parent_id`, for a component that gives each of its parts an id, with 0 mapped to 1 like `id`.
-pub const fn child_id(parent_id: u64, id: u64) -> u64 {
-    replace_zero(hash_fnv1a_64(parent_id, &id.to_le_bytes()))
+/// The `idx` of `item_id(name, idx)` when `clicked_id` is that id, and `None` for any other id, 0 and `DISABLED_ID` included.
+#[inline]
+pub const fn clicked_item(clicked_id: u64, name: &str) -> Option<u32> {
+    if (clicked_id >> 32) as u32 == calculate_item_tag(name) {
+        Some(clicked_id as u32)
+    } else {
+        None
+    }
+}
+
+/// The id of the part `part_id` inside the element `parent_id`, for a component that gives each of its parts an id, within
+/// `ID_PLAIN_MASK` and with 0 mapped to 1 like `id`.
+pub const fn child_id(parent_id: u64, part_id: u64) -> u64 {
+    replace_zero(hash_fnv1a_64(parent_id, &part_id.to_le_bytes()) & ID_PLAIN_MASK)
 }
 
 /// `rgba` with its alpha byte replaced by `alpha`.
@@ -2011,6 +2034,13 @@ const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+const fn calculate_item_tag(name: &str) -> u32 {
+    let hash = hash_fnv1a_64(FNV64_OFFSET_BASIS, name.as_bytes());
+    let tag = ((hash >> 32) as u32 ^ hash as u32) & !ITEM_TAG_BIT;
+    let tag = if tag == !ITEM_TAG_BIT { tag - 1 } else { tag };
+    tag | ITEM_TAG_BIT
+}
+
 const fn replace_zero(hash: u64) -> u64 {
     if hash == 0 { 1 } else { hash }
 }
@@ -2029,25 +2059,32 @@ const fn with_leaf_kind(flags: u32, kind: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
-
-    use std::vec::Vec;
-
     use super::*;
 
-    const INDEXED_NAMES: [&str; 2] = ["open", "hide"];
-    const INDEX_COUNT: u32 = 10_000;
+    const LIST: &str = "col_0";
+    const OTHER_LIST: &str = "col_1";
 
-    // Catches an item_id that maps two indices or two names with the same index to one id, or returns the id 0 that the Host never hit tests.
+    // Catches a clicked_item that reads an index out of an item of another list, a plain id, 0 or DISABLED_ID
     #[test]
-    fn item_id_gives_every_name_and_index_a_separate_nonzero_id() {
-        let mut ids: Vec<u64> = INDEXED_NAMES
-            .iter()
-            .flat_map(|name| (0..INDEX_COUNT).map(|idx| item_id(name, idx)))
-            .collect();
-        assert!(ids.iter().all(|&id| id != 0));
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(ids.len(), INDEXED_NAMES.len() * INDEX_COUNT as usize);
+    fn clicked_item_reads_back_the_index_of_its_own_list_only() {
+        for idx in [0, 1, u32::MAX] {
+            assert_eq!(clicked_item(item_id(LIST, idx), LIST), Some(idx));
+            assert_eq!(clicked_item(item_id(OTHER_LIST, idx), LIST), None);
+        }
+        let others = [0, DISABLED_ID, id(LIST), child_id(item_id(LIST, 0), 1)];
+        for clicked_id in others {
+            assert_eq!(clicked_item(clicked_id, LIST), None);
+        }
+    }
+
+    // Catches an id or a child_id that keeps bit 63 of its hash, which lets a plain id be equal to an item_id
+    #[test]
+    fn plain_ids_keep_bit_63_clear_and_stay_nonzero() {
+        let parent = id(LIST);
+        for part in 0..16 {
+            for plain in [parent, child_id(parent, part)] {
+                assert!(plain & !ID_PLAIN_MASK == 0 && plain != 0);
+            }
+        }
     }
 }

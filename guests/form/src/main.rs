@@ -2,8 +2,8 @@
 #![no_main]
 
 use nak_sdk::{
-    DISABLED_ID, FrameContext, Style, TextBuffer, TextSource, Tone, Ui, Variant, id, item_id,
-    nak_main,
+    DISABLED_ID, FrameContext, Style, TextBuffer, TextSource, Tone, Ui, Variant, clicked_item, id,
+    item_id, nak_main,
 };
 
 const NAME: u64 = id("name");
@@ -62,10 +62,10 @@ fn apply_click(app: &mut App, clicked_id: u64) {
         NEWSLETTER => app.newsletter = !app.newsletter,
         PUBLIC => app.public = !app.public,
         _ => {
-            for index in 0..PLANS.len() as u32 {
-                if clicked_id == item_id(PLAN_ID_NAME, index) {
-                    app.plan = index;
-                }
+            if let Some(plan) = clicked_item(clicked_id, PLAN_ID_NAME)
+                && plan < PLANS.len() as u32
+            {
+                app.plan = plan;
             }
         }
     }

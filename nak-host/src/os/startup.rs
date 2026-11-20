@@ -1,5 +1,5 @@
 //! Host operating system boundary for process startup and the console of the parent shell.
-//! Filters idle or absent Vulkan drivers and implicit layers before instance creation unless overridden by environment variables, raises the main thread above normal priority on Windows, tracks startup stage timings from process birth, and wraps the parent console for the text printed before exit and release error dialogs.
+//! Filters idle Vulkan drivers and implicit layers, raises the main thread, and times the startup stages from process birth.
 
 use std::env;
 use std::time::Instant;
@@ -101,10 +101,11 @@ pub(crate) unsafe fn prepare(is_display_filter_wanted: bool) -> bool {
         .iter()
         .all(|variable| env::var_os(variable).is_none());
     unsafe {
-        os::prepare();
         let has_display_filter =
             is_driver_filter_allowed && os::disable_vulkan_drivers(is_display_filter_wanted);
         disable_implicit_vulkan_layers();
+        // @INVARIANT The environment writes come first because the Linux prepare can start the thread that asks rtkit
+        os::prepare();
         has_display_filter
     }
 }
@@ -425,10 +426,13 @@ mod os {
     use std::fs;
     use std::os::fd::AsRawFd;
     use std::path::Path;
+    use std::thread;
 
     use super::DRIVER_FILTER_VARIABLE;
+    use crate::os::rtkit;
 
     const FILE_TABLE_SLOTS: u64 = 1024;
+    const MAIN_THREAD_NICE: libc::c_int = -5;
     const DRM_CLASS: &str = "/sys/class/drm";
     #[rustfmt::skip]
     const VULKAN_DRIVERS_BY_KERNEL_DRIVER: [(&str, &[&str]); 6] = [
@@ -453,6 +457,7 @@ mod os {
 
     pub(super) unsafe fn prepare() {
         grow_file_table();
+        raise_main_thread();
     }
 
     pub(super) unsafe fn disable_vulkan_drivers(is_display_filter_wanted: bool) -> bool {
@@ -522,6 +527,37 @@ mod os {
                 libc::close(copy);
             }
         }
+    }
+
+    // @PERF The main thread runs at nice -5, because at nice 0 it waits whole scheduler slices behind the busy threads
+    // of other programs, and a thread asks rtkit when the nice limit of the session refuses the setpriority
+    fn raise_main_thread() {
+        // @SAFETY These calls read the ids of this thread and of the user and change the scheduling of this thread,
+        // with the sched_param on the stack
+        let tid = unsafe { libc::gettid() };
+        let who = tid as libc::id_t;
+        let is_untouched = unsafe { libc::sched_getscheduler(0) } == libc::SCHED_OTHER
+            && unsafe { libc::getpriority(libc::PRIO_PROCESS, who) } == 0;
+        if !is_untouched {
+            return;
+        }
+        let normal = libc::sched_param { sched_priority: 0 };
+        let policy = libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK;
+        // @INVARIANT Reset on fork goes on before the nice drops, so every thread spawned later starts at nice 0,
+        // the render workers that run guest code included
+        if unsafe { libc::sched_setscheduler(0, policy, &normal) } != 0 {
+            return;
+        }
+        if unsafe { libc::setpriority(libc::PRIO_PROCESS, who, MAIN_THREAD_NICE) } == 0 {
+            return;
+        }
+        let Some(bus_path) = rtkit::find_system_bus() else {
+            return;
+        };
+        let uid = unsafe { libc::getuid() };
+        let _ = thread::Builder::new()
+            .name("rtkit".to_owned())
+            .spawn(move || rtkit::raise_thread(&bus_path, uid, tid as u64, MAIN_THREAD_NICE));
     }
 
     fn find_disabled_vulkan_drivers(
@@ -669,6 +705,28 @@ mod os {
                 ["*intel*", "*radeon*", "*nouveau*", "*nvidia*"]
             );
             assert_eq!(disabled.idle, ["*lvp*"]);
+        }
+
+        // Catches a raise that leaves reset on fork off, so the render workers spawned later run untrusted guest code
+        // at the raised nice, and a raise of a thread the user started with another nice or policy.
+        #[test]
+        fn the_raise_sets_reset_on_fork_on_an_untouched_thread_and_leaves_any_other_alone() {
+            thread::spawn(|| {
+                // @SAFETY These calls read the scheduling of this thread
+                let tid = unsafe { libc::gettid() } as libc::id_t;
+                let policy_before = unsafe { libc::sched_getscheduler(0) };
+                let is_untouched = policy_before == libc::SCHED_OTHER
+                    && unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) } == 0;
+                raise_main_thread();
+                let policy_after = unsafe { libc::sched_getscheduler(0) };
+                if is_untouched {
+                    assert_eq!(policy_after, libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK);
+                } else {
+                    assert_eq!(policy_after, policy_before);
+                }
+            })
+            .join()
+            .expect("the raised thread finishes");
         }
     }
 }

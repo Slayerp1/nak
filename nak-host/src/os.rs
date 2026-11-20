@@ -5,4 +5,6 @@ pub mod associations;
 pub mod clipboard;
 pub mod desktop;
 pub mod files;
+#[cfg(target_os = "linux")]
+mod rtkit;
 pub mod startup;

@@ -15,8 +15,9 @@ use super::interpreter::{
 #[cfg(target_arch = "x86_64")]
 use super::jit::NativeCode;
 use super::{GuestFault, MmuSandbox, VerifiedNak, verify_nak};
+use crate::layout::TEXT_INPUT_LEAF;
 use nak_abi::{
-    ABI_VERSION, FRAME_ELEMENTS_OFFSET, FrameContext, LAYOUT_TEXT_INPUT, NAK_MAGIC, NakHeader,
+    ABI_VERSION, FRAME_ELEMENTS_OFFSET, FrameContext, LEAF_KIND_MASK, NAK_MAGIC, NakHeader,
     OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SectionLayout, UiElement,
 };
 
@@ -213,7 +214,7 @@ pub(crate) fn build_field_steps_image(rows: [[u64; 3]; 2]) -> Vec<u8> {
     let data = [&[0u8; FIELD_STEPS_TABLE][..], &table].concat();
     let assemble = |data_offset: u32| {
         let [load_upper, add_lower] = li(T0, data_offset);
-        let [flags_upper, flags_lower] = li(T3, LAYOUT_TEXT_INPUT);
+        let [flags_upper, flags_lower] = li(T3, TEXT_INPUT_LEAF);
         let row = FIELD_STEPS_TABLE as i32;
         [
             load_upper,
@@ -283,13 +284,13 @@ pub(crate) fn build_static_frame_image(elements: &[UiElement]) -> Vec<u8> {
     let layout = SectionLayout::from_header(&header).unwrap();
     let frame: Vec<UiElement> = elements
         .iter()
-        .map(|&element| match element.layout_flags & LAYOUT_TEXT_INPUT {
-            0 => element,
-            _ => UiElement {
+        .map(|&element| match element.layout_flags & LEAF_KIND_MASK {
+            TEXT_INPUT_LEAF => UiElement {
                 text_offset: layout.data_offset,
                 text_len: (STATIC_FIELD_BYTES - 4) as u32,
                 ..element
             },
+            _ => element,
         })
         .collect();
     let code: Vec<u8> = assemble(layout.data_offset)

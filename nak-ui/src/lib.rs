@@ -48,16 +48,21 @@
 use core::fmt;
 
 use nak_abi::{
-    ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
+    A11Y_MODAL, A11Y_SELECTED, A11Y_TOGGLED, ALIGN_CENTER, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
+    ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
+    DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
     EXT_HOVER_PAINT, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
     EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
-    EXT_SIZING_BLOCK_WORDS, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
-    FrameContext, ICON_CHECK, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS,
-    ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, LAYOUT_COL,
-    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY,
-    LAYOUT_RGBA_BUFFER, LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP,
-    MAX_EXT_RECORD_WORDS, TextBufferRef, UiElement, count_ext_record_words,
+    EXT_SIZING_BLOCK_WORDS, FONT_PX_MASK, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED,
+    FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CHECK, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES,
+    ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT,
+    ICON_WARNING, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP,
+    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_RGBA_BUFFER, LEAF_TEXT_INPUT,
+    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE,
+    ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextBufferRef, UiElement,
+    count_ext_record_words,
 };
 
 /// The font size of `Ui::badge`, in pixels.
@@ -74,6 +79,9 @@ pub const CHECKBOX_SIZE: u16 = 18;
 pub const DISABLED_ALPHA: u8 = 0x60;
 /// The font size of the icon of `Ui::icon_button` and `Ui::banner`, in pixels.
 pub const ICON_FONT_SIZE: u16 = 20;
+/// The words at the start of the ext table that `find_ext_idx` looks at for an equal record, so a frame with
+/// thousands of records keeps every search short. A record past them is written again.
+pub const MAX_EXT_DEDUP_WORDS: usize = 512;
 /// The font size of the label of `Ui::selectable_pill` and `Ui::tab_pill`, in pixels.
 pub const PILL_FONT_SIZE: u16 = 16;
 /// The padding of `Ui::style_pill_group` and the room between two of its pills, in pixels.
@@ -146,7 +154,8 @@ const BUTTON_STYLE: Style = Style::new()
     .h(BUTTON_HEIGHT)
     .pad_xy(12, 0)
     .font(BUTTON_FONT_SIZE)
-    .radius(6);
+    .radius(6)
+    .role(ROLE_BUTTON);
 const _: () = assert!(size_of::<Style>() == size_of::<UiElement>());
 
 /// `style_button`, `style_badge` and `style_panel` return a widget `Style` ready to adjust and pass to `text` or `container`, and copying `ui.theme` into a local lets a child closure read colors while borrowing `ui`.
@@ -259,7 +268,8 @@ impl<S: ElementSink> Ui<S> {
         height: u16,
     ) -> Response {
         let mut element = self.build_element(style);
-        element.layout_flags |= LAYOUT_RGBA_BUFFER;
+        element.layout_flags = with_leaf_kind(element.layout_flags, LEAF_RGBA_BUFFER);
+        element.role = ROLE_IMAGE;
         element.bg_color = u32::from(width) | u32::from(height) << 16;
         if !self.overflow && !self.sink.write_pixels(&mut element, pixels) {
             self.overflow = true;
@@ -271,7 +281,7 @@ impl<S: ElementSink> Ui<S> {
     #[inline(always)]
     pub fn bake(&mut self, style: Style<Ext>) -> Style {
         let Style { element, ext } = style;
-        let base_ext_idx = element.ext_idx();
+        let base_ext_idx = element.ext_idx;
         let has_bounds = (ext.min_w | ext.max_w | ext.min_h | ext.max_h) != 0;
         let ext_idx = if base_ext_idx == 0 && !has_bounds {
             let hover = ext.hover.unwrap_or(Paint::NONE);
@@ -316,9 +326,10 @@ impl<S: ElementSink> Ui<S> {
             .row()
             .w(width)
             .pad_xy(PILL_PADDING, 0)
-            .gap(PILL_GAP);
+            .gap(PILL_GAP)
+            .role(ROLE_TAB);
         let pill = if active {
-            pill.bg(theme.surface)
+            pill.bg(theme.surface).a11y(A11Y_SELECTED)
         } else {
             self.bake(pill.hover(Paint::new().bg(theme.surface_hover)))
         };
@@ -395,8 +406,7 @@ impl<S: ElementSink> Ui<S> {
     where
         S: HostSink,
     {
-        let mut style = style.into_style(self);
-        style.element.layout_flags |= LAYOUT_TEXT_INPUT;
+        let style = style.into_style(self).text_input_leaf();
         self.text(style, text)
     }
 
@@ -456,7 +466,9 @@ impl<S: ElementSink> Ui<S> {
             .w(width)
             .pad(16)
             .gap(12)
-            .id(child_id(backdrop_id, MODAL_PANEL));
+            .id(child_id(backdrop_id, MODAL_PANEL))
+            .role(ROLE_DIALOG)
+            .a11y(A11Y_MODAL);
         self.container(backdrop, |ui| {
             ui.container(panel, children);
         })
@@ -492,7 +504,8 @@ impl<S: ElementSink> Ui<S> {
             .expand_w()
             .h(PROGRESS_BAR_HEIGHT)
             .radius(PROGRESS_BAR_RADIUS)
-            .bg(theme.surface_hover);
+            .bg(theme.surface_hover)
+            .role(ROLE_PROGRESS);
         self.container(track, |ui| {
             let fill = Style::new()
                 .w_permille(permille)
@@ -578,16 +591,18 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// The `Style` of `selectable_pill`.
+    #[inline]
     pub fn style_selectable_pill(&mut self, id: u64, selected: bool) -> Style {
-        let variant = if selected {
-            Variant::Primary
+        let (variant, a11y_flags) = if selected {
+            (Variant::Primary, A11Y_SELECTED)
         } else {
-            Variant::Ghost
+            (Variant::Ghost, 0)
         };
         self.style_button(id, variant)
             .pad_xy(SELECTABLE_PILL_PADDING_X, 0)
             .radius(SELECTABLE_PILL_RADIUS)
             .font(PILL_FONT_SIZE)
+            .a11y(a11y_flags)
     }
 
     /// A field fills the width of its row and takes no width from its text, and its text sits on one line centered in its height.
@@ -729,7 +744,8 @@ impl<S: ElementSink> Ui<S> {
             .bg(blend_opaque(theme.surface, color, TONE_FILL_ALPHA))
             .border(color, 1)
             .shadow(8)
-            .id(BANNER_PANEL);
+            .id(BANNER_PANEL)
+            .role(ROLE_BANNER);
         self.container(banner, |ui| {
             if matches!(tone, Tone::Warning | Tone::Danger) {
                 let icon_style = Style::new().font(ICON_FONT_SIZE).text_color(color);
@@ -747,7 +763,7 @@ impl<S: ElementSink> Ui<S> {
 
     fn write_toggle(&mut self, id: u64, label: WrittenText, on: bool) -> Response {
         let paint = self.declare_switch_paint(id, on);
-        self.container(paint.row, |ui| {
+        self.container(paint.row.role(ROLE_SWITCH), |ui| {
             let track = Style::new()
                 .w(TOGGLE_WIDTH)
                 .h(TOGGLE_HEIGHT)
@@ -773,7 +789,7 @@ impl<S: ElementSink> Ui<S> {
 
     fn write_checkbox(&mut self, id: u64, label: WrittenText, checked: bool) -> Response {
         let paint = self.declare_switch_paint(id, checked);
-        self.container(paint.row, |ui| {
+        self.container(paint.row.role(ROLE_CHECKBOX), |ui| {
             let check_box = Style::new()
                 .row()
                 .center_main()
@@ -813,12 +829,14 @@ impl<S: ElementSink> Ui<S> {
             let ext_idx = self.declare_component_paint(slot, hover, Paint::new().bg(active_bg));
             (id, ext_idx, [fill, mark, theme.text])
         };
+        let toggled = if on { A11Y_TOGGLED } else { 0 };
         let row = Style::new()
             .row()
             .center_cross()
             .gap(8)
             .no_select()
-            .id(row_id);
+            .id(row_id)
+            .a11y(toggled);
         SwitchPaint {
             row,
             ext_idx,
@@ -846,8 +864,7 @@ impl<S: ElementSink> Ui<S> {
         buffer: TextBufferRef,
         placeholder: &str,
     ) -> Response {
-        let mut style = style.into_style(self);
-        style.element.layout_flags |= LAYOUT_TEXT_INPUT;
+        let mut style = style.into_style(self).text_input_leaf();
         style.element.text_offset = buffer.address();
         style.element.text_len = buffer.capacity();
         let shows_placeholder = buffer.is_empty() && style.element.id != self.focused_id;
@@ -855,7 +872,7 @@ impl<S: ElementSink> Ui<S> {
             .overlay()
             .font(TEXT_FIELD_FONT_SIZE)
             .text_color(self.theme.text_muted);
-        if style.element.layout_flags & LAYOUT_WRAP == 0 {
+        if style.element.layout_flags & LAYOUT_TEXT_WRAP == 0 {
             hint = hint.anchor_center_y();
         }
         self.container(style, |ui| {
@@ -1115,6 +1132,10 @@ impl Style {
                 corner_radius: 0,
                 border_width: 0,
                 shadow_blur: 0,
+                ext_idx: 0,
+                role: 0,
+                dir_and_level: 0,
+                a11y_flags: 0,
             },
             ext: (),
         }
@@ -1122,29 +1143,39 @@ impl Style {
 }
 
 impl<E: Copy> Style<E> {
-    /// Lays the children out left to right, the main axis of a row.
+    /// Lays the children out left to right, the main axis of a row. After `wrap` the row breaks into lines.
     pub const fn row(mut self) -> Self {
-        self.element.layout_flags = (self.element.layout_flags & !LAYOUT_COL) | LAYOUT_ROW;
+        let mode = if (self.element.layout_flags & LAYOUT_TEXT_WRAP) != 0 {
+            CONTAINER_WRAP_GREEDY
+        } else {
+            CONTAINER_ROW
+        };
+        self.element.layout_flags = with_container_mode(self.element.layout_flags, mode);
         self
     }
 
     /// Lays the children out top to bottom, the main axis of a column. An element with neither `row` nor `col` is a column.
     pub const fn col(mut self) -> Self {
-        self.element.layout_flags = (self.element.layout_flags & !LAYOUT_ROW) | LAYOUT_COL;
+        self.element.layout_flags = with_container_mode(self.element.layout_flags, CONTAINER_COL);
         self
     }
 
     /// Breaks a row or a text into lines at the width of the element. Without `expand_w` the element is as wide as its content on one line, up to the width of the parent.
     /// The lines of a row start at its top. In a row taller than its lines they stay there, so a row with a `min_h` that wants its lines in the middle sits inside a parent that centers it.
     pub const fn wrap(mut self) -> Self {
-        self.element.layout_flags |= LAYOUT_WRAP;
+        let flags = self.element.layout_flags | LAYOUT_TEXT_WRAP;
+        self.element.layout_flags = if (flags & CONTAINER_MODE_MASK) == CONTAINER_ROW {
+            with_container_mode(flags, CONTAINER_WRAP_GREEDY)
+        } else {
+            flags
+        };
         self
     }
 
     /// Places the children in columns as wide as the first child, as many as the width holds, each child in the shortest column. A child with `expand_w` and a `w` or a `min_w` takes it as the narrowest column, and the columns share the whole width, also past the `max_w` of a child.
     pub const fn masonry(mut self) -> Self {
         self.element.layout_flags =
-            (self.element.layout_flags & !LAYOUT_COL) | LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_MASONRY;
+            with_container_mode(self.element.layout_flags, CONTAINER_WRAP_MASONRY);
         self
     }
 
@@ -1171,49 +1202,52 @@ impl<E: Copy> Style<E> {
 
     /// Centers the children along the main axis. A wrapping row centers each line, and a masonry centers its block of columns.
     pub const fn center_main(mut self) -> Self {
-        self.element.layout_flags |= ALIGN_CENTER_MAIN;
+        let flags = self.element.layout_flags & !MAIN_ALIGN_MASK;
+        self.element.layout_flags = flags | ALIGN_CENTER << MAIN_ALIGN_SHIFT;
         self
     }
 
     /// Centers each child across the main axis. In a wrapping row the child is centered in the height of its line.
     pub const fn center_cross(mut self) -> Self {
-        self.element.layout_flags |= ALIGN_CENTER_CROSS;
+        let flags = self.element.layout_flags & !CROSS_ALIGN_MASK;
+        self.element.layout_flags = flags | ALIGN_CENTER << CROSS_ALIGN_SHIFT;
         self
     }
 
     /// Takes the element out of the flow of its parent. It takes no room from its siblings and lies over the inner box of the parent, at its top left or where an `anchor_*` puts it. An overlay written after its siblings is drawn above them.
     pub const fn overlay(mut self) -> Self {
-        self.element.layout_flags |= LAYOUT_OVERLAY;
+        let flags = self.element.layout_flags & !PLACEMENT_MASK;
+        self.element.layout_flags = flags | PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
         self
     }
 
     /// Puts an overlay against the right edge of the inner box of its parent.
     pub const fn anchor_right(mut self) -> Self {
-        self.element.layout_flags |= ANCHOR_RIGHT;
+        self.element.layout_flags |= ANCHOR_INLINE_END;
         self
     }
 
     /// Puts an overlay against the bottom edge of the inner box of its parent.
     pub const fn anchor_bottom(mut self) -> Self {
-        self.element.layout_flags |= ANCHOR_BOTTOM;
+        self.element.layout_flags |= ANCHOR_BLOCK_END;
         self
     }
 
     /// Centers an overlay across the width of the inner box of its parent.
     pub const fn anchor_center_x(mut self) -> Self {
-        self.element.layout_flags |= ANCHOR_CENTER_X;
+        self.element.layout_flags |= ANCHOR_CENTER_INLINE;
         self
     }
 
     /// Centers an overlay across the height of the inner box of its parent.
     pub const fn anchor_center_y(mut self) -> Self {
-        self.element.layout_flags |= ANCHOR_CENTER_Y;
+        self.element.layout_flags |= ANCHOR_CENTER_BLOCK;
         self
     }
 
     /// Centers an overlay in the inner box of its parent.
     pub const fn anchor_center(mut self) -> Self {
-        self.element.layout_flags |= ANCHOR_CENTER_X | ANCHOR_CENTER_Y;
+        self.element.layout_flags |= ANCHOR_CENTER_INLINE | ANCHOR_CENTER_BLOCK;
         self
     }
 
@@ -1258,9 +1292,9 @@ impl<E: Copy> Style<E> {
     }
 
     /// Sets the font size of the text in pixels. The Host draws the baked size nearest it, 12, 14, 16, 20 or 24, with a tie going to the larger size, so 18 draws at 20 and 0 draws at 12.
-    /// A line of text is 15, 17, 19, 24 and 29 pixels tall at those five sizes.
+    /// A line of text is 15, 17, 19, 24 and 29 pixels tall at those five sizes. A size above 1023 counts as 1023.
     pub const fn font(mut self, px: u16) -> Self {
-        self.element.font_size = px;
+        self.element.font_size = if px > FONT_PX_MASK { FONT_PX_MASK } else { px };
         self
     }
 
@@ -1357,7 +1391,23 @@ impl Style {
     }
 
     const fn ext(mut self, ext_idx: u32) -> Self {
-        self.element.set_ext_idx(ext_idx);
+        self.element.ext_idx = ext_idx;
+        self
+    }
+
+    const fn role(mut self, role: u8) -> Self {
+        self.element.role = role;
+        self
+    }
+
+    const fn a11y(mut self, flags: u16) -> Self {
+        self.element.a11y_flags |= flags;
+        self
+    }
+
+    const fn text_input_leaf(mut self) -> Self {
+        self.element.layout_flags = with_leaf_kind(self.element.layout_flags, LEAF_TEXT_INPUT);
+        self.element.role = ROLE_TEXT_INPUT;
         self
     }
 }
@@ -1689,10 +1739,12 @@ pub const fn pick_icon_text(icon: char) -> &'static str {
     }
 }
 
-/// The `ext_idx` of the record of `table` equal to `record`, or 0 when the table holds none. The table holds whole records, so the scan steps from one mask word to the next.
+/// The `ext_idx` of the record of `table` equal to `record` among the records in its first `MAX_EXT_DEDUP_WORDS`
+/// words, or 0 when they hold none. The table holds whole records, so the scan steps from one mask word to the next.
 // @PERF Compares word by word, because the equality of two slices of u32 can become a memcmp call on rv32im
 #[inline(always)]
 pub fn find_ext_idx(table: &[u32], record: &[u32]) -> u32 {
+    let table = table.get(..MAX_EXT_DEDUP_WORDS).unwrap_or(table);
     let mut start = 0;
     while let Some(candidate) = table.get(start..start + record.len()) {
         if candidate
@@ -1855,6 +1907,14 @@ const fn replace_zero(hash: u64) -> u64 {
 
 fn clamp_to_u16(value: i32) -> u16 {
     u16::try_from(value.max(0)).unwrap_or(u16::MAX)
+}
+
+const fn with_container_mode(flags: u32, mode: u32) -> u32 {
+    (flags & !CONTAINER_MODE_MASK) | mode
+}
+
+const fn with_leaf_kind(flags: u32, kind: u32) -> u32 {
+    (flags & !LEAF_KIND_MASK) | kind << LEAF_KIND_SHIFT
 }
 
 #[cfg(test)]

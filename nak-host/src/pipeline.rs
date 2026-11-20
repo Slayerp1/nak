@@ -18,7 +18,10 @@ use crate::atlas::{Atlas, BakedAtlas, PIXELS};
 use crate::fetch::tests::parse_link;
 use crate::fetch::{LoadError, LoadPayload, LoadResult, RemoteAddress};
 use crate::layout::tests::PRIMITIVE_CAPACITY;
-use crate::layout::{ClipRect, FontAtlas, LayoutError, LayoutSolveResult, LayoutSolver};
+use crate::layout::{
+    ClipRect, FontAtlas, LayoutError, LayoutSolveResult, LayoutSolver, OVERLAY, RGBA_BUFFER_LEAF,
+    TEXT_INPUT_LEAF,
+};
 use crate::os::startup::StartupTimer;
 use crate::renderer::{CLEAR_RGBA, RendererError, VulkanBase, read_validation_message_count};
 use crate::sandbox::test_support::{
@@ -36,15 +39,20 @@ use crate::view::{
     FrameTimings, View, ViewError, calculate_hot_frame_instructions, create_instance,
 };
 use nak_abi::{
-    ABI_VERSION, ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_SIZE, DISABLED_ID, EXT_ACTIVE_PAINT,
+    A11Y_KNOWN_BITS, ABI_VERSION, ALIGN_BASELINE, ALIGN_END, ARENA_CODE_OFFSET, CONTAINER_GRID,
+    CONTAINER_MODE_MASK, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CROSS_ALIGN_SHIFT,
+    DEFAULT_FRAME_ARENA_SIZE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT,
     EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_PAINT_BG, EXT_SIZING,
-    EnvelopeError, FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW,
-    FrameContext, GpuPrimitive, HeaderError, LAYOUT_COL, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER,
-    LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WRAP, MAX_DESCRIPTION_SIZE, MAX_EXT_WORDS,
-    MAX_FRAME_ARENA_SIZE, MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION, MetadataTextError, NakHeader,
-    NakManifestSection, OS_PAGE_SIZE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA,
-    PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION,
-    TLV_TAG_TITLE, UiElement, WireRequest, WireResponse, count_ext_record_words,
+    EnvelopeError, FONT_STYLE_MASK, FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW,
+    FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HeaderError,
+    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y,
+    LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT,
+    MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_ROLE,
+    MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION, MetadataTextError, NakHeader, NakManifestSection,
+    OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, PRIM_KIND_SHADOW, SectionLayout,
+    TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, UiElement,
+    WATCH_BOX_AND_VIS, WATCH_SHIFT, WireRequest, WireResponse, count_ext_record_words,
 };
 use nak_ui::U32_DIGITS;
 
@@ -343,7 +351,7 @@ fn find_element_by_text(instance: &NakInstance, solver: &LayoutSolver, text: &st
         .find(|&index| {
             let element = solver.elements()[index];
             element.text_len > 0
-                && element.layout_flags & LAYOUT_RGBA_BUFFER == 0
+                && element.layout_flags & LEAF_KIND_MASK != RGBA_BUFFER_LEAF
                 && read_element_text(instance, solver, index) == text
         })
         .unwrap_or_else(|| panic!("no element shows {text:?}"))
@@ -768,7 +776,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         row(name, &[text(offset, len)], frame_bytes_used, error)
     };
     let rgba = |text_offset: u32, text_len: u32, src_w: u32, src_h: u32| UiElement {
-        layout_flags: LAYOUT_RGBA_BUFFER,
+        layout_flags: RGBA_BUFFER_LEAF,
         bg_color: src_w | (src_h << 16),
         ..text(text_offset, text_len)
     };
@@ -785,12 +793,38 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     let invalid_field = LayoutError::InvalidTextInput { index: 0 };
     let input = |text_offset: u32, capacity: u32| UiElement {
         id: 1,
-        layout_flags: LAYOUT_TEXT_INPUT,
+        layout_flags: TEXT_INPUT_LEAF,
         ..text(text_offset, capacity)
     };
     let field = |name: &str, offset: u32, capacity: u32, frame_bytes_used: u32| {
         let elements = [input(offset, capacity)];
         row(name, &elements, frame_bytes_used, invalid_field.clone())
+    };
+    let flags = |name: &str, layout_flags: u32| {
+        let error = LayoutError::UnsupportedLayoutFlags {
+            index: 0,
+            flags: layout_flags,
+        };
+        let element = UiElement {
+            layout_flags,
+            ..root
+        };
+        row(name, &[element], 0, error)
+    };
+    let semantics = |name: &str, role: u8, dir_and_level: u8, a11y_flags: u16| {
+        let element = UiElement {
+            role,
+            dir_and_level,
+            a11y_flags,
+            ..root
+        };
+        let error = LayoutError::UnsupportedSemantics {
+            index: 0,
+            role,
+            dir_and_level,
+            a11y_flags,
+        };
+        row(name, &[element], 0, error)
     };
     let overlap = |name: &str, element_count: u32| {
         let ctx = FrameContext {
@@ -810,9 +844,9 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     aliases[1..]
         .iter_mut()
         .for_each(|alias| alias.parent_idx = 0);
-    let pixel_bytes = 32 * 32 * 4;
+    let pixel_bytes = 64 * 64 * 4;
     let mut pictures = vec![
-        rgba(l.rodata_offset, pixel_bytes, 32, 32);
+        rgba(l.rodata_offset, pixel_bytes, 64, 64);
         (MAX_FRAME_ARENA_SIZE / pixel_bytes + 1) as usize
     ];
     pictures[1..]
@@ -853,18 +887,42 @@ fn build_pass0_rows() -> Vec<HostileImage> {
                 parent_idx: 1,
             },
         ),
+        flags("container mode the Host does not lay out", CONTAINER_GRID),
+        flags("main alignment at the end", ALIGN_END << MAIN_ALIGN_SHIFT),
+        flags(
+            "cross alignment on the baseline",
+            ALIGN_BASELINE << CROSS_ALIGN_SHIFT,
+        ),
+        flags("sticky placement", PLACEMENT_STICKY_Y << PLACEMENT_SHIFT),
+        flags("scroll inside an element", LAYOUT_SCROLL_Y),
+        flags("height in thousandths", LAYOUT_HEIGHT_PERMILLE),
+        flags("watched box", WATCH_BOX_AND_VIS << WATCH_SHIFT),
+        flags("decoded image", LEAF_IMAGE << LEAF_KIND_SHIFT),
+        flags("shown on hover", LAYOUT_SHOW_ON_HOVER),
+        flags("reserved layout bit", LAYOUT_RESERVED_BITS),
+        flags("sizing bit of the Host", LAYOUT_HOST_SIZED),
         row(
-            "row and column at once",
+            "font style",
             &[UiElement {
-                layout_flags: LAYOUT_ROW | LAYOUT_COL,
+                font_size: 16 | FONT_STYLE_MASK,
                 ..root
             }],
             0,
-            LayoutError::ConflictingAxisFlags {
+            LayoutError::UnsupportedFontStyle {
                 index: 0,
-                flags: LAYOUT_ROW | LAYOUT_COL,
+                font_size: 16 | FONT_STYLE_MASK,
             },
         ),
+        semantics("role past the last", MAX_ROLE + 1, 0, 0),
+        semantics("text read right to left", 0, DIR_RTL, 0),
+        semantics("heading level 7", 0, HEADING_LEVEL_MASK, 0),
+        semantics(
+            "reserved bit of the direction",
+            0,
+            DIR_AND_LEVEL_RESERVED_BITS,
+            0,
+        ),
+        semantics("unknown accessibility bit", 0, 0, A11Y_KNOWN_BITS + 1),
         row(
             "frame tail over the elements",
             &[root],
@@ -928,11 +986,10 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             ViewError::Layout(invalid_field.clone()),
         ),
     ];
-    let ext_bytes = (MAX_EXT_WORDS + 2) * 4;
+    let ext_bytes = (MAX_EXT_RECORD_WORDS * size_of::<u32>()) as u32;
     let table = frame_end - ext_bytes;
-    let ext = |name: &str, ext_offset: u32, ext_count: u32, record: &[u32], ext_idx: u32| {
-        let mut painted = child;
-        painted.set_ext_idx(ext_idx);
+    let ext_image = |ext_offset: u32, ext_count: u32, record: &[u32], ext_idx: u32| {
+        let painted = UiElement { ext_idx, ..child };
         let ctx = FrameContext {
             element_count: 3,
             frame_bytes_used: ext_bytes,
@@ -944,8 +1001,11 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         let start = (table - l.frame_arena_offset) as usize;
         let record: &[u8] = bytemuck::cast_slice(record);
         frame[start..start + record.len()].copy_from_slice(record);
+        image(&frame, [0; PASS0_DATA_BYTES])
+    };
+    let ext = |name: &str, ext_offset: u32, ext_count: u32, record: &[u32], ext_idx: u32| {
         let error = LayoutError::InvalidElementExt { index: 2 };
-        let image = image(&frame, [0; PASS0_DATA_BYTES]);
+        let image = ext_image(ext_offset, ext_count, record, ext_idx);
         HostileImage::new(name, image, ViewError::Layout(error))
     };
     let bg = EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
@@ -955,14 +1015,23 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     let sized = [EXT_SIZING, 120 | 720 << 16, 68, 0, 0];
     let reserved = [EXT_SIZING, 120 | 720 << 16, 68, 0, 1];
     let stack = l.stack_offset;
+    let ext_table = |name: &str, ext_offset: u32, ext_count: u32| {
+        let error = LayoutError::InvalidExtTable {
+            ext_offset,
+            ext_count,
+        };
+        let image = ext_image(ext_offset, ext_count, &[hover], 1);
+        HostileImage::new(name, image, ViewError::Layout(error))
+    };
     rows.extend([
         ext("ext_idx past the table", table, 5, &[hover], 6),
         ext("unknown bit in an ext mask", table, 5, &[unknown], 1),
         ext("ext mask with no component", table, 5, &[bg], 1),
         ext("ext record past the table", table, 5, &[active], 1),
-        ext("unaligned ext table", table + 1, 5, &[hover], 1),
-        ext("ext table too long", table, MAX_EXT_WORDS + 1, &[hover], 1),
-        ext("ext table in the Call Stack", stack, 5, &[hover], 1),
+        ext_table("unaligned ext table", table + 1, 5),
+        ext_table("ext table too long", table, MAX_EXT_WORDS + 1),
+        ext_table("ext table in the Call Stack", stack, 5),
+        ext_table("ext offset with no table", table, 0),
         ext("Sizing record past the table", table, 4, &sized, 1),
         ext("Sizing record with a reserved bit", table, 5, &reserved, 1),
     ]);
@@ -1428,7 +1497,7 @@ fn stress_guest_overflows_cleanly_keeps_its_heap_counter_and_its_elements_when_p
         .collect();
     let colors: Vec<[u32; 3]> = solver.elements()[1..]
         .iter()
-        .map(|element| match element.ext_idx() as usize {
+        .map(|element| match element.ext_idx as usize {
             0 => [0; 3],
             ext_idx => {
                 let record = &words[ext_idx - 1..][..record_words];
@@ -1473,7 +1542,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     let count_idx = solver
         .elements()
         .iter()
-        .position(|element| element.layout_flags & LAYOUT_TEXT_INPUT != 0)
+        .position(|element| element.layout_flags & LEAF_KIND_MASK == TEXT_INPUT_LEAF)
         .expect("the dashboard bar has a count field");
     let count_elem = solver.elements()[count_idx];
     let count_text_offset = count_elem.text_offset + TEXT_INPUT_HEADER_SIZE as u32;
@@ -1500,7 +1569,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     );
     let records: BTreeSet<u32> = elements
         .iter()
-        .map(UiElement::ext_idx)
+        .map(|element| element.ext_idx)
         .filter(|&ext_idx| ext_idx != 0)
         .collect();
     let ext_count = instance.view().read_frame_context().ext_count;
@@ -1508,7 +1577,10 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     let grid = elements
         .iter()
         .position(|element| {
-            element.layout_flags & (LAYOUT_ROW | LAYOUT_WRAP) == (LAYOUT_ROW | LAYOUT_WRAP)
+            matches!(
+                element.layout_flags & CONTAINER_MODE_MASK,
+                CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_MASONRY
+            )
         })
         .expect("the dashboard lays its cards out in a wrapping grid");
     let panels: Vec<usize> = (grid + 1..elements.len())
@@ -1537,7 +1609,9 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     let pinned_bar = solver
         .elements()
         .iter()
-        .position(|element| element.parent_idx == 0 && element.layout_flags & LAYOUT_OVERLAY != 0)
+        .position(|element| {
+            element.parent_idx == 0 && element.layout_flags & PLACEMENT_MASK == OVERLAY
+        })
         .expect("the dashboard pins its bar over the cards");
     let bar_rect = solver.get_node_rect(pinned_bar);
     assert_eq!(

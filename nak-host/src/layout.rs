@@ -10,21 +10,74 @@ use core::iter;
 use core::mem;
 use core::ops::{ControlFlow, Range};
 
-use crate::sandbox::{AppendError, GuestArena};
+use crate::sandbox::{AppendError, ElementCheck, ElementVisitor, ElementsRead, GuestArena};
+use bytemuck::{Pod, Zeroable};
 use nak_abi::{
-    ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
+    A11Y_KNOWN_BITS, ALIGN_CENTER, ALIGN_END, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
+    ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CROSS_ALIGN_SHIFT, DIR_AND_LEVEL_RESERVED_BITS,
+    DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
     EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
     EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
-    EXT_SIZING_BLOCK_WORDS, FRAME_HOVER_IDS, FRAME_OUTPUT_BITS, FrameContext, GpuPrimitive,
-    ICON_CLOSE, ICON_COUNT, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED,
-    LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW,
-    LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE,
-    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, UiElement, count_ext_record_words,
+    EXT_SIZING_BLOCK_WORDS, FONT_STYLE_MASK, FRAME_HOVER_IDS, FRAME_OUTPUT_BITS, FrameContext,
+    GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H,
+    LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT,
+    LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER,
+    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, LEAF_RGBA_BUFFER, LEAF_TEXT_INPUT, MAIN_ALIGN_SHIFT, MAX_EXT_WORDS,
+    MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL, MAX_ROLE, PLACEMENT_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_ICON_RGBA, UiElement,
+    WATCH_MASK, count_ext_record_words,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui, find_ext_idx};
 
-const MASONRY_FLAGS: u32 = LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_MASONRY;
+pub(crate) const CENTER_MAIN: u32 = ALIGN_CENTER << MAIN_ALIGN_SHIFT;
+pub(crate) const CENTER_CROSS: u32 = ALIGN_CENTER << CROSS_ALIGN_SHIFT;
+pub(crate) const OVERLAY: u32 = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
+pub(crate) const TEXT_INPUT_LEAF: u32 = LEAF_TEXT_INPUT << LEAF_KIND_SHIFT;
+pub(crate) const RGBA_BUFFER_LEAF: u32 = LEAF_RGBA_BUFFER << LEAF_KIND_SHIFT;
+// The bits of `layout_flags` this Host does not lay out yet, the high bit of the main and the cross alignment for
+// `ALIGN_END` and above, the placements from `PLACEMENT_STICKY_Y` up, and the bits of the Host
+const UNSUPPORTED_LAYOUT_BITS: u32 = ALIGN_END << MAIN_ALIGN_SHIFT
+    | ALIGN_END << CROSS_ALIGN_SHIFT
+    | (PLACEMENT_MASK & !OVERLAY)
+    | LAYOUT_SCROLL_Y
+    | LAYOUT_SCROLL_X
+    | LAYOUT_STICK_TO_BOTTOM
+    | LAYOUT_HEIGHT_PERMILLE
+    | WATCH_MASK
+    | LAYOUT_SHOW_ON_HOVER
+    | LAYOUT_RESERVED_BITS
+    | LAYOUT_HOST_SIZED;
+// The bits of `dir_and_level` this Host refuses, the high bit of the direction for `DIR_RTL` and `DIR_AUTO` and the
+// reserved bits
+const UNSUPPORTED_DIR_AND_LEVEL_BITS: u8 = DIR_RTL | DIR_AND_LEVEL_RESERVED_BITS;
+// @SECURITY Every value of the ABI this Host does not implement fails the frame, so a guest built for a newer Host never
+// runs here with a part of its layout dropped. The container modes, the leaf kinds, the roles and the heading levels are
+// numbered in the order Hosts implement them, so the highest value of each covers what this Host lays out
+static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
+    element_bytes(
+        UNSUPPORTED_LAYOUT_BITS,
+        FONT_STYLE_MASK,
+        0,
+        UNSUPPORTED_DIR_AND_LEVEL_BITS,
+        !A11Y_KNOWN_BITS,
+    ),
+    element_bytes(
+        CONTAINER_MODE_MASK | LEAF_KIND_MASK,
+        0,
+        u8::MAX,
+        HEADING_LEVEL_MASK,
+        0,
+    ),
+    element_bytes(
+        CONTAINER_WRAP_MASONRY | LEAF_RGBA_BUFFER << LEAF_KIND_SHIFT,
+        0,
+        MAX_ROLE,
+        MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT,
+        0,
+    ),
+);
 const MAX_MASONRY_COLS: usize = 16;
 const MAX_PERMILLE: u16 = 1000;
 // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of text, so a `.nak` that aliases
@@ -190,9 +243,19 @@ pub enum LayoutError {
         index: usize,
         parent_idx: u32,
     },
-    ConflictingAxisFlags {
+    UnsupportedLayoutFlags {
         index: usize,
         flags: u32,
+    },
+    UnsupportedFontStyle {
+        index: usize,
+        font_size: u16,
+    },
+    UnsupportedSemantics {
+        index: usize,
+        role: u8,
+        dir_and_level: u8,
+        a11y_flags: u16,
     },
     TextSliceOutOfBounds {
         index: usize,
@@ -217,16 +280,43 @@ pub enum LayoutError {
     InvalidElementExt {
         index: usize,
     },
+    InvalidExtTable {
+        ext_offset: u32,
+        ext_count: u32,
+    },
 }
 
 impl LayoutError {
-    fn from_rgba_element(index: usize, elem: &UiElement) -> Self {
+    #[cold]
+    #[inline(never)]
+    fn from_unsupported_element(index: usize, elem: &UiElement) -> Self {
+        if (elem.font_size & FONT_STYLE_MASK) != 0 {
+            return Self::UnsupportedFontStyle {
+                index,
+                font_size: elem.font_size,
+            };
+        }
+        if has_unsupported_semantics(elem) {
+            return Self::UnsupportedSemantics {
+                index,
+                role: elem.role,
+                dir_and_level: elem.dir_and_level,
+                a11y_flags: elem.a11y_flags,
+            };
+        }
+        Self::UnsupportedLayoutFlags {
+            index,
+            flags: elem.layout_flags,
+        }
+    }
+
+    fn from_rgba_element(index: usize, bg_color: u32, offset: u32, len: u32) -> Self {
         Self::InvalidRgbaBuffer {
             index,
-            src_w: elem.bg_color & 0xFFFF,
-            src_h: elem.bg_color >> 16,
-            offset: elem.text_offset,
-            len: elem.text_len,
+            src_w: bg_color & 0xFFFF,
+            src_h: bg_color >> 16,
+            offset,
+            len,
         }
     }
 }
@@ -351,10 +441,17 @@ pub struct TextInput {
     pub is_multiline : bool,
 }
 
+// @PERF The snapshot puts every element on one cache line, which made the fresh and the drag solve of the dashboard
+// about 3 % faster than 56 bytes at an 8-byte alignment. The alignment sits on this wrapper so `UiElement`, `Style`
+// and the stack frames that hold them keep the alignment of 8
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Default, Pod, Zeroable)]
+pub struct CacheAlignedElement(pub UiElement);
+
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct CapturedFrame {
-    elements          : Vec<UiElement>,
+    elements          : Vec<CacheAlignedElement>,
     snap_text_offsets : Vec<u32>,
     text_scratch      : String,
     rgba_scratch      : Vec<u8>,
@@ -367,6 +464,10 @@ pub struct CapturedFrame {
 }
 
 impl CapturedFrame {
+    pub fn elements(&self) -> &[UiElement] {
+        bytemuck::cast_slice(&self.elements)
+    }
+
     /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags, every slice and every ext record, and copies the UTF-8 text, the RGBA pixels and the ext table into Host memory.
     pub fn capture_and_validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
         let mut text_bytes = mem::take(&mut self.text_scratch).into_bytes();
@@ -403,98 +504,74 @@ impl CapturedFrame {
         self.text_inputs.clear();
         let ctx = arena.read_frame_context();
         let frame_bytes_used = ctx.frame_bytes_used;
-        if !arena.read_elements(ctx.element_count, frame_bytes_used, &mut self.elements) {
-            cold_path();
-            return Err(LayoutError::FrameArenaOverlap {
-                element_count: ctx.element_count,
-                frame_bytes_used,
-            });
-        }
         self.frame_bytes_used = frame_bytes_used;
         // @SECURITY Pass 0 is the boundary against the guest, so an unknown bit reaches neither the solver nor the DevTools
         self.output_flags = ctx.output_flags & FRAME_OUTPUT_BITS;
         self.redraw_at_us = ctx.redraw_at_us;
 
-        let n = self.elements.len();
-        self.snap_text_offsets.clear();
-        self.snap_text_offsets.resize(n, 0);
         text_bytes.clear();
         self.rgba_scratch.clear();
         // @SECURITY The ext table is copied once, so a guest sharing the Frame Arena cannot change a record between this check
-        // and the paint. A table that is unaligned, too long or outside the readable sections leaves `ext_words` empty
-        let _ = arena.read_ext_words(
-            ctx.ext_offset,
-            ctx.ext_count,
+        // and the paint. A table that is unaligned, too long or outside the readable sections fails the frame
+        let has_ext_table = if ctx.ext_count == 0 {
+            self.ext_words.clear();
+            ctx.ext_offset == 0
+        } else {
+            arena.read_ext_words(
+                ctx.ext_offset,
+                ctx.ext_count,
+                frame_bytes_used,
+                &mut self.ext_words,
+            )
+        };
+        if !has_ext_table {
+            cold_path();
+            return Err(LayoutError::InvalidExtTable {
+                ext_offset: ctx.ext_offset,
+                ext_count: ctx.ext_count,
+            });
+        }
+
+        let mut visitor = Pass0Visitor {
+            ext_words: &self.ext_words,
+            snap_text_offsets: &mut self.snap_text_offsets,
+            text_bytes: &mut *text_bytes,
+            rgba_scratch: &mut self.rgba_scratch,
+            text_inputs: &mut self.text_inputs,
             frame_bytes_used,
-            &mut self.ext_words,
+            has_invalid_text: false,
+        };
+        let read = arena.read_elements(
+            ctx.element_count,
+            frame_bytes_used,
+            &ELEMENT_CHECK,
+            &mut self.elements,
+            &mut visitor,
         );
-
-        let mut has_invalid_text = false;
-        for i in 0..n {
-            let elem = self.elements[i];
-
-            // @INVARIANT Root (`i == 0`) must have `parent_idx == u32::MAX` and every node `i > 0` must satisfy `parent_idx < i`, so the tree is a topological DAG without cycles
-            if i == 0 {
-                if elem.parent_idx != u32::MAX {
-                    cold_path();
-                    return Err(LayoutError::InvalidRootParent(elem.parent_idx));
-                }
-            } else if (elem.parent_idx as usize) >= i {
+        let has_invalid_text = visitor.has_invalid_text;
+        match read {
+            ElementsRead::Overlap => {
                 cold_path();
-                return Err(LayoutError::InvalidParentIdx {
-                    index: i,
-                    parent_idx: elem.parent_idx,
-                });
-            }
-
-            if (elem.layout_flags & (LAYOUT_ROW | LAYOUT_COL)) == (LAYOUT_ROW | LAYOUT_COL) {
-                cold_path();
-                return Err(LayoutError::ConflictingAxisFlags {
-                    index: i,
-                    flags: elem.layout_flags,
-                });
-            }
-
-            let ext_idx = elem.ext_idx();
-            if ext_idx != 0 {
-                let Some(mask) = read_valid_ext_mask(&self.ext_words, ext_idx as usize) else {
-                    cold_path();
-                    return Err(LayoutError::InvalidElementExt { index: i });
-                };
-                // @PERF Pass 0 sets the bit and leaves in place a bit the guest wrote. Clearing it was one more test on every element and cost 2 % of Pass 0 on the dashboard. `read_sizing_block` reads a block only behind the mask of the record, so a bit of the guest sizes nothing
-                if (mask & EXT_SIZING) != 0 {
-                    self.elements[i].layout_flags |= LAYOUT_HOST_SIZED;
-                }
-            }
-
-            if (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0 {
-                self.capture_text_input(arena, i, text_bytes, &mut has_invalid_text)?;
-            } else if (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 {
-                self.copy_rgba_pixels(arena, i, frame_bytes_used)?;
-            } else if elem.text_len > 0 {
-                let start = text_bytes.len();
-                let copied = arena.append_slice(
-                    elem.text_offset,
-                    elem.text_len,
+                return Err(LayoutError::FrameArenaOverlap {
+                    element_count: ctx.element_count,
                     frame_bytes_used,
-                    MAX_TEXT_BYTES,
-                    text_bytes,
-                );
-                if let Err(error) = copied {
+                });
+            }
+            ElementsRead::Failed { index, error } => {
+                cold_path();
+                return Err(self.order_first_error(index, error));
+            }
+            ElementsRead::Visited { is_supported } => {
+                if !is_supported {
                     cold_path();
-                    return Err(match error {
-                        AppendError::InvalidRange => LayoutError::TextSliceOutOfBounds {
-                            index: i,
-                            offset: elem.text_offset,
-                            len: elem.text_len,
+                    let elements = self.elements();
+                    return Err(self.find_unsupported_element(0..elements.len()).unwrap_or(
+                        LayoutError::UnsupportedLayoutFlags {
+                            index: 0,
+                            flags: elements[0].layout_flags,
                         },
-                        AppendError::OutputFull => LayoutError::TextScratchOverflow,
-                    });
+                    ));
                 }
-                // @PERF `append_slice` copies exactly `text_len` bytes, so the element keeps its `text_len` and the loop
-                // writes no cache line of `elements`
-                self.snap_text_offsets[i] = start as u32;
-                has_invalid_text |= is_continuation_byte_at(text_bytes, start);
             }
         }
 
@@ -533,100 +610,41 @@ impl CapturedFrame {
         }
     }
 
-    // @PERF Stays out of line so the Pass 0 loop keeps its size for the elements that hold no pixels. Inlined, Pass 0 of
-    // 100,000 elements with no RGBA buffer measured 11 % slower. It reads the element itself, since a reference to the
-    // copy in the loop would put that copy of every element on the stack.
+    // The first error of a frame is the one a check of each element against `ELEMENT_CHECK` before its visit would give,
+    // and a failed parent comes before the fields of its element
+    #[cold]
     #[inline(never)]
-    fn copy_rgba_pixels(
-        &mut self,
-        arena: &GuestArena,
-        index: usize,
-        frame_bytes_used: u32,
-    ) -> Result<(), LayoutError> {
-        let elem = self.elements[index];
-        // @SECURITY Require `src_w > 0 && src_h > 0`, 4-byte alignment, and exact byte length `src_w * src_h * 4 == text_len`
-        // so `uber_ui.slang` never reads out-of-bounds BDA memory when `p.bg_color == 0` or a dimension is zero.
-        let src_w = elem.bg_color & 0xFFFF;
-        let src_h = elem.bg_color >> 16;
-        let expected_bytes = (src_w as u64) * (src_h as u64) * 4;
-        if src_w == 0
-            || src_h == 0
-            || (elem.text_offset & 3) != 0
-            || expected_bytes != (elem.text_len as u64)
-        {
-            cold_path();
-            return Err(LayoutError::from_rgba_element(index, &elem));
-        }
-        let start = self.rgba_scratch.len();
-        // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of pixels, so a `.nak` that
-        // aliases 10,000 elements onto one 4 MB buffer cannot turn Pass 0 into gigabytes of memcpy.
-        let copied = arena.append_slice(
-            elem.text_offset,
-            elem.text_len,
-            frame_bytes_used,
-            MAX_FRAME_ARENA_SIZE as usize,
-            &mut self.rgba_scratch,
+    fn order_first_error(&self, index: usize, error: LayoutError) -> LayoutError {
+        let is_parent_error = matches!(
+            error,
+            LayoutError::InvalidRootParent(_) | LayoutError::InvalidParentIdx { .. }
         );
-        match copied {
-            Ok(()) => {
-                self.snap_text_offsets[index] = start as u32;
-                Ok(())
-            }
-            Err(AppendError::InvalidRange) => {
-                cold_path();
-                Err(LayoutError::from_rgba_element(index, &elem))
-            }
-            Err(AppendError::OutputFull) => {
-                cold_path();
-                Err(LayoutError::RgbaScratchOverflow)
-            }
-        }
+        let end = if is_parent_error { index } else { index + 1 };
+        self.find_unsupported_element(0..end).unwrap_or(error)
     }
 
-    // @PERF Stays out of line like `copy_rgba_pixels`, so the copy of a text input and its record stay out of the Pass 0
-    // loop of the texts.
+    #[cold]
     #[inline(never)]
-    fn capture_text_input(
-        &mut self,
-        arena: &GuestArena,
-        index: usize,
-        text_bytes: &mut Vec<u8>,
-        has_invalid_text: &mut bool,
-    ) -> Result<(), LayoutError> {
-        let elem = self.elements[index];
-        let start = text_bytes.len();
-        let copied = if is_text_input_element(&elem) {
-            arena.append_text_input(elem.text_offset, elem.text_len, MAX_TEXT_BYTES, text_bytes)
-        } else {
-            Err(AppendError::InvalidRange)
-        };
-        if let Err(error) = copied {
-            cold_path();
-            return Err(match error {
-                AppendError::InvalidRange => LayoutError::InvalidTextInput { index },
-                AppendError::OutputFull => LayoutError::TextScratchOverflow,
-            });
+    fn find_unsupported_element(&self, range: Range<usize>) -> Option<LayoutError> {
+        let elements = &self.elements()[range.clone()];
+        elements.iter().zip(range).find_map(|(elem, index)| {
+            let written = self.restore_guest_element(elem);
+            (!ELEMENT_CHECK.passes(&written))
+                .then(|| LayoutError::from_unsupported_element(index, &written))
+        })
+    }
+
+    // Pass 0 sets `LAYOUT_HOST_SIZED` on an element whose record holds a sizing block and fails a guest that wrote the
+    // bit there, so on such an element the bit is the Host's
+    fn restore_guest_element(&self, elem: &UiElement) -> UiElement {
+        let is_sized = elem.ext_idx != 0
+            && read_valid_ext_mask(&self.ext_words, elem.ext_idx as usize)
+                .is_some_and(|mask| (mask & EXT_SIZING) != 0);
+        let mut written = *elem;
+        if is_sized {
+            written.layout_flags &= !LAYOUT_HOST_SIZED;
         }
-        self.text_inputs.push(TextInput {
-            id: elem.id,
-            index,
-            address: elem.text_offset,
-            capacity: elem.text_len,
-            is_multiline: (elem.layout_flags & LAYOUT_WRAP) != 0,
-        });
-        self.snap_text_offsets[index] = start as u32;
-        *has_invalid_text |= is_continuation_byte_at(text_bytes, start);
-        // A field of one line drops the line breaks its guest wrote, like an input of a browser, so its text and its copy
-        // stay on one line. The check comes first, so a character that a line break cuts fails the frame.
-        if (elem.layout_flags & LAYOUT_WRAP) == 0 {
-            if str::from_utf8(&text_bytes[start..]).is_ok() {
-                remove_line_breaks(text_bytes, start);
-            } else {
-                *has_invalid_text = true;
-            }
-        }
-        self.elements[index].text_len = (text_bytes.len() - start) as u32;
-        Ok(())
+        written
     }
 
     // The offset of a picture points into the pixels, so a picture stays out of the walk
@@ -635,10 +653,10 @@ impl CapturedFrame {
     fn find_invalid_text(&self, text_bytes: &[u8]) -> usize {
         let is_invalid = |(elem, &start): (&UiElement, &u32)| {
             let range = start as usize..start as usize + elem.text_len as usize;
-            (elem.layout_flags & LAYOUT_RGBA_BUFFER) == 0
+            (elem.layout_flags & LEAF_KIND_MASK) != RGBA_BUFFER_LEAF
                 && str::from_utf8(&text_bytes[range]).is_err()
         };
-        let mut texts = self.elements.iter().zip(&self.snap_text_offsets);
+        let mut texts = self.elements().iter().zip(&self.snap_text_offsets);
         texts.position(is_invalid).unwrap_or_default()
     }
 }
@@ -675,7 +693,7 @@ impl LayoutSolver {
     }
 
     pub fn elements(&self) -> &[UiElement] {
-        &self.frame.elements
+        self.frame.elements()
     }
 
     pub fn get_output_flags(&self) -> u32 {
@@ -722,8 +740,8 @@ impl LayoutSolver {
         {
             return &composed.text;
         }
-        let elem = &self.frame.elements[i];
-        if elem.text_len == 0 || (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 {
+        let elem = &self.frame.elements()[i];
+        if elem.text_len == 0 || is_rgba_buffer(elem.layout_flags) {
             return "";
         }
         let start = self.frame.snap_text_offsets[i] as usize;
@@ -833,7 +851,7 @@ impl LayoutSolver {
             self.solved_field = Some(self.solve_field_scroll(index, focus, atlas));
         }
         let hot_index = self.find_hot_index(mouse_x, mouse_y);
-        let hot_id = hot_index.map_or(0, |index| self.frame.elements[index].id);
+        let hot_id = hot_index.map_or(0, |index| self.frame.elements()[index].id);
         let is_pressed = pressed_id != 0 && hot_id == pressed_id;
         let emitted = if out_primitives.is_empty() {
             LayoutSolveResult::default()
@@ -881,15 +899,18 @@ impl LayoutSolver {
         dropped
     }
 
+    // @PERF The box comes first, so an element away from the pointer leaves its cache line of the snapshot unread. With
+    // the id first the copy of a kept frame of the dashboard, which tests no box under a pointer outside the page, was 4 %
+    // slower at 64 bytes per element than at 56
     pub fn find_hot_index(&self, mouse_x: i32, mouse_y: i32) -> Option<usize> {
         self.find_topmost_visible(|index, node| {
-            self.frame.elements[index].id != 0 && node.clip_rect.contains(mouse_x, mouse_y)
+            node.clip_rect.contains(mouse_x, mouse_y) && self.frame.elements()[index].id != 0
         })
     }
 
     pub fn hit_test(&self, mouse_x: i32, mouse_y: i32) -> u64 {
         self.find_hot_index(mouse_x, mouse_y)
-            .map_or(0, |index| self.frame.elements[index].id)
+            .map_or(0, |index| self.frame.elements()[index].id)
     }
 
     /// The id under the pointer and then the ids of its ancestors that have one, nearest first, with 0 in the slots left. The walk ends at a disabled control, so one under the pointer gives all zeros, and one above the pointer leaves itself and the ancestors past it out.
@@ -900,7 +921,7 @@ impl LayoutSolver {
         };
         let mut count = 0;
         loop {
-            let elem = &self.frame.elements[index];
+            let elem = &self.frame.elements()[index];
             if elem.id == DISABLED_ID {
                 return hover_ids;
             }
@@ -921,7 +942,7 @@ impl LayoutSolver {
 
     pub fn is_text_input_at(&self, mouse_x: i32, mouse_y: i32) -> bool {
         self.find_hot_index(mouse_x, mouse_y)
-            .is_some_and(|index| (self.frame.elements[index].layout_flags & LAYOUT_TEXT_INPUT) != 0)
+            .is_some_and(|index| is_text_input(self.frame.elements()[index].layout_flags))
     }
 
     pub fn hit_test_text_pos(
@@ -1062,7 +1083,7 @@ impl LayoutSolver {
         atlas: &impl FontAtlas,
     ) -> Option<CaretTarget> {
         let field = self.solved_field?;
-        let elem = self.frame.elements[field.index];
+        let elem = self.frame.elements()[field.index];
         if elem.id != field_id {
             return None;
         }
@@ -1103,7 +1124,7 @@ impl LayoutSolver {
 
     fn is_no_select_at(&self, mouse_x: i32, mouse_y: i32) -> bool {
         self.find_topmost_visible(|index, node| {
-            (self.frame.elements[index].id != 0 || node.no_select)
+            (self.frame.elements()[index].id != 0 || node.no_select)
                 && node.clip_rect.contains(mouse_x, mouse_y)
         })
         .is_some_and(|index| self.get_solved_nodes()[index].no_select)
@@ -1157,9 +1178,8 @@ impl LayoutSolver {
                 .min(node.nearest_text_distance);
         }
         let start = self.find_topmost_visible(|index, node| {
-            let elem = &self.frame.elements[index];
-            let is_filled =
-                (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0 || (elem.bg_color & 0xFF) != 0;
+            let elem = &self.frame.elements()[index];
+            let is_filled = is_rgba_buffer(elem.layout_flags) || (elem.bg_color & 0xFF) != 0;
             (elem.id != 0 || elem.text_len > 0 || is_filled)
                 && node.clip_rect.contains(mouse_x, mouse_y)
         });
@@ -1190,8 +1210,8 @@ impl LayoutSolver {
         };
         let element_of = |position: usize| self.visible_indices[position] as usize;
         let node_of = |position: usize| &self.get_solved_nodes()[element_of(position)];
-        let flags_of = |position: usize| self.frame.elements[element_of(position)].layout_flags;
-        let in_flow = || children().filter(|&child| (flags_of(child) & LAYOUT_OVERLAY) == 0);
+        let flags_of = |position: usize| self.frame.elements()[element_of(position)].layout_flags;
+        let in_flow = || children().filter(|&child| !is_overlay(flags_of(child)));
         let top = |child: usize| node_of(child).y;
         let Some(line) = in_flow()
             .filter(|&child| top(child) <= mouse_y)
@@ -1201,10 +1221,10 @@ impl LayoutSolver {
             return children().min_by_key(|&child| nodes[child].nearest_text_distance);
         };
         let flags = flags_of(parent);
-        if (flags & LAYOUT_ROW) == 0 {
+        if !is_row_axis(flags) {
             return Some(line);
         }
-        let is_masonry = (flags & MASONRY_FLAGS) == MASONRY_FLAGS;
+        let is_masonry = container_mode(flags) == CONTAINER_WRAP_MASONRY;
         let span = |child: usize| {
             let node = node_of(child);
             [i64::from(node.y), i64::from(node.y) + i64::from(node.h)]
@@ -1223,7 +1243,7 @@ impl LayoutSolver {
     }
 
     fn find_parent_position(&self, position: usize) -> Option<usize> {
-        let parent = self.frame.elements[self.visible_indices[position] as usize].parent_idx;
+        let parent = self.frame.elements()[self.visible_indices[position] as usize].parent_idx;
         self.visible_indices[..position].binary_search(&parent).ok()
     }
 
@@ -1238,9 +1258,9 @@ impl LayoutSolver {
             .map(|input| input.index)
             .or_else(|| {
                 self.frame
-                    .elements
+                    .elements()
                     .iter()
-                    .position(|elem| elem.id == id && (elem.layout_flags & LAYOUT_TEXT_INPUT) != 0)
+                    .position(|elem| elem.id == id && is_text_input(elem.layout_flags))
             })
     }
 
@@ -1278,7 +1298,7 @@ impl LayoutSolver {
         // @INVARIANT The owners follow the ids and the parents of the elements, so every run of Pass 1 drops them and the next paint finds them again
         self.owners.clear();
         for i in (0..n).rev() {
-            if (self.frame.elements[i].layout_flags & LAYOUT_HOST_SIZED) != 0 {
+            if (self.frame.elements()[i].layout_flags & LAYOUT_HOST_SIZED) != 0 {
                 self.measure_sized_intrinsic_node(i, atlas);
             } else {
                 self.measure_intrinsic_node::<false>(i, atlas);
@@ -1295,19 +1315,20 @@ impl LayoutSolver {
 
     #[inline(always)]
     fn measure_intrinsic_node<const IS_SIZED: bool>(&mut self, i: usize, atlas: &impl FontAtlas) {
-        let elem = self.frame.elements[i];
+        let elem = self.frame.elements()[i];
         let flags = elem.layout_flags;
         if i > 0 && (flags & LAYOUT_EXPAND_H) != 0 {
             self.expand_h_indices.push(i as u32);
         }
         // @INVARIANT A wrapping text or a text input that expands takes its width from the parent, so a long text never widens the row it sits in
-        let fills_width =
-            (flags & LAYOUT_EXPAND_W) != 0 && (flags & (LAYOUT_WRAP | LAYOUT_TEXT_INPUT)) != 0;
-        let has_text = elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0;
-        let measures_width =
-            elem.width == 0 && has_text && !fills_width && (flags & LAYOUT_RGBA_BUFFER) == 0;
-        let counts_lines =
-            elem.height == 0 && has_text && (flags & (LAYOUT_RGBA_BUFFER | LAYOUT_WRAP)) == 0;
+        let fills_width = (flags & LAYOUT_EXPAND_W) != 0
+            && ((flags & LAYOUT_TEXT_WRAP) != 0 || is_text_input(flags));
+        let has_text = elem.text_len > 0 || is_text_input(flags);
+        let measures_width = elem.width == 0 && has_text && !fills_width && !is_rgba_buffer(flags);
+        let counts_lines = elem.height == 0
+            && has_text
+            && !is_rgba_buffer(flags)
+            && (flags & LAYOUT_TEXT_WRAP) == 0;
         let text = if measures_width || counts_lines {
             let text = self.get_element_text(i);
             measure_unwrapped_text(atlas, text, elem.font_size, measures_width)
@@ -1322,26 +1343,24 @@ impl LayoutSolver {
         } else {
             let node = self.intrinsic[i];
             let maxima = self.child_width_maxima[i];
-            let is_row = (flags & LAYOUT_ROW) != 0;
-            let is_wrap = (flags & LAYOUT_WRAP) != 0;
             let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
             let gaps = i64::from(node.child_count.saturating_sub(1)) * (elem.gap as i64);
-            let child_content_w = if is_row && !is_wrap {
+            let child_content_w = if container_mode(flags) == CONTAINER_ROW {
                 // @INVARIANT Pass 2 gives every expanding child its basis plus an equal share, or with a width bound at least the smaller of that share and its room up to `max_w`, so a row with no width holds the content of every expanding child
                 let expand_extra =
                     i64::from(node.expand_w_count) * i64::from(maxima.max_expand_extra);
                 i64::from(node.used_child_w) + expand_extra + gaps
-            } else if is_row {
+            } else if is_row_axis(flags) {
                 i64::from(node.used_child_w) + gaps
             } else {
                 i64::from(maxima.max_child_w)
             };
-            let text_w = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
+            let text_w = if is_rgba_buffer(flags) {
                 (elem.bg_color & 0xFFFF) as i64
             } else {
                 i64::from(text.w)
             };
-            let is_sized_field = (flags & LAYOUT_TEXT_INPUT) != 0 && !fills_width;
+            let is_sized_field = is_text_input(flags) && !fills_width;
             let caret_w = if is_sized_field { CARET_WIDTH_PX } else { 0 };
             // @INVARIANT A row with no width doubles the widest expanding content of its children at every level of nesting, so every preferred width is cut at `MAX_PX`. A used width cut at `i32::MAX` lies above that cut, so the preferred width of its row comes out the same
             (child_content_w.max(text_w + caret_w) + pad_h).min(MAX_PX.into())
@@ -1363,7 +1382,7 @@ impl LayoutSolver {
         self.intrinsic[i].pref_w = pref_w;
         self.intrinsic[i].text_lines = text.line_count;
 
-        if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
+        if i > 0 && !is_overlay(flags) {
             let p = elem.parent_idx as usize;
             let is_expand_w =
                 (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
@@ -1374,8 +1393,7 @@ impl LayoutSolver {
             let maxima = &mut self.child_width_maxima[p];
             maxima.max_child_w = maxima.max_child_w.max(pref_w);
             // @PERF The parent flags are read for an expanding or a permille child only. Reading them for every child cost 40 µs per solve of the 100,000 dashboard elements
-            if is_expand_w
-                && (self.frame.elements[p].layout_flags & (LAYOUT_ROW | LAYOUT_WRAP)) == LAYOUT_ROW
+            if is_expand_w && container_mode(self.frame.elements()[p].layout_flags) == CONTAINER_ROW
             {
                 // The basis is a `u16` width cut by `u16` bounds, so the extra and the basis fit `i32` with no clamp
                 maxima.max_expand_extra = maxima.max_expand_extra.max((pref - basis) as i32);
@@ -1389,17 +1407,16 @@ impl LayoutSolver {
                 self.intrinsic[p].expand_w_count += 1;
             }
             if (flags & LAYOUT_WIDTH_PERMILLE) != 0
-                && (self.frame.elements[p].layout_flags & (LAYOUT_ROW | LAYOUT_WRAP)) == LAYOUT_ROW
+                && container_mode(self.frame.elements()[p].layout_flags) == CONTAINER_ROW
             {
                 self.intrinsic[p].handed_out_child_count += 1;
             }
             let wants_width_share = is_expand_w && bounds.has_width_bound();
             let wants_height_share = (flags & LAYOUT_EXPAND_H) != 0 && bounds.max_h != i64::MAX;
             if IS_SIZED && (wants_width_share || wants_height_share) {
-                let p_flags = self.frame.elements[p].layout_flags;
-                let is_row = (p_flags & LAYOUT_ROW) != 0;
-                if (wants_width_share && is_row && (p_flags & LAYOUT_WRAP) == 0)
-                    || (wants_height_share && !is_row)
+                let p_flags = self.frame.elements()[p].layout_flags;
+                if (wants_width_share && container_mode(p_flags) == CONTAINER_ROW)
+                    || (wants_height_share && !is_row_axis(p_flags))
                 {
                     self.intrinsic[p].handed_out_child_count += 1;
                 }
@@ -1412,31 +1429,29 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn calculate_bounded_child_width(&self, index: usize, p_inner_w: i64) -> i64 {
-        let elem = self.frame.elements[index];
+        let elem = self.frame.elements()[index];
         let flags = elem.layout_flags;
         let bounds = read_size_bounds(&self.frame.ext_words, &elem);
         if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
             return bounds.cut_width(calculate_permille_width(p_inner_w, elem.width));
         }
         if (flags & LAYOUT_EXPAND_W) != 0 {
-            let parent = &self.frame.elements[elem.parent_idx as usize];
-            if (flags & LAYOUT_OVERLAY) == 0
-                && (parent.layout_flags & MASONRY_FLAGS) == (LAYOUT_ROW | LAYOUT_WRAP)
-            {
+            let parent = &self.frame.elements()[elem.parent_idx as usize];
+            if !is_overlay(flags) && container_mode(parent.layout_flags) == CONTAINER_WRAP_GREEDY {
                 // @INVARIANT A wrap row with an expanding child ran `hand_out_line_widths` in its own visit of this measure, which comes first, and it wrote the width of this child here
                 return i64::from(self.scratch[index].inner_w);
             }
             let basis = bounds.calculate_basis(&elem);
-            if (flags & LAYOUT_OVERLAY) == 0
+            if !is_overlay(flags)
                 && basis > 0
-                && (parent.layout_flags & MASONRY_FLAGS) == MASONRY_FLAGS
+                && container_mode(parent.layout_flags) == CONTAINER_WRAP_MASONRY
             {
                 return calculate_masonry_column_width(p_inner_w, parent.gap as i64, basis);
             }
             return bounds.cut_width(basis.max(p_inner_w));
         }
         let pref_w = i64::from(self.intrinsic[index].pref_w);
-        if elem.width == 0 && (flags & LAYOUT_RGBA_BUFFER) == 0 {
+        if elem.width == 0 && !is_rgba_buffer(flags) {
             return pref_w.min(p_inner_w).max(bounds.min_w);
         }
         pref_w
@@ -1445,13 +1460,13 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn cut_width_to_bounds(&self, index: usize, w: i64) -> i64 {
-        read_size_bounds(&self.frame.ext_words, &self.frame.elements[index]).cut_width(w)
+        read_size_bounds(&self.frame.ext_words, &self.frame.elements()[index]).cut_width(w)
     }
 
     #[cold]
     #[inline(never)]
     fn cut_height_to_bounds(&self, index: usize, h: i64) -> i64 {
-        read_size_bounds(&self.frame.ext_words, &self.frame.elements[index]).cut_height(h)
+        read_size_bounds(&self.frame.ext_words, &self.frame.elements()[index]).cut_height(h)
     }
 
     // @PERF Stays out of line, so `solve` carries only the decisions. Pass 2 and Pass 3 are two functions because LLVM follows at most 100 uses of `self` to prove that a store into a `Vec` changes no field of `self`. As one function they passed that count and reloaded the pointers and the lengths of `scratch` and `intrinsic` after their stores, and the drag row of the dashboard was 3 % slower
@@ -1463,7 +1478,7 @@ impl LayoutSolver {
         // PASS 2 Final Widths, Parent Bound & `LAYOUT_EXPAND_W` Shares (Forward 0 .. N)
         // =========================================================================
         for i in 0..n {
-            let elem = self.frame.elements[i];
+            let elem = self.frame.elements()[i];
             let flags = elem.layout_flags;
             let is_permille = (flags & LAYOUT_WIDTH_PERMILLE) != 0;
             let is_expand_w =
@@ -1488,13 +1503,10 @@ impl LayoutSolver {
                 }
             } else {
                 let p = elem.parent_idx as usize;
-                let p_flags = self.frame.elements[p].layout_flags;
+                let p_flags = self.frame.elements()[p].layout_flags;
                 let p_inner_w = self.scratch[p].inner_w;
                 let width = i32::from(elem.width);
-                if (flags & LAYOUT_OVERLAY) == 0
-                    && (p_flags & LAYOUT_ROW) != 0
-                    && (p_flags & LAYOUT_WRAP) == 0
-                {
+                if !is_overlay(flags) && container_mode(p_flags) == CONTAINER_ROW {
                     let count = self.scratch[p].remaining_expand_w_count;
                     if is_expand_w && count > 0 {
                         // @INVARIANT Pass 1 counted the basis of this child in the used width of the row, so the basis plus the share keeps the sum exact to the pixel and inside the inner width of the row. In a row in deficit the share is 0 and the free width stays negative for the fit children after it
@@ -1516,23 +1528,22 @@ impl LayoutSolver {
                     let w = calculate_permille_width(p_inner_w.into(), elem.width);
                     self.scratch[i].w = w as i32;
                 } else if is_expand_w {
-                    if (flags & LAYOUT_OVERLAY) == 0
+                    if !is_overlay(flags)
                         && width > 0
-                        && (p_flags & MASONRY_FLAGS) == MASONRY_FLAGS
+                        && container_mode(p_flags) == CONTAINER_WRAP_MASONRY
                     {
-                        let gap = self.frame.elements[p].gap as i64;
+                        let gap = self.frame.elements()[p].gap as i64;
                         // A column is at most the inner width of the masonry or the width of the card
                         let w = calculate_masonry_column_width(p_inner_w.into(), gap, width.into());
                         self.scratch[i].w = w as i32;
-                    } else if (flags & LAYOUT_OVERLAY) == 0
-                        && (p_flags & MASONRY_FLAGS) == (LAYOUT_ROW | LAYOUT_WRAP)
+                    } else if !is_overlay(flags) && container_mode(p_flags) == CONTAINER_WRAP_GREEDY
                     {
                         // @INVARIANT A wrap row with an expanding child ran `hand_out_line_widths` in its own visit of this measure, which comes first, and it wrote the width of this child here
                         self.scratch[i].w = self.scratch[i].inner_w;
                     } else {
                         self.scratch[i].w = width.max(p_inner_w);
                     }
-                } else if elem.width == 0 && (flags & LAYOUT_RGBA_BUFFER) == 0 {
+                } else if elem.width == 0 && !is_rgba_buffer(flags) {
                     // @INVARIANT The shader stretches a pixel buffer over its box, so a buffer keeps the width of its pixels past the parent
                     self.scratch[i].w = self.scratch[i].w.min(p_inner_w);
                 }
@@ -1546,15 +1557,15 @@ impl LayoutSolver {
                 i64::from(intrinsic.child_count.saturating_sub(1)) * (elem.gap as i64);
             let used_child_w = i64::from(intrinsic.used_child_w);
             let mut free_w = inner_w - used_child_w - total_gaps_w;
-            if (flags & LAYOUT_ROW) != 0 {
+            if is_row_axis(flags) {
                 if intrinsic.handed_out_child_count > 0 {
                     free_w -= self.hand_out_permille_widths(i, inner_w);
                     free_w -= self.hand_out_expanding_widths(i, free_w);
                 }
                 // @INVARIANT The inner width stays at `MAX_PX` or below, so a used width cut at `i32::MAX` leaves the free width negative and the row shrinks its children as it does with the exact sum. The cut sum holds for its sign only, and `hand_out_shrunk_widths` adds the exact used width again
-                if (flags & LAYOUT_WRAP) == 0 && free_w < 0 {
+                if container_mode(flags) == CONTAINER_ROW && free_w < 0 {
                     self.hand_out_shrunk_widths(i, used_child_w + free_w);
-                } else if (flags & (LAYOUT_WRAP | LAYOUT_MASONRY)) == LAYOUT_WRAP
+                } else if container_mode(flags) == CONTAINER_WRAP_GREEDY
                     && self.scratch[i].remaining_expand_w_count > 0
                 {
                     self.hand_out_line_widths(i, inner_w);
@@ -1573,11 +1584,9 @@ impl LayoutSolver {
         // PASS 3 Wrap & Intrinsic Heights (Reverse N - 1 ..= 0)
         // =========================================================================
         for i in (0..n).rev() {
-            let elem = self.frame.elements[i];
+            let elem = self.frame.elements()[i];
             let flags = elem.layout_flags;
-            let is_row = (flags & LAYOUT_ROW) != 0;
-            let is_wrap = (flags & LAYOUT_WRAP) != 0;
-            let is_masonry = is_row && is_wrap && (flags & LAYOUT_MASONRY) != 0;
+            let mode = container_mode(flags);
 
             let mut h = if elem.height > 0 {
                 elem.height as i64
@@ -1585,9 +1594,9 @@ impl LayoutSolver {
                 let pad_v = (elem.padding[0] as i64) + (elem.padding[2] as i64);
                 let gap = elem.gap as i64;
                 let inner_w = i64::from(self.scratch[i].inner_w);
-                let child_content_h = if is_masonry {
+                let child_content_h = if mode == CONTAINER_WRAP_MASONRY {
                     self.place_masonry_children(i, 0, 0)
-                } else if is_row && is_wrap {
+                } else if mode == CONTAINER_WRAP_GREEDY {
                     let mut wrapped_h = 0;
                     let mut line_start = self.intrinsic[i].first_child;
                     while line_start != 0 {
@@ -1596,18 +1605,18 @@ impl LayoutSolver {
                         line_start = line.next_line_start;
                     }
                     (wrapped_h - gap).max(0)
-                } else if is_row {
+                } else if mode == CONTAINER_ROW {
                     i64::from(self.scratch[i].max_child_h)
                 } else {
                     let child_count = self.intrinsic[i].child_count;
                     let gaps = i64::from(child_count.saturating_sub(1)) * gap;
                     i64::from(self.scratch[i].used_child_h) + gaps
                 };
-                let text_h = if (flags & LAYOUT_RGBA_BUFFER) != 0 {
+                let text_h = if is_rgba_buffer(flags) {
                     (elem.bg_color >> 16) as i64
-                } else if elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0 {
+                } else if elem.text_len > 0 || is_text_input(flags) {
                     let font_size = elem.font_size.max(1);
-                    let lines = if is_wrap {
+                    let lines = if (flags & LAYOUT_TEXT_WRAP) != 0 {
                         count_text_lines(self.get_element_text(i), font_size, Some(inner_w), atlas)
                     } else {
                         i64::from(self.intrinsic[i].text_lines)
@@ -1625,7 +1634,7 @@ impl LayoutSolver {
             self.scratch[i].h = h;
             self.calculate_inner_height(i);
 
-            if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
+            if i > 0 && !is_overlay(flags) {
                 let p = elem.parent_idx as usize;
                 self.scratch[p].used_child_h = (self.scratch[p].used_child_h + h).min(MAX_PX);
                 self.scratch[p].max_child_h = self.scratch[p].max_child_h.max(h);
@@ -1637,7 +1646,7 @@ impl LayoutSolver {
 
         // @INVARIANT The content height is the root as Pass 3 measured it, because the root then stretches to the viewport and that height would allow no scroll
         self.content_h = self.scratch[0].h;
-        let root = self.frame.elements[0];
+        let root = self.frame.elements()[0];
         if root.height == 0 || (root.layout_flags & LAYOUT_EXPAND_H) != 0 {
             let mut h = viewport_h;
             if (root.layout_flags & LAYOUT_HOST_SIZED) != 0 {
@@ -1649,11 +1658,11 @@ impl LayoutSolver {
         // @INVARIANT Pass 1 lists every node with `LAYOUT_EXPAND_H` in descending order, so this walk from the end of the list reaches a parent before its expanding children, and a parent without the flag keeps the height Pass 3 gave it
         for position in (0..self.expand_h_indices.len()).rev() {
             let i = self.expand_h_indices[position] as usize;
-            let elem = self.frame.elements[i];
+            let elem = self.frame.elements()[i];
             let flags = elem.layout_flags;
             let p = elem.parent_idx as usize;
-            let p_flags = self.frame.elements[p].layout_flags;
-            if (flags & LAYOUT_OVERLAY) == 0 && (p_flags & LAYOUT_ROW) == 0 {
+            let p_flags = self.frame.elements()[p].layout_flags;
+            if !is_overlay(flags) && !is_row_axis(p_flags) {
                 let count = self.scratch[p].remaining_expand_h_count;
                 if count > 0 && self.intrinsic[p].handed_out_child_count > 0 {
                     self.hand_out_expanding_heights(p);
@@ -1664,13 +1673,13 @@ impl LayoutSolver {
                     self.scratch[p].remaining_free_h = clamp_to_px(free_h - share);
                     self.scratch[p].remaining_expand_h_count -= 1;
                 }
-            } else if (flags & LAYOUT_OVERLAY) != 0 || (p_flags & LAYOUT_WRAP) == 0 {
+            } else if is_overlay(flags) || container_mode(p_flags) == CONTAINER_ROW {
                 let mut h = i64::from(self.scratch[i].h.max(self.scratch[p].inner_h));
                 if (flags & LAYOUT_HOST_SIZED) != 0 {
                     h = self.cut_height_to_bounds(i, h);
                 }
                 self.scratch[i].h = clamp_to_px(h);
-            } else if (p_flags & LAYOUT_MASONRY) == 0
+            } else if container_mode(p_flags) != CONTAINER_WRAP_MASONRY
                 && self.scratch[p].remaining_expand_h_count > 0
             {
                 self.stretch_to_line_heights(p);
@@ -1681,7 +1690,7 @@ impl LayoutSolver {
 
     #[inline(always)]
     fn calculate_inner_height(&mut self, index: usize) {
-        let elem = &self.frame.elements[index];
+        let elem = &self.frame.elements()[index];
         let pad_v = i32::from(elem.padding[0]) + i32::from(elem.padding[2]);
         let inner_h = (self.scratch[index].h - pad_v).max(0);
         self.scratch[index].inner_h = inner_h;
@@ -1702,7 +1711,7 @@ impl LayoutSolver {
         let mut handed_w = 0;
         let mut child = self.intrinsic[row].first_child as usize;
         while child != 0 {
-            let elem = self.frame.elements[child];
+            let elem = self.frame.elements()[child];
             if (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0 {
                 let permille_after = permille_before + i128::from(elem.width.min(MAX_PERMILLE));
                 let width_after = i128::from(inner_w) * permille_after / i128::from(MAX_PERMILLE);
@@ -1728,7 +1737,7 @@ impl LayoutSolver {
         let mut has_width_bound = false;
         let mut child = self.intrinsic[row].first_child as usize;
         while child != 0 && !has_width_bound {
-            let elem = &self.frame.elements[child];
+            let elem = &self.frame.elements()[child];
             has_width_bound = is_expanding(elem)
                 && read_size_bounds(&self.frame.ext_words, elem).has_width_bound();
             child = self.intrinsic[child].next_sibling as usize;
@@ -1742,7 +1751,7 @@ impl LayoutSolver {
             0,
             free,
             |solver, child| {
-                let elem = &solver.frame.elements[child];
+                let elem = &solver.frame.elements()[child];
                 if !is_expanding(elem) {
                     return None;
                 }
@@ -1755,7 +1764,7 @@ impl LayoutSolver {
                 })
             },
             |solver, child, share| {
-                let elem = &solver.frame.elements[child];
+                let elem = &solver.frame.elements()[child];
                 let basis = read_size_bounds(&solver.frame.ext_words, elem).calculate_basis(elem);
                 solver.scratch[child].inner_w = clamp_to_px(basis + share);
             },
@@ -1768,7 +1777,7 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn hand_out_line_widths(&mut self, row: usize, inner_w: i64) {
-        let gap = i64::from(self.frame.elements[row].gap);
+        let gap = i64::from(self.frame.elements()[row].gap);
         let mut line_start = self.intrinsic[row].first_child as usize;
         let mut next_basis = (line_start != 0).then(|| self.write_line_basis(line_start, inner_w));
         while let Some(mut line_w) = next_basis.take() {
@@ -1789,7 +1798,7 @@ impl LayoutSolver {
                     next_line_start,
                     free,
                     |solver, child| {
-                        let elem = &solver.frame.elements[child];
+                        let elem = &solver.frame.elements()[child];
                         if (elem.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE))
                             != LAYOUT_EXPAND_W
                         {
@@ -1815,7 +1824,7 @@ impl LayoutSolver {
 
     // The basis of an expanding child waits in its `inner_w` for the share of its line, so a line with no free width leaves every such child at its basis
     fn write_line_basis(&mut self, child: usize, inner_w: i64) -> i64 {
-        let elem = self.frame.elements[child];
+        let elem = self.frame.elements()[child];
         let flags = elem.layout_flags;
         if (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) != LAYOUT_EXPAND_W {
             return self.calculate_bounded_child_width(child, inner_w);
@@ -1823,8 +1832,8 @@ impl LayoutSolver {
         let bounds = read_size_bounds(&self.frame.ext_words, &elem);
         // @INVARIANT Only a field and a text that wraps start at the whole line, the two that Pass 1 measures with no width of their text. A row that wraps starts at the width of its content like any other container
         let is_wrapping_text =
-            elem.text_len > 0 && (flags & (LAYOUT_WRAP | LAYOUT_RGBA_BUFFER)) == LAYOUT_WRAP;
-        let fills_width = (flags & LAYOUT_TEXT_INPUT) != 0 || is_wrapping_text;
+            elem.text_len > 0 && (flags & LAYOUT_TEXT_WRAP) != 0 && !is_rgba_buffer(flags);
+        let fills_width = is_text_input(flags) || is_wrapping_text;
         let basis = if elem.width > 0 || bounds.min_w > 0 {
             bounds.calculate_basis(&elem)
         } else if fills_width {
@@ -1846,7 +1855,7 @@ impl LayoutSolver {
             0,
             free,
             |solver, child| {
-                let elem = &solver.frame.elements[child];
+                let elem = &solver.frame.elements()[child];
                 if (elem.layout_flags & LAYOUT_EXPAND_H) == 0 {
                     return None;
                 }
@@ -1872,14 +1881,14 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn stretch_to_line_heights(&mut self, row: usize) {
-        let gap = i64::from(self.frame.elements[row].gap);
+        let gap = i64::from(self.frame.elements()[row].gap);
         let inner_w = i64::from(self.scratch[row].inner_w);
         let mut child = self.intrinsic[row].first_child;
         while child != 0 {
             let line = self.measure_wrap_line(child, inner_w, gap);
             while child != line.next_line_start {
                 let index = child as usize;
-                let elem = &self.frame.elements[index];
+                let elem = &self.frame.elements()[index];
                 if (elem.layout_flags & LAYOUT_EXPAND_H) != 0 {
                     let h = i64::from(self.scratch[index].h).max(line.h);
                     let h = read_size_bounds(&self.frame.ext_words, elem).cut_height(h);
@@ -1970,7 +1979,7 @@ impl LayoutSolver {
         let mut room_w = 0;
         let mut child = first;
         while child != 0 {
-            let elem = &self.frame.elements[child];
+            let elem = &self.frame.elements()[child];
             let flags = elem.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE);
             let pref_w = i64::from(self.intrinsic[child].pref_w);
             if flags == LAYOUT_EXPAND_W {
@@ -1988,7 +1997,7 @@ impl LayoutSolver {
         let mut loss_before = 0;
         let mut child = first;
         while child != 0 {
-            let flags = self.frame.elements[child].layout_flags;
+            let flags = self.frame.elements()[child].layout_flags;
             if (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == 0 {
                 let pref_w = i64::from(self.intrinsic[child].pref_w);
                 let min_w = i64::from(self.min_widths[child].min_w);
@@ -2011,12 +2020,12 @@ impl LayoutSolver {
         let n = self.frame.elements.len();
         self.min_widths.resize(n, MinWidthNode::default());
         for i in (0..n).rev() {
-            let elem = self.frame.elements[i];
+            let elem = self.frame.elements()[i];
             let flags = elem.layout_flags;
             let pref_w = i64::from(self.intrinsic[i].pref_w);
-            let has_text = elem.text_len > 0 || (flags & LAYOUT_TEXT_INPUT) != 0;
+            let has_text = elem.text_len > 0 || is_text_input(flags);
             let keeps_pref_w =
-                (flags & LAYOUT_RGBA_BUFFER) != 0 || (has_text && (flags & LAYOUT_WRAP) == 0);
+                is_rgba_buffer(flags) || (has_text && (flags & LAYOUT_TEXT_WRAP) == 0);
             let mut min_w = if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
                 0
             } else if elem.width > 0 {
@@ -2025,7 +2034,7 @@ impl LayoutSolver {
                 pref_w
             } else {
                 let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
-                let gaps = if (flags & (LAYOUT_ROW | LAYOUT_WRAP)) == LAYOUT_ROW {
+                let gaps = if container_mode(flags) == CONTAINER_ROW {
                     i64::from(self.intrinsic[i].child_count.saturating_sub(1)) * (elem.gap as i64)
                 } else {
                     0
@@ -2040,13 +2049,13 @@ impl LayoutSolver {
             }
             let min_w = clamp_to_px(min_w);
             self.min_widths[i].min_w = min_w;
-            if i > 0 && (flags & LAYOUT_OVERLAY) == 0 {
+            if i > 0 && !is_overlay(flags) {
                 let p = elem.parent_idx as usize;
-                let p_flags = self.frame.elements[p].layout_flags;
+                let p_flags = self.frame.elements()[p].layout_flags;
                 let is_expand_w =
                     (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
                 let child_min_w = &mut self.min_widths[p].child_min_w;
-                if (p_flags & (LAYOUT_ROW | LAYOUT_WRAP)) != LAYOUT_ROW {
+                if container_mode(p_flags) != CONTAINER_ROW {
                     *child_min_w = (*child_min_w).max(min_w);
                 } else if is_expand_w {
                     let sum = i64::from(*child_min_w) + bounds.calculate_basis(&elem);
@@ -2068,12 +2077,12 @@ impl LayoutSolver {
         let n = self.frame.elements.len();
         self.visible_indices.clear();
         for i in 0..n {
-            let elem = self.frame.elements[i];
+            let elem = self.frame.elements()[i];
             let flags = elem.layout_flags;
             let parent_no_select = i > 0 && self.scratch[elem.parent_idx as usize].no_select;
             // @INVARIANT A text input and everything inside it stay out of the page selection, because the field has a separate caret and selection
             self.scratch[i].no_select =
-                (flags & (LAYOUT_NO_SELECT | LAYOUT_TEXT_INPUT)) != 0 || parent_no_select;
+                (flags & LAYOUT_NO_SELECT) != 0 || is_text_input(flags) || parent_no_select;
 
             let parent_clip = if i == 0 {
                 self.scratch[0].x = view_rect.min_x.clamp(-MAX_PX, MAX_PX);
@@ -2081,40 +2090,39 @@ impl LayoutSolver {
                 view_rect
             } else {
                 let p = elem.parent_idx as usize;
-                let p_elem = self.frame.elements[p];
+                let p_elem = self.frame.elements()[p];
                 let p_flags = p_elem.layout_flags;
                 let p_gap = i32::from(p_elem.gap);
-                let p_is_row = (p_flags & LAYOUT_ROW) != 0;
-                let p_is_wrap = (p_flags & LAYOUT_WRAP) != 0;
-                let p_align_cross = (p_flags & ALIGN_CENTER_CROSS) != 0;
+                let p_mode = container_mode(p_flags);
+                let p_align_cross = is_cross_centered(p_flags);
 
                 let cw = self.scratch[i].w;
                 let ch = self.scratch[i].h;
 
-                if (flags & LAYOUT_OVERLAY) != 0 {
+                if is_overlay(flags) {
                     let p_inner_x = self.scratch[p].x + i32::from(p_elem.padding[3]);
                     let p_inner_y = self.scratch[p].y + i32::from(p_elem.padding[0]);
                     let free_w = (self.scratch[p].inner_w - cw).max(0);
                     let free_h = (self.scratch[p].inner_h - ch).max(0);
-                    let anchor_x = if (flags & ANCHOR_CENTER_X) != 0 {
+                    let anchor_x = if (flags & ANCHOR_CENTER_INLINE) != 0 {
                         free_w / 2
-                    } else if (flags & ANCHOR_RIGHT) != 0 {
+                    } else if (flags & ANCHOR_INLINE_END) != 0 {
                         free_w
                     } else {
                         0
                     };
-                    let anchor_y = if (flags & ANCHOR_CENTER_Y) != 0 {
+                    let anchor_y = if (flags & ANCHOR_CENTER_BLOCK) != 0 {
                         free_h / 2
-                    } else if (flags & ANCHOR_BOTTOM) != 0 {
+                    } else if (flags & ANCHOR_BLOCK_END) != 0 {
                         free_h
                     } else {
                         0
                     };
                     self.scratch[i].x = (p_inner_x + anchor_x).min(MAX_PX);
                     self.scratch[i].y = (p_inner_y + anchor_y).min(MAX_PX);
-                } else if p_is_row && p_is_wrap && (p_flags & LAYOUT_MASONRY) != 0 {
+                } else if p_mode == CONTAINER_WRAP_MASONRY {
                     // @INVARIANT The cursor step of the masonry parent placed this child, because the parent comes first in index order
-                } else if p_is_row && p_is_wrap {
+                } else if p_mode == CONTAINER_WRAP_GREEDY {
                     let child = i as u32;
                     let is_first_line = child == self.intrinsic[p].first_child;
                     if is_first_line || child == self.scratch[p].next_line_start {
@@ -2126,7 +2134,7 @@ impl LayoutSolver {
                                 self.scratch[p].cursor_y + self.scratch[p].line_max_h + p_gap;
                             self.scratch[p].cursor_y = cursor_y.min(MAX_PX);
                         }
-                        let center_x = if (p_flags & ALIGN_CENTER_MAIN) != 0 {
+                        let center_x = if is_main_centered(p_flags) {
                             (i64::from(p_inner_w) - line.w).max(0) as i32 / 2
                         } else {
                             0
@@ -2147,7 +2155,7 @@ impl LayoutSolver {
                     self.scratch[i].x = self.scratch[p].cursor_x;
                     self.scratch[i].y = self.scratch[p].cursor_y + cross_off;
                     self.scratch[p].cursor_x = (self.scratch[p].cursor_x + cw).min(MAX_PX);
-                } else if p_is_row {
+                } else if p_mode == CONTAINER_ROW {
                     let cross_off = if p_align_cross {
                         (self.scratch[p].inner_h - ch).max(0) / 2
                     } else {
@@ -2176,19 +2184,18 @@ impl LayoutSolver {
                 start_y -= scroll_y;
             }
 
-            let is_row = (flags & LAYOUT_ROW) != 0;
-            let is_wrap = (flags & LAYOUT_WRAP) != 0;
+            let mode = container_mode(flags);
             // @INVARIANT Measure leaves the expand counts and the free space after the expanding children took their shares. The last share takes all that is left, and a helper that hands out capped shares leaves what no child had room for, so a line with expanding children centers by 0 or by what their caps left
-            if (flags & ALIGN_CENTER_MAIN) != 0 {
-                if is_row && !is_wrap && self.scratch[i].remaining_expand_w_count == 0 {
+            if is_main_centered(flags) {
+                if mode == CONTAINER_ROW && self.scratch[i].remaining_expand_w_count == 0 {
                     start_x += self.scratch[i].remaining_free_w.max(0) / 2;
-                } else if !is_row && self.scratch[i].remaining_expand_h_count == 0 {
+                } else if mode == CONTAINER_COL && self.scratch[i].remaining_expand_h_count == 0 {
                     start_y += self.scratch[i].remaining_free_h / 2;
                 }
             }
             self.scratch[i].cursor_x = start_x.min(MAX_PX);
             self.scratch[i].cursor_y = start_y.min(MAX_PX);
-            if is_row && is_wrap && (flags & LAYOUT_MASONRY) != 0 {
+            if mode == CONTAINER_WRAP_MASONRY {
                 self.place_masonry_children(i, i64::from(start_x), i64::from(start_y));
             }
 
@@ -2248,8 +2255,8 @@ impl LayoutSolver {
 
         for position in 0..self.visible_indices.len() {
             let i = self.visible_indices[position] as usize;
-            let mut elem = self.frame.elements[i];
-            if elem.ext_idx() != 0 && hot_index.is_some() {
+            let mut elem = self.frame.elements()[i];
+            if elem.ext_idx != 0 && hot_index.is_some() {
                 self.apply_paint(i, is_pressed, &mut elem);
             }
             let flags = elem.layout_flags;
@@ -2266,10 +2273,10 @@ impl LayoutSolver {
             } else {
                 self.calculate_content_clip(elem.parent_idx as usize)
             };
-            let is_text_input = (flags & LAYOUT_TEXT_INPUT) != 0;
+            let is_text_input = is_text_input(flags);
             let focus = focused_field.filter(|field| is_text_input && field.id == elem.id);
 
-            let is_rgba_buf = (flags & LAYOUT_RGBA_BUFFER) != 0;
+            let is_rgba_buf = is_rgba_buffer(flags);
             let has_visible_box = is_rgba_buf
                 || (elem.bg_color & 0xFF) != 0
                 || (elem.border_width > 0 && (elem.border_color & 0xFF) != 0)
@@ -2292,7 +2299,7 @@ impl LayoutSolver {
             }
 
             if (elem.text_len > 0 || focus.is_some())
-                && (flags & LAYOUT_RGBA_BUFFER) == 0
+                && !is_rgba_buffer(flags)
                 && (elem.text_color & 0xFF) != 0
                 && !self_clip.is_empty()
             {
@@ -2414,11 +2421,11 @@ impl LayoutSolver {
         if first == 0 {
             return 0;
         }
-        let gap = self.frame.elements[parent].gap as i64;
+        let gap = self.frame.elements()[parent].gap as i64;
         let inner_w = i64::from(self.scratch[parent].inner_w);
         let stride = (i64::from(self.scratch[first].w) + gap).max(1);
         let columns = ((inner_w + gap) / stride).clamp(1, MAX_MASONRY_COLS as i64);
-        let offset_x = if (self.frame.elements[parent].layout_flags & ALIGN_CENTER_MAIN) != 0 {
+        let offset_x = if is_main_centered(self.frame.elements()[parent].layout_flags) {
             let used_columns = columns.min(i64::from(self.intrinsic[parent].child_count));
             (inner_w + gap - used_columns * stride).max(0) / 2
         } else {
@@ -2518,7 +2525,7 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn apply_paint(&mut self, index: usize, is_pressed: bool, elem: &mut UiElement) {
-        let record_start = elem.ext_idx() as usize - 1;
+        let record_start = elem.ext_idx as usize - 1;
         let mask = self.frame.ext_words[record_start];
         if (mask & (EXT_HOVER_PAINT | EXT_ACTIVE_PAINT)) == 0 {
             return;
@@ -2556,7 +2563,7 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn collect_owners(&mut self) {
-        for (i, elem) in self.frame.elements.iter().enumerate() {
+        for (i, elem) in self.frame.elements().iter().enumerate() {
             let owner = if elem.id != 0 {
                 i as u32
             } else if i == 0 {
@@ -2573,7 +2580,7 @@ impl LayoutSolver {
         self.hover_chain.clear();
         let mut index = hot_index;
         loop {
-            let elem = &self.frame.elements[index];
+            let elem = &self.frame.elements()[index];
             if elem.id == DISABLED_ID {
                 return;
             }
@@ -2589,9 +2596,9 @@ impl LayoutSolver {
 
     // @INVARIANT The box inside the padding clips the text, the caret and the children of a field, while its clip_rect stays the outer box, so a press on the padding still finds the field
     fn calculate_content_clip(&self, index: usize) -> ClipRect {
-        let elem = &self.frame.elements[index];
+        let elem = &self.frame.elements()[index];
         let scratch = &self.scratch[index];
-        if (elem.layout_flags & LAYOUT_TEXT_INPUT) == 0 {
+        if !is_text_input(elem.layout_flags) {
             return scratch.clip_rect;
         }
         let inner_box = ClipRect::from_rect(
@@ -2610,7 +2617,7 @@ impl LayoutSolver {
         focus: FocusedField,
         atlas: &impl FontAtlas,
     ) -> SolvedField {
-        let elem = self.frame.elements[index];
+        let elem = self.frame.elements()[index];
         let scratch = self.scratch[index];
         let [inner_w, inner_h] = [scratch.inner_w, scratch.inner_h].map(i64::from);
         let mut lines = mem::take(&mut self.field_lines);
@@ -2621,7 +2628,7 @@ impl LayoutSolver {
             index,
             ..SolvedField::default()
         };
-        if (elem.layout_flags & LAYOUT_WRAP) == 0 {
+        if (elem.layout_flags & LAYOUT_TEXT_WRAP) == 0 {
             let caret_x = i64::from(measure_text_width(atlas, &text[..caret], font_size));
             let text_w = i64::from(measure_text_width(atlas, text, font_size));
             let visible_w = (inner_w - CARET_WIDTH_PX).max(0);
@@ -2667,7 +2674,7 @@ impl LayoutSolver {
         atlas: &impl FontAtlas,
         mut on_line: impl FnMut(ElementLine<'_>),
     ) {
-        let elem = self.frame.elements[index];
+        let elem = self.frame.elements()[index];
         let flags = elem.layout_flags;
         let scratch = self.get_solved_nodes()[index];
         let clip = self.calculate_content_clip(index);
@@ -2679,17 +2686,13 @@ impl LayoutSolver {
         let ascent = atlas.ascent(font_size) as i64;
         let inner_w = i64::from(scratch.inner_w);
         let inner_h = i64::from(scratch.inner_h);
-        let wrap_limit = ((flags & LAYOUT_WRAP) != 0).then_some(inner_w);
-        let is_row = (flags & LAYOUT_ROW) != 0;
-        let center_h = if is_row {
-            (flags & ALIGN_CENTER_MAIN) != 0
+        let wrap_limit = ((flags & LAYOUT_TEXT_WRAP) != 0).then_some(inner_w);
+        let main_centered = is_main_centered(flags);
+        let cross_centered = is_cross_centered(flags);
+        let [center_h, center_v] = if is_row_axis(flags) {
+            [main_centered, cross_centered]
         } else {
-            (flags & ALIGN_CENTER_CROSS) != 0
-        };
-        let center_v = if is_row {
-            (flags & ALIGN_CENTER_CROSS) != 0
-        } else {
-            (flags & ALIGN_CENTER_MAIN) != 0
+            [cross_centered, main_centered]
         };
 
         let text = self.get_element_text(index);
@@ -2751,11 +2754,11 @@ impl LayoutSolver {
 
 impl ElementSink for &mut LayoutSolver {
     fn write_element(&mut self, mut element: UiElement) -> bool {
-        let ext_idx = element.ext_idx() as usize;
+        let ext_idx = element.ext_idx as usize;
         if ext_idx != 0 && (self.frame.ext_words[ext_idx - 1] & EXT_SIZING) != 0 {
             element.layout_flags |= LAYOUT_HOST_SIZED;
         }
-        self.frame.elements.push(element);
+        self.frame.elements.push(CacheAlignedElement(element));
         self.frame.snap_text_offsets.push(element.text_offset);
         true
     }
@@ -2954,7 +2957,8 @@ struct SizeBounds {
 }
 
 impl SizeBounds {
-    // @SECURITY A guest can write `LAYOUT_HOST_SIZED` itself, on an element with no record or with a record that holds no sizing block, where the last 4 words of the record lie in a paint block or before the table. So the block is read only behind the mask of a record, which Pass 0 checked whole
+    // @SECURITY Pass 0 refuses a `LAYOUT_HOST_SIZED` the guest wrote and sets it only on an element whose record holds a
+    // sizing block. The block is read behind the mask of that record as well, which Pass 0 checked whole
     fn read_sizing_block(ext_words: &[u32], ext_idx: usize) -> Self {
         let mask = if ext_idx == 0 {
             0
@@ -3002,6 +3006,201 @@ struct UnwrappedText {
     line_count: u32,
 }
 
+/// The body of Pass 0 that `GuestArena::read_elements` runs on each element, with the parts of `CapturedFrame` it fills.
+#[rustfmt::skip]
+struct Pass0Visitor<'a> {
+    ext_words         : &'a [u32],
+    snap_text_offsets : &'a mut Vec<u32>,
+    text_bytes        : &'a mut Vec<u8>,
+    rgba_scratch      : &'a mut Vec<u8>,
+    text_inputs       : &'a mut Vec<TextInput>,
+    frame_bytes_used  : u32,
+    has_invalid_text  : bool,
+}
+
+impl ElementVisitor for Pass0Visitor<'_> {
+    type Error = LayoutError;
+
+    fn start(&mut self, count: usize) {
+        self.snap_text_offsets.clear();
+        self.snap_text_offsets.resize(count, 0);
+    }
+
+    #[inline(always)]
+    fn visit(
+        &mut self,
+        arena: &GuestArena,
+        index: usize,
+        elem: &mut UiElement,
+    ) -> Result<(), LayoutError> {
+        // @INVARIANT Root (`i == 0`) must have `parent_idx == u32::MAX` and every node `i > 0` must satisfy `parent_idx < i`,
+        // so the tree is a topological DAG without cycles
+        if index == 0 {
+            if elem.parent_idx != u32::MAX {
+                cold_path();
+                return Err(LayoutError::InvalidRootParent(elem.parent_idx));
+            }
+        } else if (elem.parent_idx as usize) >= index {
+            cold_path();
+            return Err(LayoutError::InvalidParentIdx {
+                index,
+                parent_idx: elem.parent_idx,
+            });
+        }
+
+        let ext_idx = elem.ext_idx;
+        if ext_idx != 0 {
+            let Some(mask) = read_valid_ext_mask(self.ext_words, ext_idx as usize) else {
+                cold_path();
+                return Err(LayoutError::InvalidElementExt { index });
+            };
+            if (mask & EXT_SIZING) != 0 {
+                // @SECURITY The bit the Host sets here would hide the same bit of the guest from the walk that finds the
+                // first unsupported element, so the guest bit fails the element now
+                if (elem.layout_flags & LAYOUT_HOST_SIZED) != 0 {
+                    cold_path();
+                    return Err(LayoutError::from_unsupported_element(index, elem));
+                }
+                elem.layout_flags |= LAYOUT_HOST_SIZED;
+            }
+        }
+
+        let leaf_kind = elem.layout_flags & LEAF_KIND_MASK;
+        if leaf_kind == TEXT_INPUT_LEAF {
+            elem.text_len = self.capture_text_input(
+                arena,
+                index,
+                elem.id,
+                elem.text_offset,
+                elem.text_len,
+                elem.layout_flags,
+            )?;
+        } else if leaf_kind == RGBA_BUFFER_LEAF {
+            self.copy_rgba_pixels(arena, index, elem.bg_color, elem.text_offset, elem.text_len)?;
+        } else if elem.text_len > 0 {
+            let start = self.text_bytes.len();
+            let copied = arena.append_slice(
+                elem.text_offset,
+                elem.text_len,
+                self.frame_bytes_used,
+                MAX_TEXT_BYTES,
+                self.text_bytes,
+            );
+            if let Err(error) = copied {
+                cold_path();
+                return Err(match error {
+                    AppendError::InvalidRange => LayoutError::TextSliceOutOfBounds {
+                        index,
+                        offset: elem.text_offset,
+                        len: elem.text_len,
+                    },
+                    AppendError::OutputFull => LayoutError::TextScratchOverflow,
+                });
+            }
+            // @PERF `append_slice` copies exactly `text_len` bytes, so the element keeps its `text_len`
+            self.snap_text_offsets[index] = start as u32;
+            self.has_invalid_text |= is_continuation_byte_at(self.text_bytes, start);
+        }
+        Ok(())
+    }
+}
+
+impl Pass0Visitor<'_> {
+    // @PERF Stays out of line so the Pass 0 loop keeps its size for the elements that hold no pixels. Inlined, Pass 0 of
+    // 100,000 elements with no RGBA buffer measured 11 % slower. It takes the fields it reads by value, since a
+    // reference to the element of the loop would put every element on the stack.
+    #[inline(never)]
+    fn copy_rgba_pixels(
+        &mut self,
+        arena: &GuestArena,
+        index: usize,
+        bg_color: u32,
+        offset: u32,
+        len: u32,
+    ) -> Result<(), LayoutError> {
+        // @SECURITY Require `src_w > 0 && src_h > 0`, 4-byte alignment, and exact byte length `src_w * src_h * 4 == text_len`
+        // so `uber_ui.slang` never reads out-of-bounds BDA memory when `p.bg_color == 0` or a dimension is zero.
+        let src_w = bg_color & 0xFFFF;
+        let src_h = bg_color >> 16;
+        let expected_bytes = (src_w as u64) * (src_h as u64) * 4;
+        if src_w == 0 || src_h == 0 || (offset & 3) != 0 || expected_bytes != (len as u64) {
+            cold_path();
+            return Err(LayoutError::from_rgba_element(index, bg_color, offset, len));
+        }
+        let start = self.rgba_scratch.len();
+        // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of pixels, so a `.nak` that
+        // aliases 10,000 elements onto one 4 MB buffer cannot turn Pass 0 into gigabytes of memcpy.
+        let copied = arena.append_slice(
+            offset,
+            len,
+            self.frame_bytes_used,
+            MAX_FRAME_ARENA_SIZE as usize,
+            self.rgba_scratch,
+        );
+        match copied {
+            Ok(()) => {
+                self.snap_text_offsets[index] = start as u32;
+                Ok(())
+            }
+            Err(AppendError::InvalidRange) => {
+                cold_path();
+                Err(LayoutError::from_rgba_element(index, bg_color, offset, len))
+            }
+            Err(AppendError::OutputFull) => {
+                cold_path();
+                Err(LayoutError::RgbaScratchOverflow)
+            }
+        }
+    }
+
+    // @PERF Stays out of line like `copy_rgba_pixels`, so the copy of a text input and its record stay out of the Pass 0
+    // loop of the texts. Returns the length the field kept.
+    #[inline(never)]
+    fn capture_text_input(
+        &mut self,
+        arena: &GuestArena,
+        index: usize,
+        id: u64,
+        address: u32,
+        capacity: u32,
+        flags: u32,
+    ) -> Result<u32, LayoutError> {
+        let text_bytes = &mut *self.text_bytes;
+        let start = text_bytes.len();
+        let copied = if is_text_input_id(id) {
+            arena.append_text_input(address, capacity, MAX_TEXT_BYTES, text_bytes)
+        } else {
+            Err(AppendError::InvalidRange)
+        };
+        if let Err(error) = copied {
+            cold_path();
+            return Err(match error {
+                AppendError::InvalidRange => LayoutError::InvalidTextInput { index },
+                AppendError::OutputFull => LayoutError::TextScratchOverflow,
+            });
+        }
+        self.text_inputs.push(TextInput {
+            id,
+            index,
+            address,
+            capacity,
+            is_multiline: (flags & LAYOUT_TEXT_WRAP) != 0,
+        });
+        self.snap_text_offsets[index] = start as u32;
+        self.has_invalid_text |= is_continuation_byte_at(text_bytes, start);
+        // A field of one line drops the line breaks its guest wrote, like an input of a browser, so its text and its copy
+        // stay on one line. The check comes first, so a character that a line break cuts fails the frame.
+        if (flags & LAYOUT_TEXT_WRAP) == 0 {
+            if str::from_utf8(&text_bytes[start..]).is_ok() {
+                remove_line_breaks(text_bytes, start);
+            } else {
+                self.has_invalid_text = true;
+            }
+        }
+        Ok((text_bytes.len() - start) as u32)
+    }
+}
+
 // @SECURITY A record lies whole inside the table, its mask names a component and no unknown bit, and the reserved words of its sizing block are 0, so every block it names is read inside the copy
 // @INVARIANT The sizing block comes last in a record, so its two reserved words end the record
 fn read_valid_ext_mask(ext_words: &[u32], ext_idx: usize) -> Option<u32> {
@@ -3020,13 +3219,61 @@ fn read_size_bounds(ext_words: &[u32], elem: &UiElement) -> SizeBounds {
     if (elem.layout_flags & LAYOUT_HOST_SIZED) == 0 {
         return NO_SIZE_BOUNDS;
     }
-    SizeBounds::read_sizing_block(ext_words, elem.ext_idx() as usize)
+    SizeBounds::read_sizing_block(ext_words, elem.ext_idx as usize)
+}
+
+// @INVARIANT Pass 0 lets through only the modes up to `CONTAINER_WRAP_MASONRY`, and every one of them apart from
+// `CONTAINER_COL` lays its children out along a row
+#[inline(always)]
+const fn is_row_axis(flags: u32) -> bool {
+    (flags & CONTAINER_MODE_MASK) != CONTAINER_COL
+}
+
+#[inline(always)]
+const fn container_mode(flags: u32) -> u32 {
+    flags & CONTAINER_MODE_MASK
+}
+
+// @INVARIANT Pass 0 lets through only `PLACEMENT_FLOW` and `PLACEMENT_OVERLAY`, the alignments `ALIGN_START` and
+// `ALIGN_CENTER`, and the leaf kinds `LEAF_BOX`, `LEAF_TEXT_INPUT` and `LEAF_RGBA_BUFFER`, so the low bit of each field
+// and the two bits of the leaf kind name each value. A test of the whole field made the place and emit row of the
+// dashboard 4 % slower, so a value opened in Pass 0 with that bit set changes these tests first
+#[inline(always)]
+const fn is_overlay(flags: u32) -> bool {
+    (flags & OVERLAY) != 0
+}
+
+#[inline(always)]
+const fn is_text_input(flags: u32) -> bool {
+    (flags & TEXT_INPUT_LEAF) != 0
+}
+
+#[inline(always)]
+const fn is_rgba_buffer(flags: u32) -> bool {
+    (flags & RGBA_BUFFER_LEAF) != 0
+}
+
+#[inline(always)]
+const fn is_main_centered(flags: u32) -> bool {
+    (flags & CENTER_MAIN) != 0
+}
+
+#[inline(always)]
+const fn is_cross_centered(flags: u32) -> bool {
+    (flags & CENTER_CROSS) != 0
+}
+
+#[inline(always)]
+fn has_unsupported_semantics(elem: &UiElement) -> bool {
+    (elem.role > MAX_ROLE)
+        | ((elem.dir_and_level & UNSUPPORTED_DIR_AND_LEVEL_BITS) != 0)
+        | ((elem.dir_and_level & HEADING_LEVEL_MASK) > MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT)
+        | ((elem.a11y_flags & !A11Y_KNOWN_BITS) != 0)
 }
 
 // @INVARIANT No field has `DISABLED_ID`, so the focused field never has the id that every disabled control answers for
-fn is_text_input_element(elem: &UiElement) -> bool {
-    let is_rgba = (elem.layout_flags & LAYOUT_RGBA_BUFFER) != 0;
-    elem.id != 0 && elem.id != DISABLED_ID && !is_rgba
+fn is_text_input_id(id: u64) -> bool {
+    id != 0 && id != DISABLED_ID
 }
 
 // @SECURITY One check after the loop covers the whole buffer, and a text that starts on a continuation byte passes it when
@@ -3037,6 +3284,35 @@ fn is_continuation_byte_at(text_bytes: &[u8], start: usize) -> bool {
     text_bytes
         .get(start)
         .is_some_and(|byte| (byte & 0xC0) == 0x80)
+}
+
+// The 64 bytes of a `UiElement` with these fields and every other byte 0
+const fn element_bytes(
+    layout_flags: u32,
+    font_size: u16,
+    role: u8,
+    dir_and_level: u8,
+    a11y_flags: u16,
+) -> [u8; 64] {
+    let mut bytes = [0; 64];
+    let flags = layout_flags.to_le_bytes();
+    let at = mem::offset_of!(UiElement, layout_flags);
+    let mut k = 0;
+    while k < flags.len() {
+        bytes[at + k] = flags[k];
+        k += 1;
+    }
+    let font = font_size.to_le_bytes();
+    let at = mem::offset_of!(UiElement, font_size);
+    bytes[at] = font[0];
+    bytes[at + 1] = font[1];
+    bytes[mem::offset_of!(UiElement, role)] = role;
+    bytes[mem::offset_of!(UiElement, dir_and_level)] = dir_and_level;
+    let a11y = a11y_flags.to_le_bytes();
+    let at = mem::offset_of!(UiElement, a11y_flags);
+    bytes[at] = a11y[0];
+    bytes[at + 1] = a11y[1];
+    bytes
 }
 
 fn remove_line_breaks(text_bytes: &mut Vec<u8>, start: usize) {
@@ -3052,7 +3328,7 @@ fn remove_line_breaks(text_bytes: &mut Vec<u8>, start: usize) {
 // @INVARIANT A picture keeps its bg_color, which holds the size of its pixels
 fn paint_fields(elem: &mut UiElement, fields: u32, block: &[u32]) {
     let [radius_low, radius_high, border_width, shadow_blur] = block[3].to_le_bytes();
-    if (fields & EXT_PAINT_BG) != 0 && (elem.layout_flags & LAYOUT_RGBA_BUFFER) == 0 {
+    if (fields & EXT_PAINT_BG) != 0 && !is_rgba_buffer(elem.layout_flags) {
         elem.bg_color = block[0];
     }
     if (fields & EXT_PAINT_BORDER_COLOR) != 0 {

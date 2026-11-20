@@ -716,8 +716,8 @@ mod tests {
     use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
     use nak_abi::{
-        DISABLED_ID, LAYOUT_COL, LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED, LAYOUT_ROW, LAYOUT_WRAP,
-        UiElement,
+        CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, DISABLED_ID,
+        LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED, UiElement,
     };
 
     const PANE_WIDTHS: [i32; 5] = [320, 480, 640, 900, 1400];
@@ -744,7 +744,9 @@ mod tests {
             solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
             let elements = solver.elements();
             let outer = (elements.iter())
-                .position(|element| element.layout_flags & LAYOUT_WRAP != 0)
+                .position(|element| {
+                    element.layout_flags & CONTAINER_MODE_MASK == CONTAINER_WRAP_GREEDY
+                })
                 .unwrap();
             let groups: Vec<NodeRect> = (outer..elements.len())
                 .filter(|&index| {
@@ -915,8 +917,9 @@ mod tests {
     fn a_setting_with_no_controls_gives_its_whole_row_to_its_text() {
         let settings = SettingsState::default();
         assert!(settings.data_dir.is_none());
-        let row_flags = LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_HOST_SIZED;
-        let text_flags = LAYOUT_COL | LAYOUT_EXPAND_W | LAYOUT_HOST_SIZED;
+        let row_flags = CONTAINER_MODE_MASK | LAYOUT_HOST_SIZED;
+        let text_mask = CONTAINER_MODE_MASK | LAYOUT_EXPAND_W | LAYOUT_HOST_SIZED;
+        let text_flags = CONTAINER_COL | LAYOUT_EXPAND_W | LAYOUT_HOST_SIZED;
         let padding = i32::from(SETTING_PADDING_X);
         let mut heights = Vec::new();
         for pane_w in PANE_WIDTHS {
@@ -929,7 +932,7 @@ mod tests {
             };
             let bare: Vec<usize> = (0..elements.len())
                 .filter(|&row| {
-                    elements[row].layout_flags & row_flags == LAYOUT_ROW | LAYOUT_HOST_SIZED
+                    elements[row].layout_flags & row_flags == CONTAINER_ROW | LAYOUT_HOST_SIZED
                 })
                 .filter(|&row| {
                     collect_inside(row)
@@ -939,7 +942,7 @@ mod tests {
                 .collect();
             assert_eq!(bare.len(), 1, "pane {pane_w}");
             let text = (collect_inside(bare[0]).into_iter())
-                .find(|&index| elements[index].layout_flags & text_flags == text_flags)
+                .find(|&index| elements[index].layout_flags & text_mask == text_flags)
                 .expect("the setting holds its text");
             let row = solver.get_node_rect(bare[0]);
             let text = solver.get_node_rect(text);
@@ -1017,9 +1020,10 @@ mod tests {
             }
             parent == ancestor
         };
-        let lines_flags = LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_EXPAND_W;
+        let lines_mask = CONTAINER_MODE_MASK | LAYOUT_EXPAND_W;
+        let lines_flags = CONTAINER_WRAP_GREEDY | LAYOUT_EXPAND_W;
         (0..elements.len())
-            .filter(|&index| elements[index].layout_flags & lines_flags == lines_flags)
+            .filter(|&index| elements[index].layout_flags & lines_mask == lines_flags)
             .map(|lines| {
                 let row = elements[lines].parent_idx as usize;
                 let card = elements[row].parent_idx as usize;
@@ -1093,7 +1097,7 @@ mod tests {
         assert_eq!(disabled.len(), variants.len());
         let read_look = |element: UiElement| {
             let colors = [element.bg_color, element.border_color, element.text_color];
-            (colors, element.ext_idx())
+            (colors, element.ext_idx)
         };
         for (&index, &variant) in disabled.iter().zip(variants) {
             let mut look_solver = LayoutSolver::new();

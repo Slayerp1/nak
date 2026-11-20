@@ -9,7 +9,7 @@ use super::*;
 use crate::atlas::PIXELS;
 use crate::fetch::LoadPayload;
 use crate::fetch::tests::{build_header, parse_link, serve_reply};
-use crate::layout::{NodeRect, TextPos};
+use crate::layout::{NodeRect, RGBA_BUFFER_LEAF, TextPos};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::sandbox::test_support::{
     TEST_KEY, build_overlapping_frame_image, build_panic_image, build_timed_redraw_image,
@@ -17,8 +17,7 @@ use crate::sandbox::test_support::{
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use nak_abi::{
-    ARENA_CODE_OFFSET, LAYOUT_RGBA_BUFFER, NAK_MAGIC, PRIM_KIND_ICON_RGBA, WIRE_STATUS_OK,
-    WIRE_VERSION,
+    ARENA_CODE_OFFSET, LEAF_KIND_MASK, NAK_MAGIC, PRIM_KIND_ICON_RGBA, WIRE_STATUS_OK, WIRE_VERSION,
 };
 use nak_ui::item_id;
 use winit::event::Ime;
@@ -586,7 +585,7 @@ fn idle_frames_with_a_visible_rgba_buffer_point_into_the_atlas_slot_they_are_giv
         .solver
         .elements()
         .iter()
-        .find(|element| element.layout_flags & LAYOUT_RGBA_BUFFER != 0)
+        .find(|element| element.layout_flags & LEAF_KIND_MASK == RGBA_BUFFER_LEAF)
         .unwrap();
     let frame_bytes_used = view.solver.get_frame_bytes_used();
     let arena = view.get_guest_instance().view();

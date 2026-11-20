@@ -92,9 +92,36 @@ impl ElementSink for ArenaSink {
         if self.high - self.low < ELEMENT_BYTES {
             return false;
         }
-        // @SAFETY low plus 56 is at most high inside the committed Frame Arena, and low stays
+        let slot = locate(self.low).cast::<UiElement>();
+        // @SAFETY low plus 64 is at most high inside the committed Frame Arena, and low stays
         // 8-byte aligned from frame_arena_offset plus FRAME_ELEMENTS_OFFSET
-        unsafe { locate(self.low).cast::<UiElement>().write(element) };
+        // @PERF One write per field with compiler barriers at bytes 28 and 56 stores every word with no `memset` call,
+        // where a write of the whole element calls `memset` for its zero bytes from byte 28 on. The barrier at byte 28
+        // took the dashboard 20,000 instructions below one barrier at byte 56
+        unsafe {
+            (&raw mut (*slot).id).write(element.id);
+            (&raw mut (*slot).parent_idx).write(element.parent_idx);
+            (&raw mut (*slot).layout_flags).write(element.layout_flags);
+            (&raw mut (*slot).text_offset).write(element.text_offset);
+            (&raw mut (*slot).text_len).write(element.text_len);
+            (&raw mut (*slot).width).write(element.width);
+            (&raw mut (*slot).height).write(element.height);
+            core::arch::asm!("", options(nostack, preserves_flags));
+            (&raw mut (*slot).padding).write(element.padding);
+            (&raw mut (*slot).font_size).write(element.font_size);
+            (&raw mut (*slot).gap).write(element.gap);
+            (&raw mut (*slot).bg_color).write(element.bg_color);
+            (&raw mut (*slot).border_color).write(element.border_color);
+            (&raw mut (*slot).text_color).write(element.text_color);
+            (&raw mut (*slot).corner_radius).write(element.corner_radius);
+            (&raw mut (*slot).border_width).write(element.border_width);
+            (&raw mut (*slot).shadow_blur).write(element.shadow_blur);
+            core::arch::asm!("", options(nostack, preserves_flags));
+            (&raw mut (*slot).ext_idx).write(element.ext_idx);
+            (&raw mut (*slot).role).write(element.role);
+            (&raw mut (*slot).dir_and_level).write(element.dir_and_level);
+            (&raw mut (*slot).a11y_flags).write(element.a11y_flags);
+        }
         self.low += ELEMENT_BYTES;
         true
     }

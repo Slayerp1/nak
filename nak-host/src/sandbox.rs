@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+use crate::layout::CacheAlignedElement;
 use interpreter::Cpu;
 use nak_abi::{
     EnvelopeError, FRAME_ELEMENTS_OFFSET, FrameContext, MAX_DESCRIPTION_SIZE, MAX_EXT_WORDS,
@@ -469,30 +470,32 @@ impl<'a> GuestArena<'a> {
         }
     }
 
-    /// `false` when `count` elements and the `frame_bytes_used` tail would overlap in the Frame Arena.
-    pub fn read_elements(
+    /// `ElementsRead::Overlap` when `count` elements and the `frame_bytes_used` tail would overlap in the Frame Arena.
+    /// Otherwise loads each element once from the guest, checks its bytes against `check` in the registers that hold it,
+    /// stores it into `out` and hands it there to `visitor`, in order.
+    pub fn read_elements<V: ElementVisitor>(
         &self,
         count: u32,
         frame_bytes_used: u32,
-        out: &mut Vec<UiElement>,
-    ) -> bool {
+        check: &ElementCheck,
+        out: &mut Vec<CacheAlignedElement>,
+        visitor: &mut V,
+    ) -> ElementsRead<V::Error> {
         if !self.frame_fits(count, frame_bytes_used) {
             cold_path();
-            return false;
+            return ElementsRead::Overlap;
         }
+        let count = count as usize;
         out.clear();
-        out.reserve(count as usize);
+        out.reserve(count);
+        visitor.start(count);
         let first = self.locate(self.layout.frame_arena_offset + FRAME_ELEMENTS_OFFSET);
-        // @SECURITY One copy of the elements, so a guest sharing the Output Region cannot change `parent_idx` or
+        // @SECURITY One load of each element, which the check reads in its registers and the visitor in the snapshot, so a
+        // guest sharing the Output Region cannot change a value between its check and its use, or `parent_idx` and
         // `text_len` between Pass 0 and Pass 4.
-        // @SAFETY `frame_fits` proved every element lies inside the committed Frame Arena, `out` has room for `count`
-        // elements, and any bytes make a valid `UiElement`.
-        unsafe {
-            let len = count as usize * size_of::<UiElement>();
-            copy_from_guest(out.as_mut_ptr().cast(), first, len);
-            out.set_len(count as usize);
-        }
-        true
+        // @SAFETY `frame_fits` proved every element lies inside the committed Frame Arena, and `out` has room for `count`
+        // elements.
+        unsafe { visit_elements(self, first, count, check, out, visitor) }
     }
 
     /// Replaces `out` with the `count` words at `offset` in a readable section, and leaves it empty and returns
@@ -618,6 +621,82 @@ pub enum AppendError {
     OutputFull,
 }
 
+/// The values of the bytes of a `UiElement` that Pass 0 refuses, one row of 64 bytes for each rule. A bit of
+/// `refused_bits` is 0 in every element, and the bits of `ordered_fields` mark at most one field in each byte, whose
+/// value is at most that byte of `highest_values`.
+#[repr(C, align(64))]
+pub struct ElementCheck {
+    refused_bits: [u8; 64],
+    ordered_fields: [u8; 64],
+    highest_values: [u8; 64],
+}
+
+impl ElementCheck {
+    /// Panics, at compile time in a `const`, on a byte with a refused bit inside its field, a highest value outside its
+    /// field or two fields, and on a rule in the bytes 16 to 47 that the readers of 16 bytes leave out.
+    pub const fn new(
+        refused_bits: [u8; 64],
+        ordered_fields: [u8; 64],
+        highest_values: [u8; 64],
+    ) -> Self {
+        let mut at = 0;
+        while at < 64 {
+            let field = ordered_fields[at] as u16;
+            let run = if field == 0 {
+                0
+            } else {
+                field >> field.trailing_zeros()
+            };
+            assert!(refused_bits[at] & ordered_fields[at] == 0);
+            assert!(highest_values[at] & !ordered_fields[at] == 0);
+            assert!(run & (run + 1) == 0);
+            assert!(at < 16 || at >= 32 || refused_bits[at] == 0);
+            assert!(at < 16 || at >= 48 || ordered_fields[at] == 0);
+            at += 1;
+        }
+        Self {
+            refused_bits,
+            ordered_fields,
+            highest_values,
+        }
+    }
+
+    pub fn passes(&self, elem: &UiElement) -> bool {
+        let bytes = bytemuck::bytes_of(elem);
+        (0..size_of::<UiElement>()).all(|at| {
+            (bytes[at] & self.refused_bits[at]) == 0
+                && (bytes[at] & self.ordered_fields[at]) <= self.highest_values[at]
+        })
+    }
+}
+
+/// Pass 0 over the elements of a frame, which `GuestArena::read_elements` hands each element to in the snapshot, right
+/// after its load from the guest.
+pub trait ElementVisitor {
+    type Error;
+
+    /// Runs once the `count` elements are known to lie inside the Frame Arena, before the first `visit`.
+    fn start(&mut self, count: usize);
+
+    /// Checks and copies what the element at `index` points at, and may change the element in the snapshot.
+    fn visit(
+        &mut self,
+        arena: &GuestArena,
+        index: usize,
+        elem: &mut UiElement,
+    ) -> Result<(), Self::Error>;
+}
+
+/// What `GuestArena::read_elements` did with the elements of a frame.
+pub enum ElementsRead<E> {
+    /// The elements and the `frame_bytes_used` tail would overlap in the Frame Arena, so no element was read.
+    Overlap,
+    /// `ElementVisitor::visit` failed at `index`, and the snapshot holds the elements up to it.
+    Failed { index: usize, error: E },
+    /// Every element went through `ElementVisitor::visit` into the snapshot.
+    Visited { is_supported: bool },
+}
+
 /// Appends the `len` guest bytes at `src` to `out` unless that takes `out` past `max_out` bytes.
 #[inline(always)]
 fn append_from_guest(
@@ -645,6 +724,126 @@ fn is_inside(addr: u32, size: u32, section_offset: u32, section_len: u32) -> boo
     let start = addr as u64;
     let end = start + size as u64;
     start >= section_offset as u64 && end <= (section_offset as u64) + (section_len as u64)
+}
+
+/// The loads of the elements of one frame for `visit_with`, each element into the vector registers of the CPU, with the
+/// check of their bytes gathered in those registers.
+trait ElementReader {
+    /// # Safety
+    ///
+    /// `index` is below the count of elements `visit_with` was handed, which lie inside the committed Frame Arena.
+    unsafe fn read(&mut self, index: usize) -> CacheAlignedElement;
+
+    /// Whether every element read so far passes the check.
+    fn passes(&self) -> bool;
+}
+
+/// Stores the `count` elements that `reader` loads into `out` and hands each one there to `visitor`.
+///
+/// # Safety
+///
+/// `reader` reads `count` elements inside the committed Frame Arena, and `out` has room for them.
+// @PERF One load of each element, with its fields and its check read from the registers it went into, took Pass 0 of
+// the 10,000 cards 7 % below the 56 bytes of ABI v1. A copy of the whole array and a loop over the copy read every
+// element twice through the L3 cache and were 20 % slower than ABI v1 with no check at all, and chunks of 128 to 512
+// elements that fit the L1 cache were slower still.
+#[inline(always)]
+unsafe fn visit_with<R: ElementReader, V: ElementVisitor>(
+    mut reader: R,
+    arena: &GuestArena,
+    count: usize,
+    out: &mut Vec<CacheAlignedElement>,
+    visitor: &mut V,
+) -> ElementsRead<V::Error> {
+    let slots = out.as_mut_ptr();
+    for index in 0..count {
+        // @SAFETY `index < count`, and `out` has room for `count` elements. The visitor changes the element in its slot,
+        // so the register that loaded it goes straight into the snapshot
+        unsafe {
+            let slot = slots.add(index);
+            slot.write(reader.read(index));
+            let visited = visitor.visit(arena, index, &mut (*slot).0);
+            if let Err(error) = visited {
+                cold_path();
+                out.set_len(index + 1);
+                return ElementsRead::Failed { index, error };
+            }
+        }
+    }
+    // @SAFETY The loop wrote all `count` elements
+    unsafe { out.set_len(count) };
+    ElementsRead::Visited {
+        is_supported: reader.passes(),
+    }
+}
+
+/// Hands the elements to `visitor` through the widest loads of the CPU, AVX-512 on a core that keeps its clock under
+/// it, AVX2 on any other that has it, and SSE2 below that.
+///
+/// # Safety
+///
+/// The `count` elements at `first` lie inside the committed Frame Arena, and `out` has room for them.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+unsafe fn visit_elements<V: ElementVisitor>(
+    arena: &GuestArena,
+    first: *const u8,
+    count: usize,
+    check: &ElementCheck,
+    out: &mut Vec<CacheAlignedElement>,
+    visitor: &mut V,
+) -> ElementsRead<V::Error> {
+    // @SAFETY The caller proved the elements and `out`, and each reader runs only where the CPU has its instructions
+    unsafe {
+        if guest_loads::has_full_clock_avx512() {
+            guest_loads::visit_avx512(arena, first, count, check, out, visitor)
+        } else if is_x86_feature_detected!("avx2") {
+            guest_loads::visit_avx2(arena, first, count, check, out, visitor)
+        } else {
+            guest_loads::visit_sse2(arena, first, count, check, out, visitor)
+        }
+    }
+}
+
+/// Hands the elements to `visitor` through the NEON loads.
+///
+/// # Safety
+///
+/// The `count` elements at `first` lie inside the committed Frame Arena, and `out` has room for them.
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+unsafe fn visit_elements<V: ElementVisitor>(
+    arena: &GuestArena,
+    first: *const u8,
+    count: usize,
+    check: &ElementCheck,
+    out: &mut Vec<CacheAlignedElement>,
+    visitor: &mut V,
+) -> ElementsRead<V::Error> {
+    // @SAFETY The caller proved the elements and `out`
+    unsafe { guest_loads::visit_neon(arena, first, count, check, out, visitor) }
+}
+
+/// Hands the elements to `visitor` one volatile read of a byte at a time, on hosts without the loads in `asm!` and under
+/// Miri.
+///
+/// # Safety
+///
+/// The `count` elements at `first` lie inside the committed Frame Arena, and `out` has room for them.
+#[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+unsafe fn visit_elements<V: ElementVisitor>(
+    arena: &GuestArena,
+    first: *const u8,
+    count: usize,
+    check: &ElementCheck,
+    out: &mut Vec<CacheAlignedElement>,
+    visitor: &mut V,
+) -> ElementsRead<V::Error> {
+    let reader = VolatileReader {
+        first,
+        check,
+        is_supported: true,
+    };
+    // @SAFETY The caller proved the elements and `out`
+    unsafe { visit_with(reader, arena, count, out, visitor) }
 }
 
 /// Copies the `len` guest bytes at `src` to `dst` through loads the compiler can neither merge nor elide, and forms no
@@ -737,12 +936,48 @@ unsafe fn copy_from_guest(dst: *mut u8, src: *const u8, len: usize) {
     }
 }
 
+/// The element reader of the hosts without the loads in `asm!` and of Miri.
+#[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+struct VolatileReader<'c> {
+    first: *const u8,
+    check: &'c ElementCheck,
+    is_supported: bool,
+}
+
+#[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+impl ElementReader for VolatileReader<'_> {
+    unsafe fn read(&mut self, index: usize) -> CacheAlignedElement {
+        let mut element = CacheAlignedElement::default();
+        let len = size_of::<UiElement>();
+        // @SAFETY The caller proved the element readable, and any bytes make a valid `UiElement`
+        unsafe { copy_from_guest((&raw mut element).cast(), self.first.add(index * len), len) };
+        self.is_supported &= self.check.passes(&element.0);
+        element
+    }
+
+    fn passes(&self) -> bool {
+        self.is_supported
+    }
+}
+
 /// The loads of `copy_from_guest` in `asm!`, so LLVM sees no read of guest memory it could widen, repeat or drop.
 /// Each one reads the bytes at `p` that its name counts, and its caller proves them readable.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod guest_loads {
     use core::arch::asm;
-    use core::arch::x86_64::{__m128i, __m256i, __m512i};
+    use core::arch::x86_64::{
+        __m128i, __m256i, __m512i, _mm_and_si128, _mm_cmpeq_epi8, _mm_load_si128, _mm_max_epu8,
+        _mm_movemask_epi8, _mm_or_si128, _mm_setzero_si128, _mm_subs_epu8, _mm256_and_si256,
+        _mm256_load_si256, _mm256_max_epu8, _mm256_or_si256, _mm256_setzero_si256,
+        _mm256_subs_epu8, _mm256_testz_si256, _mm512_and_si512, _mm512_load_si512, _mm512_max_epu8,
+        _mm512_or_si512, _mm512_setzero_si512, _mm512_subs_epu8, _mm512_ternarylogic_epi64,
+        _mm512_test_epi64_mask,
+    };
+
+    use super::{
+        CacheAlignedElement, ElementCheck, ElementReader, ElementVisitor, ElementsRead, GuestArena,
+        visit_with,
+    };
 
     pub(super) type Chunk16 = __m128i;
 
@@ -768,13 +1003,14 @@ mod guest_loads {
         }
     }
 
-    /// Whether the CPU has AVX-512F with BF16 and VBMI2, a Zen 4, a Sapphire Rapids or a later core.
+    /// Whether the CPU has AVX-512F and BW with BF16 and VBMI2, a Zen 4, a Sapphire Rapids or a later core.
     // @PERF The Intel cores from Skylake-SP to Rocket Lake lower their clock for milliseconds after 512-bit
     // instructions. Cooper Lake has BF16 without VBMI2, and Ice Lake, Tiger Lake and Rocket Lake have VBMI2 without
     // BF16, so the pair leaves all of them on AVX. The std detection reads `cpuid` once and caches the flags.
     #[inline(always)]
-    fn has_full_clock_avx512() -> bool {
+    pub(super) fn has_full_clock_avx512() -> bool {
         is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512bf16")
             && is_x86_feature_detected!("avx512vbmi2")
     }
@@ -855,6 +1091,59 @@ mod guest_loads {
         }
     }
 
+    /// Hands the elements to `visitor` one zmm register each.
+    ///
+    /// # Safety
+    ///
+    /// As `visit_with`, on a CPU where `has_full_clock_avx512` holds.
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub(super) unsafe fn visit_avx512<V: ElementVisitor>(
+        arena: &GuestArena,
+        first: *const u8,
+        count: usize,
+        check: &ElementCheck,
+        out: &mut Vec<CacheAlignedElement>,
+        visitor: &mut V,
+    ) -> ElementsRead<V::Error> {
+        // @SAFETY The caller proved the elements, `out` and the CPU
+        unsafe { visit_with(Avx512Reader::new(first, check), arena, count, out, visitor) }
+    }
+
+    /// Hands the elements to `visitor` two ymm registers each.
+    ///
+    /// # Safety
+    ///
+    /// As `visit_with`, on a CPU with AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn visit_avx2<V: ElementVisitor>(
+        arena: &GuestArena,
+        first: *const u8,
+        count: usize,
+        check: &ElementCheck,
+        out: &mut Vec<CacheAlignedElement>,
+        visitor: &mut V,
+    ) -> ElementsRead<V::Error> {
+        // @SAFETY The caller proved the elements, `out` and the CPU
+        unsafe { visit_with(Avx2Reader::new(first, check), arena, count, out, visitor) }
+    }
+
+    /// Hands the elements to `visitor` four xmm registers each.
+    ///
+    /// # Safety
+    ///
+    /// As `visit_with`.
+    pub(super) unsafe fn visit_sse2<V: ElementVisitor>(
+        arena: &GuestArena,
+        first: *const u8,
+        count: usize,
+        check: &ElementCheck,
+        out: &mut Vec<CacheAlignedElement>,
+        visitor: &mut V,
+    ) -> ElementsRead<V::Error> {
+        // @SAFETY The caller proved the elements and `out`
+        unsafe { visit_with(Sse2Reader::new(first, check), arena, count, out, visitor) }
+    }
+
     #[inline(always)]
     pub(super) unsafe fn load64(p: *const u8) -> [Chunk16; 4] {
         let (a, b, c, d);
@@ -924,6 +1213,228 @@ mod guest_loads {
         }
         v as u8
     }
+
+    /// The reader of `visit_avx512`, one element in one zmm register.
+    #[rustfmt::skip]
+    struct Avx512Reader<'c> {
+        first     : *const u8,
+        check     : &'c ElementCheck,
+        seen_bits : __m512i,
+        largest   : __m512i,
+        ordered   : __m512i,
+    }
+
+    impl<'c> Avx512Reader<'c> {
+        #[target_feature(enable = "avx512f")]
+        fn new(first: *const u8, check: &'c ElementCheck) -> Self {
+            // @SAFETY `ElementCheck` is aligned to 64 bytes
+            let ordered = unsafe { _mm512_load_si512(check.ordered_fields.as_ptr().cast()) };
+            Self {
+                first,
+                check,
+                seen_bits: _mm512_setzero_si512(),
+                largest: _mm512_setzero_si512(),
+                ordered,
+            }
+        }
+    }
+
+    impl ElementReader for Avx512Reader<'_> {
+        #[target_feature(enable = "avx512f,avx512bw")]
+        #[inline]
+        unsafe fn read(&mut self, index: usize) -> CacheAlignedElement {
+            let element: __m512i;
+            // @SAFETY The caller proved the element readable
+            unsafe {
+                asm!(
+                    "vmovdqu64 {e}, zmmword ptr [{p}]",
+                    p = in(reg) self.first.add(index * 64),
+                    e = out(zmm_reg) element,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            self.seen_bits = _mm512_or_si512(self.seen_bits, element);
+            self.largest = _mm512_max_epu8(self.largest, _mm512_and_si512(element, self.ordered));
+            // @SAFETY Both are 64 bytes, and any bytes make a valid `UiElement`
+            unsafe { core::mem::transmute::<__m512i, CacheAlignedElement>(element) }
+        }
+
+        fn passes(&self) -> bool {
+            // @SAFETY The reader exists only inside `visit_avx512`, on a CPU with AVX-512F and BW
+            unsafe { passes_avx512(self.seen_bits, self.largest, self.check) }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    fn passes_avx512(seen_bits: __m512i, largest: __m512i, check: &ElementCheck) -> bool {
+        // @SAFETY `ElementCheck` is aligned to 64 bytes
+        let (refused, highest) = unsafe {
+            (
+                _mm512_load_si512(check.refused_bits.as_ptr().cast()),
+                _mm512_load_si512(check.highest_values.as_ptr().cast()),
+            )
+        };
+        let over = _mm512_subs_epu8(largest, highest);
+        let failed = _mm512_ternarylogic_epi64::<0xF8>(over, seen_bits, refused);
+        _mm512_test_epi64_mask(failed, failed) == 0
+    }
+
+    /// The reader of `visit_avx2`, one element in two ymm registers.
+    #[rustfmt::skip]
+    struct Avx2Reader<'c> {
+        first     : *const u8,
+        check     : &'c ElementCheck,
+        seen_bits : [__m256i; 2],
+        largest   : [__m256i; 2],
+        ordered   : [__m256i; 2],
+    }
+
+    impl<'c> Avx2Reader<'c> {
+        #[target_feature(enable = "avx2")]
+        fn new(first: *const u8, check: &'c ElementCheck) -> Self {
+            let fields = check.ordered_fields.as_ptr();
+            // @SAFETY `ElementCheck` is aligned to 64 bytes
+            let ordered = unsafe {
+                [
+                    _mm256_load_si256(fields.cast()),
+                    _mm256_load_si256(fields.add(32).cast()),
+                ]
+            };
+            Self {
+                first,
+                check,
+                seen_bits: [_mm256_setzero_si256(); 2],
+                largest: [_mm256_setzero_si256(); 2],
+                ordered,
+            }
+        }
+    }
+
+    impl ElementReader for Avx2Reader<'_> {
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn read(&mut self, index: usize) -> CacheAlignedElement {
+            let (a, b): (__m256i, __m256i);
+            // @SAFETY The caller proved the element readable
+            unsafe {
+                asm!(
+                    "vmovdqu {a}, ymmword ptr [{p}]",
+                    "vmovdqu {b}, ymmword ptr [{p} + 32]",
+                    p = in(reg) self.first.add(index * 64),
+                    a = out(ymm_reg) a,
+                    b = out(ymm_reg) b,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            self.seen_bits = [
+                _mm256_or_si256(self.seen_bits[0], a),
+                _mm256_or_si256(self.seen_bits[1], b),
+            ];
+            self.largest = [
+                _mm256_max_epu8(self.largest[0], _mm256_and_si256(a, self.ordered[0])),
+                _mm256_max_epu8(self.largest[1], _mm256_and_si256(b, self.ordered[1])),
+            ];
+            // @SAFETY Both are 64 bytes, and any bytes make a valid `UiElement`
+            unsafe { core::mem::transmute::<[__m256i; 2], CacheAlignedElement>([a, b]) }
+        }
+
+        fn passes(&self) -> bool {
+            // @SAFETY The reader exists only inside `visit_avx2`, on a CPU with AVX2
+            unsafe { passes_avx2(self.seen_bits, self.largest, self.check) }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn passes_avx2(seen_bits: [__m256i; 2], largest: [__m256i; 2], check: &ElementCheck) -> bool {
+        let row = |bytes: &[u8; 64], at: usize| {
+            // @SAFETY `ElementCheck` is aligned to 64 bytes, and `at` is 0 or 32
+            unsafe { _mm256_load_si256(bytes.as_ptr().add(at).cast()) }
+        };
+        let failed = |half: usize| {
+            let at = half * 32;
+            _mm256_or_si256(
+                _mm256_and_si256(seen_bits[half], row(&check.refused_bits, at)),
+                _mm256_subs_epu8(largest[half], row(&check.highest_values, at)),
+            )
+        };
+        let failed = _mm256_or_si256(failed(0), failed(1));
+        _mm256_testz_si256(failed, failed) == 1
+    }
+
+    /// The reader of `visit_sse2`, one element in four xmm registers. `ElementCheck::new` keeps refused bits out of the
+    /// second register and ordered fields out of the second and the third, so the reader checks the others.
+    #[rustfmt::skip]
+    struct Sse2Reader<'c> {
+        first     : *const u8,
+        check     : &'c ElementCheck,
+        seen_bits : [__m128i; 3],
+        largest   : [__m128i; 2],
+        ordered   : [__m128i; 2],
+    }
+
+    impl<'c> Sse2Reader<'c> {
+        fn new(first: *const u8, check: &'c ElementCheck) -> Self {
+            let fields = check.ordered_fields.as_ptr();
+            // @SAFETY `ElementCheck` is aligned to 64 bytes, and x86_64 always has SSE2
+            unsafe {
+                Self {
+                    first,
+                    check,
+                    seen_bits: [_mm_setzero_si128(); 3],
+                    largest: [_mm_setzero_si128(); 2],
+                    ordered: [
+                        _mm_load_si128(fields.cast()),
+                        _mm_load_si128(fields.add(48).cast()),
+                    ],
+                }
+            }
+        }
+    }
+
+    impl ElementReader for Sse2Reader<'_> {
+        #[inline(always)]
+        unsafe fn read(&mut self, index: usize) -> CacheAlignedElement {
+            // @SAFETY The caller proved the element readable, x86_64 always has SSE2, and any bytes make a valid
+            // `UiElement`
+            unsafe {
+                let [a, b, c, d] = load64(self.first.add(index * 64));
+                self.seen_bits = [
+                    _mm_or_si128(self.seen_bits[0], a),
+                    _mm_or_si128(self.seen_bits[1], c),
+                    _mm_or_si128(self.seen_bits[2], d),
+                ];
+                self.largest = [
+                    _mm_max_epu8(self.largest[0], _mm_and_si128(a, self.ordered[0])),
+                    _mm_max_epu8(self.largest[1], _mm_and_si128(d, self.ordered[1])),
+                ];
+                core::mem::transmute::<[__m128i; 4], CacheAlignedElement>([a, b, c, d])
+            }
+        }
+
+        fn passes(&self) -> bool {
+            let check = self.check;
+            let row = |bytes: &[u8; 64], at: usize| {
+                // @SAFETY `ElementCheck` is aligned to 64 bytes, and `at` is a multiple of 16 below 64
+                unsafe { _mm_load_si128(bytes.as_ptr().add(at).cast()) }
+            };
+            // @SAFETY x86_64 always has SSE2
+            unsafe {
+                let refused = _mm_or_si128(
+                    _mm_and_si128(self.seen_bits[0], row(&check.refused_bits, 0)),
+                    _mm_or_si128(
+                        _mm_and_si128(self.seen_bits[1], row(&check.refused_bits, 32)),
+                        _mm_and_si128(self.seen_bits[2], row(&check.refused_bits, 48)),
+                    ),
+                );
+                let over = _mm_or_si128(
+                    _mm_subs_epu8(self.largest[0], row(&check.highest_values, 0)),
+                    _mm_subs_epu8(self.largest[1], row(&check.highest_values, 48)),
+                );
+                let failed = _mm_or_si128(refused, over);
+                _mm_movemask_epi8(_mm_cmpeq_epi8(failed, _mm_setzero_si128())) == 0xFFFF
+            }
+        }
+    }
 }
 
 /// The loads of `copy_from_guest` in `asm!` over NEON registers, so LLVM sees no read of guest memory it could widen,
@@ -931,8 +1442,15 @@ mod guest_loads {
 /// Each one reads the bytes at `p` that its name counts, and its caller proves them readable.
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 mod guest_loads {
-    use core::arch::aarch64::uint8x16_t;
+    use core::arch::aarch64::{
+        uint8x16_t, vandq_u8, vdupq_n_u8, vld1q_u8, vmaxq_u8, vmaxvq_u8, vorrq_u8, vqsubq_u8,
+    };
     use core::arch::asm;
+
+    use super::{
+        CacheAlignedElement, ElementCheck, ElementReader, ElementVisitor, ElementsRead, GuestArena,
+        visit_with,
+    };
 
     pub(super) type Chunk16 = uint8x16_t;
 
@@ -1002,6 +1520,90 @@ mod guest_loads {
                 options(nostack, readonly, preserves_flags));
         }
         v as u8
+    }
+    /// Hands the elements to `visitor` four q registers each.
+    ///
+    /// # Safety
+    ///
+    /// As `visit_with`.
+    pub(super) unsafe fn visit_neon<V: ElementVisitor>(
+        arena: &GuestArena,
+        first: *const u8,
+        count: usize,
+        check: &ElementCheck,
+        out: &mut Vec<CacheAlignedElement>,
+        visitor: &mut V,
+    ) -> ElementsRead<V::Error> {
+        // @SAFETY The caller proved the elements and `out`
+        unsafe { visit_with(NeonReader::new(first, check), arena, count, out, visitor) }
+    }
+
+    /// The reader of `visit_neon`, one element in four q registers. `ElementCheck::new` keeps refused bits out of the
+    /// second register and ordered fields out of the second and the third, so the reader checks the others.
+    #[rustfmt::skip]
+    struct NeonReader<'c> {
+        first     : *const u8,
+        check     : &'c ElementCheck,
+        seen_bits : [uint8x16_t; 3],
+        largest   : [uint8x16_t; 2],
+        ordered   : [uint8x16_t; 2],
+    }
+
+    impl<'c> NeonReader<'c> {
+        fn new(first: *const u8, check: &'c ElementCheck) -> Self {
+            let fields = check.ordered_fields.as_ptr();
+            // @SAFETY Both rows lie inside `ordered_fields`, and aarch64 always has NEON
+            unsafe {
+                Self {
+                    first,
+                    check,
+                    seen_bits: [vdupq_n_u8(0); 3],
+                    largest: [vdupq_n_u8(0); 2],
+                    ordered: [vld1q_u8(fields), vld1q_u8(fields.add(48))],
+                }
+            }
+        }
+    }
+
+    impl ElementReader for NeonReader<'_> {
+        #[inline(always)]
+        unsafe fn read(&mut self, index: usize) -> CacheAlignedElement {
+            // @SAFETY The caller proved the element readable, aarch64 always has NEON, and any bytes make a valid
+            // `UiElement`
+            unsafe {
+                let [a, b, c, d] = load64(self.first.add(index * 64));
+                self.seen_bits = [
+                    vorrq_u8(self.seen_bits[0], a),
+                    vorrq_u8(self.seen_bits[1], c),
+                    vorrq_u8(self.seen_bits[2], d),
+                ];
+                self.largest = [
+                    vmaxq_u8(self.largest[0], vandq_u8(a, self.ordered[0])),
+                    vmaxq_u8(self.largest[1], vandq_u8(d, self.ordered[1])),
+                ];
+                core::mem::transmute::<[uint8x16_t; 4], CacheAlignedElement>([a, b, c, d])
+            }
+        }
+
+        fn passes(&self) -> bool {
+            let check = self.check;
+            // @SAFETY Every row lies inside its 64 bytes, and aarch64 always has NEON
+            unsafe {
+                let row = |bytes: &[u8; 64], at: usize| vld1q_u8(bytes.as_ptr().add(at));
+                let refused = vorrq_u8(
+                    vandq_u8(self.seen_bits[0], row(&check.refused_bits, 0)),
+                    vorrq_u8(
+                        vandq_u8(self.seen_bits[1], row(&check.refused_bits, 32)),
+                        vandq_u8(self.seen_bits[2], row(&check.refused_bits, 48)),
+                    ),
+                );
+                let over = vorrq_u8(
+                    vqsubq_u8(self.largest[0], row(&check.highest_values, 0)),
+                    vqsubq_u8(self.largest[1], row(&check.highest_values, 48)),
+                );
+                vmaxvq_u8(vorrq_u8(refused, over)) == 0
+            }
+        }
     }
 }
 
@@ -1343,7 +1945,7 @@ mod tests {
     use crate::layout::{ClipRect, LayoutSolver};
     use crate::measure::measure;
     use nak_abi::{
-        ARENA_CODE_OFFSET, FRAME_HOVER_IDS, FRAME_TYPED_SIZE, GpuPrimitive, LAYOUT_COL,
+        ARENA_CODE_OFFSET, CONTAINER_COL, FRAME_HOVER_IDS, FRAME_TYPED_SIZE, GpuPrimitive,
         PRIM_KIND_GLYPH_GRAY,
     };
 
@@ -1491,7 +2093,7 @@ mod tests {
         let templates = [
             UiElement {
                 parent_idx: u32::MAX,
-                layout_flags: LAYOUT_COL,
+                layout_flags: CONTAINER_COL,
                 bg_color: 0x1111_1BFF,
                 ..Default::default()
             },
@@ -1600,6 +2202,101 @@ mod tests {
                 .iter()
                 .all(|p| p.kind_and_offset >> 24 == PRIM_KIND_GLYPH_GRAY)
         );
+    }
+
+    // Catches an element reader of this CPU that misses a refused bit or a value above its highest in some byte, refuses
+    // a byte it should pass, or stores or hands on an element other than the one it loaded.
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+    #[test]
+    fn every_element_reader_checks_each_byte_like_the_scalar_check() {
+        struct RecordingVisitor(Vec<UiElement>);
+
+        impl ElementVisitor for RecordingVisitor {
+            type Error = ();
+
+            fn start(&mut self, count: usize) {
+                self.0.clear();
+                self.0.reserve(count);
+            }
+
+            fn visit(&mut self, _: &GuestArena, _: usize, elem: &mut UiElement) -> Result<(), ()> {
+                self.0.push(*elem);
+                Ok(())
+            }
+        }
+
+        type Visit = unsafe fn(
+            &GuestArena,
+            *const u8,
+            usize,
+            &ElementCheck,
+            &mut Vec<CacheAlignedElement>,
+            &mut RecordingVisitor,
+        ) -> ElementsRead<()>;
+
+        let mut refused = [0; 64];
+        let mut ordered = [0; 64];
+        let mut highest = [0; 64];
+        for at in (0..16).chain(32..64) {
+            refused[at] = 0x80;
+        }
+        for at in (0..16).chain(48..64) {
+            ordered[at] = 0x0C;
+            highest[at] = 0x08;
+        }
+        let check = ElementCheck::new(refused, ordered, highest);
+        let header = test_header(4, 0, 0);
+        let layout = SectionLayout::from_header(&header).unwrap();
+        let arena_len = (layout.heap_offset + layout.heap_size) as usize;
+        let memory = vec![CacheAlignedElement::default(); arena_len.div_ceil(64)];
+        let arena = GuestArena::from_slice(bytemuck::cast_slice(&memory), &header);
+        #[cfg(target_arch = "x86_64")]
+        let visits = {
+            let mut visits: Vec<(&str, Visit)> = vec![("sse2", guest_loads::visit_sse2)];
+            if is_x86_feature_detected!("avx2") {
+                visits.push(("avx2", guest_loads::visit_avx2));
+            }
+            if guest_loads::has_full_clock_avx512() {
+                visits.push(("avx512", guest_loads::visit_avx512));
+            }
+            visits
+        };
+        #[cfg(target_arch = "aarch64")]
+        let visits: Vec<(&str, Visit)> = vec![("neon", guest_loads::visit_neon)];
+        let base = CacheAlignedElement(bytemuck::cast([0x05u8; 64]));
+        for at in 0..64 {
+            for value in [0x05, 0x09, 0x0D, 0x85] {
+                let mut odd = base;
+                bytemuck::bytes_of_mut(&mut odd.0)[at] = value;
+                let source = [base, odd, base];
+                let expected = source.iter().all(|element| check.passes(&element.0));
+                for &(name, visit) in &visits {
+                    let mut out = Vec::with_capacity(source.len());
+                    let mut visitor = RecordingVisitor(Vec::new());
+                    visitor.start(source.len());
+                    // @SAFETY The three elements lie inside `source`, `out` has room for them, and each reader is listed
+                    // only where the CPU has its instructions
+                    let read = unsafe {
+                        visit(
+                            &arena,
+                            source.as_ptr().cast(),
+                            source.len(),
+                            &check,
+                            &mut out,
+                            &mut visitor,
+                        )
+                    };
+                    let ElementsRead::Visited { is_supported } = read else {
+                        panic!("{name}: the visitor failed no element");
+                    };
+                    assert_eq!(is_supported, expected, "{name}: byte {at} at {value:#04x}");
+                    let stored: Vec<UiElement> = out.iter().map(|element| element.0).collect();
+                    let loaded: Vec<UiElement> = source.iter().map(|element| element.0).collect();
+                    assert_eq!(stored, loaded, "{name}: the stored elements");
+                    assert_eq!(visitor.0, loaded, "{name}: the visited elements");
+                }
+            }
+        }
     }
 
     // Catches a copy that drops, repeats or shifts a byte at a size class boundary of the loads of copy_from_guest or of

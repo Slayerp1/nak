@@ -8,8 +8,8 @@ use crate::atlas::{Atlas, PIXELS};
 use crate::measure::measure;
 use crate::sandbox::test_support::test_header;
 use nak_abi::{
-    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, ICON_PLUS,
-    NakHeader, SectionLayout, TEXT_INPUT_HEADER_SIZE,
+    FONT_PX_MASK, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
+    ICON_PLUS, NakHeader, SectionLayout, TEXT_INPUT_HEADER_SIZE,
 };
 use nak_ui::{
     BUTTON_HEIGHT, CHECKBOX_SIZE, DISABLED_ALPHA, ICON_FONT_SIZE, IntoStyle, Paint, Style, Theme,
@@ -179,7 +179,7 @@ fn measure_rgba_buffer_pass0(width: u32, height: u32) {
     arena.as_bytes_mut()[pixels as usize..frame_end as usize].fill(0x5A);
     let picture = UiElement {
         parent_idx: u32::MAX,
-        layout_flags: LAYOUT_RGBA_BUFFER,
+        layout_flags: RGBA_BUFFER_LEAF,
         text_offset: pixels,
         text_len: bytes,
         bg_color: width | (height << 16),
@@ -283,7 +283,7 @@ fn build_card_list(cards: usize) -> Vec<UiElement> {
     let mut elements = Vec::with_capacity(cards + 1);
     elements.push(UiElement {
         parent_idx: u32::MAX,
-        layout_flags: LAYOUT_COL,
+        layout_flags: CONTAINER_COL,
         bg_color: 0x11111BFF,
         ..Default::default()
     });
@@ -524,7 +524,7 @@ fn find_element(solver: &LayoutSolver, id: u64) -> usize {
 }
 
 fn read_record(solver: &LayoutSolver, index: usize) -> &[u32] {
-    match solver.elements()[index].ext_idx() as usize {
+    match solver.elements()[index].ext_idx as usize {
         0 => &[],
         ext_idx => {
             let record = &solver.frame.ext_words[ext_idx - 1..];
@@ -595,7 +595,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     arena.as_bytes_mut()[rodata..rodata + 32].fill(0xFF);
     let valid_rgba = [UiElement {
         parent_idx: u32::MAX,
-        layout_flags: LAYOUT_RGBA_BUFFER,
+        layout_flags: RGBA_BUFFER_LEAF,
         bg_color: 4 | (2 << 16),
         border_color: 0xCBA6F7FF,
         border_width: 2,
@@ -666,7 +666,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
 
     let pixel_bytes = 32 * 32 * 4;
     let picture = UiElement {
-        layout_flags: LAYOUT_RGBA_BUFFER,
+        layout_flags: RGBA_BUFFER_LEAF,
         bg_color: 32 | (32 << 16),
         ..text(layout.rodata_offset, pixel_bytes)
     };
@@ -686,7 +686,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let field = |id: u64, text_offset: u32, flags: u32| UiElement {
         id,
         parent_idx: 0,
-        layout_flags: LAYOUT_TEXT_INPUT | flags,
+        layout_flags: TEXT_INPUT_LEAF | flags,
         ..text(text_offset, 8)
     };
     let fields = [
@@ -694,13 +694,13 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         field(FIELD, layout.data_offset, 0),
         field(OTHER_FIELD, layout.heap_offset, 0),
         field(id("one_line"), layout.heap_offset + 16, 0),
-        field(id("lines"), layout.heap_offset + 16, LAYOUT_WRAP),
+        field(id("lines"), layout.heap_offset + 16, LAYOUT_TEXT_WRAP),
     ];
     assert_eq!(arena.capture(&mut solver, &fields, 0), Ok(()));
     let texts = [1, 2, 3, 4].map(|index| solver.get_element_text(index));
     assert_eq!(texts, ["hello", "abc", "ab", "a\nb\r"]);
 
-    let frame_bytes_used = (MAX_EXT_WORDS + 2) * 4;
+    let frame_bytes_used = 64;
     let table = frame_end - frame_bytes_used;
     let hover_bg = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
     arena.write_words(table, &[hover_bg, PAINT_HOVER_BG, 0, 0, 0]);
@@ -710,7 +710,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         ..Default::default()
     };
     let mut painted = plain;
-    painted.set_ext_idx(1);
+    painted.ext_idx = 1;
     assert_eq!(
         arena.capture(&mut solver, &[root, plain, painted], frame_bytes_used),
         Ok(()),
@@ -752,7 +752,7 @@ fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_e
     let mut elements = [1, 3, 2].map(|id| UiElement {
         id,
         parent_idx: 0,
-        layout_flags: LAYOUT_TEXT_INPUT,
+        layout_flags: TEXT_INPUT_LEAF,
         text_offset: arena.layout.data_offset,
         text_len: 4,
         ..Default::default()
@@ -808,14 +808,14 @@ fn pass0_names_the_first_text_that_is_not_utf8_by_itself() {
     let field = |text_offset: u32| UiElement {
         id: FIELD,
         parent_idx: 0,
-        layout_flags: LAYOUT_TEXT_INPUT,
+        layout_flags: TEXT_INPUT_LEAF,
         text_offset,
         text_len: 8,
         ..Default::default()
     };
     let picture = UiElement {
         parent_idx: 0,
-        layout_flags: LAYOUT_RGBA_BUFFER,
+        layout_flags: RGBA_BUFFER_LEAF,
         bg_color: 1 | (1 << 16),
         text_offset: layout.rodata_offset,
         text_len: 4,
@@ -881,7 +881,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     let wide_text = [
         UiElement {
             parent_idx: u32::MAX,
-            layout_flags: LAYOUT_ROW,
+            layout_flags: CONTAINER_ROW,
             bg_color: 0x1111_1BFF,
             ..Default::default()
         },
@@ -889,20 +889,20 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
             parent_idx: 0,
             text_offset: layout.rodata_offset,
             text_len: chars,
-            font_size: u16::MAX,
+            font_size: FONT_PX_MASK,
             bg_color: 0x3132_44FF,
             ..Default::default()
         },
     ];
     arena.capture(&mut solver, &wide_text, 0).unwrap();
     solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
-    let advance_26_6 = (u16::MAX as i64) * 38;
+    let advance_26_6 = i64::from(FONT_PX_MASK) * 38;
     let expected_w = ((chars as i64) * advance_26_6 + 63) >> 6;
     assert_eq!(prims[1].size[0] as i64, expected_w);
 
     let mut wide_row = vec![UiElement {
         parent_idx: u32::MAX,
-        layout_flags: LAYOUT_ROW,
+        layout_flags: CONTAINER_ROW,
         bg_color: 0x1111_1BFF,
         ..Default::default()
     }];
@@ -922,11 +922,11 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
 
     let mut nested_rows = vec![UiElement {
         parent_idx: u32::MAX,
-        layout_flags: LAYOUT_ROW,
+        layout_flags: CONTAINER_ROW,
         ..Default::default()
     }];
     for row in (0..120).step_by(2) {
-        for layout_flags in [LAYOUT_EXPAND_W, LAYOUT_ROW | LAYOUT_EXPAND_W] {
+        for layout_flags in [LAYOUT_EXPAND_W, CONTAINER_ROW | LAYOUT_EXPAND_W] {
             nested_rows.push(UiElement {
                 parent_idx: row,
                 layout_flags,
@@ -946,16 +946,16 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
 
     let mut shrinking_row = vec![UiElement {
         parent_idx: u32::MAX,
-        layout_flags: LAYOUT_ROW,
+        layout_flags: CONTAINER_ROW,
         gap: u16::MAX,
         ..Default::default()
     }];
     shrinking_row.extend((0..100_000).map(|_| UiElement {
         parent_idx: 0,
-        layout_flags: LAYOUT_WRAP,
+        layout_flags: LAYOUT_TEXT_WRAP,
         text_offset: layout.rodata_offset,
         text_len: 8,
-        font_size: u16::MAX,
+        font_size: FONT_PX_MASK,
         padding: [0, u16::MAX, 0, u16::MAX],
         ..Default::default()
     }));
@@ -1065,7 +1065,7 @@ fn a_masonry_whose_columns_pass_i32_max_places_its_first_cards_and_stops_the_res
 
 // Catches pixel loss in `LAYOUT_EXPAND_W` / `LAYOUT_EXPAND_H` when integer division has a
 // non-zero remainder (`100 / 3`) or an expanding child whose content takes more than an equal
-// share, and verifies cross-axis expand (`LAYOUT_EXPAND_W` in `LAYOUT_COL`).
+// share, and verifies cross-axis expand (`LAYOUT_EXPAND_W` in `CONTAINER_COL`).
 #[test]
 fn pass2_and_pass4_conserve_exact_pixels_across_main_and_cross_axes() {
     let mut arena = TestArena::new();
@@ -1076,7 +1076,7 @@ fn pass2_and_pass4_conserve_exact_pixels_across_main_and_cross_axes() {
     let elements = [
         UiElement {
             parent_idx: u32::MAX,
-            layout_flags: LAYOUT_ROW,
+            layout_flags: CONTAINER_ROW,
             padding: [10, 13, 10, 13],
             gap: 7,
             bg_color: 0x11111BFF,
@@ -1091,7 +1091,7 @@ fn pass2_and_pass4_conserve_exact_pixels_across_main_and_cross_axes() {
         },
         UiElement {
             parent_idx: 0,
-            layout_flags: LAYOUT_COL | LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
+            layout_flags: CONTAINER_COL | LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
             bg_color: 0x45475AFF,
             ..Default::default()
         },
@@ -1158,13 +1158,13 @@ fn zero_guest_cycle_resize_reflows_wrapped_rows_and_text() {
     let elements = [
         UiElement {
             parent_idx: u32::MAX,
-            layout_flags: LAYOUT_COL,
+            layout_flags: CONTAINER_COL,
             bg_color: 0x11111BFF,
             ..Default::default()
         },
         UiElement {
             parent_idx: 0,
-            layout_flags: LAYOUT_ROW | LAYOUT_WRAP | LAYOUT_EXPAND_W | ALIGN_CENTER_CROSS,
+            layout_flags: CONTAINER_WRAP_GREEDY | LAYOUT_TEXT_WRAP | LAYOUT_EXPAND_W | CENTER_CROSS,
             bg_color: 0x1E1E2EFF,
             ..Default::default()
         },
@@ -2474,7 +2474,7 @@ fn an_element_with_no_id_lights_with_its_nearest_ancestor_with_an_id_and_with_no
         ui.element(press_only);
     });
     assert_eq!(solver.frame.ext_words.len(), 10);
-    let [baked, found] = [2, 7].map(|index| solver.elements()[index].ext_idx());
+    let [baked, found] = [2, 7].map(|index| solver.elements()[index].ext_idx);
     assert_eq!([baked, found], [6, 6]);
     let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
     let [track, other_track, ownerless, press_only] = rest[..] else {
@@ -2522,7 +2522,7 @@ fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_size_word() 
     let mut picture = UiElement {
         id: PICTURE,
         parent_idx: 0,
-        layout_flags: LAYOUT_RGBA_BUFFER,
+        layout_flags: RGBA_BUFFER_LEAF,
         text_offset: pixels,
         text_len: 16,
         width: 20,
@@ -2530,11 +2530,11 @@ fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_size_word() 
         bg_color: size_word,
         ..Default::default()
     };
-    picture.set_ext_idx(1);
+    picture.ext_idx = 1;
     let elements = [
         UiElement {
             parent_idx: u32::MAX,
-            layout_flags: LAYOUT_COL,
+            layout_flags: CONTAINER_COL,
             padding: [8; 4],
             ..Default::default()
         },
@@ -2670,10 +2670,7 @@ fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_
         collect_indices(|elem| elem.id == DISABLED_ID),
         [2, 4, 6, 11, 19]
     );
-    assert_eq!(
-        collect_indices(|elem| elem.ext_idx() != 0),
-        [1, 3, 5, 8, 16]
-    );
+    assert_eq!(collect_indices(|elem| elem.ext_idx != 0), [1, 3, 5, 8, 16]);
     let read_colors = |index: usize| {
         let elem = elements[index];
         [elem.bg_color, elem.text_color, elem.border_color]
@@ -2785,7 +2782,7 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
         9,
     ];
     assert_eq!(elements[disabled].id, DISABLED_ID);
-    assert_eq!(elements[disabled].ext_idx(), 0);
+    assert_eq!(elements[disabled].ext_idx, 0);
     let fade = |color| with_alpha(color, DISABLED_ALPHA);
     let theme = Theme::MOCHA;
     assert_eq!(
@@ -2982,7 +2979,7 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
     assert_eq!(records, expected);
     let elements = solver.elements();
     assert_eq!(elements[1], elements[2]);
-    let [first, second, base, kept] = [3, 4, 5, 10].map(|index| elements[index].ext_idx());
+    let [first, second, base, kept] = [3, 4, 5, 10].map(|index| elements[index].ext_idx);
     assert_eq!([first, kept], [second, base]);
     assert_eq!(solver.frame.ext_words.len(), 76);
 }
@@ -3151,9 +3148,10 @@ fn a_frame_with_bounds_solved_after_another_frame_lays_out_like_a_new_solver() {
     }
 }
 
-// Catches a reader that trusts the sized bit a guest wrote, which goes before the table for an element with no record and into the paint block of a record with paints only, and a Pass 0 that never sets the bit, which leaves the bounds of a guest record unread.
+// Catches a Pass 0 that never sets the sized bit, which leaves the bounds of a guest record unread, and one that sets it for a
+// record with paints only, whose paint block would be read as bounds.
 #[test]
-fn pass0_sets_the_sized_bit_from_the_record_and_a_bit_a_guest_writes_sizes_nothing() {
+fn pass0_sets_the_sized_bit_from_the_record() {
     let mut arena = TestArena::new();
     let layout = arena.layout;
     let frame_bytes_used = 40;
@@ -3171,43 +3169,102 @@ fn pass0_sets_the_sized_bit_from_the_record_and_a_bit_a_guest_writes_sizes_nothi
             bg_color: HOST_ROOT_BG,
             ..Default::default()
         };
-        elem.set_ext_idx(ext_idx);
+        elem.ext_idx = ext_idx;
         elem
     };
     let root = UiElement {
         parent_idx: u32::MAX,
-        layout_flags: LAYOUT_COL,
+        layout_flags: CONTAINER_COL,
         ..Default::default()
     };
-    let plain = [root, node(0), node(1), node(6)];
-    let guest_bits = plain.map(|elem| UiElement {
-        layout_flags: elem.layout_flags | LAYOUT_HOST_SIZED,
-        ..elem
-    });
+    let elements = [root, node(0), node(1), node(6)];
     let mut solver = LayoutSolver::new();
-    let mut collect_rects = |elements: &[UiElement]| {
-        arena
-            .capture(&mut solver, elements, frame_bytes_used)
-            .unwrap();
-        let viewport = ClipRect::from_viewport(0, 0, 400, 300);
-        solver.solve(
-            viewport,
-            0,
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &DeterministicAtlas,
-            &mut [],
-        );
-        (0..4)
-            .map(|index| solver.get_node_rect(index))
-            .collect::<Vec<_>>()
+    arena
+        .capture(&mut solver, &elements, frame_bytes_used)
+        .unwrap();
+    let sized: Vec<bool> = (0..4)
+        .map(|index| (solver.elements()[index].layout_flags & LAYOUT_HOST_SIZED) != 0)
+        .collect();
+    assert_eq!(sized, [false, false, false, true]);
+    let viewport = ClipRect::from_viewport(0, 0, 400, 300);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &DeterministicAtlas,
+        &mut [],
+    );
+    let [paint_only, sized] = [2, 3].map(|index| solver.get_node_rect(index));
+    assert_eq!([paint_only.w, paint_only.h], [200, 20]);
+    assert_eq!([sized.w, sized.h], [160, 30]);
+}
+
+// Catches Pass 0 naming a sized element in place of the first refused one, from the bit the Host sets on it, and the
+// sized bit of a guest on an element whose record sizes it passing under the bit of the Host.
+#[test]
+fn pass0_reports_the_first_refused_element_after_a_sized_one() {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let frame_bytes_used = 20;
+    let table = layout.frame_arena_offset + layout.frame_arena_size - frame_bytes_used;
+    arena.write_words(table, &[EXT_SIZING, 120 | 160 << 16, 30 | 40 << 16, 0, 0]);
+    arena.ext = [table, 5];
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL,
+        ..Default::default()
     };
-    let rects = collect_rects(&plain);
-    assert_eq!([rects[3].w, rects[3].h], [160, 30]);
-    assert_eq!(collect_rects(&guest_bits), rects);
+    let sized = UiElement {
+        parent_idx: 0,
+        ext_idx: 1,
+        ..Default::default()
+    };
+    let refused = UiElement {
+        parent_idx: 0,
+        role: MAX_ROLE + 1,
+        ..Default::default()
+    };
+    let mut solver = LayoutSolver::new();
+    assert_eq!(
+        arena.capture(&mut solver, &[root, sized, refused], frame_bytes_used),
+        Err(LayoutError::UnsupportedSemantics {
+            index: 2,
+            role: MAX_ROLE + 1,
+            dir_and_level: 0,
+            a11y_flags: 0,
+        }),
+        "a role past the last one after a sized element"
+    );
+    let sized_text = UiElement {
+        text_offset: layout.stack_offset,
+        text_len: 4,
+        ..sized
+    };
+    assert_eq!(
+        arena.capture(&mut solver, &[root, sized_text], frame_bytes_used),
+        Err(LayoutError::TextSliceOutOfBounds {
+            index: 1,
+            offset: layout.stack_offset,
+            len: 4,
+        }),
+        "a text in the stack on a sized element"
+    );
+    let guest_sized = UiElement {
+        layout_flags: LAYOUT_HOST_SIZED,
+        ..sized
+    };
+    assert_eq!(
+        arena.capture(&mut solver, &[root, guest_sized], frame_bytes_used),
+        Err(LayoutError::UnsupportedLayoutFlags {
+            index: 1,
+            flags: LAYOUT_HOST_SIZED,
+        }),
+        "the sized bit of the guest on an element its record sizes"
+    );
 }
 
 // Catches an expanding child of a wrap row that takes the whole inner width and starts a line of one, a line broken without its gaps, a free width that loses the pixels left or goes to a child of another line, and a line with no expanding child whose children grow.
@@ -3630,17 +3687,17 @@ fn a_frame_that_replaces_one_with_as_many_elements_lays_out_like_it_does_in_a_ne
         bg_color: HOST_ROOT_BG,
         ..Default::default()
     };
-    let root = node(u32::MAX, LAYOUT_COL, 0, 0);
+    let root = node(u32::MAX, CONTAINER_COL, 0, 0);
     let row_frame = [
         root,
-        node(0, LAYOUT_ROW, 0, 0),
+        node(0, CONTAINER_ROW, 0, 0),
         node(1, LAYOUT_EXPAND_H, 60, 20),
         node(1, 0, 60, 30),
         node(0, 0, 70, 10),
     ];
     let column_frame = [
         root,
-        node(0, LAYOUT_COL | ALIGN_CENTER_MAIN, 0, 100),
+        node(0, CONTAINER_COL | CENTER_MAIN, 0, 100),
         node(1, 0, 40, 20),
         node(1, 0, 40, 30),
         node(0, 0, 50, 10),

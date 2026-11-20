@@ -9,10 +9,12 @@ use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::RenderFuel;
 use crate::view::{FrameTimings, View};
 use nak_abi::{
-    ALIGN_CENTER_CROSS, ALIGN_CENTER_MAIN, ANCHOR_BOTTOM, ANCHOR_CENTER_X, ANCHOR_CENTER_Y,
-    ANCHOR_RIGHT, DISABLED_ID, GpuPrimitive, LAYOUT_COL, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_MASONRY, LAYOUT_NO_SELECT, LAYOUT_OVERLAY, LAYOUT_RGBA_BUFFER, LAYOUT_ROW,
-    LAYOUT_WIDTH_PERMILLE, LAYOUT_WRAP, UiElement,
+    ALIGN_CENTER, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END,
+    CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
+    CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DISABLED_ID, GpuPrimitive, LAYOUT_EXPAND_H,
+    LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, LEAF_RGBA_BUFFER, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT,
+    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, UiElement,
 };
 use nak_ui::{Style, TextSource, Tone, Ui, Variant, id, with_alpha};
 
@@ -44,23 +46,24 @@ const FPS_SUCCESS_RATE_SHARE: f64 = 0.95;
 const FPS_WARNING_RATE_SHARE: f64 = 0.75;
 const ELEMENT_BYTES: u64 = size_of::<UiElement>() as u64;
 #[rustfmt::skip]
-const LAYOUT_FLAG_NAMES: [LayoutFlagName; 16] = [
-    LayoutFlagName::new(LAYOUT_ROW,            "ROW"),
-    LayoutFlagName::new(LAYOUT_COL,            "COL"),
-    LayoutFlagName::new(LAYOUT_WRAP,           "WRAP"),
-    LayoutFlagName::new(LAYOUT_EXPAND_W,       "EXPAND_W"),
-    LayoutFlagName::new(LAYOUT_EXPAND_H,       "EXPAND_H"),
-    LayoutFlagName::new(ALIGN_CENTER_MAIN,     "CENTER_MAIN"),
-    LayoutFlagName::new(ALIGN_CENTER_CROSS,    "CENTER_CROSS"),
-    LayoutFlagName::new(LAYOUT_RGBA_BUFFER,    "RGBA_BUFFER"),
-    LayoutFlagName::new(LAYOUT_OVERLAY,        "OVERLAY"),
-    LayoutFlagName::new(ANCHOR_RIGHT,          "ANCHOR_RIGHT"),
-    LayoutFlagName::new(ANCHOR_BOTTOM,         "ANCHOR_BOTTOM"),
-    LayoutFlagName::new(ANCHOR_CENTER_X,       "ANCHOR_CENTER_X"),
-    LayoutFlagName::new(ANCHOR_CENTER_Y,       "ANCHOR_CENTER_Y"),
-    LayoutFlagName::new(LAYOUT_WIDTH_PERMILLE, "WIDTH_PERMILLE"),
-    LayoutFlagName::new(LAYOUT_MASONRY,        "MASONRY"),
-    LayoutFlagName::new(LAYOUT_NO_SELECT,      "NO_SELECT"),
+const LAYOUT_FLAG_NAMES: [LayoutFlagName; 17] = [
+    LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_ROW,                         "ROW"),
+    LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_WRAP_GREEDY,                 "WRAP_GREEDY"),
+    LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_WRAP_MASONRY,                "WRAP_MASONRY"),
+    LayoutFlagName::new(LAYOUT_EXPAND_W,       LAYOUT_EXPAND_W,                       "EXPAND_W"),
+    LayoutFlagName::new(LAYOUT_EXPAND_H,       LAYOUT_EXPAND_H,                       "EXPAND_H"),
+    LayoutFlagName::new(MAIN_ALIGN_MASK,       ALIGN_CENTER << MAIN_ALIGN_SHIFT,      "CENTER_MAIN"),
+    LayoutFlagName::new(CROSS_ALIGN_MASK,      ALIGN_CENTER << CROSS_ALIGN_SHIFT,     "CENTER_CROSS"),
+    LayoutFlagName::new(LEAF_KIND_MASK,        LEAF_TEXT_INPUT << LEAF_KIND_SHIFT,    "TEXT_INPUT"),
+    LayoutFlagName::new(LEAF_KIND_MASK,        LEAF_RGBA_BUFFER << LEAF_KIND_SHIFT,   "RGBA_BUFFER"),
+    LayoutFlagName::new(PLACEMENT_MASK,        PLACEMENT_OVERLAY << PLACEMENT_SHIFT,  "OVERLAY"),
+    LayoutFlagName::new(ANCHOR_INLINE_END,     ANCHOR_INLINE_END,                     "ANCHOR_INLINE_END"),
+    LayoutFlagName::new(ANCHOR_BLOCK_END,      ANCHOR_BLOCK_END,                      "ANCHOR_BLOCK_END"),
+    LayoutFlagName::new(ANCHOR_CENTER_INLINE,  ANCHOR_CENTER_INLINE,                  "ANCHOR_CENTER_INLINE"),
+    LayoutFlagName::new(ANCHOR_CENTER_BLOCK,   ANCHOR_CENTER_BLOCK,                   "ANCHOR_CENTER_BLOCK"),
+    LayoutFlagName::new(LAYOUT_WIDTH_PERMILLE, LAYOUT_WIDTH_PERMILLE,                 "WIDTH_PERMILLE"),
+    LayoutFlagName::new(LAYOUT_TEXT_WRAP,      LAYOUT_TEXT_WRAP,                      "TEXT_WRAP"),
+    LayoutFlagName::new(LAYOUT_NO_SELECT,      LAYOUT_NO_SELECT,                      "NO_SELECT"),
 ];
 const RING_SLOT_KB: usize = RING_SLOT_BYTES / 1024;
 const TIMING_WINDOW: Duration = Duration::from_millis(500);
@@ -321,13 +324,14 @@ pub(super) fn write_inspector_boxes(
 }
 
 struct LayoutFlagName {
-    flag: u32,
+    mask: u32,
+    value: u32,
     name: &'static str,
 }
 
 impl LayoutFlagName {
-    const fn new(flag: u32, name: &'static str) -> Self {
-        Self { flag, name }
+    const fn new(mask: u32, value: u32, name: &'static str) -> Self {
+        Self { mask, value, name }
     }
 }
 
@@ -684,7 +688,7 @@ fn format_layout_flags(flags: u32) -> String {
     let mut names = String::with_capacity(capacity);
     for flag in LAYOUT_FLAG_NAMES
         .iter()
-        .filter(|flag| flags & flag.flag != 0)
+        .filter(|flag| flags & flag.mask == flag.value)
     {
         if !names.is_empty() {
             names.push(' ');

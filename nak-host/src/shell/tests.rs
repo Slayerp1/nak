@@ -11,7 +11,7 @@ use super::*;
 use crate::atlas::PIXELS;
 use crate::data_dir::tests::TempDir;
 use crate::fetch::{FetchedBody, LoadError, LoadTimings};
-use crate::layout::{NodeRect, measure_text_width};
+use crate::layout::{NodeRect, TEXT_INPUT_LEAF, measure_text_width};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::test_support::{
@@ -25,11 +25,10 @@ use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
 use nak_abi::{
-    FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD, FRAME_BUTTON_MENU,
-    FRAME_BUTTON_NEXT_WEAPON, FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_USE,
-    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, LAYOUT_COL,
-    LAYOUT_ROW, LAYOUT_TEXT_INPUT, LAYOUT_WIDTH_PERMILLE, PRIM_KIND_BOX, PRIM_KIND_ICON_RGBA,
-    UiElement,
+    CONTAINER_COL, CONTAINER_ROW, FRAME_BUTTON_BACKWARD, FRAME_BUTTON_FIRE, FRAME_BUTTON_FORWARD,
+    FRAME_BUTTON_MENU, FRAME_BUTTON_NEXT_WEAPON, FRAME_BUTTON_PREVIOUS_WEAPON, FRAME_BUTTON_USE,
+    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
+    LAYOUT_WIDTH_PERMILLE, PRIM_KIND_BOX, PRIM_KIND_ICON_RGBA, UiElement,
 };
 use nak_ui::{PILL_FONT_SIZE, Theme};
 use winit::event::MouseButton;
@@ -3840,7 +3839,7 @@ fn open_disabled_card(files: &GuestFiles) -> Shell {
     let frame = [
         UiElement {
             parent_idx: u32::MAX,
-            layout_flags: LAYOUT_COL,
+            layout_flags: CONTAINER_COL,
             padding: [100, 8, 8, 8],
             gap: 8,
             ..UiElement::default()
@@ -3848,7 +3847,7 @@ fn open_disabled_card(files: &GuestFiles) -> Shell {
         UiElement {
             id: CARD,
             parent_idx: 0,
-            layout_flags: LAYOUT_ROW,
+            layout_flags: CONTAINER_ROW,
             padding: [8; 4],
             gap: 8,
             ..UiElement::default()
@@ -3861,7 +3860,7 @@ fn open_disabled_card(files: &GuestFiles) -> Shell {
         UiElement {
             id: STATIC_FIELD,
             parent_idx: 0,
-            layout_flags: LAYOUT_TEXT_INPUT,
+            layout_flags: TEXT_INPUT_LEAF,
             width: 200,
             ..block
         },

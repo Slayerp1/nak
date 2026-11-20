@@ -129,7 +129,8 @@ pub const FRAME_INPUT_HAS_CAPTURE: u32 = 1 << 0;
 /// Set by the Host in `FrameContext::input_flags` when the Host wrote new text into the buffer of the field `FrameContext::focused_id` since the previous `render()`.
 pub const FRAME_INPUT_TEXT_EDITED: u32 = 1 << 1;
 
-/// Set by the Host in `FrameContext::input_flags` when Enter was pressed in the field `FrameContext::focused_id`, or Ctrl+Enter in a field with `LAYOUT_WRAP`, since the previous `render()`.
+/// Set by the Host in `FrameContext::input_flags` when Enter was pressed in the field `FrameContext::focused_id`, or
+/// Ctrl+Enter in a field with `LAYOUT_TEXT_WRAP`, since the previous `render()`.
 pub const FRAME_INPUT_TEXT_SUBMITTED: u32 = 1 << 2;
 
 /// Set in `FrameContext::output_flags` when the guest exhausts `frame_arena_size` during `render()`.
@@ -186,36 +187,121 @@ pub const FRAME_BUTTON_MENU_BACK: u32 = 1 << 15;
 /// The id of a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `selectable_pill`, `toggle` or `checkbox` draws it disabled, and the Host paints no hover and no press for it and hands it to no guest as `FrameContext::hover_id`, in `FrameContext::hover_ids` or as `FrameContext::clicked_id`.
 pub const DISABLED_ID: u64 = u64::MAX;
 
-pub const LAYOUT_ROW: u32 = 1 << 0;
-pub const LAYOUT_COL: u32 = 1 << 1;
-pub const LAYOUT_WRAP: u32 = 1 << 2;
-pub const LAYOUT_EXPAND_W: u32 = 1 << 3;
-pub const LAYOUT_EXPAND_H: u32 = 1 << 4;
-pub const ALIGN_CENTER_MAIN: u32 = 1 << 5;
-pub const ALIGN_CENTER_CROSS: u32 = 1 << 6;
+/// The `CONTAINER_*` values are numbered in the order Hosts implement them, so the modes one Host lays out run from 0 to
+/// its highest.
+pub const CONTAINER_MODE_MASK: u32 = 0xF;
+pub const CONTAINER_COL: u32 = 0;
+pub const CONTAINER_ROW: u32 = 1;
+pub const CONTAINER_WRAP_GREEDY: u32 = 2;
+pub const CONTAINER_WRAP_MASONRY: u32 = 3;
+/// Lays all the children out on one line when they fit, and one child on each line when they do not.
+pub const CONTAINER_WRAP_STACK: u32 = 4;
+pub const CONTAINER_GRID: u32 = 5;
+pub const CONTAINER_INLINE: u32 = 6;
+pub const CONTAINER_WRAP_BALANCE: u32 = 7;
+pub const CONTAINER_WRAP_JUSTIFY: u32 = 8;
+pub const CONTAINER_WRAP_COLUMNS: u32 = 9;
+pub const MAIN_ALIGN_SHIFT: u32 = 4;
+pub const MAIN_ALIGN_MASK: u32 = 3 << MAIN_ALIGN_SHIFT;
+pub const LAYOUT_SCROLL_Y: u32 = 1 << 6;
+pub const LAYOUT_SCROLL_X: u32 = 1 << 7;
+// @PERF The cross alignment shares its byte with the placement, which gets its first value past `PLACEMENT_OVERLAY`
+// after `ALIGN_BASELINE` has opened, so no byte holds two fields with a highest value at once. Pass 0 checks one
+// such field per byte with one `vpmaxub`, and a second one per byte made Pass 0 of the dashboard 6 % slower. Both
+// fields sit below bit 11, so a guest sets `ALIGN_CENTER` and `PLACEMENT_OVERLAY` with one `ori`, and at bit 11 the
+// dashboard ran one instruction more for each card
+pub const CROSS_ALIGN_SHIFT: u32 = 8;
+pub const CROSS_ALIGN_MASK: u32 = 3 << CROSS_ALIGN_SHIFT;
+pub const ALIGN_START: u32 = 0;
+pub const ALIGN_CENTER: u32 = 1;
+pub const ALIGN_END: u32 = 2;
+pub const ALIGN_SPACE_BETWEEN: u32 = 3;
+pub const ALIGN_BASELINE: u32 = 3;
+pub const PLACEMENT_SHIFT: u32 = 10;
+pub const PLACEMENT_MASK: u32 = 7 << PLACEMENT_SHIFT;
+pub const PLACEMENT_FLOW: u32 = 0;
+pub const PLACEMENT_OVERLAY: u32 = 1;
+pub const PLACEMENT_STICKY_Y: u32 = 2;
+pub const PLACEMENT_STICKY_X: u32 = 3;
+pub const PLACEMENT_STICKY_XY: u32 = 4;
+pub const PLACEMENT_TOP_LAYER: u32 = 5;
+pub const LAYOUT_STICK_TO_BOTTOM: u32 = 1 << 13;
+pub const LAYOUT_EXPAND_W: u32 = 1 << 14;
+pub const LAYOUT_EXPAND_H: u32 = 1 << 15;
+/// Reads `width` as thousandths (`0..=1000`) of the inner width of the parent, and a value above 1000 counts as 1000.
+pub const LAYOUT_WIDTH_PERMILLE: u32 = 1 << 16;
+pub const LAYOUT_HEIGHT_PERMILLE: u32 = 1 << 17;
+/// Puts an overlay against the inline end of the inner box of its parent, its right edge in a text read left to right.
+pub const ANCHOR_INLINE_END: u32 = 1 << 18;
+/// Puts an overlay against the block end of the inner box of its parent, its bottom edge.
+pub const ANCHOR_BLOCK_END: u32 = 1 << 19;
+pub const ANCHOR_CENTER_INLINE: u32 = 1 << 20;
+pub const ANCHOR_CENTER_BLOCK: u32 = 1 << 21;
+pub const WATCH_SHIFT: u32 = 22;
+pub const WATCH_MASK: u32 = 3 << WATCH_SHIFT;
+pub const WATCH_NONE: u32 = 0;
+pub const WATCH_BOX_AND_VIS: u32 = 1;
+pub const WATCH_ALL_WITH_SCROLL: u32 = 2;
+pub const LEAF_KIND_SHIFT: u32 = 24;
+pub const LEAF_KIND_MASK: u32 = 3 << LEAF_KIND_SHIFT;
+pub const LEAF_BOX: u32 = 0;
+/// Marks a text input. In a guest frame `text_offset` points at a 4-byte aligned `u32` length followed by
+/// `text_len` bytes in `.data + .bss` or the heap, so `text_len` is the capacity.
+/// Pass 0 copies the first `len` bytes and drops `\n` and `\r` from a field without `LAYOUT_TEXT_WRAP`, and `text_len`
+/// becomes the length it kept. The Host draws the caret and the selection of the field with focus.
+pub const LEAF_TEXT_INPUT: u32 = 1;
 /// Indicates that `text_offset` and `text_len` reference a 4-byte-aligned premultiplied
 /// `0xRRGGBBAA` pixel buffer in the Arena (`bg_color` packs `src_w | (src_h << 16)`),
 /// emitted by Pass 4 as `PRIM_KIND_ICON_RGBA` with full SDF rounded corners, border, and shadow.
-pub const LAYOUT_RGBA_BUFFER: u32 = 1 << 7;
-pub const LAYOUT_OVERLAY: u32 = 1 << 8;
-pub const ANCHOR_RIGHT: u32 = 1 << 9;
-pub const ANCHOR_BOTTOM: u32 = 1 << 10;
-pub const ANCHOR_CENTER_X: u32 = 1 << 11;
-pub const ANCHOR_CENTER_Y: u32 = 1 << 12;
-/// Reads `width` as thousandths (`0..=1000`) of the inner width of the parent, and a value above 1000 counts as 1000.
-pub const LAYOUT_WIDTH_PERMILLE: u32 = 1 << 13;
-/// Marks a text input. In a guest frame `text_offset` points at a 4-byte aligned `u32` length followed by `text_len` bytes in `.data + .bss` or the heap, so `text_len` is the capacity.
-/// Pass 0 copies the first `len` bytes and drops `\n` and `\r` from a field without `LAYOUT_WRAP`, and `text_len` becomes the length it kept.
-/// The Host draws the caret and the selection of the field with focus.
-pub const LAYOUT_TEXT_INPUT: u32 = 1 << 14;
-pub const LAYOUT_MASONRY: u32 = 1 << 16;
-pub const LAYOUT_NO_SELECT: u32 = 1 << 17;
-/// Set by the Host on its copy of an element whose ext record holds a `Sizing` block. A guest that writes it changes nothing, because the Host reads a `Sizing` block only from a record whose mask names one.
-pub const LAYOUT_HOST_SIZED: u32 = 1 << 19;
-/// Shift of `ext_idx` in `UiElement::layout_flags`. An `ext_idx` of 0 names no record, and `1..=MAX_EXT_WORDS` names the record that starts at word `ext_idx - 1` of the ext table.
-pub const EXT_IDX_SHIFT: u32 = 20;
-/// The most `u32` words an ext table at `FrameContext::ext_offset` holds, which is also the largest `ext_idx`.
-pub const MAX_EXT_WORDS: u32 = 4095;
+pub const LEAF_RGBA_BUFFER: u32 = 2;
+pub const LEAF_IMAGE: u32 = 3;
+pub const LAYOUT_TEXT_WRAP: u32 = 1 << 26;
+pub const LAYOUT_NO_SELECT: u32 = 1 << 27;
+pub const LAYOUT_SHOW_ON_HOVER: u32 = 1 << 28;
+/// The two bits of `UiElement::layout_flags` no meaning holds yet, 0 in every element.
+pub const LAYOUT_RESERVED_BITS: u32 = 3 << 29;
+/// Set by the Host on its copy of an element whose ext record holds a `Sizing` block. A guest frame with it fails Pass 0.
+pub const LAYOUT_HOST_SIZED: u32 = 1 << 31;
+pub const FONT_PX_MASK: u16 = 0x03FF;
+/// The high 6 bits of `UiElement::font_size`, which name the weight and the style of the font.
+pub const FONT_STYLE_MASK: u16 = 0xFC00;
+pub const ROLE_NONE: u8 = 0;
+pub const ROLE_BUTTON: u8 = 1;
+pub const ROLE_LINK: u8 = 2;
+pub const ROLE_TEXT_INPUT: u8 = 3;
+pub const ROLE_CHECKBOX: u8 = 4;
+pub const ROLE_SWITCH: u8 = 5;
+pub const ROLE_TAB: u8 = 6;
+pub const ROLE_HEADING: u8 = 7;
+pub const ROLE_DIALOG: u8 = 8;
+pub const ROLE_BANNER: u8 = 9;
+pub const ROLE_PROGRESS: u8 = 10;
+pub const ROLE_IMAGE: u8 = 11;
+pub const MAX_ROLE: u8 = ROLE_IMAGE;
+pub const DIR_MASK: u8 = 0b11;
+pub const DIR_INHERIT: u8 = 0;
+pub const DIR_LTR: u8 = 1;
+pub const DIR_RTL: u8 = 2;
+pub const DIR_AUTO: u8 = 3;
+/// Shift of the three bits of the heading level in `UiElement::dir_and_level`, 0 for none and 1 to 6 for the levels.
+pub const HEADING_LEVEL_SHIFT: u8 = 2;
+pub const HEADING_LEVEL_MASK: u8 = 0b111 << HEADING_LEVEL_SHIFT;
+pub const MAX_HEADING_LEVEL: u8 = 6;
+/// The bits 5 to 7 of `UiElement::dir_and_level`, 0 in every element.
+pub const DIR_AND_LEVEL_RESERVED_BITS: u8 = 0b111 << 5;
+pub const A11Y_DISABLED: u16 = 1 << 0;
+pub const A11Y_TOGGLED: u16 = 1 << 1;
+pub const A11Y_SELECTED: u16 = 1 << 2;
+pub const A11Y_EXPANDED: u16 = 1 << 3;
+pub const A11Y_INVALID: u16 = 1 << 4;
+pub const A11Y_READ_ONLY: u16 = 1 << 5;
+pub const A11Y_PASSWORD: u16 = 1 << 6;
+pub const A11Y_MODAL: u16 = 1 << 7;
+pub const A11Y_LIVE: u16 = 1 << 8;
+/// The `A11Y_*` bits, and every other bit of `UiElement::a11y_flags` is 0.
+pub const A11Y_KNOWN_BITS: u16 = (1 << 9) - 1;
+/// The most `u32` words an ext table at `FrameContext::ext_offset` holds, which is also the largest `UiElement::ext_idx`.
+pub const MAX_EXT_WORDS: u32 = MAX_FRAME_ARENA_SIZE / 4;
 /// Set in the mask word of an ext record when a block of 4 words with the paint of the element under the pointer follows the mask.
 pub const EXT_HOVER_PAINT: u32 = 1 << 0;
 /// Set in the mask word of an ext record when a block of 4 words with the paint of the pressed element follows, after the hover block when both are there.
@@ -246,7 +332,7 @@ pub const EXT_SIZING_BLOCK_WORDS: usize = 4;
 pub const MAX_EXT_RECORD_WORDS: usize = count_ext_record_words(EXT_MASK_BITS);
 pub const TEXT_INPUT_HEADER_SIZE: usize = size_of::<u32>();
 
-/// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`).
+/// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`) and the extension (`56..64B`).
 pub const UI_ELEMENT_HOT_SIZE: usize = 40;
 
 /// SDF rounded box with solid inner border and optional inline drop shadow.
@@ -789,7 +875,9 @@ pub struct FrameContext {
     /// 0 asks for no timed redraw. Any other value asks the Host to call `render()` again once `timestamp_us` has reached it.
     /// `FRAME_OUTPUT_REQUEST_REDRAW` asks for the next frame and wins when both are set. Any input event listed on `FrameContext` still runs `render()` earlier, and the time written in that frame replaces this one.
     pub redraw_at_us       : u64,
-    /// The guest address of the ext table, `ext_count` words of `u32` 4-byte aligned in the last `frame_bytes_used` bytes of the Frame Arena, or 0 with no table. A table the Host cannot read counts as empty.
+    /// The guest address of the ext table, `ext_count` words of `u32` 4-byte aligned in `.rodata`, `.data + .bss`, the
+    /// heap or the last `frame_bytes_used` bytes of the Frame Arena, or 0 with no table. A table the Host cannot read fails
+    /// the frame.
     pub ext_offset         : u32,
     /// The words of the ext table, at most `MAX_EXT_WORDS`.
     pub ext_count          : u32,
@@ -803,10 +891,15 @@ pub struct FrameContext {
     pub reserved           : [u64; 4],
 }
 
-/// Flat 56-byte UI node emitted by `.nak` guests at the start of the Ephemeral Frame Arena.
-// @PERF `align(8)` keeps `size_of == 56` (`7 * 8B`, avoiding 64B array bloat), and the Host copies the whole array in one
-// `copy_from_guest`. Split into Hot (`0..40B`, Passes 0..3) and Cold (`40..56B`, Pass 4 only).
-// @INVARIANT: For every element at index `i > 0`, `parent_idx < i` (topological DAG order).
+/// Flat 64-byte UI node emitted by `.nak` guests at the start of the Ephemeral Frame Arena.
+///
+/// A C or Zig SDK writes an element as three copies of 28, 28 and 8 bytes, with the pointer of each copy passed
+/// through an empty `asm` that takes and returns it in one register. Clang and Zig at `-O3` on `riscv32` then store
+/// 16 words with no `memset` or `memcpy` call, where a plain `*slot = element` calls `memset`.
+// @PERF `align(8)` keeps every target at the 8-byte alignment of the `u64` id, and Pass 0 loads each element once into the
+// registers of the CPU and stores it from there into a snapshot whose elements each start a cache line. Split into Hot
+// (`0..40B`, Passes 0..3), Cold (`40..56B`, Pass 4) and the extension (`56..64B`, Pass 0 and the paints of Pass 4).
+// @INVARIANT For every element at index `i > 0`, `parent_idx < i` (topological DAG order).
 // The root element (`i == 0`) uses `parent_idx == u32::MAX`.
 #[rustfmt::skip]
 #[repr(C, align(8))]
@@ -819,6 +912,7 @@ pub struct UiElement {
     pub text_len      : u32,
     pub width         : u16,
     pub height        : u16,
+    /// Block start, inline end, block end and inline start, the top, right, bottom and left of a text read left to right.
     pub padding       : [u16; 4],
     pub font_size     : u16,
     pub gap           : u16,
@@ -828,17 +922,12 @@ pub struct UiElement {
     pub corner_radius : u16,
     pub border_width  : u8,
     pub shadow_blur   : u8,
-}
-
-impl UiElement {
-    pub const fn ext_idx(&self) -> u32 {
-        self.layout_flags >> EXT_IDX_SHIFT
-    }
-
-    pub const fn set_ext_idx(&mut self, ext_idx: u32) {
-        self.layout_flags =
-            (self.layout_flags & !(MAX_EXT_WORDS << EXT_IDX_SHIFT)) | ext_idx << EXT_IDX_SHIFT;
-    }
+    /// 0 names no ext record, and `1..=MAX_EXT_WORDS` names the record that starts at word `ext_idx - 1` of the ext table.
+    pub ext_idx       : u32,
+    pub role          : u8,
+    /// The `DIR_*` direction in bits 0 and 1 and the heading level from `HEADING_LEVEL_SHIFT`.
+    pub dir_and_level : u8,
+    pub a11y_flags    : u16,
 }
 
 /// A text input buffer of a guest as `text_field` and `text_area` write it, with the address of its `u32` length, its capacity in bytes and its length in this frame.
@@ -1036,13 +1125,44 @@ const _: () = {
     assert!(STACK_REGION_OFFSET & 0xFFF == 0);
     assert!((u32::MAX - STACK_TOP) as usize + 1 == 128 * 1024);
 
-    // 4. UiElement: 56B (< 1 cache line), 8B-aligned; Hot/Cold split at 40B.
-    assert!(size_of::<UiElement>() == 56);
-    assert!(size_of::<UiElement>() <= CPU_CACHE_LINE_SIZE);
+    // 4. UiElement is one cache line, 8B-aligned, with the Hot and Cold split at 40B and the extension at 56B. The named
+    // fields of layout_flags cover every bit apart from the reserved ones, and no two of them share a bit
+    assert!(size_of::<UiElement>() == CPU_CACHE_LINE_SIZE);
     assert!(align_of::<UiElement>() == 8);
     assert!(offset_of!(UiElement, bg_color) == UI_ELEMENT_HOT_SIZE);
-    assert!(MAX_EXT_WORDS == u32::MAX >> EXT_IDX_SHIFT);
-    assert!(LAYOUT_HOST_SIZED < 1 << EXT_IDX_SHIFT);
+    assert!(offset_of!(UiElement, ext_idx) == 56);
+    assert!(offset_of!(UiElement, role) == 60);
+    assert!(offset_of!(UiElement, dir_and_level) == 61);
+    assert!(offset_of!(UiElement, a11y_flags) == 62);
+    let layout_fields = [
+        CONTAINER_MODE_MASK,
+        MAIN_ALIGN_MASK,
+        LAYOUT_SCROLL_Y | LAYOUT_SCROLL_X,
+        CROSS_ALIGN_MASK,
+        PLACEMENT_MASK,
+        LAYOUT_STICK_TO_BOTTOM,
+        LAYOUT_EXPAND_W | LAYOUT_EXPAND_H | LAYOUT_WIDTH_PERMILLE | LAYOUT_HEIGHT_PERMILLE,
+        ANCHOR_INLINE_END | ANCHOR_BLOCK_END | ANCHOR_CENTER_INLINE | ANCHOR_CENTER_BLOCK,
+        WATCH_MASK,
+        LEAF_KIND_MASK,
+        LAYOUT_TEXT_WRAP | LAYOUT_NO_SELECT | LAYOUT_SHOW_ON_HOVER,
+        LAYOUT_RESERVED_BITS,
+        LAYOUT_HOST_SIZED,
+    ];
+    let mut covered = 0u32;
+    let mut i = 0;
+    while i < layout_fields.len() {
+        assert!(covered & layout_fields[i] == 0);
+        covered |= layout_fields[i];
+        i += 1;
+    }
+    assert!(covered == u32::MAX);
+    assert!(FONT_PX_MASK & FONT_STYLE_MASK == 0 && FONT_PX_MASK | FONT_STYLE_MASK == u16::MAX);
+    assert!(
+        DIR_MASK & HEADING_LEVEL_MASK == 0
+            && (DIR_MASK | HEADING_LEVEL_MASK) & DIR_AND_LEVEL_RESERVED_BITS == 0
+    );
+    assert!(DIR_MASK | HEADING_LEVEL_MASK | DIR_AND_LEVEL_RESERVED_BITS == u8::MAX);
 
     // 5. GpuPrimitive: 48B (3 x 16B SIMD registers), 16B-aligned; matches uber_ui.slang.
     assert!(size_of::<GpuPrimitive>() == 48);

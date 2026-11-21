@@ -1,7 +1,6 @@
-//! Binary contract and release date shared by guests, packager, daemon, and host.
-//! Defines the signed `.nak` header, the one parser of its envelope and trailing TLV records, the virtual memory map,
-//! the integer `FrameContext` and `UiElement` records written by `rv32im` guests, and the `GpuPrimitive` record
-//! consumed by the shader.
+//! Shared binary contract for NAK guests, packager, daemon, and host.
+//! Defines the signed `.nak` file header and parser, the sandbox memory layout, the integer
+//! `FrameContext` and `UiElement` frame types, and the `GpuPrimitive` layout read by the shader.
 #![no_std]
 
 use core::ops::RangeInclusive;

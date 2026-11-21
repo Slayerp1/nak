@@ -1,6 +1,6 @@
-//! Guest runtime and `ArenaSink` over the Frame Arena and bump `.heap` without `alloc`.
-//! Provides the `nak_main!` entry point and re-exports the `nak_abi` and `nak_ui` items an
-//! `rv32im` guest uses.
+//! The `#![no_std]` SDK for writing NAK guest apps in Rust.
+//! Provides the `nak_main!` entry point, frame memory and heap allocation without the `alloc`
+//! crate, and re-exports the `nak_ui` and `nak_abi` APIs.
 //!
 //! # Quick start
 //!
@@ -92,15 +92,17 @@ static HEAP_USED: AtomicU32 = AtomicU32::new(0);
 static FRAME_GEN: AtomicU32 = AtomicU32::new(0);
 static TEXT_SPLICE_OFFSET: AtomicU32 = AtomicU32::new(0);
 
-/// Guest UI builder backed by the Frame Arena (`nak_ui::Ui<ArenaSink>`).
-/// Because the Host reads `text` slices after `render()` returns, build stack or temporary strings
-/// with `text_copy`, `format_args!`, or tuple `TextSource` values.
-/// Passing the same mutable buffer in `.data`, `.bss`, or the heap to `text` twice in one frame
-/// displays its final contents in both elements.
+/// The UI builder passed to `render()` on each frame (`nak_ui::Ui<ArenaSink>`).
+/// Because the Host reads `text` slices after `render()` returns, pass temporary or stack strings
+/// through `text_copy`, `format_args!`, or a tuple `TextSource`.
+/// Passing the same mutable buffer in `App` or the heap to `text` twice in one frame shows its
+/// final contents in both elements.
 pub type Ui = nak_ui::Ui<ArenaSink>;
 
-/// Guest `ElementSink` over the Frame Arena, growing elements upward from the base and text plus
-/// ext records downward from the top until the two cursors meet.
+/// Internal sink that writes a guest's frame output into the Host's shared Frame Arena.
+/// Guest apps use `Ui` directly and never construct or touch `ArenaSink`.
+// Elements grow upward from the base and text plus ext records grow downward from the top until
+// the two cursors meet.
 #[rustfmt::skip]
 #[derive(Clone, Copy)]
 pub struct ArenaSink {
@@ -433,11 +435,12 @@ impl ArenaSink {
     }
 }
 
-/// Fixed-capacity UTF-8 text buffer of a text input, a `u32` byte length followed by `N` bytes, kept in the `App`.
-/// Pass `&mut app.buffer` to `Ui::text_field`, `Ui::text_area` or `Ui::text_input`, which puts the edit of the user into it, and
-/// read its text with `as_str`. A `set` or a `clear` of the guest in the same frame wins over the edit of the user.
-/// A buffer of more than a few bytes keeps the `App` it lives in all zeros at the start, because one field with another value
-/// puts the whole `App` into the `.data` of the `.nak`.
+/// Fixed-capacity UTF-8 text buffer for a text input, stored in your `App` struct.
+/// Pass `&mut app.buffer` to `Ui::text_field`, `Ui::text_area`, or `Ui::text_input` to receive
+/// user edits, and read its contents with `as_str`. Calling `set` or `clear` in the same frame
+/// overrides the user's edit.
+/// Keep `App` zero-initialized when it holds a large buffer, otherwise the entire `App` struct is
+/// embedded into the `.nak` file.
 #[repr(C, align(4))]
 pub struct TextBuffer<const N: usize> {
     len: u32,
@@ -680,9 +683,10 @@ pub fn read_events(frame: &FrameContext) -> &[InputEvent] {
     }
 }
 
-/// The UTF-8 text at `offset` of the input region of `frame`, the `text_offset` and `text_len` of a `TextCommittedEvent` or the
-/// `locale_offset` and `locale_len` of an `EnvironmentEvent`, or an empty text for a range outside the input region. It lives
-/// until `render` returns, so `Ui::text` takes it with no copy.
+/// Reads a UTF-8 slice from the frame's input region, such as the committed text of a
+/// `TextCommittedEvent` or the locale of an `EnvironmentEvent`.
+/// Returns an empty string if the range is out of bounds. The slice stays valid until `render`
+/// returns, so `Ui::text` can reference it with no copy.
 pub fn read_input_text(frame: &FrameContext, offset: u32, len: u32) -> &str {
     let input_base = frame.calculate_input_base();
     let arena_end = frame.frame_arena_offset + frame.frame_arena_size;

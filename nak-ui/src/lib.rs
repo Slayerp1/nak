@@ -1,6 +1,6 @@
-//! Immediate mode UI builder shared by `rv32im` guests and the host shell.
-//! Emits flat `UiElement` trees with their text or pixel slices and ext records through
-//! `ElementSink` without allocation, while gating host text input helpers behind `HostSink`.
+//! Immediate-mode UI builder for NAK guest apps and the host shell.
+//! Provides `Ui`, `Style`, `Theme`, and built-in widgets (`button`, `checkbox`, `text_field`, and
+//! others) with zero heap allocation.
 //!
 //! Guests use this crate through `nak_sdk`, which passes a fresh `Ui` to `render` on every frame
 //! (see `nak_sdk` for a complete example).
@@ -163,8 +163,12 @@ const BUTTON_STYLE: Style = Style::new()
     .role(ROLE_BUTTON);
 const _: () = assert!(size_of::<Style>() == size_of::<UiElement>());
 
-/// `style_button`, `style_badge` and `style_panel` return a widget `Style` ready to adjust and pass to `text` or `container`, and copying `ui.theme` into a local lets a child closure read colors while borrowing `ui`.
-/// Builders and `ElementSink` writes carry `#[inline]`, so an `opt-level` of `3` or `"s"` folds them into the caller, while `"z"` keeps them as calls and multiplies the instructions of a frame.
+/// Immediate-mode UI builder for a single frame.
+/// Emit containers, text, and built-in widgets on it, or call `style_button`, `style_badge`, and
+/// `style_panel` to customize a widget's `Style` before emitting it.
+/// Copy `ui.theme` into a local when a child closure needs theme colors while borrowing `ui`.
+// @PERF Builders and `ElementSink` writes carry `#[inline]` so `opt-level` 3 or `"s"` folds them
+// into the caller, while `"z"` keeps them as calls and multiplies frame instructions.
 #[rustfmt::skip]
 pub struct Ui<S> {
     /// The colors the components take, `Theme::MOCHA` at the start of every frame. A guest that sets another `&'static Theme` changes the components written after it.
@@ -1621,9 +1625,10 @@ impl Default for Style {
     }
 }
 
-/// The parts of the ext record a `Style` sets on top of the record it already names. A paint of `None` keeps the one of that
-/// record and an empty `Paint` removes it. A bound of 0 keeps the bound of that record. A line gap or an offset that the
-/// style sets replaces the one of that record, and a style that sets neither keeps both.
+/// Optional extra properties attached to a `Style`, such as hover and pressed `Paint` states,
+/// min and max size bounds, line gap, and overlay offsets.
+/// When layered on an existing `Style`, `None` or `0` keeps the base value while an empty `Paint`
+/// clears the hover or pressed override.
 #[rustfmt::skip]
 #[derive(Copy, Clone)]
 pub struct Ext {

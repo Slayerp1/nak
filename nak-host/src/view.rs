@@ -13,11 +13,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use crate::atlas::{Atlas, BakedAtlas};
+use crate::atlas::Atlas;
 use crate::fetch::{
     FetchedBody, LoadError, LoadResult, LoadTimings, RemoteAddress, WakeProxy, is_nak_address,
     spawn_fetch, spawn_symbol_fetch,
 };
+use crate::glyphs::{HostFonts, TextMetrics};
 use crate::input_region::{
     HostEnvironment, InputQueue, calculate_max_inserted, write_input_region,
 };
@@ -647,15 +648,14 @@ impl View {
         step: isize,
         x: Option<i32>,
         extends_selection: bool,
+        metrics: &mut TextMetrics,
     ) -> bool {
         let Some(FieldEdit { id, edit, .. }) = &mut self.input.field_edit else {
             return false;
         };
         let x = x.or(edit.get_desired_x());
         let caret = edit.get_caret();
-        let target = self
-            .solver
-            .find_field_byte(*id, caret, step, x, &BakedAtlas);
+        let target = self.solver.find_field_byte(*id, caret, step, x, metrics);
         let Some(CaretTarget { byte, x }) = target else {
             return false;
         };
@@ -723,6 +723,7 @@ impl View {
         mouse_x: i32,
         mouse_y: i32,
         pressed_unit: Option<TextUnit>,
+        metrics: &mut TextMetrics,
     ) -> bool {
         let is_past_edge = self.calculate_field_overshoot(mouse_x, mouse_y) != 0;
         let Some(field) = &mut self.input.field_edit else {
@@ -730,13 +731,9 @@ impl View {
         };
         let unit = pressed_unit.unwrap_or(field.edit.get_selection_unit());
         let picks_glyph_cell = unit != TextUnit::Char;
-        let byte = self.solver.hit_test_input_byte(
-            field.id,
-            mouse_x,
-            mouse_y,
-            picks_glyph_cell,
-            &BakedAtlas,
-        );
+        let byte =
+            self.solver
+                .hit_test_input_byte(field.id, mouse_x, mouse_y, picks_glyph_cell, metrics);
         if let Some(byte) = byte {
             field.edit.place_caret_by_unit(byte, pressed_unit);
             if is_past_edge {
@@ -1034,6 +1031,7 @@ impl View {
         view_rect: ClipRect,
         mouse_x: i32,
         mouse_y: i32,
+        fonts: &mut HostFonts,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         // @INVARIANT A solve into an empty slice draws nothing, so the frame stays unsolved and a guest that asks for redraw waits until the frame is drawn
@@ -1057,6 +1055,7 @@ impl View {
             hot_index: hot_index.map(|index| index as u32),
             is_pressed: self.is_pressed(hot_id),
             focus_ring_id: self.input.focus_ring_id,
+            atlas_epoch: fonts.glyphs.epoch(),
         };
         let pointer = [mouse_x, mouse_y];
         let idle_frames = self
@@ -1074,13 +1073,13 @@ impl View {
                     self.solve_cache.result.emitted_primitives,
                     GpuPrimitive::default(),
                 );
-                let solved = self.run_solver(key, pointer, &mut kept);
+                let solved = self.run_solver(key, pointer, fonts, &mut kept);
                 kept.truncate(solved.emitted_primitives);
                 out_primitives[..kept.len()].copy_from_slice(&kept);
                 self.solve_cache.primitives = kept;
                 solved
             } else {
-                self.run_solver(key, pointer, out_primitives)
+                self.run_solver(key, pointer, fonts, out_primitives)
             };
             // @INVARIANT A solve into an empty slice emits and counts no primitive, so its result is never kept
             let is_kept = !out_primitives.is_empty() && !has_preedit;
@@ -1104,6 +1103,30 @@ impl View {
             }
         }
         solved
+    }
+
+    /// Solves the frame of the View into `out_primitives` with no pointer, which rasterizes its glyphs and fills the
+    /// caches of the solver. The kept solve and the state of the frame stay as they were, so the next `solve` runs as if
+    /// this one never ran.
+    pub fn solve_unseen(
+        &mut self,
+        view_rect: ClipRect,
+        fonts: &mut HostFonts,
+        out_primitives: &mut [GpuPrimitive],
+    ) {
+        let field = self.input.field_edit.as_ref();
+        let focused_field = field.map(|field| field.edit.to_focused_field(field.id));
+        self.solver.solve(
+            view_rect,
+            self.input.scroll_y,
+            NO_POINTER.into(),
+            NO_POINTER.into(),
+            self.input.pressed_id,
+            self.input.selection,
+            focused_field,
+            fonts,
+            out_primitives,
+        );
     }
 
     pub fn place_images(&self, atlas: &mut Atlas, out_primitives: &mut [GpuPrimitive]) -> usize {
@@ -1449,6 +1472,7 @@ impl View {
         &mut self,
         key: SolveKey,
         [mouse_x, mouse_y]: [i32; 2],
+        fonts: &mut HostFonts,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         if let Some(field) = &self.input.field_edit {
@@ -1462,7 +1486,7 @@ impl View {
             self.input.pressed_id,
             key.selection,
             key.focused_field,
-            &BakedAtlas,
+            fonts,
             out_primitives,
         );
         // @PERF The View writes the ring after the solve, so the solver and the emit of every element keep their body
@@ -1861,6 +1885,7 @@ struct SolveKey {
     hot_index     : Option<u32>,
     is_pressed    : bool,
     focus_ring_id : u64,
+    atlas_epoch   : u32,
 }
 
 #[derive(Default)]

@@ -2065,7 +2065,7 @@ mod tests {
 
     use super::test_support::*;
     use super::*;
-    use crate::layout::tests::{DeterministicAtlas, PRIMITIVE_CAPACITY};
+    use crate::layout::tests::{DeterministicFonts, PRIMITIVE_CAPACITY};
     use crate::layout::{ClipRect, LayoutSolver};
     use crate::measure::measure;
     use nak_abi::{
@@ -2310,7 +2310,6 @@ mod tests {
             Some(&text[..])
         );
 
-        let atlas = DeterministicAtlas;
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solver.solve(
             ClipRect::from_viewport(0, 0, 800, 600),
@@ -2320,7 +2319,7 @@ mod tests {
             0,
             None,
             None,
-            &atlas,
+            &mut DeterministicFonts::default(),
             &mut prims,
         );
         // The page-aligned `heap_offset` has alpha 0, so the child paints glyphs and no box.

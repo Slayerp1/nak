@@ -14,14 +14,15 @@ use std::time::Duration;
 use ash::vk;
 use nakd::{IO_TIMEOUT, MAX_ACTIVE_CONNECTIONS, Server};
 
-use crate::atlas::{Atlas, BakedAtlas, PIXELS};
+use crate::atlas::Atlas;
 use crate::fetch::tests::parse_link;
 use crate::fetch::{LoadError, LoadPayload, LoadResult, RemoteAddress};
+use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::{InputQueue, write_input_region};
 use crate::layout::tests::PRIMITIVE_CAPACITY;
 use crate::layout::{
-    ClipRect, FontAtlas, LayoutError, LayoutSolveResult, LayoutSolver, OVERLAY, PIXELS_LEAF,
-    TEXT_INPUT_LEAF,
+    ClipRect, FontMetrics, GlyphBitmaps, LayoutError, LayoutSolveResult, LayoutSolver, OVERLAY,
+    PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF,
 };
 use crate::os::startup::StartupTimer;
 use crate::renderer::{CLEAR_RGBA, RendererError, VulkanBase, read_validation_message_count};
@@ -152,6 +153,7 @@ const SHADOW_CORE_PROBE: [i32; 2] = [550, 330];
 const SHADOW_BLUR_PROBE: [i32; 2] = [604, 330];
 const CHANNEL_TOLERANCE: u8 = 1;
 const BLEND_TOLERANCE: f64 = 2.0;
+const TEXT_INVERSE_GAMMA: f64 = 1.0 / 1.45;
 const SHOWCASE_VIEW_W: u16 = 800;
 const SHOWCASE_VIEW_H: u16 = 300;
 const SHOWCASE_SCROLL_Y: i32 = 10_000;
@@ -296,13 +298,13 @@ struct InkPixel {
     coverage: u8,
 }
 
-fn rasterize_glyph(glyph: &GpuPrimitive) -> Vec<InkPixel> {
+fn rasterize_glyph(glyph: &GpuPrimitive, glyph_pages: &[u8]) -> Vec<InkPixel> {
     let [x, y] = glyph.pos.map(|coordinate| coordinate as i32);
     let [width, height] = glyph.size.map(|extent| extent as usize);
     let offset = (glyph.kind_and_offset & 0x00FF_FFFF) as usize;
     assert!(
-        offset + width * height <= PIXELS.len(),
-        "{glyph:?} reads past the baked pixels"
+        offset + width * height <= glyph_pages.len(),
+        "{glyph:?} reads past the glyph pages"
     );
     let clip = ClipRect {
         min_x: (glyph.clip_min_xy & 0xFFFF) as i32,
@@ -310,7 +312,7 @@ fn rasterize_glyph(glyph: &GpuPrimitive) -> Vec<InkPixel> {
         max_x: (glyph.clip_max_xy & 0xFFFF) as i32,
         max_y: (glyph.clip_max_xy >> 16) as i32,
     };
-    PIXELS[offset..offset + width * height]
+    glyph_pages[offset..offset + width * height]
         .iter()
         .enumerate()
         .filter(|&(_, &coverage)| coverage != 0)
@@ -327,6 +329,12 @@ fn unpack_rgba(color: u32) -> [u8; 4] {
     color.to_be_bytes()
 }
 
+fn read_glyph_pages(fonts: &mut HostFonts) -> Vec<u8> {
+    let mut glyph_pages = vec![0; GLYPH_PAGES_BYTES];
+    fonts.glyphs.write_staged(&mut glyph_pages);
+    glyph_pages
+}
+
 fn solve_view(solver: &mut LayoutSolver, view_rect: ClipRect, scroll_y: i32) -> LayoutSolveResult {
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     solver.solve(
@@ -337,7 +345,7 @@ fn solve_view(solver: &mut LayoutSolver, view_rect: ClipRect, scroll_y: i32) -> 
         0,
         None,
         None,
-        &BakedAtlas,
+        &mut HostFonts::new(),
         &mut primitives,
     )
 }
@@ -1228,7 +1236,7 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
 
     let frame = render_frame(&mut instance, &mut solver, viewport);
     assert_eq!(frame.output_flags, 0);
-    let atlas = BakedAtlas;
+    let mut fonts = HostFonts::new();
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 800, 600),
@@ -1238,7 +1246,7 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
         0,
         None,
         None,
-        &atlas,
+        &mut fonts,
         &mut primitives,
     );
     assert!(solved.emitted_primitives > 0);
@@ -1380,6 +1388,7 @@ fn hello_served_by_nakd_loads_verified_over_nak_and_lays_out_its_frame() {
         ClipRect::from_viewport(0, 0, 800, 600),
         -1,
         -1,
+        &mut HostFonts::new(),
         &mut primitives,
     );
     assert!(solved.emitted_primitives > 0);
@@ -1916,7 +1925,7 @@ fn showcase_animation_steps_with_the_clock_caps_a_long_gap_and_stops_where_it_wa
 }
 
 #[test]
-fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_every_glyph() {
+fn hello_text_rasterized_from_the_glyph_cache_sits_on_its_baseline_and_inks_every_glyph() {
     let mut instance = create_guest_instance("hello");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
@@ -1925,7 +1934,7 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
         ..FrameContext::default()
     };
     render_frame(&mut instance, &mut solver, viewport);
-    let atlas = BakedAtlas;
+    let mut fonts = HostFonts::new();
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 800, 600),
@@ -1935,19 +1944,20 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
         0,
         None,
         None,
-        &atlas,
+        &mut fonts,
         &mut primitives,
     );
-
-    let first_line_bottom = GREETING_ORIGIN_PX + atlas.line_height(GREETING_FONT_PX);
-    let baseline = GREETING_ORIGIN_PX + atlas.ascent(GREETING_FONT_PX);
+    let glyph_pages = read_glyph_pages(&mut fonts);
+    let greeting_size = fonts.metrics.find_size(GREETING_FONT_PX);
+    let first_line_bottom = GREETING_ORIGIN_PX + greeting_size.line_height();
+    let baseline = GREETING_ORIGIN_PX + greeting_size.ascent();
     let mut first_line_ink: Option<[i32; 4]> = None;
     let mut first_line_last_glyph = None;
     for glyph in filter_primitives(
         &primitives[..solved.emitted_primitives],
         PRIM_KIND_GLYPH_GRAY,
     ) {
-        let ink = rasterize_glyph(glyph);
+        let ink = rasterize_glyph(glyph, &glyph_pages);
         assert!(!ink.is_empty(), "{glyph:?} lands no ink inside its clip");
         if glyph.pos[1] >= first_line_bottom as f32 {
             continue;
@@ -1970,7 +1980,14 @@ fn hello_text_rasterized_from_the_baked_atlas_sits_on_its_baseline_and_inks_ever
     assert_eq!(ink_max_y, baseline - 1);
     assert_eq!(
         ink_min_x,
-        GREETING_ORIGIN_PX + i32::from(atlas.glyph_metrics('h', GREETING_FONT_PX, 0).bearing_x)
+        GREETING_ORIGIN_PX
+            + i32::from(
+                fonts
+                    .glyphs
+                    .find_glyph('h', GREETING_FONT_PX, 0)
+                    .unwrap()
+                    .bearing_x
+            )
     );
     assert_eq!(
         ink_max_x,
@@ -2006,8 +2023,10 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
     };
     render_frame(&mut instance, &mut solver, viewport);
     let mut primitives = Vec::new();
+    let mut glyph_pages = Vec::new();
     let mut render = |base: &mut VulkanBase| {
         primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let mut fonts = HostFonts::new();
         base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
             let mut atlas = Atlas::new(slot.atlas_dynamic, slot.atlas_dynamic_base);
             let solved = solver.solve(
@@ -2018,9 +2037,11 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
                 0,
                 None,
                 None,
-                &BakedAtlas,
+                &mut fonts,
                 &mut primitives,
             );
+            glyph_pages = read_glyph_pages(&mut fonts);
+            slot.glyph_pages.copy_from_slice(&glyph_pages);
             let texel_bytes: Vec<u8> = PICTURE_TEXELS
                 .iter()
                 .flat_map(|texel| texel.to_le_bytes())
@@ -2167,7 +2188,9 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
     }
 
     let glyphs = filter_primitives(&primitives, PRIM_KIND_GLYPH_GRAY);
-    let rasters: Vec<Vec<InkPixel>> = glyphs.iter().map(|glyph| rasterize_glyph(glyph)).collect();
+    let rasters: Vec<Vec<InkPixel>> = (glyphs.iter())
+        .map(|glyph| rasterize_glyph(glyph, &glyph_pages))
+        .collect();
     let mut glyphs_per_pixel: HashMap<[i32; 2], u32> = HashMap::new();
     for pixel in rasters.iter().flatten() {
         *glyphs_per_pixel.entry([pixel.x, pixel.y]).or_default() += 1;
@@ -2192,7 +2215,15 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
             if glyphs_per_pixel[&[pixel.x, pixel.y]] != 1 {
                 continue;
             }
-            let ink = f64::from(text_rgba[3]) / 255.0 * f64::from(pixel.coverage) / 255.0;
+            let coverage = f64::from(pixel.coverage) / 255.0;
+            let luma = [0.2126, 0.7152, 0.0722]
+                .iter()
+                .zip(text_rgba)
+                .map(|(weight, channel)| weight * f64::from(channel) / 255.0)
+                .sum::<f64>();
+            let dark = 1.0 - (1.0 - coverage).powf(TEXT_INVERSE_GAMMA);
+            let light = coverage.powf(TEXT_INVERSE_GAMMA);
+            let ink = f64::from(text_rgba[3]) / 255.0 * (dark + (light - dark) * luma);
             for channel in 0..3 {
                 let expected = f64::from(text_rgba[channel]) * ink
                     + f64::from(root_rgba[channel]) * (1.0 - ink);
@@ -2272,7 +2303,10 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
     let button_center = [
         GREETING_ORIGIN_PX + HELLO_BUTTON_SIZE[0] / 2,
         GREETING_ORIGIN_PX
-            + BakedAtlas.line_height(GREETING_FONT_PX)
+            + HostFonts::new()
+                .metrics
+                .find_size(GREETING_FONT_PX)
+                .line_height()
             + HELLO_GAP_PX
             + HELLO_BUTTON_SIZE[1] / 2,
     ];

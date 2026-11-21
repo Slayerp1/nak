@@ -740,6 +740,7 @@ dependencies = [
  "bytemuck",
  "ed25519-dalek",
  "libc",
+ "miniz_oxide 0.8.9",
  "nak-abi",
  "nak-pack",
  "nak-ui",

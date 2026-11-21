@@ -708,10 +708,10 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::atlas::BakedAtlas;
     use crate::data_dir::DataDir;
     use crate::data_dir::tests::TempDir;
-    use crate::layout::tests::DeterministicAtlas;
+    use crate::glyphs::HostFonts;
+    use crate::layout::tests::DeterministicFonts;
     use crate::layout::{ClipRect, NodeRect};
     use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
@@ -736,12 +736,21 @@ mod tests {
             (pair_w - 1, &[1, 1, 1, 1]),
         ];
         let mut solver = LayoutSolver::new();
-        let atlas = DeterministicAtlas;
         for (inner_w, shape) in cases {
             let mut ui = solver.begin_host_frame(0, 0);
             HostPage::Home.build(&mut ui, &SettingsState::default());
             let viewport = ClipRect::from_viewport(0, 0, inner_w + 2 * padding, 2000);
-            solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+            solver.solve(
+                viewport,
+                0,
+                -1,
+                -1,
+                0,
+                None,
+                None,
+                &mut DeterministicFonts::default(),
+                &mut [],
+            );
             let elements = solver.elements();
             let outer = (elements.iter())
                 .position(|element| {
@@ -1005,7 +1014,17 @@ mod tests {
         let mut ui = solver.begin_host_frame(0, 0);
         HostPage::Settings.build(&mut ui, settings);
         let viewport = ClipRect::from_viewport(0, 0, pane_w, PANE_HEIGHT);
-        solver.solve(viewport, 0, -1, -1, 0, None, None, &BakedAtlas, &mut []);
+        solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut HostFonts::new(),
+            &mut [],
+        );
         solver
     }
 

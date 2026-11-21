@@ -734,7 +734,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::atlas::BakedAtlas;
+    use crate::glyphs::HostFonts;
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
 
@@ -916,7 +916,17 @@ mod tests {
             let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
             ui.container(layer, |ui| write_devtools(ui, &devtools, &tab, None));
             let window = ClipRect::from_viewport(0, 0, window_w, 800);
-            solver.solve(window, 0, -1, -1, 0, None, None, &BakedAtlas, &mut []);
+            solver.solve(
+                window,
+                0,
+                -1,
+                -1,
+                0,
+                None,
+                None,
+                &mut HostFonts::new(),
+                &mut [],
+            );
             let panel = solver.get_node_rect(1);
             assert_eq!(panel.w, room.clamp(least, most), "window {window_w}");
             if room >= least {
@@ -937,7 +947,17 @@ mod tests {
             let mut ui = solver.begin_host_frame(0, 0);
             let column = Style::new().col().w(bar.w as u16);
             ui.container(column, |ui| write_frame_gauge(ui, 300, 250, 1000));
-            solver.solve(window, 0, -1, -1, 0, None, None, &BakedAtlas, &mut []);
+            solver.solve(
+                window,
+                0,
+                -1,
+                -1,
+                0,
+                None,
+                None,
+                &mut HostFonts::new(),
+                &mut [],
+            );
             let [element_part, free_part, tail_part] =
                 [2, 3, 4].map(|part| solver.get_node_rect(part).w);
             assert_eq!(element_part, bar.w * 300 / 1000, "window {window_w}");
@@ -991,7 +1011,7 @@ mod tests {
         let page = &mut tab.views[1];
         page.render(FrameContext::default(), &mut FrameTimings::default());
         let page_rect = ClipRect::from_viewport(0, 0, 600, 400);
-        page.solve(page_rect, -1, -1, &mut []);
+        page.solve(page_rect, -1, -1, &mut HostFonts::new(), &mut []);
         tab.active_view = 0;
         let inspected = Some(InspectedElement {
             serial: 0,
@@ -1030,7 +1050,17 @@ mod tests {
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0, 0);
             write_devtools(&mut ui, &devtools, &tab, inspected);
-            solver.solve(window, 0, -1, -1, 0, None, None, &BakedAtlas, &mut []);
+            solver.solve(
+                window,
+                0,
+                -1,
+                -1,
+                0,
+                None,
+                None,
+                &mut HostFonts::new(),
+                &mut [],
+            );
             let panel = solver.get_node_rect(0);
             let padding = i32::from(DEVTOOLS_PADDING);
             for index in 1..solver.count_solved_nodes() {

@@ -16,17 +16,19 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
 
-use crate::atlas::{Atlas, BakedAtlas};
+use crate::atlas::Atlas;
 use crate::fetch::{LoadPayload, LoadResult, RemoteAddress, WakeProxy};
 use crate::frame_log::{FrameRecord, RESERVED_FRAMES};
+use crate::glyphs::HostFonts;
 use crate::input_region::HostEnvironment;
 use crate::layout::{
-    ClipRect, FocusedField, FontAtlas, LayoutSolveResult, LayoutSolver, TextPos, TextSelection,
+    ClipRect, FocusedField, FontMetrics, LayoutSolveResult, LayoutSolver, SizeMetrics, TextPos,
+    TextSelection,
 };
 use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::pages::{HostPage, find_settings_action};
-use crate::renderer::FrameSlot;
+use crate::renderer::{FrameSlot, RING_SLOT_PRIMITIVES};
 use crate::scroll::{Glide, WheelStep};
 use crate::settings::{CloseLastView, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
@@ -119,6 +121,7 @@ pub struct Shell {
     active                : usize,
     next_serial           : u32,
     shell_solver          : LayoutSolver,
+    fonts                 : HostFonts,
     input                 : WindowInput,
     modifiers             : ModifiersState,
     mode                  : Mode,
@@ -136,7 +139,6 @@ pub struct Shell {
     has_auto_scrolled     : bool,
     glided_at             : Option<Instant>,
     divider_stepped_at    : Option<Instant>,
-    scroll_line_px        : f32,
     settings              : SettingsState,
     fractional_wheel_at   : Option<Instant>,
     load_sender           : Sender<LoadResult>,
@@ -165,6 +167,7 @@ impl Shell {
             active: 0,
             next_serial: 1,
             shell_solver: LayoutSolver::new(),
+            fonts: HostFonts::new(),
             input: WindowInput {
                 mouse_x: NO_POINTER,
                 mouse_y: NO_POINTER,
@@ -192,7 +195,6 @@ impl Shell {
             has_auto_scrolled: false,
             glided_at: None,
             divider_stepped_at: None,
-            scroll_line_px: BakedAtlas.line_height(SCROLL_FONT_PX) as f32,
             settings: SettingsState::default(),
             fractional_wheel_at: None,
             load_sender,
@@ -358,6 +360,7 @@ impl Shell {
         self.has_auto_scrolled
             || self.has_auto_scroll_room()
             || self.has_active_glide()
+            || self.fonts.glyphs.has_missing_glyphs()
             || (0..self.get_tab().views.len()).any(|index| {
                 let view = self.get_view(index);
                 view.has_returned_job()
@@ -397,6 +400,20 @@ impl Shell {
         }
     }
 
+    /// Solves the first frame of the window into primitives of the Host that no frame draws, so its glyphs wait in the
+    /// glyph cache and the first draw finds them, with the bytes copied into the atlas by the first frame.
+    pub fn bake_opening_glyphs(&mut self, window_w: u32, window_h: u32) {
+        self.body_rect = calculate_body_rect(window_w, window_h);
+        let mut primitives = vec![GpuPrimitive::default(); RING_SLOT_PRIMITIVES];
+        let rects = self.calculate_view_rects();
+        for (index, &view_rect) in rects.iter().enumerate().take(self.get_tab().views.len()) {
+            let (view, fonts) = self.get_view_with_fonts(index);
+            view.solve_unseen(view_rect, fonts, &mut primitives);
+        }
+        self.build_shell_ui(window_w, 0);
+        self.solve_shell(window_w, window_h, &mut primitives);
+    }
+
     pub fn step_auto_scroll(&mut self, now: Instant) {
         self.has_auto_scrolled = false;
         let Some(velocity) = self.find_auto_scroll() else {
@@ -417,7 +434,8 @@ impl Shell {
         });
         self.auto_scrolled_at = Some(now);
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        let Some(view) = self.get_tab_mut().views.get_mut(velocity.view_index) else {
+        let metrics = &mut self.fonts.metrics;
+        let Some(view) = self.tabs[self.active].views.get_mut(velocity.view_index) else {
             return;
         };
         view.input.scroll_remainder += velocity.speed * elapsed.as_secs_f64();
@@ -425,7 +443,7 @@ impl Shell {
         view.input.scroll_remainder -= whole;
         let delta_px = -(whole as i32);
         self.has_auto_scrolled = if velocity.scrolls_field {
-            view.place_field_caret(mouse_x, mouse_y, None);
+            view.place_field_caret(mouse_x, mouse_y, None, metrics);
             view.scroll_field_by(delta_px)
         } else {
             view.input.glide = Glide::default();
@@ -471,6 +489,7 @@ impl Shell {
         let pointer_view = self.find_pointer_view(self.shell_hot_id);
         self.pointer_view = pointer_view;
 
+        self.fonts.glyphs.start_frame(slot.frame);
         let rects = self.calculate_view_rects();
         let view_capacity = slot.primitives.len() - SHELL_PRIMITIVES;
         let mut atlas = Atlas::new(&mut *slot.atlas_dynamic, slot.atlas_dynamic_base);
@@ -521,6 +540,7 @@ impl Shell {
         let shell_solved =
             self.solve_shell(window_w, window_h, &mut slot.primitives[view_primitives..]);
         self.shell_hot_id = shell_solved.hot_id;
+        self.fonts.glyphs.write_staged(slot.glyph_pages);
         let total_primitives = view_primitives + shell_solved.emitted_primitives;
         let timings = &mut self.devtools.timings;
         timings.shell_us = rerun_us + calculate_elapsed_us(shell_started);
@@ -616,8 +636,9 @@ impl Shell {
                 return true;
             }
             Mode::Dragging(Drag::Field { view_index }) => {
-                let view = self.get_view_mut(view_index);
-                return view.place_field_caret(mouse_x.into(), mouse_y.into(), None);
+                let (view, fonts) = self.get_view_with_fonts(view_index);
+                let [mouse_x, mouse_y] = [mouse_x, mouse_y].map(i32::from);
+                return view.place_field_caret(mouse_x, mouse_y, None, &mut fonts.metrics);
             }
             Mode::EditingAddress {
                 is_dragging: true, ..
@@ -1065,6 +1086,14 @@ impl Shell {
 
     fn get_view_mut(&mut self, index: usize) -> &mut View {
         &mut self.get_tab_mut().views[index]
+    }
+
+    fn get_view_with_fonts(&mut self, index: usize) -> (&mut View, &mut HostFonts) {
+        (&mut self.tabs[self.active].views[index], &mut self.fonts)
+    }
+
+    fn measure_scroll_line_px(&mut self) -> i32 {
+        self.fonts.metrics.find_size(SCROLL_FONT_PX).line_height()
     }
 
     fn get_address_edit(&self) -> Option<&TextEdit> {
@@ -1581,9 +1610,9 @@ impl Shell {
         }
     }
 
-    fn calculate_wheel_px(&self, index: usize, lines: f32) -> f64 {
+    fn calculate_wheel_px(&mut self, index: usize, lines: f32) -> f64 {
         let notch_px = match self.settings.values.scroll.wheel_step {
-            WheelStep::Lines(count) => f64::from(count) * f64::from(self.scroll_line_px),
+            WheelStep::Lines(count) => f64::from(count) * f64::from(self.measure_scroll_line_px()),
             WheelStep::Page => f64::from(self.get_view(index).calculate_page_step_px()),
         };
         f64::from(lines) * notch_px
@@ -1599,8 +1628,8 @@ impl Shell {
         {
             return false;
         }
-        let line_px = self.scroll_line_px as i32;
         let page_px = view.calculate_page_step_px();
+        let line_px = self.measure_scroll_line_px();
         let delta_px = match key {
             Key::Named(NamedKey::ArrowUp) => line_px,
             Key::Named(NamedKey::ArrowDown) => -line_px,
@@ -1721,8 +1750,8 @@ impl Shell {
         } else {
             [NO_POINTER, NO_POINTER]
         };
-        self.get_view_mut(index)
-            .solve(view_rect, mouse_x.into(), mouse_y.into(), primitives)
+        let (view, fonts) = self.get_view_with_fonts(index);
+        view.solve(view_rect, mouse_x.into(), mouse_y.into(), fonts, primitives)
     }
 
     // @INVARIANT A job adopted outside the frame loop leaves no solved node until the next solve, so a click, a caret or a selection placed before that frame solves the pane first
@@ -1763,7 +1792,7 @@ impl Shell {
             self.input.pressed_shell_id,
             self.shell_selection,
             focused_address,
-            &BakedAtlas,
+            &mut self.fonts,
             out_primitives,
         );
         let scroll = self.shell_solver.get_field_scroll();
@@ -1817,12 +1846,14 @@ impl Shell {
             _ => None,
         };
 
+        let metrics = &mut self.fonts.metrics;
         let mut ui = self
             .shell_solver
             .begin_host_frame(self.shell_hot_id, clicked_id);
         ui.container(Style::new().col(), |ui| {
             write_window_bar(
                 ui,
+                metrics,
                 tabs,
                 active,
                 window_w,
@@ -2055,8 +2086,8 @@ impl Shell {
                 }
             }
             let pressed_unit = (!self.modifiers.shift_key()).then_some(unit);
-            let view = self.get_view_mut(index);
-            if view.place_field_caret(mouse_x, mouse_y, pressed_unit) {
+            let (view, fonts) = self.get_view_with_fonts(index);
+            if view.place_field_caret(mouse_x, mouse_y, pressed_unit, &mut fonts.metrics) {
                 self.mode = Mode::Dragging(Drag::Field { view_index: index });
                 return;
             }
@@ -2586,8 +2617,8 @@ impl Shell {
 
     fn move_field_caret(&mut self, index: usize, step: isize, x: Option<i32>) -> bool {
         let extends_selection = self.modifiers.shift_key();
-        self.get_view_mut(index)
-            .move_field_caret(step, x, extends_selection)
+        let (view, fonts) = self.get_view_with_fonts(index);
+        view.move_field_caret(step, x, extends_selection, &mut fonts.metrics)
     }
 
     fn apply_text_key(
@@ -2625,7 +2656,7 @@ impl Shell {
             self.input.mouse_x.into(),
             self.input.mouse_y.into(),
             unit != TextUnit::Char,
-            &BakedAtlas,
+            &mut self.fonts.metrics,
         ) else {
             return false;
         };
@@ -2640,7 +2671,7 @@ impl Shell {
         origin: Option<[TextPos; 2]>,
     ) -> bool {
         let solver = match view_index {
-            Some(index) => match self.get_tab().views.get(index) {
+            Some(index) => match self.tabs[self.active].views.get(index) {
                 Some(view) => view.get_solver(),
                 None => return false,
             },
@@ -2655,7 +2686,7 @@ impl Shell {
             mouse_y,
             extends_selection,
             picks_glyph_cell,
-            &BakedAtlas,
+            &mut self.fonts.metrics,
         ) else {
             return false;
         };

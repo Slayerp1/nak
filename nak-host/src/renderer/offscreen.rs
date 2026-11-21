@@ -22,7 +22,7 @@ impl VulkanBase {
             return Err(RendererError::ImageTooLarge { max_side });
         }
         unsafe { self.device.queue_wait_idle(self.queue) }.map_err(fail_in("vkQueueWaitIdle"))?;
-        let primitive_count = fill(self.open_slot(slot, extent));
+        let primitive_count = fill(self.open_slot(slot, extent, 0));
 
         let memory_properties = unsafe {
             self.instance
@@ -216,13 +216,12 @@ impl OffscreenTarget {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::ptr;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use ash::vk;
 
-    use crate::atlas::PIXELS;
+    use crate::glyphs::GLYPH_PAGES_BYTES;
     use crate::renderer::vulkan_setup::{VALIDATION_MESSAGES, create_mapped_buffer, fail_in};
     use crate::renderer::{FrameSlot, RendererError, VulkanBase};
 
@@ -266,12 +265,11 @@ pub(crate) mod test_support {
             unsafe {
                 self.ring.destroy(&self.device);
                 self.atlas.destroy(&self.device);
-                ptr::copy_nonoverlapping(PIXELS.as_ptr(), atlas.mapped.as_ptr(), PIXELS.len());
                 ring.mapped.write_bytes(0, ring.size);
                 atlas
                     .mapped
-                    .add(PIXELS.len())
-                    .write_bytes(0, atlas.size - PIXELS.len());
+                    .add(GLYPH_PAGES_BYTES)
+                    .write_bytes(0, atlas.size - GLYPH_PAGES_BYTES);
             }
             self.ring = ring;
             self.atlas = atlas;
@@ -290,7 +288,7 @@ pub(crate) mod test_support {
             }
             unsafe { self.device.queue_wait_idle(self.queue) }
                 .map_err(fail_in("vkQueueWaitIdle"))?;
-            let primitive_count = fill(self.open_slot(slot, extent));
+            let primitive_count = fill(self.open_slot(slot, extent, 0));
             let target = self.create_offscreen_target(extent)?;
             let query_count = draws * 2;
             let query_info = vk::QueryPoolCreateInfo::default()

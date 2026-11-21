@@ -9,6 +9,7 @@ use png::{BitDepth, ColorType, Encoder, EncodingError};
 
 use crate::atlas::Atlas;
 use crate::fetch::{LoadPayload, LoadResult};
+use crate::glyphs::HostFonts;
 use crate::input_region::HostEnvironment;
 use crate::layout::ClipRect;
 use crate::renderer::{FrameSlot, VulkanBase};
@@ -84,18 +85,23 @@ pub fn write_screenshot(
         height: size.height.into(),
     };
     let page_rect = ClipRect::from_viewport(0, 0, size.width.into(), size.height.into());
+    let mut fonts = HostFonts::new();
     let pixels = base
         .render_offscreen(RING_SLOT, extent, |slot| {
             let FrameSlot {
                 primitives,
+                glyph_pages,
                 atlas_dynamic,
                 atlas_dynamic_base,
+                frame,
                 ..
             } = slot;
+            fonts.glyphs.start_frame(frame);
             let pointer = NO_POINTER.into();
-            let solved = view.solve(page_rect, pointer, pointer, primitives);
+            let solved = view.solve(page_rect, pointer, pointer, &mut fonts, primitives);
             let mut atlas = Atlas::new(atlas_dynamic, atlas_dynamic_base);
             view.place_images(&mut atlas, primitives);
+            fonts.glyphs.write_staged(glyph_pages);
             solved.emitted_primitives
         })
         .map_err(|error| format!("cannot draw the page, {error}"))?;

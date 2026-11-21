@@ -5,7 +5,8 @@ use std::mem::offset_of;
 use bytemuck::{Pod, Zeroable};
 
 use super::*;
-use crate::atlas::{Atlas, PIXELS};
+use crate::atlas::Atlas;
+use crate::glyphs::GLYPH_PAGES_BYTES;
 use crate::measure::measure;
 use crate::sandbox::test_support::test_header;
 use nak_abi::{
@@ -54,15 +55,62 @@ const OTHER_THEME: Theme = Theme {
 };
 pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
 
-#[derive(Clone, Debug)]
-pub(crate) struct DeterministicAtlas;
+pub(crate) type DeterministicFonts = Fonts<DeterministicAtlas, DeterministicAtlas>;
 
-impl FontAtlas for DeterministicAtlas {
-    fn glyph_metrics(&self, ch: char, font_size: u16, subpixel_phase: u8) -> GlyphMetrics {
-        let fs = font_size.max(1) as i32;
+/// Metrics and glyphs that follow the font size and are the same for every character, so a test computes its numbers
+/// by hand. As `FontMetrics` it is its own size, set by the last `find_size`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DeterministicAtlas {
+    font_size: u16,
+}
+
+impl DeterministicAtlas {
+    pub(crate) const fn at(font_size: u16) -> Self {
+        Self { font_size }
+    }
+
+    fn calculate_px(&self) -> i32 {
+        i32::from(self.font_size.max(1))
+    }
+}
+
+impl FontMetrics for DeterministicAtlas {
+    type Size = Self;
+
+    fn find_size(&mut self, font_size: u16) -> &mut Self {
+        self.font_size = font_size;
+        self
+    }
+}
+
+impl SizeMetrics for DeterministicAtlas {
+    fn measure_advance_26_6(&mut self, _ch: char) -> i32 {
+        self.calculate_px() * 38
+    }
+
+    fn ascent(&self) -> i32 {
+        (self.calculate_px() * 4) / 5
+    }
+
+    fn line_height(&self) -> i32 {
+        (self.calculate_px() * 5 + 3) / 4
+    }
+}
+
+impl Default for DeterministicFonts {
+    fn default() -> Self {
+        Fonts {
+            metrics: DeterministicAtlas::default(),
+            glyphs: DeterministicAtlas::default(),
+        }
+    }
+}
+
+impl GlyphBitmaps for DeterministicAtlas {
+    fn find_glyph(&mut self, ch: char, font_size: u16, subpixel_phase: u8) -> Option<GlyphBitmap> {
+        let fs = i32::from(font_size.max(1));
         let is_space = ch.is_whitespace();
-        GlyphMetrics {
-            advance_26_6: fs * 38,
+        Some(GlyphBitmap {
             bearing_x: 0,
             bearing_y: ((fs * 4) / 5) as i16,
             width: if is_space {
@@ -72,15 +120,7 @@ impl FontAtlas for DeterministicAtlas {
             },
             height: if is_space { 0 } else { fs as u16 },
             atlas_offset: 64 + ((subpixel_phase as u32) & 3) * 16,
-        }
-    }
-
-    fn line_height(&self, font_size: u16) -> i32 {
-        (font_size.max(1) as i32 * 5 + 3) / 4
-    }
-
-    fn ascent(&self, font_size: u16) -> i32 {
-        (font_size.max(1) as i32 * 4) / 5
+        })
     }
 }
 
@@ -230,14 +270,23 @@ fn measure_text_lines(name: &str, is_selected: bool) {
         element_count: count,
     });
     let viewport = ClipRect::from_viewport(0, 0, 1000, 60_000);
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); 200_000];
     measure(name, "primitive", || {
         let mut emitted = 0;
         for _ in 0..MEASURED_FRAMES {
             solver.forget_solve();
             emitted += solver
-                .solve(viewport, 0, -1, -1, 0, selection, None, &atlas, &mut prims)
+                .solve(
+                    viewport,
+                    0,
+                    -1,
+                    -1,
+                    0,
+                    selection,
+                    None,
+                    &mut DeterministicFonts::default(),
+                    &mut prims,
+                )
                 .emitted_primitives as u64;
         }
         emitted
@@ -257,12 +306,19 @@ fn measure_card_board(board: Style, cards: &str) {
         }
     });
     let elements = solver.elements().len() as u64;
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let mut solve = |solver: &mut LayoutSolver, view_w, scroll_y| {
         let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
         solver.solve(
-            viewport, scroll_y, -1, -1, 0, None, None, &atlas, &mut prims,
+            viewport,
+            scroll_y,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut prims,
         )
     };
     let scrolls = [0, solve(&mut solver, 1000, 0).content_h / 2];
@@ -495,8 +551,17 @@ fn collect_listed_spans(solver: &LayoutSolver, indices: &[usize]) -> Vec<[i32; 3
 
 fn solve_at(solver: &mut LayoutSolver, view_w: i32, scroll_y: i32) {
     let viewport = ClipRect::from_viewport(0, 0, view_w, 300);
-    let atlas = DeterministicAtlas;
-    solver.solve(viewport, scroll_y, -1, -1, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        scroll_y,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
 }
 
 fn solve_painted(
@@ -514,7 +579,7 @@ fn solve_painted(
         pressed_id,
         None,
         None,
-        &DeterministicAtlas,
+        &mut DeterministicFonts::default(),
         &mut prims,
     );
     prims.truncate(solved.emitted_primitives);
@@ -567,7 +632,7 @@ fn find_text_hit(
         mouse_y,
         extends_selection,
         false,
-        &DeterministicAtlas,
+        &mut DeterministicAtlas::default(),
     )?;
     let text = solver.get_element_text(hit.pos.element_index);
     Some((text, hit.pos.byte_offset))
@@ -704,7 +769,6 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         ..Default::default()
     }];
     arena.capture(&mut solver, &valid_rgba, 0).unwrap();
-    let atlas = DeterministicAtlas;
     let stale = GpuPrimitive {
         size: [1.0, 1.0],
         ..GpuPrimitive::default()
@@ -718,12 +782,12 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         0,
         None,
         None,
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut prims,
     );
     assert_eq!(solved.emitted_primitives, 1);
     assert_eq!(prims[0], GpuPrimitive::default());
-    let base = PIXELS.len() as u32;
+    let base = GLYPH_PAGES_BYTES as u32;
     let mut dynamic = [0u8; 64];
     let mut slot = Atlas::new(&mut dynamic, base);
     let dropped = solver.place_images(&mut prims, |pixels| slot.alloc_rgba_aligned(pixels));
@@ -850,7 +914,17 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         "a record with every block, a line gap and offsets at their bounds"
     );
     let viewport = ClipRect::from_viewport(0, 0, 800, 600);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     let rect = solver.get_node_rect(2);
     assert_eq!([rect.x, rect.y, rect.w, rect.h], [-8000, MAX_PX, 120, 68]);
     arena.ext = [0, 0];
@@ -879,7 +953,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         0,
         None,
         None,
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut prims,
     );
     assert_eq!(
@@ -978,11 +1052,20 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
     assert_eq!(solver.find_next_focus(2, false), None);
 
     arena.capture(&mut solver, &page, 0).unwrap();
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let viewport = ClipRect::from_viewport(0, 0, 800, 600);
     assert_eq!(solver.build_focus_ring(4, viewport), None);
-    let solved = solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
+    let solved = solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
     assert_eq!(solved.emitted_primitives, 0);
     let link = solver.get_node_rect(4);
     let ring = solver.build_focus_ring(4, viewport).unwrap();
@@ -1023,10 +1106,19 @@ fn the_focus_ring_keeps_to_the_edges_an_ancestor_cuts() {
         element(4, 3, 0, ROLE_BUTTON, [40, 20]),
     ];
     arena.capture(&mut solver, &page, 0).unwrap();
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let viewport = ClipRect::from_viewport(0, 0, 800, 600);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
     let ring_bounds = |index: usize| {
         let rect = solver.get_node_rect(index);
         ClipRect::from_rect(rect.x - 4, rect.y - 4, rect.w + 8, rect.h + 8)
@@ -1294,8 +1386,17 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
         .unwrap();
     let view_rect = ClipRect::from_viewport(5, 7, 800, 600);
     let solve = |solver: &mut LayoutSolver, scroll_y: i32| {
-        let atlas = DeterministicAtlas;
-        solver.solve(view_rect, scroll_y, -1, -1, 0, None, None, &atlas, &mut []);
+        solver.solve(
+            view_rect,
+            scroll_y,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut [],
+        );
     };
     solve(&mut solver, 9999);
     let mut entries = Vec::new();
@@ -1394,7 +1495,6 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
     ];
     let solved_rect = ClipRect::from_viewport(0, 0, 800, 600);
     let resized_rect = ClipRect::from_viewport(0, 0, 1000, 700);
-    let atlas = DeterministicAtlas;
     for (name, root, wakes) in roots {
         let child = UiElement {
             parent_idx: 0,
@@ -1402,7 +1502,17 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
             ..Default::default()
         };
         arena.capture(&mut solver, &[root, child], 0).unwrap();
-        solver.solve(solved_rect, 0, -1, -1, 0, None, None, &atlas, &mut []);
+        solver.solve(
+            solved_rect,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut [],
+        );
         let mut entries = Vec::new();
         solver.build_watch_entries(&[], &mut entries);
         let sent = entries.clone();
@@ -1415,7 +1525,17 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
         let mut resized = entries.clone();
         let resize_wakes = solver.resize_root_watch(resized_rect, &sent, &mut resized);
         assert_eq!(resize_wakes, wakes, "{name}");
-        solver.solve(resized_rect, 0, -1, -1, 0, None, None, &atlas, &mut []);
+        solver.solve(
+            resized_rect,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut [],
+        );
         assert!(
             !solver.build_watch_entries(&resized, &mut entries),
             "{name}"
@@ -1448,14 +1568,34 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
             ..Default::default()
         };
         arena.capture(&mut solver, &[root, child], 0).unwrap();
-        solver.solve(from, i32::MAX, -1, -1, 0, None, None, &atlas, &mut []);
+        solver.solve(
+            from,
+            i32::MAX,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut [],
+        );
         let mut entries = Vec::new();
         solver.build_watch_entries(&[], &mut entries);
         let sent = entries.clone();
         let mut resized = entries.clone();
         assert!(solver.resize_root_watch(to, &sent, &mut resized), "{name}");
         let scroll_y = sent[0].scroll_y;
-        solver.solve(to, scroll_y, -1, -1, 0, None, None, &atlas, &mut []);
+        solver.solve(
+            to,
+            scroll_y,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut [],
+        );
         assert!(
             !solver.build_watch_entries(&resized, &mut entries),
             "{name}"
@@ -1470,7 +1610,6 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     let mut arena = TestArena::new();
     let layout = arena.layout;
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let viewport = ClipRect::from_viewport(0, 0, 1000, 600);
 
@@ -1494,7 +1633,17 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
         },
     ];
     arena.capture(&mut solver, &wide_text, 0).unwrap();
-    solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
+    solver.solve(
+        viewport,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
     let advance_26_6 = i64::from(FONT_PX_MASK) * 38;
     let expected_w = ((chars as i64) * advance_26_6 + 63) >> 6;
     assert_eq!(prims[1].size[0] as i64, expected_w);
@@ -1513,7 +1662,17 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
         ..Default::default()
     }));
     arena.capture(&mut solver, &wide_row, 0).unwrap();
-    let solved = solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
+    let solved = solver.solve(
+        viewport,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
     assert_eq!(
         solved.emitted_primitives, 2,
         "root and first child visible, the rest culled"
@@ -1540,7 +1699,17 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
         ..Default::default()
     });
     arena.capture(&mut solver, &nested_rows, 0).unwrap();
-    solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
+    solver.solve(
+        viewport,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
     assert_eq!(solver.get_node_rect(0).w, 1000);
 
     let mut shrinking_row = vec![UiElement {
@@ -1559,7 +1728,17 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
         ..Default::default()
     }));
     arena.capture(&mut solver, &shrinking_row, 0).unwrap();
-    solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
+    solver.solve(
+        viewport,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
     let min_w = 2 * i32::from(u16::MAX);
     assert!((1..=100_000).all(|index| solver.get_node_rect(index).w == min_w));
 
@@ -1567,7 +1746,17 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     ui.container(Style::new().masonry().gap(u16::MAX), |ui| {
         ui.element(Style::new().w(u16::MAX).expand_w().h(10));
     });
-    solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
+    solver.solve(
+        viewport,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
     assert_eq!(solver.get_node_rect(1).w, i32::from(u16::MAX));
 
     let least_above_most = Style::new()
@@ -1602,7 +1791,17 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
             ui.element(Style::new().expand_w().expand_h());
         });
     });
-    solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
+    solver.solve(
+        viewport,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
     let least = [2, 3, 4, 7, 9, 11].map(|index| {
         let rect = solver.get_node_rect(index);
         [rect.w, rect.h]
@@ -1614,7 +1813,6 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
 #[test]
 fn a_row_of_permille_children_past_i32_max_gives_every_child_its_share() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().row(), |ui| {
@@ -1623,7 +1821,17 @@ fn a_row_of_permille_children_past_i32_max_gives_every_child_its_share() {
         }
     });
     let viewport = ClipRect::from_viewport(0, 0, 1_000_000, 600);
-    solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
+    solver.solve(
+        viewport,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
     assert!((1..=3_000).all(|index| solver.get_node_rect(index).w == 1_000_000));
     let xs: Vec<i32> = (1..=3_000)
         .map(|index| solver.get_node_rect(index).x)
@@ -1636,7 +1844,6 @@ fn a_row_of_permille_children_past_i32_max_gives_every_child_its_share() {
 fn a_masonry_whose_columns_pass_i32_max_places_its_first_cards_and_stops_the_rest_at_the_edge() {
     let cards = 65_538;
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().masonry().gap(1), |ui| {
@@ -1645,7 +1852,17 @@ fn a_masonry_whose_columns_pass_i32_max_places_its_first_cards_and_stops_the_res
         }
     });
     let viewport = ClipRect::from_viewport(0, 0, 202, 600);
-    let solved = solver.solve(viewport, 0, 0, 0, 0, None, None, &atlas, &mut prims);
+    let solved = solver.solve(
+        viewport,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
     let stride = 101;
     let step = i32::from(u16::MAX) + 1;
     let first_cards = [1, 2, 3, 4].map(|index| {
@@ -1669,7 +1886,6 @@ fn a_masonry_whose_columns_pass_i32_max_places_its_first_cards_and_stops_the_res
 fn pass2_and_pass4_conserve_exact_pixels_across_main_and_cross_axes() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
 
     let elements = [
@@ -1724,7 +1940,7 @@ fn pass2_and_pass4_conserve_exact_pixels_across_main_and_cross_axes() {
         0,
         None,
         None,
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut prims,
     );
 
@@ -1751,7 +1967,6 @@ fn pass2_and_pass4_conserve_exact_pixels_across_main_and_cross_axes() {
 fn zero_guest_cycle_resize_reflows_wrapped_rows_and_text() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
 
     let elements = [
@@ -1809,7 +2024,7 @@ fn zero_guest_cycle_resize_reflows_wrapped_rows_and_text() {
         0,
         None,
         None,
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut prims,
     );
     assert_eq!(
@@ -1828,7 +2043,7 @@ fn zero_guest_cycle_resize_reflows_wrapped_rows_and_text() {
         0,
         None,
         None,
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut prims,
     );
     assert_eq!(
@@ -1847,7 +2062,7 @@ fn zero_guest_cycle_resize_reflows_wrapped_rows_and_text() {
         0,
         None,
         None,
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut prims,
     );
     assert_eq!(prims[1].size, [300.0, 220.0]);
@@ -1859,17 +2074,29 @@ fn zero_guest_cycle_resize_reflows_wrapped_rows_and_text() {
     // Multi-space text wrapping preserves intermediate words ("a b") and re-measures from phase 0,
     // falling back to character-boundary wrapping when a single word exceeds `limit_px`.
     let mut lines = Vec::new();
-    for_each_text_line("a b cdefg", 10, Some(32), true, &atlas, |s, w, off| {
-        lines.push((s, w, off));
-        ControlFlow::Continue(())
-    });
+    for_each_text_line(
+        "a b cdefg",
+        &mut DeterministicAtlas::at(10),
+        Some(32),
+        true,
+        |_, s, w, off| {
+            lines.push((s, w, off));
+            ControlFlow::Continue(())
+        },
+    );
     assert_eq!(lines, vec![("a b", 18, 0), ("cdefg", 30, 4)]);
 
     lines.clear();
-    for_each_text_line("a b cdefg", 10, Some(28), true, &atlas, |s, w, off| {
-        lines.push((s, w, off));
-        ControlFlow::Continue(())
-    });
+    for_each_text_line(
+        "a b cdefg",
+        &mut DeterministicAtlas::at(10),
+        Some(28),
+        true,
+        |_, s, w, off| {
+            lines.push((s, w, off));
+            ControlFlow::Continue(())
+        },
+    );
     assert_eq!(lines, vec![("a b", 18, 0), ("cdef", 24, 4), ("g", 6, 8)]);
 }
 
@@ -1878,7 +2105,6 @@ fn zero_guest_cycle_resize_reflows_wrapped_rows_and_text() {
 fn a_scroll_past_the_end_solves_at_the_end() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     arena
         .capture(&mut solver, &build_card_list(100), 0)
         .unwrap();
@@ -1886,7 +2112,17 @@ fn a_scroll_past_the_end_solves_at_the_end() {
     let mut at_end = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let mut past_end = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let content_h = solver
-        .solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut at_end)
+        .solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut at_end,
+        )
         .content_h;
     assert_eq!(content_h, 8_000);
     let end = solver.solve(
@@ -1897,7 +2133,7 @@ fn a_scroll_past_the_end_solves_at_the_end() {
         0,
         None,
         None,
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut at_end,
     );
     let past = solver.solve(
@@ -1908,7 +2144,7 @@ fn a_scroll_past_the_end_solves_at_the_end() {
         0,
         None,
         None,
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut past_end,
     );
     assert_eq!(end.hot_id, 100);
@@ -1926,7 +2162,6 @@ fn a_scroll_past_the_end_solves_at_the_end() {
 fn ten_thousand_cards_scroll_culling_and_clipped_hit_testing() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let elements = build_card_list(10_000);
 
     arena.capture(&mut solver, &elements, 0).unwrap();
@@ -1941,7 +2176,7 @@ fn ten_thousand_cards_scroll_culling_and_clipped_hit_testing() {
         0,
         None,
         None,
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut prims,
     );
 
@@ -1960,7 +2195,7 @@ fn ten_thousand_cards_scroll_culling_and_clipped_hit_testing() {
         0,
         None,
         None,
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut capped,
     );
     assert_eq!(
@@ -1982,12 +2217,21 @@ fn ten_thousand_cards_scroll_culling_and_clipped_hit_testing() {
 fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     arena
         .capture(&mut solver, &build_card_list(10_000), 0)
         .unwrap();
-    solver.solve(viewport, 400_000, 500, 10, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        400_000,
+        500,
+        10,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     assert_eq!(solver.hit_test_index(500, 10), Some(5001));
     let card = solver.get_node_rect(5001);
     assert_eq!([card.y, card.h], [0, 80]);
@@ -1997,7 +2241,17 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
     );
     solver.forget_solve();
     assert_eq!(solver.hit_test_index(500, 10), None);
-    solver.solve(viewport, 400_000, 500, 10, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        400_000,
+        500,
+        10,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     solver.swap_frame(&mut CapturedFrame::default());
     assert_eq!(solver.hit_test_index(500, 10), None);
 
@@ -2006,7 +2260,17 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
         ui.element(Style::new().w(100).h(50));
     });
     assert_eq!(solver.hit_test_index(50, 30), None);
-    solver.solve(viewport, 0, 50, 30, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        0,
+        50,
+        30,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     assert_eq!(solver.hit_test(50, 30), 0);
     assert_eq!(solver.hit_test_index(50, 30), Some(1));
 }
@@ -2015,14 +2279,23 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
 #[test]
 fn a_short_tree_reports_its_own_height_while_its_root_stretches_to_the_viewport() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col().pad(10).gap(4), |ui| {
         ui.element(Style::new().w(100).h(50));
         ui.element(Style::new().w(100).h(50));
     });
-    let short = solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    let short = solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     assert_eq!(short.content_h, 124);
     assert_eq!(solver.get_node_rect(0).h, 800);
 }
@@ -2031,7 +2304,6 @@ fn a_short_tree_reports_its_own_height_while_its_root_stretches_to_the_viewport(
 #[test]
 fn expanding_children_share_the_final_height_of_their_parent_down_the_tree() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let viewport = ClipRect::from_viewport(0, 0, 400, 500);
     let node = |height| Style::new().w(10).h(height);
     for _ in 0..2 {
@@ -2049,7 +2321,17 @@ fn expanding_children_share_the_final_height_of_their_parent_down_the_tree() {
                 ui.element(node(20));
             });
         });
-        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+        solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut [],
+        );
         let spans: Vec<[i32; 2]> = (1..9)
             .map(|index| {
                 let rect = solver.get_node_rect(index);
@@ -2075,7 +2357,6 @@ fn expanding_children_share_the_final_height_of_their_parent_down_the_tree() {
 #[test]
 fn an_expanding_wrap_text_and_wrap_row_share_the_free_width_of_a_row_and_break_into_lines() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let message = "word ".repeat(40);
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().row().w(400).pad(8).gap(8), |ui| {
@@ -2089,11 +2370,21 @@ fn an_expanding_wrap_text_and_wrap_row_share_the_free_width_of_a_row_and_break_i
         ui.element(Style::new().w(80).h(24));
     });
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     let row = solver.get_node_rect(0);
     let [icon, text, cards, button] = [1, 2, 3, 8].map(|index| solver.get_node_rect(index));
     assert_eq!(icon.w + text.w + cards.w + button.w + 3 * 8 + 2 * 8, row.w);
-    assert!(text.h > atlas.line_height(14));
+    assert!(text.h > DeterministicAtlas::at(14).line_height());
     assert!(cards.h > 10);
     assert!(button.x + button.w <= row.x + row.w - 8);
 }
@@ -2101,7 +2392,6 @@ fn an_expanding_wrap_text_and_wrap_row_share_the_free_width_of_a_row_and_break_i
 #[test]
 fn a_child_wider_than_its_parent_stops_at_the_parent_unless_it_sets_a_width_or_holds_pixels() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let paragraph = "word ".repeat(200);
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
@@ -2120,18 +2410,30 @@ fn a_child_wider_than_its_parent_stops_at_the_parent_unless_it_sets_a_width_or_h
         });
     });
     let viewport = ClipRect::from_viewport(0, 0, 500, 800);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     let [section, filling, hugging, sized, frame, pixels] =
         [1, 3, 4, 6, 8, 9].map(|index| solver.get_node_rect(index));
     assert_eq!([section.w, filling.w, hugging.w], [500, 500, 500]);
-    assert!(filling.h > atlas.line_height(14) && hugging.h > atlas.line_height(14));
+    assert!(
+        filling.h > DeterministicAtlas::at(14).line_height()
+            && hugging.h > DeterministicAtlas::at(14).line_height()
+    );
     assert_eq!([sized.w, frame.w, pixels.w], [300, 100, 160]);
 }
 
 #[test]
 fn a_row_without_a_width_gives_each_expanding_child_room_for_the_widest_one() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().row().pad(4).gap(8), |ui| {
@@ -2143,7 +2445,17 @@ fn a_row_without_a_width_gives_each_expanding_child_room_for_the_widest_one() {
         });
     });
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     let [row, wide, wide_content, narrow, narrow_content] =
         [1, 2, 3, 4, 5].map(|index| solver.get_node_rect(index));
     assert_eq!(wide.w + narrow.w + 8 + 2 * 4, row.w);
@@ -2154,7 +2466,6 @@ fn a_row_without_a_width_gives_each_expanding_child_room_for_the_widest_one() {
 #[test]
 fn a_row_hands_its_permille_children_their_shares_before_its_expanding_children_take_the_rest() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let row = Style::new().row().w(1003 + 2 * 4).pad(4);
     let share = |permille| Style::new().w_permille(permille).h(10);
     let expanding = Style::new().expand_w().h(10);
@@ -2179,7 +2490,17 @@ fn a_row_hands_its_permille_children_their_shares_before_its_expanding_children_
         });
     });
     let viewport = ClipRect::from_viewport(0, 0, 1200, 800);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     let widths = [2, 3, 5, 6, 7, 9, 10, 11, 13].map(|index| solver.get_node_rect(index).w);
     assert_eq!(widths, [300, 696, 333, 334, 322, 333, 334, 336, 1003]);
 }
@@ -2189,7 +2510,6 @@ fn a_row_hands_its_permille_children_their_shares_before_its_expanding_children_
 fn a_permille_child_takes_its_share_of_the_inner_width_of_any_other_parent_and_the_root_of_the_viewport()
  {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let share = |permille| Style::new().w_permille(permille).h(10);
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col().w_permille(750), |ui| {
@@ -2209,7 +2529,17 @@ fn a_permille_child_takes_its_share_of_the_inner_width_of_any_other_parent_and_t
         });
     });
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     let widths = [0, 2, 4, 6, 7, 10].map(|index| solver.get_node_rect(index).w);
     assert_eq!(widths, [750, 100, 201, 403, 403, 200]);
 }
@@ -2218,7 +2548,6 @@ fn a_permille_child_takes_its_share_of_the_inner_width_of_any_other_parent_and_t
 #[test]
 fn a_permille_child_of_a_row_follows_its_row_and_keeps_no_width_of_an_earlier_solve() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let build_row = |solver: &mut LayoutSolver, permille| {
         let mut ui = solver.begin_host_frame(0, 0);
         ui.container(Style::new().row(), |ui| {
@@ -2228,7 +2557,17 @@ fn a_permille_child_of_a_row_follows_its_row_and_keeps_no_width_of_an_earlier_so
     };
     let solve_share = |solver: &mut LayoutSolver, view_w| {
         let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
-        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+        solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut [],
+        );
         solver.get_node_rect(1).w
     };
     build_row(&mut solver, 500);
@@ -2242,7 +2581,6 @@ fn a_permille_child_of_a_row_follows_its_row_and_keeps_no_width_of_an_earlier_so
 #[test]
 fn an_element_with_the_permille_and_the_expand_flag_is_a_permille_child_of_its_row() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let fit = Style::new().w(100).h(10);
     let both = Style::new().w_permille(250).expand_w().h(10);
     let mut ui = solver.begin_host_frame(0, 0);
@@ -2258,7 +2596,17 @@ fn an_element_with_the_permille_and_the_expand_flag_is_a_permille_child_of_its_r
         });
     });
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     let spans = [2, 3, 4, 6, 7].map(|index| {
         let rect = solver.get_node_rect(index);
         [rect.x, rect.w]
@@ -2273,7 +2621,6 @@ fn an_element_with_the_permille_and_the_expand_flag_is_a_permille_child_of_its_r
 #[test]
 fn a_paragraph_beside_a_button_in_a_narrow_row_wraps_and_leaves_the_button_whole() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().row().gap(8), |ui| {
@@ -2283,7 +2630,17 @@ fn a_paragraph_beside_a_button_in_a_narrow_row_wraps_and_leaves_the_button_whole
     });
     let mut solve_row = |view_w| {
         let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
-        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+        solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut [],
+        );
         [1, 2, 3].map(|index| solver.get_node_rect(index))
     };
     let wide = solve_row(1000);
@@ -2298,7 +2655,6 @@ fn a_paragraph_beside_a_button_in_a_narrow_row_wraps_and_leaves_the_button_whole
 #[test]
 fn a_row_in_deficit_shrinks_each_fit_child_in_proportion_to_its_room_above_its_minimum() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let wrap = Style::new().wrap().font(10);
     let long = "word ".repeat(10);
     let short = "word ".repeat(4);
@@ -2340,7 +2696,17 @@ fn a_row_in_deficit_shrinks_each_fit_child_in_proportion_to_its_room_above_its_m
         });
     });
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     let widths = [2, 6, 7, 10, 11, 14, 15, 17, 20, 21, 23, 24, 25]
         .map(|index| solver.get_node_rect(index).w);
     assert_eq!(
@@ -2354,7 +2720,6 @@ fn a_row_in_deficit_shrinks_each_fit_child_in_proportion_to_its_room_above_its_m
 #[test]
 fn a_row_in_deficit_keeps_no_width_and_no_minimum_of_an_earlier_frame() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     let wrapping = ([Style::new().wrap(); 2], [46, 46]);
     let fixed = ([Style::new().w(70), Style::new().w(50)], [70, 50]);
@@ -2367,7 +2732,17 @@ fn a_row_in_deficit_keeps_no_width_and_no_minimum_of_an_earlier_frame() {
                 }
             });
         });
-        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+        solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut [],
+        );
         assert_eq!([2, 3].map(|index| solver.get_node_rect(index).w), widths);
     }
 }
@@ -2417,7 +2792,6 @@ fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and
         .map(|text| text.chars().filter(|ch| !ch.is_whitespace()).count())
         .sum();
 
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 400, 300),
@@ -2427,7 +2801,7 @@ fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and
         0,
         None,
         None,
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut prims,
     );
     assert_eq!(solved.emitted_primitives, 2 + glyphs);
@@ -2474,7 +2848,6 @@ fn overlays_leave_the_flow_untouched_and_land_at_the_inner_origin_the_center_and
         );
     });
 
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 400, 300),
@@ -2484,7 +2857,7 @@ fn overlays_leave_the_flow_untouched_and_land_at_the_inner_origin_the_center_and
         0,
         None,
         None,
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut prims,
     );
     assert_eq!(solved.emitted_primitives, 7);
@@ -2516,7 +2889,6 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
             ui.element(Style::new().w(100).h(height));
         }
     });
-    let atlas = DeterministicAtlas;
     let viewport = |width| ClipRect::from_viewport(0, 0, width, 400);
     let read_positions = |solver: &LayoutSolver| {
         [1, 2, 3, 4].map(|index| {
@@ -2525,20 +2897,50 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
         })
     };
 
-    let solved = solver.solve(viewport(220), 0, -1, -1, 0, None, None, &atlas, &mut []);
+    let solved = solver.solve(
+        viewport(220),
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     assert_eq!(solved.content_h, 170);
     assert_eq!(
         read_positions(&solver),
         [[5, 5], [115, 5], [115, 75], [5, 115]]
     );
-    let solved = solver.solve(viewport(330), 0, -1, -1, 0, None, None, &atlas, &mut []);
+    let solved = solver.solve(
+        viewport(330),
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     assert_eq!(solved.content_h, 130);
     assert_eq!(
         read_positions(&solver),
         [[5, 5], [115, 5], [225, 5], [115, 75]]
     );
     let wide = viewport(600);
-    solver.solve(wide, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        wide,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     let [first, .., last] = [1, 2, 3, 4].map(|index| solver.get_node_rect(index));
     assert!(read_positions(&solver).iter().all(|&[_, y]| y == 5));
     assert!((first.x - 5).abs_diff(600 - 5 - (last.x + last.w)) <= 1);
@@ -2548,7 +2950,6 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
 #[test]
 fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_their_text_again() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let card = Style::new().col().w(100).expand_w();
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
@@ -2564,7 +2965,17 @@ fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_
     });
     let mut solve_at = |view_w| {
         let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
-        let solved = solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+        let solved = solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut [],
+        );
         let cards = [2, 4, 5, 6].map(|index| {
             let rect = solver.get_node_rect(index);
             [rect.x, rect.w]
@@ -2583,7 +2994,6 @@ fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_
 #[test]
 fn a_fluid_masonry_stops_at_sixteen_columns_and_only_a_masonry_child_with_a_width_takes_a_column() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let fluid = Style::new().w(20).expand_w().h(10);
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
@@ -2603,7 +3013,17 @@ fn a_fluid_masonry_stops_at_sixteen_columns_and_only_a_masonry_child_with_a_widt
         }
     });
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     let rect = |index| solver.get_node_rect(index);
     assert!((2..19).all(|index| rect(index).w == 58));
     assert_eq!([rect(17).x, rect(18).x, rect(18).y], [930, 0, 14]);
@@ -2615,7 +3035,6 @@ fn a_fluid_masonry_stops_at_sixteen_columns_and_only_a_masonry_child_with_a_widt
 #[test]
 fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_glyphs() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let style = Style::new().font(10).text_color(HOST_TEXT_COLOR);
     let mut ui = solver.begin_host_frame(0, 0);
@@ -2629,10 +3048,26 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
         ui.element(Style::new().overlay().w(36).h(100));
     });
     let viewport = ClipRect::from_viewport(0, 0, 200, 200);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
     let hit = |x, y, extends_selection| {
         let pos = solver
-            .hit_test_text_pos(x, y, extends_selection, false, &atlas)?
+            .hit_test_text_pos(
+                x,
+                y,
+                extends_selection,
+                false,
+                &mut DeterministicAtlas::default(),
+            )?
             .pos;
         Some([pos.element_index, pos.byte_offset])
     };
@@ -2669,7 +3104,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
         0,
         Some(selection),
         None,
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut prims,
     );
     let boxes: Vec<usize> = (0..solved.emitted_primitives)
@@ -2710,7 +3145,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
         0,
         Some(stale),
         None,
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut prims,
     );
     assert!(
@@ -2730,7 +3165,6 @@ fn a_press_on_an_icon_starts_no_selection() {
         .map(String::from)
         .collect();
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
@@ -2739,10 +3173,26 @@ fn a_press_on_an_icon_starts_no_selection() {
         }
     });
     let viewport = ClipRect::from_viewport(0, 0, 200, 200);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
     for index in 1..=icons.len() {
         let rect = solver.get_node_rect(index);
-        let hit = solver.hit_test_text_pos(rect.x + 1, rect.y + 1, false, false, &atlas);
+        let hit = solver.hit_test_text_pos(
+            rect.x + 1,
+            rect.y + 1,
+            false,
+            false,
+            &mut DeterministicAtlas::default(),
+        );
         assert!(
             hit.is_none(),
             "the icon of element {index} starts a selection"
@@ -2842,7 +3292,6 @@ fn a_text_hit_resolves_inside_the_box_under_the_pointer() {
 fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padding() {
     let long_text = "0123456789".repeat(20);
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let mut ui = solver.begin_host_frame(0, 0);
     let field = ui.style_text_field(FIELD);
@@ -2872,13 +3321,13 @@ fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padd
         0,
         None,
         Some(focus),
-        &atlas,
+        &mut DeterministicFonts::default(),
         &mut prims,
     );
     let [label, field, button, empty] = [2, 3, 4, 5].map(|index| solver.get_node_rect(index));
     assert_eq!(label.w + field.w + button.w + 2 * 8, 300);
     let [top, _, bottom, _] = solver.elements()[5].padding.map(i32::from);
-    let line_h = atlas.line_height(solver.elements()[5].font_size);
+    let line_h = DeterministicAtlas::at(solver.elements()[5].font_size).line_height();
     assert_eq!(empty.h, top + line_h + bottom);
 
     let [top, right, bottom, left] = solver.elements()[3].padding.map(i32::from);
@@ -2907,7 +3356,17 @@ fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padd
         FIELD
     );
     let scroll = solver.get_field_scroll();
-    solver.solve(viewport, 0, -1, -1, 0, None, Some(focus), &atlas, &mut []);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        Some(focus),
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     assert_eq!(solver.get_field_scroll(), scroll);
 }
 
@@ -2953,10 +3412,19 @@ fn a_progress_bar_always_writes_its_fill_and_draws_it_only_past_zero_width() {
         let mut ui = solver.begin_host_frame(0, 0);
         ui.progress_bar(permille, Tone::Success);
         assert_eq!(ui.element_count(), 2);
-        let atlas = DeterministicAtlas;
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-        let solved = solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
+        let solved = solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut prims,
+        );
         assert_eq!(solved.emitted_primitives, drawn, "permille {permille}");
     }
 }
@@ -3047,9 +3515,16 @@ fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_a
     let found = points.map(|[mouse_x, mouse_y]| {
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let viewport = ClipRect::from_viewport(0, 0, 400, 300);
-        let atlas = DeterministicAtlas;
         let solved = solver.solve(
-            viewport, 0, mouse_x, mouse_y, 0, None, None, &atlas, &mut prims,
+            viewport,
+            0,
+            mouse_x,
+            mouse_y,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut prims,
         );
         solved.is_hot_pressable
     });
@@ -3350,9 +3825,16 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
     let mut solve_at = |[mouse_x, mouse_y]: [i32; 2]| {
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let viewport = ClipRect::from_viewport(0, 0, 400, 300);
-        let atlas = DeterministicAtlas;
         let solved = solver.solve(
-            viewport, 0, mouse_x, mouse_y, 0, None, None, &atlas, &mut prims,
+            viewport,
+            0,
+            mouse_x,
+            mouse_y,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut prims,
         );
         let boxes = collect_boxes(&prims[..solved.emitted_primitives]);
         (boxes, solved.is_hot_pressable)
@@ -3400,11 +3882,20 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
             fade(theme.text_muted),
         ]
     );
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     for view_w in [400, 280] {
         let viewport = ClipRect::from_viewport(0, 0, view_w, 200);
-        let solved = solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
+        let solved = solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut prims,
+        );
         let box_size = i32::from(CHECKBOX_SIZE);
         let bare_rect = solver.get_node_rect(bare);
         assert_eq!([bare_rect.w, bare_rect.h], [box_size, box_size]);
@@ -3423,7 +3914,17 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
         assert_eq!(solved.emitted_primitives, 13);
     }
     let tight = ClipRect::from_viewport(0, 0, 40, 200);
-    solver.solve(tight, 0, -1, -1, 0, None, None, &atlas, &mut prims);
+    solver.solve(
+        tight,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
     assert_eq!(solver.get_node_rect(spacer_index).w, 0);
 }
 
@@ -3606,11 +4107,20 @@ fn a_frame_whose_records_hold_only_bounds_builds_no_owners_table() {
 #[test]
 fn an_element_takes_its_width_inside_its_bounds_and_its_least_wins_over_its_most_and_its_parent() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col().max_w(600), write_widths_with_no_sharing);
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     let widths: [i32; 10] = array::from_fn(|index| solver.get_node_rect(index).w);
     assert_eq!(widths, [600, 200, 150, 50, 150, 500, 320, 300, 100, 180]);
 }
@@ -3619,11 +4129,20 @@ fn an_element_takes_its_width_inside_its_bounds_and_its_least_wins_over_its_most
 #[test]
 fn a_row_hands_its_free_width_to_its_expanding_children_up_to_their_caps_exact_to_the_pixel() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), write_rows_that_share_up_to_caps);
     let viewport = ClipRect::from_viewport(0, 0, 2100, 800);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     let spans = [2, 3, 4, 6, 7, 8, 10, 11, 13, 14, 16, 17, 18, 20, 22].map(|index| {
         let rect = solver.get_node_rect(index);
         [rect.x, rect.w]
@@ -3650,11 +4169,20 @@ fn a_row_hands_its_free_width_to_its_expanding_children_up_to_their_caps_exact_t
 #[test]
 fn a_child_with_a_least_width_keeps_it_in_a_row_in_deficit_while_its_siblings_shrink() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), write_row_in_deficit_with_a_least_width);
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     let widths = [2, 3, 4].map(|index| solver.get_node_rect(index).w);
     assert_eq!(widths, [120, 70, 60]);
 }
@@ -3663,11 +4191,20 @@ fn a_child_with_a_least_width_keeps_it_in_a_row_in_deficit_while_its_siblings_sh
 #[test]
 fn heights_stay_inside_their_bounds_and_a_column_shares_its_free_height_up_to_the_caps() {
     let mut solver = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col().max_h(500), write_heights_with_bounds);
     let viewport = ClipRect::from_viewport(0, 0, 400, 600);
-    let solved = solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    let solved = solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     assert_eq!(solved.content_h, 361);
     let spans = [0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14].map(|index| {
         let rect = solver.get_node_rect(index);
@@ -3692,10 +4229,19 @@ fn heights_stay_inside_their_bounds_and_a_column_shares_its_free_height_up_to_th
 // Catches a fluid masonry card that finds its column from its `width` field and skips its `min_w`, so a card with only a least width spans the whole masonry.
 #[test]
 fn fluid_masonry_cards_with_a_least_width_land_where_cards_of_that_width_land() {
-    let atlas = DeterministicAtlas;
     let viewport = ClipRect::from_viewport(0, 0, 700, 800);
     let collect_cards = |solver: &mut LayoutSolver| {
-        solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+        solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut [],
+        );
         (2..7)
             .map(|index| solver.get_node_rect(index))
             .collect::<Vec<_>>()
@@ -3731,11 +4277,20 @@ fn a_frame_with_bounds_solved_after_another_frame_lays_out_like_a_new_solver() {
             write_wrap_row_of_every_kind(ui, Style::new().row().wrap().expand_w().gap(10));
         });
     };
-    let atlas = DeterministicAtlas;
     let mut kept = LayoutSolver::new();
     build_layout_tour(&mut kept);
     let tour_view = ClipRect::from_viewport(0, 0, 640, 200);
-    kept.solve(tour_view, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    kept.solve(
+        tour_view,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     build_bounded_tour(&mut kept);
     for view_w in [2100, 900, 2100] {
         let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
@@ -3745,7 +4300,17 @@ fn a_frame_with_bounds_solved_after_another_frame_lays_out_like_a_new_solver() {
             PRIMITIVE_CAPACITY,
             NO_POINTER,
             |solver, [mouse_x, mouse_y], prims| {
-                solver.solve(viewport, 0, mouse_x, mouse_y, 0, None, None, &atlas, prims)
+                solver.solve(
+                    viewport,
+                    0,
+                    mouse_x,
+                    mouse_y,
+                    0,
+                    None,
+                    None,
+                    &mut DeterministicFonts::default(),
+                    prims,
+                )
             },
         );
     }
@@ -3798,7 +4363,7 @@ fn pass0_sets_the_sized_bit_from_the_record() {
         0,
         None,
         None,
-        &DeterministicAtlas,
+        &mut DeterministicFonts::default(),
         &mut [],
     );
     let [paint_only, sized] = [2, 3].map(|index| solver.get_node_rect(index));
@@ -3892,7 +4457,7 @@ fn the_expanding_children_of_a_wrap_row_break_lines_at_their_widths_and_fill_eac
         0,
         None,
         None,
-        &DeterministicAtlas,
+        &mut DeterministicFonts::default(),
         &mut [],
     );
     let pixels_left_on_the_first = [[0, 0, 127], [137, 0, 127], [274, 0, 126]];
@@ -3936,7 +4501,7 @@ fn capped_children_of_a_wrap_row_share_each_line_up_to_their_caps_and_a_lone_one
             0,
             None,
             None,
-            &DeterministicAtlas,
+            &mut DeterministicFonts::default(),
             &mut [],
         );
         assert_eq!(collect_spans(&solver, 1..4), expected, "row of {view_w}");
@@ -3993,7 +4558,7 @@ fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
         0,
         None,
         None,
-        &DeterministicAtlas,
+        &mut DeterministicFonts::default(),
         &mut [],
     );
     let wrap_row_beside_its_sibling = collect_spans(&solver, 18..20);
@@ -4053,7 +4618,7 @@ fn a_child_of_a_wrap_row_that_expands_in_height_fills_its_line_inside_its_bounds
         0,
         None,
         None,
-        &DeterministicAtlas,
+        &mut DeterministicFonts::default(),
         &mut [],
     );
     let spans = (1..15)
@@ -4095,7 +4660,7 @@ fn each_line_of_a_wrap_row_with_an_uncapped_expanding_child_ends_at_its_edge_at_
             0,
             None,
             None,
-            &DeterministicAtlas,
+            &mut DeterministicFonts::default(),
             &mut [],
         );
         let mut lines: Vec<Vec<usize>> = Vec::new();
@@ -4310,9 +4875,13 @@ fn a_text_at_the_end_lies_against_the_end_and_a_spread_text_stays_at_the_start()
     solve_at(&mut solver, 300, 0);
     let starts = [1, 2].map(|index| {
         let mut start = None;
-        solver.for_each_visible_element_line(index, &DeterministicAtlas, |line| {
-            start = Some([line.start_x, line.top_y]);
-        });
+        solver.for_each_visible_element_line(
+            index,
+            &mut DeterministicAtlas::default(),
+            |_, line| {
+                start = Some([line.start_x, line.top_y]);
+            },
+        );
         start
     });
     assert_eq!(starts, [Some([176, 27]), Some([0, 40])]);
@@ -4471,7 +5040,6 @@ fn is_hovered_reads_every_hover_id_and_asks_for_the_wake() {
 fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
     let mut kept = LayoutSolver::new();
     build_layout_tour(&mut kept);
-    let atlas = DeterministicAtlas;
     let wide = ClipRect::from_viewport(0, 0, 640, 200);
     let narrow = ClipRect::from_viewport(0, 0, 280, 200);
     let short = ClipRect::from_viewport(0, 0, 280, 150);
@@ -4480,7 +5048,17 @@ fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
     let other_pointer = [60, 110];
     let mut probe = LayoutSolver::new();
     build_layout_tour(&mut probe);
-    probe.solve(wide, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    probe.solve(
+        wide,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     let on_button = calculate_center(&probe, find_element(&probe, CARD_BUTTON));
     let on_card = calculate_center(&probe, find_element(&probe, CARD));
     let on_card = [
@@ -4537,7 +5115,7 @@ fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
                     pressed_id,
                     selection,
                     focused_field,
-                    &atlas,
+                    &mut DeterministicFonts::default(),
                     prims,
                 )
             },
@@ -4596,10 +5174,19 @@ fn a_frame_that_replaces_one_with_as_many_elements_lays_out_like_it_does_in_a_ne
     ];
     let mut arena = TestArena::new();
     let mut kept = LayoutSolver::new();
-    let atlas = DeterministicAtlas;
     let viewport = ClipRect::from_viewport(0, 0, 400, 300);
     arena.capture(&mut kept, &row_frame, 0).unwrap();
-    kept.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut []);
+    kept.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut [],
+    );
     arena.capture(&mut kept, &column_frame, 0).unwrap();
     assert_solves_like_a_new_solver(
         &mut kept,
@@ -4607,7 +5194,17 @@ fn a_frame_that_replaces_one_with_as_many_elements_lays_out_like_it_does_in_a_ne
         PRIMITIVE_CAPACITY,
         [-1, -1],
         |solver, [mouse_x, mouse_y], prims| {
-            solver.solve(viewport, 0, mouse_x, mouse_y, 0, None, None, &atlas, prims)
+            solver.solve(
+                viewport,
+                0,
+                mouse_x,
+                mouse_y,
+                0,
+                None,
+                None,
+                &mut DeterministicFonts::default(),
+                prims,
+            )
         },
     );
 }
@@ -4626,7 +5223,6 @@ fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
             });
         });
     };
-    let atlas = DeterministicAtlas;
     let viewport = ClipRect::from_viewport(0, 0, 400, 300);
     let focus_at = |caret| FocusedField {
         id: FIELD,
@@ -4647,7 +5243,17 @@ fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
             |solver, [mouse_x, mouse_y], prims| {
                 solver.set_preedit(preedit);
                 let focus = Some(focus_at(3));
-                solver.solve(viewport, 0, mouse_x, mouse_y, 0, None, focus, &atlas, prims)
+                solver.solve(
+                    viewport,
+                    0,
+                    mouse_x,
+                    mouse_y,
+                    0,
+                    None,
+                    focus,
+                    &mut DeterministicFonts::default(),
+                    prims,
+                )
             },
         );
     }
@@ -4658,7 +5264,17 @@ fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
         build_field_row(&mut solver, text);
         solver.set_preedit(preedit);
         let focus = Some(focus_at(text.len()));
-        solver.solve(viewport, 0, -1, -1, 0, None, focus, &atlas, &mut prims);
+        solver.solve(
+            viewport,
+            0,
+            -1,
+            -1,
+            0,
+            None,
+            focus,
+            &mut DeterministicFonts::default(),
+            &mut prims,
+        );
         solver.get_node_rect(2).w
     };
     assert_eq!(solve_field_w("", "xyz"), solve_field_w("xyz", ""));
@@ -4699,7 +5315,6 @@ fn measure_layout_solve_on_ten_thousand_cards() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
     arena.capture(&mut solver, &elements, 0).unwrap();
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     measure("layout Passes 1..4, 10,000 cards", "element", || {
         for _ in 0..MEASURED_FRAMES {
@@ -4712,7 +5327,7 @@ fn measure_layout_solve_on_ten_thousand_cards() {
                 0,
                 None,
                 None,
-                &atlas,
+                &mut DeterministicFonts::default(),
                 &mut prims,
             );
         }
@@ -4751,10 +5366,19 @@ fn measure_layout_solve_on_ten_thousand_fluid_cards_with_a_baked_max_w() {
         }
     });
     let elements = solver.elements().len() as u64;
-    let atlas = DeterministicAtlas;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
+    solver.solve(
+        viewport,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
     let on_card = calculate_center(&solver, 1);
     let pointers = [
         ("pointer outside", NO_POINTER),
@@ -4767,7 +5391,15 @@ fn measure_layout_solve_on_ten_thousand_fluid_cards_with_a_baked_max_w() {
             for _ in 0..MEASURED_FRAMES {
                 solver.forget_solve();
                 solver.solve(
-                    viewport, 0, mouse_x, mouse_y, 0, None, None, &atlas, &mut prims,
+                    viewport,
+                    0,
+                    mouse_x,
+                    mouse_y,
+                    0,
+                    None,
+                    None,
+                    &mut DeterministicFonts::default(),
+                    &mut prims,
                 );
             }
             MEASURED_FRAMES * elements

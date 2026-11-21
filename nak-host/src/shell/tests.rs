@@ -8,9 +8,9 @@ use super::ui::{
     BAR_PADDING_X, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX, VIEW_BAR,
 };
 use super::*;
-use crate::atlas::PIXELS;
 use crate::data_dir::tests::TempDir;
 use crate::fetch::{FetchedBody, LoadError, LoadTimings};
+use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts, TextMetrics};
 use crate::input_region::HostEnvironment;
 use crate::layout::{NodeRect, TEXT_INPUT_LEAF, measure_text_width};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
@@ -74,6 +74,7 @@ const SMOOTH_SCROLL: ScrollPreferences = ScrollPreferences {
 };
 const GLIDE_FRAME: Duration = Duration::from_micros(16_667);
 const GLIDE_REFRESH_RATES: [u32; 3] = [60, 144, 240];
+const SMALL_GLYPH_PAGE_BYTES: u32 = 4096;
 
 // Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
 #[test]
@@ -169,18 +170,23 @@ fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_
     shell.render_opening_frame(1280, 800);
     let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
     let mut primitives = vec![GpuPrimitive::default(); ring_primitives];
+    let mut glyph_pages = vec![0u8; GLYPH_PAGES_BYTES];
     let mut atlas = vec![0u8; 4096];
-    let atlas_dynamic_base = PIXELS.len().next_multiple_of(4) as u32;
+    let atlas_dynamic_base = GLYPH_PAGES_BYTES as u32;
     for _ in 0..3 {
         shell.apply_shell_action(NEW_VIEW, 1280, 800);
     }
+    let mut frame = 0;
     let mut draw = |shell: &mut Shell| {
+        frame += 1;
         let mut slot = FrameSlot {
             primitives: &mut primitives,
+            glyph_pages: &mut glyph_pages,
             atlas_dynamic: &mut atlas,
             atlas_dynamic_base,
             viewport_w: 1280,
             viewport_h: 800,
+            frame,
         };
         shell.render_frame(&mut slot)
     };
@@ -192,7 +198,8 @@ fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_
     let mut view_primitives = 0;
     for (index, rect) in rects.iter().enumerate() {
         let mut scratch = vec![GpuPrimitive::default(); 1024];
-        let solved = shell.get_view_mut(index).solve(*rect, -1, -1, &mut scratch);
+        let (view, fonts) = shell.get_view_with_fonts(index);
+        let solved = view.solve(*rect, -1, -1, fonts, &mut scratch);
         assert!(solved.emitted_primitives > 0);
         let pane = &primitives[view_primitives..view_primitives + solved.emitted_primitives];
         assert!(
@@ -338,13 +345,16 @@ fn leaving_the_window_from_an_inspected_pane_draws_a_frame() {
     shell.apply_shell_action(DevToolsTab::Elements.get_id(), 1280, 800);
     let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
     let mut primitives = vec![GpuPrimitive::default(); ring_primitives];
+    let mut glyph_pages = vec![0u8; GLYPH_PAGES_BYTES];
     let mut atlas = vec![0u8; 4096];
     let mut slot = FrameSlot {
         primitives: &mut primitives,
+        glyph_pages: &mut glyph_pages,
         atlas_dynamic: &mut atlas,
-        atlas_dynamic_base: PIXELS.len().next_multiple_of(4) as u32,
+        atlas_dynamic_base: GLYPH_PAGES_BYTES as u32,
         viewport_w: 1280,
         viewport_h: 800,
+        frame: 1,
     };
     shell.render_frame(&mut slot);
     shell.record_pointer(PhysicalPosition::new(200.0, 700.0));
@@ -536,13 +546,16 @@ fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() 
     shell.apply_shell_action(DEVTOOLS, 1280, 800);
     let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
     let mut primitives = vec![GpuPrimitive::default(); ring_primitives];
+    let mut glyph_pages = vec![0u8; GLYPH_PAGES_BYTES];
     let mut atlas = vec![0u8; 4096];
     let mut slot = FrameSlot {
         primitives: &mut primitives,
+        glyph_pages: &mut glyph_pages,
         atlas_dynamic: &mut atlas,
-        atlas_dynamic_base: PIXELS.len().next_multiple_of(4) as u32,
+        atlas_dynamic_base: GLYPH_PAGES_BYTES as u32,
         viewport_w: 1280,
         viewport_h: 800,
+        frame: 1,
     };
     shell.render_frame(&mut slot);
     let find_text_rect = |solver: &LayoutSolver, after: usize| {
@@ -658,7 +671,7 @@ fn double_and_triple_clicks_select_a_word_and_a_line_and_a_drag_extends_by_words
     let font_size = solver.elements()[index].font_size;
     let x_before = |pattern: &str| {
         let byte = text.find(pattern).unwrap();
-        rect.x + measure_text_width(&BakedAtlas, &text[..byte], font_size)
+        rect.x + measure_text_width(&mut TextMetrics::new(), &text[..byte], font_size)
     };
     let on_period = x_before("com/") - 1;
     let on_project = x_before("roject") + 1;
@@ -706,7 +719,7 @@ fn the_address_selects_by_word_and_line_and_a_drag_or_a_shift_press_extends_by_w
     let rect = solver.get_node_rect(index.unwrap());
     let x_before = |pattern: &str| {
         let before = &text[..text.find(pattern).unwrap()];
-        let width = measure_text_width(&BakedAtlas, before, element.font_size);
+        let width = measure_text_width(&mut TextMetrics::new(), before, element.font_size);
         rect.x + i32::from(element.padding[3]) + width
     };
     let on_about = x_before(":") - 1;
@@ -4072,7 +4085,7 @@ fn a_split_tab_lists_every_view_inside_its_label_with_the_dot_of_the_least_trust
         title.starts_with("(2) verified_") && title.ends_with(".."),
         "{title}"
     );
-    let title_w = measure_text_width(&BakedAtlas, title, TAB_FONT_SIZE);
+    let title_w = measure_text_width(&mut TextMetrics::new(), title, TAB_FONT_SIZE);
     assert!(
         title_w <= i32::from(elements[tab_index + 2].width),
         "{title_w}"
@@ -4418,9 +4431,45 @@ impl Drop for GuestFiles {
     }
 }
 
+// Catches glyphs left out of a full atlas with no redraw after the frame, which leaves the text missing until an
+// unrelated input draws again
+#[test]
+fn a_frame_with_glyphs_left_out_of_the_atlas_asks_for_a_redraw() {
+    let has_redraw_request = |page_bytes| {
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
+        shell.fonts = HostFonts::with_page_bytes(page_bytes);
+        shell.render_opening_frame(1280, 800);
+        FrameBuffers::new().draw(&mut shell);
+        shell.has_redraw_request()
+    };
+    assert!(!has_redraw_request(GLYPH_PAGE_BYTES));
+    assert!(has_redraw_request(SMALL_GLYPH_PAGE_BYTES));
+}
+
+// Catches an opening bake that solves another frame than the first draw, which leaves the first draw to rasterize its
+// glyphs after the wait for the GPU
+#[test]
+fn the_glyphs_baked_before_the_window_opens_leave_the_first_draw_nothing_to_rasterize() {
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    shell.render_opening_frame(1280, 800);
+    shell.bake_opening_glyphs(1280, 800);
+    let baked = shell.fonts.glyphs.cursor();
+    assert!(baked > 0);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    assert_eq!(shell.fonts.glyphs.cursor(), baked.next_multiple_of(64));
+    assert!(
+        buffers.glyph_pages[..baked as usize]
+            .iter()
+            .any(|&coverage| coverage != 0)
+    );
+}
+
 struct FrameBuffers {
     primitives: Vec<GpuPrimitive>,
+    glyph_pages: Vec<u8>,
     atlas: Vec<u8>,
+    frame: u64,
 }
 
 impl FrameBuffers {
@@ -4428,7 +4477,9 @@ impl FrameBuffers {
         let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
         Self {
             primitives: vec![GpuPrimitive::default(); ring_primitives],
+            glyph_pages: vec![0u8; GLYPH_PAGES_BYTES],
             atlas: vec![0u8; 4096],
+            frame: 0,
         }
     }
 
@@ -4437,12 +4488,15 @@ impl FrameBuffers {
     }
 
     fn draw_at(&mut self, shell: &mut Shell, viewport_w: u32, viewport_h: u32) -> ShellFrame {
+        self.frame += 1;
         let mut slot = FrameSlot {
             primitives: &mut self.primitives,
+            glyph_pages: &mut self.glyph_pages,
             atlas_dynamic: &mut self.atlas,
-            atlas_dynamic_base: PIXELS.len().next_multiple_of(4) as u32,
+            atlas_dynamic_base: GLYPH_PAGES_BYTES as u32,
             viewport_w,
             viewport_h,
+            frame: self.frame,
         };
         shell.render_frame(&mut slot)
     }

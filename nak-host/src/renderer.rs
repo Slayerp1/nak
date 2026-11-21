@@ -5,7 +5,6 @@ use std::ffi::{CStr, c_char};
 use std::fmt;
 use std::io::Cursor;
 use std::mem;
-use std::ptr;
 use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -18,7 +17,7 @@ use winit::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::window::Window;
 
-use crate::atlas::PIXELS;
+use crate::glyphs::GLYPH_PAGES_BYTES;
 use crate::os::startup::StartupTimer;
 use crate::view::calculate_elapsed_us;
 use nak_abi::GpuPrimitive;
@@ -52,7 +51,7 @@ const FRAMES_IN_FLIGHT: usize = 2;
 pub const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 const GPU_WAIT_TIMEOUT_NS: u64 = GPU_WAIT_TIMEOUT.as_nanos() as u64;
 pub(crate) const RING_SLOT_BYTES: usize = 4 * 1024 * 1024;
-const RING_SLOT_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
+pub(crate) const RING_SLOT_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
 const ATLAS_SLOT_BYTES: usize = 2 * 1024 * 1024;
 const TIMESTAMPS_PER_SLOT: u32 = 2;
 const PIPELINE_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
@@ -159,10 +158,12 @@ pub enum FrameStart<'a> {
 #[rustfmt::skip]
 pub struct FrameSlot<'a> {
     pub primitives         : &'a mut [GpuPrimitive],
+    pub glyph_pages        : &'a mut [u8],
     pub atlas_dynamic      : &'a mut [u8],
     pub atlas_dynamic_base : u32,
     pub viewport_w         : u32,
     pub viewport_h         : u32,
+    pub frame              : u64,
 }
 
 #[rustfmt::skip]
@@ -332,19 +333,18 @@ impl VulkanBase {
             create_mapped_buffer(
                 &device,
                 &memory_properties,
-                PIXELS.len() + FRAMES_IN_FLIGHT * ATLAS_SLOT_BYTES,
+                GLYPH_PAGES_BYTES + FRAMES_IN_FLIGHT * ATLAS_SLOT_BYTES,
             )
         })?;
         timer.mark("buffers_mapped");
-        // @SAFETY Both mappings are at least the size written, and PIXELS.len() is at most atlas.size
-        unsafe { ptr::copy_nonoverlapping(PIXELS.as_ptr(), atlas.mapped.as_ptr(), PIXELS.len()) };
-        timer.mark("pixels_copied");
+        // @PERF The glyph pages are written only where the glyph cache places a glyph, so their 8 MB stay unwritten here
+        // @SAFETY Both mappings are at least the size written, and GLYPH_PAGES_BYTES is at most atlas.size
         unsafe {
             ring.mapped.write_bytes(0, ring.size);
             atlas
                 .mapped
-                .add(PIXELS.len())
-                .write_bytes(0, atlas.size - PIXELS.len());
+                .add(GLYPH_PAGES_BYTES)
+                .write_bytes(0, atlas.size - GLYPH_PAGES_BYTES);
         }
         timer.mark("buffers_ready");
 
@@ -418,8 +418,8 @@ impl VulkanBase {
         Ok(())
     }
 
-    fn open_slot(&mut self, slot: usize, extent: vk::Extent2D) -> FrameSlot<'_> {
-        let atlas_dynamic_offset = PIXELS.len() + slot * ATLAS_SLOT_BYTES;
+    fn open_slot(&mut self, slot: usize, extent: vk::Extent2D, frame: u64) -> FrameSlot<'_> {
+        let atlas_dynamic_offset = GLYPH_PAGES_BYTES + slot * ATLAS_SLOT_BYTES;
         // @PERF The primitives are written straight into the mapped ring slot. Five points keep it fast.
         // (1) The slot is write-combining memory, behind PCIe when it sits in the BAR. One read from the BAR
         //     costs 1 to 2 µs at Gen1, so the solver never reads the slot back. It only writes and keeps the
@@ -432,9 +432,13 @@ impl VulkanBase {
         // (4) In the BAR the bandwidth is the link's. The GPU idles at PCIe Gen1 and P8 with about 3 GB/s
         //     into the BAR and reaches Gen4 with 23 GB/s only under GPU load. No host code changes that.
         // (5) The slots are zeroed once at creation, so the `&mut [GpuPrimitive]` over the ring slot and the
-        //     `&mut [u8]` over the atlas slot stay valid for the whole run.
+        //     `&mut [u8]` over the atlas slot stay valid for the whole run. The glyph pages hold the bytes the
+        //     driver mapped, which are valid as `u8`.
         // A change that buffers the primitives before the slot or reads the slot back brings the cost back.
-        // @SAFETY Both ranges lie inside zeroed, mapped, coherent memory that no other code writes while the slices live, the GPU reads a slot only after its submit, and every caller waits on the timeline or an idle queue before it opens the slot
+        // @SAFETY The three ranges lie inside mapped, coherent memory and do not overlap, and no other code writes them while
+        // the slices live. The GPU reads a slot only after its submit, and every caller waits on the timeline or an idle
+        // queue before it opens the slot. The glyph cache writes the glyph pages only past every byte a frame in flight
+        // reads, and rewrites a page only after the frames that read it finished
         let primitives = unsafe {
             slice::from_raw_parts_mut(
                 self.ring
@@ -445,6 +449,8 @@ impl VulkanBase {
                 RING_SLOT_PRIMITIVES,
             )
         };
+        let glyph_pages =
+            unsafe { slice::from_raw_parts_mut(self.atlas.mapped.as_ptr(), GLYPH_PAGES_BYTES) };
         let atlas_dynamic = unsafe {
             slice::from_raw_parts_mut(
                 self.atlas.mapped.as_ptr().add(atlas_dynamic_offset),
@@ -453,10 +459,12 @@ impl VulkanBase {
         };
         FrameSlot {
             primitives,
+            glyph_pages,
             atlas_dynamic,
             atlas_dynamic_base: atlas_dynamic_offset as u32,
             viewport_w: extent.width,
             viewport_h: extent.height,
+            frame,
         }
     }
 
@@ -700,7 +708,7 @@ impl Renderer {
             return Ok(FrameStart::TimedOut);
         }
         self.read_gpu_time(slot)?;
-        let frame_slot = self.base.open_slot(slot, self.extent);
+        let frame_slot = self.base.open_slot(slot, self.extent, self.frame);
         self.slot_is_open = true;
         Ok(FrameStart::Open(frame_slot))
     }

@@ -441,7 +441,10 @@ pub const LAYOUT_SHOW_ON_HOVER: u32 = 1 << 28;
 pub const LAYOUT_RESERVED_BITS: u32 = 3 << 29;
 /// Set by the Host on its copy of an element whose ext record holds a `Sizing` block. A guest frame with it fails Pass 0.
 pub const LAYOUT_HOST_SIZED: u32 = 1 << 31;
+/// The low 10 bits of `UiElement::font_size`, the size of the font in pixels from 1 to 1023.
 pub const FONT_PX_MASK: u16 = 0x03FF;
+/// The size in pixels the Host draws a text at when the low 10 bits of its `font_size` are 0.
+pub const DEFAULT_FONT_PX: u16 = 12;
 /// The high 6 bits of `UiElement::font_size`, which name the weight and the style of the font.
 pub const FONT_STYLE_MASK: u16 = 0xFC00;
 pub const ROLE_NONE: u8 = 0;
@@ -545,8 +548,8 @@ pub const PRIM_KIND_SHADOW: u32 = 3;
 
 pub const MAX_ATLAS_SIZE: u32 = 16 * 1024 * 1024;
 
-pub const FONT_SIZES: [u16; 5] = [12, 14, 16, 20, 24];
-/// A cross. Every `ICON_*` is a Private Use Area character the Host bakes into its glyph atlas at every font size, drawn in the `text_color` of its element.
+/// A cross. Every `ICON_*` is a Private Use Area character the Host draws at every font size, one em wide, in the
+/// `text_color` of its element.
 pub const ICON_CLOSE: char = '\u{E000}';
 /// Three horizontal bars.
 pub const ICON_MENU: char = '\u{E001}';

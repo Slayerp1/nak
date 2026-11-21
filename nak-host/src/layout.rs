@@ -17,23 +17,23 @@ use nak_abi::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN,
     ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL,
     CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
-    CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DIR_AND_LEVEL_RESERVED_BITS,
-    DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
-    EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE,
-    EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH,
-    EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, FONT_STYLE_MASK,
-    FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK,
-    HEADING_LEVEL_SHIFT, ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT, LAYOUT_RESERVED_BITS,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM,
-    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS,
-    LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE,
-    MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE,
-    MAX_WATCH_ENTRIES, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH,
-    ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_ALL_WITH_SCROLL, WATCH_FLAG_VISIBLE, WATCH_MASK,
-    WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
-    is_forbidden_metadata_char,
+    CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DEFAULT_FONT_PX,
+    DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
+    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE,
+    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
+    EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
+    FONT_PX_MASK, FONT_STYLE_MASK, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext,
+    GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H,
+    LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT,
+    LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER,
+    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT,
+    MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX,
+    MAX_ROLE, MAX_TITLE_SIZE, MAX_WATCH_ENTRIES, PLACEMENT_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON,
+    ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
+    WATCH_ALL_WITH_SCROLL, WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SHIFT, WatchEntry,
+    count_ext_record_words, count_ext_words_before, is_forbidden_metadata_char,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
 
@@ -231,11 +231,10 @@ impl ClipRect {
     }
 }
 
-/// Subpixel-hinted glyph metrics returned by the 1D Font Atlas.
+/// The bitmap of one glyph at one subpixel phase in the 1D BDA atlas, placed from the pen on the baseline.
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct GlyphMetrics {
-    pub advance_26_6 : i32,
+pub struct GlyphBitmap {
     pub bearing_x    : i16,
     pub bearing_y    : i16,
     pub width        : u16,
@@ -243,11 +242,30 @@ pub struct GlyphMetrics {
     pub atlas_offset : u32,
 }
 
-/// The baked glyph metrics of the 1D BDA atlas that the 5-Pass Layout Solver reads. A solve writes nothing into the atlas, and the pictures of a frame reach it through `LayoutSolver::place_images`.
-pub trait FontAtlas {
-    fn glyph_metrics(&self, ch: char, font_size: u16, subpixel_phase: u8) -> GlyphMetrics;
-    fn line_height(&self, font_size: u16) -> i32;
-    fn ascent(&self, font_size: u16) -> i32;
+/// The advances and the line metrics of one font size, in `26.6` fixed point for the advances.
+pub trait SizeMetrics {
+    fn measure_advance_26_6(&mut self, ch: char) -> i32;
+    fn ascent(&self) -> i32;
+    fn line_height(&self) -> i32;
+}
+
+/// The metrics of every font size, which Passes 1 to 3, the hit tests and the pen of Pass 4 measure text with. A
+/// measurement rasterizes no glyph.
+pub trait FontMetrics {
+    type Size: SizeMetrics;
+    fn find_size(&mut self, font_size: u16) -> &mut Self::Size;
+}
+
+/// The glyph bitmaps Pass 4 draws, rasterized into the atlas on first use. A glyph that finds no room in the atlas in
+/// this frame gives `None`.
+pub trait GlyphBitmaps {
+    fn find_glyph(&mut self, ch: char, font_size: u16, subpixel_phase: u8) -> Option<GlyphBitmap>;
+}
+
+/// The fonts a solve draws text with, in two halves, so Pass 4 measures a line and rasterizes its glyphs at once.
+pub struct Fonts<M, G> {
+    pub metrics: M,
+    pub glyphs: G,
 }
 
 /// Errors raised when an untrusted `.nak` binary violates Pass 0 invariants.
@@ -1081,7 +1099,7 @@ impl LayoutSolver {
         pressed_id: u64,
         selection: Option<TextSelection>,
         focused_field: Option<FocusedField>,
-        atlas: &impl FontAtlas,
+        fonts: &mut Fonts<impl FontMetrics, impl GlyphBitmaps>,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         let n = self.frame.elements.len();
@@ -1105,17 +1123,17 @@ impl LayoutSolver {
         }
         self.solved_node_count = n;
 
-        // @INVARIANT Pass 1 reads only elements, ext records, text (including composed preedit), and baked glyph metrics.
+        // @INVARIANT Pass 1 reads only elements, ext records, text (including composed preedit), and font metrics.
         // View rect, scroll, pointer, selection, and focus without preedit leave its output unchanged. Preedit modifies
         // the focused field's text, so both the composing solve and the following solve re-run Pass 1.
         if self.intrinsic.len() != n || was_composed || self.composed.is_some() {
-            self.measure_intrinsic_nodes(atlas);
+            self.measure_intrinsic_nodes(&mut fonts.metrics);
             self.measure_key = None;
         }
         let measure_key = [viewport_w, viewport_h];
         if self.measure_key != Some(measure_key) {
             self.measure_widths(viewport_w);
-            self.measure_heights(viewport_h, atlas);
+            self.measure_heights(viewport_h, &mut fonts.metrics);
             self.measure_key = Some(measure_key);
             self.place_key = None;
         }
@@ -1132,7 +1150,7 @@ impl LayoutSolver {
         if let Some(focus) = focused_field
             && let Some(index) = self.find_field_index(focus.id)
         {
-            self.solved_field = Some(self.solve_field_scroll(index, focus, atlas));
+            self.solved_field = Some(self.solve_field_scroll(index, focus, &mut fonts.metrics));
         }
         let hot_index = self.find_hot_index(mouse_x, mouse_y);
         let hot_id = hot_index.map_or(0, |index| self.frame.elements()[index].id);
@@ -1146,7 +1164,7 @@ impl LayoutSolver {
                 focused_field,
                 hot_index,
                 is_pressed,
-                atlas,
+                fonts,
                 out_primitives,
             )
         };
@@ -1232,29 +1250,23 @@ impl LayoutSolver {
         mouse_y: i32,
         extends_selection: bool,
         picks_glyph_cell: bool,
-        atlas: &impl FontAtlas,
+        metrics: &mut impl FontMetrics,
     ) -> Option<TextHit> {
         if !extends_selection && self.is_no_select_at(mouse_x, mouse_y) {
             return None;
         }
-        let index = self.find_selectable_text_at(mouse_x, mouse_y, atlas)?;
+        let index = self.find_selectable_text_at(mouse_x, mouse_y, metrics)?;
         let mouse_x = i64::from(mouse_x);
         let mouse_y = i64::from(mouse_y);
         let mut hit_on_line = None;
         let mut last_line_end = None;
         let mut first_line_start = None;
-        self.for_each_visible_element_line(index, atlas, |line| {
+        self.for_each_visible_element_line(index, metrics, |size, line| {
             first_line_start.get_or_insert(line.byte_offset);
             let bottom_y = line.top_y + line.line_h;
             if mouse_y >= line.top_y && mouse_y < bottom_y {
                 let line_x = clamp_to_i32(mouse_x - line.start_x);
-                let offset = find_nearest_char_boundary(
-                    atlas,
-                    line.text,
-                    line.font_size,
-                    line_x,
-                    picks_glyph_cell,
-                );
+                let offset = find_nearest_char_boundary(size, line.text, line_x, picks_glyph_cell);
                 hit_on_line = Some(line.byte_offset + offset);
             } else if mouse_y >= bottom_y {
                 last_line_end = Some(line.byte_offset + line.text.len());
@@ -1281,22 +1293,16 @@ impl LayoutSolver {
         mouse_x: i32,
         mouse_y: i32,
         picks_glyph_cell: bool,
-        atlas: &impl FontAtlas,
+        metrics: &mut impl FontMetrics,
     ) -> Option<usize> {
         let index = self
             .find_field_index(field_id)
             .filter(|&index| index < self.count_solved_nodes())?;
         let mut byte = None;
-        self.for_each_visible_element_line(index, atlas, |line| {
+        self.for_each_visible_element_line(index, metrics, |size, line| {
             if byte.is_none() || line.top_y <= i64::from(mouse_y) {
                 let line_x = clamp_to_i32(i64::from(mouse_x) - line.start_x);
-                let offset = find_nearest_char_boundary(
-                    atlas,
-                    line.text,
-                    line.font_size,
-                    line_x,
-                    picks_glyph_cell,
-                );
+                let offset = find_nearest_char_boundary(size, line.text, line_x, picks_glyph_cell);
                 byte = Some(line.byte_offset + offset);
             }
         });
@@ -1361,7 +1367,7 @@ impl LayoutSolver {
         caret: usize,
         step: isize,
         x: Option<i32>,
-        atlas: &impl FontAtlas,
+        metrics: &mut impl FontMetrics,
     ) -> Option<CaretTarget> {
         let field = self.solved_field?;
         let elem = self.frame.elements()[field.index];
@@ -1369,16 +1375,16 @@ impl LayoutSolver {
             return None;
         }
         let text = self.get_element_text(field.index);
-        let font_size = elem.font_size.max(1);
+        let size = metrics.find_size(resolve_font_size(elem.font_size));
         let lines = &self.field_lines;
         let caret_line = lines.iter().rposition(|line| line.start <= caret)?;
         let line = lines.get(caret_line.checked_add_signed(step)?)?;
         let x = x.unwrap_or_else(|| {
             let own = &lines[caret_line];
             let caret = text.floor_char_boundary(caret).clamp(own.start, own.end);
-            measure_text_width(atlas, &text[own.start..caret], font_size)
+            measure_unwrapped_text(size, &text[own.start..caret], true).w
         });
-        let nearest = find_nearest_char_boundary(atlas, &text[line.clone()], font_size, x, false);
+        let nearest = find_nearest_char_boundary(size, &text[line.clone()], x, false);
         Some(CaretTarget {
             byte: line.start + nearest,
             x,
@@ -1427,7 +1433,7 @@ impl LayoutSolver {
         &self,
         mouse_x: i32,
         mouse_y: i32,
-        atlas: &impl FontAtlas,
+        metrics: &mut impl FontMetrics,
     ) -> Option<usize> {
         let visible = &self.visible_indices;
         let empty = HitTreeNode {
@@ -1439,7 +1445,7 @@ impl LayoutSolver {
         let mut nodes = vec![empty; visible.len()];
         for position in (0..visible.len()).rev() {
             let index = visible[position] as usize;
-            if self.is_element_selectable(index) && self.has_visible_line(index, atlas) {
+            if self.is_element_selectable(index) && self.has_visible_line(index, metrics) {
                 nodes[position].is_text = true;
                 nodes[position].nearest_text_distance = self
                     .get_node_rect(index)
@@ -1528,9 +1534,9 @@ impl LayoutSolver {
         self.visible_indices[..position].binary_search(&parent).ok()
     }
 
-    fn has_visible_line(&self, index: usize, atlas: &impl FontAtlas) -> bool {
+    fn has_visible_line(&self, index: usize, metrics: &mut impl FontMetrics) -> bool {
         let mut has_line = false;
-        self.for_each_visible_element_line(index, atlas, |_| has_line = true);
+        self.for_each_visible_element_line(index, metrics, |_, _| has_line = true);
         has_line
     }
 
@@ -1566,7 +1572,7 @@ impl LayoutSolver {
 
     // @PERF Stays out of line, so `solve` carries only the code that runs on every call
     #[inline(never)]
-    fn measure_intrinsic_nodes(&mut self, atlas: &impl FontAtlas) {
+    fn measure_intrinsic_nodes(&mut self, metrics: &mut impl FontMetrics) {
         let n = self.frame.elements.len();
         self.intrinsic.clear();
         self.intrinsic.resize(n, IntrinsicNode::default());
@@ -1580,9 +1586,9 @@ impl LayoutSolver {
         self.owners.clear();
         for i in (0..n).rev() {
             if (self.frame.elements()[i].layout_flags & LAYOUT_HOST_SIZED) != 0 {
-                self.measure_sized_intrinsic_node(i, atlas);
+                self.measure_sized_intrinsic_node(i, metrics);
             } else {
-                self.measure_intrinsic_node::<false>(i, atlas);
+                self.measure_intrinsic_node::<false>(i, metrics);
             }
         }
     }
@@ -1590,12 +1596,16 @@ impl LayoutSolver {
     // @PERF Stays cold and out of line, so the Pass 1 loop keeps for an element without `LAYOUT_HOST_SIZED` the code and the registers it had before the bounds, with one test of the bit. Read inside the loop, the bounds took it past the 100 uses of `self` that LLVM follows to prove that a store into a `Vec` changes no field of `self`, and every element reloaded the length and the pointer of `intrinsic` before each of its stores
     #[cold]
     #[inline(never)]
-    fn measure_sized_intrinsic_node(&mut self, i: usize, atlas: &impl FontAtlas) {
-        self.measure_intrinsic_node::<true>(i, atlas);
+    fn measure_sized_intrinsic_node(&mut self, i: usize, metrics: &mut impl FontMetrics) {
+        self.measure_intrinsic_node::<true>(i, metrics);
     }
 
     #[inline(always)]
-    fn measure_intrinsic_node<const IS_SIZED: bool>(&mut self, i: usize, atlas: &impl FontAtlas) {
+    fn measure_intrinsic_node<const IS_SIZED: bool>(
+        &mut self,
+        i: usize,
+        metrics: &mut impl FontMetrics,
+    ) {
         let elem = self.frame.elements()[i];
         let flags = elem.layout_flags;
         if i > 0 && (flags & LAYOUT_EXPAND_H) != 0 {
@@ -1609,8 +1619,8 @@ impl LayoutSolver {
         let counts_lines =
             elem.height == 0 && has_text && !is_pixels(flags) && (flags & LAYOUT_TEXT_WRAP) == 0;
         let text = if measures_width || counts_lines {
-            let text = self.get_element_text(i);
-            measure_unwrapped_text(atlas, text, elem.font_size, measures_width)
+            let size = metrics.find_size(resolve_font_size(elem.font_size));
+            measure_unwrapped_text(size, self.get_element_text(i), measures_width)
         } else {
             UnwrappedText::default()
         };
@@ -1945,7 +1955,7 @@ impl LayoutSolver {
     }
 
     #[inline(never)]
-    fn measure_heights(&mut self, viewport_h: i64, atlas: &impl FontAtlas) {
+    fn measure_heights(&mut self, viewport_h: i64, metrics: &mut impl FontMetrics) {
         let n = self.frame.elements.len();
 
         // =========================================================================
@@ -1992,13 +2002,13 @@ impl LayoutSolver {
                 let text_h = if is_pixels(flags) {
                     (elem.bg_color >> 16) as i64
                 } else if elem.text_len > 0 || is_text_input(flags) {
-                    let font_size = elem.font_size.max(1);
+                    let size = metrics.find_size(resolve_font_size(elem.font_size));
                     let lines = if (flags & LAYOUT_TEXT_WRAP) != 0 {
-                        count_text_lines(self.get_element_text(i), font_size, Some(inner_w), atlas)
+                        count_text_lines(self.get_element_text(i), size, Some(inner_w))
                     } else {
                         i64::from(self.intrinsic[i].text_lines)
                     };
-                    lines * (atlas.line_height(font_size) as i64)
+                    lines * i64::from(size.line_height())
                 } else {
                     0
                 };
@@ -2628,14 +2638,14 @@ impl LayoutSolver {
     // five reasons at `Renderer::open_slot`. A change that buffers the primitives before the slot or reads the slot back
     // brings the cost back.
     #[inline(never)]
-    fn emit_primitives(
+    fn emit_primitives<M: FontMetrics, G: GlyphBitmaps>(
         &mut self,
         view_rect: ClipRect,
         selection: Option<TextSelection>,
         focused_field: Option<FocusedField>,
         hot_index: Option<usize>,
         is_pressed: bool,
-        atlas: &impl FontAtlas,
+        fonts: &mut Fonts<M, G>,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         let mut written = 0usize;
@@ -2713,7 +2723,9 @@ impl LayoutSolver {
                 let text_color = elem.text_color;
                 let box_kind = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0);
 
-                self.for_each_visible_element_line(i, atlas, |line| {
+                let Fonts { metrics, glyphs } = &mut *fonts;
+                let mut missing_glyphs = 0;
+                self.for_each_visible_element_line(i, metrics, |size, line| {
                     let mut write = |rect, color, kind_and_offset| {
                         write_flat_primitive(
                             out_primitives,
@@ -2726,19 +2738,21 @@ impl LayoutSolver {
                         );
                     };
                     let line_end = line.byte_offset + line.text.len();
-                    let measure_to = |byte: usize| {
+                    let measure_to = |size: &mut M::Size, byte: usize| {
                         let prefix = &line.text[..byte - line.byte_offset];
-                        i64::from(measure_text_width(atlas, prefix, line.font_size))
+                        i64::from(measure_unwrapped_text(size, prefix, true).w)
                     };
-                    let measure_span = |bytes: &Range<usize>| {
+                    let measure_span = |size: &mut M::Size, bytes: &Range<usize>| {
                         let start = bytes.start.max(line.byte_offset);
                         let end = bytes.end.min(line_end);
                         (start < end).then(|| {
-                            let box_x = line.start_x + measure_to(start);
-                            (box_x, line.start_x + measure_to(end) - box_x)
+                            let box_x = line.start_x + measure_to(size, start);
+                            (box_x, line.start_x + measure_to(size, end) - box_x)
                         })
                     };
-                    if let Some((box_x, box_w)) = selected_bytes.as_ref().and_then(&measure_span) {
+                    let selection_span =
+                        (selected_bytes.as_ref()).and_then(|bytes| measure_span(size, bytes));
+                    if let Some((box_x, box_w)) = selection_span {
                         let selection_box =
                             ClipRect::from_rect_i64(box_x, line.top_y, box_w, line.line_h);
                         write(selection_box, SELECTION_COLOR, box_kind);
@@ -2748,10 +2762,22 @@ impl LayoutSolver {
                     let mut pen_x_26_6 = 0i64;
                     for ch in line.text.chars() {
                         let phase = ((pen_x_26_6 >> 4) & 3) as u8;
-                        let m = atlas.glyph_metrics(ch, line.font_size, phase);
-                        let gx = line.start_x + (pen_x_26_6 >> 6) + (m.bearing_x as i64);
+                        let pen_x = line.start_x + (pen_x_26_6 >> 6);
+                        pen_x_26_6 += i64::from(size.measure_advance_26_6(ch));
+                        // @INVARIANT The ink of a glyph stays within one em of its advance box. A glyph whose box lies
+                        // an em past the clip of its text draws nothing, so Pass 4 rasterizes it into no page
+                        let em = i64::from(line.font_size);
+                        if pen_x - em >= i64::from(text_clip.max_x)
+                            || line.start_x + (pen_x_26_6 >> 6) + em <= i64::from(text_clip.min_x)
+                        {
+                            continue;
+                        }
+                        let Some(m) = glyphs.find_glyph(ch, line.font_size, phase) else {
+                            missing_glyphs += 1;
+                            continue;
+                        };
+                        let gx = pen_x + (m.bearing_x as i64);
                         let gy = baseline_y - (m.bearing_y as i64);
-                        pen_x_26_6 += m.advance_26_6 as i64;
 
                         // @INVARIANT A glyph beside the clip of its text draws nothing, and a visible line crosses that clip, so the box of every glyph written lies near the clip and inside `i32`
                         let is_beside_clip = gx >= i64::from(text_clip.max_x)
@@ -2771,7 +2797,8 @@ impl LayoutSolver {
                         }
                     }
 
-                    if let Some((box_x, box_w)) = preedit.as_ref().and_then(&measure_span) {
+                    let preedit_span = preedit.as_ref().and_then(|bytes| measure_span(size, bytes));
+                    if let Some((box_x, box_w)) = preedit_span {
                         let underline_y = line.top_y + line.line_h - PREEDIT_UNDERLINE_PX;
                         let underline = ClipRect::from_rect_i64(
                             box_x,
@@ -2785,7 +2812,7 @@ impl LayoutSolver {
                     if let Some(byte) = caret
                         && line.byte_offset == caret_line_start
                     {
-                        let caret_x = line.start_x + measure_to(byte.min(line_end));
+                        let caret_x = line.start_x + measure_to(size, byte.min(line_end));
                         let caret_box = ClipRect::from_rect_i64(
                             caret_x,
                             line.top_y,
@@ -2796,6 +2823,8 @@ impl LayoutSolver {
                         caret_rect = Some(caret_box);
                     }
                 });
+                // A glyph with no room in the atlas counts as dropped, so the solve is never kept and the next frame draws it
+                dropped += missing_glyphs;
                 if focus.is_some() {
                     self.solved_caret = caret_rect;
                 }
@@ -3182,22 +3211,22 @@ impl LayoutSolver {
         &mut self,
         index: usize,
         focus: FocusedField,
-        atlas: &impl FontAtlas,
+        metrics: &mut impl FontMetrics,
     ) -> SolvedField {
         let elem = self.frame.elements()[index];
         let scratch = self.scratch[index];
         let [inner_w, inner_h] = [scratch.inner_w, scratch.inner_h].map(i64::from);
         let mut lines = mem::take(&mut self.field_lines);
         let text = self.get_element_text(index);
-        let font_size = elem.font_size.max(1);
+        let size = metrics.find_size(resolve_font_size(elem.font_size));
         let caret = text.floor_char_boundary(focus.caret);
         let mut solved = SolvedField {
             index,
             ..SolvedField::default()
         };
         if (elem.layout_flags & LAYOUT_TEXT_WRAP) == 0 {
-            let caret_x = i64::from(measure_text_width(atlas, &text[..caret], font_size));
-            let text_w = i64::from(measure_text_width(atlas, text, font_size));
+            let caret_x = i64::from(measure_unwrapped_text(size, &text[..caret], true).w);
+            let text_w = i64::from(measure_unwrapped_text(size, text, true).w);
             let visible_w = (inner_w - CARET_WIDTH_PX).max(0);
             let mut scroll_x = i64::from(focus.scroll_x);
             if focus.follows_caret {
@@ -3207,23 +3236,16 @@ impl LayoutSolver {
             solved.scroll_x = scroll_x.clamp(0, solved.max_scroll_x);
             return solved;
         }
-        for_each_text_line(
-            text,
-            font_size,
-            Some(inner_w),
-            false,
-            atlas,
-            |line, _, offset| {
-                lines.push(offset..offset + line.len());
-                ControlFlow::Continue(())
-            },
-        );
+        for_each_text_line(text, size, Some(inner_w), false, |_, line, _, offset| {
+            lines.push(offset..offset + line.len());
+            ControlFlow::Continue(())
+        });
         let caret_line = lines
             .iter()
             .rposition(|line| line.start <= caret)
             .unwrap_or(0);
         solved.caret_line_start = lines.get(caret_line).map_or(0, |line| line.start);
-        let line_h = i64::from(atlas.line_height(font_size));
+        let line_h = i64::from(size.line_height());
         let caret_y = caret_line as i64 * line_h;
         let mut scroll_y = i64::from(focus.scroll_y);
         if focus.follows_caret {
@@ -3235,11 +3257,11 @@ impl LayoutSolver {
         solved
     }
 
-    fn for_each_visible_element_line(
+    fn for_each_visible_element_line<M: FontMetrics>(
         &self,
         index: usize,
-        atlas: &impl FontAtlas,
-        mut on_line: impl FnMut(ElementLine<'_>),
+        metrics: &mut M,
+        mut on_line: impl FnMut(&mut M::Size, ElementLine<'_>),
     ) {
         let elem = self.frame.elements()[index];
         let flags = elem.layout_flags;
@@ -3248,9 +3270,10 @@ impl LayoutSolver {
         if clip.is_empty() {
             return;
         }
-        let font_size = elem.font_size.max(1);
-        let line_h = atlas.line_height(font_size) as i64;
-        let ascent = atlas.ascent(font_size) as i64;
+        let font_size = resolve_font_size(elem.font_size);
+        let size = metrics.find_size(font_size);
+        let line_h = i64::from(size.line_height());
+        let ascent = i64::from(size.ascent());
         let inner_w = i64::from(scratch.inner_w);
         let inner_h = i64::from(scratch.inner_h);
         let wrap_limit = ((flags & LAYOUT_TEXT_WRAP) != 0).then_some(inner_w);
@@ -3264,7 +3287,7 @@ impl LayoutSolver {
 
         let text = self.get_element_text(index);
         let base_y_offset = if halves_v != 0 {
-            let total_lines = count_text_lines(text, font_size, wrap_limit, atlas);
+            let total_lines = count_text_lines(text, size, wrap_limit);
             ((inner_h - total_lines * line_h).max(0) * halves_v) >> 1
         } else {
             0
@@ -3283,11 +3306,10 @@ impl LayoutSolver {
         let mut line_idx = 0i64;
         for_each_text_line(
             text,
-            font_size,
+            size,
             wrap_limit,
             halves_h != 0,
-            atlas,
-            |line_str, line_w_px, byte_offset| {
+            |size, line_str, line_w_px, byte_offset| {
                 let top_y = text_origin_y + line_idx * line_h;
                 let bottom_y = top_y + line_h;
                 line_idx += 1;
@@ -3304,15 +3326,18 @@ impl LayoutSolver {
                 } else {
                     text_origin_x
                 };
-                on_line(ElementLine {
-                    text: line_str,
-                    byte_offset,
-                    start_x,
-                    top_y,
-                    line_h,
-                    ascent,
-                    font_size,
-                });
+                on_line(
+                    size,
+                    ElementLine {
+                        text: line_str,
+                        byte_offset,
+                        start_x,
+                        top_y,
+                        line_h,
+                        ascent,
+                        font_size,
+                    },
+                );
                 ControlFlow::Continue(())
             },
         );
@@ -3392,21 +3417,29 @@ impl ElementSink for &mut LayoutSolver {
 
 impl HostSink for &mut LayoutSolver {}
 
-pub fn measure_text_width(atlas: &impl FontAtlas, text: &str, font_size: u16) -> i32 {
-    measure_unwrapped_text(atlas, text, font_size, true).w
+pub fn measure_text_width(metrics: &mut impl FontMetrics, text: &str, font_size: u16) -> i32 {
+    let size = metrics.find_size(resolve_font_size(font_size));
+    measure_unwrapped_text(size, text, true).w
+}
+
+/// The size a solve draws `font_size` at, with the default size for a size of 0.
+pub fn resolve_font_size(font_size: u16) -> u16 {
+    match font_size & FONT_PX_MASK {
+        0 => DEFAULT_FONT_PX,
+        px => px,
+    }
 }
 
 fn find_nearest_char_boundary(
-    atlas: &impl FontAtlas,
+    size: &mut impl SizeMetrics,
     text: &str,
-    font_size: u16,
     x: i32,
     picks_glyph_cell: bool,
 ) -> usize {
     let target_26_6 = i64::from(x) * 64;
     let mut pen_x_26_6 = 0i64;
     for (index, ch) in text.char_indices() {
-        let next_pen = pen_x_26_6 + atlas.glyph_metrics(ch, font_size, 0).advance_26_6 as i64;
+        let next_pen = pen_x_26_6 + i64::from(size.measure_advance_26_6(ch));
         let is_before = if picks_glyph_cell {
             target_26_6 < next_pen
         } else {
@@ -4138,42 +4171,29 @@ fn write_flat_primitive(
 }
 
 fn measure_unwrapped_text(
-    atlas: &impl FontAtlas,
+    size: &mut impl SizeMetrics,
     text: &str,
-    font_size: u16,
     needs_width: bool,
 ) -> UnwrappedText {
     let mut width = 0i64;
     let mut line_count = 0;
-    for_each_text_line(
-        text,
-        font_size.max(1),
-        None,
-        needs_width,
-        atlas,
-        |_, line_w, _| {
-            width = width.max(line_w);
-            line_count += 1;
-            ControlFlow::Continue(())
-        },
-    );
+    for_each_text_line(text, size, None, needs_width, |_, _, line_w, _| {
+        width = width.max(line_w);
+        line_count += 1;
+        ControlFlow::Continue(())
+    });
     UnwrappedText {
         w: clamp_to_i32(width),
         line_count,
     }
 }
 
-fn count_text_lines(
-    text: &str,
-    font_size: u16,
-    wrap_limit: Option<i64>,
-    atlas: &impl FontAtlas,
-) -> i64 {
+fn count_text_lines(text: &str, size: &mut impl SizeMetrics, wrap_limit: Option<i64>) -> i64 {
     if wrap_limit.is_none() {
         return 1 + text.bytes().filter(|&byte| byte == b'\n').count() as i64;
     }
     let mut lines = 0i64;
-    for_each_text_line(text, font_size, wrap_limit, false, atlas, |_, _, _| {
+    for_each_text_line(text, size, wrap_limit, false, |_, _, _, _| {
         lines += 1;
         ControlFlow::Continue(())
     });
@@ -4183,33 +4203,33 @@ fn count_text_lines(
 // @INVARIANT Passes 1, 3 and 4 all measure text through `for_each_text_line` with one `26.6` fixed point pen
 // rounded up by `(pen + 63) >> 6`, so subpixel advances never move a Pass 4 glyph off the widths and line breaks
 // of Passes 1 and 3. The four subpixel phases of a glyph share one advance, so every walk reads the advance of phase 0
-fn for_each_text_line<'a>(
+fn for_each_text_line<'a, S: SizeMetrics>(
     text: &'a str,
-    font_size: u16,
+    size: &mut S,
     max_width_px: Option<i64>,
     need_width: bool,
-    atlas: &impl FontAtlas,
-    mut on_line: impl FnMut(&'a str, i64, usize) -> ControlFlow<()>,
+    mut on_line: impl FnMut(&mut S, &'a str, i64, usize) -> ControlFlow<()>,
 ) {
-    let advance_26_6 = |ch: char| atlas.glyph_metrics(ch, font_size, 0).advance_26_6 as i64;
     let mut para_offset = 0usize;
     for para in text.split('\n') {
         let para_start = para_offset;
         para_offset += para.len() + 1;
         let Some(limit_px) = max_width_px else {
-            let pen_26_6 = if need_width {
-                para.chars().map(advance_26_6).sum()
+            let pen_26_6: i64 = if need_width {
+                para.chars()
+                    .map(|ch| i64::from(size.measure_advance_26_6(ch)))
+                    .sum()
             } else {
                 0
             };
-            if on_line(para, (pen_26_6 + 63) >> 6, para_start).is_break() {
+            if on_line(size, para, (pen_26_6 + 63) >> 6, para_start).is_break() {
                 return;
             }
             continue;
         };
 
         if para.is_empty() {
-            if on_line("", 0, para_start).is_break() {
+            if on_line(size, "", 0, para_start).is_break() {
                 return;
             }
             continue;
@@ -4226,7 +4246,7 @@ fn for_each_text_line<'a>(
         while cur < bytes.len() {
             let byte = bytes[cur];
             if byte.is_ascii_graphic() {
-                let adv = advance_26_6(char::from(byte));
+                let adv = i64::from(size.measure_advance_26_6(char::from(byte)));
                 if pen_26_6 + adv <= limit_26_6 {
                     pen_26_6 += adv;
                     cur += 1;
@@ -4238,11 +4258,12 @@ fn for_each_text_line<'a>(
             } else {
                 para[cur..].chars().next().unwrap_or_default()
             };
-            let adv = advance_26_6(ch);
+            let adv = i64::from(size.measure_advance_26_6(ch));
             if cur > line_start && pen_26_6 + adv > limit_26_6 {
                 if let Some((trim_end, trim_pen)) = last_break.take() {
                     let line = &para[line_start..trim_end];
-                    if on_line(line, (trim_pen + 63) >> 6, para_start + line_start).is_break() {
+                    let line_w = (trim_pen + 63) >> 6;
+                    if on_line(size, line, line_w, para_start + line_start).is_break() {
                         return;
                     }
                     line_start = word_start;
@@ -4250,7 +4271,8 @@ fn for_each_text_line<'a>(
                 }
                 if cur > line_start && pen_26_6 + adv > limit_26_6 {
                     let line = &para[line_start..cur];
-                    if on_line(line, (pen_26_6 + 63) >> 6, para_start + line_start).is_break() {
+                    let line_w = (pen_26_6 + 63) >> 6;
+                    if on_line(size, line, line_w, para_start + line_start).is_break() {
                         return;
                     }
                     line_start = cur;
@@ -4268,7 +4290,7 @@ fn for_each_text_line<'a>(
             cur += ch.len_utf8();
         }
         let line = &para[line_start..];
-        if on_line(line, (pen_26_6 + 63) >> 6, para_start + line_start).is_break() {
+        if on_line(size, line, (pen_26_6 + 63) >> 6, para_start + line_start).is_break() {
             return;
         }
     }

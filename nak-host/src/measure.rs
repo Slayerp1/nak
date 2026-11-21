@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 
-use crate::atlas::BakedAtlas;
+use crate::glyphs::HostFonts;
 use crate::input_region::{InputQueue, calculate_max_inserted, write_input_region};
 use crate::layout::{ClipRect, LayoutSolver};
 use crate::os::startup::StartupTimer;
@@ -215,6 +215,7 @@ fn measure_fresh_solve(
     frames: u64,
 ) {
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let mut fonts = HostFonts::new();
     let view_rect = ClipRect::from_viewport(0, 0, view_w, VIEW_H);
     let elements = solver.elements().len();
     let [mouse_x, mouse_y] = pointer;
@@ -228,7 +229,7 @@ fn measure_fresh_solve(
             0,
             None,
             None,
-            &BakedAtlas,
+            &mut fonts,
             &mut primitives,
         )
     };
@@ -255,6 +256,7 @@ fn measure_dashboard_solve_again(
 ) {
     let CapturedDashboard { mut solver, .. } = capture_dashboard();
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let mut fonts = HostFonts::new();
     let elements = solver.elements().len();
     let mut solve = |state: usize, scroll_y| {
         let view_rect = ClipRect::from_viewport(0, 0, view_widths[state], VIEW_H);
@@ -267,7 +269,7 @@ fn measure_dashboard_solve_again(
             0,
             None,
             None,
-            &BakedAtlas,
+            &mut fonts,
             &mut primitives,
         )
     };
@@ -288,7 +290,17 @@ fn measure_dashboard_solve_again(
 fn find_open_button_centers() -> [[i32; 2]; 2] {
     let CapturedDashboard { mut solver, .. } = capture_dashboard();
     let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
-    solver.solve(view_rect, 0, -1, -1, 0, None, None, &BakedAtlas, &mut []);
+    solver.solve(
+        view_rect,
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut HostFonts::new(),
+        &mut [],
+    );
     [0, 1].map(|card| {
         let open = item_id(OPEN_ID_NAME, card);
         let index = solver
@@ -470,6 +482,7 @@ fn measure_paste_into_a_text_area() {
     assert_eq!(solver.get_element_text(notes.index).len(), text.len());
     let focus = Some(edit.to_focused_field(notes.id));
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let mut fonts = HostFonts::new();
     let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
     measure("Passes 1..4 with a full text area", "byte", || {
         solver.forget_solve();
@@ -481,7 +494,7 @@ fn measure_paste_into_a_text_area() {
             0,
             None,
             focus,
-            &BakedAtlas,
+            &mut fonts,
             &mut primitives,
         );
         bytes
@@ -604,6 +617,7 @@ fn measure_dashboard_draw_on_the_gpu() {
     let view_rect =
         ClipRect::from_viewport(0, 0, DRAW_EXTENT.width as i32, DRAW_EXTENT.height as i32);
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let mut fonts = HostFonts::new();
     let solved = solver.solve(
         view_rect,
         0,
@@ -612,7 +626,7 @@ fn measure_dashboard_draw_on_the_gpu() {
         0,
         None,
         None,
-        &BakedAtlas,
+        &mut fonts,
         &mut primitives,
     );
     let count = solved.emitted_primitives;
@@ -630,6 +644,7 @@ fn measure_dashboard_draw_on_the_gpu() {
         let times = base
             .time_offscreen_draws(DRAW_SLOT, DRAW_EXTENT, draws as u32, |slot| {
                 slot.primitives[..count].copy_from_slice(&primitives[..count]);
+                fonts.glyphs.write_staged(slot.glyph_pages);
                 count
             })
             .expect("the GPU draws the dashboard");
@@ -656,6 +671,7 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
         return;
     };
     let mut measure_frame = |memory: &str, base: &mut VulkanBase| {
+        let mut fonts = HostFonts::new();
         let mut solve_times = Vec::new();
         let mut count = 0;
         let mut draw_times = base
@@ -671,12 +687,13 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
                         0,
                         None,
                         None,
-                        &BakedAtlas,
+                        &mut fonts,
                         &mut *slot.primitives,
                     );
                     solve_times.push(started.elapsed());
                     count = solved.emitted_primitives;
                 }
+                fonts.glyphs.write_staged(slot.glyph_pages);
                 count
             })
             .expect("the GPU draws the dashboard");
@@ -708,8 +725,10 @@ fn measure_dashboard_solve_cache() {
     let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
     let narrower_rect = ClipRect::from_viewport(0, 0, VIEW_W - 1, VIEW_H);
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
-    let mut solve =
-        |view: &mut View, view_rect, mouse_x| view.solve(view_rect, mouse_x, -1, &mut primitives);
+    let mut fonts = HostFonts::new();
+    let mut solve = |view: &mut View, view_rect, mouse_x| {
+        view.solve(view_rect, mouse_x, -1, &mut fonts, &mut primitives)
+    };
     let solved = solve(&mut view, view_rect, -1);
     println!(
         "dashboard solve cache: {elements} elements, {} primitives kept, {} bytes",

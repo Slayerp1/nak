@@ -19,18 +19,19 @@ nak-ui.workspace = true
 ash.workspace = true
 bytemuck.workspace = true
 ed25519-dalek.workspace = true
+miniz_oxide.workspace = true
 png.workspace = true
 sha2.workspace = true
+skrifa.workspace = true
 winit.workspace = true
+zeno.workspace = true
 
 [dev-dependencies]
 nak-pack.workspace = true
 nakd.workspace = true
 
 [build-dependencies]
-nak-abi.workspace = true
-skrifa.workspace = true
-zeno.workspace = true
+miniz_oxide.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

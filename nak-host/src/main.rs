@@ -4,6 +4,7 @@ pub mod atlas;
 pub mod data_dir;
 pub mod fetch;
 pub mod frame_log;
+pub mod glyphs;
 pub mod input_region;
 pub mod layout;
 pub mod os;

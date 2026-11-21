@@ -269,6 +269,8 @@ impl App {
             }
             self.shell.render_opening_frame(size.width, size.height);
             self.timer.mark("guest_first_frame");
+            self.shell.bake_opening_glyphs(size.width, size.height);
+            self.timer.mark("opening_glyphs");
             self.shell.set_render_deadline(Some(MIN_RENDER_DEADLINE));
         }
         let startup = worker.join();

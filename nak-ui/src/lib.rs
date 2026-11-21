@@ -1453,8 +1453,8 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Sets the font size of the text in pixels. The Host draws the baked size nearest it, 12, 14, 16, 20 or 24, with a tie going to the larger size, so 18 draws at 20 and 0 draws at 12.
-    /// A line of text is 15, 17, 19, 24 and 29 pixels tall at those five sizes. A size above 1023 counts as 1023.
+    /// Sets the font size of the text in pixels, from 1 to 1023. A size of 0 draws at 12 and a size above 1023 counts as 1023.
+    /// A line of text is 15, 17, 19, 24 and 29 pixels tall at 12, 14, 16, 20 and 24.
     pub const fn font(mut self, px: u16) -> Self {
         self.element.font_size = if px > FONT_PX_MASK { FONT_PX_MASK } else { px };
         self

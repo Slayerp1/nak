@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use super::tab::{MAX_VIEWS, Tab};
 use super::{BAR_HEIGHT, BODY_PADDING, is_bar_always_shown};
-use crate::atlas::BakedAtlas;
+use crate::glyphs::TextMetrics;
 use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
 use crate::view::{BarReveal, Guest, View};
 use nak_abi::{
@@ -80,6 +80,7 @@ const BAR_STYLE: Style = Style::new()
 
 pub(super) fn write_window_bar(
     ui: &mut Ui<&mut LayoutSolver>,
+    metrics: &mut TextMetrics,
     tabs: &[Tab],
     active: usize,
     window_w: u32,
@@ -87,7 +88,7 @@ pub(super) fn write_window_bar(
     has_settings_warning: bool,
 ) {
     let capture_hint_w = has_capture.then(|| {
-        measure_text_width(&BakedAtlas, CAPTURE_HINT, BADGE_FONT_SIZE) as u32
+        measure_text_width(metrics, CAPTURE_HINT, BADGE_FONT_SIZE) as u32
             + 2 * u32::from(BADGE_PADDING_X)
     });
     let strip = calculate_tab_strip(window_w, tabs.len(), capture_hint_w);
@@ -111,7 +112,7 @@ pub(super) fn write_window_bar(
                 let is_active = index == active;
                 let dot_color = pick_trust_color(tab, theme);
                 let label_width = calculate_tab_label_width(width, is_active, dot_color.is_some());
-                let title = fit_tab_title(format_tab_title(tab), label_width);
+                let title = fit_tab_title(metrics, format_tab_title(tab), label_width);
                 ui.tab(
                     item_id(TAB_ID_NAME, tab.serial),
                     item_id(TAB_CLOSE_ID_NAME, tab.serial),
@@ -377,18 +378,16 @@ fn format_tab_title(tab: &Tab) -> Cow<'_, str> {
     ))
 }
 
-fn fit_tab_title<'a>(title: Cow<'a, str>, width: u16) -> Cow<'a, str> {
+fn fit_tab_title<'a>(metrics: &mut TextMetrics, title: Cow<'a, str>, width: u16) -> Cow<'a, str> {
     let width = i32::from(width);
-    if measure_text_width(&BakedAtlas, &title, TAB_FONT_SIZE) <= width {
+    if measure_text_width(metrics, &title, TAB_FONT_SIZE) <= width {
         return title;
     }
-    let room = width - measure_text_width(&BakedAtlas, TAB_TITLE_CUT, TAB_FONT_SIZE);
+    let room = width - measure_text_width(metrics, TAB_TITLE_CUT, TAB_FONT_SIZE);
     let end = title
         .char_indices()
         .map(|(index, _)| index)
-        .take_while(|&index| {
-            measure_text_width(&BakedAtlas, &title[..index], TAB_FONT_SIZE) <= room
-        })
+        .take_while(|&index| measure_text_width(metrics, &title[..index], TAB_FONT_SIZE) <= room)
         .last()
         .unwrap_or(0);
     Cow::Owned(format!("{}{TAB_TITLE_CUT}", title[..end].trim_end()))

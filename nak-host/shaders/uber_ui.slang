@@ -1,3 +1,5 @@
+static const float TEXT_INVERSE_GAMMA = 1.0 / 1.45;
+
 struct GpuPrimitive {
     float2   pos;               // 0..8:   Device pixels (x, y)
     float2   size;              // 8..16:  Device pixels (w, h)
@@ -107,8 +109,13 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         int2 local_px = clamp(int2(floor(frag_px - p.pos)), int2(0), glyph_size - int2(1));
         uint32_t byte_idx = atlas_offset + uint32_t(local_px.y * glyph_size.x + local_px.x);
         float coverage = float(read_atlas_byte(byte_idx)) * (1.0 / 255.0);
-
-        return unpack_premul(p.bg_color) * coverage;
+        // Light text keeps its coverage raised to 1/gamma and dark text the mirror of it, so stems blend to the weight of
+        // the font on dark and on light backgrounds in the sRGB values the swapchain stores
+        float4 color = unpack_premul(p.bg_color);
+        float luma = dot(unpack_raw(p.bg_color).rgb, float3(0.2126, 0.7152, 0.0722));
+        float dark = 1.0 - pow(1.0 - coverage, TEXT_INVERSE_GAMMA);
+        float light = pow(coverage, TEXT_INVERSE_GAMMA);
+        return color * lerp(dark, light, luma);
     }
 
     // KIND 3: Pure Shadow Primitive

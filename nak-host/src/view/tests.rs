@@ -6,11 +6,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use super::*;
-use crate::atlas::PIXELS;
 use crate::fetch::LoadPayload;
 use crate::fetch::tests::{build_header, parse_link, serve_reply};
+use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
 use crate::layout::tests::TestArena;
-use crate::layout::{NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
+use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::sandbox::test_support::{
     TEST_KEY, build_overlapping_frame_image, build_panic_image, build_static_frame_image,
@@ -20,7 +20,8 @@ use crate::sandbox::test_support::{
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use nak_abi::{
     ARENA_CODE_OFFSET, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, LAYOUT_TEXT_WRAP,
-    LEAF_KIND_MASK, NAK_MAGIC, PRIM_KIND_PIXELS, UiElement, WIRE_STATUS_OK, WIRE_VERSION,
+    LEAF_KIND_MASK, NAK_MAGIC, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement, WIRE_STATUS_OK,
+    WIRE_VERSION,
 };
 use nak_ui::item_id;
 use winit::event::Ime;
@@ -33,6 +34,8 @@ const CACHE_IDLE_FRAMES: usize = 5;
 const CACHE_SCROLL_Y: i32 = 240;
 const CACHE_SLOT_COUNT: usize = 2;
 const SOLVE_ATLAS_BYTES: usize = 64 * 1024;
+const FLIP_PAGE_BYTES: u32 = 64 * 1024;
+const SMALL_PAGE_BYTES: u32 = 4096;
 const NO_POINTER: [i32; 2] = [-1, -1];
 const REDRAW_AT_US: u64 = 2_500;
 const HOT_FRAME_INSTRUCTIONS: u32 = calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS);
@@ -502,7 +505,7 @@ fn about_addresses_open_pages_paths_open_guests_and_the_scroll_stops_at_the_cont
         let mut view = View::from_page(page);
         view.render(FrameContext::default(), &mut timings);
         let view_rect = ClipRect::from_viewport(0, 72, 1280, view_h);
-        view.solve(view_rect, -1, -1, &mut []);
+        view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut []);
         view.scroll_by(-1_000_000);
         view
     };
@@ -520,7 +523,7 @@ fn the_scroll_thumb_spans_the_pane_keeps_its_minimum_and_moves_the_content_by_it
         let mut view = View::from_page(page);
         view.render(FrameContext::default(), &mut timings);
         let view_rect = ClipRect::from_viewport(0, 72, 1280, view_h);
-        view.solve(view_rect, -1, -1, &mut []);
+        view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut []);
         view
     };
     assert_eq!(
@@ -604,6 +607,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     let path = env::temp_dir().join(format!("nak-solve-cache-{}.nak", process::id()));
     fs::write(&path, &packed.image).unwrap();
     let mut view = View::open_file(&path).unwrap();
+    let mut fonts = HostFonts::new();
     let viewport = FrameContext {
         viewport_w: CACHE_VIEW_W,
         viewport_h: CACHE_VIEW_H,
@@ -614,10 +618,10 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     let mut timings = FrameTimings::default();
 
     view.render(viewport, &mut timings);
-    solve_idle_frames(&mut view, wide, NO_POINTER);
+    solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
 
     view.input.scroll_y = CACHE_SCROLL_Y;
-    solve_idle_frames(&mut view, wide, NO_POINTER);
+    solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
     assert_eq!(view.input.scroll_y, CACHE_SCROLL_Y);
 
     view.focus_field(item_id("field", 0));
@@ -625,57 +629,65 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     field.edit.insert(&"0123456789".repeat(6));
     field.pending_flags = FRAME_INPUT_TEXT_EDITED;
     view.render(viewport, &mut timings);
-    solve_idle_frames(&mut view, wide, NO_POINTER);
+    solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
     assert!(view.solver.get_field_scroll()[0] > 0);
     let field = view.input.field_edit.as_mut().unwrap();
     field.edit.apply_ime(&Ime::Preedit("é".to_owned(), None));
-    solve_and_compare(&mut view, wide, NO_POINTER, CACHE_PRIMITIVES, 0);
+    solve_and_compare(&mut view, &mut fonts, wide, NO_POINTER, CACHE_PRIMITIVES, 0);
     let field = view.input.field_edit.as_mut().unwrap();
     field.edit.apply_ime(&Ime::Disabled);
 
     let (target, pointer) = find_clickable_center(&view, 0);
-    solve_idle_frames(&mut view, wide, pointer);
+    solve_idle_frames(&mut view, &mut fonts, wide, pointer);
 
     let click = FrameContext {
         clicked_id: target,
         ..viewport
     };
     view.render(click, &mut timings);
-    solve_idle_frames(&mut view, wide, pointer);
+    solve_idle_frames(&mut view, &mut fonts, wide, pointer);
 
     view.render(viewport, &mut timings);
-    solve_idle_frames(&mut view, wide, pointer);
+    solve_idle_frames(&mut view, &mut fonts, wide, pointer);
 
-    solve_idle_frames(&mut view, narrow, NO_POINTER);
+    solve_idle_frames(&mut view, &mut fonts, narrow, NO_POINTER);
 
     view.input.selection = Some(find_text_selection(&view));
-    solve_idle_frames(&mut view, narrow, NO_POINTER);
+    solve_idle_frames(&mut view, &mut fonts, narrow, NO_POINTER);
 
     let (load_sender, _loads) = mpsc::channel();
     let wake = Arc::new(Mutex::new(None));
     assert!(view.reload(&load_sender, &wake));
     fs::remove_file(&path).unwrap();
     view.render(viewport, &mut timings);
-    solve_idle_frames(&mut view, wide, NO_POINTER);
+    solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
 
     let squeezed_capacity = view.solve_cache.result.emitted_primitives / 2;
-    let squeezed = solve_and_compare(&mut view, wide, NO_POINTER, squeezed_capacity, 0);
+    let squeezed = solve_and_compare(
+        &mut view,
+        &mut fonts,
+        wide,
+        NO_POINTER,
+        squeezed_capacity,
+        0,
+    );
     assert!(squeezed.solved.dropped_primitives > 0);
     assert_ne!(view.solve_cache.idle_frames, COPY_IDLE_FRAMES);
-    solve_idle_frames(&mut view, wide, NO_POINTER);
+    solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
 
     let remote = RemoteAddress::parse("nak://127.0.0.1:9/absent.nak").unwrap();
     let mut failed = View::from_source(ViewSource::Remote(remote));
     failed.render(viewport, &mut timings);
-    solve_idle_frames(&mut failed, wide, NO_POINTER);
+    solve_idle_frames(&mut failed, &mut fonts, wide, NO_POINTER);
     failed.finish_load(Err(LoadError::Connect(String::new())));
-    solve_idle_frames(&mut failed, wide, NO_POINTER);
+    solve_idle_frames(&mut failed, &mut fonts, wide, NO_POINTER);
 }
 
 // Catches a kept solve whose picture keeps the atlas offset of the slot it was first solved in, a copy frame that places no picture, a solve with a picture that is never kept, and pixels that reach the atlas different from the buffer of the guest.
 #[test]
 fn idle_frames_with_visible_pixels_point_into_the_atlas_slot_they_are_given() {
     let mut view = open_showcase("nak-solve-slots");
+    let mut fonts = HostFonts::new();
     let viewport = FrameContext {
         viewport_w: CACHE_VIEW_W,
         viewport_h: CACHE_VIEW_H,
@@ -683,7 +695,7 @@ fn idle_frames_with_visible_pixels_point_into_the_atlas_slot_they_are_given() {
     };
     let wide = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), CACHE_VIEW_H.into());
     view.render(viewport, &mut FrameTimings::default());
-    view.solve(wide, NO_POINTER[0], NO_POINTER[1], &mut []);
+    view.solve(wide, NO_POINTER[0], NO_POINTER[1], &mut fonts, &mut []);
     view.scroll_by(-1_000_000);
     let element = view
         .solver
@@ -699,7 +711,14 @@ fn idle_frames_with_visible_pixels_point_into_the_atlas_slot_they_are_given() {
         .to_vec();
     for frame in 0..CACHE_IDLE_FRAMES {
         let slot = frame % CACHE_SLOT_COUNT;
-        let compared = solve_and_compare(&mut view, wide, NO_POINTER, CACHE_PRIMITIVES, slot);
+        let compared = solve_and_compare(
+            &mut view,
+            &mut fonts,
+            wide,
+            NO_POINTER,
+            CACHE_PRIMITIVES,
+            slot,
+        );
         let emitted = &compared.primitives[..compared.solved.emitted_primitives];
         let pictures = filter_primitives(emitted, PRIM_KIND_PIXELS);
         assert_eq!(pictures.len(), 1);
@@ -716,6 +735,7 @@ fn idle_frames_with_visible_pixels_point_into_the_atlas_slot_they_are_given() {
 #[test]
 fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one() {
     let mut view = open_showcase("nak-solve-pointer");
+    let mut fonts = HostFonts::new();
     let viewport = FrameContext {
         viewport_w: CACHE_VIEW_W,
         viewport_h: CACHE_VIEW_H,
@@ -724,27 +744,96 @@ fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one()
     let wide = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), CACHE_VIEW_H.into());
     let mut timings = FrameTimings::default();
     view.render(viewport, &mut timings);
-    solve_idle_frames(&mut view, wide, NO_POINTER);
+    solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
     let (first_id, first) = find_clickable_center(&view, 0);
     let beside_first = [first[0] + 1, first[1]];
     assert_eq!(view.hit_test(beside_first[0], beside_first[1]), first_id);
     let (second_id, second) = find_clickable_center(&view, first_id);
     view.render(viewport, &mut timings);
-    solve_idle_frames(&mut view, wide, first);
-    let at_first = solve_and_compare(&mut view, wide, beside_first, CACHE_PRIMITIVES, 0);
+    solve_idle_frames(&mut view, &mut fonts, wide, first);
+    let at_first = solve_and_compare(
+        &mut view,
+        &mut fonts,
+        wide,
+        beside_first,
+        CACHE_PRIMITIVES,
+        0,
+    );
     assert!(view.is_copying_kept_solve());
     assert_eq!(at_first.solved.hot_id, first_id);
-    let at_second = solve_and_compare(&mut view, wide, second, CACHE_PRIMITIVES, 0);
+    let at_second = solve_and_compare(&mut view, &mut fonts, wide, second, CACHE_PRIMITIVES, 0);
     assert!(!view.is_copying_kept_solve());
     assert_eq!(at_second.solved.hot_id, second_id);
     assert_ne!(at_second.primitives, at_first.primitives);
     view.input.pressed_id = second_id;
-    solve_idle_frames(&mut view, wide, second);
+    solve_idle_frames(&mut view, &mut fonts, wide, second);
     view.input.pressed_id = 0;
     view.input.scroll_y = CACHE_SCROLL_Y;
     assert_eq!(view.hit_test(second[0], second[1]), second_id);
-    solve_idle_frames(&mut view, wide, second);
+    solve_idle_frames(&mut view, &mut fonts, wide, second);
     assert_ne!(view.hit_test(second[0], second[1]), second_id);
+}
+
+// Catches a kept solve that copies the glyph offsets of the page the cache flipped away from, which draws from a page the
+// next frames rewrite
+#[test]
+fn a_flip_of_the_glyph_pages_solves_the_view_again_from_the_live_page() {
+    let mut view = View::from_page(HostPage::Home);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let view_rect = ClipRect::from_viewport(0, 0, 1280, 800);
+    let mut fonts = HostFonts::with_page_bytes(FLIP_PAGE_BYTES);
+    let mut primitives = vec![GpuPrimitive::default(); CACHE_PRIMITIVES];
+    for frame in 1..=4 {
+        fonts.glyphs.start_frame(frame);
+        view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
+    }
+    assert!(view.is_copying_kept_solve());
+    fonts.glyphs.start_frame(5);
+    let epoch = fonts.glyphs.epoch();
+    let flipped = (40..400).find(|&font_size| {
+        fonts.glyphs.find_glyph('W', font_size, 0);
+        fonts.glyphs.epoch() != epoch
+    });
+    assert!(flipped.is_some());
+    let solved = view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
+    assert!(!view.is_copying_kept_solve());
+    let glyphs = filter_primitives(
+        &primitives[..solved.emitted_primitives],
+        PRIM_KIND_GLYPH_GRAY,
+    );
+    assert!(!glyphs.is_empty());
+    for glyph in glyphs {
+        let offset = glyph.kind_and_offset & 0x00FF_FFFF;
+        assert!(
+            (FLIP_PAGE_BYTES..2 * FLIP_PAGE_BYTES).contains(&offset),
+            "{glyph:?} reads outside the live page"
+        );
+    }
+}
+
+// Catches a solve with glyphs left for the next frame that the View keeps and copies, which never draws those glyphs
+#[test]
+fn a_solve_with_glyphs_left_out_of_the_atlas_is_never_kept() {
+    let count_copies = |page_bytes| {
+        let mut view = View::from_page(HostPage::Home);
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        let view_rect = ClipRect::from_viewport(0, 0, 1280, 800);
+        let mut fonts = HostFonts::with_page_bytes(page_bytes);
+        let mut primitives = vec![GpuPrimitive::default(); CACHE_PRIMITIVES];
+        (1..=CACHE_IDLE_FRAMES as u64)
+            .filter(|&frame| {
+                fonts.glyphs.start_frame(frame);
+                let solved = view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
+                assert_eq!(
+                    solved.dropped_primitives > 0,
+                    fonts.glyphs.has_missing_glyphs()
+                );
+                view.is_copying_kept_solve()
+            })
+            .count()
+    };
+    assert_eq!(count_copies(SMALL_PAGE_BYTES), 0);
+    assert!(count_copies(FLIP_PAGE_BYTES) > 0);
 }
 
 // Catches a prefix that stops inside a character, a suffix that starts inside one, a field of one line whose dropped line
@@ -997,11 +1086,16 @@ fn assert_out_of_fuel(view: &View, timings: &FrameTimings, instruction_limit: u3
     assert!(text.contains(&limit), "{text}");
 }
 
-fn solve_idle_frames(view: &mut View, view_rect: ClipRect, pointer: [i32; 2]) {
+fn solve_idle_frames(
+    view: &mut View,
+    fonts: &mut HostFonts,
+    view_rect: ClipRect,
+    pointer: [i32; 2],
+) {
     let copies = (0..CACHE_IDLE_FRAMES)
         .filter(|&frame| {
             let slot = frame % CACHE_SLOT_COUNT;
-            solve_and_compare(view, view_rect, pointer, CACHE_PRIMITIVES, slot);
+            solve_and_compare(view, fonts, view_rect, pointer, CACHE_PRIMITIVES, slot);
             view.solve_cache.idle_frames == COPY_IDLE_FRAMES
         })
         .count();
@@ -1020,6 +1114,7 @@ struct ComparedFrame {
 
 fn solve_and_compare(
     view: &mut View,
+    fonts: &mut HostFonts,
     view_rect: ClipRect,
     pointer: [i32; 2],
     capacity: usize,
@@ -1037,12 +1132,13 @@ fn solve_and_compare(
         hot_index: None,
         is_pressed: false,
         focus_ring_id: view.input.focus_ring_id,
+        atlas_epoch: fonts.glyphs.epoch(),
     };
-    let atlas_base = (PIXELS.len() + slot * SOLVE_ATLAS_BYTES) as u32;
+    let atlas_base = (GLYPH_PAGES_BYTES + slot * SOLVE_ATLAS_BYTES) as u32;
     let mut atlas_slot = vec![0u8; SOLVE_ATLAS_BYTES];
     let mut primitives = vec![GpuPrimitive::default(); capacity];
     let [mouse_x, mouse_y] = pointer;
-    let solved = view.solve(view_rect, mouse_x, mouse_y, &mut primitives);
+    let solved = view.solve(view_rect, mouse_x, mouse_y, fonts, &mut primitives);
     let dropped = view.place_images(
         &mut Atlas::new(&mut atlas_slot, atlas_base),
         &mut primitives,
@@ -1050,7 +1146,7 @@ fn solve_and_compare(
     let cached_nodes = collect_solved_nodes(&view.solver);
     let mut full_slot = vec![0u8; SOLVE_ATLAS_BYTES];
     let mut full = vec![GpuPrimitive::default(); capacity];
-    let reference = view.run_solver(key, pointer, &mut full);
+    let reference = view.run_solver(key, pointer, fonts, &mut full);
     let full_dropped = view.place_images(&mut Atlas::new(&mut full_slot, atlas_base), &mut full);
     assert_eq!(solved, reference);
     assert_eq!(dropped, full_dropped);

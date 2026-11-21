@@ -36,6 +36,9 @@ const RESIZE_STEPS_PER_SWEEP: u32 = 60;
 const RESIZE_INTERVAL: Duration = Duration::from_millis(16);
 const RESIZE_SETTLE_TIME: Duration = Duration::from_secs(3);
 const RESIZE_RUN_TIME: Duration = Duration::from_secs(20);
+// @PERF Every change of the title redraws the button of the taskbar in explorer.exe, about 0.9 ms of its CPU, so a guest
+// with a counter in its title cost explorer 13 % of a core at 144 Hz
+const TITLE_INTERVAL: Duration = Duration::from_millis(250);
 
 pub struct VulkanStartup {
     pub base: Result<VulkanBase, RendererError>,
@@ -50,6 +53,7 @@ pub struct App {
     shell                     : Shell,
     title                     : String,
     next_title                : String,
+    title_set_at              : Option<Instant>,
     timer                     : StartupTimer,
     present_mode              : vk::PresentModeKHR,
     present_mode_is_automatic : bool,
@@ -83,6 +87,7 @@ impl App {
             worker: Some(worker),
             title,
             next_title: String::new(),
+            title_set_at: None,
             shell,
             timer,
             present_mode: present_mode.unwrap_or(DEFAULT_PRESENT_MODE),
@@ -204,6 +209,7 @@ impl ApplicationHandler for App {
             self.request_redraw();
         }
         let resize_wake = self.step_resize_run(event_loop, now);
+        let title_wake = self.update_title(now);
         self.update_pointer_lock();
         self.update_ime();
         let deadline = self
@@ -211,6 +217,7 @@ impl ApplicationHandler for App {
             .get_next_deadline()
             .into_iter()
             .chain(resize_wake)
+            .chain(title_wake)
             .min();
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -398,7 +405,6 @@ impl App {
         if needs_timings_frame {
             self.request_redraw();
         }
-        self.update_title();
         Ok(())
     }
 
@@ -546,15 +552,22 @@ impl App {
         self.request_redraw();
     }
 
-    fn update_title(&mut self) {
+    // Returns when a title that waits for `TITLE_INTERVAL` goes to the window, and the title of the latest frame wins
+    fn update_title(&mut self, now: Instant) -> Option<Instant> {
         self.shell.write_window_title(&mut self.next_title);
         if self.next_title == self.title {
-            return;
+            return None;
+        }
+        let due = (self.title_set_at).map(|set_at| set_at + TITLE_INTERVAL);
+        if let Some(due) = due.filter(|&due| now < due) {
+            return Some(due);
         }
         if let Some(window) = &self.window {
             window.set_title(&self.next_title);
         }
         mem::swap(&mut self.title, &mut self.next_title);
+        self.title_set_at = Some(now);
+        None
     }
 
     fn get_window_size(&self) -> Option<PhysicalSize<u32>> {

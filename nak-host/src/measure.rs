@@ -755,3 +755,52 @@ fn measure_dashboard_solve_cache() {
         MEASURED_DASHBOARD_FRAMES * elements
     });
 }
+
+#[test]
+#[ignore]
+fn measure_doom_timedemo() {
+    let Some(image) = read_doom_image() else {
+        return;
+    };
+    let runs: usize = env::var("NAK_DOOM_RUNS").map_or(3, |value| value.parse().unwrap());
+    let timedemo = nak_ui::id("timedemo");
+    let click = 301u64;
+    let mut times = Vec::new();
+    for _ in 0..runs {
+        let verified = verify_nak(&image).unwrap();
+        let mut instance = NakInstance::new(&verified).unwrap();
+        let mut demo = Duration::ZERO;
+        let mut instructions = 0u64;
+        for call in 0..=click + 5_000 {
+            let hover_id = if call == 300 || call == click {
+                timedemo
+            } else {
+                0
+            };
+            let context = FrameContext {
+                viewport_w: 1030,
+                viewport_h: 700,
+                timestamp_us: 1_000_000 + call * 4_000,
+                hover_id,
+                hover_ids: [hover_id, 0, 0, 0, 0, 0],
+                clicked_id: if call == click { timedemo } else { 0 },
+                ..FrameContext::default()
+            };
+            let started = Instant::now();
+            let fuel = instance.run_render(context, &[]).unwrap();
+            if call > click {
+                demo += started.elapsed();
+                instructions += u64::from(fuel.instructions);
+            }
+        }
+        let ms = demo.as_secs_f64() * 1e3;
+        println!("doom timedemo run: {instructions} instructions in 5000 calls, {ms:.1} ms");
+        times.push(ms);
+    }
+    times.sort_by(f64::total_cmp);
+    println!(
+        "doom timedemo: best {:.1} ms, median {:.1} ms",
+        times[0],
+        times[times.len() / 2]
+    );
+}

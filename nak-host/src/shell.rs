@@ -3263,7 +3263,7 @@ impl HiddenBudget {
         }
     }
 
-    // @SECURITY A refill counts one full minute at most, so the product stays far inside i64 whatever the clock says
+    // @INVARIANT A refill counts one full minute at most, so the product stays far inside i64 for any reading of the clock
     fn charge(&mut self, spent: u32, now_us: u64) {
         let elapsed_us = now_us
             .saturating_sub(self.updated_us)

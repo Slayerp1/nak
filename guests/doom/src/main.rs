@@ -72,7 +72,7 @@ const CLOCK_BASE_MS: u32 = 1_000;
 const TICS_PER_SECOND: c_int = 35;
 const GS_LEVEL: c_int = 0;
 const MOUSE_TURN_NUMERATOR: c_int = 5;
-// The motion comes in sixteenths of a count, so 4 sixteenths keep the turn of one count of the mouse
+// The motion comes in sixteenths of a count, so a denominator of 4 counts in sixteenths keeps the turn of 5 / 4 per count
 const MOUSE_TURN_DENOMINATOR: c_int = 4 * SUBPX_PER_UNIT;
 const WHEEL_SUBPX_PER_NOTCH_PX: i32 = 48 * SUBPX_PER_UNIT;
 const MAX_MOUSE_TURN_PER_TIC: c_int = 2048;

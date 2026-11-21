@@ -355,7 +355,8 @@ impl Translator {
         translator
     }
 
-    // @PERF A loop runs at a speed set by where a 64 byte boundary falls inside it, so each loop that fits one block starts on a boundary, and a loop inside an aligned one already sits in its block
+    // @PERF A loop runs at a speed set by where a 64 byte boundary falls inside it, so each loop of up to nine
+    // instructions that fits one block starts on a boundary, and a loop inside an aligned one already sits in its block
     fn keep_loop_in_one_block(&mut self, words: &[u32], start: u32) {
         let length = self.loop_lengths[start as usize];
         if length == 0 || length > MAX_KEPT_LOOP_INSTRUCTIONS || start < self.aligned_until {
@@ -793,7 +794,9 @@ fn calculate_loop_weights(words: &[u32]) -> Vec<u64> {
             depth_changes[index as usize + 1] -= 1;
         }
     }
-    // @PERF A jump back from a cold block counts as a loop around everything it skips, so a weight that grew with the depth gave such blocks a thousand times the weight of the loop that runs, and one weight for every instruction inside a loop measured 14 % faster on the dashboard with DOOM unchanged
+    // @PERF A jump back from a cold block counts as a loop around everything it skips, so a weight that grew with the
+    // depth gave such blocks a thousand times the weight of the loop that runs, and one weight for every instruction
+    // inside a loop measured 14 % faster on the dashboard with no DOOM row slower
     let mut depth = 0;
     depth_changes[..words.len()]
         .iter()
@@ -884,7 +887,8 @@ fn format_hex(bytes: &[u8]) -> String {
     pairs.join(" ")
 }
 
-// @INVARIANT The translated code finds the continuation at `[rsp + 128]` and register `x` at `[rsp + 4*x]`, so one more push here moves both and breaks every exit
+// @INVARIANT The translated code finds the continuation at `[rsp + 128]`, register `x` at `[rsp + 4*x]`, and the fuel
+// and register pointers above the register block, so one more push here moves one of them and breaks every exit
 #[unsafe(naked)]
 unsafe extern "sysv64" fn enter_native_code(
     regs: *mut [u32; 32],

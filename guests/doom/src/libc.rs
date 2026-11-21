@@ -250,7 +250,8 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
     if is_writing {
         save.file.len = 0;
     } else {
-        // @PERF G_DoLoadGame opens the save before it loads the level, and without the precache the load tic of E1M6 on Ultra-Violence fits the 7 M budget
+        // @PERF G_DoLoadGame opens the save before it loads the level, and the precache stays off for that load, which
+        // keeps the load tic of E1M6 on Ultra-Violence at 6.90 M instructions
         unsafe { precache = 0 };
     }
     ptr::from_mut(&mut save.file).cast()

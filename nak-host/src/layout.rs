@@ -164,9 +164,9 @@ impl ClipRect {
         }
     }
 
-    // @INVARIANT: Contraction mapping on `[self.min, self.max]`. When `self` is rooted at a
-    // viewport inside `[0 .. u16::MAX]`, `intersect` never produces negative or `> u16::MAX`
-    // coordinates even if `other` has negative `scroll_y` coordinates or `800,000 px` column heights.
+    // @INVARIANT A contraction on `[self.min, self.max]`. With `self` rooted at a viewport inside the range of a `u16`,
+    // `intersect` gives no coordinate below 0 or above that range, even for an `other` with a negative `scroll_y` or a
+    // column 800,000 px high.
     #[inline]
     pub fn intersect(self, other: Self) -> Self {
         let min_x = self.min_x.max(other.min_x).min(self.max_x);
@@ -475,9 +475,9 @@ pub struct TextInput {
     pub is_multiline : bool,
 }
 
-// @PERF The snapshot puts every element on one cache line, which made the fresh and the drag solve of the dashboard
-// about 3 % faster than 56 bytes at an 8-byte alignment. The alignment sits on this wrapper so `UiElement`, `Style`
-// and the stack frames that hold them keep the alignment of 8
+// @PERF The snapshot puts every element on one cache line, and with the 64 byte element the fresh solve of the
+// dashboard measured 2.8 % and the drag solve 1.3 % faster than with 56 bytes at an 8-byte alignment. The alignment
+// sits on this wrapper so `UiElement`, `Style` and the stack frames that hold them keep the alignment of 8
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Default, Pod, Zeroable)]
 pub struct CacheAlignedElement(pub UiElement);
@@ -1106,7 +1106,8 @@ impl LayoutSolver {
         }
         self.solved_node_count = n;
 
-        // @INVARIANT Pass 1 reads only the elements, their texts with the composed preedit and the baked glyph metrics, so the View's rect, the scroll, the pointer, the selection and a focus with no preedit leave its results as they are. A preedit changes the text of its field, so a solve that composes one and the solve after it run Pass 1 again
+        // @INVARIANT Pass 1 reads only the elements, their ext records, their texts with the composed preedit and the baked
+        // glyph metrics, so the View's rect, the scroll, the pointer, the selection and a focus with no preedit leave its results as they are. A preedit changes the text of its field, so a solve that composes one and the solve after it run Pass 1 again
         if self.intrinsic.len() != n || was_composed || self.composed.is_some() {
             self.measure_intrinsic_nodes(atlas);
             self.measure_key = None;
@@ -2623,19 +2624,9 @@ impl LayoutSolver {
     }
 
     // @PERF Stays out of line, so `solve` carries only the decisions
-    // @PERF The primitives are written straight into the mapped ring slot. Five points keep it fast.
-    // (1) The slot is write-combining memory behind PCIe. One read from it costs 1 to 2 µs at Gen1, so
-    //     the solver never reads the slot back. It only writes and keeps the `written` cursor in a local.
-    // (2) The writes happen one primitive at a time inside this loop, so the transfer over the link runs
-    //     while the solver computes the next primitive. A `Vec` with one memcpy at the end measured
-    //     12 % slower at 17,074 primitives (880 µs against 775 µs on the RTX 3070).
-    // (3) The store kind makes no difference. memcpy, SSE2 aligned stores, SSE2 and AVX2 non-temporal
-    //     stores all measured 23 GB/s into the BAR and 31 GB/s into system memory from 512 KB to 4 MB.
-    // (4) The bandwidth is the link's. The GPU idles at PCIe Gen1 and P8 with about 3 GB/s into the
-    //     BAR and reaches Gen4 with 23 GB/s only under GPU load. No host code changes that.
-    // (5) The slots are zeroed once at creation, so the `&mut [GpuPrimitive]` over the ring slot and the
-    //     `&mut [u8]` over the atlas slot stay valid for the whole run.
-    // A change that buffers the primitives before the slot or reads the slot back brings the cost back.
+    // @PERF The primitives are written straight into the mapped ring slot, one at a time and never read back, for the
+    // five reasons at `Renderer::open_slot`. A change that buffers the primitives before the slot or reads the slot back
+    // brings the cost back.
     #[inline(never)]
     fn emit_primitives(
         &mut self,
@@ -3065,7 +3056,9 @@ impl LayoutSolver {
         }
     }
 
-    // @PERF Stays cold and out of line, so the Pass 4 loop keeps its registers and its stack frame for the elements that hold no pixels. Written inside the loop, the same lines left the solve of the 100,006 element dashboard 1.7 to 2.6 % slower on screen
+    // @PERF Stays cold and out of line, so the Pass 4 loop keeps its registers and its stack frame for the elements that
+    // hold no pixels. Written inside the loop, the same lines left the drag of 100,006 element dashboards 1.1 to 2.6 %
+    // slower on screen beside two DOOM, and 0.7 to 4.8 % with four dashboards
     #[cold]
     #[inline(never)]
     fn record_image_placement(
@@ -3493,7 +3486,8 @@ struct PlaceKey {
     scroll_y: i32,
 }
 
-// @INVARIANT Pass 0 keeps the elements and the text of a frame inside the frame arena, so a count of children, an index and a count of lines all fit a `u32`. Root `0` has no parent and every child has an index above `0`, so `0` ends a list of children
+// @INVARIANT Pass 0 keeps the elements inside the Frame Arena and the copied text under `MAX_TEXT_BYTES`, so a count of
+// children, an index and a count of lines all fit a `u32`. Root `0` has no parent and every child has an index above `0`, so `0` ends a list of children
 // @PERF Passes 2 to 4 read this node of every element in every solve, so its widths stay `i32` and an element takes 32 bytes. Widened to `i64` the node takes 40 bytes again
 #[rustfmt::skip]
 #[derive(Copy, Clone, Default)]
@@ -3668,7 +3662,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
                     AppendError::OutputFull => LayoutError::TextScratchOverflow,
                 });
             }
-            // @PERF `append_slice` copies exactly `text_len` bytes, so the element keeps its `text_len`
+            // @INVARIANT `append_slice` copies exactly `text_len` bytes, so the element keeps its `text_len`
             self.snap_text_offsets[index] = start as u32;
             self.has_invalid_text |= is_continuation_byte_at(self.text_bytes, start);
         }
@@ -3678,7 +3672,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
 
 impl Pass0Visitor<'_> {
     // @PERF Stays out of line so the Pass 0 loop keeps its size for the elements that hold no pixels. Inlined, Pass 0 of
-    // 100,000 elements with no pixels measured 11 % slower. It takes the fields it reads by value, since a
+    // 100,000 elements with no pixels measured 13 % slower. It takes the fields it reads by value, since a
     // reference to the element of the loop would put every element on the stack.
     #[inline(never)]
     fn copy_rgba_pixels(

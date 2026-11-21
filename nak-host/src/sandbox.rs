@@ -1,7 +1,8 @@
 //! Trust boundary around an untrusted `.nak` guest.
-//! Verifies the Ed25519 signature and `JALR` jump table before loading, reserves an isolated virtual address space with
-//! lower and upper guard pages, runs each call on the JIT where the host has it and on the interpreter otherwise under one
-//! exact instruction limit, and installs the fault handler that turns a fault in native code into an exit.
+//! Verifies the Ed25519 signature before loading, reserves an isolated virtual address space with lower and upper guard
+//! pages, runs each call on the JIT where the host has it and on the interpreter otherwise under one exact instruction
+//! limit with every `JALR` target checked as it runs, and installs the fault handler that turns a fault in native code
+//! into an exit.
 //! Guest output reaches the Host only as copies that `copy_from_guest` makes for `GuestArena`.
 
 use core::fmt;
@@ -50,8 +51,8 @@ const _: () = assert!(
 );
 
 /// Return address the Host plants in `ra`; a guest `ret` to it ends the call.
-// @SECURITY: Never a valid code target (far above `.text`), so only `JALR` can reach it and only
-// the Host can plant it.
+// @SECURITY Never a valid code target (far above `.text`), so only `JALR` reaches it, and a guest that jumps there
+// itself only ends its own call.
 const RETURN_SENTINEL_PC: u32 = 0xFFFF_FFFC;
 
 /// Instruction budget of one `render()` call after initialization.
@@ -349,11 +350,10 @@ unsafe impl Send for MmuSandbox {}
 impl MmuSandbox {
     fn new(image: &VerifiedNak<'_>) -> io::Result<Self> {
         let alloc_base = os::reserve(TOTAL_RESERVE_BYTES)?;
-        // @INVARIANT: `Self` is built before any commit so an early `?` still releases the
-        // reservation through `Drop`.
+        // @INVARIANT `Self` is built before any commit, so an early `?` still releases the reservation through `Drop`.
         let sandbox = Self {
             alloc_base,
-            // @SAFETY: `GUARD_BYTES < TOTAL_RESERVE_BYTES`, so the offset stays inside the reservation.
+            // @SAFETY `GUARD_BYTES < TOTAL_RESERVE_BYTES`, so the offset stays inside the reservation.
             arena_base: unsafe { alloc_base.add(GUARD_BYTES) },
             layout: image.envelope.layout,
         };
@@ -394,7 +394,7 @@ impl MmuSandbox {
     #[inline(always)]
     fn load<const N: usize>(&self, addr: u32) -> Result<[u8; N], SandboxTrap> {
         let ptr = self.check(addr, N as u32, false)?;
-        // @SAFETY: `check` proved all `N` bytes are committed and readable. `[u8; N]` has alignment 1,
+        // @SAFETY `check` proved all `N` bytes are committed and readable. An array of `N` bytes has alignment 1,
         // so the unaligned addresses `rv32im` allows (and LLVM emits) are sound on the Host.
         Ok(unsafe { ptr.cast::<[u8; N]>().read() })
     }
@@ -402,7 +402,7 @@ impl MmuSandbox {
     #[inline(always)]
     fn store<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) -> Result<(), SandboxTrap> {
         let ptr = self.check(addr, N as u32, true)?;
-        // @SAFETY: `check` proved all `N` bytes are committed and writable; alignment 1 as in `load`.
+        // @SAFETY `check` proved all `N` bytes are committed and writable, with alignment 1 as in `load`.
         unsafe { ptr.cast::<[u8; N]>().write(bytes) };
         Ok(())
     }
@@ -427,13 +427,13 @@ impl MmuSandbox {
         init: &[u8],
         read_only: bool,
     ) -> io::Result<()> {
-        // @PERF: Windows fails `VirtualAlloc` / `VirtualProtect` with `ERROR_INVALID_PARAMETER`
-        // for `dwSize == 0`, so empty optional sections must skip the syscalls entirely.
+        // Windows fails `VirtualAlloc` / `VirtualProtect` with `ERROR_INVALID_PARAMETER` for `dwSize == 0`, so empty
+        // optional sections skip the syscalls entirely.
         if len == 0 {
             return Ok(());
         }
         let len = len as usize;
-        // @SAFETY: Caller guarantees the range lies inside the reservation; `init` fits in it.
+        // @SAFETY The caller guarantees the range lies inside the reservation, and `init` fits in it.
         unsafe {
             let addr = self.arena_base.as_ptr().add(offset as usize);
             os::commit_rw(addr, len)?;
@@ -452,7 +452,7 @@ impl MmuSandbox {
         let l = &self.layout;
         let data_bss_pages = l.data_bss_size.next_multiple_of(OS_PAGE_SIZE);
         let rodata_pages = l.rodata_size.next_multiple_of(OS_PAGE_SIZE);
-        // @PERF: Stack first: compiled guests hit spills and locals far more than any other section.
+        // @PERF Stack first, because compiled guests hit spills and locals far more than any other section.
         let allowed = is_inside(addr, size, l.stack_offset, l.stack_top - l.stack_offset)
             || is_inside(addr, size, l.data_offset, data_bss_pages)
             || is_inside(addr, size, l.frame_arena_offset, l.frame_arena_size)
@@ -474,8 +474,8 @@ impl MmuSandbox {
 
 impl Drop for MmuSandbox {
     fn drop(&mut self) {
-        // @SAFETY: `alloc_base` is the exact pointer returned by `os::reserve(TOTAL_RESERVE_BYTES)`
-        // (never `arena_base`), released exactly once here.
+        // @SAFETY `alloc_base` is the exact pointer `os` returned for the reservation of `TOTAL_RESERVE_BYTES`
+        // (the base below `arena_base`), released exactly once here.
         let released = unsafe { os::release(self.alloc_base.as_ptr(), TOTAL_RESERVE_BYTES) };
         // A failure means wrong arguments (a deterministic Host bug that the first debug test
         // catches); aborting every tab under `panic = "abort"` would be worse than leaking VA.
@@ -533,7 +533,7 @@ impl<'a> GuestArena<'a> {
         visitor.start(count);
         let first = self.locate(self.layout.frame_arena_offset + FRAME_ELEMENTS_OFFSET);
         // @SECURITY One load of each element, which the check reads in its registers and the visitor in the snapshot, so a
-        // guest sharing the Output Region cannot change a value between its check and its use, or `parent_idx` and
+        // guest sharing the Frame Arena cannot change a value between its check and its use, or `parent_idx` and
         // `text_len` between Pass 0 and Pass 4.
         // @SAFETY `frame_fits` proved every element lies inside the committed Frame Arena, and `out` has room for `count`
         // elements.
@@ -817,9 +817,9 @@ trait ElementReader {
 ///
 /// `reader` reads `count` elements inside the committed Frame Arena, and `out` has room for them.
 // @PERF One load of each element, with its fields and its check read from the registers it went into, took Pass 0 of
-// the 10,000 cards 7 % below the 56 bytes of ABI v1. A copy of the whole array and a loop over the copy read every
-// element twice through the L3 cache and were 20 % slower than ABI v1 with no check at all, and chunks of 128 to 512
-// elements that fit the L1 cache were slower still.
+// the 10,000 cards 21 % and of the dashboard 5 % below the 56 byte element with no check. A copy of the whole array and
+// a loop over the copy read every element twice through the L3 cache and were 20 % slower than the 56 byte element with
+// no check, and chunks of 128 to 512 elements that fit the L1 cache were slower still.
 #[inline(always)]
 unsafe fn visit_with<R: ElementReader, V: ElementVisitor>(
     mut reader: R,
@@ -927,9 +927,10 @@ unsafe fn visit_elements<V: ElementVisitor>(
 /// # Safety
 ///
 /// `src .. src + len` is committed and readable, and `dst .. dst + len` is writable Host memory apart from it.
-// @PERF Two overlapping moves under 64 bytes, four 16 byte loads in one `asm!` per 64 bytes and the AVX blocks from
-// 4 KB took Pass 0 of the dashboard 47 % down from one volatile read per element and a `memcpy` per text. `rep movsb`
-// was 7 % slower, and the 128-bit blocks lost to the AVX of the Windows `memcpy` on a buffer that fits the L2 cache.
+// @PERF Two overlapping moves under 64 bytes and four 16 byte loads in one `asm!` per 64 bytes took Pass 0 of the
+// dashboard 33 % below one volatile read per element and a `memcpy` per text, with the elements still copied here, and
+// `rep movsb` left it 7 % above. The AVX blocks from 4 KB keep up with the Windows `memcpy` on a buffer that fits the
+// L2 cache, where the 128-bit blocks gave 124 GB/s to its 154.
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
 #[inline(always)]
 unsafe fn copy_from_guest(dst: *mut u8, src: *const u8, len: usize) {
@@ -1734,13 +1735,13 @@ mod os {
     };
 
     pub(super) fn reserve(len: usize) -> io::Result<NonNull<u8>> {
-        // @SAFETY: A fresh `MEM_RESERVE` at an OS-chosen address touches no existing memory.
+        // @SAFETY A fresh `MEM_RESERVE` at an OS-chosen address touches no existing memory.
         let ptr = unsafe { VirtualAlloc(core::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) };
         NonNull::new(ptr.cast()).ok_or_else(io::Error::last_os_error)
     }
 
     pub(super) unsafe fn commit_rw(addr: *mut u8, len: usize) -> io::Result<()> {
-        // @SAFETY: Caller guarantees `[addr, addr + len)` is inside our own reservation.
+        // @SAFETY The caller guarantees `[addr, addr + len)` is inside our own reservation.
         let ptr = unsafe { VirtualAlloc(addr.cast(), len, MEM_COMMIT, PAGE_READWRITE) };
         if ptr.is_null() {
             Err(io::Error::last_os_error())
@@ -1751,7 +1752,7 @@ mod os {
 
     pub(super) unsafe fn protect_readonly(addr: *mut u8, len: usize) -> io::Result<()> {
         let mut old = 0;
-        // @SAFETY: Caller guarantees `[addr, addr + len)` is committed inside our reservation.
+        // @SAFETY The caller guarantees `[addr, addr + len)` is committed inside our reservation.
         let ok = unsafe { VirtualProtect(addr.cast(), len, PAGE_READONLY, &mut old) };
         if ok == 0 {
             Err(io::Error::last_os_error())
@@ -1761,7 +1762,7 @@ mod os {
     }
 
     pub(super) unsafe fn release(alloc_base: *mut u8, _len: usize) -> bool {
-        // @SAFETY: `MEM_RELEASE` requires the original `VirtualAlloc` base and `dwSize == 0`.
+        // @SAFETY `MEM_RELEASE` takes the original `VirtualAlloc` base and `dwSize == 0`.
         unsafe { VirtualFree(alloc_base.cast(), 0, MEM_RELEASE) != 0 }
     }
 
@@ -1830,7 +1831,7 @@ mod os {
             MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery,
         };
 
-        // @SAFETY: `VirtualQuery` only inspects the address space and writes into `info`.
+        // @SAFETY `VirtualQuery` only inspects the address space and writes into `info`.
         let info = unsafe {
             let mut info: MEMORY_BASIC_INFORMATION = core::mem::zeroed();
             VirtualQuery(
@@ -1856,8 +1857,8 @@ mod os {
     use std::io;
 
     pub(super) fn reserve(len: usize) -> io::Result<NonNull<u8>> {
-        // @SAFETY: A fresh anonymous `PROT_NONE` mapping at an OS-chosen address touches no
-        // existing memory; `MAP_NORESERVE` keeps the 4 GB out of the commit charge.
+        // @SAFETY A fresh anonymous `PROT_NONE` mapping at an OS-chosen address touches no existing memory, and
+        // `MAP_NORESERVE` keeps the 4 GB out of the commit charge.
         let ptr = unsafe {
             libc::mmap(
                 core::ptr::null_mut(),
@@ -1875,17 +1876,17 @@ mod os {
     }
 
     pub(super) unsafe fn commit_rw(addr: *mut u8, len: usize) -> io::Result<()> {
-        // @SAFETY: Caller guarantees `[addr, addr + len)` is page-aligned inside our own mapping.
+        // @SAFETY The caller guarantees `[addr, addr + len)` is page-aligned inside our own mapping.
         unsafe { protect(addr, len, libc::PROT_READ | libc::PROT_WRITE) }
     }
 
     pub(super) unsafe fn protect_readonly(addr: *mut u8, len: usize) -> io::Result<()> {
-        // @SAFETY: Caller guarantees `[addr, addr + len)` is page-aligned inside our own mapping.
+        // @SAFETY The caller guarantees `[addr, addr + len)` is page-aligned inside our own mapping.
         unsafe { protect(addr, len, libc::PROT_READ) }
     }
 
     unsafe fn protect(addr: *mut u8, len: usize, prot: libc::c_int) -> io::Result<()> {
-        // @SAFETY: Caller guarantees `[addr, addr + len)` is page-aligned inside our own mapping.
+        // @SAFETY The caller guarantees `[addr, addr + len)` is page-aligned inside our own mapping.
         let rc = unsafe { libc::mprotect(addr.cast(), len, prot) };
         if rc == 0 {
             Ok(())
@@ -1895,7 +1896,7 @@ mod os {
     }
 
     pub(super) unsafe fn release(alloc_base: *mut u8, len: usize) -> bool {
-        // @SAFETY: `[alloc_base, alloc_base + len)` is exactly the mapping returned by `reserve`.
+        // @SAFETY `[alloc_base, alloc_base + len)` is exactly the mapping `reserve` returned.
         unsafe { libc::munmap(alloc_base.cast(), len) == 0 }
     }
 

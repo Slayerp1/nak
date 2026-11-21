@@ -66,14 +66,15 @@ pub const WIRE_STATUS_UNSUPPORTED_VERSION: u16 = 2;
 pub const CPU_CACHE_LINE_SIZE: usize = 64;
 
 /// The page granularity of every Arena section, 16 KB, a whole number of the 4 KB pages of x86-64 hosts and of the
-/// 16 KB pages of ARM64 hosts. Every section size of a `NakHeader` is a multiple of it.
+/// 16 KB pages of ARM64 hosts. Every section starts on a multiple of it, and the stack, the Frame Arena and the heap
+/// are whole multiples of it.
 pub const OS_PAGE_SIZE: u32 = 16_384;
 /// The alignment of `.data + .bss`, the Frame Arena and the heap, and the least unmapped gap in front of the
 /// Frame Arena and of the heap, so a Windows view at its 64 KB granularity maps each of the three by itself.
 pub const SHARED_SECTION_ALIGN: u32 = 65_536;
 
 /// Fixed Arena byte offset of the guest `.text` VMA (`0x0001_0000`). `.rodata` starts on the next page boundary after the code.
-// @SAFETY The first 64 KB (`0x0000_0000 .. 0x0001_0000`) stay unmapped as a Null Guard, so forming a Rust `&T` never
+// @SECURITY The first 64 KB (`0x0000_0000 .. 0x0001_0000`) stay unmapped as a Null Guard, so forming a Rust `&T` never
 // meets the LLVM `nonnull` assumption, a C `NULL` dereference traps, and an address that wraps past `u32::MAX` by
 // a 12-bit immediate traps in the JIT and in the interpreter alike.
 // @SECURITY `.rodata` starts on a page boundary after the code, so the MMU seals it read-only apart from any writable section.
@@ -934,9 +935,9 @@ pub struct NakEnvelope<'a> {
 /// stack_offset .. STACK_TOP           Call Stack (sp starts at STACK_TOP)
 /// STACK_TOP .. 2^32                   unmapped
 /// ```
-// @INVARIANT `.rodata` and `.data` VMAs are baked into guest code by the linker (`AUIPC`), so
-// `nak-pack` must link `.rodata` at `rodata_offset`, `.data` at `data_offset`, and `.bss` at exactly
-// `data_offset + NakHeader::data_size`. This function and `link.x` of `nak-sdk` compute the same offsets.
+// @INVARIANT `.rodata` and `.data` VMAs are baked into guest code by the linker (`AUIPC`), so `link.x` of `nak-sdk`
+// places `.rodata` at `rodata_offset`, `.data` at `data_offset` and `.bss` right after `.data`, the offsets this
+// function computes, and `nak-pack` checks every section VMA against them.
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SectionLayout {
@@ -1030,24 +1031,29 @@ impl SectionLayout {
 /// fields when `render` returns.
 ///
 /// The Host calls `render()` for the first frame, on a press in the View, on a redraw request, on a change of the
-/// element with focus, an edit or an Enter in a field, on a key or text the active View receives, and on a change of the
-/// hover when the last frame set `FRAME_OUTPUT_HOVER_WAKE`. In the View with the capture it also calls it when the
-/// capture starts or ends, the mouse moves or the wheel turns, and outside the capture on a turn of the wheel over a page
-/// that cannot scroll. Window resizes, page wheel scrolling, and pointer moves outside capture do not run guest code, so
-/// a guest writes all of its content in every frame and leaves sizes to the Host.
+/// element with focus, an edit or an Enter in a field, on a key or text the active View receives, on a change of the
+/// hover when the last frame set `FRAME_OUTPUT_HOVER_WAKE`, on a change of a watched box, at the `wake_at_us` of the
+/// last frame, when the View is hidden or shown, and on a new `Environment`. In the View with the capture it also calls
+/// it when the capture starts or ends, the mouse moves or the wheel turns, and outside the capture on a turn of the wheel
+/// over a page that cannot scroll. Window resizes, page wheel scrolling, and pointer moves outside capture run no guest
+/// code, apart from a resize of a root that sets a `WATCH`, which runs `render()` in the frame of the resize. A guest
+/// writes all of its content in every frame and leaves sizes to the Host.
 ///
 /// The input region is the last `host_input_bytes` bytes of the Frame Arena, `input_base = frame_arena_offset +
 /// frame_arena_size - host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes
 /// when `FRAME_INPUT_TEXT_EDITED` or `FRAME_INPUT_TEXT_SUBMITTED` is set (always at `input_base`), the `WatchEntry`
 /// array at `watch_offset`, the `InputEvent` array at `events_offset`, and the texts the events point at. Every
 /// `*_offset` of the input region is a guest address, 0 when its length or count is 0.
-// @PERF align(64) puts each line on one L1 cache line, so a guest that reads line 0 and writes line 2 touches two lines, and align(256) would also realign the Host stack where run_render takes the struct by value
+// @PERF align(64) puts each line on one L1 cache line, so every line has one writer (the Host writes lines 0, 1 and 3,
+// the guest line 2), and align(256) would also realign the Host stack where run_render takes the struct by value
 // @INVARIANT Integer-only fields so rv32im guests never require hardware FPU instructions or soft-float routines
 #[rustfmt::skip]
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct FrameContext {
-    /// The width of the page area of the View in pixels when the Host built this frame. A resize lays the last frame out again with no `render()`, so a layout computed from it is stale after a resize.
+    /// The width of the page area of the View in pixels when the Host built this frame. A resize lays the last frame
+    /// out again with no `render()`, apart from a root that sets a `WATCH`, so a layout computed from it is stale after
+    /// a resize.
     pub viewport_w         : u16,
     /// Like `viewport_w`, the height.
     pub viewport_h         : u16,
@@ -1069,8 +1075,8 @@ pub struct FrameContext {
     /// The id of the text input or the other control with the focus, or 0.
     pub focused_id         : u64,
     /// Microseconds since `nak` started, in whole milliseconds. It never goes back, and `Ui::request_redraw_at` takes a time on the same clock.
-    // @SECURITY: Rounded to millisecond precision in in-process multi-origin mode;
-    // full microsecond precision in Process-per-Origin mode.
+    // @SECURITY Rounded to the millisecond while several origins share the process, and to the microsecond in
+    // Process-per-Origin mode.
     pub timestamp_us       : u64,
     /// The guest address of this `FrameContext` and the start of the Frame Arena.
     pub frame_arena_offset : u32,
@@ -1334,14 +1340,16 @@ pub struct EnvironmentEvent {
     pub reserved           : [u32; 3],
 }
 
-/// Flat 64-byte UI node emitted by `.nak` guests at the start of the Ephemeral Frame Arena.
+/// Flat 64-byte UI node emitted by `.nak` guests into the Ephemeral Frame Arena from `FRAME_ELEMENTS_OFFSET`, after the
+/// `FrameContext`.
 ///
 /// A C or Zig SDK writes an element as three copies of 28, 28 and 8 bytes, with the pointer of each copy passed
 /// through an empty `asm` that takes and returns it in one register. Clang and Zig at `-O3` on `riscv32` then store
 /// 16 words with no `memset` or `memcpy` call, where a plain `*slot = element` calls `memset`.
 // @PERF `align(8)` keeps every target at the 8-byte alignment of the `u64` id, and Pass 0 loads each element once into the
 // registers of the CPU and stores it from there into a snapshot whose elements each start a cache line. Split into Hot
-// (`0..40B`, Passes 0..3), Cold (`40..56B`, Pass 4) and the extension (`56..64B`, Pass 0 and the paints of Pass 4).
+// (`0..40B`, Passes 0..3), Cold (`40..56B`, Pass 4) and the extension (`56..64B`, Pass 0, the sizing and placing of
+// Passes 1 to 3, the paints of Pass 4 and the focus walk).
 // @INVARIANT For every element at index `i > 0`, `parent_idx < i` (topological DAG order).
 // The root element (`i == 0`) uses `parent_idx == u32::MAX`.
 #[rustfmt::skip]
@@ -1374,9 +1382,9 @@ pub struct UiElement {
 }
 
 /// 48-byte GPU instance record written directly into mapped VRAM by Pass 4 of the Host layout solver.
-// @PERF: `align(16)` keeps `size_of == 48` (`3 * 16B`, matching Slang's scalar layout stride)
-// while allowing 128-bit SIMD stores (`xmm` / `vec4`) into the mapped Vulkan BDA buffer.
-// @INVARIANT: Must match `struct GpuPrimitive` in `nak/shaders/uber_ui.slang` byte-for-byte.
+// @PERF `align(16)` keeps `size_of == 48` (`3 * 16B`, matching the scalar layout stride of Slang) and allows 128-bit
+// SIMD stores (`xmm` / `vec4`) into the mapped Vulkan BDA buffer.
+// @INVARIANT Matches `struct GpuPrimitive` in `nak-host/shaders/uber_ui.slang` byte for byte.
 #[rustfmt::skip]
 #[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
@@ -1453,7 +1461,7 @@ const fn decode_valid_char(bytes: &[u8], at: usize) -> (char, usize) {
 const fn write_padded_metadata(field: &mut [u8], text: &str) {
     if validate_metadata_str(text.as_bytes(), field.len()).is_err() {
         panic!(
-            "a title or a description holds 1 to its most bytes of UTF-8 with no control, BiDi or separator character"
+            "a title or a description holds 1 to its most bytes of UTF-8 with no control, BiDi, separator or private use character"
         );
     }
     let bytes = text.as_bytes();

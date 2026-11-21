@@ -676,13 +676,15 @@ pub fn heap_alloc_slice<T: Copy>(len: usize, fill: T) -> Option<&'static mut [T]
 
 /// The events of the input region of `frame`, oldest first.
 pub fn read_events(frame: &FrameContext) -> &[InputEvent] {
-    // @SAFETY the Host wrote events_count aligned events at events_offset inside the input region
+    // @SAFETY For the frame that `run_frame` hands to `render`, the Host wrote `events_count` aligned events at
+    // `events_offset` inside the input region. A `FrameContext` the guest fills itself carries no such promise
     unsafe { read_input_slice(frame.events_offset, frame.events_count) }
 }
 
 /// The boxes of the watched elements after the last layout of the Host, in the order of the elements.
 pub fn read_watches(frame: &FrameContext) -> &[WatchEntry] {
-    // @SAFETY the Host wrote watch_count aligned entries at watch_offset inside the input region
+    // @SAFETY For the frame that `run_frame` hands to `render`, the Host wrote `watch_count` aligned entries at
+    // `watch_offset` inside the input region. A `FrameContext` the guest fills itself carries no such promise
     unsafe { read_input_slice(frame.watch_offset, frame.watch_count) }
 }
 
@@ -701,7 +703,8 @@ pub fn read_input_text(frame: &FrameContext, offset: u32, len: u32) -> &str {
     if len == 0 || offset < input_base || offset > arena_end || len > arena_end - offset {
         return "";
     }
-    // @SAFETY the range lies inside the input region, where the Host points every text of an event at whole characters of UTF-8
+    // @SAFETY The range lies inside the input region, where the Host points every text of an event at whole characters
+    // of UTF-8. An offset and a length that name no text of an event carry no such promise
     unsafe {
         core::str::from_utf8_unchecked(core::slice::from_raw_parts(locate(offset), len as usize))
     }

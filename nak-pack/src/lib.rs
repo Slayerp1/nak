@@ -1,6 +1,7 @@
 //! Packages an `rv32im` ELF32 binary into an Ed25519 signed `.nak` image with its title and description as signed
 //! TLV records, and an optional `.sym` symbol table.
-//! Rejects compressed or floating point instructions and checks every allocatable section VMA against `SectionLayout`.
+//! Rejects an ELF flagged for compressed instructions or a hardware float ABI and checks every allocatable section VMA
+//! against `SectionLayout`.
 
 use std::fmt::Write as _;
 

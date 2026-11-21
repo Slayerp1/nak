@@ -1,6 +1,7 @@
 //! The `rv32im` interpreter, the oracle and the fallback of the sandbox.
 //! Runs one guest call instruction by instruction with an exact fuel count, takes over at the pc of every exit of the JIT, and holds the field decoders, the opcode names and the jump target check that the JIT shares.
-// @SECURITY Guest instructions run in safe Rust, and every raw memory access goes through `MmuSandbox::load` and `store` in the parent module, which owns all `unsafe` of the sandbox
+// @SECURITY Guest instructions run in safe Rust, every raw memory access goes through `MmuSandbox::load` and `store`
+// in the parent module, and this file holds no `unsafe`
 #![forbid(unsafe_code)]
 
 use core::hint::cold_path;
@@ -41,9 +42,9 @@ pub(super) struct Cpu {
 impl Cpu {
     pub(super) fn new(image: &VerifiedNak<'_>) -> Self {
         let words = image.envelope.code.as_chunks::<4>().0;
-        // @SECURITY: The `+ 1` guarantees a `0x0000_0000` word after the last instruction, so
-        // sequential fall-through always hits `GuestPanic`. Without it, a power-of-two `code_len`
-        // would wrap through `code_mask` back to `code[0]`: an infinite loop with no jump at all.
+        // @SECURITY The `+ 1` guarantees a `0x0000_0000` word after the last instruction, so sequential fall-through
+        // always hits `GuestPanic`. Without it, a power-of-two `code_len` would wrap through `code_mask` back to
+        // `code[0]`, an infinite loop with no jump at all.
         let mut code = vec![0u32; (words.len() + 1).next_power_of_two()].into_boxed_slice();
         for (dst, src) in code.iter_mut().zip(words) {
             *dst = u32::from_le_bytes(*src);
@@ -90,8 +91,8 @@ impl Cpu {
             }
             remaining -= 1;
             match self.step(mem) {
-                // @INVARIANT: `self.pc` changes only after a successful `step`, so on a trap it
-                // still points at the faulting instruction.
+                // @INVARIANT `self.pc` changes only after a successful `step`, so on a trap it still points at the
+                // faulting instruction.
                 Ok(Flow::Next(pc)) => self.pc = pc,
                 Ok(Flow::Return) => return Ok(fuel - remaining),
                 Err(trap) => {
@@ -112,9 +113,9 @@ impl Cpu {
     #[inline(always)]
     fn step(&mut self, mem: &mut MmuSandbox) -> Result<Flow, SandboxTrap> {
         let pc = self.pc;
-        // @INVARIANT: `pc` is either a `checked_target` or `+ 4` past a valid instruction, so its
-        // index is `<= code_len` (at worst the padding word).
-        // @SECURITY: The mask also keeps speculative fetches inside `code` (Spectre v1).
+        // @INVARIANT `pc` is either a `checked_target` or `+ 4` past a valid instruction, so its index is at most
+        // `code_len` (at worst the padding word).
+        // @SECURITY The mask also keeps speculative fetches inside `code` (Spectre v1).
         let insn = self.code[(pc.wrapping_sub(ARENA_CODE_OFFSET) >> 2) as usize & self.code_mask];
         let next = pc.wrapping_add(4);
         match decode_opcode(insn) {
@@ -167,8 +168,8 @@ impl Cpu {
         if funct3(insn) != 0 {
             return Err(SandboxTrap::IllegalInstruction(insn));
         }
-        // @INVARIANT: The target is read from `rs1` before `rd` is written, because the canonical
-        // far call `auipc ra, hi; jalr ra, ra, lo` uses the same register for both.
+        // @INVARIANT The target is read from `rs1` before `rd` is written, because the canonical far call
+        // (`auipc ra, hi` then `jalr ra, ra, lo`) uses the same register for both.
         let target = self.regs[rs1(insn)].wrapping_add(imm_i(insn)) & !1;
         if target == RETURN_SENTINEL_PC {
             return Ok(Flow::Return);

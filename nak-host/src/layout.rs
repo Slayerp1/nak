@@ -2888,8 +2888,9 @@ impl LayoutSolver {
                 let box_kind = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0);
 
                 let Fonts { metrics, glyphs } = &mut *fonts;
-                let mut missing_glyphs = 0;
+                let mut unwritten_glyphs = 0;
                 self.for_each_visible_element_line(i, metrics, |size, line| {
+                    let mut is_slot_full = written == out_primitives.len();
                     let mut write = |rect, color, kind_and_offset| {
                         write_flat_primitive(
                             out_primitives,
@@ -2900,6 +2901,7 @@ impl LayoutSolver {
                             color,
                             kind_and_offset,
                         );
+                        written == out_primitives.len()
                     };
                     let line_end = line.byte_offset + line.text.len();
                     let measure_to = |size: &mut M::Size, byte: usize| {
@@ -2936,8 +2938,13 @@ impl LayoutSolver {
                         {
                             continue;
                         }
+                        // @SECURITY A glyph past a full slot draws nothing, so Pass 4 rasterizes none of the text past it
+                        if is_slot_full {
+                            unwritten_glyphs += 1;
+                            continue;
+                        }
                         let Some(m) = glyphs.find_glyph(ch, line.font_size, phase) else {
-                            missing_glyphs += 1;
+                            unwritten_glyphs += 1;
                             continue;
                         };
                         let gx = pen_x + (m.bearing_x as i64);
@@ -2957,7 +2964,7 @@ impl LayoutSolver {
                                 PRIM_KIND_GLYPH_GRAY,
                                 m.atlas_offset,
                             );
-                            write(glyph_box, text_color, glyph_kind);
+                            is_slot_full = write(glyph_box, text_color, glyph_kind);
                         }
                     }
                     let line_w = (pen_x_26_6 + 63) >> 6;
@@ -3003,8 +3010,9 @@ impl LayoutSolver {
                         caret_rect = Some(caret_box);
                     }
                 });
-                // A glyph with no room in the atlas counts as dropped, so the solve is never kept and the next frame draws it
-                dropped += missing_glyphs;
+                // A glyph with no room in the atlas or in the slot counts as dropped, so the solve is never kept and the next
+                // frame draws it
+                dropped += unwritten_glyphs;
                 if focus.is_some() {
                     self.solved_caret = caret_rect;
                 }

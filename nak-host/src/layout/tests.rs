@@ -5524,6 +5524,51 @@ fn expand_h_leaves_the_children_of_a_baseline_row_at_their_heights() {
     );
 }
 
+// Catches a Pass 4 that looks up the glyphs of a text past a full slot of primitives, which rasterizes glyphs that draw
+// nothing, as many as the visible text of a guest holds.
+#[test]
+fn pass4_looks_up_no_glyph_past_a_full_slot_of_primitives() {
+    struct CountedGlyphs(usize);
+    impl GlyphBitmaps for CountedGlyphs {
+        fn find_glyph(&mut self, ch: char, font_size: u16, phase: u8) -> Option<GlyphBitmap> {
+            self.0 += 1;
+            DeterministicAtlas::default().find_glyph(ch, font_size, phase)
+        }
+    }
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new(), |ui| {
+        ui.text(
+            Style::new().font(10).text_color(HOST_TEXT_COLOR),
+            "abcdefghij",
+        );
+    });
+    let mut prims = vec![GpuPrimitive::default(); 4];
+    let mut fonts = Fonts {
+        metrics: DeterministicAtlas::default(),
+        glyphs: CountedGlyphs(0),
+    };
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, 300, 300),
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut fonts,
+        &mut prims,
+    );
+    assert_eq!(
+        [
+            fonts.glyphs.0,
+            solved.emitted_primitives,
+            solved.dropped_primitives
+        ],
+        [4, 4, 6]
+    );
+}
+
 #[test]
 #[ignore]
 fn measure_pixels_320x200_pass0() {

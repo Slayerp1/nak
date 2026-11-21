@@ -1331,7 +1331,7 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Shares the height left in a column equally with the other `expand_h` children. Fills the height of a row, and an overlay fills the height of its parent. In a wrapping row the element fills the height of its line.
+    /// Shares the height left in a column equally with the other `expand_h` children. Fills the height of a row, and an overlay fills the height of its parent. In a wrapping row the element fills the height of its line. In a row with `baseline_cross` the element keeps its height.
     pub const fn expand_h(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_EXPAND_H;
         self
@@ -1378,8 +1378,8 @@ impl<E: Copy> Style<E> {
 
     /// Lines up the first baselines of the children of a row, and of each line of a wrapping row or a stack, like the
     /// baseline alignment of a flexbox. The baseline of a text is the baseline of its first line, a container takes the
-    /// baseline of its first child, and a child with no text takes its bottom edge. A column keeps its children at the
-    /// start.
+    /// baseline of its first child, and a child with no text takes its bottom edge. A child with `expand_h` keeps its height.
+    /// A column keeps its children at the start.
     pub const fn baseline_cross(mut self) -> Self {
         let flags = self.element.layout_flags & !CROSS_ALIGN_MASK;
         self.element.layout_flags = flags | ALIGN_BASELINE << CROSS_ALIGN_SHIFT;

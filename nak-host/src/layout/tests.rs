@@ -5441,6 +5441,89 @@ fn pass0_accepts_every_style_of_the_font_and_a_guest_row_lines_up_on_the_baselin
     assert_eq!(collect_spans(&solver, 1..3), [[0, 0, 10], [10, 20, 10]]);
 }
 
+// Catches a masonry on the baseline that gives a row on the baseline the baselines of its children, which no row measured,
+// so the masonry sat on 0 or on what an earlier frame left at those indices.
+#[test]
+fn a_masonry_on_the_baseline_gives_a_baseline_row_the_baseline_of_its_first_child() {
+    let solve_tops = |inner: Style| {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().row().baseline_cross(), |ui| {
+            ui.text(Style::new().font(40), "ab");
+            ui.element(Style::new().w(10).h(10));
+            ui.text(Style::new().font(40), "ab");
+        });
+        solve_at(&mut solver, 300, 0);
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().row().baseline_cross(), |ui| {
+            ui.text(Style::new().font(20), "ab");
+            ui.container(inner.w(40), |ui| {
+                ui.text(Style::new().font(10), "ab");
+            });
+        });
+        solve_at(&mut solver, 300, 0);
+        [1, 2, 3].map(|index| solver.get_node_rect(index).y)
+    };
+    assert_eq!(
+        solve_tops(Style::new().masonry().baseline_cross()),
+        solve_tops(Style::new())
+    );
+}
+
+// Catches a line of a wrap or a stack on the baseline whose children all reach below their bottoms to their baselines,
+// which started the next line below the baseline and past the height Pass 3 gave the row.
+#[test]
+fn the_next_line_of_a_baseline_wrap_starts_where_pass3_ended_a_line_of_overflowing_texts() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new(), |ui| {
+        for row in [Style::new().row().wrap(), Style::new().row_or_col()] {
+            ui.container(row.baseline_cross().w(100), |ui| {
+                ui.text(Style::new().font(40).w(60).h(10), "ab");
+                ui.element(Style::new().w(60).h(10));
+            });
+        }
+    });
+    solve_at(&mut solver, 300, 0);
+    for [row, last] in [[1, 3], [4, 6]] {
+        let [row, last] = [row, last].map(|index| solver.get_node_rect(index));
+        assert_eq!([last.y + last.h, row.h], [row.y + row.h, 20]);
+    }
+}
+
+// Catches a child with `expand_h` in a row on the baseline that takes the height of the line below its baseline, so its
+// bottom passes the bottom of the row and of its line in a wrap.
+#[test]
+fn expand_h_leaves_the_children_of_a_baseline_row_at_their_heights() {
+    let solve_boxes = |expand: Style| {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new(), |ui| {
+            for row in [
+                Style::new().row(),
+                Style::new().row().wrap().w(100),
+                Style::new().row_or_col().w(200),
+            ] {
+                ui.container(row.baseline_cross(), |ui| {
+                    ui.text(Style::new().font(40), "ab");
+                    ui.text(expand.font(14), "ab");
+                });
+            }
+        });
+        solve_at(&mut solver, 300, 0);
+        (1..10)
+            .map(|index| {
+                let rect = solver.get_node_rect(index);
+                [rect.x, rect.y, rect.w, rect.h]
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        solve_boxes(Style::new().expand_h()),
+        solve_boxes(Style::new())
+    );
+}
+
 #[test]
 #[ignore]
 fn measure_pixels_320x200_pass0() {

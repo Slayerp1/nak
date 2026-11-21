@@ -380,11 +380,12 @@ pub const MAIN_ALIGN_SHIFT: u32 = 4;
 pub const MAIN_ALIGN_MASK: u32 = 3 << MAIN_ALIGN_SHIFT;
 pub const LAYOUT_SCROLL_Y: u32 = 1 << 6;
 pub const LAYOUT_SCROLL_X: u32 = 1 << 7;
-// @PERF The cross alignment shares its byte with the placement, which gets its first value past `PLACEMENT_OVERLAY`
-// after `ALIGN_BASELINE` has opened, so no byte holds two fields with a highest value at once. Pass 0 checks one
-// such field per byte with one `vpmaxub`, and a second one per byte made Pass 0 of the dashboard 6 % slower. Both
-// fields sit below bit 11, so a guest sets `ALIGN_CENTER` and `PLACEMENT_OVERLAY` with one `ori`, and at bit 11 the
-// dashboard ran one instruction more for each card
+// @PERF The cross alignment shares its byte with the placement. Pass 0 checks one field with a highest value per byte
+// with one `vpmaxub`, and a second one per byte made Pass 0 of the dashboard 6 % slower. The cross alignment is that
+// field, and Pass 0 reads from its highest value whether a row of the frame aligns on the baseline, so the first
+// placement past `PLACEMENT_OVERLAY` needs that flag from another source. Both fields sit below bit 11, so a guest sets
+// `ALIGN_CENTER` and `PLACEMENT_OVERLAY` with one `ori`, and at bit 11 the dashboard ran one instruction more for each
+// card
 pub const CROSS_ALIGN_SHIFT: u32 = 8;
 pub const CROSS_ALIGN_MASK: u32 = 3 << CROSS_ALIGN_SHIFT;
 pub const ALIGN_START: u32 = 0;

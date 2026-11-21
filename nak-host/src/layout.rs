@@ -2000,7 +2000,7 @@ impl LayoutSolver {
             let elem = self.frame.elements()[i];
             let flags = elem.layout_flags;
             let mode = container_mode(flags);
-            if ALIGNS_BASELINES && (flags & CROSS_ALIGN_MASK) == BASELINE_CROSS {
+            if ALIGNS_BASELINES && is_baseline_row(flags) {
                 self.measure_child_baselines(i, metrics);
             }
 
@@ -2088,6 +2088,9 @@ impl LayoutSolver {
                     self.scratch[p].remaining_free_h = clamp_to_px(free_h - share);
                     self.scratch[p].remaining_expand_h_count -= 1;
                 }
+            } else if ALIGNS_BASELINES && !is_overlay(flags) && is_baseline_row(p_flags) {
+                // @INVARIANT A child of a row on the baseline keeps its height, as a flex item on the baseline does, so it ends
+                // inside its line and keeps the baseline Pass 3 measured
             } else if is_overlay(flags) || container_mode(p_flags) == CONTAINER_ROW {
                 let mut h = i64::from(self.scratch[i].h.max(self.scratch[p].inner_h));
                 if (flags & LAYOUT_HOST_SIZED) != 0 {
@@ -2359,12 +2362,6 @@ impl LayoutSolver {
     #[inline(never)]
     fn measure_child_baselines(&mut self, row: usize, metrics: &mut impl FontMetrics) {
         let mode = container_mode(self.frame.elements()[row].layout_flags);
-        if !matches!(
-            mode,
-            CONTAINER_ROW | CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_STACK
-        ) {
-            return;
-        }
         let n = self.frame.elements.len();
         if self.baselines.len() < n {
             self.baselines.resize(n, 0);
@@ -2401,7 +2398,7 @@ impl LayoutSolver {
             if first == 0 {
                 return None;
             }
-            if (flags & CROSS_ALIGN_MASK) == BASELINE_CROSS && is_row_axis(flags) {
+            if is_baseline_row(flags) {
                 let line_end = self.find_first_line_end(index, first);
                 return Some(top + self.measure_baseline_line(first, line_end).baseline);
             }
@@ -2475,14 +2472,15 @@ impl LayoutSolver {
     }
 
     // @INVARIANT On a line of a wrapping row with `ALIGN_BASELINE` the cursor runs on the baseline of the line and the line
-    // height of the row keeps the depth below it, so the next line starts below the deepest child of this one
+    // height of the row keeps the depth below it, so the next line starts below the deepest child of this one. The depth
+    // is below 0 when every child of the line ends above its baseline, and the line still ends where Pass 3 measured it
     #[cold]
     #[inline(never)]
     fn start_baseline_line(&mut self, row: usize, line_start: u32, line_end: u32) {
         let line = self.measure_baseline_line(line_start, line_end);
         let node = &mut self.scratch[row];
         node.cursor_y = (i64::from(node.cursor_y) + line.baseline).min(MAX_PX.into()) as i32;
-        node.line_max_h = clamp_to_px(line.depth);
+        node.line_max_h = line.depth.clamp(-i64::from(MAX_PX), MAX_PX.into()) as i32;
     }
 
     // @PERF Stays cold and out of line, so the Pass 3 loop keeps its registers for the elements that are no stack
@@ -4130,6 +4128,16 @@ const fn is_row_axis(flags: u32) -> bool {
 #[inline(always)]
 const fn container_mode(flags: u32) -> u32 {
     flags & CONTAINER_MODE_MASK
+}
+
+// A masonry places each child itself, so `ALIGN_BASELINE` lines children up only in a row, a wrapping row and a stack
+#[inline(always)]
+const fn is_baseline_row(flags: u32) -> bool {
+    (flags & CROSS_ALIGN_MASK) == BASELINE_CROSS
+        && matches!(
+            container_mode(flags),
+            CONTAINER_ROW | CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_STACK
+        )
 }
 
 // A wrapping row and a stack hand out the widths of their lines in their own visit of Pass 2

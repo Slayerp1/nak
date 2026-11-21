@@ -2354,9 +2354,7 @@ impl LayoutSolver {
     }
 
     // @INVARIANT Pass 3 reaches a row after every child of it, so the heights and the inner boxes of the children are final
-    // here. A child takes the baseline of its text, or of the first text down the chain of its first children, and a child
-    // with none takes its bottom edge. The line of a row or of a stack on one line is as tall as its deepest baseline plus
-    // its deepest descent below it, which Pass 3 keeps as the line height of the children
+    // here, and the line height of the children it keeps takes the baselines in
     #[cold]
     #[inline(never)]
     fn measure_child_baselines(&mut self, row: usize, metrics: &mut impl FontMetrics) {
@@ -2411,8 +2409,6 @@ impl LayoutSolver {
         }
     }
 
-    // A row and a stack on one line are one line, and a wrapping row and a stack of one child per line end their first line
-    // where their place does
     fn find_first_line_end(&self, row: usize, first: u32) -> u32 {
         let elem = &self.frame.elements()[row];
         match container_mode(elem.layout_flags) {
@@ -4212,7 +4208,6 @@ const fn calculate_spread_offset(free: i32, count: u32, k: u32) -> i32 {
     (free as i64 * k as i64 / (count - 1) as i64) as i32
 }
 
-// The halves of the free room a text takes across and down its inner box, from the alignment bits of the text
 #[inline(always)]
 const fn calculate_text_halves_hv(flags: u32) -> [i64; 2] {
     let main_halves = calculate_text_halves((flags & MAIN_ALIGN_MASK) >> MAIN_ALIGN_SHIFT);
@@ -4224,7 +4219,6 @@ const fn calculate_text_halves_hv(flags: u32) -> [i64; 2] {
     }
 }
 
-// The room above the first line of a text in its inner box, from its vertical alignment
 fn calculate_text_top(
     text: &str,
     size: &mut impl SizeMetrics,

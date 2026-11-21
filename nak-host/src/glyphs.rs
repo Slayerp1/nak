@@ -44,8 +44,6 @@ const FACE_SHIFT: u32 = FONT_FACE_BITS.trailing_zeros();
 const WEIGHT_AXIS: &str = "wght";
 const REGULAR_WEIGHT: f32 = 400.0;
 const BOLD_WEIGHT: f32 = 700.0;
-// A face is a file and a position on its axes, indexed by the bold, italic and mono bits of `font_size`. The static Inter
-// files sit at their default position, and the variable Cascadia Mono files at the weight of the face
 #[rustfmt::skip]
 const FACES: [FaceSource; FACE_COUNT] = [
     FaceSource { file: 0, axes: &[] },
@@ -609,7 +607,6 @@ fn measure_block(face: &Face, font_size: u16, first: u32) -> [i32; BLOCK_CODEPOI
     })
 }
 
-// An underline starts at least one pixel below the baseline, so at a small size it never touches the letters
 fn round_underline(decoration: Option<Decoration>) -> LineDecoration {
     let underline = round_decoration(decoration);
     LineDecoration {
@@ -618,7 +615,6 @@ fn round_underline(decoration: Option<Decoration>) -> LineDecoration {
     }
 }
 
-// A decoration sits on whole device pixels and is at least one pixel thick, so a line never fades out at small sizes
 fn round_decoration(decoration: Option<Decoration>) -> LineDecoration {
     let decoration = decoration.unwrap_or_default();
     LineDecoration {
@@ -627,8 +623,6 @@ fn round_decoration(decoration: Option<Decoration>) -> LineDecoration {
     }
 }
 
-// Below 28 device pixels the text is hinted with 4 phases, from 28 it is unhinted with 2 and from 40 with 1, so the
-// key of a glyph keeps its phase in quarters of a pixel at every size
 fn quantize_phase(font_size: u16, subpixel_phase: u8) -> u8 {
     let px = font_size & FONT_PX_MASK;
     let phase = subpixel_phase % PHASE_COUNT as u8;

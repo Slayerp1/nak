@@ -48,23 +48,24 @@
 use core::fmt;
 
 use nak_abi::{
-    A11Y_MODAL, A11Y_SELECTED, A11Y_TOGGLED, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN,
-    ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL,
-    CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
-    CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DISABLED_ID,
+    A11Y_MODAL, A11Y_SELECTED, A11Y_TOGGLED, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
+    ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE,
+    ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
+    CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DISABLED_ID,
     EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_OFFSET,
     EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
     EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
-    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, FONT_PX_MASK,
-    FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CHECK,
-    ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS,
-    ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT,
-    LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS,
-    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX,
-    ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice,
-    UiElement, WATCH_ALL_WITH_SCROLL, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT,
-    count_ext_record_words, count_ext_words_before,
+    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, FONT_BOLD,
+    FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
+    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CHECK, ICON_CLOSE,
+    ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
+    ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT,
+    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS,
+    LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK,
+    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG,
+    ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement,
+    WATCH_ALL_WITH_SCROLL, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, count_ext_record_words,
+    count_ext_words_before,
 };
 
 /// The font size of `Ui::badge`, in pixels.
@@ -1375,6 +1376,16 @@ impl<E: Copy> Style<E> {
         self
     }
 
+    /// Lines up the first baselines of the children of a row, and of each line of a wrapping row or a stack, like the
+    /// baseline alignment of a flexbox. The baseline of a text is the baseline of its first line, a container takes the
+    /// baseline of its first child, and a child with no text takes its bottom edge. A column keeps its children at the
+    /// start.
+    pub const fn baseline_cross(mut self) -> Self {
+        let flags = self.element.layout_flags & !CROSS_ALIGN_MASK;
+        self.element.layout_flags = flags | ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
+        self
+    }
+
     /// Takes the element out of the flow of its parent. It takes no room from its siblings and lies over the inner box of the parent, at its top left or where an `anchor_*` puts it. An overlay written after its siblings is drawn above them.
     pub const fn overlay(mut self) -> Self {
         let flags = self.element.layout_flags & !PLACEMENT_MASK;
@@ -1453,10 +1464,42 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Sets the font size of the text in pixels, from 1 to 1023. A size of 0 draws at 12 and a size above 1023 counts as 1023.
-    /// A line of text is 15, 17, 19, 24 and 29 pixels tall at 12, 14, 16, 20 and 24.
+    /// Sets the font size of the text in pixels, from 1 to 1023, and keeps its style. A size of 0 draws at 12 and a size above
+    /// 1023 counts as 1023. A line of text is 15, 17, 19, 24 and 29 pixels tall at 12, 14, 16, 20 and 24.
     pub const fn font(mut self, px: u16) -> Self {
-        self.element.font_size = if px > FONT_PX_MASK { FONT_PX_MASK } else { px };
+        let px = if px > FONT_PX_MASK { FONT_PX_MASK } else { px };
+        self.element.font_size = (self.element.font_size & !FONT_PX_MASK) | px;
+        self
+    }
+
+    /// Draws the text bold.
+    pub const fn bold(mut self) -> Self {
+        self.element.font_size |= FONT_BOLD;
+        self
+    }
+
+    /// Draws the text italic.
+    pub const fn italic(mut self) -> Self {
+        self.element.font_size |= FONT_ITALIC;
+        self
+    }
+
+    /// Draws the text in the monospace font, Cascadia Mono, where every character has the same advance. With `bold` and
+    /// `italic` it takes the bold and the italic of that font.
+    pub const fn mono(mut self) -> Self {
+        self.element.font_size |= FONT_MONO;
+        self
+    }
+
+    /// Draws a line under each line of the text, in the color of the text.
+    pub const fn underline(mut self) -> Self {
+        self.element.font_size |= FONT_UNDERLINE;
+        self
+    }
+
+    /// Draws a line through each line of the text, in the color of the text.
+    pub const fn strikethrough(mut self) -> Self {
+        self.element.font_size |= FONT_STRIKETHROUGH;
         self
     }
 

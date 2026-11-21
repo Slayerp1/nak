@@ -9,12 +9,15 @@ use nak_sdk::{
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const SECTION_ID_NAME: &str = "section";
-const SECTION_LABELS: [&str; 5] = ["All", "Controls", "Telemetry", "Masonry", "Canvas"];
+const SECTION_LABELS: [&str; 6] = ["All", "Controls", "Telemetry", "Masonry", "Canvas", "Text"];
 const ALL: u32 = 0;
 const CONTROLS: u32 = 1;
 const TELEMETRY: u32 = 2;
 const MASONRY: u32 = 3;
 const CANVAS_SECTION: u32 = 4;
+const TEXT_SECTION: u32 = 5;
+const TEXT_SIZES: [u32; 8] = [12, 14, 16, 20, 24, 32, 40, 48];
+const BASELINE_SIZES: [u32; 3] = [14, 24, 40];
 const ICON_ID_NAME: &str = "icon";
 const ICONS: [char; 7] = [
     ICON_CLOSE,
@@ -140,6 +143,9 @@ fn render(ui: &mut Ui, ctx: &Frame, app: &mut App) {
             }
             if section == CANVAS_SECTION {
                 write_canvas(ui, ctx, app);
+            }
+            if section == TEXT_SECTION {
+                write_text(ui);
             }
         });
         if app.modal_open {
@@ -331,6 +337,33 @@ fn write_masonry(ui: &mut Ui) {
                 }
             });
         }
+    });
+}
+
+fn write_text(ui: &mut Ui) {
+    let theme = ui.theme;
+    let panel = ui.style_panel().col().pad(12).gap(12);
+    ui.container(panel, |ui| {
+        let text = Style::new().text_color(theme.text);
+        ui.text(text.font(16), "Text");
+        ui.container(Style::new().row().wrap().baseline_cross().gap(16), |ui| {
+            for px in TEXT_SIZES {
+                ui.text(text.font(px as u16), (px, " px"));
+            }
+        });
+        let body = text.font(16);
+        ui.container(Style::new().row().wrap().gap(16), |ui| {
+            ui.text(body.bold(), "Bold");
+            ui.text(body.italic(), "Italic");
+            ui.text(body.mono(), "Mono 0123456789");
+            ui.text(body.underline(), "Underline");
+            ui.text(body.strikethrough(), "Strikethrough");
+        });
+        ui.container(Style::new().row().baseline_cross().gap(8), |ui| {
+            for px in BASELINE_SIZES {
+                ui.text(text.font(px as u16), "Baseline");
+            }
+        });
     });
 }
 

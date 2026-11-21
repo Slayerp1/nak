@@ -41,22 +41,21 @@ use crate::view::{
     FrameTimings, View, ViewError, calculate_hot_frame_instructions, create_instance,
 };
 use nak_abi::{
-    A11Y_KNOWN_BITS, ABI_VERSION, ALIGN_BASELINE, ARENA_CODE_OFFSET, CONTAINER_GRID,
-    CONTAINER_MODE_MASK, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CROSS_ALIGN_SHIFT,
-    DEFAULT_FRAME_ARENA_SIZE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT,
-    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE,
-    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING, EnvelopeError, FONT_STYLE_MASK,
-    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_ARENA_OVERFLOW,
-    FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HeaderError,
-    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y,
-    LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAX_DESCRIPTION_SIZE,
-    MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE,
-    MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION, MetadataTextError, NakHeader, NakManifestSection,
-    OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, PRIM_KIND_SHADOW, SectionLayout,
-    TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, TextSplice,
-    UiElement, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, WireRequest, WireResponse,
-    count_ext_record_words, parse_nak_envelope,
+    A11Y_KNOWN_BITS, ABI_VERSION, ARENA_CODE_OFFSET, CONTAINER_GRID, CONTAINER_MODE_MASK,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, DEFAULT_FRAME_ARENA_SIZE,
+    DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
+    EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE,
+    EXT_PAINT_BG, EXT_SIZING, EnvelopeError, FONT_RESERVED_BITS, FRAME_ELEMENTS_OFFSET,
+    FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW,
+    FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HeaderError, LAYOUT_HEIGHT_PERMILLE,
+    LAYOUT_HOST_SIZED, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE,
+    LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS,
+    MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE, MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION,
+    MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK,
+    PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS,
+    PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION,
+    TLV_TAG_TITLE, TextSplice, UiElement, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, WireRequest,
+    WireResponse, count_ext_record_words, parse_nak_envelope,
 };
 use nak_ui::{TextSpliceInput, U32_DIGITS};
 
@@ -915,10 +914,6 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             },
         ),
         flags("container mode the Host does not lay out", CONTAINER_GRID),
-        flags(
-            "cross alignment on the baseline",
-            ALIGN_BASELINE << CROSS_ALIGN_SHIFT,
-        ),
         flags("sticky placement", PLACEMENT_STICKY_Y << PLACEMENT_SHIFT),
         flags("scroll inside an element", LAYOUT_SCROLL_Y),
         flags("height in thousandths", LAYOUT_HEIGHT_PERMILLE),
@@ -937,15 +932,15 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         flags("reserved layout bit", LAYOUT_RESERVED_BITS),
         flags("sizing bit of the Host", LAYOUT_HOST_SIZED),
         row(
-            "font style",
+            "reserved font bit",
             &[UiElement {
-                font_size: 16 | FONT_STYLE_MASK,
+                font_size: 16 | FONT_RESERVED_BITS,
                 ..root
             }],
             0,
-            LayoutError::UnsupportedFontStyle {
+            LayoutError::ReservedFontBit {
                 index: 0,
-                font_size: 16 | FONT_STYLE_MASK,
+                font_size: 16 | FONT_RESERVED_BITS,
             },
         ),
         semantics("role past the last", MAX_ROLE + 1, 0, 0),

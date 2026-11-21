@@ -391,6 +391,8 @@ pub const ALIGN_START: u32 = 0;
 pub const ALIGN_CENTER: u32 = 1;
 pub const ALIGN_END: u32 = 2;
 pub const ALIGN_SPACE_BETWEEN: u32 = 3;
+/// The cross alignment that lines up the first baselines of the children of a row and of each line of a wrapping row
+/// or a stack. A column keeps its children at the start.
 pub const ALIGN_BASELINE: u32 = 3;
 pub const PLACEMENT_SHIFT: u32 = 10;
 pub const PLACEMENT_MASK: u32 = 7 << PLACEMENT_SHIFT;
@@ -445,8 +447,18 @@ pub const LAYOUT_HOST_SIZED: u32 = 1 << 31;
 pub const FONT_PX_MASK: u16 = 0x03FF;
 /// The size in pixels the Host draws a text at when the low 10 bits of its `font_size` are 0.
 pub const DEFAULT_FONT_PX: u16 = 12;
-/// The high 6 bits of `UiElement::font_size`, which name the weight and the style of the font.
-pub const FONT_STYLE_MASK: u16 = 0xFC00;
+/// Draws the text of an element bold.
+pub const FONT_BOLD: u16 = 1 << 10;
+/// Draws the text of an element italic.
+pub const FONT_ITALIC: u16 = 1 << 11;
+/// Draws the text of an element in the monospace font, where every character has the same advance.
+pub const FONT_MONO: u16 = 1 << 12;
+/// Draws a line under every line of the text of an element, in its `text_color`.
+pub const FONT_UNDERLINE: u16 = 1 << 13;
+/// Draws a line through every line of the text of an element, in its `text_color`.
+pub const FONT_STRIKETHROUGH: u16 = 1 << 14;
+/// The bit of `UiElement::font_size` no meaning holds yet, 0 in every element.
+pub const FONT_RESERVED_BITS: u16 = 1 << 15;
 pub const ROLE_NONE: u8 = 0;
 pub const ROLE_BUTTON: u8 = 1;
 pub const ROLE_LINK: u8 = 2;
@@ -1606,7 +1618,23 @@ const _: () = {
         i += 1;
     }
     assert!(covered == u32::MAX);
-    assert!(FONT_PX_MASK & FONT_STYLE_MASK == 0 && FONT_PX_MASK | FONT_STYLE_MASK == u16::MAX);
+    let font_fields = [
+        FONT_PX_MASK,
+        FONT_BOLD,
+        FONT_ITALIC,
+        FONT_MONO,
+        FONT_UNDERLINE,
+        FONT_STRIKETHROUGH,
+        FONT_RESERVED_BITS,
+    ];
+    let mut covered = 0u16;
+    let mut i = 0;
+    while i < font_fields.len() {
+        assert!(covered & font_fields[i] == 0);
+        covered |= font_fields[i];
+        i += 1;
+    }
+    assert!(covered == u16::MAX);
     assert!(
         DIR_MASK & HEADING_LEVEL_MASK == 0
             && (DIR_MASK | HEADING_LEVEL_MASK) & DIR_AND_LEVEL_RESERVED_BITS == 0

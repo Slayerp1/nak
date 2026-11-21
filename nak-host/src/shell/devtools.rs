@@ -10,13 +10,14 @@ use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::RenderFuel;
 use crate::view::{FrameTimings, View};
 use nak_abi::{
-    ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
-    ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_MODE_MASK, CONTAINER_ROW,
-    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK,
-    CROSS_ALIGN_SHIFT, DISABLED_ID, FRAME_OUTPUT_ARENA_OVERFLOW, GpuPrimitive, LAYOUT_EXPAND_H,
-    LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT,
-    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, UiElement,
+    ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END,
+    ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_MODE_MASK,
+    CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK,
+    CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DISABLED_ID, FONT_BOLD, FONT_ITALIC, FONT_MONO,
+    FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_OUTPUT_ARENA_OVERFLOW, GpuPrimitive,
+    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
+    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
+    MAIN_ALIGN_SHIFT, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, UiElement,
 };
 use nak_ui::{Style, TextSource, Tone, Ui, Variant, id, with_alpha};
 
@@ -48,7 +49,7 @@ const FPS_SUCCESS_RATE_SHARE: f64 = 0.95;
 const FPS_WARNING_RATE_SHARE: f64 = 0.75;
 const ELEMENT_BYTES: u64 = size_of::<UiElement>() as u64;
 #[rustfmt::skip]
-const LAYOUT_FLAG_NAMES: [LayoutFlagName; 21] = [
+const LAYOUT_FLAG_NAMES: [LayoutFlagName; 22] = [
     LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_ROW,                            "ROW"),
     LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_WRAP_GREEDY,                    "WRAP_GREEDY"),
     LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_WRAP_MASONRY,                   "WRAP_MASONRY"),
@@ -60,6 +61,7 @@ const LAYOUT_FLAG_NAMES: [LayoutFlagName; 21] = [
     LayoutFlagName::new(MAIN_ALIGN_MASK,       ALIGN_SPACE_BETWEEN << MAIN_ALIGN_SHIFT,  "SPACE_BETWEEN"),
     LayoutFlagName::new(CROSS_ALIGN_MASK,      ALIGN_CENTER << CROSS_ALIGN_SHIFT,        "CENTER_CROSS"),
     LayoutFlagName::new(CROSS_ALIGN_MASK,      ALIGN_END << CROSS_ALIGN_SHIFT,           "END_CROSS"),
+    LayoutFlagName::new(CROSS_ALIGN_MASK,      ALIGN_BASELINE << CROSS_ALIGN_SHIFT,      "BASELINE_CROSS"),
     LayoutFlagName::new(LEAF_KIND_MASK,        LEAF_TEXT_INPUT << LEAF_KIND_SHIFT,       "TEXT_INPUT"),
     LayoutFlagName::new(LEAF_KIND_MASK,        LEAF_PIXELS << LEAF_KIND_SHIFT,           "PIXELS"),
     LayoutFlagName::new(PLACEMENT_MASK,        PLACEMENT_OVERLAY << PLACEMENT_SHIFT,     "OVERLAY"),
@@ -71,10 +73,17 @@ const LAYOUT_FLAG_NAMES: [LayoutFlagName; 21] = [
     LayoutFlagName::new(LAYOUT_TEXT_WRAP,      LAYOUT_TEXT_WRAP,                         "TEXT_WRAP"),
     LayoutFlagName::new(LAYOUT_NO_SELECT,      LAYOUT_NO_SELECT,                         "NO_SELECT"),
 ];
+#[rustfmt::skip]
+const FONT_STYLE_NAMES: [(u16, &str); 5] = [
+    (FONT_BOLD,          "BOLD"),
+    (FONT_ITALIC,        "ITALIC"),
+    (FONT_MONO,          "MONO"),
+    (FONT_UNDERLINE,     "UNDERLINE"),
+    (FONT_STRIKETHROUGH, "STRIKETHROUGH"),
+];
 const RING_SLOT_KB: usize = RING_SLOT_BYTES / 1024;
 const TIMING_WINDOW: Duration = Duration::from_millis(500);
-// The atlas bakes the Greek block and has no U+00B5, so the micro sign of the DevTools rows is the Greek mu U+03BC
-const MICROSECONDS: &str = "\u{3bc}s";
+const MICROSECONDS: &str = "µs";
 const PERFORMANCE_TAB: u64 = id("performance_tab");
 const ELEMENTS_TAB: u64 = id("elements_tab");
 const MEMORY_TAB: u64 = id("memory_tab");
@@ -498,7 +507,7 @@ fn write_elements_rows(
     let [top, right, bottom, left] = element.padding;
     write_row(ui, "padding", format_args!("{top} {right} {bottom} {left}"));
     write_row(ui, "gap", format_args!("{}", element.gap));
-    write_row(ui, "font", format_args!("{}", element.font_size));
+    write_row(ui, "font", &format_font(element.font_size));
     write_row(ui, "text", format_args!("{} B", element.text_len));
     match element.id {
         0 => {}
@@ -688,6 +697,18 @@ fn pick_fps_tone(fps: f64, refresh_period: Duration) -> Tone {
     } else {
         Tone::Danger
     }
+}
+
+fn format_font(font_size: u16) -> String {
+    let mut font = format!("{} px", font_size & FONT_PX_MASK);
+    let styles = FONT_STYLE_NAMES
+        .iter()
+        .filter(|(bit, _)| font_size & bit != 0);
+    for (_, name) in styles {
+        font.push(' ');
+        font.push_str(name);
+    }
+    font
 }
 
 fn format_layout_flags(flags: u32) -> String {

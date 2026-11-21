@@ -16,6 +16,7 @@ const LICENSES_ADDRESS: &str = "about:licenses";
 const SETTINGS_ADDRESS: &str = "about:settings";
 const PAGES: [HostPage; 3] = [HostPage::Home, HostPage::Licenses, HostPage::Settings];
 const INTER_LICENSE: &str = include_str!("../fonts/Inter-LICENSE");
+const CASCADIA_LICENSE: &str = include_str!("../fonts/CascadiaCode-LICENSE");
 const PAGE_PADDING: u16 = 24;
 const PAGE_GAP: u16 = 36;
 const HEADER_GAP: u16 = 8;
@@ -308,11 +309,13 @@ fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
         .bg(theme.surface);
     ui.container(page, |ui| {
         let heading = Style::new().font(HEADING_FONT_PX).text_color(theme.text);
-        ui.text(heading, "Inter");
         let text = Style::new()
             .font(DETAIL_FONT_PX)
             .text_color(theme.text_muted);
+        ui.text(heading, "Inter");
         ui.text(text, INTER_LICENSE);
+        ui.text(heading, "Cascadia Mono");
+        ui.text(text, CASCADIA_LICENSE);
     });
 }
 
@@ -724,6 +727,20 @@ mod tests {
     const NARROW_PANE: i32 = 320;
     const WIDE_PANE: i32 = 1400;
     const PANE_HEIGHT: i32 = 4000;
+
+    // Catches a licenses page that drops the license of a font the binary embeds, which the OFL asks for with every copy
+    #[test]
+    fn the_licenses_page_shows_the_license_of_inter_and_of_cascadia_mono() {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        HostPage::Licenses.build(&mut ui, &SettingsState::default());
+        let texts: Vec<&str> = (0..solver.elements().len())
+            .map(|index| solver.get_element_text(index))
+            .collect();
+        for text in ["Inter", INTER_LICENSE, "Cascadia Mono", CASCADIA_LICENSE] {
+            assert!(texts.contains(&text), "{text:?} is missing from the page");
+        }
+    }
 
     #[test]
     fn the_shortcut_groups_land_in_four_two_or_one_columns_with_every_line_centered() {

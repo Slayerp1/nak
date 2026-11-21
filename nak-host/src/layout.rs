@@ -14,22 +14,23 @@ use std::collections::HashSet;
 use crate::sandbox::{AppendError, ElementCheck, ElementVisitor, ElementsRead, GuestArena};
 use bytemuck::{Pod, Zeroable};
 use nak_abi::{
-    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN,
-    ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL,
-    CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
-    CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DEFAULT_FONT_PX,
-    DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
-    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE,
-    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
-    EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
-    FONT_PX_MASK, FONT_STYLE_MASK, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext,
-    GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H,
-    LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT,
-    LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER,
-    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT,
-    MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX,
-    MAX_ROLE, MAX_TITLE_SIZE, MAX_WATCH_ENTRIES, PLACEMENT_MASK, PLACEMENT_OVERLAY,
+    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
+    ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE,
+    ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
+    CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
+    DEFAULT_FONT_PX, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT,
+    EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET,
+    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
+    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
+    EXT_PAINT_TEXT_COLOR, EXT_SIZING, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
+    FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
+    FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
+    ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE,
+    LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
+    LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
+    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
+    MAIN_ALIGN_SHIFT, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE,
+    MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_WATCH_ENTRIES, PLACEMENT_MASK, PLACEMENT_OVERLAY,
     PLACEMENT_SHIFT, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON,
     ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
     WATCH_ALL_WITH_SCROLL, WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SHIFT, WatchEntry,
@@ -40,6 +41,10 @@ use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_e
 pub(crate) const OVERLAY: u32 = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
 pub(crate) const TEXT_INPUT_LEAF: u32 = LEAF_TEXT_INPUT << LEAF_KIND_SHIFT;
 pub(crate) const PIXELS_LEAF: u32 = LEAF_PIXELS << LEAF_KIND_SHIFT;
+/// The bits of `font_size` that pick the face of a text, which the glyphs and the metrics of a size are kept by.
+pub(crate) const FONT_FACE_BITS: u16 = FONT_BOLD | FONT_ITALIC | FONT_MONO;
+const FONT_DECORATION_BITS: u16 = FONT_UNDERLINE | FONT_STRIKETHROUGH;
+const BASELINE_CROSS: u32 = ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
 // The bits of `layout_flags` this Host does not lay out yet, the placements from `PLACEMENT_STICKY_Y` up, and the bits of
 // the Host
 const UNSUPPORTED_LAYOUT_BITS: u32 = (PLACEMENT_MASK & !OVERLAY)
@@ -54,15 +59,16 @@ const UNSUPPORTED_LAYOUT_BITS: u32 = (PLACEMENT_MASK & !OVERLAY)
 // reserved bits
 const UNSUPPORTED_DIR_AND_LEVEL_BITS: u8 = DIR_RTL | DIR_AND_LEVEL_RESERVED_BITS;
 // @SECURITY Every value of the ABI this Host does not implement fails the frame, so a guest built for a newer Host never
-// runs here with a part of its layout dropped. The container modes, the cross alignments, the leaf kinds, the roles and
-// the heading levels are numbered in the order Hosts implement them, so the highest value of each covers what this Host
-// lays out. Every main alignment fits the two bits of its field, so the field needs no check. The `WATCH` field is the
-// ordered field of the one byte of `layout_flags` that had none, so Pass 0 reads the largest watch of a frame from the
-// registers of the check
+// runs here with a part of its layout dropped. The container modes, the leaf kinds, the roles and the heading levels are
+// numbered in the order Hosts implement them, so the highest value of each covers what this Host lays out. Every main
+// alignment fits the two bits of its field, so the field needs no check. The cross alignment is an ordered field whose
+// highest value is the highest of its two bits, so it refuses nothing and Pass 0 reads from the registers of the check
+// whether a row of the frame aligns its children on their baselines. The `WATCH` field is the ordered field of the one
+// byte of `layout_flags` that had none, so Pass 0 reads the largest watch of a frame the same way
 static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
     element_bytes(
         UNSUPPORTED_LAYOUT_BITS,
-        FONT_STYLE_MASK,
+        FONT_RESERVED_BITS,
         0,
         UNSUPPORTED_DIR_AND_LEVEL_BITS,
         !A11Y_KNOWN_BITS,
@@ -76,7 +82,7 @@ static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
     ),
     element_bytes(
         CONTAINER_WRAP_STACK
-            | ALIGN_END << CROSS_ALIGN_SHIFT
+            | BASELINE_CROSS
             | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT
             | LEAF_PIXELS << LEAF_KIND_SHIFT,
         0,
@@ -86,6 +92,8 @@ static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
     ),
 );
 const WATCH_BYTE: usize = mem::offset_of!(UiElement, layout_flags) + (WATCH_SHIFT / 8) as usize;
+const CROSS_ALIGN_BYTE: usize =
+    mem::offset_of!(UiElement, layout_flags) + (CROSS_ALIGN_SHIFT / 8) as usize;
 const MAX_MASONRY_COLS: usize = 16;
 const MAX_PERMILLE: u16 = 1000;
 const OFFSET_PERMILLE_BITS: u32 = EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE;
@@ -242,11 +250,20 @@ pub struct GlyphBitmap {
     pub atlas_offset : u32,
 }
 
-/// The advances and the line metrics of one font size, in `26.6` fixed point for the advances.
+/// A line under or through a line of text, in device pixels from the baseline down to its top.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineDecoration {
+    pub top: i32,
+    pub thickness: i32,
+}
+
+/// The advances and the line metrics of one face and font size, in `26.6` fixed point for the advances.
 pub trait SizeMetrics {
     fn measure_advance_26_6(&mut self, ch: char) -> i32;
     fn ascent(&self) -> i32;
     fn line_height(&self) -> i32;
+    fn underline(&self) -> LineDecoration;
+    fn strikethrough(&self) -> LineDecoration;
 }
 
 /// The metrics of every font size, which Passes 1 to 3, the hit tests and the pen of Pass 4 measure text with. A
@@ -284,7 +301,7 @@ pub enum LayoutError {
         index: usize,
         flags: u32,
     },
-    UnsupportedFontStyle {
+    ReservedFontBit {
         index: usize,
         font_size: u16,
     },
@@ -336,8 +353,8 @@ impl LayoutError {
     #[cold]
     #[inline(never)]
     fn from_unsupported_element(index: usize, elem: &UiElement) -> Self {
-        if (elem.font_size & FONT_STYLE_MASK) != 0 {
-            return Self::UnsupportedFontStyle {
+        if (elem.font_size & FONT_RESERVED_BITS) != 0 {
+            return Self::ReservedFontBit {
                 index,
                 font_size: elem.font_size,
             };
@@ -384,7 +401,7 @@ struct LayoutNodeScratch {
     inner_w                  : i32,
     inner_h                  : i32,
     used_child_h             : i32,
-    max_child_h              : i32,
+    child_line_h             : i32,
     remaining_free_w         : i32,
     remaining_free_h         : i32,
     remaining_expand_w_count : u32,
@@ -515,6 +532,7 @@ pub struct CapturedFrame {
     redraw_at_us      : u64,
     wake_at_us        : u64,
     requested_focus   : u64,
+    aligns_baselines  : bool,
 }
 
 impl CapturedFrame {
@@ -551,6 +569,7 @@ impl CapturedFrame {
         self.redraw_at_us = 0;
         self.wake_at_us = 0;
         self.requested_focus = 0;
+        self.aligns_baselines = false;
     }
 
     fn validate_pass0(
@@ -642,6 +661,7 @@ impl CapturedFrame {
                 if largest[WATCH_BYTE] != 0 {
                     self.collect_watched()?;
                 }
+                self.aligns_baselines = u32::from(largest[CROSS_ALIGN_BYTE]) == ALIGN_BASELINE;
             }
         }
 
@@ -788,6 +808,7 @@ pub struct LayoutSolver {
     intrinsic          : Vec<IntrinsicNode>,
     child_width_maxima : Vec<ChildWidthMaxima>,
     min_widths         : Vec<MinWidthNode>,
+    baselines          : Vec<i32>,
     owners             : Vec<u32>,
     expand_h_indices   : Vec<u32>,
     measure_key        : Option<[i64; 2]>,
@@ -1133,7 +1154,11 @@ impl LayoutSolver {
         let measure_key = [viewport_w, viewport_h];
         if self.measure_key != Some(measure_key) {
             self.measure_widths(viewport_w);
-            self.measure_heights(viewport_h, &mut fonts.metrics);
+            if self.frame.aligns_baselines {
+                self.measure_heights::<true>(viewport_h, &mut fonts.metrics);
+            } else {
+                self.measure_heights::<false>(viewport_h, &mut fonts.metrics);
+            }
             self.measure_key = Some(measure_key);
             self.place_key = None;
         }
@@ -1144,7 +1169,11 @@ impl LayoutSolver {
             scroll_y,
         };
         if self.place_key != Some(place_key) {
-            self.place_elements(place_key);
+            if self.frame.aligns_baselines {
+                self.place_elements::<true>(place_key);
+            } else {
+                self.place_elements::<false>(place_key);
+            }
             self.place_key = Some(place_key);
         }
         if let Some(focus) = focused_field
@@ -1866,7 +1895,7 @@ impl LayoutSolver {
             self.scratch[i].w = intrinsic.pref_w;
             self.scratch[i].remaining_expand_w_count = intrinsic.expand_w_count;
             self.scratch[i].used_child_h = 0;
-            self.scratch[i].max_child_h = 0;
+            self.scratch[i].child_line_h = 0;
             self.scratch[i].remaining_expand_h_count = 0;
 
             if i == 0 {
@@ -1954,8 +1983,14 @@ impl LayoutSolver {
         }
     }
 
+    // @PERF A frame with no row on the baseline runs a loop with no test of the cross alignment. One test per element at
+    // the top of the loop made the solve of the dashboard 3 % slower, and one in each branch of the rows 2 %
     #[inline(never)]
-    fn measure_heights(&mut self, viewport_h: i64, metrics: &mut impl FontMetrics) {
+    fn measure_heights<const ALIGNS_BASELINES: bool>(
+        &mut self,
+        viewport_h: i64,
+        metrics: &mut impl FontMetrics,
+    ) {
         let n = self.frame.elements.len();
 
         // =========================================================================
@@ -1965,6 +2000,9 @@ impl LayoutSolver {
             let elem = self.frame.elements()[i];
             let flags = elem.layout_flags;
             let mode = container_mode(flags);
+            if ALIGNS_BASELINES && (flags & CROSS_ALIGN_MASK) == BASELINE_CROSS {
+                self.measure_child_baselines(i, metrics);
+            }
 
             let mut h = if elem.height > 0 {
                 elem.height as i64
@@ -1979,19 +2017,14 @@ impl LayoutSolver {
                     let mut wrapped_h = 0;
                     let mut line_start = self.intrinsic[i].first_child;
                     while line_start != 0 {
-                        let line = measure_wrap_line(
-                            &self.scratch,
-                            &self.intrinsic,
-                            line_start,
-                            inner_w,
-                            gap,
-                        );
+                        let line = self
+                            .measure_greedy_line::<ALIGNS_BASELINES>(i, line_start, inner_w, gap);
                         wrapped_h += line.h + line_gap;
                         line_start = line.next_line_start;
                     }
                     (wrapped_h - line_gap).max(0)
                 } else if mode == CONTAINER_ROW {
-                    i64::from(self.scratch[i].max_child_h)
+                    i64::from(self.scratch[i].child_line_h)
                 } else if mode == CONTAINER_WRAP_STACK {
                     self.measure_stack_height(i)
                 } else {
@@ -2024,7 +2057,7 @@ impl LayoutSolver {
             if i > 0 && !is_overlay(flags) {
                 let p = elem.parent_idx as usize;
                 self.scratch[p].used_child_h = (self.scratch[p].used_child_h + h).min(MAX_PX);
-                self.scratch[p].max_child_h = self.scratch[p].max_child_h.max(h);
+                self.scratch[p].child_line_h = self.scratch[p].child_line_h.max(h);
                 if (flags & LAYOUT_EXPAND_H) != 0 {
                     self.scratch[p].remaining_expand_h_count += 1;
                 }
@@ -2320,13 +2353,149 @@ impl LayoutSolver {
         self.scratch[column].remaining_free_h = clamp_to_px(free - handed_h);
     }
 
+    // @INVARIANT Pass 3 reaches a row after every child of it, so the heights and the inner boxes of the children are final
+    // here. A child takes the baseline of its text, or of the first text down the chain of its first children, and a child
+    // with none takes its bottom edge. The line of a row or of a stack on one line is as tall as its deepest baseline plus
+    // its deepest descent below it, which Pass 3 keeps as the line height of the children
+    #[cold]
+    #[inline(never)]
+    fn measure_child_baselines(&mut self, row: usize, metrics: &mut impl FontMetrics) {
+        let mode = container_mode(self.frame.elements()[row].layout_flags);
+        if !matches!(
+            mode,
+            CONTAINER_ROW | CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_STACK
+        ) {
+            return;
+        }
+        let n = self.frame.elements.len();
+        if self.baselines.len() < n {
+            self.baselines.resize(n, 0);
+        }
+        let first = self.intrinsic[row].first_child;
+        let mut child = first;
+        while child != 0 {
+            let index = child as usize;
+            let baseline = self.find_first_baseline(index, metrics);
+            self.baselines[index] = clamp_to_px(baseline.unwrap_or(self.scratch[index].h.into()));
+            child = self.intrinsic[index].next_sibling;
+        }
+        if first != 0 && mode != CONTAINER_WRAP_GREEDY {
+            self.scratch[row].child_line_h = clamp_to_px(self.measure_baseline_line(first, 0).h());
+        }
+    }
+
+    fn find_first_baseline(&self, index: usize, metrics: &mut impl FontMetrics) -> Option<i64> {
+        let mut index = index;
+        let mut top = 0;
+        loop {
+            let elem = &self.frame.elements()[index];
+            let flags = elem.layout_flags;
+            top += i64::from(elem.padding[0]);
+            if (elem.text_len > 0 || is_text_input(flags)) && !is_pixels(flags) {
+                let node = &self.scratch[index];
+                let [inner_w, inner_h] = [node.inner_w, node.inner_h].map(i64::from);
+                let size = metrics.find_size(resolve_font_size(elem.font_size));
+                let text = self.get_element_text(index);
+                let text_top = calculate_text_top(text, size, flags, inner_w, inner_h);
+                return Some(top + text_top + i64::from(size.ascent()));
+            }
+            let first = self.intrinsic[index].first_child;
+            if first == 0 {
+                return None;
+            }
+            if (flags & CROSS_ALIGN_MASK) == BASELINE_CROSS && is_row_axis(flags) {
+                let line_end = self.find_first_line_end(index, first);
+                return Some(top + self.measure_baseline_line(first, line_end).baseline);
+            }
+            index = first as usize;
+        }
+    }
+
+    // A row and a stack on one line are one line, and a wrapping row and a stack of one child per line end their first line
+    // where their place does
+    fn find_first_line_end(&self, row: usize, first: u32) -> u32 {
+        let elem = &self.frame.elements()[row];
+        match container_mode(elem.layout_flags) {
+            CONTAINER_WRAP_GREEDY => {
+                let inner_w = i64::from(self.scratch[row].inner_w);
+                let gap = i64::from(elem.gap);
+                measure_wrap_line(&self.scratch, &self.intrinsic, first, inner_w, gap)
+                    .next_line_start
+            }
+            CONTAINER_WRAP_STACK if self.scratch[row].is_stacked => {
+                self.intrinsic[first as usize].next_sibling
+            }
+            _ => 0,
+        }
+    }
+
+    fn measure_baseline_line(&self, line_start: u32, line_end: u32) -> BaselineLine {
+        let mut line = BaselineLine {
+            baseline: 0,
+            depth: i64::MIN,
+        };
+        let mut child = line_start;
+        while child != line_end {
+            let index = child as usize;
+            let baseline = i64::from(self.baselines[index]);
+            line.baseline = line.baseline.max(baseline);
+            line.depth = line.depth.max(i64::from(self.scratch[index].h) - baseline);
+            child = self.intrinsic[index].next_sibling;
+        }
+        line
+    }
+
+    // A wrapping row with `ALIGN_BASELINE` makes each line as tall as its baselines need, so Pass 3, the stretch and place
+    // measure its lines through here
+    fn measure_greedy_line<const ALIGNS_BASELINES: bool>(
+        &self,
+        row: usize,
+        line_start: u32,
+        inner_w: i64,
+        gap: i64,
+    ) -> WrapLine {
+        let mut line = measure_wrap_line(&self.scratch, &self.intrinsic, line_start, inner_w, gap);
+        if ALIGNS_BASELINES
+            && (self.frame.elements()[row].layout_flags & CROSS_ALIGN_MASK) == BASELINE_CROSS
+        {
+            line.h = self
+                .measure_baseline_line(line_start, line.next_line_start)
+                .h();
+        }
+        line
+    }
+
+    // @INVARIANT The cursor of a row on the baseline runs on its baseline, and each child sits with its baseline on it.
+    // The first child moves the cursor down from the top of the inner box, and place sets the cursor again for each solve
+    #[cold]
+    #[inline(never)]
+    fn place_on_row_baseline(&mut self, index: usize, row: usize) -> i32 {
+        if index as u32 == self.intrinsic[row].first_child {
+            let baseline = self.measure_baseline_line(index as u32, 0).baseline;
+            let cursor_y = i64::from(self.scratch[row].cursor_y) + baseline;
+            self.scratch[row].cursor_y = cursor_y.min(MAX_PX.into()) as i32;
+        }
+        -self.baselines[index]
+    }
+
+    // @INVARIANT On a line of a wrapping row with `ALIGN_BASELINE` the cursor runs on the baseline of the line and the line
+    // height of the row keeps the depth below it, so the next line starts below the deepest child of this one
+    #[cold]
+    #[inline(never)]
+    fn start_baseline_line(&mut self, row: usize, line_start: u32, line_end: u32) {
+        let line = self.measure_baseline_line(line_start, line_end);
+        let node = &mut self.scratch[row];
+        node.cursor_y = (i64::from(node.cursor_y) + line.baseline).min(MAX_PX.into()) as i32;
+        node.line_max_h = clamp_to_px(line.depth);
+    }
+
     // @PERF Stays cold and out of line, so the Pass 3 loop keeps its registers for the elements that are no stack
     #[cold]
     #[inline(never)]
     fn measure_stack_height(&self, stack: usize) -> i64 {
         let node = &self.scratch[stack];
         if !node.is_stacked {
-            return i64::from(node.max_child_h);
+            return i64::from(node.child_line_h);
         }
         let line_gap = read_line_gap(&self.frame.ext_words, &self.frame.elements()[stack]);
         let line_gaps = i64::from(self.intrinsic[stack].child_count.saturating_sub(1)) * line_gap;
@@ -2346,14 +2515,14 @@ impl LayoutSolver {
         self.scratch[row].remaining_expand_h_count = 0;
         if container_mode(row_elem.layout_flags) == CONTAINER_WRAP_STACK {
             if !self.scratch[row].is_stacked {
-                let line_h = i64::from(self.scratch[row].max_child_h);
+                let line_h = i64::from(self.scratch[row].child_line_h);
                 self.stretch_line(first, 0, line_h);
             }
             return;
         }
         let mut child = first;
         while child != 0 {
-            let line = measure_wrap_line(&self.scratch, &self.intrinsic, child, inner_w, gap);
+            let line = self.measure_greedy_line::<true>(row, child, inner_w, gap);
             self.stretch_line(child, line.next_line_start, line.h);
             child = line.next_line_start;
         }
@@ -2545,7 +2714,7 @@ impl LayoutSolver {
     // of a row, a column and a line. With the whole element copied at the top of the loop, all of it inline and the fields
     // of the scratch in the order rustc chose, the place and emit row of the dashboard was 4 % slower
     #[inline(never)]
-    fn place_elements(&mut self, placed: PlaceKey) {
+    fn place_elements<const ALIGNS_BASELINES: bool>(&mut self, placed: PlaceKey) {
         let PlaceKey {
             view_rect,
             scroll_y,
@@ -2575,9 +2744,9 @@ impl LayoutSolver {
                 } else if container_mode(p_flags) == CONTAINER_WRAP_MASONRY {
                     // @INVARIANT The cursor step of the masonry parent placed this child, because the parent comes first in index order
                 } else if is_main_spread(p_flags) {
-                    self.place_spread_child(i, p, p_flags);
+                    self.place_spread_child::<ALIGNS_BASELINES>(i, p, p_flags);
                 } else {
-                    self.place_flow_child(i, p, p_flags);
+                    self.place_flow_child::<ALIGNS_BASELINES>(i, p, p_flags);
                 }
                 self.calculate_content_clip(p)
             };
@@ -2721,6 +2890,7 @@ impl LayoutSolver {
                 let mut caret_rect = None;
                 let text_clip = self.calculate_content_clip(i);
                 let text_color = elem.text_color;
+                let decorations = elem.font_size & FONT_DECORATION_BITS;
                 let box_kind = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0);
 
                 let Fonts { metrics, glyphs } = &mut *fonts;
@@ -2766,7 +2936,7 @@ impl LayoutSolver {
                         pen_x_26_6 += i64::from(size.measure_advance_26_6(ch));
                         // @INVARIANT The ink of a glyph stays within one em of its advance box. A glyph whose box lies
                         // an em past the clip of its text draws nothing, so Pass 4 rasterizes it into no page
-                        let em = i64::from(line.font_size);
+                        let em = i64::from(line.font_size & FONT_PX_MASK);
                         if pen_x - em >= i64::from(text_clip.max_x)
                             || line.start_x + (pen_x_26_6 >> 6) + em <= i64::from(text_clip.min_x)
                         {
@@ -2794,6 +2964,22 @@ impl LayoutSolver {
                                 m.atlas_offset,
                             );
                             write(glyph_box, text_color, glyph_kind);
+                        }
+                    }
+                    let line_w = (pen_x_26_6 + 63) >> 6;
+                    if decorations != 0 && line_w > 0 {
+                        let lines = [
+                            (FONT_UNDERLINE, size.underline()),
+                            (FONT_STRIKETHROUGH, size.strikethrough()),
+                        ];
+                        for (_, decoration) in
+                            lines.iter().filter(|(bit, _)| decorations & bit != 0)
+                        {
+                            let top = baseline_y + i64::from(decoration.top);
+                            let thickness = i64::from(decoration.thickness);
+                            let rect =
+                                ClipRect::from_rect_i64(line.start_x, top, line_w, thickness);
+                            write(rect, text_color, box_kind);
                         }
                     }
 
@@ -2877,13 +3063,21 @@ impl LayoutSolver {
     // @INVARIANT Pass 0 lets through only the modes up to `CONTAINER_WRAP_STACK` and place sends the children of a masonry
     // elsewhere, so a parent that is no column and no row is a wrapping row or a stack
     #[inline(always)]
-    fn place_flow_child(&mut self, index: usize, parent: usize, p_flags: u32) {
+    fn place_flow_child<const ALIGNS_BASELINES: bool>(
+        &mut self,
+        index: usize,
+        parent: usize,
+        p_flags: u32,
+    ) {
         let p_gap = i32::from(self.frame.elements()[parent].gap);
         let p_mode = container_mode(p_flags);
         let LayoutNodeScratch { w: cw, h: ch, .. } = self.scratch[index];
         if p_mode == CONTAINER_COL {
             let cross_off = if (p_flags & CROSS_ALIGN_MASK) != 0 {
-                calculate_cross_offset(p_flags, self.scratch[parent].inner_w - cw)
+                calculate_cross_offset::<ALIGNS_BASELINES>(
+                    p_flags,
+                    self.scratch[parent].inner_w - cw,
+                )
             } else {
                 0
             };
@@ -2892,10 +3086,12 @@ impl LayoutSolver {
             self.scratch[parent].cursor_y =
                 (self.scratch[parent].cursor_y + ch + p_gap).min(MAX_PX);
         } else if p_mode == CONTAINER_ROW {
-            let cross_off = if (p_flags & CROSS_ALIGN_MASK) != 0 {
-                calculate_cross_offset(p_flags, self.scratch[parent].inner_h - ch)
-            } else {
+            let cross_off = if (p_flags & CROSS_ALIGN_MASK) == 0 {
                 0
+            } else if !ALIGNS_BASELINES || (p_flags & CROSS_ALIGN_MASK) != BASELINE_CROSS {
+                calculate_cross_offset::<false>(p_flags, self.scratch[parent].inner_h - ch)
+            } else {
+                self.place_on_row_baseline(index, parent)
             };
             self.scratch[index].x = self.scratch[parent].cursor_x;
             self.scratch[index].y = self.scratch[parent].cursor_y + cross_off;
@@ -2905,14 +3101,16 @@ impl LayoutSolver {
             let child = index as u32;
             let is_first_line = child == self.intrinsic[parent].first_child;
             if is_first_line || child == self.scratch[parent].next_line_start {
-                self.start_wrap_line(parent, child, is_first_line);
+                self.start_wrap_line::<ALIGNS_BASELINES>(parent, child, is_first_line);
             } else {
                 self.scratch[parent].cursor_x = (self.scratch[parent].cursor_x + p_gap).min(MAX_PX);
             }
-            let cross_off = if (p_flags & CROSS_ALIGN_MASK) != 0 {
-                calculate_cross_offset(p_flags, self.scratch[parent].line_max_h - ch)
-            } else {
+            let cross_off = if (p_flags & CROSS_ALIGN_MASK) == 0 {
                 0
+            } else if !ALIGNS_BASELINES || (p_flags & CROSS_ALIGN_MASK) != BASELINE_CROSS {
+                calculate_cross_offset::<false>(p_flags, self.scratch[parent].line_max_h - ch)
+            } else {
+                -self.baselines[index]
             };
             self.scratch[index].x = self.scratch[parent].cursor_x;
             self.scratch[index].y = self.scratch[parent].cursor_y + cross_off;
@@ -2926,8 +3124,13 @@ impl LayoutSolver {
     // free width of a stack on one line, which Pass 2 stores at 0 or above, the value its line keeps there
     #[cold]
     #[inline(never)]
-    fn place_spread_child(&mut self, index: usize, parent: usize, p_flags: u32) {
-        self.place_flow_child(index, parent, p_flags);
+    fn place_spread_child<const ALIGNS_BASELINES: bool>(
+        &mut self,
+        index: usize,
+        parent: usize,
+        p_flags: u32,
+    ) {
+        self.place_flow_child::<ALIGNS_BASELINES>(index, parent, p_flags);
         let mode = container_mode(p_flags);
         let is_first = index as u32 == self.intrinsic[parent].first_child;
         let node = &mut self.scratch[parent];
@@ -2958,13 +3161,18 @@ impl LayoutSolver {
     // of the solver as arguments went through the stack, and inlined into the loop the line start made the place and emit
     // row of the dashboard 6 % slower
     #[inline(never)]
-    fn start_wrap_line(&mut self, row: usize, line_start: u32, is_first_line: bool) {
+    fn start_wrap_line<const ALIGNS_BASELINES: bool>(
+        &mut self,
+        row: usize,
+        line_start: u32,
+        is_first_line: bool,
+    ) {
         let row_elem = &self.frame.elements()[row];
         let flags = row_elem.layout_flags;
         let inner_w = i64::from(self.scratch[row].inner_w);
         let line = if container_mode(flags) == CONTAINER_WRAP_GREEDY {
             let gap = i64::from(row_elem.gap);
-            measure_wrap_line(&self.scratch, &self.intrinsic, line_start, inner_w, gap)
+            self.measure_greedy_line::<ALIGNS_BASELINES>(row, line_start, inner_w, gap)
         } else {
             find_stack_line(&self.scratch, &self.intrinsic, row, line_start)
         };
@@ -2995,6 +3203,9 @@ impl LayoutSolver {
         // The height of a line is the tallest stored height in it
         node.line_max_h = line.h as i32;
         node.next_line_start = line.next_line_start;
+        if ALIGNS_BASELINES && (flags & CROSS_ALIGN_MASK) == BASELINE_CROSS {
+            self.start_baseline_line(row, line_start, line.next_line_start);
+        }
     }
 
     fn place_masonry_children(&mut self, parent: usize, origin_x: i64, origin_y: i64) -> i64 {
@@ -3277,21 +3488,10 @@ impl LayoutSolver {
         let inner_w = i64::from(scratch.inner_w);
         let inner_h = i64::from(scratch.inner_h);
         let wrap_limit = ((flags & LAYOUT_TEXT_WRAP) != 0).then_some(inner_w);
-        let main_halves = calculate_text_halves((flags & MAIN_ALIGN_MASK) >> MAIN_ALIGN_SHIFT);
-        let cross_halves = calculate_text_halves((flags & CROSS_ALIGN_MASK) >> CROSS_ALIGN_SHIFT);
-        let [halves_h, halves_v] = if is_row_axis(flags) {
-            [main_halves, cross_halves]
-        } else {
-            [cross_halves, main_halves]
-        };
+        let [halves_h, _] = calculate_text_halves_hv(flags);
 
         let text = self.get_element_text(index);
-        let base_y_offset = if halves_v != 0 {
-            let total_lines = count_text_lines(text, size, wrap_limit);
-            ((inner_h - total_lines * line_h).max(0) * halves_v) >> 1
-        } else {
-            0
-        };
+        let base_y_offset = calculate_text_top(text, size, flags, inner_w, inner_h);
         let field = self.solved_field.filter(|field| field.index == index);
         let scroll_x = field.map_or(0, |field| field.scroll_x);
         let root_scroll_y = match self.place_key {
@@ -3350,6 +3550,7 @@ impl ElementSink for &mut LayoutSolver {
         if ext_idx != 0 && (self.frame.ext_words[ext_idx - 1] & EXT_SIZING) != 0 {
             element.layout_flags |= LAYOUT_HOST_SIZED;
         }
+        self.frame.aligns_baselines |= (element.layout_flags & CROSS_ALIGN_MASK) == BASELINE_CROSS;
         self.frame.elements.push(CacheAlignedElement(element));
         self.frame.snap_text_offsets.push(element.text_offset);
         true
@@ -3422,12 +3623,14 @@ pub fn measure_text_width(metrics: &mut impl FontMetrics, text: &str, font_size:
     measure_unwrapped_text(size, text, true).w
 }
 
-/// The size a solve draws `font_size` at, with the default size for a size of 0.
+/// The face and the size a solve draws `font_size` at, with the default size for a size of 0. The underline and the
+/// strikethrough bits draw no glyph, so they stay out.
 pub fn resolve_font_size(font_size: u16) -> u16 {
-    match font_size & FONT_PX_MASK {
+    let px = match font_size & FONT_PX_MASK {
         0 => DEFAULT_FONT_PX,
         px => px,
-    }
+    };
+    (font_size & FONT_FACE_BITS) | px
 }
 
 fn find_nearest_char_boundary(
@@ -3505,6 +3708,17 @@ struct ImagePlacement {
     primitive_index: usize,
     primitive: GpuPrimitive,
     pixels: Range<usize>,
+}
+
+struct BaselineLine {
+    baseline: i64,
+    depth: i64,
+}
+
+impl BaselineLine {
+    fn h(&self) -> i64 {
+        self.baseline + self.depth
+    }
 }
 
 struct WrapLine {
@@ -3973,13 +4187,17 @@ const fn calculate_main_lead(flags: u32, free: i32) -> i32 {
     }
 }
 
-// @INVARIANT `ALIGN_START`, `ALIGN_CENTER` and `ALIGN_END` take 0, 1 and 2 halves of the free room. Pass 0 lets no higher
-// cross alignment through, and a free room of at most `MAX_PX` doubled stays inside `i32`
+// @INVARIANT `ALIGN_START`, `ALIGN_CENTER` and `ALIGN_END` take 0, 1 and 2 halves of the free room. A row and a wrapping
+// row place `ALIGN_BASELINE` on their baselines before this, so only a column of a frame that aligns baselines reaches it
+// with that value, which keeps its children at the start. A free room of at most `MAX_PX` doubled stays inside `i32`
 // @PERF The callers in the loop of `place_elements` test the field first. Called for every child, it loaded the inner size
 // of the parent and multiplied for each child of a parent at the start, and the place and emit row was 7 % slower
 #[inline(always)]
-const fn calculate_cross_offset(flags: u32, free: i32) -> i32 {
-    let halves = ((flags & CROSS_ALIGN_MASK) >> CROSS_ALIGN_SHIFT) as i32;
+const fn calculate_cross_offset<const ALIGNS_BASELINES: bool>(flags: u32, free: i32) -> i32 {
+    let halves = match (flags & CROSS_ALIGN_MASK) >> CROSS_ALIGN_SHIFT {
+        ALIGN_BASELINE if ALIGNS_BASELINES => 0,
+        halves => halves as i32,
+    };
     let free = if free > 0 { free } else { 0 };
     (free * halves) >> 1
 }
@@ -3992,6 +4210,35 @@ const fn calculate_spread_offset(free: i32, count: u32, k: u32) -> i32 {
         return 0;
     }
     (free as i64 * k as i64 / (count - 1) as i64) as i32
+}
+
+// The halves of the free room a text takes across and down its inner box, from the alignment bits of the text
+#[inline(always)]
+const fn calculate_text_halves_hv(flags: u32) -> [i64; 2] {
+    let main_halves = calculate_text_halves((flags & MAIN_ALIGN_MASK) >> MAIN_ALIGN_SHIFT);
+    let cross_halves = calculate_text_halves((flags & CROSS_ALIGN_MASK) >> CROSS_ALIGN_SHIFT);
+    if is_row_axis(flags) {
+        [main_halves, cross_halves]
+    } else {
+        [cross_halves, main_halves]
+    }
+}
+
+// The room above the first line of a text in its inner box, from its vertical alignment
+fn calculate_text_top(
+    text: &str,
+    size: &mut impl SizeMetrics,
+    flags: u32,
+    inner_w: i64,
+    inner_h: i64,
+) -> i64 {
+    let [_, halves_v] = calculate_text_halves_hv(flags);
+    if halves_v == 0 {
+        return 0;
+    }
+    let wrap_limit = ((flags & LAYOUT_TEXT_WRAP) != 0).then_some(inner_w);
+    let total_lines = count_text_lines(text, size, wrap_limit);
+    ((inner_h - total_lines * i64::from(size.line_height())).max(0) * halves_v) >> 1
 }
 
 // A text is one flow, so a spread aligns it at the start
@@ -4341,7 +4588,7 @@ fn find_stack_line(
     } else {
         WrapLine {
             w: i64::from(stack_node.inner_w) - i64::from(stack_node.remaining_free_w),
-            h: i64::from(stack_node.max_child_h),
+            h: i64::from(stack_node.child_line_h),
             next_line_start: 0,
         }
     }

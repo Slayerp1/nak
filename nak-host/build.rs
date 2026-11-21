@@ -4,7 +4,15 @@ use std::path::{Path, PathBuf};
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
-const FONT_PATH: &str = "fonts/Inter-Regular.ttf";
+const FONTS_DIR: &str = "fonts";
+const FONT_FILES: [&str; 6] = [
+    "Inter-Regular.ttf",
+    "Inter-Bold.ttf",
+    "Inter-Italic.ttf",
+    "Inter-BoldItalic.ttf",
+    "CascadiaMono.ttf",
+    "CascadiaMonoItalic.ttf",
+];
 const ZLIB_LEVEL: u8 = 10;
 const ICON_FILE_PATHS: [&str; 2] = ["assets/nak.ico", "assets/nak-file.ico"];
 const ICO_HEADER_BYTES: usize = 6;
@@ -18,14 +26,14 @@ const RESOURCE_HEADER_TAIL_BYTES: usize = 16;
 const RESOURCE_ALIGN_BYTES: usize = 4;
 
 fn main() {
-    println!("cargo:rerun-if-changed={FONT_PATH}");
-    let ttf = fs::read(FONT_PATH).expect("read the Inter font");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR for build scripts"));
-    fs::write(
-        out.join("Inter-Regular.ttf.zlib"),
-        compress_to_vec_zlib(&ttf, ZLIB_LEVEL),
-    )
-    .expect("write the compressed font");
+    for name in FONT_FILES {
+        let path = Path::new(FONTS_DIR).join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let ttf = fs::read(&path).expect("read the font file");
+        let compressed = compress_to_vec_zlib(&ttf, ZLIB_LEVEL);
+        fs::write(out.join(format!("{name}.zlib")), compressed).expect("write the compressed font");
+    }
     // link.exe and lld-link take a .res file as a linker input, and GNU ld needs it compiled to COFF first
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         write_icon_resources(&out);

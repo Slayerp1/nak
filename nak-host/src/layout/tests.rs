@@ -8,6 +8,7 @@ use super::*;
 use crate::atlas::Atlas;
 use crate::glyphs::GLYPH_PAGES_BYTES;
 use crate::measure::measure;
+use crate::pipeline::filter_primitives;
 use crate::sandbox::test_support::test_header;
 use nak_abi::{
     A11Y_DISABLED, A11Y_MODAL, CONTAINER_COL, CONTAINER_ROW, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
@@ -78,7 +79,7 @@ impl FontMetrics for DeterministicAtlas {
     type Size = Self;
 
     fn find_size(&mut self, font_size: u16) -> &mut Self {
-        self.font_size = font_size;
+        self.font_size = font_size & FONT_PX_MASK;
         self
     }
 }
@@ -95,6 +96,20 @@ impl SizeMetrics for DeterministicAtlas {
     fn line_height(&self) -> i32 {
         (self.calculate_px() * 5 + 3) / 4
     }
+
+    fn underline(&self) -> LineDecoration {
+        LineDecoration {
+            top: self.calculate_px() / 10 + 1,
+            thickness: self.calculate_px() / 16 + 1,
+        }
+    }
+
+    fn strikethrough(&self) -> LineDecoration {
+        LineDecoration {
+            top: -(self.calculate_px() * 3) / 10,
+            thickness: self.calculate_px() / 16 + 1,
+        }
+    }
 }
 
 impl Default for DeterministicFonts {
@@ -108,7 +123,7 @@ impl Default for DeterministicFonts {
 
 impl GlyphBitmaps for DeterministicAtlas {
     fn find_glyph(&mut self, ch: char, font_size: u16, subpixel_phase: u8) -> Option<GlyphBitmap> {
-        let fs = i32::from(font_size.max(1));
+        let fs = i32::from((font_size & FONT_PX_MASK).max(1));
         let is_space = ch.is_whitespace();
         Some(GlyphBitmap {
             bearing_x: 0,
@@ -5278,6 +5293,152 @@ fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
         solver.get_node_rect(2).w
     };
     assert_eq!(solve_field_w("", "xyz"), solve_field_w("xyz", ""));
+}
+
+// Catches a baseline row that lines its children up by their tops, a container that takes no baseline from its first text,
+// a box with no text that sits on anything but its bottom edge, and a row that is only as tall as its tallest child.
+#[test]
+fn a_baseline_row_lines_up_texts_containers_and_boxes_on_their_first_baselines() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new(), |ui| {
+        ui.container(Style::new().row().baseline_cross().gap(4), |ui| {
+            ui.text(Style::new().font(10), "ab");
+            ui.text(Style::new().font(20), "ab");
+            ui.element(Style::new().w(10).h(30));
+            ui.container(Style::new().pad(5), |ui| {
+                ui.text(Style::new().font(10), "ab");
+            });
+        });
+    });
+    solve_at(&mut solver, 300, 0);
+    let tops_and_heights = [1, 2, 3, 4, 5, 6].map(|index| {
+        let rect = solver.get_node_rect(index);
+        [rect.y, rect.h]
+    });
+    assert_eq!(
+        tops_and_heights,
+        [[0, 40], [22, 13], [14, 25], [0, 30], [17, 23], [22, 13]]
+    );
+}
+
+// Catches a wrapping row on the baseline whose lines keep the height of their tallest child, which overlaps the second line
+// with the deepest child of the first, and a stack on one line that aligns by the tops.
+#[test]
+fn each_line_of_a_baseline_wrap_and_a_stack_on_one_line_sit_on_their_own_baselines() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new(), |ui| {
+        ui.container(Style::new().row().wrap().baseline_cross().w(100), |ui| {
+            ui.text(Style::new().font(20), "abcd");
+            ui.element(Style::new().w(40).h(40));
+            ui.text(Style::new().font(10), "abcd");
+            ui.element(Style::new().w(20).h(5));
+        });
+        ui.container(Style::new().row_or_col().baseline_cross().w(200), |ui| {
+            ui.text(Style::new().font(20), "ab");
+            ui.text(Style::new().font(10), "ab");
+        });
+    });
+    solve_at(&mut solver, 300, 0);
+    let tops_and_heights = [1, 2, 3, 4, 5, 6, 7, 8].map(|index| {
+        let rect = solver.get_node_rect(index);
+        [rect.y, rect.h]
+    });
+    assert_eq!(
+        tops_and_heights,
+        [
+            [0, 62],
+            [24, 25],
+            [0, 40],
+            [49, 13],
+            [52, 5],
+            [62, 25],
+            [62, 25],
+            [70, 13]
+        ]
+    );
+}
+
+// Catches a column on the baseline that moves its children by one and a half times the free width, the value the cross
+// offset gives the field before the baseline had a meaning.
+#[test]
+fn a_column_on_the_baseline_keeps_its_children_at_the_start() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().baseline_cross().w(100), |ui| {
+        ui.element(Style::new().w(40).h(10));
+        ui.text(Style::new().font(10), "ab");
+    });
+    solve_at(&mut solver, 300, 0);
+    assert_eq!(collect_spans(&solver, 1..3), [[0, 0, 40], [0, 10, 12]]);
+}
+
+// Catches an underline or a strikethrough off the baseline, thinner than the metrics give, wider or narrower than the pen of
+// its line, or drawn for a text with neither bit.
+#[test]
+fn underline_and_strikethrough_draw_one_rect_per_line_from_the_metrics_in_the_text_color() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    let text = Style::new().font(20).text_color(HOST_TEXT_COLOR);
+    ui.container(Style::new().pad(4), |ui| {
+        ui.text(text.underline().strikethrough(), "abcd\nab");
+        ui.text(text, "abcd");
+    });
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, 300, 300),
+        0,
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
+    let rects: Vec<[f32; 4]> =
+        filter_primitives(&prims[..solved.emitted_primitives], PRIM_KIND_BOX)
+            .iter()
+            .map(|prim| {
+                assert_eq!(prim.bg_color, HOST_TEXT_COLOR);
+                [prim.pos[0], prim.pos[1], prim.size[0], prim.size[1]]
+            })
+            .collect();
+    assert_eq!(
+        rects,
+        [
+            [4.0, 23.0, 48.0, 2.0],
+            [4.0, 14.0, 48.0, 2.0],
+            [4.0, 48.0, 24.0, 2.0],
+            [4.0, 39.0, 24.0, 2.0]
+        ]
+    );
+}
+
+// Catches a Pass 0 that still refuses the style bits of `font_size` or the baseline, which fails every guest that uses them,
+// and a guest frame whose row on the baseline lays its children out by their tops, because Pass 0 left the frame unmarked.
+#[test]
+fn pass0_accepts_every_style_of_the_font_and_a_guest_row_lines_up_on_the_baseline() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let font_size = 16 | FONT_BOLD | FONT_ITALIC | FONT_MONO | FONT_UNDERLINE | FONT_STRIKETHROUGH;
+    let row = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_ROW | BASELINE_CROSS,
+        font_size,
+        ..Default::default()
+    };
+    let tall = UiElement {
+        parent_idx: 0,
+        width: 10,
+        height: 30,
+        ..Default::default()
+    };
+    let short = UiElement { height: 10, ..tall };
+    arena.capture(&mut solver, &[row, tall, short], 0).unwrap();
+    solve_at(&mut solver, 300, 0);
+    assert_eq!(collect_spans(&solver, 1..3), [[0, 0, 10], [10, 20, 10]]);
 }
 
 #[test]

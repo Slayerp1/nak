@@ -5,7 +5,8 @@ use std::sync::OnceLock;
 
 use miniz_oxide::inflate::decompress_to_vec_zlib;
 use skrifa::charmap::Charmap;
-use skrifa::instance::{LocationRef, Size};
+use skrifa::instance::{Location, Size};
+use skrifa::metrics::Decoration;
 use skrifa::outline::{
     DrawSettings, Engine, GlyphStyles, HintingInstance, HintingOptions, OutlinePen, SmoothMode,
     Target,
@@ -16,7 +17,9 @@ use zeno::{
     Vector,
 };
 
-use crate::layout::{FontMetrics, Fonts, GlyphBitmap, GlyphBitmaps, SizeMetrics};
+use crate::layout::{
+    FONT_FACE_BITS, FontMetrics, Fonts, GlyphBitmap, GlyphBitmaps, LineDecoration, SizeMetrics,
+};
 use nak_abi::{
     FONT_PX_MASK, ICON_CHECK, ICON_CLOSE, ICON_COUNT, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU,
     ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING,
@@ -26,9 +29,35 @@ use nak_abi::{
 pub const GLYPH_PAGE_BYTES: u32 = 4 * 1024 * 1024;
 /// The bytes of both glyph pages, which the atlas holds before the slots of the pictures.
 pub const GLYPH_PAGES_BYTES: usize = 2 * GLYPH_PAGE_BYTES as usize;
-const INTER_REGULAR_ZLIB: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/Inter-Regular.ttf.zlib"));
-const SIZE_COUNT: usize = FONT_PX_MASK as usize + 1;
+#[rustfmt::skip]
+const FONT_FILES: [&[u8]; FONT_FILE_COUNT] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/Inter-Regular.ttf.zlib")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/Inter-Bold.ttf.zlib")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/Inter-Italic.ttf.zlib")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/Inter-BoldItalic.ttf.zlib")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/CascadiaMono.ttf.zlib")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/CascadiaMonoItalic.ttf.zlib")),
+];
+const FONT_FILE_COUNT: usize = 6;
+const FACE_COUNT: usize = 8;
+const FACE_SHIFT: u32 = FONT_FACE_BITS.trailing_zeros();
+const WEIGHT_AXIS: &str = "wght";
+const REGULAR_WEIGHT: f32 = 400.0;
+const BOLD_WEIGHT: f32 = 700.0;
+// A face is a file and a position on its axes, indexed by the bold, italic and mono bits of `font_size`. The static Inter
+// files sit at their default position, and the variable Cascadia Mono files at the weight of the face
+#[rustfmt::skip]
+const FACES: [FaceSource; FACE_COUNT] = [
+    FaceSource { file: 0, axes: &[] },
+    FaceSource { file: 1, axes: &[] },
+    FaceSource { file: 2, axes: &[] },
+    FaceSource { file: 3, axes: &[] },
+    FaceSource { file: 4, axes: &[(WEIGHT_AXIS, REGULAR_WEIGHT)] },
+    FaceSource { file: 4, axes: &[(WEIGHT_AXIS, BOLD_WEIGHT)] },
+    FaceSource { file: 5, axes: &[(WEIGHT_AXIS, REGULAR_WEIGHT)] },
+    FaceSource { file: 5, axes: &[(WEIGHT_AXIS, BOLD_WEIGHT)] },
+];
+const SIZE_COUNT: usize = (FONT_FACE_BITS | FONT_PX_MASK) as usize + 1;
 const BLOCK_CODEPOINTS: usize = 128;
 const BLOCK_SHIFT: u32 = BLOCK_CODEPOINTS.trailing_zeros();
 const UNITS_PER_PX_26_6: i32 = 64;
@@ -74,7 +103,8 @@ const _: () = {
     }
 };
 
-static INTER_REGULAR: OnceLock<Box<[u8]>> = OnceLock::new();
+static FONT_BYTES: [OnceLock<Box<[u8]>>; FONT_FILE_COUNT] =
+    [const { OnceLock::new() }; FONT_FILE_COUNT];
 
 /// The fonts of the Host, which every solve of the Shell, of its Views and of `--screenshot` draws with.
 pub type HostFonts = Fonts<TextMetrics, GlyphCache>;
@@ -98,7 +128,7 @@ impl Default for HostFonts {
     }
 }
 
-/// The advances and the line metrics of every font size, each size measured on its first use.
+/// The advances and the line metrics of every face and font size, each measured on its first use.
 pub struct TextMetrics {
     sizes: Vec<Option<Box<AdvanceTable>>>,
 }
@@ -122,18 +152,20 @@ impl FontMetrics for TextMetrics {
 
     #[inline]
     fn find_size(&mut self, font_size: u16) -> &mut AdvanceTable {
-        self.sizes[usize::from(font_size & FONT_PX_MASK)]
-            .get_or_insert_with(|| AdvanceTable::new(font_size))
+        self.sizes[find_size_index(font_size)].get_or_insert_with(|| AdvanceTable::new(font_size))
     }
 }
 
-/// The `26.6` advances of one font size, the ASCII ones measured with the table and every other block of 128
-/// codepoints on its first use.
+/// The `26.6` advances of one face and font size, the ASCII ones measured with the table and every other block of 128
+/// codepoints on its first use, with the line metrics of the size.
+#[rustfmt::skip]
 pub struct AdvanceTable {
-    advances: CodepointTable<i32>,
-    ascent: i32,
-    line_height: i32,
-    font_size: u16,
+    advances      : CodepointTable<i32>,
+    ascent        : i32,
+    line_height   : i32,
+    underline     : LineDecoration,
+    strikethrough : LineDecoration,
+    font_size     : u16,
 }
 
 impl SizeMetrics for AdvanceTable {
@@ -153,18 +185,29 @@ impl SizeMetrics for AdvanceTable {
     fn line_height(&self) -> i32 {
         self.line_height
     }
+
+    fn underline(&self) -> LineDecoration {
+        self.underline
+    }
+
+    fn strikethrough(&self) -> LineDecoration {
+        self.strikethrough
+    }
 }
 
 impl AdvanceTable {
     #[cold]
     #[inline(never)]
     fn new(font_size: u16) -> Box<Self> {
-        let font = read_font();
-        let line = font.metrics(Size::new(f32::from(font_size)), LocationRef::default());
+        let face = read_face(font_size);
+        let size = Size::new(f32::from(font_size & FONT_PX_MASK));
+        let line = face.font.metrics(size, &face.location);
         Box::new(Self {
-            advances: CodepointTable::new(measure_block(&font, font_size, 0)),
+            advances: CodepointTable::new(measure_block(&face, font_size, 0)),
             ascent: line.ascent.round() as i32,
             line_height: (line.ascent - line.descent + line.leading).round() as i32,
+            underline: round_underline(line.underline),
+            strikethrough: round_decoration(line.strikeout),
             font_size,
         })
     }
@@ -173,12 +216,12 @@ impl AdvanceTable {
     #[inline(never)]
     fn measure_new_block(&mut self, codepoint: u32) -> i32 {
         let first = codepoint & !(BLOCK_CODEPOINTS as u32 - 1);
-        let advances = measure_block(&read_font(), self.font_size, first);
+        let advances = measure_block(&read_face(self.font_size), self.font_size, first);
         self.advances.insert_block(codepoint, advances)[codepoint as usize % BLOCK_CODEPOINTS]
     }
 }
 
-/// The glyph bitmaps of every font size and phase, rasterized on first use into two pages of the atlas. A full page
+/// The glyph bitmaps of every face, font size and phase, rasterized on first use into two pages of the atlas. A full page
 /// hands over to the other, which drops every glyph and moves the epoch on.
 pub struct GlyphCache {
     baker: Option<GlyphBaker>,
@@ -247,7 +290,7 @@ impl GlyphBitmaps for GlyphCache {
     #[inline]
     fn find_glyph(&mut self, ch: char, font_size: u16, subpixel_phase: u8) -> Option<GlyphBitmap> {
         let phase = quantize_phase(font_size, subpixel_phase);
-        if let Some(table) = &self.sizes[usize::from(font_size & FONT_PX_MASK)]
+        if let Some(table) = &self.sizes[find_size_index(font_size)]
             && let Some(phases) = table.find(u32::from(ch))
             && phases[usize::from(phase)].atlas_offset != UNBAKED.atlas_offset
         {
@@ -261,7 +304,7 @@ impl GlyphCache {
     #[cold]
     #[inline(never)]
     fn bake_glyph(&mut self, ch: char, font_size: u16, phase: u8) -> Option<GlyphBitmap> {
-        let baker = self.baker.get_or_insert_with(GlyphBaker::new);
+        let baker = self.baker.get_or_insert_with(GlyphBaker::default);
         let ink = baker.rasterize(ch, font_size, phase);
         // @INVARIANT A glyph larger than a page stays out of the atlas and draws nothing, so it never asks for a flip
         let glyph = if baker.ink.is_empty() || baker.ink.len() > self.pages.page_bytes as usize {
@@ -277,7 +320,7 @@ impl GlyphCache {
                 ..ink
             }
         };
-        let table = self.sizes[usize::from(font_size & FONT_PX_MASK)].get_or_insert_with(|| {
+        let table = self.sizes[find_size_index(font_size)].get_or_insert_with(|| {
             Box::new(CodepointTable::new(
                 [[UNBAKED; PHASE_COUNT]; BLOCK_CODEPOINTS],
             ))
@@ -396,73 +439,115 @@ struct StagedPage {
 }
 
 #[rustfmt::skip]
+#[derive(Default)]
 struct GlyphBaker {
-    charmap  : Charmap<'static>,
-    outlines : OutlineGlyphCollection<'static>,
-    styles   : GlyphStyles,
-    hinting  : Vec<(u16, HintingInstance)>,
-    outline  : ScreenOutline,
-    scratch  : Scratch,
-    mask     : Vec<u8>,
-    ink      : Vec<u8>,
+    faces   : [Option<FaceBaker>; FACE_COUNT],
+    outline : ScreenOutline,
+    scratch : Scratch,
+    mask    : Vec<u8>,
+    ink     : Vec<u8>,
 }
 
 impl GlyphBaker {
-    fn new() -> Self {
-        let font = read_font();
-        let outlines = font.outline_glyphs();
-        let styles = GlyphStyles::new(&outlines);
-        Self {
-            charmap: font.charmap(),
-            outlines,
-            styles,
-            hinting: Vec::with_capacity(HINTING_INSTANCES),
-            outline: ScreenOutline(Vec::new()),
-            scratch: Scratch::new(),
-            mask: Vec::new(),
-            ink: Vec::new(),
-        }
-    }
-
     fn rasterize(&mut self, ch: char, font_size: u16, phase: u8) -> GlyphBitmap {
         let offset = Vector::new(f32::from(phase) * PHASE_STEP_PX, 0.0);
+        let px = font_size & FONT_PX_MASK;
         let codepoint = u32::from(ch);
-        let placement = if let Some(&(_, path)) =
-            ICONS.get(codepoint.wrapping_sub(ICON_FIRST) as usize)
-        {
-            let em = f32::from(font_size);
-            let scale = em / ICON_VIEWBOX;
-            let mut mask = Mask::with_scratch(path, &mut self.scratch);
-            mask.style(Stroke::new(ICON_STROKE_WIDTH)).transform(Some(
-                Transform::scale(scale, scale).then_translate(0.0, -em * ICON_ASCENT_EM),
-            ));
-            render_mask(&mut mask, offset, &mut self.mask)
-        } else {
-            self.outline.0.clear();
-            let glyph_id = self.charmap.map(ch).unwrap_or(GlyphId::NOTDEF);
-            if let Some(glyph) = self.outlines.get(glyph_id) {
-                let size = Size::new(f32::from(font_size));
-                let drawn = if font_size < UNHINTED_FROM_PX {
-                    let hinting =
-                        find_hinting(&mut self.hinting, &self.outlines, &self.styles, font_size);
-                    glyph.draw(DrawSettings::hinted(hinting, false), &mut self.outline)
-                } else {
-                    glyph.draw(
-                        DrawSettings::unhinted(size, LocationRef::default()),
-                        &mut self.outline,
-                    )
-                };
-                if drawn.is_err() {
-                    self.outline.0.clear();
+        let placement =
+            if let Some(&(_, path)) = ICONS.get(codepoint.wrapping_sub(ICON_FIRST) as usize) {
+                let em = f32::from(px);
+                let scale = em / ICON_VIEWBOX;
+                let mut mask = Mask::with_scratch(path, &mut self.scratch);
+                mask.style(Stroke::new(ICON_STROKE_WIDTH)).transform(Some(
+                    Transform::scale(scale, scale).then_translate(0.0, -em * ICON_ASCENT_EM),
+                ));
+                render_mask(&mut mask, offset, &mut self.mask)
+            } else {
+                self.outline.0.clear();
+                let face = self.faces[find_face_index(font_size)]
+                    .get_or_insert_with(|| FaceBaker::new(font_size));
+                let glyph_id = face.charmap.map(ch).unwrap_or(GlyphId::NOTDEF);
+                if let Some(glyph) = face.outlines.get(glyph_id) {
+                    let drawn = if px < UNHINTED_FROM_PX {
+                        let hinting = face.find_hinting(px);
+                        glyph.draw(DrawSettings::hinted(hinting, false), &mut self.outline)
+                    } else {
+                        let size = Size::new(f32::from(px));
+                        glyph.draw(
+                            DrawSettings::unhinted(size, &face.location),
+                            &mut self.outline,
+                        )
+                    };
+                    if drawn.is_err() {
+                        self.outline.0.clear();
+                    }
                 }
-            }
-            let mut mask = Mask::with_scratch(&self.outline.0, &mut self.scratch);
-            render_mask(&mut mask, offset, &mut self.mask)
-        };
+                let mut mask = Mask::with_scratch(&self.outline.0, &mut self.scratch);
+                render_mask(&mut mask, offset, &mut self.mask)
+            };
         crop_to_ink(&self.mask, placement, &mut self.ink)
     }
 }
 
+#[rustfmt::skip]
+struct FaceBaker {
+    charmap  : Charmap<'static>,
+    outlines : OutlineGlyphCollection<'static>,
+    styles   : GlyphStyles,
+    location : Location,
+    hinting  : Vec<(u16, HintingInstance)>,
+}
+
+impl FaceBaker {
+    fn new(font_size: u16) -> Self {
+        let face = read_face(font_size);
+        let outlines = face.font.outline_glyphs();
+        let styles = GlyphStyles::new(&outlines);
+        Self {
+            charmap: face.font.charmap(),
+            outlines,
+            styles,
+            location: face.location,
+            hinting: Vec::with_capacity(HINTING_INSTANCES),
+        }
+    }
+
+    fn find_hinting(&mut self, px: u16) -> &HintingInstance {
+        let found = self.hinting.iter().position(|(size, _)| *size == px);
+        let entry = match found {
+            Some(index) => self.hinting.remove(index),
+            None => {
+                let options = HintingOptions {
+                    engine: Engine::Auto(Some(self.styles.clone())),
+                    target: Target::Smooth {
+                        mode: SmoothMode::Normal,
+                        symmetric_rendering: false,
+                        preserve_linear_metrics: true,
+                    },
+                };
+                let size = Size::new(f32::from(px));
+                let instance = HintingInstance::new(&self.outlines, size, &self.location, options)
+                    .expect("the autohinter takes every size");
+                self.hinting.truncate(HINTING_INSTANCES - 1);
+                (px, instance)
+            }
+        };
+        self.hinting.insert(0, entry);
+        &self.hinting[0].1
+    }
+}
+
+struct FaceSource {
+    file: usize,
+    axes: &'static [(&'static str, f32)],
+}
+
+struct Face {
+    font: FontRef<'static>,
+    location: Location,
+}
+
+#[derive(Default)]
 struct ScreenOutline(Vec<Command>);
 
 impl OutlinePen for ScreenOutline {
@@ -487,27 +572,59 @@ impl OutlinePen for ScreenOutline {
     }
 }
 
-fn read_font() -> FontRef<'static> {
-    let bytes = INTER_REGULAR.get_or_init(|| {
-        decompress_to_vec_zlib(INTER_REGULAR_ZLIB)
+fn read_face(font_size: u16) -> Face {
+    let source = &FACES[find_face_index(font_size)];
+    let bytes = FONT_BYTES[source.file].get_or_init(|| {
+        decompress_to_vec_zlib(FONT_FILES[source.file])
             .expect("the embedded font inflates")
             .into_boxed_slice()
     });
-    FontRef::new(bytes).expect("the embedded font parses")
+    let font = FontRef::new(bytes).expect("the embedded font parses");
+    let location = font.axes().location(source.axes);
+    Face { font, location }
 }
 
-fn measure_block(font: &FontRef<'_>, font_size: u16, first: u32) -> [i32; BLOCK_CODEPOINTS] {
-    let charmap = font.charmap();
-    let advances = font.glyph_metrics(Size::new(f32::from(font_size)), LocationRef::default());
+fn find_face_index(font_size: u16) -> usize {
+    usize::from((font_size & FONT_FACE_BITS) >> FACE_SHIFT)
+}
+
+fn find_size_index(font_size: u16) -> usize {
+    usize::from(font_size & (FONT_FACE_BITS | FONT_PX_MASK))
+}
+
+fn measure_block(face: &Face, font_size: u16, first: u32) -> [i32; BLOCK_CODEPOINTS] {
+    let px = font_size & FONT_PX_MASK;
+    let charmap = face.font.charmap();
+    let advances = face
+        .font
+        .glyph_metrics(Size::new(f32::from(px)), &face.location);
     array::from_fn(|index| {
         let codepoint = first + index as u32;
         if codepoint.wrapping_sub(ICON_FIRST) < ICON_COUNT {
-            return i32::from(font_size) * UNITS_PER_PX_26_6;
+            return i32::from(px) * UNITS_PER_PX_26_6;
         }
         let glyph_id = charmap.map(codepoint).unwrap_or(GlyphId::NOTDEF);
         let advance_px = advances.advance_width(glyph_id).unwrap_or_default();
         (advance_px * UNITS_PER_PX_26_6 as f32).round() as i32
     })
+}
+
+// An underline starts at least one pixel below the baseline, so at a small size it never touches the letters
+fn round_underline(decoration: Option<Decoration>) -> LineDecoration {
+    let underline = round_decoration(decoration);
+    LineDecoration {
+        top: underline.top.max(1),
+        ..underline
+    }
+}
+
+// A decoration sits on whole device pixels and is at least one pixel thick, so a line never fades out at small sizes
+fn round_decoration(decoration: Option<Decoration>) -> LineDecoration {
+    let decoration = decoration.unwrap_or_default();
+    LineDecoration {
+        top: -(decoration.offset.round() as i32),
+        thickness: (decoration.thickness.round() as i32).max(1),
+    }
 }
 
 // Below 28 device pixels the text is hinted with 4 phases, from 28 it is unhinted with 2 and from 40 with 1, so the
@@ -522,35 +639,6 @@ fn quantize_phase(font_size: u16, subpixel_phase: u8) -> u8 {
     } else {
         0
     }
-}
-
-fn find_hinting<'a>(
-    instances: &'a mut Vec<(u16, HintingInstance)>,
-    outlines: &OutlineGlyphCollection<'_>,
-    styles: &GlyphStyles,
-    font_size: u16,
-) -> &'a HintingInstance {
-    let found = instances.iter().position(|(size, _)| *size == font_size);
-    let entry = match found {
-        Some(index) => instances.remove(index),
-        None => {
-            let options = HintingOptions {
-                engine: Engine::Auto(Some(styles.clone())),
-                target: Target::Smooth {
-                    mode: SmoothMode::Normal,
-                    symmetric_rendering: false,
-                    preserve_linear_metrics: true,
-                },
-            };
-            let size = Size::new(f32::from(font_size));
-            let instance = HintingInstance::new(outlines, size, LocationRef::default(), options)
-                .expect("the autohinter takes every size");
-            instances.truncate(HINTING_INSTANCES - 1);
-            (font_size, instance)
-        }
-    };
-    instances.insert(0, entry);
-    &instances[0].1
 }
 
 fn render_mask<D: PathData>(
@@ -600,6 +688,7 @@ fn crop_to_ink(bytes: &[u8], placement: Placement, ink: &mut Vec<u8>) -> GlyphBi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nak_abi::{FONT_BOLD, FONT_ITALIC, FONT_MONO};
 
     const ASCII_FIRST: u32 = 0x20;
     const ASCII_LAST: u32 = 0x7E;
@@ -892,5 +981,55 @@ mod tests {
         assert_eq!((glyph.width, glyph.height), (0, 0));
         assert_eq!(glyphs.fonts.glyphs.epoch(), 0);
         assert!(!glyphs.fonts.glyphs.has_missing_glyphs());
+    }
+
+    // Catches a style bit that keeps the regular face, a mono face with one advance per character, and a bold or italic
+    // mono that takes the regular weight or the upright file
+    #[test]
+    fn every_style_picks_a_separate_face_and_the_mono_faces_keep_one_advance() {
+        let mut glyphs = BakedGlyphs::new(GLYPH_PAGE_BYTES);
+        let faces = [
+            0,
+            FONT_BOLD,
+            FONT_ITALIC,
+            FONT_BOLD | FONT_ITALIC,
+            FONT_MONO,
+            FONT_MONO | FONT_BOLD,
+            FONT_MONO | FONT_ITALIC,
+            FONT_MONO | FONT_BOLD | FONT_ITALIC,
+        ];
+        let bitmaps: Vec<Vec<u8>> = (faces.iter())
+            .map(|&face| glyphs.bake('g', face | 16, 0).unwrap().1)
+            .collect();
+        for (index, bitmap) in bitmaps.iter().enumerate() {
+            let others = bitmaps[..index].iter().filter(|other| *other == bitmap);
+            assert_eq!(others.count(), 0, "face {index} draws like an earlier face");
+        }
+        for face in faces {
+            let size = glyphs.fonts.metrics.find_size(face | 16);
+            let [i, w] = ['i', 'W'].map(|ch| size.measure_advance_26_6(ch));
+            assert_eq!(
+                i == w,
+                face & FONT_MONO != 0,
+                "face {face:#06x} gives i {i} and W {w}"
+            );
+        }
+    }
+
+    // Catches an underline above the baseline or a strikethrough below it, a decoration that rounds to no pixel at a small
+    // size, and a strikethrough that misses the lowercase letters
+    #[test]
+    fn the_decorations_of_every_face_sit_below_and_across_the_baseline_and_are_at_least_one_pixel_thick()
+     {
+        let mut metrics = TextMetrics::new();
+        for face in [0, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_MONO | FONT_BOLD] {
+            for px in [6, 16, 40] {
+                let size = metrics.find_size(face | px);
+                let [underline, strikethrough] = [size.underline(), size.strikethrough()];
+                assert!(underline.top > 0 && underline.top <= size.line_height() - size.ascent());
+                assert!(strikethrough.top < 0 && -strikethrough.top < size.ascent() / 2 + 1);
+                assert!(underline.thickness >= 1 && strikethrough.thickness >= 1);
+            }
+        }
     }
 }

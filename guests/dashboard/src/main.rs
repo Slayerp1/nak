@@ -4,7 +4,7 @@
 use nak_sdk::{Frame, MB, Style, TextBuffer, Tone, Ui, Variant, id, item_id, nak_main};
 
 const DEFAULT_CARD_COUNT: u32 = 10_000;
-const MAX_CARD_COUNT: u32 = 25_000;
+const MAX_CARD_COUNT: u32 = 20_000;
 const COUNT_FIELD_BYTES: usize = 16;
 const COUNT_FIELD_WIDTH: u16 = 68;
 const COUNT_FIELD_HEIGHT: u16 = 24;

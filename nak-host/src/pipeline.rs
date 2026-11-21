@@ -17,6 +17,7 @@ use nakd::{IO_TIMEOUT, MAX_ACTIVE_CONNECTIONS, Server};
 use crate::atlas::{Atlas, BakedAtlas, PIXELS};
 use crate::fetch::tests::parse_link;
 use crate::fetch::{LoadError, LoadPayload, LoadResult, RemoteAddress};
+use crate::input_region::{InputQueue, write_input_region};
 use crate::layout::tests::PRIMITIVE_CAPACITY;
 use crate::layout::{
     ClipRect, FontAtlas, LayoutError, LayoutSolveResult, LayoutSolver, OVERLAY, PIXELS_LEAF,
@@ -44,18 +45,19 @@ use nak_abi::{
     DEFAULT_FRAME_ARENA_SIZE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT,
     EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE,
     EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING, EnvelopeError, FONT_STYLE_MASK,
-    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
-    GpuPrimitive, HEADING_LEVEL_MASK, HeaderError, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
-    LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS,
-    MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE, MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION,
-    MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK,
-    PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS,
-    PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION,
-    TLV_TAG_TITLE, UiElement, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, WireRequest,
-    WireResponse, count_ext_record_words, parse_nak_envelope,
+    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_ARENA_OVERFLOW,
+    FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HeaderError,
+    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y,
+    LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAX_DESCRIPTION_SIZE,
+    MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE,
+    MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION, MetadataTextError, NakHeader, NakManifestSection,
+    OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, PRIM_KIND_SHADOW, SectionLayout,
+    TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, TextSplice,
+    UiElement, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, WireRequest, WireResponse,
+    count_ext_record_words, parse_nak_envelope,
 };
-use nak_ui::U32_DIGITS;
+use nak_ui::{TextSpliceInput, U32_DIGITS};
 
 pub(crate) const GPU_VARIABLE: &str = "NAK_GPU";
 const REQUIRE_GPU_VARIABLE: &str = "NAK_REQUIRE_GPU";
@@ -165,6 +167,7 @@ const STRESS_LARGEST_EXT_WORDS: usize = 1024;
 const DASHBOARD_VIEW_W: u16 = 1280;
 const DASHBOARD_VIEW_H: u16 = 800;
 const DASHBOARD_CARDS: usize = 10_000;
+const DASHBOARD_MAX_CARDS: usize = 20_000;
 const DASHBOARD_CARD_ELEMENTS: usize = 10;
 const DASHBOARD_CARDS_WITH_NOTE: usize = DASHBOARD_CARDS / 8 * 5;
 const DASHBOARD_PAGE_ELEMENTS: usize = 20;
@@ -1719,6 +1722,61 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     let scrolled_bar = solver.get_node_rect(pinned_bar);
     assert_eq!([scrolled_bar.y, scrolled_bar.h], [0, 66]);
     assert_eq!(solver.get_node_rect(panels[0]).y, 66 - DASHBOARD_SCROLL_Y);
+}
+
+// Catches a dashboard at its card limit that overflows the Frame Arena and drops the last cards with no message, as 25,000
+// cards did once each element took 64 bytes.
+#[test]
+fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
+    let mut instance = create_guest_instance("dashboard");
+    let mut solver = LayoutSolver::new();
+    let viewport = FrameContext {
+        viewport_w: DASHBOARD_VIEW_W,
+        viewport_h: DASHBOARD_VIEW_H,
+        ..FrameContext::default()
+    };
+    instance.run_render(viewport, &[]).unwrap();
+    solver.capture_and_validate_pass0(&instance.view()).unwrap();
+    let count_field = nak_ui::id("count");
+    let typed = DASHBOARD_MAX_CARDS.to_string();
+    let field = solver.find_text_input(count_field).unwrap();
+    let splice = TextSpliceInput {
+        splice: TextSplice {
+            field_id: count_field,
+            base_len: field.guest_len,
+            start: 0,
+            removed: field.guest_len,
+            inserted_len: typed.len() as u32,
+        },
+        inserted: &typed,
+    };
+    let mut edited = FrameContext {
+        input_flags: FRAME_INPUT_TEXT_EDITED,
+        focused_id: count_field,
+        ..viewport
+    };
+    let mut input = Vec::new();
+    write_input_region(
+        Some(&splice),
+        &[],
+        &mut InputQueue::default(),
+        instance.calculate_input_budget(),
+        instance.calculate_arena_end(),
+        &mut edited,
+        &mut input,
+    );
+    instance.run_render(edited, &input).unwrap();
+    instance.run_render(viewport, &[]).unwrap();
+    solver.capture_and_validate_pass0(&instance.view()).unwrap();
+
+    let frame = instance.view().read_frame_context();
+    assert_eq!(frame.output_flags & FRAME_OUTPUT_ARENA_OVERFLOW, 0);
+    let cards = solver
+        .elements()
+        .iter()
+        .filter(|element| element.id >> 63 == 1)
+        .count();
+    assert_eq!(cards, DASHBOARD_MAX_CARDS);
 }
 
 // Catches a guest that emits the modal anywhere but last under the root, and a solver that scrolls an overlay child of the root or lets a click inside the panel reach the backdrop

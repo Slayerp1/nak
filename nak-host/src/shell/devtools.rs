@@ -13,10 +13,10 @@ use nak_abi::{
     ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
     ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_MODE_MASK, CONTAINER_ROW,
     CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK,
-    CROSS_ALIGN_SHIFT, DISABLED_ID, GpuPrimitive, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT,
-    LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, PLACEMENT_MASK,
-    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, UiElement,
+    CROSS_ALIGN_SHIFT, DISABLED_ID, FRAME_OUTPUT_ARENA_OVERFLOW, GpuPrimitive, LAYOUT_EXPAND_H,
+    LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT,
+    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, UiElement,
 };
 use nak_ui::{Style, TextSource, Tone, Ui, Variant, id, with_alpha};
 
@@ -532,6 +532,10 @@ fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
         tail_bytes,
         u64::from(header.frame_arena_size),
     );
+    if view.get_solver().get_output_flags() & FRAME_OUTPUT_ARENA_OVERFLOW != 0 {
+        let message = "the frame filled the arena, and the elements after it are missing";
+        write_colored_row(ui, "overflow", message, ui.theme.danger);
+    }
     write_row(
         ui,
         "heap",

@@ -65,18 +65,17 @@ pub const WIRE_STATUS_UNSUPPORTED_VERSION: u16 = 2;
 /// Hardware L1 data cache line size (x86-64 / ARM64 / RISC-V).
 pub const CPU_CACHE_LINE_SIZE: usize = 64;
 
-/// The page granularity of every Arena section, 16 KB, a whole number of the 4 KB pages of x86-64 hosts and of the
-/// 16 KB pages of ARM64 hosts. Every section starts on a multiple of it, and the stack, the Frame Arena and the heap
-/// are whole multiples of it.
+/// Arena section page granularity (16 KB), a multiple of both 4 KB x86-64 pages and 16 KB ARM64 pages.
+/// Every section starts on a 16 KB boundary, and the stack, Frame Arena, and heap sizes are multiples of it.
 pub const OS_PAGE_SIZE: u32 = 16_384;
 /// The alignment of `.data + .bss`, the Frame Arena and the heap, and the least unmapped gap in front of the
 /// Frame Arena and of the heap, so a Windows view at its 64 KB granularity maps each of the three by itself.
 pub const SHARED_SECTION_ALIGN: u32 = 65_536;
 
 /// Fixed Arena byte offset of the guest `.text` VMA (`0x0001_0000`). `.rodata` starts on the next page boundary after the code.
-// @SECURITY The first 64 KB (`0x0000_0000 .. 0x0001_0000`) stay unmapped as a Null Guard, so forming a Rust `&T` never
-// meets the LLVM `nonnull` assumption, a C `NULL` dereference traps, and an address that wraps past `u32::MAX` by
-// a 12-bit immediate traps in the JIT and in the interpreter alike.
+// @SECURITY The first 64 KB (`0x0000_0000 .. 0x0001_0000`) stay unmapped as a null guard, so guest pointers never
+// violate LLVM `nonnull` assumptions, C null dereferences trap, and addresses wrapping past `u32::MAX` via a 12-bit
+// immediate trap in both the JIT and the interpreter.
 // @SECURITY `.rodata` starts on a page boundary after the code, so the MMU seals it read-only apart from any writable section.
 pub const ARENA_CODE_OFFSET: u32 = 0x0001_0000;
 /// The initial `sp` of every guest and the top of its Call Stack, which ends at `STACK_TOP - NakHeader::stack_size`.
@@ -933,9 +932,9 @@ pub struct NakEnvelope<'a> {
 /// stack_offset .. STACK_TOP           Call Stack (sp starts at STACK_TOP)
 /// STACK_TOP .. 2^32                   unmapped
 /// ```
-// @INVARIANT `.rodata` and `.data` VMAs are baked into guest code by the linker (`AUIPC`), so `link.x` of `nak-sdk`
-// places `.rodata` at `rodata_offset`, `.data` at `data_offset` and `.bss` right after `.data`, the offsets this
-// function computes, and `nak-pack` checks every section VMA against them.
+// @INVARIANT `.rodata` and `.data` VMAs are baked into guest code by the linker (`AUIPC`). `nak-sdk/link.x` places
+// `.rodata` at `rodata_offset`, `.data` at `data_offset`, and `.bss` right after `.data` to match `SectionLayout`,
+// and `nak-pack` verifies every section VMA against these offsets.
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SectionLayout {
@@ -1028,14 +1027,13 @@ impl SectionLayout {
 /// A guest on `nak-sdk` reads the input fields from the `&FrameContext` its `render` gets, and `Ui` writes the output
 /// fields when `render` returns.
 ///
-/// The Host calls `render()` for the first frame, on a press in the View, on a redraw request, on a change of the
-/// element with focus, an edit or an Enter in a field, on a key or text the active View receives, on a change of the
-/// hover when the last frame set `FRAME_OUTPUT_HOVER_WAKE`, on a change of a watched box, at the `wake_at_us` of the
-/// last frame, when the View is hidden or shown, and on a new `Environment`. In the View with the capture it also calls
-/// it when the capture starts or ends, the mouse moves or the wheel turns, and outside the capture on a turn of the wheel
-/// over a page that cannot scroll. Window resizes, page wheel scrolling, and pointer moves outside capture run no guest
-/// code, apart from a resize of a root that sets a `WATCH`, which runs `render()` in the frame of the resize. A guest
-/// writes all of its content in every frame and leaves sizes to the Host.
+/// The Host calls `render()` on the first frame, clicks, redraw requests, focus changes, text edits or Enter presses,
+/// keys or text sent to the active View, hover changes when the last frame set `FRAME_OUTPUT_HOVER_WAKE`, watched box
+/// changes, scheduled `wake_at_us` deadlines, visibility changes, and `Environment` updates. When a View captures input,
+/// `render()` also runs on capture start/end, pointer moves, and wheel events (and outside capture, on wheel events over
+/// a non-scrollable page). Window resizes, page scrolling, and pointer moves outside capture skip guest execution,
+/// unless the root element sets a `WATCH` (which runs `render()` on resize). Guests emit their full UI each frame and
+/// leave layout sizing to the Host.
 ///
 /// The input region is the last `host_input_bytes` bytes of the Frame Arena, `input_base = frame_arena_offset +
 /// frame_arena_size - host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes
@@ -1049,9 +1047,8 @@ impl SectionLayout {
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct FrameContext {
-    /// The width of the page area of the View in pixels when the Host built this frame. A resize lays the last frame
-    /// out again with no `render()`, apart from a root that sets a `WATCH`, so a layout computed from it is stale after
-    /// a resize.
+    /// Page area width in pixels when this frame was built. Window resizes re-run Host layout without calling `render()`
+    /// unless the root element sets a `WATCH`, so layouts computed from this field become stale on resize.
     pub viewport_w         : u16,
     /// Like `viewport_w`, the height.
     pub viewport_h         : u16,
@@ -1459,7 +1456,7 @@ const fn decode_valid_char(bytes: &[u8], at: usize) -> (char, usize) {
 const fn write_padded_metadata(field: &mut [u8], text: &str) {
     if validate_metadata_str(text.as_bytes(), field.len()).is_err() {
         panic!(
-            "a title or a description holds 1 to its most bytes of UTF-8 with no control, BiDi, separator or private use character"
+            "metadata title or description must be non-empty UTF-8 within its byte limit and contain no control, BiDi, separator, or private-use characters"
         );
     }
     let bytes = text.as_bytes();

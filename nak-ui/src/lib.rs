@@ -11,7 +11,7 @@
 //! `Ui::container` emits an element and runs its closure, making every element emitted inside the
 //! closure its child.
 //! Layout runs on the Host after `render` returns, so guests never query sizes or coordinates, and
-//! a window resize re-runs Host layout with no guest code, apart from a root that sets a `WATCH`.
+//! window resizes re-run Host layout without invoking guest code unless the root element sets a `WATCH`.
 //! Only the root element scrolls vertically when its content exceeds the View height.
 //!
 //! # Styles
@@ -32,7 +32,7 @@
 //! Every builder returns a `Response` reporting whether the element was clicked, focused, edited,
 //! or submitted in this frame.
 //! The Host applies hover and active `Paint` states on its own and calls `render` on presses, text
-//! edits, redraw requests, wake times and watched boxes that change, keeping idle pages at zero guest CPU cost.
+//! edits, redraw requests, scheduled wakes, and watched box changes, keeping idle pages at zero guest CPU cost.
 //!
 //! # Components
 //!
@@ -789,8 +789,8 @@ impl<S: ElementSink> Ui<S> {
         self.sink
     }
 
-    // @PERF A component writes its label first and hands its body the place of the text in two words, because a Style
-    // of 64 bytes passed to the body took 66 instructions more per toggle in showcase
+    // @PERF Components write their label first and pass its offset and length (two words) to the body, because passing a
+    // 64-byte `Style` to the body cost 66 extra instructions per toggle in `showcase`.
     fn write_label(&mut self, label: impl TextSource) -> WrittenText {
         let mut element = Style::new().element;
         if !self.overflow && !label.write_into(&mut self.sink, &mut element) {

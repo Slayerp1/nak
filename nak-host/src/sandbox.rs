@@ -1,9 +1,7 @@
 //! Trust boundary around an untrusted `.nak` guest.
-//! Verifies the Ed25519 signature before loading, reserves an isolated virtual address space with lower and upper guard
-//! pages, runs each call on the JIT where the host has it and on the interpreter otherwise under one exact instruction
-//! limit with every `JALR` target checked as it runs, and installs the fault handler that turns a fault in native code
-//! into an exit.
-//! Guest output reaches the Host only as copies that `copy_from_guest` makes for `GuestArena`.
+//! Verifies the Ed25519 signature, reserves a guard-paged virtual address space, executes each call under an exact
+//! instruction limit (JIT when available, interpreter fallback) with runtime `JALR` target checks, and converts native
+//! faults into clean exits. Guest output reaches the Host only through copies made by `copy_from_guest` for `GuestArena`.
 
 use core::fmt;
 use core::hint::cold_path;
@@ -816,10 +814,9 @@ trait ElementReader {
 /// # Safety
 ///
 /// `reader` reads `count` elements inside the committed Frame Arena, and `out` has room for them.
-// @PERF One load of each element, with its fields and its check read from the registers it went into, took Pass 0 of
-// the 10,000 cards 21 % and of the dashboard 5 % below the 56 byte element with no check. A copy of the whole array and
-// a loop over the copy read every element twice through the L3 cache and were 20 % slower than the 56 byte element with
-// no check, and chunks of 128 to 512 elements that fit the L1 cache were slower still.
+// @PERF Loading each element once and validating its fields in registers made Pass 0 faster than the unchecked 56-byte
+// element baseline (21% faster on 10,000 cards, 5% faster on dashboard). Copying the whole array first and looping over
+// it read every element twice through L3 and ran 20% slower, and L1-sized chunks (128 to 512 elements) were slower still.
 #[inline(always)]
 unsafe fn visit_with<R: ElementReader, V: ElementVisitor>(
     mut reader: R,
@@ -927,10 +924,9 @@ unsafe fn visit_elements<V: ElementVisitor>(
 /// # Safety
 ///
 /// `src .. src + len` is committed and readable, and `dst .. dst + len` is writable Host memory apart from it.
-// @PERF Two overlapping moves under 64 bytes and four 16 byte loads in one `asm!` per 64 bytes took Pass 0 of the
-// dashboard 33 % below one volatile read per element and a `memcpy` per text, with the elements still copied here, and
-// `rep movsb` left it 7 % above. The AVX blocks from 4 KB keep up with the Windows `memcpy` on a buffer that fits the
-// L2 cache, where the 128-bit blocks gave 124 GB/s to its 154.
+// @PERF Two overlapping moves below 64 bytes and four 16-byte loads per `asm!` block made dashboard Pass 0 33% faster
+// than per-element volatile reads plus per-text `memcpy` (while `rep movsb` was 7% slower). Above 4 KB, AVX blocks
+// match Windows `memcpy` on L2-resident buffers (154 GB/s vs 124 GB/s for 128-bit blocks).
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
 #[inline(always)]
 unsafe fn copy_from_guest(dst: *mut u8, src: *const u8, len: usize) {

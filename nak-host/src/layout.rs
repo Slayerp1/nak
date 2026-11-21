@@ -164,9 +164,8 @@ impl ClipRect {
         }
     }
 
-    // @INVARIANT A contraction on `[self.min, self.max]`. With `self` rooted at a viewport inside the range of a `u16`,
-    // `intersect` gives no coordinate below 0 or above that range, even for an `other` with a negative `scroll_y` or a
-    // column 800,000 px high.
+    // @INVARIANT Contraction mapping on `[self.min, self.max]`. When `self` is rooted at a viewport inside `0..=u16::MAX`,
+    // `intersect` keeps all coordinates within `0..=u16::MAX` even if `other` has a negative `scroll_y` or an 800,000 px column.
     #[inline]
     pub fn intersect(self, other: Self) -> Self {
         let min_x = self.min_x.max(other.min_x).min(self.max_x);
@@ -1106,8 +1105,9 @@ impl LayoutSolver {
         }
         self.solved_node_count = n;
 
-        // @INVARIANT Pass 1 reads only the elements, their ext records, their texts with the composed preedit and the baked
-        // glyph metrics, so the View's rect, the scroll, the pointer, the selection and a focus with no preedit leave its results as they are. A preedit changes the text of its field, so a solve that composes one and the solve after it run Pass 1 again
+        // @INVARIANT Pass 1 reads only elements, ext records, text (including composed preedit), and baked glyph metrics.
+        // View rect, scroll, pointer, selection, and focus without preedit leave its output unchanged. Preedit modifies
+        // the focused field's text, so both the composing solve and the following solve re-run Pass 1.
         if self.intrinsic.len() != n || was_composed || self.composed.is_some() {
             self.measure_intrinsic_nodes(atlas);
             self.measure_key = None;
@@ -3056,9 +3056,9 @@ impl LayoutSolver {
         }
     }
 
-    // @PERF Stays cold and out of line, so the Pass 4 loop keeps its registers and its stack frame for the elements that
-    // hold no pixels. Written inside the loop, the same lines left the drag of 100,006 element dashboards 1.1 to 2.6 %
-    // slower on screen beside two DOOM, and 0.7 to 4.8 % with four dashboards
+    // @PERF Kept cold and out of line so the Pass 4 loop preserves registers and stack layout for non-pixel elements.
+    // Inlined into the loop, dragging 100,006-element dashboards measured 1.1 to 2.6% slower alongside two DOOM views,
+    // and 0.7 to 4.8% slower with four dashboards.
     #[cold]
     #[inline(never)]
     fn record_image_placement(
@@ -3486,8 +3486,8 @@ struct PlaceKey {
     scroll_y: i32,
 }
 
-// @INVARIANT Pass 0 keeps the elements inside the Frame Arena and the copied text under `MAX_TEXT_BYTES`, so a count of
-// children, an index and a count of lines all fit a `u32`. Root `0` has no parent and every child has an index above `0`, so `0` ends a list of children
+// @INVARIANT Pass 0 bounds elements to the Frame Arena and copied text to `MAX_TEXT_BYTES`, so child counts, indices,
+// and line counts all fit in `u32`. Root `0` has no parent and every child has index > 0, so `0` terminates child lists.
 // @PERF Passes 2 to 4 read this node of every element in every solve, so its widths stay `i32` and an element takes 32 bytes. Widened to `i64` the node takes 40 bytes again
 #[rustfmt::skip]
 #[derive(Copy, Clone, Default)]

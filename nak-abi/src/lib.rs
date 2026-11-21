@@ -655,12 +655,10 @@ pub enum MetadataTextError {
 }
 
 /// Fixed 160-byte header at the start of every `.nak` binary image.
-// @PERF: `align(32)` keeps `size_of == 160` (`5 * 32B`, zero tail padding) while placing
-// `0..64` metadata in 1 cache line and aligning `pubkey` (`64`) and `signature` (`96`) for AVX2 loads.
 // @SECURITY `signature` covers `SIG_DOMAIN`, `NakHeader[0..96]` (including `permissions`, `app_id`,
 // `app_version`, and all per-section sizes), the SHA-256 of the payload and the trailing TLV records.
 #[rustfmt::skip]
-#[repr(C, align(32))]
+#[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct NakHeader {
     pub magic            : [u8; 4],
@@ -776,7 +774,7 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
         return Err(EnvelopeError::TooShort { len: bytes.len() });
     };
     // @SECURITY `pod_read_unaligned` copies out of the buffer, and `bytemuck::from_bytes` would panic on a network
-    // buffer that is not aligned to the `align(32)` of `NakHeader`.
+    // buffer that is not aligned for the `u32` fields of `NakHeader`.
     let header: NakHeader = bytemuck::pod_read_unaligned(header_bytes);
     let layout = SectionLayout::from_header(&header).map_err(EnvelopeError::Header)?;
     let code_end = size_of::<NakHeader>() as u64 + header.code_size as u64;
@@ -1476,9 +1474,9 @@ const fn write_padded_metadata(field: &mut [u8], text: &str) {
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
 
-    // 1. NakHeader: 160B (2.5 cache lines), 32B-aligned; metadata fits in first 64B cache line.
+    // 1. NakHeader is 160 bytes at the 4-byte alignment of its `u32` fields, with `pubkey` at 64 and `signature` at 96.
     assert!(size_of::<NakHeader>() == 160);
-    assert!(align_of::<NakHeader>() == 32);
+    assert!(align_of::<NakHeader>() == 4);
     assert!(offset_of!(NakHeader, pubkey) == CPU_CACHE_LINE_SIZE);
     assert!(offset_of!(NakHeader, signature) == SIGNED_HEADER_SIZE);
 

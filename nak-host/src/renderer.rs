@@ -858,6 +858,12 @@ impl Renderer {
             if !self.wait_for_frame(self.frame - 1, wait_ns)? {
                 return Ok(false);
             }
+            // @INVARIANT The bounded wait for the last frame comes first, so the wait for an idle device that also covers
+            // its present never starts on a GPU stuck on an image, and the per image semaphores go only after it
+            self.base
+                .device
+                .device_wait_idle()
+                .map_err(fail_in("vkDeviceWaitIdle"))?;
             self.destroy_per_image_objects();
             // A present mode change builds the swapchain with a null old_swapchain, because on the RTX 3070 (drivers 610.88 and 621.14) a swapchain built over a retired one with another present mode shows stretched old frames on every later resize, while each acquire and present succeeds and the extent equals the window
             if self.swapchain_present_mode != self.present_mode {
@@ -909,8 +915,9 @@ impl Renderer {
         Ok(true)
     }
 
-    // The frames are the only submissions of the queue while a window draws, so the last one finished is what
-    // vkDeviceWaitIdle waited for
+    // The frames are the only submissions of the queue while a window draws. The present after a frame has no signal of
+    // its own in Vulkan with no extension, so a wait for the frame covers the submit and the wait for an idle device after
+    // it covers the present
     fn wait_for_frame(&self, frame: u64, wait_ns: u64) -> Result<bool, RendererError> {
         let values = [frame];
         let wait = vk::SemaphoreWaitInfo::default()
@@ -1059,8 +1066,10 @@ impl Drop for Renderer {
             self.base.is_gpu_stuck = true;
             return;
         }
-        // @SAFETY The last frame finished, and the window outlives the surface because the renderer holds it
+        // @SAFETY The last frame finished and the device is idle after the wait, and the window outlives the surface because
+        // the renderer holds it
         unsafe {
+            let _ = self.base.device.device_wait_idle();
             self.destroy_per_image_objects();
             self.swapchain_loader
                 .destroy_swapchain(self.swapchain, None);

@@ -1009,6 +1009,7 @@ impl View {
             match job.pass0 {
                 Ok(()) => {
                     self.wake_at_us = job.wake_at_us;
+                    self.has_due_wake = false;
                     mem::swap(&mut guest.dynamic_title, &mut job.hidden_title);
                     has_new_title = guest.dynamic_title != job.hidden_title;
                 }

@@ -1088,7 +1088,10 @@ impl Shell {
         }
     }
 
+    // @INVARIANT A View opened while the window is hidden is hidden before its opening frame, so the frame carries
+    // FRAME_INPUT_HIDDEN
     fn send_view_opening_frame(&mut self, index: usize, window_w: u32, window_h: u32) {
+        self.sync_visibility();
         if let Some(job) = self.dispatch_view_opening_frame(index, window_w, window_h, true) {
             self.workers.send_job(job);
             self.awaits_opening_frames = true;
@@ -1326,7 +1329,9 @@ impl Shell {
 
     // @INVARIANT A View hides when its tab leaves the screen or the window hides, and the guests let go of their keys and
     // their buttons then, so the hidden frame carries the release
-    // A job stored for a View on screen goes to the View the moment it hides, so its hidden frame follows
+    // A job stored for a View on screen goes to the View the moment it hides, so its hidden frame follows. Only a View of
+    // the active tab that hides lets go of the keys and the buttons, because leave_active_tab lets go for a tab that hides
+    // and a View loaded into a tab in the background held none
     fn sync_visibility(&mut self) {
         let mut has_hidden_view = false;
         for tab_index in 0..self.tabs.len() {
@@ -1336,7 +1341,7 @@ impl Shell {
                 if !view.set_hidden(is_hidden) || !is_hidden {
                     continue;
                 }
-                has_hidden_view = true;
+                has_hidden_view |= tab_index == self.active;
                 if let Some(job) = view.take_returned_job() {
                     self.adopt_hidden_arrival(tab_index, index, job);
                 }
@@ -2851,7 +2856,7 @@ impl Shell {
         has_pointer: bool,
     ) -> Option<[u64; FRAME_HOVER_IDS]> {
         let view = self.get_view(index);
-        if !view.wants_hover_wake() || view.is_in_flight() {
+        if !view.wants_hover_wake() || view.is_in_flight() || view.is_hidden() {
             return None;
         }
         let hover_ids = self.find_view_hover_ids(index, has_pointer);

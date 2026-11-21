@@ -199,7 +199,9 @@ mod os {
             WM_POWERBROADCAST if is_resume => CHANGE_ENVIRONMENT | CHANGE_CLOCK,
             _ => 0,
         };
-        OS_CHANGES.fetch_or(change, Ordering::Relaxed);
+        if change != 0 {
+            OS_CHANGES.fetch_or(change, Ordering::Relaxed);
+        }
         // @SAFETY Windows calls the subclass with a live HWND and the message it passes on unchanged
         unsafe {
             if message == WM_NCDESTROY {

@@ -30,9 +30,9 @@ use nak_abi::{
     CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED,
     FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
     FRAME_OUTPUT_WANTS_CAPTURE, HID_KEY_A, HID_KEY_ARROW_UP, HID_KEY_ESCAPE, HID_KEY_SPACE,
-    HID_KEY_W, LAYOUT_WIDTH_PERMILLE, POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY,
-    POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX, PRIM_KIND_PIXELS, UiElement, WHEEL_UNIT_LINE,
-    WHEEL_UNIT_PIXEL,
+    HID_KEY_W, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_WIDTH_PERMILLE, POINTER_ACTION_MOVE,
+    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX, PRIM_KIND_PIXELS, UiElement,
+    WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
 };
 use nak_ui::{TAB_FONT_SIZE, Theme};
 use winit::event::MouseButton;
@@ -3054,6 +3054,46 @@ fn a_view_that_hides_with_its_job_out_or_stored_takes_the_job_and_sends_its_hidd
         hidden.read_guest_frame_context().input_flags,
         FRAME_INPUT_HIDDEN
     );
+}
+
+// Catches a View loaded into a tab in the background that lets go of the keys the active guest holds, a View opened while the
+// window is hidden whose opening frame misses FRAME_INPUT_HIDDEN, and a hover change that runs a guest of a hidden window.
+#[test]
+fn a_hidden_window_or_tab_leaves_the_keys_of_the_active_guest_and_runs_no_hover() {
+    let files = GuestFiles::write("background_load", 2);
+    let root = UiElement {
+        id: CARD,
+        parent_idx: u32::MAX,
+        layout_flags: LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
+        ..UiElement::default()
+    };
+    fs::write(&files.paths[1], build_waking_frame_image(&[root], "", 0)).unwrap();
+    let mut shell = open_waking_guest(&files, 0);
+    shell.open_tab(View::open_file(&files.paths[1]), 1280, 800);
+    wait_for_arrivals(&mut shell);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let key = Key::Character("w".into());
+    shell.send_key_press(0, PhysicalKey::Code(KeyCode::KeyW), &key, None, false);
+    shell.tabs[0].views[0] = View::open_file(&files.paths[0]).unwrap();
+    shell.sync_visibility();
+    assert!(shell.get_view_mut(0).input.queue.release_all_keys(0));
+
+    wait_for_arrivals(&mut shell);
+    shell.get_view_mut(0).raise_hover_wake();
+    shell.set_window_hidden(true);
+    shell.advance_deadlines(Instant::now());
+    wait_for_arrivals(&mut shell);
+    shell.get_view_mut(0).raise_hover_wake();
+    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    buffers.draw(&mut shell);
+    wait_for_arrivals(&mut shell);
+    assert_eq!(shell.get_view(0).read_guest_frame_context().hover_id, 0);
+    shell.load_into_view(0, View::open_file(&files.paths[1]), 1280, 800);
+    assert!(shell.get_view(0).is_hidden());
+    wait_for_arrivals(&mut shell);
+    let context = shell.get_view(0).read_guest_frame_context();
+    assert_eq!(context.input_flags & FRAME_INPUT_HIDDEN, FRAME_INPUT_HIDDEN);
 }
 
 // Catches a spent budget that drops a timer or runs it early, a first hidden frame that waits for the budget, a hidden frame

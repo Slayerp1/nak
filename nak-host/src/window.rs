@@ -74,6 +74,7 @@ pub struct App {
     pending_redraw_since      : Option<Instant>,
     is_minimized              : bool,
     is_stalled                : bool,
+    is_gpu_stalled            : bool,
 }
 
 impl App {
@@ -112,6 +113,7 @@ impl App {
             pending_redraw_since: None,
             is_minimized: false,
             is_stalled: false,
+            is_gpu_stalled: false,
         }
     }
 
@@ -353,9 +355,11 @@ impl App {
         let frame_started = Instant::now();
         self.shell.step_auto_scroll(frame_started);
         self.shell.step_scroll_glides(frame_started);
-        // @PERF A stalled window only looks whether the GPU is free again, so a GPU that never frees an image costs no
-        // second of the main thread per redraw on X11, where every request brings a RedrawRequested
-        let wait_ns = if self.is_stalled {
+        // @PERF A window that stalled on the GPU only looks whether the GPU is free again, so a GPU that never frees an image
+        // costs no second of the main thread per redraw on X11, where every request brings a RedrawRequested. A window that
+        // stalled because the compositor sent no frame waits as long as any frame, since a look of 0 ns may find no image
+        // free and leave the window with no frame and no request
+        let wait_ns = if self.is_gpu_stalled {
             0
         } else {
             GPU_WAIT_TIMEOUT.as_nanos() as u64
@@ -370,6 +374,7 @@ impl App {
             FrameStart::Open(slot) => slot,
             FrameStart::NoSwapchain => return Ok(()),
             FrameStart::TimedOut => {
+                self.is_gpu_stalled = true;
                 self.set_window_state(self.is_minimized, true);
                 return Ok(());
             }
@@ -391,6 +396,7 @@ impl App {
             .end_frame(frame.primitive_count, wait_ns)
             .map_err(|error| error.to_string())?;
         if matches!(outcome, FrameOutcome::TimedOut) {
+            self.is_gpu_stalled = true;
             self.set_window_state(self.is_minimized, true);
             return Ok(());
         }
@@ -428,6 +434,7 @@ impl App {
         };
         match outcome {
             FrameOutcome::Presented => {
+                self.is_gpu_stalled = false;
                 self.set_window_state(self.is_minimized, false);
                 let refresh_period = self.calculate_refresh_period();
                 self.shell

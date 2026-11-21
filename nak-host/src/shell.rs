@@ -67,6 +67,9 @@ mod workers;
 
 pub const MIN_RENDER_DEADLINE: Duration = Duration::from_micros(1500);
 pub const BAR_HEIGHT: u16 = 36;
+// @SECURITY The Views of a frame of the window rasterize new glyphs for at most this long, and the rest wait for the next
+// frame, so a guest that asks for tens of thousands of new glyphs in every frame keeps the window answering
+pub const VIEW_BAKE_BUDGET: Duration = Duration::from_millis(16);
 const REVEAL_ZONE_PX: u16 = BAR_HEIGHT / 2;
 const BAR_REVEAL_DURATION: Duration = Duration::from_millis(2500);
 const BODY_PADDING: u16 = 8;
@@ -156,6 +159,7 @@ pub struct Shell {
     utc_offset_read_at    : Option<Instant>,
     is_window_hidden      : bool,
     hidden_budgets        : HashMap<[u8; 32], HiddenBudget>,
+    view_bake_budget      : Option<Duration>,
 }
 
 impl Shell {
@@ -212,6 +216,7 @@ impl Shell {
             utc_offset_read_at: None,
             is_window_hidden: false,
             hidden_budgets: HashMap::new(),
+            view_bake_budget: None,
         }
     }
 
@@ -232,6 +237,11 @@ impl Shell {
 
     pub fn set_render_deadline(&mut self, deadline: Option<Duration>) {
         self.render_deadline = deadline;
+    }
+
+    /// Sets the time the Views of a frame may rasterize new glyphs for, which a Shell with no window draws with no limit.
+    pub fn set_view_bake_budget(&mut self, budget: Option<Duration>) {
+        self.view_bake_budget = budget;
     }
 
     /// Takes the environment of the user the OS gave at startup, and from then on reads the offset of the local time from
@@ -489,7 +499,9 @@ impl Shell {
         let pointer_view = self.find_pointer_view(self.shell_hot_id);
         self.pointer_view = pointer_view;
 
-        self.fonts.glyphs.start_frame(slot.frame);
+        self.fonts
+            .glyphs
+            .start_frame(slot.frame, self.view_bake_budget);
         let rects = self.calculate_view_rects();
         let view_capacity = slot.primitives.len() - SHELL_PRIMITIVES;
         let mut atlas = Atlas::new(&mut *slot.atlas_dynamic, slot.atlas_dynamic_base);
@@ -535,6 +547,9 @@ impl Shell {
         self.end_lost_autoscroll();
         self.update_inspected_element();
 
+        // @INVARIANT The Shell solves after every View and rasterizes all its glyphs, so a View that spends the budget in
+        // every frame leaves the chrome of the window whole
+        self.fonts.glyphs.lift_bake_budget();
         let shell_started = Instant::now();
         self.build_shell_ui(window_w, clicked_shell_id);
         let shell_solved =

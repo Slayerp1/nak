@@ -23,7 +23,7 @@ use crate::os::startup::{StartupTimer, print_to_parent_console};
 use crate::renderer::{
     FrameOutcome, FrameStart, GPU_WAIT_TIMEOUT, Renderer, RendererError, VulkanBase,
 };
-use crate::shell::{BAR_HEIGHT, ImeFocus, MIN_RENDER_DEADLINE, Shell};
+use crate::shell::{BAR_HEIGHT, ImeFocus, MIN_RENDER_DEADLINE, Shell, VIEW_BAKE_BUDGET};
 use crate::view::calculate_elapsed_us;
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
@@ -272,6 +272,7 @@ impl App {
             self.shell.bake_opening_glyphs(size.width, size.height);
             self.timer.mark("opening_glyphs");
             self.shell.set_render_deadline(Some(MIN_RENDER_DEADLINE));
+            self.shell.set_view_bake_budget(Some(VIEW_BAKE_BUDGET));
         }
         let startup = worker.join();
         let window = window?;

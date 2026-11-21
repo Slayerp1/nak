@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod desktop;
 pub mod environment;
 pub mod files;
+pub mod fonts;
 #[cfg(target_os = "linux")]
 mod rtkit;
 pub mod startup;

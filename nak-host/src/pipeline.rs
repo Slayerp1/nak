@@ -344,7 +344,7 @@ fn solve_view(solver: &mut LayoutSolver, view_rect: ClipRect, scroll_y: i32) -> 
         0,
         None,
         None,
-        &mut HostFonts::new(),
+        &mut HostFonts::with_empty_system(),
         &mut primitives,
     )
 }

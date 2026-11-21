@@ -784,11 +784,11 @@ fn a_flip_of_the_glyph_pages_solves_the_view_again_from_the_live_page() {
     let mut fonts = HostFonts::with_page_bytes(FLIP_PAGE_BYTES);
     let mut primitives = vec![GpuPrimitive::default(); CACHE_PRIMITIVES];
     for frame in 1..=4 {
-        fonts.glyphs.start_frame(frame);
+        fonts.glyphs.start_frame(frame, None);
         view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
     }
     assert!(view.is_copying_kept_solve());
-    fonts.glyphs.start_frame(5);
+    fonts.glyphs.start_frame(5, None);
     let epoch = fonts.glyphs.epoch();
     let flipped = (40..400).find(|&font_size| {
         fonts.glyphs.find_glyph('W', font_size, 0);
@@ -822,7 +822,7 @@ fn a_solve_with_glyphs_left_out_of_the_atlas_is_never_kept() {
         let mut primitives = vec![GpuPrimitive::default(); CACHE_PRIMITIVES];
         (1..=CACHE_IDLE_FRAMES as u64)
             .filter(|&frame| {
-                fonts.glyphs.start_frame(frame);
+                fonts.glyphs.start_frame(frame, None);
                 let solved = view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
                 assert_eq!(
                     solved.dropped_primitives > 0,

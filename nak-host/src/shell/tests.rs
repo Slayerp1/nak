@@ -1,7 +1,10 @@
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process;
+use std::rc::Rc;
 use std::thread;
 
 use super::ui::{
@@ -10,7 +13,7 @@ use super::ui::{
 use super::*;
 use crate::data_dir::tests::TempDir;
 use crate::fetch::{FetchedBody, LoadError, LoadTimings};
-use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts, TextMetrics};
+use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::HostEnvironment;
 use crate::layout::{NodeRect, TEXT_INPUT_LEAF, measure_text_width};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
@@ -31,8 +34,8 @@ use nak_abi::{
     FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
     FRAME_OUTPUT_WANTS_CAPTURE, HID_KEY_A, HID_KEY_ARROW_UP, HID_KEY_ESCAPE, HID_KEY_SPACE,
     HID_KEY_W, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_WIDTH_PERMILLE, POINTER_ACTION_MOVE,
-    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX, PRIM_KIND_PIXELS, UiElement,
-    WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
+    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
+    PRIM_KIND_PIXELS, UiElement, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
 };
 use nak_ui::{TAB_FONT_SIZE, Theme};
 use winit::event::MouseButton;
@@ -671,7 +674,7 @@ fn double_and_triple_clicks_select_a_word_and_a_line_and_a_drag_extends_by_words
     let font_size = solver.elements()[index].font_size;
     let x_before = |pattern: &str| {
         let byte = text.find(pattern).unwrap();
-        rect.x + measure_text_width(&mut TextMetrics::new(), &text[..byte], font_size)
+        rect.x + measure_text_width(&mut HostFonts::new().metrics, &text[..byte], font_size)
     };
     let on_period = x_before("com/") - 1;
     let on_project = x_before("roject") + 1;
@@ -719,7 +722,7 @@ fn the_address_selects_by_word_and_line_and_a_drag_or_a_shift_press_extends_by_w
     let rect = solver.get_node_rect(index.unwrap());
     let x_before = |pattern: &str| {
         let before = &text[..text.find(pattern).unwrap()];
-        let width = measure_text_width(&mut TextMetrics::new(), before, element.font_size);
+        let width = measure_text_width(&mut HostFonts::new().metrics, before, element.font_size);
         rect.x + i32::from(element.padding[3]) + width
     };
     let on_about = x_before(":") - 1;
@@ -2789,6 +2792,7 @@ fn a_pane_whose_job_misses_the_deadline_draws_its_last_frame_at_the_new_scroll()
     let files = GuestFiles::write("missed_deadline", 1);
     let mut late = open_workspace_guest(&files, "showcase");
     let mut reference = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    reference.fonts = HostFonts::with_empty_system();
     reference.render_opening_frame(1280, 800);
     let [mut late_buffers, mut reference_buffers] = [FrameBuffers::new(), FrameBuffers::new()];
     late_buffers.draw(&mut late);
@@ -4085,7 +4089,7 @@ fn a_split_tab_lists_every_view_inside_its_label_with_the_dot_of_the_least_trust
         title.starts_with("(2) verified_") && title.ends_with(".."),
         "{title}"
     );
-    let title_w = measure_text_width(&mut TextMetrics::new(), title, TAB_FONT_SIZE);
+    let title_w = measure_text_width(&mut HostFonts::new().metrics, title, TAB_FONT_SIZE);
     assert!(
         title_w <= i32::from(elements[tab_index + 2].width),
         "{title_w}"
@@ -4465,6 +4469,90 @@ fn the_glyphs_baked_before_the_window_opens_leave_the_first_draw_nothing_to_rast
     );
 }
 
+// Catches Views that rasterize every new glyph of a frame, which lets a guest that asks for new glyphs in every frame hold
+// the window, a budget that reaches the Shell, which leaves the chrome without its text, and glyphs past the budget that
+// never arrive
+#[test]
+fn views_past_the_bake_budget_take_one_glyph_a_frame_and_the_shell_takes_all_of_its_own() {
+    let draw_glyphs = |shell: &mut Shell, buffers: &mut FrameBuffers| {
+        let frame = buffers.draw(shell);
+        let glyphs = filter_primitives(
+            &buffers.primitives[..frame.primitive_count],
+            PRIM_KIND_GLYPH_GRAY,
+        );
+        let view_rect = shell.calculate_view_rects()[0];
+        let (view, chrome): (Vec<&GpuPrimitive>, Vec<_>) = glyphs
+            .into_iter()
+            .partition(|glyph| view_rect.contains(glyph.pos[0] as i32, glyph.pos[1] as i32));
+        let offsets: HashSet<u32> = (view.iter())
+            .map(|glyph| glyph.kind_and_offset & 0x00FF_FFFF)
+            .collect();
+        (offsets.len(), chrome.len())
+    };
+    let open_home = |budget| {
+        let mut shell = Shell::new(View::from_page(HostPage::Home));
+        shell.set_view_bake_budget(budget);
+        shell.render_opening_frame(1280, 800);
+        shell
+    };
+    let mut reference = open_home(None);
+    let (view_glyphs, chrome_glyphs) = draw_glyphs(&mut reference, &mut FrameBuffers::new());
+    assert!(!reference.fonts.glyphs.has_missing_glyphs());
+    let baked = reference.fonts.glyphs.count_baked_glyphs();
+    let mut shell = open_home(Some(Duration::ZERO));
+    let mut buffers = FrameBuffers::new();
+    let (first_view_glyphs, first_chrome_glyphs) = draw_glyphs(&mut shell, &mut buffers);
+    assert!(
+        first_view_glyphs <= 1,
+        "the first frame drew {first_view_glyphs} glyphs of the View"
+    );
+    assert_eq!(first_chrome_glyphs, chrome_glyphs);
+    let mut frames = 1;
+    while shell.fonts.glyphs.has_missing_glyphs() {
+        assert!(shell.has_redraw_request());
+        assert!(
+            frames < baked,
+            "the glyphs of the View take more than {baked} frames"
+        );
+        let (_, frame_chrome_glyphs) = draw_glyphs(&mut shell, &mut buffers);
+        assert_eq!(frame_chrome_glyphs, chrome_glyphs);
+        frames += 1;
+    }
+    assert_eq!(
+        draw_glyphs(&mut shell, &mut buffers),
+        (view_glyphs, chrome_glyphs)
+    );
+}
+
+// Catches an opening bake that asks the system for a font, which costs the first frame of a window with Greek or Latin text
+// the time of the query
+#[test]
+fn the_opening_bake_of_about_home_and_of_the_dashboard_asks_the_system_nothing() {
+    let files = GuestFiles::write("opening_fallback", 1);
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("dashboard"), &TEST_KEY).unwrap();
+    fs::write(&files.paths[0], packed.image).unwrap();
+    for view in [
+        View::from_page(HostPage::Home),
+        View::open_file(&files.paths[0]).unwrap(),
+    ] {
+        let queries = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&queries);
+        let mut shell = Shell::new(view);
+        shell.fonts = HostFonts::with_system(
+            GLYPH_PAGE_BYTES,
+            Box::new(move |_, _| {
+                counted.set(counted.get() + 1);
+                None
+            }),
+        );
+        shell.render_opening_frame(1280, 800);
+        shell.bake_opening_glyphs(1280, 800);
+        assert!(shell.fonts.glyphs.cursor() > 0);
+        assert_eq!(queries.get(), 0);
+    }
+}
+
 struct FrameBuffers {
     primitives: Vec<GpuPrimitive>,
     glyph_pages: Vec<u8>,
@@ -4608,6 +4696,7 @@ fn open_workspace_guest(files: &GuestFiles, name: &str) -> Shell {
     let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).unwrap();
     fs::write(&files.paths[0], packed.image).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.fonts = HostFonts::with_empty_system();
     shell.render_opening_frame(1280, 800);
     shell
 }
@@ -4677,6 +4766,7 @@ fn open_disabled_card(files: &GuestFiles) -> Shell {
     ];
     fs::write(&files.paths[0], build_static_frame_image(&frame, "")).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.fonts = HostFonts::with_empty_system();
     shell.render_opening_frame(1280, 800);
     shell
 }

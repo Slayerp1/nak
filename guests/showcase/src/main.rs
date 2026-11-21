@@ -26,29 +26,15 @@ const SAMPLE_STYLE_ID_NAME: &str = "sample_style";
 const FIRST_SAMPLE_PX: u16 = 16;
 const MAX_SAMPLE_PX: u16 = 1023;
 const SAMPLE_PX_STEP: u16 = 10;
+#[rustfmt::skip]
 const SAMPLE_STYLES: [SampleStyle; 5] = [
-    SampleStyle {
-        label: "Bold",
-        apply: Style::bold,
-    },
-    SampleStyle {
-        label: "Italic",
-        apply: Style::italic,
-    },
-    SampleStyle {
-        label: "Mono",
-        apply: Style::mono,
-    },
-    SampleStyle {
-        label: "Underline",
-        apply: Style::underline,
-    },
-    SampleStyle {
-        label: "Strikethrough",
-        apply: Style::strikethrough,
-    },
+    SampleStyle { label: "Bold",          apply: Style::bold },
+    SampleStyle { label: "Italic",        apply: Style::italic },
+    SampleStyle { label: "Mono",          apply: Style::mono },
+    SampleStyle { label: "Underline",     apply: Style::underline },
+    SampleStyle { label: "Strikethrough", apply: Style::strikethrough },
 ];
-const SAMPLE_TEXT: &str = "Η γρήγορη καφέ αλεπού πηδά πάνω από τον τεμπέλη σκύλο. The quick brown fox jumps over the lazy dog. 0123456789";
+const SAMPLE_TEXT: &str = "Η γρήγορη καφέ αλεπού πηδά πάνω από τον τεμπέλη σκύλο. The quick brown fox jumps over the lazy dog. 0123456789 Съешь же ещё этих мягких французских булок. 敏捷的棕色狐狸跳过了懒狗。 素早い茶色の狐がのろまな犬を飛び越える。 빠른 갈색 여우가 게으른 개를 뛰어넘는다. € ∑ ∮ ⊕ ℵ ← → ↑ ↓ ⇄";
 const ICON_ID_NAME: &str = "icon";
 const ICONS: [char; 7] = [
     ICON_CLOSE,

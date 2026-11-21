@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
-use std::array;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use std::{array, mem, ptr};
 
 use miniz_oxide::inflate::decompress_to_vec_zlib;
 use skrifa::charmap::Charmap;
-use skrifa::instance::{Location, Size};
+use skrifa::instance::{Location, LocationRef, Size};
 use skrifa::metrics::Decoration;
 use skrifa::outline::{
     DrawSettings, Engine, GlyphStyles, HintingInstance, HintingOptions, OutlinePen, SmoothMode,
@@ -21,9 +24,11 @@ use zeno::{
 use crate::layout::{
     FONT_FACE_BITS, FontMetrics, Fonts, GlyphBitmap, GlyphBitmaps, LineDecoration, SizeMetrics,
 };
+use crate::os::fonts::{FaceStyle, SystemFont, find_system_font};
 use nak_abi::{
-    FONT_PX_MASK, ICON_CHECK, ICON_CLOSE, ICON_COUNT, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU,
-    ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING,
+    FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, ICON_CHECK, ICON_CLOSE, ICON_COUNT,
+    ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
+    ICON_SETTINGS, ICON_SPLIT, ICON_WARNING,
 };
 
 /// The bytes of one of the two glyph pages at the start of the atlas.
@@ -60,11 +65,20 @@ const SIZE_COUNT: usize = (FONT_FACE_BITS | FONT_PX_MASK) as usize + 1;
 const BLOCK_CODEPOINTS: usize = 128;
 const BLOCK_SHIFT: u32 = BLOCK_CODEPOINTS.trailing_zeros();
 const BLOCK_COUNT: usize = (char::MAX as usize >> BLOCK_SHIFT) + 1;
-// @SECURITY A size keeps at most 16 blocks of the BMP and the metrics at most 256 sizes, so a guest that measures every
-// codepoint in every size keeps them under 4 MB. A new size past them drops the others, which a solve measures again alike
+// @SECURITY A size keeps blocks of the BMP only, and the metrics keep at most 256 sizes and 8,192 blocks over all sizes,
+// so a guest that measures every codepoint in every size keeps them under 6 MB. Past the blocks a block measures on every
+// use, and a new size past either limit drops every size, which a solve measures again alike
 const CACHED_BLOCK_END: u32 = 0x1_0000 >> BLOCK_SHIFT;
-const CACHED_BLOCKS_PER_SIZE: u8 = 16;
 const KEPT_SIZES: u16 = 256;
+const KEPT_BLOCKS: u32 = 8192;
+const UNRESOLVED: i32 = -1;
+const UNRESOLVED_SLOT: u8 = 0;
+const NO_FONT_SLOT: u8 = u8::MAX;
+// @SECURITY A face asks the system at most 4 times for each block of 128 codepoints, and a HostFonts keeps at most 64
+// fonts of the system, so a guest that measures every codepoint in every face asks at most 278,528 times once
+const MAX_FALLBACK_FONTS: usize = 64;
+const MAX_QUERIES_PER_BLOCK: u8 = 4;
+const EMBOLDEN_EM_FRACTION: i32 = 24;
 const UNITS_PER_PX_26_6: i32 = 64;
 const FIXED_TO_26_6_SHIFT: u32 = 16 - UNITS_PER_PX_26_6.trailing_zeros();
 const GLYPH_TABLE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
@@ -130,9 +144,15 @@ impl HostFonts {
     }
 
     pub(crate) fn with_page_bytes(page_bytes: u32) -> Self {
+        Self::with_system(page_bytes, Box::new(find_system_font))
+    }
+
+    /// The fonts with `find_system_font` as the system they ask for the characters the faces lack.
+    pub(crate) fn with_system(page_bytes: u32, find_system_font: SystemQuery) -> Self {
+        let fallback = Rc::new(RefCell::new(FallbackState::new(find_system_font)));
         Fonts {
-            metrics: TextMetrics::new(),
-            glyphs: GlyphCache::new(page_bytes, GLYPH_TABLE_BUDGET_BYTES),
+            metrics: TextMetrics::new(Rc::clone(&fallback)),
+            glyphs: GlyphCache::new(page_bytes, GLYPH_TABLE_BUDGET_BYTES, fallback),
         }
     }
 }
@@ -143,24 +163,25 @@ impl Default for HostFonts {
     }
 }
 
+/// The question to the system for a character a face lacks, which the tests answer with the embedded fonts.
+pub(crate) type SystemQuery = Box<dyn FnMut(u32, FaceStyle) -> Option<SystemFont>>;
+
 /// The advances and the line metrics of every face and font size, each measured on its first use.
 pub struct TextMetrics {
     sizes: Vec<Option<Box<AdvanceTable>>>,
     kept_sizes: u16,
+    kept_blocks: Rc<Cell<u32>>,
+    fallback: Rc<RefCell<FallbackState>>,
 }
 
 impl TextMetrics {
-    pub fn new() -> Self {
+    fn new(fallback: Rc<RefCell<FallbackState>>) -> Self {
         Self {
             sizes: (0..SIZE_COUNT).map(|_| None).collect(),
             kept_sizes: 0,
+            kept_blocks: Rc::new(Cell::new(0)),
+            fallback,
         }
-    }
-}
-
-impl Default for TextMetrics {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -173,7 +194,10 @@ impl FontMetrics for TextMetrics {
         if self.sizes[index].is_none() {
             self.keep_new_size();
         }
-        self.sizes[index].get_or_insert_with(|| AdvanceTable::new(font_size))
+        let (fallback, kept_blocks) = (&self.fallback, &self.kept_blocks);
+        self.sizes[index].get_or_insert_with(|| {
+            AdvanceTable::new(font_size, Rc::clone(fallback), Rc::clone(kept_blocks))
+        })
     }
 }
 
@@ -181,21 +205,22 @@ impl TextMetrics {
     #[cold]
     #[inline(never)]
     fn keep_new_size(&mut self) {
-        if self.kept_sizes == KEPT_SIZES {
+        if self.kept_sizes == KEPT_SIZES || self.kept_blocks.get() == KEPT_BLOCKS {
             self.sizes.fill_with(|| None);
             self.kept_sizes = 0;
+            self.kept_blocks.set(0);
         }
         self.kept_sizes += 1;
     }
 }
 
 /// The `26.6` advances of one face and font size, the ASCII ones measured with the table and the blocks of 128 codepoints
-/// it keeps on their first use, with the scale of every other advance and the line metrics of the size.
+/// of the BMP it keeps on their first use, with the scale of every other advance and the line metrics of the size.
 #[rustfmt::skip]
 pub struct AdvanceTable {
     ascii         : [i32; BLOCK_CODEPOINTS],
     blocks        : Vec<Option<Box<[i32; BLOCK_CODEPOINTS]>>>,
-    cached_blocks : u8,
+    kept_blocks   : Rc<Cell<u32>>,
     scale         : Fixed,
     notdef        : i32,
     ascent        : i32,
@@ -203,19 +228,25 @@ pub struct AdvanceTable {
     underline     : LineDecoration,
     strikethrough : LineDecoration,
     font_size     : u16,
+    fallback      : Rc<RefCell<FallbackState>>,
 }
 
 impl SizeMetrics for AdvanceTable {
+    // @PERF A negative advance of a block takes the cold path with one test and a jump, so a codepoint the face lacks and
+    // the system has not been asked for yet costs the ASCII and the resolved codepoints nothing more
     #[inline]
     fn measure_advance_26_6(&mut self, ch: char) -> i32 {
         let codepoint = u32::from(ch);
         if let Some(&advance) = self.ascii.get(codepoint as usize) {
             return advance;
         }
-        match self.blocks.get((codepoint >> BLOCK_SHIFT) as usize) {
-            Some(Some(advances)) => advances[codepoint as usize % BLOCK_CODEPOINTS],
-            _ => self.measure_outside_table(codepoint),
+        if let Some(Some(advances)) = self.blocks.get((codepoint >> BLOCK_SHIFT) as usize) {
+            let advance = advances[codepoint as usize % BLOCK_CODEPOINTS];
+            if advance >= 0 {
+                return advance;
+            }
         }
+        self.measure_outside_table(codepoint)
     }
 
     fn ascent(&self) -> i32 {
@@ -238,7 +269,11 @@ impl SizeMetrics for AdvanceTable {
 impl AdvanceTable {
     #[cold]
     #[inline(never)]
-    fn new(font_size: u16) -> Box<Self> {
+    fn new(
+        font_size: u16,
+        fallback: Rc<RefCell<FallbackState>>,
+        kept_blocks: Rc<Cell<u32>>,
+    ) -> Box<Self> {
         let face = read_face(font_size);
         let px = i32::from(font_size & FONT_PX_MASK);
         let line = face.font.metrics(Size::new(px as f32), &face.location);
@@ -255,7 +290,7 @@ impl AdvanceTable {
         Box::new(Self {
             ascii,
             blocks: Vec::new(),
-            cached_blocks: 0,
+            kept_blocks,
             scale,
             notdef,
             ascent: line.ascent.round() as i32,
@@ -263,26 +298,41 @@ impl AdvanceTable {
             underline: round_underline(line.underline),
             strikethrough: round_decoration(line.strikeout),
             font_size,
+            fallback,
         })
     }
 
+    // A codepoint the face lacks asks the system here, and the block is written again with every codepoint resolved so far,
+    // so a size made before another size resolved a codepoint finds it resolved
     #[cold]
     #[inline(never)]
     fn measure_outside_table(&mut self, codepoint: u32) -> i32 {
-        let Some(units) = find_face_units(self.font_size, codepoint) else {
-            return self.notdef;
-        };
-        let block = (codepoint >> BLOCK_SHIFT) as usize;
+        let face = find_face_index(self.font_size);
+        let block = codepoint >> BLOCK_SHIFT;
         let index = codepoint as usize % BLOCK_CODEPOINTS;
-        if block >= CACHED_BLOCK_END as usize || self.cached_blocks == CACHED_BLOCKS_PER_SIZE {
-            return scale_advance(self.scale, units[index]);
+        let face_units = find_face_units(self.font_size, codepoint);
+        let mut fallback = self.fallback.borrow_mut();
+        let fallback_block = match face_units {
+            Some(units) if units[index] != UNRESOLVED => fallback.find_block(face, block),
+            _ => Some(fallback.resolve(face, codepoint)),
+        };
+        let measure =
+            |index| calculate_advance(self.scale, self.notdef, face_units, fallback_block, index);
+        let block = block as usize;
+        if block >= CACHED_BLOCK_END as usize {
+            return measure(index);
         }
-        let advances = array::from_fn(|index| scale_advance(self.scale, units[index]));
+        if self.blocks.get(block).is_none_or(Option::is_none) {
+            if self.kept_blocks.get() == KEPT_BLOCKS {
+                return measure(index);
+            }
+            self.kept_blocks.set(self.kept_blocks.get() + 1);
+        }
+        let advances = Box::new(array::from_fn(measure));
         if self.blocks.len() <= block {
             self.blocks.resize_with(block + 1, || None);
         }
-        self.cached_blocks += 1;
-        self.blocks[block].insert(Box::new(advances))[index]
+        self.blocks[block].insert(advances)[index]
     }
 }
 
@@ -295,10 +345,13 @@ pub struct GlyphCache {
     table_bytes  : usize,
     table_budget : usize,
     pages        : GlyphPages,
+    bake_budget  : Option<Duration>,
+    bake_started : Option<Instant>,
+    fallback     : Rc<RefCell<FallbackState>>,
 }
 
 impl GlyphCache {
-    pub(crate) fn new(page_bytes: u32, table_budget: usize) -> Self {
+    fn new(page_bytes: u32, table_budget: usize, fallback: Rc<RefCell<FallbackState>>) -> Self {
         assert!(
             page_bytes.is_multiple_of(FRAME_ALIGN_BYTES),
             "a glyph page holds whole cache lines"
@@ -321,6 +374,9 @@ impl GlyphCache {
                 flipped_at: None,
                 has_missing_glyphs: false,
             },
+            bake_budget: None,
+            bake_started: None,
+            fallback,
         }
     }
 
@@ -333,10 +389,18 @@ impl GlyphCache {
         self.pages.has_missing_glyphs
     }
 
-    /// Starts the frame `frame` of the renderer, whose begin waited for every frame up to `frame - 2`.
-    pub fn start_frame(&mut self, frame: u64) {
+    /// Starts the frame `frame` of the renderer, whose begin waited for every frame up to `frame - 2`, with the time
+    /// its glyphs may take to rasterize from the first one, past which the rest wait for the next frame.
+    pub fn start_frame(&mut self, frame: u64, bake_budget: Option<Duration>) {
         self.pages.frame = Some(frame);
         self.pages.has_missing_glyphs = false;
+        self.bake_budget = bake_budget;
+        self.bake_started = None;
+    }
+
+    /// Lets the rest of the frame rasterize every glyph it draws.
+    pub fn lift_bake_budget(&mut self) {
+        self.bake_budget = None;
     }
 
     /// Writes the glyphs rasterized since the last call into `glyph_pages`, the two pages at the start of the atlas,
@@ -378,10 +442,14 @@ impl GlyphCache {
     #[cold]
     #[inline(never)]
     fn bake_glyph(&mut self, ch: char, font_size: u16, phase: u8) -> Option<GlyphBitmap> {
+        if self.is_past_bake_budget() {
+            self.pages.has_missing_glyphs = true;
+            return None;
+        }
         let codepoint = u32::from(ch);
         let epoch = self.pages.epoch;
         let baker = self.baker.get_or_insert_with(GlyphBaker::default);
-        let ink = baker.rasterize(ch, font_size, phase);
+        let ink = baker.rasterize(ch, font_size, phase, &self.fallback);
         // @INVARIANT A glyph larger than a page stays out of the atlas and draws nothing, so it never asks for a flip
         let has_ink = !baker.ink.is_empty() && baker.ink.len() <= self.pages.page_bytes as usize;
         // @SECURITY The tables of the glyphs since the last flip hold at most `table_budget` bytes. A glyph with ink past it
@@ -419,6 +487,21 @@ impl GlyphCache {
         });
         table.find_or_insert(codepoint)[usize::from(phase)] = glyph;
         Some(glyph)
+    }
+
+    // @SECURITY The time starts at the first glyph a frame rasterizes, which always rasterizes, so a guest that asks for new
+    // glyphs in every frame holds each frame for about the budget, and a frame with no new glyph reads no clock
+    fn is_past_bake_budget(&mut self) -> bool {
+        let Some(budget) = self.bake_budget else {
+            return false;
+        };
+        match self.bake_started {
+            Some(started) => started.elapsed() >= budget,
+            None => {
+                self.bake_started = Some(Instant::now());
+                false
+            }
+        }
     }
 }
 
@@ -464,6 +547,162 @@ impl GlyphTable {
             }
         };
         &mut self.blocks[at].1[index]
+    }
+}
+
+// The fonts of the system that stand in for the characters the faces lack, shared by the metrics and the glyphs of one
+// HostFonts, with the blocks of each face that asked the system
+struct FallbackState {
+    find_system_font: SystemQuery,
+    fonts: Vec<FallbackFont>,
+    faces: [Vec<(u32, Box<FallbackBlock>)>; FACE_COUNT],
+}
+
+impl FallbackState {
+    fn new(find_system_font: SystemQuery) -> Self {
+        Self {
+            find_system_font,
+            fonts: Vec::new(),
+            faces: array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    fn find_block(&self, face: usize, block: u32) -> Option<&FallbackBlock> {
+        let blocks = &self.faces[face];
+        let at = blocks
+            .binary_search_by_key(&block, |&(block, _)| block)
+            .ok()?;
+        Some(&blocks[at].1)
+    }
+
+    // The block of `codepoint` with `codepoint` resolved, asking the system when the block has not resolved it yet
+    fn resolve(&mut self, face: usize, codepoint: u32) -> &FallbackBlock {
+        let block = codepoint >> BLOCK_SHIFT;
+        let blocks = &mut self.faces[face];
+        let at = match blocks.binary_search_by_key(&block, |&(block, _)| block) {
+            Ok(at) => at,
+            Err(at) => {
+                blocks.insert(at, (block, Box::new(FallbackBlock::new())));
+                at
+            }
+        };
+        if blocks[at].1.slots[codepoint as usize % BLOCK_CODEPOINTS] == UNRESOLVED_SLOT {
+            self.ask_system(face, at, codepoint);
+        }
+        &self.faces[face][at].1
+    }
+
+    // The font of the answer resolves every codepoint of the block it maps that is still unresolved, because a block is
+    // nearly always one script. The codepoint asked for stays with no font when the answer lacks it
+    #[cold]
+    #[inline(never)]
+    fn ask_system(&mut self, face: usize, at: usize, codepoint: u32) {
+        let answer = (self.find_system_font)(codepoint, find_face_style(face));
+        let slot = answer.and_then(|font| self.find_or_add_font(font));
+        let face_font = read_face((face as u16) << FACE_SHIFT);
+        let face_units_per_em = (face_font.font)
+            .metrics(Size::unscaled(), &face_font.location)
+            .units_per_em;
+        let block = &mut self.faces[face][at].1;
+        block.queries += 1;
+        if let Some(slot) = slot {
+            let first = codepoint & !(BLOCK_CODEPOINTS as u32 - 1);
+            block.resolve(
+                &self.fonts[usize::from(slot) - 1],
+                slot,
+                first,
+                face_units_per_em,
+            );
+        }
+        let index = codepoint as usize % BLOCK_CODEPOINTS;
+        if block.slots[index] == UNRESOLVED_SLOT {
+            block.slots[index] = NO_FONT_SLOT;
+        }
+        if block.queries == MAX_QUERIES_PER_BLOCK {
+            for slot in block
+                .slots
+                .iter_mut()
+                .filter(|slot| **slot == UNRESOLVED_SLOT)
+            {
+                *slot = NO_FONT_SLOT;
+            }
+        }
+    }
+
+    fn find_or_add_font(&mut self, system: SystemFont) -> Option<u8> {
+        let known = self
+            .fonts
+            .iter()
+            .position(|font| is_same_font(&font.system, &system));
+        if let Some(index) = known {
+            return Some(index as u8 + 1);
+        }
+        if self.fonts.len() == MAX_FALLBACK_FONTS {
+            return None;
+        }
+        let font = FontRef::from_index(system.bytes, system.index).ok()?;
+        let units_per_em = (font.metrics(Size::unscaled(), LocationRef::default())).units_per_em;
+        if units_per_em == 0 {
+            return None;
+        }
+        self.fonts.push(FallbackFont {
+            system,
+            font,
+            units_per_em,
+        });
+        Some(self.fonts.len() as u8)
+    }
+}
+
+struct FallbackFont {
+    system: SystemFont,
+    font: FontRef<'static>,
+    units_per_em: u16,
+}
+
+// For each codepoint of a block of a face, the slot of its font of the system, unresolved or none, and its advance in
+// the units of the face
+struct FallbackBlock {
+    slots: [u8; BLOCK_CODEPOINTS],
+    units: [i32; BLOCK_CODEPOINTS],
+    queries: u8,
+}
+
+impl FallbackBlock {
+    fn new() -> Self {
+        Self {
+            slots: [UNRESOLVED_SLOT; BLOCK_CODEPOINTS],
+            units: [0; BLOCK_CODEPOINTS],
+            queries: 0,
+        }
+    }
+
+    // A bold the system asks for widens the advance by 1/24 of the em, as `FT_GlyphSlot_Embolden` of FreeType does
+    fn resolve(&mut self, fallback: &FallbackFont, slot: u8, first: u32, face_units_per_em: u16) {
+        let charmap = fallback.font.charmap();
+        let advances = (fallback.font).glyph_metrics(Size::unscaled(), LocationRef::default());
+        let embolden_units = if fallback.system.is_emboldened {
+            (i32::from(face_units_per_em) + EMBOLDEN_EM_FRACTION / 2) / EMBOLDEN_EM_FRACTION
+        } else {
+            0
+        };
+        for (index, (block_slot, units)) in (self.slots.iter_mut().zip(&mut self.units)).enumerate()
+        {
+            if *block_slot != UNRESOLVED_SLOT {
+                continue;
+            }
+            let Some(glyph_id) = charmap.map(first + index as u32) else {
+                continue;
+            };
+            let font_units = advances.advance_width(glyph_id).unwrap_or_default().round() as i32;
+            let face_units = convert_units(font_units, fallback.units_per_em, face_units_per_em);
+            *units = if face_units == 0 {
+                0
+            } else {
+                face_units + embolden_units
+            };
+            *block_slot = slot;
+        }
     }
 }
 
@@ -526,51 +765,124 @@ struct StagedPage {
 #[rustfmt::skip]
 #[derive(Default)]
 struct GlyphBaker {
-    faces   : [Option<FaceBaker>; FACE_COUNT],
-    outline : ScreenOutline,
-    scratch : Scratch,
-    mask    : Vec<u8>,
-    ink     : Vec<u8>,
+    faces          : [Option<FaceBaker>; FACE_COUNT],
+    fallback_faces : Vec<Option<FaceBaker>>,
+    outline        : ScreenOutline,
+    scratch        : Scratch,
+    mask           : Vec<u8>,
+    stroke         : Vec<u8>,
+    union          : Vec<u8>,
+    ink            : Vec<u8>,
 }
 
 impl GlyphBaker {
-    fn rasterize(&mut self, ch: char, font_size: u16, phase: u8) -> GlyphBitmap {
+    fn rasterize(
+        &mut self,
+        ch: char,
+        font_size: u16,
+        phase: u8,
+        fallback: &RefCell<FallbackState>,
+    ) -> GlyphBitmap {
         let offset = Vector::new(f32::from(phase) * PHASE_STEP_PX, 0.0);
         let px = font_size & FONT_PX_MASK;
         let codepoint = u32::from(ch);
-        let placement =
-            if let Some(&(_, path)) = ICONS.get(codepoint.wrapping_sub(ICON_FIRST) as usize) {
-                let em = f32::from(px);
-                let scale = em / ICON_VIEWBOX;
-                let mut mask = Mask::with_scratch(path, &mut self.scratch);
-                mask.style(Stroke::new(ICON_STROKE_WIDTH)).transform(Some(
-                    Transform::scale(scale, scale).then_translate(0.0, -em * ICON_ASCENT_EM),
-                ));
-                render_mask(&mut mask, offset, &mut self.mask)
-            } else {
-                self.outline.0.clear();
-                let face = self.faces[find_face_index(font_size)]
-                    .get_or_insert_with(|| FaceBaker::new(font_size));
-                let glyph_id = face.charmap.map(ch).unwrap_or(GlyphId::NOTDEF);
-                if let Some(glyph) = face.outlines.get(glyph_id) {
-                    let drawn = if px < UNHINTED_FROM_PX {
-                        let hinting = face.find_hinting(px);
-                        glyph.draw(DrawSettings::hinted(hinting, false), &mut self.outline)
-                    } else {
-                        let size = Size::new(f32::from(px));
-                        glyph.draw(
-                            DrawSettings::unhinted(size, &face.location),
-                            &mut self.outline,
-                        )
-                    };
-                    if drawn.is_err() {
-                        self.outline.0.clear();
+        if let Some(&(_, path)) = ICONS.get(codepoint.wrapping_sub(ICON_FIRST) as usize) {
+            let em = f32::from(px);
+            let scale = em / ICON_VIEWBOX;
+            let mut mask = Mask::with_scratch(path, &mut self.scratch);
+            mask.style(Stroke::new(ICON_STROKE_WIDTH)).transform(Some(
+                Transform::scale(scale, scale).then_translate(0.0, -em * ICON_ASCENT_EM),
+            ));
+            let placement = render_mask(&mut mask, offset, &mut self.mask);
+            return crop_to_ink(&self.mask, placement, &mut self.ink);
+        }
+        let face_index = find_face_index(font_size);
+        let face = self.faces[face_index].get_or_insert_with(|| {
+            let face = read_face(font_size);
+            FaceBaker::new(face.font, face.location)
+        });
+        let (baker, glyph_id, system) = match face.charmap.map(ch) {
+            Some(glyph_id) => (face, glyph_id, None),
+            None if !ch.is_control() => {
+                let mut fallback = fallback.borrow_mut();
+                let block = fallback.resolve(face_index, codepoint);
+                match block.slots[codepoint as usize % BLOCK_CODEPOINTS] {
+                    NO_FONT_SLOT => (face, GlyphId::NOTDEF, None),
+                    slot => {
+                        let font = &fallback.fonts[usize::from(slot) - 1];
+                        if self.fallback_faces.len() < usize::from(slot) {
+                            self.fallback_faces.resize_with(usize::from(slot), || None);
+                        }
+                        let baker =
+                            self.fallback_faces[usize::from(slot) - 1].get_or_insert_with(|| {
+                                FaceBaker::new(font.font.clone(), Location::default())
+                            });
+                        let glyph_id = baker.charmap.map(ch).unwrap_or(GlyphId::NOTDEF);
+                        (baker, glyph_id, Some(font.system))
                     }
                 }
-                let mut mask = Mask::with_scratch(&self.outline.0, &mut self.scratch);
-                render_mask(&mut mask, offset, &mut self.mask)
+            }
+            None => (face, GlyphId::NOTDEF, None),
+        };
+        self.outline.0.clear();
+        if let Some(glyph) = baker.outlines.get(glyph_id) {
+            let hinting = if px < UNHINTED_FROM_PX {
+                baker.find_hinting(px)
+            } else {
+                None
             };
+            let drawn = match hinting {
+                Some(hinting) => {
+                    glyph.draw(DrawSettings::hinted(hinting, false), &mut self.outline)
+                }
+                None => {
+                    let size = Size::new(f32::from(px));
+                    let settings = DrawSettings::unhinted(size, &baker.location);
+                    glyph.draw(settings, &mut self.outline)
+                }
+            };
+            if drawn.is_err() {
+                self.outline.0.clear();
+            }
+        }
+        // @INVARIANT The outline is in screen coordinates with y down, so a slant to the right shifts x by `-skew * y`
+        let skew = system.map_or(0.0, |system| system.skew);
+        let transform = (skew != 0.0).then(|| Transform::new(1.0, 0.0, -skew, 1.0, 0.0, 0.0));
+        let placement = if system.is_some_and(|system| system.is_emboldened) {
+            self.render_emboldened(px, transform, offset)
+        } else {
+            let mut mask = Mask::with_scratch(&self.outline.0, &mut self.scratch);
+            mask.transform(transform);
+            render_mask(&mut mask, offset, &mut self.mask)
+        };
         crop_to_ink(&self.mask, placement, &mut self.ink)
+    }
+
+    // The bold of FreeType widens the ink by 1/24 of the em. A mask takes one style, so the fill and a stroke of that width
+    // render apart and each pixel keeps the larger coverage of the two
+    fn render_emboldened(
+        &mut self,
+        px: u16,
+        transform: Option<Transform>,
+        offset: Vector,
+    ) -> Placement {
+        let fill = {
+            let mut mask = Mask::with_scratch(&self.outline.0, &mut self.scratch);
+            mask.transform(transform);
+            render_mask(&mut mask, offset, &mut self.mask)
+        };
+        let stroke = {
+            let width = f32::from(px) / EMBOLDEN_EM_FRACTION as f32;
+            let mut mask = Mask::with_scratch(&self.outline.0, &mut self.scratch);
+            mask.style(Stroke::new(width)).transform(transform);
+            render_mask(&mut mask, offset, &mut self.stroke)
+        };
+        let placement = merge_coverage(
+            [(&self.mask, fill), (&self.stroke, stroke)],
+            &mut self.union,
+        );
+        mem::swap(&mut self.mask, &mut self.union);
+        placement
     }
 }
 
@@ -584,20 +896,20 @@ struct FaceBaker {
 }
 
 impl FaceBaker {
-    fn new(font_size: u16) -> Self {
-        let face = read_face(font_size);
-        let outlines = face.font.outline_glyphs();
+    fn new(font: FontRef<'static>, location: Location) -> Self {
+        let outlines = font.outline_glyphs();
         let styles = GlyphStyles::new(&outlines);
         Self {
-            charmap: face.font.charmap(),
+            charmap: font.charmap(),
             outlines,
             styles,
-            location: face.location,
+            location,
             hinting: Vec::with_capacity(HINTING_INSTANCES),
         }
     }
 
-    fn find_hinting(&mut self, px: u16) -> &HintingInstance {
+    // A font the autohinter cannot take draws unhinted
+    fn find_hinting(&mut self, px: u16) -> Option<&HintingInstance> {
         let found = self.hinting.iter().position(|(size, _)| *size == px);
         let index = match found {
             Some(index) => index,
@@ -611,15 +923,15 @@ impl FaceBaker {
                     },
                 };
                 let size = Size::new(f32::from(px));
-                let instance = HintingInstance::new(&self.outlines, size, &self.location, options)
-                    .expect("the autohinter takes every size");
+                let instance =
+                    HintingInstance::new(&self.outlines, size, &self.location, options).ok()?;
                 self.hinting.truncate(HINTING_INSTANCES - 1);
                 self.hinting.push((px, instance));
                 self.hinting.len() - 1
             }
         };
         self.hinting[..=index].rotate_right(1);
-        &self.hinting[0].1
+        Some(&self.hinting[0].1)
     }
 }
 
@@ -660,14 +972,17 @@ impl OutlinePen for ScreenOutline {
 
 fn read_face(font_size: u16) -> Face {
     let source = &FACES[find_face_index(font_size)];
-    let bytes = FONT_BYTES[source.file].get_or_init(|| {
-        decompress_to_vec_zlib(FONT_FILES[source.file])
-            .expect("the embedded font inflates")
-            .into_boxed_slice()
-    });
-    let font = FontRef::new(bytes).expect("the embedded font parses");
+    let font = FontRef::new(read_font_file(source.file)).expect("the embedded font parses");
     let location = font.axes().location(source.axes);
     Face { font, location }
+}
+
+fn read_font_file(file: usize) -> &'static [u8] {
+    FONT_BYTES[file].get_or_init(|| {
+        decompress_to_vec_zlib(FONT_FILES[file])
+            .expect("the embedded font inflates")
+            .into_boxed_slice()
+    })
 }
 
 fn find_face_index(font_size: u16) -> usize {
@@ -708,6 +1023,7 @@ fn measure_face_units(font_size: u16, first: u32) -> FaceUnits {
     let unscaled = Size::unscaled();
     let units_per_em = face.font.metrics(unscaled, &face.location).units_per_em;
     let advances = face.font.glyph_metrics(unscaled, &face.location);
+    let notdef = advances.advance_width(GlyphId::NOTDEF).unwrap_or_default() as i32;
     let mut is_mapped = false;
     let units = array::from_fn(|index| {
         let codepoint = first + index as u32;
@@ -715,12 +1031,61 @@ fn measure_face_units(font_size: u16, first: u32) -> FaceUnits {
             is_mapped = true;
             return i32::from(units_per_em);
         }
-        let glyph_id = charmap.map(codepoint);
-        is_mapped |= glyph_id.is_some();
-        let advance = advances.advance_width(glyph_id.unwrap_or(GlyphId::NOTDEF));
-        advance.unwrap_or_default() as i32
+        match charmap.map(codepoint) {
+            Some(glyph_id) => {
+                is_mapped = true;
+                advances.advance_width(glyph_id).unwrap_or_default() as i32
+            }
+            None if char::from_u32(codepoint).is_some_and(char::is_control) => notdef,
+            None => UNRESOLVED,
+        }
     });
     is_mapped.then(|| Box::new(units))
+}
+
+// A codepoint the face lacks takes the advance its font of the system gives, or the advance of the `.notdef` of the face
+// when the system has none, and stays unresolved while the system has not been asked
+fn calculate_advance(
+    scale: Fixed,
+    notdef: i32,
+    face_units: &FaceUnits,
+    fallback: Option<&FallbackBlock>,
+    index: usize,
+) -> i32 {
+    if let Some(units) = face_units
+        && units[index] != UNRESOLVED
+    {
+        return scale_advance(scale, units[index]);
+    }
+    match fallback.map(|block| (block.slots[index], block.units[index])) {
+        Some((NO_FONT_SLOT, _)) => notdef,
+        Some((UNRESOLVED_SLOT, _)) | None => UNRESOLVED,
+        Some((_, units)) => scale_advance(scale, units),
+    }
+}
+
+fn find_face_style(face: usize) -> FaceStyle {
+    let face_bits = (face as u16) << FACE_SHIFT;
+    FaceStyle {
+        is_bold: face_bits & FONT_BOLD != 0,
+        is_italic: face_bits & FONT_ITALIC != 0,
+        is_mono: face_bits & FONT_MONO != 0,
+    }
+}
+
+// The system maps each file once, so two answers with the same bytes name the same file
+fn is_same_font(left: &SystemFont, right: &SystemFont) -> bool {
+    ptr::eq(left.bytes, right.bytes)
+        && left.index == right.index
+        && left.is_emboldened == right.is_emboldened
+        && left.skew.to_bits() == right.skew.to_bits()
+}
+
+// `round(units * to / from)` in integers, with the half away from zero
+fn convert_units(units: i32, from_units_per_em: u16, to_units_per_em: u16) -> i32 {
+    let product = i64::from(units) * i64::from(to_units_per_em);
+    let divisor = i64::from(from_units_per_em);
+    ((product.abs() + divisor / 2) / divisor * product.signum()) as i32
 }
 
 // @INVARIANT The product, its rounding and its sign are those of `Fixed::mul_div` by 64 in `GlyphMetrics::advance_width`,
@@ -788,6 +1153,36 @@ fn render_mask<D: PathData>(
     mask.render_into(buffer, None)
 }
 
+fn merge_coverage(masks: [(&[u8], Placement); 2], union: &mut Vec<u8>) -> Placement {
+    let left = masks
+        .iter()
+        .map(|(_, at)| at.left)
+        .min()
+        .unwrap_or_default();
+    let top = masks.iter().map(|(_, at)| at.top).min().unwrap_or_default();
+    let right = (masks.iter().map(|(_, at)| at.left + at.width as i32)).max();
+    let bottom = (masks.iter().map(|(_, at)| at.top + at.height as i32)).max();
+    let width = (right.unwrap_or_default() - left) as usize;
+    let height = (bottom.unwrap_or_default() - top) as usize;
+    union.clear();
+    union.resize(width * height, 0);
+    for (coverage, at) in masks.iter().filter(|(_, at)| at.width > 0) {
+        let x = (at.left - left) as usize;
+        for (row, line) in coverage.chunks_exact(at.width as usize).enumerate() {
+            let start = ((at.top - top) as usize + row) * width + x;
+            for (target, &value) in union[start..start + line.len()].iter_mut().zip(line) {
+                *target = (*target).max(value);
+            }
+        }
+    }
+    Placement {
+        left,
+        top,
+        width: width as u32,
+        height: height as u32,
+    }
+}
+
 fn crop_to_ink(bytes: &[u8], placement: Placement, ink: &mut Vec<u8>) -> GlyphBitmap {
     ink.clear();
     let width = placement.width as usize;
@@ -818,17 +1213,44 @@ fn crop_to_ink(bytes: &[u8], placement: Placement, ink: &mut Vec<u8>) -> GlyphBi
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
-    use nak_abi::{FONT_BOLD, FONT_ITALIC, FONT_MONO};
 
     const ASCII_FIRST: u32 = 0x20;
     const ASCII_LAST: u32 = 0x7E;
     const SMALL_PAGE_BYTES: u32 = 4096;
     const SMALL_PAGE_FRAMES: u64 = 40;
+    const INTER_REGULAR_FILE: usize = 0;
+    const CASCADIA_MONO_FILE: usize = 4;
+    const BOX_DRAWING_BLOCK: u32 = 0x2500;
+    const BLOCK_ELEMENTS_BLOCK: u32 = 0x2580;
+    const CJK_FIRST: u32 = 0x4E00;
+    const CJK_BLOCKS: u32 = 164;
+    const TTC_HEADER_BYTES: usize = 12;
+    const SFNT_HEADER_BYTES: usize = 12;
+    const TABLE_RECORD_BYTES: usize = 16;
 
     impl GlyphCache {
         pub(crate) fn cursor(&self) -> u32 {
             self.pages.staged[self.pages.current].cursor
+        }
+
+        pub(crate) fn count_baked_glyphs(&self) -> usize {
+            let tables = self.sizes.iter().flatten();
+            let blocks = tables.flat_map(|table| {
+                std::iter::once(&table.ascii).chain(table.blocks.iter().map(|(_, block)| &**block))
+            });
+            (blocks.flatten().flatten())
+                .filter(|glyph| glyph.atlas_offset != UNBAKED.atlas_offset)
+                .count()
+        }
+    }
+
+    impl HostFonts {
+        /// The fonts of a machine with no fonts of the system, so a test draws the same on every machine.
+        pub(crate) fn with_empty_system() -> Self {
+            Self::with_system(GLYPH_PAGE_BYTES, create_empty_system())
         }
     }
 
@@ -839,10 +1261,25 @@ mod tests {
 
     impl BakedGlyphs {
         fn new(page_bytes: u32) -> Self {
+            Self::with_fonts(HostFonts::with_system(page_bytes, create_empty_system()))
+        }
+
+        fn with_system(find_system_font: SystemQuery) -> Self {
+            Self::with_fonts(HostFonts::with_system(GLYPH_PAGE_BYTES, find_system_font))
+        }
+
+        fn with_fonts(fonts: HostFonts) -> Self {
             Self {
-                fonts: HostFonts::with_page_bytes(page_bytes),
-                glyph_pages: vec![0; 2 * page_bytes as usize],
+                glyph_pages: vec![0; 2 * fonts.glyphs.pages.page_bytes as usize],
+                fonts,
             }
+        }
+
+        fn measure(&mut self, ch: char, font_size: u16) -> i32 {
+            self.fonts
+                .metrics
+                .find_size(font_size)
+                .measure_advance_26_6(ch)
         }
 
         fn bake(&mut self, ch: char, font_size: u16, phase: u8) -> Option<(GlyphBitmap, Vec<u8>)> {
@@ -852,6 +1289,101 @@ mod tests {
             let start = glyph.atlas_offset as usize;
             Some((glyph, self.glyph_pages[start..start + len].to_vec()))
         }
+    }
+
+    // Counts the questions to the system, which answers with `answer`
+    fn create_counted_system(
+        answer: impl Fn(u32, FaceStyle) -> Option<SystemFont> + 'static,
+    ) -> (SystemQuery, Rc<Cell<usize>>) {
+        let queries = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&queries);
+        let system = Box::new(move |codepoint, style| {
+            counted.set(counted.get() + 1);
+            answer(codepoint, style)
+        });
+        (system, queries)
+    }
+
+    fn create_empty_system() -> SystemQuery {
+        Box::new(|_, _| None)
+    }
+
+    // The system of the tests, Cascadia Mono for the codepoints Inter lacks and Inter for those Cascadia Mono lacks
+    fn answer_with_embedded_font(codepoint: u32, style: FaceStyle) -> Option<SystemFont> {
+        let file = if style.is_mono {
+            INTER_REGULAR_FILE
+        } else {
+            CASCADIA_MONO_FILE
+        };
+        let bytes = read_font_file(file);
+        FontRef::new(bytes).ok()?.charmap().map(codepoint)?;
+        Some(SystemFont {
+            bytes,
+            index: 0,
+            is_emboldened: false,
+            skew: 0.0,
+        })
+    }
+
+    // The codepoints Cascadia Mono maps and Inter lacks, apart from the controls
+    fn collect_cascadia_only_codepoints() -> Vec<u32> {
+        let inter = read_face(0).font.charmap();
+        let cascadia = read_face(FONT_MONO).font.charmap();
+        (cascadia.mappings().map(|(codepoint, _)| codepoint))
+            .filter(|&codepoint| inter.map(codepoint).is_none())
+            .filter(|&codepoint| !char::from_u32(codepoint).is_some_and(char::is_control))
+            .collect()
+    }
+
+    fn find_cascadia_only_char(block: u32) -> char {
+        let codepoint = (collect_cascadia_only_codepoints().into_iter())
+            .find(|&codepoint| codepoint >> BLOCK_SHIFT == block >> BLOCK_SHIFT)
+            .unwrap();
+        char::from_u32(codepoint).unwrap()
+    }
+
+    // A collection of two faces in the layout of a `.ttc`, the tables of each moved after both table directories
+    fn build_collection(fonts: [&[u8]; 2]) -> Vec<u8> {
+        let read_u16 =
+            |bytes: &[u8], at: usize| usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]));
+        let read_u32 = |bytes: &[u8], at: usize| {
+            u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+        };
+        let directory_bytes =
+            |font: &[u8]| SFNT_HEADER_BYTES + read_u16(font, 4) * TABLE_RECORD_BYTES;
+        let header_bytes = TTC_HEADER_BYTES + 4 * fonts.len();
+        let mut collection = b"ttcf".to_vec();
+        collection.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        collection.extend_from_slice(&(fonts.len() as u32).to_be_bytes());
+        let mut directory_at = header_bytes;
+        for font in fonts {
+            collection.extend_from_slice(&(directory_at as u32).to_be_bytes());
+            directory_at += directory_bytes(font);
+        }
+        let mut tables = Vec::new();
+        for font in fonts {
+            let mut directory = font[..directory_bytes(font)].to_vec();
+            for record in (SFNT_HEADER_BYTES..directory.len()).step_by(TABLE_RECORD_BYTES) {
+                let [offset, len] = [read_u32(font, record + 8), read_u32(font, record + 12)];
+                let moved = directory_at + tables.len();
+                directory[record + 8..record + 12].copy_from_slice(&(moved as u32).to_be_bytes());
+                tables.extend_from_slice(&font[offset..offset + len]);
+                tables.resize(tables.len().next_multiple_of(4), 0);
+            }
+            collection.extend_from_slice(&directory);
+        }
+        collection.extend_from_slice(&tables);
+        collection
+    }
+
+    fn calculate_row_centroid_x(glyph: GlyphBitmap, bitmap: &[u8], row: usize) -> f64 {
+        let width = usize::from(glyph.width);
+        let line = &bitmap[row * width..(row + 1) * width];
+        let coverage: f64 = line.iter().map(|&value| f64::from(value)).sum();
+        let weighted_columns: f64 = (line.iter().enumerate())
+            .map(|(column, &value)| f64::from(value) * (column as f64 + 0.5))
+            .sum();
+        weighted_columns / coverage
     }
 
     fn calculate_ink_centroid_x(glyph: GlyphBitmap, bitmap: &[u8]) -> f64 {
@@ -898,10 +1430,10 @@ mod tests {
         }
     }
 
-    // Catches a character missing from Inter that draws nothing or a stray glyph in place of the tofu
+    // Catches a character that no font has and draws nothing or a stray glyph in place of the tofu
     #[test]
-    fn a_character_missing_from_the_font_draws_the_notdef_box() {
-        let mut glyphs = BakedGlyphs::new(GLYPH_PAGE_BYTES);
+    fn a_character_no_font_has_draws_the_notdef_box_of_the_face() {
+        let mut glyphs = BakedGlyphs::with_system(create_empty_system());
         let (hole, hole_bitmap) = glyphs.bake('\u{0378}', 16, 0).unwrap();
         let (missing, missing_bitmap) = glyphs.bake('\u{4E00}', 16, 0).unwrap();
         assert!(missing.width > 0 && missing.height > 0);
@@ -994,7 +1526,7 @@ mod tests {
     // a face filled from the wrong first codepoint, or an icon that is not one em wide
     #[test]
     fn every_advance_equals_the_one_skrifa_measures_at_its_size() {
-        let mut metrics = TextMetrics::new();
+        let mut metrics = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system()).metrics;
         for face_bits in (0..FACE_COUNT as u16).map(|face| face << FACE_SHIFT) {
             let face = read_face(face_bits);
             let charmap = face.font.charmap();
@@ -1028,7 +1560,7 @@ mod tests {
     // the advances of the faces by every block of Unicode
     #[test]
     fn a_codepoint_of_a_block_the_face_maps_nowhere_measures_as_notdef_and_keeps_no_block() {
-        let mut metrics = TextMetrics::new();
+        let mut metrics = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system()).metrics;
         for face_bits in (0..FACE_COUNT as u16).map(|face| face << FACE_SHIFT) {
             let size = metrics.find_size(face_bits | 16);
             assert_eq!(size.measure_advance_26_6('\u{10FFFF}'), size.notdef);
@@ -1038,19 +1570,40 @@ mod tests {
         }
     }
 
-    // Catches a size that keeps a block of advances for every block a guest measures, and metrics that keep every size,
-    // which let a guest grow the metrics of the Host by every size and block of Unicode
+    // Catches metrics that keep every block of every size, which let a guest that makes its sizes first and measures
+    // every block of Unicode in each of them after grow the metrics of the Host, and metrics that keep every size
     #[test]
-    fn a_size_keeps_at_most_its_blocks_and_the_metrics_keep_at_most_their_sizes() {
-        let mut metrics = TextMetrics::new();
-        let size = metrics.find_size(16);
-        for (codepoint, _) in read_face(16).font.charmap().mappings() {
-            size.measure_advance_26_6(char::from_u32(codepoint).unwrap());
+    fn the_blocks_of_every_size_and_the_sizes_stay_inside_their_limits_with_cjk_text_in_many_sizes()
+    {
+        let mut metrics = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system()).metrics;
+        let count_blocks = |metrics: &TextMetrics| {
+            (metrics.sizes.iter().flatten())
+                .map(|size| size.blocks.iter().flatten().count())
+                .sum::<usize>()
+        };
+        for px in 1..=64 {
+            metrics.find_size(px);
         }
+        let mut most_blocks = 0;
+        for px in 1..=64 {
+            let size = metrics.find_size(px);
+            for block in 0..CJK_BLOCKS {
+                size.measure_advance_26_6(
+                    char::from_u32(CJK_FIRST + (block << BLOCK_SHIFT)).unwrap(),
+                );
+            }
+            most_blocks = most_blocks.max(count_blocks(&metrics));
+        }
+        assert_eq!(most_blocks, KEPT_BLOCKS as usize);
+        let last = char::from_u32(CJK_FIRST + ((CJK_BLOCKS - 1) << BLOCK_SHIFT) + 1).unwrap();
+        let mut fresh = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system()).metrics;
         assert_eq!(
-            size.blocks.iter().flatten().count(),
-            CACHED_BLOCKS_PER_SIZE.into()
+            metrics.find_size(64).measure_advance_26_6(last),
+            fresh.find_size(64).measure_advance_26_6(last)
         );
+        metrics.find_size(65);
+        assert_eq!(count_blocks(&metrics), 0);
+        let mut metrics = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system()).metrics;
         for px in 1..=300 {
             metrics.find_size(px);
         }
@@ -1066,10 +1619,11 @@ mod tests {
     #[test]
     fn the_glyph_tables_stay_inside_their_budget_and_a_full_budget_hands_over_like_a_full_page() {
         let budget = GLYPH_TABLE_BYTES + GLYPH_BLOCK_BYTES;
-        let mut cache = GlyphCache::new(GLYPH_PAGE_BYTES, budget);
+        let fallback = Rc::new(RefCell::new(FallbackState::new(create_empty_system())));
+        let mut cache = GlyphCache::new(GLYPH_PAGE_BYTES, budget, fallback);
         let [mut flips, mut missing] = [0, 0];
         for frame in 0..20 {
-            cache.start_frame(frame);
+            cache.start_frame(frame, None);
             for px in 10..20 {
                 let epoch = cache.epoch();
                 let glyph = cache.find_glyph('α', px, 0);
@@ -1102,7 +1656,7 @@ mod tests {
         let mut flip_frames = Vec::new();
         let mut missing_frames = 0;
         for frame in 1..=SMALL_PAGE_FRAMES {
-            small.fonts.glyphs.start_frame(frame);
+            small.fonts.glyphs.start_frame(frame, None);
             let font_size = 12 + (frame % 9) as u16;
             for (index, &ch) in chars.iter().enumerate() {
                 let phase = (index % PHASE_COUNT) as u8;
@@ -1163,14 +1717,14 @@ mod tests {
                 Some(_) => None,
             })
         };
-        glyphs.fonts.glyphs.start_frame(1);
+        glyphs.fonts.glyphs.start_frame(1, None);
         assert_eq!(fill_page(&mut glyphs), Some(true));
         assert_eq!(glyphs.fonts.glyphs.epoch(), 1);
-        glyphs.fonts.glyphs.start_frame(2);
+        glyphs.fonts.glyphs.start_frame(2, None);
         assert_eq!(fill_page(&mut glyphs), Some(false));
         assert!(glyphs.fonts.glyphs.has_missing_glyphs());
         assert_eq!(glyphs.fonts.glyphs.epoch(), 1);
-        glyphs.fonts.glyphs.start_frame(3);
+        glyphs.fonts.glyphs.start_frame(3, None);
         assert!(!glyphs.fonts.glyphs.has_missing_glyphs());
         assert_eq!(fill_page(&mut glyphs), Some(true));
         assert_eq!(glyphs.fonts.glyphs.epoch(), 2);
@@ -1180,7 +1734,7 @@ mod tests {
     #[test]
     fn a_glyph_larger_than_a_page_draws_nothing_and_flips_no_page() {
         let mut glyphs = BakedGlyphs::new(SMALL_PAGE_BYTES);
-        glyphs.fonts.glyphs.start_frame(1);
+        glyphs.fonts.glyphs.start_frame(1, None);
         let (glyph, _) = glyphs.bake('W', 200, 0).unwrap();
         assert_eq!((glyph.width, glyph.height), (0, 0));
         assert_eq!(glyphs.fonts.glyphs.epoch(), 0);
@@ -1225,7 +1779,7 @@ mod tests {
     #[test]
     fn the_decorations_of_every_face_sit_below_and_across_the_baseline_and_are_at_least_one_pixel_thick()
      {
-        let mut metrics = TextMetrics::new();
+        let mut metrics = HostFonts::new().metrics;
         for face in (0..FACE_COUNT as u16).map(|face| face << FACE_SHIFT) {
             for px in [6, 16, 40] {
                 let size = metrics.find_size(face | px);
@@ -1235,5 +1789,274 @@ mod tests {
                 assert!(underline.thickness >= 1 && strikethrough.thickness >= 1);
             }
         }
+    }
+
+    // Catches a printable ASCII character a face lacks, which the ASCII table of every size returns as the unresolved -1
+    #[test]
+    fn every_face_maps_every_printable_ascii_character() {
+        for face in (0..FACE_COUNT as u16).map(|face| face << FACE_SHIFT) {
+            let units = find_face_units(face, 0).as_ref().unwrap();
+            for codepoint in ASCII_FIRST..=ASCII_LAST {
+                assert_ne!(
+                    units[codepoint as usize], UNRESOLVED,
+                    "U+{codepoint:04X} in face {face:#06x}"
+                );
+            }
+        }
+    }
+
+    // Catches a character the face lacks that keeps the tofu, or takes another advance or bitmap than the font of the
+    // system draws it with
+    #[test]
+    fn a_character_the_face_lacks_measures_and_draws_with_the_font_of_the_system() {
+        let (system, queries) = create_counted_system(answer_with_embedded_font);
+        let mut glyphs = BakedGlyphs::with_system(system);
+        let mut mono = BakedGlyphs::with_system(create_empty_system());
+        let ch = find_cascadia_only_char(BOX_DRAWING_BLOCK);
+        for px in [16, 40] {
+            assert_eq!(glyphs.measure(ch, px), mono.measure(ch, FONT_MONO | px));
+            let (glyph, bitmap) = glyphs.bake(ch, px, 0).unwrap();
+            let (mono_glyph, mono_bitmap) = mono.bake(ch, FONT_MONO | px, 0).unwrap();
+            assert_eq!(
+                (glyph.bearing_x, glyph.bearing_y, glyph.width, glyph.height),
+                (
+                    mono_glyph.bearing_x,
+                    mono_glyph.bearing_y,
+                    mono_glyph.width,
+                    mono_glyph.height
+                )
+            );
+            assert_eq!(bitmap, mono_bitmap, "{ch:?} at {px} px");
+        }
+        assert_eq!(queries.get(), 1);
+    }
+
+    // Catches a block that asks the system for every codepoint it measures, which costs a query per character of a CJK
+    // page, and a block that asks with no limit, which lets a guest hold a frame on queries
+    #[test]
+    fn a_block_asks_once_for_the_codepoints_its_answer_maps_and_at_most_four_times() {
+        let (system, queries) = create_counted_system(answer_with_embedded_font);
+        let mut glyphs = BakedGlyphs::with_system(system);
+        for px in [16, 20] {
+            for codepoint in BOX_DRAWING_BLOCK..BOX_DRAWING_BLOCK + BLOCK_CODEPOINTS as u32 {
+                glyphs.measure(char::from_u32(codepoint).unwrap(), px);
+            }
+        }
+        assert_eq!(queries.get(), 1);
+        let (system, queries) = create_counted_system(|_, _| None);
+        let mut glyphs = BakedGlyphs::with_system(system);
+        let notdef = glyphs.fonts.metrics.find_size(16).notdef;
+        let chars: Vec<char> = (CJK_FIRST..CJK_FIRST + 6)
+            .filter_map(char::from_u32)
+            .collect();
+        for px in [16, 20] {
+            for &ch in &chars {
+                let advance = glyphs.measure(ch, px);
+                assert!(px != 16 || advance == notdef);
+                glyphs.bake(ch, px, 0).unwrap();
+            }
+        }
+        assert_eq!(queries.get(), usize::from(MAX_QUERIES_PER_BLOCK));
+    }
+
+    // Catches fonts of the system kept with no limit, which grow the fonts of a HostFonts by every answer, and a 65th
+    // font that draws in place of another
+    #[test]
+    fn the_65th_font_of_the_system_measures_and_draws_the_notdef_box_of_the_face() {
+        let answers = Rc::new(Cell::new(0u16));
+        let counted = Rc::clone(&answers);
+        let mut glyphs = BakedGlyphs::with_system(Box::new(move |codepoint, style| {
+            counted.set(counted.get() + 1);
+            let font = answer_with_embedded_font(codepoint, style)?;
+            let skew = f32::from(counted.get()) / 1000.0;
+            Some(SystemFont { skew, ..font })
+        }));
+        let mut blocks = collect_cascadia_only_codepoints();
+        blocks.dedup_by_key(|codepoint| *codepoint >> BLOCK_SHIFT);
+        let faces = [0, FONT_BOLD, FONT_ITALIC, FONT_BOLD | FONT_ITALIC];
+        let pairs: Vec<(u16, char)> = (faces.iter())
+            .flat_map(|&face| {
+                blocks
+                    .iter()
+                    .map(move |&codepoint| (face, char::from_u32(codepoint).unwrap()))
+            })
+            .take(MAX_FALLBACK_FONTS + 1)
+            .collect();
+        assert_eq!(pairs.len(), MAX_FALLBACK_FONTS + 1);
+        for &(face, ch) in &pairs {
+            glyphs.measure(ch, face | 16);
+        }
+        assert_eq!(
+            glyphs.fonts.glyphs.fallback.borrow().fonts.len(),
+            MAX_FALLBACK_FONTS
+        );
+        let (face, ch) = pairs[MAX_FALLBACK_FONTS];
+        let mut empty = BakedGlyphs::with_system(create_empty_system());
+        assert_eq!(glyphs.measure(ch, face | 16), empty.measure(ch, face | 16));
+        let notdef = empty.bake(ch, face | 16, 0).unwrap();
+        let (glyph, bitmap) = glyphs.bake(ch, face | 16, 0).unwrap();
+        assert_eq!(
+            (glyph.width, glyph.height, bitmap),
+            (notdef.0.width, notdef.0.height, notdef.1)
+        );
+    }
+
+    // Catches a Greek or Latin text, or a control character, that asks the system, which costs every window a query
+    #[test]
+    fn greek_latin_and_control_characters_ask_the_system_nothing() {
+        let (system, queries) = create_counted_system(answer_with_embedded_font);
+        let mut glyphs = BakedGlyphs::with_system(system);
+        let text = "Καλημέρα κόσμε, ΆΈΉΊΌΎΏ άέήίόύώ ϊϋΐΰ ς. The quick brown fox, €10 → 5 ± 2 «»";
+        let controls = (0..0x20).chain(0x7F..0xA0).filter_map(char::from_u32);
+        for face in (0..FACE_COUNT as u16).map(|face| face << FACE_SHIFT) {
+            for ch in text.chars().chain(controls.clone()) {
+                glyphs.measure(ch, face | 16);
+                glyphs.bake(ch, face | 16, 0).unwrap();
+            }
+        }
+        assert_eq!(queries.get(), 0);
+    }
+
+    // Catches a size whose block kept a codepoint unresolved before another size resolved it, which measures the -1 of
+    // the unresolved codepoint as its advance
+    #[test]
+    fn a_size_made_before_its_codepoint_resolved_measures_the_resolved_advance() {
+        let (system, queries) = create_counted_system(answer_with_embedded_font);
+        let mut glyphs = BakedGlyphs::with_system(system);
+        let mut mono = BakedGlyphs::with_system(create_empty_system());
+        let inter = read_face(0).font.charmap();
+        let mapped = (BLOCK_ELEMENTS_BLOCK..BLOCK_ELEMENTS_BLOCK + BLOCK_CODEPOINTS as u32)
+            .find(|&codepoint| inter.map(codepoint).is_some())
+            .and_then(char::from_u32)
+            .unwrap();
+        let missing = find_cascadia_only_char(BLOCK_ELEMENTS_BLOCK);
+        glyphs.measure(mapped, 16);
+        assert_eq!(queries.get(), 0);
+        glyphs.measure(missing, 20);
+        assert_eq!(queries.get(), 1);
+        assert_eq!(
+            glyphs.measure(missing, 16),
+            mono.measure(missing, FONT_MONO | 16)
+        );
+        assert_eq!(queries.get(), 1);
+    }
+
+    // Catches a glyph of a codepoint the face lacks that draws the tofu because no text measured it first
+    #[test]
+    fn a_glyph_drawn_with_no_measure_before_it_resolves_its_codepoint() {
+        let (system, queries) = create_counted_system(answer_with_embedded_font);
+        let mut glyphs = BakedGlyphs::with_system(system);
+        let mut mono = BakedGlyphs::with_system(create_empty_system());
+        let ch = find_cascadia_only_char(BOX_DRAWING_BLOCK);
+        assert_eq!(
+            glyphs.bake(ch, 16, 0).unwrap().1,
+            mono.bake(ch, FONT_MONO | 16, 0).unwrap().1
+        );
+        assert_eq!(glyphs.measure(ch, 16), mono.measure(ch, FONT_MONO | 16));
+        assert_eq!(queries.get(), 1);
+    }
+
+    // Catches a conversion of the units of a font of the system that truncates, rounds a half toward zero, or drifts on
+    // the way to the units of the face and back
+    #[test]
+    fn units_convert_between_units_per_em_with_the_half_away_from_zero() {
+        assert_eq!(convert_units(500, 1000, 2048), 1024);
+        assert_eq!(convert_units(3, 1000, 2048), 6);
+        assert_eq!(convert_units(1, 2048, 1000), 0);
+        assert_eq!(convert_units(2, 2048, 1000), 1);
+        assert_eq!(convert_units(1, 2, 1), 1);
+        assert_eq!(convert_units(-1, 2, 1), -1);
+        assert_eq!(convert_units(-3, 1000, 2048), -6);
+        for units in 0..=2000 {
+            assert_eq!(
+                convert_units(convert_units(units, 1000, 2048), 2048, 1000),
+                units
+            );
+        }
+    }
+
+    // Catches the index of a face inside a collection that is dropped, which draws the first face of the file
+    #[test]
+    fn the_second_face_of_a_collection_draws_from_that_face() {
+        let fonts = [
+            read_font_file(INTER_REGULAR_FILE),
+            read_font_file(CASCADIA_MONO_FILE),
+        ];
+        let collection: &'static [u8] = Vec::leak(build_collection(fonts));
+        let mut glyphs = BakedGlyphs::with_system(Box::new(move |_, _| {
+            Some(SystemFont {
+                bytes: collection,
+                index: 1,
+                is_emboldened: false,
+                skew: 0.0,
+            })
+        }));
+        let mut mono = BakedGlyphs::with_system(create_empty_system());
+        let ch = find_cascadia_only_char(BOX_DRAWING_BLOCK);
+        assert_eq!(glyphs.measure(ch, 16), mono.measure(ch, FONT_MONO | 16));
+        assert_eq!(
+            glyphs.bake(ch, 16, 0).unwrap().1,
+            mono.bake(ch, FONT_MONO | 16, 0).unwrap().1
+        );
+    }
+
+    // Catches an oblique the system asks for that leans the ink left, leaves it upright, or changes the advance
+    #[test]
+    fn an_oblique_moves_the_top_rows_of_the_ink_right_and_keeps_the_advance() {
+        let skewed = |skew| {
+            BakedGlyphs::with_system(Box::new(move |codepoint, style| {
+                Some(SystemFont {
+                    skew,
+                    ..answer_with_embedded_font(codepoint, style)?
+                })
+            }))
+        };
+        let [mut upright, mut oblique] = [skewed(0.0), skewed(0.25)];
+        let ch = find_cascadia_only_char(BOX_DRAWING_BLOCK + 2);
+        assert_eq!(oblique.measure(ch, 40), upright.measure(ch, 40));
+        let lean = |glyphs: &mut BakedGlyphs| {
+            let (glyph, bitmap) = glyphs.bake(ch, 40, 0).unwrap();
+            let last = usize::from(glyph.height) - 1;
+            let top = calculate_row_centroid_x(glyph, &bitmap, 0);
+            let bottom = calculate_row_centroid_x(glyph, &bitmap, last);
+            (top - bottom) / last as f64
+        };
+        let [upright_lean, oblique_lean] = [lean(&mut upright), lean(&mut oblique)];
+        assert!(
+            upright_lean.abs() < 0.02,
+            "the upright stem leans {upright_lean}"
+        );
+        assert!(
+            (0.2..=0.3).contains(&oblique_lean),
+            "the oblique stem leans {oblique_lean}"
+        );
+    }
+
+    // Catches a bold the system asks for that leaves the ink or the advance as they are, or widens them by another
+    // amount than the 1/24 of the em of FreeType
+    #[test]
+    fn a_bold_widens_the_coverage_and_the_advance_by_a_24th_of_the_em() {
+        let emboldened = |is_emboldened| {
+            BakedGlyphs::with_system(Box::new(move |codepoint, style| {
+                Some(SystemFont {
+                    is_emboldened,
+                    ..answer_with_embedded_font(codepoint, style)?
+                })
+            }))
+        };
+        let [mut regular, mut bold] = [emboldened(false), emboldened(true)];
+        let ch = find_cascadia_only_char(BOX_DRAWING_BLOCK + 2);
+        let em_24th = 48 * UNITS_PER_PX_26_6 / EMBOLDEN_EM_FRACTION;
+        let widening = bold.measure(ch, 48) - regular.measure(ch, 48);
+        assert!(
+            (widening - em_24th).abs() <= 1,
+            "the advance grew by {widening}"
+        );
+        let (regular_glyph, regular_bitmap) = regular.bake(ch, 48, 0).unwrap();
+        let (bold_glyph, bold_bitmap) = bold.bake(ch, 48, 0).unwrap();
+        let coverage = |bitmap: &[u8]| bitmap.iter().map(|&value| u32::from(value)).sum::<u32>();
+        assert!(coverage(&bold_bitmap) > coverage(&regular_bitmap));
+        let wider = i32::from(bold_glyph.width) - i32::from(regular_glyph.width);
+        assert!((1..=3).contains(&wider), "the ink grew by {wider} px");
     }
 }

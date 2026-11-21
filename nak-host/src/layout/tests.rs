@@ -9,9 +9,9 @@ use crate::atlas::{Atlas, PIXELS};
 use crate::measure::measure;
 use crate::sandbox::test_support::test_header;
 use nak_abi::{
-    A11Y_DISABLED, A11Y_MODAL, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED,
-    FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, ICON_PLUS, NakHeader, ROLE_BUTTON,
-    ROLE_CHECKBOX, ROLE_DIALOG, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, SectionLayout,
+    A11Y_DISABLED, A11Y_MODAL, CONTAINER_COL, CONTAINER_ROW, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
+    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, ICON_PLUS, NakHeader,
+    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, SectionLayout,
     TEXT_INPUT_HEADER_SIZE,
 };
 use nak_ui::{
@@ -873,7 +873,8 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     );
 }
 
-// Catches a Tab that follows the order of the ids after the duplicate check sorts them, a Shift+Tab that steps forward, and a requested focus that names no element of the frame that takes the focus.
+// Catches a Tab that follows the order of the ids after the duplicate check sorts them, a Shift+Tab that steps forward,
+// and a requested focus that names no element of the frame that takes the focus.
 #[test]
 fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_else() {
     let mut arena = TestArena::new();
@@ -920,7 +921,10 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
         ..Default::default()
     };
     let page = [
-        element(1, u32::MAX, 0, 0),
+        UiElement {
+            height: 600,
+            ..element(1, u32::MAX, 0, 0)
+        },
         element(2, 0, ROLE_BUTTON, 0),
         element(3, 0, 0, 0),
         element(4, 0, ROLE_CHECKBOX, A11Y_DISABLED),
@@ -975,6 +979,65 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
     );
     let outside = ClipRect::from_viewport(0, 600, 800, 600);
     assert_eq!(solver.build_focus_ring(4, outside), None);
+}
+
+// Catches a ring cut to the box of its own element, which erases it, a ring cut by a parent as tall as its element, which
+// loses three of its sides in a row of buttons, a ring that reaches past the edge of an ancestor that cuts its element,
+// and a ring drawn around an element clipped out of sight.
+#[test]
+fn the_focus_ring_keeps_to_the_edges_an_ancestor_cuts() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let element = |id, parent_idx, layout_flags, role, [width, height]: [u16; 2]| UiElement {
+        id,
+        parent_idx,
+        layout_flags,
+        role,
+        width,
+        height,
+        ..Default::default()
+    };
+    let mut root = element(1, u32::MAX, CONTAINER_COL, 0, [800, 600]);
+    root.padding = [50; 4];
+    let page = [
+        root,
+        element(0, 0, CONTAINER_ROW, 0, [0, 0]),
+        element(2, 1, 0, ROLE_BUTTON, [40, 20]),
+        element(0, 0, CONTAINER_COL, 0, [30, 10]),
+        element(3, 3, 0, ROLE_BUTTON, [40, 20]),
+        element(4, 3, 0, ROLE_BUTTON, [40, 20]),
+    ];
+    arena.capture(&mut solver, &page, 0).unwrap();
+    let atlas = DeterministicAtlas;
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let viewport = ClipRect::from_viewport(0, 0, 800, 600);
+    solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
+    let ring_bounds = |index: usize| {
+        let rect = solver.get_node_rect(index);
+        ClipRect::from_rect(rect.x - 4, rect.y - 4, rect.w + 8, rect.h + 8)
+    };
+
+    let in_row = solver.build_focus_ring(2, viewport).unwrap();
+    let bounds = ring_bounds(2);
+    assert_eq!(
+        [in_row.clip_min_xy, in_row.clip_max_xy],
+        [bounds.pack_min(), bounds.pack_max()]
+    );
+
+    let cut = solver.build_focus_ring(4, viewport).unwrap();
+    let parent = solver.get_node_rect(3);
+    let bounds = ring_bounds(4);
+    let expected = ClipRect {
+        max_x: parent.x + parent.w,
+        max_y: parent.y + parent.h,
+        ..bounds
+    };
+    assert_eq!(
+        [cut.clip_min_xy, cut.clip_max_xy],
+        [expected.pack_min(), expected.pack_max()]
+    );
+
+    assert_eq!(solver.build_focus_ring(5, viewport), None);
 }
 
 // Catches a Pass 0 that accepts a frame whose last text ends inside a character, that drops the line breaks of a field of one line before its check so the character they cut joins again, that names an element other than the first text that is not UTF-8 by itself, that reads the pixels of a picture as text while it looks for that element, or that rejects texts and fields with characters of two to four bytes.

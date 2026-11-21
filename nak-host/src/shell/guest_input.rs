@@ -28,11 +28,10 @@ use nak_abi::{
     HID_KEY_S, HID_KEY_SCROLL_LOCK, HID_KEY_SEMICOLON, HID_KEY_SHIFT_LEFT, HID_KEY_SHIFT_RIGHT,
     HID_KEY_SLASH, HID_KEY_SPACE, HID_KEY_SUPER_LEFT, HID_KEY_SUPER_RIGHT, HID_KEY_T, HID_KEY_TAB,
     HID_KEY_U, HID_KEY_V, HID_KEY_W, HID_KEY_X, HID_KEY_Y, HID_KEY_Z, KEY_NAMED_BIT, MOD_ALT,
-    MOD_CTRL, MOD_SHIFT, MOD_SUPER, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL, WheelEvent,
+    MOD_CTRL, MOD_SHIFT, MOD_SUPER, SUBPX_PER_UNIT, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL, WheelEvent,
 };
 
 const ESCAPE_HOLD: Duration = Duration::from_millis(600);
-const SUBPX_PER_UNIT: f64 = 16.0;
 
 pub(super) struct Capture {
     pub(super) view_index: usize,
@@ -62,7 +61,7 @@ impl Capture {
     pub(super) fn take_motion(&mut self, delta_x: f64, delta_y: f64) -> [i32; 2] {
         let delta = [delta_x, delta_y];
         [0, 1].map(|axis| {
-            let subpx = self.motion_remainder[axis] + delta[axis] * SUBPX_PER_UNIT;
+            let subpx = self.motion_remainder[axis] + delta[axis] * f64::from(SUBPX_PER_UNIT);
             let whole = subpx.trunc();
             self.motion_remainder[axis] = subpx - whole;
             whole.clamp(i32::MIN.into(), i32::MAX.into()) as i32
@@ -242,7 +241,7 @@ pub(super) fn calculate_wheel(delta: MouseScrollDelta) -> WheelEvent {
         MouseScrollDelta::PixelDelta(position) => (WHEEL_UNIT_PIXEL, [position.x, position.y]),
     };
     let [dx_subpx, dy_subpx] = [x, y].map(|axis| {
-        (-axis * SUBPX_PER_UNIT)
+        (-axis * f64::from(SUBPX_PER_UNIT))
             .round()
             .clamp(i32::MIN.into(), i32::MAX.into()) as i32
     });

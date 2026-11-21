@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read};
 use std::mem;
@@ -17,7 +18,9 @@ use crate::fetch::{
     FetchedBody, LoadError, LoadResult, LoadTimings, RemoteAddress, WakeProxy, is_nak_address,
     spawn_fetch, spawn_symbol_fetch,
 };
-use crate::input_region::{HostEnvironment, InputQueue, write_input_region};
+use crate::input_region::{
+    HostEnvironment, InputQueue, calculate_max_inserted, write_input_region,
+};
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult,
     LayoutSolver, TextSelection,
@@ -48,7 +51,6 @@ const AVERAGED_JOBS: f64 = 8.0;
 const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
 const VERIFIED_STATUS: &str = "Verified";
-const SPLICE_HEADER_BYTES: u32 = size_of::<TextSplice>() as u32;
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
 #[rustfmt::skip]
@@ -104,11 +106,13 @@ pub struct InputState {
     /// The hover the guest was last rendered with, `FrameContext::hover_ids` of that frame.
     pub hover_ids        : [u64; FRAME_HOVER_IDS],
     pub input_flags      : u32,
-    pub focused_field    : u64,
+    /// The `focused_id` of the last frame sent to the guest.
+    pub sent_focused_id  : u64,
     pub selection        : Option<TextSelection>,
     pub field_edit       : Option<FieldEdit>,
-    /// The edit or the Enter of a field the focus left before a `render()` carried it, sent ahead of the field with focus.
-    pub departed_edit    : Option<FieldEdit>,
+    /// The edits and the Enters of the fields the focus left before a `render()` carried them, oldest first, each sent
+    /// ahead of the field with focus.
+    pub departed_edits   : VecDeque<FieldEdit>,
     pub queue            : InputQueue,
     /// The element other than a text input that has the keyboard focus, or 0.
     pub keyboard_focus   : u64,
@@ -122,16 +126,39 @@ pub struct FieldEdit {
     pub id: u64,
     pub edit: TextEdit,
     pub pending_flags: u32,
-    /// The text the next Pass 0 shows while a long edit goes to the guest in parts, and any other text there means the guest wrote its buffer.
+    /// The text the next Pass 0 shows while a long edit goes to the guest in parts, and any other text there means the
+    /// guest wrote its buffer.
     expected_text: Option<String>,
 }
 
 impl FieldEdit {
-    /// Whether a long edit was going to the guest in parts and the guest buffer now holds a text other than the part sent.
-    fn has_guest_written(&mut self, text: &str) -> bool {
+    /// Ends the wait for the next part of a long edit, and returns whether the guest buffer holds a text other than the part
+    /// sent, which means the guest wrote it.
+    fn take_guest_write(&mut self, text: &str) -> bool {
         self.expected_text
             .take()
             .is_some_and(|expected| expected != text)
+    }
+
+    // @INVARIANT A text the guest wrote into its buffer replaces the copy of a field with focus and drops a departed edit,
+    // and a text typed after the job left stays, cut to the capacity of the new frame, so the next splice never reaches
+    // past the buffer that frame checked
+    fn sync_with_frame(&mut self, solver: &LayoutSolver, is_departed: bool) -> bool {
+        let Some(input) = solver.find_text_input(self.id) else {
+            return false;
+        };
+        let text = solver.frame_text(input.index);
+        if self.take_guest_write(text) {
+            if is_departed {
+                return false;
+            }
+            self.pending_flags &= !FRAME_INPUT_TEXT_EDITED;
+        }
+        let keeps_text = is_departed || self.pending_flags & FRAME_INPUT_TEXT_EDITED != 0;
+        let capacity = input.capacity as usize;
+        self.edit
+            .sync(text, capacity, input.is_multiline, keeps_text);
+        true
     }
 }
 
@@ -396,16 +423,17 @@ impl View {
         &self.solver
     }
 
-    pub fn has_unsent_field_input(&self) -> bool {
+    /// Whether a running guest has not seen the element with the focus yet, or an edit or an Enter of a field.
+    pub fn has_unsent_focus_input(&self) -> bool {
         let field = self.input.field_edit.as_ref();
-        self.is_running()
-            && (self.get_focused_id() != self.input.focused_field
+        self.accepts_guest_input()
+            && (self.focused_id() != self.input.sent_focused_id
                 || field.is_some_and(|field| field.pending_flags != 0)
-                || self.input.departed_edit.is_some())
+                || !self.input.departed_edits.is_empty())
     }
 
     /// The id of the text input or the other element with the focus, or 0.
-    pub fn get_focused_id(&self) -> u64 {
+    pub fn focused_id(&self) -> u64 {
         let field = self.input.field_edit.as_ref();
         field.map_or(self.input.keyboard_focus, |field| field.id)
     }
@@ -426,23 +454,17 @@ impl View {
         self.scroll_focus_into_view();
     }
 
-    /// Gives the focus to `id`, an element other than a text input, with no focus ring, as a `request_focus` of the guest does.
+    /// Gives the focus to `id`, an element other than a text input, with no focus ring, as a `request_focus` of the guest
+    /// does, and takes the keyboard focus and the ring away for 0, as a press with the mouse does.
     pub fn set_keyboard_focus(&mut self, id: u64) {
         self.input.keyboard_focus = id;
         self.input.focus_ring_id = 0;
         self.focus_ring_index = None;
     }
 
-    /// Takes the keyboard focus and the focus ring away, as a press with the mouse does.
-    pub fn clear_keyboard_focus(&mut self) {
-        self.input.keyboard_focus = 0;
-        self.input.focus_ring_id = 0;
-        self.focus_ring_index = None;
-    }
-
-    /// Whether this View runs a guest that takes keys, text and pointer events, which a page of the Host never does.
+    /// Whether a running guest has an event in its queue that runs it by itself.
     pub fn has_unsent_events(&self) -> bool {
-        self.is_running() && self.input.queue.has_waking_events()
+        self.accepts_guest_input() && self.input.queue.has_waking_events()
     }
 
     /// Whether this View runs a guest that takes keys, text and pointer events, which a page of the Host never does.
@@ -450,7 +472,8 @@ impl View {
         self.get_guest().is_some() && self.is_running()
     }
 
-    /// Whether a wheel at `mouse_x` and `mouse_y` inside the View reaches the guest, because neither the page nor a focused text area under the pointer can scroll.
+    /// Whether a wheel at `mouse_x` and `mouse_y` inside the View reaches the guest, because neither the page nor a
+    /// focused text area under the pointer can scroll.
     pub fn passes_wheel_to_guest(&self, mouse_x: i32, mouse_y: i32) -> bool {
         let hot_id = self.solver.hit_test(mouse_x, mouse_y);
         let field = self.input.field_edit.as_ref();
@@ -458,27 +481,40 @@ impl View {
         self.accepts_guest_input() && self.calculate_max_scroll_y() == 0 && !has_field
     }
 
-    /// Starts the input of a new guest with the environment of the user ahead of any event, for its opening frame.
+    /// Puts the environment of the user ahead of any event, for the opening frame of a new guest.
     pub fn start_guest_input(&mut self, environment: &HostEnvironment) {
         if self.get_guest().is_some() {
-            self.input.queue.clear();
             self.input.queue.push_environment_first(environment);
         }
     }
 
-    /// Gives the focus to the text input `id` of the last frame with all of its text selected, as Tab does, and takes it away when the frame has no such field or the View is not running.
-    /// An edit or an Enter of the field the focus leaves waits for the next `render()`, which carries it ahead of the new field.
+    /// Gives the focus to the text input `id` of the last frame with all of its text selected, as Tab does, and takes it away
+    /// when the frame has no such field or the View is not running. An edit or an Enter of the field the focus leaves waits
+    /// for a `render()` that carries it ahead of the field with focus.
     pub fn focus_field(&mut self, id: u64) {
         let is_running = self.is_running();
         let solver = &self.solver;
+        let departed = &mut self.input.departed_edits;
         let input = solver.find_text_input(id).filter(|_| is_running);
+        // @INVARIANT A field the focus comes back to takes its departed edit back, so an id is in one place at most and the
+        // parts of a long edit that are left go on from the text the guest holds
         let new_field = input.map(|input| {
-            let text = solver.get_element_text(input.index);
-            FieldEdit {
-                id,
-                edit: TextEdit::new(text, input.capacity as usize, input.is_multiline),
-                pending_flags: 0,
-                expected_text: None,
+            let position = departed.iter().position(|field| field.id == id);
+            match position.and_then(|position| departed.remove(position)) {
+                Some(mut field) => {
+                    field.edit.select_all();
+                    field
+                }
+                None => FieldEdit {
+                    id,
+                    edit: TextEdit::new(
+                        solver.get_element_text(input.index),
+                        input.capacity as usize,
+                        input.is_multiline,
+                    ),
+                    pending_flags: 0,
+                    expected_text: None,
+                },
             }
         });
         if new_field.is_some() {
@@ -487,10 +523,10 @@ impl View {
         self.input.focus_ring_id = 0;
         self.focus_ring_index = None;
         let old_field = mem::replace(&mut self.input.field_edit, new_field);
-        // @INVARIANT An edit already waiting for a render keeps its place, so the edit of an older field is never dropped for a newer one
-        if self.input.departed_edit.is_none() {
-            self.input.departed_edit =
-                old_field.filter(|field| field.pending_flags != 0 && field.id != id && is_running);
+        if let Some(field) =
+            old_field.filter(|field| field.pending_flags != 0 && field.id != id && is_running)
+        {
+            self.input.departed_edits.push_back(field);
         }
     }
 
@@ -655,16 +691,15 @@ impl View {
             unreachable!("a View hands out one job at a time");
         };
         let budget = instance.calculate_input_budget();
-        let max_inserted = budget.saturating_sub(SPLICE_HEADER_BYTES) as usize;
-        context.focused_id = self.get_focused_id();
+        context.focused_id = self.focused_id();
         let input = &mut self.input;
-        let sent_field = match input.departed_edit.as_mut() {
-            Some(departed) => Some(departed),
-            None => input.field_edit.as_mut(),
-        };
+        let sent_field = input
+            .departed_edits
+            .front_mut()
+            .or(input.field_edit.as_mut());
         // @INVARIANT The TEXT_EDITED and TEXT_SUBMITTED bits go out only with a splice, so a guest never reads an event as one
-        let splice = sent_field.and_then(|field| {
-            let splice = build_text_splice(field, &self.solver, max_inserted);
+        let splice_input = sent_field.and_then(|field| {
+            let splice = build_text_splice(field, &self.solver, calculate_max_inserted(budget));
             if splice.is_none() {
                 field.pending_flags = 0;
             } else if field.expected_text.is_some() {
@@ -672,15 +707,14 @@ impl View {
             } else {
                 context.input_flags |= mem::take(&mut field.pending_flags);
             }
-            splice
-        });
-        let sent_field = input.departed_edit.as_ref().or(input.field_edit.as_ref());
-        let splice_input = splice.zip(sent_field).map(|(splice, field)| {
-            let start = splice.start as usize;
-            TextSpliceInput {
-                splice,
-                inserted: &field.edit.get_text()[start..start + splice.inserted_len as usize],
-            }
+            let field = &*field;
+            splice.map(|splice| {
+                let start = splice.start as usize;
+                TextSpliceInput {
+                    splice,
+                    inserted: &field.edit.get_text()[start..start + splice.inserted_len as usize],
+                }
+            })
         });
         let mut input_bytes = mem::take(&mut self.input_bytes);
         write_input_region(
@@ -691,14 +725,10 @@ impl View {
             &mut context,
             &mut input_bytes,
         );
-        if input
-            .departed_edit
-            .as_ref()
-            .is_some_and(|field| field.expected_text.is_none())
-        {
-            input.departed_edit = None;
+        if (input.departed_edits.front()).is_some_and(|field| field.expected_text.is_none()) {
+            input.departed_edits.pop_front();
         }
-        input.focused_field = context.focused_id;
+        input.sent_focused_id = context.focused_id;
         Some(RenderJob {
             ticket,
             instance,
@@ -1219,6 +1249,7 @@ impl View {
 
     fn reload_file(&mut self, path: &Path) -> bool {
         self.input = InputState::default();
+        self.focus_ring_index = None;
         match Self::load_file(path) {
             Ok(view) => {
                 *self = view;
@@ -1255,7 +1286,8 @@ impl View {
             &BakedAtlas,
             out_primitives,
         );
-        // @PERF The View writes the ring after the solve, so the solver and the emit of every element keep their body and their state as they were before the focus of the keyboard
+        // @PERF The View writes the ring after the solve, so the solver and the emit of every element keep their body
+        // and their state as they were before the focus of the keyboard
         let ring = (self.focus_ring_index)
             .and_then(|index| self.solver.build_focus_ring(index, key.view_rect));
         if let Some(ring) = ring.filter(|_| !out_primitives.is_empty()) {
@@ -1274,57 +1306,36 @@ impl View {
         self.input.pressed_id != 0 && hot_id == self.input.pressed_id
     }
 
-    // @INVARIANT A View that stopped running and a field the guest dropped from its frame lose the focus, and a text the guest wrote into its buffer replaces the copy
-    // @INVARIANT A text typed after the job left stays, cut to the capacity of the new frame, so the next splice never reaches past the buffer that frame checked
+    // @INVARIANT A View that stopped running and a field the guest dropped from its frame lose the focus and their departed edits
     fn sync_field_edit(&mut self) {
         let is_running = self.is_running();
+        let input = &mut self.input;
+        if !is_running {
+            input.field_edit = None;
+            input.departed_edits.clear();
+            return;
+        }
         let solver = &self.solver;
-        let field = self.input.field_edit.take().filter(|_| is_running);
-        self.input.field_edit = field.and_then(|mut field| {
-            let input = solver.find_text_input(field.id)?;
-            let text = solver.get_frame_text(input.index);
-            if field.has_guest_written(text) {
-                field.pending_flags &= !FRAME_INPUT_TEXT_EDITED;
-            }
-            let keeps_text = field.pending_flags & FRAME_INPUT_TEXT_EDITED != 0;
-            let capacity = input.capacity as usize;
-            field
-                .edit
-                .sync(text, capacity, input.is_multiline, keeps_text);
-            Some(field)
-        });
-        // @INVARIANT A departed edit that no render carried yet waits for its dispatch, cut to the capacity of the new frame
-        let departed = self.input.departed_edit.take().filter(|_| is_running);
-        self.input.departed_edit = departed.and_then(|mut field| {
-            let input = solver.find_text_input(field.id)?;
-            let text = solver.get_frame_text(input.index);
-            if field.has_guest_written(text) {
-                return None;
-            }
-            let capacity = input.capacity as usize;
-            field.edit.sync(text, capacity, input.is_multiline, true);
-            Some(field)
-        });
+        input.field_edit = (input.field_edit.take())
+            .and_then(|mut field| field.sync_with_frame(solver, false).then_some(field));
+        (input.departed_edits).retain_mut(|field| field.sync_with_frame(solver, true));
     }
 
-    // @INVARIANT A focus outside the subtree of an open `A11Y_MODAL`, and one on an element the frame dropped or disabled, goes, so Enter and Space never press a control behind a modal
+    // @INVARIANT A focus in a View that stopped running, outside the subtree of an open `A11Y_MODAL`, or on an element the
+    // frame dropped or disabled goes, so Enter and Space never press a control behind a modal or in a frozen frame
+    // @INVARIANT The focus ring is around the element with the focus or nowhere, so a View with no focus has no ring to move
     fn sync_keyboard_focus(&mut self) {
-        let scope = self.solver.find_focus_scope();
-        let field = self.input.field_edit.as_ref();
-        let field_index = field.and_then(|field| self.solver.find_text_input(field.id));
-        if field_index.is_some_and(|input| !scope.contains(&input.index)) {
+        let focused_id = self.focused_id();
+        if focused_id == 0 {
+            return;
+        }
+        let index = (self.solver.find_focusable_index(focused_id)).filter(|_| self.is_running());
+        if index.is_none() {
             self.focus_field(0);
+            self.set_keyboard_focus(0);
+            return;
         }
-        let keyboard_focus = self.input.keyboard_focus;
-        if keyboard_focus != 0 && self.solver.find_focusable_index(keyboard_focus).is_none() {
-            self.input.keyboard_focus = 0;
-        }
-        self.focus_ring_index = (self.input.focus_ring_id != 0)
-            .then(|| self.solver.find_focusable_index(self.input.focus_ring_id))
-            .flatten();
-        if self.focus_ring_index.is_none() {
-            self.input.focus_ring_id = 0;
-        }
+        self.focus_ring_index = index.filter(|_| self.input.focus_ring_id != 0);
     }
 
     fn scroll_focus_into_view(&mut self) {
@@ -1747,7 +1758,7 @@ fn build_text_splice(
         return None;
     }
     let input = solver.find_text_input(field.id)?;
-    let old = solver.get_frame_text(input.index);
+    let old = solver.frame_text(input.index);
     let new = field.edit.get_text();
     let base_len = input.guest_len;
     let [start, old_end, new_end] = if field.pending_flags & FRAME_INPUT_TEXT_EDITED == 0 {
@@ -1808,19 +1819,5 @@ fn update_after_render(state: &ViewState, result: Result<RenderFuel, GuestFault>
     }
 }
 
-/// An event of the input region of the last frame of a guest with the text it points at, as a test reads it back.
 #[cfg(test)]
-pub(crate) struct SentEvent {
-    pub(crate) event: nak_abi::InputEvent,
-    pub(crate) text: String,
-}
-
-/// The `TextSplice` of the input region of the last frame of a guest with the text it inserts, as a test reads it back.
-#[cfg(test)]
-pub(crate) struct SentSplice {
-    pub(crate) splice: TextSplice,
-    pub(crate) inserted: String,
-}
-
-#[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -11,8 +11,8 @@ use nak_sdk::{
     HID_KEY_ARROW_LEFT, HID_KEY_ARROW_RIGHT, HID_KEY_ARROW_UP, HID_KEY_BACKSPACE, HID_KEY_D,
     HID_KEY_E, HID_KEY_ENTER, HID_KEY_ESCAPE, HID_KEY_Q, HID_KEY_R, HID_KEY_S, HID_KEY_SHIFT_LEFT,
     HID_KEY_SHIFT_RIGHT, HID_KEY_SPACE, HID_KEY_TAB, HID_KEY_W, HID_KEY_Y, MB,
-    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, Style, Tone, Ui, Variant, WHEEL_UNIT_PIXEL,
-    id, nak_main, read_events, read_input_text,
+    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, SUBPX_PER_UNIT, Style, Tone, Ui, Variant,
+    WHEEL_UNIT_PIXEL, id, nak_main, read_events, read_input_text,
 };
 
 mod libc;
@@ -72,10 +72,9 @@ const CLOCK_BASE_MS: u32 = 1_000;
 const TICS_PER_SECOND: c_int = 35;
 const GS_LEVEL: c_int = 0;
 const MOUSE_TURN_NUMERATOR: c_int = 5;
-// The motion comes in sixteenths of a count, so 4 * 16 keeps the turn of one count of the mouse
-const MOUSE_TURN_DENOMINATOR: c_int = 64;
-const WHEEL_SUBPX_PER_LINE: i32 = 16;
-const WHEEL_SUBPX_PER_NOTCH_PX: i32 = 48 * 16;
+// The motion comes in sixteenths of a count, so 4 sixteenths keep the turn of one count of the mouse
+const MOUSE_TURN_DENOMINATOR: c_int = 4 * SUBPX_PER_UNIT;
+const WHEEL_SUBPX_PER_NOTCH_PX: i32 = 48 * SUBPX_PER_UNIT;
 const MAX_MOUSE_TURN_PER_TIC: c_int = 2048;
 const KEY_RIGHTARROW: u8 = 0xAE; // Right arrow
 const KEY_LEFTARROW: u8 = 0xAC; // Left arrow
@@ -496,7 +495,7 @@ fn read_input(
             let notch_subpx = if wheel.unit == WHEEL_UNIT_PIXEL {
                 WHEEL_SUBPX_PER_NOTCH_PX
             } else {
-                WHEEL_SUBPX_PER_LINE
+                SUBPX_PER_UNIT
             };
             game.wheel.add(wheel.dy_subpx, notch_subpx);
         } else if let Some(text) = event.text_committed()

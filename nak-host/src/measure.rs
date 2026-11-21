@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 
 use crate::atlas::BakedAtlas;
-use crate::input_region::{InputQueue, write_input_region};
+use crate::input_region::{InputQueue, calculate_max_inserted, write_input_region};
 use crate::layout::{ClipRect, LayoutSolver};
 use crate::os::startup::StartupTimer;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
@@ -144,7 +144,7 @@ fn send_text_in_splices(
     text: &str,
 ) {
     let budget = instance.calculate_input_budget();
-    let max_inserted = (budget - size_of::<TextSplice>() as u32) as usize;
+    let max_inserted = calculate_max_inserted(budget);
     let mut input = Vec::new();
     let mut sent = 0;
     loop {

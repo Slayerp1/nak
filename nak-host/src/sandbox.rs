@@ -211,7 +211,8 @@ impl NakInstance {
         self.is_jit_chosen = !self.is_jit_chosen;
     }
 
-    /// Pass 0 of the frame reads the input region with the length the Host wrote, never the length the guest leaves in its `FrameContext`.
+    /// Pass 0 of the frame reads the input region with the length the Host wrote, never the length the guest leaves in
+    /// its `FrameContext`.
     pub fn view(&self) -> GuestArena<'_> {
         self.mem.view(self.host_input_bytes)
     }
@@ -229,7 +230,8 @@ impl NakInstance {
     }
 
     /// The first call runs under `MAX_FIRST_FRAME_INSTRUCTIONS` and every later call under `MAX_FRAME_INSTRUCTIONS`.
-    /// `input` is the input region, which ends at `calculate_arena_end`, at most `calculate_input_budget` bytes and a multiple of `HOST_INPUT_ALIGN`.
+    /// `input` is the input region, which ends at `calculate_arena_end`, at most `calculate_input_budget` bytes and a
+    /// multiple of `HOST_INPUT_ALIGN`.
     pub fn run_render(
         &mut self,
         ctx: FrameContext,
@@ -496,7 +498,8 @@ impl<'a> GuestArena<'a> {
         }
     }
 
-    /// `ElementsRead::Overlap` when `count` elements, the `frame_bytes_used` tail and the input region would overlap in the Frame Arena.
+    /// `ElementsRead::Overlap` when `count` elements, the `frame_bytes_used` tail and the input region would overlap in
+    /// the Frame Arena.
     /// Otherwise loads each element once from the guest, checks its bytes against `check` in the registers that hold it,
     /// stores it into `out` and hands it there to `visitor`, in order.
     pub fn read_elements<V: ElementVisitor>(

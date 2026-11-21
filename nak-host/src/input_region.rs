@@ -46,6 +46,7 @@ impl InputQueue {
             modifiers,
             bytemuck::cast(key),
             String::new(),
+            true,
         );
     }
 
@@ -57,11 +58,7 @@ impl InputQueue {
             return false;
         }
         *word &= !bit;
-        let key = KeyEvent {
-            scancode: scancode.into(),
-            ..KeyEvent::default()
-        };
-        self.push(EVENT_KEY_UP, modifiers, bytemuck::cast(key), String::new());
+        self.push_key_up(scancode, modifiers);
         true
     }
 
@@ -70,11 +67,7 @@ impl InputQueue {
         let held = mem::take(&mut self.scancodes_down);
         for scancode in 0..=u8::MAX {
             if (held[usize::from(scancode / 64)] >> (scancode % 64)) & 1 != 0 {
-                let key = KeyEvent {
-                    scancode: scancode.into(),
-                    ..KeyEvent::default()
-                };
-                self.push(EVENT_KEY_UP, modifiers, bytemuck::cast(key), String::new());
+                self.push_key_up(scancode, modifiers);
             }
         }
         held != [0; 4]
@@ -86,7 +79,7 @@ impl InputQueue {
         if text.is_empty() {
             return false;
         }
-        self.push(EVENT_TEXT_COMMITTED, modifiers, [0; 7], text);
+        self.push(EVENT_TEXT_COMMITTED, modifiers, [0; 7], text, true);
         true
     }
 
@@ -116,19 +109,13 @@ impl InputQueue {
             last.wakes |= wakes;
             return;
         }
-        self.push(
-            EVENT_POINTER,
-            modifiers,
-            bytemuck::cast(pointer),
-            String::new(),
-        );
-        if let Some(last) = self.events.back_mut() {
-            last.wakes = wakes;
-        }
+        let payload = bytemuck::cast(pointer);
+        self.push(EVENT_POINTER, modifiers, payload, String::new(), wakes);
     }
 
     pub fn push_wheel(&mut self, wheel: WheelEvent, modifiers: u16) {
-        self.push(EVENT_WHEEL, modifiers, bytemuck::cast(wheel), String::new());
+        let payload = bytemuck::cast(wheel);
+        self.push(EVENT_WHEEL, modifiers, payload, String::new(), true);
     }
 
     /// Puts the environment ahead of every queued event, for the first frame of a guest.
@@ -155,17 +142,21 @@ impl InputQueue {
         self.events.iter().any(|queued| queued.wakes)
     }
 
-    pub fn get_scancodes_down(&self) -> [u64; 4] {
-        self.scancodes_down
+    fn push_key_up(&mut self, scancode: u8, modifiers: u16) {
+        let key = KeyEvent {
+            scancode: scancode.into(),
+            ..KeyEvent::default()
+        };
+        self.push(
+            EVENT_KEY_UP,
+            modifiers,
+            bytemuck::cast(key),
+            String::new(),
+            true,
+        );
     }
 
-    /// Drops the events and the held keys, for a View that starts another guest.
-    pub fn clear(&mut self) {
-        self.events.clear();
-        self.scancodes_down = [0; 4];
-    }
-
-    fn push(&mut self, kind: u16, modifiers: u16, payload: [u32; 7], text: String) {
+    fn push(&mut self, kind: u16, modifiers: u16, payload: [u32; 7], text: String, wakes: bool) {
         self.events.push_back(QueuedEvent {
             event: InputEvent {
                 kind,
@@ -173,9 +164,14 @@ impl InputQueue {
                 payload,
             },
             text,
-            wakes: true,
+            wakes,
         });
     }
+}
+
+/// The most bytes a splice inserts in one frame with an input region of `budget` bytes.
+pub fn calculate_max_inserted(budget: u32) -> usize {
+    (budget.saturating_sub(SPLICE_BYTES) & !(HOST_INPUT_ALIGN - 1)) as usize
 }
 
 /// Writes the input region of one frame into `out` and points `context` at it. `splice` comes first, then as many queued
@@ -269,7 +265,7 @@ const fn calculate_splice_bytes(inserted_len: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nak_abi::{EVENT_KEY_UP, MOD_SHIFT, POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY};
+    use nak_abi::{MOD_SHIFT, POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY};
 
     const ARENA_END: u32 = 0x0010_0000;
     const BUDGET: u32 = 256;
@@ -313,22 +309,19 @@ mod tests {
         assert!(!queue.release_key(0x04, 0));
         queue.press_key(0x04, 'a'.into(), false, 0);
         queue.press_key(0xE1, 0, false, 0);
-        assert_eq!(
-            queue.get_scancodes_down(),
-            [1 << 4, 0, 0, 1 << (0xE1 - 0xC0)]
-        );
+        assert_eq!(queue.scancodes_down, [1 << 4, 0, 0, 1 << (0xE1 - 0xC0)]);
         assert!(queue.release_key(0x04, 0));
         assert!(!queue.release_key(0x04, 0));
         assert!(queue.release_all_keys(0));
         assert!(!queue.release_all_keys(0));
-        assert_eq!(queue.get_scancodes_down(), [0; 4]);
+        assert_eq!(queue.scancodes_down, [0; 4]);
         let kinds: Vec<_> = queue
             .events
             .iter()
             .map(|queued| queued.event.kind)
             .collect();
         assert_eq!(kinds[2..], [EVENT_KEY_UP, EVENT_KEY_UP]);
-        queue.clear();
+        queue.events.clear();
         queue.push_pointer(PointerEvent::default(), 0, false);
         assert!(!queue.has_waking_events());
     }

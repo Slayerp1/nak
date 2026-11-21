@@ -411,10 +411,13 @@ impl<S: ElementSink> Ui<S> {
         self.text_input(self.style_text_area(id), buffer, placeholder)
     }
 
-    /// Writes a text input over `buffer` with a style from `style_text_field` or `style_text_area`, with `placeholder` shown while the buffer is empty and the field has no focus.
-    /// The edit the user made since the previous `render()` goes into `buffer` first, unless the guest wrote `buffer` earlier in this frame, and a write after the call wins over it.
+    /// Writes a text input over `buffer` with a style from `style_text_field` or `style_text_area`, with `placeholder`
+    /// shown while the buffer is empty and the field has no focus.
+    /// The edit the user made since the previous `render()` goes into `buffer` first, unless the guest wrote `buffer`
+    /// earlier in this frame, and a write after the call wins over it.
     /// The field needs an `id` other than 0 and `DISABLED_ID` that no other field of the frame has. The Host refuses a frame that breaks this, so a text input has no disabled form.
-    /// In a guest `buffer` is a `TextBuffer` of `nak_sdk` inside the `App`. A buffer outside `.data`, `.bss` and the heap fails the frame with `InvalidTextInput`.
+    /// In a guest `buffer` is a `TextBuffer` of `nak_sdk` inside the `App`. A buffer outside `.data`, `.bss` and the
+    /// heap fails the frame with `InvalidTextInput`.
     /// A style without `wrap` keeps the text on one line, and the Host drops the line breaks of its buffer from what it draws.
     /// The `Response` reports the focus of the field, an edit by the user and an Enter since the previous `render()`.
     pub fn text_input(
@@ -429,7 +432,12 @@ impl<S: ElementSink> Ui<S> {
     /// Puts the edit the user made in the field `id` since the previous `render()` into `buffer`, for a guest that reads the
     /// text before it writes the field. The field written later in the frame then leaves `buffer` as this call left it.
     pub fn sync_text(&self, id: u64, buffer: &mut impl TextInputBuffer) {
-        self.apply_text_splice(id, buffer);
+        if id != self.splice_field_id || self.splice_flags & FRAME_INPUT_TEXT_EDITED == 0 {
+            return;
+        }
+        if let Some(input) = self.sink.read_text_splice() {
+            buffer.apply_splice(&input.splice, input.inserted);
+        }
     }
 
     /// Writes a text input that holds a copy of `text` in the frame, for the Host and its sink. A guest writes `text_field`.
@@ -712,7 +720,8 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// A guest asks in every frame it wants the keys and the mouse, and a click inside its View then sends them to it.
-    /// The Host then locks and hides the pointer and sends every key, the text and the mouse motion as events, until Escape is held for 600 ms or the window loses the focus.
+    /// The Host then locks and hides the pointer and sends every key, the text and the mouse motion as events, until
+    /// Escape is held for 600 ms or the window loses the focus.
     pub fn request_capture(&mut self) {
         self.capture_requested = true;
     }
@@ -891,7 +900,7 @@ impl<S: ElementSink> Ui<S> {
         placeholder: &str,
     ) -> Response {
         let mut style = style.into_style(self).text_input_leaf();
-        self.apply_text_splice(style.element.id, buffer);
+        self.sync_text(style.element.id, buffer);
         style.element.text_offset = buffer.address();
         style.element.text_len = buffer.capacity();
         let shows_placeholder = buffer.is_empty() && style.element.id != self.focused_id;
@@ -909,15 +918,6 @@ impl<S: ElementSink> Ui<S> {
             }
         });
         self.respond(id)
-    }
-
-    fn apply_text_splice(&self, id: u64, buffer: &mut impl TextInputBuffer) {
-        if id != self.splice_field_id || self.splice_flags & FRAME_INPUT_TEXT_EDITED == 0 {
-            return;
-        }
-        if let Some(input) = self.sink.read_text_splice() {
-            buffer.apply_splice(&input.splice, input.inserted);
-        }
     }
 
     #[inline]
@@ -997,7 +997,8 @@ impl<S: ElementSink> Ui<S> {
         self.respond_to_press(element.id)
     }
 
-    // @PERF Only a text input takes an edit or an Enter, so the element of every other builder skips the compare with the field of the splice, which cost the dashboard 3 instructions per card
+    // @PERF The element of every builder reads the bits of the splice from `focused_splice_flags`, which `Ui::new` sets
+    // once, because a second compare of the id with the field of the splice here gave the dashboard 6.6 % more instructions
     #[inline]
     fn respond_to_press(&self, id: u64) -> Response {
         let focused = (id != 0) & (id == self.focused_id);
@@ -1723,7 +1724,7 @@ pub struct Response {
     /// The left button pressed the element since the previous `render()`. Elements written before the check in this `render()` were written with the state from before the press.
     /// A guest that changes its state on a click and wants the whole frame to show the change matches `FrameContext::clicked_id` at the top of `render`.
     pub clicked: bool,
-    /// The element is the text input with the focus.
+    /// The element has the focus, a text input or another control the keyboard moved the focus to.
     pub focused: bool,
     /// The user changed the text of this text input since the previous `render()`, also when the focus left it since.
     pub edited: bool,

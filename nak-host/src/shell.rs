@@ -30,17 +30,18 @@ use crate::scroll::{Glide, WheelStep};
 use crate::settings::{CloseLastView, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
 use crate::view::{BarReveal, FrameTimings, Guest, RenderJob, View, calculate_elapsed_us};
-use capture::{
-    Capture, calculate_logical_key, calculate_modifiers, calculate_wheel, find_hid_scancode,
-};
 use devtools::{
     DEVTOOLS_TABS, DevTools, DevToolsTab, ENGINE, InspectedElement, PRESENT_MODE, write_devtools,
     write_inspector_boxes,
+};
+use guest_input::{
+    Capture, calculate_logical_key, calculate_modifiers, calculate_wheel, find_hid_scancode,
 };
 use nak_abi::{
     DISABLED_ID, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED,
     FRAME_INPUT_TEXT_SUBMITTED, FrameContext, GpuPrimitive, POINTER_ACTION_CANCEL,
     POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_KIND_MOUSE, PointerEvent,
+    SUBPX_PER_UNIT,
 };
 use nak_ui::{Style, clicked_item, id, item_id};
 use tab::{MAX_VIEWS, Tab};
@@ -53,8 +54,8 @@ use ui::{
 };
 use workers::RenderWorkers;
 
-mod capture;
 mod devtools;
+mod guest_input;
 mod tab;
 mod ui;
 mod workers;
@@ -85,7 +86,6 @@ const SELECT_VIEW_ID_NAME: &str = "select_view";
 const PREVIOUS_SPLIT: u64 = id("previous_split");
 const OPEN_IN_NEW_TAB: u64 = id("open_in_new_tab");
 const OPEN_IN_NEW_VIEW: u64 = id("open_in_new_view");
-const SUBPX_PER_PX: i32 = 16;
 const EXIT_FRAME: ShellFrame = ShellFrame {
     primitive_count: 0,
     exit_requested: true,
@@ -334,7 +334,7 @@ impl Shell {
 
     pub fn render_opening_frame(&mut self, window_w: u32, window_h: u32) {
         let index = self.get_tab().active_view;
-        if let Some(job) = self.dispatch_view_opening_frame(index, window_w, window_h) {
+        if let Some(job) = self.dispatch_view_opening_frame(index, window_w, window_h, true) {
             let job = self.get_view_mut(index).run_held_job(job);
             self.adopt_view_job(index, job);
         }
@@ -612,8 +612,7 @@ impl Shell {
         window_w: u32,
         window_h: u32,
     ) -> bool {
-        if let Mode::Captured(capture) = &self.mode {
-            let index = capture.view_index;
+        if let Some(index) = self.get_capture().map(|capture| capture.view_index) {
             return self.send_pointer_button(index, button, is_pressed);
         }
         if !is_pressed {
@@ -654,8 +653,7 @@ impl Shell {
         self.clicks = None;
         let was_pressed = self.release_pressed_ids();
         let ended_drag = self.end_drag();
-        let released_keys = self.release_held_keys();
-        self.cancel_pointer_buttons();
+        let released_keys = self.release_guest_input();
         self.release_capture() || ended_drag || was_pressed || released_keys
     }
 
@@ -665,8 +663,7 @@ impl Shell {
 
     // A whole LineDelta inside SWIPE_WINDOW of a fractional one belongs to the same touchpad swipe, because a quick swipe on Windows also sends packets of whole lines
     pub fn scroll(&mut self, delta: MouseScrollDelta, now: Instant) -> bool {
-        if let Mode::Captured(capture) = &self.mode {
-            let index = capture.view_index;
+        if let Some(index) = self.get_capture().map(|capture| capture.view_index) {
             return self.send_wheel(index, delta);
         }
         if self.end_autoscroll() {
@@ -787,7 +784,8 @@ impl Shell {
                 Key::Named(NamedKey::Tab) => {
                     return self.move_keyboard_focus(self.modifiers.shift_key());
                 }
-                // @INVARIANT Enter and Space on a focused control press it ahead of the scroll keys and never reach the guest as keys
+                // @INVARIANT Enter and Space on a focused control press it ahead of the scroll keys and never reach the
+                // guest as keys
                 Key::Named(NamedKey::Enter | NamedKey::Space) if has_keyboard_focus => {
                     return !event.repeat && self.press_keyboard_focus();
                 }
@@ -1027,7 +1025,7 @@ impl Shell {
     }
 
     fn send_view_opening_frame(&mut self, index: usize, window_w: u32, window_h: u32) {
-        if let Some(job) = self.dispatch_view_opening_frame(index, window_w, window_h) {
+        if let Some(job) = self.dispatch_view_opening_frame(index, window_w, window_h, true) {
             self.workers.send_job(job);
             self.awaits_opening_frames = true;
         }
@@ -1038,6 +1036,7 @@ impl Shell {
         index: usize,
         window_w: u32,
         window_h: u32,
+        starts_guest: bool,
     ) -> Option<RenderJob> {
         self.devtools.inspected_element = None;
         if self.get_view(index).is_settings_page() {
@@ -1048,8 +1047,10 @@ impl Shell {
         let view_rect = self.calculate_view_rects()[index];
         let has_pointer = self.find_pointer_view(self.shell_hot_id) == Some(index);
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
-        let environment = self.environment.clone();
-        self.get_view_mut(index).start_guest_input(&environment);
+        if starts_guest {
+            let environment = self.environment.clone();
+            self.get_view_mut(index).start_guest_input(&environment);
+        }
         self.dispatch_view_job(index, context, true)
     }
 
@@ -1182,7 +1183,7 @@ impl Shell {
     fn adopt_view_job(&mut self, index: usize, job: RenderJob) {
         let deadline = self.render_deadline;
         let view = &mut self.tabs[self.active].views[index];
-        let had_unsent_input = view.has_unsent_field_input();
+        let had_unsent_input = view.has_unsent_focus_input();
         let mut timings = FrameTimings::default();
         view.adopt_render(job, deadline, &mut timings);
         self.has_adopted_job = true;
@@ -1195,9 +1196,10 @@ impl Shell {
             && matches!(self.mode, Mode::Idle | Mode::Dragging(_))
             && self.shell_selection.is_none();
         let solver = self.get_view(index).get_solver();
-        let is_in_scope = solver.find_focusable_index(requested_focus).is_some();
-        if requested_focus != 0 && takes_focus && is_in_scope {
-            let solver = self.get_view(index).get_solver();
+        if requested_focus != 0
+            && takes_focus
+            && solver.find_focusable_index(requested_focus).is_some()
+        {
             if solver.find_text_input(requested_focus).is_none() {
                 self.focus_field(index, 0);
                 self.get_view_mut(index).set_keyboard_focus(requested_focus);
@@ -1293,7 +1295,7 @@ impl Shell {
         let needs_capture_exit = view.is_running()
             && view.input.input_flags & FRAME_INPUT_HAS_CAPTURE != 0
             && self.find_view_capture(index).is_none();
-        view.has_unsent_field_input() || needs_capture_exit || view.has_unsent_events()
+        view.has_unsent_focus_input() || needs_capture_exit || view.has_unsent_events()
     }
 
     fn collect_redraw_times(&self) -> impl Iterator<Item = u64> + '_ {
@@ -1462,8 +1464,13 @@ impl Shell {
                 self.wait_for_job_out(index);
                 self.get_view_mut(index).switch_engine();
                 self.devtools.timing_window.forget_last_frame();
-                if self.get_view(index).is_running() {
-                    self.send_view_opening_frame(index, window_w, window_h);
+                // @INVARIANT The guest goes on in the same memory, so its queue, its held keys and its buttons stay
+                if self.get_view(index).is_running()
+                    && let Some(job) =
+                        self.dispatch_view_opening_frame(index, window_w, window_h, false)
+                {
+                    self.workers.send_job(job);
+                    self.awaits_opening_frames = true;
                 }
             }
             DISMISS_OPEN_ERROR => self.get_tab_mut().open_error = None,
@@ -1658,6 +1665,7 @@ impl Shell {
     }
 
     fn reload_view(&mut self, index: usize, window_w: u32, window_h: u32) {
+        self.cancel_pointer_buttons();
         let load_sender = self.load_sender.clone();
         let wake = Arc::clone(&self.wake);
         if self.get_view_mut(index).reload(&load_sender, &wake) {
@@ -1790,7 +1798,7 @@ impl Shell {
             return;
         }
         if matches!(self.mode, Mode::Idle) && self.select_text_to_pointer(None, unit, None) {
-            self.focus_field(self.get_tab().active_view, 0);
+            self.blur_view(self.get_tab().active_view);
         }
         if self.apply_shell_action(shell_hot_id, window_w, window_h) {
             self.input.pending_shell_change = true;
@@ -1801,7 +1809,7 @@ impl Shell {
         let view_index = self.find_pointer_view(0);
         if let Some(index) = view_index {
             self.get_view_mut(index).bar_reveal = BarReveal::None;
-            self.get_view_mut(index).clear_keyboard_focus();
+            self.get_view_mut(index).set_keyboard_focus(0);
             self.clear_text_selections();
             self.activate_view(index);
             if self.get_view(index).wants_capture() {
@@ -1935,7 +1943,7 @@ impl Shell {
         if index != tab.active_view {
             let previous = mem::replace(&mut tab.active_view, index);
             self.close_address_edit();
-            self.focus_field(previous, 0);
+            self.blur_view(previous);
             self.release_held_keys();
         }
     }
@@ -2127,8 +2135,7 @@ impl Shell {
     // @INVARIANT A tab that hides takes its glides to their destinations, so a page never moves by itself when its tab comes back
     fn leave_active_tab(&mut self) {
         self.apply_ime(&Ime::Disabled);
-        self.release_held_keys();
-        self.cancel_pointer_buttons();
+        self.release_guest_input();
         for view in &mut self.get_tab_mut().views {
             view.finish_glides();
         }
@@ -2218,9 +2225,7 @@ impl Shell {
     }
 
     fn focus_address(&mut self) {
-        self.focus_field(self.get_tab().active_view, 0);
-        let index = self.get_tab().active_view;
-        self.get_view_mut(index).clear_keyboard_focus();
+        self.blur_view(self.get_tab().active_view);
         self.release_held_keys();
         if let Some(edit) = self.get_address_edit_mut() {
             edit.select_all();
@@ -2237,6 +2242,19 @@ impl Shell {
         if matches!(self.mode, Mode::EditingAddress { .. }) {
             self.mode = Mode::Idle;
         }
+    }
+
+    // A pane that loses activation, the address bar or a selection of the shell leaves no text field and no control with
+    // the focus behind
+    fn blur_view(&mut self, index: usize) {
+        self.focus_field(index, 0);
+        self.get_view_mut(index).set_keyboard_focus(0);
+    }
+
+    fn release_guest_input(&mut self) -> bool {
+        let released_keys = self.release_held_keys();
+        self.cancel_pointer_buttons();
+        released_keys
     }
 
     fn focus_field(&mut self, index: usize, id: u64) -> bool {
@@ -2319,15 +2337,19 @@ impl Shell {
         true
     }
 
-    // Tab moves over the frame before the job that is out, and with a scope that has nothing to focus it stays where it is and keeps the key
+    // Tab moves over the frame before the job that is out, and with a scope that has nothing to focus it stays where it
+    // is and keeps the key
     fn move_keyboard_focus(&mut self, is_backward: bool) -> bool {
         let index = self.get_tab().active_view;
+        if !self.get_view(index).is_running() {
+            return true;
+        }
         self.wait_for_job_out(index);
         self.flush_field_input(index);
         let view = self.get_view(index);
         let next = view
             .get_solver()
-            .find_next_focus(view.get_focused_id(), is_backward);
+            .find_next_focus(view.focused_id(), is_backward);
         if let Some(id) = next {
             let is_text_input = view.get_solver().find_text_input(id).is_some();
             self.focus_field(index, if is_text_input { id } else { 0 });
@@ -2725,8 +2747,7 @@ impl Shell {
             return false;
         };
         let [mouse_x, mouse_y] = capture.hidden_pointer.map(f64::from);
-        self.release_held_keys();
-        self.cancel_pointer_buttons();
+        self.release_guest_input();
         self.mode = Mode::Idle;
         self.record_pointer(PhysicalPosition::new(mouse_x, mouse_y));
         true
@@ -2860,7 +2881,8 @@ impl Shell {
         }
     }
 
-    // @PERF Outside the capture only a press runs the guest, so a release and a drag reach it with its next render and the Host paints the pressed state alone
+    // @PERF Outside the capture only a press runs the guest, so a release and a drag reach it with its next render and
+    // the Host paints the pressed state alone
     fn send_pointer_event(&mut self, index: usize, action: u8, button: u8, delta: [i32; 2]) {
         let rect = self.calculate_view_rects()[index];
         let capture = self.find_view_capture(index);
@@ -2870,8 +2892,8 @@ impl Shell {
             None => [self.input.mouse_x, self.input.mouse_y],
         };
         let pointer = PointerEvent {
-            x_subpx: (i32::from(x) - rect.min_x) * SUBPX_PER_PX,
-            y_subpx: (i32::from(y) - rect.min_y) * SUBPX_PER_PX,
+            x_subpx: (i32::from(x) - rect.min_x) * SUBPX_PER_UNIT,
+            y_subpx: (i32::from(y) - rect.min_y) * SUBPX_PER_UNIT,
             delta_x: delta[0],
             delta_y: delta[1],
             pointer_kind: POINTER_KIND_MOUSE,
@@ -3019,7 +3041,6 @@ struct HeldJob {
     job: RenderJob,
 }
 
-// A shortcut letter matches the logical key while the layout types ASCII and the physical key only on a layout such as Greek, because KeyCode KeyW sits on the Z of AZERTY
 fn find_pointer_button(button: MouseButton) -> Option<(u8, u8)> {
     let number = match button {
         MouseButton::Left => 1,
@@ -3037,6 +3058,8 @@ fn read_wall_clock_ms() -> u64 {
     since_epoch.map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
+// A shortcut letter matches the logical key while the layout types ASCII and the physical key only on a layout such as
+// Greek, because KeyCode KeyW sits on the Z of AZERTY
 fn is_letter_key(event: &KeyEvent, letter: &str, code: KeyCode) -> bool {
     match &event.logical_key {
         Key::Character(text) if text.is_ascii() => text.eq_ignore_ascii_case(letter),

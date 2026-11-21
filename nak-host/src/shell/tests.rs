@@ -24,7 +24,7 @@ use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences};
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
-use crate::view::SentEvent;
+use crate::view::tests::SentEvent;
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
 use nak_abi::{
     CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED,
@@ -1564,7 +1564,7 @@ fn showcase_fields_hand_every_edit_and_enter_to_the_guest_before_the_focus_moves
     shell.apply_ime(&Ime::Preedit("ά".to_owned(), None));
     buffers.draw(&mut shell);
     assert_eq!(read_view_text(&shell, first), "ά");
-    assert!(!shell.get_view(0).has_unsent_field_input());
+    assert!(!shell.get_view(0).has_unsent_focus_input());
     assert!(shell.find_ime_caret().unwrap().min_x > empty_caret.min_x);
     shell.apply_ime(&Ime::Commit("hé".to_owned()));
     buffers.draw(&mut shell);
@@ -2226,7 +2226,10 @@ fn a_redraw_time_wakes_the_loop_once_at_its_first_millisecond_and_never_while_th
     assert!(!shell.advance_deadlines(later_wake));
 }
 
-// Catches a click that gives the keys to a guest that never asked for them, an entering click that reaches the guest as clicked_id or starts a text selection, a click inside the capture that reaches the guest as clicked_id, keys that reach the pane beside the captured one, a key or a mouse button that never reaches the guest or stays held after its release, and an entry that leaves the guest without the capture bit until a key goes down.
+// Catches a click that gives the keys to a guest that never asked for them, an entering click that reaches the guest as
+// clicked_id or starts a text selection, a click inside the capture that reaches the guest as clicked_id, keys that
+// reach the pane beside the captured one, a key or a mouse button that never reaches the guest or stays held after its
+// release, and an entry that leaves the guest without the capture bit until a key goes down.
 #[test]
 fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_key_and_button_reaches_it() {
     let files = GuestFiles::write("capture_entry", 1);
@@ -2278,7 +2281,9 @@ fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_key_and_button_rea
     );
 }
 
-// Catches a way out of the capture that leaves the keys with the guest or leaves its last keys held in the guest, a file drop that keeps the capture or lands away from its drop point, a short Esc that ends the capture or never reaches the guest, and a press right after the Esc that finds no pointer.
+// Catches a way out of the capture that leaves the keys with the guest or leaves its last keys held in the guest, a
+// file drop that keeps the capture or lands away from its drop point, a short Esc that ends the capture or never
+// reaches the guest, and a press right after the Esc that finds no pointer.
 #[test]
 fn every_way_out_of_the_capture_runs_the_guest_once_more_with_no_button_held() {
     let files = GuestFiles::write("capture_exits", 1);
@@ -2331,7 +2336,9 @@ fn every_way_out_of_the_capture_runs_the_guest_once_more_with_no_button_held() {
     assert_keys_released(&mut shell, &mut buffers);
 }
 
-// Catches a key pressed after the guest dropped the capture that reaches it with the capture bit, because the frame that adopts its late job renders it again before the capture ends, a key that the end of the capture loses, and a guest that drops the capture and asks for no frame, which never sees the capture end or its keys let go.
+// Catches a key pressed after the guest dropped the capture that reaches it with the capture bit, because the frame
+// that adopts its late job renders it again before the capture ends, a key that the end of the capture loses, and a
+// guest that drops the capture and asks for no frame, which never sees the capture end or its keys let go.
 #[test]
 fn a_guest_that_drops_the_capture_gets_one_frame_that_ends_it_with_its_keys_let_go() {
     let files = GuestFiles::write("capture_dropped", 1);
@@ -2390,7 +2397,10 @@ fn presses_and_moves_anywhere_in_the_window_stay_with_the_captured_guest() {
     assert_eq!(shell.shell_hot_id, 0);
 }
 
-// Catches motion that reaches the guest twice or never, a fraction of a sixteenth of a count that is lost, a frame requested for every raw event, motion past the i32 range that wraps, motion that reaches a guest without the capture, a pointer that moves away from the point where it was locked, and an exit that gives back no pointer or one that left the window.
+// Catches motion that reaches the guest twice or never, a fraction of a sixteenth of a count that is lost, a frame
+// requested for every raw event, motion past the i32 range that wraps, motion that reaches a guest without the capture,
+// a pointer that moves away from the point where it was locked, and an exit that gives back no pointer or one that left
+// the window.
 #[test]
 fn the_mouse_motion_reaches_the_captured_guest_once_in_sixteenths_of_a_count() {
     let files = GuestFiles::write("capture_motion", 1);
@@ -2429,7 +2439,8 @@ fn the_mouse_motion_reaches_the_captured_guest_once_in_sixteenths_of_a_count() {
     assert_eq!(read_frame_motion(&shell), [NO_POINTER, NO_POINTER]);
 }
 
-// Catches a turn of the wheel lost or sent twice, a fraction of a line that is lost, a sign that scrolls the wrong way, a touchpad scroll that reaches the guest in lines, and a turn that keeps the frames coming once it was sent.
+// Catches a turn of the wheel lost or sent twice, a fraction of a line that is lost, a sign that scrolls the wrong way,
+// a touchpad scroll that reaches the guest in lines, and a turn that keeps the frames coming once it was sent.
 #[test]
 fn every_turn_of_the_wheel_reaches_the_captured_guest_in_sixteenths_of_its_unit() {
     let files = GuestFiles::write("capture_wheel", 1);
@@ -2450,7 +2461,8 @@ fn every_turn_of_the_wheel_reaches_the_captured_guest_in_sixteenths_of_its_unit(
     assert!(!shell.has_redraw_request());
 }
 
-// Catches typed text cut inside a character, text that waits past the render after it, a key that loses its text or its text that loses the key, and a queue that keeps waking the guest once it is empty.
+// Catches typed text cut inside a character, text that waits past the render after it, a key that loses its text or its
+// text that loses the key, and a queue that keeps waking the guest once it is empty.
 #[test]
 fn typed_text_reaches_a_captured_guest_whole_with_its_key() {
     let files = GuestFiles::write("capture_typed", 1);
@@ -2951,7 +2963,8 @@ fn text_typed_and_an_enter_while_a_job_is_out_reach_the_guest_together() {
     assert_eq!(read_view_text(&shell, SENT), "abc");
 }
 
-// Catches text typed while a job is out that keeps its length when that job moves the field to a smaller buffer, so the next splice reaches past the buffer the guest holds.
+// Catches text typed while a job is out that keeps its length when that job moves the field to a smaller buffer, so the
+// next splice reaches past the buffer the guest holds.
 #[test]
 fn text_typed_while_a_job_shrinks_its_field_is_cut_to_the_new_capacity() {
     let files = GuestFiles::write("shrinking_field", 1);
@@ -3138,6 +3151,122 @@ fn a_paste_past_the_room_of_one_frame_reaches_the_guest_whole_over_several_frame
     assert_eq!(read_view_text(&shell, NOTES), pasted);
 }
 
+// Catches the text typed into a second field while a long paste of the first one still goes to the guest in parts, which
+// the next move of the focus drops, and a field the focus comes back to in the middle of its paste, whose next key makes
+// the splice cut the rest of the paste away.
+#[test]
+fn every_edit_the_focus_leaves_during_a_long_paste_reaches_the_guest() {
+    let budget = (nak_abi::DEFAULT_FRAME_ARENA_SIZE / nak_abi::MAX_HOST_INPUT_DIVISOR) as usize;
+    let pasted = "αβγ 0123456789\n".repeat(budget / 8);
+    let [first, second] = [0, 1].map(|index| item_id(FIELD_ID_NAME, index));
+    let draw_all = |shell: &mut Shell, buffers: &mut FrameBuffers| {
+        for _ in 0..12 {
+            if !shell.has_redraw_request() {
+                break;
+            }
+            buffers.draw(shell);
+        }
+    };
+    let paste_into_notes = |shell: &mut Shell| {
+        assert!(shell.focus_field(0, NOTES));
+        assert!(shell.edit_focused_text(|edit| {
+            edit.paste(&pasted);
+            true
+        }));
+    };
+
+    let files = GuestFiles::write("departed_paste", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "showcase");
+    buffers.draw(&mut shell);
+    paste_into_notes(&mut shell);
+    assert!(shell.focus_field(0, first));
+    assert_eq!(shell.get_view(0).input.departed_edits.len(), 1);
+    shell.apply_ime(&Ime::Commit("ab".to_owned()));
+    assert!(shell.focus_field(0, second));
+    draw_all(&mut shell, &mut buffers);
+    assert_eq!(read_view_text(&shell, first), "ab");
+    assert_eq!(read_view_text(&shell, NOTES), pasted);
+
+    let files = GuestFiles::write("revived_paste", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    buffers.draw(&mut shell);
+    paste_into_notes(&mut shell);
+    assert!(shell.focus_field(0, first));
+    assert!(shell.focus_field(0, NOTES));
+    assert!(shell.get_view(0).input.departed_edits.is_empty());
+    shell.get_view_mut(0).place_field_caret_at_end();
+    shell.apply_ime(&Ime::Commit("Z".to_owned()));
+    draw_all(&mut shell, &mut buffers);
+    assert_eq!(read_view_text(&shell, NOTES), pasted + "Z");
+}
+
+// Catches a control of a page of the Host with the keyboard focus that asks for a frame on every turn of the event loop, as
+// a focus a guest has not seen does.
+#[test]
+fn a_focused_control_of_the_settings_page_asks_for_no_more_frames() {
+    let dir = TempDir::create("shell-settings-focus-idle");
+    let mut shell = Shell::new(View::from_page(HostPage::Settings));
+    shell.set_settings(read_temp_settings(&dir, Settings::default()));
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    assert!(shell.move_keyboard_focus(false));
+    buffers.draw(&mut shell);
+    buffers.draw(&mut shell);
+    assert_ne!(shell.get_view(0).focused_id(), 0);
+    assert!(!shell.has_redraw_request());
+}
+
+// Catches an engine switch that empties the queue of a guest that goes on in the same memory, so a key it holds never goes
+// up, and a reload with a button held that later sends the release to a guest that never saw the press.
+#[test]
+fn an_engine_switch_keeps_the_held_keys_and_a_reload_cancels_the_held_button() {
+    let files = GuestFiles::write("engine_input", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "showcase");
+    buffers.draw(&mut shell);
+    let key = Key::Character("w".into());
+    assert!(shell.send_key_press(0, PhysicalKey::Code(KeyCode::KeyW), &key, Some("w"), false));
+    shell.apply_shell_action(ENGINE, 1280, 800);
+    shell.wait_for_job_out(0);
+    buffers.draw(&mut shell);
+    assert_ne!(
+        shell.get_view(0).read_guest_frame_context().scancodes_down,
+        [0; 4]
+    );
+
+    let rect = shell.calculate_view_rects()[0];
+    let [x, y] = [rect.min_x + 40, rect.min_y + 200].map(f64::from);
+    shell.record_pointer(PhysicalPosition::new(x, y));
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    assert_eq!(shell.input.pointer_guest_view, Some(0));
+    shell.reload_view(0, 1280, 800);
+    assert_eq!(shell.input.pointer_guest_view, None);
+}
+
+// Catches a pane that loses the activation and keeps the keyboard focus and the ring of a control, so its guest still reads
+// that control as `focused_id` while Enter goes to the other pane.
+#[test]
+fn a_pane_that_loses_the_activation_loses_its_keyboard_focus() {
+    let files = GuestFiles::write("blur_pane", 2);
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
+    for path in &files.paths {
+        fs::write(path, &packed.image).unwrap();
+    }
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_two_guests(&files);
+    buffers.draw(&mut shell);
+    let active = shell.get_tab().active_view;
+    assert!(shell.move_keyboard_focus(false));
+    assert_ne!(shell.get_view(active).input.focus_ring_id, 0);
+    shell.activate_view(1 - active);
+    let view = shell.get_view(active);
+    assert_eq!([view.focused_id(), view.input.focus_ring_id], [0, 0]);
+}
+
 // Catches a first Tab with no focus that finds nothing or skips the buttons of a guest, a focus above the part of the page in
 // sight that the page does not scroll to, an Enter or a Space on a focused button that presses nothing, a focus that stays on
 // a button behind a modal the guest opened, a Tab that leaves the modal, a ring that is not drawn or stays drawn, and a press
@@ -3149,14 +3278,14 @@ fn tab_walks_the_controls_of_a_guest_and_enter_or_space_presses_the_one_with_foc
     let mut shell = open_workspace_guest(&files, "showcase");
     buffers.draw(&mut shell);
     assert!(shell.move_keyboard_focus(false));
-    let first = shell.get_view(0).get_focused_id();
+    let first = shell.get_view(0).focused_id();
     let solver = shell.get_view(0).get_solver();
     assert_eq!(Some(first), solver.find_next_focus(0, false));
     assert!(shell.get_view(0).input.field_edit.is_none());
 
     let max_scroll_y = shell.get_view(0).calculate_max_scroll_y();
     assert!(max_scroll_y > 0);
-    shell.get_view_mut(0).clear_keyboard_focus();
+    shell.get_view_mut(0).set_keyboard_focus(0);
     shell.get_view_mut(0).input.scroll_y = max_scroll_y;
     buffers.draw(&mut shell);
     assert!(shell.move_keyboard_focus(false));
@@ -3174,7 +3303,7 @@ fn tab_walks_the_controls_of_a_guest_and_enter_or_space_presses_the_one_with_foc
         buffers.draw(&mut shell);
     }
     let with_ring = buffers.draw(&mut shell).primitive_count;
-    shell.get_view_mut(0).clear_keyboard_focus();
+    shell.get_view_mut(0).set_keyboard_focus(0);
     assert_eq!(buffers.draw(&mut shell).primitive_count + 1, with_ring);
     shell.get_view_mut(0).show_keyboard_focus(OPEN_MODAL);
     assert!(shell.press_keyboard_focus());
@@ -3182,11 +3311,11 @@ fn tab_walks_the_controls_of_a_guest_and_enter_or_space_presses_the_one_with_foc
     buffers.draw(&mut shell);
     assert_eq!(read_frame_clicked_id(&shell), OPEN_MODAL);
     let view = shell.get_view(0);
-    assert_eq!([view.get_focused_id(), view.input.focus_ring_id], [0, 0]);
+    assert_eq!([view.focused_id(), view.input.focus_ring_id], [0, 0]);
     let mut stops = Vec::new();
     for _ in 0..3 {
         shell.move_keyboard_focus(false);
-        stops.push(shell.get_view(0).get_focused_id());
+        stops.push(shell.get_view(0).focused_id());
     }
     assert_eq!(stops, [CLOSE_MODAL, CLOSE_MODAL, CLOSE_MODAL]);
     assert!(shell.press_keyboard_focus());

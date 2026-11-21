@@ -448,7 +448,8 @@ pub struct CaretTarget {
     pub x: i32,
 }
 
-/// A text input of the last Pass 0, with the length its guest buffer held before Pass 0 dropped the line breaks of a field of one line, its capacity in bytes, and whether it holds many lines.
+/// A text input of the last Pass 0, with the length its guest buffer held before Pass 0 dropped the line breaks of a
+/// field of one line, its capacity in bytes, and whether it holds many lines.
 #[rustfmt::skip]
 #[derive(Copy, Clone)]
 pub struct TextInput {
@@ -521,7 +522,8 @@ impl CapturedFrame {
     ) -> Result<(), LayoutError> {
         self.text_inputs.clear();
         let ctx = arena.read_frame_context();
-        // @SECURITY A reserved output bit or field fails the frame, so a guest built for a later Host never runs here with a part of its output dropped
+        // @SECURITY A reserved output bit or field fails the frame, so a guest built for a later Host never runs here
+        // with a part of its output dropped
         let has_reserved_output = (ctx.output_flags & !FRAME_OUTPUT_ACTIVE_BITS) != 0
             || (ctx.sqe_offset | ctx.sqe_count | ctx.reserved_out0) != 0
             || (ctx.title_offset | ctx.title_len) != 0
@@ -757,7 +759,8 @@ impl LayoutSolver {
             .find(|input| input.id == id)
     }
 
-    /// The elements the keyboard focus moves over, the subtree of the last element with `A11Y_MODAL` when one is open and the whole frame otherwise.
+    /// The elements the keyboard focus moves over, the subtree of the last element with `A11Y_MODAL` when one is open
+    /// and the whole frame otherwise.
     pub fn find_focus_scope(&self) -> Range<usize> {
         let elements = self.frame.elements();
         let Some(modal) = elements
@@ -766,14 +769,17 @@ impl LayoutSolver {
         else {
             return 0..elements.len();
         };
-        // @INVARIANT Elements come in tree order, so the subtree of the modal ends at the first later element whose parent comes before it
+        // @INVARIANT Elements come in tree order, so the subtree of the modal ends at the first later element whose
+        // parent comes before it
         let end = (modal + 1..elements.len())
             .find(|&index| (elements[index].parent_idx as usize) < modal)
             .unwrap_or(elements.len());
         modal..end
     }
 
-    /// The element `Tab` or `Shift+Tab` moves the focus to from `focused_id`, inside the focus scope and with one stop for each id, the first or the last one when `focused_id` is 0 or outside the scope, and `None` when the scope has none.
+    /// The element `Tab` or `Shift+Tab` moves the focus to from `focused_id`, inside the focus scope and with one stop
+    /// for each id, the first or the last one when `focused_id` is 0 or outside the scope, and `None` when the scope
+    /// has none.
     pub fn find_next_focus(&self, focused_id: u64, is_backward: bool) -> Option<u64> {
         let elements = self.frame.elements();
         let mut seen = HashSet::new();
@@ -803,16 +809,49 @@ impl LayoutSolver {
     }
 
     /// The focus ring around the element `index` of the last solve, outside its box with a gap and following its corners, or
-    /// `None` when the element was not solved or the ring lies outside `view_rect`.
+    /// `None` when the element was not solved or is clipped out of sight.
     pub fn build_focus_ring(&self, index: usize, view_rect: ClipRect) -> Option<GpuPrimitive> {
         if index >= self.solved_node_count {
             return None;
         }
-        let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[index];
+        let LayoutNodeScratch {
+            x,
+            y,
+            w,
+            h,
+            clip_rect,
+            ..
+        } = self.scratch[index];
         let reach = FOCUS_RING_GAP_PX + i32::from(FOCUS_RING_WIDTH);
         let [ring_x, ring_y, ring_w, ring_h] = [x - reach, y - reach, w + 2 * reach, h + 2 * reach];
         let ring_rect = ClipRect::from_rect(ring_x, ring_y, ring_w, ring_h);
-        if ring_rect.intersect(view_rect).is_empty() {
+        // @INVARIANT An edge of the box an ancestor cut clips the ring there, and every other edge lets the ring reach past
+        // the box, so a button in a row as tall as itself keeps all four sides and a card under the edge of a scroll keeps none
+        // past that edge
+        let ring_clip = ClipRect {
+            min_x: if clip_rect.min_x > x {
+                clip_rect.min_x
+            } else {
+                ring_rect.min_x
+            },
+            min_y: if clip_rect.min_y > y {
+                clip_rect.min_y
+            } else {
+                ring_rect.min_y
+            },
+            max_x: if clip_rect.max_x < x + w {
+                clip_rect.max_x
+            } else {
+                ring_rect.max_x
+            },
+            max_y: if clip_rect.max_y < y + h {
+                clip_rect.max_y
+            } else {
+                ring_rect.max_y
+            },
+        }
+        .intersect(view_rect);
+        if clip_rect.is_empty() || ring_rect.intersect(ring_clip).is_empty() {
             return None;
         }
         let ring = UiElement {
@@ -828,7 +867,7 @@ impl LayoutSolver {
             ring_y,
             ring_w,
             ring_h,
-            view_rect,
+            ring_clip,
             PRIM_KIND_BOX,
         ))
     }
@@ -845,11 +884,11 @@ impl LayoutSolver {
         {
             return &composed.text;
         }
-        self.get_frame_text(i)
+        self.frame_text(i)
     }
 
     /// The text Pass 0 copied for the element `i`, with no IME preedit composed into it.
-    pub fn get_frame_text(&self, i: usize) -> &str {
+    pub fn frame_text(&self, i: usize) -> &str {
         let elem = &self.frame.elements()[i];
         if elem.text_len == 0 || is_pixels(elem.layout_flags) {
             return "";
@@ -3620,7 +3659,6 @@ const fn is_overlay(flags: u32) -> bool {
     (flags & OVERLAY) != 0
 }
 
-#[inline(always)]
 // A text input takes the focus with any role, as a press on it gives it the focus
 fn is_focusable(elem: &UiElement) -> bool {
     elem.id != 0
@@ -3629,6 +3667,7 @@ fn is_focusable(elem: &UiElement) -> bool {
         && (FOCUSABLE_ROLES.contains(&elem.role) || is_text_input(elem.layout_flags))
 }
 
+#[inline(always)]
 const fn is_text_input(flags: u32) -> bool {
     (flags & TEXT_INPUT_LEAF) != 0
 }

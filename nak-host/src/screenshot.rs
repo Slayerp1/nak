@@ -9,6 +9,7 @@ use png::{BitDepth, ColorType, Encoder, EncodingError};
 
 use crate::atlas::Atlas;
 use crate::fetch::{LoadPayload, LoadResult};
+use crate::input_region::HostEnvironment;
 use crate::layout::ClipRect;
 use crate::renderer::{FrameSlot, VulkanBase};
 use crate::settings::SettingsState;
@@ -70,6 +71,8 @@ pub fn write_screenshot(
         ..FrameContext::default()
     };
     let mut timings = FrameTimings::default();
+    // @INVARIANT A screenshot gets the environment of no user, so the same page gives the same picture on every machine
+    view.start_guest_input(&HostEnvironment::default());
     if let Some(job) = view.dispatch_render(context, true, settings, &mut timings) {
         let job = view.run_held_job(job);
         view.adopt_render(job, None, &mut timings);

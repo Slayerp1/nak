@@ -16,7 +16,7 @@ const HOVERED_LABEL: &str = "pointer on the input line";
 const NOT_HOVERED_LABEL: &str = "pointer off the input line";
 const TYPED_BYTES: usize = 64;
 #[rustfmt::skip]
-const KEYS: [Key; 17] = [
+const KEYS: [Key; 18] = [
     Key::new(HID_KEY_W,           "W"),
     Key::new(HID_KEY_A,           "A"),
     Key::new(HID_KEY_S,           "S"),
@@ -34,15 +34,15 @@ const KEYS: [Key; 17] = [
     Key::new(HID_KEY_ESCAPE,      "Esc"),
     Key::new(HID_KEY_TAB,         "Tab"),
     Key::new(HID_KEY_Y,           "Y"),
+    Key::new(HID_KEY_BACKSPACE,   "Backspace"),
 ];
-const BACKSPACE: Key = Key::new(HID_KEY_BACKSPACE, "Backspace");
 #[rustfmt::skip]
 const BUTTONS: [MouseButton; 2] = [
     MouseButton::new(POINTER_BUTTON_PRIMARY,   "Left click"),
     MouseButton::new(POINTER_BUTTON_SECONDARY, "Right click"),
 ];
 
-struct Keys {
+struct App {
     buttons: u8,
     motion: [i32; 2],
     wheel: i32,
@@ -71,9 +71,9 @@ impl MouseButton {
     }
 }
 
-fn render(ui: &mut Ui, frame: &FrameContext, keys: &mut Keys) {
+fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
     ui.request_capture();
-    read_input(frame, keys);
+    read_input(frame, app);
     let theme = ui.theme;
     let page = Style::new()
         .col()
@@ -91,11 +91,11 @@ fn render(ui: &mut Ui, frame: &FrameContext, keys: &mut Keys) {
             .text_color(theme.text_muted);
         ui.text(hint, HINT);
         ui.container(Style::new().row().wrap().expand_w().gap(8), |ui| {
-            for key in KEYS.iter().chain([&BACKSPACE]) {
+            for key in &KEYS {
                 ui.badge(key.label, pick_tone(frame.is_scancode_down(key.scancode)));
             }
             for button in &BUTTONS {
-                ui.badge(button.label, pick_tone(keys.buttons & button.bit != 0));
+                ui.badge(button.label, pick_tone(app.buttons & button.bit != 0));
             }
         });
         let input_line = Style::new().id(INPUT_LINE).font(16).text_color(theme.text);
@@ -103,7 +103,7 @@ fn render(ui: &mut Ui, frame: &FrameContext, keys: &mut Keys) {
             input_line,
             format_args!(
                 "input_flags {:#010x} scancodes {:#018x} {:#018x} buttons {:#04x}",
-                frame.input_flags, frame.scancodes_down[0], frame.scancodes_down[1], keys.buttons
+                frame.input_flags, frame.scancodes_down[0], frame.scancodes_down[1], app.buttons
             ),
         );
         let line = Style::new().font(16).text_color(theme.text);
@@ -111,10 +111,10 @@ fn render(ui: &mut Ui, frame: &FrameContext, keys: &mut Keys) {
             line,
             format_args!(
                 "mouse_x {} mouse_y {} motion {} {} wheel {}",
-                frame.mouse_x, frame.mouse_y, keys.motion[0], keys.motion[1], keys.wheel
+                frame.mouse_x, frame.mouse_y, app.motion[0], app.motion[1], app.wheel
             ),
         );
-        ui.text(line, ("typed ", keys.typed.as_str()));
+        ui.text(line, ("typed ", app.typed.as_str()));
         let hover = if ui.is_hovered(INPUT_LINE) {
             HOVERED_LABEL
         } else {
@@ -124,16 +124,16 @@ fn render(ui: &mut Ui, frame: &FrameContext, keys: &mut Keys) {
     });
 }
 
-fn read_input(frame: &FrameContext, keys: &mut Keys) {
+fn read_input(frame: &FrameContext, app: &mut App) {
     for event in read_events(frame) {
         if let Some(pointer) = event.pointer() {
-            keys.buttons = pointer.buttons;
-            keys.motion[0] = keys.motion[0].wrapping_add(pointer.delta_x);
-            keys.motion[1] = keys.motion[1].wrapping_add(pointer.delta_y);
+            app.buttons = pointer.buttons;
+            app.motion[0] = app.motion[0].wrapping_add(pointer.delta_x);
+            app.motion[1] = app.motion[1].wrapping_add(pointer.delta_y);
         } else if let Some(wheel) = event.wheel() {
-            keys.wheel = keys.wheel.wrapping_add(wheel.dy_subpx);
+            app.wheel = app.wheel.wrapping_add(wheel.dy_subpx);
         } else if let Some(text) = event.text_committed() {
-            keys.typed
+            app.typed
                 .set(read_input_text(frame, text.text_offset, text.text_len));
         }
     }
@@ -149,7 +149,7 @@ fn pick_tone(is_held: bool) -> Tone {
 
 nak_main!(
     render,
-    state: Keys = Keys {
+    state: App = App {
         buttons: 0,
         motion: [0; 2],
         wheel: 0,

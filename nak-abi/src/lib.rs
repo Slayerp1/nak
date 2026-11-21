@@ -211,6 +211,9 @@ pub const POINTER_ACTION_UP: u8 = 2;
 pub const POINTER_ACTION_ENTER: u8 = 3;
 pub const POINTER_ACTION_LEAVE: u8 = 4;
 pub const POINTER_ACTION_CANCEL: u8 = 5;
+/// The sixteenths of a logical pixel, of a count of the mouse and of a `WHEEL_UNIT_*` that `PointerEvent` and `WheelEvent`
+/// carry their positions, motion and scrolls in.
+pub const SUBPX_PER_UNIT: i32 = 16;
 /// The `WheelEvent::unit` values.
 pub const WHEEL_UNIT_PIXEL: u8 = 0;
 pub const WHEEL_UNIT_LINE: u8 = 1;
@@ -1007,21 +1010,24 @@ impl SectionLayout {
     }
 }
 
-/// Shared 256-byte header at the start of the Ephemeral Frame Arena (`frame_arena_offset`, passed in `a0`), in four cache lines.
-/// The Host writes lines 0, 1 and 3 before `render()` and the guest writes line 2. Pass 0 refuses a frame that sets a reserved
-/// output bit or a reserved output field, and the reserved input fields reach the guest as 0.
-/// A guest on `nak-sdk` reads the input fields from the `&FrameContext` its `render` gets, and `Ui` writes the output fields when `render` returns.
+/// Shared 256-byte header at the start of the Ephemeral Frame Arena (`frame_arena_offset`, passed in `a0`), in four
+/// cache lines. The Host writes lines 0, 1 and 3 before `render()` and the guest writes line 2. Pass 0 refuses a frame
+/// that sets a reserved output bit or a reserved output field, and the reserved input fields reach the guest as 0.
+/// A guest on `nak-sdk` reads the input fields from the `&FrameContext` its `render` gets, and `Ui` writes the output
+/// fields when `render` returns.
 ///
-/// The Host calls `render()` for the first frame, on a press in the View, on a redraw request, on a change of the field with focus,
-/// an edit or an Enter in that field, on a key or text the active View receives, and on a change of the hover when the last frame
-/// set `FRAME_OUTPUT_HOVER_WAKE`. In the View with the capture it also calls it when the capture starts or ends, the mouse moves or
-/// the wheel turns.
-/// Window resizes, page wheel scrolling, and pointer moves outside capture do not run guest code, so a guest writes all of its content in every frame and leaves sizes to the Host.
+/// The Host calls `render()` for the first frame, on a press in the View, on a redraw request, on a change of the
+/// element with focus, an edit or an Enter in a field, on a key or text the active View receives, and on a change of the
+/// hover when the last frame set `FRAME_OUTPUT_HOVER_WAKE`. In the View with the capture it also calls it when the
+/// capture starts or ends, the mouse moves or the wheel turns, and outside the capture on a turn of the wheel over a page
+/// that cannot scroll. Window resizes, page wheel scrolling, and pointer moves outside capture do not run guest code, so
+/// a guest writes all of its content in every frame and leaves sizes to the Host.
 ///
-/// The input region is the last `host_input_bytes` bytes of the Frame Arena, `input_base = frame_arena_offset + frame_arena_size -
-/// host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes when `FRAME_INPUT_TEXT_EDITED` or
-/// `FRAME_INPUT_TEXT_SUBMITTED` is set (always at `input_base`), the `InputEvent` array at `events_offset`, and the texts the
-/// events point at. Every `*_offset` of the input region is a guest address, 0 when its length or count is 0.
+/// The input region is the last `host_input_bytes` bytes of the Frame Arena, `input_base = frame_arena_offset +
+/// frame_arena_size - host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes
+/// when `FRAME_INPUT_TEXT_EDITED` or `FRAME_INPUT_TEXT_SUBMITTED` is set (always at `input_base`), the `InputEvent`
+/// array at `events_offset`, and the texts the events point at. Every `*_offset` of the input region is a guest
+/// address, 0 when its length or count is 0.
 // @PERF align(64) puts each line on one L1 cache line, so a guest that reads line 0 and writes line 2 touches two lines, and align(256) would also realign the Host stack where run_render takes the struct by value
 // @INVARIANT Integer-only fields so rv32im guests never require hardware FPU instructions or soft-float routines
 #[rustfmt::skip]
@@ -1032,11 +1038,12 @@ pub struct FrameContext {
     pub viewport_w         : u16,
     /// Like `viewport_w`, the height.
     pub viewport_h         : u16,
-    /// The logical pixels per thousand device pixels, `DEFAULT_SCALE_PERMILLE`.
+    /// The device pixels per logical pixel, in thousandths, `DEFAULT_SCALE_PERMILLE`.
     pub scale_permille     : u16,
     /// The `MOD_*` keys held when the Host built this frame.
     pub modifiers          : u16,
-    /// The pointer relative to the View, or -1 outside it. With `FRAME_INPUT_HAS_CAPTURE` set, the point where the pointer was locked.
+    /// The pointer relative to the View, or -1 outside it. With `FRAME_INPUT_HAS_CAPTURE` set, the point where the
+    /// pointer was locked.
     pub mouse_x            : i16,
     /// Like `mouse_x`, on the vertical axis.
     pub mouse_y            : i16,
@@ -1093,13 +1100,16 @@ pub struct FrameContext {
     pub redraw_at_us       : u64,
     /// Reserved for a wake of a hidden View, 0.
     pub wake_at_us         : u64,
-    /// The id of an element of this frame that takes the focus and asks for it, or 0. The Host moves the focus to it in the active View when neither the address bar nor the capture holds the keys, and refuses an element behind an open `A11Y_MODAL`.
+    /// The id of an element of this frame that takes the focus and asks for it, or 0. The Host moves the focus to it in
+    /// the active View when neither the address bar nor the capture holds the keys, and refuses an element behind an
+    /// open `A11Y_MODAL`.
     pub requested_focus_id : u64,
     /// Reserved for the title of the View, 0.
     pub title_offset       : u32,
     /// Reserved, 0.
     pub title_len          : u32,
-    /// One bit for each `HID_KEY_*` scancode held while this View receives the keys, scancode `n` at bit `n % 64` of word `n / 64`.
+    /// One bit for each `HID_KEY_*` scancode held while this View receives the keys, scancode `n` at bit `n % 64` of
+    /// word `n / 64`.
     pub scancodes_down     : [u64; 4],
     /// Reserved for completions of the Host, 0.
     pub cqe_offset         : u32,
@@ -1147,7 +1157,8 @@ pub struct TextSplice {
     pub inserted_len : u32,
 }
 
-/// One event of the input region, an `EVENT_*` kind, the `MOD_*` keys held and 28 bytes of payload read with the method of the kind.
+/// One event of the input region, an `EVENT_*` kind, the `MOD_*` keys held and 28 bytes of payload read with the method
+/// of the kind.
 /// A guest skips a kind it does not know.
 #[repr(C, align(4))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -1214,9 +1225,9 @@ pub struct TextCommittedEvent {
     pub reserved: [u32; 5],
 }
 
-/// The payload of `EVENT_POINTER`. Positions and motion are in sixteenths: `x_subpx` and `y_subpx` of a logical pixel of the View,
-/// the point where the pointer was locked under the capture. Under the capture `delta_x` and `delta_y` hold the motion in
-/// sixteenths of a count of the mouse, with no DPI and no acceleration, and they are 0 outside it.
+/// The payload of `EVENT_POINTER`. `x_subpx` and `y_subpx` are in sixteenths of a logical pixel of the View, at the point
+/// where the pointer was locked under the capture. Under the capture `delta_x` and `delta_y` hold the motion in sixteenths
+/// of a count of the mouse, with no DPI and no acceleration, and they are 0 outside it.
 #[rustfmt::skip]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -1253,7 +1264,8 @@ pub struct WheelEvent {
     pub reserved  : [u32; 4],
 }
 
-/// The payload of `EVENT_ENVIRONMENT`, with the BCP 47 locale of the user at the guest address `locale_offset` in the input region.
+/// The payload of `EVENT_ENVIRONMENT`, with the BCP 47 locale of the user at the guest address `locale_offset` in the
+/// input region.
 #[rustfmt::skip]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -1423,7 +1435,8 @@ const _: () = {
     assert!(offset_of!(NakManifestSection, description) == 164);
     assert!(SIGNED_PREFIX_SIZE == 135);
 
-    // 3. FrameContext is four L1 cache lines at frame_arena_offset (passed in a0), input in lines 0, 1 and 3 and output in line 2, every offset inside the 12-bit lw immediate
+    // 3. FrameContext is four L1 cache lines at frame_arena_offset (passed in a0), input in lines 0, 1 and 3 and output
+    // in line 2, every offset inside the 12-bit lw immediate
     assert!(size_of::<FrameContext>() == 4 * CPU_CACHE_LINE_SIZE);
     assert!(align_of::<FrameContext>() == CPU_CACHE_LINE_SIZE);
     assert!(FRAME_CONTEXT_SIZE as usize == size_of::<FrameContext>());

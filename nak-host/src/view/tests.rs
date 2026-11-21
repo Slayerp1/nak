@@ -49,6 +49,18 @@ const MARK_DEADLINE: Duration = Duration::from_millis(1);
 const SPLICE_FIELD: u64 = 7;
 const SPLICE_CAPACITY: usize = 32;
 
+/// An event of the input region of the last frame of a guest with the text it points at, as a test reads it back.
+pub(crate) struct SentEvent {
+    pub(crate) event: nak_abi::InputEvent,
+    pub(crate) text: String,
+}
+
+/// The `TextSplice` of the input region of the last frame of a guest with the text it inserts, as a test reads it back.
+pub(crate) struct SentSplice {
+    pub(crate) splice: TextSplice,
+    pub(crate) inserted: String,
+}
+
 impl View {
     pub(crate) fn rewind_solve_cache_to_first_idle_frame(&mut self) {
         self.solve_cache.idle_frames = 1;
@@ -90,8 +102,8 @@ impl View {
     pub(crate) fn read_guest_splice(&self) -> Option<SentSplice> {
         let arena = self.get_guest_instance().view();
         let context = arena.read_frame_context();
-        let submitted = nak_abi::FRAME_INPUT_TEXT_EDITED | nak_abi::FRAME_INPUT_TEXT_SUBMITTED;
-        if context.input_flags & submitted == 0 {
+        let splice_flags = nak_abi::FRAME_INPUT_TEXT_EDITED | nak_abi::FRAME_INPUT_TEXT_SUBMITTED;
+        if context.input_flags & splice_flags == 0 {
             return None;
         }
         let input_base = context.calculate_input_base();
@@ -745,9 +757,9 @@ fn the_splice_of_an_edit_starts_and_ends_on_character_boundaries_and_goes_in_par
     assert_eq!((row, inserted.as_str()), ([3, 0, 3], "abc"));
     let (row, inserted, mut edit) = build("x", "xαβγ", LAYOUT_TEXT_WRAP, 3);
     assert_eq!((row, inserted.as_str()), ([1, 1, 0], "α"));
-    assert!(!edit.has_guest_written("xα"));
+    assert!(!edit.take_guest_write("xα"));
     edit.expected_text = Some("xα".to_owned());
-    assert!(edit.has_guest_written("y"));
+    assert!(edit.take_guest_write("y"));
 }
 
 // Catches a page of the Host built again that keeps the ring on the index of the element before the build.
@@ -766,6 +778,30 @@ fn a_page_built_again_keeps_the_ring_on_its_element() {
         view.get_solver().find_focusable_index(first)
     );
     assert!(view.focus_ring_index.is_some());
+}
+
+// Catches a guest that stops running and keeps the keyboard focus and the ring of a control in its frozen frame, and a
+// failed reload that keeps drawing the ring around an element of the guest it dropped.
+#[test]
+fn a_view_that_stops_running_or_fails_its_reload_loses_the_ring() {
+    let mut view = open_showcase("stopped-ring");
+    let mut timings = FrameTimings::default();
+    view.render(FrameContext::default(), &mut timings);
+    let first = view.get_solver().find_next_focus(0, false).unwrap();
+    view.show_keyboard_focus(first);
+    view.state = ViewState::Throttled;
+    view.sync_keyboard_focus();
+    assert_eq!([view.focused_id(), view.input.focus_ring_id], [0, 0]);
+
+    let mut view = open_showcase("failed-reload-ring");
+    view.render(FrameContext::default(), &mut timings);
+    view.show_keyboard_focus(first);
+    assert!(view.focus_ring_index.is_some());
+    let path = env::temp_dir().join(format!("failed-reload-ring-{}.nak", process::id()));
+    fs::write(&path, b"not a nak").unwrap();
+    assert!(!view.reload_file(&path));
+    fs::remove_file(&path).unwrap();
+    assert_eq!(view.focus_ring_index, None);
 }
 
 fn open_showcase(name: &str) -> View {

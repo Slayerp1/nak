@@ -116,8 +116,10 @@ static FONT_BYTES: [OnceLock<Box<[u8]>>; FONT_FILE_COUNT] =
     [const { OnceLock::new() }; FONT_FILE_COUNT];
 // @SECURITY A block of the advances of a face in font units holds values only when the face maps a codepoint of it, so a
 // guest that measures every codepoint in every face and size measures each block once and keeps only the mapped ones
-static FACE_ADVANCES: [[OnceLock<FaceUnits>; BLOCK_COUNT]; FACE_COUNT] =
-    [const { [const { OnceLock::new() }; BLOCK_COUNT] }; FACE_COUNT];
+// @PERF A face takes its blocks on its first use, because an array of every block in the `static` sat in `.data` and made
+// `nak.exe` 1.1 MB larger
+static FACE_ADVANCES: [OnceLock<Box<[OnceLock<FaceUnits>]>>; FACE_COUNT] =
+    [const { OnceLock::new() }; FACE_COUNT];
 
 /// The fonts of the Host, which every solve of the Shell, of its Views and of `--screenshot` draws with.
 pub type HostFonts = Fonts<TextMetrics, GlyphCache>;
@@ -692,8 +694,9 @@ fn calculate_new_table_bytes(
 
 #[inline]
 fn find_face_units(font_size: u16, codepoint: u32) -> &'static FaceUnits {
-    let block = (codepoint >> BLOCK_SHIFT) as usize;
-    FACE_ADVANCES[find_face_index(font_size)][block]
+    let blocks = FACE_ADVANCES[find_face_index(font_size)]
+        .get_or_init(|| (0..BLOCK_COUNT).map(|_| OnceLock::new()).collect());
+    blocks[(codepoint >> BLOCK_SHIFT) as usize]
         .get_or_init(|| measure_face_units(font_size, codepoint & !(BLOCK_CODEPOINTS as u32 - 1)))
 }
 
@@ -1029,7 +1032,8 @@ mod tests {
         for face_bits in (0..FACE_COUNT as u16).map(|face| face << FACE_SHIFT) {
             let size = metrics.find_size(face_bits | 16);
             assert_eq!(size.measure_advance_26_6('\u{10FFFF}'), size.notdef);
-            let block = &FACE_ADVANCES[find_face_index(face_bits)][0x10FFFF >> BLOCK_SHIFT];
+            let block =
+                &FACE_ADVANCES[find_face_index(face_bits)].get().unwrap()[0x10FFFF >> BLOCK_SHIFT];
             assert_eq!(block.get(), Some(&None));
         }
     }

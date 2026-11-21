@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use nak_sdk::{DISABLED_ID, FrameContext, ICON_MINUS, ICON_PLUS, Style, Ui, Variant, id, nak_main};
+use nak_sdk::{DISABLED_ID, Frame, ICON_MINUS, ICON_PLUS, Style, Ui, Variant, id, nak_main};
 
 const MINUS: u64 = id("minus");
 const PLUS: u64 = id("plus");
@@ -12,7 +12,7 @@ struct App {
     presses: u32,
 }
 
-fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
+fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     match frame.clicked_id {
         MINUS => app.count -= 1,
         PLUS => app.count += 1,

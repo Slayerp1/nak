@@ -40,7 +40,7 @@ nak-sdk = { path = "../../nak-sdk" }
 
 [`guests/.cargo/config.toml`](.cargo/config.toml) sets the target and the linker script `link.x` of `nak-sdk`. A guest outside `guests/` needs a copy of that file in its `.cargo/` folder.
 
-`src/main.rs` starts with `#![no_std]` and `#![no_main]`. A guest with no state defines `fn render(ui: &mut Ui, frame: &FrameContext)` and ends with `nak_main!(render);`.
+`src/main.rs` starts with `#![no_std]` and `#![no_main]`. A guest with no state defines `fn render(ui: &mut Ui, frame: &Frame)` and ends with `nak_main!(render);`.
 
 A guest with state keeps it in a struct. `nak_main!` holds one value of it for the whole run and passes it to `render`.
 
@@ -49,7 +49,7 @@ struct App {
     clicks: u32,
 }
 
-fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
+fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     if ui.button(ADD, "Add", Variant::Primary).clicked {
         app.clicks += 1;
     }
@@ -136,7 +136,7 @@ struct App {
     pixels: &'static mut [u32],
 }
 
-fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
+fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     if app.pixels.is_empty() {
         app.pixels = heap_alloc_slice(WIDTH * HEIGHT, 0).unwrap_or_default();
     }

@@ -2,7 +2,7 @@
 #![no_main]
 
 use nak_sdk::{
-    DISABLED_ID, FrameContext, Style, TextBuffer, TextSource, Tone, Ui, Variant, clicked_item, id,
+    DISABLED_ID, Frame, Style, TextBuffer, TextSource, Tone, Ui, Variant, clicked_item, id,
     item_id, nak_main,
 };
 
@@ -33,7 +33,7 @@ struct App {
     message        : TextBuffer<MESSAGE_BYTES>,
 }
 
-fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
+fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     if !app.is_initialized {
         app.is_initialized = true;
         app.newsletter = true;

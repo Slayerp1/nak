@@ -7,7 +7,7 @@ use core::mem;
 use core::slice;
 
 use nak_sdk::{
-    EVENT_KEY_DOWN, FRAME_INPUT_HAS_CAPTURE, FrameContext, HID_KEY_A, HID_KEY_ARROW_DOWN,
+    EVENT_KEY_DOWN, FRAME_INPUT_HAS_CAPTURE, Frame, HID_KEY_A, HID_KEY_ARROW_DOWN,
     HID_KEY_ARROW_LEFT, HID_KEY_ARROW_RIGHT, HID_KEY_ARROW_UP, HID_KEY_BACKSPACE, HID_KEY_D,
     HID_KEY_E, HID_KEY_ENTER, HID_KEY_ESCAPE, HID_KEY_Q, HID_KEY_R, HID_KEY_S, HID_KEY_SHIFT_LEFT,
     HID_KEY_SHIFT_RIGHT, HID_KEY_SPACE, HID_KEY_TAB, HID_KEY_W, HID_KEY_Y, MB,
@@ -72,7 +72,7 @@ const CLOCK_BASE_MS: u32 = 1_000;
 const TICS_PER_SECOND: c_int = 35;
 const GS_LEVEL: c_int = 0;
 const MOUSE_TURN_NUMERATOR: c_int = 5;
-// The motion comes in sixteenths of a count, so a denominator of 4 counts in sixteenths keeps the turn of 5 / 4 per count
+// Mouse motion arrives in 1/16-count units, so scaling by `SUBPX_PER_UNIT` preserves the 5/4 turn ratio per count
 const MOUSE_TURN_DENOMINATOR: c_int = 4 * SUBPX_PER_UNIT;
 const WHEEL_SUBPX_PER_NOTCH_PX: i32 = 48 * SUBPX_PER_UNIT;
 const MAX_MOUSE_TURN_PER_TIC: c_int = 2048;
@@ -298,7 +298,7 @@ pub extern "C" fn DG_DrawFrame() {
     }
 }
 
-fn render(ui: &mut Ui, frame: &FrameContext) {
+fn render(ui: &mut Ui, frame: &Frame) {
     // @SAFETY no DG_ callback touches GAME, so its reference may live across the calls into the C code
     let game = unsafe { &mut *GAME.as_ptr() };
     if game.stop.is_none() {
@@ -336,7 +336,7 @@ fn run_doom(call: unsafe extern "C" fn()) -> Option<()> {
     (unsafe { nak_doom_guard(call) } == 0).then_some(())
 }
 
-unsafe fn advance_game(game: &mut Game, frame: &FrameContext) -> Option<()> {
+unsafe fn advance_game(game: &mut Game, frame: &Frame) -> Option<()> {
     unsafe {
         let is_naming_save = saveStringEnter != 0;
         let has_capture = frame.input_flags & FRAME_INPUT_HAS_CAPTURE != 0;
@@ -478,12 +478,7 @@ unsafe fn end_timedemo(game: &mut Game, now_us: u64) {
 // Reads the events of the frame into the mouse buttons and the wheel of the game. A save being named takes the typed text, and
 // outside the naming every ASCII key goes to DOOM as a key of its layout (weapons, map, cheats), with y left to the Y button.
 // Returns the motion of the mouse in sixteenths of a count.
-fn read_input(
-    game: &mut Game,
-    frame: &FrameContext,
-    is_naming_save: bool,
-    has_capture: bool,
-) -> c_int {
+fn read_input(game: &mut Game, frame: &Frame, is_naming_save: bool, has_capture: bool) -> c_int {
     let mut motion_x: c_int = 0;
     for event in read_events(frame) {
         if let Some(pointer) = event.pointer() {
@@ -521,7 +516,7 @@ fn read_input(
     motion_x
 }
 
-fn calculate_held_buttons(game: &Game, frame: &FrameContext, has_capture: bool) -> u32 {
+fn calculate_held_buttons(game: &Game, frame: &Frame, has_capture: bool) -> u32 {
     if !has_capture {
         return 0;
     }
@@ -571,7 +566,7 @@ unsafe fn queue_button_changes(previous: u32, current: u32) {
     }
 }
 
-fn write_page(ui: &mut Ui, frame: &FrameContext, game: &Game) {
+fn write_page(ui: &mut Ui, frame: &Frame, game: &Game) {
     let hud = if calculate_picture_width(frame, &FULL_HUD) >= FULL_HUD_MIN_WIDTH {
         &FULL_HUD
     } else {
@@ -601,7 +596,7 @@ fn write_page(ui: &mut Ui, frame: &FrameContext, game: &Game) {
     });
 }
 
-fn calculate_picture_width(frame: &FrameContext, hud: &HudForm) -> u32 {
+fn calculate_picture_width(frame: &Frame, hud: &HudForm) -> u32 {
     let picture_h = u32::from(frame.viewport_h.saturating_sub(hud.height + HUD_GAP));
     u32::from(frame.viewport_w)
         .min(picture_h * u32::from(SCREEN_WIDTH) / u32::from(SCREEN_HEIGHT))
@@ -640,7 +635,7 @@ fn write_stop_card(ui: &mut Ui, stop: Stop, width: u16, height: u16) {
     });
 }
 
-fn write_hud(ui: &mut Ui, frame: &FrameContext, hud: &HudForm, width: u16, game: &Game) {
+fn write_hud(ui: &mut Ui, frame: &Frame, hud: &HudForm, width: u16, game: &Game) {
     let theme = ui.theme;
     let bar = ui
         .style_panel()

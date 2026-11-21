@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use nak_sdk::{FrameContext, Style, Tone, Ui, Variant, id, nak_main};
+use nak_sdk::{Frame, Style, Tone, Ui, Variant, id, nak_main};
 
 const PAUSE: u64 = id("pause");
 const RESTART: u64 = id("restart");
@@ -21,7 +21,7 @@ struct App {
     last_us: u64,
 }
 
-fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
+fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     if app.running {
         app.elapsed_us += (frame.timestamp_us - app.last_us).min(MAX_STEP_US);
     }

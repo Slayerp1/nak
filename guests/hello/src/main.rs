@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use nak_sdk::{FrameContext, Style, Ui, id, nak_main};
+use nak_sdk::{Frame, Style, Ui, id, nak_main};
 
 const GREETING: &str = "hello from nak";
 const BUTTON: u64 = id("button");
@@ -10,7 +10,7 @@ struct App {
     clicks: u32,
 }
 
-fn render(ui: &mut Ui, _ctx: &FrameContext, app: &mut App) {
+fn render(ui: &mut Ui, _ctx: &Frame, app: &mut App) {
     ui.container(Style::new().col().pad(16).gap(8).bg(0x1E1E_2EFF), |ui| {
         ui.text(Style::new().font(20).text_color(0xFFFF_FFFF), GREETING);
         let button = Style::new()

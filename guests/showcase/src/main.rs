@@ -2,9 +2,9 @@
 #![no_main]
 
 use nak_sdk::{
-    FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS,
-    ICON_RELOAD, ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant,
-    clicked_item, find_watch, id, item_id, nak_main,
+    Frame, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
+    ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, clicked_item,
+    find_watch, id, item_id, nak_main,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -110,7 +110,7 @@ struct App {
     canvas_size         : [u16; 2],
 }
 
-fn render(ui: &mut Ui, ctx: &FrameContext, app: &mut App) {
+fn render(ui: &mut Ui, ctx: &Frame, app: &mut App) {
     if !app.is_initialized {
         app.is_initialized = true;
         app.permille = FIRST_PERMILLE;
@@ -347,7 +347,7 @@ fn write_picture(ui: &mut Ui) {
     });
 }
 
-fn write_canvas(ui: &mut Ui, ctx: &FrameContext, app: &mut App) {
+fn write_canvas(ui: &mut Ui, ctx: &Frame, app: &mut App) {
     let theme = ui.theme;
     let [view_w, view_h] = find_watch(ctx, ROOT).map_or([0, 0], |entry| [entry.w, entry.h]);
     let size = find_watch(ctx, CANVAS).map_or([1, 1], |entry| {

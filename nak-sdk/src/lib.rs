@@ -7,7 +7,7 @@
 //! A guest is a `#![no_std]` and `#![no_main]` binary targeting `riscv32im-unknown-none-elf`.
 //! Pass a `render` function to `nak_main!`.
 //! Whenever the page needs a new frame, the Host calls `render` with a fresh `Ui` builder and the
-//! frame's `FrameContext`, and `render` emits the whole page from scratch.
+//! `Frame` that holds the frame's `FrameContext`, and `render` emits the whole page from scratch.
 //! Persistent app state lives in a struct held by `nak_main!` and passed to `render` as `&mut App`,
 //! the `TextBuffer` of every text input included.
 //!
@@ -20,6 +20,7 @@
 
 use core::fmt;
 use core::mem::offset_of;
+use core::ops::Deref;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -570,13 +571,28 @@ impl<const N: usize> Default for TextBuffer<N> {
     }
 }
 
+/// The `FrameContext` the Host wrote for the frame that `render` draws, with every field read through it.
+///
+/// Only `nak_main!` hands one out, borrowed for one call of `render`, so `read_events`, `read_watches` and
+/// `read_input_text` read the input region the Host wrote for that frame.
+#[repr(transparent)]
+pub struct Frame(FrameContext);
+
+impl Deref for Frame {
+    type Target = FrameContext;
+
+    fn deref(&self) -> &FrameContext {
+        &self.0
+    }
+}
+
 /// `ctx` points at the `FrameContext` at `frame_arena_offset`, called once per frame by the Host.
 #[doc(hidden)]
-pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &FrameContext)) {
+pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Frame)) {
     // @SAFETY the caller guarantees ctx points at the FrameContext inside the committed Frame
-    // Arena, render's borrow ends before the outputs below are written, and ArenaSink only writes
-    // from FRAME_ELEMENTS_OFFSET upward
-    let frame = unsafe { &*ctx };
+    // Arena, render's borrow ends before the outputs below are written, ArenaSink only writes
+    // from FRAME_ELEMENTS_OFFSET upward, and `Frame` is a transparent wrapper of it
+    let frame = unsafe { &*ctx.cast::<Frame>() };
     HEAP_OFFSET.store(frame.heap_offset, Ordering::Relaxed);
     HEAP_SIZE.store(frame.heap_size, Ordering::Relaxed);
     let frame_gen = match FRAME_GEN.load(Ordering::Relaxed).wrapping_add(1) {
@@ -675,39 +691,41 @@ pub fn heap_alloc_slice<T: Copy>(len: usize, fill: T) -> Option<&'static mut [T]
 }
 
 /// The events of the input region of `frame`, oldest first.
-pub fn read_events(frame: &FrameContext) -> &[InputEvent] {
-    // @SAFETY For the frame that `run_frame` hands to `render`, the Host wrote `events_count` aligned events at
-    // `events_offset` inside the input region. A `FrameContext` the guest fills itself carries no such promise
+pub fn read_events(frame: &Frame) -> &[InputEvent] {
+    // @SAFETY Only `run_frame` makes a `Frame`, for the frame the Host wrote with `events_count` aligned events at
+    // `events_offset` inside the input region, and the slice lives no longer than that call of `render`
     unsafe { read_input_slice(frame.events_offset, frame.events_count) }
 }
 
 /// The boxes of the watched elements after the last layout of the Host, in the order of the elements.
-pub fn read_watches(frame: &FrameContext) -> &[WatchEntry] {
-    // @SAFETY For the frame that `run_frame` hands to `render`, the Host wrote `watch_count` aligned entries at
-    // `watch_offset` inside the input region. A `FrameContext` the guest fills itself carries no such promise
+pub fn read_watches(frame: &Frame) -> &[WatchEntry] {
+    // @SAFETY Only `run_frame` makes a `Frame`, for the frame the Host wrote with `watch_count` aligned entries at
+    // `watch_offset` inside the input region, and the slice lives no longer than that call of `render`
     unsafe { read_input_slice(frame.watch_offset, frame.watch_count) }
 }
 
 /// `None` in the first frame and in the frame that first watches `id`.
-pub fn find_watch(frame: &FrameContext, id: u64) -> Option<&WatchEntry> {
+pub fn find_watch(frame: &Frame, id: u64) -> Option<&WatchEntry> {
     read_watches(frame).iter().find(|entry| entry.id == id)
 }
 
 /// Reads a UTF-8 slice from the frame's input region, such as the committed text of a
 /// `TextCommittedEvent` or the locale of an `EnvironmentEvent`.
-/// Returns an empty string if the range is out of bounds. The slice stays valid until `render`
-/// returns, so `Ui::text` can reference it with no copy.
-pub fn read_input_text(frame: &FrameContext, offset: u32, len: u32) -> &str {
+/// Returns an empty string if the range falls outside the input region or holds no whole characters of UTF-8. The
+/// slice stays valid until `render` returns, so `Ui::text` can reference it with no copy.
+// @PERF Out of line, because the check of the UTF-8 inlined into the event loop of DOOM left its Timedemo 0.5 to 7 %
+// slower
+#[inline(never)]
+pub fn read_input_text(frame: &Frame, offset: u32, len: u32) -> &str {
     let input_base = frame.calculate_input_base();
     let arena_end = frame.frame_arena_offset + frame.frame_arena_size;
     if len == 0 || offset < input_base || offset > arena_end || len > arena_end - offset {
         return "";
     }
-    // @SAFETY The range lies inside the input region, where the Host points every text of an event at whole characters
-    // of UTF-8. An offset and a length that name no text of an event carry no such promise
-    unsafe {
-        core::str::from_utf8_unchecked(core::slice::from_raw_parts(locate(offset), len as usize))
-    }
+    // @SAFETY Only `run_frame` makes a `Frame`, so the range lies inside the input region the Host wrote, and the slice
+    // lives no longer than that call of `render`
+    let bytes = unsafe { core::slice::from_raw_parts(locate(offset), len as usize) };
+    core::str::from_utf8(bytes).unwrap_or("")
 }
 
 #[doc(hidden)]
@@ -725,7 +743,7 @@ pub const fn calculate_app_id(name: &str) -> [u8; 16] {
 
 /// Declares the guest entry point (`nak_render`), panic handler (`GuestPanic`), and
 /// `.nak_manifest` section. Call once per guest binary.
-/// `nak_main!(render)` registers `fn(&mut Ui, &FrameContext)`. Passing a state type and constant
+/// `nak_main!(render)` registers `fn(&mut Ui, &Frame)`. Passing a state type and constant
 /// initializer after `render` holds one instance across frames and passes `&mut App` as the third
 /// argument to `render` (see `guests/README.md` for examples).
 /// Non-zero initializers place the entire `App` symbol into `.data` in the `.nak` image, so an `App`
@@ -888,12 +906,12 @@ mod tests {
     // Catches an offset past the end of the Frame Arena that underflows the bound check and reads outside the input region.
     #[test]
     fn a_text_offset_past_the_arena_reads_an_empty_text() {
-        let frame = FrameContext {
+        let frame = Frame(FrameContext {
             frame_arena_offset: 0x1000,
             frame_arena_size: 0x1000,
             host_input_bytes: 0x100,
             ..FrameContext::default()
-        };
+        });
         assert_eq!(read_input_text(&frame, 0x3000, 4), "");
     }
 }

@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use nak_sdk::{FrameContext, MB, Style, TextBuffer, Tone, Ui, Variant, id, item_id, nak_main};
+use nak_sdk::{Frame, MB, Style, TextBuffer, Tone, Ui, Variant, id, item_id, nak_main};
 
 const DEFAULT_CARD_COUNT: u32 = 10_000;
 const MAX_CARD_COUNT: u32 = 25_000;
@@ -70,7 +70,7 @@ enum Layout {
     Masonry,
 }
 
-fn render(ui: &mut Ui, ctx: &FrameContext, app: &mut App) {
+fn render(ui: &mut Ui, ctx: &Frame, app: &mut App) {
     if !app.is_initialized {
         app.is_initialized = true;
         write_u32_into_count_text(&mut app.count_text, DEFAULT_CARD_COUNT);

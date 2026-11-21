@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use nak_sdk::{FrameContext, Style, Ui, nak_main, read_events};
+use nak_sdk::{Frame, Style, Ui, nak_main, read_events};
 
 const MS_PER_SECOND: u64 = 1000;
 const MS_PER_MINUTE: i64 = 60_000;
@@ -17,7 +17,7 @@ struct App {
     hidden_frames: u32,
 }
 
-fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
+fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     for event in read_events(frame) {
         if let Some(environment) = event.environment() {
             app.utc_offset_minutes = environment.utc_offset_minutes;

@@ -4,7 +4,7 @@
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use nak_sdk::{FrameContext, Paint, Style, Ui, heap_alloc, nak_main};
+use nak_sdk::{Frame, Paint, Style, Ui, heap_alloc, nak_main};
 
 const NODES: u32 = 400;
 const NUMBERS: u32 = 400;
@@ -17,7 +17,7 @@ const PAINTS_PERIOD: u32 = 4;
 
 static COUNTER_ADDR: AtomicU32 = AtomicU32::new(0);
 
-fn render(ui: &mut Ui, _ctx: &FrameContext) {
+fn render(ui: &mut Ui, _ctx: &Frame) {
     if COUNTER_ADDR.load(Ordering::Relaxed) == 0 {
         let counter = heap_alloc(4, 4).unwrap();
         COUNTER_ADDR.store(counter.expose_provenance() as u32, Ordering::Relaxed);

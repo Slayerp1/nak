@@ -1,9 +1,9 @@
 #![no_std]
 #![no_main]
 
-use nak_sdk::{FrameContext, Ui, nak_main};
+use nak_sdk::{Frame, Ui, nak_main};
 
-fn render(_ui: &mut Ui, _ctx: &FrameContext) {
+fn render(_ui: &mut Ui, _ctx: &Frame) {
     loop {
         core::hint::spin_loop();
     }

@@ -2,7 +2,7 @@
 #![no_main]
 
 use nak_sdk::{
-    FrameContext, HID_KEY_A, HID_KEY_ARROW_DOWN, HID_KEY_ARROW_LEFT, HID_KEY_ARROW_RIGHT,
+    Frame, HID_KEY_A, HID_KEY_ARROW_DOWN, HID_KEY_ARROW_LEFT, HID_KEY_ARROW_RIGHT,
     HID_KEY_ARROW_UP, HID_KEY_BACKSPACE, HID_KEY_D, HID_KEY_E, HID_KEY_ENTER, HID_KEY_ESCAPE,
     HID_KEY_Q, HID_KEY_R, HID_KEY_S, HID_KEY_SHIFT_LEFT, HID_KEY_SPACE, HID_KEY_TAB, HID_KEY_W,
     HID_KEY_Y, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, Style, TextBuffer, Tone, Ui, id,
@@ -71,7 +71,7 @@ impl MouseButton {
     }
 }
 
-fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
+fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     ui.request_capture();
     read_input(frame, app);
     let theme = ui.theme;
@@ -124,7 +124,7 @@ fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
     });
 }
 
-fn read_input(frame: &FrameContext, app: &mut App) {
+fn read_input(frame: &Frame, app: &mut App) {
     for event in read_events(frame) {
         if let Some(pointer) = event.pointer() {
             app.buttons = pointer.buttons;

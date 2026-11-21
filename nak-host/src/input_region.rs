@@ -120,23 +120,24 @@ impl InputQueue {
         self.push(EVENT_WHEEL, modifiers, payload, String::new(), true);
     }
 
-    /// Puts the environment ahead of every queued event, for the first frame of a guest.
+    /// Puts the environment ahead of every queued event, for the first frame of a guest, and drops an environment that
+    /// waits.
     pub fn push_environment_first(&mut self, environment: &HostEnvironment) {
-        let payload = EnvironmentEvent {
-            utc_offset_minutes: environment.utc_offset_minutes,
-            env_flags: environment.env_flags,
-            host_abi_version: ABI_VERSION,
-            ..EnvironmentEvent::default()
-        };
-        self.events.push_front(QueuedEvent {
-            event: InputEvent {
-                kind: EVENT_ENVIRONMENT,
-                modifiers: 0,
-                payload: bytemuck::cast(payload),
-            },
-            text: environment.locale.clone(),
-            wakes: true,
-        });
+        self.events
+            .retain(|queued| queued.event.kind != EVENT_ENVIRONMENT);
+        self.events.push_front(build_environment_event(environment));
+    }
+
+    /// Queues a change of the environment in the place of an environment that waits, or after the queued events.
+    // @INVARIANT A queue holds one environment at most, so a guest that runs rarely reads only the latest one
+    pub fn push_environment(&mut self, environment: &HostEnvironment) {
+        let queued = build_environment_event(environment);
+        let waiting =
+            (self.events.iter_mut()).find(|waiting| waiting.event.kind == EVENT_ENVIRONMENT);
+        match waiting {
+            Some(waiting) => *waiting = queued,
+            None => self.events.push_back(queued),
+        }
     }
 
     /// Whether an event waits that runs the guest by itself.
@@ -277,6 +278,24 @@ struct QueuedEvent {
 
 const fn calculate_splice_bytes(inserted_len: usize) -> u32 {
     SPLICE_BYTES + (inserted_len as u32).next_multiple_of(HOST_INPUT_ALIGN)
+}
+
+fn build_environment_event(environment: &HostEnvironment) -> QueuedEvent {
+    let payload = EnvironmentEvent {
+        utc_offset_minutes: environment.utc_offset_minutes,
+        env_flags: environment.env_flags,
+        host_abi_version: ABI_VERSION,
+        ..EnvironmentEvent::default()
+    };
+    QueuedEvent {
+        event: InputEvent {
+            kind: EVENT_ENVIRONMENT,
+            modifiers: 0,
+            payload: bytemuck::cast(payload),
+        },
+        text: environment.locale.clone(),
+        wakes: true,
+    }
 }
 
 #[cfg(test)]

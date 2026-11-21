@@ -13,7 +13,7 @@ use crate::input_region::HostEnvironment;
 use crate::layout::ClipRect;
 use crate::renderer::{FrameSlot, VulkanBase};
 use crate::settings::SettingsState;
-use crate::view::{FrameTimings, View};
+use crate::view::{FrameTimings, NO_POINTER, View};
 use nak_abi::FrameContext;
 
 pub const DEFAULT_PAGE_SIZE: PageSize = PageSize {
@@ -21,7 +21,6 @@ pub const DEFAULT_PAGE_SIZE: PageSize = PageSize {
     height: 800,
 };
 const SIZE_SEPARATOR: char = 'x';
-const NO_POINTER: i16 = -1;
 const RING_SLOT: usize = 0;
 const BGRA_BYTES: usize = 4;
 

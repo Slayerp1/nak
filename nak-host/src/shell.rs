@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::array;
+use std::collections::HashMap;
 use std::mem;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -23,12 +24,15 @@ use crate::layout::{
     ClipRect, FocusedField, FontAtlas, LayoutSolveResult, LayoutSolver, TextPos, TextSelection,
 };
 use crate::os::clipboard::{read_clipboard, write_clipboard};
+use crate::os::environment::read_utc_offset_minutes;
 use crate::pages::{HostPage, find_settings_action};
 use crate::renderer::FrameSlot;
 use crate::scroll::{Glide, WheelStep};
 use crate::settings::{CloseLastView, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
-use crate::view::{BarReveal, FrameTimings, Guest, RenderJob, View, calculate_elapsed_us};
+use crate::view::{
+    BarReveal, FrameTimings, Guest, NO_POINTER, RenderJob, View, calculate_elapsed_us,
+};
 use devtools::{
     DEVTOOLS_TABS, DevTools, DevToolsTab, ENGINE, InspectedElement, PRESENT_MODE, write_devtools,
     write_inspector_boxes,
@@ -64,7 +68,6 @@ pub const BAR_HEIGHT: u16 = 36;
 const REVEAL_ZONE_PX: u16 = BAR_HEIGHT / 2;
 const BAR_REVEAL_DURATION: Duration = Duration::from_millis(2500);
 const BODY_PADDING: u16 = 8;
-const NO_POINTER: i16 = -1;
 const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
 const MULTI_CLICK_DISTANCE_PX: u16 = 4;
 const RESIZE_REPEAT_INTERVAL: Duration = Duration::from_millis(120);
@@ -81,6 +84,10 @@ const TRACK_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
 const SHELL_PRIMITIVES: usize = 16384;
 const RENDER_DEADLINE_MARGIN: Duration = Duration::from_millis(1);
 const HELD_REPLACE_RATIO: f64 = 1.5;
+const HIDDEN_BUDGET_INSTRUCTIONS: i64 = 50_000_000;
+const HIDDEN_BUDGET_REFILL_US: u64 = 60_000_000;
+const US_PER_SECOND: u64 = 1_000_000;
+const UTC_OFFSET_READ_INTERVAL: Duration = Duration::from_secs(1);
 const APP_NAME: &str = "NAK";
 const SELECT_VIEW_ID_NAME: &str = "select_view";
 const PREVIOUS_SPLIT: u64 = id("previous_split");
@@ -144,6 +151,9 @@ pub struct Shell {
     advanced_us           : u64,
     frame_log             : Option<Vec<FrameRecord>>,
     environment           : HostEnvironment,
+    utc_offset_read_at    : Option<Instant>,
+    is_window_hidden      : bool,
+    hidden_budgets        : HashMap<[u8; 32], HiddenBudget>,
 }
 
 impl Shell {
@@ -197,6 +207,9 @@ impl Shell {
             advanced_us: 0,
             frame_log: None,
             environment: HostEnvironment::default(),
+            utc_offset_read_at: None,
+            is_window_hidden: false,
+            hidden_budgets: HashMap::new(),
         }
     }
 
@@ -211,13 +224,50 @@ impl Shell {
         *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(proxy);
     }
 
+    pub fn clone_wake(&self) -> WakeProxy {
+        Arc::clone(&self.wake)
+    }
+
     pub fn set_render_deadline(&mut self, deadline: Option<Duration>) {
         self.render_deadline = deadline;
     }
 
-    /// The environment the opening frame of every guest receives from now on.
-    pub fn set_environment(&mut self, environment: HostEnvironment) {
+    /// Takes the environment of the user the OS gave at startup, and from then on reads the offset of the local time from
+    /// UTC again once a second at most while frames run.
+    pub fn start_environment(&mut self, environment: HostEnvironment) {
+        self.update_environment(environment);
+        self.utc_offset_read_at = Some(Instant::now());
+    }
+
+    /// Takes the environment of the user, which the opening frame of every guest receives, and returns whether it changed. A
+    /// change goes to every guest with its next frame.
+    pub fn update_environment(&mut self, environment: HostEnvironment) -> bool {
+        if environment == self.environment {
+            return false;
+        }
         self.environment = environment;
+        let environment = &self.environment;
+        for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
+            view.push_environment(environment);
+        }
+        true
+    }
+
+    /// Hides every View while the window is minimized or draws no frame, and shows the Views of the active tab again.
+    pub fn set_window_hidden(&mut self, is_hidden: bool) {
+        self.is_window_hidden = is_hidden;
+        self.sync_visibility();
+    }
+
+    /// Wakes every guest with a timer after the clock of the computer was set or the computer woke from sleep, and returns
+    /// whether a View on screen has one.
+    pub fn expire_timers(&mut self) -> bool {
+        let mut has_shown_timer = false;
+        for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
+            has_shown_timer |= !view.is_hidden() && view.get_wake_at_us() != 0;
+            view.expire_wake();
+        }
+        has_shown_timer
     }
 
     pub fn set_settings(&mut self, settings: SettingsState) {
@@ -242,7 +292,7 @@ impl Shell {
         if has_changed {
             self.rebuild_from_settings();
         }
-        has_changed
+        self.refresh_utc_offset() || has_changed
     }
 
     // @PERF Only a frame that adopted a job sets the deadline, because a frame that drew from the solve cache has almost no rest and would hand a guest with a heavy solve a deadline it misses every second frame
@@ -264,7 +314,7 @@ impl Shell {
     }
 
     pub fn apply_loads(&mut self, window_w: u32, window_h: u32) -> bool {
-        let mut applied = self.receive_arrivals();
+        let mut applied = self.exchange_worker_jobs();
         while let Ok(result) = self.loads.try_recv() {
             for tab_index in 0..self.tabs.len() {
                 let views = &mut self.tabs[tab_index].views;
@@ -291,6 +341,7 @@ impl Shell {
                 break;
             }
         }
+        self.sync_visibility();
         applied
     }
 
@@ -400,6 +451,7 @@ impl Shell {
         if self.exit_requested {
             return EXIT_FRAME;
         }
+        self.refresh_utc_offset();
         let clock_us = self.calculate_clock_us(Instant::now());
         if self.input.has_left_window && !matches!(self.mode, Mode::Dragging(_)) {
             self.input.has_left_window = false;
@@ -432,7 +484,7 @@ impl Shell {
         self.workers.start_frame();
         self.has_adopted_job = false;
         self.deadline_wait_us = 0.0;
-        self.receive_arrivals();
+        self.exchange_worker_jobs();
         let awaits_opening_frames = mem::take(&mut self.awaits_opening_frames);
         let mut awaited = [false; MAX_VIEWS];
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
@@ -874,6 +926,7 @@ impl Shell {
         let released =
             escape_deadline.is_some_and(|deadline| now >= deadline) && self.release_capture();
         let track_stepped = self.advance_scrollbar_track(now);
+        let has_shown_arrival = self.exchange_worker_jobs();
         let mut bar_closed = false;
         for index in 0..self.get_tab().views.len() {
             let is_pointer_in_bar = self.is_pointer_in_bar(index);
@@ -891,7 +944,7 @@ impl Shell {
                 BarReveal::None | BarReveal::Until(_) => {}
             }
         }
-        released || track_stepped || bar_closed || redraw_passed
+        released || track_stepped || bar_closed || redraw_passed || has_shown_arrival
     }
 
     pub fn get_next_deadline(&self) -> Option<Instant> {
@@ -918,11 +971,16 @@ impl Shell {
                 self.started
                     .checked_add(Duration::from_millis(redraw_at_us.div_ceil(1000)))
             });
+        let hidden_wakes = (self.tabs.iter())
+            .flat_map(|tab| &tab.views)
+            .filter_map(|view| self.calculate_hidden_due_us(view))
+            .filter_map(|due_us| self.started.checked_add(Duration::from_micros(due_us)));
         escape_deadline
             .into_iter()
             .chain(track_step)
             .chain(bar_deadlines)
             .chain(redraw_wakes)
+            .chain(hidden_wakes)
             .min()
     }
 
@@ -1141,11 +1199,13 @@ impl Shell {
             self.adopt_view_job(index, job);
         }
         loop {
+            // @INVARIANT A View that took its job at the arrival, as a hidden View does, ends its wait, so the wait never
+            // blocks on a job no worker holds
             for (index, is_awaited) in awaited.iter_mut().enumerate() {
                 if *is_awaited && let Some(job) = self.get_view_mut(index).take_returned_job() {
-                    *is_awaited = false;
                     self.adopt_view_job(index, job);
                 }
+                *is_awaited = *is_awaited && self.get_view(index).is_in_flight();
             }
             if !awaited.contains(&true) {
                 break;
@@ -1166,27 +1226,154 @@ impl Shell {
         }
     }
 
-    fn receive_arrivals(&mut self) -> bool {
-        let mut has_active_arrival = false;
+    // Takes the jobs the workers finished and sends the hidden frames that are due, and returns whether the window shows a
+    // change, a job of a View on screen, a title of a hidden tab or a new offset of the local time
+    fn exchange_worker_jobs(&mut self) -> bool {
+        let mut has_shown_change = false;
         while let Some(job) = self.workers.try_receive_job() {
-            has_active_arrival |= self.deliver_job(job);
+            has_shown_change |= self.deliver_job(job);
         }
-        has_active_arrival
+        let has_new_offset = self.dispatch_hidden_renders();
+        has_shown_change || (has_new_offset && !self.is_window_hidden)
     }
 
-    // @INVARIANT An arrival only stores the job in its View, because a swap at that point clears the solve and the hit test of the pane finds nothing until its next solve
+    // @INVARIANT An arrival only stores the job of a View on screen, because a swap at that point clears the solve and the
+    // hit test of the pane finds nothing until its next solve. A hidden View takes its job at once, because no frame of the
+    // window adopts it and its hidden frame and its timer would wait for the View to show again
     fn deliver_job(&mut self, job: RenderJob) -> bool {
         let ticket = job.get_ticket();
-        for (tab_index, tab) in self.tabs.iter_mut().enumerate() {
-            if let Some(view) = tab.views.iter_mut().find(|view| view.holds_job(ticket)) {
-                view.keep_returned_job(job);
-                return tab_index == self.active;
+        let found = (self.tabs.iter().enumerate()).find_map(|(tab_index, tab)| {
+            let index = tab.views.iter().position(|view| view.holds_job(ticket))?;
+            Some((tab_index, index))
+        });
+        let Some((tab_index, index)) = found else {
+            return false;
+        };
+        let view = &mut self.tabs[tab_index].views[index];
+        if !view.is_hidden() {
+            view.keep_returned_job(job);
+            return true;
+        }
+        self.adopt_hidden_arrival(tab_index, index, job) && !self.is_window_hidden
+    }
+
+    // Returns whether the title of the View changed, which the pill of its tab shows
+    fn adopt_hidden_arrival(&mut self, tab_index: usize, index: usize, job: RenderJob) -> bool {
+        if job.is_hidden() {
+            return self.adopt_hidden_job(tab_index, index, job);
+        }
+        let deadline = self.render_deadline;
+        let view = &mut self.tabs[tab_index].views[index];
+        let title = view.get_title().into_owned();
+        view.adopt_render(job, deadline, &mut FrameTimings::default());
+        view.request_fault_symbol(&self.load_sender, &self.wake);
+        view.get_title() != title
+    }
+
+    // @INVARIANT A hidden frame charges the budget of the key of its guest, the first one after a hide too, so a guest that
+    // ignores `FRAME_INPUT_HIDDEN` slows its own wakes and never the frames of the window
+    fn adopt_hidden_job(&mut self, tab_index: usize, index: usize, job: RenderJob) -> bool {
+        let now_us = self.calculate_clock_us(Instant::now());
+        let spent = job.calculate_fuel().instructions;
+        let view = &mut self.tabs[tab_index].views[index];
+        let has_new_title = view.adopt_hidden_render(job, now_us);
+        view.request_fault_symbol(&self.load_sender, &self.wake);
+        if let Some(pubkey) = view.get_pubkey() {
+            (self.hidden_budgets.entry(pubkey))
+                .or_insert_with(|| HiddenBudget::new(now_us))
+                .charge(spent, now_us);
+        }
+        has_new_title
+    }
+
+    // @INVARIANT A hidden frame goes to a worker behind every job of a View on screen and never waits in a frame of the
+    // window, so a timer of a background tab never holds up a frame. Returns whether the offset of the local time changed
+    fn dispatch_hidden_renders(&mut self) -> bool {
+        let now_us = self.calculate_clock_us(Instant::now());
+        let mut wall_clock_ms = None;
+        let mut has_new_offset = false;
+        for tab_index in 0..self.tabs.len() {
+            for index in 0..self.tabs[tab_index].views.len() {
+                let due_us = self.calculate_hidden_due_us(&self.tabs[tab_index].views[index]);
+                if due_us.is_none_or(|due_us| due_us > now_us) {
+                    continue;
+                }
+                let wall_clock_ms = *wall_clock_ms.get_or_insert_with(|| {
+                    has_new_offset = self.refresh_utc_offset();
+                    read_wall_clock_ms()
+                });
+                let view = &mut self.tabs[tab_index].views[index];
+                if let Some(job) = view.dispatch_hidden_render(now_us, wall_clock_ms) {
+                    self.workers.send_job(job);
+                }
             }
         }
-        false
+        has_new_offset
+    }
+
+    // The time a hidden View is due, at once for the first hidden frame after a hide, and for the timer of its guest the
+    // whole second it asked for, held back to the whole second after the budget of the key of its guest is back at 0
+    fn calculate_hidden_due_us(&self, view: &View) -> Option<u64> {
+        if view.needs_first_hidden_frame() {
+            return Some(0);
+        }
+        let wake_us = view.calculate_hidden_wake_us()?;
+        let budget = (view.get_pubkey()).and_then(|pubkey| self.hidden_budgets.get(&pubkey));
+        let refilled_us = budget.map_or(0, HiddenBudget::calculate_refilled_us);
+        let due_us = wake_us.max(refilled_us).div_ceil(US_PER_SECOND);
+        Some(due_us.saturating_mul(US_PER_SECOND))
+    }
+
+    // @INVARIANT A View hides when its tab leaves the screen or the window hides, and the guests let go of their keys and
+    // their buttons then, so the hidden frame carries the release
+    // A job stored for a View on screen goes to the View the moment it hides, so its hidden frame follows
+    fn sync_visibility(&mut self) {
+        let mut has_hidden_view = false;
+        for tab_index in 0..self.tabs.len() {
+            let is_hidden = self.is_window_hidden || tab_index != self.active;
+            for index in 0..self.tabs[tab_index].views.len() {
+                let view = &mut self.tabs[tab_index].views[index];
+                if !view.set_hidden(is_hidden) || !is_hidden {
+                    continue;
+                }
+                has_hidden_view = true;
+                if let Some(job) = view.take_returned_job() {
+                    self.adopt_hidden_arrival(tab_index, index, job);
+                }
+            }
+        }
+        if has_hidden_view {
+            self.release_guest_input();
+        }
+    }
+
+    // Reads the offset of the local time from UTC again once a second at most, so a change of the time zone or of the
+    // season reaches the guests with the frame that reads it, and returns whether it changed
+    fn refresh_utc_offset(&mut self) -> bool {
+        let now = Instant::now();
+        let Some(read_at) = self.utc_offset_read_at else {
+            return false;
+        };
+        if now.duration_since(read_at) < UTC_OFFSET_READ_INTERVAL {
+            return false;
+        }
+        self.utc_offset_read_at = Some(now);
+        let utc_offset_minutes = read_utc_offset_minutes();
+        if utc_offset_minutes == self.environment.utc_offset_minutes {
+            return false;
+        }
+        let environment = HostEnvironment {
+            utc_offset_minutes,
+            ..self.environment.clone()
+        };
+        self.update_environment(environment)
     }
 
     fn adopt_view_job(&mut self, index: usize, job: RenderJob) {
+        if job.is_hidden() {
+            self.adopt_hidden_job(self.active, index, job);
+            return;
+        }
         let deadline = self.render_deadline;
         let view = &mut self.tabs[self.active].views[index];
         let had_unsent_input = view.has_unsent_focus_input();
@@ -1231,7 +1418,10 @@ impl Shell {
         }
         let view = self.get_view(index);
         // @INVARIANT A pane whose adopted job dropped the capture sends nothing more in this frame, because the capture ends at the bottom of the frame and a render before that would still carry it
-        if view.is_in_flight() || (self.find_view_capture(index).is_some() && !view.wants_capture())
+        // @INVARIANT A hidden View renders only for its hidden frames, so a frame drawn while the window stalls runs no guest
+        if view.is_in_flight()
+            || view.is_hidden()
+            || (self.find_view_capture(index).is_some() && !view.wants_capture())
         {
             return false;
         }
@@ -1306,14 +1496,15 @@ impl Shell {
             || needs_capture_exit
             || view.has_unsent_events()
             || view.has_unsent_watch()
+            || view.needs_shown_frame()
     }
 
     fn collect_redraw_times(&self) -> impl Iterator<Item = u64> + '_ {
         self.get_tab()
             .views
             .iter()
-            .filter(|view| view.is_running() && !view.is_in_flight())
-            .map(|view| view.get_solver().get_redraw_at_us())
+            .filter(|view| view.is_running() && !view.is_in_flight() && !view.is_hidden())
+            .flat_map(|view| [view.get_solver().get_redraw_at_us(), view.get_wake_at_us()])
     }
 
     fn has_auto_scroll_room(&self) -> bool {
@@ -2162,6 +2353,7 @@ impl Shell {
             };
         }
         self.revealed_view = self.find_reveal_zone_view();
+        self.sync_visibility();
     }
 
     fn find_tab_by_id(&self, shell_id: u64) -> Option<usize> {
@@ -3049,6 +3241,42 @@ struct WindowInput {
 struct HeldJob {
     index: usize,
     job: RenderJob,
+}
+
+/// The instructions the hidden frames of the guests of one key may run, refilled at a whole budget a minute. A charge can
+/// take it below 0, and the next wake then waits until it is back at 0.
+struct HiddenBudget {
+    instructions: i64,
+    updated_us: u64,
+}
+
+impl HiddenBudget {
+    fn new(now_us: u64) -> Self {
+        Self {
+            instructions: HIDDEN_BUDGET_INSTRUCTIONS,
+            updated_us: now_us,
+        }
+    }
+
+    // @SECURITY A refill counts one full minute at most, so the product stays far inside i64 whatever the clock says
+    fn charge(&mut self, spent: u32, now_us: u64) {
+        let elapsed_us = now_us
+            .saturating_sub(self.updated_us)
+            .min(HIDDEN_BUDGET_REFILL_US);
+        let refill =
+            elapsed_us as i64 * HIDDEN_BUDGET_INSTRUCTIONS / HIDDEN_BUDGET_REFILL_US as i64;
+        let refilled = (self.instructions + refill).min(HIDDEN_BUDGET_INSTRUCTIONS);
+        self.instructions = refilled - i64::from(spent);
+        self.updated_us = now_us;
+    }
+
+    // The time the budget is back at 0
+    fn calculate_refilled_us(&self) -> u64 {
+        let missing = self.instructions.min(0).unsigned_abs();
+        let wait_us = (missing.saturating_mul(HIDDEN_BUDGET_REFILL_US))
+            .div_ceil(HIDDEN_BUDGET_INSTRUCTIONS as u64);
+        self.updated_us.saturating_add(wait_us)
+    }
 }
 
 fn find_pointer_button(button: MouseButton) -> Option<(u8, u8)> {

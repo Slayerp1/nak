@@ -139,9 +139,12 @@ pub const FRAME_INPUT_TEXT_EDITED: u32 = 1 << 1;
 /// Set by the Host in `FrameContext::input_flags` when Enter was pressed in the field `TextSplice::field_id`, or Ctrl+Enter in a
 /// field with `LAYOUT_TEXT_WRAP`, since the previous `render()`. A `TextSplice` starts the input region.
 pub const FRAME_INPUT_TEXT_SUBMITTED: u32 = 1 << 2;
-/// Reserved for the frame of a View the window no longer shows.
+/// Set by the Host in `FrameContext::input_flags` in every frame of a View the window does not show, a View of a tab
+/// in the background, of a minimized window or of a window that draws no frame. Such a frame runs only for `FrameContext::wake_at_us` and for the first
+/// frame after the View was hidden. The Host draws none of its elements, the pointer is at -1, and the edits of a field
+/// wait for the View to show again.
 pub const FRAME_INPUT_HIDDEN: u32 = 1 << 3;
-/// Reserved for the first frame of a View the window shows again.
+/// Set by the Host in `FrameContext::input_flags` in the first frame after a View that was hidden shows again.
 pub const FRAME_INPUT_SHOWN: u32 = 1 << 4;
 /// Reserved for the frame after the route of the View changed.
 pub const FRAME_INPUT_ROUTE_CHANGED: u32 = 1 << 5;
@@ -1106,9 +1109,16 @@ pub struct FrameContext {
     /// Reserved, 0.
     pub reserved_out0      : u32,
     /// 0 asks for no timed redraw. Any other value asks the Host to call `render()` again once `timestamp_us` has reached it.
-    /// `FRAME_OUTPUT_REQUEST_REDRAW` asks for the next frame and wins when both are set. Any input event listed on `FrameContext` still runs `render()` earlier, and the time written in that frame replaces this one.
+    /// `FRAME_OUTPUT_REQUEST_REDRAW` asks for the next frame and wins when both are set. Any input event listed on
+    /// `FrameContext` still runs `render()` earlier, and the time written in that frame replaces this one. A hidden View
+    /// never wakes for it.
     pub redraw_at_us       : u64,
-    /// Reserved for a wake of a hidden View, 0.
+    /// 0 asks for no timer. Any other value asks the Host to call `render()` again once `timestamp_us` has reached it,
+    /// also while the View is hidden. A visible View wakes at the earlier of this time and `redraw_at_us`. A hidden View
+    /// wakes at the first whole second of the Host clock at or after this time, at most once a second, and the wake waits
+    /// while the hidden frames of the guests signed with its key ran past 50,000,000 instructions a minute. A change of
+    /// the clock of the computer and a resume from sleep wake every View with a timer. The time written in the next frame
+    /// replaces this one.
     pub wake_at_us         : u64,
     /// The id of an element of this frame that takes the focus and asks for it, or 0. The Host moves the focus to it in
     /// the active View when neither the address bar nor the capture holds the keys, and refuses an element behind an
@@ -1140,6 +1150,12 @@ pub struct FrameContext {
 }
 
 impl FrameContext {
+    /// Whether the window does not show this View, `FRAME_INPUT_HIDDEN`.
+    #[inline]
+    pub const fn is_hidden(&self) -> bool {
+        self.input_flags & FRAME_INPUT_HIDDEN != 0
+    }
+
     /// Whether the key at `scancode`, a `HID_KEY_*`, is held.
     #[inline]
     pub const fn is_scancode_down(&self, scancode: u8) -> bool {

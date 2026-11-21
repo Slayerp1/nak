@@ -1,12 +1,46 @@
-//! Host operating system boundary for the window compositor, the window icons, the cursor and the scroll settings of the user.
-//! Reads the wheel and animation settings once at startup, and wraps compositor sync, the window transitions and the cursor position.
+//! Host operating system boundary for the window compositor, the window icons, the cursor, the scroll settings of the user
+//! and the notices of the OS that the settings or the clock changed.
+//! Reads the wheel and animation settings once at startup, wraps compositor sync, the window transitions and the cursor
+//! position, and records a change of the settings, a set clock and a resume from sleep for the event loop.
+
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use winit::dpi::PhysicalPosition;
 use winit::raw_window_handle::RawWindowHandle;
 
+use crate::fetch::WakeProxy;
 #[cfg(windows)]
 pub use os::wait_for_composition;
-pub use os::{IS_SMOOTH_SCROLL_SETTABLE, add_window_icons, read_scroll_preferences};
+pub use os::{
+    DRAWS_IN_RESIZE, IS_SMOOTH_SCROLL_SETTABLE, add_window_icons, read_scroll_preferences,
+};
+
+const CHANGE_ENVIRONMENT: u8 = 1 << 0;
+const CHANGE_CLOCK: u8 = 1 << 1;
+static OS_CHANGES: AtomicU8 = AtomicU8::new(0);
+
+/// What the OS reported since the last `take_os_changes`.
+#[derive(Clone, Copy)]
+pub struct OsChanges {
+    /// A setting that the environment of the guests reads may have changed.
+    pub has_environment: bool,
+    /// The clock of the computer was set, or the computer woke from sleep.
+    pub has_clock: bool,
+}
+
+/// Starts recording the changes of `take_os_changes`, on Windows from the messages the OS sends to `window`, and on Linux
+/// from a thread that wakes the loop through `wake` when the clock is set or the computer wakes from sleep.
+pub fn watch_os_changes(window: RawWindowHandle, wake: WakeProxy) {
+    os::watch_os_changes(window, wake);
+}
+
+pub fn take_os_changes() -> OsChanges {
+    let changes = OS_CHANGES.swap(0, Ordering::Relaxed);
+    OsChanges {
+        has_environment: changes & CHANGE_ENVIRONMENT != 0,
+        has_clock: changes & CHANGE_CLOCK != 0,
+    }
+}
 
 pub fn set_transitions_disabled(window: RawWindowHandle, disabled: bool) {
     if let RawWindowHandle::Win32(handle) = window {
@@ -21,17 +55,20 @@ pub fn read_cursor_position(window: RawWindowHandle) -> Option<PhysicalPosition<
 
 #[cfg(windows)]
 mod os {
+    use std::sync::atomic::Ordering;
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetSystemMetrics, SM_CXSMICON, SPI_GETCLIENTAREAANIMATION,
-        SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+        GetCursorPos, GetSystemMetrics, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXSMICON,
+        SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW, WM_NCDESTROY,
+        WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMECHANGE,
     };
     use windows_sys::core::BOOL;
     use winit::dpi::PhysicalSize;
@@ -39,12 +76,18 @@ mod os {
     use winit::raw_window_handle::RawWindowHandle;
     use winit::window::{Icon, WindowAttributes};
 
+    use super::{CHANGE_CLOCK, CHANGE_ENVIRONMENT, OS_CHANGES};
+    use crate::fetch::WakeProxy;
     use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences, WheelStep};
 
     pub const IS_SMOOTH_SCROLL_SETTABLE: bool = true;
+    // @PERF A resize draws inside the size message, because request_redraw is a WM_PAINT that waits for an empty queue and
+    // the DWM stretches the previous frame until then
+    pub const DRAWS_IN_RESIZE: bool = true;
     const WHEEL_PAGESCROLL: u32 = u32::MAX;
     const SHORTEST_COMPOSITION_WAIT: Duration = Duration::from_millis(1);
     const APP_ICON_GROUP: u16 = 1;
+    const CHANGES_SUBCLASS_ID: usize = 1;
 
     // Animation effects turned off in the settings of Windows turn the glide off, and a setting of 0 lines scrolls one, because a wheel that moves nothing looks broken
     pub fn read_scroll_preferences() -> ScrollPreferences {
@@ -98,6 +141,24 @@ mod os {
             .with_taskbar_icon(Some(big)))
     }
 
+    // Windows sends a change of the settings, a set clock and a resume to the window procedure with SendMessage, so the
+    // messages never reach the msg hook of winit, which sees posted messages only. A sent message wakes the wait of the
+    // loop of winit, and the AboutToWait after it takes the change
+    pub(super) fn watch_os_changes(window: RawWindowHandle, _wake: WakeProxy) {
+        let RawWindowHandle::Win32(handle) = window else {
+            return;
+        };
+        // @SAFETY The HWND belongs to a live window of this thread, and the subclass takes itself off at WM_NCDESTROY
+        unsafe {
+            SetWindowSubclass(
+                handle.hwnd.get() as HWND,
+                Some(record_os_change),
+                CHANGES_SUBCLASS_ID,
+                0,
+            );
+        }
+    }
+
     pub(super) fn set_transitions_disabled(hwnd: isize, disabled: bool) {
         let value = BOOL::from(disabled);
         // @SAFETY The HWND belongs to a live window of this thread and the attribute reads exactly one BOOL from a local
@@ -122,25 +183,65 @@ mod os {
         };
         read.then_some([point.x, point.y])
     }
+
+    unsafe extern "system" fn record_os_change(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        subclass_id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        let is_resume = matches!(wparam as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND);
+        let change = match message {
+            WM_SETTINGCHANGE => CHANGE_ENVIRONMENT,
+            WM_TIMECHANGE => CHANGE_ENVIRONMENT | CHANGE_CLOCK,
+            WM_POWERBROADCAST if is_resume => CHANGE_ENVIRONMENT | CHANGE_CLOCK,
+            _ => 0,
+        };
+        OS_CHANGES.fetch_or(change, Ordering::Relaxed);
+        // @SAFETY Windows calls the subclass with a live HWND and the message it passes on unchanged
+        unsafe {
+            if message == WM_NCDESTROY {
+                RemoveWindowSubclass(hwnd, Some(record_os_change), subclass_id);
+            }
+            DefSubclassProc(hwnd, message, wparam, lparam)
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod os {
+    use std::io;
+    use std::ptr;
+    use std::sync::PoisonError;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+
     use winit::platform::wayland::WindowAttributesExtWayland;
     use winit::raw_window_handle::RawWindowHandle;
     use winit::window::{Icon, WindowAttributes};
     use x11rb::protocol::xproto::ConnectionExt;
 
+    use super::{CHANGE_CLOCK, CHANGE_ENVIRONMENT, OS_CHANGES};
+    use crate::fetch::WakeProxy;
     use crate::scroll::ScrollPreferences;
 
-    pub const IS_SMOOTH_SCROLL_SETTABLE: bool = false;
+    pub const IS_SMOOTH_SCROLL_SETTABLE: bool = true;
+    // A resize asks for a frame, so the frame of a Wayland window waits for the frame callback of the compositor
+    pub const DRAWS_IN_RESIZE: bool = false;
     const WINDOW_ICON_SIZE: u32 = 48;
     const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../../assets/nak-48.rgba");
     const APP_ID: &str = "nak";
+    const CLOCK_WATCH_SECONDS: libc::time_t = 365 * 24 * 60 * 60;
 
-    // The glide stays off on Linux while its frames are paced on FIFO, the present path where Xwayland can freeze
+    // Linux has no setting of the glide that every desktop shares, so the glide is on as on Windows until the setting of
+    // nak turns it off
     pub fn read_scroll_preferences() -> ScrollPreferences {
-        ScrollPreferences::default()
+        ScrollPreferences {
+            is_smooth: true,
+            ..ScrollPreferences::default()
+        }
     }
 
     pub fn add_window_icons(attributes: WindowAttributes) -> Result<WindowAttributes, String> {
@@ -155,6 +256,12 @@ mod os {
             .with_name(APP_ID, APP_ID))
     }
 
+    // A timer of CLOCK_REALTIME with TFD_TIMER_CANCEL_ON_SET ends its read with ECANCELED when the clock is set and when
+    // the computer resumes, and never for a change of /etc/localtime or of the season, which move no clock
+    pub(super) fn watch_os_changes(_window: RawWindowHandle, wake: WakeProxy) {
+        thread::spawn(move || watch_clock(&wake));
+    }
+
     pub(super) fn set_transitions_disabled(_hwnd: isize, _disabled: bool) {}
 
     pub(super) fn read_cursor_position(window: RawWindowHandle) -> Option<[i32; 2]> {
@@ -166,5 +273,54 @@ mod os {
         let (connection, _) = x11rb::connect(None).ok()?;
         let pointer = connection.query_pointer(window).ok()?.reply().ok()?;
         Some([pointer.win_x.into(), pointer.win_y.into()])
+    }
+
+    fn watch_clock(wake: &WakeProxy) {
+        // @SAFETY timerfd_create takes no pointers
+        let timer = unsafe { libc::timerfd_create(libc::CLOCK_REALTIME, libc::TFD_CLOEXEC) };
+        if timer < 0 {
+            return;
+        }
+        loop {
+            let mut now = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let mut expirations = 0u64;
+            // @SAFETY Each call reads or writes one value of the type it points at in a local, and the timer is open
+            let read = unsafe {
+                libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut now);
+                let far = libc::itimerspec {
+                    it_interval: libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    },
+                    it_value: libc::timespec {
+                        tv_sec: now.tv_sec.saturating_add(CLOCK_WATCH_SECONDS),
+                        tv_nsec: 0,
+                    },
+                };
+                let flags = libc::TFD_TIMER_ABSTIME | libc::TFD_TIMER_CANCEL_ON_SET;
+                if libc::timerfd_settime(timer, flags, &raw const far, ptr::null_mut()) < 0 {
+                    break;
+                }
+                libc::read(timer, (&raw mut expirations).cast(), size_of::<u64>())
+            };
+            let error = (read < 0).then(|| io::Error::last_os_error().raw_os_error());
+            match error {
+                Some(Some(libc::ECANCELED)) => {
+                    OS_CHANGES.fetch_or(CHANGE_ENVIRONMENT | CHANGE_CLOCK, Ordering::Relaxed);
+                    if let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner) {
+                        let _ = proxy.send_event(());
+                    }
+                }
+                Some(Some(libc::EINTR)) | None => {}
+                Some(_) => break,
+            }
+        }
+        // @SAFETY The timer is open and nothing reads it past this point
+        unsafe {
+            libc::close(timer);
+        }
     }
 }

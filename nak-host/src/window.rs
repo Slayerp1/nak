@@ -20,7 +20,9 @@ use crate::layout::ClipRect;
 use crate::os::desktop;
 use crate::os::environment::read_environment;
 use crate::os::startup::{StartupTimer, print_to_parent_console};
-use crate::renderer::{FrameOutcome, Renderer, RendererError, VulkanBase};
+use crate::renderer::{
+    FrameOutcome, FrameStart, GPU_WAIT_TIMEOUT, Renderer, RendererError, VulkanBase,
+};
 use crate::shell::{BAR_HEIGHT, ImeFocus, MIN_RENDER_DEADLINE, Shell};
 use crate::view::calculate_elapsed_us;
 
@@ -39,6 +41,7 @@ const RESIZE_RUN_TIME: Duration = Duration::from_secs(20);
 // @PERF Every change of the title redraws the button of the taskbar in explorer.exe, about 0.9 ms of its CPU, so a guest
 // with a counter in its title cost explorer 13 % of a core at 144 Hz
 const TITLE_INTERVAL: Duration = Duration::from_millis(250);
+const STALL_TIME: Duration = GPU_WAIT_TIMEOUT;
 
 pub struct VulkanStartup {
     pub base: Result<VulkanBase, RendererError>,
@@ -68,6 +71,9 @@ pub struct App {
     frames_presented          : u64,
     waiting_input             : Option<WaitingInput>,
     failure                   : Option<String>,
+    pending_redraw_since      : Option<Instant>,
+    is_minimized              : bool,
+    is_stalled                : bool,
 }
 
 impl App {
@@ -103,6 +109,9 @@ impl App {
             frames_presented: 0,
             waiting_input: None,
             failure: None,
+            pending_redraw_since: None,
+            is_minimized: false,
+            is_stalled: false,
         }
     }
 
@@ -133,8 +142,16 @@ impl ApplicationHandler for App {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(_) => self.apply_resize(event_loop),
-            WindowEvent::RedrawRequested => self.draw(event_loop, true),
+            WindowEvent::Resized(size) => {
+                let is_minimized = size.width == 0 || size.height == 0;
+                self.set_window_state(is_minimized, self.is_stalled);
+                self.apply_resize(event_loop);
+            }
+            WindowEvent::RedrawRequested => {
+                self.pending_redraw_since = None;
+                self.draw(event_loop, true);
+            }
+            WindowEvent::ThemeChanged(theme) => self.apply_environment(theme == Theme::Dark),
             WindowEvent::CursorMoved { position, .. } => {
                 let arrived = Instant::now();
                 if self.shell.record_pointer(position) {
@@ -205,6 +222,8 @@ impl ApplicationHandler for App {
     // Windows repeats only the key pressed last, so a held Esc is timed by the event loop
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        self.apply_os_changes();
+        let stall_wake = self.detect_stall(now);
         if self.shell.advance_deadlines(now) {
             self.request_redraw();
         }
@@ -218,6 +237,7 @@ impl ApplicationHandler for App {
             .into_iter()
             .chain(resize_wake)
             .chain(title_wake)
+            .chain(stall_wake)
             .min();
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -241,7 +261,10 @@ impl App {
         if let Ok(window) = &window {
             let size = window.inner_size();
             let is_dark = window.theme() == Some(Theme::Dark);
-            self.shell.set_environment(read_environment(is_dark));
+            self.shell.start_environment(read_environment(is_dark));
+            if let Ok(handle) = window.window_handle() {
+                desktop::watch_os_changes(handle.as_raw(), self.shell.clone_wake());
+            }
             self.shell.render_opening_frame(size.width, size.height);
             self.timer.mark("guest_first_frame");
             self.shell.set_render_deadline(Some(MIN_RENDER_DEADLINE));
@@ -315,8 +338,11 @@ impl App {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.mark_swapchain_stale();
         }
-        // @PERF The frame is drawn inside the size message because request_redraw is a WM_PAINT that waits for an empty queue and the DWM stretches the previous frame until then
-        self.draw(event_loop, false);
+        if desktop::DRAWS_IN_RESIZE {
+            self.draw(event_loop, false);
+        } else {
+            self.request_redraw();
+        }
     }
 
     fn render_frame(
@@ -327,11 +353,26 @@ impl App {
         let frame_started = Instant::now();
         self.shell.step_auto_scroll(frame_started);
         self.shell.step_scroll_glides(frame_started);
+        // @PERF A stalled window only looks whether the GPU is free again, so a GPU that never frees an image costs no
+        // second of the main thread per redraw on X11, where every request brings a RedrawRequested
+        let wait_ns = if self.is_stalled {
+            0
+        } else {
+            GPU_WAIT_TIMEOUT.as_nanos() as u64
+        };
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
         };
-        let Some(mut slot) = renderer.begin_frame().map_err(|error| error.to_string())? else {
-            return Ok(());
+        let mut slot = match renderer
+            .begin_frame(wait_ns)
+            .map_err(|error| error.to_string())?
+        {
+            FrameStart::Open(slot) => slot,
+            FrameStart::NoSwapchain => return Ok(()),
+            FrameStart::TimedOut => {
+                self.set_window_state(self.is_minimized, true);
+                return Ok(());
+            }
         };
         let input = self.waiting_input.take();
         let frame_size = PhysicalSize::new(slot.viewport_w, slot.viewport_h);
@@ -347,8 +388,12 @@ impl App {
             self.cursor = frame.cursor;
         }
         let outcome = renderer
-            .end_frame(frame.primitive_count)
+            .end_frame(frame.primitive_count, wait_ns)
             .map_err(|error| error.to_string())?;
+        if matches!(outcome, FrameOutcome::TimedOut) {
+            self.set_window_state(self.is_minimized, true);
+            return Ok(());
+        }
         let input_to_present_us = input.map_or(0.0, |input| calculate_elapsed_us(input.arrived));
         let record_submit_us = renderer.get_record_submit_us();
         let wait_us = renderer.get_wait_us();
@@ -383,12 +428,16 @@ impl App {
         };
         match outcome {
             FrameOutcome::Presented => {
+                self.set_window_state(self.is_minimized, false);
                 let refresh_period = self.calculate_refresh_period();
                 self.shell
                     .update_render_deadline(frame_us, gpu_us, refresh_period);
                 self.finish_presented_frame(event_loop, frame_size);
             }
             FrameOutcome::SwapchainOutOfDate => self.request_redraw(),
+            FrameOutcome::TimedOut => {
+                unreachable!("a frame that timed out returns before its timings")
+            }
         }
         let needs_timings_frame = self.shell.record_renderer_timings(
             record_submit_us,
@@ -594,9 +643,55 @@ impl App {
         }
     }
 
-    fn request_redraw(&self) {
+    // @INVARIANT A redraw asked for and not drawn within STALL_TIME stalls the window, and only a request while the window
+    // shows and runs starts that wait, so a run of requests never pushes it back and a hidden window never stalls
+    fn request_redraw(&mut self) {
         if let Some(window) = &self.window {
             window.request_redraw();
+            if !self.is_minimized && !self.is_stalled {
+                self.pending_redraw_since.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+
+    // Returns the moment a redraw asked for and still not drawn stalls the window
+    fn detect_stall(&mut self, now: Instant) -> Option<Instant> {
+        let stalls_at = self.pending_redraw_since? + STALL_TIME;
+        if now < stalls_at {
+            return Some(stalls_at);
+        }
+        self.set_window_state(self.is_minimized, true);
+        None
+    }
+
+    // A window that is minimized, or stalled because it draws no frame, hides every View, so the guests run only for
+    // their timers. A presented frame ends the stall. On Windows only a size of 0 marks a minimized window, and on Linux
+    // the stall covers it
+    fn set_window_state(&mut self, is_minimized: bool, is_stalled: bool) {
+        if [is_minimized, is_stalled] == [self.is_minimized, self.is_stalled] {
+            return;
+        }
+        self.is_minimized = is_minimized;
+        self.is_stalled = is_stalled;
+        self.pending_redraw_since = None;
+        self.shell.set_window_hidden(is_minimized || is_stalled);
+    }
+
+    fn apply_os_changes(&mut self) {
+        let changes = desktop::take_os_changes();
+        if changes.has_environment {
+            let is_dark =
+                (self.window.as_ref()).is_some_and(|window| window.theme() == Some(Theme::Dark));
+            self.apply_environment(is_dark);
+        }
+        if changes.has_clock && self.shell.expire_timers() {
+            self.request_redraw();
+        }
+    }
+
+    fn apply_environment(&mut self, is_dark: bool) {
+        if self.shell.update_environment(read_environment(is_dark)) {
+            self.request_redraw();
         }
     }
 

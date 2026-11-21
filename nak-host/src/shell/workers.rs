@@ -33,7 +33,8 @@ impl RenderWorkers {
         let (reply_sender, replies) = mpsc::channel();
         Self {
             queue: Arc::new(Mutex::new(JobQueue {
-                jobs: VecDeque::new(),
+                live_jobs: VecDeque::new(),
+                hidden_jobs: VecDeque::new(),
                 is_closed: false,
             })),
             job_ready: Arc::new(Condvar::new()),
@@ -55,11 +56,13 @@ impl RenderWorkers {
             self.spawn_worker();
         }
         // @PERF Sleeping workers wait in the Condvar with the lock released and the push guard drops before notify_one, so a woken worker never blocks on the queue lock
-        self.queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .jobs
-            .push_back(job);
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if job.is_hidden() {
+            queue.hidden_jobs.push_back(job);
+        } else {
+            queue.live_jobs.push_back(job);
+        }
+        drop(queue);
         self.job_ready.notify_one();
     }
 
@@ -146,9 +149,24 @@ impl Drop for RenderWorkers {
     }
 }
 
+// @INVARIANT A worker takes a job of a hidden View only while no job of a View on screen waits, so a timer of a background
+// tab never delays a frame
 struct JobQueue {
-    jobs: VecDeque<RenderJob>,
+    live_jobs: VecDeque<RenderJob>,
+    hidden_jobs: VecDeque<RenderJob>,
     is_closed: bool,
+}
+
+impl JobQueue {
+    fn is_empty(&self) -> bool {
+        self.live_jobs.is_empty() && self.hidden_jobs.is_empty()
+    }
+
+    fn pop_front(&mut self) -> Option<RenderJob> {
+        self.live_jobs
+            .pop_front()
+            .or_else(|| self.hidden_jobs.pop_front())
+    }
 }
 
 enum WorkerReply {
@@ -190,9 +208,8 @@ fn run_worker(
 fn take_next_job(queue: &Mutex<JobQueue>, job_ready: &Condvar) -> Option<RenderJob> {
     let queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
     job_ready
-        .wait_while(queue, |queue| queue.jobs.is_empty() && !queue.is_closed)
+        .wait_while(queue, |queue| queue.is_empty() && !queue.is_closed)
         .unwrap_or_else(PoisonError::into_inner)
-        .jobs
         .pop_front()
 }
 

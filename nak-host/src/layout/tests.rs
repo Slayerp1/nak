@@ -608,10 +608,11 @@ fn assert_solves_like_a_new_solver(
     assert_eq!(collect_state(kept), collect_state(&fresh));
 }
 
-// Catches a reserved output bit or field that Pass 0 lets through, a text in the input region that Pass 0 cannot read, and
-// elements that Pass 0 lets reach into the input region the Host wrote.
+// Catches a reserved output bit or field that Pass 0 or the read of a hidden frame lets through, a wake time either one
+// refuses or drops, a text in the input region that Pass 0 cannot read, and elements that Pass 0 lets reach into the input
+// region the Host wrote.
 #[test]
-fn pass0_refuses_reserved_output_and_counts_the_input_region_of_the_host() {
+fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_region() {
     let mut arena = TestArena::new();
     let layout = arena.layout;
     let mut solver = LayoutSolver::new();
@@ -620,26 +621,36 @@ fn pass0_refuses_reserved_output_and_counts_the_input_region_of_the_host() {
         ..Default::default()
     };
     let context = layout.frame_arena_offset as usize;
-    let reserved: [(usize, &[u8]); 4] = [
+    let reserved: [(usize, &[u8]); 3] = [
         (
             offset_of!(FrameContext, output_flags),
             &FRAME_OUTPUT_HOLD.to_le_bytes(),
         ),
         (offset_of!(FrameContext, sqe_count), &1u32.to_le_bytes()),
         (offset_of!(FrameContext, reserved_out0), &1u32.to_le_bytes()),
-        (offset_of!(FrameContext, wake_at_us), &1u64.to_le_bytes()),
     ];
+    let mut title = String::new();
     for (offset, value) in reserved {
         arena.capture(&mut solver, &[root], 0).unwrap();
         arena.as_bytes_mut()[context + offset..context + offset + value.len()]
             .copy_from_slice(value);
+        let hidden = capture_hidden_output(&arena.view(), &mut title);
         let refused = solver.capture_and_validate_pass0(&arena.view());
         assert_eq!(
-            refused,
-            Err(LayoutError::InvalidFrameOutput),
+            [refused, hidden.map(|_| ())],
+            [
+                Err(LayoutError::InvalidFrameOutput),
+                Err(LayoutError::InvalidFrameOutput)
+            ],
             "field at {offset}"
         );
     }
+    let wake_at = context + offset_of!(FrameContext, wake_at_us);
+    arena.capture(&mut solver, &[root], 0).unwrap();
+    arena.as_bytes_mut()[wake_at..wake_at + 8].copy_from_slice(&7u64.to_le_bytes());
+    assert_eq!(capture_hidden_output(&arena.view(), &mut title), Ok(7));
+    assert_eq!(solver.capture_and_validate_pass0(&arena.view()), Ok(()));
+    assert_eq!(solver.get_wake_at_us(), 7);
 
     let arena_end = layout.frame_arena_offset + layout.frame_arena_size;
     let text_at = arena_end - 8;

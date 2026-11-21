@@ -23,7 +23,7 @@ use crate::input_region::{
 };
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult,
-    LayoutSolver, TextSelection,
+    LayoutSolver, TextSelection, capture_hidden_output,
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
@@ -33,9 +33,10 @@ use crate::settings::SettingsState;
 use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
 use crate::text_edit::{TextEdit, TextUnit};
 use nak_abi::{
-    FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
-    FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, GpuPrimitive, MAX_IMAGE_SIZE, NAK_FILE_SUFFIX,
-    NakHeader, TextSplice, WatchEntry, WireRequest, WireResponse,
+    FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED,
+    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, FrameContext,
+    GpuPrimitive, MAX_IMAGE_SIZE, NAK_FILE_SUFFIX, NakHeader, TextSplice, WatchEntry, WireRequest,
+    WireResponse,
 };
 use nak_ui::{TextSpliceInput, Tone};
 
@@ -51,6 +52,8 @@ const AVERAGED_JOBS: f64 = 8.0;
 const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
 const VERIFIED_STATUS: &str = "Verified";
+pub(crate) const NO_POINTER: i16 = -1;
+const US_PER_SECOND: u64 = 1_000_000;
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
 #[rustfmt::skip]
@@ -188,6 +191,13 @@ pub struct View {
     watches            : Vec<WatchEntry>,
     sent_watches       : Vec<WatchEntry>,
     has_unsent_watch   : bool,
+    sent_viewport      : [u16; 2],
+    wake_at_us         : u64,
+    has_due_wake       : bool,
+    is_hidden          : bool,
+    /// Whether the last frame the guest received carried `FRAME_INPUT_HIDDEN`.
+    guest_sees_hidden  : bool,
+    last_hidden_run_us : u64,
 }
 
 impl View {
@@ -335,8 +345,12 @@ impl View {
         self.avg_job_us
     }
 
+    // @INVARIANT A timer of the guest counts as an animation only when it was due already as its frame ran, so a clock with
+    // `wake_at_us` leaves the pacing of the frames and the count of slow jobs as they are, and a wake asked for at once runs
+    // paced like a redraw
     pub fn is_animating(&self) -> bool {
-        self.is_redraw_due(u64::MAX)
+        self.requests_every_frame()
+            || (self.is_running() && (self.solver.get_redraw_at_us() != 0 || self.has_due_wake))
     }
 
     pub fn requests_every_frame(&self) -> bool {
@@ -344,10 +358,59 @@ impl View {
     }
 
     pub fn is_redraw_due(&self, clock_us: u64) -> bool {
-        let redraw_at_us = self.solver.get_redraw_at_us();
+        let due_times = 1..=clock_us;
         self.is_running()
             && (self.solver.get_output_flags() & FRAME_OUTPUT_REQUEST_REDRAW != 0
-                || (1..=clock_us).contains(&redraw_at_us))
+                || due_times.contains(&self.solver.get_redraw_at_us())
+                || due_times.contains(&self.wake_at_us))
+    }
+
+    /// The time the last frame of the guest asked to wake at, or 0.
+    pub fn get_wake_at_us(&self) -> u64 {
+        self.wake_at_us
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.is_hidden
+    }
+
+    /// Marks the View hidden or shown, and returns whether that changed.
+    pub fn set_hidden(&mut self, is_hidden: bool) -> bool {
+        mem::replace(&mut self.is_hidden, is_hidden) != is_hidden
+    }
+
+    /// Whether a hidden View has a guest that has not received a hidden frame since it hid, which goes out at once.
+    pub fn needs_first_hidden_frame(&self) -> bool {
+        self.can_render_hidden() && !self.guest_sees_hidden
+    }
+
+    /// The whole second of the Host clock a hidden View wakes at for the timer of its guest, after the second of its last
+    /// hidden frame, or `None` with no timer.
+    pub fn calculate_hidden_wake_us(&self) -> Option<u64> {
+        let has_timer = self.can_render_hidden() && self.guest_sees_hidden && self.wake_at_us != 0;
+        has_timer.then(|| {
+            let earliest_us = (self.wake_at_us).max(self.last_hidden_run_us.saturating_add(1));
+            earliest_us
+                .div_ceil(US_PER_SECOND)
+                .saturating_mul(US_PER_SECOND)
+        })
+    }
+
+    /// Whether a View on screen has a guest that saw it hidden last, so its next frame carries `FRAME_INPUT_SHOWN`.
+    pub fn needs_shown_frame(&self) -> bool {
+        !self.is_hidden && self.guest_sees_hidden && self.accepts_guest_input()
+    }
+
+    /// Makes a timer of the guest due now, after the clock of the computer was set or the computer woke from sleep.
+    pub fn expire_wake(&mut self) {
+        if self.wake_at_us != 0 {
+            self.wake_at_us = 1;
+        }
+    }
+
+    /// The key the guest is signed with.
+    pub fn get_pubkey(&self) -> Option<[u8; 32]> {
+        self.get_guest().map(|guest| guest.read_header().pubkey)
     }
 
     pub fn wants_capture(&self) -> bool {
@@ -405,9 +468,16 @@ impl View {
             )
     }
 
+    /// Whether a running guest that holds its instance has never run `render()`, or a page of the Host has no elements.
     pub fn needs_opening_frame(&self) -> bool {
-        let has_stopped_guest = matches!(self.source, ViewSource::Guest(_)) && !self.is_running();
-        self.solver.elements().is_empty() && !has_stopped_guest
+        match &self.source {
+            ViewSource::Guest(Guest {
+                instance: InstanceState::Ready { instance, .. },
+                ..
+            }) => self.is_running() && !instance.has_rendered(),
+            ViewSource::Guest(_) => false,
+            ViewSource::Page(_) | ViewSource::Remote(_) => self.solver.elements().is_empty(),
+        }
     }
 
     pub fn count_elements(&self) -> usize {
@@ -510,6 +580,14 @@ impl View {
     pub fn start_guest_input(&mut self, environment: &HostEnvironment) {
         if self.get_guest().is_some() {
             self.input.queue.push_environment_first(environment);
+        }
+    }
+
+    /// Queues a change of the environment of the user for a guest, hidden or on screen, in the place of one that still
+    /// waits, so a throttled guest reads it once it runs again.
+    pub fn push_environment(&mut self, environment: &HostEnvironment) {
+        if self.get_guest().is_some() {
+            self.input.queue.push_environment(environment);
         }
     }
 
@@ -676,6 +754,7 @@ impl View {
         timings: &mut FrameTimings,
     ) -> Option<RenderJob> {
         let started = Instant::now();
+        let focused_id = self.focused_id();
         let guest = match &mut self.source {
             ViewSource::Guest(guest) => guest,
             ViewSource::Page(_) => {
@@ -700,24 +779,20 @@ impl View {
                 return None;
             }
         };
-        let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-        let InstanceState::Ready {
-            instance,
-            spare_frame,
-        } = mem::replace(
-            &mut guest.instance,
-            InstanceState::InFlight {
-                ticket,
-                is_opening,
-                returned: None,
-            },
-        )
-        else {
-            unreachable!("a View hands out one job at a time");
-        };
-        let budget = instance.calculate_input_budget();
+        context.focused_id = focused_id;
+        // @INVARIANT A frame of a hidden View carries FRAME_INPUT_HIDDEN on either path, and the first frame on screen
+        // after it FRAME_INPUT_SHOWN, so a guest never reads SHOWN while it is hidden
+        if self.is_hidden {
+            context.input_flags |= FRAME_INPUT_HIDDEN;
+            self.guest_sees_hidden = true;
+        } else if !is_opening && mem::take(&mut self.guest_sees_hidden) {
+            context.input_flags |= FRAME_INPUT_SHOWN;
+        }
+        self.sent_viewport = [context.viewport_w, context.viewport_h];
+        let mut job = guest.lend_job(context, is_opening, false);
+        let budget = job.instance.calculate_input_budget();
+        let arena_end = job.instance.calculate_arena_end();
         let max_inserted = calculate_max_inserted(budget, self.watches.len());
-        context.focused_id = self.focused_id();
         let input = &mut self.input;
         let sent_field = input
             .departed_edits
@@ -729,9 +804,9 @@ impl View {
             if splice.is_none() {
                 field.pending_flags = 0;
             } else if field.expected_text.is_some() {
-                context.input_flags |= FRAME_INPUT_TEXT_EDITED;
+                job.context.input_flags |= FRAME_INPUT_TEXT_EDITED;
             } else {
-                context.input_flags |= mem::take(&mut field.pending_flags);
+                job.context.input_flags |= mem::take(&mut field.pending_flags);
             }
             let field = &*field;
             splice.map(|splice| {
@@ -742,34 +817,66 @@ impl View {
                 }
             })
         });
-        let mut input_bytes = mem::take(&mut self.input_bytes);
+        job.input = mem::take(&mut self.input_bytes);
         write_input_region(
             splice_input.as_ref(),
             &self.watches,
             &mut input.queue,
             budget,
-            instance.calculate_arena_end(),
-            &mut context,
-            &mut input_bytes,
+            arena_end,
+            &mut job.context,
+            &mut job.input,
         );
         self.sent_watches.clone_from(&self.watches);
         self.has_unsent_watch = false;
         if (input.departed_edits.front()).is_some_and(|field| field.expected_text.is_none()) {
             input.departed_edits.pop_front();
         }
-        input.sent_focused_id = context.focused_id;
-        Some(RenderJob {
-            ticket,
-            instance,
-            context,
-            input: input_bytes,
-            frame: spare_frame,
-            result: Ok(RenderFuel::default()),
-            pass0: Ok(()),
-            guest_us: 0.0,
-            pass0_us: 0.0,
-            cost_us: 0.0,
-        })
+        input.sent_focused_id = job.context.focused_id;
+        Some(job)
+    }
+
+    /// Hands out a frame of a hidden View with `FRAME_INPUT_HIDDEN`, which the Host reads with no Pass 0. The guest gets the
+    /// size and the focus it last rendered with, no pointer, no hover and no edit of a field, and its queued events.
+    // @INVARIANT A hidden frame carries no splice, so the edits of a field wait for a frame whose Pass 0 the field follows
+    pub fn dispatch_hidden_render(
+        &mut self,
+        timestamp_us: u64,
+        wall_clock_ms: u64,
+    ) -> Option<RenderJob> {
+        let is_running = self.is_running();
+        let ViewSource::Guest(guest) = &mut self.source else {
+            return None;
+        };
+        if !is_running || !matches!(guest.instance, InstanceState::Ready { .. }) {
+            return None;
+        }
+        let context = FrameContext {
+            viewport_w: self.sent_viewport[0],
+            viewport_h: self.sent_viewport[1],
+            mouse_x: NO_POINTER,
+            mouse_y: NO_POINTER,
+            focused_id: self.input.sent_focused_id,
+            timestamp_us,
+            input_flags: FRAME_INPUT_HIDDEN,
+            wall_clock_ms,
+            ..FrameContext::default()
+        };
+        let mut job = guest.lend_job(context, false, true);
+        let budget = job.instance.calculate_input_budget();
+        let arena_end = job.instance.calculate_arena_end();
+        job.input = mem::take(&mut self.input_bytes);
+        write_input_region(
+            None,
+            &self.sent_watches,
+            &mut self.input.queue,
+            budget,
+            arena_end,
+            &mut job.context,
+            &mut job.input,
+        );
+        self.guest_sees_hidden = true;
+        Some(job)
     }
 
     pub fn build_page(&mut self, settings: &SettingsState) {
@@ -831,17 +938,7 @@ impl View {
         self.solve_cache.forget();
         timings.guest_us = job.guest_us;
         timings.pass0_us = job.pass0_us;
-        timings.guest_fuel = match job.result {
-            Ok(fuel) => fuel,
-            Err(GuestFault {
-                trap: SandboxTrap::OutOfFuel { instruction_limit },
-                ..
-            }) => RenderFuel {
-                instructions: instruction_limit,
-                instruction_limit,
-            },
-            Err(_) => RenderFuel::default(),
-        };
+        timings.guest_fuel = job.calculate_fuel();
         self.state = update_after_render(&self.state, job.result);
         // @INVARIANT A failed Pass 0 leaves an empty pane behind the banner and a guest fault keeps the last frame, the same on the main thread and on a worker
         if job.result.is_ok() {
@@ -857,6 +954,8 @@ impl View {
                 }
                 Err(error) => self.state = ViewState::Failed(ViewError::Layout(error)),
             }
+            self.wake_at_us = self.solver.get_wake_at_us();
+            self.has_due_wake = (1..=job.context.timestamp_us).contains(&self.wake_at_us);
         }
         // @INVARIANT The throttle counts only frames driven by an event, so the opening frame and a Reload never count toward it
         if is_opening && self.is_running() {
@@ -896,6 +995,37 @@ impl View {
         self.input_bytes = job.input;
         self.sync_field_edit();
         self.sync_keyboard_focus();
+    }
+
+    /// Takes back a hidden frame that ran at `now_us`, and returns whether the title of the View changed. It applies the
+    /// title and the timer of the guest, and the pane keeps the frame it last solved and the cost of its frames on screen.
+    pub fn adopt_hidden_render(&mut self, mut job: RenderJob, now_us: u64) -> bool {
+        self.state = update_after_render(&self.state, job.result);
+        let ViewSource::Guest(guest) = &mut self.source else {
+            unreachable!("only a guest View hands out a job");
+        };
+        let mut has_new_title = false;
+        if job.result.is_ok() {
+            match job.pass0 {
+                Ok(()) => {
+                    self.wake_at_us = job.wake_at_us;
+                    mem::swap(&mut guest.dynamic_title, &mut job.hidden_title);
+                    has_new_title = guest.dynamic_title != job.hidden_title;
+                }
+                Err(error) => self.state = ViewState::Failed(ViewError::Layout(error)),
+            }
+        }
+        self.last_hidden_run_us = now_us;
+        guest.instance = InstanceState::Ready {
+            instance: job.instance,
+            spare_frame: job.frame,
+        };
+        self.input_bytes = job.input;
+        if !self.is_running() {
+            self.sync_field_edit();
+            self.sync_keyboard_focus();
+        }
+        has_new_title
     }
 
     pub fn solve(
@@ -1273,6 +1403,12 @@ impl View {
             watches: Vec::new(),
             sent_watches: Vec::new(),
             has_unsent_watch: false,
+            sent_viewport: [0; 2],
+            wake_at_us: 0,
+            has_due_wake: false,
+            is_hidden: false,
+            guest_sees_hidden: false,
+            last_hidden_run_us: 0,
         }
     }
 
@@ -1351,6 +1487,13 @@ impl View {
 
     fn is_pressed(&self, hot_id: u64) -> bool {
         self.input.pressed_id != 0 && hot_id == self.input.pressed_id
+    }
+
+    fn can_render_hidden(&self) -> bool {
+        self.is_hidden
+            && self.accepts_guest_input()
+            && !self.is_in_flight()
+            && !self.needs_opening_frame()
     }
 
     // @INVARIANT A View that stopped running and a field the guest dropped from its frame lose the focus and their departed edits
@@ -1581,25 +1724,79 @@ impl Guest {
     pub fn has_native_code(&self) -> bool {
         self.has_native_code
     }
+
+    fn lend_job(&mut self, context: FrameContext, is_opening: bool, is_hidden: bool) -> RenderJob {
+        let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+        let in_flight = InstanceState::InFlight {
+            ticket,
+            is_opening,
+            returned: None,
+        };
+        let InstanceState::Ready {
+            instance,
+            spare_frame,
+        } = mem::replace(&mut self.instance, in_flight)
+        else {
+            unreachable!("a View hands out one job at a time");
+        };
+        RenderJob {
+            ticket,
+            instance,
+            context,
+            input: Vec::new(),
+            frame: spare_frame,
+            result: Ok(RenderFuel::default()),
+            pass0: Ok(()),
+            guest_us: 0.0,
+            pass0_us: 0.0,
+            cost_us: 0.0,
+            is_hidden,
+            hidden_title: String::new(),
+            wake_at_us: 0,
+        }
+    }
 }
 
 #[rustfmt::skip]
 pub struct RenderJob {
-    ticket   : u64,
-    instance : Box<NakInstance>,
-    context  : FrameContext,
-    input    : Vec<u8>,
-    frame    : CapturedFrame,
-    result   : Result<RenderFuel, GuestFault>,
-    pass0    : Result<(), LayoutError>,
-    guest_us : f64,
-    pass0_us : f64,
-    cost_us  : f64,
+    ticket       : u64,
+    instance     : Box<NakInstance>,
+    context      : FrameContext,
+    input        : Vec<u8>,
+    frame        : CapturedFrame,
+    result       : Result<RenderFuel, GuestFault>,
+    pass0        : Result<(), LayoutError>,
+    guest_us     : f64,
+    pass0_us     : f64,
+    cost_us      : f64,
+    is_hidden    : bool,
+    hidden_title : String,
+    wake_at_us   : u64,
 }
 
 impl RenderJob {
     pub fn get_ticket(&self) -> u64 {
         self.ticket
+    }
+
+    /// Whether this is a frame of a hidden View, which runs no Pass 0 and leaves `frame` as it was.
+    pub fn is_hidden(&self) -> bool {
+        self.is_hidden
+    }
+
+    /// The instructions the guest ran, the whole limit for a frame that ran out of them.
+    pub fn calculate_fuel(&self) -> RenderFuel {
+        match self.result {
+            Ok(fuel) => fuel,
+            Err(GuestFault {
+                trap: SandboxTrap::OutOfFuel { instruction_limit },
+                ..
+            }) => RenderFuel {
+                instructions: instruction_limit,
+                instruction_limit,
+            },
+            Err(_) => RenderFuel::default(),
+        }
     }
 
     pub fn run(&mut self) {
@@ -1608,7 +1805,13 @@ impl RenderJob {
         self.guest_us = calculate_elapsed_us(started);
         if self.result.is_ok() {
             let pass0_started = Instant::now();
-            self.pass0 = self.frame.capture_and_validate_pass0(&self.instance.view());
+            let arena = self.instance.view();
+            self.pass0 = if self.is_hidden {
+                capture_hidden_output(&arena, &mut self.hidden_title)
+                    .map(|wake_at_us| self.wake_at_us = wake_at_us)
+            } else {
+                self.frame.capture_and_validate_pass0(&arena)
+            };
             self.pass0_us = calculate_elapsed_us(pass0_started);
         }
         self.cost_us = self.guest_us + self.pass0_us;

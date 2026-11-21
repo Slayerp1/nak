@@ -208,6 +208,11 @@ impl NakInstance {
         self.native.is_some()
     }
 
+    /// Whether `render()` ran once, the opening frame of the guest.
+    pub fn has_rendered(&self) -> bool {
+        self.has_rendered
+    }
+
     #[cfg(not(target_arch = "x86_64"))]
     pub fn has_native_code(&self) -> bool {
         false

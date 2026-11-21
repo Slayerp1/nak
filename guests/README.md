@@ -16,6 +16,7 @@ Each example is one short file, written to be read from top to bottom.
 - [`counter`](counter/src/main.rs) keeps a number in its `App` and changes it at the top of `render`.
 - [`form`](form/src/main.rs) has two text inputs, a choice group, a checkbox, a toggle and a submit button.
 - [`animation`](animation/src/main.rs) moves a dot with `ui.request_redraw()` and `frame.timestamp_us`.
+- [`clock`](clock/src/main.rs) puts the time in its title with `ui.request_wake_at`, once a second while its tab is hidden.
 - [`showcase`](showcase/src/main.rs) uses every component.
 
 Every command below runs from the repository root, on Windows and on Linux.

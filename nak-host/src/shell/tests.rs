@@ -17,8 +17,8 @@ use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::test_support::{
     TEST_KEY, build_field_steps_image, build_panic_image, build_static_frame_image,
-    build_timed_redraw_image, counted_loop_image, counted_output_loop_image, signed_image,
-    test_header,
+    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
+    counted_output_loop_image, signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences};
@@ -28,10 +28,11 @@ use crate::view::tests::SentEvent;
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
 use nak_abi::{
     CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED,
-    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, HID_KEY_A,
-    HID_KEY_ARROW_UP, HID_KEY_ESCAPE, HID_KEY_SPACE, HID_KEY_W, LAYOUT_WIDTH_PERMILLE,
-    POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX,
-    PRIM_KIND_PIXELS, UiElement, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
+    FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
+    FRAME_OUTPUT_WANTS_CAPTURE, HID_KEY_A, HID_KEY_ARROW_UP, HID_KEY_ESCAPE, HID_KEY_SPACE,
+    HID_KEY_W, LAYOUT_WIDTH_PERMILLE, POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY,
+    POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX, PRIM_KIND_PIXELS, UiElement, WHEEL_UNIT_LINE,
+    WHEEL_UNIT_PIXEL,
 };
 use nak_ui::{TAB_FONT_SIZE, Theme};
 use winit::event::MouseButton;
@@ -2909,9 +2910,11 @@ fn a_job_that_comes_back_inside_the_wait_of_another_pane_sends_its_waiting_click
     assert_eq!(view.input.pending_click, None);
 }
 
-// Catches a View whose job is out that asks for a redraw of its old frame on every vsync or stops pacing the present, a job of a hidden tab that asks for a frame or is adopted behind its tab, a job that the tab never adopts once it shows again, and a View with no elements whose job is out that the return to its tab hands an opening frame.
+// Catches a View whose job is out that asks for a redraw of its old frame on every vsync or stops pacing the present, a job of
+// a hidden tab that asks for a frame or waits for its tab, a hidden frame that never follows it or carries the pointer, a tab
+// that shows again with no shown frame, and a guest with no elements that the return to its tab hands an opening frame.
 #[test]
-fn an_animating_view_whose_job_is_out_paces_the_present_and_its_job_waits_for_its_tab() {
+fn a_hidden_tab_takes_the_job_of_an_animating_view_on_arrival() {
     let files = GuestFiles::write("redraw_in_flight", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
@@ -2927,12 +2930,209 @@ fn an_animating_view_whose_job_is_out_paces_the_present_and_its_job_waits_for_it
     shell.apply_shell_action(NEW_TAB, 1280, 800);
     assert!(!wait_for_arrivals(&mut shell));
     buffers.draw(&mut shell);
-    assert!(shell.tabs[0].views[0].has_returned_job());
+    let hidden = &shell.tabs[0].views[0];
+    assert!(!hidden.is_in_flight());
+    let context = hidden.read_guest_frame_context();
+    assert_ne!(context.input_flags & FRAME_INPUT_HIDDEN, 0);
+    assert_eq!([context.mouse_x, context.mouse_y], [-1, -1]);
     let first_tab = item_id(TAB_ID_NAME, shell.tabs[0].serial);
     shell.apply_shell_action(first_tab, 1280, 800);
-    assert!(shell.has_redraw_request());
     buffers.draw(&mut shell);
-    assert!(!shell.get_view(0).is_in_flight());
+    assert!(shell.has_redraw_request());
+    buffers.draw_past_deadline(&mut shell);
+    wait_for_arrivals(&mut shell);
+    let view = shell.get_view(0);
+    assert!(!view.is_opening());
+    let context = view.read_guest_frame_context();
+    assert_eq!(
+        context.input_flags & (FRAME_INPUT_HIDDEN | FRAME_INPUT_SHOWN),
+        FRAME_INPUT_SHOWN
+    );
+}
+
+// Catches a hide that sends no hidden frame, one a minimize sends again to a tab already hidden, a hidden frame with a key
+// still down or with no release of it, and a timer of a hidden View that runs before its whole second or never.
+#[test]
+fn a_hide_sends_one_hidden_frame_with_the_key_release_and_a_timer_on_a_whole_second() {
+    let files = GuestFiles::write("hidden_frame", 1);
+    let mut shell = open_waking_guest(&files, REDRAW_AT_US);
+    let mut buffers = FrameBuffers::new();
+    let key = Key::Character("w".into());
+    shell.send_key_press(0, PhysicalKey::Code(KeyCode::KeyW), &key, None, false);
+    buffers.draw_past_deadline(&mut shell);
+    wait_for_arrivals(&mut shell);
+    assert!(buffers.draw(&mut shell).primitive_count > 0);
+    assert!(
+        shell
+            .get_view(0)
+            .read_guest_frame_context()
+            .is_scancode_down(HID_KEY_W)
+    );
+
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    let now = Instant::now();
+    shell.advance_deadlines(now);
+    assert!(shell.tabs[0].views[0].is_in_flight());
+    wait_for_arrivals(&mut shell);
+    let hidden = &shell.tabs[0].views[0];
+    let context = hidden.read_guest_frame_context();
+    assert_eq!(context.input_flags, FRAME_INPUT_HIDDEN);
+    assert_eq!(context.scancodes_down, [0; 4]);
+    let kinds: Vec<_> = (hidden.read_guest_events().iter())
+        .map(|sent| sent.event.kind)
+        .collect();
+    assert_eq!(kinds, [EVENT_KEY_UP]);
+
+    shell.set_window_hidden(true);
+    shell.advance_deadlines(now);
+    assert!(!shell.tabs[0].views[0].is_in_flight());
+    let second = shell.started + Duration::from_secs(1);
+    assert_eq!(shell.get_next_deadline(), Some(second));
+    shell.started = Instant::now() - Duration::from_secs(1);
+    shell.advance_deadlines(Instant::now());
+    assert!(shell.tabs[0].views[0].is_in_flight());
+}
+
+// Catches a clock guest whose hidden tab loses its title, its timer or the hidden frame that names the second.
+#[test]
+fn the_clock_guest_names_its_hidden_tab_with_the_time_and_keeps_its_timer() {
+    let files = GuestFiles::write("clock_guest", 1);
+    let mut shell = open_workspace_guest(&files, "clock");
+    let is_time = |title: &str| {
+        title.len() == 8 && title.as_bytes()[2] == b':' && title.as_bytes()[5] == b':'
+    };
+    assert!(is_time(&shell.get_view(0).get_title()));
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    shell.advance_deadlines(Instant::now());
+    wait_for_arrivals(&mut shell);
+    let hidden = &shell.tabs[0].views[0];
+    assert_eq!(
+        hidden.read_guest_frame_context().input_flags,
+        FRAME_INPUT_HIDDEN
+    );
+    assert!(is_time(&hidden.get_title()));
+    assert!(hidden.calculate_hidden_wake_us().is_some());
+    assert!(shell.get_next_deadline().is_some());
+}
+
+// Catches a wait for the job of a View that hides while the job is out, which the arrival adopts at once and leaves the wait
+// with nothing to receive, and a job stored by an arrival just before the View hid, which no hidden frame then follows.
+#[test]
+fn a_view_that_hides_with_its_job_out_or_stored_takes_the_job_and_sends_its_hidden_frame() {
+    let files = GuestFiles::write("hidden_wait", 1);
+    let mut shell = open_waking_guest(&files, 0);
+    let rect = shell.calculate_view_rects()[0];
+    let send_job = |shell: &mut Shell| {
+        let context = shell.build_frame_context(0, rect, false, 0);
+        let mut timings = FrameTimings::default();
+        let settings = SettingsState::default();
+        let view = shell.get_view_mut(0);
+        let job = view.dispatch_render(context, false, &settings, &mut timings);
+        shell
+            .workers
+            .send_job(job.expect("a guest View hands out a job"));
+    };
+    send_job(&mut shell);
+    shell.set_window_hidden(true);
+    shell.wait_for_job_out(0);
+    assert!(!shell.get_view(0).has_returned_job());
+
+    shell.set_window_hidden(false);
+    wait_for_arrivals(&mut shell);
+    FrameBuffers::new().draw_past_deadline(&mut shell);
+    wait_for_arrivals(&mut shell);
+    send_job(&mut shell);
+    while !shell.get_view(0).has_returned_job() {
+        shell.exchange_worker_jobs();
+        thread::yield_now();
+    }
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    shell.advance_deadlines(Instant::now());
+    wait_for_arrivals(&mut shell);
+    let hidden = &shell.tabs[0].views[0];
+    assert_eq!(
+        hidden.read_guest_frame_context().input_flags,
+        FRAME_INPUT_HIDDEN
+    );
+}
+
+// Catches a spent budget that drops a timer or runs it early, a first hidden frame that waits for the budget, a hidden frame
+// the budget never charges, and a refill past the whole budget.
+#[test]
+fn a_spent_budget_holds_a_hidden_timer_back_and_never_the_first_hidden_frame() {
+    let mut budget = HiddenBudget::new(0);
+    budget.charge(60_000_000, 0);
+    assert_eq!(budget.calculate_refilled_us(), 12_000_000);
+    budget.charge(0, 12_000_000);
+    assert_eq!(budget.instructions, 0);
+    budget.charge(0, 240_000_000);
+    assert_eq!(budget.instructions, HIDDEN_BUDGET_INSTRUCTIONS);
+
+    let files = GuestFiles::write("hidden_budget", 1);
+    let mut shell = open_waking_guest(&files, REDRAW_AT_US);
+    let pubkey = shell.get_view(0).get_pubkey().unwrap();
+    let spent = HiddenBudget {
+        instructions: -HIDDEN_BUDGET_INSTRUCTIONS,
+        updated_us: 0,
+    };
+    shell.hidden_budgets.insert(pubkey, spent);
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    shell.advance_deadlines(Instant::now());
+    assert!(shell.tabs[0].views[0].is_in_flight());
+    wait_for_arrivals(&mut shell);
+    let refilled_us = shell.hidden_budgets[&pubkey].calculate_refilled_us();
+    assert!((60_000_001..61_000_000).contains(&refilled_us));
+    let due_us = shell.calculate_hidden_due_us(&shell.tabs[0].views[0]);
+    assert_eq!(due_us, Some(61_000_000));
+    let wake = shell.started + Duration::from_secs(61);
+    assert_eq!(shell.get_next_deadline(), Some(wake));
+}
+
+// Catches a change of the environment that misses a hidden View, reaches it twice or as an older value, or runs a hidden
+// guest by itself, and a shown frame that leaves it behind.
+#[test]
+fn a_change_of_the_environment_waits_in_a_hidden_view_in_the_place_of_the_one_before() {
+    let files = GuestFiles::write("hidden_environment", 1);
+    let mut shell = open_waking_guest(&files, 0);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    shell.advance_deadlines(Instant::now());
+    wait_for_arrivals(&mut shell);
+    for utc_offset_minutes in [60, 180] {
+        let environment = HostEnvironment {
+            utc_offset_minutes,
+            ..HostEnvironment::default()
+        };
+        assert!(shell.update_environment(environment));
+    }
+    shell.advance_deadlines(Instant::now());
+    assert!(!shell.tabs[0].views[0].is_in_flight());
+
+    let first_tab = item_id(TAB_ID_NAME, shell.tabs[0].serial);
+    shell.apply_shell_action(first_tab, 1280, 800);
+    buffers.draw_past_deadline(&mut shell);
+    wait_for_arrivals(&mut shell);
+    let view = shell.get_view(0);
+    let context = view.read_guest_frame_context();
+    assert_eq!(context.input_flags & FRAME_INPUT_SHOWN, FRAME_INPUT_SHOWN);
+    let offsets: Vec<_> = (view.read_guest_events().iter())
+        .filter_map(|sent| sent.event.environment())
+        .map(|environment| environment.utc_offset_minutes)
+        .collect();
+    assert_eq!(offsets, [180]);
+}
+
+// Catches a timer of a View on screen that paces the present or never wakes the loop.
+#[test]
+fn a_timer_on_screen_wakes_the_loop_and_leaves_the_present_unpaced() {
+    let files = GuestFiles::write("shown_timer", 1);
+    let mut shell = open_waking_guest(&files, REDRAW_AT_US);
+    FrameBuffers::new().draw(&mut shell);
+    assert!(!shell.paces_redraw() && !shell.has_redraw_request());
+    assert_eq!(shell.get_next_deadline(), Some(shell.started + REDRAW_WAKE));
+    shell.started = Instant::now() - REDRAW_WAKE;
+    assert!(shell.has_redraw_request() && !shell.paces_redraw());
 }
 
 // Catches captured motion and typed text that the adoption of the job that was out consumes before any job carries them to the guest.
@@ -3135,7 +3335,7 @@ fn the_opening_frame_of_a_guest_receives_the_environment_once() {
     let packed = nak_pack::pack(&read_guest_elf("keys"), &TEST_KEY).unwrap();
     fs::write(&files.paths[0], packed.image).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
-    shell.set_environment(HostEnvironment {
+    shell.update_environment(HostEnvironment {
         locale: "el-GR".to_owned(),
         utc_offset_minutes: 120,
         env_flags: ENV_DARK,
@@ -4314,6 +4514,19 @@ fn open_workspace_guest(files: &GuestFiles, name: &str) -> Shell {
     let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).unwrap();
     fs::write(&files.paths[0], packed.image).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.render_opening_frame(1280, 800);
+    shell
+}
+
+fn open_waking_guest(files: &GuestFiles, wake_at_us: u64) -> Shell {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let image = build_waking_frame_image(&[root], "Clock", wake_at_us);
+    fs::write(&files.paths[0], image).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.started = Instant::now() + CLOCK_MARGIN;
     shell.render_opening_frame(1280, 800);
     shell
 }

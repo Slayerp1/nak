@@ -9,7 +9,7 @@ use std::ptr;
 use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ash::{Device, Entry, Instance, ext, khr, vk};
 use bytemuck::{Pod, Zeroable};
@@ -48,6 +48,9 @@ const SURFACE_EXTENSIONS: [&CStr; 3] = [
 ];
 const PUSH_CONSTANT_BYTES: u32 = size_of::<PushConstants>() as u32;
 const FRAMES_IN_FLIGHT: usize = 2;
+/// The longest wait for the GPU before a frame, after which the window counts as stalled.
+pub const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+const GPU_WAIT_TIMEOUT_NS: u64 = GPU_WAIT_TIMEOUT.as_nanos() as u64;
 pub(crate) const RING_SLOT_BYTES: usize = 4 * 1024 * 1024;
 const RING_SLOT_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
 const ATLAS_SLOT_BYTES: usize = 2 * 1024 * 1024;
@@ -141,6 +144,16 @@ impl fmt::Display for RendererError {
 pub enum FrameOutcome {
     Presented,
     SwapchainOutOfDate,
+    /// No image came within the wait the frame was given, and the frame was dropped with nothing submitted.
+    TimedOut,
+}
+
+/// How a frame starts, with a slot to write it into, with no swapchain to draw on, or with a GPU that held the last frames
+/// past the wait the frame was given.
+pub enum FrameStart<'a> {
+    Open(FrameSlot<'a>),
+    NoSwapchain,
+    TimedOut,
 }
 
 #[rustfmt::skip]
@@ -176,6 +189,7 @@ pub struct VulkanBase {
     acquire_semaphores  : [vk::Semaphore; FRAMES_IN_FLIGHT],
     timestamps          : Option<vk::QueryPool>,
     timestamp_period_ns : f32,
+    is_gpu_stuck        : bool,
 }
 
 impl VulkanBase {
@@ -391,6 +405,7 @@ impl VulkanBase {
             acquire_semaphores,
             timestamps,
             timestamp_period_ns: gpu.timestamp_period,
+            is_gpu_stuck: false,
         })
     }
 
@@ -510,7 +525,12 @@ impl VulkanBase {
 }
 
 impl Drop for VulkanBase {
+    // @INVARIANT A GPU that never finished the last frame leaves every handle to the end of the process, so a close never
+    // waits for it
     fn drop(&mut self) {
+        if self.is_gpu_stuck {
+            return;
+        }
         // @SAFETY The device is idle after the wait, every handle below was created by this base, and each is destroyed once
         unsafe {
             let _ = self.device.device_wait_idle();
@@ -606,7 +626,9 @@ impl Renderer {
             wait_us: 0.0,
         };
         timer.time_call("surface queries", || renderer.configure_surface())?;
-        timer.time_call("first swapchain", || renderer.recreate_swapchain())?;
+        timer.time_call("first swapchain", || {
+            renderer.recreate_swapchain(GPU_WAIT_TIMEOUT_NS).map(drop)
+        })?;
         Ok(renderer)
     }
 
@@ -658,29 +680,36 @@ impl Renderer {
         self.swapchain_present_mode == vk::PresentModeKHR::FIFO
     }
 
-    pub fn begin_frame(&mut self) -> Result<Option<FrameSlot<'_>>, RendererError> {
+    // @INVARIANT Every wait for the GPU of a frame ends after `wait_ns`, so a GPU that waits for an image the compositor
+    // never releases stalls the window and leaves the event loop running
+    pub fn begin_frame(&mut self, wait_ns: u64) -> Result<FrameStart<'_>, RendererError> {
         if self.swapchain_is_stale {
-            self.recreate_swapchain()?;
+            if !self.recreate_swapchain(wait_ns)? {
+                return Ok(FrameStart::TimedOut);
+            }
             if self.swapchain_is_stale {
-                return Ok(None);
+                return Ok(FrameStart::NoSwapchain);
             }
         }
         let slot = self.calculate_slot();
-        let finished_values = [self.frame.saturating_sub(FRAMES_IN_FLIGHT as u64)];
-        let wait = vk::SemaphoreWaitInfo::default()
-            .semaphores(slice::from_ref(&self.base.timeline))
-            .values(&finished_values);
         let wait_started = Instant::now();
-        unsafe { self.base.device.wait_semaphores(&wait, u64::MAX) }
-            .map_err(fail_in("vkWaitSemaphores"))?;
+        let has_finished =
+            self.wait_for_frame(self.frame.saturating_sub(FRAMES_IN_FLIGHT as u64), wait_ns)?;
         self.wait_us = calculate_elapsed_us(wait_started);
+        if !has_finished {
+            return Ok(FrameStart::TimedOut);
+        }
         self.read_gpu_time(slot)?;
         let frame_slot = self.base.open_slot(slot, self.extent);
         self.slot_is_open = true;
-        Ok(Some(frame_slot))
+        Ok(FrameStart::Open(frame_slot))
     }
 
-    pub fn end_frame(&mut self, primitive_count: usize) -> Result<FrameOutcome, RendererError> {
+    pub fn end_frame(
+        &mut self,
+        primitive_count: usize,
+        wait_ns: u64,
+    ) -> Result<FrameOutcome, RendererError> {
         assert!(mem::replace(&mut self.slot_is_open, false));
         let slot = self.calculate_slot();
         let command_buffer = self.base.command_buffers[slot];
@@ -690,7 +719,7 @@ impl Renderer {
             let acquire_started = Instant::now();
             let acquired = self.swapchain_loader.acquire_next_image(
                 self.swapchain,
-                u64::MAX,
+                wait_ns,
                 acquire_semaphore,
                 vk::Fence::null(),
             );
@@ -704,8 +733,14 @@ impl Renderer {
                     self.swapchain_is_stale = true;
                     return Ok(FrameOutcome::SwapchainOutOfDate);
                 }
+                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {
+                    return Ok(FrameOutcome::TimedOut);
+                }
                 Err(result) => return Err(fail_in("vkAcquireNextImageKHR")(result)),
             };
+            // @INVARIANT Wayland gets the frame callback only for a frame that reaches the present, because a callback
+            // asked for with no commit after it holds back every later RedrawRequested of winit
+            self.window.pre_present_notify();
             let record_started = Instant::now();
             self.record_frame(
                 command_buffer,
@@ -808,8 +843,9 @@ impl Renderer {
         Ok(())
     }
 
-    fn recreate_swapchain(&mut self) -> Result<(), RendererError> {
-        // @SAFETY The device is idle before the per image objects and the old swapchain are destroyed
+    // Returns false when the GPU still ran the last frames after `wait_ns`, and leaves the swapchain stale then
+    fn recreate_swapchain(&mut self, wait_ns: u64) -> Result<bool, RendererError> {
+        // @SAFETY The last frame finished before the per image objects and the old swapchain are destroyed
         unsafe {
             let capabilities = self
                 .surface_loader
@@ -817,12 +853,11 @@ impl Renderer {
                 .map_err(fail_in("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"))?;
             let extent = choose_extent(&capabilities, self.window.inner_size());
             if extent.width == 0 || extent.height == 0 {
-                return Ok(());
+                return Ok(true);
             }
-            self.base
-                .device
-                .device_wait_idle()
-                .map_err(fail_in("vkDeviceWaitIdle"))?;
+            if !self.wait_for_frame(self.frame - 1, wait_ns)? {
+                return Ok(false);
+            }
             self.destroy_per_image_objects();
             // A present mode change builds the swapchain with a null old_swapchain, because on the RTX 3070 (drivers 610.88 and 621.14) a swapchain built over a retired one with another present mode shows stretched old frames on every later resize, while each acquire and present succeeds and the extent equals the window
             if self.swapchain_present_mode != self.present_mode {
@@ -871,7 +906,22 @@ impl Renderer {
             self.extent = extent;
         }
         self.swapchain_is_stale = false;
-        Ok(())
+        Ok(true)
+    }
+
+    // The frames are the only submissions of the queue while a window draws, so the last one finished is what
+    // vkDeviceWaitIdle waited for
+    fn wait_for_frame(&self, frame: u64, wait_ns: u64) -> Result<bool, RendererError> {
+        let values = [frame];
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(slice::from_ref(&self.base.timeline))
+            .values(&values);
+        // @SAFETY The timeline belongs to this device and the wait reads one value from a local
+        match unsafe { self.base.device.wait_semaphores(&wait, wait_ns) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(result) => Err(fail_in("vkWaitSemaphores")(result)),
+        }
     }
 
     fn calculate_slot(&self) -> usize {
@@ -1002,9 +1052,15 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
-        // @SAFETY The device is idle after the wait, and the window outlives the surface because the renderer holds it
+        if !self
+            .wait_for_frame(self.frame - 1, GPU_WAIT_TIMEOUT_NS)
+            .unwrap_or(false)
+        {
+            self.base.is_gpu_stuck = true;
+            return;
+        }
+        // @SAFETY The last frame finished, and the window outlives the surface because the renderer holds it
         unsafe {
-            let _ = self.base.device.device_wait_idle();
             self.destroy_per_image_objects();
             self.swapchain_loader
                 .destroy_swapchain(self.swapchain, None);

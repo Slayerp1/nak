@@ -258,6 +258,15 @@ pub(crate) fn build_field_steps_image(rows: [[u64; 3]; 2]) -> Vec<u8> {
 /// A guest whose `render()` copies `elements` from `.data` into its frame and names its View `title`, with every text input of
 /// them on one empty buffer at the start of `.data`.
 pub(crate) fn build_static_frame_image(elements: &[UiElement], title: &str) -> Vec<u8> {
+    build_waking_frame_image(elements, title, 0)
+}
+
+/// The guest of `build_static_frame_image` that also writes `wake_at_us` in every frame.
+pub(crate) fn build_waking_frame_image(
+    elements: &[UiElement],
+    title: &str,
+    wake_at_us: u64,
+) -> Vec<u8> {
     let words = size_of_val(elements) / 4;
     assert!(
         FRAME_ELEMENTS_OFFSET as usize + 4 * words <= 2048,
@@ -266,6 +275,7 @@ pub(crate) fn build_static_frame_image(elements: &[UiElement], title: &str) -> V
     let element_count = offset_of!(FrameContext, element_count) as i32;
     let title_offset = offset_of!(FrameContext, title_offset) as i32;
     let title_len = offset_of!(FrameContext, title_len) as i32;
+    let wake_at = offset_of!(FrameContext, wake_at_us) as i32;
     let assemble = |data_offset: u32| {
         let copy = (0..words as i32).flat_map(|word| {
             let source = STATIC_FIELD_BYTES as i32 + 4 * word;
@@ -283,8 +293,11 @@ pub(crate) fn build_static_frame_image(elements: &[UiElement], title: &str) -> V
                 s(SW, A0, T2, title_len),
                 i(ADDI, T2, ZERO, elements.len() as i32),
                 s(SW, A0, T2, element_count),
-                ret(),
             ])
+            .chain(li(T2, wake_at_us as u32))
+            .chain([s(SW, A0, T2, wake_at)])
+            .chain(li(T2, (wake_at_us >> 32) as u32))
+            .chain([s(SW, A0, T2, wake_at + 4), ret()])
             .collect::<Vec<u32>>()
     };
     let data_size = (STATIC_FIELD_BYTES + words * 4 + title.len()) as u32;

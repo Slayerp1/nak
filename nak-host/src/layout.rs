@@ -496,6 +496,7 @@ pub struct CapturedFrame {
     frame_bytes_used  : u32,
     output_flags      : u32,
     redraw_at_us      : u64,
+    wake_at_us        : u64,
     requested_focus   : u64,
 }
 
@@ -531,6 +532,7 @@ impl CapturedFrame {
         self.frame_bytes_used = 0;
         self.output_flags = 0;
         self.redraw_at_us = 0;
+        self.wake_at_us = 0;
         self.requested_focus = 0;
     }
 
@@ -541,20 +543,13 @@ impl CapturedFrame {
     ) -> Result<(), LayoutError> {
         self.text_inputs.clear();
         let ctx = arena.read_frame_context();
-        // @SECURITY A reserved output bit or field fails the frame, so a guest built for a later Host never runs here
-        // with a part of its output dropped
-        let has_reserved_output = (ctx.output_flags & !FRAME_OUTPUT_ACTIVE_BITS) != 0
-            || (ctx.sqe_offset | ctx.sqe_count | ctx.reserved_out0) != 0
-            || ctx.wake_at_us != 0;
-        if has_reserved_output {
-            cold_path();
-            return Err(LayoutError::InvalidFrameOutput);
-        }
+        check_frame_output(&ctx)?;
         let frame_bytes_used = ctx.frame_bytes_used;
         self.frame_bytes_used = frame_bytes_used;
         let readable_tail = arena.calculate_readable_tail(frame_bytes_used);
         self.output_flags = ctx.output_flags;
         self.redraw_at_us = ctx.redraw_at_us;
+        self.wake_at_us = ctx.wake_at_us;
 
         text_bytes.clear();
         self.rgba_scratch.clear();
@@ -580,7 +575,7 @@ impl CapturedFrame {
         }
         self.title.clear();
         if ctx.title_len != 0 {
-            self.capture_title(arena, ctx.title_offset, ctx.title_len, readable_tail)?;
+            capture_title(arena, &ctx, readable_tail, &mut self.title)?;
         }
 
         let mut visitor = Pass0Visitor {
@@ -668,37 +663,6 @@ impl CapturedFrame {
         }
     }
 
-    // @PERF Stays out of line, so the Pass 0 of a frame with no title keeps its body
-    // @SECURITY The whole range of the title is checked before a byte is read, so a guest cannot point the Host at memory
-    // outside its readable sections by writing a long length
-    #[inline(never)]
-    fn capture_title(
-        &mut self,
-        arena: &GuestArena,
-        offset: u32,
-        len: u32,
-        readable_tail: u32,
-    ) -> Result<(), LayoutError> {
-        let mut bytes = [0; MAX_TITLE_SIZE];
-        let Some(copied) = arena.read_prefix(offset, len, readable_tail, &mut bytes) else {
-            cold_path();
-            return Err(LayoutError::TitleOutOfBounds { offset, len });
-        };
-        let text = match str::from_utf8(&bytes[..copied]) {
-            Ok(text) => text,
-            Err(error) if copied < len as usize && error.error_len().is_none() => {
-                str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default()
-            }
-            Err(_) => {
-                cold_path();
-                return Err(LayoutError::InvalidTitleUtf8);
-            }
-        };
-        let kept = text.chars().filter(|&ch| !is_forbidden_metadata_char(ch));
-        self.title.extend(kept);
-        Ok(())
-    }
-
     // @PERF Stays cold and out of line, so a frame with no `WATCH` pays one test of the largest watch the check gathered
     #[cold]
     #[inline(never)]
@@ -783,6 +747,20 @@ impl CapturedFrame {
     }
 }
 
+/// Reads the output of a hidden frame with no Pass 0, the reserved fields, the title into `title` and the `wake_at_us` it
+/// returns. The elements of the frame stay in the guest and the `CapturedFrame` of the solver keeps the last frame the
+/// window showed.
+pub fn capture_hidden_output(arena: &GuestArena, title: &mut String) -> Result<u64, LayoutError> {
+    let ctx = arena.read_frame_context();
+    check_frame_output(&ctx)?;
+    title.clear();
+    if ctx.title_len != 0 {
+        let readable_tail = arena.calculate_readable_tail(ctx.frame_bytes_used);
+        capture_title(arena, &ctx, readable_tail, title)?;
+    }
+    Ok(ctx.wake_at_us)
+}
+
 /// Host-side 5-Pass Clay-style Layout Solver.
 #[rustfmt::skip]
 #[derive(Default)]
@@ -824,6 +802,10 @@ impl LayoutSolver {
 
     pub fn get_redraw_at_us(&self) -> u64 {
         self.frame.redraw_at_us
+    }
+
+    pub fn get_wake_at_us(&self) -> u64 {
+        self.frame.wake_at_us
     }
 
     pub fn get_requested_focus(&self) -> u64 {
@@ -3792,6 +3774,49 @@ impl Pass0Visitor<'_> {
         }
         Ok((text_bytes.len() - start) as u32)
     }
+}
+
+// @SECURITY A reserved output bit or field fails the frame, so a guest built for a later Host never runs here with a part
+// of its output dropped
+fn check_frame_output(ctx: &FrameContext) -> Result<(), LayoutError> {
+    let has_reserved_output = (ctx.output_flags & !FRAME_OUTPUT_ACTIVE_BITS) != 0
+        || (ctx.sqe_offset | ctx.sqe_count | ctx.reserved_out0) != 0;
+    if has_reserved_output {
+        cold_path();
+        return Err(LayoutError::InvalidFrameOutput);
+    }
+    Ok(())
+}
+
+// @PERF Stays out of line, so the Pass 0 of a frame with no title keeps its body
+// @SECURITY The whole range of the title is checked before a byte is read, so a guest cannot point the Host at memory
+// outside its readable sections by writing a long length
+#[inline(never)]
+fn capture_title(
+    arena: &GuestArena,
+    ctx: &FrameContext,
+    readable_tail: u32,
+    out: &mut String,
+) -> Result<(), LayoutError> {
+    let [offset, len] = [ctx.title_offset, ctx.title_len];
+    let mut bytes = [0; MAX_TITLE_SIZE];
+    let Some(copied) = arena.read_prefix(offset, len, readable_tail, &mut bytes) else {
+        cold_path();
+        return Err(LayoutError::TitleOutOfBounds { offset, len });
+    };
+    let text = match str::from_utf8(&bytes[..copied]) {
+        Ok(text) => text,
+        Err(error) if copied < len as usize && error.error_len().is_none() => {
+            str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default()
+        }
+        Err(_) => {
+            cold_path();
+            return Err(LayoutError::InvalidTitleUtf8);
+        }
+    };
+    let kept = text.chars().filter(|&ch| !is_forbidden_metadata_char(ch));
+    out.extend(kept);
+    Ok(())
 }
 
 // @SECURITY A record lies whole inside the table, its mask names a component and no unknown bit, the reserved bits of its

@@ -180,6 +180,7 @@ pub struct Ui<S> {
     overflow             : bool,
     redraw_requested     : bool,
     redraw_at_us         : u64,
+    wake_at_us           : u64,
     capture_requested    : bool,
     hover_wake_requested : bool,
     hover_ids            : [u64; FRAME_HOVER_IDS],
@@ -214,6 +215,7 @@ impl<S: ElementSink> Ui<S> {
             overflow: false,
             redraw_requested: false,
             redraw_at_us: 0,
+            wake_at_us: 0,
             capture_requested: false,
             hover_wake_requested: false,
             hover_ids: frame.hover_ids.map(clear_disabled),
@@ -716,14 +718,24 @@ impl<S: ElementSink> Ui<S> {
 
     /// Asks the Host to call `render()` again once `FrameContext::timestamp_us` has reached `timestamp_us`. The earliest time asked in a frame wins, and 0 asks for nothing.
     pub fn request_redraw_at(&mut self, timestamp_us: u64) {
-        if timestamp_us != 0 && (self.redraw_at_us == 0 || timestamp_us < self.redraw_at_us) {
-            self.redraw_at_us = timestamp_us;
-        }
+        self.redraw_at_us = keep_earliest(self.redraw_at_us, timestamp_us);
     }
 
     /// The earliest time this frame passed to `request_redraw_at`, or 0.
     pub fn requested_redraw_at(&self) -> u64 {
         self.redraw_at_us
+    }
+
+    /// Asks the Host to call `render()` again once `FrameContext::timestamp_us` has reached `timestamp_us`, also while the
+    /// View is hidden, as `FrameContext::wake_at_us` describes. A clock in a title asks for the next second. The earliest
+    /// time asked in a frame wins, and 0 asks for nothing.
+    pub fn request_wake_at(&mut self, timestamp_us: u64) {
+        self.wake_at_us = keep_earliest(self.wake_at_us, timestamp_us);
+    }
+
+    /// The earliest time this frame passed to `request_wake_at`, or 0.
+    pub fn requested_wake_at(&self) -> u64 {
+        self.wake_at_us
     }
 
     /// A guest asks in every frame it wants the keys and the mouse, and a click inside its View then sends them to it.
@@ -2159,6 +2171,15 @@ const fn calculate_item_tag(name: &str) -> u32 {
 
 const fn replace_zero(hash: u64) -> u64 {
     if hash == 0 { 1 } else { hash }
+}
+
+// The earlier of two times a frame asked for, with 0 for no time
+const fn keep_earliest(kept_us: u64, asked_us: u64) -> u64 {
+    if asked_us != 0 && (kept_us == 0 || asked_us < kept_us) {
+        asked_us
+    } else {
+        kept_us
+    }
 }
 
 const fn with_container_mode(flags: u32, mode: u32) -> u32 {

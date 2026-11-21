@@ -14,12 +14,13 @@ use crate::layout::{NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::sandbox::test_support::{
     TEST_KEY, build_overlapping_frame_image, build_panic_image, build_static_frame_image,
-    build_timed_redraw_image, counted_loop_image, counted_output_loop_image,
+    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
+    counted_output_loop_image,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use nak_abi::{
-    ARENA_CODE_OFFSET, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, NAK_MAGIC, PRIM_KIND_PIXELS, UiElement,
-    WIRE_STATUS_OK, WIRE_VERSION,
+    ARENA_CODE_OFFSET, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, LAYOUT_TEXT_WRAP,
+    LEAF_KIND_MASK, NAK_MAGIC, PRIM_KIND_PIXELS, UiElement, WIRE_STATUS_OK, WIRE_VERSION,
 };
 use nak_ui::item_id;
 use winit::event::Ime;
@@ -48,6 +49,10 @@ const OTHER_KEY: [u8; 32] = [0x11; 32];
 const MARK_DEADLINE: Duration = Duration::from_millis(1);
 const SPLICE_FIELD: u64 = 7;
 const SPLICE_CAPACITY: usize = 32;
+const FIRST_WAKE_US: u64 = 2_000_000;
+const HIDDEN_WAKE_US: u64 = 7_500_000;
+const HIDDEN_RUN_US: u64 = 2_300_000;
+const WALL_CLOCK_MS: u64 = 1_800_000_000_000;
 
 /// An event of the input region of the last frame of a guest with the text it points at, as a test reads it back.
 pub(crate) struct SentEvent {
@@ -834,6 +839,123 @@ fn a_view_that_stops_running_or_fails_its_reload_loses_the_ring() {
     assert!(!view.reload_file(&path));
     fs::remove_file(&path).unwrap();
     assert_eq!(view.focus_ring_index, None);
+}
+
+// Catches a hidden frame that swaps the frame of the solver or takes its title, sends the edit of a field
+// or drops it, carries the pointer or the hover, misses the title or the timer of the guest, leaves a fault or a reserved
+// output of the guest unseen, or leaves the focus on a field of a guest that stopped.
+#[test]
+fn a_hidden_frame_applies_only_the_title_and_the_timer_of_the_guest() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let field = UiElement {
+        id: SPLICE_FIELD,
+        parent_idx: 0,
+        layout_flags: TEXT_INPUT_LEAF,
+        ..UiElement::default()
+    };
+    let shown = build_waking_frame_image(&[root, field], "Shown", FIRST_WAKE_US);
+    let hidden = build_waking_frame_image(&[root], "Hidden", HIDDEN_WAKE_US);
+    let mut view = open_image(shown);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    view.focus_field(SPLICE_FIELD);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let field_edit = view.input.field_edit.as_mut().unwrap();
+    field_edit.edit = TextEdit::new("typed", SPLICE_CAPACITY, false);
+    field_edit.pending_flags = FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED;
+    let elements = view.solver.elements().to_vec();
+    assert!(!view.set_hidden(false) && view.set_hidden(true));
+    assert!(view.needs_first_hidden_frame());
+
+    view.replace_guest_instance(&hidden);
+    let mut job = (view.dispatch_hidden_render(HIDDEN_RUN_US, WALL_CLOCK_MS))
+        .expect("a hidden guest View that holds its instance hands out a hidden frame");
+    assert!(job.is_hidden() && !view.needs_first_hidden_frame());
+    job.run();
+    view.adopt_hidden_render(job, HIDDEN_RUN_US);
+    assert_eq!(view.solver.elements(), elements);
+    assert_eq!(
+        [view.solver.get_title(), &view.get_title()],
+        ["Shown", "Hidden"]
+    );
+    assert_eq!(view.get_wake_at_us(), HIDDEN_WAKE_US);
+    let pending_flags = view.input.field_edit.as_ref().unwrap().pending_flags;
+    assert_eq!(
+        pending_flags,
+        FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED
+    );
+    let context = view.read_guest_frame_context();
+    assert_eq!(context.input_flags, FRAME_INPUT_HIDDEN);
+    assert_eq!([context.mouse_x, context.mouse_y], [-1, -1]);
+    assert_eq!([context.hover_id, context.clicked_id], [0, 0]);
+    assert_eq!(context.focused_id, SPLICE_FIELD);
+    assert_eq!(context.wall_clock_ms, WALL_CLOCK_MS);
+
+    let reserved = counted_output_loop_image(1, FRAME_OUTPUT_HOLD);
+    for (image, is_guest_fault) in [(reserved, false), (build_panic_image(), true)] {
+        let fielded = build_waking_frame_image(&[root, field], "", FIRST_WAKE_US);
+        let mut view = open_image(fielded);
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        view.focus_field(SPLICE_FIELD);
+        view.set_hidden(true);
+        view.replace_guest_instance(&image);
+        let mut job = view.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
+        job.run();
+        view.adopt_hidden_render(job, HIDDEN_RUN_US);
+        let ViewState::Failed(error) = &view.state else {
+            panic!("the guest fails, the view is {:?}", view.state);
+        };
+        assert_eq!(matches!(error, ViewError::Guest(_)), is_guest_fault);
+        assert!(is_guest_fault || *error == ViewError::Layout(LayoutError::InvalidFrameOutput));
+        assert!(view.calculate_hidden_wake_us().is_none());
+        assert_eq!(view.focused_id(), 0);
+    }
+}
+
+// Catches a timer that counts as an animation, a wake asked for at once that runs unpaced, one a View on screen never wakes
+// for, a hidden timer that runs twice in one
+// second or wakes off a whole second, and a View shown again that never sends its shown frame.
+#[test]
+fn a_timer_wakes_a_view_on_screen_at_its_time_and_a_hidden_one_at_its_next_whole_second() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let mut view = open_image(build_waking_frame_image(&[root], "", FIRST_WAKE_US));
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    assert!(!view.is_animating());
+    assert!(!view.is_redraw_due(FIRST_WAKE_US - 1) && view.is_redraw_due(FIRST_WAKE_US));
+    assert_eq!(view.calculate_hidden_wake_us(), None);
+    let late = FrameContext {
+        timestamp_us: FIRST_WAKE_US,
+        ..FrameContext::default()
+    };
+    view.render(late, &mut FrameTimings::default());
+    assert!(view.is_animating());
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    assert!(!view.is_animating());
+
+    view.set_hidden(true);
+    let mut job = view.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
+    job.run();
+    view.adopt_hidden_render(job, HIDDEN_RUN_US);
+    assert_eq!(view.calculate_hidden_wake_us(), Some(3_000_000));
+    view.wake_at_us = HIDDEN_WAKE_US;
+    assert_eq!(view.calculate_hidden_wake_us(), Some(8_000_000));
+    view.last_hidden_run_us = 3_000_000;
+    view.wake_at_us = 3_000_000;
+    assert_eq!(view.calculate_hidden_wake_us(), Some(4_000_000));
+    view.wake_at_us = 0;
+    assert_eq!(view.calculate_hidden_wake_us(), None);
+
+    view.set_hidden(false);
+    assert!(view.needs_shown_frame());
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let context = view.read_guest_frame_context();
+    assert_eq!(context.input_flags & FRAME_INPUT_SHOWN, FRAME_INPUT_SHOWN);
+    assert!(!view.needs_shown_frame());
 }
 
 fn open_showcase(name: &str) -> View {

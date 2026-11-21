@@ -43,6 +43,8 @@ const FIELD_ID_NAME: &str = "field";
 const FOCUS_FIELD: u64 = id("focus_field");
 const SENT: u64 = id("sent");
 const NOTES: u64 = id("notes");
+const OPEN_MODAL: u64 = id("open_modal");
+const CLOSE_MODAL: u64 = id("close_modal");
 const ANIMATION_WAIT: Duration = Duration::from_millis(20);
 const REDRAW_AT_US: u64 = 2_500;
 const REDRAW_WAKE: Duration = Duration::from_millis(3);
@@ -1584,7 +1586,7 @@ fn showcase_fields_hand_every_edit_and_enter_to_the_guest_before_the_focus_moves
     );
 
     shell.apply_ime(&Ime::Commit("y".to_owned()));
-    shell.apply_field_key(&Key::Named(NamedKey::Tab), false);
+    shell.move_keyboard_focus(false);
     shell.apply_ime(&Ime::Commit("z".to_owned()));
     shell.apply_field_key(&Key::Named(NamedKey::Escape), false);
     let texts = [first, second].map(|field| read_view_text(&shell, field));
@@ -1598,7 +1600,7 @@ fn showcase_fields_hand_every_edit_and_enter_to_the_guest_before_the_focus_moves
     let edit = read_field_edit(&shell);
     assert_eq!((edit.get_caret(), edit.get_selected_text()), (2, None));
 
-    shell.apply_field_key(&Key::Named(NamedKey::Tab), false);
+    shell.move_keyboard_focus(false);
     assert_eq!(read_field_edit(&shell).get_selected_text(), Some("z"));
 }
 
@@ -3127,6 +3129,89 @@ fn a_paste_past_the_room_of_one_frame_reaches_the_guest_whole_over_several_frame
     assert_eq!(read_view_text(&shell, NOTES), pasted);
 }
 
+// Catches a first Tab with no focus that finds nothing or skips the buttons of a guest, a focus above the part of the page in
+// sight that the page does not scroll to, an Enter or a Space on a focused button that presses nothing, a focus that stays on
+// a button behind a modal the guest opened, a Tab that leaves the modal, a ring that is not drawn or stays drawn, and a press
+// with the mouse that keeps the ring.
+#[test]
+fn tab_walks_the_controls_of_a_guest_and_enter_or_space_presses_the_one_with_focus() {
+    let files = GuestFiles::write("keyboard_focus", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "showcase");
+    buffers.draw(&mut shell);
+    assert!(shell.move_keyboard_focus(false));
+    let first = shell.get_view(0).get_focused_id();
+    let solver = shell.get_view(0).get_solver();
+    assert_eq!(Some(first), solver.find_next_focus(0, false));
+    assert!(shell.get_view(0).input.field_edit.is_none());
+
+    let max_scroll_y = shell.get_view(0).calculate_max_scroll_y();
+    assert!(max_scroll_y > 0);
+    shell.get_view_mut(0).clear_keyboard_focus();
+    shell.get_view_mut(0).input.scroll_y = max_scroll_y;
+    buffers.draw(&mut shell);
+    assert!(shell.move_keyboard_focus(false));
+    assert!(shell.get_view(0).input.scroll_y < max_scroll_y);
+    buffers.draw(&mut shell);
+    let view = shell.get_view(0);
+    let index = view.get_solver().find_focusable_index(first).unwrap();
+    let top = view.get_solver().get_node_rect(0).y;
+    assert!(view.get_solver().get_node_rect(index).y >= top);
+
+    shell.focus_field(0, 0);
+    shell.get_view_mut(0).show_keyboard_focus(OPEN_MODAL);
+    assert_eq!(shell.get_view(0).input.focus_ring_id, OPEN_MODAL);
+    for _ in 0..CACHE_IDLE_FRAMES {
+        buffers.draw(&mut shell);
+    }
+    let with_ring = buffers.draw(&mut shell).primitive_count;
+    shell.get_view_mut(0).clear_keyboard_focus();
+    assert_eq!(buffers.draw(&mut shell).primitive_count + 1, with_ring);
+    shell.get_view_mut(0).show_keyboard_focus(OPEN_MODAL);
+    assert!(shell.press_keyboard_focus());
+    assert!(!shell.get_view(0).input.queue.has_waking_events());
+    buffers.draw(&mut shell);
+    assert_eq!(read_frame_clicked_id(&shell), OPEN_MODAL);
+    let view = shell.get_view(0);
+    assert_eq!([view.get_focused_id(), view.input.focus_ring_id], [0, 0]);
+    let mut stops = Vec::new();
+    for _ in 0..3 {
+        shell.move_keyboard_focus(false);
+        stops.push(shell.get_view(0).get_focused_id());
+    }
+    assert_eq!(stops, [CLOSE_MODAL, CLOSE_MODAL, CLOSE_MODAL]);
+    assert!(shell.press_keyboard_focus());
+    buffers.draw(&mut shell);
+    assert_eq!(read_frame_clicked_id(&shell), CLOSE_MODAL);
+
+    buffers.draw(&mut shell);
+    shell.move_keyboard_focus(false);
+    assert_ne!(shell.get_view(0).input.focus_ring_id, 0);
+    click_view_element(&mut shell, &mut buffers, OPEN_MODAL);
+    let view = shell.get_view(0);
+    assert_eq!(
+        [view.input.keyboard_focus, view.input.focus_ring_id],
+        [0, 0]
+    );
+}
+
+// Catches a control of the settings page that Enter or Space leaves as it was, and one that runs an action other than the one
+// its click runs.
+#[test]
+fn enter_on_a_focused_control_of_the_settings_page_runs_its_action() {
+    let dir = TempDir::create("shell-settings-keyboard");
+    let mut shell = Shell::new(View::from_page(HostPage::Settings));
+    shell.set_settings(read_temp_settings(&dir, Settings::default()));
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let always = find_settings_button(shell.get_view(0), SettingsAction::AlwaysShowAddressBar);
+    shell.get_view_mut(0).show_keyboard_focus(always.unwrap());
+    assert!(shell.press_keyboard_focus());
+    let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
+    assert_eq!(written, "address_bar=always\n");
+}
+
 // Catches a Tab on a View whose job is out that looks for the next field in the frame before that job, so the focus lands on a field the job took off the screen.
 #[test]
 fn a_tab_on_a_view_whose_job_is_out_looks_for_the_next_field_in_the_frame_of_that_job() {
@@ -3137,7 +3222,7 @@ fn a_tab_on_a_view_whose_job_is_out_looks_for_the_next_field_in_the_frame_of_tha
     press_view_element(&mut shell, TELEMETRY_SECTION);
     buffers.draw_past_deadline(&mut shell);
     press_view_element(&mut shell, item_id(FIELD_ID_NAME, 0));
-    assert!(shell.apply_field_key(&Key::Named(NamedKey::Tab), false));
+    assert!(shell.move_keyboard_focus(false));
     assert!(shell.get_view(0).input.field_edit.is_none());
 }
 

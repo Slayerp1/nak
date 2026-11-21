@@ -827,6 +827,7 @@ fn solve_and_compare(
             .map(|field| field.edit.to_focused_field(field.id)),
         hot_index: None,
         is_pressed: false,
+        focus_ring_id: view.input.focus_ring_id,
     };
     let atlas_base = (PIXELS.len() + slot * SOLVE_ATLAS_BYTES) as u32;
     let mut atlas_slot = vec![0u8; SOLVE_ATLAS_BYTES];

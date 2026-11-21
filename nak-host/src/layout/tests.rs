@@ -9,8 +9,10 @@ use crate::atlas::{Atlas, PIXELS};
 use crate::measure::measure;
 use crate::sandbox::test_support::test_header;
 use nak_abi::{
-    FONT_PX_MASK, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
-    FRAME_OUTPUT_HOLD, ICON_PLUS, NakHeader, SectionLayout, TEXT_INPUT_HEADER_SIZE,
+    A11Y_DISABLED, A11Y_MODAL, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED,
+    FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, ICON_PLUS, NakHeader, ROLE_BUTTON,
+    ROLE_CHECKBOX, ROLE_DIALOG, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, SectionLayout,
+    TEXT_INPUT_HEADER_SIZE,
 };
 use nak_ui::{
     BUTTON_HEIGHT, CHECKBOX_SIZE, DISABLED_ALPHA, ICON_FONT_SIZE, IntoStyle, Paint, Style, Theme,
@@ -871,7 +873,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     );
 }
 
-// Catches a Tab that follows the order of the ids after the duplicate check sorts them, a Shift+Tab that steps forward, and a requested focus that names no text input of the frame.
+// Catches a Tab that follows the order of the ids after the duplicate check sorts them, a Shift+Tab that steps forward, and a requested focus that names no element of the frame that takes the focus.
 #[test]
 fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_else() {
     let mut arena = TestArena::new();
@@ -886,7 +888,7 @@ fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_e
     elements[0].parent_idx = u32::MAX;
     let mut solver = LayoutSolver::new();
     arena.capture(&mut solver, &elements, 0).unwrap();
-    let steps = [false, true].map(|is_backward| solver.find_next_text_input(1, is_backward));
+    let steps = [false, true].map(|is_backward| solver.find_next_focus(1, is_backward));
     assert_eq!(steps, [Some(3), Some(2)]);
 
     let request_focus = |arena: &mut TestArena, solver: &mut LayoutSolver, id: u64| {
@@ -898,6 +900,81 @@ fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_e
     };
     let kept = [3, 7].map(|id| request_focus(&mut arena, &mut solver, id));
     assert_eq!(kept, [3, 0]);
+}
+
+// Catches a Tab that stops on an element with no role, a disabled one or the second copy of an id, a first Tab that finds
+// nothing with no focus, a Shift+Tab that does not start from the last stop, a Tab that leaves an open modal or lands on the
+// elements behind it, a modal with nothing to focus that hands the Tab elsewhere, and a ring drawn on an element it never
+// takes or around the wrong box.
+#[test]
+fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let element = |id, parent_idx, role, a11y_flags| UiElement {
+        id,
+        parent_idx,
+        role,
+        a11y_flags,
+        width: 40,
+        height: 20,
+        ..Default::default()
+    };
+    let page = [
+        element(1, u32::MAX, 0, 0),
+        element(2, 0, ROLE_BUTTON, 0),
+        element(3, 0, 0, 0),
+        element(4, 0, ROLE_CHECKBOX, A11Y_DISABLED),
+        element(5, 0, ROLE_LINK, 0),
+        element(2, 0, ROLE_BUTTON, 0),
+        element(DISABLED_ID, 0, ROLE_BUTTON, 0),
+        element(6, 0, ROLE_TAB, 0),
+    ];
+    arena.capture(&mut solver, &page, 0).unwrap();
+    let walk = |solver: &LayoutSolver, is_backward| {
+        let mut stops = Vec::new();
+        let mut focused = 0;
+        for _ in 0..4 {
+            focused = solver.find_next_focus(focused, is_backward).unwrap();
+            stops.push(focused);
+        }
+        stops
+    };
+    assert_eq!(walk(&solver, false), [2, 5, 6, 2]);
+    assert_eq!(walk(&solver, true), [6, 5, 2, 6]);
+    assert_eq!(solver.find_focusable_index(2), Some(1));
+
+    let mut with_modal = page.to_vec();
+    with_modal.extend([
+        element(7, 0, ROLE_DIALOG, A11Y_MODAL),
+        element(8, 8, ROLE_BUTTON, 0),
+        element(9, 8, ROLE_SWITCH, 0),
+        element(10, 0, ROLE_BUTTON, 0),
+    ]);
+    arena.capture(&mut solver, &with_modal, 0).unwrap();
+    assert_eq!(solver.find_focus_scope(), 8..11);
+    assert_eq!(walk(&solver, false), [8, 9, 8, 9]);
+    assert_eq!(solver.find_focusable_index(2), None);
+    with_modal.truncate(9);
+    arena.capture(&mut solver, &with_modal, 0).unwrap();
+    assert_eq!(solver.find_next_focus(2, false), None);
+
+    arena.capture(&mut solver, &page, 0).unwrap();
+    let atlas = DeterministicAtlas;
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let viewport = ClipRect::from_viewport(0, 0, 800, 600);
+    assert_eq!(solver.build_focus_ring(4, viewport), None);
+    let solved = solver.solve(viewport, 0, -1, -1, 0, None, None, &atlas, &mut prims);
+    assert_eq!(solved.emitted_primitives, 0);
+    let link = solver.get_node_rect(4);
+    let ring = solver.build_focus_ring(4, viewport).unwrap();
+    assert_eq!(ring.pos, [link.x as f32 - 4.0, link.y as f32 - 4.0]);
+    assert_eq!(ring.size, [link.w as f32 + 8.0, link.h as f32 + 8.0]);
+    assert_eq!(
+        [ring.bg_color, ring.border_color],
+        [0, Theme::MOCHA.primary]
+    );
+    let outside = ClipRect::from_viewport(0, 600, 800, 600);
+    assert_eq!(solver.build_focus_ring(4, outside), None);
 }
 
 // Catches a Pass 0 that accepts a frame whose last text ends inside a character, that drops the line breaks of a field of one line before its check so the character they cut joins again, that names an element other than the first text that is not UTF-8 by itself, that reads the pixels of a picture as text while it looks for that element, or that rejects texts and fields with characters of two to four bytes.

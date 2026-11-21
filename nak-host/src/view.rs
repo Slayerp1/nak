@@ -110,6 +110,10 @@ pub struct InputState {
     /// The edit or the Enter of a field the focus left before a `render()` carried it, sent ahead of the field with focus.
     pub departed_edit    : Option<FieldEdit>,
     pub queue            : InputQueue,
+    /// The element other than a text input that has the keyboard focus, or 0.
+    pub keyboard_focus   : u64,
+    /// The element the keyboard moved the focus to, drawn with the focus ring, or 0.
+    pub focus_ring_id    : u64,
     pub pending_click    : Option<u64>,
     pub pressed_id       : u64,
 }
@@ -153,6 +157,7 @@ pub struct View {
     solved_hot_index   : Option<u32>,
     solve_cache        : SolveCache,
     input_bytes        : Vec<u8>,
+    focus_ring_index   : Option<usize>,
 }
 
 impl View {
@@ -394,12 +399,46 @@ impl View {
     pub fn has_unsent_field_input(&self) -> bool {
         let field = self.input.field_edit.as_ref();
         self.is_running()
-            && (field.map_or(0, |field| field.id) != self.input.focused_field
+            && (self.get_focused_id() != self.input.focused_field
                 || field.is_some_and(|field| field.pending_flags != 0)
                 || self.input.departed_edit.is_some())
     }
 
-    /// Whether the guest of this View has events waiting that run its next `render()`.
+    /// The id of the text input or the other element with the focus, or 0.
+    pub fn get_focused_id(&self) -> u64 {
+        let field = self.input.field_edit.as_ref();
+        field.map_or(self.input.keyboard_focus, |field| field.id)
+    }
+
+    /// Moves the focus to `id` with the focus ring, a text input with all of its text selected and any other element as the
+    /// keyboard focus, and scrolls the page until the element is in sight. The caller hands over a text input already focused.
+    pub fn show_keyboard_focus(&mut self, id: u64) {
+        if self
+            .input
+            .field_edit
+            .as_ref()
+            .is_none_or(|field| field.id != id)
+        {
+            self.input.keyboard_focus = id;
+        }
+        self.input.focus_ring_id = id;
+        self.focus_ring_index = self.solver.find_focusable_index(id);
+        self.scroll_focus_into_view();
+    }
+
+    /// Gives the focus to `id`, an element other than a text input, with no focus ring, as a `request_focus` of the guest does.
+    pub fn set_keyboard_focus(&mut self, id: u64) {
+        self.input.keyboard_focus = id;
+    }
+
+    /// Takes the keyboard focus and the focus ring away, as a press with the mouse does.
+    pub fn clear_keyboard_focus(&mut self) {
+        self.input.keyboard_focus = 0;
+        self.input.focus_ring_id = 0;
+        self.focus_ring_index = None;
+    }
+
+    /// Whether this View runs a guest that takes keys, text and pointer events, which a page of the Host never does.
     pub fn has_unsent_events(&self) -> bool {
         self.is_running() && self.input.queue.has_waking_events()
     }
@@ -440,6 +479,9 @@ impl View {
                 expected_text: None,
             }
         });
+        if new_field.is_some() {
+            self.input.keyboard_focus = 0;
+        }
         let old_field = mem::replace(&mut self.input.field_edit, new_field);
         // @INVARIANT An edit already waiting for a render keeps its place, so the edit of an older field is never dropped for a newer one
         if self.input.departed_edit.is_none() {
@@ -610,8 +652,8 @@ impl View {
         };
         let budget = instance.calculate_input_budget();
         let max_inserted = budget.saturating_sub(SPLICE_HEADER_BYTES) as usize;
+        context.focused_id = self.get_focused_id();
         let input = &mut self.input;
-        context.focused_id = input.field_edit.as_ref().map_or(0, |field| field.id);
         let sent_field = match input.departed_edit.as_mut() {
             Some(departed) => Some(departed),
             None => input.field_edit.as_mut(),
@@ -781,6 +823,7 @@ impl View {
         };
         self.input_bytes = job.input;
         self.sync_field_edit();
+        self.sync_keyboard_focus();
     }
 
     pub fn solve(
@@ -810,6 +853,7 @@ impl View {
             focused_field,
             hot_index: hot_index.map(|index| index as u32),
             is_pressed: self.is_pressed(hot_id),
+            focus_ring_id: self.input.focus_ring_id,
         };
         let pointer = [mouse_x, mouse_y];
         let idle_frames = self
@@ -1152,6 +1196,7 @@ impl View {
             solved_hot_index: None,
             solve_cache: SolveCache::default(),
             input_bytes: Vec::new(),
+            focus_ring_index: None,
         }
     }
 
@@ -1194,7 +1239,7 @@ impl View {
         if let Some(field) = &self.input.field_edit {
             self.solver.set_preedit(field.edit.get_preedit());
         }
-        self.solver.solve(
+        let mut solved = self.solver.solve(
             key.view_rect,
             key.scroll_y,
             mouse_x,
@@ -1204,7 +1249,20 @@ impl View {
             key.focused_field,
             &BakedAtlas,
             out_primitives,
-        )
+        );
+        // @PERF The View writes the ring after the solve, so the solver and the emit of every element keep their body and their state as they were before the focus of the keyboard
+        let ring = (self.focus_ring_index)
+            .and_then(|index| self.solver.build_focus_ring(index, key.view_rect));
+        if let Some(ring) = ring.filter(|_| !out_primitives.is_empty()) {
+            match out_primitives.get_mut(solved.emitted_primitives) {
+                Some(slot) => {
+                    *slot = ring;
+                    solved.emitted_primitives += 1;
+                }
+                None => solved.dropped_primitives += 1,
+            }
+        }
+        solved
     }
 
     fn is_pressed(&self, hot_id: u64) -> bool {
@@ -1236,6 +1294,43 @@ impl View {
                 field.expected_text.as_deref() == Some(solver.get_frame_text(input.index))
             })
         });
+    }
+
+    // @INVARIANT A focus outside the subtree of an open `A11Y_MODAL`, and one on an element the frame dropped or disabled, goes, so Enter and Space never press a control behind a modal
+    fn sync_keyboard_focus(&mut self) {
+        let scope = self.solver.find_focus_scope();
+        let field = self.input.field_edit.as_ref();
+        let field_index = field.and_then(|field| self.solver.find_text_input(field.id));
+        if field_index.is_some_and(|input| !scope.contains(&input.index)) {
+            self.focus_field(0);
+        }
+        let keyboard_focus = self.input.keyboard_focus;
+        if keyboard_focus != 0 && self.solver.find_focusable_index(keyboard_focus).is_none() {
+            self.input.keyboard_focus = 0;
+        }
+        self.focus_ring_index = (self.input.focus_ring_id != 0)
+            .then(|| self.solver.find_focusable_index(self.input.focus_ring_id))
+            .flatten();
+        if self.focus_ring_index.is_none() {
+            self.input.focus_ring_id = 0;
+        }
+    }
+
+    fn scroll_focus_into_view(&mut self) {
+        let Some(index) = self
+            .focus_ring_index
+            .filter(|&index| index < self.solver.count_solved_nodes())
+        else {
+            return;
+        };
+        let rect = self.solver.get_node_rect(index);
+        let top = self.solver.get_node_rect(0).y;
+        let below = rect.y + rect.h - (top + self.view_h);
+        if rect.y < top {
+            self.scroll_by(top - rect.y);
+        } else if below > 0 {
+            self.scroll_by(-below.min(rect.y - top));
+        }
     }
 
     fn get_instance_state(&self) -> Option<&InstanceState> {
@@ -1488,6 +1583,7 @@ struct SolveKey {
     focused_field : Option<FocusedField>,
     hot_index     : Option<u32>,
     is_pressed    : bool,
+    focus_ring_id : u64,
 }
 
 #[derive(Default)]

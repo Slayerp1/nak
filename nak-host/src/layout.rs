@@ -9,12 +9,13 @@ use core::hint::cold_path;
 use core::iter;
 use core::mem;
 use core::ops::{ControlFlow, Range};
+use std::collections::HashSet;
 
 use crate::sandbox::{AppendError, ElementCheck, ElementVisitor, ElementsRead, GuestArena};
 use bytemuck::{Pod, Zeroable};
 use nak_abi::{
-    A11Y_KNOWN_BITS, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END,
-    ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL,
+    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN,
+    ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL,
     CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
     CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DIR_AND_LEVEL_RESERVED_BITS,
     DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
@@ -29,9 +30,10 @@ use nak_abi::{
     LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE,
     MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, PLACEMENT_MASK,
     PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS,
-    UiElement, WATCH_MASK, count_ext_record_words, count_ext_words_before,
+    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
+    WATCH_MASK, count_ext_record_words, count_ext_words_before,
 };
-use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Ui, find_ext_idx};
+use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
 
 pub(crate) const OVERLAY: u32 = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
 pub(crate) const TEXT_INPUT_LEAF: u32 = LEAF_TEXT_INPUT << LEAF_KIND_SHIFT;
@@ -86,6 +88,17 @@ const MAX_TEXT_BYTES: usize = MAX_FRAME_ARENA_SIZE as usize;
 // The bound of every size and position the solver stores. Three of them and the paddings of an element add up inside `i32`, and the page of 10,000 dashboard cards is 604,570 px
 const MAX_PX: i32 = 1 << 29;
 const CARET_WIDTH_PX: i64 = 1;
+const FOCUS_RING_COLOR: u32 = Theme::MOCHA.primary;
+const FOCUS_RING_WIDTH: u8 = 2;
+const FOCUS_RING_GAP_PX: i32 = 2;
+const FOCUSABLE_ROLES: [u8; 6] = [
+    ROLE_BUTTON,
+    ROLE_LINK,
+    ROLE_TEXT_INPUT,
+    ROLE_CHECKBOX,
+    ROLE_SWITCH,
+    ROLE_TAB,
+];
 const PREEDIT_UNDERLINE_PX: i64 = 1;
 const NO_OWNER: u32 = u32::MAX;
 const NO_SIZE_BOUNDS: SizeBounds = SizeBounds {
@@ -602,12 +615,12 @@ impl CapturedFrame {
             });
         }
         self.text_inputs.sort_unstable_by_key(|input| input.index);
-        // @SECURITY An id that names no text input of this frame never reaches the Host focus
-        self.requested_focus = self
-            .text_inputs
-            .iter()
-            .find(|input| input.id == ctx.requested_focus_id)
-            .map_or(0, |input| input.id);
+        // @SECURITY An id that names no element of this frame that takes the focus never reaches the Host focus
+        self.requested_focus = if ctx.requested_focus_id == 0 {
+            0
+        } else {
+            self.find_requested_focus(ctx.requested_focus_id)
+        };
         // @PERF One check over the text of the whole frame. A check per text made Pass 0 of the 10,000 card dashboard 15 % slower
         match String::from_utf8(mem::take(text_bytes)) {
             Ok(text) if !has_invalid_text => {
@@ -622,6 +635,16 @@ impl CapturedFrame {
                 })
             }
         }
+    }
+
+    // @PERF Stays out of line, so the Pass 0 of a frame with no request keeps the body it had before the focus of the keyboard
+    #[cold]
+    #[inline(never)]
+    fn find_requested_focus(&self, id: u64) -> u64 {
+        let elements = self.elements();
+        (elements.iter())
+            .find(|elem| elem.id == id && is_focusable(elem))
+            .map_or(0, |elem| elem.id)
     }
 
     // The first error of a frame is the one a check of each element against `ELEMENT_CHECK` before its visit would give,
@@ -734,12 +757,80 @@ impl LayoutSolver {
             .find(|input| input.id == id)
     }
 
-    pub fn find_next_text_input(&self, id: u64, is_backward: bool) -> Option<u64> {
-        let text_inputs = &self.frame.text_inputs;
-        let count = text_inputs.len();
-        let position = text_inputs.iter().position(|input| input.id == id)?;
-        let step = if is_backward { count - 1 } else { 1 };
-        Some(text_inputs[(position + step) % count].id)
+    /// The elements the keyboard focus moves over, the subtree of the last element with `A11Y_MODAL` when one is open and the whole frame otherwise.
+    pub fn find_focus_scope(&self) -> Range<usize> {
+        let elements = self.frame.elements();
+        let Some(modal) = elements
+            .iter()
+            .rposition(|elem| (elem.a11y_flags & A11Y_MODAL) != 0)
+        else {
+            return 0..elements.len();
+        };
+        // @INVARIANT Elements come in tree order, so the subtree of the modal ends at the first later element whose parent comes before it
+        let end = (modal + 1..elements.len())
+            .find(|&index| (elements[index].parent_idx as usize) < modal)
+            .unwrap_or(elements.len());
+        modal..end
+    }
+
+    /// The element `Tab` or `Shift+Tab` moves the focus to from `focused_id`, inside the focus scope and with one stop for each id, the first or the last one when `focused_id` is 0 or outside the scope, and `None` when the scope has none.
+    pub fn find_next_focus(&self, focused_id: u64, is_backward: bool) -> Option<u64> {
+        let elements = self.frame.elements();
+        let mut seen = HashSet::new();
+        let stops: Vec<u64> = elements[self.find_focus_scope()]
+            .iter()
+            .filter(|elem| is_focusable(elem) && seen.insert(elem.id))
+            .map(|elem| elem.id)
+            .collect();
+        let count = stops.len();
+        let position = stops.iter().position(|&id| id == focused_id);
+        let next = match (position, is_backward) {
+            (None, false) => 0,
+            (None, true) => count.checked_sub(1)?,
+            (Some(position), false) => (position + 1) % count,
+            (Some(position), true) => (position + count - 1) % count,
+        };
+        stops.get(next).copied()
+    }
+
+    /// The index of the first element `id` inside the focus scope that takes the focus.
+    pub fn find_focusable_index(&self, id: u64) -> Option<usize> {
+        let scope = self.find_focus_scope();
+        let start = scope.start;
+        (self.frame.elements()[scope].iter())
+            .position(|elem| elem.id == id && is_focusable(elem))
+            .map(|position| start + position)
+    }
+
+    /// The focus ring around the element `index` of the last solve, outside its box with a gap and following its corners, or
+    /// `None` when the element was not solved or the ring lies outside `view_rect`.
+    pub fn build_focus_ring(&self, index: usize, view_rect: ClipRect) -> Option<GpuPrimitive> {
+        if index >= self.solved_node_count {
+            return None;
+        }
+        let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[index];
+        let reach = FOCUS_RING_GAP_PX + i32::from(FOCUS_RING_WIDTH);
+        let [ring_x, ring_y, ring_w, ring_h] = [x - reach, y - reach, w + 2 * reach, h + 2 * reach];
+        let ring_rect = ClipRect::from_rect(ring_x, ring_y, ring_w, ring_h);
+        if ring_rect.intersect(view_rect).is_empty() {
+            return None;
+        }
+        let ring = UiElement {
+            border_color: FOCUS_RING_COLOR,
+            border_width: FOCUS_RING_WIDTH,
+            corner_radius: (self.frame.elements()[index].corner_radius)
+                .saturating_add(reach as u16),
+            ..UiElement::default()
+        };
+        Some(build_box_primitive(
+            ring,
+            ring_x,
+            ring_y,
+            ring_w,
+            ring_h,
+            view_rect,
+            PRIM_KIND_BOX,
+        ))
     }
 
     /// The composition of the IME for the text input with focus, drawn by the next `solve` and gone after it.
@@ -3530,6 +3621,14 @@ const fn is_overlay(flags: u32) -> bool {
 }
 
 #[inline(always)]
+// A text input takes the focus with any role, as a press on it gives it the focus
+fn is_focusable(elem: &UiElement) -> bool {
+    elem.id != 0
+        && elem.id != DISABLED_ID
+        && (elem.a11y_flags & A11Y_DISABLED) == 0
+        && (FOCUSABLE_ROLES.contains(&elem.role) || is_text_input(elem.layout_flags))
+}
+
 const fn is_text_input(flags: u32) -> bool {
     (flags & TEXT_INPUT_LEAF) != 0
 }

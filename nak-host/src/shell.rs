@@ -781,6 +781,19 @@ impl Shell {
         if shortcut_id.is_some() {
             return false;
         }
+        if !is_shortcut && self.get_address_edit().is_none() {
+            let has_keyboard_focus = self.get_active_view().input.keyboard_focus != 0;
+            match &event.logical_key {
+                Key::Named(NamedKey::Tab) => {
+                    return self.move_keyboard_focus(self.modifiers.shift_key());
+                }
+                // @INVARIANT Enter and Space on a focused control press it ahead of the scroll keys and never reach the guest as keys
+                Key::Named(NamedKey::Enter | NamedKey::Space) if has_keyboard_focus => {
+                    return !event.repeat && self.press_keyboard_focus();
+                }
+                _ => {}
+            }
+        }
         if self.apply_field_key(&event.logical_key, is_shortcut) {
             return true;
         }
@@ -1181,8 +1194,14 @@ impl Shell {
             && !had_unsent_input
             && matches!(self.mode, Mode::Idle | Mode::Dragging(_))
             && self.shell_selection.is_none();
-        if requested_focus != 0 && takes_focus && self.focus_field(index, requested_focus) {
-            self.get_view_mut(index).place_field_caret_at_end();
+        if requested_focus != 0 && takes_focus {
+            let solver = self.get_view(index).get_solver();
+            if solver.find_text_input(requested_focus).is_none() {
+                self.focus_field(index, 0);
+                self.get_view_mut(index).set_keyboard_focus(requested_focus);
+            } else if self.focus_field(index, requested_focus) {
+                self.get_view_mut(index).place_field_caret_at_end();
+            }
         }
         if is_active {
             self.devtools.record_guest_timings(&timings);
@@ -1779,6 +1798,7 @@ impl Shell {
         let view_index = self.find_pointer_view(0);
         if let Some(index) = view_index {
             self.get_view_mut(index).bar_reveal = BarReveal::None;
+            self.get_view_mut(index).clear_keyboard_focus();
             self.clear_text_selections();
             self.activate_view(index);
             if self.get_view(index).wants_capture() {
@@ -2191,6 +2211,8 @@ impl Shell {
 
     fn focus_address(&mut self) {
         self.focus_field(self.get_tab().active_view, 0);
+        let index = self.get_tab().active_view;
+        self.get_view_mut(index).clear_keyboard_focus();
         self.release_held_keys();
         if let Some(edit) = self.get_address_edit_mut() {
             edit.select_all();
@@ -2284,16 +2306,42 @@ impl Shell {
             Key::Named(NamedKey::Escape) => {
                 self.focus_field(index, 0);
             }
-            Key::Named(NamedKey::Tab) if !is_shortcut => {
-                let id = field.id;
-                self.wait_for_job_out(index);
-                self.flush_field_input(index);
-                let solver = self.get_view(index).get_solver();
-                if let Some(next) = solver.find_next_text_input(id, self.modifiers.shift_key()) {
-                    self.focus_field(index, next);
-                }
-            }
             _ => return false,
+        }
+        true
+    }
+
+    // Tab moves over the frame before the job that is out, and with a scope that has nothing to focus it stays where it is and keeps the key
+    fn move_keyboard_focus(&mut self, is_backward: bool) -> bool {
+        let index = self.get_tab().active_view;
+        self.wait_for_job_out(index);
+        self.flush_field_input(index);
+        let view = self.get_view(index);
+        let next = view
+            .get_solver()
+            .find_next_focus(view.get_focused_id(), is_backward);
+        if let Some(id) = next {
+            let is_text_input = view.get_solver().find_text_input(id).is_some();
+            self.focus_field(index, if is_text_input { id } else { 0 });
+            self.get_view_mut(index).show_keyboard_focus(id);
+        }
+        true
+    }
+
+    // The page of the settings runs the action of the control as a click does, and a guest gets the control as `clicked_id`
+    fn press_keyboard_focus(&mut self) -> bool {
+        let index = self.get_tab().active_view;
+        let view = self.get_view(index);
+        let id = view.input.keyboard_focus;
+        if view.is_settings_page() {
+            if let Some(action) = find_settings_action(id) {
+                self.settings.apply_action(action);
+                self.rebuild_from_settings();
+            }
+            return true;
+        }
+        if view.accepts_guest_input() {
+            self.get_view_mut(index).input.pending_click = Some(id);
         }
         true
     }

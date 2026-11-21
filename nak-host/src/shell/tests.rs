@@ -2979,7 +2979,8 @@ fn text_typed_while_a_job_shrinks_its_field_is_cut_to_the_new_capacity() {
 }
 
 // Catches a key that reaches a guest only under the capture, a key or text that reaches a page of the Host, a key whose text is
-// lost, and a field that takes the focus while the guest still holds a key it will never see go up.
+// lost, and a field that takes the focus from the keyboard or from a click while the guest still holds a key it will never
+// see go up.
 #[test]
 fn keys_reach_the_active_guest_without_the_capture_and_let_go_when_a_field_takes_them() {
     let files = GuestFiles::write("keys_without_capture", 1);
@@ -3006,6 +3007,14 @@ fn keys_reach_the_active_guest_without_the_capture_and_let_go_when_a_field_takes
         .map(|sent| sent.event.kind)
         .collect();
     assert_eq!(kinds, [EVENT_KEY_UP]);
+
+    shell.focus_field(0, 0);
+    assert!(shell.send_key_press(0, PhysicalKey::Code(KeyCode::KeyW), &key, None, false));
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, item_id(FIELD_ID_NAME, 1));
+    buffers.draw(&mut shell);
+    let context = shell.get_view(0).read_guest_frame_context();
+    assert_eq!(context.scancodes_down, [0; 4]);
 
     let mut shell = Shell::new(View::from_page(HostPage::Home));
     shell.render_opening_frame(1280, 800);
@@ -3210,6 +3219,65 @@ fn enter_on_a_focused_control_of_the_settings_page_runs_its_action() {
     assert!(shell.press_keyboard_focus());
     let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
     assert_eq!(written, "address_bar=always\n");
+}
+
+// Catches a press held in a pane that a close or a tab switch takes away, which a later move or release sends to a View
+// that is gone and panics the shell.
+#[test]
+fn a_pointer_held_in_a_closed_pane_is_cancelled_before_the_pane_goes() {
+    let files = GuestFiles::write("held_pointer_close", 2);
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
+    for path in &files.paths {
+        fs::write(path, &packed.image).unwrap();
+    }
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_two_guests(&files);
+    buffers.draw(&mut shell);
+    let rect = shell.calculate_view_rects()[1];
+    let [x, y] = [rect.min_x + 40, rect.min_y + 200].map(f64::from);
+    shell.record_pointer(PhysicalPosition::new(x, y));
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    assert_eq!(shell.input.pointer_guest_view, Some(1));
+    shell.close_view(1, 1280, 800);
+    assert_eq!(shell.input.pointer_guest_view, None);
+    shell.record_pointer(PhysicalPosition::new(x + 5.0, y));
+    release_left(&mut shell);
+    buffers.draw(&mut shell);
+}
+
+// Catches an edit of a field the focus left while a job was out, which the adoption of that job drops before any render
+// carried it, and an Escape out of a field the Tab gave the focus to that leaves the ring around it.
+#[test]
+fn an_edit_left_behind_while_a_job_is_out_waits_for_its_render() {
+    let files = GuestFiles::write("departed_in_flight", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "showcase");
+    buffers.draw(&mut shell);
+    let [first, second] = [0, 1].map(|index| item_id(FIELD_ID_NAME, index));
+    assert!(shell.focus_field(0, first));
+    shell.get_view_mut(0).input.pending_click = Some(0);
+    buffers.draw_past_deadline(&mut shell);
+    assert!(shell.get_view(0).is_in_flight());
+    shell.apply_ime(&Ime::Commit("ab".to_owned()));
+    shell.get_view_mut(0).focus_field(second);
+    assert!(wait_for_arrivals(&mut shell));
+    for _ in 0..3 {
+        buffers.draw(&mut shell);
+    }
+    assert_eq!(read_view_text(&shell, first), "ab");
+
+    shell.focus_field(0, 0);
+    for _ in 0..200 {
+        if shell.get_view(0).input.field_edit.is_some() {
+            break;
+        }
+        shell.move_keyboard_focus(false);
+    }
+    assert_ne!(shell.get_view(0).input.focus_ring_id, 0);
+    shell.apply_field_key(&Key::Named(NamedKey::Escape), false);
+    assert_eq!(shell.get_view(0).input.focus_ring_id, 0);
 }
 
 // Catches a Tab on a View whose job is out that looks for the next field in the frame before that job, so the focus lands on a field the job took off the screen.

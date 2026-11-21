@@ -512,6 +512,7 @@ fn read_input(
             && key.repeat == 0
             && let Some(character) = char::from_u32(key.logical_key)
             && character.is_ascii()
+            && !character.is_ascii_control()
             && !matches!(character, 'y' | 'Y')
         {
             let mut typed = [0; 4];

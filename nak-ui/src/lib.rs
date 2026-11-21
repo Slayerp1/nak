@@ -182,6 +182,7 @@ pub struct Ui<S> {
     focused_id           : u64,
     splice_field_id      : u64,
     splice_flags         : u32,
+    focused_splice_flags : u32,
     requested_focus      : u64,
     component_paints     : [u32; COMPONENT_PAINTS],
     painted_theme        : &'static Theme,
@@ -214,6 +215,11 @@ impl<S: ElementSink> Ui<S> {
             focused_id: clear_disabled(frame.focused_id),
             splice_field_id,
             splice_flags,
+            focused_splice_flags: if splice_field_id == frame.focused_id {
+                splice_flags
+            } else {
+                0
+            },
             requested_focus: 0,
             component_paints: [0; COMPONENT_PAINTS],
             painted_theme: theme,
@@ -998,8 +1004,8 @@ impl<S: ElementSink> Ui<S> {
         Response {
             clicked: (id != 0) & (id == self.clicked_id),
             focused,
-            edited: focused & (self.splice_flags & FRAME_INPUT_TEXT_EDITED != 0),
-            submitted: focused & (self.splice_flags & FRAME_INPUT_TEXT_SUBMITTED != 0),
+            edited: focused & (self.focused_splice_flags & FRAME_INPUT_TEXT_EDITED != 0),
+            submitted: focused & (self.focused_splice_flags & FRAME_INPUT_TEXT_SUBMITTED != 0),
         }
     }
 }

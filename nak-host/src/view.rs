@@ -429,6 +429,8 @@ impl View {
     /// Gives the focus to `id`, an element other than a text input, with no focus ring, as a `request_focus` of the guest does.
     pub fn set_keyboard_focus(&mut self, id: u64) {
         self.input.keyboard_focus = id;
+        self.input.focus_ring_id = 0;
+        self.focus_ring_index = None;
     }
 
     /// Takes the keyboard focus and the focus ring away, as a press with the mouse does.
@@ -482,6 +484,8 @@ impl View {
         if new_field.is_some() {
             self.input.keyboard_focus = 0;
         }
+        self.input.focus_ring_id = 0;
+        self.focus_ring_index = None;
         let old_field = mem::replace(&mut self.input.field_edit, new_field);
         // @INVARIANT An edit already waiting for a render keeps its place, so the edit of an older field is never dropped for a newer one
         if self.input.departed_edit.is_none() {
@@ -717,6 +721,7 @@ impl View {
         self.solve_cache.forget();
         let mut ui = self.solver.begin_host_frame(0, 0);
         page.build(&mut ui, settings);
+        self.sync_keyboard_focus();
     }
 
     // @PERF A job run on the main thread takes the frame the solver read last, so Pass 0 writes a buffer still in cache, and a guest fault hands the frame back so the pane keeps it
@@ -1288,11 +1293,17 @@ impl View {
                 .sync(text, capacity, input.is_multiline, keeps_text);
             Some(field)
         });
+        // @INVARIANT A departed edit that no render carried yet waits for its dispatch, cut to the capacity of the new frame
         let departed = self.input.departed_edit.take().filter(|_| is_running);
-        self.input.departed_edit = departed.filter(|field| {
-            solver.find_text_input(field.id).is_some_and(|input| {
-                field.expected_text.as_deref() == Some(solver.get_frame_text(input.index))
-            })
+        self.input.departed_edit = departed.and_then(|mut field| {
+            let input = solver.find_text_input(field.id)?;
+            let text = solver.get_frame_text(input.index);
+            if field.has_guest_written(text) {
+                return None;
+            }
+            let capacity = input.capacity as usize;
+            field.edit.sync(text, capacity, input.is_multiline, true);
+            Some(field)
         });
     }
 

@@ -1046,7 +1046,7 @@ pub struct FrameContext {
     pub hover_id           : u64,
     /// The id of the element the left button pressed since the previous `render()`, or 0. It is the element under the pointer drawn last among those whose id is not 0, or 0 when that element has `DISABLED_ID`, so a press on an enabled or disabled child leaves its parent unclicked. The Host sets it on the press of the button.
     pub clicked_id         : u64,
-    /// The id of the text input with the focus, or 0.
+    /// The id of the text input or the other control with the focus, or 0.
     pub focused_id         : u64,
     /// Microseconds since `nak` started, in whole milliseconds. It never goes back, and `Ui::request_redraw_at` takes a time on the same clock.
     // @SECURITY: Rounded to millisecond precision in in-process multi-origin mode;
@@ -1093,7 +1093,7 @@ pub struct FrameContext {
     pub redraw_at_us       : u64,
     /// Reserved for a wake of a hidden View, 0.
     pub wake_at_us         : u64,
-    /// The id of a text input of this frame that asks for the focus, or 0. The Host moves the focus to it in the active View when neither the address bar nor the capture holds the keys.
+    /// The id of an element of this frame that takes the focus and asks for it, or 0. The Host moves the focus to it in the active View when neither the address bar nor the capture holds the keys, and refuses an element behind an open `A11Y_MODAL`.
     pub requested_focus_id : u64,
     /// Reserved for the title of the View, 0.
     pub title_offset       : u32,

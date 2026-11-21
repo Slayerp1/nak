@@ -686,7 +686,7 @@ pub fn read_events(frame: &FrameContext) -> &[InputEvent] {
 pub fn read_input_text(frame: &FrameContext, offset: u32, len: u32) -> &str {
     let input_base = frame.calculate_input_base();
     let arena_end = frame.frame_arena_offset + frame.frame_arena_size;
-    if len == 0 || offset < input_base || len > arena_end - offset {
+    if len == 0 || offset < input_base || offset > arena_end || len > arena_end - offset {
         return "";
     }
     // @SAFETY the range lies inside the input region, where the Host points every text of an event at whole characters of UTF-8
@@ -838,5 +838,17 @@ mod tests {
         assert_eq!(buffer.as_str(), "axyc");
         buffer.apply_splice_in_frame(&splice(4, 4, 0, "z"), "z", NEXT_FRAME);
         assert_eq!(buffer.as_str(), "axyc");
+    }
+
+    // Catches an offset past the end of the Frame Arena that underflows the bound check and reads outside the input region.
+    #[test]
+    fn a_text_offset_past_the_arena_reads_an_empty_text() {
+        let frame = FrameContext {
+            frame_arena_offset: 0x1000,
+            frame_arena_size: 0x1000,
+            host_input_bytes: 0x100,
+            ..FrameContext::default()
+        };
+        assert_eq!(read_input_text(&frame, 0x3000, 4), "");
     }
 }

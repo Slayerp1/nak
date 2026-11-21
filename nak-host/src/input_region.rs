@@ -196,11 +196,10 @@ pub fn write_input_region(
     let mut events = Vec::new();
     let mut text_bytes = 0;
     while let Some(queued) = queue.events.front_mut() {
-        let Some(room) = budget.checked_sub(splice_bytes + EVENT_BYTES * (events.len() as u32 + 1))
-        else {
+        let taken = splice_bytes + EVENT_BYTES * (events.len() as u32 + 1) + text_bytes;
+        let Some(room) = budget.checked_sub(taken) else {
             break;
         };
-        let room = room - text_bytes;
         if queued.text.len() as u32 <= room {
             let queued = queue.events.pop_front().expect("the front event exists");
             text_bytes += queued.text.len() as u32;
@@ -386,6 +385,23 @@ mod tests {
         let at = (text.text_offset - input_base) as usize;
         let rest = String::from_utf8(out[at..at + text.text_len as usize].to_vec()).unwrap();
         assert_eq!(first_part + &rest, long_text);
+        assert!(!queue.has_waking_events());
+    }
+
+    // Catches a room for the next event that forgets the texts already taken, which underflows or packs past the budget.
+    #[test]
+    fn an_event_after_a_text_that_filled_the_room_waits_for_the_next_frame() {
+        let mut queue = InputQueue::default();
+        queue.push_text(&"x".repeat(200), 0);
+        queue.press_key(0x04, 'a'.into(), false, 0);
+        let mut context = FrameContext::default();
+        let mut out = Vec::new();
+        write_input_region(None, &mut queue, BUDGET, ARENA_END, &mut context, &mut out);
+        assert!(out.len() as u32 <= BUDGET);
+        assert_eq!(context.events_count, 1);
+        assert!(queue.has_waking_events());
+        write_input_region(None, &mut queue, BUDGET, ARENA_END, &mut context, &mut out);
+        assert_eq!(context.events_count, 1);
         assert!(!queue.has_waking_events());
     }
 }

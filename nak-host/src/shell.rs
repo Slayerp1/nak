@@ -1194,7 +1194,9 @@ impl Shell {
             && !had_unsent_input
             && matches!(self.mode, Mode::Idle | Mode::Dragging(_))
             && self.shell_selection.is_none();
-        if requested_focus != 0 && takes_focus {
+        let solver = self.get_view(index).get_solver();
+        let is_in_scope = solver.find_focusable_index(requested_focus).is_some();
+        if requested_focus != 0 && takes_focus && is_in_scope {
             let solver = self.get_view(index).get_solver();
             if solver.find_text_input(requested_focus).is_none() {
                 self.focus_field(index, 0);
@@ -1684,6 +1686,7 @@ impl Shell {
     }
 
     fn close_view(&mut self, index: usize, window_w: u32, window_h: u32) {
+        self.cancel_pointer_buttons();
         if self.get_tab().views.len() > 1 {
             self.end_drag();
             self.close_address_edit();
@@ -1833,6 +1836,9 @@ impl Shell {
                 self.focus_field(index, 0);
                 self.solve_view_hit_test(index);
                 self.get_view_mut(index).focus_field(clicked_id);
+                if self.get_view(index).input.field_edit.is_some() {
+                    self.release_held_keys();
+                }
             }
             let pressed_unit = (!self.modifiers.shift_key()).then_some(unit);
             let view = self.get_view_mut(index);
@@ -2072,6 +2078,7 @@ impl Shell {
         window_w: u32,
         window_h: u32,
     ) {
+        self.cancel_pointer_buttons();
         let tab = self.get_tab_mut();
         match opened {
             Ok(view) => {
@@ -2121,6 +2128,7 @@ impl Shell {
     fn leave_active_tab(&mut self) {
         self.apply_ime(&Ime::Disabled);
         self.release_held_keys();
+        self.cancel_pointer_buttons();
         for view in &mut self.get_tab_mut().views {
             view.finish_glides();
         }
@@ -2323,6 +2331,7 @@ impl Shell {
         if let Some(id) = next {
             let is_text_input = view.get_solver().find_text_input(id).is_some();
             self.focus_field(index, if is_text_input { id } else { 0 });
+            self.solve_view_hit_test(index);
             self.get_view_mut(index).show_keyboard_focus(id);
         }
         true

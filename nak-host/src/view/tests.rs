@@ -750,6 +750,24 @@ fn the_splice_of_an_edit_starts_and_ends_on_character_boundaries_and_goes_in_par
     assert!(edit.has_guest_written("y"));
 }
 
+// Catches a page of the Host built again that keeps the ring on the index of the element before the build.
+#[test]
+fn a_page_built_again_keeps_the_ring_on_its_element() {
+    let mut view = View::from_page(HostPage::Settings);
+    let settings = SettingsState::default();
+    view.build_page(&settings);
+    let solver = view.get_solver();
+    let first = solver.find_next_focus(0, false).unwrap();
+    view.show_keyboard_focus(first);
+    view.focus_ring_index = Some(0);
+    view.build_page(&settings);
+    assert_eq!(
+        view.focus_ring_index,
+        view.get_solver().find_focusable_index(first)
+    );
+    assert!(view.focus_ring_index.is_some());
+}
+
 fn open_showcase(name: &str) -> View {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();

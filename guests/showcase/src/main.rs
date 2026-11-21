@@ -18,6 +18,37 @@ const CANVAS_SECTION: u32 = 4;
 const TEXT_SECTION: u32 = 5;
 const TEXT_SIZES: [u32; 8] = [12, 14, 16, 20, 24, 32, 40, 48];
 const BASELINE_SIZES: [u32; 3] = [14, 24, 40];
+const SMALLER: u64 = id("smaller");
+const LARGER: u64 = id("larger");
+const MUCH_SMALLER: u64 = id("much_smaller");
+const MUCH_LARGER: u64 = id("much_larger");
+const SAMPLE_STYLE_ID_NAME: &str = "sample_style";
+const FIRST_SAMPLE_PX: u16 = 16;
+const MAX_SAMPLE_PX: u16 = 1023;
+const SAMPLE_PX_STEP: u16 = 10;
+const SAMPLE_STYLES: [SampleStyle; 5] = [
+    SampleStyle {
+        label: "Bold",
+        apply: Style::bold,
+    },
+    SampleStyle {
+        label: "Italic",
+        apply: Style::italic,
+    },
+    SampleStyle {
+        label: "Mono",
+        apply: Style::mono,
+    },
+    SampleStyle {
+        label: "Underline",
+        apply: Style::underline,
+    },
+    SampleStyle {
+        label: "Strikethrough",
+        apply: Style::strikethrough,
+    },
+];
+const SAMPLE_TEXT: &str = "Η γρήγορη καφέ αλεπού πηδά πάνω από τον τεμπέλη σκύλο. The quick brown fox jumps over the lazy dog. 0123456789";
 const ICON_ID_NAME: &str = "icon";
 const ICONS: [char; 7] = [
     ICON_CLOSE,
@@ -111,12 +142,15 @@ struct App {
     notes               : TextBuffer<NOTES_BYTES>,
     canvas              : [u32; CANVAS_PIXELS],
     canvas_size         : [u16; 2],
+    sample_px           : u16,
+    sample_styles       : [bool; SAMPLE_STYLES.len()],
 }
 
 fn render(ui: &mut Ui, ctx: &Frame, app: &mut App) {
     if !app.is_initialized {
         app.is_initialized = true;
         app.permille = FIRST_PERMILLE;
+        app.sample_px = FIRST_SAMPLE_PX;
     }
     let tick = (ctx.timestamp_us / ANIMATION_STEP_US) as u32;
     apply_click(app, ctx.clicked_id, tick);
@@ -137,15 +171,16 @@ fn render(ui: &mut Ui, ctx: &Frame, app: &mut App) {
             if is_shown(section, TELEMETRY) {
                 write_telemetry(ui, app, tick);
             }
+            if is_shown(section, TEXT_SECTION) {
+                write_text(ui);
+                write_sample(ui, app);
+            }
             if is_shown(section, MASONRY) {
                 write_masonry(ui);
                 write_picture(ui);
             }
             if section == CANVAS_SECTION {
                 write_canvas(ui, ctx, app);
-            }
-            if section == TEXT_SECTION {
-                write_text(ui);
             }
         });
         if app.modal_open {
@@ -168,6 +203,10 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
         DISMISS_DANGER => app.danger_on = false,
         LESS => app.permille = app.permille.saturating_sub(PERMILLE_STEP),
         MORE => app.permille = (app.permille + PERMILLE_STEP).min(PERMILLE_MAX),
+        SMALLER => app.sample_px = app.sample_px.saturating_sub(1).max(1),
+        LARGER => app.sample_px = (app.sample_px + 1).min(MAX_SAMPLE_PX),
+        MUCH_SMALLER => app.sample_px = app.sample_px.saturating_sub(SAMPLE_PX_STEP).max(1),
+        MUCH_LARGER => app.sample_px = (app.sample_px + SAMPLE_PX_STEP).min(MAX_SAMPLE_PX),
         OPEN_MODAL => app.modal_open = true,
         CLOSE_MODAL | MODAL_BACKDROP => app.modal_open = false,
         _ => {
@@ -175,6 +214,11 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
                 && section < SECTION_LABELS.len() as u32
             {
                 app.section = section;
+            }
+            if let Some(index) = clicked_item(clicked_id, SAMPLE_STYLE_ID_NAME)
+                && let Some(on) = app.sample_styles.get_mut(index as usize)
+            {
+                *on = !*on;
             }
         }
     }
@@ -367,6 +411,34 @@ fn write_text(ui: &mut Ui) {
     });
 }
 
+fn write_sample(ui: &mut Ui, app: &App) {
+    let theme = ui.theme;
+    let panel = ui.style_panel().col().pad(12).gap(12);
+    ui.container(panel, |ui| {
+        ui.container(Style::new().row().center_cross().gap(8), |ui| {
+            ui.button(MUCH_SMALLER, "-10", Variant::Secondary);
+            ui.icon_button(SMALLER, ICON_MINUS, Variant::Secondary);
+            let value = Style::new().w(80).font(16).text_color(theme.text);
+            ui.text(value, (u32::from(app.sample_px), " px"));
+            ui.icon_button(LARGER, ICON_PLUS, Variant::Secondary);
+            ui.button(MUCH_LARGER, "+10", Variant::Secondary);
+        });
+        ui.container(Style::new().row().wrap().gap(16), |ui| {
+            for (index, style) in SAMPLE_STYLES.iter().enumerate() {
+                let id = item_id(SAMPLE_STYLE_ID_NAME, index as u32);
+                ui.toggle(id, style.label, app.sample_styles[index]);
+            }
+        });
+        let mut sample = Style::new().font(app.sample_px).text_color(theme.text);
+        for (style, on) in SAMPLE_STYLES.iter().zip(app.sample_styles) {
+            if on {
+                sample = (style.apply)(sample);
+            }
+        }
+        ui.text(sample.wrap().expand_w(), SAMPLE_TEXT);
+    });
+}
+
 fn write_picture(ui: &mut Ui) {
     let theme = ui.theme;
     let panel = ui.style_panel().col().pad(12).gap(8);
@@ -453,6 +525,11 @@ struct Card {
     line_count: usize,
 }
 
+struct SampleStyle {
+    label: &'static str,
+    apply: fn(Style) -> Style,
+}
+
 nak_main!(
     render,
     state: App = App {
@@ -471,6 +548,8 @@ nak_main!(
         notes: TextBuffer::new(),
         canvas: [0; CANVAS_PIXELS],
         canvas_size: [0; 2],
+        sample_px: 0,
+        sample_styles: [false; SAMPLE_STYLES.len()],
     },
     title = "Showcase"
 );

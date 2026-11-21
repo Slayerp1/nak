@@ -4721,7 +4721,7 @@ fn find_point_a_scroll_moves_onto_another_element(view: &View) -> ([i32; 2], u64
     let below_bar_y = solver.get_node_rect(0).y + i32::from(BAR_HEIGHT);
     (0..solver.elements().len())
         .map(|index| solver.get_node_rect(index))
-        .map(|rect| [rect.x + rect.w / 2, rect.y + rect.h / 2])
+        .flat_map(|rect| (rect.y..rect.y + rect.h).map(move |y| [rect.x + rect.w / 2, y]))
         .filter(|&[_, y]| y >= below_bar_y)
         .find_map(|[x, y]| {
             let [here, below] = [y, y + HOVER_SCROLL_PX].map(|y| view.hit_test(x, y));

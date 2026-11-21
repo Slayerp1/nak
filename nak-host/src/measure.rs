@@ -144,7 +144,7 @@ fn send_text_in_splices(
     text: &str,
 ) {
     let budget = instance.calculate_input_budget();
-    let max_inserted = calculate_max_inserted(budget);
+    let max_inserted = calculate_max_inserted(budget, 0);
     let mut input = Vec::new();
     let mut sent = 0;
     loop {
@@ -170,6 +170,7 @@ fn send_text_in_splices(
         let mut queue = InputQueue::default();
         write_input_region(
             Some(&splice),
+            &[],
             &mut queue,
             budget,
             arena_end,
@@ -316,6 +317,7 @@ fn open_dashboard_view() -> View {
         GuestAddress::File(PathBuf::new()),
         image,
         instance,
+        None,
         0.0,
         None,
     );

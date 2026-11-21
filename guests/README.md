@@ -63,7 +63,7 @@ The sizes of the memory regions are optional last arguments of `nak_main!`.
 nak_main!(render, state: App = App { clicks: 0 }, frame_arena_size = 4 * MB, heap_size = 8 * MB);
 ```
 
-The title and the description of the app are optional last arguments too, 1 to 128 and 1 to 512 bytes of UTF-8. A control, BiDi or line separator character fails the build.
+The title and the description of the app are optional last arguments too, 1 to 128 and 1 to 512 bytes of UTF-8. A control, BiDi, line separator or private use character fails the build. The tab and the window show the title, and the file name without `.nak` when the app has none.
 
 ```rust
 nak_main!(render, state: App = App { clicks: 0 }, title = "Counter", description = "Counts the clicks of one button.");
@@ -73,7 +73,7 @@ nak_main!(render, state: App = App { clicks: 0 }, title = "Counter", description
 
 - `nak` calls `render` for the first frame, on a press in the View and on a redraw request.
 - It also calls it on a change in a text field, on a key or typed text, and on a hover change after `ui.is_hovered`.
-- Resizes, wheel scrolling, and normal pointer moves do not run guest code. The Host lays the last frame out again.
+- Resizes, wheel scrolling, and normal pointer moves do not run guest code, unless they change a box the guest watches. The Host lays the last frame out again.
 - `ui.request_capture()` asks for the keys and the mouse. A guest that holds them also runs on each mouse move and wheel turn.
 - `read_events(frame)` gives the keys, the text, the pointer and the wheel of the frame. `frame.is_scancode_down(HID_KEY_W)` is true while W is held.
 - `render` writes the whole page every time. State lives in the `App` of `nak_main!`.
@@ -87,6 +87,8 @@ nak_main!(render, state: App = App { clicks: 0 }, title = "Counter", description
 - `clicked_item(frame.clicked_id, "row")` gives the `i` of the clicked `item_id("row", i)`, and `None` for any other click.
 - `ui.request_redraw()` asks for the next frame, for an animation.
 - `ui.request_redraw_at(frame.timestamp_us + 500_000)` asks for one frame half a second later.
+- `ui.title("E1M1: Hangar")` names the View for this frame over the title of the manifest. The Host keeps the first 128 bytes.
+- `Style::watch()` hands the guest the box of the element after each layout, read with `find_watch(frame, id)`. The Host runs `render` again when the size or the visibility of the box changes, and `Style::watch_scroll()` also when the scroll or the content changes. A watched root renders in the frame of a resize.
 
 ## 4. Common pitfalls
 
@@ -97,6 +99,8 @@ nak_main!(render, state: App = App { clicks: 0 }, title = "Counter", description
 - **A click comes mid-frame.** `clicked` is true while `render` runs. Elements written before the check show the state from before the click. `showcase` changes its state at the top of `render`, from `frame.clicked_id`.
 - **Enter comes mid-frame too.** `ui.respond(FIELD).submitted` at the top of `render` reads an Enter in the field `FIELD` before the field is written.
 - **Shared ids.** Two elements with one id share clicks and hover. A loop uses `item_id`.
+- **Watched ids.** A watched element has an id that no other watched element of the frame has, neither 0 nor `DISABLED_ID`, and a frame watches at most 32 elements. The first frame has no boxes, and an element watched for the first time gets its box one frame later.
+- **A title on the stack.** `ui.title` writes a `&str` as its address, like `ui.text`. `ui.title_copy` takes a title from the stack.
 - **Text inputs.** `ui.text_field(id, &mut app.name, "placeholder")` takes a `TextBuffer<N>` of the `App`. Its id is neither 0 nor `DISABLED_ID` and is unique among the fields of the frame. The Host refuses a frame that breaks this.
 - **Reading a field early.** `ui.sync_text(id, &mut app.name)` puts the typing of the user into the buffer before the field is written. A `set` or `clear` in the same frame wins over the typing.
 - **The viewport.** `frame.viewport_w` is the width when the frame was made, and a resize runs no `render`. Widths come from `expand_w`, `w_permille`, `wrap` and `masonry`.
@@ -139,6 +143,15 @@ fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
 }
 
 nak_main!(render, state: App = App { pixels: &mut [] });
+```
+
+A canvas painted at the size of its box, as in the Canvas section of `showcase`, with `app.pixels` holding `MAX_W * 64` pixels. The first frame paints one pixel, and the next one gets the box.
+
+```rust
+let [w, h] = find_watch(frame, CANVAS)
+    .map_or([1, 1], |entry| [entry.dev_inner_w.clamp(1, MAX_W), entry.dev_inner_h.clamp(1, 64)]);
+let canvas = Style::new().id(CANVAS).watch().expand_w().h(64).max_w(MAX_W);
+ui.pixels(canvas, &app.pixels[..usize::from(w) * usize::from(h)], w, h);
 ```
 
 A label that sits beside its controls and moves above them on a narrow page. The label column keeps at least 320 pixels, and the row breaks when the controls no longer fit beside it.

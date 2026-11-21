@@ -290,5 +290,6 @@ nak_main!(
         was_count_focused: false,
         count_text: TextBuffer::new(),
     },
-    frame_arena_size = 16 * MB
+    frame_arena_size = 16 * MB,
+    title = "Dashboard"
 );

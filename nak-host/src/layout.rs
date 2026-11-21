@@ -28,10 +28,12 @@ use nak_abi::{
     LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM,
     LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS,
     LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE,
-    MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, PLACEMENT_MASK,
-    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS,
-    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
-    WATCH_MASK, count_ext_record_words, count_ext_words_before,
+    MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE,
+    MAX_WATCH_ENTRIES, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH,
+    ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_ALL_WITH_SCROLL, WATCH_FLAG_VISIBLE, WATCH_MASK,
+    WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
+    is_forbidden_metadata_char,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
 
@@ -45,7 +47,6 @@ const UNSUPPORTED_LAYOUT_BITS: u32 = (PLACEMENT_MASK & !OVERLAY)
     | LAYOUT_SCROLL_X
     | LAYOUT_STICK_TO_BOTTOM
     | LAYOUT_HEIGHT_PERMILLE
-    | WATCH_MASK
     | LAYOUT_SHOW_ON_HOVER
     | LAYOUT_RESERVED_BITS
     | LAYOUT_HOST_SIZED;
@@ -55,7 +56,9 @@ const UNSUPPORTED_DIR_AND_LEVEL_BITS: u8 = DIR_RTL | DIR_AND_LEVEL_RESERVED_BITS
 // @SECURITY Every value of the ABI this Host does not implement fails the frame, so a guest built for a newer Host never
 // runs here with a part of its layout dropped. The container modes, the cross alignments, the leaf kinds, the roles and
 // the heading levels are numbered in the order Hosts implement them, so the highest value of each covers what this Host
-// lays out. Every main alignment fits the two bits of its field, so the field needs no check
+// lays out. Every main alignment fits the two bits of its field, so the field needs no check. The `WATCH` field is the
+// ordered field of the one byte of `layout_flags` that had none, so Pass 0 reads the largest watch of a frame from the
+// registers of the check
 static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
     element_bytes(
         UNSUPPORTED_LAYOUT_BITS,
@@ -65,20 +68,24 @@ static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
         !A11Y_KNOWN_BITS,
     ),
     element_bytes(
-        CONTAINER_MODE_MASK | CROSS_ALIGN_MASK | LEAF_KIND_MASK,
+        CONTAINER_MODE_MASK | CROSS_ALIGN_MASK | WATCH_MASK | LEAF_KIND_MASK,
         0,
         u8::MAX,
         HEADING_LEVEL_MASK,
         0,
     ),
     element_bytes(
-        CONTAINER_WRAP_STACK | ALIGN_END << CROSS_ALIGN_SHIFT | LEAF_PIXELS << LEAF_KIND_SHIFT,
+        CONTAINER_WRAP_STACK
+            | ALIGN_END << CROSS_ALIGN_SHIFT
+            | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT
+            | LEAF_PIXELS << LEAF_KIND_SHIFT,
         0,
         MAX_ROLE,
         MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT,
         0,
     ),
 );
+const WATCH_BYTE: usize = mem::offset_of!(UiElement, layout_flags) + (WATCH_SHIFT / 8) as usize;
 const MAX_MASONRY_COLS: usize = 16;
 const MAX_PERMILLE: u16 = 1000;
 const OFFSET_PERMILLE_BITS: u32 = EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE;
@@ -298,6 +305,14 @@ pub enum LayoutError {
         ext_count: u32,
     },
     InvalidFrameOutput,
+    TitleOutOfBounds {
+        offset: u32,
+        len: u32,
+    },
+    InvalidTitleUtf8,
+    InvalidWatch {
+        index: usize,
+    },
 }
 
 impl LayoutError {
@@ -476,6 +491,8 @@ pub struct CapturedFrame {
     rgba_scratch      : Vec<u8>,
     text_inputs       : Vec<TextInput>,
     ext_words         : Vec<u32>,
+    watched           : Vec<u32>,
+    title             : String,
     frame_bytes_used  : u32,
     output_flags      : u32,
     redraw_at_us      : u64,
@@ -487,7 +504,7 @@ impl CapturedFrame {
         bytemuck::cast_slice(&self.elements)
     }
 
-    /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags, every slice and every ext record, and copies the UTF-8 text, the RGBA pixels and the ext table into Host memory.
+    /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags, every slice, every ext record and the ids of the watched elements, and copies the UTF-8 text, the RGBA pixels, the ext table and the title into Host memory.
     pub fn capture_and_validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
         let mut text_bytes = mem::take(&mut self.text_scratch).into_bytes();
         let result = self.validate_pass0(arena, &mut text_bytes);
@@ -509,6 +526,8 @@ impl CapturedFrame {
         self.rgba_scratch.clear();
         self.text_inputs.clear();
         self.ext_words.clear();
+        self.watched.clear();
+        self.title.clear();
         self.frame_bytes_used = 0;
         self.output_flags = 0;
         self.redraw_at_us = 0;
@@ -526,7 +545,6 @@ impl CapturedFrame {
         // with a part of its output dropped
         let has_reserved_output = (ctx.output_flags & !FRAME_OUTPUT_ACTIVE_BITS) != 0
             || (ctx.sqe_offset | ctx.sqe_count | ctx.reserved_out0) != 0
-            || (ctx.title_offset | ctx.title_len) != 0
             || ctx.wake_at_us != 0;
         if has_reserved_output {
             cold_path();
@@ -560,6 +578,10 @@ impl CapturedFrame {
                 ext_count: ctx.ext_count,
             });
         }
+        self.title.clear();
+        if ctx.title_len != 0 {
+            self.capture_title(arena, ctx.title_offset, ctx.title_len, readable_tail)?;
+        }
 
         let mut visitor = Pass0Visitor {
             ext_words: &self.ext_words,
@@ -590,7 +612,10 @@ impl CapturedFrame {
                 cold_path();
                 return Err(self.order_first_error(index, error));
             }
-            ElementsRead::Visited { is_supported } => {
+            ElementsRead::Visited {
+                is_supported,
+                largest,
+            } => {
                 if !is_supported {
                     cold_path();
                     let elements = self.elements();
@@ -600,6 +625,10 @@ impl CapturedFrame {
                             flags: elements[0].layout_flags,
                         },
                     ));
+                }
+                self.watched.clear();
+                if largest[WATCH_BYTE] != 0 {
+                    self.collect_watched()?;
                 }
             }
         }
@@ -637,6 +666,60 @@ impl CapturedFrame {
                 })
             }
         }
+    }
+
+    // @PERF Stays out of line, so the Pass 0 of a frame with no title keeps its body
+    // @SECURITY The whole range of the title is checked before a byte is read, so a guest cannot point the Host at memory
+    // outside its readable sections by writing a long length
+    #[inline(never)]
+    fn capture_title(
+        &mut self,
+        arena: &GuestArena,
+        offset: u32,
+        len: u32,
+        readable_tail: u32,
+    ) -> Result<(), LayoutError> {
+        let mut bytes = [0; MAX_TITLE_SIZE];
+        let Some(copied) = arena.read_prefix(offset, len, readable_tail, &mut bytes) else {
+            cold_path();
+            return Err(LayoutError::TitleOutOfBounds { offset, len });
+        };
+        let text = match str::from_utf8(&bytes[..copied]) {
+            Ok(text) => text,
+            Err(error) if copied < len as usize && error.error_len().is_none() => {
+                str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default()
+            }
+            Err(_) => {
+                cold_path();
+                return Err(LayoutError::InvalidTitleUtf8);
+            }
+        };
+        let kept = text.chars().filter(|&ch| !is_forbidden_metadata_char(ch));
+        self.title.extend(kept);
+        Ok(())
+    }
+
+    // @PERF Stays cold and out of line, so a frame with no `WATCH` pays one test of the largest watch the check gathered
+    #[cold]
+    #[inline(never)]
+    fn collect_watched(&mut self) -> Result<(), LayoutError> {
+        let elements: &[UiElement] = bytemuck::cast_slice(&self.elements);
+        for (index, elem) in elements.iter().enumerate() {
+            if (elem.layout_flags & WATCH_MASK) == 0 {
+                continue;
+            }
+            let is_taken =
+                (self.watched.iter()).any(|&other| elements[other as usize].id == elem.id);
+            if elem.id == 0
+                || elem.id == DISABLED_ID
+                || is_taken
+                || self.watched.len() == MAX_WATCH_ENTRIES as usize
+            {
+                return Err(LayoutError::InvalidWatch { index });
+            }
+            self.watched.push(index as u32);
+        }
+        Ok(())
     }
 
     // @PERF Stays out of line, so the Pass 0 of a frame with no request keeps the body it had before the focus of the keyboard
@@ -749,6 +832,14 @@ impl LayoutSolver {
 
     pub fn get_frame_bytes_used(&self) -> u32 {
         self.frame.frame_bytes_used
+    }
+
+    pub fn get_title(&self) -> &str {
+        &self.frame.title
+    }
+
+    pub fn has_watches(&self) -> bool {
+        !self.frame.watched.is_empty()
     }
 
     pub fn find_text_input(&self, id: u64) -> Option<TextInput> {
@@ -870,6 +961,67 @@ impl LayoutSolver {
             ring_clip,
             PRIM_KIND_BOX,
         ))
+    }
+
+    /// Returns whether an entry runs the guest against `sent`, the entries of its last `render()`.
+    pub fn build_watch_entries(&self, sent: &[WatchEntry], out: &mut Vec<WatchEntry>) -> bool {
+        out.clear();
+        let Some(placed) = self.place_key else {
+            return false;
+        };
+        let mut wakes = false;
+        for &index in &self.frame.watched {
+            let entry = self.build_watch_entry(index as usize, placed);
+            wakes |= self.is_waking_change(index as usize, &entry, sent);
+            out.push(entry);
+        }
+        wakes
+    }
+
+    pub fn resize_root_watch(
+        &self,
+        view_rect: ClipRect,
+        sent: &[WatchEntry],
+        entries: &mut [WatchEntry],
+    ) -> bool {
+        let (Some(placed), Some(entry)) = (self.place_key, entries.first_mut()) else {
+            return false;
+        };
+        if self.frame.watched.first() != Some(&0) {
+            return false;
+        }
+        let [viewport_w, viewport_h] = calculate_viewport_size(view_rect);
+        let [solved_w, solved_h] = calculate_viewport_size(placed.view_rect);
+        let width = self
+            .calculate_root_width(viewport_w)
+            .filter(|_| viewport_w != solved_w);
+        let height = self
+            .calculate_root_height(viewport_h)
+            .filter(|_| viewport_h != solved_h);
+        if width.is_none() && height.is_none() {
+            return false;
+        }
+        let [pad_top, pad_right, pad_bottom, pad_left] =
+            self.frame.elements()[0].padding.map(i32::from);
+        let node = &self.scratch[0];
+        let w = width.unwrap_or(node.w);
+        let h = height.unwrap_or(node.h);
+        let inner_w = (w - pad_left - pad_right).max(0);
+        let inner_h = (h - pad_top - pad_bottom).max(0);
+        let [x, y] = [view_rect.min_x, view_rect.min_y].map(|edge| edge.clamp(-MAX_PX, MAX_PX));
+        let clip = ClipRect::from_rect(x, y, w, h).intersect(view_rect);
+        let max_scroll_y = (self.content_h - viewport_h as i32).max(0);
+        *entry = WatchEntry {
+            w: inner_w as u32,
+            h: inner_h as u32,
+            content_w: inner_w as u32,
+            scroll_y: entry.scroll_y.min(max_scroll_y),
+            dev_inner_w: clamp_to_u16(inner_w),
+            dev_inner_h: clamp_to_u16(inner_h),
+            flags: calculate_watch_flags(clip),
+            ..*entry
+        };
+        self.is_waking_change(0, entry, sent)
     }
 
     /// The composition of the IME for the text input with focus, drawn by the next `solve` and gone after it.
@@ -1617,6 +1769,92 @@ impl LayoutSolver {
         read_size_bounds(&self.frame.ext_words, &self.frame.elements()[index]).cut_height(h)
     }
 
+    // Pass 2 and `resize_root_watch` share it, so the entry before a solve is the size the solve gives the root
+    #[inline(never)]
+    fn calculate_root_width(&self, viewport_w: i64) -> Option<i32> {
+        let root = &self.frame.elements()[0];
+        let flags = root.layout_flags;
+        let w = if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
+            calculate_permille_width(viewport_w, root.width)
+        } else if root.width == 0 || (flags & LAYOUT_EXPAND_W) != 0 {
+            viewport_w
+        } else {
+            return None;
+        };
+        let w = clamp_to_px(w);
+        if (flags & LAYOUT_HOST_SIZED) == 0 {
+            return Some(w);
+        }
+        Some(clamp_to_px(self.cut_width_to_bounds(0, i64::from(w))))
+    }
+
+    #[inline(never)]
+    fn calculate_root_height(&self, viewport_h: i64) -> Option<i32> {
+        let root = &self.frame.elements()[0];
+        if root.height != 0 && (root.layout_flags & LAYOUT_EXPAND_H) == 0 {
+            return None;
+        }
+        if (root.layout_flags & LAYOUT_HOST_SIZED) == 0 {
+            return Some(clamp_to_px(viewport_h));
+        }
+        Some(clamp_to_px(self.cut_height_to_bounds(0, viewport_h)))
+    }
+
+    fn build_watch_entry(&self, index: usize, placed: PlaceKey) -> WatchEntry {
+        let elem = &self.frame.elements()[index];
+        let node = &self.scratch[index];
+        let [pad_top, _, pad_bottom, pad_left] = elem.padding.map(i32::from);
+        let [w, h] = [node.inner_w, node.inner_h].map(|size| size.max(0) as u32);
+        let (content_h, scroll_y) = if index == 0 {
+            (
+                (self.content_h - pad_top - pad_bottom).max(0) as u32,
+                placed.scroll_y,
+            )
+        } else {
+            (h, 0)
+        };
+        WatchEntry {
+            id: elem.id,
+            x: node.x + pad_left - placed.view_rect.min_x,
+            y: node.y + pad_top - placed.view_rect.min_y,
+            w,
+            h,
+            content_w: w,
+            content_h,
+            scroll_y,
+            dev_inner_w: clamp_to_u16(node.inner_w),
+            dev_inner_h: clamp_to_u16(node.inner_h),
+            flags: calculate_watch_flags(node.clip_rect),
+            ..WatchEntry::default()
+        }
+    }
+
+    fn is_waking_change(&self, index: usize, entry: &WatchEntry, sent: &[WatchEntry]) -> bool {
+        let Some(last) = sent.iter().find(|last| last.id == entry.id) else {
+            return true;
+        };
+        let watch = (self.frame.elements()[index].layout_flags & WATCH_MASK) >> WATCH_SHIFT;
+        if watch == WATCH_ALL_WITH_SCROLL {
+            let unmoved = |entry: &WatchEntry| WatchEntry {
+                x: 0,
+                y: 0,
+                ..*entry
+            };
+            return unmoved(entry) != unmoved(last);
+        }
+        let read_box = |entry: &WatchEntry| {
+            let visible = entry.flags & WATCH_FLAG_VISIBLE;
+            [
+                entry.w,
+                entry.h,
+                entry.dev_inner_w.into(),
+                entry.dev_inner_h.into(),
+                visible,
+            ]
+        };
+        read_box(entry) != read_box(last)
+    }
+
     // @PERF Stays out of line, so `solve` carries only the decisions. Pass 2 and Pass 3 are two functions because LLVM follows at most 100 uses of `self` to prove that a store into a `Vec` changes no field of `self`. As one function they passed that count and reloaded the pointers and the lengths of `scratch` and `intrinsic` after their stores, and the drag row of the dashboard was 3 % slower
     #[inline(never)]
     fn measure_widths(&mut self, viewport_w: i64) {
@@ -1639,13 +1877,9 @@ impl LayoutSolver {
             self.scratch[i].remaining_expand_h_count = 0;
 
             if i == 0 {
-                if is_permille {
-                    let w = calculate_permille_width(viewport_w, elem.width);
-                    self.scratch[0].w = clamp_to_px(w);
-                } else if elem.width == 0 || is_expand_w {
-                    self.scratch[0].w = clamp_to_px(viewport_w);
-                }
-                if (flags & LAYOUT_HOST_SIZED) != 0 {
+                if let Some(w) = self.calculate_root_width(viewport_w) {
+                    self.scratch[0].w = w;
+                } else if (flags & LAYOUT_HOST_SIZED) != 0 {
                     let w = self.cut_width_to_bounds(0, i64::from(self.scratch[0].w));
                     self.scratch[0].w = clamp_to_px(w);
                 }
@@ -1806,13 +2040,8 @@ impl LayoutSolver {
 
         // @INVARIANT The content height is the root as Pass 3 measured it, because the root then stretches to the viewport and that height would allow no scroll
         self.content_h = self.scratch[0].h;
-        let root = self.frame.elements()[0];
-        if root.height == 0 || (root.layout_flags & LAYOUT_EXPAND_H) != 0 {
-            let mut h = viewport_h;
-            if (root.layout_flags & LAYOUT_HOST_SIZED) != 0 {
-                h = self.cut_height_to_bounds(0, h);
-            }
-            self.scratch[0].h = clamp_to_px(h);
+        if let Some(h) = self.calculate_root_height(viewport_h) {
+            self.scratch[0].h = h;
             self.calculate_inner_height(0);
         }
         // @INVARIANT Pass 1 lists every node with `LAYOUT_EXPAND_H` in descending order, so this walk from the end of the list reaches a parent before its expanding children, and a parent without the flag keeps the height Pass 3 gave it
@@ -4115,6 +4344,24 @@ fn calculate_permille_width(inner_w: i64, permille: u16) -> i64 {
 fn calculate_masonry_column_width(inner_w: i64, gap: i64, narrowest_w: i64) -> i64 {
     let columns = ((inner_w + gap) / (narrowest_w + gap)).clamp(1, MAX_MASONRY_COLS as i64);
     ((inner_w - (columns - 1) * gap) / columns).max(narrowest_w)
+}
+
+fn calculate_viewport_size(view_rect: ClipRect) -> [i64; 2] {
+    let w = view_rect.max_x as i64 - view_rect.min_x as i64;
+    let h = view_rect.max_y as i64 - view_rect.min_y as i64;
+    [w, h].map(|size| size.clamp(0, MAX_PX.into()))
+}
+
+fn calculate_watch_flags(clip: ClipRect) -> u32 {
+    if clip.is_empty() {
+        0
+    } else {
+        WATCH_FLAG_VISIBLE
+    }
+}
+
+fn clamp_to_u16(value: i32) -> u16 {
+    value.clamp(0, i32::from(u16::MAX)) as u16
 }
 
 // The store of a cold helper, which computes a size in `i64` and writes it back into a table of the solver

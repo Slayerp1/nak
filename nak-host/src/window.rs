@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::mem;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -48,6 +49,7 @@ pub struct App {
     worker                    : Option<JoinHandle<VulkanStartup>>,
     shell                     : Shell,
     title                     : String,
+    next_title                : String,
     timer                     : StartupTimer,
     present_mode              : vk::PresentModeKHR,
     present_mode_is_automatic : bool,
@@ -73,11 +75,14 @@ impl App {
         measure_startup: bool,
         measure_resize: bool,
     ) -> Self {
+        let mut title = String::new();
+        shell.write_window_title(&mut title);
         Self {
             renderer: None,
             window: None,
             worker: Some(worker),
-            title: shell.get_title().into_owned(),
+            title,
+            next_title: String::new(),
             shell,
             timer,
             present_mode: present_mode.unwrap_or(DEFAULT_PRESENT_MODE),
@@ -542,14 +547,14 @@ impl App {
     }
 
     fn update_title(&mut self) {
-        let title = self.shell.get_title();
-        if title == self.title {
+        self.shell.write_window_title(&mut self.next_title);
+        if self.next_title == self.title {
             return;
         }
         if let Some(window) = &self.window {
-            window.set_title(&title);
+            window.set_title(&self.next_title);
         }
-        self.title = title.into_owned();
+        mem::swap(&mut self.title, &mut self.next_title);
     }
 
     fn get_window_size(&self) -> Option<PhysicalSize<u32>> {

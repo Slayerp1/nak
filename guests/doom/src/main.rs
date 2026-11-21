@@ -657,9 +657,14 @@ fn write_hud(ui: &mut Ui, frame: &FrameContext, hud: &HudForm, width: u16, game:
             ui.text(text, OUTSIDE_LEVEL_TITLE);
             return;
         }
+        let stats = (unsafe { gamestate } == GS_LEVEL).then(|| unsafe { nak_doom_read_hud() });
+        let level_title = stats.as_ref().map_or("", read_level_title);
+        if stats.is_some() {
+            ui.title(level_title);
+        }
         let is_player_game = unsafe { usergame } != 0;
-        if is_player_game && unsafe { gamestate } == GS_LEVEL {
-            write_level_stats(ui, hud, text, spacer);
+        if is_player_game && let Some(stats) = &stats {
+            write_level_stats(ui, hud, text, spacer, stats, level_title);
         } else {
             if hud.shows_title {
                 ui.text(text, OUTSIDE_LEVEL_TITLE);
@@ -681,13 +686,16 @@ fn write_hud(ui: &mut Ui, frame: &FrameContext, hud: &HudForm, width: u16, game:
     });
 }
 
-fn write_level_stats(ui: &mut Ui, hud: &HudForm, text: Style, spacer: Style) {
-    let stats = unsafe { nak_doom_read_hud() };
+fn write_level_stats(
+    ui: &mut Ui,
+    hud: &HudForm,
+    text: Style,
+    spacer: Style,
+    stats: &DoomHud,
+    level_title: &str,
+) {
     if hud.shows_title {
-        let title = unsafe { CStr::from_ptr(stats.title) }
-            .to_str()
-            .unwrap_or_default();
-        ui.text(text, title);
+        ui.text(text, level_title);
     }
     ui.element(spacer);
     let counts = [
@@ -700,6 +708,12 @@ fn write_level_stats(ui: &mut Ui, hud: &HudForm, text: Style, spacer: Style) {
     }
     let seconds = stats.level_tics / TICS_PER_SECOND;
     ui.text(text, format_args!("{}:{:02}", seconds / 60, seconds % 60));
+}
+
+fn read_level_title(stats: &DoomHud) -> &'static str {
+    unsafe { CStr::from_ptr(stats.title) }
+        .to_str()
+        .unwrap_or_default()
 }
 
 fn write_count_badge(ui: &mut Ui, hud: &HudForm, label: &str, count: c_int, total: c_int) {
@@ -943,4 +957,4 @@ struct DoomHud {
     level_tics    : c_int,
 }
 
-nak_main!(render, heap_size = 10 * MB);
+nak_main!(render, heap_size = 10 * MB, title = "DOOM");

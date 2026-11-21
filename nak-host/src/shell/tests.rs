@@ -43,6 +43,7 @@ const FIELD_ID_NAME: &str = "field";
 const FOCUS_FIELD: u64 = id("focus_field");
 const SENT: u64 = id("sent");
 const NOTES: u64 = id("notes");
+const CANVAS: u64 = id("canvas");
 const OPEN_MODAL: u64 = id("open_modal");
 const CLOSE_MODAL: u64 = id("close_modal");
 const ANIMATION_WAIT: Duration = Duration::from_millis(20);
@@ -1602,6 +1603,64 @@ fn showcase_fields_hand_every_edit_and_enter_to_the_guest_before_the_focus_moves
 
     shell.move_keyboard_focus(false);
     assert_eq!(read_field_edit(&shell).get_selected_text(), Some("z"));
+}
+
+// Catches a guest that watches its root and renders for a resize a frame late or twice, a canvas painted at another size than
+// the device pixels of its box, a watch that keeps running the guest once the boxes it watches stay still, and a window or tab
+// that shows the file name over the title of the manifest.
+#[test]
+fn a_showcase_resize_reaches_the_guest_in_its_frame_and_the_canvas_takes_its_device_pixels() {
+    let files = GuestFiles::write("watch", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, item_id("section", 4));
+    let has_text = |shell: &Shell, text: String| {
+        let solver = shell.get_view(0).get_solver();
+        (0..solver.elements().len()).any(|index| solver.get_element_text(index) == text)
+    };
+    let read_size_text = |shell: &Shell, rect: ClipRect| {
+        has_text(
+            shell,
+            format!("View {} x {}", rect.get_width(), rect.get_height()),
+        )
+    };
+    let read_canvas = |shell: &Shell| {
+        let view = shell.get_view(0);
+        let canvas = (view.get_solver()).get_node_rect(find_view_element(view, CANVAS));
+        has_text(shell, format!("{} x {} device pixels", canvas.w, canvas.h))
+    };
+    for _ in 0..3 {
+        buffers.draw(&mut shell);
+    }
+    let rect = shell.calculate_view_rects()[0];
+    assert!(read_size_text(&shell, rect) && read_canvas(&shell));
+    assert!(!shell.has_redraw_request());
+    assert!(!buffers.draw_and_detect_render(&mut shell));
+
+    shell.devtools.timings.guest_fuel.instructions = 0;
+    buffers.draw_at(&mut shell, 1280, 700);
+    assert!(shell.devtools.timings.guest_fuel.instructions > 0);
+    assert!(read_size_text(&shell, shell.calculate_view_rects()[0]));
+    assert!(!shell.has_redraw_request());
+
+    shell.devtools.timings.guest_fuel.instructions = 0;
+    buffers.draw_at(&mut shell, 1000, 700);
+    assert!(shell.devtools.timings.guest_fuel.instructions > 0);
+    let resized = shell.calculate_view_rects()[0];
+    assert_ne!(resized, rect);
+    assert!(read_size_text(&shell, resized));
+    assert!(shell.has_redraw_request());
+    buffers.draw_at(&mut shell, 1000, 700);
+    assert!(read_canvas(&shell));
+    assert!(!shell.has_redraw_request());
+
+    let mut title = String::new();
+    shell.write_window_title(&mut title);
+    assert_eq!(title, "Showcase - NAK");
+    shell.apply_shell_action(NEW_TAB, 1000, 700);
+    shell.write_window_title(&mut title);
+    assert_eq!(title, "NAK");
 }
 
 // Catches line breaks that miss the guest buffer of a text area, an Enter that submits in place of a new line, moves up and down that drift left over a short line, Home and End that leave the line, and a wheel over an overflowing area that scrolls the page.
@@ -3747,7 +3806,7 @@ fn a_split_tab_lists_every_view_inside_its_label_with_the_dot_of_the_least_trust
         let image = counted_loop_image(1);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let address = GuestAddress::Remote(RemoteAddress::parse(link).unwrap());
-        View::new(address, image, instance, 0.0, None)
+        View::new(address, image, instance, None, 0.0, None)
     };
     let find_tab_element = |shell: &Shell| {
         let tab_id = item_id(TAB_ID_NAME, shell.tabs[0].serial);
@@ -4134,12 +4193,16 @@ impl FrameBuffers {
     }
 
     fn draw(&mut self, shell: &mut Shell) -> ShellFrame {
+        self.draw_at(shell, 1280, 800)
+    }
+
+    fn draw_at(&mut self, shell: &mut Shell, viewport_w: u32, viewport_h: u32) -> ShellFrame {
         let mut slot = FrameSlot {
             primitives: &mut self.primitives,
             atlas_dynamic: &mut self.atlas,
             atlas_dynamic_base: PIXELS.len().next_multiple_of(4) as u32,
-            viewport_w: 1280,
-            viewport_h: 800,
+            viewport_w,
+            viewport_h,
         };
         shell.render_frame(&mut slot)
     }
@@ -4305,7 +4368,7 @@ fn open_disabled_card(files: &GuestFiles) -> Shell {
             ..block
         },
     ];
-    fs::write(&files.paths[0], build_static_frame_image(&frame)).unwrap();
+    fs::write(&files.paths[0], build_static_frame_image(&frame, "")).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
     shell.render_opening_frame(1280, 800);
     shell

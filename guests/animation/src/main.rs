@@ -101,5 +101,6 @@ nak_main!(
         running: true,
         elapsed_us: 0,
         last_us: 0,
-    }
+    },
+    title = "Animation"
 );

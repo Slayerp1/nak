@@ -1,5 +1,6 @@
 //! The input a guest View receives between two calls of `render()`. Holds the queue of its events and the keys it holds,
-//! and writes the input region at the top of its Frame Arena that carries them to the guest with the edit of a text input.
+//! and writes the input region at the top of its Frame Arena that carries them to the guest with the edit of a text input
+//! and the boxes it watches.
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
@@ -9,12 +10,13 @@ use nak_abi::{
     ABI_VERSION, EVENT_ENVIRONMENT, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_POINTER,
     EVENT_TEXT_COMMITTED, EVENT_WHEEL, EnvironmentEvent, FrameContext, HOST_INPUT_ALIGN,
     InputEvent, KeyEvent, POINTER_ACTION_MOVE, PointerEvent, TextCommittedEvent, TextSplice,
-    WheelEvent,
+    WatchEntry, WheelEvent,
 };
 use nak_ui::TextSpliceInput;
 
 const EVENT_BYTES: u32 = size_of::<InputEvent>() as u32;
 const SPLICE_BYTES: u32 = size_of::<TextSplice>() as u32;
+const WATCH_ENTRY_BYTES: u32 = size_of::<WatchEntry>() as u32;
 
 /// The locale, the time zone and the display preferences of the user, which the first frame of every guest receives.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -169,17 +171,20 @@ impl InputQueue {
     }
 }
 
-/// The most bytes a splice inserts in one frame with an input region of `budget` bytes.
-pub fn calculate_max_inserted(budget: u32) -> usize {
-    (budget.saturating_sub(SPLICE_BYTES) & !(HOST_INPUT_ALIGN - 1)) as usize
+/// The most bytes a splice inserts in one frame with an input region of `budget` bytes and `watch_count` watch entries.
+pub fn calculate_max_inserted(budget: u32, watch_count: usize) -> usize {
+    let room = budget.saturating_sub(SPLICE_BYTES + WATCH_ENTRY_BYTES * watch_count as u32);
+    (room & !(HOST_INPUT_ALIGN - 1)) as usize
 }
 
-/// Writes the input region of one frame into `out` and points `context` at it. `splice` comes first, then as many queued
-/// events as fit `budget` with their texts, and `context` gets the scancodes the View holds. The events left wait in `queue`
-/// for the next frame, and a text too long for the room left goes in part, cut on a character boundary.
-// @INVARIANT `splice` fits `budget`, and every block starts 8-byte aligned, so the region ends at the end of the Frame Arena
+/// Writes the input region of one frame into `out` and points `context` at it. `splice` comes first, then `watches`, then
+/// as many queued events as fit `budget` with their texts, and `context` gets the scancodes the View holds. The events left
+/// wait in `queue` for the next frame, and a text too long for the room left goes in part, cut on a character boundary.
+// @INVARIANT `splice` and `watches` fit `budget`, and every block starts 8-byte aligned, so the region ends at the end of the
+// Frame Arena
 pub fn write_input_region(
     splice: Option<&TextSpliceInput<'_>>,
+    watches: &[WatchEntry],
     queue: &mut InputQueue,
     budget: u32,
     arena_end: u32,
@@ -188,11 +193,16 @@ pub fn write_input_region(
 ) {
     out.clear();
     let splice_bytes = splice.map_or(0, |input| calculate_splice_bytes(input.inserted.len()));
-    debug_assert!(splice_bytes <= budget, "the splice fits the input region");
+    let watch_bytes = WATCH_ENTRY_BYTES * watches.len() as u32;
+    let head_bytes = splice_bytes + watch_bytes;
+    debug_assert!(
+        head_bytes <= budget,
+        "the splice and the watches fit the input region"
+    );
     let mut events = Vec::new();
     let mut text_bytes = 0;
     while let Some(queued) = queue.events.front_mut() {
-        let taken = splice_bytes + EVENT_BYTES * (events.len() as u32 + 1) + text_bytes;
+        let taken = head_bytes + EVENT_BYTES * (events.len() as u32 + 1) + text_bytes;
         let Some(room) = budget.checked_sub(taken) else {
             break;
         };
@@ -216,14 +226,15 @@ pub fn write_input_region(
         break;
     }
     let event_bytes = EVENT_BYTES * events.len() as u32;
-    let total = splice_bytes + event_bytes + text_bytes.next_multiple_of(HOST_INPUT_ALIGN);
+    let total = head_bytes + event_bytes + text_bytes.next_multiple_of(HOST_INPUT_ALIGN);
     let input_base = arena_end - total;
     if let Some(input) = splice {
         out.extend_from_slice(bytemuck::bytes_of(&input.splice));
         out.extend_from_slice(input.inserted.as_bytes());
         out.resize(splice_bytes as usize, 0);
     }
-    let events_offset = input_base + splice_bytes;
+    out.extend_from_slice(bytemuck::cast_slice(watches));
+    let events_offset = input_base + head_bytes;
     let mut text_offset = events_offset + event_bytes;
     for queued in &events {
         let mut event = queued.event;
@@ -247,6 +258,12 @@ pub fn write_input_region(
         out.extend_from_slice(queued.text.as_bytes());
     }
     out.resize(total as usize, 0);
+    context.watch_offset = if watches.is_empty() {
+        0
+    } else {
+        input_base + splice_bytes
+    };
+    context.watch_count = watches.len() as u32;
     context.events_offset = if events.is_empty() { 0 } else { events_offset };
     context.events_count = events.len() as u32;
     context.scancodes_down = queue.scancodes_down;
@@ -326,11 +343,11 @@ mod tests {
         assert!(!queue.has_waking_events());
     }
 
-    // Catches a region that ends anywhere but the end of the Frame Arena, a block off its 8-byte start, offsets relative to the
-    // region where the guest reads addresses, an event that fits with no room for its text, and a long text cut inside a
-    // character or dropped where its rest should wait for the next frame.
+    // Catches a region that ends anywhere but the end of the Frame Arena, a block off its 8-byte start, watches anywhere but
+    // right after the splice, offsets relative to the region where the guest reads addresses, an event that fits with no room
+    // for its text, and a long text cut inside a character or dropped where its rest should wait for the next frame.
     #[test]
-    fn the_region_holds_the_splice_then_the_events_that_fit_then_their_texts() {
+    fn the_region_holds_the_splice_then_the_watches_then_the_events_that_fit_then_their_texts() {
         let mut queue = InputQueue::default();
         queue.push_text("ab", 0);
         let long_text = "αβγδεζηθικλμνξοπρστυφχψω".repeat(4);
@@ -345,19 +362,33 @@ mod tests {
         };
         let mut context = FrameContext::default();
         let mut out = Vec::new();
+        let watches = [
+            WatchEntry {
+                id: 11,
+                ..WatchEntry::default()
+            },
+            WatchEntry {
+                id: 12,
+                ..WatchEntry::default()
+            },
+        ];
         write_input_region(
             Some(&splice),
+            &watches,
             &mut queue,
-            BUDGET,
+            BUDGET + 2 * WATCH_ENTRY_BYTES,
             ARENA_END,
             &mut context,
             &mut out,
         );
         let input_base = ARENA_END - out.len() as u32;
-        assert!(out.len() as u32 <= BUDGET && out.len() % 8 == 0);
+        assert!(out.len() as u32 <= BUDGET + 2 * WATCH_ENTRY_BYTES && out.len() % 8 == 0);
         assert_eq!(&out[..8], 7u64.to_le_bytes());
         assert_eq!(&out[24..27], b"xyz");
-        assert_eq!(context.events_offset, input_base + 32);
+        assert_eq!(context.watch_offset, input_base + 32);
+        assert_eq!(context.watch_count, 2);
+        assert_eq!(&out[96..104], 12u64.to_le_bytes());
+        assert_eq!(context.events_offset, input_base + 160);
         assert_eq!(context.events_count, 2);
         let read_text = |index: usize| {
             let start = (context.events_offset - input_base) as usize + index * 32;
@@ -369,8 +400,17 @@ mod tests {
         assert_eq!(read_text(0), "ab");
         let first_part = read_text(1);
         assert!(!first_part.is_empty() && long_text.starts_with(&first_part));
-        write_input_region(None, &mut queue, BUDGET, ARENA_END, &mut context, &mut out);
+        write_input_region(
+            None,
+            &[],
+            &mut queue,
+            BUDGET,
+            ARENA_END,
+            &mut context,
+            &mut out,
+        );
         assert_eq!(context.events_count, 1);
+        assert_eq!([context.watch_offset, context.watch_count], [0, 0]);
         let input_base = ARENA_END - out.len() as u32;
         let start = (context.events_offset - input_base) as usize;
         let event: InputEvent = bytemuck::pod_read_unaligned(&out[start..start + 32]);
@@ -389,11 +429,27 @@ mod tests {
         queue.press_key(0x04, 'a'.into(), false, 0);
         let mut context = FrameContext::default();
         let mut out = Vec::new();
-        write_input_region(None, &mut queue, BUDGET, ARENA_END, &mut context, &mut out);
+        write_input_region(
+            None,
+            &[],
+            &mut queue,
+            BUDGET,
+            ARENA_END,
+            &mut context,
+            &mut out,
+        );
         assert!(out.len() as u32 <= BUDGET);
         assert_eq!(context.events_count, 1);
         assert!(queue.has_waking_events());
-        write_input_region(None, &mut queue, BUDGET, ARENA_END, &mut context, &mut out);
+        write_input_region(
+            None,
+            &[],
+            &mut queue,
+            BUDGET,
+            ARENA_END,
+            &mut context,
+            &mut out,
+        );
         assert_eq!(context.events_count, 1);
         assert!(!queue.has_waking_events());
     }

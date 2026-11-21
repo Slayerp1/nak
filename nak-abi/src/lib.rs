@@ -125,6 +125,9 @@ pub const MAX_HOST_INPUT_DIVISOR: u32 = 4;
 pub const HOST_INPUT_ALIGN: u32 = 8;
 /// The `FrameContext::scale_permille` of every frame until the Host scales the page.
 pub const DEFAULT_SCALE_PERMILLE: u16 = 1000;
+pub const MAX_WATCH_ENTRIES: u32 = 32;
+/// Set while a part of the box is inside the View after the clips of its ancestors.
+pub const WATCH_FLAG_VISIBLE: u32 = 1 << 0;
 
 /// Set by the Host in `FrameContext::input_flags` while the View has the keys and the mouse, with or without a button held.
 /// The pointer is locked and hidden then, `FrameContext::mouse_x` and `mouse_y` hold the point where it was locked, and its
@@ -409,7 +412,11 @@ pub const ANCHOR_CENTER_BLOCK: u32 = 1 << 21;
 pub const WATCH_SHIFT: u32 = 22;
 pub const WATCH_MASK: u32 = 3 << WATCH_SHIFT;
 pub const WATCH_NONE: u32 = 0;
+/// Hands the guest the `WatchEntry` of the element in every frame, and runs `render()` when its `w`, `h`, `dev_inner_w`,
+/// `dev_inner_h` or `WATCH_FLAG_VISIBLE` changes or the element first gets one. The id of the element is unique in the
+/// frame and neither 0 nor `DISABLED_ID`.
 pub const WATCH_BOX_AND_VIS: u32 = 1;
+/// Like `WATCH_BOX_AND_VIS`, and also runs `render()` when the scroll, the content size, the anchor or `rendered_h` changes.
 pub const WATCH_ALL_WITH_SCROLL: u32 = 2;
 pub const LEAF_KIND_SHIFT: u32 = 24;
 pub const LEAF_KIND_MASK: u32 = 3 << LEAF_KIND_SHIFT;
@@ -690,7 +697,8 @@ pub const fn count_ext_words_before(mask: u32, component: u32) -> usize {
 }
 
 /// Whether `ch` is a character a title or a description of an app never holds. These are the C0 and C1 controls,
-/// DEL, the BiDi controls and the line and paragraph separators.
+/// DEL, the BiDi controls, the line and paragraph separators and the three Private Use ranges, where the `ICON_*` of
+/// the Host lie.
 pub const fn is_forbidden_metadata_char(ch: char) -> bool {
     matches!(
         ch,
@@ -702,6 +710,9 @@ pub const fn is_forbidden_metadata_char(ch: char) -> bool {
             | '\u{202A}'..='\u{202E}'
             | '\u{2066}'..='\u{2069}'
             | '\u{2028}'..='\u{2029}'
+            | '\u{E000}'..='\u{F8FF}'
+            | '\u{F0000}'..='\u{FFFFD}'
+            | '\u{100000}'..='\u{10FFFD}'
     )
 }
 
@@ -1024,9 +1035,9 @@ impl SectionLayout {
 ///
 /// The input region is the last `host_input_bytes` bytes of the Frame Arena, `input_base = frame_arena_offset +
 /// frame_arena_size - host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes
-/// when `FRAME_INPUT_TEXT_EDITED` or `FRAME_INPUT_TEXT_SUBMITTED` is set (always at `input_base`), the `InputEvent`
-/// array at `events_offset`, and the texts the events point at. Every `*_offset` of the input region is a guest
-/// address, 0 when its length or count is 0.
+/// when `FRAME_INPUT_TEXT_EDITED` or `FRAME_INPUT_TEXT_SUBMITTED` is set (always at `input_base`), the `WatchEntry`
+/// array at `watch_offset`, the `InputEvent` array at `events_offset`, and the texts the events point at. Every
+/// `*_offset` of the input region is a guest address, 0 when its length or count is 0.
 // @PERF align(64) puts each line on one L1 cache line, so a guest that reads line 0 and writes line 2 touches two lines, and align(256) would also realign the Host stack where run_render takes the struct by value
 // @INVARIANT Integer-only fields so rv32im guests never require hardware FPU instructions or soft-float routines
 #[rustfmt::skip]
@@ -1103,9 +1114,10 @@ pub struct FrameContext {
     /// the active View when neither the address bar nor the capture holds the keys, and refuses an element behind an
     /// open `A11Y_MODAL`.
     pub requested_focus_id : u64,
-    /// Reserved for the title of the View, 0.
+    /// The guest address of the UTF-8 title of the View, in a section a text of an element may lie in. The Host shows its
+    /// first `MAX_TITLE_SIZE` bytes cut on a character boundary, with the characters of `is_forbidden_metadata_char` left out.
     pub title_offset       : u32,
-    /// Reserved, 0.
+    /// The bytes of the title. 0 drops the title of the frame, and the View shows the title of its manifest.
     pub title_len          : u32,
     /// One bit for each `HID_KEY_*` scancode held while this View receives the keys, scancode `n` at bit `n % 64` of
     /// word `n / 64`.
@@ -1114,9 +1126,9 @@ pub struct FrameContext {
     pub cqe_offset         : u32,
     /// Reserved, 0.
     pub cqe_count          : u32,
-    /// Reserved for the boxes the guest watches, 0.
+    /// The guest address of the `WatchEntry` array in the input region, in the order of the elements.
     pub watch_offset       : u32,
-    /// Reserved, 0.
+    /// The entries at `watch_offset`, at most `MAX_WATCH_ENTRIES`, and 0 in the first frame.
     pub watch_count        : u32,
     /// Milliseconds since 1970-01-01 UTC when the Host built this frame. It can go back when the clock of the computer is set.
     pub wall_clock_ms      : u64,
@@ -1154,6 +1166,31 @@ pub struct TextSplice {
     pub start        : u32,
     pub removed      : u32,
     pub inserted_len : u32,
+}
+
+/// The box inside the padding of an element with a `WATCH` after the last layout of the Host, in the logical pixels of the
+/// View where `PointerEvent::x_subpx / 16` lies, after the scroll of the page. Only the root scrolls, so every other element
+/// has `content_w, content_h` equal to `w, h` and a scroll of 0. `dev_inner_w, dev_inner_h` are the device pixels a
+/// `Ui::pixels` canvas paints to be drawn with no scaling. `anchor_id`, `anchor_offset` and `rendered_h` are 0.
+#[rustfmt::skip]
+#[repr(C, align(8))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct WatchEntry {
+    pub id            : u64,
+    pub anchor_id     : u64,
+    pub x             : i32,
+    pub y             : i32,
+    pub w             : u32,
+    pub h             : u32,
+    pub content_w     : u32,
+    pub content_h     : u32,
+    pub scroll_x      : i32,
+    pub scroll_y      : i32,
+    pub anchor_offset : i32,
+    pub rendered_h    : u32,
+    pub dev_inner_w   : u16,
+    pub dev_inner_h   : u16,
+    pub flags         : u32,
 }
 
 /// One event of the input region, an `EVENT_*` kind, the `MOD_*` keys held and 28 bytes of payload read with the method
@@ -1482,6 +1519,20 @@ const _: () = {
     assert!(offset_of!(FrameContext, host_input_bytes) == 248);
     assert!(offset_of!(FrameContext, reserved_in) == 252);
     assert!(size_of::<TextSplice>() == 24 && align_of::<TextSplice>() == 8);
+    assert!(size_of::<WatchEntry>() == 64 && align_of::<WatchEntry>() == 8);
+    assert!(offset_of!(WatchEntry, anchor_id) == 8);
+    assert!(offset_of!(WatchEntry, x) == 16 && offset_of!(WatchEntry, y) == 20);
+    assert!(offset_of!(WatchEntry, w) == 24 && offset_of!(WatchEntry, h) == 28);
+    assert!(offset_of!(WatchEntry, content_w) == 32 && offset_of!(WatchEntry, content_h) == 36);
+    assert!(offset_of!(WatchEntry, scroll_x) == 40 && offset_of!(WatchEntry, scroll_y) == 44);
+    assert!(offset_of!(WatchEntry, anchor_offset) == 48);
+    assert!(offset_of!(WatchEntry, rendered_h) == 52);
+    assert!(offset_of!(WatchEntry, dev_inner_w) == 56 && offset_of!(WatchEntry, dev_inner_h) == 58);
+    assert!(offset_of!(WatchEntry, flags) == 60);
+    assert!(
+        MAX_WATCH_ENTRIES * (size_of::<WatchEntry>() as u32) * 2
+            <= OS_PAGE_SIZE / MAX_HOST_INPUT_DIVISOR
+    );
     assert!(size_of::<InputEvent>() == 32 && align_of::<InputEvent>() == 4);
     assert!(size_of::<KeyEvent>() == 28 && size_of::<TextCommittedEvent>() == 28);
     assert!(size_of::<PointerEvent>() == 28 && size_of::<WheelEvent>() == 28);

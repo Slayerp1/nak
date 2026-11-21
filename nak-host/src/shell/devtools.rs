@@ -779,7 +779,7 @@ mod tests {
         for (address, load_timings) in guests {
             let image = counted_loop_image(1);
             let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
-            let guest = View::new(address, image, instance, 12.3, load_timings);
+            let guest = View::new(address, image, instance, None, 12.3, load_timings);
             assert_tabs_fit(guest);
         }
     }
@@ -899,7 +899,7 @@ mod tests {
         let image = counted_loop_image(1);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let address = GuestAddress::File(PathBuf::from("guests/hello.nak"));
-        let tab = Tab::new(0, View::new(address, image, instance, 12.3, None));
+        let tab = Tab::new(0, View::new(address, image, instance, None, 12.3, None));
         let mut devtools = DevTools::new();
         devtools.tab = DevToolsTab::Memory;
         let body = i32::from(BODY_PADDING);

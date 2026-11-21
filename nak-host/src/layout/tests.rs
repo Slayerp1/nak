@@ -12,7 +12,7 @@ use nak_abi::{
     A11Y_DISABLED, A11Y_MODAL, CONTAINER_COL, CONTAINER_ROW, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
     FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, ICON_PLUS, NakHeader,
     ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, SectionLayout,
-    TEXT_INPUT_HEADER_SIZE,
+    TEXT_INPUT_HEADER_SIZE, WATCH_BOX_AND_VIS, WATCH_NONE,
 };
 use nak_ui::{
     BUTTON_HEIGHT, CHECKBOX_SIZE, DISABLED_ALPHA, ICON_FONT_SIZE, IntoStyle, Paint, Style, Theme,
@@ -104,11 +104,13 @@ impl LayoutSolver {
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct Line([u8; 64]);
 
+#[rustfmt::skip]
 pub(crate) struct TestArena {
-    lines: Vec<Line>,
-    header: NakHeader,
-    pub(crate) layout: SectionLayout,
-    ext: [u32; 2],
+    lines             : Vec<Line>,
+    header            : NakHeader,
+    pub(crate) layout : SectionLayout,
+    ext               : [u32; 2],
+    title             : [u32; 2],
 }
 
 impl TestArena {
@@ -123,6 +125,7 @@ impl TestArena {
             header,
             layout,
             ext: [0, 0],
+            title: [0, 0],
         }
     }
 
@@ -136,11 +139,14 @@ impl TestArena {
 
     fn write_frame_header(&mut self, element_count: u32, frame_bytes_used: u32) {
         let [ext_offset, ext_count] = self.ext;
+        let [title_offset, title_len] = self.title;
         let ctx = FrameContext {
             element_count,
             frame_bytes_used,
             ext_offset,
             ext_count,
+            title_offset,
+            title_len,
             ..Default::default()
         };
         let start = self.layout.frame_arena_offset as usize;
@@ -614,15 +620,13 @@ fn pass0_refuses_reserved_output_and_counts_the_input_region_of_the_host() {
         ..Default::default()
     };
     let context = layout.frame_arena_offset as usize;
-    let reserved: [(usize, &[u8]); 6] = [
+    let reserved: [(usize, &[u8]); 4] = [
         (
             offset_of!(FrameContext, output_flags),
             &FRAME_OUTPUT_HOLD.to_le_bytes(),
         ),
         (offset_of!(FrameContext, sqe_count), &1u32.to_le_bytes()),
         (offset_of!(FrameContext, reserved_out0), &1u32.to_le_bytes()),
-        (offset_of!(FrameContext, title_offset), &1u32.to_le_bytes()),
-        (offset_of!(FrameContext, title_len), &1u32.to_le_bytes()),
         (offset_of!(FrameContext, wake_at_us), &1u64.to_le_bytes()),
     ];
     for (offset, value) in reserved {
@@ -1129,6 +1133,324 @@ fn pass0_names_the_first_text_that_is_not_utf8_by_itself() {
     assert_eq!(arena.capture(&mut solver, &elements, 0), Ok(()));
     let texts = [1, 3, 4].map(|index| solver.get_element_text(index));
     assert_eq!(texts, ["é€😀", "ab", "xé"]);
+}
+
+// Catches a Pass 0 that lets through a watch no Host knows, a watched element the Host could not find by its id, two watched
+// elements with one id or more than `MAX_WATCH_ENTRIES` of them, and a list kept from an earlier frame.
+#[test]
+fn pass0_lists_the_watched_elements_and_refuses_one_the_host_cannot_find_by_its_id() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let watched = |id: u64, watch: u32| UiElement {
+        id,
+        parent_idx: 0,
+        layout_flags: watch << WATCH_SHIFT,
+        ..Default::default()
+    };
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..watched(ROW, WATCH_BOX_AND_VIS)
+    };
+    let elements = [
+        root,
+        watched(0, WATCH_NONE),
+        watched(CARD, WATCH_ALL_WITH_SCROLL),
+    ];
+    arena.capture(&mut solver, &elements, 0).unwrap();
+    assert_eq!(solver.frame.watched, [0, 2]);
+    let invalid = |index| LayoutError::InvalidWatch { index };
+    let refused = [
+        (
+            "the disabled id",
+            vec![root, watched(DISABLED_ID, WATCH_BOX_AND_VIS)],
+            invalid(1),
+        ),
+        (
+            "one id twice",
+            vec![
+                root,
+                watched(CARD, WATCH_BOX_AND_VIS),
+                watched(CARD, WATCH_ALL_WITH_SCROLL),
+            ],
+            invalid(2),
+        ),
+    ];
+    for (name, elements, error) in refused {
+        let result = arena.capture(&mut solver, &elements, 0);
+        assert_eq!(result, Err(error), "{name}");
+        assert!(!solver.has_watches(), "{name}");
+    }
+    let mut crowded: Vec<UiElement> = iter::once(root)
+        .chain((0..MAX_WATCH_ENTRIES).map(|k| watched(item_id("cell", k), WATCH_BOX_AND_VIS)))
+        .collect();
+    let crowded_end = crowded.len() - 1;
+    assert_eq!(
+        arena.capture(&mut solver, &crowded, 0),
+        Err(invalid(crowded_end))
+    );
+    crowded.pop();
+    arena.capture(&mut solver, &crowded, 0).unwrap();
+    assert_eq!(solver.frame.watched.len(), MAX_WATCH_ENTRIES as usize);
+    let plain = UiElement {
+        parent_idx: u32::MAX,
+        ..Default::default()
+    };
+    arena.capture(&mut solver, &[plain], 0).unwrap();
+    assert!(!solver.has_watches());
+}
+
+// Catches a long title cut inside a character or read past the cut, a short title that ends inside a character, invalid UTF-8
+// before the cut, a character a title never holds that stays in it, and a title kept from an earlier frame.
+#[test]
+fn pass0_cuts_a_long_title_on_a_character_and_leaves_out_what_a_title_never_holds() {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let mut solver = LayoutSolver::new();
+    let long = |head: &str, tail: &[u8]| [head.as_bytes(), tail].concat();
+    let cut_in_beta = long(&"a".repeat(127), "βcc".as_bytes());
+    let bad_after_cut = long(&"a".repeat(MAX_TITLE_SIZE), &[0xFF; 8]);
+    let bad_before_cut = long(&"a".repeat(10), &[0xFF; 150]);
+    let accepted: [(&str, &[u8], &str); 6] = [
+        ("a short title", b"E1M1: Hangar", "E1M1: Hangar"),
+        ("no length", b"", ""),
+        (
+            "controls, a BiDi override and an icon",
+            "Level\u{202E} 1\u{E00B}\n".as_bytes(),
+            "Level 1",
+        ),
+        ("a cut inside a character", &cut_in_beta, &"a".repeat(127)),
+        (
+            "invalid bytes after the cut",
+            &bad_after_cut,
+            &"a".repeat(MAX_TITLE_SIZE),
+        ),
+        ("nothing a title holds", "\u{202E}\u{F0000}".as_bytes(), ""),
+    ];
+    let rodata = layout.rodata_offset;
+    let root = [UiElement {
+        parent_idx: u32::MAX,
+        ..Default::default()
+    }];
+    for (name, bytes, title) in accepted {
+        let start = rodata as usize;
+        arena.as_bytes_mut()[start..start + bytes.len()].copy_from_slice(bytes);
+        arena.title = [rodata, bytes.len() as u32];
+        assert_eq!(arena.capture(&mut solver, &root, 0), Ok(()), "{name}");
+        assert_eq!(solver.get_title(), title, "{name}");
+    }
+    let refused: [&[u8]; 2] = [b"ab\xCE", &bad_before_cut];
+    for bytes in refused {
+        let start = rodata as usize;
+        arena.as_bytes_mut()[start..start + bytes.len()].copy_from_slice(bytes);
+        arena.title = [rodata, bytes.len() as u32];
+        let result = arena.capture(&mut solver, &root, 0);
+        assert_eq!(result, Err(LayoutError::InvalidTitleUtf8), "{bytes:?}");
+        assert_eq!(solver.get_title(), "", "{bytes:?}");
+    }
+}
+
+// Catches a watched box measured outside its padding, off the origin of the View or before the scroll of the page, a root whose
+// content leaves out its padding or whose scroll skips the clamp of the solve, a box out of sight marked visible, a wake for a
+// move alone of a box watched for its size, and a missed wake for a new id, a new size, a change of visibility or a scroll or
+// content the root watches.
+#[test]
+fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_what_they_watch() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let root = UiElement {
+        id: ROW,
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+        padding: [10, 20, 30, 40],
+        ..Default::default()
+    };
+    let card = UiElement {
+        id: CARD,
+        parent_idx: 0,
+        layout_flags: WATCH_BOX_AND_VIS << WATCH_SHIFT,
+        width: 100,
+        height: 50,
+        padding: [1, 2, 3, 4],
+        ..Default::default()
+    };
+    let filler = UiElement {
+        parent_idx: 0,
+        height: 3000,
+        ..Default::default()
+    };
+    arena
+        .capture(&mut solver, &[root, card, filler], 0)
+        .unwrap();
+    let view_rect = ClipRect::from_viewport(5, 7, 800, 600);
+    let solve = |solver: &mut LayoutSolver, scroll_y: i32| {
+        let atlas = DeterministicAtlas;
+        solver.solve(view_rect, scroll_y, -1, -1, 0, None, None, &atlas, &mut []);
+    };
+    solve(&mut solver, 9999);
+    let mut entries = Vec::new();
+    assert!(solver.build_watch_entries(&[], &mut entries));
+    let max_scroll_y = 10 + 50 + 3000 + 30 - 600;
+    let root_entry = WatchEntry {
+        id: ROW,
+        x: 40,
+        y: 10,
+        w: 740,
+        h: 560,
+        content_w: 740,
+        content_h: 3050,
+        scroll_y: max_scroll_y,
+        dev_inner_w: 740,
+        dev_inner_h: 560,
+        flags: WATCH_FLAG_VISIBLE,
+        ..WatchEntry::default()
+    };
+    let card_entry = WatchEntry {
+        id: CARD,
+        x: 44,
+        y: 10 + 1 - max_scroll_y,
+        w: 94,
+        h: 46,
+        content_w: 94,
+        content_h: 46,
+        dev_inner_w: 94,
+        dev_inner_h: 46,
+        ..WatchEntry::default()
+    };
+    assert_eq!(entries, [root_entry, card_entry]);
+    let sent = entries.clone();
+    assert!(!solver.build_watch_entries(&sent, &mut entries));
+    type EditSent = fn(&mut [WatchEntry]);
+    let change = |edit: EditSent| {
+        let mut changed = sent.clone();
+        edit(&mut changed);
+        changed
+    };
+    let quiet = change(|sent| {
+        sent[0].x += 1;
+        sent[1].x += 3;
+        sent[1].y -= 3;
+    });
+    assert!(
+        !solver.build_watch_entries(&quiet, &mut entries),
+        "moves alone"
+    );
+    let waking: [(&str, EditSent); 5] = [
+        ("a new size", |sent| sent[1].w += 1),
+        ("a box seen before", |sent| {
+            sent[1].flags = WATCH_FLAG_VISIBLE
+        }),
+        ("a scroll of the root", |sent| sent[0].scroll_y -= 1),
+        ("a content of the root", |sent| sent[0].content_h += 1),
+        ("a new id", |sent| sent[1].id = OTHER_ROW),
+    ];
+    for (name, edit) in waking {
+        assert!(
+            solver.build_watch_entries(&change(edit), &mut entries),
+            "{name}"
+        );
+    }
+    solve(&mut solver, 0);
+    assert!(solver.build_watch_entries(&sent, &mut entries));
+    assert_eq!(entries[1].flags, WATCH_FLAG_VISIBLE);
+}
+
+// Catches a watched root whose entry before a solve differs from the one the solve gives it, so a guest renders twice for one
+// resize, a root of fixed size that wakes on a resize, a permille the entry skips, an entry resized for a View of the same
+// size, a pane that moves as it shrinks and loses its visibility at its old place, and a page at its end that keeps a scroll
+// past the end of a taller View.
+#[test]
+fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_root_alone() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let watched_root = |layout_flags: u32, width: u16, height: u16| UiElement {
+        id: ROW,
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL | layout_flags | WATCH_BOX_AND_VIS << WATCH_SHIFT,
+        width,
+        height,
+        padding: [10, 20, 30, 40],
+        ..Default::default()
+    };
+    let roots = [
+        ("both axes follow", watched_root(0, 0, 0), true),
+        (
+            "a permille width",
+            watched_root(LAYOUT_WIDTH_PERMILLE, 500, 300),
+            true,
+        ),
+        ("a fixed width", watched_root(0, 400, 0), true),
+        ("a fixed size", watched_root(0, 400, 300), false),
+    ];
+    let solved_rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let resized_rect = ClipRect::from_viewport(0, 0, 1000, 700);
+    let atlas = DeterministicAtlas;
+    for (name, root, wakes) in roots {
+        let child = UiElement {
+            parent_idx: 0,
+            height: 40,
+            ..Default::default()
+        };
+        arena.capture(&mut solver, &[root, child], 0).unwrap();
+        solver.solve(solved_rect, 0, -1, -1, 0, None, None, &atlas, &mut []);
+        let mut entries = Vec::new();
+        solver.build_watch_entries(&[], &mut entries);
+        let sent = entries.clone();
+        let mut same = entries.clone();
+        assert!(
+            !solver.resize_root_watch(solved_rect, &sent, &mut same),
+            "{name}"
+        );
+        assert_eq!(same, sent, "{name}");
+        let mut resized = entries.clone();
+        let resize_wakes = solver.resize_root_watch(resized_rect, &sent, &mut resized);
+        assert_eq!(resize_wakes, wakes, "{name}");
+        solver.solve(resized_rect, 0, -1, -1, 0, None, None, &atlas, &mut []);
+        assert!(
+            !solver.build_watch_entries(&resized, &mut entries),
+            "{name}"
+        );
+        let read_box = |entry: &WatchEntry| [entry.w, entry.h, entry.flags];
+        assert_eq!(read_box(&entries[0]), read_box(&resized[0]), "{name}");
+    }
+
+    let moves = [
+        (
+            "a pane that moves as it shrinks",
+            watched_root(0, 0, 0),
+            ClipRect::from_viewport(200, 0, 600, 600),
+            ClipRect::from_viewport(640, 0, 160, 600),
+        ),
+        (
+            "a page at its end in a taller View",
+            UiElement {
+                layout_flags: CONTAINER_COL | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+                ..watched_root(0, 0, 0)
+            },
+            solved_rect,
+            resized_rect,
+        ),
+    ];
+    for (name, root, from, to) in moves {
+        let child = UiElement {
+            parent_idx: 0,
+            height: 3000,
+            ..Default::default()
+        };
+        arena.capture(&mut solver, &[root, child], 0).unwrap();
+        solver.solve(from, i32::MAX, -1, -1, 0, None, None, &atlas, &mut []);
+        let mut entries = Vec::new();
+        solver.build_watch_entries(&[], &mut entries);
+        let sent = entries.clone();
+        let mut resized = entries.clone();
+        assert!(solver.resize_root_watch(to, &sent, &mut resized), "{name}");
+        let scroll_y = sent[0].scroll_y;
+        solver.solve(to, scroll_y, -1, -1, 0, None, None, &atlas, &mut []);
+        assert!(
+            !solver.build_watch_entries(&resized, &mut entries),
+            "{name}"
+        );
+        assert_eq!(entries[0], resized[0], "{name}");
+    }
 }
 
 // Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields, nested rows of expanding children whose preferred width doubles per level past `i64`, the losses of a row of 100,000 shrinking children past `i64` (a panic in debug builds), the column of a fluid masonry card at the widest width and gap, size bounds at the `u16` extremes with the least above the most on both axes, which a `clamp` turns into a panic, and the same bounds on the expanding children of a wrap row whose gap and padding are at the extremes.

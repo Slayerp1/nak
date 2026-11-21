@@ -149,5 +149,6 @@ nak_main!(
         sent_plan: 0,
         name: TextBuffer::new(),
         message: TextBuffer::new(),
-    }
+    },
+    title = "Form"
 );

@@ -28,4 +28,4 @@ fn render(ui: &mut Ui, _ctx: &FrameContext, app: &mut App) {
     });
 }
 
-nak_main!(render, state: App = App { clicks: 0 });
+nak_main!(render, state: App = App { clicks: 0 }, title = "Hello");

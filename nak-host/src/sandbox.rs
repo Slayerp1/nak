@@ -76,6 +76,12 @@ pub struct VerifiedNak<'a> {
     envelope: NakEnvelope<'a>,
 }
 
+impl VerifiedNak<'_> {
+    pub fn get_title(&self) -> Option<&str> {
+        self.envelope.title
+    }
+}
+
 /// Parses and verifies an untrusted `.nak` image straight from a network buffer of any alignment.
 pub fn verify_nak(bytes: &[u8]) -> Result<VerifiedNak<'_>, NakVerifyError> {
     let envelope = parse_nak_envelope(bytes).map_err(NakVerifyError::Envelope)?;
@@ -268,6 +274,8 @@ impl NakInstance {
             hover_ids: ctx.hover_ids,
             events_offset: ctx.events_offset,
             events_count: ctx.events_count,
+            watch_offset: ctx.watch_offset,
+            watch_count: ctx.watch_count,
             scancodes_down: ctx.scancodes_down,
             wall_clock_ms: ctx.wall_clock_ms,
             host_input_bytes,
@@ -580,6 +588,24 @@ impl<'a> GuestArena<'a> {
         append_from_guest(src, len as usize, max_out, out)
     }
 
+    /// Copies the first `out.len()` of the `len` bytes at `offset` once all `len` lie in the sections `append_slice` reads.
+    pub fn read_prefix(
+        &self,
+        offset: u32,
+        len: u32,
+        readable_tail: u32,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let Some(src) = self.find_readable(offset, len, readable_tail) else {
+            cold_path();
+            return None;
+        };
+        let copied = (len as usize).min(out.len());
+        // @SAFETY `find_readable` proved the `len` bytes lie inside one committed section, and `out` holds `copied` bytes
+        unsafe { copy_from_guest(out.as_mut_ptr(), src, copied) };
+        Some(copied)
+    }
+
     /// Appends the text of the text input at `offset` to `out`. Its buffer holds a `u32` length and then `capacity`
     /// bytes in `.data + .bss` or the heap, the sections that outlive the frame.
     // @SECURITY The length is read once, so a guest sharing the buffer cannot change it between the check against the
@@ -730,8 +756,11 @@ pub enum ElementsRead<E> {
     Overlap,
     /// `ElementVisitor::visit` failed at `index`, and the snapshot holds the elements up to it.
     Failed { index: usize, error: E },
-    /// Every element went through `ElementVisitor::visit` into the snapshot.
-    Visited { is_supported: bool },
+    /// Every element went through `ElementVisitor::visit` into the snapshot, with the largest value of each ordered field.
+    Visited {
+        is_supported: bool,
+        largest: [u8; 64],
+    },
 }
 
 /// Appends the `len` guest bytes at `src` to `out` unless that takes `out` past `max_out` bytes.
@@ -773,6 +802,8 @@ trait ElementReader {
 
     /// Whether every element read so far passes the check.
     fn passes(&self) -> bool;
+
+    fn largest(&self) -> [u8; 64];
 }
 
 /// Stores the `count` elements that `reader` loads into `out` and hands each one there to `visitor`.
@@ -811,6 +842,7 @@ unsafe fn visit_with<R: ElementReader, V: ElementVisitor>(
     unsafe { out.set_len(count) };
     ElementsRead::Visited {
         is_supported: reader.passes(),
+        largest: reader.largest(),
     }
 }
 
@@ -877,7 +909,8 @@ unsafe fn visit_elements<V: ElementVisitor>(
     let reader = VolatileReader {
         first,
         check,
-        is_supported: true,
+        seen_bits: [0; 64],
+        largest: [0; 64],
     };
     // @SAFETY The caller proved the elements and `out`
     unsafe { visit_with(reader, arena, count, out, visitor) }
@@ -978,7 +1011,8 @@ unsafe fn copy_from_guest(dst: *mut u8, src: *const u8, len: usize) {
 struct VolatileReader<'c> {
     first: *const u8,
     check: &'c ElementCheck,
-    is_supported: bool,
+    seen_bits: [u8; 64],
+    largest: [u8; 64],
 }
 
 #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
@@ -988,13 +1022,34 @@ impl ElementReader for VolatileReader<'_> {
         let len = size_of::<UiElement>();
         // @SAFETY The caller proved the element readable, and any bytes make a valid `UiElement`
         unsafe { copy_from_guest((&raw mut element).cast(), self.first.add(index * len), len) };
-        self.is_supported &= self.check.passes(&element.0);
+        let bytes = bytemuck::bytes_of(&element.0);
+        for at in 0..len {
+            self.seen_bits[at] |= bytes[at];
+            self.largest[at] = self.largest[at].max(bytes[at] & self.check.ordered_fields[at]);
+        }
         element
     }
 
     fn passes(&self) -> bool {
-        self.is_supported
+        let check = self.check;
+        (0..size_of::<UiElement>()).all(|at| {
+            (self.seen_bits[at] & check.refused_bits[at]) == 0
+                && self.largest[at] <= check.highest_values[at]
+        })
     }
+
+    fn largest(&self) -> [u8; 64] {
+        self.largest
+    }
+}
+
+// The readers of 16 bytes keep the ordered fields of bytes 0 to 15 and 48 to 63 alone, which `ElementCheck::new` allows
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+fn join_largest_halves([first, last]: [[u8; 16]; 2]) -> [u8; 64] {
+    let mut largest = [0; 64];
+    largest[..16].copy_from_slice(&first);
+    largest[48..].copy_from_slice(&last);
+    largest
 }
 
 /// The loads of `copy_from_guest` in `asm!`, so LLVM sees no read of guest memory it could widen, repeat or drop.
@@ -1013,7 +1068,7 @@ mod guest_loads {
 
     use super::{
         CacheAlignedElement, ElementCheck, ElementReader, ElementVisitor, ElementsRead, GuestArena,
-        visit_with,
+        join_largest_halves, visit_with,
     };
 
     pub(super) type Chunk16 = __m128i;
@@ -1300,6 +1355,11 @@ mod guest_loads {
             // @SAFETY The reader exists only inside `visit_avx512`, on a CPU with AVX-512F and BW
             unsafe { passes_avx512(self.seen_bits, self.largest, self.check) }
         }
+
+        fn largest(&self) -> [u8; 64] {
+            // @SAFETY The register is 64 bytes in memory, and any bytes make a valid array
+            unsafe { (&raw const self.largest).cast::<[u8; 64]>().read() }
+        }
     }
 
     #[target_feature(enable = "avx512f,avx512bw")]
@@ -1378,6 +1438,11 @@ mod guest_loads {
         fn passes(&self) -> bool {
             // @SAFETY The reader exists only inside `visit_avx2`, on a CPU with AVX2
             unsafe { passes_avx2(self.seen_bits, self.largest, self.check) }
+        }
+
+        fn largest(&self) -> [u8; 64] {
+            // @SAFETY The two registers are 64 bytes in memory in order, and any bytes make a valid array
+            unsafe { (&raw const self.largest).cast::<[u8; 64]>().read() }
         }
     }
 
@@ -1471,6 +1536,11 @@ mod guest_loads {
                 _mm_movemask_epi8(_mm_cmpeq_epi8(failed, _mm_setzero_si128())) == 0xFFFF
             }
         }
+
+        fn largest(&self) -> [u8; 64] {
+            // @SAFETY Each register is 16 bytes in memory, and any bytes make a valid array
+            join_largest_halves(unsafe { (&raw const self.largest).cast::<[[u8; 16]; 2]>().read() })
+        }
     }
 }
 
@@ -1486,7 +1556,7 @@ mod guest_loads {
 
     use super::{
         CacheAlignedElement, ElementCheck, ElementReader, ElementVisitor, ElementsRead, GuestArena,
-        visit_with,
+        join_largest_halves, visit_with,
     };
 
     pub(super) type Chunk16 = uint8x16_t;
@@ -1640,6 +1710,11 @@ mod guest_loads {
                 );
                 vmaxvq_u8(vorrq_u8(refused, over)) == 0
             }
+        }
+
+        fn largest(&self) -> [u8; 64] {
+            // @SAFETY Each register is 16 bytes in memory, and any bytes make a valid array
+            join_largest_halves(unsafe { (&raw const self.largest).cast::<[[u8; 16]; 2]>().read() })
         }
     }
 }
@@ -2204,6 +2279,8 @@ mod tests {
                 hover_ids: [u64::MAX; FRAME_HOVER_IDS],
                 events_offset: u32::MAX,
                 events_count: u32::MAX,
+                watch_offset: u32::MAX,
+                watch_count: u32::MAX,
                 scancodes_down: [u64::MAX; 4],
                 wall_clock_ms: u64::MAX,
                 frame_arena_offset: l.frame_arena_offset,
@@ -2255,7 +2332,8 @@ mod tests {
     }
 
     // Catches an element reader of this CPU that misses a refused bit or a value above its highest in some byte, refuses
-    // a byte it should pass, or stores or hands on an element other than the one it loaded.
+    // a byte it should pass, hands back another largest value of an ordered field than the elements hold, or stores or
+    // hands on an element other than the one it loaded.
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
     #[test]
     fn every_element_reader_checks_each_byte_like_the_scalar_check() {
@@ -2320,6 +2398,13 @@ mod tests {
                 bytemuck::bytes_of_mut(&mut odd.0)[at] = value;
                 let source = [base, odd, base];
                 let expected = source.iter().all(|element| check.passes(&element.0));
+                let mut expected_largest = [0u8; 64];
+                for element in &source {
+                    let bytes = bytemuck::bytes_of(&element.0);
+                    for (k, largest) in expected_largest.iter_mut().enumerate() {
+                        *largest = (*largest).max(bytes[k] & ordered[k]);
+                    }
+                }
                 for &(name, visit) in &visits {
                     let mut out = Vec::with_capacity(source.len());
                     let mut visitor = RecordingVisitor(Vec::new());
@@ -2336,10 +2421,18 @@ mod tests {
                             &mut visitor,
                         )
                     };
-                    let ElementsRead::Visited { is_supported } = read else {
+                    let ElementsRead::Visited {
+                        is_supported,
+                        largest,
+                    } = read
+                    else {
                         panic!("{name}: the visitor failed no element");
                     };
                     assert_eq!(is_supported, expected, "{name}: byte {at} at {value:#04x}");
+                    assert_eq!(
+                        largest, expected_largest,
+                        "{name}: largest, byte {at} at {value:#04x}"
+                    );
                     let stored: Vec<UiElement> = out.iter().map(|element| element.0).collect();
                     let loaded: Vec<UiElement> = source.iter().map(|element| element.0).collect();
                     assert_eq!(stored, loaded, "{name}: the stored elements");

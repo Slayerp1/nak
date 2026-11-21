@@ -4,16 +4,17 @@
 use nak_sdk::{
     FrameContext, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS,
     ICON_RELOAD, ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant,
-    clicked_item, id, item_id, nak_main,
+    clicked_item, find_watch, id, item_id, nak_main,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const SECTION_ID_NAME: &str = "section";
-const SECTION_LABELS: [&str; 4] = ["All", "Controls", "Telemetry", "Masonry"];
+const SECTION_LABELS: [&str; 5] = ["All", "Controls", "Telemetry", "Masonry", "Canvas"];
 const ALL: u32 = 0;
 const CONTROLS: u32 = 1;
 const TELEMETRY: u32 = 2;
 const MASONRY: u32 = 3;
+const CANVAS_SECTION: u32 = 4;
 const ICON_ID_NAME: &str = "icon";
 const ICONS: [char; 7] = [
     ICON_CLOSE,
@@ -24,6 +25,8 @@ const ICONS: [char; 7] = [
     ICON_WARNING,
     ICON_NEW_VIEW,
 ];
+const ROOT: u64 = id("root");
+const CANVAS: u64 = id("canvas");
 const PRIMARY: u64 = id("primary");
 const SECONDARY: u64 = id("secondary");
 const GHOST: u64 = id("ghost");
@@ -79,6 +82,11 @@ const PICTURE_PIXELS: usize = PICTURE_WIDTH as usize * PICTURE_HEIGHT as usize;
 const PICTURE_SCALE: u16 = 5;
 const PICTURE_GREEN: u32 = 0x60;
 const OPAQUE_ALPHA: u32 = 0xFF;
+const CANVAS_HEIGHT: u16 = 64;
+const MAX_CANVAS_WIDTH: u16 = 2048;
+const CANVAS_PIXELS: usize = MAX_CANVAS_WIDTH as usize * CANVAS_HEIGHT as usize;
+const CANVAS_LINE_STEP: u32 = 16;
+const WHITE: u32 = 0xFFFF_FFFF;
 
 static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
 // @PERF The App starts all zeros and takes its first values in the first frame, because one other value puts the whole App
@@ -98,6 +106,8 @@ struct App {
     sent                : TextBuffer<FIELD_BYTES>,
     fields              : [TextBuffer<FIELD_BYTES>; FIELD_COUNT],
     notes               : TextBuffer<NOTES_BYTES>,
+    canvas              : [u32; CANVAS_PIXELS],
+    canvas_size         : [u16; 2],
 }
 
 fn render(ui: &mut Ui, ctx: &FrameContext, app: &mut App) {
@@ -109,6 +119,11 @@ fn render(ui: &mut Ui, ctx: &FrameContext, app: &mut App) {
     apply_click(app, ctx.clicked_id, tick);
     let section = app.section;
     let root = Style::new().col().bg(ui.theme.bg);
+    let root = if section == CANVAS_SECTION {
+        root.id(ROOT).watch()
+    } else {
+        root
+    };
     ui.container(root, |ui| {
         let page = Style::new().col().expand_w().pad(16).gap(12);
         ui.container(page, |ui| {
@@ -122,6 +137,9 @@ fn render(ui: &mut Ui, ctx: &FrameContext, app: &mut App) {
             if is_shown(section, MASONRY) {
                 write_masonry(ui);
                 write_picture(ui);
+            }
+            if section == CANVAS_SECTION {
+                write_canvas(ui, ctx, app);
             }
         });
         if app.modal_open {
@@ -329,18 +347,62 @@ fn write_picture(ui: &mut Ui) {
     });
 }
 
+fn write_canvas(ui: &mut Ui, ctx: &FrameContext, app: &mut App) {
+    let theme = ui.theme;
+    let [view_w, view_h] = find_watch(ctx, ROOT).map_or([0, 0], |entry| [entry.w, entry.h]);
+    let size = find_watch(ctx, CANVAS).map_or([1, 1], |entry| {
+        [
+            entry.dev_inner_w.clamp(1, MAX_CANVAS_WIDTH),
+            entry.dev_inner_h.clamp(1, CANVAS_HEIGHT),
+        ]
+    });
+    if size != app.canvas_size {
+        app.canvas_size = size;
+        paint_canvas(&mut app.canvas, size);
+    }
+    let [w, h] = size;
+    let panel = ui.style_panel().col().expand_w().pad(12).gap(8);
+    ui.container(panel, |ui| {
+        let text = Style::new().font(16).text_color(theme.text);
+        ui.text(text, "Canvas");
+        ui.text(text, ("View ", view_w, " x ", view_h));
+        ui.text(text, (u32::from(w), " x ", u32::from(h), " device pixels"));
+        let canvas = Style::new().id(CANVAS).watch().expand_w().h(CANVAS_HEIGHT);
+        let canvas = canvas.max_w(MAX_CANVAS_WIDTH);
+        ui.pixels(canvas, &app.canvas[..usize::from(w) * usize::from(h)], w, h);
+    });
+}
+
+fn paint_canvas(canvas: &mut [u32], [w, h]: [u16; 2]) {
+    let [w, h] = [u32::from(w), u32::from(h)];
+    for y in 0..h {
+        for x in 0..w {
+            canvas[(y * w + x) as usize] = if x % CANVAS_LINE_STEP == 0 {
+                WHITE
+            } else {
+                calculate_gradient_pixel(x, y, w, h)
+            };
+        }
+    }
+}
+
 const fn paint_picture() -> [u32; PICTURE_PIXELS] {
     let width = PICTURE_WIDTH as u32;
     let height = PICTURE_HEIGHT as u32;
     let mut pixels = [0; PICTURE_PIXELS];
     let mut index = 0;
     while index < PICTURE_PIXELS {
-        let red = (index as u32 % width) * 255 / (width - 1);
-        let blue = (index as u32 / width) * 255 / (height - 1);
-        pixels[index] = red << 24 | PICTURE_GREEN << 16 | blue << 8 | OPAQUE_ALPHA;
+        let [x, y] = [index as u32 % width, index as u32 / width];
+        pixels[index] = calculate_gradient_pixel(x, y, width, height);
         index += 1;
     }
     pixels
+}
+
+const fn calculate_gradient_pixel(x: u32, y: u32, w: u32, h: u32) -> u32 {
+    let red = x * 255 / if w > 1 { w - 1 } else { 1 };
+    let blue = y * 255 / if h > 1 { h - 1 } else { 1 };
+    red << 24 | PICTURE_GREEN << 16 | blue << 8 | OPAQUE_ALPHA
 }
 
 fn write_modal(ui: &mut Ui) {
@@ -374,5 +436,8 @@ nak_main!(
         sent: TextBuffer::new(),
         fields: [const { TextBuffer::new() }; FIELD_COUNT],
         notes: TextBuffer::new(),
-    }
+        canvas: [0; CANVAS_PIXELS],
+        canvas_size: [0; 2],
+    },
+    title = "Showcase"
 );

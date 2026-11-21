@@ -13,8 +13,8 @@ use crate::layout::tests::TestArena;
 use crate::layout::{NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::sandbox::test_support::{
-    TEST_KEY, build_overlapping_frame_image, build_panic_image, build_timed_redraw_image,
-    counted_loop_image, counted_output_loop_image,
+    TEST_KEY, build_overlapping_frame_image, build_panic_image, build_static_frame_image,
+    build_timed_redraw_image, counted_loop_image, counted_output_loop_image,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use nak_abi::{
@@ -441,6 +441,38 @@ fn a_held_job_leaves_the_spare_frame_unwritten_and_a_worker_job_leaves_the_last_
     assert_eq!(count_spare_elements(&mut view), view.count_elements());
 }
 
+// Catches a title of the guest that misses the View, keeps a character a title never holds, loses to the title of the manifest,
+// stays after the guest drops it, goes with a frame that fails Pass 0, or hides the name of the file once neither gives one.
+#[test]
+fn a_guest_titles_its_view_over_its_manifest_and_an_empty_title_shows_the_name_of_its_file() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let titled = build_static_frame_image(&[root], "E1M1\u{202E}: Hangar");
+    let untitled = build_static_frame_image(&[root], "");
+    let open = |static_title: Option<&str>| {
+        let instance = NakInstance::new(&verify_nak(&untitled).unwrap()).unwrap();
+        let address = GuestAddress::File(PathBuf::from("guests/level.nak"));
+        let static_title = static_title.map(str::to_owned);
+        View::new(address, untitled.clone(), instance, static_title, 0.0, None)
+    };
+    let render = |view: &mut View, image: &[u8]| {
+        view.replace_guest_instance(image);
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        view.get_title().into_owned()
+    };
+    let mut view = open(Some("Level"));
+    assert_eq!(render(&mut view, &titled), "E1M1: Hangar");
+    assert_eq!(render(&mut view, &untitled), "Level");
+    render(&mut view, &titled);
+    assert_eq!(
+        render(&mut view, &build_overlapping_frame_image()),
+        "E1M1: Hangar"
+    );
+    assert_eq!(render(&mut open(None), &untitled), "level");
+}
+
 // Catches an address bar that hands an about address to the file system, an unknown page that opens anyway, and a view that scrolls content that fits or scrolls past its end.
 #[test]
 fn about_addresses_open_pages_paths_open_guests_and_the_scroll_stops_at_the_content() {
@@ -820,6 +852,7 @@ fn open_image(image: Vec<u8>) -> View {
         GuestAddress::File(PathBuf::new()),
         image,
         instance,
+        None,
         0.0,
         None,
     )

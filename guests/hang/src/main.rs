@@ -9,4 +9,4 @@ fn render(_ui: &mut Ui, _ctx: &FrameContext) {
     }
 }
 
-nak_main!(render);
+nak_main!(render, title = "Hang");

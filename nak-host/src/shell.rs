@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 
 use std::array;
-use std::borrow::Cow;
 use std::mem;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -82,6 +81,7 @@ const TRACK_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
 const SHELL_PRIMITIVES: usize = 16384;
 const RENDER_DEADLINE_MARGIN: Duration = Duration::from_millis(1);
 const HELD_REPLACE_RATIO: f64 = 1.5;
+const APP_NAME: &str = "NAK";
 const SELECT_VIEW_ID_NAME: &str = "select_view";
 const PREVIOUS_SPLIT: u64 = id("previous_split");
 const OPEN_IN_NEW_TAB: u64 = id("open_in_new_tab");
@@ -328,8 +328,14 @@ impl Shell {
         self.get_capture().is_some()
     }
 
-    pub fn get_title(&self) -> Cow<'_, str> {
-        self.get_active_view().get_title()
+    pub fn write_window_title(&self, out: &mut String) {
+        let view = self.get_active_view();
+        out.clear();
+        if !view.is_home_page() {
+            out.push_str(&view.get_title());
+            out.push_str(" - ");
+        }
+        out.push_str(APP_NAME);
     }
 
     pub fn render_opening_frame(&mut self, window_w: u32, window_h: u32) {
@@ -1229,6 +1235,7 @@ impl Shell {
         {
             return false;
         }
+        self.get_view_mut(index).resize_root_watch(view_rect);
         let clicked_id = self.get_view_mut(index).input.pending_click.take();
         let capture = self.find_view_capture(index);
         let input_flags = capture.map_or(0, |_| FRAME_INPUT_HAS_CAPTURE);
@@ -1295,7 +1302,10 @@ impl Shell {
         let needs_capture_exit = view.is_running()
             && view.input.input_flags & FRAME_INPUT_HAS_CAPTURE != 0
             && self.find_view_capture(index).is_none();
-        view.has_unsent_focus_input() || needs_capture_exit || view.has_unsent_events()
+        view.has_unsent_focus_input()
+            || needs_capture_exit
+            || view.has_unsent_events()
+            || view.has_unsent_watch()
     }
 
     fn collect_redraw_times(&self) -> impl Iterator<Item = u64> + '_ {

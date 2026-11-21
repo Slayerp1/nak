@@ -63,7 +63,8 @@ use nak_abi::{
     LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS,
     PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX,
     ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice,
-    UiElement, count_ext_record_words, count_ext_words_before,
+    UiElement, WATCH_ALL_WITH_SCROLL, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT,
+    count_ext_record_words, count_ext_words_before,
 };
 
 /// The font size of `Ui::badge`, in pixels.
@@ -188,6 +189,7 @@ pub struct Ui<S> {
     splice_flags         : u32,
     focused_splice_flags : u32,
     requested_focus      : u64,
+    title                : WrittenText,
     component_paints     : [u32; COMPONENT_PAINTS],
     painted_theme        : &'static Theme,
 }
@@ -225,6 +227,7 @@ impl<S: ElementSink> Ui<S> {
                 0
             },
             requested_focus: 0,
+            title: WrittenText { offset: 0, len: 0 },
             component_paints: [0; COMPONENT_PAINTS],
             painted_theme: theme,
         }
@@ -744,6 +747,29 @@ impl<S: ElementSink> Ui<S> {
     /// The id this frame passed to `request_focus`, or 0.
     pub fn requested_focus(&self) -> u64 {
         self.requested_focus
+    }
+
+    /// Names the View in the tab and the window. A frame names it every time, the last call wins, and with no call the View
+    /// shows the title of the manifest. A `&str` on the stack fails the frame, and `title_copy` takes that text.
+    pub fn title(&mut self, text: impl TextSource) {
+        self.title = self.write_label(text);
+    }
+
+    /// Like `title`, with a copy of `text` in the Frame Arena.
+    pub fn title_copy(&mut self, text: &str) {
+        let mut element = UiElement::default();
+        if !text.is_empty() && !self.overflow && !self.sink.write_text_copy(&mut element, text) {
+            self.overflow = true;
+        }
+        self.title = WrittenText {
+            offset: element.text_offset,
+            len: element.text_len,
+        };
+    }
+
+    /// The guest address and the bytes of the title of this frame, or `[0, 0]`.
+    pub fn requested_title(&self) -> [u32; 2] {
+        [self.title.offset, self.title.len]
     }
 
     /// Ends the frame and hands the sink back.
@@ -1459,6 +1485,20 @@ impl<E: Copy> Style<E> {
     /// hover and presses at itself without reporting either to the guest or to its ancestors.
     pub const fn id(mut self, id: u64) -> Self {
         self.element.id = id;
+        self
+    }
+
+    /// Hands the guest the box of the element, read with `nak_sdk::find_watch`, as `WATCH_BOX_AND_VIS` says.
+    pub const fn watch(mut self) -> Self {
+        let flags = self.element.layout_flags & !WATCH_MASK;
+        self.element.layout_flags = flags | WATCH_BOX_AND_VIS << WATCH_SHIFT;
+        self
+    }
+
+    /// Like `watch`, with `WATCH_ALL_WITH_SCROLL`.
+    pub const fn watch_scroll(mut self) -> Self {
+        let flags = self.element.layout_flags & !WATCH_MASK;
+        self.element.layout_flags = flags | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT;
         self
     }
 }

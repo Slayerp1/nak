@@ -59,12 +59,13 @@ pub use nak_abi::{
     HID_KEY_U, HID_KEY_V, HID_KEY_W, HID_KEY_X, HID_KEY_Y, HID_KEY_Z, ICON_CHECK, ICON_CLOSE,
     ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
     ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, InputEvent, KEY_NAMED_BIT, KeyEvent,
-    MAX_FRAME_ARENA_SIZE, MAX_HEAP_SIZE, MAX_STACK_SIZE, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
-    POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_ENTER, POINTER_ACTION_LEAVE,
-    POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_BACK, POINTER_BUTTON_FORWARD,
-    POINTER_BUTTON_MIDDLE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, POINTER_KIND_MOUSE,
-    POINTER_KIND_PEN, POINTER_KIND_TOUCH, PointerEvent, SUBPX_PER_UNIT, TextCommittedEvent,
-    TextSplice, WHEEL_UNIT_LINE, WHEEL_UNIT_PAGE, WHEEL_UNIT_PIXEL, WheelEvent,
+    MAX_FRAME_ARENA_SIZE, MAX_HEAP_SIZE, MAX_STACK_SIZE, MAX_WATCH_ENTRIES, MOD_ALT, MOD_CTRL,
+    MOD_SHIFT, MOD_SUPER, POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_ENTER,
+    POINTER_ACTION_LEAVE, POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_BACK,
+    POINTER_BUTTON_FORWARD, POINTER_BUTTON_MIDDLE, POINTER_BUTTON_PRIMARY,
+    POINTER_BUTTON_SECONDARY, POINTER_KIND_MOUSE, POINTER_KIND_PEN, POINTER_KIND_TOUCH,
+    PointerEvent, SUBPX_PER_UNIT, TextCommittedEvent, TextSplice, WATCH_FLAG_VISIBLE,
+    WHEEL_UNIT_LINE, WHEEL_UNIT_PAGE, WHEEL_UNIT_PIXEL, WatchEntry, WheelEvent,
 };
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, CHECKBOX_SIZE,
@@ -621,6 +622,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
     let output_flags = overflow | redraw | capture | hover_wake;
     let redraw_at_us = ui.requested_redraw_at();
     let requested_focus = ui.requested_focus();
+    let [title_offset, title_len] = ui.requested_title();
     let sink = ui.into_sink();
     // @SAFETY ctx is the FrameContext borrowed above and that borrow ended when render returned
     unsafe {
@@ -631,6 +633,8 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
         (*ctx).ext_offset = sink.ext_start;
         (*ctx).ext_count = sink.ext_len;
         (*ctx).requested_focus_id = requested_focus;
+        (*ctx).title_offset = title_offset;
+        (*ctx).title_len = title_len;
     }
 }
 
@@ -670,17 +674,19 @@ pub fn heap_alloc_slice<T: Copy>(len: usize, fill: T) -> Option<&'static mut [T]
 
 /// The events of the input region of `frame`, oldest first.
 pub fn read_events(frame: &FrameContext) -> &[InputEvent] {
-    if frame.events_count == 0 {
-        return &[];
-    }
-    // @SAFETY the Host wrote events_count 4-byte aligned events at events_offset inside the input region, which the guest
-    // never writes and which lives until render() returns
-    unsafe {
-        core::slice::from_raw_parts(
-            locate(frame.events_offset).cast::<InputEvent>(),
-            frame.events_count as usize,
-        )
-    }
+    // @SAFETY the Host wrote events_count aligned events at events_offset inside the input region
+    unsafe { read_input_slice(frame.events_offset, frame.events_count) }
+}
+
+/// The boxes of the watched elements after the last layout of the Host, in the order of the elements.
+pub fn read_watches(frame: &FrameContext) -> &[WatchEntry] {
+    // @SAFETY the Host wrote watch_count aligned entries at watch_offset inside the input region
+    unsafe { read_input_slice(frame.watch_offset, frame.watch_count) }
+}
+
+/// `None` in the first frame and in the frame that first watches `id`.
+pub fn find_watch(frame: &FrameContext, id: u64) -> Option<&WatchEntry> {
+    read_watches(frame).iter().find(|entry| entry.id == id)
 }
 
 /// Reads a UTF-8 slice from the frame's input region, such as the committed text of a
@@ -723,7 +729,8 @@ pub const fn calculate_app_id(name: &str) -> [u8; 16] {
 /// `frame_arena_size` (default 1 MB, max 16 MB), `heap_size` (default 1 MB, max 64 MB), and
 /// `app_version` (default 1), with memory sizes rounded up to 16 KB pages by `nak-pack`.
 /// `title` (1 to 128 bytes) and `description` (1 to 512 bytes) name the app, and an empty literal
-/// or one with a control, BiDi or line or paragraph separator character fails the build.
+/// or one with a control, BiDi, line or paragraph separator or private use character fails the
+/// build. `Ui::title` names the View frame by frame over the `title` of the manifest.
 /// Panicking traps the guest with `GuestPanic` and keeps the last rendered frame under the error
 /// banner.
 #[macro_export]
@@ -786,6 +793,18 @@ impl fmt::Write for ArenaWriter {
         self.written += s.len() as u32;
         Ok(())
     }
+}
+
+/// # Safety
+///
+/// The Host wrote `count` aligned values of `T` at `offset` inside the input region, which the guest never writes and which
+/// lives until render() returns.
+unsafe fn read_input_slice<'a, T>(offset: u32, count: u32) -> &'a [T] {
+    if count == 0 {
+        return &[];
+    }
+    // @SAFETY the caller proved the values
+    unsafe { core::slice::from_raw_parts(locate(offset).cast::<T>(), count as usize) }
 }
 
 fn locate(addr: u32) -> *mut u8 {

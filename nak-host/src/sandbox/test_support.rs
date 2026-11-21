@@ -255,31 +255,39 @@ pub(crate) fn build_field_steps_image(rows: [[u64; 3]; 2]) -> Vec<u8> {
     signed_image(header, &[code, data].concat())
 }
 
-/// A guest whose `render()` copies `elements` from `.data` into its frame, with every text input of them on one empty buffer at the start of `.data`.
-pub(crate) fn build_static_frame_image(elements: &[UiElement]) -> Vec<u8> {
+/// A guest whose `render()` copies `elements` from `.data` into its frame and names its View `title`, with every text input of
+/// them on one empty buffer at the start of `.data`.
+pub(crate) fn build_static_frame_image(elements: &[UiElement], title: &str) -> Vec<u8> {
     let words = size_of_val(elements) / 4;
     assert!(
         FRAME_ELEMENTS_OFFSET as usize + 4 * words <= 2048,
         "one SW holds a 12-bit signed offset"
     );
     let element_count = offset_of!(FrameContext, element_count) as i32;
+    let title_offset = offset_of!(FrameContext, title_offset) as i32;
+    let title_len = offset_of!(FrameContext, title_len) as i32;
     let assemble = |data_offset: u32| {
         let copy = (0..words as i32).flat_map(|word| {
             let source = STATIC_FIELD_BYTES as i32 + 4 * word;
             let target = FRAME_ELEMENTS_OFFSET as i32 + 4 * word;
             [i(LW, T2, T0, source), s(SW, A0, T2, target)]
         });
+        let title_at = data_offset + (STATIC_FIELD_BYTES + 4 * words) as u32;
         li(T0, data_offset)
             .into_iter()
             .chain(copy)
+            .chain(li(T2, title_at))
+            .chain([s(SW, A0, T2, title_offset)])
+            .chain(li(T2, title.len() as u32))
             .chain([
+                s(SW, A0, T2, title_len),
                 i(ADDI, T2, ZERO, elements.len() as i32),
                 s(SW, A0, T2, element_count),
                 ret(),
             ])
             .collect::<Vec<u32>>()
     };
-    let data_size = (STATIC_FIELD_BYTES + words * 4) as u32;
+    let data_size = (STATIC_FIELD_BYTES + words * 4 + title.len()) as u32;
     let header = test_header((assemble(0).len() * 4) as u32, 0, data_size);
     let layout = SectionLayout::from_header(&header).unwrap();
     let frame: Vec<UiElement> = elements
@@ -297,7 +305,12 @@ pub(crate) fn build_static_frame_image(elements: &[UiElement]) -> Vec<u8> {
         .iter()
         .flat_map(|word| word.to_le_bytes())
         .collect();
-    let data = [&[0u8; STATIC_FIELD_BYTES][..], bytemuck::cast_slice(&frame)].concat();
+    let data = [
+        &[0u8; STATIC_FIELD_BYTES][..],
+        bytemuck::cast_slice(&frame),
+        title.as_bytes(),
+    ]
+    .concat();
     signed_image(header, &[code, data].concat())
 }
 

@@ -52,8 +52,8 @@ use nak_abi::{
     MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK,
     PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS,
     PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION,
-    TLV_TAG_TITLE, UiElement, WATCH_BOX_AND_VIS, WATCH_SHIFT, WireRequest, WireResponse,
-    count_ext_record_words,
+    TLV_TAG_TITLE, UiElement, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, WireRequest,
+    WireResponse, count_ext_record_words, parse_nak_envelope,
 };
 use nak_ui::U32_DIGITS;
 
@@ -571,6 +571,11 @@ fn build_tlv_rows(header: NakHeader, payload: &[u8]) -> Vec<HostileImage> {
             "a\u{202E}b".as_bytes(),
             MetadataTextError::ForbiddenChar('\u{202E}'),
         ),
+        bad_title(
+            "title with an icon of the Host",
+            "a\u{E00B}b".as_bytes(),
+            MetadataTextError::ForbiddenChar('\u{E00B}'),
+        ),
         trailed(
             "description past 512 bytes",
             &[&build_tlv_record(TLV_TAG_DESCRIPTION, &long_description)],
@@ -827,6 +832,16 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         };
         row(name, &[element], 0, error)
     };
+    let titled = |name: &str, [title_offset, title_len]: [u32; 2], data, error| {
+        let ctx = FrameContext {
+            element_count: 1,
+            title_offset,
+            title_len,
+            ..FrameContext::default()
+        };
+        let image = image(&build_frame(ctx, &[root]), data);
+        HostileImage::new(name, image, ViewError::Layout(error))
+    };
     let overlap = |name: &str, element_count: u32| {
         let ctx = FrameContext {
             element_count,
@@ -896,7 +911,16 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         flags("sticky placement", PLACEMENT_STICKY_Y << PLACEMENT_SHIFT),
         flags("scroll inside an element", LAYOUT_SCROLL_Y),
         flags("height in thousandths", LAYOUT_HEIGHT_PERMILLE),
-        flags("watched box", WATCH_BOX_AND_VIS << WATCH_SHIFT),
+        flags("watch past the highest", WATCH_MASK),
+        row(
+            "watched element with no id",
+            &[UiElement {
+                layout_flags: WATCH_BOX_AND_VIS << WATCH_SHIFT,
+                ..root
+            }],
+            0,
+            LayoutError::InvalidWatch { index: 0 },
+        ),
         flags("decoded image", LEAF_IMAGE << LEAF_KIND_SHIFT),
         flags("shown on hover", LAYOUT_SHOW_ON_HOVER),
         flags("reserved layout bit", LAYOUT_RESERVED_BITS),
@@ -951,6 +975,21 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             "two texts that are UTF-8 only together",
             image(&frame(&split_texts, 0), split_char),
             ViewError::Layout(LayoutError::InvalidUtf8 { index: 0 }),
+        ),
+        titled(
+            "title past .rodata",
+            [l.rodata_offset, l.rodata_size + 1],
+            [0; PASS0_DATA_BYTES],
+            LayoutError::TitleOutOfBounds {
+                offset: l.rodata_offset,
+                len: l.rodata_size + 1,
+            },
+        ),
+        titled(
+            "title of invalid UTF-8",
+            [l.data_offset + 32, 4],
+            bad_utf8,
+            LayoutError::InvalidTitleUtf8,
         ),
         row(
             "elements that alias the frame tail past the text snapshot",
@@ -1229,11 +1268,14 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
 
     let mut tampered = image.clone();
     let code_size = offset_of!(NakHeader, code_size);
-    tampered[code_size..code_size + 4].copy_from_slice(&(header.code_size + 4).to_le_bytes());
+    let trailing_tlv_len = parse_nak_envelope(image).unwrap().trailing_tlv.len() as u64;
+    let growth = (trailing_tlv_len + 4).next_multiple_of(4);
+    let grown_code_size = header.code_size + growth as u32;
+    tampered[code_size..code_size + 4].copy_from_slice(&grown_code_size.to_le_bytes());
     assert_eq!(
         verify_nak(&tampered).err(),
         Some(NakVerifyError::Envelope(EnvelopeError::TruncatedPayload {
-            expected: image.len() as u64 + 4,
+            expected: image.len() as u64 - trailing_tlv_len + growth,
             actual: image.len() as u64,
         }))
     );

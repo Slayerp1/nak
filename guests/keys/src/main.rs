@@ -154,5 +154,6 @@ nak_main!(
         motion: [0; 2],
         wheel: 0,
         typed: TextBuffer::new(),
-    }
+    },
+    title = "Keys"
 );

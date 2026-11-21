@@ -35,7 +35,7 @@ use crate::text_edit::{TextEdit, TextUnit};
 use nak_abi::{
     FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
     FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, GpuPrimitive, MAX_IMAGE_SIZE, NAK_FILE_SUFFIX,
-    NakHeader, TextSplice, WireRequest, WireResponse,
+    NakHeader, TextSplice, WatchEntry, WireRequest, WireResponse,
 };
 use nak_ui::{TextSpliceInput, Tone};
 
@@ -185,6 +185,9 @@ pub struct View {
     solve_cache        : SolveCache,
     input_bytes        : Vec<u8>,
     focus_ring_index   : Option<usize>,
+    watches            : Vec<WatchEntry>,
+    sent_watches       : Vec<WatchEntry>,
+    has_unsent_watch   : bool,
 }
 
 impl View {
@@ -192,6 +195,7 @@ impl View {
         address: GuestAddress,
         image: Vec<u8>,
         instance: NakInstance,
+        static_title: Option<String>,
         verify_us: f64,
         timings: Option<LoadTimings>,
     ) -> Self {
@@ -204,6 +208,8 @@ impl View {
             },
             image,
             address,
+            static_title,
+            dynamic_title: String::new(),
             fault_symbol: FaultSymbol::Unresolved,
             verify_us,
             timings,
@@ -277,6 +283,13 @@ impl View {
 
     pub fn get_title(&self) -> Cow<'_, str> {
         match &self.source {
+            ViewSource::Guest(guest) if !guest.dynamic_title.is_empty() => {
+                Cow::Borrowed(&guest.dynamic_title)
+            }
+            ViewSource::Guest(Guest {
+                static_title: Some(title),
+                ..
+            }) => Cow::Borrowed(title),
             ViewSource::Guest(guest) => strip_image_extension(guest.address.get_title()),
             ViewSource::Remote(remote) => strip_image_extension(Cow::Borrowed(remote.get_name())),
             ViewSource::Page(page) => Cow::Borrowed(page.get_title()),
@@ -465,6 +478,18 @@ impl View {
     /// Whether a running guest has an event in its queue that runs it by itself.
     pub fn has_unsent_events(&self) -> bool {
         self.accepts_guest_input() && self.input.queue.has_waking_events()
+    }
+
+    pub fn has_unsent_watch(&self) -> bool {
+        self.accepts_guest_input() && self.has_unsent_watch
+    }
+
+    /// Runs before the solve, so a guest that watches its root renders for a resize in the frame of the resize.
+    pub fn resize_root_watch(&mut self, view_rect: ClipRect) {
+        if !self.watches.is_empty() {
+            self.has_unsent_watch |=
+                (self.solver).resize_root_watch(view_rect, &self.sent_watches, &mut self.watches);
+        }
     }
 
     /// Whether this View runs a guest that takes keys, text and pointer events, which a page of the Host never does.
@@ -691,6 +716,7 @@ impl View {
             unreachable!("a View hands out one job at a time");
         };
         let budget = instance.calculate_input_budget();
+        let max_inserted = calculate_max_inserted(budget, self.watches.len());
         context.focused_id = self.focused_id();
         let input = &mut self.input;
         let sent_field = input
@@ -699,7 +725,7 @@ impl View {
             .or(input.field_edit.as_mut());
         // @INVARIANT The TEXT_EDITED and TEXT_SUBMITTED bits go out only with a splice, so a guest never reads an event as one
         let splice_input = sent_field.and_then(|field| {
-            let splice = build_text_splice(field, &self.solver, calculate_max_inserted(budget));
+            let splice = build_text_splice(field, &self.solver, max_inserted);
             if splice.is_none() {
                 field.pending_flags = 0;
             } else if field.expected_text.is_some() {
@@ -719,12 +745,15 @@ impl View {
         let mut input_bytes = mem::take(&mut self.input_bytes);
         write_input_region(
             splice_input.as_ref(),
+            &self.watches,
             &mut input.queue,
             budget,
             instance.calculate_arena_end(),
             &mut context,
             &mut input_bytes,
         );
+        self.sent_watches.clone_from(&self.watches);
+        self.has_unsent_watch = false;
         if (input.departed_edits.front()).is_some_and(|field| field.expected_text.is_none()) {
             input.departed_edits.pop_front();
         }
@@ -817,8 +846,16 @@ impl View {
         // @INVARIANT A failed Pass 0 leaves an empty pane behind the banner and a guest fault keeps the last frame, the same on the main thread and on a worker
         if job.result.is_ok() {
             self.solver.swap_frame(&mut job.frame);
-            if let Err(error) = job.pass0 {
-                self.state = ViewState::Failed(ViewError::Layout(error));
+            // @INVARIANT A frame that fails Pass 0 reaches the solver cleared, so the View keeps the title of the last valid one
+            match job.pass0 {
+                Ok(()) => {
+                    if let ViewSource::Guest(guest) = &mut self.source {
+                        guest
+                            .dynamic_title
+                            .replace_range(.., self.solver.get_title());
+                    }
+                }
+                Err(error) => self.state = ViewState::Failed(ViewError::Layout(error)),
             }
         }
         // @INVARIANT The throttle counts only frames driven by an event, so the opening frame and a Reload never count toward it
@@ -1093,6 +1130,7 @@ impl View {
                 GuestAddress::Remote(remote),
                 fetched.body,
                 created.instance,
+                created.static_title,
                 created.verify_us,
                 Some(fetched.timings),
             );
@@ -1232,6 +1270,9 @@ impl View {
             solve_cache: SolveCache::default(),
             input_bytes: Vec::new(),
             focus_ring_index: None,
+            watches: Vec::new(),
+            sent_watches: Vec::new(),
+            has_unsent_watch: false,
         }
     }
 
@@ -1242,6 +1283,7 @@ impl View {
             GuestAddress::File(path.to_path_buf()),
             image,
             created.instance,
+            created.static_title,
             created.verify_us,
             None,
         ))
@@ -1298,6 +1340,11 @@ impl View {
                 }
                 None => solved.dropped_primitives += 1,
             }
+        }
+        // @PERF The View reads the watched boxes after the solve like the ring, so a frame with no `WATCH` pays two tests
+        if self.solver.has_watches() || !self.watches.is_empty() {
+            self.has_unsent_watch =
+                (self.solver).build_watch_entries(&self.sent_watches, &mut self.watches);
         }
         solved
     }
@@ -1446,6 +1493,8 @@ pub struct Guest {
     instance        : InstanceState,
     image           : Vec<u8>,
     address         : GuestAddress,
+    static_title    : Option<String>,
+    dynamic_title   : String,
     fault_symbol    : FaultSymbol,
     verify_us       : f64,
     timings         : Option<LoadTimings>,
@@ -1568,6 +1617,7 @@ impl RenderJob {
 
 pub(crate) struct CreatedInstance {
     pub(crate) instance: NakInstance,
+    static_title: Option<String>,
     verify_us: f64,
 }
 
@@ -1592,6 +1642,7 @@ pub(crate) fn create_instance(
         NakInstance::new(&verified).map_err(|error| LoadError::Sandbox(error.to_string()))?;
     Ok(CreatedInstance {
         instance,
+        static_title: verified.get_title().map(str::to_owned),
         verify_us,
     })
 }

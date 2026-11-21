@@ -576,13 +576,14 @@ mod tests {
     #[test]
     fn the_title_and_the_description_of_the_manifest_or_the_options_become_signed_tlv_records() {
         build_guests();
-        let elf = read_guest_elf("hello");
+        let mut elf = read_guest_elf("hello");
         let manifest = read_u32(
             &elf,
             find_section_header(&elf, ".nak_manifest") + offset_of!(Elf32Shdr, sh_offset),
         );
         let title_at = manifest as usize + offset_of!(NakManifestSection, title);
         let description_at = manifest as usize + offset_of!(NakManifestSection, description);
+        elf[title_at..title_at + MAX_TITLE_SIZE].fill(0);
         let mut titled = elf.clone();
         titled[title_at..title_at + 5].copy_from_slice(b"Hello");
         titled[description_at..description_at + 4].copy_from_slice(b"Demo");
@@ -634,6 +635,17 @@ mod tests {
                 MetadataTextError::ForbiddenChar('\u{202E}')
             )),
             "a BiDi override in the description of the options"
+        );
+        let options = PackOptions {
+            title: Some("Done \u{E00B}"),
+            description: None,
+        };
+        assert_eq!(
+            pack_with_options(&titled, &TEST_KEY, options).err(),
+            Some(PackError::InvalidTitle(MetadataTextError::ForbiddenChar(
+                '\u{E00B}'
+            ))),
+            "an icon of the Host in the title of the options"
         );
     }
 

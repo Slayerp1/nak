@@ -42,4 +42,8 @@ fn render(ui: &mut Ui, frame: &FrameContext, app: &mut App) {
     });
 }
 
-nak_main!(render, state: App = App { count: 0, presses: 0 });
+nak_main!(
+    render,
+    state: App = App { count: 0, presses: 0 },
+    title = "Counter"
+);

@@ -60,7 +60,7 @@ You only need to generate `dev.key` once (keep it secret and out of version cont
 
 ### 3. Build, pack, and open an example app
 
-Example apps live in [`guests/`](./guests). To build `showcase` (a gallery of every built-in widget), pack it into a signed `.nak` file, and open it:
+Example apps live in [`guests/`](./guests). To build `showcase` (a gallery of every built-in widget) for example, pack it into a signed `.nak` file, and open it:
 
 ```bash
 cd guests

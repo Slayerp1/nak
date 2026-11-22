@@ -55,3 +55,17 @@ fn an_element_converts_to_the_same_device_pixels_as_field_by_field() {
         }
     }
 }
+
+#[test]
+fn a_length_past_the_range_of_a_u32_product_converts_at_every_scale() {
+    for scale_permille in SCALES {
+        for px in [429_497, 1 << 24, u32::MAX] {
+            let expected = u64::from(px) * u64::from(scale_permille) / 1000;
+            assert_eq!(
+                u64::from(to_device_px(px, scale_permille)),
+                expected.min(u32::MAX.into()),
+                "{px} at {scale_permille}"
+            );
+        }
+    }
+}

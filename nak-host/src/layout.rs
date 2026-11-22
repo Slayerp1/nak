@@ -1129,11 +1129,12 @@ impl LayoutSolver {
         wakes
     }
 
-    /// Gives the watched root the entry the next solve at `view_rect` and at the scale of the solver gives it, and returns
-    /// whether that entry runs the guest against `sent`.
+    /// Gives the watched root the entry the next solve at `view_rect` and `scroll_y` and at the scale of the solver gives it,
+    /// and returns whether that entry runs the guest against `sent`.
     pub fn resize_root_watch(
         &self,
         view_rect: ClipRect,
+        scroll_y: i32,
         sent: &[WatchEntry],
         entries: &mut [WatchEntry],
     ) -> bool {
@@ -1158,9 +1159,8 @@ impl LayoutSolver {
         let width = self
             .calculate_root_width(&root, viewport_w)
             .filter(|_| is_rescaled || viewport_w != solved_w);
-        let height = self
-            .calculate_root_height(&root, viewport_h)
-            .filter(|_| is_rescaled || viewport_h != solved_h);
+        let root_h = self.calculate_root_height(&root, viewport_h);
+        let height = root_h.filter(|_| is_rescaled || viewport_h != solved_h);
         if width.is_none() && height.is_none() && !is_rescaled {
             return false;
         }
@@ -1195,13 +1195,21 @@ impl LayoutSolver {
         let max_scroll_y = to_logical_excess(self.content_h.into(), viewport_h).max(0);
         let [logical_w, logical_h] =
             [inner_w, inner_h].map(|size| to_logical_size(size.into(), scale_permille));
-        let content_h = logical_h + to_logical_excess(content_px, inner_h.into());
+        let content_h = if root_h.is_some() {
+            logical_h + to_logical_excess(content_px, inner_h.into())
+        } else {
+            logical_h
+        };
+        let to_offset =
+            |device_px: i32| clamp_to_i32(to_logical_offset(device_px.into(), scale_permille));
         *entry = WatchEntry {
+            x: to_offset(x + pad_left - view_rect.min_x),
+            y: to_offset(y + pad_top - view_rect.min_y),
             w: logical_w as u32,
             h: logical_h as u32,
             content_w: logical_w as u32,
             content_h: content_h.max(0) as u32,
-            scroll_y: entry.scroll_y.min(clamp_to_i32(max_scroll_y)),
+            scroll_y: to_offset(scroll_y.max(0)).min(clamp_to_i32(max_scroll_y)),
             dev_inner_w: clamp_to_u16(inner_w),
             dev_inner_h: clamp_to_u16(inner_h),
             flags: calculate_watch_flags(clip),

@@ -29,7 +29,9 @@ use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::pages::{HostPage, find_settings_action};
 use crate::renderer::{FrameSlot, RING_SLOT_PRIMITIVES};
-use crate::scale::{to_device_font_size, to_device_px, to_logical_size, to_logical_subpx};
+use crate::scale::{
+    resolve_scale_permille, to_device_font_size, to_device_px, to_logical_size, to_logical_subpx,
+};
 use crate::scroll::{Glide, WheelStep};
 use crate::settings::{CloseLastView, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
@@ -253,11 +255,12 @@ impl Shell {
     /// place on the page, and the drag, the clicks of a double click and the glides end with the device pixels they hold.
     pub fn set_scale(&mut self, scale_permille: u16) -> bool {
         let from = self.scale_permille();
-        if scale_permille == from {
+        let to = resolve_scale_permille(scale_permille);
+        if to == from {
             return false;
         }
         for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
-            view.set_scale(scale_permille);
+            view.set_scale(to);
         }
         let address = match &mut self.mode {
             Mode::EditingAddress { edit, .. } => Some(edit),
@@ -265,9 +268,9 @@ impl Shell {
         };
         let drafts = (self.tabs.iter_mut()).filter_map(|tab| tab.address_draft.as_mut());
         for edit in drafts.chain(address) {
-            edit.rescale(from, scale_permille);
+            edit.rescale(from, to);
         }
-        self.shell_solver.set_scale(scale_permille);
+        self.shell_solver.set_scale(to);
         self.end_drag();
         self.clicks = None;
         self.input.pending_shell_change = true;

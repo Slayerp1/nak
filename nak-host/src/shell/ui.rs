@@ -177,24 +177,23 @@ pub(super) fn write_scrollbars(
         } else {
             with_alpha(theme.text_muted, SCROLLBAR_REST_ALPHA)
         };
-        let band_x = rect.max_x - i32::from(band_px);
-        write_overlay_at(ui, band_x, rect.min_y, |ui| {
-            let band = Style::new()
-                .col()
-                .center_cross()
-                .w(band_px)
-                .h(rect.get_height())
-                .id(item_id(SCROLLBAR_ID_NAME, index as u32));
-            ui.device_px_container(band, |ui| {
-                let gap = Style::new().h(clamp_to_u16(thumb.offset as u32));
-                ui.device_px_container(gap, |_| {});
-                let bar = Style::new()
-                    .w(to_device(width, scale_permille))
-                    .h(clamp_to_u16(thumb.length as u32))
-                    .radius(to_device(width / 2, scale_permille))
-                    .bg(color);
-                ui.device_px_container(bar, |_| {});
-            });
+        let band = Style::new()
+            .overlay()
+            .col()
+            .center_cross()
+            .offset(rect.max_x - i32::from(band_px), rect.min_y)
+            .w(band_px)
+            .h(rect.get_height())
+            .id(item_id(SCROLLBAR_ID_NAME, index as u32));
+        ui.device_px_container(band, |ui| {
+            let gap = Style::new().h(clamp_to_u16(thumb.offset as u32));
+            ui.device_px_container(gap, |_| {});
+            let bar = Style::new()
+                .w(to_device(width, scale_permille))
+                .h(clamp_to_u16(thumb.length as u32))
+                .radius(to_device(width / 2, scale_permille))
+                .bg(color);
+            ui.device_px_container(bar, |_| {});
         });
     }
 }
@@ -211,17 +210,15 @@ pub(super) fn write_cells(
     for (index, &rect) in rects.iter().enumerate().take(tab.views.len()) {
         let edited = edited.filter(|_| index == tab.active_view);
         let is_revealed = revealed_view == Some(index);
-        write_overlay_at(ui, rect.min_x, rect.min_y, |ui| {
-            write_cell(
-                ui,
-                tab,
-                index,
-                rect,
-                edited,
-                is_revealed,
-                always_shows_address_bar,
-            );
-        });
+        write_cell(
+            ui,
+            tab,
+            index,
+            rect,
+            edited,
+            is_revealed,
+            always_shows_address_bar,
+        );
     }
 }
 
@@ -243,32 +240,32 @@ pub(super) fn write_dividers(
         } else {
             theme.border
         };
-        let band = Style::new().center_main().id(divider);
+        let band = Style::new().overlay().center_main().id(divider);
         if divider == DIVIDER_CROSS {
-            let cross = band.w(DIVIDER_BAND_PX).h(DIVIDER_BAND_PX);
-            write_overlay_at(
-                ui,
-                line.min_x - band_offset,
-                line.min_y - band_offset,
-                |ui| {
-                    ui.element(cross);
-                },
-            );
+            let cross = band
+                .offset(line.min_x - band_offset, line.min_y - band_offset)
+                .w(band_px)
+                .h(band_px);
+            ui.device_px_container(cross, |_| {});
         } else if line.min_x == line.max_x {
-            let band = band.row().w(band_px).h(line.get_height());
-            write_overlay_at(ui, line.min_x - band_offset, line.min_y, |ui| {
-                ui.device_px_container(band, |ui| {
-                    let line = Style::new().w(DIVIDER_LINE_PX).expand_h().bg(line_color);
-                    ui.element(line);
-                });
+            let band = band
+                .row()
+                .offset(line.min_x - band_offset, line.min_y)
+                .w(band_px)
+                .h(line.get_height());
+            ui.device_px_container(band, |ui| {
+                let line = Style::new().w(DIVIDER_LINE_PX).expand_h().bg(line_color);
+                ui.element(line);
             });
         } else {
-            let band = band.col().w(line.get_width()).h(band_px);
-            write_overlay_at(ui, line.min_x, line.min_y - band_offset, |ui| {
-                ui.device_px_container(band, |ui| {
-                    let line = Style::new().h(DIVIDER_LINE_PX).expand_w().bg(line_color);
-                    ui.element(line);
-                });
+            let band = band
+                .col()
+                .offset(line.min_x, line.min_y - band_offset)
+                .w(line.get_width())
+                .h(band_px);
+            ui.device_px_container(band, |ui| {
+                let line = Style::new().h(DIVIDER_LINE_PX).expand_w().bg(line_color);
+                ui.element(line);
             });
         }
     }
@@ -326,7 +323,8 @@ pub(super) fn write_autoscroll_ring(
         .bg(color);
     let half_ring = i32::from(to_device(AUTOSCROLL_RING_PX, scale_permille)) / 2;
     let [x, y] = origin.map(|value| i32::from(value) - half_ring);
-    write_overlay_at(ui, x, y, |ui| {
+    let place = Style::new().overlay().row().offset(x, y);
+    ui.device_px_container(place, |ui| {
         ui.container(ring, |ui| {
             ui.element(dot);
         });
@@ -456,7 +454,12 @@ fn write_cell(
         || is_revealed
         || has_banners
         || view.bar_reveal != BarReveal::None;
-    let cell = Style::new().col().w(rect.get_width()).h(rect.get_height());
+    let cell = Style::new()
+        .overlay()
+        .col()
+        .offset(rect.min_x, rect.min_y)
+        .w(rect.get_width())
+        .h(rect.get_height());
     ui.device_px_container(cell, |ui| {
         if shows_bar {
             write_view_bar(ui, index, view, edited, tab.views.len() > 1);
@@ -564,15 +567,6 @@ fn write_warning_dot(ui: &mut Ui<&mut LayoutSolver>, place: Style) {
     ui.container(place, |ui| {
         ui.element(dot);
     });
-}
-
-fn write_overlay_at(
-    ui: &mut Ui<&mut LayoutSolver>,
-    x: i32,
-    y: i32,
-    children: impl FnOnce(&mut Ui<&mut LayoutSolver>),
-) {
-    ui.device_px_container(Style::new().overlay().row().offset(x, y), children);
 }
 
 fn clamp_to_u16(value: u32) -> u16 {

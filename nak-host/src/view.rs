@@ -582,8 +582,12 @@ impl View {
     /// Runs before the solve, so a guest that watches its root renders for a resize in the frame of the resize.
     pub fn resize_root_watch(&mut self, view_rect: ClipRect) {
         if !self.watches.is_empty() {
-            self.has_unsent_watch |=
-                (self.solver).resize_root_watch(view_rect, &self.sent_watches, &mut self.watches);
+            self.has_unsent_watch |= (self.solver).resize_root_watch(
+                view_rect,
+                self.input.scroll_y,
+                &self.sent_watches,
+                &mut self.watches,
+            );
         }
     }
 

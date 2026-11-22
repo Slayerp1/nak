@@ -1943,9 +1943,9 @@ fn the_bar_the_double_click_and_the_scroll_speeds_match_in_logical_pixels_at_100
     assert_eq!(read_reach(2000), at_1000);
 }
 
-// Catches a call at the scale the window has that ends the drag or the double click or asks for a solve, a scroll that creeps a
-// pixel on every round trip between two scales, and a drag of the scroll thumb that goes on in the device pixels of the old
-// scale after a change.
+// Catches a call at the scale the window has, or with 0 for the default scale, that ends the drag or the double click or asks
+// for a solve, a scroll that creeps a pixel on every round trip between two scales, and a drag of the scroll thumb that goes on
+// in the device pixels of the old scale after a change.
 #[test]
 fn the_scale_the_window_has_changes_nothing_and_a_new_one_ends_the_thumb_drag_and_keeps_the_scroll()
 {
@@ -1960,6 +1960,7 @@ fn the_scale_the_window_has_changes_nothing_and_a_new_one_ends_the_thumb_drag_an
     buffers.draw(&mut shell);
     press_left(&mut shell);
     assert!(!shell.set_scale(DEFAULT_SCALE_PERMILLE));
+    assert!(!shell.set_scale(0));
     assert!(matches!(shell.mode, Mode::Dragging(Drag::Scrollbar { .. })));
     assert!(shell.clicks.is_some() && !shell.input.pending_shell_change);
 

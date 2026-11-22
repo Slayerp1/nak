@@ -42,9 +42,14 @@ pub const fn resolve_scale_permille(scale_permille: u16) -> u16 {
     }
 }
 
-/// The device pixels of a length of `px` logical pixels, `floor(px * scale_permille / 1000)`.
+/// The device pixels of a length of `px` logical pixels, `floor(px * scale_permille / 1000)` up to `u32::MAX`.
 pub const fn to_device_px(px: u32, scale_permille: u16) -> u32 {
-    px * scale_permille as u32 / DEFAULT_SCALE_PERMILLE as u32
+    let device_px = px as u64 * scale_permille as u64 / DEFAULT_SCALE_PERMILLE as u64;
+    if device_px > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        device_px as u32
+    }
 }
 
 /// The device pixels of a size whose 0 means automatic or none, at least 1 when `px` is not 0.

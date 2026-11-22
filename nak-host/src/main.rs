@@ -323,7 +323,7 @@ enum UsageError {
     RepeatedFlag(&'static str),
     RegistrationWithArguments(&'static str),
     UnsafeAddress(OsString),
-    WithoutScreenshot(&'static str),
+    SizeWithoutScreenshot,
     WindowFlagWithScreenshot(&'static str),
 }
 
@@ -362,9 +362,7 @@ impl fmt::Display for UsageError {
                     "the address {arg:?} holds a quote or a control character"
                 )
             }
-            Self::WithoutScreenshot(name_of_flag) => {
-                write!(f, "{name_of_flag} works only with --screenshot")
-            }
+            Self::SizeWithoutScreenshot => f.write_str("--size works only with --screenshot"),
             Self::WindowFlagWithScreenshot(name_of_flag) => {
                 write!(
                     f,
@@ -463,10 +461,9 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, UsageError> {
 
 fn find_screenshot_conflict(given_flags: &[FlagId]) -> Option<UsageError> {
     if !given_flags.contains(&FlagId::Screenshot) {
-        let screenshot_flag = FLAGS
-            .iter()
-            .find(|flag| flag.id == FlagId::Size && given_flags.contains(&flag.id))?;
-        return Some(UsageError::WithoutScreenshot(screenshot_flag.name));
+        return given_flags
+            .contains(&FlagId::Size)
+            .then_some(UsageError::SizeWithoutScreenshot);
     }
     let window_flag = FLAGS
         .iter()
@@ -846,7 +843,7 @@ mod tests {
         }
         assert!(matches!(
             parse(&["--size", "640x480", "hello.nak"]),
-            Err(UsageError::WithoutScreenshot("--size"))
+            Err(UsageError::SizeWithoutScreenshot)
         ));
         assert!(matches!(
             parse(&["--measure-startup", "--screenshot", "page.png"]),

@@ -10,6 +10,7 @@ use crate::glyphs::GLYPH_PAGES_BYTES;
 use crate::measure::measure;
 use crate::pipeline::filter_primitives;
 use crate::sandbox::test_support::test_header;
+use crate::scale::rescale_device_px;
 use nak_abi::{
     A11Y_DISABLED, A11Y_MODAL, CONTAINER_COL, CONTAINER_ROW, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
     FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, ICON_PLUS, NakHeader,
@@ -1543,12 +1544,12 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
         let sent = entries.clone();
         let mut same = entries.clone();
         assert!(
-            !solver.resize_root_watch(solved_rect, &sent, &mut same),
+            !solver.resize_root_watch(solved_rect, 0, &sent, &mut same),
             "{name}"
         );
         assert_eq!(same, sent, "{name}");
         let mut resized = entries.clone();
-        let resize_wakes = solver.resize_root_watch(resized_rect, &sent, &mut resized);
+        let resize_wakes = solver.resize_root_watch(resized_rect, 0, &sent, &mut resized);
         assert_eq!(resize_wakes, wakes, "{name}");
         solver.solve(
             resized_rect,
@@ -1608,8 +1609,11 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
         solver.build_watch_entries(&[], &mut entries);
         let sent = entries.clone();
         let mut resized = entries.clone();
-        assert!(solver.resize_root_watch(to, &sent, &mut resized), "{name}");
         let scroll_y = sent[0].scroll_y;
+        assert!(
+            solver.resize_root_watch(to, scroll_y, &sent, &mut resized),
+            "{name}"
+        );
         solver.solve(
             to,
             scroll_y,
@@ -6191,7 +6195,7 @@ fn a_resize_at_a_scale_gives_the_watched_root_the_content_height_its_solve_gives
             let sent = entries.clone();
             let resized_rect = ClipRect::from_viewport(0, 0, 200, view_h);
             let mut resized = entries.clone();
-            assert!(solver.resize_root_watch(resized_rect, &sent, &mut resized));
+            assert!(solver.resize_root_watch(resized_rect, 0, &sent, &mut resized));
             solve_view(&mut solver, resized_rect, 0);
             let case = format!("{content_h} in {view_h}");
             assert!(
@@ -6204,7 +6208,8 @@ fn a_resize_at_a_scale_gives_the_watched_root_the_content_height_its_solve_gives
 }
 
 // Catches a watched root that keeps the entry of the old scale until its next solve, so its guest renders twice for one
-// change of scale, a root of fixed size that a change of scale leaves asleep, and root bounds read at the old scale or twice.
+// change of scale, a root of fixed size that a change of scale leaves asleep, root bounds read at the old scale or twice, and
+// a position below 100 % or a scroll kept from the old scale.
 #[test]
 fn a_change_of_scale_gives_the_watched_root_the_entry_its_solve_gives() {
     let mut arena = TestArena::new();
@@ -6217,9 +6222,13 @@ fn a_change_of_scale_gives_the_watched_root_the_entry_its_solve_gives() {
         padding: [16; 4],
         ..UiElement::default()
     };
-    let child = UiElement {
+    let scrolled_root = UiElement {
+        layout_flags: CONTAINER_COL | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+        ..watched_root(0, 0)
+    };
+    let child = |height: u16| UiElement {
         parent_idx: 0,
-        height: 40,
+        height,
         ..UiElement::default()
     };
     let layout = arena.layout;
@@ -6242,40 +6251,51 @@ fn a_change_of_scale_gives_the_watched_root_the_entry_its_solve_gives() {
     let bounded = |root: UiElement, ext_idx: u32| UiElement { ext_idx, ..root };
     let view_rect = ClipRect::from_viewport(0, 0, 800, 600);
     let roots = [
-        ("a root that follows the View", watched_root(0, 0)),
-        ("a fixed height", watched_root(0, 300)),
-        ("a fixed size", watched_root(400, 300)),
-        ("a width with a most", bounded(watched_root(0, 0), 1)),
+        ("a root that follows the View", watched_root(0, 0), 40),
+        ("a fixed height", watched_root(0, 300), 40),
+        ("a fixed size", watched_root(400, 300), 40),
+        ("a width with a most", bounded(watched_root(0, 0), 1), 40),
         (
             "a fixed size with a most",
             bounded(watched_root(400, 300), 6),
+            40,
         ),
+        ("a page scrolled inside its content", scrolled_root, 3000),
+    ];
+    let scales = [
+        (1000, 2000),
+        (1250, 2000),
+        (1250, 1000),
+        (1000, 600),
+        (1250, 600),
     ];
     let cases = roots
         .into_iter()
-        .flat_map(|root| [(root, 1000), (root, 1250)]);
-    for ((name, root), root_scale) in cases {
+        .flat_map(|root| scales.map(|scale| (root, scale)));
+    for ((name, root, content_h), (from, to)) in cases {
         let mut solver = LayoutSolver::new();
         arena
-            .capture(&mut solver, &[root, child], frame_bytes_used)
+            .capture(&mut solver, &[root, child(content_h)], frame_bytes_used)
             .unwrap();
-        solver.set_scale(root_scale);
-        solve_view(&mut solver, view_rect, 0);
+        solver.set_scale(from);
+        solve_view(&mut solver, view_rect, 3);
         let mut entries = Vec::new();
         solver.build_watch_entries(&[], &mut entries);
         let sent = entries.clone();
-        solver.set_scale(2000);
+        solver.set_scale(to);
+        let scroll_y = rescale_device_px(3, from, to);
         let mut rescaled = entries.clone();
+        let case = format!("{name} from {from} to {to}");
         assert!(
-            solver.resize_root_watch(view_rect, &sent, &mut rescaled),
-            "{name}"
+            solver.resize_root_watch(view_rect, scroll_y, &sent, &mut rescaled),
+            "{case}"
         );
-        solve_view(&mut solver, view_rect, 0);
+        solve_view(&mut solver, view_rect, scroll_y);
         assert!(
             !solver.build_watch_entries(&rescaled, &mut entries),
-            "{name}"
+            "{case}"
         );
-        assert_eq!(entries[0], rescaled[0], "{name}");
+        assert_eq!(entries[0], rescaled[0], "{case}");
     }
 }
 

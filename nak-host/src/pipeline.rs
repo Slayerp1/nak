@@ -335,6 +335,19 @@ fn read_glyph_pages(fonts: &mut HostFonts) -> Vec<u8> {
     glyph_pages
 }
 
+fn open_test_gpu() -> Option<VulkanBase> {
+    let name_of_gpu = env::var(GPU_VARIABLE).ok();
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    match VulkanBase::create(true, name_of_gpu.as_deref(), &mut StartupTimer::start()) {
+        Ok(base) => Some(base),
+        Err(RendererError::Load(_) | RendererError::NoSuitableGpu { .. }) if !requires_gpu => {
+            eprintln!("skipped");
+            None
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
 fn solve_view(solver: &mut LayoutSolver, view_rect: ClipRect, scroll_y: i32) -> LayoutSolveResult {
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     solver.solve(
@@ -1994,17 +2007,10 @@ fn hello_text_rasterized_from_the_glyph_cache_sits_on_its_baseline_and_inks_ever
 // Catches a wrong channel order in the shader output, a wrong blend factor for premultiplied alpha, a wrong clip packing, a wrong ring slot address and a primitive field read from the wrong word, all in one GPU frame.
 #[test]
 fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_puts_it() {
-    let name_of_gpu = env::var(GPU_VARIABLE).ok();
     let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
-    let mut base =
-        match VulkanBase::create(true, name_of_gpu.as_deref(), &mut StartupTimer::start()) {
-            Ok(base) => base,
-            Err(RendererError::Load(_) | RendererError::NoSuitableGpu { .. }) if !requires_gpu => {
-                eprintln!("skipped");
-                return;
-            }
-            Err(error) => panic!("{error}"),
-        };
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
     eprintln!(
         "gpu\t{}, {}",
         base.get_name_of_gpu(),
@@ -2243,17 +2249,9 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
 // page past 65535 device pixels on a side that reaches the GPU
 #[test]
 fn pipeline_c_a_screenshot_at_a_scale_holds_the_device_pixels_of_its_page() {
-    let name_of_gpu = env::var(GPU_VARIABLE).ok();
-    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
-    let mut base =
-        match VulkanBase::create(true, name_of_gpu.as_deref(), &mut StartupTimer::start()) {
-            Ok(base) => base,
-            Err(RendererError::Load(_) | RendererError::NoSuitableGpu { .. }) if !requires_gpu => {
-                eprintln!("skipped");
-                return;
-            }
-            Err(error) => panic!("{error}"),
-        };
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
     build_guests();
     let dir = env::temp_dir().join(format!("nak-pipeline-scaled-screenshot-{}", process::id()));
     fs::create_dir_all(&dir).unwrap();
@@ -2303,17 +2301,10 @@ fn pipeline_c_a_screenshot_at_a_scale_holds_the_device_pixels_of_its_page() {
 #[test]
 fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_that_stops_leaves_no_file()
  {
-    let name_of_gpu = env::var(GPU_VARIABLE).ok();
     let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
-    let mut base =
-        match VulkanBase::create(true, name_of_gpu.as_deref(), &mut StartupTimer::start()) {
-            Ok(base) => base,
-            Err(RendererError::Load(_) | RendererError::NoSuitableGpu { .. }) if !requires_gpu => {
-                eprintln!("skipped");
-                return;
-            }
-            Err(error) => panic!("{error}"),
-        };
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
     build_guests();
     let dir = env::temp_dir().join(format!("nak-pipeline-screenshot-{}", process::id()));
     fs::create_dir_all(&dir).unwrap();

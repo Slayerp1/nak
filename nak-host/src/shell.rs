@@ -2523,10 +2523,7 @@ impl Shell {
     }
 
     fn pick_cycled_view_id(&self, is_backward: bool) -> u64 {
-        let tab = self.get_tab();
-        let count = tab.views.len();
-        let step = if is_backward { count - 1 } else { 1 };
-        let index = (tab.active_view + step) % count;
+        let index = self.get_tab().pick_clockwise_view(is_backward);
         item_id(SELECT_VIEW_ID_NAME, index as u32)
     }
 

@@ -147,6 +147,18 @@ impl Tab {
         }
     }
 
+    pub(super) fn pick_clockwise_view(&self, is_backward: bool) -> usize {
+        let order = match (self.views.len(), self.three_split) {
+            (3, ThreeSplit::RightMain | ThreeSplit::TopMain) => [0, 2, 1, 3],
+            (MAX_VIEWS, _) => [0, 1, 3, 2],
+            _ => [0, 1, 2, 3],
+        };
+        let count = self.views.len();
+        let place = (order.iter()).position(|&index| index == self.active_view);
+        let step = if is_backward { count - 1 } else { 1 };
+        order[(place.unwrap_or(0) + step) % count]
+    }
+
     pub(super) fn cycle_split(&mut self, is_backward: bool) {
         match self.views.len() {
             2 => self.two_split = self.two_split.cycle(),
@@ -356,6 +368,51 @@ mod tests {
                         perimeters - calculate_perimeter(body),
                         "{count} views"
                     );
+                }
+            }
+        }
+    }
+
+    // Catches a step of Ctrl+. that crosses the body against the clock in a layout of three or four Views, as from the top right pane to the bottom left one, a walk that skips a View or stops on one twice, and a Ctrl+, that is no way back.
+    #[test]
+    fn the_next_view_goes_around_the_body_like_a_clock_and_the_previous_one_goes_back() {
+        let body = ClipRect::from_viewport(0, 36, 1280, 800 - 36);
+        let mut tab = Tab::new(0, View::from_page(HostPage::Home));
+        for count in 1..=MAX_VIEWS {
+            while tab.views.len() < count {
+                tab.add_view();
+            }
+            for two_split in [TwoSplit::Columns, TwoSplit::Rows] {
+                for three_split in THREE_SPLITS {
+                    tab.two_split = two_split;
+                    tab.three_split = three_split;
+                    let rects = tab.calculate_pane_rects(body);
+                    let read_arm = |index: usize| {
+                        let pane = rects[index];
+                        let x = pane.min_x + pane.max_x - body.min_x - body.max_x;
+                        let y = pane.min_y + pane.max_y - body.min_y - body.max_y;
+                        [i64::from(x), i64::from(y)]
+                    };
+                    tab.active_view = 0;
+                    let mut walk = vec![0];
+                    for _ in 0..count {
+                        let from = tab.active_view;
+                        tab.active_view = tab.pick_clockwise_view(false);
+                        assert_eq!(tab.pick_clockwise_view(true), from);
+                        walk.push(tab.active_view);
+                    }
+                    assert_eq!(walk.pop(), Some(0));
+                    let mut visited = walk.clone();
+                    visited.sort_unstable();
+                    assert!(visited.into_iter().eq(0..count), "{walk:?}");
+                    for step in 0..count {
+                        let [from_x, from_y] = read_arm(walk[step]);
+                        let [to_x, to_y] = read_arm(walk[(step + 1) % count]);
+                        assert!(
+                            from_x * to_y - from_y * to_x >= 0,
+                            "{count} views, {walk:?}, step {step}"
+                        );
+                    }
                 }
             }
         }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use winit::event::{Ime, KeyEvent};
 use winit::keyboard::{Key, NamedKey};
 
-use crate::layout::FocusedField;
+use crate::layout::{FocusedField, rescale_device_px};
 use crate::scroll::Glide;
 
 const WORD_SEPARATORS: [char; 5] = [' ', '\n', '\\', '/', '.'];
@@ -86,6 +86,12 @@ impl TextEdit {
 
     pub fn set_scroll(&mut self, scroll: [i32; 2]) {
         self.scroll = scroll;
+    }
+
+    /// Moves the scroll to the device pixels of another scale, and drops the x that a column of moves up and down keeps.
+    pub fn rescale(&mut self, from_permille: u16, to_permille: u16) {
+        self.scroll = (self.scroll).map(|px| rescale_device_px(px, from_permille, to_permille));
+        self.desired_x = None;
     }
 
     /// Scrolls a field on the axis it scrolls, the lines of a multi-line field and a field of one line sideways, inside `[0, max_scroll]` of that axis. The caret may leave the view until it moves again. Returns whether the text moved.
@@ -336,7 +342,7 @@ impl TextEdit {
     }
 }
 
-#[derive(Copy, Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq, Debug)]
 pub enum TextUnit {
     Char,
     Word,

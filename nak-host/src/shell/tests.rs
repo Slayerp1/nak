@@ -16,6 +16,7 @@ use crate::fetch::{FetchedBody, LoadError, LoadTimings};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::HostEnvironment;
 use crate::layout::{NodeRect, TEXT_INPUT_LEAF, measure_text_width, to_logical_size};
+use crate::measure::measure;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::test_support::{
@@ -79,6 +80,7 @@ const SMOOTH_SCROLL: ScrollPreferences = ScrollPreferences {
 const GLIDE_FRAME: Duration = Duration::from_micros(16_667);
 const GLIDE_REFRESH_RATES: [u32; 3] = [60, 144, 240];
 const SMALL_GLYPH_PAGE_BYTES: u32 = 4096;
+const MEASURED_SHELL_FRAMES: u64 = 100;
 
 // Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
 #[test]
@@ -406,7 +408,7 @@ fn a_long_load_error_wraps_inside_its_pane_and_keeps_the_reload_button_inside() 
     view.finish_load(Err(LoadError::Connect(message.trim_end().to_owned())));
     let mut shell = Shell::new(view);
     shell.render_opening_frame(400, 300);
-    shell.body_rect = calculate_body_rect(400, 300);
+    shell.body_rect = calculate_body_rect(400, 300, DEFAULT_SCALE_PERMILLE);
     shell.build_shell_ui(400, 0);
     shell.solve_shell(400, 300, &mut []);
     let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
@@ -1758,6 +1760,271 @@ fn a_showcase_canvas_at_a_scale_paints_the_device_pixels_of_its_box() {
     let buffer_size = view.get_solver().elements()[index].bg_color;
     let buffer = [buffer_size & 0xFFFF, buffer_size >> 16];
     assert_eq!(buffer, [canvas.w, canvas.h].map(|side| side as u32));
+}
+
+// Catches a body that starts at the logical 36 px under a window bar 45 px tall at 1250, tabs sized on the device width of the
+// window that push the last buttons of the bar out of it, and a menu that opens at the device offset of a box of the Shell
+// over the bar.
+#[test]
+fn the_window_bar_at_1250_ends_where_the_body_starts_and_keeps_its_tabs_and_its_menu_in_place() {
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    for _ in 0..7 {
+        shell.apply_shell_action(NEW_TAB, 1600, 1000);
+    }
+    shell.close_address_edit();
+    assert!(shell.set_scale(1250));
+    shell.menu_visible = true;
+    let mut buffers = FrameBuffers::new();
+    buffers.draw_at(&mut shell, 1600, 1000);
+    let bar = find_shell_rect(&shell, id("bar")).unwrap();
+    assert_eq!([bar.y, bar.h, shell.body_rect.min_y], [0, 45, 45]);
+    let devtools = find_shell_rect(&shell, DEVTOOLS).unwrap();
+    assert!(devtools.x + devtools.w <= 1600 - 5);
+    let menu = find_shell_rect(&shell, id("menu_panel")).unwrap();
+    assert_eq!([menu.x, menu.y], [5, 45]);
+}
+
+// Catches a box of the Shell taken from a solved rect that the conversion scales again, which at 1250 draws a pane, a divider
+// band and a scroll thumb a quarter larger and further than their rects, and a press on the painted thumb that the drag misses.
+#[test]
+fn the_pane_the_divider_and_the_thumb_at_1250_lie_on_their_device_rects_and_a_press_grabs_the_painted_thumb()
+ {
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    shell.render_opening_frame(1280, 800);
+    shell.apply_shell_action(NEW_VIEW, 1280, 800);
+    shell.load_into_view(1, Ok(View::from_page(HostPage::Licenses)), 1280, 800);
+    shell.close_address_edit();
+    assert!(shell.set_scale(1250));
+    let mut buffers = FrameBuffers::new();
+    buffers.draw_at(&mut shell, 1600, 1000);
+    shell.get_view_mut(1).scroll_by(-1_000_000);
+    let middle_y = shell.get_view(1).input.scroll_y / 2;
+    shell.get_view_mut(1).input.scroll_y = middle_y;
+    buffers.draw_at(&mut shell, 1600, 1000);
+
+    let solver = &shell.shell_solver;
+    let to_clip = |rect: NodeRect| ClipRect::from_viewport(rect.x, rect.y, rect.w, rect.h);
+    let find_index = |id: u64| {
+        (solver.elements().iter())
+            .position(|element| element.id == id)
+            .unwrap()
+    };
+    let panes = shell.get_tab().calculate_pane_rects(shell.body_rect);
+    let cell = solver.elements()[find_index(VIEW_BAR)].parent_idx as usize;
+    assert_eq!(to_clip(solver.get_node_rect(cell)), panes[0]);
+    let line = shell.get_tab().calculate_dividers(shell.body_rect)[0].unwrap();
+    let band = ClipRect::from_viewport(line.min_x - 5, line.min_y, 10, line.get_height().into());
+    assert_eq!(to_clip(find_shell_rect(&shell, DIVIDER_X).unwrap()), band);
+    let rect = shell.calculate_view_rects()[1];
+    let thumb = shell.get_view(1).calculate_scroll_thumb().unwrap();
+    let painted = solver.get_node_rect(find_index(item_id(SCROLLBAR_ID_NAME, 1)) + 2);
+    assert_eq!(
+        [painted.y, painted.h],
+        [rect.min_y + thumb.offset, thumb.length]
+    );
+
+    let grab = [painted.x + painted.w / 2, painted.y + painted.h / 2].map(f64::from);
+    shell.record_pointer(PhysicalPosition::new(grab[0], grab[1]));
+    buffers.draw_at(&mut shell, 1600, 1000);
+    press_left(&mut shell);
+    assert!(matches!(
+        shell.mode,
+        Mode::Dragging(Drag::Scrollbar { view_index: 1, .. })
+    ));
+    assert_eq!(shell.get_view(1).input.scroll_y, middle_y);
+}
+
+// Catches a scale change that leaves the page, the address or the draft of a hidden tab in the device pixels of the old scale,
+// a glide that goes on in the pixels of the old scale, and a View opened later at the default scale.
+#[test]
+fn a_scale_change_keeps_every_scroll_in_place_ends_the_glides_and_reaches_the_views_opened_later() {
+    let read_scroll = |edit: &TextEdit| {
+        let field = edit.to_focused_field(0);
+        [field.scroll_x, field.scroll_y]
+    };
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    shell.render_opening_frame(1280, 800);
+    shell.focus_address();
+    shell.get_address_edit_mut().unwrap().set_scroll([300, 0]);
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    shell.load_into_view(0, Ok(View::from_page(HostPage::Licenses)), 1280, 800);
+    shell.focus_address();
+    shell.settings.values.scroll = SMOOTH_SCROLL;
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    shell.get_view_mut(0).input.scroll_y = OFF_GRID_SCROLL_Y;
+    buffers.draw(&mut shell);
+    shell.get_address_edit_mut().unwrap().set_scroll([200, 0]);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -3.0), Instant::now()));
+    let input = &shell.get_view(0).input;
+    let destination = input.glide.calculate_destination(input.scroll_y);
+    assert!(destination > OFF_GRID_SCROLL_Y);
+
+    assert!(shell.set_scale(2000));
+    assert!(!shell.has_active_glide());
+    assert_eq!(shell.get_view(0).input.scroll_y, 2 * destination);
+    assert_eq!(read_scroll(shell.get_address_edit().unwrap()), [400, 0]);
+    let draft = shell.tabs[0].address_draft.as_ref().unwrap();
+    assert_eq!(read_scroll(draft), [600, 0]);
+    buffers.draw_at(&mut shell, 2560, 1600);
+    assert_eq!(shell.get_view(0).input.scroll_y, 2 * destination);
+    shell.apply_shell_action(NEW_VIEW, 2560, 1600);
+    assert_eq!(shell.get_view(1).scale_permille(), 2000);
+}
+
+// Catches a reveal zone of the bar, a bar that holds the pointer, a distance of a double click, a dead zone of the middle
+// button or a belt of the edge scroll left in device pixels, which reach half as far at 2000, and an autoscroll or an edge
+// scroll that runs faster in logical pixels at a larger scale.
+#[test]
+fn the_bar_the_double_click_and_the_scroll_speeds_match_in_logical_pixels_at_1000_and_2000() {
+    let read_reach = |scale_permille: u16| {
+        let mut shell = open_licenses_panes(0);
+        assert_eq!(shell.set_scale(scale_permille), scale_permille != 1000);
+        let size = [1280, 800].map(|side| to_device_px(side, scale_permille));
+        let mut buffers = FrameBuffers::new();
+        buffers.draw_at(&mut shell, size[0], size[1]);
+        let pane = shell.calculate_view_rects()[0];
+        let x = pane.min_x + i32::from(pane.get_width()) / 2;
+        let point_at = |shell: &mut Shell, x: i32, below_top: u32| {
+            let y = pane.min_y + to_device_px(below_top, scale_permille) as i32;
+            shell.record_pointer(PhysicalPosition::new(x.into(), y.into()));
+        };
+        point_at(&mut shell, x, 17);
+        let reveals = shell.revealed_view == Some(0);
+        point_at(&mut shell, x, 35);
+        let holds = shell.revealed_view == Some(0);
+        point_at(&mut shell, x, 37);
+        let closes = shell.revealed_view.is_none();
+
+        let now = Instant::now();
+        let units = [0, 3, 8].map(|logical_x| {
+            point_at(
+                &mut shell,
+                x + to_device_px(logical_x, scale_permille) as i32,
+                300,
+            );
+            shell.record_click(now)
+        });
+        assert_eq!(
+            units,
+            [TextUnit::Char, TextUnit::Word, TextUnit::Char],
+            "at {scale_permille}"
+        );
+
+        point_at(&mut shell, x, 300);
+        let press_middle = |shell: &mut Shell, is_pressed| {
+            shell.apply_mouse_button(MouseButton::Middle, is_pressed, now, size[0], size[1])
+        };
+        assert!(press_middle(&mut shell, true));
+        point_at(&mut shell, x, 310);
+        press_middle(&mut shell, false);
+        let keeps_autoscroll = matches!(shell.mode, Mode::Dragging(Drag::Autoscroll { .. }));
+        point_at(&mut shell, x, 340);
+        let origin = [
+            x as i16,
+            (pane.min_y + to_device_px(300, scale_permille) as i32) as i16,
+        ];
+        let scale = f64::from(scale_permille) / 1000.0;
+        let middle_speed = shell.calculate_middle_scroll_speed(origin) / scale;
+        shell.end_autoscroll();
+        shell.input.mouse_y = (pane.max_y - to_device_px(10, scale_permille) as i32) as i16;
+        let edge_speed = shell.calculate_edge_scroll_speed(0) / scale;
+        (
+            [reveals, holds, closes, keeps_autoscroll],
+            middle_speed,
+            edge_speed,
+        )
+    };
+    let at_1000 = read_reach(1000);
+    assert_eq!(at_1000.0, [true; 4]);
+    assert!(at_1000.1 > 0.0 && at_1000.2 > 0.0);
+    assert_eq!(read_reach(2000), at_1000);
+}
+
+// Catches a call at the scale the window has that ends the drag or the double click or asks for a solve, a scroll that creeps a
+// pixel on every round trip between two scales, and a drag of the scroll thumb that goes on in the device pixels of the old
+// scale after a change.
+#[test]
+fn the_scale_the_window_has_changes_nothing_and_a_new_one_ends_the_thumb_drag_and_keeps_the_scroll()
+{
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_licenses_panes(0);
+    buffers.draw(&mut shell);
+    let rect = shell.calculate_view_rects()[0];
+    let thumb = shell.get_view(0).calculate_scroll_thumb().unwrap();
+    let band_x = f64::from(rect.max_x - i32::from(SCROLLBAR_BAND_PX / 2));
+    let grab_y = f64::from(rect.min_y + thumb.offset + thumb.length / 2);
+    shell.record_pointer(PhysicalPosition::new(band_x, grab_y));
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    assert!(!shell.set_scale(DEFAULT_SCALE_PERMILLE));
+    assert!(matches!(shell.mode, Mode::Dragging(Drag::Scrollbar { .. })));
+    assert!(shell.clicks.is_some() && !shell.input.pending_shell_change);
+
+    assert!(shell.set_scale(1250));
+    assert!(matches!(shell.mode, Mode::Idle));
+    assert!(shell.clicks.is_none() && shell.input.pending_shell_change);
+    let scroll_y = shell.get_view(0).input.scroll_y;
+    let dragged_y = grab_y + f64::from(THUMB_DRAG_PX);
+    shell.record_pointer(PhysicalPosition::new(band_x, dragged_y));
+    assert_eq!(shell.get_view(0).input.scroll_y, scroll_y);
+
+    shell.set_scale(DEFAULT_SCALE_PERMILLE);
+    shell.get_view_mut(0).input.scroll_y = 999;
+    for _ in 0..20 {
+        shell.set_scale(1750);
+        shell.set_scale(DEFAULT_SCALE_PERMILLE);
+    }
+    assert!(shell.get_view(0).input.scroll_y.abs_diff(999) <= 1);
+}
+
+// Catches a text area dragged past its edge that scrolls faster in logical pixels at 2000, which a speed converted with the
+// scale gives, and the scroll of a focused field left in the device pixels of the old scale.
+#[test]
+fn a_showcase_text_area_dragged_past_its_edge_scrolls_as_fast_in_logical_pixels_at_2000() {
+    let files = GuestFiles::write("scaled_field", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, NOTES);
+    let read_speed = |shell: &mut Shell, below: i32| {
+        let view = shell.get_view(0);
+        let clip = (view.get_solver()).get_node_clip(find_view_element(view, NOTES));
+        shell.input.mouse_x = (clip.min_x + 1) as i16;
+        shell.input.mouse_y = (clip.max_y - 1 + below) as i16;
+        shell.calculate_field_scroll_speed(0)
+    };
+    shell.apply_ime(&Ime::Commit("line\n".repeat(40)));
+    for _ in 0..3 {
+        buffers.draw(&mut shell);
+    }
+    let at_1000 = read_speed(&mut shell, 10);
+    assert!(at_1000 > 0.0);
+    let scroll_y = read_field_edit(&shell).to_focused_field(0).scroll_y;
+    assert!(scroll_y > 0);
+    assert!(shell.set_scale(2000));
+    let rescaled = read_field_edit(&shell).to_focused_field(0).scroll_y;
+    assert_eq!(rescaled, 2 * scroll_y);
+    buffers.draw_at(&mut shell, 2560, 1600);
+    assert_eq!(read_speed(&mut shell, 20), 2.0 * at_1000);
+}
+
+// Catches a scale change at the same size of the window that leaves asleep a guest that watches its box, whose canvas then
+// keeps the device pixels of the old scale.
+#[test]
+fn a_scale_change_at_the_same_window_size_wakes_a_guest_that_watches_its_box() {
+    let files = GuestFiles::write("scaled_watch", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, item_id("section", 4));
+    for _ in 0..3 {
+        buffers.draw(&mut shell);
+    }
+    assert!(!buffers.draw_and_detect_render(&mut shell));
+    assert!(shell.set_scale(1250));
+    assert!((0..2).any(|_| buffers.draw_and_detect_render(&mut shell)));
 }
 
 // Catches line breaks that miss the guest buffer of a text area, an Enter that submits in place of a new line, moves up and down that drift left over a short line, Home and End that leave the line, and a wheel over an overflowing area that scrolls the page.
@@ -4655,6 +4922,26 @@ fn the_opening_bake_of_about_home_and_of_the_dashboard_asks_the_system_nothing()
     }
 }
 
+#[test]
+#[ignore]
+fn measure_shell_frame_with_eight_tabs_and_four_panes() {
+    measure_shell_frame(
+        "shell frame, 8 tabs and 4 panes, 1280x800",
+        DEFAULT_SCALE_PERMILLE,
+        [1280, 800],
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_shell_frame_with_eight_tabs_and_four_panes_at_1250() {
+    measure_shell_frame(
+        "shell frame at 1250, 8 tabs and 4 panes, 1600x1000",
+        1250,
+        [1600, 1000],
+    );
+}
+
 struct FrameBuffers {
     primitives: Vec<GpuPrimitive>,
     glyph_pages: Vec<u8>,
@@ -5062,4 +5349,35 @@ fn find_shell_rect(shell: &Shell, id: u64) -> Option<NodeRect> {
     let elements = shell.shell_solver.elements();
     let index = elements.iter().position(|element| element.id == id)?;
     Some(shell.shell_solver.get_node_rect(index))
+}
+
+// Every frame moves the pointer to another place on the tab row, so the Shell writes and solves its elements again and the four
+// panes draw what they solved
+fn measure_shell_frame(name: &str, scale_permille: u16, [window_w, window_h]: [u32; 2]) {
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    shell.set_scale(scale_permille);
+    shell.render_opening_frame(window_w, window_h);
+    for _ in 0..7 {
+        shell.apply_shell_action(NEW_TAB, window_w, window_h);
+    }
+    for _ in 0..3 {
+        shell.apply_shell_action(NEW_VIEW, window_w, window_h);
+    }
+    for index in 0..4 {
+        let licenses = View::from_page(HostPage::Licenses);
+        shell.load_into_view(index, Ok(licenses), window_w, window_h);
+    }
+    shell.close_address_edit();
+    let mut buffers = FrameBuffers::new();
+    let pointer_y = f64::from(window_h) / 50.0;
+    let mut frames = 0;
+    measure(name, "frame", || {
+        for _ in 0..MEASURED_SHELL_FRAMES {
+            frames += 1;
+            let pointer_x = f64::from(window_w) * f64::from(1 + frames % 2) / 4.0;
+            shell.record_pointer(PhysicalPosition::new(pointer_x, pointer_y));
+            buffers.draw_at(&mut shell, window_w, window_h);
+        }
+        MEASURED_SHELL_FRAMES
+    });
 }

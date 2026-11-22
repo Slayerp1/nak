@@ -5,7 +5,10 @@ use std::borrow::Cow;
 use super::tab::{MAX_VIEWS, Tab};
 use super::{BAR_HEIGHT, BODY_PADDING, is_bar_always_shown};
 use crate::glyphs::TextMetrics;
-use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
+use crate::layout::{
+    ClipRect, LayoutSolver, measure_text_width, to_device_font_size, to_device_px,
+    to_logical_offset, to_logical_size,
+};
 use crate::view::{BarReveal, Guest, View};
 use nak_abi::{
     DISABLED_ID, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_PLUS,
@@ -86,12 +89,15 @@ pub(super) fn write_window_bar(
     window_w: u32,
     has_capture: bool,
     has_settings_warning: bool,
+    scale_permille: u16,
 ) {
     let capture_hint_w = has_capture.then(|| {
-        measure_text_width(metrics, CAPTURE_HINT, BADGE_FONT_SIZE) as u32
-            + 2 * u32::from(BADGE_PADDING_X)
+        let font_size = to_device_font_size(BADGE_FONT_SIZE, scale_permille);
+        let device_w = measure_text_width(metrics, CAPTURE_HINT, font_size);
+        to_logical_offset(device_w.into(), scale_permille) as u32 + 2 * u32::from(BADGE_PADDING_X)
     });
-    let strip = calculate_tab_strip(window_w, tabs.len(), capture_hint_w);
+    let logical_w = to_logical_size(window_w.into(), scale_permille) as u32;
+    let strip = calculate_tab_strip(logical_w, tabs.len(), capture_hint_w);
     let theme = ui.theme;
     let bar = BAR_STYLE.bg(theme.bg).id(BAR);
     ui.container(bar, |ui| {
@@ -112,7 +118,8 @@ pub(super) fn write_window_bar(
                 let is_active = index == active;
                 let dot_color = pick_trust_color(tab, theme);
                 let label_width = calculate_tab_label_width(width, is_active, dot_color.is_some());
-                let title = fit_tab_title(metrics, format_tab_title(tab), label_width);
+                let title = format_tab_title(tab);
+                let title = fit_tab_title(metrics, title, label_width, scale_permille);
                 ui.tab(
                     item_id(TAB_ID_NAME, tab.serial),
                     item_id(TAB_CLOSE_ID_NAME, tab.serial),
@@ -153,8 +160,10 @@ pub(super) fn write_scrollbars(
     tab: &Tab,
     rects: &[ClipRect; 4],
     highlighted: Option<usize>,
+    scale_permille: u16,
 ) {
     let theme = ui.theme;
+    let band_px = to_device(SCROLLBAR_BAND_PX, scale_permille);
     for (index, (view, &rect)) in tab.views.iter().zip(rects).enumerate() {
         let Some(thumb) = view.calculate_scroll_thumb() else {
             continue;
@@ -170,22 +179,23 @@ pub(super) fn write_scrollbars(
         } else {
             with_alpha(theme.text_muted, SCROLLBAR_REST_ALPHA)
         };
-        let band_x = rect.max_x - i32::from(SCROLLBAR_BAND_PX);
+        let band_x = rect.max_x - i32::from(band_px);
         write_overlay_at(ui, band_x, rect.min_y, |ui| {
             let band = Style::new()
                 .col()
                 .center_cross()
-                .w(SCROLLBAR_BAND_PX)
+                .w(band_px)
                 .h(rect.get_height())
                 .id(item_id(SCROLLBAR_ID_NAME, index as u32));
-            ui.container(band, |ui| {
-                ui.element(Style::new().h(clamp_to_u16(thumb.offset as u32)));
+            ui.device_px_container(band, |ui| {
+                let gap = Style::new().h(clamp_to_u16(thumb.offset as u32));
+                ui.device_px_container(gap, |_| {});
                 let bar = Style::new()
-                    .w(width)
+                    .w(to_device(width, scale_permille))
                     .h(clamp_to_u16(thumb.length as u32))
-                    .radius(width / 2)
+                    .radius(to_device(width / 2, scale_permille))
                     .bg(color);
-                ui.element(bar);
+                ui.device_px_container(bar, |_| {});
             });
         });
     }
@@ -221,9 +231,11 @@ pub(super) fn write_dividers(
     ui: &mut Ui<&mut LayoutSolver>,
     lines: [Option<ClipRect>; 4],
     highlighted: u64,
+    scale_permille: u16,
 ) {
     let theme = ui.theme;
-    let band_offset = i32::from(DIVIDER_BAND_PX / 2);
+    let band_px = to_device(DIVIDER_BAND_PX, scale_permille);
+    let band_offset = i32::from(band_px / 2);
     for (divider, line) in DIVIDERS.into_iter().zip(lines) {
         let Some(line) = line else {
             continue;
@@ -245,17 +257,17 @@ pub(super) fn write_dividers(
                 },
             );
         } else if line.min_x == line.max_x {
-            let band = band.row().w(DIVIDER_BAND_PX).h(line.get_height());
+            let band = band.row().w(band_px).h(line.get_height());
             write_overlay_at(ui, line.min_x - band_offset, line.min_y, |ui| {
-                ui.container(band, |ui| {
+                ui.device_px_container(band, |ui| {
                     let line = Style::new().w(DIVIDER_LINE_PX).expand_h().bg(line_color);
                     ui.element(line);
                 });
             });
         } else {
-            let band = band.col().w(line.get_width()).h(DIVIDER_BAND_PX);
+            let band = band.col().w(line.get_width()).h(band_px);
             write_overlay_at(ui, line.min_x, line.min_y - band_offset, |ui| {
-                ui.container(band, |ui| {
+                ui.device_px_container(band, |ui| {
                     let line = Style::new().h(DIVIDER_LINE_PX).expand_w().bg(line_color);
                     ui.element(line);
                 });
@@ -265,17 +277,16 @@ pub(super) fn write_dividers(
 }
 
 pub(super) fn write_active_border(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect) {
-    let border = Style::new()
-        .w(rect.get_width())
-        .h(rect.get_height())
-        .border(ui.theme.primary, 1);
-    write_overlay_at(ui, rect.min_x, rect.min_y, |ui| {
-        ui.element(border);
-    });
+    let border = Style::new().border(ui.theme.primary, 1);
+    write_box_at(ui, rect, border);
 }
 
 pub(super) fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool) {
-    write_overlay_at(ui, BAR_PADDING_X.into(), BAR_HEIGHT.into(), |ui| {
+    let place = Style::new()
+        .overlay()
+        .row()
+        .offset(BAR_PADDING_X.into(), BAR_HEIGHT.into());
+    ui.container(place, |ui| {
         let panel = ui
             .style_panel()
             .col()
@@ -297,7 +308,11 @@ pub(super) fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: b
     });
 }
 
-pub(super) fn write_autoscroll_ring(ui: &mut Ui<&mut LayoutSolver>, origin: [i16; 2]) {
+pub(super) fn write_autoscroll_ring(
+    ui: &mut Ui<&mut LayoutSolver>,
+    origin: [i16; 2],
+    scale_permille: u16,
+) {
     let color = ui.theme.text;
     let ring = Style::new()
         .center_main()
@@ -311,7 +326,8 @@ pub(super) fn write_autoscroll_ring(ui: &mut Ui<&mut LayoutSolver>, origin: [i16
         .h(AUTOSCROLL_DOT_PX)
         .radius(AUTOSCROLL_DOT_PX / 2)
         .bg(color);
-    let [x, y] = origin.map(|value| i32::from(value) - i32::from(AUTOSCROLL_RING_PX / 2));
+    let half_ring = i32::from(to_device(AUTOSCROLL_RING_PX, scale_permille)) / 2;
+    let [x, y] = origin.map(|value| i32::from(value) - half_ring);
     write_overlay_at(ui, x, y, |ui| {
         ui.container(ring, |ui| {
             ui.element(dot);
@@ -319,13 +335,20 @@ pub(super) fn write_autoscroll_ring(ui: &mut Ui<&mut LayoutSolver>, origin: [i16
     });
 }
 
-pub(super) fn write_overlay_at(
-    ui: &mut Ui<&mut LayoutSolver>,
-    x: i32,
-    y: i32,
-    children: impl FnOnce(&mut Ui<&mut LayoutSolver>),
-) {
-    ui.container(Style::new().overlay().row().offset(x, y), children);
+// The fill or the border lies on a child in logical pixels, so a border takes the width of the scale
+pub(super) fn write_box_at(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, style: Style) {
+    if rect.is_empty() {
+        return;
+    }
+    let place = Style::new()
+        .overlay()
+        .row()
+        .offset(rect.min_x, rect.min_y)
+        .w(rect.get_width())
+        .h(rect.get_height());
+    ui.device_px_container(place, |ui| {
+        ui.element(style.expand_w().expand_h());
+    });
 }
 
 struct TabStrip {
@@ -378,16 +401,22 @@ fn format_tab_title(tab: &Tab) -> Cow<'_, str> {
     ))
 }
 
-fn fit_tab_title<'a>(metrics: &mut TextMetrics, title: Cow<'a, str>, width: u16) -> Cow<'a, str> {
-    let width = i32::from(width);
-    if measure_text_width(metrics, &title, TAB_FONT_SIZE) <= width {
+fn fit_tab_title<'a>(
+    metrics: &mut TextMetrics,
+    title: Cow<'a, str>,
+    width: u16,
+    scale_permille: u16,
+) -> Cow<'a, str> {
+    let font_size = to_device_font_size(TAB_FONT_SIZE, scale_permille);
+    let device_w = i32::from(to_device(width, scale_permille));
+    if measure_text_width(metrics, &title, font_size) <= device_w {
         return title;
     }
-    let room = width - measure_text_width(metrics, TAB_TITLE_CUT, TAB_FONT_SIZE);
+    let room = device_w - measure_text_width(metrics, TAB_TITLE_CUT, font_size);
     let end = title
         .char_indices()
         .map(|(index, _)| index)
-        .take_while(|&index| measure_text_width(metrics, &title[..index], TAB_FONT_SIZE) <= room)
+        .take_while(|&index| measure_text_width(metrics, &title[..index], font_size) <= room)
         .last()
         .unwrap_or(0);
     Cow::Owned(format!("{}{TAB_TITLE_CUT}", title[..end].trim_end()))
@@ -430,7 +459,7 @@ fn write_cell(
         || has_banners
         || view.bar_reveal != BarReveal::None;
     let cell = Style::new().col().w(rect.get_width()).h(rect.get_height());
-    ui.container(cell, |ui| {
+    ui.device_px_container(cell, |ui| {
         if shows_bar {
             write_view_bar(ui, index, view, edited, tab.views.len() > 1);
         }
@@ -539,6 +568,19 @@ fn write_warning_dot(ui: &mut Ui<&mut LayoutSolver>, place: Style) {
     });
 }
 
+fn write_overlay_at(
+    ui: &mut Ui<&mut LayoutSolver>,
+    x: i32,
+    y: i32,
+    children: impl FnOnce(&mut Ui<&mut LayoutSolver>),
+) {
+    ui.device_px_container(Style::new().overlay().row().offset(x, y), children);
+}
+
 fn clamp_to_u16(value: u32) -> u16 {
     u16::try_from(value).unwrap_or(u16::MAX)
+}
+
+fn to_device(px: u16, scale_permille: u16) -> u16 {
+    clamp_to_u16(to_device_px(px.into(), scale_permille))
 }

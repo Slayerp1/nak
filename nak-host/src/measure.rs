@@ -7,7 +7,7 @@ use ash::vk;
 
 use crate::glyphs::HostFonts;
 use crate::input_region::{InputQueue, calculate_max_inserted, write_input_region};
-use crate::layout::{ClipRect, LayoutSolver};
+use crate::layout::{CapturedFrame, ClipRect, LayoutSolver};
 use crate::os::startup::StartupTimer;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
 use crate::renderer::{RING_SLOT_BYTES, VulkanBase};
@@ -513,6 +513,24 @@ fn measure_dashboard_pass0() {
     measure("dashboard Pass 0", "element", || {
         for _ in 0..MEASURED_DASHBOARD_FRAMES {
             solver.capture_and_validate_pass0(&arena).unwrap();
+        }
+        MEASURED_DASHBOARD_FRAMES * elements
+    });
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_pass0_and_conversion_to_1250() {
+    let mut instance = load_guest("dashboard");
+    render_guest(&mut instance);
+    let arena = instance.view();
+    let mut frame = CapturedFrame::default();
+    frame.capture_and_validate_pass0(&arena).unwrap();
+    let elements = frame.elements().len() as u64;
+    measure("dashboard Pass 0 and conversion to 1250", "element", || {
+        for _ in 0..MEASURED_DASHBOARD_FRAMES {
+            frame.capture_and_validate_pass0(&arena).unwrap();
+            frame.convert_to_scale(1250);
         }
         MEASURED_DASHBOARD_FRAMES * elements
     });

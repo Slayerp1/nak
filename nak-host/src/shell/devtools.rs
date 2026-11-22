@@ -4,8 +4,8 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use super::tab::Tab;
-use super::ui::write_overlay_at;
-use crate::layout::{ClipRect, LayoutSolver};
+use super::ui::write_box_at;
+use crate::layout::{ClipRect, LayoutSolver, to_logical_offset, to_logical_size};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::RenderFuel;
 use crate::view::{FrameTimings, View};
@@ -313,25 +313,19 @@ pub(super) fn write_inspector_boxes(
     let theme = ui.theme;
     let solver = view.get_solver();
     let rect = solver.get_node_rect(element_index);
-    let [top, right, bottom, left] = solver.elements()[element_index].padding.map(i32::from);
     let outer = ClipRect {
         min_x: rect.x,
         min_y: rect.y,
         max_x: rect.x.saturating_add(rect.w.max(0)),
         max_y: rect.y.saturating_add(rect.h.max(0)),
     };
-    let content = ClipRect {
-        min_x: outer.min_x.saturating_add(left),
-        min_y: outer.min_y.saturating_add(top),
-        max_x: outer.max_x.saturating_sub(right),
-        max_y: outer.max_y.saturating_sub(bottom),
-    };
+    let content = solver.calculate_content_rect(element_index);
     let padding_fill = Style::new().bg(with_alpha(theme.warning, INSPECTOR_PADDING_ALPHA));
-    write_inspector_box(ui, pane.intersect(outer), padding_fill);
+    write_box_at(ui, pane.intersect(outer), padding_fill);
     let content_fill = Style::new().bg(with_alpha(theme.primary, INSPECTOR_CONTENT_ALPHA));
-    write_inspector_box(ui, pane.intersect(content), content_fill);
+    write_box_at(ui, pane.intersect(content), content_fill);
     let clip_border = Style::new().border(theme.danger, 1);
-    write_inspector_box(
+    write_box_at(
         ui,
         pane.intersect(solver.get_node_clip(element_index)),
         clip_border,
@@ -482,9 +476,11 @@ fn write_elements_rows(
         write_row(ui, "element", "none, point at a pane");
         return;
     };
-    let solver = tab.views[inspected.view_index].get_solver();
+    let view = &tab.views[inspected.view_index];
+    let solver = view.get_solver();
     let element = solver.elements()[inspected.element_index];
     let rect = solver.get_node_rect(inspected.element_index);
+    let scale_permille = view.scale_permille();
     write_row(
         ui,
         "element",
@@ -498,11 +494,13 @@ fn write_elements_rows(
     } else {
         write_row(ui, "parent", element.parent_idx);
     }
-    write_row(
-        ui,
-        "rect",
-        format_args!("x {}, y {}, w {}, h {}", rect.x, rect.y, rect.w, rect.h),
-    );
+    let pane = solver.get_solved_view_rect();
+    let [x, y] = [rect.x - pane.min_x, rect.y - pane.min_y]
+        .map(|px| to_logical_offset(px.into(), scale_permille));
+    let [w, h] = [rect.w, rect.h].map(|px| to_logical_size(px.into(), scale_permille));
+    write_row(ui, "rect", format_args!("x {x}, y {y}, w {w}, h {h}"));
+    let percent = f64::from(scale_permille) / 10.0;
+    write_row(ui, "scale", format_args!("{percent} %"));
     write_row(ui, "flags", &format_layout_flags(element.layout_flags));
     let [top, right, bottom, left] = element.padding;
     write_row(ui, "padding", format_args!("{top} {right} {bottom} {left}"));
@@ -740,16 +738,6 @@ fn format_hex(bytes: &[u8]) -> String {
     hex
 }
 
-fn write_inspector_box(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, style: Style) {
-    if rect.is_empty() {
-        return;
-    }
-    write_overlay_at(ui, rect.min_x, rect.min_y, |ui| {
-        let size = style.w(rect.get_width()).h(rect.get_height());
-        ui.element(size);
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -760,7 +748,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::fetch::{LoadError, LoadTimings, RemoteAddress};
-    use crate::sandbox::test_support::counted_loop_image;
+    use crate::layout::NodeRect;
+    use crate::sandbox::test_support::{build_static_frame_image, counted_loop_image};
     use crate::sandbox::{
         MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak,
     };
@@ -993,6 +982,78 @@ mod tests {
                 "window {window_w}"
             );
         }
+    }
+
+    // Catches a content box that takes the logical padding of an element off its device rect, boxes of the inspector that the
+    // conversion scales again at 1250, and a rect row in device pixels beside the logical padding of the same element.
+    #[test]
+    fn the_inspector_at_1250_covers_the_device_boxes_of_an_element_and_its_rect_row_reads_logical_pixels_from_its_pane()
+     {
+        let root = UiElement {
+            parent_idx: u32::MAX,
+            ..UiElement::default()
+        };
+        let card = UiElement {
+            parent_idx: 0,
+            width: 200,
+            height: 40,
+            padding: [8; 4],
+            ..UiElement::default()
+        };
+        let image = build_static_frame_image(&[root, card], "");
+        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+        let address = GuestAddress::File(PathBuf::from("card.nak"));
+        let mut tab = Tab::new(0, View::new(address, image, instance, None, 0.0, None));
+        let pane = ClipRect::from_viewport(801, 38, 500, 400);
+        let mut fonts = HostFonts::new();
+        let scaled = FrameContext {
+            scale_permille: 1250,
+            ..FrameContext::default()
+        };
+        tab.views[0].set_scale(1250);
+        tab.views[0].render(scaled, &mut FrameTimings::default());
+        tab.views[0].solve(pane, -1, -1, &mut fonts, &mut []);
+        let solver = tab.views[0].get_solver();
+        let to_clip = |rect: NodeRect| ClipRect::from_viewport(rect.x, rect.y, rect.w, rect.h);
+        let card_box = to_clip(solver.get_node_rect(1));
+        let content = solver.calculate_content_rect(1);
+        assert_eq!(
+            [
+                content.min_x - card_box.min_x,
+                card_box.max_x - content.max_x
+            ],
+            [10, 10]
+        );
+
+        let mut boxes = LayoutSolver::new();
+        boxes.set_scale(1250);
+        let mut ui = boxes.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            write_inspector_boxes(ui, &tab.views[0], 1, pane);
+        });
+        let window = ClipRect::from_viewport(0, 0, 1400, 600);
+        boxes.solve(window, 0, -1, -1, 0, None, None, &mut fonts, &mut []);
+        let clip = solver.get_node_clip(1).intersect(pane);
+        let painted = [2, 4, 6].map(|index| to_clip(boxes.get_node_rect(index)));
+        assert_eq!(painted, [card_box, content, clip]);
+
+        let inspected = InspectedElement {
+            serial: 0,
+            view_index: 0,
+            element_index: 1,
+        };
+        let mut rows = LayoutSolver::new();
+        let mut ui = rows.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            write_elements_rows(ui, &tab, Some(inspected));
+        });
+        let texts: Vec<&str> = (0..rows.elements().len())
+            .map(|index| rows.frame_text(index))
+            .collect();
+        let read_row = |key: &str| texts[texts.iter().position(|&text| text == key).unwrap() + 1];
+        assert_eq!(read_row("rect"), "x 0, y 0, w 200, h 40");
+        assert_eq!(read_row("scale"), "125 %");
+        assert_eq!(read_row("padding"), "8 8 8 8");
     }
 
     fn build_window_timings(

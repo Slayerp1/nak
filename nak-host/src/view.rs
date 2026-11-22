@@ -24,7 +24,8 @@ use crate::input_region::{
 };
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult,
-    LayoutSolver, TextSelection, capture_hidden_output, to_device_size,
+    LayoutSolver, TextSelection, capture_hidden_output, rescale_device_px, resolve_scale_permille,
+    to_device_size,
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
@@ -513,8 +514,21 @@ impl View {
         self.solver.scale_permille()
     }
 
+    /// Moves the View to `scale_permille` with its glides ended, and with its scroll, its content and the scroll of its text
+    /// input at the same place in the device pixels of the new scale.
     pub fn set_scale(&mut self, scale_permille: u16) {
-        self.solver.set_scale(scale_permille);
+        let from = self.scale_permille();
+        let to = resolve_scale_permille(scale_permille);
+        if to == from {
+            return;
+        }
+        self.finish_glides();
+        self.input.scroll_y = rescale_device_px(self.input.scroll_y, from, to);
+        self.content_h = rescale_device_px(self.content_h, from, to);
+        if let Some(field) = &mut self.input.field_edit {
+            field.edit.rescale(from, to);
+        }
+        self.solver.set_scale(to);
     }
 
     /// Whether a running guest has not seen the element with the focus yet, or an edit or an Enter of a field.

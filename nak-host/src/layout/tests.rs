@@ -5818,6 +5818,59 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
     }
 }
 
+// Catches a box of the Host in device pixels whose size, offset, hover paint or bounds the conversion scales, and a record it
+// shares with a box in logical pixels that converts for both of them or for neither.
+#[test]
+fn a_device_box_of_the_host_keeps_what_it_wrote_beside_a_logical_box_that_shares_its_record() {
+    let shared = Style::new().w(40).h(20).max_w(32).bg(PAINT_REST_BG);
+    let lit = Paint::new().border(PAINT_BORDER, 4).radius(8);
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), |ui| {
+        ui.container(Style::new().h(100), |ui| {
+            ui.device_px_container(shared.hover(lit).id(CARD), |_| {});
+        });
+        ui.container(Style::new().h(100), |ui| {
+            ui.container(shared.hover(lit).id(ROW), |_| {});
+        });
+        ui.container(Style::new().expand_w().h(100), |ui| {
+            let moved = Style::new().overlay().offset(8, 4).w(10).h(10);
+            let moved = moved.bg(PAINT_REST_BG).id(PICTURE);
+            ui.device_px_container(moved.hover(lit), |_| {});
+        });
+    });
+    let elements = solver.elements();
+    assert_eq!(elements[2].ext_idx, elements[4].ext_idx);
+    solver.set_scale(1250);
+    for (index, rect, painted) in [
+        (2, [0, 0, 32, 20], [4.0, 8.0]),
+        (4, [0, 125, 40, 25], [5.0, 10.0]),
+        (6, [8, 254, 10, 10], [4.0, 8.0]),
+    ] {
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let solved = solver.solve(
+            ClipRect::from_viewport(0, 0, 400, 300),
+            0,
+            rect[0] + 1,
+            rect[1] + 1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut prims,
+        );
+        let solved_rect = solver.get_node_rect(index);
+        let read = [solved_rect.x, solved_rect.y, solved_rect.w, solved_rect.h];
+        assert_eq!(read, rect, "element {index}");
+        let lit_box = find_box(&prims[..solved.emitted_primitives], solved_rect);
+        assert_eq!(
+            [lit_box.border_width, lit_box.radius],
+            painted,
+            "element {index}"
+        );
+    }
+}
+
 // Catches a caret, a preedit line or a focus ring that keeps its width at every scale, and a field that leaves out its caret.
 #[test]
 fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {

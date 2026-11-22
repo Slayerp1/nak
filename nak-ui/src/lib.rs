@@ -467,6 +467,25 @@ impl<S: ElementSink> Ui<S> {
         self.text(style, text)
     }
 
+    /// Writes a container like `container` whose lengths, offset and paint are device pixels the Host took from a box it
+    /// solved, which the Host draws as written at every scale. The elements `children` writes are logical pixels.
+    pub fn device_px_container(
+        &mut self,
+        style: impl IntoStyle,
+        children: impl FnOnce(&mut Self),
+    ) -> Response
+    where
+        S: HostSink,
+    {
+        let index = self.count;
+        self.container(style, |ui| {
+            if ui.count > index {
+                ui.sink.mark_device_px_element(index);
+            }
+            children(ui);
+        })
+    }
+
     /// Writes a small rounded label in the color of `tone` over a faint fill of that color.
     /// A badge has no id and takes no press. A badge that does is `ui.text(ui.style_badge(tone).id(id), label)`.
     pub fn badge(&mut self, label: impl TextSource, tone: Tone) {
@@ -1149,8 +1168,12 @@ pub trait TextInputBuffer {
     fn apply_splice(&mut self, splice: &TextSplice, inserted: &str);
 }
 
-/// Implemented by the Host's own sink, whose text inputs hold their text in the frame.
-pub trait HostSink: ElementSink {}
+/// Implemented by the Host's own sink, whose text inputs hold their text in the frame and whose boxes can take their
+/// lengths from a box the Host solved in device pixels.
+pub trait HostSink: ElementSink {
+    /// Takes the element `index`, written last, as a box whose lengths, offset and paint are device pixels.
+    fn mark_device_px_element(&mut self, index: u32);
+}
 
 /// What `Ui::text` shows. It is implemented for a reference to anything that is `AsRef<str>`, for `char`, `u32` and `i32`, for the `fmt::Arguments` of `format_args!`, and for tuples of two to four parts that are each a `&str`, a `char`, a `u32` or an `i32`.
 pub trait TextSource {

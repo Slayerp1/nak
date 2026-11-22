@@ -41,6 +41,8 @@ use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_e
 pub(crate) const OVERLAY: u32 = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
 pub(crate) const TEXT_INPUT_LEAF: u32 = LEAF_TEXT_INPUT << LEAF_KIND_SHIFT;
 pub(crate) const PIXELS_LEAF: u32 = LEAF_PIXELS << LEAF_KIND_SHIFT;
+pub(crate) const MIN_SCALE_PERMILLE: u16 = 250;
+pub(crate) const MAX_SCALE_PERMILLE: u16 = 10_000;
 /// The bits of `font_size` that pick the face of a text, which the glyphs and the metrics of a size are kept by.
 pub(crate) const FONT_FACE_BITS: u16 = FONT_BOLD | FONT_ITALIC | FONT_MONO;
 const FONT_DECORATION_BITS: u16 = FONT_UNDERLINE | FONT_STRIKETHROUGH;
@@ -518,27 +520,29 @@ pub struct CacheAlignedElement(pub UiElement);
 
 /// One frame as Pass 0 or the host sink wrote it. Its elements and the sizing blocks of its ext table are in the device
 /// pixels of its scale, and away from `DEFAULT_SCALE_PERMILLE` `logical_elements` and `logical_ext_words` hold them as the
-/// guest wrote them.
+/// guest wrote them. The elements of `device_px_elements`, in the order the host sink wrote them, keep at every scale the
+/// device pixels it wrote, and a frame of a guest has none.
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct CapturedFrame {
-    elements          : Vec<CacheAlignedElement>,
-    logical_elements  : Vec<CacheAlignedElement>,
-    scale_permille    : u16,
-    snap_text_offsets : Vec<u32>,
-    text_scratch      : String,
-    rgba_scratch      : Vec<u8>,
-    text_inputs       : Vec<TextInput>,
-    ext_words         : Vec<u32>,
-    logical_ext_words : Vec<u32>,
-    watched           : Vec<u32>,
-    title             : String,
-    frame_bytes_used  : u32,
-    output_flags      : u32,
-    redraw_at_us      : u64,
-    wake_at_us        : u64,
-    requested_focus   : u64,
-    aligns_baselines  : bool,
+    elements           : Vec<CacheAlignedElement>,
+    logical_elements   : Vec<CacheAlignedElement>,
+    scale_permille     : u16,
+    snap_text_offsets  : Vec<u32>,
+    text_scratch       : String,
+    rgba_scratch       : Vec<u8>,
+    text_inputs        : Vec<TextInput>,
+    ext_words          : Vec<u32>,
+    logical_ext_words  : Vec<u32>,
+    device_px_elements : Vec<u32>,
+    watched            : Vec<u32>,
+    title              : String,
+    frame_bytes_used   : u32,
+    output_flags       : u32,
+    redraw_at_us       : u64,
+    wake_at_us         : u64,
+    requested_focus    : u64,
+    aligns_baselines   : bool,
 }
 
 impl CapturedFrame {
@@ -582,6 +586,7 @@ impl CapturedFrame {
                 logical_elements,
                 ext_words,
                 logical_ext_words,
+                device_px_elements,
                 ..
             } = self;
             ext_words.clone_from(logical_ext_words);
@@ -609,6 +614,18 @@ impl CapturedFrame {
                     ext_words[mask_at] = logical_ext_words[mask_at];
                 }
             }
+            // A box in device pixels reads its bounds from a copy of its record, because the host sink can share a
+            // record with an element in logical pixels whose bounds the loop above converted
+            for &index in device_px_elements.iter() {
+                let mut elem = logical_elements[index as usize];
+                if (elem.0.layout_flags & LAYOUT_HOST_SIZED) != 0 {
+                    let start = elem.0.ext_idx as usize - 1;
+                    let end = start + count_ext_record_words(logical_ext_words[start]);
+                    elem.0.ext_idx = ext_words.len() as u32 + 1;
+                    ext_words.extend_from_slice(&logical_ext_words[start..end]);
+                }
+                elements[index as usize] = elem;
+            }
         }
         self.scale_permille = scale_permille;
     }
@@ -632,6 +649,7 @@ impl CapturedFrame {
         self.elements.clear();
         self.logical_elements.clear();
         self.logical_ext_words.clear();
+        self.device_px_elements.clear();
         self.scale_permille = DEFAULT_SCALE_PERMILLE;
         self.snap_text_offsets.clear();
         self.text_scratch.clear();
@@ -657,6 +675,7 @@ impl CapturedFrame {
         self.scale_permille = DEFAULT_SCALE_PERMILLE;
         self.logical_elements.clear();
         self.logical_ext_words.clear();
+        self.device_px_elements.clear();
         self.text_inputs.clear();
         let ctx = arena.read_frame_context();
         check_frame_output(&ctx)?;
@@ -868,6 +887,18 @@ impl CapturedFrame {
             &self.ext_words
         } else {
             &self.logical_ext_words
+        }
+    }
+
+    fn find_block_scale(&self, index: usize) -> u16 {
+        if self
+            .device_px_elements
+            .binary_search(&(index as u32))
+            .is_ok()
+        {
+            DEFAULT_SCALE_PERMILLE
+        } else {
+            self.scale_permille()
         }
     }
 }
@@ -1516,6 +1547,24 @@ impl LayoutSolver {
             w: scratch.w,
             h: scratch.h,
         }
+    }
+
+    /// The box of the element `index` inside its padding in the last solve, in device pixels.
+    pub fn calculate_content_rect(&self, index: usize) -> ClipRect {
+        let NodeRect { x, y, w, h } = self.get_node_rect(index);
+        let [top, right, bottom, left] = self.frame.elements()[index].padding.map(i32::from);
+        ClipRect {
+            min_x: x.saturating_add(left),
+            min_y: y.saturating_add(top),
+            max_x: x.saturating_add(w.max(0)).saturating_sub(right),
+            max_y: y.saturating_add(h.max(0)).saturating_sub(bottom),
+        }
+    }
+
+    /// The View rect of the last solve, whose origin the node rects of that solve start from.
+    pub fn get_solved_view_rect(&self) -> ClipRect {
+        self.place_key
+            .map_or_else(ClipRect::default, |placed| placed.view_rect)
     }
 
     /// The scroll in pixels the last solve gave the text input with focus, which the Host keeps for the next one.
@@ -3446,7 +3495,7 @@ impl LayoutSolver {
         let parent_node = &self.scratch[parent];
         let inner = [parent_node.inner_w, parent_node.inner_h];
         let permille_bits = [EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE];
-        let scale_permille = i64::from(self.frame.scale_permille());
+        let scale_permille = i64::from(self.frame.find_block_scale(index));
         let mut moved = position;
         for axis in 0..2 {
             let offset = i64::from(ext_words[block + axis] as i32);
@@ -3543,7 +3592,7 @@ impl LayoutSolver {
             self.is_hot_pressable = true;
         }
         let has_hover = (mask & EXT_HOVER_PAINT) != 0;
-        let scale_permille = self.frame.scale_permille();
+        let scale_permille = self.frame.find_block_scale(index);
         if has_hover {
             let fields = mask >> EXT_HOVER_FIELDS_SHIFT;
             paint_fields(elem, fields, &record[1..], scale_permille);
@@ -3810,11 +3859,24 @@ impl ElementSink for &mut LayoutSolver {
     }
 }
 
-impl HostSink for &mut LayoutSolver {}
+impl HostSink for &mut LayoutSolver {
+    fn mark_device_px_element(&mut self, index: u32) {
+        self.frame.device_px_elements.push(index);
+    }
+}
 
 pub fn measure_text_width(metrics: &mut impl FontMetrics, text: &str, font_size: u16) -> i32 {
     let size = metrics.find_size(resolve_font_size(font_size));
     measure_unwrapped_text(size, text, true).w
+}
+
+/// The font size a solve at `scale_permille` draws `font_size` at, with the default size for a size of 0 and the bits of
+/// its face and its lines kept.
+#[inline(always)]
+pub fn to_device_font_size(font_size: u16, scale_permille: u16) -> u16 {
+    let font_px = resolve_font_size(font_size) & FONT_PX_MASK;
+    let font_px = to_device_px(font_px.into(), scale_permille).clamp(1, FONT_PX_MASK.into()) as u16;
+    (font_size & !FONT_PX_MASK) | font_px
 }
 
 /// The face and the size a solve draws `font_size` at, with the default size for a size of 0. The underline and the
@@ -3851,6 +3913,13 @@ pub const fn to_device_size(px: u32, scale_permille: u16) -> u32 {
     }
 }
 
+/// The device pixels at `to_permille` of `device_px` at `from_permille`, rounded to the nearest, so a scroll taken back and
+/// forth between two scales stays where it was.
+pub fn rescale_device_px(device_px: i32, from_permille: u16, to_permille: u16) -> i32 {
+    let [from, to] = [from_permille, to_permille].map(i64::from);
+    clamp_to_i32((i64::from(device_px) * to + from / 2).div_euclid(from))
+}
+
 /// The largest logical size whose device pixels fit in `device_px`, and 0 for a device size of 0. A box of this size fits
 /// the device size and fills it whenever a logical size converts to it exactly.
 pub fn to_logical_size(device_px: i64, scale_permille: u16) -> i64 {
@@ -3878,8 +3947,6 @@ fn scale_element(elem: &UiElement, scale_permille: u16) -> UiElement {
     let to_length = |px: u16| to_device_px(px.into(), scale_permille).min(u16::MAX.into()) as u16;
     let to_size = |px: u16| to_device_size(px.into(), scale_permille).min(u16::MAX.into()) as u16;
     let to_line = |px: u8| to_device_size(px.into(), scale_permille).min(u8::MAX.into()) as u8;
-    let font_px = resolve_font_size(elem.font_size) & FONT_PX_MASK;
-    let font_px = to_device_px(font_px.into(), scale_permille).clamp(1, FONT_PX_MASK.into()) as u16;
     let width = if (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0 {
         elem.width
     } else {
@@ -3889,7 +3956,7 @@ fn scale_element(elem: &UiElement, scale_permille: u16) -> UiElement {
         width,
         height: to_size(elem.height),
         padding: elem.padding.map(to_length),
-        font_size: (elem.font_size & !FONT_PX_MASK) | font_px,
+        font_size: to_device_font_size(elem.font_size, scale_permille),
         gap: to_length(elem.gap),
         corner_radius: to_length(elem.corner_radius),
         border_width: to_line(elem.border_width),

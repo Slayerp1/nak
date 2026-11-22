@@ -2,7 +2,7 @@
 
 use std::mem;
 
-use crate::layout::ClipRect;
+use crate::layout::{ClipRect, to_device_px};
 use crate::pages::HostPage;
 use crate::text_edit::TextEdit;
 use crate::view::View;
@@ -154,8 +154,15 @@ impl Tab {
         }
     }
 
-    pub(super) fn move_divider(&mut self, slot: usize, area: ClipRect, pointer: [i32; 2]) -> bool {
+    pub(super) fn move_divider(
+        &mut self,
+        slot: usize,
+        area: ClipRect,
+        pointer: [i32; 2],
+        scale_permille: u16,
+    ) -> bool {
         let [pointer_x, pointer_y] = pointer;
+        let min_pane_px = to_device_px(MIN_PANE_PX as u32, scale_permille) as i32;
         let span_x = [area.min_x, area.max_x];
         let span_y = [area.min_y, area.max_y];
         let [cut_0, cut_1] = self.calculate_column_cuts(area);
@@ -163,25 +170,30 @@ impl Tab {
         let (target, divider) = match slot {
             0 if is_three_columns => (
                 &mut self.three_col_dividers[0],
-                calculate_divider(span_x, [area.min_x, cut_1], pointer_x),
+                calculate_divider(span_x, [area.min_x, cut_1], pointer_x, min_pane_px),
             ),
             0 => (
                 &mut self.dividers[0],
-                calculate_divider(span_x, span_x, pointer_x),
+                calculate_divider(span_x, span_x, pointer_x, min_pane_px),
             ),
             1 => (
                 &mut self.dividers[1],
-                calculate_divider(span_y, span_y, pointer_y),
+                calculate_divider(span_y, span_y, pointer_y, min_pane_px),
             ),
             _ => (
                 &mut self.three_col_dividers[1],
-                calculate_divider(span_x, [cut_0, area.max_x], pointer_x),
+                calculate_divider(span_x, [cut_0, area.max_x], pointer_x, min_pane_px),
             ),
         };
         divider.is_some_and(|divider| mem::replace(target, divider) != divider)
     }
 
-    pub(super) fn step_divider(&mut self, area: ClipRect, direction: [i32; 2]) -> bool {
+    pub(super) fn step_divider(
+        &mut self,
+        area: ClipRect,
+        direction: [i32; 2],
+        scale_permille: u16,
+    ) -> bool {
         let [direction_x, direction_y] = direction;
         let slot = if direction_y != 0 {
             1
@@ -199,7 +211,7 @@ impl Tab {
             line.min_x + direction_x * step_x,
             line.min_y + direction_y * step_y,
         ];
-        self.move_divider(slot, area, target)
+        self.move_divider(slot, area, target, scale_permille)
     }
 
     pub(super) fn reset_dividers(&mut self) -> bool {
@@ -265,14 +277,20 @@ fn calculate_cut(start: i32, end: i32, divider: u16) -> i32 {
     start + (i64::from((end - start).max(0)) * i64::from(divider) / DIVIDER_SCALE) as i32
 }
 
-// @INVARIANT The fraction rounds up because calculate_cut floors, so the cut lands on the pointer and a clamped pane keeps MIN_PANE_PX
-fn calculate_divider(span: [i32; 2], room: [i32; 2], position: i32) -> Option<u16> {
+// @INVARIANT The fraction rounds up because calculate_cut floors, so the cut lands on the pointer and a clamped pane keeps
+// min_pane_px
+fn calculate_divider(
+    span: [i32; 2],
+    room: [i32; 2],
+    position: i32,
+    min_pane_px: i32,
+) -> Option<u16> {
     let [start, end] = span;
     let [low, high] = room;
-    if high - low < 2 * MIN_PANE_PX {
+    if high - low < 2 * min_pane_px {
         return None;
     }
-    let offset = i64::from(position.clamp(low + MIN_PANE_PX, high - MIN_PANE_PX) - start);
+    let offset = i64::from(position.clamp(low + min_pane_px, high - min_pane_px) - start);
     let length = i64::from(end - start);
     Some(((offset * DIVIDER_SCALE + length - 1) / length) as u16)
 }
@@ -288,6 +306,7 @@ fn split_y(rect: ClipRect, y: i32) -> [ClipRect; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nak_abi::DEFAULT_SCALE_PERMILLE;
 
     // Catches panes that overlap, leave a gap or spill past the body below the 36 px bar for any count of Views and any layout of three, and a divider that runs over a pane, stops short of a pane edge or meets the other in a cross outside the grid.
     #[test]
@@ -355,14 +374,14 @@ mod tests {
         };
         let step_right = |tab: &mut Tab| {
             for _ in 0..20 {
-                tab.step_divider(body, [1, 0]);
+                tab.step_divider(body, [1, 0], DEFAULT_SCALE_PERMILLE);
             }
         };
         let centered = tab.calculate_pane_rects(body);
 
-        tab.move_divider(0, body, [body.min_x, 0]);
+        tab.move_divider(0, body, [body.min_x, 0], DEFAULT_SCALE_PERMILLE);
         assert_eq!(read_widths(&tab)[0], MIN_PANE_PX);
-        tab.move_divider(2, body, [body.min_x, 0]);
+        tab.move_divider(2, body, [body.min_x, 0], DEFAULT_SCALE_PERMILLE);
         assert_eq!(read_widths(&tab)[..2], [MIN_PANE_PX; 2]);
         tab.active_view = 2;
         step_right(&mut tab);

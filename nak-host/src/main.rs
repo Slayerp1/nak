@@ -42,6 +42,7 @@ use winit::event_loop::EventLoop;
 use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, find_data_dir};
 use crate::fetch::WakeProxy;
 use crate::frame_log::format_frame_log;
+use crate::layout::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE};
 use crate::os::startup::StartupTimer;
 use crate::pages::HostPage;
 use crate::renderer::{RendererError, VulkanBase};
@@ -68,8 +69,6 @@ const PRESENT_MODES: &str = "fifo, mailbox or immediate";
 const ENGINES: &str = "jit or interpreter";
 const PAGE_SIZES: &str = "a size like 1280x800";
 const SCALES: &str = "a factor from 0.25 to 10, like 1.25";
-const MIN_SCALE_PERMILLE: f64 = 250.0;
-const MAX_SCALE_PERMILLE: f64 = 10_000.0;
 const WINDOW_FLAGS: [FlagId; 4] = [
     FlagId::Present,
     FlagId::FrameLog,
@@ -82,7 +81,7 @@ const FLAGS: [Flag; 14] = [
     Flag { id: FlagId::Help,           name: "--help",            short_name: Some("-h"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print this help" },
     Flag { id: FlagId::Screenshot,     name: "--screenshot",      short_name: None,       placeholder: Some("<png>"),    section: "OPTIONS",     is_experimental: false, description: "write the first frame to <png>, then exit" },
     Flag { id: FlagId::Size,           name: "--size",            short_name: None,       placeholder: Some("<W>x<H>"),  section: "OPTIONS",     is_experimental: false, description: "the page size of --screenshot, 1280x800 by default" },
-    Flag { id: FlagId::Scale,          name: "--scale",           short_name: None,       placeholder: Some("<factor>"), section: "OPTIONS",     is_experimental: false, description: "the display scale of --screenshot, 1 by default" },
+    Flag { id: FlagId::Scale,          name: "--scale",           short_name: None,       placeholder: Some("<factor>"), section: "OPTIONS",     is_experimental: false, description: "the display scale, the system's (1 for --screenshot)" },
     Flag { id: FlagId::Version,        name: "--version",         short_name: Some("-V"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print the version" },
     Flag { id: FlagId::Register,       name: "--register",        short_name: None,       placeholder: None,             section: "SYSTEM",      is_experimental: false, description: "open .nak files and nak:// links with this nak" },
     Flag { id: FlagId::Unregister,     name: "--unregister",      short_name: None,       placeholder: None,             section: "SYSTEM",      is_experimental: false, description: "undo --register" },
@@ -193,6 +192,7 @@ fn run(
         options.present_mode,
         options.measure_startup,
         options.measure_resize,
+        options.scale_permille,
     );
     let ran = event_loop.run_app(&mut app);
     let written = options
@@ -462,9 +462,9 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, UsageError> {
 
 fn find_screenshot_conflict(given_flags: &[FlagId]) -> Option<UsageError> {
     if !given_flags.contains(&FlagId::Screenshot) {
-        let screenshot_flag = FLAGS.iter().find(|flag| {
-            matches!(flag.id, FlagId::Size | FlagId::Scale) && given_flags.contains(&flag.id)
-        })?;
+        let screenshot_flag = FLAGS
+            .iter()
+            .find(|flag| flag.id == FlagId::Size && given_flags.contains(&flag.id))?;
         return Some(UsageError::WithoutScreenshot(screenshot_flag.name));
     }
     let window_flag = FLAGS
@@ -559,7 +559,10 @@ fn apply_flag(
             let permille = (value.to_str())
                 .and_then(|text| text.parse::<f64>().ok())
                 .map(|factor| (factor * f64::from(DEFAULT_SCALE_PERMILLE)).round())
-                .filter(|permille| (MIN_SCALE_PERMILLE..=MAX_SCALE_PERMILLE).contains(permille));
+                .filter(|permille| {
+                    let [least, most] = [MIN_SCALE_PERMILLE, MAX_SCALE_PERMILLE].map(f64::from);
+                    (least..=most).contains(permille)
+                });
             let Some(permille) = permille else {
                 return Err(UsageError::InvalidValue {
                     name_of_flag: flag.name,
@@ -851,10 +854,10 @@ mod tests {
     }
 
     // Catches a scale the parser takes outside 0.25 to 10 or from text that is no number, a factor that loses its
-    // thousandths, a scale that a run with a window drops without a word, an image whose size rounds down, a side past
-    // u16 that wraps, and an image with a side of 0 pixels
+    // thousandths, a scale that a run with a window refuses, an image whose size rounds down, a side past u16 that wraps,
+    // and an image with a side of 0 pixels
     #[test]
-    fn a_screenshot_takes_a_display_scale_from_a_quarter_to_ten() {
+    fn a_window_and_a_screenshot_take_a_display_scale_from_a_quarter_to_ten() {
         for (factor, permille) in [
             ("1.25", 1250),
             ("0.25", 250),
@@ -876,10 +879,8 @@ mod tests {
                 "{factor}"
             );
         }
-        assert!(matches!(
-            parse(&["--scale", "1.25", "hello.nak"]),
-            Err(UsageError::WithoutScreenshot("--scale"))
-        ));
+        let options = expect_options(&["--scale", "1.25", "hello.nak"]);
+        assert_eq!(options.scale_permille, Some(1250));
         let to_device = |[width, height]: [u16; 2], scale_permille| {
             let device = PageSize { width, height }.to_device(scale_permille);
             device.map(|size| [size.width, size.height])

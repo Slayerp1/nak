@@ -9,14 +9,14 @@ use std::time::Instant;
 
 use ash::vk;
 use winit::application::ApplicationHandler;
-use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{CursorGrabMode, CursorIcon, Theme, Window, WindowId};
 
 use crate::frame_log::FrameRecord;
-use crate::layout::ClipRect;
+use crate::layout::{ClipRect, MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE, to_device_px};
 use crate::os::desktop;
 use crate::os::environment::read_environment;
 use crate::os::startup::{StartupTimer, print_to_parent_console};
@@ -25,8 +25,9 @@ use crate::renderer::{
 };
 use crate::shell::{BAR_HEIGHT, ImeFocus, MIN_RENDER_DEADLINE, Shell, VIEW_BAKE_BUDGET};
 use crate::view::calculate_elapsed_us;
+use nak_abi::DEFAULT_SCALE_PERMILLE;
 
-const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
+const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(1280, 800);
 const TRANSITION_FRAMES: u64 = 3;
 const DEFAULT_PRESENT_MODE: vk::PresentModeKHR = vk::PresentModeKHR::MAILBOX;
 const DEFAULT_REFRESH_PERIOD: Duration = Duration::from_nanos(16_666_667);
@@ -62,6 +63,7 @@ pub struct App {
     present_mode_is_automatic : bool,
     measure_startup           : bool,
     measure_resize            : bool,
+    fixed_scale_permille      : Option<u16>,
     resize_run                : Option<ResizeRun>,
     cursor                    : CursorIcon,
     is_pointer_locked         : bool,
@@ -85,6 +87,7 @@ impl App {
         present_mode: Option<vk::PresentModeKHR>,
         measure_startup: bool,
         measure_resize: bool,
+        fixed_scale_permille: Option<u16>,
     ) -> Self {
         let mut title = String::new();
         shell.write_window_title(&mut title);
@@ -101,6 +104,7 @@ impl App {
             present_mode_is_automatic: present_mode.is_none(),
             measure_startup,
             measure_resize,
+            fixed_scale_permille,
             resize_run: None,
             cursor: CursorIcon::Default,
             is_pointer_locked: false,
@@ -154,6 +158,19 @@ impl ApplicationHandler for App {
                 self.draw(event_loop, true);
             }
             WindowEvent::ThemeChanged(theme) => self.apply_environment(theme == Theme::Dark),
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                mut inner_size_writer,
+            } => {
+                // winit gives the window the size its old logical size takes at the new scale, so a fixed scale asks for
+                // the size the window still has in this handler
+                if self.fixed_scale_permille.is_some()
+                    && let Some(window) = &self.window
+                {
+                    let _ = inner_size_writer.request_inner_size(window.inner_size());
+                }
+                self.apply_scale_factor(scale_factor);
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let arrived = Instant::now();
                 if self.shell.record_pointer(position) {
@@ -262,6 +279,10 @@ impl App {
         let window = self.create_window(event_loop);
         if let Ok(window) = &window {
             let size = window.inner_size();
+            let scale_permille = self.fixed_scale_permille.unwrap_or_else(|| {
+                calculate_scale_permille(window.scale_factor()).unwrap_or(DEFAULT_SCALE_PERMILLE)
+            });
+            self.shell.set_scale(scale_permille);
             let is_dark = window.theme() == Some(Theme::Dark);
             self.shell.start_environment(read_environment(is_dark));
             if let Ok(handle) = window.window_handle() {
@@ -315,10 +336,17 @@ impl App {
     }
 
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<Arc<Window>, String> {
+        let size: Size = match self.fixed_scale_permille {
+            Some(scale_permille) => {
+                let factor = f64::from(scale_permille) / f64::from(DEFAULT_SCALE_PERMILLE);
+                INITIAL_SIZE.to_physical::<u32>(factor).into()
+            }
+            None => INITIAL_SIZE.into(),
+        };
         let attributes = desktop::add_window_icons(
             Window::default_attributes()
                 .with_title(&self.title)
-                .with_inner_size(INITIAL_SIZE)
+                .with_inner_size(size)
                 .with_visible(false),
         )?;
         let window = event_loop
@@ -501,13 +529,14 @@ impl App {
     }
 
     fn step_resize_run(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> Option<Instant> {
+        let scale_permille = self.shell.scale_permille();
         let run = self.resize_run.as_mut().filter(|_| !event_loop.exiting())?;
         if now >= run.ends_at {
             run.print(self.resizes);
             event_loop.exit();
             return None;
         }
-        let Some(size) = run.find_next_size(now) else {
+        let Some(size) = run.find_next_size(now, scale_permille) else {
             return Some(run.calculate_wake_time());
         };
         let window = self.window.as_ref()?;
@@ -699,6 +728,19 @@ impl App {
         }
     }
 
+    // The scale comes from the event, because Windows writes the new scale of a window before the window takes its
+    // new size, so a scale read from the window in this handler meets the old size
+    fn apply_scale_factor(&mut self, scale_factor: f64) {
+        if self.fixed_scale_permille.is_some() {
+            return;
+        }
+        if let Some(scale_permille) = calculate_scale_permille(scale_factor)
+            && self.shell.set_scale(scale_permille)
+        {
+            self.request_redraw();
+        }
+    }
+
     fn apply_environment(&mut self, is_dark: bool) {
         if self.shell.update_environment(read_environment(is_dark)) {
             self.request_redraw();
@@ -747,10 +789,10 @@ impl ResizeRun {
     }
 
     // @INVARIANT Request 0 is the largest size, asked for at once and held for the settle time, so a script can click the page before the sweep, and request n after it is step n of the sweep
-    fn find_next_size(&self, now: Instant) -> Option<PhysicalSize<u32>> {
+    fn find_next_size(&self, now: Instant, scale_permille: u16) -> Option<PhysicalSize<u32>> {
         let is_due =
             self.awaited_size.is_none() && now < self.ends_at && now >= self.calculate_due_time();
-        is_due.then(|| calculate_resize_size(self.requested_sizes))
+        is_due.then(|| calculate_resize_size(self.requested_sizes, scale_permille))
     }
 
     fn calculate_wake_time(&self) -> Instant {
@@ -798,7 +840,8 @@ impl ResizeRun {
     }
 }
 
-fn calculate_resize_size(step: u32) -> PhysicalSize<u32> {
+// The pages of the sweep keep their device sizes at every scale, under a window bar of the height of the scale
+fn calculate_resize_size(step: u32, scale_permille: u16) -> PhysicalSize<u32> {
     let phase = step % (2 * RESIZE_STEPS_PER_SWEEP);
     let position = phase.min(2 * RESIZE_STEPS_PER_SWEEP - phase);
     let shrink = |largest: u32, smallest: u32| {
@@ -806,8 +849,17 @@ fn calculate_resize_size(step: u32) -> PhysicalSize<u32> {
     };
     PhysicalSize::new(
         shrink(LARGEST_RESIZE_PAGE.width, SMALLEST_RESIZE_PAGE.width),
-        shrink(LARGEST_RESIZE_PAGE.height, SMALLEST_RESIZE_PAGE.height) + u32::from(BAR_HEIGHT),
+        shrink(LARGEST_RESIZE_PAGE.height, SMALLEST_RESIZE_PAGE.height)
+            + to_device_px(BAR_HEIGHT.into(), scale_permille),
     )
+}
+
+fn calculate_scale_permille(scale_factor: f64) -> Option<u16> {
+    let [least, most] = [MIN_SCALE_PERMILLE, MAX_SCALE_PERMILLE].map(f64::from);
+    (scale_factor.is_finite() && scale_factor > 0.0).then(|| {
+        let permille = (scale_factor * f64::from(DEFAULT_SCALE_PERMILLE)).round();
+        permille.clamp(least, most) as u16
+    })
 }
 
 #[cfg(test)]
@@ -826,7 +878,30 @@ mod tests {
             timer: StartupTimer::start(),
         });
         let shell = Shell::new(View::from_page(HostPage::Home));
-        App::new(shell, worker, StartupTimer::start(), None, false, false)
+        App::new(
+            shell,
+            worker,
+            StartupTimer::start(),
+            None,
+            false,
+            false,
+            None,
+        )
+    }
+
+    // Catches a run with --scale that a change of the scale of the OS moves to another scale, and a change of the OS that a
+    // run without the flag leaves at the old scale.
+    #[test]
+    fn a_scale_given_on_the_command_line_holds_against_a_change_of_the_scale_of_the_os() {
+        let mut app = build_app();
+        app.fixed_scale_permille = Some(DEFAULT_SCALE_PERMILLE);
+        app.apply_scale_factor(1.25);
+        assert_eq!(app.shell.scale_permille(), DEFAULT_SCALE_PERMILLE);
+        app.fixed_scale_permille = None;
+        app.apply_scale_factor(1.25);
+        assert_eq!(app.shell.scale_permille(), 1250);
+        app.apply_scale_factor(f64::NAN);
+        assert_eq!(app.shell.scale_permille(), 1250);
     }
 
     // Catches a later event that replaces the one waiting, which hides the wait of the first, and a frame that leaves the input waiting, which charges it to the next frame again.
@@ -843,23 +918,27 @@ mod tests {
         assert_eq!(app.waiting_input.map(|input| input.kind), Some("wheel"));
     }
 
-    // Catches a path that starts, turns or comes back at another size than the sweep of the resize benchmark, a turn that repeats the smallest size, and a step that leaves the sizes of the sweep.
+    // Catches a path that starts, turns or comes back at another size than the sweep of the resize benchmark, a turn that
+    // repeats the smallest size, a step that leaves the sizes of the sweep, and a page cut short by a window bar of the logical
+    // height at a scale.
     #[test]
     fn the_resize_path_turns_at_step_60_and_is_back_at_its_first_size_at_step_120() {
         let bar = u32::from(BAR_HEIGHT);
-        assert_eq!(calculate_resize_size(0), PhysicalSize::new(1280, 800 + bar));
-        assert_eq!(calculate_resize_size(1), PhysicalSize::new(1272, 795 + bar));
-        assert_eq!(calculate_resize_size(60), PhysicalSize::new(800, 500 + bar));
-        assert_eq!(calculate_resize_size(61), calculate_resize_size(59));
-        assert_eq!(calculate_resize_size(120), calculate_resize_size(0));
+        let sweep_size = |step| calculate_resize_size(step, DEFAULT_SCALE_PERMILLE);
+        assert_eq!(sweep_size(0), PhysicalSize::new(1280, 800 + bar));
+        assert_eq!(sweep_size(1), PhysicalSize::new(1272, 795 + bar));
+        assert_eq!(sweep_size(60), PhysicalSize::new(800, 500 + bar));
+        assert_eq!(sweep_size(61), sweep_size(59));
+        assert_eq!(sweep_size(120), sweep_size(0));
         for step in 0..=240 {
-            let size = calculate_resize_size(step);
+            let size = sweep_size(step);
             assert!(
                 (800..=1280).contains(&size.width)
                     && (500 + bar..=800 + bar).contains(&size.height),
                 "step {step} gives {size:?}"
             );
         }
+        assert_eq!(calculate_resize_size(0, 1250), PhysicalSize::new(1280, 845));
     }
 
     // Catches a sweep that starts before the settle time is over, a size asked for before 16 ms have passed or before a frame of the size asked for last was presented, a frame of another size taken for that frame, a refused size that stalls the run, the resizes of the settle time counted as drawn, a wake time that spins, and a size asked for after the run ended.
@@ -868,36 +947,32 @@ mod tests {
      {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
+        let sweep_size = |step| calculate_resize_size(step, DEFAULT_SCALE_PERMILLE);
+        let find_next_size = |run: &ResizeRun, now| run.find_next_size(now, DEFAULT_SCALE_PERMILLE);
         let mut run = ResizeRun::new(start);
-        let settle = run.find_next_size(start);
-        assert_eq!(settle, Some(calculate_resize_size(0)));
+        let settle = find_next_size(&run, start);
+        assert_eq!(settle, Some(sweep_size(0)));
         run.record_request(settle, start, 1);
-        assert_eq!(run.find_next_size(at(40)), None);
+        assert_eq!(find_next_size(&run, at(40)), None);
         assert_eq!(run.calculate_wake_time(), at(23_000));
-        run.record_presented(calculate_resize_size(5));
-        assert_eq!(run.find_next_size(at(40)), None);
-        run.record_presented(calculate_resize_size(0));
-        assert_eq!(run.find_next_size(at(2_999)), None);
+        run.record_presented(sweep_size(5));
+        assert_eq!(find_next_size(&run, at(40)), None);
+        run.record_presented(sweep_size(0));
+        assert_eq!(find_next_size(&run, at(2_999)), None);
         assert_eq!(run.calculate_wake_time(), at(3_000));
-        let first = run.find_next_size(at(3_000));
-        assert_eq!(first, Some(calculate_resize_size(1)));
+        let first = find_next_size(&run, at(3_000));
+        assert_eq!(first, Some(sweep_size(1)));
         run.record_request(first, at(3_000), 4);
-        run.record_presented(calculate_resize_size(1));
-        assert_eq!(run.find_next_size(at(3_015)), None);
+        run.record_presented(sweep_size(1));
+        assert_eq!(find_next_size(&run, at(3_015)), None);
         assert_eq!(run.calculate_wake_time(), at(3_016));
-        assert_eq!(
-            run.find_next_size(at(3_016)),
-            Some(calculate_resize_size(2))
-        );
+        assert_eq!(find_next_size(&run, at(3_016)), Some(sweep_size(2)));
         run.record_request(None, at(3_016), 5);
-        assert_eq!(
-            run.find_next_size(at(3_032)),
-            Some(calculate_resize_size(3))
-        );
+        assert_eq!(find_next_size(&run, at(3_032)), Some(sweep_size(3)));
         assert_eq!(run.resizes_before, Some(4));
-        run.record_request(Some(calculate_resize_size(3)), at(22_990), 5);
-        run.record_presented(calculate_resize_size(3));
+        run.record_request(Some(sweep_size(3)), at(22_990), 5);
+        run.record_presented(sweep_size(3));
         assert_eq!(run.calculate_wake_time(), at(23_000));
-        assert_eq!(run.find_next_size(at(23_000)), None);
+        assert_eq!(find_next_size(&run, at(23_000)), None);
     }
 }

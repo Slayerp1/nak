@@ -23,7 +23,7 @@ use crate::glyphs::HostFonts;
 use crate::input_region::HostEnvironment;
 use crate::layout::{
     ClipRect, FocusedField, FontMetrics, LayoutSolveResult, LayoutSolver, SizeMetrics, TextPos,
-    TextSelection, to_logical_size, to_logical_subpx,
+    TextSelection, to_device_font_size, to_device_px, to_logical_size, to_logical_subpx,
 };
 use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
@@ -43,10 +43,10 @@ use guest_input::{
     Capture, calculate_logical_key, calculate_modifiers, calculate_wheel, find_hid_scancode,
 };
 use nak_abi::{
-    DISABLED_ID, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED,
-    FRAME_INPUT_TEXT_SUBMITTED, FrameContext, GpuPrimitive, POINTER_ACTION_CANCEL,
-    POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_KIND_MOUSE, PointerEvent,
-    SUBPX_PER_UNIT,
+    DEFAULT_SCALE_PERMILLE, DISABLED_ID, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE,
+    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, GpuPrimitive,
+    POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP,
+    POINTER_KIND_MOUSE, PointerEvent, SUBPX_PER_UNIT,
 };
 use nak_ui::{Style, clicked_item, id, item_id};
 use tab::{MAX_VIEWS, Tab};
@@ -244,6 +244,35 @@ impl Shell {
         self.view_bake_budget = budget;
     }
 
+    pub fn scale_permille(&self) -> u16 {
+        self.shell_solver.scale_permille()
+    }
+
+    /// Moves the window and every View to `scale_permille`, and returns whether the scale changed. Every scroll keeps its
+    /// place on the page, and the drag, the clicks of a double click and the glides end with the device pixels they hold.
+    pub fn set_scale(&mut self, scale_permille: u16) -> bool {
+        let from = self.scale_permille();
+        if scale_permille == from {
+            return false;
+        }
+        for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
+            view.set_scale(scale_permille);
+        }
+        let address = match &mut self.mode {
+            Mode::EditingAddress { edit, .. } => Some(edit),
+            _ => None,
+        };
+        let drafts = (self.tabs.iter_mut()).filter_map(|tab| tab.address_draft.as_mut());
+        for edit in drafts.chain(address) {
+            edit.rescale(from, scale_permille);
+        }
+        self.shell_solver.set_scale(scale_permille);
+        self.end_drag();
+        self.clicks = None;
+        self.input.pending_shell_change = true;
+        true
+    }
+
     /// Takes the environment of the user the OS gave at startup, and from then on reads the offset of the local time from
     /// UTC again once a second at most while frames run.
     pub fn start_environment(&mut self, environment: HostEnvironment) {
@@ -413,7 +442,7 @@ impl Shell {
     /// Solves the first frame of the window into primitives of the Host that no frame draws, so its glyphs wait in the
     /// glyph cache and the first draw finds them, with the bytes copied into the atlas by the first frame.
     pub fn bake_opening_glyphs(&mut self, window_w: u32, window_h: u32) {
-        self.body_rect = calculate_body_rect(window_w, window_h);
+        self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
         let mut primitives = vec![GpuPrimitive::default(); RING_SLOT_PRIMITIVES];
         let rects = self.calculate_view_rects();
         for (index, &view_rect) in rects.iter().enumerate().take(self.get_tab().views.len()) {
@@ -488,7 +517,7 @@ impl Shell {
         let window_w = slot.viewport_w;
         let window_h = slot.viewport_h;
         self.input.pending_drop = false;
-        self.body_rect = calculate_body_rect(window_w, window_h);
+        self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
         self.shell_hot_id = self.find_shell_hot_id();
         let rerun_us = if mem::take(&mut self.input.pending_shell_change) {
             self.solve_shell_hit_test(window_w, window_h)
@@ -628,9 +657,10 @@ impl Shell {
                 origin,
                 ..
             }) => {
+                let near_px = self.to_device(MULTI_CLICK_DISTANCE_PX);
                 let is_past_click = self
                     .clicks
-                    .is_none_or(|clicks| !clicks.is_near([mouse_x, mouse_y]));
+                    .is_none_or(|clicks| !clicks.is_near([mouse_x, mouse_y], near_px));
                 if let Mode::Dragging(Drag::Text { has_moved, .. }) = &mut self.mode {
                     *has_moved |= is_past_click;
                 }
@@ -638,8 +668,9 @@ impl Shell {
                 return selected || self.has_auto_scroll_room() || self.has_hover_changed();
             }
             Mode::Dragging(Drag::Autoscroll { origin, .. }) => {
+                let deadzone_px = self.to_device(AUTOSCROLL_DEADZONE_PX);
                 let is_past_deadzone = (origin.iter().zip([mouse_x, mouse_y]))
-                    .any(|(&from, to)| from.abs_diff(to) > AUTOSCROLL_DEADZONE_PX);
+                    .any(|(&from, to)| i32::from(from.abs_diff(to)) > deadzone_px);
                 if let Mode::Dragging(Drag::Autoscroll {
                     moved_past_deadzone,
                     ..
@@ -1022,7 +1053,7 @@ impl Shell {
         self.input.pending_shell_change = true;
         self.release_capture();
         self.revealed_view = None;
-        self.body_rect = calculate_body_rect(window_w, window_h);
+        self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
         let body_rect = self.body_rect;
         let mouse_x = i32::from(self.input.mouse_x);
         let mouse_y = i32::from(self.input.mouse_y);
@@ -1104,8 +1135,13 @@ impl Shell {
         (&mut self.tabs[self.active].views[index], &mut self.fonts)
     }
 
+    fn to_device(&self, px: u16) -> i32 {
+        to_device_px(px.into(), self.scale_permille()) as i32
+    }
+
     fn measure_scroll_line_px(&mut self) -> i32 {
-        self.fonts.metrics.find_size(SCROLL_FONT_PX).line_height()
+        let font_size = to_device_font_size(SCROLL_FONT_PX, self.scale_permille());
+        self.fonts.metrics.find_size(font_size).line_height()
     }
 
     fn get_address_edit(&self) -> Option<&TextEdit> {
@@ -1147,11 +1183,15 @@ impl Shell {
         starts_guest: bool,
     ) -> Option<RenderJob> {
         self.devtools.inspected_element = None;
+        // @INVARIANT Every View that comes into the window sends its opening frame from here, so it takes the scale of the
+        // window before its first frame
+        let scale_permille = self.scale_permille();
+        self.get_view_mut(index).set_scale(scale_permille);
         if self.get_view(index).is_settings_page() {
             self.settings.scan_crash_reports();
             self.settings.refresh_registration();
         }
-        self.body_rect = calculate_body_rect(window_w, window_h);
+        self.body_rect = calculate_body_rect(window_w, window_h, scale_permille);
         let view_rect = self.calculate_view_rects()[index];
         let has_pointer = self.find_pointer_view(self.shell_hot_id) == Some(index);
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
@@ -1604,10 +1644,13 @@ impl Shell {
         f64::from(overshoot) * EDGE_SCROLL_SPEED_PER_PX
     }
 
+    // The curve runs on logical pixels, so a drag of the same length on the screen scrolls the page as fast at every scale
     fn calculate_middle_scroll_speed(&self, origin: [i16; 2]) -> f64 {
+        let scale = f64::from(self.scale_permille()) / f64::from(DEFAULT_SCALE_PERMILLE);
         let distance = i32::from(self.input.mouse_y) - i32::from(origin[1]);
-        let past_deadzone = (distance.abs() - i32::from(AUTOSCROLL_DEADZONE_PX)).max(0);
-        let speed = f64::from(past_deadzone).powf(AUTOSCROLL_EXPONENT) * AUTOSCROLL_SPEED_FACTOR;
+        let past_deadzone = (distance.abs() - self.to_device(AUTOSCROLL_DEADZONE_PX)).max(0);
+        let logical_px = f64::from(past_deadzone) / scale;
+        let speed = logical_px.powf(AUTOSCROLL_EXPONENT) * AUTOSCROLL_SPEED_FACTOR * scale;
         f64::from(distance.signum()) * speed
     }
 
@@ -1668,7 +1711,7 @@ impl Shell {
     fn calculate_edge_scroll_speed(&self, index: usize) -> f64 {
         let rect = self.calculate_view_rects()[index];
         let mouse_y = i32::from(self.input.mouse_y);
-        let belt = i32::from(EDGE_SCROLL_BELT_PX);
+        let belt = self.to_device(EDGE_SCROLL_BELT_PX);
         let below = (mouse_y - (rect.max_y - belt)).max(0);
         let above = (rect.min_y + belt - mouse_y).max(0);
         f64::from(below - above) * EDGE_SCROLL_SPEED_PER_PX
@@ -1815,6 +1858,7 @@ impl Shell {
     }
 
     fn build_shell_ui(&mut self, window_w: u32, clicked_id: u64) {
+        let scale_permille = self.scale_permille();
         let view_rects = self.calculate_view_rects();
         let revealed_view = self.revealed_view;
         let has_settings_warning = self.settings.get_banner().is_some();
@@ -1871,8 +1915,9 @@ impl Shell {
                 window_w,
                 has_capture,
                 has_settings_warning,
+                scale_permille,
             );
-            write_scrollbars(ui, tab, &view_rects, scrolled_view);
+            write_scrollbars(ui, tab, &view_rects, scrolled_view, scale_permille);
             write_cells(
                 ui,
                 tab,
@@ -1881,7 +1926,8 @@ impl Shell {
                 revealed_view,
                 always_shows_address_bar,
             );
-            write_dividers(ui, tab.calculate_dividers(body_rect), highlighted_divider);
+            let dividers = tab.calculate_dividers(body_rect);
+            write_dividers(ui, dividers, highlighted_divider, scale_permille);
             if tab.views.len() > 1 {
                 write_active_border(ui, pane_rects[tab.active_view]);
             }
@@ -1908,7 +1954,7 @@ impl Shell {
                 write_menu(ui, has_settings_warning);
             }
             if let Some(origin) = autoscroll_origin {
-                write_autoscroll_ring(ui, origin);
+                write_autoscroll_ring(ui, origin, scale_permille);
             }
         });
     }
@@ -1995,10 +2041,11 @@ impl Shell {
 
     fn record_click(&mut self, now: Instant) -> TextUnit {
         let position = [self.input.mouse_x, self.input.mouse_y];
+        let near_px = self.to_device(MULTI_CLICK_DISTANCE_PX);
         let unit = match self.clicks {
             Some(clicks)
                 if now.duration_since(clicks.pressed) < MULTI_CLICK_TIME
-                    && clicks.is_near(position) =>
+                    && clicks.is_near(position, near_px) =>
             {
                 match clicks.unit {
                     TextUnit::Char => TextUnit::Word,
@@ -2200,15 +2247,16 @@ impl Shell {
     fn move_divider(&mut self, divider: u64) -> bool {
         let body = self.body_rect;
         let pointer = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let scale_permille = self.scale_permille();
         let tab = self.get_tab_mut();
         if divider == DIVIDER_CROSS {
-            let moved_x = tab.move_divider(0, body, pointer);
-            return tab.move_divider(1, body, pointer) || moved_x;
+            let moved_x = tab.move_divider(0, body, pointer, scale_permille);
+            return tab.move_divider(1, body, pointer, scale_permille) || moved_x;
         }
         DIVIDERS
             .iter()
             .position(|&id| id == divider)
-            .is_some_and(|slot| tab.move_divider(slot, body, pointer))
+            .is_some_and(|slot| tab.move_divider(slot, body, pointer, scale_permille))
     }
 
     fn apply_divider_key(
@@ -2235,7 +2283,11 @@ impl Shell {
         }
         self.divider_stepped_at = Some(now);
         let body = self.body_rect;
-        Some(self.get_tab_mut().step_divider(body, direction))
+        let scale_permille = self.scale_permille();
+        Some(
+            self.get_tab_mut()
+                .step_divider(body, direction, scale_permille),
+        )
     }
 
     fn start_scrollbar_drag(&mut self, view_index: usize, now: Instant) {
@@ -2798,7 +2850,7 @@ impl Shell {
         let mut rects = tab.calculate_pane_rects(self.body_rect);
         for (rect, view) in rects.iter_mut().zip(&tab.views) {
             if is_bar_always_shown(view, always_shows_address_bar) {
-                rect.min_y = (rect.min_y + i32::from(BAR_HEIGHT)).min(rect.max_y);
+                rect.min_y = (rect.min_y + self.to_device(BAR_HEIGHT)).min(rect.max_y);
             }
         }
         rects
@@ -2828,7 +2880,7 @@ impl Shell {
             })?
         } else {
             let index = self.find_pointer_view(self.find_shell_hot_id())?;
-            if mouse_y >= panes[index].min_y + i32::from(REVEAL_ZONE_PX) {
+            if mouse_y >= panes[index].min_y + self.to_device(REVEAL_ZONE_PX) {
                 return None;
             }
             index
@@ -2842,7 +2894,7 @@ impl Shell {
         let is_top_pane = pane.min_y == self.body_rect.min_y;
         let bar = ClipRect {
             min_y: if is_top_pane { 0 } else { pane.min_y },
-            max_y: pane.min_y + i32::from(BAR_HEIGHT),
+            max_y: pane.min_y + self.to_device(BAR_HEIGHT),
             ..pane
         };
         bar.contains(self.input.mouse_x.into(), self.input.mouse_y.into())
@@ -3267,9 +3319,9 @@ struct ClickSeries {
 }
 
 impl ClickSeries {
-    fn is_near(&self, position: [i16; 2]) -> bool {
+    fn is_near(&self, position: [i16; 2], near_px: i32) -> bool {
         (self.position.iter().zip(position))
-            .all(|(&from, to)| from.abs_diff(to) <= MULTI_CLICK_DISTANCE_PX)
+            .all(|(&from, to)| i32::from(from.abs_diff(to)) <= near_px)
     }
 }
 
@@ -3379,11 +3431,12 @@ fn is_bar_always_shown(view: &View, always_shows_address_bar: bool) -> bool {
     always_shows_address_bar || view.is_home_page()
 }
 
-fn calculate_body_rect(window_w: u32, window_h: u32) -> ClipRect {
-    let body_h = window_h.saturating_sub(BAR_HEIGHT.into());
+fn calculate_body_rect(window_w: u32, window_h: u32, scale_permille: u16) -> ClipRect {
+    let bar_h = to_device_px(BAR_HEIGHT.into(), scale_permille);
+    let body_h = window_h.saturating_sub(bar_h);
     ClipRect::from_viewport(
         0,
-        BAR_HEIGHT.into(),
+        clamp_to_i32(bar_h),
         clamp_to_i32(window_w),
         clamp_to_i32(body_h),
     )

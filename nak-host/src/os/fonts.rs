@@ -56,13 +56,13 @@ struct FontFile {
 
 #[cfg(windows)]
 mod os {
-    use std::cell::Cell;
     use std::ffi::{OsString, c_void};
     use std::fs::OpenOptions;
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering, fence};
     use std::sync::{Mutex, OnceLock, PoisonError};
     use std::{mem, ptr, slice};
 
@@ -218,7 +218,7 @@ mod os {
             let text_len = ch.encode_utf16(&mut text).len() as u32;
             let source = Box::into_raw(Box::new(AnalysisSource {
                 vtable: &ANALYSIS_SOURCE_VTABLE,
-                references: Cell::new(1),
+                references: AtomicU32::new(1),
                 text,
                 text_len,
                 locale: self.locale.as_ptr(),
@@ -234,8 +234,8 @@ mod os {
                 FONT_STYLE_NORMAL
             };
             let (mut mapped_len, mut font, mut scale) = (0u32, ptr::null_mut(), 0f32);
-            // @SAFETY The source, the family and the out pointers outlive the call. A source that DirectWrite still
-            // holds after it returns is left alive for the process
+            // @SAFETY The source, the family and the out pointers outlive the call. The query drops its reference to the
+            // source after it, and a reference DirectWrite still holds keeps the source alive until its Release
             let result = unsafe {
                 let map_characters: MapCharacters = self.fallback.read_method(MAP_CHARACTERS_SLOT);
                 let result = map_characters(
@@ -252,9 +252,7 @@ mod os {
                     &raw mut font,
                     &raw mut scale,
                 );
-                if (*source).references.get() == 1 {
-                    drop(Box::from_raw(source));
-                }
+                release_source(source);
                 result
             };
             let font = ComObject::new(font)?;
@@ -292,14 +290,15 @@ mod os {
                 if read_path_len(local_loader.0, key, key_size, &raw mut path_len) < 0 {
                     return None;
                 }
-                let mut path = vec![0u16; path_len as usize + 1];
+                let path_capacity = path_len.checked_add(1)?;
+                let mut path = vec![0u16; path_capacity as usize];
                 let read_path: ReadPath = local_loader.read_method(GET_FILE_PATH_SLOT);
                 if read_path(
                     local_loader.0,
                     key,
                     key_size,
                     path.as_mut_ptr(),
-                    path_len + 1,
+                    path_capacity,
                 ) < 0
                 {
                     return None;
@@ -405,7 +404,7 @@ mod os {
     #[repr(C)]
     struct AnalysisSource {
         vtable     : *const AnalysisSourceVtable,
-        references : Cell<u32>,
+        references : AtomicU32,
         text       : [u16; 2],
         text_len   : u32,
         locale     : *const u16,
@@ -449,15 +448,17 @@ mod os {
 
     unsafe extern "system" fn add_source_reference(source: *mut AnalysisSource) -> u32 {
         let references = unsafe { &(*source).references };
-        references.set(references.get() + 1);
-        references.get()
+        references.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    // The source is freed by the query that made it, so the last release frees nothing
+    // @SAFETY The last Release frees the box the query made, after every other thread that held a reference is done with it
     unsafe extern "system" fn release_source(source: *mut AnalysisSource) -> u32 {
-        let references = unsafe { &(*source).references };
-        references.set(references.get().saturating_sub(1));
-        references.get()
+        let previous = unsafe { (*source).references.fetch_sub(1, Ordering::Release) };
+        if previous == 1 {
+            fence(Ordering::Acquire);
+            drop(unsafe { Box::from_raw(source) });
+        }
+        previous - 1
     }
 
     unsafe extern "system" fn read_text_at_position(
@@ -664,6 +665,7 @@ mod os {
                     0,
                     &raw mut covered,
                 ) != FC_RESULT_MATCH
+                    || covered.is_null()
                     || (functions.charset_has_char)(covered, codepoint) == 0
                 {
                     return None;
@@ -671,6 +673,7 @@ mod os {
                 let mut file = ptr::null();
                 if (functions.pattern_get_string)(found.0, FC_FILE.as_ptr(), 0, &raw mut file)
                     != FC_RESULT_MATCH
+                    || file.is_null()
                 {
                     return None;
                 }

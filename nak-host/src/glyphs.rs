@@ -1156,19 +1156,16 @@ fn render_mask<D: PathData>(
 }
 
 fn merge_coverage(masks: [(&[u8], Placement); 2], union: &mut Vec<u8>) -> Placement {
-    let left = masks
-        .iter()
-        .map(|(_, at)| at.left)
-        .min()
-        .unwrap_or_default();
-    let top = masks.iter().map(|(_, at)| at.top).min().unwrap_or_default();
-    let right = (masks.iter().map(|(_, at)| at.left + at.width as i32)).max();
-    let bottom = (masks.iter().map(|(_, at)| at.top + at.height as i32)).max();
-    let width = (right.unwrap_or_default() - left) as usize;
-    let height = (bottom.unwrap_or_default() - top) as usize;
+    let inked = || masks.iter().filter(|(_, at)| at.width > 0 && at.height > 0);
+    let left = inked().map(|(_, at)| at.left).min().unwrap_or_default();
+    let top = inked().map(|(_, at)| at.top).min().unwrap_or_default();
+    let right = inked().map(|(_, at)| at.left + at.width as i32).max();
+    let bottom = inked().map(|(_, at)| at.top + at.height as i32).max();
+    let width = (right.unwrap_or(left) - left) as usize;
+    let height = (bottom.unwrap_or(top) - top) as usize;
     union.clear();
     union.resize(width * height, 0);
-    for (coverage, at) in masks.iter().filter(|(_, at)| at.width > 0) {
+    for (coverage, at) in inked() {
         let x = (at.left - left) as usize;
         for (row, line) in coverage.chunks_exact(at.width as usize).enumerate() {
             let start = ((at.top - top) as usize + row) * width + x;
@@ -2065,4 +2062,28 @@ mod tests {
         assert!((1..=3).contains(&wider), "the ink grew by {wider} px");
     }
 
+    // Catches an empty mask of a synthetic bold that stretches the union back to the origin, which allocates and scans a
+    // buffer as large as the distance of the ink from it
+    #[test]
+    fn the_union_of_an_empty_fill_and_a_stroke_is_the_box_of_the_stroke() {
+        let empty = Placement::default();
+        let stroke = Placement {
+            left: 400,
+            top: -800,
+            width: 2,
+            height: 2,
+        };
+        let mut union = Vec::new();
+        let placement = merge_coverage([(&[], empty), (&[255; 4], stroke)], &mut union);
+        assert_eq!(
+            (
+                placement.left,
+                placement.top,
+                placement.width,
+                placement.height
+            ),
+            (400, -800, 2, 2)
+        );
+        assert_eq!(union, [255; 4]);
+    }
 }

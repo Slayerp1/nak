@@ -31,14 +31,14 @@ pub(super) const DEVTOOLS_TABS: [DevToolsTab; 4] = [
 pub(super) const PRESENT_MODE: u64 = id("present_mode");
 pub(super) const ENGINE: u64 = id("engine");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
-const DEVTOOLS_MIN_WIDTH: u16 = 440;
-const DEVTOOLS_MAX_WIDTH: u16 = 496;
-const DEVTOOLS_HEIGHT: u16 = 576;
+const DEVTOOLS_MIN_WIDTH: u16 = 404;
+const DEVTOOLS_MAX_WIDTH: u16 = 440;
+const DEVTOOLS_HEIGHT: u16 = 504;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_GAP: u16 = 6;
 const DEVTOOLS_ROW_GAP: u16 = 2;
 const DEVTOOLS_FONT_SIZE: u16 = 14;
-const DEVTOOLS_KEY_WIDTH: u16 = 120;
+const DEVTOOLS_KEY_WIDTH: u16 = 104;
 const PRESENT_BUTTON_HEIGHT: u16 = 24;
 const PRESENT_BUTTON_PADDING: u16 = 8;
 const GAUGE_HEIGHT: u16 = 8;
@@ -761,7 +761,7 @@ mod tests {
     const LONG_NAME_OF_GPU: &str = "NVIDIA GeForce RTX 4090 Laptop GPU";
     const LONG_DRIVER_INFO: &str = "2026.04.17 (AMD proprietary shader compiler)";
 
-    // Catches a DevTools row at 16 px that runs into the right or the bottom padding of the panel at its least or its most width, for a guest pane, for an element of a host page, with the dropped row shown and with long GPU and driver names.
+    // Catches a DevTools row at 14 px that runs into the right or the bottom padding of the panel at its least or its most width, for a guest pane, for an element of a host page, with the dropped row shown and with long GPU and driver names.
     #[test]
     fn every_devtools_tab_fits_inside_the_panel_at_14_px() {
         let key = "8f".repeat(32);

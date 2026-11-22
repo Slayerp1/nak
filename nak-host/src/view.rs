@@ -1096,10 +1096,12 @@ impl View {
         } else {
             let solved = if idle_frames == KEPT_SOLVE_IDLE_FRAMES {
                 let mut kept = mem::take(&mut self.solve_cache.primitives);
-                kept.resize(
-                    self.solve_cache.result.emitted_primitives,
-                    GpuPrimitive::default(),
-                );
+                // @INVARIANT The slice has one slot past the kept primitives where the slot of the frame has room for it. Past
+                // a full slice the solver counts every glyph as dropped, a glyph clipped out at the edge of the View too,
+                // and a solve with a dropped primitive is never kept
+                let kept_primitives = self.solve_cache.result.emitted_primitives;
+                let room = (kept_primitives + 1).min(out_primitives.len());
+                kept.resize(room, GpuPrimitive::default());
                 let solved = self.run_solver(key, pointer, fonts, &mut kept);
                 kept.truncate(solved.emitted_primitives);
                 out_primitives[..kept.len()].copy_from_slice(&kept);

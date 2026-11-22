@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::ops::Range;
 use std::process;
 use std::sync::Mutex;
 use std::sync::mpsc;
@@ -33,6 +34,7 @@ const CACHE_PRIMITIVES: usize = 8192;
 const CACHE_IDLE_FRAMES: usize = 5;
 const CACHE_SCROLL_Y: i32 = 240;
 const CACHE_SLOT_COUNT: usize = 2;
+const EDGE_VIEW_HEIGHTS: Range<i32> = 400..440;
 const SOLVE_ATLAS_BYTES: usize = 64 * 1024;
 const FLIP_PAGE_BYTES: u32 = 64 * 1024;
 const SMALL_PAGE_BYTES: u32 = 4096;
@@ -834,6 +836,26 @@ fn a_solve_with_glyphs_left_out_of_the_atlas_is_never_kept() {
     };
     assert_eq!(count_copies(SMALL_PAGE_BYTES), 0);
     assert!(count_copies(FLIP_PAGE_BYTES) > 0);
+}
+
+// Catches a second solve of an unchanged View into a slice with no room past its last primitive, where the solver counts the
+// glyphs clipped out at the edge of the View as dropped, so at most heights the View never keeps its solve
+#[test]
+fn a_view_with_a_text_line_at_its_edge_keeps_its_solve_at_every_height() {
+    let mut view = View::from_page(HostPage::Licenses);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let mut fonts = HostFonts::with_empty_system();
+    let mut primitives = vec![GpuPrimitive::default(); CACHE_PRIMITIVES];
+    let mut frame = 0;
+    for view_h in EDGE_VIEW_HEIGHTS {
+        let view_rect = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), view_h);
+        for _ in 0..CACHE_IDLE_FRAMES {
+            frame += 1;
+            fonts.glyphs.start_frame(frame, None);
+            view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
+        }
+        assert!(view.is_copying_kept_solve(), "at a height of {view_h}");
+    }
 }
 
 // Catches a prefix that stops inside a character, a suffix that starts inside one, a field of one line whose dropped line

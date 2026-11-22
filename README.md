@@ -88,7 +88,7 @@ cargo run --release -p nak-host -- nak://127.0.0.1:9000/showcase
 
 ## Repository Layout
 
-| Path | What it is |
+| Path&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | What it is |
 | :--- | :--- |
 | [`nak-host`](./nak-host) | The native `nak` desktop client (sandbox, JIT/interpreter, layout engine, text rasterizer, Vulkan renderer, and shell UI). |
 | [`nakd`](./nakd) | Minimal server daemon that serves `.nak` apps over `nak://`. |

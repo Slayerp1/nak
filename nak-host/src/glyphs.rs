@@ -147,7 +147,6 @@ impl HostFonts {
         Self::with_system(page_bytes, Box::new(find_system_font))
     }
 
-    /// The fonts with `find_system_font` as the system they ask for the characters the faces lack.
     pub(crate) fn with_system(page_bytes: u32, find_system_font: SystemQuery) -> Self {
         let fallback = Rc::new(RefCell::new(FallbackState::new(find_system_font)));
         Fonts {
@@ -163,7 +162,6 @@ impl Default for HostFonts {
     }
 }
 
-/// The question to the system for a character a face lacks, which the tests answer with the embedded fonts.
 pub(crate) type SystemQuery = Box<dyn FnMut(u32, FaceStyle) -> Option<SystemFont>>;
 
 /// The advances and the line metrics of every face and font size, each measured on its first use.
@@ -398,7 +396,6 @@ impl GlyphCache {
         self.bake_started = None;
     }
 
-    /// Lets the rest of the frame rasterize every glyph it draws.
     pub fn lift_bake_budget(&mut self) {
         self.bake_budget = None;
     }
@@ -550,8 +547,6 @@ impl GlyphTable {
     }
 }
 
-// The fonts of the system that stand in for the characters the faces lack, shared by the metrics and the glyphs of one
-// HostFonts, with the blocks of each face that asked the system
 struct FallbackState {
     find_system_font: SystemQuery,
     fonts: Vec<FallbackFont>,
@@ -575,7 +570,6 @@ impl FallbackState {
         Some(&blocks[at].1)
     }
 
-    // The block of `codepoint` with `codepoint` resolved, asking the system when the block has not resolved it yet
     fn resolve(&mut self, face: usize, codepoint: u32) -> &FallbackBlock {
         let block = codepoint >> BLOCK_SHIFT;
         let blocks = &mut self.faces[face];
@@ -660,8 +654,6 @@ struct FallbackFont {
     units_per_em: u16,
 }
 
-// For each codepoint of a block of a face, the slot of its font of the system, unresolved or none, and its advance in
-// the units of the face
 struct FallbackBlock {
     slots: [u8; BLOCK_CODEPOINTS],
     units: [i32; BLOCK_CODEPOINTS],
@@ -908,7 +900,6 @@ impl FaceBaker {
         }
     }
 
-    // A font the autohinter cannot take draws unhinted
     fn find_hinting(&mut self, px: u16) -> Option<&HintingInstance> {
         let found = self.hinting.iter().position(|(size, _)| *size == px);
         let index = match found {
@@ -1043,8 +1034,6 @@ fn measure_face_units(font_size: u16, first: u32) -> FaceUnits {
     is_mapped.then(|| Box::new(units))
 }
 
-// A codepoint the face lacks takes the advance its font of the system gives, or the advance of the `.notdef` of the face
-// when the system has none, and stays unresolved while the system has not been asked
 fn calculate_advance(
     scale: Fixed,
     notdef: i32,
@@ -1081,7 +1070,6 @@ fn is_same_font(left: &SystemFont, right: &SystemFont) -> bool {
         && left.skew.to_bits() == right.skew.to_bits()
 }
 
-// `round(units * to / from)` in integers, with the half away from zero
 fn convert_units(units: i32, from_units_per_em: u16, to_units_per_em: u16) -> i32 {
     let product = i64::from(units) * i64::from(to_units_per_em);
     let divisor = i64::from(from_units_per_em);
@@ -1291,7 +1279,6 @@ mod tests {
         }
     }
 
-    // Counts the questions to the system, which answers with `answer`
     fn create_counted_system(
         answer: impl Fn(u32, FaceStyle) -> Option<SystemFont> + 'static,
     ) -> (SystemQuery, Rc<Cell<usize>>) {
@@ -1308,7 +1295,6 @@ mod tests {
         Box::new(|_, _| None)
     }
 
-    // The system of the tests, Cascadia Mono for the codepoints Inter lacks and Inter for those Cascadia Mono lacks
     fn answer_with_embedded_font(codepoint: u32, style: FaceStyle) -> Option<SystemFont> {
         let file = if style.is_mono {
             INTER_REGULAR_FILE
@@ -1325,7 +1311,6 @@ mod tests {
         })
     }
 
-    // The codepoints Cascadia Mono maps and Inter lacks, apart from the controls
     fn collect_cascadia_only_codepoints() -> Vec<u32> {
         let inter = read_face(0).font.charmap();
         let cascadia = read_face(FONT_MONO).font.charmap();
@@ -1342,7 +1327,6 @@ mod tests {
         char::from_u32(codepoint).unwrap()
     }
 
-    // A collection of two faces in the layout of a `.ttc`, the tables of each moved after both table directories
     fn build_collection(fonts: [&[u8]; 2]) -> Vec<u8> {
         let read_u16 =
             |bytes: &[u8], at: usize| usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]));

@@ -6,7 +6,6 @@ use std::sync::{Mutex, PoisonError};
 
 use skrifa::FontRef;
 
-/// The style of the embedded face that a font of the system stands in for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FaceStyle {
     pub is_bold: bool,
@@ -24,7 +23,6 @@ pub struct SystemFont {
     pub skew: f32,
 }
 
-/// The font the system picks for `codepoint` in a text of `style`, or `None` when it has none on this machine.
 pub fn find_system_font(codepoint: u32, style: FaceStyle) -> Option<SystemFont> {
     let file = os::find_font_file(codepoint, style)?;
     let bytes = map_font_file(&file.path)?;

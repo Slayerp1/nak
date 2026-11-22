@@ -16,13 +16,14 @@ use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{CursorGrabMode, CursorIcon, Theme, Window, WindowId};
 
 use crate::frame_log::FrameRecord;
-use crate::layout::{ClipRect, MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE, to_device_px};
+use crate::layout::ClipRect;
 use crate::os::desktop;
 use crate::os::environment::read_environment;
 use crate::os::startup::{StartupTimer, print_to_parent_console};
 use crate::renderer::{
     FrameOutcome, FrameStart, GPU_WAIT_TIMEOUT, Renderer, RendererError, VulkanBase,
 };
+use crate::scale::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE, to_device_px};
 use crate::shell::{BAR_HEIGHT, ImeFocus, MIN_RENDER_DEADLINE, Shell, VIEW_BAKE_BUDGET};
 use crate::view::calculate_elapsed_us;
 use nak_abi::DEFAULT_SCALE_PERMILLE;

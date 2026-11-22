@@ -24,12 +24,12 @@ use crate::input_region::{
 };
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult,
-    LayoutSolver, TextSelection, capture_hidden_output, rescale_device_px, resolve_scale_permille,
-    to_device_size,
+    LayoutSolver, TextSelection, capture_hidden_output,
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
+use crate::scale::{rescale_device_px, resolve_scale_permille, to_device_size};
 use crate::scroll::Glide;
 use crate::settings::SettingsState;
 use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};

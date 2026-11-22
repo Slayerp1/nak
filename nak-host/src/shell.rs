@@ -23,12 +23,13 @@ use crate::glyphs::HostFonts;
 use crate::input_region::HostEnvironment;
 use crate::layout::{
     ClipRect, FocusedField, FontMetrics, LayoutSolveResult, LayoutSolver, SizeMetrics, TextPos,
-    TextSelection, to_device_font_size, to_device_px, to_logical_size, to_logical_subpx,
+    TextSelection,
 };
 use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::pages::{HostPage, find_settings_action};
 use crate::renderer::{FrameSlot, RING_SLOT_PRIMITIVES};
+use crate::scale::{to_device_font_size, to_device_px, to_logical_size, to_logical_subpx};
 use crate::scroll::{Glide, WheelStep};
 use crate::settings::{CloseLastView, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};

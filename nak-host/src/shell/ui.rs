@@ -5,10 +5,8 @@ use std::borrow::Cow;
 use super::tab::{MAX_VIEWS, Tab};
 use super::{BAR_HEIGHT, BODY_PADDING, is_bar_always_shown};
 use crate::glyphs::TextMetrics;
-use crate::layout::{
-    ClipRect, LayoutSolver, measure_text_width, to_device_font_size, to_device_px,
-    to_logical_offset, to_logical_size,
-};
+use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
+use crate::scale::{to_device_font_size, to_device_px, to_logical_offset, to_logical_size};
 use crate::view::{BarReveal, Guest, View};
 use nak_abi::{
     DISABLED_ID, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_PLUS,

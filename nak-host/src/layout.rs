@@ -12,6 +12,10 @@ use core::ops::{ControlFlow, Range};
 use std::collections::HashSet;
 
 use crate::sandbox::{AppendError, ElementCheck, ElementVisitor, ElementsRead, GuestArena};
+use crate::scale::{
+    resolve_scale_permille, scale_element, to_device_px, to_device_size, to_logical_offset,
+    to_logical_size,
+};
 use bytemuck::{Pod, Zeroable};
 use nak_abi::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
@@ -32,7 +36,7 @@ use nak_abi::{
     MAIN_ALIGN_SHIFT, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE,
     MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_WATCH_ENTRIES, PLACEMENT_MASK, PLACEMENT_OVERLAY,
     PLACEMENT_SHIFT, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON,
-    ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, SUBPX_PER_UNIT, UiElement,
+    ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
     WATCH_ALL_WITH_SCROLL, WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SHIFT, WatchEntry,
     count_ext_record_words, count_ext_words_before, is_forbidden_metadata_char,
 };
@@ -41,8 +45,6 @@ use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_e
 pub(crate) const OVERLAY: u32 = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
 pub(crate) const TEXT_INPUT_LEAF: u32 = LEAF_TEXT_INPUT << LEAF_KIND_SHIFT;
 pub(crate) const PIXELS_LEAF: u32 = LEAF_PIXELS << LEAF_KIND_SHIFT;
-pub(crate) const MIN_SCALE_PERMILLE: u16 = 250;
-pub(crate) const MAX_SCALE_PERMILLE: u16 = 10_000;
 /// The bits of `font_size` that pick the face of a text, which the glyphs and the metrics of a size are kept by.
 pub(crate) const FONT_FACE_BITS: u16 = FONT_BOLD | FONT_ITALIC | FONT_MONO;
 const FONT_DECORATION_BITS: u16 = FONT_UNDERLINE | FONT_STRIKETHROUGH;
@@ -3870,15 +3872,6 @@ pub fn measure_text_width(metrics: &mut impl FontMetrics, text: &str, font_size:
     measure_unwrapped_text(size, text, true).w
 }
 
-/// The font size a solve at `scale_permille` draws `font_size` at, with the default size for a size of 0 and the bits of
-/// its face and its lines kept.
-#[inline(always)]
-pub fn to_device_font_size(font_size: u16, scale_permille: u16) -> u16 {
-    let font_px = resolve_font_size(font_size) & FONT_PX_MASK;
-    let font_px = to_device_px(font_px.into(), scale_permille).clamp(1, FONT_PX_MASK.into()) as u16;
-    (font_size & !FONT_PX_MASK) | font_px
-}
-
 /// The face and the size a solve draws `font_size` at, with the default size for a size of 0. The underline and the
 /// strikethrough bits draw no glyph, so they stay out.
 pub fn resolve_font_size(font_size: u16) -> u16 {
@@ -3887,82 +3880,6 @@ pub fn resolve_font_size(font_size: u16) -> u16 {
         px => px,
     };
     (font_size & FONT_FACE_BITS) | px
-}
-
-/// A stored scale, with 0 read as `DEFAULT_SCALE_PERMILLE`.
-pub const fn resolve_scale_permille(scale_permille: u16) -> u16 {
-    if scale_permille == 0 {
-        DEFAULT_SCALE_PERMILLE
-    } else {
-        scale_permille
-    }
-}
-
-/// The device pixels of a length of `px` logical pixels, `floor(px * scale_permille / 1000)`.
-pub const fn to_device_px(px: u32, scale_permille: u16) -> u32 {
-    px * scale_permille as u32 / DEFAULT_SCALE_PERMILLE as u32
-}
-
-/// The device pixels of a size whose 0 means automatic or none, at least 1 when `px` is not 0.
-pub const fn to_device_size(px: u32, scale_permille: u16) -> u32 {
-    let device_px = to_device_px(px, scale_permille);
-    if px != 0 && device_px == 0 {
-        1
-    } else {
-        device_px
-    }
-}
-
-/// The device pixels at `to_permille` of `device_px` at `from_permille`, rounded to the nearest, so a scroll taken back and
-/// forth between two scales stays where it was.
-pub fn rescale_device_px(device_px: i32, from_permille: u16, to_permille: u16) -> i32 {
-    let [from, to] = [from_permille, to_permille].map(i64::from);
-    clamp_to_i32((i64::from(device_px) * to + from / 2).div_euclid(from))
-}
-
-/// The largest logical size whose device pixels fit in `device_px`, and 0 for a device size of 0. A box of this size fits
-/// the device size and fills it whenever a logical size converts to it exactly.
-pub fn to_logical_size(device_px: i64, scale_permille: u16) -> i64 {
-    if device_px <= 0 {
-        return 0;
-    }
-    let scale = i64::from(scale_permille);
-    ((device_px + 1) * i64::from(DEFAULT_SCALE_PERMILLE) - 1).div_euclid(scale)
-}
-
-/// The logical pixels of a device position or scroll, rounded up.
-pub fn to_logical_offset(device_px: i64, scale_permille: u16) -> i64 {
-    -(-device_px * i64::from(DEFAULT_SCALE_PERMILLE)).div_euclid(scale_permille.into())
-}
-
-/// The sixteenths of a logical pixel of a device position, rounded down, so a sixteenth divided by 16 is the logical pixel
-/// a whole position gives.
-pub fn to_logical_subpx(device_px: i64, scale_permille: u16) -> i64 {
-    let subpx = i64::from(SUBPX_PER_UNIT) * i64::from(DEFAULT_SCALE_PERMILLE);
-    (device_px * subpx).div_euclid(scale_permille.into())
-}
-
-// @INVARIANT `bg_color` stays as written, since a picture keeps the size of its buffer there for the shader
-fn scale_element(elem: &UiElement, scale_permille: u16) -> UiElement {
-    let to_length = |px: u16| to_device_px(px.into(), scale_permille).min(u16::MAX.into()) as u16;
-    let to_size = |px: u16| to_device_size(px.into(), scale_permille).min(u16::MAX.into()) as u16;
-    let to_line = |px: u8| to_device_size(px.into(), scale_permille).min(u8::MAX.into()) as u8;
-    let width = if (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0 {
-        elem.width
-    } else {
-        to_size(elem.width)
-    };
-    UiElement {
-        width,
-        height: to_size(elem.height),
-        padding: elem.padding.map(to_length),
-        font_size: to_device_font_size(elem.font_size, scale_permille),
-        gap: to_length(elem.gap),
-        corner_radius: to_length(elem.corner_radius),
-        border_width: to_line(elem.border_width),
-        shadow_blur: to_line(elem.shadow_blur),
-        ..*elem
-    }
 }
 
 fn find_nearest_char_boundary(

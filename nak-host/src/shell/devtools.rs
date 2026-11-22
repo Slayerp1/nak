@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use super::tab::Tab;
 use super::ui::write_box_at;
-use crate::layout::{ClipRect, LayoutSolver, to_logical_offset, to_logical_size};
+use crate::layout::{ClipRect, LayoutSolver};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::RenderFuel;
+use crate::scale::{to_logical_offset, to_logical_size};
 use crate::view::{FrameTimings, View};
 use nak_abi::{
     ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END,

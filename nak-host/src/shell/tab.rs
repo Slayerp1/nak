@@ -2,8 +2,9 @@
 
 use std::mem;
 
-use crate::layout::{ClipRect, to_device_px};
+use crate::layout::ClipRect;
 use crate::pages::HostPage;
+use crate::scale::to_device_px;
 use crate::text_edit::TextEdit;
 use crate::view::View;
 

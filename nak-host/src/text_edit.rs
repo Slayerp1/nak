@@ -7,7 +7,8 @@ use std::time::Duration;
 use winit::event::{Ime, KeyEvent};
 use winit::keyboard::{Key, NamedKey};
 
-use crate::layout::{FocusedField, rescale_device_px};
+use crate::layout::FocusedField;
+use crate::scale::rescale_device_px;
 use crate::scroll::Glide;
 
 const WORD_SEPARATORS: [char; 5] = [' ', '\n', '\\', '/', '.'];

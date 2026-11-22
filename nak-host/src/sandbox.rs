@@ -16,7 +16,8 @@ use std::sync::OnceLock;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-use crate::layout::{CacheAlignedElement, resolve_scale_permille};
+use crate::layout::CacheAlignedElement;
+use crate::scale::resolve_scale_permille;
 use interpreter::Cpu;
 use nak_abi::{
     EnvelopeError, FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN, MAX_DESCRIPTION_SIZE,

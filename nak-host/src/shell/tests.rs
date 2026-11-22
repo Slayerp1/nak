@@ -15,7 +15,7 @@ use crate::data_dir::tests::TempDir;
 use crate::fetch::{FetchedBody, LoadError, LoadTimings};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::HostEnvironment;
-use crate::layout::{NodeRect, TEXT_INPUT_LEAF, measure_text_width, to_logical_size};
+use crate::layout::{NodeRect, TEXT_INPUT_LEAF, measure_text_width};
 use crate::measure::measure;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::RING_SLOT_BYTES;
@@ -25,6 +25,7 @@ use crate::sandbox::test_support::{
     counted_output_loop_image, signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
+use crate::scale::to_logical_size;
 use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences};
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};

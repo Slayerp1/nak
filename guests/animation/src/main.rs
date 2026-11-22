@@ -39,7 +39,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let theme = ui.theme;
     let root = Style::new().col().pad(24).gap(16).bg(theme.bg);
     ui.container(root, |ui| {
-        ui.text(Style::new().font(24), "Animation");
+        ui.text(Style::new().font_size(24), "Animation");
         let panel = ui.style_panel().col().w(TRACK_WIDTH + 48).pad(24).gap(16);
         ui.container(panel, |ui| {
             write_clock(ui, app.elapsed_us);
@@ -61,7 +61,7 @@ fn write_clock(ui: &mut Ui, elapsed_us: u64) {
     let seconds = (tenths / 10) as u32;
     let digit = char::from(b'0' + (tenths % 10) as u8);
     let spinner = SPINNER[(elapsed_us / SPIN_STEP_US) as usize % SPINNER.len()];
-    let number = Style::new().font(24);
+    let number = Style::new().font_size(24);
     ui.container(Style::new().row().center_cross().gap(16), |ui| {
         ui.text(number.w(DOT_SIZE), spinner);
         ui.text(number, (seconds, '.', digit, " s"));

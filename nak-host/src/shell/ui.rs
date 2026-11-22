@@ -515,9 +515,12 @@ fn write_menu_item(
         .pad_xy(MENU_ITEM_PADDING_X, 0)
         .gap(MENU_ICON_GAP);
     ui.container(item, |ui| {
-        let icon_style = Style::new().font(ICON_FONT_SIZE).text_color(color);
+        let icon_style = Style::new().font_size(ICON_FONT_SIZE).text_color(color);
         ui.text(icon_style, icon_text(icon));
-        let label_style = Style::new().expand_w().font(MENU_FONT_PX).text_color(color);
+        let label_style = Style::new()
+            .expand_w()
+            .font_size(MENU_FONT_PX)
+            .text_color(color);
         ui.text(label_style, label);
         if has_warning {
             write_warning_dot(ui, Style::new());

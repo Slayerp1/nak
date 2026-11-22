@@ -47,7 +47,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let theme = ui.theme;
     let root = Style::new().col().pad(24).gap(16).bg(theme.bg);
     ui.container(root, |ui| {
-        ui.text(Style::new().font(24), "Sign up");
+        ui.text(Style::new().font_size(24), "Sign up");
         let panel = ui.style_panel().col().w(FORM_WIDTH).pad(24).gap(16);
         ui.container(panel, |ui| {
             write_fields(ui, app);

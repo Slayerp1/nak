@@ -28,10 +28,10 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let theme = ui.theme;
     let root = Style::new().col().pad(24).gap(16).bg(theme.bg);
     ui.container(root, |ui| {
-        ui.text(Style::new().font(24), "Counter");
+        ui.text(Style::new().font_size(24), "Counter");
         let panel = ui.style_panel().col().pad(24).gap(16);
         ui.container(panel, |ui| {
-            let number = Style::new().font(24);
+            let number = Style::new().font_size(24);
             ui.text(number, app.count);
             ui.container(Style::new().row().center_cross().gap(8), |ui| {
                 ui.icon_button(MINUS, ICON_MINUS, Variant::Secondary);

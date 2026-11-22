@@ -615,15 +615,15 @@ fn write_stop_card(ui: &mut Ui, stop: Stop, width: u16, height: u16) {
         .pad(CARD_PADDING)
         .gap(CARD_GAP);
     ui.container(card, |ui| {
-        let line = Style::new().expand_w().wrap().font(CARD_FONT_SIZE);
+        let line = Style::new().expand_w().wrap().font_size(CARD_FONT_SIZE);
         match stop {
             Stop::Quit => {
                 ui.text(line, QUIT_TEXT);
             }
             Stop::Error => {
-                ui.text(line.font(CARD_TITLE_FONT_SIZE), ERROR_TITLE);
+                ui.text(line.font_size(CARD_TITLE_FONT_SIZE), ERROR_TITLE);
                 let message = line
-                    .font(CARD_MESSAGE_FONT_SIZE)
+                    .font_size(CARD_MESSAGE_FONT_SIZE)
                     .text_color(theme.text_muted);
                 ui.text(message, libc::get_stop_message());
             }
@@ -642,7 +642,7 @@ fn write_hud(ui: &mut Ui, frame: &Frame, hud: &HudForm, width: u16, game: &Game)
         .pad_xy(hud.padding_x, 0)
         .gap(hud.gap);
     ui.container(bar, |ui| {
-        let text = Style::new().font(hud.font_size);
+        let text = Style::new().font_size(hud.font_size);
         let spacer = Style::new().expand_w();
         if game.stop.is_some() {
             ui.text(text, OUTSIDE_LEVEL_TITLE);
@@ -670,7 +670,7 @@ fn write_hud(ui: &mut Ui, frame: &Frame, hud: &HudForm, width: u16, game: &Game)
             write_timedemo_controls(ui, hud, game);
         }
         let counter = Style::new()
-            .font(hud.counter_font_size)
+            .font_size(hud.counter_font_size)
             .text_color(theme.primary);
         let draws_per_second = game.draw_rate.draws_per_second;
         ui.text(counter, ("DOOM ", draws_per_second, " fps"));
@@ -727,7 +727,7 @@ fn write_timedemo_controls(ui: &mut Ui, hud: &HudForm, game: &Game) {
         .style_button(TIMEDEMO_BUTTON, Variant::Secondary)
         .h(hud.badge_height)
         .pad_xy(hud.badge_padding_x, 0)
-        .font(hud.font_size);
+        .font_size(hud.font_size);
     let label = if game.timedemo.is_some() {
         STOP_LABEL
     } else {
@@ -741,7 +741,7 @@ fn style_hud_badge(ui: &Ui, hud: &HudForm, tone: Tone) -> Style {
         .h(hud.badge_height)
         .pad_xy(hud.badge_padding_x, 0)
         .radius(hud.badge_height / 2)
-        .font(hud.font_size)
+        .font_size(hud.font_size)
 }
 
 struct Global<T>(UnsafeCell<T>);

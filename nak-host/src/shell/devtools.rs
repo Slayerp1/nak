@@ -453,7 +453,7 @@ fn write_button_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, id: u64, label: &
             .style_button(id, Variant::Secondary)
             .h(PRESENT_BUTTON_HEIGHT)
             .pad_xy(PRESENT_BUTTON_PADDING, 0)
-            .font(DEVTOOLS_FONT_SIZE);
+            .font_size(DEVTOOLS_FONT_SIZE);
         ui.text(button, label);
     });
 }
@@ -655,7 +655,7 @@ fn write_colored_row(
         let value_style = Style::new()
             .wrap()
             .expand_w()
-            .font(DEVTOOLS_FONT_SIZE)
+            .font_size(DEVTOOLS_FONT_SIZE)
             .text_color(color);
         ui.text(value_style, value);
     });
@@ -670,7 +670,7 @@ fn write_row_with(
     ui.container(row.row().expand_w().gap(8), |ui| {
         let key_style = Style::new()
             .w(DEVTOOLS_KEY_WIDTH)
-            .font(DEVTOOLS_FONT_SIZE)
+            .font_size(DEVTOOLS_FONT_SIZE)
             .text_color(ui.theme.text_muted);
         ui.text(key_style, key);
         value(ui);

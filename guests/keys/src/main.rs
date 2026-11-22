@@ -84,7 +84,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
         .gap(12)
         .bg(theme.bg);
     ui.container(page, |ui| {
-        ui.text(Style::new().font(20), "Keys");
+        ui.text(Style::new().font_size(20), "Keys");
         let hint = Style::new().wrap().expand_w().text_color(theme.text_muted);
         ui.text(hint, HINT);
         ui.container(Style::new().row().wrap().expand_w().gap(8), |ui| {

@@ -162,7 +162,7 @@ const BUTTON_STYLE: Style = Style::new()
     .no_select()
     .h(BUTTON_HEIGHT)
     .pad_xy(12, 0)
-    .font(BUTTON_FONT_SIZE)
+    .font_size(BUTTON_FONT_SIZE)
     .radius(6)
     .role(ROLE_BUTTON);
 const _: () = assert!(size_of::<Style>() == size_of::<UiElement>());
@@ -385,7 +385,7 @@ impl<S: ElementSink> Ui<S> {
             if label_width > 0 {
                 let label_style = Style::new()
                     .w(label_width)
-                    .font(TAB_FONT_SIZE)
+                    .font_size(TAB_FONT_SIZE)
                     .text_color(label_color);
                 ui.text(label_style, label);
             }
@@ -398,7 +398,7 @@ impl<S: ElementSink> Ui<S> {
                 .h(TAB_CLOSE_SIZE)
                 .pad(0)
                 .radius(4)
-                .font(TAB_CLOSE_FONT_SIZE);
+                .font_size(TAB_CLOSE_FONT_SIZE);
             ui.text(close, icon_text(ICON_CLOSE));
         })
     }
@@ -560,7 +560,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// The `Style` of `button`, `BUTTON_HEIGHT` pixels tall with its text at `BUTTON_FONT_SIZE` pixels.
-    /// For a button of another size, `let style = ui.style_button(id, variant).h(24).pad_xy(8, 0).font(12)` and then `ui.text(style, label)`.
+    /// For a button of another size, `let style = ui.style_button(id, variant).h(24).pad_xy(8, 0).font_size(12)` and then `ui.text(style, label)`.
     /// The Host paints the hover and the pressed `bg` of the variant, and `.hover(Paint::NONE)` and `.active(Paint::NONE)` remove them from a button with another `bg`.
     /// Passing `DISABLED_ID` gives a disabled button of the same size in the colors of its variant at `DISABLED_ALPHA`. The Host shows no hover, no pressed paint and no `Pointer` over it, and a press on it clicks nothing, the card around it included.
     pub fn style_button(&mut self, id: u64, variant: Variant) -> Style {
@@ -592,7 +592,7 @@ impl<S: ElementSink> Ui<S> {
         self.style_button(id, variant)
             .w(BUTTON_HEIGHT)
             .pad(0)
-            .font(ICON_FONT_SIZE)
+            .font_size(ICON_FONT_SIZE)
     }
 
     /// The `Style` of `badge` in the color of `tone`.
@@ -605,7 +605,7 @@ impl<S: ElementSink> Ui<S> {
             .h(BADGE_HEIGHT)
             .pad_xy(BADGE_PADDING_X, 0)
             .radius(BADGE_HEIGHT / 2)
-            .font(BADGE_FONT_SIZE)
+            .font_size(BADGE_FONT_SIZE)
             .bg(with_alpha(color, TONE_FILL_ALPHA))
             .border(color, 1)
             .text_color(color)
@@ -831,7 +831,7 @@ impl<S: ElementSink> Ui<S> {
             .role(ROLE_BANNER);
         self.container(banner, |ui| {
             if matches!(tone, Tone::Warning | Tone::Danger) {
-                let icon_style = Style::new().font(ICON_FONT_SIZE).text_color(color);
+                let icon_style = Style::new().font_size(ICON_FONT_SIZE).text_color(color);
                 ui.text(icon_style, icon_text(ICON_WARNING));
             }
             let message_style = Style::new().expand_w().wrap().text_color(theme.text);
@@ -881,7 +881,7 @@ impl<S: ElementSink> Ui<S> {
             ui.container(check_box, |ui| {
                 if checked {
                     let mark = Style::new()
-                        .font(CHECK_MARK_FONT_SIZE)
+                        .font_size(CHECK_MARK_FONT_SIZE)
                         .text_color(paint.mark);
                     ui.text(mark, icon_text(ICON_CHECK));
                 }
@@ -931,7 +931,7 @@ impl<S: ElementSink> Ui<S> {
             .expand_w()
             .id(id)
             .radius(6)
-            .font(TEXT_FIELD_FONT_SIZE)
+            .font_size(TEXT_FIELD_FONT_SIZE)
             .bg(theme.surface)
             .border(theme.border, 1)
             .text_color(theme.text)
@@ -952,7 +952,7 @@ impl<S: ElementSink> Ui<S> {
         let shows_placeholder = buffer.is_empty() && style.element.id != self.focused_id;
         let mut hint = Style::new()
             .overlay()
-            .font(TEXT_FIELD_FONT_SIZE)
+            .font_size(TEXT_FIELD_FONT_SIZE)
             .text_color(self.theme.text_muted);
         if style.element.layout_flags & LAYOUT_TEXT_WRAP == 0 {
             hint = hint.anchor_center_y();
@@ -1482,7 +1482,7 @@ impl<E: Copy> Style<E> {
 
     /// Sets the font size of the text in pixels, from 1 to 1023, and keeps its style. A size of 0 draws at 16 and a size above
     /// 1023 counts as 1023. A line of text is 15, 17, 19, 24 and 29 pixels tall at 12, 14, 16, 20 and 24.
-    pub const fn font(mut self, px: u16) -> Self {
+    pub const fn font_size(mut self, px: u16) -> Self {
         let px = if px > FONT_PX_MASK { FONT_PX_MASK } else { px };
         self.element.font_size = (self.element.font_size & !FONT_PX_MASK) | px;
         self

@@ -247,7 +247,7 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
     ui.container(page, |ui| {
         let header = Style::new().col().center_cross().gap(HEADER_GAP);
         ui.container(header, |ui| {
-            let name = Style::new().font(NAME_FONT_PX);
+            let name = Style::new().font_size(NAME_FONT_PX);
             ui.text(name, "nak");
             let version = Style::new();
             let number = env!("CARGO_PKG_VERSION");
@@ -267,8 +267,10 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
 
 fn write_shortcuts(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
     let theme = ui.theme;
-    let title_style = Style::new().font(HEADING_FONT_PX).text_color(theme.primary);
-    let key_style = Style::new().w(KEY_WIDTH).font(HEADING_FONT_PX);
+    let title_style = Style::new()
+        .font_size(HEADING_FONT_PX)
+        .text_color(theme.primary);
+    let key_style = Style::new().w(KEY_WIDTH).font_size(HEADING_FONT_PX);
     let value_style = Style::new().text_color(theme.text_muted);
     let pairs = Style::new().row().wrap().center_main().gap(GROUP_GAP);
     ui.container(pairs, |ui| {
@@ -304,9 +306,9 @@ fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
         .gap(LICENSE_GAP)
         .bg(theme.surface);
     ui.container(page, |ui| {
-        let heading = Style::new().font(HEADING_FONT_PX);
+        let heading = Style::new().font_size(HEADING_FONT_PX);
         let text = Style::new()
-            .font(DETAIL_FONT_PX)
+            .font_size(DETAIL_FONT_PX)
             .text_color(theme.text_muted);
         ui.text(heading, "Inter");
         ui.text(text, INTER_LICENSE);
@@ -333,7 +335,7 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
     };
     ui.container(page, |ui| {
         ui.container(column, |ui| {
-            let title = Style::new().font(TITLE_FONT_PX);
+            let title = Style::new().font_size(TITLE_FONT_PX);
             ui.text(title, "Settings");
             if let Some(banner) = settings.get_banner() {
                 ui.banner(Tone::Warning, banner, |_| {});
@@ -569,7 +571,7 @@ fn write_section(
     ui.container(Style::new().col().expand_w().gap(HEADING_GAP), |ui| {
         let heading = Style::new()
             .pad_xy(HEADING_INDENT, 0)
-            .font(HEADING_FONT_PX)
+            .font_size(HEADING_FONT_PX)
             .text_color(theme.primary);
         ui.text(heading, title);
         let card = Style::new()
@@ -613,7 +615,7 @@ fn write_setting_text(
     notes: &[&str],
 ) {
     ui.container(styles.text, |ui| {
-        let label_style = Style::new().wrap().font(LABEL_FONT_PX);
+        let label_style = Style::new().wrap().font_size(LABEL_FONT_PX);
         ui.text(label_style, label);
         let note_style = Style::new().wrap().expand_w();
         for note in notes {
@@ -681,7 +683,7 @@ fn write_step_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, icon: char, is_ena
         .h(STEP_BUTTON_HEIGHT)
         .pad(0)
         .radius(STEP_BUTTON_RADIUS)
-        .font(STEP_FONT_PX);
+        .font_size(STEP_FONT_PX);
     ui.text(style, icon_text(icon));
 }
 

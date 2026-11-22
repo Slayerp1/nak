@@ -12,7 +12,7 @@ struct App {
 
 fn render(ui: &mut Ui, _frame: &Frame, app: &mut App) {
     ui.container(Style::new().col().pad(16).gap(8).bg(0x1E1E_2EFF), |ui| {
-        ui.text(Style::new().font(20).text_color(0xFFFF_FFFF), GREETING);
+        ui.text(Style::new().font_size(20).text_color(0xFFFF_FFFF), GREETING);
         let button = Style::new()
             .id(BUTTON)
             .w(120)

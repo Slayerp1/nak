@@ -272,7 +272,7 @@ fn measure_text_lines(name: &str, is_selected: bool) {
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
         for _ in 0..3_000 {
-            let style = Style::new().font(16).text_color(HOST_TEXT_COLOR);
+            let style = Style::new().font_size(16).text_color(HOST_TEXT_COLOR);
             ui.text(style, MEASURED_TEXT_LINE);
         }
     });
@@ -317,7 +317,7 @@ fn measure_card_board(board: Style, cards: &str) {
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(board, |ui| {
         let card = Style::new().col().w(200).expand_w().pad(8).bg(HOST_ROOT_BG);
-        let text = Style::new().wrap().expand_w().font(14);
+        let text = Style::new().wrap().expand_w().font_size(14);
         for _ in 0..10_000 {
             ui.container(card, |ui| {
                 ui.text(text.text_color(HOST_TEXT_COLOR), MEASURED_TEXT_LINE);
@@ -389,7 +389,7 @@ fn build_card_list(cards: usize) -> Vec<UiElement> {
 
 fn build_layout_tour(solver: &mut LayoutSolver) {
     let words = "word ".repeat(12);
-    let text = Style::new().font(14).text_color(HOST_TEXT_COLOR);
+    let text = Style::new().font_size(14).text_color(HOST_TEXT_COLOR);
     let mut ui = solver.begin_host_frame(0, 0);
     let field = ui.style_text_field(FIELD);
     let area = ui.style_text_area(OTHER_FIELD).h(32);
@@ -448,14 +448,14 @@ fn write_widths_with_no_sharing(ui: &mut Ui<&mut LayoutSolver>) {
     let node = Style::new().h(10).bg(HOST_ROOT_BG);
     ui.element(node.w(300).max_w(200));
     ui.element(node.w(100).min_w(150));
-    ui.text(Style::new().font(10).max_w(50), &"word ".repeat(10));
+    ui.text(Style::new().font_size(10).max_w(50), &"word ".repeat(10));
     ui.element(node.w(100).min_w(150).max_w(120));
     ui.container(Style::new().col().w(500), |ui| {
         ui.element(node.expand_w().max_w(320));
         ui.element(node.w_permille(800).max_w(300));
     });
     ui.container(Style::new().col().w(100), |ui| {
-        ui.text(Style::new().font(10).min_w(180), "ab");
+        ui.text(Style::new().font_size(10).min_w(180), "ab");
     });
 }
 
@@ -493,7 +493,7 @@ fn write_rows_that_share_up_to_caps(ui: &mut Ui<&mut LayoutSolver>) {
 }
 
 fn write_row_in_deficit_with_a_least_width(ui: &mut Ui<&mut LayoutSolver>) {
-    let wrap = Style::new().wrap().font(10);
+    let wrap = Style::new().wrap().font_size(10);
     ui.container(Style::new().row().w(250), |ui| {
         ui.text(wrap.min_w(120), &"word ".repeat(4));
         ui.text(wrap, &"word ".repeat(10));
@@ -541,13 +541,16 @@ fn write_wrap_row_of_every_kind(ui: &mut Ui<&mut LayoutSolver>, row: Style) {
         ui.element(Style::new().w(90).h(10));
         ui.element(Style::new().w(40).expand_w().expand_h().h(10));
         ui.element(Style::new().min_w(30).max_w(120).expand_w().h(10));
-        ui.text(Style::new().wrap().font(10), &words);
-        ui.text(Style::new().wrap().expand_w().max_w(150).font(10), &words);
+        ui.text(Style::new().wrap().font_size(10), &words);
+        ui.text(
+            Style::new().wrap().expand_w().max_w(150).font_size(10),
+            &words,
+        );
         ui.element(Style::new().w_permille(300).h(10));
         ui.container(Style::new().col().expand_w(), |ui| {
             ui.element(Style::new().w(70).h(10));
         });
-        ui.text(Style::new().wrap().expand_w().font(10), "ab cd");
+        ui.text(Style::new().wrap().expand_w().font_size(10), "ab cd");
         ui.element(Style::new().expand_w().h(10));
     });
 }
@@ -1806,7 +1809,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
         ui.container(line, |ui| {
             ui.element(least_above_most.expand_w().expand_h());
             ui.element(widest.w(u16::MAX).expand_w().expand_h());
-            ui.text(widest.wrap().expand_w().font(u16::MAX), "a b");
+            ui.text(widest.wrap().expand_w().font_size(u16::MAX), "a b");
             ui.element(Style::new().expand_w().expand_h());
         });
     });
@@ -2380,7 +2383,7 @@ fn an_expanding_wrap_text_and_wrap_row_share_the_free_width_of_a_row_and_break_i
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().row().w(400).pad(8).gap(8), |ui| {
         ui.element(Style::new().w(16).h(16));
-        ui.text(Style::new().wrap().expand_w().font(14), &message);
+        ui.text(Style::new().wrap().expand_w().font_size(14), &message);
         ui.container(Style::new().row().wrap().expand_w().gap(8), |ui| {
             for _ in 0..4 {
                 ui.element(Style::new().w(60).h(10));
@@ -2416,8 +2419,8 @@ fn a_child_wider_than_its_parent_stops_at_the_parent_unless_it_sets_a_width_or_h
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().col().expand_w(), |ui| {
             ui.element(Style::new().w(800).h(20));
-            ui.text(Style::new().wrap().expand_w().font(14), &paragraph);
-            ui.text(Style::new().wrap().font(14), &paragraph);
+            ui.text(Style::new().wrap().expand_w().font_size(14), &paragraph);
+            ui.text(Style::new().wrap().font_size(14), &paragraph);
         });
         ui.container(Style::new().col().w(200), |ui| {
             ui.element(Style::new().w(300).expand_w().h(10));
@@ -2643,7 +2646,7 @@ fn a_paragraph_beside_a_button_in_a_narrow_row_wraps_and_leaves_the_button_whole
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().row().gap(8), |ui| {
-            ui.text(Style::new().wrap().font(10), &"word ".repeat(10));
+            ui.text(Style::new().wrap().font_size(10), &"word ".repeat(10));
             ui.button(HOST_BUTTON, "Go", Variant::Secondary);
         });
     });
@@ -2674,7 +2677,7 @@ fn a_paragraph_beside_a_button_in_a_narrow_row_wraps_and_leaves_the_button_whole
 #[test]
 fn a_row_in_deficit_shrinks_each_fit_child_in_proportion_to_its_room_above_its_minimum() {
     let mut solver = LayoutSolver::new();
-    let wrap = Style::new().wrap().font(10);
+    let wrap = Style::new().wrap().font_size(10);
     let long = "word ".repeat(10);
     let short = "word ".repeat(4);
     let node = |width| Style::new().w(width).h(10);
@@ -2692,7 +2695,7 @@ fn a_row_in_deficit_shrinks_each_fit_child_in_proportion_to_its_room_above_its_m
             });
         });
         ui.container(Style::new().row().center_main().w(200).gap(8), |ui| {
-            ui.text(Style::new().font(10), "label");
+            ui.text(Style::new().font_size(10), "label");
             ui.text(wrap, &long);
             ui.element(Style::new().overlay().w(40).h(10));
         });
@@ -2747,7 +2750,7 @@ fn a_row_in_deficit_keeps_no_width_and_no_minimum_of_an_earlier_frame() {
         ui.container(Style::new().col(), |ui| {
             ui.container(Style::new().row().w(100).gap(8), |ui| {
                 for child in children {
-                    ui.text(child.font(10), "word word word");
+                    ui.text(child.font_size(10), "word word word");
                 }
             });
         });
@@ -2771,7 +2774,7 @@ fn a_row_in_deficit_keeps_no_width_and_no_minimum_of_an_earlier_frame() {
 fn a_host_text_of_three_parts_with_a_number_in_the_middle_and_an_empty_part_lands_as_one_text() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
-    let text_style = Style::new().font(16).text_color(HOST_TEXT_COLOR);
+    let text_style = Style::new().font_size(16).text_color(HOST_TEXT_COLOR);
     ui.container(Style::new().col(), |ui| {
         ui.text(text_style, ("cards: ", 10_000, ""));
         ui.text(text_style, "after");
@@ -2786,7 +2789,7 @@ fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and
  {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
-    let text_style = Style::new().font(16).text_color(HOST_TEXT_COLOR);
+    let text_style = Style::new().font_size(16).text_color(HOST_TEXT_COLOR);
     ui.container(Style::new().col().pad(8).gap(4).bg(HOST_ROOT_BG), |ui| {
         ui.container(Style::new().col().gap(4), |ui| {
             ui.text(text_style, "first");
@@ -2974,7 +2977,10 @@ fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().masonry().expand_w().pad(5).gap(10), |ui| {
             ui.container(card, |ui| {
-                ui.text(Style::new().wrap().expand_w().font(10), &"word ".repeat(8));
+                ui.text(
+                    Style::new().wrap().expand_w().font_size(10),
+                    &"word ".repeat(8),
+                );
             });
             for height in [60, 80, 50] {
                 ui.element(card.h(height));
@@ -3055,7 +3061,7 @@ fn a_fluid_masonry_stops_at_sixteen_columns_and_only_a_masonry_child_with_a_widt
 fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_glyphs() {
     let mut solver = LayoutSolver::new();
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    let style = Style::new().font(10).text_color(HOST_TEXT_COLOR);
+    let style = Style::new().font_size(10).text_color(HOST_TEXT_COLOR);
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col().w(36), |ui| {
         ui.text(style.wrap().w(36), "hello world");
@@ -3178,7 +3184,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
 // Catches an icon of the shared set that a press selects as text, the icons added last included
 #[test]
 fn a_press_on_an_icon_starts_no_selection() {
-    let style = Style::new().font(10).text_color(HOST_TEXT_COLOR);
+    let style = Style::new().font_size(10).text_color(HOST_TEXT_COLOR);
     let icons: Vec<String> = (0..ICON_COUNT)
         .filter_map(|offset| char::from_u32(ICON_CLOSE as u32 + offset))
         .map(String::from)
@@ -3226,7 +3232,7 @@ fn a_press_on_an_icon_starts_no_selection() {
 // from the visible text before it, and a drag past the short last row of a grid that jumps back to the row above.
 #[test]
 fn a_text_hit_resolves_inside_the_box_under_the_pointer() {
-    let style = Style::new().font(10).text_color(HOST_TEXT_COLOR);
+    let style = Style::new().font_size(10).text_color(HOST_TEXT_COLOR);
     let card = Style::new().col().w(60).gap(8).bg(PAINT_REST_BG);
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
@@ -3463,7 +3469,7 @@ fn a_card_lights_under_its_children_and_its_button_shows_its_active_paint_only_w
                 .bg(PAINT_REST_BG);
             let lit = Paint::new().border(PAINT_BORDER, 2).shadow(6);
             ui.container(card.id(CARD).hover(lit), |ui| {
-                let line = Style::new().font(14).text_color(HOST_TEXT_COLOR);
+                let line = Style::new().font_size(14).text_color(HOST_TEXT_COLOR);
                 ui.text(line, "a line of text");
                 let button = line.id(CARD_BUTTON).pad(4).bg(PAINT_REST_BG);
                 let hover = Paint::new().bg(PAINT_HOVER_BG).border(PAINT_BORDER, 1);
@@ -3522,7 +3528,7 @@ fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_a
     ui.container(Style::new().col().pad(8).gap(8), |ui| {
         ui.button(PRESS_ONLY, "go", Variant::Secondary);
         ui.toggle(ROW, "Live", true);
-        let text = Style::new().font(14).text_color(HOST_TEXT_COLOR);
+        let text = Style::new().font_size(14).text_color(HOST_TEXT_COLOR);
         let lit = Paint::new().bg(PAINT_HOVER_BG);
         ui.text(text.id(CARD).hover(lit), "hover only");
         ui.text(text, "plain");
@@ -3564,7 +3570,10 @@ fn an_element_with_no_id_lights_with_its_nearest_ancestor_with_an_id_and_with_no
         for row in [ROW, OTHER_ROW] {
             ui.container(Style::new().row().gap(8).id(row), |ui| {
                 ui.element(track);
-                ui.text(Style::new().font(14).text_color(HOST_TEXT_COLOR), "label");
+                ui.text(
+                    Style::new().font_size(14).text_color(HOST_TEXT_COLOR),
+                    "label",
+                );
             });
         }
         ui.element(block.hover(lit));
@@ -3781,8 +3790,8 @@ fn text_with_no_font_size_set_measures_at_16_px() {
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col().id(ROW), |ui| {
         ui.text(Style::new(), MEASURED_TEXT_LINE);
-        ui.text(Style::new().font(16), MEASURED_TEXT_LINE);
-        ui.text(Style::new().font(12), MEASURED_TEXT_LINE);
+        ui.text(Style::new().font_size(16), MEASURED_TEXT_LINE);
+        ui.text(Style::new().font_size(12), MEASURED_TEXT_LINE);
     });
     solve_at(&mut solver, 1280, 0);
     let [unset, sixteen, twelve] = [1, 2, 3].map(|index| solver.get_node_rect(index));
@@ -3871,7 +3880,10 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
         let card = Style::new().row().pad(8).gap(8).bg(PAINT_REST_BG).id(CARD);
         ui.container(card.hover(lit).active(pressed), |ui| {
             ui.button(DISABLED_ID, "off", Variant::Secondary);
-            ui.text(Style::new().font(14).text_color(HOST_TEXT_COLOR), "beside");
+            ui.text(
+                Style::new().font_size(14).text_color(HOST_TEXT_COLOR),
+                "beside",
+            );
         });
     });
     let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
@@ -4584,7 +4596,7 @@ fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
         let line = Style::new().row().wrap().expand_w().gap(10);
-        let text = Style::new().wrap().expand_w().font(10);
+        let text = Style::new().wrap().expand_w().font_size(10);
         let node = Style::new().w(100).h(20);
         ui.container(line, |ui| {
             ui.text(text.max_w(200), &words);
@@ -4597,10 +4609,10 @@ fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
         ui.container(Style::new().row().wrap().w(300).gap(10), |ui| {
             ui.element(Style::new().w(50).h(20));
             ui.container(Style::new().col().expand_w(), |ui| {
-                ui.text(Style::new().font(10), "ab");
+                ui.text(Style::new().font_size(10), "ab");
             });
             ui.container(Style::new().col().expand_w(), |ui| {
-                ui.text(Style::new().font(10), &"word ".repeat(30));
+                ui.text(Style::new().font_size(10), &"word ".repeat(30));
             });
         });
         ui.container(Style::new().row().wrap().w(300).gap(10), |ui| {
@@ -4936,7 +4948,7 @@ fn a_text_at_the_end_lies_against_the_end_and_a_spread_text_stays_at_the_start()
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new(), |ui| {
-        let text = Style::new().w(200).h(40).font(10);
+        let text = Style::new().w(200).h(40).font_size(10);
         ui.text(text.end_cross().end_main(), "abcd");
         ui.text(text.space_between(), "abcd");
     });
@@ -5282,12 +5294,12 @@ fn a_frame_that_replaces_one_with_as_many_elements_lays_out_like_it_does_in_a_ne
 fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
     let build_field_row = |solver: &mut LayoutSolver, text: &str| {
         let mut ui = solver.begin_host_frame(0, 0);
-        let field = Style::new().id(FIELD).font(14).pad(4);
+        let field = Style::new().id(FIELD).font_size(14).pad(4);
         ui.container(Style::new().col(), |ui| {
             ui.container(Style::new().row().gap(8).bg(HOST_ROOT_BG), |ui| {
                 ui.text_field_copy(field.text_color(HOST_TEXT_COLOR), text);
                 ui.element(Style::new().w(20).h(10).bg(HOST_ROOT_BG));
-                ui.text(Style::new().wrap().font(14), &"word ".repeat(20));
+                ui.text(Style::new().wrap().font_size(14), &"word ".repeat(20));
             });
         });
     };
@@ -5356,11 +5368,11 @@ fn a_baseline_row_lines_up_texts_containers_and_boxes_on_their_first_baselines()
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new(), |ui| {
         ui.container(Style::new().row().baseline_cross().gap(4), |ui| {
-            ui.text(Style::new().font(10), "ab");
-            ui.text(Style::new().font(20), "ab");
+            ui.text(Style::new().font_size(10), "ab");
+            ui.text(Style::new().font_size(20), "ab");
             ui.element(Style::new().w(10).h(30));
             ui.container(Style::new().pad(5), |ui| {
-                ui.text(Style::new().font(10), "ab");
+                ui.text(Style::new().font_size(10), "ab");
             });
         });
     });
@@ -5383,14 +5395,14 @@ fn each_line_of_a_baseline_wrap_and_a_stack_on_one_line_sit_on_their_own_baselin
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new(), |ui| {
         ui.container(Style::new().row().wrap().baseline_cross().w(100), |ui| {
-            ui.text(Style::new().font(20), "abcd");
+            ui.text(Style::new().font_size(20), "abcd");
             ui.element(Style::new().w(40).h(40));
-            ui.text(Style::new().font(10), "abcd");
+            ui.text(Style::new().font_size(10), "abcd");
             ui.element(Style::new().w(20).h(5));
         });
         ui.container(Style::new().row_or_col().baseline_cross().w(200), |ui| {
-            ui.text(Style::new().font(20), "ab");
-            ui.text(Style::new().font(10), "ab");
+            ui.text(Style::new().font_size(20), "ab");
+            ui.text(Style::new().font_size(10), "ab");
         });
     });
     solve_at(&mut solver, 300, 0);
@@ -5421,7 +5433,7 @@ fn a_column_on_the_baseline_keeps_its_children_at_the_start() {
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col().baseline_cross().w(100), |ui| {
         ui.element(Style::new().w(40).h(10));
-        ui.text(Style::new().font(10), "ab");
+        ui.text(Style::new().font_size(10), "ab");
     });
     solve_at(&mut solver, 300, 0);
     assert_eq!(collect_spans(&solver, 1..3), [[0, 0, 40], [0, 10, 12]]);
@@ -5433,7 +5445,7 @@ fn a_column_on_the_baseline_keeps_its_children_at_the_start() {
 fn underline_and_strikethrough_draw_one_rect_per_line_from_the_metrics_in_the_text_color() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
-    let text = Style::new().font(20).text_color(HOST_TEXT_COLOR);
+    let text = Style::new().font_size(20).text_color(HOST_TEXT_COLOR);
     ui.container(Style::new().pad(4), |ui| {
         ui.text(text.underline().strikethrough(), "abcd\nab");
         ui.text(text, "abcd");
@@ -5502,16 +5514,16 @@ fn a_masonry_on_the_baseline_gives_a_baseline_row_the_baseline_of_its_first_chil
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0, 0);
         ui.container(Style::new().row().baseline_cross(), |ui| {
-            ui.text(Style::new().font(40), "ab");
+            ui.text(Style::new().font_size(40), "ab");
             ui.element(Style::new().w(10).h(10));
-            ui.text(Style::new().font(40), "ab");
+            ui.text(Style::new().font_size(40), "ab");
         });
         solve_at(&mut solver, 300, 0);
         let mut ui = solver.begin_host_frame(0, 0);
         ui.container(Style::new().row().baseline_cross(), |ui| {
-            ui.text(Style::new().font(20), "ab");
+            ui.text(Style::new().font_size(20), "ab");
             ui.container(inner.w(40), |ui| {
-                ui.text(Style::new().font(10), "ab");
+                ui.text(Style::new().font_size(10), "ab");
             });
         });
         solve_at(&mut solver, 300, 0);
@@ -5532,7 +5544,7 @@ fn the_next_line_of_a_baseline_wrap_starts_where_pass3_ended_a_line_of_overflowi
     ui.container(Style::new(), |ui| {
         for row in [Style::new().row().wrap(), Style::new().row_or_col()] {
             ui.container(row.baseline_cross().w(100), |ui| {
-                ui.text(Style::new().font(40).w(60).h(10), "ab");
+                ui.text(Style::new().font_size(40).w(60).h(10), "ab");
                 ui.element(Style::new().w(60).h(10));
             });
         }
@@ -5558,8 +5570,8 @@ fn expand_h_leaves_the_children_of_a_baseline_row_at_their_heights() {
                 Style::new().row_or_col().w(200),
             ] {
                 ui.container(row.baseline_cross(), |ui| {
-                    ui.text(Style::new().font(40), "ab");
-                    ui.text(expand.font(14), "ab");
+                    ui.text(Style::new().font_size(40), "ab");
+                    ui.text(expand.font_size(14), "ab");
                 });
             }
         });
@@ -5592,7 +5604,7 @@ fn pass4_looks_up_no_glyph_past_a_full_slot_of_primitives() {
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new(), |ui| {
         ui.text(
-            Style::new().font(10).text_color(HOST_TEXT_COLOR),
+            Style::new().font_size(10).text_color(HOST_TEXT_COLOR),
             "abcdefghij",
         );
     });
@@ -5700,7 +5712,7 @@ fn measure_layout_solve_on_ten_thousand_fluid_cards_with_a_baked_max_w() {
     ui.container(Style::new().masonry().gap(8), |ui| {
         let card = Style::new().col().w(200).expand_w().pad(8).bg(HOST_ROOT_BG);
         let card = ui.bake(card.max_w(320));
-        let text = Style::new().wrap().expand_w().font(14);
+        let text = Style::new().wrap().expand_w().font_size(14);
         for index in 0..10_000 {
             ui.container(card.id(item_id("card", index)), |ui| {
                 ui.text(text.text_color(HOST_TEXT_COLOR), MEASURED_TEXT_LINE);

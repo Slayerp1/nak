@@ -218,7 +218,7 @@ fn is_shown(section: u32, wanted: u32) -> bool {
 
 fn write_bar(ui: &mut Ui, section: u32) {
     ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
-        ui.text(Style::new().font(20), "Showcase");
+        ui.text(Style::new().font_size(20), "Showcase");
         ui.badge(VERSION, Tone::Info);
         ui.container(ui.style_choice_group(), |ui| {
             for (index, label) in SECTION_LABELS.iter().enumerate() {
@@ -372,7 +372,7 @@ fn write_text(ui: &mut Ui) {
         ui.text(text, "Text");
         ui.container(Style::new().row().wrap().baseline_cross().gap(16), |ui| {
             for px in TEXT_SIZES {
-                ui.text(text.font(px as u16), (px, " px"));
+                ui.text(text.font_size(px as u16), (px, " px"));
             }
         });
         let body = text;
@@ -385,7 +385,7 @@ fn write_text(ui: &mut Ui) {
         });
         ui.container(Style::new().row().baseline_cross().gap(8), |ui| {
             for px in BASELINE_SIZES {
-                ui.text(text.font(px as u16), "Baseline");
+                ui.text(text.font_size(px as u16), "Baseline");
             }
         });
     });
@@ -408,7 +408,7 @@ fn write_sample(ui: &mut Ui, app: &App) {
                 ui.toggle(id, style.label, app.sample_styles[index]);
             }
         });
-        let mut sample = Style::new().font(app.sample_px);
+        let mut sample = Style::new().font_size(app.sample_px);
         for (style, on) in SAMPLE_STYLES.iter().zip(app.sample_styles) {
             if on {
                 sample = (style.apply)(sample);
@@ -490,7 +490,7 @@ const fn calculate_gradient_pixel(x: u32, y: u32, w: u32, h: u32) -> u32 {
 fn write_modal(ui: &mut Ui) {
     let theme = ui.theme;
     ui.modal(MODAL_BACKDROP, MODAL_WIDTH, |ui| {
-        ui.text(Style::new().font(20), "Modal");
+        ui.text(Style::new().font_size(20), "Modal");
         let body = Style::new().text_color(theme.text_muted);
         ui.text(body, "Close it here or click outside.");
         ui.button(CLOSE_MODAL, "Close", Variant::Primary);

@@ -178,7 +178,7 @@ fn write_pinned_bar(ui: &mut Ui, app: &mut App) {
             .pad_xy(16, 0)
             .gap(12);
         ui.container(row, |ui| {
-            ui.text(Style::new().font(20), "Dashboard");
+            ui.text(Style::new().font_size(20), "Dashboard");
             ui.container(Style::new().row().center_cross().gap(6), |ui| {
                 let count_field = Style::new()
                     .row()
@@ -232,25 +232,25 @@ fn write_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {
         ui.container(Style::new().row().expand_w().center_cross().gap(8), |ui| {
             let title = Style::new().wrap().expand_w();
             ui.text(title, TITLES[slot_idx]);
-            let badge = ui.style_badge(status.tone).h(24).font(14);
+            let badge = ui.style_badge(status.tone).h(24).font_size(14);
             ui.text(badge, status.label);
         });
-        let value_style = Style::new().font(24);
+        let value_style = Style::new().font_size(24);
         ui.text(value_style, value);
-        ui.text(Style::new().font(14).text_color(delta_color), delta);
+        ui.text(Style::new().font_size(14).text_color(delta_color), delta);
         ui.progress_bar(permille, status.tone);
         if !note.is_empty() {
             let note_style = Style::new()
                 .wrap()
                 .expand_w()
-                .font(14)
+                .font_size(14)
                 .text_color(theme.text_muted);
             ui.text(note_style, note);
         }
         ui.container(Style::new().row().gap(8), |ui| {
             let open = ui
                 .style_button(item_id(OPEN_ID_NAME, index), Variant::Secondary)
-                .font(14);
+                .font_size(14);
             ui.text(open, "Open");
         });
     });

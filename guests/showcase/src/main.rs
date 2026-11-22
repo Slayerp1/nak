@@ -132,14 +132,14 @@ struct App {
     sample_styles       : [bool; SAMPLE_STYLES.len()],
 }
 
-fn render(ui: &mut Ui, ctx: &Frame, app: &mut App) {
+fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     if !app.is_initialized {
         app.is_initialized = true;
         app.permille = FIRST_PERMILLE;
         app.sample_px = FIRST_SAMPLE_PX;
     }
-    let tick = (ctx.timestamp_us / ANIMATION_STEP_US) as u32;
-    apply_click(app, ctx.clicked_id, tick);
+    let tick = (frame.timestamp_us / ANIMATION_STEP_US) as u32;
+    apply_click(app, frame.clicked_id, tick);
     let section = app.section;
     let root = Style::new().col().bg(ui.theme.bg);
     let root = if section == CANVAS_SECTION {
@@ -158,15 +158,17 @@ fn render(ui: &mut Ui, ctx: &Frame, app: &mut App) {
                 write_telemetry(ui, app, tick);
             }
             if is_shown(section, TEXT_SECTION) {
-                write_text(ui);
-                write_sample(ui, app);
+                ui.container(Style::new().row().wrap().gap(12), |ui| {
+                    write_text(ui);
+                    write_sample(ui, app);
+                });
             }
             if is_shown(section, MASONRY) {
                 write_masonry(ui);
                 write_picture(ui);
             }
             if section == CANVAS_SECTION {
-                write_canvas(ui, ctx, app);
+                write_canvas(ui, frame, app);
             }
         });
         if app.modal_open {
@@ -438,10 +440,10 @@ fn write_picture(ui: &mut Ui) {
     });
 }
 
-fn write_canvas(ui: &mut Ui, ctx: &Frame, app: &mut App) {
+fn write_canvas(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let theme = ui.theme;
-    let [view_w, view_h] = find_watch(ctx, ROOT).map_or([0, 0], |entry| [entry.w, entry.h]);
-    let size = find_watch(ctx, CANVAS).map_or([1, 1], |entry| {
+    let [view_w, view_h] = find_watch(frame, ROOT).map_or([0, 0], |entry| [entry.w, entry.h]);
+    let size = find_watch(frame, CANVAS).map_or([1, 1], |entry| {
         [
             entry.dev_inner_w.clamp(1, MAX_CANVAS_WIDTH),
             entry.dev_inner_h.clamp(1, CANVAS_HEIGHT),

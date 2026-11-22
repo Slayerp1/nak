@@ -47,6 +47,7 @@ const FIELD_ID_NAME: &str = "field";
 const FOCUS_FIELD: u64 = id("focus_field");
 const SENT: u64 = id("sent");
 const NOTES: u64 = id("notes");
+const MESSAGE: u64 = id("message");
 const CANVAS: u64 = id("canvas");
 const OPEN_MODAL: u64 = id("open_modal");
 const CLOSE_MODAL: u64 = id("close_modal");
@@ -3439,6 +3440,28 @@ fn a_wheel_reaches_the_guest_only_over_a_page_that_cannot_scroll() {
     buffers.draw(&mut shell);
     shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
     assert!(shell.get_view(0).calculate_max_scroll_y() > 0);
+    shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now());
+    assert!(!shell.get_view(0).input.queue.has_waking_events());
+}
+
+// Catches a wheel near the top edge of a focused text area that reaches the guest, because the area was looked for at the
+// pointer moved up and left by the corner of the View.
+#[test]
+fn a_wheel_near_the_top_edge_of_a_focused_text_area_stays_out_of_the_guest() {
+    let files = GuestFiles::write("wheel_over_area", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "form");
+    buffers.draw(&mut shell);
+    assert_eq!(shell.get_view(0).calculate_max_scroll_y(), 0);
+    click_view_element(&mut shell, &mut buffers, MESSAGE);
+    buffers.draw(&mut shell);
+    let view = shell.get_view(0);
+    let rect = view
+        .get_solver()
+        .get_node_rect(find_view_element(view, MESSAGE));
+    let [x, y] = [rect.x + rect.w / 2, rect.y + 2];
+    assert_eq!(view.hit_test(x, y), MESSAGE);
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
     shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now());
     assert!(!shell.get_view(0).input.queue.has_waking_events());
 }

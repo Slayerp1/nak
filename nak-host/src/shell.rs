@@ -769,9 +769,7 @@ impl Shell {
             return false;
         };
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        let rect = self.calculate_view_rects()[index];
-        let [view_x, view_y] = [mouse_x - rect.min_x, mouse_y - rect.min_y];
-        if self.get_view(index).passes_wheel_to_guest(view_x, view_y) {
+        if self.get_view(index).passes_wheel_to_guest(mouse_x, mouse_y) {
             return self.send_wheel(index, delta);
         }
         let (wheel_px, is_notch) = match delta {

@@ -12,7 +12,8 @@
 //! closure its child.
 //! Layout runs on the Host after `render` returns, so guests never query sizes or coordinates, and
 //! window resizes re-run Host layout without invoking guest code unless the root element sets a `WATCH`.
-//! Only the root element scrolls vertically when its content exceeds the View height.
+//! Among containers, only the root element scrolls vertically when its content exceeds the View height
+//! (text inputs scroll on their own).
 //!
 //! # Styles
 //!
@@ -264,7 +265,8 @@ impl<S: ElementSink> Ui<S> {
     /// In a guest a `&str` is written as its address and has to live until `render()` returns. A string literal or a `static` lives long enough. A `&str` into a local array fails the frame with `TextSliceOutOfBounds`, because the Host reads no text on the stack, and `text_copy` takes that text.
     /// A `char`, a number, a `format_args!` and every part of a tuple are copied into the Frame Arena, a `&str` from the stack included.
     /// A buffer in `.data`, `.bss` or the heap passed to two `text` calls in one frame shows its last contents in both elements, because the Host reads the bytes after `render()` returns.
-    /// The Host draws printable ASCII, Greek and the `ICON_*` characters. Any other character draws as an empty box.
+    /// The Host renders text with embedded Inter and Cascadia Mono plus built-in `ICON_*` glyphs, and falls back to OS system
+    /// fonts for characters those faces lack. Any character no installed font covers draws as an empty box.
     #[inline]
     pub fn text(&mut self, style: impl IntoStyle, text: impl TextSource) -> Response {
         let mut element = self.build_element(style);

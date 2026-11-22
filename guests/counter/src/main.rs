@@ -13,15 +13,18 @@ struct App {
 }
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+    // Handle clicks at the top of render so every element below reflects the updated state
     match frame.clicked_id {
         MINUS => app.count -= 1,
         PLUS => app.count += 1,
         RESET => app.count = 0,
         _ => {}
     }
+    // 0 means no interactive element with an id was clicked in this frame
     if frame.clicked_id != 0 {
         app.presses += 1;
     }
+    // Copy the theme reference once so inner closures stay concise
     let theme = ui.theme;
     let root = Style::new().col().pad(24).gap(16).bg(theme.bg);
     ui.container(root, |ui| {
@@ -33,6 +36,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
             ui.container(Style::new().row().center_cross().gap(8), |ui| {
                 ui.icon_button(MINUS, ICON_MINUS, Variant::Secondary);
                 ui.icon_button(PLUS, ICON_PLUS, Variant::Primary);
+                // Passing DISABLED_ID renders the button disabled and stops clicks on it
                 let reset = if app.count == 0 { DISABLED_ID } else { RESET };
                 ui.button(reset, "Reset", Variant::Ghost);
             });

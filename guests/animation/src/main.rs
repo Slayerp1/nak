@@ -23,6 +23,7 @@ struct App {
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     if app.running {
+        // Clamp each frame step so a paused or hidden tab never causes a large jump
         app.elapsed_us += (frame.timestamp_us - app.last_us).min(MAX_STEP_US);
     }
     app.last_us = frame.timestamp_us;
@@ -32,6 +33,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
         _ => {}
     }
     if app.running {
+        // Request the next frame while running so the host keeps animating
         ui.request_redraw();
     }
     let theme = ui.theme;

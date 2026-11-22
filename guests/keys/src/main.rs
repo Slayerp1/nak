@@ -72,6 +72,7 @@ impl MouseButton {
 }
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+    // Ask the host to capture keyboard and pointer input when the user clicks this pane
     ui.request_capture();
     read_input(frame, app);
     let theme = ui.theme;
@@ -115,6 +116,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
             ),
         );
         ui.text(line, ("typed ", app.typed.as_str()));
+        // Querying is_hovered asks the host to re-render when the hovered element changes
         let hover = if ui.is_hovered(INPUT_LINE) {
             HOVERED_LABEL
         } else {
@@ -124,6 +126,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     });
 }
 
+// Drain raw pointer, wheel, and committed text events delivered since the previous frame
 fn read_input(frame: &Frame, app: &mut App) {
     for event in read_events(frame) {
         if let Some(pointer) = event.pointer() {

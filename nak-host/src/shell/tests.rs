@@ -4627,6 +4627,7 @@ fn open_guest_beside_home(files: &GuestFiles) -> Shell {
 
 fn open_two_guests(files: &GuestFiles) -> Shell {
     let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.fonts = HostFonts::with_empty_system();
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
     shell.load_into_view(1, View::open_file(&files.paths[1]), 1280, 800);

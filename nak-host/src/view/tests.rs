@@ -607,7 +607,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     let path = env::temp_dir().join(format!("nak-solve-cache-{}.nak", process::id()));
     fs::write(&path, &packed.image).unwrap();
     let mut view = View::open_file(&path).unwrap();
-    let mut fonts = HostFonts::new();
+    let mut fonts = HostFonts::with_empty_system();
     let viewport = FrameContext {
         viewport_w: CACHE_VIEW_W,
         viewport_h: CACHE_VIEW_H,
@@ -687,7 +687,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
 #[test]
 fn idle_frames_with_visible_pixels_point_into_the_atlas_slot_they_are_given() {
     let mut view = open_showcase("nak-solve-slots");
-    let mut fonts = HostFonts::new();
+    let mut fonts = HostFonts::with_empty_system();
     let viewport = FrameContext {
         viewport_w: CACHE_VIEW_W,
         viewport_h: CACHE_VIEW_H,
@@ -735,7 +735,7 @@ fn idle_frames_with_visible_pixels_point_into_the_atlas_slot_they_are_given() {
 #[test]
 fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one() {
     let mut view = open_showcase("nak-solve-pointer");
-    let mut fonts = HostFonts::new();
+    let mut fonts = HostFonts::with_empty_system();
     let viewport = FrameContext {
         viewport_w: CACHE_VIEW_W,
         viewport_h: CACHE_VIEW_H,

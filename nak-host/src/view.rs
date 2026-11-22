@@ -201,6 +201,8 @@ pub struct View {
     /// Whether the last frame the guest received carried `FRAME_INPUT_HIDDEN`.
     guest_sees_hidden  : bool,
     last_hidden_run_us : u64,
+    /// The zoom the user gave this pane in percent, or `None` while it follows the default zoom of the settings.
+    zoom_pct           : Option<u16>,
 }
 
 impl View {
@@ -529,6 +531,15 @@ impl View {
             field.edit.rescale(from, to);
         }
         self.solver.set_scale(to);
+    }
+
+    pub fn zoom_pct(&self) -> Option<u16> {
+        self.zoom_pct
+    }
+
+    /// The scale of the zoom reaches the View only through `set_scale`.
+    pub fn set_zoom_pct(&mut self, zoom_pct: Option<u16>) {
+        self.zoom_pct = zoom_pct;
     }
 
     /// Whether a running guest has not seen the element with the focus yet, or an edit or an Enter of a field.
@@ -1178,12 +1189,18 @@ impl View {
         (self.content_h - self.view_h).max(0)
     }
 
-    pub fn calculate_scroll_thumb(&self) -> Option<ScrollThumb> {
-        self.calculate_scroll_thumb_at(self.input.scroll_y)
+    /// The thumb of the scrollbar, which belongs to the chrome and keeps its least length at `chrome_scale_permille`.
+    pub fn calculate_scroll_thumb(&self, chrome_scale_permille: u16) -> Option<ScrollThumb> {
+        self.calculate_scroll_thumb_at(self.input.scroll_y, chrome_scale_permille)
     }
 
-    pub fn drag_scroll_thumb(&mut self, start_scroll_y: i32, shift_px: i32) -> bool {
-        let Some(thumb) = self.calculate_scroll_thumb() else {
+    pub fn drag_scroll_thumb(
+        &mut self,
+        start_scroll_y: i32,
+        shift_px: i32,
+        chrome_scale_permille: u16,
+    ) -> bool {
+        let Some(thumb) = self.calculate_scroll_thumb(chrome_scale_permille) else {
             return false;
         };
         let track = i64::from(self.view_h - thumb.length);
@@ -1225,10 +1242,16 @@ impl View {
     }
 
     /// Moves the page one page step toward `pointer_y` on its scrollbar track, and returns false once the thumb at the destination of the page covers the pointer.
-    pub fn step_track_page(&mut self, pointer_y: i32, glides: bool) -> bool {
+    pub fn step_track_page(
+        &mut self,
+        pointer_y: i32,
+        glides: bool,
+        chrome_scale_permille: u16,
+    ) -> bool {
         let destination_y = self.input.glide.calculate_destination(self.input.scroll_y);
         let destination_y = destination_y.clamp(0, self.calculate_max_scroll_y());
-        let Some(thumb) = self.calculate_scroll_thumb_at(destination_y) else {
+        let Some(thumb) = self.calculate_scroll_thumb_at(destination_y, chrome_scale_permille)
+        else {
             return false;
         };
         let page_px = self.calculate_page_step_px();
@@ -1467,6 +1490,7 @@ impl View {
             is_hidden: false,
             guest_sees_hidden: false,
             last_hidden_run_us: 0,
+            zoom_pct: None,
         }
     }
 
@@ -1485,7 +1509,9 @@ impl View {
 
     fn replace(&mut self, view: Self) {
         let scale_permille = self.scale_permille();
+        let zoom_pct = self.zoom_pct;
         *self = view;
+        self.zoom_pct = zoom_pct;
         self.set_scale(scale_permille);
     }
 
@@ -1624,8 +1650,12 @@ impl View {
         field.filter(|field| field.id == hot_id && field.edit.is_multiline())
     }
 
-    fn calculate_scroll_thumb_at(&self, scroll_y: i32) -> Option<ScrollThumb> {
-        let min_length = to_device_size(SCROLL_THUMB_MIN_PX as u32, self.scale_permille()) as i32;
+    fn calculate_scroll_thumb_at(
+        &self,
+        scroll_y: i32,
+        chrome_scale_permille: u16,
+    ) -> Option<ScrollThumb> {
+        let min_length = to_device_size(SCROLL_THUMB_MIN_PX as u32, chrome_scale_permille) as i32;
         if self.content_h <= self.view_h || self.view_h <= min_length {
             return None;
         }

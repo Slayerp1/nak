@@ -529,7 +529,7 @@ fn the_scroll_thumb_spans_the_pane_keeps_its_minimum_and_moves_the_content_by_it
         view
     };
     assert_eq!(
-        open_page(HostPage::Home, 728).calculate_scroll_thumb(),
+        open_page(HostPage::Home, 728).calculate_scroll_thumb(DEFAULT_SCALE_PERMILLE),
         None
     );
 
@@ -540,30 +540,34 @@ fn the_scroll_thumb_spans_the_pane_keeps_its_minimum_and_moves_the_content_by_it
         "content_h {}",
         licenses.content_h
     );
-    let top = licenses.calculate_scroll_thumb().unwrap();
+    let top = licenses
+        .calculate_scroll_thumb(DEFAULT_SCALE_PERMILLE)
+        .unwrap();
     assert_eq!(top.offset, 0);
     assert_eq!(top.length, SCROLL_THUMB_MIN_PX);
     licenses.input.scroll_y = range;
-    let end = licenses.calculate_scroll_thumb().unwrap();
+    let end = licenses
+        .calculate_scroll_thumb(DEFAULT_SCALE_PERMILLE)
+        .unwrap();
     assert_eq!(end.offset + end.length, LICENSES_VIEW_H);
 
     let track = LICENSES_VIEW_H - SCROLL_THUMB_MIN_PX;
     let start = range / 3;
     licenses.input.scroll_y = start;
-    assert!(!licenses.drag_scroll_thumb(start, 0));
+    assert!(!licenses.drag_scroll_thumb(start, 0, DEFAULT_SCALE_PERMILLE));
     assert_eq!(licenses.input.scroll_y, start);
-    assert!(licenses.drag_scroll_thumb(start, THUMB_SHIFT_PX));
+    assert!(licenses.drag_scroll_thumb(start, THUMB_SHIFT_PX, DEFAULT_SCALE_PERMILLE));
     assert_eq!(
         licenses.input.scroll_y,
         start + THUMB_SHIFT_PX * range / track
     );
-    assert!(licenses.drag_scroll_thumb(start, -LICENSES_VIEW_H));
+    assert!(licenses.drag_scroll_thumb(start, -LICENSES_VIEW_H, DEFAULT_SCALE_PERMILLE));
     assert_eq!(licenses.input.scroll_y, 0);
-    assert!(licenses.drag_scroll_thumb(start, 2 * LICENSES_VIEW_H));
+    assert!(licenses.drag_scroll_thumb(start, 2 * LICENSES_VIEW_H, DEFAULT_SCALE_PERMILLE));
     assert_eq!(licenses.input.scroll_y, range);
 
     let short = open_page(HostPage::Licenses, SCROLL_THUMB_MIN_PX);
-    assert_eq!(short.calculate_scroll_thumb(), None);
+    assert_eq!(short.calculate_scroll_thumb(DEFAULT_SCALE_PERMILLE), None);
 }
 
 #[test]

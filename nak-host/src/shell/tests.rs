@@ -25,12 +25,12 @@ use crate::sandbox::test_support::{
     counted_output_loop_image, signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
-use crate::scale::to_logical_size;
+use crate::scale::{DEFAULT_ZOOM_PCT, to_logical_size};
 use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences};
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
 use crate::view::tests::SentEvent;
-use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
+use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, ScrollThumb, calculate_hot_frame_instructions};
 use nak_abi::{
     CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED,
     FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
@@ -1032,7 +1032,7 @@ fn a_shift_press_below_the_thumb_steps_by_pages_until_the_thumb_covers_the_point
         buffers.draw(&mut shell);
     }
     assert!(first_repeat_at.is_some_and(|repeat_at| repeat_at >= pressed_at + TRACK_REPEAT_DELAY));
-    let thumb = shell.get_view(0).calculate_scroll_thumb().unwrap();
+    let thumb = read_scroll_thumb(&shell, 0);
     let pointer_in_pane = pointer_y - rect.min_y;
     assert!((thumb.offset..thumb.offset + thumb.length).contains(&pointer_in_pane));
     assert!(release_left(&mut shell));
@@ -1060,7 +1060,7 @@ fn with_track_pages_a_plain_press_steps_a_page_and_a_shift_press_jumps() {
     assert_eq!(shell.get_view(0).input.scroll_y, page_px);
     release_left(&mut shell);
     buffers.draw(&mut shell);
-    let thumb = shell.get_view(0).calculate_scroll_thumb().unwrap();
+    let thumb = read_scroll_thumb(&shell, 0);
     assert!(pointer_in_pane >= thumb.offset + thumb.length);
 
     shell.record_modifiers(ModifiersState::SHIFT);
@@ -1221,9 +1221,14 @@ fn a_click_on_always_visible_moves_the_settings_view_below_its_bar_in_the_same_p
     let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
     assert_eq!(shell.calculate_view_rects()[0].min_y, pane.min_y);
     let settings_page = shell.get_view(0);
-    let always = find_settings_button(settings_page, SettingsAction::AlwaysShowAddressBar);
+    let always = find_settings_button(settings_page, SettingsAction::AlwaysShowAddressBar).unwrap();
+    let rect = (settings_page.get_solver()).get_node_rect(find_view_element(settings_page, always));
+    shell
+        .get_view_mut(0)
+        .scroll_by(pane.min_y + i32::from(pane.get_height()) / 2 - rect.y);
+    buffers.draw(&mut shell);
 
-    press_view_element(&mut shell, always.unwrap());
+    press_view_element(&mut shell, always);
     let below_bar = pane.min_y + i32::from(BAR_HEIGHT);
     assert_eq!(shell.calculate_view_rects()[0].min_y, below_bar);
     let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
@@ -1817,7 +1822,7 @@ fn the_pane_the_divider_and_the_thumb_at_1250_lie_on_their_device_rects_and_a_pr
     let band = ClipRect::from_viewport(line.min_x - 5, line.min_y, 10, line.get_height().into());
     assert_eq!(to_clip(find_shell_rect(&shell, DIVIDER_X).unwrap()), band);
     let rect = shell.calculate_view_rects()[1];
-    let thumb = shell.get_view(1).calculate_scroll_thumb().unwrap();
+    let thumb = read_scroll_thumb(&shell, 1);
     let painted = solver.get_node_rect(find_index(item_id(SCROLLBAR_ID_NAME, 1)) + 2);
     assert_eq!(
         [painted.y, painted.h],
@@ -1953,7 +1958,7 @@ fn the_scale_the_window_has_changes_nothing_and_a_new_one_ends_the_thumb_drag_an
     let mut shell = open_licenses_panes(0);
     buffers.draw(&mut shell);
     let rect = shell.calculate_view_rects()[0];
-    let thumb = shell.get_view(0).calculate_scroll_thumb().unwrap();
+    let thumb = read_scroll_thumb(&shell, 0);
     let band_x = f64::from(rect.max_x - i32::from(SCROLLBAR_BAND_PX / 2));
     let grab_y = f64::from(rect.min_y + thumb.offset + thumb.length / 2);
     shell.record_pointer(PhysicalPosition::new(band_x, grab_y));
@@ -4550,7 +4555,7 @@ fn dragging_the_scroll_thumb_scrolls_its_pane_a_press_below_it_centers_it_and_th
     buffers.draw(&mut shell);
     let rect = shell.calculate_view_rects()[0];
     let band_x = f64::from(rect.max_x - i32::from(SCROLLBAR_BAND_PX / 2));
-    let thumb = shell.get_view(0).calculate_scroll_thumb().unwrap();
+    let thumb = read_scroll_thumb(&shell, 0);
     let track = i32::from(rect.get_height()) - thumb.length;
     let grab_y = f64::from(rect.min_y + thumb.offset + thumb.length / 2);
     shell.record_pointer(PhysicalPosition::new(band_x, grab_y));
@@ -4576,7 +4581,7 @@ fn dragging_the_scroll_thumb_scrolls_its_pane_a_press_below_it_centers_it_and_th
     shell.record_pointer(PhysicalPosition::new(band_x, f64::from(press_y)));
     buffers.draw(&mut shell);
     press_left(&mut shell);
-    let centered = shell.get_view(0).calculate_scroll_thumb().unwrap();
+    let centered = read_scroll_thumb(&shell, 0);
     let center_y = rect.min_y + centered.offset + centered.length / 2;
     assert!(
         (center_y - press_y).abs() <= 1,
@@ -4603,7 +4608,7 @@ fn the_divider_wins_where_it_meets_a_scrollbar_and_each_scrollbar_scrolls_its_ow
     );
 
     let band_x = f64::from(left.max_x - i32::from(SCROLLBAR_BAND_PX) + 2);
-    let thumb = shell.get_view(0).calculate_scroll_thumb().unwrap();
+    let thumb = read_scroll_thumb(&shell, 0);
     let grab_y = left.min_y + thumb.offset + thumb.length / 2;
     shell.record_pointer(PhysicalPosition::new(band_x, f64::from(grab_y)));
     buffers.draw(&mut shell);
@@ -4639,7 +4644,7 @@ fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() 
     let mut shell = open_licenses_panes(1);
     buffers.draw(&mut shell);
     let left = shell.calculate_view_rects()[0];
-    let thumb = shell.get_view(0).calculate_scroll_thumb().unwrap();
+    let thumb = read_scroll_thumb(&shell, 0);
     let grab_y = f64::from(left.min_y + thumb.offset + thumb.length / 2);
     shell.record_pointer(PhysicalPosition::new(f64::from(left.max_x - 10), grab_y));
     buffers.draw(&mut shell);
@@ -4774,6 +4779,398 @@ fn a_held_resize_key_steps_once_per_120_ms_every_press_steps_and_a_reset_centers
         release_left(&mut shell);
     }
     assert_eq!(read_cut(&shell), centered);
+}
+
+// Catches a zoom of one pane that reaches the chrome or the other pane, a step that moves the top of the page off its place,
+// a scroll that creeps a pixel on every round trip between two zooms, and a step to the zoom the pane already has that drops
+// the clicks of a double click.
+#[test]
+fn a_zoom_step_scales_its_pane_alone_and_keeps_the_top_of_the_page_in_place() {
+    let mut shell = open_licenses_panes(1);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let bar = find_shell_rect(&shell, id("bar")).unwrap();
+    let body_top = shell.body_rect.min_y;
+    shell.get_view_mut(0).input.scroll_y = OFF_GRID_SCROLL_Y;
+    assert!(shell.zoom_view(0, 175));
+    let is_on_top = |shell: &Shell| {
+        let scroll_y = f64::from(shell.get_view(0).input.scroll_y);
+        (scroll_y - f64::from(OFF_GRID_SCROLL_Y) * 1.75).abs() <= 1.0
+    };
+    assert!(is_on_top(&shell));
+    buffers.draw(&mut shell);
+    assert!(is_on_top(&shell));
+    let scales = [0, 1].map(|index| shell.get_view(index).scale_permille());
+    assert_eq!(scales, [1750, DEFAULT_SCALE_PERMILLE]);
+    assert_eq!(shell.scale_permille(), DEFAULT_SCALE_PERMILLE);
+    let bar_now = find_shell_rect(&shell, id("bar")).unwrap();
+    assert_eq!([bar_now.y, bar_now.h], [bar.y, bar.h]);
+    assert_eq!(shell.body_rect.min_y, body_top);
+
+    shell.get_view_mut(0).input.scroll_y = 999;
+    for _ in 0..20 {
+        shell.zoom_view(0, DEFAULT_ZOOM_PCT);
+        shell.zoom_view(0, 175);
+    }
+    assert!(shell.get_view(0).input.scroll_y.abs_diff(999) <= 1);
+
+    shell.record_pointer(PhysicalPosition::new(300.0, 400.0));
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    release_left(&mut shell);
+    shell.zoom_view(0, 175);
+    assert!(shell.clicks.is_some());
+    shell.zoom_view(0, 150);
+    assert!(shell.clicks.is_none());
+}
+
+// Catches a change of the display scale that drops the zoom of a View or gives the chrome the zoom of a View.
+#[test]
+fn a_new_display_scale_reaches_the_chrome_and_every_view_at_its_zoom() {
+    let mut shell = open_licenses_panes(1);
+    assert!(shell.zoom_view(0, 150));
+    assert!(shell.set_scale(1250));
+    let scales = [0, 1].map(|index| shell.get_view(index).scale_permille());
+    assert_eq!(
+        [scales[0], scales[1], shell.scale_permille()],
+        [1875, 1250, 1250]
+    );
+}
+
+// Catches a zoom that a reload, an address opened in the pane or a file dropped on it drops, and a new tab or pane that opens
+// at the zoom of another pane.
+#[test]
+fn a_pane_keeps_its_zoom_through_a_reload_an_address_and_a_dropped_file_and_new_panes_open_at_the_default()
+ {
+    let files = GuestFiles::write("zoom_kept", 2);
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let read_zoom = |view: &View| (view.zoom_pct(), view.scale_permille());
+    let zoomed = (Some(150), 1500);
+    assert!(shell.zoom_view(0, 150));
+    shell.apply_shell_action(item_id(BAR_RELOAD_ID_NAME, 0), 1280, 800);
+    assert_eq!(read_zoom(shell.get_view(0)), zoomed);
+
+    let edit = TextEdit::new(HostPage::Licenses.get_address(), usize::MAX, false);
+    shell.mode = Mode::EditingAddress {
+        edit,
+        is_dragging: false,
+    };
+    shell.open_address(1280, 800);
+    assert_eq!(
+        shell.get_view(0).get_address(),
+        HostPage::Licenses.get_address()
+    );
+    assert_eq!(read_zoom(shell.get_view(0)), zoomed);
+
+    buffers.draw(&mut shell);
+    let pane = shell.calculate_view_rects()[0];
+    let middle = [
+        pane.min_x + i32::from(pane.get_width()) / 2,
+        pane.min_y + i32::from(pane.get_height()) / 2,
+    ];
+    let [x, y] = middle.map(f64::from);
+    drop_files(&mut shell, x, y, &files.paths[1..]);
+    assert_eq!(shell.get_view(0).get_address(), files.get_address(1));
+    assert_eq!(read_zoom(shell.get_view(0)), zoomed);
+
+    shell.apply_shell_action(NEW_VIEW, 1280, 800);
+    assert_eq!(read_zoom(shell.get_view(1)), (None, DEFAULT_SCALE_PERMILLE));
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    assert_eq!(
+        read_zoom(shell.get_active_view()),
+        (None, DEFAULT_SCALE_PERMILLE)
+    );
+}
+
+// Catches a default zoom of the settings file that the first View misses until the settings page changes it, and a View at
+// the default zoom that shows a badge.
+#[test]
+fn the_first_view_opens_at_the_default_zoom_of_the_settings_file_with_no_badge() {
+    let dir = TempDir::create("shell-default-zoom");
+    fs::write(dir.path.join("settings.cfg"), "default_zoom=150\n").unwrap();
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    shell.set_settings(read_temp_settings(&dir, Settings::default()));
+    shell.set_scale(DEFAULT_SCALE_PERMILLE);
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    assert_eq!(shell.get_view(0).scale_permille(), 1500);
+    assert!(find_shell_rect(&shell, VIEW_BAR).is_some());
+    assert!(find_shell_rect(&shell, item_id(ZOOM_RESET_ID_NAME, 0)).is_none());
+}
+
+// Catches a zoom key that only one layout or only the main block of keys reaches, a = that zooms out from the key of a Czech
+// layout it sits on, an Insert of the numpad that resets the zoom, a key that steps another pane than the active one, a Ctrl wheel that zooms the active pane in place of the pane under the pointer or scrolls it as well, fractions of a
+// touchpad that are lost, and a fraction that stays after Ctrl goes up.
+#[test]
+fn ctrl_with_the_zoom_keys_steps_the_active_pane_and_ctrl_with_the_wheel_the_pane_under_the_pointer()
+ {
+    let mut shell = open_licenses_panes(1);
+    shell.activate_view(1);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let press = |shell: &mut Shell, text: &str, code: KeyCode| {
+        let key = Key::Character(text.into());
+        let active_view = shell.get_tab().active_view as u32;
+        let id = find_zoom_shortcut_id(&key, PhysicalKey::Code(code), active_view).unwrap();
+        shell.apply_shell_action(id, 1280, 800);
+        shell.get_view(1).zoom_pct()
+    };
+    assert_eq!(press(&mut shell, "=", KeyCode::Equal), Some(110));
+    assert_eq!(press(&mut shell, "+", KeyCode::NumpadAdd), Some(125));
+    assert_eq!(press(&mut shell, "-", KeyCode::Minus), Some(110));
+    assert_eq!(press(&mut shell, "0", KeyCode::Digit0), None);
+    assert_eq!(press(&mut shell, "+", KeyCode::BracketRight), Some(110));
+    assert_eq!(press(&mut shell, "à", KeyCode::Digit0), None);
+    assert_eq!(press(&mut shell, "´", KeyCode::Equal), Some(110));
+    assert_eq!(press(&mut shell, "=", KeyCode::Minus), Some(125));
+    assert_eq!(press(&mut shell, "-", KeyCode::Slash), Some(110));
+    assert_eq!(press(&mut shell, "0", KeyCode::Digit0), None);
+    let insert = Key::Named(NamedKey::Insert);
+    let numpad_0 = PhysicalKey::Code(KeyCode::Numpad0);
+    assert_eq!(find_zoom_shortcut_id(&insert, numpad_0, 1), None);
+    assert_eq!(shell.get_view(0).zoom_pct(), None);
+
+    let pane = shell.calculate_view_rects()[0];
+    let x = pane.min_x + i32::from(pane.get_width()) / 2;
+    let y = pane.min_y + i32::from(pane.get_height()) / 2;
+    shell.record_pointer(PhysicalPosition::new(x.into(), y.into()));
+    buffers.draw(&mut shell);
+    shell.record_modifiers(ModifiersState::CONTROL);
+    let now = Instant::now();
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0), now));
+    let zooms = [0, 1].map(|index| shell.get_view(index).zoom_pct());
+    assert_eq!(zooms, [Some(110), None]);
+    assert_eq!(shell.get_view(0).input.scroll_y, 0);
+    let fraction = MouseScrollDelta::LineDelta(0.0, 0.4);
+    assert!(!shell.scroll(fraction, now));
+    assert!(!shell.scroll(fraction, now));
+    assert!(shell.scroll(fraction, now));
+    assert_eq!(shell.get_view(0).zoom_pct(), Some(125));
+    assert!(!shell.scroll(fraction, now));
+    shell.record_modifiers(ModifiersState::empty());
+    shell.record_modifiers(ModifiersState::CONTROL);
+    assert!(!shell.scroll(fraction, now));
+    assert_eq!(shell.get_view(0).zoom_pct(), Some(125));
+    assert_eq!(shell.get_view(0).input.scroll_y, 0);
+}
+
+// Catches a Ctrl wheel that zooms while the setting is off, and zoom keys that the setting turns off.
+#[test]
+fn with_the_wheel_zoom_off_ctrl_with_the_wheel_scrolls_and_the_keys_still_zoom() {
+    let mut shell = open_licenses_panes(0);
+    shell.settings.values.zooms_with_wheel = false;
+    let mut buffers = FrameBuffers::new();
+    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    buffers.draw(&mut shell);
+    shell.record_modifiers(ModifiersState::CONTROL);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now()));
+    assert!(shell.get_view(0).input.scroll_y > 0);
+    assert_eq!(shell.get_view(0).zoom_pct(), None);
+    assert!(shell.apply_shell_action(ZOOM_IN, 1280, 800));
+    assert_eq!(shell.get_view(0).zoom_pct(), Some(110));
+}
+
+// Catches a captured guest that loses the Ctrl wheel to a zoom of its pane.
+#[test]
+fn a_captured_guest_takes_the_ctrl_wheel_and_its_pane_keeps_its_zoom() {
+    let files = GuestFiles::write("capture_ctrl_wheel", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_captured_keys(&files, &mut buffers);
+    shell.record_modifiers(ModifiersState::CONTROL);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0), Instant::now()));
+    buffers.draw(&mut shell);
+    let wheels: Vec<i32> = (shell.get_view(0).read_guest_events().iter())
+        .filter_map(|sent| sent.event.wheel())
+        .map(|wheel| wheel.dy_subpx)
+        .collect();
+    assert_eq!(wheels, [-16]);
+    assert_eq!(shell.get_view(0).zoom_pct(), None);
+}
+
+// Catches a badge on a pane that follows the default zoom, a badge that resets the active pane in place of the pane it sits on,
+// and a step back to the default zoom that keeps the badge.
+#[test]
+fn the_badge_shows_only_on_a_zoomed_pane_and_its_click_resets_that_pane() {
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    shell.render_opening_frame(1280, 800);
+    shell.apply_shell_action(NEW_VIEW, 1280, 800);
+    shell.close_address_edit();
+    shell.activate_view(0);
+    assert!(shell.zoom_view(1, 125));
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let reset_ids = [0, 1].map(|index| item_id(ZOOM_RESET_ID_NAME, index));
+    assert!(find_shell_rect(&shell, reset_ids[0]).is_none());
+    let badge = find_shell_rect(&shell, reset_ids[1]).unwrap();
+    let elements = shell.shell_solver.elements();
+    let index = (elements.iter())
+        .position(|element| element.id == reset_ids[1])
+        .unwrap();
+    assert_eq!(shell.shell_solver.get_element_text(index), "125%");
+
+    click_at(
+        &mut shell,
+        &mut buffers,
+        badge.x + badge.w / 2,
+        badge.y + badge.h / 2,
+    );
+    let view = shell.get_view(1);
+    assert_eq!(
+        (view.zoom_pct(), view.scale_permille()),
+        (None, DEFAULT_SCALE_PERMILLE)
+    );
+    assert_eq!(shell.get_tab().active_view, 0);
+    buffers.draw(&mut shell);
+    assert!(find_shell_rect(&shell, reset_ids[1]).is_none());
+
+    shell.apply_shell_action(ZOOM_IN, 1280, 800);
+    buffers.draw(&mut shell);
+    assert!(find_shell_rect(&shell, reset_ids[0]).is_some());
+    shell.apply_shell_action(ZOOM_OUT, 1280, 800);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.get_view(0).zoom_pct(), None);
+    assert!(find_shell_rect(&shell, reset_ids[0]).is_none());
+}
+
+// Catches a zoom step on a pane with its bar hidden that keeps the new zoom out of sight, a bar shown by the step that its
+// deadline leaves on screen, and a Ctrl wheel that stops after one step once that bar comes up under the pointer.
+#[test]
+fn a_zoom_step_shows_a_hidden_bar_until_its_deadline_and_the_wheel_over_that_bar_steps_on() {
+    let mut shell = open_licenses_panes(0);
+    let mut buffers = FrameBuffers::new();
+    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    buffers.draw(&mut shell);
+    assert!(find_shell_rect(&shell, VIEW_BAR).is_none());
+    assert!(shell.zoom_view(0, 110));
+    buffers.draw(&mut shell);
+    assert!(find_shell_rect(&shell, item_id(ZOOM_RESET_ID_NAME, 0)).is_some());
+    let now = Instant::now();
+    shell.advance_deadlines(now);
+    buffers.draw(&mut shell);
+    assert!(find_shell_rect(&shell, VIEW_BAR).is_some());
+    assert!(shell.advance_deadlines(now + BAR_REVEAL_DURATION));
+    buffers.draw(&mut shell);
+    assert!(find_shell_rect(&shell, VIEW_BAR).is_none());
+
+    let below_reveal_zone = shell.body_rect.min_y + i32::from(REVEAL_ZONE_PX + BAR_HEIGHT) / 2;
+    shell.record_pointer(PhysicalPosition::new(640.0, below_reveal_zone.into()));
+    buffers.draw(&mut shell);
+    assert!(find_shell_rect(&shell, VIEW_BAR).is_none());
+    shell.record_modifiers(ModifiersState::CONTROL);
+    let notch = MouseScrollDelta::LineDelta(0.0, 1.0);
+    assert!(shell.scroll(notch, now));
+    buffers.draw(&mut shell);
+    assert!(find_shell_rect(&shell, VIEW_BAR).is_some());
+    assert!(shell.scroll(notch, now));
+    assert_eq!(shell.get_view(0).zoom_pct(), Some(150));
+}
+
+// Catches a default zoom that moves a pane zoomed with Ctrl or leaves the other panes behind, an interface zoom that reaches the
+// pages, and a bar that keeps its height or a body that keeps its top at another interface zoom.
+#[test]
+fn the_default_zoom_moves_every_pane_but_a_zoomed_one_and_the_interface_zoom_moves_the_chrome_alone()
+ {
+    let dir = TempDir::create("shell-zoom-settings");
+    let mut shell = open_licenses_panes(2);
+    shell.set_settings(read_temp_settings(&dir, Settings::default()));
+    assert!(shell.zoom_view(1, 125));
+    let mut buffers = FrameBuffers::new();
+    let read_scales = |shell: &Shell| [0, 1, 2].map(|index| shell.get_view(index).scale_permille());
+    for default_zoom_pct in [100, 125, 150] {
+        let action = SettingsAction::SetDefaultZoom(default_zoom_pct);
+        shell.settings.apply_action(action);
+        shell.rebuild_from_settings();
+        buffers.draw(&mut shell);
+        let default_scale = compose_scale(DEFAULT_SCALE_PERMILLE, default_zoom_pct);
+        let at = format!("default zoom {default_zoom_pct}");
+        assert_eq!(
+            read_scales(&shell),
+            [default_scale, 1250, default_scale],
+            "{at}"
+        );
+        assert_eq!(shell.get_view(1).zoom_pct(), Some(125), "{at}");
+        let badge = find_shell_rect(&shell, item_id(ZOOM_RESET_ID_NAME, 1));
+        assert!(badge.is_some(), "{at}");
+    }
+
+    shell.settings.apply_action(SettingsAction::SetUiZoom(125));
+    shell.rebuild_from_settings();
+    buffers.draw(&mut shell);
+    assert_eq!(shell.scale_permille(), 1250);
+    let bar = find_shell_rect(&shell, id("bar")).unwrap();
+    let bar_h = to_device_px(BAR_HEIGHT.into(), 1250) as i32;
+    assert_eq!([bar.h, shell.body_rect.min_y], [bar_h, bar_h]);
+    assert_eq!(read_scales(&shell), [1500, 1250, 1500]);
+}
+
+// Catches a wheel notch, an arrow step, an autoscroll or the scroll of a selection at the edge of its pane that moves the page
+// by the interface zoom, which at 200 % doubles every turn of the wheel on the page.
+#[test]
+fn the_wheel_the_arrows_and_the_autoscroll_move_the_page_alike_at_every_interface_zoom() {
+    #[derive(Debug, PartialEq)]
+    struct PageMoves {
+        notch_px: f64,
+        arrow_px: i32,
+        autoscroll_speed: f64,
+        edge_scroll_speed: f64,
+    }
+    let read_moves = |ui_zoom_pct: u16| {
+        let mut shell = open_licenses_panes(0);
+        shell.settings.values.ui_zoom_pct = ui_zoom_pct;
+        shell.rebuild_from_settings();
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let notch_px = shell.calculate_wheel_px(0, 1.0);
+        assert!(shell.apply_scroll_key(&Key::Named(ArrowDown), Instant::now()));
+        let arrow_px = shell.get_view(0).input.scroll_y;
+        let origin = [640, 400];
+        let past_deadzone = 400 + shell.to_device(AUTOSCROLL_DEADZONE_PX) + 40;
+        shell.input.mouse_y = past_deadzone as i16;
+        let autoscroll_speed = shell.calculate_middle_scroll_speed(origin);
+        shell.input.mouse_y = (shell.calculate_view_rects()[0].max_y - 10) as i16;
+        PageMoves {
+            notch_px,
+            arrow_px,
+            autoscroll_speed,
+            edge_scroll_speed: shell.calculate_edge_scroll_speed(0),
+        }
+    };
+    let at_100 = read_moves(100);
+    assert!(at_100.notch_px > 0.0 && at_100.arrow_px > 0);
+    assert!(at_100.autoscroll_speed > 0.0 && at_100.edge_scroll_speed > 0.0);
+    assert_eq!(read_moves(200), at_100);
+}
+
+// Catches a least length of the thumb taken at the scale of the View, which halves the thumb at 50 % beside a scrollbar band
+// that keeps its width.
+#[test]
+fn the_thumb_keeps_its_least_length_at_every_zoom_of_its_view() {
+    let files = GuestFiles::write("zoom_thumb", 1);
+    let tall = UiElement {
+        parent_idx: u32::MAX,
+        height: 60_000,
+        ..UiElement::default()
+    };
+    fs::write(&files.paths[0], build_static_frame_image(&[tall], "")).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    let mut read_thumb_h = |shell: &mut Shell| {
+        buffers.draw(shell);
+        let solver = &shell.shell_solver;
+        let band = (solver.elements().iter())
+            .position(|element| element.id == item_id(SCROLLBAR_ID_NAME, 0))
+            .unwrap();
+        solver.get_node_rect(band + 2).h
+    };
+    let at_100 = read_thumb_h(&mut shell);
+    assert!(shell.zoom_view(0, 50));
+    assert_eq!(shell.get_view(0).scale_permille(), 500);
+    assert_eq!(read_thumb_h(&mut shell), at_100);
 }
 
 struct GuestFiles {
@@ -5345,6 +5742,11 @@ fn find_settings_button(view: &View, action: SettingsAction) -> Option<u64> {
     (view.get_solver().elements().iter())
         .map(|element| element.id)
         .find(|&id| find_settings_action(id) == Some(action))
+}
+
+fn read_scroll_thumb(shell: &Shell, index: usize) -> ScrollThumb {
+    let view = shell.get_view(index);
+    view.calculate_scroll_thumb(shell.scale_permille()).unwrap()
 }
 
 fn find_shell_rect(shell: &Shell, id: u64) -> Option<NodeRect> {

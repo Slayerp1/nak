@@ -12,6 +12,7 @@ use crate::data_dir::{
 use crate::os::associations::{Registration, read_registration, register, unregister};
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::os::files::open_in_shell;
+use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS};
 use crate::scroll::{ScrollPreferences, WheelStep};
 
 const SETTINGS_FILE_NAME: &str = "settings.cfg";
@@ -21,13 +22,19 @@ const SCROLLBAR_TRACK_KEY: &str = "scrollbar_track";
 const CLOSE_LAST_VIEW_KEY: &str = "close_last_view";
 const ADDRESS_BAR_KEY: &str = "address_bar";
 const SYMBOL_FETCH_KEY: &str = "symbol_fetch";
-const KNOWN_KEYS: [&str; 6] = [
+const DEFAULT_ZOOM_KEY: &str = "default_zoom";
+const UI_ZOOM_KEY: &str = "ui_zoom";
+const CTRL_WHEEL_ZOOM_KEY: &str = "ctrl_wheel_zoom";
+const KNOWN_KEYS: [&str; 9] = [
     SMOOTH_SCROLL_KEY,
     WHEEL_LINES_KEY,
     SCROLLBAR_TRACK_KEY,
     CLOSE_LAST_VIEW_KEY,
     ADDRESS_BAR_KEY,
     SYMBOL_FETCH_KEY,
+    DEFAULT_ZOOM_KEY,
+    UI_ZOOM_KEY,
+    CTRL_WHEEL_ZOOM_KEY,
 ];
 const ON: &str = "on";
 const OFF: &str = "off";
@@ -48,12 +55,31 @@ const REPORT_SECONDS_END: char = '-';
 const NO_DATA_DIR_ERROR: &str = "cannot save the change: nak found no data folder";
 const INVALID_VALUE_WARNING: &str = "Invalid value in settings.cfg, default used for";
 
-#[derive(Copy, Clone, Default)]
+#[rustfmt::skip]
+#[derive(Copy, Clone)]
 pub struct Settings {
-    pub scroll: ScrollPreferences,
-    pub close_last_view: CloseLastView,
-    pub always_shows_address_bar: bool,
-    pub fetches_symbols_on_load: bool,
+    pub scroll                   : ScrollPreferences,
+    pub close_last_view          : CloseLastView,
+    pub always_shows_address_bar : bool,
+    pub fetches_symbols_on_load  : bool,
+    /// The zoom of a page that the user has not zoomed, one of `ZOOM_STEPS`.
+    pub default_zoom_pct         : u16,
+    pub ui_zoom_pct              : u16,
+    pub zooms_with_wheel         : bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            scroll: ScrollPreferences::default(),
+            close_last_view: CloseLastView::default(),
+            always_shows_address_bar: false,
+            fetches_symbols_on_load: false,
+            default_zoom_pct: DEFAULT_ZOOM_PCT,
+            ui_zoom_pct: DEFAULT_ZOOM_PCT,
+            zooms_with_wheel: true,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -84,6 +110,9 @@ pub enum SettingsAction {
     AlwaysShowAddressBar,
     FetchSymbolsOnFault,
     FetchSymbolsOnLoad,
+    SetDefaultZoom(u16),
+    SetUiZoom(u16),
+    ToggleWheelZoom,
     Register,
     Unregister,
     OpenLatestCrashReport,
@@ -147,6 +176,20 @@ impl SettingsState {
             SettingsAction::AlwaysShowAddressBar => self.write_key(ADDRESS_BAR_KEY, ALWAYS),
             SettingsAction::FetchSymbolsOnFault => self.write_key(SYMBOL_FETCH_KEY, ON_FAULT),
             SettingsAction::FetchSymbolsOnLoad => self.write_key(SYMBOL_FETCH_KEY, ON_LOAD),
+            SettingsAction::SetDefaultZoom(zoom_pct) => {
+                self.write_key(DEFAULT_ZOOM_KEY, &zoom_pct.to_string());
+            }
+            SettingsAction::SetUiZoom(zoom_pct) => {
+                self.write_key(UI_ZOOM_KEY, &zoom_pct.to_string());
+            }
+            SettingsAction::ToggleWheelZoom => {
+                let value = if self.values.zooms_with_wheel {
+                    OFF
+                } else {
+                    ON
+                };
+                self.write_key(CTRL_WHEEL_ZOOM_KEY, value);
+            }
             SettingsAction::Register => self.change_registration(register),
             SettingsAction::Unregister => self.change_registration(unregister),
             SettingsAction::OpenLatestCrashReport => {
@@ -392,6 +435,9 @@ fn apply_value(values: &mut Settings, key: &str, value: &str) -> Option<()> {
         SYMBOL_FETCH_KEY => {
             values.fetches_symbols_on_load = parse_choice(value, ON_FAULT, ON_LOAD)?;
         }
+        DEFAULT_ZOOM_KEY => values.default_zoom_pct = parse_zoom(value)?,
+        UI_ZOOM_KEY => values.ui_zoom_pct = parse_zoom(value)?,
+        CTRL_WHEEL_ZOOM_KEY => values.zooms_with_wheel = parse_choice(value, OFF, ON)?,
         _ => {}
     }
     Some(())
@@ -409,6 +455,11 @@ fn parse_wheel_step(value: &str) -> Option<WheelStep> {
     (1..=MAX_WHEEL_LINES)
         .contains(&lines)
         .then_some(WheelStep::Lines(lines))
+}
+
+fn parse_zoom(value: &str) -> Option<u16> {
+    let zoom_pct = value.parse().ok()?;
+    ZOOM_STEPS.contains(&zoom_pct).then_some(zoom_pct)
 }
 
 fn parse_close_last_view(value: &str) -> Option<CloseLastView> {
@@ -483,6 +534,9 @@ pub(crate) mod tests {
         close_last_view: CloseLastView::HomeOnLastTab,
         always_shows_address_bar: false,
         fetches_symbols_on_load: false,
+        default_zoom_pct: DEFAULT_ZOOM_PCT,
+        ui_zoom_pct: DEFAULT_ZOOM_PCT,
+        zooms_with_wheel: true,
     };
 
     pub(crate) fn read_temp_settings(dir: &TempDir, os_defaults: Settings) -> SettingsState {
@@ -778,6 +832,51 @@ pub(crate) mod tests {
         assert_eq!(reports.count, 2);
         assert_eq!(reports.latest, crashes.join("nak-crash-100-7.txt"));
         assert!(!state.scan_crash_reports());
+    }
+
+    // Catches a zoom key that a write or a read loses, a zoom off the steps that the page could not mark as selected, and a
+    // reset that leaves a zoom key in the file.
+    #[test]
+    fn the_zoom_keys_round_trip_take_only_a_step_and_leave_with_a_reset() {
+        let dir = TempDir::create("settings-zoom");
+        let path = dir.path.join(SETTINGS_FILE_NAME);
+        let read_zoom = |values: Settings| {
+            (
+                values.default_zoom_pct,
+                values.ui_zoom_pct,
+                values.zooms_with_wheel,
+            )
+        };
+        let mut state = read_settings(&dir);
+        assert_eq!(read_zoom(state.values), (100, 100, true));
+        state.apply_action(SettingsAction::SetDefaultZoom(150));
+        state.apply_action(SettingsAction::SetUiZoom(75));
+        state.apply_action(SettingsAction::ToggleWheelZoom);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "default_zoom=150\nui_zoom=75\nctrl_wheel_zoom=off\n"
+        );
+        assert_eq!(read_zoom(state.values), (150, 75, false));
+        assert_eq!(read_zoom(read_settings(&dir).values), (150, 75, false));
+
+        fs::write(
+            &path,
+            "default_zoom=105\nui_zoom=0\nctrl_wheel_zoom=maybe\n",
+        )
+        .unwrap();
+        assert!(state.read_changed_file());
+        assert_eq!(read_zoom(state.values), (100, 100, true));
+        assert_eq!(
+            state.get_banner().unwrap(),
+            "Invalid value in settings.cfg, default used for default_zoom=105, ui_zoom=0, ctrl_wheel_zoom=maybe"
+        );
+
+        fs::write(&path, "default_zoom=50\nui_zoom=300\nctrl_wheel_zoom=off\n").unwrap();
+        assert!(state.read_changed_file());
+        assert_eq!(read_zoom(state.values), (50, 300, false));
+        state.apply_action(SettingsAction::ResetToDefaults);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        assert_eq!(read_zoom(state.values), (100, 100, true));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::glyphs::GLYPH_PAGES_BYTES;
 use crate::measure::measure;
 use crate::pipeline::filter_primitives;
 use crate::sandbox::test_support::test_header;
-use crate::scale::rescale_device_px;
+use crate::scale::{ZOOM_STEPS, compose_scale, rescale_device_px};
 use nak_abi::{
     A11Y_DISABLED, A11Y_MODAL, CONTAINER_COL, CONTAINER_ROW, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
     FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, ICON_PLUS, NakHeader,
@@ -588,6 +588,17 @@ fn solve_view(solver: &mut LayoutSolver, viewport: ClipRect, scroll_y: i32) {
         &mut DeterministicFonts::default(),
         &mut [],
     );
+}
+
+fn collect_zoom_scales(others: &[u16]) -> Vec<u16> {
+    let mut scales: Vec<u16> = [1000, 1250, 1500]
+        .into_iter()
+        .flat_map(|display| ZOOM_STEPS.map(|zoom_pct| compose_scale(display, zoom_pct)))
+        .chain(others.iter().copied())
+        .collect();
+    scales.sort_unstable();
+    scales.dedup();
+    scales
 }
 
 fn solve_painted(
@@ -5645,7 +5656,7 @@ fn pass4_looks_up_no_glyph_past_a_full_slot_of_primitives() {
 // rounded on its own after the solve would leave, and a last sibling that stops short of the inner edge of its row.
 #[test]
 fn siblings_that_share_a_row_meet_edge_to_edge_at_every_fractional_scale() {
-    for scale_permille in [1083, 1250, 1333, 1500, 1750, 2750] {
+    for scale_permille in collect_zoom_scales(&[1083, 1333, 2750]) {
         for count in 3..=7_u16 {
             let shares = [
                 Style::new().expand_w(),
@@ -6092,7 +6103,8 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
     };
     let mut solver = LayoutSolver::new();
     let mut entries = Vec::new();
-    for scale_permille in [1250, 1500, 1750] {
+    let from_whole_px = |scales: Vec<u16>| scales.into_iter().filter(|&scale| scale >= 1000);
+    for scale_permille in from_whole_px(collect_zoom_scales(&[])) {
         arena
             .capture(&mut solver, &[watched_root(WATCH_BOX_AND_VIS, 0), card], 0)
             .unwrap();
@@ -6107,7 +6119,7 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
         height,
         ..UiElement::default()
     };
-    for scale_permille in [1083, 1250, 1333, 1500, 2000, 2750] {
+    for scale_permille in collect_zoom_scales(&[1083, 1333, 2750]) {
         solver.set_scale(scale_permille);
         for content_h in [1, 21, 333, 1001] {
             let scrolled = [watched_root(WATCH_ALL_WITH_SCROLL, 3), filler(content_h)];

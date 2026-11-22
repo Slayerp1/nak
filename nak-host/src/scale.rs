@@ -17,6 +17,9 @@ use nak_abi::{
 
 pub(crate) const MIN_SCALE_PERMILLE: u16 = 250;
 pub(crate) const MAX_SCALE_PERMILLE: u16 = 10_000;
+/// The zooms of a page and of the interface, in percent, smallest first.
+pub const ZOOM_STEPS: [u16; 13] = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
+pub const DEFAULT_ZOOM_PCT: u16 = 100;
 #[cfg(target_arch = "x86_64")]
 const FACTOR_SHIFT: u32 = 26;
 #[cfg(target_arch = "x86_64")]
@@ -40,6 +43,18 @@ pub const fn resolve_scale_permille(scale_permille: u16) -> u16 {
     } else {
         scale_permille
     }
+}
+
+pub fn compose_scale(display_scale_permille: u16, zoom_pct: u16) -> u16 {
+    let scale = u32::from(display_scale_permille) * u32::from(zoom_pct) / 100;
+    scale.clamp(MIN_SCALE_PERMILLE.into(), MAX_SCALE_PERMILLE.into()) as u16
+}
+
+pub fn find_zoom_step(zoom_pct: u16, steps: i32) -> u16 {
+    let below = ZOOM_STEPS.partition_point(|&step| step <= zoom_pct);
+    let index = below as i64 - 1 + i64::from(steps);
+    let index = index.clamp(0, ZOOM_STEPS.len() as i64 - 1) as usize;
+    ZOOM_STEPS[index]
 }
 
 /// The device pixels of a length of `px` logical pixels, `floor(px * scale_permille / 1000)` up to `u32::MAX`.

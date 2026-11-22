@@ -265,6 +265,7 @@ pub(super) fn write_devtools(
     devtools: &DevTools,
     tab: &Tab,
     inspected: Option<InspectedElement>,
+    default_zoom_pct: u16,
 ) {
     let current = devtools.tab;
     let panel = ui
@@ -297,7 +298,9 @@ pub(super) fn write_devtools(
                 DevToolsTab::Performance => {
                     write_performance_rows(ui, devtools, tab.get_active_view())
                 }
-                DevToolsTab::Elements => write_elements_rows(ui, tab, inspected),
+                DevToolsTab::Elements => {
+                    write_elements_rows(ui, tab, inspected, default_zoom_pct);
+                }
                 DevToolsTab::Memory => write_memory_rows(ui, tab.get_active_view()),
                 DevToolsTab::Network => write_network_rows(ui, tab.get_active_view()),
             },
@@ -472,6 +475,7 @@ fn write_elements_rows(
     ui: &mut Ui<&mut LayoutSolver>,
     tab: &Tab,
     inspected: Option<InspectedElement>,
+    default_zoom_pct: u16,
 ) {
     let Some(inspected) = inspected else {
         write_row(ui, "element", "none, point at a pane");
@@ -502,6 +506,8 @@ fn write_elements_rows(
     write_row(ui, "rect", format_args!("x {x}, y {y}, w {w}, h {h}"));
     let percent = f64::from(scale_permille) / 10.0;
     write_row(ui, "scale", format_args!("{percent} %"));
+    let zoom_pct = view.zoom_pct().unwrap_or(default_zoom_pct);
+    write_row(ui, "zoom", format_args!("{zoom_pct} %"));
     write_row(ui, "flags", &format_layout_flags(element.layout_flags));
     let [top, right, bottom, left] = element.padding;
     write_row(ui, "padding", format_args!("{top} {right} {bottom} {left}"));
@@ -754,6 +760,7 @@ mod tests {
     use crate::sandbox::{
         MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak,
     };
+    use crate::scale::DEFAULT_ZOOM_PCT;
     use crate::shell::BODY_PADDING;
     use crate::view::GuestAddress;
     use nak_abi::FrameContext;
@@ -925,7 +932,9 @@ mod tests {
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0, 0);
             let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
-            ui.container(layer, |ui| write_devtools(ui, &devtools, &tab, None));
+            ui.container(layer, |ui| {
+                write_devtools(ui, &devtools, &tab, None, DEFAULT_ZOOM_PCT)
+            });
             let window = ClipRect::from_viewport(0, 0, window_w, 800);
             solver.solve(
                 window,
@@ -1046,7 +1055,7 @@ mod tests {
         let mut rows = LayoutSolver::new();
         let mut ui = rows.begin_host_frame(0, 0);
         ui.container(Style::new().col(), |ui| {
-            write_elements_rows(ui, &tab, Some(inspected));
+            write_elements_rows(ui, &tab, Some(inspected), DEFAULT_ZOOM_PCT);
         });
         let texts: Vec<&str> = (0..rows.elements().len())
             .map(|index| rows.frame_text(index))
@@ -1132,7 +1141,7 @@ mod tests {
             devtools.tab = devtools_tab;
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0, 0);
-            write_devtools(&mut ui, &devtools, &tab, inspected);
+            write_devtools(&mut ui, &devtools, &tab, inspected, DEFAULT_ZOOM_PCT);
             solver.solve(
                 window,
                 0,

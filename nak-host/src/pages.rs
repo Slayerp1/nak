@@ -5,10 +5,11 @@ use std::env;
 use crate::layout::LayoutSolver;
 use crate::os::associations::Registration;
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
+use crate::scale::ZOOM_STEPS;
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, SettingsAction, SettingsState};
 use nak_abi::{DISABLED_ID, ICON_MINUS, ICON_PLUS, RELEASE_DATE};
-use nak_ui::{Ext, Style, Tone, Ui, Variant, child_id, icon_text, id};
+use nak_ui::{Ext, Style, Tone, Ui, Variant, child_id, clicked_item, icon_text, id, item_id};
 
 pub const ABOUT_SCHEME: &str = "about:";
 const HOME_ADDRESS: &str = "about:home";
@@ -65,6 +66,9 @@ const AUTO_HIDE_ADDRESS_BAR: u64 = id("settings_auto_hide_address_bar");
 const ALWAYS_SHOW_ADDRESS_BAR: u64 = id("settings_always_show_address_bar");
 const FETCH_SYMBOLS_ON_FAULT: u64 = id("settings_fetch_symbols_on_fault");
 const FETCH_SYMBOLS_ON_LOAD: u64 = id("settings_fetch_symbols_on_load");
+const DEFAULT_ZOOM_ID_NAME: &str = "settings_default_zoom";
+const UI_ZOOM_ID_NAME: &str = "settings_ui_zoom";
+const WHEEL_ZOOM_TOGGLE: u64 = id("settings_wheel_zoom");
 const REGISTER: u64 = id("settings_register");
 const UNREGISTER: u64 = id("settings_unregister");
 const OPEN_LATEST_CRASH_REPORT: u64 = id("settings_open_latest_crash_report");
@@ -121,6 +125,8 @@ const SHORTCUT_GROUPS: [ShortcutGroup; 4] = [
             ("Alt+Enter",         "Open address in new tab"),
             ("Shift+Alt+Enter",   "Open address in new view"),
             ("F5 or Ctrl+R",      "Reload view"),
+            ("Ctrl++ or Ctrl+-",  "Zoom view, also Ctrl+wheel"),
+            ("Ctrl+0",            "Reset zoom"),
             ("F12",               "Toggle DevTools"),
             ("PgUp/PgDn",         "Scroll by page, also Space"),
             ("Home/End",          "Scroll to top or bottom"),
@@ -207,13 +213,20 @@ pub fn find_settings_action(id: u64) -> Option<SettingsAction> {
         ALWAYS_SHOW_ADDRESS_BAR => SettingsAction::AlwaysShowAddressBar,
         FETCH_SYMBOLS_ON_FAULT => SettingsAction::FetchSymbolsOnFault,
         FETCH_SYMBOLS_ON_LOAD => SettingsAction::FetchSymbolsOnLoad,
+        WHEEL_ZOOM_TOGGLE => SettingsAction::ToggleWheelZoom,
         REGISTER => SettingsAction::Register,
         UNREGISTER => SettingsAction::Unregister,
         OPEN_LATEST_CRASH_REPORT => SettingsAction::OpenLatestCrashReport,
         OPEN_CRASH_REPORTS => SettingsAction::OpenCrashReports,
         OPEN_DATA_DIR => SettingsAction::OpenDataDir,
         RESET_TO_DEFAULTS => SettingsAction::ResetToDefaults,
-        _ => return None,
+        _ => {
+            if let Some(zoom_pct) = find_zoom_step_item(id, DEFAULT_ZOOM_ID_NAME) {
+                SettingsAction::SetDefaultZoom(zoom_pct)
+            } else {
+                SettingsAction::SetUiZoom(find_zoom_step_item(id, UI_ZOOM_ID_NAME)?)
+            }
+        }
     };
     Some(action)
 }
@@ -341,6 +354,7 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
                 ui.banner(Tone::Warning, banner, |_| {});
             }
             write_scroll_settings(ui, styles, settings);
+            write_zoom_settings(ui, styles, settings);
             write_tab_settings(ui, styles, settings);
             write_guest_settings(ui, styles, settings);
             write_system_settings(ui, styles, settings);
@@ -392,6 +406,34 @@ fn write_scroll_settings(
                     },
                 ],
             );
+        });
+    });
+}
+
+fn write_zoom_settings(
+    ui: &mut Ui<&mut LayoutSolver>,
+    styles: SettingStyles,
+    settings: &SettingsState,
+) {
+    let values = settings.values;
+    write_section(ui, "Zoom", |ui| {
+        let page_notes = [
+            "Pages open at this zoom",
+            "A page zoomed with Ctrl keeps its zoom",
+        ];
+        write_setting(ui, styles, "Page zoom", &page_notes, |ui| {
+            write_zoom_steps(ui, DEFAULT_ZOOM_ID_NAME, values.default_zoom_pct);
+        });
+        write_separator(ui);
+        let interface_note = "Scales the bar, the tabs, the menus and DevTools";
+        write_setting(ui, styles, "Interface zoom", &[interface_note], |ui| {
+            write_zoom_steps(ui, UI_ZOOM_ID_NAME, values.ui_zoom_pct);
+        });
+        write_separator(ui);
+        let wheel_label = "Zoom with Ctrl and the mouse wheel";
+        let wheel_note = "Ctrl with + and - always zooms the page";
+        write_setting(ui, styles, wheel_label, &[wheel_note], |ui| {
+            ui.toggle(WHEEL_ZOOM_TOGGLE, "", values.zooms_with_wheel);
         });
     });
 }
@@ -550,7 +592,7 @@ fn write_system_settings(
         write_separator(ui);
         let has_keys = settings.has_known_keys();
         let reset_note = if has_keys {
-            "Scroll, tabs and guest settings go back to the defaults"
+            "Scroll, zoom, tabs and guest settings go back to the defaults"
         } else {
             "Nothing to reset"
         };
@@ -642,6 +684,27 @@ fn write_choices(ui: &mut Ui<&mut LayoutSolver>, choices: &[Choice]) {
             ui.text(style.expand_w(), choice.label);
         }
     });
+}
+
+fn write_zoom_steps(ui: &mut Ui<&mut LayoutSolver>, id_name: &str, current: u16) {
+    let group = ui.style_choice_group().row().wrap();
+    ui.container(group, |ui| {
+        for zoom_pct in ZOOM_STEPS {
+            let is_selected = zoom_pct == current;
+            let id = item_id(id_name, zoom_pct.into());
+            let id = if is_selected {
+                child_id(id, SELECTED_OPTION)
+            } else {
+                id
+            };
+            ui.choice(id, format_args!("{zoom_pct}%"), is_selected);
+        }
+    });
+}
+
+fn find_zoom_step_item(id: u64, id_name: &str) -> Option<u16> {
+    let zoom_pct = u16::try_from(clicked_item(id, id_name)?).ok()?;
+    ZOOM_STEPS.contains(&zoom_pct).then_some(zoom_pct)
 }
 
 fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
@@ -794,18 +857,32 @@ mod tests {
                 .collect()
         };
         let smooth = IS_SMOOTH_SCROLL_SETTABLE.then_some(SettingsAction::ToggleSmoothScroll);
+        let collect_zoom_actions = |default_zoom_pct: u16, ui_zoom_pct: u16| {
+            let unselected =
+                |current: u16| ZOOM_STEPS.into_iter().filter(move |&zoom| zoom != current);
+            let page = unselected(default_zoom_pct).map(SettingsAction::SetDefaultZoom);
+            let interface = unselected(ui_zoom_pct).map(SettingsAction::SetUiZoom);
+            page.chain(interface)
+                .chain([SettingsAction::ToggleWheelZoom])
+                .collect::<Vec<_>>()
+        };
         let mut settings = SettingsState::default();
-        let at_start = [
+        let scroll_at_start = [
             SettingsAction::DecreaseWheelLines,
             SettingsAction::IncreaseWheelLines,
             SettingsAction::ScrollByPage,
+        ];
+        let at_start = [
             SettingsAction::ShowHomeOnEveryTab,
             SettingsAction::NeverShowHome,
             SettingsAction::AlwaysShowAddressBar,
             SettingsAction::FetchSymbolsOnLoad,
             SettingsAction::Register,
         ];
-        let expected: Vec<SettingsAction> = smooth.into_iter().chain(at_start).collect();
+        let expected: Vec<SettingsAction> = (smooth.into_iter().chain(scroll_at_start))
+            .chain(collect_zoom_actions(100, 100))
+            .chain(at_start)
+            .collect();
         assert_eq!(collect_actions(&settings), expected);
         assert_disabled_buttons(&settings, &[Variant::Secondary]);
 
@@ -815,6 +892,9 @@ mod tests {
         settings.values.close_last_view = CloseLastView::Close;
         settings.values.always_shows_address_bar = true;
         settings.values.fetches_symbols_on_load = true;
+        settings.values.default_zoom_pct = 150;
+        settings.values.ui_zoom_pct = 50;
+        settings.values.zooms_with_wheel = false;
         settings.registration = Registration::RegisteredToThisNak;
         settings.data_dir = Some(DataDir {
             path: PathBuf::from("data"),
@@ -824,9 +904,11 @@ mod tests {
             count: 1,
             latest: PathBuf::from("data/crashes/nak-crash-1-1.txt"),
         });
-        let at_page = [
+        let scroll_at_page = [
             SettingsAction::DecreaseWheelLines,
             SettingsAction::JumpToClickedSpot,
+        ];
+        let at_page = [
             SettingsAction::ShowHomeOnLastTab,
             SettingsAction::ShowHomeOnEveryTab,
             SettingsAction::AutoHideAddressBar,
@@ -836,7 +918,10 @@ mod tests {
             SettingsAction::OpenCrashReports,
             SettingsAction::OpenDataDir,
         ];
-        let expected: Vec<SettingsAction> = smooth.into_iter().chain(at_page).collect();
+        let expected: Vec<SettingsAction> = (smooth.into_iter().chain(scroll_at_page))
+            .chain(collect_zoom_actions(150, 50))
+            .chain(at_page)
+            .collect();
         assert_eq!(collect_actions(&settings), expected);
         assert_disabled_buttons(&settings, &[Variant::Ghost, Variant::Secondary]);
 

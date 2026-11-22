@@ -30,7 +30,8 @@ use crate::os::environment::read_utc_offset_minutes;
 use crate::pages::{HostPage, find_settings_action};
 use crate::renderer::{FrameSlot, RING_SLOT_PRIMITIVES};
 use crate::scale::{
-    resolve_scale_permille, to_device_font_size, to_device_px, to_logical_size, to_logical_subpx,
+    compose_scale, find_zoom_step, resolve_scale_permille, to_device_font_size, to_device_px,
+    to_logical_size, to_logical_subpx,
 };
 use crate::scroll::{Glide, WheelStep};
 use crate::settings::{CloseLastView, SettingsState};
@@ -57,8 +58,9 @@ use ui::{
     ADDRESS_ID_NAME, BAR_RELOAD_ID_NAME, DEVTOOLS, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X,
     DIVIDER_X2, DIVIDER_Y, DIVIDERS, MENU, MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES,
     OPEN_SETTINGS, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, SCROLLBAR_ID_NAME, SPLIT,
-    TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, write_active_border, write_autoscroll_ring,
-    write_cells, write_dividers, write_menu, write_scrollbars, write_window_bar,
+    TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border,
+    write_autoscroll_ring, write_cells, write_dividers, write_menu, write_scrollbars,
+    write_window_bar,
 };
 use workers::RenderWorkers;
 
@@ -86,6 +88,7 @@ const AUTOSCROLL_DEADZONE_PX: u16 = 15;
 const AUTOSCROLL_EXPONENT: f64 = 2.2;
 const AUTOSCROLL_SPEED_FACTOR: f64 = 0.02;
 const SCROLL_FONT_PX: u16 = 14;
+const ZOOM_WHEEL_STEP_PX: u16 = 50;
 const SWIPE_WINDOW: Duration = Duration::from_millis(80);
 const TRACK_REPEAT_DELAY: Duration = Duration::from_millis(350);
 const TRACK_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
@@ -101,6 +104,8 @@ const SELECT_VIEW_ID_NAME: &str = "select_view";
 const PREVIOUS_SPLIT: u64 = id("previous_split");
 const OPEN_IN_NEW_TAB: u64 = id("open_in_new_tab");
 const OPEN_IN_NEW_VIEW: u64 = id("open_in_new_view");
+const ZOOM_IN: u64 = id("zoom_in");
+const ZOOM_OUT: u64 = id("zoom_out");
 const EXIT_FRAME: ShellFrame = ShellFrame {
     primitive_count: 0,
     exit_requested: true,
@@ -123,46 +128,48 @@ pub struct ImeFocus {
 
 #[rustfmt::skip]
 pub struct Shell {
-    tabs                  : Vec<Tab>,
-    active                : usize,
-    next_serial           : u32,
-    shell_solver          : LayoutSolver,
-    fonts                 : HostFonts,
-    input                 : WindowInput,
-    modifiers             : ModifiersState,
-    mode                  : Mode,
-    revealed_view         : Option<usize>,
-    exit_requested        : bool,
-    menu_visible          : bool,
-    devtools              : DevTools,
-    started               : Instant,
-    shell_hot_id          : u64,
-    pointer_view          : Option<usize>,
-    body_rect             : ClipRect,
-    shell_selection       : Option<TextSelection>,
-    clicks                : Option<ClickSeries>,
-    auto_scrolled_at      : Option<Instant>,
-    has_auto_scrolled     : bool,
-    glided_at             : Option<Instant>,
-    divider_stepped_at    : Option<Instant>,
-    settings              : SettingsState,
-    fractional_wheel_at   : Option<Instant>,
-    load_sender           : Sender<LoadResult>,
-    loads                 : Receiver<LoadResult>,
-    wake                  : WakeProxy,
-    workers               : RenderWorkers,
-    held                  : Option<HeldJob>,
-    render_deadline       : Option<Duration>,
-    awaits_opening_frames : bool,
-    has_adopted_job       : bool,
-    deadline_wait_us      : f64,
-    advanced_us           : u64,
-    frame_log             : Option<Vec<FrameRecord>>,
-    environment           : HostEnvironment,
-    utc_offset_read_at    : Option<Instant>,
-    is_window_hidden      : bool,
-    hidden_budgets        : HashMap<[u8; 32], HiddenBudget>,
-    view_bake_budget      : Option<Duration>,
+    tabs                   : Vec<Tab>,
+    active                 : usize,
+    next_serial            : u32,
+    shell_solver           : LayoutSolver,
+    display_scale_permille : u16,
+    fonts                  : HostFonts,
+    input                  : WindowInput,
+    modifiers              : ModifiersState,
+    mode                   : Mode,
+    revealed_view          : Option<usize>,
+    exit_requested         : bool,
+    menu_visible           : bool,
+    devtools               : DevTools,
+    started                : Instant,
+    shell_hot_id           : u64,
+    pointer_view           : Option<usize>,
+    body_rect              : ClipRect,
+    shell_selection        : Option<TextSelection>,
+    clicks                 : Option<ClickSeries>,
+    auto_scrolled_at       : Option<Instant>,
+    has_auto_scrolled      : bool,
+    glided_at              : Option<Instant>,
+    divider_stepped_at     : Option<Instant>,
+    settings               : SettingsState,
+    fractional_wheel_at    : Option<Instant>,
+    zoom_wheel_remainder   : f64,
+    load_sender            : Sender<LoadResult>,
+    loads                  : Receiver<LoadResult>,
+    wake                   : WakeProxy,
+    workers                : RenderWorkers,
+    held                   : Option<HeldJob>,
+    render_deadline        : Option<Duration>,
+    awaits_opening_frames  : bool,
+    has_adopted_job        : bool,
+    deadline_wait_us       : f64,
+    advanced_us            : u64,
+    frame_log              : Option<Vec<FrameRecord>>,
+    environment            : HostEnvironment,
+    utc_offset_read_at     : Option<Instant>,
+    is_window_hidden       : bool,
+    hidden_budgets         : HashMap<[u8; 32], HiddenBudget>,
+    view_bake_budget       : Option<Duration>,
 }
 
 impl Shell {
@@ -174,6 +181,7 @@ impl Shell {
             active: 0,
             next_serial: 1,
             shell_solver: LayoutSolver::new(),
+            display_scale_permille: DEFAULT_SCALE_PERMILLE,
             fonts: HostFonts::new(),
             input: WindowInput {
                 mouse_x: NO_POINTER,
@@ -204,6 +212,7 @@ impl Shell {
             divider_stepped_at: None,
             settings: SettingsState::default(),
             fractional_wheel_at: None,
+            zoom_wheel_remainder: 0.0,
             load_sender,
             loads,
             workers: RenderWorkers::new(Arc::clone(&wake)),
@@ -247,34 +256,17 @@ impl Shell {
         self.view_bake_budget = budget;
     }
 
+    /// The scale of the chrome, which is the scale of the display at the interface zoom.
     pub fn scale_permille(&self) -> u16 {
         self.shell_solver.scale_permille()
     }
 
-    /// Moves the window and every View to `scale_permille`, and returns whether the scale changed. Every scroll keeps its
-    /// place on the page, and the drag, the clicks of a double click and the glides end with the device pixels they hold.
+    /// Takes `scale_permille` as the scale of the display, moves the chrome to it at the interface zoom and every View to
+    /// it at the zoom of the View, and returns whether a scale changed. Every scroll keeps its place on the page, and the
+    /// drag, the clicks of a double click and the glides end with the device pixels they hold.
     pub fn set_scale(&mut self, scale_permille: u16) -> bool {
-        let from = self.scale_permille();
-        let to = resolve_scale_permille(scale_permille);
-        if to == from {
-            return false;
-        }
-        for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
-            view.set_scale(to);
-        }
-        let address = match &mut self.mode {
-            Mode::EditingAddress { edit, .. } => Some(edit),
-            _ => None,
-        };
-        let drafts = (self.tabs.iter_mut()).filter_map(|tab| tab.address_draft.as_mut());
-        for edit in drafts.chain(address) {
-            edit.rescale(from, to);
-        }
-        self.shell_solver.set_scale(to);
-        self.end_drag();
-        self.clicks = None;
-        self.input.pending_shell_change = true;
-        true
+        self.display_scale_permille = resolve_scale_permille(scale_permille);
+        self.apply_scales()
     }
 
     /// Takes the environment of the user the OS gave at startup, and from then on reads the offset of the local time from
@@ -661,7 +653,7 @@ impl Shell {
                 origin,
                 ..
             }) => {
-                let near_px = self.to_device(MULTI_CLICK_DISTANCE_PX);
+                let near_px = self.to_display_px(MULTI_CLICK_DISTANCE_PX);
                 let is_past_click = self
                     .clicks
                     .is_none_or(|clicks| !clicks.is_near([mouse_x, mouse_y], near_px));
@@ -787,6 +779,9 @@ impl Shell {
 
     pub fn record_modifiers(&mut self, modifiers: ModifiersState) {
         self.modifiers = modifiers;
+        if !modifiers.control_key() {
+            self.zoom_wheel_remainder = 0.0;
+        }
     }
 
     // A whole LineDelta inside SWIPE_WINDOW of a fractional one belongs to the same touchpad swipe, because a quick swipe on Windows also sends packets of whole lines
@@ -798,6 +793,12 @@ impl Shell {
             return true;
         }
         let shell_hot_id = self.find_shell_hot_id();
+        let modifiers = self.modifiers;
+        if modifiers.control_key() && !modifiers.alt_key() && self.settings.values.zooms_with_wheel
+        {
+            return (self.find_wheel_zoom_view(shell_hot_id))
+                .is_some_and(|index| self.zoom_by_wheel(index, delta));
+        }
         let Some(index) = self
             .find_pointer_view(shell_hot_id)
             .or_else(|| self.find_view_index(SCROLLBAR_ID_NAME, shell_hot_id))
@@ -1143,8 +1144,13 @@ impl Shell {
         to_device_px(px.into(), self.scale_permille()) as i32
     }
 
+    // A distance the hand moves the pointer over a page keeps its length on the screen at every interface zoom
+    fn to_display_px(&self, px: u16) -> i32 {
+        to_device_px(px.into(), self.display_scale_permille) as i32
+    }
+
     fn measure_scroll_line_px(&mut self) -> i32 {
-        let font_size = to_device_font_size(SCROLL_FONT_PX, self.scale_permille());
+        let font_size = to_device_font_size(SCROLL_FONT_PX, self.display_scale_permille);
         self.fonts.metrics.find_size(font_size).line_height()
     }
 
@@ -1188,14 +1194,16 @@ impl Shell {
     ) -> Option<RenderJob> {
         self.devtools.inspected_element = None;
         // @INVARIANT Every View that comes into the window sends its opening frame from here, so it takes the scale of the
-        // window before its first frame
-        let scale_permille = self.scale_permille();
-        self.get_view_mut(index).set_scale(scale_permille);
+        // display at its zoom before its first frame
+        let default_zoom_pct = self.settings.values.default_zoom_pct;
+        let view = self.get_view(index);
+        let view_scale = calculate_view_scale(view, self.display_scale_permille, default_zoom_pct);
+        self.get_view_mut(index).set_scale(view_scale);
         if self.get_view(index).is_settings_page() {
             self.settings.scan_crash_reports();
             self.settings.refresh_registration();
         }
-        self.body_rect = calculate_body_rect(window_w, window_h, scale_permille);
+        self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
         let view_rect = self.calculate_view_rects()[index];
         let has_pointer = self.find_pointer_view(self.shell_hot_id) == Some(index);
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
@@ -1648,9 +1656,10 @@ impl Shell {
         f64::from(overshoot) * EDGE_SCROLL_SPEED_PER_PX
     }
 
-    // The curve runs on logical pixels, so a drag of the same length on the screen scrolls the page as fast at every scale
+    // The curve runs on logical pixels of the display, so a drag of the same length on the screen scrolls the page as fast
+    // at every scale and every zoom, and the deadzone follows the ring the chrome draws
     fn calculate_middle_scroll_speed(&self, origin: [i16; 2]) -> f64 {
-        let scale = f64::from(self.scale_permille()) / f64::from(DEFAULT_SCALE_PERMILLE);
+        let scale = f64::from(self.display_scale_permille) / f64::from(DEFAULT_SCALE_PERMILLE);
         let distance = i32::from(self.input.mouse_y) - i32::from(origin[1]);
         let past_deadzone = (distance.abs() - self.to_device(AUTOSCROLL_DEADZONE_PX)).max(0);
         let logical_px = f64::from(past_deadzone) / scale;
@@ -1715,7 +1724,7 @@ impl Shell {
     fn calculate_edge_scroll_speed(&self, index: usize) -> f64 {
         let rect = self.calculate_view_rects()[index];
         let mouse_y = i32::from(self.input.mouse_y);
-        let belt = self.to_device(EDGE_SCROLL_BELT_PX);
+        let belt = self.to_display_px(EDGE_SCROLL_BELT_PX);
         let below = (mouse_y - (rect.max_y - belt)).max(0);
         let above = (rect.min_y + belt - mouse_y).max(0);
         f64::from(below - above) * EDGE_SCROLL_SPEED_PER_PX
@@ -1734,6 +1743,12 @@ impl Shell {
         }
         match id {
             MENU => self.menu_visible = !self.menu_visible,
+            ZOOM_IN | ZOOM_OUT => {
+                let index = self.get_tab().active_view;
+                let steps = if id == ZOOM_IN { 1 } else { -1 };
+                let zoom_pct = find_zoom_step(self.view_zoom_pct(index), steps);
+                self.zoom_view(index, zoom_pct);
+            }
             OPEN_LICENSES => {
                 let licenses = View::from_page(HostPage::Licenses);
                 self.open_tab(Ok(licenses), window_w, window_h);
@@ -1789,6 +1804,8 @@ impl Shell {
                     self.activate_view(index);
                 } else if let Some(index) = self.find_view_index(RESUME_ID_NAME, id) {
                     self.get_view_mut(index).resume();
+                } else if let Some(index) = self.find_view_index(ZOOM_RESET_ID_NAME, id) {
+                    self.zoom_view(index, self.settings.values.default_zoom_pct);
                 } else {
                     return false;
                 }
@@ -1867,6 +1884,7 @@ impl Shell {
         let revealed_view = self.revealed_view;
         let has_settings_warning = self.settings.get_banner().is_some();
         let always_shows_address_bar = self.settings.values.always_shows_address_bar;
+        let default_zoom_pct = self.settings.values.default_zoom_pct;
         let tabs = &self.tabs;
         let active = self.active;
         let tab = &tabs[active];
@@ -1950,7 +1968,7 @@ impl Shell {
                     ui.element(Style::new().h(BAR_HEIGHT));
                     let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
                     ui.container(layer, |ui| {
-                        write_devtools(ui, devtools, tab, inspected);
+                        write_devtools(ui, devtools, tab, inspected, default_zoom_pct);
                     });
                 });
             }
@@ -2045,7 +2063,7 @@ impl Shell {
 
     fn record_click(&mut self, now: Instant) -> TextUnit {
         let position = [self.input.mouse_x, self.input.mouse_y];
-        let near_px = self.to_device(MULTI_CLICK_DISTANCE_PX);
+        let near_px = self.to_display_px(MULTI_CLICK_DISTANCE_PX);
         let unit = match self.clicks {
             Some(clicks)
                 if now.duration_since(clicks.pressed) < MULTI_CLICK_TIME
@@ -2295,7 +2313,11 @@ impl Shell {
     }
 
     fn start_scrollbar_drag(&mut self, view_index: usize, now: Instant) {
-        let Some(thumb) = self.get_view(view_index).calculate_scroll_thumb() else {
+        let chrome_scale = self.scale_permille();
+        let Some(thumb) = self
+            .get_view(view_index)
+            .calculate_scroll_thumb(chrome_scale)
+        else {
             return;
         };
         let start_y = i32::from(self.input.mouse_y);
@@ -2313,7 +2335,8 @@ impl Shell {
             view.input.glide = Glide::default();
             if !is_on_thumb {
                 let scroll_y = view.input.scroll_y;
-                view.drag_scroll_thumb(scroll_y, pointer - thumb.offset - thumb.length / 2);
+                let shift_px = pointer - thumb.offset - thumb.length / 2;
+                view.drag_scroll_thumb(scroll_y, shift_px, chrome_scale);
             }
             let start_scroll_y = view.input.scroll_y;
             self.mode = Mode::Dragging(Drag::Scrollbar {
@@ -2332,8 +2355,9 @@ impl Shell {
         if glides {
             self.start_glide_clock(now);
         }
+        let chrome_scale = self.scale_permille();
         let view = self.get_tab_mut().views.get_mut(view_index);
-        view.is_some_and(|view| view.step_track_page(pointer_y, glides))
+        view.is_some_and(|view| view.step_track_page(pointer_y, glides, chrome_scale))
     }
 
     fn advance_scrollbar_track(&mut self, now: Instant) -> bool {
@@ -2356,8 +2380,9 @@ impl Shell {
 
     fn move_scroll_thumb(&mut self, view_index: usize, start_y: i32, start_scroll_y: i32) -> bool {
         let shift_px = i32::from(self.input.mouse_y) - start_y;
+        let chrome_scale = self.scale_permille();
         self.get_view_mut(view_index)
-            .drag_scroll_thumb(start_scroll_y, shift_px)
+            .drag_scroll_thumb(start_scroll_y, shift_px, chrome_scale)
     }
 
     fn open_tab(&mut self, opened: Result<View, String>, window_w: u32, window_h: u32) {
@@ -2394,7 +2419,8 @@ impl Shell {
         self.cancel_pointer_buttons();
         let tab = self.get_tab_mut();
         match opened {
-            Ok(view) => {
+            Ok(mut view) => {
+                view.set_zoom_pct(tab.views[index].zoom_pct());
                 tab.views[index] = view;
                 tab.open_error = None;
                 self.close_address_edit();
@@ -2406,12 +2432,101 @@ impl Shell {
 
     // @INVARIANT A change of the address bar setting moves the views and their bars, so the reveal of an old bar is dropped and the shell solves again before the next frame looks for the view under the pointer
     fn rebuild_from_settings(&mut self) {
+        self.apply_scales();
         let settings = &self.settings;
         for view in self.tabs.iter_mut().flat_map(|tab| tab.views.iter_mut()) {
             view.build_page(settings);
         }
         self.revealed_view = self.find_reveal_zone_view();
         self.input.pending_shell_change = true;
+    }
+
+    fn apply_scales(&mut self) -> bool {
+        let display = self.display_scale_permille;
+        let values = self.settings.values;
+        let mut has_changed = false;
+        for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
+            let to = calculate_view_scale(view, display, values.default_zoom_pct);
+            has_changed |= view.scale_permille() != to;
+            view.set_scale(to);
+        }
+        let from = self.scale_permille();
+        let to = compose_scale(display, values.ui_zoom_pct);
+        if to != from {
+            let address = match &mut self.mode {
+                Mode::EditingAddress { edit, .. } => Some(edit),
+                _ => None,
+            };
+            let drafts = (self.tabs.iter_mut()).filter_map(|tab| tab.address_draft.as_mut());
+            for edit in drafts.chain(address) {
+                edit.rescale(from, to);
+            }
+            self.shell_solver.set_scale(to);
+            has_changed = true;
+        }
+        if has_changed {
+            self.end_drag();
+            self.clicks = None;
+            self.input.pending_shell_change = true;
+        }
+        has_changed
+    }
+
+    fn view_zoom_pct(&self, index: usize) -> u16 {
+        let zoom_pct = self.get_view(index).zoom_pct();
+        zoom_pct.unwrap_or(self.settings.values.default_zoom_pct)
+    }
+
+    fn zoom_view(&mut self, index: usize, zoom_pct: u16) -> bool {
+        let is_default = zoom_pct == self.settings.values.default_zoom_pct;
+        let scale_permille = compose_scale(self.display_scale_permille, zoom_pct);
+        let view = self.get_view_mut(index);
+        let zoom_pct = (!is_default).then_some(zoom_pct);
+        let was_bar_hidden = view.bar_reveal == BarReveal::None;
+        let has_changed = view.zoom_pct() != zoom_pct;
+        view.bar_reveal = BarReveal::Pending;
+        view.set_zoom_pct(zoom_pct);
+        view.set_scale(scale_permille);
+        self.input.pending_shell_change = true;
+        if !has_changed {
+            return was_bar_hidden;
+        }
+        self.end_drag();
+        self.clicks = None;
+        true
+    }
+
+    // A zoom step shows the bar of its pane, which can come up under the pointer, so the wheel over that bar
+    // keeps stepping the zoom of the pane
+    fn find_wheel_zoom_view(&self, shell_hot_id: u64) -> Option<usize> {
+        let over_page = self.find_pointer_view(shell_hot_id);
+        if over_page.is_some() || self.menu_visible || matches!(self.mode, Mode::Dragging(_)) {
+            return over_page;
+        }
+        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let index = (self.get_tab()).find_view_at(self.body_rect, mouse_x, mouse_y)?;
+        self.is_pointer_in_bar(index).then_some(index)
+    }
+
+    fn zoom_by_wheel(&mut self, index: usize, delta: MouseScrollDelta) -> bool {
+        let steps = match delta {
+            MouseScrollDelta::LineDelta(_, lines) => f64::from(lines),
+            MouseScrollDelta::PixelDelta(position) => {
+                let step_px = to_device_px(ZOOM_WHEEL_STEP_PX.into(), self.display_scale_permille);
+                position.y / f64::from(step_px)
+            }
+        };
+        if steps * self.zoom_wheel_remainder < 0.0 {
+            self.zoom_wheel_remainder = 0.0;
+        }
+        self.zoom_wheel_remainder += steps;
+        let whole = self.zoom_wheel_remainder.trunc();
+        self.zoom_wheel_remainder -= whole;
+        if whole == 0.0 {
+            return false;
+        }
+        let zoom_pct = find_zoom_step(self.view_zoom_pct(index), whole as i32);
+        self.zoom_view(index, zoom_pct)
     }
 
     fn close_tab_at(&mut self, index: usize) {
@@ -2512,7 +2627,7 @@ impl Shell {
             _ if is_letter_key(event, "r", KeyCode::KeyR) => {
                 Some(item_id(BAR_RELOAD_ID_NAME, active_view))
             }
-            _ => None,
+            _ => find_zoom_shortcut_id(&event.logical_key, event.physical_key, active_view),
         }
     }
 
@@ -3411,6 +3526,36 @@ fn is_letter_key(event: &KeyEvent, letter: &str, code: KeyCode) -> bool {
         Key::Character(text) if text.is_ascii() => text.eq_ignore_ascii_case(letter),
         _ => event.physical_key == PhysicalKey::Code(code),
     }
+}
+
+// A zoom key matches the character it types while the layout types ASCII there, as the = of a Czech layout on KeyCode
+// Minus, and the physical key only under a character outside ASCII or a dead key
+fn find_zoom_shortcut_id(
+    logical_key: &Key,
+    physical_key: PhysicalKey,
+    active_view: u32,
+) -> Option<u64> {
+    let reset = item_id(ZOOM_RESET_ID_NAME, active_view);
+    match logical_key {
+        Key::Character(text) if text.is_ascii() => match text.as_str() {
+            "+" | "=" => Some(ZOOM_IN),
+            "-" => Some(ZOOM_OUT),
+            "0" => Some(reset),
+            _ => None,
+        },
+        Key::Named(_) => None,
+        _ => match physical_key {
+            PhysicalKey::Code(KeyCode::Equal | KeyCode::NumpadAdd) => Some(ZOOM_IN),
+            PhysicalKey::Code(KeyCode::Minus | KeyCode::NumpadSubtract) => Some(ZOOM_OUT),
+            PhysicalKey::Code(KeyCode::Digit0) => Some(reset),
+            _ => None,
+        },
+    }
+}
+
+fn calculate_view_scale(view: &View, display_scale_permille: u16, default_zoom_pct: u16) -> u16 {
+    let zoom_pct = view.zoom_pct().unwrap_or(default_zoom_pct);
+    compose_scale(display_scale_permille, zoom_pct)
 }
 
 fn build_whole_selection(element_count: usize) -> Option<TextSelection> {

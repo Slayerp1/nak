@@ -56,6 +56,29 @@ fn an_element_converts_to_the_same_device_pixels_as_field_by_field() {
     }
 }
 
+// Catches a zoom of a display at the end of the range that leaves the range of a scale, and a step that runs past either end
+// of the zooms or skips one.
+#[test]
+fn a_zoom_stays_inside_the_range_of_a_scale_and_a_step_moves_one_zoom_and_stops_at_the_ends() {
+    assert_eq!(compose_scale(MIN_SCALE_PERMILLE, 50), MIN_SCALE_PERMILLE);
+    assert_eq!(compose_scale(MAX_SCALE_PERMILLE, 300), MAX_SCALE_PERMILLE);
+    assert_eq!(compose_scale(1250, 110), 1375);
+    let last = ZOOM_STEPS.len() - 1;
+    for (index, zoom_pct) in ZOOM_STEPS.into_iter().enumerate() {
+        assert_eq!(find_zoom_step(zoom_pct, 0), zoom_pct);
+        assert_eq!(
+            find_zoom_step(zoom_pct, 1),
+            ZOOM_STEPS[(index + 1).min(last)]
+        );
+        assert_eq!(
+            find_zoom_step(zoom_pct, -1),
+            ZOOM_STEPS[index.saturating_sub(1)]
+        );
+        assert_eq!(find_zoom_step(zoom_pct, i32::MAX), ZOOM_STEPS[last]);
+        assert_eq!(find_zoom_step(zoom_pct, i32::MIN), ZOOM_STEPS[0]);
+    }
+}
+
 #[test]
 fn a_length_past_the_range_of_a_u32_product_converts_at_every_scale() {
     for scale_permille in SCALES {

@@ -29,6 +29,7 @@ pub(super) const ADDRESS_ID_NAME: &str = "address";
 pub(super) const BAR_RELOAD_ID_NAME: &str = "bar_reload";
 pub(super) const VIEW_CLOSE_ID_NAME: &str = "view_close";
 pub(super) const RESUME_ID_NAME: &str = "resume";
+pub(super) const ZOOM_RESET_ID_NAME: &str = "zoom_reset";
 pub(super) const SCROLLBAR_ID_NAME: &str = "scrollbar";
 pub(super) const MENU: u64 = id("menu");
 pub(super) const OPEN_LICENSES: u64 = id("open_licenses");
@@ -163,7 +164,7 @@ pub(super) fn write_scrollbars(
     let theme = ui.theme;
     let band_px = to_device(SCROLLBAR_BAND_PX, scale_permille);
     for (index, (view, &rect)) in tab.views.iter().zip(rects).enumerate() {
-        let Some(thumb) = view.calculate_scroll_thumb() else {
+        let Some(thumb) = view.calculate_scroll_thumb(scale_permille) else {
             continue;
         };
         let is_highlighted = highlighted == Some(index);
@@ -519,6 +520,10 @@ fn write_view_bar(
             && let Some(status) = guest.format_key_status()
         {
             ui.badge(&status, guest.pick_key_tone());
+        }
+        if let Some(zoom_pct) = view.zoom_pct() {
+            let reset = item_id(ZOOM_RESET_ID_NAME, index as u32);
+            ui.button(reset, format_args!("{zoom_pct}%"), Variant::Ghost);
         }
         if is_closable {
             ui.icon_button(

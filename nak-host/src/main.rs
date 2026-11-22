@@ -36,7 +36,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use ash::vk;
-use nak_abi::RELEASE_DATE;
+use nak_abi::{DEFAULT_SCALE_PERMILLE, RELEASE_DATE};
 use winit::event_loop::EventLoop;
 
 use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, find_data_dir};
@@ -67,6 +67,9 @@ const MAX_SUGGESTION_DISTANCE: usize = 2;
 const PRESENT_MODES: &str = "fifo, mailbox or immediate";
 const ENGINES: &str = "jit or interpreter";
 const PAGE_SIZES: &str = "a size like 1280x800";
+const SCALES: &str = "a factor from 0.25 to 10, like 1.25";
+const MIN_SCALE_PERMILLE: f64 = 250.0;
+const MAX_SCALE_PERMILLE: f64 = 10_000.0;
 const WINDOW_FLAGS: [FlagId; 4] = [
     FlagId::Present,
     FlagId::FrameLog,
@@ -74,11 +77,12 @@ const WINDOW_FLAGS: [FlagId; 4] = [
     FlagId::MeasureResize,
 ];
 #[rustfmt::skip]
-const FLAGS: [Flag; 13] = [
+const FLAGS: [Flag; 14] = [
     Flag { id: FlagId::DataDir,        name: "--data-dir",        short_name: None,       placeholder: Some("<path>"),   section: "OPTIONS",     is_experimental: false, description: "keep settings and data here (or NAK_DATA_DIR)" },
     Flag { id: FlagId::Help,           name: "--help",            short_name: Some("-h"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print this help" },
     Flag { id: FlagId::Screenshot,     name: "--screenshot",      short_name: None,       placeholder: Some("<png>"),    section: "OPTIONS",     is_experimental: false, description: "write the first frame to <png>, then exit" },
     Flag { id: FlagId::Size,           name: "--size",            short_name: None,       placeholder: Some("<W>x<H>"),  section: "OPTIONS",     is_experimental: false, description: "the page size of --screenshot, 1280x800 by default" },
+    Flag { id: FlagId::Scale,          name: "--scale",           short_name: None,       placeholder: Some("<factor>"), section: "OPTIONS",     is_experimental: false, description: "the display scale of --screenshot, 1 by default" },
     Flag { id: FlagId::Version,        name: "--version",         short_name: Some("-V"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print the version" },
     Flag { id: FlagId::Register,       name: "--register",        short_name: None,       placeholder: None,             section: "SYSTEM",      is_experimental: false, description: "open .nak files and nak:// links with this nak" },
     Flag { id: FlagId::Unregister,     name: "--unregister",      short_name: None,       placeholder: None,             section: "SYSTEM",      is_experimental: false, description: "undo --register" },
@@ -221,7 +225,15 @@ fn run_screenshot(
     let settings = read_settings(options.data_dir.as_deref());
     wait_for_load(&mut view, &loads);
     let size = options.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
-    write_screenshot(&mut view, &mut base, &settings, size, png_path)
+    let scale_permille = options.scale_permille.unwrap_or(DEFAULT_SCALE_PERMILLE);
+    write_screenshot(
+        &mut view,
+        &mut base,
+        &settings,
+        size,
+        scale_permille,
+        png_path,
+    )
 }
 
 fn create_vulkan_base(
@@ -284,6 +296,7 @@ struct Options {
     measure_resize   : bool,
     screenshot       : Option<PathBuf>,
     page_size        : Option<PageSize>,
+    scale_permille   : Option<u16>,
 }
 
 enum Action {
@@ -309,7 +322,7 @@ enum UsageError {
     RepeatedFlag(&'static str),
     RegistrationWithArguments(&'static str),
     UnsafeAddress(OsString),
-    SizeWithoutScreenshot,
+    WithoutScreenshot(&'static str),
     WindowFlagWithScreenshot(&'static str),
 }
 
@@ -348,7 +361,9 @@ impl fmt::Display for UsageError {
                     "the address {arg:?} holds a quote or a control character"
                 )
             }
-            Self::SizeWithoutScreenshot => f.write_str("--size works only with --screenshot"),
+            Self::WithoutScreenshot(name_of_flag) => {
+                write!(f, "{name_of_flag} works only with --screenshot")
+            }
             Self::WindowFlagWithScreenshot(name_of_flag) => {
                 write!(
                     f,
@@ -374,6 +389,7 @@ enum FlagId {
     MeasureResize,
     Screenshot,
     Size,
+    Scale,
 }
 
 #[rustfmt::skip]
@@ -446,9 +462,10 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, UsageError> {
 
 fn find_screenshot_conflict(given_flags: &[FlagId]) -> Option<UsageError> {
     if !given_flags.contains(&FlagId::Screenshot) {
-        return given_flags
-            .contains(&FlagId::Size)
-            .then_some(UsageError::SizeWithoutScreenshot);
+        let screenshot_flag = FLAGS.iter().find(|flag| {
+            matches!(flag.id, FlagId::Size | FlagId::Scale) && given_flags.contains(&flag.id)
+        })?;
+        return Some(UsageError::WithoutScreenshot(screenshot_flag.name));
     }
     let window_flag = FLAGS
         .iter()
@@ -536,6 +553,21 @@ fn apply_flag(
                     choices: PAGE_SIZES,
                 },
             )?);
+        }
+        FlagId::Scale => {
+            let value = value?;
+            let permille = (value.to_str())
+                .and_then(|text| text.parse::<f64>().ok())
+                .map(|factor| (factor * f64::from(DEFAULT_SCALE_PERMILLE)).round())
+                .filter(|permille| (MIN_SCALE_PERMILLE..=MAX_SCALE_PERMILLE).contains(permille));
+            let Some(permille) = permille else {
+                return Err(UsageError::InvalidValue {
+                    name_of_flag: flag.name,
+                    value,
+                    choices: SCALES,
+                });
+            };
+            options.scale_permille = Some(permille as u16);
         }
     }
     Ok(None)
@@ -810,12 +842,51 @@ mod tests {
         }
         assert!(matches!(
             parse(&["--size", "640x480", "hello.nak"]),
-            Err(UsageError::SizeWithoutScreenshot)
+            Err(UsageError::WithoutScreenshot("--size"))
         ));
         assert!(matches!(
             parse(&["--measure-startup", "--screenshot", "page.png"]),
             Err(UsageError::WindowFlagWithScreenshot("--measure-startup"))
         ));
+    }
+
+    // Catches a scale the parser takes outside 0.25 to 10 or from text that is no number, a factor that loses its
+    // thousandths, a scale that a run with a window drops without a word, an image whose size rounds down, a side past
+    // u16 that wraps, and an image with a side of 0 pixels
+    #[test]
+    fn a_screenshot_takes_a_display_scale_from_a_quarter_to_ten() {
+        for (factor, permille) in [
+            ("1.25", 1250),
+            ("0.25", 250),
+            ("10", 10_000),
+            ("1.0834", 1083),
+        ] {
+            let options = expect_options(&["--screenshot", "page.png", "--scale", factor]);
+            assert_eq!(options.scale_permille, Some(permille), "{factor}");
+        }
+        for factor in ["0.2", "10.5", "x", "NaN", "inf", "1,25"] {
+            assert!(
+                matches!(
+                    parse(&["--screenshot", "page.png", "--scale", factor]),
+                    Err(UsageError::InvalidValue {
+                        name_of_flag: "--scale",
+                        ..
+                    })
+                ),
+                "{factor}"
+            );
+        }
+        assert!(matches!(
+            parse(&["--scale", "1.25", "hello.nak"]),
+            Err(UsageError::WithoutScreenshot("--scale"))
+        ));
+        let to_device = |[width, height]: [u16; 2], scale_permille| {
+            let device = PageSize { width, height }.to_device(scale_permille);
+            device.map(|size| [size.width, size.height])
+        };
+        assert_eq!(to_device([1282, 800], 1250), Some([1603, 1000]));
+        assert_eq!(to_device([60_000, 800], 1250), None);
+        assert_eq!(to_device([1, 1], 250), Some([1, 1]));
     }
 
     #[test]

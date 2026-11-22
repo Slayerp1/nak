@@ -15,7 +15,7 @@ use crate::data_dir::tests::TempDir;
 use crate::fetch::{FetchedBody, LoadError, LoadTimings};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::HostEnvironment;
-use crate::layout::{NodeRect, TEXT_INPUT_LEAF, measure_text_width};
+use crate::layout::{NodeRect, TEXT_INPUT_LEAF, measure_text_width, to_logical_size};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::test_support::{
@@ -33,9 +33,9 @@ use nak_abi::{
     CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED,
     FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
     FRAME_OUTPUT_WANTS_CAPTURE, HID_KEY_A, HID_KEY_ARROW_UP, HID_KEY_ESCAPE, HID_KEY_SPACE,
-    HID_KEY_W, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_WIDTH_PERMILLE, POINTER_ACTION_MOVE,
-    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
-    PRIM_KIND_PIXELS, UiElement, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
+    HID_KEY_W, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_WIDTH_PERMILLE, POINTER_ACTION_DOWN,
+    POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
 };
 use nak_ui::{TAB_FONT_SIZE, Theme};
 use winit::event::MouseButton;
@@ -1679,6 +1679,85 @@ fn a_showcase_resize_reaches_the_guest_in_its_frame_and_the_canvas_takes_its_dev
     shell.apply_shell_action(NEW_TAB, 1000, 700);
     shell.write_window_title(&mut title);
     assert_eq!(title, "NAK");
+}
+
+// Catches a viewport, a pointer or a pixel wheel that reaches a guest at a scale in device pixels, a pointer whose fraction of
+// a logical pixel is lost, a turn of the wheel and its opposite that move by different amounts, a wheel in lines that the
+// scale changes, and a pointer a fraction left of the window rounded toward 0 onto its first column.
+#[test]
+fn a_guest_at_a_scale_reads_its_viewport_its_pointer_and_its_wheel_in_logical_pixels() {
+    let files = GuestFiles::write("scaled_input", 1);
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    fs::write(&files.paths[0], build_static_frame_image(&[root], "")).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.render_opening_frame(1280, 800);
+    shell.get_view_mut(0).set_scale(1250);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let rect = shell.calculate_view_rects()[0];
+    let pointer = [rect.min_x + 101, rect.min_y + 203];
+    shell.record_pointer(PhysicalPosition::new(pointer[0].into(), pointer[1].into()));
+    press_left(&mut shell);
+    for delta in [
+        MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 1.0)),
+        MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -1.0)),
+        MouseScrollDelta::LineDelta(0.0, -2.0),
+    ] {
+        assert!(shell.scroll(delta, Instant::now()));
+    }
+    buffers.draw(&mut shell);
+    let view = shell.get_view(0);
+    let context = view.read_guest_frame_context();
+    let viewport =
+        [rect.get_width(), rect.get_height()].map(|side| to_logical_size(side.into(), 1250));
+    assert_eq!(
+        [context.viewport_w, context.viewport_h].map(i64::from),
+        viewport
+    );
+    assert_eq!(context.scale_permille, 1250);
+    assert_eq!([context.mouse_x, context.mouse_y], [80, 162]);
+    let events = view.read_guest_events();
+    let press = (events.iter())
+        .find_map(|sent| {
+            sent.event
+                .pointer()
+                .filter(|pointer| pointer.action == POINTER_ACTION_DOWN)
+        })
+        .expect("the press reaches the guest");
+    assert_eq!([press.x_subpx, press.y_subpx], [1292, 2598]);
+    let wheels: Vec<_> = (events.iter())
+        .filter_map(|sent| sent.event.wheel())
+        .map(|wheel| [wheel.dy_subpx, i32::from(wheel.unit)])
+        .collect();
+    let [line, pixel] = [WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL].map(i32::from);
+    assert_eq!(wheels, [[-13, pixel], [13, pixel], [32, line]]);
+    shell.record_pointer(PhysicalPosition::new(-0.4, 300.0));
+    assert_eq!(shell.input.mouse_x, -1);
+}
+
+// Catches a canvas whose buffer stops at the logical height of its box, which the shader then stretches over the device
+// pixels of the box at a scale above 1.
+#[test]
+fn a_showcase_canvas_at_a_scale_paints_the_device_pixels_of_its_box() {
+    let files = GuestFiles::write("scaled_canvas", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    shell.get_view_mut(0).set_scale(1250);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, item_id("section", 4));
+    for _ in 0..3 {
+        buffers.draw(&mut shell);
+    }
+    let view = shell.get_view(0);
+    let index = find_view_element(view, CANVAS);
+    let canvas = view.get_solver().get_node_rect(index);
+    assert_eq!(canvas.h, 80);
+    let buffer_size = view.get_solver().elements()[index].bg_color;
+    let buffer = [buffer_size & 0xFFFF, buffer_size >> 16];
+    assert_eq!(buffer, [canvas.w, canvas.h].map(|side| side as u32));
 }
 
 // Catches line breaks that miss the guest buffer of a text area, an Enter that submits in place of a new line, moves up and down that drift left over a short line, Home and End that leave the line, and a wheel over an overflowing area that scrolls the page.

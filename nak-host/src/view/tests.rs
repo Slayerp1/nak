@@ -13,9 +13,9 @@ use crate::layout::tests::TestArena;
 use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::sandbox::test_support::{
-    TEST_KEY, build_overlapping_frame_image, build_panic_image, build_static_frame_image,
-    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
-    counted_output_loop_image,
+    TEST_KEY, build_overlapping_frame_image, build_panic_image, build_rescaling_frame_image,
+    build_static_frame_image, build_timed_redraw_image, build_waking_frame_image,
+    counted_loop_image, counted_output_loop_image,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use nak_abi::{
@@ -1047,6 +1047,94 @@ fn a_timer_wakes_a_view_on_screen_at_its_time_and_a_hidden_one_at_its_next_whole
     assert!(!view.needs_shown_frame());
 }
 
+// Catches a frame that a guest fault on the main thread hands back in the device pixels of another scale, and DevTools that
+// read the device pixels of a converted frame where the guest wrote logical ones.
+#[test]
+fn a_guest_fault_at_a_scale_keeps_the_geometry_and_the_logical_elements_of_the_last_frame() {
+    let [root, card] = build_scaled_card();
+    let mut view = open_image(build_static_frame_image(&[root, card], ""));
+    view.set_scale(1250);
+    let scaled = FrameContext {
+        scale_permille: 1250,
+        ..FrameContext::default()
+    };
+    let mut timings = FrameTimings::default();
+    let mut fonts = HostFonts::with_empty_system();
+    let view_rect = ClipRect::from_viewport(0, 0, 400, 300);
+    view.render(scaled, &mut timings);
+    view.solve(view_rect, -1, -1, &mut fonts, &mut []);
+    let card_rect = view.solver.get_node_rect(1);
+    assert_eq!([card_rect.w, card_rect.h], [125, 26]);
+    view.replace_guest_instance(&build_panic_image());
+    view.render(scaled, &mut timings);
+    assert!(matches!(view.state, ViewState::Failed(ViewError::Guest(_))));
+    view.solve(view_rect, -1, -1, &mut fonts, &mut []);
+    assert_eq!(view.solver.get_node_rect(1), card_rect);
+    assert_eq!(view.solver.elements(), [root, card]);
+}
+
+// Catches a frame converted at the scale a guest writes into its own `FrameContext`, which sends the conversion of each of
+// its frames to the main thread, a context with no scale that reaches the guest as 0, and a hidden frame that hands the
+// guest the default scale where it last rendered at another.
+#[test]
+fn the_scale_of_every_frame_comes_from_the_host() {
+    let [root, card] = build_scaled_card();
+    let scaled = FrameContext {
+        scale_permille: 1250,
+        ..FrameContext::default()
+    };
+    let mut timings = FrameTimings::default();
+    let mut view = open_image(build_rescaling_frame_image(&[root, card], 3000));
+    view.set_scale(1250);
+    let mut job = view
+        .dispatch_render(scaled, false, &SettingsState::default(), &mut timings)
+        .expect("a guest View that holds its instance hands out a job");
+    job.run();
+    assert_eq!(job.frame.scale_permille(), 1250);
+    assert_eq!(job.frame.elements()[1].width, 125);
+
+    let mut view = open_image(build_static_frame_image(&[root, card], ""));
+    view.render(FrameContext::default(), &mut timings);
+    assert_eq!(
+        view.read_guest_frame_context().scale_permille,
+        DEFAULT_SCALE_PERMILLE
+    );
+    view.set_scale(1250);
+    view.render(scaled, &mut timings);
+    view.set_hidden(true);
+    let mut job = view.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
+    job.run();
+    view.adopt_hidden_render(job, HIDDEN_RUN_US);
+    assert_eq!(view.read_guest_frame_context().scale_permille, 1250);
+}
+
+// Catches a reload that drops the View back to the default scale, so the page comes back smaller after a reload.
+#[test]
+fn a_reloaded_view_keeps_its_scale() {
+    let path = env::temp_dir().join(format!("scaled-reload-{}.nak", process::id()));
+    fs::write(&path, build_static_frame_image(&build_scaled_card(), "")).unwrap();
+    let mut view = View::open_file(&path).unwrap();
+    view.set_scale(1250);
+    let (load_sender, _loads) = mpsc::channel();
+    assert!(view.reload(&load_sender, &WakeProxy::default()));
+    fs::remove_file(&path).unwrap();
+    assert_eq!(view.scale_permille(), 1250);
+    let scaled = FrameContext {
+        scale_permille: 1250,
+        ..FrameContext::default()
+    };
+    view.render(scaled, &mut FrameTimings::default());
+    let view_rect = ClipRect::from_viewport(0, 0, 400, 300);
+    view.solve(
+        view_rect,
+        -1,
+        -1,
+        &mut HostFonts::with_empty_system(),
+        &mut [],
+    );
+    assert_eq!(view.solver.get_node_rect(1).w, 125);
+}
+
 fn open_showcase(name: &str) -> View {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
@@ -1067,6 +1155,20 @@ fn open_image(image: Vec<u8>) -> View {
         0.0,
         None,
     )
+}
+
+fn build_scaled_card() -> [UiElement; 2] {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let card = UiElement {
+        parent_idx: 0,
+        width: 100,
+        height: 21,
+        ..UiElement::default()
+    };
+    [root, card]
 }
 
 fn assert_out_of_fuel(view: &View, timings: &FrameTimings, instruction_limit: u32) {
@@ -1133,6 +1235,7 @@ fn solve_and_compare(
         is_pressed: false,
         focus_ring_id: view.input.focus_ring_id,
         atlas_epoch: fonts.glyphs.epoch(),
+        scale_permille: view.scale_permille(),
     };
     let atlas_base = (GLYPH_PAGES_BYTES + slot * SOLVE_ATLAS_BYTES) as u32;
     let mut atlas_slot = vec![0u8; SOLVE_ATLAS_BYTES];

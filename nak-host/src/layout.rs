@@ -1,7 +1,7 @@
 //! Integer layout solver shared by `.nak` guests and the host shell.
 //! Validates the `parent_idx < i` tree order and copies the guest frame out of shared memory through `GuestArena`,
-//! resolves intrinsic and final widths, wraps text, resolves heights, and emits culled `GpuPrimitive` records straight
-//! into the frame slot.
+//! converts its logical pixels once to the device pixels of its scale, resolves intrinsic and final widths, wraps text,
+//! resolves heights, and emits culled `GpuPrimitive` records straight into the frame slot.
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};
@@ -18,12 +18,12 @@ use nak_abi::{
     ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE,
     ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
     CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
-    DEFAULT_FONT_PX, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT,
-    EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET,
-    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
-    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
-    EXT_PAINT_TEXT_COLOR, EXT_SIZING, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
-    FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
+    DEFAULT_FONT_PX, DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID,
+    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT,
+    EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
+    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
+    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, FONT_BOLD, FONT_ITALIC, FONT_MONO,
+    FONT_PX_MASK, FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
     FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
     ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE,
     LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
@@ -32,7 +32,7 @@ use nak_abi::{
     MAIN_ALIGN_SHIFT, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE,
     MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_WATCH_ENTRIES, PLACEMENT_MASK, PLACEMENT_OVERLAY,
     PLACEMENT_SHIFT, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON,
-    ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
+    ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, SUBPX_PER_UNIT, UiElement,
     WATCH_ALL_WITH_SCROLL, WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SHIFT, WatchEntry,
     count_ext_record_words, count_ext_words_before, is_forbidden_metadata_char,
 };
@@ -102,10 +102,10 @@ const OFFSET_PERMILLE_BITS: u32 = EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE;
 const MAX_TEXT_BYTES: usize = MAX_FRAME_ARENA_SIZE as usize;
 // The bound of every size and position the solver stores. Three of them and the paddings of an element add up inside `i32`, and the page of 10,000 dashboard cards is 604,570 px
 const MAX_PX: i32 = 1 << 29;
-const CARET_WIDTH_PX: i64 = 1;
+const CARET_WIDTH_PX: u32 = 1;
 const FOCUS_RING_COLOR: u32 = Theme::MOCHA.primary;
-const FOCUS_RING_WIDTH: u8 = 2;
-const FOCUS_RING_GAP_PX: i32 = 2;
+const FOCUS_RING_WIDTH: u32 = 2;
+const FOCUS_RING_GAP_PX: u32 = 2;
 const FOCUSABLE_ROLES: [u8; 6] = [
     ROLE_BUTTON,
     ROLE_LINK,
@@ -114,7 +114,7 @@ const FOCUSABLE_ROLES: [u8; 6] = [
     ROLE_SWITCH,
     ROLE_TAB,
 ];
-const PREEDIT_UNDERLINE_PX: i64 = 1;
+const PREEDIT_UNDERLINE_PX: u32 = 1;
 const NO_OWNER: u32 = u32::MAX;
 const NO_SIZE_BOUNDS: SizeBounds = SizeBounds {
     min_w: 0,
@@ -516,15 +516,21 @@ pub struct TextInput {
 #[derive(Copy, Clone, Default, Pod, Zeroable)]
 pub struct CacheAlignedElement(pub UiElement);
 
+/// One frame as Pass 0 or the host sink wrote it. Its elements and the sizing blocks of its ext table are in the device
+/// pixels of its scale, and away from `DEFAULT_SCALE_PERMILLE` `logical_elements` and `logical_ext_words` hold them as the
+/// guest wrote them.
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct CapturedFrame {
     elements          : Vec<CacheAlignedElement>,
+    logical_elements  : Vec<CacheAlignedElement>,
+    scale_permille    : u16,
     snap_text_offsets : Vec<u32>,
     text_scratch      : String,
     rgba_scratch      : Vec<u8>,
     text_inputs       : Vec<TextInput>,
     ext_words         : Vec<u32>,
+    logical_ext_words : Vec<u32>,
     watched           : Vec<u32>,
     title             : String,
     frame_bytes_used  : u32,
@@ -538,6 +544,73 @@ pub struct CapturedFrame {
 impl CapturedFrame {
     pub fn elements(&self) -> &[UiElement] {
         bytemuck::cast_slice(&self.elements)
+    }
+
+    /// The elements as the guest or the host sink wrote them, in logical pixels.
+    pub fn logical_elements(&self) -> &[UiElement] {
+        if self.scale_permille() == DEFAULT_SCALE_PERMILLE {
+            self.elements()
+        } else {
+            bytemuck::cast_slice(&self.logical_elements)
+        }
+    }
+
+    pub fn scale_permille(&self) -> u16 {
+        resolve_scale_permille(self.scale_permille)
+    }
+
+    /// Writes the elements again in the device pixels of `scale_permille`, always from their logical values, so a frame
+    /// converted many times keeps no rounding of an earlier scale.
+    pub fn convert_to_scale(&mut self, scale_permille: u16) {
+        let scale_permille = resolve_scale_permille(scale_permille);
+        let from = self.scale_permille();
+        if scale_permille == from {
+            return;
+        }
+        if from == DEFAULT_SCALE_PERMILLE {
+            mem::swap(&mut self.logical_elements, &mut self.elements);
+            mem::swap(&mut self.logical_ext_words, &mut self.ext_words);
+        }
+        if scale_permille == DEFAULT_SCALE_PERMILLE {
+            mem::swap(&mut self.logical_elements, &mut self.elements);
+            mem::swap(&mut self.logical_ext_words, &mut self.ext_words);
+            self.logical_elements.clear();
+            self.logical_ext_words.clear();
+        } else {
+            let Self {
+                elements,
+                logical_elements,
+                ext_words,
+                logical_ext_words,
+                ..
+            } = self;
+            ext_words.clone_from(logical_ext_words);
+            elements.clear();
+            let mut has_sizing = false;
+            elements.extend(logical_elements.iter().map(|elem| {
+                if (elem.0.layout_flags & LAYOUT_HOST_SIZED) != 0 {
+                    has_sizing = true;
+                    write_scaled_sizing_block(
+                        logical_ext_words,
+                        ext_words,
+                        elem.0.ext_idx,
+                        scale_permille,
+                    );
+                }
+                CacheAlignedElement(scale_element(&elem.0, scale_permille))
+            }));
+            // @SECURITY The record of one element can start inside the sizing block of another, so a block written here can
+            // land on the mask of another record. Every mask goes back to the word Pass 0 checked, so every index a reader
+            // takes from a mask is the checked one, and an overlap leaves garbage in data words only, which every reader
+            // takes as `u16` halves or clamps
+            if has_sizing {
+                for elem in logical_elements.iter().filter(|elem| elem.0.ext_idx != 0) {
+                    let mask_at = elem.0.ext_idx as usize - 1;
+                    ext_words[mask_at] = logical_ext_words[mask_at];
+                }
+            }
+        }
+        self.scale_permille = scale_permille;
     }
 
     /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags, every slice, every ext record and the ids of the watched elements, and copies the UTF-8 text, the RGBA pixels, the ext table and the title into Host memory.
@@ -557,6 +630,9 @@ impl CapturedFrame {
 
     fn clear(&mut self) {
         self.elements.clear();
+        self.logical_elements.clear();
+        self.logical_ext_words.clear();
+        self.scale_permille = DEFAULT_SCALE_PERMILLE;
         self.snap_text_offsets.clear();
         self.text_scratch.clear();
         self.rgba_scratch.clear();
@@ -577,6 +653,10 @@ impl CapturedFrame {
         arena: &GuestArena,
         text_bytes: &mut Vec<u8>,
     ) -> Result<(), LayoutError> {
+        // @INVARIANT Pass 0 writes the elements as the guest wrote them, so the frame is at the default scale until a conversion
+        self.scale_permille = DEFAULT_SCALE_PERMILLE;
+        self.logical_elements.clear();
+        self.logical_ext_words.clear();
         self.text_inputs.clear();
         let ctx = arena.read_frame_context();
         check_frame_output(&ctx)?;
@@ -782,6 +862,14 @@ impl CapturedFrame {
         let mut texts = self.elements().iter().zip(&self.snap_text_offsets);
         texts.position(is_invalid).unwrap_or_default()
     }
+
+    fn logical_ext_words(&self) -> &[u32] {
+        if self.scale_permille() == DEFAULT_SCALE_PERMILLE {
+            &self.ext_words
+        } else {
+            &self.logical_ext_words
+        }
+    }
 }
 
 /// Reads the output of a hidden frame with no Pass 0, the reserved fields, the title into `title` and the `wake_at_us` it
@@ -823,6 +911,7 @@ pub struct LayoutSolver {
     preedit            : String,
     composed           : Option<ComposedField>,
     image_placements   : Vec<ImagePlacement>,
+    scale_permille     : u16,
 }
 
 impl LayoutSolver {
@@ -830,8 +919,14 @@ impl LayoutSolver {
         Self::default()
     }
 
+    /// The elements of the frame as the guest wrote them, in logical pixels.
     pub fn elements(&self) -> &[UiElement] {
-        self.frame.elements()
+        self.frame.logical_elements()
+    }
+
+    /// The scale the next `solve` lays the frame out at.
+    pub fn scale_permille(&self) -> u16 {
+        resolve_scale_permille(self.scale_permille)
     }
 
     pub fn get_output_flags(&self) -> u32 {
@@ -933,7 +1028,10 @@ impl LayoutSolver {
             clip_rect,
             ..
         } = self.scratch[index];
-        let reach = FOCUS_RING_GAP_PX + i32::from(FOCUS_RING_WIDTH);
+        let scale_permille = self.frame.scale_permille();
+        let ring_width = to_device_size(FOCUS_RING_WIDTH, scale_permille).min(u8::MAX.into()) as u8;
+        let reach =
+            to_device_size(FOCUS_RING_GAP_PX, scale_permille) as i32 + i32::from(ring_width);
         let [ring_x, ring_y, ring_w, ring_h] = [x - reach, y - reach, w + 2 * reach, h + 2 * reach];
         let ring_rect = ClipRect::from_rect(ring_x, ring_y, ring_w, ring_h);
         // @INVARIANT An edge of the box an ancestor cut clips the ring there, and every other edge lets the ring reach past
@@ -967,7 +1065,7 @@ impl LayoutSolver {
         }
         let ring = UiElement {
             border_color: FOCUS_RING_COLOR,
-            border_width: FOCUS_RING_WIDTH,
+            border_width: ring_width,
             corner_radius: (self.frame.elements()[index].corner_radius)
                 .saturating_add(reach as u16),
             ..UiElement::default()
@@ -998,6 +1096,8 @@ impl LayoutSolver {
         wakes
     }
 
+    /// Gives the watched root the entry the next solve at `view_rect` and at the scale of the solver gives it, and returns
+    /// whether that entry runs the guest against `sent`.
     pub fn resize_root_watch(
         &self,
         view_rect: ClipRect,
@@ -1010,32 +1110,65 @@ impl LayoutSolver {
         if self.frame.watched.first() != Some(&0) {
             return false;
         }
+        let scale_permille = self.scale_permille();
+        let frame_scale_permille = self.frame.scale_permille();
+        // @INVARIANT A new scale changes the device box of a root of fixed size too, and the frame is still in the device
+        // pixels of the old scale, so the root is converted again from its logical values
+        let is_rescaled = scale_permille != frame_scale_permille;
+        let root = if is_rescaled {
+            scale_element(&self.frame.logical_elements()[0], scale_permille)
+        } else {
+            self.frame.elements()[0]
+        };
         let [viewport_w, viewport_h] = calculate_viewport_size(view_rect);
         let [solved_w, solved_h] = calculate_viewport_size(placed.view_rect);
         let width = self
-            .calculate_root_width(viewport_w)
-            .filter(|_| viewport_w != solved_w);
+            .calculate_root_width(&root, viewport_w)
+            .filter(|_| is_rescaled || viewport_w != solved_w);
         let height = self
-            .calculate_root_height(viewport_h)
-            .filter(|_| viewport_h != solved_h);
-        if width.is_none() && height.is_none() {
+            .calculate_root_height(&root, viewport_h)
+            .filter(|_| is_rescaled || viewport_h != solved_h);
+        if width.is_none() && height.is_none() && !is_rescaled {
             return false;
         }
-        let [pad_top, pad_right, pad_bottom, pad_left] =
-            self.frame.elements()[0].padding.map(i32::from);
-        let node = &self.scratch[0];
-        let w = width.unwrap_or(node.w);
-        let h = height.unwrap_or(node.h);
+        let [fixed_w, fixed_h] = if is_rescaled {
+            let bounds = self.read_root_bounds(&root);
+            [
+                bounds.cut_width(root.width.into()),
+                bounds.cut_height(root.height.into()),
+            ]
+            .map(clamp_to_px)
+        } else {
+            [self.scratch[0].w, self.scratch[0].h]
+        };
+        let [pad_top, pad_right, pad_bottom, pad_left] = root.padding.map(i32::from);
+        let w = width.unwrap_or(fixed_w);
+        let h = height.unwrap_or(fixed_h);
         let inner_w = (w - pad_left - pad_right).max(0);
         let inner_h = (h - pad_top - pad_bottom).max(0);
         let [x, y] = [view_rect.min_x, view_rect.min_y].map(|edge| edge.clamp(-MAX_PX, MAX_PX));
         let clip = ClipRect::from_rect(x, y, w, h).intersect(view_rect);
-        let max_scroll_y = (self.content_h - viewport_h as i32).max(0);
+        // The content keeps the height of the last solve, in the device pixels of the scale it was solved at. Its excess over a
+        // length of the View goes to logical pixels rounded up, like the scroll and the content of an entry
+        let [content_scale, view_scale] = [frame_scale_permille, scale_permille].map(i64::from);
+        let unit = i64::from(DEFAULT_SCALE_PERMILLE);
+        let to_logical_excess = |content_px: i64, view_px: i64| {
+            let scaled_excess = content_px * view_scale - view_px * content_scale;
+            -(-scaled_excess * unit).div_euclid(content_scale * view_scale)
+        };
+        let [solved_pad_top, _, solved_pad_bottom, _] =
+            self.frame.elements()[0].padding.map(i64::from);
+        let content_px = (i64::from(self.content_h) - solved_pad_top - solved_pad_bottom).max(0);
+        let max_scroll_y = to_logical_excess(self.content_h.into(), viewport_h).max(0);
+        let [logical_w, logical_h] =
+            [inner_w, inner_h].map(|size| to_logical_size(size.into(), scale_permille));
+        let content_h = logical_h + to_logical_excess(content_px, inner_h.into());
         *entry = WatchEntry {
-            w: inner_w as u32,
-            h: inner_h as u32,
-            content_w: inner_w as u32,
-            scroll_y: entry.scroll_y.min(max_scroll_y),
+            w: logical_w as u32,
+            h: logical_h as u32,
+            content_w: logical_w as u32,
+            content_h: content_h.max(0) as u32,
+            scroll_y: entry.scroll_y.min(clamp_to_i32(max_scroll_y)),
             dev_inner_w: clamp_to_u16(inner_w),
             dev_inner_h: clamp_to_u16(inner_h),
             flags: calculate_watch_flags(clip),
@@ -1047,6 +1180,11 @@ impl LayoutSolver {
     /// The composition of the IME for the text input with focus, drawn by the next `solve` and gone after it.
     pub fn set_preedit(&mut self, preedit: &str) {
         self.preedit.replace_range(.., preedit);
+    }
+
+    /// The scale the next `solve` converts the frame to before it lays it out.
+    pub fn set_scale(&mut self, scale_permille: u16) {
+        self.scale_permille = scale_permille;
     }
 
     #[inline]
@@ -1134,6 +1272,10 @@ impl LayoutSolver {
         if n == 0 {
             return LayoutSolveResult::default();
         }
+        let scale_permille = self.scale_permille();
+        if self.frame.scale_permille() != scale_permille {
+            self.convert_frame(scale_permille);
+        }
         let focused_field = focused_field.map(|focus| self.compose_preedit(focus, &preedit));
 
         let viewport_w = (view_rect.max_x as i64 - view_rect.min_x as i64).clamp(0, MAX_PX.into());
@@ -1148,16 +1290,16 @@ impl LayoutSolver {
         // View rect, scroll, pointer, selection, and focus without preedit leave its output unchanged. Preedit modifies
         // the focused field's text, so both the composing solve and the following solve re-run Pass 1.
         if self.intrinsic.len() != n || was_composed || self.composed.is_some() {
-            self.measure_intrinsic_nodes(&mut fonts.metrics);
+            self.measure_intrinsic_nodes(scale_permille, &mut fonts.metrics);
             self.measure_key = None;
         }
         let measure_key = [viewport_w, viewport_h];
         if self.measure_key != Some(measure_key) {
             self.measure_widths(viewport_w);
             if self.frame.aligns_baselines {
-                self.measure_heights::<true>(viewport_h, &mut fonts.metrics);
+                self.measure_heights::<true>(viewport_h, scale_permille, &mut fonts.metrics);
             } else {
-                self.measure_heights::<false>(viewport_h, &mut fonts.metrics);
+                self.measure_heights::<false>(viewport_h, scale_permille, &mut fonts.metrics);
             }
             self.measure_key = Some(measure_key);
             self.place_key = None;
@@ -1193,6 +1335,7 @@ impl LayoutSolver {
                 focused_field,
                 hot_index,
                 is_pressed,
+                scale_permille,
                 fonts,
                 out_primitives,
             )
@@ -1599,9 +1742,18 @@ impl LayoutSolver {
         (start < end).then_some(start..end)
     }
 
+    // @PERF Stays cold and out of line, so the solve of a frame the worker converted carries no conversion. Pass 1 measures
+    // the new sizes, and the measure and the place run after it
+    #[cold]
+    #[inline(never)]
+    fn convert_frame(&mut self, scale_permille: u16) {
+        self.frame.convert_to_scale(scale_permille);
+        self.intrinsic.clear();
+    }
+
     // @PERF Stays out of line, so `solve` carries only the code that runs on every call
     #[inline(never)]
-    fn measure_intrinsic_nodes(&mut self, metrics: &mut impl FontMetrics) {
+    fn measure_intrinsic_nodes(&mut self, scale_permille: u16, metrics: &mut impl FontMetrics) {
         let n = self.frame.elements.len();
         self.intrinsic.clear();
         self.intrinsic.resize(n, IntrinsicNode::default());
@@ -1615,9 +1767,9 @@ impl LayoutSolver {
         self.owners.clear();
         for i in (0..n).rev() {
             if (self.frame.elements()[i].layout_flags & LAYOUT_HOST_SIZED) != 0 {
-                self.measure_sized_intrinsic_node(i, metrics);
+                self.measure_sized_intrinsic_node(i, scale_permille, metrics);
             } else {
-                self.measure_intrinsic_node::<false>(i, metrics);
+                self.measure_intrinsic_node::<false>(i, scale_permille, metrics);
             }
         }
     }
@@ -1625,14 +1777,20 @@ impl LayoutSolver {
     // @PERF Stays cold and out of line, so the Pass 1 loop keeps for an element without `LAYOUT_HOST_SIZED` the code and the registers it had before the bounds, with one test of the bit. Read inside the loop, the bounds took it past the 100 uses of `self` that LLVM follows to prove that a store into a `Vec` changes no field of `self`, and every element reloaded the length and the pointer of `intrinsic` before each of its stores
     #[cold]
     #[inline(never)]
-    fn measure_sized_intrinsic_node(&mut self, i: usize, metrics: &mut impl FontMetrics) {
-        self.measure_intrinsic_node::<true>(i, metrics);
+    fn measure_sized_intrinsic_node(
+        &mut self,
+        i: usize,
+        scale_permille: u16,
+        metrics: &mut impl FontMetrics,
+    ) {
+        self.measure_intrinsic_node::<true>(i, scale_permille, metrics);
     }
 
     #[inline(always)]
     fn measure_intrinsic_node<const IS_SIZED: bool>(
         &mut self,
         i: usize,
+        scale_permille: u16,
         metrics: &mut impl FontMetrics,
     ) {
         let elem = self.frame.elements()[i];
@@ -1674,12 +1832,16 @@ impl LayoutSolver {
                 i64::from(maxima.max_child_w)
             };
             let text_w = if is_pixels(flags) {
-                (elem.bg_color & 0xFFFF) as i64
+                to_device_size(elem.bg_color & 0xFFFF, scale_permille).into()
             } else {
                 i64::from(text.w)
             };
             let is_sized_field = is_text_input(flags) && !fills_width;
-            let caret_w = if is_sized_field { CARET_WIDTH_PX } else { 0 };
+            let caret_w = if is_sized_field {
+                to_device_size(CARET_WIDTH_PX, scale_permille).into()
+            } else {
+                0
+            };
             // @INVARIANT A row with no width doubles the widest expanding content of its children at every level of nesting, so every preferred width is cut at `MAX_PX`. A used width cut at `i32::MAX` lies above that cut, so the preferred width of its row comes out the same
             (child_content_w.max(text_w + caret_w) + pad_h).min(MAX_PX.into())
         };
@@ -1793,8 +1955,7 @@ impl LayoutSolver {
 
     // Pass 2 and `resize_root_watch` share it, so the entry before a solve is the size the solve gives the root
     #[inline(never)]
-    fn calculate_root_width(&self, viewport_w: i64) -> Option<i32> {
-        let root = &self.frame.elements()[0];
+    fn calculate_root_width(&self, root: &UiElement, viewport_w: i64) -> Option<i32> {
         let flags = root.layout_flags;
         let w = if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
             calculate_permille_width(viewport_w, root.width)
@@ -1807,43 +1968,70 @@ impl LayoutSolver {
         if (flags & LAYOUT_HOST_SIZED) == 0 {
             return Some(w);
         }
-        Some(clamp_to_px(self.cut_width_to_bounds(0, i64::from(w))))
+        Some(clamp_to_px(
+            self.read_root_bounds(root).cut_width(i64::from(w)),
+        ))
     }
 
     #[inline(never)]
-    fn calculate_root_height(&self, viewport_h: i64) -> Option<i32> {
-        let root = &self.frame.elements()[0];
+    fn calculate_root_height(&self, root: &UiElement, viewport_h: i64) -> Option<i32> {
         if root.height != 0 && (root.layout_flags & LAYOUT_EXPAND_H) == 0 {
             return None;
         }
         if (root.layout_flags & LAYOUT_HOST_SIZED) == 0 {
             return Some(clamp_to_px(viewport_h));
         }
-        Some(clamp_to_px(self.cut_height_to_bounds(0, viewport_h)))
+        Some(clamp_to_px(
+            self.read_root_bounds(root).cut_height(viewport_h),
+        ))
     }
 
+    // `resize_root_watch` reads the root at the scale of the solver before the solve converts the frame, so on a change of
+    // scale the block of the root converts here the way the conversion of the frame converts it
+    fn read_root_bounds(&self, root: &UiElement) -> SizeBounds {
+        let scale_permille = self.scale_permille();
+        if (root.layout_flags & LAYOUT_HOST_SIZED) == 0
+            || self.frame.scale_permille() == scale_permille
+        {
+            return read_size_bounds(&self.frame.ext_words, root);
+        }
+        let logical_ext_words = self.frame.logical_ext_words();
+        let Some(block) = find_sizing_block(logical_ext_words, root.ext_idx as usize) else {
+            return NO_SIZE_BOUNDS;
+        };
+        let [width_word, height_word, _] =
+            scale_sizing_block(logical_ext_words, block, scale_permille);
+        SizeBounds::from_words(width_word, height_word)
+    }
+
+    // The guest reads the entry in the logical pixels it writes, with a size that fits the device box after the
+    // floor of the conversion and a position and a scroll rounded up, so the scroll and the height reach the content at the
+    // end of the page
     fn build_watch_entry(&self, index: usize, placed: PlaceKey) -> WatchEntry {
+        let scale_permille = self.frame.scale_permille();
         let elem = &self.frame.elements()[index];
         let node = &self.scratch[index];
         let [pad_top, _, pad_bottom, pad_left] = elem.padding.map(i32::from);
-        let [w, h] = [node.inner_w, node.inner_h].map(|size| size.max(0) as u32);
-        let (content_h, scroll_y) = if index == 0 {
-            (
-                (self.content_h - pad_top - pad_bottom).max(0) as u32,
-                placed.scroll_y,
-            )
+        let [w, h] = [node.inner_w, node.inner_h].map(|size| i64::from(size.max(0)));
+        let (excess_h, scroll_y) = if index == 0 {
+            let content_h = i64::from((self.content_h - pad_top - pad_bottom).max(0));
+            (content_h - h, placed.scroll_y)
         } else {
-            (h, 0)
+            (0, 0)
         };
+        let [logical_w, logical_h] = [w, h].map(|size| to_logical_size(size, scale_permille));
+        let content_h = logical_h + to_logical_offset(excess_h, scale_permille);
+        let to_offset =
+            |device_px: i32| clamp_to_i32(to_logical_offset(device_px.into(), scale_permille));
         WatchEntry {
             id: elem.id,
-            x: node.x + pad_left - placed.view_rect.min_x,
-            y: node.y + pad_top - placed.view_rect.min_y,
-            w,
-            h,
-            content_w: w,
-            content_h,
-            scroll_y,
+            x: to_offset(node.x + pad_left - placed.view_rect.min_x),
+            y: to_offset(node.y + pad_top - placed.view_rect.min_y),
+            w: logical_w as u32,
+            h: logical_h as u32,
+            content_w: logical_w as u32,
+            content_h: content_h.max(0) as u32,
+            scroll_y: to_offset(scroll_y),
             dev_inner_w: clamp_to_u16(node.inner_w),
             dev_inner_h: clamp_to_u16(node.inner_h),
             flags: calculate_watch_flags(node.clip_rect),
@@ -1899,7 +2087,9 @@ impl LayoutSolver {
             self.scratch[i].remaining_expand_h_count = 0;
 
             if i == 0 {
-                if let Some(w) = self.calculate_root_width(viewport_w) {
+                // @PERF The root goes by its place in the frame. A reference to the copy of the loop keeps every element of
+                // the loop out of the registers, and the dashboard Passes 2..4 measured 3.8 % slower with it, 1.2 % without
+                if let Some(w) = self.calculate_root_width(&self.frame.elements()[0], viewport_w) {
                     self.scratch[0].w = w;
                 } else if (flags & LAYOUT_HOST_SIZED) != 0 {
                     let w = self.cut_width_to_bounds(0, i64::from(self.scratch[0].w));
@@ -1989,6 +2179,7 @@ impl LayoutSolver {
     fn measure_heights<const ALIGNS_BASELINES: bool>(
         &mut self,
         viewport_h: i64,
+        scale_permille: u16,
         metrics: &mut impl FontMetrics,
     ) {
         let n = self.frame.elements.len();
@@ -2033,7 +2224,7 @@ impl LayoutSolver {
                     i64::from(self.scratch[i].used_child_h) + gaps
                 };
                 let text_h = if is_pixels(flags) {
-                    (elem.bg_color >> 16) as i64
+                    to_device_size(elem.bg_color >> 16, scale_permille).into()
                 } else if elem.text_len > 0 || is_text_input(flags) {
                     let size = metrics.find_size(resolve_font_size(elem.font_size));
                     let lines = if (flags & LAYOUT_TEXT_WRAP) != 0 {
@@ -2066,7 +2257,7 @@ impl LayoutSolver {
 
         // @INVARIANT The content height is the root as Pass 3 measured it, because the root then stretches to the viewport and that height would allow no scroll
         self.content_h = self.scratch[0].h;
-        if let Some(h) = self.calculate_root_height(viewport_h) {
+        if let Some(h) = self.calculate_root_height(&self.frame.elements()[0], viewport_h) {
             self.scratch[0].h = h;
             self.calculate_inner_height(0);
         }
@@ -2808,12 +2999,15 @@ impl LayoutSolver {
         focused_field: Option<FocusedField>,
         hot_index: Option<usize>,
         is_pressed: bool,
+        scale_permille: u16,
         fonts: &mut Fonts<M, G>,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         let mut written = 0usize;
         let mut dropped = 0usize;
         let n = self.frame.elements.len();
+        let caret_w = i64::from(to_device_size(CARET_WIDTH_PX, scale_permille));
+        let preedit_underline_h = i64::from(to_device_size(PREEDIT_UNDERLINE_PX, scale_permille));
         let selected_range = selection.and_then(|selection| selection.to_range(n));
         if let Some(hot_index) = hot_index {
             self.collect_hover_chain(hot_index);
@@ -2986,13 +3180,9 @@ impl LayoutSolver {
 
                     let preedit_span = preedit.as_ref().and_then(|bytes| measure_span(size, bytes));
                     if let Some((box_x, box_w)) = preedit_span {
-                        let underline_y = line.top_y + line.line_h - PREEDIT_UNDERLINE_PX;
-                        let underline = ClipRect::from_rect_i64(
-                            box_x,
-                            underline_y,
-                            box_w,
-                            PREEDIT_UNDERLINE_PX,
-                        );
+                        let underline_y = line.top_y + line.line_h - preedit_underline_h;
+                        let underline =
+                            ClipRect::from_rect_i64(box_x, underline_y, box_w, preedit_underline_h);
                         write(underline, text_color, box_kind);
                     }
 
@@ -3000,12 +3190,8 @@ impl LayoutSolver {
                         && line.byte_offset == caret_line_start
                     {
                         let caret_x = line.start_x + measure_to(size, byte.min(line_end));
-                        let caret_box = ClipRect::from_rect_i64(
-                            caret_x,
-                            line.top_y,
-                            CARET_WIDTH_PX,
-                            line.line_h,
-                        );
+                        let caret_box =
+                            ClipRect::from_rect_i64(caret_x, line.top_y, caret_w, line.line_h);
                         write(caret_box, text_color, box_kind);
                         caret_rect = Some(caret_box);
                     }
@@ -3260,13 +3446,15 @@ impl LayoutSolver {
         let parent_node = &self.scratch[parent];
         let inner = [parent_node.inner_w, parent_node.inner_h];
         let permille_bits = [EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE];
+        let scale_permille = i64::from(self.frame.scale_permille());
         let mut moved = position;
         for axis in 0..2 {
             let offset = i64::from(ext_words[block + axis] as i32);
             let offset = if (mask & permille_bits[axis]) != 0 {
                 i64::from(inner[axis]) * offset / i64::from(MAX_PERMILLE)
             } else {
-                offset
+                let px = (offset * scale_permille).div_euclid(DEFAULT_SCALE_PERMILLE.into());
+                px.clamp((-MAX_OFFSET_PX).into(), MAX_OFFSET_PX.into())
             };
             let at = i64::from(position[axis]) + offset;
             moved[axis] = at.clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32;
@@ -3355,8 +3543,10 @@ impl LayoutSolver {
             self.is_hot_pressable = true;
         }
         let has_hover = (mask & EXT_HOVER_PAINT) != 0;
+        let scale_permille = self.frame.scale_permille();
         if has_hover {
-            paint_fields(elem, mask >> EXT_HOVER_FIELDS_SHIFT, &record[1..]);
+            let fields = mask >> EXT_HOVER_FIELDS_SHIFT;
+            paint_fields(elem, fields, &record[1..], scale_permille);
         }
         if is_pressed && (mask & EXT_ACTIVE_PAINT) != 0 {
             let start = if has_hover {
@@ -3364,7 +3554,8 @@ impl LayoutSolver {
             } else {
                 1
             };
-            paint_fields(elem, mask >> EXT_ACTIVE_FIELDS_SHIFT, &record[start..]);
+            let fields = mask >> EXT_ACTIVE_FIELDS_SHIFT;
+            paint_fields(elem, fields, &record[start..], scale_permille);
         }
     }
 
@@ -3440,7 +3631,8 @@ impl LayoutSolver {
         if (elem.layout_flags & LAYOUT_TEXT_WRAP) == 0 {
             let caret_x = i64::from(measure_unwrapped_text(size, &text[..caret], true).w);
             let text_w = i64::from(measure_unwrapped_text(size, text, true).w);
-            let visible_w = (inner_w - CARET_WIDTH_PX).max(0);
+            let caret_w = to_device_size(CARET_WIDTH_PX, self.frame.scale_permille());
+            let visible_w = (inner_w - i64::from(caret_w)).max(0);
             let mut scroll_x = i64::from(focus.scroll_x);
             if focus.follows_caret {
                 scroll_x = scroll_x.clamp(caret_x - visible_w, caret_x);
@@ -3635,6 +3827,77 @@ pub fn resolve_font_size(font_size: u16) -> u16 {
     (font_size & FONT_FACE_BITS) | px
 }
 
+/// A stored scale, with 0 read as `DEFAULT_SCALE_PERMILLE`.
+pub const fn resolve_scale_permille(scale_permille: u16) -> u16 {
+    if scale_permille == 0 {
+        DEFAULT_SCALE_PERMILLE
+    } else {
+        scale_permille
+    }
+}
+
+/// The device pixels of a length of `px` logical pixels, `floor(px * scale_permille / 1000)`.
+pub const fn to_device_px(px: u32, scale_permille: u16) -> u32 {
+    px * scale_permille as u32 / DEFAULT_SCALE_PERMILLE as u32
+}
+
+/// The device pixels of a size whose 0 means automatic or none, at least 1 when `px` is not 0.
+pub const fn to_device_size(px: u32, scale_permille: u16) -> u32 {
+    let device_px = to_device_px(px, scale_permille);
+    if px != 0 && device_px == 0 {
+        1
+    } else {
+        device_px
+    }
+}
+
+/// The largest logical size whose device pixels fit in `device_px`, and 0 for a device size of 0. A box of this size fits
+/// the device size and fills it whenever a logical size converts to it exactly.
+pub fn to_logical_size(device_px: i64, scale_permille: u16) -> i64 {
+    if device_px <= 0 {
+        return 0;
+    }
+    let scale = i64::from(scale_permille);
+    ((device_px + 1) * i64::from(DEFAULT_SCALE_PERMILLE) - 1).div_euclid(scale)
+}
+
+/// The logical pixels of a device position or scroll, rounded up.
+pub fn to_logical_offset(device_px: i64, scale_permille: u16) -> i64 {
+    -(-device_px * i64::from(DEFAULT_SCALE_PERMILLE)).div_euclid(scale_permille.into())
+}
+
+/// The sixteenths of a logical pixel of a device position, rounded down, so a sixteenth divided by 16 is the logical pixel
+/// a whole position gives.
+pub fn to_logical_subpx(device_px: i64, scale_permille: u16) -> i64 {
+    let subpx = i64::from(SUBPX_PER_UNIT) * i64::from(DEFAULT_SCALE_PERMILLE);
+    (device_px * subpx).div_euclid(scale_permille.into())
+}
+
+// @INVARIANT `bg_color` stays as written, since a picture keeps the size of its buffer there for the shader
+fn scale_element(elem: &UiElement, scale_permille: u16) -> UiElement {
+    let to_length = |px: u16| to_device_px(px.into(), scale_permille).min(u16::MAX.into()) as u16;
+    let to_size = |px: u16| to_device_size(px.into(), scale_permille).min(u16::MAX.into()) as u16;
+    let to_line = |px: u8| to_device_size(px.into(), scale_permille).min(u8::MAX.into()) as u8;
+    let font_px = resolve_font_size(elem.font_size) & FONT_PX_MASK;
+    let font_px = to_device_px(font_px.into(), scale_permille).clamp(1, FONT_PX_MASK.into()) as u16;
+    let width = if (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0 {
+        elem.width
+    } else {
+        to_size(elem.width)
+    };
+    UiElement {
+        width,
+        height: to_size(elem.height),
+        padding: elem.padding.map(to_length),
+        font_size: (elem.font_size & !FONT_PX_MASK) | font_px,
+        gap: to_length(elem.gap),
+        corner_radius: to_length(elem.corner_radius),
+        border_width: to_line(elem.border_width),
+        shadow_blur: to_line(elem.shadow_blur),
+        ..*elem
+    }
+}
+
 fn find_nearest_char_boundary(
     size: &mut impl SizeMetrics,
     text: &str,
@@ -3778,7 +4041,11 @@ impl SizeBounds {
         let Some(block) = find_sizing_block(ext_words, ext_idx) else {
             return NO_SIZE_BOUNDS;
         };
-        let [width_word, height_word] = [ext_words[block], ext_words[block + 1]];
+        Self::from_words(ext_words[block], ext_words[block + 1])
+    }
+
+    #[inline(always)]
+    fn from_words(width_word: u32, height_word: u32) -> Self {
         let read_most = |word: u32| match word >> 16 {
             0 => i64::MAX,
             most => i64::from(most),
@@ -4126,6 +4393,34 @@ fn read_size_bounds(ext_words: &[u32], elem: &UiElement) -> SizeBounds {
     SizeBounds::read_sizing_block(ext_words, elem.ext_idx as usize)
 }
 
+// A bound stops at `u16::MAX` device pixels like a width
+fn scale_sizing_block(ext_words: &[u32], block: usize, scale_permille: u16) -> [u32; 3] {
+    let to_bound = |px: u32| to_device_size(px, scale_permille).min(u16::MAX.into());
+    let to_bounds = |word: u32| to_bound(word >> 16) << 16 | to_bound(word & 0xFFFF);
+    let line_gap_plus_one = match ext_words[block + 2] & 0xFFFF {
+        0 => 0,
+        plus_one => to_device_px(plus_one - 1, scale_permille).min(u32::from(u16::MAX) - 1) + 1,
+    };
+    [
+        to_bounds(ext_words[block]),
+        to_bounds(ext_words[block + 1]),
+        line_gap_plus_one,
+    ]
+}
+
+// Every write reads the logical words, so a record that many elements share takes the same device words from each of them
+fn write_scaled_sizing_block(
+    logical_ext_words: &[u32],
+    ext_words: &mut [u32],
+    ext_idx: u32,
+    scale_permille: u16,
+) {
+    if let Some(block) = find_sizing_block(logical_ext_words, ext_idx as usize) {
+        let scaled = scale_sizing_block(logical_ext_words, block, scale_permille);
+        ext_words[block..block + 3].copy_from_slice(&scaled);
+    }
+}
+
 // @INVARIANT Pass 0 lets through only the modes up to `CONTAINER_WRAP_STACK`, and every one of them apart from
 // `CONTAINER_COL` lays its children out along a row
 #[inline(always)]
@@ -4346,8 +4641,9 @@ fn remove_line_breaks(text_bytes: &mut Vec<u8>, start: usize) {
 }
 
 // @INVARIANT A picture keeps its bg_color, which holds the size of its pixels
-fn paint_fields(elem: &mut UiElement, fields: u32, block: &[u32]) {
+fn paint_fields(elem: &mut UiElement, fields: u32, block: &[u32], scale_permille: u16) {
     let [radius_low, radius_high, border_width, shadow_blur] = block[3].to_le_bytes();
+    let to_line = |px: u8| to_device_size(px.into(), scale_permille).min(u8::MAX.into()) as u8;
     if (fields & EXT_PAINT_BG) != 0 && !is_pixels(elem.layout_flags) {
         elem.bg_color = block[0];
     }
@@ -4358,13 +4654,15 @@ fn paint_fields(elem: &mut UiElement, fields: u32, block: &[u32]) {
         elem.text_color = block[2];
     }
     if (fields & EXT_PAINT_RADIUS) != 0 {
-        elem.corner_radius = u16::from_le_bytes([radius_low, radius_high]);
+        let radius = u16::from_le_bytes([radius_low, radius_high]);
+        elem.corner_radius =
+            to_device_px(radius.into(), scale_permille).min(u16::MAX.into()) as u16;
     }
     if (fields & EXT_PAINT_BORDER_WIDTH) != 0 {
-        elem.border_width = border_width;
+        elem.border_width = to_line(border_width);
     }
     if (fields & EXT_PAINT_SHADOW) != 0 {
-        elem.shadow_blur = shadow_blur;
+        elem.shadow_blur = to_line(shadow_blur);
     }
 }
 

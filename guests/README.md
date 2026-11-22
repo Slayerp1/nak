@@ -156,7 +156,7 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 ### Layout, styles, and IDs
 
 - **Tree and root:** `ui.container(style, |ui| ...)` creates a parent node whose children are emitted inside the closure. Today, the first element is the root container and only the root scrolls (besides text inputs like `text_area`, with general nested scrollable containers coming soon).
-- **Styles and units:** Chain methods on `Style::new()`, for example `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`. Sizes are integer pixels, and `Style` colors are straight-alpha `0xRRGGBBAA`.
+- **Styles and units:** Chain methods on `Style::new()`, for example `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`. Sizes are integer logical pixels, which the client draws at the display scale in `frame.scale_permille`. `Style` colors are straight-alpha `0xRRGGBBAA`.
 - **Responsive layout without JS:** Because resizes do not re-run `render`, express responsive behavior declaratively on `Style` (such as `expand_w`, `w_permille`, `min_w`/`max_w`, `wrap`, `row_or_col`, `masonry`, `center_main`/`end_main`, `space_between`, `line_gap`, and `baseline_cross`) instead of branching on `frame.viewport_w`. Browse the generated rustdoc (`cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi --open`) or [`nak-ui/src/lib.rs`](../nak-ui/src/lib.rs) for what each `Style` and `Ui` method does.
 - **IDs and interaction:** Elements receive clicks and hover only when given an ID via `id("save")` or `item_id("row", i)` (pass `DISABLED_ID` to disable a control, or `0` to let pointer events pass through to the parent). Widget builders return a `Response` with `clicked`, `focused`, `edited`, and `submitted`. Keyboard Tab navigation and Enter/Space activation work automatically across interactive controls.
 
@@ -217,11 +217,11 @@ fn render(ui: &mut Ui, _frame: &Frame, app: &mut App) {
 nak_main!(render, state: App = App { pixels: &mut [] });
 ```
 
-To size a canvas dynamically to its laid-out box (as in [`showcase`](showcase/src/main.rs)), attach `Style::watch()` and read its dimensions with `find_watch`:
+To size a canvas dynamically to its laid-out box (as in [`showcase`](showcase/src/main.rs)), attach `Style::watch()` and read its dimensions with `find_watch`. The box is in logical pixels, and `dev_inner_w` and `dev_inner_h` are device pixels. The buffer of `WIDTH` by `HEIGHT` pixels has room for the box at the largest display scale the app supports:
 
 ```rust
 let [w, h] = find_watch(frame, CANVAS)
-    .map_or([1, 1], |entry| [entry.dev_inner_w.clamp(1, MAX_W), entry.dev_inner_h.clamp(1, 64)]);
+    .map_or([1, 1], |entry| [entry.dev_inner_w.clamp(1, WIDTH as u16), entry.dev_inner_h.clamp(1, HEIGHT as u16)]);
 let canvas = Style::new().id(CANVAS).watch().expand_w().h(64).max_w(MAX_W);
 ui.pixels(canvas, &app.pixels[..usize::from(w) * usize::from(h)], w, h);
 ```

@@ -23,7 +23,7 @@ use crate::glyphs::HostFonts;
 use crate::input_region::HostEnvironment;
 use crate::layout::{
     ClipRect, FocusedField, FontMetrics, LayoutSolveResult, LayoutSolver, SizeMetrics, TextPos,
-    TextSelection,
+    TextSelection, to_logical_size, to_logical_subpx,
 };
 use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
@@ -601,8 +601,9 @@ impl Shell {
     }
 
     pub fn record_pointer(&mut self, position: PhysicalPosition<f64>) -> bool {
-        let mouse_x = position.x.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
-        let mouse_y = position.y.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+        // Wayland and X11 send a fraction, and a pointer a fraction left of the window lies on the pixel before it
+        let mouse_x = position.x.floor().clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+        let mouse_y = position.y.floor().clamp(i16::MIN.into(), i16::MAX.into()) as i16;
         self.input.has_left_window = false;
         if let Mode::Captured(capture) = &mut self.mode {
             capture.hidden_pointer = [mouse_x, mouse_y];
@@ -3140,9 +3141,14 @@ impl Shell {
             Some(capture) => capture.hidden_pointer,
             None => [self.input.mouse_x, self.input.mouse_y],
         };
+        let scale_permille = self.get_view(index).scale_permille();
+        let [x_subpx, y_subpx] = [(x, rect.min_x), (y, rect.min_y)].map(|(pointer, edge)| {
+            let subpx = to_logical_subpx(i64::from(pointer) - i64::from(edge), scale_permille);
+            subpx.clamp(i32::MIN.into(), i32::MAX.into()) as i32
+        });
         let pointer = PointerEvent {
-            x_subpx: (i32::from(x) - rect.min_x) * SUBPX_PER_UNIT,
-            y_subpx: (i32::from(y) - rect.min_y) * SUBPX_PER_UNIT,
+            x_subpx,
+            y_subpx,
             delta_x: delta[0],
             delta_y: delta[1],
             pointer_kind: POINTER_KIND_MOUSE,
@@ -3159,9 +3165,9 @@ impl Shell {
     }
 
     fn send_wheel(&mut self, index: usize, delta: MouseScrollDelta) -> bool {
-        let wheel = calculate_wheel(delta);
         let modifiers = calculate_modifiers(self.modifiers);
         let view = self.get_view_mut(index);
+        let wheel = calculate_wheel(delta, view.scale_permille());
         if !view.accepts_guest_input() || [wheel.dx_subpx, wheel.dy_subpx] == [0, 0] {
             return false;
         }
@@ -3181,23 +3187,25 @@ impl Shell {
         has_pointer: bool,
         clicked_id: u64,
     ) -> FrameContext {
-        let [mouse_x, mouse_y] = if let Some(capture) = self.find_view_capture(index) {
-            [
-                (i32::from(capture.hidden_pointer[0]) - view_rect.min_x) as i16,
-                (i32::from(capture.hidden_pointer[1]) - view_rect.min_y) as i16,
-            ]
-        } else if has_pointer {
-            [
-                (i32::from(self.input.mouse_x) - view_rect.min_x) as i16,
-                (i32::from(self.input.mouse_y) - view_rect.min_y) as i16,
-            ]
-        } else {
-            [NO_POINTER, NO_POINTER]
-        };
         let view = self.get_view(index);
+        let scale_permille = view.scale_permille();
+        let pointer = match self.find_view_capture(index) {
+            Some(capture) => Some(capture.hidden_pointer),
+            None => has_pointer.then_some([self.input.mouse_x, self.input.mouse_y]),
+        };
+        let [mouse_x, mouse_y] = pointer.map_or([NO_POINTER, NO_POINTER], |[x, y]| {
+            [(x, view_rect.min_x), (y, view_rect.min_y)].map(|(pointer, edge)| {
+                let subpx = to_logical_subpx(i64::from(pointer) - i64::from(edge), scale_permille);
+                let px = subpx.div_euclid(SUBPX_PER_UNIT.into());
+                px.clamp(i16::MIN.into(), i16::MAX.into()) as i16
+            })
+        });
+        let [viewport_w, viewport_h] = [view_rect.get_width(), view_rect.get_height()]
+            .map(|size| to_logical_size(size.into(), scale_permille).min(u16::MAX.into()) as u16);
         FrameContext {
-            viewport_w: view_rect.get_width(),
-            viewport_h: view_rect.get_height(),
+            viewport_w,
+            viewport_h,
+            scale_permille,
             mouse_x,
             mouse_y,
             hover_id: view.input.hover_ids[0],

@@ -11,11 +11,11 @@ use crate::atlas::Atlas;
 use crate::fetch::{LoadPayload, LoadResult};
 use crate::glyphs::HostFonts;
 use crate::input_region::HostEnvironment;
-use crate::layout::ClipRect;
+use crate::layout::{ClipRect, to_logical_size};
 use crate::renderer::{FrameSlot, VulkanBase};
 use crate::settings::SettingsState;
 use crate::view::{FrameTimings, NO_POINTER, View};
-use nak_abi::FrameContext;
+use nak_abi::{DEFAULT_SCALE_PERMILLE, FrameContext};
 
 pub const DEFAULT_PAGE_SIZE: PageSize = PageSize {
     width: 1280,
@@ -40,6 +40,21 @@ impl PageSize {
         };
         (size.width > 0 && size.height > 0).then_some(size)
     }
+
+    /// The device pixels of a page of this logical size at `scale_permille`, rounded to the nearest like the size of a
+    /// window and at least 1 on a side, or `None` when a side passes `u16::MAX`.
+    pub fn to_device(self, scale_permille: u16) -> Option<Self> {
+        let to_device = |side: u16| {
+            let device = (u32::from(side) * u32::from(scale_permille)
+                + u32::from(DEFAULT_SCALE_PERMILLE) / 2)
+                / u32::from(DEFAULT_SCALE_PERMILLE);
+            u16::try_from(device.max(1)).ok()
+        };
+        Some(Self {
+            width: to_device(self.width)?,
+            height: to_device(self.height)?,
+        })
+    }
 }
 
 pub fn wait_for_load(view: &mut View, loads: &Receiver<LoadResult>) {
@@ -55,17 +70,27 @@ pub fn wait_for_load(view: &mut View, loads: &Receiver<LoadResult>) {
     }
 }
 
-/// Renders the opening frame of the View, draws it into an offscreen image of the page size and writes that image to `path` as an RGB PNG.
+/// Renders the opening frame of the View at `scale_permille`, draws it into an offscreen image of the device pixels of the
+/// page size and writes that image to `path` as an RGB PNG.
 pub fn write_screenshot(
     view: &mut View,
     base: &mut VulkanBase,
     settings: &SettingsState,
-    size: PageSize,
+    page_size: PageSize,
+    scale_permille: u16,
     path: &Path,
 ) -> Result<(), String> {
+    let PageSize { width, height } = page_size;
+    let size = page_size.to_device(scale_permille).ok_or_else(|| {
+        format!("the page of {width}x{height} passes 65535 device pixels on a side at this scale")
+    })?;
+    view.set_scale(scale_permille);
+    let [viewport_w, viewport_h] = [size.width, size.height]
+        .map(|side| to_logical_size(side.into(), scale_permille).min(u16::MAX.into()) as u16);
     let context = FrameContext {
-        viewport_w: size.width,
-        viewport_h: size.height,
+        viewport_w,
+        viewport_h,
+        scale_permille,
         mouse_x: NO_POINTER,
         mouse_y: NO_POINTER,
         ..FrameContext::default()

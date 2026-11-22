@@ -43,19 +43,20 @@ use crate::view::{
 use nak_abi::{
     A11Y_KNOWN_BITS, ABI_VERSION, ARENA_CODE_OFFSET, CONTAINER_GRID, CONTAINER_MODE_MASK,
     CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, DEFAULT_FRAME_ARENA_SIZE,
-    DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
-    EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE,
-    EXT_PAINT_BG, EXT_SIZING, EnvelopeError, FONT_RESERVED_BITS, FRAME_ELEMENTS_OFFSET,
-    FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW,
-    FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HeaderError, LAYOUT_HEIGHT_PERMILLE,
-    LAYOUT_HOST_SIZED, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE,
-    LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS,
-    MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE, MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION,
-    MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK,
-    PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS,
-    PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION,
-    TLV_TAG_TITLE, TextSplice, UiElement, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, WireRequest,
-    WireResponse, count_ext_record_words, parse_nak_envelope,
+    DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT,
+    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE,
+    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING, EnvelopeError, FONT_RESERVED_BITS,
+    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_ARENA_OVERFLOW,
+    FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HeaderError,
+    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y,
+    LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAX_DESCRIPTION_SIZE,
+    MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE,
+    MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION, MetadataTextError, NakHeader, NakManifestSection,
+    OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, PRIM_KIND_SHADOW, SectionLayout,
+    TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, TextSplice,
+    UiElement, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, WireRequest, WireResponse,
+    count_ext_record_words, parse_nak_envelope,
 };
 use nak_ui::{TextSpliceInput, U32_DIGITS};
 
@@ -2238,6 +2239,66 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
     );
 }
 
+// Catches a scaled screenshot drawn at the logical size of its page, a guest that reads the device size as its viewport, and a
+// page past 65535 device pixels on a side that reaches the GPU
+#[test]
+fn pipeline_c_a_screenshot_at_a_scale_holds_the_device_pixels_of_its_page() {
+    let name_of_gpu = env::var(GPU_VARIABLE).ok();
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    let mut base =
+        match VulkanBase::create(true, name_of_gpu.as_deref(), &mut StartupTimer::start()) {
+            Ok(base) => base,
+            Err(RendererError::Load(_) | RendererError::NoSuitableGpu { .. }) if !requires_gpu => {
+                eprintln!("skipped");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+    build_guests();
+    let dir = env::temp_dir().join(format!("nak-pipeline-scaled-screenshot-{}", process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let hello = dir.join("hello.nak");
+    let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the guest ELF");
+    fs::write(&hello, packed.image).unwrap();
+    let settings = SettingsState::default();
+    let page = PageSize {
+        width: 1282,
+        height: 800,
+    };
+    let png_path = dir.join("hello.png");
+    let mut view = View::open_file(&hello).expect("hello opens");
+    write_screenshot(&mut view, &mut base, &settings, page, 1250, &png_path)
+        .expect("the scaled screenshot of hello is written");
+    let context = view.read_guest_frame_context();
+    let wide = PageSize {
+        width: 60_000,
+        height: 10,
+    };
+    let wide_path = dir.join("wide.png");
+    let mut view = View::open_file(&hello).expect("hello opens");
+    let refused = write_screenshot(&mut view, &mut base, &settings, wide, 1250, &wide_path);
+    drop(base);
+    let decoder = png::Decoder::new(Cursor::new(fs::read(&png_path).unwrap()));
+    let info = decoder
+        .read_info()
+        .expect("the PNG header reads")
+        .info()
+        .clone();
+    let has_wide_png = wide_path.exists();
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!([info.width, info.height], [1603, 1000]);
+    assert_eq!(
+        [
+            context.viewport_w,
+            context.viewport_h,
+            context.scale_permille
+        ],
+        [1283, 800, 1250]
+    );
+    assert!(refused.is_err() && !has_wide_png);
+    assert_eq!(view.read_guest_frame_context().element_count, 0);
+}
+
 // Catches a PNG with red and blue swapped, with its sides or rows swapped, and a guest that stops on its first frame and still leaves an image behind
 #[test]
 fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_that_stops_leaves_no_file()
@@ -2265,8 +2326,16 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
 
     let hello_png = dir.join("hello.png");
     let mut view = View::open_file(&hello).expect("hello opens");
-    write_screenshot(&mut view, &mut base, &settings, SCREENSHOT_SIZE, &hello_png)
-        .expect("the screenshot of hello is written");
+    let scale_permille = DEFAULT_SCALE_PERMILLE;
+    write_screenshot(
+        &mut view,
+        &mut base,
+        &settings,
+        SCREENSHOT_SIZE,
+        scale_permille,
+        &hello_png,
+    )
+    .expect("the screenshot of hello is written");
     let stopping_png = dir.join("stopping.png");
     let mut view = View::open_file(&stopping).expect("the stopping guest opens");
     let stopped = write_screenshot(
@@ -2274,6 +2343,7 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
         &mut base,
         &settings,
         SCREENSHOT_SIZE,
+        scale_permille,
         &stopping_png,
     );
     let validated = base.has_validation();

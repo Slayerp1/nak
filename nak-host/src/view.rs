@@ -24,7 +24,7 @@ use crate::input_region::{
 };
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult,
-    LayoutSolver, TextSelection, capture_hidden_output,
+    LayoutSolver, TextSelection, capture_hidden_output, to_device_size,
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
@@ -34,10 +34,10 @@ use crate::settings::SettingsState;
 use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
 use crate::text_edit::{TextEdit, TextUnit};
 use nak_abi::{
-    FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED,
-    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, FrameContext,
-    GpuPrimitive, MAX_IMAGE_SIZE, NAK_FILE_SUFFIX, NakHeader, TextSplice, WatchEntry, WireRequest,
-    WireResponse,
+    DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
+    FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
+    FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, GpuPrimitive, MAX_IMAGE_SIZE, NAK_FILE_SUFFIX,
+    NakHeader, TextSplice, WatchEntry, WireRequest, WireResponse,
 };
 use nak_ui::{TextSpliceInput, Tone};
 
@@ -193,6 +193,7 @@ pub struct View {
     sent_watches       : Vec<WatchEntry>,
     has_unsent_watch   : bool,
     sent_viewport      : [u16; 2],
+    sent_scale         : u16,
     wake_at_us         : u64,
     has_due_wake       : bool,
     is_hidden          : bool,
@@ -507,6 +508,15 @@ impl View {
         &self.solver
     }
 
+    /// The device pixels per logical pixel of this View, in thousandths, which its solves use and its guest reads.
+    pub fn scale_permille(&self) -> u16 {
+        self.solver.scale_permille()
+    }
+
+    pub fn set_scale(&mut self, scale_permille: u16) {
+        self.solver.set_scale(scale_permille);
+    }
+
     /// Whether a running guest has not seen the element with the focus yet, or an edit or an Enter of a field.
     pub fn has_unsent_focus_input(&self) -> bool {
         let field = self.input.field_edit.as_ref();
@@ -786,6 +796,7 @@ impl View {
             context.input_flags |= FRAME_INPUT_SHOWN;
         }
         self.sent_viewport = [context.viewport_w, context.viewport_h];
+        self.sent_scale = context.scale_permille;
         let mut job = guest.lend_job(context, is_opening, false);
         let budget = job.instance.calculate_input_budget();
         let arena_end = job.instance.calculate_arena_end();
@@ -851,6 +862,7 @@ impl View {
         let context = FrameContext {
             viewport_w: self.sent_viewport[0],
             viewport_h: self.sent_viewport[1],
+            scale_permille: self.sent_scale,
             mouse_x: NO_POINTER,
             mouse_y: NO_POINTER,
             focused_id: self.input.sent_focused_id,
@@ -1056,6 +1068,7 @@ impl View {
             is_pressed: self.is_pressed(hot_id),
             focus_ring_id: self.input.focus_ring_id,
             atlas_epoch: fonts.glyphs.epoch(),
+            scale_permille: self.scale_permille(),
         };
         let pointer = [mouse_x, mouse_y];
         let idle_frames = self
@@ -1255,7 +1268,7 @@ impl View {
                 }
             },
         };
-        *self = Self::open_remote(remote, load_sender, wake);
+        self.replace(Self::open_remote(remote, load_sender, wake));
         if let ViewState::Loading {
             previous_pubkey: kept,
             ..
@@ -1294,7 +1307,7 @@ impl View {
             Ok(view)
         });
         match loaded {
-            Ok(view) => *self = view,
+            Ok(view) => self.replace(view),
             Err(error) => {
                 self.input = InputState::default();
                 self.solver.clear();
@@ -1428,6 +1441,7 @@ impl View {
             sent_watches: Vec::new(),
             has_unsent_watch: false,
             sent_viewport: [0; 2],
+            sent_scale: DEFAULT_SCALE_PERMILLE,
             wake_at_us: 0,
             has_due_wake: false,
             is_hidden: false,
@@ -1449,12 +1463,18 @@ impl View {
         ))
     }
 
+    fn replace(&mut self, view: Self) {
+        let scale_permille = self.scale_permille();
+        *self = view;
+        self.set_scale(scale_permille);
+    }
+
     fn reload_file(&mut self, path: &Path) -> bool {
         self.input = InputState::default();
         self.focus_ring_index = None;
         match Self::load_file(path) {
             Ok(view) => {
-                *self = view;
+                self.replace(view);
                 true
             }
             Err(error) => {
@@ -1585,12 +1605,13 @@ impl View {
     }
 
     fn calculate_scroll_thumb_at(&self, scroll_y: i32) -> Option<ScrollThumb> {
-        if self.content_h <= self.view_h || self.view_h <= SCROLL_THUMB_MIN_PX {
+        let min_length = to_device_size(SCROLL_THUMB_MIN_PX as u32, self.scale_permille()) as i32;
+        if self.content_h <= self.view_h || self.view_h <= min_length {
             return None;
         }
         let view_h = i64::from(self.view_h);
         let content_h = i64::from(self.content_h);
-        let length = (view_h * view_h / content_h).max(i64::from(SCROLL_THUMB_MIN_PX));
+        let length = (view_h * view_h / content_h).max(i64::from(min_length));
         let offset = i64::from(scroll_y) * (view_h - length) / (content_h - view_h);
         Some(ScrollThumb {
             offset: offset as i32,
@@ -1835,7 +1856,14 @@ impl RenderJob {
                 capture_hidden_output(&arena, &mut self.hidden_title)
                     .map(|wake_at_us| self.wake_at_us = wake_at_us)
             } else {
-                self.frame.capture_and_validate_pass0(&arena)
+                // @PERF The conversion to device pixels runs here on the worker, as one pass after Pass 0 and out of its
+                // visitor. Inside the visitor Pass 0 of the 10,000 card dashboard went from 2.25 to 7.95 ns per element,
+                // and on the main thread the pass would add 17 % to each solve of a new frame
+                // The scale comes from the context the Host keeps. The copy in the Frame Arena is the guest's, and a scale
+                // read there would send the conversion of every frame to the main thread
+                let scale_permille = self.context.scale_permille;
+                (self.frame.capture_and_validate_pass0(&arena))
+                    .map(|()| self.frame.convert_to_scale(scale_permille))
             };
             self.pass0_us = calculate_elapsed_us(pass0_started);
         }
@@ -1878,14 +1906,15 @@ pub(crate) fn create_instance(
 #[rustfmt::skip]
 #[derive(Copy, Clone, PartialEq)]
 struct SolveKey {
-    view_rect     : ClipRect,
-    scroll_y      : i32,
-    selection     : Option<TextSelection>,
-    focused_field : Option<FocusedField>,
-    hot_index     : Option<u32>,
-    is_pressed    : bool,
-    focus_ring_id : u64,
-    atlas_epoch   : u32,
+    view_rect      : ClipRect,
+    scroll_y       : i32,
+    selection      : Option<TextSelection>,
+    focused_field  : Option<FocusedField>,
+    hot_index      : Option<u32>,
+    is_pressed     : bool,
+    focus_ring_id  : u64,
+    atlas_epoch    : u32,
+    scale_permille : u16,
 }
 
 #[derive(Default)]

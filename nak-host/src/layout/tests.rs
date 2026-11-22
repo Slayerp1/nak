@@ -572,7 +572,10 @@ fn collect_listed_spans(solver: &LayoutSolver, indices: &[usize]) -> Vec<[i32; 3
 }
 
 fn solve_at(solver: &mut LayoutSolver, view_w: i32, scroll_y: i32) {
-    let viewport = ClipRect::from_viewport(0, 0, view_w, 300);
+    solve_view(solver, ClipRect::from_viewport(0, 0, view_w, 300), scroll_y);
+}
+
+fn solve_view(solver: &mut LayoutSolver, viewport: ClipRect, scroll_y: i32) {
     solver.solve(
         viewport,
         scroll_y,
@@ -5632,6 +5635,595 @@ fn pass4_looks_up_no_glyph_past_a_full_slot_of_primitives() {
         ],
         [4, 4, 6]
     );
+}
+
+// Catches a seam or an overlap of one device pixel between siblings that share a row at a fractional scale, which a length
+// rounded on its own after the solve would leave, and a last sibling that stops short of the inner edge of its row.
+#[test]
+fn siblings_that_share_a_row_meet_edge_to_edge_at_every_fractional_scale() {
+    for scale_permille in [1083, 1250, 1333, 1500, 1750, 2750] {
+        for count in 3..=7_u16 {
+            let shares = [
+                Style::new().expand_w(),
+                Style::new().w_permille(1000 / count),
+            ];
+            for (kind, share) in shares.into_iter().enumerate() {
+                let mut solver = LayoutSolver::new();
+                let mut ui = solver.begin_host_frame(0, 0);
+                ui.container(Style::new().row().w(301).pad(3), |ui| {
+                    for child in 1..=count {
+                        let share = match kind {
+                            1 if child == count => {
+                                Style::new().w_permille(1000 - (count - 1) * (1000 / count))
+                            }
+                            _ => share,
+                        };
+                        ui.container(share.h(10), |_| {});
+                    }
+                });
+                solver.set_scale(scale_permille);
+                solve_at(&mut solver, 400, 0);
+                let row = solver.scratch[0];
+                let inner_left = row.x + i32::from(solver.frame.elements()[0].padding[3]);
+                let edges: Vec<[i32; 2]> = (1..=usize::from(count))
+                    .map(|index| {
+                        let rect = solver.get_node_rect(index);
+                        [rect.x, rect.x + rect.w]
+                    })
+                    .collect();
+                let case = format!("{count} children of kind {kind} at {scale_permille}");
+                assert_eq!(edges[0][0], inner_left, "{case}");
+                assert!(
+                    edges.windows(2).all(|pair| pair[0][1] == pair[1][0]),
+                    "{case}"
+                );
+                assert_eq!(
+                    edges[edges.len() - 1][1],
+                    inner_left + row.inner_w,
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+// Catches a length rounded up or to the nearest, which makes a row of fixed cells that fills its parent at 1x overflow and
+// wrap its last cell at another scale.
+#[test]
+fn fixed_cells_that_fill_their_row_at_one_to_one_stay_on_one_line_at_every_scale() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), |ui| {
+        ui.container(Style::new().row().wrap().w(132).gap(4), |ui| {
+            for _ in 0..4 {
+                ui.container(Style::new().w(30).h(10), |_| {});
+            }
+        });
+    });
+    for scale_permille in 250..=10_000 {
+        solver.set_scale(scale_permille);
+        solve_at(&mut solver, 30_000, 0);
+        let row = solver.get_node_rect(1);
+        let last = solver.get_node_rect(5);
+        assert_eq!(last.y, row.y, "{scale_permille}");
+        assert!(last.x + last.w <= row.x + row.w, "{scale_permille}");
+    }
+}
+
+// Catches a length rounded up or to the nearest, a width, a height, a border or a shadow of 1 that a scale below 1 drops to
+// 0, a converted permille width, a font of 0 converted before it takes its default, a converted `bg_color` that hands the
+// shader a wrong size of the buffer of a picture, bounds of a shared record converted twice, the gap word of a line
+// converted with its plus one, an offset rounded toward 0, a hover paint that keeps its logical radius, and a hover border
+// of 1 that a scale below 1 drops to 0.
+#[test]
+fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_device_pixel() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), |ui| {
+        let lit = Paint::new().border(PAINT_BORDER, 1).radius(8);
+        let card = Style::new().id(CARD).w(21).h(21).pad(1).gap(3).radius(5);
+        let card = card.bg(PAINT_REST_BG).border(PAINT_BORDER, 1).shadow(1);
+        ui.container(card.hover(lit), |_| {});
+        ui.container(Style::new().w(1).h(1), |_| {});
+        ui.container(Style::new().w_permille(500).h(4), |_| {});
+        ui.text(Style::new().text_color(HOST_TEXT_COLOR), "a");
+        ui.pixels(Style::new(), &[0; 15], 3, 5);
+        let bounded = Style::new().expand_w().max_w(30).min_h(10);
+        ui.container(bounded, |_| {});
+        ui.container(bounded, |_| {});
+        ui.container(Style::new().row().wrap().w(10).line_gap(3), |ui| {
+            ui.container(Style::new().w(10).h(4), |_| {});
+            ui.container(Style::new().w(10).h(4), |_| {});
+        });
+        ui.container(Style::new().overlay().offset(-3, 0).w(4).h(4), |_| {});
+    });
+    assert_eq!(solver.elements().len(), 12);
+    assert_eq!(solver.elements()[6].ext_idx, solver.elements()[7].ext_idx);
+    let cases = [
+        (
+            1250,
+            [26, 26, 1, 3, 6, 1, 1],
+            20,
+            [3, 6],
+            [37, 12],
+            8,
+            -4,
+            [1.0, 10.0],
+        ),
+        (
+            500,
+            [10, 10, 0, 1, 2, 1, 1],
+            8,
+            [1, 2],
+            [15, 5],
+            3,
+            -2,
+            [1.0, 4.0],
+        ),
+    ];
+    for (scale_permille, card, font_px, picture, bounded, line_step, offset_x, painted) in cases {
+        solver.set_scale(scale_permille);
+        let center = [5, 5];
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let viewport = ClipRect::from_viewport(0, 0, 400, 300);
+        let solved = solver.solve(
+            viewport,
+            0,
+            center[0],
+            center[1],
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut prims,
+        );
+        let elements = solver.frame.elements();
+        let e = elements[1];
+        let read = [
+            e.width,
+            e.height,
+            e.padding[0],
+            e.gap,
+            e.corner_radius,
+            e.border_width.into(),
+            e.shadow_blur.into(),
+        ];
+        assert_eq!(read, card, "{scale_permille}");
+        assert_eq!(
+            [elements[2].width, elements[2].height],
+            [1, 1],
+            "{scale_permille}"
+        );
+        assert_eq!(elements[3].width, 500, "{scale_permille}");
+        assert_eq!(
+            elements[4].font_size & FONT_PX_MASK,
+            font_px,
+            "{scale_permille}"
+        );
+        assert_eq!(elements[5].bg_color, 3 | 5 << 16, "{scale_permille}");
+        let rect = |index| solver.get_node_rect(index);
+        assert_eq!([rect(5).w, rect(5).h], picture, "{scale_permille}");
+        for index in [6, 7] {
+            assert_eq!([rect(index).w, rect(index).h], bounded, "{scale_permille}");
+        }
+        assert_eq!(rect(10).y - rect(9).y, line_step, "{scale_permille}");
+        assert_eq!(rect(11).x, offset_x, "{scale_permille}");
+        assert_eq!(solved.hot_id, CARD, "{scale_permille}");
+        let lit_box = find_box(&prims[..solved.emitted_primitives], rect(1));
+        assert_eq!(
+            [lit_box.border_width, lit_box.radius],
+            painted,
+            "{scale_permille}"
+        );
+    }
+}
+
+// Catches a caret, a preedit line or a focus ring that keeps its width at every scale, and a field that leaves out its caret.
+#[test]
+fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), |ui| {
+        ui.text_field_copy(Style::new().id(FIELD).text_color(HOST_TEXT_COLOR), "ab");
+        ui.button(HOST_BUTTON, "Go", Variant::Secondary);
+    });
+    let [field, button] = [FIELD, HOST_BUTTON].map(|id| find_element(&solver, id));
+    let focus = FocusedField {
+        id: FIELD,
+        caret: 2,
+        anchor: 2,
+        scroll_x: 0,
+        scroll_y: 0,
+        follows_caret: true,
+    };
+    let viewport = ClipRect::from_viewport(0, 0, 400, 300);
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    for (scale_permille, line_px, ring_w, reach) in [(1999, 1, 3, 6), (2000, 2, 4, 8)] {
+        solver.set_scale(scale_permille);
+        solver.set_preedit("x");
+        let fonts = &mut DeterministicFonts::default();
+        let solved = solver.solve(viewport, 0, -1, -1, 0, None, Some(focus), fonts, &mut prims);
+        let caret = solver.get_caret_rect().expect("the field shows its caret");
+        assert_eq!(caret.get_width(), line_px as u16, "{scale_permille}");
+        let underline = (prims[..solved.emitted_primitives].iter()).find(|prim| {
+            prim.bg_color == HOST_TEXT_COLOR && prim.size[0] > prim.size[1] && prim.size[1] < 3.0
+        });
+        assert_eq!(
+            underline.map(|prim| prim.size[1]),
+            Some(line_px as f32),
+            "{scale_permille}"
+        );
+        solver.solve(viewport, 0, -1, -1, 0, None, Some(focus), fonts, &mut []);
+        let elem = solver.frame.elements()[field];
+        let text_w = measure_text_width(&mut DeterministicAtlas::default(), "ab", elem.font_size);
+        let pad_w = i32::from(elem.padding[1]) + i32::from(elem.padding[3]);
+        assert_eq!(
+            solver.get_node_rect(field).w,
+            text_w + line_px + pad_w,
+            "{scale_permille}"
+        );
+        let rect = solver.get_node_rect(button);
+        let ring = solver.build_focus_ring(button, viewport).unwrap();
+        assert_eq!(ring.border_width, ring_w as f32, "{scale_permille}");
+        assert_eq!(ring.pos, [(rect.x - reach) as f32, (rect.y - reach) as f32]);
+    }
+}
+
+// Catches a conversion that reads the elements a scale before converted, which multiplies the scales of two solves, a text
+// that keeps the width Pass 1 measured at the scale before, and a frame of the host that a solve back at 1000 leaves in the
+// device pixels of the last scale.
+#[test]
+fn a_frame_solved_at_one_scale_after_another_lays_out_like_a_new_solve_at_each() {
+    let build = |solver: &mut LayoutSolver| {
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col().pad(5).gap(3), |ui| {
+            ui.text(
+                Style::new().text_color(HOST_TEXT_COLOR),
+                "a text in its own width",
+            );
+            ui.container(Style::new().row().gap(7), |ui| {
+                ui.container(Style::new().w(33).h(21).pad(2), |_| {});
+                ui.container(Style::new().expand_w().h(21), |_| {});
+            });
+            ui.container(Style::new().expand_w().max_w(30).min_h(10), |_| {});
+        });
+    };
+    let mut kept = LayoutSolver::new();
+    build(&mut kept);
+    for scale_permille in [1250, 1500, 1000, 1750] {
+        kept.set_scale(scale_permille);
+        let capture = |fresh: &mut LayoutSolver| {
+            build(fresh);
+            fresh.set_scale(scale_permille);
+        };
+        assert_solves_like_a_new_solver(
+            &mut kept,
+            capture,
+            PRIMITIVE_CAPACITY,
+            NO_POINTER,
+            |solver, _, prims| {
+                let viewport = ClipRect::from_viewport(0, 0, 400, 300);
+                let fonts = &mut DeterministicFonts::default();
+                solver.solve(viewport, 0, -1, -1, 0, None, None, fonts, prims)
+            },
+        );
+    }
+}
+
+// Catches a bound that passes `u16::MAX` device pixels at a scale, where a width of the same element stops there.
+#[test]
+fn a_bound_stops_at_the_largest_device_width() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), |ui| {
+        ui.container(Style::new().expand_w().max_w(40_000).h(4), |_| {});
+    });
+    solver.set_scale(2000);
+    solve_view(&mut solver, ClipRect::from_viewport(0, 0, 200_000, 100), 0);
+    assert_eq!(solver.get_node_rect(1).w, i32::from(u16::MAX));
+}
+
+// Catches a conversion that leaves the mask of a record under the sizing block of another record whose start lies before
+// it, which hands the solver a mask Pass 0 never checked, and a conversion that changes the table the guest wrote.
+#[test]
+fn a_sizing_block_over_the_mask_of_another_record_leaves_that_mask_as_pass0_read_it() {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let frame_end = layout.frame_arena_offset + layout.frame_arena_size;
+    let frame_bytes_used = 64;
+    let table = frame_end - frame_bytes_used;
+    let words = [EXT_SIZING, EXT_SIZING, 50 << 16, 0, 0, 0];
+    arena.write_words(table, &words);
+    arena.ext = [table, words.len() as u32];
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL,
+        ..UiElement::default()
+    };
+    let first = UiElement {
+        parent_idx: 0,
+        height: 4,
+        ext_idx: 1,
+        ..UiElement::default()
+    };
+    let second = UiElement {
+        parent_idx: 0,
+        layout_flags: LAYOUT_EXPAND_W,
+        height: 4,
+        ext_idx: 2,
+        ..UiElement::default()
+    };
+    let mut solver = LayoutSolver::new();
+    arena
+        .capture(&mut solver, &[root, first, second], frame_bytes_used)
+        .unwrap();
+    solver.set_scale(2000);
+    solve_view(&mut solver, ClipRect::from_viewport(0, 0, 400, 300), 0);
+    assert_eq!(solver.frame.logical_ext_words(), words);
+    assert_eq!(solver.frame.ext_words[1], EXT_SIZING);
+    assert_eq!(solver.get_node_rect(2).w, 100);
+}
+
+// Catches a frame the worker converted at one scale that the solve at another converts from its device pixels, a Pass 0
+// that keeps the scale of the frame before and leaves a new frame unconverted, and a cleared frame that still hands the
+// elements of the frame before to the DevTools and leaves the next frame of the host unconverted.
+#[test]
+fn a_frame_converted_on_the_worker_converts_again_from_what_the_guest_wrote() {
+    let mut arena = TestArena::new();
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL,
+        padding: [5; 4],
+        ..UiElement::default()
+    };
+    let card = UiElement {
+        parent_idx: 0,
+        width: 100,
+        height: 21,
+        ..UiElement::default()
+    };
+    let collect_rects = |solver: &LayoutSolver| [0, 1].map(|index| solver.get_node_rect(index));
+    let mut expected = LayoutSolver::new();
+    arena.capture(&mut expected, &[root, card], 0).unwrap();
+    expected.set_scale(1500);
+    solve_at(&mut expected, 400, 0);
+
+    let mut solver = LayoutSolver::new();
+    arena.capture(&mut solver, &[root, card], 0).unwrap();
+    solver.frame.convert_to_scale(1250);
+    solver.set_scale(1500);
+    solve_at(&mut solver, 400, 0);
+    assert_eq!(collect_rects(&solver), collect_rects(&expected));
+    assert_eq!(solver.elements(), [root, card]);
+
+    let narrow = UiElement { width: 60, ..card };
+    let mut expected = LayoutSolver::new();
+    arena.capture(&mut expected, &[root, narrow], 0).unwrap();
+    expected.set_scale(1250);
+    solve_at(&mut expected, 400, 0);
+    arena.capture(&mut solver, &[root, narrow], 0).unwrap();
+    solver.frame.convert_to_scale(1250);
+    solver.set_scale(1250);
+    solve_at(&mut solver, 400, 0);
+    assert_eq!(collect_rects(&solver), collect_rects(&expected));
+
+    solver.clear();
+    assert_eq!(solver.frame.scale_permille(), DEFAULT_SCALE_PERMILLE);
+    assert!(solver.elements().is_empty());
+}
+
+// Catches a watched size rounded down, which reads back 20 for a box the guest wrote 21 wide, a position rounded down, a
+// scroll and a content height that miss each other at the end of the page, a root wider than the viewport its guest reads,
+// a size that overflows its box once converted, and a box of 0 device pixels that a scale below 1 reads as 1.
+#[test]
+fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
+    let mut arena = TestArena::new();
+    let watched_root = |watch: u32, padding: u16| UiElement {
+        id: ROW,
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL | watch << WATCH_SHIFT,
+        padding: [padding; 4],
+        ..UiElement::default()
+    };
+    let card = UiElement {
+        id: CARD,
+        parent_idx: 0,
+        layout_flags: WATCH_BOX_AND_VIS << WATCH_SHIFT,
+        width: 21,
+        height: 21,
+        ..UiElement::default()
+    };
+    let mut solver = LayoutSolver::new();
+    let mut entries = Vec::new();
+    for scale_permille in [1250, 1500, 1750] {
+        arena
+            .capture(&mut solver, &[watched_root(WATCH_BOX_AND_VIS, 0), card], 0)
+            .unwrap();
+        solver.set_scale(scale_permille);
+        solve_at(&mut solver, 400, 0);
+        solver.build_watch_entries(&[], &mut entries);
+        assert_eq!([entries[1].w, entries[1].h], [21, 21], "{scale_permille}");
+    }
+
+    let filler = |height: u16| UiElement {
+        parent_idx: 0,
+        height,
+        ..UiElement::default()
+    };
+    for scale_permille in [1083, 1250, 1333, 1500, 2000, 2750] {
+        solver.set_scale(scale_permille);
+        for content_h in [1, 21, 333, 1001] {
+            let scrolled = [watched_root(WATCH_ALL_WITH_SCROLL, 3), filler(content_h)];
+            arena.capture(&mut solver, &scrolled, 0).unwrap();
+            for view_h in [7, 100, 301] {
+                let viewport = ClipRect::from_viewport(0, 0, 200, view_h);
+                solve_view(&mut solver, viewport, i32::MAX);
+                solver.build_watch_entries(&[], &mut entries);
+                let root = entries[0];
+                let case = format!("{content_h} in {view_h} at {scale_permille}");
+                assert!(
+                    root.scroll_y as i64 + root.h as i64 >= root.content_h as i64,
+                    "{case}"
+                );
+            }
+        }
+        arena
+            .capture(&mut solver, &[watched_root(WATCH_BOX_AND_VIS, 0)], 0)
+            .unwrap();
+        for device_w in 1..=300 {
+            solve_view(&mut solver, ClipRect::from_viewport(0, 0, device_w, 50), 0);
+            solver.build_watch_entries(&[], &mut entries);
+            let viewport_w = to_logical_size(device_w.into(), scale_permille);
+            assert_eq!(
+                i64::from(entries[0].w),
+                viewport_w,
+                "{device_w} at {scale_permille}"
+            );
+            let child_w = to_device_size(entries[0].w, scale_permille);
+            let child_h = to_device_size(entries[0].h, scale_permille);
+            assert!(
+                child_w <= device_w as u32 && child_h <= 50,
+                "{device_w} at {scale_permille}"
+            );
+            let past_w = to_device_px(entries[0].w + 1, scale_permille);
+            assert!(past_w > device_w as u32, "{device_w} at {scale_permille}");
+        }
+    }
+
+    let page = [watched_root(WATCH_BOX_AND_VIS, 0), card, filler(400)];
+    arena.capture(&mut solver, &page, 0).unwrap();
+    solver.set_scale(1250);
+    solve_view(&mut solver, ClipRect::from_viewport(0, 0, 200, 300), 6);
+    solver.build_watch_entries(&[], &mut entries);
+    assert_eq!(entries[1].y, -4);
+    assert_eq!([entries[1].dev_inner_w, entries[1].dev_inner_h], [26, 26]);
+
+    arena
+        .capture(&mut solver, &[watched_root(WATCH_BOX_AND_VIS, 0)], 0)
+        .unwrap();
+    solver.set_scale(500);
+    solve_view(&mut solver, ClipRect::from_viewport(0, 0, 0, 50), 0);
+    solver.build_watch_entries(&[], &mut entries);
+    assert_eq!(entries[0].w, 0);
+}
+
+// Catches a watched root that keeps its content height through a resize at a fractional scale, so its guest renders twice.
+#[test]
+fn a_resize_at_a_scale_gives_the_watched_root_the_content_height_its_solve_gives() {
+    let mut arena = TestArena::new();
+    let root = UiElement {
+        id: ROW,
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+        padding: [3; 4],
+        ..UiElement::default()
+    };
+    let mut solver = LayoutSolver::new();
+    solver.set_scale(1250);
+    for content_h in [100, 1000] {
+        let content = UiElement {
+            parent_idx: 0,
+            height: content_h,
+            ..UiElement::default()
+        };
+        arena.capture(&mut solver, &[root, content], 0).unwrap();
+        for view_h in 300..=320 {
+            solve_view(
+                &mut solver,
+                ClipRect::from_viewport(0, 0, 200, view_h - 1),
+                0,
+            );
+            let mut entries = Vec::new();
+            solver.build_watch_entries(&[], &mut entries);
+            let sent = entries.clone();
+            let resized_rect = ClipRect::from_viewport(0, 0, 200, view_h);
+            let mut resized = entries.clone();
+            assert!(solver.resize_root_watch(resized_rect, &sent, &mut resized));
+            solve_view(&mut solver, resized_rect, 0);
+            let case = format!("{content_h} in {view_h}");
+            assert!(
+                !solver.build_watch_entries(&resized, &mut entries),
+                "{case}"
+            );
+            assert_eq!(entries[0], resized[0], "{case}");
+        }
+    }
+}
+
+// Catches a watched root that keeps the entry of the old scale until its next solve, so its guest renders twice for one
+// change of scale, a root of fixed size that a change of scale leaves asleep, and root bounds read at the old scale or twice.
+#[test]
+fn a_change_of_scale_gives_the_watched_root_the_entry_its_solve_gives() {
+    let mut arena = TestArena::new();
+    let watched_root = |width: u16, height: u16| UiElement {
+        id: ROW,
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL | WATCH_BOX_AND_VIS << WATCH_SHIFT,
+        width,
+        height,
+        padding: [16; 4],
+        ..UiElement::default()
+    };
+    let child = UiElement {
+        parent_idx: 0,
+        height: 40,
+        ..UiElement::default()
+    };
+    let layout = arena.layout;
+    let frame_bytes_used = 64;
+    let table = layout.frame_arena_offset + layout.frame_arena_size - frame_bytes_used;
+    let bounds = [
+        EXT_SIZING,
+        300 << 16,
+        0,
+        0,
+        0,
+        EXT_SIZING,
+        0,
+        200 << 16,
+        0,
+        0,
+    ];
+    arena.write_words(table, &bounds);
+    arena.ext = [table, bounds.len() as u32];
+    let bounded = |root: UiElement, ext_idx: u32| UiElement { ext_idx, ..root };
+    let view_rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let roots = [
+        ("a root that follows the View", watched_root(0, 0)),
+        ("a fixed height", watched_root(0, 300)),
+        ("a fixed size", watched_root(400, 300)),
+        ("a width with a most", bounded(watched_root(0, 0), 1)),
+        (
+            "a fixed size with a most",
+            bounded(watched_root(400, 300), 6),
+        ),
+    ];
+    let cases = roots
+        .into_iter()
+        .flat_map(|root| [(root, 1000), (root, 1250)]);
+    for ((name, root), root_scale) in cases {
+        let mut solver = LayoutSolver::new();
+        arena
+            .capture(&mut solver, &[root, child], frame_bytes_used)
+            .unwrap();
+        solver.set_scale(root_scale);
+        solve_view(&mut solver, view_rect, 0);
+        let mut entries = Vec::new();
+        solver.build_watch_entries(&[], &mut entries);
+        let sent = entries.clone();
+        solver.set_scale(2000);
+        let mut rescaled = entries.clone();
+        assert!(
+            solver.resize_root_watch(view_rect, &sent, &mut rescaled),
+            "{name}"
+        );
+        solve_view(&mut solver, view_rect, 0);
+        assert!(
+            !solver.build_watch_entries(&rescaled, &mut entries),
+            "{name}"
+        );
+        assert_eq!(entries[0], rescaled[0], "{name}");
+    }
 }
 
 #[test]

@@ -19,8 +19,9 @@
 //!
 //! Every builder takes a `Style` configured via `const` methods such as
 //! `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`.
-//! Sizes are integer device pixels with no display scaling, and colors are straight-alpha
-//! `0xRRGGBBAA` (`0xFF00_0080` is half-transparent red).
+//! Sizes are integer logical pixels, which the Host draws at the scale of the display in
+//! `FrameContext::scale_permille`, and colors are straight-alpha `0xRRGGBBAA` (`0xFF00_0080` is
+//! half-transparent red).
 //! Containers default to column layout unless `row` is set.
 //! `Style::new()` starts with a transparent `text_color` (`0`), so text elements must set
 //! `text_color` (such as `ui.theme.text`) to be visible.
@@ -287,13 +288,17 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element)
     }
 
-    /// Writes a picture. `pixels` holds `width * height` premultiplied `0xRRGGBBAA` words in rows, and the element takes that size unless the style sets `w` and `h`, which scale it to the nearest pixel.
+    /// Writes a picture. `pixels` holds `width * height` premultiplied `0xRRGGBBAA` words in rows, and the element takes
+    /// that size in logical pixels unless the style sets `w` and `h`, which scale it to the nearest pixel.
     /// Premultiplied means each color channel is already multiplied by the alpha, unlike the straight alpha of a `Style` color.
     /// In a guest the slice is written as its address and has to live until `render()` returns, so it lives in `.rodata`, `.data`, `.bss` or the heap, because the Host reads no slice on the stack.
     /// A slice of another length, or a `width` or `height` of 0, fails the frame with `InvalidPixels`. The pixels of all the
     /// pictures of one frame add up to at most 16 MB, and more fails the frame with `PixelScratchOverflow`.
     /// The Host copies the pixels when `render()` returns and draws that copy until the next `render()`, so a buffer changed in place shows the change from the next frame on.
     /// The pictures of all the Views of a window share 2 MB of the atlas when the window is drawn, 524,288 pixels such as a chart of 1,747 by 300. A picture past that room is not drawn, and only the `dropped` row of DevTools shows it.
+    /// A canvas painted in device pixels sets a size or an expand on its box and takes its buffer size from the `dev_inner_w`
+    /// and `dev_inner_h` of its `WatchEntry`, because a box sized by its buffer would grow with each frame. At a fractional
+    /// scale the shader draws each pixel of the screen from the nearest pixel of the buffer.
     pub fn pixels(
         &mut self,
         style: impl IntoStyle,

@@ -104,7 +104,11 @@ const PICTURE_GREEN: u32 = 0x60;
 const OPAQUE_ALPHA: u32 = 0xFF;
 const CANVAS_HEIGHT: u16 = 64;
 const MAX_CANVAS_WIDTH: u16 = 2048;
-const CANVAS_PIXELS: usize = MAX_CANVAS_WIDTH as usize * CANVAS_HEIGHT as usize;
+// The box is in logical pixels and the buffer in device pixels, so the canvas paints one pixel of the screen per pixel up
+// to 200 % in height
+const MAX_CANVAS_BUFFER_WIDTH: u16 = 2560;
+const MAX_CANVAS_BUFFER_HEIGHT: u16 = 128;
+const CANVAS_PIXELS: usize = MAX_CANVAS_BUFFER_WIDTH as usize * MAX_CANVAS_BUFFER_HEIGHT as usize;
 const CANVAS_LINE_STEP: u32 = 16;
 const WHITE: u32 = 0xFFFF_FFFF;
 
@@ -434,8 +438,8 @@ fn write_canvas(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let [view_w, view_h] = find_watch(frame, ROOT).map_or([0, 0], |entry| [entry.w, entry.h]);
     let size = find_watch(frame, CANVAS).map_or([1, 1], |entry| {
         [
-            entry.dev_inner_w.clamp(1, MAX_CANVAS_WIDTH),
-            entry.dev_inner_h.clamp(1, CANVAS_HEIGHT),
+            entry.dev_inner_w.clamp(1, MAX_CANVAS_BUFFER_WIDTH),
+            entry.dev_inner_h.clamp(1, MAX_CANVAS_BUFFER_HEIGHT),
         ]
     });
     if size != app.canvas_size {

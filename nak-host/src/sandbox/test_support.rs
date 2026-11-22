@@ -267,64 +267,19 @@ pub(crate) fn build_waking_frame_image(
     title: &str,
     wake_at_us: u64,
 ) -> Vec<u8> {
-    let words = size_of_val(elements) / 4;
-    assert!(
-        FRAME_ELEMENTS_OFFSET as usize + 4 * words <= 2048,
-        "one SW holds a 12-bit signed offset"
-    );
-    let element_count = offset_of!(FrameContext, element_count) as i32;
-    let title_offset = offset_of!(FrameContext, title_offset) as i32;
-    let title_len = offset_of!(FrameContext, title_len) as i32;
     let wake_at = offset_of!(FrameContext, wake_at_us) as i32;
-    let assemble = |data_offset: u32| {
-        let copy = (0..words as i32).flat_map(|word| {
-            let source = STATIC_FIELD_BYTES as i32 + 4 * word;
-            let target = FRAME_ELEMENTS_OFFSET as i32 + 4 * word;
-            [i(LW, T2, T0, source), s(SW, A0, T2, target)]
-        });
-        let title_at = data_offset + (STATIC_FIELD_BYTES + 4 * words) as u32;
-        li(T0, data_offset)
-            .into_iter()
-            .chain(copy)
-            .chain(li(T2, title_at))
-            .chain([s(SW, A0, T2, title_offset)])
-            .chain(li(T2, title.len() as u32))
-            .chain([
-                s(SW, A0, T2, title_len),
-                i(ADDI, T2, ZERO, elements.len() as i32),
-                s(SW, A0, T2, element_count),
-            ])
-            .chain(li(T2, wake_at_us as u32))
-            .chain([s(SW, A0, T2, wake_at)])
-            .chain(li(T2, (wake_at_us >> 32) as u32))
-            .chain([s(SW, A0, T2, wake_at + 4), ret()])
-            .collect::<Vec<u32>>()
-    };
-    let data_size = (STATIC_FIELD_BYTES + words * 4 + title.len()) as u32;
-    let header = test_header((assemble(0).len() * 4) as u32, 0, data_size);
-    let layout = SectionLayout::from_header(&header).unwrap();
-    let frame: Vec<UiElement> = elements
-        .iter()
-        .map(|&element| match element.layout_flags & LEAF_KIND_MASK {
-            TEXT_INPUT_LEAF => UiElement {
-                text_offset: layout.data_offset,
-                text_len: (STATIC_FIELD_BYTES - 4) as u32,
-                ..element
-            },
-            _ => element,
-        })
-        .collect();
-    let code: Vec<u8> = assemble(layout.data_offset)
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect();
-    let data = [
-        &[0u8; STATIC_FIELD_BYTES][..],
-        bytemuck::cast_slice(&frame),
-        title.as_bytes(),
-    ]
-    .concat();
-    signed_image(header, &[code, data].concat())
+    let stores = [
+        (wake_at_us as u32, wake_at),
+        ((wake_at_us >> 32) as u32, wake_at + 4),
+    ];
+    build_storing_frame_image(elements, title, &stores)
+}
+
+/// The guest of `build_static_frame_image` that also writes `scale_permille` over the scale in the `FrameContext` the Host
+/// wrote for it.
+pub(crate) fn build_rescaling_frame_image(elements: &[UiElement], scale_permille: u16) -> Vec<u8> {
+    let scale_at = offset_of!(FrameContext, scale_permille) as i32;
+    build_storing_frame_image(elements, "", &[(scale_permille.into(), scale_at)])
 }
 
 pub(super) fn run_program(code: &[u32], fuel: u32) -> GuestRun {
@@ -457,4 +412,69 @@ fn assemble_counted_loop(iterations: u32) -> [u32; 4] {
         i(ADDI, T0, T0, -1),
         b(BNE, T0, ZERO, -4),
     ]
+}
+
+fn build_storing_frame_image(
+    elements: &[UiElement],
+    title: &str,
+    stores: &[(u32, i32)],
+) -> Vec<u8> {
+    let words = size_of_val(elements) / 4;
+    assert!(
+        FRAME_ELEMENTS_OFFSET as usize + 4 * words <= 2048,
+        "one SW holds a 12-bit signed offset"
+    );
+    let element_count = offset_of!(FrameContext, element_count) as i32;
+    let title_offset = offset_of!(FrameContext, title_offset) as i32;
+    let title_len = offset_of!(FrameContext, title_len) as i32;
+    let assemble = |data_offset: u32| {
+        let copy = (0..words as i32).flat_map(|word| {
+            let source = STATIC_FIELD_BYTES as i32 + 4 * word;
+            let target = FRAME_ELEMENTS_OFFSET as i32 + 4 * word;
+            [i(LW, T2, T0, source), s(SW, A0, T2, target)]
+        });
+        let title_at = data_offset + (STATIC_FIELD_BYTES + 4 * words) as u32;
+        li(T0, data_offset)
+            .into_iter()
+            .chain(copy)
+            .chain(li(T2, title_at))
+            .chain([s(SW, A0, T2, title_offset)])
+            .chain(li(T2, title.len() as u32))
+            .chain([
+                s(SW, A0, T2, title_len),
+                i(ADDI, T2, ZERO, elements.len() as i32),
+                s(SW, A0, T2, element_count),
+            ])
+            .chain(stores.iter().flat_map(|&(value, offset)| {
+                let [upper, lower] = li(T2, value);
+                [upper, lower, s(SW, A0, T2, offset)]
+            }))
+            .chain([ret()])
+            .collect::<Vec<u32>>()
+    };
+    let data_size = (STATIC_FIELD_BYTES + words * 4 + title.len()) as u32;
+    let header = test_header((assemble(0).len() * 4) as u32, 0, data_size);
+    let layout = SectionLayout::from_header(&header).unwrap();
+    let frame: Vec<UiElement> = elements
+        .iter()
+        .map(|&element| match element.layout_flags & LEAF_KIND_MASK {
+            TEXT_INPUT_LEAF => UiElement {
+                text_offset: layout.data_offset,
+                text_len: (STATIC_FIELD_BYTES - 4) as u32,
+                ..element
+            },
+            _ => element,
+        })
+        .collect();
+    let code: Vec<u8> = assemble(layout.data_offset)
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let data = [
+        &[0u8; STATIC_FIELD_BYTES][..],
+        bytemuck::cast_slice(&frame),
+        title.as_bytes(),
+    ]
+    .concat();
+    signed_image(header, &[code, data].concat())
 }

@@ -16,13 +16,13 @@ use std::sync::OnceLock;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-use crate::layout::CacheAlignedElement;
+use crate::layout::{CacheAlignedElement, resolve_scale_permille};
 use interpreter::Cpu;
 use nak_abi::{
-    DEFAULT_SCALE_PERMILLE, EnvelopeError, FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN,
-    MAX_DESCRIPTION_SIZE, MAX_EXT_WORDS, MAX_HOST_INPUT_DIVISOR, MAX_TITLE_SIZE, NakEnvelope,
-    OS_PAGE_SIZE, PAYLOAD_HASH_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SIGNED_PREFIX_SIZE,
-    SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, UiElement, parse_nak_envelope,
+    EnvelopeError, FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN, MAX_DESCRIPTION_SIZE,
+    MAX_EXT_WORDS, MAX_HOST_INPUT_DIVISOR, MAX_TITLE_SIZE, NakEnvelope, OS_PAGE_SIZE,
+    PAYLOAD_HASH_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SIGNED_PREFIX_SIZE, SectionLayout,
+    TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, UiElement, parse_nak_envelope,
 };
 
 mod interpreter;
@@ -262,7 +262,7 @@ impl NakInstance {
         let ctx = FrameContext {
             viewport_w: ctx.viewport_w,
             viewport_h: ctx.viewport_h,
-            scale_permille: DEFAULT_SCALE_PERMILLE,
+            scale_permille: resolve_scale_permille(ctx.scale_permille),
             modifiers: ctx.modifiers,
             mouse_x: ctx.mouse_x,
             mouse_y: ctx.mouse_y,
@@ -2269,7 +2269,7 @@ mod tests {
             FrameContext {
                 viewport_w: u16::MAX,
                 viewport_h: u16::MAX,
-                scale_permille: DEFAULT_SCALE_PERMILLE,
+                scale_permille: u16::MAX,
                 modifiers: u16::MAX,
                 mouse_x: -1,
                 mouse_y: -1,

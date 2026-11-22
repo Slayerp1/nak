@@ -123,7 +123,7 @@ pub const MAX_SYM_SIZE: u64 = MAX_CODE_RODATA_SIZE as u64;
 pub const MAX_HOST_INPUT_DIVISOR: u32 = 4;
 /// `FrameContext::host_input_bytes` and every block of the input region start on a multiple of these bytes.
 pub const HOST_INPUT_ALIGN: u32 = 8;
-/// The `FrameContext::scale_permille` of every frame until the Host scales the page.
+/// The `FrameContext::scale_permille` of a display at 100 %, one device pixel per logical pixel.
 pub const DEFAULT_SCALE_PERMILLE: u16 = 1000;
 pub const MAX_WATCH_ENTRIES: u32 = 32;
 /// Set while a part of the box is inside the View after the clips of its ancestors.
@@ -520,6 +520,7 @@ pub const EXT_PAINT_SHADOW: u32 = 1 << 5;
 /// Set in the mask word of an ext record when a sizing block of 4 words follows the paint blocks, word 0 `min_w | max_w << 16`,
 /// word 1 `min_h | max_h << 16`, the low 16 bits of word 2 the gap between two lines plus one, the high 16 bits of word 2
 /// and word 3 zero. A bound of 0 is not set, and a word 2 of 0 leaves the gap between two lines at `UiElement::gap`.
+/// The bounds and the gap are logical pixels, and the Host caps a bound at 65,535 device pixels.
 pub const EXT_SIZING: u32 = 1 << 14;
 /// Set in the mask word of an overlay whose ext record ends with an offset block of 2 words, the `i32` offsets `x` and `y`
 /// that move the overlay from where its anchors put it. An offset is in pixels up to `MAX_OFFSET_PX` either way, or with
@@ -1063,17 +1064,20 @@ impl SectionLayout {
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct FrameContext {
-    /// Page area width in pixels when this frame was built. Window resizes re-run Host layout without calling `render()`
-    /// unless the root element sets a `WATCH`, so layouts computed from this field become stale on resize.
+    /// Page area width in logical pixels when this frame was built, the widest box whose device pixels fit the View.
+    /// Window resizes re-run Host layout without calling `render()` unless the root element sets a `WATCH`, so layouts
+    /// computed from this field become stale on resize.
     pub viewport_w         : u16,
     /// Like `viewport_w`, the height.
     pub viewport_h         : u16,
-    /// The device pixels per logical pixel, in thousandths, `DEFAULT_SCALE_PERMILLE`.
+    /// The device pixels per logical pixel, in thousandths, 1250 on a display at 125 %. A guest writes the lengths of a
+    /// `UiElement` and reads sizes and positions in logical pixels, apart from `WatchEntry::dev_inner_w` and
+    /// `dev_inner_h`.
     pub scale_permille     : u16,
     /// The `MOD_*` keys held when the Host built this frame.
     pub modifiers          : u16,
-    /// The pointer relative to the View, or -1 outside it. With `FRAME_INPUT_HAS_CAPTURE` set, the point where the
-    /// pointer was locked.
+    /// The logical pixel of the pointer relative to the View, rounded down, or -1 outside it. With
+    /// `FRAME_INPUT_HAS_CAPTURE` set, the point where the pointer was locked.
     pub mouse_x            : i16,
     /// Like `mouse_x`, on the vertical axis.
     pub mouse_y            : i16,
@@ -1203,8 +1207,14 @@ pub struct TextSplice {
 
 /// The box inside the padding of an element with a `WATCH` after the last layout of the Host, in the logical pixels of the
 /// View where `PointerEvent::x_subpx / 16` lies, after the scroll of the page. Only the root scrolls, so every other element
-/// has `content_w, content_h` equal to `w, h` and a scroll of 0. `dev_inner_w, dev_inner_h` are the device pixels a
-/// `Ui::pixels` canvas paints to be drawn with no scaling. `anchor_id`, `anchor_offset` and `rendered_h` are 0.
+/// has `content_w, content_h` equal to `w, h` and a scroll of 0. `anchor_id`, `anchor_offset` and `rendered_h` are 0.
+///
+/// `w`, `h` and `content_w` are the largest logical sizes whose device pixels fit the box, so a child of that size never
+/// overflows it. `x`, `y` and the scrolls round up, and `content_h` is `h` plus the overflow of the content rounded up, so
+/// `scroll_y + h` reaches `content_h` at the end of the page. A box that fills the window sets `expand_w` and `expand_h`.
+///
+/// `dev_inner_w, dev_inner_h` are the device pixels of the box, the size of a `Ui::pixels` buffer drawn one pixel of the
+/// buffer per pixel of the screen.
 #[rustfmt::skip]
 #[repr(C, align(8))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -1353,6 +1363,10 @@ pub struct EnvironmentEvent {
 
 /// Flat 64-byte UI node emitted by `.nak` guests into the Ephemeral Frame Arena from `FRAME_ELEMENTS_OFFSET`, after the
 /// `FrameContext`.
+///
+/// Its lengths are logical pixels, which the Host converts at `FrameContext::scale_permille` and caps at 65,535 device
+/// pixels, 52,428 logical pixels at 125 %. A width, a height, a border or a shadow that is not 0 stays at least 1 device
+/// pixel.
 ///
 /// A C or Zig SDK writes an element as three copies of 28, 28 and 8 bytes, with the pointer of each copy passed
 /// through an empty `asm` that takes and returns it in one register. Clang and Zig at `-O3` on `riscv32` then store

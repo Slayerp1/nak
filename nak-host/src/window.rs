@@ -12,6 +12,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::monitor::MonitorHandle;
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{CursorGrabMode, CursorIcon, Theme, Window, WindowId};
 
@@ -19,6 +20,7 @@ use crate::frame_log::FrameRecord;
 use crate::layout::ClipRect;
 use crate::os::desktop;
 use crate::os::environment::read_environment;
+use crate::os::pacer::{PACES_REDRAW, Pacer};
 use crate::os::startup::{StartupTimer, print_to_parent_console};
 use crate::renderer::{
     FrameOutcome, FrameStart, GPU_WAIT_TIMEOUT, Renderer, RendererError, VulkanBase,
@@ -78,6 +80,7 @@ pub struct App {
     is_minimized              : bool,
     is_stalled                : bool,
     is_gpu_stalled            : bool,
+    pacer                     : Pacer,
 }
 
 impl App {
@@ -119,6 +122,7 @@ impl App {
             is_minimized: false,
             is_stalled: false,
             is_gpu_stalled: false,
+            pacer: Pacer::default(),
         }
     }
 
@@ -382,7 +386,7 @@ impl App {
     fn render_frame(
         &mut self,
         event_loop: &ActiveEventLoop,
-        #[cfg_attr(target_os = "linux", expect(unused_variables))] is_redraw: bool,
+        is_redraw: bool,
     ) -> Result<(), String> {
         let frame_started = Instant::now();
         self.shell.step_auto_scroll(frame_started);
@@ -424,6 +428,22 @@ impl App {
             window.set_cursor(frame.cursor);
             self.cursor = frame.cursor;
         }
+        let (paced_period, hold_us) = if PACES_REDRAW
+            && is_redraw
+            && !frame.cycle_present_mode
+            && self.present_mode_is_automatic
+            && self.shell.paces_redraw()
+            && !renderer.has_fifo_swapchain()
+        {
+            let hold_started = Instant::now();
+            let monitor = (self.window.as_ref()).and_then(|window| window.current_monitor());
+            let period = read_refresh_period(monitor.as_ref());
+            self.pacer.hold_present(monitor.as_ref(), period);
+            (Some(period), calculate_elapsed_us(hold_started))
+        } else {
+            self.pacer.reset();
+            (None, 0.0)
+        };
         let outcome = renderer
             .end_frame(frame.primitive_count, wait_ns)
             .map_err(|error| error.to_string())?;
@@ -434,7 +454,7 @@ impl App {
         }
         let input_to_present_us = input.map_or(0.0, |input| calculate_elapsed_us(input.arrived));
         let record_submit_us = renderer.get_record_submit_us();
-        let wait_us = renderer.get_wait_us();
+        let wait_us = renderer.get_wait_us() + hold_us;
         let gpu_us = renderer.get_gpu_time_us();
         if frame.cycle_present_mode
             && let Some(window) = &self.window
@@ -450,19 +470,13 @@ impl App {
         }
         let present_mode = renderer.get_present_mode_name();
         let frame_us = calculate_elapsed_us(frame_started) - wait_us;
-        // On Windows the host paces redraws on MAILBOX with DwmFlush and asks for no FIFO swapchain even when DwmFlush fails, because one FIFO swapchain moves the window to the DXGI present path for every later mode and the picture freezes there after resizes
-        #[cfg(windows)]
-        let wait_us = if is_redraw
-            && self.present_mode_is_automatic
-            && self.shell.paces_redraw()
-            && matches!(outcome, FrameOutcome::Presented)
-            && !renderer.has_fifo_swapchain()
-        {
-            let composition_started = Instant::now();
-            desktop::wait_for_composition(frame_started, self.calculate_refresh_period());
-            wait_us + calculate_elapsed_us(composition_started)
-        } else {
-            wait_us
+        let wait_us = match paced_period {
+            Some(period) if matches!(outcome, FrameOutcome::Presented) => {
+                let wait_started = Instant::now();
+                self.pacer.wait_for_vblank(frame_started, period);
+                wait_us + calculate_elapsed_us(wait_started)
+            }
+            _ => wait_us,
         };
         match outcome {
             FrameOutcome::Presented => {
@@ -664,15 +678,8 @@ impl App {
     }
 
     fn calculate_refresh_period(&self) -> Duration {
-        self.window
-            .as_ref()
-            .and_then(|window| window.current_monitor())
-            .and_then(|monitor| monitor.refresh_rate_millihertz())
-            // Windows reports 0 or 1 Hz for the default rate of the hardware, so both take the default period
-            .filter(|&millihertz| millihertz > ONE_HZ_IN_MILLIHERTZ)
-            .map_or(DEFAULT_REFRESH_PERIOD, |millihertz| {
-                MILLIHERTZ_PERIOD / millihertz
-            })
+        let monitor = (self.window.as_ref()).and_then(|window| window.current_monitor());
+        read_refresh_period(monitor.as_ref())
     }
 
     fn set_transitions_disabled(&self, disabled: bool) {
@@ -853,6 +860,16 @@ fn calculate_resize_size(step: u32, scale_permille: u16) -> PhysicalSize<u32> {
         shrink(LARGEST_RESIZE_PAGE.height, SMALLEST_RESIZE_PAGE.height)
             + to_device_px(BAR_HEIGHT.into(), scale_permille),
     )
+}
+
+fn read_refresh_period(monitor: Option<&MonitorHandle>) -> Duration {
+    monitor
+        .and_then(MonitorHandle::refresh_rate_millihertz)
+        // Windows reports 0 or 1 Hz for the default rate of the hardware, so both take the default period
+        .filter(|&millihertz| millihertz > ONE_HZ_IN_MILLIHERTZ)
+        .map_or(DEFAULT_REFRESH_PERIOD, |millihertz| {
+            MILLIHERTZ_PERIOD / millihertz
+        })
 }
 
 fn calculate_scale_permille(scale_factor: f64) -> Option<u16> {

@@ -7,6 +7,7 @@ pub mod desktop;
 pub mod environment;
 pub mod files;
 pub mod fonts;
+pub mod pacer;
 #[cfg(target_os = "linux")]
 mod rtkit;
 pub mod startup;

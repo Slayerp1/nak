@@ -1,7 +1,7 @@
 //! Host operating system boundary for the window compositor, the window icons, the cursor, the scroll settings of the user
 //! and the notices of the OS that the settings or the clock changed.
-//! Reads the wheel and animation settings once at startup, wraps compositor sync, the window transitions and the cursor
-//! position, and records a change of the settings, a set clock and a resume from sleep for the event loop.
+//! Reads the wheel and animation settings once at startup, wraps the window transitions and the cursor position, and
+//! records a change of the settings, a set clock and a resume from sleep for the event loop.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -9,8 +9,6 @@ use winit::dpi::PhysicalPosition;
 use winit::raw_window_handle::RawWindowHandle;
 
 use crate::fetch::WakeProxy;
-#[cfg(windows)]
-pub use os::wait_for_composition;
 pub use os::{
     DRAWS_IN_RESIZE, IS_SMOOTH_SCROLL_SETTABLE, add_window_icons, read_scroll_preferences,
 };
@@ -56,12 +54,10 @@ pub fn read_cursor_position(window: RawWindowHandle) -> Option<PhysicalPosition<
 #[cfg(windows)]
 mod os {
     use std::sync::atomic::Ordering;
-    use std::thread;
-    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{
-        DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
+        DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -85,7 +81,6 @@ mod os {
     // the DWM stretches the previous frame until then
     pub const DRAWS_IN_RESIZE: bool = true;
     const WHEEL_PAGESCROLL: u32 = u32::MAX;
-    const SHORTEST_COMPOSITION_WAIT: Duration = Duration::from_millis(1);
     const APP_ICON_GROUP: u16 = 1;
     const CHANGES_SUBCLASS_ID: usize = 1;
 
@@ -115,15 +110,6 @@ mod os {
             is_smooth: !has_animation || is_animated != 0,
             wheel_step,
             track_pages: false,
-        }
-    }
-
-    pub fn wait_for_composition(frame_started: Instant, period: Duration) {
-        let flush_started = Instant::now();
-        // @SAFETY DwmFlush takes no arguments and only blocks the calling thread until the DWM composes the next frame
-        let flushed = unsafe { DwmFlush() } >= 0;
-        if !flushed || flush_started.elapsed() < SHORTEST_COMPOSITION_WAIT {
-            thread::sleep(period.saturating_sub(frame_started.elapsed()));
         }
     }
 

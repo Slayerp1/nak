@@ -40,8 +40,8 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let theme = ui.theme;
     let root = Style::new().col().pad(24).gap(16).bg(theme.bg);
     ui.container(root, |ui| {
-        ui.text(Style::new().font(48).text_color(theme.text), time);
-        let line = Style::new().font(16).text_color(theme.text);
+        ui.text(Style::new().font(48), time);
+        let line = Style::new().font(16);
         ui.text(line, ("Hidden frames: ", app.hidden_frames));
     });
 }

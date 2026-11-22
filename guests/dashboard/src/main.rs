@@ -178,7 +178,7 @@ fn write_pinned_bar(ui: &mut Ui, app: &mut App) {
             .pad_xy(16, 0)
             .gap(12);
         ui.container(row, |ui| {
-            ui.text(Style::new().font(20).text_color(theme.text), "Dashboard");
+            ui.text(Style::new().font(20), "Dashboard");
             ui.container(Style::new().row().center_cross().gap(6), |ui| {
                 let count_field = Style::new()
                     .row()
@@ -190,8 +190,7 @@ fn write_pinned_bar(ui: &mut Ui, app: &mut App) {
                     .radius(6)
                     .font(16)
                     .bg(theme.surface)
-                    .border(theme.border, 1)
-                    .text_color(theme.text);
+                    .border(theme.border, 1);
                 ui.text_input(count_field, &mut app.count_text, "");
                 ui.text(Style::new().font(16).text_color(theme.text_muted), "cards");
             });
@@ -200,7 +199,7 @@ fn write_pinned_bar(ui: &mut Ui, app: &mut App) {
                 ui.choice(MASONRY_CHOICE, "Masonry", app.layout == Layout::Masonry);
             });
             ui.toggle(LIVE_TOGGLE, "Live", app.live);
-            let counter = Style::new().font(16).text_color(theme.text);
+            let counter = Style::new().font(16);
             ui.text(counter, ("clicks: ", app.clicks));
         });
         ui.element(Style::new().h(12));
@@ -232,16 +231,12 @@ fn write_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {
     let note = NOTES[slot_idx];
     ui.container(panel, |ui| {
         ui.container(Style::new().row().expand_w().center_cross().gap(8), |ui| {
-            let title = Style::new()
-                .wrap()
-                .expand_w()
-                .font(16)
-                .text_color(theme.text);
+            let title = Style::new().wrap().expand_w().font(16);
             ui.text(title, TITLES[slot_idx]);
             let badge = ui.style_badge(status.tone).h(24).font(14);
             ui.text(badge, status.label);
         });
-        let value_style = Style::new().font(24).text_color(theme.text);
+        let value_style = Style::new().font(24);
         ui.text(value_style, value);
         ui.text(Style::new().font(14).text_color(delta_color), delta);
         ui.progress_bar(permille, status.tone);

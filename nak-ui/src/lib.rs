@@ -130,6 +130,7 @@ const CHOICE_GROUP_RADIUS: u16 = 10;
 const SELECTION_ALPHA: u8 = 0x55;
 const PANEL_RADIUS: u16 = 8;
 const TRANSPARENT: u32 = 0x0000_0000;
+const TEXT_COLOR_SET: u32 = 1;
 const MOCHA_CRUST: u32 = 0x1111_1BFF;
 const MOCHA_MANTLE: u32 = 0x1818_25FF;
 const MOCHA_BASE: u32 = 0x1E1E_2EFF;
@@ -269,7 +270,7 @@ impl<S: ElementSink> Ui<S> {
     /// fonts for characters those faces lack. Any character no installed font covers draws as an empty box.
     #[inline]
     pub fn text(&mut self, style: impl IntoStyle, text: impl TextSource) -> Response {
-        let mut element = self.build_element(style);
+        let mut element = self.build_text_element(style);
         if !self.overflow && !text.write_into(&mut self.sink, &mut element) {
             self.overflow = true;
         }
@@ -279,7 +280,7 @@ impl<S: ElementSink> Ui<S> {
     /// Like `text`, with a copy of `text` written into the Frame Arena, so `text` may live on the stack or change later in the frame. Each call copies the bytes again.
     /// A buffer in `.data`, `.bss` or the heap that `render` writes again after this element goes through `text_copy`, because `text` points at the buffer and the Host reads it after `render()` returns.
     pub fn text_copy(&mut self, style: impl IntoStyle, text: &str) -> Response {
-        let mut element = self.build_element(style);
+        let mut element = self.build_text_element(style);
         if !text.is_empty() && !self.overflow && !self.sink.write_text_copy(&mut element, text) {
             self.overflow = true;
         }
@@ -531,6 +532,7 @@ impl<S: ElementSink> Ui<S> {
 
     /// Writes one choice of a choice group, in the primary colors when `selected` and as a ghost button otherwise. Passing
     /// `DISABLED_ID` as `id` writes a disabled choice. The choices go inside a container with `style_choice_group`.
+    #[inline]
     pub fn choice(&mut self, id: u64, label: impl TextSource, selected: bool) -> Response {
         let style = self.style_choice(id, selected);
         self.text(style, label)
@@ -946,6 +948,8 @@ impl<S: ElementSink> Ui<S> {
         placeholder: &str,
     ) -> Response {
         let mut style = style.into_style(self).text_input_leaf();
+        style.element.text_color =
+            self.pick_text_color(style.has_text_color(), style.element.text_color);
         self.sync_text(style.element.id, buffer);
         style.element.text_offset = buffer.address();
         style.element.text_len = buffer.capacity();
@@ -977,6 +981,20 @@ impl<S: ElementSink> Ui<S> {
             },
             ..style.element
         }
+    }
+
+    #[inline]
+    fn build_text_element(&mut self, style: impl IntoStyle) -> UiElement {
+        let mut style = style.into_style(self);
+        style.element.text_color =
+            self.pick_text_color(style.has_text_color(), style.element.text_color);
+        self.build_element(style)
+    }
+
+    #[inline]
+    fn pick_text_color(&self, has_color: bool, rgba: u32) -> u32 {
+        let theme_color = self.theme.text;
+        if has_color { rgba } else { theme_color }
     }
 
     // @PERF The paint of a component is written at the first element of a frame that needs it and every later one takes it with one load, so a frame with no button and no toggle keeps an empty ext table
@@ -1239,7 +1257,7 @@ pub struct Style<E = ()> {
 }
 
 impl Style {
-    /// A style with every field 0, which lays its children out in a column, takes the size of its content and draws no fill, no border and no text.
+    /// A style with every field 0, which lays its children out in a column, takes the size of its content and draws no fill and no border. Its text draws in `theme.text`.
     pub const fn new() -> Self {
         Self {
             element: UiElement {
@@ -1519,9 +1537,10 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Sets the color of the text, `0xRRGGBBAA`. Text in a color whose alpha is 0, the color of `Style::new`, is not drawn.
+    /// Sets the color of the text, `0xRRGGBBAA`. Without a call to `text_color`, text draws in `theme.text` of the `Ui`. Text in a color with alpha 0 is not drawn.
     pub const fn text_color(mut self, rgba: u32) -> Self {
         self.element.text_color = rgba;
+        self.element.parent_idx = TEXT_COLOR_SET;
         self
     }
 
@@ -1654,6 +1673,10 @@ impl Style {
         self.element.layout_flags = with_leaf_kind(self.element.layout_flags, LEAF_TEXT_INPUT);
         self.element.role = ROLE_TEXT_INPUT;
         self
+    }
+
+    const fn has_text_color(&self) -> bool {
+        self.element.parent_idx == TEXT_COLOR_SET
     }
 }
 

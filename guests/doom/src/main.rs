@@ -615,11 +615,7 @@ fn write_stop_card(ui: &mut Ui, stop: Stop, width: u16, height: u16) {
         .pad(CARD_PADDING)
         .gap(CARD_GAP);
     ui.container(card, |ui| {
-        let line = Style::new()
-            .expand_w()
-            .wrap()
-            .font(CARD_FONT_SIZE)
-            .text_color(theme.text);
+        let line = Style::new().expand_w().wrap().font(CARD_FONT_SIZE);
         match stop {
             Stop::Quit => {
                 ui.text(line, QUIT_TEXT);
@@ -646,7 +642,7 @@ fn write_hud(ui: &mut Ui, frame: &Frame, hud: &HudForm, width: u16, game: &Game)
         .pad_xy(hud.padding_x, 0)
         .gap(hud.gap);
     ui.container(bar, |ui| {
-        let text = Style::new().font(hud.font_size).text_color(theme.text);
+        let text = Style::new().font(hud.font_size);
         let spacer = Style::new().expand_w();
         if game.stop.is_some() {
             ui.text(text, OUTSIDE_LEVEL_TITLE);

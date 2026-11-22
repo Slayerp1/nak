@@ -187,7 +187,7 @@ pub fn build_status_page(ui: &mut Ui<&mut LayoutSolver>, address: &str, status: 
         .gap(HEADER_GAP)
         .bg(theme.surface);
     ui.container(page, |ui| {
-        let address_style = Style::new().font(BODY_FONT_PX).text_color(theme.text);
+        let address_style = Style::new().font(BODY_FONT_PX);
         ui.text(address_style, address);
         let status_style = Style::new().font(BODY_FONT_PX).text_color(theme.text_muted);
         ui.text(status_style, status);
@@ -248,15 +248,15 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
     ui.container(page, |ui| {
         let header = Style::new().col().center_cross().gap(HEADER_GAP);
         ui.container(header, |ui| {
-            let name = Style::new().font(NAME_FONT_PX).text_color(theme.text);
+            let name = Style::new().font(NAME_FONT_PX);
             ui.text(name, "nak");
-            let version = Style::new().font(BODY_FONT_PX).text_color(theme.text);
+            let version = Style::new().font(BODY_FONT_PX);
             let number = env!("CARGO_PKG_VERSION");
             match RELEASE_DATE {
                 Some(date) => ui.text(version, format_args!("version {number} ({date})")),
                 None => ui.text(version, format_args!("version {number}")),
             };
-            let invite = Style::new().font(BODY_FONT_PX).text_color(theme.text);
+            let invite = Style::new().font(BODY_FONT_PX);
             ui.text(
                 invite,
                 "Drop a .nak file on this window or type its path in the address bar",
@@ -269,10 +269,7 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
 fn write_shortcuts(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
     let theme = ui.theme;
     let title_style = Style::new().font(HEADING_FONT_PX).text_color(theme.primary);
-    let key_style = Style::new()
-        .w(KEY_WIDTH)
-        .font(HEADING_FONT_PX)
-        .text_color(theme.text);
+    let key_style = Style::new().w(KEY_WIDTH).font(HEADING_FONT_PX);
     let value_style = Style::new().font(BODY_FONT_PX).text_color(theme.text_muted);
     let pairs = Style::new().row().wrap().center_main().gap(GROUP_GAP);
     ui.container(pairs, |ui| {
@@ -308,7 +305,7 @@ fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
         .gap(LICENSE_GAP)
         .bg(theme.surface);
     ui.container(page, |ui| {
-        let heading = Style::new().font(HEADING_FONT_PX).text_color(theme.text);
+        let heading = Style::new().font(HEADING_FONT_PX);
         let text = Style::new()
             .font(DETAIL_FONT_PX)
             .text_color(theme.text_muted);
@@ -337,7 +334,7 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
     };
     ui.container(page, |ui| {
         ui.container(column, |ui| {
-            let title = Style::new().font(TITLE_FONT_PX).text_color(theme.text);
+            let title = Style::new().font(TITLE_FONT_PX);
             ui.text(title, "Settings");
             if let Some(banner) = settings.get_banner() {
                 ui.banner(Tone::Warning, banner, |_| {});
@@ -616,18 +613,10 @@ fn write_setting_text(
     label: &str,
     notes: &[&str],
 ) {
-    let theme = ui.theme;
     ui.container(styles.text, |ui| {
-        let label_style = Style::new()
-            .wrap()
-            .font(LABEL_FONT_PX)
-            .text_color(theme.text);
+        let label_style = Style::new().wrap().font(LABEL_FONT_PX);
         ui.text(label_style, label);
-        let note_style = Style::new()
-            .wrap()
-            .expand_w()
-            .font(BODY_FONT_PX)
-            .text_color(theme.text);
+        let note_style = Style::new().wrap().expand_w().font(BODY_FONT_PX);
         for note in notes {
             ui.text(note_style, *note);
         }
@@ -675,8 +664,7 @@ fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
             .h(STEP_BUTTON_HEIGHT)
             .center_main()
             .center_cross()
-            .font(BODY_FONT_PX)
-            .text_color(theme.text);
+            .font(BODY_FONT_PX);
         match wheel_step {
             WheelStep::Lines(lines) => ui.text(value, lines),
             WheelStep::Page => ui.text(value, "Page"),

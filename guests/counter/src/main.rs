@@ -28,10 +28,10 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let theme = ui.theme;
     let root = Style::new().col().pad(24).gap(16).bg(theme.bg);
     ui.container(root, |ui| {
-        ui.text(Style::new().font(24).text_color(theme.text), "Counter");
+        ui.text(Style::new().font(24), "Counter");
         let panel = ui.style_panel().col().pad(24).gap(16);
         ui.container(panel, |ui| {
-            let number = Style::new().font(24).text_color(theme.text);
+            let number = Style::new().font(24);
             ui.text(number, app.count);
             ui.container(Style::new().row().center_cross().gap(8), |ui| {
                 ui.icon_button(MINUS, ICON_MINUS, Variant::Secondary);
@@ -40,7 +40,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
                 let reset = if app.count == 0 { DISABLED_ID } else { RESET };
                 ui.button(reset, "Reset", Variant::Ghost);
             });
-            let line = Style::new().font(16).text_color(theme.text);
+            let line = Style::new().font(16);
             ui.text(line, ("Buttons pressed: ", app.presses));
         });
     });

@@ -54,6 +54,10 @@ const OTHER_THEME: Theme = Theme {
     primary_hover: PAINT_BORDER,
     ..Theme::MOCHA
 };
+const TEXT_THEME: Theme = Theme {
+    text: PAINT_BORDER,
+    ..Theme::MOCHA
+};
 pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
 
 pub(crate) type DeterministicFonts = Fonts<DeterministicAtlas, DeterministicAtlas>;
@@ -3737,6 +3741,40 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
 }
 
 // Catches a button or a toggle with DISABLED_ID that names a record, keeps the colors of the enabled control or fades another color, changes its size when it turns off, and a component with an id that changes with it.
+#[test]
+fn text_with_no_color_set_draws_in_the_text_color_of_the_current_theme() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().id(ROW), |ui| {
+        ui.text(Style::new(), "text");
+        ui.text_copy(Style::new(), "copy");
+        ui.text_field_copy(Style::new().id(FIELD), "field");
+        ui.text(Style::new().text_color(HOST_TEXT_COLOR), "set");
+        ui.text(Style::new().text_color(0xFFFF_FF00), "clear");
+        ui.text(Style::new().text_color(0), "zero");
+        ui.theme = &TEXT_THEME;
+        ui.text(Style::new(), "other theme");
+    });
+    solve_painted(&mut solver, NO_POINTER, 0);
+    let colors: Vec<u32> = solver.elements()[1..]
+        .iter()
+        .map(|elem| elem.text_color)
+        .collect();
+    let text = Theme::MOCHA.text;
+    assert_eq!(
+        colors,
+        [
+            text,
+            text,
+            text,
+            HOST_TEXT_COLOR,
+            0xFFFF_FF00,
+            0,
+            PAINT_BORDER
+        ]
+    );
+}
+
 #[test]
 fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_its_enabled_size() {
     let fade = |color| with_alpha(color, DISABLED_ALPHA);

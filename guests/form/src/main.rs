@@ -47,7 +47,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let theme = ui.theme;
     let root = Style::new().col().pad(24).gap(16).bg(theme.bg);
     ui.container(root, |ui| {
-        ui.text(Style::new().font(24).text_color(theme.text), "Sign up");
+        ui.text(Style::new().font(24), "Sign up");
         let panel = ui.style_panel().col().w(FORM_WIDTH).pad(24).gap(16);
         ui.container(panel, |ui| {
             write_fields(ui, app);
@@ -91,7 +91,7 @@ fn submit(app: &mut App) {
 }
 
 fn write_fields(ui: &mut Ui, app: &mut App) {
-    let label = Style::new().font(16).text_color(ui.theme.text);
+    let label = Style::new().font(16);
     ui.text(label, "Name");
     ui.text_field(NAME, &mut app.name, "Type your name and press Enter");
     ui.text(label, "Message");
@@ -102,7 +102,7 @@ fn write_fields(ui: &mut Ui, app: &mut App) {
 }
 
 fn write_choices(ui: &mut Ui, app: &App) {
-    let label = Style::new().font(16).text_color(ui.theme.text);
+    let label = Style::new().font(16);
     ui.text(label, "Plan");
     ui.container(ui.style_choice_group(), |ui| {
         for (index, plan) in PLANS.iter().enumerate() {
@@ -129,11 +129,7 @@ fn write_summary_row(ui: &mut Ui, label: &str, value: impl TextSource) {
     ui.container(Style::new().row().expand_w().gap(8), |ui| {
         let key_style = Style::new().w(120).font(16).text_color(theme.text_muted);
         ui.text(key_style, label);
-        let value_style = Style::new()
-            .wrap()
-            .expand_w()
-            .font(16)
-            .text_color(theme.text);
+        let value_style = Style::new().wrap().expand_w().font(16);
         ui.text(value_style, value);
     });
 }

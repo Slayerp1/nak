@@ -84,7 +84,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
         .gap(12)
         .bg(theme.bg);
     ui.container(page, |ui| {
-        ui.text(Style::new().font(20).text_color(theme.text), "Keys");
+        ui.text(Style::new().font(20), "Keys");
         let hint = Style::new()
             .wrap()
             .expand_w()
@@ -99,7 +99,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
                 ui.badge(button.label, pick_tone(app.buttons & button.bit != 0));
             }
         });
-        let input_line = Style::new().id(INPUT_LINE).font(16).text_color(theme.text);
+        let input_line = Style::new().id(INPUT_LINE).font(16);
         ui.text(
             input_line,
             format_args!(
@@ -107,7 +107,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
                 frame.input_flags, frame.scancodes_down[0], frame.scancodes_down[1], app.buttons
             ),
         );
-        let line = Style::new().font(16).text_color(theme.text);
+        let line = Style::new().font(16);
         ui.text(
             line,
             format_args!(

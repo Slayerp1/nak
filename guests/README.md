@@ -74,7 +74,7 @@ fn render(ui: &mut Ui, _frame: &Frame, app: &mut App) {
         if ui.button(ADD, "Add", Variant::Primary).clicked {
             app.clicks += 1;
         }
-        ui.text(Style::new().font(16).text_color(theme.text), ("Clicks: ", app.clicks));
+        ui.text(Style::new().font(16), ("Clicks: ", app.clicks));
     });
 }
 
@@ -233,7 +233,7 @@ Keep a label beside its control on wide viewports and stack cleanly on narrow pa
 ```rust
 ui.container(Style::new().row().wrap().center_cross().expand_w().gap(16), |ui| {
     ui.container(Style::new().col().expand_w().min_w(320), |ui| {
-        ui.text(Style::new().wrap().expand_w().font(16).text_color(theme.text), "Smooth scrolling");
+        ui.text(Style::new().wrap().expand_w().font(16), "Smooth scrolling");
     });
     ui.container(Style::new().row().gap(8), |ui| {
         ui.toggle(SMOOTH, "", smooth);
@@ -256,7 +256,6 @@ ui.container(Style::new().overlay().offset(0, y - H), |ui| {
 
 ### Text and lifetimes
 
-- **Default text color is transparent:** `Style::new()` sets `text_color` to `0`, so text will not appear unless you set a color (for example, `.text_color(ui.theme.text)`).
 - **Do not pass stack `&str` slices to `ui.text` or `ui.title`:** Both record the slice's memory address for the client to read after `render` returns. String literals and `static`s work directly, and numbers (`u32`, `i32`), `char`, `format_args!`, and tuples like `("clicks: ", count)` are copied into the frame automatically. For temporary stack strings or a buffer you reuse multiple times in one frame, use `ui.text_copy` or `ui.title_copy`.
 
 ### IDs and watches

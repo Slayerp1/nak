@@ -217,9 +217,8 @@ fn is_shown(section: u32, wanted: u32) -> bool {
 }
 
 fn write_bar(ui: &mut Ui, section: u32) {
-    let theme = ui.theme;
     ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
-        ui.text(Style::new().font(20).text_color(theme.text), "Showcase");
+        ui.text(Style::new().font(20), "Showcase");
         ui.badge(VERSION, Tone::Info);
         ui.container(ui.style_choice_group(), |ui| {
             for (index, label) in SECTION_LABELS.iter().enumerate() {
@@ -279,7 +278,6 @@ fn write_controls(ui: &mut Ui, app: &mut App) {
 }
 
 fn write_fields(ui: &mut Ui, app: &mut App) {
-    let theme = ui.theme;
     ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
         for index in 0..FIELD_COUNT {
             let id = item_id(FIELD_ID_NAME, index as u32);
@@ -293,14 +291,13 @@ fn write_fields(ui: &mut Ui, app: &mut App) {
             ui.request_focus(item_id(FIELD_ID_NAME, 0));
         }
     });
-    let sent = Style::new().id(SENT).font(16).text_color(theme.text);
+    let sent = Style::new().id(SENT).font(16);
     ui.text(sent, &app.sent);
     let notes = ui.style_text_area(NOTES).h(NOTES_HEIGHT);
     ui.text_input(notes, &mut app.notes, "Notes, up to 1 MB");
 }
 
 fn write_telemetry(ui: &mut Ui, app: &mut App, tick: u32) {
-    let theme = ui.theme;
     let animating = app.animate_on;
     if animating {
         ui.request_redraw();
@@ -321,7 +318,7 @@ fn write_telemetry(ui: &mut Ui, app: &mut App, tick: u32) {
                 ui.progress_bar(permille as u16, tone);
             });
             ui.icon_button(MORE, ICON_PLUS, Variant::Secondary);
-            let value = Style::new().font(16).text_color(theme.text);
+            let value = Style::new().font(16);
             ui.text(value, (permille, " / ", PERMILLE_MAX));
             ui.toggle(ANIMATE, "Animate", animating);
         });
@@ -338,11 +335,7 @@ fn write_stat_row(ui: &mut Ui, label: &str, value: u32) {
     ui.container(Style::new().row().expand_w().gap(8), |ui| {
         let key_style = Style::new().w(120).font(16).text_color(theme.text_muted);
         ui.text(key_style, label);
-        let value_style = Style::new()
-            .wrap()
-            .expand_w()
-            .font(16)
-            .text_color(theme.text);
+        let value_style = Style::new().wrap().expand_w().font(16);
         ui.text(value_style, value);
     });
 }
@@ -361,7 +354,7 @@ fn write_masonry(ui: &mut Ui) {
         for card in &CARDS {
             let panel = ui.style_panel().col().pad(12).gap(8);
             ui.container(panel.w(CARD_WIDTH).expand_w(), |ui| {
-                let title = Style::new().font(16).text_color(theme.text);
+                let title = Style::new().font(16);
                 ui.text(title, card.title);
                 let line = Style::new().font(16).text_color(theme.text_muted);
                 for text in &CARD_LINES[..card.line_count] {
@@ -373,10 +366,9 @@ fn write_masonry(ui: &mut Ui) {
 }
 
 fn write_text(ui: &mut Ui) {
-    let theme = ui.theme;
     let panel = ui.style_panel().col().pad(12).gap(12);
     ui.container(panel, |ui| {
-        let text = Style::new().text_color(theme.text);
+        let text = Style::new();
         ui.text(text.font(16), "Text");
         ui.container(Style::new().row().wrap().baseline_cross().gap(16), |ui| {
             for px in TEXT_SIZES {
@@ -400,13 +392,12 @@ fn write_text(ui: &mut Ui) {
 }
 
 fn write_sample(ui: &mut Ui, app: &App) {
-    let theme = ui.theme;
     let panel = ui.style_panel().col().pad(12).gap(12);
     ui.container(panel, |ui| {
         ui.container(Style::new().row().center_cross().gap(8), |ui| {
             ui.button(MUCH_SMALLER, "-10", Variant::Secondary);
             ui.icon_button(SMALLER, ICON_MINUS, Variant::Secondary);
-            let value = Style::new().w(80).font(16).text_color(theme.text);
+            let value = Style::new().w(80).font(16);
             ui.text(value, (u32::from(app.sample_px), " px"));
             ui.icon_button(LARGER, ICON_PLUS, Variant::Secondary);
             ui.button(MUCH_LARGER, "+10", Variant::Secondary);
@@ -417,7 +408,7 @@ fn write_sample(ui: &mut Ui, app: &App) {
                 ui.toggle(id, style.label, app.sample_styles[index]);
             }
         });
-        let mut sample = Style::new().font(app.sample_px).text_color(theme.text);
+        let mut sample = Style::new().font(app.sample_px);
         for (style, on) in SAMPLE_STYLES.iter().zip(app.sample_styles) {
             if on {
                 sample = (style.apply)(sample);
@@ -428,10 +419,9 @@ fn write_sample(ui: &mut Ui, app: &App) {
 }
 
 fn write_picture(ui: &mut Ui) {
-    let theme = ui.theme;
     let panel = ui.style_panel().col().pad(12).gap(8);
     ui.container(panel, |ui| {
-        let title = Style::new().font(16).text_color(theme.text);
+        let title = Style::new().font(16);
         ui.text(title, "Picture");
         let picture = Style::new()
             .w(PICTURE_WIDTH * PICTURE_SCALE)
@@ -441,7 +431,6 @@ fn write_picture(ui: &mut Ui) {
 }
 
 fn write_canvas(ui: &mut Ui, frame: &Frame, app: &mut App) {
-    let theme = ui.theme;
     let [view_w, view_h] = find_watch(frame, ROOT).map_or([0, 0], |entry| [entry.w, entry.h]);
     let size = find_watch(frame, CANVAS).map_or([1, 1], |entry| {
         [
@@ -456,7 +445,7 @@ fn write_canvas(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let [w, h] = size;
     let panel = ui.style_panel().col().expand_w().pad(12).gap(8);
     ui.container(panel, |ui| {
-        let text = Style::new().font(16).text_color(theme.text);
+        let text = Style::new().font(16);
         ui.text(text, "Canvas");
         ui.text(text, ("View ", view_w, " x ", view_h));
         ui.text(text, (u32::from(w), " x ", u32::from(h), " device pixels"));
@@ -501,7 +490,7 @@ const fn calculate_gradient_pixel(x: u32, y: u32, w: u32, h: u32) -> u32 {
 fn write_modal(ui: &mut Ui) {
     let theme = ui.theme;
     ui.modal(MODAL_BACKDROP, MODAL_WIDTH, |ui| {
-        ui.text(Style::new().font(20).text_color(theme.text), "Modal");
+        ui.text(Style::new().font(20), "Modal");
         let body = Style::new().font(16).text_color(theme.text_muted);
         ui.text(body, "Close it here or click outside.");
         ui.button(CLOSE_MODAL, "Close", Variant::Primary);

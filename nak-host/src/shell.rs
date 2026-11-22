@@ -499,9 +499,7 @@ impl Shell {
         let pointer_view = self.find_pointer_view(self.shell_hot_id);
         self.pointer_view = pointer_view;
 
-        self.fonts
-            .glyphs
-            .start_frame(slot.frame, self.view_bake_budget);
+        self.fonts.start_frame(slot.frame, self.view_bake_budget);
         let rects = self.calculate_view_rects();
         let view_capacity = slot.primitives.len() - SHELL_PRIMITIVES;
         let mut atlas = Atlas::new(&mut *slot.atlas_dynamic, slot.atlas_dynamic_base);

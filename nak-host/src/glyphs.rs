@@ -66,8 +66,8 @@ const BLOCK_CODEPOINTS: usize = 128;
 const BLOCK_SHIFT: u32 = BLOCK_CODEPOINTS.trailing_zeros();
 const BLOCK_COUNT: usize = (char::MAX as usize >> BLOCK_SHIFT) + 1;
 // @SECURITY A size keeps blocks of the BMP only, and the metrics keep at most 256 sizes and 8,192 blocks over all sizes,
-// so a guest that measures every codepoint in every size keeps them under 6 MB. Past the blocks a block measures on every
-// use, and a new size past either limit drops every size, which a solve measures again alike
+// so a guest that measures every codepoint in every size keeps them under 6 MB. A block past them measures without a table
+// and marks the count past the limit, and the next frame or new size drops every size, which a solve measures again alike
 const CACHED_BLOCK_END: u32 = 0x1_0000 >> BLOCK_SHIFT;
 const KEPT_SIZES: u16 = 256;
 const KEPT_BLOCKS: u32 = 8192;
@@ -154,6 +154,15 @@ impl HostFonts {
             glyphs: GlyphCache::new(page_bytes, GLYPH_TABLE_BUDGET_BYTES, fallback),
         }
     }
+
+    /// Starts the frame `frame` of the renderer with the bake budget of its Views, and drops every size of the metrics
+    /// when a block of the frame before went past their limit.
+    pub fn start_frame(&mut self, frame: u64, bake_budget: Option<Duration>) {
+        if self.metrics.kept_blocks.get() > KEPT_BLOCKS {
+            self.metrics.drop_sizes();
+        }
+        self.glyphs.start_frame(frame, bake_budget);
+    }
 }
 
 impl Default for HostFonts {
@@ -203,12 +212,16 @@ impl TextMetrics {
     #[cold]
     #[inline(never)]
     fn keep_new_size(&mut self) {
-        if self.kept_sizes == KEPT_SIZES || self.kept_blocks.get() == KEPT_BLOCKS {
-            self.sizes.fill_with(|| None);
-            self.kept_sizes = 0;
-            self.kept_blocks.set(0);
+        if self.kept_sizes == KEPT_SIZES || self.kept_blocks.get() > KEPT_BLOCKS {
+            self.drop_sizes();
         }
         self.kept_sizes += 1;
+    }
+
+    fn drop_sizes(&mut self) {
+        self.sizes.fill_with(|| None);
+        self.kept_sizes = 0;
+        self.kept_blocks.set(0);
     }
 }
 
@@ -321,7 +334,8 @@ impl AdvanceTable {
             return measure(index);
         }
         if self.blocks.get(block).is_none_or(Option::is_none) {
-            if self.kept_blocks.get() == KEPT_BLOCKS {
+            if self.kept_blocks.get() >= KEPT_BLOCKS {
+                self.kept_blocks.set(KEPT_BLOCKS + 1);
                 return measure(index);
             }
             self.kept_blocks.set(self.kept_blocks.get() + 1);
@@ -1555,38 +1569,45 @@ mod tests {
     }
 
     // Catches metrics that keep every block of every size, which let a guest that makes its sizes first and measures
-    // every block of Unicode in each of them after grow the metrics of the Host, and metrics that keep every size
+    // every block of Unicode in each of them after grow the metrics of the Host, a limit that stays reached in the sizes
+    // already made, which measures every new block of them on every use, and metrics that keep every size
     #[test]
     fn the_blocks_of_every_size_and_the_sizes_stay_inside_their_limits_with_cjk_text_in_many_sizes()
     {
-        let mut metrics = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system()).metrics;
+        let mut fonts = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system());
         let count_blocks = |metrics: &TextMetrics| {
             (metrics.sizes.iter().flatten())
                 .map(|size| size.blocks.iter().flatten().count())
                 .sum::<usize>()
         };
+        let metrics = &mut fonts.metrics;
         for px in 1..=64 {
             metrics.find_size(px);
         }
-        let mut most_blocks = 0;
-        for px in 1..=64 {
+        let mut px = 0;
+        while metrics.kept_blocks.get() <= KEPT_BLOCKS {
+            px += 1;
             let size = metrics.find_size(px);
             for block in 0..CJK_BLOCKS {
                 size.measure_advance_26_6(
                     char::from_u32(CJK_FIRST + (block << BLOCK_SHIFT)).unwrap(),
                 );
             }
-            most_blocks = most_blocks.max(count_blocks(&metrics));
         }
-        assert_eq!(most_blocks, KEPT_BLOCKS as usize);
+        assert_eq!(count_blocks(metrics), KEPT_BLOCKS as usize);
         let last = char::from_u32(CJK_FIRST + ((CJK_BLOCKS - 1) << BLOCK_SHIFT) + 1).unwrap();
         let mut fresh = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system()).metrics;
+        let at_the_limit = metrics.sizes[find_size_index(px)].as_mut().unwrap();
         assert_eq!(
-            metrics.find_size(64).measure_advance_26_6(last),
-            fresh.find_size(64).measure_advance_26_6(last)
+            at_the_limit.measure_advance_26_6(last),
+            fresh.find_size(px).measure_advance_26_6(last)
         );
-        metrics.find_size(65);
-        assert_eq!(count_blocks(&metrics), 0);
+        metrics.find_size(1).measure_advance_26_6(last);
+        assert_eq!(count_blocks(metrics), KEPT_BLOCKS as usize);
+        fonts.start_frame(1, None);
+        assert_eq!(count_blocks(&fonts.metrics), 0);
+        fonts.metrics.find_size(1).measure_advance_26_6(last);
+        assert_eq!(count_blocks(&fonts.metrics), 1);
         let mut metrics = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system()).metrics;
         for px in 1..=300 {
             metrics.find_size(px);
@@ -2043,4 +2064,5 @@ mod tests {
         let wider = i32::from(bold_glyph.width) - i32::from(regular_glyph.width);
         assert!((1..=3).contains(&wider), "the ink grew by {wider} px");
     }
+
 }

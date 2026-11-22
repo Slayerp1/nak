@@ -96,7 +96,7 @@ pub fn write_screenshot(
                 frame,
                 ..
             } = slot;
-            fonts.glyphs.start_frame(frame, None);
+            fonts.start_frame(frame, None);
             let pointer = NO_POINTER.into();
             let solved = view.solve(page_rect, pointer, pointer, &mut fonts, primitives);
             let mut atlas = Atlas::new(atlas_dynamic, atlas_dynamic_base);

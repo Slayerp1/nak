@@ -1481,7 +1481,7 @@ fn the_top_of_a_loaded_view_reveals_its_bar_on_entering_the_zone() {
     frame.draw(&mut shell);
     assert!(find_shell_rect(&shell, address).is_some());
 
-    shell.record_pointer(PhysicalPosition::new(300.0, top + 35.0));
+    shell.record_pointer(PhysicalPosition::new(300.0, top + 31.0));
     frame.draw(&mut shell);
     assert!(find_shell_rect(&shell, address).is_some());
     assert!(shell.record_pointer(PhysicalPosition::new(300.0, top + 40.0)));
@@ -1778,11 +1778,11 @@ fn the_window_bar_at_1250_ends_where_the_body_starts_and_keeps_its_tabs_and_its_
     let mut buffers = FrameBuffers::new();
     buffers.draw_at(&mut shell, 1600, 1000);
     let bar = find_shell_rect(&shell, id("bar")).unwrap();
-    assert_eq!([bar.y, bar.h, shell.body_rect.min_y], [0, 45, 45]);
+    assert_eq!([bar.y, bar.h, shell.body_rect.min_y], [0, 40, 40]);
     let devtools = find_shell_rect(&shell, DEVTOOLS).unwrap();
     assert!(devtools.x + devtools.w <= 1600 - 5);
     let menu = find_shell_rect(&shell, id("menu_panel")).unwrap();
-    assert_eq!([menu.x, menu.y], [5, 45]);
+    assert_eq!([menu.x, menu.y], [5, 40]);
 }
 
 // Catches a box of the Shell taken from a solved rect that the conversion scales again, which at 1250 draws a pane, a divider
@@ -1891,11 +1891,11 @@ fn the_bar_the_double_click_and_the_scroll_speeds_match_in_logical_pixels_at_100
             let y = pane.min_y + to_device_px(below_top, scale_permille) as i32;
             shell.record_pointer(PhysicalPosition::new(x.into(), y.into()));
         };
-        point_at(&mut shell, x, 17);
+        point_at(&mut shell, x, 15);
         let reveals = shell.revealed_view == Some(0);
-        point_at(&mut shell, x, 35);
+        point_at(&mut shell, x, 31);
         let holds = shell.revealed_view == Some(0);
-        point_at(&mut shell, x, 37);
+        point_at(&mut shell, x, 33);
         let closes = shell.revealed_view.is_none();
 
         let now = Instant::now();

@@ -939,7 +939,7 @@ mod tests {
                 "step {step} gives {size:?}"
             );
         }
-        assert_eq!(calculate_resize_size(0, 1250), PhysicalSize::new(1280, 845));
+        assert_eq!(calculate_resize_size(0, 1250), PhysicalSize::new(1280, 840));
     }
 
     // Catches a sweep that starts before the settle time is over, a size asked for before 16 ms have passed or before a frame of the size asked for last was presented, a frame of another size taken for that frame, a refused size that stalls the run, the resizes of the settle time counted as drawn, a wake time that spins, and a size asked for after the run ended.

@@ -169,7 +169,7 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 
 ### Typography and fonts
 
-`Style::font_size(px)` accepts sizes from `1` to `1023` pixels (0 defaults to 16 px) and supports `bold`, `italic`, `mono`, `underline`, and `strikethrough`. The client ships with embedded **Inter 4.1** and **Cascadia Mono** covering Latin, Greek, and built-in `ICON_*` glyphs, and automatically falls back to OS system fonts (DirectWrite on Windows, fontconfig on Linux) for other scripts and symbols.
+`Style::font_size(px)` accepts sizes from `1` to `1023` pixels (0 defaults to 14 px) and supports `bold`, `italic`, `mono`, `underline`, and `strikethrough`. The client ships with embedded **Inter 4.1** and **Cascadia Mono** covering Latin, Greek, and built-in `ICON_*` glyphs, and automatically falls back to OS system fonts (DirectWrite on Windows, fontconfig on Linux) for other scripts and symbols.
 
 ## Common Patterns
 

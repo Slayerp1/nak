@@ -71,27 +71,27 @@ use nak_abi::{
 };
 
 /// The font size of `Ui::badge`, in pixels.
-pub const BADGE_FONT_SIZE: u16 = 16;
+pub const BADGE_FONT_SIZE: u16 = 14;
 /// The left and the right padding of `Ui::badge`, in pixels.
 pub const BADGE_PADDING_X: u16 = 8;
 /// The font size of the label of `Ui::button` and of `Ui::style_button`, in pixels.
-pub const BUTTON_FONT_SIZE: u16 = 16;
+pub const BUTTON_FONT_SIZE: u16 = 14;
 /// The height of `Ui::button`, `Ui::icon_button`, `Ui::choice`, `Ui::tab` and `Ui::text_field`, in pixels. An icon button is
 /// as wide as it is tall.
-pub const BUTTON_HEIGHT: u16 = 32;
+pub const BUTTON_HEIGHT: u16 = 28;
 /// The width and the height of the box of a checkbox, in pixels.
-pub const CHECKBOX_SIZE: u16 = 18;
+pub const CHECKBOX_SIZE: u16 = 16;
 /// The alpha out of 255 that a disabled button, icon button, choice, toggle or checkbox draws its colors with.
 pub const DISABLED_ALPHA: u8 = 0x60;
 /// The font size of the icon of `Ui::icon_button` and `Ui::banner`, in pixels.
-pub const ICON_FONT_SIZE: u16 = 20;
+pub const ICON_FONT_SIZE: u16 = 18;
 /// The bits an `id` or a `child_id` can hold. Bit 63 is 1 in every `item_id` and in no other id, so the two kinds never meet.
 pub const ID_PLAIN_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
 /// The words at the start of the ext table that `find_ext_idx` looks at for an equal record, so a frame with
 /// thousands of records keeps every search short. A record past them is written again.
 pub const MAX_EXT_DEDUP_WORDS: usize = 512;
 /// The font size of the label of `Ui::tab`, in pixels.
-pub const TAB_FONT_SIZE: u16 = 16;
+pub const TAB_FONT_SIZE: u16 = 14;
 /// The padding of `Ui::style_choice_group` and the room between two of its choices, in pixels.
 pub const CHOICE_GROUP_SPACING: u16 = 3;
 /// The narrowest `Ui::tab` in pixels, its padding and its close button.
@@ -107,11 +107,11 @@ pub const U32_DIGITS: usize = 10;
 const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 const ITEM_TAG_BIT: u32 = 1 << 31;
-const BADGE_HEIGHT: u16 = 26;
+const BADGE_HEIGHT: u16 = 24;
 const CHECKBOX_RADIUS: u16 = 4;
-const CHECK_MARK_FONT_SIZE: u16 = 16;
+const CHECK_MARK_FONT_SIZE: u16 = 14;
 const TEXT_FIELD_PADDING: u16 = 10;
-const TEXT_FIELD_FONT_SIZE: u16 = 16;
+const TEXT_FIELD_FONT_SIZE: u16 = 14;
 const TEXT_AREA_PADDING_Y: u16 = 6;
 const TONE_FILL_ALPHA: u8 = 0x33;
 const BANNER_PANEL: u64 = id("nak_ui::banner");
@@ -123,8 +123,8 @@ const TAB_PADDING: u16 = 6;
 const TAB_GAP: u16 = 4;
 const TAB_DOT_SIZE: u16 = 7;
 const TAB_LABEL_MIN_WIDTH: u16 = 80;
-const TAB_CLOSE_SIZE: u16 = 24;
-const TAB_CLOSE_FONT_SIZE: u16 = 14;
+const TAB_CLOSE_SIZE: u16 = 20;
+const TAB_CLOSE_FONT_SIZE: u16 = 12;
 const CHOICE_PADDING_X: u16 = 14;
 const CHOICE_RADIUS: u16 = 7;
 const CHOICE_GROUP_RADIUS: u16 = 10;
@@ -1508,7 +1508,7 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Sets the font size of the text in pixels, from 1 to 1023, and keeps its style. A size of 0 draws at 16 and a size above
+    /// Sets the font size of the text in pixels, from 1 to 1023, and keeps its style. A size of 0 draws at 14 and a size above
     /// 1023 counts as 1023. A line of text is 15, 17, 19, 24 and 29 pixels tall at 12, 14, 16, 20 and 24.
     pub const fn font_size(mut self, px: u16) -> Self {
         let px = if px > FONT_PX_MASK { FONT_PX_MASK } else { px };

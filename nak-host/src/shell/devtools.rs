@@ -37,7 +37,7 @@ const DEVTOOLS_HEIGHT: u16 = 576;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_GAP: u16 = 6;
 const DEVTOOLS_ROW_GAP: u16 = 2;
-const DEVTOOLS_FONT_SIZE: u16 = 16;
+const DEVTOOLS_FONT_SIZE: u16 = 14;
 const DEVTOOLS_KEY_WIDTH: u16 = 120;
 const PRESENT_BUTTON_HEIGHT: u16 = 24;
 const PRESENT_BUTTON_PADDING: u16 = 8;
@@ -763,7 +763,7 @@ mod tests {
 
     // Catches a DevTools row at 16 px that runs into the right or the bottom padding of the panel at its least or its most width, for a guest pane, for an element of a host page, with the dropped row shown and with long GPU and driver names.
     #[test]
-    fn every_devtools_tab_fits_inside_the_panel_at_16_px() {
+    fn every_devtools_tab_fits_inside_the_panel_at_14_px() {
         let key = "8f".repeat(32);
         let remote = |link: &str| GuestAddress::Remote(RemoteAddress::parse(link).unwrap());
         let slowest = LoadTimings {

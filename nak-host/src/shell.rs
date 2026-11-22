@@ -67,7 +67,7 @@ mod ui;
 mod workers;
 
 pub const MIN_RENDER_DEADLINE: Duration = Duration::from_micros(1500);
-pub const BAR_HEIGHT: u16 = 36;
+pub const BAR_HEIGHT: u16 = 32;
 // @SECURITY The Views of a frame of the window rasterize new glyphs for at most this long, and the rest wait for the next
 // frame, so a guest that asks for tens of thousands of new glyphs in every frame keeps the window answering
 pub const VIEW_BAKE_BUDGET: Duration = Duration::from_millis(16);
@@ -83,7 +83,7 @@ const MAX_AUTO_SCROLL_STEP: Duration = Duration::from_millis(50);
 const AUTOSCROLL_DEADZONE_PX: u16 = 15;
 const AUTOSCROLL_EXPONENT: f64 = 2.2;
 const AUTOSCROLL_SPEED_FACTOR: f64 = 0.02;
-const SCROLL_FONT_PX: u16 = 16;
+const SCROLL_FONT_PX: u16 = 14;
 const SWIPE_WINDOW: Duration = Duration::from_millis(80);
 const TRACK_REPEAT_DELAY: Duration = Duration::from_millis(350);
 const TRACK_REPEAT_INTERVAL: Duration = Duration::from_millis(80);

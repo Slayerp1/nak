@@ -447,7 +447,7 @@ pub const LAYOUT_HOST_SIZED: u32 = 1 << 31;
 /// The low 10 bits of `UiElement::font_size`, the size of the font in pixels from 1 to 1023.
 pub const FONT_PX_MASK: u16 = 0x03FF;
 /// The size in pixels the Host draws a text at when the low 10 bits of its `font_size` are 0.
-pub const DEFAULT_FONT_PX: u16 = 16;
+pub const DEFAULT_FONT_PX: u16 = 14;
 /// Draws the text of an element bold.
 pub const FONT_BOLD: u16 = 1 << 10;
 /// Draws the text of an element italic.

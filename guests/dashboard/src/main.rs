@@ -232,25 +232,18 @@ fn write_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {
         ui.container(Style::new().row().expand_w().center_cross().gap(8), |ui| {
             let title = Style::new().wrap().expand_w();
             ui.text(title, TITLES[slot_idx]);
-            let badge = ui.style_badge(status.tone).h(24).font_size(14);
-            ui.text(badge, status.label);
+            ui.text(ui.style_badge(status.tone), status.label);
         });
         let value_style = Style::new().font_size(24);
         ui.text(value_style, value);
-        ui.text(Style::new().font_size(14).text_color(delta_color), delta);
+        ui.text(Style::new().text_color(delta_color), delta);
         ui.progress_bar(permille, status.tone);
         if !note.is_empty() {
-            let note_style = Style::new()
-                .wrap()
-                .expand_w()
-                .font_size(14)
-                .text_color(theme.text_muted);
+            let note_style = Style::new().wrap().expand_w().text_color(theme.text_muted);
             ui.text(note_style, note);
         }
         ui.container(Style::new().row().gap(8), |ui| {
-            let open = ui
-                .style_button(item_id(OPEN_ID_NAME, index), Variant::Secondary)
-                .font_size(14);
+            let open = ui.style_button(item_id(OPEN_ID_NAME, index), Variant::Secondary);
             ui.text(open, "Open");
         });
     });

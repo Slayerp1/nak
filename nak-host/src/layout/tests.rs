@@ -3152,7 +3152,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
         [
             [6.0, 13.0, 24.0, 13.0],
             [0.0, 26.0, 12.0, 13.0],
-            [0.0, 58.0, 12.0, 13.0]
+            [0.0, 54.0, 12.0, 13.0]
         ]
     );
     assert!(
@@ -3788,17 +3788,17 @@ fn text_with_no_color_set_draws_in_the_text_color_of_the_current_theme() {
 }
 
 #[test]
-fn text_with_no_font_size_set_measures_at_16_px() {
+fn text_with_no_font_size_set_measures_at_14_px() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col().id(ROW), |ui| {
         ui.text(Style::new(), MEASURED_TEXT_LINE);
-        ui.text(Style::new().font_size(16), MEASURED_TEXT_LINE);
+        ui.text(Style::new().font_size(14), MEASURED_TEXT_LINE);
         ui.text(Style::new().font_size(12), MEASURED_TEXT_LINE);
     });
     solve_at(&mut solver, 1280, 0);
-    let [unset, sixteen, twelve] = [1, 2, 3].map(|index| solver.get_node_rect(index));
-    assert_eq!([unset.w, unset.h], [sixteen.w, sixteen.h]);
+    let [unset, fourteen, twelve] = [1, 2, 3].map(|index| solver.get_node_rect(index));
+    assert_eq!([unset.w, unset.h], [fourteen.w, fourteen.h]);
     assert_ne!([unset.w, unset.h], [twelve.w, twelve.h]);
 }
 
@@ -4800,7 +4800,7 @@ fn a_stack_holds_its_children_on_one_line_while_they_fit_and_one_per_line_below(
     solve_at(&mut solver, 400, 0);
     assert_eq!(collect_spans(&solver, 2..4), [[0, 0, 312], [320, 0, 80]]);
     field_beside(&mut solver, 200);
-    let stacked = [[0, 0, 287], [0, 40, 80]];
+    let stacked = [[0, 0, 287], [0, 36, 80]];
     let one_line = [[0, 0, 200], [208, 0, 80]];
     for (view_w, expected) in [(287, stacked), (288, one_line), (287, stacked)] {
         solve_at(&mut solver, view_w, 0);
@@ -5743,7 +5743,7 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
         (
             1250,
             [26, 26, 1, 3, 6, 1, 1],
-            20,
+            17,
             [3, 6],
             [37, 12],
             8,
@@ -5753,7 +5753,7 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
         (
             500,
             [10, 10, 0, 1, 2, 1, 1],
-            8,
+            7,
             [1, 2],
             [15, 5],
             3,

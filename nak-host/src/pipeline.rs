@@ -1721,7 +1721,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         .iter()
         .map(|&panel| solver.get_node_rect(panel).h)
         .collect();
-    assert_eq!(card_heights, [166, 259, 225, 180, 256, 180, 309, 258]);
+    assert_eq!(card_heights, [162, 255, 221, 172, 248, 172, 299, 248]);
 
     solve_view(&mut solver, view_rect, DASHBOARD_SCROLL_Y);
     let scrolled_bar = solver.get_node_rect(pinned_bar);

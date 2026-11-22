@@ -85,11 +85,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
         .bg(theme.bg);
     ui.container(page, |ui| {
         ui.text(Style::new().font(20), "Keys");
-        let hint = Style::new()
-            .wrap()
-            .expand_w()
-            .font(16)
-            .text_color(theme.text_muted);
+        let hint = Style::new().wrap().expand_w().text_color(theme.text_muted);
         ui.text(hint, HINT);
         ui.container(Style::new().row().wrap().expand_w().gap(8), |ui| {
             for key in &KEYS {
@@ -99,7 +95,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
                 ui.badge(button.label, pick_tone(app.buttons & button.bit != 0));
             }
         });
-        let input_line = Style::new().id(INPUT_LINE).font(16);
+        let input_line = Style::new().id(INPUT_LINE);
         ui.text(
             input_line,
             format_args!(
@@ -107,7 +103,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
                 frame.input_flags, frame.scancodes_down[0], frame.scancodes_down[1], app.buttons
             ),
         );
-        let line = Style::new().font(16);
+        let line = Style::new();
         ui.text(
             line,
             format_args!(

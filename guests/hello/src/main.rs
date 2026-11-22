@@ -22,7 +22,7 @@ fn render(ui: &mut Ui, _frame: &Frame, app: &mut App) {
         if ui.element(button).clicked {
             app.clicks += 1;
         }
-        let label = Style::new().font(16).text_color(0xCDD6_F4FF);
+        let label = Style::new().text_color(0xCDD6_F4FF);
         ui.text(label, ("clicks: ", app.clicks));
         // Cycle A through Z to demonstrate single-character text updates
         ui.text(label, char::from(b'A' + (app.clicks % 26) as u8));

@@ -188,18 +188,17 @@ fn write_pinned_bar(ui: &mut Ui, app: &mut App) {
                     .h(COUNT_FIELD_HEIGHT)
                     .pad_xy(8, 0)
                     .radius(6)
-                    .font(16)
                     .bg(theme.surface)
                     .border(theme.border, 1);
                 ui.text_input(count_field, &mut app.count_text, "");
-                ui.text(Style::new().font(16).text_color(theme.text_muted), "cards");
+                ui.text(Style::new().text_color(theme.text_muted), "cards");
             });
             ui.container(ui.style_choice_group(), |ui| {
                 ui.choice(GRID_CHOICE, "Grid", app.layout == Layout::Grid);
                 ui.choice(MASONRY_CHOICE, "Masonry", app.layout == Layout::Masonry);
             });
             ui.toggle(LIVE_TOGGLE, "Live", app.live);
-            let counter = Style::new().font(16);
+            let counter = Style::new();
             ui.text(counter, ("clicks: ", app.clicks));
         });
         ui.element(Style::new().h(12));
@@ -231,7 +230,7 @@ fn write_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {
     let note = NOTES[slot_idx];
     ui.container(panel, |ui| {
         ui.container(Style::new().row().expand_w().center_cross().gap(8), |ui| {
-            let title = Style::new().wrap().expand_w().font(16);
+            let title = Style::new().wrap().expand_w();
             ui.text(title, TITLES[slot_idx]);
             let badge = ui.style_badge(status.tone).h(24).font(14);
             ui.text(badge, status.label);

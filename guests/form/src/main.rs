@@ -91,7 +91,7 @@ fn submit(app: &mut App) {
 }
 
 fn write_fields(ui: &mut Ui, app: &mut App) {
-    let label = Style::new().font(16);
+    let label = Style::new();
     ui.text(label, "Name");
     ui.text_field(NAME, &mut app.name, "Type your name and press Enter");
     ui.text(label, "Message");
@@ -102,7 +102,7 @@ fn write_fields(ui: &mut Ui, app: &mut App) {
 }
 
 fn write_choices(ui: &mut Ui, app: &App) {
-    let label = Style::new().font(16);
+    let label = Style::new();
     ui.text(label, "Plan");
     ui.container(ui.style_choice_group(), |ui| {
         for (index, plan) in PLANS.iter().enumerate() {
@@ -127,9 +127,9 @@ fn write_summary(ui: &mut Ui, app: &App) {
 fn write_summary_row(ui: &mut Ui, label: &str, value: impl TextSource) {
     let theme = ui.theme;
     ui.container(Style::new().row().expand_w().gap(8), |ui| {
-        let key_style = Style::new().w(120).font(16).text_color(theme.text_muted);
+        let key_style = Style::new().w(120).text_color(theme.text_muted);
         ui.text(key_style, label);
-        let value_style = Style::new().wrap().expand_w().font(16);
+        let value_style = Style::new().wrap().expand_w();
         ui.text(value_style, value);
     });
 }

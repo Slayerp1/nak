@@ -3776,6 +3776,21 @@ fn text_with_no_color_set_draws_in_the_text_color_of_the_current_theme() {
 }
 
 #[test]
+fn text_with_no_font_size_set_measures_at_16_px() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().id(ROW), |ui| {
+        ui.text(Style::new(), MEASURED_TEXT_LINE);
+        ui.text(Style::new().font(16), MEASURED_TEXT_LINE);
+        ui.text(Style::new().font(12), MEASURED_TEXT_LINE);
+    });
+    solve_at(&mut solver, 1280, 0);
+    let [unset, sixteen, twelve] = [1, 2, 3].map(|index| solver.get_node_rect(index));
+    assert_eq!([unset.w, unset.h], [sixteen.w, sixteen.h]);
+    assert_ne!([unset.w, unset.h], [twelve.w, twelve.h]);
+}
+
+#[test]
 fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_its_enabled_size() {
     let fade = |color| with_alpha(color, DISABLED_ALPHA);
     let mut solver = LayoutSolver::new();

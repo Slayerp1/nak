@@ -834,11 +834,7 @@ impl<S: ElementSink> Ui<S> {
                 let icon_style = Style::new().font(ICON_FONT_SIZE).text_color(color);
                 ui.text(icon_style, icon_text(ICON_WARNING));
             }
-            let message_style = Style::new()
-                .expand_w()
-                .wrap()
-                .font(16)
-                .text_color(theme.text);
+            let message_style = Style::new().expand_w().wrap().text_color(theme.text);
             ui.emit_label(message_style, message);
             actions(ui);
         });
@@ -865,7 +861,7 @@ impl<S: ElementSink> Ui<S> {
                 ui.element(if on { knob.anchor_right() } else { knob });
             });
             if label.len > 0 {
-                ui.emit_label(Style::new().font(16).text_color(paint.label), label);
+                ui.emit_label(Style::new().text_color(paint.label), label);
             }
         })
     }
@@ -891,7 +887,7 @@ impl<S: ElementSink> Ui<S> {
                 }
             });
             if label.len > 0 {
-                ui.emit_label(Style::new().font(16).text_color(paint.label), label);
+                ui.emit_label(Style::new().text_color(paint.label), label);
             }
         })
     }
@@ -1484,7 +1480,7 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Sets the font size of the text in pixels, from 1 to 1023, and keeps its style. A size of 0 draws at 12 and a size above
+    /// Sets the font size of the text in pixels, from 1 to 1023, and keeps its style. A size of 0 draws at 16 and a size above
     /// 1023 counts as 1023. A line of text is 15, 17, 19, 24 and 29 pixels tall at 12, 14, 16, 20 and 24.
     pub const fn font(mut self, px: u16) -> Self {
         let px = if px > FONT_PX_MASK { FONT_PX_MASK } else { px };

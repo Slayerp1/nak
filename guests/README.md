@@ -74,7 +74,7 @@ fn render(ui: &mut Ui, _frame: &Frame, app: &mut App) {
         if ui.button(ADD, "Add", Variant::Primary).clicked {
             app.clicks += 1;
         }
-        ui.text(Style::new().font(16), ("Clicks: ", app.clicks));
+        ui.text(Style::new(), ("Clicks: ", app.clicks));
     });
 }
 
@@ -233,7 +233,7 @@ Keep a label beside its control on wide viewports and stack cleanly on narrow pa
 ```rust
 ui.container(Style::new().row().wrap().center_cross().expand_w().gap(16), |ui| {
     ui.container(Style::new().col().expand_w().min_w(320), |ui| {
-        ui.text(Style::new().wrap().expand_w().font(16), "Smooth scrolling");
+        ui.text(Style::new().wrap().expand_w(), "Smooth scrolling");
     });
     ui.container(Style::new().row().gap(8), |ui| {
         ui.toggle(SMOOTH, "", smooth);

@@ -40,7 +40,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
                 let reset = if app.count == 0 { DISABLED_ID } else { RESET };
                 ui.button(reset, "Reset", Variant::Ghost);
             });
-            let line = Style::new().font(16);
+            let line = Style::new();
             ui.text(line, ("Buttons pressed: ", app.presses));
         });
     });

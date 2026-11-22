@@ -49,7 +49,6 @@ const TITLE_FONT_PX: u16 = 28;
 const HEADING_FONT_PX: u16 = 20;
 const LABEL_FONT_PX: u16 = 18;
 const STEP_FONT_PX: u16 = 20;
-const BODY_FONT_PX: u16 = 16;
 const DETAIL_FONT_PX: u16 = 14;
 const TRACK_SHORTCUT: &str = "Shift+click scrollbar";
 const SCROLL_BY_PAGE_TOWARD_POINTER: &str = "Scroll one page toward click";
@@ -187,9 +186,9 @@ pub fn build_status_page(ui: &mut Ui<&mut LayoutSolver>, address: &str, status: 
         .gap(HEADER_GAP)
         .bg(theme.surface);
     ui.container(page, |ui| {
-        let address_style = Style::new().font(BODY_FONT_PX);
+        let address_style = Style::new();
         ui.text(address_style, address);
-        let status_style = Style::new().font(BODY_FONT_PX).text_color(theme.text_muted);
+        let status_style = Style::new().text_color(theme.text_muted);
         ui.text(status_style, status);
     });
 }
@@ -250,13 +249,13 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
         ui.container(header, |ui| {
             let name = Style::new().font(NAME_FONT_PX);
             ui.text(name, "nak");
-            let version = Style::new().font(BODY_FONT_PX);
+            let version = Style::new();
             let number = env!("CARGO_PKG_VERSION");
             match RELEASE_DATE {
                 Some(date) => ui.text(version, format_args!("version {number} ({date})")),
                 None => ui.text(version, format_args!("version {number}")),
             };
-            let invite = Style::new().font(BODY_FONT_PX);
+            let invite = Style::new();
             ui.text(
                 invite,
                 "Drop a .nak file on this window or type its path in the address bar",
@@ -270,7 +269,7 @@ fn write_shortcuts(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
     let theme = ui.theme;
     let title_style = Style::new().font(HEADING_FONT_PX).text_color(theme.primary);
     let key_style = Style::new().w(KEY_WIDTH).font(HEADING_FONT_PX);
-    let value_style = Style::new().font(BODY_FONT_PX).text_color(theme.text_muted);
+    let value_style = Style::new().text_color(theme.text_muted);
     let pairs = Style::new().row().wrap().center_main().gap(GROUP_GAP);
     ui.container(pairs, |ui| {
         for pair in SHORTCUT_GROUPS.chunks(2) {
@@ -616,7 +615,7 @@ fn write_setting_text(
     ui.container(styles.text, |ui| {
         let label_style = Style::new().wrap().font(LABEL_FONT_PX);
         ui.text(label_style, label);
-        let note_style = Style::new().wrap().expand_w().font(BODY_FONT_PX);
+        let note_style = Style::new().wrap().expand_w();
         for note in notes {
             ui.text(note_style, *note);
         }
@@ -663,8 +662,7 @@ fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
             .w(STEP_VALUE_WIDTH)
             .h(STEP_BUTTON_HEIGHT)
             .center_main()
-            .center_cross()
-            .font(BODY_FONT_PX);
+            .center_cross();
         match wheel_step {
             WheelStep::Lines(lines) => ui.text(value, lines),
             WheelStep::Page => ui.text(value, "Page"),
@@ -690,7 +688,7 @@ fn write_step_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, icon: char, is_ena
 fn write_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, label: &str, is_enabled: bool) {
     let id = if is_enabled { id } else { DISABLED_ID };
     let style = ui.style_button(id, Variant::Secondary);
-    ui.text(style.font(BODY_FONT_PX), label);
+    ui.text(style, label);
 }
 
 #[cfg(test)]

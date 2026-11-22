@@ -93,7 +93,7 @@ fn write_track(ui: &mut Ui, elapsed_us: u64) {
             .bg(theme.primary);
         ui.element(dot);
     });
-    let line = Style::new().font(16);
+    let line = Style::new();
     ui.text(line, ("Offset from the middle: ", offset, " px"));
 }
 

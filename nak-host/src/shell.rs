@@ -37,7 +37,8 @@ use crate::scroll::{Glide, WheelStep};
 use crate::settings::{CloseLastView, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
 use crate::view::{
-    BarReveal, FrameTimings, Guest, NO_POINTER, RenderJob, View, calculate_elapsed_us,
+    BarReveal, FrameTimings, Guest, NO_POINTER, RenderDeadlines, RenderJob, View,
+    calculate_elapsed_us,
 };
 use devtools::{
     DEVTOOLS_TABS, DevTools, DevToolsTab, ENGINE, InspectedElement, PRESENT_MODE, write_devtools,
@@ -163,7 +164,7 @@ pub struct Shell {
     wake                   : WakeProxy,
     workers                : RenderWorkers,
     held                   : Option<HeldJob>,
-    render_deadline        : Option<Duration>,
+    render_deadlines       : Option<RenderDeadlines>,
     awaits_opening_frames  : bool,
     has_adopted_job        : bool,
     deadline_wait_us       : f64,
@@ -224,7 +225,7 @@ impl Shell {
             workers: RenderWorkers::new(Arc::clone(&wake)),
             wake,
             held: None,
-            render_deadline: None,
+            render_deadlines: None,
             awaits_opening_frames: false,
             has_adopted_job: false,
             deadline_wait_us: 0.0,
@@ -253,8 +254,11 @@ impl Shell {
         Arc::clone(&self.wake)
     }
 
-    pub fn set_render_deadline(&mut self, deadline: Option<Duration>) {
-        self.render_deadline = deadline;
+    pub fn set_render_deadlines(&mut self, deadline: Option<Duration>) {
+        self.render_deadlines = deadline.map(|deadline| RenderDeadlines {
+            frame: deadline,
+            refresh: deadline,
+        });
     }
 
     /// Sets the time the Views of a frame may rasterize new glyphs for, which a Shell with no window draws with no limit.
@@ -338,10 +342,15 @@ impl Shell {
         self.refresh_utc_offset() || has_changed
     }
 
-    // @PERF Only a frame that adopted a job sets the deadline, because a frame that drew from the solve cache has almost no rest and would hand a guest with a heavy solve a deadline it misses every second frame
-    pub fn update_render_deadline(&mut self, frame_us: f64, gpu_us: f64, refresh_period: Duration) {
+    // @PERF Only a frame that adopted a job sets the deadlines, because a frame that drew from the solve cache has almost no rest and would hand a guest with a heavy solve a deadline it misses every second frame
+    pub fn update_render_deadlines(
+        &mut self,
+        frame_us: f64,
+        gpu_us: f64,
+        refresh_period: Duration,
+    ) {
         self.devtools.refresh_period = Some(refresh_period);
-        if !self.has_adopted_job || self.render_deadline.is_none() {
+        if !self.has_adopted_job || self.render_deadlines.is_none() {
             return;
         }
         let rest_us = (frame_us - self.deadline_wait_us).max(0.0) + gpu_us;
@@ -352,8 +361,11 @@ impl Shell {
             .as_nanos()
             .div_ceil(period_ns)
             .max(1) as u32;
-        let deadline = (refresh_period * refreshes).saturating_sub(needed);
-        self.render_deadline = Some(deadline.max(MIN_RENDER_DEADLINE));
+        let frame = (refresh_period * refreshes).saturating_sub(needed);
+        self.render_deadlines = Some(RenderDeadlines {
+            frame: frame.max(MIN_RENDER_DEADLINE),
+            refresh: refresh_period.saturating_sub(needed),
+        });
     }
 
     pub fn apply_loads(&mut self, window_w: u32, window_h: u32) -> bool {
@@ -587,7 +599,8 @@ impl Shell {
             // @INVARIANT Only a frame after a handler that sent an opening frame waits for opening frames, so an init past the deadline holds up no frame that other panes or input cause
             if awaits_opening_frames && self.get_view(index).is_opening() {
                 awaited[index] = true;
-                self.workers.arm_deadline(self.render_deadline);
+                self.workers
+                    .arm_deadline(self.render_deadlines.map(|deadlines| deadlines.frame));
             }
         }
         self.wait_for_view_jobs(awaited, true);
@@ -1323,7 +1336,8 @@ impl Shell {
         if let Some(job) = sent {
             self.workers.send_job(job);
             if is_awaited {
-                self.workers.arm_deadline(self.render_deadline);
+                self.workers
+                    .arm_deadline(self.render_deadlines.map(|deadlines| deadlines.frame));
             }
         }
         is_awaited
@@ -1405,10 +1419,10 @@ impl Shell {
         if job.is_hidden() {
             return self.adopt_hidden_job(tab_index, index, job);
         }
-        let deadline = self.render_deadline;
+        let deadlines = self.render_deadlines;
         let view = &mut self.tabs[tab_index].views[index];
         let title = view.get_title().into_owned();
-        view.adopt_render(job, deadline, &mut FrameTimings::default());
+        view.adopt_render(job, deadlines, &mut FrameTimings::default());
         view.request_fault_symbol(&self.load_sender, &self.wake);
         view.get_title() != title
     }
@@ -1519,11 +1533,11 @@ impl Shell {
             self.adopt_hidden_job(self.active, index, job);
             return;
         }
-        let deadline = self.render_deadline;
+        let deadlines = self.render_deadlines;
         let view = &mut self.tabs[self.active].views[index];
         let had_unsent_input = view.has_unsent_focus_input();
         let mut timings = FrameTimings::default();
-        view.adopt_render(job, deadline, &mut timings);
+        view.adopt_render(job, deadlines, &mut timings);
         self.has_adopted_job = true;
         view.request_fault_symbol(&self.load_sender, &self.wake);
         let requested_focus = self.get_view(index).get_solver().get_requested_focus();

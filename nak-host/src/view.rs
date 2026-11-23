@@ -102,6 +102,12 @@ pub struct ScrollThumb {
     pub length: i32,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct RenderDeadlines {
+    pub frame: Duration,
+    pub refresh: Duration,
+}
+
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct InputState {
@@ -1001,7 +1007,7 @@ impl View {
     pub fn adopt_render(
         &mut self,
         mut job: RenderJob,
-        deadline: Option<Duration>,
+        deadlines: Option<RenderDeadlines>,
         timings: &mut FrameTimings,
     ) {
         let is_opening = self.is_opening();
@@ -1038,14 +1044,25 @@ impl View {
         } else {
             self.avg_job_us + (cost_us - self.avg_job_us) / AVERAGED_JOBS
         };
-        let deadline_us = deadline
+        let is_animating = self.is_animating();
+        // @PERF An animating View is held to the rest of the next refresh, so a job that would push its frame past that
+        // refresh runs on a worker beside the solve. Held to the rest of two refreshes, the job stays in front of the solve
+        // and the View draws at half the rate of the screen
+        let deadline_us = deadlines
             .filter(|_| !is_opening)
+            .map(|deadlines| {
+                if is_animating {
+                    deadlines.refresh
+                } else {
+                    deadlines.frame
+                }
+            })
             .map(|deadline| deadline.as_secs_f64() * 1e6);
         // @PERF A job past the deadline keeps an animating View slow for SLOW_REDRAW_JOBS jobs under three quarters of it and any other View for one, because a guest whose slow jobs come between cheap ones loses a frame of the screen each time it crosses back
         self.slow_jobs = match deadline_us {
             None => 0,
             Some(deadline_us) if cost_us >= deadline_us => {
-                if self.is_animating() {
+                if is_animating {
                     SLOW_REDRAW_JOBS
                 } else {
                     1

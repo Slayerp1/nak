@@ -310,7 +310,7 @@ impl App {
             self.timer.mark("guest_first_frame");
             self.shell.bake_opening_glyphs(size.width, size.height);
             self.timer.mark("opening_glyphs");
-            self.shell.set_render_deadline(Some(MIN_RENDER_DEADLINE));
+            self.shell.set_render_deadlines(Some(MIN_RENDER_DEADLINE));
             self.shell.set_view_bake_budget(Some(VIEW_BAKE_BUDGET));
         }
         let startup = worker.join();
@@ -481,7 +481,7 @@ impl App {
                 let monitor = (self.window.as_ref()).and_then(|window| window.current_monitor());
                 let refresh_period = read_refresh_period(monitor.as_ref());
                 self.shell
-                    .update_render_deadline(frame_us, gpu_us, refresh_period);
+                    .update_render_deadlines(frame_us, gpu_us, refresh_period);
                 if is_redraw {
                     self.pacer
                         .mark_presented(monitor.as_ref(), refresh_period, Instant::now());

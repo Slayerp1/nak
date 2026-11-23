@@ -306,7 +306,11 @@ fn an_animating_view_stays_slow_for_its_count_of_fast_jobs_and_any_other_view_fo
                 .expect("a guest View that holds its instance hands out a job");
             job.run();
             job.cost_us = cost_us;
-            view.adopt_render(job, deadline, &mut timings);
+            let deadlines = deadline.map(|deadline| RenderDeadlines {
+                frame: deadline,
+                refresh: deadline,
+            });
+            view.adopt_render(job, deadlines, &mut timings);
             view.renders_past_deadline()
         };
         let deadline = Some(MARK_DEADLINE);
@@ -322,6 +326,41 @@ fn an_animating_view_stays_slow_for_its_count_of_fast_jobs_and_any_other_view_fo
         assert!(!adopt_job_of(1010.0, None, false));
         assert!(adopt_job_of(1010.0, deadline, false));
         assert!(!adopt_job_of(1010.0, deadline, true));
+    }
+}
+
+// Catches an animating View held to the rest of the two refreshes a waiting frame needs, which keeps its job in front of a solve that fills most of a refresh and draws the View at half the rate of the screen, and a View with no redraw that leaves the wait for a job shorter than the rest of its frame.
+#[test]
+fn an_animating_view_is_slow_past_the_rest_of_the_next_refresh_and_any_other_view_past_the_rest_of_its_frame()
+ {
+    let deadlines = Some(RenderDeadlines {
+        frame: Duration::from_micros(7_888),
+        refresh: Duration::from_micros(944),
+    });
+    let images = [
+        (counted_loop_image(1), false),
+        (
+            counted_output_loop_image(1, FRAME_OUTPUT_REQUEST_REDRAW),
+            true,
+        ),
+    ];
+    for (image, is_animating) in images {
+        let mut view = open_image(image);
+        let mut timings = FrameTimings::default();
+        view.render(FrameContext::default(), &mut timings);
+        let mut job = view
+            .dispatch_render(
+                FrameContext::default(),
+                false,
+                &SettingsState::default(),
+                &mut timings,
+            )
+            .expect("a guest View that holds its instance hands out a job");
+        job.run();
+        job.cost_us = 1_650.0;
+        view.adopt_render(job, deadlines, &mut timings);
+        assert_eq!(view.is_animating(), is_animating);
+        assert_eq!(view.renders_past_deadline(), is_animating);
     }
 }
 

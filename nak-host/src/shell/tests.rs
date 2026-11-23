@@ -3326,7 +3326,7 @@ fn a_frame_that_sends_a_job_arms_its_deadline() {
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     shell.get_view_mut(0).switch_engine();
-    shell.set_render_deadline(Some(Duration::ZERO));
+    shell.set_render_deadlines(Some(Duration::ZERO));
     shell.get_view_mut(0).input.pending_click = Some(0);
     buffers.draw(&mut shell);
     assert!(shell.workers.receive_job(true).is_none());
@@ -4330,7 +4330,7 @@ fn a_redraw_guest_past_the_deadline_sends_a_job_each_frame_with_no_wait_until_it
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     buffers.draw(&mut shell);
-    shell.set_render_deadline(Some(Duration::ZERO));
+    shell.set_render_deadlines(Some(Duration::ZERO));
     buffers.draw_past_deadline(&mut shell);
     assert!(wait_for_arrivals(&mut shell));
     for _ in 0..3 {
@@ -4340,13 +4340,13 @@ fn a_redraw_guest_past_the_deadline_sends_a_job_each_frame_with_no_wait_until_it
         let job = shell.workers.receive_job(true);
         assert!(shell.deliver_job(job.expect("a frame that waits for no job arms no deadline")));
     }
-    shell.set_render_deadline(Some(Duration::MAX));
+    shell.set_render_deadlines(Some(Duration::MAX));
     for _ in 0..SLOW_REDRAW_JOBS {
         assert!(shell.get_view(0).renders_past_deadline());
         shell.wait_for_job_out(0);
         buffers.draw(&mut shell);
     }
-    shell.set_render_deadline(None);
+    shell.set_render_deadlines(None);
     assert!(!shell.get_view(0).renders_past_deadline());
     buffers.draw(&mut shell);
     assert!(!shell.get_view(0).is_in_flight());
@@ -4365,11 +4365,11 @@ fn a_hover_that_a_scroll_brings_to_a_view_past_the_deadline_leaves_with_no_wait(
     shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(&mut shell);
     shell.get_view_mut(0).input.pending_click = Some(0);
-    shell.set_render_deadline(Some(Duration::ZERO));
+    shell.set_render_deadlines(Some(Duration::ZERO));
     buffers.draw_past_deadline(&mut shell);
     assert!(wait_for_arrivals(&mut shell));
     buffers.draw(&mut shell);
-    shell.set_render_deadline(None);
+    shell.set_render_deadlines(None);
     assert!(shell.get_view(0).renders_past_deadline());
     let view = shell.get_view_mut(0);
     view.raise_hover_wake();
@@ -4412,7 +4412,7 @@ fn an_opening_frame_never_marks_a_view_slow_and_an_engine_switch_clears_the_mark
     let files = GuestFiles::write("opening_mark", 1);
     let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
     let mut buffers = FrameBuffers::new();
-    shell.set_render_deadline(Some(Duration::ZERO));
+    shell.set_render_deadlines(Some(Duration::ZERO));
     shell.render_opening_frame(1280, 800);
     assert!(!shell.get_view(0).renders_past_deadline());
     shell.get_view_mut(0).input.pending_click = Some(0);
@@ -4470,10 +4470,10 @@ fn an_opening_frame_out_past_the_deadline_holds_up_one_frame_after_its_handler()
         &mut timings,
     );
     shell.awaits_opening_frames = true;
-    shell.set_render_deadline(Some(Duration::ZERO));
+    shell.set_render_deadlines(Some(Duration::ZERO));
     buffers.draw(&mut shell);
     assert!(shell.workers.receive_job(true).is_none());
-    shell.set_render_deadline(None);
+    shell.set_render_deadlines(None);
     buffers.draw(&mut shell);
     assert!(shell.get_view(0).is_opening());
 }
@@ -4504,15 +4504,15 @@ fn a_remote_guest_counts_as_loading_until_its_opening_frame_is_adopted_even_with
     assert_eq!(shell.get_view(0).count_elements(), 0);
 }
 
-// Catches a deadline taken from a frame that adopted no job, which hands a guest with a heavy solve the long deadline of the cheap frame between its adoptions so that it runs every second frame, a rest of the frame that leaves out the time of the GPU, a rest that fits the period with a deadline short of the end of the period, and a rest that leaves the guest less than the floor before the next refresh or runs past a whole period with a deadline that ends before a refresh the guest can reach.
+// Catches a deadline taken from a frame that adopted no job, which hands a guest with a heavy solve the long deadline of the cheap frame between its adoptions so that it runs every second frame, a rest of the frame that leaves out the time of the GPU, a rest that fits the period with a deadline short of the end of the period, a rest that leaves the guest less than the floor before the next refresh or runs past a whole period with a deadline that ends before a refresh the guest can reach, and a deadline of an animating View that reaches past the next refresh, which keeps its job in front of the solve at half the rate of the screen.
 #[test]
-fn the_deadline_comes_from_the_last_frame_that_adopted_a_job_and_ends_at_the_first_refresh_past_the_floor()
+fn the_deadlines_come_from_the_last_frame_that_adopted_a_job_and_end_at_the_first_refresh_past_the_floor_and_at_the_next_refresh()
  {
     let files = GuestFiles::write("deadline_rule", 1);
     let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
-    shell.set_render_deadline(Some(MIN_RENDER_DEADLINE));
+    shell.set_render_deadlines(Some(MIN_RENDER_DEADLINE));
     let mut finish_frame =
         |shell: &mut Shell, adopts: bool, frame_us: f64, gpu_us: f64, period_us: u64| {
             if adopts {
@@ -4523,19 +4523,29 @@ fn the_deadline_comes_from_the_last_frame_that_adopted_a_job_and_ends_at_the_fir
             buffers.draw(shell);
             shell.deadline_wait_us = 0.0;
             let refresh_period = Duration::from_micros(period_us);
-            shell.update_render_deadline(frame_us, gpu_us, refresh_period);
-            shell.render_deadline
+            shell.update_render_deadlines(frame_us, gpu_us, refresh_period);
+            shell.render_deadlines
         };
-    let micros = |us| Some(Duration::from_micros(us));
+    let deadlines = |frame_us: u64, refresh_us: u64| {
+        Some(RenderDeadlines {
+            frame: Duration::from_micros(frame_us),
+            refresh: Duration::from_micros(refresh_us),
+        })
+    };
     let with_gpu_time = finish_frame(&mut shell, true, 1_000.0, 2_000.0, 16_667);
-    assert_eq!(with_gpu_time, micros(16_667 - 3_000 - 1_000));
+    let rest_us = 16_667 - 3_000 - 1_000;
+    assert_eq!(with_gpu_time, deadlines(rest_us, rest_us));
     let adopted = finish_frame(&mut shell, true, 1_000.0, 0.0, 16_667);
-    assert_eq!(adopted, micros(16_667 - 1_000 - 1_000));
+    let rest_us = 16_667 - 1_000 - 1_000;
+    assert_eq!(adopted, deadlines(rest_us, rest_us));
     assert_eq!(finish_frame(&mut shell, false, 100.0, 0.0, 16_667), adopted);
     let next_refresh = finish_frame(&mut shell, true, 5_000.0, 0.0, 6_944);
-    assert_eq!(next_refresh, micros(2 * 6_944 - 5_000 - 1_000));
+    assert_eq!(
+        next_refresh,
+        deadlines(2 * 6_944 - 5_000 - 1_000, 6_944 - 5_000 - 1_000)
+    );
     let past_period = finish_frame(&mut shell, true, 20_000.0, 0.0, 6_944);
-    assert_eq!(past_period, micros(4 * 6_944 - 20_000 - 1_000));
+    assert_eq!(past_period, deadlines(4 * 6_944 - 20_000 - 1_000, 0));
 }
 
 // Catches a rest of the frame that keeps the time the frame waited for jobs, so a frame that waited to its deadline hands the next frame a deadline shortened by that wait.
@@ -4559,11 +4569,11 @@ fn a_frame_that_waits_to_its_deadline_leaves_the_wait_out_of_the_next_deadline()
     );
     shell.awaits_opening_frames = true;
     let [waited, frame, period] = [5_000, 6_000, 16_667].map(Duration::from_micros);
-    shell.set_render_deadline(Some(waited));
+    shell.set_render_deadlines(Some(waited));
     buffers.draw(&mut shell);
-    shell.update_render_deadline(frame.as_secs_f64() * 1e6, 0.0, period);
+    shell.update_render_deadlines(frame.as_secs_f64() * 1e6, 0.0, period);
     let whole_frame_deadline = period - frame - RENDER_DEADLINE_MARGIN;
-    assert!(shell.render_deadline > Some(whole_frame_deadline));
+    assert!(shell.render_deadlines.map(|deadlines| deadlines.frame) > Some(whole_frame_deadline));
 }
 
 // Catches a capture hint that the tab strip makes no room for, which pushes the window buttons past the right edge once the tabs

@@ -1,13 +1,14 @@
 use std::array;
 use std::borrow::Cow;
 use std::mem::offset_of;
+use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 
 use super::*;
 use crate::atlas::Atlas;
-use crate::glyphs::GLYPH_PAGES_BYTES;
-use crate::measure::measure;
+use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
+use crate::measure::{measure, measure_timed_batch};
 use crate::pipeline::filter_primitives;
 use crate::sandbox::test_support::test_header;
 use crate::scale::{CQ_PROGRESS_ONE, ZOOM_STEPS, compose_scale, rescale_device_px};
@@ -355,6 +356,53 @@ fn measure_text_lines(name: &str, is_selected: bool) {
                 .emitted_primitives as u64;
         }
         emitted
+    });
+}
+
+// 10,000 cards in a column that is a track, each with a padding and a title that follow it or, with `is_fluid` off, with the
+// same lengths at full size
+fn write_track_cards(solver: &mut LayoutSolver, is_fluid: bool) {
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().cq_track(600, 1400), |ui| {
+        let card = Style::new().col().w(200).bg(HOST_ROOT_BG);
+        let title = Style::new().text_color(HOST_TEXT_COLOR);
+        let [card, title] = match is_fluid {
+            true => [card.cq_pad(4, 8), title.cq_font_size(12, 16)],
+            false => [card.pad(8).to_ext(), title.font_size(16).to_ext()],
+        };
+        let [card, title] = [card, title].map(|style| ui.bake(style));
+        for _ in 0..10_000 {
+            ui.container(card, |ui| {
+                ui.text(title, "Card title");
+            });
+        }
+    });
+}
+
+fn measure_track_cards(is_fluid: bool, cards: &str) {
+    let mut solver = LayoutSolver::new();
+    write_track_cards(&mut solver, is_fluid);
+    let elements = solver.elements().len() as u64;
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let mut solve = |solver: &mut LayoutSolver, view_w| {
+        let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
+        let fonts = &mut DeterministicFonts::default();
+        solver.solve(viewport, 0, -1, -1, 0, None, None, fonts, &mut prims);
+    };
+    let name = format!("layout Passes 1..4, 10,000 {cards}");
+    measure(&name, "element", || {
+        for _ in 0..MEASURED_FRAMES {
+            solver.forget_solve();
+            solve(&mut solver, 1280);
+        }
+        MEASURED_FRAMES * elements
+    });
+    let name = format!("layout Passes 2..4, 10,000 {cards}, 1280 and 1279 px");
+    measure(&name, "element", || {
+        for frame in 0..MEASURED_FRAMES {
+            solve(&mut solver, 1280 - (frame % 2) as i32);
+        }
+        MEASURED_FRAMES * elements
     });
 }
 
@@ -7300,6 +7348,49 @@ fn measure_layout_solve_on_ten_thousand_fluid_cards_with_a_baked_max_w() {
                 );
             }
             MEASURED_FRAMES * elements
+        });
+    }
+}
+
+#[test]
+#[ignore]
+fn measure_layout_solve_on_ten_thousand_cards_on_a_track() {
+    measure_track_cards(true, "cards on a track");
+}
+
+#[test]
+#[ignore]
+fn measure_layout_solve_on_ten_thousand_cards_under_a_track_they_do_not_follow() {
+    measure_track_cards(false, "cards with no fluid length");
+}
+
+#[test]
+#[ignore]
+fn measure_layout_solve_of_cards_on_a_track_at_a_new_font_size() {
+    let mut solver = LayoutSolver::new();
+    write_track_cards(&mut solver, true);
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let mut solve = |solver: &mut LayoutSolver, fonts: &mut HostFonts, view_w| {
+        let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
+        let started = Instant::now();
+        solver.solve(viewport, 0, -1, -1, 0, None, None, fonts, &mut prims);
+        started.elapsed()
+    };
+    for (name, solves_at_floor) in [("a new", 1), ("a known", 2)] {
+        let name = format!("layout Passes 2..4, 10,000 cards on a track, at {name} font size");
+        measure_timed_batch(&name, "solve", 1, |samples| {
+            let solve_sample = |_| {
+                let fonts = &mut HostFonts::with_empty_system();
+                solver.forget_solve();
+                solve(&mut solver, fonts, 1400);
+                let times = [0; 2].map(|_| {
+                    let time = solve(&mut solver, fonts, 600);
+                    solve(&mut solver, fonts, 1400);
+                    time
+                });
+                times[solves_at_floor - 1]
+            };
+            (0..samples).map(solve_sample).collect()
         });
     }
 }

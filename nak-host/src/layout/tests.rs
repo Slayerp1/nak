@@ -421,6 +421,39 @@ fn measure_track_cards(is_fluid: bool, cards: &str) {
     });
 }
 
+fn measure_fluid_titles(title: &str, style_count: u16, view_ws: [i32; 2], name: &str) {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().cq_track(600, 1400), |ui| {
+        let card = ui.bake(Style::new().col().w(200).bg(HOST_ROOT_BG).cq_pad(4, 8));
+        let title_style = |step| {
+            Style::new()
+                .text_color(HOST_TEXT_COLOR)
+                .cq_font_size(12 + step, 16 + step)
+                .cq_linear()
+        };
+        let titles: Vec<Style> = (0..style_count)
+            .map(|step| ui.bake(title_style(step)))
+            .collect();
+        for index in 0..10_000 {
+            ui.container(card, |ui| {
+                ui.text(titles[index % titles.len()], title);
+            });
+        }
+    });
+    let elements = solver.elements().len() as u64;
+    let fonts = &mut HostFonts::with_empty_system();
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let name = format!("layout Passes 2..4, 10,000 cards on a track, {name}");
+    measure(&name, "element", || {
+        for frame in 0..MEASURED_FRAMES {
+            let viewport = ClipRect::from_viewport(0, 0, view_ws[frame as usize % 2], 800);
+            solver.solve(viewport, 0, -1, -1, 0, None, None, fonts, &mut prims);
+        }
+        MEASURED_FRAMES * elements
+    });
+}
+
 fn measure_card_board(board: Style, cards: &str) {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
@@ -7526,6 +7559,35 @@ fn measure_layout_solve_of_cards_on_a_track_at_a_new_font_size() {
             (0..samples).map(solve_sample).collect()
         });
     }
+}
+
+#[test]
+#[ignore]
+fn measure_layout_solve_of_cards_on_a_track_between_two_whole_font_sizes() {
+    for (script, title) in [("ASCII", "Card title"), ("Greek", "Τίτλος κάρτας")] {
+        let name = format!("1 style, {script}, whole sizes");
+        measure_fluid_titles(title, 1, [1000, 1200], &name);
+        let name = format!("1 style, {script}, between whole sizes");
+        measure_fluid_titles(title, 1, [1032, 1232], &name);
+    }
+}
+
+#[test]
+#[ignore]
+fn measure_layout_solve_of_cards_on_a_track_in_many_font_sizes() {
+    measure_fluid_titles("Card title", 9, [1000, 1200], "9 styles, whole sizes");
+    measure_fluid_titles(
+        "Card title",
+        8,
+        [1032, 1232],
+        "8 styles, between whole sizes",
+    );
+    measure_fluid_titles(
+        "Card title",
+        9,
+        [1032, 1232],
+        "9 styles, between whole sizes",
+    );
 }
 
 #[test]

@@ -71,6 +71,7 @@ const BLOCK_COUNT: usize = (char::MAX as usize >> BLOCK_SHIFT) + 1;
 const CACHED_BLOCK_END: u32 = 0x1_0000 >> BLOCK_SHIFT;
 const KEPT_SIZES: u16 = 256;
 const KEPT_BLOCKS: u32 = 8192;
+const FRACTIONAL_SIZES: usize = 8;
 const UNRESOLVED: i32 = -1;
 const UNRESOLVED_SLOT: u8 = 0;
 const NO_FONT_SLOT: u8 = u8::MAX;
@@ -174,11 +175,14 @@ impl Default for HostFonts {
 pub(crate) type SystemQuery = Box<dyn FnMut(u32, FaceStyle) -> Option<SystemFont>>;
 
 /// The advances and the line metrics of every face and font size, each measured on its first use.
+#[rustfmt::skip]
 pub struct TextMetrics {
-    sizes: Vec<Option<Box<AdvanceTable>>>,
-    kept_sizes: u16,
-    kept_blocks: Rc<Cell<u32>>,
-    fallback: Rc<RefCell<FallbackState>>,
+    sizes                : Vec<Option<Box<AdvanceTable>>>,
+    kept_sizes           : u16,
+    kept_blocks          : Rc<Cell<u32>>,
+    fractional_sizes     : Vec<AdvanceTable>,
+    next_fractional_size : usize,
+    fallback             : Rc<RefCell<FallbackState>>,
 }
 
 impl TextMetrics {
@@ -187,6 +191,8 @@ impl TextMetrics {
             sizes: (0..SIZE_COUNT).map(|_| None).collect(),
             kept_sizes: 0,
             kept_blocks: Rc::new(Cell::new(0)),
+            fractional_sizes: Vec::with_capacity(FRACTIONAL_SIZES),
+            next_fractional_size: 0,
             fallback,
         }
     }
@@ -203,8 +209,27 @@ impl FontMetrics for TextMetrics {
         }
         let (fallback, kept_blocks) = (&self.fallback, &self.kept_blocks);
         self.sizes[index].get_or_insert_with(|| {
-            AdvanceTable::new(font_size, Rc::clone(fallback), Rc::clone(kept_blocks))
+            let px_26_6 = u32::from(font_size & FONT_PX_MASK) * UNITS_PER_PX_26_6 as u32;
+            let kept_blocks = Some(Rc::clone(kept_blocks));
+            Box::new(AdvanceTable::new(
+                font_size,
+                px_26_6,
+                Rc::clone(fallback),
+                kept_blocks,
+            ))
         })
+    }
+
+    // @SECURITY A size between two whole pixels keeps no block and takes one of `FRACTIONAL_SIZES` tables in turn, so a
+    // drag through hundreds of sizes adds no size and no block to the limits of the metrics
+    #[inline]
+    fn find_fractional_size(&mut self, font_size: u16, px_26_6: u32) -> &mut AdvanceTable {
+        let found = (self.fractional_sizes.iter())
+            .position(|size| size.font_size == font_size && size.px_26_6 == px_26_6);
+        match found {
+            Some(at) => &mut self.fractional_sizes[at],
+            None => self.measure_fractional_size(font_size, px_26_6),
+        }
     }
 }
 
@@ -223,6 +248,20 @@ impl TextMetrics {
         self.kept_sizes = 0;
         self.kept_blocks.set(0);
     }
+
+    #[cold]
+    #[inline(never)]
+    fn measure_fractional_size(&mut self, font_size: u16, px_26_6: u32) -> &mut AdvanceTable {
+        let size = AdvanceTable::new(font_size, px_26_6, Rc::clone(&self.fallback), None);
+        let at = self.next_fractional_size;
+        self.next_fractional_size = (at + 1) % FRACTIONAL_SIZES;
+        if at == self.fractional_sizes.len() {
+            self.fractional_sizes.push(size);
+        } else {
+            self.fractional_sizes[at] = size;
+        }
+        &mut self.fractional_sizes[at]
+    }
 }
 
 /// The `26.6` advances of one face and font size, the ASCII ones measured with the table and the blocks of 128 codepoints
@@ -231,7 +270,7 @@ impl TextMetrics {
 pub struct AdvanceTable {
     ascii         : [i32; BLOCK_CODEPOINTS],
     blocks        : Vec<Option<Box<[i32; BLOCK_CODEPOINTS]>>>,
-    kept_blocks   : Rc<Cell<u32>>,
+    kept_blocks   : Option<Rc<Cell<u32>>>,
     scale         : Fixed,
     notdef        : i32,
     ascent        : i32,
@@ -239,6 +278,7 @@ pub struct AdvanceTable {
     underline     : LineDecoration,
     strikethrough : LineDecoration,
     font_size     : u16,
+    px_26_6       : u32,
     fallback      : Rc<RefCell<FallbackState>>,
 }
 
@@ -278,18 +318,20 @@ impl SizeMetrics for AdvanceTable {
 }
 
 impl AdvanceTable {
+    // A table with no count of kept blocks keeps no block and measures every advance past ASCII on its use
     #[cold]
     #[inline(never)]
     fn new(
         font_size: u16,
+        px_26_6: u32,
         fallback: Rc<RefCell<FallbackState>>,
-        kept_blocks: Rc<Cell<u32>>,
-    ) -> Box<Self> {
+        kept_blocks: Option<Rc<Cell<u32>>>,
+    ) -> Self {
         let face = read_face(font_size);
-        let px = i32::from(font_size & FONT_PX_MASK);
-        let line = face.font.metrics(Size::new(px as f32), &face.location);
+        let px = px_26_6 as f32 / UNITS_PER_PX_26_6 as f32;
+        let line = face.font.metrics(Size::new(px), &face.location);
         let units_per_em = Fixed::from_bits(i32::from(line.units_per_em));
-        let scale = Fixed::from_bits(px * UNITS_PER_PX_26_6) / units_per_em;
+        let scale = Fixed::from_bits(px_26_6 as i32) / units_per_em;
         let notdef_units = (face.font.glyph_metrics(Size::unscaled(), &face.location))
             .advance_width(GlyphId::NOTDEF)
             .unwrap_or_default();
@@ -298,7 +340,7 @@ impl AdvanceTable {
             Some(units) => array::from_fn(|index| scale_advance(scale, units[index])),
             None => [notdef; BLOCK_CODEPOINTS],
         };
-        Box::new(Self {
+        Self {
             ascii,
             blocks: Vec::new(),
             kept_blocks,
@@ -309,8 +351,9 @@ impl AdvanceTable {
             underline: round_underline(line.underline),
             strikethrough: round_decoration(line.strikeout),
             font_size,
+            px_26_6,
             fallback,
-        })
+        }
     }
 
     // A codepoint the face lacks asks the system here, and the block is written again with every codepoint resolved so far,
@@ -330,15 +373,19 @@ impl AdvanceTable {
         let measure =
             |index| calculate_advance(self.scale, self.notdef, face_units, fallback_block, index);
         let block = block as usize;
-        if block >= CACHED_BLOCK_END as usize {
+        let Some(kept_blocks) = self
+            .kept_blocks
+            .as_ref()
+            .filter(|_| block < CACHED_BLOCK_END as usize)
+        else {
             return measure(index);
-        }
+        };
         if self.blocks.get(block).is_none_or(Option::is_none) {
-            if self.kept_blocks.get() >= KEPT_BLOCKS {
-                self.kept_blocks.set(KEPT_BLOCKS + 1);
+            if kept_blocks.get() >= KEPT_BLOCKS {
+                kept_blocks.set(KEPT_BLOCKS + 1);
                 return measure(index);
             }
-            self.kept_blocks.set(self.kept_blocks.get() + 1);
+            kept_blocks.set(kept_blocks.get() + 1);
         }
         let advances = Box::new(array::from_fn(measure));
         if self.blocks.len() <= block {

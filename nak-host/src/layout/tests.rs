@@ -71,19 +71,24 @@ pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
 pub(crate) type DeterministicFonts = Fonts<DeterministicAtlas, DeterministicAtlas>;
 
 /// Metrics and glyphs that follow the font size and are the same for every character, so a test computes its numbers
-/// by hand. As `FontMetrics` it is its own size, set by the last `find_size`.
-#[derive(Clone, Debug, Default)]
+/// by hand. As `FontMetrics` it is its own size, set by the last `find_size` or `find_fractional_size`.
+#[derive(Clone, Debug)]
 pub(crate) struct DeterministicAtlas {
-    font_size: u16,
+    px_26_6: i32,
 }
 
 impl DeterministicAtlas {
     pub(crate) const fn at(font_size: u16) -> Self {
-        Self { font_size }
+        let px = if font_size == 0 { 1 } else { font_size };
+        Self {
+            px_26_6: px as i32 * 64,
+        }
     }
+}
 
-    fn calculate_px(&self) -> i32 {
-        i32::from(self.font_size.max(1))
+impl Default for DeterministicAtlas {
+    fn default() -> Self {
+        Self::at(0)
     }
 }
 
@@ -91,35 +96,40 @@ impl FontMetrics for DeterministicAtlas {
     type Size = Self;
 
     fn find_size(&mut self, font_size: u16) -> &mut Self {
-        self.font_size = font_size & FONT_PX_MASK;
+        *self = Self::at(font_size & FONT_PX_MASK);
+        self
+    }
+
+    fn find_fractional_size(&mut self, _font_size: u16, px_26_6: u32) -> &mut Self {
+        self.px_26_6 = px_26_6 as i32;
         self
     }
 }
 
 impl SizeMetrics for DeterministicAtlas {
     fn measure_advance_26_6(&mut self, _ch: char) -> i32 {
-        self.calculate_px() * 38
+        (self.px_26_6 * 38) >> 6
     }
 
     fn ascent(&self) -> i32 {
-        (self.calculate_px() * 4) / 5
+        (self.px_26_6 * 4) / (5 * 64)
     }
 
     fn line_height(&self) -> i32 {
-        (self.calculate_px() * 5 + 3) / 4
+        (self.px_26_6 * 5 + 3 * 64) / (4 * 64)
     }
 
     fn underline(&self) -> LineDecoration {
         LineDecoration {
-            top: self.calculate_px() / 10 + 1,
-            thickness: self.calculate_px() / 16 + 1,
+            top: self.px_26_6 / (10 * 64) + 1,
+            thickness: self.px_26_6 / (16 * 64) + 1,
         }
     }
 
     fn strikethrough(&self) -> LineDecoration {
         LineDecoration {
-            top: -(self.calculate_px() * 3) / 10,
-            thickness: self.calculate_px() / 16 + 1,
+            top: -(self.px_26_6 * 3) / (10 * 64),
+            thickness: self.px_26_6 / (16 * 64) + 1,
         }
     }
 }
@@ -163,6 +173,11 @@ impl FontMetrics for CountingAtlas {
 
     fn find_size(&mut self, font_size: u16) -> &mut Self {
         self.atlas.find_size(font_size);
+        self
+    }
+
+    fn find_fractional_size(&mut self, font_size: u16, px_26_6: u32) -> &mut Self {
+        self.atlas.find_fractional_size(font_size, px_26_6);
         self
     }
 }
@@ -6588,7 +6603,9 @@ fn each_length_runs_from_its_floor_to_its_full_size_at_every_scale_and_a_length_
             let lerp = |floor: u16, full: u16| {
                 calculate_cq_length(floor.into(), full.into(), progress) as u16
             };
-            let font_px = |elem: UiElement| elem.font_size & FONT_PX_MASK;
+            let font_px = |elem: UiElement| u32::from(elem.font_size & FONT_PX_MASK);
+            let font_px_26_6 =
+                calculate_cq_length_26_6(font_px(floor_elem), font_px(full_elem), progress);
             let expected = match track_w {
                 50 => floor_elem,
                 1000 => full_elem,
@@ -6599,7 +6616,7 @@ fn each_length_runs_from_its_floor_to_its_full_size_at_every_scale_and_a_length_
                         lerp(floor_elem.padding[side], full_elem.padding[side])
                     }),
                     gap: lerp(floor_elem.gap, full_elem.gap),
-                    font_size: FONT_BOLD | lerp(font_px(floor_elem), font_px(full_elem)),
+                    font_size: FONT_BOLD | ((font_px_26_6 + 32) >> 6) as u16,
                     corner_radius: lerp(floor_elem.corner_radius, full_elem.corner_radius),
                     shadow_blur: lerp(floor_elem.shadow_blur.into(), full_elem.shadow_blur.into())
                         as u8,
@@ -6708,6 +6725,119 @@ fn a_text_in_a_row_of_a_card_follows_the_track_of_the_card() {
     assert_eq!(solver.elements()[3].font_size, 15);
     let [row, text] = [2, 3].map(|index| solver.get_node_rect(index).w);
     assert_eq!([row, text], [48, 36]);
+}
+
+// Catches a font that follows its track in whole pixels, whose text keeps the width of the whole size below it until the
+// next whole size widens it at once.
+#[test]
+fn a_text_between_two_whole_font_sizes_measures_between_their_widths() {
+    let solve_text_w = |text: Style<Ext>| {
+        let mut solver = LayoutSolver::new();
+        capture_host_frame(&mut solver, |ui| {
+            ui.container(Style::new().col(), |ui| {
+                ui.container(CQ_TRACK.w(153), |ui| {
+                    ui.container(Style::new().row(), |ui| {
+                        ui.text(text, "abcdefghij");
+                    });
+                });
+            });
+        });
+        solve_at(&mut solver, 400, 0);
+        solver.get_node_rect(3).w
+    };
+    let [below, above] = [20, 21].map(|px| solve_text_w(Style::new().font_size(px).to_ext()));
+    let between = solve_text_w(Style::new().cq_font_size(16, 32).cq_linear());
+    assert!(
+        below < between && between < above,
+        "{below} {between} {above}"
+    );
+}
+
+// Catches a wrapping text whose font follows its track in whole pixels, which at each new whole size widens every line at
+// once and takes a word to a new line while its box grows by one pixel.
+#[test]
+fn a_wrapping_text_on_a_track_never_gains_a_line_as_its_track_grows() {
+    let text = "a ".repeat(200);
+    let fluid = Style::new()
+        .wrap()
+        .expand_w()
+        .cq_font_size(8, 12)
+        .cq_linear();
+    let mut last_lines = i32::MAX;
+    for track_w in CQ_FLOOR..=CQ_CEIL {
+        let mut solver = LayoutSolver::new();
+        capture_host_frame(&mut solver, |ui| {
+            ui.container(Style::new().col(), |ui| {
+                ui.container(CQ_TRACK.w(track_w), |ui| {
+                    ui.text(fluid, text.as_str());
+                });
+            });
+        });
+        solve_at(&mut solver, 400, 0);
+        let font_size = solver.elements()[2].font_size;
+        let mut metrics = DeterministicAtlas::default();
+        let line_h = solver
+            .find_text_size(2, font_size, &mut metrics)
+            .line_height();
+        let lines = solver.get_node_rect(2).h / line_h;
+        assert!(lines <= last_lines, "{track_w} {lines} {last_lines}");
+        last_lines = lines;
+    }
+}
+
+// Catches a text between two whole font sizes whose glyphs come from the whole size below it, which draws them up to a
+// pixel smaller than the nearest whole size.
+#[test]
+fn a_text_between_two_whole_font_sizes_draws_the_glyphs_of_the_nearest_whole_size() {
+    struct GlyphSizes(Vec<u16>);
+    impl GlyphBitmaps for GlyphSizes {
+        fn find_glyph(&mut self, ch: char, font_size: u16, phase: u8) -> Option<GlyphBitmap> {
+            self.0.push(font_size & FONT_PX_MASK);
+            DeterministicAtlas::default().find_glyph(ch, font_size, phase)
+        }
+    }
+    let fluid = Style::new().text_color(HOST_TEXT_COLOR);
+    let fluid = fluid.cq_font_size(16, 32).cq_linear();
+    for (track_w, px) in [(153, 20), (160, 21)] {
+        let mut solver = LayoutSolver::new();
+        capture_host_frame(&mut solver, |ui| {
+            ui.container(Style::new().col(), |ui| {
+                ui.container(CQ_TRACK.w(track_w), |ui| {
+                    ui.text(fluid, "abc");
+                });
+            });
+        });
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let mut fonts = Fonts {
+            metrics: DeterministicAtlas::default(),
+            glyphs: GlyphSizes(Vec::new()),
+        };
+        let viewport = ClipRect::from_viewport(0, 0, 400, 300);
+        solver.solve(viewport, 0, -1, -1, 0, None, None, &mut fonts, &mut prims);
+        assert_eq!(fonts.glyphs.0, [px; 3], "{track_w}");
+    }
+}
+
+// Catches a hit test that measures a text between two whole font sizes at a whole size, which finds the letter after the
+// one under the pointer at the size below and the letter before it at the size above.
+#[test]
+fn a_click_in_a_letter_of_a_text_between_two_whole_font_sizes_finds_that_letter() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        ui.container(Style::new().col(), |ui| {
+            ui.container(CQ_TRACK.w(160), |ui| {
+                ui.text(Style::new().cq_font_size(16, 32).cq_linear(), "abcdefghij");
+            });
+        });
+    });
+    solve_at(&mut solver, 400, 0);
+    let rect = solver.get_node_rect(2);
+    let hit = |x: i32| {
+        let mut metrics = DeterministicAtlas::default();
+        let hit = solver.hit_test_text_pos(rect.x + x, rect.y + 4, false, true, &mut metrics);
+        hit.map(|hit| hit.pos.byte_offset)
+    };
+    assert_eq!([108, 112].map(hit), [Some(8), Some(9)]);
 }
 
 // Catches a node that reads a track past the nearest one, a search that ignores the name of `cq_of` and stops at the inner

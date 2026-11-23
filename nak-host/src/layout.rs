@@ -13,8 +13,9 @@ use std::collections::HashSet;
 
 use crate::sandbox::{AppendError, ElementCheck, ElementVisitor, ElementsRead, GuestArena};
 use crate::scale::{
-    calculate_cq_length, calculate_cq_progress, resolve_scale_permille, scale_element,
-    to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size,
+    calculate_cq_length, calculate_cq_length_26_6, calculate_cq_progress, resolve_scale_permille,
+    scale_element, to_device_font_size, to_device_px, to_device_size, to_logical_offset,
+    to_logical_size,
 };
 use bytemuck::{Pod, Zeroable};
 use nak_abi::{
@@ -285,6 +286,7 @@ pub trait SizeMetrics {
 pub trait FontMetrics {
     type Size: SizeMetrics;
     fn find_size(&mut self, font_size: u16) -> &mut Self::Size;
+    fn find_fractional_size(&mut self, font_size: u16, px_26_6: u32) -> &mut Self::Size;
 }
 
 /// The glyph bitmaps Pass 4 draws, rasterized into the atlas on first use. A glyph that finds no room in the atlas in
@@ -534,8 +536,9 @@ pub struct CacheAlignedElement(pub UiElement);
 /// pixels of its scale, and away from `DEFAULT_SCALE_PERMILLE` `logical_elements` and `logical_ext_words` hold them as the
 /// guest wrote them. The elements of `device_px_elements`, in the order the host sink wrote them, keep at every scale the
 /// device pixels it wrote, and a frame of a guest has none. While `holds_cq_lengths` is set, the element of each of
-/// `cq_nodes` holds the lengths of its last progress and the node holds them at their full size. While `awaits_cq_nodes`
-/// is set, a record of the frame holds a lengths block and the next Pass 1 collects `cq_nodes`.
+/// `cq_nodes` holds the lengths of its last progress and the node holds them at their full size, and `cq_font_px_26_6`
+/// holds for each element the `26.6` size of a font between two whole pixels, or 0. While `awaits_cq_nodes` is set, a
+/// record of the frame holds a lengths block and the next Pass 1 collects `cq_nodes`.
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct CapturedFrame {
@@ -558,6 +561,7 @@ pub struct CapturedFrame {
     requested_focus    : u64,
     aligns_baselines   : bool,
     cq_nodes           : Vec<CqNode>,
+    cq_font_px_26_6    : Vec<u32>,
     holds_cq_lengths   : bool,
     awaits_cq_nodes    : bool,
 }
@@ -1422,10 +1426,20 @@ impl LayoutSolver {
             } else {
                 self.measure_widths::<true>(viewport_w, &mut fonts.metrics);
             }
-            if self.frame.aligns_baselines {
-                self.measure_heights::<true>(viewport_h, scale_permille, &mut fonts.metrics);
-            } else {
-                self.measure_heights::<false>(viewport_h, scale_permille, &mut fonts.metrics);
+            let metrics = &mut fonts.metrics;
+            match (self.frame.aligns_baselines, self.frame.cq_nodes.is_empty()) {
+                (false, true) => {
+                    self.measure_heights::<false, false>(viewport_h, scale_permille, metrics)
+                }
+                (false, false) => {
+                    self.measure_heights::<false, true>(viewport_h, scale_permille, metrics)
+                }
+                (true, true) => {
+                    self.measure_heights::<true, false>(viewport_h, scale_permille, metrics)
+                }
+                (true, false) => {
+                    self.measure_heights::<true, true>(viewport_h, scale_permille, metrics)
+                }
             }
             self.measure_key = Some(measure_key);
             self.place_key = None;
@@ -1691,7 +1705,7 @@ impl LayoutSolver {
             return None;
         }
         let text = self.get_element_text(field.index);
-        let size = metrics.find_size(resolve_font_size(elem.font_size));
+        let size = self.find_text_size(field.index, elem.font_size, metrics);
         let lines = &self.field_lines;
         let caret_line = lines.iter().rposition(|line| line.start <= caret)?;
         let line = lines.get(caret_line.checked_add_signed(step)?)?;
@@ -2367,8 +2381,16 @@ impl LayoutSolver {
             let node = CqNode { progress, ..node };
             self.frame.cq_nodes[*cursor] = node;
             *cursor += 1;
-            node.calculate_lengths()
+            let font_px_26_6 = node.calculate_font_px_26_6();
+            node.calculate_lengths(font_px_26_6)
                 .write_into(&mut self.frame.elements[index].0);
+            if let Some(fractional_px) = self.frame.cq_font_px_26_6.get_mut(index) {
+                *fractional_px = if font_px_26_6.is_multiple_of(64) {
+                    0
+                } else {
+                    font_px_26_6
+                };
+            }
             let elem = self.frame.elements()[index];
             let flags = elem.layout_flags;
             if (node.flags & CQ_WIDTH_FLAGS) == 0 || (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
@@ -2393,7 +2415,7 @@ impl LayoutSolver {
             let text_w = if is_pixels(flags) {
                 to_device_size(elem.bg_color & 0xFFFF, scale_permille).into()
             } else if has_text && !fills_width {
-                let size = metrics.find_size(resolve_font_size(elem.font_size));
+                let size = self.find_text_size(index, elem.font_size, metrics);
                 i64::from(measure_unwrapped_text(size, self.get_element_text(index), true).w)
             } else {
                 0
@@ -2444,8 +2466,10 @@ impl LayoutSolver {
 
     // @PERF A frame with no row on the baseline runs a loop with no test of the cross alignment. One test per element at
     // the top of the loop made the solve of the dashboard 3 % slower, and one in each branch of the rows 2 %
+    // @PERF A frame with no element that follows a track measures its text with no test of a font between two whole
+    // pixels. The test made the solve of 10,000 cards with a wrapping text 14 % slower
     #[inline(never)]
-    fn measure_heights<const ALIGNS_BASELINES: bool>(
+    fn measure_heights<const ALIGNS_BASELINES: bool, const HAS_CQ: bool>(
         &mut self,
         viewport_h: i64,
         scale_permille: u16,
@@ -2495,7 +2519,11 @@ impl LayoutSolver {
                 let text_h = if is_pixels(flags) {
                     to_device_size(elem.bg_color >> 16, scale_permille).into()
                 } else if elem.text_len > 0 || is_text_input(flags) {
-                    let size = metrics.find_size(resolve_font_size(elem.font_size));
+                    let size = if HAS_CQ {
+                        self.find_text_size(i, elem.font_size, metrics)
+                    } else {
+                        metrics.find_size(resolve_font_size(elem.font_size))
+                    };
                     let lines = if (flags & LAYOUT_TEXT_WRAP) != 0 {
                         count_text_lines(self.get_element_text(i), size, Some(inner_w))
                     } else {
@@ -2849,7 +2877,7 @@ impl LayoutSolver {
             if (elem.text_len > 0 || is_text_input(flags)) && !is_pixels(flags) {
                 let node = &self.scratch[index];
                 let [inner_w, inner_h] = [node.inner_w, node.inner_h].map(i64::from);
-                let size = metrics.find_size(resolve_font_size(elem.font_size));
+                let size = self.find_text_size(index, elem.font_size, metrics);
                 let text = self.get_element_text(index);
                 let text_top = calculate_text_top(text, size, flags, inner_w, inner_h);
                 return Some(top + text_top + i64::from(size.ascent()));
@@ -3263,7 +3291,10 @@ impl LayoutSolver {
         }
         nodes.sort_unstable_by_key(|node| (node.parent, node.index));
         let moves_widths = nodes.iter().any(|node| (node.flags & CQ_WIDTH_FLAGS) != 0);
+        let element_count = elements.len();
         self.frame.cq_nodes = nodes;
+        self.frame.cq_font_px_26_6.clear();
+        self.frame.cq_font_px_26_6.resize(element_count, 0);
         if moves_widths {
             self.measure_min_widths();
         }
@@ -4005,7 +4036,7 @@ impl LayoutSolver {
         let [inner_w, inner_h] = [scratch.inner_w, scratch.inner_h].map(i64::from);
         let mut lines = mem::take(&mut self.field_lines);
         let text = self.get_element_text(index);
-        let size = metrics.find_size(resolve_font_size(elem.font_size));
+        let size = self.find_text_size(index, elem.font_size, metrics);
         let caret = text.floor_char_boundary(focus.caret);
         let mut solved = SolvedField {
             index,
@@ -4045,6 +4076,25 @@ impl LayoutSolver {
         solved
     }
 
+    fn find_text_size<'m, M: FontMetrics>(
+        &self,
+        index: usize,
+        font_size: u16,
+        metrics: &'m mut M,
+    ) -> &'m mut M::Size {
+        let font_size = resolve_font_size(font_size);
+        let px_26_6 = if self.frame.holds_cq_lengths {
+            self.frame.cq_font_px_26_6.get(index).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        if px_26_6 == 0 {
+            metrics.find_size(font_size)
+        } else {
+            metrics.find_fractional_size(font_size, px_26_6)
+        }
+    }
+
     fn for_each_visible_element_line<M: FontMetrics>(
         &self,
         index: usize,
@@ -4059,7 +4109,7 @@ impl LayoutSolver {
             return;
         }
         let font_size = resolve_font_size(elem.font_size);
-        let size = metrics.find_size(font_size);
+        let size = self.find_text_size(index, elem.font_size, metrics);
         let line_h = i64::from(size.line_height());
         let ascent = i64::from(size.ascent());
         let inner_w = i64::from(scratch.inner_w);
@@ -4458,23 +4508,29 @@ impl CqNode {
         }
     }
 
-    // The font keeps the bits of its face and its lines, and a font of 0 at full size moves from the default size
-    fn calculate_lengths(&self) -> CqLengths {
+    // The font keeps the bits of its face and its lines, takes the whole size nearest to its `26.6` size, and a font of 0
+    // at full size moves from the default size
+    fn calculate_lengths(&self, font_px_26_6: u32) -> CqLengths {
         let lerp = |floor: u16, full: u16| {
             calculate_cq_length(floor.into(), full.into(), self.progress) as u16
         };
-        let font_px = |font_size: u16| resolve_font_size(font_size) & FONT_PX_MASK;
         let [floor, full] = [self.floor, self.full];
+        let font_px = (font_px_26_6 + 32) >> 6;
         CqLengths {
             width: lerp(floor.width, full.width),
             height: lerp(floor.height, full.height),
             padding: [0, 1, 2, 3].map(|side| lerp(floor.padding[side], full.padding[side])),
             gap: lerp(floor.gap, full.gap),
-            font_size: (full.font_size & !FONT_PX_MASK)
-                | lerp(font_px(floor.font_size), font_px(full.font_size)),
+            font_size: (full.font_size & !FONT_PX_MASK) | font_px as u16,
             corner_radius: lerp(floor.corner_radius, full.corner_radius),
             shadow_blur: lerp(floor.shadow_blur.into(), full.shadow_blur.into()) as u8,
         }
+    }
+
+    fn calculate_font_px_26_6(&self) -> u32 {
+        let font_px = |font_size: u16| u32::from(resolve_font_size(font_size) & FONT_PX_MASK);
+        let [floor, full] = [self.floor.font_size, self.full.font_size].map(font_px);
+        calculate_cq_length_26_6(floor, full, self.progress)
     }
 }
 

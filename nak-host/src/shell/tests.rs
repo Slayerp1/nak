@@ -15,7 +15,7 @@ use crate::data_dir::tests::TempDir;
 use crate::fetch::{FetchedBody, LoadError, LoadTimings};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::HostEnvironment;
-use crate::layout::{NodeRect, TEXT_INPUT_LEAF, measure_text_width};
+use crate::layout::{LayoutSolver, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width};
 use crate::measure::measure;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::RING_SLOT_BYTES;
@@ -35,9 +35,10 @@ use nak_abi::{
     CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED,
     FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
     FRAME_OUTPUT_WANTS_CAPTURE, HID_KEY_A, HID_KEY_ARROW_UP, HID_KEY_ESCAPE, HID_KEY_SPACE,
-    HID_KEY_W, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_WIDTH_PERMILLE, POINTER_ACTION_DOWN,
-    POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
+    HID_KEY_W, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_WIDTH_PERMILLE,
+    LEAF_KIND_MASK, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY,
+    POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement,
+    WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
 };
 use nak_ui::{TAB_FONT_SIZE, Theme};
 use winit::event::MouseButton;
@@ -640,11 +641,18 @@ fn ctrl_a_selects_the_whole_page_without_its_button_labels_and_stays_inside_an_e
     shell.select_all_text();
     assert!(shell.shell_selection.is_none());
     let copied = shell.collect_text_to_copy().unwrap();
-    assert!(
-        copied.starts_with("Showcase") && copied.ends_with("Picture"),
-        "{copied}"
-    );
-    assert!(!copied.contains("Open Modal"), "{copied}");
+    let texts = collect_selectable_texts(shell.get_view(0).get_solver());
+    assert!(texts.len() > 1);
+    let mut rest = copied.as_str();
+    let mut between = String::new();
+    for text in &texts {
+        let at = rest.find(text.as_str());
+        let at = at.unwrap_or_else(|| panic!("{text:?} is missing from {rest:?}"));
+        between.push_str(&rest[..at]);
+        rest = &rest[at + text.len()..];
+    }
+    between.push_str(rest);
+    assert!(between.trim().is_empty(), "{between:?}");
 
     shell.apply_shell_action(item_id(ADDRESS_ID_NAME, 0), 1280, 800);
     shell.get_address_edit_mut().unwrap().place_caret(0, false);
@@ -4255,7 +4263,11 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     let view = shell.get_view_mut(0);
-    view.scroll_by(-1_000_000);
+    let solver = view.get_solver();
+    let is_picture = |element: &UiElement| element.layout_flags & LEAF_KIND_MASK == PIXELS_LEAF;
+    let picture = solver.elements().iter().position(is_picture).unwrap();
+    let [picture, pane] = [picture, 0].map(|index| solver.get_node_rect(index));
+    view.scroll_by(pane.y + pane.h - picture.y - picture.h);
     assert!(view.scroll_by(HOVER_SCROLL_PX));
     buffers.draw(&mut shell);
     let ([x, y], below) = find_point_a_scroll_moves_onto_another_element(shell.get_view(0));
@@ -5614,6 +5626,24 @@ fn wait_for_arrivals(shell: &mut Shell) -> bool {
         thread::yield_now();
     }
     false
+}
+
+// The texts a selection of the whole page holds, in the order of the page. A text takes no selection inside an element
+// with `no_select` or inside a text input
+fn collect_selectable_texts(solver: &LayoutSolver) -> Vec<String> {
+    let elements = solver.elements();
+    let mut skips = vec![false; elements.len()];
+    let mut texts = Vec::new();
+    for (index, element) in elements.iter().enumerate() {
+        let flags = element.layout_flags;
+        let leaf = flags & LEAF_KIND_MASK;
+        let in_skipped = skips.get(element.parent_idx as usize) == Some(&true);
+        skips[index] = in_skipped || (flags & LAYOUT_NO_SELECT) != 0 || leaf == TEXT_INPUT_LEAF;
+        if !skips[index] && leaf != PIXELS_LEAF && element.text_len > 0 {
+            texts.push(solver.get_element_text(index).to_owned());
+        }
+    }
+    texts
 }
 
 fn find_point_a_scroll_moves_onto_another_element(view: &View) -> ([i32; 2], u64) {

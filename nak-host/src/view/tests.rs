@@ -702,13 +702,12 @@ fn idle_frames_with_visible_pixels_point_into_the_atlas_slot_they_are_given() {
     let wide = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), CACHE_VIEW_H.into());
     view.render(viewport, &mut FrameTimings::default());
     view.solve(wide, NO_POINTER[0], NO_POINTER[1], &mut fonts, &mut []);
-    view.scroll_by(-1_000_000);
-    let element = view
-        .solver
-        .elements()
-        .iter()
-        .find(|element| element.layout_flags & LEAF_KIND_MASK == PIXELS_LEAF)
-        .unwrap();
+    let elements = view.solver.elements();
+    let is_picture = |element: &UiElement| element.layout_flags & LEAF_KIND_MASK == PIXELS_LEAF;
+    let picture = elements.iter().position(is_picture).unwrap();
+    let element = elements[picture];
+    let picture_y = view.solver.get_node_rect(picture).y;
+    view.scroll_by(-picture_y);
     let frame_bytes_used = view.solver.get_frame_bytes_used();
     let arena = view.get_guest_instance().view();
     let pixels = arena

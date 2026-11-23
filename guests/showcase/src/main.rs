@@ -197,7 +197,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
             if section == CANVAS_SECTION {
                 write_canvas(ui, frame, app);
             }
-            if section == FLUID {
+            if is_shown(section, FLUID) {
                 write_fluid(ui);
             }
         });

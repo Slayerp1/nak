@@ -537,38 +537,34 @@ fn write_fluid(ui: &mut Ui) {
         .expand_w()
         .cq_track(FLUID_FLOOR, FLUID_CEIL);
     ui.container(page.cq_name(FLUID_PAGE), |ui| {
-        let card = ui
-            .style_panel()
-            .col()
-            .expand_w()
-            .pad(pad)
-            .gap(gap)
-            .radius(radius);
+        let card = ui.style_panel().col().expand_w();
         let card = card
-            .cq_pad(pad_floor)
-            .cq_gap(gap_floor)
-            .cq_radius(radius_floor);
+            .cq_pad(pad_floor, pad)
+            .cq_gap(gap_floor, gap)
+            .cq_radius(radius_floor, radius);
         ui.container(card, |ui| {
-            let heading = Style::new().row().center_cross().gap(gap);
-            ui.container(heading.cq_gap(gap_floor), |ui| {
+            let heading = Style::new().row().center_cross();
+            ui.container(heading.cq_gap(gap_floor, gap), |ui| {
                 let [circle_floor, circle] = FLUID_CIRCLE_PX;
-                let fluid = Style::new().w(circle).h(circle).radius(circle / 2);
-                let fluid = fluid.cq_w(circle_floor).cq_h(circle_floor);
-                ui.element(fluid.cq_radius(circle_floor / 2).bg(theme.primary));
+                let fluid = Style::new().bg(theme.primary);
+                let fluid = fluid.cq_w(circle_floor, circle).cq_h(circle_floor, circle);
+                ui.element(fluid.cq_radius(circle_floor / 2, circle / 2));
                 let [title_floor, title] = FLUID_TITLE_PX;
-                let title = Style::new().font_size(title).bold();
-                ui.text(title.cq_font_size(title_floor), "Fluid");
+                ui.text(
+                    Style::new().bold().cq_font_size(title_floor, title),
+                    "Fluid",
+                );
             });
             let [body_floor, body] = FLUID_BODY_PX;
-            let body = Style::new().font_size(body).text_color(theme.text_muted);
-            ui.text(body.wrap().expand_w().cq_font_size(body_floor), FLUID_BODY);
+            let text = Style::new().text_color(theme.text_muted).wrap().expand_w();
+            ui.text(text.cq_font_size(body_floor, body), FLUID_BODY);
             let fluid_box = Style::new().col().w_permille(FLUID_BOX_PERMILLE);
             let fluid_box = fluid_box.bg(theme.bg).border(theme.surface_active, 1);
             let fluid_box = fluid_box.pad(pad_floor).gap(gap_floor).radius(radius_floor);
             ui.container(fluid_box.cq_track(FLUID_BOX_FLOOR, FLUID_BOX_CEIL), |ui| {
                 let [note_floor, note] = FLUID_NOTE_PX;
                 let line = Style::new().wrap().expand_w();
-                let note = line.font_size(note).cq_font_size(note_floor);
+                let note = line.cq_font_size(note_floor, note);
                 ui.text(note, FLUID_BOX_NOTE);
                 ui.text(note.cq_of(FLUID_PAGE), FLUID_PAGE_NOTE);
                 ui.text(line.font_size(FLUID_FIXED_NOTE_PX), FLUID_FIXED_NOTE);

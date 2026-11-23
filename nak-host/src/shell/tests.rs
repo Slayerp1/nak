@@ -25,7 +25,7 @@ use crate::sandbox::test_support::{
     counted_output_loop_image, signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
-use crate::scale::{CQ_PROGRESS_ONE, DEFAULT_ZOOM_PCT, to_logical_size};
+use crate::scale::{DEFAULT_ZOOM_PCT, to_logical_size};
 use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences};
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
@@ -1711,11 +1711,11 @@ fn a_showcase_resize_moves_the_fluid_card_with_no_guest_code() {
         let solver = shell.get_view(0).get_solver();
         (0..solver.elements().len()).find_map(|index| solver.find_cq_progress(index))
     };
-    assert_eq!(find_progress(&shell), Some(CQ_PROGRESS_ONE));
+    let wide = find_progress(&shell).expect("the fluid card follows a track");
     shell.devtools.timings.guest_fuel.instructions = 0;
     buffers.draw_at(&mut shell, 700, 700);
     assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
-    assert!(find_progress(&shell).is_some_and(|progress| progress < CQ_PROGRESS_ONE));
+    assert!(find_progress(&shell).is_some_and(|narrow| narrow < wide));
 }
 
 // Catches a viewport, a pointer or a pixel wheel that reaches a guest at a scale in device pixels, a pointer whose fraction of

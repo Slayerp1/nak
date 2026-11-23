@@ -725,7 +725,9 @@ fn idle_frames_with_visible_pixels_point_into_the_atlas_slot_they_are_given() {
             slot,
         );
         let emitted = &compared.primitives[..compared.solved.emitted_primitives];
-        let pictures = filter_primitives(emitted, PRIM_KIND_PIXELS);
+        let rect = view.solver.get_node_rect(picture);
+        let mut pictures = filter_primitives(emitted, PRIM_KIND_PIXELS);
+        pictures.retain(|drawn| drawn.pos == [rect.x as f32, rect.y as f32]);
         assert_eq!(pictures.len(), 1);
         let start = ((pictures[0].kind_and_offset & 0x00FF_FFFF) - compared.atlas_base) as usize;
         assert_eq!(

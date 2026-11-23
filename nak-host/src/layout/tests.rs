@@ -780,27 +780,22 @@ fn capture_host_frame(solver: &mut LayoutSolver, write: impl FnOnce(&mut Ui<&mut
 
 fn write_cq_tour(ui: &mut Ui<&mut LayoutSolver>) {
     ui.container(Style::new().col().gap(6).cq_track(200, 600), |ui| {
-        let row = Style::new().row().expand_w().gap(4).cq_gap(8);
+        let row = Style::new().row().expand_w().cq_gap(8, 4);
         ui.container(row, |ui| {
-            ui.text(Style::new().font_size(20).cq_font_size(10), "aaaaaaaa");
-            let wrapped = Style::new().font_size(20).cq_font_size(10).wrap();
+            ui.text(Style::new().cq_font_size(10, 20), "aaaaaaaa");
+            let wrapped = Style::new().cq_font_size(10, 20).wrap();
             ui.text(wrapped, "bbbb bbbb bbbb");
             ui.element(Style::new().w(60).h(10));
-            ui.container(Style::new().pad_xy(30, 0).cq_pad_xy(15, 0), |ui| {
+            ui.container(Style::new().cq_pad_xy([15, 30], [0, 0]), |ui| {
                 ui.element(Style::new().w(40).h(10));
             });
         });
-        let card = Style::new()
-            .col()
-            .expand_w()
-            .pad(24)
-            .gap(10)
-            .radius(12)
-            .shadow(6);
-        let card = card.cq_pad(12).cq_gap(5).cq_radius(6).cq_shadow(3);
+        let card = Style::new().col().expand_w();
+        let card = card.cq_pad(12, 24).cq_gap(5, 10);
+        let card = card.cq_radius(6, 12).cq_shadow(3, 6);
         ui.container(card.cq_track(100, 500).bg(PAINT_REST_BG), |ui| {
-            ui.text(Style::new().font_size(32).cq_font_size(16), "Fluid");
-            let body = Style::new().font_size(18).cq_font_size(9).wrap().expand_w();
+            ui.text(Style::new().cq_font_size(16, 32), "Fluid");
+            let body = Style::new().cq_font_size(9, 18).wrap().expand_w();
             ui.text(body, "cccc cccc cccc cccc cccc");
         });
     });
@@ -4220,8 +4215,8 @@ fn a_disabled_container_hides_itself_and_the_card_past_it_from_the_hover_of_a_co
 // Catches a builder that resets the parts set before it, a bound or a length written into the other half of its word or
 // into another word, a merge that drops a paint block, a bound, a track or a length of its base, mixes a new bound with
 // the one of its base or keeps a block that `Paint::NONE` removed, a record left with no component, a name, a `cq_of` or a
-// `cq_linear` with no length that writes a record, a `cq_w` or a `cq_h` of 0 that sets a floor, sides of `cq_pad_xy` other
-// than those of `pad_xy`, a Style with nothing
+// `cq_linear` with no length that writes a record, a `cq_pad_xy` whose full sides are other than those of `pad_xy` or whose
+// floor sides take the place of the full ones, a `cq_w` or a `cq_h` with a floor of 0 that Pass 0 refuses, a Style with nothing
 // new that names another record than its base, and buttons with one sized style that write their record twice.
 #[test]
 fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_names() {
@@ -4233,14 +4228,12 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
         let sized = Style::new()
             .row()
             .hover(lit)
-            .w(100)
             .min_w(80)
             .active(pressed)
             .max_w(400)
             .cq_name(INNER_TRACK)
-            .pad(4)
-            .cq_pad(2)
-            .cq_w(60)
+            .cq_pad(2, 4)
+            .cq_w(60, 100)
             .cq_track(CQ_FLOOR, CQ_CEIL)
             .min_h(20)
             .cq_linear()
@@ -4252,14 +4245,12 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
             .cq_linear()
             .min_h(20)
             .cq_track(CQ_FLOOR, CQ_CEIL)
-            .cq_w(60)
-            .cq_pad(2)
-            .pad(4)
+            .cq_w(60, 100)
+            .cq_pad(2, 4)
             .cq_name(INNER_TRACK)
             .max_w(400)
             .active(pressed)
             .min_w(80)
-            .w(100)
             .hover(lit)
             .row();
         ui.element(sized);
@@ -4277,13 +4268,14 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
         ui.element(button.min_w(0));
         let baked = Style::new().hover(lit).active(pressed);
         let baked = baked.min_w(100).max_w(300).min_h(20).max_h(50);
-        let baked = ui.bake(baked.cq_pad(3).cq_h(30));
+        let baked = ui.bake(baked.cq_pad(3, 6).cq_h(30, 40));
         let kept = baked.active(Paint::NONE).min_w(140).max_h(70);
-        ui.element(kept.cq_gap(5).cq_w(0).cq_h(0));
+        ui.element(kept.cq_gap(5, 9));
         ui.element(Style::new().cq_name(OUTER_TRACK));
         ui.element(Style::new().cq_of(OUTER_TRACK));
         ui.element(Style::new().cq_linear());
-        ui.element(Style::new().pad_xy(7, 9).cq_pad_xy(7, 9));
+        ui.element(Style::new().cq_pad_xy([3, 7], [5, 9]));
+        ui.element(Style::new().cq_w(0, 10).cq_h(0, 10));
     });
     let theme = Theme::MOCHA;
     let hover = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
@@ -4347,20 +4339,25 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
     assert_eq!([first, kept], [second, base]);
     let bare = [12, 13, 14].map(|index| elements[index].ext_idx);
     assert_eq!(bare, [0; 3]);
-    let [top, right, bottom, left] = elements[15].padding.map(u32::from);
-    let sides = [
-        top | right << 16,
-        bottom | left << 16,
-        0,
-        flags(CQ_LERP_PADDING),
-        0,
-        0,
-    ];
+    assert_eq!(elements[15].padding, [9, 7, 9, 7]);
+    let sides = [5 | 3 << 16, 5 | 3 << 16, 0, flags(CQ_LERP_PADDING), 0, 0];
     assert_eq!(
         read_record(&solver, 15),
         [&[EXT_CQ_LERP][..], &sides].concat()
     );
-    assert_eq!(solver.frame.ext_words.len(), 103);
+    let sizes = [
+        0,
+        0,
+        0,
+        flags(CQ_LERP_WIDTH | CQ_LERP_HEIGHT),
+        1 | 1 << 16,
+        0,
+    ];
+    assert_eq!(
+        read_record(&solver, 16),
+        [&[EXT_CQ_LERP][..], &sizes].concat()
+    );
+    assert_eq!(solver.frame.ext_words.len(), 110);
 }
 
 // Catches a paint pass that builds the owners table for a frame whose records hold only bounds, which walks every element of the frame.
@@ -6510,21 +6507,22 @@ fn each_length_runs_from_its_floor_to_its_full_size_at_every_scale_and_a_length_
         .font_size(10)
         .bold();
     let floor = floor.radius(2).shadow(1).w(20).h(4);
-    let fluid = full
-        .cq_w(20)
-        .cq_h(4)
-        .cq_pad_xy(4, 2)
-        .cq_gap(2)
-        .cq_font_size(10)
-        .cq_radius(2)
-        .cq_shadow(1);
+    let fluid = Style::new()
+        .bold()
+        .cq_w(20, 50)
+        .cq_h(4, 10)
+        .cq_pad_xy([4, 20], [2, 12])
+        .cq_gap(2, 10)
+        .cq_font_size(10, 30)
+        .cq_radius(2, 12)
+        .cq_shadow(1, 8);
     let solve = |scale_permille: u16, track_w: u16, child: Style<Ext>| {
         let mut solver = LayoutSolver::new();
         capture_host_frame(&mut solver, |ui| {
             ui.container(Style::new().col(), |ui| {
                 ui.container(CQ_TRACK.w(track_w), |ui| {
                     ui.element(child);
-                    ui.element(full.cq_gap(2));
+                    ui.element(full.cq_gap(2, 10));
                 });
             });
         });
@@ -6594,7 +6592,7 @@ fn a_track_takes_its_floor_and_its_ceil_in_logical_pixels_at_every_scale() {
         capture_host_frame(&mut solver, |ui| {
             ui.container(Style::new().col(), |ui| {
                 ui.container(Style::new().col().w(track_w).cq_track(floor, ceil), |ui| {
-                    ui.element(Style::new().h(4).cq_pad(1));
+                    ui.element(Style::new().h(4).cq_pad(1, 0));
                 });
             });
         });
@@ -6626,7 +6624,10 @@ fn a_length_whose_floor_lies_above_its_full_size_grows_toward_its_floor_and_puts
     capture_host_frame(&mut solver, |ui| {
         ui.container(CQ_TRACK, |ui| {
             ui.container(Style::new().row().w(100), |ui| {
-                ui.text(Style::new().font_size(10).cq_pad_xy(20, 0), "abcd");
+                ui.text(
+                    Style::new().font_size(10).cq_pad_xy([20, 0], [0, 0]),
+                    "abcd",
+                );
                 ui.element(Style::new().w(40).h(10));
             });
         });
@@ -6649,7 +6650,7 @@ fn a_text_in_a_row_of_a_card_follows_the_track_of_the_card() {
         ui.container(Style::new().col(), |ui| {
             ui.container(CQ_TRACK.w(200), |ui| {
                 ui.container(Style::new().row(), |ui| {
-                    ui.text(Style::new().font_size(20).cq_font_size(10), "abcd");
+                    ui.text(Style::new().cq_font_size(10, 20), "abcd");
                 });
             });
         });
@@ -6671,7 +6672,7 @@ fn the_nearest_track_wins_and_cq_of_reads_the_nearest_track_of_its_name_past_the
             let outer = Style::new().col().w(400).cq_track(100, 500);
             ui.container(outer.cq_name(OUTER_TRACK), |ui| {
                 ui.container(CQ_TRACK.w(200).cq_name(INNER_TRACK), |ui| {
-                    let fluid = Style::new().h(4).cq_pad(1);
+                    let fluid = Style::new().h(4).cq_pad(1, 0);
                     ui.element(fluid);
                     ui.element(fluid.cq_of(OUTER_TRACK));
                     ui.element(fluid.cq_of(INNER_TRACK));
@@ -6694,8 +6695,8 @@ fn a_track_with_lengths_follows_the_track_above_it_and_its_children_follow_it() 
     let mut solver = LayoutSolver::new();
     capture_host_frame(&mut solver, |ui| {
         ui.container(Style::new().col().cq_track(100, 500), |ui| {
-            ui.container(CQ_TRACK.w(200).pad(20).cq_pad(10), |ui| {
-                ui.element(Style::new().h(4).cq_pad(1));
+            ui.container(CQ_TRACK.w(200).cq_pad(10, 20), |ui| {
+                ui.element(Style::new().h(4).cq_pad(1, 0));
             });
         });
     });
@@ -6711,23 +6712,20 @@ fn a_track_with_lengths_follows_the_track_above_it_and_its_children_follow_it() 
 #[test]
 fn lengths_with_no_track_to_follow_solve_like_the_frame_without_them() {
     let write = |solver: &mut LayoutSolver, is_fluid: bool| {
-        let fluid = |style: Style, name: u8| {
-            let style = style.to_ext();
+        let fluid = |pad: u16, font_px: u16, radius: u16, name: u8| {
             if is_fluid {
-                style.cq_pad(2).cq_font_size(5).cq_radius(1).cq_of(name)
+                let style = Style::new().cq_pad(2, pad).cq_font_size(5, font_px);
+                style.cq_radius(1, radius).cq_of(name)
             } else {
-                style
+                let style = Style::new().pad(pad).font_size(font_px);
+                style.radius(radius).to_ext()
             }
         };
         capture_host_frame(solver, |ui| {
-            ui.container(fluid(Style::new().col().pad(8), 0), |ui| {
-                let label = Style::new().font_size(20).pad(6).radius(4);
-                ui.text(fluid(label, 0), "abcd");
+            ui.container(fluid(8, 0, 0, 0).col(), |ui| {
+                ui.text(fluid(6, 20, 4, 0), "abcd");
                 ui.container(CQ_TRACK.cq_name(OUTER_TRACK), |ui| {
-                    ui.text(
-                        fluid(Style::new().font_size(20).pad(6), INNER_TRACK),
-                        "efgh",
-                    );
+                    ui.text(fluid(6, 20, 0, INNER_TRACK), "efgh");
                 });
             });
         });
@@ -6757,12 +6755,12 @@ fn a_label_and_a_button_close_on_their_scaled_text_and_a_track_with_no_width_kee
         ui.container(Style::new().col(), |ui| {
             let row = Style::new().row().gap(10).cq_track(CQ_FLOOR, CQ_CEIL);
             ui.container(row, |ui| {
-                ui.text(Style::new().font_size(20).cq_font_size(10), "abcd");
+                ui.text(Style::new().cq_font_size(10, 20), "abcd");
                 ui.element(Style::new().w(30).h(10));
             });
             ui.container(CQ_TRACK.w(CQ_FLOOR), |ui| {
-                let button = Style::new().font_size(20).pad_xy(20, 4);
-                ui.text(button.cq_font_size(10).cq_pad_xy(10, 2), "abcd");
+                let button = Style::new().cq_font_size(10, 20);
+                ui.text(button.cq_pad_xy([10, 20], [2, 4]), "abcd");
             });
         });
     });
@@ -6783,11 +6781,7 @@ fn an_expanding_wrapping_text_that_follows_a_track_breaks_its_lines_at_its_scale
     let mut solver = LayoutSolver::new();
     capture_host_frame(&mut solver, |ui| {
         ui.container(CQ_TRACK, |ui| {
-            let text = Style::new()
-                .font_size(20)
-                .cq_font_size(10)
-                .wrap()
-                .expand_w();
+            let text = Style::new().cq_font_size(10, 20).wrap().expand_w();
             ui.text(text, "aaaa aaaa aaaa aaaa");
         });
     });
@@ -6839,10 +6833,10 @@ fn a_resize_measures_again_only_the_texts_whose_width_follows_a_track() {
     let mut solver = LayoutSolver::new();
     capture_host_frame(&mut solver, |ui| {
         ui.container(CQ_TRACK, |ui| {
-            ui.text(Style::new().font_size(20).cq_font_size(10), "abcd");
+            ui.text(Style::new().cq_font_size(10, 20), "abcd");
             ui.text(Style::new().font_size(20), "efghij");
-            let rounded = Style::new().font_size(20).radius(4).shadow(2);
-            ui.text(rounded.cq_radius(2).cq_shadow(1), "klm");
+            let rounded = Style::new().font_size(20);
+            ui.text(rounded.cq_radius(2, 4).cq_shadow(1, 2), "klm");
         });
     });
     let mut fonts = Fonts {
@@ -6896,8 +6890,8 @@ fn a_preedit_in_a_frame_with_a_track_solves_like_a_new_solver() {
         let mut ui = solver.begin_host_frame(0, 0);
         ui.container(CQ_TRACK, |ui| {
             ui.text_field_copy(Style::new().id(FIELD), "ab");
-            let text = Style::new().font_size(20).pad(8);
-            ui.text(text.cq_font_size(10).cq_pad(4), "abcd");
+            let text = Style::new().cq_font_size(10, 20);
+            ui.text(text.cq_pad(4, 8), "abcd");
         });
     };
     let focus = FocusedField {
@@ -6934,12 +6928,12 @@ fn the_hover_radius_and_blur_of_an_element_follow_the_ratio_of_its_lengths() {
         ui.container(Style::new().col().cq_track(400, 800), |ui| {
             let hover = Paint::new().radius(20).shadow(9);
             let card = Style::new().id(CARD).w(80).h(30).bg(PAINT_REST_BG);
-            let card = card.radius(16).shadow(6).cq_radius(8).cq_shadow(3);
+            let card = card.cq_radius(8, 16).cq_shadow(3, 6);
             ui.element(card.hover(hover));
             let square = Style::new().id(ROW).w(80).h(30).bg(PAINT_REST_BG);
-            ui.element(square.cq_radius(4).hover(hover));
+            ui.element(square.cq_radius(4, 0).hover(hover));
             let pill = Style::new().id(OTHER_ROW).w(80).h(30).bg(PAINT_REST_BG);
-            let pill = pill.radius(12).cq_radius(5);
+            let pill = pill.cq_radius(5, 12);
             ui.element(pill.hover(Paint::new().radius(12)));
         });
     });
@@ -6968,9 +6962,9 @@ fn a_row_hands_out_the_room_that_a_width_on_a_track_leaves_and_keeps_that_width_
             ui.container(Style::new().col(), |ui| {
                 let track = Style::new().row().w(track_w);
                 ui.container(track.cq_track(CQ_FLOOR, CQ_CEIL), |ui| {
-                    ui.element(Style::new().w(60).h(10).cq_w(20));
+                    ui.element(Style::new().h(10).cq_w(20, 60));
                     ui.element(Style::new().h(10).expand_w());
-                    ui.element(Style::new().w(40).h(10).cq_w(30));
+                    ui.element(Style::new().h(10).cq_w(30, 40));
                 });
             });
         });
@@ -6989,7 +6983,7 @@ fn a_row_hands_out_the_room_that_a_width_on_a_track_leaves_and_keeps_that_width_
 fn a_width_or_a_height_that_the_element_does_not_set_in_pixels_follows_no_track() {
     let solve = |is_fluid: bool| {
         let fluid = |style: Style| match is_fluid {
-            true => style.cq_w(5).cq_h(5),
+            true => style.cq_w(5, 0).cq_h(5, 0),
             false => style.to_ext(),
         };
         let mut solver = LayoutSolver::new();
@@ -6997,7 +6991,7 @@ fn a_width_or_a_height_that_the_element_does_not_set_in_pixels_follows_no_track(
             ui.container(Style::new().col(), |ui| {
                 ui.container(CQ_TRACK.w(CQ_FLOOR), |ui| {
                     ui.text(fluid(Style::new().font_size(20)), "abcd");
-                    ui.element(fluid(Style::new().w_permille(500).pad(8)));
+                    ui.element(fluid(Style::new().pad(8)).w_permille(500));
                 });
             });
         });
@@ -7074,8 +7068,8 @@ fn only_lengths_that_move_a_width_measure_the_minimum_widths_before_a_row_is_in_
         solve_at(&mut solver, 1000, 0);
         solver.min_widths.is_empty()
     };
-    let radius: fn(Style) -> Style<Ext> = |style| style.cq_radius(5);
-    let padding: fn(Style) -> Style<Ext> = |style| style.cq_pad(4);
+    let radius: fn(Style) -> Style<Ext> = |style| style.cq_radius(5, 12);
+    let padding: fn(Style) -> Style<Ext> = |style| style.cq_pad(4, 8);
     assert!(solve(radius, CQ_TRACK));
     assert!(solve(padding, Style::new().col().to_ext()));
     assert!(!solve(padding, CQ_TRACK));
@@ -7090,7 +7084,7 @@ fn elements_that_share_a_record_take_the_progress_of_their_own_tracks() {
         ui.container(Style::new().col(), |ui| {
             for track_w in [CQ_FLOOR, CQ_CEIL] {
                 ui.container(CQ_TRACK.w(track_w), |ui| {
-                    ui.element(Style::new().h(4).cq_pad(1));
+                    ui.element(Style::new().h(4).cq_pad(1, 0));
                 });
             }
         });
@@ -7107,7 +7101,7 @@ fn a_page_of_the_host_with_a_track_takes_it() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(CQ_TRACK, |ui| {
-        ui.element(Style::new().pad(20).cq_pad(10).h(4));
+        ui.element(Style::new().cq_pad(10, 20).h(4));
     });
     solve_at(&mut solver, CQ_FLOOR.into(), 0);
     assert_eq!(solver.elements()[1].padding, [10; 4]);
@@ -7169,14 +7163,14 @@ fn lengths_under_the_sizing_block_of_another_record_read_the_words_the_guest_wro
 #[test]
 fn a_track_in_a_row_whose_used_width_passes_i32_max_leaves_the_row_in_deficit() {
     let mut solver = LayoutSolver::new();
-    let shrinking = Style::new().cq_pad_xy(0, 0);
+    let shrinking = |pad_x: u16| Style::new().cq_pad_xy([0, pad_x], [0, 0]);
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().row().cq_track(2000, 3000), |ui| {
         ui.element(Style::new().w(u16::MAX).h(4));
         for _ in 0..16_384 {
-            ui.element(shrinking.pad_xy(u16::MAX, 0));
+            ui.element(shrinking(u16::MAX));
         }
-        ui.element(shrinking.pad_xy(15_900, 0));
+        ui.element(shrinking(15_900));
     });
     solve_at(&mut solver, 1000, 0);
     assert_eq!(solver.intrinsic[0].used_child_w, i32::MAX);

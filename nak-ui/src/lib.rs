@@ -1687,48 +1687,53 @@ impl Style {
         self.to_ext().cq_name(name)
     }
 
-    /// Sets the padding of all four sides to `px` pixels at the floor of the nearest track above the element. The padding goes
-    /// from `px` at the floor to the padding of `pad` at the ceil, and with no track above the element it stays as `pad` sets it.
-    pub const fn cq_pad(self, px: u16) -> Style<Ext> {
-        self.to_ext().cq_pad(px)
+    /// Sets the padding of all four sides to `px` pixels, as `pad` does, and to `floor` pixels at the floor of the nearest
+    /// track above the element. The padding goes from `floor` at the floor of the track to `px` at its ceil, and with no
+    /// track above the element it stays at `px`. A `floor` above `px` makes it grow as the track narrows.
+    pub const fn cq_pad(self, floor: u16, px: u16) -> Style<Ext> {
+        self.to_ext().cq_pad(floor, px)
     }
 
-    /// Like `cq_pad`, with the left and the right padding at `x` pixels and the top and the bottom padding at `y` pixels.
-    pub const fn cq_pad_xy(self, x: u16, y: u16) -> Style<Ext> {
+    /// Like `cq_pad`, with the left and the right padding from `x[0]` pixels at the floor to `x[1]` at the ceil, and the top
+    /// and the bottom padding from `y[0]` to `y[1]`.
+    pub const fn cq_pad_xy(self, x: [u16; 2], y: [u16; 2]) -> Style<Ext> {
         self.to_ext().cq_pad_xy(x, y)
     }
 
-    /// Sets the gap to `px` pixels at the floor of the track, as `cq_pad` sets the padding.
-    pub const fn cq_gap(self, px: u16) -> Style<Ext> {
-        self.to_ext().cq_gap(px)
+    /// Sets the gap to `px` pixels, as `gap` does, and to `floor` pixels at the floor of the track, as `cq_pad` sets the
+    /// padding.
+    pub const fn cq_gap(self, floor: u16, px: u16) -> Style<Ext> {
+        self.to_ext().cq_gap(floor, px)
     }
 
-    /// Sets the font size to `px` pixels at the floor of the track, as `cq_pad` sets the padding. A size of 0 counts as 14
-    /// and a size above 1023 as 1023, as in `font_size`.
-    pub const fn cq_font_size(self, px: u16) -> Style<Ext> {
-        self.to_ext().cq_font_size(px)
+    /// Sets the font size to `px` pixels, as `font_size` does, and to `floor` pixels at the floor of the track, as `cq_pad`
+    /// sets the padding. A size of 0 counts as 14 and a size above 1023 as 1023.
+    pub const fn cq_font_size(self, floor: u16, px: u16) -> Style<Ext> {
+        self.to_ext().cq_font_size(floor, px)
     }
 
-    /// Sets the corner radius to `px` pixels at the floor of the track, as `cq_pad` sets the padding.
-    pub const fn cq_radius(self, px: u16) -> Style<Ext> {
-        self.to_ext().cq_radius(px)
+    /// Sets the corner radius to `px` pixels, as `radius` does, and to `floor` pixels at the floor of the track, as `cq_pad`
+    /// sets the padding.
+    pub const fn cq_radius(self, floor: u16, px: u16) -> Style<Ext> {
+        self.to_ext().cq_radius(floor, px)
     }
 
-    /// Sets the shadow blur to `px` pixels at the floor of the track, as `cq_pad` sets the padding.
-    pub const fn cq_shadow(self, px: u8) -> Style<Ext> {
-        self.to_ext().cq_shadow(px)
+    /// Sets the shadow blur to `px` pixels, as `shadow` does, and to `floor` pixels at the floor of the track, as `cq_pad`
+    /// sets the padding.
+    pub const fn cq_shadow(self, floor: u8, px: u8) -> Style<Ext> {
+        self.to_ext().cq_shadow(floor, px)
     }
 
-    /// Sets the width to `px` pixels at the floor of the track, as `cq_pad` sets the padding, on an element with a width in
-    /// pixels from `w`. A width of 0 keeps the floor the `Style` already holds.
-    pub const fn cq_w(self, px: u16) -> Style<Ext> {
-        self.to_ext().cq_w(px)
+    /// Sets the width to `px` pixels, as `w` does, and to `floor` pixels at the floor of the track, as `cq_pad` sets the
+    /// padding. A `floor` of 0 counts as 1. With a `px` of 0 the content sets the width at every width of the track.
+    pub const fn cq_w(self, floor: u16, px: u16) -> Style<Ext> {
+        self.to_ext().cq_w(floor, px)
     }
 
-    /// Sets the height to `px` pixels at the floor of the track, as `cq_pad` sets the padding, on an element with a height
-    /// from `h`. A height of 0 keeps the floor the `Style` already holds.
-    pub const fn cq_h(self, px: u16) -> Style<Ext> {
-        self.to_ext().cq_h(px)
+    /// Sets the height to `px` pixels, as `h` does, and to `floor` pixels at the floor of the track, as `cq_pad` sets the
+    /// padding. A `floor` of 0 counts as 1. With a `px` of 0 the content sets the height at every width of the track.
+    pub const fn cq_h(self, floor: u16, px: u16) -> Style<Ext> {
+        self.to_ext().cq_h(floor, px)
     }
 
     /// Takes the `cq_*` lengths of the element from the nearest track named `name` above it, past the tracks with other
@@ -1864,63 +1869,66 @@ impl Style<Ext> {
     }
 
     /// Like the `cq_pad` of `Style` above, on a style that already carries a record.
-    pub const fn cq_pad(self, px: u16) -> Self {
-        self.cq_pad_xy(px, px)
+    pub const fn cq_pad(self, floor: u16, px: u16) -> Self {
+        self.cq_pad_xy([floor, px], [floor, px])
     }
 
     /// Like the `cq_pad_xy` of `Style` above, on a style that already carries a record.
-    pub const fn cq_pad_xy(mut self, x: u16, y: u16) -> Self {
-        let sides = y as u32 | (x as u32) << 16;
-        self.ext.cq_lengths[0] = sides;
-        self.ext.cq_lengths[1] = sides;
-        self.with_cq_flag(CQ_LERP_PADDING)
+    pub const fn cq_pad_xy(self, x: [u16; 2], y: [u16; 2]) -> Self {
+        let mut style = self.pad_xy(x[1], y[1]);
+        let sides = y[0] as u32 | (x[0] as u32) << 16;
+        style.ext.cq_lengths[0] = sides;
+        style.ext.cq_lengths[1] = sides;
+        style.with_cq_flag(CQ_LERP_PADDING)
     }
 
     /// Like the `cq_gap` of `Style` above, on a style that already carries a record.
-    pub const fn cq_gap(mut self, px: u16) -> Self {
-        self.ext.cq_lengths[2] = (self.ext.cq_lengths[2] & 0xFFFF_0000) | px as u32;
-        self.with_cq_flag(CQ_LERP_GAP)
+    pub const fn cq_gap(self, floor: u16, px: u16) -> Self {
+        let mut style = self.gap(px);
+        style.ext.cq_lengths[2] = (style.ext.cq_lengths[2] & 0xFFFF_0000) | floor as u32;
+        style.with_cq_flag(CQ_LERP_GAP)
     }
 
     /// Like the `cq_font_size` of `Style` above, on a style that already carries a record.
-    pub const fn cq_font_size(mut self, px: u16) -> Self {
-        let px = match px {
+    pub const fn cq_font_size(self, floor: u16, px: u16) -> Self {
+        let mut style = self.font_size(px);
+        let floor = match floor {
             0 => DEFAULT_FONT_PX,
-            px if px > FONT_PX_MASK => FONT_PX_MASK,
-            px => px,
+            floor if floor > FONT_PX_MASK => FONT_PX_MASK,
+            floor => floor,
         };
-        self.ext.cq_lengths[2] = (self.ext.cq_lengths[2] & 0xFFFF) | (px as u32) << 16;
-        self.with_cq_flag(CQ_LERP_FONT_SIZE)
+        style.ext.cq_lengths[2] = (style.ext.cq_lengths[2] & 0xFFFF) | (floor as u32) << 16;
+        style.with_cq_flag(CQ_LERP_FONT_SIZE)
     }
 
     /// Like the `cq_radius` of `Style` above, on a style that already carries a record.
-    pub const fn cq_radius(mut self, px: u16) -> Self {
-        self.ext.cq_lengths[3] = (self.ext.cq_lengths[3] & 0xFFFF_0000) | px as u32;
-        self.with_cq_flag(CQ_LERP_RADIUS)
+    pub const fn cq_radius(self, floor: u16, px: u16) -> Self {
+        let mut style = self.radius(px);
+        style.ext.cq_lengths[3] = (style.ext.cq_lengths[3] & 0xFFFF_0000) | floor as u32;
+        style.with_cq_flag(CQ_LERP_RADIUS)
     }
 
     /// Like the `cq_shadow` of `Style` above, on a style that already carries a record.
-    pub const fn cq_shadow(mut self, px: u8) -> Self {
-        self.ext.cq_lengths[3] = (self.ext.cq_lengths[3] & !CQ_BLUR_BITS) | (px as u32) << 16;
-        self.with_cq_flag(CQ_LERP_SHADOW)
+    pub const fn cq_shadow(self, floor: u8, px: u8) -> Self {
+        let mut style = self.shadow(px);
+        style.ext.cq_lengths[3] = (style.ext.cq_lengths[3] & !CQ_BLUR_BITS) | (floor as u32) << 16;
+        style.with_cq_flag(CQ_LERP_SHADOW)
     }
 
     /// Like the `cq_w` of `Style` above, on a style that already carries a record.
-    pub const fn cq_w(mut self, px: u16) -> Self {
-        if px == 0 {
-            return self;
-        }
-        self.ext.cq_lengths[4] = (self.ext.cq_lengths[4] & 0xFFFF_0000) | px as u32;
-        self.with_cq_flag(CQ_LERP_WIDTH)
+    pub const fn cq_w(self, floor: u16, px: u16) -> Self {
+        let mut style = self.w(px);
+        let floor = if floor == 0 { 1 } else { floor };
+        style.ext.cq_lengths[4] = (style.ext.cq_lengths[4] & 0xFFFF_0000) | floor as u32;
+        style.with_cq_flag(CQ_LERP_WIDTH)
     }
 
     /// Like the `cq_h` of `Style` above, on a style that already carries a record.
-    pub const fn cq_h(mut self, px: u16) -> Self {
-        if px == 0 {
-            return self;
-        }
-        self.ext.cq_lengths[4] = (self.ext.cq_lengths[4] & 0xFFFF) | (px as u32) << 16;
-        self.with_cq_flag(CQ_LERP_HEIGHT)
+    pub const fn cq_h(self, floor: u16, px: u16) -> Self {
+        let mut style = self.h(px);
+        let floor = if floor == 0 { 1 } else { floor };
+        style.ext.cq_lengths[4] = (style.ext.cq_lengths[4] & 0xFFFF) | (floor as u32) << 16;
+        style.with_cq_flag(CQ_LERP_HEIGHT)
     }
 
     /// Like the `cq_of` of `Style` above, on a style that already carries a record.

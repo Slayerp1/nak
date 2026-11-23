@@ -873,7 +873,9 @@ impl<S: ElementSink> Ui<S> {
         self.wake_at_us
     }
 
-    /// A guest asks in every frame it wants the keys and the mouse, and a click inside its View then sends them to it.
+    /// A guest asks in every frame it wants the keys and the mouse, and a click inside its View, or an Enter while its View
+    /// is active and no control or text field in it has the focus, then sends them to it. That click or Enter never reaches
+    /// the guest.
     /// The Host then locks and hides the pointer and sends every key, the text and the mouse motion as events, until
     /// Escape is held for 600 ms or the window loses the focus.
     pub fn request_capture(&mut self) {

@@ -611,8 +611,15 @@ impl App {
         }
         if !has_capture {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
-        } else if window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
-            let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+        } else {
+            // @INVARIANT Windows locks the pointer where it is and leaves it shown outside the client area, so a capture
+            // that Enter started with the pointer outside the window moves it into the pane first
+            if let Some(position) = self.shell.find_pointer_for_lock() {
+                let _ = window.set_cursor_position(position);
+            }
+            if window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
+                let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+            }
         }
         window.set_cursor_visible(!has_capture);
         self.is_pointer_locked = has_capture;

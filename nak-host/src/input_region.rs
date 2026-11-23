@@ -34,9 +34,21 @@ pub struct InputQueue {
 }
 
 impl InputQueue {
-    /// Queues a press or a repeat of the key at `scancode` and marks it held.
-    pub fn press_key(&mut self, scancode: u8, logical_key: u32, is_repeat: bool, modifiers: u16) {
-        self.scancodes_down[usize::from(scancode / 64)] |= 1 << (scancode % 64);
+    /// Queues a press of the key at `scancode` and marks it held, or a repeat of a key this View holds, and returns whether
+    /// it queued one.
+    pub fn press_key(
+        &mut self,
+        scancode: u8,
+        logical_key: u32,
+        is_repeat: bool,
+        modifiers: u16,
+    ) -> bool {
+        let word = &mut self.scancodes_down[usize::from(scancode / 64)];
+        let bit = 1 << (scancode % 64);
+        if is_repeat && *word & bit == 0 {
+            return false;
+        }
+        *word |= bit;
         let key = KeyEvent {
             scancode: scancode.into(),
             repeat: is_repeat.into(),
@@ -50,6 +62,7 @@ impl InputQueue {
             String::new(),
             true,
         );
+        true
     }
 
     /// Queues the release of the key at `scancode` when this View holds it, and returns whether it did.

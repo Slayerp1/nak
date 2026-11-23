@@ -9,8 +9,7 @@ use nak_sdk::{
     nak_main, read_events, read_input_text,
 };
 
-const HINT: &str =
-    "Click here to send the keys and the mouse to this pane, and hold Esc to take them back.";
+const HINT: &str = "Click here or press Enter to send the keys and the mouse to this pane, and hold Esc to take them back.";
 const INPUT_LINE: u64 = id("input_line");
 const HOVERED_LABEL: &str = "pointer on the input line";
 const NOT_HOVERED_LABEL: &str = "pointer off the input line";
@@ -72,7 +71,6 @@ impl MouseButton {
 }
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
-    // Ask the host to capture keyboard and pointer input when the user clicks this pane
     ui.request_capture();
     read_input(frame, app);
     let theme = ui.theme;

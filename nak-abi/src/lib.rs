@@ -158,7 +158,8 @@ pub const FRAME_INPUT_CLOSING: u32 = 1 << 7;
 pub const FRAME_OUTPUT_ARENA_OVERFLOW: u32 = 1 << 0;
 /// Set in `FrameContext::output_flags` when the guest has another frame to show and asks the Host to call `render()` again.
 pub const FRAME_OUTPUT_REQUEST_REDRAW: u32 = 1 << 1;
-/// Set in `FrameContext::output_flags` when a click inside the View gives the keys and the mouse to the guest.
+/// Set in `FrameContext::output_flags` when a click inside the View, or an Enter while the View is active and no control
+/// or text field in it has the focus, gives the keys and the mouse to the guest.
 pub const FRAME_OUTPUT_WANTS_CAPTURE: u32 = 1 << 2;
 /// Set in `FrameContext::output_flags` when the guest read the hover of an element in this frame, so the Host calls `render()` again when the element under the pointer changes. A guest that leaves it clear runs no code when the hover changes, and the Host paints its declared hover and pressed states by itself.
 pub const FRAME_OUTPUT_HOVER_WAKE: u32 = 1 << 3;

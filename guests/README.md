@@ -168,7 +168,7 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 
 - **Animations:** Call `ui.request_redraw()` each frame while animating, and drive motion from `frame.timestamp_us`.
 - **Scheduled wakes:** Call `ui.request_redraw_at(ts)` for a one-shot frame while the tab is visible, or `ui.request_wake_at(ts)` to keep ticking even while the tab is hidden (check `frame.is_hidden()` to skip building UI while hidden, as in [`clock`](clock/src/main.rs)).
-- **Game / canvas input:** Call `ui.request_capture()` to lock and capture keyboard and mouse input on click, then read events via `read_events(frame)` and check held keys with `frame.is_scancode_down(HID_KEY_W)`.
+- **Game / canvas input:** Call `ui.request_capture()` to lock and capture keyboard and mouse input on a click in the pane, or on Enter while no control or field of the pane has the focus, then read events via `read_events(frame)` and check held keys with `frame.is_scancode_down(HID_KEY_W)`.
 - **Dynamic titles:** Call `ui.title("Inbox (3)")` (or `ui.title_copy(&buf)`) to change the tab and window title for the current frame, overriding the default title set in `nak_main!`.
 
 ### Typography and fonts

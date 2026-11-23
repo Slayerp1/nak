@@ -445,6 +445,18 @@ impl Shell {
         self.get_capture().is_some()
     }
 
+    pub fn find_pointer_for_lock(&self) -> Option<PhysicalPosition<i32>> {
+        let capture = self.get_capture()?;
+        if capture.hidden_pointer != [NO_POINTER; 2] {
+            return None;
+        }
+        let rect = self.calculate_view_rects()[capture.view_index];
+        Some(PhysicalPosition::new(
+            (rect.min_x + rect.max_x) / 2,
+            (rect.min_y + rect.max_y) / 2,
+        ))
+    }
+
     pub fn write_window_title(&self, out: &mut String) {
         let view = self.get_active_view();
         out.clear();
@@ -956,6 +968,11 @@ impl Shell {
                 // guest as keys
                 Key::Named(NamedKey::Enter | NamedKey::Space) if has_keyboard_focus => {
                     return !event.repeat && self.press_keyboard_focus();
+                }
+                Key::Named(NamedKey::Enter) if !event.repeat && self.can_capture_by_enter() => {
+                    self.clear_text_selections();
+                    self.capture_view(self.get_tab().active_view);
+                    return true;
                 }
                 _ => {}
             }
@@ -2161,10 +2178,7 @@ impl Shell {
             self.clear_text_selections();
             self.activate_view(index);
             if self.get_view(index).wants_capture() {
-                self.focus_field(index, 0);
-                let hidden_pointer = [self.input.mouse_x, self.input.mouse_y];
-                self.record_pointer_left();
-                self.mode = Mode::Captured(Capture::new(index, hidden_pointer));
+                self.capture_view(index);
                 return;
             }
             self.solve_view_hit_test(index);
@@ -2215,6 +2229,13 @@ impl Shell {
             }
         }
         self.select_text_to_pointer(view_index, unit, None);
+    }
+
+    fn capture_view(&mut self, index: usize) {
+        self.focus_field(index, 0);
+        let hidden_pointer = [self.input.mouse_x, self.input.mouse_y];
+        self.record_pointer_left();
+        self.mode = Mode::Captured(Capture::new(index, hidden_pointer));
     }
 
     fn close_tab_under_pointer(&mut self, window_w: u32, window_h: u32) -> bool {
@@ -2836,6 +2857,15 @@ impl Shell {
         true
     }
 
+    fn can_capture_by_enter(&self) -> bool {
+        let view = self.get_active_view();
+        matches!(self.mode, Mode::Idle)
+            && !self.menu_visible
+            && view.wants_capture()
+            && view.input.keyboard_focus == 0
+            && view.input.field_edit.is_none()
+    }
+
     fn move_field_caret(&mut self, index: usize, step: isize, x: Option<i32>) -> bool {
         let extends_selection = self.modifiers.shift_key();
         let (view, fonts) = self.get_view_with_fonts(index);
@@ -3289,7 +3319,9 @@ impl Shell {
         let queue = &mut view.input.queue;
         if let Some(scancode) = scancode {
             let logical_key = calculate_logical_key(logical_key);
-            queue.press_key(scancode, logical_key, is_repeat, modifiers);
+            if !queue.press_key(scancode, logical_key, is_repeat, modifiers) {
+                return false;
+            }
         }
         let is_typed = queue.push_text(text.unwrap_or_default(), modifiers);
         scancode.is_some() || is_typed

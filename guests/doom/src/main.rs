@@ -36,7 +36,7 @@ const FULL_HUD: HudForm = HudForm {
     shows_title: true,
     count_labels: ["Kills ", "Items ", "Secrets "],
     count_separator: " / ",
-    play_hint: "Click to play, hold Esc to leave",
+    play_hint: "Click or press Enter to play, hold Esc to leave",
 };
 const COMPACT_HUD: HudForm = HudForm {
     height: 36,

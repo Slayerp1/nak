@@ -2744,6 +2744,44 @@ fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_key_and_button_rea
     );
 }
 
+// Catches an Enter that takes the keys from a pane that never asked for them, from a focused control or under the open
+// menu, a repeat of that Enter that reaches the guest with no press, and a lock with no point inside the pane when the
+// capture has no pointer, or with one when a click started it.
+#[test]
+fn enter_captures_a_pane_that_asked_with_nothing_in_focus_and_its_repeat_never_reaches_the_guest() {
+    let files = GuestFiles::write("capture_by_enter", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "showcase");
+    buffers.draw(&mut shell);
+    assert!(!shell.can_capture_by_enter());
+
+    let mut shell = open_workspace_guest(&files, "keys");
+    buffers.draw(&mut shell);
+    shell.menu_visible = true;
+    assert!(!shell.can_capture_by_enter());
+    shell.menu_visible = false;
+    shell.get_view_mut(0).set_keyboard_focus(INPUT_LINE);
+    assert!(!shell.can_capture_by_enter());
+    shell.get_view_mut(0).set_keyboard_focus(0);
+    assert!(shell.can_capture_by_enter());
+
+    shell.capture_view(0);
+    let pointer = shell.find_pointer_for_lock().unwrap();
+    assert!(shell.calculate_view_rects()[0].contains(pointer.x, pointer.y));
+    let key = PhysicalKey::Code(KeyCode::Enter);
+    let logical_key = Key::Named(NamedKey::Enter);
+    assert!(!shell.apply_captured_key(key, &logical_key, None, true, true));
+    buffers.draw(&mut shell);
+    assert_eq!(
+        read_shown_input(shell.get_view(0)),
+        ShownInput::new_captured(&[], 0)
+    );
+    assert!(shell.get_view(0).read_guest_events().is_empty());
+
+    let shell = open_captured_keys(&files, &mut buffers);
+    assert_eq!(shell.find_pointer_for_lock(), None);
+}
+
 // Catches a way out of the capture that leaves the keys with the guest or leaves its last keys held in the guest, a
 // file drop that keeps the capture or lands away from its drop point, a short Esc that ends the capture or never
 // reaches the guest, and a press right after the Esc that finds no pointer.

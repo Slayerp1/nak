@@ -19,6 +19,10 @@
 //!
 //! Every builder takes a `Style` configured via `const` methods such as
 //! `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`.
+//! Reusable styles can live in `const` values, in helper functions that take `&Theme`, or in
+//! modifiers chained with `Style::apply`.
+//! Styles with hover paints, size bounds, or fluid lengths (`Style<Ext>`) can be baked once
+//! before a loop with `Ui::bake`.
 //! Sizes are integer logical pixels, which the Host draws at the scale of the display in
 //! `FrameContext::scale_permille`, and colors are straight-alpha `0xRRGGBBAA` (`0xFF00_0080` is
 //! half-transparent red).
@@ -1606,6 +1610,12 @@ impl<E: Copy> Style<E> {
         self.element.layout_flags = flags | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT;
         self
     }
+
+    /// Passes `self` to `f` and returns its result, letting style helpers chain from left to right.
+    #[inline]
+    pub fn apply<R>(self, f: impl FnOnce(Self) -> R) -> R {
+        f(self)
+    }
 }
 
 impl Style {
@@ -2520,5 +2530,23 @@ mod tests {
                 assert!(plain & !ID_PLAIN_MASK == 0 && plain != 0);
             }
         }
+    }
+
+    // Catches a broken Style::apply chain across plain styles and Style<Ext> modifiers
+    #[test]
+    fn style_apply_chains_plain_and_ext_modifiers() {
+        let compact = |style: Style| style.pad(4).gap(2);
+        let bounded = |style: Style| style.min_w(120);
+        let styled = Style::new()
+            .pad(16)
+            .bg(MOCHA_SURFACE0)
+            .apply(compact)
+            .apply(bounded)
+            .w(240);
+        assert_eq!(styled.element.padding, [4; 4]);
+        assert_eq!(styled.element.gap, 2);
+        assert_eq!(styled.element.bg_color, MOCHA_SURFACE0);
+        assert_eq!(styled.element.width, 240);
+        assert_eq!(styled.ext.min_w, 120);
     }
 }

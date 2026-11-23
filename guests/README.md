@@ -174,6 +174,61 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 
 ## Common Patterns
 
+### First-frame initialization
+
+Keep large `App` structs all zeros in `nak_main!` so they stay in `.bss` (0 bytes in the `.nak` image on disk), and run one-time defaults or heap allocations when `frame.is_first_frame()` is `true`. Marking the helper `#[cold]` and `#[inline(never)]` keeps one-time setup code out of the hot `render` path:
+
+```rust
+#[cold]
+#[inline(never)]
+fn init(app: &mut App) {
+    app.newsletter = true;
+}
+
+fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+    if frame.is_first_frame() {
+        init(app);
+    }
+    // ...
+}
+```
+
+### Reusable styles and components
+
+Every `Style` method is `const fn` and `Style` is `Copy`, so reusable styles work at compile time with zero runtime lookup overhead:
+
+```rust
+const CARD: Style = Style::new().col().pad(16).gap(8).radius(8);
+
+fn card_style(theme: &Theme) -> Style {
+    CARD.bg(theme.surface).border(theme.border, 1)
+}
+
+fn compact(style: Style) -> Style {
+    style.pad(8).gap(4)
+}
+
+// Chain modifiers left to right with Style::apply, or override fields directly:
+let style = card_style(ui.theme).apply(compact).w(300);
+```
+
+When a reusable style carries hover/active paints, size bounds, or fluid lengths (`Style<Ext>`) and is emitted inside a loop, call `ui.bake(...)` once before the loop so the extension record is written only once per frame:
+
+```rust
+let row = ui.bake(
+    Style::new()
+        .row()
+        .expand_w()
+        .pad(8)
+        .hover(Paint::new().bg(ui.theme.surface_hover)),
+);
+for i in 0..count {
+    ui.container(row.id(item_id("row", i)), |ui| { /* ... */ });
+}
+```
+
+To group parent and child styles together without collisions (the Rust equivalent of scoped component styles), wrap them in a helper function such as `fn write_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui))`. Any child with `id == 0` (the default) inherits hover and active state from its nearest ancestor with an ID, enabling group hover effects.
+
 ### Handle events at the top of `render`
 
 In immediate mode, checking `response.clicked` halfway through `render` means anything emitted earlier in the frame still reflects the old state. To avoid a one-frame lag, handle clicks and field submissions at the top of `render`:
@@ -268,7 +323,7 @@ ui.container(Style::new().overlay().offset(0, y - H), |ui| {
 
 During development, press `F12` to open DevTools and inspect your app's live Frame Arena usage (including overflow warnings), heap usage, and per-frame instruction count against the budget.
 
-- **Zero-initialize large `App` structs:** Even one non-zero field in `App`'s initializer embeds the entire `App` struct into your `.nak` binary on disk. If `App` holds large arrays or `TextBuffer`s, initialize it to all zeros and set default values on the first frame (see [`form`](form/src/main.rs)).
+- **Zero-initialize large `App` structs:** Even one non-zero field in `App`'s initializer embeds the entire `App` struct into your `.nak` binary on disk. If `App` holds large arrays or `TextBuffer`s, initialize it to all zeros and set default values inside `if frame.is_first_frame()` (see [`form`](form/src/main.rs)).
 - **Region defaults:** Frame Arena defaults to **1 MB** (max 16 MB), heap to **1 MB** (max 64 MB), and stack to **256 KB** (max 4 MB). Elements written past the end of the Frame Arena are dropped silently (check `ui.has_overflowed()` to break early out of large loops).
 - **Instruction budget:** First frame gets **160,000,000** instructions, subsequent frames get **35,000,000**. Exceeding the budget, panicking, or breaking a frame rule stops the app cleanly and displays an error banner in its pane.
 

@@ -54,7 +54,6 @@ const ALERTING: Status = Status {
 
 #[rustfmt::skip]
 struct App {
-    is_initialized    : bool,
     card_count        : u32,
     layout            : Layout,
     live              : bool,
@@ -70,10 +69,15 @@ enum Layout {
     Masonry,
 }
 
+#[cold]
+#[inline(never)]
+fn init(app: &mut App) {
+    write_u32_into_count_text(&mut app.count_text, DEFAULT_CARD_COUNT);
+}
+
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
-    if !app.is_initialized {
-        app.is_initialized = true;
-        write_u32_into_count_text(&mut app.count_text, DEFAULT_CARD_COUNT);
+    if frame.is_first_frame() {
+        init(app);
     }
     ui.sync_text(COUNT_FIELD, &mut app.count_text);
     let is_count_focused = frame.focused_id == COUNT_FIELD;
@@ -268,7 +272,6 @@ struct Status {
 nak_main!(
     render,
     state: App = App {
-        is_initialized: false,
         card_count: DEFAULT_CARD_COUNT,
         layout: Layout::Grid,
         live: false,

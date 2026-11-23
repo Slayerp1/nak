@@ -87,6 +87,7 @@ const PERMILLE_MAX: u32 = 1000;
 const ANIMATION_STEP_US: u64 = 2_000;
 const MAX_ANIMATION_FRAME_STEP: u32 = 50;
 const PROGRESS_WIDTH: u16 = 240;
+const PERMILLE_TEXT_WIDTH: u16 = 96;
 const CARD_WIDTH: u16 = 220;
 #[rustfmt::skip]
 const CARDS: [Card; 6] = [
@@ -122,19 +123,21 @@ const CANVAS_LINE_STEP: u32 = 16;
 const WHITE: u32 = 0xFFFF_FFFF;
 const FLUID_PAGE: u8 = 1;
 const FLUID_FLOOR: u16 = 320;
-const FLUID_CEIL: u16 = 1200;
-const FLUID_PADDING: [u16; 2] = [16, 48];
-const FLUID_GAP: [u16; 2] = [8, 24];
-const FLUID_RADIUS: [u16; 2] = [8, 32];
-const FLUID_TITLE_PX: [u16; 2] = [24, 48];
-const FLUID_BODY_PX: [u16; 2] = [14, 24];
-const FLUID_CIRCLE_PX: [u16; 2] = [40, 96];
+const FLUID_CEIL: u16 = 2560;
+const FLUID_PADDING: [u16; 2] = [12, 72];
+const FLUID_GAP: [u16; 2] = [6, 36];
+const FLUID_RADIUS: [u16; 2] = [4, 48];
+const FLUID_TITLE_PX: [u16; 2] = [20, 80];
+const FLUID_BODY_PX: [u16; 2] = [14, 32];
+const FLUID_CIRCLE_PX: [u16; 2] = [32, 160];
 const FLUID_BOX_FLOOR: u16 = 200;
-const FLUID_BOX_CEIL: u16 = 600;
-const FLUID_NOTE_PX: [u16; 2] = [12, 20];
+const FLUID_BOX_CEIL: u16 = 800;
+const FLUID_BOX_PERMILLE: u16 = 750;
+const FLUID_NOTE_PX: [u16; 2] = [14, 32];
+const FLUID_FIXED_NOTE_PX: u16 = 20;
 const FLUID_BODY: &str = "Resize the window or a view, or drag the divider of a split. The padding, the gap, the corners, the circle and the texts of this card follow the width of the pane, and no guest code runs for that.";
-const FLUID_BOX_NOTE: &str = "This line follows the box it sits in.";
-const FLUID_PAGE_NOTE: &str = "This line follows the pane through the box.";
+const FLUID_BOX_NOTE: &str = "The size of this line follows the width of this box.";
+const FLUID_PAGE_NOTE: &str = "The size of this line follows the width of the pane.";
 const FLUID_FIXED_NOTE: &str = "This line keeps its size.";
 
 static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
@@ -142,7 +145,6 @@ static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
 // with its 1 MB of notes into the .data of the .nak
 #[rustfmt::skip]
 struct App {
-    is_initialized      : bool,
     section             : u32,
     clicks              : u32,
     warning_on          : bool,
@@ -161,17 +163,22 @@ struct App {
     sample_styles       : [bool; SAMPLE_STYLES.len()],
 }
 
+#[cold]
+#[inline(never)]
+fn init(app: &mut App) {
+    app.permille = FIRST_PERMILLE;
+    app.sample_px = FIRST_SAMPLE_PX;
+}
+
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
-    if !app.is_initialized {
-        app.is_initialized = true;
-        app.permille = FIRST_PERMILLE;
-        app.sample_px = FIRST_SAMPLE_PX;
+    if frame.is_first_frame() {
+        init(app);
     }
     let tick = (frame.timestamp_us / ANIMATION_STEP_US) as u32;
     apply_click(app, frame.clicked_id, tick);
     let section = app.section;
     let root = Style::new().col().bg(ui.theme.bg);
-    let root = if section == CANVAS_SECTION {
+    let root = if is_shown(section, CANVAS_SECTION) {
         root.id(ROOT).watch()
     } else {
         root
@@ -196,7 +203,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
                 write_masonry(ui);
                 write_picture(ui);
             }
-            if section == CANVAS_SECTION {
+            if is_shown(section, CANVAS_SECTION) {
                 write_canvas(ui, frame, app);
             }
             if is_shown(section, FLUID) {
@@ -350,8 +357,9 @@ fn write_telemetry(ui: &mut Ui, app: &mut App, tick: u32) {
                 ui.progress_bar(permille as u16, tone);
             });
             ui.icon_button(MORE, ICON_PLUS, Variant::Secondary);
-            let value = Style::new();
-            ui.text(value, (permille, " / ", PERMILLE_MAX));
+            ui.container(Style::new().row().end_main().w(PERMILLE_TEXT_WIDTH), |ui| {
+                ui.text(Style::new(), (permille, " / ", PERMILLE_MAX));
+            });
             ui.toggle(ANIMATE, "Animate", animating);
         });
         ui.container(Style::new().col().expand_w().gap(4), |ui| {
@@ -554,15 +562,16 @@ fn write_fluid(ui: &mut Ui) {
             let [body_floor, body] = FLUID_BODY_PX;
             let body = Style::new().font_size(body).text_color(theme.text_muted);
             ui.text(body.wrap().expand_w().cq_font_size(body_floor), FLUID_BODY);
-            let fluid_box = Style::new().col().expand_w().bg(theme.surface);
+            let fluid_box = Style::new().col().w_permille(FLUID_BOX_PERMILLE);
+            let fluid_box = fluid_box.bg(theme.bg).border(theme.surface_active, 1);
             let fluid_box = fluid_box.pad(pad_floor).gap(gap_floor).radius(radius_floor);
             ui.container(fluid_box.cq_track(FLUID_BOX_FLOOR, FLUID_BOX_CEIL), |ui| {
                 let [note_floor, note] = FLUID_NOTE_PX;
-                let fixed = Style::new().font_size(note).wrap().expand_w();
-                let note = fixed.cq_font_size(note_floor);
+                let line = Style::new().wrap().expand_w();
+                let note = line.font_size(note).cq_font_size(note_floor);
                 ui.text(note, FLUID_BOX_NOTE);
                 ui.text(note.cq_of(FLUID_PAGE), FLUID_PAGE_NOTE);
-                ui.text(fixed, FLUID_FIXED_NOTE);
+                ui.text(line.font_size(FLUID_FIXED_NOTE_PX), FLUID_FIXED_NOTE);
             });
         });
     });
@@ -591,7 +600,6 @@ struct SampleStyle {
 nak_main!(
     render,
     state: App = App {
-        is_initialized: false,
         section: ALL,
         clicks: 0,
         warning_on: false,

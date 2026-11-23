@@ -76,7 +76,7 @@ pub const BAR_HEIGHT: u16 = 32;
 // frame, so a guest that asks for tens of thousands of new glyphs in every frame keeps the window answering
 pub const VIEW_BAKE_BUDGET: Duration = Duration::from_millis(16);
 const REVEAL_ZONE_PX: u16 = BAR_HEIGHT / 2;
-const BAR_REVEAL_DURATION: Duration = Duration::from_millis(2500);
+const BAR_REVEAL_DURATION: Duration = Duration::from_millis(1500);
 const BODY_PADDING: u16 = 8;
 const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
 const MULTI_CLICK_DISTANCE_PX: u16 = 4;

@@ -578,11 +578,26 @@ impl<const N: usize> Default for TextBuffer<N> {
 #[repr(transparent)]
 pub struct Frame(FrameContext);
 
+impl Frame {
+    /// Returns `true` during the first call of `render` for this guest instance, and `false` on every later frame.
+    #[inline]
+    pub fn is_first_frame(&self) -> bool {
+        FRAME_GEN.load(Ordering::Relaxed) == 1
+    }
+}
+
 impl Deref for Frame {
     type Target = FrameContext;
 
     fn deref(&self) -> &FrameContext {
         &self.0
+    }
+}
+
+const fn next_frame_gen(prev: u32) -> u32 {
+    match prev.wrapping_add(1) {
+        0 => 2,
+        next => next,
     }
 }
 
@@ -595,10 +610,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
     let frame = unsafe { &*ctx.cast::<Frame>() };
     HEAP_OFFSET.store(frame.heap_offset, Ordering::Relaxed);
     HEAP_SIZE.store(frame.heap_size, Ordering::Relaxed);
-    let frame_gen = match FRAME_GEN.load(Ordering::Relaxed).wrapping_add(1) {
-        0 => 1,
-        frame_gen => frame_gen,
-    };
+    let frame_gen = next_frame_gen(FRAME_GEN.load(Ordering::Relaxed));
     FRAME_GEN.store(frame_gen, Ordering::Relaxed);
     let usable_end = frame.calculate_input_base();
     let has_splice = frame.input_flags & (FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED)
@@ -747,7 +759,8 @@ pub const fn calculate_app_id(name: &str) -> [u8; 16] {
 /// initializer after `render` holds one instance across frames and passes `&mut App` as the third
 /// argument to `render` (see `guests/README.md` for examples).
 /// Non-zero initializers place the entire `App` symbol into `.data` in the `.nak` image, so an `App`
-/// with a large `TextBuffer` or array starts all zeros and sets its other values in the first frame.
+/// with a large `TextBuffer` or array starts all zeros and sets its other values when
+/// `frame.is_first_frame()` is `true`.
 /// Optional trailing region overrides accept `stack_size` (default 256 KB, max 4 MB),
 /// `frame_arena_size` (default 1 MB, max 16 MB), `heap_size` (default 1 MB, max 64 MB), and
 /// `app_version` (default 1), with memory sizes rounded up to 16 KB pages by `nak-pack`.
@@ -901,6 +914,17 @@ mod tests {
         assert_eq!(buffer.as_str(), "axyc");
         buffer.apply_splice_in_frame(&splice(4, 4, 0, "z"), "z", NEXT_FRAME);
         assert_eq!(buffer.as_str(), "axyc");
+    }
+
+    // Catches a frame generation wrap that lands on 0 or 1, which would collide with an unwritten
+    // TextBuffer or replay first frame initialization
+    #[test]
+    fn frame_generation_reaches_one_on_the_first_frame_and_wraps_to_two() {
+        assert_eq!(next_frame_gen(0), 1);
+        assert_eq!(next_frame_gen(1), 2);
+        assert_eq!(next_frame_gen(2), 3);
+        assert_eq!(next_frame_gen(u32::MAX - 1), u32::MAX);
+        assert_eq!(next_frame_gen(u32::MAX), 2);
     }
 
     // Catches an offset past the end of the Frame Arena that underflows the bound check and reads outside the input region.

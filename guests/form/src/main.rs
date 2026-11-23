@@ -22,21 +22,25 @@ const MESSAGE_HEIGHT: u16 = 96;
 // and its text buffers into the .data of the .nak
 #[rustfmt::skip]
 struct App {
-    is_initialized : bool,
-    plan           : u32,
-    newsletter     : bool,
-    public         : bool,
-    sent_count     : u32,
-    sent_name      : TextBuffer<NAME_BYTES>,
-    sent_plan      : u32,
-    name           : TextBuffer<NAME_BYTES>,
-    message        : TextBuffer<MESSAGE_BYTES>,
+    plan       : u32,
+    newsletter : bool,
+    public     : bool,
+    sent_count : u32,
+    sent_name  : TextBuffer<NAME_BYTES>,
+    sent_plan  : u32,
+    name       : TextBuffer<NAME_BYTES>,
+    message    : TextBuffer<MESSAGE_BYTES>,
+}
+
+#[cold]
+#[inline(never)]
+fn init(app: &mut App) {
+    app.newsletter = true;
 }
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
-    if !app.is_initialized {
-        app.is_initialized = true;
-        app.newsletter = true;
+    if frame.is_first_frame() {
+        init(app);
     }
     // Pull any user edit into app.name before checking submission at the top of render
     ui.sync_text(NAME, &mut app.name);
@@ -137,7 +141,6 @@ fn write_summary_row(ui: &mut Ui, label: &str, value: impl TextSource) {
 nak_main!(
     render,
     state: App = App {
-        is_initialized: false,
         plan: 0,
         newsletter: false,
         public: false,

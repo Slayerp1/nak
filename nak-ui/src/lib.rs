@@ -53,8 +53,11 @@ use nak_abi::{
     A11Y_MODAL, A11Y_SELECTED, A11Y_TOGGLED, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
     ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE,
     ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
-    CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DISABLED_ID,
-    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_OFFSET,
+    CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
+    CQ_LERP_GAP, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS,
+    CQ_LERP_SHADOW, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DEFAULT_FONT_PX, DISABLED_ID,
+    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK,
+    EXT_CQ_TRACK_BLOCK_WORDS, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_OFFSET,
     EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
     EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
     EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, FONT_BOLD,
@@ -157,6 +160,7 @@ const PAINT_FIELDS: u32 = EXT_PAINT_BG
     | EXT_PAINT_RADIUS
     | EXT_PAINT_BORDER_WIDTH
     | EXT_PAINT_SHADOW;
+const CQ_BLUR_BITS: u32 = 0xFF << 16;
 const BUTTON_STYLE: Style = Style::new()
     .center_main()
     .center_cross()
@@ -323,7 +327,7 @@ impl<S: ElementSink> Ui<S> {
         let base_ext_idx = element.ext_idx;
         let has_layout = (ext.min_w | ext.max_w | ext.min_h | ext.max_h | ext.line_gap_plus_one)
             != 0
-            || ext.offset_mask != 0;
+            || (ext.cq_track | ext.cq_lengths[3] | ext.offset_mask) != 0;
         let ext_idx = if base_ext_idx == 0 && !has_layout {
             let hover = ext.hover.unwrap_or(Paint::NONE);
             let active = ext.active.unwrap_or(Paint::NONE);
@@ -1660,6 +1664,63 @@ impl Style {
         self.to_ext().offset_permille(x, y)
     }
 
+    /// Makes the element a track for the `cq_*` lengths of the elements inside it. The progress of the track is 0 up to an
+    /// inner width of `floor` logical pixels, 1 from `ceil` on, and goes from 0 to 1 between the two. A track with no width
+    /// keeps the width of its content at full size, so a track that follows the room it gets has `expand_w`, a width or a
+    /// share. A guest frame with `floor >= ceil` fails with `InvalidElementExt`, and with both at 0 the element is no track.
+    pub const fn cq_track(self, floor: u16, ceil: u16) -> Style<Ext> {
+        self.to_ext().cq_track(floor, ceil)
+    }
+
+    /// Names the track of the element with `name` for `cq_of`, and 0 is no name. An element with no `cq_track` takes no name.
+    pub const fn cq_name(self, name: u8) -> Style<Ext> {
+        self.to_ext().cq_name(name)
+    }
+
+    /// Sets the padding of all four sides to `px` pixels at the floor of the nearest track above the element. The padding goes
+    /// from `px` at the floor to the padding of `pad` at the ceil, and with no track above the element it stays as `pad` sets it.
+    pub const fn cq_pad(self, px: u16) -> Style<Ext> {
+        self.to_ext().cq_pad(px)
+    }
+
+    /// Like `cq_pad`, with the left and the right padding at `x` pixels and the top and the bottom padding at `y` pixels.
+    pub const fn cq_pad_xy(self, x: u16, y: u16) -> Style<Ext> {
+        self.to_ext().cq_pad_xy(x, y)
+    }
+
+    /// Sets the gap to `px` pixels at the floor of the track, as `cq_pad` sets the padding.
+    pub const fn cq_gap(self, px: u16) -> Style<Ext> {
+        self.to_ext().cq_gap(px)
+    }
+
+    /// Sets the font size to `px` pixels at the floor of the track, as `cq_pad` sets the padding. A size of 0 counts as 14
+    /// and a size above 1023 as 1023, as in `font_size`.
+    pub const fn cq_font_size(self, px: u16) -> Style<Ext> {
+        self.to_ext().cq_font_size(px)
+    }
+
+    /// Sets the corner radius to `px` pixels at the floor of the track, as `cq_pad` sets the padding.
+    pub const fn cq_radius(self, px: u16) -> Style<Ext> {
+        self.to_ext().cq_radius(px)
+    }
+
+    /// Sets the shadow blur to `px` pixels at the floor of the track, as `cq_pad` sets the padding.
+    pub const fn cq_shadow(self, px: u8) -> Style<Ext> {
+        self.to_ext().cq_shadow(px)
+    }
+
+    /// Takes the `cq_*` lengths of the element from the nearest track named `name` above it, past the tracks with other
+    /// names. A name of 0 keeps the name the `Style` already holds, and with no name they follow the nearest track.
+    pub const fn cq_of(self, name: u8) -> Style<Ext> {
+        self.to_ext().cq_of(name)
+    }
+
+    /// Moves the `cq_*` lengths of the element along a straight line between the floor and the ceil of the track. With no
+    /// call they follow a smoothstep.
+    pub const fn cq_linear(self) -> Style<Ext> {
+        self.to_ext().cq_linear()
+    }
+
     /// This style as a `Style<Ext>` with no paint and no bound, so the two arms of an `if` that sets `min_w` in one arm have one type. A guest that holds a `&mut Ui` turns a `Style<Ext>` into a `Style` with `Ui::bake`.
     pub const fn to_ext(self) -> Style<Ext> {
         Style {
@@ -1672,6 +1733,10 @@ impl Style {
                 min_h: 0,
                 max_h: 0,
                 line_gap_plus_one: 0,
+                cq_track: 0,
+                cq_name: 0,
+                cq_lengths: [0; 4],
+                cq_of: 0,
                 offset_mask: 0,
                 offset: [0; 2],
             },
@@ -1704,7 +1769,7 @@ impl Style {
     }
 }
 
-// Stable Rust has no const trait methods (`const_trait_impl`), so a const fn cannot call a method of `E`, and the nine
+// Stable Rust has no const trait methods (`const_trait_impl`), so a const fn cannot call a method of `E`, and the nineteen
 // builders of the record are written for `Style<Ext>` and again for `Style`
 impl Style<Ext> {
     /// Like the `hover` of `Style` above, on a style that already carries a record.
@@ -1763,6 +1828,76 @@ impl Style<Ext> {
         self.ext.offset = [x as u32, y as u32];
         self
     }
+
+    /// Like the `cq_track` of `Style` above, on a style that already carries a record.
+    pub const fn cq_track(mut self, floor: u16, ceil: u16) -> Self {
+        self.ext.cq_track = floor as u32 | (ceil as u32) << 16;
+        self
+    }
+
+    /// Like the `cq_name` of `Style` above, on a style that already carries a record.
+    pub const fn cq_name(mut self, name: u8) -> Self {
+        self.ext.cq_name = name;
+        self
+    }
+
+    /// Like the `cq_pad` of `Style` above, on a style that already carries a record.
+    pub const fn cq_pad(self, px: u16) -> Self {
+        self.cq_pad_xy(px, px)
+    }
+
+    /// Like the `cq_pad_xy` of `Style` above, on a style that already carries a record.
+    pub const fn cq_pad_xy(mut self, x: u16, y: u16) -> Self {
+        let sides = y as u32 | (x as u32) << 16;
+        self.ext.cq_lengths[0] = sides;
+        self.ext.cq_lengths[1] = sides;
+        self.with_cq_flag(CQ_LERP_PADDING)
+    }
+
+    /// Like the `cq_gap` of `Style` above, on a style that already carries a record.
+    pub const fn cq_gap(mut self, px: u16) -> Self {
+        self.ext.cq_lengths[2] = (self.ext.cq_lengths[2] & 0xFFFF_0000) | px as u32;
+        self.with_cq_flag(CQ_LERP_GAP)
+    }
+
+    /// Like the `cq_font_size` of `Style` above, on a style that already carries a record.
+    pub const fn cq_font_size(mut self, px: u16) -> Self {
+        let px = match px {
+            0 => DEFAULT_FONT_PX,
+            px if px > FONT_PX_MASK => FONT_PX_MASK,
+            px => px,
+        };
+        self.ext.cq_lengths[2] = (self.ext.cq_lengths[2] & 0xFFFF) | (px as u32) << 16;
+        self.with_cq_flag(CQ_LERP_FONT_SIZE)
+    }
+
+    /// Like the `cq_radius` of `Style` above, on a style that already carries a record.
+    pub const fn cq_radius(mut self, px: u16) -> Self {
+        self.ext.cq_lengths[3] = (self.ext.cq_lengths[3] & 0xFFFF_0000) | px as u32;
+        self.with_cq_flag(CQ_LERP_RADIUS)
+    }
+
+    /// Like the `cq_shadow` of `Style` above, on a style that already carries a record.
+    pub const fn cq_shadow(mut self, px: u8) -> Self {
+        self.ext.cq_lengths[3] = (self.ext.cq_lengths[3] & !CQ_BLUR_BITS) | (px as u32) << 16;
+        self.with_cq_flag(CQ_LERP_SHADOW)
+    }
+
+    /// Like the `cq_of` of `Style` above, on a style that already carries a record.
+    pub const fn cq_of(mut self, name: u8) -> Self {
+        self.ext.cq_of = name;
+        self
+    }
+
+    /// Like the `cq_linear` of `Style` above, on a style that already carries a record.
+    pub const fn cq_linear(self) -> Self {
+        self.with_cq_flag(CQ_LERP_LINEAR)
+    }
+
+    const fn with_cq_flag(mut self, flag: u8) -> Self {
+        self.ext.cq_lengths[3] |= (flag as u32) << CQ_LERP_FLAGS_SHIFT;
+        self
+    }
 }
 
 impl Default for Style {
@@ -1772,7 +1907,7 @@ impl Default for Style {
 }
 
 /// Optional extra properties attached to a `Style`, such as hover and pressed `Paint` states,
-/// min and max size bounds, line gap, and overlay offsets.
+/// min and max size bounds, line gap, overlay offsets, and a `cq_track` and the `cq_*` lengths.
 /// When layered on an existing `Style`, `None` or `0` keeps the base value while an empty `Paint`
 /// clears the hover or pressed override.
 #[rustfmt::skip]
@@ -1785,6 +1920,10 @@ pub struct Ext {
     min_h             : u16,
     max_h             : u16,
     line_gap_plus_one : u16,
+    cq_track          : u32,
+    cq_lengths        : [u32; 4],
+    cq_name           : u8,
+    cq_of             : u8,
     offset_mask       : u32,
     offset            : [u32; 2],
 }
@@ -2170,6 +2309,30 @@ fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord 
         words[len + 2] = line_gap;
         len += EXT_SIZING_BLOCK_WORDS;
     }
+    let ext_flags = ext.cq_lengths[3] >> CQ_LERP_FLAGS_SHIFT;
+    let flags = ext_flags | read_base(EXT_CQ_LERP, 3) >> CQ_LERP_FLAGS_SHIFT;
+    if (flags & CQ_LERP_LENGTH_FLAGS as u32) != 0 {
+        let pick = |flag: u8, word: usize, bits: u32| {
+            let lengths = if (ext_flags & u32::from(flag)) != 0 {
+                ext.cq_lengths[word]
+            } else {
+                read_base(EXT_CQ_LERP, word)
+            };
+            lengths & bits
+        };
+        words[0] |= EXT_CQ_LERP;
+        words[len] = pick(CQ_LERP_PADDING, 0, u32::MAX);
+        words[len + 1] = pick(CQ_LERP_PADDING, 1, u32::MAX);
+        words[len + 2] = pick(CQ_LERP_GAP, 2, 0xFFFF) | pick(CQ_LERP_FONT_SIZE, 2, 0xFFFF_0000);
+        words[len + 3] = pick(CQ_LERP_RADIUS, 3, 0xFFFF)
+            | pick(CQ_LERP_SHADOW, 3, CQ_BLUR_BITS)
+            | flags << CQ_LERP_FLAGS_SHIFT;
+        words[len + 4] = match ext.cq_of {
+            0 => read_base(EXT_CQ_LERP, 4),
+            name => name.into(),
+        };
+        len += EXT_CQ_LERP_BLOCK_WORDS;
+    }
     let (offset_mask, offset) = match ext.offset_mask {
         0 => (
             base_mask & (EXT_OFFSET | EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE),
@@ -2181,6 +2344,19 @@ fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord 
         words[0] |= offset_mask;
         words[len..len + EXT_OFFSET_BLOCK_WORDS].copy_from_slice(&offset);
         len += EXT_OFFSET_BLOCK_WORDS;
+    }
+    let track = match ext.cq_track {
+        0 => read_base(EXT_CQ_TRACK, 0),
+        track => track,
+    };
+    if track != 0 {
+        words[0] |= EXT_CQ_TRACK;
+        words[len] = track;
+        words[len + 1] = match ext.cq_name {
+            0 => read_base(EXT_CQ_TRACK, 1),
+            name => name.into(),
+        };
+        len += EXT_CQ_TRACK_BLOCK_WORDS;
     }
 
     if words[0] == 0 {

@@ -42,21 +42,22 @@ use crate::view::{
 };
 use nak_abi::{
     A11Y_KNOWN_BITS, ABI_VERSION, ARENA_CODE_OFFSET, CONTAINER_GRID, CONTAINER_MODE_MASK,
-    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, DEFAULT_FRAME_ARENA_SIZE,
-    DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
+    CQ_LERP_LINEAR, CQ_LERP_PADDING, DEFAULT_FRAME_ARENA_SIZE, DEFAULT_SCALE_PERMILLE,
+    DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK,
     EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE,
-    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING, EnvelopeError, FONT_RESERVED_BITS,
-    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_ARENA_OVERFLOW,
-    FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HeaderError,
-    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y,
-    LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAX_DESCRIPTION_SIZE,
-    MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE,
-    MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION, MetadataTextError, NakHeader, NakManifestSection,
-    OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, PRIM_KIND_SHADOW, SectionLayout,
-    TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, TextSplice,
-    UiElement, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, WireRequest, WireResponse,
-    count_ext_record_words, parse_nak_envelope,
+    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING, EnvelopeError, FONT_PX_MASK,
+    FONT_RESERVED_BITS, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED,
+    FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive,
+    HEADING_LEVEL_MASK, HeaderError, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
+    LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS,
+    MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE, MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION,
+    MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK,
+    PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS,
+    PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION,
+    TLV_TAG_TITLE, TextSplice, UiElement, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, WireRequest,
+    WireResponse, count_ext_record_words, parse_nak_envelope,
 };
 use nak_ui::{TextSpliceInput, U32_DIGITS};
 
@@ -163,9 +164,9 @@ const SHOWCASE_START_US: u64 = 1_000_000;
 const SHOWCASE_FRAME_STEPS: u64 = 20;
 const SHOWCASE_GAP_US: u64 = 10_000_000;
 const SERVED_NAME: &str = "hello.nak";
-const STRESS_PAINTS: usize = 100;
+const STRESS_PAINTS: usize = 200;
 const STRESS_PAINT_MIN_W: u32 = 8;
-const STRESS_LARGEST_EXT_WORDS: usize = 1024;
+const STRESS_LARGEST_EXT_WORDS: usize = 2048;
 const DASHBOARD_VIEW_W: u16 = 1280;
 const DASHBOARD_VIEW_H: u16 = 800;
 const DASHBOARD_CARDS: usize = 10_000;
@@ -1087,6 +1088,44 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     let shifted = [EXT_OFFSET, 0, 0];
     let px_past = (MAX_OFFSET_PX + 1) as u32;
     let permille_past = [EXT_OFFSET | EXT_OFFSET_Y_PERMILLE, 0, 10_001];
+    let track = |bounds: u32, name: u32| [EXT_CQ_TRACK, bounds, name];
+    let lengths = |font: u32, flags: u8, name: u32| {
+        let flags = u32::from(flags) << CQ_LERP_FLAGS_SHIFT;
+        [EXT_CQ_LERP, 0, 0, font << 16, flags, name]
+    };
+    let valid_track = 100 | 300 << 16;
+    let hover_and_track = [
+        hover | EXT_CQ_TRACK,
+        valid_track,
+        0,
+        0,
+        0,
+        300 | 100 << 16,
+        0,
+    ];
+    let padding_flag = u32::from(CQ_LERP_PADDING) << CQ_LERP_FLAGS_SHIFT;
+    let linear_flag = u32::from(CQ_LERP_LINEAR) << CQ_LERP_FLAGS_SHIFT;
+    let hover_and_lengths = [
+        hover | EXT_CQ_LERP,
+        0,
+        0,
+        0,
+        padding_flag,
+        0,
+        0,
+        0,
+        linear_flag,
+        0,
+    ];
+    let offset_and_track = [
+        EXT_OFFSET | EXT_CQ_TRACK,
+        valid_track,
+        0,
+        300 | 100 << 16,
+        0,
+    ];
+    let unknown_flag = CQ_LERP_PADDING | 1 << 6;
+    let font_past = u32::from(FONT_PX_MASK) + 1;
     let stack = l.stack_offset;
     let ext_table = |name: &str, ext_offset: u32, ext_count: u32| {
         let error = LayoutError::InvalidExtTable {
@@ -1139,6 +1178,87 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             &[EXT_OFFSET, 0, px_past.wrapping_neg()],
         ),
         offset("offset past 10,000 thousandths", &permille_past),
+        ext(
+            "track with its floor at its ceil",
+            table,
+            3,
+            &track(300 | 300 << 16, 0),
+            1,
+        ),
+        ext(
+            "track with a high bit in its name",
+            table,
+            3,
+            &track(100 | 300 << 16, 1 << 8),
+            1,
+        ),
+        ext(
+            "track record past the table",
+            table,
+            2,
+            &track(100 | 300 << 16, 0),
+            1,
+        ),
+        ext(
+            "hover and a track with its floor above its ceil",
+            table,
+            7,
+            &hover_and_track,
+            1,
+        ),
+        ext(
+            "hover and lengths with no flag of a length",
+            table,
+            10,
+            &hover_and_lengths,
+            1,
+        ),
+        offset(
+            "offset and a track with its floor above its ceil",
+            &offset_and_track,
+        ),
+        ext(
+            "lengths with an unknown flag",
+            table,
+            6,
+            &lengths(0, unknown_flag, 0),
+            1,
+        ),
+        ext(
+            "lengths with no flag of a length",
+            table,
+            6,
+            &lengths(0, CQ_LERP_LINEAR, 0),
+            1,
+        ),
+        ext(
+            "lengths with a high bit in the name of their track",
+            table,
+            6,
+            &lengths(0, CQ_LERP_PADDING, 1 << 8),
+            1,
+        ),
+        ext(
+            "lengths with a font of 0",
+            table,
+            6,
+            &lengths(0, CQ_LERP_FONT_SIZE, 0),
+            1,
+        ),
+        ext(
+            "lengths with a font past FONT_PX_MASK",
+            table,
+            6,
+            &lengths(font_past, CQ_LERP_FONT_SIZE, 0),
+            1,
+        ),
+        ext(
+            "lengths record past the table",
+            table,
+            5,
+            &lengths(0, CQ_LERP_PADDING, 0),
+            1,
+        ),
     ]);
     rows
 }

@@ -20,6 +20,8 @@ pub(crate) const MAX_SCALE_PERMILLE: u16 = 10_000;
 /// The zooms of a page and of the interface, in percent, smallest first.
 pub const ZOOM_STEPS: [u16; 13] = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
 pub const DEFAULT_ZOOM_PCT: u16 = 100;
+/// The progress of a track at its ceil, 1 in 16.16.
+pub const CQ_PROGRESS_ONE: u32 = 1 << 16;
 #[cfg(target_arch = "x86_64")]
 const FACTOR_SHIFT: u32 = 26;
 #[cfg(target_arch = "x86_64")]
@@ -97,6 +99,30 @@ pub fn scale_element(elem: &UiElement, scale_permille: u16) -> UiElement {
     {
         scale_element_by_field(elem, scale_permille)
     }
+}
+
+/// The progress in 16.16 of a track for an inner width of `inner_w`, all in logical pixels, which is 0 up to `floor`, 1
+/// from `ceil` on, and a smoothstep between them or a straight line with `is_linear`. Pass 0 keeps `floor` below `ceil`
+/// in a guest frame, and a `ceil` at or below `floor` counts as one pixel above it.
+pub fn calculate_cq_progress(inner_w: i64, floor: u16, ceil: u16, is_linear: bool) -> u32 {
+    let one = u64::from(CQ_PROGRESS_ONE);
+    let [floor, ceil] = [floor, ceil].map(i64::from);
+    let ceil = ceil.max(floor + 1);
+    let t = (inner_w.clamp(floor, ceil) - floor) as u64 * one / (ceil - floor) as u64;
+    // `t * t` reaches 2^32 at 1, so the smoothstep stays inside `u64` up to 2^48
+    let eased = if is_linear {
+        t
+    } else {
+        (t * t * (3 * one - 2 * t)) >> 32
+    };
+    eased as u32
+}
+
+/// The pixels of a length at the 16.16 `progress` of its track, `floor_px` at 0 and `full_px` at 1, rounded down, with a
+/// `floor_px` below or above `full_px`.
+pub fn calculate_cq_length(floor_px: u32, full_px: u32, progress: u32) -> u32 {
+    let [floor_px, full_px] = [floor_px, full_px].map(i64::from);
+    (floor_px + (((full_px - floor_px) * i64::from(progress)) >> 16)) as u32
 }
 
 /// The device pixels at `to_permille` of `device_px` at `from_permille`, rounded to the nearest, so a scroll taken back and

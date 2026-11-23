@@ -92,3 +92,35 @@ fn a_length_past_the_range_of_a_u32_product_converts_at_every_scale() {
         }
     }
 }
+
+// Catches a progress above 0 up to the floor or below 1 from the ceil, a smoothstep or a line with another curve between them,
+// a smoothstep that overflows `u64` at the ceil, and a length that misses its floor at 0 or its full size at 1 or rounds
+// toward 0 when its floor lies above its full size.
+#[test]
+fn the_cq_progress_runs_from_0_at_the_floor_to_1_at_the_ceil_and_a_length_from_its_floor_to_its_full_size()
+ {
+    let half = CQ_PROGRESS_ONE / 2;
+    for is_linear in [false, true] {
+        let progress = |inner_w| calculate_cq_progress(inner_w, 100, 300, is_linear);
+        assert_eq!([progress(0), progress(100)], [0; 2]);
+        assert_eq!(
+            [progress(300), progress(i64::from(u16::MAX))],
+            [CQ_PROGRESS_ONE; 2]
+        );
+        assert_eq!(progress(200), half);
+    }
+    for [floor, ceil] in [[600, 600], [600, 400]] {
+        let progress = |inner_w| calculate_cq_progress(inner_w, floor, ceil, false);
+        assert_eq!([progress(600), progress(601)], [0, CQ_PROGRESS_ONE]);
+    }
+    assert_eq!(calculate_cq_progress(150, 100, 300, false), 10_240);
+    assert_eq!(calculate_cq_progress(150, 100, 300, true), 16_384);
+    let lengths = |floor_px, full_px, progress: [u32; 3]| {
+        progress.map(|progress| calculate_cq_length(floor_px, full_px, progress))
+    };
+    assert_eq!(lengths(10, 30, [0, half, CQ_PROGRESS_ONE]), [10, 20, 30]);
+    assert_eq!(
+        lengths(30, 10, [0, half + 1, CQ_PROGRESS_ONE]),
+        [30, 19, 10]
+    );
+}

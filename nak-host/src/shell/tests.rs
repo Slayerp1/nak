@@ -25,7 +25,7 @@ use crate::sandbox::test_support::{
     counted_output_loop_image, signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
-use crate::scale::{DEFAULT_ZOOM_PCT, to_logical_size};
+use crate::scale::{CQ_PROGRESS_ONE, DEFAULT_ZOOM_PCT, to_logical_size};
 use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences};
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
@@ -1687,6 +1687,27 @@ fn a_showcase_resize_reaches_the_guest_in_its_frame_and_the_canvas_takes_its_dev
     shell.apply_shell_action(NEW_TAB, 1000, 700);
     shell.write_window_title(&mut title);
     assert_eq!(title, "NAK");
+}
+
+// Catches a resize of a guest with a track that runs the guest, and a progress that keeps the width of the pane before the
+// resize.
+#[test]
+fn a_showcase_resize_moves_the_fluid_card_with_no_guest_code() {
+    let files = GuestFiles::write("fluid", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, item_id("section", 6));
+    buffers.draw(&mut shell);
+    let find_progress = |shell: &Shell| {
+        let solver = shell.get_view(0).get_solver();
+        (0..solver.elements().len()).find_map(|index| solver.find_cq_progress(index))
+    };
+    assert_eq!(find_progress(&shell), Some(CQ_PROGRESS_ONE));
+    shell.devtools.timings.guest_fuel.instructions = 0;
+    buffers.draw_at(&mut shell, 700, 700);
+    assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
+    assert!(find_progress(&shell).is_some_and(|progress| progress < CQ_PROGRESS_ONE));
 }
 
 // Catches a viewport, a pointer or a pixel wheel that reaches a guest at a scale in device pixels, a pointer whose fraction of

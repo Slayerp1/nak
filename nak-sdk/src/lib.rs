@@ -82,7 +82,7 @@ pub use nak_abi::NakManifestSection;
 pub const MB: u32 = 1024 * 1024;
 const ELEMENT_BYTES: u32 = size_of::<UiElement>() as u32;
 const EXT_WORD_BYTES: u32 = size_of::<u32>() as u32;
-const FIRST_EXT_WORDS: u32 = 16;
+const FIRST_EXT_WORDS: u32 = 32;
 const EXT_GROWTH: u32 = 4;
 const _: () = assert!(MAX_EXT_RECORD_WORDS as u32 <= FIRST_EXT_WORDS);
 const FNV128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;

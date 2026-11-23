@@ -9,13 +9,22 @@ use nak_sdk::{
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const SECTION_ID_NAME: &str = "section";
-const SECTION_LABELS: [&str; 6] = ["All", "Controls", "Telemetry", "Masonry", "Canvas", "Text"];
+const SECTION_LABELS: [&str; 7] = [
+    "All",
+    "Controls",
+    "Telemetry",
+    "Masonry",
+    "Canvas",
+    "Text",
+    "Fluid",
+];
 const ALL: u32 = 0;
 const CONTROLS: u32 = 1;
 const TELEMETRY: u32 = 2;
 const MASONRY: u32 = 3;
 const CANVAS_SECTION: u32 = 4;
 const TEXT_SECTION: u32 = 5;
+const FLUID: u32 = 6;
 const TEXT_SIZES: [u32; 8] = [12, 14, 16, 20, 24, 32, 40, 48];
 const BASELINE_SIZES: [u32; 3] = [14, 24, 40];
 const SMALLER: u64 = id("smaller");
@@ -111,6 +120,20 @@ const MAX_CANVAS_BUFFER_HEIGHT: u16 = 128;
 const CANVAS_PIXELS: usize = MAX_CANVAS_BUFFER_WIDTH as usize * MAX_CANVAS_BUFFER_HEIGHT as usize;
 const CANVAS_LINE_STEP: u32 = 16;
 const WHITE: u32 = 0xFFFF_FFFF;
+const FLUID_PAGE: u8 = 1;
+const FLUID_FLOOR: u16 = 320;
+const FLUID_CEIL: u16 = 1200;
+const FLUID_PADDING: [u16; 2] = [16, 48];
+const FLUID_GAP: [u16; 2] = [8, 24];
+const FLUID_RADIUS: [u16; 2] = [8, 32];
+const FLUID_TITLE_PX: [u16; 2] = [24, 48];
+const FLUID_BODY_PX: [u16; 2] = [14, 24];
+const FLUID_BOX_FLOOR: u16 = 200;
+const FLUID_BOX_CEIL: u16 = 600;
+const FLUID_NOTE_PX: [u16; 2] = [12, 20];
+const FLUID_BODY: &str = "Drag the divider of a split. The padding, the gap, the corners and the texts of this card follow the width of the pane, and no guest code runs for that.";
+const FLUID_BOX_NOTE: &str = "This line follows the box it sits in.";
+const FLUID_PAGE_NOTE: &str = "This line follows the pane through the box.";
 
 static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
 // @PERF The App starts all zeros and takes its first values in the first frame, because one other value puts the whole App
@@ -173,6 +196,9 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
             }
             if section == CANVAS_SECTION {
                 write_canvas(ui, frame, app);
+            }
+            if section == FLUID {
+                write_fluid(ui);
             }
         });
         if app.modal_open {
@@ -489,6 +515,49 @@ const fn calculate_gradient_pixel(x: u32, y: u32, w: u32, h: u32) -> u32 {
     let red = x * 255 / if w > 1 { w - 1 } else { 1 };
     let blue = y * 255 / if h > 1 { h - 1 } else { 1 };
     red << 24 | PICTURE_GREEN << 16 | blue << 8 | OPAQUE_ALPHA
+}
+
+fn write_fluid(ui: &mut Ui) {
+    let theme = ui.theme;
+    let [pad_floor, pad] = FLUID_PADDING;
+    let [gap_floor, gap] = FLUID_GAP;
+    let [radius_floor, radius] = FLUID_RADIUS;
+    let page = Style::new()
+        .col()
+        .expand_w()
+        .cq_track(FLUID_FLOOR, FLUID_CEIL);
+    ui.container(page.cq_name(FLUID_PAGE), |ui| {
+        let card = ui
+            .style_panel()
+            .col()
+            .expand_w()
+            .pad(pad)
+            .gap(gap)
+            .radius(radius);
+        let card = card
+            .cq_pad(pad_floor)
+            .cq_gap(gap_floor)
+            .cq_radius(radius_floor);
+        ui.container(card, |ui| {
+            ui.container(Style::new().row(), |ui| {
+                let [title_floor, title] = FLUID_TITLE_PX;
+                let title = Style::new().font_size(title).bold();
+                ui.text(title.cq_font_size(title_floor), "Fluid");
+            });
+            let [body_floor, body] = FLUID_BODY_PX;
+            let body = Style::new().font_size(body).text_color(theme.text_muted);
+            ui.text(body.wrap().expand_w().cq_font_size(body_floor), FLUID_BODY);
+            let fluid_box = Style::new().col().expand_w().bg(theme.surface);
+            let fluid_box = fluid_box.pad(pad_floor).gap(gap_floor).radius(radius_floor);
+            ui.container(fluid_box.cq_track(FLUID_BOX_FLOOR, FLUID_BOX_CEIL), |ui| {
+                let [note_floor, note] = FLUID_NOTE_PX;
+                let note = Style::new().font_size(note).wrap().expand_w();
+                let note = note.cq_font_size(note_floor);
+                ui.text(note, FLUID_BOX_NOTE);
+                ui.text(note.cq_of(FLUID_PAGE), FLUID_PAGE_NOTE);
+            });
+        });
+    });
 }
 
 fn write_modal(ui: &mut Ui) {

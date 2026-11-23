@@ -8,7 +8,7 @@ use super::ui::write_box_at;
 use crate::layout::{ClipRect, LayoutSolver};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::RenderFuel;
-use crate::scale::{to_logical_offset, to_logical_size};
+use crate::scale::{CQ_PROGRESS_ONE, to_logical_offset, to_logical_size};
 use crate::view::{FrameTimings, View};
 use nak_abi::{
     ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END,
@@ -483,7 +483,7 @@ fn write_elements_rows(
     };
     let view = &tab.views[inspected.view_index];
     let solver = view.get_solver();
-    let element = solver.elements()[inspected.element_index];
+    let element = solver.find_written_element(inspected.element_index);
     let rect = solver.get_node_rect(inspected.element_index);
     let scale_permille = view.scale_permille();
     write_row(
@@ -508,6 +508,10 @@ fn write_elements_rows(
     write_row(ui, "scale", format_args!("{percent} %"));
     let zoom_pct = view.zoom_pct().unwrap_or(default_zoom_pct);
     write_row(ui, "zoom", format_args!("{zoom_pct} %"));
+    if let Some(progress) = solver.find_cq_progress(inspected.element_index) {
+        let percent = u64::from(progress) * 100 / u64::from(CQ_PROGRESS_ONE);
+        write_row(ui, "cq", format_args!("{percent} %"));
+    }
     write_row(ui, "flags", &format_layout_flags(element.layout_flags));
     let [top, right, bottom, left] = element.padding;
     write_row(ui, "padding", format_args!("{top} {right} {bottom} {left}"));

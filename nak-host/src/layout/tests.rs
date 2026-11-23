@@ -10,16 +10,16 @@ use crate::glyphs::GLYPH_PAGES_BYTES;
 use crate::measure::measure;
 use crate::pipeline::filter_primitives;
 use crate::sandbox::test_support::test_header;
-use crate::scale::{ZOOM_STEPS, compose_scale, rescale_device_px};
+use crate::scale::{CQ_PROGRESS_ONE, ZOOM_STEPS, compose_scale, rescale_device_px};
 use nak_abi::{
     A11Y_DISABLED, A11Y_MODAL, CONTAINER_COL, CONTAINER_ROW, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
-    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, ICON_PLUS, NakHeader,
-    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, SectionLayout,
-    TEXT_INPUT_HEADER_SIZE, WATCH_BOX_AND_VIS, WATCH_NONE,
+    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, ICON_PLUS,
+    MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_LINK,
+    ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE, WATCH_BOX_AND_VIS, WATCH_NONE,
 };
 use nak_ui::{
-    BUTTON_HEIGHT, CHECKBOX_SIZE, DISABLED_ALPHA, ICON_FONT_SIZE, IntoStyle, Paint, Style, Theme,
-    Tone, Variant, id, item_id, with_alpha,
+    BUTTON_HEIGHT, CHECKBOX_SIZE, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, Style,
+    Theme, Tone, Variant, id, item_id, with_alpha,
 };
 
 const CENTER_MAIN: u32 = ALIGN_CENTER << MAIN_ALIGN_SHIFT;
@@ -51,6 +51,12 @@ const PAINT_HOVER_BG: u32 = 0x4547_5AFF;
 const PAINT_ACTIVE_BG: u32 = 0x585B_70FF;
 const PAINT_BORDER: u32 = 0x89B4_FAFF;
 const NO_POINTER: [i32; 2] = [-1, -1];
+const CQ_FLOOR: u16 = 100;
+const CQ_CEIL: u16 = 300;
+const CQ_TRACK: Style<Ext> = Style::new().col().cq_track(CQ_FLOOR, CQ_CEIL);
+const HALF_PROGRESS: u32 = CQ_PROGRESS_ONE / 2;
+const OUTER_TRACK: u8 = 1;
+const INNER_TRACK: u8 = 2;
 const OTHER_THEME: Theme = Theme {
     primary_hover: PAINT_BORDER,
     ..Theme::MOCHA
@@ -141,6 +147,45 @@ impl GlyphBitmaps for DeterministicAtlas {
             height: if is_space { 0 } else { fs as u16 },
             atlas_offset: 64 + ((subpixel_phase as u32) & 3) * 16,
         })
+    }
+}
+
+/// `DeterministicAtlas` with a count of the advances it measured.
+#[derive(Default)]
+struct CountingAtlas {
+    atlas: DeterministicAtlas,
+    advances: usize,
+}
+
+impl FontMetrics for CountingAtlas {
+    type Size = Self;
+
+    fn find_size(&mut self, font_size: u16) -> &mut Self {
+        self.atlas.find_size(font_size);
+        self
+    }
+}
+
+impl SizeMetrics for CountingAtlas {
+    fn measure_advance_26_6(&mut self, ch: char) -> i32 {
+        self.advances += 1;
+        self.atlas.measure_advance_26_6(ch)
+    }
+
+    fn ascent(&self) -> i32 {
+        self.atlas.ascent()
+    }
+
+    fn line_height(&self) -> i32 {
+        self.atlas.line_height()
+    }
+
+    fn underline(&self) -> LineDecoration {
+        self.atlas.underline()
+    }
+
+    fn strikethrough(&self) -> LineDecoration {
+        self.atlas.strikethrough()
     }
 }
 
@@ -710,6 +755,57 @@ fn assert_solves_like_a_new_solver(
     assert_eq!(collect_state(kept), collect_state(&fresh));
 }
 
+fn capture_host_frame(solver: &mut LayoutSolver, write: impl FnOnce(&mut Ui<&mut LayoutSolver>)) {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let mut host = LayoutSolver::new();
+    write(&mut host.begin_host_frame(0, 0));
+    let text = host.frame.text_scratch.as_bytes();
+    let text_at = layout.heap_offset as usize;
+    arena.as_bytes_mut()[text_at..text_at + text.len()].copy_from_slice(text);
+    let ext_words = &host.frame.ext_words;
+    let frame_bytes_used = (ext_words.len() * size_of::<u32>()) as u32;
+    let table = layout.frame_arena_offset + layout.frame_arena_size - frame_bytes_used;
+    arena.write_words(table, ext_words);
+    arena.ext = [table, ext_words.len() as u32];
+    let elements: Vec<UiElement> = (host.elements().iter())
+        .map(|elem| UiElement {
+            layout_flags: elem.layout_flags & !LAYOUT_HOST_SIZED,
+            text_offset: elem.text_offset + layout.heap_offset,
+            ..*elem
+        })
+        .collect();
+    arena.capture(solver, &elements, frame_bytes_used).unwrap();
+}
+
+fn write_cq_tour(ui: &mut Ui<&mut LayoutSolver>) {
+    ui.container(Style::new().col().gap(6).cq_track(200, 600), |ui| {
+        let row = Style::new().row().expand_w().gap(4).cq_gap(8);
+        ui.container(row, |ui| {
+            ui.text(Style::new().font_size(20).cq_font_size(10), "aaaaaaaa");
+            let wrapped = Style::new().font_size(20).cq_font_size(10).wrap();
+            ui.text(wrapped, "bbbb bbbb bbbb");
+            ui.element(Style::new().w(60).h(10));
+            ui.container(Style::new().pad_xy(30, 0).cq_pad_xy(15, 0), |ui| {
+                ui.element(Style::new().w(40).h(10));
+            });
+        });
+        let card = Style::new()
+            .col()
+            .expand_w()
+            .pad(24)
+            .gap(10)
+            .radius(12)
+            .shadow(6);
+        let card = card.cq_pad(12).cq_gap(5).cq_radius(6).cq_shadow(3);
+        ui.container(card.cq_track(100, 500).bg(PAINT_REST_BG), |ui| {
+            ui.text(Style::new().font_size(32).cq_font_size(16), "Fluid");
+            let body = Style::new().font_size(18).cq_font_size(9).wrap().expand_w();
+            ui.text(body, "cccc cccc cccc cccc cccc");
+        });
+    });
+}
+
 // Catches a reserved output bit or field that Pass 0 or the read of a hidden frame lets through, a wake time either one
 // refuses or drops, a text in the input region that Pass 0 cannot read, and elements that Pass 0 lets reach into the input
 // region the Host wrote.
@@ -779,11 +875,11 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
     ));
 }
 
-// Catches Pass 0 rejecting a picture, a text, a text input, an ext record, a record with only bounds, a record with every block,
-// a line gap and offsets, or a stack aligned at the end at the edge where its rejection in the hostile .nak suite starts, a
-// sizing or an offset block read at another word, a picture that loses its pixels or its paint once placed, a field of one line
-// that keeps the line breaks its guest wrote or a field of many lines that loses them, and a failed frame that leaves elements to
-// solve.
+// Catches Pass 0 rejecting a picture, a text, a text input, an ext record, a record with only bounds, only lengths or only a
+// track, a record with every block, a line gap, lengths, a track and offsets, or a stack aligned at the end at the edge where
+// its rejection in the hostile .nak suite starts, a sizing or an offset block read at another word, a picture that loses its
+// pixels or its paint once placed, a field of one line that keeps the line breaks its guest wrote or a field of many lines
+// that loses them, and a failed frame that leaves elements to solve.
 #[test]
 fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let mut arena = TestArena::new();
@@ -898,7 +994,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let texts = [1, 2, 3, 4].map(|index| solver.get_element_text(index));
     assert_eq!(texts, ["hello", "abc", "ab", "a\nb\r"]);
 
-    let frame_bytes_used = 64;
+    let frame_bytes_used = (MAX_EXT_RECORD_WORDS * size_of::<u32>()) as u32;
     let table = frame_end - frame_bytes_used;
     let hover_bg = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
     arena.write_words(table, &[hover_bg, PAINT_HOVER_BG, 0, 0, 0]);
@@ -920,10 +1016,26 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         Ok(()),
         "a record with only bounds that fits its table"
     );
+    let lengths_flags = u32::from(CQ_LERP_FONT_SIZE) << CQ_LERP_FLAGS_SHIFT;
+    let lengths = [EXT_CQ_LERP, 0, 0, 1 << 16, lengths_flags, 0];
+    arena.write_words(table, &lengths);
+    arena.ext = [table, lengths.len() as u32];
+    assert_eq!(
+        arena.capture(&mut solver, &[root, plain, painted], frame_bytes_used),
+        Ok(()),
+        "a record with only lengths that fits its table"
+    );
+    arena.write_words(table, &[EXT_CQ_TRACK, 1 << 16, 0]);
+    arena.ext = [table, 3];
+    assert_eq!(
+        arena.capture(&mut solver, &[root, plain, painted], frame_bytes_used),
+        Ok(()),
+        "a record with only a track that fits its table"
+    );
     let active_bg = EXT_ACTIVE_PAINT | EXT_PAINT_BG << EXT_ACTIVE_FIELDS_SHIFT;
     let offset_bits = EXT_OFFSET | EXT_OFFSET_X_PERMILLE;
     let full = [
-        hover_bg | active_bg | EXT_SIZING | offset_bits,
+        hover_bg | active_bg | EXT_SIZING | EXT_CQ_LERP | offset_bits | EXT_CQ_TRACK,
         PAINT_HOVER_BG,
         0,
         0,
@@ -936,8 +1048,17 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         68,
         u32::from(u16::MAX),
         0,
+        u32::MAX,
+        u32::MAX,
+        u32::from(u16::MAX) | u32::from(FONT_PX_MASK) << 16,
+        u32::from(u16::MAX)
+            | 0xFF << 16
+            | u32::from(CQ_LERP_LINEAR | CQ_LERP_LENGTH_FLAGS) << CQ_LERP_FLAGS_SHIFT,
+        u32::from(u8::MAX),
         (-MAX_OFFSET_PERMILLE) as u32,
         MAX_OFFSET_PX as u32,
+        u32::from(u16::MAX) << 16,
+        u32::from(u8::MAX),
     ];
     arena.write_words(table, &full);
     arena.ext = [table, full.len() as u32];
@@ -948,7 +1069,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     assert_eq!(
         arena.capture(&mut solver, &[root, plain, overlaid], frame_bytes_used),
         Ok(()),
-        "a record with every block, a line gap and offsets at their bounds"
+        "a record with every block, a line gap, lengths, a track and offsets at their bounds"
     );
     let viewport = ClipRect::from_viewport(0, 0, 800, 600);
     solver.solve(
@@ -4095,7 +4216,11 @@ fn a_disabled_container_hides_itself_and_the_card_past_it_from_the_hover_of_a_co
     assert_ne!(lit_boxes.last(), rest.last());
 }
 
-// Catches a builder that resets the parts set before it, a bound written into the other half of its word or into another word, a merge that drops a paint block or a bound of its base, mixes a new bound with the one of its base or keeps a block that `Paint::NONE` removed, a record left with no component, a Style with nothing new that names another record than its base, and buttons with one sized style that write their record twice.
+// Catches a builder that resets the parts set before it, a bound or a length written into the other half of its word or
+// into another word, a merge that drops a paint block, a bound, a track or a length of its base, mixes a new bound with
+// the one of its base or keeps a block that `Paint::NONE` removed, a record left with no component, a name, a `cq_of` or a
+// `cq_linear` with no length that writes a record, sides of `cq_pad_xy` other than those of `pad_xy`, a Style with nothing
+// new that names another record than its base, and buttons with one sized style that write their record twice.
 #[test]
 fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_names() {
     let lit = Paint::new().bg(PAINT_HOVER_BG);
@@ -4110,15 +4235,23 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
             .min_w(80)
             .active(pressed)
             .max_w(400)
+            .cq_name(INNER_TRACK)
             .pad(4)
+            .cq_pad(2)
+            .cq_track(CQ_FLOOR, CQ_CEIL)
             .min_h(20)
+            .cq_linear()
             .id(CARD)
             .max_h(60);
         let reordered = Style::new()
             .max_h(60)
             .id(CARD)
+            .cq_linear()
             .min_h(20)
+            .cq_track(CQ_FLOOR, CQ_CEIL)
+            .cq_pad(2)
             .pad(4)
+            .cq_name(INNER_TRACK)
             .max_w(400)
             .active(pressed)
             .min_w(80)
@@ -4139,8 +4272,13 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
         ui.element(button.hover(Paint::NONE).active(Paint::NONE).max_h(40));
         ui.element(button.min_w(0));
         let baked = Style::new().hover(lit).active(pressed);
-        let baked = ui.bake(baked.min_w(100).max_w(300).min_h(20).max_h(50));
-        ui.element(baked.active(Paint::NONE).min_w(140).max_h(70));
+        let baked = baked.min_w(100).max_w(300).min_h(20).max_h(50);
+        let baked = ui.bake(baked.cq_pad(3));
+        ui.element(baked.active(Paint::NONE).min_w(140).max_h(70).cq_gap(5));
+        ui.element(Style::new().cq_name(OUTER_TRACK));
+        ui.element(Style::new().cq_of(OUTER_TRACK));
+        ui.element(Style::new().cq_linear());
+        ui.element(Style::new().pad_xy(7, 9).cq_pad_xy(7, 9));
     });
     let theme = Theme::MOCHA;
     let hover = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
@@ -4150,13 +4288,23 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
         [theme.surface_hover, 0, 0, 0],
         [theme.surface_active, 0, 0, 0],
     ];
+    let track = u32::from(CQ_FLOOR) | u32::from(CQ_CEIL) << 16;
+    let flags = |flags: u8| u32::from(flags) << CQ_LERP_FLAGS_SHIFT;
     let records = [1, 3, 5, 6, 7, 8, 9, 11].map(|index| read_record(&solver, index).to_vec());
     let expected = [
         [
-            &[hover | active | EXT_SIZING][..],
+            &[hover | active | EXT_SIZING | EXT_CQ_LERP | EXT_CQ_TRACK][..],
             &lit,
             &pressed,
             &[80 | 400 << 16, 20 | 60 << 16, 0, 0],
+            &[
+                2 | 2 << 16,
+                2 | 2 << 16,
+                0,
+                flags(CQ_LERP_PADDING | CQ_LERP_LINEAR),
+                0,
+            ],
+            &[track, INNER_TRACK.into()],
         ]
         .concat(),
         [
@@ -4172,9 +4320,16 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
         Vec::new(),
         vec![EXT_SIZING, 0, 40 << 16, 0, 0],
         [
-            &[hover | EXT_SIZING][..],
+            &[hover | EXT_SIZING | EXT_CQ_LERP][..],
             &lit,
             &[140 | 300 << 16, 20 | 70 << 16, 0, 0],
+            &[
+                3 | 3 << 16,
+                3 | 3 << 16,
+                5,
+                flags(CQ_LERP_PADDING | CQ_LERP_GAP),
+                0,
+            ],
         ]
         .concat(),
     ];
@@ -4183,7 +4338,21 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
     assert_eq!(elements[1], elements[2]);
     let [first, second, base, kept] = [3, 4, 5, 10].map(|index| elements[index].ext_idx);
     assert_eq!([first, kept], [second, base]);
-    assert_eq!(solver.frame.ext_words.len(), 76);
+    let bare = [12, 13, 14].map(|index| elements[index].ext_idx);
+    assert_eq!(bare, [0; 3]);
+    let [top, right, bottom, left] = elements[15].padding.map(u32::from);
+    let sides = [
+        top | right << 16,
+        bottom | left << 16,
+        0,
+        flags(CQ_LERP_PADDING),
+        0,
+    ];
+    assert_eq!(
+        read_record(&solver, 15),
+        [&[EXT_CQ_LERP][..], &sides].concat()
+    );
+    assert_eq!(solver.frame.ext_words.len(), 99);
 }
 
 // Catches a paint pass that builds the owners table for a frame whose records hold only bounds, which walks every element of the frame.
@@ -6309,6 +6478,646 @@ fn a_change_of_scale_gives_the_watched_root_the_entry_its_solve_gives() {
         );
         assert_eq!(entries[0], rescaled[0], "{case}");
     }
+}
+
+// Catches a length that misses its floor below the floor of its track or its full size above the ceil, a floor in logical
+// pixels at a scale, a length between the two off the line from its floor to its full size, a font that loses its style
+// bits, and a length with no flag that moves.
+#[test]
+fn each_length_runs_from_its_floor_to_its_full_size_at_every_scale_and_a_length_with_no_flag_stays()
+{
+    let full = Style::new()
+        .w(50)
+        .h(10)
+        .pad_xy(20, 12)
+        .gap(10)
+        .font_size(30)
+        .bold();
+    let full = full.radius(12).shadow(8);
+    let floor = Style::new()
+        .w(50)
+        .h(10)
+        .pad_xy(4, 2)
+        .gap(2)
+        .font_size(10)
+        .bold();
+    let floor = floor.radius(2).shadow(1);
+    let fluid = full
+        .cq_pad_xy(4, 2)
+        .cq_gap(2)
+        .cq_font_size(10)
+        .cq_radius(2)
+        .cq_shadow(1);
+    let solve = |scale_permille: u16, track_w: u16, child: Style<Ext>| {
+        let mut solver = LayoutSolver::new();
+        capture_host_frame(&mut solver, |ui| {
+            ui.container(Style::new().col(), |ui| {
+                ui.container(CQ_TRACK.w(track_w), |ui| {
+                    ui.element(child);
+                    ui.element(full.cq_gap(2));
+                });
+            });
+        });
+        solver.set_scale(scale_permille);
+        solve_at(&mut solver, 2000, 0);
+        let elements = solver.frame.elements();
+        (elements[2], elements[3], solver.find_cq_progress(2))
+    };
+    for scale_permille in collect_zoom_scales(&[]) {
+        let (floor_elem, ..) = solve(scale_permille, 50, floor.to_ext());
+        let (full_elem, ..) = solve(scale_permille, 50, full.to_ext());
+        for track_w in [50, 200, 1000] {
+            let (child, sibling, progress) = solve(scale_permille, track_w, fluid);
+            let progress = progress.expect("the child follows the track");
+            let lerp = |floor: u16, full: u16| {
+                calculate_cq_length(floor.into(), full.into(), progress) as u16
+            };
+            let font_px = |elem: UiElement| elem.font_size & FONT_PX_MASK;
+            let expected = match track_w {
+                50 => floor_elem,
+                1000 => full_elem,
+                _ => UiElement {
+                    padding: array::from_fn(|side| {
+                        lerp(floor_elem.padding[side], full_elem.padding[side])
+                    }),
+                    gap: lerp(floor_elem.gap, full_elem.gap),
+                    font_size: FONT_BOLD | lerp(font_px(floor_elem), font_px(full_elem)),
+                    corner_radius: lerp(floor_elem.corner_radius, full_elem.corner_radius),
+                    shadow_blur: lerp(floor_elem.shadow_blur.into(), full_elem.shadow_blur.into())
+                        as u8,
+                    ..full_elem
+                },
+            };
+            let at = format!("{scale_permille} {track_w}");
+            let ext_idx = child.ext_idx;
+            assert_eq!(
+                child,
+                UiElement {
+                    ext_idx,
+                    ..expected
+                },
+                "{at}"
+            );
+            let ext_idx = sibling.ext_idx;
+            let gap = child.gap;
+            assert_eq!(
+                sibling,
+                UiElement {
+                    gap,
+                    ext_idx,
+                    ..full_elem
+                },
+                "{at}"
+            );
+        }
+    }
+}
+
+// Catches the floor and the ceil of a track taken in device pixels, where two of them fall on one device pixel at a scale
+// below 1 and divide by 0, and a progress read from the device pixels of the inner width of the track.
+#[test]
+fn a_track_takes_its_floor_and_its_ceil_in_logical_pixels_at_every_scale() {
+    let find_progress = |scale_permille: u16, track_w: u16, floor: u16, ceil: u16| {
+        let mut solver = LayoutSolver::new();
+        capture_host_frame(&mut solver, |ui| {
+            ui.container(Style::new().col(), |ui| {
+                ui.container(Style::new().col().w(track_w).cq_track(floor, ceil), |ui| {
+                    ui.element(Style::new().h(4).cq_pad(1));
+                });
+            });
+        });
+        solver.set_scale(scale_permille);
+        solve_at(&mut solver, 1000, 0);
+        solver.find_cq_progress(2)
+    };
+    assert_eq!(find_progress(500, 100, 100, 101), Some(CQ_PROGRESS_ONE));
+    assert_eq!(find_progress(250, 2, 1, 3), Some(CQ_PROGRESS_ONE));
+    assert_eq!(
+        find_progress(1000, 200, CQ_FLOOR, CQ_CEIL),
+        Some(HALF_PROGRESS)
+    );
+    for scale_permille in collect_zoom_scales(&[]) {
+        let device_w = to_device_size(200, scale_permille);
+        let inner_w = to_logical_size(device_w.into(), scale_permille);
+        let progress = calculate_cq_progress(inner_w, CQ_FLOOR, CQ_CEIL, false);
+        let found = find_progress(scale_permille, 200, CQ_FLOOR, CQ_CEIL);
+        assert_eq!(found, Some(progress), "{scale_permille}");
+    }
+}
+
+// Catches a lerp that loses its sign when the floor of a length lies above its full size, and a row that keeps the used
+// width of the full size of a child that grew, which leaves the row out of deficit.
+#[test]
+fn a_length_whose_floor_lies_above_its_full_size_grows_toward_its_floor_and_puts_its_row_in_deficit()
+ {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        ui.container(CQ_TRACK, |ui| {
+            ui.container(Style::new().row().w(100), |ui| {
+                ui.text(Style::new().font_size(10).cq_pad_xy(20, 0), "abcd");
+                ui.element(Style::new().w(40).h(10));
+            });
+        });
+    });
+    solve_at(&mut solver, CQ_CEIL.into(), 0);
+    assert!(solver.scratch[1].remaining_free_w >= 0);
+    solve_at(&mut solver, 200, 0);
+    assert_eq!(solver.elements()[2].padding, [0, 10, 0, 10]);
+    solve_at(&mut solver, CQ_FLOOR.into(), 0);
+    assert_eq!(solver.elements()[2].padding, [0, 20, 0, 20]);
+    assert!(solver.scratch[1].remaining_free_w < 0);
+}
+
+// Catches a text that reads the track of its direct parent, which the fit row inside the card does not declare, and a row
+// whose width follows the scaled text inside it.
+#[test]
+fn a_text_in_a_row_of_a_card_follows_the_track_of_the_card() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        ui.container(Style::new().col(), |ui| {
+            ui.container(CQ_TRACK.w(200), |ui| {
+                ui.container(Style::new().row(), |ui| {
+                    ui.text(Style::new().font_size(20).cq_font_size(10), "abcd");
+                });
+            });
+        });
+    });
+    solve_at(&mut solver, 400, 0);
+    assert_eq!(solver.find_cq_progress(3), Some(HALF_PROGRESS));
+    assert_eq!(solver.elements()[3].font_size, 15);
+    let [row, text] = [2, 3].map(|index| solver.get_node_rect(index).w);
+    assert_eq!([row, text], [48, 36]);
+}
+
+// Catches a node that reads a track past the nearest one, a search that ignores the name of `cq_of` and stops at the inner
+// track, and a node with no `cq_of` that skips a track with a name.
+#[test]
+fn the_nearest_track_wins_and_cq_of_reads_the_nearest_track_of_its_name_past_the_others() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        ui.container(Style::new().col(), |ui| {
+            let outer = Style::new().col().w(400).cq_track(100, 500);
+            ui.container(outer.cq_name(OUTER_TRACK), |ui| {
+                ui.container(CQ_TRACK.w(200).cq_name(INNER_TRACK), |ui| {
+                    let fluid = Style::new().h(4).cq_pad(1);
+                    ui.element(fluid);
+                    ui.element(fluid.cq_of(OUTER_TRACK));
+                    ui.element(fluid.cq_of(INNER_TRACK));
+                });
+            });
+        });
+    });
+    solve_at(&mut solver, 1000, 0);
+    let outer = calculate_cq_progress(400, 100, 500, false);
+    let progress = [3, 4, 5].map(|index| solver.find_cq_progress(index));
+    assert_eq!(
+        progress,
+        [Some(HALF_PROGRESS), Some(outer), Some(HALF_PROGRESS)]
+    );
+}
+
+// Catches a track whose lengths follow its own progress, and the children of a track that read the track above it.
+#[test]
+fn a_track_with_lengths_follows_the_track_above_it_and_its_children_follow_it() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        ui.container(Style::new().col().cq_track(100, 500), |ui| {
+            ui.container(CQ_TRACK.w(200).pad(20).cq_pad(10), |ui| {
+                ui.element(Style::new().h(4).cq_pad(1));
+            });
+        });
+    });
+    solve_at(&mut solver, 300, 0);
+    assert_eq!(solver.find_cq_progress(1), Some(HALF_PROGRESS));
+    assert_eq!(solver.elements()[1].padding, [15; 4]);
+    let inner = calculate_cq_progress(170, CQ_FLOOR, CQ_CEIL, false);
+    assert_eq!(solver.find_cq_progress(2), Some(inner));
+}
+
+// Catches a node with no track above it, a node whose `cq_of` names no track above it and a node on the root, any of which
+// stays in the list and takes the lengths of its floor, and a lengths block on the root that fails Pass 0.
+#[test]
+fn lengths_with_no_track_to_follow_solve_like_the_frame_without_them() {
+    let write = |solver: &mut LayoutSolver, is_fluid: bool| {
+        let fluid = |style: Style, name: u8| {
+            let style = style.to_ext();
+            if is_fluid {
+                style.cq_pad(2).cq_font_size(5).cq_radius(1).cq_of(name)
+            } else {
+                style
+            }
+        };
+        capture_host_frame(solver, |ui| {
+            ui.container(fluid(Style::new().col().pad(8), 0), |ui| {
+                let label = Style::new().font_size(20).pad(6).radius(4);
+                ui.text(fluid(label, 0), "abcd");
+                ui.container(CQ_TRACK.cq_name(OUTER_TRACK), |ui| {
+                    ui.text(
+                        fluid(Style::new().font_size(20).pad(6), INNER_TRACK),
+                        "efgh",
+                    );
+                });
+            });
+        });
+    };
+    let mut kept = LayoutSolver::new();
+    write(&mut kept, true);
+    assert_solves_like_a_new_solver(
+        &mut kept,
+        |fresh| write(fresh, false),
+        PRIMITIVE_CAPACITY,
+        NO_POINTER,
+        |solver, _, prims| {
+            let viewport = ClipRect::from_viewport(0, 0, CQ_FLOOR.into(), 300);
+            let fonts = &mut DeterministicFonts::default();
+            solver.solve(viewport, 0, -1, -1, 0, None, None, fonts, prims)
+        },
+    );
+}
+
+// Catches a label or a button whose box keeps its full width around its smaller text, a sibling placed after the full
+// width, a padding scaled on one side only, and a track with no width that takes its width from the lengths of its children.
+#[test]
+fn a_label_and_a_button_close_on_their_scaled_text_and_a_track_with_no_width_keeps_its_full_width()
+{
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        ui.container(Style::new().col(), |ui| {
+            let row = Style::new().row().gap(10).cq_track(CQ_FLOOR, CQ_CEIL);
+            ui.container(row, |ui| {
+                ui.text(Style::new().font_size(20).cq_font_size(10), "abcd");
+                ui.element(Style::new().w(30).h(10));
+            });
+            ui.container(CQ_TRACK.w(CQ_FLOOR), |ui| {
+                let button = Style::new().font_size(20).pad_xy(20, 4);
+                ui.text(button.cq_font_size(10).cq_pad_xy(10, 2), "abcd");
+            });
+        });
+    });
+    solve_at(&mut solver, 400, 0);
+    let [row, label, sibling, button] = [1, 2, 3, 5].map(|index| solver.get_node_rect(index));
+    assert_eq!([label.w, sibling.x - label.x, row.w], [24, 34, 88]);
+    let text = solver.calculate_content_rect(5);
+    let margins = [text.min_x - button.x, button.x + button.w - text.max_x];
+    assert_eq!(
+        [margins[0], margins[1], text.max_x - text.min_x],
+        [10, 10, 24]
+    );
+}
+
+// Catches a wrapping text that breaks its lines at its full size inside the width it takes.
+#[test]
+fn an_expanding_wrapping_text_that_follows_a_track_breaks_its_lines_at_its_scaled_size() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        ui.container(CQ_TRACK, |ui| {
+            let text = Style::new()
+                .font_size(20)
+                .cq_font_size(10)
+                .wrap()
+                .expand_w();
+            ui.text(text, "aaaa aaaa aaaa aaaa");
+        });
+    });
+    solve_at(&mut solver, CQ_FLOOR.into(), 0);
+    let text = solver.get_node_rect(1);
+    assert_eq!([text.w, text.h], [100, 26]);
+}
+
+// Catches a frame solved at one width after another that keeps the lengths, the preferred widths, the minimum widths or
+// the used width of a row of the width before, above the ceil, below the floor and between them.
+#[test]
+fn a_frame_with_tracks_solved_at_one_width_after_another_lays_out_like_a_new_solver() {
+    let mut kept = LayoutSolver::new();
+    capture_host_frame(&mut kept, write_cq_tour);
+    for view_w in [700, 120, 300, 120, 700] {
+        let capture = |fresh: &mut LayoutSolver| capture_host_frame(fresh, write_cq_tour);
+        assert_solves_like_a_new_solver(
+            &mut kept,
+            capture,
+            PRIMITIVE_CAPACITY,
+            NO_POINTER,
+            |solver, _, prims| {
+                let viewport = ClipRect::from_viewport(0, 0, view_w, 300);
+                let fonts = &mut DeterministicFonts::default();
+                solver.solve(viewport, 0, -1, -1, 0, None, None, fonts, prims)
+            },
+        );
+    }
+}
+
+// Catches a row in deficit that shrinks a child that follows a track from the minimum width of its full size, which lies
+// above its scaled preferred width and widens it past that width.
+#[test]
+fn a_row_in_deficit_widens_no_child_that_follows_a_track_past_its_preferred_width() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, write_cq_tour);
+    solve_at(&mut solver, 120, 0);
+    assert!(solver.scratch[1].remaining_free_w < 0);
+    for child in [2, 3, 4, 5] {
+        let pref_w = solver.intrinsic[child].pref_w;
+        assert!(solver.get_node_rect(child).w <= pref_w, "{child}");
+    }
+}
+
+// Catches a resize that runs Pass 1 again for a frame with lengths that follow a track, which measures again every text of
+// the frame, and a text with only a radius and a blur that follow a track, which a resize measures again.
+#[test]
+fn a_resize_measures_again_only_the_texts_whose_width_follows_a_track() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        ui.container(CQ_TRACK, |ui| {
+            ui.text(Style::new().font_size(20).cq_font_size(10), "abcd");
+            ui.text(Style::new().font_size(20), "efghij");
+            let rounded = Style::new().font_size(20).radius(4).shadow(2);
+            ui.text(rounded.cq_radius(2).cq_shadow(1), "klm");
+        });
+    });
+    let mut fonts = Fonts {
+        metrics: CountingAtlas::default(),
+        glyphs: DeterministicAtlas::default(),
+    };
+    for (view_w, advances) in [(100, 17), (200, 4)] {
+        fonts.metrics.advances = 0;
+        let viewport = ClipRect::from_viewport(0, 0, view_w, 300);
+        solver.solve(viewport, 0, -1, -1, 0, None, None, &mut fonts, &mut []);
+        assert_eq!(fonts.metrics.advances, advances, "{view_w}");
+    }
+}
+
+// Catches a conversion from the lengths of a progress, which writes them into the logical elements and scales them twice,
+// and a new scale that keeps the lengths of the scale before.
+#[test]
+fn a_new_scale_with_tracks_converts_what_the_guest_wrote_and_solves_like_a_new_solver() {
+    let mut kept = LayoutSolver::new();
+    capture_host_frame(&mut kept, write_cq_tour);
+    let written = kept.elements().to_vec();
+    solve_at(&mut kept, 120, 0);
+    for scale_permille in collect_zoom_scales(&[1000]) {
+        kept.set_scale(scale_permille);
+        let capture = |fresh: &mut LayoutSolver| {
+            capture_host_frame(fresh, write_cq_tour);
+            fresh.set_scale(scale_permille);
+        };
+        assert_solves_like_a_new_solver(
+            &mut kept,
+            capture,
+            PRIMITIVE_CAPACITY,
+            NO_POINTER,
+            |solver, _, prims| {
+                let viewport = ClipRect::from_viewport(0, 0, 120, 300);
+                let fonts = &mut DeterministicFonts::default();
+                solver.solve(viewport, 0, -1, -1, 0, None, None, fonts, prims)
+            },
+        );
+        if scale_permille != DEFAULT_SCALE_PERMILLE {
+            assert_eq!(kept.frame.logical_elements(), written, "{scale_permille}");
+        }
+    }
+}
+
+// Catches a Pass 1 that runs again for a preedit over the lengths of a progress between the floor and the ceil, which
+// takes them as the full size and moves them a second time.
+#[test]
+fn a_preedit_in_a_frame_with_a_track_solves_like_a_new_solver() {
+    let build = |solver: &mut LayoutSolver| {
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(CQ_TRACK, |ui| {
+            ui.text_field_copy(Style::new().id(FIELD), "ab");
+            let text = Style::new().font_size(20).pad(8);
+            ui.text(text.cq_font_size(10).cq_pad(4), "abcd");
+        });
+    };
+    let focus = FocusedField {
+        id: FIELD,
+        caret: 2,
+        anchor: 2,
+        scroll_x: 0,
+        scroll_y: 0,
+        follows_caret: true,
+    };
+    let viewport = ClipRect::from_viewport(0, 0, 200, 300);
+    let mut kept = LayoutSolver::new();
+    build(&mut kept);
+    solve_view(&mut kept, viewport, 0);
+    assert_solves_like_a_new_solver(
+        &mut kept,
+        build,
+        PRIMITIVE_CAPACITY,
+        NO_POINTER,
+        |solver, _, prims| {
+            solver.set_preedit("x");
+            let fonts = &mut DeterministicFonts::default();
+            solver.solve(viewport, 0, -1, -1, 0, None, Some(focus), fonts, prims)
+        },
+    );
+}
+
+// Catches a hover radius or blur drawn at full size on an element whose radius and blur rest below their full size, and a
+// hover radius or blur that a full radius or blur of 0 divides by 0 or takes to 0.
+#[test]
+fn the_hover_radius_and_blur_of_an_element_follow_the_ratio_of_its_lengths() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        ui.container(Style::new().col().cq_track(400, 800), |ui| {
+            let hover = Paint::new().radius(20).shadow(9);
+            let card = Style::new().id(CARD).w(80).h(30).bg(PAINT_REST_BG);
+            let card = card.radius(16).shadow(6).cq_radius(8).cq_shadow(3);
+            ui.element(card.hover(hover));
+            let square = Style::new().id(ROW).w(80).h(30).bg(PAINT_REST_BG);
+            ui.element(square.cq_radius(4).hover(hover));
+            let pill = Style::new().id(OTHER_ROW).w(80).h(30).bg(PAINT_REST_BG);
+            let pill = pill.radius(12).cq_radius(5);
+            ui.element(pill.hover(Paint::new().radius(12)));
+        });
+    });
+    let prims = solve_painted(&mut solver, NO_POINTER, 0);
+    let [card, square, pill] = [1, 2, 3].map(|index| solver.get_node_rect(index));
+    assert_eq!(find_box(&prims, card).radius, 8.0);
+    let [card_center, square_center] = [1, 2].map(|index| calculate_center(&solver, index));
+    let pill_center = calculate_center(&solver, 3);
+    let prims = solve_painted(&mut solver, pill_center, 0);
+    assert_eq!(find_box(&prims, pill).radius, 5.0);
+    let prims = solve_painted(&mut solver, card_center, 0);
+    let hovered = find_box(&prims, card);
+    assert_eq!([hovered.radius, hovered.shadow_blur], [10.0, 4.0]);
+    let prims = solve_painted(&mut solver, square_center, 0);
+    let hovered = find_box(&prims, square);
+    assert_eq!([hovered.radius, hovered.shadow_blur], [20.0, 9.0]);
+}
+
+// Catches a walk that keeps the track of a subtree it left, a name that reads a track of another name, and a walk that
+// takes the children of an element from the elements right after it.
+#[test]
+fn elements_written_between_the_children_of_another_parent_find_the_tracks_above_them() {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let bounds = u32::from(CQ_FLOOR) | u32::from(CQ_CEIL) << 16;
+    let padding_flag = u32::from(CQ_LERP_PADDING) << CQ_LERP_FLAGS_SHIFT;
+    let track = |name: u8| [EXT_CQ_TRACK, bounds, name.into()];
+    let lengths = |name: u8| [EXT_CQ_LERP, 0, 0, 0, padding_flag, name.into()];
+    let tracks = [track(OUTER_TRACK), track(INNER_TRACK)].concat();
+    let blocks = [lengths(0), lengths(OUTER_TRACK), lengths(INNER_TRACK)].concat();
+    let words = [tracks, blocks].concat();
+    let frame_bytes_used = (words.len() * size_of::<u32>()) as u32;
+    let table = layout.frame_arena_offset + layout.frame_arena_size - frame_bytes_used;
+    arena.write_words(table, &words);
+    arena.ext = [table, words.len() as u32];
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL,
+        ..UiElement::default()
+    };
+    let element = |parent_idx, width, ext_idx| UiElement {
+        parent_idx,
+        width,
+        height: 4,
+        layout_flags: CONTAINER_COL,
+        ext_idx,
+        ..UiElement::default()
+    };
+    let [outer, inner] = [1, 4];
+    let [any, of_outer, of_inner] = [7, 13, 19];
+    let elements = [
+        root,
+        element(0, 0, any),
+        element(0, 200, outer),
+        element(0, 300, inner),
+        element(2, 0, of_inner),
+        element(3, 0, any),
+        element(2, 0, of_outer),
+        element(2, 0, any),
+    ];
+    let mut solver = LayoutSolver::new();
+    arena
+        .capture(&mut solver, &elements, frame_bytes_used)
+        .unwrap();
+    solve_at(&mut solver, 1000, 0);
+    let progress = [1, 4, 5, 6, 7].map(|index| solver.find_cq_progress(index));
+    let half = Some(HALF_PROGRESS);
+    assert_eq!(progress, [None, None, Some(CQ_PROGRESS_ONE), half, half]);
+}
+
+// Catches the minimum widths of the whole frame measured after every Pass 1 for lengths that find no track or move no
+// width, which a frame with no row in deficit never reads.
+#[test]
+fn only_lengths_that_move_a_width_measure_the_minimum_widths_before_a_row_is_in_deficit() {
+    let solve = |lengths: fn(Style) -> Style<Ext>, track: Style<Ext>| {
+        let mut solver = LayoutSolver::new();
+        capture_host_frame(&mut solver, |ui| {
+            ui.container(track, |ui| {
+                ui.element(lengths(Style::new().w(80).h(30).pad(8).radius(12)));
+            });
+        });
+        solve_at(&mut solver, 1000, 0);
+        solver.min_widths.is_empty()
+    };
+    let radius: fn(Style) -> Style<Ext> = |style| style.cq_radius(5);
+    let padding: fn(Style) -> Style<Ext> = |style| style.cq_pad(4);
+    assert!(solve(radius, CQ_TRACK));
+    assert!(solve(padding, Style::new().col().to_ext()));
+    assert!(!solve(padding, CQ_TRACK));
+}
+
+// Catches a progress kept per record, so two elements that share one record of the ext table take the progress of the
+// first.
+#[test]
+fn elements_that_share_a_record_take_the_progress_of_their_own_tracks() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        ui.container(Style::new().col(), |ui| {
+            for track_w in [CQ_FLOOR, CQ_CEIL] {
+                ui.container(CQ_TRACK.w(track_w), |ui| {
+                    ui.element(Style::new().h(4).cq_pad(1));
+                });
+            }
+        });
+    });
+    solve_at(&mut solver, 400, 0);
+    assert_eq!(solver.elements()[2].ext_idx, solver.elements()[4].ext_idx);
+    let progress = [2, 4].map(|index| solver.find_cq_progress(index));
+    assert_eq!(progress, [Some(0), Some(CQ_PROGRESS_ONE)]);
+}
+
+// Catches a page of the host, which takes no Pass 0, whose lengths never follow its track.
+#[test]
+fn a_page_of_the_host_with_a_track_takes_it() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(CQ_TRACK, |ui| {
+        ui.element(Style::new().pad(20).cq_pad(10).h(4));
+    });
+    solve_at(&mut solver, CQ_FLOOR.into(), 0);
+    assert_eq!(solver.elements()[1].padding, [10; 4]);
+}
+
+// Catches lengths read from the device copy of the ext table, where at a scale the sizing block of another record converts
+// the words of their floor.
+#[test]
+fn lengths_under_the_sizing_block_of_another_record_read_the_words_the_guest_wrote() {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let padding_flag = u32::from(CQ_LERP_PADDING) << CQ_LERP_FLAGS_SHIFT;
+    let track = u32::from(CQ_FLOOR) | u32::from(CQ_CEIL) << 16;
+    let words = [
+        EXT_SIZING,
+        EXT_CQ_LERP,
+        20,
+        20,
+        0,
+        padding_flag,
+        0,
+        EXT_CQ_TRACK,
+        track,
+        0,
+    ];
+    let frame_bytes_used = (words.len() * size_of::<u32>()) as u32;
+    let table = layout.frame_arena_offset + layout.frame_arena_size - frame_bytes_used;
+    arena.write_words(table, &words);
+    arena.ext = [table, words.len() as u32];
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL,
+        ext_idx: 8,
+        ..UiElement::default()
+    };
+    let element = |ext_idx, padding| UiElement {
+        parent_idx: 0,
+        height: 4,
+        padding,
+        ext_idx,
+        ..UiElement::default()
+    };
+    let elements = [root, element(1, [0; 4]), element(2, [40, 0, 40, 0])];
+    let mut solver = LayoutSolver::new();
+    arena
+        .capture(&mut solver, &elements, frame_bytes_used)
+        .unwrap();
+    solver.set_scale(1250);
+    solve_at(&mut solver, 250, 0);
+    assert_ne!(solver.frame.ext_words[2..4], words[2..4]);
+    let [floor, full] = [20, 40].map(|px| to_device_px(px, 1250));
+    let top = calculate_cq_length(floor, full, HALF_PROGRESS);
+    assert_eq!(u32::from(solver.frame.elements()[2].padding[0]), top);
+}
+
+// Catches the sum of the grown widths added to a used width cut at the largest `i32`, which takes the cut sum below the
+// inner width of a row whose children are wider than it.
+#[test]
+fn a_track_in_a_row_whose_used_width_passes_i32_max_leaves_the_row_in_deficit() {
+    let mut solver = LayoutSolver::new();
+    let shrinking = Style::new().cq_pad_xy(0, 0);
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().row().cq_track(2000, 3000), |ui| {
+        ui.element(Style::new().w(u16::MAX).h(4));
+        for _ in 0..16_384 {
+            ui.element(shrinking.pad_xy(u16::MAX, 0));
+        }
+        ui.element(shrinking.pad_xy(15_900, 0));
+    });
+    solve_at(&mut solver, 1000, 0);
+    assert_eq!(solver.intrinsic[0].used_child_w, i32::MAX);
+    assert!(solver.scratch[0].remaining_free_w < 0);
 }
 
 #[test]

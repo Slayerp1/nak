@@ -13,21 +13,23 @@ use std::collections::HashSet;
 
 use crate::sandbox::{AppendError, ElementCheck, ElementVisitor, ElementsRead, GuestArena};
 use crate::scale::{
-    resolve_scale_permille, scale_element, to_device_px, to_device_size, to_logical_offset,
-    to_logical_size,
+    calculate_cq_length, calculate_cq_progress, resolve_scale_permille, scale_element,
+    to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size,
 };
 use bytemuck::{Pod, Zeroable};
 use nak_abi::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
     ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE,
     ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
-    CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
-    DEFAULT_FONT_PX, DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID,
-    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT,
-    EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
-    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
-    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, FONT_BOLD, FONT_ITALIC, FONT_MONO,
-    FONT_PX_MASK, FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
+    CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
+    CQ_LERP_GAP, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS,
+    CQ_LERP_SHADOW, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DEFAULT_FONT_PX, DEFAULT_SCALE_PERMILLE,
+    DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
+    EXT_CQ_LERP, EXT_CQ_TRACK, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET,
+    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
+    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
+    EXT_PAINT_TEXT_COLOR, EXT_SIZING, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
+    FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
     FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
     ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE,
     LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
@@ -100,6 +102,12 @@ const CROSS_ALIGN_BYTE: usize =
     mem::offset_of!(UiElement, layout_flags) + (CROSS_ALIGN_SHIFT / 8) as usize;
 const MAX_MASONRY_COLS: usize = 16;
 const MAX_PERMILLE: u16 = 1000;
+const CQ_WIDTH_FLAGS: u8 = CQ_LERP_PADDING | CQ_LERP_GAP | CQ_LERP_FONT_SIZE;
+const NO_TRACK: u32 = u32::MAX;
+const TRACK_NAMES: usize = 1 << u8::BITS;
+const LEAVES_TRACK: u32 = 1 << 31;
+const EXT_COMPONENTS: u32 =
+    EXT_HOVER_PAINT | EXT_ACTIVE_PAINT | EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK;
 const OFFSET_PERMILLE_BITS: u32 = EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE;
 // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of text, so a `.nak` that aliases
 // 10,000 elements onto one multi-MB string cannot turn Passes 1, 3 and 4 into gigabytes of glyph work.
@@ -523,7 +531,8 @@ pub struct CacheAlignedElement(pub UiElement);
 /// One frame as Pass 0 or the host sink wrote it. Its elements and the sizing blocks of its ext table are in the device
 /// pixels of its scale, and away from `DEFAULT_SCALE_PERMILLE` `logical_elements` and `logical_ext_words` hold them as the
 /// guest wrote them. The elements of `device_px_elements`, in the order the host sink wrote them, keep at every scale the
-/// device pixels it wrote, and a frame of a guest has none.
+/// device pixels it wrote, and a frame of a guest has none. While `holds_cq_lengths` is set, the element of each of
+/// `cq_nodes` holds the lengths of its last progress and the node holds them at their full size.
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct CapturedFrame {
@@ -545,6 +554,8 @@ pub struct CapturedFrame {
     wake_at_us         : u64,
     requested_focus    : u64,
     aligns_baselines   : bool,
+    cq_nodes           : Vec<CqNode>,
+    holds_cq_lengths   : bool,
 }
 
 impl CapturedFrame {
@@ -552,7 +563,8 @@ impl CapturedFrame {
         bytemuck::cast_slice(&self.elements)
     }
 
-    /// The elements as the guest or the host sink wrote them, in logical pixels.
+    /// The elements as the guest or the host sink wrote them, in logical pixels. At the default scale an element that follows
+    /// a track holds after a solve the lengths of its last progress.
     pub fn logical_elements(&self) -> &[UiElement] {
         if self.scale_permille() == DEFAULT_SCALE_PERMILLE {
             self.elements()
@@ -573,6 +585,7 @@ impl CapturedFrame {
         if scale_permille == from {
             return;
         }
+        self.restore_cq_lengths();
         if from == DEFAULT_SCALE_PERMILLE {
             mem::swap(&mut self.logical_elements, &mut self.elements);
             mem::swap(&mut self.logical_ext_words, &mut self.ext_words);
@@ -666,6 +679,8 @@ impl CapturedFrame {
         self.wake_at_us = 0;
         self.requested_focus = 0;
         self.aligns_baselines = false;
+        self.cq_nodes.clear();
+        self.holds_cq_lengths = false;
     }
 
     fn validate_pass0(
@@ -679,6 +694,8 @@ impl CapturedFrame {
         self.logical_ext_words.clear();
         self.device_px_elements.clear();
         self.text_inputs.clear();
+        self.cq_nodes.clear();
+        self.holds_cq_lengths = false;
         let ctx = arena.read_frame_context();
         check_frame_output(&ctx)?;
         let frame_bytes_used = ctx.frame_bytes_used;
@@ -723,6 +740,7 @@ impl CapturedFrame {
             text_inputs: &mut self.text_inputs,
             readable_tail,
             has_invalid_text: false,
+            ext_masks: 0,
         };
         let read = arena.read_elements(
             ctx.element_count,
@@ -732,6 +750,7 @@ impl CapturedFrame {
             &mut visitor,
         );
         let has_invalid_text = visitor.has_invalid_text;
+        let has_cq_lerp = (visitor.ext_masks & EXT_CQ_LERP) != 0;
         match read {
             ElementsRead::Overlap => {
                 cold_path();
@@ -761,6 +780,9 @@ impl CapturedFrame {
                 self.watched.clear();
                 if largest[WATCH_BYTE] != 0 {
                     self.collect_watched()?;
+                }
+                if has_cq_lerp {
+                    self.collect_cq_nodes();
                 }
                 self.aligns_baselines = u32::from(largest[CROSS_ALIGN_BYTE]) == ALIGN_BASELINE;
             }
@@ -822,6 +844,37 @@ impl CapturedFrame {
             self.watched.push(index as u32);
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_cq_nodes(&mut self) {
+        let elements: &[UiElement] = bytemuck::cast_slice(&self.elements);
+        for (index, elem) in elements.iter().enumerate() {
+            if elem.ext_idx != 0 && (self.ext_words[elem.ext_idx as usize - 1] & EXT_CQ_LERP) != 0 {
+                self.cq_nodes.push(CqNode::new(index, elem.parent_idx));
+            }
+        }
+    }
+
+    // @INVARIANT The conversion and Pass 1 start from the lengths at full size, so `logical_elements` never takes the lengths
+    // of a progress and a new scale converts what the guest wrote
+    fn restore_cq_lengths(&mut self) {
+        if !self.holds_cq_lengths {
+            return;
+        }
+        for node in &self.cq_nodes {
+            node.full
+                .write_into(&mut self.elements[node.index as usize].0);
+        }
+        self.holds_cq_lengths = false;
+    }
+
+    // The nodes are sorted by their parent and their index after every Pass 1
+    fn find_cq_node(&self, index: usize) -> Option<&CqNode> {
+        let key = (self.elements()[index].parent_idx, index as u32);
+        let found = (self.cq_nodes).binary_search_by_key(&key, |node| (node.parent, node.index));
+        found.ok().map(|at| &self.cq_nodes[at])
     }
 
     // @PERF Stays out of line, so the Pass 0 of a frame with no request keeps the body it had before the focus of the keyboard
@@ -952,7 +1005,8 @@ impl LayoutSolver {
         Self::default()
     }
 
-    /// The elements of the frame as the guest wrote them, in logical pixels.
+    /// The elements of the frame as the guest wrote them, in logical pixels. At the default scale an element that follows a
+    /// track holds after a solve the lengths of its last progress, and `find_written_element` gives it as written.
     pub fn elements(&self) -> &[UiElement] {
         self.frame.logical_elements()
     }
@@ -1248,6 +1302,27 @@ impl LayoutSolver {
         &self.frame.text_scratch[start..start + (elem.text_len as usize)]
     }
 
+    /// The element `index` as the guest or the host sink wrote it, in logical pixels, with the lengths that follow a track
+    /// at their full size.
+    pub fn find_written_element(&self, index: usize) -> UiElement {
+        let mut elem = self.elements()[index];
+        if self.frame.holds_cq_lengths
+            && self.frame.scale_permille() == DEFAULT_SCALE_PERMILLE
+            && let Some(node) = self.frame.find_cq_node(index)
+        {
+            node.full.write_into(&mut elem);
+        }
+        elem
+    }
+
+    /// The progress in 16.16 of the track that the last solve gave the lengths of the element `index`.
+    pub fn find_cq_progress(&self, index: usize) -> Option<u32> {
+        if !self.frame.holds_cq_lengths {
+            return None;
+        }
+        self.frame.find_cq_node(index).map(|node| node.progress)
+    }
+
     pub fn clear(&mut self) {
         self.frame.clear();
         self.forget_solve();
@@ -1331,12 +1406,20 @@ impl LayoutSolver {
         // View rect, scroll, pointer, selection, and focus without preedit leave its output unchanged. Preedit modifies
         // the focused field's text, so both the composing solve and the following solve re-run Pass 1.
         if self.intrinsic.len() != n || was_composed || self.composed.is_some() {
+            self.frame.restore_cq_lengths();
             self.measure_intrinsic_nodes(scale_permille, &mut fonts.metrics);
+            if !self.frame.cq_nodes.is_empty() {
+                self.capture_cq_nodes();
+            }
             self.measure_key = None;
         }
         let measure_key = [viewport_w, viewport_h];
         if self.measure_key != Some(measure_key) {
-            self.measure_widths(viewport_w);
+            if self.frame.cq_nodes.is_empty() {
+                self.measure_widths::<false>(viewport_w, &mut fonts.metrics);
+            } else {
+                self.measure_widths::<true>(viewport_w, &mut fonts.metrics);
+            }
             if self.frame.aligns_baselines {
                 self.measure_heights::<true>(viewport_h, scale_permille, &mut fonts.metrics);
             } else {
@@ -2125,9 +2208,19 @@ impl LayoutSolver {
     }
 
     // @PERF Stays out of line, so `solve` carries only the decisions. Pass 2 and Pass 3 are two functions because LLVM follows at most 100 uses of `self` to prove that a store into a `Vec` changes no field of `self`. As one function they passed that count and reloaded the pointers and the lengths of `scratch` and `intrinsic` after their stores, and the drag row of the dashboard was 3 % slower
+    // @PERF A frame with no element that follows a track runs a loop with no test of the next node, like the loops of
+    // `ALIGNS_BASELINES`
     #[inline(never)]
-    fn measure_widths(&mut self, viewport_w: i64) {
+    fn measure_widths<const HAS_CQ: bool>(
+        &mut self,
+        viewport_w: i64,
+        metrics: &mut impl FontMetrics,
+    ) {
         let n = self.frame.elements.len();
+        let mut cq_cursor = 0;
+        if HAS_CQ {
+            self.frame.holds_cq_lengths = true;
+        }
 
         // =========================================================================
         // PASS 2 Final Widths, Parent Bound & `LAYOUT_EXPAND_W` Shares (Forward 0 .. N)
@@ -2208,7 +2301,16 @@ impl LayoutSolver {
             let inner_w = i64::from(inner_w);
             let total_gaps_w =
                 i64::from(intrinsic.child_count.saturating_sub(1)) * (elem.gap as i64);
-            let used_child_w = i64::from(intrinsic.used_child_w);
+            let mut used_child_w = i64::from(intrinsic.used_child_w);
+            if HAS_CQ
+                && (self.frame.cq_nodes.get(cq_cursor)).is_some_and(|node| node.parent == i as u32)
+            {
+                let grown_w = self.scale_cq_children(i, &mut cq_cursor, metrics);
+                // A used width cut at the largest `i32` holds for its sign only, so it keeps that sign with no change
+                if intrinsic.used_child_w != i32::MAX {
+                    used_child_w += grown_w;
+                }
+            }
             let mut free_w = inner_w - used_child_w - total_gaps_w;
             if is_row_axis(flags) {
                 let mode = container_mode(flags);
@@ -2230,6 +2332,102 @@ impl LayoutSolver {
             // @INVARIANT The free width keeps its sign, so the fit children of a row in deficit find it negative, and the share and the centering of a row read it through `.max(0)`. A column and a wrap row store a value with no meaning for them, which no visit reads. It is at most the inner width, so only its low side is cut
             self.scratch[i].remaining_free_w = free_w.max(-2 * i64::from(MAX_PX)) as i32;
         }
+    }
+
+    // @PERF Stays cold and out of line, so the Pass 2 loop of a frame with elements that follow a track keeps for every other
+    // element one test of the parent of the next node
+    // @INVARIANT The track of a node is its parent or an ancestor, which wrote its `inner_w` before this call. The parent hands
+    // out its widths after it, and every child visits later, so the parent and the child read here the lengths, the preferred
+    // width and the minimum width of the current progress. The width of the parent and the rest of the intrinsic nodes stay at
+    // full size, so the width of an element never follows the lengths of the children inside it
+    #[cold]
+    #[inline(never)]
+    fn scale_cq_children(
+        &mut self,
+        parent: usize,
+        cursor: &mut usize,
+        metrics: &mut impl FontMetrics,
+    ) -> i64 {
+        let scale_permille = self.frame.scale_permille();
+        let is_row = container_mode(self.frame.elements()[parent].layout_flags) == CONTAINER_ROW;
+        let mut grown_w = 0;
+        while let Some(&node) = self.frame.cq_nodes.get(*cursor)
+            && node.parent == parent as u32
+        {
+            let index = node.index as usize;
+            let track_inner_w = self.scratch[node.source as usize].inner_w.into();
+            let progress = calculate_cq_progress(
+                to_logical_size(track_inner_w, scale_permille),
+                node.track_floor,
+                node.track_ceil,
+                (node.flags & CQ_LERP_LINEAR) != 0,
+            );
+            let node = CqNode { progress, ..node };
+            self.frame.cq_nodes[*cursor] = node;
+            *cursor += 1;
+            node.calculate_lengths()
+                .write_into(&mut self.frame.elements[index].0);
+            let elem = self.frame.elements()[index];
+            let flags = elem.layout_flags;
+            if (node.flags & CQ_WIDTH_FLAGS) == 0
+                || elem.width != 0
+                || (flags & LAYOUT_WIDTH_PERMILLE) != 0
+            {
+                continue;
+            }
+            let fills_width = (flags & LAYOUT_EXPAND_W) != 0
+                && ((flags & LAYOUT_TEXT_WRAP) != 0 || is_text_input(flags));
+            let has_text = elem.text_len > 0 || is_text_input(flags);
+            let text_w = if is_pixels(flags) {
+                to_device_size(elem.bg_color & 0xFFFF, scale_permille).into()
+            } else if has_text && !fills_width {
+                let size = metrics.find_size(resolve_font_size(elem.font_size));
+                i64::from(measure_unwrapped_text(size, self.get_element_text(index), true).w)
+            } else {
+                0
+            };
+            let caret_w = if is_text_input(flags) && !fills_width {
+                to_device_size(CARET_WIDTH_PX, scale_permille).into()
+            } else {
+                0
+            };
+            let intrinsic = self.intrinsic[index];
+            let maxima = self.child_width_maxima[index];
+            let pad_h = i64::from(elem.padding[1]) + i64::from(elem.padding[3]);
+            let gaps = i64::from(intrinsic.child_count.saturating_sub(1)) * i64::from(elem.gap);
+            let child_content_w = if container_mode(flags) == CONTAINER_ROW {
+                let expand_extra =
+                    i64::from(intrinsic.expand_w_count) * i64::from(maxima.max_expand_extra);
+                i64::from(intrinsic.used_child_w) + expand_extra + gaps
+            } else if is_row_axis(flags) {
+                i64::from(intrinsic.used_child_w) + gaps
+            } else {
+                i64::from(maxima.max_child_w)
+            };
+            let bounds = read_size_bounds(&self.frame.ext_words, &elem);
+            let content_w = child_content_w.max(text_w + caret_w) + pad_h;
+            let pref_w = bounds.cut_width(content_w.min(MAX_PX.into()));
+            self.intrinsic[index].pref_w = pref_w as i32;
+            let is_expand_w =
+                (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
+            if !is_overlay(flags) && !(is_row && is_expand_w) {
+                grown_w += pref_w - i64::from(node.full_pref_w);
+            }
+            let keeps_pref_w = is_pixels(flags) || (has_text && (flags & LAYOUT_TEXT_WRAP) == 0);
+            let min_w = if keeps_pref_w {
+                pref_w
+            } else {
+                let row_gaps = if container_mode(flags) == CONTAINER_ROW {
+                    gaps
+                } else {
+                    0
+                };
+                let child_min_w = i64::from(self.min_widths[index].child_min_w);
+                (child_min_w + row_gaps + pad_h).min(pref_w)
+            };
+            self.min_widths[index].min_w = clamp_to_px(bounds.cut_width(min_w).min(pref_w));
+        }
+        grown_w
     }
 
     // @PERF A frame with no row on the baseline runs a loop with no test of the cross alignment. One test per element at
@@ -2952,6 +3150,99 @@ impl LayoutSolver {
         }
     }
 
+    // @INVARIANT Pass 1 ran on the lengths at full size, so the nodes keep those lengths and that preferred width, and the
+    // minimum widths are measured with every element at full size before the first progress writes one of them. Nodes that
+    // move no width write none, so their frame measures the minimum widths at its first row in deficit, like a frame with
+    // no node
+    // @SECURITY One walk of the tree finds the track of every node, with the nearest track of each name kept along the path
+    // from the root, so a frame costs the same with one name and with 255, and with a flat tree and a deep chain
+    #[cold]
+    #[inline(never)]
+    fn capture_cq_nodes(&mut self) {
+        let mut nodes = mem::take(&mut self.frame.cq_nodes);
+        let frame = &self.frame;
+        let elements = frame.logical_elements();
+        // The blocks are read from the table Pass 0 checked, since a sizing block of another record converted over their
+        // words leaves device pixels there
+        let ext_words = frame.logical_ext_words();
+        let read_mask = |index: usize| match elements[index].ext_idx {
+            0 => 0,
+            ext_idx => ext_words[ext_idx as usize - 1],
+        };
+        let read_block = |index: usize, component: u32| {
+            let at = elements[index].ext_idx as usize - 1;
+            &ext_words[at + count_ext_words_before(ext_words[at], component)..]
+        };
+        // The lists hold the overlays too, which the lists of Pass 1 leave out, and 0 ends a list since the root is no child
+        let mut first_children = vec![0; elements.len()];
+        let mut next_siblings = vec![0; elements.len()];
+        for index in (1..elements.len()).rev() {
+            if let Some(first_child) = first_children.get_mut(elements[index].parent_idx as usize) {
+                next_siblings[index] = *first_child;
+                *first_child = index as u32;
+            }
+        }
+        // The entry 0 is the nearest track of any name, and a track hides the one above it until the walk leaves it
+        let mut sources = vec![NO_TRACK; elements.len()];
+        let mut nearest_tracks = [NO_TRACK; TRACK_NAMES];
+        let mut hidden_tracks = Vec::new();
+        let mut path = vec![0];
+        while let Some(entry) = path.pop() {
+            let index = (entry & !LEAVES_TRACK) as usize;
+            let mask = read_mask(index);
+            let is_track = (mask & EXT_CQ_TRACK) != 0;
+            let name = if is_track {
+                usize::from(read_block(index, EXT_CQ_TRACK)[1] as u8)
+            } else {
+                0
+            };
+            if (entry & LEAVES_TRACK) != 0 {
+                let [any, named] = hidden_tracks.pop().unwrap_or([NO_TRACK; 2]);
+                nearest_tracks[name] = named;
+                nearest_tracks[0] = any;
+                continue;
+            }
+            if (mask & EXT_CQ_LERP) != 0 {
+                let read = usize::from(read_block(index, EXT_CQ_LERP)[4] as u8);
+                sources[index] = nearest_tracks[read];
+            }
+            if is_track {
+                hidden_tracks.push([nearest_tracks[0], nearest_tracks[name]]);
+                nearest_tracks[name] = index as u32;
+                nearest_tracks[0] = index as u32;
+                path.push(entry | LEAVES_TRACK);
+            }
+            let mut child = first_children[index];
+            while child != 0 {
+                path.push(child);
+                child = next_siblings[child as usize];
+            }
+        }
+        nodes.retain_mut(|node| {
+            node.source = sources[node.index as usize];
+            node.source != NO_TRACK
+        });
+        for node in &mut nodes {
+            let index = node.index as usize;
+            let lengths = read_block(index, EXT_CQ_LERP);
+            let bounds = read_block(node.source as usize, EXT_CQ_TRACK)[0];
+            node.track_floor = bounds as u16;
+            node.track_ceil = (bounds >> 16) as u16;
+            node.flags = (lengths[3] >> CQ_LERP_FLAGS_SHIFT) as u8;
+            node.full = CqLengths::from_element(&frame.elements()[index]);
+            let scale_permille = frame.find_block_scale(index);
+            node.floor =
+                CqLengths::from_floor_block(lengths, node.flags, scale_permille, &node.full);
+            node.full_pref_w = self.intrinsic[index].pref_w;
+        }
+        nodes.sort_unstable_by_key(|node| (node.parent, node.index));
+        let moves_widths = nodes.iter().any(|node| (node.flags & CQ_WIDTH_FLAGS) != 0);
+        self.frame.cq_nodes = nodes;
+        if moves_widths {
+            self.measure_min_widths();
+        }
+    }
+
     // @PERF Stays out of line, so `solve` carries only the decisions
     // @PERF The loop reads the parent and the flags of an element first and its paddings and shadow after the parent clip,
     // and an overlay, the child of a spread and the start of a line run out of line, so the registers keep the cursor work
@@ -3603,9 +3894,12 @@ impl LayoutSolver {
         }
         let has_hover = (mask & EXT_HOVER_PAINT) != 0;
         let scale_permille = self.frame.find_block_scale(index);
+        let node = ((mask & EXT_CQ_LERP) != 0).then(|| self.frame.find_cq_node(index));
+        let current = CqLengths::from_element(elem);
+        let cq_lengths = [current, node.flatten().map_or(current, |node| node.full)];
         if has_hover {
             let fields = mask >> EXT_HOVER_FIELDS_SHIFT;
-            paint_fields(elem, fields, &record[1..], scale_permille);
+            paint_fields(elem, fields, &record[1..], scale_permille, cq_lengths);
         }
         if is_pressed && (mask & EXT_ACTIVE_PAINT) != 0 {
             let start = if has_hover {
@@ -3614,7 +3908,7 @@ impl LayoutSolver {
                 1
             };
             let fields = mask >> EXT_ACTIVE_FIELDS_SHIFT;
-            paint_fields(elem, fields, &record[start..], scale_permille);
+            paint_fields(elem, fields, &record[start..], scale_permille, cq_lengths);
         }
     }
 
@@ -3800,8 +4094,19 @@ impl LayoutSolver {
 impl ElementSink for &mut LayoutSolver {
     fn write_element(&mut self, mut element: UiElement) -> bool {
         let ext_idx = element.ext_idx as usize;
-        if ext_idx != 0 && (self.frame.ext_words[ext_idx - 1] & EXT_SIZING) != 0 {
+        let mask = if ext_idx == 0 {
+            0
+        } else {
+            self.frame.ext_words[ext_idx - 1]
+        };
+        if (mask & EXT_SIZING) != 0 {
             element.layout_flags |= LAYOUT_HOST_SIZED;
+        }
+        if (mask & EXT_CQ_LERP) != 0 {
+            let index = self.frame.elements.len();
+            self.frame
+                .cq_nodes
+                .push(CqNode::new(index, element.parent_idx));
         }
         self.frame.aligns_baselines |= (element.layout_flags & CROSS_ALIGN_MASK) == BASELINE_CROSS;
         self.frame.elements.push(CacheAlignedElement(element));
@@ -4020,6 +4325,114 @@ struct MinWidthNode {
     child_min_w: i32,
 }
 
+#[rustfmt::skip]
+#[derive(Copy, Clone, Default)]
+struct CqLengths {
+    padding       : [u16; 4],
+    gap           : u16,
+    font_size     : u16,
+    corner_radius : u16,
+    shadow_blur   : u8,
+}
+
+impl CqLengths {
+    fn from_element(elem: &UiElement) -> Self {
+        Self {
+            padding: elem.padding,
+            gap: elem.gap,
+            font_size: elem.font_size,
+            corner_radius: elem.corner_radius,
+            shadow_blur: elem.shadow_blur,
+        }
+    }
+
+    // Each length converts like the same field of `UiElement`, and a length with no flag keeps its full size, so the lerp
+    // leaves it as it is
+    fn from_floor_block(block: &[u32], flags: u8, scale_permille: u16, full: &Self) -> Self {
+        let has = |flag: u8| (flags & flag) != 0;
+        let to_length =
+            |px: u32| to_device_px(px & 0xFFFF, scale_permille).min(u16::MAX.into()) as u16;
+        let blur = (block[3] >> 16) & 0xFF;
+        Self {
+            padding: if has(CQ_LERP_PADDING) {
+                [block[0], block[0] >> 16, block[1], block[1] >> 16].map(to_length)
+            } else {
+                full.padding
+            },
+            gap: if has(CQ_LERP_GAP) {
+                to_length(block[2])
+            } else {
+                full.gap
+            },
+            font_size: if has(CQ_LERP_FONT_SIZE) {
+                to_device_font_size((block[2] >> 16) as u16, scale_permille)
+            } else {
+                full.font_size
+            },
+            corner_radius: if has(CQ_LERP_RADIUS) {
+                to_length(block[3])
+            } else {
+                full.corner_radius
+            },
+            shadow_blur: if has(CQ_LERP_SHADOW) {
+                to_device_size(blur, scale_permille).min(u8::MAX.into()) as u8
+            } else {
+                full.shadow_blur
+            },
+        }
+    }
+
+    fn write_into(&self, elem: &mut UiElement) {
+        elem.padding = self.padding;
+        elem.gap = self.gap;
+        elem.font_size = self.font_size;
+        elem.corner_radius = self.corner_radius;
+        elem.shadow_blur = self.shadow_blur;
+    }
+}
+
+#[rustfmt::skip]
+#[derive(Copy, Clone, Default)]
+struct CqNode {
+    index       : u32,
+    parent      : u32,
+    source      : u32,
+    track_floor : u16,
+    track_ceil  : u16,
+    flags       : u8,
+    full        : CqLengths,
+    floor       : CqLengths,
+    full_pref_w : i32,
+    progress    : u32,
+}
+
+impl CqNode {
+    fn new(index: usize, parent: u32) -> Self {
+        Self {
+            index: index as u32,
+            parent,
+            ..Self::default()
+        }
+    }
+
+    // The font keeps the bits of its face and its lines, and a font of 0 at full size moves from the default size
+    fn calculate_lengths(&self) -> CqLengths {
+        let lerp = |floor: u16, full: u16| {
+            calculate_cq_length(floor.into(), full.into(), self.progress) as u16
+        };
+        let font_px = |font_size: u16| resolve_font_size(font_size) & FONT_PX_MASK;
+        let [floor, full] = [self.floor, self.full];
+        CqLengths {
+            padding: [0, 1, 2, 3].map(|side| lerp(floor.padding[side], full.padding[side])),
+            gap: lerp(floor.gap, full.gap),
+            font_size: (full.font_size & !FONT_PX_MASK)
+                | lerp(font_px(floor.font_size), font_px(full.font_size)),
+            corner_radius: lerp(floor.corner_radius, full.corner_radius),
+            shadow_blur: lerp(floor.shadow_blur.into(), full.shadow_blur.into()) as u8,
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 struct SizeBounds {
     min_w: i64,
@@ -4084,6 +4497,7 @@ struct Pass0Visitor<'a> {
     text_inputs       : &'a mut Vec<TextInput>,
     readable_tail     : u32,
     has_invalid_text  : bool,
+    ext_masks         : u32,
 }
 
 impl ElementVisitor for Pass0Visitor<'_> {
@@ -4127,6 +4541,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
                 cold_path();
                 return Err(LayoutError::InvalidElementExt { index });
             }
+            self.ext_masks |= mask;
             if (mask & EXT_SIZING) != 0 {
                 // @SECURITY The bit the Host sets here would hide the same bit of the guest from the walk that finds the
                 // first unsupported element, so the guest bit fails the element now
@@ -4322,17 +4737,17 @@ fn capture_title(
 }
 
 // @SECURITY A record lies whole inside the table, its mask names a component and no unknown bit, the reserved bits of its
-// sizing block are 0 and its offsets lie inside their bounds, so every block it names is read inside the copy and an
-// offset moves an overlay by at most `MAX_OFFSET_PX` or ten inner sizes of its parent
+// sizing, lengths and track blocks are 0, a lengths block moves at least one length and a font in `1..=FONT_PX_MASK`, a
+// track has a floor below its ceil, and its offsets lie inside their bounds, so every block it names is read inside the
+// copy, a progress never divides by 0, and an offset moves an overlay by at most `MAX_OFFSET_PX` or ten inner sizes of its
+// parent
 fn read_valid_ext_mask(ext_words: &[u32], ext_idx: usize) -> Option<u32> {
     let mask = *ext_words.get(ext_idx - 1)?;
-    let has_component =
-        (mask & (EXT_HOVER_PAINT | EXT_ACTIVE_PAINT | EXT_SIZING | EXT_OFFSET)) != 0;
     let end = ext_idx - 1 + count_ext_record_words(mask);
-    if (mask & !EXT_MASK_BITS) != 0 || !has_component || end > ext_words.len() {
+    if (mask & !EXT_MASK_BITS) != 0 || (mask & EXT_COMPONENTS) == 0 || end > ext_words.len() {
         return None;
     }
-    if (mask & (EXT_SIZING | EXT_OFFSET | OFFSET_PERMILLE_BITS)) == 0 {
+    if (mask & (EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK | OFFSET_PERMILLE_BITS)) == 0 {
         return Some(mask);
     }
     has_valid_layout_blocks(&ext_words[ext_idx - 1..end]).then_some(mask)
@@ -4346,6 +4761,26 @@ fn has_valid_layout_blocks(record: &[u32]) -> bool {
     if (mask & EXT_SIZING) != 0 {
         let block = count_ext_words_before(mask, EXT_SIZING);
         if (record[block + 2] >> 16) != 0 || record[block + 3] != 0 {
+            return false;
+        }
+    }
+    if (mask & EXT_CQ_LERP) != 0 {
+        let block = count_ext_words_before(mask, EXT_CQ_LERP);
+        let flags = record[block + 3] >> CQ_LERP_FLAGS_SHIFT;
+        let font_px = record[block + 2] >> 16;
+        let has_font = (flags & u32::from(CQ_LERP_FONT_SIZE)) != 0;
+        if (flags & !u32::from(CQ_LERP_LINEAR | CQ_LERP_LENGTH_FLAGS)) != 0
+            || (flags & u32::from(CQ_LERP_LENGTH_FLAGS)) == 0
+            || (record[block + 4] >> 8) != 0
+            || (has_font && !(1..=u32::from(FONT_PX_MASK)).contains(&font_px))
+        {
+            return false;
+        }
+    }
+    if (mask & EXT_CQ_TRACK) != 0 {
+        let block = count_ext_words_before(mask, EXT_CQ_TRACK);
+        let bounds = record[block];
+        if (bounds & 0xFFFF) >= (bounds >> 16) || (record[block + 1] >> 8) != 0 {
             return false;
         }
     }
@@ -4632,8 +5067,23 @@ fn remove_line_breaks(text_bytes: &mut Vec<u8>, start: usize) {
     text_bytes.truncate(end);
 }
 
+// A length of a paint keeps toward the length of the element at rest the proportion it has at full size, and with a full
+// size of 0 it stays as written
+fn scale_to_current(px: u32, current_px: u32, full_px: u32) -> u64 {
+    match full_px {
+        0 => px.into(),
+        full_px => u64::from(px) * u64::from(current_px) / u64::from(full_px),
+    }
+}
+
 // @INVARIANT A picture keeps its bg_color, which holds the size of its pixels
-fn paint_fields(elem: &mut UiElement, fields: u32, block: &[u32], scale_permille: u16) {
+fn paint_fields(
+    elem: &mut UiElement,
+    fields: u32,
+    block: &[u32],
+    scale_permille: u16,
+    [current, full]: [CqLengths; 2],
+) {
     let [radius_low, radius_high, border_width, shadow_blur] = block[3].to_le_bytes();
     let to_line = |px: u8| to_device_size(px.into(), scale_permille).min(u8::MAX.into()) as u8;
     if (fields & EXT_PAINT_BG) != 0 && !is_pixels(elem.layout_flags) {
@@ -4647,14 +5097,21 @@ fn paint_fields(elem: &mut UiElement, fields: u32, block: &[u32], scale_permille
     }
     if (fields & EXT_PAINT_RADIUS) != 0 {
         let radius = u16::from_le_bytes([radius_low, radius_high]);
-        elem.corner_radius =
-            to_device_px(radius.into(), scale_permille).min(u16::MAX.into()) as u16;
+        let radius = to_device_px(radius.into(), scale_permille);
+        let radius = scale_to_current(
+            radius,
+            current.corner_radius.into(),
+            full.corner_radius.into(),
+        );
+        elem.corner_radius = radius.min(u16::MAX.into()) as u16;
     }
     if (fields & EXT_PAINT_BORDER_WIDTH) != 0 {
         elem.border_width = to_line(border_width);
     }
     if (fields & EXT_PAINT_SHADOW) != 0 {
-        elem.shadow_blur = to_line(shadow_blur);
+        let blur = to_line(shadow_blur).into();
+        let blur = scale_to_current(blur, current.shadow_blur.into(), full.shadow_blur.into());
+        elem.shadow_blur = blur.min(u8::MAX.into()) as u8;
     }
 }
 

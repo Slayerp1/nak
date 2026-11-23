@@ -3,6 +3,7 @@
 //! `FrameContext` and `UiElement` frame types, and the `GpuPrimitive` layout read by the shader.
 #![no_std]
 
+use core::hint::cold_path;
 use core::ops::RangeInclusive;
 
 use bytemuck::{Pod, Zeroable};
@@ -637,6 +638,24 @@ pub const ICON_PLUS: char = '\u{E00A}';
 /// A check mark.
 pub const ICON_CHECK: char = '\u{E00B}';
 pub const ICON_COUNT: u32 = 12;
+const EXT_LAYOUT_COMPONENTS: u32 = EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK;
+const EXT_LAYOUT_SHIFT: u32 = EXT_LAYOUT_COMPONENTS.trailing_zeros();
+const EXT_LAYOUT_SETS: usize = 1 << EXT_LAYOUT_COMPONENTS.count_ones();
+// The words of the layout blocks of every set of layout components, at the bits of the set from `EXT_LAYOUT_SHIFT` up
+static EXT_LAYOUT_WORDS: [u8; EXT_LAYOUT_SETS] = {
+    let mut words = [0; EXT_LAYOUT_SETS];
+    let mut set = 0;
+    while set < EXT_LAYOUT_SETS {
+        let mask = (set as u32) << EXT_LAYOUT_SHIFT;
+        words[set] = (EXT_SIZING_BLOCK_WORDS * (mask & EXT_SIZING != 0) as usize
+            + EXT_CQ_LERP_BLOCK_WORDS * (mask & EXT_CQ_LERP != 0) as usize
+            + EXT_OFFSET_BLOCK_WORDS * (mask & EXT_OFFSET != 0) as usize
+            + EXT_CQ_TRACK_BLOCK_WORDS * (mask & EXT_CQ_TRACK != 0) as usize)
+            as u8;
+        set += 1;
+    }
+    words
+};
 
 /// App identity, runtime sizes, title and description that `nak_main!` places in the non-alloc `.nak_manifest` ELF section
 /// for `nak-pack`. The title and the description are UTF-8 padded with zero bytes, and an all zero field holds none.
@@ -745,23 +764,24 @@ pub struct NakHeader {
 }
 
 /// The words of the ext record that starts with `mask`, the mask word and one block for each component the mask names.
-// @PERF Adds the component bits one by one, because rv32im has no instruction for count_ones and a guest runs this for
-// every record its search steps over
-// @PERF Inline on the Host, where a block lookup clears the bits from its component up and the terms of those blocks fold
-// away. Out of line, with the two `cq` blocks added, the solve of 10,000 cards with a baked `max_w` measured 3 % slower
+// @PERF A record with paints only, the most common one, adds its two paint bits and reads no table, because rv32im has
+// no instruction for count_ones and a guest runs this for every record its search steps over. A record with a layout
+// block takes the words of its layout blocks with one load, so a new layout component adds no work to any record. As
+// a sum with one term for each component, the two `cq` blocks made the render of the dashboard guest 3 % slower, and
+// with the short path it measured 7 % faster than before them
+// @PERF Inline on the Host, where a block lookup clears the bits from its component up and the test of the layout
+// components folds away for the sizing block. Out of line, the solve of 10,000 cards with a baked `max_w` measured 3 %
+// slower
 #[cfg_attr(not(target_arch = "riscv32"), inline(always))]
 pub const fn count_ext_record_words(mask: u32) -> usize {
     let has_hover = mask & EXT_HOVER_PAINT != 0;
     let has_active = mask & EXT_ACTIVE_PAINT != 0;
-    let has_sizing = mask & EXT_SIZING != 0;
-    let has_cq_lerp = mask & EXT_CQ_LERP != 0;
-    let has_offset = mask & EXT_OFFSET != 0;
-    let has_cq_track = mask & EXT_CQ_TRACK != 0;
-    1 + EXT_PAINT_BLOCK_WORDS * (has_hover as usize + has_active as usize)
-        + EXT_SIZING_BLOCK_WORDS * has_sizing as usize
-        + EXT_CQ_LERP_BLOCK_WORDS * has_cq_lerp as usize
-        + EXT_OFFSET_BLOCK_WORDS * has_offset as usize
-        + EXT_CQ_TRACK_BLOCK_WORDS * has_cq_track as usize
+    let words = 1 + EXT_PAINT_BLOCK_WORDS * (has_hover as usize + has_active as usize);
+    if mask & EXT_LAYOUT_COMPONENTS == 0 {
+        return words;
+    }
+    cold_path();
+    words + EXT_LAYOUT_WORDS[((mask & EXT_LAYOUT_COMPONENTS) >> EXT_LAYOUT_SHIFT) as usize] as usize
 }
 
 /// The words of the ext record that starts with `mask` before the block of `component`, the mask word included, since the
@@ -1798,4 +1818,7 @@ const _: () = {
     assert!(size_of::<WireResponse>() == 12);
     assert!(MAX_IMAGE_SIZE <= u32::MAX as u64);
     assert!(MAX_SYM_SIZE <= u32::MAX as u64);
+
+    // 7. The layout components of an ext mask lie side by side, so every set of them has one entry of `EXT_LAYOUT_WORDS`
+    assert!(EXT_LAYOUT_COMPONENTS >> EXT_LAYOUT_SHIFT == EXT_LAYOUT_SETS as u32 - 1);
 };

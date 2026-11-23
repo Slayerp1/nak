@@ -107,6 +107,7 @@ const CQ_WIDTH_FLAGS: u8 = CQ_LERP_PADDING | CQ_LERP_GAP | CQ_LERP_FONT_SIZE | C
 const NO_TRACK: u32 = u32::MAX;
 const TRACK_NAMES: usize = 1 << u8::BITS;
 const LEAVES_TRACK: u32 = 1 << 31;
+const EXT_PAINT_BITS: u32 = EXT_SIZING - 1;
 const EXT_COMPONENTS: u32 =
     EXT_HOVER_PAINT | EXT_ACTIVE_PAINT | EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK;
 const OFFSET_PERMILLE_BITS: u32 = EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE;
@@ -533,7 +534,8 @@ pub struct CacheAlignedElement(pub UiElement);
 /// pixels of its scale, and away from `DEFAULT_SCALE_PERMILLE` `logical_elements` and `logical_ext_words` hold them as the
 /// guest wrote them. The elements of `device_px_elements`, in the order the host sink wrote them, keep at every scale the
 /// device pixels it wrote, and a frame of a guest has none. While `holds_cq_lengths` is set, the element of each of
-/// `cq_nodes` holds the lengths of its last progress and the node holds them at their full size.
+/// `cq_nodes` holds the lengths of its last progress and the node holds them at their full size. While `awaits_cq_nodes`
+/// is set, a record of the frame holds a lengths block and the next Pass 1 collects `cq_nodes`.
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct CapturedFrame {
@@ -557,6 +559,7 @@ pub struct CapturedFrame {
     aligns_baselines   : bool,
     cq_nodes           : Vec<CqNode>,
     holds_cq_lengths   : bool,
+    awaits_cq_nodes    : bool,
 }
 
 impl CapturedFrame {
@@ -682,6 +685,7 @@ impl CapturedFrame {
         self.aligns_baselines = false;
         self.cq_nodes.clear();
         self.holds_cq_lengths = false;
+        self.awaits_cq_nodes = false;
     }
 
     fn validate_pass0(
@@ -697,6 +701,7 @@ impl CapturedFrame {
         self.text_inputs.clear();
         self.cq_nodes.clear();
         self.holds_cq_lengths = false;
+        self.awaits_cq_nodes = false;
         let ctx = arena.read_frame_context();
         check_frame_output(&ctx)?;
         let frame_bytes_used = ctx.frame_bytes_used;
@@ -741,7 +746,7 @@ impl CapturedFrame {
             text_inputs: &mut self.text_inputs,
             readable_tail,
             has_invalid_text: false,
-            ext_masks: 0,
+            awaits_cq_nodes: false,
         };
         let read = arena.read_elements(
             ctx.element_count,
@@ -751,7 +756,7 @@ impl CapturedFrame {
             &mut visitor,
         );
         let has_invalid_text = visitor.has_invalid_text;
-        let has_cq_lerp = (visitor.ext_masks & EXT_CQ_LERP) != 0;
+        self.awaits_cq_nodes = visitor.awaits_cq_nodes;
         match read {
             ElementsRead::Overlap => {
                 cold_path();
@@ -781,9 +786,6 @@ impl CapturedFrame {
                 self.watched.clear();
                 if largest[WATCH_BYTE] != 0 {
                     self.collect_watched()?;
-                }
-                if has_cq_lerp {
-                    self.collect_cq_nodes();
                 }
                 self.aligns_baselines = u32::from(largest[CROSS_ALIGN_BYTE]) == ALIGN_BASELINE;
             }
@@ -847,9 +849,8 @@ impl CapturedFrame {
         Ok(())
     }
 
-    #[cold]
-    #[inline(never)]
     fn collect_cq_nodes(&mut self) {
+        self.awaits_cq_nodes = false;
         let elements: &[UiElement] = bytemuck::cast_slice(&self.elements);
         for (index, elem) in elements.iter().enumerate() {
             if elem.ext_idx != 0 && (self.ext_words[elem.ext_idx as usize - 1] & EXT_CQ_LERP) != 0 {
@@ -1409,7 +1410,7 @@ impl LayoutSolver {
         if self.intrinsic.len() != n || was_composed || self.composed.is_some() {
             self.frame.restore_cq_lengths();
             self.measure_intrinsic_nodes(scale_permille, &mut fonts.metrics);
-            if !self.frame.cq_nodes.is_empty() {
+            if self.frame.awaits_cq_nodes || !self.frame.cq_nodes.is_empty() {
                 self.capture_cq_nodes();
             }
             self.measure_key = None;
@@ -3170,6 +3171,9 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn capture_cq_nodes(&mut self) {
+        if self.frame.awaits_cq_nodes {
+            self.frame.collect_cq_nodes();
+        }
         let mut nodes = mem::take(&mut self.frame.cq_nodes);
         let frame = &self.frame;
         let elements = frame.logical_elements();
@@ -3916,9 +3920,13 @@ impl LayoutSolver {
         }
         let has_hover = (mask & EXT_HOVER_PAINT) != 0;
         let scale_permille = self.frame.find_block_scale(index);
-        let node = ((mask & EXT_CQ_LERP) != 0).then(|| self.frame.find_cq_node(index));
-        let current = CqLengths::from_element(elem);
-        let cq_lengths = [current, node.flatten().map_or(current, |node| node.full)];
+        // The lengths at rest and at full size, which only an element that follows a track holds apart
+        let cq_lengths = if (mask & EXT_CQ_LERP) != 0 {
+            let node = self.frame.find_cq_node(index);
+            node.map(|node| [CqLengths::from_element(elem), node.full])
+        } else {
+            None
+        };
         if has_hover {
             let fields = mask >> EXT_HOVER_FIELDS_SHIFT;
             paint_fields(elem, fields, &record[1..], scale_permille, cq_lengths);
@@ -4116,19 +4124,8 @@ impl LayoutSolver {
 impl ElementSink for &mut LayoutSolver {
     fn write_element(&mut self, mut element: UiElement) -> bool {
         let ext_idx = element.ext_idx as usize;
-        let mask = if ext_idx == 0 {
-            0
-        } else {
-            self.frame.ext_words[ext_idx - 1]
-        };
-        if (mask & EXT_SIZING) != 0 {
+        if ext_idx != 0 && (self.frame.ext_words[ext_idx - 1] & EXT_SIZING) != 0 {
             element.layout_flags |= LAYOUT_HOST_SIZED;
-        }
-        if (mask & EXT_CQ_LERP) != 0 {
-            let index = self.frame.elements.len();
-            self.frame
-                .cq_nodes
-                .push(CqNode::new(index, element.parent_idx));
         }
         self.frame.aligns_baselines |= (element.layout_flags & CROSS_ALIGN_MASK) == BASELINE_CROSS;
         self.frame.elements.push(CacheAlignedElement(element));
@@ -4192,7 +4189,13 @@ impl ElementSink for &mut LayoutSolver {
             return 0;
         }
         table.extend_from_slice(record);
-        (table.len() - record.len()) as u32 + 1
+        // @PERF A frame of the host sink learns here that it holds lengths, once for each record, so `write_element` keeps
+        // the body `Ui::emit` takes inline. With a push of the node there, every element of the chrome paid a call and
+        // the frame of the Shell measured 3 % slower
+        self.frame.awaits_cq_nodes |= record
+            .first()
+            .is_some_and(|&mask| (mask & EXT_CQ_LERP) != 0);
+        (self.frame.ext_words.len() - record.len()) as u32 + 1
     }
 }
 
@@ -4539,7 +4542,7 @@ struct Pass0Visitor<'a> {
     text_inputs       : &'a mut Vec<TextInput>,
     readable_tail     : u32,
     has_invalid_text  : bool,
-    ext_masks         : u32,
+    awaits_cq_nodes   : bool,
 }
 
 impl ElementVisitor for Pass0Visitor<'_> {
@@ -4583,15 +4586,19 @@ impl ElementVisitor for Pass0Visitor<'_> {
                 cold_path();
                 return Err(LayoutError::InvalidElementExt { index });
             }
-            self.ext_masks |= mask;
-            if (mask & EXT_SIZING) != 0 {
-                // @SECURITY The bit the Host sets here would hide the same bit of the guest from the walk that finds the
-                // first unsupported element, so the guest bit fails the element now
-                if (elem.layout_flags & LAYOUT_HOST_SIZED) != 0 {
-                    cold_path();
-                    return Err(LayoutError::from_unsupported_element(index, elem));
+            // @PERF A record with a lengths block marks the frame inside the branch of the sizing block, so a record with
+            // paints only passes one test here, as it did before the lengths
+            if (mask & (EXT_SIZING | EXT_CQ_LERP)) != 0 {
+                if (mask & EXT_SIZING) != 0 {
+                    // @SECURITY The bit the Host sets here would hide the same bit of the guest from the walk that finds
+                    // the first unsupported element, so the guest bit fails the element now
+                    if (elem.layout_flags & LAYOUT_HOST_SIZED) != 0 {
+                        cold_path();
+                        return Err(LayoutError::from_unsupported_element(index, elem));
+                    }
+                    elem.layout_flags |= LAYOUT_HOST_SIZED;
                 }
-                elem.layout_flags |= LAYOUT_HOST_SIZED;
+                self.awaits_cq_nodes |= (mask & EXT_CQ_LERP) != 0;
             }
         }
 
@@ -4783,21 +4790,31 @@ fn capture_title(
 // track has a floor below its ceil, and its offsets lie inside their bounds, so every block it names is read inside the
 // copy, a progress never divides by 0, and an offset moves an overlay by at most `MAX_OFFSET_PX` or ten inner sizes of its
 // parent
+// @PERF A record with paints only is checked here by its two paint bits, and a record with any other bit goes whole to
+// `read_valid_layout_mask`, so the Pass 0 loop holds no code and no register for the layout blocks. With the words of
+// every component counted in the loop, the two `cq` blocks made the Pass 0 of the dashboard 4 % slower
 fn read_valid_ext_mask(ext_words: &[u32], ext_idx: usize) -> Option<u32> {
     let mask = *ext_words.get(ext_idx - 1)?;
-    let end = ext_idx - 1 + count_ext_record_words(mask);
+    if (mask & !EXT_PAINT_BITS) != 0 {
+        return read_valid_layout_mask(ext_words, ext_idx - 1, mask);
+    }
+    let paints =
+        usize::from((mask & EXT_HOVER_PAINT) != 0) + usize::from((mask & EXT_ACTIVE_PAINT) != 0);
+    let end = ext_idx + EXT_PAINT_BLOCK_WORDS * paints;
+    (paints != 0 && end <= ext_words.len()).then_some(mask)
+}
+
+#[cold]
+#[inline(never)]
+fn read_valid_layout_mask(ext_words: &[u32], start: usize, mask: u32) -> Option<u32> {
+    let end = start + count_ext_record_words(mask);
     if (mask & !EXT_MASK_BITS) != 0 || (mask & EXT_COMPONENTS) == 0 || end > ext_words.len() {
         return None;
     }
-    if (mask & (EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK | OFFSET_PERMILLE_BITS)) == 0 {
-        return Some(mask);
-    }
-    has_valid_layout_blocks(&ext_words[ext_idx - 1..end]).then_some(mask)
+    has_valid_layout_blocks(&ext_words[start..end]).then_some(mask)
 }
 
 // An offset reads an axis in thousandths only with its offset block there
-#[cold]
-#[inline(never)]
 fn has_valid_layout_blocks(record: &[u32]) -> bool {
     let mask = record[0];
     if (mask & EXT_SIZING) != 0 {
@@ -5113,10 +5130,13 @@ fn remove_line_breaks(text_bytes: &mut Vec<u8>, start: usize) {
 
 // A length of a paint keeps toward the length of the element at rest the proportion it has at full size, and with a full
 // size of 0 it stays as written
-fn scale_to_current(px: u32, current_px: u32, full_px: u32) -> u64 {
+fn scale_to_current(px: u32, current_px: u32, full_px: u32) -> u32 {
     match full_px {
-        0 => px.into(),
-        full_px => u64::from(px) * u64::from(current_px) / u64::from(full_px),
+        0 => px,
+        full_px => {
+            let scaled = u64::from(px) * u64::from(current_px) / u64::from(full_px);
+            scaled.min(u32::MAX.into()) as u32
+        }
     }
 }
 
@@ -5126,7 +5146,7 @@ fn paint_fields(
     fields: u32,
     block: &[u32],
     scale_permille: u16,
-    [current, full]: [CqLengths; 2],
+    cq_lengths: Option<[CqLengths; 2]>,
 ) {
     let [radius_low, radius_high, border_width, shadow_blur] = block[3].to_le_bytes();
     let to_line = |px: u8| to_device_size(px.into(), scale_permille).min(u8::MAX.into()) as u8;
@@ -5141,20 +5161,24 @@ fn paint_fields(
     }
     if (fields & EXT_PAINT_RADIUS) != 0 {
         let radius = u16::from_le_bytes([radius_low, radius_high]);
-        let radius = to_device_px(radius.into(), scale_permille);
-        let radius = scale_to_current(
-            radius,
-            current.corner_radius.into(),
-            full.corner_radius.into(),
-        );
+        let mut radius = to_device_px(radius.into(), scale_permille);
+        if let Some([current, full]) = cq_lengths {
+            radius = scale_to_current(
+                radius,
+                current.corner_radius.into(),
+                full.corner_radius.into(),
+            );
+        }
         elem.corner_radius = radius.min(u16::MAX.into()) as u16;
     }
     if (fields & EXT_PAINT_BORDER_WIDTH) != 0 {
         elem.border_width = to_line(border_width);
     }
     if (fields & EXT_PAINT_SHADOW) != 0 {
-        let blur = to_line(shadow_blur).into();
-        let blur = scale_to_current(blur, current.shadow_blur.into(), full.shadow_blur.into());
+        let mut blur = to_line(shadow_blur).into();
+        if let Some([current, full]) = cq_lengths {
+            blur = scale_to_current(blur, current.shadow_blur.into(), full.shadow_blur.into());
+        }
         elem.shadow_blur = blur.min(u8::MAX.into()) as u8;
     }
 }

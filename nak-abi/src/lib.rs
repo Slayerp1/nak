@@ -612,6 +612,15 @@ pub const CURSOR_CROSSHAIR: u8 = 11;
 pub const CURSOR_NOT_ALLOWED: u8 = 12;
 /// Largest valid `CURSOR_*` value. Higher values fail Pass 0.
 pub const MAX_CURSOR: u8 = CURSOR_NOT_ALLOWED;
+/// Shift of the `BORDER_*` sides that draw the border of an element in the mask word of an ext record. With no side set the
+/// border draws all four.
+pub const EXT_BORDER_SIDES_SHIFT: u32 = 26;
+pub const EXT_BORDER_SIDES_MASK: u32 = 0xF << EXT_BORDER_SIDES_SHIFT;
+/// The sides of `EXT_BORDER_SIDES_MASK` and of `GpuPrimitive::border_width_and_sides`, in the order of `UiElement::padding`.
+pub const BORDER_TOP: u8 = 1;
+pub const BORDER_RIGHT: u8 = 1 << 1;
+pub const BORDER_BOTTOM: u8 = 1 << 2;
+pub const BORDER_LEFT: u8 = 1 << 3;
 /// The largest offset in pixels of an offset block, and its negative the smallest.
 pub const MAX_OFFSET_PX: i32 = 1 << 29;
 /// The largest offset in thousandths of an offset block, ten inner widths or heights of the parent, and its negative the
@@ -625,7 +634,8 @@ pub const EXT_MASK_BITS: u32 = ((1 << 15) - 1)
     | EXT_OFFSET_X_PERMILLE
     | EXT_OFFSET_Y_PERMILLE
     | EXT_DRAG_CAPTURE
-    | EXT_CURSOR_MASK;
+    | EXT_CURSOR_MASK
+    | EXT_BORDER_SIDES_MASK;
 /// The words of one paint block of an ext record.
 pub const EXT_PAINT_BLOCK_WORDS: usize = 4;
 pub const EXT_SIZING_BLOCK_WORDS: usize = 4;
@@ -644,7 +654,7 @@ pub const PRIM_KIND_BOX: u32 = 0;
 pub const PRIM_KIND_GLYPH_GRAY: u32 = 1;
 /// The pixels of a `LEAF_PIXELS` element (`u32` premultiplied `0xRRGGBBAA` words, 4B-aligned).
 /// When `bg_color != 0`, it packs `src_w | (src_h << 16)` for nearest-neighbor scaling,
-/// while `border_color`, `radius`, `border_width`, and `shadow_blur` apply standard SDF styling.
+/// while `border_color`, `radius`, `border_width_and_sides`, and `shadow_blur` apply standard SDF styling.
 pub const PRIM_KIND_PIXELS: u32 = 2;
 /// Standalone SDF drop shadow (uses `bg_color` for shadow color/alpha).
 pub const PRIM_KIND_SHADOW: u32 = 3;
@@ -1536,16 +1546,17 @@ pub struct UiElement {
 #[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuPrimitive {
-    pub pos             : [f32; 2],
-    pub size            : [f32; 2],
-    pub bg_color        : u32,
-    pub border_color    : u32,
-    pub radius          : f32,
-    pub shadow_blur     : f32,
-    pub clip_min_xy     : u32,
-    pub clip_max_xy     : u32,
-    pub kind_and_offset : u32,
-    pub border_width    : f32,
+    pub pos                    : [f32; 2],
+    pub size                   : [f32; 2],
+    pub bg_color               : u32,
+    pub border_color           : u32,
+    pub radius                 : f32,
+    pub shadow_blur            : f32,
+    pub clip_min_xy            : u32,
+    pub clip_max_xy            : u32,
+    pub kind_and_offset        : u32,
+    /// The width in device pixels in bits 0 to 7 and the `BORDER_*` sides it draws in bits 8 to 11, where 0 draws all four.
+    pub border_width_and_sides : u32,
 }
 
 impl GpuPrimitive {
@@ -1557,6 +1568,11 @@ impl GpuPrimitive {
     #[inline]
     pub const fn pack_kind_and_offset(kind: u32, atlas_byte_offset: u32) -> u32 {
         ((kind & 0xFF) << 24) | (atlas_byte_offset & 0x00FF_FFFF)
+    }
+
+    #[inline]
+    pub const fn pack_border_width_and_sides(width: u8, sides: u8) -> u32 {
+        (width as u32) | (((sides & 0xF) as u32) << 8)
     }
 }
 
@@ -1783,7 +1799,7 @@ const _: () = {
     assert!(size_of::<GpuPrimitive>() <= CPU_CACHE_LINE_SIZE);
     assert!(align_of::<GpuPrimitive>() == 16);
     assert!(offset_of!(GpuPrimitive, kind_and_offset) == 40);
-    assert!(offset_of!(GpuPrimitive, border_width) == 44);
+    assert!(offset_of!(GpuPrimitive, border_width_and_sides) == 44);
 
     // 6. SectionLayout. The worst-case header (every cap maxed, worst 16 KB rounding of code and rodata) evaluates
     // without `u32` overflow, keeps the sections below the stack under `2^27` and clear of the stack region, and

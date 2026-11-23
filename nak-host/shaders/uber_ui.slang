@@ -1,16 +1,16 @@
 static const float TEXT_INVERSE_GAMMA = 1.0 / 1.45;
 
 struct GpuPrimitive {
-    float2   pos;               // 0..8:   Device pixels (x, y)
-    float2   size;              // 8..16:  Device pixels (w, h)
-    uint32_t bg_color;          // 16..20: Straight 0xRRGGBBAA (or src_w | (src_h << 16) in KIND 2)
-    uint32_t border_color;      // 20..24: Straight 0xRRGGBBAA
-    float    radius;            // 24..28: Corner radius (px)
-    float    shadow_blur;       // 28..32: Shadow blur (px)
-    uint32_t clip_min_xy;       // 32..36: min_x | (min_y << 16)
-    uint32_t clip_max_xy;       // 36..40: max_x | (max_y << 16)
-    uint32_t kind_and_offset;   // 40..44: (kind << 24) | (atlas_byte_offset & 0x00FFFFFF)
-    float    border_width;      // 44..48: Border width (px)
+    float2   pos;                    // 0..8:   Device pixels (x, y)
+    float2   size;                   // 8..16:  Device pixels (w, h)
+    uint32_t bg_color;               // 16..20: Straight 0xRRGGBBAA (or src_w | (src_h << 16) in KIND 2)
+    uint32_t border_color;           // 20..24: Straight 0xRRGGBBAA
+    float    radius;                 // 24..28: Corner radius (px)
+    float    shadow_blur;            // 28..32: Shadow blur (px)
+    uint32_t clip_min_xy;            // 32..36: min_x | (min_y << 16)
+    uint32_t clip_max_xy;            // 36..40: max_x | (max_y << 16)
+    uint32_t kind_and_offset;        // 40..44: (kind << 24) | (atlas_byte_offset & 0x00FFFFFF)
+    uint32_t border_width_and_sides; // 44..48: Width (px) in bits 0..7, BORDER_* sides in bits 8..11, 0 for all four
 };
 
 struct PushConstants {
@@ -36,7 +36,7 @@ GpuPrimitive read_primitive(uint32_t idx) {
     p.clip_min_xy = w2.x;
     p.clip_max_xy = w2.y;
     p.kind_and_offset = w2.z;
-    p.border_width = asfloat(w2.w);
+    p.border_width_and_sides = w2.w;
     return p;
 }
 
@@ -68,6 +68,20 @@ float sdf_rounded_box(float2 p, float2 half_size, float r) {
     float clamped_r = clamp(r, 0.0, min(half_size.x, half_size.y));
     float2 q = abs(p) - half_size + clamped_r;
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - clamped_r;
+}
+
+float sdf_border_inner_edge(float2 p, float2 half_size, float radius, float4 side_widths) {
+    float2 widths = float2(p.x < 0.0 ? side_widths.w : side_widths.y, p.y < 0.0 ? side_widths.x : side_widths.z);
+    float2 edge = half_size - widths;
+    float2 corner_radii = max(float2(radius) - widths, float2(0.0));
+    float2 k = abs(p) - (edge - corner_radii);
+    if (k.x <= 0.0 || k.y <= 0.0 || min(corner_radii.x, corner_radii.y) == 0.0) {
+        float2 q = abs(p) - edge;
+        return min(max(q.x, q.y), 0.0) + length(max(q, 0.0));
+    }
+    float k1 = length(k / corner_radii);
+    float k2 = length(k / (corner_radii * corner_radii));
+    return k1 * (k1 - 1.0) / k2;
 }
 
 float4 unpack_raw(uint32_t c) {
@@ -139,8 +153,19 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
             card_pm = unpack_premul(p.bg_color);
         }
 
-        if (p.border_width > 0.0) {
-            float border_mask = smoothstep(-0.5, 0.5, dist + p.border_width);
+        float border_width = float(p.border_width_and_sides & 0xFFu);
+        if (border_width > 0.0) {
+            uint32_t sides = (p.border_width_and_sides >> 8u) & 0xFu;
+            float border_mask;
+            if (sides == 0u) {
+                border_mask = smoothstep(-0.5, 0.5, dist + border_width);
+            } else {
+                float radius = min(p.radius, min(p.size.x, p.size.y) * 0.5);
+                float4 side_widths = border_width * float4(uint4(sides, sides >> 1u, sides >> 2u, sides >> 3u) & 1u);
+                float inner_dist = sdf_border_inner_edge(input.local_center, p.size * 0.5, radius, side_widths);
+                float inner_alpha = 1.0 - smoothstep(-0.5, 0.5, inner_dist);
+                border_mask = saturate(1.0 - inner_alpha / fill_alpha);
+            }
             float4 border_pm = unpack_premul(p.border_color) * border_mask;
             card_pm = border_pm + card_pm * (1.0 - border_pm.a);
         }

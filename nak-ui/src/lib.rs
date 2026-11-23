@@ -56,28 +56,30 @@ use core::fmt;
 use nak_abi::{
     A11Y_MODAL, A11Y_SELECTED, A11Y_TOGGLED, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
     ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE,
-    ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
-    CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
-    CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
-    CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
-    CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING,
-    CURSOR_MOVE, CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER,
-    CURSOR_ROW_RESIZE, CURSOR_TEXT, DEFAULT_FONT_PX, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT,
-    EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK, EXT_CQ_TRACK_BLOCK_WORDS,
-    EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT,
-    EXT_OFFSET, EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
-    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
-    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, FONT_BOLD,
-    FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
-    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CHECK, ICON_CLOSE,
-    ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
-    ICON_RESIZE_CORNER, ICON_RESIZE_X, ICON_RESIZE_Y, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING,
-    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
-    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
-    MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
-    ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH,
-    ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement, WATCH_ALL_WITH_SCROLL, WATCH_BOX_AND_VIS,
-    WATCH_MASK, WATCH_SHIFT, count_ext_record_words, count_ext_words_before,
+    ANCHOR_INLINE_END, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL,
+    CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
+    CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT,
+    CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
+    CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE,
+    CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE,
+    CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE,
+    CURSOR_TEXT, DEFAULT_FONT_PX, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
+    EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS,
+    EXT_CQ_TRACK, EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE,
+    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_OFFSET, EXT_OFFSET_BLOCK_WORDS,
+    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
+    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
+    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, FONT_BOLD, FONT_ITALIC, FONT_MONO,
+    FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED,
+    FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CHECK, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES,
+    ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_RESIZE_CORNER,
+    ICON_RESIZE_X, ICON_RESIZE_Y, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, LAYOUT_EXPAND_H,
+    LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT,
+    MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, ROLE_BANNER,
+    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB,
+    ROLE_TEXT_INPUT, TextSplice, UiElement, WATCH_ALL_WITH_SCROLL, WATCH_BOX_AND_VIS, WATCH_MASK,
+    WATCH_SHIFT, count_ext_record_words, count_ext_words_before,
 };
 
 /// The font size of `Ui::badge`, in pixels.
@@ -332,12 +334,12 @@ impl<S: ElementSink> Ui<S> {
     pub fn bake(&mut self, style: Style<Ext>) -> Style {
         let Style { element, ext } = style;
         let base_ext_idx = element.ext_idx;
-        let has_layout = (ext.min_w | ext.max_w | ext.min_h | ext.max_h | ext.line_gap_plus_one)
-            != 0
-            || (ext.cq_track | ext.cq_lengths[3] | ext.offset_mask) != 0
-            || ext.cursor != 0
-            || ext.drag_capture;
-        let ext_idx = if base_ext_idx == 0 && !has_layout {
+        let has_more_than_paints =
+            (ext.min_w | ext.max_w | ext.min_h | ext.max_h | ext.line_gap_plus_one) != 0
+                || (ext.cq_track | ext.cq_lengths[3] | ext.offset_mask) != 0
+                || (ext.cursor | ext.border_sides) != 0
+                || ext.drag_capture;
+        let ext_idx = if base_ext_idx == 0 && !has_more_than_paints {
             let hover = ext.hover.unwrap_or(Paint::NONE);
             let active = ext.active.unwrap_or(Paint::NONE);
             self.write_paint(hover, active, true)
@@ -1661,7 +1663,8 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Sets the color and the width in pixels of a border drawn inside the edge of the element.
+    /// Sets the color and the width in pixels of a border drawn inside the edge of the element, on all four sides or on the
+    /// sides that `border_top`, `border_right`, `border_bottom` and `border_left` picked.
     /// The border takes no room. It is drawn over the outer pixels of the padding, so `pad(8)` with a border of 1 pixel leaves 7 pixels between the border and the content.
     pub const fn border(mut self, rgba: u32, px: u8) -> Self {
         self.element.border_color = rgba;
@@ -1861,6 +1864,28 @@ impl Style {
         self.to_ext().draggable()
     }
 
+    /// Sets the color and the width of the border as `border` does, and draws it on the top side and on the sides that
+    /// `border_right`, `border_bottom` or `border_left` pick. The sides share one color and one width, which the last call
+    /// sets. A style with sides for the elements of a loop is baked once before the loop with `Ui::bake`.
+    pub const fn border_top(self, rgba: u32, px: u8) -> Style<Ext> {
+        self.to_ext().border_top(rgba, px)
+    }
+
+    /// Like `border_top`, on the right side.
+    pub const fn border_right(self, rgba: u32, px: u8) -> Style<Ext> {
+        self.to_ext().border_right(rgba, px)
+    }
+
+    /// Like `border_top`, on the bottom side.
+    pub const fn border_bottom(self, rgba: u32, px: u8) -> Style<Ext> {
+        self.to_ext().border_bottom(rgba, px)
+    }
+
+    /// Like `border_top`, on the left side.
+    pub const fn border_left(self, rgba: u32, px: u8) -> Style<Ext> {
+        self.to_ext().border_left(rgba, px)
+    }
+
     /// This style as a `Style<Ext>` with no paint and no bound, so the two arms of an `if` that sets `min_w` in one arm have one type. A guest that holds a `&mut Ui` turns a `Style<Ext>` into a `Style` with `Ui::bake`.
     pub const fn to_ext(self) -> Style<Ext> {
         Style {
@@ -1881,6 +1906,7 @@ impl Style {
                 offset: [0; 2],
                 cursor: CURSOR_AUTO,
                 drag_capture: false,
+                border_sides: 0,
             },
         }
     }
@@ -1911,7 +1937,7 @@ impl Style {
     }
 }
 
-// Stable Rust has no const trait methods (`const_trait_impl`), so a const fn cannot call a method of `E`, and the nineteen
+// Stable Rust has no const trait methods (`const_trait_impl`), so a const fn cannot call a method of `E`, and the
 // builders of the record are written for `Style<Ext>` and again for `Style`
 impl Style<Ext> {
     /// Like the `hover` of `Style` above, on a style that already carries a record.
@@ -2069,8 +2095,33 @@ impl Style<Ext> {
         self
     }
 
+    /// Like the `border_top` of `Style` above, on a style that already carries a record.
+    pub const fn border_top(self, rgba: u32, px: u8) -> Self {
+        self.border(rgba, px).with_border_side(BORDER_TOP)
+    }
+
+    /// Like the `border_right` of `Style` above, on a style that already carries a record.
+    pub const fn border_right(self, rgba: u32, px: u8) -> Self {
+        self.border(rgba, px).with_border_side(BORDER_RIGHT)
+    }
+
+    /// Like the `border_bottom` of `Style` above, on a style that already carries a record.
+    pub const fn border_bottom(self, rgba: u32, px: u8) -> Self {
+        self.border(rgba, px).with_border_side(BORDER_BOTTOM)
+    }
+
+    /// Like the `border_left` of `Style` above, on a style that already carries a record.
+    pub const fn border_left(self, rgba: u32, px: u8) -> Self {
+        self.border(rgba, px).with_border_side(BORDER_LEFT)
+    }
+
     const fn with_cq_flag(mut self, flag: u8) -> Self {
         self.ext.cq_lengths[3] |= (flag as u32) << CQ_LERP_FLAGS_SHIFT;
+        self
+    }
+
+    const fn with_border_side(mut self, side: u8) -> Self {
+        self.ext.border_sides |= side;
         self
     }
 }
@@ -2115,7 +2166,7 @@ pub enum Cursor {
 }
 
 /// Optional extra properties attached to a `Style`, such as hover and pressed `Paint` states,
-/// min and max size bounds, line gap, overlay offsets, cursor hints, drag capture, and `cq_*` lengths.
+/// min and max size bounds, line gap, overlay offsets, cursor hints, drag capture, border sides, and `cq_*` lengths.
 /// When layered on an existing `Style`, `None` or `0` keeps the base value while an empty `Paint`
 /// clears the hover or pressed override.
 #[rustfmt::skip]
@@ -2136,6 +2187,7 @@ pub struct Ext {
     offset            : [u32; 2],
     cursor            : u8,
     drag_capture      : bool,
+    border_sides      : u8,
 }
 
 /// The fields of an element that one state replaces, and a field it does not name stays as the `Style` has it.
@@ -2164,7 +2216,7 @@ impl Paint {
         self
     }
 
-    /// Replaces the border color and width while the state lasts.
+    /// Replaces the border color and width while the state lasts, on the sides of the `Style`.
     pub const fn border(mut self, rgba: u32, px: u8) -> Self {
         let [radius_low, radius_high, _, shadow] = self.block[3].to_le_bytes();
         self.block[1] = rgba;
@@ -2578,6 +2630,11 @@ fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord 
     if ext.drag_capture || (base_mask & EXT_DRAG_CAPTURE) != 0 {
         words[0] |= EXT_DRAG_CAPTURE;
     }
+    words[0] |= if ext.border_sides != 0 {
+        u32::from(ext.border_sides) << EXT_BORDER_SIDES_SHIFT
+    } else {
+        base_mask & EXT_BORDER_SIDES_MASK
+    };
 
     if words[0] == 0 {
         len = 0;

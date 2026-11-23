@@ -25,12 +25,13 @@ use nak_abi::{
     CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
     CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
     CURSOR_AUTO, DEFAULT_FONT_PX, DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL,
-    DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK,
-    EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT,
-    EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
-    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
-    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, FONT_BOLD, FONT_ITALIC, FONT_MONO,
-    FONT_PX_MASK, FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
+    DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK,
+    EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT,
+    EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET,
+    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
+    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
+    EXT_PAINT_TEXT_COLOR, EXT_SIZING, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
+    FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
     FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
     ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE,
     LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
@@ -115,7 +116,8 @@ const EXT_COMPONENTS: u32 = EXT_HOVER_PAINT
     | EXT_OFFSET
     | EXT_CQ_TRACK
     | EXT_DRAG_CAPTURE
-    | EXT_CURSOR_MASK;
+    | EXT_CURSOR_MASK
+    | EXT_BORDER_SIDES_MASK;
 const OFFSET_PERMILLE_BITS: u32 = EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE;
 // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of text, so a `.nak` that aliases
 // 10,000 elements onto one multi-MB string cannot turn Passes 1, 3 and 4 into gigabytes of glyph work.
@@ -1175,6 +1177,7 @@ impl LayoutSolver {
         };
         Some(build_box_primitive(
             ring,
+            0,
             ring_x,
             ring_y,
             ring_w,
@@ -3500,8 +3503,17 @@ impl LayoutSolver {
                     }
                     out_primitives[written] = GpuPrimitive::default();
                 } else {
-                    out_primitives[written] =
-                        build_box_primitive(elem, x, y, w, h, parent_clip, PRIM_KIND_BOX);
+                    let border_sides = read_border_sides(&self.frame.ext_words, &elem);
+                    out_primitives[written] = build_box_primitive(
+                        elem,
+                        border_sides,
+                        x,
+                        y,
+                        w,
+                        h,
+                        parent_clip,
+                        PRIM_KIND_BOX,
+                    );
                 }
                 written += 1;
             }
@@ -3960,7 +3972,16 @@ impl LayoutSolver {
         }
         self.image_placements.push(ImagePlacement {
             primitive_index,
-            primitive: build_box_primitive(*elem, x, y, w, h, parent_clip, PRIM_KIND_PIXELS),
+            primitive: build_box_primitive(
+                *elem,
+                read_border_sides(&self.frame.ext_words, elem),
+                x,
+                y,
+                w,
+                h,
+                parent_clip,
+                PRIM_KIND_PIXELS,
+            ),
             pixels,
         });
         true
@@ -5288,6 +5309,7 @@ fn paint_fields(
 #[inline(always)]
 fn build_box_primitive(
     elem: UiElement,
+    border_sides: u8,
     x: i32,
     y: i32,
     w: i32,
@@ -5305,8 +5327,19 @@ fn build_box_primitive(
         clip_min_xy: parent_clip.pack_min(),
         clip_max_xy: parent_clip.pack_max(),
         kind_and_offset: GpuPrimitive::pack_kind_and_offset(kind, 0),
-        border_width: elem.border_width as f32,
+        border_width_and_sides: GpuPrimitive::pack_border_width_and_sides(
+            elem.border_width,
+            border_sides,
+        ),
     }
+}
+
+#[inline]
+fn read_border_sides(ext_words: &[u32], elem: &UiElement) -> u8 {
+    if elem.border_width == 0 || elem.ext_idx == 0 {
+        return 0;
+    }
+    ((ext_words[elem.ext_idx as usize - 1] & EXT_BORDER_SIDES_MASK) >> EXT_BORDER_SIDES_SHIFT) as u8
 }
 
 #[inline]
@@ -5339,7 +5372,7 @@ fn write_flat_primitive(
         clip_min_xy: clip.pack_min(),
         clip_max_xy: clip.pack_max(),
         kind_and_offset,
-        border_width: 0.0,
+        border_width_and_sides: 0,
     };
     *written += 1;
 }

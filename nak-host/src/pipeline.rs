@@ -41,23 +41,24 @@ use crate::view::{
     FrameTimings, View, ViewError, calculate_hot_frame_instructions, create_instance,
 };
 use nak_abi::{
-    A11Y_KNOWN_BITS, ABI_VERSION, ARENA_CODE_OFFSET, CONTAINER_GRID, CONTAINER_MODE_MASK,
-    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
-    CQ_LERP_HEIGHT, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_WIDTH, DEFAULT_FRAME_ARENA_SIZE,
-    DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT,
-    EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_SHIFT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT,
-    EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
-    EXT_SIZING, EnvelopeError, FONT_PX_MASK, FONT_RESERVED_BITS, FRAME_ELEMENTS_OFFSET,
-    FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW,
-    FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HeaderError, LAYOUT_HEIGHT_PERMILLE,
-    LAYOUT_HOST_SIZED, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE,
-    LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAX_CURSOR, MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS,
-    MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE, MAX_TRAILING_TLV_SIZE,
-    MIN_ABI_VERSION, MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE,
-    PLACEMENT_MASK, PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
-    PRIM_KIND_PIXELS, PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE,
-    TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, TextSplice, UiElement, WATCH_BOX_AND_VIS, WATCH_MASK,
-    WATCH_SHIFT, WireRequest, WireResponse, count_ext_record_words, parse_nak_envelope,
+    A11Y_KNOWN_BITS, ABI_VERSION, ARENA_CODE_OFFSET, BORDER_BOTTOM, BORDER_LEFT, CONTAINER_GRID,
+    CONTAINER_MODE_MASK, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT,
+    CQ_LERP_FONT_SIZE, CQ_LERP_HEIGHT, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_WIDTH,
+    DEFAULT_FRAME_ARENA_SIZE, DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL,
+    DISABLED_ID, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_SHIFT,
+    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE,
+    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING, EnvelopeError, FONT_PX_MASK,
+    FONT_RESERVED_BITS, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED,
+    FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive,
+    HEADING_LEVEL_MASK, HeaderError, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
+    LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, MAX_CURSOR, MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS,
+    MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE, MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION,
+    MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK,
+    PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS,
+    PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION,
+    TLV_TAG_TITLE, TextSplice, UiElement, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, WireRequest,
+    WireResponse, count_ext_record_words, parse_nak_envelope,
 };
 use nak_ui::{TextSpliceInput, U32_DIGITS};
 
@@ -92,7 +93,7 @@ const TRANSLUCENT_BOX: GpuPrimitive = GpuPrimitive {
     clip_min_xy: GpuPrimitive::pack_xy(0, 0),
     clip_max_xy: GpuPrimitive::pack_xy(VIEW_W, VIEW_H),
     kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0),
-    border_width: 0.0,
+    border_width_and_sides: 0,
 };
 const TRANSLUCENT_PROBE: [i32; 2] = [420, 290];
 const CLIPPED_BOX: GpuPrimitive = GpuPrimitive {
@@ -105,7 +106,7 @@ const CLIPPED_BOX: GpuPrimitive = GpuPrimitive {
     clip_min_xy: GpuPrimitive::pack_xy(420, 0),
     clip_max_xy: GpuPrimitive::pack_xy(470, VIEW_H),
     kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0),
-    border_width: 0.0,
+    border_width_and_sides: 0,
 };
 const CLIPPED_OUTSIDE_PROBE: [i32; 2] = [380, 390];
 const CLIPPED_INSIDE_PROBE: [i32; 2] = [445, 390];
@@ -119,11 +120,23 @@ const BORDERED_BOX: GpuPrimitive = GpuPrimitive {
     clip_min_xy: GpuPrimitive::pack_xy(0, 0),
     clip_max_xy: GpuPrimitive::pack_xy(VIEW_W, VIEW_H),
     kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0),
-    border_width: 6.0,
+    border_width_and_sides: GpuPrimitive::pack_border_width_and_sides(6, 0),
 };
 const BORDERED_FILL_PROBE: [i32; 2] = [560, 80];
 const BORDERED_BORDER_PROBE: [i32; 2] = [502, 80];
 const BORDERED_CORNER_PROBE: [i32; 2] = [502, 42];
+const SIDE_BORDERED_BOX: GpuPrimitive = GpuPrimitive {
+    pos: [40.0, 360.0],
+    size: [120.0, 80.0],
+    radius: 999.0,
+    border_width_and_sides: GpuPrimitive::pack_border_width_and_sides(
+        6,
+        BORDER_BOTTOM | BORDER_LEFT,
+    ),
+    ..BORDERED_BOX
+};
+const SIDE_BORDER_PROBES: [[i32; 2]; 3] = [[42, 400], [100, 437], [55, 370]];
+const SIDE_FILL_PROBES: [[i32; 2]; 2] = [[100, 360], [159, 400]];
 const PICTURE: GpuPrimitive = GpuPrimitive {
     pos: [500.0, 160.0],
     size: [80.0, 80.0],
@@ -134,7 +147,7 @@ const PICTURE: GpuPrimitive = GpuPrimitive {
     clip_min_xy: GpuPrimitive::pack_xy(0, 0),
     clip_max_xy: GpuPrimitive::pack_xy(VIEW_W, VIEW_H),
     kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_PIXELS, 0),
-    border_width: 0.0,
+    border_width_and_sides: 0,
 };
 const PICTURE_TEXELS: [u32; 4] = [0xF38B_A8FF, 0xA6E3_A1FF, 0x89B4_FAFF, 0xFAB3_87FF];
 const PICTURE_PROBES: [[i32; 2]; 4] = [[520, 180], [560, 180], [520, 220], [560, 220]];
@@ -148,7 +161,7 @@ const SHADOW: GpuPrimitive = GpuPrimitive {
     clip_min_xy: GpuPrimitive::pack_xy(0, 0),
     clip_max_xy: GpuPrimitive::pack_xy(VIEW_W, VIEW_H),
     kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_SHADOW, 0),
-    border_width: 0.0,
+    border_width_and_sides: 0,
 };
 const SHADOW_CORE_PROBE: [i32; 2] = [550, 330];
 const SHADOW_BLUR_PROBE: [i32; 2] = [604, 330];
@@ -2187,7 +2200,14 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
                 ),
                 ..PICTURE
             };
-            let probed_primitives = [TRANSLUCENT_BOX, CLIPPED_BOX, BORDERED_BOX, picture, SHADOW];
+            let probed_primitives = [
+                TRANSLUCENT_BOX,
+                CLIPPED_BOX,
+                BORDERED_BOX,
+                SIDE_BORDERED_BOX,
+                picture,
+                SHADOW,
+            ];
             let count = solved.emitted_primitives;
             primitives.truncate(count);
             slot.primitives[..count].copy_from_slice(&primitives);
@@ -2298,6 +2318,20 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
         root_rgba,
         "the rounded corner of the bordered box",
     );
+    for probe in SIDE_BORDER_PROBES {
+        expect_rgba(
+            probe,
+            unpack_rgba(SIDE_BORDERED_BOX.border_color),
+            "a drawn side",
+        );
+    }
+    for probe in SIDE_FILL_PROBES {
+        expect_rgba(
+            probe,
+            unpack_rgba(SIDE_BORDERED_BOX.bg_color),
+            "the edge of a side with no border",
+        );
+    }
     for (probe, texel) in PICTURE_PROBES.into_iter().zip(PICTURE_TEXELS) {
         expect_rgba(probe, unpack_rgba(texel), "the picture");
     }

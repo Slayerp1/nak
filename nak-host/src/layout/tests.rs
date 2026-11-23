@@ -13,11 +13,11 @@ use crate::pipeline::filter_primitives;
 use crate::sandbox::test_support::test_header;
 use crate::scale::{CQ_PROGRESS_ONE, ZOOM_STEPS, compose_scale, rescale_device_px};
 use nak_abi::{
-    A11Y_DISABLED, A11Y_MODAL, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER,
-    FONT_PX_MASK, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
-    FRAME_OUTPUT_HOLD, ICON_PLUS, MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON, ROLE_CHECKBOX,
-    ROLE_DIALOG, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE,
-    WATCH_BOX_AND_VIS, WATCH_NONE,
+    A11Y_DISABLED, A11Y_MODAL, BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP, CONTAINER_COL,
+    CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
+    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, ICON_PLUS,
+    MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_LINK,
+    ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE, WATCH_BOX_AND_VIS, WATCH_NONE,
 };
 use nak_ui::{
     BUTTON_HEIGHT, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint,
@@ -3718,14 +3718,14 @@ fn a_card_lights_under_its_children_and_its_button_shows_its_active_paint_only_w
     let [card, button] = rest;
     let lit_card = GpuPrimitive {
         border_color: PAINT_BORDER,
-        border_width: 2.0,
+        border_width_and_sides: 2,
         shadow_blur: 6.0,
         ..card
     };
     let hovered_button = GpuPrimitive {
         bg_color: PAINT_HOVER_BG,
         border_color: PAINT_BORDER,
-        border_width: 1.0,
+        border_width_and_sides: 1,
         ..button
     };
     let pressed_button = GpuPrimitive {
@@ -3842,7 +3842,8 @@ fn an_element_with_no_id_lights_with_its_nearest_ancestor_with_an_id_and_with_no
     );
 }
 
-// Catches a picture that takes the bg of its hover into the word that holds the size of its pixels, and a placement that builds the picture from the element at rest.
+// Catches a picture that takes the bg of its hover into the word that holds the size of its pixels, a picture border
+// that drops the sides of its record, and a placement that builds the picture from the element at rest.
 #[test]
 fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_size_word() {
     let mut arena = TestArena::new();
@@ -3852,7 +3853,8 @@ fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_size_word() 
     let table = pixels - 20;
     arena.write_words(pixels, &[0xFF; 4]);
     let fields = EXT_PAINT_BG | EXT_PAINT_BORDER_COLOR | EXT_PAINT_BORDER_WIDTH;
-    let mask = EXT_HOVER_PAINT | fields << EXT_HOVER_FIELDS_SHIFT;
+    let sides = u32::from(BORDER_LEFT) << EXT_BORDER_SIDES_SHIFT;
+    let mask = EXT_HOVER_PAINT | fields << EXT_HOVER_FIELDS_SHIFT | sides;
     let width_word = u32::from_le_bytes([0, 0, 3, 0]);
     arena.write_words(table, &[mask, PAINT_HOVER_BG, PAINT_BORDER, 0, width_word]);
     arena.ext = [table, 5];
@@ -3893,7 +3895,7 @@ fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_size_word() 
     let on_picture = [18, 18];
     let lit = GpuPrimitive {
         border_color: PAINT_BORDER,
-        border_width: 3.0,
+        border_width_and_sides: GpuPrimitive::pack_border_width_and_sides(3, BORDER_LEFT),
         ..rest
     };
     assert_eq!(place(on_picture), lit);
@@ -4126,6 +4128,42 @@ fn a_cursor_hint_reaches_the_children_of_its_element_and_a_disabled_control_keep
     }
 }
 
+// Catches a style with border sides and no other record that loses them, a side that Pass 0 refuses or that never reaches
+// the primitive from a guest frame or from the host sink, and a plain border that stops drawing all four sides.
+#[test]
+fn the_border_sides_of_a_style_reach_the_primitive_of_its_box() {
+    let write = |ui: &mut Ui<&mut LayoutSolver>| {
+        ui.container(Style::new().col().w(200), |ui| {
+            ui.element(Style::new().w(100).h(20).border(PAINT_BORDER, 1));
+            ui.element(Style::new().w(100).h(20).border_bottom(PAINT_BORDER, 1));
+            let corner = Style::new().w(100).h(20).border_top(PAINT_BORDER, 2);
+            ui.element(corner.border_left(PAINT_BORDER, 2).cursor(Cursor::Pointer));
+        });
+    };
+    let pack = GpuPrimitive::pack_border_width_and_sides;
+    for is_guest in [false, true] {
+        let mut solver = LayoutSolver::new();
+        if is_guest {
+            capture_host_frame(&mut solver, write);
+        } else {
+            write(&mut solver.begin_host_frame(0, 0));
+        }
+        let boxes = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
+        let borders: Vec<_> = boxes
+            .iter()
+            .map(|prim| prim.border_width_and_sides)
+            .collect();
+        assert_eq!(
+            borders,
+            [
+                pack(1, 0),
+                pack(1, BORDER_BOTTOM),
+                pack(2, BORDER_TOP | BORDER_LEFT)
+            ]
+        );
+    }
+}
+
 // Catches a disabled button that lights the card around it, shows the card as pressable, hands its own id or the ids of its ancestors to the guest as a hover, or hit tests as the card, a card that stops lighting beside it, and a host frame that takes the id of a disabled button of the bar as its hot id.
 #[test]
 fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_beside_it() {
@@ -4156,7 +4194,7 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
     };
     let lit_card = GpuPrimitive {
         border_color: PAINT_BORDER,
-        border_width: 2.0,
+        border_width_and_sides: 2,
         ..card
     };
     let mut solve_at = |[mouse_x, mouse_y]: [i32; 2]| {
@@ -6059,7 +6097,7 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
             [37, 12],
             8,
             -4,
-            [1.0, 10.0],
+            (1, 10.0),
         ),
         (
             500,
@@ -6069,7 +6107,7 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
             [15, 5],
             3,
             -2,
-            [1.0, 4.0],
+            (1, 4.0),
         ),
     ];
     for (scale_permille, card, font_px, picture, bounded, line_step, offset_x, painted) in cases {
@@ -6122,7 +6160,7 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
         assert_eq!(solved.hot_id, CARD, "{scale_permille}");
         let lit_box = find_box(&prims[..solved.emitted_primitives], rect(1));
         assert_eq!(
-            [lit_box.border_width, lit_box.radius],
+            (lit_box.border_width_and_sides, lit_box.radius),
             painted,
             "{scale_permille}"
         );
@@ -6154,9 +6192,9 @@ fn a_device_box_of_the_host_keeps_what_it_wrote_beside_a_logical_box_that_shares
     assert_eq!(elements[2].ext_idx, elements[4].ext_idx);
     solver.set_scale(1250);
     for (index, rect, painted) in [
-        (2, [0, 0, 32, 20], [4.0, 8.0]),
-        (4, [0, 125, 40, 25], [5.0, 10.0]),
-        (6, [8, 254, 10, 10], [4.0, 8.0]),
+        (2, [0, 0, 32, 20], (4, 8.0)),
+        (4, [0, 125, 40, 25], (5, 10.0)),
+        (6, [8, 254, 10, 10], (4, 8.0)),
     ] {
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solver.solve(
@@ -6175,7 +6213,7 @@ fn a_device_box_of_the_host_keeps_what_it_wrote_beside_a_logical_box_that_shares
         assert_eq!(read, rect, "element {index}");
         let lit_box = find_box(&prims[..solved.emitted_primitives], solved_rect);
         assert_eq!(
-            [lit_box.border_width, lit_box.radius],
+            (lit_box.border_width_and_sides, lit_box.radius),
             painted,
             "element {index}"
         );
@@ -6228,7 +6266,10 @@ fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {
         );
         let rect = solver.get_node_rect(button);
         let ring = solver.build_focus_ring(button, viewport).unwrap();
-        assert_eq!(ring.border_width, ring_w as f32, "{scale_permille}");
+        assert_eq!(
+            ring.border_width_and_sides, ring_w as u32,
+            "{scale_permille}"
+        );
         assert_eq!(ring.pos, [(rect.x - reach) as f32, (rect.y - reach) as f32]);
     }
 }

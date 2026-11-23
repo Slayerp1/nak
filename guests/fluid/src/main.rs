@@ -279,7 +279,7 @@ fn write_mode_bar(ui: &mut Ui, app: &App) {
         .center_cross()
         .gap(10)
         .bg(theme.card)
-        .border(theme.border, 1);
+        .border_bottom(theme.border, 1);
     ui.container(bar, |ui| {
         let tabs = ui.style_choice_group().row();
         ui.container(tabs, |ui| {
@@ -316,7 +316,7 @@ fn write_sidebar(ui: &mut Ui, app: &App) {
         .expand_h()
         .min_h(540)
         .bg(theme.card)
-        .border(theme.border, 1)
+        .border_right(theme.border, 1)
         .cq_pad(10, 20)
         .cq_gap(4, 10);
     let side = if app.use_cq {
@@ -388,7 +388,7 @@ fn write_main_column(ui: &mut Ui, app: &App) {
             .space_between()
             .center_cross()
             .bg(theme.card)
-            .border(theme.border, 1)
+            .border_bottom(theme.border, 1)
             .cq_pad_xy([10, 26], [8, 14])
             .cq_gap(8, 18);
         ui.container(header, |ui| {
@@ -552,7 +552,7 @@ fn write_drawer(ui: &mut Ui) {
         .anchor_right()
         .expand_h()
         .bg(theme.surface)
-        .border(theme.border, 1)
+        .border_left(theme.border, 1)
         .shadow(16)
         .id(child_id(DRAWER_BACKDROP, 1))
         .cq_of(PAGE)

@@ -103,7 +103,7 @@ const CARD_LINES: [&str; 5] = [
     "Each card goes to the shortest column.",
     "The Host places it from the heights.",
     "A resize reflows the columns.",
-    "No guest code runs for that.",
+    "The cards differ in height.",
     "Heights come from the text.",
 ];
 const PICTURE_WIDTH: u16 = 32;
@@ -130,14 +130,14 @@ const FLUID_RADIUS: [u16; 2] = [4, 48];
 const FLUID_TITLE_PX: [u16; 2] = [20, 80];
 const FLUID_BODY_PX: [u16; 2] = [14, 32];
 const FLUID_CIRCLE_PX: [u16; 2] = [32, 160];
-const FLUID_BOX_FLOOR: u16 = 200;
-const FLUID_BOX_CEIL: u16 = 800;
-const FLUID_BOX_PERMILLE: u16 = 750;
+const FLUID_BOX_FLOOR: u16 = 240;
+const FLUID_BOX_CEIL: u16 = 960;
 const FLUID_NOTE_PX: [u16; 2] = [14, 32];
 const FLUID_FIXED_NOTE_PX: u16 = 20;
-const FLUID_BODY: &str = "Resize the window or a view, or drag the divider of a split. The padding, the gap, the corners, the circle and the texts of this card follow the width of the pane, and no guest code runs for that.";
+const FLUID_BODY: &str = "Resize the window or a view, or drag the divider of a split. The padding, the gap, the corners, the circle, the title and this text follow the width of the pane.";
 const FLUID_BOX_NOTE: &str = "The size of this line follows the width of this box.";
 const FLUID_PAGE_NOTE: &str = "The size of this line follows the width of the pane.";
+const FLUID_INVERSE_NOTE: &str = "The size of this line shrinks as the pane grows.";
 const FLUID_FIXED_NOTE: &str = "This line keeps its size.";
 
 static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
@@ -199,15 +199,15 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
                     write_sample(ui, app);
                 });
             }
+            if is_shown(section, FLUID) {
+                write_fluid(ui);
+            }
             if is_shown(section, MASONRY) {
                 write_masonry(ui);
                 write_picture(ui);
             }
             if is_shown(section, CANVAS_SECTION) {
                 write_canvas(ui, frame, app);
-            }
-            if is_shown(section, FLUID) {
-                write_fluid(ui);
             }
         });
         if app.modal_open {
@@ -550,23 +550,24 @@ fn write_fluid(ui: &mut Ui) {
                 let fluid = fluid.cq_w(circle_floor, circle).cq_h(circle_floor, circle);
                 ui.element(fluid.cq_radius(circle_floor / 2, circle / 2));
                 let [title_floor, title] = FLUID_TITLE_PX;
-                ui.text(
-                    Style::new().bold().cq_font_size(title_floor, title),
-                    "Fluid",
-                );
+                let title = Style::new().bold().cq_font_size(title_floor, title);
+                ui.text(title, "Fluid");
             });
             let [body_floor, body] = FLUID_BODY_PX;
             let text = Style::new().text_color(theme.text_muted).wrap().expand_w();
             ui.text(text.cq_font_size(body_floor, body), FLUID_BODY);
-            let fluid_box = Style::new().col().w_permille(FLUID_BOX_PERMILLE);
+            let fluid_box = Style::new().col().expand_w();
             let fluid_box = fluid_box.bg(theme.bg).border(theme.surface_active, 1);
             let fluid_box = fluid_box.pad(pad_floor).gap(gap_floor).radius(radius_floor);
+            let fluid_box = fluid_box.max_w(FLUID_BOX_CEIL);
             ui.container(fluid_box.cq_track(FLUID_BOX_FLOOR, FLUID_BOX_CEIL), |ui| {
-                let [note_floor, note] = FLUID_NOTE_PX;
+                let [note_floor, note_px] = FLUID_NOTE_PX;
                 let line = Style::new().wrap().expand_w();
-                let note = line.cq_font_size(note_floor, note);
+                let note = line.cq_font_size(note_floor, note_px);
                 ui.text(note, FLUID_BOX_NOTE);
                 ui.text(note.cq_of(FLUID_PAGE), FLUID_PAGE_NOTE);
+                let inverse = line.cq_font_size(note_px, note_floor).cq_of(FLUID_PAGE);
+                ui.text(inverse, FLUID_INVERSE_NOTE);
                 ui.text(line.font_size(FLUID_FIXED_NOTE_PX), FLUID_FIXED_NOTE);
             });
         });

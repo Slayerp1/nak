@@ -747,6 +747,9 @@ pub struct NakHeader {
 /// The words of the ext record that starts with `mask`, the mask word and one block for each component the mask names.
 // @PERF Adds the component bits one by one, because rv32im has no instruction for count_ones and a guest runs this for
 // every record its search steps over
+// @PERF Inline on the Host, where a block lookup clears the bits from its component up and the terms of those blocks fold
+// away. Out of line, with the two `cq` blocks added, the solve of 10,000 cards with a baked `max_w` measured 3 % slower
+#[cfg_attr(not(target_arch = "riscv32"), inline(always))]
 pub const fn count_ext_record_words(mask: u32) -> usize {
     let has_hover = mask & EXT_HOVER_PAINT != 0;
     let has_active = mask & EXT_ACTIVE_PAINT != 0;
@@ -763,6 +766,7 @@ pub const fn count_ext_record_words(mask: u32) -> usize {
 
 /// The words of the ext record that starts with `mask` before the block of `component`, the mask word included, since the
 /// blocks follow the order of their bits.
+#[cfg_attr(not(target_arch = "riscv32"), inline(always))]
 pub const fn count_ext_words_before(mask: u32, component: u32) -> usize {
     count_ext_record_words(mask & (component - 1))
 }

@@ -236,7 +236,9 @@ fn a_picture_past_a_full_dynamic_atlas_is_dropped_and_drawn_once_the_atlas_has_r
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     for index in 0..2 {
-        shell.get_view_mut(index).scroll_by(-1_000_000);
+        let view = shell.get_view_mut(index);
+        let [picture, pane] = [find_picture_rect(view), view.get_solver().get_node_rect(0)];
+        view.scroll_by(pane.y + pane.h - picture.y - picture.h);
     }
     let mut draw_pictures = |shell: &mut Shell| {
         let frame = buffers.draw(shell);
@@ -2541,6 +2543,8 @@ fn an_animating_guest_runs_every_frame_without_input_and_sleeps_once_it_stops_as
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
+    assert!(shell.get_view(0).has_unsent_watch());
+    buffers.draw(&mut shell);
     assert!(!shell.has_redraw_request());
 
     click_view_element(&mut shell, &mut buffers, ANIMATE);
@@ -4309,11 +4313,8 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     let view = shell.get_view_mut(0);
-    let solver = view.get_solver();
-    let is_picture = |element: &UiElement| element.layout_flags & LEAF_KIND_MASK == PIXELS_LEAF;
-    let picture = solver.elements().iter().position(is_picture).unwrap();
-    let [picture, pane] = [picture, 0].map(|index| solver.get_node_rect(index));
-    view.scroll_by(pane.y + pane.h - picture.y - picture.h);
+    let [picture, pane] = [find_picture_rect(view), view.get_solver().get_node_rect(0)];
+    view.scroll_by(pane.y - picture.y);
     assert!(view.scroll_by(HOVER_SCROLL_PX));
     buffers.draw(&mut shell);
     let ([x, y], below) = find_point_a_scroll_moves_onto_another_element(shell.get_view(0));
@@ -4325,7 +4326,10 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     assert!(view.scroll_by(-HOVER_SCROLL_PX));
     let frame = buffers.draw(&mut shell);
     let drawn = &buffers.primitives[..frame.primitive_count];
-    assert_eq!(filter_primitives(drawn, PRIM_KIND_PIXELS).len(), 1);
+    let picture = find_picture_rect(shell.get_view(0));
+    let at_picture = [picture.x, picture.y].map(|xy| xy as f32);
+    let pictures = filter_primitives(drawn, PRIM_KIND_PIXELS);
+    assert!(pictures.iter().any(|primitive| primitive.pos == at_picture));
     assert_eq!(shell.get_view(0).read_guest_frame_context().hover_id, below);
 }
 
@@ -5704,6 +5708,13 @@ fn find_point_a_scroll_moves_onto_another_element(view: &View) -> ([i32; 2], u64
             (here != 0 && below != 0 && here != below).then_some(([x, y], below))
         })
         .expect("the showcase shows two elements with an id one scroll apart below its bar")
+}
+
+fn find_picture_rect(view: &View) -> NodeRect {
+    let solver = view.get_solver();
+    let is_picture = |element: &UiElement| element.layout_flags & LEAF_KIND_MASK == PIXELS_LEAF;
+    let picture = solver.elements().iter().position(is_picture);
+    solver.get_node_rect(picture.expect("the showcase shows a picture"))
 }
 
 fn press_view_element(shell: &mut Shell, id: u64) {

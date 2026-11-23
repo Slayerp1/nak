@@ -2898,6 +2898,52 @@ fn the_mouse_motion_reaches_the_captured_guest_once_in_sixteenths_of_a_count() {
     assert_eq!(read_frame_motion(&shell), [NO_POINTER, NO_POINTER]);
 }
 
+// Catches a press on a draggable handle that starts a text selection, a cursor that changes as the pointer leaves the
+// handle, a move that waits for a later render to reach the guest, and a drag that a release or a focus loss leaves
+// running or ends with no cancel the guest sees.
+#[test]
+fn a_drag_of_a_fluid_handle_wakes_the_guest_on_each_move_and_keeps_the_cursor_of_the_handle() {
+    let files = GuestFiles::write("guest_drag", 1);
+    let mut shell = open_workspace_guest(&files, "fluid");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let find_grip = |shell: &Shell| {
+        let view = shell.get_view(0);
+        let grip = find_view_element(view, id("sidebar_grip"));
+        view.get_solver().get_node_rect(grip)
+    };
+    let point_at_grip = |shell: &mut Shell| {
+        let grip = find_grip(shell);
+        let [x, y] = [grip.x + grip.w / 2, grip.y + grip.h / 2];
+        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        [x, y]
+    };
+    let grip = find_grip(&shell);
+    let [x, y] = point_at_grip(&mut shell);
+    assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::ColResize);
+    press_left(&mut shell);
+    buffers.draw(&mut shell);
+    for step in 1..=3 {
+        let moved_x = x + 40 * step;
+        shell.record_pointer(PhysicalPosition::new(f64::from(moved_x), f64::from(y)));
+        assert!(shell.get_view(0).has_unsent_events());
+        assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::ColResize);
+        assert_eq!(find_grip(&shell).x, grip.x + 40 * step);
+    }
+    assert!(shell.get_view(0).input.selection.is_none());
+    release_left(&mut shell);
+    buffers.draw(&mut shell);
+    assert!(!matches!(shell.mode, Mode::Dragging(_)));
+
+    point_at_grip(&mut shell);
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    buffers.draw(&mut shell);
+    assert!(shell.apply_focus_loss());
+    assert!(shell.get_view(0).has_unsent_events());
+    assert!(!matches!(shell.mode, Mode::Dragging(_)));
+}
+
 // Catches a turn of the wheel lost or sent twice, a fraction of a line that is lost, a sign that scrolls the wrong way,
 // a touchpad scroll that reaches the guest in lines, and a turn that keeps the frames coming once it was sent.
 #[test]

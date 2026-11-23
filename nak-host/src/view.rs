@@ -502,6 +502,14 @@ impl View {
         self.solver.find_hover_ids(mouse_x, mouse_y)
     }
 
+    pub fn find_cursor_at(&self, mouse_x: i32, mouse_y: i32) -> u8 {
+        self.solver.find_cursor_at(mouse_x, mouse_y)
+    }
+
+    pub fn is_drag_capture_at(&self, mouse_x: i32, mouse_y: i32) -> bool {
+        self.solver.is_drag_capture_at(mouse_x, mouse_y)
+    }
+
     /// The hot element of the last solve, the one the pane is painted with.
     pub fn get_solved_hot_index(&self) -> Option<u32> {
         self.solved_hot_index

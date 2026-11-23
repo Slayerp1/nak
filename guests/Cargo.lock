@@ -51,6 +51,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluid"
+version = "0.1.0"
+dependencies = [
+ "nak-sdk",
+]
+
+[[package]]
 name = "form"
 version = "0.1.0"
 dependencies = [

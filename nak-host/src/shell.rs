@@ -47,10 +47,12 @@ use guest_input::{
     Capture, calculate_logical_key, calculate_modifiers, calculate_wheel, find_hid_scancode,
 };
 use nak_abi::{
-    DEFAULT_SCALE_PERMILLE, DISABLED_ID, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE,
-    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, GpuPrimitive,
-    POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP,
-    POINTER_KIND_MOUSE, PointerEvent, SUBPX_PER_UNIT,
+    CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING,
+    CURSOR_MOVE, CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER,
+    CURSOR_ROW_RESIZE, CURSOR_TEXT, DEFAULT_SCALE_PERMILLE, DISABLED_ID, FRAME_HOVER_IDS,
+    FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext,
+    GpuPrimitive, POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE,
+    POINTER_ACTION_UP, POINTER_KIND_MOUSE, PointerEvent, SUBPX_PER_UNIT,
 };
 use nak_ui::{Style, clicked_item, id, item_id};
 use tab::{MAX_VIEWS, Tab};
@@ -143,6 +145,8 @@ pub struct Shell {
     devtools               : DevTools,
     started                : Instant,
     shell_hot_id           : u64,
+    solved_hot_cursor      : u8,
+    shown_cursor           : CursorIcon,
     pointer_view           : Option<usize>,
     body_rect              : ClipRect,
     shell_selection        : Option<TextSelection>,
@@ -202,6 +206,8 @@ impl Shell {
             devtools: DevTools::new(),
             started: Instant::now(),
             shell_hot_id: 0,
+            solved_hot_cursor: CURSOR_AUTO,
+            shown_cursor: CursorIcon::Default,
             pointer_view: None,
             body_rect: ClipRect::default(),
             shell_selection: None,
@@ -568,6 +574,11 @@ impl Shell {
         }
         self.release_lost_capture();
         self.end_lost_autoscroll();
+        if let Mode::Dragging(Drag::Guest { view_index, .. }) = self.mode
+            && view_index >= self.get_tab().views.len()
+        {
+            self.mode = Mode::Idle;
+        }
         self.update_inspected_element();
 
         // @INVARIANT The Shell solves after every View and rasterizes all its glyphs, so a View that spends the budget in
@@ -578,6 +589,7 @@ impl Shell {
         let shell_solved =
             self.solve_shell(window_w, window_h, &mut slot.primitives[view_primitives..]);
         self.shell_hot_id = shell_solved.hot_id;
+        self.solved_hot_cursor = self.find_hot_cursor(shell_solved.hot_id, pointer_view);
         self.fonts.glyphs.write_staged(slot.glyph_pages);
         let total_primitives = view_primitives + shell_solved.emitted_primitives;
         let timings = &mut self.devtools.timings;
@@ -586,10 +598,12 @@ impl Shell {
         timings.dropped_primitives = view_dropped + shell_solved.dropped_primitives;
         timings.atlas_used_bytes = atlas.get_used_bytes();
         timings.atlas_slot_bytes = slot.atlas_dynamic.len();
+        self.shown_cursor =
+            self.pick_cursor_icon(is_view_hot_pressable || shell_solved.is_hot_pressable);
         ShellFrame {
             primitive_count: total_primitives,
             exit_requested: false,
-            cursor: self.pick_cursor_icon(is_view_hot_pressable || shell_solved.is_hot_pressable),
+            cursor: self.shown_cursor,
             cycle_present_mode: mem::take(&mut self.devtools.present_mode_requested),
         }
     }
@@ -681,6 +695,7 @@ impl Shell {
                 let [mouse_x, mouse_y] = [mouse_x, mouse_y].map(i32::from);
                 return view.place_field_caret(mouse_x, mouse_y, None, &mut fonts.metrics);
             }
+            Mode::Dragging(Drag::Guest { .. }) => return true,
             Mode::EditingAddress {
                 is_dragging: true, ..
             } => return self.place_address_caret(None),
@@ -772,8 +787,9 @@ impl Shell {
     pub fn apply_focus_loss(&mut self) -> bool {
         self.clicks = None;
         let was_pressed = self.release_pressed_ids();
-        let ended_drag = self.end_drag();
+        // Cancel guest pointer buttons before ending Drag::Guest so POINTER_ACTION_CANCEL wakes the guest
         let released_keys = self.release_guest_input();
+        let ended_drag = self.end_drag();
         self.release_capture() || ended_drag || was_pressed || released_keys
     }
 
@@ -2152,6 +2168,10 @@ impl Shell {
                 self.rebuild_from_settings();
                 return;
             }
+            let drag_cursor = self
+                .get_view(index)
+                .is_drag_capture_at(mouse_x, mouse_y)
+                .then(|| self.find_drag_cursor(index, mouse_x, mouse_y));
             self.send_pointer_button(index, MouseButton::Left, true);
             let view = self.get_view_mut(index);
             view.input.pending_click = Some(clicked_id);
@@ -2165,6 +2185,13 @@ impl Shell {
                 if self.get_view(index).input.field_edit.is_some() {
                     self.release_held_keys();
                 }
+            }
+            if let Some(cursor) = drag_cursor {
+                self.mode = Mode::Dragging(Drag::Guest {
+                    view_index: index,
+                    cursor,
+                });
+                return;
             }
             let pressed_unit = (!self.modifiers.shift_key()).then_some(unit);
             let (view, fonts) = self.get_view_with_fonts(index);
@@ -3021,6 +3048,7 @@ impl Shell {
         let pointer_view = self.find_pointer_view(shell_hot_id);
         shell_hot_id != self.shell_hot_id
             || pointer_view != self.pointer_view
+            || self.find_hot_cursor(shell_hot_id, pointer_view) != self.solved_hot_cursor
             || (0..self.get_tab().views.len()).any(|index| {
                 let view = self.get_view(index);
                 // @INVARIANT A frame is asked when the element under the pointer is no longer the one the pane was painted with, whatever the guest was last told
@@ -3033,12 +3061,36 @@ impl Shell {
             })
     }
 
+    fn find_hot_cursor(&self, shell_hot_id: u64, pointer_view: Option<usize>) -> u8 {
+        let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
+        let shell_cursor = self.shell_solver.find_cursor_at(mouse_x, mouse_y);
+        if shell_cursor != CURSOR_AUTO {
+            return shell_cursor;
+        }
+        if shell_hot_id != 0 {
+            return CURSOR_AUTO;
+        }
+        pointer_view.map_or(CURSOR_AUTO, |index| {
+            self.get_view(index).find_cursor_at(mouse_x, mouse_y)
+        })
+    }
+
+    fn find_drag_cursor(&self, index: usize, mouse_x: i32, mouse_y: i32) -> CursorIcon {
+        match self.get_view(index).find_cursor_at(mouse_x, mouse_y) {
+            CURSOR_AUTO => self.shown_cursor,
+            cursor => map_cursor_icon(cursor),
+        }
+    }
+
     fn find_shell_hot_id(&self) -> u64 {
         self.shell_solver
             .hit_test(self.input.mouse_x.into(), self.input.mouse_y.into())
     }
 
     fn find_pointer_view(&self, shell_hot_id: u64) -> Option<usize> {
+        if let Mode::Dragging(Drag::Guest { view_index, .. }) = self.mode {
+            return (view_index < self.get_tab().views.len()).then_some(view_index);
+        }
         if shell_hot_id != 0
             || matches!(
                 self.mode,
@@ -3118,6 +3170,7 @@ impl Shell {
     fn pick_cursor_icon(&self, is_hot_pressable: bool) -> CursorIcon {
         let hot_id = match self.mode {
             Mode::Dragging(Drag::Divider(divider)) => divider,
+            Mode::Dragging(Drag::Guest { cursor, .. }) => return cursor,
             Mode::Dragging(Drag::Text { .. } | Drag::Field { .. })
             | Mode::EditingAddress {
                 is_dragging: true, ..
@@ -3141,6 +3194,7 @@ impl Shell {
             DIVIDER_X | DIVIDER_X2 => CursorIcon::ColResize,
             DIVIDER_Y => CursorIcon::RowResize,
             DIVIDER_CROSS => CursorIcon::Move,
+            _ if self.solved_hot_cursor != CURSOR_AUTO => map_cursor_icon(self.solved_hot_cursor),
             _ if self.is_text_input_under_pointer() => CursorIcon::Text,
             _ if is_hot_pressable => CursorIcon::Pointer,
             _ => CursorIcon::Default,
@@ -3299,12 +3353,16 @@ impl Shell {
         }
     }
 
-    // @PERF Outside the capture only a press runs the guest, so a release and a drag reach it with its next render and
-    // the Host paints the pressed state alone
+    // @PERF Outside the capture and a drag of a `draggable` handle only a press runs the guest, so a release and a drag
+    // reach it with its next render while the Host paints only the pressed state
     fn send_pointer_event(&mut self, index: usize, action: u8, button: u8, delta: [i32; 2]) {
         let rect = self.calculate_view_rects()[index];
         let capture = self.find_view_capture(index);
-        let wakes = capture.is_some() || action == POINTER_ACTION_DOWN;
+        let is_guest_drag = matches!(
+            self.mode,
+            Mode::Dragging(Drag::Guest { view_index, .. }) if view_index == index
+        );
+        let wakes = capture.is_some() || is_guest_drag || action == POINTER_ACTION_DOWN;
         let [x, y] = match capture {
             Some(capture) => capture.hidden_pointer,
             None => [self.input.mouse_x, self.input.mouse_y],
@@ -3420,11 +3478,33 @@ enum Drag {
     Field {
         view_index: usize,
     },
+    Guest {
+        view_index: usize,
+        cursor: CursorIcon,
+    },
     Autoscroll {
         view_index: usize,
         origin: [i16; 2],
         moved_past_deadzone: bool,
     },
+}
+
+fn map_cursor_icon(cursor: u8) -> CursorIcon {
+    match cursor {
+        CURSOR_DEFAULT => CursorIcon::Default,
+        CURSOR_POINTER => CursorIcon::Pointer,
+        CURSOR_TEXT => CursorIcon::Text,
+        CURSOR_COL_RESIZE => CursorIcon::ColResize,
+        CURSOR_ROW_RESIZE => CursorIcon::RowResize,
+        CURSOR_NWSE_RESIZE => CursorIcon::NwseResize,
+        CURSOR_NESW_RESIZE => CursorIcon::NeswResize,
+        CURSOR_MOVE => CursorIcon::Move,
+        CURSOR_GRAB => CursorIcon::Grab,
+        CURSOR_GRABBING => CursorIcon::Grabbing,
+        CURSOR_CROSSHAIR => CursorIcon::Crosshair,
+        CURSOR_NOT_ALLOWED => CursorIcon::NotAllowed,
+        _ => CursorIcon::Default,
+    }
 }
 
 #[derive(Copy, Clone)]

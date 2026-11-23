@@ -575,6 +575,42 @@ pub const EXT_CQ_TRACK: u32 = 1 << 17;
 pub const EXT_OFFSET_X_PERMILLE: u32 = 1 << 19;
 /// Reads the `y` of an offset block in thousandths of the inner height of the parent.
 pub const EXT_OFFSET_Y_PERMILLE: u32 = 1 << 20;
+/// Set in the mask word of an ext record for a draggable element. A left press on the element starts a guest pointer drag in
+/// the Host, keeps page text selection off, locks the element cursor icon until release, and wakes the guest on pointer move,
+/// release and cancel.
+pub const EXT_DRAG_CAPTURE: u32 = 1 << 21;
+/// Shift of the four-bit `CURSOR_*` hint in the mask word of an ext record.
+pub const EXT_CURSOR_SHIFT: u32 = 22;
+/// Four-bit `CURSOR_*` hint field in the mask word of an ext record.
+pub const EXT_CURSOR_MASK: u32 = 0xF << EXT_CURSOR_SHIFT;
+/// Defers the cursor shape to an ancestor or to the Host default for the element.
+pub const CURSOR_AUTO: u8 = 0;
+/// Standard arrow cursor.
+pub const CURSOR_DEFAULT: u8 = 1;
+/// Pointing hand cursor for interactive controls.
+pub const CURSOR_POINTER: u8 = 2;
+/// Text I-beam cursor.
+pub const CURSOR_TEXT: u8 = 3;
+/// Horizontal column resize cursor.
+pub const CURSOR_COL_RESIZE: u8 = 4;
+/// Vertical row resize cursor.
+pub const CURSOR_ROW_RESIZE: u8 = 5;
+/// Top-left to bottom-right diagonal resize cursor.
+pub const CURSOR_NWSE_RESIZE: u8 = 6;
+/// Top-right to bottom-left diagonal resize cursor.
+pub const CURSOR_NESW_RESIZE: u8 = 7;
+/// Four-way move cursor.
+pub const CURSOR_MOVE: u8 = 8;
+/// Open hand cursor for grabbable items.
+pub const CURSOR_GRAB: u8 = 9;
+/// Closed hand cursor while dragging a grabbed item.
+pub const CURSOR_GRABBING: u8 = 10;
+/// Precision crosshair cursor.
+pub const CURSOR_CROSSHAIR: u8 = 11;
+/// Action not allowed cursor.
+pub const CURSOR_NOT_ALLOWED: u8 = 12;
+/// Largest valid `CURSOR_*` value. Higher values fail Pass 0.
+pub const MAX_CURSOR: u8 = CURSOR_NOT_ALLOWED;
 /// The largest offset in pixels of an offset block, and its negative the smallest.
 pub const MAX_OFFSET_PX: i32 = 1 << 29;
 /// The largest offset in thousandths of an offset block, ten inner widths or heights of the parent, and its negative the
@@ -586,7 +622,9 @@ pub const EXT_MASK_BITS: u32 = ((1 << 15) - 1)
     | EXT_OFFSET
     | EXT_CQ_TRACK
     | EXT_OFFSET_X_PERMILLE
-    | EXT_OFFSET_Y_PERMILLE;
+    | EXT_OFFSET_Y_PERMILLE
+    | EXT_DRAG_CAPTURE
+    | EXT_CURSOR_MASK;
 /// The words of one paint block of an ext record.
 pub const EXT_PAINT_BLOCK_WORDS: usize = 4;
 pub const EXT_SIZING_BLOCK_WORDS: usize = 4;
@@ -637,7 +675,13 @@ pub const ICON_MINUS: char = '\u{E009}';
 pub const ICON_PLUS: char = '\u{E00A}';
 /// A check mark.
 pub const ICON_CHECK: char = '\u{E00B}';
-pub const ICON_COUNT: u32 = 12;
+/// Two diagonal corner resize lines in the bottom right.
+pub const ICON_RESIZE_CORNER: char = '\u{E00C}';
+/// Two vertical resize lines for horizontal edge dragging, outer line shorter.
+pub const ICON_RESIZE_X: char = '\u{E00D}';
+/// Two horizontal resize lines for vertical edge dragging, outer line shorter.
+pub const ICON_RESIZE_Y: char = '\u{E00E}';
+pub const ICON_COUNT: u32 = 15;
 const EXT_LAYOUT_COMPONENTS: u32 = EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK;
 const EXT_LAYOUT_SHIFT: u32 = EXT_LAYOUT_COMPONENTS.trailing_zeros();
 const EXT_LAYOUT_SETS: usize = 1 << EXT_LAYOUT_COMPONENTS.count_ones();

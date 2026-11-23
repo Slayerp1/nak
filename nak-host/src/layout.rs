@@ -24,24 +24,24 @@ use nak_abi::{
     CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
     CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
     CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
-    DEFAULT_FONT_PX, DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID,
-    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_HOVER_FIELDS_SHIFT,
-    EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE,
-    EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH,
-    EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, FONT_BOLD, FONT_ITALIC,
-    FONT_MONO, FONT_PX_MASK, FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE,
-    FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK,
-    HEADING_LEVEL_SHIFT, ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT, LAYOUT_RESERVED_BITS,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM,
-    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS,
-    LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE,
-    MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE,
-    MAX_WATCH_ENTRIES, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH,
-    ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_ALL_WITH_SCROLL, WATCH_FLAG_VISIBLE, WATCH_MASK,
-    WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
-    is_forbidden_metadata_char,
+    CURSOR_AUTO, DEFAULT_FONT_PX, DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL,
+    DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK,
+    EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT,
+    EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
+    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
+    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, FONT_BOLD, FONT_ITALIC, FONT_MONO,
+    FONT_PX_MASK, FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
+    FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
+    ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE,
+    LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
+    LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
+    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
+    MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL,
+    MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_WATCH_ENTRIES,
+    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
+    PRIM_KIND_PIXELS, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB,
+    ROLE_TEXT_INPUT, UiElement, WATCH_ALL_WITH_SCROLL, WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SHIFT,
+    WatchEntry, count_ext_record_words, count_ext_words_before, is_forbidden_metadata_char,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
 
@@ -108,8 +108,14 @@ const NO_TRACK: u32 = u32::MAX;
 const TRACK_NAMES: usize = 1 << u8::BITS;
 const LEAVES_TRACK: u32 = 1 << 31;
 const EXT_PAINT_BITS: u32 = EXT_SIZING - 1;
-const EXT_COMPONENTS: u32 =
-    EXT_HOVER_PAINT | EXT_ACTIVE_PAINT | EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK;
+const EXT_COMPONENTS: u32 = EXT_HOVER_PAINT
+    | EXT_ACTIVE_PAINT
+    | EXT_SIZING
+    | EXT_CQ_LERP
+    | EXT_OFFSET
+    | EXT_CQ_TRACK
+    | EXT_DRAG_CAPTURE
+    | EXT_CURSOR_MASK;
 const OFFSET_PERMILLE_BITS: u32 = EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE;
 // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_SIZE` bytes of text, so a `.nak` that aliases
 // 10,000 elements onto one multi-MB string cannot turn Passes 1, 3 and 4 into gigabytes of glyph work.
@@ -537,7 +543,8 @@ pub struct CacheAlignedElement(pub UiElement);
 /// device pixels it wrote, and a frame of a guest has none. While `holds_cq_lengths` is set, the element of each of
 /// `cq_nodes` holds the lengths of its last progress and the node holds them at their full size, and `cq_font_px_26_6`
 /// holds the `26.6` size of the font of each element that follows a track, or 0. While `awaits_cq_nodes` is set, a
-/// record of the frame holds a lengths block and the next Pass 1 collects `cq_nodes`.
+/// record of the frame holds a lengths block and the next Pass 1 collects `cq_nodes`. While `has_cursor_hints` is set, a
+/// record of the frame holds a `CURSOR_*` hint.
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct CapturedFrame {
@@ -563,6 +570,7 @@ pub struct CapturedFrame {
     cq_font_px_26_6    : Vec<u32>,
     holds_cq_lengths   : bool,
     awaits_cq_nodes    : bool,
+    has_cursor_hints   : bool,
 }
 
 impl CapturedFrame {
@@ -689,6 +697,7 @@ impl CapturedFrame {
         self.cq_nodes.clear();
         self.holds_cq_lengths = false;
         self.awaits_cq_nodes = false;
+        self.has_cursor_hints = false;
     }
 
     fn validate_pass0(
@@ -750,6 +759,7 @@ impl CapturedFrame {
             readable_tail,
             has_invalid_text: false,
             awaits_cq_nodes: false,
+            has_cursor_hints: false,
         };
         let read = arena.read_elements(
             ctx.element_count,
@@ -760,6 +770,7 @@ impl CapturedFrame {
         );
         let has_invalid_text = visitor.has_invalid_text;
         self.awaits_cq_nodes = visitor.awaits_cq_nodes;
+        self.has_cursor_hints = visitor.has_cursor_hints;
         match read {
             ElementsRead::Overlap => {
                 cold_path();
@@ -1554,6 +1565,42 @@ impl LayoutSolver {
     pub fn is_text_input_at(&self, mouse_x: i32, mouse_y: i32) -> bool {
         self.find_hot_index(mouse_x, mouse_y)
             .is_some_and(|index| is_text_input(self.frame.elements()[index].layout_flags))
+    }
+
+    /// Nearest non-auto `CURSOR_*` hint on the element under the pointer or its ancestors. A `DISABLED_ID` element gives its
+    /// own hint and ends the walk, so the hint of an ancestor never reaches a disabled control.
+    pub fn find_cursor_at(&self, mouse_x: i32, mouse_y: i32) -> u8 {
+        if !self.frame.has_cursor_hints {
+            return CURSOR_AUTO;
+        }
+        let Some(mut index) = self.hit_test_index(mouse_x, mouse_y) else {
+            return CURSOR_AUTO;
+        };
+        let elements = self.frame.elements();
+        loop {
+            let elem = &elements[index];
+            if elem.ext_idx != 0 {
+                let mask = self.frame.ext_words[elem.ext_idx as usize - 1];
+                let cursor = ((mask & EXT_CURSOR_MASK) >> EXT_CURSOR_SHIFT) as u8;
+                if cursor != CURSOR_AUTO {
+                    return cursor;
+                }
+            }
+            if elem.id == DISABLED_ID || index == 0 {
+                return CURSOR_AUTO;
+            }
+            index = elem.parent_idx as usize;
+        }
+    }
+
+    /// Returns true when the interactive element under the pointer opts into Host pointer drag capture.
+    pub fn is_drag_capture_at(&self, mouse_x: i32, mouse_y: i32) -> bool {
+        self.find_hot_index(mouse_x, mouse_y).is_some_and(|index| {
+            let elem = &self.frame.elements()[index];
+            elem.id != DISABLED_ID
+                && elem.ext_idx != 0
+                && (self.frame.ext_words[elem.ext_idx as usize - 1] & EXT_DRAG_CAPTURE) != 0
+        })
     }
 
     pub fn hit_test_text_pos(
@@ -4232,12 +4279,12 @@ impl ElementSink for &mut LayoutSolver {
             return 0;
         }
         table.extend_from_slice(record);
-        // @PERF A frame of the host sink learns here that it holds lengths, once for each record, so `write_element` keeps
-        // the body `Ui::emit` takes inline. With a push of the node there, every element of the chrome paid a call and
-        // the frame of the Shell measured 3 % slower
-        self.frame.awaits_cq_nodes |= record
-            .first()
-            .is_some_and(|&mask| (mask & EXT_CQ_LERP) != 0);
+        // @PERF A frame of the host sink learns here that it holds lengths or cursor hints, once for each record, so
+        // `write_element` keeps the body `Ui::emit` takes inline. With a push of the node there, every element of the
+        // chrome paid a call and the frame of the Shell measured 3 % slower
+        let mask = record.first().copied().unwrap_or(0);
+        self.frame.awaits_cq_nodes |= (mask & EXT_CQ_LERP) != 0;
+        self.frame.has_cursor_hints |= (mask & EXT_CURSOR_MASK) != 0;
         (self.frame.ext_words.len() - record.len()) as u32 + 1
     }
 }
@@ -4593,6 +4640,7 @@ struct Pass0Visitor<'a> {
     readable_tail     : u32,
     has_invalid_text  : bool,
     awaits_cq_nodes   : bool,
+    has_cursor_hints  : bool,
 }
 
 impl ElementVisitor for Pass0Visitor<'_> {
@@ -4636,9 +4684,9 @@ impl ElementVisitor for Pass0Visitor<'_> {
                 cold_path();
                 return Err(LayoutError::InvalidElementExt { index });
             }
-            // @PERF A record with a lengths block marks the frame inside the branch of the sizing block, so a record with
-            // paints only passes one test here, as it did before the lengths
-            if (mask & (EXT_SIZING | EXT_CQ_LERP)) != 0 {
+            // @PERF A record with a lengths block or a cursor hint marks the frame inside the branch of the sizing block, so
+            // a record with paints only passes one test here, as it did before the lengths
+            if (mask & (EXT_SIZING | EXT_CQ_LERP | EXT_CURSOR_MASK)) != 0 {
                 if (mask & EXT_SIZING) != 0 {
                     // @SECURITY The bit the Host sets here would hide the same bit of the guest from the walk that finds
                     // the first unsupported element, so the guest bit fails the element now
@@ -4649,6 +4697,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
                     elem.layout_flags |= LAYOUT_HOST_SIZED;
                 }
                 self.awaits_cq_nodes |= (mask & EXT_CQ_LERP) != 0;
+                self.has_cursor_hints |= (mask & EXT_CURSOR_MASK) != 0;
             }
         }
 
@@ -4837,9 +4886,9 @@ fn capture_title(
 
 // @SECURITY A record lies whole inside the table, its mask names a component and no unknown bit, the reserved bits of its
 // sizing, lengths and track blocks are 0, a lengths block moves at least one length and a font in `1..=FONT_PX_MASK`, a
-// track has a floor below its ceil, and its offsets lie inside their bounds, so every block it names is read inside the
-// copy, a progress never divides by 0, and an offset moves an overlay by at most `MAX_OFFSET_PX` or ten inner sizes of its
-// parent
+// track has a floor below its ceil, its offsets lie inside their bounds and its cursor hint is at most `MAX_CURSOR`, so
+// every block it names is read inside the copy, a progress never divides by 0, an offset moves an overlay by at most
+// `MAX_OFFSET_PX` or ten inner sizes of its parent, and a hint names a cursor the Host knows
 // @PERF A record with paints only is checked here by its two paint bits, and a record with any other bit goes whole to
 // `read_valid_layout_mask`, so the Pass 0 loop holds no code and no register for the layout blocks. With the words of
 // every component counted in the loop, the two `cq` blocks made the Pass 0 of the dashboard 4 % slower
@@ -4867,6 +4916,9 @@ fn read_valid_layout_mask(ext_words: &[u32], start: usize, mask: u32) -> Option<
 // An offset reads an axis in thousandths only with its offset block there
 fn has_valid_layout_blocks(record: &[u32]) -> bool {
     let mask = record[0];
+    if ((mask & EXT_CURSOR_MASK) >> EXT_CURSOR_SHIFT) > u32::from(MAX_CURSOR) {
+        return false;
+    }
     if (mask & EXT_SIZING) != 0 {
         let block = count_ext_words_before(mask, EXT_SIZING);
         if (record[block + 2] >> 16) != 0 || record[block + 3] != 0 {

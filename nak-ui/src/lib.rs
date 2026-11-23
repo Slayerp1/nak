@@ -60,15 +60,18 @@ use nak_abi::{
     CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
     CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
     CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
-    DEFAULT_FONT_PX, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_CQ_LERP,
-    EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK, EXT_CQ_TRACK_BLOCK_WORDS, EXT_HOVER_FIELDS_SHIFT,
-    EXT_HOVER_PAINT, EXT_OFFSET, EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE,
-    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
-    EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
-    EXT_SIZING_BLOCK_WORDS, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH,
-    FONT_UNDERLINE, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
-    FrameContext, ICON_CHECK, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS,
-    ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING,
+    CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING,
+    CURSOR_MOVE, CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER,
+    CURSOR_ROW_RESIZE, CURSOR_TEXT, DEFAULT_FONT_PX, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT,
+    EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK, EXT_CQ_TRACK_BLOCK_WORDS,
+    EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT,
+    EXT_OFFSET, EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
+    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
+    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, FONT_BOLD,
+    FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
+    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CHECK, ICON_CLOSE,
+    ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
+    ICON_RESIZE_CORNER, ICON_RESIZE_X, ICON_RESIZE_Y, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING,
     LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
     LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
     MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
@@ -331,7 +334,9 @@ impl<S: ElementSink> Ui<S> {
         let base_ext_idx = element.ext_idx;
         let has_layout = (ext.min_w | ext.max_w | ext.min_h | ext.max_h | ext.line_gap_plus_one)
             != 0
-            || (ext.cq_track | ext.cq_lengths[3] | ext.offset_mask) != 0;
+            || (ext.cq_track | ext.cq_lengths[3] | ext.offset_mask) != 0
+            || ext.cursor != 0
+            || ext.drag_capture;
         let ext_idx = if base_ext_idx == 0 && !has_layout {
             let hover = ext.hover.unwrap_or(Paint::NONE);
             let active = ext.active.unwrap_or(Paint::NONE);
@@ -589,6 +594,99 @@ impl<S: ElementSink> Ui<S> {
                 .bg(theme.tone_color(tone));
             ui.element(fill);
         });
+    }
+
+    /// Writes a `14 px` wide vertical resize handle with `ColResize` cursor, pointer drag capture and the default
+    /// two-line grip icon (`ICON_RESIZE_X`). Use `style_resize_edge_x` to supply a custom icon or child widget.
+    pub fn resize_edge_x(&mut self, id: u64, is_dragging: bool) -> Response {
+        let style = self.style_resize_edge_x(id, is_dragging);
+        self.text(style, ICON_RESIZE_X)
+    }
+
+    /// The `Style<Ext>` of `resize_edge_x`, a `14 px` wide vertical strip with `ColResize` cursor and drag capture.
+    pub fn style_resize_edge_x(&self, id: u64, is_dragging: bool) -> Style<Ext> {
+        let theme = self.theme;
+        let color = if is_dragging {
+            theme.primary
+        } else {
+            theme.text_muted
+        };
+        Style::new()
+            .col()
+            .w(14)
+            .expand_h()
+            .center_main()
+            .center_cross()
+            .font_size(20)
+            .text_color(color)
+            .id(id)
+            .draggable()
+            .cursor(Cursor::ColResize)
+            .hover(Paint::new().text_color(theme.primary))
+            .active(Paint::new().text_color(theme.primary))
+    }
+
+    /// Writes a `14 px` tall horizontal resize handle with `RowResize` cursor, pointer drag capture and the default
+    /// two-line grip icon (`ICON_RESIZE_Y`). Use `style_resize_edge_y` to supply a custom icon or child widget.
+    pub fn resize_edge_y(&mut self, id: u64, is_dragging: bool) -> Response {
+        let style = self.style_resize_edge_y(id, is_dragging);
+        self.text(style, ICON_RESIZE_Y)
+    }
+
+    /// The `Style<Ext>` of `resize_edge_y`, a `14 px` tall horizontal strip with `RowResize` cursor and drag capture.
+    pub fn style_resize_edge_y(&self, id: u64, is_dragging: bool) -> Style<Ext> {
+        let theme = self.theme;
+        let color = if is_dragging {
+            theme.primary
+        } else {
+            theme.text_muted
+        };
+        Style::new()
+            .row()
+            .h(14)
+            .expand_w()
+            .center_main()
+            .center_cross()
+            .font_size(20)
+            .text_color(color)
+            .id(id)
+            .draggable()
+            .cursor(Cursor::RowResize)
+            .hover(Paint::new().text_color(theme.primary))
+            .active(Paint::new().text_color(theme.primary))
+    }
+
+    /// Writes a `20x20` bottom-right overlay resize grip with `NwseResize` cursor, pointer drag capture and the default
+    /// diagonal grip icon (`ICON_RESIZE_CORNER`). Use `style_resize_corner` to supply a custom icon or child widget.
+    pub fn resize_corner(&mut self, id: u64, is_dragging: bool) -> Response {
+        let style = self.style_resize_corner(id, is_dragging);
+        self.text(style, ICON_RESIZE_CORNER)
+    }
+
+    /// The `Style<Ext>` of `resize_corner`, anchored to the bottom-right corner of its parent with `NwseResize` cursor
+    /// and pointer drag capture.
+    pub fn style_resize_corner(&self, id: u64, is_dragging: bool) -> Style<Ext> {
+        let theme = self.theme;
+        let color = if is_dragging {
+            theme.primary
+        } else {
+            theme.text_muted
+        };
+        Style::new()
+            .overlay()
+            .anchor_right()
+            .anchor_bottom()
+            .w(20)
+            .h(20)
+            .center_main()
+            .center_cross()
+            .font_size(18)
+            .text_color(color)
+            .id(id)
+            .draggable()
+            .cursor(Cursor::NwseResize)
+            .hover(Paint::new().text_color(theme.primary))
+            .active(Paint::new().text_color(theme.primary))
     }
 
     /// The `Style` of `button`, `BUTTON_HEIGHT` pixels tall with its text at `BUTTON_FONT_SIZE` pixels.
@@ -1748,6 +1846,19 @@ impl Style {
         self.to_ext().cq_linear()
     }
 
+    /// Sets the pointer cursor shown by the Host when the pointer hovers over the element or its descendants. A
+    /// descendant that sets a hint shows the hint it set. A descendant with `DISABLED_ID` never shows this hint.
+    pub const fn cursor(self, cursor: Cursor) -> Style<Ext> {
+        self.to_ext().cursor(cursor)
+    }
+
+    /// Marks the element as a drag handle so a left press starts a Host pointer drag, suppresses page text selection,
+    /// locks the element cursor icon until release, and wakes the guest on pointer move, release and cancel. A handle
+    /// needs an `id`, since the press lands on the element with an id under the pointer.
+    pub const fn draggable(self) -> Style<Ext> {
+        self.to_ext().draggable()
+    }
+
     /// This style as a `Style<Ext>` with no paint and no bound, so the two arms of an `if` that sets `min_w` in one arm have one type. A guest that holds a `&mut Ui` turns a `Style<Ext>` into a `Style` with `Ui::bake`.
     pub const fn to_ext(self) -> Style<Ext> {
         Style {
@@ -1766,6 +1877,8 @@ impl Style {
                 cq_of: 0,
                 offset_mask: 0,
                 offset: [0; 2],
+                cursor: CURSOR_AUTO,
+                drag_capture: false,
             },
         }
     }
@@ -1942,6 +2055,18 @@ impl Style<Ext> {
         self.with_cq_flag(CQ_LERP_LINEAR)
     }
 
+    /// Like the `cursor` of `Style` above, on a style that already carries a record.
+    pub const fn cursor(mut self, cursor: Cursor) -> Self {
+        self.ext.cursor = cursor as u8;
+        self
+    }
+
+    /// Like the `draggable` of `Style` above, on a style that already carries a record.
+    pub const fn draggable(mut self) -> Self {
+        self.ext.drag_capture = true;
+        self
+    }
+
     const fn with_cq_flag(mut self, flag: u8) -> Self {
         self.ext.cq_lengths[3] |= (flag as u32) << CQ_LERP_FLAGS_SHIFT;
         self
@@ -1954,8 +2079,41 @@ impl Default for Style {
     }
 }
 
+/// Pointer cursor hint shown by the Host when hovering over an element or dragging a `draggable` handle.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Cursor {
+    /// Defers to an ancestor cursor hint or to the Host default for the element.
+    #[default]
+    Auto = CURSOR_AUTO,
+    /// Standard arrow cursor.
+    Default = CURSOR_DEFAULT,
+    /// Pointing hand cursor.
+    Pointer = CURSOR_POINTER,
+    /// Text I-beam cursor.
+    Text = CURSOR_TEXT,
+    /// Horizontal resize cursor for vertical splitters and sidebars.
+    ColResize = CURSOR_COL_RESIZE,
+    /// Vertical resize cursor for horizontal splitters and bottom panes.
+    RowResize = CURSOR_ROW_RESIZE,
+    /// Top-left to bottom-right diagonal resize cursor for bottom-right corner grips.
+    NwseResize = CURSOR_NWSE_RESIZE,
+    /// Top-right to bottom-left diagonal resize cursor.
+    NeswResize = CURSOR_NESW_RESIZE,
+    /// Four-way move cursor.
+    Move = CURSOR_MOVE,
+    /// Open hand cursor for grabbable controls.
+    Grab = CURSOR_GRAB,
+    /// Closed hand cursor while dragging a grabbed control.
+    Grabbing = CURSOR_GRABBING,
+    /// Precision crosshair cursor.
+    Crosshair = CURSOR_CROSSHAIR,
+    /// Action not allowed cursor.
+    NotAllowed = CURSOR_NOT_ALLOWED,
+}
+
 /// Optional extra properties attached to a `Style`, such as hover and pressed `Paint` states,
-/// min and max size bounds, line gap, overlay offsets, and a `cq_track` and the `cq_*` lengths.
+/// min and max size bounds, line gap, overlay offsets, cursor hints, drag capture, and `cq_*` lengths.
 /// When layered on an existing `Style`, `None` or `0` keeps the base value while an empty `Paint`
 /// clears the hover or pressed override.
 #[rustfmt::skip]
@@ -1974,6 +2132,8 @@ pub struct Ext {
     cq_of             : u8,
     offset_mask       : u32,
     offset            : [u32; 2],
+    cursor            : u8,
+    drag_capture      : bool,
 }
 
 /// The fields of an element that one state replaces, and a field it does not name stays as the `Style` has it.
@@ -2406,6 +2566,15 @@ fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord 
             name => name.into(),
         };
         len += EXT_CQ_TRACK_BLOCK_WORDS;
+    }
+    let cursor = if ext.cursor != 0 {
+        u32::from(ext.cursor) << EXT_CURSOR_SHIFT
+    } else {
+        base_mask & EXT_CURSOR_MASK
+    };
+    words[0] |= cursor;
+    if ext.drag_capture || (base_mask & EXT_DRAG_CAPTURE) != 0 {
+        words[0] |= EXT_DRAG_CAPTURE;
     }
 
     if words[0] == 0 {

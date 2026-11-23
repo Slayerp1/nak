@@ -13,14 +13,15 @@ use crate::pipeline::filter_primitives;
 use crate::sandbox::test_support::test_header;
 use crate::scale::{CQ_PROGRESS_ONE, ZOOM_STEPS, compose_scale, rescale_device_px};
 use nak_abi::{
-    A11Y_DISABLED, A11Y_MODAL, CONTAINER_COL, CONTAINER_ROW, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
-    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, ICON_PLUS,
-    MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_LINK,
-    ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE, WATCH_BOX_AND_VIS, WATCH_NONE,
+    A11Y_DISABLED, A11Y_MODAL, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER,
+    FONT_PX_MASK, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
+    FRAME_OUTPUT_HOLD, ICON_PLUS, MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON, ROLE_CHECKBOX,
+    ROLE_DIALOG, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE,
+    WATCH_BOX_AND_VIS, WATCH_NONE,
 };
 use nak_ui::{
-    BUTTON_HEIGHT, CHECKBOX_SIZE, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, Style,
-    Theme, Tone, Variant, id, item_id, with_alpha,
+    BUTTON_HEIGHT, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint,
+    Style, Theme, Tone, Variant, id, item_id, with_alpha,
 };
 
 const CENTER_MAIN: u32 = ALIGN_CENTER << MAIN_ALIGN_SHIFT;
@@ -4097,6 +4098,31 @@ fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_
     for [enabled, disabled] in [[1, 2], [3, 4], [5, 6], [7, 11], [15, 19]] {
         let [enabled, disabled] = [enabled, disabled].map(|index| solver.get_node_rect(index));
         assert_eq!([enabled.w, enabled.h], [disabled.w, disabled.h]);
+    }
+}
+
+// Catches a disabled control that loses its own cursor hint, the hint of a card that reaches a disabled control inside it,
+// and a frame of a guest or of the host whose hints the Host never looks up.
+#[test]
+fn a_cursor_hint_reaches_the_children_of_its_element_and_a_disabled_control_keeps_its_own() {
+    let write = |ui: &mut Ui<&mut LayoutSolver>| {
+        ui.container(Style::new().col().w(200).cursor(Cursor::Pointer), |ui| {
+            ui.text(Style::new().h(20), "card");
+            ui.text(Style::new().id(DISABLED_ID).h(20), "off");
+            let blocked = Style::new().id(DISABLED_ID).h(20);
+            ui.text(blocked.cursor(Cursor::NotAllowed), "blocked");
+        });
+    };
+    for is_guest in [false, true] {
+        let mut solver = LayoutSolver::new();
+        if is_guest {
+            capture_host_frame(&mut solver, write);
+        } else {
+            write(&mut solver.begin_host_frame(0, 0));
+        }
+        solve_at(&mut solver, 400, 0);
+        let cursors = [10, 30, 50].map(|y| solver.find_cursor_at(10, y));
+        assert_eq!(cursors, [CURSOR_POINTER, CURSOR_AUTO, CURSOR_NOT_ALLOWED]);
     }
 }
 

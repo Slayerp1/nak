@@ -125,12 +125,6 @@ pub fn calculate_cq_length(floor_px: u32, full_px: u32, progress: u32) -> u32 {
     (floor_px + (((full_px - floor_px) * i64::from(progress)) >> 16)) as u32
 }
 
-/// The length of `calculate_cq_length` in `26.6` fixed point, rounded down to a sixty-fourth of a pixel.
-pub fn calculate_cq_length_26_6(floor_px: u32, full_px: u32, progress: u32) -> u32 {
-    let [floor_px, full_px] = [floor_px, full_px].map(|px| i64::from(px) << 6);
-    (floor_px + (((full_px - floor_px) * i64::from(progress)) >> 16)) as u32
-}
-
 /// The device pixels at `to_permille` of `device_px` at `from_permille`, rounded to the nearest, so a scroll taken back and
 /// forth between two scales stays where it was.
 pub fn rescale_device_px(device_px: i32, from_permille: u16, to_permille: u16) -> i32 {

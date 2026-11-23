@@ -177,12 +177,11 @@ pub(crate) type SystemQuery = Box<dyn FnMut(u32, FaceStyle) -> Option<SystemFont
 /// The advances and the line metrics of every face and font size, each measured on its first use.
 #[rustfmt::skip]
 pub struct TextMetrics {
-    sizes                : Vec<Option<Box<AdvanceTable>>>,
-    kept_sizes           : u16,
-    kept_blocks          : Rc<Cell<u32>>,
-    fractional_sizes     : Vec<AdvanceTable>,
-    next_fractional_size : usize,
-    fallback             : Rc<RefCell<FallbackState>>,
+    sizes            : Vec<Option<Box<AdvanceTable>>>,
+    kept_sizes       : u16,
+    kept_blocks      : Rc<Cell<u32>>,
+    fractional_sizes : Vec<AdvanceTable>,
+    fallback         : Rc<RefCell<FallbackState>>,
 }
 
 impl TextMetrics {
@@ -192,7 +191,6 @@ impl TextMetrics {
             kept_sizes: 0,
             kept_blocks: Rc::new(Cell::new(0)),
             fractional_sizes: Vec::with_capacity(FRACTIONAL_SIZES),
-            next_fractional_size: 0,
             fallback,
         }
     }
@@ -225,7 +223,7 @@ impl FontMetrics for TextMetrics {
     #[inline]
     fn find_fractional_size(&mut self, font_size: u16, px_26_6: u32) -> &mut AdvanceTable {
         let found = (self.fractional_sizes.iter())
-            .position(|size| size.font_size == font_size && size.px_26_6 == px_26_6);
+            .rposition(|size| size.font_size == font_size && size.px_26_6 == px_26_6);
         match found {
             Some(at) => &mut self.fractional_sizes[at],
             None => self.measure_fractional_size(font_size, px_26_6),
@@ -253,13 +251,11 @@ impl TextMetrics {
     #[inline(never)]
     fn measure_fractional_size(&mut self, font_size: u16, px_26_6: u32) -> &mut AdvanceTable {
         let size = AdvanceTable::new(font_size, px_26_6, Rc::clone(&self.fallback), None);
-        let at = self.next_fractional_size;
-        self.next_fractional_size = (at + 1) % FRACTIONAL_SIZES;
-        if at == self.fractional_sizes.len() {
-            self.fractional_sizes.push(size);
-        } else {
-            self.fractional_sizes[at] = size;
+        if self.fractional_sizes.len() == FRACTIONAL_SIZES {
+            self.fractional_sizes.remove(0);
         }
+        self.fractional_sizes.push(size);
+        let at = self.fractional_sizes.len() - 1;
         &mut self.fractional_sizes[at]
     }
 }
@@ -373,13 +369,12 @@ impl AdvanceTable {
         let measure =
             |index| calculate_advance(self.scale, self.notdef, face_units, fallback_block, index);
         let block = block as usize;
-        let Some(kept_blocks) = self
-            .kept_blocks
-            .as_ref()
-            .filter(|_| block < CACHED_BLOCK_END as usize)
-        else {
+        let Some(kept_blocks) = &self.kept_blocks else {
             return measure(index);
         };
+        if block >= CACHED_BLOCK_END as usize {
+            return measure(index);
+        }
         if self.blocks.get(block).is_none_or(Option::is_none) {
             if kept_blocks.get() >= KEPT_BLOCKS {
                 kept_blocks.set(KEPT_BLOCKS + 1);
@@ -1564,8 +1559,9 @@ mod tests {
         );
     }
 
-    // Catches an advance off the one skrifa measures at its size, from a scale or a rounding other than skrifa's, a block of
-    // a face filled from the wrong first codepoint, or an icon that is not one em wide
+    // Catches an advance off the one skrifa measures at its size, from a scale or a rounding other than skrifa's, a size
+    // between two whole pixels measured at a whole one, a block of a face filled from the wrong first codepoint, or an icon
+    // that is not one em wide
     #[test]
     fn every_advance_equals_the_one_skrifa_measures_at_its_size() {
         let mut metrics = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system()).metrics;
@@ -1576,22 +1572,34 @@ mod tests {
                 .chain(ICON_FIRST..ICON_FIRST + ICON_COUNT)
                 .chain([0x4E00, 0xE0001, 0x10FFFF])
                 .collect();
-            for px in [1, 6, 12, 14, 16, 23, 28, 40, 97, 255, 256, 300, 1023] {
-                let advances = (face.font).glyph_metrics(Size::new(f32::from(px)), &face.location);
-                let size = metrics.find_size(face_bits | px);
+            let whole_sizes =
+                [1, 6, 12, 14, 16, 23, 28, 40, 97, 255, 256, 300, 1023].map(|px| px * 64);
+            let fractional_sizes = [65, 13 * 64 + 26, 16 * 64 + 1, 27 * 64 + 32, 1022 * 64 + 63];
+            for px_26_6 in whole_sizes.into_iter().chain(fractional_sizes) {
+                let ppem = px_26_6 as f32 / UNITS_PER_PX_26_6 as f32;
+                let advances = (face.font).glyph_metrics(Size::new(ppem), &face.location);
+                let font_size = face_bits | ((px_26_6 + 32) >> 6) as u16;
+                let is_whole = px_26_6 % 64 == 0;
+                let size = if is_whole {
+                    metrics.find_size(font_size)
+                } else {
+                    metrics.find_fractional_size(font_size, px_26_6)
+                };
                 for &codepoint in &codepoints {
-                    let expected = if codepoint.wrapping_sub(ICON_FIRST) < ICON_COUNT {
-                        i32::from(px) * UNITS_PER_PX_26_6
+                    let is_icon = codepoint.wrapping_sub(ICON_FIRST) < ICON_COUNT;
+                    let expected = if is_icon {
+                        px_26_6 as i32
                     } else {
                         let glyph_id = charmap.map(codepoint).unwrap_or(GlyphId::NOTDEF);
                         let advance_px = advances.advance_width(glyph_id).unwrap_or_default();
                         (advance_px * UNITS_PER_PX_26_6 as f32).round() as i32
                     };
+                    let icon_slack = i32::from(is_icon && !is_whole);
                     let ch = char::from_u32(codepoint).unwrap();
-                    assert_eq!(
-                        size.measure_advance_26_6(ch),
-                        expected,
-                        "{ch:?} in face {face_bits:#06x} at {px} px"
+                    let advance = size.measure_advance_26_6(ch);
+                    assert!(
+                        (advance - expected).abs() <= icon_slack,
+                        "{ch:?} in face {face_bits:#06x} at {px_26_6} in 26.6: {advance} {expected}"
                     );
                 }
             }
@@ -1659,6 +1667,33 @@ mod tests {
         assert_eq!(
             metrics.sizes.iter().flatten().count(),
             300 - usize::from(KEPT_SIZES)
+        );
+    }
+
+    // Catches a size between two whole pixels that keeps a size or a block in the limits of the metrics, which lets a guest
+    // that drags a track through hundreds of sizes grow them
+    #[test]
+    fn a_drag_through_sizes_between_two_whole_pixels_keeps_no_size_and_no_block() {
+        let mut metrics = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system()).metrics;
+        for px_26_6 in (16 * 64..48 * 64).filter(|px_26_6| px_26_6 % 64 != 0) {
+            let size = metrics.find_fractional_size(((px_26_6 + 32) >> 6) as u16, px_26_6);
+            for block in 0..CJK_BLOCKS {
+                size.measure_advance_26_6(
+                    char::from_u32(CJK_FIRST + (block << BLOCK_SHIFT)).unwrap(),
+                );
+            }
+        }
+        assert_eq!(metrics.sizes.iter().flatten().count(), 0);
+        assert_eq!(
+            [metrics.kept_sizes.into(), metrics.kept_blocks.get()],
+            [0, 0]
+        );
+        assert_eq!(metrics.fractional_sizes.len(), FRACTIONAL_SIZES);
+        assert!(
+            metrics
+                .fractional_sizes
+                .iter()
+                .all(|size| size.blocks.is_empty())
         );
     }
 

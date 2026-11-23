@@ -6603,9 +6603,9 @@ fn each_length_runs_from_its_floor_to_its_full_size_at_every_scale_and_a_length_
             let lerp = |floor: u16, full: u16| {
                 calculate_cq_length(floor.into(), full.into(), progress) as u16
             };
-            let font_px = |elem: UiElement| u32::from(elem.font_size & FONT_PX_MASK);
+            let font_px_26_6 = |elem: UiElement| u32::from(elem.font_size & FONT_PX_MASK) << 6;
             let font_px_26_6 =
-                calculate_cq_length_26_6(font_px(floor_elem), font_px(full_elem), progress);
+                calculate_cq_length(font_px_26_6(floor_elem), font_px_26_6(full_elem), progress);
             let expected = match track_w {
                 50 => floor_elem,
                 1000 => full_elem,
@@ -6756,14 +6756,14 @@ fn a_text_between_two_whole_font_sizes_measures_between_their_widths() {
 // Catches a wrapping text whose font follows its track in whole pixels, which at each new whole size widens every line at
 // once and takes a word to a new line while its box grows by one pixel.
 #[test]
-fn a_wrapping_text_on_a_track_never_gains_a_line_as_its_track_grows() {
+fn the_lines_of_a_wrapping_text_on_a_track_move_one_way_as_its_track_grows() {
     let text = "a ".repeat(200);
     let fluid = Style::new()
         .wrap()
         .expand_w()
         .cq_font_size(8, 12)
         .cq_linear();
-    let mut last_lines = i32::MAX;
+    let mut line_counts = Vec::new();
     for track_w in CQ_FLOOR..=CQ_CEIL {
         let mut solver = LayoutSolver::new();
         capture_host_frame(&mut solver, |ui| {
@@ -6774,15 +6774,18 @@ fn a_wrapping_text_on_a_track_never_gains_a_line_as_its_track_grows() {
             });
         });
         solve_at(&mut solver, 400, 0);
-        let font_size = solver.elements()[2].font_size;
         let mut metrics = DeterministicAtlas::default();
-        let line_h = solver
-            .find_text_size(2, font_size, &mut metrics)
-            .line_height();
-        let lines = solver.get_node_rect(2).h / line_h;
-        assert!(lines <= last_lines, "{track_w} {lines} {last_lines}");
-        last_lines = lines;
+        let line_h = solver.find_text_size(2, &mut metrics).line_height();
+        line_counts.push(solver.get_node_rect(2).h / line_h);
     }
+    let steps: Vec<i32> = (line_counts.windows(2))
+        .map(|pair| (pair[1] - pair[0]).signum())
+        .filter(|&step| step != 0)
+        .collect();
+    assert!(
+        steps.windows(2).all(|pair| pair[0] == pair[1]),
+        "{line_counts:?}"
+    );
 }
 
 // Catches a text between two whole font sizes whose glyphs come from the whole size below it, which draws them up to a

@@ -65,13 +65,14 @@ const SIZE_COUNT: usize = (FONT_FACE_BITS | FONT_PX_MASK) as usize + 1;
 const BLOCK_CODEPOINTS: usize = 128;
 const BLOCK_SHIFT: u32 = BLOCK_CODEPOINTS.trailing_zeros();
 const BLOCK_COUNT: usize = (char::MAX as usize >> BLOCK_SHIFT) + 1;
-// @SECURITY A size keeps blocks of the BMP only, and the metrics keep at most 256 sizes and 8,192 blocks over all sizes,
-// so a guest that measures every codepoint in every size keeps them under 6 MB. A block past them measures without a table
-// and marks the count past the limit, and the next frame or new size drops every size, which a solve measures again alike
+// @SECURITY A size keeps blocks of the BMP only, and the metrics keep at most 256 sizes, a size between two whole pixels
+// counted as one, and 8,192 blocks over all sizes, so a guest that measures every codepoint in every size keeps them
+// under 6 MB. A block past them measures without a table and marks the count past the limit, and the next frame or new
+// size drops every size, which a solve measures again alike
 const CACHED_BLOCK_END: u32 = 0x1_0000 >> BLOCK_SHIFT;
 const KEPT_SIZES: u16 = 256;
 const KEPT_BLOCKS: u32 = 8192;
-const FRACTIONAL_SIZES: usize = 8;
+const FRACTIONAL_SIZES: usize = UNITS_PER_PX_26_6 as usize;
 const UNRESOLVED: i32 = -1;
 const UNRESOLVED_SLOT: u8 = 0;
 const NO_FONT_SLOT: u8 = u8::MAX;
@@ -174,13 +175,14 @@ impl Default for HostFonts {
 
 pub(crate) type SystemQuery = Box<dyn FnMut(u32, FaceStyle) -> Option<SystemFont>>;
 
-/// The advances and the line metrics of every face and font size, each measured on its first use.
+/// The advances and the line metrics of every face and font size, each measured on its first use. A size between two whole
+/// pixels sits under the whole size nearest to it, as one of the `26.6` sizes that round to it.
 #[rustfmt::skip]
 pub struct TextMetrics {
     sizes            : Vec<Option<Box<AdvanceTable>>>,
+    fractional_sizes : Vec<Option<Box<FractionalSizes>>>,
     kept_sizes       : u16,
     kept_blocks      : Rc<Cell<u32>>,
-    fractional_sizes : Vec<AdvanceTable>,
     fallback         : Rc<RefCell<FallbackState>>,
 }
 
@@ -188,9 +190,9 @@ impl TextMetrics {
     fn new(fallback: Rc<RefCell<FallbackState>>) -> Self {
         Self {
             sizes: (0..SIZE_COUNT).map(|_| None).collect(),
+            fractional_sizes: (0..SIZE_COUNT).map(|_| None).collect(),
             kept_sizes: 0,
             kept_blocks: Rc::new(Cell::new(0)),
-            fractional_sizes: Vec::with_capacity(FRACTIONAL_SIZES),
             fallback,
         }
     }
@@ -208,26 +210,32 @@ impl FontMetrics for TextMetrics {
         let (fallback, kept_blocks) = (&self.fallback, &self.kept_blocks);
         self.sizes[index].get_or_insert_with(|| {
             let px_26_6 = u32::from(font_size & FONT_PX_MASK) * UNITS_PER_PX_26_6 as u32;
-            let kept_blocks = Some(Rc::clone(kept_blocks));
-            Box::new(AdvanceTable::new(
+            AdvanceTable::new(
                 font_size,
                 px_26_6,
                 Rc::clone(fallback),
-                kept_blocks,
-            ))
+                Rc::clone(kept_blocks),
+            )
         })
     }
 
-    // @SECURITY A size between two whole pixels keeps no block and takes one of `FRACTIONAL_SIZES` tables in turn, so a
-    // drag through hundreds of sizes adds no size and no block to the limits of the metrics
     #[inline]
     fn find_fractional_size(&mut self, font_size: u16, px_26_6: u32) -> &mut AdvanceTable {
-        let found = (self.fractional_sizes.iter())
-            .rposition(|size| size.font_size == font_size && size.px_26_6 == px_26_6);
-        match found {
-            Some(at) => &mut self.fractional_sizes[at],
-            None => self.measure_fractional_size(font_size, px_26_6),
+        let index = find_size_index(font_size);
+        let slot = (px_26_6 as usize + FRACTIONAL_SIZES / 2) % FRACTIONAL_SIZES;
+        if (self.fractional_sizes[index].as_ref()).is_none_or(|sizes| sizes[slot].is_none()) {
+            self.keep_new_size();
         }
+        let (fallback, kept_blocks) = (&self.fallback, &self.kept_blocks);
+        let sizes = self.fractional_sizes[index].get_or_insert_with(create_fractional_sizes);
+        sizes[slot].get_or_insert_with(|| {
+            AdvanceTable::new(
+                font_size,
+                px_26_6,
+                Rc::clone(fallback),
+                Rc::clone(kept_blocks),
+            )
+        })
     }
 }
 
@@ -243,20 +251,9 @@ impl TextMetrics {
 
     fn drop_sizes(&mut self) {
         self.sizes.fill_with(|| None);
+        self.fractional_sizes.fill_with(|| None);
         self.kept_sizes = 0;
         self.kept_blocks.set(0);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn measure_fractional_size(&mut self, font_size: u16, px_26_6: u32) -> &mut AdvanceTable {
-        let size = AdvanceTable::new(font_size, px_26_6, Rc::clone(&self.fallback), None);
-        if self.fractional_sizes.len() == FRACTIONAL_SIZES {
-            self.fractional_sizes.remove(0);
-        }
-        self.fractional_sizes.push(size);
-        let at = self.fractional_sizes.len() - 1;
-        &mut self.fractional_sizes[at]
     }
 }
 
@@ -266,7 +263,7 @@ impl TextMetrics {
 pub struct AdvanceTable {
     ascii         : [i32; BLOCK_CODEPOINTS],
     blocks        : Vec<Option<Box<[i32; BLOCK_CODEPOINTS]>>>,
-    kept_blocks   : Option<Rc<Cell<u32>>>,
+    kept_blocks   : Rc<Cell<u32>>,
     scale         : Fixed,
     notdef        : i32,
     ascent        : i32,
@@ -274,7 +271,6 @@ pub struct AdvanceTable {
     underline     : LineDecoration,
     strikethrough : LineDecoration,
     font_size     : u16,
-    px_26_6       : u32,
     fallback      : Rc<RefCell<FallbackState>>,
 }
 
@@ -314,15 +310,14 @@ impl SizeMetrics for AdvanceTable {
 }
 
 impl AdvanceTable {
-    // A table with no count of kept blocks keeps no block and measures every advance past ASCII on its use
     #[cold]
     #[inline(never)]
     fn new(
         font_size: u16,
         px_26_6: u32,
         fallback: Rc<RefCell<FallbackState>>,
-        kept_blocks: Option<Rc<Cell<u32>>>,
-    ) -> Self {
+        kept_blocks: Rc<Cell<u32>>,
+    ) -> Box<Self> {
         let face = read_face(font_size);
         let px = px_26_6 as f32 / UNITS_PER_PX_26_6 as f32;
         let line = face.font.metrics(Size::new(px), &face.location);
@@ -336,7 +331,7 @@ impl AdvanceTable {
             Some(units) => array::from_fn(|index| scale_advance(scale, units[index])),
             None => [notdef; BLOCK_CODEPOINTS],
         };
-        Self {
+        Box::new(Self {
             ascii,
             blocks: Vec::new(),
             kept_blocks,
@@ -347,9 +342,8 @@ impl AdvanceTable {
             underline: round_underline(line.underline),
             strikethrough: round_decoration(line.strikeout),
             font_size,
-            px_26_6,
             fallback,
-        }
+        })
     }
 
     // A codepoint the face lacks asks the system here, and the block is written again with every codepoint resolved so far,
@@ -369,18 +363,15 @@ impl AdvanceTable {
         let measure =
             |index| calculate_advance(self.scale, self.notdef, face_units, fallback_block, index);
         let block = block as usize;
-        let Some(kept_blocks) = &self.kept_blocks else {
-            return measure(index);
-        };
         if block >= CACHED_BLOCK_END as usize {
             return measure(index);
         }
         if self.blocks.get(block).is_none_or(Option::is_none) {
-            if kept_blocks.get() >= KEPT_BLOCKS {
-                kept_blocks.set(KEPT_BLOCKS + 1);
+            if self.kept_blocks.get() >= KEPT_BLOCKS {
+                self.kept_blocks.set(KEPT_BLOCKS + 1);
                 return measure(index);
             }
-            kept_blocks.set(kept_blocks.get() + 1);
+            self.kept_blocks.set(self.kept_blocks.get() + 1);
         }
         let advances = Box::new(array::from_fn(measure));
         if self.blocks.len() <= block {
@@ -559,6 +550,7 @@ impl GlyphCache {
 }
 
 type FaceUnits = Option<Box<[i32; BLOCK_CODEPOINTS]>>;
+type FractionalSizes = [Option<Box<AdvanceTable>>; FRACTIONAL_SIZES];
 type GlyphPhases = [GlyphBitmap; PHASE_COUNT];
 type GlyphBlock = [GlyphPhases; BLOCK_CODEPOINTS];
 
@@ -1015,6 +1007,12 @@ impl OutlinePen for ScreenOutline {
     fn close(&mut self) {
         self.0.close();
     }
+}
+
+#[cold]
+#[inline(never)]
+fn create_fractional_sizes() -> Box<FractionalSizes> {
+    Box::new([const { None }; FRACTIONAL_SIZES])
 }
 
 fn read_face(font_size: u16) -> Face {
@@ -1670,31 +1668,37 @@ mod tests {
         );
     }
 
-    // Catches a size between two whole pixels that keeps a size or a block in the limits of the metrics, which lets a guest
-    // that drags a track through hundreds of sizes grow them
+    // Catches a size between two whole pixels that the limits of the metrics leave out, which lets a guest that drags a
+    // track through thousands of sizes, or measures every block in each of them, grow the metrics past their limits
     #[test]
-    fn a_drag_through_sizes_between_two_whole_pixels_keeps_no_size_and_no_block() {
-        let mut metrics = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system()).metrics;
-        for px_26_6 in (16 * 64..48 * 64).filter(|px_26_6| px_26_6 % 64 != 0) {
-            let size = metrics.find_fractional_size(((px_26_6 + 32) >> 6) as u16, px_26_6);
-            for block in 0..CJK_BLOCKS {
+    fn a_drag_through_sizes_between_two_whole_pixels_stays_inside_the_limits_of_the_metrics() {
+        let mut fonts = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system());
+        let count_blocks_per_table = |metrics: &TextMetrics| {
+            let sizes = metrics.fractional_sizes.iter().flatten();
+            let tables = sizes.flat_map(|sizes| sizes.iter().flatten());
+            tables
+                .map(|table| table.blocks.iter().flatten().count())
+                .collect::<Vec<_>>()
+        };
+        let fractional_sizes = (16 * 64..48 * 64).filter(|px_26_6| px_26_6 % 64 != 0);
+        let drag_count = fractional_sizes.clone().count();
+        for (frame, px_26_6) in fractional_sizes.clone().chain(fractional_sizes).enumerate() {
+            fonts.start_frame(frame as u64, None);
+            let size = fonts
+                .metrics
+                .find_fractional_size(((px_26_6 + 32) >> 6) as u16, px_26_6);
+            for block in (0..CJK_BLOCKS).filter(|_| frame >= drag_count) {
                 size.measure_advance_26_6(
                     char::from_u32(CJK_FIRST + (block << BLOCK_SHIFT)).unwrap(),
                 );
             }
+            let blocks_per_table = count_blocks_per_table(&fonts.metrics);
+            assert!(blocks_per_table.len() <= usize::from(KEPT_SIZES), "{frame}");
+            assert!(
+                blocks_per_table.iter().sum::<usize>() <= KEPT_BLOCKS as usize,
+                "{frame}"
+            );
         }
-        assert_eq!(metrics.sizes.iter().flatten().count(), 0);
-        assert_eq!(
-            [metrics.kept_sizes.into(), metrics.kept_blocks.get()],
-            [0, 0]
-        );
-        assert_eq!(metrics.fractional_sizes.len(), FRACTIONAL_SIZES);
-        assert!(
-            metrics
-                .fractional_sizes
-                .iter()
-                .all(|size| size.blocks.is_empty())
-        );
     }
 
     // Catches glyph tables that grow past their budget, which lets a guest that draws a new size or block in every glyph

@@ -522,15 +522,16 @@ pub const EXT_PAINT_SHADOW: u32 = 1 << 5;
 /// and word 3 zero. A bound of 0 is not set, and a word 2 of 0 leaves the gap between two lines at `UiElement::gap`.
 /// The bounds and the gap are logical pixels, and the Host caps a bound at 65,535 device pixels.
 pub const EXT_SIZING: u32 = 1 << 14;
-/// Set in the mask word of an ext record when a block of 5 words with the lengths of the element at the floor of a track
+/// Set in the mask word of an ext record when a block of 6 words with the lengths of the element at the floor of a track
 /// follows the sizing block. Word 0 is `padding[0] | padding[1] << 16`, word 1 `padding[2] | padding[3] << 16`, word 2
-/// `gap | font_px << 16`, word 3 `radius | blur << 16 | flags << 24`, and word 4 the name of the track in its low 8 bits
-/// with the high 24 bits zero. The lengths are logical pixels.
+/// `gap | font_px << 16`, word 3 `radius | blur << 16 | flags << 24`, word 4 `width | height << 16`, and word 5 the name of
+/// the track in its low 8 bits with the high 24 bits zero. The lengths are logical pixels.
 ///
 /// The Host gives each length whose `CQ_LERP_*` flag is set `floor + (written - floor) * t`, with `t` the progress of the
 /// nearest `EXT_CQ_TRACK` above the element whose name is the name of the block, and any track for the name 0. An element
-/// with no such track keeps the lengths it wrote. A block with an unknown flag, with no flag of a length, with a high bit
-/// in word 4, or with `CQ_LERP_FONT_SIZE` and a font of 0 or past `FONT_PX_MASK` fails Pass 0.
+/// with no such track keeps the lengths it wrote, and so does a width or a height the element does not set in pixels. A
+/// block with no flag of a length, with a high bit in word 5, with `CQ_LERP_FONT_SIZE` and a font of 0 or past
+/// `FONT_PX_MASK`, or with `CQ_LERP_WIDTH` or `CQ_LERP_HEIGHT` and a size of 0 fails Pass 0.
 pub const EXT_CQ_LERP: u32 = 1 << 15;
 /// The flag of an `EXT_CQ_LERP` block that takes `t` along a straight line between the floor and the ceil of its track,
 /// where without it `t` follows a smoothstep.
@@ -545,9 +546,18 @@ pub const CQ_LERP_FONT_SIZE: u8 = 1 << 3;
 pub const CQ_LERP_RADIUS: u8 = 1 << 4;
 /// The flag of an `EXT_CQ_LERP` block whose shadow blur follows the track.
 pub const CQ_LERP_SHADOW: u8 = 1 << 5;
+/// The flag of an `EXT_CQ_LERP` block whose width in pixels follows the track.
+pub const CQ_LERP_WIDTH: u8 = 1 << 6;
+/// The flag of an `EXT_CQ_LERP` block whose height in pixels follows the track.
+pub const CQ_LERP_HEIGHT: u8 = 1 << 7;
 /// The flags of an `EXT_CQ_LERP` block that name a length.
-pub const CQ_LERP_LENGTH_FLAGS: u8 =
-    CQ_LERP_PADDING | CQ_LERP_GAP | CQ_LERP_FONT_SIZE | CQ_LERP_RADIUS | CQ_LERP_SHADOW;
+pub const CQ_LERP_LENGTH_FLAGS: u8 = CQ_LERP_PADDING
+    | CQ_LERP_GAP
+    | CQ_LERP_FONT_SIZE
+    | CQ_LERP_RADIUS
+    | CQ_LERP_SHADOW
+    | CQ_LERP_WIDTH
+    | CQ_LERP_HEIGHT;
 /// The bit of word 3 of an `EXT_CQ_LERP` block where its flags start.
 pub const CQ_LERP_FLAGS_SHIFT: u32 = 24;
 /// Set in the mask word of an overlay whose ext record holds an offset block of 2 words after the lengths block, the `i32`
@@ -579,7 +589,7 @@ pub const EXT_MASK_BITS: u32 = ((1 << 15) - 1)
 /// The words of one paint block of an ext record.
 pub const EXT_PAINT_BLOCK_WORDS: usize = 4;
 pub const EXT_SIZING_BLOCK_WORDS: usize = 4;
-pub const EXT_CQ_LERP_BLOCK_WORDS: usize = 5;
+pub const EXT_CQ_LERP_BLOCK_WORDS: usize = 6;
 pub const EXT_OFFSET_BLOCK_WORDS: usize = 2;
 pub const EXT_CQ_TRACK_BLOCK_WORDS: usize = 2;
 pub const MAX_EXT_RECORD_WORDS: usize = count_ext_record_words(EXT_MASK_BITS);

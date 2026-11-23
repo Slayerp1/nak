@@ -43,11 +43,11 @@ use crate::view::{
 use nak_abi::{
     A11Y_KNOWN_BITS, ABI_VERSION, ARENA_CODE_OFFSET, CONTAINER_GRID, CONTAINER_MODE_MASK,
     CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
-    CQ_LERP_LINEAR, CQ_LERP_PADDING, DEFAULT_FRAME_ARENA_SIZE, DEFAULT_SCALE_PERMILLE,
-    DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK,
-    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE,
-    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING, EnvelopeError, FONT_PX_MASK,
-    FONT_RESERVED_BITS, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED,
+    CQ_LERP_HEIGHT, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_WIDTH, DEFAULT_FRAME_ARENA_SIZE,
+    DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT,
+    EXT_CQ_LERP, EXT_CQ_TRACK, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET,
+    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING, EnvelopeError,
+    FONT_PX_MASK, FONT_RESERVED_BITS, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED,
     FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive,
     HEADING_LEVEL_MASK, HeaderError, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
     LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE, LEAF_KIND_MASK,
@@ -1091,7 +1091,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     let track = |bounds: u32, name: u32| [EXT_CQ_TRACK, bounds, name];
     let lengths = |font: u32, flags: u8, name: u32| {
         let flags = u32::from(flags) << CQ_LERP_FLAGS_SHIFT;
-        [EXT_CQ_LERP, 0, 0, font << 16, flags, name]
+        [EXT_CQ_LERP, 0, 0, font << 16, flags, 0, name]
     };
     let valid_track = 100 | 300 << 16;
     let hover_and_track = [
@@ -1116,6 +1116,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         0,
         linear_flag,
         0,
+        0,
     ];
     let offset_and_track = [
         EXT_OFFSET | EXT_CQ_TRACK,
@@ -1124,7 +1125,6 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         300 | 100 << 16,
         0,
     ];
-    let unknown_flag = CQ_LERP_PADDING | 1 << 6;
     let font_past = u32::from(FONT_PX_MASK) + 1;
     let stack = l.stack_offset;
     let ext_table = |name: &str, ext_offset: u32, ext_count: u32| {
@@ -1209,7 +1209,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ext(
             "hover and lengths with no flag of a length",
             table,
-            10,
+            11,
             &hover_and_lengths,
             1,
         ),
@@ -1218,44 +1218,51 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             &offset_and_track,
         ),
         ext(
-            "lengths with an unknown flag",
+            "lengths with a width of 0",
             table,
-            6,
-            &lengths(0, unknown_flag, 0),
+            7,
+            &lengths(0, CQ_LERP_WIDTH, 0),
+            1,
+        ),
+        ext(
+            "lengths with a height of 0",
+            table,
+            7,
+            &lengths(0, CQ_LERP_HEIGHT, 0),
             1,
         ),
         ext(
             "lengths with no flag of a length",
             table,
-            6,
+            7,
             &lengths(0, CQ_LERP_LINEAR, 0),
             1,
         ),
         ext(
             "lengths with a high bit in the name of their track",
             table,
-            6,
+            7,
             &lengths(0, CQ_LERP_PADDING, 1 << 8),
             1,
         ),
         ext(
             "lengths with a font of 0",
             table,
-            6,
+            7,
             &lengths(0, CQ_LERP_FONT_SIZE, 0),
             1,
         ),
         ext(
             "lengths with a font past FONT_PX_MASK",
             table,
-            6,
+            7,
             &lengths(font_past, CQ_LERP_FONT_SIZE, 0),
             1,
         ),
         ext(
             "lengths record past the table",
             table,
-            5,
+            6,
             &lengths(0, CQ_LERP_PADDING, 0),
             1,
         ),

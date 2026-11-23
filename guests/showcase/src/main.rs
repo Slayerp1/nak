@@ -128,12 +128,14 @@ const FLUID_GAP: [u16; 2] = [8, 24];
 const FLUID_RADIUS: [u16; 2] = [8, 32];
 const FLUID_TITLE_PX: [u16; 2] = [24, 48];
 const FLUID_BODY_PX: [u16; 2] = [14, 24];
+const FLUID_CIRCLE_PX: [u16; 2] = [40, 96];
 const FLUID_BOX_FLOOR: u16 = 200;
 const FLUID_BOX_CEIL: u16 = 600;
 const FLUID_NOTE_PX: [u16; 2] = [12, 20];
-const FLUID_BODY: &str = "Drag the divider of a split. The padding, the gap, the corners and the texts of this card follow the width of the pane, and no guest code runs for that.";
+const FLUID_BODY: &str = "Resize the window or a view, or drag the divider of a split. The padding, the gap, the corners, the circle and the texts of this card follow the width of the pane, and no guest code runs for that.";
 const FLUID_BOX_NOTE: &str = "This line follows the box it sits in.";
 const FLUID_PAGE_NOTE: &str = "This line follows the pane through the box.";
+const FLUID_FIXED_NOTE: &str = "This line keeps its size.";
 
 static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
 // @PERF The App starts all zeros and takes its first values in the first frame, because one other value puts the whole App
@@ -539,7 +541,12 @@ fn write_fluid(ui: &mut Ui) {
             .cq_gap(gap_floor)
             .cq_radius(radius_floor);
         ui.container(card, |ui| {
-            ui.container(Style::new().row(), |ui| {
+            let heading = Style::new().row().center_cross().gap(gap);
+            ui.container(heading.cq_gap(gap_floor), |ui| {
+                let [circle_floor, circle] = FLUID_CIRCLE_PX;
+                let fluid = Style::new().w(circle).h(circle).radius(circle / 2);
+                let fluid = fluid.cq_w(circle_floor).cq_h(circle_floor);
+                ui.element(fluid.cq_radius(circle_floor / 2).bg(theme.primary));
                 let [title_floor, title] = FLUID_TITLE_PX;
                 let title = Style::new().font_size(title).bold();
                 ui.text(title.cq_font_size(title_floor), "Fluid");
@@ -551,10 +558,11 @@ fn write_fluid(ui: &mut Ui) {
             let fluid_box = fluid_box.pad(pad_floor).gap(gap_floor).radius(radius_floor);
             ui.container(fluid_box.cq_track(FLUID_BOX_FLOOR, FLUID_BOX_CEIL), |ui| {
                 let [note_floor, note] = FLUID_NOTE_PX;
-                let note = Style::new().font_size(note).wrap().expand_w();
-                let note = note.cq_font_size(note_floor);
+                let fixed = Style::new().font_size(note).wrap().expand_w();
+                let note = fixed.cq_font_size(note_floor);
                 ui.text(note, FLUID_BOX_NOTE);
                 ui.text(note.cq_of(FLUID_PAGE), FLUID_PAGE_NOTE);
+                ui.text(fixed, FLUID_FIXED_NOTE);
             });
         });
     });

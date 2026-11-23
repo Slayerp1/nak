@@ -54,23 +54,23 @@ use nak_abi::{
     ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE,
     ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
     CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
-    CQ_LERP_GAP, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS,
-    CQ_LERP_SHADOW, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DEFAULT_FONT_PX, DISABLED_ID,
-    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK,
-    EXT_CQ_TRACK_BLOCK_WORDS, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_OFFSET,
-    EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
-    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
-    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, FONT_BOLD,
-    FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
-    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CHECK, ICON_CLOSE,
-    ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
-    ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT,
-    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS,
-    LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK,
-    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG,
-    ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement,
-    WATCH_ALL_WITH_SCROLL, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, count_ext_record_words,
-    count_ext_words_before,
+    CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
+    CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
+    DEFAULT_FONT_PX, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_CQ_LERP,
+    EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK, EXT_CQ_TRACK_BLOCK_WORDS, EXT_HOVER_FIELDS_SHIFT,
+    EXT_HOVER_PAINT, EXT_OFFSET, EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE,
+    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
+    EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
+    EXT_SIZING_BLOCK_WORDS, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH,
+    FONT_UNDERLINE, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
+    FrameContext, ICON_CHECK, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS,
+    ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING,
+    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
+    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
+    MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
+    ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH,
+    ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement, WATCH_ALL_WITH_SCROLL, WATCH_BOX_AND_VIS,
+    WATCH_MASK, WATCH_SHIFT, count_ext_record_words, count_ext_words_before,
 };
 
 /// The font size of `Ui::badge`, in pixels.
@@ -1709,6 +1709,18 @@ impl Style {
         self.to_ext().cq_shadow(px)
     }
 
+    /// Sets the width to `px` pixels at the floor of the track, as `cq_pad` sets the padding, on an element with a width in
+    /// pixels from `w`. A width of 0 keeps the floor the `Style` already holds.
+    pub const fn cq_w(self, px: u16) -> Style<Ext> {
+        self.to_ext().cq_w(px)
+    }
+
+    /// Sets the height to `px` pixels at the floor of the track, as `cq_pad` sets the padding, on an element with a height
+    /// from `h`. A height of 0 keeps the floor the `Style` already holds.
+    pub const fn cq_h(self, px: u16) -> Style<Ext> {
+        self.to_ext().cq_h(px)
+    }
+
     /// Takes the `cq_*` lengths of the element from the nearest track named `name` above it, past the tracks with other
     /// names. A name of 0 keeps the name the `Style` already holds, and with no name they follow the nearest track.
     pub const fn cq_of(self, name: u8) -> Style<Ext> {
@@ -1735,7 +1747,7 @@ impl Style {
                 line_gap_plus_one: 0,
                 cq_track: 0,
                 cq_name: 0,
-                cq_lengths: [0; 4],
+                cq_lengths: [0; 5],
                 cq_of: 0,
                 offset_mask: 0,
                 offset: [0; 2],
@@ -1883,6 +1895,24 @@ impl Style<Ext> {
         self.with_cq_flag(CQ_LERP_SHADOW)
     }
 
+    /// Like the `cq_w` of `Style` above, on a style that already carries a record.
+    pub const fn cq_w(mut self, px: u16) -> Self {
+        if px == 0 {
+            return self;
+        }
+        self.ext.cq_lengths[4] = (self.ext.cq_lengths[4] & 0xFFFF_0000) | px as u32;
+        self.with_cq_flag(CQ_LERP_WIDTH)
+    }
+
+    /// Like the `cq_h` of `Style` above, on a style that already carries a record.
+    pub const fn cq_h(mut self, px: u16) -> Self {
+        if px == 0 {
+            return self;
+        }
+        self.ext.cq_lengths[4] = (self.ext.cq_lengths[4] & 0xFFFF) | (px as u32) << 16;
+        self.with_cq_flag(CQ_LERP_HEIGHT)
+    }
+
     /// Like the `cq_of` of `Style` above, on a style that already carries a record.
     pub const fn cq_of(mut self, name: u8) -> Self {
         self.ext.cq_of = name;
@@ -1921,7 +1951,7 @@ pub struct Ext {
     max_h             : u16,
     line_gap_plus_one : u16,
     cq_track          : u32,
-    cq_lengths        : [u32; 4],
+    cq_lengths        : [u32; 5],
     cq_name           : u8,
     cq_of             : u8,
     offset_mask       : u32,
@@ -2327,8 +2357,9 @@ fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord 
         words[len + 3] = pick(CQ_LERP_RADIUS, 3, 0xFFFF)
             | pick(CQ_LERP_SHADOW, 3, CQ_BLUR_BITS)
             | flags << CQ_LERP_FLAGS_SHIFT;
-        words[len + 4] = match ext.cq_of {
-            0 => read_base(EXT_CQ_LERP, 4),
+        words[len + 4] = pick(CQ_LERP_WIDTH, 4, 0xFFFF) | pick(CQ_LERP_HEIGHT, 4, 0xFFFF_0000);
+        words[len + 5] = match ext.cq_of {
+            0 => read_base(EXT_CQ_LERP, 5),
             name => name.into(),
         };
         len += EXT_CQ_LERP_BLOCK_WORDS;

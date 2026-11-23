@@ -1017,7 +1017,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         "a record with only bounds that fits its table"
     );
     let lengths_flags = u32::from(CQ_LERP_FONT_SIZE) << CQ_LERP_FLAGS_SHIFT;
-    let lengths = [EXT_CQ_LERP, 0, 0, 1 << 16, lengths_flags, 0];
+    let lengths = [EXT_CQ_LERP, 0, 0, 1 << 16, lengths_flags, 0, 0];
     arena.write_words(table, &lengths);
     arena.ext = [table, lengths.len() as u32];
     assert_eq!(
@@ -1054,6 +1054,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         u32::from(u16::MAX)
             | 0xFF << 16
             | u32::from(CQ_LERP_LINEAR | CQ_LERP_LENGTH_FLAGS) << CQ_LERP_FLAGS_SHIFT,
+        u32::MAX,
         u32::from(u8::MAX),
         (-MAX_OFFSET_PERMILLE) as u32,
         MAX_OFFSET_PX as u32,
@@ -4219,7 +4220,8 @@ fn a_disabled_container_hides_itself_and_the_card_past_it_from_the_hover_of_a_co
 // Catches a builder that resets the parts set before it, a bound or a length written into the other half of its word or
 // into another word, a merge that drops a paint block, a bound, a track or a length of its base, mixes a new bound with
 // the one of its base or keeps a block that `Paint::NONE` removed, a record left with no component, a name, a `cq_of` or a
-// `cq_linear` with no length that writes a record, sides of `cq_pad_xy` other than those of `pad_xy`, a Style with nothing
+// `cq_linear` with no length that writes a record, a `cq_w` or a `cq_h` of 0 that sets a floor, sides of `cq_pad_xy` other
+// than those of `pad_xy`, a Style with nothing
 // new that names another record than its base, and buttons with one sized style that write their record twice.
 #[test]
 fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_names() {
@@ -4238,6 +4240,7 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
             .cq_name(INNER_TRACK)
             .pad(4)
             .cq_pad(2)
+            .cq_w(60)
             .cq_track(CQ_FLOOR, CQ_CEIL)
             .min_h(20)
             .cq_linear()
@@ -4249,6 +4252,7 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
             .cq_linear()
             .min_h(20)
             .cq_track(CQ_FLOOR, CQ_CEIL)
+            .cq_w(60)
             .cq_pad(2)
             .pad(4)
             .cq_name(INNER_TRACK)
@@ -4273,8 +4277,9 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
         ui.element(button.min_w(0));
         let baked = Style::new().hover(lit).active(pressed);
         let baked = baked.min_w(100).max_w(300).min_h(20).max_h(50);
-        let baked = ui.bake(baked.cq_pad(3));
-        ui.element(baked.active(Paint::NONE).min_w(140).max_h(70).cq_gap(5));
+        let baked = ui.bake(baked.cq_pad(3).cq_h(30));
+        let kept = baked.active(Paint::NONE).min_w(140).max_h(70);
+        ui.element(kept.cq_gap(5).cq_w(0).cq_h(0));
         ui.element(Style::new().cq_name(OUTER_TRACK));
         ui.element(Style::new().cq_of(OUTER_TRACK));
         ui.element(Style::new().cq_linear());
@@ -4301,7 +4306,8 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
                 2 | 2 << 16,
                 2 | 2 << 16,
                 0,
-                flags(CQ_LERP_PADDING | CQ_LERP_LINEAR),
+                flags(CQ_LERP_PADDING | CQ_LERP_LINEAR | CQ_LERP_WIDTH),
+                60,
                 0,
             ],
             &[track, INNER_TRACK.into()],
@@ -4327,7 +4333,8 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
                 3 | 3 << 16,
                 3 | 3 << 16,
                 5,
-                flags(CQ_LERP_PADDING | CQ_LERP_GAP),
+                flags(CQ_LERP_PADDING | CQ_LERP_GAP | CQ_LERP_HEIGHT),
+                30 << 16,
                 0,
             ],
         ]
@@ -4347,12 +4354,13 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
         0,
         flags(CQ_LERP_PADDING),
         0,
+        0,
     ];
     assert_eq!(
         read_record(&solver, 15),
         [&[EXT_CQ_LERP][..], &sides].concat()
     );
-    assert_eq!(solver.frame.ext_words.len(), 99);
+    assert_eq!(solver.frame.ext_words.len(), 103);
 }
 
 // Catches a paint pass that builds the owners table for a frame whose records hold only bounds, which walks every element of the frame.
@@ -6501,8 +6509,10 @@ fn each_length_runs_from_its_floor_to_its_full_size_at_every_scale_and_a_length_
         .gap(2)
         .font_size(10)
         .bold();
-    let floor = floor.radius(2).shadow(1);
+    let floor = floor.radius(2).shadow(1).w(20).h(4);
     let fluid = full
+        .cq_w(20)
+        .cq_h(4)
         .cq_pad_xy(4, 2)
         .cq_gap(2)
         .cq_font_size(10)
@@ -6537,6 +6547,8 @@ fn each_length_runs_from_its_floor_to_its_full_size_at_every_scale_and_a_length_
                 50 => floor_elem,
                 1000 => full_elem,
                 _ => UiElement {
+                    width: lerp(floor_elem.width, full_elem.width),
+                    height: lerp(floor_elem.height, full_elem.height),
                     padding: array::from_fn(|side| {
                         lerp(floor_elem.padding[side], full_elem.padding[side])
                     }),
@@ -6946,6 +6958,56 @@ fn the_hover_radius_and_blur_of_an_element_follow_the_ratio_of_its_lengths() {
     assert_eq!([hovered.radius, hovered.shadow_blur], [20.0, 9.0]);
 }
 
+// Catches a row that hands out the room of the full width of a child whose width follows a track, a preferred width left
+// at full size, and a row in deficit that takes such a child off its width.
+#[test]
+fn a_row_hands_out_the_room_that_a_width_on_a_track_leaves_and_keeps_that_width_in_deficit() {
+    let solve = |track_w: u16| {
+        let mut solver = LayoutSolver::new();
+        capture_host_frame(&mut solver, |ui| {
+            ui.container(Style::new().col(), |ui| {
+                let track = Style::new().row().w(track_w);
+                ui.container(track.cq_track(CQ_FLOOR, CQ_CEIL), |ui| {
+                    ui.element(Style::new().w(60).h(10).cq_w(20));
+                    ui.element(Style::new().h(10).expand_w());
+                    ui.element(Style::new().w(40).h(10).cq_w(30));
+                });
+            });
+        });
+        solve_at(&mut solver, 2000, 0);
+        let [first, filler, last] = [2, 3, 4].map(|index| solver.get_node_rect(index));
+        [first.w, filler.w, last.w, last.x - first.x]
+    };
+    assert_eq!(solve(CQ_FLOOR), [20, 50, 30, 70]);
+    assert_eq!(solve(CQ_CEIL), [60, 200, 40, 260]);
+    assert_eq!(solve(40), [20, 0, 30, 20]);
+}
+
+// Catches a floor that gives a width in pixels to an element whose content or whose parent sets its width, and a floor
+// that gives a height to an element whose content sets it.
+#[test]
+fn a_width_or_a_height_that_the_element_does_not_set_in_pixels_follows_no_track() {
+    let solve = |is_fluid: bool| {
+        let fluid = |style: Style| match is_fluid {
+            true => style.cq_w(5).cq_h(5),
+            false => style.to_ext(),
+        };
+        let mut solver = LayoutSolver::new();
+        capture_host_frame(&mut solver, |ui| {
+            ui.container(Style::new().col(), |ui| {
+                ui.container(CQ_TRACK.w(CQ_FLOOR), |ui| {
+                    ui.text(fluid(Style::new().font_size(20)), "abcd");
+                    ui.element(fluid(Style::new().w_permille(500).pad(8)));
+                });
+            });
+        });
+        solve_at(&mut solver, 2000, 0);
+        let rects = [2, 3].map(|index| solver.get_node_rect(index));
+        rects.map(|rect| [rect.x, rect.y, rect.w, rect.h])
+    };
+    assert_eq!(solve(true), solve(false));
+}
+
 // Catches a walk that keeps the track of a subtree it left, a name that reads a track of another name, and a walk that
 // takes the children of an element from the elements right after it.
 #[test]
@@ -6955,7 +7017,7 @@ fn elements_written_between_the_children_of_another_parent_find_the_tracks_above
     let bounds = u32::from(CQ_FLOOR) | u32::from(CQ_CEIL) << 16;
     let padding_flag = u32::from(CQ_LERP_PADDING) << CQ_LERP_FLAGS_SHIFT;
     let track = |name: u8| [EXT_CQ_TRACK, bounds, name.into()];
-    let lengths = |name: u8| [EXT_CQ_LERP, 0, 0, 0, padding_flag, name.into()];
+    let lengths = |name: u8| [EXT_CQ_LERP, 0, 0, 0, padding_flag, 0, name.into()];
     let tracks = [track(OUTER_TRACK), track(INNER_TRACK)].concat();
     let blocks = [lengths(0), lengths(OUTER_TRACK), lengths(INNER_TRACK)].concat();
     let words = [tracks, blocks].concat();
@@ -6977,7 +7039,7 @@ fn elements_written_between_the_children_of_another_parent_find_the_tracks_above
         ..UiElement::default()
     };
     let [outer, inner] = [1, 4];
-    let [any, of_outer, of_inner] = [7, 13, 19];
+    let [any, of_outer, of_inner] = [7, 14, 21];
     let elements = [
         root,
         element(0, 0, any),
@@ -7067,6 +7129,7 @@ fn lengths_under_the_sizing_block_of_another_record_read_the_words_the_guest_wro
         0,
         padding_flag,
         0,
+        0,
         EXT_CQ_TRACK,
         track,
         0,
@@ -7078,7 +7141,7 @@ fn lengths_under_the_sizing_block_of_another_record_read_the_words_the_guest_wro
     let root = UiElement {
         parent_idx: u32::MAX,
         layout_flags: CONTAINER_COL,
-        ext_idx: 8,
+        ext_idx: 9,
         ..UiElement::default()
     };
     let element = |ext_idx, padding| UiElement {

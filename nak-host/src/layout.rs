@@ -22,25 +22,26 @@ use nak_abi::{
     ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE,
     ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
     CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
-    CQ_LERP_GAP, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS,
-    CQ_LERP_SHADOW, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DEFAULT_FONT_PX, DEFAULT_SCALE_PERMILLE,
-    DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
-    EXT_CQ_LERP, EXT_CQ_TRACK, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET,
-    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
-    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
-    EXT_PAINT_TEXT_COLOR, EXT_SIZING, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
-    FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
-    FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
-    ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE,
-    LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
-    LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
-    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
-    MAIN_ALIGN_SHIFT, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE,
-    MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_WATCH_ENTRIES, PLACEMENT_MASK, PLACEMENT_OVERLAY,
-    PLACEMENT_SHIFT, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON,
-    ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
-    WATCH_ALL_WITH_SCROLL, WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SHIFT, WatchEntry,
-    count_ext_record_words, count_ext_words_before, is_forbidden_metadata_char,
+    CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
+    CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
+    DEFAULT_FONT_PX, DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID,
+    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_HOVER_FIELDS_SHIFT,
+    EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE,
+    EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH,
+    EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, FONT_BOLD, FONT_ITALIC,
+    FONT_MONO, FONT_PX_MASK, FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE,
+    FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK,
+    HEADING_LEVEL_SHIFT, ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT, LAYOUT_RESERVED_BITS,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM,
+    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS,
+    LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE,
+    MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE,
+    MAX_WATCH_ENTRIES, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH,
+    ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_ALL_WITH_SCROLL, WATCH_FLAG_VISIBLE, WATCH_MASK,
+    WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
+    is_forbidden_metadata_char,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
 
@@ -102,7 +103,7 @@ const CROSS_ALIGN_BYTE: usize =
     mem::offset_of!(UiElement, layout_flags) + (CROSS_ALIGN_SHIFT / 8) as usize;
 const MAX_MASONRY_COLS: usize = 16;
 const MAX_PERMILLE: u16 = 1000;
-const CQ_WIDTH_FLAGS: u8 = CQ_LERP_PADDING | CQ_LERP_GAP | CQ_LERP_FONT_SIZE;
+const CQ_WIDTH_FLAGS: u8 = CQ_LERP_PADDING | CQ_LERP_GAP | CQ_LERP_FONT_SIZE | CQ_LERP_WIDTH;
 const NO_TRACK: u32 = u32::MAX;
 const TRACK_NAMES: usize = 1 << u8::BITS;
 const LEAVES_TRACK: u32 = 1 << 31;
@@ -2369,10 +2370,20 @@ impl LayoutSolver {
                 .write_into(&mut self.frame.elements[index].0);
             let elem = self.frame.elements()[index];
             let flags = elem.layout_flags;
-            if (node.flags & CQ_WIDTH_FLAGS) == 0
-                || elem.width != 0
-                || (flags & LAYOUT_WIDTH_PERMILLE) != 0
-            {
+            if (node.flags & CQ_WIDTH_FLAGS) == 0 || (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
+                continue;
+            }
+            if elem.width != 0 {
+                // A width in pixels is the preferred, the basis and the minimum width of its element, as in Pass 1
+                if (node.flags & CQ_LERP_WIDTH) != 0 {
+                    let bounds = read_size_bounds(&self.frame.ext_words, &elem);
+                    let pref_w = bounds.cut_width(elem.width.into());
+                    self.intrinsic[index].pref_w = pref_w as i32;
+                    self.min_widths[index].min_w = clamp_to_px(pref_w);
+                    if !is_overlay(flags) {
+                        grown_w += pref_w - i64::from(node.full_pref_w);
+                    }
+                }
                 continue;
             }
             let fills_width = (flags & LAYOUT_EXPAND_W) != 0
@@ -3203,7 +3214,7 @@ impl LayoutSolver {
                 continue;
             }
             if (mask & EXT_CQ_LERP) != 0 {
-                let read = usize::from(read_block(index, EXT_CQ_LERP)[4] as u8);
+                let read = usize::from(read_block(index, EXT_CQ_LERP)[5] as u8);
                 sources[index] = nearest_tracks[read];
             }
             if is_track {
@@ -3228,8 +3239,19 @@ impl LayoutSolver {
             let bounds = read_block(node.source as usize, EXT_CQ_TRACK)[0];
             node.track_floor = bounds as u16;
             node.track_ceil = (bounds >> 16) as u16;
-            node.flags = (lengths[3] >> CQ_LERP_FLAGS_SHIFT) as u8;
-            node.full = CqLengths::from_element(&frame.elements()[index]);
+            let elem = &frame.elements()[index];
+            // A width or a height follows a track only where the element sets it in pixels, since 0 lets the content set it
+            // and a width in thousandths is a share of the parent
+            let has_width = elem.width != 0 && (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) == 0;
+            let mut flags = (lengths[3] >> CQ_LERP_FLAGS_SHIFT) as u8;
+            if !has_width {
+                flags &= !CQ_LERP_WIDTH;
+            }
+            if elem.height == 0 {
+                flags &= !CQ_LERP_HEIGHT;
+            }
+            node.flags = flags;
+            node.full = CqLengths::from_element(elem);
             let scale_permille = frame.find_block_scale(index);
             node.floor =
                 CqLengths::from_floor_block(lengths, node.flags, scale_permille, &node.full);
@@ -4328,6 +4350,8 @@ struct MinWidthNode {
 #[rustfmt::skip]
 #[derive(Copy, Clone, Default)]
 struct CqLengths {
+    width         : u16,
+    height        : u16,
     padding       : [u16; 4],
     gap           : u16,
     font_size     : u16,
@@ -4338,6 +4362,8 @@ struct CqLengths {
 impl CqLengths {
     fn from_element(elem: &UiElement) -> Self {
         Self {
+            width: elem.width,
+            height: elem.height,
             padding: elem.padding,
             gap: elem.gap,
             font_size: elem.font_size,
@@ -4352,8 +4378,20 @@ impl CqLengths {
         let has = |flag: u8| (flags & flag) != 0;
         let to_length =
             |px: u32| to_device_px(px & 0xFFFF, scale_permille).min(u16::MAX.into()) as u16;
+        let to_size =
+            |px: u32| to_device_size(px & 0xFFFF, scale_permille).min(u16::MAX.into()) as u16;
         let blur = (block[3] >> 16) & 0xFF;
         Self {
+            width: if has(CQ_LERP_WIDTH) {
+                to_size(block[4])
+            } else {
+                full.width
+            },
+            height: if has(CQ_LERP_HEIGHT) {
+                to_size(block[4] >> 16)
+            } else {
+                full.height
+            },
             padding: if has(CQ_LERP_PADDING) {
                 [block[0], block[0] >> 16, block[1], block[1] >> 16].map(to_length)
             } else {
@@ -4383,6 +4421,8 @@ impl CqLengths {
     }
 
     fn write_into(&self, elem: &mut UiElement) {
+        elem.width = self.width;
+        elem.height = self.height;
         elem.padding = self.padding;
         elem.gap = self.gap;
         elem.font_size = self.font_size;
@@ -4423,6 +4463,8 @@ impl CqNode {
         let font_px = |font_size: u16| resolve_font_size(font_size) & FONT_PX_MASK;
         let [floor, full] = [self.floor, self.full];
         CqLengths {
+            width: lerp(floor.width, full.width),
+            height: lerp(floor.height, full.height),
             padding: [0, 1, 2, 3].map(|side| lerp(floor.padding[side], full.padding[side])),
             gap: lerp(floor.gap, full.gap),
             font_size: (full.font_size & !FONT_PX_MASK)
@@ -4767,12 +4809,14 @@ fn has_valid_layout_blocks(record: &[u32]) -> bool {
     if (mask & EXT_CQ_LERP) != 0 {
         let block = count_ext_words_before(mask, EXT_CQ_LERP);
         let flags = record[block + 3] >> CQ_LERP_FLAGS_SHIFT;
+        let has = |flag: u8| (flags & u32::from(flag)) != 0;
         let font_px = record[block + 2] >> 16;
-        let has_font = (flags & u32::from(CQ_LERP_FONT_SIZE)) != 0;
-        if (flags & !u32::from(CQ_LERP_LINEAR | CQ_LERP_LENGTH_FLAGS)) != 0
-            || (flags & u32::from(CQ_LERP_LENGTH_FLAGS)) == 0
-            || (record[block + 4] >> 8) != 0
-            || (has_font && !(1..=u32::from(FONT_PX_MASK)).contains(&font_px))
+        let [width, height] = [record[block + 4] & 0xFFFF, record[block + 4] >> 16];
+        if !has(CQ_LERP_LENGTH_FLAGS)
+            || (record[block + 5] >> 8) != 0
+            || (has(CQ_LERP_FONT_SIZE) && !(1..=u32::from(FONT_PX_MASK)).contains(&font_px))
+            || (has(CQ_LERP_WIDTH) && width == 0)
+            || (has(CQ_LERP_HEIGHT) && height == 0)
         {
             return false;
         }

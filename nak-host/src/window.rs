@@ -95,6 +95,7 @@ impl App {
     ) -> Self {
         let mut title = String::new();
         shell.write_window_title(&mut title);
+        let pacer = Pacer::new(shell.clone_wake());
         Self {
             renderer: None,
             window: None,
@@ -122,7 +123,7 @@ impl App {
             is_minimized: false,
             is_stalled: false,
             is_gpu_stalled: false,
-            pacer: Pacer::default(),
+            pacer,
         }
     }
 
@@ -211,7 +212,7 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => self.apply_key(&event),
             WindowEvent::Ime(ime) => {
                 if self.shell.apply_ime(&ime) {
-                    self.request_redraw();
+                    self.request_input_redraw();
                 }
             }
             WindowEvent::DroppedFile(path) => self.open_dropped_file(&path),
@@ -225,22 +226,31 @@ impl ApplicationHandler for App {
         _device_id: DeviceId,
         event: DeviceEvent,
     ) {
-        if let DeviceEvent::MouseMotion {
+        let DeviceEvent::MouseMotion {
             delta: (delta_x, delta_y),
         } = event
-            && self.shell.record_mouse_motion(delta_x, delta_y)
-        {
-            self.request_redraw();
+        else {
+            return;
+        };
+        let arrived = Instant::now();
+        if self.shell.record_mouse_motion(delta_x, delta_y) {
+            self.request_input_frame("move", arrived);
         }
     }
 
+    // The tick of the vblank clock arrives here too, and winit sends no about_to_wait while Windows runs the modal loop of
+    // a move or a resize of the window, so the redraw that waits for the tick goes from here
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
         let Some(size) = self.get_window_size() else {
             return;
         };
+        let has_shown_change = self.shell.exchange_worker_jobs();
         if self.shell.apply_loads(size.width, size.height) {
-            self.request_redraw();
+            self.request_immediate_redraw();
+        } else if has_shown_change {
+            self.request_arrival_redraw();
         }
+        self.release_paced_redraw(Instant::now());
     }
 
     // Windows repeats only the key pressed last, so a held Esc is timed by the event loop
@@ -249,8 +259,10 @@ impl ApplicationHandler for App {
         self.apply_os_changes();
         let stall_wake = self.detect_stall(now);
         if self.shell.advance_deadlines(now) {
-            self.request_redraw();
+            self.request_arrival_redraw();
         }
+        self.release_paced_redraw(now);
+        let pacer_wake = self.pacer.find_wake_time();
         let resize_wake = self.step_resize_run(event_loop, now);
         let title_wake = self.update_title(now);
         self.update_pointer_lock();
@@ -262,6 +274,7 @@ impl ApplicationHandler for App {
             .chain(resize_wake)
             .chain(title_wake)
             .chain(stall_wake)
+            .chain(pacer_wake)
             .min();
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -389,6 +402,7 @@ impl App {
         is_redraw: bool,
     ) -> Result<(), String> {
         let frame_started = Instant::now();
+        let is_on_tick = self.pacer.take_frame_on_tick();
         self.shell.step_auto_scroll(frame_started);
         self.shell.step_scroll_glides(frame_started);
         // @PERF A window that stalled on the GPU only looks whether the GPU is free again, so a GPU that never frees an image
@@ -428,21 +442,12 @@ impl App {
             window.set_cursor(frame.cursor);
             self.cursor = frame.cursor;
         }
-        let (paced_period, hold_us) = if PACES_REDRAW
-            && is_redraw
-            && !frame.cycle_present_mode
-            && self.present_mode_is_automatic
-            && self.shell.paces_redraw()
-            && !renderer.has_fifo_swapchain()
-        {
+        let hold_us = if is_on_tick && is_redraw {
             let hold_started = Instant::now();
-            let monitor = (self.window.as_ref()).and_then(|window| window.current_monitor());
-            let period = read_refresh_period(monitor.as_ref());
-            self.pacer.hold_present(monitor.as_ref(), period);
-            (Some(period), calculate_elapsed_us(hold_started))
+            self.pacer.hold_present();
+            calculate_elapsed_us(hold_started)
         } else {
-            self.pacer.reset();
-            (None, 0.0)
+            0.0
         };
         let outcome = renderer
             .end_frame(frame.primitive_count, wait_ns)
@@ -463,31 +468,27 @@ impl App {
             renderer.cycle_present_mode();
             window.request_redraw();
         }
-        #[cfg(target_os = "linux")]
-        if self.present_mode_is_automatic && self.shell.paces_redraw() {
+        if !PACES_REDRAW && self.present_mode_is_automatic && self.shell.paces_redraw() {
             renderer.set_present_mode(vk::PresentModeKHR::FIFO);
             self.present_mode_is_automatic = false;
         }
         let present_mode = renderer.get_present_mode_name();
         let frame_us = calculate_elapsed_us(frame_started) - wait_us;
-        let wait_us = match paced_period {
-            Some(period) if matches!(outcome, FrameOutcome::Presented) => {
-                let wait_started = Instant::now();
-                self.pacer.wait_for_vblank(frame_started, period);
-                wait_us + calculate_elapsed_us(wait_started)
-            }
-            _ => wait_us,
-        };
         match outcome {
             FrameOutcome::Presented => {
                 self.is_gpu_stalled = false;
                 self.set_window_state(self.is_minimized, false);
-                let refresh_period = self.calculate_refresh_period();
+                let monitor = (self.window.as_ref()).and_then(|window| window.current_monitor());
+                let refresh_period = read_refresh_period(monitor.as_ref());
                 self.shell
                     .update_render_deadline(frame_us, gpu_us, refresh_period);
+                if is_redraw {
+                    self.pacer
+                        .mark_presented(monitor.as_ref(), refresh_period, Instant::now());
+                }
                 self.finish_presented_frame(event_loop, frame_size);
             }
-            FrameOutcome::SwapchainOutOfDate => self.request_redraw(),
+            FrameOutcome::SwapchainOutOfDate => self.request_immediate_redraw(),
             FrameOutcome::TimedOut => {
                 unreachable!("a frame that timed out returns before its timings")
             }
@@ -532,10 +533,10 @@ impl App {
             if self.measure_resize && self.resize_run.is_none() && !self.shell.has_loading_view() {
                 self.resize_run = Some(ResizeRun::new(Instant::now()));
             }
-            if (2..TRANSITION_FRAMES).contains(&self.frames_presented)
-                || self.shell.has_redraw_request()
-            {
-                self.request_redraw();
+            if (2..TRANSITION_FRAMES).contains(&self.frames_presented) {
+                self.request_immediate_redraw();
+            } else if self.shell.has_redraw_request() {
+                self.request_arrival_redraw();
             }
             if self.frames_presented == TRANSITION_FRAMES {
                 self.set_transitions_disabled(false);
@@ -580,7 +581,7 @@ impl App {
             ElementState::Released => self.shell.apply_key_release(event),
         };
         if changed {
-            self.request_redraw();
+            self.request_input_redraw();
         }
     }
 
@@ -594,7 +595,8 @@ impl App {
             .shell
             .apply_mouse_button(button, is_pressed, now, size.width, size.height)
         {
-            self.request_input_frame(if is_pressed { "press" } else { "release" }, now);
+            self.record_waiting_input(if is_pressed { "press" } else { "release" }, now);
+            self.request_input_redraw();
         }
     }
 
@@ -652,7 +654,7 @@ impl App {
             None => self.shell.record_pointer_left(),
         };
         self.shell.open_dropped_file(path, size.width, size.height);
-        self.request_redraw();
+        self.request_input_redraw();
     }
 
     // Returns when a title that waits for `TITLE_INTERVAL` goes to the window, and the title of the latest frame wins
@@ -677,11 +679,6 @@ impl App {
         self.window.as_ref().map(|window| window.inner_size())
     }
 
-    fn calculate_refresh_period(&self) -> Duration {
-        let monitor = (self.window.as_ref()).and_then(|window| window.current_monitor());
-        read_refresh_period(monitor.as_ref())
-    }
-
     fn set_transitions_disabled(&self, disabled: bool) {
         if let Some(window) = &self.window
             && let Ok(handle) = window.window_handle()
@@ -690,9 +687,49 @@ impl App {
         }
     }
 
+    // A redraw of a pointer move, a wheel step, a timer or an animation waits for the vertical blank while the last present
+    // is younger than one period, so a stream of them presents once per refresh
+    fn request_redraw(&mut self) {
+        if !self.is_pacing() || self.pacer.request_paced(Instant::now()) {
+            self.enqueue_window_redraw();
+        }
+    }
+
+    fn request_immediate_redraw(&mut self) {
+        self.pacer.request_immediate();
+        self.enqueue_window_redraw();
+    }
+
+    // A press, a release, a key, an IME change or a dropped file draws at once, and so does the job of a guest that
+    // answers it
+    fn request_input_redraw(&mut self) {
+        self.shell.mark_immediate_input();
+        self.request_immediate_redraw();
+    }
+
+    fn request_arrival_redraw(&mut self) {
+        if self.shell.has_immediate_arrival() {
+            self.request_immediate_redraw();
+        } else {
+            self.request_redraw();
+        }
+    }
+
+    fn release_paced_redraw(&mut self, now: Instant) {
+        if self.pacer.release_redraw(now) {
+            self.enqueue_window_redraw();
+        }
+    }
+
+    fn is_pacing(&self) -> bool {
+        PACES_REDRAW
+            && self.present_mode_is_automatic
+            && (self.renderer.as_ref()).is_some_and(|renderer| !renderer.has_fifo_swapchain())
+    }
+
     // @INVARIANT A redraw asked for and not drawn within STALL_TIME stalls the window, and only a request while the window
     // shows and runs starts that wait, so a run of requests never pushes it back and a hidden window never stalls
-    fn request_redraw(&mut self) {
+    fn enqueue_window_redraw(&mut self) {
         if let Some(window) = &self.window {
             window.request_redraw();
             if !self.is_minimized && !self.is_stalled {
@@ -756,9 +793,13 @@ impl App {
     }
 
     fn request_input_frame(&mut self, kind: &'static str, arrived: Instant) {
+        self.record_waiting_input(kind, arrived);
+        self.request_redraw();
+    }
+
+    fn record_waiting_input(&mut self, kind: &'static str, arrived: Instant) {
         self.waiting_input
             .get_or_insert(WaitingInput { kind, arrived });
-        self.request_redraw();
     }
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, message: String) {
@@ -927,12 +968,12 @@ mod tests {
     fn the_first_input_waits_until_a_frame_takes_it() {
         let mut app = build_app();
         let arrived = Instant::now();
-        app.request_input_frame("move", arrived);
-        app.request_input_frame("press", arrived + Duration::from_millis(3));
+        app.record_waiting_input("move", arrived);
+        app.record_waiting_input("press", arrived + Duration::from_millis(3));
         let taken = app.waiting_input.take().expect("an input waits");
         assert_eq!((taken.kind, taken.arrived), ("move", arrived));
         assert!(app.waiting_input.take().is_none());
-        app.request_input_frame("wheel", arrived + Duration::from_millis(5));
+        app.record_waiting_input("wheel", arrived + Duration::from_millis(5));
         assert_eq!(app.waiting_input.map(|input| input.kind), Some("wheel"));
     }
 

@@ -3327,6 +3327,41 @@ fn a_click_and_a_hover_on_a_view_whose_job_is_out_reach_its_next_job_once() {
     assert!(shell.get_view(0).is_in_flight());
 }
 
+// Catches a job that answers an input of the user and comes back past the deadline but waits for the vertical blank,
+// a pane that draws past the vertical blank for every job after one click, and a mark that no job of its frame took
+// and that a later job of an animation inherits.
+#[test]
+fn the_job_out_at_an_input_and_the_job_after_it_come_back_at_once_and_a_mark_no_job_took_expires() {
+    let files = GuestFiles::write("immediate_arrival", 1);
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.fonts = HostFonts::with_empty_system();
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let send_late_job = |shell: &mut Shell, buffers: &mut FrameBuffers| {
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        buffers.draw_past_deadline(shell);
+        assert!(shell.get_view(0).is_in_flight());
+        assert!(wait_for_arrivals(shell));
+        shell.has_immediate_arrival()
+    };
+
+    assert!(!send_late_job(&mut shell, &mut buffers));
+    shell.get_view_mut(0).input.pending_click = Some(0);
+    buffers.draw_past_deadline(&mut shell);
+    shell.mark_immediate_input();
+    assert!(wait_for_arrivals(&mut shell));
+    assert!(shell.has_immediate_arrival());
+    assert!(send_late_job(&mut shell, &mut buffers));
+    assert!(!send_late_job(&mut shell, &mut buffers));
+
+    buffers.draw(&mut shell);
+    assert!(!shell.get_view(0).is_in_flight());
+    shell.mark_immediate_input();
+    buffers.draw(&mut shell);
+    assert!(!send_late_job(&mut shell, &mut buffers));
+}
+
 // Catches a job that a wait for another pane adopts on the spot, after its frame decided what to send, which leaves the click that waited for it without a frame until the next event.
 #[test]
 fn a_job_that_comes_back_inside_the_wait_of_another_pane_sends_its_waiting_click_next_frame() {
@@ -5670,7 +5705,7 @@ fn click_at(shell: &mut Shell, buffers: &mut FrameBuffers, x: i32, y: i32) {
 
 fn wait_for_arrivals(shell: &mut Shell) -> bool {
     while shell.workers.has_jobs_in_flight() {
-        if shell.apply_loads(1280, 800) {
+        if shell.exchange_worker_jobs() {
             return true;
         }
         thread::yield_now();

@@ -357,7 +357,7 @@ impl Shell {
     }
 
     pub fn apply_loads(&mut self, window_w: u32, window_h: u32) -> bool {
-        let mut applied = self.exchange_worker_jobs();
+        let mut applied = false;
         while let Ok(result) = self.loads.try_recv() {
             for tab_index in 0..self.tabs.len() {
                 let views = &mut self.tabs[tab_index].views;
@@ -386,6 +386,28 @@ impl Shell {
         }
         self.sync_visibility();
         applied
+    }
+
+    /// Takes the jobs the workers finished and sends the hidden frames that are due, and returns whether the window shows
+    /// a change, a job of a View on screen, a title of a hidden tab or a new offset of the local time.
+    pub fn exchange_worker_jobs(&mut self) -> bool {
+        let mut has_shown_change = false;
+        while let Some(job) = self.workers.try_receive_job() {
+            has_shown_change |= self.deliver_job(job);
+        }
+        let has_new_offset = self.dispatch_hidden_renders();
+        has_shown_change || (has_new_offset && !self.is_window_hidden)
+    }
+
+    /// Marks every View of the active tab after an input of the user, so the job that answers it draws at once.
+    pub fn mark_immediate_input(&mut self) {
+        for view in &mut self.get_tab_mut().views {
+            view.mark_immediate_input();
+        }
+    }
+
+    pub fn has_immediate_arrival(&self) -> bool {
+        self.get_tab().views.iter().any(View::has_immediate_arrival)
     }
 
     pub fn has_loading_view(&self) -> bool {
@@ -600,6 +622,9 @@ impl Shell {
         timings.atlas_slot_bytes = slot.atlas_dynamic.len();
         self.shown_cursor =
             self.pick_cursor_icon(is_view_hot_pressable || shell_solved.is_hot_pressable);
+        for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
+            view.expire_immediate_input();
+        }
         ShellFrame {
             primitive_count: total_primitives,
             exit_requested: false,
@@ -1336,17 +1361,6 @@ impl Shell {
         if self.get_view(index).is_in_flight() {
             self.wait_for_view_jobs(array::from_fn(|other| other == index), false);
         }
-    }
-
-    // Takes the jobs the workers finished and sends the hidden frames that are due, and returns whether the window shows a
-    // change, a job of a View on screen, a title of a hidden tab or a new offset of the local time
-    fn exchange_worker_jobs(&mut self) -> bool {
-        let mut has_shown_change = false;
-        while let Some(job) = self.workers.try_receive_job() {
-            has_shown_change |= self.deliver_job(job);
-        }
-        let has_new_offset = self.dispatch_hidden_renders();
-        has_shown_change || (has_new_offset && !self.is_window_hidden)
     }
 
     // @INVARIANT An arrival only stores the job of a View on screen, because a swap at that point clears the solve and the

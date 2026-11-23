@@ -176,33 +176,36 @@ pub enum BarReveal {
 
 #[rustfmt::skip]
 pub struct View {
-    pub input          : InputState,
-    pub bar_reveal     : BarReveal,
-    source             : ViewSource,
-    solver             : LayoutSolver,
-    state              : ViewState,
-    has_unsolved_frame : bool,
-    slow_jobs          : u8,
-    avg_job_us         : f64,
-    content_h          : i32,
-    view_h             : i32,
-    solved_hot_index   : Option<u32>,
-    solve_cache        : SolveCache,
-    input_bytes        : Vec<u8>,
-    focus_ring_index   : Option<usize>,
-    watches            : Vec<WatchEntry>,
-    sent_watches       : Vec<WatchEntry>,
-    has_unsent_watch   : bool,
-    sent_viewport      : [u16; 2],
-    sent_scale         : u16,
-    wake_at_us         : u64,
-    has_due_wake       : bool,
-    is_hidden          : bool,
+    pub input           : InputState,
+    pub bar_reveal      : BarReveal,
+    source              : ViewSource,
+    solver              : LayoutSolver,
+    state               : ViewState,
+    has_unsolved_frame  : bool,
+    slow_jobs           : u8,
+    avg_job_us          : f64,
+    content_h           : i32,
+    view_h              : i32,
+    solved_hot_index    : Option<u32>,
+    solve_cache         : SolveCache,
+    input_bytes         : Vec<u8>,
+    focus_ring_index    : Option<usize>,
+    watches             : Vec<WatchEntry>,
+    sent_watches        : Vec<WatchEntry>,
+    has_unsent_watch    : bool,
+    sent_viewport       : [u16; 2],
+    sent_scale          : u16,
+    wake_at_us          : u64,
+    has_due_wake        : bool,
+    is_hidden           : bool,
     /// Whether the last frame the guest received carried `FRAME_INPUT_HIDDEN`.
-    guest_sees_hidden  : bool,
-    last_hidden_run_us : u64,
+    guest_sees_hidden   : bool,
+    last_hidden_run_us  : u64,
     /// The zoom the user gave this pane in percent, or `None` while it follows the default zoom of the settings.
-    zoom_pct           : Option<u16>,
+    zoom_pct            : Option<u16>,
+    /// Whether a press, a key or another input of the user came since the last job, so the job that answers it draws at
+    /// once when it comes back past the deadline.
+    has_immediate_input : bool,
 }
 
 impl View {
@@ -453,6 +456,27 @@ impl View {
                 ..
             })
         )
+    }
+
+    pub fn mark_immediate_input(&mut self) {
+        self.has_immediate_input = true;
+    }
+
+    /// Whether the job that came back draws at once, because it opens the guest or answers an input of the user, or because
+    /// it was out when that input came.
+    pub fn has_immediate_arrival(&self) -> bool {
+        match self.get_instance_state() {
+            Some(InstanceState::InFlight {
+                returned: Some(job),
+                ..
+            }) => job.is_immediate || self.has_immediate_input,
+            _ => false,
+        }
+    }
+
+    /// Drops the mark of an input that no job took, so a later job of an animation never draws past the vertical blank.
+    pub fn expire_immediate_input(&mut self) {
+        self.has_immediate_input &= self.is_in_flight();
     }
 
     pub fn has_returned_job(&self) -> bool {
@@ -835,6 +859,7 @@ impl View {
         self.sent_viewport = [context.viewport_w, context.viewport_h];
         self.sent_scale = context.scale_permille;
         let mut job = guest.lend_job(context, is_opening, false);
+        job.is_immediate = mem::take(&mut self.has_immediate_input) || is_opening;
         let budget = job.instance.calculate_input_budget();
         let arena_end = job.instance.calculate_arena_end();
         let max_inserted = calculate_max_inserted(budget, self.watches.len());
@@ -1499,6 +1524,7 @@ impl View {
             guest_sees_hidden: false,
             last_hidden_run_us: 0,
             zoom_pct: None,
+            has_immediate_input: false,
         }
     }
 
@@ -1855,6 +1881,7 @@ impl Guest {
             pass0_us: 0.0,
             cost_us: 0.0,
             is_hidden,
+            is_immediate: false,
             hidden_title: String::new(),
             wake_at_us: 0,
         }
@@ -1874,6 +1901,7 @@ pub struct RenderJob {
     pass0_us     : f64,
     cost_us      : f64,
     is_hidden    : bool,
+    is_immediate : bool,
     hidden_title : String,
     wake_at_us   : u64,
 }

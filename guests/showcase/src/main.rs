@@ -290,6 +290,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
             if is_shown(section, CANVAS_SECTION) {
                 write_section(ui, CANVAS_SECTION, |ui| {
                     write_canvas(ui, frame, app);
+                    write_picture(ui);
                 });
             }
             if is_shown(section, SCROLL_SECTION) {
@@ -506,7 +507,6 @@ fn write_masonry(ui: &mut Ui) {
                 }
             });
         }
-        write_picture(ui);
     });
 }
 
@@ -565,7 +565,7 @@ fn write_sample(ui: &mut Ui, app: &App) {
 
 fn write_picture(ui: &mut Ui) {
     let panel = ui.style_panel().col().pad(12).gap(8);
-    ui.container(panel.w(CARD_WIDTH).expand_w(), |ui| {
+    ui.container(panel, |ui| {
         let title = Style::new();
         ui.text(title, "Picture");
         let picture = Style::new()

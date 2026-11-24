@@ -451,9 +451,10 @@ pub const WATCH_NONE: u32 = 0;
 /// Hands the guest the `WatchEntry` of the element in every frame, and runs `render()` when its `w`, `h`, `dev_inner_w`,
 /// `dev_inner_h` or `WATCH_FLAG_VISIBLE` changes or the element first gets one. The id of the element is unique in the
 /// frame and neither 0 nor `DISABLED_ID`.
-pub const WATCH_BOX_AND_VIS: u32 = 1;
-/// Like `WATCH_BOX_AND_VIS`, and also runs `render()` when the scroll, the content size, the anchor or `rendered_h` changes.
-pub const WATCH_ALL_WITH_SCROLL: u32 = 2;
+pub const WATCH_SIZE_AND_VISIBILITY: u32 = 1;
+/// Like `WATCH_SIZE_AND_VISIBILITY`, and also runs `render()` when the scroll, the content size, the anchor or `rendered_h`
+/// changes.
+pub const WATCH_SCROLL: u32 = 2;
 pub const LEAF_KIND_SHIFT: u32 = 24;
 pub const LEAF_KIND_MASK: u32 = 3 << LEAF_KIND_SHIFT;
 pub const LEAF_BOX: u32 = 0;

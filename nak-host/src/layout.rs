@@ -42,8 +42,8 @@ use nak_abi::{
     MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_WATCH_ENTRIES,
     PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
     PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK,
-    ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_ALL_WITH_SCROLL, WATCH_FLAG_VISIBLE,
-    WATCH_MASK, WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
+    ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_FLAG_VISIBLE, WATCH_MASK,
+    WATCH_SCROLL, WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
     is_forbidden_metadata_char,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
@@ -98,7 +98,7 @@ static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
     element_bytes(
         CONTAINER_WRAP_STACK
             | BASELINE_CROSS
-            | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT
+            | WATCH_SCROLL << WATCH_SHIFT
             | LEAF_PIXELS << LEAF_KIND_SHIFT,
         0,
         MAX_ROLE,
@@ -2551,7 +2551,7 @@ impl LayoutSolver {
             return true;
         };
         let watch = (self.frame.elements()[index].layout_flags & WATCH_MASK) >> WATCH_SHIFT;
-        if watch == WATCH_ALL_WITH_SCROLL {
+        if watch == WATCH_SCROLL {
             let unmoved = |entry: &WatchEntry| WatchEntry {
                 x: 0,
                 y: 0,

@@ -21,7 +21,8 @@ use nak_abi::{
     CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
     FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, ICON_PLUS,
     MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_LINK,
-    ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE, WATCH_BOX_AND_VIS, WATCH_NONE,
+    ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE, WATCH_NONE,
+    WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_ui::{
     BUTTON_HEIGHT, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint,
@@ -1607,28 +1608,24 @@ fn pass0_lists_the_watched_elements_and_refuses_one_the_host_cannot_find_by_its_
     };
     let root = UiElement {
         parent_idx: u32::MAX,
-        ..watched(ROW, WATCH_BOX_AND_VIS)
+        ..watched(ROW, WATCH_SIZE_AND_VISIBILITY)
     };
-    let elements = [
-        root,
-        watched(0, WATCH_NONE),
-        watched(CARD, WATCH_ALL_WITH_SCROLL),
-    ];
+    let elements = [root, watched(0, WATCH_NONE), watched(CARD, WATCH_SCROLL)];
     arena.capture(&mut solver, &elements, 0).unwrap();
     assert_eq!(solver.frame.watched, [0, 2]);
     let invalid = |index, reason| LayoutError::InvalidWatch { index, reason };
     let refused = [
         (
             "the disabled id",
-            vec![root, watched(DISABLED_ID, WATCH_BOX_AND_VIS)],
+            vec![root, watched(DISABLED_ID, WATCH_SIZE_AND_VISIBILITY)],
             invalid(1, IdRefusal::Disabled),
         ),
         (
             "one id twice",
             vec![
                 root,
-                watched(CARD, WATCH_BOX_AND_VIS),
-                watched(CARD, WATCH_ALL_WITH_SCROLL),
+                watched(CARD, WATCH_SIZE_AND_VISIBILITY),
+                watched(CARD, WATCH_SCROLL),
             ],
             invalid(2, IdRefusal::Repeated),
         ),
@@ -1639,7 +1636,9 @@ fn pass0_lists_the_watched_elements_and_refuses_one_the_host_cannot_find_by_its_
         assert!(!solver.has_watches(), "{name}");
     }
     let mut crowded: Vec<UiElement> = iter::once(root)
-        .chain((0..MAX_WATCH_ENTRIES).map(|k| watched(item_id("cell", k), WATCH_BOX_AND_VIS)))
+        .chain(
+            (0..MAX_WATCH_ENTRIES).map(|k| watched(item_id("cell", k), WATCH_SIZE_AND_VISIBILITY)),
+        )
         .collect();
     let crowded_end = crowded.len() - 1;
     assert_eq!(
@@ -1718,14 +1717,14 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
     let root = UiElement {
         id: ROW,
         parent_idx: u32::MAX,
-        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y | WATCH_SCROLL << WATCH_SHIFT,
         padding: [10, 20, 30, 40],
         ..Default::default()
     };
     let card = UiElement {
         id: CARD,
         parent_idx: 0,
-        layout_flags: WATCH_BOX_AND_VIS << WATCH_SHIFT,
+        layout_flags: WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
         width: 100,
         height: 50,
         padding: [1, 2, 3, 4],
@@ -1836,7 +1835,7 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
         layout_flags: CONTAINER_COL
             | LAYOUT_SCROLL_Y
             | layout_flags
-            | WATCH_BOX_AND_VIS << WATCH_SHIFT,
+            | WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
         width,
         height,
         padding: [10, 20, 30, 40],
@@ -1905,7 +1904,7 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
     }
 
     let x_page = UiElement {
-        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_X | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_X | WATCH_SCROLL << WATCH_SHIFT,
         ..watched_root(0, 0, 0)
     };
     let wide_rect = ClipRect::from_viewport(0, 0, 1000, 600);
@@ -1920,9 +1919,7 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
         (
             "a page at its end in a taller View",
             UiElement {
-                layout_flags: CONTAINER_COL
-                    | LAYOUT_SCROLL_Y
-                    | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+                layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y | WATCH_SCROLL << WATCH_SHIFT,
                 ..watched_root(0, 0, 0)
             },
             solved_rect,
@@ -1932,9 +1929,7 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
         (
             "a page of fixed height at its end in a wider View",
             UiElement {
-                layout_flags: CONTAINER_COL
-                    | LAYOUT_SCROLL_Y
-                    | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+                layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y | WATCH_SCROLL << WATCH_SHIFT,
                 ..watched_root(0, 0, 400)
             },
             solved_rect,
@@ -1947,7 +1942,7 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
                 layout_flags: CONTAINER_COL
                     | LAYOUT_SCROLL_X
                     | LAYOUT_SCROLL_Y
-                    | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+                    | WATCH_SCROLL << WATCH_SHIFT,
                 ..watched_root(0, 0, 0)
             },
             solved_rect,
@@ -6651,7 +6646,7 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
     let card = UiElement {
         id: CARD,
         parent_idx: 0,
-        layout_flags: WATCH_BOX_AND_VIS << WATCH_SHIFT,
+        layout_flags: WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
         width: 21,
         height: 21,
         ..UiElement::default()
@@ -6661,7 +6656,11 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
     let from_whole_px = |scales: Vec<u16>| scales.into_iter().filter(|&scale| scale >= 1000);
     for scale_permille in from_whole_px(collect_zoom_scales(&[])) {
         arena
-            .capture(&mut solver, &[watched_root(WATCH_BOX_AND_VIS, 0), card], 0)
+            .capture(
+                &mut solver,
+                &[watched_root(WATCH_SIZE_AND_VISIBILITY, 0), card],
+                0,
+            )
             .unwrap();
         solver.set_scale(scale_permille);
         solve_at(&mut solver, 400, 0);
@@ -6677,7 +6676,7 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
     for scale_permille in collect_zoom_scales(&[1083, 1333, 2750]) {
         solver.set_scale(scale_permille);
         for content_h in [1, 21, 333, 1001] {
-            let scrolled = [watched_root(WATCH_ALL_WITH_SCROLL, 3), filler(content_h)];
+            let scrolled = [watched_root(WATCH_SCROLL, 3), filler(content_h)];
             arena.capture(&mut solver, &scrolled, 0).unwrap();
             for view_h in [7, 100, 301] {
                 let viewport = ClipRect::from_viewport(0, 0, 200, view_h);
@@ -6692,7 +6691,11 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
             }
         }
         arena
-            .capture(&mut solver, &[watched_root(WATCH_BOX_AND_VIS, 0)], 0)
+            .capture(
+                &mut solver,
+                &[watched_root(WATCH_SIZE_AND_VISIBILITY, 0)],
+                0,
+            )
             .unwrap();
         for device_w in 1..=300 {
             solve_view(&mut solver, ClipRect::from_viewport(0, 0, device_w, 50), 0);
@@ -6714,7 +6717,11 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
         }
     }
 
-    let page = [watched_root(WATCH_BOX_AND_VIS, 0), card, filler(400)];
+    let page = [
+        watched_root(WATCH_SIZE_AND_VISIBILITY, 0),
+        card,
+        filler(400),
+    ];
     arena.capture(&mut solver, &page, 0).unwrap();
     solver.set_scale(1250);
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 200, 300), 6);
@@ -6723,7 +6730,11 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
     assert_eq!([entries[1].dev_inner_w, entries[1].dev_inner_h], [26, 26]);
 
     arena
-        .capture(&mut solver, &[watched_root(WATCH_BOX_AND_VIS, 0)], 0)
+        .capture(
+            &mut solver,
+            &[watched_root(WATCH_SIZE_AND_VISIBILITY, 0)],
+            0,
+        )
         .unwrap();
     solver.set_scale(500);
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 0, 50), 0);
@@ -6738,7 +6749,7 @@ fn a_resize_at_a_scale_gives_the_watched_root_the_content_height_its_solve_gives
     let root = UiElement {
         id: ROW,
         parent_idx: u32::MAX,
-        layout_flags: CONTAINER_COL | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+        layout_flags: CONTAINER_COL | WATCH_SCROLL << WATCH_SHIFT,
         padding: [3; 4],
         ..UiElement::default()
     };
@@ -6788,14 +6799,14 @@ fn a_change_of_scale_gives_the_watched_root_the_entry_its_solve_gives() {
     let watched_root = |width: u16, height: u16| UiElement {
         id: ROW,
         parent_idx: u32::MAX,
-        layout_flags: CONTAINER_COL | WATCH_BOX_AND_VIS << WATCH_SHIFT,
+        layout_flags: CONTAINER_COL | WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
         width,
         height,
         padding: [16; 4],
         ..UiElement::default()
     };
     let scrolled_root = UiElement {
-        layout_flags: CONTAINER_COL | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+        layout_flags: CONTAINER_COL | WATCH_SCROLL << WATCH_SHIFT,
         ..watched_root(0, 0)
     };
     let child = |height: u16| UiElement {
@@ -8495,10 +8506,10 @@ fn a_watched_list_reports_its_content_and_scroll_and_an_element_in_it_follows_bo
     let mut solver = LayoutSolver::new();
     let list_flags = LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y;
     let mut elements = build_list_frame(20, true, LAYOUT_SCROLL_Y, list_flags);
-    elements[2].layout_flags |= WATCH_ALL_WITH_SCROLL << WATCH_SHIFT;
+    elements[2].layout_flags |= WATCH_SCROLL << WATCH_SHIFT;
     elements[3 + 10] = UiElement {
         id: ROW,
-        layout_flags: WATCH_BOX_AND_VIS << WATCH_SHIFT,
+        layout_flags: WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
         ..elements[3 + 10]
     };
     arena.capture(&mut solver, &elements, 0).unwrap();
@@ -8784,7 +8795,7 @@ fn a_root_that_scrolls_only_on_x_has_its_box_as_its_vertical_content() {
     let root = UiElement {
         id: ROW,
         parent_idx: u32::MAX,
-        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_X | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_X | WATCH_SCROLL << WATCH_SHIFT,
         ..UiElement::default()
     };
     let child = UiElement {

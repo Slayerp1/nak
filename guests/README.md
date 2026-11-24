@@ -284,7 +284,7 @@ To size a canvas dynamically to its laid-out box (as in [`showcase`](showcase/sr
 ```rust
 let [w, h] = find_watch(frame, CANVAS)
     .map_or([1, 1], |entry| [entry.dev_inner_w.clamp(1, WIDTH as u16), entry.dev_inner_h.clamp(1, HEIGHT as u16)]);
-let canvas = Style::new().id(CANVAS).watch().expand_w().h(64).max_w(MAX_W);
+let canvas = Style::new().id(CANVAS).watch_size_and_visibility().expand_w().h(64).max_w(MAX_W);
 ui.pixels(canvas, &app.pixels[..usize::from(w) * usize::from(h)], w, h);
 ```
 

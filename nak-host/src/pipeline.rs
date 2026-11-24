@@ -60,7 +60,7 @@ use nak_abi::{
     PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PRIM_KIND_BOX,
     PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, PRIM_KIND_SHADOW, SectionLayout,
     TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, TextSplice,
-    UiElement, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, WireRequest, WireResponse,
+    UiElement, WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WireRequest, WireResponse,
     count_ext_record_words, parse_nak_envelope,
 };
 use nak_ui::{TextSpliceInput, U32_DIGITS};
@@ -1077,7 +1077,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         row(
             "watched element with no id",
             &[UiElement {
-                layout_flags: WATCH_BOX_AND_VIS << WATCH_SHIFT,
+                layout_flags: WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
                 ..root
             }],
             0,

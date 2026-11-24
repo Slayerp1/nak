@@ -83,7 +83,7 @@ use nak_abi::{
     MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
     PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG,
     ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement,
-    WATCH_ALL_WITH_SCROLL, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, count_ext_record_words,
+    WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_record_words,
     count_ext_words_before,
 };
 
@@ -1771,17 +1771,18 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Hands the guest the box of the element, read with `nak_sdk::find_watch`, as `WATCH_BOX_AND_VIS` says.
-    pub const fn watch(mut self) -> Self {
+    /// Hands the guest the box of the element in every frame, read with `nak_sdk::find_watch`, and runs `render()` when its size
+    /// or its visibility changes (`WATCH_SIZE_AND_VISIBILITY`).
+    pub const fn watch_size_and_visibility(mut self) -> Self {
         let flags = self.element.layout_flags & !WATCH_MASK;
-        self.element.layout_flags = flags | WATCH_BOX_AND_VIS << WATCH_SHIFT;
+        self.element.layout_flags = flags | WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT;
         self
     }
 
-    /// Like `watch`, with `WATCH_ALL_WITH_SCROLL`.
+    /// Like `watch_size_and_visibility`, with `WATCH_SCROLL`.
     pub const fn watch_scroll(mut self) -> Self {
         let flags = self.element.layout_flags & !WATCH_MASK;
-        self.element.layout_flags = flags | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT;
+        self.element.layout_flags = flags | WATCH_SCROLL << WATCH_SHIFT;
         self
     }
 

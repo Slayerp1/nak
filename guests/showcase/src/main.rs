@@ -258,7 +258,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let section = app.section;
     let root = Style::new().col().scroll_y().bg(ui.theme.bg);
     let root = if is_shown(section, CANVAS_SECTION) {
-        root.id(ROOT).watch()
+        root.id(ROOT).watch_size_and_visibility()
     } else {
         root
     };
@@ -602,7 +602,11 @@ fn write_canvas(ui: &mut Ui, frame: &Frame, app: &mut App) {
         ui.text(text, "Canvas");
         ui.text(text, ("View ", view_w, " x ", view_h));
         ui.text(text, (u32::from(w), " x ", u32::from(h), " device pixels"));
-        let canvas = Style::new().id(CANVAS).watch().expand_w().h(CANVAS_HEIGHT);
+        let canvas = Style::new()
+            .id(CANVAS)
+            .watch_size_and_visibility()
+            .expand_w()
+            .h(CANVAS_HEIGHT);
         let canvas = canvas.max_w(MAX_CANVAS_WIDTH);
         ui.pixels(canvas, &app.canvas[..usize::from(w) * usize::from(h)], w, h);
     });

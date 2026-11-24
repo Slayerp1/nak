@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="nak-host/assets/nak.svg" width="96" height="96" alt="NAK logo" />
+  <img src="nak-host/assets/nak-protocol.svg" width="122" height="48" align="middle" alt="nak:// protocol" />
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="nak-host/assets/nak.svg" width="96" height="96" align="middle" alt="NAK logo" />
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="nak-host/assets/nak-file.svg" width="76" height="76" align="middle" alt=".nak app file" />&emsp;&emsp;&emsp;
 </p>
 
 <h1 align="center">NAK</h1>

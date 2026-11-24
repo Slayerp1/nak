@@ -22,7 +22,7 @@ use nak_abi::{
     FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, ICON_PLUS,
     MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_LINK,
     ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE, WATCH_NONE,
-    WATCH_SIZE_AND_VISIBILITY,
+    WATCH_SIZE_AND_VISIBILITY, max_watch_entries,
 };
 use nak_ui::{
     BUTTON_HEIGHT, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint,
@@ -1670,7 +1670,8 @@ fn pass0_names_the_first_text_that_is_not_utf8_by_itself() {
 }
 
 // Catches a Pass 0 that lets through a watch no Host knows, a watched element the Host could not find by its id, two watched
-// elements with one id or more than `MAX_WATCH_ENTRIES` of them, and a list kept from an earlier frame.
+// elements with one id or more than the limit of the Frame Arena, an error that is not the first in element order, and a list
+// kept from an earlier frame.
 #[test]
 fn pass0_lists_the_watched_elements_and_refuses_one_the_host_cannot_find_by_its_id() {
     let mut arena = TestArena::new();
@@ -1704,16 +1705,45 @@ fn pass0_lists_the_watched_elements_and_refuses_one_the_host_cannot_find_by_its_
             ],
             invalid(2, IdRefusal::Repeated),
         ),
+        (
+            "one id three times",
+            vec![
+                root,
+                watched(CARD, WATCH_SIZE_AND_VISIBILITY),
+                watched(CARD, WATCH_SIZE_AND_VISIBILITY),
+                watched(CARD, WATCH_SIZE_AND_VISIBILITY),
+            ],
+            invalid(2, IdRefusal::Repeated),
+        ),
+        (
+            "a repeated id before the id 0",
+            vec![
+                root,
+                watched(CARD, WATCH_SIZE_AND_VISIBILITY),
+                watched(CARD, WATCH_SIZE_AND_VISIBILITY),
+                watched(0, WATCH_SIZE_AND_VISIBILITY),
+            ],
+            invalid(2, IdRefusal::Repeated),
+        ),
+        (
+            "the id 0 before a repeated id",
+            vec![
+                root,
+                watched(CARD, WATCH_SIZE_AND_VISIBILITY),
+                watched(0, WATCH_SIZE_AND_VISIBILITY),
+                watched(CARD, WATCH_SIZE_AND_VISIBILITY),
+            ],
+            invalid(2, IdRefusal::Zero),
+        ),
     ];
     for (name, elements, error) in refused {
         let result = arena.capture(&mut solver, &elements, 0);
         assert_eq!(result, Err(error), "{name}");
         assert!(!solver.has_watches(), "{name}");
     }
+    let limit = max_watch_entries(arena.layout.frame_arena_size);
     let mut crowded: Vec<UiElement> = iter::once(root)
-        .chain(
-            (0..MAX_WATCH_ENTRIES).map(|k| watched(item_id("cell", k), WATCH_SIZE_AND_VISIBILITY)),
-        )
+        .chain((0..limit).map(|k| watched(item_id("cell", k), WATCH_SIZE_AND_VISIBILITY)))
         .collect();
     let crowded_end = crowded.len() - 1;
     assert_eq!(
@@ -1722,7 +1752,7 @@ fn pass0_lists_the_watched_elements_and_refuses_one_the_host_cannot_find_by_its_
     );
     crowded.pop();
     arena.capture(&mut solver, &crowded, 0).unwrap();
-    assert_eq!(solver.frame.watched.len(), MAX_WATCH_ENTRIES as usize);
+    assert_eq!(solver.frame.watched.len(), limit as usize);
     let plain = UiElement {
         parent_idx: u32::MAX,
         ..Default::default()
@@ -1893,6 +1923,36 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
     solve(&mut solver, 0);
     assert!(solver.build_watch_entries(&sent, &mut entries));
     assert_eq!(entries[1].flags, WATCH_FLAG_VISIBLE);
+}
+
+// Catches a lookup of the last entries that breaks past 32 watched elements, so a quiet frame wakes the guest or a new size
+// does not.
+#[test]
+fn a_frame_with_more_than_32_watches_finds_the_last_entry_of_each_by_its_id() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..Default::default()
+    };
+    let cell = |k: u32| UiElement {
+        id: item_id("cell", k),
+        parent_idx: 0,
+        layout_flags: WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
+        width: 100,
+        height: 10,
+        ..Default::default()
+    };
+    let elements: Vec<UiElement> = iter::once(root).chain((0..40).map(cell)).collect();
+    arena.capture(&mut solver, &elements, 0).unwrap();
+    solve_at(&mut solver, 800, 0);
+    let mut entries = Vec::new();
+    assert!(solver.build_watch_entries(&[], &mut entries));
+    let mut sent = entries.clone();
+    sent.reverse();
+    assert!(!solver.build_watch_entries(&sent, &mut entries));
+    sent[5].h += 1;
+    assert!(solver.build_watch_entries(&sent, &mut entries));
 }
 
 // Catches a watched root whose entry before a solve differs from the one the solve gives it, so a guest renders twice for one

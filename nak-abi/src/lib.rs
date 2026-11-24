@@ -126,7 +126,11 @@ pub const MAX_HOST_INPUT_DIVISOR: u32 = 4;
 pub const HOST_INPUT_ALIGN: u32 = 8;
 /// The `FrameContext::scale_permille` of a display at 100 %, one device pixel per logical pixel.
 pub const DEFAULT_SCALE_PERMILLE: u16 = 1000;
-pub const MAX_WATCH_ENTRIES: u32 = 32;
+/// The most elements a frame watches in a Frame Arena of `frame_arena_size` bytes, so their entries take at most half of the
+/// input region. An arena of one OS page watches 32 elements, and the 16 MB of the largest arena 32,768.
+pub const fn max_watch_entries(frame_arena_size: u32) -> u32 {
+    frame_arena_size / (MAX_HOST_INPUT_DIVISOR * 2 * size_of::<WatchEntry>() as u32)
+}
 /// Set while a part of the box is inside the View after the clips of its ancestors.
 pub const WATCH_FLAG_VISIBLE: u32 = 1 << 0;
 
@@ -1344,7 +1348,7 @@ pub struct FrameContext {
     pub cqe_count          : u32,
     /// The guest address of the `WatchEntry` array in the input region, in the order of the elements.
     pub watch_offset       : u32,
-    /// The entries at `watch_offset`, at most `MAX_WATCH_ENTRIES`, and 0 in the first frame.
+    /// The entries at `watch_offset`, at most `max_watch_entries(frame_arena_size)`, and 0 in the first frame.
     pub watch_count        : u32,
     /// Milliseconds since 1970-01-01 UTC when the Host built this frame. It can go back when the clock of the computer is set.
     pub wall_clock_ms      : u64,
@@ -1793,10 +1797,7 @@ const _: () = {
     assert!(offset_of!(WatchEntry, rendered_h) == 52);
     assert!(offset_of!(WatchEntry, dev_inner_w) == 56 && offset_of!(WatchEntry, dev_inner_h) == 58);
     assert!(offset_of!(WatchEntry, flags) == 60);
-    assert!(
-        MAX_WATCH_ENTRIES * (size_of::<WatchEntry>() as u32) * 2
-            <= OS_PAGE_SIZE / MAX_HOST_INPUT_DIVISOR
-    );
+    assert!(max_watch_entries(OS_PAGE_SIZE) == 32);
     assert!(size_of::<InputEvent>() == 32 && align_of::<InputEvent>() == 4);
     assert!(size_of::<KeyEvent>() == 28 && size_of::<TextCommittedEvent>() == 28);
     assert!(size_of::<PointerEvent>() == 28 && size_of::<WheelEvent>() == 28);

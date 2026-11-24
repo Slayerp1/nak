@@ -539,6 +539,10 @@ impl<'a> GuestArena<'a> {
         unsafe { visit_elements(self, first, count, check, out, visitor) }
     }
 
+    pub fn frame_arena_size(&self) -> u32 {
+        self.layout.frame_arena_size
+    }
+
     /// The bytes at the top of the Frame Arena that Pass 0 reads, the `frame_bytes_used` of the guest and the input region of the
     /// Host, summed in `u64` and cut to the Frame Arena.
     pub fn calculate_readable_tail(&self, frame_bytes_used: u32) -> u32 {

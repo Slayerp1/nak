@@ -40,12 +40,12 @@ use nak_abi::{
     LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
     LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
     MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL,
-    MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_VIRTUAL_PX,
-    MAX_WATCH_ENTRIES, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
-    PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON,
-    ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
-    WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WatchEntry, count_ext_record_words,
-    count_ext_words_before, is_forbidden_metadata_char,
+    MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_VIRTUAL_PX, PLACEMENT_MASK,
+    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH,
+    ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SCROLL,
+    WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
+    is_forbidden_metadata_char, max_watch_entries,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
 use scroll::OpenScroll;
@@ -62,6 +62,7 @@ pub(crate) const PIXELS_LEAF: u32 = LEAF_PIXELS << LEAF_KIND_SHIFT;
 /// The bits of `font_size` that pick the face of a text, which the glyphs and the metrics of a size are kept by.
 pub(crate) const FONT_FACE_BITS: u16 = FONT_BOLD | FONT_ITALIC | FONT_MONO;
 const FONT_DECORATION_BITS: u16 = FONT_UNDERLINE | FONT_STRIKETHROUGH;
+const LINEAR_SENT_WATCHES: usize = 32;
 const BASELINE_CROSS: u32 = ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
 // The bits of `layout_flags` this Host does not lay out yet, and the bits of the Host
 const UNSUPPORTED_LAYOUT_BITS: u32 =
@@ -503,7 +504,7 @@ impl fmt::Display for LayoutError {
                 ),
                 IdRefusal::TooMany => write!(
                     f,
-                    "element {index} watches its box past the limit of {MAX_WATCH_ENTRIES} watched elements"
+                    "element {index} watches its box past the limit of watched elements, frame_arena_size / 512"
                 ),
             },
             Self::InvalidScroll { index, reason } => match reason {
@@ -1002,7 +1003,7 @@ impl CapturedFrame {
                 }
                 self.watched.clear();
                 if largest[WATCH_BYTE] != 0 {
-                    self.collect_watched()?;
+                    self.collect_watched(max_watch_entries(arena.frame_arena_size()) as usize)?;
                 }
                 if !self.scroll_containers.is_empty() {
                     self.check_scroll_ids()?;
@@ -1052,31 +1053,44 @@ impl CapturedFrame {
     }
 
     // @PERF Stays cold and out of line, so a frame with no `WATCH` pays one test of the largest watch the check gathered
+    // @INVARIANT The error is the first one in element order, as a walk that checked each element against the ones before
+    // it would give
     #[cold]
     #[inline(never)]
-    fn collect_watched(&mut self) -> Result<(), LayoutError> {
+    fn collect_watched(&mut self, limit: usize) -> Result<(), LayoutError> {
         let elements: &[UiElement] = bytemuck::cast_slice(&self.elements);
+        let mut refused = None;
         for (index, elem) in elements.iter().enumerate() {
             if (elem.layout_flags & WATCH_MASK) == 0 {
                 continue;
             }
-            let is_taken =
-                (self.watched.iter()).any(|&other| elements[other as usize].id == elem.id);
-            let reason = if elem.id == 0 {
-                IdRefusal::Zero
-            } else if elem.id == DISABLED_ID {
-                IdRefusal::Disabled
-            } else if is_taken {
-                IdRefusal::Repeated
-            } else if self.watched.len() == MAX_WATCH_ENTRIES as usize {
-                IdRefusal::TooMany
-            } else {
-                self.watched.push(index as u32);
-                continue;
+            refused = match elem.id {
+                0 => Some((index, IdRefusal::Zero)),
+                DISABLED_ID => Some((index, IdRefusal::Disabled)),
+                _ if self.watched.len() == limit => Some((index, IdRefusal::TooMany)),
+                _ => None,
             };
-            return Err(LayoutError::InvalidWatch { index, reason });
+            if refused.is_some() {
+                break;
+            }
+            self.watched.push(index as u32);
         }
-        Ok(())
+        let watched = &mut self.watched;
+        watched.sort_unstable_by_key(|&index| (elements[index as usize].id, index));
+        let repeated = (watched.windows(2))
+            .filter(|pair| elements[pair[0] as usize].id == elements[pair[1] as usize].id)
+            .map(|pair| pair[1] as usize)
+            .min();
+        watched.sort_unstable();
+        let refused = match (repeated, refused) {
+            (Some(index), Some((other, _))) if index < other => Some((index, IdRefusal::Repeated)),
+            (Some(index), None) => Some((index, IdRefusal::Repeated)),
+            (_, refused) => refused,
+        };
+        match refused {
+            Some((index, reason)) => Err(LayoutError::InvalidWatch { index, reason }),
+            None => Ok(()),
+        }
     }
 
     fn collect_cq_nodes(&mut self) {
@@ -1415,10 +1429,21 @@ impl LayoutSolver {
         let Some(placed) = self.place_key else {
             return false;
         };
+        let mut by_id = Vec::new();
+        if sent.len() > LINEAR_SENT_WATCHES {
+            by_id.extend(sent.iter().enumerate().map(|(at, last)| (last.id, at)));
+            by_id.sort_unstable();
+        }
         let mut wakes = false;
         for &index in &self.frame.watched {
             let entry = self.build_watch_entry(index as usize, placed);
-            wakes |= self.is_waking_change(index as usize, &entry, sent);
+            let last = if by_id.is_empty() {
+                sent.iter().find(|last| last.id == entry.id)
+            } else {
+                let at = by_id.binary_search_by_key(&entry.id, |&(id, _)| id).ok();
+                at.map(|at| &sent[by_id[at].1])
+            };
+            wakes |= self.is_waking_change(index as usize, &entry, last);
             out.push(entry);
         }
         wakes
@@ -1540,7 +1565,8 @@ impl LayoutSolver {
             flags: calculate_watch_flags(clip),
             ..*entry
         };
-        self.is_waking_change(0, entry, sent)
+        let last = sent.iter().find(|last| last.id == entry.id);
+        self.is_waking_change(0, entry, last)
     }
 
     /// The composition of the IME for the text input with focus, drawn by the next `solve` and gone after it.
@@ -2618,8 +2644,13 @@ impl LayoutSolver {
         at == ancestor
     }
 
-    fn is_waking_change(&self, index: usize, entry: &WatchEntry, sent: &[WatchEntry]) -> bool {
-        let Some(last) = sent.iter().find(|last| last.id == entry.id) else {
+    fn is_waking_change(
+        &self,
+        index: usize,
+        entry: &WatchEntry,
+        last: Option<&WatchEntry>,
+    ) -> bool {
+        let Some(last) = last else {
             return true;
         };
         let read_box = |entry: &WatchEntry| {

@@ -390,10 +390,11 @@ pub const LAYOUT_SCROLL_Y: u32 = 1 << 6;
 pub const LAYOUT_SCROLL_X: u32 = 1 << 7;
 // @PERF The cross alignment shares its byte with the placement. Pass 0 checks one field with a highest value per byte
 // with one `vpmaxub`, and a second one per byte made Pass 0 of the dashboard 6 % slower. The cross alignment is that
-// field, and Pass 0 reads from its highest value whether a row of the frame aligns on the baseline, so the first
-// placement past `PLACEMENT_OVERLAY` needs that flag from another source. Both fields sit below bit 11, so a guest sets
-// `ALIGN_CENTER` and `PLACEMENT_OVERLAY` with one `ori`, and at bit 11 the dashboard ran one instruction more for each
-// card
+// field, and Pass 0 reads from its highest value whether a row of the frame aligns on the baseline. The placement is
+// numbered by bits with no order between its values, so it needs no highest value. Bit 10 takes an element out of the
+// flow and bits 11 and 12 are the sticky axes, and no sticky value sets bit 10, so the Host tells an overlay by one bit.
+// `ALIGN_CENTER` and `PLACEMENT_OVERLAY` both sit below bit 11, so a guest sets them with one `ori`, and at bit 11 the
+// dashboard ran one instruction more for each card
 pub const CROSS_ALIGN_SHIFT: u32 = 8;
 pub const CROSS_ALIGN_MASK: u32 = 3 << CROSS_ALIGN_SHIFT;
 pub const ALIGN_START: u32 = 0;
@@ -404,12 +405,30 @@ pub const ALIGN_SPACE_BETWEEN: u32 = 3;
 /// or a stack. A column keeps its children at the start.
 pub const ALIGN_BASELINE: u32 = 3;
 pub const PLACEMENT_SHIFT: u32 = 10;
+/// The placement of an element. Its low bit takes the element out of the flow and its two high bits make it sticky on y
+/// and on x. The values 3 and 7 have no meaning, and a guest frame with one of them, or with a sticky element that an
+/// `ANCHOR_CENTER_*` centers, fails Pass 0. `PLACEMENT_TOP_LAYER` sets the sticky bit of x with the low bit, so a Host that
+/// lays out the top layer tests a sticky bit together with the low bit.
 pub const PLACEMENT_MASK: u32 = 7 << PLACEMENT_SHIFT;
 pub const PLACEMENT_FLOW: u32 = 0;
 pub const PLACEMENT_OVERLAY: u32 = 1;
+/// Keeps the element in the flow and holds it against the top edge of the content box of the nearest ancestor that
+/// scrolls on y, the root when none does, as sticky positioning does in CSS. It stays inside the content box of its
+/// parent, which is the whole scrolled content when the parent is that ancestor. With `ANCHOR_BLOCK_END` it holds against
+/// the bottom edge. The `y` of an `EXT_OFFSET` block sets its distance from that edge, in pixels or in thousandths of the
+/// height of that content box. The element with its children draws after the flow siblings written before the next
+/// overlay sibling, and after all of them when no overlay sibling follows it.
 pub const PLACEMENT_STICKY_Y: u32 = 2;
-pub const PLACEMENT_STICKY_X: u32 = 3;
-pub const PLACEMENT_STICKY_XY: u32 = 4;
+/// Keeps the element in the flow and holds it against the left edge of the content box of the nearest ancestor that
+/// scrolls on x, the root when none does, as sticky positioning does in CSS. It stays inside the content box of its
+/// parent, which is the whole scrolled content when the parent is that ancestor. With `ANCHOR_INLINE_END` it holds against
+/// the right edge. The `x` of an `EXT_OFFSET` block sets its distance from that edge, in pixels or in thousandths of the
+/// width of that content box. The element with its children draws after the flow siblings written before the next
+/// overlay sibling, and after all of them when no overlay sibling follows it.
+pub const PLACEMENT_STICKY_X: u32 = 4;
+/// Sticks on both axes, each to the nearest ancestor that scrolls on it, as `PLACEMENT_STICKY_Y` and `PLACEMENT_STICKY_X`
+/// do.
+pub const PLACEMENT_STICKY_XY: u32 = 6;
 pub const PLACEMENT_TOP_LAYER: u32 = 5;
 /// Keeps a container with `LAYOUT_SCROLL_Y` at the bottom of its content while the content grows, as a chat does. The
 /// container opens at its bottom. A user scroll up lets it go, and a scroll back to the bottom, End or the thumb dragged to
@@ -574,19 +593,22 @@ pub const CQ_LERP_LENGTH_FLAGS: u8 = CQ_LERP_PADDING
     | CQ_LERP_HEIGHT;
 /// The bit of word 3 of an `EXT_CQ_LERP` block where its flags start.
 pub const CQ_LERP_FLAGS_SHIFT: u32 = 24;
-/// Set in the mask word of an overlay whose ext record holds an offset block of 2 words after the lengths block, the `i32`
-/// offsets `x` and `y` that move the overlay from where its anchors put it. An offset is in pixels up to `MAX_OFFSET_PX`
-/// either way, or with `EXT_OFFSET_X_PERMILLE` or `EXT_OFFSET_Y_PERMILLE` in thousandths of the inner width or height of
-/// the parent up to `MAX_OFFSET_PERMILLE` either way. The search for an equal record skips a record with an offset.
+/// Set in the mask word of an overlay or a sticky element whose ext record holds an offset block of 2 words after the
+/// lengths block, the `i32` offsets `x` and `y`. They move an overlay from where its anchors put it, and they hold a sticky
+/// element that far inside the edge it sticks to. An offset is in pixels up to `MAX_OFFSET_PX` either way, or with
+/// `EXT_OFFSET_X_PERMILLE` or `EXT_OFFSET_Y_PERMILLE` in thousandths up to `MAX_OFFSET_PERMILLE` either way. The search for
+/// an equal record skips a record with an offset.
 pub const EXT_OFFSET: u32 = 1 << 16;
 /// Set in the mask word of an ext record that ends with a track block of 2 words, word 0 `floor | ceil << 16` in logical
 /// pixels and word 1 the name of the track in its low 8 bits with the high 24 bits zero, where 0 is no name. The progress
 /// `t` of the track is 0 up to an inner width of `floor`, 1 from `ceil` on, and goes from 0 to 1 between the two. A block
 /// with `floor >= ceil` or a high bit in word 1 fails Pass 0.
 pub const EXT_CQ_TRACK: u32 = 1 << 17;
-/// Reads the `x` of an offset block in thousandths of the inner width of the parent.
+/// Reads the `x` of an offset block in thousandths of the inner width of the parent of an overlay, and of the width of the
+/// content box of the ancestor a sticky element sticks to on x.
 pub const EXT_OFFSET_X_PERMILLE: u32 = 1 << 19;
-/// Reads the `y` of an offset block in thousandths of the inner height of the parent.
+/// Reads the `y` of an offset block in thousandths of the inner height of the parent of an overlay, and of the height of
+/// the content box of the ancestor a sticky element sticks to on y.
 pub const EXT_OFFSET_Y_PERMILLE: u32 = 1 << 20;
 /// Set in the mask word of an ext record for a draggable element. A left press on the element starts a guest pointer drag in
 /// the Host, keeps page text selection off, locks the element cursor icon until release, and wakes the guest on pointer move,
@@ -635,8 +657,8 @@ pub const BORDER_BOTTOM: u8 = 1 << 2;
 pub const BORDER_LEFT: u8 = 1 << 3;
 /// The largest offset in pixels of an offset block, and its negative the smallest.
 pub const MAX_OFFSET_PX: i32 = 1 << 29;
-/// The largest offset in thousandths of an offset block, ten inner widths or heights of the parent, and its negative the
-/// smallest.
+/// The largest offset in thousandths of an offset block, ten times its base, and its negative the smallest. The base is
+/// the inner width or height of the parent of an overlay and of the content box a sticky element sticks to.
 pub const MAX_OFFSET_PERMILLE: i32 = 10_000;
 /// The bits of an ext mask word the Host knows, and a mask with any other bit fails Pass 0.
 pub const EXT_MASK_BITS: u32 = ((1 << 15) - 1)

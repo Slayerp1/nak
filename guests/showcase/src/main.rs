@@ -150,6 +150,13 @@ const INNER_LIST: u64 = id("inner_list");
 const WIDE_TABLE: u64 = id("wide_table");
 const CAROUSEL: u64 = id("carousel");
 const MAP: u64 = id("map");
+const MAP_HEADER: u64 = id("map_header");
+const MAP_CORNER: u64 = id("map_corner");
+const MAP_TOTALS: u64 = id("map_totals");
+const MAP_ROW_LABEL_ID_NAME: &str = "map_row_label";
+const TABLE_HEADER: u64 = id("table_header");
+const REGION_ID_NAME: &str = "region";
+const BAR: u64 = id("bar");
 const CHAT: u64 = id("chat");
 const NEW_MESSAGE: u64 = id("new_message");
 const SIDEWAYS_CARD_H: u16 = 320;
@@ -361,7 +368,8 @@ fn write_section(ui: &mut Ui, section: u32, content: impl FnOnce(&mut Ui)) {
 }
 
 fn write_bar(ui: &mut Ui, section: u32) {
-    ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
+    let bar = Style::new().row().center_cross().expand_w().gap(8);
+    ui.container(bar.sticky_y().bg(ui.theme.bg).id(BAR), |ui| {
         ui.text(Style::new().font_size(20), "Showcase");
         ui.badge(VERSION, Tone::Info);
         ui.container(ui.style_choice_group(), |ui| {
@@ -755,15 +763,18 @@ fn write_sideways_scrolls(ui: &mut Ui, title: Style, row: Style) {
         ui.text(code, "col().scroll_x(), rows of fixed cells");
         let table = frame.col().expand_w().expand_h().scroll_x();
         ui.container(table.id(WIDE_TABLE), |ui| {
-            ui.container(Style::new().row().bg(theme.surface), |ui| {
-                ui.text(cell.bold(), "Region");
+            let header = Style::new().row().bg(theme.surface).sticky_y();
+            let region_cell = cell.bg(theme.surface).sticky_x();
+            ui.container(header.id(TABLE_HEADER), |ui| {
+                ui.text(region_cell.bold(), "Region");
                 for month in MONTHS {
                     ui.text(cell.bold(), month);
                 }
             });
             for (index, region) in REGIONS.iter().enumerate() {
                 ui.container(Style::new().row(), |ui| {
-                    ui.text(cell, *region);
+                    let id = item_id(REGION_ID_NAME, index as u32);
+                    ui.text(region_cell.id(id), *region);
                     for month in 0..MONTHS.len() {
                         let sales = (index * 37 + month * 11) % 900 + 100;
                         ui.text(cell, sales as u32);
@@ -796,15 +807,37 @@ fn write_sideways_scrolls(ui: &mut Ui, title: Style, row: Style) {
         ui.text(code, "col().scroll_x().scroll_y()");
         let map = frame.col().expand_w().expand_h().scroll_x().scroll_y();
         ui.container(map.id(MAP), |ui| {
+            let line = Style::new().row();
+            let cell = row.w(MAP_CELL_W);
+            let head = cell.bold().bg(theme.surface);
+            ui.container(line.sticky_y().id(MAP_HEADER), |ui| {
+                ui.text(head.sticky_xy().id(MAP_CORNER), "#");
+                for column in MAP_COLUMNS {
+                    ui.text(head, column);
+                }
+            });
             for number in 1..=MAP_ROWS {
-                ui.container(Style::new().row(), |ui| {
-                    for column in MAP_COLUMNS {
-                        ui.text(row.w(MAP_CELL_W), (column, number));
+                ui.container(line, |ui| {
+                    let label = head.sticky_x().id(item_id(MAP_ROW_LABEL_ID_NAME, number));
+                    ui.text(label, number);
+                    for column in 0..MAP_COLUMNS.len() as u32 {
+                        ui.text(cell, calculate_map_value(number, column));
                     }
                 });
             }
+            ui.container(line.sticky_y().anchor_bottom().id(MAP_TOTALS), |ui| {
+                ui.text(head.sticky_x(), "Sum");
+                for column in 0..MAP_COLUMNS.len() as u32 {
+                    let total = (1..=MAP_ROWS).map(|number| calculate_map_value(number, column));
+                    ui.text(head, total.sum::<u32>());
+                }
+            });
         });
     });
+}
+
+fn calculate_map_value(number: u32, column: u32) -> u32 {
+    (number * 37 + column * 11) % 90 + 10
 }
 
 fn write_modal(ui: &mut Ui) {

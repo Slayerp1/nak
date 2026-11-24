@@ -14,12 +14,13 @@ use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
 use crate::renderer::{RING_SLOT_BYTES, VulkanBase};
 use crate::sandbox::test_support::{TEST_KEY, read_doom_image, signed_image, test_header};
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
-use crate::scroll::{ScrollStates, VERTICAL};
+use crate::scroll::{HORIZONTAL, ScrollStates, VERTICAL};
 use crate::text_edit::TextEdit;
 use crate::view::{FrameTimings, GuestAddress, View};
 use nak_abi::{
     CONTAINER_COL, CONTAINER_ROW, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FrameContext,
-    GpuPrimitive, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, TextSplice, UiElement,
+    GpuPrimitive, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
+    PLACEMENT_STICKY_Y, TextSplice, UiElement,
 };
 use nak_ui::{TextSpliceInput, item_id};
 
@@ -55,6 +56,7 @@ const TABLE_COLUMNS: usize = 12;
 const TABLE_CELL_W: u16 = 160;
 const TABLE_CELL_H: u16 = 32;
 const TABLE_ID_NAME: &str = "table";
+const TABLE_SCROLLS_PX: [[i32; 2]; 2] = [[480, 3200], [520, 3240]];
 const OTHER_NO_POINTER: i32 = -2;
 const VIEW_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
 const DRAW_EXTENT: vk::Extent2D = vk::Extent2D {
@@ -438,6 +440,56 @@ fn build_scroll_table() -> Vec<UiElement> {
     elements
 }
 
+// The table of `build_scroll_table` with its header row sticky on y and the first cell of every row sticky on x
+fn build_sticky_scroll_table() -> Vec<UiElement> {
+    let mut elements = build_scroll_table();
+    elements[2].layout_flags |= PLACEMENT_STICKY_Y << PLACEMENT_SHIFT;
+    for row_index in (2..elements.len()).step_by(TABLE_COLUMNS + 1) {
+        elements[row_index + 1].layout_flags |= PLACEMENT_STICKY_X << PLACEMENT_SHIFT;
+    }
+    elements
+}
+
+fn measure_scroll_table_place_and_emit(name: &str, elements: &[UiElement]) {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    arena.capture(&mut solver, elements, 0).unwrap();
+    let count = solver.elements().len();
+    let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let mut fonts = HostFonts::new();
+    let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
+    let table = item_id(TABLE_ID_NAME, 0);
+    let root = elements[0].id;
+    // @INVARIANT The two states have two `ScrollStates`, so every solve places the page again at the scroll of the table
+    let scrolls = TABLE_SCROLLS_PX.map(|[scroll_x, scroll_y]| {
+        ScrollStates::with_offset(root, VERTICAL, scroll_y).add_offset(table, HORIZONTAL, scroll_x)
+    });
+    let mut solve = |scrolls: &ScrollStates| {
+        solver.solve(
+            view_rect,
+            scrolls,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut fonts,
+            &mut primitives,
+        )
+    };
+    let solved = solve(&scrolls[0]);
+    println!(
+        "{name}: {count} elements, scrolls {TABLE_SCROLLS_PX:?} px, {} primitives emitted, {} dropped",
+        solved.emitted_primitives, solved.dropped_primitives
+    );
+    measure(name, "element", || {
+        for frame in 0..MEASURED_DASHBOARD_FRAMES {
+            solve(&scrolls[(frame % 2) as usize]);
+        }
+        MEASURED_DASHBOARD_FRAMES * count as u64
+    });
+}
+
 struct CapturedDashboard {
     instance: NakInstance,
     solver: LayoutSolver,
@@ -753,6 +805,24 @@ fn measure_scroll_table_solve() {
         POINTER_OUTSIDE,
         MEASURED_DASHBOARD_FRAMES,
     );
+}
+
+#[test]
+#[ignore]
+fn measure_scroll_table_place_and_emit_at_two_scrolls() {
+    let name = format!(
+        "a table of {TABLE_ROWS} rows of {TABLE_COLUMNS} cells under scroll_x, place and emit, {VIEW_W} px, two scrolls"
+    );
+    measure_scroll_table_place_and_emit(&name, &build_scroll_table());
+}
+
+#[test]
+#[ignore]
+fn measure_sticky_scroll_table_place_and_emit_at_two_scrolls() {
+    let name = format!(
+        "a table of {TABLE_ROWS} rows of {TABLE_COLUMNS} cells under scroll_x with a sticky header row and first column, place and emit, {VIEW_W} px, two scrolls"
+    );
+    measure_scroll_table_place_and_emit(&name, &build_sticky_scroll_table());
 }
 
 #[test]

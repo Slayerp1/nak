@@ -26,7 +26,7 @@ use nak_abi::{
     LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK,
     NAK_MAGIC, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement, WIRE_STATUS_OK, WIRE_VERSION,
 };
-use nak_ui::item_id;
+use nak_ui::{Style, Variant, item_id};
 use winit::event::Ime;
 
 const CACHE_VIEW_W: u16 = 800;
@@ -37,6 +37,8 @@ const CACHE_IDLE_FRAMES: usize = 5;
 const CACHE_SCROLL_Y: i32 = 240;
 const CACHE_SLOT_COUNT: usize = 2;
 const LIST_BUTTON: u64 = nak_ui::id("list_button");
+const BAR_BUTTON: u64 = nak_ui::id("bar_button");
+const SECTION_BUTTON_ID_NAME: &str = "section_button";
 const LIST_SCROLL_BAR: Scrollbar = Scrollbar::vertical(SCROLLED_LIST);
 const STUCK_LIST_FLAGS: u32 = LAYOUT_SCROLL_Y | LAYOUT_STICK_TO_BOTTOM;
 const SCROLLED_ROWS: usize = 20;
@@ -1408,6 +1410,50 @@ fn the_focus_scrolls_a_list_and_its_page_until_the_element_is_in_sight() {
     assert_eq!(view.input.key_scroll_id, Some(SCROLLED_LIST));
 }
 
+// Catches a focus that lands under the stuck bar or under the stuck header of its section, one that leaves out the header of
+// the section it moves back into, a sticky sidebar beside the element that takes height from it, a Tab inside the stuck bar
+// that scrolls the page, and stickies taller than the View that turn the range around.
+#[test]
+fn the_focus_lands_clear_of_the_sticky_elements_that_can_cover_it() {
+    let mut view = View::from_page(HostPage::Home);
+    write_sticky_sections(&mut view);
+    let rect = ClipRect::from_viewport(0, 0, 800, 300);
+    solve_list_view(&mut view, rect);
+    view.scroll_root_to(view.calculate_root_max_scroll());
+    solve_list_view(&mut view, rect);
+    let focus = |view: &mut View, id: u64| {
+        view.show_keyboard_focus(id);
+        solve_list_view(view, rect);
+        let solver = &view.solver;
+        solver
+            .get_node_rect(solver.find_focusable_index(id).unwrap())
+            .y
+    };
+    let below_bar_and_header = 40 + 30;
+    assert_eq!(
+        focus(&mut view, item_id(SECTION_BUTTON_ID_NAME, 10)),
+        below_bar_and_header
+    );
+    assert_eq!(
+        focus(&mut view, item_id(SECTION_BUTTON_ID_NAME, 9)),
+        below_bar_and_header
+    );
+    let scroll = view.read_root_scroll();
+    assert_eq!(focus(&mut view, BAR_BUTTON), 0);
+    assert_eq!(view.read_root_scroll(), scroll);
+
+    let short = ClipRect::from_viewport(0, 0, 800, 60);
+    solve_list_view(&mut view, short);
+    view.scroll_root_to(view.calculate_root_max_scroll());
+    solve_list_view(&mut view, short);
+    view.show_keyboard_focus(item_id(SECTION_BUTTON_ID_NAME, 10));
+    solve_list_view(&mut view, short);
+    let index = view
+        .solver
+        .find_focusable_index(item_id(SECTION_BUTTON_ID_NAME, 10));
+    assert_eq!(view.solver.get_node_rect(index.unwrap()).y, 60);
+}
+
 // Catches a wheel that a page with room or a list with room under the pointer hands to the guest, and a guest that loses the
 // wheel over a root with no `scroll_y`.
 #[test]
@@ -1631,6 +1677,32 @@ fn capture_list_frame(view: &mut View, elements: &[UiElement]) {
     TestArena::new()
         .capture(&mut view.solver, elements, 0)
         .unwrap();
+    view.has_unsolved_frame = true;
+}
+
+fn write_sticky_sections(view: &mut View) {
+    let mut ui = view.solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().scroll_y(), |ui| {
+        ui.container(Style::new().row().w(800).h(40).sticky_y(), |ui| {
+            ui.button(BAR_BUTTON, "Bar", Variant::Primary);
+        });
+        ui.container(Style::new().row(), |ui| {
+            ui.element(Style::new().w(100).h(200).sticky_y().offset(0, 40));
+            ui.container(Style::new().col().w(600), |ui| {
+                for section in 0..3 {
+                    ui.container(Style::new().col().w(600), |ui| {
+                        ui.element(Style::new().w(600).h(30).sticky_y().offset(0, 40));
+                        for line in 0..10 {
+                            ui.container(Style::new().row().w(600).h(40), |ui| {
+                                let id = item_id(SECTION_BUTTON_ID_NAME, section * 10 + line);
+                                ui.button(id, "Go", Variant::Primary);
+                            });
+                        }
+                    });
+                }
+            });
+        });
+    });
     view.has_unsolved_frame = true;
 }
 

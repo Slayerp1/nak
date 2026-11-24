@@ -19,7 +19,7 @@ use crate::fetch::tests::parse_link;
 use crate::fetch::{LoadError, LoadPayload, LoadResult, RemoteAddress};
 use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::{InputQueue, write_input_region};
-use crate::layout::tests::{PRIMITIVE_CAPACITY, scroll_root};
+use crate::layout::tests::{PRIMITIVE_CAPACITY, find_element, scroll_root};
 use crate::layout::{
     ClipRect, FontMetrics, GlyphBitmaps, IdRefusal, LayoutError, LayoutSolveResult, LayoutSolver,
     OVERLAY, PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF,
@@ -36,28 +36,29 @@ use crate::sandbox::{
     SandboxTrap, verify_nak,
 };
 use crate::screenshot::{PageSize, write_screenshot};
-use crate::scroll::ScrollStates;
+use crate::scroll::{HORIZONTAL, ScrollStates, VERTICAL};
 use crate::settings::SettingsState;
 use crate::view::{
     FrameTimings, View, ViewError, calculate_hot_frame_instructions, create_instance,
 };
 use nak_abi::{
-    A11Y_KNOWN_BITS, ABI_VERSION, ARENA_CODE_OFFSET, BORDER_BOTTOM, BORDER_LEFT, CONTAINER_GRID,
-    CONTAINER_MODE_MASK, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT,
-    CQ_LERP_FONT_SIZE, CQ_LERP_HEIGHT, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_WIDTH,
-    DEFAULT_FRAME_ARENA_SIZE, DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL,
-    DISABLED_ID, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_SHIFT,
-    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE,
-    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING, EnvelopeError, FONT_PX_MASK,
-    FONT_RESERVED_BITS, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED,
+    A11Y_KNOWN_BITS, ABI_VERSION, ANCHOR_CENTER_BLOCK, ARENA_CODE_OFFSET, BORDER_BOTTOM,
+    BORDER_LEFT, CONTAINER_GRID, CONTAINER_MODE_MASK, CONTAINER_WRAP_GREEDY,
+    CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_HEIGHT, CQ_LERP_LINEAR,
+    CQ_LERP_PADDING, CQ_LERP_WIDTH, DEFAULT_FRAME_ARENA_SIZE, DEFAULT_SCALE_PERMILLE,
+    DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK,
+    EXT_CURSOR_SHIFT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET,
+    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING, EnvelopeError,
+    FONT_PX_MASK, FONT_RESERVED_BITS, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED,
     FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive,
     HEADING_LEVEL_MASK, HeaderError, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
     LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER,
     LAYOUT_STICK_TO_BOTTOM, LEAF_IMAGE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAX_CURSOR,
     MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX,
     MAX_ROLE, MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION, MetadataTextError, NakHeader,
-    NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_SHIFT, PLACEMENT_STICKY_Y,
-    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, PRIM_KIND_SHADOW, SectionLayout,
+    NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
+    PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, PRIM_KIND_SHADOW, SectionLayout,
     TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, TextSplice,
     UiElement, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, WireRequest, WireResponse,
     count_ext_record_words, parse_nak_envelope,
@@ -173,6 +174,16 @@ const TEXT_INVERSE_GAMMA: f64 = 1.0 / 1.45;
 const SHOWCASE_VIEW_W: u16 = 800;
 const SHOWCASE_VIEW_H: u16 = 300;
 const SHOWCASE_SCROLL_Y: i32 = 10_000;
+const SHOWCASE_BAR: u64 = nak_ui::id("bar");
+const SHOWCASE_MAP: u64 = nak_ui::id("map");
+const SHOWCASE_MAP_HEADER: u64 = nak_ui::id("map_header");
+const SHOWCASE_MAP_CORNER: u64 = nak_ui::id("map_corner");
+const SHOWCASE_MAP_TOTALS: u64 = nak_ui::id("map_totals");
+const SHOWCASE_MAP_ROWS: u32 = 30;
+const SHOWCASE_MAP_ROW_LABEL_ID_NAME: &str = "map_row_label";
+const SHOWCASE_REGION_ID_NAME: &str = "region";
+const SHOWCASE_TABLE: u64 = nak_ui::id("wide_table");
+const SHOWCASE_TABLE_HEADER: u64 = nak_ui::id("table_header");
 const SHOWCASE_TALL_VIEW_H: u16 = 800;
 const SHOWCASE_ANIMATION_STEP_US: u64 = 2_000;
 const SHOWCASE_START_US: u64 = 1_000_000;
@@ -962,7 +973,22 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             },
         ),
         flags("container mode the Host does not lay out", CONTAINER_GRID),
-        flags("sticky placement", PLACEMENT_STICKY_Y << PLACEMENT_SHIFT),
+        flags(
+            "top layer placement",
+            PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT,
+        ),
+        flags(
+            "overlay with a sticky bit",
+            (PLACEMENT_OVERLAY | PLACEMENT_STICKY_Y) << PLACEMENT_SHIFT,
+        ),
+        flags(
+            "overlay with both sticky bits",
+            (PLACEMENT_OVERLAY | PLACEMENT_STICKY_XY) << PLACEMENT_SHIFT,
+        ),
+        flags(
+            "sticky centered by an anchor",
+            PLACEMENT_STICKY_Y << PLACEMENT_SHIFT | ANCHOR_CENTER_BLOCK,
+        ),
         flags(
             "stick to bottom with no vertical scroll",
             LAYOUT_STICK_TO_BOTTOM,
@@ -2059,7 +2085,8 @@ fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
     assert_eq!(cards, DASHBOARD_MAX_CARDS);
 }
 
-// Catches a guest that emits the modal anywhere but last under the root, and a solver that scrolls an overlay child of the root or lets a click inside the panel reach the backdrop
+// Catches a guest that emits the modal anywhere but last under the root, and a solver that scrolls an overlay child of the root,
+// lets a click inside the panel reach the backdrop or paints the stuck bar over the modal
 #[test]
 fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewport_at_any_scroll()
 {
@@ -2130,6 +2157,90 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
     ] {
         assert_eq!(solver.hit_test(x, y), backdrop_id);
     }
+    assert_eq!(
+        solver.get_node_rect(find_element(&solver, SHOWCASE_BAR)).y,
+        0
+    );
+    let open_button = find_element_by_text(&instance, &solver, "Open Modal");
+    let [x, y] = calculate_node_center(&solver, open_button);
+    assert_eq!(solver.hit_test(x, y), backdrop_id);
+}
+
+// Catches a bar of the showcase that scrolls away with the page, a table that scrolls both ways whose header, corner, first
+// column or row of totals leaves its box, and a wide table whose header sticks to the table where the page holds it or whose
+// first column scrolls out of the table.
+#[test]
+fn showcase_bar_and_table_headers_stay_in_view_at_any_scroll() {
+    let mut instance = create_guest_instance("showcase");
+    let mut solver = LayoutSolver::new();
+    let viewport = FrameContext {
+        viewport_w: SHOWCASE_VIEW_W,
+        viewport_h: SHOWCASE_VIEW_H,
+        ..FrameContext::default()
+    };
+    let view_rect =
+        ClipRect::from_viewport(0, 0, i32::from(SHOWCASE_VIEW_W), i32::from(SHOWCASE_VIEW_H));
+    render_frame(&mut instance, &mut solver, viewport);
+    solve_view(&mut solver, view_rect, 0);
+    let rect = |solver: &LayoutSolver, id: u64| solver.get_node_rect(find_element(solver, id));
+    let [map_y, table_y] = [SHOWCASE_MAP, SHOWCASE_TABLE].map(|id| rect(&solver, id).y);
+    let bar_h = rect(&solver, SHOWCASE_BAR).h;
+
+    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let map_scroll = map_y - bar_h - 10;
+    let scrolls = scroll_root(&solver, map_scroll)
+        .add_offset(SHOWCASE_MAP, HORIZONTAL, 200)
+        .add_offset(SHOWCASE_MAP, VERTICAL, 200);
+    let fonts = &mut HostFonts::with_empty_system();
+    solver.solve(
+        view_rect,
+        &scrolls,
+        0,
+        0,
+        0,
+        None,
+        None,
+        fonts,
+        &mut primitives,
+    );
+    let map = rect(&solver, SHOWCASE_MAP);
+    let [port_x, port_y, port_bottom] = [map.x + 1, map.y + 1, map.y + map.h - 1];
+    assert_eq!(rect(&solver, SHOWCASE_BAR).y, 0);
+    assert_eq!(rect(&solver, SHOWCASE_MAP_HEADER).y, port_y);
+    let corner = rect(&solver, SHOWCASE_MAP_CORNER);
+    assert_eq!([corner.x, corner.y], [port_x, port_y]);
+    let label = (1..=SHOWCASE_MAP_ROWS)
+        .map(|number| {
+            rect(
+                &solver,
+                nak_ui::item_id(SHOWCASE_MAP_ROW_LABEL_ID_NAME, number),
+            )
+        })
+        .find(|label| label.y > port_y + corner.h && label.y < port_bottom)
+        .expect("a label of a row lies in the box of the map");
+    assert_eq!(label.x, port_x);
+    let totals = rect(&solver, SHOWCASE_MAP_TOTALS);
+    assert_eq!(totals.y + totals.h, port_bottom);
+    let [x, y] = calculate_node_center(&solver, find_element(&solver, SHOWCASE_MAP_CORNER));
+    assert_eq!(solver.hit_test(x, y), SHOWCASE_MAP_CORNER);
+
+    let scrolls = scroll_root(&solver, table_y + 40).add_offset(SHOWCASE_TABLE, HORIZONTAL, 100);
+    solver.solve(
+        view_rect,
+        &scrolls,
+        0,
+        0,
+        0,
+        None,
+        None,
+        fonts,
+        &mut primitives,
+    );
+    let table = rect(&solver, SHOWCASE_TABLE);
+    assert!(table.y < 0 && table.y + table.h > 0);
+    assert_eq!(rect(&solver, SHOWCASE_TABLE_HEADER).y, 0);
+    let region = rect(&solver, nak_ui::item_id(SHOWCASE_REGION_ID_NAME, 3));
+    assert_eq!(region.x, table.x + 1);
 }
 
 // Catches an animation that adds the time before its press, jumps after a long gap or keeps moving once closed, and a value text whose parts come out of order.
@@ -2155,7 +2266,8 @@ fn showcase_animation_steps_with_the_clock_caps_a_long_gap_and_stops_where_it_wa
     find_element_by_text(&instance, &solver, "400 / 1000");
     let label = find_element_by_text(&instance, &solver, "Animate");
     let label_y = solver.get_node_rect(label).y;
-    solve_view(&mut solver, view_rect, label_y);
+    let bar_h = solver.get_node_rect(find_element(&solver, SHOWCASE_BAR)).h;
+    solve_view(&mut solver, view_rect, label_y - bar_h);
     let [x, y] = calculate_node_center(&solver, label);
     let animate = solver.hit_test(x, y);
     assert_ne!(animate, 0);

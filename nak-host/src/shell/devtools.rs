@@ -19,7 +19,8 @@ use nak_abi::{
     LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
     LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
     LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
-    MAIN_ALIGN_SHIFT, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, UiElement,
+    MAIN_ALIGN_SHIFT, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
+    PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, UiElement,
 };
 use nak_ui::{Style, TextSource, Tone, Ui, Variant, id, with_alpha};
 
@@ -51,7 +52,7 @@ const FPS_SUCCESS_RATE_SHARE: f64 = 0.95;
 const FPS_WARNING_RATE_SHARE: f64 = 0.75;
 const ELEMENT_BYTES: u64 = size_of::<UiElement>() as u64;
 #[rustfmt::skip]
-const LAYOUT_FLAG_NAMES: [LayoutFlagName; 26] = [
+const LAYOUT_FLAG_NAMES: [LayoutFlagName; 29] = [
     LayoutFlagName::new(CONTAINER_MODE_MASK,    CONTAINER_ROW,                           "ROW"),
     LayoutFlagName::new(CONTAINER_MODE_MASK,    CONTAINER_WRAP_GREEDY,                   "WRAP_GREEDY"),
     LayoutFlagName::new(CONTAINER_MODE_MASK,    CONTAINER_WRAP_MASONRY,                  "WRAP_MASONRY"),
@@ -67,6 +68,9 @@ const LAYOUT_FLAG_NAMES: [LayoutFlagName; 26] = [
     LayoutFlagName::new(LEAF_KIND_MASK,         LEAF_TEXT_INPUT << LEAF_KIND_SHIFT,      "TEXT_INPUT"),
     LayoutFlagName::new(LEAF_KIND_MASK,         LEAF_PIXELS << LEAF_KIND_SHIFT,          "PIXELS"),
     LayoutFlagName::new(PLACEMENT_MASK,         PLACEMENT_OVERLAY << PLACEMENT_SHIFT,    "OVERLAY"),
+    LayoutFlagName::new(PLACEMENT_MASK,         PLACEMENT_STICKY_Y << PLACEMENT_SHIFT,   "STICKY_Y"),
+    LayoutFlagName::new(PLACEMENT_MASK,         PLACEMENT_STICKY_X << PLACEMENT_SHIFT,   "STICKY_X"),
+    LayoutFlagName::new(PLACEMENT_MASK,         PLACEMENT_STICKY_XY << PLACEMENT_SHIFT,  "STICKY_XY"),
     LayoutFlagName::new(ANCHOR_INLINE_END,      ANCHOR_INLINE_END,                       "ANCHOR_INLINE_END"),
     LayoutFlagName::new(ANCHOR_BLOCK_END,       ANCHOR_BLOCK_END,                        "ANCHOR_BLOCK_END"),
     LayoutFlagName::new(ANCHOR_CENTER_INLINE,   ANCHOR_CENTER_INLINE,                    "ANCHOR_CENTER_INLINE"),
@@ -1191,11 +1195,16 @@ mod tests {
         }
     }
 
-    // Catches a flag of the element that the inspector leaves out of its flags row.
+    // Catches a flag of the element that the inspector leaves out of its flags row, and a sticky placement named by a
+    // single bit, which names `STICKY_XY` as two placements.
     #[test]
-    fn the_flags_row_names_both_scrolls_the_stick_to_the_bottom_and_a_hidden_scrollbar() {
+    fn the_flags_row_names_both_scrolls_the_stick_to_the_bottom_a_hidden_scrollbar_and_each_sticky()
+    {
         let scrolls = LAYOUT_SCROLL_Y | LAYOUT_SCROLL_X;
         let flags = format_layout_flags(scrolls | LAYOUT_STICK_TO_BOTTOM | LAYOUT_HIDE_SCROLLBAR);
         assert_eq!(flags, "SCROLL_Y SCROLL_X STICK_TO_BOTTOM HIDE_SCROLLBAR");
+        let placements = [PLACEMENT_STICKY_Y, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY];
+        let names = placements.map(|placement| format_layout_flags(placement << PLACEMENT_SHIFT));
+        assert_eq!(names, ["STICKY_Y", "STICKY_X", "STICKY_XY"]);
     }
 }

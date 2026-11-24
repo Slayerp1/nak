@@ -53,6 +53,38 @@ const FOURTH_SCROLLED_LIST: u64 = id("fourth_scrolled_list");
 const FIFTH_SCROLLED_LIST: u64 = id("fifth_scrolled_list");
 const SIXTH_SCROLLED_LIST: u64 = id("sixth_scrolled_list");
 const NESTED_ROWS: usize = 20;
+const STICKY_LIST: u64 = id("sticky_list");
+const TOP_BAR: u64 = id("top_bar");
+const SECTION_HEADER_ID_NAME: &str = "section_header";
+const HEADER_MARK: u64 = id("header_mark");
+const FOOTED_LIST: u64 = id("footed_list");
+const FOOTER: u64 = id("footer");
+const LOW_HEADER_LIST: u64 = id("low_header_list");
+const LOW_HEADER: u64 = id("low_header");
+const SHORT_SECTION_LIST: u64 = id("short_section_list");
+const LATE_HEADER: u64 = id("late_header");
+const STICKY_PAGE: u64 = id("sticky_page");
+const WIDE_TABLE: u64 = id("wide_table");
+const TABLE_HEAD: u64 = id("table_head");
+const REGION_CELL_ID_NAME: &str = "region_cell";
+const OUTER_LIST: u64 = id("outer_list");
+const INNER_LIST: u64 = id("inner_list");
+const INNER_HEAD: u64 = id("inner_head");
+const STICKY_BAR: u64 = id("sticky_bar");
+const BADGE: u64 = id("badge");
+const BACKDROP: u64 = id("backdrop");
+const MAP: u64 = id("map");
+const MAP_CORNER: u64 = id("map_corner");
+const MAP_HEAD_CELL_ID_NAME: &str = "map_head_cell";
+const MAP_LABEL_ID_NAME: &str = "map_label";
+const MAP_CELL_ID_NAME: &str = "map_cell";
+const HEADED_LIST: u64 = id("headed_list");
+const LIST_HEAD: u64 = id("list_head");
+const LIST_ROW_ID_NAME: &str = "list_row";
+const PADDED_LIST: u64 = id("padded_list");
+const PADDED_HEAD: u64 = id("padded_head");
+const PADDED_FOOT: u64 = id("padded_foot");
+const PADDED_ROW_ID_NAME: &str = "padded_row";
 const LIST_BORDER: u32 = 0x1111_11FF;
 const OTHER_TAB: u64 = id("other_tab");
 const OTHER_TAB_CLOSE: u64 = id("other_tab_close");
@@ -858,7 +890,7 @@ fn calculate_center(solver: &LayoutSolver, index: usize) -> [i32; 2] {
     [rect.x + rect.w / 2, rect.y + rect.h / 2]
 }
 
-fn find_element(solver: &LayoutSolver, id: u64) -> usize {
+pub(crate) fn find_element(solver: &LayoutSolver, id: u64) -> usize {
     let elements = solver.elements();
     elements.iter().position(|elem| elem.id == id).unwrap()
 }
@@ -8420,11 +8452,9 @@ fn five_nested_containers_of_huge_content_scrolled_to_their_ends_on_each_axis_so
 }
 
 // Catches a frame whose child comes after the subtree of its parent closed, which a stack of open containers that trusts the
-// tree order would read past its end.
+// tree order would read past its end, and a paint order of a frame with a sticky element that drops such a child.
 #[test]
 fn a_child_after_the_subtree_of_its_scroll_container_closed_paints() {
-    let mut arena = TestArena::new();
-    let mut solver = LayoutSolver::new();
     let element = |parent_idx: u32, layout_flags: u32, id: u64, height: u16| UiElement {
         id,
         parent_idx,
@@ -8440,13 +8470,21 @@ fn a_child_after_the_subtree_of_its_scroll_container_closed_paints() {
         element(1, 0, 0, 40),
         element(0, 0, 0, 10),
         element(1, 0, 0, 20),
+        element(0, PLACEMENT_STICKY_Y << PLACEMENT_SHIFT, 0, 10),
     ];
-    arena.capture(&mut solver, &elements, 0).unwrap();
-    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    let solved = solve_scrolled(&mut solver, &ScrollStates::default(), &mut prims);
-    let late_child = solver.get_node_rect(4);
-    assert!(late_child.y < solver.get_node_rect(1).y + 50);
-    find_box(&prims[..solved.emitted_primitives], late_child);
+    for count in [5, 6] {
+        let mut solver = LayoutSolver::new();
+        TestArena::new()
+            .capture(&mut solver, &elements[..count], 0)
+            .unwrap();
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let solved = solve_scrolled(&mut solver, &ScrollStates::default(), &mut prims);
+        let late_child = solver.get_node_rect(4);
+        assert!(late_child.y < solver.get_node_rect(1).y + 50);
+        let prims = &prims[..solved.emitted_primitives];
+        find_box(prims, late_child);
+        assert_eq!(collect_boxes(prims).len(), count + 1);
+    }
 }
 
 // Catches a watched list that reports the content and the scroll of the root or misses its content or its scroll on x, and a
@@ -9038,6 +9076,212 @@ fn the_children_of_a_container_that_scrolls_on_x_take_the_widths_a_browser_gives
     assert_eq!(solver.calculate_max_scroll(&wrap)[0], 3 * 300 - 500);
 }
 
+// Catches a sticky header that leaves the scrollport, one that ignores its inset or stays out of the end of its section, a
+// header that is a child of the list and lets go before the end of the content, a child of a header that stays where the
+// flow put the header, and a zoom that scales the inset apart from the boxes.
+#[test]
+fn section_headers_hold_below_the_bar_of_a_list_and_give_way_to_the_end_of_their_section() {
+    for scale_permille in [DEFAULT_SCALE_PERMILLE, 1500] {
+        let mut solver = LayoutSolver::new();
+        capture_host_frame(&mut solver, write_sectioned_list);
+        solver.set_scale(scale_permille);
+        let px = |logical: i32| logical * i32::from(scale_permille) / 1000;
+        let mut solve_at_scroll = |scroll: i32| {
+            let scrolls = ScrollStates::with_offset(STICKY_LIST, VERTICAL, px(scroll));
+            solve_scrolled(&mut solver, &scrolls, &mut []);
+            let ids = [
+                TOP_BAR,
+                item_id(SECTION_HEADER_ID_NAME, 0),
+                HEADER_MARK,
+                item_id(SECTION_HEADER_ID_NAME, 1),
+            ];
+            ids.map(|id| solver.get_node_rect(find_element(&solver, id)).y)
+        };
+        assert_eq!(solve_at_scroll(0), [0, 20, 20, 250].map(px));
+        assert_eq!(solve_at_scroll(100), [0, 20, 20, 150].map(px));
+        assert_eq!(solve_at_scroll(250), [0, -30, -30, 20].map(px));
+        assert_eq!(solve_at_scroll(410), [0, -190, -190, 20].map(px));
+    }
+}
+
+// Catches a bottom sticky that ignores its inset or its edge, an inset in thousandths taken of the inner box of the parent
+// where the scrollport sets it, a child of a list held inside the box of the list where its whole content holds it, and the
+// formula that cuts at the end of the parent last, which moves a box that overflows its parent off its place in the flow.
+#[test]
+fn a_sticky_keeps_its_inset_inside_the_content_of_its_parent_and_moves_only_toward_its_edge() {
+    let mut solver = LayoutSolver::new();
+    {
+        let mut ui = solver.begin_host_frame(0, 0);
+        let list = |id: u64| Style::new().col().w(200).h(300).scroll_y().id(id);
+        let row = Style::new().w(200).h(40);
+        ui.container(Style::new().row(), |ui| {
+            ui.container(list(FOOTED_LIST), |ui| {
+                for _ in 0..10 {
+                    ui.element(row);
+                }
+                let footer = Style::new().w(200).h(30).sticky_y().anchor_bottom();
+                ui.element(footer.offset(0, 10).id(FOOTER));
+            });
+            ui.container(list(LOW_HEADER_LIST).border(LIST_BORDER, 5), |ui| {
+                let header = Style::new().w(200).h(40).sticky_y();
+                ui.element(header.offset_permille(0, 900).id(LOW_HEADER));
+                for _ in 0..10 {
+                    ui.element(row);
+                }
+            });
+            ui.container(list(SHORT_SECTION_LIST), |ui| {
+                ui.container(Style::new().col().w(200).h(50), |ui| {
+                    ui.element(row);
+                    ui.element(Style::new().w(200).h(30).sticky_y().id(LATE_HEADER));
+                });
+                for _ in 0..10 {
+                    ui.element(row);
+                }
+            });
+        });
+    }
+    let mut solve_at_scroll = |scroll: i32| {
+        let scrolls = ScrollStates::with_offset(FOOTED_LIST, VERTICAL, scroll)
+            .add_offset(LOW_HEADER_LIST, VERTICAL, scroll)
+            .add_offset(SHORT_SECTION_LIST, VERTICAL, scroll);
+        solve_scrolled(&mut solver, &scrolls, &mut []);
+        [FOOTER, LOW_HEADER, LATE_HEADER]
+            .map(|id| solver.get_node_rect(find_element(&solver, id)).y)
+    };
+    let low_header_y = 5 + 290 * 900 / 1000;
+    assert_eq!(solve_at_scroll(0), [300 - 10 - 30, low_header_y, 40]);
+    assert_eq!(solve_at_scroll(100), [300 - 10 - 30, low_header_y, -60]);
+}
+
+// Catches a sticky port that takes in the padding of its scroll container, which holds a header and a footer over the
+// padding and lets the focus land under them.
+#[test]
+fn the_padding_of_a_scroll_container_keeps_its_sticky_children_and_the_focus_off_its_edges() {
+    let mut solver = LayoutSolver::new();
+    {
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            let list = Style::new().col().w(200).h(300).pad(20).scroll_y();
+            ui.container(list.id(PADDED_LIST), |ui| {
+                ui.element(Style::new().w(160).h(30).sticky_y().id(PADDED_HEAD));
+                for line in 0..10 {
+                    let row = Style::new().w(160).h(40);
+                    ui.element(row.id(item_id(PADDED_ROW_ID_NAME, line)));
+                }
+                let footer = Style::new().w(160).h(30).sticky_y().anchor_bottom();
+                ui.element(footer.id(PADDED_FOOT));
+            });
+        });
+    }
+    let scrolls = ScrollStates::with_offset(PADDED_LIST, VERTICAL, 100);
+    solve_scrolled(&mut solver, &scrolls, &mut []);
+    let y = |id: u64| solver.get_node_rect(find_element(&solver, id)).y;
+    assert_eq!([y(PADDED_HEAD), y(PADDED_FOOT)], [20, 300 - 20 - 30]);
+    let row = find_element(&solver, item_id(PADDED_ROW_ID_NAME, 5));
+    let list = find_element(&solver, PADDED_LIST);
+    assert_eq!(
+        solver.calculate_sticky_cover(row, list, VERTICAL),
+        [20 + 30, 20 + 30]
+    );
+}
+
+// Catches one scroll container for both axes, which sticks the header of a table that scrolls only on x to the table where
+// the page holds it, a first column that scrolls out of the table, and a header in a nested list that sticks to the outer
+// list.
+#[test]
+fn each_axis_of_a_sticky_element_sticks_to_the_nearest_container_that_scrolls_on_it() {
+    let mut solver = LayoutSolver::new();
+    {
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col().scroll_y().id(STICKY_PAGE), |ui| {
+            ui.element(Style::new().w(400).h(100));
+            let table = Style::new().col().w(300).h(200).scroll_x();
+            ui.container(table.id(WIDE_TABLE), |ui| {
+                for line in 0..9 {
+                    let row = Style::new().row();
+                    let row = if line == 0 {
+                        row.sticky_y().id(TABLE_HEAD)
+                    } else {
+                        row
+                    };
+                    ui.container(row, |ui| {
+                        let region = Style::new().w(100).h(20).sticky_x();
+                        ui.element(region.id(item_id(REGION_CELL_ID_NAME, line)));
+                        for _ in 0..5 {
+                            ui.element(Style::new().w(100).h(20));
+                        }
+                    });
+                }
+            });
+            let outer = Style::new().col().w(300).h(200).scroll_y();
+            ui.container(outer.id(OUTER_LIST), |ui| {
+                let inner = Style::new().col().w(300).h(100).scroll_y();
+                ui.container(inner.id(INNER_LIST), |ui| {
+                    ui.element(Style::new().w(300).h(20).sticky_y().id(INNER_HEAD));
+                    for _ in 0..10 {
+                        ui.element(Style::new().w(300).h(20));
+                    }
+                });
+                for _ in 0..20 {
+                    ui.element(Style::new().w(300).h(20));
+                }
+            });
+            ui.element(Style::new().w(400).h(1000));
+        });
+    }
+    let scrolls = ScrollStates::with_offset(STICKY_PAGE, VERTICAL, 150)
+        .add_offset(WIDE_TABLE, HORIZONTAL, 120)
+        .add_offset(OUTER_LIST, VERTICAL, 50)
+        .add_offset(INNER_LIST, VERTICAL, 40);
+    solve_scrolled(&mut solver, &scrolls, &mut []);
+    let rect = |id: u64| solver.get_node_rect(find_element(&solver, id));
+    assert_eq!(rect(WIDE_TABLE).y, -50);
+    assert_eq!([rect(TABLE_HEAD).x, rect(TABLE_HEAD).y], [-120, 0]);
+    let header_cell = rect(item_id(REGION_CELL_ID_NAME, 0));
+    let third_cell = rect(item_id(REGION_CELL_ID_NAME, 3));
+    assert_eq!(
+        [header_cell.x, header_cell.y, third_cell.x, third_cell.y],
+        [0, 0, 0, 10]
+    );
+    assert_eq!([rect(INNER_LIST).y, rect(INNER_HEAD).y], [100, 100]);
+}
+
+// Catches a sticky bar painted over a modal written after it or under a badge of the content, a corner, a header row and a
+// first column of a table painted out of the order CSS paints them, a sticky header painted over the scrollbar of its list,
+// and a hit test that walks the tree order and finds what lies under a stuck element.
+#[test]
+fn sticky_subtrees_paint_after_their_flow_siblings_under_later_overlays_and_under_the_scrollbar() {
+    for has_modal in [false, true] {
+        let mut solver = LayoutSolver::new();
+        write_sticky_page(&mut solver, has_modal);
+        let scrolls = ScrollStates::with_offset(STICKY_PAGE, VERTICAL, 50)
+            .add_offset(MAP, HORIZONTAL, 30)
+            .add_offset(MAP, VERTICAL, 30)
+            .add_offset(HEADED_LIST, VERTICAL, 60);
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let solved = solve_scrolled(&mut solver, &scrolls, &mut prims);
+        let prims = &prims[..solved.emitted_primitives];
+        let top = if has_modal { BACKDROP } else { STICKY_BAR };
+        assert_eq!(solver.hit_test(5, 5), top);
+        if has_modal {
+            continue;
+        }
+        assert_eq!(solver.get_node_rect(find_element(&solver, BADGE)).y, -10);
+        assert_eq!(solver.hit_test(30, 100), MAP_CORNER);
+        assert_eq!(solver.hit_test(60, 100), item_id(MAP_HEAD_CELL_ID_NAME, 0));
+        assert_eq!(solver.hit_test(30, 135), item_id(MAP_LABEL_ID_NAME, 2));
+        assert_eq!(solver.hit_test(100, 300), LIST_HEAD);
+
+        let list = solver.get_node_rect(find_element(&solver, HEADED_LIST));
+        let head = solver.get_node_rect(find_element(&solver, LIST_HEAD));
+        assert_eq!(head.y, list.y + 2);
+        let thumbs = collect_thumbs(prims, list);
+        assert_eq!(thumbs.len(), 1);
+        let at = |wanted: GpuPrimitive| prims.iter().position(|prim| *prim == wanted).unwrap();
+        assert!(at(find_box(prims, head)) < at(thumbs[0]));
+    }
+}
+
 fn solve_scrolled(
     solver: &mut LayoutSolver,
     scrolls: &ScrollStates,
@@ -9070,5 +9314,70 @@ fn write_nested_list(solver: &mut LayoutSolver) {
             ui.element(Style::new().overlay().w(10).h(10));
         });
         ui.element(Style::new().w(100).h(2000));
+    });
+}
+
+fn write_sectioned_list(ui: &mut Ui<&mut LayoutSolver>) {
+    ui.container(Style::new().col().w(400), |ui| {
+        let list = Style::new().col().w(400).h(300).scroll_y();
+        ui.container(list.id(STICKY_LIST), |ui| {
+            ui.element(Style::new().w(400).h(20).sticky_y().id(TOP_BAR));
+            for section in 0..3 {
+                ui.container(Style::new().col().w(400), |ui| {
+                    let header = Style::new().col().w(400).h(30).sticky_y().offset(0, 20);
+                    ui.container(header.id(item_id(SECTION_HEADER_ID_NAME, section)), |ui| {
+                        if section == 0 {
+                            ui.element(Style::new().w(10).h(10).id(HEADER_MARK));
+                        }
+                    });
+                    for _ in 0..5 {
+                        ui.element(Style::new().w(400).h(40));
+                    }
+                });
+            }
+        });
+    });
+}
+
+fn write_sticky_page(solver: &mut LayoutSolver, has_modal: bool) {
+    let mut ui = solver.begin_host_frame(0, 0);
+    let filled = |w: u16, h: u16| Style::new().w(w).h(h).bg(HOST_ROOT_BG);
+    ui.container(Style::new().col().scroll_y().id(STICKY_PAGE), |ui| {
+        ui.element(filled(800, 40).sticky_y().id(STICKY_BAR));
+        ui.container(filled(200, 100).col(), |ui| {
+            ui.element(filled(20, 20).overlay().id(BADGE));
+        });
+        let map = Style::new().col().w(300).h(200).scroll_x().scroll_y();
+        ui.container(map.id(MAP), |ui| {
+            ui.container(Style::new().row().sticky_y(), |ui| {
+                ui.element(filled(50, 20).sticky_xy().id(MAP_CORNER));
+                for column in 0..6 {
+                    ui.element(filled(50, 20).id(item_id(MAP_HEAD_CELL_ID_NAME, column)));
+                }
+            });
+            for line in 0..10 {
+                ui.container(Style::new().row(), |ui| {
+                    ui.element(
+                        filled(50, 20)
+                            .sticky_x()
+                            .id(item_id(MAP_LABEL_ID_NAME, line)),
+                    );
+                    for column in 0..6 {
+                        ui.element(filled(50, 20).id(item_id(MAP_CELL_ID_NAME, line * 6 + column)));
+                    }
+                });
+            }
+        });
+        let list = Style::new().col().w(300).h(100).scroll_y();
+        ui.container(list.border(LIST_BORDER, 2).id(HEADED_LIST), |ui| {
+            ui.element(filled(300, 30).sticky_y().id(LIST_HEAD));
+            for line in 0..10 {
+                ui.element(filled(300, 30).id(item_id(LIST_ROW_ID_NAME, line)));
+            }
+        });
+        ui.element(Style::new().w(800).h(1000));
+        if has_modal {
+            ui.element(filled(800, 600).overlay().id(BACKDROP));
+        }
     });
 }

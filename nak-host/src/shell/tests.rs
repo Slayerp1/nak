@@ -58,6 +58,7 @@ const MESSAGE: u64 = id("message");
 const CANVAS: u64 = id("canvas");
 const OPEN_MODAL: u64 = id("open_modal");
 const CLOSE_MODAL: u64 = id("close_modal");
+const SHOWCASE_BAR: u64 = id("bar");
 const ANIMATION_WAIT: Duration = Duration::from_millis(20);
 const REDRAW_AT_US: u64 = 2_500;
 const REDRAW_WAKE: Duration = Duration::from_millis(3);
@@ -4178,9 +4179,9 @@ fn a_pane_that_loses_the_activation_loses_its_keyboard_focus() {
 }
 
 // Catches a first Tab with no focus that finds nothing or skips the buttons of a guest, a focus above the part of the page in
-// sight that the page does not scroll to, an Enter or a Space on a focused button that presses nothing, a focus that stays on
-// a button behind a modal the guest opened, a Tab that leaves the modal, a ring that is not drawn or stays drawn, and a press
-// with the mouse that keeps the ring.
+// sight that the page does not scroll to or leaves under its stuck bar, an Enter or a Space on a focused button that presses
+// nothing, a focus that stays on a button behind a modal the guest opened, a Tab that leaves the modal, a ring that is not
+// drawn or stays drawn, and a press with the mouse that keeps the ring.
 #[test]
 fn tab_walks_the_controls_of_a_guest_and_enter_or_space_presses_the_one_with_focus() {
     let files = GuestFiles::write("keyboard_focus", 1);
@@ -4195,16 +4196,18 @@ fn tab_walks_the_controls_of_a_guest_and_enter_or_space_presses_the_one_with_foc
 
     let max_scroll_y = shell.get_view(0).calculate_root_max_scroll();
     assert!(max_scroll_y > 0);
-    shell.get_view_mut(0).set_keyboard_focus(0);
+    shell.get_view_mut(0).set_keyboard_focus(OPEN_MODAL);
     shell.get_view_mut(0).scroll_root_to(max_scroll_y);
     buffers.draw(&mut shell);
     assert!(shell.move_keyboard_focus(false));
     assert!(shell.get_view(0).read_root_scroll() < max_scroll_y);
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
-    let index = view.get_solver().find_focusable_index(first).unwrap();
-    let top = view.get_solver().get_node_rect(0).y;
-    assert!(view.get_solver().get_node_rect(index).y >= top);
+    let solver = view.get_solver();
+    let index = solver.find_focusable_index(view.focused_id()).unwrap();
+    let bar = solver.get_node_rect(find_view_element(view, SHOWCASE_BAR));
+    assert_eq!(bar.y, solver.get_node_rect(0).y);
+    assert!(solver.get_node_rect(index).y >= bar.y + bar.h);
 
     shell.focus_field(0, 0);
     shell.get_view_mut(0).show_keyboard_focus(OPEN_MODAL);

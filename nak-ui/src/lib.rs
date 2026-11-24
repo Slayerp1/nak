@@ -15,7 +15,8 @@
 //! A container scrolls vertically only with `Style::scroll_y` and horizontally only with `Style::scroll_x`, the root
 //! included, and a container cuts off what reaches past its box on an axis it does not scroll (text inputs scroll on
 //! their own). `Style::stick_to_bottom` scrolls vertically and keeps the container at the bottom of its content while
-//! the content grows, until a user scroll up.
+//! the content grows, until a user scroll up. `Style::sticky_y` and `Style::sticky_x` keep an element in the flow and
+//! hold it at the edge of the nearest container that scrolls on that axis while its parent is in view.
 //!
 //! # Styles
 //!
@@ -79,10 +80,11 @@ use nak_abi::{
     LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
     LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
     LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT,
-    MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, ROLE_BANNER,
-    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB,
-    ROLE_TEXT_INPUT, TextSplice, UiElement, WATCH_ALL_WITH_SCROLL, WATCH_BOX_AND_VIS, WATCH_MASK,
-    WATCH_SHIFT, count_ext_record_words, count_ext_words_before,
+    MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
+    PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG,
+    ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement,
+    WATCH_ALL_WITH_SCROLL, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, count_ext_record_words,
+    count_ext_words_before,
 };
 
 /// The font size of `Ui::badge`, in pixels.
@@ -1584,13 +1586,45 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Puts an overlay against the right edge of the inner box of its parent.
+    /// Keeps the element in the flow of its parent and holds it at the top of the content box of the nearest scroll container
+    /// above it that scrolls on y, or of the page, while the scroll would carry it out of view, like sticky positioning at
+    /// the top in CSS. It never leaves the inner box of its parent, so a section header gives way to the next section, and a
+    /// header that is a child of the scroll container stays through all of its content. `anchor_bottom` holds it at the
+    /// bottom, and `offset` sets the distance from the edge. The element with its children is drawn after the flow siblings
+    /// written before the next overlay sibling, and after all of them when no overlay sibling follows it. Tab moves the
+    /// focus clear of it. It drops `overlay` and keeps `sticky_x`, so `sticky_y().sticky_x()` is `sticky_xy()`.
+    pub const fn sticky_y(mut self) -> Self {
+        let flags = self.element.layout_flags & !(PLACEMENT_OVERLAY << PLACEMENT_SHIFT);
+        self.element.layout_flags = flags | PLACEMENT_STICKY_Y << PLACEMENT_SHIFT;
+        self
+    }
+
+    /// Like `sticky_y` on x, at the left edge of the content box of the nearest scroll container above it that scrolls on x,
+    /// or of the page, and at the right edge with `anchor_right`. The first column of a table that scrolls sideways stays in
+    /// view this way. It drops `overlay` and keeps `sticky_y`.
+    pub const fn sticky_x(mut self) -> Self {
+        let flags = self.element.layout_flags & !(PLACEMENT_OVERLAY << PLACEMENT_SHIFT);
+        self.element.layout_flags = flags | PLACEMENT_STICKY_X << PLACEMENT_SHIFT;
+        self
+    }
+
+    /// `sticky_y` and `sticky_x` together, each axis to the nearest scroll container above it that scrolls on that axis, as
+    /// the corner cell of a table that scrolls both ways does.
+    pub const fn sticky_xy(mut self) -> Self {
+        let flags = self.element.layout_flags & !(PLACEMENT_OVERLAY << PLACEMENT_SHIFT);
+        self.element.layout_flags = flags | PLACEMENT_STICKY_XY << PLACEMENT_SHIFT;
+        self
+    }
+
+    /// Puts an overlay against the right edge of the inner box of its parent, and holds an element with `sticky_x` at the
+    /// right edge of its scroll container.
     pub const fn anchor_right(mut self) -> Self {
         self.element.layout_flags |= ANCHOR_INLINE_END;
         self
     }
 
-    /// Puts an overlay against the bottom edge of the inner box of its parent.
+    /// Puts an overlay against the bottom edge of the inner box of its parent, and holds an element with `sticky_y` at the
+    /// bottom edge of its scroll container, as a row of totals under a list does.
     pub const fn anchor_bottom(mut self) -> Self {
         self.element.layout_flags |= ANCHOR_BLOCK_END;
         self
@@ -1801,15 +1835,17 @@ impl Style {
     }
 
     /// Moves an overlay `x` pixels right and `y` pixels down from where its anchors put it, and a negative value moves it left or
-    /// up.
-    /// A guest frame with an offset on an element that is no overlay, or with an offset past `1 << 29` pixels, fails with
-    /// `InvalidElementExt`.
+    /// up. On a sticky element `x` and `y` are the distances it keeps inside the edges it sticks to, so `offset(0, 12)` with
+    /// `anchor_bottom` holds it 12 pixels above the bottom.
+    /// A guest frame with an offset on an element that is neither an overlay nor sticky, or with an offset past `1 << 29`
+    /// pixels, fails with `InvalidElementExt`.
     pub const fn offset(self, x: i32, y: i32) -> Style<Ext> {
         self.to_ext().offset(x, y)
     }
 
     /// Moves an overlay `x` thousandths of the inner width and `y` thousandths of the inner height of its parent from where its
-    /// anchors put it, from -10,000 to 10,000.
+    /// anchors put it, from -10,000 to 10,000. On a sticky element they are thousandths of the width and the height of the
+    /// scroll container it sticks to.
     pub const fn offset_permille(self, x: i32, y: i32) -> Style<Ext> {
         self.to_ext().offset_permille(x, y)
     }
@@ -2203,7 +2239,8 @@ pub enum Cursor {
 }
 
 /// Optional extra properties attached to a `Style`, such as hover and pressed `Paint` states,
-/// min and max size bounds, line gap, overlay offsets, cursor hints, drag capture, border sides, and `cq_*` lengths.
+/// min and max size bounds, line gap, offsets of overlays and sticky elements, cursor hints, drag capture, border sides,
+/// and `cq_*` lengths.
 /// When layered on an existing `Style`, `None` or `0` keeps the base value while an empty `Paint`
 /// clears the hover or pressed override.
 #[rustfmt::skip]
@@ -2514,7 +2551,8 @@ pub const fn icon_text(icon: char) -> &'static str {
 
 /// The `ext_idx` of the record of `table` equal to `record` among the records in its first `MAX_EXT_DEDUP_WORDS`
 /// words, or 0 when they hold none. The table holds whole records, so the scan steps from one mask word to the next.
-/// A record with `EXT_OFFSET` moves one overlay, so it gets 0 with no scan and is written again for every overlay.
+/// A record with `EXT_OFFSET` moves one overlay or holds one sticky element, so it gets 0 with no scan and is written again
+/// for every such element.
 // @PERF Compares word by word, because the equality of two slices of u32 can become a memcmp call on rv32im
 #[inline(always)]
 pub fn find_ext_idx(table: &[u32], record: &[u32]) -> u32 {
@@ -2821,5 +2859,19 @@ mod tests {
         assert_eq!(styled.element.bg_color, MOCHA_SURFACE0);
         assert_eq!(styled.element.width, 240);
         assert_eq!(styled.ext.min_w, 120);
+    }
+
+    // Catches a sticky axis that drops the other one, and an overlay that keeps a sticky bit, which Pass 0 refuses
+    #[test]
+    fn sticky_axes_combine_and_an_overlay_replaces_them() {
+        let placement = |style: Style| style.element.layout_flags & PLACEMENT_MASK;
+        let both = placement(Style::new().sticky_xy());
+        assert_eq!(placement(Style::new().sticky_y().sticky_x()), both);
+        assert_eq!(
+            placement(Style::new().overlay().sticky_x().sticky_y()),
+            both
+        );
+        let overlay = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
+        assert_eq!(placement(Style::new().sticky_xy().overlay()), overlay);
     }
 }

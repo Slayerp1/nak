@@ -40,10 +40,11 @@ use nak_abi::{
     LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
     MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL,
     MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_WATCH_ENTRIES,
-    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
-    PRIM_KIND_PIXELS, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB,
-    ROLE_TEXT_INPUT, UiElement, WATCH_ALL_WITH_SCROLL, WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SHIFT,
-    WatchEntry, count_ext_record_words, count_ext_words_before, is_forbidden_metadata_char,
+    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
+    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK,
+    ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_ALL_WITH_SCROLL, WATCH_FLAG_VISIBLE,
+    WATCH_MASK, WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
+    is_forbidden_metadata_char,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
 use scroll::OpenScroll;
@@ -51,24 +52,27 @@ use scroll::OpenScroll;
 mod scroll;
 
 pub(crate) const OVERLAY: u32 = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
+pub(crate) const STICKY_BITS: u32 = (PLACEMENT_STICKY_Y | PLACEMENT_STICKY_X) << PLACEMENT_SHIFT;
+const STICKY_AXIS_BITS: [u32; 2] = [
+    PLACEMENT_STICKY_X << PLACEMENT_SHIFT,
+    PLACEMENT_STICKY_Y << PLACEMENT_SHIFT,
+];
 pub(crate) const TEXT_INPUT_LEAF: u32 = LEAF_TEXT_INPUT << LEAF_KIND_SHIFT;
 pub(crate) const PIXELS_LEAF: u32 = LEAF_PIXELS << LEAF_KIND_SHIFT;
 /// The bits of `font_size` that pick the face of a text, which the glyphs and the metrics of a size are kept by.
 pub(crate) const FONT_FACE_BITS: u16 = FONT_BOLD | FONT_ITALIC | FONT_MONO;
 const FONT_DECORATION_BITS: u16 = FONT_UNDERLINE | FONT_STRIKETHROUGH;
 const BASELINE_CROSS: u32 = ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
-// The bits of `layout_flags` this Host does not lay out yet, the placements from `PLACEMENT_STICKY_Y` up, and the bits of
-// the Host
-const UNSUPPORTED_LAYOUT_BITS: u32 = (PLACEMENT_MASK & !OVERLAY)
-    | LAYOUT_HEIGHT_PERMILLE
-    | LAYOUT_SHOW_ON_HOVER
-    | LAYOUT_RESERVED_BITS
-    | LAYOUT_HOST_SIZED;
+// The bits of `layout_flags` this Host does not lay out yet, and the bits of the Host
+const UNSUPPORTED_LAYOUT_BITS: u32 =
+    LAYOUT_HEIGHT_PERMILLE | LAYOUT_SHOW_ON_HOVER | LAYOUT_RESERVED_BITS | LAYOUT_HOST_SIZED;
 // The bits of `dir_and_level` this Host refuses, the high bit of the direction for `DIR_RTL` and `DIR_AUTO` and the
 // reserved bits
 const UNSUPPORTED_DIR_AND_LEVEL_BITS: u8 = DIR_RTL | DIR_AND_LEVEL_RESERVED_BITS;
-// The bits of an element that Pass 0 handles out of the loop of the texts, a leaf kind, a scroll and the stick to the bottom
-const MARKED_ELEMENT_BITS: u32 = LEAF_KIND_MASK | SCROLL_BITS | LAYOUT_STICK_TO_BOTTOM;
+// The bits of an element that Pass 0 handles out of the loop of the texts, a leaf kind, a scroll, the stick to the bottom
+// and a sticky axis
+const MARKED_ELEMENT_BITS: u32 =
+    LEAF_KIND_MASK | SCROLL_BITS | LAYOUT_STICK_TO_BOTTOM | STICKY_BITS;
 // @SECURITY Every value of the ABI this Host does not implement fails the frame, so a guest built for a newer Host never
 // runs here with a part of its layout dropped. The container modes, the leaf kinds, the roles and the heading levels are
 // numbered in the order Hosts implement them, so the highest value of each covers what this Host lays out. Every main
@@ -721,6 +725,7 @@ pub struct CapturedFrame {
     device_px_elements : Vec<u32>,
     watched            : Vec<u32>,
     scroll_containers  : Vec<ScrollContainer>,
+    stickies           : Vec<StickyNode>,
     title              : String,
     frame_bytes_used   : u32,
     output_flags       : u32,
@@ -851,6 +856,7 @@ impl CapturedFrame {
         self.ext_words.clear();
         self.watched.clear();
         self.scroll_containers.clear();
+        self.stickies.clear();
         self.title.clear();
         self.frame_bytes_used = 0;
         self.output_flags = 0;
@@ -878,6 +884,7 @@ impl CapturedFrame {
         self.text_inputs.clear();
         self.cq_nodes.clear();
         self.scroll_containers.clear();
+        self.stickies.clear();
         self.holds_cq_lengths = false;
         self.awaits_cq_nodes = false;
         let ctx = arena.read_frame_context();
@@ -923,6 +930,7 @@ impl CapturedFrame {
             rgba_scratch: &mut self.rgba_scratch,
             text_inputs: &mut self.text_inputs,
             scroll_containers: &mut self.scroll_containers,
+            stickies: &mut self.stickies,
             readable_tail,
             has_invalid_text: false,
             awaits_cq_nodes: false,
@@ -1169,28 +1177,30 @@ pub fn capture_hidden_output(arena: &GuestArena, title: &mut String) -> Result<u
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct LayoutSolver {
-    frame              : CapturedFrame,
-    scratch            : Vec<LayoutNodeScratch>,
-    solved_node_count  : usize,
-    intrinsic          : Vec<IntrinsicNode>,
-    child_width_maxima : Vec<ChildWidthMaxima>,
-    min_widths         : Vec<MinWidthNode>,
-    baselines          : Vec<i32>,
-    owners             : Vec<u32>,
-    expand_h_indices   : Vec<u32>,
-    measure_key        : Option<[i64; 2]>,
-    place_key          : Option<PlaceKey>,
-    visible_indices    : Vec<u32>,
-    open_scrolls       : Vec<OpenScroll>,
-    hover_chain        : Vec<u32>,
-    is_hot_pressable   : bool,
-    solved_field       : Option<SolvedField>,
-    field_lines        : Vec<Range<usize>>,
-    solved_caret       : Option<ClipRect>,
-    preedit            : String,
-    composed           : Option<ComposedField>,
-    image_placements   : Vec<ImagePlacement>,
-    scale_permille     : u16,
+    frame               : CapturedFrame,
+    scratch             : Vec<LayoutNodeScratch>,
+    solved_node_count   : usize,
+    intrinsic           : Vec<IntrinsicNode>,
+    child_width_maxima  : Vec<ChildWidthMaxima>,
+    min_widths          : Vec<MinWidthNode>,
+    baselines           : Vec<i32>,
+    owners              : Vec<u32>,
+    expand_h_indices    : Vec<u32>,
+    measure_key         : Option<[i64; 2]>,
+    place_key           : Option<PlaceKey>,
+    visible_indices     : Vec<u32>,
+    paint_order         : Vec<u32>,
+    sticky_walk_indices : Vec<u32>,
+    open_scrolls        : Vec<OpenScroll>,
+    hover_chain         : Vec<u32>,
+    is_hot_pressable    : bool,
+    solved_field        : Option<SolvedField>,
+    field_lines         : Vec<Range<usize>>,
+    solved_caret        : Option<ClipRect>,
+    preedit             : String,
+    composed            : Option<ComposedField>,
+    image_placements    : Vec<ImagePlacement>,
+    scale_permille      : u16,
 }
 
 impl LayoutSolver {
@@ -1578,6 +1588,7 @@ impl LayoutSolver {
         self.measure_key = None;
         self.place_key = None;
         self.visible_indices.clear();
+        self.paint_order.clear();
         self.composed = None;
         self.image_placements.clear();
         // @INVARIANT The lines of a field cut the text of the frame they were solved in, so a frame left unsolved drops the solved field and its caret
@@ -1634,6 +1645,9 @@ impl LayoutSolver {
             self.measure_intrinsic_nodes(scale_permille, &mut fonts.metrics);
             if self.frame.awaits_cq_nodes || !self.frame.cq_nodes.is_empty() {
                 self.capture_cq_nodes();
+            }
+            if !self.frame.stickies.is_empty() {
+                self.find_sticky_scrollers();
             }
             self.measure_key = None;
         }
@@ -1934,6 +1948,62 @@ impl LayoutSolver {
         }
     }
 
+    /// How far into the box of the scroll container `container` on `axis` the sticky elements that can cover the element
+    /// `index` reach once stuck, from the start of the box and from its end, in the last solve. A sticky element counts when
+    /// it sticks to `container` on `axis`, is neither the element nor one of its ancestors, has a parent among those
+    /// ancestors, since it stays inside its parent, and overlaps the element on the other axis.
+    pub fn calculate_sticky_cover(&self, index: usize, container: usize, axis: usize) -> [i32; 2] {
+        let count = self.solved_node_count;
+        if self.frame.stickies.is_empty() || index >= count || container >= count {
+            return [0; 2];
+        }
+        let elements = self.frame.elements();
+        let mut ancestors = Vec::new();
+        let mut at = index;
+        while at != 0 {
+            at = elements[at].parent_idx as usize;
+            ancestors.push(at as u32);
+        }
+        ancestors.reverse();
+        let target = self.get_node_rect(index);
+        let other = 1 - axis;
+        let target_span = [[target.x, target.w], [target.y, target.h]][other];
+        let node = self.get_node_rect(container);
+        let [box_start, box_length] = [[node.x, node.w], [node.y, node.h]][axis];
+        let port = self.calculate_sticky_port(container);
+        let [port_start, port_end] = [port[axis], port[axis + 2]];
+        let port_sizes = [port[2] - port[0], port[3] - port[1]].map(|size| size.max(0));
+        let edges = [port_start - box_start, box_start + box_length - port_end].map(i64::from);
+        let end_anchors = [ANCHOR_INLINE_END, ANCHOR_BLOCK_END];
+        let mut cover = [0i64; 2];
+        for sticky in &self.frame.stickies {
+            let sticky_index = sticky.index as usize;
+            let flags = elements[sticky_index].layout_flags;
+            let parent = elements[sticky_index].parent_idx;
+            if sticky_index >= count
+                || sticky.scrollers[axis] as usize != container
+                || (flags & STICKY_AXIS_BITS[axis]) == 0
+                || sticky_index == index
+                || ancestors.binary_search(&sticky.index).is_ok()
+                || ancestors.binary_search(&parent).is_err()
+            {
+                continue;
+            }
+            let rect = self.get_node_rect(sticky_index);
+            let span = [[rect.x, rect.w], [rect.y, rect.h]][other];
+            let overlaps =
+                span[0] < target_span[0] + target_span[1] && target_span[0] < span[0] + span[1];
+            if !overlaps {
+                continue;
+            }
+            let inset = self.read_offset_block(sticky_index, port_sizes)[axis];
+            let size = i64::from([rect.w, rect.h][axis]);
+            let side = usize::from((flags & end_anchors[axis]) != 0);
+            cover[side] = cover[side].max(edges[side] + inset + size);
+        }
+        cover.map(|reach| reach.clamp(0, MAX_PX.into()) as i32)
+    }
+
     /// The View rect of the last solve, whose origin the node rects of that solve start from.
     pub fn get_solved_view_rect(&self) -> ClipRect {
         self.place_key
@@ -1994,6 +2064,14 @@ impl LayoutSolver {
         &self.scratch[..self.solved_node_count]
     }
 
+    fn paint_indices(&self) -> &[u32] {
+        if self.paint_order.is_empty() {
+            &self.visible_indices
+        } else {
+            &self.paint_order
+        }
+    }
+
     fn is_element_selectable(&self, index: usize) -> bool {
         let text = self.get_element_text(index);
         !text.is_empty()
@@ -2016,7 +2094,7 @@ impl LayoutSolver {
         is_hit: impl Fn(usize, &LayoutNodeScratch) -> bool,
     ) -> Option<usize> {
         let solved_nodes = self.get_solved_nodes();
-        self.visible_indices
+        self.paint_indices()
             .iter()
             .rev()
             .map(|&index| index as usize)
@@ -3612,9 +3690,116 @@ impl LayoutSolver {
         }
     }
 
+    // @PERF Stays cold and out of line, so Pass 1 of a frame with no sticky element pays one test of the length of the list
+    // @INVARIANT Each axis sticks to the nearest ancestor that scrolls on it, the root where none does, so a container that
+    // scrolls only on x leaves its sticky headers to the page on y. One walk in index order gives every element up to the
+    // last sticky the two containers above it, since a parent comes before its children, so a chain of any depth stays
+    // linear
+    #[cold]
+    #[inline(never)]
+    fn find_sticky_scrollers(&mut self) {
+        let elements = self.frame.elements();
+        let last = self
+            .frame
+            .stickies
+            .last()
+            .map_or(0, |node| node.index as usize);
+        let nearest = &mut self.sticky_walk_indices;
+        nearest.clear();
+        nearest.resize(2 * (last + 1), 0);
+        for index in 1..=last {
+            let parent = elements[index].parent_idx as usize;
+            let p_flags = elements[parent].layout_flags;
+            for axis in [HORIZONTAL, VERTICAL] {
+                nearest[2 * index + axis] = if (p_flags & SCROLL_AXIS_BITS[axis]) != 0 {
+                    parent as u32
+                } else {
+                    nearest[2 * parent + axis]
+                };
+            }
+        }
+        for node in &mut self.frame.stickies {
+            let at = 2 * node.index as usize;
+            node.scrollers = [nearest[at], nearest[at + 1]];
+        }
+    }
+
+    // @PERF Stays cold and out of line, so the place of a frame with no sticky element pays one test of the length of a list
+    // @INVARIANT The paint order holds the visible elements, a sticky element with its subtree right after the flow siblings
+    // before it and before the first overlay sibling after it, or else at the end of the subtree of its parent. Every subtree
+    // stays one run, so the ends of the runs and a walk with a stack order them in linear time. A child that a frame writes
+    // after the subtree of its parent closed starts a run under the nearest open element whose index is at most that of its
+    // parent, so every visible element is painted once. `visible_indices` keeps the tree order for the binary searches
+    #[cold]
+    #[inline(never)]
+    fn order_paint(&mut self) {
+        let elements = self.frame.elements();
+        let visible = &self.visible_indices;
+        let count = visible.len();
+        if count == 0 {
+            return;
+        }
+        let flags_of = |position: usize| elements[visible[position] as usize].layout_flags;
+        // The end of the subtree of each position comes first, and the positions of the open ancestors follow it
+        let scratch = &mut self.sticky_walk_indices;
+        scratch.clear();
+        scratch.resize(count, count as u32);
+        for position in 0..count {
+            let parent = elements[visible[position] as usize].parent_idx;
+            while scratch.len() > count {
+                let open = scratch[scratch.len() - 1] as usize;
+                if visible[open] <= parent {
+                    break;
+                }
+                scratch[open] = position as u32;
+                scratch.pop();
+            }
+            scratch.push(position as u32);
+        }
+        scratch.truncate(count);
+        // The positions left to paint follow the ends, each element pushing its children in reverse paint order
+        let order = &mut self.paint_order;
+        order.clear();
+        scratch.push(0);
+        while scratch.len() > count {
+            let start = scratch[scratch.len() - 1] as usize;
+            scratch.pop();
+            order.push(visible[start]);
+            let end = scratch[start] as usize;
+            let first_pushed = scratch.len();
+            let mut segment = start + 1;
+            let mut child = start + 1;
+            loop {
+                let is_end = child >= end;
+                if is_end || is_overlay(flags_of(child)) {
+                    let mut sticky = segment;
+                    while sticky < child {
+                        if (flags_of(sticky) & STICKY_BITS) != 0 {
+                            scratch.push(sticky as u32);
+                        }
+                        sticky = scratch[sticky] as usize;
+                    }
+                    if is_end {
+                        break;
+                    }
+                    scratch.push(child as u32);
+                    child = scratch[child] as usize;
+                    segment = child;
+                } else {
+                    if (flags_of(child) & STICKY_BITS) == 0 {
+                        scratch.push(child as u32);
+                    }
+                    child = scratch[child] as usize;
+                }
+            }
+            scratch[first_pushed..].reverse();
+        }
+    }
+
     // @PERF Stays out of line, so `solve` carries only the decisions
     // @PERF The loop reads the parent and the flags of an element first and its paddings and shadow after the parent clip,
-    // and an overlay, the child of a spread and the start of a line run out of line, so the registers keep the cursor work
+    // and an overlay, a sticky element, the child of a spread and the start of a line run out of line, so the registers keep
+    // the cursor work
     // of a row, a column and a line. With the whole element copied at the top of the loop, all of it inline and the fields
     // of the scratch in the order rustc chose, the place and emit row of the dashboard was 4 % slower
     #[inline(never)]
@@ -3622,6 +3807,7 @@ impl LayoutSolver {
         let view_rect = placed.view_rect;
         let n = self.frame.elements.len();
         self.visible_indices.clear();
+        self.paint_order.clear();
         for i in 0..n {
             let UiElement {
                 parent_idx,
@@ -3640,8 +3826,9 @@ impl LayoutSolver {
             } else {
                 let p = parent_idx as usize;
                 let p_flags = self.frame.elements()[p].layout_flags;
-                if is_overlay(flags) {
-                    self.place_overlay(i, p);
+                // @PERF One test of the placement field sends an overlay and a sticky element out of the loop
+                if (flags & PLACEMENT_MASK) != 0 {
+                    self.place_positioned::<ALIGNS_BASELINES>(i, p, p_flags);
                 } else if container_mode(p_flags) == CONTAINER_WRAP_MASONRY {
                     // @INVARIANT The cursor step of the masonry parent placed this child, because the parent comes first in index order
                 } else if is_main_spread(p_flags) {
@@ -3710,6 +3897,9 @@ impl LayoutSolver {
                 }
             }
         }
+        if !self.frame.stickies.is_empty() {
+            self.order_paint();
+        }
     }
 
     // @PERF Stays out of line, so `solve` carries only the decisions
@@ -3741,12 +3931,21 @@ impl LayoutSolver {
             self.collect_hover_chain(hot_index);
         }
 
+        // @PERF One test per call swaps in the paint order of a frame with sticky elements, so the loop tests nothing more.
+        // With the order moved into a local `Vec` the test binary, which unwinds, gave the function a cleanup that frees it,
+        // so Windows kept `rbp` as the frame pointer and the loop state went to the stack, and the hit test and emit row of
+        // the dashboard was 3 to 5 % slower
+        let is_reordered = !self.paint_order.is_empty();
+        if is_reordered {
+            mem::swap(&mut self.paint_order, &mut self.visible_indices);
+        }
         for position in 0..self.visible_indices.len() {
             let i = self.visible_indices[position] as usize;
             let mut elem = self.frame.elements()[i];
-            // @INVARIANT Elements come in tree order, so the subtree of the innermost open scroll container ends at the first
-            // later element whose parent comes before it. With no container open the compare is against 0 and never holds,
-            // so the loop pays one compare per element
+            // @INVARIANT Elements come in tree order or in the paint order, which keeps every subtree in one run and moves a
+            // sticky subtree only past whole runs of its siblings. So the subtree of the innermost open scroll container ends
+            // at the first later element whose parent comes before it. With no container open the compare is against 0 and
+            // never holds, so the loop pays one compare per element
             if elem.parent_idx < open_top {
                 open_top = self.close_scroll_containers(
                     elem.parent_idx,
@@ -3957,6 +4156,9 @@ impl LayoutSolver {
                 }
             }
         }
+        if is_reordered {
+            mem::swap(&mut self.paint_order, &mut self.visible_indices);
+        }
         // @INVARIANT The root closes after every element, so its scrollbar and its border lie over every overlay of the page
         while let Some(open) = self.open_scrolls.pop() {
             self.write_scroll_closing(
@@ -3974,6 +4176,107 @@ impl LayoutSolver {
             dropped_primitives: dropped,
             ..LayoutSolveResult::default()
         }
+    }
+
+    // An overlay takes its place from its anchors. A sticky element takes the place of the flow first, so it leaves its room
+    // in the flow there, and then moves to stay inside the scrollport, before any child reads its box
+    #[cold]
+    #[inline(never)]
+    fn place_positioned<const ALIGNS_BASELINES: bool>(
+        &mut self,
+        index: usize,
+        parent: usize,
+        p_flags: u32,
+    ) {
+        if is_overlay(self.frame.elements()[index].layout_flags) {
+            self.place_overlay(index, parent);
+            return;
+        }
+        if container_mode(p_flags) == CONTAINER_WRAP_MASONRY {
+            // @INVARIANT The cursor step of the masonry parent placed this child, because the parent comes first in index order
+        } else if is_main_spread(p_flags) {
+            self.place_spread_child::<ALIGNS_BASELINES>(index, parent, p_flags);
+        } else {
+            self.place_flow_child::<ALIGNS_BASELINES>(index, parent, p_flags);
+        }
+        self.stick_to_scrollport(index, parent);
+    }
+
+    // @INVARIANT On each axis it sticks on, a sticky element moves only toward the edge of the scrollport it sticks to, as
+    // `ComputeStickyOffset` of Chromium does, so a box that overflows its parent stays where the flow put it. It stays
+    // inside the content box of its parent, which for a parent that scrolls on that axis is the whole content
+    #[cold]
+    #[inline(never)]
+    fn stick_to_scrollport(&mut self, index: usize, parent: usize) {
+        let Some(at) = (self.frame.stickies)
+            .binary_search_by_key(&(index as u32), |node| node.index)
+            .ok()
+        else {
+            return;
+        };
+        let scrollers = self.frame.stickies[at].scrollers;
+        let flags = self.frame.elements()[index].layout_flags;
+        let ports = scrollers.map(|scroller| self.calculate_sticky_port(scroller as usize));
+        let port_sizes = [ports[0][2] - ports[0][0], ports[1][3] - ports[1][1]];
+        let insets = self.read_offset_block(index, port_sizes.map(|size| size.max(0)));
+        let end_anchors = [ANCHOR_INLINE_END, ANCHOR_BLOCK_END];
+        let node = self.scratch[index];
+        let mut position = [node.x, node.y];
+        let sizes = [i64::from(node.w), i64::from(node.h)];
+        for axis in [HORIZONTAL, VERTICAL] {
+            if (flags & STICKY_AXIS_BITS[axis]) == 0 {
+                continue;
+            }
+            let [port_start, port_end] = [ports[axis][axis], ports[axis][axis + 2]].map(i64::from);
+            let [parent_start, parent_end] = self.calculate_sticky_bounds(parent, axis);
+            let natural = i64::from(position[axis]);
+            let at = if (flags & end_anchors[axis]) != 0 {
+                natural.min((port_end - insets[axis] - sizes[axis]).max(parent_start))
+            } else {
+                natural.max((port_start + insets[axis]).min(parent_end - sizes[axis]))
+            };
+            position[axis] = at.clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32;
+        }
+        [self.scratch[index].x, self.scratch[index].y] = position;
+    }
+
+    // The left, top, right and bottom edges of the content box of `scroller`, the rect sticky positioning holds a box inside
+    // in Chromium and Firefox. The padding of a scroll container keeps a sticky child off its edges and the scrollbar band
+    // stays on the box inside the border
+    fn calculate_sticky_port(&self, scroller: usize) -> [i32; 4] {
+        let [left, top, right, bottom] = self.calculate_scrollport(scroller);
+        let [pad_top, pad_right, pad_bottom, pad_left] =
+            self.frame.elements()[scroller].padding.map(i32::from);
+        [
+            left + pad_left,
+            top + pad_top,
+            right - pad_right,
+            bottom - pad_bottom,
+        ]
+    }
+
+    fn calculate_sticky_bounds(&self, parent: usize, axis: usize) -> [i64; 2] {
+        let elem = &self.frame.elements()[parent];
+        let node = &self.scratch[parent];
+        let [pad_start, pad_end] = if axis == VERTICAL {
+            [elem.padding[0], elem.padding[2]]
+        } else {
+            [elem.padding[3], elem.padding[1]]
+        }
+        .map(i64::from);
+        let box_start = i64::from([node.x, node.y][axis]);
+        if (elem.layout_flags & SCROLL_AXIS_BITS[axis]) != 0
+            && let Some(at) = self.frame.find_scroll_record(parent)
+        {
+            let record = &self.frame.scroll_containers[at];
+            let content_start = box_start - i64::from(record.offset[axis]);
+            return [
+                content_start + pad_start,
+                content_start + i64::from(record.content[axis]) - pad_end,
+            ];
+        }
+        let inner = i64::from([node.inner_w, node.inner_h][axis]);
+        [box_start + pad_start, box_start + pad_start + inner]
     }
 
     #[cold]
@@ -4195,30 +4498,33 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn add_overlay_offset(&self, index: usize, parent: usize, position: [i32; 2]) -> [i32; 2] {
+        let parent_node = &self.scratch[parent];
+        let offset = self.read_offset_block(index, [parent_node.inner_w, parent_node.inner_h]);
+        [HORIZONTAL, VERTICAL].map(|axis| {
+            let at = i64::from(position[axis]) + offset[axis];
+            at.clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32
+        })
+    }
+
+    fn read_offset_block(&self, index: usize, base: [i32; 2]) -> [i64; 2] {
         let ext_words = &self.frame.ext_words;
         let ext_idx = self.frame.elements()[index].ext_idx as usize;
-        let mask = ext_words[ext_idx - 1];
-        if (mask & EXT_OFFSET) == 0 {
-            return position;
+        if ext_idx == 0 || (ext_words[ext_idx - 1] & EXT_OFFSET) == 0 {
+            return [0; 2];
         }
+        let mask = ext_words[ext_idx - 1];
         let block = ext_idx - 1 + count_ext_words_before(mask, EXT_OFFSET);
-        let parent_node = &self.scratch[parent];
-        let inner = [parent_node.inner_w, parent_node.inner_h];
         let permille_bits = [EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE];
         let scale_permille = i64::from(self.frame.find_block_scale(index));
-        let mut moved = position;
-        for axis in 0..2 {
+        [HORIZONTAL, VERTICAL].map(|axis| {
             let offset = i64::from(ext_words[block + axis] as i32);
-            let offset = if (mask & permille_bits[axis]) != 0 {
-                i64::from(inner[axis]) * offset / i64::from(MAX_PERMILLE)
+            if (mask & permille_bits[axis]) != 0 {
+                i64::from(base[axis]) * offset / i64::from(MAX_PERMILLE)
             } else {
                 let px = (offset * scale_permille).div_euclid(DEFAULT_SCALE_PERMILLE.into());
                 px.clamp((-MAX_OFFSET_PX).into(), MAX_OFFSET_PX.into())
-            };
-            let at = i64::from(position[axis]) + offset;
-            moved[axis] = at.clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32;
-        }
-        moved
+            }
+        })
     }
 
     // @INVARIANT The preedit goes into a copy of the field text at the caret, so Passes 1 to 4 lay it out while the guest buffer and the snapshot keep their text
@@ -4539,9 +4845,9 @@ impl ElementSink for &mut LayoutSolver {
         if ext_idx != 0 && (self.frame.ext_words[ext_idx - 1] & EXT_SIZING) != 0 {
             element.layout_flags |= LAYOUT_HOST_SIZED;
         }
-        if (element.layout_flags & SCROLL_BITS) != 0 {
+        if (element.layout_flags & (SCROLL_BITS | STICKY_BITS)) != 0 {
             self.frame
-                .record_scroll_container(element.id, element.layout_flags);
+                .record_marked_element(element.id, element.layout_flags);
         }
         self.frame.aligns_baselines |= (element.layout_flags & CROSS_ALIGN_MASK) == BASELINE_CROSS;
         self.frame.elements.push(CacheAlignedElement(element));
@@ -4705,6 +5011,14 @@ struct ComposedField {
     index: usize,
     text: String,
     preedit: Range<usize>,
+}
+
+/// A sticky element of a frame other than the root, and the element it sticks to on each axis, the nearest ancestor that
+/// scrolls on that axis or else the root. Pass 0 or the host sink records the element and Pass 1 finds the two ancestors.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct StickyNode {
+    index: u32,
+    scrollers: [u32; 2],
 }
 
 struct ImagePlacement {
@@ -4964,6 +5278,7 @@ struct Pass0Visitor<'a> {
     rgba_scratch      : &'a mut Vec<u8>,
     text_inputs       : &'a mut Vec<TextInput>,
     scroll_containers : &'a mut Vec<ScrollContainer>,
+    stickies          : &'a mut Vec<StickyNode>,
     readable_tail     : u32,
     has_invalid_text  : bool,
     awaits_cq_nodes   : bool,
@@ -5007,8 +5322,9 @@ impl ElementVisitor for Pass0Visitor<'_> {
                 cold_path();
                 return Err(LayoutError::InvalidElementExt { index });
             };
-            // @SECURITY An offset moves an overlay only, so an element in the flow with an offset fails the frame
-            if (mask & EXT_OFFSET) != 0 && !is_overlay(elem.layout_flags) {
+            // @SECURITY An offset moves an overlay or holds a sticky element inside its edge, so an element in the flow with an
+            // offset fails the frame
+            if (mask & EXT_OFFSET) != 0 && (elem.layout_flags & PLACEMENT_MASK) == 0 {
                 cold_path();
                 return Err(LayoutError::InvalidElementExt { index });
             }
@@ -5029,8 +5345,8 @@ impl ElementVisitor for Pass0Visitor<'_> {
             }
         }
 
-        // @PERF One test sends a text input, a picture and a scroll container out of the loop, so an element with none of
-        // them pays one test where it paid two before the scroll
+        // @PERF One test sends a text input, a picture, a scroll container and a sticky element out of the loop, so an
+        // element with none of them pays one test
         if (elem.layout_flags & MARKED_ELEMENT_BITS) != 0
             && let Some(text_len) = self.capture_marked_element(
                 arena,
@@ -5072,9 +5388,12 @@ impl ElementVisitor for Pass0Visitor<'_> {
 }
 
 impl Pass0Visitor<'_> {
-    // Returns the length of the text a leaf keeps, or `None` for a scroll container, whose text the loop copies
+    // Returns the length of the text a leaf keeps, or `None` for a scroll container or a sticky element, whose text the loop
+    // copies
     // @INVARIANT A leaf has no children to scroll and a text input scrolls its text by itself, so a leaf with a scroll fails
-    // the frame. The stick to the bottom pins the vertical scroll, so an element with it and no vertical scroll fails too
+    // the frame. The stick to the bottom pins the vertical scroll, so an element with it and no vertical scroll fails too.
+    // A sticky element stays in the flow and sticks to an edge, so a sticky bit with the bit of an overlay or with a center
+    // anchor fails the frame. The root is placed as the root, so its sticky bits need no record
     #[cold]
     #[inline(never)]
     fn capture_marked_element(
@@ -5087,13 +5406,27 @@ impl Pass0Visitor<'_> {
         offset: u32,
         len: u32,
     ) -> Result<Option<u32>, LayoutError> {
+        // The error names the flags the guest wrote, without the bit Pass 0 set for a sizing block
+        let refusal = LayoutError::UnsupportedLayoutFlags {
+            index,
+            flags: flags & !LAYOUT_HOST_SIZED,
+        };
+        if (flags & STICKY_BITS) != 0 {
+            if (flags & (OVERLAY | ANCHOR_CENTER_INLINE | ANCHOR_CENTER_BLOCK)) != 0 {
+                return Err(refusal);
+            }
+            if index != 0 {
+                self.stickies.push(StickyNode {
+                    index: index as u32,
+                    ..StickyNode::default()
+                });
+            }
+        }
         let leaf_kind = flags & LEAF_KIND_MASK;
         let sticks_to_bottom = (flags & LAYOUT_STICK_TO_BOTTOM) != 0;
         if (flags & SCROLL_BITS) != 0 || sticks_to_bottom {
             if leaf_kind != 0 || (sticks_to_bottom && (flags & LAYOUT_SCROLL_Y) == 0) {
-                // The error names the flags the guest wrote, without the bit Pass 0 set for a sizing block
-                let flags = flags & !LAYOUT_HOST_SIZED;
-                return Err(LayoutError::UnsupportedLayoutFlags { index, flags });
+                return Err(refusal);
             }
             self.has_fit_content |= is_fit_content_box(flags);
             self.scroll_containers.push(ScrollContainer {
@@ -5259,8 +5592,9 @@ fn capture_title(
 // @SECURITY A record lies whole inside the table, its mask names a component and no unknown bit, the reserved bits of its
 // sizing, lengths and track blocks are 0, a lengths block moves at least one length and a font in `1..=FONT_PX_MASK`, a
 // track has a floor below its ceil, its offsets lie inside their bounds and its cursor hint is at most `MAX_CURSOR`, so
-// every block it names is read inside the copy, a progress never divides by 0, an offset moves an overlay by at most
-// `MAX_OFFSET_PX` or ten inner sizes of its parent, and a hint names a cursor the Host knows
+// every block it names is read inside the copy, a progress never divides by 0, an offset moves an overlay or a sticky
+// element by at most `MAX_OFFSET_PX` or ten times its base, the inner size of the parent of an overlay and the content box
+// of the scroll container of a sticky element, and a hint names a cursor the Host knows
 // @PERF A record with paints only is checked here by its two paint bits, and a record with any other bit goes whole to
 // `read_valid_layout_mask`, so the Pass 0 loop holds no code and no register for the layout blocks. With the words of
 // every component counted in the loop, the two `cq` blocks made the Pass 0 of the dashboard 4 % slower
@@ -5414,10 +5748,11 @@ const fn hands_out_line_widths(flags: u32) -> bool {
     )
 }
 
-// @INVARIANT Pass 0 lets through only `PLACEMENT_FLOW` and `PLACEMENT_OVERLAY`, and the leaf kinds `LEAF_BOX`,
-// `LEAF_TEXT_INPUT` and `LEAF_PIXELS`, so the low bit of the placement and the two bits of the leaf kind name each
-// value. A test of the whole field made the place and emit row of the dashboard 4 % slower, so a value opened in Pass 0
-// with that bit set changes these tests first
+// @INVARIANT Pass 0 lets through only `PLACEMENT_FLOW`, `PLACEMENT_OVERLAY` and the three sticky values, none of which
+// sets the low bit of the placement, and the leaf kinds `LEAF_BOX`, `LEAF_TEXT_INPUT` and `LEAF_PIXELS`. So the low bit of
+// the placement and the two bits of the leaf kind name each value, and a sticky element counts as flow in every test of
+// the overlay bit. A test of the whole field made the place and emit row of the dashboard 4 % slower, so a value opened
+// in Pass 0 with that bit set changes these tests first
 #[inline(always)]
 const fn is_overlay(flags: u32) -> bool {
     (flags & OVERLAY) != 0

@@ -1789,7 +1789,9 @@ impl View {
     }
 
     // Every scroll container around the element moves on each axis it scrolls, from the innermost out, as far as the element
-    // needs to come inside its box on that axis, and the element moves with each of them. A container it moves drops its
+    // needs to come inside its box on that axis, and the element moves with each of them. The box leaves out what the sticky
+    // elements that can cover the element take of it once stuck, so the element lands clear of a stuck header, and the range
+    // stays inside the box with its start at most its end when they fill the box whole. A container it moves drops its
     // glide, so the glide never carries the element out of sight again
     fn scroll_focus_into_view(&mut self) {
         let Some(index) = self
@@ -1809,13 +1811,18 @@ impl View {
                     continue;
                 };
                 let frame = self.solver.get_node_rect(container);
-                let [frame_start, frame_length] = [[frame.x, frame.w], [frame.y, frame.h]][axis];
-                let past_end = start + length - (frame_start + frame_length);
+                let [box_start, box_length] = [[frame.x, frame.w], [frame.y, frame.h]][axis];
+                let [start_cover, end_cover] =
+                    self.solver.calculate_sticky_cover(index, container, axis);
+                let start_cover = start_cover.min(box_length.max(0));
+                let range_start = box_start + start_cover;
+                let range_length = (box_length - start_cover - end_cover).max(0);
+                let past_end = start + length - (range_start + range_length);
                 let before = self.input.scrolls.find_offset(id)[axis];
-                let delta_px = if start < frame_start {
-                    frame_start - start
+                let delta_px = if start < range_start {
+                    range_start - start
                 } else if past_end > 0 {
-                    -past_end.min(start - frame_start)
+                    -past_end.min(start - range_start)
                 } else {
                     0
                 };

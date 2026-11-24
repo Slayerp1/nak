@@ -4,9 +4,9 @@
 
 use super::{
     CapturedFrame, ClipRect, FontMetrics, IdRefusal, LayoutError, LayoutSolver, MAX_PX,
-    PointerTarget, ScrollContainer, WrapLine, align_wrap_line, build_box_primitive, clamp_to_px,
-    container_mode, is_baseline_row, is_fit_content_box, is_overlay, measure_unwrapped_text,
-    read_border_sides, read_size_bounds,
+    PointerTarget, STICKY_BITS, ScrollContainer, StickyNode, WrapLine, align_wrap_line,
+    build_box_primitive, clamp_to_px, container_mode, is_baseline_row, is_fit_content_box,
+    is_overlay, measure_unwrapped_text, read_border_sides, read_size_bounds,
 };
 use crate::scale::to_device_size;
 use crate::scroll::{
@@ -83,21 +83,8 @@ impl LayoutSolver {
         axis: usize,
         chrome_scale_permille: u16,
     ) -> ClipRect {
-        let elem = &self.frame.elements()[index];
-        let border_sides = read_border_sides(&self.frame.ext_words, elem);
-        let inset = |side: u8| {
-            if border_sides == 0 || (border_sides & side) != 0 {
-                i32::from(elem.border_width)
-            } else {
-                0
-            }
-        };
-        let node = &self.scratch[index];
         let band_px = to_device_size(SCROLLBAR_BAND_PX.into(), chrome_scale_permille) as i32;
-        let left = node.x + inset(BORDER_LEFT);
-        let right = node.x + node.w - inset(BORDER_RIGHT);
-        let top = node.y + inset(BORDER_TOP);
-        let bottom = node.y + node.h - inset(BORDER_BOTTOM);
+        let [left, top, right, bottom] = self.calculate_scrollport(index);
         let corner = if self.has_scroll_corner(index) {
             band_px
         } else {
@@ -160,7 +147,7 @@ impl LayoutSolver {
         let elements = self.frame.elements();
         let mut top = None;
         let mut hot_index = None;
-        for &index in self.visible_indices.iter().rev() {
+        for &index in self.paint_indices().iter().rev() {
             let index = index as usize;
             if solved_nodes[index].clip_rect.contains(mouse_x, mouse_y) {
                 top = top.or(Some(index));
@@ -250,17 +237,26 @@ impl CapturedFrame {
     }
 
     // @PERF Stays cold and out of line, so `write_element` keeps the body `Ui::emit` takes inline
+    // @INVARIANT The root is placed as the root, so its sticky bits need no record
     #[cold]
     #[inline(never)]
-    pub(super) fn record_scroll_container(&mut self, id: u64, flags: u32) {
+    pub(super) fn record_marked_element(&mut self, id: u64, flags: u32) {
         let index = self.elements.len() as u32;
-        self.scroll_containers.push(ScrollContainer {
-            index,
-            id,
-            sticks_to_bottom: (flags & LAYOUT_STICK_TO_BOTTOM) != 0,
-            ..ScrollContainer::default()
-        });
-        self.has_fit_content |= is_fit_content_box(flags);
+        if (flags & SCROLL_BITS) != 0 {
+            self.scroll_containers.push(ScrollContainer {
+                index,
+                id,
+                sticks_to_bottom: (flags & LAYOUT_STICK_TO_BOTTOM) != 0,
+                ..ScrollContainer::default()
+            });
+            self.has_fit_content |= is_fit_content_box(flags);
+        }
+        if (flags & STICKY_BITS) != 0 && index != 0 {
+            self.stickies.push(StickyNode {
+                index,
+                ..StickyNode::default()
+            });
+        }
     }
 
     pub(super) fn find_scroll_record(&self, index: usize) -> Option<usize> {
@@ -281,6 +277,27 @@ impl CapturedFrame {
 }
 
 impl LayoutSolver {
+    // The left, top, right and bottom edges of the box of `index` in the last placement inside each side its border draws at
+    // rest, where no side set draws all four, the padding box of CSS that a scroll container scrolls in
+    pub(super) fn calculate_scrollport(&self, index: usize) -> [i32; 4] {
+        let elem = &self.frame.elements()[index];
+        let border_sides = read_border_sides(&self.frame.ext_words, elem);
+        let inset = |side: u8| {
+            if border_sides == 0 || (border_sides & side) != 0 {
+                i32::from(elem.border_width)
+            } else {
+                0
+            }
+        };
+        let node = &self.scratch[index];
+        [
+            node.x + inset(BORDER_LEFT),
+            node.y + inset(BORDER_TOP),
+            node.x + node.w - inset(BORDER_RIGHT),
+            node.y + node.h - inset(BORDER_BOTTOM),
+        ]
+    }
+
     // @PERF Stays cold and out of line, so the Pass 3 loop pays one test for the boxes with bounds and the scroll containers
     // @INVARIANT A scroll container measures its content at every height and keeps it in its record, on x from the final
     // widths of Pass 2. With `scroll_y` its box is its height, the least of its bounds where a parent whose height does not

@@ -147,7 +147,6 @@ const FLUID_FIXED_NOTE: &str = "This line keeps its size.";
 const CARD_LIST: u64 = id("card_list");
 const OUTER_LIST: u64 = id("outer_list");
 const INNER_LIST: u64 = id("inner_list");
-const STRIP: u64 = id("strip");
 const WIDE_TABLE: u64 = id("wide_table");
 const CAROUSEL: u64 = id("carousel");
 const MAP: u64 = id("map");
@@ -209,14 +208,8 @@ const INNER_LIST_H: u16 = 110;
 const OUTER_ROWS: u32 = 30;
 const INNER_AT_ROW: u32 = 2;
 const INNER_ROWS: u32 = 30;
-const STRIP_CARD_W: u16 = 160;
 const CHAT_CARD_W: u16 = 300;
 const CHAT_ID_NAME: &str = "chat";
-const COLORS: [&str; 14] = [
-    "Red", "Orange", "Amber", "Yellow", "Lime", "Green", "Teal", "Cyan", "Sky", "Blue", "Indigo",
-    "Violet", "Purple", "Pink",
-];
-const SHADES: [&str; 3] = ["Light ", "", "Dark "];
 
 static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
 // @PERF The App starts all zeros and takes its first values in the first frame, because one other value puts the whole App
@@ -723,16 +716,6 @@ fn write_scroll(ui: &mut Ui, chat_messages: u32) {
                 }
             });
             ui.button(NEW_MESSAGE, "New message", Variant::Primary);
-        });
-        ui.container(card.w(STRIP_CARD_W), |ui| {
-            ui.text(title, "No scrollbar");
-            ui.container(pane.expand_w().hide_scrollbar().id(STRIP), |ui| {
-                for color in COLORS {
-                    for shade in SHADES {
-                        ui.text(row, (shade, color));
-                    }
-                }
-            });
         });
         write_sideways_scrolls(ui, title, row);
     });

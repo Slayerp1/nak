@@ -1747,7 +1747,7 @@ fn a_showcase_resize_moves_the_fluid_card_with_no_guest_code() {
 // Catches a scroll container of the showcase that loses its id or its scroll on its axis, a card that grows past its `max_h`
 // with the list inside it, and a chat whose new messages land below its box.
 #[test]
-fn the_showcase_scroll_section_holds_eight_containers_that_each_scroll() {
+fn the_showcase_scroll_section_holds_seven_containers_that_each_scroll() {
     let files = GuestFiles::write("scroll_section", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
@@ -1764,13 +1764,7 @@ fn the_showcase_scroll_section_holds_eight_containers_that_each_scroll() {
             .find(|record| record.id == id(name))
             .unwrap_or_else(|| panic!("the showcase has the scroll container {name}"))
     };
-    for name in [
-        "card_list",
-        "outer_list",
-        "inner_list",
-        "strip",
-        "chat",
-    ] {
+    for name in ["card_list", "outer_list", "inner_list", "chat"] {
         let record = find_record(name);
         assert!(solver.calculate_max_scroll(record)[1] > 0, "{name} scrolls");
     }

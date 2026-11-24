@@ -60,7 +60,6 @@ const BASELINE_CROSS: u32 = ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
 // The bits of `layout_flags` this Host does not lay out yet, the placements from `PLACEMENT_STICKY_Y` up, and the bits of
 // the Host
 const UNSUPPORTED_LAYOUT_BITS: u32 = (PLACEMENT_MASK & !OVERLAY)
-    | LAYOUT_STICK_TO_BOTTOM
     | LAYOUT_HEIGHT_PERMILLE
     | LAYOUT_SHOW_ON_HOVER
     | LAYOUT_RESERVED_BITS
@@ -68,8 +67,8 @@ const UNSUPPORTED_LAYOUT_BITS: u32 = (PLACEMENT_MASK & !OVERLAY)
 // The bits of `dir_and_level` this Host refuses, the high bit of the direction for `DIR_RTL` and `DIR_AUTO` and the
 // reserved bits
 const UNSUPPORTED_DIR_AND_LEVEL_BITS: u8 = DIR_RTL | DIR_AND_LEVEL_RESERVED_BITS;
-// The bits of an element that Pass 0 handles out of the loop of the texts, a leaf kind and a scroll
-const MARKED_ELEMENT_BITS: u32 = LEAF_KIND_MASK | SCROLL_BITS;
+// The bits of an element that Pass 0 handles out of the loop of the texts, a leaf kind, a scroll and the stick to the bottom
+const MARKED_ELEMENT_BITS: u32 = LEAF_KIND_MASK | SCROLL_BITS | LAYOUT_STICK_TO_BOTTOM;
 // @SECURITY Every value of the ABI this Host does not implement fails the frame, so a guest built for a newer Host never
 // runs here with a part of its layout dropped. The container modes, the leaf kinds, the roles and the heading levels are
 // numbered in the order Hosts implement them, so the highest value of each covers what this Host lays out. Every main
@@ -593,12 +592,13 @@ pub struct LayoutSolveResult {
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScrollContainer {
-    pub index       : u32,
-    pub id          : u64,
-    pub content     : [i32; 2],
-    pub offset      : [i32; 2],
+    pub index            : u32,
+    pub id               : u64,
+    pub content          : [i32; 2],
+    pub offset           : [i32; 2],
     /// Whether the last solve drew the bar of each axis wide.
-    pub active_bars : [bool; 2],
+    pub active_bars      : [bool; 2],
+    pub sticks_to_bottom : bool,
 }
 
 /// What the pointer takes in a solve, a bar or else the element it hovers.
@@ -5074,7 +5074,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
 impl Pass0Visitor<'_> {
     // Returns the length of the text a leaf keeps, or `None` for a scroll container, whose text the loop copies
     // @INVARIANT A leaf has no children to scroll and a text input scrolls its text by itself, so a leaf with a scroll fails
-    // the frame
+    // the frame. The stick to the bottom pins the vertical scroll, so an element with it and no vertical scroll fails too
     #[cold]
     #[inline(never)]
     fn capture_marked_element(
@@ -5088,8 +5088,9 @@ impl Pass0Visitor<'_> {
         len: u32,
     ) -> Result<Option<u32>, LayoutError> {
         let leaf_kind = flags & LEAF_KIND_MASK;
-        if (flags & SCROLL_BITS) != 0 {
-            if leaf_kind != 0 {
+        let sticks_to_bottom = (flags & LAYOUT_STICK_TO_BOTTOM) != 0;
+        if (flags & SCROLL_BITS) != 0 || sticks_to_bottom {
+            if leaf_kind != 0 || (sticks_to_bottom && (flags & LAYOUT_SCROLL_Y) == 0) {
                 // The error names the flags the guest wrote, without the bit Pass 0 set for a sizing block
                 let flags = flags & !LAYOUT_HOST_SIZED;
                 return Err(LayoutError::UnsupportedLayoutFlags { index, flags });
@@ -5098,6 +5099,7 @@ impl Pass0Visitor<'_> {
             self.scroll_containers.push(ScrollContainer {
                 index: index as u32,
                 id,
+                sticks_to_bottom,
                 ..ScrollContainer::default()
             });
         }

@@ -176,6 +176,16 @@ impl ScrollStates {
             .map_or(0, |state| state.max[bar.axis])
     }
 
+    /// Whether the vertical scroll of the container `id` keeps to the bottom of its content, as it does before its first
+    /// user move and after a user move whose destination reached the bottom.
+    pub fn is_stuck(&self, id: u64) -> bool {
+        self.by_id.get(&id).is_none_or(|state| state.is_stuck)
+    }
+
+    pub fn is_gliding(&self, bar: Scrollbar) -> bool {
+        (self.by_id.get(&bar.id)).is_some_and(|state| state.glides[bar.axis].is_active())
+    }
+
     /// Moves `bar` by `delta_px` toward its start inside its range, and returns whether it moved.
     pub fn scroll_by(&mut self, bar: Scrollbar, delta_px: i32) -> bool {
         let Some(state) = self.by_id.get_mut(&bar.id) else {
@@ -188,6 +198,7 @@ impl ScrollStates {
         let has_moved = state.offset[bar.axis] != offset;
         if has_moved {
             self.advance_epoch();
+            self.record_user_move(bar);
         }
         has_moved
     }
@@ -203,6 +214,7 @@ impl ScrollStates {
         let has_moved = state.offset[bar.axis] != previous;
         if has_moved {
             self.advance_epoch();
+            self.record_user_move(bar);
         }
         has_moved
     }
@@ -212,7 +224,11 @@ impl ScrollStates {
             return false;
         };
         let [offset, max] = [state.offset[bar.axis], state.max[bar.axis]];
-        state.glides[bar.axis].add(delta_px, offset, max)
+        let has_taken = state.glides[bar.axis].add(delta_px, offset, max);
+        if has_taken {
+            self.record_user_move(bar);
+        }
+        has_taken
     }
 
     /// Ends the glide of `bar` and returns the pixels it had left.
@@ -274,8 +290,9 @@ impl ScrollStates {
     }
 
     /// Writes back the offsets the solve placed `records` at and the range `find_max` gives each, with no new epoch, so a
-    /// content that shrank and grew again keeps the scroll the shrink cut. With `prunes`, the states of the containers the
-    /// frame no longer holds go, their glides with them.
+    /// content that shrank and grew again keeps the scroll the shrink cut. A glide of a container stuck to the bottom takes
+    /// the growth of its range, so it ends at the new bottom. With `prunes`, the states of the containers the frame no
+    /// longer holds go, their glides with them.
     pub fn keep_solved(
         &mut self,
         records: &[ScrollContainer],
@@ -284,8 +301,14 @@ impl ScrollStates {
     ) {
         for record in records {
             let state = self.by_id.entry(record.id).or_default();
+            let max = find_max(record);
+            let growth = max[VERTICAL] - state.max[VERTICAL];
             state.offset = record.offset;
-            state.max = find_max(record);
+            let glide = &mut state.glides[VERTICAL];
+            if record.sticks_to_bottom && state.is_stuck && glide.is_active() && growth > 0 {
+                glide.add(-growth, record.offset[VERTICAL], max[VERTICAL]);
+            }
+            state.max = max;
         }
         if prunes {
             let kept = &mut self.kept_ids;
@@ -311,6 +334,18 @@ impl ScrollStates {
 
     fn advance_epoch(&mut self) {
         self.epoch = NEXT_SCROLL_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+
+    // @INVARIANT A user move on y keeps the container stuck to the bottom when its destination reaches the bottom, so a
+    // glide toward the bottom sticks from its first notch and a move up lets go before its glide starts
+    fn record_user_move(&mut self, bar: Scrollbar) {
+        if bar.axis != VERTICAL {
+            return;
+        }
+        let destination = self.calculate_glide_destination(bar);
+        if let Some(state) = self.by_id.get_mut(&bar.id) {
+            state.is_stuck = destination >= state.max[VERTICAL];
+        }
     }
 }
 
@@ -361,12 +396,27 @@ pub enum WheelStep {
 
 // The scroll of one container, with the largest scroll its last solve allowed, which every input reads, since the record
 // of a new frame holds no content until it is solved
-#[derive(Default)]
+#[rustfmt::skip]
 struct ScrollState {
-    offset: [i32; 2],
-    max: [i32; 2],
-    remainder: [f64; 2],
-    glides: [Glide; 2],
+    offset    : [i32; 2],
+    max       : [i32; 2],
+    remainder : [f64; 2],
+    glides    : [Glide; 2],
+    is_stuck  : bool,
+}
+
+// @INVARIANT A container starts stuck to the bottom, so a chat opens at its bottom and a content that fits keeps to the
+// bottom once it overflows
+impl Default for ScrollState {
+    fn default() -> Self {
+        Self {
+            offset: [0; 2],
+            max: [0; 2],
+            remainder: [0.0; 2],
+            glides: Default::default(),
+            is_stuck: true,
+        }
+    }
 }
 
 #[cfg(test)]

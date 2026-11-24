@@ -14,7 +14,8 @@
 //! window resizes re-run Host layout without invoking guest code unless the root element sets a `WATCH`.
 //! A container scrolls vertically only with `Style::scroll_y` and horizontally only with `Style::scroll_x`, the root
 //! included, and a container cuts off what reaches past its box on an axis it does not scroll (text inputs scroll on
-//! their own).
+//! their own). `Style::stick_to_bottom` scrolls vertically and keeps the container at the bottom of its content while
+//! the content grows, until a user scroll up.
 //!
 //! # Styles
 //!
@@ -76,12 +77,12 @@ use nak_abi::{
     ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_RESIZE_CORNER,
     ICON_RESIZE_X, ICON_RESIZE_Y, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, LAYOUT_EXPAND_H,
     LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
-    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS,
-    LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK,
-    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG,
-    ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement,
-    WATCH_ALL_WITH_SCROLL, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, count_ext_record_words,
-    count_ext_words_before,
+    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT,
+    MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, ROLE_BANNER,
+    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB,
+    ROLE_TEXT_INPUT, TextSplice, UiElement, WATCH_ALL_WITH_SCROLL, WATCH_BOX_AND_VIS, WATCH_MASK,
+    WATCH_SHIFT, count_ext_record_words, count_ext_words_before,
 };
 
 /// The font size of `Ui::badge`, in pixels.
@@ -1485,6 +1486,14 @@ impl<E: Copy> Style<E> {
     /// the height left. A text input or a pixels leaf with it fails the frame.
     pub const fn scroll_y(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_SCROLL_Y;
+        self
+    }
+
+    /// Scrolls the content of the element vertically as `scroll_y` does, and keeps it at the bottom of its content while
+    /// the content grows, for a chat or a log. It opens at the bottom. A scroll up lets it go, and a scroll back to the
+    /// bottom, End or the thumb dragged to the bottom keeps it there again.
+    pub const fn stick_to_bottom(mut self) -> Self {
+        self.element.layout_flags |= LAYOUT_SCROLL_Y | LAYOUT_STICK_TO_BOTTOM;
         self
     }
 

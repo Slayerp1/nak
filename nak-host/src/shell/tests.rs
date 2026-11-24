@@ -96,6 +96,8 @@ const FIELD_LINES: &str = "a\nb\nc\nd\ne\nf";
 const GLIDE_REFRESH_RATES: [u32; 3] = [60, 144, 240];
 const SMALL_GLYPH_PAGE_BYTES: u32 = 4096;
 const MEASURED_SHELL_FRAMES: u64 = 100;
+const SHOWCASE_NEW_MESSAGE: u64 = id("new_message");
+const SHOWCASE_CHAT_MESSAGES: usize = 12;
 
 // Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
 #[test]
@@ -1742,16 +1744,20 @@ fn a_showcase_resize_moves_the_fluid_card_with_no_guest_code() {
     assert!(find_progress(&shell).is_some_and(|narrow| narrow < wide));
 }
 
-// Catches a scroll container of the showcase that loses its id or its scroll on its axis, and a card that grows past its
-// `max_h` with the list inside it.
+// Catches a scroll container of the showcase that loses its id or its scroll on its axis, a card that grows past its `max_h`
+// with the list inside it, and a chat whose new messages land below its box.
 #[test]
-fn the_showcase_scroll_section_holds_seven_containers_that_each_scroll() {
+fn the_showcase_scroll_section_holds_eight_containers_that_each_scroll() {
     let files = GuestFiles::write("scroll_section", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     click_view_element(&mut shell, &mut buffers, item_id("section", 7));
     buffers.draw(&mut shell);
+    for _ in 0..SHOWCASE_CHAT_MESSAGES {
+        click_view_element(&mut shell, &mut buffers, SHOWCASE_NEW_MESSAGE);
+        buffers.draw(&mut shell);
+    }
     let solver = shell.get_view(0).get_solver();
     let find_record = |name: &str| {
         (solver.scroll_containers().iter())
@@ -1763,10 +1769,13 @@ fn the_showcase_scroll_section_holds_seven_containers_that_each_scroll() {
         "outer_list",
         "inner_list",
         "strip",
+        "chat",
     ] {
         let record = find_record(name);
         assert!(solver.calculate_max_scroll(record)[1] > 0, "{name} scrolls");
     }
+    let chat = find_record("chat");
+    assert_eq!(chat.offset[1], solver.calculate_max_scroll(chat)[1]);
     for (name, scrolls) in [
         ("wide_table", [true, false]),
         ("carousel", [true, false]),

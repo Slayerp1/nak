@@ -23,8 +23,8 @@ use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{Scrollbar, VERTICAL};
 use nak_abi::{
     ARENA_CODE_OFFSET, CONTAINER_ROW, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, NAK_MAGIC,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement, WIRE_STATUS_OK, WIRE_VERSION,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK,
+    NAK_MAGIC, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement, WIRE_STATUS_OK, WIRE_VERSION,
 };
 use nak_ui::item_id;
 use winit::event::Ime;
@@ -38,6 +38,7 @@ const CACHE_SCROLL_Y: i32 = 240;
 const CACHE_SLOT_COUNT: usize = 2;
 const LIST_BUTTON: u64 = nak_ui::id("list_button");
 const LIST_SCROLL_BAR: Scrollbar = Scrollbar::vertical(SCROLLED_LIST);
+const STUCK_LIST_FLAGS: u32 = LAYOUT_SCROLL_Y | LAYOUT_STICK_TO_BOTTOM;
 const SCROLLED_ROWS: usize = 20;
 const EDGE_VIEW_HEIGHTS: Range<i32> = 400..440;
 const SOLVE_ATLAS_BYTES: usize = 64 * 1024;
@@ -1294,6 +1295,71 @@ fn a_shrunk_list_lands_at_its_new_end_keeps_it_and_a_list_that_left_starts_at_it
     capture_list_frame(&mut view, &long);
     solve_list_view(&mut view, rect);
     assert_eq!(read_list_scroll(&view), 0);
+}
+
+// Catches a list stuck to the bottom that opens at its top, a new frame that leaves it above its new bottom, a wheel notch
+// up that keeps it pinned, and an End that leaves it free.
+#[test]
+fn a_list_stuck_to_the_bottom_follows_its_content_until_a_scroll_up_and_end_pins_it_again() {
+    let mut view = View::from_page(HostPage::Home);
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let frame = |rows| build_list_frame(rows, true, LAYOUT_SCROLL_Y, STUCK_LIST_FLAGS);
+    capture_list_frame(&mut view, &frame(SCROLLED_ROWS));
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), 20 * 40 - 300);
+    capture_list_frame(&mut view, &frame(SCROLLED_ROWS + 5));
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), 25 * 40 - 300);
+    assert!(view.scroll_target_by_wheel(LIST_SCROLL_BAR, 120, false));
+    capture_list_frame(&mut view, &frame(SCROLLED_ROWS + 10));
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), 25 * 40 - 300 - 120);
+    assert!(view.scroll_page_to(LIST_SCROLL_BAR, i32::MAX, false));
+    capture_list_frame(&mut view, &frame(SCROLLED_ROWS + 15));
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), 35 * 40 - 300);
+}
+
+// Catches a stuck list whose content fits that stays at its top once the content overflows, and a stuck list that loses
+// the bottom after its content shrank.
+#[test]
+fn a_stuck_list_that_fits_or_shrinks_keeps_to_its_bottom() {
+    let mut view = View::from_page(HostPage::Home);
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let frame = |rows| build_list_frame(rows, true, LAYOUT_SCROLL_Y, STUCK_LIST_FLAGS);
+    for (rows, offset) in [
+        (5, 0),
+        (SCROLLED_ROWS, 20 * 40 - 300),
+        (10, 100),
+        (SCROLLED_ROWS, 20 * 40 - 300),
+    ] {
+        capture_list_frame(&mut view, &frame(rows));
+        solve_list_view(&mut view, rect);
+        assert_eq!(read_list_scroll(&view), offset, "{rows} rows");
+    }
+}
+
+// Catches a glide toward the bottom of a stuck list that ends at the bottom of the frame it started in, a new frame that
+// jumps the list past its running glide, and a stuck flag taken from the offset a glide starts at.
+#[test]
+fn a_glide_toward_the_bottom_of_a_stuck_list_ends_at_the_bottom_a_new_frame_brings() {
+    let mut view = View::from_page(HostPage::Home);
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let frame = |rows| build_list_frame(rows, true, LAYOUT_SCROLL_Y, STUCK_LIST_FLAGS);
+    capture_list_frame(&mut view, &frame(SCROLLED_ROWS));
+    solve_list_view(&mut view, rect);
+    assert!(view.scroll_target_by_wheel(LIST_SCROLL_BAR, 400, false));
+    assert!(view.scroll_target_by_wheel(LIST_SCROLL_BAR, -400, true));
+    view.step_glides(Duration::from_millis(8));
+    solve_list_view(&mut view, rect);
+    let gliding = read_list_scroll(&view);
+    assert!(gliding > 100 && gliding < 20 * 40 - 300);
+    capture_list_frame(&mut view, &frame(SCROLLED_ROWS + 5));
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), gliding);
+    view.step_glides(Duration::from_secs(1));
+    assert!(!view.has_glide());
+    assert_eq!(read_list_scroll(&view), 25 * 40 - 300);
 }
 
 // Catches a focus that moves into a list scrolled away inside a page scrolled away and stays out of sight in either, a

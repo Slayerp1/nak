@@ -17,8 +17,8 @@ use crate::scroll::{
 use nak_abi::{
     BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW,
     DISABLED_ID, GpuPrimitive, LAYOUT_EXPAND_H, LAYOUT_HIDE_SCROLLBAR, LAYOUT_SCROLL_X,
-    LAYOUT_SCROLL_Y, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, MAIN_ALIGN_MASK, PRIM_KIND_BOX,
-    UiElement,
+    LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
+    MAIN_ALIGN_MASK, PRIM_KIND_BOX, UiElement,
 };
 
 impl LayoutSolver {
@@ -257,6 +257,7 @@ impl CapturedFrame {
         self.scroll_containers.push(ScrollContainer {
             index,
             id,
+            sticks_to_bottom: (flags & LAYOUT_STICK_TO_BOTTOM) != 0,
             ..ScrollContainer::default()
         });
         self.has_fit_content |= is_fit_content_box(flags);
@@ -520,14 +521,22 @@ impl LayoutSolver {
     }
 
     // @INVARIANT Place runs at offsets inside the content, so a container whose content lost height draws its end in this
-    // frame and the hit test lands on what is drawn
+    // frame and the hit test lands on what is drawn. A container stuck to the bottom with no glide on y takes the bottom of
+    // this solve, so the content of a new frame lands in view in the frame that brings it
     #[cold]
     #[inline(never)]
     pub(super) fn take_scroll_offsets(&mut self, scrolls: &ScrollStates) {
         for at in 0..self.frame.scroll_containers.len() {
             let record = self.frame.scroll_containers[at];
             let max = self.calculate_max_scroll(&record);
-            let offset = scrolls.find_offset(record.id);
+            let mut offset = scrolls.find_offset(record.id);
+            let bar = Scrollbar {
+                id: record.id,
+                axis: VERTICAL,
+            };
+            if record.sticks_to_bottom && scrolls.is_stuck(record.id) && !scrolls.is_gliding(bar) {
+                offset[VERTICAL] = max[VERTICAL];
+            }
             self.frame.scroll_containers[at].offset =
                 [0, 1].map(|axis| offset[axis].clamp(0, max[axis]));
         }

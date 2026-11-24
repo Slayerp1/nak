@@ -151,6 +151,8 @@ const STRIP: u64 = id("strip");
 const WIDE_TABLE: u64 = id("wide_table");
 const CAROUSEL: u64 = id("carousel");
 const MAP: u64 = id("map");
+const CHAT: u64 = id("chat");
+const NEW_MESSAGE: u64 = id("new_message");
 const SIDEWAYS_CARD_H: u16 = 320;
 const TABLE_CARD_W: u16 = 420;
 const TABLE_CELL_W: u16 = 96;
@@ -175,12 +177,41 @@ const SCROLL_TITLE_PX: u16 = 16;
 const SCROLL_ROW_PAD: u16 = 4;
 const MAX_H_CARD_W: u16 = 180;
 const MAX_H_ROWS: u32 = 100;
+const SENDERS: [&str; 7] = [
+    "Maria",
+    "Nikos",
+    "Eleni",
+    "Build bot",
+    "Giorgos",
+    "Anna",
+    "Billing",
+];
+const MESSAGES: [&str; 16] = [
+    "Quarterly report draft",
+    "Lunch on Friday?",
+    "Your order has shipped",
+    "Build 812 passed",
+    "Invoice for November",
+    "Design review notes",
+    "Flight check-in is open",
+    "Weekly team sync",
+    "Password changed",
+    "Photos from the trip",
+    "New comment on your plan",
+    "Renewal reminder",
+    "Meeting moved to 3 pm",
+    "Welcome aboard",
+    "Release checklist",
+    "Thanks for the feedback",
+];
 const NESTED_CARD_W: u16 = 220;
 const INNER_LIST_H: u16 = 110;
 const OUTER_ROWS: u32 = 30;
 const INNER_AT_ROW: u32 = 2;
 const INNER_ROWS: u32 = 30;
 const STRIP_CARD_W: u16 = 160;
+const CHAT_CARD_W: u16 = 300;
+const CHAT_ID_NAME: &str = "chat";
 const COLORS: [&str; 14] = [
     "Red", "Orange", "Amber", "Yellow", "Lime", "Green", "Teal", "Cyan", "Sky", "Blue", "Indigo",
     "Violet", "Purple", "Pink",
@@ -208,6 +239,7 @@ struct App {
     canvas_size         : [u16; 2],
     sample_px           : u16,
     sample_styles       : [bool; SAMPLE_STYLES.len()],
+    chat_messages       : u32,
 }
 
 #[cold]
@@ -270,7 +302,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
             }
             if is_shown(section, SCROLL_SECTION) {
                 write_section(ui, SCROLL_SECTION, |ui| {
-                    write_scroll(ui);
+                    write_scroll(ui, app.chat_messages);
                 });
             }
         });
@@ -300,6 +332,7 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
         MUCH_LARGER => app.sample_px = (app.sample_px + SAMPLE_PX_STEP).min(MAX_SAMPLE_PX),
         OPEN_MODAL => app.modal_open = true,
         CLOSE_MODAL | MODAL_BACKDROP => app.modal_open = false,
+        NEW_MESSAGE => app.chat_messages += 1,
         _ => {
             if let Some(section) = clicked_item(clicked_id, SECTION_ID_NAME)
                 && section < SECTION_LABELS.len() as u32
@@ -653,7 +686,7 @@ fn write_fluid(ui: &mut Ui) {
     });
 }
 
-fn write_scroll(ui: &mut Ui) {
+fn write_scroll(ui: &mut Ui, chat_messages: u32) {
     let theme = ui.theme;
     let title = Style::new().font_size(SCROLL_TITLE_PX).bold();
     let row = Style::new().pad(SCROLL_ROW_PAD);
@@ -675,6 +708,22 @@ fn write_scroll(ui: &mut Ui) {
         });
         let card = card.h(SCROLL_CARD_H);
         write_nested_lists(ui, card, title, row);
+        ui.container(card.w(CHAT_CARD_W), |ui| {
+            ui.text(title, "Chat");
+            ui.container(pane.expand_w().stick_to_bottom().id(CHAT), |ui| {
+                for number in 0..chat_messages {
+                    let index = number as usize;
+                    let message = (
+                        SENDERS[index % SENDERS.len()],
+                        ", ",
+                        MESSAGES[index % MESSAGES.len()],
+                    );
+                    let id = item_id(CHAT_ID_NAME, number);
+                    ui.text(row.wrap().expand_w().id(id), message);
+                }
+            });
+            ui.button(NEW_MESSAGE, "New message", Variant::Primary);
+        });
         ui.container(card.w(STRIP_CARD_W), |ui| {
             ui.text(title, "No scrollbar");
             ui.container(pane.expand_w().hide_scrollbar().id(STRIP), |ui| {
@@ -814,6 +863,7 @@ nak_main!(
         canvas_size: [0; 2],
         sample_px: 0,
         sample_styles: [false; SAMPLE_STYLES.len()],
+        chat_messages: 0,
     },
     title = "Showcase"
 );

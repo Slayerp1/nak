@@ -963,7 +963,14 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ),
         flags("container mode the Host does not lay out", CONTAINER_GRID),
         flags("sticky placement", PLACEMENT_STICKY_Y << PLACEMENT_SHIFT),
-        flags("stick to bottom", LAYOUT_STICK_TO_BOTTOM),
+        flags(
+            "stick to bottom with no vertical scroll",
+            LAYOUT_STICK_TO_BOTTOM,
+        ),
+        flags(
+            "stick to bottom on a container that scrolls on x",
+            LAYOUT_SCROLL_X | LAYOUT_STICK_TO_BOTTOM,
+        ),
         scroll_refusal(
             "scroll container with no id",
             &[root, scroll_list(0)],

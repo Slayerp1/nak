@@ -411,6 +411,9 @@ pub const PLACEMENT_STICKY_Y: u32 = 2;
 pub const PLACEMENT_STICKY_X: u32 = 3;
 pub const PLACEMENT_STICKY_XY: u32 = 4;
 pub const PLACEMENT_TOP_LAYER: u32 = 5;
+/// Keeps a container with `LAYOUT_SCROLL_Y` at the bottom of its content while the content grows, as a chat does. The
+/// container opens at its bottom. A user scroll up lets it go, and a scroll back to the bottom, End or the thumb dragged to
+/// the bottom keeps it there again. An element with it and no `LAYOUT_SCROLL_Y` fails Pass 0.
 pub const LAYOUT_STICK_TO_BOTTOM: u32 = 1 << 13;
 pub const LAYOUT_EXPAND_W: u32 = 1 << 14;
 pub const LAYOUT_EXPAND_H: u32 = 1 << 15;

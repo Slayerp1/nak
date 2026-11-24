@@ -33,7 +33,7 @@ use crate::scale::{
     compose_scale, find_zoom_step, resolve_scale_permille, to_device_font_size, to_device_px,
     to_logical_size, to_logical_subpx,
 };
-use crate::scroll::{ScrollStates, Scrollbar, VERTICAL, WheelStep};
+use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL, WheelStep};
 use crate::settings::{CloseLastView, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
 use crate::view::{
@@ -527,16 +527,19 @@ impl Shell {
         let Some(view) = self.tabs[self.active].views.get_mut(velocity.view_index) else {
             return;
         };
-        let bar = velocity.bar;
-        let scrolls = &mut view.input.scrolls;
-        let delta_px = -scrolls.take_whole_px(bar, velocity.speed * elapsed.as_secs_f64());
-        self.has_auto_scrolled = if velocity.scrolls_field {
+        if velocity.scrolls_field {
             view.place_field_caret(mouse_x, mouse_y, None, metrics);
-            view.scroll_field_by(delta_px)
-        } else {
-            view.input.scrolls.finish_glide(bar);
-            view.scroll_by(bar, delta_px)
-        };
+        }
+        for AxisVelocity { bar, speed } in velocity.axes.into_iter().flatten() {
+            let scrolls = &mut view.input.scrolls;
+            let delta_px = -scrolls.take_whole_px(bar, speed * elapsed.as_secs_f64());
+            self.has_auto_scrolled |= if velocity.scrolls_field {
+                view.scroll_field_by(delta_px)
+            } else {
+                view.input.scrolls.finish_glide(bar);
+                view.scroll_by(bar, delta_px)
+            };
+        }
     }
 
     pub fn step_scroll_glides(&mut self, now: Instant) {
@@ -618,7 +621,7 @@ impl Shell {
             );
             view_primitives += solved.emitted_primitives;
             view_dropped += solved.dropped_primitives;
-            is_view_hot_pressable |= has_pointer && solved.is_hot_pressable;
+            is_view_hot_pressable |= solved.is_hot_pressable;
         }
         self.release_lost_capture();
         self.end_lost_autoscroll();
@@ -637,7 +640,10 @@ impl Shell {
         let shell_solved =
             self.solve_shell(window_w, window_h, &mut slot.primitives[view_primitives..]);
         self.shell_hot_id = shell_solved.hot_id;
-        self.solved_hot_cursor = self.find_hot_cursor(shell_solved.hot_id, pointer_view);
+        // @INVARIANT The View under the pointer is read again on the boxes its solve drew, so the cursor follows the bar the
+        // solve put the pointer on
+        self.pointer_view = self.find_pointer_view(shell_solved.hot_id);
+        self.solved_hot_cursor = self.find_hot_cursor(shell_solved.hot_id, self.pointer_view);
         self.fonts.glyphs.write_staged(slot.glyph_pages);
         let total_primitives = view_primitives + shell_solved.emitted_primitives;
         let timings = &mut self.devtools.timings;
@@ -838,6 +844,7 @@ impl Shell {
 
     pub fn apply_focus_loss(&mut self) -> bool {
         self.clicks = None;
+        self.wheel_latch = None;
         let was_pressed = self.release_pressed_ids();
         // Cancel guest pointer buttons before ending Drag::Guest so POINTER_ACTION_CANCEL wakes the guest
         let released_keys = self.release_guest_input();
@@ -867,6 +874,11 @@ impl Shell {
             return (self.find_wheel_zoom_view(shell_hot_id))
                 .is_some_and(|index| self.zoom_by_wheel(index, delta));
         }
+        let turned = if modifiers.shift_key() {
+            turn_wheel_sideways(delta)
+        } else {
+            delta
+        };
         let pointer_bar = self.find_pointer_bar(shell_hot_id);
         let Some(index) = self
             .find_pointer_view(shell_hot_id)
@@ -875,19 +887,41 @@ impl Shell {
             return false;
         };
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        if pointer_bar.is_none() && self.get_view(index).passes_wheel_to_guest(mouse_x, mouse_y) {
-            return self.send_wheel(index, delta);
+        let parts = read_wheel_parts(turned);
+        let axis = if parts[HORIZONTAL].abs() > parts[VERTICAL].abs() {
+            HORIZONTAL
+        } else {
+            VERTICAL
+        };
+        if parts[axis] == 0.0 {
+            return false;
         }
-        let targets = (self.get_view(index)).collect_wheel_targets(mouse_x, mouse_y, pointer_bar);
-        // @INVARIANT A target keeps the wheel for `WHEEL_LATCH` after its last event while it stays under the pointer, so the
-        // end of an inner list never moves the page in the same gesture
+        let view = self.get_view(index);
+        // @INVARIANT A target keeps the wheel for `WHEEL_LATCH` after its last event while it stays around the element under
+        // the pointer, and takes both axes of every event it holds, so the end of an inner list never moves the page in the
+        // same gesture and a map pans on a diagonal. The stray x of a vertical swipe never reaches the guest
         let latched = (self.wheel_latch)
             .filter(|latch| latch.view_index == index && now < latch.until)
-            .map(|latch| latch.bar)
-            .filter(|bar| targets.contains(bar));
-        let is_notch = match delta {
-            MouseScrollDelta::LineDelta(_, lines) => {
-                let is_fractional = lines.fract() != 0.0;
+            .map(|latch| latch.id)
+            .filter(|&id| view.is_wheel_target_at(mouse_x, mouse_y, id));
+        if latched.is_none()
+            && pointer_bar.is_none()
+            && view.passes_wheel_to_guest(mouse_x, mouse_y, axis)
+        {
+            return self.send_wheel(index, delta);
+        }
+        let targets = match latched {
+            Some(id) => (view.scrolls_on_axis(id, axis))
+                .then_some(Scrollbar { id, axis })
+                .into_iter()
+                .collect(),
+            None => view.collect_wheel_targets(mouse_x, mouse_y, pointer_bar, axis),
+        };
+        let is_notch = match turned {
+            MouseScrollDelta::LineDelta(x, y) => {
+                // @INVARIANT A precision touchpad on Windows sends a sideways pan as fractions of x, and smooth scroll on X11
+                // sends fractions on one axis per event, so either axis marks a swipe
+                let is_fractional = x.fract() != 0.0 || y.fract() != 0.0;
                 let is_swipe = is_fractional
                     || self
                         .fractional_wheel_at
@@ -900,45 +934,53 @@ impl Shell {
             MouseScrollDelta::PixelDelta(_) => false,
         };
         let glides = is_notch && self.settings.values.scroll.is_smooth;
-        let tried = latched.map_or(targets, |bar| vec![bar]);
-        let mut has_step = false;
+        // @INVARIANT A notch goes to the first target that really moves, since a list whose glide already reaches its end
+        // refuses a notch that a test of the room before the glide would give it. A swipe goes to the first target with room
+        // the way it points from where its glide comes to rest, as a browser latches a gesture, and that target takes the
+        // fraction of every packet and the latch while a packet comes to less than a pixel. Each target takes the step of
+        // its own box, so a page notch moves a text area by its box and the page by the page when a list at its end refuses
+        let view = self.get_view(index);
+        let toward_end = usize::from(parts[axis] < 0.0);
+        let swiped = (!is_notch)
+            .then(|| (targets.iter()).find(|bar| view.calculate_wheel_room(**bar)[toward_end] > 0))
+            .flatten()
+            .copied();
+        let tried = if is_notch {
+            &targets[..]
+        } else {
+            swiped.as_slice()
+        };
         let mut moved = None;
-        // @INVARIANT Each target takes the step of its own box, so a page notch moves a text area by its box and the page
-        // by the page when a list at its end refuses. The first target that really moves takes the wheel, since a list whose
-        // glide already reaches its end refuses a notch that a test of the room before the glide would give it
-        for bar in tried {
-            let wheel_px = match delta {
-                MouseScrollDelta::LineDelta(_, lines) => self.calculate_wheel_px(index, bar, lines),
-                MouseScrollDelta::PixelDelta(position) => position.y,
-            };
-            let delta_px = if is_notch {
-                wheel_px as i32
-            } else {
-                let scrolls = &mut self.get_view_mut(index).input.scrolls;
-                scrolls.take_whole_px(bar, wheel_px)
-            };
-            if delta_px == 0 {
-                continue;
-            }
-            has_step = true;
-            if glides {
-                self.start_glide_clock(now);
-            }
-            if self
-                .get_view_mut(index)
-                .scroll_target_by_wheel(bar, delta_px, glides)
-            {
-                moved = Some(bar);
+        for &bar in tried {
+            if self.apply_wheel_part(index, bar, turned, is_notch, glides, now) {
+                moved = Some(bar.id);
                 break;
             }
         }
-        if !has_step {
-            return false;
+        // @INVARIANT An event with no target that takes it out of a latch latches the first target with room on its axis, so
+        // a swipe that starts with every container at its end keeps its stray x away from the guest
+        let view = self.get_view(index);
+        let has_room = |bar: &&Scrollbar| view.calculate_wheel_room(**bar) != [0; 2];
+        let taken = moved.or(swiped.map(|bar| bar.id)).or(latched);
+        let target = taken.or_else(|| targets.iter().find(has_room).map(|bar| bar.id));
+        // The other axis of the event goes to the target its larger axis took, which drops an axis it does not scroll
+        let other_axis = 1 - axis;
+        if let Some(id) = target
+            && parts[other_axis] != 0.0
+            && self.get_view(index).scrolls_on_axis(id, other_axis)
+        {
+            let bar = Scrollbar {
+                id,
+                axis: other_axis,
+            };
+            if self.apply_wheel_part(index, bar, turned, is_notch, glides, now) {
+                moved = Some(id);
+            }
         }
-        if let Some(bar) = moved.or(latched) {
+        if let Some(id) = target {
             self.wheel_latch = Some(WheelLatch {
                 view_index: index,
-                bar,
+                id,
                 until: now + WHEEL_LATCH,
             });
         }
@@ -1209,7 +1251,7 @@ impl Shell {
         };
         let view = self.get_active_view();
         let scroll_epoch = view.input.scrolls.epoch();
-        let root_bar = view.find_root_bar();
+        let root_bar = view.find_root_bar(VERTICAL);
         let scroll_y = root_bar.map_or(0, |bar| view.input.scrolls.find_offset(bar.id)[VERTICAL]);
         let has_scrolled = (frame_log.last()).is_some_and(|last| last.scroll_epoch != scroll_epoch);
         let has_rendered_guest = self.has_adopted_job;
@@ -1659,7 +1701,9 @@ impl Shell {
         let solve_started = Instant::now();
         let mut solved = self.solve_view(index, view_rect, has_pointer, primitives);
         let mut solve_us = calculate_elapsed_us(solve_started);
-        if let Some(hover_ids) = self.find_unsent_view_hover(index, has_pointer) {
+        let is_on_bar = self.get_view(index).input.scrolls.active_bar.is_some();
+        let hovers_page = (has_pointer || self.can_hover_bar(index)) && !is_on_bar;
+        if let Some(hover_ids) = self.find_unsent_view_hover(index, hovers_page) {
             self.get_view_mut(index).input.hover_ids = hover_ids;
             let context = self.build_frame_context(index, view_rect, has_pointer, 0);
             if self.send_awaited_view_render(index, context) {
@@ -1710,13 +1754,15 @@ impl Shell {
         let Some(velocity) = self.find_auto_scroll() else {
             return false;
         };
-        let speed = velocity.speed;
         let view = self.get_tab().views.get(velocity.view_index);
         view.is_some_and(|view| {
-            if velocity.scrolls_field {
-                return view.has_field_scroll_room(speed);
-            }
-            has_scroll_room(view, velocity.bar, speed)
+            (velocity.axes.into_iter().flatten()).any(|AxisVelocity { bar, speed }| {
+                if velocity.scrolls_field {
+                    view.has_field_scroll_room(speed)
+                } else {
+                    has_scroll_room(view, bar, speed)
+                }
+            })
         })
     }
 
@@ -1728,26 +1774,43 @@ impl Shell {
                 has_moved: true,
                 ..
             }) => self.find_edge_scroll(view_index, origin[0].element_index)?,
-            Mode::Dragging(Drag::Field { view_index }) => ScrollVelocity {
-                view_index,
-                bar: Scrollbar::vertical(self.get_view(view_index).focused_id()),
-                speed: self.calculate_field_scroll_speed(view_index),
-                scrolls_field: true,
-            },
+            Mode::Dragging(Drag::Field { view_index }) => {
+                let field = self.get_view(view_index).input.field_edit.as_ref()?;
+                let bar = Scrollbar {
+                    id: field.id,
+                    axis: usize::from(field.edit.is_multiline()),
+                };
+                let speed = self.calculate_field_scroll_speed(view_index);
+                let mut axes = [None; 2];
+                axes[bar.axis] = Some(AxisVelocity { bar, speed });
+                ScrollVelocity {
+                    view_index,
+                    axes,
+                    scrolls_field: true,
+                }
+            }
             Mode::Dragging(Drag::Autoscroll {
                 view_index,
-                bar,
+                bars,
                 origin,
                 ..
-            }) => ScrollVelocity {
-                view_index,
-                bar,
-                speed: self.calculate_middle_scroll_speed(origin),
-                scrolls_field: false,
-            },
+            }) => {
+                let speed = self.calculate_middle_scroll_speed(origin);
+                ScrollVelocity {
+                    view_index,
+                    axes: bars.map(|bar| {
+                        bar.map(|bar| AxisVelocity {
+                            bar,
+                            speed: speed[bar.axis],
+                        })
+                    }),
+                    scrolls_field: false,
+                }
+            }
             _ => return None,
         };
-        (velocity.speed != 0.0).then_some(velocity)
+        let is_moving = (velocity.axes.iter().flatten()).any(|axis| axis.speed != 0.0);
+        is_moving.then_some(velocity)
     }
 
     fn calculate_field_scroll_speed(&self, index: usize) -> f64 {
@@ -1758,14 +1821,19 @@ impl Shell {
     }
 
     // The curve runs on logical pixels of the display, so a drag of the same length on the screen scrolls the page as fast
-    // at every scale and every zoom, and the deadzone follows the ring the chrome draws
-    fn calculate_middle_scroll_speed(&self, origin: [i16; 2]) -> f64 {
+    // at every scale and every zoom, and the deadzone follows the ring the chrome draws. Each axis takes the distance of the
+    // pointer on it
+    fn calculate_middle_scroll_speed(&self, origin: [i16; 2]) -> [f64; 2] {
         let scale = f64::from(self.display_scale_permille) / f64::from(DEFAULT_SCALE_PERMILLE);
-        let distance = i32::from(self.input.mouse_y) - i32::from(origin[1]);
-        let past_deadzone = (distance.abs() - self.to_device(AUTOSCROLL_DEADZONE_PX)).max(0);
-        let logical_px = f64::from(past_deadzone) / scale;
-        let speed = logical_px.powf(AUTOSCROLL_EXPONENT) * AUTOSCROLL_SPEED_FACTOR * scale;
-        f64::from(distance.signum()) * speed
+        let pointer = [self.input.mouse_x, self.input.mouse_y];
+        let deadzone_px = self.to_device(AUTOSCROLL_DEADZONE_PX);
+        [HORIZONTAL, VERTICAL].map(|axis| {
+            let distance = i32::from(pointer[axis]) - i32::from(origin[axis]);
+            let past_deadzone = (distance.abs() - deadzone_px).max(0);
+            let logical_px = f64::from(past_deadzone) / scale;
+            let speed = logical_px.powf(AUTOSCROLL_EXPONENT) * AUTOSCROLL_SPEED_FACTOR * scale;
+            f64::from(distance.signum()) * speed
+        })
     }
 
     fn has_active_glide(&self) -> bool {
@@ -1779,16 +1847,47 @@ impl Shell {
         }
     }
 
-    fn calculate_wheel_px(&mut self, index: usize, bar: Scrollbar, lines: f32) -> f64 {
+    // Moves the wheel target `bar` by the part of `delta` on the axis of `bar`, and returns whether it moved
+    fn apply_wheel_part(
+        &mut self,
+        index: usize,
+        bar: Scrollbar,
+        delta: MouseScrollDelta,
+        is_notch: bool,
+        glides: bool,
+        now: Instant,
+    ) -> bool {
+        let part = read_wheel_parts(delta)[bar.axis];
+        let wheel_px = match delta {
+            MouseScrollDelta::LineDelta(..) => self.calculate_wheel_px(index, bar, part),
+            MouseScrollDelta::PixelDelta(_) => part,
+        };
+        let delta_px = if is_notch {
+            wheel_px as i32
+        } else {
+            let scrolls = &mut self.get_view_mut(index).input.scrolls;
+            scrolls.take_whole_px(bar, wheel_px)
+        };
+        if delta_px == 0 {
+            return false;
+        }
+        if glides {
+            self.start_glide_clock(now);
+        }
+        let view = self.get_view_mut(index);
+        view.scroll_target_by_wheel(bar, delta_px, glides)
+    }
+
+    fn calculate_wheel_px(&mut self, index: usize, bar: Scrollbar, lines: f64) -> f64 {
         let notch_px = match self.settings.values.scroll.wheel_step {
             WheelStep::Lines(count) => f64::from(count) * f64::from(self.measure_scroll_line_px()),
             WheelStep::Page => f64::from(self.get_view(index).calculate_page_step_px(bar)),
         };
-        f64::from(lines) * notch_px
+        lines * notch_px
     }
 
-    // The keys move the first container that really moves, from the one the last press or Tab reached out to the root, and
-    // `Home` and `End` the first with room
+    // The keys move the first container that really moves on their axis, from the one the last press or Tab reached out to
+    // the root, and `Home` and `End` the first with room on the vertical axis
     fn apply_scroll_key(&mut self, key: &Key, now: Instant) -> bool {
         let modifiers = self.modifiers;
         let view = self.get_active_view();
@@ -1799,15 +1898,17 @@ impl Shell {
         {
             return false;
         }
-        // A key steps by `lines` lines and `pages` pages, and `Home` and `End` go to an end
-        let ([lines, pages], end) = match key {
-            Key::Named(NamedKey::ArrowUp) => ([1, 0], None),
-            Key::Named(NamedKey::ArrowDown) => ([-1, 0], None),
-            Key::Named(NamedKey::PageUp) => ([0, 1], None),
-            Key::Named(NamedKey::Space) if modifiers.shift_key() => ([0, 1], None),
-            Key::Named(NamedKey::PageDown | NamedKey::Space) => ([0, -1], None),
-            Key::Named(NamedKey::Home) => ([0, 0], Some(0)),
-            Key::Named(NamedKey::End) => ([0, 0], Some(i32::MAX)),
+        // A key steps by `lines` lines and `pages` pages on `axis`, and `Home` and `End` go to an end
+        let (axis, [lines, pages], end) = match key {
+            Key::Named(NamedKey::ArrowUp) => (VERTICAL, [1, 0], None),
+            Key::Named(NamedKey::ArrowDown) => (VERTICAL, [-1, 0], None),
+            Key::Named(NamedKey::ArrowLeft) => (HORIZONTAL, [1, 0], None),
+            Key::Named(NamedKey::ArrowRight) => (HORIZONTAL, [-1, 0], None),
+            Key::Named(NamedKey::PageUp) => (VERTICAL, [0, 1], None),
+            Key::Named(NamedKey::Space) if modifiers.shift_key() => (VERTICAL, [0, 1], None),
+            Key::Named(NamedKey::PageDown | NamedKey::Space) => (VERTICAL, [0, -1], None),
+            Key::Named(NamedKey::Home) => (VERTICAL, [0, 0], Some(0)),
+            Key::Named(NamedKey::End) => (VERTICAL, [0, 0], Some(i32::MAX)),
             _ => return false,
         };
         let line_px = self.measure_scroll_line_px();
@@ -1817,7 +1918,7 @@ impl Shell {
         }
         let index = self.get_tab().active_view;
         let view = self.get_view_mut(index);
-        let chain = view.collect_key_scroll_chain();
+        let chain = view.collect_key_scroll_chain(axis);
         chain.into_iter().any(|bar| {
             if let Some(target) = end {
                 if view.calculate_max_scroll(bar) == 0 {
@@ -1835,38 +1936,40 @@ impl Shell {
         })
     }
 
-    // The selection scrolls the innermost container around the element it started in that has room toward the pointer, and
-    // that the pointer reached in the belt at its edge or left through its visible box, at a speed from that edge
+    // On each axis the selection scrolls the innermost container around the element it started in that has room on that axis
+    // toward the pointer, and that the pointer reached in the belt at its edge or left through its visible box, at a speed
+    // from that edge
     fn find_edge_scroll(&self, view_index: usize, start_index: usize) -> Option<ScrollVelocity> {
         let view = self.get_tab().views.get(view_index)?;
         let solver = view.get_solver();
-        let mouse_y = i32::from(self.input.mouse_y);
+        let pointer = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
         let belt = self.to_display_px(EDGE_SCROLL_BELT_PX);
         let start_index = start_index.min(solver.count_solved_nodes().checked_sub(1)?);
-        let velocities: Vec<ScrollVelocity> = (view.collect_scroll_chain(start_index).into_iter())
-            .filter_map(|bar| {
-                let index = (solver.scroll_containers().iter())
-                    .find(|record| record.id == bar.id)?
-                    .index as usize;
-                let clip = solver.get_node_clip(index);
-                let below = (mouse_y - (clip.max_y - belt)).max(0);
-                let above = (clip.min_y + belt - mouse_y).max(0);
-                let speed = f64::from(below - above) * EDGE_SCROLL_SPEED_PER_PX;
-                (speed != 0.0).then_some(ScrollVelocity {
-                    view_index,
-                    bar,
-                    speed,
-                    scrolls_field: false,
+        let ids = view.collect_scroll_ids(start_index);
+        let axes = [HORIZONTAL, VERTICAL].map(|axis| {
+            let pulls: Vec<AxisVelocity> = (ids.iter())
+                .filter_map(|&id| {
+                    let index = (solver.scroll_containers().iter())
+                        .find(|record| record.id == id)?
+                        .index as usize;
+                    let [min, max] = solver.get_node_clip(index).span(axis);
+                    let past_end = (pointer[axis] - (max - belt)).max(0);
+                    let before_start = (min + belt - pointer[axis]).max(0);
+                    let speed = f64::from(past_end - before_start) * EDGE_SCROLL_SPEED_PER_PX;
+                    let bar = Scrollbar { id, axis };
+                    (speed != 0.0).then_some(AxisVelocity { bar, speed })
                 })
-            })
-            .collect();
-        // @INVARIANT A container at its end still drives the selection to the pointer, so the selection reaches the last
-        // line of a page that scrolled to its end
-        let has_room =
-            |velocity: &&ScrollVelocity| has_scroll_room(view, velocity.bar, velocity.speed);
-        (velocities.iter().find(has_room))
-            .or(velocities.first())
-            .copied()
+                .collect();
+            // @INVARIANT A container at its end still drives the selection to the pointer, so the selection reaches the last
+            // line of a page that scrolled to its end
+            let has_room = |pull: &&AxisVelocity| has_scroll_room(view, pull.bar, pull.speed);
+            pulls.iter().find(has_room).or(pulls.first()).copied()
+        });
+        Some(ScrollVelocity {
+            view_index,
+            axes,
+            scrolls_field: false,
+        })
     }
 
     fn apply_shell_action(&mut self, id: u64, window_w: u32, window_h: u32) -> bool {
@@ -1953,6 +2056,8 @@ impl Shell {
         true
     }
 
+    // @INVARIANT The solve finds the bar under the pointer on the boxes it draws, so the pointer goes to it on a bar too
+    // whenever the bar can take it, and a running drag sends the bar it holds
     fn solve_view(
         &mut self,
         index: usize,
@@ -1960,15 +2065,17 @@ impl Shell {
         has_pointer: bool,
         primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
-        let [mouse_x, mouse_y] = if has_pointer {
+        let hovers_bars = self.can_hover_bar(index);
+        let [mouse_x, mouse_y] = if has_pointer || hovers_bars {
             [self.input.mouse_x, self.input.mouse_y]
         } else {
             [NO_POINTER, NO_POINTER]
         };
-        let active_bar = self.find_active_bar(index);
+        let dragged_bar = self.find_dragged_bar(index);
         let chrome_scale_permille = self.scale_permille();
         let (view, fonts) = self.get_view_with_fonts(index);
-        view.input.scrolls.active_bar = active_bar;
+        view.input.scrolls.dragged_bar = dragged_bar;
+        view.input.scrolls.hovers_bars = hovers_bars;
         view.input.scrolls.chrome_scale_permille = chrome_scale_permille;
         let [mouse_x, mouse_y] = [mouse_x, mouse_y].map(i32::from);
         view.solve(view_rect, mouse_x, mouse_y, fonts, primitives)
@@ -2119,6 +2226,8 @@ impl Shell {
         let load_sender = self.load_sender.clone();
         let wake = Arc::clone(&self.wake);
         if self.get_view_mut(index).reload(&load_sender, &wake) {
+            self.end_drag();
+            self.wheel_latch = None;
             self.send_view_opening_frame(index, window_w, window_h);
         }
     }
@@ -2145,6 +2254,7 @@ impl Shell {
 
     fn close_view(&mut self, index: usize, window_w: u32, window_h: u32) {
         self.cancel_pointer_buttons();
+        self.wheel_latch = None;
         if self.get_tab().views.len() > 1 {
             self.end_drag();
             self.close_address_edit();
@@ -2274,8 +2384,8 @@ impl Shell {
             self.solve_view_hit_test(index);
             let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
             let view = self.get_view_mut(index);
-            let chain = view.collect_pointer_scroll_chain(mouse_x, mouse_y);
-            view.input.key_scroll_id = chain.first().map(|bar| bar.id);
+            let ids = view.collect_pointer_scroll_ids(mouse_x, mouse_y);
+            view.input.key_scroll_id = ids.first().copied();
             let clicked_id = self.get_view(index).hit_test(mouse_x, mouse_y);
             // A disabled control takes the press once the View is active, so no click, no pressed paint, no change of focus and no new selection follow
             if clicked_id == DISABLED_ID {
@@ -2348,20 +2458,27 @@ impl Shell {
         let is_free = matches!(self.mode, Mode::Idle | Mode::EditingAddress { .. });
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
         let view = self.get_view(index);
-        let chain = view.collect_pointer_scroll_chain(mouse_x, mouse_y);
-        let bar = chain
-            .into_iter()
-            .find(|&bar| view.calculate_max_scroll(bar) > 0);
-        let Some(bar) = bar.filter(|_| is_free) else {
+        // The middle press takes the innermost container with room on either axis, and moves it on every axis it has room on
+        let has_room = |bar: &Scrollbar| view.calculate_max_scroll(*bar) > 0;
+        let ids = view.collect_pointer_scroll_ids(mouse_x, mouse_y);
+        let bars = (ids.into_iter())
+            .map(|id| {
+                [HORIZONTAL, VERTICAL].map(|axis| Some(Scrollbar { id, axis }).filter(has_room))
+            })
+            .find(|bars| bars.iter().any(Option::is_some));
+        let Some(bars) = bars.filter(|_| is_free) else {
             return false;
         };
         self.mode = Mode::Dragging(Drag::Autoscroll {
             view_index: index,
-            bar,
+            bars,
             origin: [self.input.mouse_x, self.input.mouse_y],
             moved_past_deadzone: false,
         });
-        self.get_view_mut(index).input.scrolls.finish_glide(bar);
+        let scrolls = &mut self.get_view_mut(index).input.scrolls;
+        for bar in bars.into_iter().flatten() {
+            scrolls.finish_glide(bar);
+        }
         true
     }
 
@@ -2373,15 +2490,14 @@ impl Shell {
         is_autoscroll
     }
 
+    // The autoscroll ends once its container leaves the frame or has no room left on the axes it moves
     fn end_lost_autoscroll(&mut self) {
         if let Mode::Dragging(Drag::Autoscroll {
-            view_index, bar, ..
+            view_index, bars, ..
         }) = self.mode
-            && !self
-                .get_tab()
-                .views
-                .get(view_index)
-                .is_some_and(|view| view.calculate_max_scroll(bar) > 0)
+            && !self.get_tab().views.get(view_index).is_some_and(|view| {
+                (bars.into_iter().flatten()).any(|bar| view.calculate_max_scroll(bar) > 0)
+            })
         {
             self.mode = Mode::Idle;
         }
@@ -2484,8 +2600,8 @@ impl Shell {
         ) else {
             return;
         };
-        let start_pointer = i32::from(self.input.mouse_y);
-        let pointer = start_pointer - band.min_y;
+        let start_pointer = i32::from([self.input.mouse_x, self.input.mouse_y][bar.axis]);
+        let pointer = start_pointer - band.span(bar.axis)[0];
         let is_on_thumb = (thumb.offset..thumb.offset + thumb.length).contains(&pointer);
         let steps_pages = self.settings.values.scroll.track_pages ^ self.modifiers.shift_key();
         self.get_view_mut(view_index).input.key_scroll_id = Some(bar.id);
@@ -2516,13 +2632,13 @@ impl Shell {
     }
 
     fn step_scrollbar_track(&mut self, view_index: usize, bar: Scrollbar, now: Instant) -> bool {
-        let pointer_y = i32::from(self.input.mouse_y);
+        let pointer = i32::from([self.input.mouse_x, self.input.mouse_y][bar.axis]);
         let glides = self.settings.values.scroll.is_smooth;
         if glides {
             self.start_glide_clock(now);
         }
         let view = self.get_tab_mut().views.get_mut(view_index);
-        view.is_some_and(|view| view.step_track_page(bar, pointer_y, glides))
+        view.is_some_and(|view| view.step_track_page(bar, pointer, glides))
     }
 
     fn advance_scrollbar_track(&mut self, now: Instant) -> bool {
@@ -2551,7 +2667,8 @@ impl Shell {
         start_pointer: i32,
         start_offset: i32,
     ) -> bool {
-        let shift_px = i32::from(self.input.mouse_y) - start_pointer;
+        let shift_px =
+            i32::from([self.input.mouse_x, self.input.mouse_y][bar.axis]) - start_pointer;
         let view = self.get_tab_mut().views.get_mut(view_index);
         view.is_some_and(|view| view.drag_scroll_thumb(bar, start_offset, shift_px))
     }
@@ -2594,6 +2711,8 @@ impl Shell {
                 view.set_zoom_pct(tab.views[index].zoom_pct());
                 tab.views[index] = view;
                 tab.open_error = None;
+                self.end_drag();
+                self.wheel_latch = None;
                 self.close_address_edit();
                 self.send_view_opening_frame(index, window_w, window_h);
             }
@@ -2727,6 +2846,7 @@ impl Shell {
     fn leave_active_tab(&mut self) {
         self.apply_ime(&Ime::Disabled);
         self.release_guest_input();
+        self.wheel_latch = None;
         for view in &mut self.get_tab_mut().views {
             view.finish_glides();
         }
@@ -3263,9 +3383,14 @@ impl Shell {
         let index = self.find_view_under_pointer()?;
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
         let view = self.get_view(index);
-        view.find_scrollbar_at(mouse_x, mouse_y)
-            .is_none()
-            .then_some(index)
+        // @INVARIANT A View with no solve, after a new frame or a page built again, keeps the bar of its last solve, so the
+        // guest never hovers the element under a bar before the solve finds the bar
+        let is_on_bar = if view.get_solver().count_solved_nodes() > 0 {
+            view.find_scrollbar_at(mouse_x, mouse_y).is_some()
+        } else {
+            view.input.scrolls.active_bar.is_some()
+        };
+        (!is_on_bar).then_some(index)
     }
 
     fn find_view_under_pointer(&self) -> Option<usize> {
@@ -3287,8 +3412,16 @@ impl Shell {
         self.get_view(index).find_scrollbar_at(mouse_x, mouse_y)
     }
 
-    // The scrollbar of the View `index` drawn wide, the one a drag holds or the one under the pointer
+    // The scrollbar of the View `index` to draw wide on the boxes of its last solve, the one a drag holds or the one under
+    // the pointer
     fn find_active_bar(&self, index: usize) -> Option<Scrollbar> {
+        self.find_dragged_bar(index).or_else(|| {
+            self.find_pointer_bar(self.find_shell_hot_id())
+                .filter(|_| self.find_view_under_pointer() == Some(index))
+        })
+    }
+
+    fn find_dragged_bar(&self, index: usize) -> Option<Scrollbar> {
         match self.mode {
             Mode::Dragging(
                 Drag::Scrollbar {
@@ -3298,10 +3431,14 @@ impl Shell {
                     view_index, bar, ..
                 },
             ) => (view_index == index).then_some(bar),
-            _ => self
-                .find_pointer_bar(self.find_shell_hot_id())
-                .filter(|_| self.find_view_under_pointer() == Some(index)),
+            _ => None,
         }
+    }
+
+    fn can_hover_bar(&self, index: usize) -> bool {
+        self.find_shell_hot_id() == 0
+            && !matches!(self.mode, Mode::Dragging(_))
+            && self.find_view_under_pointer() == Some(index)
     }
 
     // @INVARIANT The solve of a frame can put another element under a still pointer, so a guest that reads a hover and has no job out renders once more with the hover of that solve
@@ -3371,15 +3508,9 @@ impl Shell {
             Mode::Dragging(Drag::Scrollbar { .. } | Drag::ScrollbarTrack { .. }) => {
                 return CursorIcon::Default;
             }
-            Mode::Dragging(Drag::Autoscroll { origin, .. }) => {
+            Mode::Dragging(Drag::Autoscroll { bars, origin, .. }) => {
                 let speed = self.calculate_middle_scroll_speed(origin);
-                return if speed < 0.0 {
-                    CursorIcon::NResize
-                } else if speed > 0.0 {
-                    CursorIcon::SResize
-                } else {
-                    CursorIcon::NsResize
-                };
+                return pick_autoscroll_cursor(bars, speed);
             }
             _ => self.shell_hot_id,
         };
@@ -3681,10 +3812,53 @@ enum Drag {
     },
     Autoscroll {
         view_index: usize,
-        bar: Scrollbar,
+        bars: [Option<Scrollbar>; 2],
         origin: [i16; 2],
         moved_past_deadzone: bool,
     },
+}
+
+// The lines or the pixels of a wheel event on each axis
+fn read_wheel_parts(delta: MouseScrollDelta) -> [f64; 2] {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => [x, y].map(f64::from),
+        MouseScrollDelta::PixelDelta(position) => [position.x, position.y],
+    }
+}
+
+// Shift turns a wheel with no horizontal part sideways, as a browser does
+fn turn_wheel_sideways(delta: MouseScrollDelta) -> MouseScrollDelta {
+    match delta {
+        MouseScrollDelta::LineDelta(0.0, y) => MouseScrollDelta::LineDelta(y, 0.0),
+        MouseScrollDelta::PixelDelta(position) if position.x == 0.0 => {
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(position.y, 0.0))
+        }
+        _ => delta,
+    }
+}
+
+// The cursor of an autoscroll points where the container moves on the axes of `bars`, and at rest shows those axes
+fn pick_autoscroll_cursor(bars: [Option<Scrollbar>; 2], speed: [f64; 2]) -> CursorIcon {
+    let sign = |axis: usize| match bars[axis] {
+        Some(_) if speed[axis] < 0.0 => -1,
+        Some(_) if speed[axis] > 0.0 => 1,
+        _ => 0,
+    };
+    match [sign(HORIZONTAL), sign(VERTICAL)] {
+        [0, -1] => CursorIcon::NResize,
+        [1, -1] => CursorIcon::NeResize,
+        [1, 0] => CursorIcon::EResize,
+        [1, 1] => CursorIcon::SeResize,
+        [0, 1] => CursorIcon::SResize,
+        [-1, 1] => CursorIcon::SwResize,
+        [-1, 0] => CursorIcon::WResize,
+        [-1, -1] => CursorIcon::NwResize,
+        _ => match bars {
+            [Some(_), Some(_)] => CursorIcon::AllScroll,
+            [Some(_), None] => CursorIcon::EwResize,
+            _ => CursorIcon::NsResize,
+        },
+    }
 }
 
 // Whether `bar` can still move the way `speed` points
@@ -3725,19 +3899,26 @@ impl ClickSeries {
     }
 }
 
+// The speed of an autoscroll on each axis it moves, with the container it moves there, or the text input with focus
 #[derive(Copy, Clone)]
 struct ScrollVelocity {
     view_index: usize,
-    bar: Scrollbar,
-    speed: f64,
+    axes: [Option<AxisVelocity>; 2],
     scrolls_field: bool,
 }
 
-/// The wheel target that keeps the wheel until `until`.
+// The bar an autoscroll moves on one axis, and its speed there in device pixels a second
+#[derive(Copy, Clone)]
+struct AxisVelocity {
+    bar: Scrollbar,
+    speed: f64,
+}
+
+/// The wheel target, a scroll container or the text area with focus, that keeps the wheel on both axes until `until`.
 #[derive(Copy, Clone)]
 struct WheelLatch {
     view_index: usize,
-    bar: Scrollbar,
+    id: u64,
     until: Instant,
 }
 

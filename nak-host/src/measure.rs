@@ -14,12 +14,12 @@ use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
 use crate::renderer::{RING_SLOT_BYTES, VulkanBase};
 use crate::sandbox::test_support::{TEST_KEY, read_doom_image, signed_image, test_header};
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
-use crate::scroll::ScrollStates;
+use crate::scroll::{ScrollStates, VERTICAL};
 use crate::text_edit::TextEdit;
 use crate::view::{FrameTimings, GuestAddress, View};
 use nak_abi::{
-    CONTAINER_COL, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FrameContext, GpuPrimitive,
-    LAYOUT_SCROLL_Y, TextSplice, UiElement,
+    CONTAINER_COL, CONTAINER_ROW, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FrameContext,
+    GpuPrimitive, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, TextSplice, UiElement,
 };
 use nak_ui::{TextSpliceInput, item_id};
 
@@ -50,6 +50,11 @@ const LIST_ROW_H: u16 = 40;
 const LIST_ROW_BG: u32 = 0x2020_20FF;
 const SCROLLED_LIST_AT: u32 = 1;
 const LIST_SCROLL_PX: i32 = 100;
+const TABLE_ROWS: usize = 1000;
+const TABLE_COLUMNS: usize = 12;
+const TABLE_CELL_W: u16 = 160;
+const TABLE_CELL_H: u16 = 32;
+const TABLE_ID_NAME: &str = "table";
 const OTHER_NO_POINTER: i32 = -2;
 const VIEW_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
 const DRAW_EXTENT: vk::Extent2D = vk::Extent2D {
@@ -400,6 +405,39 @@ fn build_scroll_lists() -> Vec<UiElement> {
     elements
 }
 
+// A page with a table that scrolls on x, of fit rows of fixed cells wider than the View
+fn build_scroll_table() -> Vec<UiElement> {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
+        ..UiElement::default()
+    };
+    let table = UiElement {
+        id: item_id(TABLE_ID_NAME, 0),
+        parent_idx: 0,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_X,
+        ..UiElement::default()
+    };
+    let mut elements = vec![root, table];
+    for _ in 0..TABLE_ROWS {
+        let row_index = elements.len() as u32;
+        elements.push(UiElement {
+            parent_idx: 1,
+            layout_flags: CONTAINER_ROW,
+            ..UiElement::default()
+        });
+        let cell = UiElement {
+            parent_idx: row_index,
+            width: TABLE_CELL_W,
+            height: TABLE_CELL_H,
+            bg_color: LIST_ROW_BG,
+            ..UiElement::default()
+        };
+        elements.extend(std::iter::repeat_n(cell, TABLE_COLUMNS));
+    }
+    elements
+}
+
 struct CapturedDashboard {
     instance: NakInstance,
     solver: LayoutSolver,
@@ -669,7 +707,7 @@ fn measure_scroll_lists_place_and_emit_at_another_list_scroll() {
     let list = item_id(LIST_ID_NAME, SCROLLED_LIST_AT);
     let offsets = [0, LIST_SCROLL_PX];
     // @INVARIANT The two states have two `ScrollStates`, so every solve places the page again at the offset of the list
-    let scrolls = offsets.map(|offset_y| ScrollStates::with_offset(list, offset_y));
+    let scrolls = offsets.map(|offset_y| ScrollStates::with_offset(list, VERTICAL, offset_y));
     let mut solve = |scrolls: &ScrollStates| {
         solver.solve(
             view_rect,
@@ -694,6 +732,27 @@ fn measure_scroll_lists_place_and_emit_at_another_list_scroll() {
         }
         MEASURED_DASHBOARD_FRAMES * elements as u64
     });
+}
+
+#[test]
+#[ignore]
+fn measure_scroll_table_solve() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    arena
+        .capture(&mut solver, &build_scroll_table(), 0)
+        .unwrap();
+    let name = format!(
+        "a table of {TABLE_ROWS} rows of {TABLE_COLUMNS} cells under scroll_x, Passes 1..4, {VIEW_W} px, top"
+    );
+    measure_fresh_solve(
+        &name,
+        solver,
+        VIEW_W,
+        0,
+        POINTER_OUTSIDE,
+        MEASURED_DASHBOARD_FRAMES,
+    );
 }
 
 #[test]

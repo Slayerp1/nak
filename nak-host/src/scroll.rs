@@ -6,11 +6,17 @@ use std::time::Duration;
 
 use crate::layout::ScrollContainer;
 use crate::scale::{rescale_device_px, to_device_size};
-use nak_abi::DEFAULT_SCALE_PERMILLE;
+use nak_abi::{DEFAULT_SCALE_PERMILLE, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y};
 
 pub const DEFAULT_WHEEL_LINES: u32 = 3;
+/// The axis of a horizontal scroll in the two offsets of a container.
+pub const HORIZONTAL: usize = 0;
 /// The axis of a vertical scroll in the two offsets of a container, the way `TextEdit::get_scroll_axis` numbers it.
 pub const VERTICAL: usize = 1;
+/// The bit of `layout_flags` that scrolls each axis, by the number of the axis.
+pub const SCROLL_AXIS_BITS: [u32; 2] = [LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y];
+/// The bits of `layout_flags` that scroll an element on either axis.
+pub const SCROLL_BITS: u32 = LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y;
 pub const SCROLLBAR_BAND_PX: u16 = 14;
 pub const SCROLLBAR_THUMB_PX: u16 = 6;
 pub const SCROLLBAR_HOT_THUMB_PX: u16 = 10;
@@ -115,12 +121,6 @@ pub struct Scrollbar {
     pub axis: usize,
 }
 
-impl Scrollbar {
-    pub const fn vertical(id: u64) -> Self {
-        Self { id, axis: VERTICAL }
-    }
-}
-
 /// The place of a thumb along its track, from the start of the track.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ScrollThumb {
@@ -128,10 +128,16 @@ pub struct ScrollThumb {
     pub length: i32,
 }
 
-/// The scroll of every scroll container of a View by its key, and what the scrollbars of its next solve look like.
+/// The scroll of every scroll container of a View by its key, what the scrollbars of its next solve look like, and the bar its
+/// last solve drew wide.
 #[rustfmt::skip]
 pub struct ScrollStates {
+    /// The bar the last solve drew wide, the one a drag held or the one under the pointer.
     pub active_bar            : Option<Scrollbar>,
+    /// The bar a drag holds, which the next solve draws wide wherever the pointer lies.
+    pub dragged_bar           : Option<Scrollbar>,
+    /// Whether the pointer of the next solve takes the bar under it, as no drag runs and no chrome lies over the View there.
+    pub hovers_bars           : bool,
     pub chrome_scale_permille : u16,
     pub draws_scrollbars      : bool,
     by_id                     : HashMap<u64, ScrollState>,
@@ -143,6 +149,8 @@ impl Default for ScrollStates {
     fn default() -> Self {
         Self {
             active_bar: None,
+            dragged_bar: None,
+            hovers_bars: true,
             chrome_scale_permille: DEFAULT_SCALE_PERMILLE,
             draws_scrollbars: true,
             by_id: HashMap::new(),
@@ -362,20 +370,31 @@ struct ScrollState {
 }
 
 #[cfg(test)]
-impl ScrollStates {
-    /// The states of a solve that places the container `id` at `offset_y`, inside the range its content gives.
-    pub fn with_offset(id: u64, offset_y: i32) -> Self {
-        Self::default().add_offset(id, offset_y)
+impl Scrollbar {
+    pub const fn horizontal(id: u64) -> Self {
+        Self {
+            id,
+            axis: HORIZONTAL,
+        }
     }
 
-    /// These states with the container `id` placed at `offset_y` too.
-    pub fn add_offset(mut self, id: u64, offset_y: i32) -> Self {
-        let state = ScrollState {
-            offset: [0, offset_y],
-            max: [0, i32::MAX],
-            ..ScrollState::default()
-        };
-        self.by_id.insert(id, state);
+    pub const fn vertical(id: u64) -> Self {
+        Self { id, axis: VERTICAL }
+    }
+}
+
+#[cfg(test)]
+impl ScrollStates {
+    /// The states of a solve that places the container `id` at `offset` on `axis`, inside the range its content gives.
+    pub fn with_offset(id: u64, axis: usize, offset: i32) -> Self {
+        Self::default().add_offset(id, axis, offset)
+    }
+
+    /// These states with the container `id` placed at `offset` on `axis` too.
+    pub fn add_offset(mut self, id: u64, axis: usize, offset: i32) -> Self {
+        let state = self.by_id.entry(id).or_default();
+        state.offset[axis] = offset;
+        state.max[axis] = i32::MAX;
         self.advance_epoch();
         self
     }

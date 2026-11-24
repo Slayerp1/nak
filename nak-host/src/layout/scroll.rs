@@ -1,20 +1,23 @@
-//! The scroll containers of the solver, the checks of their ids in Pass 0, the heights of the panes in Pass 3, their
-//! offsets before place, and their borders and thumbs in emit.
+//! The scroll containers of the solver, the checks of their ids in Pass 0, the widths of the children of a container that
+//! scrolls on x in Pass 2, the content and the heights of the panes in Pass 3, their offsets before place, and their borders
+//! and thumbs in emit.
 
 use super::{
-    CapturedFrame, ClipRect, FontMetrics, IdRefusal, LayoutError, LayoutSolver, ScrollContainer,
-    build_box_primitive, clamp_to_px, container_mode, is_baseline_row, is_overlay,
+    CapturedFrame, ClipRect, FontMetrics, IdRefusal, LayoutError, LayoutSolver, MAX_PX,
+    PointerTarget, ScrollContainer, WrapLine, align_wrap_line, build_box_primitive, clamp_to_px,
+    container_mode, is_baseline_row, is_fit_content_box, is_overlay, measure_unwrapped_text,
     read_border_sides, read_size_bounds,
 };
 use crate::scale::to_device_size;
 use crate::scroll::{
-    SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX, ScrollStates, Scrollbar,
-    THUMB_EDGE_PX, THUMB_HOT_EDGE, THUMB_HOT_FILL, THUMB_REST_EDGE, THUMB_REST_FILL, VERTICAL,
-    calculate_scroll_thumb,
+    HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX,
+    SCROLLBAR_THUMB_PX, ScrollStates, ScrollThumb, Scrollbar, THUMB_EDGE_PX, THUMB_HOT_EDGE,
+    THUMB_HOT_FILL, THUMB_REST_EDGE, THUMB_REST_FILL, VERTICAL, calculate_scroll_thumb,
 };
 use nak_abi::{
-    BORDER_BOTTOM, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, DISABLED_ID,
-    GpuPrimitive, LAYOUT_EXPAND_H, LAYOUT_HIDE_SCROLLBAR, LAYOUT_SCROLL_Y, PRIM_KIND_BOX,
+    BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW,
+    DISABLED_ID, GpuPrimitive, LAYOUT_EXPAND_H, LAYOUT_HIDE_SCROLLBAR, LAYOUT_SCROLL_X,
+    LAYOUT_SCROLL_Y, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, MAIN_ALIGN_MASK, PRIM_KIND_BOX,
     UiElement,
 };
 
@@ -31,27 +34,55 @@ impl LayoutSolver {
             .copied()
     }
 
-    /// The content height of the root in the last solve, as tall as its box when the root does not scroll.
+    /// The content height of the root in the last solve, as tall as its box when the root does not scroll vertically.
     pub fn calculate_root_content_h(&self) -> i32 {
         match self.find_root_scroll() {
-            Some(record) => record.content[VERTICAL],
+            Some(record) => self.calculate_scroll_content(&record)[VERTICAL],
             None => self.scratch.first().map_or(0, |root| root.h),
         }
     }
 
-    /// How far the container of `record` scrolls on each axis in the last solve, 0 before its first solve.
+    /// The content of the container of `record` on each axis in the last solve, as long as its box on an axis it does not
+    /// scroll, and 0 before its first solve.
+    pub fn calculate_scroll_content(&self, record: &ScrollContainer) -> [i32; 2] {
+        let index = record.index as usize;
+        if index >= self.solved_node_count {
+            return [0; 2];
+        }
+        let node = &self.scratch[index];
+        let flags = self.frame.elements()[index].layout_flags;
+        let boxes = [node.w, node.h];
+        [HORIZONTAL, VERTICAL].map(|axis| {
+            if (flags & SCROLL_AXIS_BITS[axis]) != 0 {
+                record.content[axis]
+            } else {
+                boxes[axis]
+            }
+        })
+    }
+
+    /// How far the container of `record` scrolls on each axis in the last solve, 0 on an axis it does not scroll and before
+    /// its first solve.
     pub fn calculate_max_scroll(&self, record: &ScrollContainer) -> [i32; 2] {
         let index = record.index as usize;
         if index >= self.solved_node_count {
             return [0; 2];
         }
         let node = &self.scratch[index];
-        [record.content[0] - node.w, record.content[1] - node.h].map(|excess| excess.max(0))
+        let content = self.calculate_scroll_content(record);
+        [content[0] - node.w, content[1] - node.h].map(|excess| excess.max(0))
     }
 
-    /// The band of the vertical scrollbar of the container `index` in the last solve, at the right edge of its box and
-    /// inside each side its border draws at rest, where no side set draws all four, at the scale of the chrome.
-    pub fn calculate_scroll_band(&self, index: usize, chrome_scale_permille: u16) -> ClipRect {
+    /// The band of the scrollbar on `axis` of the container `index` in the last solve, at the right edge of its box for the
+    /// vertical axis and at the bottom edge for the horizontal one, inside each side its border draws at rest, where no
+    /// side set draws all four, at the scale of the chrome. When the container draws both bars, each band stops one band
+    /// width before the corner of the box.
+    pub fn calculate_scroll_band(
+        &self,
+        index: usize,
+        axis: usize,
+        chrome_scale_permille: u16,
+    ) -> ClipRect {
         let elem = &self.frame.elements()[index];
         let border_sides = read_border_sides(&self.frame.ext_words, elem);
         let inset = |side: u8| {
@@ -62,11 +93,124 @@ impl LayoutSolver {
             }
         };
         let node = &self.scratch[index];
-        let band_w = to_device_size(SCROLLBAR_BAND_PX.into(), chrome_scale_permille) as i32;
+        let band_px = to_device_size(SCROLLBAR_BAND_PX.into(), chrome_scale_permille) as i32;
+        let left = node.x + inset(BORDER_LEFT);
         let right = node.x + node.w - inset(BORDER_RIGHT);
         let top = node.y + inset(BORDER_TOP);
         let bottom = node.y + node.h - inset(BORDER_BOTTOM);
-        ClipRect::from_rect(right - band_w, top, band_w, (bottom - top).max(0))
+        let corner = if self.has_scroll_corner(index) {
+            band_px
+        } else {
+            0
+        };
+        if axis == VERTICAL {
+            ClipRect::from_rect(
+                right - band_px,
+                top,
+                band_px,
+                (bottom - corner - top).max(0),
+            )
+        } else {
+            ClipRect::from_rect(
+                left,
+                bottom - band_px,
+                (right - corner - left).max(0),
+                band_px,
+            )
+        }
+    }
+
+    /// The scrollbar whose band lies under the pointer in the last placement, of a visible container with a thumb whose
+    /// subtree holds the top element under the pointer, so an overlay painted later hides the band. The outermost wins, since
+    /// it paints last. The square where the bands of a container with both bars meet belongs to no band.
+    pub fn find_scrollbar_at(
+        &self,
+        mouse_x: i32,
+        mouse_y: i32,
+        scrolls: &ScrollStates,
+    ) -> Option<Scrollbar> {
+        if !scrolls.draws_scrollbars || self.frame.scroll_containers.is_empty() {
+            return None;
+        }
+        let top = self.hit_test_index(mouse_x, mouse_y)?;
+        self.find_scrollbar_around(top, mouse_x, mouse_y, scrolls)
+    }
+
+    /// What the pointer takes in the next solve on the boxes of the last placement, the bar under it when `scrolls` lets it
+    /// take one, and else the top element under it with an id.
+    pub fn find_pointer_target(
+        &self,
+        mouse_x: i32,
+        mouse_y: i32,
+        scrolls: &ScrollStates,
+    ) -> PointerTarget {
+        let takes_bar = scrolls.hovers_bars
+            && scrolls.draws_scrollbars
+            && !self.frame.scroll_containers.is_empty();
+        if !takes_bar {
+            let hot_index = self.find_hot_index(mouse_x, mouse_y);
+            return PointerTarget {
+                bar: None,
+                hot_index,
+            };
+        }
+        // @PERF One walk of the visible elements from the top finds the top element and the hot element, so a solve with the
+        // pointer in a View with a scroll container walks them once
+        let solved_nodes = self.get_solved_nodes();
+        let elements = self.frame.elements();
+        let mut top = None;
+        let mut hot_index = None;
+        for &index in self.visible_indices.iter().rev() {
+            let index = index as usize;
+            if solved_nodes[index].clip_rect.contains(mouse_x, mouse_y) {
+                top = top.or(Some(index));
+                if elements[index].id != 0 {
+                    hot_index = Some(index);
+                    break;
+                }
+            }
+        }
+        let bar = top.and_then(|top| self.find_scrollbar_around(top, mouse_x, mouse_y, scrolls));
+        PointerTarget {
+            bar,
+            hot_index: hot_index.filter(|_| bar.is_none()),
+        }
+    }
+
+    /// The thumb on `axis` of the container of `record` scrolled to `offset`, in its band of the last solve at the scale of
+    /// the chrome, and none for a container with no room on that axis or one that hides its bars.
+    pub fn calculate_record_thumb(
+        &self,
+        record: &ScrollContainer,
+        axis: usize,
+        offset: i32,
+        chrome_scale_permille: u16,
+    ) -> Option<ScrollThumb> {
+        let index = record.index as usize;
+        if index >= self.solved_node_count
+            || (self.frame.elements()[index].layout_flags & LAYOUT_HIDE_SCROLLBAR) != 0
+        {
+            return None;
+        }
+        let band = self.calculate_scroll_band(index, axis, chrome_scale_permille);
+        let node = &self.scratch[index];
+        let [start, end] = band.span(axis);
+        let content = self.calculate_scroll_content(record)[axis];
+        let length = [node.w, node.h][axis];
+        calculate_scroll_thumb(end - start, length, content, offset, chrome_scale_permille)
+    }
+
+    /// The bar the last solve drew wide, from the mark it left on the record of the container of the bar.
+    #[cold]
+    #[inline(never)]
+    pub fn find_marked_bar(&self) -> Option<Scrollbar> {
+        (self.frame.scroll_containers.iter()).find_map(|record| {
+            let axis = record.active_bars.iter().position(|&is_active| is_active)?;
+            Some(Scrollbar {
+                id: record.id,
+                axis,
+            })
+        })
     }
 }
 
@@ -108,13 +252,14 @@ impl CapturedFrame {
     // @PERF Stays cold and out of line, so `write_element` keeps the body `Ui::emit` takes inline
     #[cold]
     #[inline(never)]
-    pub(super) fn record_scroll_container(&mut self, id: u64) {
+    pub(super) fn record_scroll_container(&mut self, id: u64, flags: u32) {
         let index = self.elements.len() as u32;
         self.scroll_containers.push(ScrollContainer {
             index,
             id,
             ..ScrollContainer::default()
         });
+        self.has_fit_content |= is_fit_content_box(flags);
     }
 
     pub(super) fn find_scroll_record(&self, index: usize) -> Option<usize> {
@@ -136,11 +281,11 @@ impl CapturedFrame {
 
 impl LayoutSolver {
     // @PERF Stays cold and out of line, so the Pass 3 loop pays one test for the boxes with bounds and the scroll containers
-    // @INVARIANT A scroll container measures its content at every height and keeps it in its record. Its box is its height,
-    // the least of its bounds where a parent whose height does not come from its children hands out the height left to an
-    // `expand_h` child, and its content inside its bounds everywhere else. The `expand_h` pass then cuts it to a column that
-    // `max_h` cuts and stretches it to a row, and a wrap, a stack, a masonry and a row on the baseline stretch it only to
-    // its line
+    // @INVARIANT A scroll container measures its content at every height and keeps it in its record, on x from the final
+    // widths of Pass 2. With `scroll_y` its box is its height, the least of its bounds where a parent whose height does not
+    // come from its children hands out the height left to an `expand_h` child, and its content inside its bounds everywhere
+    // else. The `expand_h` pass then cuts it to a column that `max_h` cuts and stretches it to a row, and a wrap, a stack, a
+    // masonry and a row on the baseline stretch it only to its line
     #[cold]
     #[inline(never)]
     pub(super) fn measure_bounded_height<const ALIGNS_BASELINES: bool, const HAS_CQ: bool>(
@@ -153,10 +298,11 @@ impl LayoutSolver {
         let elem = self.frame.elements()[index];
         let flags = elem.layout_flags;
         let bounds = read_size_bounds(&self.frame.ext_words, &elem);
-        if (flags & LAYOUT_SCROLL_Y) == 0 {
+        if (flags & SCROLL_BITS) == 0 {
             return bounds.cut_height(h);
         }
-        let content_h = if elem.height > 0 {
+        let scrolls_y = (flags & LAYOUT_SCROLL_Y) != 0;
+        let content_h = if scrolls_y && elem.height > 0 {
             self.measure_content_height::<ALIGNS_BASELINES, HAS_CQ>(
                 index,
                 &elem,
@@ -167,11 +313,15 @@ impl LayoutSolver {
         } else {
             h
         };
+        let content_w = if (flags & LAYOUT_SCROLL_X) != 0 {
+            self.measure_content_width(index, metrics)
+        } else {
+            i64::from(self.scratch[index].w)
+        };
         if let Some(at) = self.frame.find_scroll_record(index) {
-            self.frame.scroll_containers[at].content =
-                [self.scratch[index].w, clamp_to_px(content_h)];
+            self.frame.scroll_containers[at].content = [content_w, content_h].map(clamp_to_px);
         }
-        if elem.height > 0 {
+        if !scrolls_y || elem.height > 0 {
             bounds.cut_height(h)
         } else if (flags & LAYOUT_EXPAND_H) != 0 && index != 0 && self.has_given_height(index) {
             bounds.min_h
@@ -180,11 +330,85 @@ impl LayoutSolver {
         }
     }
 
+    // @PERF Stays cold and out of line, so the Pass 2 loop tests the width of a fit child against its parent where it cut it
+    // before, and only a child wider than its parent comes here
+    // @INVARIANT A fit flow child of a container that scrolls on x and is no row takes the fit-content of CSS, its preferred
+    // width cut at the inner width of the parent and at least its minimum width, so a row of fixed cells keeps its width
+    // and a wrapping text wraps at the inner width. Every other child is cut at the inner width of its parent
+    #[cold]
+    #[inline(never)]
+    pub(super) fn calculate_overflowing_width(&self, index: usize, p_inner_w: i64) -> i64 {
+        let elem = &self.frame.elements()[index];
+        let p_flags = self.frame.elements()[elem.parent_idx as usize].layout_flags;
+        if is_overlay(elem.layout_flags) || (p_flags & LAYOUT_SCROLL_X) == 0 {
+            return p_inner_w;
+        }
+        i64::from(self.min_widths[index].min_w).max(p_inner_w)
+    }
+
+    // @PERF Stays cold and out of line, so the walk of the minimum widths tests one word for the boxes with bounds and the
+    // containers that scroll on x
+    // @INVARIANT A container that scrolls on x with no width shrinks to its `min_w` as a box of CSS with `min-width 0` does,
+    // since what passes its box scrolls. A width in pixels stays the minimum, and a box with bounds keeps its minimum inside
+    // them
+    #[cold]
+    #[inline(never)]
+    pub(super) fn cut_min_width(&self, index: usize, min_w: i64) -> i64 {
+        let elem = &self.frame.elements()[index];
+        let flags = elem.layout_flags;
+        if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
+            return min_w;
+        }
+        let pref_w = i64::from(self.intrinsic[index].pref_w);
+        let bounds = read_size_bounds(&self.frame.ext_words, elem);
+        if (flags & LAYOUT_SCROLL_X) != 0 && elem.width == 0 {
+            return bounds.min_w.min(pref_w);
+        }
+        bounds.cut_width(min_w).min(pref_w)
+    }
+
+    // @PERF Stays cold and out of line, so a line of a wrap that neither aligns nor scrolls on x keeps the start it had before
+    // the scroll
+    // @INVARIANT Every line of a wrap or a stack that scrolls on x starts at the offset of the container, as the first child
+    // of a row does, with the floor that keeps deep containers of huge content inside `i32`
+    #[cold]
+    #[inline(never)]
+    pub(super) fn calculate_wrap_line_start(
+        &mut self,
+        row: usize,
+        line_start: u32,
+        line: &WrapLine,
+        free: i32,
+        inner_x: i32,
+    ) -> i32 {
+        let flags = self.frame.elements()[row].layout_flags;
+        let lead = if (flags & MAIN_ALIGN_MASK) != 0 {
+            align_wrap_line(
+                &mut self.scratch,
+                &self.intrinsic,
+                flags,
+                row,
+                line_start,
+                line,
+                free,
+            )
+        } else {
+            0
+        };
+        let offset = if (flags & LAYOUT_SCROLL_X) != 0 {
+            self.frame.find_scroll_offset(row)[HORIZONTAL]
+        } else {
+            0
+        };
+        (inner_x + lead - offset).max(-2 * MAX_PX)
+    }
+
     // @PERF Stays cold and out of line, so the `expand_h` pass tests one bit for the expanding children of a column
     // @INVARIANT A pane gives a column whose height comes from its children its content, so when the `max_h` of the column
     // cuts it, the panes of `expand_h` and `scroll_y` share the overflow in proportion to their heights, as `flex-shrink`
     // does, each down to its `min_h`. A pane that its share takes below its `min_h` stops there, and the next round shares
-    // the rest over the others
+    // the rest over the others. A column that scrolls loses from its content what its panes lost, so it scrolls no further
+    // than its cut panes
     #[cold]
     #[inline(never)]
     pub(super) fn shrink_scroll_panes(&mut self, column: usize) {
@@ -249,21 +473,50 @@ impl LayoutSolver {
             overflow = 0;
         }
         self.scratch[column].used_child_h = clamp_to_px(used_h - shrunk);
+        if shrunk > 0
+            && let Some(at) = self.frame.find_scroll_record(column)
+        {
+            let content = &mut self.frame.scroll_containers[at].content[VERTICAL];
+            *content = clamp_to_px(i64::from(*content) - shrunk);
+        }
     }
 
     // @PERF Stays cold and out of line, so the `expand_h` pass tests one word for the children with bounds and the panes
     // @INVARIANT A row and an overlay stretch a pane of `scroll_y` to the inner height of the parent, below the content of the
-    // pane too, and any other child only up from its height. Both stay inside their bounds
+    // pane too, and any other child only up from its height. Both stay inside their bounds. A row that scrolls takes its
+    // tallest child with the new height of the pane as its content, so it scrolls no further than its cut pane
     #[cold]
     #[inline(never)]
-    pub(super) fn calculate_stretched_height(&self, index: usize, h: i64) -> i64 {
-        let elem = &self.frame.elements()[index];
-        let h = if (elem.layout_flags & LAYOUT_SCROLL_Y) != 0 && elem.height == 0 {
-            i64::from(self.scratch[elem.parent_idx as usize].inner_h)
+    pub(super) fn calculate_stretched_height(&mut self, index: usize, h: i64) -> i64 {
+        let elem = self.frame.elements()[index];
+        let parent = elem.parent_idx as usize;
+        let is_pane = (elem.layout_flags & LAYOUT_SCROLL_Y) != 0 && elem.height == 0;
+        let h = if is_pane {
+            i64::from(self.scratch[parent].inner_h)
         } else {
             h
         };
-        read_size_bounds(&self.frame.ext_words, elem).cut_height(h)
+        let h = read_size_bounds(&self.frame.ext_words, &elem).cut_height(h);
+        if is_pane && !is_overlay(elem.layout_flags) {
+            self.write_row_content_height(parent, index, h);
+        }
+        h
+    }
+
+    // @PERF Stays cold and out of line, so the solve of a frame with no scroll container pays one test of the length of the
+    // list. Every record of the frame takes the mark of this solve, so the mark of the last solve goes wherever it was
+    #[cold]
+    #[inline(never)]
+    pub(super) fn mark_active_bar(&mut self, active_bar: Option<Scrollbar>) {
+        for record in &mut self.frame.scroll_containers {
+            let mut marks = [false; 2];
+            if let Some(bar) = active_bar.filter(|bar| bar.id == record.id) {
+                marks[bar.axis] = true;
+            }
+            if record.active_bars != marks {
+                record.active_bars = marks;
+            }
+        }
     }
 
     // @INVARIANT Place runs at offsets inside the content, so a container whose content lost height draws its end in this
@@ -320,9 +573,9 @@ impl LayoutSolver {
         self.open_scrolls.last().map_or(0, |open| open.index)
     }
 
-    // The border of the container as its paint draws it, and its thumb, which lies centered in the band at the right edge of
-    // the box, inside the sides of the border at rest that the View hit-tests, wider and darker while the pointer is on the
-    // band or drags it
+    // The border of the container as its paint draws it, and its thumbs, each centered in its band at the right or the bottom
+    // edge of the box, inside the sides of the border at rest that the View hit-tests, wider and darker while the pointer is
+    // on the band or drags it
     pub(super) fn write_scroll_closing(
         &self,
         open: OpenScroll,
@@ -374,46 +627,173 @@ impl LayoutSolver {
             return;
         }
         let chrome_scale = scrolls.chrome_scale_permille;
-        let band = self.calculate_scroll_band(index, chrome_scale);
-        let track = band.max_y - band.min_y;
-        let content = record.content[VERTICAL];
-        let offset = record.offset[VERTICAL];
-        let Some(thumb) = calculate_scroll_thumb(track, node.h, content, offset, chrome_scale)
-        else {
+        let content = self.calculate_scroll_content(record);
+        let boxes = [node.w, node.h];
+        let edge_px = to_device_size(THUMB_EDGE_PX.into(), chrome_scale).min(u8::MAX.into()) as u8;
+        for axis in [HORIZONTAL, VERTICAL] {
+            // @PERF An axis whose content fits its box has no thumb, so it skips the work of its band
+            if content[axis] <= boxes[axis] {
+                continue;
+            }
+            let band = self.calculate_scroll_band(index, axis, chrome_scale);
+            let [start, end] = band.span(axis);
+            let offset = record.offset[axis];
+            let thumb = calculate_scroll_thumb(
+                end - start,
+                boxes[axis],
+                content[axis],
+                offset,
+                chrome_scale,
+            );
+            let Some(thumb) = thumb else {
+                continue;
+            };
+            let [thumb_px, fill, edge] = if record.active_bars[axis] {
+                [
+                    SCROLLBAR_HOT_THUMB_PX.into(),
+                    THUMB_HOT_FILL,
+                    THUMB_HOT_EDGE,
+                ]
+            } else {
+                [SCROLLBAR_THUMB_PX.into(), THUMB_REST_FILL, THUMB_REST_EDGE]
+            };
+            let thickness = to_device_size(thumb_px, chrome_scale) as i32;
+            let [across_start, across_end] = band.span(1 - axis);
+            let across = across_start + (across_end - across_start - thickness) / 2;
+            let along = start + thumb.offset;
+            let [x, y, w, h] = if axis == VERTICAL {
+                [across, along, thickness, thumb.length]
+            } else {
+                [along, across, thumb.length, thickness]
+            };
+            let primitive = UiElement {
+                bg_color: fill,
+                border_color: edge,
+                border_width: edge_px,
+                corner_radius: (thickness / 2) as u16,
+                ..UiElement::default()
+            };
+            let clip = node.clip_rect;
+            write(build_box_primitive(
+                primitive,
+                0,
+                x,
+                y,
+                w,
+                h,
+                clip,
+                PRIM_KIND_BOX,
+            ));
+        }
+    }
+
+    // The content of the container `index` on x, at least its box, with its padding around the flow children of a row side by
+    // side with their gaps, the widest flow child of any other mode, or its text when the text does not wrap. A line of a
+    // wrap or a stack with more than one child never passes the inner width, so the widest child holds their content too
+    fn measure_content_width(&self, index: usize, metrics: &mut impl FontMetrics) -> i64 {
+        let elem = &self.frame.elements()[index];
+        let flags = elem.layout_flags;
+        let is_row = container_mode(flags) == CONTAINER_ROW;
+        let node = self.intrinsic[index];
+        let mut children_w = 0i64;
+        let mut child = node.first_child as usize;
+        while child != 0 {
+            let w = i64::from(self.scratch[child].w);
+            children_w = if is_row {
+                children_w + w
+            } else {
+                children_w.max(w)
+            };
+            child = self.intrinsic[child].next_sibling as usize;
+        }
+        if is_row {
+            children_w += i64::from(node.child_count.saturating_sub(1)) * i64::from(elem.gap);
+        }
+        let text_w = if elem.text_len > 0 && (flags & LAYOUT_TEXT_WRAP) == 0 {
+            let size = self.find_text_size(index, metrics);
+            i64::from(measure_unwrapped_text(size, self.get_element_text(index), true).w)
+        } else {
+            0
+        };
+        let pad_h = i64::from(elem.padding[1]) + i64::from(elem.padding[3]);
+        (children_w.max(text_w) + pad_h).max(self.scratch[index].w.into())
+    }
+
+    // The outermost bar of the containers around the element `top`, itself included, whose band holds the pointer and whose
+    // thumb exists. Only an element with a scroll bit has a record to look up
+    fn find_scrollbar_around(
+        &self,
+        top: usize,
+        mouse_x: i32,
+        mouse_y: i32,
+        scrolls: &ScrollStates,
+    ) -> Option<Scrollbar> {
+        let chrome_scale = scrolls.chrome_scale_permille;
+        let elements = self.frame.elements();
+        let mut at = top;
+        let mut outermost = None;
+        loop {
+            let elem = &elements[at];
+            if (elem.layout_flags & SCROLL_BITS) != 0
+                && let Some(record) = self.frame.find_scroll_record(at)
+            {
+                let record = &self.frame.scroll_containers[record];
+                let axis = [HORIZONTAL, VERTICAL].into_iter().find(|&axis| {
+                    let band = self.calculate_scroll_band(at, axis, chrome_scale);
+                    let offset = record.offset[axis];
+                    band.intersect(self.get_node_clip(at))
+                        .contains(mouse_x, mouse_y)
+                        && (self.calculate_record_thumb(record, axis, offset, chrome_scale))
+                            .is_some()
+                });
+                if let Some(axis) = axis {
+                    outermost = Some(Scrollbar {
+                        id: record.id,
+                        axis,
+                    });
+                }
+            }
+            if at == 0 {
+                return outermost;
+            }
+            at = elem.parent_idx as usize;
+        }
+    }
+
+    // Whether the container `index` draws both scrollbars in the last solve, which leave the square at the bottom right
+    // corner of its box to the page
+    fn has_scroll_corner(&self, index: usize) -> bool {
+        let flags = self.frame.elements()[index].layout_flags;
+        if (flags & SCROLL_BITS) != SCROLL_BITS || (flags & LAYOUT_HIDE_SCROLLBAR) != 0 {
+            return false;
+        }
+        let record = self.frame.find_scroll_record(index);
+        record.is_some_and(|at| {
+            let max = self.calculate_max_scroll(&self.frame.scroll_containers[at]);
+            max.iter().all(|&max| max > 0)
+        })
+    }
+
+    fn write_row_content_height(&mut self, row: usize, index: usize, h: i64) {
+        let Some(at) = self.frame.find_scroll_record(row) else {
             return;
         };
-        let bar = Scrollbar::vertical(record.id);
-        let is_hot = scrolls.active_bar == Some(bar);
-        let [thumb_px, fill, edge] = if is_hot {
-            [
-                SCROLLBAR_HOT_THUMB_PX.into(),
-                THUMB_HOT_FILL,
-                THUMB_HOT_EDGE,
-            ]
-        } else {
-            [SCROLLBAR_THUMB_PX.into(), THUMB_REST_FILL, THUMB_REST_EDGE]
-        };
-        let thumb_w = to_device_size(thumb_px, chrome_scale) as i32;
-        let edge_px = to_device_size(THUMB_EDGE_PX.into(), chrome_scale).min(u8::MAX.into()) as u8;
-        let thumb_x = band.min_x + (band.max_x - band.min_x - thumb_w) / 2;
-        let primitive = UiElement {
-            bg_color: fill,
-            border_color: edge,
-            border_width: edge_px,
-            corner_radius: (thumb_w / 2) as u16,
-            ..UiElement::default()
-        };
-        let thumb_y = band.min_y + thumb.offset;
-        write(build_box_primitive(
-            primitive,
-            0,
-            thumb_x,
-            thumb_y,
-            thumb_w,
-            thumb.length,
-            node.clip_rect,
-            PRIM_KIND_BOX,
-        ));
+        let elements = self.frame.elements();
+        let mut tallest = 0;
+        let mut child = self.intrinsic[row].first_child as usize;
+        while child != 0 {
+            if !is_overlay(elements[child].layout_flags) {
+                let child_h = if child == index {
+                    h
+                } else {
+                    i64::from(self.scratch[child].h)
+                };
+                tallest = tallest.max(child_h);
+            }
+            child = self.intrinsic[child].next_sibling as usize;
+        }
+        let pad_v = i64::from(elements[row].padding[0]) + i64::from(elements[row].padding[2]);
+        self.frame.scroll_containers[at].content[VERTICAL] = clamp_to_px(tallest + pad_v);
     }
 
     // Whether the height of the element `index` comes from above its children, as the height of the root and a height of

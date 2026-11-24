@@ -24,21 +24,23 @@ use crate::input_region::{
 };
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult,
-    LayoutSolver, ScrollContainer, TextSelection, capture_hidden_output,
+    LayoutSolver, TextSelection, capture_hidden_output,
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::scale::resolve_scale_permille;
-use crate::scroll::{ScrollStates, ScrollThumb, Scrollbar, VERTICAL, calculate_scroll_thumb};
+use crate::scroll::{
+    HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, ScrollStates, ScrollThumb, Scrollbar, VERTICAL,
+};
 use crate::settings::SettingsState;
 use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
 use crate::text_edit::{TextEdit, TextUnit};
 use nak_abi::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
     FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
-    FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, GpuPrimitive, LAYOUT_HIDE_SCROLLBAR, LAYOUT_SCROLL_Y,
-    MAX_IMAGE_SIZE, NAK_FILE_SUFFIX, NakHeader, TextSplice, WatchEntry, WireRequest, WireResponse,
+    FRAME_OUTPUT_WANTS_CAPTURE, FrameContext, GpuPrimitive, MAX_IMAGE_SIZE, NAK_FILE_SUFFIX,
+    NakHeader, TextSplice, WatchEntry, WireRequest, WireResponse,
 };
 use nak_ui::{TextSpliceInput, Tone};
 
@@ -601,7 +603,7 @@ impl View {
         self.input.focus_ring_id = id;
         self.focus_ring_index = self.solver.find_focusable_index(id);
         if let Some(index) = self.focus_ring_index {
-            self.input.key_scroll_id = self.collect_scroll_chain(index).first().map(|bar| bar.id);
+            self.input.key_scroll_id = self.collect_scroll_ids(index).first().copied();
         }
         self.scroll_focus_into_view();
     }
@@ -640,78 +642,104 @@ impl View {
         self.get_guest().is_some() && self.is_running()
     }
 
-    /// Whether a wheel at `mouse_x` and `mouse_y` inside the View reaches the guest, because no scroll container around the
-    /// element under the pointer and no focused text area under it can scroll.
-    pub fn passes_wheel_to_guest(&self, mouse_x: i32, mouse_y: i32) -> bool {
-        let hot_id = self.solver.hit_test(mouse_x, mouse_y);
-        let field = self.input.field_edit.as_ref();
-        let has_field = field.is_some_and(|field| field.id == hot_id && field.edit.is_multiline());
-        let scrolls = self.collect_pointer_scroll_chain(mouse_x, mouse_y);
-        let can_scroll = scrolls
-            .iter()
-            .any(|&bar| self.calculate_max_scroll(bar) > 0);
+    /// Whether a wheel on `axis` at `mouse_x` and `mouse_y` inside the View reaches the guest, because no scroll container
+    /// around the element under the pointer and no focused text area under it can scroll on that axis.
+    pub fn passes_wheel_to_guest(&self, mouse_x: i32, mouse_y: i32, axis: usize) -> bool {
+        let has_field = self.find_wheel_field(mouse_x, mouse_y, axis).is_some();
+        let ids = self.collect_pointer_scroll_ids(mouse_x, mouse_y);
+        let can_scroll =
+            (ids.into_iter()).any(|id| self.calculate_max_scroll(Scrollbar { id, axis }) > 0);
         self.accepts_guest_input() && !can_scroll && !has_field
     }
 
-    /// The scroll containers around the element `index` that scroll vertically, the innermost first.
-    pub fn collect_scroll_chain(&self, index: usize) -> Vec<Scrollbar> {
+    /// The ids of the scroll containers around the element `index`, the element included, the innermost first. A container
+    /// keeps a range of 0 on an axis without its scroll bit, so no input moves it on that axis.
+    pub fn collect_scroll_ids(&self, index: usize) -> Vec<u64> {
         let elements = self.solver.elements();
-        let mut chain = Vec::new();
+        let mut ids = Vec::new();
         let mut at = index;
         while let Some(elem) = elements.get(at) {
-            if (elem.layout_flags & LAYOUT_SCROLL_Y) != 0 {
-                chain.push(Scrollbar::vertical(elem.id));
+            if (elem.layout_flags & SCROLL_BITS) != 0 {
+                ids.push(elem.id);
             }
             if at == 0 {
                 break;
             }
             at = elem.parent_idx as usize;
         }
-        chain
+        ids
     }
 
-    /// The scroll containers around the element under the pointer, the innermost first.
-    pub fn collect_pointer_scroll_chain(&self, mouse_x: i32, mouse_y: i32) -> Vec<Scrollbar> {
+    /// The ids of the scroll containers around the element under the pointer, the innermost first.
+    pub fn collect_pointer_scroll_ids(&self, mouse_x: i32, mouse_y: i32) -> Vec<u64> {
         let index = self.solver.hit_test_index(mouse_x, mouse_y);
-        index.map_or_else(Vec::new, |index| self.collect_scroll_chain(index))
+        index.map_or_else(Vec::new, |index| self.collect_scroll_ids(index))
     }
 
-    /// The scroll containers the keys move, from the one the last press or Tab reached out to the root, or the root alone.
-    pub fn collect_key_scroll_chain(&self) -> Vec<Scrollbar> {
+    /// Whether the wheel target `id` is still under the pointer, the text area with focus under it or a scroll container
+    /// around the element under it.
+    pub fn is_wheel_target_at(&self, mouse_x: i32, mouse_y: i32, id: u64) -> bool {
+        self.find_hot_text_area(mouse_x, mouse_y) == Some(id)
+            || self
+                .collect_pointer_scroll_ids(mouse_x, mouse_y)
+                .contains(&id)
+    }
+
+    /// Whether the wheel target `id`, the text area with focus or a scroll container of the last solve, scrolls on `axis`.
+    pub fn scrolls_on_axis(&self, id: u64, axis: usize) -> bool {
+        let field = self.input.field_edit.as_ref();
+        if field.is_some_and(|field| field.id == id && field.edit.is_multiline()) {
+            return axis == VERTICAL;
+        }
+        let index = self.find_solved_scroll_index(id);
+        index.is_some_and(|index| {
+            (self.solver.elements()[index].layout_flags & SCROLL_AXIS_BITS[axis]) != 0
+        })
+    }
+
+    /// How far the wheel target `bar`, the text area with focus or a scroll container, can still move on its axis from where
+    /// its glide comes to rest, toward its start and toward its end. The text area with focus moves on y and has no room on x.
+    pub fn calculate_wheel_room(&self, bar: Scrollbar) -> [i32; 2] {
+        let field = self.input.field_edit.as_ref();
+        if let Some(field) = field.filter(|field| field.id == bar.id && field.edit.is_multiline()) {
+            if bar.axis != VERTICAL {
+                return [0; 2];
+            }
+            let max = self.solver.get_field_max_scroll()[VERTICAL].max(0);
+            let destination = field.edit.calculate_scroll_destination().clamp(0, max);
+            return [destination, max - destination];
+        }
+        let destination = self.input.scrolls.calculate_glide_destination(bar);
+        [destination, self.calculate_max_scroll(bar) - destination]
+    }
+
+    /// The scroll containers on `axis` the keys move, from the one the last press or Tab reached out to the root, or else
+    /// the root.
+    pub fn collect_key_scroll_chain(&self, axis: usize) -> Vec<Scrollbar> {
         let key_scroll_id = self.input.key_scroll_id;
         let index = key_scroll_id.and_then(|id| self.find_solved_scroll_index(id));
         match index {
-            Some(index) => self.collect_scroll_chain(index),
-            None => self.find_root_bar().into_iter().collect(),
+            Some(index) => (self.collect_scroll_ids(index).into_iter())
+                .map(|id| Scrollbar { id, axis })
+                .collect(),
+            None => self.find_root_bar(axis).into_iter().collect(),
         }
     }
 
-    /// The scrollbar of the root, when the root scrolls.
-    pub fn find_root_bar(&self) -> Option<Scrollbar> {
-        let record = self.solver.find_root_scroll();
-        record.map(|record| Scrollbar::vertical(record.id))
-    }
-
-    /// The scrollbar whose band lies under the pointer, of a visible container with a thumb whose subtree holds the top
-    /// element under the pointer, so an overlay painted later hides the band. The outermost wins, since it paints last.
-    pub fn find_scrollbar_at(&self, mouse_x: i32, mouse_y: i32) -> Option<Scrollbar> {
-        let solver = &self.solver;
-        let scrolls = &self.input.scrolls;
-        if !scrolls.draws_scrollbars {
-            return None;
-        }
-        let top = solver.hit_test_index(mouse_x, mouse_y)?;
-        let chrome_scale = scrolls.chrome_scale_permille;
-        (solver.scroll_containers().iter()).find_map(|record| {
-            let index = record.index as usize;
-            let offset = scrolls.find_offset(record.id)[VERTICAL];
-            self.calculate_record_thumb(record, VERTICAL, offset)?;
-            let band = solver.calculate_scroll_band(index, chrome_scale);
-            let is_on_band =
-                (band.intersect(solver.get_node_clip(index))).contains(mouse_x, mouse_y);
-            let bar = Scrollbar::vertical(record.id);
-            (is_on_band && self.is_inside_subtree(top, index)).then_some(bar)
+    /// The scrollbar of the root on `axis`, when the root scrolls on that axis.
+    pub fn find_root_bar(&self, axis: usize) -> Option<Scrollbar> {
+        let root = self.solver.elements().first()?;
+        let scrolls = (root.layout_flags & SCROLL_AXIS_BITS[axis]) != 0;
+        let record = self.solver.find_root_scroll().filter(|_| scrolls);
+        record.map(|record| Scrollbar {
+            id: record.id,
+            axis,
         })
+    }
+
+    /// The scrollbar whose band lies under the pointer in the last solve, as `LayoutSolver::find_scrollbar_at` finds it.
+    pub fn find_scrollbar_at(&self, mouse_x: i32, mouse_y: i32) -> Option<Scrollbar> {
+        (self.solver).find_scrollbar_at(mouse_x, mouse_y, &self.input.scrolls)
     }
 
     /// Puts the environment of the user ahead of any event, for the opening frame of a new guest.
@@ -801,22 +829,22 @@ impl View {
         true
     }
 
-    /// The targets a wheel at the pointer tries in turn, the scrollbar under the pointer, the text area with focus under the
-    /// pointer, and the scroll containers around the element under the pointer from the innermost out, each by its
-    /// vertical scrollbar.
+    /// The targets a wheel on `axis` at the pointer tries in turn, the scrollbar on that axis under the pointer, the text area
+    /// with focus under the pointer when it scrolls on that axis, and the scroll containers around the element under the
+    /// pointer from the innermost out.
     pub fn collect_wheel_targets(
         &self,
         mouse_x: i32,
         mouse_y: i32,
         bar: Option<Scrollbar>,
+        axis: usize,
     ) -> Vec<Scrollbar> {
-        let mut targets: Vec<Scrollbar> = bar.into_iter().collect();
-        let hot_id = self.solver.hit_test(mouse_x, mouse_y);
-        let field = self.input.field_edit.as_ref();
-        if let Some(field) = field.filter(|field| field.id == hot_id && field.edit.is_multiline()) {
-            targets.push(Scrollbar::vertical(field.id));
+        let mut targets: Vec<Scrollbar> = bar.filter(|bar| bar.axis == axis).into_iter().collect();
+        if let Some(id) = self.find_wheel_field(mouse_x, mouse_y, axis) {
+            targets.push(Scrollbar { id, axis });
         }
-        for chained in self.collect_pointer_scroll_chain(mouse_x, mouse_y) {
+        for id in self.collect_pointer_scroll_ids(mouse_x, mouse_y) {
+            let chained = Scrollbar { id, axis };
             if !targets.contains(&chained) {
                 targets.push(chained);
             }
@@ -1217,12 +1245,14 @@ impl View {
         if has_preedit {
             self.solve_cache.forget();
         }
-        let hot_index = self.solver.find_hot_index(mouse_x, mouse_y);
+        let scrolls = &self.input.scrolls;
+        let target = self.solver.find_pointer_target(mouse_x, mouse_y, scrolls);
+        let hot_index = target.hot_index;
         let hot_id = hot_index.map_or(0, |index| self.solver.elements()[index].id);
         let key = SolveKey {
             view_rect,
             scroll_epoch: self.input.scrolls.epoch(),
-            active_bar: self.input.scrolls.active_bar,
+            active_bar: scrolls.dragged_bar.or(target.bar),
             chrome_scale_permille: self.input.scrolls.chrome_scale_permille,
             selection: self.input.selection,
             focused_field,
@@ -1236,6 +1266,7 @@ impl View {
         let idle_frames = self
             .solve_cache
             .count_idle_frames(key, out_primitives.len());
+        let mut active_bar = key.active_bar;
         let solved = if idle_frames >= COPY_IDLE_FRAMES {
             let cache = &mut self.solve_cache;
             out_primitives[..cache.primitives.len()].copy_from_slice(&cache.primitives);
@@ -1262,14 +1293,17 @@ impl View {
             let is_kept = !out_primitives.is_empty() && !has_preedit;
             self.solve_cache.record(key, solved, is_kept, idle_frames);
             let is_pressed = self.is_pressed(solved.hot_id);
-            // @INVARIANT A solve that placed again found its hot element after the hit test of the key, so the kept key takes the hot index and the pressed bit this solve painted with
+            active_bar = self.solver.find_marked_bar();
+            // @INVARIANT A solve that placed again found its hot element and its bar after the hit test of the key, so the kept key takes the hot index, the bar and the pressed bit this solve painted with
             if let Some(kept) = &mut self.solve_cache.key {
                 kept.hot_index = solved.hot_index;
+                kept.active_bar = active_bar;
                 kept.is_pressed = is_pressed;
             }
             solved
         };
         self.solved_hot_index = solved.hot_index;
+        self.input.scrolls.active_bar = active_bar;
         let solver = &self.solver;
         (self.input.scrolls).keep_solved(
             solver.scroll_containers(),
@@ -1335,7 +1369,10 @@ impl View {
     pub fn calculate_scroll_band(&self, bar: Scrollbar) -> Option<ClipRect> {
         let index = self.find_solved_scroll_index(bar.id)?;
         let chrome_scale = self.input.scrolls.chrome_scale_permille;
-        Some(self.solver.calculate_scroll_band(index, chrome_scale))
+        Some(
+            self.solver
+                .calculate_scroll_band(index, bar.axis, chrome_scale),
+        )
     }
 
     pub fn drag_scroll_thumb(&mut self, bar: Scrollbar, start_offset: i32, shift_px: i32) -> bool {
@@ -1345,7 +1382,8 @@ impl View {
         ) else {
             return false;
         };
-        let track = i64::from(band.max_y - band.min_y - thumb.length);
+        let [start, end] = band.span(bar.axis);
+        let track = i64::from(end - start - thumb.length);
         let range = i64::from(self.calculate_max_scroll(bar));
         let target = i64::from(start_offset) + i64::from(shift_px) * range / track.max(1);
         self.input
@@ -1362,7 +1400,7 @@ impl View {
         let max = self.calculate_max_scroll(bar);
         let target = target.clamp(0, max);
         let glide_px = if glides {
-            GLIDE_JUMP_PANES * self.calculate_box_h(bar)
+            GLIDE_JUMP_PANES * self.calculate_box_length(bar)
         } else {
             0
         };
@@ -1376,9 +1414,9 @@ impl View {
         has_jumped || has_glide
     }
 
-    /// Moves `bar` one page step toward `pointer_y` on its track, and returns false once the thumb at the destination of the
-    /// glide covers the pointer.
-    pub fn step_track_page(&mut self, bar: Scrollbar, pointer_y: i32, glides: bool) -> bool {
+    /// Moves `bar` one page step toward `pointer`, the place of the pointer on the axis of the bar, along its track, and
+    /// returns false once the thumb at the destination of the glide covers the pointer.
+    pub fn step_track_page(&mut self, bar: Scrollbar, pointer: i32, glides: bool) -> bool {
         let destination = self.input.scrolls.calculate_glide_destination(bar);
         let (Some(thumb), Some(band)) = (
             self.calculate_scroll_thumb_at(bar, destination),
@@ -1386,7 +1424,7 @@ impl View {
         ) else {
             return false;
         };
-        let pointer = pointer_y - band.min_y;
+        let pointer = pointer - band.span(bar.axis)[0];
         let page_px = self.calculate_page_step_px(bar);
         let delta_px = if pointer < thumb.offset {
             page_px
@@ -1425,9 +1463,9 @@ impl View {
     }
 
     /// The step of a page key, a press on the track of `bar` or a page notch of the wheel over the wheel target `bar.id`,
-    /// the text area with focus included, seven eighths of the height of its box.
+    /// the text area with focus included, seven eighths of the length of its box on the axis of `bar`.
     pub fn calculate_page_step_px(&self, bar: Scrollbar) -> i32 {
-        self.calculate_box_h(bar) * PAGE_STEP_EIGHTHS / 8
+        self.calculate_box_length(bar) * PAGE_STEP_EIGHTHS / 8
     }
 
     pub fn reload(&mut self, load_sender: &Sender<LoadResult>, wake: &WakeProxy) -> bool {
@@ -1750,8 +1788,9 @@ impl View {
         self.focus_ring_index = index.filter(|_| self.input.focus_ring_id != 0);
     }
 
-    // Every scroll container around the element moves, from the innermost out, as far as the element needs to come inside
-    // its box, and the element moves with each of them
+    // Every scroll container around the element moves on each axis it scrolls, from the innermost out, as far as the element
+    // needs to come inside its box on that axis, and the element moves with each of them. A container it moves drops its
+    // glide, so the glide never carries the element out of sight again
     fn scroll_focus_into_view(&mut self) {
         let Some(index) = self
             .focus_ring_index
@@ -1759,20 +1798,32 @@ impl View {
         else {
             return;
         };
-        let mut rect = self.solver.get_node_rect(index);
-        for bar in self.collect_scroll_chain(index) {
-            let Some(container) = self.find_solved_scroll_index(bar.id) else {
-                continue;
-            };
-            let frame = self.solver.get_node_rect(container);
-            let below = rect.y + rect.h - (frame.y + frame.h);
-            let before = self.input.scrolls.find_offset(bar.id)[bar.axis];
-            if rect.y < frame.y {
-                self.scroll_by(bar, frame.y - rect.y);
-            } else if below > 0 {
-                self.scroll_by(bar, -below.min(rect.y - frame.y));
+        let rect = self.solver.get_node_rect(index);
+        let spans = [[rect.x, rect.w], [rect.y, rect.h]];
+        let ids = self.collect_scroll_ids(index);
+        for axis in [HORIZONTAL, VERTICAL] {
+            let [mut start, length] = spans[axis];
+            for &id in &ids {
+                let bar = Scrollbar { id, axis };
+                let Some(container) = self.find_solved_scroll_index(id) else {
+                    continue;
+                };
+                let frame = self.solver.get_node_rect(container);
+                let [frame_start, frame_length] = [[frame.x, frame.w], [frame.y, frame.h]][axis];
+                let past_end = start + length - (frame_start + frame_length);
+                let before = self.input.scrolls.find_offset(id)[axis];
+                let delta_px = if start < frame_start {
+                    frame_start - start
+                } else if past_end > 0 {
+                    -past_end.min(start - frame_start)
+                } else {
+                    0
+                };
+                if delta_px != 0 {
+                    (self.input.scrolls).scroll_to(bar, before.saturating_sub(delta_px));
+                }
+                start -= self.input.scrolls.find_offset(id)[axis] - before;
             }
-            rect.y -= self.input.scrolls.find_offset(bar.id)[bar.axis] - before;
         }
     }
 
@@ -1785,25 +1836,32 @@ impl View {
             .filter(|&index| index < solver.count_solved_nodes())
     }
 
-    // The height of the box of the scroll container or of the text input `bar.id` in the last solve
-    fn calculate_box_h(&self, bar: Scrollbar) -> i32 {
+    // The length on the axis of `bar` of the box of the scroll container or of the text input `bar.id` in the last solve
+    fn calculate_box_length(&self, bar: Scrollbar) -> i32 {
         let solver = &self.solver;
         let index = self.find_solved_scroll_index(bar.id).or_else(|| {
             (solver.find_text_input(bar.id))
                 .map(|input| input.index)
                 .filter(|&index| index < solver.count_solved_nodes())
         });
-        index.map_or(0, |index| solver.get_node_rect(index).h)
+        index.map_or(0, |index| {
+            let rect = solver.get_node_rect(index);
+            [rect.w, rect.h][bar.axis]
+        })
     }
 
-    // @INVARIANT Elements come in tree order, so the climb from `index` to lower indices meets every ancestor
-    fn is_inside_subtree(&self, index: usize, container: usize) -> bool {
-        let elements = self.solver.elements();
-        let mut at = index;
-        while at > container {
-            at = elements[at].parent_idx as usize;
-        }
-        at == container
+    // The focused text area under the pointer when the wheel scrolls it on `axis`, which for a text area is y
+    fn find_wheel_field(&self, mouse_x: i32, mouse_y: i32, axis: usize) -> Option<u64> {
+        self.find_hot_text_area(mouse_x, mouse_y)
+            .filter(|_| axis == VERTICAL)
+    }
+
+    // The text area with focus when it lies under the pointer
+    fn find_hot_text_area(&self, mouse_x: i32, mouse_y: i32) -> Option<u64> {
+        let hot_id = self.solver.hit_test(mouse_x, mouse_y);
+        let field = self.input.field_edit.as_ref();
+        let field = field.filter(|field| field.id == hot_id && field.edit.is_multiline());
+        field.map(|field| field.id)
     }
 
     fn get_instance_state(&self) -> Option<&InstanceState> {
@@ -1814,26 +1872,8 @@ impl View {
     fn calculate_scroll_thumb_at(&self, bar: Scrollbar, offset: i32) -> Option<ScrollThumb> {
         let solver = &self.solver;
         let record = (solver.scroll_containers().iter()).find(|record| record.id == bar.id)?;
-        self.calculate_record_thumb(record, bar.axis, offset)
-    }
-
-    fn calculate_record_thumb(
-        &self,
-        record: &ScrollContainer,
-        axis: usize,
-        offset: i32,
-    ) -> Option<ScrollThumb> {
-        let solver = &self.solver;
-        let index = record.index as usize;
-        let is_hidden = (solver.elements()[index].layout_flags & LAYOUT_HIDE_SCROLLBAR) != 0;
-        if index >= solver.count_solved_nodes() || is_hidden {
-            return None;
-        }
         let chrome_scale = self.input.scrolls.chrome_scale_permille;
-        let band = solver.calculate_scroll_band(index, chrome_scale);
-        let view = solver.get_node_rect(index).h;
-        let track = band.max_y - band.min_y;
-        calculate_scroll_thumb(track, view, record.content[axis], offset, chrome_scale)
+        solver.calculate_record_thumb(record, bar.axis, offset, chrome_scale)
     }
 
     fn find_fault_lookup(&self) -> Option<FaultLookup> {

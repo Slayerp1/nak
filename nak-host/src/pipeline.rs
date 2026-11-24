@@ -859,16 +859,21 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             LayoutError::InvalidScroll { index, reason },
         )
     };
-    let flags = |name: &str, layout_flags: u32| {
+    let refused_element = |name: &str, element: UiElement| {
         let error = LayoutError::UnsupportedLayoutFlags {
             index: 0,
-            flags: layout_flags,
-        };
-        let element = UiElement {
-            layout_flags,
-            ..root
+            flags: element.layout_flags,
         };
         row(name, &[element], 0, error)
+    };
+    let flags = |name: &str, layout_flags: u32| {
+        refused_element(
+            name,
+            UiElement {
+                layout_flags,
+                ..root
+            },
+        )
     };
     let semantics = |name: &str, role: u8, dir_and_level: u8, a11y_flags: u16| {
         let element = UiElement {
@@ -958,7 +963,6 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ),
         flags("container mode the Host does not lay out", CONTAINER_GRID),
         flags("sticky placement", PLACEMENT_STICKY_Y << PLACEMENT_SHIFT),
-        flags("horizontal scroll", LAYOUT_SCROLL_X),
         flags("stick to bottom", LAYOUT_STICK_TO_BOTTOM),
         scroll_refusal(
             "scroll container with no id",
@@ -991,30 +995,47 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             1,
             IdRefusal::Repeated,
         ),
-        row(
+        refused_element(
             "text input that scrolls",
-            &[UiElement {
+            UiElement {
                 layout_flags: TEXT_INPUT_LEAF | LAYOUT_SCROLL_Y,
                 ..input(l.rodata_offset, 4)
-            }],
-            0,
-            LayoutError::UnsupportedLayoutFlags {
-                index: 0,
-                flags: TEXT_INPUT_LEAF | LAYOUT_SCROLL_Y,
             },
         ),
-        row(
+        refused_element(
             "pixels that scroll",
-            &[UiElement {
+            UiElement {
                 id: 1,
                 layout_flags: PIXELS_LEAF | LAYOUT_SCROLL_Y,
                 ..rgba(l.rodata_offset, 4, 1, 1)
-            }],
-            0,
-            LayoutError::UnsupportedLayoutFlags {
-                index: 0,
-                flags: PIXELS_LEAF | LAYOUT_SCROLL_Y,
             },
+        ),
+        refused_element(
+            "text input that scrolls sideways",
+            UiElement {
+                layout_flags: TEXT_INPUT_LEAF | LAYOUT_SCROLL_X,
+                ..input(l.rodata_offset, 4)
+            },
+        ),
+        refused_element(
+            "pixels that scroll sideways",
+            UiElement {
+                id: 1,
+                layout_flags: PIXELS_LEAF | LAYOUT_SCROLL_X,
+                ..rgba(l.rodata_offset, 4, 1, 1)
+            },
+        ),
+        scroll_refusal(
+            "horizontal list with no id",
+            &[
+                root,
+                UiElement {
+                    layout_flags: LAYOUT_SCROLL_X,
+                    ..child
+                },
+            ],
+            1,
+            IdRefusal::Zero,
         ),
         flags("height in thousandths", LAYOUT_HEIGHT_PERMILLE),
         flags("watch past the highest", WATCH_MASK),
@@ -1249,6 +1270,23 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             5,
             &line_gap_reserved,
             1,
+        ),
+        HostileImage::new(
+            "text input with bounds that scrolls",
+            ext_image(
+                table,
+                5,
+                &sized,
+                UiElement {
+                    layout_flags: TEXT_INPUT_LEAF | LAYOUT_SCROLL_Y,
+                    ext_idx: 1,
+                    ..child
+                },
+            ),
+            ViewError::Layout(LayoutError::UnsupportedLayoutFlags {
+                index: 2,
+                flags: TEXT_INPUT_LEAF | LAYOUT_SCROLL_Y,
+            }),
         ),
         ext("offset on an element in the flow", table, 3, &shifted, 1),
         ext(

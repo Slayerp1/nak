@@ -17,8 +17,8 @@ use super::jit::NativeCode;
 use super::{GuestFault, MmuSandbox, VerifiedNak, verify_nak};
 use crate::layout::TEXT_INPUT_LEAF;
 use nak_abi::{
-    ABI_VERSION, FRAME_ELEMENTS_OFFSET, FrameContext, LEAF_KIND_MASK, NAK_MAGIC, NakHeader,
-    OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SectionLayout, UiElement,
+    ABI_VERSION, FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOVER_WAKE, FrameContext, LEAF_KIND_MASK,
+    NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SectionLayout, UiElement,
 };
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
@@ -273,6 +273,17 @@ pub(crate) fn build_waking_frame_image(
         ((wake_at_us >> 32) as u32, wake_at + 4),
     ];
     build_storing_frame_image(elements, title, "", &stores)
+}
+
+/// The guest of `build_static_frame_image` that asks for a frame each time the ids under the pointer change.
+pub(crate) fn build_hovering_frame_image(elements: &[UiElement], title: &str) -> Vec<u8> {
+    let output_flags = offset_of!(FrameContext, output_flags) as i32;
+    build_storing_frame_image(
+        elements,
+        title,
+        "",
+        &[(FRAME_OUTPUT_HOVER_WAKE, output_flags)],
+    )
 }
 
 /// The guest of `build_static_frame_image` that also writes `scale_permille` over the scale in the `FrameContext` the Host

@@ -132,6 +132,12 @@ impl TextEdit {
         self.glide.is_active()
     }
 
+    /// The scroll on the axis the field scrolls where its glide comes to rest, before `[0, max_scroll]` cuts it.
+    pub fn calculate_scroll_destination(&self) -> i32 {
+        self.glide
+            .calculate_destination(self.scroll[self.get_scroll_axis()])
+    }
+
     /// Lets the caret leave the view until it moves again, which a drag past an edge of a field needs, because it scrolls the text by time and a scroll that followed the caret would jump to it on every step.
     pub fn stop_following_caret(&mut self) {
         self.follows_caret = false;

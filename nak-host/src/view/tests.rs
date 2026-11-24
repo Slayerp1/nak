@@ -22,9 +22,9 @@ use crate::sandbox::test_support::{
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{Scrollbar, VERTICAL};
 use nak_abi::{
-    ARENA_CODE_OFFSET, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, LAYOUT_TEXT_WRAP,
-    LEAF_KIND_MASK, NAK_MAGIC, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement, WIRE_STATUS_OK,
-    WIRE_VERSION,
+    ARENA_CODE_OFFSET, CONTAINER_ROW, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, NAK_MAGIC,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement, WIRE_STATUS_OK, WIRE_VERSION,
 };
 use nak_ui::item_id;
 use winit::event::Ime;
@@ -79,33 +79,33 @@ pub(crate) struct SentSplice {
 impl View {
     /// Scrolls the root to `offset` inside the range of its last solve, as a drag of its thumb would.
     pub(crate) fn scroll_root_to(&mut self, offset: i32) {
-        let bar = self.find_root_bar().expect("the root scrolls");
+        let bar = self.find_root_bar(VERTICAL).expect("the root scrolls");
         self.input.scrolls.scroll_to(bar, offset);
     }
 
     pub(crate) fn scroll_root_by(&mut self, delta_px: i32) -> bool {
-        let bar = self.find_root_bar().expect("the root scrolls");
+        let bar = self.find_root_bar(VERTICAL).expect("the root scrolls");
         self.scroll_by(bar, delta_px)
     }
 
     pub(crate) fn calculate_root_max_scroll(&self) -> i32 {
-        self.find_root_bar()
+        self.find_root_bar(VERTICAL)
             .map_or(0, |bar| self.calculate_max_scroll(bar))
     }
 
     pub(crate) fn calculate_root_page_step(&self) -> i32 {
-        self.find_root_bar()
+        self.find_root_bar(VERTICAL)
             .map_or(0, |bar| self.calculate_page_step_px(bar))
     }
 
     /// The offset the glide of the root comes to rest at.
     pub(crate) fn calculate_root_destination(&self) -> i32 {
-        let bar = self.find_root_bar();
+        let bar = self.find_root_bar(VERTICAL);
         bar.map_or(0, |bar| self.input.scrolls.calculate_glide_destination(bar))
     }
 
     pub(crate) fn read_root_scroll(&self) -> i32 {
-        let bar = self.find_root_bar();
+        let bar = self.find_root_bar(VERTICAL);
         bar.map_or(0, |bar| self.input.scrolls.find_offset(bar.id)[VERTICAL])
     }
 
@@ -584,7 +584,7 @@ fn about_addresses_open_pages_paths_open_guests_and_the_scroll_stops_at_the_cont
         view.render(FrameContext::default(), &mut timings);
         let view_rect = ClipRect::from_viewport(0, 72, 1280, view_h);
         view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut []);
-        let bar = view.find_root_bar().unwrap();
+        let bar = view.find_root_bar(VERTICAL).unwrap();
         view.scroll_by(bar, -1_000_000);
         view.input.scrolls.find_offset(bar.id)[VERTICAL]
     };
@@ -612,12 +612,12 @@ fn the_scroll_thumb_spans_the_pane_keeps_its_minimum_and_moves_the_content_by_it
     };
     let home = open_page(HostPage::Home, 728);
     assert_eq!(
-        home.calculate_scroll_thumb(home.find_root_bar().unwrap()),
+        home.calculate_scroll_thumb(home.find_root_bar(VERTICAL).unwrap()),
         None
     );
 
     let mut licenses = open_page(HostPage::Licenses, LICENSES_VIEW_H);
-    let bar = licenses.find_root_bar().unwrap();
+    let bar = licenses.find_root_bar(VERTICAL).unwrap();
     let min_px = i32::from(crate::scroll::SCROLL_THUMB_MIN_PX);
     let content_h = licenses.get_solver().calculate_root_content_h();
     let range = content_h - LICENSES_VIEW_H;
@@ -1247,7 +1247,7 @@ fn a_change_of_scale_keeps_every_offset_at_its_place() {
     let mut view = View::from_page(HostPage::Home);
     capture_list_frame(
         &mut view,
-        &build_list_frame(SCROLLED_ROWS, true, LAYOUT_SCROLL_Y),
+        &build_list_frame(SCROLLED_ROWS, true, LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y),
     );
     let rect = ClipRect::from_viewport(0, 0, 800, 600);
     solve_list_view(&mut view, rect);
@@ -1271,11 +1271,12 @@ fn a_change_of_scale_keeps_every_offset_at_its_place() {
 fn a_shrunk_list_lands_at_its_new_end_keeps_it_and_a_list_that_left_starts_at_its_top() {
     let mut view = View::from_page(HostPage::Home);
     let rect = ClipRect::from_viewport(0, 0, 800, 600);
-    let long = build_list_frame(SCROLLED_ROWS, true, LAYOUT_SCROLL_Y);
+    let long = build_list_frame(SCROLLED_ROWS, true, LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
     capture_list_frame(&mut view, &long);
     solve_list_view(&mut view, rect);
     view.input.scrolls.scroll_to(LIST_SCROLL_BAR, 400);
-    capture_list_frame(&mut view, &build_list_frame(10, true, LAYOUT_SCROLL_Y));
+    let short = build_list_frame(10, true, LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    capture_list_frame(&mut view, &short);
     solve_list_view(&mut view, rect);
     assert_eq!(read_list_scroll(&view), 100);
     let list = view.solver.get_node_rect(2);
@@ -1287,7 +1288,7 @@ fn a_shrunk_list_lands_at_its_new_end_keeps_it_and_a_list_that_left_starts_at_it
 
     capture_list_frame(
         &mut view,
-        &build_list_frame(SCROLLED_ROWS, false, LAYOUT_SCROLL_Y),
+        &build_list_frame(SCROLLED_ROWS, false, LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y),
     );
     solve_list_view(&mut view, rect);
     capture_list_frame(&mut view, &long);
@@ -1295,25 +1296,48 @@ fn a_shrunk_list_lands_at_its_new_end_keeps_it_and_a_list_that_left_starts_at_it
     assert_eq!(read_list_scroll(&view), 0);
 }
 
-// Catches a focus that moves into a list scrolled away inside a page scrolled away and stays out of sight in either.
+// Catches a focus that moves into a list scrolled away inside a page scrolled away and stays out of sight in either, a
+// button to the right of the box of a list that scrolls on x that stays out of sight, and a glide of the list that carries
+// the button out of sight again after the focus moved the list.
 #[test]
 fn the_focus_scrolls_a_list_and_its_page_until_the_element_is_in_sight() {
     let mut view = View::from_page(HostPage::Home);
-    let mut elements = build_list_frame(SCROLLED_ROWS, true, LAYOUT_SCROLL_Y);
-    elements[2 + SCROLLED_ROWS] = UiElement {
+    let list_flags = LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y;
+    let mut elements = build_list_frame(SCROLLED_ROWS, true, LAYOUT_SCROLL_Y, list_flags);
+    let row = 2 + SCROLLED_ROWS;
+    elements[row] = UiElement {
+        layout_flags: CONTAINER_ROW,
+        width: 0,
+        ..elements[row]
+    };
+    let cell = |width: u16| UiElement {
+        parent_idx: row as u32,
+        width,
+        height: 40,
+        ..UiElement::default()
+    };
+    let button = UiElement {
         id: LIST_BUTTON,
         role: nak_abi::ROLE_BUTTON,
-        ..elements[2 + SCROLLED_ROWS]
+        ..cell(100)
     };
+    elements.splice(row + 1..row + 1, [cell(800), button]);
     capture_list_frame(&mut view, &elements);
     let rect = ClipRect::from_viewport(0, 0, 800, 300);
     solve_list_view(&mut view, rect);
+    view.input.scrolls.scroll_to(LIST_SCROLL_BAR, 300);
+    solve_list_view(&mut view, rect);
+    assert!(view.input.scrolls.glide_by(LIST_SCROLL_BAR, 2000));
     view.show_keyboard_focus(LIST_BUTTON);
     solve_list_view(&mut view, rect);
-    assert!(read_list_scroll(&view) > 0 && view.read_root_scroll() > 0);
+    view.finish_glides();
+    solve_list_view(&mut view, rect);
+    let [list_x, list_y] = view.input.scrolls.find_offset(SCROLLED_LIST);
+    assert!(list_x > 0 && list_y > 0 && view.read_root_scroll() > 0);
     let list = view.solver.get_node_rect(2);
-    let button = view.solver.get_node_rect(2 + SCROLLED_ROWS);
+    let button = view.solver.get_node_rect(row + 2);
     assert!(button.y >= list.y && button.y + button.h <= list.y + list.h);
+    assert!(button.x >= list.x && button.x + button.w <= list.x + list.w);
     assert!(button.y >= rect.min_y && button.y + button.h <= rect.max_y);
     assert_eq!(view.input.key_scroll_id, Some(SCROLLED_LIST));
 }
@@ -1324,7 +1348,7 @@ fn the_focus_scrolls_a_list_and_its_page_until_the_element_is_in_sight() {
 fn the_guest_takes_the_wheel_only_where_no_container_around_the_pointer_scrolls() {
     let rect = ClipRect::from_viewport(0, 0, 800, 600);
     let open = |root_flags: u32| {
-        let elements = build_list_frame(SCROLLED_ROWS, true, root_flags);
+        let elements = build_list_frame(SCROLLED_ROWS, true, root_flags, LAYOUT_SCROLL_Y);
         let mut view = open_image(build_static_frame_image(&elements, ""));
         let context = FrameContext {
             viewport_w: 800,
@@ -1337,17 +1361,17 @@ fn the_guest_takes_the_wheel_only_where_no_container_around_the_pointer_scrolls(
     };
     let [over_list, over_page] = [[100, 250], [100, 50]];
     let scrolled = open(LAYOUT_SCROLL_Y);
-    assert!(!scrolled.passes_wheel_to_guest(over_list[0], over_list[1]));
-    assert!(!scrolled.passes_wheel_to_guest(over_page[0], over_page[1]));
+    assert!(!scrolled.passes_wheel_to_guest(over_list[0], over_list[1], VERTICAL));
+    assert!(!scrolled.passes_wheel_to_guest(over_page[0], over_page[1], VERTICAL));
     let still = open(0);
-    assert!(!still.passes_wheel_to_guest(over_list[0], over_list[1]));
-    assert!(still.passes_wheel_to_guest(over_page[0], over_page[1]));
+    assert!(!still.passes_wheel_to_guest(over_list[0], over_list[1], VERTICAL));
+    assert!(still.passes_wheel_to_guest(over_page[0], over_page[1], VERTICAL));
 }
 
 // Catches a kept solve that draws a list at the offset it had before a scroll of the list.
 #[test]
 fn every_kept_solve_of_a_scrolled_list_matches_a_full_solve() {
-    let elements = build_list_frame(SCROLLED_ROWS, true, LAYOUT_SCROLL_Y);
+    let elements = build_list_frame(SCROLLED_ROWS, true, LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
     let mut view = open_image(build_static_frame_image(&elements, ""));
     let mut fonts = HostFonts::with_empty_system();
     let context = FrameContext {

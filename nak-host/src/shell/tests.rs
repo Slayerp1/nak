@@ -13,18 +13,19 @@ use crate::data_dir::tests::TempDir;
 use crate::fetch::{FetchedBody, LoadError, LoadTimings};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::HostEnvironment;
-use crate::layout::tests::{SCROLLED_LIST, build_list_frame};
+use crate::layout::tests::{SCROLLED_LIST, build_list_frame, collect_thumbs};
 use crate::layout::{LayoutSolver, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width};
 use crate::measure::measure;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::test_support::{
-    TEST_KEY, build_field_steps_image, build_filled_field_image, build_panic_image,
-    build_static_frame_image, build_timed_redraw_image, build_waking_frame_image,
-    counted_loop_image, counted_output_loop_image, signed_image, test_header,
+    TEST_KEY, build_field_steps_image, build_filled_field_image, build_hovering_frame_image,
+    build_panic_image, build_static_frame_image, build_timed_redraw_image,
+    build_waking_frame_image, counted_loop_image, counted_output_loop_image, signed_image,
+    test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
-use crate::scale::{DEFAULT_ZOOM_PCT, to_logical_size};
+use crate::scale::{DEFAULT_ZOOM_PCT, rescale_device_px, to_logical_size};
 use crate::scroll::{
     DEFAULT_WHEEL_LINES, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX,
     ScrollPreferences, ScrollThumb, THUMB_HOT_EDGE, THUMB_HOT_FILL, THUMB_REST_EDGE,
@@ -38,10 +39,10 @@ use nak_abi::{
     CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED,
     FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
     FRAME_OUTPUT_WANTS_CAPTURE, HID_KEY_A, HID_KEY_ARROW_UP, HID_KEY_ESCAPE, HID_KEY_SPACE,
-    HID_KEY_W, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_Y,
-    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE,
-    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
-    PRIM_KIND_PIXELS, UiElement, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
+    HID_KEY_W, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
+    LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, MOD_SHIFT, POINTER_ACTION_DOWN,
+    POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
 };
 use nak_ui::{TAB_FONT_SIZE, Theme};
 use winit::event::MouseButton;
@@ -86,6 +87,8 @@ const GLIDE_FRAME: Duration = Duration::from_micros(16_667);
 const LIST_FIELD: u64 = id("list_field");
 const LIST_ROW: u64 = id("list_row");
 const LIST_BAR: Scrollbar = Scrollbar::vertical(SCROLLED_LIST);
+const LIST_X_BAR: Scrollbar = Scrollbar::horizontal(SCROLLED_LIST);
+const WIDE_ROW_W: u16 = 2000;
 const LIST_ROWS: usize = 20;
 const LIST_ROW_H: u16 = 40;
 const LIST_TEXT: &str = "a row of the nested list";
@@ -880,8 +883,11 @@ fn wheel_notches_glide_to_the_pixel_the_same_notches_reach_at_once_and_stop() {
         let mut buffers = FrameBuffers::new();
         let [mut gliding, mut stepped] = [0, 1].map(|_| open_licenses_under_pointer(&mut buffers));
         gliding.settings.values.scroll = SMOOTH_SCROLL;
-        let notch_px =
-            gliding.calculate_wheel_px(0, gliding.get_view(0).find_root_bar().unwrap(), 1.0) as i32;
+        let notch_px = gliding.calculate_wheel_px(
+            0,
+            gliding.get_view(0).find_root_bar(VERTICAL).unwrap(),
+            1.0,
+        ) as i32;
         let start = Instant::now();
         let notch_at = |ms: u64| start + Duration::from_millis(ms);
         for (ms, lines) in notches {
@@ -919,7 +925,7 @@ fn a_notch_back_from_the_end_glides_one_whole_notch_from_any_distance() {
     shell.settings.values.scroll = SMOOTH_SCROLL;
     let max_scroll_y = shell.get_view(0).calculate_root_max_scroll();
     let notch_px =
-        shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar().unwrap(), 1.0) as i32;
+        shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar(VERTICAL).unwrap(), 1.0) as i32;
     let read_scroll_y = |shell: &Shell| shell.get_view(0).read_root_scroll();
     let notch =
         |shell: &mut Shell, lines, at| shell.scroll(MouseScrollDelta::LineDelta(0.0, lines), at);
@@ -960,7 +966,7 @@ fn a_whole_line_delta_inside_the_swipe_window_scrolls_at_once_and_one_past_it_gl
     let mut shell = open_licenses_under_pointer(&mut buffers);
     shell.settings.values.scroll = SMOOTH_SCROLL;
     let notch_px =
-        shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar().unwrap(), 1.0) as i32;
+        shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar(VERTICAL).unwrap(), 1.0) as i32;
     let read_scroll_y = |shell: &Shell| shell.get_view(0).read_root_scroll();
     let at = Instant::now();
     for _ in 0..10 {
@@ -1319,7 +1325,7 @@ fn a_tab_switch_in_the_middle_of_a_glide_brings_the_page_to_its_destination() {
     let mut shell = open_licenses_under_pointer(&mut buffers);
     shell.settings.values.scroll = SMOOTH_SCROLL;
     let notch_px =
-        shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar().unwrap(), 1.0) as i32;
+        shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar(VERTICAL).unwrap(), 1.0) as i32;
     let mut at = Instant::now();
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), at));
     step_glide_frame(&mut shell, &mut buffers, &mut at, GLIDE_FRAME);
@@ -2016,12 +2022,13 @@ fn the_bar_the_double_click_and_the_scroll_speeds_match_in_logical_pixels_at_100
             (pane.min_y + to_device_px(300, scale_permille) as i32) as i16,
         ];
         let scale = f64::from(scale_permille) / 1000.0;
-        let middle_speed = shell.calculate_middle_scroll_speed(origin) / scale;
+        let middle_speed = shell.calculate_middle_scroll_speed(origin)[VERTICAL] / scale;
         shell.end_autoscroll();
         shell.input.mouse_y = (pane.max_y - to_device_px(10, scale_permille) as i32) as i16;
         let edge_speed = shell
             .find_edge_scroll(0, 0)
-            .map_or(0.0, |velocity| velocity.speed)
+            .and_then(|velocity| velocity.axes[VERTICAL])
+            .map_or(0.0, |axis| axis.speed)
             / scale;
         (
             [reveals, holds, closes, keeps_autoscroll],
@@ -4724,6 +4731,11 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
         view.finish_load(Ok(fetch_body()));
         view
     };
+    let wait_for_opening_frame = |shell: &mut Shell| {
+        let mut awaited = [false; MAX_VIEWS];
+        awaited[0] = true;
+        shell.wait_for_view_jobs(awaited, false);
+    };
     let mut buffers = FrameBuffers::new();
     let mut shell = Shell::new(open_loaded_remote());
     shell.render_opening_frame(1280, 800);
@@ -4736,6 +4748,7 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
     assert!(find_shell_rect(&shell, VIEW_BAR).is_none());
 
     shell.load_into_view(0, Ok(open_loaded_remote()), 1280, 800);
+    wait_for_opening_frame(&mut shell);
     shell.advance_deadlines(t1);
     click_at(&mut shell, &mut buffers, 640, 400);
     assert_eq!(shell.get_next_deadline(), None);
@@ -4743,6 +4756,7 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
     assert!(find_shell_rect(&shell, VIEW_BAR).is_none());
 
     shell.load_into_view(0, Ok(open_loaded_remote()), 1280, 800);
+    wait_for_opening_frame(&mut shell);
     shell.advance_deadlines(t1);
     shell.record_pointer(PhysicalPosition::new(640.0, 60.0));
     assert!(!shell.advance_deadlines(t1 + BAR_REVEAL_DURATION));
@@ -5342,13 +5356,14 @@ fn the_wheel_the_arrows_and_the_autoscroll_move_the_page_alike_at_every_interfac
         shell.rebuild_from_settings();
         let mut buffers = FrameBuffers::new();
         buffers.draw(&mut shell);
-        let notch_px = shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar().unwrap(), 1.0);
+        let notch_px =
+            shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar(VERTICAL).unwrap(), 1.0);
         assert!(shell.apply_scroll_key(&Key::Named(ArrowDown), Instant::now()));
         let arrow_px = shell.get_view(0).read_root_scroll();
         let origin = [640, 400];
         let past_deadzone = 400 + shell.to_device(AUTOSCROLL_DEADZONE_PX) + 40;
         shell.input.mouse_y = past_deadzone as i16;
-        let autoscroll_speed = shell.calculate_middle_scroll_speed(origin);
+        let autoscroll_speed = shell.calculate_middle_scroll_speed(origin)[VERTICAL];
         shell.input.mouse_y = (shell.calculate_view_rects()[0].max_y - 10) as i16;
         PageMoves {
             notch_px,
@@ -5356,7 +5371,8 @@ fn the_wheel_the_arrows_and_the_autoscroll_move_the_page_alike_at_every_interfac
             autoscroll_speed,
             edge_scroll_speed: shell
                 .find_edge_scroll(0, 0)
-                .map_or(0.0, |velocity| velocity.speed),
+                .and_then(|velocity| velocity.axes[VERTICAL])
+                .map_or(0.0, |axis| axis.speed),
         }
     };
     let at_100 = read_moves(100);
@@ -5401,7 +5417,8 @@ fn the_thumb_keeps_its_least_length_at_every_zoom_of_its_view() {
 fn a_wheel_over_a_list_scrolls_it_and_its_end_holds_the_page_until_the_latch_runs_out() {
     let files = GuestFiles::write("list_latch", 1);
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
     let list = find_list_rect(&shell);
     move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
     let start = Instant::now();
@@ -5432,7 +5449,7 @@ fn a_wheel_over_a_list_scrolls_it_and_its_end_holds_the_page_until_the_latch_run
 fn a_focused_text_area_inside_a_list_takes_the_wheel_first() {
     let files = GuestFiles::write("list_text_area", 1);
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_focused_text_area(&files, &mut buffers);
+    let mut shell = open_focused_text_area(&files, &mut buffers, LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
     scroll_list_to(&mut shell, &mut buffers, 4);
     let field_scroll = |shell: &Shell| read_field_edit(shell).to_focused_field(LIST_FIELD).scroll_y;
     let scrolled = field_scroll(&shell);
@@ -5448,7 +5465,7 @@ fn a_focused_text_area_inside_a_list_takes_the_wheel_first() {
 fn a_page_step_of_the_wheel_moves_each_target_by_seven_eighths_of_its_own_box() {
     let files = GuestFiles::write("list_page_step", 1);
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_focused_text_area(&files, &mut buffers);
+    let mut shell = open_focused_text_area(&files, &mut buffers, LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
     shell.settings.values.scroll.wheel_step = WheelStep::Page;
     let field_scroll = |shell: &Shell| read_field_edit(shell).to_focused_field(LIST_FIELD).scroll_y;
     let scrolled = field_scroll(&shell);
@@ -5458,7 +5475,8 @@ fn a_page_step_of_the_wheel_moves_each_target_by_seven_eighths_of_its_own_box() 
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0), start));
     assert_eq!(scrolled - field_scroll(&shell), field_step);
 
-    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
     shell.settings.values.scroll.wheel_step = WheelStep::Page;
     let list = find_list_rect(&shell);
     move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
@@ -5476,7 +5494,7 @@ fn notches_on_a_list_and_on_the_page_glide_to_the_pixel_the_same_notches_reach_a
     for hz in GLIDE_REFRESH_RATES {
         let frame = Duration::from_secs(1) / hz;
         let mut buffers = FrameBuffers::new();
-        let elements = build_list_page(LAYOUT_SCROLL_Y);
+        let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
         let [mut gliding, mut stepped] =
             [0, 1].map(|_| open_list_page(&files, &elements, &mut buffers));
         gliding.settings.values.scroll = SMOOTH_SCROLL;
@@ -5510,56 +5528,88 @@ fn notches_on_a_list_and_on_the_page_glide_to_the_pixel_the_same_notches_reach_a
     }
 }
 
-// Catches a thumb of a list that drags the page, a press on its track that jumps the page, and page steps with Shift that
-// step another container or ignore the deadlines of the track.
+// Catches on each axis a thumb of a list that drags the page, drags the list by another ratio or on the other axis, a press
+// on its track that jumps the page or leaves the thumb away from the pointer, and Shift presses on its track that step
+// another container, step by the length of the other axis or ignore the deadlines of the track.
 #[test]
-fn the_thumb_and_the_track_of_a_list_drag_jump_and_step_the_list() {
+fn the_thumb_and_the_track_of_a_list_drag_jump_and_step_it_on_each_axis() {
     let files = GuestFiles::write("list_thumb", 1);
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
-    let list = find_list_rect(&shell);
-    let band_x = list.x + list.w - i32::from(SCROLLBAR_BAND_PX / 2);
-    let thumb = shell.get_view(0).calculate_scroll_thumb(LIST_BAR).unwrap();
-    move_pointer(&mut shell, &mut buffers, band_x, list.y + thumb.length / 2);
-    assert_eq!(shell.find_pointer_bar(0), Some(LIST_BAR));
-    press_left(&mut shell);
-    move_pointer(
-        &mut shell,
-        &mut buffers,
-        band_x,
-        list.y + thumb.length / 2 + THUMB_DRAG_PX,
-    );
-    let max = shell.get_view(0).calculate_max_scroll(LIST_BAR);
-    let track = list.h - thumb.length;
-    assert_eq!(read_list_offset(&shell), THUMB_DRAG_PX * max / track);
-    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
-    assert!(release_left(&mut shell));
+    for axis in [HORIZONTAL, VERTICAL] {
+        let name = ["x", "y"][axis];
+        let bar = Scrollbar {
+            id: SCROLLED_LIST,
+            axis,
+        };
+        let elements = if axis == HORIZONTAL {
+            build_wide_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X)
+        } else {
+            build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y)
+        };
+        let mut shell = open_list_page(&files, &elements, &mut buffers);
+        let list = find_list_rect(&shell);
+        let [start, length] = [[list.x, list.w], [list.y, list.h]][axis];
+        let band_middle =
+            [list.y + list.h, list.x + list.w][axis] - i32::from(SCROLLBAR_BAND_PX / 2);
+        let point_at = |shell: &mut Shell, buffers: &mut FrameBuffers, along: i32| {
+            let [x, y] = if axis == HORIZONTAL {
+                [along, band_middle]
+            } else {
+                [band_middle, along]
+            };
+            move_pointer(shell, buffers, x, y);
+        };
+        let on_axis = |offset: i32| {
+            let mut offsets = [0; 2];
+            offsets[axis] = offset;
+            offsets
+        };
+        let thumb = shell.get_view(0).calculate_scroll_thumb(bar).unwrap();
+        point_at(&mut shell, &mut buffers, start + thumb.length / 2);
+        assert_eq!(shell.find_pointer_bar(0), Some(bar), "{name}");
+        press_left(&mut shell);
+        point_at(
+            &mut shell,
+            &mut buffers,
+            start + thumb.length / 2 + THUMB_DRAG_PX,
+        );
+        let max = shell.get_view(0).calculate_max_scroll(bar);
+        let track = length - thumb.length;
+        let dragged = on_axis(THUMB_DRAG_PX * max / track);
+        assert_eq!(read_list_offsets(&shell), dragged, "{name}");
+        assert_eq!(shell.get_view(0).read_root_scroll(), 0, "{name}");
+        assert!(release_left(&mut shell), "{name}");
 
-    scroll_list_to(&mut shell, &mut buffers, 0);
-    let press_y = list.y + list.h * 2 / 3;
-    move_pointer(&mut shell, &mut buffers, band_x, press_y);
-    press_left(&mut shell);
-    let centered = shell.get_view(0).calculate_scroll_thumb(LIST_BAR).unwrap();
-    assert!((list.y + centered.offset + centered.length / 2 - press_y).abs() <= 1);
-    assert!(release_left(&mut shell));
+        shell.get_view_mut(0).input.scrolls.scroll_to(bar, 0);
+        let press_at = start + length * 2 / 3;
+        point_at(&mut shell, &mut buffers, press_at);
+        press_left(&mut shell);
+        let centered = shell.get_view(0).calculate_scroll_thumb(bar).unwrap();
+        let thumb_center = start + centered.offset + centered.length / 2;
+        assert!((thumb_center - press_at).abs() <= 1, "{name}");
+        assert!(release_left(&mut shell), "{name}");
 
-    scroll_list_to(&mut shell, &mut buffers, 0);
-    move_pointer(&mut shell, &mut buffers, band_x, list.y + list.h - 5);
-    shell.record_modifiers(ModifiersState::SHIFT);
-    let pressed_at = Instant::now();
-    shell.apply_mouse_button(MouseButton::Left, true, pressed_at, 1280, 800);
-    let page_px = shell.get_view(0).calculate_page_step_px(LIST_BAR);
-    assert_eq!(read_list_offset(&shell), page_px);
-    assert_eq!(
-        shell.get_next_deadline(),
-        Some(pressed_at + TRACK_REPEAT_DELAY)
-    );
-    assert!(!shell.advance_scrollbar_track(pressed_at + TRACK_REPEAT_DELAY / 2));
-    assert!(shell.advance_scrollbar_track(pressed_at + TRACK_REPEAT_DELAY));
-    assert_eq!(read_list_offset(&shell), (2 * page_px).min(max));
-    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
-    release_left(&mut shell);
-    shell.record_modifiers(ModifiersState::empty());
+        shell.get_view_mut(0).input.scrolls.scroll_to(bar, 0);
+        point_at(&mut shell, &mut buffers, start + length - 5);
+        shell.record_modifiers(ModifiersState::SHIFT);
+        let pressed_at = Instant::now();
+        shell.apply_mouse_button(MouseButton::Left, true, pressed_at, 1280, 800);
+        let page_px = shell.get_view(0).calculate_page_step_px(bar);
+        assert_eq!(page_px, length * 7 / 8, "{name}");
+        assert_eq!(read_list_offsets(&shell), on_axis(page_px), "{name}");
+        let repeat_at = pressed_at + TRACK_REPEAT_DELAY;
+        assert_eq!(shell.get_next_deadline(), Some(repeat_at), "{name}");
+        assert!(
+            !shell.advance_scrollbar_track(pressed_at + TRACK_REPEAT_DELAY / 2),
+            "{name}"
+        );
+        assert!(shell.advance_scrollbar_track(repeat_at), "{name}");
+        let stepped = on_axis((2 * page_px).min(max));
+        assert_eq!(read_list_offsets(&shell), stepped, "{name}");
+        assert_eq!(shell.get_view(0).read_root_scroll(), 0, "{name}");
+        release_left(&mut shell);
+        shell.record_modifiers(ModifiersState::empty());
+    }
 }
 
 // Catches a band of a list that wins where it lies under the band of the page, which the page paints over it.
@@ -5567,7 +5617,7 @@ fn the_thumb_and_the_track_of_a_list_drag_jump_and_step_the_list() {
 fn where_the_band_of_a_list_meets_the_band_of_the_page_the_page_wins() {
     let files = GuestFiles::write("list_bands", 1);
     let mut buffers = FrameBuffers::new();
-    let mut elements = build_list_page(LAYOUT_SCROLL_Y);
+    let mut elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
     elements[2].layout_flags |= LAYOUT_EXPAND_W;
     let mut shell = open_list_page(&files, &elements, &mut buffers);
     let list = find_list_rect(&shell);
@@ -5579,7 +5629,7 @@ fn where_the_band_of_a_list_meets_the_band_of_the_page_the_page_wins() {
         rect.max_x - 3,
         list.y + list.h / 2,
     );
-    let root = shell.get_view(0).find_root_bar();
+    let root = shell.get_view(0).find_root_bar(VERTICAL);
     assert_eq!(shell.find_pointer_bar(0), root);
 }
 
@@ -5588,7 +5638,7 @@ fn where_the_band_of_a_list_meets_the_band_of_the_page_the_page_wins() {
 fn the_pointer_on_the_band_of_a_list_widens_its_thumb_and_takes_the_hover_from_the_page() {
     let files = GuestFiles::write("list_hover", 1);
     let mut buffers = FrameBuffers::new();
-    let mut elements = build_list_page(LAYOUT_SCROLL_Y);
+    let mut elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
     elements[3].id = LIST_ROW;
     let mut shell = open_list_page(&files, &elements, &mut buffers);
     let list = find_list_rect(&shell);
@@ -5616,13 +5666,111 @@ fn the_pointer_on_the_band_of_a_list_widens_its_thumb_and_takes_the_hover_from_t
     );
 }
 
+// Catches a band whose thumb stays thin under the pointer while the guest sends a new frame every refresh, since the bar was
+// looked for on a frame with no solve yet.
+#[test]
+fn the_band_of_a_guest_that_sends_a_frame_every_refresh_widens_under_the_pointer() {
+    let files = GuestFiles::write("list_band_live", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let image = build_waking_frame_image(&elements, LIST_TEXT, 1);
+    fs::write(&files.paths[0], image).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.render_opening_frame(1280, 800);
+    buffers.draw(&mut shell);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + list.w - 3, list.y + 10);
+    for _ in 0..3 {
+        buffers.draw(&mut shell);
+        assert_eq!(shell.get_view(0).input.scrolls.active_bar, Some(LIST_BAR));
+        let thumbs = collect_thumbs(&buffers.primitives, list);
+        assert_eq!(thumbs[0].size[0] as u16, SCROLLBAR_HOT_THUMB_PX);
+    }
+}
+
+// Catches a page of the Host rebuilt with the pointer on its band whose solve hovers the element under the band and draws
+// the thumb thin, since the bar was looked for on a page with no solve yet.
+#[test]
+fn a_page_of_the_host_rebuilt_with_the_pointer_on_its_band_hovers_nothing_under_the_band() {
+    let mut shell = Shell::new(View::from_page(HostPage::Licenses));
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let root_bar = shell.get_view(0).find_root_bar(VERTICAL).unwrap();
+    let band = shell.get_view(0).calculate_scroll_band(root_bar).unwrap();
+    move_pointer(&mut shell, &mut buffers, band.max_x - 3, band.min_y + 40);
+    assert_eq!(shell.get_view(0).input.scrolls.active_bar, Some(root_bar));
+    shell.rebuild_from_settings();
+    assert_eq!(shell.find_pointer_view(0), None);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.get_view(0).get_solved_hot_index(), None);
+    assert_eq!(shell.get_view(0).input.scrolls.active_bar, Some(root_bar));
+}
+
+// Catches a key that scrolls the band of a list away from a still pointer while the list keeps its thumb wide in that frame,
+// since the bar was looked for on the boxes of the frame before, and a frame after it that sees a change of the hover.
+#[test]
+fn a_key_that_scrolls_the_band_of_a_list_away_from_the_pointer_narrows_its_thumb_in_that_frame() {
+    let files = GuestFiles::write("list_band_key", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(
+        &mut shell,
+        &mut buffers,
+        list.x + list.w - 3,
+        list.y + list.h - 5,
+    );
+    assert_eq!(shell.get_view(0).input.scrolls.active_bar, Some(LIST_BAR));
+    assert!(shell.apply_scroll_key(&Key::Named(PageDown), Instant::now()));
+    buffers.draw(&mut shell);
+    assert_eq!(shell.get_view(0).input.scrolls.active_bar, None);
+    let thumbs = collect_thumbs(&buffers.primitives, find_list_rect(&shell));
+    assert!(
+        thumbs
+            .iter()
+            .all(|thumb| thumb.size[0] as u16 == SCROLLBAR_THUMB_PX)
+    );
+    assert!(!shell.has_hover_changed());
+}
+
+// Catches a guest that reads the hover and gets the ids of the row under the band of a list that a key brought under a still
+// pointer, since the hover after the solve was read on the boxes of the frame before.
+#[test]
+fn a_band_that_a_key_brings_under_the_pointer_hovers_no_row_under_it() {
+    let files = GuestFiles::write("list_band_hover", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    for row in &mut elements[3..3 + LIST_ROWS] {
+        row.id = LIST_ROW;
+    }
+    fs::write(
+        &files.paths[0],
+        build_hovering_frame_image(&elements, LIST_TEXT),
+    )
+    .unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.render_opening_frame(1280, 800);
+    buffers.draw(&mut shell);
+    let list = find_list_rect(&shell);
+    shell.get_view_mut(0).scroll_root_to(400);
+    move_pointer(&mut shell, &mut buffers, list.x + list.w - 3, list.y + 10);
+    assert_ne!(shell.get_view(0).input.hover_ids[0], LIST_ROW);
+    assert!(shell.apply_scroll_key(&Key::Named(Home), Instant::now()));
+    buffers.draw(&mut shell);
+    assert_eq!(shell.get_view(0).input.scrolls.active_bar, Some(LIST_BAR));
+    assert_eq!(shell.get_view(0).input.hover_ids, [0; FRAME_HOVER_IDS]);
+}
+
 // Catches keys that scroll the page after a press in a list, a list at its end that holds the keys, and `Home` and `End`
 // that go to the page.
 #[test]
 fn after_a_press_in_a_list_the_keys_scroll_the_list_and_at_its_end_the_page() {
     let files = GuestFiles::write("list_keys", 1);
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
     let list = find_list_rect(&shell);
     click_at(&mut shell, &mut buffers, list.x + 100, list.y + 150);
     let now = Instant::now();
@@ -5647,7 +5795,8 @@ fn after_a_press_in_a_list_the_keys_scroll_the_list_and_at_its_end_the_page() {
 fn a_page_down_held_near_the_end_of_a_gliding_list_passes_to_the_page() {
     let files = GuestFiles::write("list_glide_keys", 1);
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
     shell.settings.values.scroll = SMOOTH_SCROLL;
     let list = find_list_rect(&shell);
     click_at(&mut shell, &mut buffers, list.x + 100, list.y + 150);
@@ -5670,7 +5819,8 @@ fn a_page_down_held_near_the_end_of_a_gliding_list_passes_to_the_page() {
 fn the_middle_autoscroll_moves_the_list_under_the_pointer_and_ends_once_the_list_goes() {
     let files = GuestFiles::write("list_autoscroll", 2);
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
     let list = find_list_rect(&shell);
     move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 50);
     let now = Instant::now();
@@ -5681,7 +5831,7 @@ fn the_middle_autoscroll_moves_the_list_under_the_pointer_and_ends_once_the_list
     assert!(read_list_offset(&shell) > 0);
     assert_eq!(shell.get_view(0).read_root_scroll(), 0);
 
-    let without_list = build_list_frame(LIST_ROWS, false, LAYOUT_SCROLL_Y);
+    let without_list = build_list_frame(LIST_ROWS, false, LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
     fs::write(
         &files.paths[1],
         build_static_frame_image(&without_list, LIST_TEXT),
@@ -5690,7 +5840,7 @@ fn the_middle_autoscroll_moves_the_list_under_the_pointer_and_ends_once_the_list
     shell.load_into_view(0, View::open_file(&files.paths[1]), 1280, 800);
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
-    assert!(view.calculate_max_scroll(view.find_root_bar().unwrap()) > 0);
+    assert!(view.calculate_max_scroll(view.find_root_bar(VERTICAL).unwrap()) > 0);
     assert!(!matches!(
         shell.mode,
         Mode::Dragging(Drag::Autoscroll { .. })
@@ -5702,7 +5852,8 @@ fn the_middle_autoscroll_moves_the_list_under_the_pointer_and_ends_once_the_list
 fn a_selection_past_the_bottom_edge_of_a_list_scrolls_the_list() {
     let files = GuestFiles::write("list_selection", 1);
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
     let list = find_list_rect(&shell);
     move_pointer(&mut shell, &mut buffers, list.x + 4, list.y + 10);
     press_left(&mut shell);
@@ -5723,7 +5874,8 @@ fn a_selection_past_the_bottom_edge_of_a_list_scrolls_the_list() {
 fn a_tab_that_hides_takes_the_glides_of_a_list_and_of_the_page_to_their_destinations() {
     let files = GuestFiles::write("list_tab_glides", 1);
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
     shell.settings.values.scroll = SMOOTH_SCROLL;
     let list = find_list_rect(&shell);
     let now = Instant::now();
@@ -5755,16 +5907,15 @@ fn a_tab_that_hides_takes_the_glides_of_a_list_and_of_the_page_to_their_destinat
 fn a_root_with_no_scroll_keeps_a_tall_content_still_and_hands_the_wheel_to_the_guest() {
     let files = GuestFiles::write("root_no_scroll", 1);
     let mut buffers = FrameBuffers::new();
-    let mut elements = build_list_page(0);
-    elements[2].layout_flags &= !LAYOUT_SCROLL_Y;
+    let elements = build_list_page(0, 0);
     let mut shell = open_list_page(&files, &elements, &mut buffers);
     let list = find_list_rect(&shell);
     move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
-    assert_eq!(shell.get_view(0).find_root_bar(), None);
+    assert_eq!(shell.get_view(0).find_root_bar(VERTICAL), None);
     assert!(
         shell
             .get_view(0)
-            .passes_wheel_to_guest(list.x + 100, list.y + 150)
+            .passes_wheel_to_guest(list.x + 100, list.y + 150, VERTICAL)
     );
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now()));
     assert!(shell.get_view(0).has_unsent_events());
@@ -5841,7 +5992,8 @@ fn a_click_on_a_setting_in_the_middle_of_a_glide_keeps_the_page_where_the_glide_
 fn the_close_button_over_a_scrolled_pane_closes_it_and_a_band_clears_the_hover() {
     let files = GuestFiles::write("bar_over_band", 1);
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
     shell.load_into_view(1, View::open_file(&files.paths[0]), 1280, 800);
     shell.settings.values.always_shows_address_bar = true;
@@ -5874,7 +6026,8 @@ fn the_close_button_over_a_scrolled_pane_closes_it_and_a_band_clears_the_hover()
 fn the_frame_log_calls_a_frame_that_moved_only_a_list_a_scroll() {
     let files = GuestFiles::write("list_frame_log", 1);
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
     shell.start_frame_log();
     let start = Instant::now();
     shell.record_renderer_timings(0.0, 0.0, 0.0, 0.0, "Mailbox", 0, 0, None, 0.0, start);
@@ -5884,6 +6037,522 @@ fn the_frame_log_calls_a_frame_that_moved_only_a_list_a_scroll() {
     let log = shell.take_frame_log().expect("the log was started");
     assert_eq!(log[1].cause, "scroll");
     assert_eq!(log[1].scroll_y, 0);
+}
+
+// Catches a wheel on x that misses a list that scrolls only on x or moves the page, a wheel on y over that list that moves the
+// page inside the latch of the list or stays with the list once the latch ran out, a Shift that keeps a vertical wheel on y,
+// a guest of a page that cannot scroll that gets the wheel turned sideways or with no `MOD_SHIFT`, and a Ctrl with Shift
+// that scrolls.
+#[test]
+fn a_wheel_on_x_moves_a_list_that_scrolls_on_x_and_shift_turns_a_vertical_wheel_sideways() {
+    let files = GuestFiles::write("list_wheel_x", 2);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(-1.0, 0.0), at(0)));
+    let notch = read_list_offsets(&shell)[HORIZONTAL];
+    assert!(notch > 0);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+    assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), at(10)));
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), at(161)));
+    assert_eq!(read_list_offsets(&shell), [notch, 0]);
+    assert!(shell.get_view(0).read_root_scroll() > 0);
+    buffers.draw(&mut shell);
+    shell.record_modifiers(ModifiersState::SHIFT);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), at(600)));
+    assert_eq!(read_list_offsets(&shell)[HORIZONTAL], 2 * notch);
+    shell.record_modifiers(ModifiersState::SHIFT | ModifiersState::CONTROL);
+    let scale_permille = shell.get_view(0).scale_permille();
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0), at(1000)));
+    let zoomed_permille = shell.get_view(0).scale_permille();
+    assert_ne!(zoomed_permille, scale_permille);
+    let zoomed = rescale_device_px(2 * notch, scale_permille, zoomed_permille);
+    assert_eq!(read_list_offsets(&shell)[HORIZONTAL], zoomed);
+
+    let still = build_list_page(0, 0);
+    fs::write(&files.paths[1], build_static_frame_image(&still, LIST_TEXT)).unwrap();
+    shell.load_into_view(0, View::open_file(&files.paths[1]), 1280, 800);
+    buffers.draw(&mut shell);
+    shell.record_modifiers(ModifiersState::empty());
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    shell.record_modifiers(ModifiersState::SHIFT);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), at(1400)));
+    buffers.draw(&mut shell);
+    let wheels: Vec<[i32; 3]> = (shell.get_view(0).read_guest_events().iter())
+        .filter_map(|sent| {
+            let modifiers = i32::from(sent.event.modifiers);
+            sent.event
+                .wheel()
+                .map(|wheel| [wheel.dx_subpx, wheel.dy_subpx, modifiers])
+        })
+        .collect();
+    assert_eq!(wheels, [[0, 16, i32::from(MOD_SHIFT)]]);
+    shell.record_modifiers(ModifiersState::empty());
+}
+
+// Catches a sideways swipe whose fractions glide like notches, and a whole line on x inside the swipe window of a fraction
+// on x that glides.
+#[test]
+fn the_fractions_of_a_sideways_swipe_and_a_whole_line_inside_it_move_the_list_at_once() {
+    let files = GuestFiles::write("list_swipe_x", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    shell.settings.values.scroll = SMOOTH_SCROLL;
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut offset = 0;
+    for ms in [0, 10, 20] {
+        assert!(shell.scroll(MouseScrollDelta::LineDelta(-0.3, 0.0), at(ms)));
+        assert!(!shell.has_active_glide());
+        assert!(read_list_offsets(&shell)[HORIZONTAL] > offset);
+        offset = read_list_offsets(&shell)[HORIZONTAL];
+    }
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(-1.0, 0.0), at(70)));
+    assert!(!shell.has_active_glide());
+    assert!(read_list_offsets(&shell)[HORIZONTAL] > offset);
+}
+
+// Catches a wheel on x over a focused text area that scrolls the text area, which scrolls only on y, ahead of its list.
+#[test]
+fn a_wheel_on_x_over_a_focused_text_area_moves_its_list_and_leaves_the_text_area() {
+    let files = GuestFiles::write("list_text_area_x", 1);
+    let mut buffers = FrameBuffers::new();
+    let list_flags = LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y;
+    let mut shell = open_focused_text_area(&files, &mut buffers, LAYOUT_SCROLL_Y, list_flags);
+    (shell.get_view_mut(0).input.scrolls).scroll_to(LIST_X_BAR, 50);
+    buffers.draw(&mut shell);
+    let field_scroll = |shell: &Shell| read_field_edit(shell).to_focused_field(LIST_FIELD).scroll_y;
+    let scrolled = field_scroll(&shell);
+    assert!(scrolled > 0);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(1.0, 0.0), Instant::now()));
+    assert!(read_list_offsets(&shell)[HORIZONTAL] < 50);
+    assert_eq!(field_scroll(&shell), scrolled);
+}
+
+// Catches page keys and arrows up and down that move a list that scrolls only on x after a press in it, side arrows that move
+// the page or step by another length, and a side arrow at the end of the list that a key of the guest never gets.
+#[test]
+fn after_a_press_in_a_list_that_scrolls_on_x_the_page_keys_move_the_page_and_the_side_arrows_the_list()
+ {
+    let files = GuestFiles::write("list_keys_x", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    click_at(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    let now = Instant::now();
+    let mut root_scroll = 0;
+    for key in [NamedKey::ArrowDown, NamedKey::PageDown, NamedKey::End] {
+        assert!(shell.apply_scroll_key(&Key::Named(key), now));
+        assert!(shell.get_view(0).read_root_scroll() > root_scroll);
+        root_scroll = shell.get_view(0).read_root_scroll();
+        assert_eq!(read_list_offsets(&shell), [0, 0]);
+    }
+    let line_px = shell.measure_scroll_line_px();
+    assert!(shell.apply_scroll_key(&Key::Named(NamedKey::ArrowRight), now));
+    assert_eq!(read_list_offsets(&shell)[HORIZONTAL], line_px);
+    let max = shell.get_view(0).calculate_max_scroll(LIST_X_BAR);
+    (shell.get_view_mut(0).input.scrolls).scroll_to(LIST_X_BAR, max);
+    assert!(!shell.apply_scroll_key(&Key::Named(NamedKey::ArrowRight), now));
+    assert!(shell.apply_scroll_key(&Key::Named(NamedKey::ArrowLeft), now));
+    assert_eq!(read_list_offsets(&shell)[HORIZONTAL], max - line_px);
+    assert_eq!(shell.get_view(0).read_root_scroll(), root_scroll);
+}
+
+// Catches an arrow to the right held near the end of a gliding list that stays with the list, since the room left on its
+// offset lets the list move while its glide already reaches the end.
+#[test]
+fn an_arrow_right_held_near_the_end_of_a_gliding_list_passes_to_the_page() {
+    let files = GuestFiles::write("list_glide_keys_x", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut elements = build_list_page(LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X);
+    let last = elements.len() - 1;
+    elements[last].width = 3000;
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    shell.settings.values.scroll = SMOOTH_SCROLL;
+    let list = find_list_rect(&shell);
+    click_at(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    let max = shell.get_view(0).calculate_max_scroll(LIST_X_BAR);
+    (shell.get_view_mut(0).input.scrolls).scroll_to(LIST_X_BAR, max - 10);
+    buffers.draw(&mut shell);
+    let now = Instant::now();
+    assert!(shell.apply_scroll_key(&Key::Named(NamedKey::ArrowRight), now));
+    assert!(shell.apply_scroll_key(&Key::Named(NamedKey::ArrowRight), now));
+    let root_bar = shell.get_view(0).find_root_bar(HORIZONTAL).unwrap();
+    let page_destination = (shell.get_view(0).input.scrolls).calculate_glide_destination(root_bar);
+    assert!(page_destination > 0);
+    let mut at = now;
+    glide_to_rest(&mut shell, &mut buffers, &mut at);
+    assert_eq!(read_list_offsets(&shell)[HORIZONTAL], max);
+    let page = shell.get_view(0).input.scrolls.find_offset(root_bar.id);
+    assert_eq!(page[HORIZONTAL], page_destination);
+}
+
+// Catches a hover on the bottom band that widens no thumb or both, a move from one band to the other that asks for no frame,
+// and a press in the corner where the two bands meet that a band takes from the page.
+#[test]
+fn the_bottom_band_widens_its_own_thumb_and_the_corner_belongs_to_the_page() {
+    let files = GuestFiles::write("list_bands_x", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_wide_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 20, list.y + list.h - 3);
+    assert_eq!(shell.find_pointer_bar(0), Some(LIST_X_BAR));
+    let thumbs = collect_thumbs(&buffers.primitives, list);
+    let read_thickness = |thumb: &GpuPrimitive| thumb.size[0].min(thumb.size[1]) as u16;
+    let [bottom, right] = [true, false].map(|is_bottom| {
+        let thumb = (thumbs.iter()).find(|thumb| (thumb.size[0] > thumb.size[1]) == is_bottom);
+        read_thickness(thumb.expect("both thumbs are drawn"))
+    });
+    assert_eq!(
+        [bottom, right],
+        [SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX]
+    );
+    assert!(shell.record_pointer(PhysicalPosition::new(
+        f64::from(list.x + list.w - 3),
+        f64::from(list.y + 20)
+    )));
+    assert_eq!(shell.find_pointer_bar(0), Some(LIST_BAR));
+    buffers.draw(&mut shell);
+    move_pointer(
+        &mut shell,
+        &mut buffers,
+        list.x + list.w - 3,
+        list.y + list.h - 3,
+    );
+    assert_eq!(shell.find_pointer_bar(0), None);
+    assert_eq!(shell.find_pointer_view(0), Some(0));
+}
+
+// Catches a bottom band of a pane that takes the pointer from the divider below the pane.
+#[test]
+fn the_divider_wins_over_the_bottom_band_of_the_pane_above_it() {
+    let files = GuestFiles::write("divider_band_x", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_licenses_panes(3);
+    let mut elements = build_list_page(LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let last = elements.len() - 1;
+    elements[last].width = 3000;
+    fs::write(
+        &files.paths[0],
+        build_static_frame_image(&elements, LIST_TEXT),
+    )
+    .unwrap();
+    shell.load_into_view(0, View::open_file(&files.paths[0]), 1280, 800);
+    buffers.draw(&mut shell);
+    let pane = shell.calculate_view_rects()[0];
+    let root_bar = shell.get_view(0).find_root_bar(HORIZONTAL);
+    assert!(root_bar.is_some());
+    move_pointer(&mut shell, &mut buffers, pane.min_x + 100, pane.max_y - 10);
+    assert_eq!(shell.find_shell_hot_id(), 0);
+    assert_eq!(shell.find_pointer_bar(0), root_bar);
+    move_pointer(&mut shell, &mut buffers, pane.min_x + 100, pane.max_y - 1);
+    assert_eq!(shell.find_shell_hot_id(), DIVIDER_Y);
+    assert_eq!(shell.find_pointer_bar(DIVIDER_Y), None);
+}
+
+// Catches a selection past the bottom right of a list that scrolls only on x inside a page that scrolls only on y that moves
+// only one of the two or moves the list on y.
+#[test]
+fn a_selection_past_the_bottom_right_of_a_wide_list_moves_the_list_on_x_and_the_page_on_y() {
+    let files = GuestFiles::write("list_selection_x", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    let rect = shell.calculate_view_rects()[0];
+    move_pointer(&mut shell, &mut buffers, list.x + 4, list.y + 10);
+    press_left(&mut shell);
+    move_pointer(
+        &mut shell,
+        &mut buffers,
+        list.x + list.w + 30,
+        rect.max_y + 30,
+    );
+    let mut at = Instant::now();
+    for _ in 0..3 {
+        at += MAX_AUTO_SCROLL_STEP;
+        shell.step_auto_scroll(at);
+        buffers.draw(&mut shell);
+    }
+    let [list_x, list_y] = read_list_offsets(&shell);
+    assert!(list_x > 0 && list_y == 0);
+    assert!(shell.get_view(0).read_root_scroll() > 0);
+    release_left(&mut shell);
+}
+
+// Catches a list that scrolls only on y with rows wider than its box that a wheel on x, a middle press moved sideways or a
+// selection past its right edge moves sideways.
+#[test]
+fn a_list_that_scrolls_only_on_y_stays_at_0_on_x_under_a_wheel_an_autoscroll_and_a_selection_on_x()
+{
+    let files = GuestFiles::write("list_y_only", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    shell.scroll(MouseScrollDelta::LineDelta(-1.0, 0.0), Instant::now());
+    assert_eq!(read_list_offsets(&shell), [0, 0]);
+    let now = Instant::now();
+    assert!(shell.apply_mouse_button(MouseButton::Middle, true, now, 1280, 800));
+    shell.input.mouse_x += 100;
+    shell.step_auto_scroll(now);
+    shell.step_auto_scroll(now + MAX_AUTO_SCROLL_STEP);
+    assert_eq!(read_list_offsets(&shell), [0, 0]);
+    shell.end_autoscroll();
+    move_pointer(&mut shell, &mut buffers, list.x + 4, list.y + 10);
+    press_left(&mut shell);
+    move_pointer(&mut shell, &mut buffers, list.x + list.w + 30, list.y + 150);
+    let mut at = Instant::now();
+    for _ in 0..3 {
+        at += MAX_AUTO_SCROLL_STEP;
+        shell.step_auto_scroll(at);
+        buffers.draw(&mut shell);
+    }
+    assert_eq!(read_list_offsets(&shell)[HORIZONTAL], 0);
+    release_left(&mut shell);
+}
+
+// Catches a latch that holds a list that scrolls on both axes for one of its axes, and a latch on a list that scrolls only on
+// x that lets a wheel on y move the page inside the gesture.
+#[test]
+fn a_latched_list_takes_both_axes_of_every_event_and_a_latched_carousel_holds_the_page() {
+    let files = GuestFiles::write("list_latch_xy", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_wide_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    for (step, ms) in [0, 20, 40, 60].into_iter().enumerate() {
+        let delta = if step % 2 == 0 {
+            [0.0, -0.5]
+        } else {
+            [-0.5, 0.0]
+        };
+        shell.scroll(MouseScrollDelta::LineDelta(delta[0], delta[1]), at(ms));
+    }
+    let [list_x, list_y] = read_list_offsets(&shell);
+    assert!(list_x > 0 && list_y > 0);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+
+    let elements = build_wide_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(-1.0, 0.0), at(1000)));
+    assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), at(1100)));
+    assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), at(1200)));
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), at(1351)));
+    assert!(shell.get_view(0).read_root_scroll() > 0);
+}
+
+// Catches a stray x packet of a vertical swipe that wakes the guest while the page holds the latch, a swipe that starts with
+// the page at its end and lets its stray x packets through, and a wheel on x over a page with nothing to scroll on x that
+// never reaches the guest.
+#[test]
+fn a_wheel_on_x_reaches_the_guest_only_out_of_the_latch_of_a_page_that_scrolls_on_y() {
+    let files = GuestFiles::write("guest_wheel_x", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_list_page(LAYOUT_SCROLL_Y, 0);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -0.5), at(0)));
+    assert!(shell.get_view(0).read_root_scroll() > 0);
+    assert!(!shell.scroll(MouseScrollDelta::LineDelta(-0.2, 0.0), at(10)));
+    assert!(!shell.get_view(0).has_unsent_events());
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(-0.2, 0.0), at(200)));
+    assert!(shell.get_view(0).has_unsent_events());
+
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    shell.get_view_mut(0).scroll_root_to(i32::MAX);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), at(300)));
+    assert!(!shell.scroll(MouseScrollDelta::LineDelta(-0.2, 0.0), at(310)));
+    assert!(!shell.get_view(0).has_unsent_events());
+}
+
+// Catches a first packet of a swipe under a pixel that latches a list at its end so the page never moves in that swipe, a
+// list in the middle of its range that loses the swipe to a page that kept a fraction of a swipe before, and an event of no
+// length that latches a target.
+#[test]
+fn a_swipe_goes_to_the_first_target_with_room_the_way_it_points() {
+    let files = GuestFiles::write("list_swipe_room", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let pixels = |x: f64, y: f64| MouseScrollDelta::PixelDelta(PhysicalPosition::new(x, y));
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    for first in [pixels(0.0, -0.4), MouseScrollDelta::LineDelta(0.0, -0.01)] {
+        let mut shell = open_list_page(&files, &elements, &mut buffers);
+        let list = find_list_rect(&shell);
+        move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+        scroll_list_to(&mut shell, &mut buffers, i32::MAX);
+        let list_end = read_list_offset(&shell);
+        shell.scroll(first, at(0));
+        assert!(shell.scroll(pixels(0.0, -20.0), at(10)));
+        assert!(shell.get_view(0).read_root_scroll() > 0);
+        assert_eq!(read_list_offset(&shell), list_end);
+    }
+
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    scroll_list_to(&mut shell, &mut buffers, 100);
+    move_pointer(&mut shell, &mut buffers, list.x + 700, list.y + 150);
+    assert!(!shell.scroll(pixels(0.0, -0.7), at(1000)));
+    let over_list = PhysicalPosition::new(f64::from(list.x + 100), f64::from(list.y + 150));
+    shell.record_pointer(over_list);
+    assert!(!shell.scroll(pixels(0.0, -0.4), at(1200)));
+    assert!(shell.scroll(pixels(0.0, -0.8), at(1210)));
+    assert_eq!(read_list_offset(&shell), 101);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    assert!(!shell.scroll(pixels(0.0, 0.0), at(2000)));
+    assert!(shell.wheel_latch.is_none());
+}
+
+// Catches a focused text area at its end that keeps no swipe on y when nothing else around it scrolls, so the stray x of that
+// swipe reaches the guest.
+#[test]
+fn a_swipe_over_a_focused_text_area_at_its_end_keeps_its_stray_x_away_from_the_guest() {
+    let files = GuestFiles::write("text_area_swipe", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_focused_text_area(&files, &mut buffers, 0, 0);
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, -0.4), at(0)));
+    assert!(!shell.scroll(MouseScrollDelta::LineDelta(-0.2, 0.0), at(10)));
+    assert!(!shell.get_view(0).has_unsent_events());
+}
+
+// Catches a diagonal swipe in pixels whose other axis leaves the list, a sideways swipe in pixels that moves nothing, and a
+// swipe in pixels with Shift that moves the list down.
+#[test]
+fn a_swipe_in_pixels_moves_a_list_on_both_axes_sideways_and_sideways_with_shift() {
+    let files = GuestFiles::write("list_pixel_swipe", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_wide_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    let pixels = |x: f64, y: f64| MouseScrollDelta::PixelDelta(PhysicalPosition::new(x, y));
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    assert!(shell.scroll(pixels(-20.0, -30.0), at(0)));
+    assert_eq!(read_list_offsets(&shell), [20, 30]);
+    assert!(shell.scroll(pixels(-16.0, 0.0), at(200)));
+    assert_eq!(read_list_offsets(&shell), [36, 30]);
+    shell.record_modifiers(ModifiersState::SHIFT);
+    assert!(shell.scroll(pixels(0.0, -16.0), at(400)));
+    shell.record_modifiers(ModifiersState::empty());
+    assert_eq!(read_list_offsets(&shell), [52, 30]);
+}
+
+// Catches an autoscroll that goes on in the page a reload brings, and a drag of a thumb that goes on in the page a load
+// brings.
+#[test]
+fn a_reload_or_a_load_ends_the_drag_in_the_page_it_replaces() {
+    let files = GuestFiles::write("list_drag_reload", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 100);
+    assert!(shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
+    assert!(matches!(
+        shell.mode,
+        Mode::Dragging(Drag::Autoscroll { .. })
+    ));
+    shell.reload_view(0, 1280, 800);
+    assert!(matches!(shell.mode, Mode::Idle));
+
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let band_x = list.x + list.w - i32::from(SCROLLBAR_BAND_PX / 2);
+    move_pointer(&mut shell, &mut buffers, band_x, list.y + 10);
+    press_left(&mut shell);
+    assert!(matches!(shell.mode, Mode::Dragging(Drag::Scrollbar { .. })));
+    shell.load_into_view(0, Ok(View::from_page(HostPage::Home)), 1280, 800);
+    assert!(matches!(shell.mode, Mode::Idle));
+}
+
+// Catches a latch of the wheel on a View that a new tab opened inside its time takes over.
+#[test]
+fn a_new_tab_drops_the_latch_of_the_wheel() {
+    let files = GuestFiles::write("list_latch_tab", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 100);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now()));
+    assert!(shell.wheel_latch.is_some());
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    assert!(shell.wheel_latch.is_none());
+}
+
+// Catches a middle press over a list that scrolls on both axes that moves it on one axis, a cursor that shows one axis, a
+// middle press over a list that scrolls only on x whose cursor shows the vertical move it cannot make, and a list that
+// scrolls on both axes with content that fits on x whose cursor shows a move on x.
+#[test]
+fn a_middle_press_moves_one_list_on_every_axis_with_room_and_its_cursor_points_that_way() {
+    let files = GuestFiles::write("list_autoscroll_xy", 1);
+    let mut buffers = FrameBuffers::new();
+    let elements = build_wide_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 100);
+    let now = Instant::now();
+    assert!(shell.apply_mouse_button(MouseButton::Middle, true, now, 1280, 800));
+    assert_eq!(shell.pick_cursor_icon(false), CursorIcon::AllScroll);
+    shell.input.mouse_x += 100;
+    shell.input.mouse_y += 100;
+    assert_eq!(shell.pick_cursor_icon(false), CursorIcon::SeResize);
+    shell.step_auto_scroll(now);
+    shell.step_auto_scroll(now + MAX_AUTO_SCROLL_STEP);
+    let [list_x, list_y] = read_list_offsets(&shell);
+    assert!(list_x > 0 && list_y > 0);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+    shell.end_autoscroll();
+
+    let elements = build_wide_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X);
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 100);
+    assert!(shell.apply_mouse_button(MouseButton::Middle, true, now, 1280, 800));
+    shell.input.mouse_y += 100;
+    assert_eq!(shell.pick_cursor_icon(false), CursorIcon::EwResize);
+    shell.end_autoscroll();
+
+    let mut elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y);
+    for row in &mut elements[3..3 + LIST_ROWS] {
+        row.width = 400;
+    }
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 100);
+    assert!(shell.apply_mouse_button(MouseButton::Middle, true, now, 1280, 800));
+    assert_eq!(shell.pick_cursor_icon(false), CursorIcon::NsResize);
+    shell.input.mouse_x += 100;
+    shell.input.mouse_y += 100;
+    assert_eq!(shell.pick_cursor_icon(false), CursorIcon::SResize);
+    shell.step_auto_scroll(now);
+    shell.step_auto_scroll(now + MAX_AUTO_SCROLL_STEP);
+    let [list_x, list_y] = read_list_offsets(&shell);
+    assert!(list_x == 0 && list_y > 0);
 }
 
 struct GuestFiles {
@@ -6498,7 +7167,7 @@ fn find_painted_thumb(buffers: &FrameBuffers, rect: ClipRect) -> GpuPrimitive {
 
 fn read_scroll_thumb(shell: &Shell, index: usize) -> ScrollThumb {
     let view = shell.get_view(index);
-    view.calculate_scroll_thumb(view.find_root_bar().unwrap())
+    view.calculate_scroll_thumb(view.find_root_bar(VERTICAL).unwrap())
         .unwrap()
 }
 
@@ -6539,9 +7208,9 @@ fn measure_shell_frame(name: &str, scale_permille: u16, [window_w, window_h]: [u
     });
 }
 
-// The list page of the layout tests with a line of text in every row
-fn build_list_page(root_flags: u32) -> Vec<UiElement> {
-    let mut elements = build_list_frame(LIST_ROWS, true, root_flags);
+// The list page of the layout tests with a list of `list_flags` and a line of text in every row
+fn build_list_page(root_flags: u32, list_flags: u32) -> Vec<UiElement> {
+    let mut elements = build_list_frame(LIST_ROWS, true, root_flags, list_flags);
     for row in &mut elements[3..3 + LIST_ROWS] {
         *row = UiElement {
             text_len: LIST_TEXT.len() as u32,
@@ -6553,9 +7222,15 @@ fn build_list_page(root_flags: u32) -> Vec<UiElement> {
     elements
 }
 
-// Opens the list page with a text area of `FIELD_LINES` in its first row, focused with the caret at its end
-fn open_focused_text_area(files: &GuestFiles, buffers: &mut FrameBuffers) -> Shell {
-    let mut elements = build_list_page(LAYOUT_SCROLL_Y);
+// Opens the list page with a root of `root_flags`, a list of `list_flags` and a text area of `FIELD_LINES` in its first row,
+// focused with the caret at its end
+fn open_focused_text_area(
+    files: &GuestFiles,
+    buffers: &mut FrameBuffers,
+    root_flags: u32,
+    list_flags: u32,
+) -> Shell {
+    let mut elements = build_list_page(root_flags, list_flags);
     elements[3] = UiElement {
         id: LIST_FIELD,
         layout_flags: TEXT_INPUT_LEAF | nak_abi::LAYOUT_TEXT_WRAP,
@@ -6600,6 +7275,19 @@ fn move_pointer(shell: &mut Shell, buffers: &mut FrameBuffers, x: i32, y: i32) {
 
 fn read_list_offset(shell: &Shell) -> i32 {
     shell.get_view(0).input.scrolls.find_offset(SCROLLED_LIST)[VERTICAL]
+}
+
+fn read_list_offsets(shell: &Shell) -> [i32; 2] {
+    shell.get_view(0).input.scrolls.find_offset(SCROLLED_LIST)
+}
+
+// The list page with a list of `list_flags` whose rows are `WIDE_ROW_W` wide
+fn build_wide_list_page(root_flags: u32, list_flags: u32) -> Vec<UiElement> {
+    let mut elements = build_list_page(root_flags, list_flags);
+    for row in &mut elements[3..3 + LIST_ROWS] {
+        row.width = WIDE_ROW_W;
+    }
+    elements
 }
 
 fn scroll_list_to(shell: &mut Shell, buffers: &mut FrameBuffers, offset: i32) {

@@ -16,9 +16,10 @@ use nak_abi::{
     CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK,
     CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DISABLED_ID, FONT_BOLD, FONT_ITALIC, FONT_MONO,
     FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_OUTPUT_ARENA_OVERFLOW, GpuPrimitive,
-    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
-    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
-    MAIN_ALIGN_SHIFT, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, UiElement,
+    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_SCROLL_Y,
+    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS,
+    LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, PLACEMENT_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, UiElement,
 };
 use nak_ui::{Style, TextSource, Tone, Ui, Variant, id, with_alpha};
 
@@ -50,7 +51,7 @@ const FPS_SUCCESS_RATE_SHARE: f64 = 0.95;
 const FPS_WARNING_RATE_SHARE: f64 = 0.75;
 const ELEMENT_BYTES: u64 = size_of::<UiElement>() as u64;
 #[rustfmt::skip]
-const LAYOUT_FLAG_NAMES: [LayoutFlagName; 22] = [
+const LAYOUT_FLAG_NAMES: [LayoutFlagName; 24] = [
     LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_ROW,                            "ROW"),
     LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_WRAP_GREEDY,                    "WRAP_GREEDY"),
     LayoutFlagName::new(CONTAINER_MODE_MASK,   CONTAINER_WRAP_MASONRY,                   "WRAP_MASONRY"),
@@ -73,6 +74,8 @@ const LAYOUT_FLAG_NAMES: [LayoutFlagName; 22] = [
     LayoutFlagName::new(LAYOUT_WIDTH_PERMILLE, LAYOUT_WIDTH_PERMILLE,                    "WIDTH_PERMILLE"),
     LayoutFlagName::new(LAYOUT_TEXT_WRAP,      LAYOUT_TEXT_WRAP,                         "TEXT_WRAP"),
     LayoutFlagName::new(LAYOUT_NO_SELECT,      LAYOUT_NO_SELECT,                         "NO_SELECT"),
+    LayoutFlagName::new(LAYOUT_SCROLL_Y,       LAYOUT_SCROLL_Y,                          "SCROLL_Y"),
+    LayoutFlagName::new(LAYOUT_HIDE_SCROLLBAR, LAYOUT_HIDE_SCROLLBAR,                    "HIDE_SCROLLBAR"),
 ];
 #[rustfmt::skip]
 const FONT_STYLE_NAMES: [(u16, &str); 5] = [
@@ -765,6 +768,7 @@ mod tests {
         MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak,
     };
     use crate::scale::DEFAULT_ZOOM_PCT;
+    use crate::scroll::ScrollStates;
     use crate::shell::BODY_PADDING;
     use crate::view::GuestAddress;
     use nak_abi::FrameContext;
@@ -922,6 +926,7 @@ mod tests {
     // Catches a panel with one width on every window, a panel under its least or over its most width, a panel off the right edge of a window with room for it, a gauge that keeps a fixed width in a wider panel, and gauge parts measured on another width than the bar
     #[test]
     fn the_panel_takes_the_window_room_between_its_least_and_most_width_and_the_gauge_follows() {
+        let rest = ScrollStates::default();
         let image = counted_loop_image(1);
         let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let address = GuestAddress::File(PathBuf::from("guests/hello.nak"));
@@ -942,7 +947,7 @@ mod tests {
             let window = ClipRect::from_viewport(0, 0, window_w, 800);
             solver.solve(
                 window,
-                0,
+                &rest,
                 -1,
                 -1,
                 0,
@@ -973,7 +978,7 @@ mod tests {
             ui.container(column, |ui| write_frame_gauge(ui, 300, 250, 1000));
             solver.solve(
                 window,
-                0,
+                &rest,
                 -1,
                 -1,
                 0,
@@ -1003,6 +1008,7 @@ mod tests {
     #[test]
     fn the_inspector_at_1250_covers_the_device_boxes_of_an_element_and_its_rect_row_reads_logical_pixels_from_its_pane()
      {
+        let rest = ScrollStates::default();
         let root = UiElement {
             parent_idx: u32::MAX,
             ..UiElement::default()
@@ -1046,7 +1052,7 @@ mod tests {
             write_inspector_boxes(ui, &tab.views[0], 1, pane);
         });
         let window = ClipRect::from_viewport(0, 0, 1400, 600);
-        boxes.solve(window, 0, -1, -1, 0, None, None, &mut fonts, &mut []);
+        boxes.solve(window, &rest, -1, -1, 0, None, None, &mut fonts, &mut []);
         let clip = solver.get_node_clip(1).intersect(pane);
         let painted = [2, 4, 6].map(|index| to_clip(boxes.get_node_rect(index)));
         assert_eq!(painted, [card_box, content, clip]);
@@ -1102,6 +1108,7 @@ mod tests {
     }
 
     fn assert_tabs_fit(guest: View) {
+        let rest = ScrollStates::default();
         let mut tab = Tab::new(0, guest);
         tab.add_view();
         let page = &mut tab.views[1];
@@ -1148,7 +1155,7 @@ mod tests {
             write_devtools(&mut ui, &devtools, &tab, inspected, DEFAULT_ZOOM_PCT);
             solver.solve(
                 window,
-                0,
+                &rest,
                 -1,
                 -1,
                 0,
@@ -1180,5 +1187,12 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Catches a flag of the element that the inspector leaves out of its flags row.
+    #[test]
+    fn the_flags_row_names_a_scroll_and_a_hidden_scrollbar() {
+        let flags = format_layout_flags(LAYOUT_SCROLL_Y | LAYOUT_HIDE_SCROLLBAR);
+        assert_eq!(flags, "SCROLL_Y HIDE_SCROLLBAR");
     }
 }

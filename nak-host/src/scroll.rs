@@ -1,11 +1,31 @@
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::layout::ScrollContainer;
+use crate::scale::{rescale_device_px, to_device_size};
+use nak_abi::DEFAULT_SCALE_PERMILLE;
+
 pub const DEFAULT_WHEEL_LINES: u32 = 3;
+/// The axis of a vertical scroll in the two offsets of a container, the way `TextEdit::get_scroll_axis` numbers it.
+pub const VERTICAL: usize = 1;
+pub const SCROLLBAR_BAND_PX: u16 = 14;
+pub const SCROLLBAR_THUMB_PX: u16 = 6;
+pub const SCROLLBAR_HOT_THUMB_PX: u16 = 10;
+pub const SCROLL_THUMB_MIN_PX: u16 = 32;
+pub const THUMB_REST_FILL: u32 = 0x0000_0073;
+pub const THUMB_REST_EDGE: u32 = 0xFFFF_FF8C;
+pub const THUMB_HOT_FILL: u32 = 0x0000_00A6;
+pub const THUMB_HOT_EDGE: u32 = 0xFFFF_FFBF;
+pub const THUMB_EDGE_PX: u16 = 1;
 const GLIDE_ANGULAR_FREQUENCY: f64 = 44.0;
 const SETTLED_DISTANCE_PX: f64 = 0.5;
 const SETTLED_SPEED_PX_PER_S: f64 = GLIDE_ANGULAR_FREQUENCY * SETTLED_DISTANCE_PX;
+// @INVARIANT One counter for the whole process, so two `ScrollStates` with the same epoch hold the same offsets and a
+// solver that one of them placed never skips the place of the other
+static NEXT_SCROLL_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// The glide of one scroll position inside `[0, max_scroll]`, a critically damped spring toward its destination. A positive delta moves toward the top, the way a wheel notch away from the user does.
 #[derive(Default)]
@@ -88,6 +108,226 @@ impl Glide {
     }
 }
 
+/// One scrollbar of a View, the scroll container named by its key and the axis of the bar.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Scrollbar {
+    pub id: u64,
+    pub axis: usize,
+}
+
+impl Scrollbar {
+    pub const fn vertical(id: u64) -> Self {
+        Self { id, axis: VERTICAL }
+    }
+}
+
+/// The place of a thumb along its track, from the start of the track.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ScrollThumb {
+    pub offset: i32,
+    pub length: i32,
+}
+
+/// The scroll of every scroll container of a View by its key, and what the scrollbars of its next solve look like.
+#[rustfmt::skip]
+pub struct ScrollStates {
+    pub active_bar            : Option<Scrollbar>,
+    pub chrome_scale_permille : u16,
+    pub draws_scrollbars      : bool,
+    by_id                     : HashMap<u64, ScrollState>,
+    epoch                     : u64,
+    kept_ids                  : Vec<u64>,
+}
+
+impl Default for ScrollStates {
+    fn default() -> Self {
+        Self {
+            active_bar: None,
+            chrome_scale_permille: DEFAULT_SCALE_PERMILLE,
+            draws_scrollbars: true,
+            by_id: HashMap::new(),
+            epoch: 0,
+            kept_ids: Vec::new(),
+        }
+    }
+}
+
+impl ScrollStates {
+    /// Moves with every offset an input sets, so a solve with another epoch places the frame again.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn find_offset(&self, id: u64) -> [i32; 2] {
+        self.by_id.get(&id).map_or([0; 2], |state| state.offset)
+    }
+
+    pub fn find_max(&self, bar: Scrollbar) -> i32 {
+        self.by_id
+            .get(&bar.id)
+            .map_or(0, |state| state.max[bar.axis])
+    }
+
+    /// Moves `bar` by `delta_px` toward its start inside its range, and returns whether it moved.
+    pub fn scroll_by(&mut self, bar: Scrollbar, delta_px: i32) -> bool {
+        let Some(state) = self.by_id.get_mut(&bar.id) else {
+            return false;
+        };
+        let offset = state.offset[bar.axis];
+        state.offset[bar.axis] = offset
+            .saturating_sub(delta_px)
+            .clamp(0, state.max[bar.axis]);
+        let has_moved = state.offset[bar.axis] != offset;
+        if has_moved {
+            self.advance_epoch();
+        }
+        has_moved
+    }
+
+    /// Puts `bar` at `offset` inside its range with its glide ended, and returns whether it moved.
+    pub fn scroll_to(&mut self, bar: Scrollbar, offset: i32) -> bool {
+        let Some(state) = self.by_id.get_mut(&bar.id) else {
+            return false;
+        };
+        state.glides[bar.axis] = Glide::default();
+        let previous = state.offset[bar.axis];
+        state.offset[bar.axis] = offset.clamp(0, state.max[bar.axis]);
+        let has_moved = state.offset[bar.axis] != previous;
+        if has_moved {
+            self.advance_epoch();
+        }
+        has_moved
+    }
+
+    pub fn glide_by(&mut self, bar: Scrollbar, delta_px: i32) -> bool {
+        let Some(state) = self.by_id.get_mut(&bar.id) else {
+            return false;
+        };
+        let [offset, max] = [state.offset[bar.axis], state.max[bar.axis]];
+        state.glides[bar.axis].add(delta_px, offset, max)
+    }
+
+    /// Ends the glide of `bar` and returns the pixels it had left.
+    pub fn finish_glide(&mut self, bar: Scrollbar) -> i32 {
+        (self.by_id.get_mut(&bar.id)).map_or(0, |state| state.glides[bar.axis].finish())
+    }
+
+    /// The offset the glide of `bar` comes to rest at inside its range.
+    pub fn calculate_glide_destination(&self, bar: Scrollbar) -> i32 {
+        self.by_id.get(&bar.id).map_or(0, |state| {
+            let offset = state.offset[bar.axis];
+            let destination = state.glides[bar.axis].calculate_destination(offset);
+            destination.clamp(0, state.max[bar.axis])
+        })
+    }
+
+    /// Adds `delta_px` of a touchpad or an autoscroll to the fraction `bar` keeps, and returns the whole pixels. A text area
+    /// keeps its fraction under its own id until the next frame drops it.
+    pub fn take_whole_px(&mut self, bar: Scrollbar, delta_px: f64) -> i32 {
+        let state = self.by_id.entry(bar.id).or_default();
+        let remainder = &mut state.remainder[bar.axis];
+        *remainder += delta_px;
+        let whole = remainder.trunc();
+        *remainder -= whole;
+        whole as i32
+    }
+
+    pub fn step_glides(&mut self, elapsed: Duration) {
+        let mut has_moved = false;
+        for state in self.by_id.values_mut() {
+            for axis in 0..2 {
+                let offset = state.offset[axis];
+                state.glides[axis].step(elapsed, &mut state.offset[axis], state.max[axis]);
+                has_moved |= state.offset[axis] != offset;
+            }
+        }
+        if has_moved {
+            self.advance_epoch();
+        }
+    }
+
+    pub fn finish_glides(&mut self) {
+        let mut has_moved = false;
+        for state in self.by_id.values_mut() {
+            for axis in 0..2 {
+                let pending_px = state.glides[axis].finish();
+                let offset = state.offset[axis];
+                state.offset[axis] = offset.saturating_sub(pending_px).clamp(0, state.max[axis]);
+                has_moved |= state.offset[axis] != offset;
+            }
+        }
+        if has_moved {
+            self.advance_epoch();
+        }
+    }
+
+    pub fn has_glide(&self) -> bool {
+        (self.by_id.values()).any(|state| state.glides.iter().any(Glide::is_active))
+    }
+
+    /// Writes back the offsets the solve placed `records` at and the range `find_max` gives each, with no new epoch, so a
+    /// content that shrank and grew again keeps the scroll the shrink cut. With `prunes`, the states of the containers the
+    /// frame no longer holds go, their glides with them.
+    pub fn keep_solved(
+        &mut self,
+        records: &[ScrollContainer],
+        find_max: impl Fn(&ScrollContainer) -> [i32; 2],
+        prunes: bool,
+    ) {
+        for record in records {
+            let state = self.by_id.entry(record.id).or_default();
+            state.offset = record.offset;
+            state.max = find_max(record);
+        }
+        if prunes {
+            let kept = &mut self.kept_ids;
+            kept.clear();
+            kept.extend(records.iter().map(|record| record.id));
+            kept.sort_unstable();
+            self.by_id.retain(|id, _| kept.binary_search(id).is_ok());
+        }
+    }
+
+    /// Moves every offset and range to the device pixels of `to`, with the glides ended first and the fractions dropped.
+    pub fn rescale(&mut self, from: u16, to: u16) {
+        self.finish_glides();
+        for state in self.by_id.values_mut() {
+            state.offset = state
+                .offset
+                .map(|offset| rescale_device_px(offset, from, to));
+            state.max = state.max.map(|max| rescale_device_px(max, from, to));
+            state.remainder = [0.0; 2];
+        }
+        self.advance_epoch();
+    }
+
+    fn advance_epoch(&mut self) {
+        self.epoch = NEXT_SCROLL_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The thumb of a track `track` long beside a box `view` long over a content `content` long scrolled by `scroll`, at
+/// least `SCROLL_THUMB_MIN_PX` of the chrome long, or `None` when the content fits or the track has no room past it.
+pub fn calculate_scroll_thumb(
+    track: i32,
+    view: i32,
+    content: i32,
+    scroll: i32,
+    chrome_scale_permille: u16,
+) -> Option<ScrollThumb> {
+    let min_length = to_device_size(SCROLL_THUMB_MIN_PX.into(), chrome_scale_permille) as i32;
+    if content <= view || track <= min_length {
+        return None;
+    }
+    let [track, view, content, scroll] = [track, view, content, scroll].map(i64::from);
+    let length = (track * view / content).max(i64::from(min_length));
+    let offset = scroll.clamp(0, content - view) * (track - length) / (content - view);
+    Some(ScrollThumb {
+        offset: offset as i32,
+        length: length as i32,
+    })
+}
+
 #[derive(Copy, Clone)]
 pub struct ScrollPreferences {
     pub is_smooth: bool,
@@ -109,4 +349,34 @@ impl Default for ScrollPreferences {
 pub enum WheelStep {
     Lines(u32),
     Page,
+}
+
+// The scroll of one container, with the largest scroll its last solve allowed, which every input reads, since the record
+// of a new frame holds no content until it is solved
+#[derive(Default)]
+struct ScrollState {
+    offset: [i32; 2],
+    max: [i32; 2],
+    remainder: [f64; 2],
+    glides: [Glide; 2],
+}
+
+#[cfg(test)]
+impl ScrollStates {
+    /// The states of a solve that places the container `id` at `offset_y`, inside the range its content gives.
+    pub fn with_offset(id: u64, offset_y: i32) -> Self {
+        Self::default().add_offset(id, offset_y)
+    }
+
+    /// These states with the container `id` placed at `offset_y` too.
+    pub fn add_offset(mut self, id: u64, offset_y: i32) -> Self {
+        let state = ScrollState {
+            offset: [0, offset_y],
+            max: [0, i32::MAX],
+            ..ScrollState::default()
+        };
+        self.by_id.insert(id, state);
+        self.advance_epoch();
+        self
+    }
 }

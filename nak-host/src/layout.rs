@@ -16,6 +16,7 @@ use crate::scale::{
     calculate_cq_length, calculate_cq_progress, resolve_scale_permille, scale_element,
     to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size,
 };
+use crate::scroll::{ScrollStates, VERTICAL};
 use bytemuck::{Pod, Zeroable};
 use nak_abi::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
@@ -45,6 +46,9 @@ use nak_abi::{
     WatchEntry, count_ext_record_words, count_ext_words_before, is_forbidden_metadata_char,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
+use scroll::OpenScroll;
+
+mod scroll;
 
 pub(crate) const OVERLAY: u32 = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
 pub(crate) const TEXT_INPUT_LEAF: u32 = LEAF_TEXT_INPUT << LEAF_KIND_SHIFT;
@@ -56,7 +60,6 @@ const BASELINE_CROSS: u32 = ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
 // The bits of `layout_flags` this Host does not lay out yet, the placements from `PLACEMENT_STICKY_Y` up, and the bits of
 // the Host
 const UNSUPPORTED_LAYOUT_BITS: u32 = (PLACEMENT_MASK & !OVERLAY)
-    | LAYOUT_SCROLL_Y
     | LAYOUT_SCROLL_X
     | LAYOUT_STICK_TO_BOTTOM
     | LAYOUT_HEIGHT_PERMILLE
@@ -66,6 +69,9 @@ const UNSUPPORTED_LAYOUT_BITS: u32 = (PLACEMENT_MASK & !OVERLAY)
 // The bits of `dir_and_level` this Host refuses, the high bit of the direction for `DIR_RTL` and `DIR_AUTO` and the
 // reserved bits
 const UNSUPPORTED_DIR_AND_LEVEL_BITS: u8 = DIR_RTL | DIR_AND_LEVEL_RESERVED_BITS;
+const SCROLL_BITS: u32 = LAYOUT_SCROLL_Y | LAYOUT_SCROLL_X;
+// The bits of an element that Pass 0 handles out of the loop of the texts, a leaf kind and a scroll
+const MARKED_ELEMENT_BITS: u32 = LEAF_KIND_MASK | SCROLL_BITS;
 // @SECURITY Every value of the ABI this Host does not implement fails the frame, so a guest built for a newer Host never
 // runs here with a part of its layout dropped. The container modes, the leaf kinds, the roles and the heading levels are
 // numbered in the order Hosts implement them, so the highest value of each covers what this Host lays out. Every main
@@ -369,7 +375,132 @@ pub enum LayoutError {
     InvalidTitleUtf8,
     InvalidWatch {
         index: usize,
+        reason: IdRefusal,
     },
+    InvalidScroll {
+        index: usize,
+        reason: IdRefusal,
+    },
+}
+
+/// Why Pass 0 refuses the id of a watched element or of a scroll container other than the root.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IdRefusal {
+    Zero,
+    Disabled,
+    Repeated,
+    TooMany,
+}
+
+impl fmt::Display for LayoutError {
+    #[cold]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::FrameArenaOverlap {
+                element_count,
+                frame_bytes_used,
+            } => write!(
+                f,
+                "the {element_count} elements reach past the {frame_bytes_used} bytes the frame uses"
+            ),
+            Self::InvalidRootParent(parent_idx) => write!(
+                f,
+                "the root has the parent {parent_idx}, where only u32::MAX marks a root"
+            ),
+            Self::InvalidParentIdx { index, parent_idx } => write!(
+                f,
+                "element {index} has the parent {parent_idx}, at or after its own index"
+            ),
+            Self::UnsupportedLayoutFlags { index, flags } => write!(
+                f,
+                "element {index} has the layout flags {flags:#010x}, with a value this Host does not lay out"
+            ),
+            Self::ReservedFontBit { index, font_size } => write!(
+                f,
+                "element {index} sets a reserved bit of its font size {font_size:#06x}"
+            ),
+            Self::UnsupportedSemantics {
+                index,
+                role,
+                dir_and_level,
+                a11y_flags,
+            } => write!(
+                f,
+                "element {index} has the role {role}, the direction and level {dir_and_level:#04x} and the accessibility flags {a11y_flags:#06x}, with a value this Host does not know"
+            ),
+            Self::TextSliceOutOfBounds { index, offset, len } => write!(
+                f,
+                "the {len} bytes of text of element {index} at {offset:#010x} lie outside the readable memory of the guest"
+            ),
+            Self::InvalidUtf8 { index } => {
+                write!(f, "the text of element {index} is no valid UTF-8")
+            }
+            Self::TextScratchOverflow => write!(
+                f,
+                "the texts of the frame pass the limit of {MAX_TEXT_BYTES} bytes"
+            ),
+            Self::InvalidPixels {
+                index,
+                src_w,
+                src_h,
+                offset,
+                len,
+            } => write!(
+                f,
+                "the {src_w} by {src_h} pixels of element {index}, {len} bytes at {offset:#010x}, are empty, unaligned, of another length or outside the readable memory of the guest"
+            ),
+            Self::PixelScratchOverflow => write!(
+                f,
+                "the pixels of the frame pass the limit of {MAX_FRAME_ARENA_SIZE} bytes"
+            ),
+            Self::InvalidTextInput { index } => write!(
+                f,
+                "the text input element {index} has the id of another text input, an id the Host refuses or a buffer outside the memory of the guest"
+            ),
+            Self::InvalidElementExt { index } => write!(
+                f,
+                "the ext record of element {index} is malformed, or moves an element in the flow by an offset"
+            ),
+            Self::InvalidExtTable {
+                ext_offset,
+                ext_count,
+            } => write!(
+                f,
+                "the ext table of {ext_count} words at {ext_offset:#010x} is unaligned, too long or outside the readable memory of the guest"
+            ),
+            Self::InvalidFrameOutput => write!(f, "the frame sets a reserved output bit or field"),
+            Self::TitleOutOfBounds { offset, len } => write!(
+                f,
+                "the title of {len} bytes at {offset:#010x} is too long or lies outside the readable memory of the guest"
+            ),
+            Self::InvalidTitleUtf8 => write!(
+                f,
+                "the title is no valid UTF-8 or holds a control character"
+            ),
+            Self::InvalidWatch { index, reason } => match reason {
+                IdRefusal::Zero => write!(f, "element {index} watches its box with the id 0"),
+                IdRefusal::Disabled => {
+                    write!(f, "element {index} watches its box with DISABLED_ID")
+                }
+                IdRefusal::Repeated => write!(
+                    f,
+                    "element {index} watches its box with the id of another watched element"
+                ),
+                IdRefusal::TooMany => write!(
+                    f,
+                    "element {index} watches its box past the limit of {MAX_WATCH_ENTRIES} watched elements"
+                ),
+            },
+            Self::InvalidScroll { index, reason } => match reason {
+                IdRefusal::Zero => write!(f, "element {index} scrolls with the id 0"),
+                IdRefusal::Disabled => write!(f, "element {index} scrolls with DISABLED_ID"),
+                IdRefusal::Repeated | IdRefusal::TooMany => write!(
+                    f,
+                    "element {index} scrolls with the id of another scroll container"
+                ),
+            },
+        }
+    }
 }
 
 impl LayoutError {
@@ -447,7 +578,17 @@ pub struct LayoutSolveResult {
     pub is_hot_pressable   : bool,
     pub emitted_primitives : usize,
     pub dropped_primitives : usize,
-    pub content_h          : i32,
+}
+
+/// A scroll container of a frame, in the order of the indices, with the id that keys its scroll, as Pass 0 or the host sink
+/// wrote it, and the content and the offset of the last solve in device pixels. The content of a frame not solved yet is
+/// 0, so an input reads the range of a container from `ScrollStates`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScrollContainer {
+    pub index: u32,
+    pub id: u64,
+    pub content: [i32; 2],
+    pub offset: [i32; 2],
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -561,6 +702,7 @@ pub struct CapturedFrame {
     logical_ext_words  : Vec<u32>,
     device_px_elements : Vec<u32>,
     watched            : Vec<u32>,
+    scroll_containers  : Vec<ScrollContainer>,
     title              : String,
     frame_bytes_used   : u32,
     output_flags       : u32,
@@ -689,6 +831,7 @@ impl CapturedFrame {
         self.text_inputs.clear();
         self.ext_words.clear();
         self.watched.clear();
+        self.scroll_containers.clear();
         self.title.clear();
         self.frame_bytes_used = 0;
         self.output_flags = 0;
@@ -714,6 +857,7 @@ impl CapturedFrame {
         self.device_px_elements.clear();
         self.text_inputs.clear();
         self.cq_nodes.clear();
+        self.scroll_containers.clear();
         self.holds_cq_lengths = false;
         self.awaits_cq_nodes = false;
         let ctx = arena.read_frame_context();
@@ -758,6 +902,7 @@ impl CapturedFrame {
             text_bytes: &mut *text_bytes,
             rgba_scratch: &mut self.rgba_scratch,
             text_inputs: &mut self.text_inputs,
+            scroll_containers: &mut self.scroll_containers,
             readable_tail,
             has_invalid_text: false,
             awaits_cq_nodes: false,
@@ -802,6 +947,9 @@ impl CapturedFrame {
                 self.watched.clear();
                 if largest[WATCH_BYTE] != 0 {
                     self.collect_watched()?;
+                }
+                if !self.scroll_containers.is_empty() {
+                    self.check_scroll_ids()?;
                 }
                 self.aligns_baselines = u32::from(largest[CROSS_ALIGN_BYTE]) == ALIGN_BASELINE;
             }
@@ -853,14 +1001,19 @@ impl CapturedFrame {
             }
             let is_taken =
                 (self.watched.iter()).any(|&other| elements[other as usize].id == elem.id);
-            if elem.id == 0
-                || elem.id == DISABLED_ID
-                || is_taken
-                || self.watched.len() == MAX_WATCH_ENTRIES as usize
-            {
-                return Err(LayoutError::InvalidWatch { index });
-            }
-            self.watched.push(index as u32);
+            let reason = if elem.id == 0 {
+                IdRefusal::Zero
+            } else if elem.id == DISABLED_ID {
+                IdRefusal::Disabled
+            } else if is_taken {
+                IdRefusal::Repeated
+            } else if self.watched.len() == MAX_WATCH_ENTRIES as usize {
+                IdRefusal::TooMany
+            } else {
+                self.watched.push(index as u32);
+                continue;
+            };
+            return Err(LayoutError::InvalidWatch { index, reason });
         }
         Ok(())
     }
@@ -1004,9 +1157,9 @@ pub struct LayoutSolver {
     owners             : Vec<u32>,
     expand_h_indices   : Vec<u32>,
     measure_key        : Option<[i64; 2]>,
-    content_h          : i32,
     place_key          : Option<PlaceKey>,
     visible_indices    : Vec<u32>,
+    open_scrolls       : Vec<OpenScroll>,
     hover_chain        : Vec<u32>,
     is_hot_pressable   : bool,
     solved_field       : Option<SolvedField>,
@@ -1202,12 +1355,12 @@ impl LayoutSolver {
         wakes
     }
 
-    /// Gives the watched root the entry the next solve at `view_rect` and `scroll_y` and at the scale of the solver gives it,
+    /// Gives the watched root the entry the next solve at `view_rect` and `scrolls` and at the scale of the solver gives it,
     /// and returns whether that entry runs the guest against `sent`.
     pub fn resize_root_watch(
         &self,
         view_rect: ClipRect,
-        scroll_y: i32,
+        scrolls: &ScrollStates,
         sent: &[WatchEntry],
         entries: &mut [WatchEntry],
     ) -> bool {
@@ -1232,8 +1385,9 @@ impl LayoutSolver {
         let width = self
             .calculate_root_width(&root, viewport_w)
             .filter(|_| is_rescaled || viewport_w != solved_w);
-        let root_h = self.calculate_root_height(&root, viewport_h);
-        let height = root_h.filter(|_| is_rescaled || viewport_h != solved_h);
+        let height = self
+            .calculate_root_height(&root, viewport_h)
+            .filter(|_| is_rescaled || viewport_h != solved_h);
         if width.is_none() && height.is_none() && !is_rescaled {
             return false;
         }
@@ -1255,7 +1409,7 @@ impl LayoutSolver {
         let [x, y] = [view_rect.min_x, view_rect.min_y].map(|edge| edge.clamp(-MAX_PX, MAX_PX));
         let clip = ClipRect::from_rect(x, y, w, h).intersect(view_rect);
         // The content keeps the height of the last solve, in the device pixels of the scale it was solved at. Its excess over a
-        // length of the View goes to logical pixels rounded up, like the scroll and the content of an entry
+        // length of the root goes to logical pixels rounded up, like the scroll and the content of an entry
         let [content_scale, view_scale] = [frame_scale_permille, scale_permille].map(i64::from);
         let unit = i64::from(DEFAULT_SCALE_PERMILLE);
         let to_logical_excess = |content_px: i64, view_px: i64| {
@@ -1264,17 +1418,21 @@ impl LayoutSolver {
         };
         let [solved_pad_top, _, solved_pad_bottom, _] =
             self.frame.elements()[0].padding.map(i64::from);
-        let content_px = (i64::from(self.content_h) - solved_pad_top - solved_pad_bottom).max(0);
-        let max_scroll_y = to_logical_excess(self.content_h.into(), viewport_h).max(0);
         let [logical_w, logical_h] =
             [inner_w, inner_h].map(|size| to_logical_size(size.into(), scale_permille));
-        let content_h = if root_h.is_some() {
-            logical_h + to_logical_excess(content_px, inner_h.into())
-        } else {
-            logical_h
-        };
         let to_offset =
             |device_px: i32| clamp_to_i32(to_logical_offset(device_px.into(), scale_permille));
+        let (content_h, scroll_y) = match self.find_root_scroll() {
+            Some(record) => {
+                let solved_h = record.content[VERTICAL];
+                let content_px = (i64::from(solved_h) - solved_pad_top - solved_pad_bottom).max(0);
+                let max_scroll_y = to_logical_excess(solved_h.into(), h.into()).max(0);
+                let content_h = logical_h + to_logical_excess(content_px, inner_h.into());
+                let offset = scrolls.find_offset(record.id)[VERTICAL].max(0);
+                (content_h, to_offset(offset).min(clamp_to_i32(max_scroll_y)))
+            }
+            None => (logical_h, 0),
+        };
         *entry = WatchEntry {
             x: to_offset(x + pad_left - view_rect.min_x),
             y: to_offset(y + pad_top - view_rect.min_y),
@@ -1282,7 +1440,7 @@ impl LayoutSolver {
             h: logical_h as u32,
             content_w: logical_w as u32,
             content_h: content_h.max(0) as u32,
-            scroll_y: to_offset(scroll_y.max(0)).min(clamp_to_i32(max_scroll_y)),
+            scroll_y,
             dev_inner_w: clamp_to_u16(inner_w),
             dev_inner_h: clamp_to_u16(inner_h),
             flags: calculate_watch_flags(clip),
@@ -1387,7 +1545,7 @@ impl LayoutSolver {
     pub fn solve(
         &mut self,
         view_rect: ClipRect,
-        scroll_y: i32,
+        scrolls: &ScrollStates,
         mouse_x: i32,
         mouse_y: i32,
         pressed_id: u64,
@@ -1458,13 +1616,14 @@ impl LayoutSolver {
             self.measure_key = Some(measure_key);
             self.place_key = None;
         }
-        // @INVARIANT Place runs at a scroll inside the content, so a View whose content lost height draws its end in this frame and the hit test lands on what is drawn
-        let scroll_y = scroll_y.clamp(0, (self.content_h - viewport_h as i32).max(0));
         let place_key = PlaceKey {
             view_rect,
-            scroll_y,
+            scroll_epoch: scrolls.epoch(),
         };
         if self.place_key != Some(place_key) {
+            if !self.frame.scroll_containers.is_empty() {
+                self.take_scroll_offsets(scrolls);
+            }
             if self.frame.aligns_baselines {
                 self.place_elements::<true>(place_key);
             } else {
@@ -1490,6 +1649,7 @@ impl LayoutSolver {
                 hot_index,
                 is_pressed,
                 scale_permille,
+                scrolls,
                 fonts,
                 out_primitives,
             )
@@ -1498,7 +1658,6 @@ impl LayoutSolver {
             hot_id,
             hot_index: hot_index.map(|index| index as u32),
             is_hot_pressable: self.is_hot_pressable,
-            content_h: self.content_h,
             ..emitted
         }
     }
@@ -2155,12 +2314,6 @@ impl LayoutSolver {
         read_size_bounds(&self.frame.ext_words, &self.frame.elements()[index]).cut_width(w)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn cut_height_to_bounds(&self, index: usize, h: i64) -> i64 {
-        read_size_bounds(&self.frame.ext_words, &self.frame.elements()[index]).cut_height(h)
-    }
-
     // Pass 2 and `resize_root_watch` share it, so the entry before a solve is the size the solve gives the root
     #[inline(never)]
     fn calculate_root_width(&self, root: &UiElement, viewport_w: i64) -> Option<i32> {
@@ -2221,12 +2374,14 @@ impl LayoutSolver {
         let node = &self.scratch[index];
         let [pad_top, _, pad_bottom, pad_left] = elem.padding.map(i32::from);
         let [w, h] = [node.inner_w, node.inner_h].map(|size| i64::from(size.max(0)));
-        let (excess_h, scroll_y) = if index == 0 {
-            let content_h = i64::from((self.content_h - pad_top - pad_bottom).max(0));
-            (content_h - h, placed.scroll_y)
-        } else {
-            (0, 0)
-        };
+        let record = (self.frame)
+            .find_scroll_record(index)
+            .filter(|_| (elem.layout_flags & SCROLL_BITS) != 0)
+            .map(|at| self.frame.scroll_containers[at]);
+        let (excess_h, scroll_y) = record.map_or((0, 0), |record| {
+            let content_h = i64::from((record.content[VERTICAL] - pad_top - pad_bottom).max(0));
+            (content_h - h, record.offset[VERTICAL])
+        });
         let [logical_w, logical_h] = [w, h].map(|size| to_logical_size(size, scale_permille));
         let content_h = logical_h + to_logical_offset(excess_h, scale_permille);
         let to_offset =
@@ -2527,7 +2682,6 @@ impl LayoutSolver {
         for i in (0..n).rev() {
             let elem = self.frame.elements()[i];
             let flags = elem.layout_flags;
-            let mode = container_mode(flags);
             if ALIGNS_BASELINES && is_baseline_row(flags) {
                 self.measure_child_baselines(i, metrics);
             }
@@ -2535,52 +2689,23 @@ impl LayoutSolver {
             let mut h = if elem.height > 0 {
                 elem.height as i64
             } else {
-                let pad_v = (elem.padding[0] as i64) + (elem.padding[2] as i64);
-                let gap = elem.gap as i64;
-                let inner_w = i64::from(self.scratch[i].inner_w);
-                let child_content_h = if mode == CONTAINER_WRAP_MASONRY {
-                    self.place_masonry_children(i, 0, 0)
-                } else if mode == CONTAINER_WRAP_GREEDY {
-                    let line_gap = read_line_gap(&self.frame.ext_words, &self.frame.elements()[i]);
-                    let mut wrapped_h = 0;
-                    let mut line_start = self.intrinsic[i].first_child;
-                    while line_start != 0 {
-                        let line = self
-                            .measure_greedy_line::<ALIGNS_BASELINES>(i, line_start, inner_w, gap);
-                        wrapped_h += line.h + line_gap;
-                        line_start = line.next_line_start;
-                    }
-                    (wrapped_h - line_gap).max(0)
-                } else if mode == CONTAINER_ROW {
-                    i64::from(self.scratch[i].child_line_h)
-                } else if mode == CONTAINER_WRAP_STACK {
-                    self.measure_stack_height(i)
-                } else {
-                    let child_count = self.intrinsic[i].child_count;
-                    let gaps = i64::from(child_count.saturating_sub(1)) * gap;
-                    i64::from(self.scratch[i].used_child_h) + gaps
-                };
-                let text_h = if is_pixels(flags) {
-                    to_device_size(elem.bg_color >> 16, scale_permille).into()
-                } else if elem.text_len > 0 || is_text_input(flags) {
-                    let size = if HAS_CQ {
-                        self.find_text_size(i, metrics)
-                    } else {
-                        metrics.find_size(resolve_font_size(elem.font_size))
-                    };
-                    let lines = if (flags & LAYOUT_TEXT_WRAP) != 0 {
-                        count_text_lines(self.get_element_text(i), size, Some(inner_w))
-                    } else {
-                        i64::from(self.intrinsic[i].text_lines)
-                    };
-                    lines * i64::from(size.line_height())
-                } else {
-                    0
-                };
-                child_content_h.max(text_h) + pad_v
+                self.measure_content_height::<ALIGNS_BASELINES, HAS_CQ>(
+                    i,
+                    &elem,
+                    false,
+                    scale_permille,
+                    metrics,
+                )
             };
-            if (flags & LAYOUT_HOST_SIZED) != 0 {
-                h = self.cut_height_to_bounds(i, h);
+            // @PERF One test sends a box with bounds and a scroll container out of line, so the loop tests no more than it
+            // did before the scroll. One test more at the top of this loop made the solve of the dashboard 3 % slower
+            if (flags & (LAYOUT_HOST_SIZED | LAYOUT_SCROLL_Y)) != 0 {
+                h = self.measure_bounded_height::<ALIGNS_BASELINES, HAS_CQ>(
+                    i,
+                    h,
+                    scale_permille,
+                    metrics,
+                );
             }
             let h = h.min(MAX_PX.into()) as i32;
             self.scratch[i].h = h;
@@ -2596,8 +2721,6 @@ impl LayoutSolver {
             }
         }
 
-        // @INVARIANT The content height is the root as Pass 3 measured it, because the root then stretches to the viewport and that height would allow no scroll
-        self.content_h = self.scratch[0].h;
         if let Some(h) = self.calculate_root_height(&self.frame.elements()[0], viewport_h) {
             self.scratch[0].h = h;
             self.calculate_inner_height(0);
@@ -2610,6 +2733,9 @@ impl LayoutSolver {
             let p = elem.parent_idx as usize;
             let p_flags = self.frame.elements()[p].layout_flags;
             if !is_overlay(flags) && !is_row_axis(p_flags) {
+                if (flags & LAYOUT_SCROLL_Y) != 0 {
+                    self.shrink_scroll_panes(p);
+                }
                 let count = self.scratch[p].remaining_expand_h_count;
                 if count > 0 && self.intrinsic[p].handed_out_child_count > 0 {
                     self.hand_out_expanding_heights(p);
@@ -2625,8 +2751,8 @@ impl LayoutSolver {
                 // inside its line and keeps the baseline Pass 3 measured
             } else if is_overlay(flags) || container_mode(p_flags) == CONTAINER_ROW {
                 let mut h = i64::from(self.scratch[i].h.max(self.scratch[p].inner_h));
-                if (flags & LAYOUT_HOST_SIZED) != 0 {
-                    h = self.cut_height_to_bounds(i, h);
+                if (flags & (LAYOUT_HOST_SIZED | LAYOUT_SCROLL_Y)) != 0 {
+                    h = self.calculate_stretched_height(i, h);
                 }
                 self.scratch[i].h = clamp_to_px(h);
             } else if container_mode(p_flags) != CONTAINER_WRAP_MASONRY
@@ -2636,6 +2762,66 @@ impl LayoutSolver {
             }
             self.calculate_inner_height(i);
         }
+    }
+
+    // The content of the element `index` with its paddings. Pass 1 counts the lines of an unwrapped text only for an element
+    // with no height, so a scroll container with a height counts them here with `counts_lines`
+    #[inline(always)]
+    fn measure_content_height<const ALIGNS_BASELINES: bool, const HAS_CQ: bool>(
+        &mut self,
+        i: usize,
+        elem: &UiElement,
+        counts_lines: bool,
+        scale_permille: u16,
+        metrics: &mut impl FontMetrics,
+    ) -> i64 {
+        let flags = elem.layout_flags;
+        let mode = container_mode(flags);
+        let pad_v = (elem.padding[0] as i64) + (elem.padding[2] as i64);
+        let gap = elem.gap as i64;
+        let inner_w = i64::from(self.scratch[i].inner_w);
+        let child_content_h = if mode == CONTAINER_WRAP_MASONRY {
+            self.place_masonry_children(i, 0, 0)
+        } else if mode == CONTAINER_WRAP_GREEDY {
+            let line_gap = read_line_gap(&self.frame.ext_words, &self.frame.elements()[i]);
+            let mut wrapped_h = 0;
+            let mut line_start = self.intrinsic[i].first_child;
+            while line_start != 0 {
+                let line =
+                    self.measure_greedy_line::<ALIGNS_BASELINES>(i, line_start, inner_w, gap);
+                wrapped_h += line.h + line_gap;
+                line_start = line.next_line_start;
+            }
+            (wrapped_h - line_gap).max(0)
+        } else if mode == CONTAINER_ROW {
+            i64::from(self.scratch[i].child_line_h)
+        } else if mode == CONTAINER_WRAP_STACK {
+            self.measure_stack_height(i)
+        } else {
+            let child_count = self.intrinsic[i].child_count;
+            let gaps = i64::from(child_count.saturating_sub(1)) * gap;
+            i64::from(self.scratch[i].used_child_h) + gaps
+        };
+        let text_h = if is_pixels(flags) {
+            to_device_size(elem.bg_color >> 16, scale_permille).into()
+        } else if elem.text_len > 0 || is_text_input(flags) {
+            let size = if HAS_CQ {
+                self.find_text_size(i, metrics)
+            } else {
+                metrics.find_size(resolve_font_size(elem.font_size))
+            };
+            let lines = if (flags & LAYOUT_TEXT_WRAP) != 0 {
+                count_text_lines(self.get_element_text(i), size, Some(inner_w))
+            } else if counts_lines {
+                count_text_lines(self.get_element_text(i), size, None)
+            } else {
+                i64::from(self.intrinsic[i].text_lines)
+            };
+            lines * i64::from(size.line_height())
+        } else {
+            0
+        };
+        child_content_h.max(text_h) + pad_v
     }
 
     #[inline(always)]
@@ -3351,10 +3537,7 @@ impl LayoutSolver {
     // of the scratch in the order rustc chose, the place and emit row of the dashboard was 4 % slower
     #[inline(never)]
     fn place_elements<const ALIGNS_BASELINES: bool>(&mut self, placed: PlaceKey) {
-        let PlaceKey {
-            view_rect,
-            scroll_y,
-        } = placed;
+        let view_rect = placed.view_rect;
         let n = self.frame.elements.len();
         self.visible_indices.clear();
         for i in 0..n {
@@ -3394,21 +3577,30 @@ impl LayoutSolver {
             } = self.frame.elements()[i];
             let mut start_x = self.scratch[i].x + i32::from(pad_left);
             let mut start_y = self.scratch[i].y + i32::from(pad_top);
-            if i == 0 {
-                start_y -= scroll_y;
-            }
 
             let mode = container_mode(flags);
             // @INVARIANT Measure leaves the expand counts and the free space after the expanding children took their shares. The
             // last share takes all that is left, and a helper that hands out capped shares leaves what no child had room for, so
             // a line with expanding children aligns by 0 or by what their caps left
             // @PERF One test of the field keeps a container at `ALIGN_START` away from the reads of the field, which on every
-            // element made the place and emit row of the dashboard 4 % slower
-            if (flags & MAIN_ALIGN_MASK) != 0 {
+            // element made the place and emit row of the dashboard 4 % slower. The scroll shares the test, so the loop tests
+            // no more than it did before the scroll
+            // @INVARIANT The lead of an alignment comes from a free room of 0 or more, so the content a scroll container
+            // overflows with starts at its start, as `safe center` does in CSS
+            // @INVARIANT Every element with a scroll bit has one record, which a binary search out of line finds, so the loop
+            // carries no scroll state from one element to the next. The flow children follow the offset and an overlay child
+            // keeps its place. A start below `-2 * MAX_PX` stops there, so containers nested deep with huge content and scrolled to their
+            // ends stay inside `i32`
+            if (flags & (MAIN_ALIGN_MASK | SCROLL_BITS)) != 0 {
                 if mode == CONTAINER_ROW && self.scratch[i].remaining_expand_w_count == 0 {
                     start_x += calculate_main_lead(flags, self.scratch[i].remaining_free_w.max(0));
                 } else if mode == CONTAINER_COL && self.scratch[i].remaining_expand_h_count == 0 {
                     start_y += calculate_main_lead(flags, self.scratch[i].remaining_free_h);
+                }
+                if (flags & SCROLL_BITS) != 0 {
+                    let offset = self.frame.find_scroll_offset(i);
+                    start_x = (start_x - offset[0]).max(-2 * MAX_PX);
+                    start_y = (start_y - offset[1]).max(-2 * MAX_PX);
                 }
             }
             self.scratch[i].cursor_x = start_x.min(MAX_PX);
@@ -3451,11 +3643,14 @@ impl LayoutSolver {
         hot_index: Option<usize>,
         is_pressed: bool,
         scale_permille: u16,
+        scrolls: &ScrollStates,
         fonts: &mut Fonts<M, G>,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         let mut written = 0usize;
         let mut dropped = 0usize;
+        let mut open_top = 0u32;
+        self.open_scrolls.clear();
         let n = self.frame.elements.len();
         let caret_w = i64::from(to_device_size(CARET_WIDTH_PX, scale_permille));
         let preedit_underline_h = i64::from(to_device_size(PREEDIT_UNDERLINE_PX, scale_permille));
@@ -3467,10 +3662,26 @@ impl LayoutSolver {
         for position in 0..self.visible_indices.len() {
             let i = self.visible_indices[position] as usize;
             let mut elem = self.frame.elements()[i];
+            // @INVARIANT Elements come in tree order, so the subtree of the innermost open scroll container ends at the first
+            // later element whose parent comes before it. With no container open the compare is against 0 and never holds,
+            // so the loop pays one compare per element
+            if elem.parent_idx < open_top {
+                open_top = self.close_scroll_containers(
+                    elem.parent_idx,
+                    view_rect,
+                    scrolls,
+                    out_primitives,
+                    &mut written,
+                    &mut dropped,
+                );
+            }
             if elem.ext_idx != 0 && hot_index.is_some() {
                 self.apply_paint(i, is_pressed, &mut elem);
             }
             let flags = elem.layout_flags;
+            if (flags & SCROLL_BITS) != 0 {
+                open_top = self.open_scroll_container(i, &mut elem);
+            }
             let LayoutNodeScratch {
                 x,
                 y,
@@ -3663,6 +3874,17 @@ impl LayoutSolver {
                     self.solved_caret = caret_rect;
                 }
             }
+        }
+        // @INVARIANT The root closes after every element, so its scrollbar and its border lie over every overlay of the page
+        while let Some(open) = self.open_scrolls.pop() {
+            self.write_scroll_closing(
+                open,
+                view_rect,
+                scrolls,
+                out_primitives,
+                &mut written,
+                &mut dropped,
+            );
         }
 
         LayoutSolveResult {
@@ -4181,12 +4403,14 @@ impl LayoutSolver {
         let text = self.get_element_text(index);
         let base_y_offset = calculate_text_top(text, size, flags, inner_w, inner_h);
         let field = self.solved_field.filter(|field| field.index == index);
-        let scroll_x = field.map_or(0, |field| field.scroll_x);
-        let root_scroll_y = match self.place_key {
-            Some(placed) if index == 0 => placed.scroll_y,
-            _ => 0,
+        let scroll_offset = if (flags & SCROLL_BITS) != 0 {
+            let record = self.frame.find_scroll_record(index);
+            record.map_or([0; 2], |at| self.frame.scroll_containers[at].offset)
+        } else {
+            [0; 2]
         };
-        let scroll_y = i64::from(root_scroll_y) + field.map_or(0, |field| field.scroll_y);
+        let scroll_x = i64::from(scroll_offset[0]) + field.map_or(0, |field| field.scroll_x);
+        let scroll_y = i64::from(scroll_offset[1]) + field.map_or(0, |field| field.scroll_y);
         let text_origin_x = i64::from(scratch.x) + (elem.padding[3] as i64) - scroll_x;
         let text_origin_y =
             i64::from(scratch.y) + (elem.padding[0] as i64) - scroll_y + base_y_offset;
@@ -4237,6 +4461,9 @@ impl ElementSink for &mut LayoutSolver {
         let ext_idx = element.ext_idx as usize;
         if ext_idx != 0 && (self.frame.ext_words[ext_idx - 1] & EXT_SIZING) != 0 {
             element.layout_flags |= LAYOUT_HOST_SIZED;
+        }
+        if (element.layout_flags & SCROLL_BITS) != 0 {
+            self.frame.record_scroll_container(element.id);
         }
         self.frame.aligns_baselines |= (element.layout_flags & CROSS_ALIGN_MASK) == BASELINE_CROSS;
         self.frame.elements.push(CacheAlignedElement(element));
@@ -4428,7 +4655,7 @@ struct WrapLine {
 #[derive(Copy, Clone, PartialEq, Eq)]
 struct PlaceKey {
     view_rect: ClipRect,
-    scroll_y: i32,
+    scroll_epoch: u64,
 }
 
 // @INVARIANT Pass 0 bounds elements to the Frame Arena and copied text to `MAX_TEXT_BYTES`, so child counts, indices,
@@ -4658,6 +4885,7 @@ struct Pass0Visitor<'a> {
     text_bytes        : &'a mut Vec<u8>,
     rgba_scratch      : &'a mut Vec<u8>,
     text_inputs       : &'a mut Vec<TextInput>,
+    scroll_containers : &'a mut Vec<ScrollContainer>,
     readable_tail     : u32,
     has_invalid_text  : bool,
     awaits_cq_nodes   : bool,
@@ -4722,18 +4950,20 @@ impl ElementVisitor for Pass0Visitor<'_> {
             }
         }
 
-        let leaf_kind = elem.layout_flags & LEAF_KIND_MASK;
-        if leaf_kind == TEXT_INPUT_LEAF {
-            elem.text_len = self.capture_text_input(
+        // @PERF One test sends a text input, a picture and a scroll container out of the loop, so an element with none of
+        // them pays one test where it paid two before the scroll
+        if (elem.layout_flags & MARKED_ELEMENT_BITS) != 0
+            && let Some(text_len) = self.capture_marked_element(
                 arena,
                 index,
                 elem.id,
+                elem.layout_flags,
+                elem.bg_color,
                 elem.text_offset,
                 elem.text_len,
-                elem.layout_flags,
-            )?;
-        } else if leaf_kind == PIXELS_LEAF {
-            self.copy_rgba_pixels(arena, index, elem.bg_color, elem.text_offset, elem.text_len)?;
+            )?
+        {
+            elem.text_len = text_len;
         } else if elem.text_len > 0 {
             let start = self.text_bytes.len();
             let copied = arena.append_slice(
@@ -4763,6 +4993,43 @@ impl ElementVisitor for Pass0Visitor<'_> {
 }
 
 impl Pass0Visitor<'_> {
+    // Returns the length of the text a leaf keeps, or `None` for a scroll container, whose text the loop copies
+    // @INVARIANT A leaf has no children to scroll and a text input scrolls its text by itself, so a leaf with a scroll fails
+    // the frame
+    #[cold]
+    #[inline(never)]
+    fn capture_marked_element(
+        &mut self,
+        arena: &GuestArena,
+        index: usize,
+        id: u64,
+        flags: u32,
+        bg_color: u32,
+        offset: u32,
+        len: u32,
+    ) -> Result<Option<u32>, LayoutError> {
+        let leaf_kind = flags & LEAF_KIND_MASK;
+        if (flags & SCROLL_BITS) != 0 {
+            if leaf_kind != 0 {
+                return Err(LayoutError::UnsupportedLayoutFlags { index, flags });
+            }
+            self.scroll_containers.push(ScrollContainer {
+                index: index as u32,
+                id,
+                ..ScrollContainer::default()
+            });
+        }
+        if leaf_kind == TEXT_INPUT_LEAF {
+            let kept_len = self.capture_text_input(arena, index, id, offset, len, flags)?;
+            return Ok(Some(kept_len));
+        }
+        if leaf_kind == PIXELS_LEAF {
+            self.copy_rgba_pixels(arena, index, bg_color, offset, len)?;
+            return Ok(Some(len));
+        }
+        Ok(None)
+    }
+
     // @PERF Stays out of line so the Pass 0 loop keeps its size for the elements that hold no pixels. Inlined, Pass 0 of
     // 100,000 elements with no pixels measured 13 % slower. It takes the fields it reads by value, since a
     // reference to the element of the loop would put every element on the stack.

@@ -139,7 +139,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     apply_drag(frame, app);
 
     let track_root = app.tab == TAB_PLAYGROUND || app.use_cq;
-    let root_base = Style::new().col().bg(ui.theme.bg);
+    let root_base = Style::new().col().scroll_y().bg(ui.theme.bg);
     let root = if track_root {
         root_base.cq_track(PAGE_FLOOR, PAGE_CEIL).cq_name(PAGE)
     } else {

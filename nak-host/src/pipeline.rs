@@ -19,10 +19,10 @@ use crate::fetch::tests::parse_link;
 use crate::fetch::{LoadError, LoadPayload, LoadResult, RemoteAddress};
 use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::{InputQueue, write_input_region};
-use crate::layout::tests::PRIMITIVE_CAPACITY;
+use crate::layout::tests::{PRIMITIVE_CAPACITY, scroll_root};
 use crate::layout::{
-    ClipRect, FontMetrics, GlyphBitmaps, LayoutError, LayoutSolveResult, LayoutSolver, OVERLAY,
-    PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF,
+    ClipRect, FontMetrics, GlyphBitmaps, IdRefusal, LayoutError, LayoutSolveResult, LayoutSolver,
+    OVERLAY, PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF,
 };
 use crate::os::startup::StartupTimer;
 use crate::renderer::{CLEAR_RGBA, RendererError, VulkanBase, read_validation_message_count};
@@ -36,6 +36,7 @@ use crate::sandbox::{
     SandboxTrap, verify_nak,
 };
 use crate::screenshot::{PageSize, write_screenshot};
+use crate::scroll::ScrollStates;
 use crate::settings::SettingsState;
 use crate::view::{
     FrameTimings, View, ViewError, calculate_hot_frame_instructions, create_instance,
@@ -51,14 +52,15 @@ use nak_abi::{
     FONT_RESERVED_BITS, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED,
     FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive,
     HEADING_LEVEL_MASK, HeaderError, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
-    LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LEAF_IMAGE, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, MAX_CURSOR, MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS,
-    MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE, MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION,
-    MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK,
-    PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS,
-    PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION,
-    TLV_TAG_TITLE, TextSplice, UiElement, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, WireRequest,
-    WireResponse, count_ext_record_words, parse_nak_envelope,
+    LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER,
+    LAYOUT_STICK_TO_BOTTOM, LEAF_IMAGE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAX_CURSOR,
+    MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX,
+    MAX_ROLE, MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION, MetadataTextError, NakHeader,
+    NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_SHIFT, PLACEMENT_STICKY_Y,
+    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, PRIM_KIND_SHADOW, SectionLayout,
+    TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, TextSplice,
+    UiElement, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, WireRequest, WireResponse,
+    count_ext_record_words, parse_nak_envelope,
 };
 use nak_ui::{TextSpliceInput, U32_DIGITS};
 
@@ -366,7 +368,7 @@ fn solve_view(solver: &mut LayoutSolver, view_rect: ClipRect, scroll_y: i32) -> 
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     solver.solve(
         view_rect,
-        scroll_y,
+        &scroll_root(solver, scroll_y),
         0,
         0,
         0,
@@ -844,6 +846,19 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         let elements = [input(offset, capacity)];
         row(name, &elements, frame_bytes_used, invalid_field.clone())
     };
+    let scroll_list = |id: u64| UiElement {
+        id,
+        layout_flags: LAYOUT_SCROLL_Y,
+        ..child
+    };
+    let scroll_refusal = |name: &str, elements: &[UiElement], index: usize, reason: IdRefusal| {
+        row(
+            name,
+            elements,
+            0,
+            LayoutError::InvalidScroll { index, reason },
+        )
+    };
     let flags = |name: &str, layout_flags: u32| {
         let error = LayoutError::UnsupportedLayoutFlags {
             index: 0,
@@ -943,7 +958,64 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ),
         flags("container mode the Host does not lay out", CONTAINER_GRID),
         flags("sticky placement", PLACEMENT_STICKY_Y << PLACEMENT_SHIFT),
-        flags("scroll inside an element", LAYOUT_SCROLL_Y),
+        flags("horizontal scroll", LAYOUT_SCROLL_X),
+        flags("stick to bottom", LAYOUT_STICK_TO_BOTTOM),
+        scroll_refusal(
+            "scroll container with no id",
+            &[root, scroll_list(0)],
+            1,
+            IdRefusal::Zero,
+        ),
+        scroll_refusal(
+            "scroll container with the disabled id",
+            &[root, scroll_list(DISABLED_ID)],
+            1,
+            IdRefusal::Disabled,
+        ),
+        scroll_refusal(
+            "two scroll containers with one id",
+            &[root, scroll_list(1), scroll_list(1)],
+            2,
+            IdRefusal::Repeated,
+        ),
+        scroll_refusal(
+            "a list with the id of the root",
+            &[
+                UiElement {
+                    id: 1,
+                    layout_flags: LAYOUT_SCROLL_Y,
+                    ..root
+                },
+                scroll_list(1),
+            ],
+            1,
+            IdRefusal::Repeated,
+        ),
+        row(
+            "text input that scrolls",
+            &[UiElement {
+                layout_flags: TEXT_INPUT_LEAF | LAYOUT_SCROLL_Y,
+                ..input(l.rodata_offset, 4)
+            }],
+            0,
+            LayoutError::UnsupportedLayoutFlags {
+                index: 0,
+                flags: TEXT_INPUT_LEAF | LAYOUT_SCROLL_Y,
+            },
+        ),
+        row(
+            "pixels that scroll",
+            &[UiElement {
+                id: 1,
+                layout_flags: PIXELS_LEAF | LAYOUT_SCROLL_Y,
+                ..rgba(l.rodata_offset, 4, 1, 1)
+            }],
+            0,
+            LayoutError::UnsupportedLayoutFlags {
+                index: 0,
+                flags: PIXELS_LEAF | LAYOUT_SCROLL_Y,
+            },
+        ),
         flags("height in thousandths", LAYOUT_HEIGHT_PERMILLE),
         flags("watch past the highest", WATCH_MASK),
         row(
@@ -953,7 +1025,10 @@ fn build_pass0_rows() -> Vec<HostileImage> {
                 ..root
             }],
             0,
-            LayoutError::InvalidWatch { index: 0 },
+            LayoutError::InvalidWatch {
+                index: 0,
+                reason: IdRefusal::Zero,
+            },
         ),
         flags("decoded image", LEAF_IMAGE << LEAF_KIND_SHIFT),
         flags("shown on hover", LAYOUT_SHOW_ON_HOVER),
@@ -1391,7 +1466,7 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 800, 600),
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -1996,8 +2071,8 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
     assert_eq!(find_modal_backdrop(&solver), None);
 
     render_frame(&mut instance, &mut solver, open);
-    let solved = solve_view(&mut solver, view_rect, SHOWCASE_SCROLL_Y);
-    assert!(solved.content_h > view_h);
+    solve_view(&mut solver, view_rect, SHOWCASE_SCROLL_Y);
+    assert!(solver.calculate_root_content_h() > view_h);
     assert!(solver.get_node_rect(1).y < 0);
     let backdrop = find_modal_backdrop(&solver).expect("Open Modal opens the modal again");
     let rect = solver.get_node_rect(backdrop);
@@ -2089,7 +2164,7 @@ fn hello_text_rasterized_from_the_glyph_cache_sits_on_its_baseline_and_inks_ever
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 800, 600),
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -2175,7 +2250,7 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
             let mut atlas = Atlas::new(slot.atlas_dynamic, slot.atlas_dynamic_base);
             let solved = solver.solve(
                 ClipRect::from_viewport(0, 0, VIEW_W.into(), VIEW_H.into()),
-                0,
+                &ScrollStates::default(),
                 0,
                 0,
                 0,

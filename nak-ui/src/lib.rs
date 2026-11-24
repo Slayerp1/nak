@@ -12,8 +12,8 @@
 //! closure its child.
 //! Layout runs on the Host after `render` returns, so guests never query sizes or coordinates, and
 //! window resizes re-run Host layout without invoking guest code unless the root element sets a `WATCH`.
-//! Among containers, only the root element scrolls vertically when its content exceeds the View height
-//! (text inputs scroll on their own).
+//! A container scrolls vertically only with `Style::scroll_y`, the root included, and a container without it cuts
+//! off what reaches past its box (text inputs scroll on their own).
 //!
 //! # Styles
 //!
@@ -74,12 +74,13 @@ use nak_abi::{
     FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CHECK, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES,
     ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_RESIZE_CORNER,
     ICON_RESIZE_X, ICON_RESIZE_Y, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, LAYOUT_EXPAND_H,
-    LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT,
-    MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, ROLE_BANNER,
-    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB,
-    ROLE_TEXT_INPUT, TextSplice, UiElement, WATCH_ALL_WITH_SCROLL, WATCH_BOX_AND_VIS, WATCH_MASK,
-    WATCH_SHIFT, count_ext_record_words, count_ext_words_before,
+    LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_SCROLL_Y, LAYOUT_TEXT_WRAP,
+    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
+    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE,
+    ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement,
+    WATCH_ALL_WITH_SCROLL, WATCH_BOX_AND_VIS, WATCH_MASK, WATCH_SHIFT, count_ext_record_words,
+    count_ext_words_before,
 };
 
 /// The font size of `Ui::badge`, in pixels.
@@ -253,7 +254,8 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes an element with `style`, runs `children`, and makes the elements they write its children.
-    /// The root scrolls vertically by itself, and no other container scrolls, so the part of a child past the edges of its container is cut off.
+    /// A container with `Style::scroll_y` scrolls its children vertically, and any other container cuts off the part of a
+    /// child past its edges.
     #[inline]
     pub fn container(
         &mut self,
@@ -1473,6 +1475,21 @@ impl<E: Copy> Style<E> {
     /// Keeps the text of the element and of everything inside it out of a selection made with the pointer.
     pub const fn no_select(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_NO_SELECT;
+        self
+    }
+
+    /// Scrolls the content of the element vertically inside its box, with the wheel, the keys, the overlay scrollbar and the
+    /// focus. A container other than the root needs an `id` that is unique in the frame and neither 0 nor `DISABLED_ID`.
+    /// Without a height it is as tall as its content inside `min_h` and `max_h`, and with `expand_h` in a column it takes
+    /// the height left. A text input or a pixels leaf with it fails the frame.
+    pub const fn scroll_y(mut self) -> Self {
+        self.element.layout_flags |= LAYOUT_SCROLL_Y;
+        self
+    }
+
+    /// Leaves the overlay scrollbar of a scroll container undrawn, and the container still scrolls.
+    pub const fn hide_scrollbar(mut self) -> Self {
+        self.element.layout_flags |= LAYOUT_HIDE_SCROLLBAR;
         self
     }
 

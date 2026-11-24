@@ -10,8 +10,9 @@ use super::*;
 use crate::fetch::LoadPayload;
 use crate::fetch::tests::{build_header, parse_link, serve_reply};
 use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
-use crate::layout::tests::TestArena;
+use crate::layout::tests::{SCROLLED_LIST, TestArena, build_list_frame};
 use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
+use crate::pages::HostPage;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::sandbox::test_support::{
     TEST_KEY, build_overlapping_frame_image, build_panic_image, build_rescaling_frame_image,
@@ -19,6 +20,7 @@ use crate::sandbox::test_support::{
     counted_loop_image, counted_output_loop_image,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
+use crate::scroll::{Scrollbar, VERTICAL};
 use nak_abi::{
     ARENA_CODE_OFFSET, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, LAYOUT_TEXT_WRAP,
     LEAF_KIND_MASK, NAK_MAGIC, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement, WIRE_STATUS_OK,
@@ -34,6 +36,9 @@ const CACHE_PRIMITIVES: usize = 8192;
 const CACHE_IDLE_FRAMES: usize = 5;
 const CACHE_SCROLL_Y: i32 = 240;
 const CACHE_SLOT_COUNT: usize = 2;
+const LIST_BUTTON: u64 = nak_ui::id("list_button");
+const LIST_SCROLL_BAR: Scrollbar = Scrollbar::vertical(SCROLLED_LIST);
+const SCROLLED_ROWS: usize = 20;
 const EDGE_VIEW_HEIGHTS: Range<i32> = 400..440;
 const SOLVE_ATLAS_BYTES: usize = 64 * 1024;
 const FLIP_PAGE_BYTES: u32 = 64 * 1024;
@@ -72,6 +77,38 @@ pub(crate) struct SentSplice {
 }
 
 impl View {
+    /// Scrolls the root to `offset` inside the range of its last solve, as a drag of its thumb would.
+    pub(crate) fn scroll_root_to(&mut self, offset: i32) {
+        let bar = self.find_root_bar().expect("the root scrolls");
+        self.input.scrolls.scroll_to(bar, offset);
+    }
+
+    pub(crate) fn scroll_root_by(&mut self, delta_px: i32) -> bool {
+        let bar = self.find_root_bar().expect("the root scrolls");
+        self.scroll_by(bar, delta_px)
+    }
+
+    pub(crate) fn calculate_root_max_scroll(&self) -> i32 {
+        self.find_root_bar()
+            .map_or(0, |bar| self.calculate_max_scroll(bar))
+    }
+
+    pub(crate) fn calculate_root_page_step(&self) -> i32 {
+        self.find_root_bar()
+            .map_or(0, |bar| self.calculate_page_step_px(bar))
+    }
+
+    /// The offset the glide of the root comes to rest at.
+    pub(crate) fn calculate_root_destination(&self) -> i32 {
+        let bar = self.find_root_bar();
+        bar.map_or(0, |bar| self.input.scrolls.calculate_glide_destination(bar))
+    }
+
+    pub(crate) fn read_root_scroll(&self) -> i32 {
+        let bar = self.find_root_bar();
+        bar.map_or(0, |bar| self.input.scrolls.find_offset(bar.id)[VERTICAL])
+    }
+
     pub(crate) fn rewind_solve_cache_to_first_idle_frame(&mut self) {
         self.solve_cache.idle_frames = 1;
     }
@@ -547,14 +584,20 @@ fn about_addresses_open_pages_paths_open_guests_and_the_scroll_stops_at_the_cont
         view.render(FrameContext::default(), &mut timings);
         let view_rect = ClipRect::from_viewport(0, 72, 1280, view_h);
         view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut []);
-        view.scroll_by(-1_000_000);
-        view
+        let bar = view.find_root_bar().unwrap();
+        view.scroll_by(bar, -1_000_000);
+        view.input.scrolls.find_offset(bar.id)[VERTICAL]
     };
-    let home = scroll_to_end(HostPage::Home, 728);
-    assert_eq!(home.input.scroll_y, 0);
-    let licenses = scroll_to_end(HostPage::Licenses, 300);
-    assert!(licenses.content_h > 300);
-    assert_eq!(licenses.input.scroll_y, licenses.content_h - 300);
+    assert_eq!(scroll_to_end(HostPage::Home, 728), 0);
+    let licenses_end = scroll_to_end(HostPage::Licenses, 300);
+    let mut licenses = View::from_page(HostPage::Licenses);
+    licenses.render(FrameContext::default(), &mut timings);
+    let view_rect = ClipRect::from_viewport(0, 72, 1280, 300);
+    let fonts = &mut HostFonts::new();
+    licenses.solve(view_rect, -1, -1, fonts, &mut []);
+    let content_h = licenses.get_solver().calculate_root_content_h();
+    assert!(content_h > 300);
+    assert_eq!(licenses_end, content_h - 300);
 }
 
 #[test]
@@ -567,46 +610,43 @@ fn the_scroll_thumb_spans_the_pane_keeps_its_minimum_and_moves_the_content_by_it
         view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut []);
         view
     };
+    let home = open_page(HostPage::Home, 728);
     assert_eq!(
-        open_page(HostPage::Home, 728).calculate_scroll_thumb(DEFAULT_SCALE_PERMILLE),
+        home.calculate_scroll_thumb(home.find_root_bar().unwrap()),
         None
     );
 
     let mut licenses = open_page(HostPage::Licenses, LICENSES_VIEW_H);
-    let range = licenses.content_h - LICENSES_VIEW_H;
+    let bar = licenses.find_root_bar().unwrap();
+    let min_px = i32::from(crate::scroll::SCROLL_THUMB_MIN_PX);
+    let content_h = licenses.get_solver().calculate_root_content_h();
+    let range = content_h - LICENSES_VIEW_H;
     assert!(
-        LICENSES_VIEW_H * LICENSES_VIEW_H / licenses.content_h < SCROLL_THUMB_MIN_PX,
-        "content_h {}",
-        licenses.content_h
+        LICENSES_VIEW_H * LICENSES_VIEW_H / content_h < min_px,
+        "content_h {content_h}"
     );
-    let top = licenses
-        .calculate_scroll_thumb(DEFAULT_SCALE_PERMILLE)
-        .unwrap();
+    let offset = |view: &View| view.input.scrolls.find_offset(bar.id)[VERTICAL];
+    let top = licenses.calculate_scroll_thumb(bar).unwrap();
     assert_eq!(top.offset, 0);
-    assert_eq!(top.length, SCROLL_THUMB_MIN_PX);
-    licenses.input.scroll_y = range;
-    let end = licenses
-        .calculate_scroll_thumb(DEFAULT_SCALE_PERMILLE)
-        .unwrap();
+    assert_eq!(top.length, min_px);
+    licenses.input.scrolls.scroll_to(bar, range);
+    let end = licenses.calculate_scroll_thumb(bar).unwrap();
     assert_eq!(end.offset + end.length, LICENSES_VIEW_H);
 
-    let track = LICENSES_VIEW_H - SCROLL_THUMB_MIN_PX;
+    let track = LICENSES_VIEW_H - min_px;
     let start = range / 3;
-    licenses.input.scroll_y = start;
-    assert!(!licenses.drag_scroll_thumb(start, 0, DEFAULT_SCALE_PERMILLE));
-    assert_eq!(licenses.input.scroll_y, start);
-    assert!(licenses.drag_scroll_thumb(start, THUMB_SHIFT_PX, DEFAULT_SCALE_PERMILLE));
-    assert_eq!(
-        licenses.input.scroll_y,
-        start + THUMB_SHIFT_PX * range / track
-    );
-    assert!(licenses.drag_scroll_thumb(start, -LICENSES_VIEW_H, DEFAULT_SCALE_PERMILLE));
-    assert_eq!(licenses.input.scroll_y, 0);
-    assert!(licenses.drag_scroll_thumb(start, 2 * LICENSES_VIEW_H, DEFAULT_SCALE_PERMILLE));
-    assert_eq!(licenses.input.scroll_y, range);
+    licenses.input.scrolls.scroll_to(bar, start);
+    assert!(!licenses.drag_scroll_thumb(bar, start, 0));
+    assert_eq!(offset(&licenses), start);
+    assert!(licenses.drag_scroll_thumb(bar, start, THUMB_SHIFT_PX));
+    assert_eq!(offset(&licenses), start + THUMB_SHIFT_PX * range / track);
+    assert!(licenses.drag_scroll_thumb(bar, start, -LICENSES_VIEW_H));
+    assert_eq!(offset(&licenses), 0);
+    assert!(licenses.drag_scroll_thumb(bar, start, 2 * LICENSES_VIEW_H));
+    assert_eq!(offset(&licenses), range);
 
-    let short = open_page(HostPage::Licenses, SCROLL_THUMB_MIN_PX);
-    assert_eq!(short.calculate_scroll_thumb(DEFAULT_SCALE_PERMILLE), None);
+    let short = open_page(HostPage::Licenses, min_px);
+    assert_eq!(short.calculate_scroll_thumb(bar), None);
 }
 
 #[test]
@@ -665,9 +705,9 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     view.render(viewport, &mut timings);
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
 
-    view.input.scroll_y = CACHE_SCROLL_Y;
+    view.scroll_root_to(CACHE_SCROLL_Y);
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
-    assert_eq!(view.input.scroll_y, CACHE_SCROLL_Y);
+    assert_eq!(view.read_root_scroll(), CACHE_SCROLL_Y);
 
     view.focus_field(item_id("field", 0));
     let field = view.input.field_edit.as_mut().unwrap();
@@ -746,7 +786,7 @@ fn idle_frames_with_visible_pixels_point_into_the_atlas_slot_they_are_given() {
     let picture = elements.iter().position(is_picture).unwrap();
     let element = elements[picture];
     let picture_y = view.solver.get_node_rect(picture).y;
-    view.scroll_by(-picture_y);
+    view.scroll_root_to(picture_y);
     let frame_bytes_used = view.solver.get_frame_bytes_used();
     let arena = view.get_guest_instance().view();
     let pixels = arena
@@ -814,7 +854,7 @@ fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one()
     view.input.pressed_id = second_id;
     solve_idle_frames(&mut view, &mut fonts, wide, second);
     view.input.pressed_id = 0;
-    view.input.scroll_y = CACHE_SCROLL_Y;
+    view.scroll_root_to(CACHE_SCROLL_Y);
     assert_eq!(view.hit_test(second[0], second[1]), second_id);
     solve_idle_frames(&mut view, &mut fonts, wide, second);
     assert_ne!(view.hit_test(second[0], second[1]), second_id);
@@ -1201,6 +1241,128 @@ fn a_reloaded_view_keeps_its_scale() {
     assert_eq!(view.solver.get_node_rect(1).w, 125);
 }
 
+// Catches a change of scale that leaves the offset of a list or of the page in the device pixels of the old scale.
+#[test]
+fn a_change_of_scale_keeps_every_offset_at_its_place() {
+    let mut view = View::from_page(HostPage::Home);
+    capture_list_frame(
+        &mut view,
+        &build_list_frame(SCROLLED_ROWS, true, LAYOUT_SCROLL_Y),
+    );
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    solve_list_view(&mut view, rect);
+    view.input.scrolls.scroll_to(LIST_SCROLL_BAR, 60);
+    view.scroll_root_to(120);
+    view.set_scale(2000);
+    assert_eq!(
+        [view.read_root_scroll(), read_list_scroll(&view)],
+        [240, 120]
+    );
+    solve_list_view(&mut view, rect);
+    assert_eq!(
+        [view.read_root_scroll(), read_list_scroll(&view)],
+        [240, 120]
+    );
+}
+
+// Catches a list whose content shrank that keeps its old offset past the new end, a write back that leaves the old offset
+// for a content that grows again, and a list that left a frame and comes back at its old offset.
+#[test]
+fn a_shrunk_list_lands_at_its_new_end_keeps_it_and_a_list_that_left_starts_at_its_top() {
+    let mut view = View::from_page(HostPage::Home);
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let long = build_list_frame(SCROLLED_ROWS, true, LAYOUT_SCROLL_Y);
+    capture_list_frame(&mut view, &long);
+    solve_list_view(&mut view, rect);
+    view.input.scrolls.scroll_to(LIST_SCROLL_BAR, 400);
+    capture_list_frame(&mut view, &build_list_frame(10, true, LAYOUT_SCROLL_Y));
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), 100);
+    let list = view.solver.get_node_rect(2);
+    let last = view.solver.get_node_rect(12);
+    assert_eq!(last.y + last.h, list.y + list.h);
+    capture_list_frame(&mut view, &long);
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), 100);
+
+    capture_list_frame(
+        &mut view,
+        &build_list_frame(SCROLLED_ROWS, false, LAYOUT_SCROLL_Y),
+    );
+    solve_list_view(&mut view, rect);
+    capture_list_frame(&mut view, &long);
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), 0);
+}
+
+// Catches a focus that moves into a list scrolled away inside a page scrolled away and stays out of sight in either.
+#[test]
+fn the_focus_scrolls_a_list_and_its_page_until_the_element_is_in_sight() {
+    let mut view = View::from_page(HostPage::Home);
+    let mut elements = build_list_frame(SCROLLED_ROWS, true, LAYOUT_SCROLL_Y);
+    elements[2 + SCROLLED_ROWS] = UiElement {
+        id: LIST_BUTTON,
+        role: nak_abi::ROLE_BUTTON,
+        ..elements[2 + SCROLLED_ROWS]
+    };
+    capture_list_frame(&mut view, &elements);
+    let rect = ClipRect::from_viewport(0, 0, 800, 300);
+    solve_list_view(&mut view, rect);
+    view.show_keyboard_focus(LIST_BUTTON);
+    solve_list_view(&mut view, rect);
+    assert!(read_list_scroll(&view) > 0 && view.read_root_scroll() > 0);
+    let list = view.solver.get_node_rect(2);
+    let button = view.solver.get_node_rect(2 + SCROLLED_ROWS);
+    assert!(button.y >= list.y && button.y + button.h <= list.y + list.h);
+    assert!(button.y >= rect.min_y && button.y + button.h <= rect.max_y);
+    assert_eq!(view.input.key_scroll_id, Some(SCROLLED_LIST));
+}
+
+// Catches a wheel that a page with room or a list with room under the pointer hands to the guest, and a guest that loses the
+// wheel over a root with no `scroll_y`.
+#[test]
+fn the_guest_takes_the_wheel_only_where_no_container_around_the_pointer_scrolls() {
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let open = |root_flags: u32| {
+        let elements = build_list_frame(SCROLLED_ROWS, true, root_flags);
+        let mut view = open_image(build_static_frame_image(&elements, ""));
+        let context = FrameContext {
+            viewport_w: 800,
+            viewport_h: 600,
+            ..FrameContext::default()
+        };
+        view.render(context, &mut FrameTimings::default());
+        solve_list_view(&mut view, rect);
+        view
+    };
+    let [over_list, over_page] = [[100, 250], [100, 50]];
+    let scrolled = open(LAYOUT_SCROLL_Y);
+    assert!(!scrolled.passes_wheel_to_guest(over_list[0], over_list[1]));
+    assert!(!scrolled.passes_wheel_to_guest(over_page[0], over_page[1]));
+    let still = open(0);
+    assert!(!still.passes_wheel_to_guest(over_list[0], over_list[1]));
+    assert!(still.passes_wheel_to_guest(over_page[0], over_page[1]));
+}
+
+// Catches a kept solve that draws a list at the offset it had before a scroll of the list.
+#[test]
+fn every_kept_solve_of_a_scrolled_list_matches_a_full_solve() {
+    let elements = build_list_frame(SCROLLED_ROWS, true, LAYOUT_SCROLL_Y);
+    let mut view = open_image(build_static_frame_image(&elements, ""));
+    let mut fonts = HostFonts::with_empty_system();
+    let context = FrameContext {
+        viewport_w: CACHE_VIEW_W,
+        viewport_h: CACHE_VIEW_H,
+        ..FrameContext::default()
+    };
+    view.render(context, &mut FrameTimings::default());
+    let wide = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), CACHE_VIEW_H.into());
+    solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
+    view.input.scrolls.scroll_to(LIST_SCROLL_BAR, 100);
+    solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
+    assert_eq!(read_list_scroll(&view), 100);
+}
+
 fn open_showcase(name: &str) -> View {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
@@ -1290,7 +1452,9 @@ fn solve_and_compare(
 ) -> ComparedFrame {
     let key = SolveKey {
         view_rect,
-        scroll_y: view.input.scroll_y,
+        scroll_epoch: view.input.scrolls.epoch(),
+        active_bar: None,
+        chrome_scale_permille: DEFAULT_SCALE_PERMILLE,
         selection: view.input.selection,
         focused_field: view
             .input
@@ -1371,4 +1535,20 @@ fn find_text_selection(view: &View) -> TextSelection {
         },
         element_count: solver.elements().len(),
     }
+}
+
+fn capture_list_frame(view: &mut View, elements: &[UiElement]) {
+    TestArena::new()
+        .capture(&mut view.solver, elements, 0)
+        .unwrap();
+    view.has_unsolved_frame = true;
+}
+
+fn solve_list_view(view: &mut View, view_rect: ClipRect) {
+    let fonts = &mut HostFonts::with_empty_system();
+    view.solve(view_rect, -1, -1, fonts, &mut []);
+}
+
+fn read_list_scroll(view: &View) -> i32 {
+    view.input.scrolls.find_offset(SCROLLED_LIST)[VERTICAL]
 }

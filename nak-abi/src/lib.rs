@@ -380,7 +380,11 @@ pub const CONTAINER_WRAP_JUSTIFY: u32 = 8;
 pub const CONTAINER_WRAP_COLUMNS: u32 = 9;
 pub const MAIN_ALIGN_SHIFT: u32 = 4;
 pub const MAIN_ALIGN_MASK: u32 = 3 << MAIN_ALIGN_SHIFT;
+/// Scrolls the children of the container vertically inside its box, the root included, with the wheel, the keys, the
+/// overlay scrollbar and the focus. A container other than the root needs an `id` other than 0 and `DISABLED_ID` that no
+/// other scroll container of the frame has, and a leaf with it fails Pass 0.
 pub const LAYOUT_SCROLL_Y: u32 = 1 << 6;
+/// Fails Pass 0 until the Host scrolls the horizontal axis.
 pub const LAYOUT_SCROLL_X: u32 = 1 << 7;
 // @PERF The cross alignment shares its byte with the placement. Pass 0 checks one field with a highest value per byte
 // with one `vpmaxub`, and a second one per byte made Pass 0 of the dashboard 6 % slower. The cross alignment is that
@@ -442,8 +446,11 @@ pub const LEAF_IMAGE: u32 = 3;
 pub const LAYOUT_TEXT_WRAP: u32 = 1 << 26;
 pub const LAYOUT_NO_SELECT: u32 = 1 << 27;
 pub const LAYOUT_SHOW_ON_HOVER: u32 = 1 << 28;
-/// The two bits of `UiElement::layout_flags` no meaning holds yet, 0 in every element.
-pub const LAYOUT_RESERVED_BITS: u32 = 3 << 29;
+/// Leaves the overlay scrollbars of a scroll container undrawn, for a strip of tabs, a carousel or a scrollbar the guest
+/// draws. The container still scrolls with the wheel, the keys and the focus.
+pub const LAYOUT_HIDE_SCROLLBAR: u32 = 1 << 29;
+/// The bit of `UiElement::layout_flags` no meaning holds yet, 0 in every element.
+pub const LAYOUT_RESERVED_BITS: u32 = 1 << 30;
 /// Set by the Host on its copy of an element whose ext record holds a `Sizing` block. A guest frame with it fails Pass 0.
 pub const LAYOUT_HOST_SIZED: u32 = 1 << 31;
 /// The low 10 bits of `UiElement::font_size`, the size of the font in pixels from 1 to 1023.
@@ -1180,9 +1187,9 @@ impl SectionLayout {
 /// keys or text sent to the active View, hover changes when the last frame set `FRAME_OUTPUT_HOVER_WAKE`, watched box
 /// changes, scheduled `wake_at_us` deadlines, visibility changes, and `Environment` updates. When a View captures input,
 /// `render()` also runs on capture start/end, pointer moves, and wheel events (and outside capture, on wheel events over
-/// a non-scrollable page). Window resizes, page scrolling, and pointer moves outside capture skip guest execution,
-/// unless the root element sets a `WATCH` (which runs `render()` on resize). Guests emit their full UI each frame and
-/// leave layout sizing to the Host.
+/// an element with no overflowing scroll container around it). Window resizes, scrolling, and pointer moves outside
+/// capture skip guest execution, unless the root element sets a `WATCH` (which runs `render()` on resize). Guests emit
+/// their full UI each frame and leave layout sizing to the Host.
 ///
 /// The input region is the last `host_input_bytes` bytes of the Frame Arena, `input_base = frame_arena_offset +
 /// frame_arena_size - host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes
@@ -1338,12 +1345,14 @@ pub struct TextSplice {
 }
 
 /// The box inside the padding of an element with a `WATCH` after the last layout of the Host, in the logical pixels of the
-/// View where `PointerEvent::x_subpx / 16` lies, after the scroll of the page. Only the root scrolls, so every other element
-/// has `content_w, content_h` equal to `w, h` and a scroll of 0. `anchor_id`, `anchor_offset` and `rendered_h` are 0.
+/// View where `PointerEvent::x_subpx / 16` lies, after the scrolls of every scroll container around the element. A container
+/// with `LAYOUT_SCROLL_Y` has the height of its content in `content_h` and its scroll in `scroll_y`. Every other element has
+/// `content_h` equal to `h` and a `scroll_y` of 0, and every element has `content_w` equal to `w` and a `scroll_x` of 0.
+/// `anchor_id`, `anchor_offset` and `rendered_h` are 0.
 ///
 /// `w`, `h` and `content_w` are the largest logical sizes whose device pixels fit the box, so a child of that size never
 /// overflows it. `x`, `y` and the scrolls round up, and `content_h` is `h` plus the overflow of the content rounded up, so
-/// `scroll_y + h` reaches `content_h` at the end of the page. A box that fills the window sets `expand_w` and `expand_h`.
+/// `scroll_y + h` reaches `content_h` at the end of the content. A box that fills the window sets `expand_w` and `expand_h`.
 ///
 /// `dev_inner_w, dev_inner_h` are the device pixels of the box, the size of a `Ui::pixels` buffer drawn one pixel of the
 /// buffer per pixel of the screen.
@@ -1463,7 +1472,8 @@ pub struct PointerEvent {
 }
 
 /// The payload of `EVENT_WHEEL`, in sixteenths of the `WHEEL_UNIT_*` of `unit`. A positive `dy_subpx` scrolls down toward the end
-/// of a page and a positive `dx_subpx` scrolls right. It arrives under the capture and in a View whose page cannot scroll.
+/// of a page and a positive `dx_subpx` scrolls right. It arrives under the capture, and outside it over an element with no
+/// overflowing scroll container around it and no focused text area.
 #[rustfmt::skip]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -1760,6 +1770,7 @@ const _: () = {
         WATCH_MASK,
         LEAF_KIND_MASK,
         LAYOUT_TEXT_WRAP | LAYOUT_NO_SELECT | LAYOUT_SHOW_ON_HOVER,
+        LAYOUT_HIDE_SCROLLBAR,
         LAYOUT_RESERVED_BITS,
         LAYOUT_HOST_SIZED,
     ];

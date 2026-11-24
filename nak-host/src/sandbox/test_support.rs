@@ -256,7 +256,7 @@ pub(crate) fn build_field_steps_image(rows: [[u64; 3]; 2]) -> Vec<u8> {
 }
 
 /// A guest whose `render()` copies `elements` from `.data` into its frame and names its View `title`, with every text input of
-/// them on one empty buffer at the start of `.data`.
+/// them on one empty buffer at the start of `.data` and every other text the first `text_len` bytes of `title`.
 pub(crate) fn build_static_frame_image(elements: &[UiElement], title: &str) -> Vec<u8> {
     build_waking_frame_image(elements, title, 0)
 }
@@ -272,14 +272,23 @@ pub(crate) fn build_waking_frame_image(
         (wake_at_us as u32, wake_at),
         ((wake_at_us >> 32) as u32, wake_at + 4),
     ];
-    build_storing_frame_image(elements, title, &stores)
+    build_storing_frame_image(elements, title, "", &stores)
 }
 
 /// The guest of `build_static_frame_image` that also writes `scale_permille` over the scale in the `FrameContext` the Host
 /// wrote for it.
 pub(crate) fn build_rescaling_frame_image(elements: &[UiElement], scale_permille: u16) -> Vec<u8> {
     let scale_at = offset_of!(FrameContext, scale_permille) as i32;
-    build_storing_frame_image(elements, "", &[(scale_permille.into(), scale_at)])
+    build_storing_frame_image(elements, "", "", &[(scale_permille.into(), scale_at)])
+}
+
+/// The guest of `build_static_frame_image` whose text inputs hold `field_text`, at most 12 bytes.
+pub(crate) fn build_filled_field_image(
+    elements: &[UiElement],
+    title: &str,
+    field_text: &str,
+) -> Vec<u8> {
+    build_storing_frame_image(elements, title, field_text, &[])
 }
 
 pub(super) fn run_program(code: &[u32], fuel: u32) -> GuestRun {
@@ -417,8 +426,15 @@ fn assemble_counted_loop(iterations: u32) -> [u32; 4] {
 fn build_storing_frame_image(
     elements: &[UiElement],
     title: &str,
+    field_text: &str,
     stores: &[(u32, i32)],
 ) -> Vec<u8> {
+    let field_len = (field_text.len() as u32).to_le_bytes();
+    let field = [&field_len[..], field_text.as_bytes()].concat();
+    assert!(
+        field.len() <= STATIC_FIELD_BYTES,
+        "the field text fits its buffer"
+    );
     let words = size_of_val(elements) / 4;
     assert!(
         FRAME_ELEMENTS_OFFSET as usize + 4 * words <= 2048,
@@ -455,12 +471,17 @@ fn build_storing_frame_image(
     let data_size = (STATIC_FIELD_BYTES + words * 4 + title.len()) as u32;
     let header = test_header((assemble(0).len() * 4) as u32, 0, data_size);
     let layout = SectionLayout::from_header(&header).unwrap();
+    let title_at = layout.data_offset + (STATIC_FIELD_BYTES + 4 * words) as u32;
     let frame: Vec<UiElement> = elements
         .iter()
         .map(|&element| match element.layout_flags & LEAF_KIND_MASK {
             TEXT_INPUT_LEAF => UiElement {
                 text_offset: layout.data_offset,
                 text_len: (STATIC_FIELD_BYTES - 4) as u32,
+                ..element
+            },
+            _ if element.text_len > 0 => UiElement {
+                text_offset: title_at,
                 ..element
             },
             _ => element,
@@ -471,7 +492,8 @@ fn build_storing_frame_image(
         .flat_map(|word| word.to_le_bytes())
         .collect();
     let data = [
-        &[0u8; STATIC_FIELD_BYTES][..],
+        &field[..],
+        &vec![0u8; STATIC_FIELD_BYTES - field.len()],
         bytemuck::cast_slice(&frame),
         title.as_bytes(),
     ]

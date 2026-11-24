@@ -124,6 +124,7 @@ pub fn write_screenshot(
             } = slot;
             fonts.start_frame(frame, None);
             let pointer = NO_POINTER.into();
+            view.input.scrolls.draws_scrollbars = false;
             let solved = view.solve(page_rect, pointer, pointer, &mut fonts, primitives);
             let mut atlas = Atlas::new(atlas_dynamic, atlas_dynamic_base);
             view.place_images(&mut atlas, primitives);

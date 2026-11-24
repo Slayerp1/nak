@@ -7,38 +7,41 @@ use std::process;
 use std::rc::Rc;
 use std::thread;
 
-use super::ui::{
-    BAR_PADDING_X, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX, VIEW_BAR,
-};
+use super::ui::{BAR_PADDING_X, VIEW_BAR};
 use super::*;
 use crate::data_dir::tests::TempDir;
 use crate::fetch::{FetchedBody, LoadError, LoadTimings};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::HostEnvironment;
+use crate::layout::tests::{SCROLLED_LIST, build_list_frame};
 use crate::layout::{LayoutSolver, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width};
 use crate::measure::measure;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::test_support::{
-    TEST_KEY, build_field_steps_image, build_panic_image, build_static_frame_image,
-    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
-    counted_output_loop_image, signed_image, test_header,
+    TEST_KEY, build_field_steps_image, build_filled_field_image, build_panic_image,
+    build_static_frame_image, build_timed_redraw_image, build_waking_frame_image,
+    counted_loop_image, counted_output_loop_image, signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, to_logical_size};
-use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences};
+use crate::scroll::{
+    DEFAULT_WHEEL_LINES, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX,
+    ScrollPreferences, ScrollThumb, THUMB_HOT_EDGE, THUMB_HOT_FILL, THUMB_REST_EDGE,
+    THUMB_REST_FILL,
+};
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
 use crate::view::tests::SentEvent;
-use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, ScrollThumb, calculate_hot_frame_instructions};
+use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
 use nak_abi::{
     CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED,
     FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
     FRAME_OUTPUT_WANTS_CAPTURE, HID_KEY_A, HID_KEY_ARROW_UP, HID_KEY_ESCAPE, HID_KEY_SPACE,
-    HID_KEY_W, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_WIDTH_PERMILLE,
-    LEAF_KIND_MASK, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY,
-    POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement,
-    WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
+    HID_KEY_W, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_Y,
+    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE,
+    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY,
+    PRIM_KIND_PIXELS, UiElement, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
 };
 use nak_ui::{TAB_FONT_SIZE, Theme};
 use winit::event::MouseButton;
@@ -80,6 +83,13 @@ const SMOOTH_SCROLL: ScrollPreferences = ScrollPreferences {
     track_pages: false,
 };
 const GLIDE_FRAME: Duration = Duration::from_micros(16_667);
+const LIST_FIELD: u64 = id("list_field");
+const LIST_ROW: u64 = id("list_row");
+const LIST_BAR: Scrollbar = Scrollbar::vertical(SCROLLED_LIST);
+const LIST_ROWS: usize = 20;
+const LIST_ROW_H: u16 = 40;
+const LIST_TEXT: &str = "a row of the nested list";
+const FIELD_LINES: &str = "a\nb\nc\nd\ne\nf";
 const GLIDE_REFRESH_RATES: [u32; 3] = [60, 144, 240];
 const SMALL_GLYPH_PAGE_BYTES: u32 = 4096;
 const MEASURED_SHELL_FRAMES: u64 = 100;
@@ -136,7 +146,9 @@ fn a_frame_after_a_pause_asks_for_one_more_frame_only_while_the_performance_rows
 // Catches a cause out of its order of precedence, a resize or a scroll compared with a frame other than the one before, and a frame log that misses a frame or its guest render and scroll position.
 #[test]
 fn each_frame_takes_the_first_of_resize_input_guest_render_and_scroll_as_its_cause() {
-    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    let mut shell = Shell::new(View::from_page(HostPage::Licenses));
+    shell.render_opening_frame(1280, 800);
+    FrameBuffers::new().draw(&mut shell);
     shell.start_frame_log();
     let start = Instant::now();
     let frames = [
@@ -151,7 +163,7 @@ fn each_frame_takes_the_first_of_resize_input_guest_render_and_scroll_as_its_cau
     ];
     for (resizes, input, has_adopted_job, scroll_y) in frames {
         shell.has_adopted_job = has_adopted_job;
-        shell.get_view_mut(0).input.scroll_y = scroll_y;
+        shell.get_view_mut(0).scroll_root_to(scroll_y);
         shell.record_renderer_timings(0.0, 0.0, 0.0, 0.0, "Mailbox", resizes, 0, input, 0.0, start);
     }
     let log = shell.take_frame_log().expect("the log was started");
@@ -238,7 +250,7 @@ fn a_picture_past_a_full_dynamic_atlas_is_dropped_and_drawn_once_the_atlas_has_r
     for index in 0..2 {
         let view = shell.get_view_mut(index);
         let [picture, pane] = [find_picture_rect(view), view.get_solver().get_node_rect(0)];
-        view.scroll_by(pane.y + pane.h - picture.y - picture.h);
+        view.scroll_root_by(pane.y + pane.h - picture.y - picture.h);
     }
     let mut draw_pictures = |shell: &mut Shell| {
         let frame = buffers.draw(shell);
@@ -803,7 +815,7 @@ fn a_text_drag_into_the_bottom_belt_scrolls_to_the_end_and_selects_the_last_line
         shell.step_auto_scroll(at);
     }
     assert!(!shell.has_redraw_request());
-    assert_eq!(shell.get_view(0).input.scroll_y, 0);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
     release_left(&mut shell);
 
     move_to(&mut shell, rect.y + 4);
@@ -818,7 +830,7 @@ fn a_text_drag_into_the_bottom_belt_scrolls_to_the_end_and_selects_the_last_line
         buffers.draw(&mut shell);
     }
     let view = shell.get_view(0);
-    assert_eq!(view.input.scroll_y, view.calculate_max_scroll_y());
+    assert_eq!(view.read_root_scroll(), view.calculate_root_max_scroll());
     let copied = shell.collect_text_to_copy().unwrap();
     assert!(copied.trim_end().ends_with(&last_line), "{copied}");
 }
@@ -842,13 +854,13 @@ fn a_middle_press_scrolls_its_pane_past_the_dead_zone_until_the_next_press() {
         shell.step_auto_scroll(at);
         assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::SResize);
     }
-    let scroll_y = shell.get_view(0).input.scroll_y;
+    let scroll_y = shell.get_view(0).read_root_scroll();
     assert!(scroll_y > 0);
 
     press_left(&mut shell);
     at += MAX_AUTO_SCROLL_STEP;
     shell.step_auto_scroll(at);
-    assert_eq!(shell.get_view(0).input.scroll_y, scroll_y);
+    assert_eq!(shell.get_view(0).read_root_scroll(), scroll_y);
     assert!(shell.get_view(0).input.pending_click.is_none());
     assert!(shell.get_view(0).input.selection.is_none());
 
@@ -866,9 +878,10 @@ fn wheel_notches_glide_to_the_pixel_the_same_notches_reach_at_once_and_stop() {
     for hz in GLIDE_REFRESH_RATES {
         let frame = Duration::from_secs(1) / hz;
         let mut buffers = FrameBuffers::new();
-        let [mut gliding, mut stepped] = [0, 1].map(|_| open_scrolled_licenses(&mut buffers));
+        let [mut gliding, mut stepped] = [0, 1].map(|_| open_licenses_under_pointer(&mut buffers));
         gliding.settings.values.scroll = SMOOTH_SCROLL;
-        let notch_px = gliding.calculate_wheel_px(0, 1.0) as i32;
+        let notch_px =
+            gliding.calculate_wheel_px(0, gliding.get_view(0).find_root_bar().unwrap(), 1.0) as i32;
         let start = Instant::now();
         let notch_at = |ms: u64| start + Duration::from_millis(ms);
         for (ms, lines) in notches {
@@ -887,12 +900,12 @@ fn wheel_notches_glide_to_the_pixel_the_same_notches_reach_at_once_and_stop() {
             frames += 1;
             assert!(frames < 1000, "the glide never stops at {hz} Hz");
             if frames == 1 {
-                assert!(gliding.get_view(0).input.scroll_y < notch_px, "{hz} Hz");
+                assert!(gliding.get_view(0).read_root_scroll() < notch_px, "{hz} Hz");
             }
         }
         assert_eq!(
-            gliding.get_view(0).input.scroll_y,
-            stepped.get_view(0).input.scroll_y,
+            gliding.get_view(0).read_root_scroll(),
+            stepped.get_view(0).read_root_scroll(),
             "{hz} Hz"
         );
     }
@@ -902,17 +915,18 @@ fn wheel_notches_glide_to_the_pixel_the_same_notches_reach_at_once_and_stop() {
 #[test]
 fn a_notch_back_from_the_end_glides_one_whole_notch_from_any_distance() {
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_scrolled_licenses(&mut buffers);
+    let mut shell = open_licenses_under_pointer(&mut buffers);
     shell.settings.values.scroll = SMOOTH_SCROLL;
-    let max_scroll_y = shell.get_view(0).calculate_max_scroll_y();
-    let notch_px = shell.calculate_wheel_px(0, 1.0) as i32;
-    let read_scroll_y = |shell: &Shell| shell.get_view(0).input.scroll_y;
+    let max_scroll_y = shell.get_view(0).calculate_root_max_scroll();
+    let notch_px =
+        shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar().unwrap(), 1.0) as i32;
+    let read_scroll_y = |shell: &Shell| shell.get_view(0).read_root_scroll();
     let notch =
         |shell: &mut Shell, lines, at| shell.scroll(MouseScrollDelta::LineDelta(0.0, lines), at);
     for hz in GLIDE_REFRESH_RATES {
         let frame = Duration::from_secs(1) / hz;
         for offset in 1..=notch_px {
-            shell.get_view_mut(0).input.scroll_y = max_scroll_y - offset;
+            shell.get_view_mut(0).scroll_root_to(max_scroll_y - offset);
             let mut at = Instant::now();
             let mut frames = 0;
             let mut step = |shell: &mut Shell, at: &mut Instant| {
@@ -943,10 +957,11 @@ fn a_notch_back_from_the_end_glides_one_whole_notch_from_any_distance() {
 #[test]
 fn a_whole_line_delta_inside_the_swipe_window_scrolls_at_once_and_one_past_it_glides() {
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_scrolled_licenses(&mut buffers);
+    let mut shell = open_licenses_under_pointer(&mut buffers);
     shell.settings.values.scroll = SMOOTH_SCROLL;
-    let notch_px = shell.calculate_wheel_px(0, 1.0) as i32;
-    let read_scroll_y = |shell: &Shell| shell.get_view(0).input.scroll_y;
+    let notch_px =
+        shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar().unwrap(), 1.0) as i32;
+    let read_scroll_y = |shell: &Shell| shell.get_view(0).read_root_scroll();
     let at = Instant::now();
     for _ in 0..10 {
         shell.scroll(MouseScrollDelta::LineDelta(0.0, -0.01), at);
@@ -989,7 +1004,7 @@ fn a_notch_glides_a_focused_text_area_until_a_typed_character_moves_the_caret() 
     step_glide_frame(&mut shell, &mut buffers, &mut at, GLIDE_FRAME);
     assert!(read_scroll_y(&shell) < max_scroll_y);
     assert!(shell.has_active_glide());
-    assert_eq!(shell.get_view(0).input.scroll_y, 0);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
 
     shell.apply_ime(&Ime::Commit("x".to_owned()));
     assert!(!shell.has_active_glide());
@@ -1002,7 +1017,7 @@ fn a_notch_glides_a_focused_text_area_until_a_typed_character_moves_the_caret() 
 #[test]
 fn a_shift_press_below_the_thumb_steps_by_pages_until_the_thumb_covers_the_pointer() {
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_scrolled_licenses(&mut buffers);
+    let mut shell = open_licenses_under_pointer(&mut buffers);
     shell.settings.values.scroll = SMOOTH_SCROLL;
     let rect = shell.calculate_view_rects()[0];
     let pointer_y = rect.max_y - 40;
@@ -1010,17 +1025,14 @@ fn a_shift_press_below_the_thumb_steps_by_pages_until_the_thumb_covers_the_point
     shell.record_pointer(PhysicalPosition::new(band_x, f64::from(pointer_y)));
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
-    let page_px = view.calculate_page_step_px();
-    assert!(view.calculate_max_scroll_y() > page_px);
-    let read_destination = |shell: &Shell| {
-        let input = &shell.get_view(0).input;
-        input.glide.calculate_destination(input.scroll_y)
-    };
+    let page_px = view.calculate_root_page_step();
+    assert!(view.calculate_root_max_scroll() > page_px);
+    let read_destination = |shell: &Shell| shell.get_view(0).calculate_root_destination();
 
     shell.record_modifiers(ModifiersState::SHIFT);
     let pressed_at = Instant::now();
     shell.apply_mouse_button(MouseButton::Left, true, pressed_at, 1280, 800);
-    assert_eq!(shell.get_view(0).input.scroll_y, 0);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
     assert_eq!(read_destination(&shell), page_px);
     assert_eq!(
         shell.get_next_deadline(),
@@ -1052,7 +1064,7 @@ fn a_shift_press_below_the_thumb_steps_by_pages_until_the_thumb_covers_the_point
 #[test]
 fn with_track_pages_a_plain_press_steps_a_page_and_a_shift_press_jumps() {
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_scrolled_licenses(&mut buffers);
+    let mut shell = open_licenses_under_pointer(&mut buffers);
     shell.settings.values.scroll.track_pages = true;
     let rect = shell.calculate_view_rects()[0];
     let pointer_y = rect.max_y - 40;
@@ -1060,14 +1072,14 @@ fn with_track_pages_a_plain_press_steps_a_page_and_a_shift_press_jumps() {
     let band_x = f64::from(rect.max_x - i32::from(SCROLLBAR_BAND_PX / 2));
     shell.record_pointer(PhysicalPosition::new(band_x, f64::from(pointer_y)));
     buffers.draw(&mut shell);
-    let page_px = shell.get_view(0).calculate_page_step_px();
+    let page_px = shell.get_view(0).calculate_root_page_step();
 
     press_left(&mut shell);
     assert!(matches!(
         shell.mode,
         Mode::Dragging(Drag::ScrollbarTrack { .. })
     ));
-    assert_eq!(shell.get_view(0).input.scroll_y, page_px);
+    assert_eq!(shell.get_view(0).read_root_scroll(), page_px);
     release_left(&mut shell);
     buffers.draw(&mut shell);
     let thumb = read_scroll_thumb(&shell, 0);
@@ -1076,7 +1088,7 @@ fn with_track_pages_a_plain_press_steps_a_page_and_a_shift_press_jumps() {
     shell.record_modifiers(ModifiersState::SHIFT);
     press_left(&mut shell);
     assert!(matches!(shell.mode, Mode::Dragging(Drag::Scrollbar { .. })));
-    assert!(shell.get_view(0).input.scroll_y > page_px);
+    assert!(shell.get_view(0).read_root_scroll() > page_px);
 }
 
 #[test]
@@ -1235,7 +1247,7 @@ fn a_click_on_always_visible_moves_the_settings_view_below_its_bar_in_the_same_p
     let rect = (settings_page.get_solver()).get_node_rect(find_view_element(settings_page, always));
     shell
         .get_view_mut(0)
-        .scroll_by(pane.min_y + i32::from(pane.get_height()) / 2 - rect.y);
+        .scroll_root_by(pane.min_y + i32::from(pane.get_height()) / 2 - rect.y);
     buffers.draw(&mut shell);
 
     press_view_element(&mut shell, always);
@@ -1279,17 +1291,20 @@ fn page_keys_move_the_active_pane_and_leave_a_focused_field_alone() {
         assert!(!shell.apply_scroll_key(&Key::Named(key), at));
     }
     assert!(!shell.has_active_glide());
-    assert_eq!(shell.get_view(0).input.scroll_y, 0);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
 
-    let mut shell = open_scrolled_licenses(&mut buffers);
+    let mut shell = open_licenses_under_pointer(&mut buffers);
     shell.settings.values.scroll = SMOOTH_SCROLL;
     let view = shell.get_view(0);
-    let [page_px, max_scroll_y] = [view.calculate_page_step_px(), view.calculate_max_scroll_y()];
+    let [page_px, max_scroll_y] = [
+        view.calculate_root_page_step(),
+        view.calculate_root_max_scroll(),
+    ];
     let mut at = Instant::now();
     let mut press = |shell: &mut Shell, key| {
         assert!(shell.apply_scroll_key(&Key::Named(key), at));
         glide_to_rest(shell, &mut buffers, &mut at);
-        shell.get_view(0).input.scroll_y
+        shell.get_view(0).read_root_scroll()
     };
     assert_eq!(press(&mut shell, PageDown), page_px);
     assert_eq!(press(&mut shell, Space), (2 * page_px).min(max_scroll_y));
@@ -1301,18 +1316,19 @@ fn page_keys_move_the_active_pane_and_leave_a_focused_field_alone() {
 #[test]
 fn a_tab_switch_in_the_middle_of_a_glide_brings_the_page_to_its_destination() {
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_scrolled_licenses(&mut buffers);
+    let mut shell = open_licenses_under_pointer(&mut buffers);
     shell.settings.values.scroll = SMOOTH_SCROLL;
-    let notch_px = shell.calculate_wheel_px(0, 1.0) as i32;
+    let notch_px =
+        shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar().unwrap(), 1.0) as i32;
     let mut at = Instant::now();
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), at));
     step_glide_frame(&mut shell, &mut buffers, &mut at, GLIDE_FRAME);
     step_glide_frame(&mut shell, &mut buffers, &mut at, GLIDE_FRAME);
-    assert!((1..notch_px).contains(&shell.get_view(0).input.scroll_y));
+    assert!((1..notch_px).contains(&shell.get_view(0).read_root_scroll()));
     shell.apply_shell_action(NEW_TAB, 1280, 800);
     shell.apply_shell_action(item_id(TAB_ID_NAME, shell.tabs[0].serial), 1280, 800);
     assert!(!shell.has_active_glide());
-    assert_eq!(shell.get_view(0).input.scroll_y, notch_px);
+    assert_eq!(shell.get_view(0).read_root_scroll(), notch_px);
 }
 
 // Catches a drop inside the body that opens a new tab where the pane under the pointer shows the home page.
@@ -1834,9 +1850,9 @@ fn the_pane_the_divider_and_the_thumb_at_1250_lie_on_their_device_rects_and_a_pr
     assert!(shell.set_scale(1250));
     let mut buffers = FrameBuffers::new();
     buffers.draw_at(&mut shell, 1600, 1000);
-    shell.get_view_mut(1).scroll_by(-1_000_000);
-    let middle_y = shell.get_view(1).input.scroll_y / 2;
-    shell.get_view_mut(1).input.scroll_y = middle_y;
+    shell.get_view_mut(1).scroll_root_by(-1_000_000);
+    let middle_y = shell.get_view(1).read_root_scroll() / 2;
+    shell.get_view_mut(1).scroll_root_to(middle_y);
     buffers.draw_at(&mut shell, 1600, 1000);
 
     let solver = &shell.shell_solver;
@@ -1854,13 +1870,13 @@ fn the_pane_the_divider_and_the_thumb_at_1250_lie_on_their_device_rects_and_a_pr
     assert_eq!(to_clip(find_shell_rect(&shell, DIVIDER_X).unwrap()), band);
     let rect = shell.calculate_view_rects()[1];
     let thumb = read_scroll_thumb(&shell, 1);
-    let painted = solver.get_node_rect(find_index(item_id(SCROLLBAR_ID_NAME, 1)) + 2);
+    let painted = find_painted_thumb(&buffers, rect);
     assert_eq!(
-        [painted.y, painted.h],
+        [painted.pos[1], painted.size[1]].map(|px| px as i32),
         [rect.min_y + thumb.offset, thumb.length]
     );
 
-    let grab = [painted.x + painted.w / 2, painted.y + painted.h / 2].map(f64::from);
+    let grab = [0, 1].map(|axis| f64::from(painted.pos[axis] + painted.size[axis] / 2.0));
     shell.record_pointer(PhysicalPosition::new(grab[0], grab[1]));
     buffers.draw_at(&mut shell, 1600, 1000);
     press_left(&mut shell);
@@ -1868,7 +1884,7 @@ fn the_pane_the_divider_and_the_thumb_at_1250_lie_on_their_device_rects_and_a_pr
         shell.mode,
         Mode::Dragging(Drag::Scrollbar { view_index: 1, .. })
     ));
-    assert_eq!(shell.get_view(1).input.scroll_y, middle_y);
+    assert_eq!(shell.get_view(1).read_root_scroll(), middle_y);
 }
 
 // Catches a scale change that leaves the page, the address or the draft of a hidden tab in the device pixels of the old scale,
@@ -1890,22 +1906,21 @@ fn a_scale_change_keeps_every_scroll_in_place_ends_the_glides_and_reaches_the_vi
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
-    shell.get_view_mut(0).input.scroll_y = OFF_GRID_SCROLL_Y;
+    shell.get_view_mut(0).scroll_root_to(OFF_GRID_SCROLL_Y);
     buffers.draw(&mut shell);
     shell.get_address_edit_mut().unwrap().set_scroll([200, 0]);
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -3.0), Instant::now()));
-    let input = &shell.get_view(0).input;
-    let destination = input.glide.calculate_destination(input.scroll_y);
+    let destination = shell.get_view(0).calculate_root_destination();
     assert!(destination > OFF_GRID_SCROLL_Y);
 
     assert!(shell.set_scale(2000));
     assert!(!shell.has_active_glide());
-    assert_eq!(shell.get_view(0).input.scroll_y, 2 * destination);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 2 * destination);
     assert_eq!(read_scroll(shell.get_address_edit().unwrap()), [400, 0]);
     let draft = shell.tabs[0].address_draft.as_ref().unwrap();
     assert_eq!(read_scroll(draft), [600, 0]);
     buffers.draw_at(&mut shell, 2560, 1600);
-    assert_eq!(shell.get_view(0).input.scroll_y, 2 * destination);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 2 * destination);
     shell.apply_shell_action(NEW_VIEW, 2560, 1600);
     assert_eq!(shell.get_view(1).scale_permille(), 2000);
 }
@@ -1966,7 +1981,10 @@ fn the_bar_the_double_click_and_the_scroll_speeds_match_in_logical_pixels_at_100
         let middle_speed = shell.calculate_middle_scroll_speed(origin) / scale;
         shell.end_autoscroll();
         shell.input.mouse_y = (pane.max_y - to_device_px(10, scale_permille) as i32) as i16;
-        let edge_speed = shell.calculate_edge_scroll_speed(0) / scale;
+        let edge_speed = shell
+            .find_edge_scroll(0, 0)
+            .map_or(0.0, |velocity| velocity.speed)
+            / scale;
         (
             [reveals, holds, closes, keeps_autoscroll],
             middle_speed,
@@ -2003,18 +2021,18 @@ fn the_scale_the_window_has_changes_nothing_and_a_new_one_ends_the_thumb_drag_an
     assert!(shell.set_scale(1250));
     assert!(matches!(shell.mode, Mode::Idle));
     assert!(shell.clicks.is_none() && shell.input.pending_shell_change);
-    let scroll_y = shell.get_view(0).input.scroll_y;
+    let scroll_y = shell.get_view(0).read_root_scroll();
     let dragged_y = grab_y + f64::from(THUMB_DRAG_PX);
     shell.record_pointer(PhysicalPosition::new(band_x, dragged_y));
-    assert_eq!(shell.get_view(0).input.scroll_y, scroll_y);
+    assert_eq!(shell.get_view(0).read_root_scroll(), scroll_y);
 
     shell.set_scale(DEFAULT_SCALE_PERMILLE);
-    shell.get_view_mut(0).input.scroll_y = 999;
+    shell.get_view_mut(0).scroll_root_to(999);
     for _ in 0..20 {
         shell.set_scale(1750);
         shell.set_scale(DEFAULT_SCALE_PERMILLE);
     }
-    assert!(shell.get_view(0).input.scroll_y.abs_diff(999) <= 1);
+    assert!(shell.get_view(0).read_root_scroll().abs_diff(999) <= 1);
 }
 
 // Catches a text area dragged past its edge that scrolls faster in logical pixels at 2000, which a speed converted with the
@@ -3277,7 +3295,7 @@ fn a_pane_whose_job_misses_the_deadline_draws_its_last_frame_at_the_new_scroll()
         (&mut reference, &mut reference_buffers),
     ]
     .map(|(shell, buffers)| {
-        shell.get_view_mut(0).scroll_by(-200);
+        shell.get_view_mut(0).scroll_root_by(-200);
         let frame = buffers.draw(shell);
         buffers.primitives[..frame.primitive_count].to_vec()
     });
@@ -3931,7 +3949,7 @@ fn a_wheel_reaches_the_guest_only_over_a_page_that_cannot_scroll() {
     let mut buffers = FrameBuffers::new();
     let mut shell = open_workspace_guest(&files, "keys");
     buffers.draw(&mut shell);
-    assert_eq!(shell.get_view(0).calculate_max_scroll_y(), 0);
+    assert_eq!(shell.get_view(0).calculate_root_max_scroll(), 0);
     shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now()));
     buffers.draw(&mut shell);
@@ -3944,7 +3962,7 @@ fn a_wheel_reaches_the_guest_only_over_a_page_that_cannot_scroll() {
     let mut shell = open_workspace_guest(&files, "showcase");
     buffers.draw(&mut shell);
     shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
-    assert!(shell.get_view(0).calculate_max_scroll_y() > 0);
+    assert!(shell.get_view(0).calculate_root_max_scroll() > 0);
     shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now());
     assert!(!shell.get_view(0).input.queue.has_waking_events());
 }
@@ -3957,7 +3975,7 @@ fn a_wheel_near_the_top_edge_of_a_focused_text_area_stays_out_of_the_guest() {
     let mut buffers = FrameBuffers::new();
     let mut shell = open_workspace_guest(&files, "form");
     buffers.draw(&mut shell);
-    assert_eq!(shell.get_view(0).calculate_max_scroll_y(), 0);
+    assert_eq!(shell.get_view(0).calculate_root_max_scroll(), 0);
     click_view_element(&mut shell, &mut buffers, MESSAGE);
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
@@ -4127,13 +4145,13 @@ fn tab_walks_the_controls_of_a_guest_and_enter_or_space_presses_the_one_with_foc
     assert_eq!(Some(first), solver.find_next_focus(0, false));
     assert!(shell.get_view(0).input.field_edit.is_none());
 
-    let max_scroll_y = shell.get_view(0).calculate_max_scroll_y();
+    let max_scroll_y = shell.get_view(0).calculate_root_max_scroll();
     assert!(max_scroll_y > 0);
     shell.get_view_mut(0).set_keyboard_focus(0);
-    shell.get_view_mut(0).input.scroll_y = max_scroll_y;
+    shell.get_view_mut(0).scroll_root_to(max_scroll_y);
     buffers.draw(&mut shell);
     assert!(shell.move_keyboard_focus(false));
-    assert!(shell.get_view(0).input.scroll_y < max_scroll_y);
+    assert!(shell.get_view(0).read_root_scroll() < max_scroll_y);
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
     let index = view.get_solver().find_focusable_index(first).unwrap();
@@ -4360,7 +4378,7 @@ fn a_hover_that_a_scroll_brings_to_a_view_past_the_deadline_leaves_with_no_wait(
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
-    assert!(view.calculate_max_scroll_y() >= HOVER_SCROLL_PX);
+    assert!(view.calculate_root_max_scroll() >= HOVER_SCROLL_PX);
     let ([x, y], _) = find_point_a_scroll_moves_onto_another_element(view);
     shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(&mut shell);
@@ -4373,7 +4391,7 @@ fn a_hover_that_a_scroll_brings_to_a_view_past_the_deadline_leaves_with_no_wait(
     assert!(shell.get_view(0).renders_past_deadline());
     let view = shell.get_view_mut(0);
     view.raise_hover_wake();
-    assert!(view.scroll_by(-HOVER_SCROLL_PX));
+    assert!(view.scroll_root_by(-HOVER_SCROLL_PX));
     buffers.draw(&mut shell);
     assert!(shell.get_view(0).is_in_flight());
 }
@@ -4387,8 +4405,8 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     buffers.draw(&mut shell);
     let view = shell.get_view_mut(0);
     let [picture, pane] = [find_picture_rect(view), view.get_solver().get_node_rect(0)];
-    view.scroll_by(pane.y - picture.y);
-    assert!(view.scroll_by(HOVER_SCROLL_PX));
+    view.scroll_root_by(pane.y - picture.y);
+    assert!(view.scroll_root_by(HOVER_SCROLL_PX));
     buffers.draw(&mut shell);
     let ([x, y], below) = find_point_a_scroll_moves_onto_another_element(shell.get_view(0));
     shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
@@ -4396,7 +4414,7 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     buffers.draw(&mut shell);
     let view = shell.get_view_mut(0);
     view.raise_hover_wake();
-    assert!(view.scroll_by(-HOVER_SCROLL_PX));
+    assert!(view.scroll_root_by(-HOVER_SCROLL_PX));
     let frame = buffers.draw(&mut shell);
     let drawn = &buffers.primitives[..frame.primitive_count];
     let picture = find_picture_rect(shell.get_view(0));
@@ -4708,16 +4726,15 @@ fn dragging_the_scroll_thumb_scrolls_its_pane_a_press_below_it_centers_it_and_th
     home.render_opening_frame(1280, 800);
     buffers.draw(&mut home);
     let home_rect = home.calculate_view_rects()[0];
-    let home_hot = home
-        .shell_solver
-        .hit_test(home_rect.max_x - 2, home_rect.min_y + 200);
-    assert_eq!(home.find_view_index(SCROLLBAR_ID_NAME, home_hot), None);
+    let home_band = [home_rect.max_x - 2, home_rect.min_y + 200].map(f64::from);
+    home.record_pointer(PhysicalPosition::new(home_band[0], home_band[1]));
+    assert_eq!(home.find_pointer_bar(home.find_shell_hot_id()), None);
 
     let mut shell = open_licenses_panes(0);
     buffers.draw(&mut shell);
-    shell.get_view_mut(0).scroll_by(-1_000_000);
-    let range = shell.get_view(0).input.scroll_y;
-    shell.get_view_mut(0).input.scroll_y = OFF_GRID_SCROLL_Y;
+    shell.get_view_mut(0).scroll_root_by(-1_000_000);
+    let range = shell.get_view(0).read_root_scroll();
+    shell.get_view_mut(0).scroll_root_to(OFF_GRID_SCROLL_Y);
     buffers.draw(&mut shell);
     let rect = shell.calculate_view_rects()[0];
     let band_x = f64::from(rect.max_x - i32::from(SCROLLBAR_BAND_PX / 2));
@@ -4727,21 +4744,21 @@ fn dragging_the_scroll_thumb_scrolls_its_pane_a_press_below_it_centers_it_and_th
     shell.record_pointer(PhysicalPosition::new(band_x, grab_y));
     buffers.draw(&mut shell);
     press_left(&mut shell);
-    assert_eq!(shell.get_view(0).input.scroll_y, OFF_GRID_SCROLL_Y);
+    assert_eq!(shell.get_view(0).read_root_scroll(), OFF_GRID_SCROLL_Y);
     shell.record_pointer(PhysicalPosition::new(band_x - 1.0, grab_y));
-    assert_eq!(shell.get_view(0).input.scroll_y, OFF_GRID_SCROLL_Y);
+    assert_eq!(shell.get_view(0).read_root_scroll(), OFF_GRID_SCROLL_Y);
     let off_band_x = band_x - f64::from(THUMB_DRAG_PX);
     let dragged_y = grab_y + f64::from(THUMB_DRAG_PX);
     assert!(shell.record_pointer(PhysicalPosition::new(off_band_x, dragged_y)));
     assert_eq!(
-        shell.get_view(0).input.scroll_y,
+        shell.get_view(0).read_root_scroll(),
         OFF_GRID_SCROLL_Y + THUMB_DRAG_PX * range / track
     );
     buffers.draw(&mut shell);
     assert_eq!(shell.pointer_view, None);
     assert!(release_left(&mut shell));
 
-    shell.get_view_mut(0).input.scroll_y = 0;
+    shell.get_view_mut(0).scroll_root_to(0);
     buffers.draw(&mut shell);
     let press_y = rect.min_y + i32::from(rect.get_height()) / 2;
     shell.record_pointer(PhysicalPosition::new(band_x, f64::from(press_y)));
@@ -4755,9 +4772,9 @@ fn dragging_the_scroll_thumb_scrolls_its_pane_a_press_below_it_centers_it_and_th
     );
     assert!(release_left(&mut shell));
 
-    let scroll_y = shell.get_view(0).input.scroll_y;
+    let scroll_y = shell.get_view(0).read_root_scroll();
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now()));
-    assert!(shell.get_view(0).input.scroll_y > scroll_y);
+    assert!(shell.get_view(0).read_root_scroll() > scroll_y);
 }
 
 #[test]
@@ -4783,8 +4800,8 @@ fn the_divider_wins_where_it_meets_a_scrollbar_and_each_scrollbar_scrolls_its_ow
         band_x,
         f64::from(grab_y + THUMB_DRAG_PX),
     ));
-    assert!(shell.get_view(0).input.scroll_y > 0);
-    assert_eq!(shell.get_view(1).input.scroll_y, 0);
+    assert!(shell.get_view(0).read_root_scroll() > 0);
+    assert_eq!(shell.get_view(1).read_root_scroll(), 0);
 }
 
 #[test]
@@ -4797,14 +4814,9 @@ fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() 
             .unwrap();
         elements[band + 1].bg_color
     };
-    let read_thumb_width = |shell: &Shell, index: usize| {
-        let band_id = item_id(SCROLLBAR_ID_NAME, index as u32);
-        let elements = shell.shell_solver.elements();
-        let band = elements
-            .iter()
-            .position(|element| element.id == band_id)
-            .unwrap();
-        elements[band + 2].width
+    let read_thumb_width = |shell: &Shell, buffers: &FrameBuffers, index: usize| {
+        let rect = shell.calculate_view_rects()[index];
+        find_painted_thumb(buffers, rect).size[0] as u16
     };
     let mut buffers = FrameBuffers::new();
     let mut shell = open_licenses_panes(1);
@@ -4820,7 +4832,10 @@ fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() 
     buffers.draw(&mut shell);
     assert_eq!(shell.shell_hot_id, DIVIDER_X);
     assert_eq!(read_divider_color(&shell), Theme::MOCHA.border);
-    assert_eq!(read_thumb_width(&shell, 0), SCROLLBAR_HOT_THUMB_PX);
+    assert_eq!(
+        read_thumb_width(&shell, &buffers, 0),
+        SCROLLBAR_HOT_THUMB_PX
+    );
     assert!(release_left(&mut shell));
 
     shell.record_pointer(PhysicalPosition::new(f64::from(left.max_x), grab_y));
@@ -4829,9 +4844,8 @@ fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() 
     shell.record_pointer(PhysicalPosition::new(DIVIDER_PAST_EDGE_X, grab_y));
     buffers.draw(&mut shell);
     buffers.draw(&mut shell);
-    let hot_view = shell.find_view_index(SCROLLBAR_ID_NAME, shell.shell_hot_id);
-    assert_eq!(hot_view, Some(1));
-    assert_eq!(read_thumb_width(&shell, 1), SCROLLBAR_THUMB_PX);
+    assert_eq!(shell.find_view_under_pointer(), Some(1));
+    assert_eq!(read_thumb_width(&shell, &buffers, 1), SCROLLBAR_THUMB_PX);
 }
 
 // Catches a cross that loses the hit test to a band, a cross that highlights one line, a drag that moves one cut, and a clamped axis that stops the other.
@@ -4957,10 +4971,10 @@ fn a_zoom_step_scales_its_pane_alone_and_keeps_the_top_of_the_page_in_place() {
     buffers.draw(&mut shell);
     let bar = find_shell_rect(&shell, id("bar")).unwrap();
     let body_top = shell.body_rect.min_y;
-    shell.get_view_mut(0).input.scroll_y = OFF_GRID_SCROLL_Y;
+    shell.get_view_mut(0).scroll_root_to(OFF_GRID_SCROLL_Y);
     assert!(shell.zoom_view(0, 175));
     let is_on_top = |shell: &Shell| {
-        let scroll_y = f64::from(shell.get_view(0).input.scroll_y);
+        let scroll_y = f64::from(shell.get_view(0).read_root_scroll());
         (scroll_y - f64::from(OFF_GRID_SCROLL_Y) * 1.75).abs() <= 1.0
     };
     assert!(is_on_top(&shell));
@@ -4973,12 +4987,12 @@ fn a_zoom_step_scales_its_pane_alone_and_keeps_the_top_of_the_page_in_place() {
     assert_eq!([bar_now.y, bar_now.h], [bar.y, bar.h]);
     assert_eq!(shell.body_rect.min_y, body_top);
 
-    shell.get_view_mut(0).input.scroll_y = 999;
+    shell.get_view_mut(0).scroll_root_to(999);
     for _ in 0..20 {
         shell.zoom_view(0, DEFAULT_ZOOM_PCT);
         shell.zoom_view(0, 175);
     }
-    assert!(shell.get_view(0).input.scroll_y.abs_diff(999) <= 1);
+    assert!(shell.get_view(0).read_root_scroll().abs_diff(999) <= 1);
 
     shell.record_pointer(PhysicalPosition::new(300.0, 400.0));
     buffers.draw(&mut shell);
@@ -5110,7 +5124,7 @@ fn ctrl_with_the_zoom_keys_steps_the_active_pane_and_ctrl_with_the_wheel_the_pan
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0), now));
     let zooms = [0, 1].map(|index| shell.get_view(index).zoom_pct());
     assert_eq!(zooms, [Some(110), None]);
-    assert_eq!(shell.get_view(0).input.scroll_y, 0);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
     let fraction = MouseScrollDelta::LineDelta(0.0, 0.4);
     assert!(!shell.scroll(fraction, now));
     assert!(!shell.scroll(fraction, now));
@@ -5121,7 +5135,7 @@ fn ctrl_with_the_zoom_keys_steps_the_active_pane_and_ctrl_with_the_wheel_the_pan
     shell.record_modifiers(ModifiersState::CONTROL);
     assert!(!shell.scroll(fraction, now));
     assert_eq!(shell.get_view(0).zoom_pct(), Some(125));
-    assert_eq!(shell.get_view(0).input.scroll_y, 0);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
 }
 
 // Catches a Ctrl wheel that zooms while the setting is off, and zoom keys that the setting turns off.
@@ -5134,7 +5148,7 @@ fn with_the_wheel_zoom_off_ctrl_with_the_wheel_scrolls_and_the_keys_still_zoom()
     buffers.draw(&mut shell);
     shell.record_modifiers(ModifiersState::CONTROL);
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now()));
-    assert!(shell.get_view(0).input.scroll_y > 0);
+    assert!(shell.get_view(0).read_root_scroll() > 0);
     assert_eq!(shell.get_view(0).zoom_pct(), None);
     assert!(shell.apply_shell_action(ZOOM_IN, 1280, 800));
     assert_eq!(shell.get_view(0).zoom_pct(), Some(110));
@@ -5290,9 +5304,9 @@ fn the_wheel_the_arrows_and_the_autoscroll_move_the_page_alike_at_every_interfac
         shell.rebuild_from_settings();
         let mut buffers = FrameBuffers::new();
         buffers.draw(&mut shell);
-        let notch_px = shell.calculate_wheel_px(0, 1.0);
+        let notch_px = shell.calculate_wheel_px(0, shell.get_view(0).find_root_bar().unwrap(), 1.0);
         assert!(shell.apply_scroll_key(&Key::Named(ArrowDown), Instant::now()));
-        let arrow_px = shell.get_view(0).input.scroll_y;
+        let arrow_px = shell.get_view(0).read_root_scroll();
         let origin = [640, 400];
         let past_deadzone = 400 + shell.to_device(AUTOSCROLL_DEADZONE_PX) + 40;
         shell.input.mouse_y = past_deadzone as i16;
@@ -5302,7 +5316,9 @@ fn the_wheel_the_arrows_and_the_autoscroll_move_the_page_alike_at_every_interfac
             notch_px,
             arrow_px,
             autoscroll_speed,
-            edge_scroll_speed: shell.calculate_edge_scroll_speed(0),
+            edge_scroll_speed: shell
+                .find_edge_scroll(0, 0)
+                .map_or(0.0, |velocity| velocity.speed),
         }
     };
     let at_100 = read_moves(100);
@@ -5316,27 +5332,520 @@ fn the_wheel_the_arrows_and_the_autoscroll_move_the_page_alike_at_every_interfac
 #[test]
 fn the_thumb_keeps_its_least_length_at_every_zoom_of_its_view() {
     let files = GuestFiles::write("zoom_thumb", 1);
-    let tall = UiElement {
+    let root = UiElement {
         parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
+        ..UiElement::default()
+    };
+    let tall = UiElement {
+        parent_idx: 0,
         height: 60_000,
         ..UiElement::default()
     };
-    fs::write(&files.paths[0], build_static_frame_image(&[tall], "")).unwrap();
+    fs::write(&files.paths[0], build_static_frame_image(&[root, tall], "")).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
     shell.render_opening_frame(1280, 800);
     let mut buffers = FrameBuffers::new();
     let mut read_thumb_h = |shell: &mut Shell| {
         buffers.draw(shell);
-        let solver = &shell.shell_solver;
-        let band = (solver.elements().iter())
-            .position(|element| element.id == item_id(SCROLLBAR_ID_NAME, 0))
-            .unwrap();
-        solver.get_node_rect(band + 2).h
+        let rect = shell.calculate_view_rects()[0];
+        find_painted_thumb(&buffers, rect).size[1]
     };
     let at_100 = read_thumb_h(&mut shell);
     assert!(shell.zoom_view(0, 50));
     assert_eq!(shell.get_view(0).scale_permille(), 500);
     assert_eq!(read_thumb_h(&mut shell), at_100);
+}
+
+// Catches a wheel that leaves a list under the pointer for the page, an end of the list that moves the page inside the
+// same gesture, a latch that never runs out, and a latch that holds a list the pointer left.
+#[test]
+fn a_wheel_over_a_list_scrolls_it_and_its_end_holds_the_page_until_the_latch_runs_out() {
+    let files = GuestFiles::write("list_latch", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let notch = MouseScrollDelta::LineDelta(0.0, -1.0);
+    assert!(shell.scroll(notch, at(0)));
+    assert!(read_list_offset(&shell) > 0);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+    scroll_list_to(&mut shell, &mut buffers, i32::MAX);
+    assert!(!shell.scroll(notch, at(100)));
+    assert!(!shell.scroll(notch, at(240)));
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+    assert!(shell.scroll(notch, at(391)));
+    assert!(shell.get_view(0).read_root_scroll() > 0);
+
+    shell.get_view_mut(0).scroll_root_to(0);
+    scroll_list_to(&mut shell, &mut buffers, 0);
+    assert!(shell.scroll(notch, at(1000)));
+    scroll_list_to(&mut shell, &mut buffers, i32::MAX);
+    assert!(!shell.scroll(notch, at(1100)));
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y - 50);
+    assert!(shell.scroll(notch, at(1200)));
+    assert!(shell.get_view(0).read_root_scroll() > 0);
+}
+
+// Catches a list that takes the wheel ahead of the text area with focus under the pointer inside it.
+#[test]
+fn a_focused_text_area_inside_a_list_takes_the_wheel_first() {
+    let files = GuestFiles::write("list_text_area", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_focused_text_area(&files, &mut buffers);
+    scroll_list_to(&mut shell, &mut buffers, 4);
+    let field_scroll = |shell: &Shell| read_field_edit(shell).to_focused_field(LIST_FIELD).scroll_y;
+    let scrolled = field_scroll(&shell);
+    assert!(scrolled > 0);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0), Instant::now()));
+    assert!(field_scroll(&shell) < scrolled);
+    assert_eq!(read_list_offset(&shell), 4);
+}
+
+// Catches a page step of the wheel taken from the first target, which leaves a focused text area with no step at all and
+// moves the page by the box of a list at its end.
+#[test]
+fn a_page_step_of_the_wheel_moves_each_target_by_seven_eighths_of_its_own_box() {
+    let files = GuestFiles::write("list_page_step", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_focused_text_area(&files, &mut buffers);
+    shell.settings.values.scroll.wheel_step = WheelStep::Page;
+    let field_scroll = |shell: &Shell| read_field_edit(shell).to_focused_field(LIST_FIELD).scroll_y;
+    let scrolled = field_scroll(&shell);
+    let field_step = shell.get_view(0).get_solver().get_node_rect(3).h * 7 / 8;
+    assert!(scrolled >= field_step && field_step > 0);
+    let start = Instant::now();
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0), start));
+    assert_eq!(scrolled - field_scroll(&shell), field_step);
+
+    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    shell.settings.values.scroll.wheel_step = WheelStep::Page;
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    scroll_list_to(&mut shell, &mut buffers, i32::MAX);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), start));
+    let page_step = shell.get_view(0).get_solver().get_node_rect(0).h * 7 / 8;
+    assert_eq!(shell.get_view(0).read_root_scroll(), page_step);
+}
+
+// Catches a glide of a list or of the page that loses or adds pixels against the same notches with no glide, at three
+// refresh rates.
+#[test]
+fn notches_on_a_list_and_on_the_page_glide_to_the_pixel_the_same_notches_reach_at_once() {
+    let files = GuestFiles::write("list_glide", 1);
+    for hz in GLIDE_REFRESH_RATES {
+        let frame = Duration::from_secs(1) / hz;
+        let mut buffers = FrameBuffers::new();
+        let elements = build_list_page(LAYOUT_SCROLL_Y);
+        let [mut gliding, mut stepped] =
+            [0, 1].map(|_| open_list_page(&files, &elements, &mut buffers));
+        gliding.settings.values.scroll = SMOOTH_SCROLL;
+        let list = find_list_rect(&gliding);
+        let mut at = Instant::now();
+        for [x, y] in [[list.x + 100, list.y + 150], [list.x + 100, list.y - 50]] {
+            for shell in [&mut gliding, &mut stepped] {
+                move_pointer(shell, &mut buffers, x, y);
+            }
+            for lines in [-1.0, -1.0, 1.0] {
+                at += Duration::from_millis(400);
+                let notch = MouseScrollDelta::LineDelta(0.0, lines);
+                stepped.scroll(notch, at);
+                assert!(gliding.scroll(notch, at), "{hz} Hz");
+                let mut frames = 0;
+                while gliding.has_active_glide() {
+                    frames += 1;
+                    assert!(frames < 1000, "the glide never stops at {hz} Hz");
+                    step_glide_frame(&mut gliding, &mut buffers, &mut at, frame);
+                }
+            }
+        }
+        let read = |shell: &Shell| {
+            [
+                read_list_offset(shell),
+                shell.get_view(0).read_root_scroll(),
+            ]
+        };
+        assert!(read(&stepped).iter().all(|&offset| offset > 0), "{hz} Hz");
+        assert_eq!(read(&gliding), read(&stepped), "{hz} Hz");
+    }
+}
+
+// Catches a thumb of a list that drags the page, a press on its track that jumps the page, and page steps with Shift that
+// step another container or ignore the deadlines of the track.
+#[test]
+fn the_thumb_and_the_track_of_a_list_drag_jump_and_step_the_list() {
+    let files = GuestFiles::write("list_thumb", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    let list = find_list_rect(&shell);
+    let band_x = list.x + list.w - i32::from(SCROLLBAR_BAND_PX / 2);
+    let thumb = shell.get_view(0).calculate_scroll_thumb(LIST_BAR).unwrap();
+    move_pointer(&mut shell, &mut buffers, band_x, list.y + thumb.length / 2);
+    assert_eq!(shell.find_pointer_bar(0), Some(LIST_BAR));
+    press_left(&mut shell);
+    move_pointer(
+        &mut shell,
+        &mut buffers,
+        band_x,
+        list.y + thumb.length / 2 + THUMB_DRAG_PX,
+    );
+    let max = shell.get_view(0).calculate_max_scroll(LIST_BAR);
+    let track = list.h - thumb.length;
+    assert_eq!(read_list_offset(&shell), THUMB_DRAG_PX * max / track);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+    assert!(release_left(&mut shell));
+
+    scroll_list_to(&mut shell, &mut buffers, 0);
+    let press_y = list.y + list.h * 2 / 3;
+    move_pointer(&mut shell, &mut buffers, band_x, press_y);
+    press_left(&mut shell);
+    let centered = shell.get_view(0).calculate_scroll_thumb(LIST_BAR).unwrap();
+    assert!((list.y + centered.offset + centered.length / 2 - press_y).abs() <= 1);
+    assert!(release_left(&mut shell));
+
+    scroll_list_to(&mut shell, &mut buffers, 0);
+    move_pointer(&mut shell, &mut buffers, band_x, list.y + list.h - 5);
+    shell.record_modifiers(ModifiersState::SHIFT);
+    let pressed_at = Instant::now();
+    shell.apply_mouse_button(MouseButton::Left, true, pressed_at, 1280, 800);
+    let page_px = shell.get_view(0).calculate_page_step_px(LIST_BAR);
+    assert_eq!(read_list_offset(&shell), page_px);
+    assert_eq!(
+        shell.get_next_deadline(),
+        Some(pressed_at + TRACK_REPEAT_DELAY)
+    );
+    assert!(!shell.advance_scrollbar_track(pressed_at + TRACK_REPEAT_DELAY / 2));
+    assert!(shell.advance_scrollbar_track(pressed_at + TRACK_REPEAT_DELAY));
+    assert_eq!(read_list_offset(&shell), (2 * page_px).min(max));
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+    release_left(&mut shell);
+    shell.record_modifiers(ModifiersState::empty());
+}
+
+// Catches a band of a list that wins where it lies under the band of the page, which the page paints over it.
+#[test]
+fn where_the_band_of_a_list_meets_the_band_of_the_page_the_page_wins() {
+    let files = GuestFiles::write("list_bands", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut elements = build_list_page(LAYOUT_SCROLL_Y);
+    elements[2].layout_flags |= LAYOUT_EXPAND_W;
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    let rect = shell.calculate_view_rects()[0];
+    assert_eq!(list.x + list.w, rect.max_x);
+    move_pointer(
+        &mut shell,
+        &mut buffers,
+        rect.max_x - 3,
+        list.y + list.h / 2,
+    );
+    let root = shell.get_view(0).find_root_bar();
+    assert_eq!(shell.find_pointer_bar(0), root);
+}
+
+// Catches a band that keeps the thumb thin under the pointer, and a page that keeps the hover of the element under the band.
+#[test]
+fn the_pointer_on_the_band_of_a_list_widens_its_thumb_and_takes_the_hover_from_the_page() {
+    let files = GuestFiles::write("list_hover", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut elements = build_list_page(LAYOUT_SCROLL_Y);
+    elements[3].id = LIST_ROW;
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + list.w - 20, list.y + 10);
+    assert_eq!(shell.get_view(0).get_solved_hot_index(), Some(3));
+    let thin = find_painted_thumb(
+        &buffers,
+        ClipRect::from_viewport(list.x, list.y, list.w, list.h),
+    );
+    assert_eq!(thin.size[0] as u16, SCROLLBAR_THUMB_PX);
+    assert!(shell.record_pointer(PhysicalPosition::new(
+        f64::from(list.x + list.w - 3),
+        f64::from(list.y + 10)
+    )));
+    buffers.draw(&mut shell);
+    let wide = find_painted_thumb(
+        &buffers,
+        ClipRect::from_viewport(list.x, list.y, list.w, list.h),
+    );
+    assert_eq!(wide.size[0] as u16, SCROLLBAR_HOT_THUMB_PX);
+    assert_eq!(shell.get_view(0).get_solved_hot_index(), None);
+    assert_eq!(
+        shell.find_view_hover_ids(0, shell.pointer_view == Some(0)),
+        [0; FRAME_HOVER_IDS]
+    );
+}
+
+// Catches keys that scroll the page after a press in a list, a list at its end that holds the keys, and `Home` and `End`
+// that go to the page.
+#[test]
+fn after_a_press_in_a_list_the_keys_scroll_the_list_and_at_its_end_the_page() {
+    let files = GuestFiles::write("list_keys", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    let list = find_list_rect(&shell);
+    click_at(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    let now = Instant::now();
+    assert!(shell.apply_scroll_key(&Key::Named(NamedKey::PageDown), now));
+    let page_px = shell.get_view(0).calculate_page_step_px(LIST_BAR);
+    assert_eq!(read_list_offset(&shell), page_px);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+    assert!(shell.apply_scroll_key(&Key::Named(NamedKey::End), now));
+    let max = shell.get_view(0).calculate_max_scroll(LIST_BAR);
+    assert_eq!(read_list_offset(&shell), max);
+    assert!(shell.apply_scroll_key(&Key::Named(NamedKey::PageDown), now));
+    assert_eq!(read_list_offset(&shell), max);
+    assert!(shell.get_view(0).read_root_scroll() > 0);
+    assert!(shell.apply_scroll_key(&Key::Named(NamedKey::Home), now));
+    assert_eq!(read_list_offset(&shell), 0);
+    assert!(shell.get_view(0).read_root_scroll() > 0);
+}
+
+// Catches a PageDown held near the end of a gliding list that reaches the guest, since the room left on the offset says the
+// list still moves while its glide already reaches the end.
+#[test]
+fn a_page_down_held_near_the_end_of_a_gliding_list_passes_to_the_page() {
+    let files = GuestFiles::write("list_glide_keys", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    shell.settings.values.scroll = SMOOTH_SCROLL;
+    let list = find_list_rect(&shell);
+    click_at(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    let max = shell.get_view(0).calculate_max_scroll(LIST_BAR);
+    scroll_list_to(&mut shell, &mut buffers, max - 10);
+    let now = Instant::now();
+    assert!(shell.apply_scroll_key(&Key::Named(NamedKey::PageDown), now));
+    assert!(shell.apply_scroll_key(&Key::Named(NamedKey::PageDown), now));
+    let page_destination = shell.get_view(0).calculate_root_destination();
+    assert!(page_destination > 0);
+    let mut at = now;
+    glide_to_rest(&mut shell, &mut buffers, &mut at);
+    assert_eq!(read_list_offset(&shell), max);
+    assert_eq!(shell.get_view(0).read_root_scroll(), page_destination);
+}
+
+// Catches a middle press that scrolls the page over a list with room, and an autoscroll that runs on once the list left the
+// frame.
+#[test]
+fn the_middle_autoscroll_moves_the_list_under_the_pointer_and_ends_once_the_list_goes() {
+    let files = GuestFiles::write("list_autoscroll", 2);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 50);
+    let now = Instant::now();
+    assert!(shell.apply_mouse_button(MouseButton::Middle, true, now, 1280, 800));
+    shell.input.mouse_y += 100;
+    shell.step_auto_scroll(now);
+    shell.step_auto_scroll(now + MAX_AUTO_SCROLL_STEP);
+    assert!(read_list_offset(&shell) > 0);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+
+    let without_list = build_list_frame(LIST_ROWS, false, LAYOUT_SCROLL_Y);
+    fs::write(
+        &files.paths[1],
+        build_static_frame_image(&without_list, LIST_TEXT),
+    )
+    .unwrap();
+    shell.load_into_view(0, View::open_file(&files.paths[1]), 1280, 800);
+    buffers.draw(&mut shell);
+    let view = shell.get_view(0);
+    assert!(view.calculate_max_scroll(view.find_root_bar().unwrap()) > 0);
+    assert!(!matches!(
+        shell.mode,
+        Mode::Dragging(Drag::Autoscroll { .. })
+    ));
+}
+
+// Catches a selection past the bottom edge of a list that scrolls the page and leaves the list where it was.
+#[test]
+fn a_selection_past_the_bottom_edge_of_a_list_scrolls_the_list() {
+    let files = GuestFiles::write("list_selection", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 4, list.y + 10);
+    press_left(&mut shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + list.h + 30);
+    let mut at = Instant::now();
+    for _ in 0..3 {
+        at += MAX_AUTO_SCROLL_STEP;
+        shell.step_auto_scroll(at);
+        buffers.draw(&mut shell);
+    }
+    assert!(read_list_offset(&shell) > 0);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+    release_left(&mut shell);
+}
+
+// Catches a tab that hides while a list glides and finds the list moving by itself when it comes back.
+#[test]
+fn a_tab_that_hides_takes_the_glides_of_a_list_and_of_the_page_to_their_destinations() {
+    let files = GuestFiles::write("list_tab_glides", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    shell.settings.values.scroll = SMOOTH_SCROLL;
+    let list = find_list_rect(&shell);
+    let now = Instant::now();
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), now));
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y - 50);
+    assert!(shell.scroll(
+        MouseScrollDelta::LineDelta(0.0, -1.0),
+        now + WHEEL_LATCH * 2
+    ));
+    let view = shell.get_view(0);
+    let destinations = [
+        view.input.scrolls.calculate_glide_destination(LIST_BAR),
+        view.calculate_root_destination(),
+    ];
+    assert!(destinations.iter().all(|&destination| destination > 0));
+    shell.apply_shell_action(OPEN_LICENSES, 1280, 800);
+    shell.select_tab(0);
+    assert!(!shell.has_active_glide());
+    let view = shell.get_view(0);
+    assert_eq!(
+        [read_list_offset(&shell), view.read_root_scroll()],
+        destinations
+    );
+}
+
+// Catches a root with no `scroll_y` that scrolls a tall content, and a guest that loses the wheel to a page that cannot move.
+#[test]
+fn a_root_with_no_scroll_keeps_a_tall_content_still_and_hands_the_wheel_to_the_guest() {
+    let files = GuestFiles::write("root_no_scroll", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut elements = build_list_page(0);
+    elements[2].layout_flags &= !LAYOUT_SCROLL_Y;
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let list = find_list_rect(&shell);
+    move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 150);
+    assert_eq!(shell.get_view(0).find_root_bar(), None);
+    assert!(
+        shell
+            .get_view(0)
+            .passes_wheel_to_guest(list.x + 100, list.y + 150)
+    );
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now()));
+    assert!(shell.get_view(0).has_unsent_events());
+    assert_eq!(shell.get_view(0).get_solver().get_node_rect(2).y, list.y);
+}
+
+// Catches a press and a toggle on a page of the Host that send it back to its top, since each one builds the page again.
+#[test]
+fn a_press_in_about_licenses_and_a_toggle_in_about_settings_keep_the_scroll() {
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_licenses_under_pointer(&mut buffers);
+    shell.get_view_mut(0).scroll_root_to(300);
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    release_left(&mut shell);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 300);
+
+    let dir = TempDir::create("shell-settings-scroll");
+    let mut shell = Shell::new(View::from_page(HostPage::Settings));
+    shell.set_settings(read_temp_settings(&dir, Settings::default()));
+    shell.render_opening_frame(1280, 600);
+    buffers.draw_at(&mut shell, 1280, 600);
+    let view = shell.get_view(0);
+    let toggle = find_settings_button(view, SettingsAction::ToggleWheelZoom).unwrap();
+    let rect = view
+        .get_solver()
+        .get_node_rect(find_view_element(view, toggle));
+    let offset = rect.y - shell.calculate_view_rects()[0].min_y - 100;
+    shell.get_view_mut(0).scroll_root_to(offset);
+    buffers.draw_at(&mut shell, 1280, 600);
+    let scrolled = shell.get_view(0).read_root_scroll();
+    assert!(scrolled > 0);
+    click_view_element(&mut shell, &mut buffers, toggle);
+    buffers.draw_at(&mut shell, 1280, 600);
+    assert_eq!(shell.get_view(0).read_root_scroll(), scrolled);
+}
+
+// Catches a click on a setting in the middle of a glide of the page that clamps the glide against the empty record of the
+// frame built for the click and sends the page to its top.
+#[test]
+fn a_click_on_a_setting_in_the_middle_of_a_glide_keeps_the_page_where_the_glide_goes() {
+    let dir = TempDir::create("shell-settings-glide");
+    let mut buffers = FrameBuffers::new();
+    let mut shell = Shell::new(View::from_page(HostPage::Settings));
+    shell.set_settings(read_temp_settings(&dir, Settings::default()));
+    shell.render_opening_frame(1280, 600);
+    buffers.draw_at(&mut shell, 1280, 600);
+    shell.settings.values.scroll = SMOOTH_SCROLL;
+    let toggle = find_settings_button(shell.get_view(0), SettingsAction::ToggleWheelZoom);
+    let toggle = toggle.unwrap();
+    let mut at = Instant::now();
+    shell.record_pointer(PhysicalPosition::new(640.0, 300.0));
+    buffers.draw_at(&mut shell, 1280, 600);
+    assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -2.0), at));
+    step_glide_frame(&mut shell, &mut buffers, &mut at, GLIDE_FRAME);
+    let destination = shell.get_view(0).calculate_root_destination();
+    let gliding = shell.get_view(0).read_root_scroll();
+    assert!(gliding > 0 && destination > gliding);
+    shell.get_view_mut(0).input.pressed_id = 0;
+    shell
+        .settings
+        .apply_action(find_settings_action(toggle).unwrap());
+    shell.rebuild_from_settings();
+    shell.step_scroll_glides(at + GLIDE_FRAME);
+    assert!(shell.get_view(0).read_root_scroll() >= gliding);
+    glide_to_rest(&mut shell, &mut buffers, &mut at);
+    assert_eq!(shell.get_view(0).read_root_scroll(), destination);
+}
+
+// Catches a band of a pane that takes the press of the close button of a bar shown over it, and a guest that keeps a hover
+// while the pointer rests on a band.
+#[test]
+fn the_close_button_over_a_scrolled_pane_closes_it_and_a_band_clears_the_hover() {
+    let files = GuestFiles::write("bar_over_band", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    shell.apply_shell_action(NEW_VIEW, 1280, 800);
+    shell.load_into_view(1, View::open_file(&files.paths[0]), 1280, 800);
+    shell.settings.values.always_shows_address_bar = true;
+    shell.rebuild_from_settings();
+    buffers.draw(&mut shell);
+    let close = item_id(VIEW_CLOSE_ID_NAME, 0);
+    let rect = find_shell_rect(&shell, close).unwrap();
+    move_pointer(
+        &mut shell,
+        &mut buffers,
+        rect.x + rect.w / 2,
+        rect.y + rect.h / 2,
+    );
+    press_left(&mut shell);
+    release_left(&mut shell);
+    assert_eq!(shell.get_tab().views.len(), 1);
+
+    buffers.draw(&mut shell);
+    let rect = shell.calculate_view_rects()[0];
+    move_pointer(&mut shell, &mut buffers, rect.max_x - 3, rect.min_y + 200);
+    assert!(shell.find_pointer_bar(0).is_some());
+    assert_eq!(
+        shell.find_view_hover_ids(0, shell.pointer_view == Some(0)),
+        [0; FRAME_HOVER_IDS]
+    );
+}
+
+// Catches a frame log that calls a frame which moved only a nested list anything but a scroll.
+#[test]
+fn the_frame_log_calls_a_frame_that_moved_only_a_list_a_scroll() {
+    let files = GuestFiles::write("list_frame_log", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_list_page(&files, &build_list_page(LAYOUT_SCROLL_Y), &mut buffers);
+    shell.start_frame_log();
+    let start = Instant::now();
+    shell.record_renderer_timings(0.0, 0.0, 0.0, 0.0, "Mailbox", 0, 0, None, 0.0, start);
+    scroll_list_to(&mut shell, &mut buffers, 40);
+    shell.has_adopted_job = false;
+    shell.record_renderer_timings(0.0, 0.0, 0.0, 0.0, "Mailbox", 0, 0, None, 0.0, start);
+    let log = shell.take_frame_log().expect("the log was started");
+    assert_eq!(log[1].cause, "scroll");
+    assert_eq!(log[1].scroll_y, 0);
 }
 
 struct GuestFiles {
@@ -5602,7 +6111,7 @@ fn open_licenses_panes(added_views: usize) -> Shell {
     shell
 }
 
-fn open_scrolled_licenses(buffers: &mut FrameBuffers) -> Shell {
+fn open_licenses_under_pointer(buffers: &mut FrameBuffers) -> Shell {
     let mut shell = open_licenses_panes(0);
     buffers.draw(&mut shell);
     shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
@@ -5935,9 +6444,24 @@ fn find_settings_button(view: &View, action: SettingsAction) -> Option<u64> {
         .find(|&id| find_settings_action(id) == Some(action))
 }
 
+// The thumb a View drew inside `rect`, found by its colors at rest and in the hover
+fn find_painted_thumb(buffers: &FrameBuffers, rect: ClipRect) -> GpuPrimitive {
+    let fills = [THUMB_REST_FILL, THUMB_HOT_FILL];
+    let edges = [THUMB_REST_EDGE, THUMB_HOT_EDGE];
+    (buffers.primitives.iter().copied())
+        .find(|primitive| {
+            let x = primitive.pos[0] as i32;
+            fills.contains(&primitive.bg_color)
+                && edges.contains(&primitive.border_color)
+                && (rect.min_x..rect.max_x).contains(&x)
+        })
+        .expect("the View draws a thumb")
+}
+
 fn read_scroll_thumb(shell: &Shell, index: usize) -> ScrollThumb {
     let view = shell.get_view(index);
-    view.calculate_scroll_thumb(shell.scale_permille()).unwrap()
+    view.calculate_scroll_thumb(view.find_root_bar().unwrap())
+        .unwrap()
 }
 
 fn find_shell_rect(shell: &Shell, id: u64) -> Option<NodeRect> {
@@ -5975,4 +6499,76 @@ fn measure_shell_frame(name: &str, scale_permille: u16, [window_w, window_h]: [u
         }
         MEASURED_SHELL_FRAMES
     });
+}
+
+// The list page of the layout tests with a line of text in every row
+fn build_list_page(root_flags: u32) -> Vec<UiElement> {
+    let mut elements = build_list_frame(LIST_ROWS, true, root_flags);
+    for row in &mut elements[3..3 + LIST_ROWS] {
+        *row = UiElement {
+            text_len: LIST_TEXT.len() as u32,
+            text_color: 0xFFFF_FFFF,
+            font_size: 16,
+            ..*row
+        };
+    }
+    elements
+}
+
+// Opens the list page with a text area of `FIELD_LINES` in its first row, focused with the caret at its end
+fn open_focused_text_area(files: &GuestFiles, buffers: &mut FrameBuffers) -> Shell {
+    let mut elements = build_list_page(LAYOUT_SCROLL_Y);
+    elements[3] = UiElement {
+        id: LIST_FIELD,
+        layout_flags: TEXT_INPUT_LEAF | nak_abi::LAYOUT_TEXT_WRAP,
+        height: LIST_ROW_H,
+        text_len: 0,
+        ..elements[3]
+    };
+    fs::write(
+        &files.paths[0],
+        build_filled_field_image(&elements, LIST_TEXT, FIELD_LINES),
+    )
+    .unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.render_opening_frame(1280, 800);
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, buffers, LIST_FIELD);
+    shell.get_view_mut(0).place_field_caret_at_end();
+    buffers.draw(&mut shell);
+    shell
+}
+
+fn open_list_page(files: &GuestFiles, elements: &[UiElement], buffers: &mut FrameBuffers) -> Shell {
+    fs::write(
+        &files.paths[0],
+        build_static_frame_image(elements, LIST_TEXT),
+    )
+    .unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.render_opening_frame(1280, 800);
+    buffers.draw(&mut shell);
+    shell
+}
+
+fn find_list_rect(shell: &Shell) -> NodeRect {
+    shell.get_view(0).get_solver().get_node_rect(2)
+}
+
+fn move_pointer(shell: &mut Shell, buffers: &mut FrameBuffers, x: i32, y: i32) {
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    buffers.draw(shell);
+}
+
+fn read_list_offset(shell: &Shell) -> i32 {
+    shell.get_view(0).input.scrolls.find_offset(SCROLLED_LIST)[VERTICAL]
+}
+
+fn scroll_list_to(shell: &mut Shell, buffers: &mut FrameBuffers, offset: i32) {
+    shell
+        .get_view_mut(0)
+        .input
+        .scrolls
+        .scroll_to(LIST_BAR, offset);
+    buffers.draw(shell);
 }

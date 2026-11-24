@@ -1,5 +1,6 @@
 use std::array;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::mem::offset_of;
 use std::time::Instant;
 
@@ -9,9 +10,12 @@ use super::*;
 use crate::atlas::Atlas;
 use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
 use crate::measure::{measure, measure_timed_batch};
+use crate::pages::{HostPage, build_status_page};
 use crate::pipeline::filter_primitives;
 use crate::sandbox::test_support::test_header;
 use crate::scale::{CQ_PROGRESS_ONE, ZOOM_STEPS, compose_scale, rescale_device_px};
+use crate::scroll::{THUMB_HOT_FILL, THUMB_REST_FILL};
+use crate::settings::SettingsState;
 use nak_abi::{
     A11Y_DISABLED, A11Y_MODAL, BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP, CONTAINER_COL,
     CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
@@ -42,6 +46,13 @@ const PRESS_ONLY: u64 = id("press_only");
 const PICTURE: u64 = id("picture");
 const TAB: u64 = id("tab");
 const TAB_CLOSE: u64 = id("tab_close");
+pub(crate) const SCROLLED_LIST: u64 = id("scrolled_list");
+const OTHER_SCROLLED_LIST: u64 = id("other_scrolled_list");
+const THIRD_SCROLLED_LIST: u64 = id("third_scrolled_list");
+const FOURTH_SCROLLED_LIST: u64 = id("fourth_scrolled_list");
+const FIFTH_SCROLLED_LIST: u64 = id("fifth_scrolled_list");
+const NESTED_ROWS: usize = 20;
+const LIST_BORDER: u32 = 0x1111_11FF;
 const OTHER_TAB: u64 = id("other_tab");
 const OTHER_TAB_CLOSE: u64 = id("other_tab_close");
 const PRIMARY_BUTTON: u64 = id("primary_button");
@@ -206,6 +217,40 @@ impl SizeMetrics for CountingAtlas {
     }
 }
 
+/// The scroll states of a solve with the root scrolled to `scroll_y`, which moves the page when the root has `LAYOUT_SCROLL_Y`.
+pub(crate) fn scroll_root(solver: &LayoutSolver, scroll_y: i32) -> ScrollStates {
+    let root_id = solver.elements().first().map_or(0, |root| root.id);
+    ScrollStates::with_offset(root_id, scroll_y)
+}
+
+/// A page of a box, a list of `rows` rows of 40 px in a box of 300 px with the id `SCROLLED_LIST` when `has_list` holds, and
+/// a box of 2000 px, under a root with `root_flags`.
+pub(crate) fn build_list_frame(rows: usize, has_list: bool, root_flags: u32) -> Vec<UiElement> {
+    let element = |parent_idx: u32, width: u16, height: u16| UiElement {
+        parent_idx,
+        width,
+        height,
+        bg_color: 0x2020_20FF,
+        ..UiElement::default()
+    };
+    let root = UiElement {
+        layout_flags: CONTAINER_COL | root_flags,
+        ..element(u32::MAX, 0, 0)
+    };
+    let list = UiElement {
+        id: SCROLLED_LIST,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
+        ..element(0, 600, 300)
+    };
+    let mut elements = vec![root, element(0, 100, 100)];
+    if has_list {
+        elements.push(list);
+        elements.extend((0..rows).map(|_| element(2, 600, 40)));
+    }
+    elements.push(element(0, 100, 2000));
+    elements
+}
+
 impl LayoutSolver {
     pub(crate) fn capture_and_validate_pass0(
         &mut self,
@@ -360,7 +405,7 @@ fn measure_text_lines(name: &str, is_selected: bool) {
             emitted += solver
                 .solve(
                     viewport,
-                    0,
+                    &ScrollStates::default(),
                     -1,
                     -1,
                     0,
@@ -396,6 +441,7 @@ fn write_track_cards(solver: &mut LayoutSolver, is_fluid: bool) {
 }
 
 fn measure_track_cards(is_fluid: bool, cards: &str) {
+    let rest = ScrollStates::default();
     let mut solver = LayoutSolver::new();
     write_track_cards(&mut solver, is_fluid);
     let elements = solver.elements().len() as u64;
@@ -403,7 +449,7 @@ fn measure_track_cards(is_fluid: bool, cards: &str) {
     let mut solve = |solver: &mut LayoutSolver, view_w| {
         let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
         let fonts = &mut DeterministicFonts::default();
-        solver.solve(viewport, 0, -1, -1, 0, None, None, fonts, &mut prims);
+        solver.solve(viewport, &rest, -1, -1, 0, None, None, fonts, &mut prims);
     };
     let name = format!("layout Passes 1..4, 10,000 {cards}");
     measure(&name, "element", || {
@@ -423,6 +469,7 @@ fn measure_track_cards(is_fluid: bool, cards: &str) {
 }
 
 fn measure_fluid_titles(title: &str, style_count: u16, view_ws: [i32; 2], name: &str) {
+    let rest = ScrollStates::default();
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col().cq_track(600, 1400), |ui| {
@@ -449,7 +496,7 @@ fn measure_fluid_titles(title: &str, style_count: u16, view_ws: [i32; 2], name: 
     measure(&name, "element", || {
         for frame in 0..MEASURED_FRAMES {
             let viewport = ClipRect::from_viewport(0, 0, view_ws[frame as usize % 2], 800);
-            solver.solve(viewport, 0, -1, -1, 0, None, None, fonts, &mut prims);
+            solver.solve(viewport, &rest, -1, -1, 0, None, None, fonts, &mut prims);
         }
         MEASURED_FRAMES * elements
     });
@@ -458,7 +505,7 @@ fn measure_fluid_titles(title: &str, style_count: u16, view_ws: [i32; 2], name: 
 fn measure_card_board(board: Style, cards: &str) {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
-    ui.container(board, |ui| {
+    ui.container(board.scroll_y(), |ui| {
         let card = Style::new().col().w(200).expand_w().pad(8).bg(HOST_ROOT_BG);
         let text = Style::new().wrap().expand_w().font_size(14);
         for _ in 0..10_000 {
@@ -469,11 +516,11 @@ fn measure_card_board(board: Style, cards: &str) {
     });
     let elements = solver.elements().len() as u64;
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    let mut solve = |solver: &mut LayoutSolver, view_w, scroll_y| {
+    let mut solve = |solver: &mut LayoutSolver, view_w, scrolls: &ScrollStates| {
         let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
         solver.solve(
             viewport,
-            scroll_y,
+            scrolls,
             -1,
             -1,
             0,
@@ -483,12 +530,15 @@ fn measure_card_board(board: Style, cards: &str) {
             &mut prims,
         )
     };
-    let scrolls = [0, solve(&mut solver, 1000, 0).content_h / 2];
+    let top = ScrollStates::default();
+    solve(&mut solver, 1000, &top);
+    let middle = scroll_root(&solver, solver.calculate_root_content_h() / 2);
+    let scrolls = [&top, &middle];
     let name = format!("layout Passes 1..4, 10,000 {cards}");
     measure(&name, "element", || {
         for _ in 0..MEASURED_FRAMES {
             solver.forget_solve();
-            solve(&mut solver, 1000, 0);
+            solve(&mut solver, 1000, &top);
         }
         MEASURED_FRAMES * elements
     });
@@ -502,7 +552,7 @@ fn measure_card_board(board: Style, cards: &str) {
     let name = format!("layout Passes 2..4, 10,000 {cards}, 1000 and 999 px");
     measure(&name, "element", || {
         for frame in 0..MEASURED_FRAMES {
-            solve(&mut solver, 1000 - (frame % 2) as i32, 0);
+            solve(&mut solver, 1000 - (frame % 2) as i32, &top);
         }
         MEASURED_FRAMES * elements
     });
@@ -512,7 +562,7 @@ fn build_card_list(cards: usize) -> Vec<UiElement> {
     let mut elements = Vec::with_capacity(cards + 1);
     elements.push(UiElement {
         parent_idx: u32::MAX,
-        layout_flags: CONTAINER_COL,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
         bg_color: 0x11111BFF,
         ..Default::default()
     });
@@ -536,55 +586,58 @@ fn build_layout_tour(solver: &mut LayoutSolver) {
     let mut ui = solver.begin_host_frame(0, 0);
     let field = ui.style_text_field(FIELD);
     let area = ui.style_text_area(OTHER_FIELD).h(32);
-    ui.container(Style::new().col().pad(8).gap(8).bg(HOST_ROOT_BG), |ui| {
-        ui.container(Style::new().row().expand_w().gap(8), |ui| {
-            ui.element(Style::new().w(16).h(16).bg(HOST_ROOT_BG));
-            ui.text(text.wrap().expand_w(), &words);
-            let card = Style::new().row().pad(4).bg(HOST_ROOT_BG).id(CARD);
-            ui.container(
-                card.hover(Paint::new().border(PAINT_BORDER, 2).shadow(6)),
-                |ui| {
-                    ui.button(CARD_BUTTON, "go", Variant::Primary);
-                },
-            );
-        });
-        let wrap_row = Style::new().row().wrap().center_main().expand_w().gap(8);
-        ui.container(wrap_row, |ui| {
-            for width in [120, 90, 150, 60] {
-                ui.element(Style::new().w(width).h(width / 3).bg(HOST_ROOT_BG));
-            }
-        });
-        ui.container(Style::new().masonry().expand_w().gap(8), |ui| {
-            for height in [40, 20, 30, 50] {
-                ui.element(Style::new().w(100).expand_w().h(height).bg(HOST_ROOT_BG));
-            }
-        });
-        ui.container(Style::new().col().center_cross().h(120).gap(4), |ui| {
-            ui.element(Style::new().expand_h().w(50).bg(HOST_ROOT_BG));
-            ui.text(text, "between");
-            ui.element(Style::new().expand_h().w(30).bg(HOST_ROOT_BG));
-        });
-        ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
-            ui.text(text, "name");
-            ui.text_field_copy(field, "a field of one line");
-        });
-        ui.text_field_copy(area, &words);
-        ui.pixels(Style::new(), &[], 64, 32);
-        ui.container(Style::new().row().expand_w().gap(8), |ui| {
-            for permille in [333, 250] {
-                ui.element(Style::new().w_permille(permille).h(12).bg(HOST_ROOT_BG));
-            }
-            ui.element(Style::new().expand_w().h(12).bg(HOST_ROOT_BG));
-        });
-        let corner = Style::new().overlay().anchor_right().w(30).h(30);
-        ui.element(corner.bg(HOST_ROOT_BG));
-        let band = Style::new().overlay().anchor_center_y().expand_w().h(20);
-        ui.element(band.bg(HOST_ROOT_BG));
-        ui.container(Style::new().row().gap(8), |ui| {
-            ui.text(text.wrap(), &words);
-            ui.text(text, "end");
-        });
-    });
+    ui.container(
+        Style::new().col().scroll_y().pad(8).gap(8).bg(HOST_ROOT_BG),
+        |ui| {
+            ui.container(Style::new().row().expand_w().gap(8), |ui| {
+                ui.element(Style::new().w(16).h(16).bg(HOST_ROOT_BG));
+                ui.text(text.wrap().expand_w(), &words);
+                let card = Style::new().row().pad(4).bg(HOST_ROOT_BG).id(CARD);
+                ui.container(
+                    card.hover(Paint::new().border(PAINT_BORDER, 2).shadow(6)),
+                    |ui| {
+                        ui.button(CARD_BUTTON, "go", Variant::Primary);
+                    },
+                );
+            });
+            let wrap_row = Style::new().row().wrap().center_main().expand_w().gap(8);
+            ui.container(wrap_row, |ui| {
+                for width in [120, 90, 150, 60] {
+                    ui.element(Style::new().w(width).h(width / 3).bg(HOST_ROOT_BG));
+                }
+            });
+            ui.container(Style::new().masonry().expand_w().gap(8), |ui| {
+                for height in [40, 20, 30, 50] {
+                    ui.element(Style::new().w(100).expand_w().h(height).bg(HOST_ROOT_BG));
+                }
+            });
+            ui.container(Style::new().col().center_cross().h(120).gap(4), |ui| {
+                ui.element(Style::new().expand_h().w(50).bg(HOST_ROOT_BG));
+                ui.text(text, "between");
+                ui.element(Style::new().expand_h().w(30).bg(HOST_ROOT_BG));
+            });
+            ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
+                ui.text(text, "name");
+                ui.text_field_copy(field, "a field of one line");
+            });
+            ui.text_field_copy(area, &words);
+            ui.pixels(Style::new(), &[], 64, 32);
+            ui.container(Style::new().row().expand_w().gap(8), |ui| {
+                for permille in [333, 250] {
+                    ui.element(Style::new().w_permille(permille).h(12).bg(HOST_ROOT_BG));
+                }
+                ui.element(Style::new().expand_w().h(12).bg(HOST_ROOT_BG));
+            });
+            let corner = Style::new().overlay().anchor_right().w(30).h(30);
+            ui.element(corner.bg(HOST_ROOT_BG));
+            let band = Style::new().overlay().anchor_center_y().expand_w().h(20);
+            ui.element(band.bg(HOST_ROOT_BG));
+            ui.container(Style::new().row().gap(8), |ui| {
+                ui.text(text.wrap(), &words);
+                ui.text(text, "end");
+            });
+        },
+    );
 }
 
 fn write_widths_with_no_sharing(ui: &mut Ui<&mut LayoutSolver>) {
@@ -721,7 +774,7 @@ fn solve_at(solver: &mut LayoutSolver, view_w: i32, scroll_y: i32) {
 fn solve_view(solver: &mut LayoutSolver, viewport: ClipRect, scroll_y: i32) {
     solver.solve(
         viewport,
-        scroll_y,
+        &scroll_root(solver, scroll_y),
         -1,
         -1,
         0,
@@ -752,7 +805,7 @@ fn solve_painted(
     let viewport = ClipRect::from_viewport(0, 0, 400, 300);
     let solved = solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         mouse_x,
         mouse_y,
         pressed_id,
@@ -1001,7 +1054,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let mut prims = vec![stale; PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 800, 600),
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -1167,7 +1220,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let viewport = ClipRect::from_viewport(0, 0, 800, 600);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -1198,7 +1251,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     );
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 800, 600),
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -1308,7 +1361,7 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
     assert_eq!(solver.build_focus_ring(4, viewport), None);
     let solved = solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -1361,7 +1414,7 @@ fn the_focus_ring_keeps_to_the_edges_an_ancestor_cuts() {
     let viewport = ClipRect::from_viewport(0, 0, 800, 600);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -1512,12 +1565,12 @@ fn pass0_lists_the_watched_elements_and_refuses_one_the_host_cannot_find_by_its_
     ];
     arena.capture(&mut solver, &elements, 0).unwrap();
     assert_eq!(solver.frame.watched, [0, 2]);
-    let invalid = |index| LayoutError::InvalidWatch { index };
+    let invalid = |index, reason| LayoutError::InvalidWatch { index, reason };
     let refused = [
         (
             "the disabled id",
             vec![root, watched(DISABLED_ID, WATCH_BOX_AND_VIS)],
-            invalid(1),
+            invalid(1, IdRefusal::Disabled),
         ),
         (
             "one id twice",
@@ -1526,7 +1579,7 @@ fn pass0_lists_the_watched_elements_and_refuses_one_the_host_cannot_find_by_its_
                 watched(CARD, WATCH_BOX_AND_VIS),
                 watched(CARD, WATCH_ALL_WITH_SCROLL),
             ],
-            invalid(2),
+            invalid(2, IdRefusal::Repeated),
         ),
     ];
     for (name, elements, error) in refused {
@@ -1540,7 +1593,7 @@ fn pass0_lists_the_watched_elements_and_refuses_one_the_host_cannot_find_by_its_
     let crowded_end = crowded.len() - 1;
     assert_eq!(
         arena.capture(&mut solver, &crowded, 0),
-        Err(invalid(crowded_end))
+        Err(invalid(crowded_end, IdRefusal::TooMany))
     );
     crowded.pop();
     arena.capture(&mut solver, &crowded, 0).unwrap();
@@ -1614,7 +1667,7 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
     let root = UiElement {
         id: ROW,
         parent_idx: u32::MAX,
-        layout_flags: CONTAINER_COL | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
         padding: [10, 20, 30, 40],
         ..Default::default()
     };
@@ -1639,7 +1692,7 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
     let solve = |solver: &mut LayoutSolver, scroll_y: i32| {
         solver.solve(
             view_rect,
-            scroll_y,
+            &scroll_root(solver, scroll_y),
             -1,
             -1,
             0,
@@ -1728,7 +1781,10 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
     let watched_root = |layout_flags: u32, width: u16, height: u16| UiElement {
         id: ROW,
         parent_idx: u32::MAX,
-        layout_flags: CONTAINER_COL | layout_flags | WATCH_BOX_AND_VIS << WATCH_SHIFT,
+        layout_flags: CONTAINER_COL
+            | LAYOUT_SCROLL_Y
+            | layout_flags
+            | WATCH_BOX_AND_VIS << WATCH_SHIFT,
         width,
         height,
         padding: [10, 20, 30, 40],
@@ -1755,7 +1811,7 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
         arena.capture(&mut solver, &[root, child], 0).unwrap();
         solver.solve(
             solved_rect,
-            0,
+            &ScrollStates::default(),
             -1,
             -1,
             0,
@@ -1769,16 +1825,17 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
         let sent = entries.clone();
         let mut same = entries.clone();
         assert!(
-            !solver.resize_root_watch(solved_rect, 0, &sent, &mut same),
+            !solver.resize_root_watch(solved_rect, &ScrollStates::default(), &sent, &mut same),
             "{name}"
         );
         assert_eq!(same, sent, "{name}");
         let mut resized = entries.clone();
-        let resize_wakes = solver.resize_root_watch(resized_rect, 0, &sent, &mut resized);
+        let resize_wakes =
+            solver.resize_root_watch(resized_rect, &ScrollStates::default(), &sent, &mut resized);
         assert_eq!(resize_wakes, wakes, "{name}");
         solver.solve(
             resized_rect,
-            0,
+            &ScrollStates::default(),
             -1,
             -1,
             0,
@@ -1805,11 +1862,24 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
         (
             "a page at its end in a taller View",
             UiElement {
-                layout_flags: CONTAINER_COL | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+                layout_flags: CONTAINER_COL
+                    | LAYOUT_SCROLL_Y
+                    | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
                 ..watched_root(0, 0, 0)
             },
             solved_rect,
             resized_rect,
+        ),
+        (
+            "a page of fixed height at its end in a wider View",
+            UiElement {
+                layout_flags: CONTAINER_COL
+                    | LAYOUT_SCROLL_Y
+                    | WATCH_ALL_WITH_SCROLL << WATCH_SHIFT,
+                ..watched_root(0, 0, 400)
+            },
+            solved_rect,
+            ClipRect::from_viewport(0, 0, 1000, 600),
         ),
     ];
     for (name, root, from, to) in moves {
@@ -1821,7 +1891,7 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
         arena.capture(&mut solver, &[root, child], 0).unwrap();
         solver.solve(
             from,
-            i32::MAX,
+            &scroll_root(&solver, i32::MAX),
             -1,
             -1,
             0,
@@ -1836,12 +1906,12 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
         let mut resized = entries.clone();
         let scroll_y = sent[0].scroll_y;
         assert!(
-            solver.resize_root_watch(to, scroll_y, &sent, &mut resized),
+            solver.resize_root_watch(to, &scroll_root(&solver, scroll_y), &sent, &mut resized),
             "{name}"
         );
         solver.solve(
             to,
-            scroll_y,
+            &scroll_root(&solver, scroll_y),
             -1,
             -1,
             0,
@@ -1889,7 +1959,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     arena.capture(&mut solver, &wide_text, 0).unwrap();
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -1918,7 +1988,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     arena.capture(&mut solver, &wide_row, 0).unwrap();
     let solved = solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -1955,7 +2025,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     arena.capture(&mut solver, &nested_rows, 0).unwrap();
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -1984,7 +2054,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     arena.capture(&mut solver, &shrinking_row, 0).unwrap();
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -2002,7 +2072,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     });
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -2047,7 +2117,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     });
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -2077,7 +2147,7 @@ fn a_row_of_permille_children_past_i32_max_gives_every_child_its_share() {
     let viewport = ClipRect::from_viewport(0, 0, 1_000_000, 600);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -2100,15 +2170,15 @@ fn a_masonry_whose_columns_pass_i32_max_places_its_first_cards_and_stops_the_res
     let mut solver = LayoutSolver::new();
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let mut ui = solver.begin_host_frame(0, 0);
-    ui.container(Style::new().masonry().gap(1), |ui| {
+    ui.container(Style::new().masonry().scroll_y().gap(1), |ui| {
         for _ in 0..cards {
             ui.element(Style::new().w(100).h(u16::MAX));
         }
     });
     let viewport = ClipRect::from_viewport(0, 0, 202, 600);
-    let solved = solver.solve(
+    solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -2130,7 +2200,8 @@ fn a_masonry_whose_columns_pass_i32_max_places_its_first_cards_and_stops_the_res
     let ys: Vec<i32> = (1..=cards)
         .map(|index| solver.get_node_rect(index).y)
         .collect();
-    assert!(ys.is_sorted() && solved.content_h >= ys[cards - 1] && ys[cards - 1] > step);
+    let content_h = solver.calculate_root_content_h();
+    assert!(ys.is_sorted() && content_h >= ys[cards - 1] && ys[cards - 1] > step);
 }
 
 // Catches pixel loss in `LAYOUT_EXPAND_W` / `LAYOUT_EXPAND_H` when integer division has a
@@ -2188,7 +2259,7 @@ fn pass2_and_pass4_conserve_exact_pixels_across_main_and_cross_axes() {
     arena.capture(&mut solver, &elements, 0).unwrap();
     solver.solve(
         ClipRect::from_viewport(0, 0, 1000, 600),
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -2272,7 +2343,7 @@ fn zero_guest_cycle_resize_reflows_wrapped_rows_and_text() {
     // 1. Wide viewport (`1000x600`): 1 row of height `100 px`; footer at `y = 100`, `width = 1000`.
     solver.solve(
         ClipRect::from_viewport(0, 0, 1000, 600),
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -2291,7 +2362,7 @@ fn zero_guest_cycle_resize_reflows_wrapped_rows_and_text() {
     // and wraps `300x100` onto row 2 (`y = 100`), growing height to `200 px` and pushing footer to `y = 200`.
     solver.solve(
         ClipRect::from_viewport(0, 0, 500, 600),
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -2310,7 +2381,7 @@ fn zero_guest_cycle_resize_reflows_wrapped_rows_and_text() {
     // pushing the footer down to `y = 220`, `width = 300`.
     solver.solve(
         ClipRect::from_viewport(0, 0, 300, 600),
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -2365,23 +2436,22 @@ fn a_scroll_past_the_end_solves_at_the_end() {
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     let mut at_end = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let mut past_end = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    let content_h = solver
-        .solve(
-            viewport,
-            0,
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &mut DeterministicFonts::default(),
-            &mut at_end,
-        )
-        .content_h;
+    solver.solve(
+        viewport,
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut at_end,
+    );
+    let content_h = solver.calculate_root_content_h();
     assert_eq!(content_h, 8_000);
     let end = solver.solve(
         viewport,
-        content_h - 800,
+        &scroll_root(&solver, content_h - 800),
         500,
         790,
         0,
@@ -2392,7 +2462,7 @@ fn a_scroll_past_the_end_solves_at_the_end() {
     );
     let past = solver.solve(
         viewport,
-        content_h + 5_000,
+        &scroll_root(&solver, content_h + 5_000),
         500,
         790,
         0,
@@ -2424,7 +2494,7 @@ fn ten_thousand_cards_scroll_culling_and_clipped_hit_testing() {
     // Scroll down to `scroll_y = 400_000 px` (card #5001 at `y = 0`, well beyond `u16::MAX = 65,535`).
     let res = solver.solve(
         ClipRect::from_viewport(0, 0, 1000, 800),
-        400_000,
+        &scroll_root(&solver, 400_000),
         500,
         10,
         0,
@@ -2434,8 +2504,8 @@ fn ten_thousand_cards_scroll_culling_and_clipped_hit_testing() {
         &mut prims,
     );
 
-    // Root + 12 visible/shadow-touching cards = 13 primitives (9,988 off-screen cards culled!).
-    assert_eq!(res.emitted_primitives, 13);
+    // Root + 12 visible/shadow-touching cards + the thumb of the root = 14 primitives (9,988 off-screen cards culled!).
+    assert_eq!(res.emitted_primitives, 14);
     // Mouse at `(500, 10)` hits card #5001 (`y = 0..80`), NOT card #5000 (`y = -80..0`).
     assert_eq!(res.hot_id, 5001);
 
@@ -2443,7 +2513,7 @@ fn ten_thousand_cards_scroll_culling_and_clipped_hit_testing() {
     let mut capped = [GpuPrimitive::default(); 5];
     let capped_res = solver.solve(
         ClipRect::from_viewport(0, 0, 1000, 800),
-        400_000,
+        &scroll_root(&solver, 400_000),
         500,
         10,
         0,
@@ -2459,10 +2529,10 @@ fn ten_thousand_cards_scroll_culling_and_clipped_hit_testing() {
             hot_index: Some(5001),
             is_hot_pressable: false,
             emitted_primitives: 5,
-            dropped_primitives: 8,
-            content_h: 800_000,
+            dropped_primitives: 9,
         }
     );
+    assert_eq!(solver.calculate_root_content_h(), 800_000);
     assert_eq!(capped[..], prims[..5]);
 }
 
@@ -2477,7 +2547,7 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
         .unwrap();
     solver.solve(
         viewport,
-        400_000,
+        &scroll_root(&solver, 400_000),
         500,
         10,
         0,
@@ -2497,7 +2567,7 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
     assert_eq!(solver.hit_test_index(500, 10), None);
     solver.solve(
         viewport,
-        400_000,
+        &scroll_root(&solver, 400_000),
         500,
         10,
         0,
@@ -2516,7 +2586,7 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
     assert_eq!(solver.hit_test_index(50, 30), None);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         50,
         30,
         0,
@@ -2535,13 +2605,13 @@ fn a_short_tree_reports_its_own_height_while_its_root_stretches_to_the_viewport(
     let mut solver = LayoutSolver::new();
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     let mut ui = solver.begin_host_frame(0, 0);
-    ui.container(Style::new().col().pad(10).gap(4), |ui| {
+    ui.container(Style::new().col().scroll_y().pad(10).gap(4), |ui| {
         ui.element(Style::new().w(100).h(50));
         ui.element(Style::new().w(100).h(50));
     });
-    let short = solver.solve(
+    solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -2550,7 +2620,7 @@ fn a_short_tree_reports_its_own_height_while_its_root_stretches_to_the_viewport(
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    assert_eq!(short.content_h, 124);
+    assert_eq!(solver.calculate_root_content_h(), 124);
     assert_eq!(solver.get_node_rect(0).h, 800);
 }
 
@@ -2577,7 +2647,7 @@ fn expanding_children_share_the_final_height_of_their_parent_down_the_tree() {
         });
         solver.solve(
             viewport,
-            0,
+            &ScrollStates::default(),
             -1,
             -1,
             0,
@@ -2626,7 +2696,7 @@ fn an_expanding_wrap_text_and_wrap_row_share_the_free_width_of_a_row_and_break_i
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -2666,7 +2736,7 @@ fn a_child_wider_than_its_parent_stops_at_the_parent_unless_it_sets_a_width_or_h
     let viewport = ClipRect::from_viewport(0, 0, 500, 800);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -2701,7 +2771,7 @@ fn a_row_without_a_width_gives_each_expanding_child_room_for_the_widest_one() {
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -2746,7 +2816,7 @@ fn a_row_hands_its_permille_children_their_shares_before_its_expanding_children_
     let viewport = ClipRect::from_viewport(0, 0, 1200, 800);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -2785,7 +2855,7 @@ fn a_permille_child_takes_its_share_of_the_inner_width_of_any_other_parent_and_t
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -2813,7 +2883,7 @@ fn a_permille_child_of_a_row_follows_its_row_and_keeps_no_width_of_an_earlier_so
         let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
         solver.solve(
             viewport,
-            0,
+            &ScrollStates::default(),
             -1,
             -1,
             0,
@@ -2852,7 +2922,7 @@ fn an_element_with_the_permille_and_the_expand_flag_is_a_permille_child_of_its_r
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -2886,7 +2956,7 @@ fn a_paragraph_beside_a_button_in_a_narrow_row_wraps_and_leaves_the_button_whole
         let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
         solver.solve(
             viewport,
-            0,
+            &ScrollStates::default(),
             -1,
             -1,
             0,
@@ -2952,7 +3022,7 @@ fn a_row_in_deficit_shrinks_each_fit_child_in_proportion_to_its_room_above_its_m
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -2988,7 +3058,7 @@ fn a_row_in_deficit_keeps_no_width_and_no_minimum_of_an_earlier_frame() {
         });
         solver.solve(
             viewport,
-            0,
+            &ScrollStates::default(),
             -1,
             -1,
             0,
@@ -3049,7 +3119,7 @@ fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 400, 300),
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -3105,7 +3175,7 @@ fn overlays_leave_the_flow_untouched_and_land_at_the_inner_origin_the_center_and
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 400, 300),
-        0,
+        &ScrollStates::default(),
         0,
         0,
         0,
@@ -3136,13 +3206,22 @@ fn overlays_leave_the_flow_untouched_and_land_at_the_inner_origin_the_center_and
 // Catches a masonry card placed under a taller column, a card placed without the container's content origin, a container height measured by the row wrap rule, and a block of columns off the middle.
 #[test]
 fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_its_columns() {
+    let rest = ScrollStates::default();
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
-    ui.container(Style::new().masonry().center_main().pad(5).gap(10), |ui| {
-        for height in [100, 60, 80, 50] {
-            ui.element(Style::new().w(100).h(height));
-        }
-    });
+    ui.container(
+        Style::new()
+            .masonry()
+            .scroll_y()
+            .center_main()
+            .pad(5)
+            .gap(10),
+        |ui| {
+            for height in [100, 60, 80, 50] {
+                ui.element(Style::new().w(100).h(height));
+            }
+        },
+    );
     let viewport = |width| ClipRect::from_viewport(0, 0, width, 400);
     let read_positions = |solver: &LayoutSolver| {
         [1, 2, 3, 4].map(|index| {
@@ -3151,9 +3230,9 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
         })
     };
 
-    let solved = solver.solve(
+    solver.solve(
         viewport(220),
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -3162,14 +3241,14 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    assert_eq!(solved.content_h, 170);
+    assert_eq!(solver.calculate_root_content_h(), 170);
     assert_eq!(
         read_positions(&solver),
         [[5, 5], [115, 5], [115, 75], [5, 115]]
     );
-    let solved = solver.solve(
+    solver.solve(
         viewport(330),
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -3178,7 +3257,7 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    assert_eq!(solved.content_h, 130);
+    assert_eq!(solver.calculate_root_content_h(), 130);
     assert_eq!(
         read_positions(&solver),
         [[5, 5], [115, 5], [225, 5], [115, 75]]
@@ -3186,7 +3265,7 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
     let wide = viewport(600);
     solver.solve(
         wide,
-        0,
+        &rest,
         -1,
         -1,
         0,
@@ -3206,7 +3285,7 @@ fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_
     let mut solver = LayoutSolver::new();
     let card = Style::new().col().w(100).expand_w();
     let mut ui = solver.begin_host_frame(0, 0);
-    ui.container(Style::new().col(), |ui| {
+    ui.container(Style::new().col().scroll_y(), |ui| {
         ui.container(Style::new().masonry().expand_w().pad(5).gap(10), |ui| {
             ui.container(card, |ui| {
                 ui.text(
@@ -3222,9 +3301,9 @@ fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_
     });
     let mut solve_at = |view_w| {
         let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
-        let solved = solver.solve(
+        solver.solve(
             viewport,
-            0,
+            &ScrollStates::default(),
             -1,
             -1,
             0,
@@ -3238,7 +3317,12 @@ fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_
             [rect.x, rect.w]
         });
         let [text_card, overlay] = [2, 7].map(|index| solver.get_node_rect(index));
-        (cards, text_card.h, solved.content_h, overlay.w)
+        (
+            cards,
+            text_card.h,
+            solver.calculate_root_content_h(),
+            overlay.w,
+        )
     };
     let three_columns = [[5, 101], [116, 101], [227, 101], [5, 101]];
     assert_eq!(solve_at(335), (three_columns, 39, 109, 325));
@@ -3272,7 +3356,7 @@ fn a_fluid_masonry_stops_at_sixteen_columns_and_only_a_masonry_child_with_a_widt
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -3307,7 +3391,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
     let viewport = ClipRect::from_viewport(0, 0, 200, 200);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -3355,7 +3439,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
     );
     let solved = solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -3396,7 +3480,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
     };
     let solved = solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -3432,7 +3516,7 @@ fn a_press_on_an_icon_starts_no_selection() {
     let viewport = ClipRect::from_viewport(0, 0, 200, 200);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -3572,7 +3656,7 @@ fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padd
     let viewport = ClipRect::from_viewport(0, 0, 800, 600);
     let solved = solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -3615,7 +3699,7 @@ fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padd
     let scroll = solver.get_field_scroll();
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -3673,7 +3757,7 @@ fn a_progress_bar_always_writes_its_fill_and_draws_it_only_past_zero_width() {
         let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
         let solved = solver.solve(
             viewport,
-            0,
+            &ScrollStates::default(),
             -1,
             -1,
             0,
@@ -3774,7 +3858,7 @@ fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_a
         let viewport = ClipRect::from_viewport(0, 0, 400, 300);
         let solved = solver.solve(
             viewport,
-            0,
+            &ScrollStates::default(),
             mouse_x,
             mouse_y,
             0,
@@ -4202,7 +4286,7 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
         let viewport = ClipRect::from_viewport(0, 0, 400, 300);
         let solved = solver.solve(
             viewport,
-            0,
+            &ScrollStates::default(),
             mouse_x,
             mouse_y,
             0,
@@ -4262,7 +4346,7 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
         let viewport = ClipRect::from_viewport(0, 0, view_w, 200);
         let solved = solver.solve(
             viewport,
-            0,
+            &ScrollStates::default(),
             -1,
             -1,
             0,
@@ -4291,7 +4375,7 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
     let tight = ClipRect::from_viewport(0, 0, 40, 200);
     solver.solve(
         tight,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -4544,7 +4628,7 @@ fn an_element_takes_its_width_inside_its_bounds_and_its_least_wins_over_its_most
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -4566,7 +4650,7 @@ fn a_row_hands_its_free_width_to_its_expanding_children_up_to_their_caps_exact_t
     let viewport = ClipRect::from_viewport(0, 0, 2100, 800);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -4606,7 +4690,7 @@ fn a_child_with_a_least_width_keeps_it_in_a_row_in_deficit_while_its_siblings_sh
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -4624,11 +4708,14 @@ fn a_child_with_a_least_width_keeps_it_in_a_row_in_deficit_while_its_siblings_sh
 fn heights_stay_inside_their_bounds_and_a_column_shares_its_free_height_up_to_the_caps() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
-    ui.container(Style::new().col().max_h(500), write_heights_with_bounds);
+    ui.container(
+        Style::new().col().scroll_y().max_h(500),
+        write_heights_with_bounds,
+    );
     let viewport = ClipRect::from_viewport(0, 0, 400, 600);
-    let solved = solver.solve(
+    solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -4637,7 +4724,7 @@ fn heights_stay_inside_their_bounds_and_a_column_shares_its_free_height_up_to_th
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    assert_eq!(solved.content_h, 361);
+    assert_eq!(solver.calculate_root_content_h(), 361);
     let spans = [0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14].map(|index| {
         let rect = solver.get_node_rect(index);
         [rect.y, rect.h]
@@ -4665,7 +4752,7 @@ fn fluid_masonry_cards_with_a_least_width_land_where_cards_of_that_width_land() 
     let collect_cards = |solver: &mut LayoutSolver| {
         solver.solve(
             viewport,
-            0,
+            &ScrollStates::default(),
             -1,
             -1,
             0,
@@ -4714,7 +4801,7 @@ fn a_frame_with_bounds_solved_after_another_frame_lays_out_like_a_new_solver() {
     let tour_view = ClipRect::from_viewport(0, 0, 640, 200);
     kept.solve(
         tour_view,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -4734,7 +4821,7 @@ fn a_frame_with_bounds_solved_after_another_frame_lays_out_like_a_new_solver() {
             |solver, [mouse_x, mouse_y], prims| {
                 solver.solve(
                     viewport,
-                    0,
+                    &ScrollStates::default(),
                     mouse_x,
                     mouse_y,
                     0,
@@ -4789,7 +4876,7 @@ fn pass0_sets_the_sized_bit_from_the_record() {
     let viewport = ClipRect::from_viewport(0, 0, 400, 300);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -4883,7 +4970,7 @@ fn the_expanding_children_of_a_wrap_row_break_lines_at_their_widths_and_fill_eac
     let viewport = ClipRect::from_viewport(0, 0, 400, 300);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -4927,7 +5014,7 @@ fn capped_children_of_a_wrap_row_share_each_line_up_to_their_caps_and_a_lone_one
         let viewport = ClipRect::from_viewport(0, 0, view_w, 300);
         solver.solve(
             viewport,
-            0,
+            &ScrollStates::default(),
             -1,
             -1,
             0,
@@ -4984,7 +5071,7 @@ fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
     let viewport = ClipRect::from_viewport(0, 0, 400, 300);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -5044,7 +5131,7 @@ fn a_child_of_a_wrap_row_that_expands_in_height_fills_its_line_inside_its_bounds
     let viewport = ClipRect::from_viewport(0, 0, 400, 600);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -5086,7 +5173,7 @@ fn each_line_of_a_wrap_row_with_an_uncapped_expanding_child_ends_at_its_edge_at_
         let viewport = ClipRect::from_viewport(0, 0, inner_w + 10, 800);
         solver.solve(
             viewport,
-            0,
+            &ScrollStates::default(),
             -1,
             -1,
             0,
@@ -5202,7 +5289,7 @@ fn a_stack_holds_its_children_on_one_line_while_they_fit_and_one_per_line_below(
 fn space_between_puts_the_first_child_at_the_start_and_the_last_at_the_end_of_each_line() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
-    ui.container(Style::new().gap(5), |ui| {
+    ui.container(Style::new().scroll_y().gap(5), |ui| {
         ui.container(Style::new().row().space_between().expand_w(), |ui| {
             ui.element(Style::new().w(50).h(10));
             ui.element(Style::new().w(70).h(10));
@@ -5470,6 +5557,7 @@ fn is_hovered_reads_every_hover_id_and_asks_for_the_wake() {
 // Catches a solve that skips measure, place or the field scroll while its inputs changed, or keeps a size, a position, a caret, a field scroll, a hit or a hover chain from an earlier solve of the same frame.
 #[test]
 fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
+    let rest = ScrollStates::default();
     let mut kept = LayoutSolver::new();
     build_layout_tour(&mut kept);
     let wide = ClipRect::from_viewport(0, 0, 640, 200);
@@ -5482,7 +5570,7 @@ fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
     build_layout_tour(&mut probe);
     probe.solve(
         wide,
-        0,
+        &rest,
         -1,
         -1,
         0,
@@ -5526,6 +5614,8 @@ fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
         follows_caret: false,
         ..focus
     };
+    let end = 10_000;
+    let scrolls = [0, 60, end].map(|scroll_y| ScrollStates::with_offset(0, scroll_y));
     let mut check = |capacity: usize,
                      view_rect: ClipRect,
                      scroll_y: i32,
@@ -5539,9 +5629,10 @@ fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
             capacity,
             pointer,
             |solver, [mouse_x, mouse_y], prims| {
+                let at = [0, 60, end].iter().position(|&y| y == scroll_y).unwrap();
                 solver.solve(
                     view_rect,
-                    scroll_y,
+                    &scrolls[at],
                     mouse_x,
                     mouse_y,
                     pressed_id,
@@ -5554,7 +5645,6 @@ fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
         );
     };
     let full = PRIMITIVE_CAPACITY;
-    let end = 10_000;
     check(full, wide, 0, pointer, None, None, 0);
     check(full, wide, 0, pointer, None, None, 0);
     check(full, wide, 0, on_button, None, None, 0);
@@ -5581,6 +5671,7 @@ fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
 // Catches a new frame with as many elements that keeps the widths, the child lists, the widest child or an expand count of the frame it replaced.
 #[test]
 fn a_frame_that_replaces_one_with_as_many_elements_lays_out_like_it_does_in_a_new_solver() {
+    let rest = ScrollStates::default();
     let node = |parent_idx, layout_flags, width, height| UiElement {
         parent_idx,
         layout_flags,
@@ -5610,7 +5701,7 @@ fn a_frame_that_replaces_one_with_as_many_elements_lays_out_like_it_does_in_a_ne
     arena.capture(&mut kept, &row_frame, 0).unwrap();
     kept.solve(
         viewport,
-        0,
+        &rest,
         -1,
         -1,
         0,
@@ -5628,7 +5719,7 @@ fn a_frame_that_replaces_one_with_as_many_elements_lays_out_like_it_does_in_a_ne
         |solver, [mouse_x, mouse_y], prims| {
             solver.solve(
                 viewport,
-                0,
+                &ScrollStates::default(),
                 mouse_x,
                 mouse_y,
                 0,
@@ -5677,7 +5768,7 @@ fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
                 let focus = Some(focus_at(3));
                 solver.solve(
                     viewport,
-                    0,
+                    &ScrollStates::default(),
                     mouse_x,
                     mouse_y,
                     0,
@@ -5698,7 +5789,7 @@ fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
         let focus = Some(focus_at(text.len()));
         solver.solve(
             viewport,
-            0,
+            &ScrollStates::default(),
             -1,
             -1,
             0,
@@ -5805,7 +5896,7 @@ fn underline_and_strikethrough_draw_one_rect_per_line_from_the_metrics_in_the_te
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 300, 300),
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -5967,7 +6058,7 @@ fn pass4_looks_up_no_glyph_past_a_full_slot_of_primitives() {
     };
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 300, 300),
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -6117,7 +6208,7 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
         let viewport = ClipRect::from_viewport(0, 0, 400, 300);
         let solved = solver.solve(
             viewport,
-            0,
+            &ScrollStates::default(),
             center[0],
             center[1],
             0,
@@ -6199,7 +6290,7 @@ fn a_device_box_of_the_host_keeps_what_it_wrote_beside_a_logical_box_that_shares
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solver.solve(
             ClipRect::from_viewport(0, 0, 400, 300),
-            0,
+            &ScrollStates::default(),
             rect[0] + 1,
             rect[1] + 1,
             0,
@@ -6223,6 +6314,7 @@ fn a_device_box_of_the_host_keeps_what_it_wrote_beside_a_logical_box_that_shares
 // Catches a caret, a preedit line or a focus ring that keeps its width at every scale, and a field that leaves out its caret.
 #[test]
 fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {
+    let rest = ScrollStates::default();
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0, 0);
     ui.container(Style::new().col(), |ui| {
@@ -6244,7 +6336,17 @@ fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {
         solver.set_scale(scale_permille);
         solver.set_preedit("x");
         let fonts = &mut DeterministicFonts::default();
-        let solved = solver.solve(viewport, 0, -1, -1, 0, None, Some(focus), fonts, &mut prims);
+        let solved = solver.solve(
+            viewport,
+            &rest,
+            -1,
+            -1,
+            0,
+            None,
+            Some(focus),
+            fonts,
+            &mut prims,
+        );
         let caret = solver.get_caret_rect().expect("the field shows its caret");
         assert_eq!(caret.get_width(), line_px as u16, "{scale_permille}");
         let underline = (prims[..solved.emitted_primitives].iter()).find(|prim| {
@@ -6255,7 +6357,17 @@ fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {
             Some(line_px as f32),
             "{scale_permille}"
         );
-        solver.solve(viewport, 0, -1, -1, 0, None, Some(focus), fonts, &mut []);
+        solver.solve(
+            viewport,
+            &rest,
+            -1,
+            -1,
+            0,
+            None,
+            Some(focus),
+            fonts,
+            &mut [],
+        );
         let elem = solver.frame.elements()[field];
         let text_w = measure_text_width(&mut DeterministicAtlas::default(), "ab", elem.font_size);
         let pad_w = i32::from(elem.padding[1]) + i32::from(elem.padding[3]);
@@ -6279,6 +6391,7 @@ fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {
 // device pixels of the last scale.
 #[test]
 fn a_frame_solved_at_one_scale_after_another_lays_out_like_a_new_solve_at_each() {
+    let rest = ScrollStates::default();
     let build = |solver: &mut LayoutSolver| {
         let mut ui = solver.begin_host_frame(0, 0);
         ui.container(Style::new().col().pad(5).gap(3), |ui| {
@@ -6309,7 +6422,7 @@ fn a_frame_solved_at_one_scale_after_another_lays_out_like_a_new_solve_at_each()
             |solver, _, prims| {
                 let viewport = ClipRect::from_viewport(0, 0, 400, 300);
                 let fonts = &mut DeterministicFonts::default();
-                solver.solve(viewport, 0, -1, -1, 0, None, None, fonts, prims)
+                solver.solve(viewport, &rest, -1, -1, 0, None, None, fonts, prims)
             },
         );
     }
@@ -6426,7 +6539,7 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
     let watched_root = |watch: u32, padding: u16| UiElement {
         id: ROW,
         parent_idx: u32::MAX,
-        layout_flags: CONTAINER_COL | watch << WATCH_SHIFT,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y | watch << WATCH_SHIFT,
         padding: [padding; 4],
         ..UiElement::default()
     };
@@ -6544,7 +6657,12 @@ fn a_resize_at_a_scale_gives_the_watched_root_the_content_height_its_solve_gives
             let sent = entries.clone();
             let resized_rect = ClipRect::from_viewport(0, 0, 200, view_h);
             let mut resized = entries.clone();
-            assert!(solver.resize_root_watch(resized_rect, 0, &sent, &mut resized));
+            assert!(solver.resize_root_watch(
+                resized_rect,
+                &ScrollStates::default(),
+                &sent,
+                &mut resized
+            ));
             solve_view(&mut solver, resized_rect, 0);
             let case = format!("{content_h} in {view_h}");
             assert!(
@@ -6636,7 +6754,12 @@ fn a_change_of_scale_gives_the_watched_root_the_entry_its_solve_gives() {
         let mut rescaled = entries.clone();
         let case = format!("{name} from {from} to {to}");
         assert!(
-            solver.resize_root_watch(view_rect, scroll_y, &sent, &mut rescaled),
+            solver.resize_root_watch(
+                view_rect,
+                &scroll_root(&solver, scroll_y),
+                &sent,
+                &mut rescaled
+            ),
             "{case}"
         );
         solve_view(&mut solver, view_rect, scroll_y);
@@ -6916,7 +7039,10 @@ fn a_text_between_two_whole_font_sizes_draws_the_glyphs_of_the_nearest_whole_siz
             glyphs: GlyphSizes(Vec::new()),
         };
         let viewport = ClipRect::from_viewport(0, 0, 400, 300);
-        solver.solve(viewport, 0, -1, -1, 0, None, None, &mut fonts, &mut prims);
+        let rest = ScrollStates::default();
+        solver.solve(
+            viewport, &rest, -1, -1, 0, None, None, &mut fonts, &mut prims,
+        );
         assert_eq!(fonts.glyphs.0, [px; 3], "{track_w}");
     }
 }
@@ -6992,6 +7118,7 @@ fn a_track_with_lengths_follows_the_track_above_it_and_its_children_follow_it() 
 // stays in the list and takes the lengths of its floor, and a lengths block on the root that fails Pass 0.
 #[test]
 fn lengths_with_no_track_to_follow_solve_like_the_frame_without_them() {
+    let rest = ScrollStates::default();
     let write = |solver: &mut LayoutSolver, is_fluid: bool| {
         let fluid = |pad: u16, font_px: u16, radius: u16, name: u8| {
             if is_fluid {
@@ -7021,7 +7148,7 @@ fn lengths_with_no_track_to_follow_solve_like_the_frame_without_them() {
         |solver, _, prims| {
             let viewport = ClipRect::from_viewport(0, 0, CQ_FLOOR.into(), 300);
             let fonts = &mut DeterministicFonts::default();
-            solver.solve(viewport, 0, -1, -1, 0, None, None, fonts, prims)
+            solver.solve(viewport, &rest, -1, -1, 0, None, None, fonts, prims)
         },
     );
 }
@@ -7075,6 +7202,7 @@ fn an_expanding_wrapping_text_that_follows_a_track_breaks_its_lines_at_its_scale
 // the used width of a row of the width before, above the ceil, below the floor and between them.
 #[test]
 fn a_frame_with_tracks_solved_at_one_width_after_another_lays_out_like_a_new_solver() {
+    let rest = ScrollStates::default();
     let mut kept = LayoutSolver::new();
     capture_host_frame(&mut kept, write_cq_tour);
     for view_w in [700, 120, 300, 120, 700] {
@@ -7087,7 +7215,7 @@ fn a_frame_with_tracks_solved_at_one_width_after_another_lays_out_like_a_new_sol
             |solver, _, prims| {
                 let viewport = ClipRect::from_viewport(0, 0, view_w, 300);
                 let fonts = &mut DeterministicFonts::default();
-                solver.solve(viewport, 0, -1, -1, 0, None, None, fonts, prims)
+                solver.solve(viewport, &rest, -1, -1, 0, None, None, fonts, prims)
             },
         );
     }
@@ -7111,6 +7239,7 @@ fn a_row_in_deficit_widens_no_child_that_follows_a_track_past_its_preferred_widt
 // the frame, and a text with only a radius and a blur that follow a track, which a resize measures again.
 #[test]
 fn a_resize_measures_again_only_the_texts_whose_width_follows_a_track() {
+    let rest = ScrollStates::default();
     let mut solver = LayoutSolver::new();
     capture_host_frame(&mut solver, |ui| {
         ui.container(CQ_TRACK, |ui| {
@@ -7127,7 +7256,7 @@ fn a_resize_measures_again_only_the_texts_whose_width_follows_a_track() {
     for (view_w, advances) in [(100, 17), (200, 4)] {
         fonts.metrics.advances = 0;
         let viewport = ClipRect::from_viewport(0, 0, view_w, 300);
-        solver.solve(viewport, 0, -1, -1, 0, None, None, &mut fonts, &mut []);
+        solver.solve(viewport, &rest, -1, -1, 0, None, None, &mut fonts, &mut []);
         assert_eq!(fonts.metrics.advances, advances, "{view_w}");
     }
 }
@@ -7136,6 +7265,7 @@ fn a_resize_measures_again_only_the_texts_whose_width_follows_a_track() {
 // and a new scale that keeps the lengths of the scale before.
 #[test]
 fn a_new_scale_with_tracks_converts_what_the_guest_wrote_and_solves_like_a_new_solver() {
+    let rest = ScrollStates::default();
     let mut kept = LayoutSolver::new();
     capture_host_frame(&mut kept, write_cq_tour);
     let written = kept.elements().to_vec();
@@ -7154,7 +7284,7 @@ fn a_new_scale_with_tracks_converts_what_the_guest_wrote_and_solves_like_a_new_s
             |solver, _, prims| {
                 let viewport = ClipRect::from_viewport(0, 0, 120, 300);
                 let fonts = &mut DeterministicFonts::default();
-                solver.solve(viewport, 0, -1, -1, 0, None, None, fonts, prims)
+                solver.solve(viewport, &rest, -1, -1, 0, None, None, fonts, prims)
             },
         );
         if scale_permille != DEFAULT_SCALE_PERMILLE {
@@ -7167,6 +7297,7 @@ fn a_new_scale_with_tracks_converts_what_the_guest_wrote_and_solves_like_a_new_s
 // takes them as the full size and moves them a second time.
 #[test]
 fn a_preedit_in_a_frame_with_a_track_solves_like_a_new_solver() {
+    let rest = ScrollStates::default();
     let build = |solver: &mut LayoutSolver| {
         let mut ui = solver.begin_host_frame(0, 0);
         ui.container(CQ_TRACK, |ui| {
@@ -7195,7 +7326,7 @@ fn a_preedit_in_a_frame_with_a_track_solves_like_a_new_solver() {
         |solver, _, prims| {
             solver.set_preedit("x");
             let fonts = &mut DeterministicFonts::default();
-            solver.solve(viewport, 0, -1, -1, 0, None, Some(focus), fonts, prims)
+            solver.solve(viewport, &rest, -1, -1, 0, None, Some(focus), fonts, prims)
         },
     );
 }
@@ -7499,7 +7630,7 @@ fn measure_layout_solve_on_ten_thousand_cards() {
             solver.forget_solve();
             solver.solve(
                 ClipRect::from_viewport(0, 0, 1000, 800),
-                400_000,
+                &scroll_root(&solver, 400_000),
                 500,
                 10,
                 0,
@@ -7548,7 +7679,7 @@ fn measure_layout_solve_on_ten_thousand_fluid_cards_with_a_baked_max_w() {
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     solver.solve(
         viewport,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -7570,7 +7701,7 @@ fn measure_layout_solve_on_ten_thousand_fluid_cards_with_a_baked_max_w() {
                 solver.forget_solve();
                 solver.solve(
                     viewport,
-                    0,
+                    &ScrollStates::default(),
                     mouse_x,
                     mouse_y,
                     0,
@@ -7600,13 +7731,14 @@ fn measure_layout_solve_on_ten_thousand_cards_under_a_track_they_do_not_follow()
 #[test]
 #[ignore]
 fn measure_layout_solve_of_cards_on_a_track_at_a_new_font_size() {
+    let rest = ScrollStates::default();
     let mut solver = LayoutSolver::new();
     write_track_cards(&mut solver, true);
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let mut solve = |solver: &mut LayoutSolver, fonts: &mut HostFonts, view_w| {
         let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
         let started = Instant::now();
-        solver.solve(viewport, 0, -1, -1, 0, None, None, fonts, &mut prims);
+        solver.solve(viewport, &rest, -1, -1, 0, None, None, fonts, &mut prims);
         started.elapsed()
     };
     for (name, solves_at_floor) in [("a new", 1), ("a known", 2)] {
@@ -7667,4 +7799,695 @@ fn measure_layout_solve_on_three_thousand_text_lines() {
 #[ignore]
 fn measure_layout_solve_on_three_thousand_selected_text_lines() {
     measure_text_lines("layout Passes 1..4, 3,000 selected text lines", true);
+}
+
+// Catches a scroll container that takes the height of its content past its `max_h`, scrolls past its last row, measures no
+// content under a height or counts no lines of its own text, and an `expand_h` pane of a wrap, a stack, a masonry or a row
+// on the baseline left at 0 px.
+#[test]
+fn a_scroll_container_measures_its_content_at_every_height_and_takes_the_height_its_parent_allows()
+{
+    let mut solver = LayoutSolver::new();
+    let mut solve_list = |rows: usize, list: Style<Ext>| {
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            ui.container(list, |ui| {
+                for _ in 0..rows {
+                    ui.element(Style::new().w(100).h(20));
+                }
+            });
+        });
+        let scrolls = ScrollStates::with_offset(SCROLLED_LIST, i32::MAX);
+        solve_scrolled(&mut solver, &scrolls, &mut []);
+        let rows: Vec<NodeRect> = (2..2 + rows)
+            .map(|index| solver.get_node_rect(index))
+            .collect();
+        (solver.get_node_rect(1), solver.scroll_containers()[0], rows)
+    };
+    let bounded = Style::new().col().scroll_y().id(SCROLLED_LIST).max_h(300);
+    let (short, record, _) = solve_list(2, bounded);
+    assert_eq!([short.h, record.content[1]], [40, 40]);
+    let (long, record, rows) = solve_list(50, bounded);
+    assert_eq!(
+        [long.h, record.content[1], record.offset[1]],
+        [300, 1000, 700]
+    );
+    let last = rows.last().unwrap();
+    assert_eq!(last.y + last.h, long.y + long.h);
+    let fixed = Style::new()
+        .col()
+        .scroll_y()
+        .id(SCROLLED_LIST)
+        .h(200)
+        .to_ext();
+    let (fixed, record, _) = solve_list(50, fixed);
+    assert_eq!(
+        [fixed.h, record.content[1], record.offset[1]],
+        [200, 1000, 800]
+    );
+
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), |ui| {
+        let text = Style::new()
+            .w(600)
+            .h(300)
+            .scroll_y()
+            .id(SCROLLED_LIST)
+            .font_size(16);
+        let lines = "line\n".repeat(49) + "last";
+        ui.text(text.text_color(HOST_TEXT_COLOR), &lines);
+    });
+    let scrolls = ScrollStates::with_offset(SCROLLED_LIST, i32::MAX);
+    solve_scrolled(&mut solver, &scrolls, &mut []);
+    let line_h = DeterministicFonts::default()
+        .metrics
+        .find_size(16)
+        .line_height();
+    assert_eq!(solver.scroll_containers()[0].content[1], 50 * line_h);
+    let text = solver.get_node_rect(1);
+    let mut bottoms = Vec::new();
+    let metrics = &mut DeterministicFonts::default().metrics;
+    solver.for_each_visible_element_line(1, metrics, |_, line| {
+        bottoms.push(line.top_y + line.line_h);
+    });
+    assert_eq!(bottoms.last().copied(), Some(i64::from(text.y + text.h)));
+
+    let parents = [
+        ("a wrap", Style::new().row().wrap().to_ext()),
+        ("a stack", Style::new().row_or_col().to_ext()),
+        ("a masonry", Style::new().masonry().to_ext()),
+        (
+            "a row on the baseline",
+            Style::new().row().baseline_cross().to_ext(),
+        ),
+    ];
+    for (name, parent) in parents {
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            ui.container(parent.w(400).h(500), |ui| {
+                let pane = Style::new()
+                    .col()
+                    .w(100)
+                    .expand_h()
+                    .scroll_y()
+                    .id(SCROLLED_LIST);
+                ui.container(pane, |ui| {
+                    for _ in 0..3 {
+                        ui.element(Style::new().w(100).h(20));
+                    }
+                });
+            });
+        });
+        solve_scrolled(&mut solver, &ScrollStates::default(), &mut []);
+        assert_eq!(solver.get_node_rect(2).h, 60, "{name}");
+    }
+}
+
+// Catches a pane of a 3-pane layout that takes the height of its content, which pushes the page past the window, and a root
+// with no `scroll_y` that scrolls.
+#[test]
+fn panes_that_expand_and_scroll_take_the_height_left_and_the_root_stays_still() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), |ui| {
+        ui.element(Style::new().w(100).h(50));
+        ui.container(Style::new().row().expand_w().expand_h(), |ui| {
+            for pane in [SCROLLED_LIST, OTHER_SCROLLED_LIST] {
+                let style = Style::new().col().w(200).expand_h().scroll_y().id(pane);
+                ui.container(style, |ui| {
+                    for _ in 0..100 {
+                        ui.element(Style::new().w(100).h(50));
+                    }
+                });
+            }
+        });
+    });
+    let scrolls = scroll_root(&solver, 300);
+    solve_scrolled(&mut solver, &scrolls, &mut []);
+    assert_eq!(solver.find_root_scroll(), None);
+    assert_eq!(solver.get_node_rect(0).h, 600);
+    for pane in [3, 104] {
+        assert_eq!(solver.get_node_rect(pane).h, 550);
+        assert_eq!(solver.get_node_rect(pane).y, 50);
+    }
+    assert!(
+        solver
+            .scroll_containers()
+            .iter()
+            .all(|record| record.content[1] == 5000)
+    );
+}
+
+// Catches a pane with `expand_h` and `scroll_y` that gives no height to a parent sized by its children and ends at 0 px, a
+// pane that a cut of its parent leaves past the bottom of the parent, a row that stretches a pane only up to its content,
+// two panes that share a cut evenly or past a `min_h`, and a pane under a parent with a given height that stops taking the
+// height left.
+#[test]
+fn a_pane_under_a_parent_sized_by_its_children_gives_its_content_and_takes_the_cut() {
+    #[rustfmt::skip]
+    struct PaneCase {
+        name       : &'static str,
+        parent     : Style<Ext>,
+        beside_h   : u16,
+        contents   : &'static [u16],
+        last_min_h : u16,
+        parent_h   : i32,
+        pane_hs    : &'static [i32],
+    }
+    let col = Style::new().col().w(300);
+    let row = Style::new().row().w(300);
+    let cases = [
+        PaneCase {
+            name: "a col with no height",
+            parent: col.to_ext(),
+            beside_h: 30,
+            contents: &[1000],
+            last_min_h: 0,
+            parent_h: 1030,
+            pane_hs: &[1000],
+        },
+        PaneCase {
+            name: "a col with max_h",
+            parent: col.max_h(400),
+            beside_h: 30,
+            contents: &[1000],
+            last_min_h: 0,
+            parent_h: 400,
+            pane_hs: &[370],
+        },
+        PaneCase {
+            name: "a col with a height",
+            parent: col.h(400).to_ext(),
+            beside_h: 30,
+            contents: &[1000],
+            last_min_h: 0,
+            parent_h: 400,
+            pane_hs: &[370],
+        },
+        PaneCase {
+            name: "a row with no height",
+            parent: row.to_ext(),
+            beside_h: 500,
+            contents: &[1000],
+            last_min_h: 0,
+            parent_h: 1000,
+            pane_hs: &[1000],
+        },
+        PaneCase {
+            name: "a row with max_h",
+            parent: row.max_h(600),
+            beside_h: 500,
+            contents: &[1000],
+            last_min_h: 0,
+            parent_h: 600,
+            pane_hs: &[600],
+        },
+        PaneCase {
+            name: "a col with min_h",
+            parent: col.min_h(400),
+            beside_h: 30,
+            contents: &[100],
+            last_min_h: 0,
+            parent_h: 400,
+            pane_hs: &[370],
+        },
+        PaneCase {
+            name: "a col with expand_h under the root",
+            parent: col.expand_h().to_ext(),
+            beside_h: 30,
+            contents: &[1000],
+            last_min_h: 0,
+            parent_h: 600,
+            pane_hs: &[570],
+        },
+        PaneCase {
+            name: "two panes under a col with max_h",
+            parent: col.max_h(400),
+            beside_h: 0,
+            contents: &[1000, 200],
+            last_min_h: 0,
+            parent_h: 400,
+            pane_hs: &[333, 67],
+        },
+        PaneCase {
+            name: "two panes under a col with max_h, the second with min_h",
+            parent: col.max_h(400),
+            beside_h: 0,
+            contents: &[1000, 200],
+            last_min_h: 150,
+            parent_h: 400,
+            pane_hs: &[250, 150],
+        },
+    ];
+    let ids = [SCROLLED_LIST, OTHER_SCROLLED_LIST];
+    for case in cases {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            ui.container(case.parent, |ui| {
+                if case.beside_h > 0 {
+                    ui.element(Style::new().w(100).h(case.beside_h));
+                }
+                for (at, (&content_h, &id)) in case.contents.iter().zip(&ids).enumerate() {
+                    let pane = Style::new().col().w(200).expand_h().scroll_y().id(id);
+                    let row = |ui: &mut Ui<&mut LayoutSolver>| {
+                        ui.element(Style::new().w(100).h(content_h));
+                    };
+                    if at + 1 == case.contents.len() && case.last_min_h > 0 {
+                        ui.container(pane.min_h(case.last_min_h), row);
+                    } else {
+                        ui.container(pane, row);
+                    }
+                }
+            });
+        });
+        let name = case.name;
+        let mut scrolls = ScrollStates::default();
+        for &id in &ids {
+            scrolls = scrolls.add_offset(id, i32::MAX);
+        }
+        solve_scrolled(&mut solver, &scrolls, &mut []);
+        assert_eq!(solver.get_node_rect(1).h, case.parent_h, "{name}");
+        let records = solver.scroll_containers().to_vec();
+        let pane_hs: Vec<i32> = (records.iter())
+            .map(|record| solver.get_node_rect(record.index as usize).h)
+            .collect();
+        assert_eq!(pane_hs, case.pane_hs, "{name}");
+        for (record, &content_h) in records.iter().zip(case.contents) {
+            let pane = solver.get_node_rect(record.index as usize);
+            let max_scroll = (i32::from(content_h) - pane.h).max(0);
+            assert_eq!(solver.calculate_max_scroll(record)[1], max_scroll, "{name}");
+            let last_row = solver.get_node_rect(record.index as usize + 1);
+            if max_scroll > 0 {
+                assert_eq!(last_row.y + last_row.h, pane.y + pane.h, "{name}");
+            }
+        }
+    }
+}
+
+// Catches an element of a list inside a page that misses one of the two offsets, an overlay child of a list that follows its
+// scroll, the text of a scroll container that stays where it was, and two `ScrollStates` built apart with other offsets
+// that place the solver once.
+#[test]
+fn a_list_inside_a_page_moves_its_flow_by_both_offsets_and_keeps_its_overlay_in_place() {
+    let mut solver = LayoutSolver::new();
+    write_nested_list(&mut solver);
+    let rest = ScrollStates::default();
+    solve_scrolled(&mut solver, &rest, &mut []);
+    let list_at_rest = solver.get_node_rect(2);
+    let text = 3;
+    let row_at_rest = solver.get_node_rect(4);
+    let overlay = 4 + NESTED_ROWS;
+    let overlay_at_rest = solver.get_node_rect(overlay);
+    let read_line_tops = |solver: &LayoutSolver| {
+        let mut tops = HashMap::new();
+        let metrics = &mut DeterministicFonts::default().metrics;
+        solver.for_each_visible_element_line(text, metrics, |_, line| {
+            tops.insert(line.byte_offset, line.top_y);
+        });
+        tops
+    };
+    let text_at_rest = read_line_tops(&solver);
+    let scrolled = (ScrollStates::with_offset(0, 50).add_offset(SCROLLED_LIST, 30))
+        .add_offset(OTHER_SCROLLED_LIST, 20);
+    solve_scrolled(&mut solver, &scrolled, &mut []);
+    assert_eq!(solver.get_node_rect(2).y, list_at_rest.y - 50);
+    assert_eq!(solver.get_node_rect(4).y, row_at_rest.y - 80);
+    assert_eq!(solver.get_node_rect(overlay).y, overlay_at_rest.y - 50);
+    let text_scrolled = read_line_tops(&solver);
+    let shared = (text_scrolled.iter())
+        .find_map(|(byte, top)| text_at_rest.get(byte).map(|rest| rest - top))
+        .unwrap();
+    assert_eq!(shared, 100);
+
+    let first = ScrollStates::with_offset(0, 50);
+    solve_scrolled(&mut solver, &first, &mut []);
+    assert_eq!(solver.get_node_rect(4).y, row_at_rest.y - 50);
+    let second = ScrollStates::with_offset(0, 80);
+    solve_scrolled(&mut solver, &second, &mut []);
+    assert_eq!(solver.get_node_rect(4).y, row_at_rest.y - 80);
+}
+
+// Catches a row that scrolls and centers a child taller than itself above its top, where the scroll can never reach it.
+#[test]
+fn a_scroll_container_starts_a_child_taller_than_itself_at_its_start() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), |ui| {
+        let row = Style::new()
+            .row()
+            .center_cross()
+            .center_main()
+            .scroll_y()
+            .id(SCROLLED_LIST);
+        ui.container(row.w(300).h(100), |ui| {
+            ui.element(Style::new().w(500).h(400));
+        });
+        let column = Style::new()
+            .col()
+            .center_main()
+            .scroll_y()
+            .id(OTHER_SCROLLED_LIST);
+        ui.container(column.w(300).h(100), |ui| {
+            ui.element(Style::new().w(100).h(400));
+        });
+    });
+    solve_scrolled(&mut solver, &ScrollStates::default(), &mut []);
+    for [container, child] in [[1, 2], [3, 4]] {
+        let [container, child] = [container, child].map(|index| solver.get_node_rect(index));
+        assert_eq!([child.x, child.y], [container.x, container.y]);
+    }
+}
+
+// Catches scrollbars written at the end of the frame, over an overlay that follows the list, a scrollbar of a list with
+// `hide_scrollbar` or with a content that fits, a thumb that no ancestor clips, a border written under the content that
+// scrolls, and a border at the close that misses the paint of the hover.
+#[test]
+fn each_scroll_container_closes_with_its_border_and_its_thumb_right_after_its_subtree() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().scroll_y().bg(HOST_ROOT_BG), |ui| {
+        let border = Paint::new().border(PAINT_BORDER, 2);
+        let list = Style::new()
+            .col()
+            .scroll_y()
+            .id(SCROLLED_LIST)
+            .w(300)
+            .h(200);
+        ui.container(list.border(LIST_BORDER, 2).hover(border), |ui| {
+            for _ in 0..20 {
+                ui.element(Style::new().w(300).h(40).bg(PAINT_REST_BG));
+            }
+        });
+        ui.element(Style::new().overlay().w(10).h(10).bg(PAINT_ACTIVE_BG));
+        let hidden = Style::new()
+            .col()
+            .scroll_y()
+            .hide_scrollbar()
+            .id(OTHER_SCROLLED_LIST);
+        ui.container(hidden.w(300).h(100), |ui| {
+            for _ in 0..20 {
+                ui.element(Style::new().w(300).h(40).bg(PAINT_HOVER_BG));
+            }
+        });
+        let short = Style::new().col().scroll_y().id(THIRD_SCROLLED_LIST);
+        ui.container(short.w(300).h(100), |ui| {
+            ui.element(Style::new().w(300).h(40).bg(PAINT_HOVER_BG));
+        });
+        ui.element(Style::new().w(10).h(3000));
+    });
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let scrolls = scroll_root(&solver, 150);
+    let list = |solver: &LayoutSolver| solver.get_node_rect(1);
+    let viewport = ClipRect::from_viewport(0, 0, 800, 600);
+    let fonts = &mut DeterministicFonts::default();
+    solver.solve(viewport, &scrolls, -1, -1, 0, None, None, fonts, &mut prims);
+    let rect = list(&solver);
+    assert!(rect.y < 0 && rect.y + rect.h > 0);
+    let solved = solver.solve(
+        viewport,
+        &scrolls,
+        20,
+        rect.y + rect.h - 5,
+        0,
+        None,
+        None,
+        fonts,
+        &mut prims,
+    );
+    let prims = &prims[..solved.emitted_primitives];
+    let is_thumb =
+        |primitive: &GpuPrimitive| [THUMB_REST_FILL, THUMB_HOT_FILL].contains(&primitive.bg_color);
+    let thumbs: Vec<usize> = (0..prims.len())
+        .filter(|&at| is_thumb(&prims[at]))
+        .collect();
+    assert_eq!(
+        thumbs.len(),
+        2,
+        "the list and the root, the hidden and the short bar left out"
+    );
+    let last_row = (prims.iter())
+        .rposition(|primitive| primitive.bg_color == PAINT_REST_BG)
+        .unwrap();
+    let overlay = (prims.iter())
+        .position(|primitive| primitive.bg_color == PAINT_ACTIVE_BG)
+        .unwrap();
+    let border = (prims.iter())
+        .position(|primitive| primitive.bg_color == 0 && primitive.border_color != 0)
+        .unwrap();
+    assert!(last_row < border && border < thumbs[0] && thumbs[0] < overlay);
+    assert_eq!(prims[border].border_color, PAINT_BORDER);
+    assert_eq!(thumbs[1], prims.len() - 1);
+    let list_thumb = prims[thumbs[0]];
+    let clip_min_y = (list_thumb.clip_min_xy >> 16) as i32;
+    assert!(list_thumb.pos[1] < 0.0 && clip_min_y >= 0);
+}
+
+// Catches a thumb placed inside the border a hover paints, which leaves the band that takes the presses and jumps each time
+// the hover comes or goes.
+#[test]
+fn the_thumb_of_a_list_keeps_its_band_while_a_hover_thickens_the_border() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col(), |ui| {
+        let list = Style::new()
+            .col()
+            .scroll_y()
+            .id(SCROLLED_LIST)
+            .w(300)
+            .h(200);
+        let thick = Paint::new().border(PAINT_BORDER, 4);
+        ui.container(list.border(LIST_BORDER, 1).hover(thick), |ui| {
+            for _ in 0..20 {
+                ui.element(Style::new().w(300).h(40).bg(PAINT_REST_BG));
+            }
+        });
+    });
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let viewport = ClipRect::from_viewport(0, 0, 800, 600);
+    let fonts = &mut DeterministicFonts::default();
+    let scrolls = ScrollStates::default();
+    let mut solve = |[mx, my]: [i32; 2]| {
+        let solved = solver.solve(viewport, &scrolls, mx, my, 0, None, None, fonts, &mut prims);
+        let prims = &prims[..solved.emitted_primitives];
+        let thumb = (prims.iter())
+            .find(|primitive| primitive.bg_color == THUMB_REST_FILL)
+            .unwrap();
+        let is_thick = (prims.iter()).any(|primitive| primitive.border_color == PAINT_BORDER);
+        ([thumb.pos, thumb.size], is_thick)
+    };
+    let (at_rest, rest_is_thick) = solve(NO_POINTER);
+    let (hovered, hover_is_thick) = solve([150, 100]);
+    assert_eq!([rest_is_thick, hover_is_thick], [false, true]);
+    assert_eq!(hovered, at_rest);
+    let band = solver.calculate_scroll_band(1, DEFAULT_SCALE_PERMILLE);
+    let [[x, y], [w, h]] = at_rest;
+    assert!(x >= band.min_x as f32 && x + w <= band.max_x as f32);
+    assert!(y >= band.min_y as f32 && y + h <= band.max_y as f32);
+}
+
+// Catches nested scroll containers with huge content scrolled to their ends, whose starts sum past `i32::MIN` and overflow
+// the box of a shadow.
+#[test]
+fn five_nested_lists_of_huge_content_scrolled_to_their_ends_solve() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    let ids = [
+        SCROLLED_LIST,
+        OTHER_SCROLLED_LIST,
+        THIRD_SCROLLED_LIST,
+        FOURTH_SCROLLED_LIST,
+        FIFTH_SCROLLED_LIST,
+    ];
+    fn write_level(ui: &mut Ui<&mut LayoutSolver>, ids: &[u64]) {
+        let Some((&id, inner)) = ids.split_first() else {
+            return;
+        };
+        ui.container(Style::new().col().scroll_y().id(id).w(100).h(100), |ui| {
+            write_level(ui, inner);
+            ui.container(
+                Style::new().col().w(100).shadow(4).bg(PAINT_REST_BG),
+                |ui| {
+                    for _ in 0..8193 {
+                        ui.element(Style::new().w(10).h(u16::MAX));
+                    }
+                },
+            );
+        });
+    }
+    ui.container(Style::new().col(), |ui| write_level(ui, &ids));
+    let mut scrolls = ScrollStates::with_offset(ids[0], i32::MAX);
+    for id in &ids[1..] {
+        scrolls = scrolls.add_offset(*id, i32::MAX);
+    }
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let solved = solve_scrolled(&mut solver, &scrolls, &mut prims);
+    assert!(solved.emitted_primitives > 0);
+    assert!(
+        solver
+            .scroll_containers()
+            .iter()
+            .all(|record| record.offset[1] > 0)
+    );
+}
+
+// Catches a frame whose child comes after the subtree of its parent closed, which a stack of open containers that trusts the
+// tree order would read past its end.
+#[test]
+fn a_child_after_the_subtree_of_its_scroll_container_closed_paints() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let element = |parent_idx: u32, layout_flags: u32, id: u64, height: u16| UiElement {
+        id,
+        parent_idx,
+        layout_flags,
+        width: 100,
+        height,
+        bg_color: HOST_ROOT_BG,
+        ..UiElement::default()
+    };
+    let elements = [
+        element(u32::MAX, CONTAINER_COL | LAYOUT_SCROLL_Y, 0, 0),
+        element(0, CONTAINER_COL | LAYOUT_SCROLL_Y, SCROLLED_LIST, 50),
+        element(1, 0, 0, 40),
+        element(0, 0, 0, 10),
+        element(1, 0, 0, 20),
+    ];
+    arena.capture(&mut solver, &elements, 0).unwrap();
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let solved = solve_scrolled(&mut solver, &ScrollStates::default(), &mut prims);
+    let late_child = solver.get_node_rect(4);
+    assert!(late_child.y < solver.get_node_rect(1).y + 50);
+    find_box(&prims[..solved.emitted_primitives], late_child);
+}
+
+// Catches a watched list that reports the content and the scroll of the root, and a watched element inside a scrolled list
+// of a scrolled page that misses one of the scrolls.
+#[test]
+fn a_watched_list_reports_its_content_and_scroll_and_an_element_in_it_follows_both_scrolls() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let mut elements = build_list_frame(20, true, LAYOUT_SCROLL_Y);
+    elements[2].layout_flags |= WATCH_ALL_WITH_SCROLL << WATCH_SHIFT;
+    elements[3 + 10] = UiElement {
+        id: ROW,
+        layout_flags: WATCH_BOX_AND_VIS << WATCH_SHIFT,
+        ..elements[3 + 10]
+    };
+    arena.capture(&mut solver, &elements, 0).unwrap();
+    let scrolls = ScrollStates::with_offset(0, 50).add_offset(SCROLLED_LIST, 30);
+    solve_scrolled(&mut solver, &scrolls, &mut []);
+    let mut entries = Vec::new();
+    solver.build_watch_entries(&[], &mut entries);
+    let list = entries
+        .iter()
+        .find(|entry| entry.id == SCROLLED_LIST)
+        .unwrap();
+    assert_eq!([list.content_h, list.h], [800, 300]);
+    assert_eq!(list.scroll_y, 30);
+    let row = entries.iter().find(|entry| entry.id == ROW).unwrap();
+    assert_eq!(row.y, 100 - 50 + 10 * 40 - 30);
+}
+
+// Catches the sentence each refusal of a scroll prints, and a valid frame whose records leave the check of the ids out of
+// the order of the elements.
+#[test]
+fn a_scroll_refusal_prints_its_sentence_and_a_valid_frame_keeps_its_records_in_order() {
+    let scroll = |index, reason| LayoutError::InvalidScroll { index, reason };
+    let input_flags = CONTAINER_COL | TEXT_INPUT_LEAF | LAYOUT_SCROLL_Y;
+    let sentences = [
+        (
+            scroll(1, IdRefusal::Zero),
+            "element 1 scrolls with the id 0",
+        ),
+        (
+            scroll(1, IdRefusal::Disabled),
+            "element 1 scrolls with DISABLED_ID",
+        ),
+        (
+            scroll(2, IdRefusal::Repeated),
+            "element 2 scrolls with the id of another scroll container",
+        ),
+        (
+            LayoutError::UnsupportedLayoutFlags {
+                index: 1,
+                flags: input_flags,
+            },
+            "element 1 has the layout flags 0x01000040, with a value this Host does not lay out",
+        ),
+    ];
+    for (error, sentence) in sentences {
+        assert_eq!(error.to_string(), sentence);
+    }
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
+        ..UiElement::default()
+    };
+    let list = |id: u64| UiElement {
+        id,
+        parent_idx: 0,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
+        ..UiElement::default()
+    };
+    let passed = [root, list(3), list(2), list(1)];
+    assert_eq!(arena.capture(&mut solver, &passed, 0), Ok(()));
+    let records = solver.scroll_containers().iter();
+    let order: Vec<[u64; 2]> = records
+        .map(|record| [record.index.into(), record.id])
+        .collect();
+    assert_eq!(order, [[0, 0], [1, 3], [2, 2], [3, 1]]);
+}
+
+// Catches a page of the Host whose scroll containers share an id or have none, which no Pass 0 checks there.
+#[test]
+fn every_page_of_the_host_passes_the_check_of_the_scroll_ids() {
+    let mut solver = LayoutSolver::new();
+    let settings = SettingsState::default();
+    for page in [HostPage::Home, HostPage::Licenses, HostPage::Settings] {
+        let mut ui = solver.begin_host_frame(0, 0);
+        page.build(&mut ui, &settings);
+        assert!(solver.find_root_scroll().is_some());
+        assert_eq!(solver.frame.check_scroll_ids(), Ok(()));
+    }
+    let mut ui = solver.begin_host_frame(0, 0);
+    build_status_page(&mut ui, "nak://example.org/page", "Loading");
+    assert_eq!(solver.frame.check_scroll_ids(), Ok(()));
+}
+
+fn solve_scrolled(
+    solver: &mut LayoutSolver,
+    scrolls: &ScrollStates,
+    prims: &mut [GpuPrimitive],
+) -> LayoutSolveResult {
+    let viewport = ClipRect::from_viewport(0, 0, 800, 600);
+    let fonts = &mut DeterministicFonts::default();
+    solver.solve(viewport, scrolls, -1, -1, 0, None, None, fonts, prims)
+}
+
+fn write_nested_list(solver: &mut LayoutSolver) {
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().scroll_y(), |ui| {
+        ui.element(Style::new().w(100).h(100));
+        let list = Style::new()
+            .col()
+            .scroll_y()
+            .id(SCROLLED_LIST)
+            .w(300)
+            .h(300);
+        ui.container(list, |ui| {
+            let text = Style::new().w(300).h(60).scroll_y().id(OTHER_SCROLLED_LIST);
+            ui.text(
+                text.font_size(16).text_color(HOST_TEXT_COLOR),
+                &"line\n".repeat(20),
+            );
+            for _ in 0..NESTED_ROWS {
+                ui.element(Style::new().w(300).h(40));
+            }
+            ui.element(Style::new().overlay().w(10).h(10));
+        });
+        ui.element(Style::new().w(100).h(2000));
+    });
 }

@@ -177,7 +177,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let tick = (frame.timestamp_us / ANIMATION_STEP_US) as u32;
     apply_click(app, frame.clicked_id, tick);
     let section = app.section;
-    let root = Style::new().col().bg(ui.theme.bg);
+    let root = Style::new().col().scroll_y().bg(ui.theme.bg);
     let root = if is_shown(section, CANVAS_SECTION) {
         root.id(ROOT).watch()
     } else {

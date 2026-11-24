@@ -2314,7 +2314,7 @@ mod tests {
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solver.solve(
             ClipRect::from_viewport(0, 0, 800, 600),
-            0,
+            &crate::scroll::ScrollStates::default(),
             0,
             0,
             0,

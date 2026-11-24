@@ -252,6 +252,7 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
     let theme = ui.theme;
     let page = Style::new()
         .col()
+        .scroll_y()
         .center_main()
         .center_cross()
         .pad(PAGE_PADDING)
@@ -315,6 +316,7 @@ fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
     let theme = ui.theme;
     let page = Style::new()
         .col()
+        .scroll_y()
         .pad(PAGE_PADDING)
         .gap(LICENSE_GAP)
         .bg(theme.surface);
@@ -334,6 +336,7 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
     let theme = ui.theme;
     let page = Style::new()
         .col()
+        .scroll_y()
         .center_cross()
         .pad_xy(PAGE_PADDING, SETTINGS_PADDING_Y)
         .bg(theme.surface);
@@ -810,7 +813,7 @@ mod tests {
             let viewport = ClipRect::from_viewport(0, 0, inner_w + 2 * padding, 2000);
             solver.solve(
                 viewport,
-                0,
+                &crate::scroll::ScrollStates::default(),
                 -1,
                 -1,
                 0,
@@ -1106,7 +1109,7 @@ mod tests {
         let viewport = ClipRect::from_viewport(0, 0, pane_w, PANE_HEIGHT);
         solver.solve(
             viewport,
-            0,
+            &crate::scroll::ScrollStates::default(),
             -1,
             -1,
             0,

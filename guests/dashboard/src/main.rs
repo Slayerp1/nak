@@ -96,7 +96,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let step = app.step;
     let masonry = app.layout == Layout::Masonry;
     let theme = ui.theme;
-    ui.container(Style::new().col().bg(theme.bg), |ui| {
+    ui.container(Style::new().col().scroll_y().bg(theme.bg), |ui| {
         let page = Style::new().col().expand_w().pad(16).gap(12);
         ui.container(page, |ui| {
             ui.element(Style::new().h(BAR_ROW_HEIGHT));

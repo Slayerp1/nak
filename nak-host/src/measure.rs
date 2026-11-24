@@ -7,17 +7,19 @@ use ash::vk;
 
 use crate::glyphs::HostFonts;
 use crate::input_region::{InputQueue, calculate_max_inserted, write_input_region};
+use crate::layout::tests::{TestArena, scroll_root};
 use crate::layout::{CapturedFrame, ClipRect, LayoutSolver};
 use crate::os::startup::StartupTimer;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
 use crate::renderer::{RING_SLOT_BYTES, VulkanBase};
 use crate::sandbox::test_support::{TEST_KEY, read_doom_image, signed_image, test_header};
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
+use crate::scroll::ScrollStates;
 use crate::text_edit::TextEdit;
 use crate::view::{FrameTimings, GuestAddress, View};
 use nak_abi::{
-    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FrameContext, GpuPrimitive, TextSplice,
-    UiElement,
+    CONTAINER_COL, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FrameContext, GpuPrimitive,
+    LAYOUT_SCROLL_Y, TextSplice, UiElement,
 };
 use nak_ui::{TextSpliceInput, item_id};
 
@@ -39,6 +41,15 @@ const POINTER_OUTSIDE: [i32; 2] = [-1, -1];
 const OPEN_ID_NAME: &str = "open";
 const MEASURED_DASHBOARD_FRAMES: u64 = 10;
 const MEASURED_SHOWCASE_FRAMES: u64 = 1000;
+const SCROLL_LISTS: u32 = 200;
+const ROWS_PER_LIST: usize = 50;
+const LIST_ID_NAME: &str = "list";
+const LIST_W: u16 = 600;
+const LIST_BOX_H: u16 = 300;
+const LIST_ROW_H: u16 = 40;
+const LIST_ROW_BG: u32 = 0x2020_20FF;
+const SCROLLED_LIST_AT: u32 = 1;
+const LIST_SCROLL_PX: i32 = 100;
 const OTHER_NO_POINTER: i32 = -2;
 const VIEW_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
 const DRAW_EXTENT: vk::Extent2D = vk::Extent2D {
@@ -219,11 +230,25 @@ fn measure_fresh_solve(
     let view_rect = ClipRect::from_viewport(0, 0, view_w, VIEW_H);
     let elements = solver.elements().len();
     let [mouse_x, mouse_y] = pointer;
-    let mut solve = |scroll_y| {
+    solver.solve(
+        view_rect,
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut fonts,
+        &mut primitives,
+    );
+    let content_h = solver.calculate_root_content_h();
+    let scroll_y = calculate_scroll_y(content_h, scroll_share);
+    let scrolls = scroll_root(&solver, scroll_y);
+    let mut solve = || {
         solver.forget_solve();
         solver.solve(
             view_rect,
-            scroll_y,
+            &scrolls,
             mouse_x,
             mouse_y,
             0,
@@ -233,16 +258,14 @@ fn measure_fresh_solve(
             &mut primitives,
         )
     };
-    let content_h = solve(0).content_h;
-    let scroll_y = calculate_scroll_y(content_h, scroll_share);
-    let solved = solve(scroll_y);
+    let solved = solve();
     println!(
         "{name}: {elements} elements, content_h {content_h} px, scroll_y {scroll_y} px, {} primitives emitted, {} dropped",
         solved.emitted_primitives, solved.dropped_primitives
     );
     measure(name, "element", || {
         for _ in 0..frames {
-            solve(scroll_y);
+            solve();
         }
         frames * elements as u64
     });
@@ -258,12 +281,13 @@ fn measure_dashboard_solve_again(
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let mut fonts = HostFonts::new();
     let elements = solver.elements().len();
-    let mut solve = |state: usize, scroll_y| {
+    let top = ScrollStates::default();
+    let mut solve = |solver: &mut LayoutSolver, state: usize, scrolls: &ScrollStates| {
         let view_rect = ClipRect::from_viewport(0, 0, view_widths[state], VIEW_H);
         let [mouse_x, mouse_y] = pointers[state];
         solver.solve(
             view_rect,
-            scroll_y,
+            scrolls,
             mouse_x,
             mouse_y,
             0,
@@ -273,15 +297,24 @@ fn measure_dashboard_solve_again(
             &mut primitives,
         )
     };
-    let content_h = solve(0, 0).content_h;
+    solve(&mut solver, 0, &top);
+    let content_h = solver.calculate_root_content_h();
     let scroll_ys = scroll_shares.map(|share| calculate_scroll_y(content_h, share));
+    // @INVARIANT Two states at one scroll share one `ScrollStates`, so the solve skips the place as it does for a View
+    let first = scroll_root(&solver, scroll_ys[0]);
+    let second = scroll_root(&solver, scroll_ys[1]);
+    let scrolls = if scroll_ys[0] == scroll_ys[1] {
+        [&first, &first]
+    } else {
+        [&first, &second]
+    };
     println!(
         "{name}: {elements} elements, widths {view_widths:?} px, scroll_y {scroll_ys:?} px, pointers {pointers:?}"
     );
     measure(name, "element", || {
         for frame in 0..MEASURED_DASHBOARD_FRAMES {
             let state = (frame % 2) as usize;
-            solve(state, scroll_ys[state]);
+            solve(&mut solver, state, scrolls[state]);
         }
         MEASURED_DASHBOARD_FRAMES * elements as u64
     });
@@ -292,7 +325,7 @@ fn find_open_button_centers() -> [[i32; 2]; 2] {
     let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
     solver.solve(
         view_rect,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -335,6 +368,36 @@ fn open_dashboard_view() -> View {
     );
     view.render(build_view_context(), &mut FrameTimings::default());
     view
+}
+
+// A page that scrolls with `SCROLL_LISTS` lists of `ROWS_PER_LIST` rows, each list a scroll container with its own id
+fn build_scroll_lists() -> Vec<UiElement> {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
+        ..UiElement::default()
+    };
+    let mut elements = vec![root];
+    for at in 0..SCROLL_LISTS {
+        let list_index = elements.len() as u32;
+        elements.push(UiElement {
+            id: item_id(LIST_ID_NAME, at),
+            parent_idx: 0,
+            layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
+            width: LIST_W,
+            height: LIST_BOX_H,
+            ..UiElement::default()
+        });
+        let row = UiElement {
+            parent_idx: list_index,
+            width: LIST_W,
+            height: LIST_ROW_H,
+            bg_color: LIST_ROW_BG,
+            ..UiElement::default()
+        };
+        elements.extend(std::iter::repeat_n(row, ROWS_PER_LIST));
+    }
+    elements
 }
 
 struct CapturedDashboard {
@@ -488,7 +551,7 @@ fn measure_paste_into_a_text_area() {
         solver.forget_solve();
         solver.solve(
             view_rect,
-            0,
+            &ScrollStates::default(),
             -1,
             -1,
             0,
@@ -593,6 +656,67 @@ fn measure_dashboard_solve_again_at_another_scroll() {
 
 #[test]
 #[ignore]
+fn measure_scroll_lists_place_and_emit_at_another_list_scroll() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    arena
+        .capture(&mut solver, &build_scroll_lists(), 0)
+        .unwrap();
+    let elements = solver.elements().len();
+    let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let mut fonts = HostFonts::new();
+    let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
+    let list = item_id(LIST_ID_NAME, SCROLLED_LIST_AT);
+    let offsets = [0, LIST_SCROLL_PX];
+    // @INVARIANT The two states have two `ScrollStates`, so every solve places the page again at the offset of the list
+    let scrolls = offsets.map(|offset_y| ScrollStates::with_offset(list, offset_y));
+    let mut solve = |scrolls: &ScrollStates| {
+        solver.solve(
+            view_rect,
+            scrolls,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut fonts,
+            &mut primitives,
+        )
+    };
+    solve(&scrolls[0]);
+    let name = format!(
+        "{SCROLL_LISTS} lists of {ROWS_PER_LIST} rows place and emit, {VIEW_W} px, a list at two offsets"
+    );
+    println!("{name}: {elements} elements, list {SCROLLED_LIST_AT} at {offsets:?} px");
+    measure(&name, "element", || {
+        for frame in 0..MEASURED_DASHBOARD_FRAMES {
+            solve(&scrolls[(frame % 2) as usize]);
+        }
+        MEASURED_DASHBOARD_FRAMES * elements as u64
+    });
+}
+
+#[test]
+#[ignore]
+fn measure_scroll_lists_pass0() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    arena
+        .capture(&mut solver, &build_scroll_lists(), 0)
+        .unwrap();
+    let view = arena.view();
+    let elements = solver.elements().len() as u64;
+    let name = format!("{SCROLL_LISTS} lists of {ROWS_PER_LIST} rows Pass 0");
+    measure(&name, "element", || {
+        for _ in 0..MEASURED_DASHBOARD_FRAMES {
+            solver.capture_and_validate_pass0(&view).unwrap();
+        }
+        MEASURED_DASHBOARD_FRAMES * elements
+    });
+}
+
+#[test]
+#[ignore]
 fn measure_dashboard_solve_again_at_another_pointer() {
     measure_dashboard_solve_again(
         "dashboard hit test and emit, 1280 px, top, two cards",
@@ -638,7 +762,7 @@ fn measure_dashboard_draw_on_the_gpu() {
     let mut fonts = HostFonts::new();
     let solved = solver.solve(
         view_rect,
-        0,
+        &ScrollStates::default(),
         -1,
         -1,
         0,
@@ -699,7 +823,7 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
                     let started = Instant::now();
                     let solved = solver.solve(
                         view_rect,
-                        0,
+                        &ScrollStates::default(),
                         -1,
                         -1,
                         0,

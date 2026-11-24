@@ -15,13 +15,9 @@ use nak_abi::{
 use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ICON_FONT_SIZE, Style, TAB_FONT_SIZE,
     TAB_MIN_WIDTH, Theme, Tone, Ui, Variant, calculate_tab_label_width, icon_text, id, item_id,
-    with_alpha,
 };
 
 pub(super) const BAR_PADDING_X: u16 = 4;
-pub(super) const SCROLLBAR_BAND_PX: u16 = 14;
-pub(super) const SCROLLBAR_THUMB_PX: u16 = 6;
-pub(super) const SCROLLBAR_HOT_THUMB_PX: u16 = 10;
 pub(super) const TAB_ID_NAME: &str = "tab";
 pub(super) const TAB_CLOSE_ID_NAME: &str = "tab_close";
 pub(super) const RELOAD_VIEW_ID_NAME: &str = "reload_view";
@@ -30,7 +26,6 @@ pub(super) const BAR_RELOAD_ID_NAME: &str = "bar_reload";
 pub(super) const VIEW_CLOSE_ID_NAME: &str = "view_close";
 pub(super) const RESUME_ID_NAME: &str = "resume";
 pub(super) const ZOOM_RESET_ID_NAME: &str = "zoom_reset";
-pub(super) const SCROLLBAR_ID_NAME: &str = "scrollbar";
 pub(super) const MENU: u64 = id("menu");
 pub(super) const OPEN_LICENSES: u64 = id("open_licenses");
 pub(super) const OPEN_SETTINGS: u64 = id("open_settings");
@@ -58,7 +53,6 @@ const TAB_MAX_WIDTH: u32 = 220;
 const BANNER_GAP: u16 = 8;
 const DIVIDER_BAND_PX: u16 = 8;
 const DIVIDER_LINE_PX: u16 = 2;
-const SCROLLBAR_REST_ALPHA: u8 = 0x80;
 const MENU_WIDTH: u16 = 144;
 const MENU_PADDING: u16 = 4;
 const MENU_GAP: u16 = 2;
@@ -152,51 +146,6 @@ pub(super) fn write_window_bar(
         );
         ui.icon_button(DEVTOOLS, ICON_DEVTOOLS, Variant::Ghost);
     });
-}
-
-pub(super) fn write_scrollbars(
-    ui: &mut Ui<&mut LayoutSolver>,
-    tab: &Tab,
-    rects: &[ClipRect; 4],
-    highlighted: Option<usize>,
-    scale_permille: u16,
-) {
-    let theme = ui.theme;
-    let band_px = to_device(SCROLLBAR_BAND_PX, scale_permille);
-    for (index, (view, &rect)) in tab.views.iter().zip(rects).enumerate() {
-        let Some(thumb) = view.calculate_scroll_thumb(scale_permille) else {
-            continue;
-        };
-        let is_highlighted = highlighted == Some(index);
-        let width = if is_highlighted {
-            SCROLLBAR_HOT_THUMB_PX
-        } else {
-            SCROLLBAR_THUMB_PX
-        };
-        let color = if is_highlighted {
-            theme.text_muted
-        } else {
-            with_alpha(theme.text_muted, SCROLLBAR_REST_ALPHA)
-        };
-        let band = Style::new()
-            .overlay()
-            .col()
-            .center_cross()
-            .offset(rect.max_x - i32::from(band_px), rect.min_y)
-            .w(band_px)
-            .h(rect.get_height())
-            .id(item_id(SCROLLBAR_ID_NAME, index as u32));
-        ui.device_px_container(band, |ui| {
-            let gap = Style::new().h(clamp_to_u16(thumb.offset as u32));
-            ui.device_px_container(gap, |_| {});
-            let bar = Style::new()
-                .w(to_device(width, scale_permille))
-                .h(clamp_to_u16(thumb.length as u32))
-                .radius(to_device(width / 2, scale_permille))
-                .bg(color);
-            ui.device_px_container(bar, |_| {});
-        });
-    }
 }
 
 pub(super) fn write_cells(

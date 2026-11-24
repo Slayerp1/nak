@@ -21,6 +21,8 @@ pub struct FrameRecord {
     pub input_to_present_us : f64,
     pub has_rendered_guest  : bool,
     pub scroll_y            : i32,
+    /// The `ScrollStates::epoch` of the active View, which moves with a scroll of any of its containers.
+    pub scroll_epoch        : u64,
     pub timings             : FrameTimings,
 }
 
@@ -98,6 +100,7 @@ mod tests {
                 input_to_present_us: 5300.5,
                 has_rendered_guest: true,
                 scroll_y: 640,
+                scroll_epoch: 0,
                 timings,
             },
             FrameRecord {
@@ -107,6 +110,7 @@ mod tests {
                 input_to_present_us: 0.0,
                 has_rendered_guest: false,
                 scroll_y: 640,
+                scroll_epoch: 0,
                 timings: FrameTimings {
                     frames_presented: 43,
                     ..timings

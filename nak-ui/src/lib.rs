@@ -278,6 +278,40 @@ impl<S: ElementSink> Ui<S> {
         response
     }
 
+    /// Runs `body` on a local copy of this `Ui` so an out-of-line branch keeps the caller's `Ui` fields in registers across a
+    /// surrounding loop.
+    #[inline(always)]
+    pub fn isolate<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R
+    where
+        S: Copy,
+    {
+        let mut copy = Self {
+            theme: self.theme,
+            sink: self.sink,
+            count: self.count,
+            current_parent: self.current_parent,
+            overflow: self.overflow,
+            redraw_requested: self.redraw_requested,
+            redraw_at_us: self.redraw_at_us,
+            wake_at_us: self.wake_at_us,
+            capture_requested: self.capture_requested,
+            hover_wake_requested: self.hover_wake_requested,
+            hover_ids: self.hover_ids,
+            clicked_id: self.clicked_id,
+            focused_id: self.focused_id,
+            splice_field_id: self.splice_field_id,
+            splice_flags: self.splice_flags,
+            focused_splice_flags: self.focused_splice_flags,
+            requested_focus: self.requested_focus,
+            title: self.title,
+            component_paints: self.component_paints,
+            painted_theme: self.painted_theme,
+        };
+        let result = body(&mut copy);
+        *self = copy;
+        result
+    }
+
     /// Writes an element with no text and no children, such as a box, a line or a spacer.
     #[inline]
     pub fn element(&mut self, style: impl IntoStyle) -> Response {
@@ -567,16 +601,20 @@ impl<S: ElementSink> Ui<S> {
     /// Writes a switch, on when `on`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips its state on `clicked`. Passing `DISABLED_ID` as `id` writes a disabled toggle.
     /// The switch is `TOGGLE_WIDTH` by `TOGGLE_HEIGHT` pixels, and an empty `label` writes the switch with nothing beside it.
     /// Over an enabled toggle the Host shows the `Pointer` and paints the switch in its hover color, and in its pressed color while the row is pressed.
+    #[inline(always)]
     pub fn toggle(&mut self, id: u64, label: impl TextSource, on: bool) -> Response {
         let label = self.write_label(label);
-        self.write_toggle(id, label, on)
+        self.call_widget(|ui| ui.write_toggle(id, label, on));
+        self.respond(if id == DISABLED_ID { 0 } else { id })
     }
 
     /// Writes a box `CHECKBOX_SIZE` pixels square, filled and with a check mark when `checked`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips its state on `clicked`. Passing `DISABLED_ID` as `id` writes a disabled checkbox.
     /// The box takes the colors and the hover of the switch of `toggle`, and an empty `label` writes the box with nothing beside it.
+    #[inline(always)]
     pub fn checkbox(&mut self, id: u64, label: impl TextSource, checked: bool) -> Response {
         let label = self.write_label(label);
-        self.write_checkbox(id, label, checked)
+        self.call_widget(|ui| ui.write_checkbox(id, label, checked));
+        self.respond(if id == DISABLED_ID { 0 } else { id })
     }
 
     /// Writes one choice of a choice group, in the primary colors when `selected` and as a ghost button otherwise. Passing
@@ -589,6 +627,8 @@ impl<S: ElementSink> Ui<S> {
 
     /// Writes a bar 8 pixels tall filled in the color of `tone`.
     /// The track fills the width its parent gives it, and the fill takes `permille` thousandths of the track. A `permille` above 1000 fills the whole track.
+    // @PERF Inlined directly without a container closure so guest loops emit the track and fill with no call
+    #[inline(always)]
     pub fn progress_bar(&mut self, permille: u16, tone: Tone) {
         let theme = self.theme;
         let track = Style::new()
@@ -598,14 +638,17 @@ impl<S: ElementSink> Ui<S> {
             .radius(PROGRESS_BAR_RADIUS)
             .bg(theme.surface_hover)
             .role(ROLE_PROGRESS);
-        self.container(track, |ui| {
-            let fill = Style::new()
-                .w_permille(permille)
-                .h(PROGRESS_BAR_HEIGHT)
-                .radius(PROGRESS_BAR_RADIUS)
-                .bg(theme.tone_color(tone));
-            ui.element(fill);
-        });
+        let fill = Style::new()
+            .w_permille(permille)
+            .h(PROGRESS_BAR_HEIGHT)
+            .radius(PROGRESS_BAR_RADIUS)
+            .bg(theme.tone_color(tone));
+        let index = self.count;
+        self.element(track);
+        let parent = self.current_parent;
+        self.current_parent = index;
+        self.element(fill);
+        self.current_parent = parent;
     }
 
     /// Writes a `14 px` wide vertical resize handle with `ColResize` cursor, pointer drag capture and the default
@@ -984,7 +1027,57 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
-    fn write_toggle(&mut self, id: u64, label: WrittenText, on: bool) -> Response {
+    // @PERF Runs an out-of-line widget on a local sink copy so `self` never has its address taken in the caller, keeping `Ui`
+    // fields in registers and `self.theme` constant across guest loops
+    #[inline(always)]
+    fn call_widget(&mut self, body: impl FnOnce(&mut Ui<&mut S>)) {
+        let theme = self.theme;
+        let count = self.count;
+        let current_parent = self.current_parent;
+        let overflow = self.overflow;
+        let component_paints = self.component_paints;
+        let painted_theme = self.painted_theme;
+        let (count, overflow, component_paints, painted_theme) = self.sink.with_local(|sink| {
+            let mut local = Ui {
+                theme,
+                sink,
+                count,
+                current_parent,
+                overflow,
+                redraw_requested: false,
+                redraw_at_us: 0,
+                wake_at_us: 0,
+                capture_requested: false,
+                hover_wake_requested: false,
+                hover_ids: [0; FRAME_HOVER_IDS],
+                clicked_id: 0,
+                focused_id: 0,
+                splice_field_id: 0,
+                splice_flags: 0,
+                focused_splice_flags: 0,
+                requested_focus: 0,
+                title: WrittenText { offset: 0, len: 0 },
+                component_paints,
+                painted_theme,
+            };
+            body(&mut local);
+            (
+                local.count,
+                local.overflow,
+                local.component_paints,
+                local.painted_theme,
+            )
+        });
+        self.count = count;
+        self.overflow = overflow;
+        self.component_paints = component_paints;
+        if !core::ptr::eq(theme, self.painted_theme) {
+            self.painted_theme = painted_theme;
+        }
+    }
+
+    #[inline(never)]
+    fn write_toggle(&mut self, id: u64, label: WrittenText, on: bool) {
         let paint = self.declare_switch_paint(id, on);
         self.container(paint.row.role(ROLE_SWITCH), |ui| {
             let track = Style::new()
@@ -1007,10 +1100,10 @@ impl<S: ElementSink> Ui<S> {
             if label.len > 0 {
                 ui.emit_label(Style::new().text_color(paint.label), label);
             }
-        })
+        });
     }
 
-    fn write_checkbox(&mut self, id: u64, label: WrittenText, checked: bool) -> Response {
+    fn write_checkbox(&mut self, id: u64, label: WrittenText, checked: bool) {
         let paint = self.declare_switch_paint(id, checked);
         self.container(paint.row.role(ROLE_CHECKBOX), |ui| {
             let check_box = Style::new()
@@ -1033,7 +1126,7 @@ impl<S: ElementSink> Ui<S> {
             if label.len > 0 {
                 ui.emit_label(Style::new().text_color(paint.label), label);
             }
-        })
+        });
     }
 
     #[inline(always)]
@@ -1260,6 +1353,74 @@ pub trait ElementSink {
     /// The `TextSplice` of the input region of this frame with its inserted text, or `None` when the frame has none.
     fn read_text_splice(&self) -> Option<TextSpliceInput<'_>> {
         None
+    }
+
+    /// Runs `body` on a local copy of this sink when copying keeps a caller's registers intact across an out-of-line call.
+    #[inline(always)]
+    fn with_local<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        body(self)
+    }
+}
+
+impl<S: ElementSink> ElementSink for &mut S {
+    #[inline(always)]
+    fn write_element(&mut self, element: UiElement) -> bool {
+        (**self).write_element(element)
+    }
+
+    #[inline(always)]
+    fn write_text(&mut self, element: &mut UiElement, text: &str) -> bool {
+        (**self).write_text(element, text)
+    }
+
+    #[inline(always)]
+    fn write_text_copy(&mut self, element: &mut UiElement, text: &str) -> bool {
+        (**self).write_text_copy(element, text)
+    }
+
+    #[inline(always)]
+    fn write_text_fmt(&mut self, element: &mut UiElement, args: fmt::Arguments<'_>) -> bool {
+        (**self).write_text_fmt(element, args)
+    }
+
+    #[inline(always)]
+    fn write_text_parts(&mut self, element: &mut UiElement, parts: &[TextPart<'_>]) -> bool {
+        (**self).write_text_parts(element, parts)
+    }
+
+    #[inline(always)]
+    fn write_text_char(&mut self, element: &mut UiElement, character: char) -> bool {
+        (**self).write_text_char(element, character)
+    }
+
+    #[inline(always)]
+    fn write_text_u32(&mut self, element: &mut UiElement, value: u32) -> bool {
+        (**self).write_text_u32(element, value)
+    }
+
+    #[inline(always)]
+    fn write_pixels(&mut self, element: &mut UiElement, pixels: &[u32]) -> bool {
+        (**self).write_pixels(element, pixels)
+    }
+
+    #[inline(always)]
+    fn ext_table(&self) -> &[u32] {
+        (**self).ext_table()
+    }
+
+    #[inline(always)]
+    fn find_ext_idx(&self, record: &[u32]) -> u32 {
+        (**self).find_ext_idx(record)
+    }
+
+    #[inline(always)]
+    fn write_ext(&mut self, record: &[u32]) -> u32 {
+        (**self).write_ext(record)
+    }
+
+    #[inline(always)]
+    fn read_text_splice(&self) -> Option<TextSpliceInput<'_>> {
+        (**self).read_text_splice()
     }
 }
 

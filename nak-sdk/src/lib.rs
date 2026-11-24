@@ -305,6 +305,14 @@ impl ElementSink for ArenaSink {
         };
         Some(TextSpliceInput { splice, inserted })
     }
+
+    #[inline(always)]
+    fn with_local<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        let mut sink = *self;
+        let result = body(&mut sink);
+        *self = sink;
+        result
+    }
 }
 
 impl ArenaSink {

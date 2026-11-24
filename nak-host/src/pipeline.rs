@@ -2109,6 +2109,8 @@ fn showcase_animation_steps_with_the_clock_caps_a_long_gap_and_stops_where_it_wa
     solve_view(&mut solver, view_rect, 0);
     find_element_by_text(&instance, &solver, "400 / 1000");
     let label = find_element_by_text(&instance, &solver, "Animate");
+    let label_y = solver.get_node_rect(label).y;
+    solve_view(&mut solver, view_rect, label_y);
     let [x, y] = calculate_node_center(&solver, label);
     let animate = solver.hit_test(x, y);
     assert_ne!(animate, 0);

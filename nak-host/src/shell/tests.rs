@@ -1736,6 +1736,44 @@ fn a_showcase_resize_moves_the_fluid_card_with_no_guest_code() {
     assert!(find_progress(&shell).is_some_and(|narrow| narrow < wide));
 }
 
+// Catches a scroll container of the showcase that loses its id or its scroll, a card that grows past its `max_h` with the
+// list inside it, and a pane of the three that leaves the height of its row.
+#[test]
+fn the_showcase_scroll_section_holds_eight_containers_that_each_scroll() {
+    let files = GuestFiles::write("scroll_section", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, item_id("section", 7));
+    buffers.draw(&mut shell);
+    let solver = shell.get_view(0).get_solver();
+    let find_record = |name: &str| {
+        (solver.scroll_containers().iter())
+            .find(|record| record.id == id(name))
+            .unwrap_or_else(|| panic!("the showcase has the scroll container {name}"))
+    };
+    for name in [
+        "card_list",
+        "sidebar",
+        "main_list",
+        "detail",
+        "outer_list",
+        "inner_list",
+        "log",
+        "strip",
+    ] {
+        let record = find_record(name);
+        assert!(solver.calculate_max_scroll(record)[1] > 0, "{name} scrolls");
+    }
+    let card_list = find_record("card_list").index as usize;
+    let card = solver.elements()[card_list].parent_idx as usize;
+    assert_eq!(solver.get_node_rect(card).h, 400);
+    for name in ["sidebar", "main_list", "detail"] {
+        let pane = find_record(name).index as usize;
+        assert_eq!(solver.get_node_rect(pane).h, 500);
+    }
+}
+
 // Catches a viewport, a pointer or a pixel wheel that reaches a guest at a scale in device pixels, a pointer whose fraction of
 // a logical pixel is lost, a turn of the wheel and its opposite that move by different amounts, a wheel in lines that the
 // scale changes, and a pointer a fraction left of the window rounded toward 0 onto its first column.

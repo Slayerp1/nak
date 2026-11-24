@@ -9,7 +9,7 @@ use nak_sdk::{
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const SECTION_ID_NAME: &str = "section";
-const SECTION_LABELS: [&str; 7] = [
+const SECTION_LABELS: [&str; 8] = [
     "All",
     "Controls",
     "Telemetry",
@@ -17,6 +17,7 @@ const SECTION_LABELS: [&str; 7] = [
     "Canvas",
     "Text",
     "Fluid",
+    "Scroll",
 ];
 const ALL: u32 = 0;
 const CONTROLS: u32 = 1;
@@ -25,6 +26,7 @@ const MASONRY: u32 = 3;
 const CANVAS_SECTION: u32 = 4;
 const TEXT_SECTION: u32 = 5;
 const FLUID: u32 = 6;
+const SCROLL_SECTION: u32 = 7;
 const TEXT_SIZES: [u32; 8] = [12, 14, 16, 20, 24, 32, 40, 48];
 const BASELINE_SIZES: [u32; 3] = [14, 24, 40];
 const SMALLER: u64 = id("smaller");
@@ -139,6 +141,45 @@ const FLUID_BOX_NOTE: &str = "The size of this line follows the width of this bo
 const FLUID_PAGE_NOTE: &str = "The size of this line follows the width of the pane.";
 const FLUID_INVERSE_NOTE: &str = "The size of this line shrinks as the pane grows.";
 const FLUID_FIXED_NOTE: &str = "This line keeps its size.";
+const CARD_LIST: u64 = id("card_list");
+const SIDEBAR: u64 = id("sidebar");
+const MAIN_LIST: u64 = id("main_list");
+const DETAIL: u64 = id("detail");
+const OUTER_LIST: u64 = id("outer_list");
+const INNER_LIST: u64 = id("inner_list");
+const LOG: u64 = id("log");
+const STRIP: u64 = id("strip");
+const SCROLL_TITLE_PX: u16 = 20;
+const SCROLL_ROW_PAD: u16 = 6;
+const SCROLL_CARD_MAX_H: u16 = 400;
+const SCROLL_CARD_ROWS: u32 = 50;
+const PANES_H: u16 = 500;
+const SIDEBAR_W: u16 = 200;
+const DETAIL_W: u16 = 360;
+const SIDEBAR_ROWS: u32 = 30;
+const MAIN_ROWS: u32 = 60;
+const DETAIL_PARAGRAPHS: u32 = 12;
+const DETAIL_PARAGRAPH: &str = ". The detail pane scrolls apart from the sidebar and the main list, each with the wheel, the keys and its own scrollbar.";
+const NESTED_W: u16 = 360;
+const OUTER_LIST_H: u16 = 360;
+const INNER_LIST_H: u16 = 160;
+const OUTER_ROWS: u32 = 16;
+const INNER_AT_ROW: u32 = 4;
+const INNER_ROWS: u32 = 20;
+const LOG_W: u16 = 560;
+const LOG_H: u16 = 240;
+const LOG_LINES: usize = 40;
+const LOG_PREFIX: &[u8] = b"Entry ";
+const LOG_SUFFIX: &[u8] = b"  This log is one text element that scrolls inside its box.";
+const LOG_LINE_BYTES: usize = LOG_PREFIX.len() + 2 + LOG_SUFFIX.len() + 1;
+const LOG_BYTES: [u8; LOG_LINES * LOG_LINE_BYTES - 1] = write_log();
+const LOG_TEXT: &str = match core::str::from_utf8(&LOG_BYTES) {
+    Ok(text) => text,
+    Err(_) => "",
+};
+const STRIP_W: u16 = 280;
+const STRIP_H: u16 = 160;
+const STRIP_ROWS: u32 = 20;
 
 static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
 // @PERF The App starts all zeros and takes its first values in the first frame, because one other value puts the whole App
@@ -208,6 +249,9 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
             }
             if is_shown(section, CANVAS_SECTION) {
                 write_canvas(ui, frame, app);
+            }
+            if is_shown(section, SCROLL_SECTION) {
+                write_scroll(ui);
             }
         });
         if app.modal_open {
@@ -521,6 +565,30 @@ const fn paint_picture() -> [u32; PICTURE_PIXELS] {
     pixels
 }
 
+const fn write_log() -> [u8; LOG_LINES * LOG_LINE_BYTES - 1] {
+    let mut bytes = [b'\n'; LOG_LINES * LOG_LINE_BYTES - 1];
+    let mut line = 0;
+    while line < LOG_LINES {
+        let start = line * LOG_LINE_BYTES;
+        let number = line + 1;
+        copy_bytes(&mut bytes, start, LOG_PREFIX);
+        let digits = start + LOG_PREFIX.len();
+        bytes[digits] = b'0' + (number / 10) as u8;
+        bytes[digits + 1] = b'0' + (number % 10) as u8;
+        copy_bytes(&mut bytes, digits + 2, LOG_SUFFIX);
+        line += 1;
+    }
+    bytes
+}
+
+const fn copy_bytes(bytes: &mut [u8], start: usize, source: &[u8]) {
+    let mut index = 0;
+    while index < source.len() {
+        bytes[start + index] = source[index];
+        index += 1;
+    }
+}
+
 const fn calculate_gradient_pixel(x: u32, y: u32, w: u32, h: u32) -> u32 {
     let red = x * 255 / if w > 1 { w - 1 } else { 1 };
     let blue = y * 255 / if h > 1 { h - 1 } else { 1 };
@@ -570,6 +638,89 @@ fn write_fluid(ui: &mut Ui) {
                 ui.text(inverse, FLUID_INVERSE_NOTE);
                 ui.text(line.font_size(FLUID_FIXED_NOTE_PX), FLUID_FIXED_NOTE);
             });
+        });
+    });
+}
+
+fn write_scroll(ui: &mut Ui) {
+    let theme = ui.theme;
+    let title = Style::new().font_size(SCROLL_TITLE_PX);
+    let note = Style::new().text_color(theme.text_muted).wrap().expand_w();
+    let row = Style::new().pad(SCROLL_ROW_PAD);
+    let card = ui.style_panel().col().expand_w().pad(12).gap(8);
+    ui.container(card.max_h(SCROLL_CARD_MAX_H), |ui| {
+        ui.text(title, "A card of at most 400 px");
+        ui.text(note, "The list takes the height the card has left.");
+        let list = Style::new().col().expand_h().scroll_y();
+        ui.container(list.id(CARD_LIST), |ui| {
+            for number in 1..=SCROLL_CARD_ROWS {
+                ui.text(row, ("Row ", number));
+            }
+        });
+    });
+    ui.container(Style::new().row().expand_w().h(PANES_H).gap(12), |ui| {
+        let pane = ui.style_panel().col().pad(8).gap(4).expand_h().scroll_y();
+        ui.container(pane.w(SIDEBAR_W).id(SIDEBAR), |ui| {
+            for number in 1..=SIDEBAR_ROWS {
+                ui.text(row, ("Folder ", number));
+            }
+        });
+        ui.container(pane.expand_w().id(MAIN_LIST), |ui| {
+            for number in 1..=MAIN_ROWS {
+                ui.text(row, ("Message ", number, " of ", MAIN_ROWS));
+            }
+        });
+        ui.container(pane.w(DETAIL_W).id(DETAIL), |ui| {
+            let paragraph = row.wrap().expand_w();
+            for number in 1..=DETAIL_PARAGRAPHS {
+                ui.text(paragraph, ("Paragraph ", number, DETAIL_PARAGRAPH));
+            }
+        });
+    });
+    ui.container(Style::new().row().wrap().expand_w().gap(12), |ui| {
+        write_nested_lists(ui, title, row);
+        let log_box = ui.style_panel().col().pad(12).gap(8);
+        ui.container(log_box, |ui| {
+            ui.text(title, "Log");
+            let log = Style::new().mono().w(LOG_W).h(LOG_H).pad(8);
+            let log = log.bg(theme.bg).border(theme.border, 1).scroll_y().id(LOG);
+            ui.text(log, LOG_TEXT);
+        });
+        let strip_box = ui.style_panel().col().w(STRIP_W).pad(12).gap(8);
+        ui.container(strip_box, |ui| {
+            ui.text(title, "No scrollbar");
+            ui.text(note, "The wheel and the keys still scroll this strip.");
+            let strip = Style::new().col().h(STRIP_H).bg(theme.bg);
+            let strip = strip.border(theme.border, 1).scroll_y().hide_scrollbar();
+            ui.container(strip.id(STRIP), |ui| {
+                for number in 1..=STRIP_ROWS {
+                    ui.text(row, ("Item ", number));
+                }
+            });
+        });
+    });
+}
+
+fn write_nested_lists(ui: &mut Ui, title: Style, row: Style) {
+    let theme = ui.theme;
+    let nested = ui.style_panel().col().w(NESTED_W).pad(12).gap(8);
+    ui.container(nested, |ui| {
+        ui.text(title, "A list inside a list");
+        let outer = Style::new().col().h(OUTER_LIST_H).bg(theme.bg);
+        let outer = outer.border(theme.border, 1).scroll_y();
+        ui.container(outer.id(OUTER_LIST), |ui| {
+            for number in 1..=OUTER_ROWS {
+                ui.text(row, ("Outer row ", number));
+                if number == INNER_AT_ROW {
+                    let inner = Style::new().col().h(INNER_LIST_H).bg(theme.surface);
+                    let inner = inner.border(theme.primary, 1).scroll_y().id(INNER_LIST);
+                    ui.container(inner, |ui| {
+                        for number in 1..=INNER_ROWS {
+                            ui.text(row, ("Inner row ", number));
+                        }
+                    });
+                }
+            }
         });
     });
 }

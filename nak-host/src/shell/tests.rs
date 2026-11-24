@@ -1742,10 +1742,10 @@ fn a_showcase_resize_moves_the_fluid_card_with_no_guest_code() {
     assert!(find_progress(&shell).is_some_and(|narrow| narrow < wide));
 }
 
-// Catches a scroll container of the showcase that loses its id or its scroll, a card that grows past its `max_h` with the
-// list inside it, and a pane of the three that leaves the height of its row.
+// Catches a scroll container of the showcase that loses its id or its scroll on its axis, and a card that grows past its
+// `max_h` with the list inside it.
 #[test]
-fn the_showcase_scroll_section_holds_eight_containers_that_each_scroll() {
+fn the_showcase_scroll_section_holds_seven_containers_that_each_scroll() {
     let files = GuestFiles::write("scroll_section", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
@@ -1760,24 +1760,24 @@ fn the_showcase_scroll_section_holds_eight_containers_that_each_scroll() {
     };
     for name in [
         "card_list",
-        "sidebar",
-        "main_list",
-        "detail",
         "outer_list",
         "inner_list",
-        "log",
         "strip",
     ] {
         let record = find_record(name);
         assert!(solver.calculate_max_scroll(record)[1] > 0, "{name} scrolls");
     }
+    for (name, scrolls) in [
+        ("wide_table", [true, false]),
+        ("carousel", [true, false]),
+        ("map", [true, true]),
+    ] {
+        let max = solver.calculate_max_scroll(find_record(name));
+        assert_eq!(max.map(|max| max > 0), scrolls, "{name} scrolls on x and y");
+    }
     let card_list = find_record("card_list").index as usize;
     let card = solver.elements()[card_list].parent_idx as usize;
-    assert_eq!(solver.get_node_rect(card).h, 400);
-    for name in ["sidebar", "main_list", "detail"] {
-        let pane = find_record(name).index as usize;
-        assert_eq!(solver.get_node_rect(pane).h, 500);
-    }
+    assert_eq!(solver.get_node_rect(card).h, 320);
 }
 
 // Catches a viewport, a pointer or a pixel wheel that reaches a guest at a scale in device pixels, a pointer whose fraction of

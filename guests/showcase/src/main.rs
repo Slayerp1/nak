@@ -19,6 +19,9 @@ const SECTION_LABELS: [&str; 8] = [
     "Fluid",
     "Scroll",
 ];
+const SECTION_RULE_PX: u16 = 14;
+const SECTION_GAP: u16 = 12;
+const SECTION_PAD: u16 = 16;
 const ALL: u32 = 0;
 const CONTROLS: u32 = 1;
 const TELEMETRY: u32 = 2;
@@ -142,44 +145,47 @@ const FLUID_PAGE_NOTE: &str = "The size of this line follows the width of the pa
 const FLUID_INVERSE_NOTE: &str = "The size of this line shrinks as the pane grows.";
 const FLUID_FIXED_NOTE: &str = "This line keeps its size.";
 const CARD_LIST: u64 = id("card_list");
-const SIDEBAR: u64 = id("sidebar");
-const MAIN_LIST: u64 = id("main_list");
-const DETAIL: u64 = id("detail");
 const OUTER_LIST: u64 = id("outer_list");
 const INNER_LIST: u64 = id("inner_list");
-const LOG: u64 = id("log");
 const STRIP: u64 = id("strip");
-const SCROLL_TITLE_PX: u16 = 20;
-const SCROLL_ROW_PAD: u16 = 6;
-const SCROLL_CARD_MAX_H: u16 = 400;
-const SCROLL_CARD_ROWS: u32 = 50;
-const PANES_H: u16 = 500;
-const SIDEBAR_W: u16 = 200;
-const DETAIL_W: u16 = 360;
-const SIDEBAR_ROWS: u32 = 30;
-const MAIN_ROWS: u32 = 60;
-const DETAIL_PARAGRAPHS: u32 = 12;
-const DETAIL_PARAGRAPH: &str = ". The detail pane scrolls apart from the sidebar and the main list, each with the wheel, the keys and its own scrollbar.";
-const NESTED_W: u16 = 360;
-const OUTER_LIST_H: u16 = 360;
-const INNER_LIST_H: u16 = 160;
-const OUTER_ROWS: u32 = 16;
-const INNER_AT_ROW: u32 = 4;
-const INNER_ROWS: u32 = 20;
-const LOG_W: u16 = 560;
-const LOG_H: u16 = 240;
-const LOG_LINES: usize = 40;
-const LOG_PREFIX: &[u8] = b"Entry ";
-const LOG_SUFFIX: &[u8] = b"  This log is one text element that scrolls inside its box.";
-const LOG_LINE_BYTES: usize = LOG_PREFIX.len() + 2 + LOG_SUFFIX.len() + 1;
-const LOG_BYTES: [u8; LOG_LINES * LOG_LINE_BYTES - 1] = write_log();
-const LOG_TEXT: &str = match core::str::from_utf8(&LOG_BYTES) {
-    Ok(text) => text,
-    Err(_) => "",
-};
-const STRIP_W: u16 = 280;
-const STRIP_H: u16 = 160;
-const STRIP_ROWS: u32 = 20;
+const WIDE_TABLE: u64 = id("wide_table");
+const CAROUSEL: u64 = id("carousel");
+const MAP: u64 = id("map");
+const SIDEWAYS_CARD_H: u16 = 320;
+const TABLE_CARD_W: u16 = 420;
+const TABLE_CELL_W: u16 = 96;
+const REGIONS: [&str; 8] = [
+    "North", "South", "East", "West", "Central", "Coast", "Hills", "Islands",
+];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const CAROUSEL_CARD_W: u16 = 360;
+const CAROUSEL_ITEM_W: u16 = 140;
+const CAROUSEL_ITEMS: u32 = 12;
+const MAP_CARD_W: u16 = 300;
+const MAP_CELL_W: u16 = 56;
+const MAP_ROWS: u32 = 30;
+const MAP_COLUMNS: [&str; 20] = [
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
+    "T",
+];
+const SCROLL_CARD_H: u16 = 320;
+const SCROLL_TITLE_PX: u16 = 16;
+const SCROLL_ROW_PAD: u16 = 4;
+const MAX_H_CARD_W: u16 = 180;
+const MAX_H_ROWS: u32 = 100;
+const NESTED_CARD_W: u16 = 220;
+const INNER_LIST_H: u16 = 110;
+const OUTER_ROWS: u32 = 30;
+const INNER_AT_ROW: u32 = 2;
+const INNER_ROWS: u32 = 30;
+const STRIP_CARD_W: u16 = 160;
+const COLORS: [&str; 14] = [
+    "Red", "Orange", "Amber", "Yellow", "Lime", "Green", "Teal", "Cyan", "Sky", "Blue", "Indigo",
+    "Violet", "Purple", "Pink",
+];
+const SHADES: [&str; 3] = ["Light ", "", "Dark "];
 
 static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
 // @PERF The App starts all zeros and takes its first values in the first frame, because one other value puts the whole App
@@ -229,29 +235,43 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
         ui.container(page, |ui| {
             write_bar(ui, section);
             if is_shown(section, CONTROLS) {
-                write_controls(ui, app);
+                write_section(ui, CONTROLS, |ui| {
+                    write_controls(ui, app);
+                });
             }
             if is_shown(section, TELEMETRY) {
-                write_telemetry(ui, app, tick);
+                write_section(ui, TELEMETRY, |ui| {
+                    write_telemetry(ui, app, tick);
+                });
             }
             if is_shown(section, TEXT_SECTION) {
-                ui.container(Style::new().row().wrap().gap(12), |ui| {
-                    write_text(ui);
-                    write_sample(ui, app);
+                write_section(ui, TEXT_SECTION, |ui| {
+                    ui.container(Style::new().row().wrap().gap(12), |ui| {
+                        write_text(ui);
+                        write_sample(ui, app);
+                    });
                 });
             }
             if is_shown(section, FLUID) {
-                write_fluid(ui);
+                write_section(ui, FLUID, |ui| {
+                    write_fluid(ui);
+                });
             }
             if is_shown(section, MASONRY) {
-                write_masonry(ui);
-                write_picture(ui);
+                write_section(ui, MASONRY, |ui| {
+                    write_masonry(ui);
+                    write_picture(ui);
+                });
             }
             if is_shown(section, CANVAS_SECTION) {
-                write_canvas(ui, frame, app);
+                write_section(ui, CANVAS_SECTION, |ui| {
+                    write_canvas(ui, frame, app);
+                });
             }
             if is_shown(section, SCROLL_SECTION) {
-                write_scroll(ui);
+                write_section(ui, SCROLL_SECTION, |ui| {
+                    write_scroll(ui);
+                });
             }
         });
         if app.modal_open {
@@ -297,6 +317,21 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
 
 fn is_shown(section: u32, wanted: u32) -> bool {
     section == ALL || section == wanted
+}
+
+fn write_section(ui: &mut Ui, section: u32, content: impl FnOnce(&mut Ui)) {
+    let theme = ui.theme;
+    ui.container(Style::new().row().expand_w().center_cross().gap(8), |ui| {
+        let label = Style::new().font_size(SECTION_RULE_PX);
+        ui.text(label, SECTION_LABELS[section as usize]);
+        ui.element(Style::new().expand_w().h(1).bg(theme.border));
+    });
+    let body = Style::new()
+        .col()
+        .expand_w()
+        .gap(SECTION_GAP)
+        .pad(SECTION_PAD);
+    ui.container(body, content);
 }
 
 fn write_bar(ui: &mut Ui, section: u32) {
@@ -565,30 +600,6 @@ const fn paint_picture() -> [u32; PICTURE_PIXELS] {
     pixels
 }
 
-const fn write_log() -> [u8; LOG_LINES * LOG_LINE_BYTES - 1] {
-    let mut bytes = [b'\n'; LOG_LINES * LOG_LINE_BYTES - 1];
-    let mut line = 0;
-    while line < LOG_LINES {
-        let start = line * LOG_LINE_BYTES;
-        let number = line + 1;
-        copy_bytes(&mut bytes, start, LOG_PREFIX);
-        let digits = start + LOG_PREFIX.len();
-        bytes[digits] = b'0' + (number / 10) as u8;
-        bytes[digits + 1] = b'0' + (number % 10) as u8;
-        copy_bytes(&mut bytes, digits + 2, LOG_SUFFIX);
-        line += 1;
-    }
-    bytes
-}
-
-const fn copy_bytes(bytes: &mut [u8], start: usize, source: &[u8]) {
-    let mut index = 0;
-    while index < source.len() {
-        bytes[start + index] = source[index];
-        index += 1;
-    }
-}
-
 const fn calculate_gradient_pixel(x: u32, y: u32, w: u32, h: u32) -> u32 {
     let red = x * 255 / if w > 1 { w - 1 } else { 1 };
     let blue = y * 255 / if h > 1 { h - 1 } else { 1 };
@@ -644,82 +655,121 @@ fn write_fluid(ui: &mut Ui) {
 
 fn write_scroll(ui: &mut Ui) {
     let theme = ui.theme;
-    let title = Style::new().font_size(SCROLL_TITLE_PX);
-    let note = Style::new().text_color(theme.text_muted).wrap().expand_w();
+    let title = Style::new().font_size(SCROLL_TITLE_PX).bold();
     let row = Style::new().pad(SCROLL_ROW_PAD);
-    let card = ui.style_panel().col().expand_w().pad(12).gap(8);
-    ui.container(card.max_h(SCROLL_CARD_MAX_H), |ui| {
-        ui.text(title, "A card of at most 400 px");
-        ui.text(note, "The list takes the height the card has left.");
-        let list = Style::new().col().expand_h().scroll_y();
-        ui.container(list.id(CARD_LIST), |ui| {
-            for number in 1..=SCROLL_CARD_ROWS {
-                ui.text(row, ("Row ", number));
-            }
-        });
-    });
-    ui.container(Style::new().row().expand_w().h(PANES_H).gap(12), |ui| {
-        let pane = ui.style_panel().col().pad(8).gap(4).expand_h().scroll_y();
-        ui.container(pane.w(SIDEBAR_W).id(SIDEBAR), |ui| {
-            for number in 1..=SIDEBAR_ROWS {
-                ui.text(row, ("Folder ", number));
-            }
-        });
-        ui.container(pane.expand_w().id(MAIN_LIST), |ui| {
-            for number in 1..=MAIN_ROWS {
-                ui.text(row, ("Message ", number, " of ", MAIN_ROWS));
-            }
-        });
-        ui.container(pane.w(DETAIL_W).id(DETAIL), |ui| {
-            let paragraph = row.wrap().expand_w();
-            for number in 1..=DETAIL_PARAGRAPHS {
-                ui.text(paragraph, ("Paragraph ", number, DETAIL_PARAGRAPH));
-            }
-        });
-    });
+    let card = ui.style_panel().col().pad(12).gap(8);
+    let pane = Style::new()
+        .col()
+        .expand_h()
+        .bg(theme.bg)
+        .border(theme.border, 1);
+    let pane = pane.scroll_y();
     ui.container(Style::new().row().wrap().expand_w().gap(12), |ui| {
-        write_nested_lists(ui, title, row);
-        let log_box = ui.style_panel().col().pad(12).gap(8);
-        ui.container(log_box, |ui| {
-            ui.text(title, "Log");
-            let log = Style::new().mono().w(LOG_W).h(LOG_H).pad(8);
-            let log = log.bg(theme.bg).border(theme.border, 1).scroll_y().id(LOG);
-            ui.text(log, LOG_TEXT);
-        });
-        let strip_box = ui.style_panel().col().w(STRIP_W).pad(12).gap(8);
-        ui.container(strip_box, |ui| {
-            ui.text(title, "No scrollbar");
-            ui.text(note, "The wheel and the keys still scroll this strip.");
-            let strip = Style::new().col().h(STRIP_H).bg(theme.bg);
-            let strip = strip.border(theme.border, 1).scroll_y().hide_scrollbar();
-            ui.container(strip.id(STRIP), |ui| {
-                for number in 1..=STRIP_ROWS {
-                    ui.text(row, ("Item ", number));
+        ui.container(card.w(MAX_H_CARD_W).max_h(SCROLL_CARD_H), |ui| {
+            ui.text(title, "At most 320 px");
+            ui.container(pane.expand_w().id(CARD_LIST), |ui| {
+                for number in 1..=MAX_H_ROWS {
+                    ui.text(row, ("Row ", number));
                 }
             });
         });
+        let card = card.h(SCROLL_CARD_H);
+        write_nested_lists(ui, card, title, row);
+        ui.container(card.w(STRIP_CARD_W), |ui| {
+            ui.text(title, "No scrollbar");
+            ui.container(pane.expand_w().hide_scrollbar().id(STRIP), |ui| {
+                for color in COLORS {
+                    for shade in SHADES {
+                        ui.text(row, (shade, color));
+                    }
+                }
+            });
+        });
+        write_sideways_scrolls(ui, title, row);
     });
 }
 
-fn write_nested_lists(ui: &mut Ui, title: Style, row: Style) {
+fn write_nested_lists(ui: &mut Ui, card: Style, title: Style, row: Style) {
     let theme = ui.theme;
-    let nested = ui.style_panel().col().w(NESTED_W).pad(12).gap(8);
-    ui.container(nested, |ui| {
-        ui.text(title, "A list inside a list");
-        let outer = Style::new().col().h(OUTER_LIST_H).bg(theme.bg);
+    ui.container(card.w(NESTED_CARD_W), |ui| {
+        ui.text(title, "A list in a list");
+        let outer = Style::new().col().expand_w().expand_h().bg(theme.bg);
         let outer = outer.border(theme.border, 1).scroll_y();
         ui.container(outer.id(OUTER_LIST), |ui| {
             for number in 1..=OUTER_ROWS {
                 ui.text(row, ("Outer row ", number));
                 if number == INNER_AT_ROW {
-                    let inner = Style::new().col().h(INNER_LIST_H).bg(theme.surface);
-                    let inner = inner.border(theme.primary, 1).scroll_y().id(INNER_LIST);
-                    ui.container(inner, |ui| {
+                    let inner = Style::new().col().expand_w().h(INNER_LIST_H);
+                    let inner = inner.bg(theme.surface).border(theme.primary, 1);
+                    ui.container(inner.scroll_y().id(INNER_LIST), |ui| {
                         for number in 1..=INNER_ROWS {
                             ui.text(row, ("Inner row ", number));
                         }
                     });
                 }
+            }
+        });
+    });
+}
+
+fn write_sideways_scrolls(ui: &mut Ui, title: Style, row: Style) {
+    let theme = ui.theme;
+    let card = ui.style_panel().col().h(SIDEWAYS_CARD_H).pad(12).gap(8);
+    let code = Style::new().mono();
+    let frame = Style::new().bg(theme.bg).border(theme.border, 1);
+    let cell = row.w(TABLE_CELL_W);
+    ui.container(card.w(TABLE_CARD_W), |ui| {
+        ui.text(title, "A wide table");
+        ui.text(code, "col().scroll_x(), rows of fixed cells");
+        let table = frame.col().expand_w().expand_h().scroll_x();
+        ui.container(table.id(WIDE_TABLE), |ui| {
+            ui.container(Style::new().row().bg(theme.surface), |ui| {
+                ui.text(cell.bold(), "Region");
+                for month in MONTHS {
+                    ui.text(cell.bold(), month);
+                }
+            });
+            for (index, region) in REGIONS.iter().enumerate() {
+                ui.container(Style::new().row(), |ui| {
+                    ui.text(cell, *region);
+                    for month in 0..MONTHS.len() {
+                        let sales = (index * 37 + month * 11) % 900 + 100;
+                        ui.text(cell, sales as u32);
+                    }
+                });
+            }
+        });
+    });
+    ui.container(card.w(CAROUSEL_CARD_W), |ui| {
+        ui.text(title, "A row of cards");
+        ui.text(code, "row().scroll_x(), cards of w(140)");
+        let strip = frame.row().expand_w().expand_h().pad(8).gap(8).scroll_x();
+        ui.container(strip.id(CAROUSEL), |ui| {
+            let item = Style::new()
+                .col()
+                .w(CAROUSEL_ITEM_W)
+                .expand_h()
+                .pad(8)
+                .radius(6);
+            let item = item.bg(theme.surface).border(theme.primary, 1);
+            for number in 1..=CAROUSEL_ITEMS {
+                ui.container(item, |ui| {
+                    ui.text(Style::new().bold(), ("Card ", number));
+                });
+            }
+        });
+    });
+    ui.container(card.w(MAP_CARD_W), |ui| {
+        ui.text(title, "Both axes");
+        ui.text(code, "col().scroll_x().scroll_y()");
+        let map = frame.col().expand_w().expand_h().scroll_x().scroll_y();
+        ui.container(map.id(MAP), |ui| {
+            for number in 1..=MAP_ROWS {
+                ui.container(Style::new().row(), |ui| {
+                    for column in MAP_COLUMNS {
+                        ui.text(row.w(MAP_CELL_W), (column, number));
+                    }
+                });
             }
         });
     });

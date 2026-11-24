@@ -59,6 +59,10 @@ const CANVAS: u64 = id("canvas");
 const OPEN_MODAL: u64 = id("open_modal");
 const CLOSE_MODAL: u64 = id("close_modal");
 const SHOWCASE_BAR: u64 = id("bar");
+const SHOWCASE_PICTURE: u64 = id("picture");
+const SHOWCASE_PROGRESS: u64 = id("progress");
+const SHOWCASE_FLUID_CARD: u64 = id("fluid_card");
+const SHOWCASE_SECTION_ID_NAME: &str = "section";
 const ANIMATION_WAIT: Duration = Duration::from_millis(20);
 const REDRAW_AT_US: u64 = 2_500;
 const REDRAW_WAKE: Duration = Duration::from_millis(3);
@@ -74,7 +78,7 @@ const HOVER_SCROLL_PX: i32 = 60;
 const DIVIDER_PAST_EDGE_X: f64 = 1273.0;
 const LOAD_WAIT: Duration = Duration::from_secs(10);
 const CACHE_IDLE_FRAMES: usize = 5;
-const TELEMETRY_SECTION: u64 = item_id("section", 2);
+const STATIC_PICTURE_SIZE: [u16; 2] = [32, 20];
 const STEP_FIELD: u64 = id("step_field");
 const NEXT_STEP_FIELD: u64 = id("next_step_field");
 const CARD: u64 = id("card");
@@ -267,17 +271,12 @@ fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_
 #[test]
 fn a_picture_past_a_full_dynamic_atlas_is_dropped_and_drawn_once_the_atlas_has_room() {
     let files = GuestFiles::write("full_atlas", 1);
-    let mut shell = open_workspace_guest(&files, "showcase");
+    fs::write(&files.paths[0], build_picture_page_image()).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    let showcase = View::open_file(&files.paths[0]).unwrap();
-    shell.load_into_view(1, Ok(showcase), 1280, 800);
+    shell.load_into_view(1, View::open_file(&files.paths[0]), 1280, 800);
     let mut buffers = FrameBuffers::new();
-    buffers.draw(&mut shell);
-    for index in 0..2 {
-        let view = shell.get_view_mut(index);
-        let [picture, pane] = [find_picture_rect(view), view.get_solver().get_node_rect(0)];
-        view.scroll_root_by(pane.y + pane.h - picture.y - picture.h);
-    }
     let mut draw_pictures = |shell: &mut Shell| {
         let frame = buffers.draw(shell);
         let drawn = &buffers.primitives[..frame.primitive_count];
@@ -1695,7 +1694,8 @@ fn a_showcase_resize_reaches_the_guest_in_its_frame_and_the_canvas_takes_its_dev
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    click_view_element(&mut shell, &mut buffers, item_id("section", 4));
+    let section = find_showcase_section(shell.get_view(0), "Canvas");
+    click_view_element(&mut shell, &mut buffers, section);
     let has_text = |shell: &Shell, text: String| {
         let solver = shell.get_view(0).get_solver();
         (0..solver.elements().len()).any(|index| solver.get_element_text(index) == text)
@@ -1752,11 +1752,12 @@ fn a_showcase_resize_moves_the_fluid_card_with_no_guest_code() {
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    click_view_element(&mut shell, &mut buffers, item_id("section", 6));
+    let section = find_showcase_section(shell.get_view(0), "Fluid");
+    click_view_element(&mut shell, &mut buffers, section);
     buffers.draw(&mut shell);
     let find_progress = |shell: &Shell| {
-        let solver = shell.get_view(0).get_solver();
-        (0..solver.elements().len()).find_map(|index| solver.find_cq_progress(index))
+        let view = shell.get_view(0);
+        (view.get_solver()).find_cq_progress(find_view_element(view, SHOWCASE_FLUID_CARD))
     };
     let wide = find_progress(&shell).expect("the fluid card follows a track");
     shell.devtools.timings.guest_fuel.instructions = 0;
@@ -1773,7 +1774,8 @@ fn the_showcase_scroll_section_holds_eight_containers_that_each_scroll() {
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    click_view_element(&mut shell, &mut buffers, item_id("section", 7));
+    let section = find_showcase_section(shell.get_view(0), "Scroll");
+    click_view_element(&mut shell, &mut buffers, section);
     buffers.draw(&mut shell);
     for _ in 0..SHOWCASE_CHAT_MESSAGES {
         click_view_element(&mut shell, &mut buffers, SHOWCASE_NEW_MESSAGE);
@@ -1818,7 +1820,8 @@ fn the_showcase_list_of_100000_rows_keeps_its_view_full_under_the_wheel_and_afte
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    click_view_element(&mut shell, &mut buffers, item_id("section", 7));
+    let section = find_showcase_section(shell.get_view(0), "Scroll");
+    click_view_element(&mut shell, &mut buffers, section);
     buffers.draw(&mut shell);
     let bar = Scrollbar::vertical(SHOWCASE_VIRTUAL_BOX);
     let jump = |shell: &mut Shell, buffers: &mut FrameBuffers, quarters: i32| {
@@ -1936,7 +1939,8 @@ fn the_showcase_chat_keeps_its_message_on_screen_in_place_when_older_messages_lo
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    click_view_element(&mut shell, &mut buffers, item_id("section", 7));
+    let section = find_showcase_section(shell.get_view(0), "Scroll");
+    click_view_element(&mut shell, &mut buffers, section);
     buffers.draw(&mut shell);
     for _ in 0..SHOWCASE_CHAT_MESSAGES {
         click_view_element(&mut shell, &mut buffers, SHOWCASE_NEW_MESSAGE);
@@ -2051,7 +2055,8 @@ fn a_showcase_canvas_at_a_scale_paints_the_device_pixels_of_its_box() {
     shell.get_view_mut(0).set_scale(1250);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    click_view_element(&mut shell, &mut buffers, item_id("section", 4));
+    let section = find_showcase_section(shell.get_view(0), "Canvas");
+    click_view_element(&mut shell, &mut buffers, section);
     for _ in 0..3 {
         buffers.draw(&mut shell);
     }
@@ -2324,7 +2329,8 @@ fn a_scale_change_at_the_same_window_size_wakes_a_guest_that_watches_its_box() {
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    click_view_element(&mut shell, &mut buffers, item_id("section", 4));
+    let section = find_showcase_section(shell.get_view(0), "Canvas");
+    click_view_element(&mut shell, &mut buffers, section);
     for _ in 0..3 {
         buffers.draw(&mut shell);
     }
@@ -3395,10 +3401,10 @@ fn a_press_paints_its_button_until_the_release_which_repaints_it_with_no_render_
         .position(|element| element.id == MENU)
         .unwrap();
     let menu = shell.shell_solver.get_node_rect(menu);
-    let off = PhysicalPosition::new(1200.0, 700.0);
     for rect in [button, menu] {
         let on = [rect.x + rect.w / 2, rect.y + rect.h / 2].map(f64::from);
         let on = PhysicalPosition::new(on[0], on[1]);
+        let off = PhysicalPosition::new(f64::from(rect.x - 1), on.y);
         let mut draw_box = |shell: &mut Shell| {
             let frame = buffers.draw(shell);
             buffers.primitives[..frame.primitive_count]
@@ -3461,7 +3467,7 @@ fn a_text_drag_that_leaves_the_hover_card_past_its_text_repaints_the_card_at_res
                     && prim.size == [card.w as f32, card.h as f32]
             })
     };
-    shell.record_pointer(PhysicalPosition::new(1200.0, 700.0));
+    shell.record_pointer(PhysicalPosition::new(f64::from(card.x - 1), y));
     let rest = draw_card(&mut shell);
     shell.record_pointer(PhysicalPosition::new(f64::from(line.x + line.w - 1), y));
     press_left(&mut shell);
@@ -4530,7 +4536,8 @@ fn a_tab_on_a_view_whose_job_is_out_looks_for_the_next_field_in_the_frame_of_tha
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    press_view_element(&mut shell, TELEMETRY_SECTION);
+    let telemetry = find_showcase_section(shell.get_view(0), "Telemetry");
+    press_view_element(&mut shell, telemetry);
     buffers.draw_past_deadline(&mut shell);
     press_view_element(&mut shell, item_id(FIELD_ID_NAME, 0));
     assert!(shell.move_keyboard_focus(false));
@@ -4631,7 +4638,7 @@ fn a_hover_that_a_scroll_brings_to_a_view_past_the_deadline_leaves_with_no_wait(
     buffers.draw(&mut shell);
     let view = shell.get_view(0);
     assert!(view.calculate_root_max_scroll() >= HOVER_SCROLL_PX);
-    let ([x, y], _) = find_point_a_scroll_moves_onto_another_element(view);
+    let [x, y] = find_point_a_scroll_moves_onto_another_element(view);
     shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(&mut shell);
     shell.get_view_mut(0).input.pending_click = Some(0);
@@ -4657,10 +4664,12 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     buffers.draw(&mut shell);
     let view = shell.get_view_mut(0);
     let [picture, pane] = [find_picture_rect(view), view.get_solver().get_node_rect(0)];
-    view.scroll_root_by(pane.y - picture.y);
+    view.scroll_root_by(pane.y + pane.h - picture.y - picture.h - HOVER_SCROLL_PX);
     assert!(view.scroll_root_by(HOVER_SCROLL_PX));
     buffers.draw(&mut shell);
-    let ([x, y], below) = find_point_a_scroll_moves_onto_another_element(shell.get_view(0));
+    let picture = find_picture_rect(shell.get_view(0));
+    let [x, y] = [picture.x + picture.w / 2, picture.y - 1];
+    assert_ne!(shell.get_view(0).hit_test(x, y), SHOWCASE_PICTURE);
     shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
     shell.get_view_mut(0).raise_hover_wake();
     buffers.draw(&mut shell);
@@ -4673,7 +4682,10 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     let at_picture = [picture.x, picture.y].map(|xy| xy as f32);
     let pictures = filter_primitives(drawn, PRIM_KIND_PIXELS);
     assert!(pictures.iter().any(|primitive| primitive.pos == at_picture));
-    assert_eq!(shell.get_view(0).read_guest_frame_context().hover_id, below);
+    assert_eq!(
+        shell.get_view(0).read_guest_frame_context().hover_id,
+        SHOWCASE_PICTURE
+    );
 }
 
 // Catches an opening frame whose time marks the View slow, so a guest with a heavy init skips the wait of the frame on its first input, and an engine switch that keeps the mark the guest earned on the other engine.
@@ -7127,6 +7139,29 @@ fn open_workspace_guest(files: &GuestFiles, name: &str) -> Shell {
     shell
 }
 
+fn build_picture_page_image() -> Vec<u8> {
+    let [width, height] = STATIC_PICTURE_SIZE;
+    let bytes = u32::from(width) * u32::from(height) * 4;
+    let frame = [
+        UiElement {
+            parent_idx: u32::MAX,
+            layout_flags: CONTAINER_COL,
+            ..UiElement::default()
+        },
+        UiElement {
+            parent_idx: 0,
+            layout_flags: PIXELS_LEAF,
+            width,
+            height,
+            text_len: bytes,
+            bg_color: u32::from(width) | (u32::from(height) << 16),
+            ..UiElement::default()
+        },
+    ];
+    let title_as_pixels = "A".repeat(bytes as usize);
+    build_static_frame_image(&frame, &title_as_pixels)
+}
+
 fn open_waking_guest(files: &GuestFiles, wake_at_us: u64) -> Shell {
     let root = UiElement {
         parent_idx: u32::MAX,
@@ -7250,7 +7285,7 @@ fn collect_selectable_texts(solver: &LayoutSolver) -> Vec<String> {
     texts
 }
 
-fn find_point_a_scroll_moves_onto_another_element(view: &View) -> ([i32; 2], u64) {
+fn find_point_a_scroll_moves_onto_another_element(view: &View) -> [i32; 2] {
     let solver = view.get_solver();
     let below_bar_y = solver.get_node_rect(0).y + i32::from(BAR_HEIGHT);
     (0..solver.elements().len())
@@ -7259,16 +7294,25 @@ fn find_point_a_scroll_moves_onto_another_element(view: &View) -> ([i32; 2], u64
         .filter(|&[_, y]| y >= below_bar_y)
         .find_map(|[x, y]| {
             let [here, below] = [y, y + HOVER_SCROLL_PX].map(|y| view.hit_test(x, y));
-            (here != 0 && below != 0 && here != below).then_some(([x, y], below))
+            (here != 0 && below != 0 && here != below).then_some([x, y])
         })
         .expect("the showcase shows two elements with an id one scroll apart below its bar")
 }
 
 fn find_picture_rect(view: &View) -> NodeRect {
+    view.get_solver()
+        .get_node_rect(find_view_element(view, SHOWCASE_PICTURE))
+}
+
+fn find_showcase_section(view: &View, label: &str) -> u64 {
     let solver = view.get_solver();
-    let is_picture = |element: &UiElement| element.layout_flags & LEAF_KIND_MASK == PIXELS_LEAF;
-    let picture = solver.elements().iter().position(is_picture);
-    solver.get_node_rect(picture.expect("the showcase shows a picture"))
+    (solver.elements().iter().enumerate())
+        .find(|&(index, element)| {
+            item_index(element.id, SHOWCASE_SECTION_ID_NAME).is_some()
+                && solver.get_element_text(index) == label
+        })
+        .map(|(_, element)| element.id)
+        .unwrap_or_else(|| panic!("the showcase has the section {label}"))
 }
 
 fn press_view_element(shell: &mut Shell, id: u64) {
@@ -7466,10 +7510,13 @@ fn find_view_element(view: &View, id: u64) -> usize {
 }
 
 fn read_progress_permille(view: &View) -> u16 {
-    view.get_solver()
-        .elements()
-        .iter()
-        .find(|element| (element.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0)
+    let elements = view.get_solver().elements();
+    let progress = find_view_element(view, SHOWCASE_PROGRESS);
+    let parent_of = |element: &UiElement| elements[element.parent_idx as usize].parent_idx as usize;
+    (elements.iter())
+        .find(|&element| {
+            (element.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0 && parent_of(element) == progress
+        })
         .expect("the showcase shows its progress bar")
         .width
 }

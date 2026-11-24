@@ -61,6 +61,9 @@ const ICONS: [char; 7] = [
 ];
 const ROOT: u64 = id("root");
 const CANVAS: u64 = id("canvas");
+const PICTURE: u64 = id("picture");
+const PROGRESS: u64 = id("progress");
+const FLUID_CARD: u64 = id("fluid_card");
 const PRIMARY: u64 = id("primary");
 const SECONDARY: u64 = id("secondary");
 const GHOST: u64 = id("ghost");
@@ -228,7 +231,7 @@ const VIRTUAL_CARD_W: u16 = 260;
 const VIRTUAL_LIST_H: u16 = 300;
 const VIRTUAL_ROW_ESTIMATE: u32 = 40;
 
-static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
+static PICTURE_IMAGE: [u32; PICTURE_PIXELS] = paint_picture();
 // @PERF The App starts all zeros and takes its first values in the first frame, because one other value puts the whole App
 // with its 1 MB of notes into the .data of the .nak
 #[rustfmt::skip]
@@ -480,7 +483,7 @@ fn write_telemetry(ui: &mut Ui, app: &mut App, tick: u32) {
     ui.container(Style::new().row().expand_w().gap(24), |ui| {
         ui.container(Style::new().row().center_cross().gap(8), |ui| {
             ui.icon_button(LESS, ICON_MINUS, Variant::Secondary);
-            ui.container(Style::new().col().w(PROGRESS_WIDTH), |ui| {
+            ui.container(Style::new().col().w(PROGRESS_WIDTH).id(PROGRESS), |ui| {
                 ui.progress_bar(permille as u16, tone);
             });
             ui.icon_button(MORE, ICON_PLUS, Variant::Secondary);
@@ -591,9 +594,10 @@ fn write_picture(ui: &mut Ui) {
         let title = Style::new();
         ui.text(title, "Picture");
         let picture = Style::new()
+            .id(PICTURE)
             .w(PICTURE_WIDTH * PICTURE_SCALE)
             .h(PICTURE_HEIGHT * PICTURE_SCALE);
-        ui.pixels(picture, &PICTURE, PICTURE_WIDTH, PICTURE_HEIGHT);
+        ui.pixels(picture, &PICTURE_IMAGE, PICTURE_WIDTH, PICTURE_HEIGHT);
     });
 }
 
@@ -668,7 +672,7 @@ fn write_fluid(ui: &mut Ui) {
         .expand_w()
         .cq_track(FLUID_FLOOR, FLUID_CEIL);
     ui.container(page.cq_name(FLUID_PAGE), |ui| {
-        let card = ui.style_panel().col().expand_w();
+        let card = ui.style_panel().id(FLUID_CARD).col().expand_w();
         let card = card
             .cq_pad(pad_floor, pad)
             .cq_gap(gap_floor, gap)

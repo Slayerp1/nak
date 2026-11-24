@@ -807,11 +807,7 @@ fn measure_showcase_solve_at_the_top() {
 #[ignore]
 fn measure_paste_into_a_text_area() {
     let mut instance = load_guest("showcase");
-    let controls = FrameContext {
-        clicked_id: nak_ui::item_id("section", 1),
-        ..build_view_context()
-    };
-    instance.run_render(controls, &[]).unwrap();
+    instance.run_render(build_view_context(), &[]).unwrap();
     let mut solver = LayoutSolver::new();
     solver.capture_and_validate_pass0(&instance.view()).unwrap();
     let notes = solver.find_text_input(nak_ui::id("notes")).unwrap();

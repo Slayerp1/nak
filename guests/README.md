@@ -324,7 +324,7 @@ ui.container(Style::new().overlay().offset(0, y - H), |ui| {
 ### IDs and watches
 
 - **Keep IDs unique:** Two elements with the same ID share clicks and hover, so use `item_id("row", i)` in loops. Every `text_field` / `text_area` and every watched element must have a unique ID that is neither `0` nor `DISABLED_ID` (violating this rejects the frame).
-- **Watch limits:** Up to 32 watched elements per frame. Watch boxes are reported starting on the frame after an element is first watched.
+- **Watch limits:** Up to `max_watch_entries(frame_arena_size)` watched elements per frame, which is `frame_arena_size / 512`. That is 32 on the smallest arena of 16 KB and 32,768 on an arena of 16 MB. Watch boxes are reported starting on the frame after an element is first watched.
 
 ### Binary size, memory, and CPU budgets
 

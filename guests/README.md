@@ -29,7 +29,7 @@ Each learning example is a single short Rust file designed to be read from top t
 - [`showcase`](showcase/src/main.rs): gallery demonstrating every built-in widget, layout mode, and pixel canvas.
 - [`fluid`](fluid/src/main.rs): fluid lengths on panes you resize with drag handles, a sidebar, and nested tracks.
 
-The workspace also includes [`dashboard`](dashboard/src/main.rs) (large scrollable layout benchmark), [`doom`](doom) (a C port of DOOM running in the same sandbox), and fault/stress tests ([`stress`](stress/src/main.rs), [`hang`](hang/src/main.rs)).
+The workspace also includes [`dashboard`](dashboard/src/main.rs) (large scrollable layout benchmark), [`doom`](doom) (a C port of DOOM running in the same sandbox), and fault/stress tests ([`stress`](stress/src/main.rs), [`hang`](hang/src/main.rs)). [`plain_rust`](plain_rust/src/bin) writes the same cards inline and through plain helpers, as two binaries for a gate test.
 
 ## Your First App
 
@@ -50,7 +50,7 @@ Copy `guests/hello` to `guests/<name>`, set `name = "<name>"` in its `Cargo.toml
 nak-sdk = { path = "../../nak-sdk" }
 ```
 
-[`guests/.cargo/config.toml`](.cargo/config.toml) configures the `riscv32im-unknown-none-elf` target and links against `nak-sdk`'s `link.x` (the linker script that places code, constants, data, and app metadata at the exact memory addresses the NAK sandbox expects). If you create a standalone app outside `guests/`, copy that `.cargo/config.toml` into your project folder.
+[`guests/.cargo/config.toml`](.cargo/config.toml) configures the `riscv32im-unknown-none-elf` target, links against `nak-sdk`'s `link.x` (the linker script that places code, constants, data, and app metadata at the exact memory addresses the NAK sandbox expects). It also passes the LLVM flags `-max-store-memset=16`, `-max-store-memcpy=16` and `-inline-threshold=2000`. With them, plain `&mut Ui` helpers and element writes stay in registers, and a guest needs no attribute for speed. If you create a standalone app outside `guests/`, copy that `.cargo/config.toml` into your project folder.
 
 ### 3. Write `src/main.rs`
 

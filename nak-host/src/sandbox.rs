@@ -53,6 +53,17 @@ const _: () = assert!(
 // @SECURITY Never a valid code target (far above `.text`), so only `JALR` reaches it, and a guest that jumps there
 // itself only ends its own call.
 const RETURN_SENTINEL_PC: u32 = 0xFFFF_FFFC;
+// A prime slice keeps the samples off the period of any guest loop
+#[cfg(target_arch = "x86_64")]
+const SAMPLE_SLICE: u32 = 16_381;
+#[cfg(target_arch = "x86_64")]
+const SAMPLE_WINDOW: u32 = 240;
+#[cfg(target_arch = "x86_64")]
+const SAMPLE_MIN_SLEEP: u64 = 16_000_000;
+#[cfg(target_arch = "x86_64")]
+const SAMPLE_MAX_SLEEP: u64 = 512_000_000;
+#[cfg(target_arch = "x86_64")]
+const SAMPLE_MIN_GAIN_PERCENT: u64 = 5;
 
 /// Instruction budget of one `render()` call after initialization.
 pub const MAX_FRAME_INSTRUCTIONS: u32 = 35_000_000;
@@ -179,6 +190,8 @@ pub struct NakInstance {
     mem              : MmuSandbox,
     #[cfg(target_arch = "x86_64")]
     native           : Option<jit::NativeCode>,
+    #[cfg(target_arch = "x86_64")]
+    sampler          : Sampler,
     is_jit_chosen    : bool,
     fault            : Option<GuestFault>,
     has_rendered     : bool,
@@ -192,6 +205,8 @@ impl NakInstance {
             mem: MmuSandbox::new(image)?,
             #[cfg(target_arch = "x86_64")]
             native: Self::translate(image),
+            #[cfg(target_arch = "x86_64")]
+            sampler: Sampler::new(),
             is_jit_chosen: true,
             fault: None,
             has_rendered: false,
@@ -317,9 +332,43 @@ impl NakInstance {
     fn call_guest(&mut self, a0: u32, fuel: u32) -> Result<u32, GuestFault> {
         #[cfg(target_arch = "x86_64")]
         if self.is_jit_chosen
-            && let Some(native) = &self.native
+            && let Some(native) = &mut self.native
         {
-            return native.call(&mut self.cpu, &mut self.mem, a0, fuel);
+            // The ranking of the last window of samples is compiled at the start of the next call, so the frame that
+            // took the samples does not pay for the translation too
+            if let Some(ranking) = self.sampler.pending_ranking.take()
+                && let Ok(code) =
+                    native.rebuild(self.cpu.code_words(), self.mem.layout.entry_pc, &ranking)
+            {
+                *native = code;
+            }
+            let sampler = &mut self.sampler;
+            if sampler.sleep_remaining > 0 {
+                let result = native.call(&mut self.cpu, &mut self.mem, a0, fuel);
+                if let Ok(instructions) = result {
+                    sampler.sleep_remaining = sampler
+                        .sleep_remaining
+                        .saturating_sub(u64::from(instructions));
+                }
+                return result;
+            }
+            let result = native.call_sampled(
+                &mut self.cpu,
+                &mut self.mem,
+                a0,
+                fuel,
+                SAMPLE_SLICE,
+                &mut sampler.slice_remaining,
+                |words, index, count| {
+                    jit::sample_block_uses(words, index, count, &mut sampler.uses);
+                    sampler.samples += 1;
+                    sampler.samples < SAMPLE_WINDOW
+                },
+            );
+            if result.is_ok() && sampler.samples >= SAMPLE_WINDOW {
+                sampler.finish_window(native);
+            }
+            return result;
         }
         self.cpu.call(&mut self.mem, a0, fuel)
     }
@@ -332,6 +381,57 @@ impl NakInstance {
         jit::NativeCode::new(image)
             .inspect_err(|error| eprintln!("nak: the JIT is off for this guest: {error}"))
             .ok()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[rustfmt::skip]
+struct Sampler {
+    slice_remaining : u32,
+    sleep_remaining : u64,
+    sleep_period    : u64,
+    samples         : u32,
+    uses            : [u64; 32],
+    pending_ranking : Option<Vec<usize>>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Sampler {
+    fn new() -> Self {
+        Self {
+            slice_remaining: SAMPLE_SLICE,
+            sleep_remaining: 0,
+            sleep_period: SAMPLE_MIN_SLEEP,
+            samples: 0,
+            uses: [0; 32],
+            pending_ranking: None,
+        }
+    }
+
+    // A new ranking is compiled only when its eleven pinned registers cover at least `SAMPLE_MIN_GAIN_PERCENT` of all
+    // sampled uses more than the pinned registers of `native`
+    fn finish_window(&mut self, native: &jit::NativeCode) {
+        let ranking = native.rank_from_uses(&self.uses);
+        let total: u64 = self.uses[1..].iter().sum();
+        let pinned = self.calculate_coverage(native.pinned_mask());
+        let ranked = self.calculate_coverage(jit::calculate_pinned_mask(&ranking));
+        if ranked > pinned && (ranked - pinned) * 100 >= total * SAMPLE_MIN_GAIN_PERCENT {
+            self.pending_ranking = Some(ranking);
+            self.sleep_period = SAMPLE_MIN_SLEEP;
+        } else {
+            self.sleep_period = (self.sleep_period * 2).min(SAMPLE_MAX_SLEEP);
+        }
+        self.sleep_remaining = self.sleep_period;
+        self.slice_remaining = SAMPLE_SLICE;
+        self.samples = 0;
+        self.uses = [0; 32];
+    }
+
+    fn calculate_coverage(&self, mask: u32) -> u64 {
+        (1..32)
+            .filter(|&register| mask & (1 << register) != 0)
+            .map(|register| self.uses[register])
+            .sum()
     }
 }
 

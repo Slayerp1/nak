@@ -31,6 +31,7 @@ const RDI: u8 = 7;
 const R15: u8 = 15;
 // @PERF The first five need no REX prefix, so the most used guest registers get the shortest encodings
 const PINNED_HOSTS: [u8; 11] = [RBX, RBP, RCX, RSI, RDI, 8, 9, 10, 11, 12, 13];
+pub(super) const PINNED_COUNT: usize = PINNED_HOSTS.len();
 const MOV_EDX_ECX: &[u8] = &[0x89, 0xCA];
 const MOV_ECX_EDX: &[u8] = &[0x89, 0xD1];
 const OPERAND_SIZE_16: &[u8] = &[0x66];
@@ -293,9 +294,9 @@ impl Encoder {
         self.patch_relative(at, epilogue);
     }
 
-    pub(super) fn emit_prologue(&mut self, registers: &[GuestRegister; 32]) -> usize {
+    pub(super) fn emit_prologue(&mut self, registers: &[GuestRegister; 32]) {
         self.transfer_pinned(registers, 0x8B);
-        self.jump()
+        self.code.extend_from_slice(JMP_RAX);
     }
 
     pub(super) fn emit_epilogue(&mut self, registers: &[GuestRegister; 32]) {

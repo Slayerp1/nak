@@ -86,6 +86,13 @@ const EXT_WORD_BYTES: u32 = size_of::<u32>() as u32;
 const FIRST_EXT_WORDS: u32 = 32;
 const EXT_GROWTH: u32 = 4;
 const _: () = assert!(MAX_EXT_RECORD_WORDS as u32 <= FIRST_EXT_WORDS);
+const STYLE_TAIL_WORD: usize = offset_of!(UiElement, corner_radius) / 4;
+const A11Y_TAIL_WORD: usize = offset_of!(UiElement, role) / 4;
+const _: () = assert!(
+    offset_of!(UiElement, corner_radius) == 52
+        && offset_of!(UiElement, border_width) == 54
+        && offset_of!(UiElement, shadow_blur) == 55
+);
 const FNV128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
@@ -123,11 +130,16 @@ impl ElementSink for ArenaSink {
             return false;
         }
         let slot = locate(self.low).cast::<UiElement>();
+        let tail_style = u32::from(element.corner_radius)
+            | u32::from(element.border_width) << 16
+            | u32::from(element.shadow_blur) << 24;
+        let tail_a11y = u32::from(element.role)
+            | u32::from(element.dir_and_level) << 8
+            | u32::from(element.a11y_flags) << 16;
         // @SAFETY low plus 64 is at most high inside the committed Frame Arena, and low stays
         // 8-byte aligned from frame_arena_offset plus FRAME_ELEMENTS_OFFSET
-        // @PERF One write per field with compiler barriers at bytes 28 and 56 stores every word with no `memset` call,
-        // where a write of the whole element calls `memset` for its zero bytes from byte 28 on. The barrier at byte 28
-        // took the dashboard 20,000 instructions below one barrier at byte 56
+        // @PERF Packed 32-bit tail writes let LLVM emit word stores with no byte-store tail
+        // alongside the guest `-max-store-memset=16` flag
         unsafe {
             (&raw mut (*slot).id).write(element.id);
             (&raw mut (*slot).parent_idx).write(element.parent_idx);
@@ -136,21 +148,15 @@ impl ElementSink for ArenaSink {
             (&raw mut (*slot).text_len).write(element.text_len);
             (&raw mut (*slot).width).write(element.width);
             (&raw mut (*slot).height).write(element.height);
-            core::arch::asm!("", options(nostack, preserves_flags));
             (&raw mut (*slot).padding).write(element.padding);
             (&raw mut (*slot).font_size).write(element.font_size);
             (&raw mut (*slot).gap).write(element.gap);
             (&raw mut (*slot).bg_color).write(element.bg_color);
             (&raw mut (*slot).border_color).write(element.border_color);
             (&raw mut (*slot).text_color).write(element.text_color);
-            (&raw mut (*slot).corner_radius).write(element.corner_radius);
-            (&raw mut (*slot).border_width).write(element.border_width);
-            (&raw mut (*slot).shadow_blur).write(element.shadow_blur);
-            core::arch::asm!("", options(nostack, preserves_flags));
+            slot.cast::<u32>().add(STYLE_TAIL_WORD).write(tail_style);
             (&raw mut (*slot).ext_idx).write(element.ext_idx);
-            (&raw mut (*slot).role).write(element.role);
-            (&raw mut (*slot).dir_and_level).write(element.dir_and_level);
-            (&raw mut (*slot).a11y_flags).write(element.a11y_flags);
+            slot.cast::<u32>().add(A11Y_TAIL_WORD).write(tail_a11y);
         }
         self.low += ELEMENT_BYTES;
         true
@@ -306,12 +312,12 @@ impl ElementSink for ArenaSink {
         Some(TextSpliceInput { splice, inserted })
     }
 
-    #[inline(always)]
-    fn with_local<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
-        let mut sink = *self;
-        let result = body(&mut sink);
-        *self = sink;
-        result
+    #[inline]
+    fn mark_root(&mut self, element_count: u32) {
+        let first = locate(self.low - element_count * ELEMENT_BYTES).cast::<UiElement>();
+        // @SAFETY into_sink calls mark_root only when element_count is at least 1, so element 0 was
+        // already written at low minus element_count times ELEMENT_BYTES inside the Frame Arena
+        unsafe { (&raw mut (*first).parent_idx).write(u32::MAX) };
     }
 }
 

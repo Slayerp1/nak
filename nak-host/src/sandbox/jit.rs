@@ -22,7 +22,7 @@ use super::{CRASH_DIR, GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES,
 use crate::data_dir::{CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX};
 use crate::os::files::{restrict_dir_to_owner, restrict_file_to_owner};
 use nak_abi::{ARENA_CODE_OFFSET, OS_PAGE_SIZE};
-use x86_64::{Encoder, GuestRegister, HostRegister};
+use x86_64::{Encoder, GuestRegister, HostRegister, PINNED_COUNT};
 
 mod x86_64;
 
@@ -36,6 +36,7 @@ const FRAME_SETUP_MASK: u32 = 0x800F_FFFF;
 const FRAME_SETUP: u32 = 0x8001_0113;
 const FETCH_BLOCK_BYTES: usize = 64;
 const MAX_KEPT_LOOP_INSTRUCTIONS: u32 = 9;
+const SAMPLE_WEIGHT: u64 = 65_536;
 // @INVARIANT `jump_through_table` reads `count` at entry + 4 and scales the index by 8
 const _: () = assert!(offset_of!(TableEntry, count) == 4 && size_of::<TableEntry>() == 8);
 const ISSUES_URL: &str = "https://github.com/nak-labs/nak/issues";
@@ -52,9 +53,13 @@ pub(super) struct NativeCode {
     base         : NonNull<u8>,
     len          : usize,
     code_bytes   : usize,
+    code_len     : u32,
+    entry_offset : usize,
     table_offset : usize,
     table_len    : usize,
     epilogue     : usize,
+    pinned_mask  : u32,
+    static_ranks : [u8; 32],
     signature    : [u8; 64],
 }
 
@@ -64,6 +69,25 @@ unsafe impl Send for NativeCode {}
 impl NativeCode {
     pub(super) fn new(image: &VerifiedNak<'_>) -> io::Result<Self> {
         Self::build(image, rank_registers)
+    }
+
+    pub(super) fn pinned_mask(&self) -> u32 {
+        self.pinned_mask
+    }
+
+    pub(super) fn rebuild(
+        &self,
+        words: &[u32],
+        entry_pc: u32,
+        ranking: &[usize],
+    ) -> io::Result<Self> {
+        Self::build_from_words(words, entry_pc, self.signature, ranking, self.static_ranks)
+    }
+
+    pub(super) fn rank_from_uses(&self, uses: &[u64; 32]) -> Vec<usize> {
+        let mut ranking: Vec<usize> = (1..32).collect();
+        ranking.sort_by_key(|&register| (Reverse(uses[register]), self.static_ranks[register]));
+        ranking
     }
 
     pub(super) fn call(
@@ -80,20 +104,119 @@ impl NativeCode {
             return self.recover_from_fault(cpu, mem, exit.fault_ip, native_fuel, fuel);
         }
         let pc = exit.pc as u32;
-        let count = self.get_table()[((pc - ARENA_CODE_OFFSET) / 4) as usize].count;
-        // @INVARIANT Every exit has charged the whole block of `pc`, so adding back the instructions from `pc` to the block end gives the fuel left before `pc`
-        let remaining = u32::try_from(native_fuel + i64::from(count))
-            .expect("the native code hands back fuel inside the budget of the call");
+        let remaining = self.calculate_fuel_left(pc, native_fuel);
         cpu.resume(mem, pc, remaining, fuel)
     }
 
+    /// Runs one guest call in slices of `slice` instructions, with the fuel and the faults of `call`, and hands
+    /// `on_sample` the code and the `(index, count)` of the block where each slice ends. Once `on_sample` returns `false`
+    /// the rest of the call runs in one piece.
+    pub(super) fn call_sampled(
+        &self,
+        cpu: &mut Cpu,
+        mem: &mut MmuSandbox,
+        a0: u32,
+        fuel: u32,
+        slice: u32,
+        slice_remaining: &mut u32,
+        mut on_sample: impl FnMut(&[u32], u32, u32) -> bool,
+    ) -> Result<u32, GuestFault> {
+        let mut take_sample = |words: &[u32], index: u32, count: u32| {
+            if on_sample(words, index, count) {
+                slice
+            } else {
+                u32::MAX
+            }
+        };
+        cpu.reset_registers(mem, a0);
+        let mut frame_remaining = fuel;
+        let mut pc = mem.layout.entry_pc;
+        let table = self.get_table();
+        loop {
+            let Some(index) = find_target_index(pc, self.code_len) else {
+                return cpu.resume(mem, pc, frame_remaining, fuel);
+            };
+            let entry = table[index as usize];
+            if frame_remaining < entry.count {
+                return cpu.resume(mem, pc, frame_remaining, fuel);
+            }
+            if *slice_remaining < entry.count {
+                *slice_remaining = take_sample(cpu.code_words(), index, entry.count);
+            }
+            let budget = frame_remaining.min((*slice_remaining).max(entry.count));
+            let mut native_fuel = i64::from(budget) - i64::from(entry.count);
+            // @SECURITY `entry.code_offset` comes from the read-only jump table after checking
+            // that `pc` is aligned inside `.text`, keeping mid-frame re-entry inside translated code
+            let exit = self.run_at(
+                &mut cpu.regs,
+                &mut native_fuel,
+                mem,
+                entry.code_offset as usize,
+            );
+            if exit.pc == FAULT_EXIT_PC {
+                let adjusted_fuel = native_fuel + i64::from(frame_remaining - budget);
+                return self.recover_from_fault(cpu, mem, exit.fault_ip, adjusted_fuel, fuel);
+            }
+            let exit_pc = exit.pc as u32;
+            let executed = budget - self.calculate_fuel_left(exit_pc, native_fuel);
+            let frame_before = frame_remaining;
+            frame_remaining -= executed;
+            // @INVARIANT Every block checks fuel before executing, so `native_fuel < 0` holds
+            // exclusively on a fuel exhaustion exit (slice expiry when `budget < frame_before`)
+            if native_fuel < 0 && budget < frame_before {
+                let exit_index = (exit_pc - ARENA_CODE_OFFSET) / 4;
+                let exit_count = table[exit_index as usize].count;
+                *slice_remaining = take_sample(cpu.code_words(), exit_index, exit_count);
+                pc = exit_pc;
+                continue;
+            }
+            *slice_remaining = (*slice_remaining).saturating_sub(executed);
+            let result = cpu.resume(mem, exit_pc, frame_remaining, fuel);
+            if let Ok(instructions) = result {
+                let tail = instructions.saturating_sub(fuel - frame_remaining);
+                *slice_remaining = (*slice_remaining).saturating_sub(tail);
+            }
+            if *slice_remaining == 0 {
+                *slice_remaining = slice;
+            }
+            return result;
+        }
+    }
+
     fn build(image: &VerifiedNak<'_>, rank: impl FnOnce(&[u32]) -> Vec<usize>) -> io::Result<Self> {
+        let words: Vec<u32> = image
+            .envelope
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect();
+        let ranking = rank(&words);
+        Self::build_from_words(
+            &words,
+            image.envelope.layout.entry_pc,
+            image.envelope.header.signature,
+            &ranking,
+            calculate_ranks(&ranking),
+        )
+    }
+
+    fn build_from_words(
+        words: &[u32],
+        entry_pc: u32,
+        signature: [u8; 64],
+        ranking: &[usize],
+        static_ranks: [u8; 32],
+    ) -> io::Result<Self> {
         if !native_code::install_fault_handler() {
             return Err(io::Error::other(
                 "the native code fault handler is not installed",
             ));
         }
-        let translator = Translator::translate(image, rank);
+        let pinned_mask = calculate_pinned_mask(ranking);
+        let entry = (entry_pc - ARENA_CODE_OFFSET) / 4;
+        let translator = Translator::translate_words(words, entry, ranking);
         let code = translator.encoder.get_code();
         // @SECURITY Every rel32 jump and every `rip` relative reference must reach across the whole region
         if code.len() > MAX_NATIVE_CODE_BYTES {
@@ -107,10 +230,14 @@ impl NativeCode {
             base: os::reserve(table_offset + table_bytes)?,
             len: table_offset + table_bytes,
             code_bytes,
+            code_len: words.len() as u32,
+            entry_offset: translator.labels[entry as usize],
             table_offset,
             table_len: table.len(),
             epilogue: translator.epilogue,
-            signature: image.envelope.header.signature,
+            pinned_mask,
+            static_ranks,
+            signature,
         };
         // @SAFETY Code and table stay inside the reservation just made, the code below `code_bytes` and the table from `table_offset`, with the guard page between them left reserved
         unsafe {
@@ -127,6 +254,16 @@ impl NativeCode {
     }
 
     fn run(&self, regs: &mut [u32; 32], fuel: &mut i64, mem: &mut MmuSandbox) -> NativeExit {
+        self.run_at(regs, fuel, mem, self.entry_offset)
+    }
+
+    fn run_at(
+        &self,
+        regs: &mut [u32; 32],
+        fuel: &mut i64,
+        mem: &mut MmuSandbox,
+        target_offset: usize,
+    ) -> NativeExit {
         let code_start = self.base.as_ptr().addr();
         NATIVE_RUN.set(Some(NativeRun {
             code_start,
@@ -135,10 +272,25 @@ impl NativeCode {
             epilogue: code_start + self.epilogue,
         }));
         // @SAFETY The region holds code that touches only the register block and the reservation of `mem`, and a fault in it returns through the epilogue while `NATIVE_RUN` is set
-        let exit =
-            unsafe { enter_native_code(regs, fuel, mem.arena_base.as_ptr(), self.base.as_ptr()) };
+        // @SAFETY `target_offset` is `entry_offset`, whose block charges its own fuel, or the `code_offset` of an instruction of the table whose `count` the caller has taken from `fuel`
+        let exit = unsafe {
+            enter_native_code(
+                regs,
+                fuel,
+                mem.arena_base.as_ptr(),
+                self.base.as_ptr(),
+                self.base.as_ptr().add(target_offset),
+            )
+        };
         NATIVE_RUN.set(None);
         exit
+    }
+
+    // @INVARIANT Every exit has charged the whole block of `pc`, so adding back the instructions from `pc` to the block end gives the fuel left before `pc`
+    fn calculate_fuel_left(&self, pc: u32, native_fuel: i64) -> u32 {
+        let count = self.get_table()[((pc - ARENA_CODE_OFFSET) / 4) as usize].count;
+        u32::try_from(native_fuel + i64::from(count))
+            .expect("the native code hands back fuel inside the budget of the call")
     }
 
     fn recover_from_fault(
@@ -269,6 +421,28 @@ pub(super) fn claim_fault(ip: usize, addr: usize) -> Option<usize> {
     })
 }
 
+// A slice ends in a block with a chance in proportion to its length times how often it runs, so each instruction of the
+// sampled block weighs `SAMPLE_WEIGHT / L` and the uses add up to how often each register is used
+pub(super) fn sample_block_uses(words: &[u32], index: u32, count: u32, uses: &mut [u64; 32]) {
+    let start = index as usize;
+    let end = (start + count.max(1) as usize).min(words.len());
+    let weight = SAMPLE_WEIGHT / (end - start).max(1) as u64;
+    for register in words[start..end]
+        .iter()
+        .filter_map(|&insn| read_operands(insn))
+        .flatten()
+    {
+        uses[register] += weight;
+    }
+}
+
+pub(super) fn calculate_pinned_mask(ranking: &[usize]) -> u32 {
+    ranking
+        .iter()
+        .take(PINNED_COUNT)
+        .fold(0, |mask, &register| mask | (1 << register))
+}
+
 #[repr(C)]
 struct NativeExit {
     pc: u64,
@@ -310,20 +484,11 @@ struct Translator {
 }
 
 impl Translator {
-    fn translate(image: &VerifiedNak<'_>, rank: impl FnOnce(&[u32]) -> Vec<usize>) -> Self {
-        let words: Vec<u32> = image
-            .envelope
-            .code
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| u32::from_le_bytes(*word))
-            .collect();
+    fn translate_words(words: &[u32], entry: u32, ranking: &[usize]) -> Self {
         let code_len = words.len() as u32;
-        let entry = (image.envelope.layout.entry_pc - ARENA_CODE_OFFSET) / 4;
-        let registers = GuestRegister::pin(&rank(&words));
+        let registers = GuestRegister::pin(ranking);
         let mut encoder = Encoder::default();
-        let prologue = encoder.emit_prologue(&registers);
+        encoder.emit_prologue(&registers);
         let epilogue = encoder.get_position();
         encoder.emit_epilogue(&registers);
         let fuel_exit = encoder.get_position();
@@ -331,14 +496,11 @@ impl Translator {
         let mut translator = Self {
             encoder,
             registers,
-            is_block_start: mark_block_starts(&words, entry),
-            loop_lengths: calculate_loop_lengths(&words),
+            is_block_start: mark_block_starts(words, entry),
+            loop_lengths: calculate_loop_lengths(words),
             labels: Vec::with_capacity(words.len()),
             entries: Vec::with_capacity(calculate_table_len(code_len)),
-            jumps: vec![Fixup {
-                at: prologue,
-                index: entry,
-            }],
+            jumps: Vec::new(),
             exits: Vec::new(),
             charges: Vec::new(),
             table_references: vec![fuel_exit_table],
@@ -348,8 +510,8 @@ impl Translator {
             aligned_until: 0,
         };
         for index in 0..code_len {
-            translator.keep_loop_in_one_block(&words, index);
-            translator.emit_instruction(&words, index);
+            translator.keep_loop_in_one_block(words, index);
+            translator.emit_instruction(words, index);
         }
         translator.finish();
         translator
@@ -762,20 +924,31 @@ fn find_paired_jump_target(words: &[u32], index: u32) -> Option<u32> {
 fn rank_registers(words: &[u32]) -> Vec<usize> {
     let mut uses = [0; 32];
     for (&insn, weight) in words.iter().zip(calculate_loop_weights(words)) {
-        let operands = match decode_opcode(insn) {
-            OP_LUI | OP_AUIPC | OP_JAL => [rd(insn), 0, 0],
-            OP_JALR | OP_LOAD | OP_IMM => [rd(insn), rs1(insn), 0],
-            OP_BRANCH | OP_STORE => [rs1(insn), rs2(insn), 0],
-            OP_REG => [rd(insn), rs1(insn), rs2(insn)],
-            _ => continue,
-        };
-        for register in operands {
+        for register in read_operands(insn).into_iter().flatten() {
             uses[register] += weight;
         }
     }
     let mut ranking: Vec<usize> = (1..32).collect();
     ranking.sort_by_key(|&register| Reverse(uses[register]));
     ranking
+}
+
+fn calculate_ranks(ranking: &[usize]) -> [u8; 32] {
+    let mut ranks = [0; 32];
+    for (rank, &register) in ranking.iter().enumerate() {
+        ranks[register] = rank as u8;
+    }
+    ranks
+}
+
+fn read_operands(insn: u32) -> Option<[usize; 3]> {
+    match decode_opcode(insn) {
+        OP_LUI | OP_AUIPC | OP_JAL => Some([rd(insn), 0, 0]),
+        OP_JALR | OP_LOAD | OP_IMM => Some([rd(insn), rs1(insn), 0]),
+        OP_BRANCH | OP_STORE => Some([rs1(insn), rs2(insn), 0]),
+        OP_REG => Some([rd(insn), rs1(insn), rs2(insn)]),
+        _ => None,
+    }
 }
 
 fn calculate_loop_weights(words: &[u32]) -> Vec<u64> {
@@ -895,6 +1068,7 @@ unsafe extern "sysv64" fn enter_native_code(
     fuel: *mut i64,
     arena: *mut u8,
     prologue: *const u8,
+    target: *const u8,
 ) -> NativeExit {
     naked_asm!(
         "push rbx",
@@ -910,13 +1084,14 @@ unsafe extern "sysv64" fn enter_native_code(
         "sub rsp, {block}",
         "mov r15, rdx",
         "mov r14, qword ptr [rsi]",
-        "mov rax, rcx",
+        "mov r9, rcx",
+        "mov rax, r8",
         "lea rsi, [rdi + 4]",
         "lea rdi, [rsp + 4]",
         "mov ecx, 31",
         "rep movsd",
         "mov dword ptr [rsp], 0",
-        "jmp rax",
+        "jmp r9",
         "2:",
         "mov rcx, qword ptr [rsp + {block} + 8]",
         "mov qword ptr [rcx], r14",
@@ -951,6 +1126,8 @@ mod tests {
     use nak_ui::id;
 
     const FIXED_SEEDS: u64 = 300;
+    const T5: usize = 30;
+    const T6: usize = 31;
     const PROLOGUE_REGISTERS: u32 = 16;
     const PROLOGUE_WORDS: u32 = 2 * PROLOGUE_REGISTERS;
     const MAX_BODY_WORDS: u32 = 48;
@@ -997,6 +1174,13 @@ mod tests {
     const GUEST_CALLS: u64 = 2;
     const FRAME_US: u64 = 4_000;
     const START_US: u64 = 1_000_000;
+    const MID_BLOCK_FUEL_CEILING: u32 = 400;
+    const MID_BLOCK_SLICES: [u32; 7] = [1, 2, 3, 4, 5, 7, 13];
+    const RANDOM_SLICES: [u32; 3] = [1, 7, 37];
+    const SLICED_RANDOM_FUELS: usize = 2;
+    const SAMPLE_STOPS: [u32; 3] = [u32::MAX, 0, 2];
+    const HOT_LOOP_ITERATIONS: u32 = 600_000;
+    const COLD_LOOP_WORDS: usize = 40;
 
     #[test]
     fn native_code_exits_at_the_end_of_text() {
@@ -1139,6 +1323,86 @@ mod tests {
             _ => create_doom_context(call, 0, 0),
         });
         compare_renders(&image, contexts);
+    }
+
+    // Catches a slice that resumes in the middle of a block with the wrong fuel or loses guest state there
+    #[test]
+    fn a_sliced_call_that_resumes_in_the_middle_of_a_block_agrees_with_the_interpreter() {
+        let program = [
+            i(ADDI, A3, ZERO, 50),
+            u(AUIPC, T0, 0),
+            i(ADDI, T0, T0, 16),
+            i(JALR, ZERO, T0, 0),
+            i(ADDI, A2, A2, 100),
+            i(ADDI, A2, A2, 7),
+            i(ADDI, A1, A1, 1),
+            b(BLT, A1, A3, -24),
+            i(LW, T1, ZERO, 16),
+            ret(),
+        ];
+        let image = sign_code(&program);
+        let nak = verify_nak(&image).unwrap();
+        let native = NativeCode::new(&nak).unwrap();
+        assert!(!mark_block_starts(&program, 0)[5]);
+        for fuel in 0..=MID_BLOCK_FUEL_CEILING {
+            compare_sliced_calls(&nak, &native, fuel, &MID_BLOCK_SLICES);
+        }
+    }
+
+    // Catches a sliced call whose fuel, faults, registers or memory differ from the interpreter
+    #[test]
+    fn sliced_random_programs_agree_with_the_interpreter() {
+        for seed in 0..FIXED_SEEDS {
+            let mut random = Random { state: seed };
+            let words = generate_program(&mut random);
+            let image = sign_generated_program(&words);
+            let nak = verify_nak(&image).unwrap();
+            let ranking = random.shuffle_registers();
+            let native = NativeCode::build(&nak, move |_| ranking).unwrap();
+            compare_sliced_calls(&nak, &native, FUEL_CEILING, &RANDOM_SLICES);
+            for _ in 0..SLICED_RANDOM_FUELS {
+                let fuel = random.draw_below(FUEL_CEILING + 1);
+                compare_sliced_calls(&nak, &native, fuel, &RANDOM_SLICES);
+            }
+        }
+    }
+
+    // Catches sampling that never moves the pinned registers to the loop that runs
+    #[test]
+    fn sampling_pins_the_registers_of_the_loop_that_runs() {
+        let mut program = vec![i(ADDI, T0, ZERO, 0)];
+        program.extend(li(T1, HOT_LOOP_ITERATIONS));
+        let hot_loop = [
+            r(ADD, A1, A1, A2),
+            r(ADD, A3, A3, A4),
+            r(ADD, A5, A5, A6),
+            r(ADD, A7, A7, T2),
+            r(ADD, T3, T3, T4),
+            r(ADD, T5, T5, T6),
+            i(ADDI, T0, T0, 1),
+        ];
+        program.extend(hot_loop);
+        program.push(b(BLT, T0, T1, -4 * hot_loop.len() as i32));
+        let cold_loop: Vec<u32> = (0..COLD_LOOP_WORDS)
+            .map(|word| r(ADD, S1 + word % 2, S2 + word % 8, S10 + word % 2))
+            .collect();
+        program.push(j(ZERO, 4 * (cold_loop.len() as i32 + 2)));
+        program.extend(&cold_loop);
+        program.push(b(BNE, S1, ZERO, -4 * cold_loop.len() as i32));
+        program.push(ret());
+        let image = sign_code(&program);
+        let nak = verify_nak(&image).unwrap();
+        let mut instance = NakInstance::new(&nak).unwrap();
+        let static_mask = instance.native.as_ref().unwrap().pinned_mask();
+        for _ in 0..2 {
+            instance.run_render(FrameContext::default(), &[]).unwrap();
+        }
+        let hot_mask = [A1, A2, A3, A4, A5, A6, A7, T0, T1, T2, T3, T4, T5, T6]
+            .iter()
+            .fold(0, |mask, &register| mask | (1 << register));
+        let mask = instance.native.as_ref().unwrap().pinned_mask();
+        assert_ne!(mask, static_mask);
+        assert_eq!(mask & !hot_mask, 0);
     }
 
     fn compare_random_program(seed: u64) -> u64 {
@@ -1335,7 +1599,9 @@ mod tests {
         let mut translated = NakInstance::new(&nak).unwrap();
         assert!(translated.native.is_some());
         let l = interpreted.mem.layout;
+        let mut random = Random { state: 0 };
         for (call, ctx) in contexts.into_iter().enumerate() {
+            translated.sampler.pending_ranking = Some(random.shuffle_registers());
             let expected = interpreted.run_render(ctx, &[]);
             let actual = translated.run_render(ctx, &[]);
             assert_eq!(actual, expected, "call {call}");
@@ -1361,6 +1627,36 @@ mod tests {
             l.heap_offset,
             l.heap_size
         ));
+    }
+
+    fn compare_sliced_calls(nak: &VerifiedNak<'_>, native: &NativeCode, fuel: u32, slices: &[u32]) {
+        let expected = run_engine(nak, fuel, Cpu::call);
+        for &slice in slices {
+            for stop_after in SAMPLE_STOPS {
+                for carried in [slice, 1, 0] {
+                    let mut taken = 0;
+                    let actual = run_engine(nak, fuel, |cpu, mem, a0, fuel| {
+                        let mut slice_remaining = carried;
+                        native.call_sampled(
+                            cpu,
+                            mem,
+                            a0,
+                            fuel,
+                            slice,
+                            &mut slice_remaining,
+                            |_, _, _| {
+                                taken += 1;
+                                taken <= stop_after
+                            },
+                        )
+                    });
+                    assert_eq!(
+                        actual, expected,
+                        "fuel {fuel} slice {slice} stop {stop_after} carried {carried}"
+                    );
+                }
+            }
+        }
     }
 
     fn is_same_section(left: &NakInstance, right: &NakInstance, offset: u32, len: u32) -> bool {

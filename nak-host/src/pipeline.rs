@@ -221,6 +221,12 @@ const HELLO_GAP_PX: i32 = 8;
 const HELLO_BUTTON_SIZE: [i32; 2] = [120, 32];
 const HELLO_BUTTON_RGB: [u8; 3] = [0x89, 0xB4, 0xFA];
 const RGB_BYTES: usize = 3;
+const DASHBOARD_INSTRUCTION_CEILING: u32 = 4_197_000;
+const VIRTUAL_GRID_INSTRUCTION_CEILING: u32 = 14_200;
+const VIRTUAL_MASONRY_INSTRUCTION_CEILING: u32 = 95_500;
+const SHOWCASE_INSTRUCTION_CEILING: u32 = 114_100;
+const HELPERS_OVERHEAD_PERCENT: u64 = 5;
+const SHOWCASE_BANNER_ID: u64 = nak_ui::id("nak_ui::banner");
 
 pub(crate) fn build_guests() {
     static BUILD_GUESTS: Once = Once::new();
@@ -260,6 +266,21 @@ fn create_guest_instance(name: &str) -> NakInstance {
     let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).expect("pack the guest ELF");
     let verified = verify_nak(&packed.image).expect("the packed image verifies");
     NakInstance::new(&verified).expect("create the sandbox")
+}
+
+fn create_interpreted_instance(name: &str) -> NakInstance {
+    let mut instance = create_guest_instance(name);
+    if instance.uses_jit() {
+        instance.switch_engine();
+    }
+    instance
+}
+
+fn count_instructions(instance: &mut NakInstance, ctx: FrameContext) -> u32 {
+    instance
+        .run_render(ctx, &[])
+        .expect("the frame renders")
+        .instructions
 }
 
 fn render_frame(
@@ -2913,4 +2934,98 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
         assert!(!requires_gpu, "the validation layer is missing");
         eprintln!("validation skipped");
     }
+}
+
+// Catches rustc, LLVM, nak-ui or nak-sdk changes that add instructions to the frames of the dashboard and the showcase
+#[test]
+fn dashboard_and_showcase_frames_stay_under_their_instruction_ceilings() {
+    let ctx = FrameContext {
+        viewport_w: 1280,
+        viewport_h: 800,
+        scale_permille: DEFAULT_SCALE_PERMILLE,
+        ..FrameContext::default()
+    };
+    let mut dashboard = create_interpreted_instance("dashboard");
+    let plain = count_instructions(&mut dashboard, ctx);
+    let virtual_click = FrameContext {
+        clicked_id: nak_ui::id("virtual"),
+        ..ctx
+    };
+    count_instructions(&mut dashboard, virtual_click);
+    let virtual_grid = count_instructions(&mut dashboard, ctx);
+    let masonry_click = FrameContext {
+        clicked_id: nak_ui::id("masonry"),
+        ..ctx
+    };
+    count_instructions(&mut dashboard, masonry_click);
+    let virtual_masonry = count_instructions(&mut dashboard, ctx);
+    let showcase = count_instructions(&mut create_interpreted_instance("showcase"), ctx);
+    for (frame, instructions, ceiling) in [
+        ("dashboard", plain, DASHBOARD_INSTRUCTION_CEILING),
+        (
+            "virtual grid",
+            virtual_grid,
+            VIRTUAL_GRID_INSTRUCTION_CEILING,
+        ),
+        (
+            "virtual masonry",
+            virtual_masonry,
+            VIRTUAL_MASONRY_INSTRUCTION_CEILING,
+        ),
+        ("showcase", showcase, SHOWCASE_INSTRUCTION_CEILING),
+    ] {
+        assert!(
+            instructions <= ceiling,
+            "the {frame} frame ran {instructions} instructions, over its ceiling of {ceiling}"
+        );
+    }
+}
+
+// Catches plain Rust helpers that cost more per element than the same cards written inline, such as a helper that leaves
+// `Ui` on the stack. The two versions are two binaries, so one of them cannot slow the other down
+#[test]
+fn plain_rust_helpers_cost_at_most_five_percent_over_the_same_cards_written_inline() {
+    let ctx = FrameContext {
+        viewport_w: 1280,
+        viewport_h: 800,
+        scale_permille: DEFAULT_SCALE_PERMILLE,
+        ..FrameContext::default()
+    };
+    let [inline, helpers] = ["plain_rust_inline", "plain_rust_helpers"].map(|name| {
+        let mut instance = create_interpreted_instance(name);
+        let mut solver = LayoutSolver::new();
+        let instructions = count_instructions(&mut instance, ctx);
+        solver
+            .capture_and_validate_pass0(&instance.view())
+            .expect("the frame passes Pass 0");
+        (instructions, solver.elements().len())
+    });
+    assert_eq!(helpers.1, inline.1);
+    assert!(
+        u64::from(helpers.0) * 100 <= u64::from(inline.0) * (100 + HELPERS_OVERHEAD_PERCENT),
+        "the helpers ran {} instructions against {} inline",
+        helpers.0,
+        inline.0
+    );
+}
+
+// Catches a packed word of `write_element` that moves the radius, the border width or the shadow of an element
+#[test]
+fn a_showcase_banner_reaches_pass0_with_its_radius_border_and_shadow() {
+    let mut instance = create_guest_instance("showcase");
+    let mut solver = LayoutSolver::new();
+    let ctx = FrameContext {
+        viewport_w: SHOWCASE_VIEW_W,
+        viewport_h: SHOWCASE_VIEW_H,
+        clicked_id: nak_ui::id("warning_toggle"),
+        ..FrameContext::default()
+    };
+    render_frame(&mut instance, &mut solver, ctx);
+    let banner = solver.elements()[find_element(&solver, SHOWCASE_BANNER_ID)];
+    let style = [
+        banner.corner_radius,
+        u16::from(banner.border_width),
+        u16::from(banner.shadow_blur),
+    ];
+    assert_eq!(style, [8, 1, 8]);
 }

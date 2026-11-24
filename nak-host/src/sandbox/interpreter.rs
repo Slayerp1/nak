@@ -40,6 +40,11 @@ pub(super) struct Cpu {
 }
 
 impl Cpu {
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn code_words(&self) -> &[u32] {
+        &self.code[..self.code_len as usize]
+    }
+
     pub(super) fn new(image: &VerifiedNak<'_>) -> Self {
         let words = image.envelope.code.as_chunks::<4>().0;
         // @SECURITY The `+ 1` guarantees a `0x0000_0000` word after the last instruction, so sequential fall-through

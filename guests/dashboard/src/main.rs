@@ -102,8 +102,6 @@ struct MasonryLayout {
 }
 
 impl MasonryLayout {
-    #[cold]
-    #[inline(never)]
     fn allocate_cards(&mut self) {
         let cards = MAX_CARD_COUNT as usize;
         self.heights = heap_alloc_slice(cards, 0).expect("the heap holds the card heights");
@@ -201,13 +199,11 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
         ui.container(page, |ui| {
             write_bar(ui, app);
             if app.is_virtual {
-                ui.isolate(|ui| {
-                    if masonry {
-                        write_virtual_masonry(ui, app, board.as_ref(), frame.viewport_h);
-                    } else {
-                        write_virtual_grid(ui, app);
-                    }
-                });
+                if masonry {
+                    write_virtual_masonry(ui, app, board.as_ref(), frame.viewport_h);
+                } else {
+                    write_virtual_grid(ui, app);
+                }
             } else {
                 let board = if masonry {
                     Style::new().masonry().expand_w().gap(BOARD_GAP)
@@ -216,7 +212,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
                 };
                 ui.container(board, |ui| {
                     for index in 0..card_count {
-                        write_card::<true>(ui, index, step, masonry);
+                        write_card(ui, index, step, masonry);
                     }
                 });
             }
@@ -396,8 +392,6 @@ fn calculate_grid_rows(
     [first, end.min(rows)]
 }
 
-#[cold]
-#[inline(never)]
 fn write_virtual_grid(ui: &mut Ui, app: &App) {
     let [first, end] = app.grid_rows;
     let cols = app.grid_cols.max(1);
@@ -414,15 +408,13 @@ fn write_virtual_grid(ui: &mut Ui, app: &App) {
                 .id(item_id(ROW_ID_NAME, row));
             ui.container(style, |ui| {
                 for index in cards {
-                    write_virtual_card(ui, index, app.step, false);
+                    write_card(ui, index, app.step, false);
                 }
             });
         }
     });
 }
 
-#[cold]
-#[inline(never)]
 fn write_virtual_masonry(ui: &mut Ui, app: &App, board: Option<&WatchEntry>, first_view_h: u16) {
     let masonry = &app.masonry;
     let card_count = app.card_count;
@@ -492,7 +484,7 @@ fn write_virtual_masonry(ui: &mut Ui, app: &App, board: Option<&WatchEntry>, fir
                         } else {
                             card.watch_size_and_visibility()
                         };
-                        ui.container(card, |ui| write_virtual_card(ui, index, app.step, true));
+                        ui.container(card, |ui| write_card(ui, index, app.step, true));
                     }
                 });
             }
@@ -500,16 +492,7 @@ fn write_virtual_masonry(ui: &mut Ui, app: &App, board: Option<&WatchEntry>, fir
     });
 }
 
-#[cold]
-#[inline(never)]
-fn write_virtual_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {
-    write_card::<false>(ui, index, step, masonry);
-}
-
-// @PERF Separate const specialization gives the non-virtual card loop its own container closure types so LLVM keeps the card
-// body inlined alongside the virtual callers
-#[inline(always)]
-fn write_card<const INLINE_CLOSURES: bool>(ui: &mut Ui, index: u32, step: u32, masonry: bool) {
+fn write_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {
     let theme = ui.theme;
     let slot_idx = (index as usize) % TITLES.len();
     let seed = index.wrapping_add(step);

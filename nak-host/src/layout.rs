@@ -4778,6 +4778,9 @@ impl LayoutSolver {
 
 impl ElementSink for &mut LayoutSolver {
     fn write_element(&mut self, mut element: UiElement) -> bool {
+        if self.frame.elements.is_empty() {
+            element.parent_idx = u32::MAX;
+        }
         let ext_idx = element.ext_idx as usize;
         let mask = if ext_idx == 0 {
             0
@@ -4867,6 +4870,8 @@ impl ElementSink for &mut LayoutSolver {
         self.frame.has_cursor_hints |= (mask & EXT_CURSOR_MASK) != 0;
         (self.frame.ext_words.len() - record.len()) as u32 + 1
     }
+
+    fn mark_root(&mut self, _element_count: u32) {}
 }
 
 impl HostSink for &mut LayoutSolver {

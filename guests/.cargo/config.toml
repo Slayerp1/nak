@@ -2,4 +2,9 @@
 target = "riscv32im-unknown-none-elf"
 
 [target.riscv32im-unknown-none-elf]
-rustflags = ["-C", "link-arg=-Tlink.x"]
+rustflags = [
+    "-C", "link-arg=-Tlink.x",
+    "-C", "llvm-args=-max-store-memset=16",
+    "-C", "llvm-args=-max-store-memcpy=16",
+    "-C", "llvm-args=-inline-threshold=2000",
+]

@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -106,6 +106,19 @@ const SHOWCASE_VIRTUAL_LIST: u64 = id("virtual_list");
 const SHOWCASE_VIRTUAL_ROW_ID_NAME: &str = "row";
 const SHOWCASE_WHEEL_NOTCHES: usize = 40;
 const SHOWCASE_SETTLE_DRAWS: usize = 6;
+const DASHBOARD_VIRTUAL_TOGGLE: u64 = id("virtual");
+const DASHBOARD_MASONRY_CHOICE: u64 = id("masonry");
+const DASHBOARD_BAR: u64 = id("bar");
+const DASHBOARD_OPEN_ID_NAME: &str = "open";
+const DASHBOARD_BOARD_GAP: i32 = 12;
+const DASHBOARD_CARD_COUNT: u32 = 10_000;
+const DASHBOARD_MAX_VIRTUAL_ELEMENTS: usize = 3000;
+const DASHBOARD_WHEEL_NOTCHES: usize = 30;
+const DASHBOARD_SETTLE_DRAWS: usize = 8;
+const DASHBOARD_LIVE_TOGGLE: u64 = id("live");
+const DASHBOARD_MEASURED_FRAMES: u64 = 20;
+const DASHBOARD_NOTCHES_PER_WAY: u64 = 10;
+const DASHBOARD_NOTCH_PX: i32 = 120;
 
 // Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
 #[test]
@@ -1829,6 +1842,90 @@ fn the_showcase_list_of_100000_rows_keeps_its_view_full_under_the_wheel_and_afte
         assert!(is_virtual_list_full(shell.get_view(0)), "notch {notch}");
     }
     assert!(jump(&mut shell, &mut buffers, 3) <= 2);
+}
+
+// Catches a virtual dashboard that shows empty space under its bar or in one masonry lane while the wheel scrolls it, a card
+// that hops while the wheel scrolls past it, a jump of the thumb whose cards take more than two guest frames to come, an End
+// that stops short of the last card, and a board that still writes every card.
+#[test]
+fn the_virtual_dashboard_keeps_its_view_full_in_grid_and_masonry_and_ends_on_its_last_card() {
+    for is_masonry in [false, true] {
+        let files = GuestFiles::write("virtual_dashboard", 1);
+        let mut shell = open_workspace_guest(&files, "dashboard");
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        if is_masonry {
+            click_view_element(&mut shell, &mut buffers, DASHBOARD_MASONRY_CHOICE);
+            buffers.draw(&mut shell);
+        }
+        click_view_element(&mut shell, &mut buffers, DASHBOARD_VIRTUAL_TOGGLE);
+        settle_dashboard(&mut shell, &mut buffers);
+        let layout = if is_masonry { "masonry" } else { "grid" };
+        assert!(
+            is_dashboard_view_full(shell.get_view(0), is_masonry),
+            "{layout} at the top"
+        );
+        let elements = shell.get_view(0).get_solver().elements().len();
+        assert!(
+            elements < DASHBOARD_MAX_VIRTUAL_ELEMENTS,
+            "{layout} writes {elements} elements"
+        );
+        let bar = (shell.get_view(0).find_root_bar(VERTICAL)).expect("the dashboard page scrolls");
+        let jump = |shell: &mut Shell, buffers: &mut FrameBuffers, quarters: i32| {
+            let max = shell.get_view(0).calculate_max_scroll(bar);
+            assert!(
+                shell
+                    .get_view_mut(0)
+                    .input
+                    .scrolls
+                    .scroll_to(bar, max / 4 * quarters)
+            );
+            let mut guest_frames = 0;
+            for _ in 0..DASHBOARD_SETTLE_DRAWS {
+                guest_frames += usize::from(buffers.draw_and_detect_render(shell));
+                if is_dashboard_view_full(shell.get_view(0), is_masonry) {
+                    return guest_frames;
+                }
+            }
+            panic!("the cards of the {layout} come after a jump to {quarters} quarters");
+        };
+        jump(&mut shell, &mut buffers, 2);
+        settle_dashboard(&mut shell, &mut buffers);
+        for notch in 0..DASHBOARD_WHEEL_NOTCHES {
+            let before = read_open_tops(shell.get_view(0));
+            assert!(shell.get_view_mut(0).scroll_by(bar, -DASHBOARD_NOTCH_PX));
+            buffers.draw(&mut shell);
+            let view = shell.get_view(0);
+            assert!(
+                is_dashboard_view_full(view, is_masonry),
+                "{layout} notch {notch}"
+            );
+            let after = read_open_tops(view);
+            for (id, top) in before {
+                if let Some(&moved) = after.get(&id) {
+                    assert_eq!(moved, top - DASHBOARD_NOTCH_PX, "{layout} notch {notch}");
+                }
+            }
+        }
+        assert!(jump(&mut shell, &mut buffers, 3) <= 2, "{layout}");
+        assert!(shell.get_view_mut(0).scroll_page_to(bar, i32::MAX, false));
+        settle_dashboard(&mut shell, &mut buffers);
+        let view = shell.get_view(0);
+        let last = item_id(DASHBOARD_OPEN_ID_NAME, DASHBOARD_CARD_COUNT - 1);
+        let last_rect = view
+            .get_solver()
+            .get_node_rect(find_view_element(view, last));
+        let root = view.get_solver().get_node_rect(0);
+        assert!(
+            last_rect.y + last_rect.h <= root.y + root.h,
+            "{layout} shows its last card"
+        );
+        assert_eq!(
+            view.input.scrolls.find_offset(bar.id)[VERTICAL],
+            view.calculate_max_scroll(bar),
+            "{layout} ends at its max"
+        );
+    }
 }
 
 // Catches messages of the chat whose ids count from the top, so the anchor follows another message when older messages
@@ -6833,6 +6930,54 @@ fn measure_shell_frame_with_eight_tabs_and_four_panes_at_1250() {
     );
 }
 
+#[test]
+#[ignore]
+fn measure_dashboard_wheel_frames_in_grid() {
+    measure_dashboard_frames(false, false, false);
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_wheel_frames_in_virtual_grid() {
+    measure_dashboard_frames(false, true, false);
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_wheel_frames_in_masonry() {
+    measure_dashboard_frames(true, false, false);
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_wheel_frames_in_virtual_masonry() {
+    measure_dashboard_frames(true, true, false);
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_live_frames_in_grid() {
+    measure_dashboard_frames(false, false, true);
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_live_frames_in_virtual_grid() {
+    measure_dashboard_frames(false, true, true);
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_live_frames_in_masonry() {
+    measure_dashboard_frames(true, false, true);
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_live_frames_in_virtual_masonry() {
+    measure_dashboard_frames(true, true, true);
+}
+
 struct FrameBuffers {
     primitives: Vec<GpuPrimitive>,
     glyph_pages: Vec<u8>,
@@ -7238,6 +7383,61 @@ fn read_shown_input(view: &View) -> ShownInput {
     }
 }
 
+fn settle_dashboard(shell: &mut Shell, buffers: &mut FrameBuffers) {
+    for _ in 0..DASHBOARD_SETTLE_DRAWS {
+        buffers.draw(shell);
+    }
+}
+
+// The cards of the dashboard cover the view from the bottom of its bar to the bottom of the window, with no hole taller
+// than the gap between two cards, in every lane of a masonry board
+fn is_dashboard_view_full(view: &View, is_masonry: bool) -> bool {
+    let solver = view.get_solver();
+    let elements = solver.elements();
+    let bar = solver.get_node_rect(find_view_element(view, DASHBOARD_BAR));
+    let root = solver.get_node_rect(0);
+    let [top, bottom] = [bar.y + bar.h, root.y + root.h];
+    let parent_of = |index: usize| elements[index].parent_idx as usize;
+    let mut spans: Vec<(usize, [i32; 2])> = (elements.iter().enumerate())
+        .filter(|(_, elem)| item_index(elem.id, DASHBOARD_OPEN_ID_NAME).is_some())
+        .map(|(index, _)| {
+            let panel = parent_of(parent_of(index));
+            let lane = if is_masonry {
+                parent_of(parent_of(panel))
+            } else {
+                0
+            };
+            let rect = solver.get_node_rect(panel);
+            (lane, [rect.y, rect.y + rect.h])
+        })
+        .filter(|&(_, [start, end])| end > top && start < bottom)
+        .collect();
+    spans.sort_unstable();
+    let lanes: Vec<usize> = spans.iter().map(|&(lane, _)| lane).collect();
+    let is_lane_full = |lane: usize| {
+        let mut covered = top;
+        for &(_, [start, end]) in spans.iter().filter(|&&(at, _)| at == lane) {
+            if start > covered + DASHBOARD_BOARD_GAP {
+                return false;
+            }
+            covered = covered.max(end);
+        }
+        covered + DASHBOARD_BOARD_GAP >= bottom
+    };
+    !lanes.is_empty() && lanes.iter().all(|&lane| is_lane_full(lane))
+}
+
+// The tops of the Open buttons inside the window, by id
+fn read_open_tops(view: &View) -> HashMap<u64, i32> {
+    let solver = view.get_solver();
+    let root = solver.get_node_rect(0);
+    (solver.elements().iter().enumerate())
+        .filter(|(_, elem)| item_index(elem.id, DASHBOARD_OPEN_ID_NAME).is_some())
+        .map(|(index, elem)| (elem.id, solver.get_node_rect(index).y))
+        .filter(|&(_, top)| top >= root.y && top < root.y + root.h)
+        .collect()
+}
+
 fn is_virtual_list_full(view: &View) -> bool {
     let solver = view.get_solver();
     let list = find_view_element(view, SHOWCASE_VIRTUAL_LIST);
@@ -7304,6 +7504,51 @@ fn find_shell_rect(shell: &Shell, id: u64) -> Option<NodeRect> {
     let elements = shell.shell_solver.elements();
     let index = elements.iter().position(|element| element.id == id)?;
     Some(shell.shell_solver.get_node_rect(index))
+}
+
+fn measure_dashboard_frames(is_masonry: bool, is_virtual: bool, is_live: bool) {
+    let files = GuestFiles::write("measured_dashboard", 1);
+    let mut shell = open_workspace_guest(&files, "dashboard");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let toggles = [
+        (is_masonry, DASHBOARD_MASONRY_CHOICE),
+        (is_virtual, DASHBOARD_VIRTUAL_TOGGLE),
+        (is_live, DASHBOARD_LIVE_TOGGLE),
+    ];
+    for (is_on, id) in toggles {
+        if is_on {
+            click_view_element(&mut shell, &mut buffers, id);
+            settle_dashboard(&mut shell, &mut buffers);
+        }
+    }
+    let bar = (shell.get_view(0).find_root_bar(VERTICAL)).expect("the dashboard page scrolls");
+    let elements = shell.get_view(0).get_solver().elements().len();
+    let layout = if is_masonry { "masonry" } else { "grid" };
+    let mode = if is_virtual { ", virtual" } else { "" };
+    let name = if is_live {
+        format!("dashboard {layout}{mode}, a frame of Live at rest, 1280x800")
+    } else {
+        format!("dashboard {layout}{mode}, a wheel notch and its frame, 1280x800")
+    };
+    println!("{name}: {elements} elements after the first frames");
+    let mut notch = 0;
+    measure(&name, "frame", || {
+        for _ in 0..DASHBOARD_MEASURED_FRAMES {
+            if !is_live {
+                let is_down = (notch / DASHBOARD_NOTCHES_PER_WAY).is_multiple_of(2);
+                let delta = if is_down {
+                    DASHBOARD_NOTCH_PX
+                } else {
+                    -DASHBOARD_NOTCH_PX
+                };
+                shell.get_view_mut(0).scroll_by(bar, delta);
+                notch += 1;
+            }
+            buffers.draw(&mut shell);
+        }
+        DASHBOARD_MEASURED_FRAMES
+    });
 }
 
 // Every frame moves the pointer to another place on the tab row, so the Shell writes and solves its elements again and the four

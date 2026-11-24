@@ -9,13 +9,16 @@ const COUNT_FIELD_BYTES: usize = 16;
 const COUNT_FIELD_WIDTH: u16 = 68;
 const COUNT_FIELD_HEIGHT: u16 = 24;
 const BAR_ROW_HEIGHT: u16 = 38;
+const PAGE_PADDING: u16 = 16;
+const BAR_TOP_PADDING: u16 = 16;
+const BAR_BOTTOM_PADDING: u16 = 12;
 const CARD_WIDTH: u16 = 220;
 const CARD_PADDING: u16 = 12;
 const GRID_CHOICE: u64 = id("grid");
 const MASONRY_CHOICE: u64 = id("masonry");
 const LIVE_TOGGLE: u64 = id("live");
 const COUNT_FIELD: u64 = id("count");
-const BAR_BACKDROP: u64 = id("bar_backdrop");
+const BAR: u64 = id("bar");
 const OPEN_ID_NAME: &str = "open";
 const TITLES: [&str; 8] = [
     "Requests",
@@ -97,9 +100,9 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let masonry = app.layout == Layout::Masonry;
     let theme = ui.theme;
     ui.container(Style::new().col().scroll_y().bg(theme.bg), |ui| {
-        let page = Style::new().col().expand_w().pad(16).gap(12);
+        let page = Style::new().col().expand_w().pad_xy(PAGE_PADDING, 0);
         ui.container(page, |ui| {
-            ui.element(Style::new().h(BAR_ROW_HEIGHT));
+            write_bar(ui, app);
             let board = if masonry {
                 Style::new().masonry().expand_w().gap(12)
             } else {
@@ -110,14 +113,14 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
                     write_card(ui, index, step, masonry);
                 }
             });
+            ui.element(Style::new().h(PAGE_PADDING));
         });
-        write_pinned_bar(ui, app);
     });
 }
 
 fn apply_click(app: &mut App, clicked_id: u64) {
     match clicked_id {
-        0 | COUNT_FIELD | BAR_BACKDROP => {}
+        0 | COUNT_FIELD | BAR => {}
         GRID_CHOICE => app.layout = Layout::Grid,
         MASONRY_CHOICE => app.layout = Layout::Masonry,
         LIVE_TOGGLE => app.live = !app.live,
@@ -165,22 +168,23 @@ fn write_u32_into_count_text(count_text: &mut TextBuffer<COUNT_FIELD_BYTES>, mut
     }
 }
 
-fn write_pinned_bar(ui: &mut Ui, app: &mut App) {
+fn write_bar(ui: &mut Ui, app: &mut App) {
     let theme = ui.theme;
-    let backdrop = Style::new()
-        .overlay()
+    let bar = Style::new()
+        .sticky_y()
         .col()
         .expand_w()
         .bg(theme.bg)
-        .id(BAR_BACKDROP);
-    ui.container(backdrop, |ui| {
-        ui.element(Style::new().h(16));
+        .id(BAR);
+    ui.container(bar, |ui| {
+        ui.element(Style::new().h(BAR_TOP_PADDING));
         let row = Style::new()
             .row()
+            .wrap()
             .center_cross()
-            .h(BAR_ROW_HEIGHT)
-            .pad_xy(16, 0)
-            .gap(12);
+            .expand_w()
+            .gap(12)
+            .min_h(BAR_ROW_HEIGHT);
         ui.container(row, |ui| {
             ui.text(Style::new().font_size(20), "Dashboard");
             ui.container(Style::new().row().center_cross().gap(6), |ui| {
@@ -205,7 +209,7 @@ fn write_pinned_bar(ui: &mut Ui, app: &mut App) {
             let counter = Style::new();
             ui.text(counter, ("clicks: ", app.clicks));
         });
-        ui.element(Style::new().h(12));
+        ui.element(Style::new().h(BAR_BOTTOM_PADDING));
     });
 }
 

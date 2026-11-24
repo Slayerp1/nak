@@ -201,6 +201,8 @@ const DASHBOARD_CARD_ELEMENTS: usize = 10;
 const DASHBOARD_CARDS_WITH_NOTE: usize = DASHBOARD_CARDS / 8 * 5;
 const DASHBOARD_PAGE_ELEMENTS: usize = 20;
 const DASHBOARD_SCROLL_Y: i32 = 500;
+const DASHBOARD_NARROW_VIEW_W: u16 = 480;
+const DASHBOARD_BAR: u64 = nak_ui::id("bar");
 const DASHBOARD_VALUE_OFFSET: usize = 4;
 const DASHBOARD_VALUE_DIGITS: [usize; 3] = [1, 2, 5];
 const LOAD_WAIT: Duration = Duration::from_secs(5);
@@ -1952,9 +1954,19 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         read_element_text(&instance, &solver, count_idx + 1),
         "cards"
     );
-    let last_text_idx = solver.elements().len() - 2;
+    let bar = solver
+        .elements()
+        .iter()
+        .position(|element| element.id == DASHBOARD_BAR)
+        .expect("the dashboard has a bar");
+    let bar_row = bar + 2;
+    let clicks_idx = solver
+        .elements()
+        .iter()
+        .rposition(|element| element.parent_idx as usize == bar_row)
+        .expect("the bar row has children");
     assert_eq!(
-        read_element_text(&instance, &solver, last_text_idx),
+        read_element_text(&instance, &solver, clicks_idx),
         "clicks: 0"
     );
     let elements = solver.elements();
@@ -1970,14 +1982,15 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         .filter(|&ext_idx| ext_idx != 0)
         .collect();
     let ext_count = instance.view().read_frame_context().ext_count;
-    assert_eq!((records.len(), ext_count), (3, 27));
+    assert_eq!((records.len(), ext_count), (4, 32));
     let grid = elements
         .iter()
         .position(|element| {
-            matches!(
-                element.layout_flags & CONTAINER_MODE_MASK,
-                CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_MASONRY
-            )
+            element.parent_idx as usize != bar
+                && matches!(
+                    element.layout_flags & CONTAINER_MODE_MASK,
+                    CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_MASONRY
+                )
         })
         .expect("the dashboard lays its cards out in a wrapping grid");
     let panels: Vec<usize> = (grid + 1..elements.len())
@@ -2003,19 +2016,16 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         i32::from(DASHBOARD_VIEW_H),
     );
     solve_view(&mut solver, view_rect, 0);
-    let pinned_bar = solver
-        .elements()
-        .iter()
-        .position(|element| {
-            element.parent_idx == 0 && element.layout_flags & PLACEMENT_MASK == OVERLAY
-        })
-        .expect("the dashboard pins its bar over the cards");
-    let bar_rect = solver.get_node_rect(pinned_bar);
+    assert_eq!(
+        solver.elements()[bar].layout_flags & PLACEMENT_MASK,
+        PLACEMENT_STICKY_Y << PLACEMENT_SHIFT
+    );
+    let bar_rect = solver.get_node_rect(bar);
     assert_eq!(
         [bar_rect.x, bar_rect.y, bar_rect.w, bar_rect.h],
-        [0, 0, 1280, 66]
+        [16, 0, 1248, 66]
     );
-    assert_eq!(solver.get_node_rect(pinned_bar + 2).h, 38);
+    assert_eq!(solver.get_node_rect(bar_row).h, 38);
     let card0_rect = solver.get_node_rect(panels[0]);
     assert_eq!([card0_rect.x, card0_rect.y, card0_rect.w], [16, 66, 220]);
     let card_heights: Vec<i32> = panels[..8]
@@ -2025,9 +2035,26 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     assert_eq!(card_heights, [162, 255, 221, 172, 248, 172, 299, 248]);
 
     solve_view(&mut solver, view_rect, DASHBOARD_SCROLL_Y);
-    let scrolled_bar = solver.get_node_rect(pinned_bar);
+    let scrolled_bar = solver.get_node_rect(bar);
     assert_eq!([scrolled_bar.y, scrolled_bar.h], [0, 66]);
     assert_eq!(solver.get_node_rect(panels[0]).y, 66 - DASHBOARD_SCROLL_Y);
+
+    let narrow_rect = ClipRect::from_viewport(
+        0,
+        0,
+        i32::from(DASHBOARD_NARROW_VIEW_W),
+        i32::from(DASHBOARD_VIEW_H),
+    );
+    solve_view(&mut solver, narrow_rect, 0);
+    let narrow_bar = solver.get_node_rect(bar);
+    assert!(
+        solver.get_node_rect(bar_row).h > 38,
+        "the bar wraps to a second line"
+    );
+    assert_eq!(
+        solver.get_node_rect(panels[0]).y,
+        narrow_bar.y + narrow_bar.h
+    );
 }
 
 // Catches a dashboard at its card limit that overflows the Frame Arena and drops the last cards with no message, as 25,000

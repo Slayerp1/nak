@@ -150,7 +150,7 @@ Every time `nak` invokes `render(ui, frame, app)`, your app emits its full UI tr
 - Clicks, keyboard activation (Tab / Enter / Space), and text input edits
 - Hover changes for elements you query with `ui.is_hovered(id)`
 - Scheduled redraws and timers (`request_redraw`, `request_redraw_at`, `request_wake_at`)
-- Watch notifications (`Style::watch()` / `Style::watch_scroll()`) and raw input capture (`ui.request_capture()`)
+- Watch notifications (`Style::watch_size_and_visibility()` / `Style::watch_scroll()`) and raw input capture (`ui.request_capture()`)
 - Pointer moves, releases, and cancels while a `Style::draggable()` handle is dragged
 
 Window resizes, wheel scrolling, and regular mouse movement do **not** run your app code unless you opt in. Instead, the client re-runs its native layout engine directly on your last frame.
@@ -158,7 +158,7 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 ### Layout, styles, and IDs
 
 - **Tree and root:** `ui.container(style, |ui| ...)` creates a parent node whose children are emitted inside the closure. The first element is the root container.
-- **Scrolling:** A container scrolls vertically only with `Style::scroll_y()`, and the root needs it too. Any other container cuts off what overflows its box. A scroll container other than the root needs an ID that no other scroll container of the frame uses. The client keeps its scroll by that ID from frame to frame. A frame that breaks this fails with an error that names the element. Give a pane `expand_h().scroll_y()` to fill the height its parent has left and scroll the rest. `hide_scrollbar()` leaves the scrollbar undrawn, and the container still scrolls. `Style::scroll_x()` scrolls a container sideways by the same rules. In a `.scroll_x()` column, a row of fixed cells keeps its width, and wrapping text wraps at the container. `Style::stick_to_bottom()` keeps a chat or a log at its bottom while new content arrives. A scroll up lets it go, and `End` holds it at the bottom again. The `Scroll` section of [`showcase`](showcase/src/main.rs) uses all of them except `hide_scrollbar()`.
+- **Scrolling:** A container scrolls vertically only with `Style::scroll_y()`, and the root needs it too. Any other container cuts off what overflows its box. A scroll container other than the root needs an ID that no other scroll container of the frame uses. The client keeps its scroll by that ID from frame to frame. A frame that breaks this fails with an error that names the element. Give a pane `expand_h().scroll_y()` to fill the height its parent has left and scroll the rest. `hide_scrollbar()` leaves the scrollbar undrawn, and the container still scrolls. `Style::scroll_x()` scrolls a container sideways by the same rules. In a `.scroll_x()` column, a row of fixed cells keeps its width, and wrapping text wraps at the container. `Style::stick_to_bottom()` keeps a chat or a log at its bottom while new content arrives. A scroll up lets it go, and `End` holds it at the bottom again. A scrolled container keeps the element in view where it was when content above it grows or shrinks, as browsers do. That element needs an ID. Give rows IDs that stay with them, such as `item_id("msg", n)` counted from the bottom for older messages. The `Scroll` section of [`showcase`](showcase/src/main.rs) uses all of them except `hide_scrollbar()`.
 - **Sticky headers and bars:** `Style::sticky_y()` keeps an element in the flow and holds it at the top while its scroll container scrolls. It sticks to the nearest container above it that scrolls on y, or to the page. It never leaves its parent, so a section header gives way to the next section. `anchor_bottom()` holds it at the bottom, and `offset(x, y)` sets its distance from the edge. `sticky_x()` and `sticky_xy()` hold the first column and the corner of a table that scrolls sideways. Give it a background, since the content scrolls under it. The bar and the `Scroll` section of [`showcase`](showcase/src/main.rs) use `sticky_y()`, `sticky_x()`, `sticky_xy()` and `anchor_bottom()`.
 - **Styles and units:** Chain methods on `Style::new()`, for example `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`. Sizes are integer logical pixels, which the client draws at the display scale in `frame.scale_permille`. `Style` colors are straight-alpha `0xRRGGBBAA`.
 - **Responsive layout without JS:** Because resizes do not re-run `render`, express responsive behavior declaratively on `Style` (such as `expand_w`, `w_permille`, `min_w`/`max_w`, `wrap`, `row_or_col`, `masonry`, `center_main`/`end_main`, `space_between`, `line_gap`, and `baseline_cross`) instead of branching on `frame.viewport_w`. Browse the generated rustdoc (`cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi --open`) or [`nak-ui/src/lib.rs`](../nak-ui/src/lib.rs) for what each `Style` and `Ui` method does.
@@ -279,7 +279,7 @@ fn render(ui: &mut Ui, _frame: &Frame, app: &mut App) {
 nak_main!(render, state: App = App { pixels: &mut [] });
 ```
 
-To size a canvas dynamically to its laid-out box (as in [`showcase`](showcase/src/main.rs)), attach `Style::watch()` and read its dimensions with `find_watch`. The box is in logical pixels, and `dev_inner_w` and `dev_inner_h` are device pixels. The buffer of `WIDTH` by `HEIGHT` pixels has room for the box at the largest display scale the app supports:
+To size a canvas dynamically to its laid-out box (as in [`showcase`](showcase/src/main.rs)), attach `Style::watch_size_and_visibility()` and read its dimensions with `find_watch`. The box is in logical pixels, and `dev_inner_w` and `dev_inner_h` are device pixels. The buffer of `WIDTH` by `HEIGHT` pixels has room for the box at the largest display scale the app supports:
 
 ```rust
 let [w, h] = find_watch(frame, CANVAS)
@@ -322,7 +322,7 @@ ui.container(Style::new().overlay().offset(0, y - H), |ui| {
 
 ### IDs and watches
 
-- **Keep IDs unique:** Two elements with the same ID share clicks and hover, so use `item_id("row", i)` in loops. Every `text_field` / `text_area` and every `watch()` element must have a unique ID that is neither `0` nor `DISABLED_ID` (violating this rejects the frame).
+- **Keep IDs unique:** Two elements with the same ID share clicks and hover, so use `item_id("row", i)` in loops. Every `text_field` / `text_area` and every watched element must have a unique ID that is neither `0` nor `DISABLED_ID` (violating this rejects the frame).
 - **Watch limits:** Up to 32 watched elements per frame. Watch boxes are reported starting on the frame after an element is first watched.
 
 ### Binary size, memory, and CPU budgets

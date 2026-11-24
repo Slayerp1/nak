@@ -14,7 +14,7 @@ use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
 use crate::renderer::{RING_SLOT_BYTES, VulkanBase};
 use crate::sandbox::test_support::{TEST_KEY, read_doom_image, signed_image, test_header};
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
-use crate::scroll::{HORIZONTAL, ScrollStates, VERTICAL};
+use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL};
 use crate::text_edit::TextEdit;
 use crate::view::{FrameTimings, GuestAddress, View};
 use nak_abi::{
@@ -57,6 +57,15 @@ const TABLE_CELL_W: u16 = 160;
 const TABLE_CELL_H: u16 = 32;
 const TABLE_ID_NAME: &str = "table";
 const TABLE_SCROLLS_PX: [[i32; 2]; 2] = [[480, 3200], [520, 3240]];
+const LONG_LIST_ROWS: usize = 10_000;
+const LONG_LIST_BOX_H: u16 = 600;
+const LONG_LIST_ID_NAME: &str = "long_list";
+const LONG_LIST_ROW_ID_NAME: &str = "long_list_row";
+const LONG_LIST_SCROLL_PX: i32 = 200_000;
+const PREPENDED_ROWS: usize = 10;
+const PAGE_BLOCK_H: u16 = 2000;
+const PAGE_SCROLL_TO_LIST_PX: i32 = 1900;
+const PAGE_SCROLLS_PAST_LIST_TOP_PX: [i32; 2] = [2300, 2340];
 const OTHER_NO_POINTER: i32 = -2;
 const VIEW_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
 const DRAW_EXTENT: vk::Extent2D = vk::Extent2D {
@@ -450,6 +459,42 @@ fn build_sticky_scroll_table() -> Vec<UiElement> {
     elements
 }
 
+// A page that scrolls with a block above and below a list of `LONG_LIST_ROWS` rows with ids, from the row `first_row` on
+fn build_long_list_page(first_row: usize) -> Vec<UiElement> {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
+        ..UiElement::default()
+    };
+    let block = UiElement {
+        parent_idx: 0,
+        width: LIST_W,
+        height: PAGE_BLOCK_H,
+        ..UiElement::default()
+    };
+    let list = UiElement {
+        id: item_id(LONG_LIST_ID_NAME, 0),
+        parent_idx: 0,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
+        width: LIST_W,
+        height: LONG_LIST_BOX_H,
+        ..UiElement::default()
+    };
+    let mut elements = vec![root, block, list];
+    for row in first_row..LONG_LIST_ROWS {
+        elements.push(UiElement {
+            id: item_id(LONG_LIST_ROW_ID_NAME, row as u32),
+            parent_idx: 2,
+            width: LIST_W,
+            height: LIST_ROW_H,
+            bg_color: LIST_ROW_BG,
+            ..UiElement::default()
+        });
+    }
+    elements.push(block);
+    elements
+}
+
 fn measure_scroll_table_place_and_emit(name: &str, elements: &[UiElement]) {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
@@ -823,6 +868,113 @@ fn measure_sticky_scroll_table_place_and_emit_at_two_scrolls() {
         "a table of {TABLE_ROWS} rows of {TABLE_COLUMNS} cells under scroll_x with a sticky header row and first column, place and emit, {VIEW_W} px, two scrolls"
     );
     measure_scroll_table_place_and_emit(&name, &build_sticky_scroll_table());
+}
+
+#[test]
+#[ignore]
+fn measure_long_list_with_rows_prepended_above_its_anchor() {
+    let frames = [PREPENDED_ROWS, 0].map(build_long_list_page);
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let mut fonts = HostFonts::new();
+    let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
+    let list = item_id(LONG_LIST_ID_NAME, 0);
+    let mut scrolls = ScrollStates::with_offset(frames[0][0].id, VERTICAL, PAGE_SCROLL_TO_LIST_PX)
+        .add_offset(list, VERTICAL, LONG_LIST_SCROLL_PX);
+    let mut solve = |frame: &[UiElement], scrolls: &mut ScrollStates| {
+        arena.capture(&mut solver, frame, 0).unwrap();
+        solver.solve(
+            view_rect,
+            scrolls,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut fonts,
+            &mut primitives,
+        );
+        let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
+        scrolls.keep_solved(
+            records,
+            anchors,
+            |record| solver.calculate_max_scroll(record),
+            false,
+        );
+        frame.len() as u64
+    };
+    solve(&frames[0], &mut scrolls);
+    let name = format!(
+        "a list of {LONG_LIST_ROWS} rows with ids in a page, {PREPENDED_ROWS} rows put above and taken from above the view, Passes 0..4, {VIEW_W} px"
+    );
+    println!("{name}: list at {LONG_LIST_SCROLL_PX} px, page at {PAGE_SCROLL_TO_LIST_PX} px");
+    measure(&name, "element", || {
+        (0..MEASURED_DASHBOARD_FRAMES)
+            .map(|frame| solve(&frames[((frame + 1) % 2) as usize], &mut scrolls))
+            .sum()
+    });
+}
+
+#[test]
+#[ignore]
+fn measure_long_list_cut_by_the_window_place_and_emit_at_two_page_scrolls() {
+    let elements = build_long_list_page(0);
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    arena.capture(&mut solver, &elements, 0).unwrap();
+    let count = solver.elements().len();
+    let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let mut fonts = HostFonts::new();
+    let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
+    let page = Scrollbar {
+        id: elements[0].id,
+        axis: VERTICAL,
+    };
+    let list = item_id(LONG_LIST_ID_NAME, 0);
+    let mut scrolls = ScrollStates::with_offset(
+        page.id,
+        VERTICAL,
+        PAGE_SCROLLS_PAST_LIST_TOP_PX[0],
+    )
+    .add_offset(list, VERTICAL, LONG_LIST_SCROLL_PX);
+    let mut solve = |scrolls: &mut ScrollStates| {
+        solver.solve(
+            view_rect,
+            scrolls,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut fonts,
+            &mut primitives,
+        );
+        let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
+        scrolls.keep_solved(
+            records,
+            anchors,
+            |record| solver.calculate_max_scroll(record),
+            false,
+        );
+    };
+    solve(&mut scrolls);
+    let name = format!(
+        "a list of {LONG_LIST_ROWS} rows with ids cut by the top of the window, place and emit, {VIEW_W} px, two page scrolls"
+    );
+    println!(
+        "{name}: {count} elements, list at {LONG_LIST_SCROLL_PX} px, page at {PAGE_SCROLLS_PAST_LIST_TOP_PX:?} px"
+    );
+    measure(&name, "element", || {
+        for frame in 0..MEASURED_DASHBOARD_FRAMES {
+            scrolls.scroll_to(
+                page,
+                PAGE_SCROLLS_PAST_LIST_TOP_PX[((frame + 1) % 2) as usize],
+            );
+            solve(&mut scrolls);
+        }
+        MEASURED_DASHBOARD_FRAMES * count as u64
+    });
 }
 
 #[test]

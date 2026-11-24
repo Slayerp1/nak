@@ -1307,6 +1307,7 @@ impl View {
         let solver = &self.solver;
         (self.input.scrolls).keep_solved(
             solver.scroll_containers(),
+            solver.scroll_anchors(),
             |record| solver.calculate_max_scroll(record),
             prunes_scrolls,
         );

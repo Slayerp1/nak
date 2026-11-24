@@ -89,6 +89,30 @@ const PADDED_HEAD: u64 = id("padded_head");
 const PADDED_FOOT: u64 = id("padded_foot");
 const PADDED_ROW_ID_NAME: &str = "padded_row";
 const BOARD_LINE_ID_NAME: &str = "board_line";
+const FLAT_LIST: u64 = id("flat_list");
+const FLAT_ITEM_ID_NAME: &str = "flat_item";
+const ANCHOR_OVERLAY: u64 = id("anchor_overlay");
+const EMPTY_BOX: u64 = id("empty_box");
+const BLOCK_LIST: u64 = id("block_list");
+const BLOCK_ITEM_ID_NAME: &str = "block_item";
+const BLOCK_WITH_ID: u64 = id("block_with_id");
+const SPACED_LIST: u64 = id("spaced_list");
+const SPACED_ITEM_ID_NAME: &str = "spaced_item";
+const NESTING_LIST: u64 = id("nesting_list");
+const NESTING_ITEM_ID_NAME: &str = "nesting_item";
+const INNER_ITEM_ID_NAME: &str = "inner_item";
+const SIDEWAYS_ROW: u64 = id("sideways_row");
+const SIDEWAYS_CELL_ID_NAME: &str = "sideways_cell";
+const KEPT_PAGE: u64 = id("kept_page");
+const KEPT_ROW_ID_NAME: &str = "kept_row";
+const FOCUS_AT_START: FocusedField = FocusedField {
+    id: FIELD,
+    caret: 0,
+    anchor: 0,
+    scroll_x: 0,
+    scroll_y: 0,
+    follows_caret: false,
+};
 const LIST_BORDER: u32 = 0x1111_11FF;
 const OTHER_TAB: u64 = id("other_tab");
 const OTHER_TAB_CLOSE: u64 = id("other_tab_close");
@@ -960,7 +984,10 @@ fn assert_solves_like_a_new_solver(
     assert_eq!(collect_state(kept), collect_state(&fresh));
 }
 
-fn capture_host_frame(solver: &mut LayoutSolver, write: impl FnOnce(&mut Ui<&mut LayoutSolver>)) {
+pub(crate) fn capture_host_frame(
+    solver: &mut LayoutSolver,
+    write: impl FnOnce(&mut Ui<&mut LayoutSolver>),
+) {
     let mut arena = TestArena::new();
     let layout = arena.layout;
     let mut host = LayoutSolver::new();
@@ -970,9 +997,11 @@ fn capture_host_frame(solver: &mut LayoutSolver, write: impl FnOnce(&mut Ui<&mut
     arena.as_bytes_mut()[text_at..text_at + text.len()].copy_from_slice(text);
     let ext_words = &host.frame.ext_words;
     let frame_bytes_used = (ext_words.len() * size_of::<u32>()) as u32;
-    let table = layout.frame_arena_offset + layout.frame_arena_size - frame_bytes_used;
-    arena.write_words(table, ext_words);
-    arena.ext = [table, ext_words.len() as u32];
+    if !ext_words.is_empty() {
+        let table = layout.frame_arena_offset + layout.frame_arena_size - frame_bytes_used;
+        arena.write_words(table, ext_words);
+        arena.ext = [table, ext_words.len() as u32];
+    }
     let elements: Vec<UiElement> = (host.elements().iter())
         .map(|elem| UiElement {
             layout_flags: elem.layout_flags & !LAYOUT_HOST_SIZED,
@@ -9338,6 +9367,174 @@ fn a_press_in_a_gap_under_a_stuck_bar_selects_the_line_above_the_pointer() {
     assert_eq!(hit, Some(line));
 }
 
+// Catches an anchor taken from an overlay, a sticky bar, a row seen only through its shadow, a box of zero area, an element
+// with the id 0, the content of a nested list, a box past the first one inside the scrollport or a box the scrollport cuts
+// that holds no anchor, a row of a container that scrolls only on x left out, an anchor at a scroll of 0, and a frame
+// with fewer containers than the last one that keeps the anchors of the last one.
+#[test]
+fn a_scrolled_container_anchors_the_first_box_with_an_id_inside_its_scrollport_in_tree_order() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, write_anchor_lists);
+    for (list, offset, anchor_id) in [
+        (FLAT_LIST, 0, 0),
+        (BLOCK_LIST, 40, item_id(BLOCK_ITEM_ID_NAME, 2)),
+        (BLOCK_LIST, 120, BLOCK_WITH_ID),
+        (SPACED_LIST, 20, item_id(SPACED_ITEM_ID_NAME, 1)),
+        (NESTING_LIST, 30, INNER_LIST),
+        (NESTING_LIST, 90, item_id(SIDEWAYS_CELL_ID_NAME, 0)),
+        (FLAT_LIST, 50, item_id(FLAT_ITEM_ID_NAME, 2)),
+    ] {
+        let scrolls = ScrollStates::with_offset(list, VERTICAL, offset);
+        solve_scrolled(&mut solver, &scrolls, &mut []);
+        assert_eq!(find_anchor(&solver, list).id, anchor_id, "{offset}");
+    }
+    write_sticky_page(&mut solver, false);
+    let scrolls = ScrollStates::with_offset(STICKY_PAGE, VERTICAL, 50);
+    solve_scrolled(&mut solver, &scrolls, &mut []);
+    assert_eq!(find_anchor(&solver, STICKY_PAGE).id, MAP);
+    let counts = [
+        solver.scroll_containers().len(),
+        solver.scroll_anchors().len(),
+    ];
+    assert_eq!(counts, [3, 3]);
+}
+
+// Catches a watch entry that carries no anchor, one whose offset leaves out the scroll or the padding, and one that keeps
+// an anchor at a scroll of 0.
+#[test]
+fn a_watch_entry_carries_the_anchor_of_its_list_and_its_distance_from_the_top_of_the_padding() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, write_anchor_lists);
+    let read_anchors = |solver: &LayoutSolver| {
+        let mut entries = Vec::new();
+        solver.build_watch_entries(&[], &mut entries);
+        (entries.iter())
+            .map(|entry| (entry.anchor_id, entry.anchor_offset))
+            .collect::<Vec<_>>()
+    };
+    let scrolls = ScrollStates::with_offset(FLAT_LIST, VERTICAL, 50);
+    solve_scrolled(&mut solver, &scrolls, &mut []);
+    assert_eq!(read_anchors(&solver), [(item_id(FLAT_ITEM_ID_NAME, 2), 10)]);
+    solve_scrolled(&mut solver, &ScrollStates::default(), &mut []);
+    assert_eq!(read_anchors(&solver), [(0, 0)]);
+}
+
+// Catches an anchor chosen past the text input with focus, so the field moves down when a box above it and below the first
+// row grows.
+#[test]
+fn the_text_input_with_focus_is_the_anchor_of_its_list() {
+    let write_list = |solver: &mut LayoutSolver, box_h: u16| {
+        let mut ui = solver.begin_host_frame(0, 0);
+        ui.container(Style::new().col(), |ui| {
+            let list = Style::new().col().w(400).h(100).scroll_y();
+            ui.container(list.id(SCROLLED_LIST), |ui| {
+                for item in 0..2 {
+                    ui.element(
+                        Style::new()
+                            .w(300)
+                            .h(40)
+                            .id(item_id(FLAT_ITEM_ID_NAME, item)),
+                    );
+                }
+                ui.element(Style::new().w(300).h(box_h));
+                ui.text_field_copy(Style::new().w(300).h(30).id(FIELD), "field");
+                for item in 2..7 {
+                    ui.element(
+                        Style::new()
+                            .w(300)
+                            .h(40)
+                            .id(item_id(FLAT_ITEM_ID_NAME, item)),
+                    );
+                }
+            });
+        });
+    };
+    let focus = FocusedField {
+        id: FIELD,
+        caret: 0,
+        anchor: 0,
+        scroll_x: 0,
+        scroll_y: 0,
+        follows_caret: false,
+    };
+    let viewport = ClipRect::from_viewport(0, 0, 800, 600);
+    let fonts = &mut DeterministicFonts::default();
+    let mut solver = LayoutSolver::new();
+    let mut scrolls = ScrollStates::with_offset(SCROLLED_LIST, VERTICAL, 40);
+    for (box_h, offset) in [(20, 40), (80, 100)] {
+        write_list(&mut solver, box_h);
+        solver.solve(
+            viewport,
+            &scrolls,
+            -1,
+            -1,
+            0,
+            None,
+            Some(focus),
+            fonts,
+            &mut [],
+        );
+        let record = find_record(&solver, SCROLLED_LIST);
+        assert_eq!(
+            [
+                find_anchor(&solver, SCROLLED_LIST).id,
+                record.offset[VERTICAL] as u64
+            ],
+            [FIELD, offset]
+        );
+        let find_max = |record: &ScrollContainer| solver.calculate_max_scroll(record);
+        let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
+        scrolls.keep_solved(records, anchors, find_max, false);
+    }
+}
+
+// Catches a list cut by the window that chooses its anchor again while only the page scrolls, and a list that keeps its
+// anchor after it scrolled itself, both seen through the text input with focus that a new choice takes.
+#[test]
+fn a_list_keeps_its_anchor_until_it_scrolls_itself() {
+    let mut solver = LayoutSolver::new();
+    let mut scrolls = ScrollStates::default();
+    write_kept_anchor_page(&mut solver, Style::new().scroll_y(), 20);
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    assert!(scrolls.scroll_to(Scrollbar::vertical(SCROLLED_LIST), 40));
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    let anchor = find_anchor(&solver, SCROLLED_LIST);
+    assert_eq!(anchor.id, item_id(KEPT_ROW_ID_NAME, 1));
+    assert!(scrolls.scroll_to(Scrollbar::vertical(KEPT_PAGE), 150));
+    solve_and_keep(&mut solver, &mut scrolls, Some(FOCUS_AT_START));
+    assert_eq!(find_anchor(&solver, SCROLLED_LIST), anchor);
+    assert!(scrolls.scroll_by(Scrollbar::vertical(SCROLLED_LIST), -1));
+    solve_and_keep(&mut solver, &mut scrolls, Some(FOCUS_AT_START));
+    assert_eq!(find_anchor(&solver, SCROLLED_LIST).id, FIELD);
+}
+
+// Catches a kept anchor that the pin of a list stuck to the bottom carried above its scrollport, which a correction would
+// then hold out of sight.
+#[test]
+fn a_kept_anchor_that_leaves_the_scrollport_is_chosen_again() {
+    let mut solver = LayoutSolver::new();
+    let mut scrolls = ScrollStates::default();
+    for (rows, item) in [(20, 12), (40, 32)] {
+        write_kept_anchor_page(&mut solver, Style::new().stick_to_bottom(), rows);
+        solve_and_keep(&mut solver, &mut scrolls, None);
+        let anchor = find_anchor(&solver, SCROLLED_LIST);
+        assert_eq!(anchor.id, item_id(KEPT_ROW_ID_NAME, item), "{rows} rows");
+    }
+}
+
+pub(crate) fn find_anchor(solver: &LayoutSolver, id: u64) -> Anchor {
+    let records = solver.scroll_containers();
+    let at = records.iter().position(|record| record.id == id).unwrap();
+    solver.scroll_anchors()[at]
+}
+
+fn find_record(solver: &LayoutSolver, id: u64) -> ScrollContainer {
+    (solver.scroll_containers().iter())
+        .find(|record| record.id == id)
+        .copied()
+        .unwrap()
+}
+
 fn solve_scrolled(
     solver: &mut LayoutSolver,
     scrolls: &ScrollStates,
@@ -9436,4 +9633,105 @@ fn write_sticky_page(solver: &mut LayoutSolver, has_modal: bool) {
             ui.element(filled(800, 600).overlay().id(BACKDROP));
         }
     });
+}
+
+fn write_anchor_lists(ui: &mut Ui<&mut LayoutSolver>) {
+    let list = Style::new().col().w(400).h(100).scroll_y();
+    let row = |h: u16| Style::new().w(300).h(h);
+    ui.container(Style::new().col(), |ui| {
+        ui.container(list.pad(10).watch_scroll().id(FLAT_LIST), |ui| {
+            ui.element(row(20).id(item_id(FLAT_ITEM_ID_NAME, 0)));
+            ui.element(row(20).shadow(8).id(item_id(FLAT_ITEM_ID_NAME, 1)));
+            ui.element(Style::new().w(50).h(10).overlay().id(ANCHOR_OVERLAY));
+            ui.element(Style::new().w(0).h(20).shadow(4).id(EMPTY_BOX));
+            for item in 2..10 {
+                ui.element(row(20).id(item_id(FLAT_ITEM_ID_NAME, item)));
+            }
+        });
+        ui.container(list.id(BLOCK_LIST), |ui| {
+            ui.container(Style::new().col(), |ui| {
+                for item in 0..5 {
+                    ui.element(row(20).id(item_id(BLOCK_ITEM_ID_NAME, item)));
+                }
+            });
+            ui.container(Style::new().col().id(BLOCK_WITH_ID), |ui| {
+                for _ in 0..5 {
+                    ui.element(row(20));
+                }
+            });
+            ui.element(row(100));
+        });
+        ui.container(list.id(SPACED_LIST), |ui| {
+            ui.element(row(20).id(item_id(SPACED_ITEM_ID_NAME, 0)));
+            ui.element(row(20));
+            for item in 1..10 {
+                ui.element(row(20).id(item_id(SPACED_ITEM_ID_NAME, item)));
+            }
+        });
+        ui.container(list.id(NESTING_LIST), |ui| {
+            ui.element(row(20).id(item_id(NESTING_ITEM_ID_NAME, 0)));
+            let inner = Style::new().col().w(400).h(60).scroll_y();
+            ui.container(inner.id(INNER_LIST), |ui| {
+                for item in 0..10 {
+                    ui.element(row(20).id(item_id(INNER_ITEM_ID_NAME, item)));
+                }
+            });
+            let sideways = Style::new().row().w(400).h(40).scroll_x();
+            ui.container(sideways.id(SIDEWAYS_ROW), |ui| {
+                for cell in 0..2 {
+                    let cell_style = Style::new().w(300).h(40);
+                    ui.element(cell_style.id(item_id(SIDEWAYS_CELL_ID_NAME, cell)));
+                }
+            });
+            for item in 1..10 {
+                ui.element(row(20).id(item_id(NESTING_ITEM_ID_NAME, item)));
+            }
+        });
+    });
+}
+
+// A page with the list `SCROLLED_LIST` of 400 by 300 px below a box of 100 px, with `rows` rows of 40 px and the text input
+// `FIELD` of 30 px after the third row
+fn write_kept_anchor_page(solver: &mut LayoutSolver, list: Style, rows: u32) {
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().scroll_y().id(KEPT_PAGE), |ui| {
+        ui.element(Style::new().w(100).h(100));
+        ui.container(list.col().w(400).h(300).id(SCROLLED_LIST), |ui| {
+            for item in 0..rows {
+                if item == 3 {
+                    ui.text_field_copy(Style::new().w(300).h(30).id(FIELD), "field");
+                }
+                ui.element(
+                    Style::new()
+                        .w(400)
+                        .h(40)
+                        .id(item_id(KEPT_ROW_ID_NAME, item)),
+                );
+            }
+        });
+        ui.element(Style::new().w(100).h(2000));
+    });
+}
+
+fn solve_and_keep(
+    solver: &mut LayoutSolver,
+    scrolls: &mut ScrollStates,
+    focused_field: Option<FocusedField>,
+) {
+    let viewport = ClipRect::from_viewport(0, 0, 800, 600);
+    let fonts = &mut DeterministicFonts::default();
+    solver.solve(
+        viewport,
+        scrolls,
+        -1,
+        -1,
+        0,
+        None,
+        focused_field,
+        fonts,
+        &mut [],
+    );
+    let find_max = |record: &ScrollContainer| solver.calculate_max_scroll(record);
+    let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
+    scrolls.keep_solved(records, anchors, find_max, false);
 }

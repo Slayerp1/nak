@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::layout::ScrollContainer;
+use crate::layout::{Anchor, ScrollContainer};
 use crate::scale::{rescale_device_px, to_device_size};
 use nak_abi::{DEFAULT_SCALE_PERMILLE, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y};
 
@@ -170,6 +170,21 @@ impl ScrollStates {
         self.by_id.get(&id).map_or([0; 2], |state| state.offset)
     }
 
+    /// The anchor the last solve that wrote its states back chose for the container `id`, gone after a `scroll_to` moved it.
+    pub fn find_anchor(&self, id: u64) -> Anchor {
+        self.by_id
+            .get(&id)
+            .map_or(Anchor::default(), |state| state.anchor)
+    }
+
+    /// The anchor of the container `id` while its offset on y is the one the anchor was chosen at, so a place keeps it as
+    /// Chromium does until the container scrolls itself, and an anchor with the id 0 once it scrolled.
+    pub fn find_kept_anchor(&self, id: u64) -> Anchor {
+        (self.by_id.get(&id))
+            .filter(|state| state.offset[VERTICAL] == state.anchored_offset)
+            .map_or(Anchor::default(), |state| state.anchor)
+    }
+
     pub fn find_max(&self, bar: Scrollbar) -> i32 {
         self.by_id
             .get(&bar.id)
@@ -203,7 +218,8 @@ impl ScrollStates {
         has_moved
     }
 
-    /// Puts `bar` at `offset` inside its range with its glide ended, and returns whether it moved.
+    /// Puts `bar` at `offset` inside its range with its glide ended, and returns whether it moved. A move drops the anchor,
+    /// since a jump of the thumb, Home, End or the focus can land far from it.
     pub fn scroll_to(&mut self, bar: Scrollbar, offset: i32) -> bool {
         let Some(state) = self.by_id.get_mut(&bar.id) else {
             return false;
@@ -213,6 +229,7 @@ impl ScrollStates {
         state.offset[bar.axis] = offset.clamp(0, state.max[bar.axis]);
         let has_moved = state.offset[bar.axis] != previous;
         if has_moved {
+            state.anchor = Anchor::default();
             self.advance_epoch();
             self.record_user_move(bar);
         }
@@ -289,21 +306,24 @@ impl ScrollStates {
         (self.by_id.values()).any(|state| state.glides.iter().any(Glide::is_active))
     }
 
-    /// Writes back the offsets the solve placed `records` at and the range `find_max` gives each, with no new epoch, so a
-    /// content that shrank and grew again keeps the scroll the shrink cut. A glide of a container stuck to the bottom takes
-    /// the growth of its range, so it ends at the new bottom. With `prunes`, the states of the containers the frame no
-    /// longer holds go, their glides with them.
+    /// Writes back the offsets the solve placed `records` at, their `anchors` and the range `find_max` gives each, with no new
+    /// epoch, so a content that shrank and grew again keeps the scroll the shrink cut. A glide of a container stuck to the
+    /// bottom takes the growth of its range, so it ends at the new bottom. With `prunes`, the states of the containers the
+    /// frame no longer holds go, their glides with them.
     pub fn keep_solved(
         &mut self,
         records: &[ScrollContainer],
+        anchors: &[Anchor],
         find_max: impl Fn(&ScrollContainer) -> [i32; 2],
         prunes: bool,
     ) {
-        for record in records {
+        for (record, &anchor) in records.iter().zip(anchors) {
             let state = self.by_id.entry(record.id).or_default();
             let max = find_max(record);
             let growth = max[VERTICAL] - state.max[VERTICAL];
             state.offset = record.offset;
+            state.anchor = anchor;
+            state.anchored_offset = record.offset[VERTICAL];
             let glide = &mut state.glides[VERTICAL];
             if record.sticks_to_bottom && state.is_stuck && glide.is_active() && growth > 0 {
                 glide.add(-growth, record.offset[VERTICAL], max[VERTICAL]);
@@ -319,7 +339,8 @@ impl ScrollStates {
         }
     }
 
-    /// Moves every offset and range to the device pixels of `to`, with the glides ended first and the fractions dropped.
+    /// Moves every offset, range and anchor to the device pixels of `to`, with the glides ended first and the fractions
+    /// dropped.
     pub fn rescale(&mut self, from: u16, to: u16) {
         self.finish_glides();
         for state in self.by_id.values_mut() {
@@ -327,6 +348,8 @@ impl ScrollStates {
                 .offset
                 .map(|offset| rescale_device_px(offset, from, to));
             state.max = state.max.map(|max| rescale_device_px(max, from, to));
+            state.anchor.content_y = rescale_device_px(state.anchor.content_y, from, to);
+            state.anchored_offset = rescale_device_px(state.anchored_offset, from, to);
             state.remainder = [0.0; 2];
         }
         self.advance_epoch();
@@ -398,11 +421,13 @@ pub enum WheelStep {
 // of a new frame holds no content until it is solved
 #[rustfmt::skip]
 struct ScrollState {
-    offset    : [i32; 2],
-    max       : [i32; 2],
-    remainder : [f64; 2],
-    glides    : [Glide; 2],
-    is_stuck  : bool,
+    offset          : [i32; 2],
+    max             : [i32; 2],
+    remainder       : [f64; 2],
+    glides          : [Glide; 2],
+    is_stuck        : bool,
+    anchor          : Anchor,
+    anchored_offset : i32,
 }
 
 // @INVARIANT A container starts stuck to the bottom, so a chat opens at its bottom and a content that fits keeps to the
@@ -415,6 +440,8 @@ impl Default for ScrollState {
             remainder: [0.0; 2],
             glides: Default::default(),
             is_stuck: true,
+            anchor: Anchor::default(),
+            anchored_offset: 0,
         }
     }
 }

@@ -1376,7 +1376,10 @@ pub struct TextSplice {
 /// View where `PointerEvent::x_subpx / 16` lies, after the scrolls of every scroll container around the element. A container
 /// with `LAYOUT_SCROLL_Y` has the height of its content in `content_h` and its scroll in `scroll_y`, and a container with
 /// `LAYOUT_SCROLL_X` has the width of its content in `content_w` and its scroll in `scroll_x`. On an axis without its bit
-/// an element has the content equal to its box and a scroll of 0. `anchor_id`, `anchor_offset` and `rendered_h` are 0.
+/// an element has the content equal to its box and a scroll of 0. In a container with `LAYOUT_SCROLL_Y`, `anchor_id` names
+/// the element the Host keeps in place when the content above it changes, chosen as CSS Scroll Anchoring chooses it.
+/// `anchor_offset` is the distance of that element below the top of the box inside the padding. Both are 0 at a scroll of
+/// 0 and when no element with an id meets the scrollport. `rendered_h` is 0.
 ///
 /// `w` and `h` are the largest logical sizes whose device pixels fit the box, so a child of that size never overflows it.
 /// `x`, `y` and the scrolls round up, and `content_w` and `content_h` are `w` and `h` plus the overflow of the content

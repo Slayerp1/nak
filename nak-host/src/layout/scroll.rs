@@ -3,7 +3,7 @@
 //! and thumbs in emit.
 
 use super::{
-    CapturedFrame, ClipRect, FontMetrics, IdRefusal, LayoutError, LayoutSolver, MAX_PX,
+    Anchor, CapturedFrame, ClipRect, FontMetrics, IdRefusal, LayoutError, LayoutSolver, MAX_PX,
     PointerTarget, STICKY_BITS, ScrollContainer, StickyNode, WrapLine, align_wrap_line,
     build_box_primitive, clamp_to_px, container_mode, is_baseline_row, is_fit_content_box,
     is_overlay, measure_unwrapped_text, read_border_sides, read_size_bounds,
@@ -25,6 +25,11 @@ impl LayoutSolver {
     /// The scroll containers of the frame, with the content and the offsets of the last solve.
     pub fn scroll_containers(&self) -> &[ScrollContainer] {
         &self.frame.scroll_containers
+    }
+
+    /// The anchor the last place chose for each scroll container, by the position of its record.
+    pub fn scroll_anchors(&self) -> &[Anchor] {
+        &self.frame.scroll_anchors
     }
 
     /// The record of the root when the root scrolls.
@@ -249,6 +254,7 @@ impl CapturedFrame {
                 sticks_to_bottom: (flags & LAYOUT_STICK_TO_BOTTOM) != 0,
                 ..ScrollContainer::default()
             });
+            self.scroll_anchors.push(Anchor::default());
             self.has_fit_content |= is_fit_content_box(flags);
         }
         if (flags & STICKY_BITS) != 0 && index != 0 {
@@ -279,7 +285,7 @@ impl CapturedFrame {
 impl LayoutSolver {
     // The left, top, right and bottom edges of the box of `index` in the last placement inside each side its border draws at
     // rest, where no side set draws all four, the padding box of CSS that a scroll container scrolls in
-    fn calculate_scrollport(&self, index: usize) -> [i32; 4] {
+    pub(super) fn calculate_scrollport(&self, index: usize) -> [i32; 4] {
         let elem = &self.frame.elements()[index];
         let border_sides = read_border_sides(&self.frame.ext_words, elem);
         let inset = |side: u8| {

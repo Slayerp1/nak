@@ -159,6 +159,7 @@ const REGION_ID_NAME: &str = "region";
 const BAR: u64 = id("bar");
 const CHAT: u64 = id("chat");
 const NEW_MESSAGE: u64 = id("new_message");
+const LOAD_OLDER: u64 = id("load_older");
 const SIDEWAYS_CARD_H: u16 = 320;
 const TABLE_CARD_W: u16 = 420;
 const TABLE_CELL_W: u16 = 96;
@@ -217,6 +218,8 @@ const INNER_AT_ROW: u32 = 2;
 const INNER_ROWS: u32 = 30;
 const CHAT_CARD_W: u16 = 300;
 const CHAT_ID_NAME: &str = "chat";
+const OLDER_CHAT_ID_NAME: &str = "chat_older";
+const OLDER_MESSAGES_STEP: u32 = 10;
 
 static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
 // @PERF The App starts all zeros and takes its first values in the first frame, because one other value puts the whole App
@@ -240,6 +243,7 @@ struct App {
     sample_px           : u16,
     sample_styles       : [bool; SAMPLE_STYLES.len()],
     chat_messages       : u32,
+    older_messages      : u32,
 }
 
 #[cold]
@@ -302,7 +306,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
             }
             if is_shown(section, SCROLL_SECTION) {
                 write_section(ui, SCROLL_SECTION, |ui| {
-                    write_scroll(ui, app.chat_messages);
+                    write_scroll(ui, app.chat_messages, app.older_messages);
                 });
             }
         });
@@ -333,6 +337,7 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
         OPEN_MODAL => app.modal_open = true,
         CLOSE_MODAL | MODAL_BACKDROP => app.modal_open = false,
         NEW_MESSAGE => app.chat_messages += 1,
+        LOAD_OLDER => app.older_messages += OLDER_MESSAGES_STEP,
         _ => {
             if let Some(section) = clicked_item(clicked_id, SECTION_ID_NAME)
                 && section < SECTION_LABELS.len() as u32
@@ -691,7 +696,7 @@ fn write_fluid(ui: &mut Ui) {
     });
 }
 
-fn write_scroll(ui: &mut Ui, chat_messages: u32) {
+fn write_scroll(ui: &mut Ui, chat_messages: u32, older_messages: u32) {
     let theme = ui.theme;
     let title = Style::new().font_size(SCROLL_TITLE_PX).bold();
     let row = Style::new().pad(SCROLL_ROW_PAD);
@@ -715,19 +720,31 @@ fn write_scroll(ui: &mut Ui, chat_messages: u32) {
         write_nested_lists(ui, card, title, row);
         ui.container(card.w(CHAT_CARD_W), |ui| {
             ui.text(title, "Chat");
+            let message = row.wrap().expand_w();
             ui.container(pane.expand_w().stick_to_bottom().id(CHAT), |ui| {
+                for number in (1..=older_messages).rev() {
+                    let index = number as usize;
+                    let text = (
+                        SENDERS[index % SENDERS.len()],
+                        ", earlier, ",
+                        MESSAGES[index % MESSAGES.len()],
+                    );
+                    ui.text(message.id(item_id(OLDER_CHAT_ID_NAME, number)), text);
+                }
                 for number in 0..chat_messages {
                     let index = number as usize;
-                    let message = (
+                    let text = (
                         SENDERS[index % SENDERS.len()],
                         ", ",
                         MESSAGES[index % MESSAGES.len()],
                     );
-                    let id = item_id(CHAT_ID_NAME, number);
-                    ui.text(row.wrap().expand_w().id(id), message);
+                    ui.text(message.id(item_id(CHAT_ID_NAME, number)), text);
                 }
             });
-            ui.button(NEW_MESSAGE, "New message", Variant::Primary);
+            ui.container(Style::new().row().gap(8), |ui| {
+                ui.button(LOAD_OLDER, "Load older", Variant::Secondary);
+                ui.button(NEW_MESSAGE, "New message", Variant::Primary);
+            });
         });
         write_sideways_scrolls(ui, title, row);
     });
@@ -884,6 +901,7 @@ nak_main!(
         sample_px: 0,
         sample_styles: [false; SAMPLE_STYLES.len()],
         chat_messages: 0,
+        older_messages: 0,
     },
     title = "Showcase"
 );

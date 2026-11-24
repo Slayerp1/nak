@@ -17,6 +17,7 @@ use crate::scale::{
     to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size,
 };
 use crate::scroll::{HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, ScrollStates, Scrollbar, VERTICAL};
+pub use anchor::Anchor;
 use bytemuck::{Pod, Zeroable};
 use nak_abi::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
@@ -50,6 +51,7 @@ use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_e
 use scroll::OpenScroll;
 use sticky::StickyNode;
 
+mod anchor;
 mod scroll;
 mod sticky;
 
@@ -723,6 +725,7 @@ pub struct CapturedFrame {
     device_px_elements : Vec<u32>,
     watched            : Vec<u32>,
     scroll_containers  : Vec<ScrollContainer>,
+    scroll_anchors     : Vec<Anchor>,
     stickies           : Vec<StickyNode>,
     title              : String,
     frame_bytes_used   : u32,
@@ -854,6 +857,7 @@ impl CapturedFrame {
         self.ext_words.clear();
         self.watched.clear();
         self.scroll_containers.clear();
+        self.scroll_anchors.clear();
         self.stickies.clear();
         self.title.clear();
         self.frame_bytes_used = 0;
@@ -882,6 +886,7 @@ impl CapturedFrame {
         self.text_inputs.clear();
         self.cq_nodes.clear();
         self.scroll_containers.clear();
+        self.scroll_anchors.clear();
         self.stickies.clear();
         self.holds_cq_lengths = false;
         self.awaits_cq_nodes = false;
@@ -978,6 +983,8 @@ impl CapturedFrame {
                 }
                 if !self.scroll_containers.is_empty() {
                     self.check_scroll_ids()?;
+                    let count = self.scroll_containers.len();
+                    self.scroll_anchors.resize(count, Anchor::default());
                 }
                 self.aligns_baselines = u32::from(largest[CROSS_ALIGN_BYTE]) == ALIGN_BASELINE;
             }
@@ -1650,7 +1657,8 @@ impl LayoutSolver {
             self.measure_key = None;
         }
         let measure_key = [viewport_w, viewport_h];
-        if self.measure_key != Some(measure_key) {
+        let has_measured = self.measure_key != Some(measure_key);
+        if has_measured {
             if self.frame.cq_nodes.is_empty() {
                 self.measure_widths::<false>(viewport_w, &mut fonts.metrics);
             } else {
@@ -1687,6 +1695,9 @@ impl LayoutSolver {
                 self.place_elements::<true>(place_key);
             } else {
                 self.place_elements::<false>(place_key);
+            }
+            if !self.frame.scroll_containers.is_empty() {
+                self.anchor_scroll_containers(scrolls, has_measured, place_key, focused_field);
             }
             self.place_key = Some(place_key);
         }
@@ -2454,15 +2465,16 @@ impl LayoutSolver {
         let node = &self.scratch[index];
         let [pad_top, pad_right, pad_bottom, pad_left] = elem.padding.map(i32::from);
         let inner = [node.inner_w, node.inner_h].map(|size| i64::from(size.max(0)));
-        let record = (self.frame)
+        let at = (self.frame)
             .find_scroll_record(index)
-            .filter(|_| (elem.layout_flags & SCROLL_BITS) != 0)
-            .map(|at| self.frame.scroll_containers[at]);
+            .filter(|_| (elem.layout_flags & SCROLL_BITS) != 0);
+        let record = at.map(|at| self.frame.scroll_containers[at]);
         let pads = [pad_left + pad_right, pad_top + pad_bottom];
         let content = record.map_or([node.w, node.h], |record| {
             self.calculate_scroll_content(&record)
         });
         let offset = record.map_or([0; 2], |record| record.offset);
+        let anchor = at.map_or(Anchor::default(), |at| self.frame.scroll_anchors[at]);
         let logical = inner.map(|size| to_logical_size(size, scale_permille));
         let [content_w, content_h] = [HORIZONTAL, VERTICAL].map(|axis| {
             let excess = i64::from((content[axis] - pads[axis]).max(0)) - inner[axis];
@@ -2471,8 +2483,16 @@ impl LayoutSolver {
         let [logical_w, logical_h] = logical;
         let to_offset =
             |device_px: i32| clamp_to_i32(to_logical_offset(device_px.into(), scale_permille));
+        let anchor_offset = if anchor.id == 0 {
+            0
+        } else {
+            let below_top = i64::from(anchor.content_y) - i64::from(offset[1]) - i64::from(pad_top);
+            to_offset(clamp_to_i32(below_top))
+        };
         WatchEntry {
             id: elem.id,
+            anchor_id: anchor.id,
+            anchor_offset,
             x: to_offset(node.x + pad_left - placed.view_rect.min_x),
             y: to_offset(node.y + pad_top - placed.view_rect.min_y),
             w: logical_w as u32,

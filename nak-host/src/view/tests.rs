@@ -10,7 +10,9 @@ use super::*;
 use crate::fetch::LoadPayload;
 use crate::fetch::tests::{build_header, parse_link, serve_reply};
 use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
-use crate::layout::tests::{SCROLLED_LIST, TestArena, build_list_frame};
+use crate::layout::tests::{
+    SCROLLED_LIST, TestArena, build_list_frame, capture_host_frame, find_anchor, find_element,
+};
 use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
 use crate::pages::HostPage;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
@@ -41,6 +43,10 @@ const BAR_BUTTON: u64 = nak_ui::id("bar_button");
 const SECTION_BUTTON_ID_NAME: &str = "section_button";
 const LIST_SCROLL_BAR: Scrollbar = Scrollbar::vertical(SCROLLED_LIST);
 const STUCK_LIST_FLAGS: u32 = LAYOUT_SCROLL_Y | LAYOUT_STICK_TO_BOTTOM;
+const ANCHORED_PAGE: u64 = nak_ui::id("anchored_page");
+const PAGE_SCROLL_BAR: Scrollbar = Scrollbar::vertical(ANCHORED_PAGE);
+const ANCHORED_ROW_ID_NAME: &str = "anchored_row";
+const ANCHORED_ROW: u32 = 14;
 const SCROLLED_ROWS: usize = 20;
 const EDGE_VIEW_HEIGHTS: Range<i32> = 400..440;
 const SOLVE_ATLAS_BYTES: usize = 64 * 1024;
@@ -1364,6 +1370,162 @@ fn a_glide_toward_the_bottom_of_a_stuck_list_ends_at_the_bottom_a_new_frame_brin
     assert_eq!(read_list_scroll(&view), 25 * 40 - 300);
 }
 
+// Catches a correction that moves the anchor on screen when rows come above it, grow above it or go from above it, a
+// correction cut by the range a second time, a correction for growth below the anchor, a page built again that moves the
+// scroll, a correction that moves the epoch or leaves the rows at the old scroll, and a frame solved right after a jump of
+// the thumb that takes a correction from the anchor of the scroll before the jump.
+#[test]
+fn a_scrolled_list_keeps_its_anchor_on_screen_when_rows_come_grow_or_go_above_it() {
+    let mut view = View::from_page(HostPage::Home);
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let list = Style::new().scroll_y();
+    write_anchored_page(&mut view, 0, &[40; 20], list);
+    solve_list_view(&mut view, rect);
+    assert!(view.input.scrolls.scroll_to(LIST_SCROLL_BAR, 200));
+    solve_list_view(&mut view, rect);
+    let on_screen = read_anchored_row_y(&view);
+    let mut grown_above = [40; 30];
+    grown_above[3] = 100;
+    let mut grown_both = grown_above;
+    grown_both[29] = 100;
+    for (rows, offset) in [
+        (&[40; 20][..], 200),
+        (&[40; 30], 600),
+        (&grown_above, 660),
+        (&grown_both, 660),
+        (&grown_both[13..], 80),
+    ] {
+        write_anchored_page(&mut view, 0, rows, list);
+        let epoch = view.input.scrolls.epoch();
+        solve_list_view(&mut view, rect);
+        assert_eq!(read_list_scroll(&view), offset, "{} rows", rows.len());
+        assert_eq!(read_anchored_row_y(&view), on_screen, "{} rows", rows.len());
+        assert_eq!(view.input.scrolls.epoch(), epoch);
+    }
+    assert!(view.input.scrolls.scroll_to(LIST_SCROLL_BAR, 200));
+    write_anchored_page(&mut view, 0, &[40; 27], list);
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), 200);
+}
+
+// Catches a list at its top that anchors its rows when rows come above them, and a list stuck to the bottom that a
+// correction pulls off its bottom when its last row grows.
+#[test]
+fn a_list_at_its_top_lets_new_rows_push_its_rows_down_and_a_stuck_list_keeps_its_bottom() {
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let mut view = View::from_page(HostPage::Home);
+    let list = Style::new().scroll_y();
+    write_anchored_page(&mut view, 0, &[40; 20], list);
+    solve_list_view(&mut view, rect);
+    let row_y = read_anchored_row_y(&view);
+    write_anchored_page(&mut view, 0, &[40; 30], list);
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), 0);
+    assert_eq!(read_anchored_row_y(&view), row_y + 400);
+
+    let mut view = View::from_page(HostPage::Home);
+    let stuck = Style::new().stick_to_bottom();
+    write_anchored_page(&mut view, 0, &[40; 20], stuck);
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), 20 * 40 - 300);
+    let mut grown = [40; 20];
+    grown[19] = 100;
+    write_anchored_page(&mut view, 0, &grown, stuck);
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), 19 * 40 + 100 - 300);
+}
+
+// Catches a list inside a scrolled page whose rows land at the scroll before the correction, and a page that moves the
+// list on screen when boxes come above it in the same frame as rows come above the anchor of the list.
+#[test]
+fn a_list_and_its_page_keep_their_anchors_on_screen_through_one_frame() {
+    let mut view = View::from_page(HostPage::Home);
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let list = Style::new().scroll_y();
+    write_anchored_page(&mut view, 0, &[40; 20], list);
+    solve_list_view(&mut view, rect);
+    assert!(view.input.scrolls.scroll_to(PAGE_SCROLL_BAR, 50));
+    assert!(view.input.scrolls.scroll_to(LIST_SCROLL_BAR, 200));
+    solve_list_view(&mut view, rect);
+    let read_list_y = |view: &View| {
+        let solver = view.get_solver();
+        solver.get_node_rect(find_element(solver, SCROLLED_LIST)).y
+    };
+    let on_screen = [read_list_y(&view), read_anchored_row_y(&view)];
+    write_anchored_page(&mut view, 10, &[40; 30], list);
+    solve_list_view(&mut view, rect);
+    let page_scroll = view.input.scrolls.find_offset(ANCHORED_PAGE)[VERTICAL];
+    assert_eq!([page_scroll, read_list_scroll(&view)], [450, 600]);
+    assert_eq!([read_list_y(&view), read_anchored_row_y(&view)], on_screen);
+}
+
+// Catches a zoom that takes a correction from an anchor whose distance from the top of the content kept the device pixels
+// of the old scale.
+#[test]
+fn a_zoom_keeps_the_anchor_of_a_scrolled_list_where_the_scroll_put_it() {
+    let mut view = View::from_page(HostPage::Home);
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    write_anchored_page(&mut view, 0, &[40; 20], Style::new().scroll_y());
+    solve_list_view(&mut view, rect);
+    assert!(view.input.scrolls.scroll_to(LIST_SCROLL_BAR, 200));
+    solve_list_view(&mut view, rect);
+    view.set_scale(1250);
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), 250);
+}
+
+// Catches a glide that drops the anchor when it starts, so rows that come above it in the frame the glide starts in go
+// uncorrected, a glide whose offset a correction leaves behind, and a glide that lands short of the rows a new frame
+// brought above its anchor.
+#[test]
+fn a_glide_in_flight_moves_with_the_correction_and_lands_past_the_new_rows() {
+    let mut view = View::from_page(HostPage::Home);
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let list = Style::new().scroll_y();
+    write_anchored_page(&mut view, 0, &[40; 20], list);
+    solve_list_view(&mut view, rect);
+    assert!(view.input.scrolls.scroll_to(LIST_SCROLL_BAR, 200));
+    solve_list_view(&mut view, rect);
+    assert!(view.scroll_target_by_wheel(LIST_SCROLL_BAR, -300, true));
+    write_anchored_page(&mut view, 0, &[40; 30], list);
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), 600);
+    view.step_glides(Duration::from_millis(8));
+    solve_list_view(&mut view, rect);
+    let gliding = read_list_scroll(&view);
+    assert!(gliding > 600 && gliding < 900);
+    write_anchored_page(&mut view, 0, &[40; 50], list);
+    solve_list_view(&mut view, rect);
+    assert_eq!(read_list_scroll(&view), gliding + 800);
+    view.step_glides(Duration::from_secs(1));
+    assert!(!view.has_glide());
+    assert_eq!(read_list_scroll(&view), 1700);
+}
+
+// Catches a list that a scroll of the page moves off the window, wholly or in part, and that takes no anchor or the first
+// row on the window, so a scroll of the page alone moves its anchor and rows that come above it go uncorrected.
+#[test]
+fn a_list_the_page_scrolls_off_the_window_keeps_its_anchor_and_its_correction() {
+    let mut view = View::from_page(HostPage::Home);
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let list = Style::new().scroll_y();
+    write_anchored_page(&mut view, 0, &[40; 20], list);
+    solve_list_view(&mut view, rect);
+    assert!(view.input.scrolls.scroll_to(LIST_SCROLL_BAR, 200));
+    solve_list_view(&mut view, rect);
+    let anchor_id = item_id(ANCHORED_ROW_ID_NAME, ANCHORED_ROW);
+    let read_list_anchor = |view: &View| find_anchor(view.get_solver(), SCROLLED_LIST).id;
+    assert_eq!(read_list_anchor(&view), anchor_id);
+    for (page_scroll, rows, offset) in [(450, 30, 600), (250, 40, 1000)] {
+        assert!(view.input.scrolls.scroll_to(PAGE_SCROLL_BAR, page_scroll));
+        solve_list_view(&mut view, rect);
+        assert_eq!(read_list_anchor(&view), anchor_id, "{page_scroll}");
+        write_anchored_page(&mut view, 0, &vec![40; rows], list);
+        solve_list_view(&mut view, rect);
+        assert_eq!(read_list_scroll(&view), offset, "{page_scroll}");
+    }
+}
+
 // Catches a focus that moves into a list scrolled away inside a page scrolled away and stays out of sight in either, a
 // button to the right of the box of a list that scrolls on x that stays out of sight, and a glide of the list that carries
 // the button out of sight again after the focus moved the list.
@@ -1713,4 +1875,31 @@ fn solve_list_view(view: &mut View, view_rect: ClipRect) {
 
 fn read_list_scroll(view: &View) -> i32 {
     view.input.scrolls.find_offset(SCROLLED_LIST)[VERTICAL]
+}
+
+// The rows take their numbers counted from the last one, so a row keeps its id when rows come or go above it
+fn write_anchored_page(view: &mut View, page_boxes: usize, row_heights: &[u16], list: Style) {
+    capture_host_frame(&mut view.solver, |ui| {
+        ui.container(Style::new().col().scroll_y().id(ANCHORED_PAGE), |ui| {
+            for _ in 0..page_boxes {
+                ui.element(Style::new().w(800).h(40));
+            }
+            ui.element(Style::new().w(100).h(100));
+            ui.container(list.col().w(400).h(300).id(SCROLLED_LIST), |ui| {
+                for (row, &height) in row_heights.iter().enumerate() {
+                    let number = (row_heights.len() - 1 - row) as u32;
+                    let id = item_id(ANCHORED_ROW_ID_NAME, number);
+                    ui.element(Style::new().w(400).h(height).id(id));
+                }
+            });
+            ui.element(Style::new().w(100).h(2000));
+        });
+    });
+    view.has_unsolved_frame = true;
+}
+
+fn read_anchored_row_y(view: &View) -> i32 {
+    let solver = view.get_solver();
+    let id = item_id(ANCHORED_ROW_ID_NAME, ANCHORED_ROW);
+    solver.get_node_rect(find_element(solver, id)).y
 }

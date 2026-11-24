@@ -13,7 +13,7 @@ use crate::data_dir::tests::TempDir;
 use crate::fetch::{FetchedBody, LoadError, LoadTimings};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::HostEnvironment;
-use crate::layout::tests::{SCROLLED_LIST, build_list_frame, collect_thumbs};
+use crate::layout::tests::{SCROLLED_LIST, build_list_frame, collect_thumbs, find_anchor};
 use crate::layout::{LayoutSolver, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width};
 use crate::measure::measure;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
@@ -98,6 +98,8 @@ const GLIDE_REFRESH_RATES: [u32; 3] = [60, 144, 240];
 const SMALL_GLYPH_PAGE_BYTES: u32 = 4096;
 const MEASURED_SHELL_FRAMES: u64 = 100;
 const SHOWCASE_NEW_MESSAGE: u64 = id("new_message");
+const SHOWCASE_LOAD_OLDER: u64 = id("load_older");
+const SHOWCASE_CHAT: u64 = id("chat");
 const SHOWCASE_CHAT_MESSAGES: usize = 12;
 
 // Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
@@ -1782,6 +1784,63 @@ fn the_showcase_scroll_section_holds_seven_containers_that_each_scroll() {
     let card_list = find_record("card_list").index as usize;
     let card = solver.elements()[card_list].parent_idx as usize;
     assert_eq!(solver.get_node_rect(card).h, 320);
+}
+
+// Catches messages of the chat whose ids count from the top, so the anchor follows another message when older messages
+// come above a newer one or above an older one, and a chat that lets the message on screen move down.
+#[test]
+fn the_showcase_chat_keeps_its_message_on_screen_in_place_when_older_messages_load() {
+    let files = GuestFiles::write("chat_anchor", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, item_id("section", 7));
+    buffers.draw(&mut shell);
+    for _ in 0..SHOWCASE_CHAT_MESSAGES {
+        click_view_element(&mut shell, &mut buffers, SHOWCASE_NEW_MESSAGE);
+        buffers.draw(&mut shell);
+    }
+    let read_chat = |shell: &Shell| {
+        let solver = shell.get_view(0).get_solver();
+        let record = (solver.scroll_containers().iter())
+            .find(|record| record.id == SHOWCASE_CHAT)
+            .copied()
+            .expect("the showcase has the chat");
+        (record, solver.calculate_max_scroll(&record)[1])
+    };
+    let (_, max) = read_chat(&shell);
+    let chat_bar = Scrollbar::vertical(SHOWCASE_CHAT);
+    assert!(
+        shell
+            .get_view_mut(0)
+            .input
+            .scrolls
+            .scroll_to(chat_bar, max / 2)
+    );
+    buffers.draw(&mut shell);
+    let read_anchor = |shell: &Shell| {
+        let view = shell.get_view(0);
+        let (record, _) = read_chat(shell);
+        let index = find_view_element(view, find_anchor(view.get_solver(), SHOWCASE_CHAT).id);
+        let solver = view.get_solver();
+        let text = solver.get_element_text(index).to_owned();
+        (record.offset[1], text, solver.get_node_rect(index).y)
+    };
+    let (offset, text, y) = read_anchor(&shell);
+    click_view_element(&mut shell, &mut buffers, SHOWCASE_LOAD_OLDER);
+    buffers.draw(&mut shell);
+    let (older_offset, older_text, older_y) = read_anchor(&shell);
+    assert!(older_offset > offset);
+    assert_eq!((older_text, older_y), (text, y));
+    assert!(shell.get_view_mut(0).input.scrolls.scroll_to(chat_bar, 20));
+    buffers.draw(&mut shell);
+    let (offset, text, y) = read_anchor(&shell);
+    assert!(text.contains("earlier"));
+    click_view_element(&mut shell, &mut buffers, SHOWCASE_LOAD_OLDER);
+    buffers.draw(&mut shell);
+    let (older_offset, older_text, older_y) = read_anchor(&shell);
+    assert!(older_offset > offset);
+    assert_eq!((older_text, older_y), (text, y));
 }
 
 // Catches a viewport, a pointer or a pixel wheel that reaches a guest at a scale in device pixels, a pointer whose fraction of

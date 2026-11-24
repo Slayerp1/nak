@@ -279,7 +279,7 @@ impl CapturedFrame {
 impl LayoutSolver {
     // The left, top, right and bottom edges of the box of `index` in the last placement inside each side its border draws at
     // rest, where no side set draws all four, the padding box of CSS that a scroll container scrolls in
-    pub(super) fn calculate_scrollport(&self, index: usize) -> [i32; 4] {
+    fn calculate_scrollport(&self, index: usize) -> [i32; 4] {
         let elem = &self.frame.elements()[index];
         let border_sides = read_border_sides(&self.frame.ext_words, elem);
         let inset = |side: u8| {

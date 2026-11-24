@@ -2231,7 +2231,7 @@ fn showcase_bar_and_table_headers_stay_in_view_at_any_scroll() {
         &mut primitives,
     );
     let map = rect(&solver, SHOWCASE_MAP);
-    let [port_x, port_y, port_bottom] = [map.x + 1, map.y + 1, map.y + map.h - 1];
+    let [port_x, port_y, port_bottom] = [map.x, map.y, map.y + map.h];
     assert_eq!(rect(&solver, SHOWCASE_BAR).y, 0);
     assert_eq!(rect(&solver, SHOWCASE_MAP_HEADER).y, port_y);
     let corner = rect(&solver, SHOWCASE_MAP_CORNER);
@@ -2267,7 +2267,7 @@ fn showcase_bar_and_table_headers_stay_in_view_at_any_scroll() {
     assert!(table.y < 0 && table.y + table.h > 0);
     assert_eq!(rect(&solver, SHOWCASE_TABLE_HEADER).y, 0);
     let region = rect(&solver, nak_ui::item_id(SHOWCASE_REGION_ID_NAME, 3));
-    assert_eq!(region.x, table.x + 1);
+    assert_eq!(region.x, table.x);
 }
 
 // Catches an animation that adds the time before its press, jumps after a long gap or keeps moving once closed, and a value text whose parts come out of order.

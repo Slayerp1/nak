@@ -64,6 +64,8 @@ const LOW_HEADER_LIST: u64 = id("low_header_list");
 const LOW_HEADER: u64 = id("low_header");
 const SHORT_SECTION_LIST: u64 = id("short_section_list");
 const LATE_HEADER: u64 = id("late_header");
+const SHORT_CONTENT_LIST: u64 = id("short_content_list");
+const DEEP_INSET_HEADER: u64 = id("deep_inset_header");
 const STICKY_PAGE: u64 = id("sticky_page");
 const WIDE_TABLE: u64 = id("wide_table");
 const TABLE_HEAD: u64 = id("table_head");
@@ -86,6 +88,7 @@ const PADDED_LIST: u64 = id("padded_list");
 const PADDED_HEAD: u64 = id("padded_head");
 const PADDED_FOOT: u64 = id("padded_foot");
 const PADDED_ROW_ID_NAME: &str = "padded_row";
+const BOARD_LINE_ID_NAME: &str = "board_line";
 const LIST_BORDER: u32 = 0x1111_11FF;
 const OTHER_TAB: u64 = id("other_tab");
 const OTHER_TAB_CLOSE: u64 = id("other_tab_close");
@@ -9117,7 +9120,9 @@ fn section_headers_hold_below_the_bar_of_a_list_and_give_way_to_the_end_of_their
 
 // Catches a bottom sticky that ignores its inset or its edge, an inset in thousandths taken of the inner box of the parent
 // where the scrollport sets it, a child of a list held inside the box of the list where its whole content holds it, and the
-// formula that cuts at the end of the parent last, which moves a box that overflows its parent off its place in the flow.
+// formula that cuts at the end of the parent last, which moves a box that overflows its parent off its place in the flow. It
+// also catches a port that starts inside the border of its list, which the flow children never do, and the end of a list
+// taken at its content where the content is shorter than its box, which holds a header above its inset.
 #[test]
 fn a_sticky_keeps_its_inset_inside_the_content_of_its_parent_and_moves_only_toward_its_edge() {
     let mut solver = LayoutSolver::new();
@@ -9149,6 +9154,11 @@ fn a_sticky_keeps_its_inset_inside_the_content_of_its_parent_and_moves_only_towa
                     ui.element(row);
                 }
             });
+            ui.container(list(SHORT_CONTENT_LIST), |ui| {
+                let header = Style::new().w(200).h(40).sticky_y().offset(0, 100);
+                ui.element(header.id(DEEP_INSET_HEADER));
+                ui.element(Style::new().w(200).h(20));
+            });
         });
     }
     let mut solve_at_scroll = |scroll: i32| {
@@ -9156,12 +9166,15 @@ fn a_sticky_keeps_its_inset_inside_the_content_of_its_parent_and_moves_only_towa
             .add_offset(LOW_HEADER_LIST, VERTICAL, scroll)
             .add_offset(SHORT_SECTION_LIST, VERTICAL, scroll);
         solve_scrolled(&mut solver, &scrolls, &mut []);
-        [FOOTER, LOW_HEADER, LATE_HEADER]
+        [FOOTER, LOW_HEADER, LATE_HEADER, DEEP_INSET_HEADER]
             .map(|id| solver.get_node_rect(find_element(&solver, id)).y)
     };
-    let low_header_y = 5 + 290 * 900 / 1000;
-    assert_eq!(solve_at_scroll(0), [300 - 10 - 30, low_header_y, 40]);
-    assert_eq!(solve_at_scroll(100), [300 - 10 - 30, low_header_y, -60]);
+    let low_header_y = 300 * 900 / 1000;
+    assert_eq!(solve_at_scroll(0), [300 - 10 - 30, low_header_y, 40, 100]);
+    assert_eq!(
+        solve_at_scroll(100),
+        [300 - 10 - 30, low_header_y, -60, 100]
+    );
 }
 
 // Catches a sticky port that takes in the padding of its scroll container, which holds a header and a footer over the
@@ -9285,12 +9298,44 @@ fn sticky_subtrees_paint_after_their_flow_siblings_under_later_overlays_and_unde
 
         let list = solver.get_node_rect(find_element(&solver, HEADED_LIST));
         let head = solver.get_node_rect(find_element(&solver, LIST_HEAD));
-        assert_eq!(head.y, list.y + 2);
+        assert_eq!(head.y, list.y);
         let thumbs = collect_thumbs(prims, list);
         assert_eq!(thumbs.len(), 1);
         let at = |wanted: GpuPrimitive| prims.iter().position(|prim| *prim == wanted).unwrap();
         assert!(at(find_box(prims, head)) < at(thumbs[0]));
     }
+}
+
+// Catches the line search of a text selection that counts a stuck bar among the flow children, whose top lies below the
+// top of the scrolled content, so a press in a gap of the content selects the text of the bar.
+#[test]
+fn a_press_in_a_gap_under_a_stuck_bar_selects_the_line_above_the_pointer() {
+    let mut solver = LayoutSolver::new();
+    {
+        let mut ui = solver.begin_host_frame(0, 0);
+        let style = Style::new().font_size(10).text_color(HOST_TEXT_COLOR);
+        ui.container(Style::new().col().scroll_y().id(STICKY_PAGE), |ui| {
+            let bar = Style::new().col().w(800).h(40).bg(HOST_ROOT_BG).sticky_y();
+            ui.container(bar.id(STICKY_BAR), |ui| {
+                ui.text(style, "bar");
+            });
+            ui.container(Style::new().col().gap(20), |ui| {
+                for line in 0..10 {
+                    let text = style.h(20).id(item_id(BOARD_LINE_ID_NAME, line));
+                    ui.text(text, "line");
+                }
+            });
+            ui.element(Style::new().w(800).h(1000));
+        });
+    }
+    let scrolls = ScrollStates::with_offset(STICKY_PAGE, VERTICAL, 200);
+    solve_scrolled(&mut solver, &scrolls, &mut []);
+    let line = find_element(&solver, item_id(BOARD_LINE_ID_NAME, 7));
+    assert_eq!(solver.get_node_rect(line).y, 40 + 7 * 40 - 200);
+    let hit = solver
+        .hit_test_text_pos(400, 150, true, false, &mut DeterministicAtlas::default())
+        .map(|hit| hit.pos.element_index);
+    assert_eq!(hit, Some(line));
 }
 
 fn solve_scrolled(

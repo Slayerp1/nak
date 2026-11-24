@@ -1308,6 +1308,7 @@ impl View {
         (self.input.scrolls).keep_solved(
             solver.scroll_containers(),
             solver.scroll_anchors(),
+            solver.virtual_lists(),
             |record| solver.calculate_max_scroll(record),
             prunes_scrolls,
         );
@@ -1387,9 +1388,11 @@ impl View {
         let track = i64::from(end - start - thumb.length);
         let range = i64::from(self.calculate_max_scroll(bar));
         let target = i64::from(start_offset) + i64::from(shift_px) * range / track.max(1);
-        self.input
-            .scrolls
-            .scroll_to(bar, target.clamp(0, range) as i32)
+        let has_moved = (self.input.scrolls).scroll_to(bar, target.clamp(0, range) as i32);
+        if bar.axis == VERTICAL {
+            (self.input.scrolls).set_seeks_end(bar.id, range > 0 && target >= range);
+        }
+        has_moved
     }
 
     pub fn glide_by(&mut self, bar: Scrollbar, delta_px: i32) -> bool {
@@ -1412,6 +1415,9 @@ impl View {
         );
         let has_jumped = self.input.scrolls.scroll_to(bar, start);
         let has_glide = self.glide_by(bar, start - target);
+        if bar.axis == VERTICAL {
+            (self.input.scrolls).set_seeks_end(bar.id, max > 0 && target >= max);
+        }
         has_jumped || has_glide
     }
 

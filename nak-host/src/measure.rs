@@ -1,5 +1,6 @@
 use std::env;
 use std::hint::black_box;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -7,7 +8,7 @@ use ash::vk;
 
 use crate::glyphs::HostFonts;
 use crate::input_region::{InputQueue, calculate_max_inserted, write_input_region};
-use crate::layout::tests::{TestArena, scroll_root};
+use crate::layout::tests::{HostFrame, TestArena, build_host_frame, scroll_root};
 use crate::layout::{CapturedFrame, ClipRect, LayoutSolver};
 use crate::os::startup::StartupTimer;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
@@ -22,7 +23,7 @@ use nak_abi::{
     GpuPrimitive, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
     PLACEMENT_STICKY_Y, TextSplice, UiElement,
 };
-use nak_ui::{TextSpliceInput, item_id};
+use nak_ui::{Style, TextSpliceInput, Ui, item_id};
 
 const SAMPLES_VARIABLE: &str = "NAK_MEASURE_SAMPLES";
 const PASTED_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789\n";
@@ -66,6 +67,14 @@ const PREPENDED_ROWS: usize = 10;
 const PAGE_BLOCK_H: u16 = 2000;
 const PAGE_SCROLL_TO_LIST_PX: i32 = 1900;
 const PAGE_SCROLLS_PAST_LIST_TOP_PX: [i32; 2] = [2300, 2340];
+const VIRTUAL_BOX_ID_NAME: &str = "virtual_box";
+const VIRTUAL_LIST_ID_NAME: &str = "virtual_list";
+const VIRTUAL_WRITTEN_ROWS: u32 = 60;
+const VIRTUAL_FIRST_ROWS: [u32; 2] = [1000, 1010];
+const VIRTUAL_ROW_ESTIMATE: u32 = 44;
+const VIRTUAL_BELOW_PX: u16 = 40_000;
+const VIRTUAL_SCROLLS_PX: [i32; 2] = [44_600, 44_640];
+const VIRTUAL_RANGE_SCROLL_PX: i32 = 44_800;
 const OTHER_NO_POINTER: i32 = -2;
 const VIEW_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
 const DRAW_EXTENT: vk::Extent2D = vk::Extent2D {
@@ -495,6 +504,152 @@ fn build_long_list_page(first_row: usize) -> Vec<UiElement> {
     elements
 }
 
+fn build_virtual_list_frame(first_row: u32, is_virtual: bool) -> HostFrame {
+    let above_h = first_row * VIRTUAL_ROW_ESTIMATE;
+    let rows = first_row..first_row + VIRTUAL_WRITTEN_ROWS;
+    build_host_frame(|ui| {
+        ui.container(Style::new().col(), |ui| {
+            let scroll_box = Style::new().w(LIST_W).h(LONG_LIST_BOX_H).col().scroll_y();
+            ui.container(scroll_box.id(item_id(VIRTUAL_BOX_ID_NAME, 0)), |ui| {
+                if is_virtual {
+                    let list = Style::new().virtual_list(above_h, VIRTUAL_BELOW_PX.into());
+                    let list = list.id(item_id(VIRTUAL_LIST_ID_NAME, 0));
+                    ui.container(list, |ui| write_list_rows(ui, rows));
+                } else {
+                    ui.container(Style::new().col().expand_w(), |ui| {
+                        ui.element(Style::new().h(above_h as u16));
+                        write_list_rows(ui, rows);
+                        ui.element(Style::new().h(VIRTUAL_BELOW_PX));
+                    });
+                }
+            });
+        });
+    })
+}
+
+fn write_list_rows(ui: &mut Ui<&mut LayoutSolver>, rows: Range<u32>) {
+    for row in rows {
+        let style = Style::new().w(LIST_W).h(LIST_ROW_H).bg(LIST_ROW_BG);
+        ui.element(style.id(item_id(LONG_LIST_ROW_ID_NAME, row)));
+    }
+}
+
+fn format_list_kind(is_virtual: bool) -> &'static str {
+    if is_virtual {
+        "a virtual list"
+    } else {
+        "a plain list between two spacers"
+    }
+}
+
+fn measure_list_place_and_emit_at_two_scrolls(is_virtual: bool) {
+    let mut frame = build_virtual_list_frame(VIRTUAL_FIRST_ROWS[0], is_virtual);
+    let mut solver = LayoutSolver::new();
+    frame.capture(&mut solver).unwrap();
+    let count = solver.elements().len();
+    let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let mut fonts = HostFonts::new();
+    let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
+    let scroll_box = Scrollbar {
+        id: item_id(VIRTUAL_BOX_ID_NAME, 0),
+        axis: VERTICAL,
+    };
+    let mut scrolls = ScrollStates::with_offset(scroll_box.id, VERTICAL, VIRTUAL_SCROLLS_PX[0]);
+    let mut sent = Vec::new();
+    let mut watches = Vec::new();
+    let mut solve = |scrolls: &mut ScrollStates| {
+        solver.solve(
+            view_rect,
+            scrolls,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut fonts,
+            &mut primitives,
+        );
+        let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
+        scrolls.keep_solved(
+            records,
+            anchors,
+            solver.virtual_lists(),
+            |record| solver.calculate_max_scroll(record),
+            false,
+        );
+        black_box(solver.build_watch_entries(&sent, &mut watches));
+        if sent.is_empty() {
+            sent.clone_from(&watches);
+        }
+    };
+    solve(&mut scrolls);
+    let kind = format_list_kind(is_virtual);
+    let name = format!(
+        "{kind} of {VIRTUAL_WRITTEN_ROWS} written rows in a box, place and emit, {VIEW_W} px, two scrolls inside the rows"
+    );
+    println!("{name}: {count} elements, box at {VIRTUAL_SCROLLS_PX:?} px");
+    measure(&name, "element", || {
+        for frame in 0..MEASURED_DASHBOARD_FRAMES {
+            let offset = VIRTUAL_SCROLLS_PX[((frame + 1) % 2) as usize];
+            scrolls.scroll_to(scroll_box, offset);
+            solve(&mut scrolls);
+        }
+        MEASURED_DASHBOARD_FRAMES * count as u64
+    });
+}
+
+fn measure_list_with_a_new_range_in_every_frame(is_virtual: bool) {
+    let mut frames =
+        VIRTUAL_FIRST_ROWS.map(|first_row| build_virtual_list_frame(first_row, is_virtual));
+    let mut solver = LayoutSolver::new();
+    let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let mut fonts = HostFonts::new();
+    let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
+    let box_id = item_id(VIRTUAL_BOX_ID_NAME, 0);
+    let mut scrolls = ScrollStates::with_offset(box_id, VERTICAL, VIRTUAL_RANGE_SCROLL_PX);
+    let mut sent = Vec::new();
+    let mut watches = Vec::new();
+    let mut solve = |frame: &mut HostFrame, scrolls: &mut ScrollStates| {
+        frame.capture(&mut solver).unwrap();
+        solver.solve(
+            view_rect,
+            scrolls,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut fonts,
+            &mut primitives,
+        );
+        let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
+        scrolls.keep_solved(
+            records,
+            anchors,
+            solver.virtual_lists(),
+            |record| solver.calculate_max_scroll(record),
+            false,
+        );
+        black_box(solver.build_watch_entries(&sent, &mut watches));
+        sent.clone_from(&watches);
+        solver.elements().len() as u64
+    };
+    solve(&mut frames[0], &mut scrolls);
+    let kind = format_list_kind(is_virtual);
+    let name = format!(
+        "{kind} of {VIRTUAL_WRITTEN_ROWS} written rows in a box, a range {} rows on in every frame, Passes 0..4, {VIEW_W} px",
+        VIRTUAL_FIRST_ROWS[1] - VIRTUAL_FIRST_ROWS[0]
+    );
+    println!(
+        "{name}: first rows {VIRTUAL_FIRST_ROWS:?}, an estimate of {VIRTUAL_ROW_ESTIMATE} px for rows of {LIST_ROW_H} px"
+    );
+    measure(&name, "element", || {
+        (0..MEASURED_DASHBOARD_FRAMES)
+            .map(|frame| solve(&mut frames[((frame + 1) % 2) as usize], &mut scrolls))
+            .sum()
+    });
+}
+
 fn measure_scroll_table_place_and_emit(name: &str, elements: &[UiElement]) {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
@@ -899,6 +1054,7 @@ fn measure_long_list_with_rows_prepended_above_its_anchor() {
         scrolls.keep_solved(
             records,
             anchors,
+            solver.virtual_lists(),
             |record| solver.calculate_max_scroll(record),
             false,
         );
@@ -954,6 +1110,7 @@ fn measure_long_list_cut_by_the_window_place_and_emit_at_two_page_scrolls() {
         scrolls.keep_solved(
             records,
             anchors,
+            solver.virtual_lists(),
             |record| solver.calculate_max_scroll(record),
             false,
         );
@@ -975,6 +1132,30 @@ fn measure_long_list_cut_by_the_window_place_and_emit_at_two_page_scrolls() {
         }
         MEASURED_DASHBOARD_FRAMES * count as u64
     });
+}
+
+#[test]
+#[ignore]
+fn measure_virtual_list_place_and_emit_at_two_scrolls() {
+    measure_list_place_and_emit_at_two_scrolls(true);
+}
+
+#[test]
+#[ignore]
+fn measure_spaced_list_place_and_emit_at_two_scrolls() {
+    measure_list_place_and_emit_at_two_scrolls(false);
+}
+
+#[test]
+#[ignore]
+fn measure_virtual_list_with_a_new_range_in_every_frame() {
+    measure_list_with_a_new_range_in_every_frame(true);
+}
+
+#[test]
+#[ignore]
+fn measure_spaced_list_with_a_new_range_in_every_frame() {
+    measure_list_with_a_new_range_in_every_frame(false);
 }
 
 #[test]

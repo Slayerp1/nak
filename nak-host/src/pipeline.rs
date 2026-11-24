@@ -42,20 +42,21 @@ use crate::view::{
     FrameTimings, View, ViewError, calculate_hot_frame_instructions, create_instance,
 };
 use nak_abi::{
-    A11Y_KNOWN_BITS, ABI_VERSION, ANCHOR_CENTER_BLOCK, ARENA_CODE_OFFSET, BORDER_BOTTOM,
-    BORDER_LEFT, CONTAINER_GRID, CONTAINER_MODE_MASK, CONTAINER_WRAP_GREEDY,
-    CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_HEIGHT, CQ_LERP_LINEAR,
-    CQ_LERP_PADDING, CQ_LERP_WIDTH, DEFAULT_FRAME_ARENA_SIZE, DEFAULT_SCALE_PERMILLE,
-    DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK,
-    EXT_CURSOR_SHIFT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET,
-    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING, EnvelopeError,
-    FONT_PX_MASK, FONT_RESERVED_BITS, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED,
-    FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive,
-    HEADING_LEVEL_MASK, HeaderError, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
-    LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER,
-    LAYOUT_STICK_TO_BOTTOM, LEAF_IMAGE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAX_CURSOR,
-    MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX,
-    MAX_ROLE, MAX_TRAILING_TLV_SIZE, MIN_ABI_VERSION, MetadataTextError, NakHeader,
+    A11Y_KNOWN_BITS, ABI_VERSION, ALIGN_CENTER, ANCHOR_CENTER_BLOCK, ARENA_CODE_OFFSET,
+    BORDER_BOTTOM, BORDER_LEFT, CONTAINER_GRID, CONTAINER_MODE_MASK, CONTAINER_ROW,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
+    CQ_LERP_HEIGHT, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_WIDTH, DEFAULT_FRAME_ARENA_SIZE,
+    DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT,
+    EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_SHIFT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT,
+    EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
+    EXT_SIZING, EXT_VIRTUAL_LIST, EnvelopeError, FONT_PX_MASK, FONT_RESERVED_BITS,
+    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_ARENA_OVERFLOW,
+    FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HeaderError,
+    LAYOUT_EXPAND_H, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LEAF_IMAGE,
+    LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_DESCRIPTION_SIZE,
+    MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE,
+    MAX_TRAILING_TLV_SIZE, MAX_VIRTUAL_PX, MIN_ABI_VERSION, MetadataTextError, NakHeader,
     NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
     PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PRIM_KIND_BOX,
     PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, PRIM_KIND_SHADOW, SectionLayout,
@@ -1088,7 +1089,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ),
         flags("decoded image", LEAF_IMAGE << LEAF_KIND_SHIFT),
         flags("shown on hover", LAYOUT_SHOW_ON_HOVER),
-        flags("reserved layout bit", LAYOUT_RESERVED_BITS),
+        flags("virtual bit of the Host", LAYOUT_HOST_VIRTUAL),
         flags("sizing bit of the Host", LAYOUT_HOST_SIZED),
         row(
             "reserved font bit",
@@ -1192,15 +1193,15 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     ];
     let ext_bytes = (MAX_EXT_RECORD_WORDS * size_of::<u32>()) as u32;
     let table = frame_end - ext_bytes;
-    let ext_image = |ext_offset: u32, ext_count: u32, record: &[u32], painted: UiElement| {
+    let ext_image = |ext_offset: u32, ext_count: u32, record: &[u32], elements: &[UiElement]| {
         let ctx = FrameContext {
-            element_count: 3,
+            element_count: elements.len() as u32,
             frame_bytes_used: ext_bytes,
             ext_offset,
             ext_count,
             ..FrameContext::default()
         };
-        let mut frame = build_frame(ctx, &[root, child, painted]);
+        let mut frame = build_frame(ctx, elements);
         let start = (table - l.frame_arena_offset) as usize;
         let record: &[u8] = bytemuck::cast_slice(record);
         frame[start..start + record.len()].copy_from_slice(record);
@@ -1209,7 +1210,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     let ext = |name: &str, ext_offset: u32, ext_count: u32, record: &[u32], ext_idx: u32| {
         let error = LayoutError::InvalidElementExt { index: 2 };
         let painted = UiElement { ext_idx, ..child };
-        let image = ext_image(ext_offset, ext_count, record, painted);
+        let image = ext_image(ext_offset, ext_count, record, &[root, child, painted]);
         HostileImage::new(name, image, ViewError::Layout(error))
     };
     let offset = |name: &str, record: &[u32]| {
@@ -1219,7 +1220,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             ext_idx: 1,
             ..child
         };
-        let image = ext_image(table, record.len() as u32, record, overlay);
+        let image = ext_image(table, record.len() as u32, record, &[root, child, overlay]);
         HostileImage::new(name, image, ViewError::Layout(error))
     };
     let bg = EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
@@ -1271,6 +1272,30 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     ];
     let font_past = u32::from(FONT_PX_MASK) + 1;
     let cursor_past = (u32::from(MAX_CURSOR) + 1) << EXT_CURSOR_SHIFT;
+    let virtual_frame = |name: &str, elements: &[UiElement], record: &[u32], error| {
+        let image = ext_image(table, record.len() as u32, record, elements);
+        HostileImage::new(name, image, ViewError::Layout(error))
+    };
+    let column = UiElement {
+        id: 7,
+        text_offset: l.data_offset,
+        ext_idx: 1,
+        ..child
+    };
+    let virtual_block = |words: [u32; 2]| [EXT_VIRTUAL_LIST, words[0], words[1]];
+    let virtual_list = |name: &str, list: UiElement, record: &[u32]| {
+        let error = LayoutError::InvalidElementExt { index: 2 };
+        virtual_frame(name, &[root, child, list], record, error)
+    };
+    let refused_list = |name: &str, layout_flags: u32, text_len: u32| {
+        let list = UiElement {
+            layout_flags,
+            text_len,
+            ..column
+        };
+        virtual_list(name, list, &virtual_block([0; 2]))
+    };
+    let virtual_px_past = MAX_VIRTUAL_PX + 1;
     let stack = l.stack_offset;
     let ext_table = |name: &str, ext_offset: u32, ext_count: u32| {
         let error = LayoutError::InvalidExtTable {
@@ -1281,10 +1306,14 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             ext_offset,
             ext_count,
             &[hover],
-            UiElement {
-                ext_idx: 1,
-                ..child
-            },
+            &[
+                root,
+                child,
+                UiElement {
+                    ext_idx: 1,
+                    ..child
+                },
+            ],
         );
         HostileImage::new(name, image, ViewError::Layout(error))
     };
@@ -1312,11 +1341,15 @@ fn build_pass0_rows() -> Vec<HostileImage> {
                 table,
                 5,
                 &sized,
-                UiElement {
-                    layout_flags: TEXT_INPUT_LEAF | LAYOUT_SCROLL_Y,
-                    ext_idx: 1,
-                    ..child
-                },
+                &[
+                    root,
+                    child,
+                    UiElement {
+                        layout_flags: TEXT_INPUT_LEAF | LAYOUT_SCROLL_Y,
+                        ext_idx: 1,
+                        ..child
+                    },
+                ],
             ),
             ViewError::Layout(LayoutError::UnsupportedLayoutFlags {
                 index: 2,
@@ -1429,6 +1462,77 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             1,
         ),
         ext("cursor hint past MAX_CURSOR", table, 1, &[cursor_past], 1),
+        virtual_list(
+            "virtual list with above_h past MAX_VIRTUAL_PX",
+            column,
+            &virtual_block([virtual_px_past, 0]),
+        ),
+        virtual_list(
+            "virtual list with below_h past MAX_VIRTUAL_PX",
+            column,
+            &virtual_block([0, virtual_px_past]),
+        ),
+        virtual_frame(
+            "virtual list on the root",
+            &[UiElement { ext_idx: 1, ..root }, child, child],
+            &virtual_block([0; 2]),
+            LayoutError::InvalidElementExt { index: 0 },
+        ),
+        refused_list("virtual list on a column that scrolls", LAYOUT_SCROLL_Y, 0),
+        refused_list("virtual list on a row", CONTAINER_ROW, 0),
+        refused_list("virtual list on a text that scrolls", LAYOUT_SCROLL_Y, 4),
+        refused_list("virtual list on a leaf", TEXT_INPUT_LEAF, 0),
+        refused_list(
+            "virtual list on a centered column",
+            ALIGN_CENTER << MAIN_ALIGN_SHIFT,
+            0,
+        ),
+        refused_list("virtual list with expand_h", LAYOUT_EXPAND_H, 0),
+        virtual_list(
+            "virtual list with a height",
+            UiElement {
+                height: 300,
+                ..column
+            },
+            &virtual_block([0; 2]),
+        ),
+        virtual_list(
+            "virtual list with max_h",
+            column,
+            &[EXT_SIZING | EXT_VIRTUAL_LIST, 0, 300 << 16, 0, 0, 0, 0],
+        ),
+        virtual_frame(
+            "virtual list with a height in thousandths",
+            &[
+                root,
+                child,
+                UiElement {
+                    layout_flags: LAYOUT_HEIGHT_PERMILLE,
+                    ..column
+                },
+            ],
+            &virtual_block([0; 2]),
+            LayoutError::UnsupportedLayoutFlags {
+                index: 2,
+                flags: LAYOUT_HEIGHT_PERMILLE,
+            },
+        ),
+        virtual_frame(
+            "virtual list with the virtual bit of the Host",
+            &[
+                root,
+                child,
+                UiElement {
+                    layout_flags: LAYOUT_HOST_VIRTUAL,
+                    ..column
+                },
+            ],
+            &virtual_block([0; 2]),
+            LayoutError::UnsupportedLayoutFlags {
+                index: 2,
+                flags: LAYOUT_HOST_VIRTUAL,
+            },
+        ),
     ]);
     rows
 }

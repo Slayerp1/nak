@@ -18,7 +18,8 @@ impl LayoutSolver {
     // around a long list cut by the window walks none of its rows
     // @INVARIANT A solve that measured moves the scroll of each container by how far its anchor moved inside the content,
     // from the scroll the anchor was chosen at, and one second place settles nested containers too, since an outer scroll
-    // moves the box of an inner container and its content together. A container stuck to the bottom keeps the bottom
+    // moves the box of an inner container and its content together. A container stuck to the bottom keeps the bottom, and
+    // so does the scroll container of a virtual list that seeks its end
     #[cold]
     #[inline(never)]
     pub(super) fn anchor_scroll_containers(
@@ -55,8 +56,7 @@ impl LayoutSolver {
             let record = self.frame.scroll_containers[at];
             let anchor = scrolls.find_anchor(record.id);
             let base = scrolls.find_offset(record.id)[VERTICAL];
-            let is_pinned = record.sticks_to_bottom && scrolls.is_stuck(record.id);
-            if anchor.id == 0 || base <= 0 || is_pinned {
+            if anchor.id == 0 || base <= 0 || self.keeps_end(&record, scrolls) {
                 continue;
             }
             let container = record.index as usize;

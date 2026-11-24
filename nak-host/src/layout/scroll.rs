@@ -4,11 +4,12 @@
 
 use super::{
     Anchor, CapturedFrame, ClipRect, FontMetrics, IdRefusal, LayoutError, LayoutSolver, MAX_PX,
-    PointerTarget, STICKY_BITS, ScrollContainer, StickyNode, WrapLine, align_wrap_line,
-    build_box_primitive, clamp_to_px, container_mode, is_baseline_row, is_fit_content_box,
-    is_overlay, measure_unwrapped_text, read_border_sides, read_size_bounds,
+    PointerTarget, STICKY_BITS, ScrollContainer, StickyNode, VirtualList, WrapLine,
+    align_wrap_line, build_box_primitive, clamp_to_px, container_mode, is_baseline_row,
+    is_fit_content_box, is_overlay, measure_unwrapped_text, read_border_sides, read_size_bounds,
 };
-use crate::scale::to_device_size;
+use crate::scale::{to_device_px, to_device_size};
+
 use crate::scroll::{
     HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX,
     SCROLLBAR_THUMB_PX, ScrollStates, ScrollThumb, Scrollbar, THUMB_EDGE_PX, THUMB_HOT_EDGE,
@@ -16,9 +17,10 @@ use crate::scroll::{
 };
 use nak_abi::{
     BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW,
-    DISABLED_ID, GpuPrimitive, LAYOUT_EXPAND_H, LAYOUT_HIDE_SCROLLBAR, LAYOUT_SCROLL_X,
-    LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
-    MAIN_ALIGN_MASK, PRIM_KIND_BOX, UiElement,
+    DISABLED_ID, EXT_VIRTUAL_LIST, GpuPrimitive, LAYOUT_EXPAND_H, LAYOUT_HIDE_SCROLLBAR,
+    LAYOUT_HOST_VIRTUAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM,
+    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, MAIN_ALIGN_MASK, PRIM_KIND_BOX, UiElement,
+    count_ext_words_before,
 };
 
 impl LayoutSolver {
@@ -30,6 +32,10 @@ impl LayoutSolver {
     /// The anchor the last place chose for each scroll container, by the position of its record.
     pub fn scroll_anchors(&self) -> &[Anchor] {
         &self.frame.scroll_anchors
+    }
+
+    pub fn virtual_lists(&self) -> &[VirtualList] {
+        &self.frame.virtual_lists
     }
 
     /// The record of the root when the root scrolls.
@@ -265,9 +271,39 @@ impl CapturedFrame {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_virtual_list(&mut self, parent_idx: u32, ext_idx: usize) {
+        let mask = self.ext_words[ext_idx - 1];
+        let block = ext_idx - 1 + count_ext_words_before(mask, EXT_VIRTUAL_LIST);
+        self.virtual_lists.push(VirtualList {
+            index: self.elements.len() as u32,
+            scroller: find_list_scroller(self.elements(), parent_idx),
+            above_h: self.ext_words[block],
+            below_h: self.ext_words[block + 1],
+            ..VirtualList::default()
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn assign_list_scrollers(&mut self) {
+        let elements: &[UiElement] = bytemuck::cast_slice(&self.elements);
+        for list in &mut self.virtual_lists {
+            let parent_idx = elements[list.index as usize].parent_idx;
+            list.scroller = find_list_scroller(elements, parent_idx);
+        }
+    }
+
     pub(super) fn find_scroll_record(&self, index: usize) -> Option<usize> {
         (self.scroll_containers)
             .binary_search_by_key(&(index as u32), |record| record.index)
+            .ok()
+    }
+
+    pub(super) fn find_virtual_list(&self, index: usize) -> Option<usize> {
+        (self.virtual_lists)
+            .binary_search_by_key(&(index as u32), |list| list.index)
             .ok()
     }
 
@@ -277,8 +313,11 @@ impl CapturedFrame {
     #[cold]
     #[inline(never)]
     pub(super) fn find_scroll_offset(&self, index: usize) -> [i32; 2] {
-        self.find_scroll_record(index)
-            .map_or([0; 2], |at| self.scroll_containers[at].offset)
+        if let Some(at) = self.find_scroll_record(index) {
+            return self.scroll_containers[at].offset;
+        }
+        self.find_virtual_list(index)
+            .map_or([0; 2], |at| [0, -self.virtual_lists[at].above_px])
     }
 }
 
@@ -323,6 +362,9 @@ impl LayoutSolver {
         let flags = elem.layout_flags;
         let bounds = read_size_bounds(&self.frame.ext_words, &elem);
         if (flags & SCROLL_BITS) == 0 {
+            if (flags & LAYOUT_HOST_VIRTUAL) != 0 {
+                return bounds.cut_height(self.measure_virtual_height(index, h));
+            }
             return bounds.cut_height(h);
         }
         let scrolls_y = (flags & LAYOUT_SCROLL_Y) != 0;
@@ -544,8 +586,9 @@ impl LayoutSolver {
     }
 
     // @INVARIANT Place runs at offsets inside the content, so a container whose content lost height draws its end in this
-    // frame and the hit test lands on what is drawn. A container stuck to the bottom with no glide on y takes the bottom of
-    // this solve, so the content of a new frame lands in view in the frame that brings it
+    // frame and the hit test lands on what is drawn. A container stuck to the bottom, and the scroll container of a virtual
+    // list that End or the thumb sent to its end, with no glide on y takes the bottom of this solve, so the content of a new
+    // frame lands in view in the frame that brings it
     #[cold]
     #[inline(never)]
     pub(super) fn take_scroll_offsets(&mut self, scrolls: &ScrollStates) {
@@ -557,12 +600,19 @@ impl LayoutSolver {
                 id: record.id,
                 axis: VERTICAL,
             };
-            if record.sticks_to_bottom && scrolls.is_stuck(record.id) && !scrolls.is_gliding(bar) {
+            if self.keeps_end(&record, scrolls) && !scrolls.is_gliding(bar) {
                 offset[VERTICAL] = max[VERTICAL];
             }
             self.frame.scroll_containers[at].offset =
                 [0, 1].map(|axis| offset[axis].clamp(0, max[axis]));
         }
+    }
+
+    pub(super) fn keeps_end(&self, record: &ScrollContainer, scrolls: &ScrollStates) -> bool {
+        (record.sticks_to_bottom && scrolls.is_stuck(record.id))
+            || (!self.frame.virtual_lists.is_empty()
+                && scrolls.seeks_end(record.id)
+                && (self.frame.virtual_lists.iter()).any(|list| list.scroller == record.index))
     }
 
     // @INVARIANT The border of a scroll container goes to the close of its subtree, as its paint gave it here, so the
@@ -853,6 +903,23 @@ impl LayoutSolver {
             at = parent;
         }
     }
+
+    fn measure_virtual_height(&mut self, index: usize, h: i64) -> i64 {
+        let Some(at) = self.frame.find_virtual_list(index) else {
+            return h;
+        };
+        let scale_permille = self.frame.find_block_scale(index);
+        let padding = self.frame.elements()[index].padding;
+        let pads = i64::from(padding[0]) + i64::from(padding[2]);
+        let list = &mut self.frame.virtual_lists[at];
+        let [above_px, below_px] = [list.above_h, list.below_h]
+            .map(|logical| i64::from(to_device_px(logical, scale_permille).min(MAX_PX as u32)));
+        list.above_px = above_px as i32;
+        list.rows_px = clamp_to_px(h - pads);
+        let used_child_h = i64::from(self.scratch[index].used_child_h);
+        self.scratch[index].used_child_h = clamp_to_px(used_child_h + above_px + below_px);
+        h + above_px + below_px
+    }
 }
 
 // A scroll container whose subtree the emit loop is inside, with its border as the paint of its element gave it
@@ -865,6 +932,14 @@ pub(super) struct OpenScroll {
     border_width  : u8,
     border_sides  : u8,
     corner_radius : u16,
+}
+
+fn find_list_scroller(elements: &[UiElement], parent_idx: u32) -> u32 {
+    let mut at = parent_idx;
+    while at != 0 && (elements[at as usize].layout_flags & LAYOUT_SCROLL_Y) == 0 {
+        at = elements[at as usize].parent_idx;
+    }
+    at
 }
 
 // A column and a row with no baseline give an `expand_h` child the height they have left

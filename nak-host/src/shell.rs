@@ -55,7 +55,7 @@ use nak_abi::{
     GpuPrimitive, POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE,
     POINTER_ACTION_UP, POINTER_KIND_MOUSE, PointerEvent, SUBPX_PER_UNIT,
 };
-use nak_ui::{Style, clicked_item, id, item_id};
+use nak_ui::{Style, id, item_id, item_index};
 use tab::{MAX_VIEWS, Tab};
 use ui::{
     ADDRESS_ID_NAME, BAR_RELOAD_ID_NAME, DEVTOOLS, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X,
@@ -2872,12 +2872,12 @@ impl Shell {
     }
 
     fn find_tab_index(&self, id_name: &str, clicked_id: u64) -> Option<usize> {
-        let serial = clicked_item(clicked_id, id_name)?;
+        let serial = item_index(clicked_id, id_name)?;
         self.tabs.iter().position(|tab| tab.serial == serial)
     }
 
     fn find_view_index(&self, id_name: &str, clicked_id: u64) -> Option<usize> {
-        let index = clicked_item(clicked_id, id_name)? as usize;
+        let index = item_index(clicked_id, id_name)? as usize;
         (index < self.get_tab().views.len()).then_some(index)
     }
 

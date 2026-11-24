@@ -26,7 +26,7 @@ use nak_abi::{
 };
 use nak_ui::{
     BUTTON_HEIGHT, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint,
-    Style, Theme, Tone, Variant, id, item_id, with_alpha,
+    Style, Theme, Tone, Variant, id, item_id, item_index, with_alpha,
 };
 
 const CENTER_MAIN: u32 = ALIGN_CENTER << MAIN_ALIGN_SHIFT;
@@ -105,6 +105,15 @@ const SIDEWAYS_ROW: u64 = id("sideways_row");
 const SIDEWAYS_CELL_ID_NAME: &str = "sideways_cell";
 const KEPT_PAGE: u64 = id("kept_page");
 const KEPT_ROW_ID_NAME: &str = "kept_row";
+const VIRTUAL_LIST: u64 = id("virtual_list");
+const VIRTUAL_ROW_ID_NAME: &str = "virtual_row";
+const VIRTUAL_HEAD: u64 = id("virtual_head");
+pub(crate) const VIRTUAL_BOX: u64 = id("virtual_box");
+pub(crate) const VIRTUAL_PAGE: u64 = id("virtual_page");
+const PAGE_LIST: u64 = id("page_list");
+const VIRTUAL_LIST_H: u16 = 300;
+const VIRTUAL_ROW_ESTIMATE: u32 = 40;
+const VIRTUAL_SETTLE_FRAMES: usize = 8;
 const FOCUS_AT_START: FocusedField = FocusedField {
     id: FIELD,
     caret: 0,
@@ -425,6 +434,19 @@ impl TestArena {
         let memory = self.as_bytes_mut();
         memory[start..header_end].copy_from_slice(&len.to_le_bytes());
         memory[header_end..header_end + bytes.len()].copy_from_slice(bytes);
+    }
+}
+
+pub(crate) struct HostFrame {
+    arena: TestArena,
+    elements: Vec<UiElement>,
+    frame_bytes_used: u32,
+}
+
+impl HostFrame {
+    pub(crate) fn capture(&mut self, solver: &mut LayoutSolver) -> Result<(), LayoutError> {
+        self.arena
+            .capture(solver, &self.elements, self.frame_bytes_used)
     }
 }
 
@@ -988,6 +1010,10 @@ pub(crate) fn capture_host_frame(
     solver: &mut LayoutSolver,
     write: impl FnOnce(&mut Ui<&mut LayoutSolver>),
 ) {
+    build_host_frame(write).capture(solver).unwrap();
+}
+
+pub(crate) fn build_host_frame(write: impl FnOnce(&mut Ui<&mut LayoutSolver>)) -> HostFrame {
     let mut arena = TestArena::new();
     let layout = arena.layout;
     let mut host = LayoutSolver::new();
@@ -1004,12 +1030,16 @@ pub(crate) fn capture_host_frame(
     }
     let elements: Vec<UiElement> = (host.elements().iter())
         .map(|elem| UiElement {
-            layout_flags: elem.layout_flags & !LAYOUT_HOST_SIZED,
+            layout_flags: elem.layout_flags & !(LAYOUT_HOST_SIZED | LAYOUT_HOST_VIRTUAL),
             text_offset: elem.text_offset + layout.heap_offset,
             ..*elem
         })
         .collect();
-    arena.capture(solver, &elements, frame_bytes_used).unwrap();
+    HostFrame {
+        arena,
+        elements,
+        frame_bytes_used,
+    }
 }
 
 fn write_cq_tour(ui: &mut Ui<&mut LayoutSolver>) {
@@ -1299,7 +1329,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     assert_eq!(
         arena.capture(&mut solver, &[root, plain, overlaid], frame_bytes_used),
         Ok(()),
-        "a record with every block, a line gap, lengths, a track and offsets at their bounds"
+        "a record with every block but the block of a virtual list, a line gap, lengths, a track and offsets at their bounds"
     );
     let viewport = ClipRect::from_viewport(0, 0, 800, 600);
     solver.solve(
@@ -1315,6 +1345,19 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     );
     let rect = solver.get_node_rect(2);
     assert_eq!([rect.x, rect.y, rect.w, rect.h], [-8000, MAX_PX, 120, 68]);
+    let mut longest = full.to_vec();
+    longest[0] |= EXT_VIRTUAL_LIST;
+    let height_word = 10;
+    longest[height_word] = 0;
+    longest.extend([MAX_VIRTUAL_PX; 2]);
+    assert_eq!(longest.len(), MAX_EXT_RECORD_WORDS);
+    arena.write_words(table, &longest);
+    arena.ext = [table, longest.len() as u32];
+    assert_eq!(
+        arena.capture(&mut solver, &[root, plain, overlaid], frame_bytes_used),
+        Ok(()),
+        "a record with every block, the block of a virtual list among them, at its longest"
+    );
     arena.ext = [0, 0];
     let aligned = UiElement {
         layout_flags: CONTAINER_WRAP_STACK
@@ -5641,6 +5684,33 @@ fn a_style_on_a_baked_offset_keeps_the_offset_and_the_paint_of_its_base() {
     assert_eq!(read_record(&solver, 2), spaced);
 }
 
+// Catches a virtual list whose record drops its window, writes it before the track of its base, drops the track of its
+// base, takes a window of (0, 0) for no window, or shares the record of another list.
+#[test]
+fn a_virtual_list_writes_its_window_after_the_track_of_its_base() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0, 0);
+    let base = ui.bake(Style::new().cq_track(100, 300).cq_name(2));
+    ui.container(Style::new(), |ui| {
+        ui.element(Style::new().virtual_list(40, 2000).id(id("alone")));
+        ui.element(base.virtual_list(400, 0).id(id("over_a_track")));
+        ui.element(Style::new().virtual_list(0, 0).id(id("first_empty")));
+        ui.element(Style::new().virtual_list(0, 0).id(id("second_empty")));
+    });
+    let track = 100 | 300 << 16;
+    let mask = CONTAINER_MODE_MASK | SCROLL_BITS | WATCH_MASK | LAYOUT_HOST_VIRTUAL;
+    let flags = CONTAINER_COL | WATCH_SCROLL << WATCH_SHIFT | LAYOUT_HOST_VIRTUAL;
+    assert_eq!(read_record(&solver, 1), [EXT_VIRTUAL_LIST, 40, 2000]);
+    assert_eq!(
+        read_record(&solver, 2),
+        [EXT_CQ_TRACK | EXT_VIRTUAL_LIST, track, 2, 400, 0]
+    );
+    assert_eq!(read_record(&solver, 3), [EXT_VIRTUAL_LIST, 0, 0]);
+    let elements = solver.elements();
+    assert_ne!(elements[3].ext_idx, elements[4].ext_idx);
+    assert!((1..5).all(|index| (elements[index].layout_flags & mask) == flags));
+}
+
 // Catches hover ids that start above the element under the pointer, come outermost first, take an element with no id, keep an id past the sixth or stay set with the pointer outside.
 #[test]
 fn the_hover_ids_are_the_id_under_the_pointer_and_its_nearest_five_ancestors_with_one() {
@@ -9484,7 +9554,7 @@ fn the_text_input_with_focus_is_the_anchor_of_its_list() {
         );
         let find_max = |record: &ScrollContainer| solver.calculate_max_scroll(record);
         let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
-        scrolls.keep_solved(records, anchors, find_max, false);
+        scrolls.keep_solved(records, anchors, solver.virtual_lists(), find_max, false);
     }
 }
 
@@ -9522,10 +9592,452 @@ fn a_kept_anchor_that_leaves_the_scrollport_is_chosen_again() {
     }
 }
 
+// Catches written rows placed at the top of the list, a list whose height leaves out its window, and a window of (0, 0)
+// that lays out a list other than the same list with no block.
+#[test]
+fn a_virtual_list_places_its_rows_below_the_rows_it_leaves_out_and_its_scroller_scrolls_over_all_of_them()
+ {
+    let mut solver = LayoutSolver::new();
+    let list = virtual_list([4000, 2000]);
+    capture_host_frame(&mut solver, |ui| {
+        write_virtual_list(ui, virtual_box(), list, 100..110, 40)
+    });
+    let scrolls = ScrollStates::with_offset(VIRTUAL_BOX, VERTICAL, 3950);
+    solve_scrolled(&mut solver, &scrolls, &mut []);
+    let record = find_record(&solver, VIRTUAL_BOX);
+    assert_eq!(
+        solver.calculate_scroll_content(&record)[VERTICAL],
+        4000 + 10 * 40 + 2000
+    );
+    assert_eq!(solver.calculate_max_scroll(&record)[VERTICAL], 6400 - 300);
+    let read_y = |id: u64| solver.get_node_rect(find_element(&solver, id)).y;
+    let first_y = read_y(item_id(VIRTUAL_ROW_ID_NAME, 100));
+    assert_eq!(first_y - read_y(VIRTUAL_LIST), 4000);
+    assert_eq!(first_y - read_y(VIRTUAL_BOX), 4000 - 3950);
+
+    let solve_rows = |list: Style<Ext>| {
+        let mut solver = LayoutSolver::new();
+        capture_host_frame(&mut solver, |ui| {
+            write_virtual_list(ui, virtual_box(), list, 0..10, 40)
+        });
+        let scrolls = ScrollStates::with_offset(VIRTUAL_BOX, VERTICAL, 60);
+        solve_scrolled(&mut solver, &scrolls, &mut []);
+        let content = solver.calculate_scroll_content(&find_record(&solver, VIRTUAL_BOX));
+        let rects: Vec<NodeRect> = (0..solver.elements().len())
+            .map(|index| solver.get_node_rect(index))
+            .collect();
+        (content, rects)
+    };
+    let plain = Style::new().w(400).col().watch_scroll();
+    let plain = plain.id(VIRTUAL_LIST).to_ext();
+    assert_eq!(solve_rows(virtual_list([0, 0])), solve_rows(plain));
+}
+
+// Catches a list under a header whose entry reads the view from the top of the page, or takes the box of the list for the
+// view.
+#[test]
+fn a_virtual_list_under_a_header_reads_the_view_of_the_page_from_its_own_top() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        ui.container(Style::new().col().scroll_y().id(VIRTUAL_PAGE), |ui| {
+            ui.element(Style::new().w(400).h(200));
+            ui.container(virtual_list([0, 4000]), |ui| {
+                for row in 0..20 {
+                    ui.element(virtual_row(row, 40));
+                }
+            });
+        });
+    });
+    let scrolls = ScrollStates::with_offset(VIRTUAL_PAGE, VERTICAL, 50);
+    solve_scrolled(&mut solver, &scrolls, &mut []);
+    let mut entries = Vec::new();
+    solver.build_watch_entries(&[], &mut entries);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.id == VIRTUAL_LIST)
+        .unwrap();
+    assert_eq!(entry.scroll_y, -150);
+    assert_eq!([entry.h, u32::from(entry.dev_inner_h)], [600, 600]);
+    assert_eq!([entry.content_h, entry.rendered_h], [800 + 4000, 800]);
+    assert_eq!(entry.anchor_id, item_id(VIRTUAL_ROW_ID_NAME, 0));
+    assert_eq!(entry.anchor_offset, 150);
+}
+
+// Catches a sticky bar before a virtual list that lets go of the top while the list scrolls under it, at Home and at End
+// included.
+#[test]
+fn a_sticky_bar_before_a_virtual_list_stays_at_the_top_at_every_scroll_of_the_page() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        write_paged_virtual_list(ui, virtual_list([4000, 2000]), 100..110, 40)
+    });
+    for offset in [0, 3000, 5850, i32::MAX] {
+        let scrolls = ScrollStates::with_offset(VIRTUAL_PAGE, VERTICAL, offset);
+        solve_scrolled(&mut solver, &scrolls, &mut []);
+        let head_y = solver.get_node_rect(find_element(&solver, VIRTUAL_HEAD)).y;
+        assert_eq!(head_y, 0, "{offset}");
+    }
+    let record = find_record(&solver, VIRTUAL_PAGE);
+    assert_eq!(record.offset[VERTICAL], 50 + 6400 - 600);
+}
+
+// Catches a new range whose estimate is off that moves the rows on screen, and a frame of the same range that moves the
+// scroll again.
+#[test]
+fn a_new_range_whose_estimate_is_short_keeps_its_rows_on_screen_with_one_correction() {
+    let mut solver = LayoutSolver::new();
+    let mut scrolls = ScrollStates::with_offset(VIRTUAL_BOX, VERTICAL, 4040);
+    let list = virtual_list([4000, 2000]);
+    capture_host_frame(&mut solver, |ui| {
+        write_virtual_list(ui, virtual_box(), list, 100..110, 40)
+    });
+    solve_and_keep(&mut solver, &mut scrolls, None);
+    let row = item_id(VIRTUAL_ROW_ID_NAME, 101);
+    let read_row_y = |solver: &LayoutSolver| solver.get_node_rect(find_element(solver, row)).y;
+    let on_screen = read_row_y(&solver);
+    let list = virtual_list([3500, 2000]);
+    for frame in 0..2 {
+        capture_host_frame(&mut solver, |ui| {
+            write_virtual_list(ui, virtual_box(), list, 95..110, 40)
+        });
+        solve_and_keep(&mut solver, &mut scrolls, None);
+        let offset = scrolls.find_offset(VIRTUAL_BOX)[VERTICAL];
+        assert_eq!(offset, 4040 - 300, "frame {frame}");
+        assert_eq!(read_row_y(&solver), on_screen, "frame {frame}");
+    }
+}
+
+// Catches rows taller than their estimate whose last row the wheel never reaches, since the scroller takes the end of the
+// written rows for the end of the list.
+#[test]
+fn rows_taller_than_their_estimate_reach_the_last_row_by_the_wheel() {
+    let mut solver = LayoutSolver::new();
+    let mut scrolls = ScrollStates::default();
+    let mut guest = VirtualGuest::new(1000, 60);
+    guest.write(&mut solver);
+    let bar = Scrollbar::vertical(VIRTUAL_BOX);
+    let mut has_reached_end = false;
+    for _ in 0..2000 {
+        settle_virtual_list(&mut solver, &mut scrolls, &mut guest);
+        if !scrolls.scroll_by(bar, -120) {
+            has_reached_end = true;
+            break;
+        }
+    }
+    assert!(has_reached_end);
+    assert_eq!(guest.range[1], 1000);
+    assert_eq!(find_last_row_gap(&solver, 1000), Some(0));
+}
+
+// Catches a window that overflows `i32` at a large scale, or a list past `MAX_PX`.
+#[test]
+fn a_window_at_its_bounds_at_a_scale_of_2500_permille_cuts_the_list_at_max_px() {
+    let mut solver = LayoutSolver::new();
+    solver.set_scale(2500);
+    let list = virtual_list([MAX_VIRTUAL_PX, MAX_VIRTUAL_PX]);
+    capture_host_frame(&mut solver, |ui| {
+        write_virtual_list(ui, virtual_box(), list, 0..10, 40)
+    });
+    let scrolls = ScrollStates::with_offset(VIRTUAL_BOX, VERTICAL, i32::MAX);
+    solve_scrolled(&mut solver, &scrolls, &mut []);
+    let record = find_record(&solver, VIRTUAL_BOX);
+    let box_h = solver.get_node_rect(find_element(&solver, VIRTUAL_BOX)).h;
+    assert_eq!(box_h, 750);
+    assert_eq!(
+        solver.get_node_rect(find_element(&solver, VIRTUAL_LIST)).h,
+        MAX_PX
+    );
+    assert_eq!(solver.calculate_scroll_content(&record)[VERTICAL], MAX_PX);
+    assert_eq!(record.offset[VERTICAL], MAX_PX - box_h);
+    let read_y = |id: u64| solver.get_node_rect(find_element(&solver, id)).y;
+    let first_y = read_y(item_id(VIRTUAL_ROW_ID_NAME, 0));
+    assert_eq!(first_y - read_y(VIRTUAL_LIST), MAX_PX);
+}
+
+// Catches a virtual block that Pass 0 lets through on a text, and a list that keeps the bit of the Host in the walk that
+// finds the first unsupported element, so a later element that fails blames the list.
+#[test]
+fn pass0_refuses_a_virtual_list_on_a_text_and_blames_the_element_after_a_list() {
+    let mut solver = LayoutSolver::new();
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let frame_end = layout.frame_arena_offset + layout.frame_arena_size;
+    let frame_bytes_used = (MAX_EXT_RECORD_WORDS * size_of::<u32>()) as u32;
+    let table = frame_end - frame_bytes_used;
+    arena.write_words(table, &[EXT_VIRTUAL_LIST, 0, 0]);
+    arena.ext = [table, 3];
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..Default::default()
+    };
+    let list = UiElement {
+        id: VIRTUAL_LIST,
+        parent_idx: 0,
+        ext_idx: 1,
+        ..Default::default()
+    };
+    let text = UiElement {
+        text_offset: layout.data_offset,
+        text_len: 4,
+        ..list
+    };
+    assert_eq!(
+        arena.capture(&mut solver, &[root, text], frame_bytes_used),
+        Err(LayoutError::InvalidElementExt { index: 1 })
+    );
+    let refused = UiElement {
+        parent_idx: 0,
+        layout_flags: LAYOUT_SHOW_ON_HOVER,
+        ..Default::default()
+    };
+    assert_eq!(
+        arena.capture(&mut solver, &[root, list, refused], frame_bytes_used),
+        Err(LayoutError::UnsupportedLayoutFlags {
+            index: 2,
+            flags: LAYOUT_SHOW_ON_HOVER
+        })
+    );
+}
+
+// Catches a host sink that marks no virtual list or reads its block otherwise than Pass 0, beside other scroll containers.
+#[test]
+fn a_page_of_the_host_lays_out_a_virtual_list_as_pass0_does() {
+    let write = |ui: &mut Ui<&mut LayoutSolver>| {
+        ui.container(Style::new().col().scroll_y(), |ui| {
+            ui.element(Style::new().w(100).h(100));
+            write_virtual_list(ui, virtual_box(), virtual_list([400, 800]), 10..20, 40);
+            ui.container(virtual_list([400, 800]).id(PAGE_LIST), |ui| {
+                for row in 30..40 {
+                    ui.element(virtual_row(row, 40));
+                }
+            });
+            ui.element(Style::new().w(100).h(2000));
+        });
+    };
+    let solve = |solver: &mut LayoutSolver| {
+        let scrolls = ScrollStates::with_offset(VIRTUAL_BOX, VERTICAL, 300);
+        let scrolls = scrolls.add_offset(0, VERTICAL, 700);
+        solve_scrolled(solver, &scrolls, &mut []);
+        let rects: Vec<NodeRect> = (0..solver.elements().len())
+            .map(|index| solver.get_node_rect(index))
+            .collect();
+        let records = solver.scroll_containers();
+        let contents: Vec<[i32; 2]> = (records.iter())
+            .map(|record| solver.calculate_scroll_content(record))
+            .collect();
+        (contents, rects)
+    };
+    let mut guest = LayoutSolver::new();
+    capture_host_frame(&mut guest, write);
+    let mut host = LayoutSolver::new();
+    write(&mut host.begin_host_frame(0, 0));
+    let (contents, rects) = solve(&mut host);
+    let heights: Vec<i32> = contents.iter().map(|content| content[VERTICAL]).collect();
+    assert_eq!(
+        heights,
+        [100 + 300 + 400 + 400 + 800 + 2000, 400 + 400 + 800]
+    );
+    assert_eq!((contents, rects), solve(&mut guest));
+}
+
+// Catches a virtual list that wakes its guest on a scroll inside its written rows, on a scroll toward an end of the list,
+// on a new range that brings no scroll, a second time for the same frame or with `WATCH_SIZE_AND_VISIBILITY`, and one that
+// sleeps through a resize, a scroll within half a view height of an end of its written rows or a jump of the thumb past
+// them.
+
+#[test]
+fn a_virtual_list_wakes_its_guest_near_an_end_of_its_written_rows_that_is_no_end_of_the_list() {
+    let mut solver = LayoutSolver::new();
+    let list = |window: [u32; 2]| {
+        let list = Style::new().expand_w().virtual_list(window[0], window[1]);
+        list.id(VIRTUAL_LIST)
+    };
+    let write = |solver: &mut LayoutSolver, list: Style<Ext>, rows: Range<u32>| {
+        let scroll_box = Style::new().expand_w().h(VIRTUAL_LIST_H).col().scroll_y();
+        capture_host_frame(solver, |ui| {
+            write_virtual_list(ui, scroll_box.id(VIRTUAL_BOX), list, rows, 40)
+        });
+    };
+    let solve_list_at =
+        |solver: &mut LayoutSolver, offset: i32, view_w: i32, sent: &[WatchEntry]| {
+            let viewport = ClipRect::from_viewport(0, 0, view_w, 600);
+            let scrolls = ScrollStates::with_offset(VIRTUAL_BOX, VERTICAL, offset);
+            let fonts = &mut DeterministicFonts::default();
+            solver.solve(viewport, &scrolls, -1, -1, 0, None, None, fonts, &mut []);
+            let mut entries = Vec::new();
+            let wakes = solver.build_watch_entries(sent, &mut entries);
+            (wakes, entries)
+        };
+    write(&mut solver, list([4000, 2000]), 100..130);
+    let (_, sent) = solve_list_at(&mut solver, 4300, 800, &[]);
+    for (offset, wakes) in [
+        (4400, false),
+        (4750, false),
+        (4760, true),
+        (4160, false),
+        (4140, true),
+    ] {
+        assert_eq!(
+            solve_list_at(&mut solver, offset, 800, &sent).0,
+            wakes,
+            "{offset}"
+        );
+    }
+    assert!(solve_list_at(&mut solver, 4400, 700, &sent).0, "a resize");
+    let (_, near) = solve_list_at(&mut solver, 4760, 800, &sent);
+    write(&mut solver, list([4000, 2000]), 100..130);
+    assert!(
+        !solve_list_at(&mut solver, 4760, 800, &near).0,
+        "the same frame again"
+    );
+    let (wakes, jumped) = solve_list_at(&mut solver, 1000, 800, &sent);
+    assert!(wakes, "a jump of the thumb");
+    assert_eq!(jumped[0].anchor_id, 0);
+    write(&mut solver, list([3900, 2000]), 99..130);
+    assert!(
+        !solve_list_at(&mut solver, 4400, 800, &sent).0,
+        "a new range with no scroll"
+    );
+    write(&mut solver, list([4000, 0]), 100..130);
+    let (_, sent) = solve_list_at(&mut solver, 4300, 800, &[]);
+    assert!(
+        !solve_list_at(&mut solver, 4900, 800, &sent).0,
+        "the end of the list"
+    );
+    write(
+        &mut solver,
+        list([4000, 2000]).watch_size_and_visibility(),
+        100..130,
+    );
+    let (_, sent) = solve_list_at(&mut solver, 4300, 800, &[]);
+    assert!(
+        !solve_list_at(&mut solver, 4760, 800, &sent).0,
+        "a watch of the size"
+    );
+}
+
+// Catches an `expand_h` child of a virtual list that takes the rows the list leaves out as free height.
+#[test]
+fn an_expand_h_child_of_a_virtual_list_takes_none_of_the_rows_it_leaves_out() {
+    let solve_rows = |window: [u32; 2]| {
+        let mut solver = LayoutSolver::new();
+        capture_host_frame(&mut solver, |ui| {
+            ui.container(Style::new().col(), |ui| {
+                ui.container(virtual_box(), |ui| {
+                    ui.container(virtual_list(window), |ui| {
+                        ui.element(Style::new().w(400).expand_h());
+                        for row in 0..5 {
+                            ui.element(virtual_row(row, 40));
+                        }
+                    });
+                });
+            });
+        });
+        solve_scrolled(&mut solver, &ScrollStates::default(), &mut []);
+        let list_y = solver.get_node_rect(find_element(&solver, VIRTUAL_LIST)).y;
+        let read_y = |row: u32| {
+            let index = find_element(&solver, item_id(VIRTUAL_ROW_ID_NAME, row));
+            solver.get_node_rect(index).y - list_y
+        };
+        (0..5).map(read_y).collect::<Vec<i32>>()
+    };
+    let windowed = solve_rows([4000, 2000]).into_iter().map(|y| y - 4000);
+    assert_eq!(windowed.collect::<Vec<i32>>(), solve_rows([0, 0]));
+}
+
+// Catches a virtual list as wide as its widest written row, so a new range with a wider row wakes the guest.
+#[test]
+fn a_new_range_with_a_wider_row_leaves_the_width_of_a_virtual_list() {
+    let mut solver = LayoutSolver::new();
+    let write = |solver: &mut LayoutSolver, row_w: u16| {
+        capture_host_frame(solver, |ui| {
+            ui.container(Style::new().col(), |ui| {
+                ui.container(virtual_box(), |ui| {
+                    ui.container(virtual_list([4000, 2000]), |ui| {
+                        for row in 100..130 {
+                            let id = item_id(VIRTUAL_ROW_ID_NAME, row);
+                            ui.element(Style::new().w(row_w).h(40).id(id));
+                        }
+                    });
+                });
+            });
+        });
+    };
+    let scrolls = ScrollStates::with_offset(VIRTUAL_BOX, VERTICAL, 4300);
+    write(&mut solver, 200);
+    solve_scrolled(&mut solver, &scrolls, &mut []);
+    let mut sent = Vec::new();
+    solver.build_watch_entries(&[], &mut sent);
+    write(&mut solver, 300);
+    solve_scrolled(&mut solver, &scrolls, &mut []);
+    assert!(!solver.build_watch_entries(&sent, &mut Vec::new()));
+}
+
 pub(crate) fn find_anchor(solver: &LayoutSolver, id: u64) -> Anchor {
     let records = solver.scroll_containers();
     let at = records.iter().position(|record| record.id == id).unwrap();
     solver.scroll_anchors()[at]
+}
+
+#[rustfmt::skip]
+pub(crate) struct VirtualGuest {
+    pub(crate) count : u32,
+    pub(crate) range : [u32; 2],
+    row_h            : u16,
+    is_in_page       : bool,
+    sent             : Vec<WatchEntry>,
+}
+
+impl VirtualGuest {
+    pub(crate) fn new(count: u32, row_h: u16) -> Self {
+        Self {
+            count,
+            range: calculate_virtual_rows(None, [0; 2], count),
+            row_h,
+            is_in_page: false,
+            sent: Vec::new(),
+        }
+    }
+
+    pub(crate) fn in_page(self) -> Self {
+        Self {
+            is_in_page: true,
+            ..self
+        }
+    }
+
+    pub(crate) fn write(&self, solver: &mut LayoutSolver) {
+        let [first, end] = self.range;
+        let window = [first, self.count - end].map(|rows| rows * VIRTUAL_ROW_ESTIMATE);
+        let list = virtual_list(window);
+        capture_host_frame(solver, |ui| {
+            if self.is_in_page {
+                write_paged_virtual_list(ui, list, first..end, self.row_h);
+            } else {
+                write_virtual_list(ui, virtual_box(), list, first..end, self.row_h);
+            }
+        });
+    }
+
+    pub(crate) fn follow(&mut self, solver: &mut LayoutSolver) -> bool {
+        let mut entries = Vec::new();
+        if !solver.build_watch_entries(&self.sent, &mut entries) {
+            return false;
+        }
+        let entry = entries.iter().find(|entry| entry.id == VIRTUAL_LIST);
+        self.range = calculate_virtual_rows(entry, self.range, self.count);
+        self.sent = entries;
+        self.write(solver);
+        true
+    }
+}
+
+pub(crate) fn find_last_row_gap(solver: &LayoutSolver, count: u32) -> Option<i32> {
+    let list = solver.get_node_rect(find_element(solver, VIRTUAL_LIST));
+    let last = item_id(VIRTUAL_ROW_ID_NAME, count - 1);
+    let index = (solver.elements().iter()).position(|elem| elem.id == last)?;
+    let row = solver.get_node_rect(index);
+    Some(list.y + list.h - (row.y + row.h))
 }
 
 fn find_record(solver: &LayoutSolver, id: u64) -> ScrollContainer {
@@ -9733,5 +10245,102 @@ fn solve_and_keep(
     );
     let find_max = |record: &ScrollContainer| solver.calculate_max_scroll(record);
     let (records, anchors) = (solver.scroll_containers(), solver.scroll_anchors());
-    scrolls.keep_solved(records, anchors, find_max, false);
+    scrolls.keep_solved(records, anchors, solver.virtual_lists(), find_max, false);
+}
+
+fn virtual_box() -> Style {
+    let scroll_box = Style::new().w(400).h(VIRTUAL_LIST_H).col().scroll_y();
+    scroll_box.id(VIRTUAL_BOX)
+}
+
+fn virtual_list(window: [u32; 2]) -> Style<Ext> {
+    Style::new()
+        .virtual_list(window[0], window[1])
+        .id(VIRTUAL_LIST)
+}
+
+fn virtual_row(row: u32, row_h: u16) -> Style {
+    Style::new()
+        .w(400)
+        .h(row_h)
+        .id(item_id(VIRTUAL_ROW_ID_NAME, row))
+}
+
+fn write_virtual_list(
+    ui: &mut Ui<&mut LayoutSolver>,
+    scroll_box: Style,
+    list: Style<Ext>,
+    rows: Range<u32>,
+    row_h: u16,
+) {
+    ui.container(Style::new().col(), |ui| {
+        ui.container(scroll_box, |ui| {
+            ui.container(list, |ui| {
+                for row in rows {
+                    ui.element(virtual_row(row, row_h));
+                }
+            });
+        });
+    });
+}
+
+fn write_paged_virtual_list(
+    ui: &mut Ui<&mut LayoutSolver>,
+    list: Style<Ext>,
+    rows: Range<u32>,
+    row_h: u16,
+) {
+    ui.container(Style::new().col().scroll_y().id(VIRTUAL_PAGE), |ui| {
+        ui.container(Style::new().col(), |ui| {
+            ui.element(Style::new().w(400).h(50).sticky_y().id(VIRTUAL_HEAD));
+            ui.container(list, |ui| {
+                for row in rows {
+                    ui.element(virtual_row(row, row_h));
+                }
+            });
+        });
+    });
+}
+
+fn calculate_virtual_rows(
+    entry: Option<&WatchEntry>,
+    [first, end]: [u32; 2],
+    count: u32,
+) -> [u32; 2] {
+    let Some(entry) = entry else {
+        let rows = (2 * u32::from(VIRTUAL_LIST_H)).div_ceil(VIRTUAL_ROW_ESTIMATE);
+        return [0, rows.min(count)];
+    };
+    let written = end.saturating_sub(first);
+    let row_h = (entry.rendered_h.checked_div(written)).map_or(VIRTUAL_ROW_ESTIMATE, |h| h.max(1));
+    let anchor = item_index(entry.anchor_id, VIRTUAL_ROW_ID_NAME).filter(|&row| row < count);
+    let (anchor, anchor_offset) = match anchor {
+        Some(row) => (row, i64::from(entry.anchor_offset)),
+        None => {
+            let scroll_y = entry.scroll_y.max(0) as u32;
+            let row = (scroll_y / VIRTUAL_ROW_ESTIMATE).min(count - 1);
+            let top = i64::from(row * VIRTUAL_ROW_ESTIMATE);
+            (row, top - i64::from(scroll_y))
+        }
+    };
+    let h = i64::from(entry.h);
+    let above = (h + anchor_offset).max(0) as u32;
+    let below = (2 * h - anchor_offset).max(h) as u32;
+    let first = anchor.saturating_sub(above.div_ceil(row_h));
+    let end = anchor.saturating_add(below.div_ceil(row_h).max(1));
+    [first, end.min(count)]
+}
+
+fn settle_virtual_list(
+    solver: &mut LayoutSolver,
+    scrolls: &mut ScrollStates,
+    guest: &mut VirtualGuest,
+) {
+    for _ in 0..VIRTUAL_SETTLE_FRAMES {
+        solve_and_keep(solver, scrolls, None);
+        if !guest.follow(solver) {
+            return;
+        }
+    }
+    panic!("the guest of the virtual list settles");
 }

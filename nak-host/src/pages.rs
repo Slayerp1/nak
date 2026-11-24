@@ -9,7 +9,7 @@ use crate::scale::ZOOM_STEPS;
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, SettingsAction, SettingsState};
 use nak_abi::{DISABLED_ID, ICON_MINUS, ICON_PLUS, RELEASE_DATE};
-use nak_ui::{Ext, Style, Tone, Ui, Variant, child_id, clicked_item, icon_text, id, item_id};
+use nak_ui::{Ext, Style, Tone, Ui, Variant, child_id, icon_text, id, item_id, item_index};
 
 pub const ABOUT_SCHEME: &str = "about:";
 const HOME_ADDRESS: &str = "about:home";
@@ -706,7 +706,7 @@ fn write_zoom_steps(ui: &mut Ui<&mut LayoutSolver>, id_name: &str, current: u16)
 }
 
 fn find_zoom_step_item(id: u64, id_name: &str) -> Option<u16> {
-    let zoom_pct = u16::try_from(clicked_item(id, id_name)?).ok()?;
+    let zoom_pct = u16::try_from(item_index(id, id_name)?).ok()?;
     ZOOM_STEPS.contains(&zoom_pct).then_some(zoom_pct)
 }
 

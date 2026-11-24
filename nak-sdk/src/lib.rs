@@ -73,7 +73,7 @@ pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, CHECKBOX_SIZE,
     CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, Response,
     Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInputBuffer, TextSource, Theme, Tone, Variant,
-    blend_opaque, child_id, clicked_item, icon_text, id, item_id, premultiply, with_alpha,
+    blend_opaque, child_id, icon_text, id, item_id, item_index, premultiply, with_alpha,
 };
 
 #[doc(hidden)]

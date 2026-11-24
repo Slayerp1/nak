@@ -101,6 +101,11 @@ const SHOWCASE_NEW_MESSAGE: u64 = id("new_message");
 const SHOWCASE_LOAD_OLDER: u64 = id("load_older");
 const SHOWCASE_CHAT: u64 = id("chat");
 const SHOWCASE_CHAT_MESSAGES: usize = 12;
+const SHOWCASE_VIRTUAL_BOX: u64 = id("virtual_box");
+const SHOWCASE_VIRTUAL_LIST: u64 = id("virtual_list");
+const SHOWCASE_VIRTUAL_ROW_ID_NAME: &str = "row";
+const SHOWCASE_WHEEL_NOTCHES: usize = 40;
+const SHOWCASE_SETTLE_DRAWS: usize = 6;
 
 // Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
 #[test]
@@ -1750,7 +1755,7 @@ fn a_showcase_resize_moves_the_fluid_card_with_no_guest_code() {
 // Catches a scroll container of the showcase that loses its id or its scroll on its axis, a card that grows past its `max_h`
 // with the list inside it, and a chat whose new messages land below its box.
 #[test]
-fn the_showcase_scroll_section_holds_seven_containers_that_each_scroll() {
+fn the_showcase_scroll_section_holds_eight_containers_that_each_scroll() {
     let files = GuestFiles::write("scroll_section", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
@@ -1767,7 +1772,13 @@ fn the_showcase_scroll_section_holds_seven_containers_that_each_scroll() {
             .find(|record| record.id == id(name))
             .unwrap_or_else(|| panic!("the showcase has the scroll container {name}"))
     };
-    for name in ["card_list", "outer_list", "inner_list", "chat"] {
+    for name in [
+        "card_list",
+        "virtual_box",
+        "outer_list",
+        "inner_list",
+        "chat",
+    ] {
         let record = find_record(name);
         assert!(solver.calculate_max_scroll(record)[1] > 0, "{name} scrolls");
     }
@@ -1784,6 +1795,40 @@ fn the_showcase_scroll_section_holds_seven_containers_that_each_scroll() {
     let card_list = find_record("card_list").index as usize;
     let card = solver.elements()[card_list].parent_idx as usize;
     assert_eq!(solver.get_node_rect(card).h, 320);
+}
+
+// Catches a list of the showcase that shows empty space while the wheel scrolls it from its middle, and a jump of its thumb
+// whose rows take more than two guest frames to come.
+#[test]
+fn the_showcase_list_of_100000_rows_keeps_its_view_full_under_the_wheel_and_after_a_jump() {
+    let files = GuestFiles::write("virtual_rows", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, item_id("section", 7));
+    buffers.draw(&mut shell);
+    let bar = Scrollbar::vertical(SHOWCASE_VIRTUAL_BOX);
+    let jump = |shell: &mut Shell, buffers: &mut FrameBuffers, quarters: i32| {
+        let max = shell.get_view(0).calculate_max_scroll(bar);
+        assert!(max > 0);
+        let view = shell.get_view_mut(0);
+        assert!(view.input.scrolls.scroll_to(bar, max / 4 * quarters));
+        let mut guest_frames = 0;
+        for _ in 0..SHOWCASE_SETTLE_DRAWS {
+            guest_frames += usize::from(buffers.draw_and_detect_render(shell));
+            if is_virtual_list_full(shell.get_view(0)) {
+                return guest_frames;
+            }
+        }
+        panic!("the rows of the list come after a jump to {quarters} quarters");
+    };
+    jump(&mut shell, &mut buffers, 2);
+    for notch in 0..SHOWCASE_WHEEL_NOTCHES {
+        assert!(shell.get_view_mut(0).scroll_by(bar, -120));
+        buffers.draw(&mut shell);
+        assert!(is_virtual_list_full(shell.get_view(0)), "notch {notch}");
+    }
+    assert!(jump(&mut shell, &mut buffers, 3) <= 2);
 }
 
 // Catches messages of the chat whose ids count from the top, so the anchor follows another message when older messages
@@ -7191,6 +7236,25 @@ fn read_shown_input(view: &View) -> ShownInput {
         scancodes: [read_hex(words[3]), read_hex(words[4])],
         buttons: read_hex(words[6]) as u8,
     }
+}
+
+fn is_virtual_list_full(view: &View) -> bool {
+    let solver = view.get_solver();
+    let list = find_view_element(view, SHOWCASE_VIRTUAL_LIST);
+    let rows: Vec<NodeRect> = (solver.elements().iter().enumerate())
+        .filter(|(_, elem)| {
+            elem.parent_idx as usize == list
+                && item_index(elem.id, SHOWCASE_VIRTUAL_ROW_ID_NAME).is_some()
+        })
+        .map(|(index, _)| solver.get_node_rect(index))
+        .collect();
+    let scroll_box = find_view_element(view, SHOWCASE_VIRTUAL_BOX);
+    let rect = solver.get_node_rect(scroll_box);
+    let border = i32::from(solver.elements()[scroll_box].border_width);
+    let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+        return false;
+    };
+    first.y <= rect.y + border && last.y + last.h >= rect.y + rect.h - border
 }
 
 fn find_view_element(view: &View, id: u64) -> usize {

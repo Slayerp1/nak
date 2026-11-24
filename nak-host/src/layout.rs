@@ -32,20 +32,20 @@ use nak_abi::{
     EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET,
     EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
     EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
-    EXT_PAINT_TEXT_COLOR, EXT_SIZING, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
-    FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
+    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ITALIC, FONT_MONO,
+    FONT_PX_MASK, FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
     FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
     ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE,
-    LAYOUT_HOST_SIZED, LAYOUT_NO_SELECT, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
+    LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
     LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
     LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
     MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL,
-    MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_WATCH_ENTRIES,
-    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
-    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK,
-    ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_FLAG_VISIBLE, WATCH_MASK,
-    WATCH_SCROLL, WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
-    is_forbidden_metadata_char,
+    MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_VIRTUAL_PX,
+    MAX_WATCH_ENTRIES, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
+    PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON,
+    ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
+    WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WatchEntry, count_ext_record_words,
+    count_ext_words_before, is_forbidden_metadata_char,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
 use scroll::OpenScroll;
@@ -65,7 +65,7 @@ const FONT_DECORATION_BITS: u16 = FONT_UNDERLINE | FONT_STRIKETHROUGH;
 const BASELINE_CROSS: u32 = ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
 // The bits of `layout_flags` this Host does not lay out yet, and the bits of the Host
 const UNSUPPORTED_LAYOUT_BITS: u32 =
-    LAYOUT_HEIGHT_PERMILLE | LAYOUT_SHOW_ON_HOVER | LAYOUT_RESERVED_BITS | LAYOUT_HOST_SIZED;
+    LAYOUT_HEIGHT_PERMILLE | LAYOUT_SHOW_ON_HOVER | LAYOUT_HOST_VIRTUAL | LAYOUT_HOST_SIZED;
 // The bits of `dir_and_level` this Host refuses, the high bit of the direction for `DIR_RTL` and `DIR_AUTO` and the
 // reserved bits
 const UNSUPPORTED_DIR_AND_LEVEL_BITS: u8 = DIR_RTL | DIR_AND_LEVEL_RESERVED_BITS;
@@ -122,6 +122,7 @@ const EXT_COMPONENTS: u32 = EXT_HOVER_PAINT
     | EXT_CQ_LERP
     | EXT_OFFSET
     | EXT_CQ_TRACK
+    | EXT_VIRTUAL_LIST
     | EXT_DRAG_CAPTURE
     | EXT_CURSOR_MASK
     | EXT_BORDER_SIDES_MASK;
@@ -179,6 +180,10 @@ const _: () = assert!(
 const _: () = assert!(
     size_of::<MinWidthNode>() == 8,
     "a row in deficit reads the two minimum widths of an element in 8 bytes"
+);
+const _: () = assert!(
+    size_of::<ScrollContainer>() == 32,
+    "the place loop and every input read the record of a scroll container in 32 bytes"
 );
 
 /// Signed integer clip rectangle in device pixels (min inclusive, max exclusive).
@@ -605,6 +610,20 @@ pub struct ScrollContainer {
     pub sticks_to_bottom : bool,
 }
 
+/// A column with an `EXT_VIRTUAL_LIST` block, with the element index of its nearest ancestor that scrolls on y, or 0 when
+/// only the root is above it, and the two words of its block in logical pixels. `above_px` and `rows_px` are the device
+/// pixels of `above_h` and of the written rows in the last measure.
+#[rustfmt::skip]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VirtualList {
+    pub index    : u32,
+    pub scroller : u32,
+    pub above_h  : u32,
+    pub below_h  : u32,
+    pub above_px : i32,
+    pub rows_px  : i32,
+}
+
 /// What the pointer takes in a solve, a bar or else the element it hovers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PointerTarget {
@@ -726,6 +745,7 @@ pub struct CapturedFrame {
     watched            : Vec<u32>,
     scroll_containers  : Vec<ScrollContainer>,
     scroll_anchors     : Vec<Anchor>,
+    virtual_lists      : Vec<VirtualList>,
     stickies           : Vec<StickyNode>,
     title              : String,
     frame_bytes_used   : u32,
@@ -858,6 +878,7 @@ impl CapturedFrame {
         self.watched.clear();
         self.scroll_containers.clear();
         self.scroll_anchors.clear();
+        self.virtual_lists.clear();
         self.stickies.clear();
         self.title.clear();
         self.frame_bytes_used = 0;
@@ -887,6 +908,7 @@ impl CapturedFrame {
         self.cq_nodes.clear();
         self.scroll_containers.clear();
         self.scroll_anchors.clear();
+        self.virtual_lists.clear();
         self.stickies.clear();
         self.holds_cq_lengths = false;
         self.awaits_cq_nodes = false;
@@ -934,6 +956,7 @@ impl CapturedFrame {
             text_inputs: &mut self.text_inputs,
             scroll_containers: &mut self.scroll_containers,
             stickies: &mut self.stickies,
+            virtual_lists: &mut self.virtual_lists,
             readable_tail,
             has_invalid_text: false,
             awaits_cq_nodes: false,
@@ -985,6 +1008,9 @@ impl CapturedFrame {
                     self.check_scroll_ids()?;
                     let count = self.scroll_containers.len();
                     self.scroll_anchors.resize(count, Anchor::default());
+                }
+                if !self.virtual_lists.is_empty() {
+                    self.assign_list_scrollers();
                 }
                 self.aligns_baselines = u32::from(largest[CROSS_ALIGN_BYTE]) == ALIGN_BASELINE;
             }
@@ -1117,15 +1143,21 @@ impl CapturedFrame {
         })
     }
 
-    // Pass 0 sets `LAYOUT_HOST_SIZED` on an element whose record holds a sizing block and fails a guest that wrote the
-    // bit there, so on such an element the bit is the Host's
+    // Pass 0 sets `LAYOUT_HOST_SIZED` on an element whose record holds a sizing block and `LAYOUT_HOST_VIRTUAL` on one
+    // whose record holds a virtual block, and fails a guest that wrote either bit there, so on such an element the bit is
+    // the Host's
     fn restore_guest_element(&self, elem: &UiElement) -> UiElement {
-        let is_sized = elem.ext_idx != 0
-            && read_valid_ext_mask(&self.ext_words, elem.ext_idx as usize)
-                .is_some_and(|mask| (mask & EXT_SIZING) != 0);
+        let mask = if elem.ext_idx == 0 {
+            0
+        } else {
+            read_valid_ext_mask(&self.ext_words, elem.ext_idx as usize).unwrap_or(0)
+        };
         let mut written = *elem;
-        if is_sized {
+        if (mask & EXT_SIZING) != 0 {
             written.layout_flags &= !LAYOUT_HOST_SIZED;
+        }
+        if (mask & EXT_VIRTUAL_LIST) != 0 {
+            written.layout_flags &= !LAYOUT_HOST_VIRTUAL;
         }
         written
     }
@@ -2460,8 +2492,11 @@ impl LayoutSolver {
     // floor of the conversion and a position and a scroll rounded up, so the scroll and the height reach the content at the
     // end of the page
     fn build_watch_entry(&self, index: usize, placed: PlaceKey) -> WatchEntry {
-        let scale_permille = self.frame.scale_permille();
         let elem = &self.frame.elements()[index];
+        if (elem.layout_flags & LAYOUT_HOST_VIRTUAL) != 0 {
+            return self.build_list_watch_entry(index, elem, placed);
+        }
+        let scale_permille = self.frame.scale_permille();
         let node = &self.scratch[index];
         let [pad_top, pad_right, pad_bottom, pad_left] = elem.padding.map(i32::from);
         let inner = [node.inner_w, node.inner_h].map(|size| i64::from(size.max(0)));
@@ -2508,19 +2543,85 @@ impl LayoutSolver {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn build_list_watch_entry(
+        &self,
+        index: usize,
+        elem: &UiElement,
+        placed: PlaceKey,
+    ) -> WatchEntry {
+        let scale_permille = self.frame.scale_permille();
+        let node = &self.scratch[index];
+        let [pad_top, _, _, pad_left] = elem.padding.map(i32::from);
+        let Some(at) = self.frame.find_virtual_list(index) else {
+            return WatchEntry::default();
+        };
+        let list = self.frame.virtual_lists[at];
+        let [scroll_y, view_h, port_top] = self.calculate_list_view(&list);
+        let to_offset = |device_px: i64| clamp_to_i32(to_logical_offset(device_px, scale_permille));
+        let to_size = |device_px: i64| to_logical_size(device_px.max(0), scale_permille);
+        let logical_w = to_size(node.inner_w.into()) as u32;
+        let logical_h = to_size(view_h);
+        let content_h =
+            logical_h + to_logical_offset(i64::from(node.inner_h) - view_h, scale_permille);
+        let anchor = (self.frame.find_scroll_record(list.scroller as usize))
+            .map(|scroller| self.frame.scroll_anchors[scroller])
+            .filter(|anchor| anchor.id != 0 && self.lies_inside(anchor.index as usize, index))
+            .unwrap_or_default();
+        let anchor_offset = if anchor.id == 0 {
+            0
+        } else {
+            to_offset(i64::from(self.scratch[anchor.index as usize].y) - port_top)
+        };
+        WatchEntry {
+            id: elem.id,
+            anchor_id: anchor.id,
+            anchor_offset,
+            x: to_offset((node.x + pad_left - placed.view_rect.min_x).into()),
+            y: to_offset((node.y + pad_top - placed.view_rect.min_y).into()),
+            w: logical_w,
+            h: logical_h as u32,
+            content_w: logical_w,
+            content_h: content_h.max(0) as u32,
+            scroll_x: 0,
+            scroll_y: to_offset(scroll_y),
+            dev_inner_w: clamp_to_u16(node.inner_w),
+            dev_inner_h: clamp_to_u16(clamp_to_px(view_h)),
+            flags: calculate_watch_flags(node.clip_rect),
+            rendered_h: to_size(list.rows_px.into()) as u32,
+        }
+    }
+
+    fn calculate_list_view(&self, list: &VirtualList) -> [i64; 3] {
+        let [_, port_top, _, port_bottom] = self.calculate_scrollport(list.scroller as usize);
+        let index = list.index as usize;
+        let pad_top = self.frame.elements()[index].padding[0];
+        let inner_top = i64::from(self.scratch[index].y) + i64::from(pad_top);
+        let [port_top, port_bottom] = [port_top, port_bottom].map(i64::from);
+        [
+            port_top - inner_top,
+            (port_bottom - port_top).max(0),
+            port_top,
+        ]
+    }
+
+    fn lies_inside(&self, index: usize, ancestor: usize) -> bool {
+        let elements = self.frame.elements();
+        if index <= ancestor || index >= elements.len() {
+            return false;
+        }
+        let mut at = elements[index].parent_idx as usize;
+        while at > ancestor {
+            at = elements[at].parent_idx as usize;
+        }
+        at == ancestor
+    }
+
     fn is_waking_change(&self, index: usize, entry: &WatchEntry, sent: &[WatchEntry]) -> bool {
         let Some(last) = sent.iter().find(|last| last.id == entry.id) else {
             return true;
         };
-        let watch = (self.frame.elements()[index].layout_flags & WATCH_MASK) >> WATCH_SHIFT;
-        if watch == WATCH_SCROLL {
-            let unmoved = |entry: &WatchEntry| WatchEntry {
-                x: 0,
-                y: 0,
-                ..*entry
-            };
-            return unmoved(entry) != unmoved(last);
-        }
         let read_box = |entry: &WatchEntry| {
             let visible = entry.flags & WATCH_FLAG_VISIBLE;
             [
@@ -2531,7 +2632,33 @@ impl LayoutSolver {
                 visible,
             ]
         };
-        read_box(entry) != read_box(last)
+        if read_box(entry) != read_box(last) {
+            return true;
+        }
+        let elem = &self.frame.elements()[index];
+        if ((elem.layout_flags & WATCH_MASK) >> WATCH_SHIFT) != WATCH_SCROLL {
+            return false;
+        }
+        let unmoved = |entry: &WatchEntry| WatchEntry {
+            x: 0,
+            y: 0,
+            ..*entry
+        };
+        if unmoved(entry) == unmoved(last) {
+            return false;
+        }
+        (elem.layout_flags & LAYOUT_HOST_VIRTUAL) == 0 || self.nears_unwritten_rows(index)
+    }
+
+    fn nears_unwritten_rows(&self, index: usize) -> bool {
+        let Some(at) = self.frame.find_virtual_list(index) else {
+            return false;
+        };
+        let list = self.frame.virtual_lists[at];
+        let [top, h, _] = self.calculate_list_view(&list);
+        let [above_h, rows_h] = [list.above_px, list.rows_px].map(i64::from);
+        (list.above_h > 0 && top - h / 2 < above_h)
+            || (list.below_h > 0 && top + h + h / 2 > above_h + rows_h)
     }
 
     // @PERF Stays out of line, so `solve` carries only the decisions. Pass 2 and Pass 3 are two functions because LLVM follows at most 100 uses of `self` to prove that a store into a `Vec` changes no field of `self`. As one function they passed that count and reloaded the pointers and the lengths of `scratch` and `intrinsic` after their stores, and the drag row of the dashboard was 3 % slower
@@ -2818,7 +2945,7 @@ impl LayoutSolver {
             };
             // @PERF One test sends a box with bounds and a scroll container out of line, so the loop tests no more than it
             // did before the scroll. One test more at the top of this loop made the solve of the dashboard 3 % slower
-            if (flags & (LAYOUT_HOST_SIZED | SCROLL_BITS)) != 0 {
+            if (flags & (LAYOUT_HOST_SIZED | SCROLL_BITS | LAYOUT_HOST_VIRTUAL)) != 0 {
                 h = self.measure_bounded_height::<ALIGNS_BASELINES, HAS_CQ>(
                     i,
                     h,
@@ -3716,13 +3843,13 @@ impl LayoutSolver {
             // carries no scroll state from one element to the next. The flow children follow the offset and an overlay child
             // keeps its place. A start below `-2 * MAX_PX` stops there, so containers nested deep with huge content and scrolled to their
             // ends stay inside `i32`
-            if (flags & (MAIN_ALIGN_MASK | SCROLL_BITS)) != 0 {
+            if (flags & (MAIN_ALIGN_MASK | SCROLL_BITS | LAYOUT_HOST_VIRTUAL)) != 0 {
                 if mode == CONTAINER_ROW && self.scratch[i].remaining_expand_w_count == 0 {
                     start_x += calculate_main_lead(flags, self.scratch[i].remaining_free_w.max(0));
                 } else if mode == CONTAINER_COL && self.scratch[i].remaining_expand_h_count == 0 {
                     start_y += calculate_main_lead(flags, self.scratch[i].remaining_free_h);
                 }
-                if (flags & SCROLL_BITS) != 0 {
+                if (flags & (SCROLL_BITS | LAYOUT_HOST_VIRTUAL)) != 0 {
                     let offset = self.frame.find_scroll_offset(i);
                     start_x = (start_x - offset[0]).max(-2 * MAX_PX);
                     start_y = (start_y - offset[1]).max(-2 * MAX_PX);
@@ -4621,8 +4748,19 @@ impl LayoutSolver {
 impl ElementSink for &mut LayoutSolver {
     fn write_element(&mut self, mut element: UiElement) -> bool {
         let ext_idx = element.ext_idx as usize;
-        if ext_idx != 0 && (self.frame.ext_words[ext_idx - 1] & EXT_SIZING) != 0 {
-            element.layout_flags |= LAYOUT_HOST_SIZED;
+        let mask = if ext_idx == 0 {
+            0
+        } else {
+            self.frame.ext_words[ext_idx - 1]
+        };
+        if (mask & (EXT_SIZING | EXT_VIRTUAL_LIST)) != 0 {
+            if (mask & EXT_SIZING) != 0 {
+                element.layout_flags |= LAYOUT_HOST_SIZED;
+            }
+            if (mask & EXT_VIRTUAL_LIST) != 0 {
+                element.layout_flags |= LAYOUT_HOST_VIRTUAL;
+                self.frame.record_virtual_list(element.parent_idx, ext_idx);
+            }
         }
         if (element.layout_flags & (SCROLL_BITS | STICKY_BITS)) != 0 {
             self.frame
@@ -5050,6 +5188,7 @@ struct Pass0Visitor<'a> {
     text_inputs       : &'a mut Vec<TextInput>,
     scroll_containers : &'a mut Vec<ScrollContainer>,
     stickies          : &'a mut Vec<StickyNode>,
+    virtual_lists     : &'a mut Vec<VirtualList>,
     readable_tail     : u32,
     has_invalid_text  : bool,
     awaits_cq_nodes   : bool,
@@ -5099,9 +5238,9 @@ impl ElementVisitor for Pass0Visitor<'_> {
                 cold_path();
                 return Err(LayoutError::InvalidElementExt { index });
             }
-            // @PERF A record with a lengths block or a cursor hint marks the frame inside the branch of the sizing block, so
-            // a record with paints only passes one test here, as it did before the lengths
-            if (mask & (EXT_SIZING | EXT_CQ_LERP | EXT_CURSOR_MASK)) != 0 {
+            // @PERF A record with a lengths block, a cursor hint or a virtual block is checked inside the branch of the sizing
+            // block, so a record with paints only passes one test here, as it did before the lengths
+            if (mask & (EXT_SIZING | EXT_CQ_LERP | EXT_CURSOR_MASK | EXT_VIRTUAL_LIST)) != 0 {
                 if (mask & EXT_SIZING) != 0 {
                     // @SECURITY The bit the Host sets here would hide the same bit of the guest from the walk that finds
                     // the first unsupported element, so the guest bit fails the element now
@@ -5113,6 +5252,9 @@ impl ElementVisitor for Pass0Visitor<'_> {
                 }
                 self.awaits_cq_nodes |= (mask & EXT_CQ_LERP) != 0;
                 self.has_cursor_hints |= (mask & EXT_CURSOR_MASK) != 0;
+                if (mask & EXT_VIRTUAL_LIST) != 0 {
+                    self.capture_virtual_list(index, elem, mask)?;
+                }
             }
         }
 
@@ -5159,6 +5301,47 @@ impl ElementVisitor for Pass0Visitor<'_> {
 }
 
 impl Pass0Visitor<'_> {
+    #[cold]
+    #[inline(never)]
+    fn capture_virtual_list(
+        &mut self,
+        index: usize,
+        elem: &mut UiElement,
+        mask: u32,
+    ) -> Result<(), LayoutError> {
+        let flags = elem.layout_flags;
+        if (flags & LAYOUT_HOST_VIRTUAL) != 0 {
+            let written = UiElement {
+                layout_flags: flags & !LAYOUT_HOST_SIZED,
+                ..*elem
+            };
+            return Err(LayoutError::from_unsupported_element(index, &written));
+        }
+        let record = elem.ext_idx as usize - 1;
+        let sets_height = elem.height != 0
+            || (flags & (LAYOUT_EXPAND_H | LAYOUT_HEIGHT_PERMILLE)) != 0
+            || ((mask & EXT_SIZING) != 0
+                && self.ext_words[record + count_ext_words_before(mask, EXT_SIZING) + 1] != 0);
+        let refused_bits = SCROLL_BITS | LEAF_KIND_MASK | MAIN_ALIGN_MASK;
+        if index == 0
+            || (flags & CONTAINER_MODE_MASK) != CONTAINER_COL
+            || (flags & refused_bits) != 0
+            || elem.text_len > 0
+            || sets_height
+        {
+            return Err(LayoutError::InvalidElementExt { index });
+        }
+        elem.layout_flags |= LAYOUT_HOST_VIRTUAL;
+        let block = record + count_ext_words_before(mask, EXT_VIRTUAL_LIST);
+        self.virtual_lists.push(VirtualList {
+            index: index as u32,
+            above_h: self.ext_words[block],
+            below_h: self.ext_words[block + 1],
+            ..VirtualList::default()
+        });
+        Ok(())
+    }
+
     // Returns the length of the text a leaf keeps, or `None` for a scroll container or a sticky element, whose text the loop
     // copies
     // @INVARIANT A leaf has no children to scroll and a text input scrolls its text by itself, so a leaf with a scroll fails
@@ -5177,10 +5360,10 @@ impl Pass0Visitor<'_> {
         offset: u32,
         len: u32,
     ) -> Result<Option<u32>, LayoutError> {
-        // The error names the flags the guest wrote, without the bit Pass 0 set for a sizing block
+        // The error names the flags the guest wrote, without the bits Pass 0 set for a sizing block and a virtual block
         let refusal = LayoutError::UnsupportedLayoutFlags {
             index,
-            flags: flags & !LAYOUT_HOST_SIZED,
+            flags: flags & !(LAYOUT_HOST_SIZED | LAYOUT_HOST_VIRTUAL),
         };
         if (flags & STICKY_BITS) != 0 {
             if (flags & (OVERLAY | ANCHOR_CENTER_INLINE | ANCHOR_CENTER_BLOCK)) != 0 {
@@ -5421,6 +5604,12 @@ fn has_valid_layout_blocks(record: &[u32]) -> bool {
         let block = count_ext_words_before(mask, EXT_CQ_TRACK);
         let bounds = record[block];
         if (bounds & 0xFFFF) >= (bounds >> 16) || (record[block + 1] >> 8) != 0 {
+            return false;
+        }
+    }
+    if (mask & EXT_VIRTUAL_LIST) != 0 {
+        let block = count_ext_words_before(mask, EXT_VIRTUAL_LIST);
+        if record[block] > MAX_VIRTUAL_PX || record[block + 1] > MAX_VIRTUAL_PX {
             return false;
         }
     }

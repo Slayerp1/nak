@@ -15,8 +15,10 @@
 //! A container scrolls vertically only with `Style::scroll_y` and horizontally only with `Style::scroll_x`, the root
 //! included, and a container cuts off what reaches past its box on an axis it does not scroll (text inputs scroll on
 //! their own). `Style::stick_to_bottom` scrolls vertically and keeps the container at the bottom of its content while
-//! the content grows, until a user scroll up. `Style::sticky_y` and `Style::sticky_x` keep an element in the flow and
-//! hold it at the edge of the nearest container that scrolls on that axis while its parent is in view.
+//! the content grows, until a user scroll up. `Style::virtual_list` makes a column inside a scroll container
+//! `above_h + rows + below_h` tall, with `above_h` and `below_h` the estimated height of the rows it leaves out at each end,
+//! so a long list writes only the rows near the view. `Style::sticky_y` and `Style::sticky_x` keep an element in the flow
+//! and hold it at the edge of the nearest container that scrolls on that axis while its parent is in view.
 //!
 //! # Styles
 //!
@@ -72,8 +74,9 @@ use nak_abi::{
     EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_OFFSET, EXT_OFFSET_BLOCK_WORDS,
     EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
     EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
-    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, FONT_BOLD, FONT_ITALIC, FONT_MONO,
-    FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED,
+    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_VIRTUAL_LIST,
+    EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
+    FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED,
     FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CHECK, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES,
     ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_RESIZE_CORNER,
     ICON_RESIZE_X, ICON_RESIZE_Y, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, LAYOUT_EXPAND_H,
@@ -344,7 +347,8 @@ impl<S: ElementSink> Ui<S> {
             (ext.min_w | ext.max_w | ext.min_h | ext.max_h | ext.line_gap_plus_one) != 0
                 || (ext.cq_track | ext.cq_lengths[3] | ext.offset_mask) != 0
                 || (ext.cursor | ext.border_sides) != 0
-                || ext.drag_capture;
+                || ext.drag_capture
+                || ext.has_virtual_list;
         let ext_idx = if base_ext_idx == 0 && !has_more_than_paints {
             let hover = ext.hover.unwrap_or(Paint::NONE);
             let active = ext.active.unwrap_or(Paint::NONE);
@@ -832,10 +836,10 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    /// The `idx` of the `item_id(name, idx)` clicked in this frame, read with `clicked_item`.
+    /// The `idx` of the `item_id(name, idx)` clicked in this frame, read with `item_index`.
     #[inline]
     pub fn clicked_item(&self, name: &str) -> Option<u32> {
-        clicked_item(self.clicked_id, name)
+        item_index(self.clicked_id, name)
     }
 
     /// The elements written so far in this frame.
@@ -1859,6 +1863,33 @@ impl Style {
         self.to_ext().cq_track(floor, ceil)
     }
 
+    /// Makes the element a column that fills the width of its parent and holds only the rows near the view, with
+    /// `WATCH_SCROLL`, so a list of 100,000 rows writes about three view heights of them. A narrower list sets `max_w`.
+    /// `above_h` is the estimated height of the rows above the first written row and `below_h` of the rows below the last
+    /// one, in logical pixels, each 0 where that end of the list is written. The view is the scrollport of the nearest
+    /// ancestor that scrolls on y. The Host makes the column `above_h + rows + below_h` tall and places the written rows
+    /// `above_h` below its top, so the thumb, End and the keys of that ancestor see every row. It runs `render()` only when
+    /// the view comes within half a view height of an end of the written rows that is no end of the list. A list in a box
+    /// sits in a `col().h(300).scroll_y()`, and a list in the page sits in a root that scrolls.
+    ///
+    /// The `WatchEntry` of the list reads as the entry of a list that scrolls itself, with `h` the height of the view and
+    /// `scroll_y` the top of the view below the top of the list. The guest writes its rows around the row of its
+    /// `anchor_id`, read with `item_index`, from `(h + anchor_offset).max(0)` of height above it down to
+    /// `(2 * h - anchor_offset).max(h)` below its top. It counts the rows that fill a height by
+    /// `(rendered_h / rows_written).max(1)` of its last frame, and by its estimate only before its first entry. With an
+    /// `anchor_id` of 0 or of no row it starts at the row its estimate puts at `scroll_y.max(0)`, at most the last row. It
+    /// ends the range at the count of rows, and counts by its estimate when its last frame wrote no row. `above_h` is the
+    /// first written row times the estimate of a row and its gap, and `below_h` the rows after the last written one times
+    /// the same, so the first row gives 0 above and the last row 0 below. The Host keeps the anchor in place when an
+    /// estimate is off.
+    ///
+    /// A guest frame fails with `InvalidElementExt` when the block sits on the root, on an element that scrolls, is a leaf
+    /// or has text, or on a main alignment other than start. It fails the same way with a height the guest sets, as `h`,
+    /// `expand_h` or `max_h`, and with a word past `1 << 29` pixels.
+    pub const fn virtual_list(self, above_h: u32, below_h: u32) -> Style<Ext> {
+        self.to_ext().virtual_list(above_h, below_h)
+    }
+
     /// Names the track of the element with `name` for `cq_of`, and 0 is no name. An element with no `cq_track` takes no name.
     pub const fn cq_name(self, name: u8) -> Style<Ext> {
         self.to_ext().cq_name(name)
@@ -1981,6 +2012,8 @@ impl Style {
                 cursor: CURSOR_AUTO,
                 drag_capture: false,
                 border_sides: 0,
+                has_virtual_list: false,
+                virtual_list: [0; 2],
             },
         }
     }
@@ -2075,6 +2108,14 @@ impl Style<Ext> {
     pub const fn cq_track(mut self, floor: u16, ceil: u16) -> Self {
         self.ext.cq_track = floor as u32 | (ceil as u32) << 16;
         self
+    }
+
+    /// Like the `virtual_list` of `Style` above, on a style that already carries a record.
+    pub const fn virtual_list(self, above_h: u32, below_h: u32) -> Self {
+        let mut style = self.col().expand_w().watch_scroll();
+        style.ext.has_virtual_list = true;
+        style.ext.virtual_list = [above_h, below_h];
+        style
     }
 
     /// Like the `cq_name` of `Style` above, on a style that already carries a record.
@@ -2241,7 +2282,7 @@ pub enum Cursor {
 
 /// Optional extra properties attached to a `Style`, such as hover and pressed `Paint` states,
 /// min and max size bounds, line gap, offsets of overlays and sticky elements, cursor hints, drag capture, border sides,
-/// and `cq_*` lengths.
+/// `cq_*` lengths and the window of a virtual list.
 /// When layered on an existing `Style`, `None` or `0` keeps the base value while an empty `Paint`
 /// clears the hover or pressed override.
 #[rustfmt::skip]
@@ -2263,6 +2304,8 @@ pub struct Ext {
     cursor            : u8,
     drag_capture      : bool,
     border_sides      : u8,
+    has_virtual_list  : bool,
+    virtual_list      : [u32; 2],
 }
 
 /// The fields of an element that one state replaces, and a field it does not name stays as the `Style` has it.
@@ -2469,11 +2512,12 @@ pub const fn item_id(name: &str, idx: u32) -> u64 {
     ((calculate_item_tag(name) as u64) << 32) | idx as u64
 }
 
-/// The `idx` of `item_id(name, idx)` when `clicked_id` is that id, and `None` for any other id, 0 and `DISABLED_ID` included.
+/// The `idx` of `item_id(name, idx)` when `id` is that id, and `None` for any other id, 0 and `DISABLED_ID` included. It reads
+/// the item of a `clicked_id` and the row of the `anchor_id` a virtual list keeps in place.
 #[inline]
-pub const fn clicked_item(clicked_id: u64, name: &str) -> Option<u32> {
-    if (clicked_id >> 32) as u32 == calculate_item_tag(name) {
-        Some(clicked_id as u32)
+pub const fn item_index(id: u64, name: &str) -> Option<u32> {
+    if (id >> 32) as u32 == calculate_item_tag(name) {
+        Some(id as u32)
     } else {
         None
     }
@@ -2552,12 +2596,15 @@ pub const fn icon_text(icon: char) -> &'static str {
 
 /// The `ext_idx` of the record of `table` equal to `record` among the records in its first `MAX_EXT_DEDUP_WORDS`
 /// words, or 0 when they hold none. The table holds whole records, so the scan steps from one mask word to the next.
-/// A record with `EXT_OFFSET` moves one overlay or holds one sticky element, so it gets 0 with no scan and is written again
-/// for every such element.
+/// A record with `EXT_OFFSET` moves one overlay or holds one sticky element, and a record with `EXT_VIRTUAL_LIST` holds a
+/// window that changes in every frame that moves it, so each gets 0 with no scan and is written again for every element.
 // @PERF Compares word by word, because the equality of two slices of u32 can become a memcmp call on rv32im
 #[inline(always)]
 pub fn find_ext_idx(table: &[u32], record: &[u32]) -> u32 {
-    if record.first().is_some_and(|&mask| (mask & EXT_OFFSET) != 0) {
+    if record
+        .first()
+        .is_some_and(|&mask| (mask & (EXT_OFFSET | EXT_VIRTUAL_LIST)) != 0)
+    {
         return 0;
     }
     let table = table.get(..MAX_EXT_DEDUP_WORDS).unwrap_or(table);
@@ -2697,6 +2744,21 @@ fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord 
         };
         len += EXT_CQ_TRACK_BLOCK_WORDS;
     }
+    let window = if ext.has_virtual_list {
+        Some(ext.virtual_list)
+    } else if (base_mask & EXT_VIRTUAL_LIST) != 0 {
+        Some([
+            read_base(EXT_VIRTUAL_LIST, 0),
+            read_base(EXT_VIRTUAL_LIST, 1),
+        ])
+    } else {
+        None
+    };
+    if let Some(window) = window {
+        words[0] |= EXT_VIRTUAL_LIST;
+        words[len..len + EXT_VIRTUAL_LIST_BLOCK_WORDS].copy_from_slice(&window);
+        len += EXT_VIRTUAL_LIST_BLOCK_WORDS;
+    }
     let cursor = if ext.cursor != 0 {
         u32::from(ext.cursor) << EXT_CURSOR_SHIFT
     } else {
@@ -2820,16 +2882,16 @@ mod tests {
     const LIST: &str = "col_0";
     const OTHER_LIST: &str = "col_1";
 
-    // Catches a clicked_item that reads an index out of an item of another list, a plain id, 0 or DISABLED_ID
+    // Catches an item_index that reads an index out of an item of another list, a plain id, 0 or DISABLED_ID
     #[test]
-    fn clicked_item_reads_back_the_index_of_its_own_list_only() {
+    fn item_index_reads_back_only_the_index_of_an_item_of_its_list() {
         for idx in [0, 1, u32::MAX] {
-            assert_eq!(clicked_item(item_id(LIST, idx), LIST), Some(idx));
-            assert_eq!(clicked_item(item_id(OTHER_LIST, idx), LIST), None);
+            assert_eq!(item_index(item_id(LIST, idx), LIST), Some(idx));
+            assert_eq!(item_index(item_id(OTHER_LIST, idx), LIST), None);
         }
         let others = [0, DISABLED_ID, id(LIST), child_id(item_id(LIST, 0), 1)];
-        for clicked_id in others {
-            assert_eq!(clicked_item(clicked_id, LIST), None);
+        for other in others {
+            assert_eq!(item_index(other, LIST), None);
         }
     }
 

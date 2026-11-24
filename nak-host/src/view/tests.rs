@@ -11,7 +11,8 @@ use crate::fetch::LoadPayload;
 use crate::fetch::tests::{build_header, parse_link, serve_reply};
 use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
 use crate::layout::tests::{
-    SCROLLED_LIST, TestArena, build_list_frame, capture_host_frame, find_anchor, find_element,
+    SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_PAGE, VirtualGuest, build_list_frame,
+    capture_host_frame, find_anchor, find_element, find_last_row_gap,
 };
 use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
 use crate::pages::HostPage;
@@ -42,6 +43,9 @@ const LIST_BUTTON: u64 = nak_ui::id("list_button");
 const BAR_BUTTON: u64 = nak_ui::id("bar_button");
 const SECTION_BUTTON_ID_NAME: &str = "section_button";
 const LIST_SCROLL_BAR: Scrollbar = Scrollbar::vertical(SCROLLED_LIST);
+const VIRTUAL_BAR: Scrollbar = Scrollbar::vertical(VIRTUAL_BOX);
+const VIRTUAL_PAGE_BAR: Scrollbar = Scrollbar::vertical(VIRTUAL_PAGE);
+const VIRTUAL_SETTLE_STEPS: usize = 256;
 const STUCK_LIST_FLAGS: u32 = LAYOUT_SCROLL_Y | LAYOUT_STICK_TO_BOTTOM;
 const ANCHORED_PAGE: u64 = nak_ui::id("anchored_page");
 const PAGE_SCROLL_BAR: Scrollbar = Scrollbar::vertical(ANCHORED_PAGE);
@@ -1642,6 +1646,73 @@ fn the_guest_takes_the_wheel_only_where_no_container_around_the_pointer_scrolls(
     assert!(still.passes_wheel_to_guest(over_page[0], over_page[1], VERTICAL));
 }
 
+// Catches End, a smooth End or a thumb dragged to the end of a virtual list that stops short of its last row when the rows
+// are taller than their estimate, for a list in a box and for a list under a sticky bar in the page.
+#[test]
+fn end_and_a_thumb_dragged_to_the_end_land_on_the_last_row_of_a_virtual_list() {
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    type MoveToEnd = fn(&mut View, Scrollbar) -> bool;
+    let moves: [(&str, MoveToEnd); 3] = [
+        ("End", |view, bar| view.scroll_page_to(bar, i32::MAX, false)),
+        ("a smooth End", |view, bar| {
+            view.scroll_page_to(bar, i32::MAX, true)
+        }),
+        ("the thumb", |view, bar| {
+            view.drag_scroll_thumb(bar, 0, i32::MAX / 4)
+        }),
+    ];
+    for (layout, bar, is_in_page) in [
+        ("box", VIRTUAL_BAR, false),
+        ("page", VIRTUAL_PAGE_BAR, true),
+    ] {
+        for (name, move_to_end) in moves {
+            let guest = VirtualGuest::new(1000, 60);
+            let guest = if is_in_page { guest.in_page() } else { guest };
+            let (mut view, mut guest) = open_virtual_list(guest, rect);
+            assert!(move_to_end(&mut view, bar), "{name} in a {layout}");
+            settle_virtual_view(&mut view, &mut guest, rect);
+            assert_eq!(guest.range[1], guest.count, "{name} in a {layout}");
+            let gap = find_last_row_gap(view.get_solver(), guest.count);
+            assert_eq!(gap, Some(0), "{name} in a {layout}");
+            let offset = view.input.scrolls.find_offset(bar.id)[VERTICAL];
+            let max = view.calculate_max_scroll(bar);
+            assert_eq!(offset, max, "{name} in a {layout}");
+        }
+    }
+}
+
+// Catches a virtual list that keeps seeking its end after it landed, so rows added below pull the scroll down, a wheel move
+// before the landing that leaves it seeking its end, and a scroll container with no virtual list that keeps seeking it.
+#[test]
+fn a_virtual_list_stops_seeking_its_end_once_it_lands_or_the_wheel_moves_it() {
+    let rect = ClipRect::from_viewport(0, 0, 800, 600);
+    let (mut view, mut guest) = open_virtual_list(VirtualGuest::new(1000, 60), rect);
+    assert!(view.scroll_page_to(VIRTUAL_BAR, i32::MAX, false));
+    assert!(view.input.scrolls.seeks_end(VIRTUAL_BOX));
+    assert!(view.scroll_target_by_wheel(VIRTUAL_BAR, 120, false));
+    assert!(!view.input.scrolls.seeks_end(VIRTUAL_BOX));
+    assert!(view.scroll_page_to(VIRTUAL_BAR, i32::MAX, false));
+    settle_virtual_view(&mut view, &mut guest, rect);
+    assert!(!view.input.scrolls.seeks_end(VIRTUAL_BOX));
+    let landed = view.input.scrolls.find_offset(VIRTUAL_BOX)[VERTICAL];
+    guest.count += 100;
+    guest.write(&mut view.solver);
+    view.has_unsolved_frame = true;
+    solve_list_view(&mut view, rect);
+    assert_eq!(
+        view.input.scrolls.find_offset(VIRTUAL_BOX)[VERTICAL],
+        landed
+    );
+    let mut view = View::from_page(HostPage::Home);
+    let plain = build_list_frame(SCROLLED_ROWS, true, 0, LAYOUT_SCROLL_Y);
+    capture_list_frame(&mut view, &plain);
+    solve_list_view(&mut view, rect);
+    assert!(view.scroll_page_to(LIST_SCROLL_BAR, i32::MAX, false));
+    assert!(view.input.scrolls.seeks_end(SCROLLED_LIST));
+    solve_list_view(&mut view, rect);
+    assert!(!view.input.scrolls.seeks_end(SCROLLED_LIST));
+}
+
 // Catches a kept solve that draws a list at the offset it had before a scroll of the list.
 #[test]
 fn every_kept_solve_of_a_scrolled_list_matches_a_full_solve() {
@@ -1871,6 +1942,27 @@ fn write_sticky_sections(view: &mut View) {
 fn solve_list_view(view: &mut View, view_rect: ClipRect) {
     let fonts = &mut HostFonts::with_empty_system();
     view.solve(view_rect, -1, -1, fonts, &mut []);
+}
+
+fn open_virtual_list(mut guest: VirtualGuest, view_rect: ClipRect) -> (View, VirtualGuest) {
+    let mut view = View::from_page(HostPage::Home);
+    guest.write(&mut view.solver);
+    view.has_unsolved_frame = true;
+    settle_virtual_view(&mut view, &mut guest, view_rect);
+    (view, guest)
+}
+
+fn settle_virtual_view(view: &mut View, guest: &mut VirtualGuest, view_rect: ClipRect) {
+    for _ in 0..VIRTUAL_SETTLE_STEPS {
+        view.step_glides(Duration::from_millis(16));
+        solve_list_view(view, view_rect);
+        let has_written = guest.follow(&mut view.solver);
+        view.has_unsolved_frame |= has_written;
+        if !has_written && !view.has_glide() {
+            return;
+        }
+    }
+    panic!("the virtual list settles");
 }
 
 fn read_list_scroll(view: &View) -> i32 {

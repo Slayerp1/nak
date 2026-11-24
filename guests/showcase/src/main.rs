@@ -3,8 +3,8 @@
 
 use nak_sdk::{
     Frame, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
-    ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, clicked_item,
-    find_watch, id, item_id, nak_main,
+    ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, WatchEntry, find_watch,
+    id, item_id, item_index, nak_main,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -220,6 +220,13 @@ const CHAT_CARD_W: u16 = 300;
 const CHAT_ID_NAME: &str = "chat";
 const OLDER_CHAT_ID_NAME: &str = "chat_older";
 const OLDER_MESSAGES_STEP: u32 = 10;
+const VIRTUAL_BOX: u64 = id("virtual_box");
+const VIRTUAL_LIST: u64 = id("virtual_list");
+const VIRTUAL_ROW_ID_NAME: &str = "row";
+const VIRTUAL_ROWS: u32 = 100_000;
+const VIRTUAL_CARD_W: u16 = 260;
+const VIRTUAL_LIST_H: u16 = 300;
+const VIRTUAL_ROW_ESTIMATE: u32 = 40;
 
 static PICTURE: [u32; PICTURE_PIXELS] = paint_picture();
 // @PERF The App starts all zeros and takes its first values in the first frame, because one other value puts the whole App
@@ -244,6 +251,7 @@ struct App {
     sample_styles       : [bool; SAMPLE_STYLES.len()],
     chat_messages       : u32,
     older_messages      : u32,
+    virtual_rows        : [u32; 2],
 }
 
 #[cold]
@@ -259,6 +267,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     }
     let tick = (frame.timestamp_us / ANIMATION_STEP_US) as u32;
     apply_click(app, frame.clicked_id, tick);
+    app.virtual_rows = calculate_virtual_rows(find_watch(frame, VIRTUAL_LIST), app.virtual_rows);
     let section = app.section;
     let root = Style::new().col().scroll_y().bg(ui.theme.bg);
     let root = if is_shown(section, CANVAS_SECTION) {
@@ -306,7 +315,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
             }
             if is_shown(section, SCROLL_SECTION) {
                 write_section(ui, SCROLL_SECTION, |ui| {
-                    write_scroll(ui, app.chat_messages, app.older_messages);
+                    write_scroll(ui, app);
                 });
             }
         });
@@ -339,12 +348,12 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
         NEW_MESSAGE => app.chat_messages += 1,
         LOAD_OLDER => app.older_messages += OLDER_MESSAGES_STEP,
         _ => {
-            if let Some(section) = clicked_item(clicked_id, SECTION_ID_NAME)
+            if let Some(section) = item_index(clicked_id, SECTION_ID_NAME)
                 && section < SECTION_LABELS.len() as u32
             {
                 app.section = section;
             }
-            if let Some(index) = clicked_item(clicked_id, SAMPLE_STYLE_ID_NAME)
+            if let Some(index) = item_index(clicked_id, SAMPLE_STYLE_ID_NAME)
                 && let Some(on) = app.sample_styles.get_mut(index as usize)
             {
                 *on = !*on;
@@ -696,7 +705,7 @@ fn write_fluid(ui: &mut Ui) {
     });
 }
 
-fn write_scroll(ui: &mut Ui, chat_messages: u32, older_messages: u32) {
+fn write_scroll(ui: &mut Ui, app: &App) {
     let theme = ui.theme;
     let title = Style::new().font_size(SCROLL_TITLE_PX).bold();
     let row = Style::new().pad(SCROLL_ROW_PAD);
@@ -716,13 +725,29 @@ fn write_scroll(ui: &mut Ui, chat_messages: u32, older_messages: u32) {
                 }
             });
         });
+        ui.container(card.w(VIRTUAL_CARD_W), |ui| {
+            ui.text(title, "100,000 rows");
+            let [first, end] = app.virtual_rows;
+            let above_h = first * VIRTUAL_ROW_ESTIMATE;
+            let below_h = (VIRTUAL_ROWS - end) * VIRTUAL_ROW_ESTIMATE;
+            let scroll_box = Style::new().col().expand_w().h(VIRTUAL_LIST_H).scroll_y();
+            let scroll_box = scroll_box.bg(theme.bg).border(theme.border, 1);
+            ui.container(scroll_box.id(VIRTUAL_BOX), |ui| {
+                let list = Style::new().virtual_list(above_h, below_h);
+                ui.container(list.id(VIRTUAL_LIST), |ui| {
+                    for number in first..end {
+                        write_virtual_row(ui, row, number);
+                    }
+                });
+            });
+        });
         let card = card.h(SCROLL_CARD_H);
         write_nested_lists(ui, card, title, row);
         ui.container(card.w(CHAT_CARD_W), |ui| {
             ui.text(title, "Chat");
             let message = row.wrap().expand_w();
             ui.container(pane.expand_w().stick_to_bottom().id(CHAT), |ui| {
-                for number in (1..=older_messages).rev() {
+                for number in (1..=app.older_messages).rev() {
                     let index = number as usize;
                     let text = (
                         SENDERS[index % SENDERS.len()],
@@ -731,7 +756,7 @@ fn write_scroll(ui: &mut Ui, chat_messages: u32, older_messages: u32) {
                     );
                     ui.text(message.id(item_id(OLDER_CHAT_ID_NAME, number)), text);
                 }
-                for number in 0..chat_messages {
+                for number in 0..app.chat_messages {
                     let index = number as usize;
                     let text = (
                         SENDERS[index % SENDERS.len()],
@@ -748,6 +773,45 @@ fn write_scroll(ui: &mut Ui, chat_messages: u32, older_messages: u32) {
         });
         write_sideways_scrolls(ui, title, row);
     });
+}
+
+fn write_virtual_row(ui: &mut Ui, row: Style, number: u32) {
+    let note = Style::new().text_color(ui.theme.text_muted);
+    let row = row
+        .col()
+        .expand_w()
+        .id(item_id(VIRTUAL_ROW_ID_NAME, number));
+    ui.container(row, |ui| {
+        ui.text(Style::new().bold(), ("Row ", number + 1));
+        for line in 1..=number % 3 {
+            ui.text(note, MESSAGES[((number + line) as usize) % MESSAGES.len()]);
+        }
+    });
+}
+
+fn calculate_virtual_rows(entry: Option<&WatchEntry>, [first, end]: [u32; 2]) -> [u32; 2] {
+    let Some(entry) = entry else {
+        let rows = (2 * u32::from(VIRTUAL_LIST_H)).div_ceil(VIRTUAL_ROW_ESTIMATE);
+        return [0, rows.min(VIRTUAL_ROWS)];
+    };
+    let written = end.saturating_sub(first);
+    let row_h = (entry.rendered_h.checked_div(written)).map_or(VIRTUAL_ROW_ESTIMATE, |h| h.max(1));
+    let anchor = item_index(entry.anchor_id, VIRTUAL_ROW_ID_NAME).filter(|&row| row < VIRTUAL_ROWS);
+    let (anchor, anchor_offset) = match anchor {
+        Some(row) => (row, i64::from(entry.anchor_offset)),
+        None => {
+            let scroll_y = entry.scroll_y.max(0) as u32;
+            let row = (scroll_y / VIRTUAL_ROW_ESTIMATE).min(VIRTUAL_ROWS - 1);
+            let top = i64::from(row * VIRTUAL_ROW_ESTIMATE);
+            (row, top - i64::from(scroll_y))
+        }
+    };
+    let h = i64::from(entry.h);
+    let above = (h + anchor_offset).max(0) as u32;
+    let below = (2 * h - anchor_offset).max(h) as u32;
+    let first = anchor.saturating_sub(above.div_ceil(row_h));
+    let end = anchor.saturating_add(below.div_ceil(row_h).max(1));
+    [first, end.min(VIRTUAL_ROWS)]
 }
 
 fn write_nested_lists(ui: &mut Ui, card: Style, title: Style, row: Style) {
@@ -902,6 +966,7 @@ nak_main!(
         sample_styles: [false; SAMPLE_STYLES.len()],
         chat_messages: 0,
         older_messages: 0,
+        virtual_rows: [0; 2],
     },
     title = "Showcase"
 );

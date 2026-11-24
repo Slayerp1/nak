@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::layout::{Anchor, ScrollContainer};
+use crate::layout::{Anchor, ScrollContainer, VirtualList};
 use crate::scale::{rescale_device_px, to_device_size};
 use nak_abi::{DEFAULT_SCALE_PERMILLE, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y};
 
@@ -197,6 +197,12 @@ impl ScrollStates {
         self.by_id.get(&id).is_none_or(|state| state.is_stuck)
     }
 
+    /// Whether the vertical scroll of the container `id` keeps to its end until the virtual lists inside it write their last
+    /// rows, as it does after End or a thumb dragged to the end.
+    pub fn seeks_end(&self, id: u64) -> bool {
+        self.by_id.get(&id).is_some_and(|state| state.seeks_end)
+    }
+
     pub fn is_gliding(&self, bar: Scrollbar) -> bool {
         (self.by_id.get(&bar.id)).is_some_and(|state| state.glides[bar.axis].is_active())
     }
@@ -211,6 +217,9 @@ impl ScrollStates {
             .saturating_sub(delta_px)
             .clamp(0, state.max[bar.axis]);
         let has_moved = state.offset[bar.axis] != offset;
+        if has_moved && bar.axis == VERTICAL {
+            state.seeks_end = false;
+        }
         if has_moved {
             self.advance_epoch();
             self.record_user_move(bar);
@@ -242,10 +251,19 @@ impl ScrollStates {
         };
         let [offset, max] = [state.offset[bar.axis], state.max[bar.axis]];
         let has_taken = state.glides[bar.axis].add(delta_px, offset, max);
+        if has_taken && bar.axis == VERTICAL {
+            state.seeks_end = false;
+        }
         if has_taken {
             self.record_user_move(bar);
         }
         has_taken
+    }
+
+    pub fn set_seeks_end(&mut self, id: u64, seeks_end: bool) {
+        if let Some(state) = self.by_id.get_mut(&id) {
+            state.seeks_end = seeks_end;
+        }
     }
 
     /// Ends the glide of `bar` and returns the pixels it had left.
@@ -308,12 +326,15 @@ impl ScrollStates {
 
     /// Writes back the offsets the solve placed `records` at, their `anchors` and the range `find_max` gives each, with no new
     /// epoch, so a content that shrank and grew again keeps the scroll the shrink cut. A glide of a container stuck to the
-    /// bottom takes the growth of its range, so it ends at the new bottom. With `prunes`, the states of the containers the
-    /// frame no longer holds go, their glides with them.
+    /// bottom, or of the scroll container of one of `lists` that seeks its end, takes the growth of its range, so it ends at
+    /// the new bottom. A container stops seeking its end once no list inside it has rows below and no glide moves it, and at
+    /// once when it holds no list. With `prunes`, the states of the containers the frame no longer holds go, their glides with
+    /// them.
     pub fn keep_solved(
         &mut self,
         records: &[ScrollContainer],
         anchors: &[Anchor],
+        lists: &[VirtualList],
         find_max: impl Fn(&ScrollContainer) -> [i32; 2],
         prunes: bool,
     ) {
@@ -324,9 +345,15 @@ impl ScrollStates {
             state.offset = record.offset;
             state.anchor = anchor;
             state.anchored_offset = record.offset[VERTICAL];
+            let mut inner_lists = lists.iter().filter(|list| list.scroller == record.index);
+            let seeks_end = state.seeks_end && inner_lists.clone().next().is_some();
+            let follows_end = (record.sticks_to_bottom && state.is_stuck) || seeks_end;
             let glide = &mut state.glides[VERTICAL];
-            if record.sticks_to_bottom && state.is_stuck && glide.is_active() && growth > 0 {
+            if follows_end && glide.is_active() && growth > 0 {
                 glide.add(-growth, record.offset[VERTICAL], max[VERTICAL]);
+            }
+            if !seeks_end || (!glide.is_active() && !inner_lists.any(|list| list.below_h > 0)) {
+                state.seeks_end = false;
             }
             state.max = max;
         }
@@ -426,6 +453,7 @@ struct ScrollState {
     remainder       : [f64; 2],
     glides          : [Glide; 2],
     is_stuck        : bool,
+    seeks_end       : bool,
     anchor          : Anchor,
     anchored_offset : i32,
 }
@@ -440,6 +468,7 @@ impl Default for ScrollState {
             remainder: [0.0; 2],
             glides: Default::default(),
             is_stuck: true,
+            seeks_end: false,
             anchor: Anchor::default(),
             anchored_offset: 0,
         }

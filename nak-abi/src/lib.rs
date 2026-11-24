@@ -474,8 +474,9 @@ pub const LAYOUT_SHOW_ON_HOVER: u32 = 1 << 28;
 /// Leaves the overlay scrollbars of a scroll container undrawn, for a strip of tabs, a carousel or a scrollbar the guest
 /// draws. The container still scrolls with the wheel, the keys and the focus.
 pub const LAYOUT_HIDE_SCROLLBAR: u32 = 1 << 29;
-/// The bit of `UiElement::layout_flags` no meaning holds yet, 0 in every element.
-pub const LAYOUT_RESERVED_BITS: u32 = 1 << 30;
+/// Set by the Host on its copy of an element whose ext record holds an `EXT_VIRTUAL_LIST` block. A guest frame with it
+/// fails Pass 0.
+pub const LAYOUT_HOST_VIRTUAL: u32 = 1 << 30;
 /// Set by the Host on its copy of an element whose ext record holds a `Sizing` block. A guest frame with it fails Pass 0.
 pub const LAYOUT_HOST_SIZED: u32 = 1 << 31;
 /// The low 10 bits of `UiElement::font_size`, the size of the font in pixels from 1 to 1023.
@@ -600,11 +601,22 @@ pub const CQ_LERP_FLAGS_SHIFT: u32 = 24;
 /// `EXT_OFFSET_X_PERMILLE` or `EXT_OFFSET_Y_PERMILLE` in thousandths up to `MAX_OFFSET_PERMILLE` either way. The search for
 /// an equal record skips a record with an offset.
 pub const EXT_OFFSET: u32 = 1 << 16;
-/// Set in the mask word of an ext record that ends with a track block of 2 words, word 0 `floor | ceil << 16` in logical
-/// pixels and word 1 the name of the track in its low 8 bits with the high 24 bits zero, where 0 is no name. The progress
-/// `t` of the track is 0 up to an inner width of `floor`, 1 from `ceil` on, and goes from 0 to 1 between the two. A block
-/// with `floor >= ceil` or a high bit in word 1 fails Pass 0.
+/// Set in the mask word of an ext record when a track block of 2 words follows the offset block, word 0
+/// `floor | ceil << 16` in logical pixels and word 1 the name of the track in its low 8 bits with the high 24 bits zero,
+/// where 0 is no name. The progress `t` of the track is 0 up to an inner width of `floor`, 1 from `ceil` on, and goes from
+/// 0 to 1 between the two. A block with `floor >= ceil` or a high bit in word 1 fails Pass 0.
 pub const EXT_CQ_TRACK: u32 = 1 << 17;
+/// Set in the mask word of the ext record of a column inside a scroll container that holds only the rows near the view,
+/// when a block of 2 `u32` words follows the track block. Word 0 `above_h` is the estimated height of the rows above the
+/// first written row and word 1 `below_h` the estimated height of the rows below the last written row, in logical pixels up
+/// to `MAX_VIRTUAL_PX` each, and 0 where that end of the list is written. The view of the list is the scrollport of its
+/// nearest ancestor with `LAYOUT_SCROLL_Y`. The Host makes the column `above_h + written + below_h` tall, places the
+/// written rows `above_h` below its top inside its padding, and with `WATCH_SCROLL` wakes the guest only when the view
+/// comes within half a view height of an end of the written rows that is no end of the list. The block fails Pass 0 on the
+/// root, on an element that is no column, scrolls, is a leaf or has text, and on a main alignment other than start. It
+/// fails as well with a height the guest sets, as `height`, `LAYOUT_EXPAND_H`, `LAYOUT_HEIGHT_PERMILLE`, or `min_h` or
+/// `max_h` of a sizing block.
+pub const EXT_VIRTUAL_LIST: u32 = 1 << 18;
 /// Reads the `x` of an offset block in thousandths of the inner width of the parent of an overlay, and of the width of the
 /// content box of the ancestor a sticky element sticks to on x.
 pub const EXT_OFFSET_X_PERMILLE: u32 = 1 << 19;
@@ -661,11 +673,14 @@ pub const MAX_OFFSET_PX: i32 = 1 << 29;
 /// The largest offset in thousandths of an offset block, ten times its base, and its negative the smallest. The base is
 /// the inner width or height of the parent of an overlay and of the content box a sticky element sticks to.
 pub const MAX_OFFSET_PERMILLE: i32 = 10_000;
+/// The largest `above_h` and `below_h` of an `EXT_VIRTUAL_LIST` block in logical pixels.
+pub const MAX_VIRTUAL_PX: u32 = 1 << 29;
 /// The bits of an ext mask word the Host knows, and a mask with any other bit fails Pass 0.
 pub const EXT_MASK_BITS: u32 = ((1 << 15) - 1)
     | EXT_CQ_LERP
     | EXT_OFFSET
     | EXT_CQ_TRACK
+    | EXT_VIRTUAL_LIST
     | EXT_OFFSET_X_PERMILLE
     | EXT_OFFSET_Y_PERMILLE
     | EXT_DRAG_CAPTURE
@@ -677,6 +692,7 @@ pub const EXT_SIZING_BLOCK_WORDS: usize = 4;
 pub const EXT_CQ_LERP_BLOCK_WORDS: usize = 6;
 pub const EXT_OFFSET_BLOCK_WORDS: usize = 2;
 pub const EXT_CQ_TRACK_BLOCK_WORDS: usize = 2;
+pub const EXT_VIRTUAL_LIST_BLOCK_WORDS: usize = 2;
 pub const MAX_EXT_RECORD_WORDS: usize = count_ext_record_words(EXT_MASK_BITS);
 pub const TEXT_INPUT_HEADER_SIZE: usize = size_of::<u32>();
 
@@ -728,7 +744,8 @@ pub const ICON_RESIZE_X: char = '\u{E00D}';
 /// Two horizontal resize lines for vertical edge dragging, outer line shorter.
 pub const ICON_RESIZE_Y: char = '\u{E00E}';
 pub const ICON_COUNT: u32 = 15;
-const EXT_LAYOUT_COMPONENTS: u32 = EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK;
+const EXT_LAYOUT_COMPONENTS: u32 =
+    EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK | EXT_VIRTUAL_LIST;
 const EXT_LAYOUT_SHIFT: u32 = EXT_LAYOUT_COMPONENTS.trailing_zeros();
 const EXT_LAYOUT_SETS: usize = 1 << EXT_LAYOUT_COMPONENTS.count_ones();
 // The words of the layout blocks of every set of layout components, at the bits of the set from `EXT_LAYOUT_SHIFT` up
@@ -740,7 +757,8 @@ static EXT_LAYOUT_WORDS: [u8; EXT_LAYOUT_SETS] = {
         words[set] = (EXT_SIZING_BLOCK_WORDS * (mask & EXT_SIZING != 0) as usize
             + EXT_CQ_LERP_BLOCK_WORDS * (mask & EXT_CQ_LERP != 0) as usize
             + EXT_OFFSET_BLOCK_WORDS * (mask & EXT_OFFSET != 0) as usize
-            + EXT_CQ_TRACK_BLOCK_WORDS * (mask & EXT_CQ_TRACK != 0) as usize)
+            + EXT_CQ_TRACK_BLOCK_WORDS * (mask & EXT_CQ_TRACK != 0) as usize
+            + EXT_VIRTUAL_LIST_BLOCK_WORDS * (mask & EXT_VIRTUAL_LIST != 0) as usize)
             as u8;
         set += 1;
     }
@@ -1379,7 +1397,22 @@ pub struct TextSplice {
 /// an element has the content equal to its box and a scroll of 0. In a container with `LAYOUT_SCROLL_Y`, `anchor_id` names
 /// the element the Host keeps in place when the content above it changes, chosen as CSS Scroll Anchoring chooses it.
 /// `anchor_offset` is the distance of that element below the top of the box inside the padding. Both are 0 at a scroll of
-/// 0 and when no element with an id meets the scrollport. `rendered_h` is 0.
+/// 0 and when no element with an id meets the scrollport. `rendered_h` is 0 on an element without an `EXT_VIRTUAL_LIST`
+/// block.
+///
+/// The entry of an element with an `EXT_VIRTUAL_LIST` block reads as the entry of a list that scrolls itself. `scroll_y` is
+/// the top of the view below the top of the list inside its padding, negative while the list starts below the top of the
+/// view. `h` is the height of the view and `dev_inner_h` its device pixels. `content_h` is the inner height of the list,
+/// `above_h + rows + below_h`, and `rendered_h` the height of the written rows. `anchor_id` and `anchor_offset` are the
+/// anchor of the scroll container of the view when it lies inside the list, its offset measured from the top of the view,
+/// and 0 otherwise. `x`, `y` and `w` stay the box. The list fills the width of its parent, or its `max_w`, so a new range
+/// of rows leaves `w` as it was.
+///
+/// Such a guest writes its rows around the row of `anchor_id`, `(h + anchor_offset).max(0)` of height above it and
+/// `(2 * h - anchor_offset).max(h)` from it down, counted by `rendered_h` over the rows of its last frame. With an
+/// `anchor_id` of 0 or of no row it starts at the row its estimate puts at `scroll_y.max(0)`, at most the last row. It ends
+/// the range at the count of rows, and counts by its estimate when its last frame wrote no row. Its `above_h` and
+/// `below_h` are the rows it leaves out at each end times the estimate of a row and its gap.
 ///
 /// `w` and `h` are the largest logical sizes whose device pixels fit the box, so a child of that size never overflows it.
 /// `x`, `y` and the scrolls round up, and `content_w` and `content_h` are `w` and `h` plus the overflow of the content
@@ -1805,7 +1838,7 @@ const _: () = {
         LEAF_KIND_MASK,
         LAYOUT_TEXT_WRAP | LAYOUT_NO_SELECT | LAYOUT_SHOW_ON_HOVER,
         LAYOUT_HIDE_SCROLLBAR,
-        LAYOUT_RESERVED_BITS,
+        LAYOUT_HOST_VIRTUAL,
         LAYOUT_HOST_SIZED,
     ];
     let mut covered = 0u32;

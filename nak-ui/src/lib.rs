@@ -51,10 +51,13 @@
 //! Interactive elements use ids created with `id`, `item_id`, or `child_id`. An id of `0`
 //! delegates hover and presses to the nearest ancestor with an id, while `DISABLED_ID` disables
 //! the element and stops both hover and presses.
-//! Every builder returns a `Response` reporting whether the element was clicked, focused, edited,
-//! or submitted in this frame.
+//! A guest reads what happened since the previous `render` from `nak_sdk::Frame` at the top of `render`
+//! (`clicked_id`, `submitted_id`, `focused_id`, `events`, `find_watch`), updates its `App` state,
+//! and emits the whole tree into `Ui`.
 //! The Host applies hover and active `Paint` states on its own and calls `render` on presses, text
-//! edits, redraw requests, scheduled wakes, and watched box changes, keeping idle pages at zero guest CPU cost.
+//! edits, redraw requests, scheduled wakes, watched box changes, viewport range crossings
+//! (`Ui::viewport_w`, `Ui::viewport_h`), and hover changes when `Ui::is_hovered` was queried,
+//! keeping idle pages at zero guest CPU cost.
 //!
 //! # Components
 //!
@@ -87,18 +90,17 @@ use nak_abi::{
     EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
     EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_VIRTUAL_LIST,
     EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
-    FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED,
-    FRAME_INPUT_TEXT_SUBMITTED, FrameContext, ICON_CHECK, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES,
-    ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_RESIZE_CORNER,
-    ICON_RESIZE_X, ICON_RESIZE_Y, ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, LAYOUT_EXPAND_H,
-    LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
-    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT,
-    MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
-    PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG,
-    ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement,
-    WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_record_words,
-    count_ext_words_before,
+    FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext,
+    ICON_CHECK, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW,
+    ICON_PLUS, ICON_RELOAD, ICON_RESIZE_CORNER, ICON_RESIZE_X, ICON_RESIZE_Y, ICON_SETTINGS,
+    ICON_SPLIT, ICON_WARNING, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR,
+    LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
+    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
+    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, ROLE_BANNER,
+    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB,
+    ROLE_TEXT_INPUT, TextSplice, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT,
+    WATCH_SIZE_AND_VISIBILITY, count_ext_record_words, count_ext_words_before,
 };
 
 /// The font size of `Ui::badge`, in pixels.
@@ -209,7 +211,8 @@ const _: () = assert!(size_of::<Style>() == size_of::<UiElement>());
 // into the caller, while `"z"` keeps them as calls and multiplies frame instructions.
 #[rustfmt::skip]
 pub struct Ui<S> {
-    /// The colors the components take, `Theme::MOCHA` at the start of every frame. A guest that sets another `&'static Theme` changes the components written after it.
+    /// The colors the components take, `Theme::MOCHA` at the start of every frame. A guest that sets another `&'static Theme`
+    /// changes the components written after it.
     pub theme            : &'static Theme,
     sink                 : S,
     count                : u32,
@@ -221,11 +224,8 @@ pub struct Ui<S> {
     capture_requested    : bool,
     hover_wake_requested : bool,
     hover_ids            : [u64; FRAME_HOVER_IDS],
-    clicked_id           : u64,
     focused_id           : u64,
     splice_field_id      : u64,
-    splice_flags         : u32,
-    focused_splice_flags : u32,
     requested_focus      : u64,
     title                : WrittenText,
     component_paints     : [u32; COMPONENT_PAINTS],
@@ -239,10 +239,9 @@ impl<S: ElementSink> Ui<S> {
     pub fn new(sink: S, frame: &FrameContext) -> Self {
         let clear_disabled = |id| if id == DISABLED_ID { 0 } else { id };
         let theme = &Theme::MOCHA;
-        let splice = sink.read_text_splice();
-        let splice_field_id = splice.as_ref().map_or(0, |input| input.splice.field_id);
-        let splice_flags = if splice.is_some() {
-            frame.input_flags & (FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED)
+        let splice_field_id = if frame.input_flags & FRAME_INPUT_TEXT_EDITED != 0 {
+            sink.read_text_splice()
+                .map_or(0, |input| input.splice.field_id)
         } else {
             0
         };
@@ -258,15 +257,8 @@ impl<S: ElementSink> Ui<S> {
             capture_requested: false,
             hover_wake_requested: false,
             hover_ids: frame.hover_ids.map(clear_disabled),
-            clicked_id: clear_disabled(frame.clicked_id),
-            focused_id: clear_disabled(frame.focused_id),
+            focused_id: frame.focused_id,
             splice_field_id,
-            splice_flags,
-            focused_splice_flags: if splice_field_id == frame.focused_id {
-                splice_flags
-            } else {
-                0
-            },
             requested_focus: 0,
             title: WrittenText { offset: 0, len: 0 },
             component_paints: [0; COMPONENT_PAINTS],
@@ -283,25 +275,20 @@ impl<S: ElementSink> Ui<S> {
     /// A container with `Style::scroll_y` scrolls its children vertically and one with `Style::scroll_x` horizontally, and a
     /// container cuts off the part of a child past its edges on an axis it does not scroll.
     #[inline]
-    pub fn container(
-        &mut self,
-        style: impl IntoStyle,
-        children: impl FnOnce(&mut Self),
-    ) -> Response {
+    pub fn container(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self)) {
         let index = self.count;
-        let response = self.element(style);
+        self.element(style);
         let parent = self.current_parent;
         self.current_parent = index;
         children(self);
         self.current_parent = parent;
-        response
     }
 
     /// Writes an element with no text and no children, such as a box, a line or a spacer.
     #[inline]
-    pub fn element(&mut self, style: impl IntoStyle) -> Response {
+    pub fn element(&mut self, style: impl IntoStyle) {
         let element = self.build_element(style);
-        self.emit(element)
+        self.emit(element);
     }
 
     /// Writes an element that shows `text`, a `&str`, a `char`, a `u32`, an `i32`, a `format_args!` or a tuple of two to four parts such as `("clicks ", clicks)`.
@@ -311,22 +298,22 @@ impl<S: ElementSink> Ui<S> {
     /// The Host renders text with embedded Inter and Cascadia Mono plus built-in `ICON_*` glyphs, and falls back to OS system
     /// fonts for characters those faces lack. Any character no installed font covers draws as an empty box.
     #[inline]
-    pub fn text(&mut self, style: impl IntoStyle, text: impl TextSource) -> Response {
+    pub fn text(&mut self, style: impl IntoStyle, text: impl TextSource) {
         let mut element = self.build_text_element(style);
         if !self.overflow && !text.write_into(&mut self.sink, &mut element) {
             self.overflow = true;
         }
-        self.emit(element)
+        self.emit(element);
     }
 
     /// Like `text`, with a copy of `text` written into the Frame Arena, so `text` may live on the stack or change later in the frame. Each call copies the bytes again.
     /// A buffer in `.data`, `.bss` or the heap that `render` writes again after this element goes through `text_copy`, because `text` points at the buffer and the Host reads it after `render()` returns.
-    pub fn text_copy(&mut self, style: impl IntoStyle, text: &str) -> Response {
+    pub fn text_copy(&mut self, style: impl IntoStyle, text: &str) {
         let mut element = self.build_text_element(style);
         if !text.is_empty() && !self.overflow && !self.sink.write_text_copy(&mut element, text) {
             self.overflow = true;
         }
-        self.emit(element)
+        self.emit(element);
     }
 
     /// Writes a picture. `pixels` holds `width * height` premultiplied `0xRRGGBBAA` words in rows, and the element takes
@@ -340,13 +327,7 @@ impl<S: ElementSink> Ui<S> {
     /// A canvas painted in device pixels sets a size or an expand on its box and takes its buffer size from the `dev_inner_w`
     /// and `dev_inner_h` of its `WatchEntry`, because a box sized by its buffer would grow with each frame. At a fractional
     /// scale the shader draws each pixel of the screen from the nearest pixel of the buffer.
-    pub fn pixels(
-        &mut self,
-        style: impl IntoStyle,
-        pixels: &[u32],
-        width: u16,
-        height: u16,
-    ) -> Response {
+    pub fn pixels(&mut self, style: impl IntoStyle, pixels: &[u32], width: u16, height: u16) {
         let mut element = self.build_element(style);
         element.layout_flags = with_leaf_kind(element.layout_flags, LEAF_PIXELS);
         element.role = ROLE_IMAGE;
@@ -354,7 +335,7 @@ impl<S: ElementSink> Ui<S> {
         if !self.overflow && !self.sink.write_pixels(&mut element, pixels) {
             self.overflow = true;
         }
-        self.emit(element)
+        self.emit(element);
     }
 
     /// Writes the record of `style` into the ext table of the frame and returns a `Style` that names it. Called once before a loop, it gives every element of the loop its paint and its bounds with no write per element.
@@ -383,16 +364,16 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a button `BUTTON_HEIGHT` pixels tall with `label` at `BUTTON_FONT_SIZE` pixels in the colors of `variant`. Passing `DISABLED_ID` as `id` writes a disabled button. `label` is any `TextSource`, as in `text`.
-    pub fn button(&mut self, id: u64, label: impl TextSource, variant: Variant) -> Response {
+    pub fn button(&mut self, id: u64, label: impl TextSource, variant: Variant) {
         let style = self.style_button(id, variant);
-        self.text(style, label)
+        self.text(style, label);
     }
 
     /// Writes a square button in the colors of `variant` with the `ICON_*` character `icon` at `ICON_FONT_SIZE` pixels. Any other character writes an empty button.
     /// Passing `DISABLED_ID` as `id` writes a disabled button, as in `style_button`.
-    pub fn icon_button(&mut self, id: u64, icon: char, variant: Variant) -> Response {
+    pub fn icon_button(&mut self, id: u64, icon: char, variant: Variant) {
         let style = self.style_icon_button(id, variant);
-        self.text(style, icon_text(icon))
+        self.text(style, icon_text(icon));
     }
 
     /// Writes a tab of the window bar of the Host shell, `width` pixels wide, with a dot in `dot_color` when given, `label` in
@@ -405,7 +386,7 @@ impl<S: ElementSink> Ui<S> {
         width: u16,
         active: bool,
         dot_color: Option<u32>,
-    ) -> Response {
+    ) {
         let theme = self.theme;
         let tab = BUTTON_STYLE
             .id(id)
@@ -449,28 +430,18 @@ impl<S: ElementSink> Ui<S> {
                 .radius(4)
                 .font_size(TAB_CLOSE_FONT_SIZE);
             ui.text(close, icon_text(ICON_CLOSE));
-        })
+        });
     }
 
     /// Writes a text input of one line over `buffer` with the style of `style_text_field`. The rules of `text_input` hold.
-    pub fn text_field(
-        &mut self,
-        id: u64,
-        buffer: &mut impl TextInputBuffer,
-        placeholder: &str,
-    ) -> Response {
-        self.text_input(self.style_text_field(id), buffer, placeholder)
+    pub fn text_field(&mut self, id: u64, buffer: &mut impl TextInputBuffer, placeholder: &str) {
+        self.text_input(self.style_text_field(id), buffer, placeholder);
     }
 
     /// Writes a text input of many lines over `buffer` with the style of `style_text_area`. The rules of `text_input` hold.
     /// Enter writes a line break here, and Ctrl+Enter submits.
-    pub fn text_area(
-        &mut self,
-        id: u64,
-        buffer: &mut impl TextInputBuffer,
-        placeholder: &str,
-    ) -> Response {
-        self.text_input(self.style_text_area(id), buffer, placeholder)
+    pub fn text_area(&mut self, id: u64, buffer: &mut impl TextInputBuffer, placeholder: &str) {
+        self.text_input(self.style_text_area(id), buffer, placeholder);
     }
 
     /// Writes a text input over `buffer` with a style from `style_text_field` or `style_text_area`, with `placeholder`
@@ -481,43 +452,27 @@ impl<S: ElementSink> Ui<S> {
     /// In a guest `buffer` is a `TextBuffer` of `nak_sdk` inside the `App`. A buffer outside `.data`, `.bss` and the
     /// heap fails the frame with `InvalidTextInput`.
     /// A style without `wrap` keeps the text on one line, and the Host drops the line breaks of its buffer from what it draws.
-    /// The `Response` reports the focus of the field, an edit by the user and an Enter since the previous `render()`.
     pub fn text_input(
         &mut self,
         style: impl IntoStyle,
         buffer: &mut impl TextInputBuffer,
         placeholder: &str,
-    ) -> Response {
-        self.write_text_input(style, buffer, placeholder)
-    }
-
-    /// Puts the edit the user made in the field `id` since the previous `render()` into `buffer`, for a guest that reads the
-    /// text before it writes the field. The field written later in the frame then leaves `buffer` as this call left it.
-    pub fn sync_text(&self, id: u64, buffer: &mut impl TextInputBuffer) {
-        if id != self.splice_field_id || self.splice_flags & FRAME_INPUT_TEXT_EDITED == 0 {
-            return;
-        }
-        if let Some(input) = self.sink.read_text_splice() {
-            buffer.apply_splice(&input.splice, input.inserted);
-        }
+    ) {
+        self.write_text_input(style, buffer, placeholder);
     }
 
     /// Writes a text input that holds a copy of `text` in the frame, for the Host and its sink. A guest writes `text_field`.
-    pub fn text_field_copy(&mut self, style: impl IntoStyle, text: &str) -> Response
+    pub fn text_field_copy(&mut self, style: impl IntoStyle, text: &str)
     where
         S: HostSink,
     {
         let style = style.into_style(self).text_input_leaf();
-        self.text(style, text)
+        self.text(style, text);
     }
 
     /// Writes a container like `container` whose lengths, offset and paint are device pixels the Host took from a box it
     /// solved, which the Host draws as written at every scale. The elements `children` writes are logical pixels.
-    pub fn device_px_container(
-        &mut self,
-        style: impl IntoStyle,
-        children: impl FnOnce(&mut Self),
-    ) -> Response
+    pub fn device_px_container(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self))
     where
         S: HostSink,
     {
@@ -527,7 +482,7 @@ impl<S: ElementSink> Ui<S> {
                 ui.sink.mark_device_px_element(index);
             }
             children(ui);
-        })
+        });
     }
 
     /// Writes a small rounded label in the color of `tone` over a faint fill of that color.
@@ -554,12 +509,7 @@ impl<S: ElementSink> Ui<S> {
 
     /// Writes a backdrop over all of its parent with the id `backdrop_id`, and a panel `width` pixels wide centered on it that holds the elements `children` writes. A guest writes it as the last child of the root, so it covers the page and lies above the rest.
     /// Clicking the backdrop triggers `backdrop_id`. The panel has the id `child_id(backdrop_id, 1)`, so a press inside it clicks neither.
-    pub fn modal(
-        &mut self,
-        backdrop_id: u64,
-        width: u16,
-        children: impl FnOnce(&mut Self),
-    ) -> Response {
+    pub fn modal(&mut self, backdrop_id: u64, width: u16, children: impl FnOnce(&mut Self)) {
         let backdrop = Style::new()
             .overlay()
             .expand_w()
@@ -580,30 +530,35 @@ impl<S: ElementSink> Ui<S> {
             .a11y(A11Y_MODAL);
         self.container(backdrop, |ui| {
             ui.container(panel, children);
-        })
+        });
     }
 
-    /// Writes a switch, on when `on`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips its state on `clicked`. Passing `DISABLED_ID` as `id` writes a disabled toggle.
+    /// Writes a switch, on when `on`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips
+    /// its state when `frame.clicked_id() == id`. Passing `DISABLED_ID` as `id` writes a disabled toggle.
     /// The switch is `TOGGLE_WIDTH` by `TOGGLE_HEIGHT` pixels, and an empty `label` writes the switch with nothing beside it.
-    /// Over an enabled toggle the Host shows the `Pointer` and paints the switch in its hover color, and in its pressed color while the row is pressed.
-    pub fn toggle(&mut self, id: u64, label: impl TextSource, on: bool) -> Response {
+    /// Over an enabled toggle the Host shows the `Pointer` and paints the switch in its hover color, and in its pressed color
+    /// while the row is pressed.
+    pub fn toggle(&mut self, id: u64, label: impl TextSource, on: bool) {
         let label = self.write_label(label);
-        self.write_toggle(id, label, on)
+        self.write_toggle(id, label, on);
     }
 
-    /// Writes a box `CHECKBOX_SIZE` pixels square, filled and with a check mark when `checked`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest flips its state on `clicked`. Passing `DISABLED_ID` as `id` writes a disabled checkbox.
-    /// The box takes the colors and the hover of the switch of `toggle`, and an empty `label` writes the box with nothing beside it.
-    pub fn checkbox(&mut self, id: u64, label: impl TextSource, checked: bool) -> Response {
+    /// Writes a box `CHECKBOX_SIZE` pixels square, filled and with a check mark when `checked`, with `label` to its right. A
+    /// press anywhere on the row clicks `id`, and the guest flips its state when `frame.clicked_id() == id`. Passing
+    /// `DISABLED_ID` as `id` writes a disabled checkbox.
+    /// The box takes the colors and the hover of the switch of `toggle`, and an empty `label` writes the box with nothing
+    /// beside it.
+    pub fn checkbox(&mut self, id: u64, label: impl TextSource, checked: bool) {
         let label = self.write_label(label);
-        self.write_checkbox(id, label, checked)
+        self.write_checkbox(id, label, checked);
     }
 
     /// Writes one choice of a choice group, in the primary colors when `selected` and as a ghost button otherwise. Passing
     /// `DISABLED_ID` as `id` writes a disabled choice. The choices go inside a container with `style_choice_group`.
     #[inline]
-    pub fn choice(&mut self, id: u64, label: impl TextSource, selected: bool) -> Response {
+    pub fn choice(&mut self, id: u64, label: impl TextSource, selected: bool) {
         let style = self.style_choice(id, selected);
-        self.text(style, label)
+        self.text(style, label);
     }
 
     /// Writes a bar 8 pixels tall filled in the color of `tone`.
@@ -634,9 +589,9 @@ impl<S: ElementSink> Ui<S> {
 
     /// Writes a `14 px` wide vertical resize handle with `ColResize` cursor, pointer drag capture and the default
     /// two-line grip icon (`ICON_RESIZE_X`). Use `style_resize_edge_x` to supply a custom icon or child widget.
-    pub fn resize_edge_x(&mut self, id: u64, is_dragging: bool) -> Response {
+    pub fn resize_edge_x(&mut self, id: u64, is_dragging: bool) {
         let style = self.style_resize_edge_x(id, is_dragging);
-        self.text(style, ICON_RESIZE_X)
+        self.text(style, ICON_RESIZE_X);
     }
 
     /// The `Style<Ext>` of `resize_edge_x`, a `14 px` wide vertical strip with `ColResize` cursor and drag capture.
@@ -664,9 +619,9 @@ impl<S: ElementSink> Ui<S> {
 
     /// Writes a `14 px` tall horizontal resize handle with `RowResize` cursor, pointer drag capture and the default
     /// two-line grip icon (`ICON_RESIZE_Y`). Use `style_resize_edge_y` to supply a custom icon or child widget.
-    pub fn resize_edge_y(&mut self, id: u64, is_dragging: bool) -> Response {
+    pub fn resize_edge_y(&mut self, id: u64, is_dragging: bool) {
         let style = self.style_resize_edge_y(id, is_dragging);
-        self.text(style, ICON_RESIZE_Y)
+        self.text(style, ICON_RESIZE_Y);
     }
 
     /// The `Style<Ext>` of `resize_edge_y`, a `14 px` tall horizontal strip with `RowResize` cursor and drag capture.
@@ -694,9 +649,9 @@ impl<S: ElementSink> Ui<S> {
 
     /// Writes a `20x20` bottom-right overlay resize grip with `NwseResize` cursor, pointer drag capture and the default
     /// diagonal grip icon (`ICON_RESIZE_CORNER`). Use `style_resize_corner` to supply a custom icon or child widget.
-    pub fn resize_corner(&mut self, id: u64, is_dragging: bool) -> Response {
+    pub fn resize_corner(&mut self, id: u64, is_dragging: bool) {
         let style = self.style_resize_corner(id, is_dragging);
-        self.text(style, ICON_RESIZE_CORNER)
+        self.text(style, ICON_RESIZE_CORNER);
     }
 
     /// The `Style<Ext>` of `resize_corner`, anchored to the bottom-right corner of its parent with `NwseResize` cursor
@@ -869,24 +824,6 @@ impl<S: ElementSink> Ui<S> {
         self.hover_wake_requested
     }
 
-    /// The `Response` of the element `id` in this frame, the one its builder returned. An `id` of 0 or `DISABLED_ID` gets a `Response` with every flag false.
-    /// It reads the input the frame started with, so it answers the same at the top of `render`, before the element is written, as `ui.respond(FIELD).submitted` does for a text field.
-    #[inline]
-    pub fn respond(&self, id: u64) -> Response {
-        let is_spliced = id == self.splice_field_id;
-        Response {
-            edited: is_spliced & (self.splice_flags & FRAME_INPUT_TEXT_EDITED != 0),
-            submitted: is_spliced & (self.splice_flags & FRAME_INPUT_TEXT_SUBMITTED != 0),
-            ..self.respond_to_press(id)
-        }
-    }
-
-    /// The `idx` of the `item_id(name, idx)` clicked in this frame, read with `item_index`.
-    #[inline]
-    pub fn clicked_item(&self, name: &str) -> Option<u32> {
-        item_index(self.clicked_id, name)
-    }
-
     /// The elements written so far in this frame.
     pub fn element_count(&self) -> u32 {
         self.count
@@ -1006,11 +943,11 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    fn emit_label(&mut self, style: Style, label: WrittenText) -> Response {
+    fn emit_label(&mut self, style: Style, label: WrittenText) {
         let mut element = self.build_element(style);
         element.text_offset = label.offset;
         element.text_len = label.len;
-        self.emit(element)
+        self.emit(element);
     }
 
     fn write_banner(&mut self, tone: Tone, message: WrittenText, actions: impl FnOnce(&mut Self)) {
@@ -1039,7 +976,7 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
-    fn write_toggle(&mut self, id: u64, label: WrittenText, on: bool) -> Response {
+    fn write_toggle(&mut self, id: u64, label: WrittenText, on: bool) {
         let paint = self.declare_switch_paint(id, on);
         self.container(paint.row.role(ROLE_SWITCH), |ui| {
             let track = Style::new()
@@ -1062,10 +999,10 @@ impl<S: ElementSink> Ui<S> {
             if label.len > 0 {
                 ui.emit_label(Style::new().text_color(paint.label), label);
             }
-        })
+        });
     }
 
-    fn write_checkbox(&mut self, id: u64, label: WrittenText, checked: bool) -> Response {
+    fn write_checkbox(&mut self, id: u64, label: WrittenText, checked: bool) {
         let paint = self.declare_switch_paint(id, checked);
         self.container(paint.row.role(ROLE_CHECKBOX), |ui| {
             let check_box = Style::new()
@@ -1088,7 +1025,7 @@ impl<S: ElementSink> Ui<S> {
             if label.len > 0 {
                 ui.emit_label(Style::new().text_color(paint.label), label);
             }
-        })
+        });
     }
 
     #[inline(always)]
@@ -1136,16 +1073,25 @@ impl<S: ElementSink> Ui<S> {
             .text_color(theme.text)
     }
 
+    fn apply_text_splice(&self, id: u64, buffer: &mut impl TextInputBuffer) {
+        if id != self.splice_field_id || id == 0 {
+            return;
+        }
+        if let Some(input) = self.sink.read_text_splice() {
+            buffer.apply_splice(&input.splice, input.inserted);
+        }
+    }
+
     fn write_text_input(
         &mut self,
         style: impl IntoStyle,
         buffer: &mut impl TextInputBuffer,
         placeholder: &str,
-    ) -> Response {
+    ) {
         let mut style = style.into_style(self).text_input_leaf();
         style.element.text_color =
             self.pick_text_color(style.has_text_color(), style.element.text_color);
-        self.sync_text(style.element.id, buffer);
+        self.apply_text_splice(style.element.id, buffer);
         style.element.text_offset = buffer.address();
         style.element.text_len = buffer.capacity();
         let shows_placeholder = buffer.is_empty() && style.element.id != self.focused_id;
@@ -1156,13 +1102,11 @@ impl<S: ElementSink> Ui<S> {
         if style.element.layout_flags & LAYOUT_TEXT_WRAP == 0 {
             hint = hint.anchor_center_y();
         }
-        let id = style.element.id;
         self.container(style, |ui| {
             if shows_placeholder {
                 ui.text(hint, placeholder);
             }
         });
-        self.respond(id)
     }
 
     #[inline]
@@ -1244,25 +1188,11 @@ impl<S: ElementSink> Ui<S> {
     }
 
     #[inline]
-    fn emit(&mut self, element: UiElement) -> Response {
+    fn emit(&mut self, element: UiElement) {
         if !self.overflow && self.sink.write_element(element) {
             self.count += 1;
         } else {
             self.overflow = true;
-        }
-        self.respond_to_press(element.id)
-    }
-
-    // @PERF The element of every builder reads the bits of the splice from `focused_splice_flags`, which `Ui::new` sets
-    // once, because a second compare of the id with the field of the splice here gave the dashboard 6.6 % more instructions
-    #[inline]
-    fn respond_to_press(&self, id: u64) -> Response {
-        let focused = (id != 0) & (id == self.focused_id);
-        Response {
-            clicked: (id != 0) & (id == self.clicked_id),
-            focused,
-            edited: focused & (self.focused_splice_flags & FRAME_INPUT_TEXT_EDITED != 0),
-            submitted: focused & (self.focused_splice_flags & FRAME_INPUT_TEXT_SUBMITTED != 0),
         }
     }
 }
@@ -1821,17 +1751,17 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Sets the id that presses, `Response`, hover paints, and `Ui::is_hovered` know the element
-    /// by. An element with the id 0 has no id of its own, so hover and presses on it pass to the
-    /// element with an id drawn below it, such as its parent. An element with `DISABLED_ID` stops
-    /// hover and presses at itself without reporting either to the guest or to its ancestors.
+    /// Sets the id that `nak_sdk::Frame::clicked_id`, `nak_sdk::Frame::focused_id`, `nak_sdk::Frame::submitted_id`, hover
+    /// paints, and `Ui::is_hovered` know the element by. An element with the id 0 has no id of its own, so hover and presses
+    /// on it pass to the element with an id drawn below it, such as its parent. An element with `DISABLED_ID` stops hover
+    /// and presses at itself without reporting either to the guest or to its ancestors.
     pub const fn id(mut self, id: u64) -> Self {
         self.element.id = id;
         self
     }
 
-    /// Hands the guest the box of the element in every frame, read with `nak_sdk::find_watch`, and runs `render()` when its size
-    /// or its visibility changes (`WATCH_SIZE_AND_VISIBILITY`).
+    /// Hands the guest the box of the element in every frame, read with `nak_sdk::Frame::find_watch`, and runs `render()`
+    /// when its size or its visibility changes (`WATCH_SIZE_AND_VISIBILITY`).
     pub const fn watch_size_and_visibility(mut self) -> Self {
         let flags = self.element.layout_flags & !WATCH_MASK;
         self.element.layout_flags = flags | WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT;
@@ -2477,21 +2407,6 @@ impl ViewportSize<'_> {
         self.range.end = u32::from(self.size) + 1;
         self.size
     }
-}
-
-/// What happened to an element since the previous `render()`, as every builder of `Ui` returns it.
-#[derive(Copy, Clone)]
-pub struct Response {
-    /// The left button pressed the element since the previous `render()`. Elements written before the check in this `render()` were written with the state from before the press.
-    /// A guest that changes its state on a click and wants the whole frame to show the change matches
-    /// `nak_sdk::Frame::clicked_id` at the top of `render`.
-    pub clicked: bool,
-    /// The element has the focus, a text input or another control the keyboard moved the focus to.
-    pub focused: bool,
-    /// The user changed the text of this text input since the previous `render()`, also when the focus left it since.
-    pub edited: bool,
-    /// Enter was pressed in this text input, or Ctrl+Enter in a text area, since the previous `render()`.
-    pub submitted: bool,
 }
 
 /// The colors of the components, each `0xRRGGBBAA`.

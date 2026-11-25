@@ -10,7 +10,13 @@ struct App {
     clicks: u32,
 }
 
-fn render(ui: &mut Ui, _frame: &Frame, app: &mut App) {
+fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+    // === Step 1. Read frame input and update app state ===
+    if frame.clicked_id() == BUTTON {
+        app.clicks += 1;
+    }
+
+    // === Step 2. Emit the UI tree ===
     ui.container(Style::new().col().pad(16).gap(8).bg(0x1E1E_2EFF), |ui| {
         ui.text(Style::new().font_size(20).text_color(0xFFFF_FFFF), GREETING);
         let button = Style::new()
@@ -19,9 +25,7 @@ fn render(ui: &mut Ui, _frame: &Frame, app: &mut App) {
             .h(32)
             .bg(0x89B4_FAFF)
             .radius(6);
-        if ui.element(button).clicked {
-            app.clicks += 1;
-        }
+        ui.element(button);
         let label = Style::new().text_color(0xCDD6_F4FF);
         ui.text(label, ("clicks: ", app.clicks));
         // Cycle A through Z to demonstrate single-character text updates

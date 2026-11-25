@@ -2408,7 +2408,6 @@ impl Shell {
                 .get_view(index)
                 .is_drag_capture_at(mouse_x, mouse_y)
                 .then(|| self.find_drag_cursor(index, mouse_x, mouse_y));
-            self.send_pointer_button(index, MouseButton::Left, true);
             let view = self.get_view_mut(index);
             view.input.pending_click = Some(clicked_id);
             view.input.pressed_id = clicked_id;
@@ -2422,6 +2421,9 @@ impl Shell {
                     self.release_held_keys();
                 }
             }
+            // @INVARIANT The pointer press enters the queue after any field flush so POINTER_ACTION_DOWN stays paired with
+            // clicked_id on drag handles
+            self.send_pointer_button(index, MouseButton::Left, true);
             if let Some(cursor) = drag_cursor {
                 self.mode = Mode::Dragging(Drag::Guest {
                     view_index: index,
@@ -2984,7 +2986,8 @@ impl Shell {
         true
     }
 
-    // @INVARIANT A blur or an Enter never lets a later key mix into input the guest has not seen, so the pending edit or Enter reaches the guest in one render first
+    // @INVARIANT A blur or an Enter never lets a later key mix into input the guest has not seen, so any pending edit or
+    // Enter flushes before a later key arrives (taking two renders when an edit and Enter share a turn)
     fn flush_field_input(&mut self, index: usize) {
         let has_pending_flags = |shell: &Self| {
             let field = shell.get_view(index).input.field_edit.as_ref();
@@ -3041,6 +3044,8 @@ impl Shell {
             }
             Key::Named(NamedKey::Enter) => {
                 field.pending_flags |= FRAME_INPUT_TEXT_SUBMITTED;
+                // First flush sends any pending TEXT_EDITED, second sends TEXT_SUBMITTED before a later key arrives
+                self.flush_field_input(index);
                 self.flush_field_input(index);
             }
             Key::Named(NamedKey::Escape) => {

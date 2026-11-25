@@ -19,10 +19,9 @@ use crate::settings::SettingsState;
 use nak_abi::{
     A11Y_DISABLED, A11Y_MODAL, BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP, CONTAINER_COL,
     CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
-    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, ICON_PLUS,
-    MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_LINK,
-    ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE, WATCH_NONE,
-    WATCH_SIZE_AND_VISIBILITY, max_watch_entries,
+    FRAME_OUTPUT_HOLD, ICON_PLUS, MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON, ROLE_CHECKBOX,
+    ROLE_DIALOG, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE,
+    WATCH_NONE, WATCH_SIZE_AND_VISIBILITY, max_watch_entries,
 };
 use nak_ui::{
     BUTTON_HEIGHT, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint,
@@ -4552,21 +4551,17 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
     assert_eq!(solver.get_node_rect(spacer_index).w, 0);
 }
 
-// Catches an icon_button that ignores its variant, a button with an id of 0 that turns disabled and swallows its parent card click, and a Ui that lets DISABLED_ID answer as clicked, focused or hovered.
+// Catches an icon_button that ignores its variant, a button with an id of 0 that turns disabled and swallows its parent
+// card click, and a Ui that lets DISABLED_ID answer as hovered.
 #[test]
 fn icon_button_takes_its_variant_and_id_0_delegates_to_its_card_while_disabled_id_answers_false() {
     let mut solver = LayoutSolver::new();
     let frame = FrameContext {
         hover_ids: [DISABLED_ID, 0, 0, 0, 0, 0],
-        clicked_id: DISABLED_ID,
-        focused_id: DISABLED_ID,
-        input_flags: FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED,
         ..FrameContext::default()
     };
     let mut ui = Ui::new(&mut solver, &frame);
     assert!(!ui.is_hovered(DISABLED_ID));
-    let disabled_response = ui.respond(DISABLED_ID);
-    assert!(!disabled_response.clicked && !disabled_response.focused);
     ui.container(Style::new().col().gap(8), |ui| {
         let card = Style::new().row().pad(8).gap(8).bg(PAINT_REST_BG).id(CARD);
         ui.container(card.hover(Paint::new().bg(PAINT_HOVER_BG)), |ui| {

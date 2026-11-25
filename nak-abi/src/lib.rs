@@ -139,10 +139,12 @@ pub const WATCH_FLAG_VISIBLE: u32 = 1 << 0;
 /// motion arrives in the `delta_x` and `delta_y` of `EVENT_POINTER`.
 pub const FRAME_INPUT_HAS_CAPTURE: u32 = 1 << 0;
 /// Set by the Host in `FrameContext::input_flags` when the user edited the text of the field `TextSplice::field_id` since the
-/// previous `render()`. The `TextSplice` of the edit starts the input region.
+/// previous `render()`. The `TextSplice` of the edit starts the input region, and `FRAME_INPUT_TEXT_SUBMITTED` is never set
+/// in the same frame.
 pub const FRAME_INPUT_TEXT_EDITED: u32 = 1 << 1;
-/// Set by the Host in `FrameContext::input_flags` when Enter was pressed in the field `TextSplice::field_id`, or Ctrl+Enter in a
-/// field with `LAYOUT_TEXT_WRAP`, since the previous `render()`. A `TextSplice` starts the input region.
+/// Set by the Host in `FrameContext::input_flags` when Enter was pressed in the field `TextSplice::field_id`, or Ctrl+Enter
+/// in a field with `LAYOUT_TEXT_WRAP`, since the previous `render()`. A `TextSplice` starts the input region, and any edit
+/// before the Enter already went out in an earlier frame with `FRAME_INPUT_TEXT_EDITED`.
 pub const FRAME_INPUT_TEXT_SUBMITTED: u32 = 1 << 2;
 /// Set by the Host in `FrameContext::input_flags` in every frame of a View the window does not show, a View of a tab
 /// in the background, of a minimized window or of a window that draws no frame. Such a frame runs only for `FrameContext::wake_at_us` and for the first

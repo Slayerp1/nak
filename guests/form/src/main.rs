@@ -39,15 +39,19 @@ fn init(app: &mut App) {
 }
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+    // === Step 0. One-time first-frame setup ===
     if frame.is_first_frame() {
         init(app);
     }
-    // Pull any user edit into app.name before checking submission at the top of render
-    ui.sync_text(NAME, &mut app.name);
+
+    // === Step 1. Read frame input and update app state ===
+    // Pending edits already reached app.name on an earlier frame before Enter or a click on Submit
     apply_click(app, frame.clicked_id());
-    if ui.respond(NAME).submitted || frame.clicked_id() == SUBMIT {
+    if frame.submitted_id() == NAME || frame.clicked_id() == SUBMIT {
         submit(app);
     }
+
+    // === Step 2. Emit the UI tree ===
     let theme = ui.theme;
     let root = Style::new().col().scroll_y().pad(24).gap(16).bg(theme.bg);
     ui.container(root, |ui| {

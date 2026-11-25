@@ -2,8 +2,8 @@
 #![no_main]
 
 use nak_sdk::{
-    Frame, MB, Style, TextBuffer, Tone, Ui, Variant, WatchEntry, find_watch, heap_alloc_slice, id,
-    item_id, item_index, nak_main, read_watches,
+    Frame, MB, Style, TextBuffer, Tone, Ui, Variant, WatchEntry, heap_alloc_slice, id, item_id,
+    item_index, nak_main,
 };
 
 const DEFAULT_CARD_COUNT: u32 = 10_000;
@@ -129,7 +129,7 @@ impl MasonryLayout {
     }
 
     fn read_heights(&mut self, frame: &Frame, card_count: u32) {
-        for entry in read_watches(frame) {
+        for entry in frame.watches() {
             let Some(index) = item_index(entry.id, CARD_ID_NAME).filter(|&i| i < card_count) else {
                 continue;
             };
@@ -170,22 +170,28 @@ fn init(app: &mut App) {
 }
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+    // === Step 0. One-time first-frame setup ===
     if frame.is_first_frame() {
         init(app);
     }
-    ui.sync_text(COUNT_FIELD, &mut app.count_text);
+
+    // === Step 1. Read frame input and update app state ===
     let is_count_focused = frame.focused_id() == COUNT_FIELD;
     let was_count_focused = app.was_count_focused;
     app.was_count_focused = is_count_focused;
-    if ui.respond(COUNT_FIELD).submitted || (was_count_focused && !is_count_focused) {
+    if frame.submitted_id() == COUNT_FIELD || (was_count_focused && !is_count_focused) {
         apply_count_input(app);
     }
     apply_click(app, frame.clicked_id());
     if app.live {
         app.step = app.step.wrapping_add(1);
+    }
+    let board = frame.find_watch(BOARD).copied();
+
+    // === Step 2. Query viewport, request redraws, and emit the UI tree ===
+    if app.live {
         ui.request_redraw();
     }
-    let board = find_watch(frame, BOARD).copied();
     let viewport = match board {
         None if app.is_virtual => [ui.viewport_w().every_px(), ui.viewport_h().every_px()],
         _ => [0; 2],

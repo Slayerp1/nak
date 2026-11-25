@@ -4282,9 +4282,11 @@ fn a_job_out_during_a_close_or_a_reload_is_dropped_when_it_comes_back() {
     assert_eq!(banner, load_error);
 }
 
-// Catches text typed while a job is out that the adoption of that job replaces with the text the job saw, and an Enter on a View whose job is out that panics the shell or submits without that text.
+// Catches text typed while a job is out that the adoption of that job replaces with the text the job saw, an Enter on a
+// View whose job is out that panics the shell or submits without that text, and an EDITED flag that shares a frame with
+// SUBMITTED.
 #[test]
-fn text_typed_and_an_enter_while_a_job_is_out_reach_the_guest_together() {
+fn text_typed_and_an_enter_while_a_job_is_out_reach_the_guest_in_order() {
     let files = GuestFiles::write("typing_in_flight", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
@@ -4294,10 +4296,41 @@ fn text_typed_and_an_enter_while_a_job_is_out_reach_the_guest_together() {
     buffers.draw_past_deadline(&mut shell);
     shell.apply_ime(&Ime::Commit("bc".to_owned()));
     shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
-    let submitted = FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED;
+    let text_flags = FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED;
     let context = shell.get_view(0).read_guest_frame_context();
-    assert_eq!(context.input_flags & submitted, submitted);
+    assert_eq!(context.input_flags & text_flags, FRAME_INPUT_TEXT_SUBMITTED);
     assert_eq!(read_view_text(&shell, SENT), "abc");
+}
+
+// Catches a press leaving an edited text field whose flush frame drains POINTER_ACTION_DOWN with clicked_id 0, splitting
+// the pointer press from the clicked_id that drag handles read in the same frame.
+#[test]
+fn a_press_leaving_an_edited_field_delivers_pointer_down_with_clicked_id() {
+    let files = GuestFiles::write("press_after_edit", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let first = item_id(FIELD_ID_NAME, 0);
+    let primary = id("primary");
+    click_view_element(&mut shell, &mut buffers, first);
+    shell.apply_ime(&Ime::Commit("ab".to_owned()));
+    let view = shell.get_view(0);
+    let button = view
+        .get_solver()
+        .get_node_rect(find_view_element(view, primary));
+    shell.record_pointer(PhysicalPosition::new(
+        f64::from(button.x + button.w / 2),
+        f64::from(button.y + button.h / 2),
+    ));
+    press_left(&mut shell);
+    buffers.draw(&mut shell);
+    let context = shell.get_view(0).read_guest_frame_context();
+    let has_down = (shell.get_view(0).read_guest_events().iter())
+        .filter_map(|sent| sent.event.pointer())
+        .any(|pointer| pointer.action == POINTER_ACTION_DOWN);
+    assert_eq!(read_view_text(&shell, first), "ab");
+    assert_eq!(context.clicked_id, primary);
+    assert!(has_down);
 }
 
 // Catches text typed while a job is out that keeps its length when that job moves the field to a smaller buffer, so the
@@ -4558,6 +4591,43 @@ fn every_edit_the_focus_leaves_during_a_long_paste_reaches_the_guest() {
     shell.apply_ime(&Ime::Commit("Z".to_owned()));
     draw_all(&mut shell, &mut buffers);
     assert_eq!(read_view_text(&shell, NOTES), pasted + "Z");
+}
+
+// Catches a departed field popped when its last paste chunk leaves expected_text None while TEXT_SUBMITTED is still pending,
+// silently dropping the Enter the user pressed before focus moved away.
+#[test]
+fn a_departed_field_with_a_chunked_paste_still_delivers_its_enter() {
+    let budget = (nak_abi::DEFAULT_FRAME_ARENA_SIZE / nak_abi::MAX_HOST_INPUT_DIVISOR) as usize;
+    let pasted = "a".repeat(budget * 3 + budget / 2);
+    let first = item_id(FIELD_ID_NAME, 0);
+    let text_flags = FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED;
+    let files = GuestFiles::write("departed_enter", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "showcase");
+    buffers.draw(&mut shell);
+    assert!(shell.focus_field(0, NOTES));
+    assert!(shell.edit_focused_text(|edit| {
+        edit.paste(&pasted);
+        true
+    }));
+    assert!(shell.apply_field_key(&Key::Named(NamedKey::Enter), true));
+    assert!(shell.focus_field(0, first));
+    assert_eq!(shell.get_view(0).input.departed_edits.len(), 1);
+    let mut submitted_frames = 0u32;
+    for _ in 0..12 {
+        if !shell.has_redraw_request() {
+            break;
+        }
+        buffers.draw(&mut shell);
+        let flags = shell.get_view(0).read_guest_frame_context().input_flags & text_flags;
+        assert_ne!(flags, text_flags);
+        if flags == FRAME_INPUT_TEXT_SUBMITTED {
+            submitted_frames += 1;
+        }
+    }
+    assert_eq!(read_view_text(&shell, NOTES), pasted);
+    assert_eq!(submitted_frames, 1);
+    assert!(shell.get_view(0).input.departed_edits.is_empty());
 }
 
 // Catches a control of a page of the Host with the keyboard focus that asks for a frame on every turn of the event loop, as

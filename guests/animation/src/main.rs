@@ -22,6 +22,7 @@ struct App {
 }
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+    // === Step 1. Read frame input and update app state ===
     if app.running {
         // Clamp each frame step so a paused or hidden tab never causes a large jump
         app.elapsed_us += (frame.timestamp_us() - app.last_us).min(MAX_STEP_US);
@@ -32,6 +33,8 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
         RESTART => app.elapsed_us = 0,
         _ => {}
     }
+
+    // === Step 2. Request host wakes and emit the UI tree ===
     if app.running {
         // Request the next frame while running so the host keeps animating
         ui.request_redraw();

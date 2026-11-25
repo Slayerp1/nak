@@ -4,7 +4,7 @@
 use nak_sdk::{
     Frame, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
     ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, WatchEntry, child_id,
-    find_watch, id, item_id, item_index, nak_main, with_alpha,
+    id, item_id, item_index, nak_main, with_alpha,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -272,12 +272,26 @@ fn init(app: &mut App) {
 }
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+    // === Step 0. One-time first-frame setup ===
     if frame.is_first_frame() {
         init(app);
     }
+
+    // === Step 1. Read frame input and update app state ===
     let tick = (frame.timestamp_us() / ANIMATION_STEP_US) as u32;
     apply_click(app, frame.clicked_id(), tick);
-    app.virtual_rows = calculate_virtual_rows(find_watch(frame, VIRTUAL_LIST), app.virtual_rows);
+    if let Some(index) = item_index(frame.submitted_id(), FIELD_ID_NAME)
+        && let Some(field) = app.fields.get_mut(index as usize)
+    {
+        app.sent.set(field.as_str());
+        field.clear();
+    }
+    app.virtual_rows = calculate_virtual_rows(frame.find_watch(VIRTUAL_LIST), app.virtual_rows);
+
+    // === Step 2. Query viewport, request focus, and emit the UI tree ===
+    if frame.clicked_id() == FOCUS_FIELD {
+        ui.request_focus(item_id(FIELD_ID_NAME, 0));
+    }
     // One row from BAR_ONE_ROW_W, the sections on a second row down to BAR_TWO_ROWS_W, and a menu button below it.
     // Widening past BAR_TWO_ROWS_W closes the menu, since its sections are on the bar again.
     let is_one_row = ui.viewport_w().at_least(BAR_ONE_ROW_W);
@@ -505,17 +519,11 @@ fn write_controls(ui: &mut Ui, app: &mut App) {
 
 fn write_fields(ui: &mut Ui, app: &mut App) {
     ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
-        for index in 0..FIELD_COUNT {
+        for (index, field) in app.fields.iter_mut().enumerate() {
             let id = item_id(FIELD_ID_NAME, index as u32);
-            let field = ui.text_field(id, &mut app.fields[index], "Type and press Enter");
-            if field.submitted {
-                app.sent.set(app.fields[index].as_str());
-                app.fields[index].clear();
-            }
+            ui.text_field(id, field, "Type and press Enter");
         }
-        if ui.button(FOCUS_FIELD, "Focus", Variant::Secondary).clicked {
-            ui.request_focus(item_id(FIELD_ID_NAME, 0));
-        }
+        ui.button(FOCUS_FIELD, "Focus", Variant::Secondary);
     });
     let sent = Style::new().id(SENT);
     ui.text(sent, &app.sent);
@@ -660,7 +668,7 @@ fn write_picture(ui: &mut Ui) {
 
 fn write_canvas(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let [view_w, view_h] = [ui.viewport_w().every_px(), ui.viewport_h().every_px()].map(u32::from);
-    let size = find_watch(frame, CANVAS).map_or([1, 1], |entry| {
+    let size = frame.find_watch(CANVAS).map_or([1, 1], |entry| {
         [
             entry.dev_inner_w.clamp(1, MAX_CANVAS_BUFFER_WIDTH),
             entry.dev_inner_h.clamp(1, MAX_CANVAS_BUFFER_HEIGHT),

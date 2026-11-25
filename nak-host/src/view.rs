@@ -979,13 +979,17 @@ impl View {
             .departed_edits
             .front_mut()
             .or(input.field_edit.as_mut());
-        // @INVARIANT The TEXT_EDITED and TEXT_SUBMITTED bits go out only with a splice, so a guest never reads an event as one
+        // @INVARIANT TEXT_EDITED and TEXT_SUBMITTED go out only with a splice and never in the same frame, so an edit always
+        // reaches the guest before its Enter
         let splice_input = sent_field.and_then(|field| {
             let splice = build_text_splice(field, &self.solver, max_inserted);
             if splice.is_none() {
                 field.pending_flags = 0;
             } else if field.expected_text.is_some() {
                 job.context.input_flags |= FRAME_INPUT_TEXT_EDITED;
+            } else if field.pending_flags & FRAME_INPUT_TEXT_EDITED != 0 {
+                job.context.input_flags |= FRAME_INPUT_TEXT_EDITED;
+                field.pending_flags &= !FRAME_INPUT_TEXT_EDITED;
             } else {
                 job.context.input_flags |= mem::take(&mut field.pending_flags);
             }
@@ -1010,7 +1014,9 @@ impl View {
         );
         self.sent_watches.clone_from(&self.watches);
         self.has_unsent_watch = false;
-        if (input.departed_edits.front()).is_some_and(|field| field.expected_text.is_none()) {
+        if (input.departed_edits.front())
+            .is_some_and(|field| field.expected_text.is_none() && field.pending_flags == 0)
+        {
             input.departed_edits.pop_front();
         }
         input.sent_focused_id = job.context.focused_id;

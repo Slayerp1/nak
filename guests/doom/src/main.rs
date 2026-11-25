@@ -12,7 +12,7 @@ use nak_sdk::{
     HID_KEY_E, HID_KEY_ENTER, HID_KEY_ESCAPE, HID_KEY_Q, HID_KEY_R, HID_KEY_S, HID_KEY_SHIFT_LEFT,
     HID_KEY_SHIFT_RIGHT, HID_KEY_SPACE, HID_KEY_TAB, HID_KEY_W, HID_KEY_Y, MB,
     POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, SUBPX_PER_UNIT, Style, Tone, Ui, Variant,
-    WHEEL_UNIT_PIXEL, id, nak_main, read_events, read_input_text,
+    WHEEL_UNIT_PIXEL, id, nak_main,
 };
 
 mod libc;
@@ -480,7 +480,7 @@ unsafe fn end_timedemo(game: &mut Game, now_us: u64) {
 // Returns the motion of the mouse in sixteenths of a count.
 fn read_input(game: &mut Game, frame: &Frame, is_naming_save: bool, has_capture: bool) -> c_int {
     let mut motion_x: c_int = 0;
-    for event in read_events(frame) {
+    for event in frame.events() {
         if let Some(pointer) = event.pointer() {
             game.mouse_buttons = pointer.buttons;
             motion_x = motion_x.saturating_add(pointer.delta_x);
@@ -497,7 +497,7 @@ fn read_input(game: &mut Game, frame: &Frame, is_naming_save: bool, has_capture:
             && has_capture
             && is_naming_save
         {
-            let typed = read_input_text(frame, text.text_offset, text.text_len);
+            let typed = frame.read_input_text(text.text_offset, text.text_len);
             unsafe { queue_typed_keys(game, typed) };
         } else if let Some(key) = event.key()
             && has_capture

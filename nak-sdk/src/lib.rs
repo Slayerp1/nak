@@ -70,9 +70,9 @@ pub use nak_abi::{
 };
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, CHECKBOX_SIZE,
-    CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, Response,
-    Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInputBuffer, TextSource, Theme, Tone, Variant,
-    blend_opaque, child_id, icon_text, id, item_id, item_index, premultiply, with_alpha,
+    CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, Style,
+    TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInputBuffer, TextSource, Theme, Tone, Variant, blend_opaque,
+    child_id, icon_text, id, item_id, item_index, premultiply, with_alpha,
 };
 
 #[doc(hidden)]
@@ -293,22 +293,8 @@ impl ElementSink for ArenaSink {
     }
 
     fn read_text_splice(&self) -> Option<TextSpliceInput<'_>> {
-        let offset = TEXT_SPLICE_OFFSET.load(Ordering::Relaxed);
-        if offset == 0 {
-            return None;
-        }
-        // @SAFETY run_frame stores the address of the TextSplice at the 8-byte aligned start of the input region, which the
-        // Host wrote before render() and the guest never writes
-        let splice = unsafe { locate(offset).cast::<nak_abi::TextSplice>().read() };
-        let bytes_offset = offset + size_of::<nak_abi::TextSplice>() as u32;
-        // @SAFETY the inserted_len bytes after the TextSplice lie inside the input region and hold valid UTF-8 from the Host
-        let inserted = unsafe {
-            core::str::from_utf8_unchecked(core::slice::from_raw_parts(
-                locate(bytes_offset),
-                splice.inserted_len as usize,
-            ))
-        };
-        Some(TextSpliceInput { splice, inserted })
+        // @SAFETY ArenaSink lives only during run_frame while the input region written by the Host stays immutable
+        unsafe { read_frame_splice() }
     }
 
     #[inline]
@@ -585,13 +571,13 @@ impl<const N: usize> Default for TextBuffer<N> {
     }
 }
 
-/// The input the Host wrote for the frame that `render` draws. The size of the viewport and the ids under the pointer
-/// are read through `Ui::viewport_w`, `Ui::viewport_h` and `Ui::is_hovered`, which tell the Host when to run `render`
-/// again.
+/// What happened since the previous `render()`, as the Host wrote it for this frame. Reading `Frame` costs no extra wake.
+/// Viewport size and hover queries live on `Ui` (`Ui::viewport_w`, `Ui::viewport_h`, `Ui::is_hovered`) because asking them
+/// tells the Host when to run `render()` again.
 /// A pixel canvas takes its size in device pixels from `WatchEntry::dev_inner_w` and `dev_inner_h`.
 ///
-/// Only `nak_main!` hands one out, borrowed for one call of `render`, so `read_events`, `read_watches` and
-/// `read_input_text` read the input region the Host wrote for that frame.
+/// Only `nak_main!` hands one out, borrowed for one call of `render`, so `events`, `watches`, `find_watch`,
+/// `read_input_text`, `submitted_id`, and `sync_text` read the input region the Host wrote for that frame.
 #[repr(transparent)]
 pub struct Frame(FrameContext);
 
@@ -614,6 +600,77 @@ impl Frame {
     #[inline]
     pub fn focused_id(&self) -> u64 {
         self.0.focused_id
+    }
+
+    /// The id of the text input where Enter was pressed, or Ctrl+Enter in a text area, since the previous `render()`, or 0.
+    /// The Host always sends pending edits in an earlier frame before Enter, so the field's `TextBuffer` already holds the
+    /// submitted text when this returns its id.
+    #[inline]
+    pub fn submitted_id(&self) -> u64 {
+        if self.0.input_flags & FRAME_INPUT_TEXT_SUBMITTED == 0 {
+            return 0;
+        }
+        // @SAFETY Only run_frame constructs Frame for the active render call, so the input region lives for self
+        unsafe { read_frame_splice() }.map_or(0, |input| input.splice.field_id)
+    }
+
+    /// Applies the user's edit in field `id` since the previous `render()` into `buffer`.
+    /// Call this at the top of `render()` only when you read `buffer` before emitting its `Ui::text_field` or
+    /// `Ui::text_area` (such as a live search filter or a header button checking `buffer.is_empty()`). Fields read only on
+    /// `submitted_id()` or clicks need no call, because `Ui::text_field` syncs automatically and edits arrive before submit.
+    #[inline]
+    pub fn sync_text(&self, id: u64, buffer: &mut impl TextInputBuffer) {
+        if self.0.input_flags & FRAME_INPUT_TEXT_EDITED == 0 {
+            return;
+        }
+        // @SAFETY Only run_frame constructs Frame for the active render call, so the input region lives for self
+        if let Some(input) = unsafe { read_frame_splice() }
+            && input.splice.field_id == id
+        {
+            buffer.apply_splice(&input.splice, input.inserted);
+        }
+    }
+
+    /// The events of the input region of this frame, oldest first.
+    #[inline]
+    pub fn events(&self) -> &[InputEvent] {
+        // @SAFETY Only run_frame makes a Frame, for the frame the Host wrote with events_count aligned events at
+        // events_offset inside the input region, and the slice lives no longer than that call of render
+        unsafe { read_input_slice(self.0.events_offset, self.0.events_count) }
+    }
+
+    /// The boxes of the watched elements after the last layout of the Host, in the order of the elements.
+    #[inline]
+    pub fn watches(&self) -> &[WatchEntry] {
+        // @SAFETY Only run_frame makes a Frame, for the frame the Host wrote with watch_count aligned entries at
+        // watch_offset inside the input region, and the slice lives no longer than that call of render
+        unsafe { read_input_slice(self.0.watch_offset, self.0.watch_count) }
+    }
+
+    /// Finds the `WatchEntry` of element `id` from the last Host layout, or `None` in the first frame and in the frame that
+    /// first watches `id`.
+    #[inline]
+    pub fn find_watch(&self, id: u64) -> Option<&WatchEntry> {
+        self.watches().iter().find(|entry| entry.id == id)
+    }
+
+    /// Reads a UTF-8 slice from the frame's input region, such as the committed text of a `TextCommittedEvent` or the locale
+    /// of an `EnvironmentEvent`.
+    /// Returns an empty string if the range falls outside the input region or holds no whole characters of UTF-8. The slice
+    /// stays valid until `render` returns, so `Ui::text` can reference it with no copy.
+    // @PERF Out of line, because the check of the UTF-8 inlined into the event loop of DOOM left its Timedemo 0.5 to 7 %
+    // slower
+    #[inline(never)]
+    pub fn read_input_text(&self, offset: u32, len: u32) -> &str {
+        let input_base = self.0.calculate_input_base();
+        let arena_end = self.0.frame_arena_offset + self.0.frame_arena_size;
+        if len == 0 || offset < input_base || offset > arena_end || len > arena_end - offset {
+            return "";
+        }
+        // @SAFETY Only run_frame makes a Frame, so the range lies inside the input region the Host wrote, and the slice
+        // lives no longer than that call of render
+        let bytes = unsafe { core::slice::from_raw_parts(locate(offset), len as usize) };
+        core::str::from_utf8(bytes).unwrap_or("")
     }
 
     /// Microseconds since `nak` started, in whole milliseconds. It never goes back, and `Ui::request_redraw_at` takes a
@@ -783,44 +840,6 @@ pub fn heap_alloc_slice<T: Copy>(len: usize, fill: T) -> Option<&'static mut [T]
     Some(unsafe { core::slice::from_raw_parts_mut(start, len) })
 }
 
-/// The events of the input region of `frame`, oldest first.
-pub fn read_events(frame: &Frame) -> &[InputEvent] {
-    // @SAFETY Only `run_frame` makes a `Frame`, for the frame the Host wrote with `events_count` aligned events at
-    // `events_offset` inside the input region, and the slice lives no longer than that call of `render`
-    unsafe { read_input_slice(frame.0.events_offset, frame.0.events_count) }
-}
-
-/// The boxes of the watched elements after the last layout of the Host, in the order of the elements.
-pub fn read_watches(frame: &Frame) -> &[WatchEntry] {
-    // @SAFETY Only `run_frame` makes a `Frame`, for the frame the Host wrote with `watch_count` aligned entries at
-    // `watch_offset` inside the input region, and the slice lives no longer than that call of `render`
-    unsafe { read_input_slice(frame.0.watch_offset, frame.0.watch_count) }
-}
-
-/// `None` in the first frame and in the frame that first watches `id`.
-pub fn find_watch(frame: &Frame, id: u64) -> Option<&WatchEntry> {
-    read_watches(frame).iter().find(|entry| entry.id == id)
-}
-
-/// Reads a UTF-8 slice from the frame's input region, such as the committed text of a
-/// `TextCommittedEvent` or the locale of an `EnvironmentEvent`.
-/// Returns an empty string if the range falls outside the input region or holds no whole characters of UTF-8. The
-/// slice stays valid until `render` returns, so `Ui::text` can reference it with no copy.
-// @PERF Out of line, because the check of the UTF-8 inlined into the event loop of DOOM left its Timedemo 0.5 to 7 %
-// slower
-#[inline(never)]
-pub fn read_input_text(frame: &Frame, offset: u32, len: u32) -> &str {
-    let input_base = frame.0.calculate_input_base();
-    let arena_end = frame.0.frame_arena_offset + frame.0.frame_arena_size;
-    if len == 0 || offset < input_base || offset > arena_end || len > arena_end - offset {
-        return "";
-    }
-    // @SAFETY Only `run_frame` makes a `Frame`, so the range lies inside the input region the Host wrote, and the slice
-    // lives no longer than that call of `render`
-    let bytes = unsafe { core::slice::from_raw_parts(locate(offset), len as usize) };
-    core::str::from_utf8(bytes).unwrap_or("")
-}
-
 #[doc(hidden)]
 pub const fn calculate_app_id(name: &str) -> [u8; 16] {
     let bytes = name.as_bytes();
@@ -910,6 +929,29 @@ impl fmt::Write for ArenaWriter {
         self.written += s.len() as u32;
         Ok(())
     }
+}
+
+/// # Safety
+///
+/// The caller guarantees the active `render()` frame is still running, so the `TextSplice` and its UTF-8 bytes stored at
+/// `TEXT_SPLICE_OFFSET` by `run_frame` stay valid and immutable for `'a`.
+unsafe fn read_frame_splice<'a>() -> Option<TextSpliceInput<'a>> {
+    let offset = TEXT_SPLICE_OFFSET.load(Ordering::Relaxed);
+    if offset == 0 {
+        return None;
+    }
+    // @SAFETY run_frame stores the address of the TextSplice at the 8-byte aligned start of the input region, which the
+    // Host wrote before render() and the guest never writes
+    let splice = unsafe { locate(offset).cast::<nak_abi::TextSplice>().read() };
+    let bytes_offset = offset + size_of::<nak_abi::TextSplice>() as u32;
+    // @SAFETY the inserted_len bytes after the TextSplice lie inside the input region and hold valid UTF-8 from the Host
+    let inserted = unsafe {
+        core::str::from_utf8_unchecked(core::slice::from_raw_parts(
+            locate(bytes_offset),
+            splice.inserted_len as usize,
+        ))
+    };
+    Some(TextSpliceInput { splice, inserted })
 }
 
 /// # Safety
@@ -1049,6 +1091,6 @@ mod tests {
             host_input_bytes: 0x100,
             ..FrameContext::default()
         });
-        assert_eq!(read_input_text(&frame, 0x3000, 4), "");
+        assert_eq!(frame.read_input_text(0x3000, 4), "");
     }
 }

@@ -69,13 +69,17 @@ struct App {
     clicks: u32,
 }
 
-fn render(ui: &mut Ui, _frame: &Frame, app: &mut App) {
+fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+    // === Step 1. Read frame input and update app state ===
+    if frame.clicked_id() == ADD {
+        app.clicks += 1;
+    }
+
+    // === Step 2. Emit the UI tree ===
     // Copy the &'static Theme reference once so closures can use it concisely.
     let theme = ui.theme;
     ui.container(Style::new().col().pad(24).gap(12).bg(theme.bg), |ui| {
-        if ui.button(ADD, "Add", Variant::Primary).clicked {
-            app.clicks += 1;
-        }
+        ui.button(ADD, "Add", Variant::Primary);
         ui.text(Style::new(), ("Clicks: ", app.clicks));
     });
 }
@@ -141,6 +145,32 @@ You can also render an app's first frame headlessly to a PNG for visual checks w
 
 ## How NAK Apps Work
 
+### Mental model: Host vs Guest
+
+In NAK, you do not run a 60 FPS loop by default. Between events your app consumes **zero CPU**, so the first design question for any behavior is: **is this the Host's job or my guest app's job?**
+
+| What you want | Who does it | What to use | Guest `render()` runs? |
+| :--- | :--- | :--- | :--- |
+| Hover and pressed look (colors, border, radius, shadow) | **Host** | `Style::hover(Paint)`, `Style::active(Paint)` | **No** (0 guest CPU) |
+| Reflow, wrapping, grids, masonry, fluid sizing | **Host** | `Style::wrap`, `row_or_col`, `masonry`, `cq_track` / `cq_*` | **No** |
+| Scrolling, scrollbars, sticky headers, text selection, typing & caret | **Host** | `Style::scroll_y`, `scroll_x`, `sticky_y`, `ui.text_field` | Only when text changes or a watched list nears its edge |
+| Cursor shape and pointer drag capture | **Host** | `Style::cursor(Cursor::...)`, `Style::draggable()` | On drag moves/release |
+| App state changes (clicks, Enter, focus, keys, timers, watches) | **Guest** | Read `frame` (`clicked_id`, `submitted_id`, `focused_id`, `events`, `find_watch`) | Once per event |
+| Structural UI changes on hover or viewport width | **Guest** | Query `ui` (`ui.is_hovered(ID)`, `ui.viewport_w()`, `ui.viewport_h()`) | When hover changes or viewport crosses a compared width |
+
+The boundary between `frame` and `ui` follows one rule:
+
+- **`frame` (`&Frame`)** tells you what happened since the previous `render()`. Reading `frame` is free and never causes extra wakes.
+- **`ui` (`&mut Ui`)** is what you draw and what you ask from the Host. Querying `ui.viewport_w()`, `ui.viewport_h()`, or `ui.is_hovered(ID)` tells the Host when to run `render()` again.
+
+### The three steps inside `render()`
+
+Every guest follows the same top-down flow so every widget in the frame sees the updated state with zero stale UI:
+
+1. **Step 0 (optional, first frame only):** Check `if frame.is_first_frame()` to run one-time setup, such as initial defaults or heap allocations (see [First-frame initialization](#first-frame-initialization)).
+2. **Step 1 (read `frame`, update `app`):** Handle discrete events (`frame.clicked_id()`, `frame.submitted_id()`, `frame.focused_id()`), drain `frame.events()`, read `frame.find_watch(ID)`, and call `frame.sync_text(ID, &mut app.buf)` only if you read a text buffer before emitting its field during live typing.
+3. **Step 2 (emit into `ui`):** Emit the full UI tree from the updated `app` state, along with any `ui` queries or requests this frame needs (`ui.viewport_w()`, `ui.is_hovered(ID)`, `ui.title()`, `ui.request_redraw()`, `ui.request_focus()`).
+
 ### Event-driven immediate-mode UI
 
 Every time `nak` invokes `render(ui, frame, app)`, your app emits its full UI tree for the current state. Building the UI performs **zero heap allocations** (no allocator, no garbage collector, no virtual DOM): every element, formatted string, and style extension is written directly into a pre-allocated Frame Arena that resets for free after each frame. Your persistent state lives in `App`, and between events your app consumes zero CPU.
@@ -148,7 +178,7 @@ Every time `nak` invokes `render(ui, frame, app)`, your app emits its full UI tr
 `nak` calls `render` on:
 
 - Initial load
-- Clicks, keyboard activation (Tab / Enter / Space), and text input edits
+- Clicks, keyboard activation (Tab / Enter / Space), and text input edits (edits always arrive in an earlier frame before Enter)
 - Hover changes for elements you query with `ui.is_hovered(id)`
 - Scheduled redraws and timers (`request_redraw`, `request_redraw_at`, `request_wake_at`)
 - Watch notifications (`Style::watch_size_and_visibility()` / `Style::watch_scroll()`) and raw input capture (`ui.request_capture()`)
@@ -161,20 +191,20 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 
 - **Tree and root:** `ui.container(style, |ui| ...)` creates a parent node whose children are emitted inside the closure. The first element is the root container.
 - **Scrolling:** A container scrolls vertically only with `Style::scroll_y()`, and the root needs it too. Any other container cuts off what overflows its box. A scroll container other than the root needs an ID that no other scroll container of the frame uses. The client keeps its scroll by that ID from frame to frame. A frame that breaks this fails with an error that names the element. Give a pane `expand_h().scroll_y()` to fill the height its parent has left and scroll the rest. `hide_scrollbar()` leaves the scrollbar undrawn, and the container still scrolls. `Style::scroll_x()` scrolls a container sideways by the same rules. In a `.scroll_x()` column, a row of fixed cells keeps its width, and wrapping text wraps at the container. `Style::stick_to_bottom()` keeps a chat or a log at its bottom while new content arrives. A scroll up lets it go, and `End` holds it at the bottom again. A scrolled container keeps the element in view where it was when content above it grows or shrinks, as browsers do. That element needs an ID. Give rows IDs that stay with them, such as `item_id("msg", n)` counted from the bottom for older messages. The `Scroll` section of [`showcase`](showcase/src/main.rs) uses all of them except `hide_scrollbar()`.
-- **Long lists:** `Style::virtual_list(above_h, below_h)` makes a column that holds only the rows near the view. It fills the width of its parent, and a narrower list sets `max_w`. Put it inside a scroll container with an ID, such as a `col().h(300).scroll_y()`, or in a page that scrolls. Give the list an ID and no height. `above_h` is your estimate of the height of the rows above the first row you write. `below_h` is the same for the rows after the last one. Each is 0 where that end of the list is written. The client scrolls over every row and runs `render` when the view nears an end of your rows. Read the list with `find_watch(frame, LIST)`. Its `h` is the height of the view, and its `scroll_y` the top of the view inside the list. Write rows around the row of its `anchor_id`, which `item_index(anchor_id, "row")` gives. Write `(h + anchor_offset).max(0)` of height above that row and `(2 * h - anchor_offset).max(h)` from its top down. Count rows by `rendered_h / rows_written` of your last frame. Count by your estimate before the first entry, and when your last frame wrote no row. With an `anchor_id` of 0, start at the row your estimate puts at `scroll_y.max(0)`, at most the last row. End the range at the count of rows. `above_h` is the first written row times your estimate of a row and its gap. `below_h` is the rows after the last written row times the same. The client keeps the row on screen in place when an estimate is off. The `100,000 rows` card of [`showcase`](showcase/src/main.rs) follows these steps.
+- **Long lists:** `Style::virtual_list(above_h, below_h)` makes a column that holds only the rows near the view. It fills the width of its parent, and a narrower list sets `max_w`. Put it inside a scroll container with an ID, such as a `col().h(300).scroll_y()`, or in a page that scrolls. Give the list an ID and no height. `above_h` is your estimate of the height of the rows above the first row you write. `below_h` is the same for the rows after the last one. Each is 0 where that end of the list is written. The client scrolls over every row and runs `render` when the view nears an end of your rows. Read the list with `frame.find_watch(LIST)`. Its `h` is the height of the view, and its `scroll_y` the top of the view inside the list. Write rows around the row of its `anchor_id`, which `item_index(anchor_id, "row")` gives. Write `(h + anchor_offset).max(0)` of height above that row and `(2 * h - anchor_offset).max(h)` from its top down. Count rows by `rendered_h / rows_written` of your last frame. Count by your estimate before the first entry, and when your last frame wrote no row. With an `anchor_id` of 0, start at the row your estimate puts at `scroll_y.max(0)`, at most the last row. End the range at the count of rows. `above_h` is the first written row times your estimate of a row and its gap. `below_h` is the rows after the last written row times the same. The client keeps the row on screen in place when an estimate is off. The `100,000 rows` card of [`showcase`](showcase/src/main.rs) follows these steps.
 - **Sticky headers and bars:** `Style::sticky_y()` keeps an element in the flow and holds it at the top while its scroll container scrolls. It sticks to the nearest container above it that scrolls on y, or to the page. It never leaves its parent, so a section header gives way to the next section. `anchor_bottom()` holds it at the bottom, and `offset(x, y)` sets its distance from the edge. `sticky_x()` and `sticky_xy()` hold the first column and the corner of a table that scrolls sideways. Give it a background, since the content scrolls under it. The bar and the `Scroll` section of [`showcase`](showcase/src/main.rs) use `sticky_y()`, `sticky_x()`, `sticky_xy()` and `anchor_bottom()`.
-- **Styles and units:** Chain methods on `Style::new()`, for example `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`. Sizes are integer logical pixels, which the client draws at the display scale. A pixel canvas takes its size in device pixels from `dev_inner_w` and `dev_inner_h` of `find_watch`, as in [Heap-allocated pixel canvas](#heap-allocated-pixel-canvas). `Style` colors are straight-alpha `0xRRGGBBAA`.
+- **Styles and units:** Chain methods on `Style::new()`, for example `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`. Sizes are integer logical pixels, which the client draws at the display scale. A pixel canvas takes its size in device pixels from `dev_inner_w` and `dev_inner_h` of `frame.find_watch`, as in [Heap-allocated pixel canvas](#heap-allocated-pixel-canvas). `Style` colors are straight-alpha `0xRRGGBBAA`.
 - **Responsive layout:** A page adapts at three levels, and [`responsive`](responsive/src/main.rs) uses all three. At level 1, the layout modes of `Style` reflow the content with no guest code. These are `expand_w`, `w_permille`, `min_w`/`max_w`, `wrap`, `row_or_col` and `masonry`. At level 2, fluid lengths scale paddings, gaps, text and sizes with the width of a container, also with no guest code. At level 3, for another tree at some sizes, compare `ui.viewport_w()` or `ui.viewport_h()` with a size in logical pixels. `ui.viewport_w().below(600)` is true below 600 pixels, and `at_least(600)` from 600 up. A resize runs `render` only when the viewport crosses a size your last frame compared it with. Compare in every frame, since a result kept in your app state records no size. A sidebar of fixed width fits from `at_least(sidebar_w + content_min_w)` when both are sizes your app knows. `every_px()` returns the size itself and runs `render` on every pixel of a drag.
 - **Fluid lengths:** `cq_track(floor, ceil)` makes a container a track whose progress runs from 0 to 1 as its inner width grows from `floor` to `ceil`. `cq_pad`, `cq_gap`, `cq_font_size`, `cq_radius`, `cq_shadow`, `cq_w` and `cq_h` each take the value of a length at the floor and its value at the ceil. `Style::new().cq_pad(12, 24)` gives a padding of 12 at the floor and 24 at the ceil. `cq_pad_xy([12, 24], [8, 16])` takes one such pair for the left and right sides and one for the top and bottom. An element follows the nearest track above it, and `cq_of(name)` picks the nearest track named with `cq_name(name)`. An element with no track above it stays as written. A track needs `expand_w`, a width or a share, since a track with no width keeps the width of its content. The `Fluid` section of [`showcase`](showcase/src/main.rs) uses all of them.
 - **Borders on some sides:** `border_bottom(theme.border, 1)` draws the border on the bottom side only. `border_top`, `border_right` and `border_left` add their sides, and all sides share one color and one width.
 - **Cursors and drag handles:** `cursor(Cursor::ColResize)` sets the pointer cursor over an element and its children, and the nearest hint above the pointer wins. The hint of a parent never reaches a disabled control. `draggable()` turns an element with an ID into a drag handle. A left press on it starts no text selection and keeps its cursor until the release. Each pointer move, release, and cancel of the drag runs `render`. `ui.resize_edge_x(id, is_dragging)`, `ui.resize_edge_y` and `ui.resize_corner` write ready handles with a grip icon. Their `style_*` forms take another icon or child. [`fluid`](fluid/src/main.rs) uses all of them.
-- **IDs and interaction:** Elements receive clicks and hover only when given an ID via `id("save")` or `item_id("row", i)` (pass `DISABLED_ID` to disable a control, or `0` to let pointer events pass through to the parent). Widget builders return a `Response` with `clicked`, `focused`, `edited`, and `submitted`. Keyboard Tab navigation and Enter/Space activation work automatically across interactive controls.
+- **IDs and interaction:** Elements receive clicks, focus, and hover only when given an ID via `id("save")` or `item_id("row", i)` (pass `DISABLED_ID` to disable a control, or `0` to let pointer events pass through to the parent). Read clicks, submissions, and focus at the top of `render` via `frame.clicked_id()`, `frame.submitted_id()`, and `frame.focused_id()`. Keyboard Tab navigation and Enter/Space activation work automatically across interactive controls.
 
 ### Timers, raw input, and titles
 
 - **Animations:** Call `ui.request_redraw()` each frame while animating, and drive motion from `frame.timestamp_us()`.
 - **Scheduled wakes:** Call `ui.request_redraw_at(ts)` for a one-shot frame while the tab is visible, or `ui.request_wake_at(ts)` to keep ticking even while the tab is hidden (check `frame.is_hidden()` to skip building UI while hidden, as in [`clock`](clock/src/main.rs)).
-- **Game / canvas input:** Call `ui.request_capture()` to lock and capture keyboard and mouse input on a click in the pane, or on Enter while no control or field of the pane has the focus, then read events via `read_events(frame)` and check held keys with `frame.is_scancode_down(HID_KEY_W)`.
+- **Game / canvas input:** Call `ui.request_capture()` to lock and capture keyboard and mouse input on a click in the pane, or on Enter while no control or field of the pane has the focus, then read events via `frame.events()` and check held keys with `frame.is_scancode_down(HID_KEY_W)`.
 - **Dynamic titles:** Call `ui.title("Inbox (3)")` (or `ui.title_copy(&buf)`) to change the tab and window title for the current frame, overriding the default title set in `nak_main!`.
 
 ### Typography and fonts
@@ -240,16 +270,20 @@ To group parent and child styles together without collisions (the Rust equivalen
 
 ### Handle events at the top of `render`
 
-In immediate mode, checking `response.clicked` halfway through `render` means anything emitted earlier in the frame still reflects the old state. To avoid a one-frame lag, handle clicks and field submissions at the top of `render`:
+Read all frame inputs and mutate `app` before emitting any UI so every element in the frame reflects the new state:
 
 ```rust
+// Clicks, list items, and Enter submissions all share one u64 id pattern.
 if let Some(i) = item_index(frame.clicked_id(), "row") {
     app.selected = i;
 }
-ui.sync_text(SEARCH, &mut app.query);
-if ui.respond(SEARCH).submitted {
+if frame.submitted_id() == SEARCH || frame.clicked_id() == SUBMIT {
     app.submitted_count += 1;
 }
+
+// Call frame.sync_text only if you read a buffer before emitting its text_field during live typing
+// (for example, a live search filter or a header button checking app.query.is_empty()).
+frame.sync_text(FILTER, &mut app.filter);
 ```
 
 ### Fixed array of text inputs in `App`
@@ -282,10 +316,11 @@ fn render(ui: &mut Ui, _frame: &Frame, app: &mut App) {
 nak_main!(render, state: App = App { pixels: &mut [] });
 ```
 
-To size a canvas dynamically to its laid-out box (as in [`showcase`](showcase/src/main.rs)), attach `Style::watch_size_and_visibility()` and read its dimensions with `find_watch`. The box is in logical pixels, and `dev_inner_w` and `dev_inner_h` are device pixels. The buffer of `WIDTH` by `HEIGHT` pixels has room for the box at the largest display scale the app supports:
+To size a canvas dynamically to its laid-out box (as in [`showcase`](showcase/src/main.rs)), attach `Style::watch_size_and_visibility()` and read its dimensions with `frame.find_watch`. The box is in logical pixels, and `dev_inner_w` and `dev_inner_h` are device pixels. The buffer of `WIDTH` by `HEIGHT` pixels has room for the box at the largest display scale the app supports:
 
 ```rust
-let [w, h] = find_watch(frame, CANVAS)
+let [w, h] = frame
+    .find_watch(CANVAS)
     .map_or([1, 1], |entry| [entry.dev_inner_w.clamp(1, WIDTH as u16), entry.dev_inner_h.clamp(1, HEIGHT as u16)]);
 let canvas = Style::new().id(CANVAS).watch_size_and_visibility().expand_w().h(64).max_w(MAX_W);
 ui.pixels(canvas, &app.pixels[..usize::from(w) * usize::from(h)], w, h);

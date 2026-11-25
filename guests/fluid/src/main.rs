@@ -4,7 +4,7 @@
 use nak_sdk::{
     Frame, POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP,
     POINTER_BUTTON_PRIMARY, Paint, SUBPX_PER_UNIT, Style, Tone, Ui, Variant, child_id, id,
-    nak_main, read_events, with_alpha,
+    nak_main, with_alpha,
 };
 
 const PAGE: u8 = 1;
@@ -132,12 +132,16 @@ fn init(app: &mut App) {
 }
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+    // === Step 0. One-time first-frame setup ===
     if frame.is_first_frame() {
         init(app);
     }
+
+    // === Step 1. Read frame input and update app state ===
     apply_clicks(app, frame.clicked_id());
     apply_drag(frame, app);
 
+    // === Step 2. Emit the UI tree ===
     let track_root = app.tab == TAB_PLAYGROUND || app.use_cq;
     let root_base = Style::new().col().scroll_y().bg(ui.theme.bg);
     let root = if track_root {
@@ -189,7 +193,7 @@ fn apply_clicks(app: &mut App, clicked_id: u64) {
 }
 
 fn apply_drag(frame: &Frame, app: &mut App) {
-    for event in read_events(frame) {
+    for event in frame.events() {
         let Some(pointer) = event.pointer() else {
             continue;
         };

@@ -6,7 +6,7 @@ use nak_sdk::{
     HID_KEY_ARROW_UP, HID_KEY_BACKSPACE, HID_KEY_D, HID_KEY_E, HID_KEY_ENTER, HID_KEY_ESCAPE,
     HID_KEY_Q, HID_KEY_R, HID_KEY_S, HID_KEY_SHIFT_LEFT, HID_KEY_SPACE, HID_KEY_TAB, HID_KEY_W,
     HID_KEY_Y, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, Style, TextBuffer, Tone, Ui, id,
-    nak_main, read_events, read_input_text,
+    nak_main,
 };
 
 const HINT: &str = "Click here or press Enter to send the keys and the mouse to this pane, and hold Esc to take them back.";
@@ -71,8 +71,11 @@ impl MouseButton {
 }
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
-    ui.request_capture();
+    // === Step 1. Read frame input and update app state ===
     read_input(frame, app);
+
+    // === Step 2. Request host capture and emit the UI tree ===
+    ui.request_capture();
     let theme = ui.theme;
     let page = Style::new()
         .col()
@@ -129,7 +132,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
 
 // Drain raw pointer, wheel, and committed text events delivered since the previous frame
 fn read_input(frame: &Frame, app: &mut App) {
-    for event in read_events(frame) {
+    for event in frame.events() {
         if let Some(pointer) = event.pointer() {
             app.buttons = pointer.buttons;
             app.motion[0] = app.motion[0].wrapping_add(pointer.delta_x);
@@ -138,7 +141,7 @@ fn read_input(frame: &Frame, app: &mut App) {
             app.wheel = app.wheel.wrapping_add(wheel.dy_subpx);
         } else if let Some(text) = event.text_committed() {
             app.typed
-                .set(read_input_text(frame, text.text_offset, text.text_len));
+                .set(frame.read_input_text(text.text_offset, text.text_len));
         }
     }
 }

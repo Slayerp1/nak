@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use nak_sdk::{Frame, Style, Ui, nak_main, read_events};
+use nak_sdk::{Frame, Style, Ui, nak_main};
 
 const MS_PER_SECOND: u64 = 1000;
 const MS_PER_MINUTE: i64 = 60_000;
@@ -18,8 +18,9 @@ struct App {
 }
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+    // === Step 1. Read frame input and update app state ===
     // Read the host timezone offset delivered via EnvironmentEvent
-    for event in read_events(frame) {
+    for event in frame.events() {
         if let Some(environment) = event.environment() {
             app.utc_offset_minutes = environment.utc_offset_minutes;
         }
@@ -28,6 +29,8 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let second_of_day = (local_ms.max(0) as u64 / MS_PER_SECOND) % SECONDS_PER_DAY;
     format_time(second_of_day, &mut app.time);
     let time = core::str::from_utf8(&app.time).unwrap_or_default();
+
+    // === Step 2. Update title, schedule next wake, and emit the UI tree ===
     ui.title(time);
     // Schedule the next wake on the exact second boundary even while the tab is hidden
     let left_ms = MS_PER_SECOND - frame.wall_clock_ms() % MS_PER_SECOND;

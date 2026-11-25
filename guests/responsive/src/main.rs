@@ -69,9 +69,13 @@ struct App {
 }
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+    // === Step 1. Read frame input and update app state ===
     app.renders += 1;
-    ui.sync_text(FILTER, &mut app.filter);
+    // Sync filter before emitting so live filtering below sees the latest keystroke
+    frame.sync_text(FILTER, &mut app.filter);
     apply_click(app, frame.clicked_id());
+
+    // === Step 2. Query viewport ranges and emit the UI tree ===
     // Level 3. Each comparison narrows the widths this frame holds for. Compare in every frame, since a result kept in
     // App records no width and the Host would never run render to update it.
     let has_sidebar = ui.viewport_w().at_least(SIDEBAR_W + CONTENT_MIN_W);

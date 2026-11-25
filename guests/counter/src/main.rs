@@ -13,7 +13,8 @@ struct App {
 }
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
-    // Handle clicks at the top of render so every element below reflects the updated state
+    // === Step 1. Read frame input and update app state ===
+    // Handle clicks before emitting elements so every widget below reflects the updated state
     match frame.clicked_id() {
         MINUS => app.count -= 1,
         PLUS => app.count += 1,
@@ -24,6 +25,8 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     if frame.clicked_id() != 0 {
         app.presses += 1;
     }
+
+    // === Step 2. Emit the UI tree ===
     // Copy the theme reference once so inner closures stay concise
     let theme = ui.theme;
     let root = Style::new().col().pad(24).gap(16).bg(theme.bg);

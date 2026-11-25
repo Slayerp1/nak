@@ -14,14 +14,14 @@ struct App {
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     // Handle clicks at the top of render so every element below reflects the updated state
-    match frame.clicked_id {
+    match frame.clicked_id() {
         MINUS => app.count -= 1,
         PLUS => app.count += 1,
         RESET => app.count = 0,
         _ => {}
     }
     // 0 means no interactive element with an id was clicked in this frame
-    if frame.clicked_id != 0 {
+    if frame.clicked_id() != 0 {
         app.presses += 1;
     }
     // Copy the theme reference once so inner closures stay concise

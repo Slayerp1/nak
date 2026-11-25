@@ -302,9 +302,9 @@ fn render(ui: &mut Ui, frame: &Frame) {
     // @SAFETY no DG_ callback touches GAME, so its reference may live across the calls into the C code
     let game = unsafe { &mut *GAME.as_ptr() };
     if game.stop.is_none() {
-        unsafe { (*CLOCK.as_ptr()).now_ms = (frame.timestamp_us / 1000) as u32 };
-        if frame.clicked_id == TIMEDEMO_BUTTON {
-            unsafe { switch_timedemo(game, frame.timestamp_us) };
+        unsafe { (*CLOCK.as_ptr()).now_ms = (frame.timestamp_us() / 1000) as u32 };
+        if frame.clicked_id() == TIMEDEMO_BUTTON {
+            unsafe { switch_timedemo(game, frame.timestamp_us()) };
         }
         if unsafe { advance_game(game, frame) }.is_none() {
             game.stop = Some(if unsafe { nak_doom_exit_status } == 0 {
@@ -316,7 +316,7 @@ fn render(ui: &mut Ui, frame: &Frame) {
     }
     let drawn_frames = unsafe { (*SCREEN.as_ptr()).drawn_frames };
     game.draw_rate
-        .record_frames(frame.timestamp_us, drawn_frames);
+        .record_frames(frame.timestamp_us(), drawn_frames);
     write_page(ui, frame, game);
     if game.stop.is_none() {
         if game.timedemo.is_some() || game.owes_display || game.wheel.is_pending() {
@@ -324,7 +324,7 @@ fn render(ui: &mut Ui, frame: &Frame) {
         } else {
             // The floor keeps the pane waking once the u32 clock of I_GetTime wraps after 34 hours of play
             let wait_ms = unsafe { nak_doom_calculate_tic_wait_ms() }.max(1) as u64;
-            ui.request_redraw_at(frame.timestamp_us + wait_ms * 1000);
+            ui.request_redraw_at(frame.timestamp_us() + wait_ms * 1000);
         }
         if !ui.is_hovered(TIMEDEMO_BUTTON) {
             ui.request_capture();
@@ -339,7 +339,7 @@ fn run_doom(call: unsafe extern "C" fn()) -> Option<()> {
 unsafe fn advance_game(game: &mut Game, frame: &Frame) -> Option<()> {
     unsafe {
         let is_naming_save = saveStringEnter != 0;
-        let has_capture = frame.input_flags & FRAME_INPUT_HAS_CAPTURE != 0;
+        let has_capture = frame.input_flags() & FRAME_INPUT_HAS_CAPTURE != 0;
         let motion_x = read_input(game, frame, is_naming_save, has_capture);
         let held = calculate_held_buttons(game, frame, has_capture);
         // @INVARIANT While a save is named the buttons keep only Enter, Esc and Backspace, and the restricted value is the one kept, so a W held at the start sends its keyup and the end sends no keyup without its keydown
@@ -409,7 +409,7 @@ unsafe fn advance_game(game: &mut Game, frame: &Frame) -> Option<()> {
             advancedemo = 0;
             G_DeferedPlayDemo(FIRST_DEMO.as_ptr().cast_mut());
         } else if demoplayback == 0 {
-            end_timedemo(game, frame.timestamp_us);
+            end_timedemo(game, frame.timestamp_us());
         }
         // A tic that opened a file saved, loaded or listed the saved games, and its drawing waits for the next render so the two costs never share one fuel budget
         if libc::take_file_opened() {
@@ -662,7 +662,7 @@ fn write_hud(ui: &mut Ui, frame: &Frame, hud: &HudForm, width: u16, game: &Game)
                 ui.text(text, OUTSIDE_LEVEL_TITLE);
             }
             ui.element(spacer);
-            if frame.input_flags & FRAME_INPUT_HAS_CAPTURE == 0 {
+            if frame.input_flags() & FRAME_INPUT_HAS_CAPTURE == 0 {
                 ui.text(text.text_color(theme.text_muted), hud.play_hint);
             }
         }

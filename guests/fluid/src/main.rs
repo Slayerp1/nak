@@ -135,7 +135,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     if frame.is_first_frame() {
         init(app);
     }
-    apply_clicks(app, frame.clicked_id);
+    apply_clicks(app, frame.clicked_id());
     apply_drag(frame, app);
 
     let track_root = app.tab == TAB_PLAYGROUND || app.use_cq;
@@ -197,8 +197,8 @@ fn apply_drag(frame: &Frame, app: &mut App) {
         let y = pointer.y_subpx / SUBPX_PER_UNIT;
         match pointer.action {
             POINTER_ACTION_DOWN => {
-                if let Some(start_w) = read_handle_width(app, frame.clicked_id) {
-                    app.drag_handle = frame.clicked_id;
+                if let Some(start_w) = read_handle_width(app, frame.clicked_id()) {
+                    app.drag_handle = frame.clicked_id();
                     app.drag_start_x = x;
                     app.drag_start_y = y;
                     app.drag_start_w = start_w;

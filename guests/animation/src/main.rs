@@ -24,10 +24,10 @@ struct App {
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     if app.running {
         // Clamp each frame step so a paused or hidden tab never causes a large jump
-        app.elapsed_us += (frame.timestamp_us - app.last_us).min(MAX_STEP_US);
+        app.elapsed_us += (frame.timestamp_us() - app.last_us).min(MAX_STEP_US);
     }
-    app.last_us = frame.timestamp_us;
-    match frame.clicked_id {
+    app.last_us = frame.timestamp_us();
+    match frame.clicked_id() {
         PAUSE => app.running = !app.running,
         RESTART => app.elapsed_us = 0,
         _ => {}

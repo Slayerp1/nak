@@ -29,9 +29,8 @@
 //! modifiers chained with `Style::apply`.
 //! Styles with hover paints, size bounds, or fluid lengths (`Style<Ext>`) can be baked once
 //! before a loop with `Ui::bake`.
-//! Sizes are integer logical pixels, which the Host draws at the scale of the display in
-//! `FrameContext::scale_permille`, and colors are straight-alpha `0xRRGGBBAA` (`0xFF00_0080` is
-//! half-transparent red).
+//! Sizes are integer logical pixels, which the Host draws at the scale of the display, and colors
+//! are straight-alpha `0xRRGGBBAA` (`0xFF00_0080` is half-transparent red).
 //! Containers default to column layout unless `row` is set.
 //! `Style::new()` starts with a transparent `text_color` (`0`), so text elements must set
 //! `text_color` (such as `ui.theme.text`) to be visible.
@@ -898,7 +897,8 @@ impl<S: ElementSink> Ui<S> {
         self.redraw_requested
     }
 
-    /// Asks the Host to call `render()` again once `FrameContext::timestamp_us` has reached `timestamp_us`. The earliest time asked in a frame wins, and 0 asks for nothing.
+    /// Asks the Host to call `render()` again once `nak_sdk::Frame::timestamp_us` has reached `timestamp_us`. The
+    /// earliest time asked in a frame wins, and 0 asks for nothing.
     pub fn request_redraw_at(&mut self, timestamp_us: u64) {
         self.redraw_at_us = keep_earliest(self.redraw_at_us, timestamp_us);
     }
@@ -908,9 +908,9 @@ impl<S: ElementSink> Ui<S> {
         self.redraw_at_us
     }
 
-    /// Asks the Host to call `render()` again once `FrameContext::timestamp_us` has reached `timestamp_us`, also while the
-    /// View is hidden, as `FrameContext::wake_at_us` describes. A clock in a title asks for the next second. The earliest
-    /// time asked in a frame wins, and 0 asks for nothing.
+    /// Asks the Host to call `render()` again once `nak_sdk::Frame::timestamp_us` has reached `timestamp_us`, also
+    /// while the View is hidden, as `FrameContext::wake_at_us` describes. A clock in a title asks for the next second.
+    /// The earliest time asked in a frame wins, and 0 asks for nothing.
     pub fn request_wake_at(&mut self, timestamp_us: u64) {
         self.wake_at_us = keep_earliest(self.wake_at_us, timestamp_us);
     }
@@ -2472,7 +2472,8 @@ impl ViewportSize<'_> {
 #[derive(Copy, Clone)]
 pub struct Response {
     /// The left button pressed the element since the previous `render()`. Elements written before the check in this `render()` were written with the state from before the press.
-    /// A guest that changes its state on a click and wants the whole frame to show the change matches `FrameContext::clicked_id` at the top of `render`.
+    /// A guest that changes its state on a click and wants the whole frame to show the change matches
+    /// `nak_sdk::Frame::clicked_id` at the top of `render`.
     pub clicked: bool,
     /// The element has the focus, a text input or another control the keyboard moved the focus to.
     pub focused: bool,

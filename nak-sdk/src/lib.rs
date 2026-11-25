@@ -20,7 +20,6 @@
 
 use core::fmt;
 use core::mem::offset_of;
-use core::ops::Deref;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -586,7 +585,10 @@ impl<const N: usize> Default for TextBuffer<N> {
     }
 }
 
-/// The `FrameContext` the Host wrote for the frame that `render` draws, with every field read through it.
+/// The input the Host wrote for the frame that `render` draws. The size of the viewport and the ids under the pointer
+/// are read through `Ui::viewport_w`, `Ui::viewport_h` and `Ui::is_hovered`, which tell the Host when to run `render`
+/// again.
+/// A pixel canvas takes its size in device pixels from `WatchEntry::dev_inner_w` and `dev_inner_h`.
 ///
 /// Only `nak_main!` hands one out, borrowed for one call of `render`, so `read_events`, `read_watches` and
 /// `read_input_text` read the input region the Host wrote for that frame.
@@ -599,20 +601,79 @@ impl Frame {
     pub fn is_first_frame(&self) -> bool {
         FRAME_GEN.load(Ordering::Relaxed) == 1
     }
-}
 
-impl Deref for Frame {
-    type Target = FrameContext;
-
-    fn deref(&self) -> &FrameContext {
-        &self.0
+    /// The id of the element the left button pressed since the previous `render()`, or 0. It is the element under the
+    /// pointer drawn last among those whose id is not 0, or 0 when that element has `DISABLED_ID`, so a press on an
+    /// enabled or disabled child leaves its parent unclicked.
+    #[inline]
+    pub fn clicked_id(&self) -> u64 {
+        self.0.clicked_id
     }
-}
 
-const fn next_frame_gen(prev: u32) -> u32 {
-    match prev.wrapping_add(1) {
-        0 => 2,
-        next => next,
+    /// The id of the text input or the other control with the focus, or 0.
+    #[inline]
+    pub fn focused_id(&self) -> u64 {
+        self.0.focused_id
+    }
+
+    /// Microseconds since `nak` started, in whole milliseconds. It never goes back, and `Ui::request_redraw_at` takes a
+    /// time on the same clock.
+    #[inline]
+    pub fn timestamp_us(&self) -> u64 {
+        self.0.timestamp_us
+    }
+
+    /// Milliseconds since 1970-01-01 UTC when the Host built this frame. It can go back when the clock of the computer
+    /// is set.
+    #[inline]
+    pub fn wall_clock_ms(&self) -> u64 {
+        self.0.wall_clock_ms
+    }
+
+    /// The `FRAME_INPUT_*` bits.
+    #[inline]
+    pub fn input_flags(&self) -> u32 {
+        self.0.input_flags
+    }
+
+    /// Whether the window does not show this View, `FRAME_INPUT_HIDDEN`.
+    #[inline]
+    pub fn is_hidden(&self) -> bool {
+        self.0.is_hidden()
+    }
+
+    /// The `MOD_*` keys held when the Host built this frame.
+    #[inline]
+    pub fn modifiers(&self) -> u16 {
+        self.0.modifiers
+    }
+
+    /// Whether the key at `scancode`, a `HID_KEY_*`, is held while this View receives the keys.
+    #[inline]
+    pub fn is_scancode_down(&self, scancode: u8) -> bool {
+        self.0.is_scancode_down(scancode)
+    }
+
+    /// One bit for each `HID_KEY_*` scancode held while this View receives the keys, scancode `n` at bit `n % 64` of
+    /// word `n / 64`.
+    #[inline]
+    pub fn scancodes_down(&self) -> [u64; 4] {
+        self.0.scancodes_down
+    }
+
+    /// The logical pixel of the pointer relative to the View when the Host built the frame, rounded down, or -1 outside
+    /// it. During the drag of a `Style::draggable` element it follows the pointer past the edges of the View, where it
+    /// can be negative. Under `FRAME_INPUT_HAS_CAPTURE` it is the point where the pointer was locked, and the motion
+    /// arrives in `PointerEvent`.
+    #[inline]
+    pub fn mouse_x(&self) -> i16 {
+        self.0.mouse_x
+    }
+
+    /// Like `mouse_x`, on the vertical axis.
+    #[inline]
+    pub fn mouse_y(&self) -> i16 {
+        self.0.mouse_y
     }
 }
 
@@ -623,23 +684,23 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
     // Arena, render's borrow ends before the outputs below are written, ArenaSink only writes
     // from FRAME_ELEMENTS_OFFSET upward, and `Frame` is a transparent wrapper of it
     let frame = unsafe { &*ctx.cast::<Frame>() };
-    HEAP_OFFSET.store(frame.heap_offset, Ordering::Relaxed);
-    HEAP_SIZE.store(frame.heap_size, Ordering::Relaxed);
+    HEAP_OFFSET.store(frame.0.heap_offset, Ordering::Relaxed);
+    HEAP_SIZE.store(frame.0.heap_size, Ordering::Relaxed);
     let frame_gen = next_frame_gen(FRAME_GEN.load(Ordering::Relaxed));
     FRAME_GEN.store(frame_gen, Ordering::Relaxed);
-    let usable_end = frame.calculate_input_base();
-    let has_splice = frame.input_flags & (FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED)
+    let usable_end = frame.0.calculate_input_base();
+    let has_splice = frame.0.input_flags & (FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED)
         != 0
-        && frame.host_input_bytes as usize >= size_of::<nak_abi::TextSplice>();
+        && frame.0.host_input_bytes as usize >= size_of::<nak_abi::TextSplice>();
     TEXT_SPLICE_OFFSET.store(if has_splice { usable_end } else { 0 }, Ordering::Relaxed);
     let sink = ArenaSink {
-        low: frame.frame_arena_offset + FRAME_ELEMENTS_OFFSET,
+        low: frame.0.frame_arena_offset + FRAME_ELEMENTS_OFFSET,
         high: usable_end,
         ext_start: 0,
         ext_len: 0,
         ext_capacity: 0,
     };
-    let mut ui = Ui::new(sink, frame);
+    let mut ui = Ui::new(sink, &frame.0);
     render(&mut ui, frame);
     let element_count = ui.element_count();
     let overflow = if ui.has_overflowed() {
@@ -726,14 +787,14 @@ pub fn heap_alloc_slice<T: Copy>(len: usize, fill: T) -> Option<&'static mut [T]
 pub fn read_events(frame: &Frame) -> &[InputEvent] {
     // @SAFETY Only `run_frame` makes a `Frame`, for the frame the Host wrote with `events_count` aligned events at
     // `events_offset` inside the input region, and the slice lives no longer than that call of `render`
-    unsafe { read_input_slice(frame.events_offset, frame.events_count) }
+    unsafe { read_input_slice(frame.0.events_offset, frame.0.events_count) }
 }
 
 /// The boxes of the watched elements after the last layout of the Host, in the order of the elements.
 pub fn read_watches(frame: &Frame) -> &[WatchEntry] {
     // @SAFETY Only `run_frame` makes a `Frame`, for the frame the Host wrote with `watch_count` aligned entries at
     // `watch_offset` inside the input region, and the slice lives no longer than that call of `render`
-    unsafe { read_input_slice(frame.watch_offset, frame.watch_count) }
+    unsafe { read_input_slice(frame.0.watch_offset, frame.0.watch_count) }
 }
 
 /// `None` in the first frame and in the frame that first watches `id`.
@@ -749,8 +810,8 @@ pub fn find_watch(frame: &Frame, id: u64) -> Option<&WatchEntry> {
 // slower
 #[inline(never)]
 pub fn read_input_text(frame: &Frame, offset: u32, len: u32) -> &str {
-    let input_base = frame.calculate_input_base();
-    let arena_end = frame.frame_arena_offset + frame.frame_arena_size;
+    let input_base = frame.0.calculate_input_base();
+    let arena_end = frame.0.frame_arena_offset + frame.0.frame_arena_size;
     if len == 0 || offset < input_base || offset > arena_end || len > arena_end - offset {
         return "";
     }
@@ -865,6 +926,13 @@ unsafe fn read_input_slice<'a, T>(offset: u32, count: u32) -> &'a [T] {
 
 fn locate(addr: u32) -> *mut u8 {
     ptr::with_exposed_provenance_mut(addr as usize)
+}
+
+const fn next_frame_gen(prev: u32) -> u32 {
+    match prev.wrapping_add(1) {
+        0 => 2,
+        next => next,
+    }
 }
 
 #[cfg(test)]

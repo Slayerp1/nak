@@ -1236,8 +1236,8 @@ impl SectionLayout {
 /// Shared 256-byte header at the start of the Ephemeral Frame Arena (`frame_arena_offset`, passed in `a0`), in four
 /// cache lines. The Host writes lines 0, 1 and 3 before `render()` and the guest writes line 2. Pass 0 refuses a frame
 /// that sets a reserved output bit or a reserved output field, and the reserved input fields reach the guest as 0.
-/// A guest on `nak-sdk` reads the input fields from the `&FrameContext` its `render` gets, and `Ui` writes the output
-/// fields when `render` returns.
+/// A guest on `nak-sdk` reads the input through the methods of the `nak_sdk::Frame` its `render` gets, and the viewport
+/// and the hover through `Ui`, and `Ui` writes the output fields when `render` returns.
 ///
 /// The Host calls `render()` on the first frame, clicks, redraw requests, focus changes, text edits or Enter presses,
 /// keys or text sent to the active View, hover changes when the last frame set `FRAME_OUTPUT_HOVER_WAKE`, watched box
@@ -1272,7 +1272,8 @@ pub struct FrameContext {
     pub scale_permille     : u16,
     /// The `MOD_*` keys held when the Host built this frame.
     pub modifiers          : u16,
-    /// The logical pixel of the pointer relative to the View, rounded down, or -1 outside it. With
+    /// The logical pixel of the pointer relative to the View, rounded down, or -1 outside it. During the drag of an
+    /// `EXT_DRAG_CAPTURE` element it follows the pointer past the edges of the View, where it can be negative. With
     /// `FRAME_INPUT_HAS_CAPTURE` set, the point where the pointer was locked.
     pub mouse_x            : i16,
     /// Like `mouse_x`, on the vertical axis.

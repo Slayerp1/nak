@@ -268,8 +268,8 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     if frame.is_first_frame() {
         init(app);
     }
-    let tick = (frame.timestamp_us / ANIMATION_STEP_US) as u32;
-    apply_click(app, frame.clicked_id, tick);
+    let tick = (frame.timestamp_us() / ANIMATION_STEP_US) as u32;
+    apply_click(app, frame.clicked_id(), tick);
     app.virtual_rows = calculate_virtual_rows(find_watch(frame, VIRTUAL_LIST), app.virtual_rows);
     let section = app.section;
     let root = Style::new().col().scroll_y().bg(ui.theme.bg);

@@ -44,8 +44,8 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     }
     // Pull any user edit into app.name before checking submission at the top of render
     ui.sync_text(NAME, &mut app.name);
-    apply_click(app, frame.clicked_id);
-    if ui.respond(NAME).submitted || frame.clicked_id == SUBMIT {
+    apply_click(app, frame.clicked_id());
+    if ui.respond(NAME).submitted || frame.clicked_id() == SUBMIT {
         submit(app);
     }
     let theme = ui.theme;

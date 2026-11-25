@@ -24,14 +24,14 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
             app.utc_offset_minutes = environment.utc_offset_minutes;
         }
     }
-    let local_ms = frame.wall_clock_ms as i64 + i64::from(app.utc_offset_minutes) * MS_PER_MINUTE;
+    let local_ms = frame.wall_clock_ms() as i64 + i64::from(app.utc_offset_minutes) * MS_PER_MINUTE;
     let second_of_day = (local_ms.max(0) as u64 / MS_PER_SECOND) % SECONDS_PER_DAY;
     format_time(second_of_day, &mut app.time);
     let time = core::str::from_utf8(&app.time).unwrap_or_default();
     ui.title(time);
     // Schedule the next wake on the exact second boundary even while the tab is hidden
-    let left_ms = MS_PER_SECOND - frame.wall_clock_ms % MS_PER_SECOND;
-    ui.request_wake_at(frame.timestamp_us + left_ms * US_PER_MS);
+    let left_ms = MS_PER_SECOND - frame.wall_clock_ms() % MS_PER_SECOND;
+    ui.request_wake_at(frame.timestamp_us() + left_ms * US_PER_MS);
     // Skip building UI elements while hidden after updating the tab title
     if frame.is_hidden() {
         app.hidden_frames += 1;

@@ -174,13 +174,13 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
         init(app);
     }
     ui.sync_text(COUNT_FIELD, &mut app.count_text);
-    let is_count_focused = frame.focused_id == COUNT_FIELD;
+    let is_count_focused = frame.focused_id() == COUNT_FIELD;
     let was_count_focused = app.was_count_focused;
     app.was_count_focused = is_count_focused;
     if ui.respond(COUNT_FIELD).submitted || (was_count_focused && !is_count_focused) {
         apply_count_input(app);
     }
-    apply_click(app, frame.clicked_id);
+    apply_click(app, frame.clicked_id());
     if app.live {
         app.step = app.step.wrapping_add(1);
         ui.request_redraw();

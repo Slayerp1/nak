@@ -98,7 +98,10 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
             input_line,
             format_args!(
                 "input_flags {:#010x} scancodes {:#018x} {:#018x} buttons {:#04x}",
-                frame.input_flags, frame.scancodes_down[0], frame.scancodes_down[1], app.buttons
+                frame.input_flags(),
+                frame.scancodes_down()[0],
+                frame.scancodes_down()[1],
+                app.buttons
             ),
         );
         let line = Style::new();
@@ -106,7 +109,11 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
             line,
             format_args!(
                 "mouse_x {} mouse_y {} motion {} {} wheel {}",
-                frame.mouse_x, frame.mouse_y, app.motion[0], app.motion[1], app.wheel
+                frame.mouse_x(),
+                frame.mouse_y(),
+                app.motion[0],
+                app.motion[1],
+                app.wheel
             ),
         );
         ui.text(line, ("typed ", app.typed.as_str()));

@@ -24,7 +24,7 @@ struct App {
 }
 
 fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
-    if frame.clicked_id == id("layout") {
+    if frame.clicked_id() == id("layout") {
         app.layout = match app.layout {
             Layout::Wrap => Layout::Column,
             Layout::Column => Layout::Row,

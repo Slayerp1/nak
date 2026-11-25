@@ -11,8 +11,8 @@
 //! Persistent app state lives in a struct held by `nak_main!` and passed to `render` as `&mut App`,
 //! the `TextBuffer` of every text input included.
 //!
-//! See `nak_ui` for the layout model, styles, element ids, and built-in components, and
-//! `guests/README.md` for building, signing, serving, and running the `guests/hello` example below.
+//! See `nak_ui` for the layout model, the three levels of a responsive page, styles, element ids, and built-in
+//! components, and `guests/README.md` for building, signing, serving, and running the `guests/hello` example below.
 //!
 #![doc = concat!("```rust,ignore\n", include_str!("../../guests/hello/src/main.rs"), "```")]
 #![no_std]

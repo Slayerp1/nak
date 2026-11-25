@@ -1247,7 +1247,8 @@ impl SectionLayout {
 /// window resize, a zoom, a pane divider) runs `render()` in its frame when the viewport leaves the ranges `valid_w_*`
 /// and `valid_h_*` of the last frame. A watched element, the root included, runs `render()` after the solve that changed
 /// its box. Scrolling, other resizes and pointer moves outside capture skip guest execution. Guests emit their full UI
-/// each frame and leave layout sizing to the Host.
+/// each frame and leave layout sizing to the Host. The crate doc of `nak-ui` names the three levels of a responsive
+/// page.
 ///
 /// The input region is the last `host_input_bytes` bytes of the Frame Arena, `input_base = frame_arena_offset +
 /// frame_arena_size - host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes

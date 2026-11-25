@@ -64,6 +64,12 @@ const SHOWCASE_PICTURE: u64 = id("picture");
 const SHOWCASE_PROGRESS: u64 = id("progress");
 const SHOWCASE_FLUID_CARD: u64 = id("fluid_card");
 const SHOWCASE_SECTION_ID_NAME: &str = "section";
+const SHOWCASE_MENU: u64 = id("menu");
+const SHOWCASE_MENU_BACKDROP: u64 = id("menu_backdrop");
+const RESPONSIVE_MENU: u64 = id("menu");
+const RESPONSIVE_MENU_BACKDROP: u64 = id("menu_backdrop");
+const RESPONSIVE_EVERY_PX: u64 = id("every_px");
+const RESPONSIVE_NOTES_COLUMN: u64 = id("notes_column");
 const ANIMATION_WAIT: Duration = Duration::from_millis(20);
 const REDRAW_AT_US: u64 = 2_500;
 const REDRAW_WAKE: Duration = Duration::from_millis(3);
@@ -1780,6 +1786,115 @@ fn a_guest_that_watches_its_root_renders_once_in_the_frame_after_a_resize() {
     assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
 }
 
+// Catches a bar of the showcase that keeps one row where its sections no longer fit, loses them below the cut of two rows,
+// or leaves its menu open once a widening puts the sections back on the bar or a section is picked in it.
+#[test]
+fn the_showcase_bar_takes_one_row_two_rows_or_a_menu_and_its_menu_closes_on_a_widening() {
+    let files = GuestFiles::write("bar", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    let bar_h_at = |shell: &mut Shell, buffers: &mut FrameBuffers, window_w: u32| {
+        buffers.draw_at(shell, window_w, 800);
+        let view = shell.get_view(0);
+        view.get_solver()
+            .get_node_rect(find_view_element(view, SHOWCASE_BAR))
+            .h
+    };
+    let one_row_h = bar_h_at(&mut shell, &mut buffers, 1200);
+    find_showcase_section(shell.get_view(0), "Canvas");
+    assert!(!has_view_element(shell.get_view(0), SHOWCASE_MENU));
+    let two_rows_h = bar_h_at(&mut shell, &mut buffers, 800);
+    find_showcase_section(shell.get_view(0), "Canvas");
+    assert!(two_rows_h > one_row_h);
+    bar_h_at(&mut shell, &mut buffers, 500);
+    assert!(has_view_element(shell.get_view(0), SHOWCASE_MENU));
+    let has_section = |shell: &Shell| {
+        let elements = shell.get_view(0).get_solver().elements();
+        (elements.iter()).any(|element| item_index(element.id, SHOWCASE_SECTION_ID_NAME).is_some())
+    };
+    assert!(!has_section(&shell));
+
+    let open_menu = |shell: &mut Shell, buffers: &mut FrameBuffers| {
+        click_view_element_at(shell, buffers, SHOWCASE_MENU, [500, 800]);
+        buffers.draw_at(shell, 500, 800);
+        assert!(has_view_element(shell.get_view(0), SHOWCASE_MENU_BACKDROP));
+    };
+    open_menu(&mut shell, &mut buffers);
+    assert!(has_section(&shell));
+    buffers.draw_at(&mut shell, 800, 800);
+    assert!(!has_view_element(shell.get_view(0), SHOWCASE_MENU_BACKDROP));
+    buffers.draw_at(&mut shell, 500, 800);
+    assert!(!has_view_element(shell.get_view(0), SHOWCASE_MENU_BACKDROP));
+
+    open_menu(&mut shell, &mut buffers);
+    let canvas = find_showcase_section(shell.get_view(0), "Canvas");
+    click_view_element_at(&mut shell, &mut buffers, canvas, [500, 800]);
+    buffers.draw_at(&mut shell, 500, 800);
+    assert!(!has_view_element(shell.get_view(0), SHOWCASE_MENU_BACKDROP));
+}
+
+// Catches the responsive page running its guest for a resize inside a band of its bar and sidebar, a column of notes whose
+// fluid lengths keep their size inside a band, a crossing of 560 or 900 that leaves it unrun, a menu that a widening leaves
+// open or that a narrowing opens again, and an Every px toggle that leaves a resize of 1 pixel unrun.
+#[test]
+fn the_responsive_page_renders_when_the_width_crosses_a_band_and_its_menu_closes_on_a_widening() {
+    let files = GuestFiles::write("responsive", 1);
+    let mut shell = open_workspace_guest(&files, "responsive");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let renders_at = |shell: &mut Shell, buffers: &mut FrameBuffers, window_w: u32| {
+        shell.devtools.timings.guest_fuel.instructions = 0;
+        buffers.draw_at(shell, window_w, 800);
+        shell.devtools.timings.guest_fuel.instructions > 0
+    };
+    let find_progress = |shell: &Shell| {
+        let view = shell.get_view(0);
+        (view.get_solver()).find_cq_progress(find_view_element(view, RESPONSIVE_NOTES_COLUMN))
+    };
+    let wide = find_progress(&shell).expect("the column of notes follows a track");
+    assert!(!renders_at(&mut shell, &mut buffers, 1100));
+    assert!(find_progress(&shell).is_some_and(|narrow| narrow < wide));
+    let steps = [
+        (950, false),
+        (800, true),
+        (620, false),
+        (500, true),
+        (320, false),
+        (1000, true),
+    ];
+    for (window_w, renders) in steps {
+        assert_eq!(
+            renders_at(&mut shell, &mut buffers, window_w),
+            renders,
+            "{window_w}"
+        );
+    }
+
+    renders_at(&mut shell, &mut buffers, 500);
+    click_view_element_at(&mut shell, &mut buffers, RESPONSIVE_MENU, [500, 800]);
+    buffers.draw_at(&mut shell, 500, 800);
+    assert!(has_view_element(
+        shell.get_view(0),
+        RESPONSIVE_MENU_BACKDROP
+    ));
+    assert!(renders_at(&mut shell, &mut buffers, 700));
+    assert!(!has_view_element(
+        shell.get_view(0),
+        RESPONSIVE_MENU_BACKDROP
+    ));
+    assert!(renders_at(&mut shell, &mut buffers, 500));
+    assert!(!has_view_element(
+        shell.get_view(0),
+        RESPONSIVE_MENU_BACKDROP
+    ));
+
+    assert!(!renders_at(&mut shell, &mut buffers, 499));
+    click_view_element_at(&mut shell, &mut buffers, RESPONSIVE_EVERY_PX, [499, 800]);
+    buffers.draw_at(&mut shell, 499, 800);
+    assert!(renders_at(&mut shell, &mut buffers, 498));
+    assert!(renders_at(&mut shell, &mut buffers, 497));
+}
+
 // Catches a resize of a guest with a track that runs the guest, and a progress that keeps the width of the pane before the
 // resize.
 #[test]
@@ -1797,7 +1912,7 @@ fn a_showcase_resize_moves_the_fluid_card_with_no_guest_code() {
     };
     let wide = find_progress(&shell).expect("the fluid card follows a track");
     shell.devtools.timings.guest_fuel.instructions = 0;
-    buffers.draw_at(&mut shell, 700, 700);
+    buffers.draw_at(&mut shell, 1000, 700);
     assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
     assert!(find_progress(&shell).is_some_and(|narrow| narrow < wide));
 }
@@ -7480,11 +7595,24 @@ fn release_left(shell: &mut Shell) -> bool {
 }
 
 fn click_view_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {
+    click_view_element_at(shell, buffers, id, [1280, 800]);
+}
+
+fn click_view_element_at(
+    shell: &mut Shell,
+    buffers: &mut FrameBuffers,
+    id: u64,
+    [window_w, window_h]: [u32; 2],
+) {
     let view = shell.get_view(0);
     let rect = view.get_solver().get_node_rect(find_view_element(view, id));
     let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2];
     assert_eq!(view.hit_test(x, y), id);
-    click_at(shell, buffers, x, y);
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    buffers.draw_at(shell, window_w, window_h);
+    shell.apply_mouse_button(MouseButton::Left, true, Instant::now(), window_w, window_h);
+    buffers.draw_at(shell, window_w, window_h);
+    shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), window_w, window_h);
 }
 
 fn apply_key(shell: &mut Shell, code: KeyCode, is_pressed: bool) -> bool {
@@ -7653,6 +7781,13 @@ fn find_view_element(view: &View, id: u64) -> usize {
         .iter()
         .position(|element| element.id == id)
         .expect("the view shows the element")
+}
+
+fn has_view_element(view: &View, id: u64) -> bool {
+    view.get_solver()
+        .elements()
+        .iter()
+        .any(|element| element.id == id)
 }
 
 fn read_progress_permille(view: &View) -> u16 {

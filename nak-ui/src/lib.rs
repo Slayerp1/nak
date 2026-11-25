@@ -22,6 +22,16 @@
 //! so a long list writes only the rows near the view. `Style::sticky_y` and `Style::sticky_x` keep an element in the flow
 //! and hold it at the edge of the nearest container that scrolls on that axis while its parent is in view.
 //!
+//! # Responsive layout
+//!
+//! A page adapts to its size at three levels. At level 1 the layout modes (`Style::wrap`, `Style::row_or_col`,
+//! `Style::masonry`, `Style::expand_w`, `Style::w_permille` and the size bounds) reflow the content in the Host
+//! with no guest code. At level 2 fluid lengths (`Style::cq_track` and the `cq_*` lengths) scale paddings,
+//! gaps, fonts and sizes with the width of a container, also in the Host. At level 3 a page that needs another
+//! tree at some sizes compares `Ui::viewport_w` or `Ui::viewport_h` with a size in logical pixels, in every
+//! frame, and the Host runs `render` again only when the viewport crosses a size the last frame compared it
+//! with. `guests/responsive` uses all three.
+//!
 //! # Styles
 //!
 //! Every builder takes a `Style` configured via `const` methods such as

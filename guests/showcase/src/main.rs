@@ -3,8 +3,8 @@
 
 use nak_sdk::{
     Frame, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
-    ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, WatchEntry, find_watch,
-    id, item_id, item_index, nak_main,
+    ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, WatchEntry, child_id,
+    find_watch, id, item_id, item_index, nak_main, with_alpha,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -79,6 +79,8 @@ const MORE: u64 = id("more");
 const OPEN_MODAL: u64 = id("open_modal");
 const CLOSE_MODAL: u64 = id("close_modal");
 const MODAL_BACKDROP: u64 = id("modal_backdrop");
+const MENU: u64 = id("menu");
+const MENU_BACKDROP: u64 = id("menu_backdrop");
 const FIELD_ID_NAME: &str = "field";
 const FOCUS_FIELD: u64 = id("focus_field");
 const SENT: u64 = id("sent");
@@ -89,6 +91,11 @@ const NOTES_BYTES: usize = 1024 * 1024;
 const FIRST_PERMILLE: u32 = 400;
 const NOTES_HEIGHT: u16 = 96;
 const MODAL_WIDTH: u16 = 360;
+const BAR_ONE_ROW_W: u16 = 960;
+const BAR_TWO_ROWS_W: u16 = 560;
+const MENU_WIDTH: u16 = 240;
+const MENU_TOP: i32 = 64;
+const MENU_BACKDROP_ALPHA: u8 = 0x99;
 const PERMILLE_STEP: u32 = 100;
 const PERMILLE_MAX: u32 = 1000;
 const ANIMATION_STEP_US: u64 = 2_000;
@@ -244,6 +251,7 @@ struct App {
     animate_on          : bool,
     last_animation_tick : u32,
     modal_open          : bool,
+    menu_open           : bool,
     sent                : TextBuffer<FIELD_BYTES>,
     fields              : [TextBuffer<FIELD_BYTES>; FIELD_COUNT],
     notes               : TextBuffer<NOTES_BYTES>,
@@ -270,12 +278,19 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     let tick = (frame.timestamp_us() / ANIMATION_STEP_US) as u32;
     apply_click(app, frame.clicked_id(), tick);
     app.virtual_rows = calculate_virtual_rows(find_watch(frame, VIRTUAL_LIST), app.virtual_rows);
+    // One row from BAR_ONE_ROW_W, the sections on a second row down to BAR_TWO_ROWS_W, and a menu button below it.
+    // Widening past BAR_TWO_ROWS_W closes the menu, since its sections are on the bar again.
+    let is_one_row = ui.viewport_w().at_least(BAR_ONE_ROW_W);
+    let is_two_rows = !is_one_row && ui.viewport_w().at_least(BAR_TWO_ROWS_W);
+    if is_one_row || is_two_rows {
+        app.menu_open = false;
+    }
     let section = app.section;
     let root = Style::new().col().scroll_y().bg(ui.theme.bg);
     ui.container(root, |ui| {
         let page = Style::new().col().expand_w().pad(16).gap(12);
         ui.container(page, |ui| {
-            write_bar(ui, section);
+            write_bar(ui, section, is_one_row, is_two_rows);
             if is_shown(section, CONTROLS) {
                 write_section(ui, CONTROLS, |ui| {
                     write_controls(ui, app);
@@ -316,6 +331,9 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
                 });
             }
         });
+        if app.menu_open {
+            write_menu(ui, section);
+        }
         if app.modal_open {
             write_modal(ui);
         }
@@ -340,8 +358,13 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
         LARGER => app.sample_px = (app.sample_px + 1).min(MAX_SAMPLE_PX),
         MUCH_SMALLER => app.sample_px = app.sample_px.saturating_sub(SAMPLE_PX_STEP).max(1),
         MUCH_LARGER => app.sample_px = (app.sample_px + SAMPLE_PX_STEP).min(MAX_SAMPLE_PX),
-        OPEN_MODAL => app.modal_open = true,
+        OPEN_MODAL => {
+            app.modal_open = true;
+            app.menu_open = false;
+        }
         CLOSE_MODAL | MODAL_BACKDROP => app.modal_open = false,
+        MENU => app.menu_open = !app.menu_open,
+        MENU_BACKDROP => app.menu_open = false,
         NEW_MESSAGE => app.chat_messages += 1,
         LOAD_OLDER => app.older_messages += OLDER_MESSAGES_STEP,
         _ => {
@@ -349,6 +372,7 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
                 && section < SECTION_LABELS.len() as u32
             {
                 app.section = section;
+                app.menu_open = false;
             }
             if let Some(index) = item_index(clicked_id, SAMPLE_STYLE_ID_NAME)
                 && let Some(on) = app.sample_styles.get_mut(index as usize)
@@ -378,19 +402,58 @@ fn write_section(ui: &mut Ui, section: u32, content: impl FnOnce(&mut Ui)) {
     ui.container(body, content);
 }
 
-fn write_bar(ui: &mut Ui, section: u32) {
-    let bar = Style::new().row().center_cross().expand_w().gap(8);
+fn write_bar(ui: &mut Ui, section: u32, is_one_row: bool, is_two_rows: bool) {
+    let bar = Style::new().col().expand_w().gap(8);
     ui.container(bar.sticky_y().bg(ui.theme.bg).id(BAR), |ui| {
-        ui.text(Style::new().font_size(20), "Showcase");
-        ui.badge(VERSION, Tone::Info);
-        ui.container(ui.style_choice_group(), |ui| {
-            for (index, label) in SECTION_LABELS.iter().enumerate() {
-                let index = index as u32;
-                ui.choice(item_id(SECTION_ID_NAME, index), label, index == section);
+        ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
+            ui.text(Style::new().font_size(20), "Showcase");
+            ui.badge(VERSION, Tone::Info);
+            if is_one_row {
+                write_sections(ui, section, ui.style_choice_group());
+            }
+            ui.spacer();
+            if is_one_row || is_two_rows {
+                ui.button(OPEN_MODAL, "Open Modal", Variant::Primary);
+            } else {
+                ui.icon_button(MENU, ICON_MENU, Variant::Ghost);
             }
         });
-        ui.spacer();
-        ui.button(OPEN_MODAL, "Open Modal", Variant::Primary);
+        if is_two_rows {
+            let group = ui.style_choice_group().row().wrap();
+            write_sections(ui, section, group);
+        }
+    });
+}
+
+fn write_sections(ui: &mut Ui, section: u32, group: Style) {
+    ui.container(group, |ui| {
+        for (index, label) in SECTION_LABELS.iter().enumerate() {
+            let index = index as u32;
+            ui.choice(item_id(SECTION_ID_NAME, index), label, index == section);
+        }
+    });
+}
+
+fn write_menu(ui: &mut Ui, section: u32) {
+    let backdrop = Style::new()
+        .overlay()
+        .expand_w()
+        .expand_h()
+        .no_select()
+        .bg(with_alpha(ui.theme.bg, MENU_BACKDROP_ALPHA))
+        .id(MENU_BACKDROP);
+    let panel = ui
+        .style_panel()
+        .col()
+        .overlay()
+        .anchor_right()
+        .w(MENU_WIDTH);
+    let panel = panel.pad(12).gap(8).id(child_id(MENU_BACKDROP, 1));
+    ui.container(backdrop, |ui| {
+        ui.container(panel.offset(-16, MENU_TOP), |ui| {
+            write_sections(ui, section, Style::new().col().gap(4));
+            ui.button(OPEN_MODAL, "Open Modal", Variant::Primary);
+        });
     });
 }
 
@@ -955,6 +1018,7 @@ nak_main!(
         animate_on: false,
         last_animation_tick: 0,
         modal_open: false,
+        menu_open: false,
         sent: TextBuffer::new(),
         fields: [const { TextBuffer::new() }; FIELD_COUNT],
         notes: TextBuffer::new(),

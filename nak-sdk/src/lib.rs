@@ -72,7 +72,7 @@ pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, CHECKBOX_SIZE,
     CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, Style,
     TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInputBuffer, TextSource, Theme, Tone, Variant, blend_opaque,
-    child_id, icon_text, id, item_id, item_index, premultiply, with_alpha,
+    child_id, icon_text, id, item_id, item_index, premultiply, to_pixel, with_alpha,
 };
 
 #[doc(hidden)]
@@ -257,7 +257,7 @@ impl ElementSink for ArenaSink {
     }
 
     #[inline]
-    fn write_pixels(&mut self, element: &mut UiElement, pixels: &[u32]) -> bool {
+    fn write_pixels(&mut self, element: &mut UiElement, pixels: &[[u8; 4]]) -> bool {
         element.text_offset = pixels.as_ptr().addr() as u32;
         element.text_len = size_of_val(pixels) as u32;
         true

@@ -16,7 +16,6 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
 
-use crate::atlas::Atlas;
 use crate::fetch::{LoadPayload, LoadResult, RemoteAddress, WakeProxy};
 use crate::frame_log::{FrameRecord, RESERVED_FRAMES};
 use crate::glyphs::HostFonts;
@@ -28,7 +27,7 @@ use crate::layout::{
 use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::pages::{HostPage, find_settings_action};
-use crate::renderer::{FrameSlot, RING_SLOT_PRIMITIVES};
+use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
 use crate::scale::{
     compose_scale, find_zoom_step, resolve_scale_permille, to_device_font_size, to_device_px,
     to_logical_size, to_logical_subpx,
@@ -56,7 +55,8 @@ use nak_abi::{
     POINTER_ACTION_UP, POINTER_KIND_MOUSE, PointerEvent, SUBPX_PER_UNIT,
 };
 use nak_ui::{Style, id, item_id, item_index};
-use tab::{MAX_VIEWS, Tab};
+pub(crate) use tab::MAX_VIEWS;
+use tab::Tab;
 use ui::{
     ADDRESS_ID_NAME, BAR_RELOAD_ID_NAME, DEVTOOLS, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X,
     DIVIDER_X2, DIVIDER_Y, DIVIDERS, MENU, MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES,
@@ -176,6 +176,7 @@ pub struct Shell {
     is_window_hidden       : bool,
     hidden_budgets         : HashMap<[u8; 32], HiddenBudget>,
     view_bake_budget       : Option<Duration>,
+    has_deferred_pictures  : bool,
 }
 
 impl Shell {
@@ -237,6 +238,7 @@ impl Shell {
             is_window_hidden: false,
             hidden_budgets: HashMap::new(),
             view_bake_budget: None,
+            has_deferred_pictures: false,
         }
     }
 
@@ -437,6 +439,7 @@ impl Shell {
             || self.has_auto_scroll_room()
             || self.has_active_glide()
             || self.fonts.glyphs.has_missing_glyphs()
+            || self.has_deferred_pictures
             || (0..self.get_tab().views.len()).any(|index| {
                 let view = self.get_view(index);
                 view.has_returned_job()
@@ -581,7 +584,6 @@ impl Shell {
         self.fonts.start_frame(slot.frame, self.view_bake_budget);
         let rects = self.calculate_view_rects();
         let view_capacity = slot.primitives.len() - SHELL_PRIMITIVES;
-        let mut atlas = Atlas::new(&mut *slot.atlas_dynamic, slot.atlas_dynamic_base);
         let mut view_primitives = 0;
         let mut view_dropped = 0;
         let view_count = self.get_tab().views.len();
@@ -614,7 +616,8 @@ impl Shell {
                 view_rect,
                 has_pointer,
                 index == active_view,
-                &mut atlas,
+                slot.images,
+                slot.staging,
                 &mut slot.primitives[view_primitives..view_capacity],
             );
             view_primitives += solved.emitted_primitives;
@@ -648,8 +651,9 @@ impl Shell {
         timings.shell_us = rerun_us + calculate_elapsed_us(shell_started);
         timings.total_primitives = total_primitives;
         timings.dropped_primitives = view_dropped + shell_solved.dropped_primitives;
-        timings.atlas_used_bytes = atlas.get_used_bytes();
-        timings.atlas_slot_bytes = slot.atlas_dynamic.len();
+        timings.uploaded_bytes = slot.images.staged_bytes();
+        timings.staging_slot_bytes = slot.staging.len();
+        self.has_deferred_pictures = slot.images.has_deferred_pictures();
         self.shown_cursor =
             self.pick_cursor_icon(is_view_hot_pressable || shell_solved.is_hot_pressable);
         for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
@@ -1692,7 +1696,8 @@ impl Shell {
         view_rect: ClipRect,
         has_pointer: bool,
         is_active: bool,
-        atlas: &mut Atlas,
+        images: &mut ImageTable,
+        staging: &mut [u8],
         primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         let solve_started = Instant::now();
@@ -1713,8 +1718,9 @@ impl Shell {
             }
         }
         let view = self.get_view_mut(index);
-        // @INVARIANT The pictures of a View are placed once per frame after its last solve, so each takes atlas space once and the next View starts after them
-        solved.dropped_primitives += view.place_images(atlas, primitives);
+        // @INVARIANT The pictures of a View are placed once per frame after its last solve, so each uploads at most once per
+        // frame and the next View stages its pixels after them
+        solved.dropped_primitives += view.place_images(images, staging, primitives);
         let elements = view.count_elements();
         let devtools = &mut self.devtools;
         devtools.timings.views_solve_us += solve_us;

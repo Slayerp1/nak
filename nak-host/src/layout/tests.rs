@@ -7,8 +7,7 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable};
 
 use super::*;
-use crate::atlas::Atlas;
-use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
+use crate::glyphs::HostFonts;
 use crate::measure::{measure, measure_timed_batch};
 use crate::pages::{HostPage, build_status_page};
 use crate::pipeline::filter_primitives;
@@ -1219,8 +1218,8 @@ fn pass0_and_a_hidden_frame_refuse_a_range_that_leaves_out_the_viewport_they_wer
 // Catches Pass 0 rejecting a picture, a text, a text input, an ext record, a record with only bounds, only lengths or only a
 // track, a record with every block, a line gap, lengths, a track and offsets, or a stack aligned at the end at the edge where
 // its rejection in the hostile .nak suite starts, a sizing or an offset block read at another word, a picture that loses its
-// pixels or its paint once placed, a field of one line that keeps the line breaks its guest wrote or a field of many lines
-// that loses them, and a failed frame that leaves elements to solve.
+// pixels or its paint once placed or is rejected at an odd address, a field of one line that keeps the line breaks its
+// guest wrote or a field of many lines that loses them, and a failed frame that leaves elements to solve.
 #[test]
 fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let mut arena = TestArena::new();
@@ -1228,50 +1227,65 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let mut solver = LayoutSolver::new();
 
     let rodata = layout.rodata_offset as usize;
-    arena.as_bytes_mut()[rodata..rodata + 32].fill(0xFF);
-    let valid_rgba = [UiElement {
-        parent_idx: u32::MAX,
-        layout_flags: PIXELS_LEAF,
-        bg_color: 4 | (2 << 16),
-        border_color: 0xCBA6F7FF,
-        border_width: 2,
-        corner_radius: 8,
-        text_offset: layout.rodata_offset,
-        text_len: 32,
-        width: 320,
-        height: 200,
-        ..Default::default()
-    }];
-    arena.capture(&mut solver, &valid_rgba, 0).unwrap();
+    arena.as_bytes_mut()[rodata..rodata + 33].fill(0xFF);
     let stale = GpuPrimitive {
         size: [1.0, 1.0],
         ..GpuPrimitive::default()
     };
     let mut prims = vec![stale; PRIMITIVE_CAPACITY];
-    let solved = solver.solve(
-        ClipRect::from_viewport(0, 0, 800, 600),
-        &ScrollStates::default(),
-        0,
-        0,
-        0,
-        None,
-        None,
-        &mut DeterministicFonts::default(),
-        &mut prims,
-    );
-    assert_eq!(solved.emitted_primitives, 1);
-    assert_eq!(prims[0], GpuPrimitive::default());
-    let base = GLYPH_PAGES_BYTES as u32;
-    let mut dynamic = [0u8; 64];
-    let mut slot = Atlas::new(&mut dynamic, base);
-    let dropped = solver.place_images(&mut prims, |pixels| slot.alloc_rgba_aligned(pixels));
-    assert_eq!(dropped, 0);
-    assert_eq!(prims[0].kind_and_offset >> 24, PRIM_KIND_PIXELS);
-    let offset = prims[0].kind_and_offset & 0x00FF_FFFF;
-    assert_eq!(offset & 3, 0);
-    assert_eq!(dynamic[(offset - base) as usize..][..32], [0xFF; 32]);
-    assert_eq!(prims[0].bg_color, 4 | (2 << 16));
-    assert_eq!(prims[0].border_color, 0xCBA6F7FF);
+    for pixels_offset in [layout.rodata_offset, layout.rodata_offset + 1] {
+        let valid_rgba = [UiElement {
+            parent_idx: u32::MAX,
+            layout_flags: PIXELS_LEAF,
+            bg_color: 4 | (2 << 16),
+            border_color: 0xCBA6F7FF,
+            border_width: 2,
+            corner_radius: 8,
+            text_offset: pixels_offset,
+            text_len: 32,
+            width: 320,
+            height: 200,
+            ..Default::default()
+        }];
+        arena.capture(&mut solver, &valid_rgba, 0).unwrap();
+        prims.fill(stale);
+        let solved = solver.solve(
+            ClipRect::from_viewport(0, 0, 800, 600),
+            &ScrollStates::default(),
+            0,
+            0,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut prims,
+        );
+        assert_eq!(solved.emitted_primitives, 1);
+        assert_eq!(prims[0], GpuPrimitive::default());
+        let dropped = solver.place_images(&mut prims, |offset, size, pixels| {
+            assert_eq!(
+                [offset, size[0].into(), size[1].into()],
+                [pixels_offset, 4, 2]
+            );
+            assert_eq!(pixels, [0xFF; 32]);
+            Some(7)
+        });
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            [
+                prims[0].kind_and_offset,
+                prims[0].shadow_blur,
+                prims[0].border_width_and_sides
+            ],
+            [
+                GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, 7),
+                GpuPrimitive::pack_image_dest([320, 200]),
+                GpuPrimitive::pack_border_width_and_sides(2, 0)
+                    | GpuPrimitive::pack_image_fields([320, 200], u8::MAX, true),
+            ]
+        );
+        assert_eq!(prims[0].border_color, 0xCBA6F7FF);
+    }
 
     let root = UiElement {
         parent_idx: u32::MAX,
@@ -3967,7 +3981,7 @@ fn a_card_lights_under_its_children_and_its_button_shows_its_active_paint_only_w
     let lit_card = GpuPrimitive {
         border_color: PAINT_BORDER,
         border_width_and_sides: 2,
-        shadow_blur: 6.0,
+        shadow_blur: 6.0f32.to_bits(),
         ..card
     };
     let hovered_button = GpuPrimitive {
@@ -4093,7 +4107,7 @@ fn an_element_with_no_id_lights_with_its_nearest_ancestor_with_an_id_and_with_no
 // Catches a picture that takes the bg of its hover into the word that holds the size of its pixels, a picture border
 // that drops the sides of its record, and a placement that builds the picture from the element at rest.
 #[test]
-fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_size_word() {
+fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_buffer_size() {
     let mut arena = TestArena::new();
     let layout = arena.layout;
     let frame_end = layout.frame_arena_offset + layout.frame_arena_size;
@@ -4132,18 +4146,22 @@ fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_size_word() 
     arena.capture(&mut solver, &elements, 36).unwrap();
     let mut place = |pointer| {
         let mut prims = solve_painted(&mut solver, pointer, 0);
-        assert_eq!(solver.place_images(&mut prims, |_| Some(0)), 0);
+        let dropped = solver.place_images(&mut prims, |_, size, _| {
+            assert_eq!(size, [2, 2]);
+            Some(0)
+        });
+        assert_eq!(dropped, 0);
         prims
             .into_iter()
-            .find(|prim| prim.kind_and_offset >> 24 == PRIM_KIND_PIXELS)
+            .find(|prim| prim.kind_and_offset >> 24 == PRIM_KIND_IMAGE)
             .unwrap()
     };
     let rest = place(NO_POINTER);
-    assert_eq!(rest.bg_color, size_word);
     let on_picture = [18, 18];
     let lit = GpuPrimitive {
         border_color: PAINT_BORDER,
-        border_width_and_sides: GpuPrimitive::pack_border_width_and_sides(3, BORDER_LEFT),
+        border_width_and_sides: GpuPrimitive::pack_border_width_and_sides(3, BORDER_LEFT)
+            | rest.border_width_and_sides,
         ..rest
     };
     assert_eq!(place(on_picture), lit);
@@ -6367,7 +6385,7 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
         ui.container(Style::new().w(1).h(1), |_| {});
         ui.container(Style::new().w_permille(500).h(4), |_| {});
         ui.text(Style::new().text_color(HOST_TEXT_COLOR), "a");
-        ui.pixels(Style::new(), &[0; 15], 3, 5);
+        ui.pixels(Style::new(), &[[0; 4]; 15], 3, 5);
         let bounded = Style::new().expand_w().max_w(30).min_h(10);
         ui.container(bounded, |_| {});
         ui.container(bounded, |_| {});
@@ -7429,10 +7447,16 @@ fn the_hover_radius_and_blur_of_an_element_follow_the_ratio_of_its_lengths() {
     assert_eq!(find_box(&prims, pill).radius, 5.0);
     let prims = solve_painted(&mut solver, card_center, 0);
     let hovered = find_box(&prims, card);
-    assert_eq!([hovered.radius, hovered.shadow_blur], [10.0, 4.0]);
+    assert_eq!(
+        [hovered.radius, f32::from_bits(hovered.shadow_blur)],
+        [10.0, 4.0]
+    );
     let prims = solve_painted(&mut solver, square_center, 0);
     let hovered = find_box(&prims, square);
-    assert_eq!([hovered.radius, hovered.shadow_blur], [20.0, 9.0]);
+    assert_eq!(
+        [hovered.radius, f32::from_bits(hovered.shadow_blur)],
+        [20.0, 9.0]
+    );
 }
 
 // Catches a row that hands out the room of the full width of a child whose width follows a track, a preferred width left

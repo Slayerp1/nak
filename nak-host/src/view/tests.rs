@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::*;
 use crate::fetch::LoadPayload;
 use crate::fetch::tests::{build_header, parse_link, serve_reply};
-use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
+use crate::glyphs::HostFonts;
 use crate::layout::tests::{
     SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_PAGE, VirtualGuest, build_list_frame,
     capture_host_frame, find_anchor, find_element, find_last_row_gap,
@@ -27,7 +27,7 @@ use crate::scroll::{Scrollbar, VERTICAL};
 use nak_abi::{
     ARENA_CODE_OFFSET, CONTAINER_ROW, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD,
     LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK,
-    NAK_MAGIC, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement, WIRE_STATUS_OK, WIRE_VERSION,
+    NAK_MAGIC, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, UiElement, WIRE_STATUS_OK, WIRE_VERSION,
 };
 use nak_ui::{Style, Variant, item_id};
 use winit::event::Ime;
@@ -38,7 +38,6 @@ const CACHE_NARROW_VIEW_W: u16 = 560;
 const CACHE_PRIMITIVES: usize = 8192;
 const CACHE_IDLE_FRAMES: usize = 5;
 const CACHE_SCROLL_Y: i32 = 240;
-const CACHE_SLOT_COUNT: usize = 2;
 const LIST_BUTTON: u64 = nak_ui::id("list_button");
 const BAR_BUTTON: u64 = nak_ui::id("bar_button");
 const SECTION_BUTTON_ID_NAME: &str = "section_button";
@@ -53,7 +52,9 @@ const ANCHORED_ROW_ID_NAME: &str = "anchored_row";
 const ANCHORED_ROW: u32 = 14;
 const SCROLLED_ROWS: usize = 20;
 const EDGE_VIEW_HEIGHTS: Range<i32> = 400..440;
-const SOLVE_ATLAS_BYTES: usize = 64 * 1024;
+const SOLVE_STAGING_BYTES: usize = 64 * 1024;
+const TEST_IMAGE_SLOTS: u32 = 64;
+const TEST_MAX_IMAGE_SIDE: u32 = 16_384;
 const FLIP_PAGE_BYTES: u32 = 64 * 1024;
 const SMALL_PAGE_BYTES: u32 = 4096;
 const NO_POINTER: [i32; 2] = [-1, -1];
@@ -89,11 +90,25 @@ pub(crate) struct SentSplice {
     pub(crate) inserted: String,
 }
 
+pub(crate) fn build_image_table() -> ImageTable {
+    ImageTable::new(TEST_IMAGE_SLOTS, TEST_MAX_IMAGE_SIDE)
+}
+
 impl View {
     /// Scrolls the root to `offset` inside the range of its last solve, as a drag of its thumb would.
     pub(crate) fn scroll_root_to(&mut self, offset: i32) {
         let bar = self.find_root_bar(VERTICAL).expect("the root scrolls");
         self.input.scrolls.scroll_to(bar, offset);
+    }
+
+    pub(crate) fn scroll_root_to_element(&mut self, id: u64) {
+        let elements = self.solver.elements();
+        let index = elements.iter().position(|element| element.id == id);
+        let y = self
+            .solver
+            .get_node_rect(index.expect("the frame shows the element"))
+            .y;
+        self.scroll_root_to(y);
     }
 
     pub(crate) fn scroll_root_by(&mut self, delta_px: i32) -> bool {
@@ -731,7 +746,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     assert!(view.solver.get_field_scroll()[0] > 0);
     let field = view.input.field_edit.as_mut().unwrap();
     field.edit.apply_ime(&Ime::Preedit("é".to_owned(), None));
-    solve_and_compare(&mut view, &mut fonts, wide, NO_POINTER, CACHE_PRIMITIVES, 0);
+    solve_and_compare(&mut view, &mut fonts, wide, NO_POINTER, CACHE_PRIMITIVES);
     let field = view.input.field_edit.as_mut().unwrap();
     field.edit.apply_ime(&Ime::Disabled);
 
@@ -761,14 +776,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
 
     let squeezed_capacity = view.solve_cache.result.emitted_primitives / 2;
-    let squeezed = solve_and_compare(
-        &mut view,
-        &mut fonts,
-        wide,
-        NO_POINTER,
-        squeezed_capacity,
-        0,
-    );
+    let squeezed = solve_and_compare(&mut view, &mut fonts, wide, NO_POINTER, squeezed_capacity);
     assert!(squeezed.solved.dropped_primitives > 0);
     assert_ne!(view.solve_cache.idle_frames, COPY_IDLE_FRAMES);
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
@@ -781,10 +789,12 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     solve_idle_frames(&mut failed, &mut fonts, wide, NO_POINTER);
 }
 
-// Catches a kept solve whose picture keeps the atlas offset of the slot it was first solved in, a copy frame that places no picture, a solve with a picture that is never kept, and pixels that reach the atlas different from the buffer of the guest.
+// Catches a picture uploaded again in a frame no render of its guest brought, a kept solve that draws its picture from
+// another slot, a copy frame that places no picture, and pixels that reach the staging slot different from the buffer
+// of the guest.
 #[test]
-fn idle_frames_with_visible_pixels_point_into_the_atlas_slot_they_are_given() {
-    let mut view = open_showcase("nak-solve-slots");
+fn a_picture_uploads_once_and_the_idle_frames_draw_it_from_its_image() {
+    let mut view = open_showcase("nak-solve-images");
     let mut fonts = HostFonts::with_empty_system();
     let viewport = FrameContext {
         viewport_w: CACHE_VIEW_W,
@@ -806,27 +816,35 @@ fn idle_frames_with_visible_pixels_point_into_the_atlas_slot_they_are_given() {
         .slice(element.text_offset, element.text_len, frame_bytes_used)
         .unwrap()
         .to_vec();
-    for frame in 0..CACHE_IDLE_FRAMES {
-        let slot = frame % CACHE_SLOT_COUNT;
-        let compared = solve_and_compare(
-            &mut view,
-            &mut fonts,
+    let mut images = build_image_table();
+    let mut staging = vec![0u8; SOLVE_STAGING_BYTES];
+    let mut drawn_slots = Vec::new();
+    for frame in 1..=CACHE_IDLE_FRAMES as u64 {
+        images.start_frame(frame);
+        let mut primitives = vec![GpuPrimitive::default(); CACHE_PRIMITIVES];
+        let solved = view.solve(
             wide,
-            NO_POINTER,
-            CACHE_PRIMITIVES,
-            slot,
+            NO_POINTER[0],
+            NO_POINTER[1],
+            &mut fonts,
+            &mut primitives,
         );
-        let emitted = &compared.primitives[..compared.solved.emitted_primitives];
+        view.place_images(&mut images, &mut staging, &mut primitives);
         let rect = view.solver.get_node_rect(picture);
-        let mut pictures = filter_primitives(emitted, PRIM_KIND_PIXELS);
+        let emitted = &primitives[..solved.emitted_primitives];
+        let mut pictures = filter_primitives(emitted, PRIM_KIND_IMAGE);
         pictures.retain(|drawn| drawn.pos == [rect.x as f32, rect.y as f32]);
         assert_eq!(pictures.len(), 1);
-        let start = ((pictures[0].kind_and_offset & 0x00FF_FFFF) - compared.atlas_base) as usize;
-        assert_eq!(
-            compared.atlas_slot.get(start..start + pixels.len()),
-            Some(&pixels[..])
-        );
+        drawn_slots.push(pictures[0].kind_and_offset & 0x00FF_FFFF);
+        let staged = &staging[..images.staged_bytes()];
+        if frame == 1 {
+            assert!(staged.windows(pixels.len()).any(|window| window == pixels));
+        } else {
+            assert!(staged.is_empty());
+        }
+        images.finish_frame();
     }
+    assert!(drawn_slots.iter().all(|&slot| slot == drawn_slots[0]));
     assert!(view.is_copying_kept_solve());
 }
 
@@ -850,17 +868,10 @@ fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one()
     let (second_id, second) = find_clickable_center(&view, first_id);
     view.render(viewport, &mut timings);
     solve_idle_frames(&mut view, &mut fonts, wide, first);
-    let at_first = solve_and_compare(
-        &mut view,
-        &mut fonts,
-        wide,
-        beside_first,
-        CACHE_PRIMITIVES,
-        0,
-    );
+    let at_first = solve_and_compare(&mut view, &mut fonts, wide, beside_first, CACHE_PRIMITIVES);
     assert!(view.is_copying_kept_solve());
     assert_eq!(at_first.solved.hot_id, first_id);
-    let at_second = solve_and_compare(&mut view, &mut fonts, wide, second, CACHE_PRIMITIVES, 0);
+    let at_second = solve_and_compare(&mut view, &mut fonts, wide, second, CACHE_PRIMITIVES);
     assert!(!view.is_copying_kept_solve());
     assert_eq!(at_second.solved.hot_id, second_id);
     assert_ne!(at_second.primitives, at_first.primitives);
@@ -1826,9 +1837,8 @@ fn solve_idle_frames(
     pointer: [i32; 2],
 ) {
     let copies = (0..CACHE_IDLE_FRAMES)
-        .filter(|&frame| {
-            let slot = frame % CACHE_SLOT_COUNT;
-            solve_and_compare(view, fonts, view_rect, pointer, CACHE_PRIMITIVES, slot);
+        .filter(|_| {
+            solve_and_compare(view, fonts, view_rect, pointer, CACHE_PRIMITIVES);
             view.solve_cache.idle_frames == COPY_IDLE_FRAMES
         })
         .count();
@@ -1841,8 +1851,6 @@ fn solve_idle_frames(
 struct ComparedFrame {
     solved: LayoutSolveResult,
     primitives: Vec<GpuPrimitive>,
-    atlas_slot: Vec<u8>,
-    atlas_base: u32,
 }
 
 fn solve_and_compare(
@@ -1851,7 +1859,6 @@ fn solve_and_compare(
     view_rect: ClipRect,
     pointer: [i32; 2],
     capacity: usize,
-    slot: usize,
 ) -> ComparedFrame {
     let key = SolveKey {
         view_rect,
@@ -1870,20 +1877,16 @@ fn solve_and_compare(
         atlas_epoch: fonts.glyphs.epoch(),
         scale_permille: view.scale_permille(),
     };
-    let atlas_base = (GLYPH_PAGES_BYTES + slot * SOLVE_ATLAS_BYTES) as u32;
-    let mut atlas_slot = vec![0u8; SOLVE_ATLAS_BYTES];
+    let mut staging = vec![0u8; SOLVE_STAGING_BYTES];
     let mut primitives = vec![GpuPrimitive::default(); capacity];
     let [mouse_x, mouse_y] = pointer;
     let solved = view.solve(view_rect, mouse_x, mouse_y, fonts, &mut primitives);
-    let dropped = view.place_images(
-        &mut Atlas::new(&mut atlas_slot, atlas_base),
-        &mut primitives,
-    );
+    let dropped = view.place_images(&mut build_image_table(), &mut staging, &mut primitives);
     let cached_nodes = collect_solved_nodes(&view.solver);
-    let mut full_slot = vec![0u8; SOLVE_ATLAS_BYTES];
+    let mut full_staging = vec![0u8; SOLVE_STAGING_BYTES];
     let mut full = vec![GpuPrimitive::default(); capacity];
     let reference = view.run_solver(key, pointer, fonts, &mut full);
-    let full_dropped = view.place_images(&mut Atlas::new(&mut full_slot, atlas_base), &mut full);
+    let full_dropped = view.place_images(&mut build_image_table(), &mut full_staging, &mut full);
     assert_eq!(solved, reference);
     assert_eq!(dropped, full_dropped);
     let emitted = reference.emitted_primitives;
@@ -1891,14 +1894,9 @@ fn solve_and_compare(
         bytemuck::cast_slice::<GpuPrimitive, u8>(&primitives[..emitted]),
         bytemuck::cast_slice::<GpuPrimitive, u8>(&full[..emitted])
     );
-    assert_eq!(atlas_slot, full_slot);
+    assert_eq!(staging, full_staging);
     assert_eq!(cached_nodes, collect_solved_nodes(&view.solver));
-    ComparedFrame {
-        solved,
-        primitives,
-        atlas_slot,
-        atlas_base,
-    }
+    ComparedFrame { solved, primitives }
 }
 
 fn collect_solved_nodes(solver: &LayoutSolver) -> Vec<(NodeRect, ClipRect)> {

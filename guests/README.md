@@ -298,17 +298,17 @@ nak_main!(render, state: App = App { rows: [const { TextBuffer::new() }; 32] });
 
 ### Heap-allocated pixel canvas
 
-Avoid storing a large fixed array like `pixels: [u32; WIDTH * HEIGHT]` directly inside `App`: it locks the buffer to a compile-time size, bloats static memory, and embeds the entire array into your `.nak` binary on disk if any field in `App` is non-zero. Instead, store an 8-byte slice reference (`&'static mut [u32]`) in `App` and allocate the backing buffer once on the persistent heap (default 1 MB, configurable with `heap_size`):
+Avoid storing a large fixed array like `pixels: [[u8; 4]; WIDTH * HEIGHT]` directly inside `App`: it locks the buffer to a compile-time size, bloats static memory, and embeds the entire array into your `.nak` binary on disk if any field in `App` is non-zero. Instead, store an 8-byte slice reference (`&'static mut [[u8; 4]]`) in `App` and allocate the backing buffer once on the persistent heap (default 1 MB, configurable with `heap_size`):
 
 ```rust
 struct App {
     // Only an 8-byte slice handle (pointer + length) lives in App, not the pixel array itself.
-    pixels: &'static mut [u32],
+    pixels: &'static mut [[u8; 4]],
 }
 
 fn render(_frame: &Frame, ui: &mut Ui, app: &mut App) {
     if app.pixels.is_empty() {
-        app.pixels = heap_alloc_slice(WIDTH * HEIGHT, 0).unwrap_or_default();
+        app.pixels = heap_alloc_slice(WIDTH * HEIGHT, [0; 4]).unwrap_or_default();
     }
     ui.pixels(Style::new(), app.pixels, WIDTH as u16, HEIGHT as u16);
 }
@@ -373,5 +373,6 @@ During development, press `F12` to open DevTools and inspect your app's live Fra
 
 ### Pixel buffers and math
 
-- **Premultiplied pixels:** Unlike `Style` colors (straight alpha), `ui.pixels` expects premultiplied `0xRRGGBBAA` words. Convert straight colors with `premultiply()`. Custom charts, paths, and gradients are drawn into a pixel buffer and displayed via `ui.pixels`.
+- **Premultiplied pixels:** Unlike `Style` colors (straight alpha), `ui.pixels` expects premultiplied `[R, G, B, A]` pixels (`[u8; 4]`). Convert a straight color with `to_pixel()`. Custom charts, paths, and gradients are drawn into a pixel buffer and displayed via `ui.pixels`.
+- **Picture limits:** The pictures of one frame add up to at most 16 MB of pixels. A pane shows up to 4,096 different pictures at once, and of the new pictures of one frame the first 256 show in that frame and the others in the frames after it. The client uploads a picture to the GPU again only after a `render`.
 - **No hardware FPU:** `rv32im` runs `f32` and `f64` in software (roughly 45 to 95 instructions per `f32` op, and ~1,350 instructions for `libm::sinf`), so prefer integer arithmetic in hot loops.

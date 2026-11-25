@@ -316,18 +316,22 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element);
     }
 
-    /// Writes a picture. `pixels` holds `width * height` premultiplied `0xRRGGBBAA` words in rows, and the element takes
+    /// Writes a picture. `pixels` holds `width * height` premultiplied `[R, G, B, A]` pixels in rows, and the element takes
     /// that size in logical pixels unless the style sets `w` and `h`, which scale it to the nearest pixel.
-    /// Premultiplied means each color channel is already multiplied by the alpha, unlike the straight alpha of a `Style` color.
+    /// Premultiplied means each color channel is already multiplied by the alpha, unlike the straight alpha of a `Style`
+    /// color, and `to_pixel` turns a `Style` color into a pixel.
     /// In a guest the slice is written as its address and has to live until `render()` returns, so it lives in `.rodata`, `.data`, `.bss` or the heap, because the Host reads no slice on the stack.
     /// A slice of another length, or a `width` or `height` of 0, fails the frame with `InvalidPixels`. The pixels of all the
     /// pictures of one frame add up to at most 16 MB, and more fails the frame with `PixelScratchOverflow`.
     /// The Host copies the pixels when `render()` returns and draws that copy until the next `render()`, so a buffer changed in place shows the change from the next frame on.
-    /// The pictures of all the Views of a window share 2 MB of the atlas when the window is drawn, 524,288 pixels such as a chart of 1,747 by 300. A picture past that room is not drawn, and only the `dropped` row of DevTools shows it.
+    /// The Host keeps each picture in an image on the GPU and uploads it again only after a `render()`. A picture wider
+    /// or taller than the largest image of the GPU stays undrawn and adds one to the `dropped` row of DevTools. Every GPU
+    /// takes at least 4,096 pixels a side, and desktop GPUs 16,384 or more. A pane shows up to 4,096 pictures at once, and
+    /// of the new pictures of one frame it shows the first 256 in that frame and the others in the frames after it.
     /// A canvas painted in device pixels sets a size or an expand on its box and takes its buffer size from the `dev_inner_w`
     /// and `dev_inner_h` of its `WatchEntry`, because a box sized by its buffer would grow with each frame. At a fractional
     /// scale the shader draws each pixel of the screen from the nearest pixel of the buffer.
-    pub fn pixels(&mut self, style: impl IntoStyle, pixels: &[u32], width: u16, height: u16) {
+    pub fn pixels(&mut self, style: impl IntoStyle, pixels: &[[u8; 4]], width: u16, height: u16) {
         let mut element = self.build_element(style);
         element.layout_flags = with_leaf_kind(element.layout_flags, LEAF_PIXELS);
         element.role = ROLE_IMAGE;
@@ -1228,7 +1232,7 @@ pub trait ElementSink {
     }
 
     /// Points `element` at `pixels` where they lie.
-    fn write_pixels(&mut self, element: &mut UiElement, pixels: &[u32]) -> bool;
+    fn write_pixels(&mut self, element: &mut UiElement, pixels: &[[u8; 4]]) -> bool;
 
     /// The words of the ext table of the frame, whole records one after another.
     fn ext_table(&self) -> &[u32];
@@ -2556,8 +2560,7 @@ pub const fn blend_opaque(base: u32, tint: u32, alpha: u8) -> u32 {
     blended
 }
 
-/// `rgba` with straight alpha, such as a color of `Theme`, as the premultiplied pixel `Ui::pixels` takes, each color channel
-/// multiplied by the alpha and rounded.
+/// `rgba` with straight alpha, such as a color of `Theme`, with each color channel multiplied by the alpha and rounded.
 pub const fn premultiply(rgba: u32) -> u32 {
     let alpha = rgba & 0xFF;
     let mut premultiplied = alpha;
@@ -2568,6 +2571,11 @@ pub const fn premultiply(rgba: u32) -> u32 {
         shift += 8;
     }
     premultiplied
+}
+
+/// `rgba` with straight alpha, such as a color of `Theme`, as the premultiplied `[R, G, B, A]` pixel `Ui::pixels` takes.
+pub const fn to_pixel(rgba: u32) -> [u8; 4] {
+    premultiply(rgba).to_be_bytes()
 }
 
 /// The width in pixels `Ui::tab` leaves for its label in a tab `width` pixels wide.
@@ -2916,7 +2924,7 @@ mod tests {
             true
         }
 
-        fn write_pixels(&mut self, _: &mut UiElement, _: &[u32]) -> bool {
+        fn write_pixels(&mut self, _: &mut UiElement, _: &[[u8; 4]]) -> bool {
             true
         }
 

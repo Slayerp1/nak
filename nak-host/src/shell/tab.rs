@@ -8,7 +8,7 @@ use crate::scale::to_device_px;
 use crate::text_edit::TextEdit;
 use crate::view::View;
 
-pub(super) const MAX_VIEWS: usize = 4;
+pub(crate) const MAX_VIEWS: usize = 4;
 const DIVIDER_SCALE: i64 = 10_000;
 const DIVIDER_CENTER: u16 = 5_000;
 const THREE_COLUMN_DIVIDERS: [u16; 2] = [3_333, 6_667];

@@ -14,7 +14,6 @@ use std::time::Duration;
 use ash::vk;
 use nakd::{IO_TIMEOUT, MAX_ACTIVE_CONNECTIONS, Server};
 
-use crate::atlas::Atlas;
 use crate::fetch::tests::parse_link;
 use crate::fetch::{LoadError, LoadPayload, LoadResult, RemoteAddress};
 use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
@@ -25,7 +24,9 @@ use crate::layout::{
     OVERLAY, PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF,
 };
 use crate::os::startup::StartupTimer;
-use crate::renderer::{CLEAR_RGBA, RendererError, VulkanBase, read_validation_message_count};
+use crate::renderer::{
+    CLEAR_RGBA, ImageKey, RendererError, VulkanBase, read_validation_message_count,
+};
 use crate::sandbox::test_support::{
     A0, A7, ADDI, BEQ, BNE, EBREAK, ECALL, FLW_FT0_A0, JALR, LUI, LW, NOP, SLLI, SW, T0, T1, T2,
     TEST_KEY, UNIMP, ZERO, b, build_panic_image, i, j, li, resign, ret, s, sign_code, signed_image,
@@ -59,10 +60,10 @@ use nak_abi::{
     MAX_TITLE_SIZE, MAX_TRAILING_TLV_SIZE, MAX_VIRTUAL_PX, MIN_ABI_VERSION, MetadataTextError,
     NakHeader, NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_OVERLAY,
     PLACEMENT_SHIFT, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, PRIM_KIND_SHADOW, SectionLayout,
-    TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, TextSplice,
-    UiElement, WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WireRequest, WireResponse,
-    count_ext_record_words, parse_nak_envelope,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE,
+    TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, TextSplice, UiElement, WATCH_MASK,
+    WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WireRequest, WireResponse, count_ext_record_words,
+    parse_nak_envelope,
 };
 use nak_ui::{TextSpliceInput, U32_DIGITS};
 
@@ -93,7 +94,7 @@ const TRANSLUCENT_BOX: GpuPrimitive = GpuPrimitive {
     bg_color: 0xF38B_A880,
     border_color: 0,
     radius: 0.0,
-    shadow_blur: 0.0,
+    shadow_blur: 0,
     clip_min_xy: GpuPrimitive::pack_xy(0, 0),
     clip_max_xy: GpuPrimitive::pack_xy(VIEW_W, VIEW_H),
     kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0),
@@ -106,7 +107,7 @@ const CLIPPED_BOX: GpuPrimitive = GpuPrimitive {
     bg_color: 0xA6E3_A1FF,
     border_color: 0,
     radius: 0.0,
-    shadow_blur: 0.0,
+    shadow_blur: 0,
     clip_min_xy: GpuPrimitive::pack_xy(420, 0),
     clip_max_xy: GpuPrimitive::pack_xy(470, VIEW_H),
     kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0),
@@ -120,7 +121,7 @@ const BORDERED_BOX: GpuPrimitive = GpuPrimitive {
     bg_color: 0xF9E2_AFFF,
     border_color: 0xCBA6_F7FF,
     radius: 20.0,
-    shadow_blur: 0.0,
+    shadow_blur: 0,
     clip_min_xy: GpuPrimitive::pack_xy(0, 0),
     clip_max_xy: GpuPrimitive::pack_xy(VIEW_W, VIEW_H),
     kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0),
@@ -144,24 +145,56 @@ const SIDE_FILL_PROBES: [[i32; 2]; 2] = [[100, 360], [159, 400]];
 const PICTURE: GpuPrimitive = GpuPrimitive {
     pos: [500.0, 160.0],
     size: [80.0, 80.0],
-    bg_color: GpuPrimitive::pack_xy(2, 2),
+    bg_color: 0,
     border_color: 0,
     radius: 0.0,
-    shadow_blur: 0.0,
+    shadow_blur: GpuPrimitive::pack_image_dest([80, 80]),
     clip_min_xy: GpuPrimitive::pack_xy(0, 0),
     clip_max_xy: GpuPrimitive::pack_xy(VIEW_W, VIEW_H),
-    kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_PIXELS, 0),
-    border_width_and_sides: 0,
+    kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, 0),
+    border_width_and_sides: GpuPrimitive::pack_image_fields([80, 80], u8::MAX, true),
 };
-const PICTURE_TEXELS: [u32; 4] = [0xF38B_A8FF, 0xA6E3_A1FF, 0x89B4_FAFF, 0xFAB3_87FF];
+const PICTURE_KEY: ImageKey = ImageKey {
+    view_serial: 0,
+    offset: 0,
+    width: 2,
+    height: 2,
+};
+const PICTURE_TEXELS: [[u8; 4]; 4] = [
+    [0xF3, 0x8B, 0xA8, 0xFF],
+    [0xA6, 0xE3, 0xA1, 0xFF],
+    [0x89, 0xB4, 0xFA, 0xFF],
+    [0xFA, 0xB3, 0x87, 0xFF],
+];
 const PICTURE_PROBES: [[i32; 2]; 4] = [[520, 180], [560, 180], [520, 220], [560, 220]];
+const LARGE_PICTURE_SIDE: u16 = 600;
+const LARGE_PICTURE_TEXEL: [u8; 4] = [0x89, 0xB4, 0xFA, 0xFF];
+const LARGE_PICTURE_KEY: ImageKey = ImageKey {
+    view_serial: 0,
+    offset: 0,
+    width: LARGE_PICTURE_SIDE,
+    height: LARGE_PICTURE_SIDE,
+};
+const LARGE_PICTURE: GpuPrimitive = GpuPrimitive {
+    pos: [100.0, 100.0],
+    size: [200.0, 200.0],
+    bg_color: 0,
+    border_color: 0,
+    radius: 0.0,
+    shadow_blur: GpuPrimitive::pack_image_dest([200, 200]),
+    clip_min_xy: GpuPrimitive::pack_xy(0, 0),
+    clip_max_xy: GpuPrimitive::pack_xy(VIEW_W, VIEW_H),
+    kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, 0),
+    border_width_and_sides: GpuPrimitive::pack_image_fields([200, 200], u8::MAX, true),
+};
+const LARGE_PICTURE_PROBE: [usize; 2] = [200, 200];
 const SHADOW: GpuPrimitive = GpuPrimitive {
     pos: [500.0, 300.0],
     size: [100.0, 60.0],
     bg_color: 0x94E2_D5FF,
     border_color: 0,
     radius: 0.0,
-    shadow_blur: 12.0,
+    shadow_blur: 12.0f32.to_bits(),
     clip_min_xy: GpuPrimitive::pack_xy(0, 0),
     clip_max_xy: GpuPrimitive::pack_xy(VIEW_W, VIEW_H),
     kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_SHADOW, 0),
@@ -1210,7 +1243,6 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             LayoutError::TextScratchOverflow,
         ),
         picture("pixels of zero size", l.rodata_offset, 0, 0, 0),
-        picture("misaligned pixels", l.rodata_offset + 2, 4, 1, 1),
         picture("RGBA length off its size", l.rodata_offset, 8, 2, 2),
         row(
             "pictures that alias one buffer past the pixel snapshot",
@@ -2561,7 +2593,10 @@ fn hello_text_rasterized_from_the_glyph_cache_sits_on_its_baseline_and_inks_ever
     );
 }
 
-// Catches a wrong channel order in the shader output, a wrong blend factor for premultiplied alpha, a wrong clip packing, a wrong ring slot address and a primitive field read from the wrong word, all in one GPU frame.
+// Catches a wrong channel order in the shader output, a wrong blend factor for premultiplied alpha, a wrong clip packing,
+// a wrong ring slot address and a primitive field read from the wrong word, all in one GPU frame. Catches a picture that
+// misses its GPU image or its upload, a kept image drawn wrong from the next frame, and an offscreen submit that leaves
+// the timeline behind, which keeps a picture no frame draws.
 #[test]
 fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_puts_it() {
     let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
@@ -2587,7 +2622,6 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
         primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let mut fonts = HostFonts::new();
         base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
-            let mut atlas = Atlas::new(slot.atlas_dynamic, slot.atlas_dynamic_base);
             let solved = solver.solve(
                 ClipRect::from_viewport(0, 0, VIEW_W.into(), VIEW_H.into()),
                 &ScrollStates::default(),
@@ -2601,18 +2635,12 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
             );
             glyph_pages = read_glyph_pages(&mut fonts);
             slot.glyph_pages.copy_from_slice(&glyph_pages);
-            let texel_bytes: Vec<u8> = PICTURE_TEXELS
-                .iter()
-                .flat_map(|texel| texel.to_le_bytes())
-                .collect();
-            let picture_offset = atlas
-                .alloc_rgba_aligned(&texel_bytes)
-                .expect("the picture fits the dynamic region");
+            let picture_slot = slot
+                .images
+                .place(slot.staging, PICTURE_KEY, 1, PICTURE_TEXELS.as_flattened())
+                .expect("the picture gets a GPU image");
             let picture = GpuPrimitive {
-                kind_and_offset: GpuPrimitive::pack_kind_and_offset(
-                    PRIM_KIND_PIXELS,
-                    picture_offset,
-                ),
+                kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, picture_slot),
                 ..PICTURE
             };
             let probed_primitives = [
@@ -2644,6 +2672,10 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
     } else {
         eprintln!("system memory skipped");
     }
+    assert_eq!(base.count_images(), 1);
+    base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |_| 0)
+        .expect("the GPU renders an empty frame");
+    assert_eq!(base.count_images(), 0);
     let validated = base.has_validation();
     drop(base);
     if validated {
@@ -2748,11 +2780,11 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
         );
     }
     for (probe, texel) in PICTURE_PROBES.into_iter().zip(PICTURE_TEXELS) {
-        expect_rgba(probe, unpack_rgba(texel), "the picture");
+        expect_rgba(probe, texel, "the picture");
     }
     let shadow_rgba = unpack_rgba(SHADOW.bg_color);
     expect_rgba(SHADOW_CORE_PROBE, shadow_rgba, "the shadow core");
-    let blur = f64::from(SHADOW.shadow_blur);
+    let blur = f64::from(f32::from_bits(SHADOW.shadow_blur));
     let past_edge =
         f64::from(SHADOW_BLUR_PROBE[0]) + 0.5 - f64::from(SHADOW.pos[0] + SHADOW.size[0]);
     let ramp = ((past_edge + blur) / (2.0 * blur)).clamp(0.0, 1.0);
@@ -2821,6 +2853,63 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
         blended_pixels > 0,
         "no ink pixel is covered by a single glyph"
     );
+}
+
+// Catches a staging buffer that never grows past its first slot, which leaves a picture of more than 1 MiB undrawn, a
+// grown buffer whose upload reads the slot of the old one, and a growth that leaves the picture deferred.
+#[test]
+fn pipeline_c_a_picture_past_the_first_staging_slot_grows_the_buffer_and_draws_in_the_next_frame() {
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let side = usize::from(LARGE_PICTURE_SIDE);
+    let texels = vec![LARGE_PICTURE_TEXEL; side * side];
+    let mut frames = 0;
+    let mut has_deferred_pictures = true;
+    let mut pixels = Vec::new();
+    while has_deferred_pictures && frames < 3 {
+        frames += 1;
+        pixels = base
+            .render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
+                let placed =
+                    slot.images
+                        .place(slot.staging, LARGE_PICTURE_KEY, 1, texels.as_flattened());
+                has_deferred_pictures = slot.images.has_deferred_pictures();
+                let Some(image_slot) = placed else {
+                    return 0;
+                };
+                slot.primitives[0] = GpuPrimitive {
+                    kind_and_offset: GpuPrimitive::pack_kind_and_offset(
+                        PRIM_KIND_IMAGE,
+                        image_slot,
+                    ),
+                    ..LARGE_PICTURE
+                };
+                1
+            })
+            .expect("the GPU renders the picture");
+    }
+    let validated = base.has_validation();
+    drop(base);
+    let [x, y] = LARGE_PICTURE_PROBE;
+    let index = (y * OFFSCREEN_EXTENT.width as usize + x) * 4;
+    let [blue, green, red, alpha]: [u8; 4] = pixels[index..index + 4].try_into().unwrap();
+    assert_eq!(frames, 2);
+    assert!(
+        [red, green, blue, alpha]
+            .iter()
+            .zip(LARGE_PICTURE_TEXEL)
+            .all(|(&channel, wanted)| channel.abs_diff(wanted) <= CHANNEL_TOLERANCE),
+        "the picture at {LARGE_PICTURE_PROBE:?} is {:?} where {LARGE_PICTURE_TEXEL:?} belongs",
+        [red, green, blue, alpha]
+    );
+    if validated {
+        assert_eq!(read_validation_message_count(), 0);
+    } else {
+        assert!(!requires_gpu, "the validation layer is missing");
+        eprintln!("validation skipped");
+    }
 }
 
 // Catches a scaled screenshot drawn at the logical size of its page, a guest that reads the device size as its viewport, and a

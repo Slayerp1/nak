@@ -1,16 +1,18 @@
 static const float TEXT_INVERSE_GAMMA = 1.0 / 1.45;
 
 struct GpuPrimitive {
-    float2   pos;                    // 0..8:   Device pixels (x, y)
-    float2   size;                   // 8..16:  Device pixels (w, h)
-    uint32_t bg_color;               // 16..20: Straight 0xRRGGBBAA (or src_w | (src_h << 16) in KIND 2)
-    uint32_t border_color;           // 20..24: Straight 0xRRGGBBAA
-    float    radius;                 // 24..28: Corner radius (px)
-    float    shadow_blur;            // 28..32: Shadow blur (px)
-    uint32_t clip_min_xy;            // 32..36: min_x | (min_y << 16)
-    uint32_t clip_max_xy;            // 36..40: max_x | (max_y << 16)
-    uint32_t kind_and_offset;        // 40..44: (kind << 24) | (atlas_byte_offset & 0x00FFFFFF)
-    uint32_t border_width_and_sides; // 44..48: Width (px) in bits 0..7, BORDER_* sides in bits 8..11, 0 for all four
+    float2   pos;                    // 0..8 device pixels (x, y)
+    float2   size;                   // 8..16 device pixels (w, h)
+    uint32_t bg_color;               // 16..20 straight 0xRRGGBBAA
+    uint32_t border_color;           // 20..24 straight 0xRRGGBBAA
+    float    radius;                 // 24..28 corner radius (px)
+    uint32_t shadow_blur;            // 28..32 f32 blur (px) bits in KIND 0 and 3, low 16 bits of dest_w and dest_h in KIND 2
+    uint32_t clip_min_xy;            // 32..36 min_x | (min_y << 16)
+    uint32_t clip_max_xy;            // 36..40 max_x | (max_y << 16)
+    uint32_t kind_and_offset;        // 40..44 (kind << 24) | atlas byte offset in KIND 1, image slot in KIND 2
+    // 44..48 border width (px) in bits 0..7 and BORDER_* sides in bits 8..11 with 0 for all four, and in KIND 2 the
+    // opacity in bits 12..19, the nearest sampler in bit 20 and the high 4 bits of dest_w and dest_h in bits 24..31
+    uint32_t border_width_and_sides;
 };
 
 struct PushConstants {
@@ -22,6 +24,10 @@ struct PushConstants {
 [[vk::push_constant]]
 PushConstants pc;
 
+[[vk::binding(0, 0)]] SamplerState linear_sampler;
+[[vk::binding(1, 0)]] SamplerState nearest_sampler;
+[[vk::binding(2, 0)]] Texture2D textures[];
+
 GpuPrimitive read_primitive(uint32_t idx) {
     uint4 w0 = pc.prims[idx * 3u];
     uint4 w1 = pc.prims[idx * 3u + 1u];
@@ -32,7 +38,7 @@ GpuPrimitive read_primitive(uint32_t idx) {
     p.bg_color = w1.x;
     p.border_color = w1.y;
     p.radius = asfloat(w1.z);
-    p.shadow_blur = asfloat(w1.w);
+    p.shadow_blur = w1.w;
     p.clip_min_xy = w2.x;
     p.clip_max_xy = w2.y;
     p.kind_and_offset = w2.z;
@@ -52,8 +58,9 @@ VertexOutput vs_main(uint32_t vertex_idx : SV_VertexID, uint32_t instance_idx : 
 
     uint32_t kind = p.kind_and_offset >> 24u;
     float2 corner = float2(vertex_idx & 1u, (vertex_idx >> 1u) & 1u);
-    float2 pad = (kind != 1u && (p.shadow_blur > 0.0 || kind == 3u))
-        ? float2(max(p.shadow_blur, 0.5))
+    float blur = asfloat(p.shadow_blur);
+    float2 pad = ((kind == 0u && blur > 0.0) || kind == 3u)
+        ? float2(max(blur, 0.5))
         : float2(0.0);
     float2 pixel_pos = (p.pos - pad) + corner * (p.size + pad * 2.0);
 
@@ -103,6 +110,45 @@ uint32_t read_atlas_byte(uint32_t byte_idx) {
     return (word >> ((byte_idx & 3u) * 8u)) & 0xFFu;
 }
 
+float4 sample_image(GpuPrimitive p, float2 local_center) {
+    uint32_t fields = p.border_width_and_sides;
+    float2 dest = max(float2(
+        float((p.shadow_blur & 0xFFFFu) | (((fields >> 24u) & 0xFu) << 16u)),
+        float((p.shadow_blur >> 16u) | ((fields >> 28u) << 16u))
+    ), float2(1.0));
+    float2 uv = local_center / dest + 0.5;
+    if (any(uv < 0.0) || any(uv > 1.0)) {
+        return float4(0.0);
+    }
+    uint32_t slot = p.kind_and_offset & 0x00FFFFFFu;
+    float2 uv_dx = float2(1.0 / dest.x, 0.0);
+    float2 uv_dy = float2(0.0, 1.0 / dest.y);
+    if ((fields & (1u << 20u)) != 0u) {
+        return textures[NonUniformResourceIndex(slot)].SampleGrad(nearest_sampler, uv, uv_dx, uv_dy);
+    }
+    return textures[NonUniformResourceIndex(slot)].SampleGrad(linear_sampler, uv, uv_dx, uv_dy);
+}
+
+float4 blend_border(GpuPrimitive p, float4 card_pm, float dist, float fill_alpha, float2 local_center) {
+    float border_width = float(p.border_width_and_sides & 0xFFu);
+    if (border_width > 0.0) {
+        uint32_t sides = (p.border_width_and_sides >> 8u) & 0xFu;
+        float border_mask;
+        if (sides == 0u) {
+            border_mask = smoothstep(-0.5, 0.5, dist + border_width);
+        } else {
+            float radius = min(p.radius, min(p.size.x, p.size.y) * 0.5);
+            float4 side_widths = border_width * float4(uint4(sides, sides >> 1u, sides >> 2u, sides >> 3u) & 1u);
+            float inner_dist = sdf_border_inner_edge(local_center, p.size * 0.5, radius, side_widths);
+            float inner_alpha = 1.0 - smoothstep(-0.5, 0.5, inner_dist);
+            border_mask = saturate(1.0 - inner_alpha / fill_alpha);
+        }
+        float4 border_pm = unpack_premul(p.border_color) * border_mask;
+        card_pm = border_pm + card_pm * (1.0 - border_pm.a);
+    }
+    return card_pm;
+}
+
 [shader("fragment")]
 float4 fs_main(VertexOutput input) : SV_Target0 {
     GpuPrimitive p = read_primitive(input.prim_idx);
@@ -132,47 +178,34 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
 
     // KIND 3: Pure Shadow Primitive
     float dist = sdf_rounded_box(input.local_center, p.size * 0.5, p.radius);
+    float blur = asfloat(p.shadow_blur);
     if (kind == 3u) {
-        float blur = max(p.shadow_blur, 0.5);
-        float shadow_mask = 1.0 - smoothstep(-blur, blur, dist);
+        float shadow_mask = 1.0 - smoothstep(-max(blur, 0.5), max(blur, 0.5), dist);
         return unpack_premul(p.bg_color) * shadow_mask;
     }
 
-    // KIND 0 (SDF Rounded Box) & KIND 2 (Pixels with SDF Box/Border/Shadow)
     float fill_alpha = 1.0 - smoothstep(-0.5, 0.5, dist);
 
-    float4 card_pm = float4(0.0);
-    if (fill_alpha > 0.0) {
-        if (kind == 2u) {
-            int2 src_size = max(int2(int(p.bg_color & 0xFFFFu), int(p.bg_color >> 16u)), int2(1));
-            float2 uv = (frag_px - p.pos) / max(p.size, float2(1.0));
-            int2 local_px = clamp(int2(floor(uv * float2(src_size))), int2(0), src_size - int2(1));
-            uint32_t word_idx = (atlas_offset >> 2u) + uint32_t(local_px.y * src_size.x + local_px.x);
-            card_pm = unpack_raw(pc.atlas[word_idx]);
-        } else {
-            card_pm = unpack_premul(p.bg_color);
+    // KIND 2 draws an image over bg_color in an SDF box with its border and opacity
+    if (kind == 2u) {
+        float4 image_pm = float4(0.0);
+        if (fill_alpha > 0.0) {
+            float4 texel = sample_image(p, input.local_center);
+            image_pm = texel + unpack_premul(p.bg_color) * (1.0 - texel.a);
+            image_pm = blend_border(p, image_pm, dist, fill_alpha, input.local_center);
         }
-
-        float border_width = float(p.border_width_and_sides & 0xFFu);
-        if (border_width > 0.0) {
-            uint32_t sides = (p.border_width_and_sides >> 8u) & 0xFu;
-            float border_mask;
-            if (sides == 0u) {
-                border_mask = smoothstep(-0.5, 0.5, dist + border_width);
-            } else {
-                float radius = min(p.radius, min(p.size.x, p.size.y) * 0.5);
-                float4 side_widths = border_width * float4(uint4(sides, sides >> 1u, sides >> 2u, sides >> 3u) & 1u);
-                float inner_dist = sdf_border_inner_edge(input.local_center, p.size * 0.5, radius, side_widths);
-                float inner_alpha = 1.0 - smoothstep(-0.5, 0.5, inner_dist);
-                border_mask = saturate(1.0 - inner_alpha / fill_alpha);
-            }
-            float4 border_pm = unpack_premul(p.border_color) * border_mask;
-            card_pm = border_pm + card_pm * (1.0 - border_pm.a);
-        }
+        float opacity = float((p.border_width_and_sides >> 12u) & 0xFFu) * (1.0 / 255.0);
+        return image_pm * (fill_alpha * opacity);
     }
 
-    float shadow_a = (p.shadow_blur > 0.0)
-        ? (1.0 - smoothstep(-p.shadow_blur, p.shadow_blur, dist)) * 0.4
+    // KIND 0 draws an SDF rounded box with its border and inline shadow
+    float4 card_pm = float4(0.0);
+    if (fill_alpha > 0.0) {
+        card_pm = blend_border(p, unpack_premul(p.bg_color), dist, fill_alpha, input.local_center);
+    }
+
+    float shadow_a = (blur > 0.0)
+        ? (1.0 - smoothstep(-blur, blur, dist)) * 0.4
         : 0.0;
     float4 shadow_pm = float4(0.0, 0.0, 0.0, shadow_a);
 

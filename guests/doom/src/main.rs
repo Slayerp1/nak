@@ -21,7 +21,7 @@ const SCREEN_WIDTH: u16 = 320;
 const SCREEN_HEIGHT: u16 = 200;
 const SCREEN_PIXELS: usize = SCREEN_WIDTH as usize * SCREEN_HEIGHT as usize;
 const PALETTE_COLORS: usize = 256;
-const OPAQUE_ALPHA: u32 = 0xFF;
+const OPAQUE_ALPHA: u8 = 0xFF;
 const MIN_PICTURE_WIDTH: u32 = 8;
 const HUD_GAP: u16 = 8;
 const FULL_HUD_MIN_WIDTH: u32 = 920;
@@ -191,8 +191,8 @@ static CLOCK: Global<Clock> = Global::new(Clock {
 });
 static KEYS: Global<KeyRing> = Global::new(EMPTY_KEY_RING);
 static SCREEN: Global<Screen> = Global::new(Screen {
-    pixels: [0; SCREEN_PIXELS],
-    palette: [0; PALETTE_COLORS],
+    pixels: [[0; 4]; SCREEN_PIXELS],
+    palette: [[0; 4]; PALETTE_COLORS],
     holds_picture: false,
     drawn_frames: 0,
 });
@@ -288,7 +288,8 @@ pub extern "C" fn DG_DrawFrame() {
             palette_changed = 0;
             let palette = (&raw const colors).read();
             for (color, rgb) in screen.palette.iter_mut().zip(palette) {
-                *color = rgb << 8 | OPAQUE_ALPHA;
+                let [_, red, green, blue] = rgb.to_be_bytes();
+                *color = [red, green, blue, OPAQUE_ALPHA];
             }
         }
         let indices = slice::from_raw_parts(DG_ScreenBuffer, SCREEN_PIXELS);
@@ -833,8 +834,8 @@ struct Clock {
 }
 
 struct Screen {
-    pixels: [u32; SCREEN_PIXELS],
-    palette: [u32; PALETTE_COLORS],
+    pixels: [[u8; 4]; SCREEN_PIXELS],
+    palette: [[u8; 4]; PALETTE_COLORS],
     holds_picture: bool,
     drawn_frames: u32,
 }

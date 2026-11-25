@@ -21,8 +21,7 @@ impl VulkanBase {
         if extent.width > max_side || extent.height > max_side {
             return Err(RendererError::ImageTooLarge { max_side });
         }
-        unsafe { self.device.queue_wait_idle(self.queue) }.map_err(fail_in("vkQueueWaitIdle"))?;
-        let primitive_count = fill(self.open_slot(slot, extent, 0));
+        let primitive_count = self.fill_offscreen_frame(slot, extent, fill)?;
 
         let memory_properties = unsafe {
             self.instance
@@ -64,9 +63,6 @@ impl VulkanBase {
                 depth: 1,
             });
         let command_buffer = self.command_buffers[slot];
-        let command_buffers =
-            [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
-        let submit = vk::SubmitInfo2::default().command_buffer_infos(&command_buffers);
         // @SAFETY The queue is idle before this submit and the wait below drains it, so the command buffer, the ring slot and the readback buffer are free on both ends
         unsafe {
             self.device
@@ -76,6 +72,8 @@ impl VulkanBase {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(fail_in("vkBeginCommandBuffer"))?;
+            self.images
+                .record_uploads(&self.device, command_buffer, slot);
             self.device.cmd_pipeline_barrier2(
                 command_buffer,
                 &vk::DependencyInfo::default().image_memory_barriers(&to_attachment),
@@ -105,13 +103,8 @@ impl VulkanBase {
             self.device
                 .end_command_buffer(command_buffer)
                 .map_err(fail_in("vkEndCommandBuffer"))?;
-            self.device
-                .queue_submit2(self.queue, &[submit], vk::Fence::null())
-                .map_err(fail_in("vkQueueSubmit2"))?;
-            self.device
-                .queue_wait_idle(self.queue)
-                .map_err(fail_in("vkQueueWaitIdle"))?;
         }
+        self.submit_and_wait(command_buffer)?;
         // @SAFETY The queue wait above finished the copy and the host barrier into this coherent mapping of readback.size bytes
         let pixels =
             unsafe { slice::from_raw_parts(readback.mapped.as_ptr(), readback.size) }.to_vec();
@@ -120,6 +113,44 @@ impl VulkanBase {
             target.destroy(&self.device);
         }
         Ok(pixels)
+    }
+
+    fn fill_offscreen_frame(
+        &mut self,
+        slot: usize,
+        extent: vk::Extent2D,
+        fill: impl FnOnce(FrameSlot<'_>) -> usize,
+    ) -> Result<usize, RendererError> {
+        unsafe { self.device.queue_wait_idle(self.queue) }.map_err(fail_in("vkQueueWaitIdle"))?;
+        self.destroy_retired_images()?;
+        if let Some(slot_bytes) = self.images.calculate_staging_growth() {
+            // @SAFETY The queue is idle, so no command buffer reads the staging buffer it replaces
+            unsafe { self.images.grow_staging(&self.device, slot_bytes)? };
+        }
+        let primitive_count = fill(self.open_slot(slot, extent));
+        self.images.create_images(&self.device)?;
+        Ok(primitive_count)
+    }
+
+    fn submit_and_wait(&mut self, command_buffer: vk::CommandBuffer) -> Result<(), RendererError> {
+        let command_buffers =
+            [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
+        let signals = [self.build_timeline_signal()];
+        let submit = vk::SubmitInfo2::default()
+            .command_buffer_infos(&command_buffers)
+            .signal_semaphore_infos(&signals);
+        // @SAFETY The command buffer was recorded on an idle queue, and the wait drains the queue before any of its objects
+        // is used again
+        unsafe {
+            self.device
+                .queue_submit2(self.queue, &[submit], vk::Fence::null())
+                .map_err(fail_in("vkQueueSubmit2"))?;
+            self.finish_submit();
+            self.device
+                .queue_wait_idle(self.queue)
+                .map_err(fail_in("vkQueueWaitIdle"))?;
+        }
+        self.destroy_retired_images()
     }
 
     fn create_offscreen_target(
@@ -175,7 +206,7 @@ fn build_color_range() -> vk::ImageSubresourceRange {
 }
 
 // @PERF The NVIDIA Linux driver lists system memory as the first type an image allows, and a draw into it takes 13 times longer
-fn choose_image_memory_type(
+pub(super) fn choose_image_memory_type(
     memory_properties: &vk::PhysicalDeviceMemoryProperties,
     type_bits: u32,
 ) -> u32 {
@@ -221,7 +252,6 @@ pub(crate) mod test_support {
 
     use ash::vk;
 
-    use crate::glyphs::GLYPH_PAGES_BYTES;
     use crate::renderer::vulkan_setup::{VALIDATION_MESSAGES, create_mapped_buffer, fail_in};
     use crate::renderer::{FrameSlot, RendererError, VulkanBase};
 
@@ -232,6 +262,10 @@ pub(crate) mod test_support {
     impl VulkanBase {
         pub(crate) fn has_validation(&self) -> bool {
             self.debug.is_some()
+        }
+
+        pub(crate) fn count_images(&self) -> usize {
+            self.images.count_gpu_images()
         }
 
         pub(crate) fn move_buffers_to_system_memory(&mut self) -> Result<bool, RendererError> {
@@ -266,10 +300,6 @@ pub(crate) mod test_support {
                 self.ring.destroy(&self.device);
                 self.atlas.destroy(&self.device);
                 ring.mapped.write_bytes(0, ring.size);
-                atlas
-                    .mapped
-                    .add(GLYPH_PAGES_BYTES)
-                    .write_bytes(0, atlas.size - GLYPH_PAGES_BYTES);
             }
             self.ring = ring;
             self.atlas = atlas;
@@ -286,9 +316,7 @@ pub(crate) mod test_support {
             if self.timestamps.is_none() {
                 return Ok(Vec::new());
             }
-            unsafe { self.device.queue_wait_idle(self.queue) }
-                .map_err(fail_in("vkQueueWaitIdle"))?;
-            let primitive_count = fill(self.open_slot(slot, extent, 0));
+            let primitive_count = self.fill_offscreen_frame(slot, extent, fill)?;
             let target = self.create_offscreen_target(extent)?;
             let query_count = draws * 2;
             let query_info = vk::QueryPoolCreateInfo::default()
@@ -304,9 +332,6 @@ pub(crate) mod test_support {
                 .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                 .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)];
             let command_buffer = self.command_buffers[slot];
-            let command_buffers =
-                [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
-            let submit = vk::SubmitInfo2::default().command_buffer_infos(&command_buffers);
             // @SAFETY The queue is idle before this submit and the wait below drains it, so the command buffer, the ring slot and the query pool are free on both ends
             unsafe {
                 self.device
@@ -316,6 +341,8 @@ pub(crate) mod test_support {
                             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                     )
                     .map_err(fail_in("vkBeginCommandBuffer"))?;
+                self.images
+                    .record_uploads(&self.device, command_buffer, slot);
                 self.device
                     .cmd_reset_query_pool(command_buffer, pool, 0, query_count);
                 self.device.cmd_pipeline_barrier2(
@@ -350,13 +377,8 @@ pub(crate) mod test_support {
                 self.device
                     .end_command_buffer(command_buffer)
                     .map_err(fail_in("vkEndCommandBuffer"))?;
-                self.device
-                    .queue_submit2(self.queue, &[submit], vk::Fence::null())
-                    .map_err(fail_in("vkQueueSubmit2"))?;
-                self.device
-                    .queue_wait_idle(self.queue)
-                    .map_err(fail_in("vkQueueWaitIdle"))?;
             }
+            self.submit_and_wait(command_buffer)?;
             let mut ticks = vec![0u64; query_count as usize];
             unsafe {
                 self.device.get_query_pool_results(

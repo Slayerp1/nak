@@ -12,7 +12,7 @@ use crate::layout::tests::{HostFrame, TestArena, build_host_frame, scroll_root};
 use crate::layout::{CapturedFrame, ClipRect, LayoutSolver};
 use crate::os::startup::StartupTimer;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
-use crate::renderer::{RING_SLOT_BYTES, VulkanBase};
+use crate::renderer::{ImageKey, ImageTable, NEW_IMAGES_PER_FRAME, RING_SLOT_BYTES, VulkanBase};
 use crate::sandbox::test_support::{TEST_KEY, read_doom_image, signed_image, test_header};
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL};
@@ -21,9 +21,9 @@ use crate::view::{FrameTimings, GuestAddress, View};
 use nak_abi::{
     CONTAINER_COL, CONTAINER_ROW, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FrameContext,
     GpuPrimitive, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
-    PLACEMENT_STICKY_Y, TextSplice, UiElement,
+    PLACEMENT_STICKY_Y, PRIM_KIND_IMAGE, TextSplice, UiElement,
 };
-use nak_ui::{Style, TextSpliceInput, Ui, item_id};
+use nak_ui::{Style, TextSpliceInput, Ui, id, item_id};
 
 const SAMPLES_VARIABLE: &str = "NAK_MEASURE_SAMPLES";
 const PASTED_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789\n";
@@ -83,6 +83,30 @@ const DRAW_EXTENT: vk::Extent2D = vk::Extent2D {
     height: 1440,
 };
 const DRAW_SLOT: usize = 1;
+const MEASURED_IMAGE_SLOTS: u32 = 16_384;
+const MEASURED_IMAGE_SIDE: u32 = 16_384;
+const MEASURED_STAGING_BYTES: usize = 2 * 1024 * 1024;
+const DOOM_FRAME_BYTES: usize = 320 * 200 * 4;
+const CANVAS_SCALE_PERMILLE: u16 = 2000;
+const CANVAS_VIEWPORT: [u16; 2] = [3200, 1600];
+const CANVAS_BYTES: usize = 2560 * 128 * 4;
+const CANVAS_ID_NAME: &str = "canvas";
+const PICTURES_EXTENT: vk::Extent2D = vk::Extent2D {
+    width: 64,
+    height: 64,
+};
+const ONE_PIXEL_PICTURE: GpuPrimitive = GpuPrimitive {
+    pos: [0.0, 0.0],
+    size: [1.0, 1.0],
+    bg_color: 0,
+    border_color: 0,
+    radius: 0.0,
+    shadow_blur: GpuPrimitive::pack_image_dest([1, 1]),
+    clip_min_xy: GpuPrimitive::pack_xy(0, 0),
+    clip_max_xy: GpuPrimitive::pack_xy(PICTURES_EXTENT.width as u16, PICTURES_EXTENT.height as u16),
+    kind_and_offset: 0,
+    border_width_and_sides: GpuPrimitive::pack_image_fields([1, 1], u8::MAX, true),
+};
 
 /// `run` returns the units of work it did. `NAK_MEASURE_SAMPLES=0` skips every run, so the process
 /// does only the setup around the call. That is the floor `scripts/measure-counters.sh` subtracts.
@@ -698,6 +722,65 @@ fn measure_scroll_table_place_and_emit(name: &str, elements: &[UiElement]) {
 struct CapturedDashboard {
     instance: NakInstance,
     solver: LayoutSolver,
+}
+
+fn measure_place_images(
+    name: &str,
+    view: &View,
+    primitives: &mut [GpuPrimitive],
+    least_staged_bytes: usize,
+) {
+    let mut images = ImageTable::new(MEASURED_IMAGE_SLOTS, MEASURED_IMAGE_SIDE);
+    let mut staging = vec![0u8; MEASURED_STAGING_BYTES];
+    let mut frame = 1;
+    images.start_frame(frame);
+    let dropped = view.place_images(&mut images, &mut staging, primitives);
+    let staged_bytes = images.staged_bytes();
+    println!("{name}: {staged_bytes} bytes staged, {dropped} pictures dropped");
+    assert!(staged_bytes >= least_staged_bytes && dropped == 0);
+    // Every start_frame takes back the uploads of a frame that reached no finish_frame, so each run of this row stages the
+    // pixels again, as the first frame after a render of the guest does
+    measure(
+        &format!("{name}, a frame the guest rendered"),
+        "byte",
+        || {
+            frame += 1;
+            images.start_frame(frame);
+            view.place_images(&mut images, &mut staging, primitives);
+            images.staged_bytes() as u64
+        },
+    );
+    images.finish_frame();
+    measure(&format!("{name}, an idle frame"), "frame", || {
+        frame += 1;
+        images.start_frame(frame);
+        view.place_images(&mut images, &mut staging, primitives);
+        assert_eq!(images.staged_bytes(), 0);
+        1
+    });
+}
+
+fn draw_one_pixel_pictures(base: &mut VulkanBase, view_serial: u64, content: u64) {
+    base.render_offscreen(DRAW_SLOT, PICTURES_EXTENT, |slot| {
+        for index in 0..NEW_IMAGES_PER_FRAME {
+            let key = ImageKey {
+                view_serial,
+                offset: index * 4,
+                width: 1,
+                height: 1,
+            };
+            let image_slot = slot
+                .images
+                .place(slot.staging, key, content, &[0xFF; 4])
+                .expect("the frame places every picture");
+            slot.primitives[index as usize] = GpuPrimitive {
+                kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, image_slot),
+                ..ONE_PIXEL_PICTURE
+            };
+        }
+        NEW_IMAGES_PER_FRAME as usize
+    })
+    .expect("the GPU draws the pictures");
 }
 
 #[test]
@@ -1433,4 +1516,100 @@ fn measure_doom_timedemo() {
         times[0],
         times[times.len() / 2]
     );
+}
+
+#[test]
+#[ignore]
+fn measure_doom_place_images() {
+    let Some(image) = read_doom_image() else {
+        return;
+    };
+    let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+    let mut view = View::new(
+        GuestAddress::File(PathBuf::new()),
+        image,
+        instance,
+        None,
+        0.0,
+        None,
+    );
+    view.render(build_view_context(), &mut FrameTimings::default());
+    let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
+    view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut primitives);
+    measure_place_images(
+        "doom View::place_images",
+        &view,
+        &mut primitives,
+        DOOM_FRAME_BYTES,
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_showcase_canvas_place_images() {
+    let image = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY)
+        .unwrap()
+        .image;
+    let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+    let mut view = View::new(
+        GuestAddress::File(PathBuf::new()),
+        image,
+        instance,
+        None,
+        0.0,
+        None,
+    );
+    view.set_scale(CANVAS_SCALE_PERMILLE);
+    let context = FrameContext {
+        viewport_w: CANVAS_VIEWPORT[0],
+        viewport_h: CANVAS_VIEWPORT[1],
+        scale_permille: CANVAS_SCALE_PERMILLE,
+        ..FrameContext::default()
+    };
+    let view_rect =
+        ClipRect::from_viewport(0, 0, CANVAS_VIEWPORT[0].into(), CANVAS_VIEWPORT[1].into());
+    let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
+    let mut fonts = HostFonts::new();
+    // The guest paints the canvas at the size its watch read in the solve before, so the second render paints 2560x128
+    for _ in 0..2 {
+        view.render(context, &mut FrameTimings::default());
+        view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
+    }
+    view.scroll_root_to_element(id(CANVAS_ID_NAME));
+    view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
+    measure_place_images(
+        "showcase canvas View::place_images, 2560x128",
+        &view,
+        &mut primitives,
+        CANVAS_BYTES,
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_offscreen_frame_that_creates_its_images() {
+    let name_of_gpu = env::var(GPU_VARIABLE).ok();
+    let mut base = VulkanBase::create(false, name_of_gpu.as_deref(), &mut StartupTimer::start())
+        .expect("a GPU renders offscreen");
+    println!(
+        "pictures frame: {}, {}",
+        base.get_name_of_gpu(),
+        base.get_driver_info()
+    );
+    let pictures = u64::from(NEW_IMAGES_PER_FRAME);
+    let mut view_serial = 0;
+    let new_name = format!("offscreen frame with {pictures} new 1x1 pictures");
+    measure(&new_name, "picture", || {
+        view_serial += 1;
+        draw_one_pixel_pictures(&mut base, view_serial, 1);
+        pictures
+    });
+    let mut content = 1;
+    let known_name = format!("offscreen frame with {pictures} known 1x1 pictures");
+    measure(&known_name, "picture", || {
+        content += 1;
+        draw_one_pixel_pictures(&mut base, view_serial, content);
+        pictures
+    });
 }

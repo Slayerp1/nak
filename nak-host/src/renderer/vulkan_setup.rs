@@ -140,11 +140,19 @@ pub(super) fn create_device(
         .queue_family_index(queue_family)
         .queue_priorities(&priorities)];
     let extensions = [khr::swapchain::NAME.as_ptr()];
+    let mut features = vk::PhysicalDeviceFeatures2::default().features(
+        vk::PhysicalDeviceFeatures::default().shader_sampled_image_array_dynamic_indexing(true),
+    );
     let mut vulkan_11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
     let mut vulkan_12 = vk::PhysicalDeviceVulkan12Features::default()
         .buffer_device_address(true)
         .scalar_block_layout(true)
-        .timeline_semaphore(true);
+        .timeline_semaphore(true)
+        .runtime_descriptor_array(true)
+        .shader_sampled_image_array_non_uniform_indexing(true)
+        .descriptor_binding_sampled_image_update_after_bind(true)
+        .descriptor_binding_partially_bound(true)
+        .descriptor_binding_update_unused_while_pending(true);
     let mut vulkan_13 = vk::PhysicalDeviceVulkan13Features::default()
         .dynamic_rendering(true)
         .synchronization2(true)
@@ -152,6 +160,7 @@ pub(super) fn create_device(
     let info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queues)
         .enabled_extension_names(&extensions)
+        .push_next(&mut features)
         .push_next(&mut vulkan_11)
         .push_next(&mut vulkan_12)
         .push_next(&mut vulkan_13);
@@ -225,44 +234,19 @@ pub(super) fn create_mapped_buffer(
     memory_properties: &vk::PhysicalDeviceMemoryProperties,
     size: usize,
 ) -> Result<MappedBuffer, RendererError> {
-    let buffer_info = vk::BufferCreateInfo::default()
-        .size(size as vk::DeviceSize)
-        .usage(
-            vk::BufferUsageFlags::STORAGE_BUFFER
-                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
-                | vk::BufferUsageFlags::TRANSFER_DST,
-        )
-        .sharing_mode(vk::SharingMode::EXCLUSIVE);
-    let buffer =
-        unsafe { device.create_buffer(&buffer_info, None) }.map_err(fail_in("vkCreateBuffer"))?;
-    let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let mut allocation = Err(fail_in("vkAllocateMemory")(
-        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
-    ));
-    for memory_type in find_memory_types(memory_properties, requirements.memory_type_bits) {
-        allocation = allocate_mapped_memory(device, requirements.size, memory_type);
-        if allocation.is_ok() {
-            break;
-        }
-    }
-    let MappedMemory { memory, mapped } = match allocation {
-        Ok(allocation) => allocation,
-        Err(error) => {
-            unsafe { device.destroy_buffer(buffer, None) };
-            return Err(error);
-        }
-    };
-    unsafe { device.bind_buffer_memory(buffer, memory, 0) }
-        .map_err(fail_in("vkBindBufferMemory"))?;
-    let address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
-    let address = unsafe { device.get_buffer_device_address(&address_info) };
-    Ok(MappedBuffer {
-        buffer,
-        memory,
-        mapped,
-        size,
-        address,
-    })
+    let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+        | vk::BufferUsageFlags::TRANSFER_DST;
+    create_host_buffer(device, memory_properties, size, usage)
+}
+
+pub(super) fn create_staging_buffer(
+    device: &Device,
+    memory_properties: &vk::PhysicalDeviceMemoryProperties,
+    size: usize,
+) -> Result<MappedBuffer, RendererError> {
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+    create_host_buffer(device, memory_properties, size, usage)
 }
 
 pub(super) fn find_memory_type(
@@ -400,10 +384,33 @@ fn find_missing_requirement(
         .push_next(&mut vulkan_13);
     unsafe { instance.get_physical_device_features2(device, &mut features) };
     [
+        Feature::new(
+            "shaderSampledImageArrayDynamicIndexing",
+            features
+                .features
+                .shader_sampled_image_array_dynamic_indexing,
+        ),
         Feature::new("shaderDrawParameters", vulkan_11.shader_draw_parameters),
         Feature::new("bufferDeviceAddress", vulkan_12.buffer_device_address),
         Feature::new("scalarBlockLayout", vulkan_12.scalar_block_layout),
         Feature::new("timelineSemaphore", vulkan_12.timeline_semaphore),
+        Feature::new("runtimeDescriptorArray", vulkan_12.runtime_descriptor_array),
+        Feature::new(
+            "shaderSampledImageArrayNonUniformIndexing",
+            vulkan_12.shader_sampled_image_array_non_uniform_indexing,
+        ),
+        Feature::new(
+            "descriptorBindingSampledImageUpdateAfterBind",
+            vulkan_12.descriptor_binding_sampled_image_update_after_bind,
+        ),
+        Feature::new(
+            "descriptorBindingPartiallyBound",
+            vulkan_12.descriptor_binding_partially_bound,
+        ),
+        Feature::new(
+            "descriptorBindingUpdateUnusedWhilePending",
+            vulkan_12.descriptor_binding_update_unused_while_pending,
+        ),
         Feature::new("dynamicRendering", vulkan_13.dynamic_rendering),
         Feature::new("synchronization2", vulkan_13.synchronization2),
         Feature::new(
@@ -446,29 +453,85 @@ fn find_graphics_queue_family(families: &[vk::QueueFamilyProperties]) -> Option<
         .position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))
 }
 
+fn create_host_buffer(
+    device: &Device,
+    memory_properties: &vk::PhysicalDeviceMemoryProperties,
+    size: usize,
+    usage: vk::BufferUsageFlags,
+) -> Result<MappedBuffer, RendererError> {
+    let buffer_info = vk::BufferCreateInfo::default()
+        .size(size as vk::DeviceSize)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let buffer =
+        unsafe { device.create_buffer(&buffer_info, None) }.map_err(fail_in("vkCreateBuffer"))?;
+    let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+    let has_address = usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
+    let allocate_flags = if has_address {
+        vk::MemoryAllocateFlags::DEVICE_ADDRESS
+    } else {
+        vk::MemoryAllocateFlags::empty()
+    };
+    let mut allocation = Err(fail_in("vkAllocateMemory")(
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+    ));
+    let mut memory_types = find_memory_types(memory_properties, requirements.memory_type_bits);
+    // @PERF A buffer the shaders read by address tries the BAR first, which the GPU reads from its own memory, and falls back
+    // to system memory when a 256 MB BAR without ReBAR is full. The staging buffer tries system memory first and leaves the
+    // BAR to the ring and the atlas
+    if !has_address {
+        memory_types.reverse();
+    }
+    for memory_type in memory_types.into_iter().flatten() {
+        allocation = allocate_mapped_memory(device, requirements.size, memory_type, allocate_flags);
+        if allocation.is_ok() {
+            break;
+        }
+    }
+    let MappedMemory { memory, mapped } = match allocation {
+        Ok(allocation) => allocation,
+        Err(error) => {
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Err(error);
+        }
+    };
+    unsafe { device.bind_buffer_memory(buffer, memory, 0) }
+        .map_err(fail_in("vkBindBufferMemory"))?;
+    let address = if has_address {
+        let address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+        unsafe { device.get_buffer_device_address(&address_info) }
+    } else {
+        0
+    };
+    Ok(MappedBuffer {
+        buffer,
+        memory,
+        mapped,
+        size,
+        address,
+    })
+}
+
 fn find_memory_types(
     memory_properties: &vk::PhysicalDeviceMemoryProperties,
     type_bits: u32,
-) -> impl Iterator<Item = u32> {
+) -> [Option<u32>; 2] {
     let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
     let device_local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
     let find = |wanted, unwanted| find_memory_type(memory_properties, type_bits, wanted, unwanted);
-    // @PERF The BAR type comes first because the GPU reads it from its own memory, and system memory is the fallback when a 256 MB BAR without ReBAR is full
     [
         find(host | device_local, vk::MemoryPropertyFlags::empty()),
         find(host, device_local),
     ]
-    .into_iter()
-    .flatten()
 }
 
 fn allocate_mapped_memory(
     device: &Device,
     size: vk::DeviceSize,
     memory_type: u32,
+    flags: vk::MemoryAllocateFlags,
 ) -> Result<MappedMemory, RendererError> {
-    let mut allocate_flags =
-        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let mut allocate_flags = vk::MemoryAllocateFlagsInfo::default().flags(flags);
     let allocate_info = vk::MemoryAllocateInfo::default()
         .allocation_size(size)
         .memory_type_index(memory_type)

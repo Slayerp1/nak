@@ -469,9 +469,9 @@ pub const LEAF_BOX: u32 = 0;
 /// Pass 0 copies the first `len` bytes and drops `\n` and `\r` from a field without `LAYOUT_TEXT_WRAP`, and `text_len`
 /// becomes the length it kept. The Host draws the caret and the selection of the field with focus.
 pub const LEAF_TEXT_INPUT: u32 = 1;
-/// Marks the pixels of `Ui::pixels`. `text_offset` and `text_len` reference a 4-byte-aligned buffer of premultiplied
-/// `0xRRGGBBAA` pixels in the Arena (`bg_color` packs `src_w | (src_h << 16)`), emitted by Pass 4 as `PRIM_KIND_PIXELS`
-/// with full SDF rounded corners, border, and shadow.
+/// Marks the pixels of `Ui::pixels`. `text_offset` and `text_len` reference a buffer of premultiplied `[R, G, B, A]`
+/// pixels in the Arena (`bg_color` packs `src_w | (src_h << 16)`). The Host uploads them to a GPU image, and Pass 4 emits
+/// them as `PRIM_KIND_IMAGE` with SDF rounded corners and border.
 pub const LEAF_PIXELS: u32 = 2;
 pub const LEAF_IMAGE: u32 = 3;
 pub const LAYOUT_TEXT_WRAP: u32 = 1 << 26;
@@ -709,14 +709,15 @@ pub const UI_ELEMENT_HOT_SIZE: usize = 40;
 pub const PRIM_KIND_BOX: u32 = 0;
 /// 1D grayscale glyph (1 byte/px coverage in `AtlasBuffer`, premultiplied with `bg_color`).
 pub const PRIM_KIND_GLYPH_GRAY: u32 = 1;
-/// The pixels of a `LEAF_PIXELS` element (`u32` premultiplied `0xRRGGBBAA` words, 4B-aligned).
-/// When `bg_color != 0`, it packs `src_w | (src_h << 16)` for nearest-neighbor scaling,
-/// while `border_color`, `radius`, `border_width_and_sides`, and `shadow_blur` apply standard SDF styling.
-pub const PRIM_KIND_PIXELS: u32 = 2;
+/// A GPU image sampled into the SDF box, the slot of the image in bits 0 to 23 of `kind_and_offset`, composited over
+/// `bg_color` under the border and multiplied by the opacity. `shadow_blur` holds the low 16 bits of the drawn width and
+/// height in device pixels, and `border_width_and_sides` their high 4 bits in bits 24 to 31, the opacity in bits 12 to 19
+/// and the nearest sampler in bit 20.
+pub const PRIM_KIND_IMAGE: u32 = 2;
+/// The largest drawn width or height of a `PRIM_KIND_IMAGE` in device pixels, the 20 bits its fields hold.
+pub const MAX_IMAGE_DEST: u32 = 0xF_FFFF;
 /// Standalone SDF drop shadow (uses `bg_color` for shadow color/alpha).
 pub const PRIM_KIND_SHADOW: u32 = 3;
-
-pub const MAX_ATLAS_SIZE: u32 = 16 * 1024 * 1024;
 
 /// A cross. Every `ICON_*` is a Private Use Area character the Host draws at every font size, one em wide, in the
 /// `text_color` of its element.
@@ -1653,7 +1654,9 @@ pub struct GpuPrimitive {
     pub bg_color               : u32,
     pub border_color           : u32,
     pub radius                 : f32,
-    pub shadow_blur            : f32,
+    /// `f32::to_bits` of the blur in device pixels for `PRIM_KIND_BOX` and `PRIM_KIND_SHADOW`, and the drawn size of a
+    /// `PRIM_KIND_IMAGE`.
+    pub shadow_blur            : u32,
     pub clip_min_xy            : u32,
     pub clip_max_xy            : u32,
     pub kind_and_offset        : u32,
@@ -1668,13 +1671,24 @@ impl GpuPrimitive {
     }
 
     #[inline]
-    pub const fn pack_kind_and_offset(kind: u32, atlas_byte_offset: u32) -> u32 {
-        ((kind & 0xFF) << 24) | (atlas_byte_offset & 0x00FF_FFFF)
+    pub const fn pack_kind_and_offset(kind: u32, offset_or_slot: u32) -> u32 {
+        ((kind & 0xFF) << 24) | (offset_or_slot & 0x00FF_FFFF)
     }
 
     #[inline]
     pub const fn pack_border_width_and_sides(width: u8, sides: u8) -> u32 {
         (width as u32) | (((sides & 0xF) as u32) << 8)
+    }
+
+    #[inline]
+    pub const fn pack_image_dest(dest: [u32; 2]) -> u32 {
+        (dest[0] & 0xFFFF) | (dest[1] & 0xFFFF) << 16
+    }
+
+    #[inline]
+    pub const fn pack_image_fields(dest: [u32; 2], opacity: u8, is_nearest: bool) -> u32 {
+        let dest_high = (dest[0] >> 16 & 0xF) | (dest[1] >> 16 & 0xF) << 4;
+        (opacity as u32) << 12 | (is_nearest as u32) << 20 | dest_high << 24
     }
 }
 

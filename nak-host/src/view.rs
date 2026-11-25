@@ -1,5 +1,5 @@
 //! Lifecycle, render job handoff, and solve cache for a single pane.
-//! Owns a guest instance, remote load ticket, or host page, lends the guest out in `RenderJob` values and swaps validated snapshots into its solver on adoption, throttles runaway guests, and caches solved `GpuPrimitive` slices across idle frames and places their pictures into the atlas of each frame.
+//! Owns the guest instance, remote load ticket or host page of the pane and hands its pictures to the GPU images of the renderer.
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use crate::atlas::Atlas;
 use crate::fetch::{
     FetchedBody, LoadError, LoadResult, LoadTimings, RemoteAddress, WakeProxy, is_nak_address,
     spawn_fetch, spawn_symbol_fetch,
@@ -28,6 +27,7 @@ use crate::layout::{
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
+use crate::renderer::{ImageKey, ImageTable};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::scale::resolve_scale_permille;
 use crate::scroll::{
@@ -58,6 +58,7 @@ const VERIFIED_STATUS: &str = "Verified";
 pub(crate) const NO_POINTER: i16 = -1;
 const US_PER_SECOND: u64 = 1_000_000;
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
+static NEXT_VIEW_SERIAL: AtomicU64 = AtomicU64::new(1);
 
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -73,8 +74,8 @@ pub struct FrameTimings {
     pub shell_us           : f64,
     pub total_primitives   : usize,
     pub dropped_primitives : usize,
-    pub atlas_used_bytes   : usize,
-    pub atlas_slot_bytes   : usize,
+    pub uploaded_bytes     : usize,
+    pub staging_slot_bytes : usize,
     pub record_submit_us   : f64,
     pub gpu_us             : f64,
     pub frame_us           : f64,
@@ -206,6 +207,8 @@ pub struct View {
     /// Whether a press, a key or another input of the user came since the last job, so the job that answers it draws at
     /// once when it comes back past the deadline.
     has_immediate_input : bool,
+    serial              : u64,
+    frame_serial        : u64,
 }
 
 impl View {
@@ -1129,6 +1132,7 @@ impl View {
         // @INVARIANT A failed Pass 0 leaves an empty pane behind the banner and a guest fault keeps the last frame, the same on the main thread and on a worker
         if job.result.is_ok() {
             self.solver.swap_frame(&mut job.frame);
+            self.frame_serial += 1;
             // @INVARIANT A frame that fails Pass 0 reaches the solver cleared, so the View keeps the title of the last valid one
             match job.pass0 {
                 Ok(()) => {
@@ -1348,9 +1352,22 @@ impl View {
         );
     }
 
-    pub fn place_images(&self, atlas: &mut Atlas, out_primitives: &mut [GpuPrimitive]) -> usize {
+    pub fn place_images(
+        &self,
+        images: &mut ImageTable,
+        staging: &mut [u8],
+        out_primitives: &mut [GpuPrimitive],
+    ) -> usize {
         self.solver
-            .place_images(out_primitives, |pixels| atlas.alloc_rgba_aligned(pixels))
+            .place_images(out_primitives, |offset, [width, height], pixels| {
+                let key = ImageKey {
+                    view_serial: self.serial,
+                    offset,
+                    width,
+                    height,
+                };
+                images.place(staging, key, self.frame_serial, pixels)
+            })
     }
 
     /// Moves `bar` by `delta_px` toward its start inside its range, and returns whether it moved.
@@ -1669,6 +1686,8 @@ impl View {
             last_hidden_run_us: 0,
             zoom_pct: None,
             has_immediate_input: false,
+            serial: NEXT_VIEW_SERIAL.fetch_add(1, Ordering::Relaxed),
+            frame_serial: 0,
         }
     }
 

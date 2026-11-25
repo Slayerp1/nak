@@ -7,7 +7,6 @@ use std::sync::mpsc::Receiver;
 use ash::vk;
 use png::{BitDepth, ColorType, Encoder, EncodingError};
 
-use crate::atlas::Atlas;
 use crate::fetch::{LoadPayload, LoadResult};
 use crate::glyphs::HostFonts;
 use crate::input_region::HostEnvironment;
@@ -112,26 +111,30 @@ pub fn write_screenshot(
     };
     let page_rect = ClipRect::from_viewport(0, 0, size.width.into(), size.height.into());
     let mut fonts = HostFonts::new();
-    let pixels = base
-        .render_offscreen(RING_SLOT, extent, |slot| {
-            let FrameSlot {
-                primitives,
-                glyph_pages,
-                atlas_dynamic,
-                atlas_dynamic_base,
-                frame,
-                ..
-            } = slot;
-            fonts.start_frame(frame, None);
-            let pointer = NO_POINTER.into();
-            view.input.scrolls.draws_scrollbars = false;
-            let solved = view.solve(page_rect, pointer, pointer, &mut fonts, primitives);
-            let mut atlas = Atlas::new(atlas_dynamic, atlas_dynamic_base);
-            view.place_images(&mut atlas, primitives);
-            fonts.glyphs.write_staged(glyph_pages);
-            solved.emitted_primitives
-        })
-        .map_err(|error| format!("cannot draw the page, {error}"))?;
+    let mut pixels = Vec::new();
+    let mut has_deferred_pictures = true;
+    while has_deferred_pictures {
+        pixels = base
+            .render_offscreen(RING_SLOT, extent, |slot| {
+                let FrameSlot {
+                    primitives,
+                    glyph_pages,
+                    images,
+                    staging,
+                    frame,
+                    ..
+                } = slot;
+                fonts.start_frame(frame, None);
+                let pointer = NO_POINTER.into();
+                view.input.scrolls.draws_scrollbars = false;
+                let solved = view.solve(page_rect, pointer, pointer, &mut fonts, primitives);
+                view.place_images(images, staging, primitives);
+                has_deferred_pictures = images.has_deferred_pictures();
+                fonts.glyphs.write_staged(glyph_pages);
+                solved.emitted_primitives
+            })
+            .map_err(|error| format!("cannot draw the page, {error}"))?;
+    }
     let png = encode_png(size, &convert_bgra_to_rgb(&pixels))
         .map_err(|error| format!("cannot encode the PNG, {error}"))?;
     fs::write(path, png).map_err(|error| format!("cannot write {}: {error}", path.display()))

@@ -88,7 +88,7 @@ pub fn to_device_font_size(font_size: u16, scale_permille: u16) -> u16 {
     (font_size & !FONT_PX_MASK) | font_px
 }
 
-// @INVARIANT `bg_color` stays as written, since a picture keeps the size of its buffer there for the shader
+// @INVARIANT `bg_color` stays as written, since a picture keeps the size of its buffer there, which keys its GPU image
 #[inline(always)]
 pub fn scale_element(elem: &UiElement, scale_permille: u16) -> UiElement {
     #[cfg(target_arch = "x86_64")]

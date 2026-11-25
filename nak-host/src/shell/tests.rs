@@ -17,7 +17,7 @@ use crate::layout::tests::{SCROLLED_LIST, build_list_frame, collect_thumbs, find
 use crate::layout::{LayoutSolver, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width};
 use crate::measure::measure;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
-use crate::renderer::RING_SLOT_BYTES;
+use crate::renderer::{ImageTable, RING_SLOT_BYTES};
 use crate::sandbox::test_support::{
     TEST_KEY, build_banded_frame_image, build_field_steps_image, build_filled_field_image,
     build_hovering_frame_image, build_panic_image, build_static_frame_image,
@@ -33,7 +33,7 @@ use crate::scroll::{
 };
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
-use crate::view::tests::SentEvent;
+use crate::view::tests::{SentEvent, build_image_table};
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
 use nak_abi::{
     CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED,
@@ -42,7 +42,7 @@ use nak_abi::{
     HID_KEY_W, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
     LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, MOD_SHIFT, POINTER_ACTION_DOWN,
     POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
     WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
 };
 use nak_ui::{TAB_FONT_SIZE, Theme};
@@ -86,6 +86,7 @@ const DIVIDER_PAST_EDGE_X: f64 = 1273.0;
 const LOAD_WAIT: Duration = Duration::from_secs(10);
 const CACHE_IDLE_FRAMES: usize = 5;
 const STATIC_PICTURE_SIZE: [u16; 2] = [32, 20];
+const STAGING_BYTES: usize = 4096;
 const STEP_FIELD: u64 = id("step_field");
 const NEXT_STEP_FIELD: u64 = id("next_step_field");
 const CARD: u64 = id("card");
@@ -230,8 +231,8 @@ fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_
     let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
     let mut primitives = vec![GpuPrimitive::default(); ring_primitives];
     let mut glyph_pages = vec![0u8; GLYPH_PAGES_BYTES];
-    let mut atlas = vec![0u8; 4096];
-    let atlas_dynamic_base = GLYPH_PAGES_BYTES as u32;
+    let mut images = build_image_table();
+    let mut staging = vec![0u8; STAGING_BYTES];
     for _ in 0..3 {
         shell.apply_shell_action(NEW_VIEW, 1280, 800);
     }
@@ -241,8 +242,8 @@ fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_
         let mut slot = FrameSlot {
             primitives: &mut primitives,
             glyph_pages: &mut glyph_pages,
-            atlas_dynamic: &mut atlas,
-            atlas_dynamic_base,
+            images: &mut images,
+            staging: &mut staging,
             viewport_w: 1280,
             viewport_h: 800,
             frame,
@@ -276,10 +277,12 @@ fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_
     assert_eq!(frame.primitive_count, view_primitives + shell_primitives);
 }
 
-// Catches a full dynamic atlas that fails the pane whose picture no longer fits, a copy frame that stops counting the dropped picture, a picture primitive drawn with no pixels behind it, and a kept solve that never places the picture again once the atlas has room.
+// Catches a full staging slot that fails the pane whose picture no longer fits, a picture primitive drawn with no image
+// behind it, a picture left for the next frame that asks for no redraw, an upload that waits for the next render of its
+// guest, and an idle frame that uploads a picture again.
 #[test]
-fn a_picture_past_a_full_dynamic_atlas_is_dropped_and_drawn_once_the_atlas_has_room() {
-    let files = GuestFiles::write("full_atlas", 1);
+fn a_picture_past_a_full_staging_slot_asks_for_the_next_frame_and_is_drawn_there() {
+    let files = GuestFiles::write("full_staging", 1);
     fs::write(&files.paths[0], build_picture_page_image()).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
     shell.render_opening_frame(1280, 800);
@@ -289,19 +292,25 @@ fn a_picture_past_a_full_dynamic_atlas_is_dropped_and_drawn_once_the_atlas_has_r
     let mut draw_pictures = |shell: &mut Shell| {
         let frame = buffers.draw(shell);
         let drawn = &buffers.primitives[..frame.primitive_count];
-        filter_primitives(drawn, PRIM_KIND_PIXELS).len()
+        let timings = &shell.devtools.timings;
+        [
+            filter_primitives(drawn, PRIM_KIND_IMAGE).len(),
+            timings.dropped_primitives,
+            timings.uploaded_bytes,
+        ]
     };
+    let [width, height] = STATIC_PICTURE_SIZE.map(usize::from);
+    let picture_bytes = width * height * 4;
+    assert!(2 * picture_bytes > STAGING_BYTES);
+    assert_eq!(draw_pictures(&mut shell), [1, 1, picture_bytes]);
+    assert!(shell.has_redraw_request());
+    assert_eq!(draw_pictures(&mut shell), [2, 0, picture_bytes]);
+    assert!(!shell.has_redraw_request());
     for _ in 0..CACHE_IDLE_FRAMES {
-        assert_eq!(draw_pictures(&mut shell), 1);
-        assert_eq!(shell.devtools.timings.dropped_primitives, 1);
+        assert_eq!(draw_pictures(&mut shell), [2, 0, 0]);
     }
     let view = shell.get_view(1);
     assert!(view.is_running() && view.is_copying_kept_solve());
-
-    shell.load_into_view(0, Ok(View::from_page(HostPage::Home)), 1280, 800);
-    assert_eq!(draw_pictures(&mut shell), 1);
-    assert!(shell.get_view(1).is_copying_kept_solve());
-    assert_eq!(shell.devtools.timings.dropped_primitives, 0);
 }
 
 // Catches a job adopted by a View other than the one that sent it, a frame that hands both panes to workers, a pane that the frame leaves out, and a held job and a worker job that draw different frames of the same guest.
@@ -402,12 +411,13 @@ fn leaving_the_window_from_an_inspected_pane_draws_a_frame() {
     let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
     let mut primitives = vec![GpuPrimitive::default(); ring_primitives];
     let mut glyph_pages = vec![0u8; GLYPH_PAGES_BYTES];
-    let mut atlas = vec![0u8; 4096];
+    let mut images = build_image_table();
+    let mut staging = vec![0u8; STAGING_BYTES];
     let mut slot = FrameSlot {
         primitives: &mut primitives,
         glyph_pages: &mut glyph_pages,
-        atlas_dynamic: &mut atlas,
-        atlas_dynamic_base: GLYPH_PAGES_BYTES as u32,
+        images: &mut images,
+        staging: &mut staging,
         viewport_w: 1280,
         viewport_h: 800,
         frame: 1,
@@ -603,12 +613,13 @@ fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() 
     let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
     let mut primitives = vec![GpuPrimitive::default(); ring_primitives];
     let mut glyph_pages = vec![0u8; GLYPH_PAGES_BYTES];
-    let mut atlas = vec![0u8; 4096];
+    let mut images = build_image_table();
+    let mut staging = vec![0u8; STAGING_BYTES];
     let mut slot = FrameSlot {
         primitives: &mut primitives,
         glyph_pages: &mut glyph_pages,
-        atlas_dynamic: &mut atlas,
-        atlas_dynamic_base: GLYPH_PAGES_BYTES as u32,
+        images: &mut images,
+        staging: &mut staging,
         viewport_w: 1280,
         viewport_h: 800,
         frame: 1,
@@ -4989,7 +5000,7 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     let drawn = &buffers.primitives[..frame.primitive_count];
     let picture = find_picture_rect(shell.get_view(0));
     let at_picture = [picture.x, picture.y].map(|xy| xy as f32);
-    let pictures = filter_primitives(drawn, PRIM_KIND_PIXELS);
+    let pictures = filter_primitives(drawn, PRIM_KIND_IMAGE);
     assert!(pictures.iter().any(|primitive| primitive.pos == at_picture));
     assert_eq!(
         shell.get_view(0).read_guest_frame_context().hover_id,
@@ -7299,11 +7310,13 @@ fn measure_dashboard_live_frames_in_virtual_masonry() {
     measure_dashboard_frames(true, true, true);
 }
 
+#[rustfmt::skip]
 struct FrameBuffers {
-    primitives: Vec<GpuPrimitive>,
-    glyph_pages: Vec<u8>,
-    atlas: Vec<u8>,
-    frame: u64,
+    primitives  : Vec<GpuPrimitive>,
+    glyph_pages : Vec<u8>,
+    images      : ImageTable,
+    staging     : Vec<u8>,
+    frame       : u64,
 }
 
 impl FrameBuffers {
@@ -7312,7 +7325,8 @@ impl FrameBuffers {
         Self {
             primitives: vec![GpuPrimitive::default(); ring_primitives],
             glyph_pages: vec![0u8; GLYPH_PAGES_BYTES],
-            atlas: vec![0u8; 4096],
+            images: build_image_table(),
+            staging: vec![0u8; STAGING_BYTES],
             frame: 0,
         }
     }
@@ -7323,16 +7337,22 @@ impl FrameBuffers {
 
     fn draw_at(&mut self, shell: &mut Shell, viewport_w: u32, viewport_h: u32) -> ShellFrame {
         self.frame += 1;
+        if let Some(slot_bytes) = self.images.calculate_staging_growth(self.staging.len()) {
+            self.staging = vec![0u8; slot_bytes];
+        }
+        self.images.start_frame(self.frame);
         let mut slot = FrameSlot {
             primitives: &mut self.primitives,
             glyph_pages: &mut self.glyph_pages,
-            atlas_dynamic: &mut self.atlas,
-            atlas_dynamic_base: GLYPH_PAGES_BYTES as u32,
+            images: &mut self.images,
+            staging: &mut self.staging,
             viewport_w,
             viewport_h,
             frame: self.frame,
         };
-        shell.render_frame(&mut slot)
+        let frame = shell.render_frame(&mut slot);
+        self.images.finish_frame();
+        frame
     }
 
     fn draw_past_deadline(&mut self, shell: &mut Shell) -> ShellFrame {

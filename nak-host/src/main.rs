@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-pub mod atlas;
 pub mod data_dir;
 pub mod fetch;
 pub mod frame_log;

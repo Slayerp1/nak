@@ -124,8 +124,8 @@ const PICTURE_WIDTH: u16 = 32;
 const PICTURE_HEIGHT: u16 = 20;
 const PICTURE_PIXELS: usize = PICTURE_WIDTH as usize * PICTURE_HEIGHT as usize;
 const PICTURE_SCALE: u16 = 5;
-const PICTURE_GREEN: u32 = 0x60;
-const OPAQUE_ALPHA: u32 = 0xFF;
+const PICTURE_GREEN: u8 = 0x60;
+const OPAQUE_ALPHA: u8 = 0xFF;
 const CANVAS_HEIGHT: u16 = 64;
 const MAX_CANVAS_WIDTH: u16 = 2048;
 // The box is in logical pixels and the buffer in device pixels, so the canvas paints one pixel of the screen per pixel up
@@ -134,7 +134,7 @@ const MAX_CANVAS_BUFFER_WIDTH: u16 = 2560;
 const MAX_CANVAS_BUFFER_HEIGHT: u16 = 128;
 const CANVAS_PIXELS: usize = MAX_CANVAS_BUFFER_WIDTH as usize * MAX_CANVAS_BUFFER_HEIGHT as usize;
 const CANVAS_LINE_STEP: u32 = 16;
-const WHITE: u32 = 0xFFFF_FFFF;
+const WHITE: [u8; 4] = [0xFF; 4];
 const FLUID_PAGE: u8 = 1;
 const FLUID_FLOOR: u16 = 320;
 const FLUID_CEIL: u16 = 2560;
@@ -237,7 +237,7 @@ const VIRTUAL_CARD_W: u16 = 260;
 const VIRTUAL_LIST_H: u16 = 300;
 const VIRTUAL_ROW_ESTIMATE: u32 = 40;
 
-static PICTURE_IMAGE: [u32; PICTURE_PIXELS] = paint_picture();
+static PICTURE_IMAGE: [[u8; 4]; PICTURE_PIXELS] = paint_picture();
 // @PERF The App starts all zeros and takes its first values in the first frame, because one other value puts the whole App
 // with its 1 MB of notes into the .data of the .nak
 #[rustfmt::skip]
@@ -255,7 +255,7 @@ struct App {
     sent                : TextBuffer<FIELD_BYTES>,
     fields              : [TextBuffer<FIELD_BYTES>; FIELD_COUNT],
     notes               : TextBuffer<NOTES_BYTES>,
-    canvas              : [u32; CANVAS_PIXELS],
+    canvas              : [[u8; 4]; CANVAS_PIXELS],
     canvas_size         : [u16; 2],
     sample_px           : u16,
     sample_styles       : [bool; SAMPLE_STYLES.len()],
@@ -695,7 +695,7 @@ fn write_canvas(frame: &Frame, ui: &mut Ui, app: &mut App) {
     });
 }
 
-fn paint_canvas(canvas: &mut [u32], [w, h]: [u16; 2]) {
+fn paint_canvas(canvas: &mut [[u8; 4]], [w, h]: [u16; 2]) {
     let [w, h] = [u32::from(w), u32::from(h)];
     for y in 0..h {
         for x in 0..w {
@@ -708,10 +708,10 @@ fn paint_canvas(canvas: &mut [u32], [w, h]: [u16; 2]) {
     }
 }
 
-const fn paint_picture() -> [u32; PICTURE_PIXELS] {
+const fn paint_picture() -> [[u8; 4]; PICTURE_PIXELS] {
     let width = PICTURE_WIDTH as u32;
     let height = PICTURE_HEIGHT as u32;
-    let mut pixels = [0; PICTURE_PIXELS];
+    let mut pixels = [[0; 4]; PICTURE_PIXELS];
     let mut index = 0;
     while index < PICTURE_PIXELS {
         let [x, y] = [index as u32 % width, index as u32 / width];
@@ -721,10 +721,10 @@ const fn paint_picture() -> [u32; PICTURE_PIXELS] {
     pixels
 }
 
-const fn calculate_gradient_pixel(x: u32, y: u32, w: u32, h: u32) -> u32 {
+const fn calculate_gradient_pixel(x: u32, y: u32, w: u32, h: u32) -> [u8; 4] {
     let red = x * 255 / if w > 1 { w - 1 } else { 1 };
     let blue = y * 255 / if h > 1 { h - 1 } else { 1 };
-    red << 24 | PICTURE_GREEN << 16 | blue << 8 | OPAQUE_ALPHA
+    [red as u8, PICTURE_GREEN, blue as u8, OPAQUE_ALPHA]
 }
 
 fn write_fluid(ui: &mut Ui) {
@@ -1030,7 +1030,7 @@ nak_main!(
         sent: TextBuffer::new(),
         fields: [const { TextBuffer::new() }; FIELD_COUNT],
         notes: TextBuffer::new(),
-        canvas: [0; CANVAS_PIXELS],
+        canvas: [[0; 4]; CANVAS_PIXELS],
         canvas_size: [0; 2],
         sample_px: 0,
         sample_styles: [false; SAMPLE_STYLES.len()],

@@ -413,19 +413,19 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
         None => write_row(ui, "fps", "1 frame"),
     }
     write_us_row(ui, "wait", shown.wait_us);
-    write_row(ui, "draws", "1, descriptors: 0");
+    write_row(ui, "draws", "1, descriptor sets: 1");
     let ring_used_kb = (timings.total_primitives * size_of::<GpuPrimitive>()).div_ceil(1024);
     write_row(
         ui,
         "ring",
         format_args!("{ring_used_kb} / {RING_SLOT_KB} KB"),
     );
-    let atlas_used_kb = timings.atlas_used_bytes.div_ceil(1024);
-    let atlas_slot_kb = timings.atlas_slot_bytes / 1024;
+    let uploaded_kb = timings.uploaded_bytes.div_ceil(1024);
+    let staging_slot_kb = timings.staging_slot_bytes / 1024;
     write_row(
         ui,
-        "atlas",
-        format_args!("{atlas_used_kb} / {atlas_slot_kb} KB"),
+        "uploads",
+        format_args!("{uploaded_kb} / {staging_slot_kb} KB"),
     );
     if timings.dropped_primitives > 0 {
         write_row(

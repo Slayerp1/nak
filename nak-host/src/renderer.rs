@@ -1,5 +1,5 @@
-//! Vulkan renderer built on Buffer Device Address and dynamic rendering with zero descriptor sets.
-//! Gates physical device selection on required core features, maps a persistent ring of `GpuPrimitive` and dynamic RGBA atlas slots, passes buffer addresses through push constants, and draws all visible guest views and the host shell in a single instanced `vkCmdDraw`, into the swapchain or into an offscreen image read back for `--screenshot`.
+//! Vulkan renderer on Buffer Device Address, dynamic rendering and one static bindless descriptor set of images.
+//! Draws every visible guest view and the host shell in one instanced `vkCmdDraw`, into the swapchain or an offscreen image.
 
 use std::ffi::{CStr, c_char};
 use std::fmt;
@@ -20,6 +20,8 @@ use winit::window::Window;
 use crate::glyphs::GLYPH_PAGES_BYTES;
 use crate::os::startup::StartupTimer;
 use crate::view::calculate_elapsed_us;
+pub use images::{ImageKey, ImageTable, NEW_IMAGES_PER_FRAME};
+use images::{ImageStore, open_staging_slot};
 use nak_abi::GpuPrimitive;
 use nak_ui::Theme;
 #[cfg(test)]
@@ -31,6 +33,7 @@ use vulkan_setup::{
     format_summary_of_gpu, has_validation_layer,
 };
 
+mod images;
 mod offscreen;
 mod vulkan_setup;
 
@@ -52,7 +55,6 @@ pub const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 const GPU_WAIT_TIMEOUT_NS: u64 = GPU_WAIT_TIMEOUT.as_nanos() as u64;
 pub(crate) const RING_SLOT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const RING_SLOT_PRIMITIVES: usize = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
-const ATLAS_SLOT_BYTES: usize = 2 * 1024 * 1024;
 const TIMESTAMPS_PER_SLOT: u32 = 2;
 const PIPELINE_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
 const CYCLED_PRESENT_MODES: [vk::PresentModeKHR; 3] = [
@@ -157,13 +159,13 @@ pub enum FrameStart<'a> {
 
 #[rustfmt::skip]
 pub struct FrameSlot<'a> {
-    pub primitives         : &'a mut [GpuPrimitive],
-    pub glyph_pages        : &'a mut [u8],
-    pub atlas_dynamic      : &'a mut [u8],
-    pub atlas_dynamic_base : u32,
-    pub viewport_w         : u32,
-    pub viewport_h         : u32,
-    pub frame              : u64,
+    pub primitives  : &'a mut [GpuPrimitive],
+    pub glyph_pages : &'a mut [u8],
+    pub images      : &'a mut ImageTable,
+    pub staging     : &'a mut [u8],
+    pub viewport_w  : u32,
+    pub viewport_h  : u32,
+    pub frame       : u64,
 }
 
 #[rustfmt::skip]
@@ -184,9 +186,11 @@ pub struct VulkanBase {
     pipeline_format     : vk::Format,
     ring                : MappedBuffer,
     atlas               : MappedBuffer,
+    images              : ImageStore,
     command_pool        : vk::CommandPool,
     command_buffers     : [vk::CommandBuffer; FRAMES_IN_FLIGHT],
     timeline            : vk::Semaphore,
+    next_submit         : u64,
     acquire_semaphores  : [vk::Semaphore; FRAMES_IN_FLIGHT],
     timestamps          : Option<vk::QueryPool>,
     timestamp_period_ns : f32,
@@ -308,11 +312,15 @@ impl VulkanBase {
         let shader_info = vk::ShaderModuleCreateInfo::default().code(&words);
         let shader = unsafe { device.create_shader_module(&shader_info, None) }
             .map_err(fail_in("vkCreateShaderModule"))?;
+        let images = timer.time_call("image store", || {
+            ImageStore::create(&instance, gpu.physical_device, &device)
+        })?;
         let push_constants = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             .size(PUSH_CONSTANT_BYTES)];
-        let layout_info =
-            vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_constants);
+        let layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(slice::from_ref(&images.set_layout))
+            .push_constant_ranges(&push_constants);
         let pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None) }
             .map_err(fail_in("vkCreatePipelineLayout"))?;
         let pipeline = timer.time_call("vkCreateGraphicsPipelines", || {
@@ -330,22 +338,12 @@ impl VulkanBase {
             )
         })?;
         let atlas = timer.time_call("atlas buffer", || {
-            create_mapped_buffer(
-                &device,
-                &memory_properties,
-                GLYPH_PAGES_BYTES + FRAMES_IN_FLIGHT * ATLAS_SLOT_BYTES,
-            )
+            create_mapped_buffer(&device, &memory_properties, GLYPH_PAGES_BYTES)
         })?;
         timer.mark("buffers_mapped");
         // @PERF The glyph pages are written only where the glyph cache places a glyph, so their 8 MB stay unwritten here
-        // @SAFETY Both mappings are at least the size written, and GLYPH_PAGES_BYTES is at most atlas.size
-        unsafe {
-            ring.mapped.write_bytes(0, ring.size);
-            atlas
-                .mapped
-                .add(GLYPH_PAGES_BYTES)
-                .write_bytes(0, atlas.size - GLYPH_PAGES_BYTES);
-        }
+        // @SAFETY The mapping of the ring is ring.size bytes
+        unsafe { ring.mapped.write_bytes(0, ring.size) };
         timer.mark("buffers_ready");
 
         let pool_info = vk::CommandPoolCreateInfo::default()
@@ -399,9 +397,11 @@ impl VulkanBase {
             pipeline_format: PIPELINE_FORMAT,
             ring,
             atlas,
+            images,
             command_pool,
             command_buffers,
             timeline,
+            next_submit: 1,
             acquire_semaphores,
             timestamps,
             timestamp_period_ns: gpu.timestamp_period,
@@ -418,8 +418,7 @@ impl VulkanBase {
         Ok(())
     }
 
-    fn open_slot(&mut self, slot: usize, extent: vk::Extent2D, frame: u64) -> FrameSlot<'_> {
-        let atlas_dynamic_offset = GLYPH_PAGES_BYTES + slot * ATLAS_SLOT_BYTES;
+    fn open_slot(&mut self, slot: usize, extent: vk::Extent2D) -> FrameSlot<'_> {
         // @PERF The primitives are written straight into the mapped ring slot. Five points keep it fast.
         // (1) The slot is write-combining memory, behind PCIe when it sits in the BAR. One read from the BAR
         //     costs 1 to 2 µs at Gen1, so the solver never reads the slot back. It only writes and keeps the
@@ -431,11 +430,10 @@ impl VulkanBase {
         //     stores all measured 23 GB/s into the BAR and 31 GB/s into system memory from 512 KB to 4 MB.
         // (4) In the BAR the bandwidth is the link's. The GPU idles at PCIe Gen1 and P8 with about 3 GB/s
         //     into the BAR and reaches Gen4 with 23 GB/s only under GPU load. No host code changes that.
-        // (5) The slots are zeroed once at creation, so the `&mut [GpuPrimitive]` over the ring slot and the
-        //     `&mut [u8]` over the atlas slot stay valid for the whole run. The glyph pages hold the bytes the
-        //     driver mapped, which are valid as `u8`.
+        // (5) The ring is zeroed once at creation, so the `&mut [GpuPrimitive]` over the ring slot stays valid for the
+        //     whole run. The glyph pages hold the bytes the driver mapped, which are valid as `u8`.
         // A change that buffers the primitives before the slot or reads the slot back brings the cost back.
-        // @SAFETY The three ranges lie inside mapped, coherent memory and do not overlap, and no other code writes them while
+        // @SAFETY The two ranges lie inside mapped, coherent memory and do not overlap, and no other code writes them while
         // the slices live. The GPU reads a slot only after its submit, and every caller waits on the timeline or an idle
         // queue before it opens the slot. The glyph cache writes the glyph pages only past every byte a frame in flight
         // reads, and rewrites a page only after the frames that read it finished
@@ -451,21 +449,39 @@ impl VulkanBase {
         };
         let glyph_pages =
             unsafe { slice::from_raw_parts_mut(self.atlas.mapped.as_ptr(), GLYPH_PAGES_BYTES) };
-        let atlas_dynamic = unsafe {
-            slice::from_raw_parts_mut(
-                self.atlas.mapped.as_ptr().add(atlas_dynamic_offset),
-                ATLAS_SLOT_BYTES,
-            )
-        };
+        let frame = self.next_submit;
+        let ImageStore { table, staging, .. } = &mut self.images;
+        table.start_frame(frame);
         FrameSlot {
             primitives,
             glyph_pages,
-            atlas_dynamic,
-            atlas_dynamic_base: atlas_dynamic_offset as u32,
+            images: table,
+            staging: open_staging_slot(staging, slot),
             viewport_w: extent.width,
             viewport_h: extent.height,
             frame,
         }
+    }
+
+    // @INVARIANT Every submit of the window and of the offscreen path signals the timeline with its own value, so an image
+    // retires only after the GPU passed the last submit that drew it
+    fn build_timeline_signal(&self) -> vk::SemaphoreSubmitInfo<'static> {
+        vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.timeline)
+            .value(self.next_submit)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+    }
+
+    fn finish_submit(&mut self) {
+        self.next_submit += 1;
+        self.images.table.finish_frame();
+    }
+
+    fn destroy_retired_images(&mut self) -> Result<(), RendererError> {
+        let completed = unsafe { self.device.get_semaphore_counter_value(self.timeline) }
+            .map_err(fail_in("vkGetSemaphoreCounterValue"))?;
+        self.images.destroy_retired(&self.device, completed);
+        Ok(())
     }
 
     fn record_draw(
@@ -515,6 +531,14 @@ impl VulkanBase {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.pipeline,
             );
+            self.device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline_layout,
+                0,
+                slice::from_ref(&self.images.set),
+                &[],
+            );
             self.device.cmd_set_viewport(command_buffer, 0, &viewports);
             self.device
                 .cmd_set_scissor(command_buffer, 0, slice::from_ref(&render_area));
@@ -550,6 +574,7 @@ impl Drop for VulkanBase {
             }
             self.device.destroy_semaphore(self.timeline, None);
             self.device.destroy_command_pool(self.command_pool, None);
+            self.images.destroy(&self.device);
             self.atlas.destroy(&self.device);
             self.ring.destroy(&self.device);
             self.device.destroy_pipeline(self.pipeline, None);
@@ -590,7 +615,6 @@ pub struct Renderer {
     supported_present_modes : Vec<vk::PresentModeKHR>,
     extent                  : vk::Extent2D,
     swapchain_is_stale      : bool,
-    frame                   : u64,
     slot_is_open            : bool,
     timestamps_pending      : [bool; FRAMES_IN_FLIGHT],
     gpu_time_us             : f64,
@@ -626,7 +650,6 @@ impl Renderer {
             supported_present_modes: Vec::new(),
             extent: vk::Extent2D::default(),
             swapchain_is_stale: true,
-            frame: 1,
             slot_is_open: false,
             timestamps_pending: [false; FRAMES_IN_FLIGHT],
             gpu_time_us: 0.0,
@@ -701,14 +724,29 @@ impl Renderer {
         }
         let slot = self.calculate_slot();
         let wait_started = Instant::now();
-        let has_finished =
-            self.wait_for_frame(self.frame.saturating_sub(FRAMES_IN_FLIGHT as u64), wait_ns)?;
+        let has_finished = self.wait_for_frame(
+            self.base
+                .next_submit
+                .saturating_sub(FRAMES_IN_FLIGHT as u64),
+            wait_ns,
+        )?;
         self.wait_us = calculate_elapsed_us(wait_started);
         if !has_finished {
             return Ok(FrameStart::TimedOut);
         }
         self.read_gpu_time(slot)?;
-        let frame_slot = self.base.open_slot(slot, self.extent, self.frame);
+        self.base.destroy_retired_images()?;
+        if let Some(slot_bytes) = self.base.images.calculate_staging_growth()
+            && self.wait_for_frame(self.base.next_submit.saturating_sub(1), wait_ns)?
+        {
+            // @SAFETY The wait above passed the last submit, so no command buffer reads the staging buffer it replaces
+            unsafe {
+                self.base
+                    .images
+                    .grow_staging(&self.base.device, slot_bytes)?
+            };
+        }
+        let frame_slot = self.base.open_slot(slot, self.extent);
         self.slot_is_open = true;
         Ok(FrameStart::Open(frame_slot))
     }
@@ -750,6 +788,7 @@ impl Renderer {
             // asked for with no commit after it holds back every later RedrawRequested of winit
             self.window.pre_present_notify();
             let record_started = Instant::now();
+            self.base.images.create_images(&self.base.device)?;
             self.record_frame(
                 command_buffer,
                 image_index as usize,
@@ -765,10 +804,7 @@ impl Renderer {
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(render_finished)
                     .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(self.base.timeline)
-                    .value(self.frame)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+                self.base.build_timeline_signal(),
             ];
             let command_buffers =
                 [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
@@ -780,9 +816,9 @@ impl Renderer {
                 .device
                 .queue_submit2(self.base.queue, &[submit], vk::Fence::null())
                 .map_err(fail_in("vkQueueSubmit2"))?;
+            self.base.finish_submit();
             self.record_submit_us = calculate_elapsed_us(record_started);
             self.timestamps_pending[slot] = self.base.timestamps.is_some();
-            self.frame += 1;
 
             let present_waits = [render_finished];
             let swapchains = [self.swapchain];
@@ -863,7 +899,7 @@ impl Renderer {
             if extent.width == 0 || extent.height == 0 {
                 return Ok(true);
             }
-            if !self.wait_for_frame(self.frame - 1, wait_ns)? {
+            if !self.wait_for_frame(self.base.next_submit - 1, wait_ns)? {
                 return Ok(false);
             }
             // @INVARIANT The bounded wait for the last frame comes first, so the wait for an idle device that also covers
@@ -940,7 +976,7 @@ impl Renderer {
     }
 
     fn calculate_slot(&self) -> usize {
-        (self.frame % FRAMES_IN_FLIGHT as u64) as usize
+        (self.base.next_submit % FRAMES_IN_FLIGHT as u64) as usize
     }
 
     fn read_gpu_time(&mut self, slot: usize) -> Result<(), RendererError> {
@@ -968,7 +1004,7 @@ impl Renderer {
     }
 
     fn record_frame(
-        &self,
+        &mut self,
         command_buffer: vk::CommandBuffer,
         image_index: usize,
         slot: usize,
@@ -1015,6 +1051,9 @@ impl Renderer {
                     TIMESTAMPS_PER_SLOT,
                 );
             }
+            self.base
+                .images
+                .record_uploads(device, command_buffer, slot);
             device.cmd_pipeline_barrier2(
                 command_buffer,
                 &vk::DependencyInfo::default().image_memory_barriers(&to_attachment),
@@ -1068,7 +1107,7 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         if !self
-            .wait_for_frame(self.frame - 1, GPU_WAIT_TIMEOUT_NS)
+            .wait_for_frame(self.base.next_submit - 1, GPU_WAIT_TIMEOUT_NS)
             .unwrap_or(false)
         {
             self.base.is_gpu_stuck = true;

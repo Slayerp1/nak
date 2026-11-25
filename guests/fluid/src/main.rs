@@ -72,7 +72,7 @@ const BAR_LINKS: [&str; 3] = ["Browse", "Upload", "Settings"];
 const SHOT_WIDTH: u16 = 48;
 const SHOT_HEIGHT: u16 = 27;
 const SHOT_PIXELS_LEN: usize = SHOT_WIDTH as usize * SHOT_HEIGHT as usize;
-static SHOT_PIXELS: [u32; SHOT_PIXELS_LEN] = paint_shot();
+static SHOT_PIXELS: [[u8; 4]; SHOT_PIXELS_LEN] = paint_shot();
 
 const HERO_LEDE: &str = "Everything on this page scales. The same card function sits inside a \
                          240 px slot, a 380 px slot and a 520 px slot at the same time (each \
@@ -913,11 +913,11 @@ fn write_draggable_frame(
     });
 }
 
-const fn paint_shot() -> [u32; SHOT_PIXELS_LEN] {
+const fn paint_shot() -> [[u8; 4]; SHOT_PIXELS_LEN] {
     let w = SHOT_WIDTH as u32;
     let h = SHOT_HEIGHT as u32;
     let max_t = (w - 1) + (h - 1);
-    let mut pixels = [0; SHOT_PIXELS_LEN];
+    let mut pixels = [[0; 4]; SHOT_PIXELS_LEN];
     let mut y = 0;
     while y < h {
         let mut x = 0;
@@ -926,7 +926,7 @@ const fn paint_shot() -> [u32; SHOT_PIXELS_LEN] {
             let r = 0x52 - (t * (0x52 - 0x2A)) / max_t;
             let g = 0x6B + (t * (0xB8 - 0x6B)) / max_t;
             let b = 0xE8 - (t * (0xE8 - 0xC6)) / max_t;
-            pixels[(y * w + x) as usize] = r << 24 | g << 16 | b << 8 | 0xFF;
+            pixels[(y * w + x) as usize] = [r as u8, g as u8, b as u8, 0xFF];
             x += 1;
         }
         y += 1;

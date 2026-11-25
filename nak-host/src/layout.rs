@@ -40,11 +40,11 @@ use nak_abi::{
     LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
     LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
     MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL,
-    MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_VIRTUAL_PX, PLACEMENT_MASK,
-    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH,
-    ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SCROLL,
-    WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
+    MAX_IMAGE_DEST, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_VIRTUAL_PX,
+    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
+    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK,
+    ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_FLAG_VISIBLE, WATCH_MASK,
+    WATCH_SCROLL, WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
     is_forbidden_metadata_char, is_in_valid_range, max_watch_entries,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
@@ -469,7 +469,7 @@ impl fmt::Display for LayoutError {
                 len,
             } => write!(
                 f,
-                "the {src_w} by {src_h} pixels of element {index}, {len} bytes at {offset:#010x}, are empty, unaligned, of another length or outside the readable memory of the guest"
+                "the {src_w} by {src_h} pixels of element {index}, {len} bytes at {offset:#010x}, are empty, of another length or outside the readable memory of the guest"
             ),
             Self::PixelScratchOverflow => write!(
                 f,
@@ -1584,7 +1584,7 @@ impl LayoutSolver {
     /// Lays out the validated snapshot and writes its visible `GpuPrimitive`s into `out_primitives` until it is full, with zero heap allocations once `scratch` is warm.
     /// A part runs only when its inputs changed since it last ran. Pass 1 runs for a new frame and when a preedit is composed now or was in the last solve, `measure_widths` and `measure_heights` for another size of the View, and `place_elements` for another rect or clamped scroll, so a solve that moves the pointer, the selection or the caret hit tests and emits over the visible elements.
     /// The text input named by `focused_field` gets its caret, its selection and a scroll that keeps the caret inside the field while `follows_caret` holds.
-    /// A picture leaves a primitive that draws nothing, which `place_images` fills once the frame has atlas space for its pixels.
+    /// A picture leaves a primitive that draws nothing, which `place_images` fills once its pixels have a GPU image.
     pub fn solve(
         &mut self,
         view_rect: ClipRect,
@@ -1720,21 +1720,21 @@ impl LayoutSolver {
         }
     }
 
-    /// Writes the pictures of the last solve into the primitives it left for them in `out_primitives`, at the atlas offsets that `alloc_rgba` hands back for their pixels, and returns how many found no atlas space. A picture with no space keeps the primitive that draws nothing.
+    /// A picture `place` hands no slot keeps the primitive that draws nothing, and counts in the returned number.
     pub fn place_images(
         &self,
         out_primitives: &mut [GpuPrimitive],
-        mut alloc_rgba: impl FnMut(&[u8]) -> Option<u32>,
+        mut place: impl FnMut(u32, [u16; 2], &[u8]) -> Option<u32>,
     ) -> usize {
         let mut dropped = 0;
         for placement in &self.image_placements {
-            let Some(atlas_offset) = alloc_rgba(&self.frame.rgba_scratch[placement.pixels.clone()])
-            else {
+            let pixels = &self.frame.rgba_scratch[placement.pixels.clone()];
+            let Some(slot) = place(placement.offset, placement.buffer_size, pixels) else {
                 dropped += 1;
                 continue;
             };
             out_primitives[placement.primitive_index] = GpuPrimitive {
-                kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_PIXELS, atlas_offset),
+                kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, slot),
                 ..placement.primitive
             };
         }
@@ -4406,7 +4406,7 @@ impl LayoutSolver {
         let LayoutNodeScratch { x, y, w, h, .. } = self.get_solved_nodes()[index];
         let start = self.frame.snap_text_offsets[index] as usize;
         let pixels = start..start + elem.text_len as usize;
-        // @SECURITY A host frame copies no pixels, so its RGBA element finds no bytes here and stays out of the atlas
+        // @SECURITY A host frame copies no pixels, so its RGBA element finds no bytes here and gets no GPU image
         if self
             .frame
             .rgba_scratch
@@ -4415,19 +4415,29 @@ impl LayoutSolver {
         {
             return false;
         }
+        let primitive = build_box_primitive(
+            *elem,
+            read_border_sides(&self.frame.ext_words, elem),
+            x,
+            y,
+            w,
+            h,
+            parent_clip,
+            PRIM_KIND_IMAGE,
+        );
+        let dest = [w, h].map(|side| side.clamp(1, MAX_IMAGE_DEST as i32) as u32);
         self.image_placements.push(ImagePlacement {
             primitive_index,
-            primitive: build_box_primitive(
-                *elem,
-                read_border_sides(&self.frame.ext_words, elem),
-                x,
-                y,
-                w,
-                h,
-                parent_clip,
-                PRIM_KIND_PIXELS,
-            ),
+            primitive: GpuPrimitive {
+                bg_color: 0,
+                shadow_blur: GpuPrimitive::pack_image_dest(dest),
+                border_width_and_sides: primitive.border_width_and_sides
+                    | GpuPrimitive::pack_image_fields(dest, u8::MAX, true),
+                ..primitive
+            },
             pixels,
+            offset: elem.text_offset,
+            buffer_size: [elem.bg_color as u16, (elem.bg_color >> 16) as u16],
         });
         true
     }
@@ -4743,7 +4753,7 @@ impl ElementSink for &mut LayoutSolver {
         true
     }
 
-    fn write_pixels(&mut self, _element: &mut UiElement, _pixels: &[u32]) -> bool {
+    fn write_pixels(&mut self, _element: &mut UiElement, _pixels: &[[u8; 4]]) -> bool {
         true
     }
 
@@ -4869,10 +4879,13 @@ struct ComposedField {
     preedit: Range<usize>,
 }
 
+#[rustfmt::skip]
 struct ImagePlacement {
-    primitive_index: usize,
-    primitive: GpuPrimitive,
-    pixels: Range<usize>,
+    primitive_index : usize,
+    primitive       : GpuPrimitive,
+    pixels          : Range<usize>,
+    offset          : u32,
+    buffer_size     : [u16; 2],
 }
 
 struct BaselineLine {
@@ -5348,12 +5361,12 @@ impl Pass0Visitor<'_> {
         offset: u32,
         len: u32,
     ) -> Result<(), LayoutError> {
-        // @SECURITY Require `src_w > 0 && src_h > 0`, 4-byte alignment, and exact byte length `src_w * src_h * 4 == text_len`
-        // so `uber_ui.slang` never reads out-of-bounds BDA memory when `p.bg_color == 0` or a dimension is zero.
+        // @SECURITY The length is exactly `src_w * src_h * 4` with neither side 0, so the upload into a GPU image of that size
+        // copies every pixel and reads no byte past the snapshot.
         let src_w = bg_color & 0xFFFF;
         let src_h = bg_color >> 16;
         let expected_bytes = (src_w as u64) * (src_h as u64) * 4;
-        if src_w == 0 || src_h == 0 || (offset & 3) != 0 || expected_bytes != (len as u64) {
+        if src_w == 0 || src_h == 0 || expected_bytes != (len as u64) {
             cold_path();
             return Err(LayoutError::from_pixels_element(
                 index, bg_color, offset, len,
@@ -5921,7 +5934,7 @@ fn build_box_primitive(
         bg_color: elem.bg_color,
         border_color: elem.border_color,
         radius: elem.corner_radius as f32,
-        shadow_blur: elem.shadow_blur as f32,
+        shadow_blur: f32::from(elem.shadow_blur).to_bits(),
         clip_min_xy: parent_clip.pack_min(),
         clip_max_xy: parent_clip.pack_max(),
         kind_and_offset: GpuPrimitive::pack_kind_and_offset(kind, 0),
@@ -5966,7 +5979,7 @@ fn write_flat_primitive(
         bg_color: color,
         border_color: 0,
         radius: 0.0,
-        shadow_blur: 0.0,
+        shadow_blur: 0,
         clip_min_xy: clip.pack_min(),
         clip_max_xy: clip.pack_max(),
         kind_and_offset,

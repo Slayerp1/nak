@@ -169,7 +169,7 @@ fn init(app: &mut App) {
     write_u32_into_count_text(&mut app.count_text, DEFAULT_CARD_COUNT);
 }
 
-fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 0. One-time first-frame setup ===
     if frame.is_first_frame() {
         init(app);

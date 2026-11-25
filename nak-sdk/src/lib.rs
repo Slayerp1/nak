@@ -6,8 +6,8 @@
 //!
 //! A guest is a `#![no_std]` and `#![no_main]` binary targeting `riscv32im-unknown-none-elf`.
 //! Pass a `render` function to `nak_main!`.
-//! Whenever the page needs a new frame, the Host calls `render` with a fresh `Ui` builder and the
-//! `Frame` that holds the frame's `FrameContext`, and `render` emits the whole page from scratch.
+//! Whenever the page needs a new frame, the Host calls `render` with the `Frame` that holds the
+//! frame's `FrameContext` and a fresh `Ui` builder, and `render` emits the whole page from scratch.
 //! Persistent app state lives in a struct held by `nak_main!` and passed to `render` as `&mut App`,
 //! the `TextBuffer` of every text input included.
 //!
@@ -736,7 +736,7 @@ impl Frame {
 
 /// `ctx` points at the `FrameContext` at `frame_arena_offset`, called once per frame by the Host.
 #[doc(hidden)]
-pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Frame)) {
+pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&Frame, &mut Ui)) {
     // @SAFETY the caller guarantees ctx points at the FrameContext inside the committed Frame
     // Arena, render's borrow ends before the outputs below are written, ArenaSink only writes
     // from FRAME_ELEMENTS_OFFSET upward, and `Frame` is a transparent wrapper of it
@@ -758,7 +758,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
         ext_capacity: 0,
     };
     let mut ui = Ui::new(sink, &frame.0);
-    render(&mut ui, frame);
+    render(frame, &mut ui);
     let element_count = ui.element_count();
     let overflow = if ui.has_overflowed() {
         FRAME_OUTPUT_ARENA_OVERFLOW
@@ -855,7 +855,7 @@ pub const fn calculate_app_id(name: &str) -> [u8; 16] {
 
 /// Declares the guest entry point (`nak_render`), panic handler (`GuestPanic`), and
 /// `.nak_manifest` section. Call once per guest binary.
-/// `nak_main!(render)` registers `fn(&mut Ui, &Frame)`. Passing a state type and constant
+/// `nak_main!(render)` registers `fn(&Frame, &mut Ui)`. Passing a state type and constant
 /// initializer after `render` holds one instance across frames and passes `&mut App` as the third
 /// argument to `render` (see `guests/README.md` for examples).
 /// Non-zero initializers place the entire `App` symbol into `.data` in the `.nak` image, so an `App`
@@ -895,7 +895,7 @@ macro_rules! nak_main {
             let state = unsafe { &mut *(&raw mut NAK_STATE) };
             // @SAFETY the Host calls nak_render once per frame with a0 pointing at the
             // FrameContext at frame_arena_offset
-            unsafe { $crate::run_frame(ctx, |ui, frame| $render(ui, frame, state)) }
+            unsafe { $crate::run_frame(ctx, |frame, ui| $render(frame, ui, state)) }
         }
 
         $crate::nak_main!(@runtime $($field = $value),*);
@@ -994,7 +994,7 @@ mod tests {
         // @SAFETY ctx is a live FrameContext and the frame writes no element and no text, so the
         // sink never touches an address of the Frame Arena
         unsafe {
-            run_frame(&mut ctx, |ui, _| {
+            run_frame(&mut ctx, |_, ui| {
                 ui.request_redraw_at(LATER_REDRAW_US);
                 ui.request_redraw_at(EARLIEST_REDRAW_US);
                 ui.request_redraw_at(0);
@@ -1015,7 +1015,7 @@ mod tests {
         // @SAFETY ctx is a live FrameContext and the frame writes no element and no text, so the
         // sink never touches an address of the Frame Arena
         unsafe {
-            run_frame(&mut ctx, |ui, _| {
+            run_frame(&mut ctx, |_, ui| {
                 ui.viewport_w().below(600);
                 ui.viewport_w().below(900);
             });
@@ -1037,7 +1037,7 @@ mod tests {
         // @SAFETY ctx is a live FrameContext and the frame writes no element and no text, so the
         // sink never touches an address of the Frame Arena
         unsafe {
-            run_frame(&mut ctx, |ui, _| {
+            run_frame(&mut ctx, |_, ui| {
                 ui.request_wake_at(LATER_REDRAW_US);
                 ui.request_wake_at(EARLIEST_REDRAW_US);
                 ui.request_wake_at(0);

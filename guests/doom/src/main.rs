@@ -298,7 +298,7 @@ pub extern "C" fn DG_DrawFrame() {
     }
 }
 
-fn render(ui: &mut Ui, frame: &Frame) {
+fn render(frame: &Frame, ui: &mut Ui) {
     // @SAFETY no DG_ callback touches GAME, so its reference may live across the calls into the C code
     let game = unsafe { &mut *GAME.as_ptr() };
     if game.stop.is_none() {
@@ -317,7 +317,7 @@ fn render(ui: &mut Ui, frame: &Frame) {
     let drawn_frames = unsafe { (*SCREEN.as_ptr()).drawn_frames };
     game.draw_rate
         .record_frames(frame.timestamp_us(), drawn_frames);
-    write_page(ui, frame, game);
+    write_page(frame, ui, game);
     if game.stop.is_none() {
         if game.timedemo.is_some() || game.owes_display || game.wheel.is_pending() {
             ui.request_redraw();
@@ -566,7 +566,7 @@ unsafe fn queue_button_changes(previous: u32, current: u32) {
     }
 }
 
-fn write_page(ui: &mut Ui, frame: &Frame, game: &Game) {
+fn write_page(frame: &Frame, ui: &mut Ui, game: &Game) {
     let viewport = [ui.viewport_w().every_px(), ui.viewport_h().every_px()];
     let hud = if calculate_picture_width(viewport, &FULL_HUD) >= FULL_HUD_MIN_WIDTH {
         &FULL_HUD
@@ -593,7 +593,7 @@ fn write_page(ui: &mut Ui, frame: &Frame, game: &Game) {
             }
             Some(stop) => write_stop_card(ui, stop, picture_w, picture_h),
         }
-        write_hud(ui, frame, hud, picture_w, game);
+        write_hud(frame, ui, hud, picture_w, game);
     });
 }
 
@@ -632,7 +632,7 @@ fn write_stop_card(ui: &mut Ui, stop: Stop, width: u16, height: u16) {
     });
 }
 
-fn write_hud(ui: &mut Ui, frame: &Frame, hud: &HudForm, width: u16, game: &Game) {
+fn write_hud(frame: &Frame, ui: &mut Ui, hud: &HudForm, width: u16, game: &Game) {
     let theme = ui.theme;
     let bar = ui
         .style_panel()

@@ -786,7 +786,7 @@ mod tests {
     #[test]
     fn the_licenses_page_shows_the_license_of_inter_and_of_cascadia_mono() {
         let mut solver = LayoutSolver::new();
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         HostPage::Licenses.build(&mut ui, &SettingsState::default());
         let texts: Vec<&str> = (0..solver.elements().len())
             .map(|index| solver.get_element_text(index))
@@ -808,7 +808,7 @@ mod tests {
         ];
         let mut solver = LayoutSolver::new();
         for (inner_w, shape) in cases {
-            let mut ui = solver.begin_host_frame(0, 0);
+            let mut ui = solver.begin_host_frame(0);
             HostPage::Home.build(&mut ui, &SettingsState::default());
             let viewport = ClipRect::from_viewport(0, 0, inner_w + 2 * padding, 2000);
             solver.solve(
@@ -853,7 +853,7 @@ mod tests {
     fn a_settings_button_carries_its_action_only_while_the_action_can_change_something() {
         let collect_actions = |settings: &SettingsState| -> Vec<SettingsAction> {
             let mut solver = LayoutSolver::new();
-            let mut ui = solver.begin_host_frame(0, 0);
+            let mut ui = solver.begin_host_frame(0);
             HostPage::Settings.build(&mut ui, settings);
             (solver.elements().iter())
                 .filter_map(|element| find_settings_action(element.id))
@@ -1104,7 +1104,7 @@ mod tests {
 
     fn solve_settings_page(settings: &SettingsState, pane_w: i32) -> LayoutSolver {
         let mut solver = LayoutSolver::new();
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         HostPage::Settings.build(&mut ui, settings);
         let viewport = ClipRect::from_viewport(0, 0, pane_w, PANE_HEIGHT);
         solver.solve(
@@ -1211,7 +1211,7 @@ mod tests {
         };
         for (&index, &variant) in disabled.iter().zip(variants) {
             let mut look_solver = LayoutSolver::new();
-            let mut ui = look_solver.begin_host_frame(0, 0);
+            let mut ui = look_solver.begin_host_frame(0);
             let look = ui.style_button(DISABLED_ID, variant);
             ui.element(look);
             let expected = read_look(look_solver.elements()[0]);

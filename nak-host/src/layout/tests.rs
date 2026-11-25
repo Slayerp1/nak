@@ -479,7 +479,7 @@ fn measure_pixels_pass0(width: u32, height: u32) {
 
 fn measure_text_lines(name: &str, is_selected: bool) {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         for _ in 0..3_000 {
             let style = Style::new().font_size(16).text_color(HOST_TEXT_COLOR);
@@ -525,7 +525,7 @@ fn measure_text_lines(name: &str, is_selected: bool) {
 // 10,000 cards in a column that is a track, each with a padding and a title that follow it or, with `is_fluid` off, with the
 // same lengths at full size
 fn write_track_cards(solver: &mut LayoutSolver, is_fluid: bool) {
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().cq_track(600, 1400), |ui| {
         let card = Style::new().col().w(200).bg(HOST_ROOT_BG);
         let title = Style::new().text_color(HOST_TEXT_COLOR);
@@ -573,7 +573,7 @@ fn measure_track_cards(is_fluid: bool, cards: &str) {
 fn measure_fluid_titles(title: &str, style_count: u16, view_ws: [i32; 2], name: &str) {
     let rest = ScrollStates::default();
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().cq_track(600, 1400), |ui| {
         let card = ui.bake(Style::new().col().w(200).bg(HOST_ROOT_BG).cq_pad(4, 8));
         let title_style = |step| {
@@ -606,7 +606,7 @@ fn measure_fluid_titles(title: &str, style_count: u16, view_ws: [i32; 2], name: 
 
 fn measure_card_board(board: Style, cards: &str) {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(board.scroll_y(), |ui| {
         let card = Style::new().col().w(200).expand_w().pad(8).bg(HOST_ROOT_BG);
         let text = Style::new().wrap().expand_w().font_size(14);
@@ -685,7 +685,7 @@ fn build_card_list(cards: usize) -> Vec<UiElement> {
 fn build_layout_tour(solver: &mut LayoutSolver) {
     let words = "word ".repeat(12);
     let text = Style::new().font_size(14).text_color(HOST_TEXT_COLOR);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     let field = ui.style_text_field(FIELD);
     let area = ui.style_text_area(OTHER_FIELD).h(32);
     ui.container(
@@ -1018,7 +1018,7 @@ pub(crate) fn build_host_frame(write: impl FnOnce(&mut Ui<&mut LayoutSolver>)) -
     let mut arena = TestArena::new();
     let layout = arena.layout;
     let mut host = LayoutSolver::new();
-    write(&mut host.begin_host_frame(0, 0));
+    write(&mut host.begin_host_frame(0));
     let text = host.frame.text_scratch.as_bytes();
     let text_at = layout.heap_offset as usize;
     arena.as_bytes_mut()[text_at..text_at + text.len()].copy_from_slice(text);
@@ -2230,7 +2230,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
     let min_w = 2 * i32::from(u16::MAX);
     assert!((1..=100_000).all(|index| solver.get_node_rect(index).w == min_w));
 
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().masonry().gap(u16::MAX), |ui| {
         ui.element(Style::new().w(u16::MAX).expand_w().h(10));
     });
@@ -2253,7 +2253,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
         .min_h(u16::MAX)
         .max_h(1);
     let widest = Style::new().max_w(u16::MAX).max_h(u16::MAX);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().max_w(u16::MAX).max_h(u16::MAX), |ui| {
         ui.container(Style::new().row().w(u16::MAX).h(u16::MAX), |ui| {
             for _ in 0..3 {
@@ -2302,7 +2302,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
 fn a_row_of_permille_children_past_i32_max_gives_every_child_its_share() {
     let mut solver = LayoutSolver::new();
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().row(), |ui| {
         for _ in 0..3_000 {
             ui.element(Style::new().w_permille(1000).h(10));
@@ -2333,7 +2333,7 @@ fn a_masonry_whose_columns_pass_i32_max_places_its_first_cards_and_stops_the_res
     let cards = 65_538;
     let mut solver = LayoutSolver::new();
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().masonry().scroll_y().gap(1), |ui| {
         for _ in 0..cards {
             ui.element(Style::new().w(100).h(u16::MAX));
@@ -2743,7 +2743,7 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
     solver.swap_frame(&mut CapturedFrame::default());
     assert_eq!(solver.hit_test_index(500, 10), None);
 
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().pad(10), |ui| {
         ui.element(Style::new().w(100).h(50));
     });
@@ -2768,7 +2768,7 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
 fn a_short_tree_reports_its_own_height_while_its_root_stretches_to_the_viewport() {
     let mut solver = LayoutSolver::new();
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().scroll_y().pad(10).gap(4), |ui| {
         ui.element(Style::new().w(100).h(50));
         ui.element(Style::new().w(100).h(50));
@@ -2795,7 +2795,7 @@ fn expanding_children_share_the_final_height_of_their_parent_down_the_tree() {
     let viewport = ClipRect::from_viewport(0, 0, 400, 500);
     let node = |height| Style::new().w(10).h(height);
     for _ in 0..2 {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col().h(300), |ui| {
             ui.element(node(40));
             let column = Style::new().col().center_main().expand_h().w(100);
@@ -2846,7 +2846,7 @@ fn expanding_children_share_the_final_height_of_their_parent_down_the_tree() {
 fn an_expanding_wrap_text_and_wrap_row_share_the_free_width_of_a_row_and_break_into_lines() {
     let mut solver = LayoutSolver::new();
     let message = "word ".repeat(40);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().row().w(400).pad(8).gap(8), |ui| {
         ui.element(Style::new().w(16).h(16));
         ui.text(Style::new().wrap().expand_w().font_size(14), &message);
@@ -2881,7 +2881,7 @@ fn an_expanding_wrap_text_and_wrap_row_share_the_free_width_of_a_row_and_break_i
 fn a_child_wider_than_its_parent_stops_at_the_parent_unless_it_sets_a_width_or_holds_pixels() {
     let mut solver = LayoutSolver::new();
     let paragraph = "word ".repeat(200);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().col().expand_w(), |ui| {
             ui.element(Style::new().w(800).h(20));
@@ -2922,7 +2922,7 @@ fn a_child_wider_than_its_parent_stops_at_the_parent_unless_it_sets_a_width_or_h
 #[test]
 fn a_row_without_a_width_gives_each_expanding_child_room_for_the_widest_one() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().row().pad(4).gap(8), |ui| {
             for width in [120, 40] {
@@ -2957,7 +2957,7 @@ fn a_row_hands_its_permille_children_their_shares_before_its_expanding_children_
     let row = Style::new().row().w(1003 + 2 * 4).pad(4);
     let share = |permille| Style::new().w_permille(permille).h(10);
     let expanding = Style::new().expand_w().h(10);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.container(row.gap(7), |ui| {
             ui.element(share(300));
@@ -2999,7 +2999,7 @@ fn a_permille_child_takes_its_share_of_the_inner_width_of_any_other_parent_and_t
  {
     let mut solver = LayoutSolver::new();
     let share = |permille| Style::new().w_permille(permille).h(10);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().w_permille(750), |ui| {
         ui.container(Style::new().col().w(403), |ui| {
             ui.element(share(250));
@@ -3037,7 +3037,7 @@ fn a_permille_child_takes_its_share_of_the_inner_width_of_any_other_parent_and_t
 fn a_permille_child_of_a_row_follows_its_row_and_keeps_no_width_of_an_earlier_solve() {
     let mut solver = LayoutSolver::new();
     let build_row = |solver: &mut LayoutSolver, permille| {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().row(), |ui| {
             ui.element(Style::new().w_permille(permille).h(10));
             ui.element(Style::new().expand_w().h(10));
@@ -3071,7 +3071,7 @@ fn an_element_with_the_permille_and_the_expand_flag_is_a_permille_child_of_its_r
     let mut solver = LayoutSolver::new();
     let fit = Style::new().w(100).h(10);
     let both = Style::new().w_permille(250).expand_w().h(10);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().row().w(400).gap(10), |ui| {
             ui.element(fit);
@@ -3109,7 +3109,7 @@ fn an_element_with_the_permille_and_the_expand_flag_is_a_permille_child_of_its_r
 #[test]
 fn a_paragraph_beside_a_button_in_a_narrow_row_wraps_and_leaves_the_button_whole() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().row().gap(8), |ui| {
             ui.text(Style::new().wrap().font_size(10), &"word ".repeat(10));
@@ -3147,7 +3147,7 @@ fn a_row_in_deficit_shrinks_each_fit_child_in_proportion_to_its_room_above_its_m
     let long = "word ".repeat(10);
     let short = "word ".repeat(4);
     let node = |width| Style::new().w(width).h(10);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().row().w(306).pad(3).gap(7), |ui| {
             ui.container(Style::new().col().pad(5).gap(6), |ui| {
@@ -3212,7 +3212,7 @@ fn a_row_in_deficit_keeps_no_width_and_no_minimum_of_an_earlier_frame() {
     let wrapping = ([Style::new().wrap(); 2], [46, 46]);
     let fixed = ([Style::new().w(70), Style::new().w(50)], [70, 50]);
     for (children, widths) in [wrapping, fixed, wrapping] {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col(), |ui| {
             ui.container(Style::new().row().w(100).gap(8), |ui| {
                 for child in children {
@@ -3239,7 +3239,7 @@ fn a_row_in_deficit_keeps_no_width_and_no_minimum_of_an_earlier_frame() {
 #[test]
 fn a_host_text_of_three_parts_with_a_number_in_the_middle_and_an_empty_part_lands_as_one_text() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     let text_style = Style::new().font_size(16).text_color(HOST_TEXT_COLOR);
     ui.container(Style::new().col(), |ui| {
         ui.text(text_style, ("cards: ", 10_000, ""));
@@ -3254,7 +3254,7 @@ fn a_host_text_of_three_parts_with_a_number_in_the_middle_and_an_empty_part_land
 fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and_one_element_per_button()
  {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     let text_style = Style::new().font_size(16).text_color(HOST_TEXT_COLOR);
     ui.container(Style::new().col().pad(8).gap(4).bg(HOST_ROOT_BG), |ui| {
         ui.container(Style::new().col().gap(4), |ui| {
@@ -3300,7 +3300,7 @@ fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and
 fn overlays_leave_the_flow_untouched_and_land_at_the_inner_origin_the_center_and_the_bottom_right_corner()
  {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     let root = Style::new()
         .row()
         .center_main()
@@ -3372,7 +3372,7 @@ fn overlays_leave_the_flow_untouched_and_land_at_the_inner_origin_the_center_and
 fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_its_columns() {
     let rest = ScrollStates::default();
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(
         Style::new()
             .masonry()
@@ -3448,7 +3448,7 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
 fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_their_text_again() {
     let mut solver = LayoutSolver::new();
     let card = Style::new().col().w(100).expand_w();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().scroll_y(), |ui| {
         ui.container(Style::new().masonry().expand_w().pad(5).gap(10), |ui| {
             ui.container(card, |ui| {
@@ -3500,7 +3500,7 @@ fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_
 fn a_fluid_masonry_stops_at_sixteen_columns_and_only_a_masonry_child_with_a_width_takes_a_column() {
     let mut solver = LayoutSolver::new();
     let fluid = Style::new().w(20).expand_w().h(10);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().masonry().w(1000).gap(4), |ui| {
             for _ in 0..17 {
@@ -3542,7 +3542,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
     let mut solver = LayoutSolver::new();
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let style = Style::new().font_size(10).text_color(HOST_TEXT_COLOR);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().w(36), |ui| {
         ui.text(style.wrap().w(36), "hello world");
         ui.container(Style::new().row(), |ui| {
@@ -3671,7 +3671,7 @@ fn a_press_on_an_icon_starts_no_selection() {
         .collect();
     let mut solver = LayoutSolver::new();
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         for icon in &icons {
             ui.text(style, icon.as_str());
@@ -3715,7 +3715,7 @@ fn a_text_hit_resolves_inside_the_box_under_the_pointer() {
     let style = Style::new().font_size(10).text_color(HOST_TEXT_COLOR);
     let card = Style::new().col().w(60).gap(8).bg(PAINT_REST_BG);
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().row().gap(12), |ui| {
         ui.container(card, |ui| {
             ui.element(Style::new().h(2));
@@ -3735,7 +3735,7 @@ fn a_text_hit_resolves_inside_the_box_under_the_pointer() {
     assert_eq!(find_text_hit(&solver, [140, 5], true), Some(("top", 0)));
     assert_eq!(find_text_hit(&solver, [250, 16], true), Some(("top", 3)));
 
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.element(Style::new().h(30));
         ui.text(style, "page");
@@ -3748,7 +3748,7 @@ fn a_text_hit_resolves_inside_the_box_under_the_pointer() {
     assert_eq!(find_text_hit(&solver, [5, 35], false), Some(("page", 1)));
     assert_eq!(find_text_hit(&solver, [100, 60], true), Some(("page", 4)));
 
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().overlay().row().offset(0, 0), |ui| {
             ui.container(Style::new().col().w(100).h(50), |ui| {
@@ -3764,7 +3764,7 @@ fn a_text_hit_resolves_inside_the_box_under_the_pointer() {
     solve_painted(&mut solver, NO_POINTER, 0);
     assert_eq!(find_text_hit(&solver, [20, 60], true), Some(("left", 4)));
 
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().col().h(30), |ui| {
             ui.text(style, "head");
@@ -3777,7 +3777,7 @@ fn a_text_hit_resolves_inside_the_box_under_the_pointer() {
     assert_eq!(find_text_hit(&solver, [5, 40], true), Some(("head", 4)));
 
     let tile = Style::new().col().w(60).h(40).bg(PAINT_REST_BG);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().row().wrap().w(210).gap(12), |ui| {
             for text in ["c0", "c1", "c2", "c3"] {
@@ -3798,7 +3798,7 @@ fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padd
     let long_text = "0123456789".repeat(20);
     let mut solver = LayoutSolver::new();
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     let field = ui.style_text_field(FIELD);
     let empty = ui.style_text_field(OTHER_FIELD).h(0);
     ui.container(Style::new().col().w(300), |ui| {
@@ -3879,7 +3879,7 @@ fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padd
 #[test]
 fn a_host_page_writes_each_number_as_its_decimal() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         for value in HOST_U32_VALUES {
             ui.text(Style::new(), value);
@@ -3897,7 +3897,7 @@ fn a_host_page_writes_a_string_a_cow_and_format_arguments_as_given() {
     let owned = String::from("owned");
     let borrowed: Cow<'_, str> = Cow::Borrowed("borrowed");
     let copied: Cow<'_, str> = Cow::Owned(String::from("copied"));
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.text(Style::new(), &owned);
         ui.text(Style::new(), &borrowed);
@@ -3914,7 +3914,7 @@ fn a_host_page_writes_a_string_a_cow_and_format_arguments_as_given() {
 fn a_progress_bar_always_writes_its_fill_and_draws_it_only_past_zero_width() {
     for (permille, drawn) in [(0, 1), (500, 2)] {
         let mut solver = LayoutSolver::new();
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.progress_bar(permille, Tone::Success);
         assert_eq!(ui.element_count(), 2);
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
@@ -3939,7 +3939,7 @@ fn a_progress_bar_always_writes_its_fill_and_draws_it_only_past_zero_width() {
 fn a_card_lights_under_its_children_and_its_button_shows_its_active_paint_only_while_pressed_under_the_pointer()
  {
     let build = |solver: &mut LayoutSolver| {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col().pad(8), |ui| {
             let card = Style::new()
                 .col()
@@ -4004,7 +4004,7 @@ fn a_card_lights_under_its_children_and_its_button_shows_its_active_paint_only_w
 fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_and_a_hover_alone_does_not()
  {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().pad(8).gap(8), |ui| {
         ui.button(PRESS_ONLY, "go", Variant::Secondary);
         ui.toggle(ROW, "Live", true);
@@ -4040,7 +4040,7 @@ fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_a
 #[test]
 fn an_element_with_no_id_lights_with_its_nearest_ancestor_with_an_id_and_with_no_other() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().pad(8).gap(8), |ui| {
         let block = Style::new().w(40).h(20).bg(PAINT_REST_BG);
         let lit = Paint::new().bg(PAINT_HOVER_BG);
@@ -4155,7 +4155,7 @@ fn each_frame_paints_by_its_own_owners_while_the_ids_move_between_its_elements()
     let mut solver = LayoutSolver::new();
     let mut lit = Vec::new();
     for [root, row, child] in [[0, ROW, 0], [0, 0, PRESS_ONLY], [CARD, 0, 0]] {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col().pad(8).id(root), |ui| {
             ui.container(Style::new().row().pad(4).id(row), |ui| {
                 let block = Style::new().w(40).h(20).bg(PAINT_REST_BG).id(child);
@@ -4174,7 +4174,7 @@ fn each_frame_paints_by_its_own_owners_while_the_ids_move_between_its_elements()
 #[test]
 fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_with() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().row().wrap().gap(8).id(ROW), |ui| {
         ui.tab(TAB, TAB_CLOSE, "active", 160, true, None);
         ui.tab(OTHER_TAB, OTHER_TAB_CLOSE, "other", 160, false, None);
@@ -4235,7 +4235,7 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
 #[test]
 fn text_with_no_color_set_draws_in_the_text_color_of_the_current_theme() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().id(ROW), |ui| {
         ui.text(Style::new(), "text");
         ui.text_copy(Style::new(), "copy");
@@ -4269,7 +4269,7 @@ fn text_with_no_color_set_draws_in_the_text_color_of_the_current_theme() {
 #[test]
 fn text_with_no_font_size_set_measures_at_14_px() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().id(ROW), |ui| {
         ui.text(Style::new(), MEASURED_TEXT_LINE);
         ui.text(Style::new().font_size(14), MEASURED_TEXT_LINE);
@@ -4285,7 +4285,7 @@ fn text_with_no_font_size_set_measures_at_14_px() {
 fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_its_enabled_size() {
     let fade = |color| with_alpha(color, DISABLED_ALPHA);
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().gap(8).id(ROW), |ui| {
         for variant in [Variant::Primary, Variant::Secondary, Variant::Ghost] {
             ui.button(CARD_BUTTON, "go", variant);
@@ -4368,7 +4368,7 @@ fn a_cursor_hint_reaches_the_children_of_its_element_and_a_disabled_control_keep
         if is_guest {
             capture_host_frame(&mut solver, write);
         } else {
-            write(&mut solver.begin_host_frame(0, 0));
+            write(&mut solver.begin_host_frame(0));
         }
         solve_at(&mut solver, 400, 0);
         let cursors = [10, 30, 50].map(|y| solver.find_cursor_at(10, y));
@@ -4394,7 +4394,7 @@ fn the_border_sides_of_a_style_reach_the_primitive_of_its_box() {
         if is_guest {
             capture_host_frame(&mut solver, write);
         } else {
-            write(&mut solver.begin_host_frame(0, 0));
+            write(&mut solver.begin_host_frame(0));
         }
         let boxes = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
         let borders: Vec<_> = boxes
@@ -4418,7 +4418,7 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
     let lit = Paint::new().border(PAINT_BORDER, 2);
     let pressed = Paint::new().bg(PAINT_ACTIVE_BG);
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().pad(8), |ui| {
         let card = Style::new().row().pad(8).gap(8).bg(PAINT_REST_BG).id(CARD);
         ui.container(card.hover(lit).active(pressed), |ui| {
@@ -4464,7 +4464,7 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
     };
     assert_eq!(solve_at(on_button), (rest.clone(), false));
     assert_eq!(solve_at(beside), (vec![lit_card, button], true));
-    let mut ui = solver.begin_host_frame(DISABLED_ID, 0);
+    let mut ui = solver.begin_host_frame(DISABLED_ID);
     assert!(!ui.is_hovered(DISABLED_ID));
 }
 
@@ -4472,7 +4472,7 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
 #[test]
 fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().expand_w().gap(8), |ui| {
         ui.container(Style::new().row().expand_w().gap(8), |ui| {
             ui.checkbox(TOGGLE_OFF, "", false);
@@ -4594,7 +4594,7 @@ fn icon_button_takes_its_variant_and_id_0_delegates_to_its_card_while_disabled_i
 fn a_disabled_container_hides_itself_and_the_card_past_it_from_the_hover_of_a_control_inside_it() {
     let lit = Paint::new().border(PAINT_BORDER, 2);
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().pad(8), |ui| {
         let card = Style::new().row().pad(8).bg(PAINT_REST_BG).id(CARD);
         ui.container(card.hover(lit), |ui| {
@@ -4627,7 +4627,7 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
     let lit = Paint::new().bg(PAINT_HOVER_BG);
     let pressed = Paint::new().bg(PAINT_ACTIVE_BG);
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         let sized = Style::new()
             .row()
@@ -4768,7 +4768,7 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
 #[test]
 fn a_frame_whose_records_hold_only_bounds_builds_no_owners_table() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().pad(8).id(ROW), |ui| {
         let block = Style::new().w(40).h(20).bg(PAINT_REST_BG).id(CARD);
         ui.element(block.min_w(40));
@@ -4783,7 +4783,7 @@ fn a_frame_whose_records_hold_only_bounds_builds_no_owners_table() {
 #[test]
 fn an_element_takes_its_width_inside_its_bounds_and_its_least_wins_over_its_most_and_its_parent() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().max_w(600), write_widths_with_no_sharing);
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     solver.solve(
@@ -4807,7 +4807,7 @@ fn an_element_takes_its_width_inside_its_bounds_and_its_least_wins_over_its_most
 fn a_root_takes_its_bounds_in_the_device_pixels_of_its_scale() {
     let mut solver = LayoutSolver::new();
     solver.set_scale(1250);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().max_w(300).max_h(200), |_| {});
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, 800), 0);
     let root = solver.get_node_rect(0);
@@ -4818,7 +4818,7 @@ fn a_root_takes_its_bounds_in_the_device_pixels_of_its_scale() {
 #[test]
 fn a_row_hands_its_free_width_to_its_expanding_children_up_to_their_caps_exact_to_the_pixel() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), write_rows_that_share_up_to_caps);
     let viewport = ClipRect::from_viewport(0, 0, 2100, 800);
     solver.solve(
@@ -4858,7 +4858,7 @@ fn a_row_hands_its_free_width_to_its_expanding_children_up_to_their_caps_exact_t
 #[test]
 fn a_child_with_a_least_width_keeps_it_in_a_row_in_deficit_while_its_siblings_shrink() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), write_row_in_deficit_with_a_least_width);
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
     solver.solve(
@@ -4880,7 +4880,7 @@ fn a_child_with_a_least_width_keeps_it_in_a_row_in_deficit_while_its_siblings_sh
 #[test]
 fn heights_stay_inside_their_bounds_and_a_column_shares_its_free_height_up_to_the_caps() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(
         Style::new().col().scroll_y().max_h(500),
         write_heights_with_bounds,
@@ -4940,12 +4940,12 @@ fn fluid_masonry_cards_with_a_least_width_land_where_cards_of_that_width_land() 
     };
     let card = Style::new().col().expand_w().bg(HOST_ROOT_BG);
     let mut sized = LayoutSolver::new();
-    let mut ui = sized.begin_host_frame(0, 0);
+    let mut ui = sized.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         write_fluid_masonry(ui, card.w(220))
     });
     let mut least = LayoutSolver::new();
-    let mut ui = least.begin_host_frame(0, 0);
+    let mut ui = least.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         write_fluid_masonry(ui, card.min_w(220));
     });
@@ -4958,7 +4958,7 @@ fn fluid_masonry_cards_with_a_least_width_land_where_cards_of_that_width_land() 
 #[test]
 fn a_frame_with_bounds_solved_after_another_frame_lays_out_like_a_new_solver() {
     let build_bounded_tour = |solver: &mut LayoutSolver| {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col().max_w(1800).max_h(2000), |ui| {
             write_widths_with_no_sharing(ui);
             write_rows_that_share_up_to_caps(ui);
@@ -5131,7 +5131,7 @@ fn pass0_reports_the_first_refused_element_after_a_sized_one() {
 #[test]
 fn the_expanding_children_of_a_wrap_row_break_lines_at_their_widths_and_fill_each_line() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().row().wrap().gap(10), |ui| {
         for width in [100, 100, 100, 250] {
             ui.element(Style::new().w(width).expand_w().h(20));
@@ -5170,7 +5170,7 @@ fn the_expanding_children_of_a_wrap_row_break_lines_at_their_widths_and_fill_eac
 #[test]
 fn capped_children_of_a_wrap_row_share_each_line_up_to_their_caps_and_a_lone_one_is_centered() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().row().wrap().center_main().gap(10), |ui| {
         for _ in 0..3 {
             ui.element(Style::new().min_w(100).max_w(150).expand_w().h(20));
@@ -5205,7 +5205,7 @@ fn capped_children_of_a_wrap_row_share_each_line_up_to_their_caps_and_a_lone_one
 fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
     let mut solver = LayoutSolver::new();
     let words = "word ".repeat(12);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         let line = Style::new().row().wrap().expand_w().gap(10);
         let text = Style::new().wrap().expand_w().font_size(10);
@@ -5278,7 +5278,7 @@ fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
 #[test]
 fn a_child_of_a_wrap_row_that_expands_in_height_fills_its_line_inside_its_bounds() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     let node = |height| Style::new().w(100).h(height);
     ui.container(Style::new().col(), |ui| {
         let line = Style::new().row().wrap().w(400).gap(10);
@@ -5330,7 +5330,7 @@ fn a_child_of_a_wrap_row_that_expands_in_height_fills_its_line_inside_its_bounds
 #[test]
 fn each_line_of_a_wrap_row_with_an_uncapped_expanding_child_ends_at_its_edge_at_every_width() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     write_wrap_row_of_every_kind(&mut ui, Style::new().row().wrap().pad(5).gap(6));
     let children = (1..solver.elements().len())
         .filter(|&index| solver.elements()[index].parent_idx == 0)
@@ -5396,7 +5396,7 @@ fn each_line_of_a_wrap_row_with_an_uncapped_expanding_child_ends_at_its_edge_at_
 fn a_stack_holds_its_children_on_one_line_while_they_fit_and_one_per_line_below() {
     let mut solver = LayoutSolver::new();
     let field_beside = |solver: &mut LayoutSolver, min_w: u16| {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new(), |ui| {
             ui.container(Style::new().row_or_col().gap(8).expand_w(), |ui| {
                 let field = ui.style_text_field(FIELD);
@@ -5416,7 +5416,7 @@ fn a_stack_holds_its_children_on_one_line_while_they_fit_and_one_per_line_below(
         assert_eq!(collect_spans(&solver, 2..4), expected, "stack of {view_w}");
     }
 
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
         ui.container(Style::new().row_or_col().gap(8).expand_w(), |ui| {
             for width in [150, 120, 60] {
@@ -5436,7 +5436,7 @@ fn a_stack_holds_its_children_on_one_line_while_they_fit_and_one_per_line_below(
         );
     }
 
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
         ui.container(Style::new().row_or_col().gap(10).expand_w(), |ui| {
             for _ in 0..3 {
@@ -5461,7 +5461,7 @@ fn a_stack_holds_its_children_on_one_line_while_they_fit_and_one_per_line_below(
 #[test]
 fn space_between_puts_the_first_child_at_the_start_and_the_last_at_the_end_of_each_line() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().scroll_y().gap(5), |ui| {
         ui.container(Style::new().row().space_between().expand_w(), |ui| {
             ui.element(Style::new().w(50).h(10));
@@ -5515,7 +5515,7 @@ fn space_between_puts_the_first_child_at_the_start_and_the_last_at_the_end_of_ea
 #[test]
 fn end_alignments_put_the_children_against_the_end_of_each_axis() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().gap(5), |ui| {
         let row = Style::new().row().end_main().end_cross().expand_w().h(40);
         ui.container(row, |ui| {
@@ -5558,7 +5558,7 @@ fn end_alignments_put_the_children_against_the_end_of_each_axis() {
 #[test]
 fn a_text_at_the_end_lies_against_the_end_and_a_spread_text_stays_at_the_start() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
         let text = Style::new().w(200).h(40).font_size(10);
         ui.text(text.end_cross().end_main(), "abcd");
@@ -5585,7 +5585,7 @@ fn a_text_at_the_end_lies_against_the_end_and_a_spread_text_stays_at_the_start()
 #[test]
 fn line_gap_sets_the_room_between_two_lines_and_gap_the_room_inside_a_line() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
         ui.container(
             Style::new().row().wrap().gap(10).line_gap(4).expand_w(),
@@ -5636,7 +5636,7 @@ fn line_gap_sets_the_room_between_two_lines_and_gap_the_room_inside_a_line() {
 #[test]
 fn an_offset_moves_an_overlay_from_where_its_anchors_put_it() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().pad(10).w(220).h(120), |ui| {
         ui.container(Style::new().overlay().row().offset(30, 40), |ui| {
             ui.element(Style::new().w(20).h(20));
@@ -5667,7 +5667,7 @@ fn an_offset_moves_an_overlay_from_where_its_anchors_put_it() {
 #[test]
 fn a_style_on_a_baked_offset_keeps_the_offset_and_the_paint_of_its_base() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     let hover = Paint::new().bg(PAINT_HOVER_BG);
     let base = ui.bake(Style::new().overlay().offset(7, -9).hover(hover));
     ui.container(Style::new(), |ui| {
@@ -5687,7 +5687,7 @@ fn a_style_on_a_baked_offset_keeps_the_offset_and_the_paint_of_its_base() {
 #[test]
 fn a_virtual_list_writes_its_window_after_the_track_of_its_base() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     let base = ui.bake(Style::new().cq_track(100, 300).cq_name(2));
     ui.container(Style::new(), |ui| {
         ui.element(Style::new().virtual_list(40, 2000).id(id("alone")));
@@ -5714,7 +5714,7 @@ fn a_virtual_list_writes_its_window_after_the_track_of_its_base() {
 fn the_hover_ids_are_the_id_under_the_pointer_and_its_nearest_five_ancestors_with_one() {
     let mut solver = LayoutSolver::new();
     let ids: [u64; 8] = array::from_fn(|depth| item_id("level", depth as u32));
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     fn write_level(ui: &mut Ui<&mut LayoutSolver>, ids: &[u64]) {
         let Some((&id, inner)) = ids.split_first() else {
             ui.element(Style::new().w(20).h(20).bg(PAINT_REST_BG));
@@ -5751,7 +5751,7 @@ fn is_hovered_reads_every_hover_id_and_asks_for_the_wake() {
     let hovered = [CARD_BUTTON, CARD, ROW, 0].map(|id| ui.is_hovered(id));
     assert_eq!(hovered, [true, true, false, false]);
     assert!(ui.has_requested_hover_wake());
-    assert!(solver.begin_host_frame(ROW, 0).is_hovered(ROW));
+    assert!(solver.begin_host_frame(ROW).is_hovered(ROW));
 }
 
 // Catches a solve that skips measure, place or the field scroll while its inputs changed, or keeps a size, a position, a caret, a field scroll, a hit or a hover chain from an earlier solve of the same frame.
@@ -5936,7 +5936,7 @@ fn a_frame_that_replaces_one_with_as_many_elements_lays_out_like_it_does_in_a_ne
 #[test]
 fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
     let build_field_row = |solver: &mut LayoutSolver, text: &str| {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         let field = Style::new().id(FIELD).font_size(14).pad(4);
         ui.container(Style::new().col(), |ui| {
             ui.container(Style::new().row().gap(8).bg(HOST_ROOT_BG), |ui| {
@@ -6008,7 +6008,7 @@ fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
 #[test]
 fn a_baseline_row_lines_up_texts_containers_and_boxes_on_their_first_baselines() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
         ui.container(Style::new().row().baseline_cross().gap(4), |ui| {
             ui.text(Style::new().font_size(10), "ab");
@@ -6035,7 +6035,7 @@ fn a_baseline_row_lines_up_texts_containers_and_boxes_on_their_first_baselines()
 #[test]
 fn each_line_of_a_baseline_wrap_and_a_stack_on_one_line_sit_on_their_own_baselines() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
         ui.container(Style::new().row().wrap().baseline_cross().w(100), |ui| {
             ui.text(Style::new().font_size(20), "abcd");
@@ -6073,7 +6073,7 @@ fn each_line_of_a_baseline_wrap_and_a_stack_on_one_line_sit_on_their_own_baselin
 #[test]
 fn a_column_on_the_baseline_keeps_its_children_at_the_start() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().baseline_cross().w(100), |ui| {
         ui.element(Style::new().w(40).h(10));
         ui.text(Style::new().font_size(10), "ab");
@@ -6087,7 +6087,7 @@ fn a_column_on_the_baseline_keeps_its_children_at_the_start() {
 #[test]
 fn underline_and_strikethrough_draw_one_rect_per_line_from_the_metrics_in_the_text_color() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     let text = Style::new().font_size(20).text_color(HOST_TEXT_COLOR);
     ui.container(Style::new().pad(4), |ui| {
         ui.text(text.underline().strikethrough(), "abcd\nab");
@@ -6155,14 +6155,14 @@ fn pass0_accepts_every_style_of_the_font_and_a_guest_row_lines_up_on_the_baselin
 fn a_masonry_on_the_baseline_gives_a_baseline_row_the_baseline_of_its_first_child() {
     let solve_tops = |inner: Style| {
         let mut solver = LayoutSolver::new();
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().row().baseline_cross(), |ui| {
             ui.text(Style::new().font_size(40), "ab");
             ui.element(Style::new().w(10).h(10));
             ui.text(Style::new().font_size(40), "ab");
         });
         solve_at(&mut solver, 300, 0);
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().row().baseline_cross(), |ui| {
             ui.text(Style::new().font_size(20), "ab");
             ui.container(inner.w(40), |ui| {
@@ -6183,7 +6183,7 @@ fn a_masonry_on_the_baseline_gives_a_baseline_row_the_baseline_of_its_first_chil
 #[test]
 fn the_next_line_of_a_baseline_wrap_starts_where_pass3_ended_a_line_of_overflowing_texts() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
         for row in [Style::new().row().wrap(), Style::new().row_or_col()] {
             ui.container(row.baseline_cross().w(100), |ui| {
@@ -6205,7 +6205,7 @@ fn the_next_line_of_a_baseline_wrap_starts_where_pass3_ended_a_line_of_overflowi
 fn expand_h_leaves_the_children_of_a_baseline_row_at_their_heights() {
     let solve_boxes = |expand: Style| {
         let mut solver = LayoutSolver::new();
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new(), |ui| {
             for row in [
                 Style::new().row(),
@@ -6244,7 +6244,7 @@ fn pass4_looks_up_no_glyph_past_a_full_slot_of_primitives() {
         }
     }
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
         ui.text(
             Style::new().font_size(10).text_color(HOST_TEXT_COLOR),
@@ -6289,7 +6289,7 @@ fn siblings_that_share_a_row_meet_edge_to_edge_at_every_fractional_scale() {
             ];
             for (kind, share) in shares.into_iter().enumerate() {
                 let mut solver = LayoutSolver::new();
-                let mut ui = solver.begin_host_frame(0, 0);
+                let mut ui = solver.begin_host_frame(0);
                 ui.container(Style::new().row().w(301).pad(3), |ui| {
                     for child in 1..=count {
                         let share = match kind {
@@ -6332,7 +6332,7 @@ fn siblings_that_share_a_row_meet_edge_to_edge_at_every_fractional_scale() {
 #[test]
 fn fixed_cells_that_fill_their_row_at_one_to_one_stay_on_one_line_at_every_scale() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().row().wrap().w(132).gap(4), |ui| {
             for _ in 0..4 {
@@ -6358,7 +6358,7 @@ fn fixed_cells_that_fill_their_row_at_one_to_one_stay_on_one_line_at_every_scale
 #[test]
 fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_device_pixel() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         let lit = Paint::new().border(PAINT_BORDER, 1).radius(8);
         let card = Style::new().id(CARD).w(21).h(21).pad(1).gap(3).radius(5);
@@ -6465,7 +6465,7 @@ fn a_device_box_of_the_host_keeps_what_it_wrote_beside_a_logical_box_that_shares
     let shared = Style::new().w(40).h(20).max_w(32).bg(PAINT_REST_BG);
     let lit = Paint::new().border(PAINT_BORDER, 4).radius(8);
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().h(100), |ui| {
             ui.device_px_container(shared.hover(lit).id(CARD), |_| {});
@@ -6516,7 +6516,7 @@ fn a_device_box_of_the_host_keeps_what_it_wrote_beside_a_logical_box_that_shares
 fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {
     let rest = ScrollStates::default();
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.text_field_copy(Style::new().id(FIELD).text_color(HOST_TEXT_COLOR), "ab");
         ui.button(HOST_BUTTON, "Go", Variant::Secondary);
@@ -6593,7 +6593,7 @@ fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {
 fn a_frame_solved_at_one_scale_after_another_lays_out_like_a_new_solve_at_each() {
     let rest = ScrollStates::default();
     let build = |solver: &mut LayoutSolver| {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col().pad(5).gap(3), |ui| {
             ui.text(
                 Style::new().text_color(HOST_TEXT_COLOR),
@@ -6632,7 +6632,7 @@ fn a_frame_solved_at_one_scale_after_another_lays_out_like_a_new_solve_at_each()
 #[test]
 fn a_bound_stops_at_the_largest_device_width() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.container(Style::new().expand_w().max_w(40_000).h(4), |_| {});
     });
@@ -7370,7 +7370,7 @@ fn a_new_scale_with_tracks_converts_what_the_guest_wrote_and_solves_like_a_new_s
 fn a_preedit_in_a_frame_with_a_track_solves_like_a_new_solver() {
     let rest = ScrollStates::default();
     let build = |solver: &mut LayoutSolver| {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(CQ_TRACK, |ui| {
             ui.text_field_copy(Style::new().id(FIELD), "ab");
             let text = Style::new().cq_font_size(10, 20);
@@ -7582,7 +7582,7 @@ fn elements_that_share_a_record_take_the_progress_of_their_own_tracks() {
 #[test]
 fn a_page_of_the_host_with_a_track_takes_it() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(CQ_TRACK, |ui| {
         ui.element(Style::new().cq_pad(10, 20).h(4));
     });
@@ -7647,7 +7647,7 @@ fn lengths_under_the_sizing_block_of_another_record_read_the_words_the_guest_wro
 fn a_track_in_a_row_whose_used_width_passes_i32_max_leaves_the_row_in_deficit() {
     let mut solver = LayoutSolver::new();
     let shrinking = |pad_x: u16| Style::new().cq_pad_xy([0, pad_x], [0, 0]);
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().row().cq_track(2000, 3000), |ui| {
         ui.element(Style::new().w(u16::MAX).h(4));
         for _ in 0..16_384 {
@@ -7734,7 +7734,7 @@ fn measure_layout_solve_on_ten_thousand_cards_that_fill_wrap_lines() {
 #[ignore]
 fn measure_layout_solve_on_ten_thousand_fluid_cards_with_a_baked_max_w() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().masonry().gap(8), |ui| {
         let card = Style::new().col().w(200).expand_w().pad(8).bg(HOST_ROOT_BG);
         let card = ui.bake(card.max_w(320));
@@ -7880,7 +7880,7 @@ fn a_scroll_container_measures_its_content_at_every_height_and_takes_the_height_
 {
     let mut solver = LayoutSolver::new();
     let mut solve_list = |rows: usize, list: Style<Ext>| {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col(), |ui| {
             ui.container(list, |ui| {
                 for _ in 0..rows {
@@ -7917,7 +7917,7 @@ fn a_scroll_container_measures_its_content_at_every_height_and_takes_the_height_
         [200, 1000, 800]
     );
 
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         let text = Style::new()
             .w(600)
@@ -7953,7 +7953,7 @@ fn a_scroll_container_measures_its_content_at_every_height_and_takes_the_height_
         ),
     ];
     for (name, parent) in parents {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col(), |ui| {
             ui.container(parent.w(400).h(500), |ui| {
                 let pane = Style::new()
@@ -7979,7 +7979,7 @@ fn a_scroll_container_measures_its_content_at_every_height_and_takes_the_height_
 #[test]
 fn panes_that_expand_and_scroll_take_the_height_left_and_the_root_stays_still() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         ui.element(Style::new().w(100).h(50));
         ui.container(Style::new().row().expand_w().expand_h(), |ui| {
@@ -8113,7 +8113,7 @@ fn a_pane_under_a_parent_sized_by_its_children_gives_its_content_and_takes_the_c
     let ids = [SCROLLED_LIST, OTHER_SCROLLED_LIST];
     for case in cases {
         let mut solver = LayoutSolver::new();
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col(), |ui| {
             ui.container(case.parent, |ui| {
                 if case.beside_h > 0 {
@@ -8204,7 +8204,7 @@ fn a_list_inside_a_page_moves_its_flow_by_both_offsets_and_keeps_its_overlay_in_
 #[test]
 fn a_scroll_container_starts_a_child_taller_than_itself_at_its_start() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         let row = Style::new()
             .row()
@@ -8237,7 +8237,7 @@ fn a_scroll_container_starts_a_child_taller_than_itself_at_its_start() {
 #[test]
 fn each_scroll_container_closes_with_its_border_and_its_thumb_right_after_its_subtree() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().scroll_y().bg(HOST_ROOT_BG), |ui| {
         let border = Paint::new().border(PAINT_BORDER, 2);
         let list = Style::new()
@@ -8320,7 +8320,7 @@ fn each_scroll_container_closes_with_its_border_and_its_thumb_right_after_its_su
 #[test]
 fn the_thumb_of_a_list_keeps_its_band_while_a_hover_thickens_the_border() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         let list = Style::new()
             .col()
@@ -8398,7 +8398,7 @@ fn five_nested_containers_of_huge_content_scrolled_to_their_ends_on_each_axis_so
     for axis in [HORIZONTAL, VERTICAL] {
         let name = ["x", "y"][axis];
         let mut solver = LayoutSolver::new();
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col(), |ui| write_level(ui, &ids, axis));
         let mut scrolls = ScrollStates::default();
         for id in ids {
@@ -8545,12 +8545,12 @@ fn every_page_of_the_host_passes_the_check_of_the_scroll_ids() {
     let mut solver = LayoutSolver::new();
     let settings = SettingsState::default();
     for page in [HostPage::Home, HostPage::Licenses, HostPage::Settings] {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         page.build(&mut ui, &settings);
         assert!(solver.find_root_scroll().is_some());
         assert_eq!(solver.frame.check_scroll_ids(), Ok(()));
     }
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     build_status_page(&mut ui, "nak://example.org/page", "Loading");
     assert_eq!(solver.frame.check_scroll_ids(), Ok(()));
 }
@@ -8710,7 +8710,7 @@ fn a_container_around_a_pane_cut_to_its_max_h_takes_the_cut_pane_as_its_content(
     let pane = Style::new().col().expand_h().scroll_y().w(300);
     for case in cases {
         let mut solver = LayoutSolver::new();
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col(), |ui| {
             let outer = case.outer.scroll_y().id(SCROLLED_LIST).w(300);
             ui.container(outer.max_h(case.max_h), |ui| {
@@ -8832,7 +8832,7 @@ fn every_line_of_a_wrap_that_scrolls_on_x_moves_by_its_offset() {
     let mut solver = LayoutSolver::new();
     let widths = [100, 600, 100, 100];
     let write = |solver: &mut LayoutSolver| {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col(), |ui| {
             let wrap = Style::new()
                 .row()
@@ -8868,7 +8868,7 @@ fn every_line_of_a_wrap_that_scrolls_on_x_moves_by_its_offset() {
 #[test]
 fn the_bar_on_x_lies_at_the_bottom_and_two_bars_leave_the_corner_to_the_page() {
     let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     let rows = |count: usize| {
         move |ui: &mut Ui<&mut LayoutSolver>| {
             for _ in 0..count {
@@ -8959,7 +8959,7 @@ fn the_children_of_a_container_that_scrolls_on_x_take_the_widths_a_browser_gives
             ui.element(Style::new().w(300).h(40));
         }
     };
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
         let table = Style::new().col().scroll_x().id(SCROLLED_LIST).pad(10);
         ui.container(table, |ui| {
@@ -9079,7 +9079,7 @@ fn section_headers_hold_below_the_bar_of_a_list_and_give_way_to_the_end_of_their
 fn a_sticky_keeps_its_inset_inside_the_content_of_its_parent_and_moves_only_toward_its_edge() {
     let mut solver = LayoutSolver::new();
     {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         let list = |id: u64| Style::new().col().w(200).h(300).scroll_y().id(id);
         let row = Style::new().w(200).h(40);
         ui.container(Style::new().row(), |ui| {
@@ -9135,7 +9135,7 @@ fn a_sticky_keeps_its_inset_inside_the_content_of_its_parent_and_moves_only_towa
 fn the_padding_of_a_scroll_container_keeps_its_sticky_children_and_the_focus_off_its_edges() {
     let mut solver = LayoutSolver::new();
     {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col(), |ui| {
             let list = Style::new().col().w(200).h(300).pad(20).scroll_y();
             ui.container(list.id(PADDED_LIST), |ui| {
@@ -9168,7 +9168,7 @@ fn the_padding_of_a_scroll_container_keeps_its_sticky_children_and_the_focus_off
 fn each_axis_of_a_sticky_element_sticks_to_the_nearest_container_that_scrolls_on_it() {
     let mut solver = LayoutSolver::new();
     {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col().scroll_y().id(STICKY_PAGE), |ui| {
             ui.element(Style::new().w(400).h(100));
             let table = Style::new().col().w(300).h(200).scroll_x();
@@ -9264,7 +9264,7 @@ fn sticky_subtrees_paint_after_their_flow_siblings_under_later_overlays_and_unde
 fn a_press_in_a_gap_under_a_stuck_bar_selects_the_line_above_the_pointer() {
     let mut solver = LayoutSolver::new();
     {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         let style = Style::new().font_size(10).text_color(HOST_TEXT_COLOR);
         ui.container(Style::new().col().scroll_y().id(STICKY_PAGE), |ui| {
             let bar = Style::new().col().w(800).h(40).bg(HOST_ROOT_BG).sticky_y();
@@ -9347,7 +9347,7 @@ fn a_watch_entry_carries_the_anchor_of_its_list_and_its_distance_from_the_top_of
 #[test]
 fn the_text_input_with_focus_is_the_anchor_of_its_list() {
     let write_list = |solver: &mut LayoutSolver, box_h: u16| {
-        let mut ui = solver.begin_host_frame(0, 0);
+        let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().col(), |ui| {
             let list = Style::new().col().w(400).h(100).scroll_y();
             ui.container(list.id(SCROLLED_LIST), |ui| {
@@ -9683,7 +9683,7 @@ fn a_page_of_the_host_lays_out_a_virtual_list_as_pass0_does() {
     let mut guest = LayoutSolver::new();
     capture_host_frame(&mut guest, write);
     let mut host = LayoutSolver::new();
-    write(&mut host.begin_host_frame(0, 0));
+    write(&mut host.begin_host_frame(0));
     let (contents, rects) = solve(&mut host);
     let heights: Vec<i32> = contents.iter().map(|content| content[VERTICAL]).collect();
     assert_eq!(
@@ -9911,7 +9911,7 @@ fn solve_scrolled(
 }
 
 fn write_nested_list(solver: &mut LayoutSolver) {
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().scroll_y(), |ui| {
         ui.element(Style::new().w(100).h(100));
         let list = Style::new()
@@ -9958,7 +9958,7 @@ fn write_sectioned_list(ui: &mut Ui<&mut LayoutSolver>) {
 }
 
 fn write_sticky_page(solver: &mut LayoutSolver, has_modal: bool) {
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     let filled = |w: u16, h: u16| Style::new().w(w).h(h).bg(HOST_ROOT_BG);
     ui.container(Style::new().col().scroll_y().id(STICKY_PAGE), |ui| {
         ui.element(filled(800, 40).sticky_y().id(STICKY_BAR));
@@ -10058,7 +10058,7 @@ fn write_anchor_lists(ui: &mut Ui<&mut LayoutSolver>) {
 // A page with the list `SCROLLED_LIST` of 400 by 300 px below a box of 100 px, with `rows` rows of 40 px and the text input
 // `FIELD` of 30 px after the third row
 fn write_kept_anchor_page(solver: &mut LayoutSolver, list: Style, rows: u32) {
-    let mut ui = solver.begin_host_frame(0, 0);
+    let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().scroll_y().id(KEPT_PAGE), |ui| {
         ui.element(Style::new().w(100).h(100));
         ui.container(list.col().w(400).h(300).id(SCROLLED_LIST), |ui| {

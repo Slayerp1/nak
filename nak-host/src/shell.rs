@@ -192,7 +192,6 @@ impl Shell {
             input: WindowInput {
                 mouse_x: NO_POINTER,
                 mouse_y: NO_POINTER,
-                clicked_shell_id: 0,
                 pressed_shell_id: 0,
                 pending_shell_change: false,
                 pending_drop: false,
@@ -499,7 +498,7 @@ impl Shell {
             let (view, fonts) = self.get_view_with_fonts(index);
             view.solve_unseen(view_rect, fonts, &mut primitives);
         }
-        self.build_shell_ui(window_w, 0);
+        self.build_shell_ui(window_w);
         self.solve_shell(window_w, window_h, &mut primitives);
     }
 
@@ -576,7 +575,6 @@ impl Shell {
         } else {
             0.0
         };
-        let clicked_shell_id = mem::take(&mut self.input.clicked_shell_id);
         let pointer_view = self.find_pointer_view(self.shell_hot_id);
         self.pointer_view = pointer_view;
 
@@ -636,7 +634,7 @@ impl Shell {
         // every frame leaves the chrome of the window whole
         self.fonts.glyphs.lift_bake_budget();
         let shell_started = Instant::now();
-        self.build_shell_ui(window_w, clicked_shell_id);
+        self.build_shell_ui(window_w);
         let shell_solved =
             self.solve_shell(window_w, window_h, &mut slot.primitives[view_primitives..]);
         self.shell_hot_id = shell_solved.hot_id;
@@ -2101,7 +2099,7 @@ impl Shell {
             return 0.0;
         }
         let hit_test_started = Instant::now();
-        self.build_shell_ui(window_w, 0);
+        self.build_shell_ui(window_w);
         self.shell_hot_id = self.solve_shell(window_w, window_h, &mut []).hot_id;
         calculate_elapsed_us(hit_test_started)
     }
@@ -2134,7 +2132,7 @@ impl Shell {
         solved
     }
 
-    fn build_shell_ui(&mut self, window_w: u32, clicked_id: u64) {
+    fn build_shell_ui(&mut self, window_w: u32) {
         let scale_permille = self.scale_permille();
         let view_rects = self.calculate_view_rects();
         let revealed_view = self.revealed_view;
@@ -2171,9 +2169,7 @@ impl Shell {
         };
 
         let metrics = &mut self.fonts.metrics;
-        let mut ui = self
-            .shell_solver
-            .begin_host_frame(self.shell_hot_id, clicked_id);
+        let mut ui = self.shell_solver.begin_host_frame(self.shell_hot_id);
         ui.container(Style::new().col(), |ui| {
             write_window_bar(
                 ui,
@@ -2358,7 +2354,6 @@ impl Shell {
             self.press_view(unit);
             return;
         }
-        self.input.clicked_shell_id = shell_hot_id;
         self.input.pressed_shell_id = shell_hot_id;
         if self.is_active_address(shell_hot_id)
             && let Mode::EditingAddress { is_dragging, .. } = &mut self.mode
@@ -3935,7 +3930,6 @@ struct WheelLatch {
 struct WindowInput {
     mouse_x              : i16,
     mouse_y              : i16,
-    clicked_shell_id     : u64,
     pressed_shell_id     : u64,
     pending_shell_change : bool,
     pending_drop         : bool,

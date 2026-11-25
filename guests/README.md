@@ -69,7 +69,7 @@ struct App {
     clicks: u32,
 }
 
-fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 1. Read frame input and update app state ===
     if frame.clicked_id() == ADD {
         app.clicks += 1;
@@ -88,7 +88,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
 nak_main!(render, state: App = App { clicks: 0 }, title = "Counter");
 ```
 
-Stateless apps can omit `state` and just write `fn render(ui: &mut Ui, frame: &Frame)` with `nak_main!(render);`.
+Stateless apps can omit `state` and just write `fn render(frame: &Frame, ui: &mut Ui)` with `nak_main!(render);`.
 
 `nak_main!` also accepts optional trailing settings for metadata and memory limits:
 
@@ -173,7 +173,7 @@ Every guest follows the same top-down flow so every widget in the frame sees the
 
 ### Event-driven immediate-mode UI
 
-Every time `nak` invokes `render(ui, frame, app)`, your app emits its full UI tree for the current state. Building the UI performs **zero heap allocations** (no allocator, no garbage collector, no virtual DOM): every element, formatted string, and style extension is written directly into a pre-allocated Frame Arena that resets for free after each frame. Your persistent state lives in `App`, and between events your app consumes zero CPU.
+Every time `nak` invokes `render(frame, ui, app)`, your app emits its full UI tree for the current state. Building the UI performs **zero heap allocations** (no allocator, no garbage collector, no virtual DOM): every element, formatted string, and style extension is written directly into a pre-allocated Frame Arena that resets for free after each frame. Your persistent state lives in `App`, and between events your app consumes zero CPU.
 
 `nak` calls `render` on:
 
@@ -224,7 +224,7 @@ fn init(app: &mut App) {
     app.newsletter = true;
 }
 
-fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     if frame.is_first_frame() {
         init(app);
     }
@@ -306,7 +306,7 @@ struct App {
     pixels: &'static mut [u32],
 }
 
-fn render(ui: &mut Ui, _frame: &Frame, app: &mut App) {
+fn render(_frame: &Frame, ui: &mut Ui, app: &mut App) {
     if app.pixels.is_empty() {
         app.pixels = heap_alloc_slice(WIDTH * HEIGHT, 0).unwrap_or_default();
     }

@@ -23,7 +23,7 @@ struct App {
     step       : u32,
 }
 
-fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     if frame.clicked_id() == id("layout") {
         app.layout = match app.layout {
             Layout::Wrap => Layout::Column,

@@ -271,7 +271,7 @@ fn init(app: &mut App) {
     app.sample_px = FIRST_SAMPLE_PX;
 }
 
-fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 0. One-time first-frame setup ===
     if frame.is_first_frame() {
         init(app);
@@ -335,7 +335,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
             }
             if is_shown(section, CANVAS_SECTION) {
                 write_section(ui, CANVAS_SECTION, |ui| {
-                    write_canvas(ui, frame, app);
+                    write_canvas(frame, ui, app);
                     write_picture(ui);
                 });
             }
@@ -666,7 +666,7 @@ fn write_picture(ui: &mut Ui) {
     });
 }
 
-fn write_canvas(ui: &mut Ui, frame: &Frame, app: &mut App) {
+fn write_canvas(frame: &Frame, ui: &mut Ui, app: &mut App) {
     let [view_w, view_h] = [ui.viewport_w().every_px(), ui.viewport_h().every_px()].map(u32::from);
     let size = frame.find_watch(CANVAS).map_or([1, 1], |entry| {
         [

@@ -976,7 +976,7 @@ mod tests {
         for window_w in [least, (least + most) / 2 + 2 * body, most + 400] {
             let room = window_w - 2 * body;
             let mut solver = LayoutSolver::new();
-            let mut ui = solver.begin_host_frame(0, 0);
+            let mut ui = solver.begin_host_frame(0);
             let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
             ui.container(layer, |ui| {
                 write_devtools(ui, &devtools, &tab, None, DEFAULT_ZOOM_PCT)
@@ -1010,7 +1010,7 @@ mod tests {
             assert_eq!(parts_w, bar.w, "window {window_w}");
 
             let mut solver = LayoutSolver::new();
-            let mut ui = solver.begin_host_frame(0, 0);
+            let mut ui = solver.begin_host_frame(0);
             let column = Style::new().col().w(bar.w as u16);
             ui.container(column, |ui| write_frame_gauge(ui, 300, 250, 1000));
             solver.solve(
@@ -1084,7 +1084,7 @@ mod tests {
 
         let mut boxes = LayoutSolver::new();
         boxes.set_scale(1250);
-        let mut ui = boxes.begin_host_frame(0, 0);
+        let mut ui = boxes.begin_host_frame(0);
         ui.container(Style::new().col(), |ui| {
             write_inspector_boxes(ui, &tab.views[0], 1, pane);
         });
@@ -1100,7 +1100,7 @@ mod tests {
             element_index: 1,
         };
         let mut rows = LayoutSolver::new();
-        let mut ui = rows.begin_host_frame(0, 0);
+        let mut ui = rows.begin_host_frame(0);
         ui.container(Style::new().col(), |ui| {
             write_elements_rows(ui, &tab, Some(inspected), DEFAULT_ZOOM_PCT);
         });
@@ -1188,7 +1188,7 @@ mod tests {
         {
             devtools.tab = devtools_tab;
             let mut solver = LayoutSolver::new();
-            let mut ui = solver.begin_host_frame(0, 0);
+            let mut ui = solver.begin_host_frame(0);
             write_devtools(&mut ui, &devtools, &tab, inspected, DEFAULT_ZOOM_PCT);
             solver.solve(
                 window,

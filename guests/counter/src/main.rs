@@ -12,7 +12,7 @@ struct App {
     presses: u32,
 }
 
-fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 1. Read frame input and update app state ===
     // Handle clicks before emitting elements so every widget below reflects the updated state
     match frame.clicked_id() {

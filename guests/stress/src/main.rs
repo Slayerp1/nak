@@ -17,7 +17,7 @@ const PAINTS_PERIOD: u32 = 4;
 
 static COUNTER_ADDR: AtomicU32 = AtomicU32::new(0);
 
-fn render(ui: &mut Ui, _frame: &Frame) {
+fn render(_frame: &Frame, ui: &mut Ui) {
     if COUNTER_ADDR.load(Ordering::Relaxed) == 0 {
         let counter = heap_alloc(4, 4).unwrap();
         COUNTER_ADDR.store(counter.expose_provenance() as u32, Ordering::Relaxed);

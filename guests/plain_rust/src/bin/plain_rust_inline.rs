@@ -13,7 +13,7 @@ struct App {
     step: u32,
 }
 
-fn render(ui: &mut Ui, _frame: &Frame, app: &mut App) {
+fn render(_frame: &Frame, ui: &mut Ui, app: &mut App) {
     let theme = ui.theme;
     ui.container(Style::new().col().scroll_y().bg(theme.bg), |ui| {
         ui.container(Style::new().row().gap(8), |ui| {

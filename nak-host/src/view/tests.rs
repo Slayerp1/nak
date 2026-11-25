@@ -1948,7 +1948,7 @@ fn capture_list_frame(view: &mut View, elements: &[UiElement]) {
 }
 
 fn write_sticky_sections(view: &mut View) {
-    let mut ui = view.solver.begin_host_frame(0, 0);
+    let mut ui = view.solver.begin_host_frame(0);
     ui.container(Style::new().col().scroll_y(), |ui| {
         ui.container(Style::new().row().w(800).h(40).sticky_y(), |ui| {
             ui.button(BAR_BUTTON, "Bar", Variant::Primary);

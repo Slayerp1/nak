@@ -950,9 +950,7 @@ impl View {
                 };
                 self.has_unsolved_frame = true;
                 self.solve_cache.forget();
-                let mut ui = self
-                    .solver
-                    .begin_host_frame(context.hover_id, context.clicked_id);
+                let mut ui = self.solver.begin_host_frame(context.hover_id);
                 build_status_page(&mut ui, &address, status);
                 record_host_frame(timings, started);
                 return None;
@@ -1073,7 +1071,7 @@ impl View {
         };
         self.has_unsolved_frame = true;
         self.solve_cache.forget();
-        let mut ui = self.solver.begin_host_frame(0, 0);
+        let mut ui = self.solver.begin_host_frame(0);
         page.build(&mut ui, settings);
         self.sync_keyboard_focus();
     }

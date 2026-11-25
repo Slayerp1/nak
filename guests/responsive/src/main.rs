@@ -68,7 +68,7 @@ struct App {
     filter    : TextBuffer<FILTER_BYTES>,
 }
 
-fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 1. Read frame input and update app state ===
     app.renders += 1;
     // Sync filter before emitting so live filtering below sees the latest keystroke

@@ -38,7 +38,7 @@ fn init(app: &mut App) {
     app.newsletter = true;
 }
 
-fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 0. One-time first-frame setup ===
     if frame.is_first_frame() {
         init(app);

@@ -459,7 +459,7 @@ fn a_long_load_error_wraps_inside_its_pane_and_keeps_the_reload_button_inside() 
     let mut shell = Shell::new(view);
     shell.render_opening_frame(400, 300);
     shell.body_rect = calculate_body_rect(400, 300, DEFAULT_SCALE_PERMILLE);
-    shell.build_shell_ui(400, 0);
+    shell.build_shell_ui(400);
     shell.solve_shell(400, 300, &mut []);
     let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
     let reload = find_shell_rect(&shell, item_id(RELOAD_VIEW_ID_NAME, 0)).unwrap();
@@ -2791,10 +2791,8 @@ fn a_press_on_a_disabled_control_clicks_nothing_and_a_press_beside_it_clicks_its
     shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(&mut shell);
     press_left(&mut shell);
-    assert_eq!(
-        (shell.input.clicked_shell_id, shell.input.pressed_shell_id),
-        (0, 0)
-    );
+    assert_eq!(shell.input.pressed_shell_id, 0);
+    assert!(!shell.input.pending_shell_change);
     let input = &shell.get_view(0).input;
     assert_eq!((input.pending_click, input.pressed_id), (None, 0));
 }

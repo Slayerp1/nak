@@ -21,7 +21,7 @@ struct App {
     last_us: u64,
 }
 
-fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 1. Read frame input and update app state ===
     if app.running {
         // Clamp each frame step so a paused or hidden tab never causes a large jump

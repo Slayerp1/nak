@@ -3,7 +3,7 @@
 
 use nak_sdk::{Frame, Ui, nak_main};
 
-fn render(_ui: &mut Ui, _frame: &Frame) {
+fn render(_frame: &Frame, _ui: &mut Ui) {
     loop {
         core::hint::spin_loop();
     }

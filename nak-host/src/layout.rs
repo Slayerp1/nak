@@ -1548,14 +1548,13 @@ impl LayoutSolver {
         self.forget_solve();
     }
 
-    pub fn begin_host_frame(&mut self, hot_id: u64, clicked_id: u64) -> Ui<&mut LayoutSolver> {
+    pub fn begin_host_frame(&mut self, hot_id: u64) -> Ui<&mut LayoutSolver> {
         self.clear();
         let hot_id = if hot_id == DISABLED_ID { 0 } else { hot_id };
         let mut hover_ids = [0; FRAME_HOVER_IDS];
         hover_ids[0] = hot_id;
         let frame = FrameContext {
             hover_id: hot_id,
-            clicked_id,
             hover_ids,
             ..FrameContext::default()
         };

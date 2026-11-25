@@ -10,7 +10,7 @@ struct App {
     clicks: u32,
 }
 
-fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
+fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 1. Read frame input and update app state ===
     if frame.clicked_id() == BUTTON {
         app.clicks += 1;

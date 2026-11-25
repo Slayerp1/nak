@@ -1666,7 +1666,6 @@ impl Shell {
         {
             return false;
         }
-        self.get_view_mut(index).resize_root_watch(view_rect);
         let clicked_id = self.get_view_mut(index).input.pending_click.take();
         let capture = self.find_view_capture(index);
         let input_flags = capture.map_or(0, |_| FRAME_INPUT_HAS_CAPTURE);

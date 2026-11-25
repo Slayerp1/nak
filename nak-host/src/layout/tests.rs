@@ -13,7 +13,7 @@ use crate::measure::{measure, measure_timed_batch};
 use crate::pages::{HostPage, build_status_page};
 use crate::pipeline::filter_primitives;
 use crate::sandbox::test_support::test_header;
-use crate::scale::{CQ_PROGRESS_ONE, ZOOM_STEPS, compose_scale, rescale_device_px};
+use crate::scale::{CQ_PROGRESS_ONE, ZOOM_STEPS, compose_scale};
 use crate::scroll::{HORIZONTAL, SCROLLBAR_BAND_PX, THUMB_HOT_FILL, THUMB_REST_FILL, VERTICAL};
 use crate::settings::SettingsState;
 use nak_abi::{
@@ -2042,25 +2042,23 @@ fn a_frame_with_more_than_32_watches_finds_the_last_entry_of_each_by_its_id() {
     assert!(solver.build_watch_entries(&sent, &mut entries));
 }
 
-// Catches a watched root whose entry before a solve differs from the one the solve gives it, so a guest renders twice for one
-// resize, a root of fixed size that wakes on a resize, a permille the entry skips, an entry resized for a View of the same
-// size, a pane that moves as it shrinks and loses its visibility at its old place, a page at its end that keeps a scroll
-// past the end of a taller or a wider View, a page that scrolls only on x whose entry takes its content as its height, a
-// page that scrolls on x whose content fits a narrower and a wider View, and one whose View grows past its content.
+// Catches a watched root that its solve leaves asleep after a resize that changes its box, a root of fixed size that a
+// resize wakes, and a change of scale that leaves a root asleep, a root of fixed size included, whose device box changes.
 #[test]
-fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_root_alone() {
+fn a_solve_wakes_a_watched_root_whose_box_a_resize_or_a_scale_changes() {
     let mut arena = TestArena::new();
-    let mut solver = LayoutSolver::new();
     let watched_root = |layout_flags: u32, width: u16, height: u16| UiElement {
         id: ROW,
         parent_idx: u32::MAX,
-        layout_flags: CONTAINER_COL
-            | LAYOUT_SCROLL_Y
-            | layout_flags
-            | WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
+        layout_flags: CONTAINER_COL | layout_flags | WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
         width,
         height,
         padding: [10, 20, 30, 40],
+        ..Default::default()
+    };
+    let child = UiElement {
+        parent_idx: 0,
+        height: 40,
         ..Default::default()
     };
     let roots = [
@@ -2075,178 +2073,23 @@ fn a_resize_gives_the_watched_root_the_size_its_solve_gives_and_leaves_a_fixed_r
     ];
     let solved_rect = ClipRect::from_viewport(0, 0, 800, 600);
     let resized_rect = ClipRect::from_viewport(0, 0, 1000, 700);
-    for (name, root, wakes) in roots {
-        let child = UiElement {
-            parent_idx: 0,
-            height: 40,
-            ..Default::default()
-        };
+    for (name, root, resize_wakes) in roots {
+        let mut solver = LayoutSolver::new();
         arena.capture(&mut solver, &[root, child], 0).unwrap();
-        solver.solve(
-            solved_rect,
-            &ScrollStates::default(),
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &mut DeterministicFonts::default(),
-            &mut [],
-        );
+        solve_view(&mut solver, solved_rect, 0);
+        let mut sent = Vec::new();
+        solver.build_watch_entries(&[], &mut sent);
         let mut entries = Vec::new();
-        solver.build_watch_entries(&[], &mut entries);
-        let sent = entries.clone();
-        let mut same = entries.clone();
-        assert!(
-            !solver.resize_root_watch(solved_rect, &ScrollStates::default(), &sent, &mut same),
-            "{name}"
-        );
-        assert_eq!(same, sent, "{name}");
-        let mut resized = entries.clone();
-        let resize_wakes =
-            solver.resize_root_watch(resized_rect, &ScrollStates::default(), &sent, &mut resized);
-        assert_eq!(resize_wakes, wakes, "{name}");
-        solver.solve(
-            resized_rect,
-            &ScrollStates::default(),
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &mut DeterministicFonts::default(),
-            &mut [],
-        );
-        assert!(
-            !solver.build_watch_entries(&resized, &mut entries),
-            "{name}"
-        );
-        let read_box = |entry: &WatchEntry| [entry.w, entry.h, entry.flags];
-        assert_eq!(read_box(&entries[0]), read_box(&resized[0]), "{name}");
-    }
-
-    let x_page = UiElement {
-        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_X | WATCH_SCROLL << WATCH_SHIFT,
-        ..watched_root(0, 0, 0)
-    };
-    let wide_rect = ClipRect::from_viewport(0, 0, 1000, 600);
-    let moves = [
-        (
-            "a pane that moves as it shrinks",
-            watched_root(0, 0, 0),
-            ClipRect::from_viewport(200, 0, 600, 600),
-            ClipRect::from_viewport(640, 0, 160, 600),
-            1500,
-        ),
-        (
-            "a page at its end in a taller View",
-            UiElement {
-                layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y | WATCH_SCROLL << WATCH_SHIFT,
-                ..watched_root(0, 0, 0)
-            },
-            solved_rect,
-            resized_rect,
-            1500,
-        ),
-        (
-            "a page of fixed height at its end in a wider View",
-            UiElement {
-                layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y | WATCH_SCROLL << WATCH_SHIFT,
-                ..watched_root(0, 0, 400)
-            },
-            solved_rect,
-            wide_rect,
-            1500,
-        ),
-        (
-            "a page that scrolls on both axes at its end in a wider View",
-            UiElement {
-                layout_flags: CONTAINER_COL
-                    | LAYOUT_SCROLL_X
-                    | LAYOUT_SCROLL_Y
-                    | WATCH_SCROLL << WATCH_SHIFT,
-                ..watched_root(0, 0, 0)
-            },
-            solved_rect,
-            wide_rect,
-            1500,
-        ),
-        (
-            "a page that scrolls only on x in a shorter View",
-            x_page,
-            solved_rect,
-            ClipRect::from_viewport(0, 0, 800, 500),
-            1500,
-        ),
-        (
-            "a page that scrolls on x whose content fits a narrower View",
-            x_page,
-            wide_rect,
-            solved_rect,
-            500,
-        ),
-        (
-            "a page that scrolls on x whose content fits a wider View",
-            x_page,
-            solved_rect,
-            wide_rect,
-            500,
-        ),
-        (
-            "a page that scrolls on x in a View wider than its content",
-            x_page,
-            solved_rect,
-            ClipRect::from_viewport(0, 0, 1700, 600),
-            1500,
-        ),
-    ];
-    let scrolled = |solver: &LayoutSolver, [x, y]: [i32; 2]| {
-        scroll_root(solver, y).add_offset(ROW, HORIZONTAL, x)
-    };
-    for (name, root, from, to, child_w) in moves {
-        let child = UiElement {
-            parent_idx: 0,
-            width: child_w,
-            height: 3000,
-            ..Default::default()
-        };
-        arena.capture(&mut solver, &[root, child], 0).unwrap();
-        solver.solve(
-            from,
-            &scrolled(&solver, [i32::MAX; 2]),
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &mut DeterministicFonts::default(),
-            &mut [],
-        );
-        let mut entries = Vec::new();
-        solver.build_watch_entries(&[], &mut entries);
-        let sent = entries.clone();
-        let mut resized = entries.clone();
-        let scrolls = scrolled(&solver, [sent[0].scroll_x, sent[0].scroll_y]);
-        assert!(
-            solver.resize_root_watch(to, &scrolls, &sent, &mut resized),
-            "{name}"
-        );
-        solver.solve(
-            to,
-            &scrolls,
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &mut DeterministicFonts::default(),
-            &mut [],
-        );
-        assert!(
-            !solver.build_watch_entries(&resized, &mut entries),
-            "{name}"
-        );
-        assert_eq!(entries[0], resized[0], "{name}");
+        solve_view(&mut solver, solved_rect, 0);
+        assert!(!solver.build_watch_entries(&sent, &mut entries), "{name}");
+        solve_view(&mut solver, resized_rect, 0);
+        let wakes = solver.build_watch_entries(&sent, &mut entries);
+        assert_eq!(wakes, resize_wakes, "{name} resized");
+        solver.build_watch_entries(&[], &mut sent);
+        solver.set_scale(1250);
+        solve_view(&mut solver, resized_rect, 0);
+        let wakes = solver.build_watch_entries(&sent, &mut entries);
+        assert!(wakes, "{name} at a new scale");
     }
 }
 
@@ -4963,6 +4806,19 @@ fn an_element_takes_its_width_inside_its_bounds_and_its_least_wins_over_its_most
     assert_eq!(widths, [600, 200, 150, 50, 150, 500, 320, 300, 100, 180]);
 }
 
+// Catches a root that reads its bounds in the logical pixels the frame was written in, so a root with a `max_w` and a
+// `max_h` keeps its logical size on a screen at 125 %.
+#[test]
+fn a_root_takes_its_bounds_in_the_device_pixels_of_its_scale() {
+    let mut solver = LayoutSolver::new();
+    solver.set_scale(1250);
+    let mut ui = solver.begin_host_frame(0, 0);
+    ui.container(Style::new().col().max_w(300).max_h(200), |_| {});
+    solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, 800), 0);
+    let root = solver.get_node_rect(0);
+    assert_eq!([root.w, root.h], [375, 250]);
+}
+
 // Catches a capped child that takes an equal share past its cap, a share that loses the pixels left or hands them to a child with no room, a least width left out of the basis, a row whose capped children leave the free width uncentered, a helper that leaves the count of its row above 0 or what it handed out in the free width, a permille child that passes its `max_w` or leaves its uncut width out of the free width, and a row with no width that measures the content of an expanding child past its `width` field where its basis is its `min_w`.
 #[test]
 fn a_row_hands_its_free_width_to_its_expanding_children_up_to_their_caps_exact_to_the_pixel() {
@@ -6989,151 +6845,6 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 0, 50), 0);
     solver.build_watch_entries(&[], &mut entries);
     assert_eq!(entries[0].w, 0);
-}
-
-// Catches a watched root that keeps its content height through a resize at a fractional scale, so its guest renders twice.
-#[test]
-fn a_resize_at_a_scale_gives_the_watched_root_the_content_height_its_solve_gives() {
-    let mut arena = TestArena::new();
-    let root = UiElement {
-        id: ROW,
-        parent_idx: u32::MAX,
-        layout_flags: CONTAINER_COL | WATCH_SCROLL << WATCH_SHIFT,
-        padding: [3; 4],
-        ..UiElement::default()
-    };
-    let mut solver = LayoutSolver::new();
-    solver.set_scale(1250);
-    for content_h in [100, 1000] {
-        let content = UiElement {
-            parent_idx: 0,
-            height: content_h,
-            ..UiElement::default()
-        };
-        arena.capture(&mut solver, &[root, content], 0).unwrap();
-        for view_h in 300..=320 {
-            solve_view(
-                &mut solver,
-                ClipRect::from_viewport(0, 0, 200, view_h - 1),
-                0,
-            );
-            let mut entries = Vec::new();
-            solver.build_watch_entries(&[], &mut entries);
-            let sent = entries.clone();
-            let resized_rect = ClipRect::from_viewport(0, 0, 200, view_h);
-            let mut resized = entries.clone();
-            assert!(solver.resize_root_watch(
-                resized_rect,
-                &ScrollStates::default(),
-                &sent,
-                &mut resized
-            ));
-            solve_view(&mut solver, resized_rect, 0);
-            let case = format!("{content_h} in {view_h}");
-            assert!(
-                !solver.build_watch_entries(&resized, &mut entries),
-                "{case}"
-            );
-            assert_eq!(entries[0], resized[0], "{case}");
-        }
-    }
-}
-
-// Catches a watched root that keeps the entry of the old scale until its next solve, so its guest renders twice for one
-// change of scale, a root of fixed size that a change of scale leaves asleep, root bounds read at the old scale or twice, and
-// a position below 100 % or a scroll kept from the old scale.
-#[test]
-fn a_change_of_scale_gives_the_watched_root_the_entry_its_solve_gives() {
-    let mut arena = TestArena::new();
-    let watched_root = |width: u16, height: u16| UiElement {
-        id: ROW,
-        parent_idx: u32::MAX,
-        layout_flags: CONTAINER_COL | WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
-        width,
-        height,
-        padding: [16; 4],
-        ..UiElement::default()
-    };
-    let scrolled_root = UiElement {
-        layout_flags: CONTAINER_COL | WATCH_SCROLL << WATCH_SHIFT,
-        ..watched_root(0, 0)
-    };
-    let child = |height: u16| UiElement {
-        parent_idx: 0,
-        height,
-        ..UiElement::default()
-    };
-    let layout = arena.layout;
-    let frame_bytes_used = 64;
-    let table = layout.frame_arena_offset + layout.frame_arena_size - frame_bytes_used;
-    let bounds = [
-        EXT_SIZING,
-        300 << 16,
-        0,
-        0,
-        0,
-        EXT_SIZING,
-        0,
-        200 << 16,
-        0,
-        0,
-    ];
-    arena.write_words(table, &bounds);
-    arena.ext = [table, bounds.len() as u32];
-    let bounded = |root: UiElement, ext_idx: u32| UiElement { ext_idx, ..root };
-    let view_rect = ClipRect::from_viewport(0, 0, 800, 600);
-    let roots = [
-        ("a root that follows the View", watched_root(0, 0), 40),
-        ("a fixed height", watched_root(0, 300), 40),
-        ("a fixed size", watched_root(400, 300), 40),
-        ("a width with a most", bounded(watched_root(0, 0), 1), 40),
-        (
-            "a fixed size with a most",
-            bounded(watched_root(400, 300), 6),
-            40,
-        ),
-        ("a page scrolled inside its content", scrolled_root, 3000),
-    ];
-    let scales = [
-        (1000, 2000),
-        (1250, 2000),
-        (1250, 1000),
-        (1000, 600),
-        (1250, 600),
-    ];
-    let cases = roots
-        .into_iter()
-        .flat_map(|root| scales.map(|scale| (root, scale)));
-    for ((name, root, content_h), (from, to)) in cases {
-        let mut solver = LayoutSolver::new();
-        arena
-            .capture(&mut solver, &[root, child(content_h)], frame_bytes_used)
-            .unwrap();
-        solver.set_scale(from);
-        solve_view(&mut solver, view_rect, 3);
-        let mut entries = Vec::new();
-        solver.build_watch_entries(&[], &mut entries);
-        let sent = entries.clone();
-        solver.set_scale(to);
-        let scroll_y = rescale_device_px(3, from, to);
-        let mut rescaled = entries.clone();
-        let case = format!("{name} from {from} to {to}");
-        assert!(
-            solver.resize_root_watch(
-                view_rect,
-                &scroll_root(&solver, scroll_y),
-                &sent,
-                &mut rescaled
-            ),
-            "{case}"
-        );
-        solve_view(&mut solver, view_rect, scroll_y);
-        assert!(
-            !solver.build_watch_entries(&rescaled, &mut entries),
-            "{case}"
-        );
-        assert_eq!(entries[0], rescaled[0], "{case}");
-    }
 }
 
 // Catches a length that misses its floor below the floor of its track or its full size above the ceil, a floor in logical

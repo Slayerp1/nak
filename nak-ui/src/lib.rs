@@ -12,7 +12,8 @@
 //! closure its child.
 //! Layout runs on the Host after `render` returns, so guests never query sizes or coordinates, and
 //! a change of the viewport (a window resize, a zoom, a pane divider) runs guest code only when the viewport crosses a
-//! value the last frame compared it with (`Ui::viewport_w`, `Ui::viewport_h`) or the root element sets a `WATCH`.
+//! value the last frame compared it with (`Ui::viewport_w`, `Ui::viewport_h`). A watched element, the root included,
+//! runs guest code after the solve that changed its box.
 //! A container scrolls vertically only with `Style::scroll_y` and horizontally only with `Style::scroll_x`, the root
 //! included, and a container cuts off what reaches past its box on an axis it does not scroll (text inputs scroll on
 //! their own). `Style::stick_to_bottom` scrolls vertically and keeps the container at the bottom of its content while

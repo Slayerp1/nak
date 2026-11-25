@@ -635,18 +635,6 @@ impl View {
             && !self.solver.is_viewport_valid(viewport())
     }
 
-    /// Runs before the solve, so a guest that watches its root renders for a resize in the frame of the resize.
-    pub fn resize_root_watch(&mut self, view_rect: ClipRect) {
-        if !self.watches.is_empty() {
-            self.has_unsent_watch |= (self.solver).resize_root_watch(
-                view_rect,
-                &self.input.scrolls,
-                &self.sent_watches,
-                &mut self.watches,
-            );
-        }
-    }
-
     /// Whether this View runs a guest that takes keys, text and pointer events, which a page of the Host never does.
     pub fn accepts_guest_input(&self) -> bool {
         self.get_guest().is_some() && self.is_running()

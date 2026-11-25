@@ -59,7 +59,6 @@ const ICONS: [char; 7] = [
     ICON_WARNING,
     ICON_NEW_VIEW,
 ];
-const ROOT: u64 = id("root");
 const CANVAS: u64 = id("canvas");
 const PICTURE: u64 = id("picture");
 const PROGRESS: u64 = id("progress");
@@ -273,11 +272,6 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
     app.virtual_rows = calculate_virtual_rows(find_watch(frame, VIRTUAL_LIST), app.virtual_rows);
     let section = app.section;
     let root = Style::new().col().scroll_y().bg(ui.theme.bg);
-    let root = if is_shown(section, CANVAS_SECTION) {
-        root.id(ROOT).watch_size_and_visibility()
-    } else {
-        root
-    };
     ui.container(root, |ui| {
         let page = Style::new().col().expand_w().pad(16).gap(12);
         ui.container(page, |ui| {
@@ -602,7 +596,7 @@ fn write_picture(ui: &mut Ui) {
 }
 
 fn write_canvas(ui: &mut Ui, frame: &Frame, app: &mut App) {
-    let [view_w, view_h] = find_watch(frame, ROOT).map_or([0, 0], |entry| [entry.w, entry.h]);
+    let [view_w, view_h] = [ui.viewport_w().every_px(), ui.viewport_h().every_px()].map(u32::from);
     let size = find_watch(frame, CANVAS).map_or([1, 1], |entry| {
         [
             entry.dev_inner_w.clamp(1, MAX_CANVAS_BUFFER_WIDTH),

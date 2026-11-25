@@ -16,7 +16,7 @@ use crate::scale::{
     calculate_cq_length, calculate_cq_progress, resolve_scale_permille, scale_element,
     to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size,
 };
-use crate::scroll::{HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, ScrollStates, Scrollbar, VERTICAL};
+use crate::scroll::{HORIZONTAL, SCROLL_BITS, ScrollStates, Scrollbar, VERTICAL};
 pub use anchor::Anchor;
 use bytemuck::{Pod, Zeroable};
 use nak_abi::{
@@ -1492,126 +1492,6 @@ impl LayoutSolver {
         wakes
     }
 
-    /// Gives the watched root the entry the next solve at `view_rect` and `scrolls` and at the scale of the solver gives it,
-    /// and returns whether that entry runs the guest against `sent`.
-    pub fn resize_root_watch(
-        &self,
-        view_rect: ClipRect,
-        scrolls: &ScrollStates,
-        sent: &[WatchEntry],
-        entries: &mut [WatchEntry],
-    ) -> bool {
-        let (Some(placed), Some(entry)) = (self.place_key, entries.first_mut()) else {
-            return false;
-        };
-        if self.frame.watched.first() != Some(&0) {
-            return false;
-        }
-        let scale_permille = self.scale_permille();
-        let frame_scale_permille = self.frame.scale_permille();
-        // @INVARIANT A new scale changes the device box of a root of fixed size too, and the frame is still in the device
-        // pixels of the old scale, so the root is converted again from its logical values
-        let is_rescaled = scale_permille != frame_scale_permille;
-        let root = if is_rescaled {
-            scale_element(&self.frame.logical_elements()[0], scale_permille)
-        } else {
-            self.frame.elements()[0]
-        };
-        let [viewport_w, viewport_h] = calculate_viewport_size(view_rect);
-        let [solved_w, solved_h] = calculate_viewport_size(placed.view_rect);
-        let width = self
-            .calculate_root_width(&root, viewport_w)
-            .filter(|_| is_rescaled || viewport_w != solved_w);
-        let height = self
-            .calculate_root_height(&root, viewport_h)
-            .filter(|_| is_rescaled || viewport_h != solved_h);
-        if width.is_none() && height.is_none() && !is_rescaled {
-            return false;
-        }
-        let [fixed_w, fixed_h] = if is_rescaled {
-            let bounds = self.read_root_bounds(&root);
-            [
-                bounds.cut_width(root.width.into()),
-                bounds.cut_height(root.height.into()),
-            ]
-            .map(clamp_to_px)
-        } else {
-            [self.scratch[0].w, self.scratch[0].h]
-        };
-        let [pad_top, pad_right, pad_bottom, pad_left] = root.padding.map(i32::from);
-        let w = width.unwrap_or(fixed_w);
-        let h = height.unwrap_or(fixed_h);
-        let inner_w = (w - pad_left - pad_right).max(0);
-        let inner_h = (h - pad_top - pad_bottom).max(0);
-        let [x, y] = [view_rect.min_x, view_rect.min_y].map(|edge| edge.clamp(-MAX_PX, MAX_PX));
-        let clip = ClipRect::from_rect(x, y, w, h).intersect(view_rect);
-        // The content keeps the size of the last solve, in the device pixels of the scale it was solved at. Its excess over a
-        // length of the root goes to logical pixels rounded up, like the scroll and the content of an entry
-        let [content_scale, view_scale] = [frame_scale_permille, scale_permille].map(i64::from);
-        let unit = i64::from(DEFAULT_SCALE_PERMILLE);
-        let to_logical_excess = |content_px: i64, view_px: i64| {
-            let scaled_excess = content_px * view_scale - view_px * content_scale;
-            -(-scaled_excess * unit).div_euclid(content_scale * view_scale)
-        };
-        let [
-            solved_pad_top,
-            solved_pad_right,
-            solved_pad_bottom,
-            solved_pad_left,
-        ] = self.frame.elements()[0].padding.map(i64::from);
-        let solved_pads = [
-            solved_pad_left + solved_pad_right,
-            solved_pad_top + solved_pad_bottom,
-        ];
-        let logical = [inner_w, inner_h]
-            .map(|size| clamp_to_i32(to_logical_size(size.into(), scale_permille)));
-        let to_offset =
-            |device_px: i32| clamp_to_i32(to_logical_offset(device_px.into(), scale_permille));
-        let record = self.find_root_scroll();
-        let [[content_w, scroll_x], [content_h, scroll_y]] = [HORIZONTAL, VERTICAL].map(|axis| {
-            let scroll_bit = SCROLL_AXIS_BITS[axis];
-            let Some(record) = record.filter(|_| (root.layout_flags & scroll_bit) != 0) else {
-                return [logical[axis], 0];
-            };
-            // @INVARIANT The solve floors the content on x at the box, so content that fit the last box follows the new box
-            // and content that overflowed it stops at the new box
-            let is_floored = axis == HORIZONTAL;
-            let solved_px = record.content[axis];
-            if is_floored && solved_px <= self.scratch[0].w {
-                return [logical[axis], 0];
-            }
-            let [box_px, inner_px] = [[w, inner_w], [h, inner_h]][axis].map(i64::from);
-            let content_px = (i64::from(solved_px) - solved_pads[axis]).max(0);
-            let max_scroll = to_logical_excess(solved_px.into(), box_px).max(0);
-            let content =
-                clamp_to_i32(i64::from(logical[axis]) + to_logical_excess(content_px, inner_px));
-            let content = if is_floored {
-                content.max(logical[axis])
-            } else {
-                content
-            };
-            let offset = scrolls.find_offset(record.id)[axis].max(0);
-            [content, to_offset(offset).min(clamp_to_i32(max_scroll))]
-        });
-        let [logical_w, logical_h] = logical;
-        *entry = WatchEntry {
-            x: to_offset(x + pad_left - view_rect.min_x),
-            y: to_offset(y + pad_top - view_rect.min_y),
-            w: logical_w as u32,
-            h: logical_h as u32,
-            content_w: content_w.max(0) as u32,
-            content_h: content_h.max(0) as u32,
-            scroll_x,
-            scroll_y,
-            dev_inner_w: clamp_to_u16(inner_w),
-            dev_inner_h: clamp_to_u16(inner_h),
-            flags: calculate_watch_flags(clip),
-            ..*entry
-        };
-        let last = sent.iter().find(|last| last.id == entry.id);
-        self.is_waking_change(0, entry, last)
-    }
-
     /// The composition of the IME for the text input with focus, drawn by the next `solve` and gone after it.
     pub fn set_preedit(&mut self, preedit: &str) {
         self.preedit.replace_range(.., preedit);
@@ -2506,7 +2386,6 @@ impl LayoutSolver {
         read_size_bounds(&self.frame.ext_words, &self.frame.elements()[index]).cut_width(w)
     }
 
-    // Pass 2 and `resize_root_watch` share it, so the entry before a solve is the size the solve gives the root
     #[inline(never)]
     fn calculate_root_width(&self, root: &UiElement, viewport_w: i64) -> Option<i32> {
         let flags = root.layout_flags;
@@ -2522,7 +2401,7 @@ impl LayoutSolver {
             return Some(w);
         }
         Some(clamp_to_px(
-            self.read_root_bounds(root).cut_width(i64::from(w)),
+            read_size_bounds(&self.frame.ext_words, root).cut_width(i64::from(w)),
         ))
     }
 
@@ -2535,26 +2414,8 @@ impl LayoutSolver {
             return Some(clamp_to_px(viewport_h));
         }
         Some(clamp_to_px(
-            self.read_root_bounds(root).cut_height(viewport_h),
+            read_size_bounds(&self.frame.ext_words, root).cut_height(viewport_h),
         ))
-    }
-
-    // `resize_root_watch` reads the root at the scale of the solver before the solve converts the frame, so on a change of
-    // scale the block of the root converts here the way the conversion of the frame converts it
-    fn read_root_bounds(&self, root: &UiElement) -> SizeBounds {
-        let scale_permille = self.scale_permille();
-        if (root.layout_flags & LAYOUT_HOST_SIZED) == 0
-            || self.frame.scale_permille() == scale_permille
-        {
-            return read_size_bounds(&self.frame.ext_words, root);
-        }
-        let logical_ext_words = self.frame.logical_ext_words();
-        let Some(block) = find_sizing_block(logical_ext_words, root.ext_idx as usize) else {
-            return NO_SIZE_BOUNDS;
-        };
-        let [width_word, height_word, _] =
-            scale_sizing_block(logical_ext_words, block, scale_permille);
-        SizeBounds::from_words(width_word, height_word)
     }
 
     // The guest reads the entry in the logical pixels it writes, with a size that fits the device box after the
@@ -5216,11 +5077,7 @@ impl SizeBounds {
         let Some(block) = find_sizing_block(ext_words, ext_idx) else {
             return NO_SIZE_BOUNDS;
         };
-        Self::from_words(ext_words[block], ext_words[block + 1])
-    }
-
-    #[inline(always)]
-    fn from_words(width_word: u32, height_word: u32) -> Self {
+        let [width_word, height_word] = [ext_words[block], ext_words[block + 1]];
         let read_most = |word: u32| match word >> 16 {
             0 => i64::MAX,
             most => i64::from(most),
@@ -5747,32 +5604,26 @@ fn read_size_bounds(ext_words: &[u32], elem: &UiElement) -> SizeBounds {
     SizeBounds::read_sizing_block(ext_words, elem.ext_idx as usize)
 }
 
-// A bound stops at `u16::MAX` device pixels like a width
-fn scale_sizing_block(ext_words: &[u32], block: usize, scale_permille: u16) -> [u32; 3] {
-    let to_bound = |px: u32| to_device_size(px, scale_permille).min(u16::MAX.into());
-    let to_bounds = |word: u32| to_bound(word >> 16) << 16 | to_bound(word & 0xFFFF);
-    let line_gap_plus_one = match ext_words[block + 2] & 0xFFFF {
-        0 => 0,
-        plus_one => to_device_px(plus_one - 1, scale_permille).min(u32::from(u16::MAX) - 1) + 1,
-    };
-    [
-        to_bounds(ext_words[block]),
-        to_bounds(ext_words[block + 1]),
-        line_gap_plus_one,
-    ]
-}
-
-// Every write reads the logical words, so a record that many elements share takes the same device words from each of them
+// Every write reads the logical words, so a record that many elements share takes the same device words from each of
+// them. A bound stops at `u16::MAX` device pixels like a width
 fn write_scaled_sizing_block(
     logical_ext_words: &[u32],
     ext_words: &mut [u32],
     ext_idx: u32,
     scale_permille: u16,
 ) {
-    if let Some(block) = find_sizing_block(logical_ext_words, ext_idx as usize) {
-        let scaled = scale_sizing_block(logical_ext_words, block, scale_permille);
-        ext_words[block..block + 3].copy_from_slice(&scaled);
-    }
+    let Some(block) = find_sizing_block(logical_ext_words, ext_idx as usize) else {
+        return;
+    };
+    let to_bound = |px: u32| to_device_size(px, scale_permille).min(u16::MAX.into());
+    let to_bounds = |word: u32| to_bound(word >> 16) << 16 | to_bound(word & 0xFFFF);
+    let line_gap_plus_one = match logical_ext_words[block + 2] & 0xFFFF {
+        0 => 0,
+        plus_one => to_device_px(plus_one - 1, scale_permille).min(u32::from(u16::MAX) - 1) + 1,
+    };
+    ext_words[block] = to_bounds(logical_ext_words[block]);
+    ext_words[block + 1] = to_bounds(logical_ext_words[block + 1]);
+    ext_words[block + 2] = line_gap_plus_one;
 }
 
 // @INVARIANT Pass 0 lets through only the modes up to `CONTAINER_WRAP_STACK`, and every one of them apart from
@@ -6340,12 +6191,6 @@ fn calculate_permille_width(inner_w: i64, permille: u16) -> i64 {
 fn calculate_masonry_column_width(inner_w: i64, gap: i64, narrowest_w: i64) -> i64 {
     let columns = ((inner_w + gap) / (narrowest_w + gap)).clamp(1, MAX_MASONRY_COLS as i64);
     ((inner_w - (columns - 1) * gap) / columns).max(narrowest_w)
-}
-
-fn calculate_viewport_size(view_rect: ClipRect) -> [i64; 2] {
-    let w = view_rect.max_x as i64 - view_rect.min_x as i64;
-    let h = view_rect.max_y as i64 - view_rect.min_y as i64;
-    [w, h].map(|size| size.clamp(0, MAX_PX.into()))
 }
 
 fn calculate_watch_flags(clip: ClipRect) -> u32 {

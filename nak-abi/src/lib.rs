@@ -1244,9 +1244,10 @@ impl SectionLayout {
 /// changes, scheduled `wake_at_us` deadlines, visibility changes, and `Environment` updates. When a View captures input,
 /// `render()` also runs on capture start/end, pointer moves, and wheel events (and outside capture, on wheel events over
 /// an element with no scroll container around it that overflows on the axis of the wheel). A change of the viewport (a
-/// window resize, a zoom, a pane divider) runs `render()` when the viewport leaves the ranges `valid_w_*` and `valid_h_*`
-/// of the last frame or the root element sets a `WATCH`. Scrolling, other resizes and pointer moves outside capture skip
-/// guest execution. Guests emit their full UI each frame and leave layout sizing to the Host.
+/// window resize, a zoom, a pane divider) runs `render()` in its frame when the viewport leaves the ranges `valid_w_*`
+/// and `valid_h_*` of the last frame. A watched element, the root included, runs `render()` after the solve that changed
+/// its box. Scrolling, other resizes and pointer moves outside capture skip guest execution. Guests emit their full UI
+/// each frame and leave layout sizing to the Host.
 ///
 /// The input region is the last `host_input_bytes` bytes of the Frame Arena, `input_base = frame_arena_offset +
 /// frame_arena_size - host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes

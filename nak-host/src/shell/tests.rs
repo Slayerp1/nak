@@ -42,7 +42,8 @@ use nak_abi::{
     HID_KEY_W, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
     LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, MOD_SHIFT, POINTER_ACTION_DOWN,
     POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
+    WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
 };
 use nak_ui::{TAB_FONT_SIZE, Theme};
 use winit::event::MouseButton;
@@ -1687,7 +1688,7 @@ fn showcase_fields_hand_every_edit_and_enter_to_the_guest_before_the_focus_moves
     assert_eq!(read_field_edit(&shell).get_selected_text(), Some("z"));
 }
 
-// Catches a guest that watches its root and renders for a resize a frame late or twice, a canvas painted at another size than
+// Catches a guest that reads its viewport and renders for a resize a frame late or twice, a canvas painted at another size than
 // the device pixels of its box, a watch that keeps running the guest once the boxes it watches stay still, and a window or tab
 // that shows the file name over the title of the manifest.
 #[test]
@@ -1744,6 +1745,39 @@ fn a_showcase_resize_reaches_the_guest_in_its_frame_and_the_canvas_takes_its_dev
     shell.apply_shell_action(NEW_TAB, 1000, 700);
     shell.write_window_title(&mut title);
     assert_eq!(title, "NAK");
+}
+
+// Catches a guest that watches its root and renders in the frame of a resize before the solve gives its root a box, twice
+// for one resize, or again while the size holds.
+#[test]
+fn a_guest_that_watches_its_root_renders_once_in_the_frame_after_a_resize() {
+    let files = GuestFiles::write("root_watch", 1);
+    let root = UiElement {
+        id: 7,
+        parent_idx: u32::MAX,
+        layout_flags: WATCH_SIZE_AND_VISIBILITY << WATCH_SHIFT,
+        ..UiElement::default()
+    };
+    fs::write(&files.paths[0], build_static_frame_image(&[root], "Root")).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.fonts = HostFonts::with_empty_system();
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    for _ in 0..3 {
+        buffers.draw(&mut shell);
+    }
+    assert!(!shell.has_redraw_request());
+
+    shell.devtools.timings.guest_fuel.instructions = 0;
+    buffers.draw_at(&mut shell, 1000, 700);
+    assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
+    assert!(shell.has_redraw_request());
+    buffers.draw_at(&mut shell, 1000, 700);
+    assert!(shell.devtools.timings.guest_fuel.instructions > 0);
+    assert!(!shell.has_redraw_request());
+    shell.devtools.timings.guest_fuel.instructions = 0;
+    buffers.draw_at(&mut shell, 1000, 700);
+    assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
 }
 
 // Catches a resize of a guest with a track that runs the guest, and a progress that keeps the width of the pane before the

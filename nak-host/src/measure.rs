@@ -36,6 +36,7 @@ const DASHBOARD_CARDS: u64 = 10_000;
 const VIEW_W: i32 = 1280;
 const NARROW_VIEW_W: i32 = 900;
 const VIEW_H: i32 = 800;
+const VIEWPORT: [u16; 2] = [VIEW_W as u16, VIEW_H as u16];
 const DASHBOARD_SCROLLED_SHARE: i32 = 2;
 const POINTERS_OUTSIDE: [[i32; 2]; 2] = [[-1, -1]; 2];
 const POINTERS_OVER_TWO_CARDS: [[i32; 2]; 2] = [[126, 100], [358, 100]];
@@ -158,8 +159,8 @@ fn load_guest(name: &str) -> NakInstance {
 
 fn build_view_context() -> FrameContext {
     FrameContext {
-        viewport_w: VIEW_W as u16,
-        viewport_h: VIEW_H as u16,
+        viewport_w: VIEWPORT[0],
+        viewport_h: VIEWPORT[1],
         ..FrameContext::default()
     }
 }
@@ -214,7 +215,9 @@ fn send_text_in_splices(
             &mut input,
         );
         instance.run_render(context, &input).unwrap();
-        solver.capture_and_validate_pass0(&instance.view()).unwrap();
+        solver
+            .capture_and_validate_pass0(&instance.view(), VIEWPORT)
+            .unwrap();
         sent += cut;
         if sent == text.len() {
             return;
@@ -226,7 +229,9 @@ fn capture_dashboard() -> CapturedDashboard {
     let mut instance = load_guest("dashboard");
     render_guest(&mut instance);
     let mut solver = LayoutSolver::new();
-    solver.capture_and_validate_pass0(&instance.view()).unwrap();
+    solver
+        .capture_and_validate_pass0(&instance.view(), VIEWPORT)
+        .unwrap();
     CapturedDashboard { instance, solver }
 }
 
@@ -792,7 +797,9 @@ fn measure_showcase_solve_at_the_top() {
     let mut instance = load_guest("showcase");
     render_guest(&mut instance);
     let mut solver = LayoutSolver::new();
-    solver.capture_and_validate_pass0(&instance.view()).unwrap();
+    solver
+        .capture_and_validate_pass0(&instance.view(), VIEWPORT)
+        .unwrap();
     measure_fresh_solve(
         "showcase Passes 1..4, 1280 px, top",
         solver,
@@ -809,7 +816,9 @@ fn measure_paste_into_a_text_area() {
     let mut instance = load_guest("showcase");
     instance.run_render(build_view_context(), &[]).unwrap();
     let mut solver = LayoutSolver::new();
-    solver.capture_and_validate_pass0(&instance.view()).unwrap();
+    solver
+        .capture_and_validate_pass0(&instance.view(), VIEWPORT)
+        .unwrap();
     let notes = solver.find_text_input(nak_ui::id("notes")).unwrap();
     let text = PASTED_LINE.repeat(notes.capacity as usize / PASTED_LINE.len());
     let bytes = text.len() as u64;
@@ -825,7 +834,9 @@ fn measure_paste_into_a_text_area() {
     });
     render_guest(&mut instance);
     measure("Pass 0 with a full text area", "byte", || {
-        solver.capture_and_validate_pass0(&instance.view()).unwrap();
+        solver
+            .capture_and_validate_pass0(&instance.view(), VIEWPORT)
+            .unwrap();
         bytes
     });
     assert_eq!(solver.get_element_text(notes.index).len(), text.len());
@@ -861,7 +872,7 @@ fn measure_dashboard_pass0() {
     let elements = solver.elements().len() as u64;
     measure("dashboard Pass 0", "element", || {
         for _ in 0..MEASURED_DASHBOARD_FRAMES {
-            solver.capture_and_validate_pass0(&arena).unwrap();
+            solver.capture_and_validate_pass0(&arena, VIEWPORT).unwrap();
         }
         MEASURED_DASHBOARD_FRAMES * elements
     });
@@ -874,11 +885,11 @@ fn measure_dashboard_pass0_and_conversion_to_1250() {
     render_guest(&mut instance);
     let arena = instance.view();
     let mut frame = CapturedFrame::default();
-    frame.capture_and_validate_pass0(&arena).unwrap();
+    frame.capture_and_validate_pass0(&arena, VIEWPORT).unwrap();
     let elements = frame.elements().len() as u64;
     measure("dashboard Pass 0 and conversion to 1250", "element", || {
         for _ in 0..MEASURED_DASHBOARD_FRAMES {
-            frame.capture_and_validate_pass0(&arena).unwrap();
+            frame.capture_and_validate_pass0(&arena, VIEWPORT).unwrap();
             frame.convert_to_scale(1250);
         }
         MEASURED_DASHBOARD_FRAMES * elements
@@ -1167,7 +1178,7 @@ fn measure_scroll_lists_pass0() {
     let name = format!("{SCROLL_LISTS} lists of {ROWS_PER_LIST} rows Pass 0");
     measure(&name, "element", || {
         for _ in 0..MEASURED_DASHBOARD_FRAMES {
-            solver.capture_and_validate_pass0(&view).unwrap();
+            solver.capture_and_validate_pass0(&view, [0, 0]).unwrap();
         }
         MEASURED_DASHBOARD_FRAMES * elements
     });

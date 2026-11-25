@@ -875,6 +875,12 @@ pub struct NakHeader {
     pub signature        : [u8; 64],
 }
 
+/// Whether a viewport size lies in the range `min..end` of `FrameContext::valid_w_min` and `valid_w_end` (or the heights),
+/// with an end of 0 for no upper bound.
+pub const fn is_in_valid_range(size: u16, min: u16, end: u16) -> bool {
+    size >= min && (end == 0 || size < end)
+}
+
 /// The words of the ext record that starts with `mask`, the mask word and one block for each component the mask names.
 // @PERF A record with paints only, the most common one, adds its two paint bits and reads no table, because rv32im has
 // no instruction for count_ones and a guest runs this for every record its search steps over. A record with a layout
@@ -1237,9 +1243,10 @@ impl SectionLayout {
 /// keys or text sent to the active View, hover changes when the last frame set `FRAME_OUTPUT_HOVER_WAKE`, watched box
 /// changes, scheduled `wake_at_us` deadlines, visibility changes, and `Environment` updates. When a View captures input,
 /// `render()` also runs on capture start/end, pointer moves, and wheel events (and outside capture, on wheel events over
-/// an element with no scroll container around it that overflows on the axis of the wheel). Window resizes, scrolling,
-/// and pointer moves outside capture skip guest execution, unless the root element sets a `WATCH` (which runs `render()`
-/// on resize). Guests emit their full UI each frame and leave layout sizing to the Host.
+/// an element with no scroll container around it that overflows on the axis of the wheel). A change of the viewport (a
+/// window resize, a zoom, a pane divider) runs `render()` when the viewport leaves the ranges `valid_w_*` and `valid_h_*`
+/// of the last frame or the root element sets a `WATCH`. Scrolling, other resizes and pointer moves outside capture skip
+/// guest execution. Guests emit their full UI each frame and leave layout sizing to the Host.
 ///
 /// The input region is the last `host_input_bytes` bytes of the Frame Arena, `input_base = frame_arena_offset +
 /// frame_arena_size - host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes
@@ -1254,8 +1261,8 @@ impl SectionLayout {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct FrameContext {
     /// Page area width in logical pixels when this frame was built, the widest box whose device pixels fit the View.
-    /// Window resizes re-run Host layout without calling `render()` unless the root element sets a `WATCH`, so layouts
-    /// computed from this field become stale on resize.
+    /// A guest reads it through `Ui::viewport_w`, which records the range, so a frame that branches on it renders again
+    /// only when the width crosses a value it was compared with.
     pub viewport_w         : u16,
     /// Like `viewport_w`, the height.
     pub viewport_h         : u16,
@@ -1314,10 +1321,17 @@ pub struct FrameContext {
     pub ext_count          : u32,
     /// Reserved for submissions to the Host, 0.
     pub sqe_offset         : u32,
-    /// Reserved, 0.
-    pub sqe_count          : u32,
-    /// Reserved, 0.
-    pub reserved_out0      : u32,
+    /// The smallest viewport width in logical px at which this frame stays valid. The frame is valid for the widths from
+    /// `valid_w_min` up to `valid_w_end`, the end left out, and both 0 mean a frame that read no width. The Host runs
+    /// `render()` before its next solve once the width leaves the range, and Pass 0 refuses a frame whose range leaves
+    /// out the width it was built at. `nak-sdk` fills the range from `Ui::viewport_w`.
+    pub valid_w_min        : u16,
+    /// The end of the range of `valid_w_min`, left out of it, or 0 for no upper bound.
+    pub valid_w_end        : u16,
+    /// Like `valid_w_min`, the heights, filled from `Ui::viewport_h`.
+    pub valid_h_min        : u16,
+    /// Like `valid_w_end`, the heights.
+    pub valid_h_end        : u16,
     /// 0 asks for no timed redraw. Any other value asks the Host to call `render()` again once `timestamp_us` has reached it.
     /// `FRAME_OUTPUT_REQUEST_REDRAW` asks for the next frame and wins when both are set. Any input event listed on
     /// `FrameContext` still runs `render()` earlier, and the time written in that frame replaces this one. A hidden View
@@ -1338,7 +1352,9 @@ pub struct FrameContext {
     /// first `MAX_TITLE_SIZE` bytes cut on a character boundary, with the characters of `is_forbidden_metadata_char` left out.
     pub title_offset       : u32,
     /// The bytes of the title. 0 drops the title of the frame, and the View shows the title of its manifest.
-    pub title_len          : u32,
+    pub title_len          : u16,
+    /// Reserved, 0, the count of the submissions at `sqe_offset`.
+    pub sqe_count          : u16,
     /// One bit for each `HID_KEY_*` scancode held while this View receives the keys, scancode `n` at bit `n % 64` of
     /// word `n / 64`.
     pub scancodes_down     : [u64; 4],
@@ -1771,13 +1787,16 @@ const _: () = {
     assert!(offset_of!(FrameContext, ext_offset) == 140);
     assert!(offset_of!(FrameContext, ext_count) == 144);
     assert!(offset_of!(FrameContext, sqe_offset) == 148);
-    assert!(offset_of!(FrameContext, sqe_count) == 152);
-    assert!(offset_of!(FrameContext, reserved_out0) == 156);
+    assert!(offset_of!(FrameContext, valid_w_min) == 152);
+    assert!(offset_of!(FrameContext, valid_w_end) == 154);
+    assert!(offset_of!(FrameContext, valid_h_min) == 156);
+    assert!(offset_of!(FrameContext, valid_h_end) == 158);
     assert!(offset_of!(FrameContext, redraw_at_us) == 160);
     assert!(offset_of!(FrameContext, wake_at_us) == 168);
     assert!(offset_of!(FrameContext, requested_focus_id) == 176);
     assert!(offset_of!(FrameContext, title_offset) == 184);
     assert!(offset_of!(FrameContext, title_len) == 188);
+    assert!(offset_of!(FrameContext, sqe_count) == 190);
     assert!(offset_of!(FrameContext, scancodes_down) == 192);
     assert!(offset_of!(FrameContext, cqe_offset) == 224);
     assert!(offset_of!(FrameContext, cqe_count) == 228);

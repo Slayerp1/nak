@@ -11,7 +11,8 @@
 //! `Ui::container` emits an element and runs its closure, making every element emitted inside the
 //! closure its child.
 //! Layout runs on the Host after `render` returns, so guests never query sizes or coordinates, and
-//! window resizes re-run Host layout without invoking guest code unless the root element sets a `WATCH`.
+//! a change of the viewport (a window resize, a zoom, a pane divider) runs guest code only when the viewport crosses a
+//! value the last frame compared it with (`Ui::viewport_w`, `Ui::viewport_h`) or the root element sets a `WATCH`.
 //! A container scrolls vertically only with `Style::scroll_y` and horizontally only with `Style::scroll_x`, the root
 //! included, and a container cuts off what reaches past its box on an axis it does not scroll (text inputs scroll on
 //! their own). `Style::stick_to_bottom` scrolls vertically and keeps the container at the bottom of its content while
@@ -127,6 +128,7 @@ pub const U32_DIGITS: usize = 10;
 const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 const ITEM_TAG_BIT: u32 = 1 << 31;
+const UNBOUNDED_END: u32 = 1 << 16;
 const BADGE_HEIGHT: u16 = 24;
 const CHECKBOX_RADIUS: u16 = 4;
 const CHECK_MARK_FONT_SIZE: u16 = 14;
@@ -218,6 +220,8 @@ pub struct Ui<S> {
     title                : WrittenText,
     component_paints     : [u32; COMPONENT_PAINTS],
     painted_theme        : &'static Theme,
+    viewport             : [u16; 2],
+    valid_ranges         : [ValidRange; 2],
 }
 
 impl<S: ElementSink> Ui<S> {
@@ -257,6 +261,11 @@ impl<S: ElementSink> Ui<S> {
             title: WrittenText { offset: 0, len: 0 },
             component_paints: [0; COMPONENT_PAINTS],
             painted_theme: theme,
+            viewport: [frame.viewport_w, frame.viewport_h],
+            valid_ranges: [ValidRange {
+                min: 0,
+                end: UNBOUNDED_END,
+            }; 2],
         }
     }
 
@@ -824,6 +833,27 @@ impl<S: ElementSink> Ui<S> {
         id != 0 && self.hover_ids.contains(&id)
     }
 
+    /// The width of the viewport in logical pixels, for a frame whose elements depend on it. Comparing it tells the Host at
+    /// which widths this frame stays valid, so a branch on it runs `render()` again only when the width crosses a value it
+    /// was compared with. A frame whose output depends on the width reads it in every frame, since a copy kept in the
+    /// `App` from an earlier frame records no range.
+    #[inline]
+    pub fn viewport_w(&mut self) -> ViewportSize<'_> {
+        ViewportSize {
+            size: self.viewport[0],
+            range: &mut self.valid_ranges[0],
+        }
+    }
+
+    /// Like `viewport_w`, the height.
+    #[inline]
+    pub fn viewport_h(&mut self) -> ViewportSize<'_> {
+        ViewportSize {
+            size: self.viewport[1],
+            range: &mut self.valid_ranges[1],
+        }
+    }
+
     /// Whether this frame called `is_hovered`. `nak_sdk` reads it when `render` returns.
     pub fn has_requested_hover_wake(&self) -> bool {
         self.hover_wake_requested
@@ -936,6 +966,12 @@ impl<S: ElementSink> Ui<S> {
     /// The guest address and the bytes of the title of this frame, or `[0, 0]`.
     pub fn requested_title(&self) -> [u32; 2] {
         [self.title.offset, self.title.len]
+    }
+
+    /// The widths and then the heights at which this frame stays valid, each `[min, end]` as `FrameContext::valid_w_min`
+    /// and `valid_w_end` take them, with an end of 0 for no upper bound. `nak_sdk` reads them when `render` returns.
+    pub fn valid_ranges(&self) -> [[u16; 2]; 2] {
+        self.valid_ranges.map(|range| [range.min, range.end as u16])
     }
 
     /// Ends the frame, marks element 0 as root when non-empty, and hands the sink back.
@@ -2396,6 +2432,42 @@ impl IntoStyle for Style<Ext> {
     }
 }
 
+/// One size of the viewport as `Ui::viewport_w` or `Ui::viewport_h` returns it. Each comparison narrows the range of sizes
+/// at which the frame stays valid, and the Host runs `render()` again once the viewport leaves that range.
+pub struct ViewportSize<'a> {
+    size: u16,
+    range: &'a mut ValidRange,
+}
+
+impl ViewportSize<'_> {
+    /// Whether the size is below `n` logical pixels.
+    #[inline]
+    pub fn below(self, n: u16) -> bool {
+        let is_below = self.size < n;
+        if is_below {
+            self.range.end = self.range.end.min(u32::from(n));
+        } else {
+            self.range.min = self.range.min.max(n);
+        }
+        is_below
+    }
+
+    /// Whether the size is `n` logical pixels or more.
+    #[inline]
+    pub fn at_least(self, n: u16) -> bool {
+        !self.below(n)
+    }
+
+    /// The size in logical pixels. The frame stays valid at this one size, so a window drag runs `render()` on every pixel.
+    /// A canvas drawn at the size of the viewport needs that.
+    #[inline]
+    pub fn every_px(self) -> u16 {
+        self.range.min = self.size;
+        self.range.end = u32::from(self.size) + 1;
+        self.size
+    }
+}
+
 /// What happened to an element since the previous `render()`, as every builder of `Ui` returns it.
 #[derive(Copy, Clone)]
 pub struct Response {
@@ -2634,6 +2706,14 @@ pub fn find_ext_idx(table: &[u32], record: &[u32]) -> u32 {
 struct WrittenText {
     offset: u32,
     len: u32,
+}
+
+/// The sizes of one axis of the viewport at which the frame stays valid, from `min` up to `end` with `end` left out, the
+/// end in `u32` so 65536 needs no special case.
+#[derive(Copy, Clone)]
+struct ValidRange {
+    min: u16,
+    end: u32,
 }
 
 /// The row, the colors and the hover record of a toggle or a checkbox in one state, `fill` for the track or the box and `mark` for the knob or the check mark.
@@ -2889,6 +2969,158 @@ mod tests {
 
     const LIST: &str = "col_0";
     const OTHER_LIST: &str = "col_1";
+
+    struct NullSink;
+
+    impl ElementSink for NullSink {
+        fn write_element(&mut self, _: UiElement) -> bool {
+            true
+        }
+
+        fn write_text(&mut self, _: &mut UiElement, _: &str) -> bool {
+            true
+        }
+
+        fn write_text_fmt(&mut self, _: &mut UiElement, _: fmt::Arguments<'_>) -> bool {
+            true
+        }
+
+        fn write_text_parts(&mut self, _: &mut UiElement, _: &[TextPart<'_>]) -> bool {
+            true
+        }
+
+        fn write_pixels(&mut self, _: &mut UiElement, _: &[u32]) -> bool {
+            true
+        }
+
+        fn ext_table(&self) -> &[u32] {
+            &[]
+        }
+
+        fn find_ext_idx(&self, _: &[u32]) -> u32 {
+            0
+        }
+
+        fn write_ext(&mut self, _: &[u32]) -> u32 {
+            0
+        }
+
+        fn mark_root(&mut self, _: u32) {}
+    }
+
+    #[rustfmt::skip]
+    struct ViewportRow {
+        name         : &'static str,
+        viewport     : [u16; 2],
+        ask          : fn(&mut Ui<NullSink>) -> bool,
+        answer       : bool,
+        valid_ranges : [[u16; 2]; 2],
+    }
+
+    // Catches an end kept in u16, a false branch of below that leaves the range open, and at_least narrowing the wrong end
+    #[test]
+    fn viewport_queries_give_the_range_the_frame_stays_valid_in() {
+        fn is_compact(ui: &mut Ui<NullSink>, was_compact: bool) -> bool {
+            let cut = if was_compact { 650 } else { 600 };
+            ui.viewport_w().below(cut)
+        }
+        let rows = [
+            ViewportRow {
+                name: "no query",
+                viewport: [700, 500],
+                ask: |_| false,
+                answer: false,
+                valid_ranges: [[0, 0], [0, 0]],
+            },
+            ViewportRow {
+                name: "below 600 at 500",
+                viewport: [500, 500],
+                ask: |ui| ui.viewport_w().below(600),
+                answer: true,
+                valid_ranges: [[0, 600], [0, 0]],
+            },
+            ViewportRow {
+                name: "below 600 at 700",
+                viewport: [700, 500],
+                ask: |ui| ui.viewport_w().below(600),
+                answer: false,
+                valid_ranges: [[600, 0], [0, 0]],
+            },
+            ViewportRow {
+                name: "below 600 and below 900 at 700",
+                viewport: [700, 500],
+                ask: |ui| ui.viewport_w().below(600) | ui.viewport_w().below(900),
+                answer: true,
+                valid_ranges: [[600, 900], [0, 0]],
+            },
+            ViewportRow {
+                name: "at least 600 at 700",
+                viewport: [700, 500],
+                ask: |ui| ui.viewport_w().at_least(600),
+                answer: true,
+                valid_ranges: [[600, 0], [0, 0]],
+            },
+            ViewportRow {
+                name: "every px at 700",
+                viewport: [700, 500],
+                ask: |ui| ui.viewport_w().every_px() == 700,
+                answer: true,
+                valid_ranges: [[700, 701], [0, 0]],
+            },
+            ViewportRow {
+                name: "every px at 65535",
+                viewport: [u16::MAX, 500],
+                ask: |ui| ui.viewport_w().every_px() == u16::MAX,
+                answer: true,
+                valid_ranges: [[u16::MAX, 0], [0, 0]],
+            },
+            ViewportRow {
+                name: "below 0",
+                viewport: [0, 0],
+                ask: |ui| ui.viewport_w().below(0),
+                answer: false,
+                valid_ranges: [[0, 0], [0, 0]],
+            },
+            ViewportRow {
+                name: "both axes",
+                viewport: [700, 500],
+                ask: |ui| ui.viewport_w().below(800) & ui.viewport_h().at_least(400),
+                answer: true,
+                valid_ranges: [[0, 800], [400, 0]],
+            },
+            ViewportRow {
+                name: "compact at 620",
+                viewport: [620, 500],
+                ask: |ui| is_compact(ui, true),
+                answer: true,
+                valid_ranges: [[0, 650], [0, 0]],
+            },
+            ViewportRow {
+                name: "wide at 650",
+                viewport: [650, 500],
+                ask: |ui| is_compact(ui, true),
+                answer: false,
+                valid_ranges: [[650, 0], [0, 0]],
+            },
+            ViewportRow {
+                name: "still wide back at 620",
+                viewport: [620, 500],
+                ask: |ui| is_compact(ui, false),
+                answer: false,
+                valid_ranges: [[600, 0], [0, 0]],
+            },
+        ];
+        for row in rows {
+            let frame = FrameContext {
+                viewport_w: row.viewport[0],
+                viewport_h: row.viewport[1],
+                ..FrameContext::default()
+            };
+            let mut ui = Ui::new(NullSink, &frame);
+            assert_eq!((row.ask)(&mut ui), row.answer, "{}", row.name);
+            assert_eq!(ui.valid_ranges(), row.valid_ranges, "{}", row.name);
+        }
+    }
 
     // Catches an item_index that reads an index out of an item of another list, a plain id, 0 or DISABLED_ID
     #[test]

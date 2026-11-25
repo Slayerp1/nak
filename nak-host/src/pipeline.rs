@@ -56,9 +56,9 @@ use nak_abi::{
     LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LEAF_IMAGE,
     LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_DESCRIPTION_SIZE,
     MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE,
-    MAX_TRAILING_TLV_SIZE, MAX_VIRTUAL_PX, MIN_ABI_VERSION, MetadataTextError, NakHeader,
-    NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
-    PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PRIM_KIND_BOX,
+    MAX_TITLE_SIZE, MAX_TRAILING_TLV_SIZE, MAX_VIRTUAL_PX, MIN_ABI_VERSION, MetadataTextError,
+    NakHeader, NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PRIM_KIND_BOX,
     PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, PRIM_KIND_SHADOW, SectionLayout,
     TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, TextSplice,
     UiElement, WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WireRequest, WireResponse,
@@ -291,7 +291,7 @@ fn render_frame(
     instance.run_render(ctx, &[]).expect("the frame renders");
     let view = instance.view();
     solver
-        .capture_and_validate_pass0(&view)
+        .capture_and_validate_pass0(&view, [ctx.viewport_w, ctx.viewport_h])
         .expect("the frame passes Pass 0");
     view.read_frame_context()
 }
@@ -925,7 +925,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         };
         row(name, &[element], 0, error)
     };
-    let titled = |name: &str, [title_offset, title_len]: [u32; 2], data, error| {
+    let titled = |name: &str, title_offset: u32, title_len: u16, data, error| {
         let ctx = FrameContext {
             element_count: 1,
             title_offset,
@@ -933,6 +933,23 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             ..FrameContext::default()
         };
         let image = image(&build_frame(ctx, &[root]), data);
+        HostileImage::new(name, image, ViewError::Layout(error))
+    };
+    let ranged = |name: &str, viewport_w: u16, [valid_w_min, valid_w_end]: [u16; 2]| {
+        let ctx = FrameContext {
+            element_count: 1,
+            viewport_w,
+            valid_w_min,
+            valid_w_end,
+            ..FrameContext::default()
+        };
+        let image = image(&build_frame(ctx, &[root]), [0; PASS0_DATA_BYTES]);
+        let error = LayoutError::ViewportOutsideValidRange {
+            axis: 0,
+            min: valid_w_min,
+            end: valid_w_end,
+            viewport: 0,
+        };
         HostileImage::new(name, image, ViewError::Layout(error))
     };
     let overlap = |name: &str, element_count: u32| {
@@ -1165,18 +1182,26 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ),
         titled(
             "title past .rodata",
-            [l.rodata_offset, l.rodata_size + 1],
+            l.rodata_offset + l.rodata_size - MAX_TITLE_SIZE as u32,
+            MAX_TITLE_SIZE as u16 + 1,
             [0; PASS0_DATA_BYTES],
             LayoutError::TitleOutOfBounds {
-                offset: l.rodata_offset,
-                len: l.rodata_size + 1,
+                offset: l.rodata_offset + l.rodata_size - MAX_TITLE_SIZE as u32,
+                len: MAX_TITLE_SIZE as u32 + 1,
             },
         ),
         titled(
             "title of invalid UTF-8",
-            [l.data_offset + 32, 4],
+            l.data_offset + 32,
+            4,
             bad_utf8,
             LayoutError::InvalidTitleUtf8,
+        ),
+        ranged("viewport range that leaves out the viewport", 0, [1, 0]),
+        ranged(
+            "viewport range around a false viewport in the arena",
+            700,
+            [600, 900],
         ),
         row(
             "elements that alias the frame tail past the text snapshot",
@@ -1593,7 +1618,7 @@ fn render_first_frame(mut instance: NakInstance) -> Result<(), ViewError> {
         .run_render(FrameContext::default(), &[])
         .map_err(ViewError::Guest)?;
     LayoutSolver::new()
-        .capture_and_validate_pass0(&instance.view())
+        .capture_and_validate_pass0(&instance.view(), [0, 0])
         .map_err(ViewError::Layout)
 }
 
@@ -2061,7 +2086,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         "the dashboard ran {instructions} instructions"
     );
     solver
-        .capture_and_validate_pass0(&instance.view())
+        .capture_and_validate_pass0(&instance.view(), [viewport.viewport_w, viewport.viewport_h])
         .expect("the frame passes Pass 0");
     let count_idx = solver
         .elements()
@@ -2194,7 +2219,9 @@ fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
         ..FrameContext::default()
     };
     instance.run_render(viewport, &[]).unwrap();
-    solver.capture_and_validate_pass0(&instance.view()).unwrap();
+    solver
+        .capture_and_validate_pass0(&instance.view(), [viewport.viewport_w, viewport.viewport_h])
+        .unwrap();
     let count_field = nak_ui::id("count");
     let typed = DASHBOARD_MAX_CARDS.to_string();
     let field = solver.find_text_input(count_field).unwrap();
@@ -2225,7 +2252,9 @@ fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
     );
     instance.run_render(edited, &input).unwrap();
     instance.run_render(viewport, &[]).unwrap();
-    solver.capture_and_validate_pass0(&instance.view()).unwrap();
+    solver
+        .capture_and_validate_pass0(&instance.view(), [viewport.viewport_w, viewport.viewport_h])
+        .unwrap();
 
     let frame = instance.view().read_frame_context();
     assert_eq!(frame.output_flags & FRAME_OUTPUT_ARENA_OVERFLOW, 0);
@@ -2996,7 +3025,7 @@ fn plain_rust_helpers_cost_at_most_five_percent_over_the_same_cards_written_inli
         let mut solver = LayoutSolver::new();
         let instructions = count_instructions(&mut instance, ctx);
         solver
-            .capture_and_validate_pass0(&instance.view())
+            .capture_and_validate_pass0(&instance.view(), [ctx.viewport_w, ctx.viewport_h])
             .expect("the frame passes Pass 0");
         (instructions, solver.elements().len())
     });

@@ -35,7 +35,7 @@ pub(super) const ENGINE: u64 = id("engine");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
 const DEVTOOLS_MIN_WIDTH: u16 = 404;
 const DEVTOOLS_MAX_WIDTH: u16 = 440;
-const DEVTOOLS_HEIGHT: u16 = 504;
+const DEVTOOLS_HEIGHT: u16 = 523;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_GAP: u16 = 6;
 const DEVTOOLS_ROW_GAP: u16 = 2;
@@ -364,6 +364,8 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
     write_engine_row(ui, view);
     write_us_row(ui, "guest", shown.guest_us);
     write_instructions_row(ui, shown.guest_fuel);
+    let [valid_w, valid_h] = view.get_solver().valid_ranges().map(format_valid_range);
+    write_row(ui, "valid for", format_args!("w {valid_w}, h {valid_h}"));
     write_us_row(ui, "pass 0", shown.pass0_us);
     write_us_row(ui, "solve", shown.solve_us);
     write_row(
@@ -750,6 +752,14 @@ fn format_layout_flags(flags: u32) -> String {
     names
 }
 
+fn format_valid_range([min, end]: [u16; 2]) -> String {
+    match [min, end] {
+        [0, 0] => "any".to_owned(),
+        [min, 0] => format!("{min}.."),
+        [min, end] => format!("{min}..{end}"),
+    }
+}
+
 fn format_hex(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -769,7 +779,9 @@ mod tests {
 
     use crate::fetch::{LoadError, LoadTimings, RemoteAddress};
     use crate::layout::NodeRect;
-    use crate::sandbox::test_support::{build_static_frame_image, counted_loop_image};
+    use crate::sandbox::test_support::{
+        build_ranged_frame_image, build_static_frame_image, counted_loop_image,
+    };
     use crate::sandbox::{
         MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak,
     };
@@ -782,7 +794,9 @@ mod tests {
     const LONG_NAME_OF_GPU: &str = "NVIDIA GeForce RTX 4090 Laptop GPU";
     const LONG_DRIVER_INFO: &str = "2026.04.17 (AMD proprietary shader compiler)";
 
-    // Catches a DevTools row at 14 px that runs into the right or the bottom padding of the panel at its least or its most width, for a guest pane, for an element of a host page, with the dropped row shown and with long GPU and driver names.
+    // Catches a DevTools row at 14 px that runs into the right or the bottom padding of the panel at its least or its most
+    // width, for a guest pane, for an element of a host page, with the dropped row shown, with long GPU and driver names
+    // and with the longest valid ranges.
     #[test]
     fn every_devtools_tab_fits_inside_the_panel_at_14_px() {
         let key = "8f".repeat(32);
@@ -818,6 +832,23 @@ mod tests {
             let guest = View::new(address, image, instance, None, 12.3, load_timings);
             assert_tabs_fit(guest);
         }
+        let root = UiElement {
+            parent_idx: u32::MAX,
+            ..UiElement::default()
+        };
+        let longest_ranges = [[u16::MAX - 1, u16::MAX]; 2];
+        let image = build_ranged_frame_image(&[root], longest_ranges);
+        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+        let address = GuestAddress::File(PathBuf::from("ranged.nak"));
+        let mut ranged = View::new(address, image, instance, None, 12.3, None);
+        let at_the_ranges = FrameContext {
+            viewport_w: u16::MAX - 1,
+            viewport_h: u16::MAX - 1,
+            ..FrameContext::default()
+        };
+        ranged.render(at_the_ranges, &mut FrameTimings::default());
+        assert_eq!(ranged.get_solver().valid_ranges(), longest_ranges);
+        assert_tabs_fit(ranged);
     }
 
     // Catches a window that shows numbers from before a pause, hides sparse frames, averages over frames of another window, loses the maximum of the instructions or of the frame, pairs that maximum with the limit of another frame, or claims a rate from one frame.

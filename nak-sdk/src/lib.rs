@@ -667,6 +667,7 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
     let wake_at_us = ui.requested_wake_at();
     let requested_focus = ui.requested_focus();
     let [title_offset, title_len] = ui.requested_title();
+    let [[valid_w_min, valid_w_end], [valid_h_min, valid_h_end]] = ui.valid_ranges();
     let sink = ui.into_sink();
     // @SAFETY ctx is the FrameContext borrowed above and that borrow ended when render returned
     unsafe {
@@ -679,7 +680,11 @@ pub unsafe fn run_frame(ctx: *mut FrameContext, render: impl FnOnce(&mut Ui, &Fr
         (*ctx).ext_count = sink.ext_len;
         (*ctx).requested_focus_id = requested_focus;
         (*ctx).title_offset = title_offset;
-        (*ctx).title_len = title_len;
+        (*ctx).title_len = title_len.min(u32::from(u16::MAX)) as u16;
+        (*ctx).valid_w_min = valid_w_min;
+        (*ctx).valid_w_end = valid_w_end;
+        (*ctx).valid_h_min = valid_h_min;
+        (*ctx).valid_h_end = valid_h_end;
     }
 }
 
@@ -887,6 +892,31 @@ mod tests {
             });
         }
         assert_eq!(ctx.redraw_at_us, EARLIEST_REDRAW_US);
+    }
+
+    // Catches ranges written to the wrong axis or never reaching the FrameContext the Host reads.
+    #[test]
+    fn a_frame_hands_the_host_the_viewport_widths_it_stays_valid_at() {
+        let mut ctx = FrameContext {
+            viewport_w: 700,
+            viewport_h: 500,
+            ..FrameContext::default()
+        };
+        // @SAFETY ctx is a live FrameContext and the frame writes no element and no text, so the
+        // sink never touches an address of the Frame Arena
+        unsafe {
+            run_frame(&mut ctx, |ui, _| {
+                ui.viewport_w().below(600);
+                ui.viewport_w().below(900);
+            });
+        }
+        let ranges = [
+            ctx.valid_w_min,
+            ctx.valid_w_end,
+            ctx.valid_h_min,
+            ctx.valid_h_end,
+        ];
+        assert_eq!(ranges, [600, 900, 0, 0]);
     }
 
     // Catches a wake time that loses to a later one or to a 0 asked in the same frame, one that lands in the redraw time,

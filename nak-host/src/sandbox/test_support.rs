@@ -272,7 +272,7 @@ pub(crate) fn build_waking_frame_image(
         (wake_at_us as u32, wake_at),
         ((wake_at_us >> 32) as u32, wake_at + 4),
     ];
-    build_storing_frame_image(elements, title, "", &stores)
+    build_storing_frame_image(elements, title, "", &stores, &[])
 }
 
 /// The guest of `build_static_frame_image` that asks for a frame each time the ids under the pointer change.
@@ -283,6 +283,7 @@ pub(crate) fn build_hovering_frame_image(elements: &[UiElement], title: &str) ->
         title,
         "",
         &[(FRAME_OUTPUT_HOVER_WAKE, output_flags)],
+        &[],
     )
 }
 
@@ -290,7 +291,74 @@ pub(crate) fn build_hovering_frame_image(elements: &[UiElement], title: &str) ->
 /// wrote for it.
 pub(crate) fn build_rescaling_frame_image(elements: &[UiElement], scale_permille: u16) -> Vec<u8> {
     let scale_at = offset_of!(FrameContext, scale_permille) as i32;
-    build_storing_frame_image(elements, "", "", &[(scale_permille.into(), scale_at)])
+    build_storing_frame_image(elements, "", "", &[(scale_permille.into(), scale_at)], &[])
+}
+
+/// The guest of `build_static_frame_image` that is valid for the viewport widths and the heights of `valid_ranges`, each
+/// `[min, end]` as the `FrameContext` holds it.
+pub(crate) fn build_ranged_frame_image(
+    elements: &[UiElement],
+    valid_ranges: [[u16; 2]; 2],
+) -> Vec<u8> {
+    let [w, h] = valid_ranges.map(|[min, end]| u32::from(min) | u32::from(end) << 16);
+    let stores = [
+        (w, offset_of!(FrameContext, valid_w_min) as i32),
+        (h, offset_of!(FrameContext, valid_h_min) as i32),
+    ];
+    build_storing_frame_image(elements, "", "", &stores, &[])
+}
+
+/// The guest of `build_static_frame_image` that writes `viewport_w` over the width the Host wrote for it, 0 over the
+/// height, and is valid for the widths of `valid_w`.
+pub(crate) fn build_false_viewport_frame_image(
+    elements: &[UiElement],
+    viewport_w: u16,
+    [min, end]: [u16; 2],
+) -> Vec<u8> {
+    let stores = [
+        (
+            u32::from(viewport_w),
+            offset_of!(FrameContext, viewport_w) as i32,
+        ),
+        (
+            u32::from(min) | u32::from(end) << 16,
+            offset_of!(FrameContext, valid_w_min) as i32,
+        ),
+    ];
+    build_storing_frame_image(elements, "", "", &stores, &[])
+}
+
+/// The guest of `build_static_frame_image` that compares each axis of its viewport with its cut and is valid for `[0, cut)`
+/// below it and for `[cut, 0)` from it on. An axis whose cut is 0 gets no range.
+pub(crate) fn build_banded_frame_image(elements: &[UiElement], cuts: [u16; 2]) -> Vec<u8> {
+    let axes = [
+        (
+            offset_of!(FrameContext, viewport_w),
+            offset_of!(FrameContext, valid_w_min),
+            offset_of!(FrameContext, valid_w_end),
+        ),
+        (
+            offset_of!(FrameContext, viewport_h),
+            offset_of!(FrameContext, valid_h_min),
+            offset_of!(FrameContext, valid_h_end),
+        ),
+    ];
+    let compares: Vec<u32> = (cuts.into_iter().zip(axes))
+        .filter(|&(cut, _)| cut != 0)
+        .flat_map(|(cut, (viewport, min, end))| {
+            let [upper, lower] = li(T3, cut.into());
+            [
+                i(LHU, T2, A0, viewport as i32),
+                upper,
+                lower,
+                b(BGEU, T2, T3, 8),
+                s(SH, A0, T3, end as i32),
+                b(BLTU, T2, T3, 8),
+                s(SH, A0, T3, min as i32),
+            ]
+        })
+        .collect();
+    build_storing_frame_image(elements, "", "", &[], &compares)
 }
 
 /// The guest of `build_static_frame_image` whose text inputs hold `field_text`, at most 12 bytes.
@@ -299,7 +367,7 @@ pub(crate) fn build_filled_field_image(
     title: &str,
     field_text: &str,
 ) -> Vec<u8> {
-    build_storing_frame_image(elements, title, field_text, &[])
+    build_storing_frame_image(elements, title, field_text, &[], &[])
 }
 
 pub(super) fn run_program(code: &[u32], fuel: u32) -> GuestRun {
@@ -439,6 +507,7 @@ fn build_storing_frame_image(
     title: &str,
     field_text: &str,
     stores: &[(u32, i32)],
+    code_before_return: &[u32],
 ) -> Vec<u8> {
     let field_len = (field_text.len() as u32).to_le_bytes();
     let field = [&field_len[..], field_text.as_bytes()].concat();
@@ -468,7 +537,7 @@ fn build_storing_frame_image(
             .chain([s(SW, A0, T2, title_offset)])
             .chain(li(T2, title.len() as u32))
             .chain([
-                s(SW, A0, T2, title_len),
+                s(SH, A0, T2, title_len),
                 i(ADDI, T2, ZERO, elements.len() as i32),
                 s(SW, A0, T2, element_count),
             ])
@@ -476,6 +545,7 @@ fn build_storing_frame_image(
                 let [upper, lower] = li(T2, value);
                 [upper, lower, s(SW, A0, T2, offset)]
             }))
+            .chain(code_before_return.iter().copied())
             .chain([ret()])
             .collect::<Vec<u32>>()
     };

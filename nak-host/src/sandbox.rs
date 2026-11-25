@@ -2400,7 +2400,9 @@ mod tests {
             "the inputs pass, the Host's layout replaces the section fields, and every output and reserved field reaches the guest as 0"
         );
         let mut solver = LayoutSolver::new();
-        solver.capture_and_validate_pass0(&arena).unwrap();
+        solver
+            .capture_and_validate_pass0(&arena, [stale.viewport_w, stale.viewport_h])
+            .unwrap();
         assert_eq!(solver.elements()[0], templates[0]);
         assert_eq!(
             solver.elements()[1],

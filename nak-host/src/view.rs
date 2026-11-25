@@ -625,6 +625,16 @@ impl View {
         self.accepts_guest_input() && self.has_unsent_watch
     }
 
+    /// Whether a shown View runs a guest whose frame is valid for viewport sizes that leave out the size `viewport` gives,
+    /// so the guest renders before the next solve. A hidden View waits until it is shown, and `viewport` runs only for a
+    /// frame that asked for a range.
+    pub fn is_outside_valid_range(&self, viewport: impl FnOnce() -> [u16; 2]) -> bool {
+        !self.is_hidden
+            && self.accepts_guest_input()
+            && self.solver.valid_ranges() != [[0; 2]; 2]
+            && !self.solver.is_viewport_valid(viewport())
+    }
+
     /// Runs before the solve, so a guest that watches its root renders for a resize in the frame of the resize.
     pub fn resize_root_watch(&mut self, view_rect: ClipRect) {
         if !self.watches.is_empty() {
@@ -2125,17 +2135,19 @@ impl RenderJob {
         if self.result.is_ok() {
             let pass0_started = Instant::now();
             let arena = self.instance.view();
+            // The viewport and the scale come from the context the Host keeps. The copy in the Frame Arena is the guest's,
+            // so a viewport read there would pass a range that leaves out the real one, and a scale read there would send
+            // the conversion of every frame to the main thread
+            let viewport = [self.context.viewport_w, self.context.viewport_h];
             self.pass0 = if self.is_hidden {
-                capture_hidden_output(&arena, &mut self.hidden_title)
+                capture_hidden_output(&arena, viewport, &mut self.hidden_title)
                     .map(|wake_at_us| self.wake_at_us = wake_at_us)
             } else {
                 // @PERF The conversion to device pixels runs here on the worker, as one pass after Pass 0 and out of its
                 // visitor. Inside the visitor Pass 0 of the 10,000 card dashboard went from 2.25 to 7.95 ns per element,
                 // and on the main thread the pass would add 17 % to each solve of a new frame
-                // The scale comes from the context the Host keeps. The copy in the Frame Arena is the guest's, and a scale
-                // read there would send the conversion of every frame to the main thread
                 let scale_permille = self.context.scale_permille;
-                (self.frame.capture_and_validate_pass0(&arena))
+                (self.frame.capture_and_validate_pass0(&arena, viewport))
                     .map(|()| self.frame.convert_to_scale(scale_permille))
             };
             self.pass0_us = calculate_elapsed_us(pass0_started);

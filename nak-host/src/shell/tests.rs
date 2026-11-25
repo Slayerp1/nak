@@ -19,10 +19,10 @@ use crate::measure::measure;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::test_support::{
-    TEST_KEY, build_field_steps_image, build_filled_field_image, build_hovering_frame_image,
-    build_panic_image, build_static_frame_image, build_timed_redraw_image,
-    build_waking_frame_image, counted_loop_image, counted_output_loop_image, signed_image,
-    test_header,
+    TEST_KEY, build_banded_frame_image, build_field_steps_image, build_filled_field_image,
+    build_hovering_frame_image, build_panic_image, build_static_frame_image,
+    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
+    counted_output_loop_image, signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, rescale_device_px, to_logical_size};
@@ -123,6 +123,8 @@ const DASHBOARD_LIVE_TOGGLE: u64 = id("live");
 const DASHBOARD_MEASURED_FRAMES: u64 = 20;
 const DASHBOARD_NOTCHES_PER_WAY: u64 = 10;
 const DASHBOARD_NOTCH_PX: i32 = 120;
+const BANDED_CUTS: [u16; 2] = [900, 600];
+const BANDED_WINDOW: [u32; 2] = [1000, 800];
 
 // Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with no tab or keeps the window open.
 #[test]
@@ -1764,6 +1766,96 @@ fn a_showcase_resize_moves_the_fluid_card_with_no_guest_code() {
     buffers.draw_at(&mut shell, 700, 700);
     assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
     assert!(find_progress(&shell).is_some_and(|narrow| narrow < wide));
+}
+
+// Catches a resize inside the ranges of the frame that runs the guest, a crossing of a cut on either axis that renders a
+// frame late, keeps the old frame on screen or keeps the guest running, and a zoom across a cut that leaves the guest asleep.
+#[test]
+fn a_guest_renders_for_a_resize_only_in_the_frame_its_viewport_leaves_the_ranges_of_its_frame() {
+    let files = GuestFiles::write("valid_ranges", 1);
+    let mut shell = open_banded_guest(&files, BANDED_CUTS);
+    let mut buffers = FrameBuffers::new();
+    let mut draw_and_detect_render = |shell: &mut Shell, [window_w, window_h]: [u32; 2]| {
+        shell.devtools.timings.guest_fuel.instructions = 0;
+        buffers.draw_at(shell, window_w, window_h);
+        shell.devtools.timings.guest_fuel.instructions > 0
+    };
+    let read_ranges = |shell: &Shell| shell.get_view(0).get_solver().valid_ranges();
+    draw_and_detect_render(&mut shell, BANDED_WINDOW);
+    assert_eq!(read_ranges(&shell), [[900, 0], [600, 0]]);
+
+    assert!(!draw_and_detect_render(&mut shell, [950, 800]));
+    for (window, ranges) in [
+        ([800, 800], [[0, 900], [600, 0]]),
+        ([800, 500], [[0, 900], [0, 600]]),
+        (BANDED_WINDOW, [[900, 0], [600, 0]]),
+    ] {
+        assert!(draw_and_detect_render(&mut shell, window), "{window:?}");
+        assert_eq!(read_ranges(&shell), ranges, "{window:?}");
+        assert!(!shell.get_view(0).has_unsolved_frame(), "{window:?}");
+        assert!(!shell.has_redraw_request(), "{window:?}");
+        assert!(!draw_and_detect_render(&mut shell, window), "{window:?}");
+    }
+
+    shell.get_view_mut(0).set_scale(1250);
+    assert!(draw_and_detect_render(&mut shell, BANDED_WINDOW));
+    assert_eq!(read_ranges(&shell), [[0, 900], [600, 0]]);
+    assert!(!draw_and_detect_render(&mut shell, BANDED_WINDOW));
+}
+
+// Catches a divider that runs the guest of a pane whose width stays inside the range of its frame, and one that leaves the
+// pane it narrows past its cut on its old frame.
+#[test]
+fn a_divider_moved_across_the_cut_of_one_pane_renders_that_pane_alone() {
+    let files = GuestFiles::write("valid_ranges_panes", 2);
+    for path in &files.paths {
+        fs::write(path, build_banded_frame_image(&[build_root()], [600, 0])).unwrap();
+    }
+    let mut shell = open_two_guests(&files);
+    let mut buffers = FrameBuffers::new();
+    for _ in 0..3 {
+        buffers.draw(&mut shell);
+    }
+    let read_sent_widths = |shell: &Shell| {
+        [0, 1].map(|index| shell.get_view(index).read_guest_frame_context().viewport_w)
+    };
+    let [left, right] = read_sent_widths(&shell);
+    assert!(left >= 600 && right >= 600, "{left} {right}");
+
+    let body = shell.body_rect;
+    let cut = [body.min_x + 500, body.min_y + 100];
+    assert!(shell.get_tab_mut().move_divider(0, body, cut, 1000));
+    buffers.draw(&mut shell);
+    let [narrowed, widened] = read_sent_widths(&shell);
+    assert!(narrowed < 600, "{narrowed}");
+    assert_eq!(widened, right);
+    let ranges = [0, 1].map(|index| shell.get_view(index).get_solver().valid_ranges()[0]);
+    assert_eq!(ranges, [[0, 600], [600, 0]]);
+}
+
+// Catches a frame built before a resize that runs the guest again before it is solved, and a wake checked only where a
+// frame renders, which asks for no next frame and keeps the stale frame on screen until the next input.
+#[test]
+fn an_opening_frame_built_before_a_resize_is_drawn_once_and_the_next_frame_renders_at_the_new_size()
+{
+    let files = GuestFiles::write("valid_ranges_opening", 1);
+    let mut shell = open_banded_guest(&files, BANDED_CUTS);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw_at(&mut shell, 800, 800);
+    let ranges = shell.get_view(0).get_solver().valid_ranges();
+    assert_eq!(ranges, [[900, 0], [600, 0]]);
+    assert!(shell.has_redraw_request());
+    shell.set_window_hidden(true);
+    assert!(!shell.has_redraw_request());
+    shell.set_window_hidden(false);
+    assert!(shell.has_redraw_request());
+
+    shell.devtools.timings.guest_fuel.instructions = 0;
+    buffers.draw_at(&mut shell, 800, 800);
+    assert!(shell.devtools.timings.guest_fuel.instructions > 0);
+    let ranges = shell.get_view(0).get_solver().valid_ranges();
+    assert_eq!(ranges, [[0, 900], [600, 0]]);
+    assert!(!shell.has_redraw_request());
 }
 
 // Catches a scroll container of the showcase that loses its id or its scroll on its axis, a card that grows past its `max_h`
@@ -7137,6 +7229,26 @@ fn open_workspace_guest(files: &GuestFiles, name: &str) -> Shell {
     shell.fonts = HostFonts::with_empty_system();
     shell.render_opening_frame(1280, 800);
     shell
+}
+
+fn open_banded_guest(files: &GuestFiles, cuts: [u16; 2]) -> Shell {
+    fs::write(
+        &files.paths[0],
+        build_banded_frame_image(&[build_root()], cuts),
+    )
+    .unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    shell.fonts = HostFonts::with_empty_system();
+    let [window_w, window_h] = BANDED_WINDOW;
+    shell.render_opening_frame(window_w, window_h);
+    shell
+}
+
+fn build_root() -> UiElement {
+    UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    }
 }
 
 fn build_picture_page_image() -> Vec<u8> {

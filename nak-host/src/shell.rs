@@ -1740,6 +1740,12 @@ impl Shell {
             || view.has_unsent_events()
             || view.has_unsent_watch()
             || view.needs_shown_frame()
+            || view.is_outside_valid_range(|| {
+                calculate_logical_viewport(
+                    self.calculate_view_rects()[index],
+                    view.scale_permille(),
+                )
+            })
     }
 
     fn collect_redraw_times(&self) -> impl Iterator<Item = u64> + '_ {
@@ -3752,8 +3758,7 @@ impl Shell {
                 px.clamp(i16::MIN.into(), i16::MAX.into()) as i16
             })
         });
-        let [viewport_w, viewport_h] = [view_rect.get_width(), view_rect.get_height()]
-            .map(|size| to_logical_size(size.into(), scale_permille).min(u16::MAX.into()) as u16);
+        let [viewport_w, viewport_h] = calculate_logical_viewport(view_rect, scale_permille);
         FrameContext {
             viewport_w,
             viewport_h,
@@ -4050,6 +4055,11 @@ fn build_whole_selection(element_count: usize) -> Option<TextSelection> {
 
 fn is_bar_always_shown(view: &View, always_shows_address_bar: bool) -> bool {
     always_shows_address_bar || view.is_home_page()
+}
+
+fn calculate_logical_viewport(view_rect: ClipRect, scale_permille: u16) -> [u16; 2] {
+    [view_rect.get_width(), view_rect.get_height()]
+        .map(|size| to_logical_size(size.into(), scale_permille).min(u16::MAX.into()) as u16)
 }
 
 fn calculate_body_rect(window_w: u32, window_h: u32, scale_permille: u16) -> ClipRect {

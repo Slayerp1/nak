@@ -18,9 +18,9 @@ use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPo
 use crate::pages::HostPage;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::sandbox::test_support::{
-    TEST_KEY, build_overlapping_frame_image, build_panic_image, build_rescaling_frame_image,
-    build_static_frame_image, build_timed_redraw_image, build_waking_frame_image,
-    counted_loop_image, counted_output_loop_image,
+    TEST_KEY, build_false_viewport_frame_image, build_overlapping_frame_image, build_panic_image,
+    build_rescaling_frame_image, build_static_frame_image, build_timed_redraw_image,
+    build_waking_frame_image, counted_loop_image, counted_output_loop_image,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{Scrollbar, VERTICAL};
@@ -1120,6 +1120,40 @@ fn a_hidden_frame_applies_only_the_title_and_the_timer_of_the_guest() {
         assert!(view.calculate_hidden_wake_us().is_none());
         assert_eq!(view.focused_id(), 0);
     }
+}
+
+// Catches a frame on screen or a hidden frame whose ranges are checked against the viewport the guest wrote into the arena,
+// which lets a frame valid only at a false width pass and render again on every frame.
+#[test]
+fn a_frame_valid_only_at_a_false_viewport_fails_on_screen_and_hidden() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let image = build_false_viewport_frame_image(&[root], 700, [600, 900]);
+    let context = FrameContext {
+        viewport_w: 1000,
+        viewport_h: 500,
+        ..FrameContext::default()
+    };
+    let expected = ViewError::Layout(LayoutError::ViewportOutsideValidRange {
+        axis: 0,
+        min: 600,
+        end: 900,
+        viewport: 1000,
+    });
+    let mut shown = open_image(image.clone());
+    shown.render(context, &mut FrameTimings::default());
+    assert!(matches!(&shown.state, ViewState::Failed(error) if *error == expected));
+
+    let mut hidden = open_image(build_static_frame_image(&[root], ""));
+    hidden.render(context, &mut FrameTimings::default());
+    hidden.set_hidden(true);
+    hidden.replace_guest_instance(&image);
+    let mut job = hidden.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
+    job.run();
+    hidden.adopt_hidden_render(job, HIDDEN_RUN_US);
+    assert!(matches!(&hidden.state, ViewState::Failed(error) if *error == expected));
 }
 
 // Catches a timer that counts as an animation, a wake asked for at once that runs unpaced, one a View on screen never wakes

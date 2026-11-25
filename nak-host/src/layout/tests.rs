@@ -343,9 +343,10 @@ impl LayoutSolver {
     pub(crate) fn capture_and_validate_pass0(
         &mut self,
         arena: &GuestArena,
+        viewport: [u16; 2],
     ) -> Result<(), LayoutError> {
         let mut frame = mem::take(&mut self.frame);
-        let result = frame.capture_and_validate_pass0(arena);
+        let result = frame.capture_and_validate_pass0(arena, viewport);
         self.swap_frame(&mut frame);
         result
     }
@@ -365,7 +366,8 @@ pub(crate) struct TestArena {
     header            : NakHeader,
     pub(crate) layout : SectionLayout,
     ext               : [u32; 2],
-    title             : [u32; 2],
+    title_offset      : u32,
+    title_len         : u16,
 }
 
 impl TestArena {
@@ -380,7 +382,8 @@ impl TestArena {
             header,
             layout,
             ext: [0, 0],
-            title: [0, 0],
+            title_offset: 0,
+            title_len: 0,
         }
     }
 
@@ -394,14 +397,13 @@ impl TestArena {
 
     fn write_frame_header(&mut self, element_count: u32, frame_bytes_used: u32) {
         let [ext_offset, ext_count] = self.ext;
-        let [title_offset, title_len] = self.title;
         let ctx = FrameContext {
             element_count,
             frame_bytes_used,
             ext_offset,
             ext_count,
-            title_offset,
-            title_len,
+            title_offset: self.title_offset,
+            title_len: self.title_len,
             ..Default::default()
         };
         let start = self.layout.frame_arena_offset as usize;
@@ -419,7 +421,7 @@ impl TestArena {
         let start = (self.layout.frame_arena_offset + FRAME_ELEMENTS_OFFSET) as usize;
         let bytes: &[u8] = bytemuck::cast_slice(elements);
         self.as_bytes_mut()[start..start + bytes.len()].copy_from_slice(bytes);
-        solver.capture_and_validate_pass0(&self.view())
+        solver.capture_and_validate_pass0(&self.view(), [0, 0])
     }
 
     fn write_words(&mut self, offset: u32, words: &[u32]) {
@@ -470,7 +472,7 @@ fn measure_pixels_pass0(width: u32, height: u32) {
     let name = format!("Pass 0 of one {width}x{height} pixels element");
     measure(&name, "byte", || {
         for _ in 0..MEASURED_FRAMES {
-            solver.capture_and_validate_pass0(&view).unwrap();
+            solver.capture_and_validate_pass0(&view, [0, 0]).unwrap();
         }
         MEASURED_FRAMES * u64::from(bytes)
     });
@@ -1083,16 +1085,16 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
             offset_of!(FrameContext, output_flags),
             &FRAME_OUTPUT_HOLD.to_le_bytes(),
         ),
-        (offset_of!(FrameContext, sqe_count), &1u32.to_le_bytes()),
-        (offset_of!(FrameContext, reserved_out0), &1u32.to_le_bytes()),
+        (offset_of!(FrameContext, sqe_offset), &1u32.to_le_bytes()),
+        (offset_of!(FrameContext, sqe_count), &1u16.to_le_bytes()),
     ];
     let mut title = String::new();
     for (offset, value) in reserved {
         arena.capture(&mut solver, &[root], 0).unwrap();
         arena.as_bytes_mut()[context + offset..context + offset + value.len()]
             .copy_from_slice(value);
-        let hidden = capture_hidden_output(&arena.view(), &mut title);
-        let refused = solver.capture_and_validate_pass0(&arena.view());
+        let hidden = capture_hidden_output(&arena.view(), [0, 0], &mut title);
+        let refused = solver.capture_and_validate_pass0(&arena.view(), [0, 0]);
         assert_eq!(
             [refused, hidden.map(|_| ())],
             [
@@ -1105,8 +1107,14 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
     let wake_at = context + offset_of!(FrameContext, wake_at_us);
     arena.capture(&mut solver, &[root], 0).unwrap();
     arena.as_bytes_mut()[wake_at..wake_at + 8].copy_from_slice(&7u64.to_le_bytes());
-    assert_eq!(capture_hidden_output(&arena.view(), &mut title), Ok(7));
-    assert_eq!(solver.capture_and_validate_pass0(&arena.view()), Ok(()));
+    assert_eq!(
+        capture_hidden_output(&arena.view(), [0, 0], &mut title),
+        Ok(7)
+    );
+    assert_eq!(
+        solver.capture_and_validate_pass0(&arena.view(), [0, 0]),
+        Ok(())
+    );
     assert_eq!(solver.get_wake_at_us(), 7);
 
     let arena_end = layout.frame_arena_offset + layout.frame_arena_size;
@@ -1123,15 +1131,90 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
         Err(LayoutError::TextSliceOutOfBounds { .. })
     ));
     solver
-        .capture_and_validate_pass0(&arena.view().with_host_input_bytes(8))
+        .capture_and_validate_pass0(&arena.view().with_host_input_bytes(8), [0, 0])
         .unwrap();
     assert_eq!(solver.get_element_text(0), "from env");
     let crowded = layout.frame_arena_size - FRAME_ELEMENTS_OFFSET - 56;
-    let overlap = solver.capture_and_validate_pass0(&arena.view().with_host_input_bytes(crowded));
+    let overlap =
+        solver.capture_and_validate_pass0(&arena.view().with_host_input_bytes(crowded), [0, 0]);
     assert!(matches!(
         overlap,
         Err(LayoutError::FrameArenaOverlap { .. })
     ));
+}
+
+// Catches a range checked against a viewport the guest wrote into the arena, an end compared as included, an empty or
+// inverted range that either path lets through, a check that skips one axis, and an encoding of an end of 0 that refuses the
+// whole range or the last size.
+#[test]
+fn pass0_and_a_hidden_frame_refuse_a_range_that_leaves_out_the_viewport_they_were_built_at() {
+    let mut arena = TestArena::new();
+    let context = arena.layout.frame_arena_offset as usize;
+    let mut solver = LayoutSolver::new();
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..Default::default()
+    };
+    let mut title = String::new();
+    let mut check = |ranges: [[u16; 2]; 2], viewport: [u16; 2], arena_viewport: [u16; 2]| {
+        arena.capture(&mut solver, &[root], 0).unwrap();
+        let fields = [
+            (offset_of!(FrameContext, viewport_w), arena_viewport[0]),
+            (offset_of!(FrameContext, viewport_h), arena_viewport[1]),
+            (offset_of!(FrameContext, valid_w_min), ranges[0][0]),
+            (offset_of!(FrameContext, valid_w_end), ranges[0][1]),
+            (offset_of!(FrameContext, valid_h_min), ranges[1][0]),
+            (offset_of!(FrameContext, valid_h_end), ranges[1][1]),
+        ];
+        for (offset, value) in fields {
+            let at = context + offset;
+            arena.as_bytes_mut()[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        let hidden = capture_hidden_output(&arena.view(), viewport, &mut title).map(|_| ());
+        let shown = solver.capture_and_validate_pass0(&arena.view(), viewport);
+        assert_eq!(hidden, shown, "{ranges:?} at {viewport:?}");
+        if shown.is_ok() {
+            assert_eq!(solver.valid_ranges(), ranges);
+        }
+        shown
+    };
+    let any = [0, 0];
+    let refused = [
+        [[1100, 0], any],
+        [[600, 1000], any],
+        [[900, 600], any],
+        [any, [600, 0]],
+        [any, [0, 500]],
+        [any, [500, 400]],
+    ];
+    for ranges in refused {
+        assert!(
+            check(ranges, [1000, 500], [1000, 500]).is_err(),
+            "{ranges:?}"
+        );
+    }
+    let accepted = [
+        ([any, any], [0, 0]),
+        ([[700, 701], [500, 501]], [700, 500]),
+        ([[u16::MAX, 0], [u16::MAX, 0]], [u16::MAX, u16::MAX]),
+    ];
+    for (ranges, viewport) in accepted {
+        assert_eq!(check(ranges, viewport, viewport), Ok(()), "{ranges:?}");
+    }
+    assert_eq!(
+        check([[600, 900], any], [1000, 500], [700, 500]),
+        Err(LayoutError::ViewportOutsideValidRange {
+            axis: 0,
+            min: 600,
+            end: 900,
+            viewport: 1000,
+        })
+    );
+    let height = check([any, [600, 0]], [1000, 500], [1000, 500]).unwrap_err();
+    assert_eq!(
+        height.to_string(),
+        "the frame is valid for viewport heights 600..65536 and was built at 500"
+    );
 }
 
 // Catches Pass 0 rejecting a picture, a text, a text input, an ext record, a record with only bounds, only lengths or only a
@@ -1416,7 +1499,9 @@ fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_e
         let start = arena.layout.frame_arena_offset as usize
             + core::mem::offset_of!(FrameContext, requested_focus_id);
         arena.as_bytes_mut()[start..start + 8].copy_from_slice(&id.to_le_bytes());
-        solver.capture_and_validate_pass0(&arena.view()).unwrap();
+        solver
+            .capture_and_validate_pass0(&arena.view(), [0, 0])
+            .unwrap();
         solver.get_requested_focus()
     };
     let kept = [3, 7].map(|id| request_focus(&mut arena, &mut solver, id));
@@ -1796,7 +1881,8 @@ fn pass0_cuts_a_long_title_on_a_character_and_leaves_out_what_a_title_never_hold
     for (name, bytes, title) in accepted {
         let start = rodata as usize;
         arena.as_bytes_mut()[start..start + bytes.len()].copy_from_slice(bytes);
-        arena.title = [rodata, bytes.len() as u32];
+        arena.title_offset = rodata;
+        arena.title_len = bytes.len() as u16;
         assert_eq!(arena.capture(&mut solver, &root, 0), Ok(()), "{name}");
         assert_eq!(solver.get_title(), title, "{name}");
     }
@@ -1804,7 +1890,8 @@ fn pass0_cuts_a_long_title_on_a_character_and_leaves_out_what_a_title_never_hold
     for bytes in refused {
         let start = rodata as usize;
         arena.as_bytes_mut()[start..start + bytes.len()].copy_from_slice(bytes);
-        arena.title = [rodata, bytes.len() as u32];
+        arena.title_offset = rodata;
+        arena.title_len = bytes.len() as u16;
         let result = arena.capture(&mut solver, &root, 0);
         assert_eq!(result, Err(LayoutError::InvalidTitleUtf8), "{bytes:?}");
         assert_eq!(solver.get_title(), "", "{bytes:?}");
@@ -7889,7 +7976,7 @@ fn measure_layout_pass0_on_ten_thousand_cards() {
     let view = arena.view();
     measure("layout Pass 0, 10,000 cards", "element", || {
         for _ in 0..MEASURED_FRAMES {
-            solver.capture_and_validate_pass0(&view).unwrap();
+            solver.capture_and_validate_pass0(&view, [0, 0]).unwrap();
         }
         MEASURED_FRAMES * elements.len() as u64
     });

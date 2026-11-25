@@ -567,12 +567,13 @@ unsafe fn queue_button_changes(previous: u32, current: u32) {
 }
 
 fn write_page(ui: &mut Ui, frame: &Frame, game: &Game) {
-    let hud = if calculate_picture_width(frame, &FULL_HUD) >= FULL_HUD_MIN_WIDTH {
+    let viewport = [ui.viewport_w().every_px(), ui.viewport_h().every_px()];
+    let hud = if calculate_picture_width(viewport, &FULL_HUD) >= FULL_HUD_MIN_WIDTH {
         &FULL_HUD
     } else {
         &COMPACT_HUD
     };
-    let picture_w = calculate_picture_width(frame, hud);
+    let picture_w = calculate_picture_width(viewport, hud);
     let picture_h = picture_w * u32::from(SCREEN_HEIGHT) / u32::from(SCREEN_WIDTH);
     let [picture_w, picture_h] = [picture_w, picture_h].map(|size| size as u16);
     let page = Style::new()
@@ -596,9 +597,9 @@ fn write_page(ui: &mut Ui, frame: &Frame, game: &Game) {
     });
 }
 
-fn calculate_picture_width(frame: &Frame, hud: &HudForm) -> u32 {
-    let picture_h = u32::from(frame.viewport_h.saturating_sub(hud.height + HUD_GAP));
-    u32::from(frame.viewport_w)
+fn calculate_picture_width([viewport_w, viewport_h]: [u16; 2], hud: &HudForm) -> u32 {
+    let picture_h = u32::from(viewport_h.saturating_sub(hud.height + HUD_GAP));
+    u32::from(viewport_w)
         .min(picture_h * u32::from(SCREEN_WIDTH) / u32::from(SCREEN_HEIGHT))
         .max(MIN_PICTURE_WIDTH)
 }

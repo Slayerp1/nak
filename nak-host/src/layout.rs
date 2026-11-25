@@ -45,7 +45,7 @@ use nak_abi::{
     PRIM_KIND_GLYPH_GRAY, PRIM_KIND_PIXELS, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH,
     ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SCROLL,
     WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
-    is_forbidden_metadata_char, max_watch_entries,
+    is_forbidden_metadata_char, is_in_valid_range, max_watch_entries,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
 use scroll::OpenScroll;
@@ -384,6 +384,12 @@ pub enum LayoutError {
         ext_count: u32,
     },
     InvalidFrameOutput,
+    ViewportOutsideValidRange {
+        axis: usize,
+        min: u16,
+        end: u16,
+        viewport: u16,
+    },
     TitleOutOfBounds {
         offset: u32,
         len: u32,
@@ -485,6 +491,19 @@ impl fmt::Display for LayoutError {
                 "the ext table of {ext_count} words at {ext_offset:#010x} is unaligned, too long or outside the readable memory of the guest"
             ),
             Self::InvalidFrameOutput => write!(f, "the frame sets a reserved output bit or field"),
+            Self::ViewportOutsideValidRange {
+                axis,
+                min,
+                end,
+                viewport,
+            } => {
+                let sizes = if axis == 0 { "widths" } else { "heights" };
+                let end = if end == 0 { 1 << 16 } else { u32::from(end) };
+                write!(
+                    f,
+                    "the frame is valid for viewport {sizes} {min}..{end} and was built at {viewport}"
+                )
+            }
             Self::TitleOutOfBounds { offset, len } => write!(
                 f,
                 "the title of {len} bytes at {offset:#010x} is too long or lies outside the readable memory of the guest"
@@ -751,6 +770,7 @@ pub struct CapturedFrame {
     title              : String,
     frame_bytes_used   : u32,
     output_flags       : u32,
+    valid_ranges       : [[u16; 2]; 2],
     redraw_at_us       : u64,
     wake_at_us         : u64,
     requested_focus    : u64,
@@ -851,9 +871,14 @@ impl CapturedFrame {
     }
 
     /// Pass 0. Snapshots the frame, validates the DAG order, the axis flags, every slice, every ext record and the ids of the watched elements, and copies the UTF-8 text, the RGBA pixels, the ext table and the title into Host memory.
-    pub fn capture_and_validate_pass0(&mut self, arena: &GuestArena) -> Result<(), LayoutError> {
+    /// `viewport` is the width and the height the Host built the frame at, from the `FrameContext` the Host kept.
+    pub fn capture_and_validate_pass0(
+        &mut self,
+        arena: &GuestArena,
+        viewport: [u16; 2],
+    ) -> Result<(), LayoutError> {
         let mut text_bytes = mem::take(&mut self.text_scratch).into_bytes();
-        let result = self.validate_pass0(arena, &mut text_bytes);
+        let result = self.validate_pass0(arena, viewport, &mut text_bytes);
         if result.is_err() {
             cold_path();
             // @INVARIANT A text input names its element by index, so a failed frame keeps no record and a swap moves the records together with their elements
@@ -884,6 +909,7 @@ impl CapturedFrame {
         self.title.clear();
         self.frame_bytes_used = 0;
         self.output_flags = 0;
+        self.valid_ranges = [[0; 2]; 2];
         self.redraw_at_us = 0;
         self.wake_at_us = 0;
         self.requested_focus = 0;
@@ -898,6 +924,7 @@ impl CapturedFrame {
     fn validate_pass0(
         &mut self,
         arena: &GuestArena,
+        viewport: [u16; 2],
         text_bytes: &mut Vec<u8>,
     ) -> Result<(), LayoutError> {
         // @INVARIANT Pass 0 writes the elements as the guest wrote them, so the frame is at the default scale until a conversion
@@ -914,11 +941,12 @@ impl CapturedFrame {
         self.holds_cq_lengths = false;
         self.awaits_cq_nodes = false;
         let ctx = arena.read_frame_context();
-        check_frame_output(&ctx)?;
+        check_frame_output(&ctx, viewport)?;
         let frame_bytes_used = ctx.frame_bytes_used;
         self.frame_bytes_used = frame_bytes_used;
         let readable_tail = arena.calculate_readable_tail(frame_bytes_used);
         self.output_flags = ctx.output_flags;
+        self.valid_ranges = read_valid_ranges(&ctx);
         self.redraw_at_us = ctx.redraw_at_us;
         self.wake_at_us = ctx.wake_at_us;
 
@@ -1210,12 +1238,16 @@ impl CapturedFrame {
     }
 }
 
-/// Reads the output of a hidden frame with no Pass 0, the reserved fields, the title into `title` and the `wake_at_us` it
-/// returns. The elements of the frame stay in the guest and the `CapturedFrame` of the solver keeps the last frame the
-/// window showed.
-pub fn capture_hidden_output(arena: &GuestArena, title: &mut String) -> Result<u64, LayoutError> {
+/// Reads the output of a hidden frame with no Pass 0, the reserved fields, the ranges against `viewport`, the title into
+/// `title` and the `wake_at_us` it returns. The elements of the frame stay in the guest and the `CapturedFrame` of the
+/// solver keeps the last frame the window showed.
+pub fn capture_hidden_output(
+    arena: &GuestArena,
+    viewport: [u16; 2],
+    title: &mut String,
+) -> Result<u64, LayoutError> {
     let ctx = arena.read_frame_context();
-    check_frame_output(&ctx)?;
+    check_frame_output(&ctx, viewport)?;
     title.clear();
     if ctx.title_len != 0 {
         let readable_tail = arena.calculate_readable_tail(ctx.frame_bytes_used);
@@ -1272,6 +1304,17 @@ impl LayoutSolver {
 
     pub fn get_output_flags(&self) -> u32 {
         self.frame.output_flags
+    }
+
+    /// The widths and the heights at which the frame stays valid, each `[min, end]` as the guest wrote them.
+    pub fn valid_ranges(&self) -> [[u16; 2]; 2] {
+        self.frame.valid_ranges
+    }
+
+    /// Whether `viewport` lies in the ranges of the frame, so the frame needs no `render()` at that size.
+    pub fn is_viewport_valid(&self, viewport: [u16; 2]) -> bool {
+        let [[w_min, w_end], [h_min, h_end]] = self.frame.valid_ranges;
+        is_in_valid_range(viewport[0], w_min, w_end) && is_in_valid_range(viewport[1], h_min, h_end)
     }
 
     pub fn get_redraw_at_us(&self) -> u64 {
@@ -5537,15 +5580,34 @@ impl Pass0Visitor<'_> {
 }
 
 // @SECURITY A reserved output bit or field fails the frame, so a guest built for a later Host never runs here with a part
-// of its output dropped
-fn check_frame_output(ctx: &FrameContext) -> Result<(), LayoutError> {
+// of its output dropped. The viewport comes from the context the Host kept, since a guest can write a false one into the
+// arena, and a range that leaves out the viewport would run `render()` on every frame
+fn check_frame_output(ctx: &FrameContext, viewport: [u16; 2]) -> Result<(), LayoutError> {
     let has_reserved_output = (ctx.output_flags & !FRAME_OUTPUT_ACTIVE_BITS) != 0
-        || (ctx.sqe_offset | ctx.sqe_count | ctx.reserved_out0) != 0;
+        || (ctx.sqe_offset | u32::from(ctx.sqe_count)) != 0;
     if has_reserved_output {
         cold_path();
         return Err(LayoutError::InvalidFrameOutput);
     }
+    for (axis, [min, end]) in read_valid_ranges(ctx).into_iter().enumerate() {
+        if !is_in_valid_range(viewport[axis], min, end) {
+            cold_path();
+            return Err(LayoutError::ViewportOutsideValidRange {
+                axis,
+                min,
+                end,
+                viewport: viewport[axis],
+            });
+        }
+    }
     Ok(())
+}
+
+fn read_valid_ranges(ctx: &FrameContext) -> [[u16; 2]; 2] {
+    [
+        [ctx.valid_w_min, ctx.valid_w_end],
+        [ctx.valid_h_min, ctx.valid_h_end],
+    ]
 }
 
 // @PERF Stays out of line, so the Pass 0 of a frame with no title keeps its body
@@ -5558,7 +5620,7 @@ fn capture_title(
     readable_tail: u32,
     out: &mut String,
 ) -> Result<(), LayoutError> {
-    let [offset, len] = [ctx.title_offset, ctx.title_len];
+    let [offset, len] = [ctx.title_offset, u32::from(ctx.title_len)];
     let mut bytes = [0; MAX_TITLE_SIZE];
     let Some(copied) = arena.read_prefix(offset, len, readable_tail, &mut bytes) else {
         cold_path();

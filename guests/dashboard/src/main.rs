@@ -186,8 +186,12 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
         ui.request_redraw();
     }
     let board = find_watch(frame, BOARD).copied();
+    let viewport = match board {
+        None if app.is_virtual => [ui.viewport_w().every_px(), ui.viewport_h().every_px()],
+        _ => [0; 2],
+    };
     if app.is_virtual {
-        prepare_virtual_board(app, frame, board.as_ref());
+        prepare_virtual_board(app, frame, viewport, board.as_ref());
     }
 
     let card_count = app.card_count;
@@ -200,7 +204,7 @@ fn render(ui: &mut Ui, frame: &Frame, app: &mut App) {
             write_bar(ui, app);
             if app.is_virtual {
                 if masonry {
-                    write_virtual_masonry(ui, app, board.as_ref(), frame.viewport_h);
+                    write_virtual_masonry(ui, app, board.as_ref(), viewport[1]);
                 } else {
                     write_virtual_grid(ui, app);
                 }
@@ -326,8 +330,13 @@ fn write_bar(ui: &mut Ui, app: &mut App) {
     });
 }
 
-fn prepare_virtual_board(app: &mut App, frame: &Frame, board: Option<&WatchEntry>) {
-    let page_w = u32::from(frame.viewport_w).saturating_sub(2 * u32::from(PAGE_PADDING));
+fn prepare_virtual_board(
+    app: &mut App,
+    frame: &Frame,
+    [viewport_w, viewport_h]: [u16; 2],
+    board: Option<&WatchEntry>,
+) {
+    let page_w = u32::from(viewport_w).saturating_sub(2 * u32::from(PAGE_PADDING));
     let width = board.map_or(page_w, |entry| entry.w);
     match app.layout {
         Layout::Grid => {
@@ -338,7 +347,7 @@ fn prepare_virtual_board(app: &mut App, frame: &Frame, board: Option<&WatchEntry
             } else {
                 app.grid_cols
             };
-            let view_h = u32::from(frame.viewport_h);
+            let view_h = u32::from(viewport_h);
             let range = calculate_grid_rows(board, app.grid_rows, rows, old_cols, cols, view_h);
             app.grid_rows = range;
             app.grid_cols = cols;

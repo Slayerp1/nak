@@ -1,4 +1,5 @@
 static const float TEXT_INVERSE_GAMMA = 1.0 / 1.45;
+static const uint32_t IMAGE_SLOT_NONE = 0xFFFFFFu;
 
 struct GpuPrimitive {
     float2   pos;                    // 0..8 device pixels (x, y)
@@ -9,7 +10,7 @@ struct GpuPrimitive {
     uint32_t shadow_blur;            // 28..32 f32 blur (px) bits in KIND 0 and 3, low 16 bits of dest_w and dest_h in KIND 2
     uint32_t clip_min_xy;            // 32..36 min_x | (min_y << 16)
     uint32_t clip_max_xy;            // 36..40 max_x | (max_y << 16)
-    uint32_t kind_and_offset;        // 40..44 (kind << 24) | atlas byte offset in KIND 1, image slot in KIND 2
+    uint32_t kind_and_offset;        // 40..44 (kind << 24) | atlas byte offset in KIND 1, image slot in KIND 2 or IMAGE_SLOT_NONE
     // 44..48 border width (px) in bits 0..7 and BORDER_* sides in bits 8..11 with 0 for all four, and in KIND 2 the
     // opacity in bits 12..19, the nearest sampler in bit 20 and the high 4 bits of dest_w and dest_h in bits 24..31
     uint32_t border_width_and_sides;
@@ -116,11 +117,13 @@ float4 sample_image(GpuPrimitive p, float2 local_center) {
         float((p.shadow_blur & 0xFFFFu) | (((fields >> 24u) & 0xFu) << 16u)),
         float((p.shadow_blur >> 16u) | ((fields >> 28u) << 16u))
     ), float2(1.0));
-    float2 uv = local_center / dest + 0.5;
-    if (any(uv < 0.0) || any(uv > 1.0)) {
+    // A box and a drawn size of another parity put the picture half a pixel toward the start, as the solver centers a child,
+    // so its edges lie between two pixels and no pixel center falls on an edge
+    float2 uv = (local_center + frac((p.size - dest) * 0.5)) / dest + 0.5;
+    uint32_t slot = p.kind_and_offset & 0x00FFFFFFu;
+    if (slot == IMAGE_SLOT_NONE || any(uv < 0.0) || any(uv > 1.0)) {
         return float4(0.0);
     }
-    uint32_t slot = p.kind_and_offset & 0x00FFFFFFu;
     float2 uv_dx = float2(1.0 / dest.x, 0.0);
     float2 uv_dy = float2(0.0, 1.0 / dest.y);
     if ((fields & (1u << 20u)) != 0u) {
@@ -176,12 +179,13 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         return color * lerp(dark, light, luma);
     }
 
-    // KIND 3: Pure Shadow Primitive
+    // KIND 3 draws the shadow of a box outside the box, as the shadow term of KIND 0 does, so a translucent box drawn over
+    // it shows what lies under the box
     float dist = sdf_rounded_box(input.local_center, p.size * 0.5, p.radius);
     float blur = asfloat(p.shadow_blur);
     if (kind == 3u) {
         float shadow_mask = 1.0 - smoothstep(-max(blur, 0.5), max(blur, 0.5), dist);
-        return unpack_premul(p.bg_color) * shadow_mask;
+        return unpack_premul(p.bg_color) * (shadow_mask * smoothstep(-0.5, 0.5, dist));
     }
 
     float fill_alpha = 1.0 - smoothstep(-0.5, 0.5, dist);

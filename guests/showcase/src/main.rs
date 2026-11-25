@@ -2,9 +2,9 @@
 #![no_main]
 
 use nak_sdk::{
-    Frame, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD,
-    ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, WatchEntry, child_id,
-    id, item_id, item_index, nak_main, with_alpha,
+    Ext, Frame, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS,
+    ICON_RELOAD, ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, WatchEntry,
+    child_id, id, item_id, item_index, nak_main, to_pixel, with_alpha,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -135,6 +135,18 @@ const MAX_CANVAS_BUFFER_HEIGHT: u16 = 128;
 const CANVAS_PIXELS: usize = MAX_CANVAS_BUFFER_WIDTH as usize * MAX_CANVAS_BUFFER_HEIGHT as usize;
 const CANVAS_LINE_STEP: u32 = 16;
 const WHITE: [u8; 4] = [0xFF; 4];
+const FIT_ID_NAME: &str = "fit";
+const FIT_PICTURE_WIDTH: u16 = 48;
+const FIT_PICTURE_HEIGHT: u16 = 30;
+const FIT_PICTURE_PIXELS: usize = FIT_PICTURE_WIDTH as usize * FIT_PICTURE_HEIGHT as usize;
+const FIT_HALF_ALPHA: u32 = 0x80;
+const FIT_BOX: u16 = 96;
+const FIT_NARROW_BOX_W: u16 = 40;
+const FIT_LARGE_BOX: [u16; 2] = [144, 90];
+const FIT_OPACITY: u8 = 128;
+const FIT_SHADOW: u8 = 12;
+const FIT_BORDER: u8 = 3;
+const FIT_RADIUS: u16 = 12;
 const FLUID_PAGE: u8 = 1;
 const FLUID_FLOOR: u16 = 320;
 const FLUID_CEIL: u16 = 2560;
@@ -238,6 +250,7 @@ const VIRTUAL_LIST_H: u16 = 300;
 const VIRTUAL_ROW_ESTIMATE: u32 = 40;
 
 static PICTURE_IMAGE: [[u8; 4]; PICTURE_PIXELS] = paint_picture();
+static FIT_PICTURE: [[u8; 4]; FIT_PICTURE_PIXELS] = paint_fit_picture();
 // @PERF The App starts all zeros and takes its first values in the first frame, because one other value puts the whole App
 // with its 1 MB of notes into the .data of the .nak
 #[rustfmt::skip]
@@ -337,6 +350,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
                 write_section(ui, CANVAS_SECTION, |ui| {
                     write_canvas(frame, ui, app);
                     write_picture(ui);
+                    write_fits(ui);
                 });
             }
             if is_shown(section, SCROLL_SECTION) {
@@ -661,8 +675,47 @@ fn write_picture(ui: &mut Ui) {
         let picture = Style::new()
             .id(PICTURE)
             .w(PICTURE_WIDTH * PICTURE_SCALE)
-            .h(PICTURE_HEIGHT * PICTURE_SCALE);
+            .h(PICTURE_HEIGHT * PICTURE_SCALE)
+            .fit_fill()
+            .pixelated();
         ui.pixels(picture, &PICTURE_IMAGE, PICTURE_WIDTH, PICTURE_HEIGHT);
+    });
+}
+
+fn write_fits(ui: &mut Ui) {
+    let theme = ui.theme;
+    let panel = ui.style_panel().col().pad(12).gap(12);
+    ui.container(panel, |ui| {
+        ui.text(Style::new(), "Fit");
+        let square = Style::new().w(FIT_BOX).h(FIT_BOX).bg(theme.bg);
+        let narrow = square.w(FIT_NARROW_BOX_W);
+        let [large_w, large_h] = FIT_LARGE_BOX;
+        let large = square.w(large_w).h(large_h);
+        ui.container(Style::new().row().wrap().gap(12), |ui| {
+            write_fit(ui, 0, "contain", square.to_ext());
+            write_fit(ui, 1, "cover", square.fit_cover());
+            write_fit(ui, 2, "fill", square.fit_fill());
+            write_fit(ui, 3, "scale down", narrow.fit_scale_down());
+            write_fit(ui, 4, "none", square.fit_none());
+        });
+        ui.container(Style::new().row().wrap().gap(12), |ui| {
+            write_fit(ui, 5, "opacity 128", square.opacity(FIT_OPACITY));
+            write_fit(ui, 6, "linear", large.to_ext());
+            write_fit(ui, 7, "pixelated", large.pixelated());
+            let framed = square
+                .shadow(FIT_SHADOW)
+                .border(theme.primary, FIT_BORDER)
+                .radius(FIT_RADIUS);
+            write_fit(ui, 8, "shadow and border", framed.to_ext());
+        });
+    });
+}
+
+fn write_fit(ui: &mut Ui, index: u32, label: &str, picture: Style<Ext>) {
+    ui.container(Style::new().col().center_cross().gap(6), |ui| {
+        let picture = picture.id(item_id(FIT_ID_NAME, index));
+        ui.pixels(picture, &FIT_PICTURE, FIT_PICTURE_WIDTH, FIT_PICTURE_HEIGHT);
+        ui.text(Style::new(), label);
     });
 }
 
@@ -690,7 +743,7 @@ fn write_canvas(frame: &Frame, ui: &mut Ui, app: &mut App) {
             .watch_size_and_visibility()
             .expand_w()
             .h(CANVAS_HEIGHT);
-        let canvas = canvas.max_w(MAX_CANVAS_WIDTH);
+        let canvas = canvas.max_w(MAX_CANVAS_WIDTH).fit_fill().pixelated();
         ui.pixels(canvas, &app.canvas[..usize::from(w) * usize::from(h)], w, h);
     });
 }
@@ -716,6 +769,31 @@ const fn paint_picture() -> [[u8; 4]; PICTURE_PIXELS] {
     while index < PICTURE_PIXELS {
         let [x, y] = [index as u32 % width, index as u32 / width];
         pixels[index] = calculate_gradient_pixel(x, y, width, height);
+        index += 1;
+    }
+    pixels
+}
+
+const fn paint_fit_picture() -> [[u8; 4]; FIT_PICTURE_PIXELS] {
+    let [w, h] = [FIT_PICTURE_WIDTH as i32, FIT_PICTURE_HEIGHT as i32];
+    let rim = (w * h) * (w * h);
+    let mut pixels = [[0; 4]; FIT_PICTURE_PIXELS];
+    let mut index = 0;
+    while index < FIT_PICTURE_PIXELS {
+        let [x, y] = [index as i32 % w, index as i32 / w];
+        let [dx, dy] = [(2 * x + 1 - w) * h, (2 * y + 1 - h) * w];
+        let distance = dx * dx + dy * dy;
+        let alpha = if distance > rim || 4 * distance < rim {
+            0
+        } else if 2 * distance < rim {
+            FIT_HALF_ALPHA
+        } else {
+            OPAQUE_ALPHA as u32
+        };
+        let [red, green, blue, _] =
+            calculate_gradient_pixel(x as u32, y as u32, w as u32, h as u32);
+        let color = u32::from_be_bytes([red, green, blue, 0]) | alpha;
+        pixels[index] = to_pixel(color);
         index += 1;
     }
     pixels

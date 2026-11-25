@@ -272,7 +272,16 @@ pub(crate) fn build_waking_frame_image(
         (wake_at_us as u32, wake_at),
         ((wake_at_us >> 32) as u32, wake_at + 4),
     ];
-    build_storing_frame_image(elements, title, "", &stores, &[])
+    build_storing_frame_image(elements, title, "", &stores, &[], &[])
+}
+
+/// The guest of `build_static_frame_image` whose frame names the ext table `ext_words`, which `.data` holds after `title`.
+pub(crate) fn build_extended_frame_image(
+    elements: &[UiElement],
+    title: &str,
+    ext_words: &[u32],
+) -> Vec<u8> {
+    build_storing_frame_image(elements, title, "", &[], &[], ext_words)
 }
 
 /// The guest of `build_static_frame_image` that asks for a frame each time the ids under the pointer change.
@@ -284,6 +293,7 @@ pub(crate) fn build_hovering_frame_image(elements: &[UiElement], title: &str) ->
         "",
         &[(FRAME_OUTPUT_HOVER_WAKE, output_flags)],
         &[],
+        &[],
     )
 }
 
@@ -291,7 +301,8 @@ pub(crate) fn build_hovering_frame_image(elements: &[UiElement], title: &str) ->
 /// wrote for it.
 pub(crate) fn build_rescaling_frame_image(elements: &[UiElement], scale_permille: u16) -> Vec<u8> {
     let scale_at = offset_of!(FrameContext, scale_permille) as i32;
-    build_storing_frame_image(elements, "", "", &[(scale_permille.into(), scale_at)], &[])
+    let stores = [(scale_permille.into(), scale_at)];
+    build_storing_frame_image(elements, "", "", &stores, &[], &[])
 }
 
 /// The guest of `build_static_frame_image` that is valid for the viewport widths and the heights of `valid_ranges`, each
@@ -305,7 +316,7 @@ pub(crate) fn build_ranged_frame_image(
         (w, offset_of!(FrameContext, valid_w_min) as i32),
         (h, offset_of!(FrameContext, valid_h_min) as i32),
     ];
-    build_storing_frame_image(elements, "", "", &stores, &[])
+    build_storing_frame_image(elements, "", "", &stores, &[], &[])
 }
 
 /// The guest of `build_static_frame_image` that writes `viewport_w` over the width the Host wrote for it, 0 over the
@@ -325,7 +336,7 @@ pub(crate) fn build_false_viewport_frame_image(
             offset_of!(FrameContext, valid_w_min) as i32,
         ),
     ];
-    build_storing_frame_image(elements, "", "", &stores, &[])
+    build_storing_frame_image(elements, "", "", &stores, &[], &[])
 }
 
 /// The guest of `build_static_frame_image` that compares each axis of its viewport with its cut and is valid for `[0, cut)`
@@ -358,7 +369,7 @@ pub(crate) fn build_banded_frame_image(elements: &[UiElement], cuts: [u16; 2]) -
             ]
         })
         .collect();
-    build_storing_frame_image(elements, "", "", &[], &compares)
+    build_storing_frame_image(elements, "", "", &[], &compares, &[])
 }
 
 /// The guest of `build_static_frame_image` whose text inputs hold `field_text`, at most 12 bytes.
@@ -367,7 +378,7 @@ pub(crate) fn build_filled_field_image(
     title: &str,
     field_text: &str,
 ) -> Vec<u8> {
-    build_storing_frame_image(elements, title, field_text, &[], &[])
+    build_storing_frame_image(elements, title, field_text, &[], &[], &[])
 }
 
 pub(super) fn run_program(code: &[u32], fuel: u32) -> GuestRun {
@@ -508,6 +519,7 @@ fn build_storing_frame_image(
     field_text: &str,
     stores: &[(u32, i32)],
     code_before_return: &[u32],
+    ext_words: &[u32],
 ) -> Vec<u8> {
     let field_len = (field_text.len() as u32).to_le_bytes();
     let field = [&field_len[..], field_text.as_bytes()].concat();
@@ -523,6 +535,26 @@ fn build_storing_frame_image(
     let element_count = offset_of!(FrameContext, element_count) as i32;
     let title_offset = offset_of!(FrameContext, title_offset) as i32;
     let title_len = offset_of!(FrameContext, title_len) as i32;
+    let title_end = STATIC_FIELD_BYTES + 4 * words + title.len();
+    let ext_start = if ext_words.is_empty() {
+        title_end
+    } else {
+        title_end.next_multiple_of(4)
+    };
+    let ext_stores = |data_offset: u32| {
+        let table = [
+            (
+                data_offset + ext_start as u32,
+                offset_of!(FrameContext, ext_offset),
+            ),
+            (ext_words.len() as u32, offset_of!(FrameContext, ext_count)),
+        ];
+        let count = if ext_words.is_empty() { 0 } else { table.len() };
+        table.into_iter().take(count).flat_map(|(value, offset)| {
+            let [upper, lower] = li(T2, value);
+            [upper, lower, s(SW, A0, T2, offset as i32)]
+        })
+    };
     let assemble = |data_offset: u32| {
         let copy = (0..words as i32).flat_map(|word| {
             let source = STATIC_FIELD_BYTES as i32 + 4 * word;
@@ -545,11 +577,12 @@ fn build_storing_frame_image(
                 let [upper, lower] = li(T2, value);
                 [upper, lower, s(SW, A0, T2, offset)]
             }))
+            .chain(ext_stores(data_offset))
             .chain(code_before_return.iter().copied())
             .chain([ret()])
             .collect::<Vec<u32>>()
     };
-    let data_size = (STATIC_FIELD_BYTES + words * 4 + title.len()) as u32;
+    let data_size = (ext_start + size_of_val(ext_words)) as u32;
     let header = test_header((assemble(0).len() * 4) as u32, 0, data_size);
     let layout = SectionLayout::from_header(&header).unwrap();
     let title_at = layout.data_offset + (STATIC_FIELD_BYTES + 4 * words) as u32;
@@ -577,6 +610,8 @@ fn build_storing_frame_image(
         &vec![0u8; STATIC_FIELD_BYTES - field.len()],
         bytemuck::cast_slice(&frame),
         title.as_bytes(),
+        &vec![0u8; ext_start - title_end],
+        bytemuck::cast_slice(ext_words),
     ]
     .concat();
     signed_image(header, &[code, data].concat())

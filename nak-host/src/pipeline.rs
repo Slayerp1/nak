@@ -18,10 +18,12 @@ use crate::fetch::tests::parse_link;
 use crate::fetch::{LoadError, LoadPayload, LoadResult, RemoteAddress};
 use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::{InputQueue, write_input_region};
-use crate::layout::tests::{PRIMITIVE_CAPACITY, find_element, scroll_root};
+use crate::layout::tests::{
+    PRIMITIVE_CAPACITY, TestArena, build_image_record, find_element, scroll_root,
+};
 use crate::layout::{
     ClipRect, FontMetrics, GlyphBitmaps, IdRefusal, LayoutError, LayoutSolveResult, LayoutSolver,
-    OVERLAY, PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF,
+    NodeRect, OVERLAY, PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF,
 };
 use crate::os::startup::StartupTimer;
 use crate::renderer::{
@@ -49,17 +51,18 @@ use nak_abi::{
     CQ_LERP_HEIGHT, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_WIDTH, DEFAULT_FRAME_ARENA_SIZE,
     DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT,
     EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_SHIFT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT,
-    EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
-    EXT_SIZING, EXT_VIRTUAL_LIST, EnvelopeError, FONT_PX_MASK, FONT_RESERVED_BITS,
+    EXT_IMAGE, EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE,
+    EXT_PAINT_BG, EXT_SIZING, EXT_VIRTUAL_LIST, EnvelopeError, FONT_PX_MASK, FONT_RESERVED_BITS,
     FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_ARENA_OVERFLOW,
     FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HeaderError,
-    LAYOUT_EXPAND_H, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LEAF_IMAGE,
-    LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_DESCRIPTION_SIZE,
-    MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE,
-    MAX_TITLE_SIZE, MAX_TRAILING_TLV_SIZE, MAX_VIRTUAL_PX, MIN_ABI_VERSION, MetadataTextError,
-    NakHeader, NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_OVERLAY,
-    PLACEMENT_SHIFT, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PRIM_KIND_BOX,
+    IMAGE_FIT_FILL, IMAGE_FIT_NONE, IMAGE_PIXELATED, IMAGE_TRANSPARENCY_SHIFT, LAYOUT_EXPAND_H,
+    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_SCROLL_X,
+    LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LEAF_IMAGE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS,
+    MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE,
+    MAX_TRAILING_TLV_SIZE, MAX_VIRTUAL_PX, MIN_ABI_VERSION, MetadataTextError, NakHeader,
+    NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
+    PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PRIM_KIND_BOX,
     PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE,
     TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, TextSplice, UiElement, WATCH_MASK,
     WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WireRequest, WireResponse, count_ext_record_words,
@@ -200,7 +203,15 @@ const SHADOW: GpuPrimitive = GpuPrimitive {
     kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_SHADOW, 0),
     border_width_and_sides: 0,
 };
-const SHADOW_CORE_PROBE: [i32; 2] = [550, 330];
+const FIT_ROOT_BG: u32 = 0x1E1E_2EFF;
+const FIT_LETTERBOX_BG: u32 = 0x3132_44FF;
+const FIT_TRANSPARENT_BG: u32 = 0xA6E3_A1FF;
+const FIT_DEFERRED_BG: u32 = 0x89B4_FAFF;
+const FIT_TEXEL: [u8; 4] = [0xF3, 0x8B, 0xA8, 0xFF];
+const FIT_OPACITY: u8 = 128;
+const FIT_SHADOW_BLUR: u8 = 6;
+const FIT_SHADOW_ALPHA: f64 = 102.0 / 255.0;
+const SHADOW_INSIDE_PROBE: [i32; 2] = [550, 330];
 const SHADOW_BLUR_PROBE: [i32; 2] = [604, 330];
 const CHANNEL_TOLERANCE: u8 = 1;
 const BLEND_TOLERANCE: f64 = 2.0;
@@ -257,7 +268,7 @@ const RGB_BYTES: usize = 3;
 const DASHBOARD_INSTRUCTION_CEILING: u32 = 4_197_000;
 const VIRTUAL_GRID_INSTRUCTION_CEILING: u32 = 14_200;
 const VIRTUAL_MASONRY_INSTRUCTION_CEILING: u32 = 95_500;
-const SHOWCASE_INSTRUCTION_CEILING: u32 = 114_100;
+const SHOWCASE_INSTRUCTION_CEILING: u32 = 128_900;
 const HELPERS_OVERHEAD_PERCENT: u64 = 5;
 const SHOWCASE_BANNER_ID: u64 = nak_ui::id("nak_ui::banner");
 
@@ -889,21 +900,18 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         };
         row(name, &[text(offset, len)], frame_bytes_used, error)
     };
-    let rgba = |text_offset: u32, text_len: u32, src_w: u32, src_h: u32| UiElement {
+    let rgba = |text_offset: u32, text_len: u32| UiElement {
         layout_flags: PIXELS_LEAF,
-        bg_color: src_w | (src_h << 16),
         ..text(text_offset, text_len)
     };
-    let picture = |name: &str, offset: u32, len: u32, src_w: u32, src_h: u32| {
-        let error = LayoutError::InvalidPixels {
+    let invalid_pixels =
+        |offset: u32, len: u32, src_w: u32, src_h: u32| LayoutError::InvalidPixels {
             index: 0,
             src_w,
             src_h,
             offset,
             len,
         };
-        row(name, &[rgba(offset, len, src_w, src_h)], 0, error)
-    };
     let invalid_field = LayoutError::InvalidTextInput { index: 0 };
     let input = |text_offset: u32, capacity: u32| UiElement {
         id: 1,
@@ -1005,7 +1013,10 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         .for_each(|alias| alias.parent_idx = 0);
     let pixel_bytes = 64 * 64 * 4;
     let mut pictures = vec![
-        rgba(l.rodata_offset, pixel_bytes, 64, 64);
+        UiElement {
+            ext_idx: 1,
+            ..rgba(l.rodata_offset, pixel_bytes)
+        };
         (MAX_FRAME_ARENA_SIZE / pixel_bytes + 1) as usize
     ];
     pictures[1..]
@@ -1114,7 +1125,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             UiElement {
                 id: 1,
                 layout_flags: PIXELS_LEAF | LAYOUT_SCROLL_Y,
-                ..rgba(l.rodata_offset, 4, 1, 1)
+                ..rgba(l.rodata_offset, 4)
             },
         ),
         refused_element(
@@ -1129,7 +1140,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             UiElement {
                 id: 1,
                 layout_flags: PIXELS_LEAF | LAYOUT_SCROLL_X,
-                ..rgba(l.rodata_offset, 4, 1, 1)
+                ..rgba(l.rodata_offset, 4)
             },
         ),
         scroll_refusal(
@@ -1242,13 +1253,11 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             tail,
             LayoutError::TextScratchOverflow,
         ),
-        picture("pixels of zero size", l.rodata_offset, 0, 0, 0),
-        picture("RGBA length off its size", l.rodata_offset, 8, 2, 2),
         row(
-            "pictures that alias one buffer past the pixel snapshot",
-            &pictures,
+            "pixels with no image block",
+            &[rgba(l.rodata_offset, 4)],
             0,
-            LayoutError::PixelScratchOverflow,
+            invalid_pixels(l.rodata_offset, 4, 0, 0),
         ),
         field("text input in .rodata", l.rodata_offset, 8, 0),
         field("text input in the frame tail", frame_end - 16, 8, 16),
@@ -1374,6 +1383,24 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         virtual_list(name, list, &virtual_block([0; 2]))
     };
     let virtual_px_past = MAX_VIRTUAL_PX + 1;
+    let picture = |name: &str, len: u32, src_w: u32, src_h: u32| {
+        let element = UiElement {
+            ext_idx: 1,
+            ..rgba(l.rodata_offset, len)
+        };
+        let image = ext_image(table, 5, &build_image_record(src_w, src_h, 0), &[element]);
+        let error = invalid_pixels(l.rodata_offset, len, src_w, src_h);
+        HostileImage::new(name, image, ViewError::Layout(error))
+    };
+    let picture_ext = |name: &str, record: &[u32]| {
+        let element = UiElement {
+            ext_idx: 1,
+            ..rgba(l.rodata_offset, 4)
+        };
+        let image = ext_image(table, record.len() as u32, record, &[element]);
+        let error = LayoutError::InvalidElementExt { index: 0 };
+        HostileImage::new(name, image, ViewError::Layout(error))
+    };
     let stack = l.stack_offset;
     let ext_table = |name: &str, ext_offset: u32, ext_count: u32| {
         let error = LayoutError::InvalidExtTable {
@@ -1396,6 +1423,36 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         HostileImage::new(name, image, ViewError::Layout(error))
     };
     rows.extend([
+        picture("pixels of zero size", 0, 0, 0),
+        picture("RGBA length off its size", 8, 2, 2),
+        HostileImage::new(
+            "pictures that alias one buffer past the pixel snapshot",
+            ext_image(table, 5, &build_image_record(64, 64, 0), &pictures),
+            ViewError::Layout(LayoutError::PixelScratchOverflow),
+        ),
+        picture_ext(
+            "picture with a fit past IMAGE_FIT_NONE",
+            &build_image_record(1, 1, IMAGE_FIT_NONE + 1),
+        ),
+        picture_ext(
+            "picture with a free bit in its mode",
+            &build_image_record(1, 1, IMAGE_PIXELATED << 1),
+        ),
+        picture_ext(
+            "picture with a first alt word other than 0",
+            &[EXT_IMAGE, 1 | 1 << 16, 0, 1, 0],
+        ),
+        picture_ext(
+            "picture with a second alt word other than 0",
+            &[EXT_IMAGE, 1 | 1 << 16, 0, 0, 1],
+        ),
+        ext(
+            "image block on an element that is no picture",
+            table,
+            5,
+            &build_image_record(1, 1, 0),
+            1,
+        ),
         ext("ext_idx past the table", table, 5, &[hover], 6),
         ext("unknown bit in an ext mask", table, 5, &[unknown], 1),
         ext("ext mask with no component", table, 5, &[bg], 1),
@@ -2595,8 +2652,8 @@ fn hello_text_rasterized_from_the_glyph_cache_sits_on_its_baseline_and_inks_ever
 
 // Catches a wrong channel order in the shader output, a wrong blend factor for premultiplied alpha, a wrong clip packing,
 // a wrong ring slot address and a primitive field read from the wrong word, all in one GPU frame. Catches a picture that
-// misses its GPU image or its upload, a kept image drawn wrong from the next frame, and an offscreen submit that leaves
-// the timeline behind, which keeps a picture no frame draws.
+// misses its GPU image or its upload, a kept image drawn wrong from the next frame, an offscreen submit that leaves the
+// timeline behind, which keeps a picture no frame draws, and a shadow primitive that darkens the inside of its box.
 #[test]
 fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_puts_it() {
     let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
@@ -2783,7 +2840,7 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
         expect_rgba(probe, texel, "the picture");
     }
     let shadow_rgba = unpack_rgba(SHADOW.bg_color);
-    expect_rgba(SHADOW_CORE_PROBE, shadow_rgba, "the shadow core");
+    expect_rgba(SHADOW_INSIDE_PROBE, root_rgba, "the inside of a shadow box");
     let blur = f64::from(f32::from_bits(SHADOW.shadow_blur));
     let past_edge =
         f64::from(SHADOW_BLUR_PROBE[0]) + 0.5 - f64::from(SHADOW.pos[0] + SHADOW.size[0]);
@@ -2909,6 +2966,191 @@ fn pipeline_c_a_picture_past_the_first_staging_slot_grows_the_buffer_and_draws_i
     } else {
         assert!(!requires_gpu, "the validation layer is missing");
         eprintln!("validation skipped");
+    }
+}
+
+// Catches a contain or a none that lights a column and a row past its size at the far edge of an odd box, a letterbox or a
+// transparent pixel that hides the background, an opacity that leaves the backdrop out of the blend, and a picture with no
+// GPU image that samples a slot it does not hold or leaves its box undrawn, and a shadow that darkens a picture through its
+// transparent pixels or is missing past its box.
+#[test]
+fn pipeline_c_each_picture_lights_the_pixels_of_its_fit_over_its_background() {
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let mut arena = TestArena::new();
+    let translucent = u32::from(u8::MAX - FIT_OPACITY) << IMAGE_TRANSPARENCY_SHIFT;
+    let records = [
+        build_image_record(2, 1, IMAGE_PIXELATED),
+        build_image_record(20, 10, IMAGE_FIT_NONE | IMAGE_PIXELATED),
+        build_image_record(1, 1, IMAGE_FIT_FILL | IMAGE_PIXELATED),
+        build_image_record(1, 1, IMAGE_FIT_FILL | IMAGE_PIXELATED | translucent),
+    ];
+    let table_bytes = arena.write_ext_table(&records.concat());
+    let texel = u32::from_le_bytes(FIT_TEXEL);
+    let heap = arena.layout.heap_offset;
+    let none_pixels = heap + 16;
+    let transparent_pixel = none_pixels + 20 * 10 * 4;
+    let opaque_pixel = transparent_pixel + 4;
+    let deferred_pixel = opaque_pixel + 4;
+    let shadowed_pixel = deferred_pixel + 4;
+    arena.write_words(heap, &[texel; 2]);
+    arena.write_words(none_pixels, &[texel; 20 * 10]);
+    arena.write_words(transparent_pixel, &[0, texel, texel, 0]);
+    let picture =
+        |offset: u32, len: u32, record: u32, [width, height]: [u16; 2], bg_color| UiElement {
+            parent_idx: 0,
+            layout_flags: PIXELS_LEAF,
+            text_offset: offset,
+            text_len: len,
+            width,
+            height,
+            bg_color,
+            ext_idx: record * 5 + 1,
+            ..UiElement::default()
+        };
+    let elements = [
+        UiElement {
+            parent_idx: u32::MAX,
+            padding: [10; 4],
+            gap: 10,
+            bg_color: FIT_ROOT_BG,
+            ..UiElement::default()
+        },
+        picture(heap, 8, 0, [101, 50], FIT_LETTERBOX_BG),
+        picture(none_pixels, 800, 1, [51, 31], FIT_LETTERBOX_BG),
+        picture(transparent_pixel, 4, 2, [20, 20], FIT_TRANSPARENT_BG),
+        picture(opaque_pixel, 4, 3, [20, 20], FIT_LETTERBOX_BG),
+        picture(deferred_pixel, 4, 2, [20, 20], FIT_DEFERRED_BG),
+        UiElement {
+            shadow_blur: FIT_SHADOW_BLUR,
+            ..picture(shadowed_pixel, 4, 2, [20, 20], 0)
+        },
+    ];
+    let mut solver = LayoutSolver::new();
+    arena.capture(&mut solver, &elements, table_bytes).unwrap();
+    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let pixels = base
+        .render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
+            let solved = solver.solve(
+                ClipRect::from_viewport(0, 0, VIEW_W.into(), VIEW_H.into()),
+                &ScrollStates::default(),
+                -1,
+                -1,
+                0,
+                None,
+                None,
+                &mut HostFonts::new(),
+                &mut primitives,
+            );
+            solver.place_images(&mut primitives, |offset, [width, height], pixels| {
+                let key = ImageKey {
+                    view_serial: 0,
+                    offset,
+                    width,
+                    height,
+                };
+                let is_deferred = offset == deferred_pixel;
+                (!is_deferred).then(|| slot.images.place(slot.staging, key, 1, pixels))?
+            });
+            let count = solved.emitted_primitives;
+            slot.primitives[..count].copy_from_slice(&primitives[..count]);
+            count
+        })
+        .expect("the GPU renders the pictures");
+    let validated = base.has_validation();
+    drop(base);
+    if validated {
+        assert_eq!(read_validation_message_count(), 0);
+    } else {
+        assert!(!requires_gpu, "the validation layer is missing");
+        eprintln!("validation skipped");
+    }
+
+    let read_rgba = |x: i32, y: i32| {
+        let index = (y as usize * OFFSCREEN_EXTENT.width as usize + x as usize) * 4;
+        let [blue, green, red, alpha]: [u8; 4] = pixels[index..index + 4].try_into().unwrap();
+        [red, green, blue, alpha]
+    };
+    let is_within = |actual: [u8; 4], expected: [u8; 4]| {
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(&channel, wanted)| channel.abs_diff(wanted) <= CHANNEL_TOLERANCE)
+    };
+    let collect_box = |index: usize| {
+        let NodeRect { x, y, w, h } = solver.get_node_rect(index);
+        (y..y + h)
+            .flat_map(|row| (x..x + w).map(move |column| read_rgba(column, row)))
+            .collect::<Vec<_>>()
+    };
+    let count_texels = |index: usize| {
+        let colors = collect_box(index);
+        let letterbox = unpack_rgba(FIT_LETTERBOX_BG);
+        let texels = colors
+            .iter()
+            .filter(|&&color| is_within(color, FIT_TEXEL))
+            .count();
+        let backgrounds = colors
+            .iter()
+            .filter(|&&color| is_within(color, letterbox))
+            .count();
+        assert_eq!(
+            texels + backgrounds,
+            colors.len(),
+            "picture {index} holds another color"
+        );
+        texels
+    };
+    assert_eq!(count_texels(1), 100 * 50, "contain");
+    assert_eq!(count_texels(2), 20 * 10, "none");
+    let alpha = f64::from(FIT_OPACITY) / 255.0;
+    let root = unpack_rgba(FIT_ROOT_BG);
+    let mut blended = root;
+    for channel in 0..3 {
+        blended[channel] = (f64::from(FIT_TEXEL[channel]) * alpha
+            + f64::from(root[channel]) * (1.0 - alpha))
+            .round() as u8;
+    }
+    let boxes = [
+        (
+            3,
+            unpack_rgba(FIT_TRANSPARENT_BG),
+            "the background behind a transparent pixel",
+        ),
+        (4, blended, "the picture at an opacity of 128 over the root"),
+        (
+            5,
+            unpack_rgba(FIT_DEFERRED_BG),
+            "the box of a picture with no GPU image",
+        ),
+        (
+            6,
+            root,
+            "the root through a transparent pixel of a shadowed picture",
+        ),
+    ];
+    for (index, expected, what) in boxes {
+        let colors = collect_box(index);
+        assert!(
+            colors.iter().all(|&color| is_within(color, expected)),
+            "{what} holds {:?} where {expected:?} belongs",
+            colors.iter().find(|&&color| !is_within(color, expected))
+        );
+    }
+    let NodeRect { x, y, w, h } = solver.get_node_rect(6);
+    let blur = f64::from(FIT_SHADOW_BLUR);
+    let past_edge = 1.5;
+    let ramp = ((past_edge + blur) / (2.0 * blur)).clamp(0.0, 1.0);
+    let shadow_alpha = FIT_SHADOW_ALPHA * (1.0 - ramp * ramp * (3.0 - 2.0 * ramp));
+    let outside = read_rgba(x + w + 1, y + h / 2);
+    for channel in 0..3 {
+        let expected = f64::from(root[channel]) * (1.0 - shadow_alpha);
+        assert!(
+            (f64::from(outside[channel]) - expected).abs() <= BLEND_TOLERANCE,
+            "the shadow {past_edge} px past its picture is {outside:?} where the blur gives {expected:.1} in channel {channel}"
+        );
     }
 }
 

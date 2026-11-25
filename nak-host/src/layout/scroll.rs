@@ -6,7 +6,8 @@ use super::{
     Anchor, CapturedFrame, ClipRect, FontMetrics, IdRefusal, LayoutError, LayoutSolver, MAX_PX,
     PointerTarget, STICKY_BITS, ScrollContainer, StickyNode, VirtualList, WrapLine,
     align_wrap_line, build_box_primitive, clamp_to_px, container_mode, is_baseline_row,
-    is_fit_content_box, is_overlay, measure_unwrapped_text, read_border_sides, read_size_bounds,
+    is_fit_content_box, is_overlay, is_pixels, measure_unwrapped_text, read_border_sides,
+    read_size_bounds,
 };
 use crate::scale::{to_device_px, to_device_size};
 
@@ -355,12 +356,18 @@ impl LayoutSolver {
         &mut self,
         index: usize,
         h: i64,
-        scale_permille: u16,
         metrics: &mut impl FontMetrics,
     ) -> i64 {
         let elem = self.frame.elements()[index];
         let flags = elem.layout_flags;
         let bounds = read_size_bounds(&self.frame.ext_words, &elem);
+        let h = if is_pixels(flags) && elem.height == 0 {
+            let inner_w = i64::from(self.scratch[index].inner_w);
+            let pad_v = i64::from(elem.padding[0]) + i64::from(elem.padding[2]);
+            self.frame.read_image_size(index).calculate_side(inner_w, 0) + pad_v
+        } else {
+            h
+        };
         if (flags & SCROLL_BITS) == 0 {
             if (flags & LAYOUT_HOST_VIRTUAL) != 0 {
                 return bounds.cut_height(self.measure_virtual_height(index, h));
@@ -369,13 +376,7 @@ impl LayoutSolver {
         }
         let scrolls_y = (flags & LAYOUT_SCROLL_Y) != 0;
         let content_h = if scrolls_y && elem.height > 0 {
-            self.measure_content_height::<ALIGNS_BASELINES, HAS_CQ>(
-                index,
-                &elem,
-                true,
-                scale_permille,
-                metrics,
-            )
+            self.measure_content_height::<ALIGNS_BASELINES, HAS_CQ>(index, &elem, true, metrics)
         } else {
             h
         };

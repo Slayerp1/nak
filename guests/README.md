@@ -316,13 +316,13 @@ fn render(_frame: &Frame, ui: &mut Ui, app: &mut App) {
 nak_main!(render, state: App = App { pixels: &mut [] });
 ```
 
-To size a canvas dynamically to its laid-out box (as in [`showcase`](showcase/src/main.rs)), attach `Style::watch_size_and_visibility()` and read its dimensions with `frame.find_watch`. The box is in logical pixels, and `dev_inner_w` and `dev_inner_h` are device pixels. The buffer of `WIDTH` by `HEIGHT` pixels has room for the box at the largest display scale the app supports:
+To size a canvas dynamically to its laid-out box (as in [`showcase`](showcase/src/main.rs)), attach `Style::watch_size_and_visibility()` and read its dimensions with `frame.find_watch`. The box is in logical pixels, and `dev_inner_w` and `dev_inner_h` are device pixels. The buffer of `WIDTH` by `HEIGHT` pixels has room for the box at the largest display scale the app supports. A canvas adds `fit_fill()` and `pixelated()`, so its buffer covers the whole box with sharp pixels:
 
 ```rust
 let [w, h] = frame
     .find_watch(CANVAS)
     .map_or([1, 1], |entry| [entry.dev_inner_w.clamp(1, WIDTH as u16), entry.dev_inner_h.clamp(1, HEIGHT as u16)]);
-let canvas = Style::new().id(CANVAS).watch_size_and_visibility().expand_w().h(64).max_w(MAX_W);
+let canvas = Style::new().id(CANVAS).watch_size_and_visibility().expand_w().h(64).max_w(MAX_W).fit_fill().pixelated();
 ui.pixels(canvas, &app.pixels[..usize::from(w) * usize::from(h)], w, h);
 ```
 
@@ -374,5 +374,8 @@ During development, press `F12` to open DevTools and inspect your app's live Fra
 ### Pixel buffers and math
 
 - **Premultiplied pixels:** Unlike `Style` colors (straight alpha), `ui.pixels` expects premultiplied `[R, G, B, A]` pixels (`[u8; 4]`). Convert a straight color with `to_pixel()`. Custom charts, paths, and gradients are drawn into a pixel buffer and displayed via `ui.pixels`.
+- **Picture size:** A picture takes the size of its pixels in logical pixels. With only `w` or only `h` set, the other side follows the aspect of the pixels, as on an `<img>`.
+- **Picture fit:** In a box of another shape the whole picture shows, scaled to fit, over the `bg` of its style. `fit_cover()`, `fit_fill()`, `fit_scale_down()` and `fit_none()` pick another fit, named as in CSS `object-fit`, and `fit_contain()` brings back the default on a style whose base picked one.
+- **Sampling and opacity:** `pixelated()` draws sharp pixels for pixel art and for a canvas in device pixels. `opacity(u8)` draws the picture, its background, its border and its shadow translucent. Fit, `pixelated` and `opacity` belong to pictures, and on any other element the frame fails.
 - **Picture limits:** The pictures of one frame add up to at most 16 MB of pixels. A pane shows up to 4,096 different pictures at once, and of the new pictures of one frame the first 256 show in that frame and the others in the frames after it. The client uploads a picture to the GPU again only after a `render`.
 - **No hardware FPU:** `rv32im` runs `f32` and `f64` in software (roughly 45 to 95 instructions per `f32` op, and ~1,350 instructions for `libm::sinf`), so prefer integer arithmetic in hot loops.

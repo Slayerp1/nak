@@ -29,23 +29,25 @@ use nak_abi::{
     CURSOR_AUTO, DEFAULT_FONT_PX, DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL,
     DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK,
     EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT,
-    EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_MASK_BITS, EXT_OFFSET,
-    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
+    EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_MASK_BITS,
+    EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
     EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
     EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ITALIC, FONT_MONO,
     FONT_PX_MASK, FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
     FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
-    ICON_CLOSE, ICON_COUNT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE,
+    ICON_CLOSE, ICON_COUNT, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE,
+    IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SLOT_NONE,
+    IMAGE_TRANSPARENCY_SHIFT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE,
     LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
     LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
     LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
     MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL,
     MAX_IMAGE_DEST, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_VIRTUAL_PX,
     PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
-    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK,
-    ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_FLAG_VISIBLE, WATCH_MASK,
-    WATCH_SCROLL, WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
-    is_forbidden_metadata_char, is_in_valid_range, max_watch_entries,
+    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW, ROLE_BUTTON,
+    ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
+    WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WatchEntry, count_ext_record_words,
+    count_ext_words_before, is_forbidden_metadata_char, is_in_valid_range, max_watch_entries,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
 use scroll::OpenScroll;
@@ -124,6 +126,7 @@ const EXT_COMPONENTS: u32 = EXT_HOVER_PAINT
     | EXT_OFFSET
     | EXT_CQ_TRACK
     | EXT_VIRTUAL_LIST
+    | EXT_IMAGE
     | EXT_DRAG_CAPTURE
     | EXT_CURSOR_MASK
     | EXT_BORDER_SIDES_MASK;
@@ -146,6 +149,8 @@ const FOCUSABLE_ROLES: [u8; 6] = [
     ROLE_TAB,
 ];
 const PREEDIT_UNDERLINE_PX: u32 = 1;
+// The shadow of a picture is black at the alpha of the shadow the shader draws around a box, 0.4
+const IMAGE_SHADOW_ALPHA: u32 = 102;
 const NO_OWNER: u32 = u32::MAX;
 const NO_SIZE_BOUNDS: SizeBounds = SizeBounds {
     min_w: 0,
@@ -469,7 +474,7 @@ impl fmt::Display for LayoutError {
                 len,
             } => write!(
                 f,
-                "the {src_w} by {src_h} pixels of element {index}, {len} bytes at {offset:#010x}, are empty, of another length or outside the readable memory of the guest"
+                "the {src_w} by {src_h} pixels of element {index}, {len} bytes at {offset:#010x}, have no size in an image block, are of another length or lie outside the readable memory of the guest"
             ),
             Self::PixelScratchOverflow => write!(
                 f,
@@ -481,7 +486,7 @@ impl fmt::Display for LayoutError {
             ),
             Self::InvalidElementExt { index } => write!(
                 f,
-                "the ext record of element {index} is malformed, or moves an element in the flow by an offset"
+                "the ext record of element {index} is malformed, moves an element in the flow by an offset, or holds the fit, the sampling or the opacity of a picture on an element that is no picture"
             ),
             Self::InvalidExtTable {
                 ext_offset,
@@ -562,11 +567,11 @@ impl LayoutError {
         }
     }
 
-    fn from_pixels_element(index: usize, bg_color: u32, offset: u32, len: u32) -> Self {
+    fn from_pixels_element(index: usize, size_word: u32, offset: u32, len: u32) -> Self {
         Self::InvalidPixels {
             index,
-            src_w: bg_color & 0xFFFF,
-            src_h: bg_color >> 16,
+            src_w: size_word & 0xFFFF,
+            src_h: size_word >> 16,
             offset,
             len,
         }
@@ -1185,9 +1190,9 @@ impl CapturedFrame {
         })
     }
 
-    // Pass 0 sets `LAYOUT_HOST_SIZED` on an element whose record holds a sizing block and `LAYOUT_HOST_VIRTUAL` on one
-    // whose record holds a virtual block, and fails a guest that wrote either bit there, so on such an element the bit is
-    // the Host's
+    // Pass 0 sets `LAYOUT_HOST_SIZED` on an element whose record holds a sizing or an image block and `LAYOUT_HOST_VIRTUAL`
+    // on one whose record holds a virtual block, and fails a guest that wrote either bit there, so on such an element the
+    // bit is the Host's
     fn restore_guest_element(&self, elem: &UiElement) -> UiElement {
         let mask = if elem.ext_idx == 0 {
             0
@@ -1195,7 +1200,7 @@ impl CapturedFrame {
             read_valid_ext_mask(&self.ext_words, elem.ext_idx as usize).unwrap_or(0)
         };
         let mut written = *elem;
-        if (mask & EXT_SIZING) != 0 {
+        if (mask & (EXT_SIZING | EXT_IMAGE)) != 0 {
             written.layout_flags &= !LAYOUT_HOST_SIZED;
         }
         if (mask & EXT_VIRTUAL_LIST) != 0 {
@@ -1235,6 +1240,35 @@ impl CapturedFrame {
         } else {
             self.scale_permille()
         }
+    }
+
+    // @SECURITY The words of an image block come from the table Pass 0 checked, which the conversion to a scale never
+    // writes, so the size that keys the GPU image of a picture is the one its pixels were checked against. A picture of
+    // the host sink with no record has the size 0
+    fn read_image_block(&self, index: usize) -> [u32; 2] {
+        let ext_words = self.logical_ext_words();
+        let ext_idx = self.logical_elements()[index].ext_idx as usize;
+        find_layout_block(ext_words, ext_idx, EXT_IMAGE)
+            .map_or([0; 2], |block| [ext_words[block], ext_words[block + 1]])
+    }
+
+    fn read_image_size(&self, index: usize) -> ImageSize {
+        ImageSize::new(
+            self.read_image_block(index)[0],
+            self.find_block_scale(index),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn measure_image_content_w(&self, index: usize) -> i64 {
+        let elem = &self.elements()[index];
+        let size = self.read_image_size(index);
+        if elem.height == 0 {
+            return size.natural[0];
+        }
+        let pad_v = i64::from(elem.padding[0]) + i64::from(elem.padding[2]);
+        size.calculate_side((i64::from(elem.height) - pad_v).max(0), 1)
     }
 }
 
@@ -1584,7 +1618,8 @@ impl LayoutSolver {
     /// Lays out the validated snapshot and writes its visible `GpuPrimitive`s into `out_primitives` until it is full, with zero heap allocations once `scratch` is warm.
     /// A part runs only when its inputs changed since it last ran. Pass 1 runs for a new frame and when a preedit is composed now or was in the last solve, `measure_widths` and `measure_heights` for another size of the View, and `place_elements` for another rect or clamped scroll, so a solve that moves the pointer, the selection or the caret hit tests and emits over the visible elements.
     /// The text input named by `focused_field` gets its caret, its selection and a scroll that keeps the caret inside the field while `follows_caret` holds.
-    /// A picture leaves a primitive that draws nothing, which `place_images` fills once its pixels have a GPU image.
+    /// A picture leaves a primitive that draws its box with no pixels, which `place_images` points at the GPU image of its
+    /// pixels.
     pub fn solve(
         &mut self,
         view_rect: ClipRect,
@@ -1647,18 +1682,10 @@ impl LayoutSolver {
             let metrics = &mut fonts.metrics;
             let has_cq = !self.frame.cq_nodes.is_empty();
             match (self.frame.aligns_baselines, has_cq) {
-                (false, false) => {
-                    self.measure_heights::<false, false>(viewport_h, scale_permille, metrics)
-                }
-                (false, true) => {
-                    self.measure_heights::<false, true>(viewport_h, scale_permille, metrics)
-                }
-                (true, false) => {
-                    self.measure_heights::<true, false>(viewport_h, scale_permille, metrics)
-                }
-                (true, true) => {
-                    self.measure_heights::<true, true>(viewport_h, scale_permille, metrics)
-                }
+                (false, false) => self.measure_heights::<false, false>(viewport_h, metrics),
+                (false, true) => self.measure_heights::<false, true>(viewport_h, metrics),
+                (true, false) => self.measure_heights::<true, false>(viewport_h, metrics),
+                (true, true) => self.measure_heights::<true, true>(viewport_h, metrics),
             }
             self.measure_key = Some(measure_key);
             self.place_key = None;
@@ -1720,7 +1747,7 @@ impl LayoutSolver {
         }
     }
 
-    /// A picture `place` hands no slot keeps the primitive that draws nothing, and counts in the returned number.
+    /// A picture `place` hands no slot draws its box with no pixels, and counts in the returned number.
     pub fn place_images(
         &self,
         out_primitives: &mut [GpuPrimitive],
@@ -1733,10 +1760,8 @@ impl LayoutSolver {
                 dropped += 1;
                 continue;
             };
-            out_primitives[placement.primitive_index] = GpuPrimitive {
-                kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, slot),
-                ..placement.primitive
-            };
+            out_primitives[placement.primitive_index].kind_and_offset =
+                GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, slot);
         }
         dropped
     }
@@ -2235,9 +2260,12 @@ impl LayoutSolver {
         let fills_width = (flags & LAYOUT_EXPAND_W) != 0
             && ((flags & LAYOUT_TEXT_WRAP) != 0 || is_text_input(flags));
         let has_text = elem.text_len > 0 || is_text_input(flags);
-        let measures_width = elem.width == 0 && has_text && !fills_width && !is_pixels(flags);
+        // @INVARIANT Pass 0 and the host sink set `LAYOUT_HOST_SIZED` on every picture, so the instance of the elements with
+        // no bounds holds no test of the picture
+        let is_picture = IS_SIZED && is_pixels(flags);
+        let measures_width = elem.width == 0 && has_text && !fills_width && !is_picture;
         let counts_lines =
-            elem.height == 0 && has_text && !is_pixels(flags) && (flags & LAYOUT_TEXT_WRAP) == 0;
+            elem.height == 0 && has_text && !is_picture && (flags & LAYOUT_TEXT_WRAP) == 0;
         let text = if measures_width || counts_lines {
             let size = metrics.find_size(resolve_font_size(elem.font_size));
             measure_unwrapped_text(size, self.get_element_text(i), measures_width)
@@ -2264,8 +2292,8 @@ impl LayoutSolver {
             } else {
                 i64::from(maxima.max_child_w)
             };
-            let text_w = if is_pixels(flags) {
-                to_device_size(elem.bg_color & 0xFFFF, scale_permille).into()
+            let text_w = if is_picture {
+                self.frame.measure_image_content_w(i)
             } else {
                 i64::from(text.w)
             };
@@ -2368,6 +2396,7 @@ impl LayoutSolver {
             return bounds.cut_width(basis.max(p_inner_w));
         }
         let pref_w = i64::from(self.intrinsic[index].pref_w);
+        // @INVARIANT A picture with no width keeps the width of its pixels past its parent, as an `<img>` does
         if elem.width == 0 && !is_pixels(flags) {
             let w = if pref_w > p_inner_w {
                 self.calculate_overflowing_width(index, p_inner_w)
@@ -2683,8 +2712,7 @@ impl LayoutSolver {
                     } else {
                         self.scratch[i].w = width.max(p_inner_w);
                     }
-                } else if elem.width == 0 && !is_pixels(flags) {
-                    // @INVARIANT The shader stretches a pixel buffer over its box, so a buffer keeps the width of its pixels past the parent
+                } else if elem.width == 0 {
                     // @PERF Only a child wider than a parent that scrolls on x leaves the loop, and every other child is cut at the
                     // inner width of its parent with no branch
                     let w = self.scratch[i].w;
@@ -2772,7 +2800,7 @@ impl LayoutSolver {
             self.frame.cq_font_px_26_6[index] = font_px_26_6;
             let elem = self.frame.elements()[index];
             let flags = elem.layout_flags;
-            if (node.flags & CQ_WIDTH_FLAGS) == 0 || (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
+            if !node.moves_width || (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
                 continue;
             }
             if elem.width != 0 {
@@ -2792,7 +2820,7 @@ impl LayoutSolver {
                 && ((flags & LAYOUT_TEXT_WRAP) != 0 || is_text_input(flags));
             let has_text = elem.text_len > 0 || is_text_input(flags);
             let text_w = if is_pixels(flags) {
-                to_device_size(elem.bg_color & 0xFFFF, scale_permille).into()
+                self.frame.measure_image_content_w(index)
             } else if has_text && !fills_width {
                 let size = self.find_text_size(index, metrics);
                 i64::from(measure_unwrapped_text(size, self.get_element_text(index), true).w)
@@ -2851,7 +2879,6 @@ impl LayoutSolver {
     fn measure_heights<const ALIGNS_BASELINES: bool, const HAS_CQ: bool>(
         &mut self,
         viewport_h: i64,
-        scale_permille: u16,
         metrics: &mut impl FontMetrics,
     ) {
         let n = self.frame.elements.len();
@@ -2869,23 +2896,12 @@ impl LayoutSolver {
             let mut h = if elem.height > 0 {
                 elem.height as i64
             } else {
-                self.measure_content_height::<ALIGNS_BASELINES, HAS_CQ>(
-                    i,
-                    &elem,
-                    false,
-                    scale_permille,
-                    metrics,
-                )
+                self.measure_content_height::<ALIGNS_BASELINES, HAS_CQ>(i, &elem, false, metrics)
             };
             // @PERF One test sends a box with bounds and a scroll container out of line, so the loop tests no more than it
             // did before the scroll. One test more at the top of this loop made the solve of the dashboard 3 % slower
             if (flags & (LAYOUT_HOST_SIZED | SCROLL_BITS | LAYOUT_HOST_VIRTUAL)) != 0 {
-                h = self.measure_bounded_height::<ALIGNS_BASELINES, HAS_CQ>(
-                    i,
-                    h,
-                    scale_permille,
-                    metrics,
-                );
+                h = self.measure_bounded_height::<ALIGNS_BASELINES, HAS_CQ>(i, h, metrics);
             }
             let h = h.min(MAX_PX.into()) as i32;
             self.scratch[i].h = h;
@@ -2952,7 +2968,6 @@ impl LayoutSolver {
         i: usize,
         elem: &UiElement,
         counts_lines: bool,
-        scale_permille: u16,
         metrics: &mut impl FontMetrics,
     ) -> i64 {
         let flags = elem.layout_flags;
@@ -2982,8 +2997,9 @@ impl LayoutSolver {
             let gaps = i64::from(child_count.saturating_sub(1)) * gap;
             i64::from(self.scratch[i].used_child_h) + gaps
         };
+        // The `text_len` of a picture counts its bytes, and `measure_bounded_height` gives a picture its height
         let text_h = if is_pixels(flags) {
-            to_device_size(elem.bg_color >> 16, scale_permille).into()
+            0
         } else if elem.text_len > 0 || is_text_input(flags) {
             let size = if HAS_CQ {
                 self.find_text_size(i, metrics)
@@ -3017,7 +3033,7 @@ impl LayoutSolver {
             (i64::from(inner_h) - used_child_h - total_gaps_h).max(0) as i32;
     }
 
-    // @PERF Stays cold and out of line, so the Pass 2 loop keeps its registers and its stack frame for the rows that hand out no width, the lesson of `record_image_placement` in Pass 4
+    // @PERF Stays cold and out of line, so the Pass 2 loop keeps its registers and its stack frame for the rows that hand out no width, the lesson of `emit_image_primitives` in Pass 4
     #[cold]
     #[inline(never)]
     fn hand_out_permille_widths(&mut self, row: usize, inner_w: i64) -> i64 {
@@ -3678,6 +3694,7 @@ impl LayoutSolver {
             node.source = sources[node.index as usize];
             node.source != NO_TRACK
         });
+        let mut moves_widths = false;
         for node in &mut nodes {
             let index = node.index as usize;
             let lengths = read_block(index, EXT_CQ_LERP);
@@ -3701,9 +3718,13 @@ impl LayoutSolver {
             node.floor =
                 CqLengths::from_floor_block(lengths, node.flags, scale_permille, &node.full);
             node.full_pref_w = self.intrinsic[index].pref_w;
+            // @PERF Decided at the capture, as a test in every solve made the solve of 10,000 fluid cards 1.1 to 1.3 % slower
+            let follows_aspect = is_pixels(elem.layout_flags) && elem.width == 0;
+            node.moves_width =
+                (flags & CQ_WIDTH_FLAGS) != 0 || (follows_aspect && (flags & CQ_LERP_HEIGHT) != 0);
+            moves_widths |= node.moves_width;
         }
         nodes.sort_unstable_by_key(|node| (node.parent, node.index));
-        let moves_widths = nodes.iter().any(|node| (node.flags & CQ_WIDTH_FLAGS) != 0);
         let element_count = elements.len();
         self.frame.cq_nodes = nodes;
         self.frame.cq_font_px_26_6.clear();
@@ -3906,24 +3927,19 @@ impl LayoutSolver {
                 dropped += 1;
             } else if has_visible_box {
                 if shows_pixels {
-                    if !self.record_image_placement(i, &elem, written, parent_clip) {
-                        dropped += 1;
-                        continue;
-                    }
-                    out_primitives[written] = GpuPrimitive::default();
-                } else {
-                    let border_sides = read_border_sides(&self.frame.ext_words, &elem);
-                    out_primitives[written] = build_box_primitive(
-                        elem,
-                        border_sides,
-                        x,
-                        y,
-                        w,
-                        h,
+                    self.emit_image_primitives(
+                        i,
+                        &elem,
                         parent_clip,
-                        PRIM_KIND_BOX,
+                        out_primitives,
+                        &mut written,
+                        &mut dropped,
                     );
+                    continue;
                 }
+                let border_sides = read_border_sides(&self.frame.ext_words, &elem);
+                out_primitives[written] =
+                    build_box_primitive(elem, border_sides, x, y, w, h, parent_clip, PRIM_KIND_BOX);
                 written += 1;
             }
 
@@ -4394,30 +4410,44 @@ impl LayoutSolver {
     // @PERF Kept cold and out of line so the Pass 4 loop preserves registers and stack layout for non-pixel elements.
     // Inlined into the loop, dragging 100,006-element dashboards measured 1.1 to 2.6% slower alongside two DOOM views,
     // and 0.7 to 4.8% slower with four dashboards.
+    // A picture draws its box through a slot that samples nothing until `place_images` hands it its GPU image. Its shadow
+    // goes before it when the slot holds both, so a full slot drops the shadow and keeps the picture
     #[cold]
     #[inline(never)]
-    fn record_image_placement(
+    fn emit_image_primitives(
         &mut self,
         index: usize,
         elem: &UiElement,
-        primitive_index: usize,
         parent_clip: ClipRect,
-    ) -> bool {
+        out_primitives: &mut [GpuPrimitive],
+        written: &mut usize,
+        dropped: &mut usize,
+    ) {
         let LayoutNodeScratch { x, y, w, h, .. } = self.get_solved_nodes()[index];
-        let start = self.frame.snap_text_offsets[index] as usize;
-        let pixels = start..start + elem.text_len as usize;
-        // @SECURITY A host frame copies no pixels, so its RGBA element finds no bytes here and gets no GPU image
-        if self
-            .frame
-            .rgba_scratch
-            .get(pixels.clone())
-            .is_none_or(<[u8]>::is_empty)
-        {
-            return false;
+        let [size_word, mode] = self.frame.read_image_block(index);
+        let content = [
+            w - i32::from(elem.padding[1]) - i32::from(elem.padding[3]),
+            h - i32::from(elem.padding[0]) - i32::from(elem.padding[2]),
+        ];
+        let content = content.map(|side| i64::from(side.max(0)));
+        let size = ImageSize::new(size_word, self.frame.find_block_scale(index));
+        let dest = size.calculate_dest(mode & IMAGE_FIT_MASK, content);
+        let opacity = u8::MAX - (mode >> IMAGE_TRANSPARENCY_SHIFT) as u8;
+        if elem.shadow_blur > 0 && *written + 1 < out_primitives.len() {
+            let shadow = UiElement {
+                bg_color: (IMAGE_SHADOW_ALPHA * u32::from(opacity) + 127) / 255,
+                ..*elem
+            };
+            out_primitives[*written] =
+                build_box_primitive(shadow, 0, x, y, w, h, parent_clip, PRIM_KIND_SHADOW);
+            *written += 1;
+        } else if elem.shadow_blur > 0 {
+            *dropped += 1;
         }
+        let border_sides = read_border_sides(&self.frame.ext_words, elem);
         let primitive = build_box_primitive(
             *elem,
-            read_border_sides(&self.frame.ext_words, elem),
+            border_sides,
             x,
             y,
             w,
@@ -4425,24 +4455,31 @@ impl LayoutSolver {
             parent_clip,
             PRIM_KIND_IMAGE,
         );
-        let dest = [w, h].map(|side| side.clamp(1, MAX_IMAGE_DEST as i32) as u32);
-        self.image_placements.push(ImagePlacement {
-            primitive_index,
-            primitive: GpuPrimitive {
-                bg_color: 0,
-                shadow_blur: GpuPrimitive::pack_image_dest(dest),
-                border_width_and_sides: primitive.border_width_and_sides
-                    | GpuPrimitive::pack_image_fields(dest, u8::MAX, true),
-                ..primitive
-            },
-            pixels,
-            offset: elem.text_offset,
-            buffer_size: [elem.bg_color as u16, (elem.bg_color >> 16) as u16],
-        });
-        true
+        let is_nearest = (mode & IMAGE_PIXELATED) != 0;
+        out_primitives[*written] = GpuPrimitive {
+            shadow_blur: GpuPrimitive::pack_image_dest(dest),
+            kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, IMAGE_SLOT_NONE),
+            border_width_and_sides: primitive.border_width_and_sides
+                | GpuPrimitive::pack_image_fields(dest, opacity, is_nearest),
+            ..primitive
+        };
+        let start = self.frame.snap_text_offsets[index] as usize;
+        let pixels = start..start + elem.text_len as usize;
+        // @SECURITY A host frame copies no pixels, so its picture finds no bytes here, gets no GPU image and draws its box
+        if (self.frame.rgba_scratch.get(pixels.clone())).is_some_and(|bytes| !bytes.is_empty()) {
+            self.image_placements.push(ImagePlacement {
+                primitive_index: *written,
+                pixels,
+                offset: elem.text_offset,
+                buffer_size: [size_word as u16, (size_word >> 16) as u16],
+            });
+        } else {
+            *dropped += 1;
+        }
+        *written += 1;
     }
 
-    // @PERF Stays cold and out of line like `record_image_placement`, so the emit loop keeps its registers for the elements with no paint
+    // @PERF Stays cold and out of line like `emit_image_primitives`, so the emit loop keeps its registers for the elements with no paint
     #[cold]
     #[inline(never)]
     fn apply_paint(&mut self, index: usize, is_pressed: bool, elem: &mut UiElement) {
@@ -4700,8 +4737,8 @@ impl ElementSink for &mut LayoutSolver {
         } else {
             self.frame.ext_words[ext_idx - 1]
         };
-        if (mask & (EXT_SIZING | EXT_VIRTUAL_LIST)) != 0 {
-            if (mask & EXT_SIZING) != 0 {
+        if (mask & (EXT_SIZING | EXT_VIRTUAL_LIST | EXT_IMAGE)) != 0 {
+            if (mask & (EXT_SIZING | EXT_IMAGE)) != 0 {
                 element.layout_flags |= LAYOUT_HOST_SIZED;
             }
             if (mask & EXT_VIRTUAL_LIST) != 0 {
@@ -4879,13 +4916,11 @@ struct ComposedField {
     preedit: Range<usize>,
 }
 
-#[rustfmt::skip]
 struct ImagePlacement {
-    primitive_index : usize,
-    primitive       : GpuPrimitive,
-    pixels          : Range<usize>,
-    offset          : u32,
-    buffer_size     : [u16; 2],
+    primitive_index: usize,
+    pixels: Range<usize>,
+    offset: u32,
+    buffer_size: [u16; 2],
 }
 
 struct BaselineLine {
@@ -5034,6 +5069,7 @@ struct CqNode {
     track_floor : u16,
     track_ceil  : u16,
     flags       : u8,
+    moves_width : bool,
     full        : CqLengths,
     floor       : CqLengths,
     full_pref_w : i32,
@@ -5076,6 +5112,64 @@ impl CqNode {
     }
 }
 
+// The width and the height of the pixels of a picture, which are its logical size, and that size in device pixels with
+// each side converted like any length
+struct ImageSize {
+    src: [i64; 2],
+    natural: [i64; 2],
+}
+
+impl ImageSize {
+    fn new(size_word: u32, scale_permille: u16) -> Self {
+        let src = [size_word & 0xFFFF, size_word >> 16];
+        Self {
+            src: src.map(i64::from),
+            natural: src.map(|px| to_device_size(px, scale_permille).into()),
+        }
+    }
+
+    // Each natural side converts like a length, which the aspect can put one pixel off
+    fn calculate_side(&self, given: i64, axis: usize) -> i64 {
+        if given == self.natural[axis] {
+            return self.natural[1 - axis];
+        }
+        self.calculate_aspect_side(given, axis)
+    }
+
+    // A picture with no image block reads 0 by 0 pixels
+    fn calculate_aspect_side(&self, given: i64, axis: usize) -> i64 {
+        let [src, other] = [self.src[axis], self.src[1 - axis]];
+        if src == 0 {
+            return self.natural[1 - axis];
+        }
+        (2 * given * other + src) / (2 * src)
+    }
+
+    // Both sides come from the aspect alone, so a box with one side from `calculate_side` draws contain and cover at its
+    // size, and a natural side next to a side of the box puts no contain past the box and no cover short of it
+    fn calculate_dest(&self, fit: u32, content: [i64; 2]) -> [u32; 2] {
+        let natural = self.natural;
+        let by_width = [content[0], self.calculate_aspect_side(content[0], 0)];
+        let by_height = [self.calculate_aspect_side(content[1], 1), content[1]];
+        let fits_width = by_height[0] == content[0];
+        let contain = if by_width[1] > content[1] || fits_width {
+            by_height
+        } else {
+            by_width
+        };
+        let dest = match fit {
+            _ if content == natural => natural,
+            IMAGE_FIT_COVER if by_width[1] < content[1] || fits_width => by_height,
+            IMAGE_FIT_COVER => by_width,
+            IMAGE_FIT_FILL => content,
+            IMAGE_FIT_NONE => natural,
+            IMAGE_FIT_SCALE_DOWN if natural[0] <= contain[0] && natural[1] <= contain[1] => natural,
+            _ => contain,
+        };
+        dest.map(|side| side.clamp(1, MAX_IMAGE_DEST.into()) as u32)
+    }
+}
+
 #[derive(Copy, Clone)]
 struct SizeBounds {
     min_w: i64,
@@ -5086,7 +5180,7 @@ struct SizeBounds {
 
 impl SizeBounds {
     fn read_sizing_block(ext_words: &[u32], ext_idx: usize) -> Self {
-        let Some(block) = find_sizing_block(ext_words, ext_idx) else {
+        let Some(block) = find_layout_block(ext_words, ext_idx, EXT_SIZING) else {
             return NO_SIZE_BOUNDS;
         };
         let [width_word, height_word] = [ext_words[block], ext_words[block + 1]];
@@ -5186,10 +5280,12 @@ impl ElementVisitor for Pass0Visitor<'_> {
                 cold_path();
                 return Err(LayoutError::InvalidElementExt { index });
             }
-            // @PERF A record with a lengths block, a cursor hint or a virtual block is checked inside the branch of the sizing
-            // block, so a record with paints only passes one test here, as it did before the lengths
-            if (mask & (EXT_SIZING | EXT_CQ_LERP | EXT_CURSOR_MASK | EXT_VIRTUAL_LIST)) != 0 {
-                if (mask & EXT_SIZING) != 0 {
+            // @PERF A record with a lengths block, a cursor hint, a virtual block or an image block is checked inside the
+            // branch of the sizing block, so a record with paints only passes one test here, as it did before the lengths
+            if (mask & (EXT_SIZING | EXT_CQ_LERP | EXT_CURSOR_MASK | EXT_VIRTUAL_LIST | EXT_IMAGE))
+                != 0
+            {
+                if (mask & (EXT_SIZING | EXT_IMAGE)) != 0 {
                     // @SECURITY The bit the Host sets here would hide the same bit of the guest from the walk that finds
                     // the first unsupported element, so the guest bit fails the element now
                     if (elem.layout_flags & LAYOUT_HOST_SIZED) != 0 {
@@ -5200,8 +5296,10 @@ impl ElementVisitor for Pass0Visitor<'_> {
                 }
                 self.awaits_cq_nodes |= (mask & EXT_CQ_LERP) != 0;
                 self.has_cursor_hints |= (mask & EXT_CURSOR_MASK) != 0;
-                if (mask & EXT_VIRTUAL_LIST) != 0 {
-                    self.capture_virtual_list(index, elem, mask)?;
+                // @PERF The image block is checked out of the loop with the virtual block. Its check inside the loop made
+                // Pass 0 of 10,000 cards 4.2 % slower and of 200 lists of 50 rows 8.0 %, frames that hold neither block
+                if (mask & (EXT_VIRTUAL_LIST | EXT_IMAGE)) != 0 {
+                    self.capture_image_and_virtual_blocks(index, elem, mask)?;
                 }
             }
         }
@@ -5214,7 +5312,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
                 index,
                 elem.id,
                 elem.layout_flags,
-                elem.bg_color,
+                elem.ext_idx,
                 elem.text_offset,
                 elem.text_len,
             )?
@@ -5251,13 +5349,23 @@ impl ElementVisitor for Pass0Visitor<'_> {
 impl Pass0Visitor<'_> {
     #[cold]
     #[inline(never)]
-    fn capture_virtual_list(
+    fn capture_image_and_virtual_blocks(
         &mut self,
         index: usize,
         elem: &mut UiElement,
         mask: u32,
     ) -> Result<(), LayoutError> {
         let flags = elem.layout_flags;
+        if (mask & EXT_IMAGE) != 0 {
+            // @SECURITY An image block sizes and draws the pixels of a picture, so a block on any other element fails the
+            // frame
+            if (flags & LEAF_KIND_MASK) != PIXELS_LEAF {
+                return Err(LayoutError::InvalidElementExt { index });
+            }
+            if (mask & EXT_VIRTUAL_LIST) == 0 {
+                return Ok(());
+            }
+        }
         if (flags & LAYOUT_HOST_VIRTUAL) != 0 {
             let written = UiElement {
                 layout_flags: flags & !LAYOUT_HOST_SIZED,
@@ -5304,7 +5412,7 @@ impl Pass0Visitor<'_> {
         index: usize,
         id: u64,
         flags: u32,
-        bg_color: u32,
+        ext_idx: u32,
         offset: u32,
         len: u32,
     ) -> Result<Option<u32>, LayoutError> {
@@ -5343,7 +5451,9 @@ impl Pass0Visitor<'_> {
             return Ok(Some(kept_len));
         }
         if leaf_kind == PIXELS_LEAF {
-            self.copy_rgba_pixels(arena, index, bg_color, offset, len)?;
+            let block = find_layout_block(self.ext_words, ext_idx as usize, EXT_IMAGE);
+            let size_word = block.map_or(0, |block| self.ext_words[block]);
+            self.copy_rgba_pixels(arena, index, size_word, offset, len)?;
             return Ok(Some(len));
         }
         Ok(None)
@@ -5357,19 +5467,19 @@ impl Pass0Visitor<'_> {
         &mut self,
         arena: &GuestArena,
         index: usize,
-        bg_color: u32,
+        size_word: u32,
         offset: u32,
         len: u32,
     ) -> Result<(), LayoutError> {
         // @SECURITY The length is exactly `src_w * src_h * 4` with neither side 0, so the upload into a GPU image of that size
-        // copies every pixel and reads no byte past the snapshot.
-        let src_w = bg_color & 0xFFFF;
-        let src_h = bg_color >> 16;
+        // copies every pixel and reads no byte past the snapshot. A leaf with no image block has the size 0 and fails here.
+        let src_w = size_word & 0xFFFF;
+        let src_h = size_word >> 16;
         let expected_bytes = (src_w as u64) * (src_h as u64) * 4;
         if src_w == 0 || src_h == 0 || expected_bytes != (len as u64) {
             cold_path();
             return Err(LayoutError::from_pixels_element(
-                index, bg_color, offset, len,
+                index, size_word, offset, len,
             ));
         }
         let start = self.rgba_scratch.len();
@@ -5390,7 +5500,7 @@ impl Pass0Visitor<'_> {
             Err(AppendError::InvalidRange) => {
                 cold_path();
                 Err(LayoutError::from_pixels_element(
-                    index, bg_color, offset, len,
+                    index, size_word, offset, len,
                 ))
             }
             Err(AppendError::OutputFull) => {
@@ -5580,6 +5690,16 @@ fn has_valid_layout_blocks(record: &[u32]) -> bool {
             return false;
         }
     }
+    if (mask & EXT_IMAGE) != 0 {
+        let block = count_ext_words_before(mask, EXT_IMAGE);
+        let mode = record[block + 1];
+        if (mode & !IMAGE_MODE_BITS) != 0
+            || (mode & IMAGE_FIT_MASK) > IMAGE_FIT_NONE
+            || (record[block + 2] | record[block + 3]) != 0
+        {
+            return false;
+        }
+    }
     if (mask & EXT_OFFSET) == 0 {
         return (mask & OFFSET_PERMILLE_BITS) == 0;
     }
@@ -5597,17 +5717,18 @@ fn has_valid_layout_blocks(record: &[u32]) -> bool {
 }
 
 // @SECURITY Pass 0 refuses a `LAYOUT_HOST_SIZED` the guest wrote and sets it only on an element whose record holds a
-// sizing block. The block is found behind the mask of that record as well, which Pass 0 checked whole
-fn find_sizing_block(ext_words: &[u32], ext_idx: usize) -> Option<usize> {
+// sizing or an image block. The block is found behind the mask of that record as well, which Pass 0 checked whole
+fn find_layout_block(ext_words: &[u32], ext_idx: usize, component: u32) -> Option<usize> {
     let mask = if ext_idx == 0 {
         0
     } else {
         ext_words[ext_idx - 1]
     };
-    ((mask & EXT_SIZING) != 0).then(|| ext_idx - 1 + count_ext_words_before(mask, EXT_SIZING))
+    ((mask & component) != 0).then(|| ext_idx - 1 + count_ext_words_before(mask, component))
 }
 
-// @INVARIANT Pass 0 and the host sink set `LAYOUT_HOST_SIZED` on every element whose record holds a sizing block, so an element without the bit has no bounds and pays one test of its flags
+// @INVARIANT Pass 0 and the host sink set `LAYOUT_HOST_SIZED` on every element whose record holds a sizing or an image
+// block, so an element without the bit has no bounds and pays one test of its flags
 #[inline(always)]
 fn read_size_bounds(ext_words: &[u32], elem: &UiElement) -> SizeBounds {
     if (elem.layout_flags & LAYOUT_HOST_SIZED) == 0 {
@@ -5624,7 +5745,7 @@ fn write_scaled_sizing_block(
     ext_idx: u32,
     scale_permille: u16,
 ) {
-    let Some(block) = find_sizing_block(logical_ext_words, ext_idx as usize) else {
+    let Some(block) = find_layout_block(logical_ext_words, ext_idx as usize, EXT_SIZING) else {
         return;
     };
     let to_bound = |px: u32| to_device_size(px, scale_permille).min(u16::MAX.into());
@@ -5778,8 +5899,8 @@ const fn calculate_text_halves(align: u32) -> i64 {
     }
 }
 
-// @INVARIANT Pass 0 and the host sink set `LAYOUT_HOST_SIZED` on every element whose record holds a sizing block, so a
-// container without the bit has `gap` between its lines and reads no ext word
+// @INVARIANT Pass 0 and the host sink set `LAYOUT_HOST_SIZED` on every element whose record holds a sizing or an image
+// block, so a container without the bit has `gap` between its lines and reads no ext word
 #[inline(always)]
 fn read_line_gap(ext_words: &[u32], elem: &UiElement) -> i64 {
     if (elem.layout_flags & LAYOUT_HOST_SIZED) == 0 {
@@ -5792,7 +5913,7 @@ fn read_line_gap(ext_words: &[u32], elem: &UiElement) -> i64 {
 #[cold]
 #[inline(never)]
 fn read_sized_line_gap(ext_words: &[u32], ext_idx: u32, gap: u16) -> i64 {
-    let line_gap_plus_one = find_sizing_block(ext_words, ext_idx as usize)
+    let line_gap_plus_one = find_layout_block(ext_words, ext_idx as usize, EXT_SIZING)
         .map_or(0, |block| ext_words[block + 2] & 0xFFFF);
     match line_gap_plus_one {
         0 => gap.into(),
@@ -5874,7 +5995,6 @@ fn scale_to_current(px: u32, current_px: u32, full_px: u32) -> u32 {
     }
 }
 
-// @INVARIANT A picture keeps its bg_color, which holds the size of its pixels
 fn paint_fields(
     elem: &mut UiElement,
     fields: u32,
@@ -5884,7 +6004,7 @@ fn paint_fields(
 ) {
     let [radius_low, radius_high, border_width, shadow_blur] = block[3].to_le_bytes();
     let to_line = |px: u8| to_device_size(px.into(), scale_permille).min(u8::MAX.into()) as u8;
-    if (fields & EXT_PAINT_BG) != 0 && !is_pixels(elem.layout_flags) {
+    if (fields & EXT_PAINT_BG) != 0 {
         elem.bg_color = block[0];
     }
     if (fields & EXT_PAINT_BORDER_COLOR) != 0 {

@@ -491,7 +491,9 @@ fn write_card(ui: &mut Ui) {
             .expand_w()
             .cq_linear()
             .cq_h(120, 260)
-            .cq_radius(4, 12);
+            .cq_radius(4, 12)
+            .fit_fill()
+            .pixelated();
         ui.pixels(shot, &SHOT_PIXELS, SHOT_WIDTH, SHOT_HEIGHT);
         let body = Style::new()
             .col()

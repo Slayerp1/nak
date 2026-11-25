@@ -588,7 +588,11 @@ fn write_page(frame: &Frame, ui: &mut Ui, game: &Game) {
     ui.container(page, |ui| {
         match game.stop {
             None => {
-                let picture = Style::new().w(picture_w).h(picture_h);
+                let picture = Style::new()
+                    .w(picture_w)
+                    .h(picture_h)
+                    .fit_fill()
+                    .pixelated();
                 let pixels = unsafe { &(*SCREEN.as_ptr()).pixels };
                 ui.pixels(picture, pixels, SCREEN_WIDTH, SCREEN_HEIGHT);
             }

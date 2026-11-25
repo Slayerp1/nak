@@ -17,8 +17,9 @@ use crate::scroll::{HORIZONTAL, SCROLLBAR_BAND_PX, THUMB_HOT_FILL, THUMB_REST_FI
 use crate::settings::SettingsState;
 use nak_abi::{
     A11Y_DISABLED, A11Y_MODAL, BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP, CONTAINER_COL,
-    CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
-    FRAME_OUTPUT_HOLD, ICON_PLUS, MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON, ROLE_CHECKBOX,
+    CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, EXT_IMAGE_BLOCK_WORDS,
+    EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOLD,
+    ICON_PLUS, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON, ROLE_CHECKBOX,
     ROLE_DIALOG, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE,
     WATCH_NONE, WATCH_SIZE_AND_VISIBILITY, max_watch_entries,
 };
@@ -352,6 +353,14 @@ impl LayoutSolver {
     pub(crate) fn raise_output_flags(&mut self, output_flags: u32) {
         self.frame.output_flags |= output_flags;
     }
+
+    /// The width and the height of the pixels of the picture `index`.
+    pub(crate) fn read_pixels_size(&self, index: usize) -> [u32; 2] {
+        self.frame
+            .read_image_size(index)
+            .src
+            .map(|side| side as u32)
+    }
 }
 
 #[repr(C, align(64))]
@@ -422,10 +431,19 @@ impl TestArena {
         solver.capture_and_validate_pass0(&self.view(), [0, 0])
     }
 
-    fn write_words(&mut self, offset: u32, words: &[u32]) {
+    pub(crate) fn write_words(&mut self, offset: u32, words: &[u32]) {
         let start = offset as usize;
         let bytes: &[u8] = bytemuck::cast_slice(words);
         self.as_bytes_mut()[start..start + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Writes `words` as the ext table at the end of the Frame Arena and returns the bytes of the frame tail it takes.
+    pub(crate) fn write_ext_table(&mut self, words: &[u32]) -> u32 {
+        let bytes = size_of_val(words) as u32;
+        let table = self.layout.frame_arena_offset + self.layout.frame_arena_size - bytes;
+        self.write_words(table, words);
+        self.ext = [table, words.len() as u32];
+        bytes
     }
 
     pub(crate) fn write_text_input(&mut self, offset: u32, len: u32, bytes: &[u8]) {
@@ -453,19 +471,22 @@ impl HostFrame {
 fn measure_pixels_pass0(width: u32, height: u32) {
     let bytes = width * height * 4;
     let mut arena = TestArena::new();
-    let frame_end = arena.layout.frame_arena_offset + arena.layout.frame_arena_size;
-    let pixels = frame_end - bytes;
+    let table_bytes = arena.write_ext_table(&build_image_record(width, height, 0));
+    let frame_end = arena.layout.frame_arena_offset + arena.layout.frame_arena_size - table_bytes;
+    let pixels = (frame_end - bytes) & !63;
     arena.as_bytes_mut()[pixels as usize..frame_end as usize].fill(0x5A);
     let picture = UiElement {
         parent_idx: u32::MAX,
         layout_flags: PIXELS_LEAF,
         text_offset: pixels,
         text_len: bytes,
-        bg_color: width | (height << 16),
+        ext_idx: 1,
         ..UiElement::default()
     };
     let mut solver = LayoutSolver::new();
-    arena.capture(&mut solver, &[picture], bytes).unwrap();
+    arena
+        .capture(&mut solver, &[picture], frame_end + table_bytes - pixels)
+        .unwrap();
     let view = arena.view();
     let name = format!("Pass 0 of one {width}x{height} pixels element");
     measure(&name, "byte", || {
@@ -1006,6 +1027,21 @@ fn assert_solves_like_a_new_solver(
     assert_eq!(collect_state(kept), collect_state(&fresh));
 }
 
+/// The ext record of a picture of `width` by `height` pixels whose word 1 is `mode`.
+pub(crate) const fn build_image_record(width: u32, height: u32, mode: u32) -> [u32; 5] {
+    [EXT_IMAGE, width | height << 16, mode, 0, 0]
+}
+
+/// The size a `PRIM_KIND_IMAGE` draws its picture at, from its low 16 and its high 4 bits.
+pub(crate) fn read_image_dest(primitive: &GpuPrimitive) -> [u32; 2] {
+    let fields = primitive.border_width_and_sides;
+    let low = primitive.shadow_blur;
+    [
+        low & 0xFFFF | (fields >> 24 & 0xF) << 16,
+        low >> 16 | (fields >> 28) << 16,
+    ]
+}
+
 pub(crate) fn capture_host_frame(
     solver: &mut LayoutSolver,
     write: impl FnOnce(&mut Ui<&mut LayoutSolver>),
@@ -1216,10 +1252,10 @@ fn pass0_and_a_hidden_frame_refuse_a_range_that_leaves_out_the_viewport_they_wer
 }
 
 // Catches Pass 0 rejecting a picture, a text, a text input, an ext record, a record with only bounds, only lengths or only a
-// track, a record with every block, a line gap, lengths, a track and offsets, or a stack aligned at the end at the edge where
-// its rejection in the hostile .nak suite starts, a sizing or an offset block read at another word, a picture that loses its
-// pixels or its paint once placed or is rejected at an odd address, a field of one line that keeps the line breaks its
-// guest wrote or a field of many lines that loses them, and a failed frame that leaves elements to solve.
+// track, the longest record of a column and of a picture, a line gap, lengths, a track and offsets, or a stack aligned at the
+// end at the edge where its rejection in the hostile .nak suite starts, a sizing or an offset block read at another word, a
+// picture that loses its pixels or its paint once placed or is rejected at an odd address, a field of one line that keeps the
+// line breaks its guest wrote or a field of many lines that loses them, and a failed frame that leaves elements to solve.
 #[test]
 fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let mut arena = TestArena::new();
@@ -1233,11 +1269,13 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         ..GpuPrimitive::default()
     };
     let mut prims = vec![stale; PRIMITIVE_CAPACITY];
+    let stretched = build_image_record(4, 2, IMAGE_FIT_FILL | IMAGE_PIXELATED);
+    let record_bytes = arena.write_ext_table(&stretched);
     for pixels_offset in [layout.rodata_offset, layout.rodata_offset + 1] {
         let valid_rgba = [UiElement {
             parent_idx: u32::MAX,
             layout_flags: PIXELS_LEAF,
-            bg_color: 4 | (2 << 16),
+            bg_color: PAINT_REST_BG,
             border_color: 0xCBA6F7FF,
             border_width: 2,
             corner_radius: 8,
@@ -1245,9 +1283,12 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
             text_len: 32,
             width: 320,
             height: 200,
+            ext_idx: 1,
             ..Default::default()
         }];
-        arena.capture(&mut solver, &valid_rgba, 0).unwrap();
+        arena
+            .capture(&mut solver, &valid_rgba, record_bytes)
+            .unwrap();
         prims.fill(stale);
         let solved = solver.solve(
             ClipRect::from_viewport(0, 0, 800, 600),
@@ -1261,7 +1302,8 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
             &mut prims,
         );
         assert_eq!(solved.emitted_primitives, 1);
-        assert_eq!(prims[0], GpuPrimitive::default());
+        let unplaced = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, IMAGE_SLOT_NONE);
+        assert_eq!(prims[0].kind_and_offset, unplaced);
         let dropped = solver.place_images(&mut prims, |offset, size, pixels| {
             assert_eq!(
                 [offset, size[0].into(), size[1].into()],
@@ -1284,8 +1326,12 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
                     | GpuPrimitive::pack_image_fields([320, 200], u8::MAX, true),
             ]
         );
-        assert_eq!(prims[0].border_color, 0xCBA6F7FF);
+        assert_eq!(
+            [prims[0].bg_color, prims[0].border_color],
+            [PAINT_REST_BG, 0xCBA6F7FF]
+        );
     }
+    arena.ext = [0, 0];
 
     let root = UiElement {
         parent_idx: u32::MAX,
@@ -1314,9 +1360,10 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     );
 
     let pixel_bytes = 32 * 32 * 4;
+    let record_bytes = arena.write_ext_table(&build_image_record(32, 32, 0));
     let picture = UiElement {
         layout_flags: PIXELS_LEAF,
-        bg_color: 32 | (32 << 16),
+        ext_idx: 1,
         ..text(layout.rodata_offset, pixel_bytes)
     };
     let mut pictures = vec![picture; (MAX_FRAME_ARENA_SIZE / pixel_bytes) as usize];
@@ -1324,10 +1371,11 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         .iter_mut()
         .for_each(|element| element.parent_idx = 0);
     assert_eq!(
-        arena.capture(&mut solver, &pictures, 0),
+        arena.capture(&mut solver, &pictures, record_bytes),
         Ok(()),
         "elements aliasing one buffer up to the pixel limit"
     );
+    arena.ext = [0, 0];
 
     arena.write_text_input(layout.data_offset, 5, b"hello");
     arena.write_text_input(layout.heap_offset, 3, b"abc");
@@ -1446,13 +1494,34 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let height_word = 10;
     longest[height_word] = 0;
     longest.extend([MAX_VIRTUAL_PX; 2]);
-    assert_eq!(longest.len(), MAX_EXT_RECORD_WORDS);
+    assert_eq!(longest.len() + EXT_IMAGE_BLOCK_WORDS, MAX_EXT_RECORD_WORDS);
     arena.write_words(table, &longest);
     arena.ext = [table, longest.len() as u32];
     assert_eq!(
         arena.capture(&mut solver, &[root, plain, overlaid], frame_bytes_used),
         Ok(()),
-        "a record with every block, the block of a virtual list among them, at its longest"
+        "a record with every block a column takes, the block of a virtual list among them, at its longest"
+    );
+    let mut pictured = full.to_vec();
+    pictured[0] |= EXT_IMAGE;
+    let mode = (IMAGE_MODE_BITS & !IMAGE_FIT_MASK) | IMAGE_FIT_NONE;
+    pictured.extend([1 | 1 << 16, mode, 0, 0]);
+    assert_eq!(
+        pictured.len() + EXT_VIRTUAL_LIST_BLOCK_WORDS,
+        MAX_EXT_RECORD_WORDS
+    );
+    arena.write_words(table, &pictured);
+    arena.ext = [table, pictured.len() as u32];
+    let picture = UiElement {
+        layout_flags: OVERLAY | PIXELS_LEAF,
+        text_offset: layout.rodata_offset,
+        text_len: 4,
+        ..painted
+    };
+    assert_eq!(
+        arena.capture(&mut solver, &[root, plain, picture], frame_bytes_used),
+        Ok(()),
+        "a record with every block a picture takes, the image block at its bounds among them, at its longest"
     );
     arena.ext = [0, 0];
     let aligned = UiElement {
@@ -1715,12 +1784,13 @@ fn pass0_names_the_first_text_that_is_not_utf8_by_itself() {
         text_len: 8,
         ..Default::default()
     };
+    let record_bytes = arena.write_ext_table(&build_image_record(1, 1, 0));
     let picture = UiElement {
         parent_idx: 0,
         layout_flags: PIXELS_LEAF,
-        bg_color: 1 | (1 << 16),
         text_offset: layout.rodata_offset,
         text_len: 4,
+        ext_idx: 1,
         ..Default::default()
     };
     let mut solver = LayoutSolver::new();
@@ -1758,11 +1828,11 @@ fn pass0_names_the_first_text_that_is_not_utf8_by_itself() {
     ];
     for (name, children, index) in rejected {
         let elements = [&[root][..], &children].concat();
-        let result = arena.capture(&mut solver, &elements, 0);
+        let result = arena.capture(&mut solver, &elements, record_bytes);
         assert_eq!(result, Err(LayoutError::InvalidUtf8 { index }), "{name}");
     }
     let elements = [root, text(4), picture, text(0), field(field_offset)];
-    assert_eq!(arena.capture(&mut solver, &elements, 0), Ok(()));
+    assert_eq!(arena.capture(&mut solver, &elements, record_bytes), Ok(()));
     let texts = [1, 3, 4].map(|index| solver.get_element_text(index));
     assert_eq!(texts, ["é€😀", "ab", "xé"]);
 }
@@ -4104,24 +4174,35 @@ fn an_element_with_no_id_lights_with_its_nearest_ancestor_with_an_id_and_with_no
     );
 }
 
-// Catches a picture that takes the bg of its hover into the word that holds the size of its pixels, a picture border
-// that drops the sides of its record, and a placement that builds the picture from the element at rest.
+// Catches a picture that keeps its bg at rest under the pointer, a hover that changes the size that keys its GPU image, a
+// picture border that drops the sides of its record, and a placement that builds the picture from the element at rest.
 #[test]
-fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_buffer_size() {
+fn a_picture_under_the_pointer_takes_its_hover_bg_and_border_and_keeps_its_buffer_size() {
     let mut arena = TestArena::new();
     let layout = arena.layout;
     let frame_end = layout.frame_arena_offset + layout.frame_arena_size;
     let pixels = frame_end - 16;
-    let table = pixels - 20;
+    let table = pixels - 36;
     arena.write_words(pixels, &[0xFF; 4]);
     let fields = EXT_PAINT_BG | EXT_PAINT_BORDER_COLOR | EXT_PAINT_BORDER_WIDTH;
     let sides = u32::from(BORDER_LEFT) << EXT_BORDER_SIDES_SHIFT;
-    let mask = EXT_HOVER_PAINT | fields << EXT_HOVER_FIELDS_SHIFT | sides;
+    let mask = EXT_HOVER_PAINT | fields << EXT_HOVER_FIELDS_SHIFT | sides | EXT_IMAGE;
     let width_word = u32::from_le_bytes([0, 0, 3, 0]);
-    arena.write_words(table, &[mask, PAINT_HOVER_BG, PAINT_BORDER, 0, width_word]);
-    arena.ext = [table, 5];
     let size_word = 2 | 2 << 16;
-    let mut picture = UiElement {
+    let record = [
+        mask,
+        PAINT_HOVER_BG,
+        PAINT_BORDER,
+        0,
+        width_word,
+        size_word,
+        0,
+        0,
+        0,
+    ];
+    arena.write_words(table, &record);
+    arena.ext = [table, record.len() as u32];
+    let picture = UiElement {
         id: PICTURE,
         parent_idx: 0,
         layout_flags: PIXELS_LEAF,
@@ -4129,10 +4210,10 @@ fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_buffer_size(
         text_len: 16,
         width: 20,
         height: 20,
-        bg_color: size_word,
+        bg_color: PAINT_REST_BG,
+        ext_idx: 1,
         ..Default::default()
     };
-    picture.ext_idx = 1;
     let elements = [
         UiElement {
             parent_idx: u32::MAX,
@@ -4143,7 +4224,7 @@ fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_buffer_size(
         picture,
     ];
     let mut solver = LayoutSolver::new();
-    arena.capture(&mut solver, &elements, 36).unwrap();
+    arena.capture(&mut solver, &elements, 52).unwrap();
     let mut place = |pointer| {
         let mut prims = solve_painted(&mut solver, pointer, 0);
         let dropped = solver.place_images(&mut prims, |_, size, _| {
@@ -4157,14 +4238,471 @@ fn a_picture_under_the_pointer_takes_its_hover_border_and_keeps_its_buffer_size(
             .unwrap()
     };
     let rest = place(NO_POINTER);
+    assert_eq!(rest.bg_color, PAINT_REST_BG);
     let on_picture = [18, 18];
     let lit = GpuPrimitive {
+        bg_color: PAINT_HOVER_BG,
         border_color: PAINT_BORDER,
         border_width_and_sides: GpuPrimitive::pack_border_width_and_sides(3, BORDER_LEFT)
             | rest.border_width_and_sides,
         ..rest
     };
     assert_eq!(place(on_picture), lit);
+}
+
+// Catches a fit that sizes the picture to the whole box, a contain or a cover that takes the other side of the box, a scale
+// down that keeps the size of its pixels past the box or shrinks a picture that fits, a none or a scale down that leaves the
+// scale out, and a cover of an extreme aspect cut at 16 bits.
+#[test]
+fn each_fit_draws_its_picture_at_the_size_css_gives_it_and_a_natural_size_follows_the_scale() {
+    let mut arena = TestArena::new();
+    let fits = [
+        IMAGE_FIT_CONTAIN,
+        IMAGE_FIT_COVER,
+        IMAGE_FIT_FILL,
+        IMAGE_FIT_NONE,
+        IMAGE_FIT_SCALE_DOWN,
+    ];
+    let mut table: Vec<u32> = fits
+        .iter()
+        .flat_map(|&fit| build_image_record(40, 20, fit))
+        .collect();
+    table.extend(build_image_record(1, 10_000, IMAGE_FIT_COVER));
+    let table_bytes = arena.write_ext_table(&table);
+    let wide_bytes = 40 * 20 * 4;
+    let tall_bytes = 10_000 * 4;
+    let frame_end = arena.layout.frame_arena_offset + arena.layout.frame_arena_size;
+    let wide_pixels = frame_end - table_bytes - wide_bytes;
+    let tall_pixels = wide_pixels - tall_bytes;
+    let frame_bytes_used = table_bytes + wide_bytes + tall_bytes;
+    let picture = |fit: u32, [width, height]: [u16; 2]| {
+        let record = fits.iter().position(|&each| each == fit).unwrap() as u32;
+        UiElement {
+            parent_idx: 0,
+            layout_flags: PIXELS_LEAF,
+            text_offset: wide_pixels,
+            text_len: wide_bytes,
+            width,
+            height,
+            ext_idx: record * 5 + 1,
+            ..UiElement::default()
+        }
+    };
+    let elements = [
+        UiElement {
+            parent_idx: u32::MAX,
+            ..UiElement::default()
+        },
+        picture(IMAGE_FIT_CONTAIN, [200, 50]),
+        picture(IMAGE_FIT_CONTAIN, [50, 200]),
+        picture(IMAGE_FIT_COVER, [200, 50]),
+        picture(IMAGE_FIT_COVER, [50, 200]),
+        picture(IMAGE_FIT_FILL, [200, 50]),
+        picture(IMAGE_FIT_NONE, [200, 50]),
+        picture(IMAGE_FIT_SCALE_DOWN, [200, 50]),
+        picture(IMAGE_FIT_SCALE_DOWN, [20, 20]),
+        picture(IMAGE_FIT_NONE, [20, 20]),
+        UiElement {
+            text_offset: tall_pixels,
+            text_len: tall_bytes,
+            ext_idx: fits.len() as u32 * 5 + 1,
+            ..picture(IMAGE_FIT_COVER, [100, 100])
+        },
+    ];
+    let mut solver = LayoutSolver::new();
+    arena
+        .capture(&mut solver, &elements, frame_bytes_used)
+        .unwrap();
+    let mut solve_dests = |scale_permille: u16| {
+        solver.set_scale(scale_permille);
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let viewport = ClipRect::from_viewport(0, 0, 4000, 4000);
+        let solved = solver.solve(
+            viewport,
+            &ScrollStates::default(),
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut prims,
+        );
+        let images = filter_primitives(&prims[..solved.emitted_primitives], PRIM_KIND_IMAGE);
+        images
+            .iter()
+            .map(|image| read_image_dest(image))
+            .collect::<Vec<_>>()
+    };
+    let at_one = [
+        [100, 50],
+        [50, 25],
+        [200, 100],
+        [400, 200],
+        [200, 50],
+        [40, 20],
+        [40, 20],
+        [20, 10],
+        [40, 20],
+        [100, 1_000_000],
+    ];
+    assert_eq!(solve_dests(1000), at_one);
+    let natural_sizes = |dests: Vec<[u32; 2]>| [dests[5], dests[6], dests[7], dests[8]];
+    assert_eq!(
+        natural_sizes(solve_dests(1250)),
+        [[50, 25], [50, 25], [25, 13], [50, 25]]
+    );
+    assert_eq!(
+        natural_sizes(solve_dests(2000)),
+        [[80, 40], [80, 40], [40, 20], [80, 40]]
+    );
+}
+
+// Catches a picture with one side set that keeps the other side of its pixels, a width from a set height that Pass 1 leaves
+// at the width of the pixels, a padding counted in the aspect on either axis, and a picture with no size whose sides do not
+// each convert like a length at a fractional scale.
+#[test]
+fn a_picture_with_one_side_set_takes_the_other_from_the_aspect_of_its_pixels() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().col().w(400), |ui| {
+        let sized = [
+            Style::new(),
+            Style::new().w(160),
+            Style::new().h(50),
+            Style::new().expand_w(),
+            Style::new().w(160).pad(10),
+            Style::new().h(50).pad(10),
+        ];
+        for style in sized {
+            ui.pixels(style, &[], 320, 200);
+        }
+        ui.pixels(Style::new(), &[], 3, 7);
+    });
+    let mut solve_sizes = |scale_permille: u16| {
+        solver.set_scale(scale_permille);
+        solve_at(&mut solver, 2000, 0);
+        (1..=7)
+            .map(|index| {
+                let rect = solver.get_node_rect(index);
+                [rect.w, rect.h]
+            })
+            .collect::<Vec<_>>()
+    };
+    let at_one = [
+        [320, 200],
+        [160, 100],
+        [80, 50],
+        [400, 250],
+        [160, 108],
+        [68, 50],
+        [3, 7],
+    ];
+    assert_eq!(solve_sizes(1000), at_one);
+    let at_1250 = [
+        [400, 250],
+        [200, 125],
+        [99, 62],
+        [500, 313],
+        [200, 134],
+        [85, 62],
+        [3, 8],
+    ];
+    assert_eq!(solve_sizes(1250), at_1250);
+}
+
+// Catches a contain or a cover that rounds the side across from the set one away from the box the aspect gave the picture.
+#[test]
+fn a_picture_with_one_side_set_draws_its_contain_and_its_cover_at_the_size_of_its_box() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let pictures = [
+        (Style::new().w(180), [593, 186]),
+        (Style::new().w(732), [672, 52]),
+        (Style::new().h(106), [100, 800]),
+        (Style::new().h(100), [100, 800]),
+    ];
+    ui.container(Style::new().col(), |ui| {
+        for (style, [width, height]) in pictures {
+            ui.pixels(style, &[], width, height);
+            ui.pixels(style.fit_cover(), &[], width, height);
+        }
+    });
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, 2000, 2000),
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
+    let images = filter_primitives(&prims[..solved.emitted_primitives], PRIM_KIND_IMAGE);
+    let dests: Vec<[u32; 2]> = images.iter().map(|image| read_image_dest(image)).collect();
+    let boxes: Vec<[u32; 2]> = (1..=8)
+        .map(|index| {
+            let rect = solver.get_node_rect(index);
+            [rect.w as u32, rect.h as u32]
+        })
+        .collect();
+    assert_eq!(
+        boxes,
+        [
+            [180, 56],
+            [180, 56],
+            [732, 57],
+            [732, 57],
+            [13, 106],
+            [13, 106],
+            [13, 100],
+            [13, 100]
+        ]
+    );
+    assert_eq!(dests, boxes);
+}
+
+// Catches a contain past its content box or a cover short of it at a scale other than 1000, where one side of the box is the
+// natural side of the picture, and a box of the natural size that draws another size.
+#[test]
+fn a_contain_stays_inside_its_content_box_and_a_cover_covers_it_at_every_scale() {
+    let fits = [
+        IMAGE_FIT_CONTAIN,
+        IMAGE_FIT_COVER,
+        IMAGE_FIT_FILL,
+        IMAGE_FIT_NONE,
+        IMAGE_FIT_SCALE_DOWN,
+    ];
+    let sources: [[u32; 2]; 6] = [
+        [1000, 11],
+        [3, 20],
+        [1304, 67],
+        [48, 30],
+        [320, 200],
+        [593, 186],
+    ];
+    let dests = |[src_w, src_h]: [u32; 2], scale_permille: u16, content: [i64; 2]| {
+        let size = ImageSize::new(src_w | src_h << 16, scale_permille);
+        [IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER].map(|fit| size.calculate_dest(fit, content))
+    };
+    assert_eq!(
+        dests([1000, 11], 1250, [1230, 13]),
+        [[1182, 13], [1230, 14]]
+    );
+    assert_eq!(dests([3, 20], 1250, [3, 24]), [[3, 20], [4, 24]]);
+    assert_eq!(dests([1304, 67], 670, [868, 44]), [[856, 44], [868, 45]]);
+    assert_eq!(dests([1973, 1], 250, [513, 1]), [[513, 1], [1973, 1]]);
+    let mut rows = 0;
+    let mut wrong = Vec::new();
+    for scale_permille in [670, 1250, 1750] {
+        for [src_w, src_h] in sources {
+            let size = ImageSize::new(src_w | src_h << 16, scale_permille);
+            let natural = size.natural;
+            assert_eq!(
+                fits.map(|fit| size.calculate_dest(fit, natural)),
+                [natural.map(|side| side as u32); 5]
+            );
+            for dx in -24..=24 {
+                for dy in -3..=3 {
+                    let content = [natural[0] + dx, natural[1] + dy];
+                    if content.iter().any(|&side| side < 1) {
+                        continue;
+                    }
+                    rows += 1;
+                    let [contain, cover] = [IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER]
+                        .map(|fit| size.calculate_dest(fit, content).map(i64::from));
+                    let takes_a_side =
+                        |dest: [i64; 2]| dest[0] == content[0] || dest[1] == content[1];
+                    let inside = contain[0] <= content[0] && contain[1] <= content[1];
+                    let covers = cover[0] >= content[0] && cover[1] >= content[1];
+                    if !inside || !covers || !takes_a_side(contain) || !takes_a_side(cover) {
+                        wrong.push((scale_permille, [src_w, src_h], content, contain, cover));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {rows} rows: {wrong:?}",
+        wrong.len()
+    );
+}
+
+// Catches a picture with no width whose height follows a track and whose width stays at the aspect of its full height.
+#[test]
+fn a_picture_whose_height_follows_a_track_takes_its_width_from_the_aspect_at_every_progress() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().col(), |ui| {
+        for track_w in [100, 300] {
+            ui.container(Style::new().col().w(track_w).cq_track(100, 500), |ui| {
+                ui.pixels(Style::new().cq_h(20, 100).cq_linear(), &[], 320, 200);
+            });
+        }
+    });
+    solve_at(&mut solver, 2000, 0);
+    let sizes = [2, 4].map(|index| {
+        let rect = solver.get_node_rect(index);
+        [rect.w, rect.h]
+    });
+    assert_eq!(sizes, [[32, 20], [96, 60]]);
+}
+
+// Catches a picture that reads its image block from the table converted to a scale, where the sizing block of another record
+// that overlaps its record holds device pixels.
+#[test]
+fn a_picture_reads_its_image_block_from_the_table_pass0_checked_at_every_scale() {
+    let mut arena = TestArena::new();
+    // Word 1 is the width bounds of the sizing block, at most 8, and the mask of the record of the picture
+    let table = [EXT_SIZING, EXT_IMAGE, 1 | 1 << 16, 0, 0, 0];
+    let table_bytes = arena.write_ext_table(&table);
+    let frame_end = arena.layout.frame_arena_offset + arena.layout.frame_arena_size;
+    let elements = [
+        UiElement {
+            parent_idx: u32::MAX,
+            ..UiElement::default()
+        },
+        UiElement {
+            parent_idx: 0,
+            ext_idx: 1,
+            ..UiElement::default()
+        },
+        UiElement {
+            parent_idx: 0,
+            layout_flags: PIXELS_LEAF,
+            text_offset: frame_end - table_bytes - 4,
+            text_len: 4,
+            ext_idx: 2,
+            ..UiElement::default()
+        },
+    ];
+    let mut solver = LayoutSolver::new();
+    arena
+        .capture(&mut solver, &elements, table_bytes + 4)
+        .unwrap();
+    solver.set_scale(2000);
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    solver.solve(
+        ClipRect::from_viewport(0, 0, 200, 200),
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
+    let mut placed = Vec::new();
+    let dropped = solver.place_images(&mut prims, |_, size, pixels| {
+        placed.push((size, pixels.len()));
+        Some(0)
+    });
+    assert_eq!((dropped, placed), (0, vec![([1, 1], 4)]));
+    let rect = solver.get_node_rect(2);
+    assert_eq!([rect.w, rect.h], [2, 2]);
+}
+
+// Catches a picture whose shadow is missing, drawn after it or opaque at a lower opacity, a picture that loses its opacity
+// or samples the nearest pixel unasked, a picture that waits for its GPU image with a primitive that draws no box, and a full
+// slot that gives the shadow the place of the picture.
+#[test]
+fn a_shadowed_picture_draws_its_shadow_first_and_its_box_until_its_image_is_placed() {
+    let mut arena = TestArena::new();
+    let mode = u32::from(u8::MAX - 128) << IMAGE_TRANSPARENCY_SHIFT;
+    let table_bytes = arena.write_ext_table(&build_image_record(1, 1, mode));
+    let frame_end = arena.layout.frame_arena_offset + arena.layout.frame_arena_size;
+    let pixels = frame_end - table_bytes - 4;
+    let elements = [
+        UiElement {
+            parent_idx: u32::MAX,
+            padding: [20; 4],
+            ..UiElement::default()
+        },
+        UiElement {
+            parent_idx: 0,
+            layout_flags: PIXELS_LEAF,
+            text_offset: pixels,
+            text_len: 4,
+            width: 40,
+            height: 20,
+            bg_color: PAINT_REST_BG,
+            corner_radius: 4,
+            shadow_blur: 6,
+            ext_idx: 1,
+            ..UiElement::default()
+        },
+    ];
+    let mut solver = LayoutSolver::new();
+    arena
+        .capture(&mut solver, &elements, table_bytes + 4)
+        .unwrap();
+    let solve_into = |solver: &mut LayoutSolver, prims: &mut [GpuPrimitive]| {
+        solver.solve(
+            ClipRect::from_viewport(0, 0, 200, 200),
+            &ScrollStates::default(),
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            prims,
+        )
+    };
+    let mut prims = vec![GpuPrimitive::default(); 2];
+    let solved = solve_into(&mut solver, &mut prims);
+    assert_eq!(
+        [solved.emitted_primitives, solved.dropped_primitives],
+        [2, 0]
+    );
+    let [shadow, picture] = [prims[0], prims[1]];
+    assert_eq!(
+        [shadow.pos, shadow.size, picture.pos, picture.size],
+        [[20.0, 20.0], [40.0, 20.0], [20.0, 20.0], [40.0, 20.0]]
+    );
+    assert_eq!(
+        [
+            shadow.kind_and_offset >> 24,
+            shadow.bg_color,
+            shadow.shadow_blur
+        ],
+        [PRIM_KIND_SHADOW, 51, 6.0f32.to_bits()]
+    );
+    let unplaced = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, IMAGE_SLOT_NONE);
+    assert_eq!(
+        [
+            picture.kind_and_offset,
+            picture.bg_color,
+            picture.border_width_and_sides
+        ],
+        [
+            unplaced,
+            PAINT_REST_BG,
+            GpuPrimitive::pack_image_fields([40, 20], 128, false)
+        ]
+    );
+    assert_eq!(solver.place_images(&mut prims, |_, _, _| None), 1);
+    assert_eq!(prims[1], picture);
+    assert_eq!(solver.place_images(&mut prims, |_, _, _| Some(3)), 0);
+    let placed = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, 3);
+    assert_eq!(
+        prims[1],
+        GpuPrimitive {
+            kind_and_offset: placed,
+            ..picture
+        }
+    );
+    let mut full = vec![GpuPrimitive::default(); 1];
+    let solved = solve_into(&mut solver, &mut full);
+    assert_eq!(
+        [solved.emitted_primitives, solved.dropped_primitives],
+        [1, 1]
+    );
+    assert_eq!(full[0].kind_and_offset, unplaced);
 }
 
 // Catches a paint that follows the owners of an earlier frame, which Pass 1 of a new frame with as many elements drops.
@@ -5700,6 +6238,45 @@ fn a_style_on_a_baked_offset_keeps_the_offset_and_the_paint_of_its_base() {
     assert_eq!(read_record(&solver, 2), spaced);
 }
 
+// Catches a picture whose record drops the paint or the bounds of its base or writes its size before them, a fit over a
+// pixelated base that drops the sampling, an opacity of 255 that keeps the transparency of its base, a contain that keeps the
+// cover of its base, and two pictures of one size that write two records.
+#[test]
+fn a_picture_writes_its_image_block_last_and_its_style_wins_over_its_base_one_field_at_a_time() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let hover = Paint::new().bg(PAINT_HOVER_BG);
+    let base = ui.bake(Style::new().min_w(30).hover(hover).pixelated().opacity(100));
+    let covered_base = ui.bake(base.fit_cover());
+    ui.container(Style::new(), |ui| {
+        ui.pixels(base.fit_cover(), &[], 4, 2);
+        ui.pixels(base.opacity(u8::MAX), &[], 4, 2);
+        ui.pixels(covered_base.fit_contain(), &[], 4, 2);
+        ui.pixels(Style::new(), &[], 4, 2);
+        ui.pixels(Style::new(), &[], 4, 2);
+    });
+    let mask = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT | EXT_SIZING | EXT_IMAGE;
+    let size = 4 | 2 << 16;
+    let transparency = u32::from(u8::MAX - 100) << IMAGE_TRANSPARENCY_SHIFT;
+    let covered = IMAGE_FIT_COVER | IMAGE_PIXELATED | transparency;
+    let bounded = [mask, PAINT_HOVER_BG, 0, 0, 0, 30, 0, 0, 0, size];
+    assert_eq!(
+        read_record(&solver, 1),
+        [&bounded[..], &[covered, 0, 0]].concat()
+    );
+    assert_eq!(
+        read_record(&solver, 2),
+        [&bounded[..], &[IMAGE_PIXELATED, 0, 0]].concat()
+    );
+    assert_eq!(
+        read_record(&solver, 3),
+        [&bounded[..], &[IMAGE_PIXELATED | transparency, 0, 0]].concat()
+    );
+    assert_eq!(read_record(&solver, 4), [EXT_IMAGE, size, 0, 0, 0]);
+    let elements = solver.elements();
+    assert_eq!(elements[4].ext_idx, elements[5].ext_idx);
+}
+
 // Catches a virtual list whose record drops its window, writes it before the track of its base, drops the track of its
 // base, takes a window of (0, 0) for no window, or shares the record of another list.
 #[test]
@@ -6369,10 +6946,10 @@ fn fixed_cells_that_fill_their_row_at_one_to_one_stay_on_one_line_at_every_scale
 }
 
 // Catches a length rounded up or to the nearest, a width, a height, a border or a shadow of 1 that a scale below 1 drops to
-// 0, a converted permille width, a font of 0 converted before it takes its default, a converted `bg_color` that hands the
-// shader a wrong size of the buffer of a picture, bounds of a shared record converted twice, the gap word of a line
-// converted with its plus one, an offset rounded toward 0, a hover paint that keeps its logical radius, and a hover border
-// of 1 that a scale below 1 drops to 0.
+// 0, a converted permille width, a font of 0 converted before it takes its default, a picture whose sides do not each
+// convert like a length, bounds of a shared record converted twice, the gap word of a line converted with its plus one, an
+// offset rounded toward 0, a hover paint that keeps its logical radius, and a hover border of 1 that a scale below 1 drops to
+// 0.
 #[test]
 fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_device_pixel() {
     let mut solver = LayoutSolver::new();
@@ -6458,7 +7035,6 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
             font_px,
             "{scale_permille}"
         );
-        assert_eq!(elements[5].bg_color, 3 | 5 << 16, "{scale_permille}");
         let rect = |index| solver.get_node_rect(index);
         assert_eq!([rect(5).w, rect(5).h], picture, "{scale_permille}");
         for index in [6, 7] {
@@ -7692,6 +8268,80 @@ fn measure_pixels_320x200_pass0() {
 
 #[test]
 #[ignore]
+fn measure_pictures_in_five_fits_place_and_emit_at_two_scrolls() {
+    let mut arena = TestArena::new();
+    let fits = [
+        IMAGE_FIT_CONTAIN,
+        IMAGE_FIT_COVER,
+        IMAGE_FIT_FILL,
+        IMAGE_FIT_NONE,
+        IMAGE_FIT_SCALE_DOWN,
+    ];
+    let table: Vec<u32> = (fits.iter())
+        .flat_map(|&fit| build_image_record(8, 6, fit | IMAGE_PIXELATED))
+        .collect();
+    let table_bytes = arena.write_ext_table(&table);
+    let pixels = arena.layout.heap_offset;
+    arena.write_words(pixels, &[u32::MAX; 8 * 6]);
+    let boxes = [[40, 40], [60, 30], [30, 60]];
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_WRAP_GREEDY | LAYOUT_SCROLL_Y,
+        gap: 4,
+        ..UiElement::default()
+    };
+    let pictures = (0..1_000).map(|index| {
+        let [width, height] = boxes[index % boxes.len()];
+        UiElement {
+            parent_idx: 0,
+            layout_flags: PIXELS_LEAF,
+            text_offset: pixels,
+            text_len: 8 * 6 * 4,
+            width,
+            height,
+            bg_color: PAINT_REST_BG,
+            ext_idx: (index % fits.len()) as u32 * 5 + 1,
+            ..UiElement::default()
+        }
+    });
+    let elements: Vec<UiElement> = iter::once(root).chain(pictures).collect();
+    let mut solver = LayoutSolver::new();
+    arena.capture(&mut solver, &elements, table_bytes).unwrap();
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let viewport = ClipRect::from_viewport(0, 0, 1280, 800);
+    let scrolls = [0, 100].map(|scroll_y| scroll_root(&solver, scroll_y));
+    let solve = |solver: &mut LayoutSolver, scrolls: &ScrollStates, prims: &mut [GpuPrimitive]| {
+        solver.solve(
+            viewport,
+            scrolls,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            prims,
+        )
+    };
+    let images = scrolls.each_ref().map(|scrolls| {
+        let emitted = solve(&mut solver, scrolls, &mut prims).emitted_primitives;
+        filter_primitives(&prims[..emitted], PRIM_KIND_IMAGE).len() as u64
+    });
+    let name = "1,000 pictures in five fits, place and emit, two scrolls";
+    println!("{name}: {images:?} pictures emitted");
+    measure(name, "picture", || {
+        let mut placed = 0;
+        for frame in 0..MEASURED_FRAMES {
+            let scroll = (frame % 2) as usize;
+            solve(&mut solver, &scrolls[scroll], &mut prims);
+            placed += images[scroll];
+        }
+        placed
+    });
+}
+
+#[test]
+#[ignore]
 fn measure_pixels_1024x512_pass0() {
     measure_pixels_pass0(1024, 512);
 }
@@ -8511,10 +9161,10 @@ fn a_watched_list_reports_its_content_and_scroll_and_an_element_in_it_follows_bo
     assert_eq!([row.x, row.y], [-25, 100 - 50 + 10 * 40 - 30]);
 }
 
-// Catches the sentence each refusal of a scroll prints, and a valid frame whose records leave the check of the ids out of
-// the order of the elements.
+// Catches the sentence each refusal of a scroll, of a picture and of a record of a picture prints, and a valid frame whose
+// records leave the check of the ids out of the order of the elements.
 #[test]
-fn a_scroll_refusal_prints_its_sentence_and_a_valid_frame_keeps_its_records_in_order() {
+fn each_refusal_prints_its_sentence_and_a_valid_frame_keeps_its_scroll_records_in_order() {
     let scroll = |index, reason| LayoutError::InvalidScroll { index, reason };
     let input_flags = CONTAINER_COL | TEXT_INPUT_LEAF | LAYOUT_SCROLL_Y;
     let sentences = [
@@ -8536,6 +9186,20 @@ fn a_scroll_refusal_prints_its_sentence_and_a_valid_frame_keeps_its_records_in_o
                 flags: input_flags,
             },
             "element 1 has the layout flags 0x01000040, with a value this Host does not lay out",
+        ),
+        (
+            LayoutError::InvalidPixels {
+                index: 0,
+                src_w: 0,
+                src_h: 0,
+                offset: 0x1000,
+                len: 32,
+            },
+            "the 0 by 0 pixels of element 0, 32 bytes at 0x00001000, have no size in an image block, are of another length or lie outside the readable memory of the guest",
+        ),
+        (
+            LayoutError::InvalidElementExt { index: 2 },
+            "the ext record of element 2 is malformed, moves an element in the flow by an offset, or holds the fit, the sampling or the opacity of a picture on an element that is no picture",
         ),
     ];
     for (error, sentence) in sentences {

@@ -85,15 +85,17 @@ use nak_abi::{
     CURSOR_TEXT, DEFAULT_FONT_PX, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
     EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS,
     EXT_CQ_TRACK, EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE,
-    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_OFFSET, EXT_OFFSET_BLOCK_WORDS,
-    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
-    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
-    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_VIRTUAL_LIST,
+    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_IMAGE_BLOCK_WORDS, EXT_OFFSET,
+    EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
+    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
+    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_VIRTUAL_LIST,
     EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
     FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext,
     ICON_CHECK, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW,
     ICON_PLUS, ICON_RELOAD, ICON_RESIZE_CORNER, ICON_RESIZE_X, ICON_RESIZE_Y, ICON_SETTINGS,
-    ICON_SPLIT, ICON_WARNING, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR,
+    ICON_SPLIT, ICON_WARNING, IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK,
+    IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED,
+    IMAGE_TRANSPARENCY_SHIFT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR,
     LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
     LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
     MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY,
@@ -192,6 +194,8 @@ const PAINT_FIELDS: u32 = EXT_PAINT_BG
     | EXT_PAINT_BORDER_WIDTH
     | EXT_PAINT_SHADOW;
 const CQ_BLUR_BITS: u32 = 0xFF << 16;
+// `Ext::image_mode` holds word 1 of an image block in its low half and the bits a style set in its high half
+const IMAGE_SET_BITS_SHIFT: u32 = 16;
 const BUTTON_STYLE: Style = Style::new()
     .center_main()
     .center_cross()
@@ -317,7 +321,11 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a picture. `pixels` holds `width * height` premultiplied `[R, G, B, A]` pixels in rows, and the element takes
-    /// that size in logical pixels unless the style sets `w` and `h`, which scale it to the nearest pixel.
+    /// that size in logical pixels. With one of `w` and `h` set, the other side follows the aspect of the pixels, as on an
+    /// `<img>` of HTML. The picture takes the largest size of its aspect inside the content box, over the `bg` of the
+    /// style, and `Style::fit_cover`, `fit_fill`, `fit_scale_down` and `fit_none` pick another fit. `Style::pixelated`
+    /// samples the nearest pixel, and `Style::opacity` draws the picture with its background, border and shadow
+    /// translucent. A style with one of these on an element that is no picture fails the frame with `InvalidElementExt`.
     /// Premultiplied means each color channel is already multiplied by the alpha, unlike the straight alpha of a `Style`
     /// color, and `to_pixel` turns a `Style` color into a pixel.
     /// In a guest the slice is written as its address and has to live until `render()` returns, so it lives in `.rodata`, `.data`, `.bss` or the heap, because the Host reads no slice on the stack.
@@ -328,14 +336,25 @@ impl<S: ElementSink> Ui<S> {
     /// or taller than the largest image of the GPU stays undrawn and adds one to the `dropped` row of DevTools. Every GPU
     /// takes at least 4,096 pixels a side, and desktop GPUs 16,384 or more. A pane shows up to 4,096 pictures at once, and
     /// of the new pictures of one frame it shows the first 256 in that frame and the others in the frames after it.
-    /// A canvas painted in device pixels sets a size or an expand on its box and takes its buffer size from the `dev_inner_w`
-    /// and `dev_inner_h` of its `WatchEntry`, because a box sized by its buffer would grow with each frame. At a fractional
-    /// scale the shader draws each pixel of the screen from the nearest pixel of the buffer.
-    pub fn pixels(&mut self, style: impl IntoStyle, pixels: &[[u8; 4]], width: u16, height: u16) {
+    /// A canvas painted in device pixels sets a size or an expand on its box, `Style::fit_fill` and `Style::pixelated`,
+    /// and takes its buffer size from the `dev_inner_w` and `dev_inner_h` of its `WatchEntry`, because a box sized by its
+    /// buffer would grow with each frame.
+    pub fn pixels(
+        &mut self,
+        style: impl Into<Style<Ext>>,
+        pixels: &[[u8; 4]],
+        width: u16,
+        height: u16,
+    ) {
+        let mut style = style.into();
+        style.ext.image_size = u32::from(width) | u32::from(height) << 16;
+        let image_size = style.ext.image_size;
         let mut element = self.build_element(style);
         element.layout_flags = with_leaf_kind(element.layout_flags, LEAF_PIXELS);
         element.role = ROLE_IMAGE;
-        element.bg_color = u32::from(width) | u32::from(height) << 16;
+        // A paint or a bound with no room leaves its element in the frame, and a picture with no record fails Pass 0, so a
+        // sized picture whose record found no room ends the frame
+        self.overflow |= element.ext_idx == 0 && image_size != 0;
         if !self.overflow && !self.sink.write_pixels(&mut element, pixels) {
             self.overflow = true;
         }
@@ -352,7 +371,8 @@ impl<S: ElementSink> Ui<S> {
                 || (ext.cq_track | ext.cq_lengths[3] | ext.offset_mask) != 0
                 || (ext.cursor | ext.border_sides) != 0
                 || ext.drag_capture
-                || ext.has_virtual_list;
+                || ext.has_virtual_list
+                || (ext.image_size | ext.image_mode) != 0;
         let ext_idx = if base_ext_idx == 0 && !has_more_than_paints {
             let hover = ext.hover.unwrap_or(Paint::NONE);
             let active = ext.active.unwrap_or(Paint::NONE);
@@ -1980,6 +2000,48 @@ impl Style {
         self.to_ext().border_left(rgba, px)
     }
 
+    /// Draws a picture of `Ui::pixels` at the largest size of its aspect inside the content box, as `contain` in CSS
+    /// `object-fit`. A picture with no fit draws this way.
+    pub const fn fit_contain(self) -> Style<Ext> {
+        self.to_ext().fit_contain()
+    }
+
+    /// Draws a picture of `Ui::pixels` at the smallest size of its aspect that covers the content box and cuts what passes
+    /// the box, as `cover` in CSS `object-fit`.
+    pub const fn fit_cover(self) -> Style<Ext> {
+        self.to_ext().fit_cover()
+    }
+
+    /// Stretches a picture of `Ui::pixels` over the content box, as `fill` in CSS `object-fit`.
+    pub const fn fit_fill(self) -> Style<Ext> {
+        self.to_ext().fit_fill()
+    }
+
+    /// Draws a picture of `Ui::pixels` at its own size, or at the largest size of its aspect inside the content box when
+    /// its own size passes the box, as the scale down of CSS `object-fit`.
+    pub const fn fit_scale_down(self) -> Style<Ext> {
+        self.to_ext().fit_scale_down()
+    }
+
+    /// Draws a picture of `Ui::pixels` at its own size, centered in the content box and cut by the box, as `none` in CSS
+    /// `object-fit`.
+    pub const fn fit_none(self) -> Style<Ext> {
+        self.to_ext().fit_none()
+    }
+
+    /// Draws each pixel of the screen from the nearest pixel of a picture of `Ui::pixels`, for pixel art and a canvas. A
+    /// picture without it blends the pixels around each point it draws.
+    pub const fn pixelated(self) -> Style<Ext> {
+        self.to_ext().pixelated()
+    }
+
+    /// Draws a picture of `Ui::pixels` with its background, its border and its shadow at `opacity` out of 255, as CSS
+    /// `opacity` does. A picture without it is opaque. On an element that is no picture it fails the frame with
+    /// `InvalidElementExt`.
+    pub const fn opacity(self, opacity: u8) -> Style<Ext> {
+        self.to_ext().opacity(opacity)
+    }
+
     /// This style as a `Style<Ext>` with no paint and no bound, so the two arms of an `if` that sets `min_w` in one arm have one type. A guest that holds a `&mut Ui` turns a `Style<Ext>` into a `Style` with `Ui::bake`.
     pub const fn to_ext(self) -> Style<Ext> {
         Style {
@@ -2003,6 +2065,8 @@ impl Style {
                 border_sides: 0,
                 has_virtual_list: false,
                 virtual_list: [0; 2],
+                image_size: 0,
+                image_mode: 0,
             },
         }
     }
@@ -2219,6 +2283,45 @@ impl Style<Ext> {
         self.border(rgba, px).with_border_side(BORDER_LEFT)
     }
 
+    /// Like the `fit_contain` of `Style` above, on a style that already carries a record.
+    pub const fn fit_contain(self) -> Self {
+        self.with_image_mode(IMAGE_FIT_CONTAIN, IMAGE_FIT_MASK)
+    }
+
+    /// Like the `fit_cover` of `Style` above, on a style that already carries a record.
+    pub const fn fit_cover(self) -> Self {
+        self.with_image_mode(IMAGE_FIT_COVER, IMAGE_FIT_MASK)
+    }
+
+    /// Like the `fit_fill` of `Style` above, on a style that already carries a record.
+    pub const fn fit_fill(self) -> Self {
+        self.with_image_mode(IMAGE_FIT_FILL, IMAGE_FIT_MASK)
+    }
+
+    /// Like the `fit_scale_down` of `Style` above, on a style that already carries a record.
+    pub const fn fit_scale_down(self) -> Self {
+        self.with_image_mode(IMAGE_FIT_SCALE_DOWN, IMAGE_FIT_MASK)
+    }
+
+    /// Like the `fit_none` of `Style` above, on a style that already carries a record.
+    pub const fn fit_none(self) -> Self {
+        self.with_image_mode(IMAGE_FIT_NONE, IMAGE_FIT_MASK)
+    }
+
+    /// Like the `pixelated` of `Style` above, on a style that already carries a record.
+    pub const fn pixelated(self) -> Self {
+        self.with_image_mode(IMAGE_PIXELATED, IMAGE_PIXELATED)
+    }
+
+    /// Like the `opacity` of `Style` above, on a style that already carries a record.
+    pub const fn opacity(self, opacity: u8) -> Self {
+        let transparency = (u8::MAX - opacity) as u32;
+        self.with_image_mode(
+            transparency << IMAGE_TRANSPARENCY_SHIFT,
+            (u8::MAX as u32) << IMAGE_TRANSPARENCY_SHIFT,
+        )
+    }
+
     const fn with_cq_flag(mut self, flag: u8) -> Self {
         self.ext.cq_lengths[3] |= (flag as u32) << CQ_LERP_FLAGS_SHIFT;
         self
@@ -2227,6 +2330,21 @@ impl Style<Ext> {
     const fn with_border_side(mut self, side: u8) -> Self {
         self.ext.border_sides |= side;
         self
+    }
+
+    // The bits of a field a style set win over the record it extends, so a fit added to a pixelated record keeps it pixelated
+    const fn with_image_mode(mut self, value: u32, bits: u32) -> Self {
+        let mode = self.ext.image_mode;
+        let mode_word = (mode & IMAGE_MODE_BITS & !bits) | value;
+        let set_bits = (mode >> IMAGE_SET_BITS_SHIFT) | bits;
+        self.ext.image_mode = mode_word | set_bits << IMAGE_SET_BITS_SHIFT;
+        self
+    }
+}
+
+impl From<Style> for Style<Ext> {
+    fn from(style: Style) -> Self {
+        style.to_ext()
     }
 }
 
@@ -2271,7 +2389,7 @@ pub enum Cursor {
 
 /// Optional extra properties attached to a `Style`, such as hover and pressed `Paint` states,
 /// min and max size bounds, line gap, offsets of overlays and sticky elements, cursor hints, drag capture, border sides,
-/// `cq_*` lengths and the window of a virtual list.
+/// `cq_*` lengths, the window of a virtual list and how a picture fits its box.
 /// When layered on an existing `Style`, `None` or `0` keeps the base value while an empty `Paint`
 /// clears the hover or pressed override.
 #[rustfmt::skip]
@@ -2295,6 +2413,8 @@ pub struct Ext {
     border_sides      : u8,
     has_virtual_list  : bool,
     virtual_list      : [u32; 2],
+    image_size        : u32,
+    image_mode        : u32,
 }
 
 /// The fields of an element that one state replaces, and a field it does not name stays as the `Style` has it.
@@ -2782,6 +2902,16 @@ fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord 
         words[len..len + EXT_VIRTUAL_LIST_BLOCK_WORDS].copy_from_slice(&window);
         len += EXT_VIRTUAL_LIST_BLOCK_WORDS;
     }
+    if (base_mask & EXT_IMAGE) != 0 || (ext.image_size | ext.image_mode) != 0 {
+        let set_bits = ext.image_mode >> IMAGE_SET_BITS_SHIFT;
+        words[0] |= EXT_IMAGE;
+        words[len] = match ext.image_size {
+            0 => read_base(EXT_IMAGE, 0),
+            size => size,
+        };
+        words[len + 1] = (read_base(EXT_IMAGE, 1) & !set_bits) | (ext.image_mode & set_bits);
+        len += EXT_IMAGE_BLOCK_WORDS;
+    }
     let cursor = if ext.cursor != 0 {
         u32::from(ext.cursor) << EXT_CURSOR_SHIFT
     } else {
@@ -3055,6 +3185,21 @@ mod tests {
             assert_eq!((row.ask)(&mut ui), row.answer, "{}", row.name);
             assert_eq!(ui.valid_ranges(), row.valid_ranges, "{}", row.name);
         }
+    }
+
+    // Catches a picture whose record finds no room and that goes into the frame with no record, which Pass 0 refuses, and a
+    // paint with no room that ends the frame where it should leave its element unpainted
+    #[test]
+    fn a_picture_with_no_room_for_its_record_ends_the_frame_and_a_paint_leaves_its_element() {
+        let frame = FrameContext::default();
+        let mut ui = Ui::new(NullSink, &frame);
+        ui.element(Style::new());
+        ui.pixels(Style::new(), &[[0; 4]; 2], 2, 1);
+        assert_eq!((ui.has_overflowed(), ui.element_count()), (true, 1));
+        let mut ui = Ui::new(NullSink, &frame);
+        ui.element(Style::new());
+        ui.element(Style::new().hover(Paint::new().bg(1)));
+        assert_eq!((ui.has_overflowed(), ui.element_count()), (false, 2));
     }
 
     // Catches an item_index that reads an index out of an item of another list, a plain id, 0 or DISABLED_ID

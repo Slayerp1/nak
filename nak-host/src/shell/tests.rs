@@ -13,16 +13,18 @@ use crate::data_dir::tests::TempDir;
 use crate::fetch::{FetchedBody, LoadError, LoadTimings};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::HostEnvironment;
-use crate::layout::tests::{SCROLLED_LIST, build_list_frame, collect_thumbs, find_anchor};
+use crate::layout::tests::{
+    SCROLLED_LIST, build_image_record, build_list_frame, collect_thumbs, find_anchor,
+};
 use crate::layout::{LayoutSolver, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width};
 use crate::measure::measure;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::{ImageTable, RING_SLOT_BYTES};
 use crate::sandbox::test_support::{
-    TEST_KEY, build_banded_frame_image, build_field_steps_image, build_filled_field_image,
-    build_hovering_frame_image, build_panic_image, build_static_frame_image,
-    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
-    counted_output_loop_image, signed_image, test_header,
+    TEST_KEY, build_banded_frame_image, build_extended_frame_image, build_field_steps_image,
+    build_filled_field_image, build_hovering_frame_image, build_panic_image,
+    build_static_frame_image, build_timed_redraw_image, build_waking_frame_image,
+    counted_loop_image, counted_output_loop_image, signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, rescale_device_px, to_logical_size};
@@ -39,11 +41,11 @@ use nak_abi::{
     CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED,
     FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
     FRAME_OUTPUT_WANTS_CAPTURE, HID_KEY_A, HID_KEY_ARROW_UP, HID_KEY_ESCAPE, HID_KEY_SPACE,
-    HID_KEY_W, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
-    LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, MOD_SHIFT, POINTER_ACTION_DOWN,
-    POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
-    WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
+    HID_KEY_W, IMAGE_SLOT_NONE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, MOD_SHIFT,
+    POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY,
+    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, UiElement, WATCH_SHIFT,
+    WATCH_SIZE_AND_VISIBILITY, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
 };
 use nak_ui::{TAB_FONT_SIZE, Theme};
 use winit::event::MouseButton;
@@ -289,12 +291,17 @@ fn a_picture_past_a_full_staging_slot_asks_for_the_next_frame_and_is_drawn_there
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
     shell.load_into_view(1, View::open_file(&files.paths[0]), 1280, 800);
     let mut buffers = FrameBuffers::new();
+    let unplaced = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, IMAGE_SLOT_NONE);
     let mut draw_pictures = |shell: &mut Shell| {
         let frame = buffers.draw(shell);
         let drawn = &buffers.primitives[..frame.primitive_count];
         let timings = &shell.devtools.timings;
+        let images = filter_primitives(drawn, PRIM_KIND_IMAGE);
         [
-            filter_primitives(drawn, PRIM_KIND_IMAGE).len(),
+            images
+                .iter()
+                .filter(|image| image.kind_and_offset != unplaced)
+                .count(),
             timings.dropped_primitives,
             timings.uploaded_bytes,
         ]
@@ -2316,8 +2323,7 @@ fn a_showcase_canvas_at_a_scale_paints_the_device_pixels_of_its_box() {
     let index = find_view_element(view, CANVAS);
     let canvas = view.get_solver().get_node_rect(index);
     assert_eq!(canvas.h, 80);
-    let buffer_size = view.get_solver().elements()[index].bg_color;
-    let buffer = [buffer_size & 0xFFFF, buffer_size >> 16];
+    let buffer = view.get_solver().read_pixels_size(index);
     assert_eq!(buffer, [canvas.w, canvas.h].map(|side| side as u32));
 }
 
@@ -7503,12 +7509,13 @@ fn build_picture_page_image() -> Vec<u8> {
             width,
             height,
             text_len: bytes,
-            bg_color: u32::from(width) | (u32::from(height) << 16),
+            ext_idx: 1,
             ..UiElement::default()
         },
     ];
     let title_as_pixels = "A".repeat(bytes as usize);
-    build_static_frame_image(&frame, &title_as_pixels)
+    let record = build_image_record(width.into(), height.into(), 0);
+    build_extended_frame_image(&frame, &title_as_pixels, &record)
 }
 
 fn open_waking_guest(files: &GuestFiles, wake_at_us: u64) -> Shell {

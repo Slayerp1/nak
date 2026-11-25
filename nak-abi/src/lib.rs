@@ -470,8 +470,9 @@ pub const LEAF_BOX: u32 = 0;
 /// becomes the length it kept. The Host draws the caret and the selection of the field with focus.
 pub const LEAF_TEXT_INPUT: u32 = 1;
 /// Marks the pixels of `Ui::pixels`. `text_offset` and `text_len` reference a buffer of premultiplied `[R, G, B, A]`
-/// pixels in the Arena (`bg_color` packs `src_w | (src_h << 16)`). The Host uploads them to a GPU image, and Pass 4 emits
-/// them as `PRIM_KIND_IMAGE` with SDF rounded corners and border.
+/// pixels in the Arena, and the `EXT_IMAGE` block of the ext record of the element holds their width and height, how
+/// they fit the box, the sampler and the opacity. A leaf with no `EXT_IMAGE` block or with no pixels fails Pass 0. The
+/// Host uploads the pixels to a GPU image and draws them over `bg_color` with SDF rounded corners and border.
 pub const LEAF_PIXELS: u32 = 2;
 pub const LEAF_IMAGE: u32 = 3;
 pub const LAYOUT_TEXT_WRAP: u32 = 1 << 26;
@@ -483,7 +484,8 @@ pub const LAYOUT_HIDE_SCROLLBAR: u32 = 1 << 29;
 /// Set by the Host on its copy of an element whose ext record holds an `EXT_VIRTUAL_LIST` block. A guest frame with it
 /// fails Pass 0.
 pub const LAYOUT_HOST_VIRTUAL: u32 = 1 << 30;
-/// Set by the Host on its copy of an element whose ext record holds a `Sizing` block. A guest frame with it fails Pass 0.
+/// Set by the Host on its copy of an element whose ext record holds a `Sizing` block, an `EXT_IMAGE` block or both. A
+/// guest frame with it fails Pass 0.
 pub const LAYOUT_HOST_SIZED: u32 = 1 << 31;
 /// The low 10 bits of `UiElement::font_size`, the size of the font in pixels from 1 to 1023.
 pub const FONT_PX_MASK: u16 = 0x03FF;
@@ -546,7 +548,7 @@ pub const EXT_ACTIVE_PAINT: u32 = 1 << 1;
 pub const EXT_HOVER_FIELDS_SHIFT: u32 = 2;
 /// Shift of the six field bits of the active block in the mask word.
 pub const EXT_ACTIVE_FIELDS_SHIFT: u32 = 8;
-/// Field bit of a paint block whose word 0 replaces `bg_color`. A picture keeps its `bg_color`, which holds its size.
+/// Field bit of a paint block whose word 0 replaces `bg_color`.
 pub const EXT_PAINT_BG: u32 = 1 << 0;
 /// Field bit of a paint block whose word 1 replaces `border_color`.
 pub const EXT_PAINT_BORDER_COLOR: u32 = 1 << 1;
@@ -623,12 +625,34 @@ pub const EXT_CQ_TRACK: u32 = 1 << 17;
 /// fails as well with a height the guest sets, as `height`, `LAYOUT_EXPAND_H`, `LAYOUT_HEIGHT_PERMILLE`, or `min_h` or
 /// `max_h` of a sizing block.
 pub const EXT_VIRTUAL_LIST: u32 = 1 << 18;
-/// Reads the `x` of an offset block in thousandths of the inner width of the parent of an overlay, and of the width of the
-/// content box of the ancestor a sticky element sticks to on x.
-pub const EXT_OFFSET_X_PERMILLE: u32 = 1 << 19;
-/// Reads the `y` of an offset block in thousandths of the inner height of the parent of an overlay, and of the height of
-/// the content box of the ancestor a sticky element sticks to on y.
-pub const EXT_OFFSET_Y_PERMILLE: u32 = 1 << 20;
+/// Set in the mask word of the ext record of a `LEAF_PIXELS` element when an image block of 4 words follows the virtual
+/// block. Word 0 is `src_w | src_h << 16`, the width and the height of the pixels, which are the logical size of the
+/// picture. Word 1 holds an `IMAGE_FIT_*` value in bits 0 to 2, `IMAGE_PIXELATED` and the transparency `255 - opacity`
+/// from `IMAGE_TRANSPARENCY_SHIFT`, with every other bit 0. Words 2 and 3 are reserved for the `alt` text and 0. With
+/// one of `width` and `height` set and the other 0, the other follows the aspect of the pixels. A fit past
+/// `IMAGE_FIT_NONE`, another bit in word 1, a reserved word other than 0, and the block on an element that is no
+/// `LEAF_PIXELS` fail Pass 0.
+pub const EXT_IMAGE: u32 = 1 << 19;
+/// Scales the picture to the largest size of its aspect inside the content box, as the `contain` of CSS `object-fit`
+/// does. A word 1 of 0 draws it this way, linear and opaque.
+pub const IMAGE_FIT_CONTAIN: u32 = 0;
+/// Scales the picture to the smallest size of its aspect that covers the content box and cuts what passes the box, as
+/// the `cover` of CSS `object-fit` does.
+pub const IMAGE_FIT_COVER: u32 = 1;
+/// Stretches the picture over the content box, as the `fill` of CSS `object-fit` does.
+pub const IMAGE_FIT_FILL: u32 = 2;
+/// Draws the picture at the smaller of `IMAGE_FIT_NONE` and `IMAGE_FIT_CONTAIN`, as the scale down of CSS `object-fit`
+/// does.
+pub const IMAGE_FIT_SCALE_DOWN: u32 = 3;
+/// Draws the picture at its logical size, centered and cut by the box, as the `none` of CSS `object-fit` does.
+pub const IMAGE_FIT_NONE: u32 = 4;
+pub const IMAGE_FIT_MASK: u32 = 7;
+/// Draws each pixel of the screen from the nearest pixel of the picture, where without it the Host filters between them.
+pub const IMAGE_PIXELATED: u32 = 1 << 3;
+pub const IMAGE_TRANSPARENCY_SHIFT: u32 = 8;
+/// The bits word 1 of an image block may set.
+pub const IMAGE_MODE_BITS: u32 =
+    IMAGE_FIT_MASK | IMAGE_PIXELATED | 0xFF << IMAGE_TRANSPARENCY_SHIFT;
 /// Set in the mask word of an ext record for a draggable element. A left press on the element starts a guest pointer drag in
 /// the Host, keeps page text selection off, locks the element cursor icon until release, and wakes the guest on pointer move,
 /// release and cancel.
@@ -669,6 +693,12 @@ pub const MAX_CURSOR: u8 = CURSOR_NOT_ALLOWED;
 /// border draws all four.
 pub const EXT_BORDER_SIDES_SHIFT: u32 = 26;
 pub const EXT_BORDER_SIDES_MASK: u32 = 0xF << EXT_BORDER_SIDES_SHIFT;
+/// Reads the `x` of an offset block in thousandths of the inner width of the parent of an overlay, and of the width of the
+/// content box of the ancestor a sticky element sticks to on x.
+pub const EXT_OFFSET_X_PERMILLE: u32 = 1 << 30;
+/// Reads the `y` of an offset block in thousandths of the inner height of the parent of an overlay, and of the height of
+/// the content box of the ancestor a sticky element sticks to on y.
+pub const EXT_OFFSET_Y_PERMILLE: u32 = 1 << 31;
 /// The sides of `EXT_BORDER_SIDES_MASK` and of `GpuPrimitive::border_width_and_sides`, in the order of `UiElement::padding`.
 pub const BORDER_TOP: u8 = 1;
 pub const BORDER_RIGHT: u8 = 1 << 1;
@@ -687,11 +717,12 @@ pub const EXT_MASK_BITS: u32 = ((1 << 15) - 1)
     | EXT_OFFSET
     | EXT_CQ_TRACK
     | EXT_VIRTUAL_LIST
-    | EXT_OFFSET_X_PERMILLE
-    | EXT_OFFSET_Y_PERMILLE
+    | EXT_IMAGE
     | EXT_DRAG_CAPTURE
     | EXT_CURSOR_MASK
-    | EXT_BORDER_SIDES_MASK;
+    | EXT_BORDER_SIDES_MASK
+    | EXT_OFFSET_X_PERMILLE
+    | EXT_OFFSET_Y_PERMILLE;
 /// The words of one paint block of an ext record.
 pub const EXT_PAINT_BLOCK_WORDS: usize = 4;
 pub const EXT_SIZING_BLOCK_WORDS: usize = 4;
@@ -699,6 +730,7 @@ pub const EXT_CQ_LERP_BLOCK_WORDS: usize = 6;
 pub const EXT_OFFSET_BLOCK_WORDS: usize = 2;
 pub const EXT_CQ_TRACK_BLOCK_WORDS: usize = 2;
 pub const EXT_VIRTUAL_LIST_BLOCK_WORDS: usize = 2;
+pub const EXT_IMAGE_BLOCK_WORDS: usize = 4;
 pub const MAX_EXT_RECORD_WORDS: usize = count_ext_record_words(EXT_MASK_BITS);
 pub const TEXT_INPUT_HEADER_SIZE: usize = size_of::<u32>();
 
@@ -712,11 +744,16 @@ pub const PRIM_KIND_GLYPH_GRAY: u32 = 1;
 /// A GPU image sampled into the SDF box, the slot of the image in bits 0 to 23 of `kind_and_offset`, composited over
 /// `bg_color` under the border and multiplied by the opacity. `shadow_blur` holds the low 16 bits of the drawn width and
 /// height in device pixels, and `border_width_and_sides` their high 4 bits in bits 24 to 31, the opacity in bits 12 to 19
-/// and the nearest sampler in bit 20.
+/// and the nearest sampler in bit 20. The drawn size is centered on the box.
 pub const PRIM_KIND_IMAGE: u32 = 2;
 /// The largest drawn width or height of a `PRIM_KIND_IMAGE` in device pixels, the 20 bits its fields hold.
 pub const MAX_IMAGE_DEST: u32 = 0xF_FFFF;
-/// Standalone SDF drop shadow (uses `bg_color` for shadow color/alpha).
+/// The slot of a `PRIM_KIND_IMAGE` whose picture has no GPU image yet. It samples nothing, so the primitive draws the
+/// box with its `bg_color` and its border at its opacity.
+pub const IMAGE_SLOT_NONE: u32 = 0xFF_FFFF;
+/// Standalone SDF drop shadow (uses `bg_color` for shadow color/alpha), drawn outside its box only, as the shadow of a
+/// `PRIM_KIND_BOX` is. Pass 4 draws it before a picture with a `shadow_blur`, so the transparent pixels of the picture
+/// show what lies under its box.
 pub const PRIM_KIND_SHADOW: u32 = 3;
 
 /// A cross. Every `ICON_*` is a Private Use Area character the Host draws at every font size, one em wide, in the
@@ -752,7 +789,7 @@ pub const ICON_RESIZE_X: char = '\u{E00D}';
 pub const ICON_RESIZE_Y: char = '\u{E00E}';
 pub const ICON_COUNT: u32 = 15;
 const EXT_LAYOUT_COMPONENTS: u32 =
-    EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK | EXT_VIRTUAL_LIST;
+    EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK | EXT_VIRTUAL_LIST | EXT_IMAGE;
 const EXT_LAYOUT_SHIFT: u32 = EXT_LAYOUT_COMPONENTS.trailing_zeros();
 const EXT_LAYOUT_SETS: usize = 1 << EXT_LAYOUT_COMPONENTS.count_ones();
 // The words of the layout blocks of every set of layout components, at the bits of the set from `EXT_LAYOUT_SHIFT` up
@@ -765,8 +802,8 @@ static EXT_LAYOUT_WORDS: [u8; EXT_LAYOUT_SETS] = {
             + EXT_CQ_LERP_BLOCK_WORDS * (mask & EXT_CQ_LERP != 0) as usize
             + EXT_OFFSET_BLOCK_WORDS * (mask & EXT_OFFSET != 0) as usize
             + EXT_CQ_TRACK_BLOCK_WORDS * (mask & EXT_CQ_TRACK != 0) as usize
-            + EXT_VIRTUAL_LIST_BLOCK_WORDS * (mask & EXT_VIRTUAL_LIST != 0) as usize)
-            as u8;
+            + EXT_VIRTUAL_LIST_BLOCK_WORDS * (mask & EXT_VIRTUAL_LIST != 0) as usize
+            + EXT_IMAGE_BLOCK_WORDS * (mask & EXT_IMAGE != 0) as usize) as u8;
         set += 1;
     }
     words
@@ -1641,7 +1678,8 @@ pub struct UiElement {
     pub a11y_flags    : u16,
 }
 
-/// 48-byte GPU instance record written directly into mapped VRAM by Pass 4 of the Host layout solver.
+/// 48-byte GPU instance record written directly into mapped VRAM by Pass 4 of the Host layout solver. A picture is one
+/// `PRIM_KIND_IMAGE`, after a `PRIM_KIND_SHADOW` when it has a `shadow_blur`.
 // @PERF `align(16)` keeps `size_of == 48` (`3 * 16B`, matching the scalar layout stride of Slang) and allows 128-bit
 // SIMD stores (`xmm` / `vec4`) into the mapped Vulkan BDA buffer.
 // @INVARIANT Matches `struct GpuPrimitive` in `nak-host/shaders/uber_ui.slang` byte for byte.

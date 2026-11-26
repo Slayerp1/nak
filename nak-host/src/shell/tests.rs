@@ -11,7 +11,7 @@ use super::ui::{BAR_PADDING_X, VIEW_BAR};
 use super::*;
 use crate::data_dir::tests::TempDir;
 use crate::encoded_images::tests::PNG;
-use crate::encoded_images::{DecodedLevels, decode_levels, parse_header};
+use crate::encoded_images::{DecodedLevels, EncodedId, decode_levels, parse_header};
 use crate::fetch::{FetchedBody, LoadError, LoadTimings};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::HostEnvironment;
@@ -21,12 +21,13 @@ use crate::layout::tests::{
 use crate::layout::{LayoutSolver, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width};
 use crate::measure::measure;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
-use crate::renderer::{ImageTable, RING_SLOT_BYTES};
+use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::test_support::{
-    TEST_KEY, build_banded_frame_image, build_extended_frame_image, build_field_steps_image,
-    build_filled_field_image, build_hovering_frame_image, build_panic_image,
-    build_static_frame_image, build_timed_redraw_image, build_waking_frame_image,
-    counted_loop_image, counted_output_loop_image, signed_image, test_header,
+    DATA_PICTURE, TEST_KEY, build_banded_frame_image, build_extended_frame_image,
+    build_field_steps_image, build_filled_field_image, build_hovering_frame_image,
+    build_panic_image, build_redrawing_picture_frame_image, build_static_frame_image,
+    build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
+    counted_output_loop_image, signed_image, test_header,
 };
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, rescale_device_px, to_logical_size};
@@ -4959,6 +4960,49 @@ fn a_redraw_guest_past_the_deadline_sends_a_job_each_frame_with_no_wait_until_it
     assert!(!shell.get_view(0).is_in_flight());
 }
 
+// Catches a View past the deadline that sends its redraw or its click before the decodes of the frame are handed, so its
+// instance is away at every hand and a picture of an animating guest never decodes.
+#[test]
+fn an_animating_view_past_the_deadline_hands_the_decodes_of_its_pictures() {
+    let files = GuestFiles::write("animated_decode", 1);
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        layout_flags: CONTAINER_COL,
+        ..UiElement::default()
+    };
+    let picture = UiElement {
+        parent_idx: 0,
+        layout_flags: PIXELS_LEAF,
+        text_offset: DATA_PICTURE,
+        text_len: PNG.len() as u32,
+        ..UiElement::default()
+    };
+    fs::write(
+        &files.paths[0],
+        build_redrawing_picture_frame_image(&[root, picture], PNG),
+    )
+    .unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0]).unwrap());
+    let mut buffers = FrameBuffers::new();
+    shell.render_opening_frame(1280, 800);
+    shell.set_render_deadlines(Some(Duration::ZERO));
+    shell.get_view_mut(0).input.pending_click = Some(0);
+    buffers.draw_past_deadline(&mut shell);
+    assert!(wait_for_arrivals(&mut shell));
+    assert_eq!(shell.decoders.count_handed_jobs(), 0);
+    for draw in 0..3 {
+        shell.get_view_mut(0).input.pending_click = Some(0);
+        buffers.draw(&mut shell);
+        if draw == 0 {
+            assert_eq!(shell.decoders.count_handed_jobs(), 1);
+        }
+        let view = shell.get_view(0);
+        assert!(view.renders_past_deadline() && view.is_in_flight());
+        let job = shell.workers.receive_job(true);
+        assert!(shell.deliver_job(job.expect("the View sent its redraw")));
+    }
+}
+
 // Catches a hover on a View whose last job ran past the deadline that the frame waits for after the solve, so a scroll of a slow guest under a still pointer costs the shell a deadline in every frame.
 #[test]
 fn a_hover_that_a_scroll_brings_to_a_view_past_the_deadline_leaves_with_no_wait() {
@@ -8102,19 +8146,41 @@ fn scroll_list_to(shell: &mut Shell, buffers: &mut FrameBuffers, offset: i32) {
 }
 
 // Catches the whole margin of the first View entering before the nearest margin picture of the next one, which under the
-// limit leaves the margin of every other View out.
+// limit leaves the margin of every other View out, and turns that start at the first View whichever View is active.
 #[test]
-fn the_margin_pictures_of_the_views_enter_one_of_each_view_in_turn() {
+fn the_margin_pictures_of_the_views_enter_one_of_each_view_in_turn_from_the_active_view() {
     let counts = [3, 1, 2];
-    let mut placed = Vec::new();
-    place_margin_turns(counts.len(), |index, turn| {
-        let has_picture = turn < counts[index];
-        if has_picture {
-            placed.push([index, turn]);
-        }
-        has_picture
-    });
-    assert_eq!(placed, [[0, 0], [1, 0], [2, 0], [0, 1], [2, 1], [0, 2]]);
+    let read_turns = |first| {
+        let mut placed = Vec::new();
+        place_margin_turns(counts.len(), first, |index, turn| {
+            let has_picture = turn < counts[index];
+            if has_picture {
+                placed.push([index, turn]);
+            }
+            has_picture
+        });
+        placed
+    };
+    assert_eq!(
+        read_turns(0),
+        [[0, 0], [1, 0], [2, 0], [0, 1], [2, 1], [0, 2]]
+    );
+    assert_eq!(
+        read_turns(1),
+        [[1, 0], [2, 0], [0, 0], [2, 1], [0, 1], [0, 2]]
+    );
+}
+
+// Catches a Shell that leaves the count of its Views out of the table, so two panes each draw the whole drawn limit.
+#[test]
+fn two_views_of_a_tab_each_draw_half_the_drawn_limit() {
+    let mut shell = Shell::new(open_picture_view(PNG));
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    assert_eq!(buffers.images.calculate_drawn_share(), MAX_DRAWN_BYTES);
+    shell.apply_shell_action(NEW_VIEW, 1280, 800);
+    buffers.draw(&mut shell);
+    assert_eq!(buffers.images.calculate_drawn_share(), MAX_DRAWN_BYTES / 2);
 }
 
 // Catches the images of a View that ended that stay in the table, where a frame never places them again and nothing
@@ -8146,16 +8212,19 @@ fn a_decode_reaches_only_the_view_of_its_serial() {
     let counted = Arc::new(());
     let reply = |view_serial, generation| DecodeReply {
         view_serial,
-        entry: picture.entry,
-        generation,
+        id: EncodedId {
+            generation,
+            ..picture.id
+        },
         decoded: (decode_levels(PNG, parse_header(PNG).unwrap(), 0)).map(|levels| DecodedLevels {
             budget_guard: Some(Box::new(Arc::clone(&counted))),
             ..levels
         }),
     };
-    assert!(!shell.deliver_decode(reply(serial + 1, picture.generation)));
-    assert!(!shell.deliver_decode(reply(serial, picture.generation + 1)));
+    let generation = picture.id.generation;
+    assert!(!shell.deliver_decode(reply(serial + 1, generation)));
+    assert!(!shell.deliver_decode(reply(serial, generation + 1)));
     assert_eq!(Arc::strong_count(&counted), 1);
-    assert!(shell.deliver_decode(reply(serial, picture.generation)));
+    assert!(shell.deliver_decode(reply(serial, generation)));
     assert_eq!(Arc::strong_count(&counted), 2);
 }

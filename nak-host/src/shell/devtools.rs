@@ -634,7 +634,7 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
         write_row(ui, "TX / RX", format_args!("{tx} B / {rx} B"));
     }
     write_kb_row(ui, "image", guest.get_image_len() as u64);
-    let broken_images = guest.get_broken_images();
+    let broken_images = guest.broken_images();
     if broken_images > 0 {
         write_colored_row(
             ui,

@@ -14,7 +14,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use crate::encoded_images::{
-    BrokenImage, DecodedLevels, EncodedImages, EncodedSource, decode_levels,
+    BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, decode_levels,
 };
 use crate::fetch::{
     FetchedBody, LoadError, LoadResult, LoadTimings, RemoteAddress, WakeProxy, is_nak_address,
@@ -1201,7 +1201,7 @@ impl View {
         let inline_levels = job.images.take_inline_levels();
         if !self.is_hidden {
             for decoded in inline_levels {
-                (self.image_decodes).keep_levels(decoded.entry, decoded.generation, decoded.levels);
+                (self.image_decodes).keep_levels(decoded.id, decoded.levels);
             }
         }
         (self.image_decodes).add_dead_generations(job.images.take_dead_generations());
@@ -1390,10 +1390,9 @@ impl View {
                 .place_images(out_primitives, |offset, [width, height], pixels| {
                     let key = ImageKey {
                         view_serial: self.serial,
-                        offset,
                         width,
                         height,
-                        source: ImageSource::Raw,
+                        source: ImageSource::Raw { offset },
                     };
                     images.place(staging, key, self.frame_serial, pixels)
                 });
@@ -1432,12 +1431,23 @@ impl View {
         (self.image_decodes).stage_margin(&self.solver, images, staging);
     }
 
+    /// Whether the last placement found an encoded picture or levels held for one, which the margin, the staging and the
+    /// decode requests of a frame work on. A frame where no View has either skips those steps.
+    pub(crate) fn has_image_work(&self) -> bool {
+        !self.solver.encoded_pictures().is_empty() || self.image_decodes.holds_levels()
+    }
+
     pub(crate) fn decode_requests(&self) -> &[DecodeRequest] {
         self.image_decodes.requests()
     }
 
     pub(crate) fn margin_decode_requests(&self) -> &[DecodeRequest] {
         self.image_decodes.margin_requests()
+    }
+
+    /// Whether the last placement asked for a decode of a drawn picture or of one in the decode margin.
+    pub(crate) fn has_decode_requests(&self) -> bool {
+        !self.decode_requests().is_empty() || !self.margin_decode_requests().is_empty()
     }
 
     /// The bytes a decode of `request` owns, while the instance of the guest is with the View.
@@ -1448,27 +1458,25 @@ impl View {
         else {
             return None;
         };
-        images.find_source(&instance.view(), request.entry, request.generation)
+        images.find_source(&instance.view(), request.id)
     }
 
-    /// Takes the decode of the picture of `entry` while it holds `generation`, and returns whether the frame of the View
-    /// shows that picture. A broken body drops the solve, so the picture lays out at 0 by 0 in the next frame.
+    /// Takes the decode of the picture of `id`, and returns whether the frame of the View shows that picture. A broken
+    /// body drops the solve, so the picture lays out at 0 by 0 in the next frame.
     pub(crate) fn accept_decode(
         &mut self,
-        entry: [u32; 2],
-        generation: u32,
+        id: EncodedId,
         decoded: Result<DecodedLevels, BrokenImage>,
     ) -> bool {
-        let is_shown = (self.solver.encoded_pictures().iter())
-            .any(|picture| picture.entry == entry && picture.generation == generation);
+        let is_shown = (self.solver.encoded_pictures().iter()).any(|picture| picture.id == id);
         if !is_shown {
             return false;
         }
         match decoded {
             Ok(_) if self.is_hidden => {}
-            Ok(levels) => self.image_decodes.keep_levels(entry, generation, levels),
+            Ok(levels) => self.image_decodes.keep_levels(id, levels),
             Err(broken) => {
-                self.solver.break_encoded_picture(entry, generation);
+                self.solver.break_encoded_picture(id);
                 self.solve_cache.forget();
                 let Self {
                     source,
@@ -1481,10 +1489,10 @@ impl View {
                         broken_images,
                         ..
                     }) => {
-                        images.break_entry(entry, generation, &broken);
+                        images.break_entry(id, &broken);
                         *broken_images = images.broken_count();
                     }
-                    _ => image_decodes.keep_broken(entry, generation, broken),
+                    _ => image_decodes.keep_broken(id, broken),
                 }
             }
         }
@@ -1494,41 +1502,14 @@ impl View {
     /// Decodes on this thread the pictures the last placement asked for, and returns whether a body failed, which leaves
     /// the frame to solve again. `--screenshot` and the tests call it between the solve and the placement.
     pub fn decode_requested_pictures(&mut self) -> bool {
-        let Self {
-            source,
-            solver,
-            image_decodes,
-            solve_cache,
-            ..
-        } = self;
-        let ViewSource::Guest(Guest {
-            instance: InstanceState::Ready {
-                instance, images, ..
-            },
-            broken_images,
-            ..
-        }) = source
-        else {
-            return false;
-        };
-        let arena = instance.view();
         let mut has_failed = false;
-        for request in image_decodes.take_requests() {
-            let Some(source) = images.find_source(&arena, request.entry, request.generation) else {
+        for request in self.image_decodes.take_requests() {
+            let Some(source) = self.find_decode_source(&request) else {
                 continue;
             };
-            match decode_levels(&source.bytes, source.header, request.level) {
-                Ok(levels) => image_decodes.keep_levels(request.entry, request.generation, levels),
-                Err(broken) => {
-                    solver.break_encoded_picture(request.entry, request.generation);
-                    images.break_entry(request.entry, request.generation, &broken);
-                    has_failed = true;
-                }
-            }
-        }
-        if has_failed {
-            solve_cache.forget();
-            *broken_images = images.broken_count();
+            let decoded = decode_levels(&source.bytes, source.header, request.level);
+            has_failed |= decoded.is_err();
+            self.accept_decode(request.id, decoded);
         }
         has_failed
     }
@@ -2075,13 +2056,10 @@ impl View {
     // it lays out at 0 by 0 too
     fn apply_broken_bodies(&mut self, images: &mut EncodedImages) {
         for body in self.image_decodes.take_broken() {
-            if self
-                .solver
-                .break_encoded_picture(body.entry, body.generation)
-            {
+            if self.solver.break_encoded_picture(body.id) {
                 self.solve_cache.forget();
             }
-            images.break_entry(body.entry, body.generation, &body.broken);
+            images.break_entry(body.id, &body.broken);
         }
     }
 
@@ -2179,7 +2157,7 @@ impl Guest {
         self.verify_us
     }
 
-    pub fn get_broken_images(&self) -> usize {
+    pub fn broken_images(&self) -> usize {
         self.broken_images
     }
 

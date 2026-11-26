@@ -1,3 +1,7 @@
+//! The GPU images of the pictures of every View, raw pixels and decoded mip chains, in one array of sampled images. The
+//! table places, stages and retires them without a device, and the store creates, uploads and destroys them on the GPU.
+
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -12,13 +16,14 @@ use super::vulkan_setup::{
 };
 use super::{FRAMES_IN_FLIGHT, RendererError};
 use crate::encoded_images::{
-    DeadGeneration, DecodedLevels, IMAGE_CLOCK, MAX_UNSEEN_ENTRIES, calculate_chain_bytes,
+    DecodedLevels, EncodedId, IMAGE_CLOCK, MAX_UNSEEN_ENTRIES, calculate_chain_bytes,
     calculate_level_bytes, calculate_level_size, count_levels,
 };
 use crate::shell::MAX_VIEWS;
 
 pub const NEW_IMAGES_PER_FRAME: u32 = 256;
-pub const STRIP_BYTES_PER_FRAME: usize = 16 << 20;
+pub(crate) const MAX_STALLED_FRAMES: u8 = 128;
+const STRIP_BYTES_PER_FRAME: usize = 16 << 20;
 const FIRST_STAGING_SLOT_BYTES: usize = 1024 * 1024;
 const MAX_STAGING_SLOT_BYTES: usize = MAX_VIEWS * MAX_FRAME_ARENA_SIZE as usize;
 const MAX_IMAGE_SLOTS: u32 = 16_384;
@@ -31,7 +36,10 @@ const IMAGE_BINDING: u32 = 2;
 const RGBA_BYTES: usize = 4;
 pub const MAX_KEPT_BYTES: u64 = 512 << 20;
 const VRAM_PER_KEPT_BYTE: u64 = 4;
+pub const MAX_DRAWN_BYTES: u64 = 2 << 30;
+const VRAM_PER_DRAWN_BYTE: u64 = 2;
 const RETIRE_WAKE: Duration = Duration::from_secs(1);
+const STAGING_SHRINK_DELAY: Duration = Duration::from_secs(5);
 const _: () = assert!(
     MAX_UNSEEN_ENTRIES == (MAX_IMAGE_SLOTS / MAX_VIEWS as u32) as usize,
     "a View keeps the entries of as many pictures as it has image slots"
@@ -40,37 +48,36 @@ const _: () = assert!(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageKey {
     pub view_serial: u64,
-    pub offset: u32,
     pub width: u16,
     pub height: u16,
     pub source: ImageSource,
 }
 
-/// The pixels a guest wrote, or the levels decoded from the encoded bytes of an entry of the header table of a View. A
-/// raw picture and a decoded one never share a key.
+/// The pixels a guest wrote at `offset`, or the levels decoded from the encoded bytes of `id` from the level of the size
+/// of the key down. A raw picture and a decoded one never share a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ImageSource {
-    Raw,
-    Decoded {
-        len: u32,
-        generation: u32,
-        levels: u8,
-    },
+    Raw { offset: u32 },
+    Decoded { id: EncodedId },
 }
 
 impl ImageKey {
-    pub fn count_levels(&self) -> u8 {
+    pub(crate) fn calculate_gpu_bytes(&self) -> u64 {
+        let size = [self.width, self.height];
         match self.source {
-            ImageSource::Raw => 1,
-            ImageSource::Decoded { levels, .. } => levels,
+            ImageSource::Raw { .. } => calculate_level_bytes(size) as u64,
+            ImageSource::Decoded { .. } => calculate_chain_bytes(size, 0) as u64,
         }
     }
 
-    fn calculate_gpu_bytes(&self) -> u64 {
-        let size = [self.width, self.height];
+    fn is_raw(&self) -> bool {
+        matches!(self.source, ImageSource::Raw { .. })
+    }
+
+    fn count_levels(&self) -> u8 {
         match self.source {
-            ImageSource::Raw => calculate_level_bytes(size) as u64,
-            ImageSource::Decoded { .. } => calculate_chain_bytes(size, 0) as u64,
+            ImageSource::Raw { .. } => 1,
+            ImageSource::Decoded { .. } => count_levels([self.width, self.height]),
         }
     }
 }
@@ -78,39 +85,53 @@ impl ImageKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodedImage {
     pub view_serial: u64,
-    pub entry: [u32; 2],
-    pub generation: u32,
+    pub id: EncodedId,
     pub size: [u16; 2],
 }
 
 impl DecodedImage {
     pub fn build_key(&self, level: u8) -> ImageKey {
         let [width, height] = calculate_level_size(self.size, level);
-        let [offset, len] = self.entry;
         ImageKey {
             view_serial: self.view_serial,
-            offset,
             width,
             height,
-            source: ImageSource::Decoded {
-                len,
-                generation: self.generation,
-                levels: count_levels(self.size) - level,
-            },
+            source: ImageSource::Decoded { id: self.id },
         }
     }
 }
 
 /// What the table holds for an encoded picture at the level a frame needs. A complete image of that level or a larger
-/// one serves the picture. Short of that, `slot` names a smaller complete image to draw meanwhile and `uploading` the
-/// image of that level or a larger one still in its strips. A picture whose image did not get memory waits for room
-/// until an image leaves.
+/// one up to the largest level the share of its View leaves serves the picture. Short of that, `slot` names a smaller
+/// complete image, or a larger one the limit leaves room for, and `need` says what the picture still needs. `bytes` is
+/// what the picture counts against the share, the image that serves it or will, or the chain of its level.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FoundImage {
     pub slot: Option<u32>,
-    pub is_served: bool,
-    pub uploading: Option<ImageKey>,
-    pub waits_for_room: bool,
+    pub need: ImageNeed,
+    pub bytes: u64,
+}
+
+/// What a picture still needs once the table probed its images.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageNeed {
+    /// A decode of its level, or the strips of the levels a View holds for it.
+    #[default]
+    Decode,
+    Served,
+    Uploading(ImageKey),
+    WaitsForRoom,
+}
+
+/// What `stage_strips` did with the rows of a decoded image in one frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StagedStrips {
+    /// The last strip went out, so the image draws from its slot.
+    Complete(u32),
+    /// Rows wait for a later frame, under the new images or the strip bytes of the frame.
+    Pending,
+    /// The table did not have a free slot for the image.
+    WithoutSlot,
 }
 
 /// Does not hold a GPU object, so the Shell and its tests can place pictures without a device.
@@ -126,25 +147,32 @@ pub struct ImageTable {
     wanted_bytes          : usize,
     strip_bytes           : usize,
     strip_wanted_bytes    : usize,
-    gpu_bytes             : u64,
-    kept_bytes            : u64,
-    placed_bytes          : u64,
-    margin_bytes          : u64,
+    staging_shrink_at     : Option<Instant>,
+    staging_peak_wanted   : usize,
+    beyond_share_bytes    : u64,
     limit_bytes           : u64,
+    drawn_limit           : u64,
+    shown_views           : u64,
     has_deferred_pictures : bool,
     retiring              : Vec<u32>,
-    waiting_for_room      : Vec<WaitingKey>,
+    waiting_for_room      : HashMap<ImageKey, u64>,
+    evicted               : u32,
+    cached_evictions      : Option<Vec<u32>>,
     clock_end             : Option<Instant>,
     retire_wake           : Option<Instant>,
+    has_retired_staging   : bool,
     frame                 : u64,
     attempt               : u64,
     slot_capacity         : u32,
     max_side              : u16,
     copy_alignment        : usize,
+    #[cfg(test)]
+    eviction_scans        : usize,
 }
 
 impl ImageTable {
-    /// `limit_bytes` bounds the decoded images a frame does not place, which leave the oldest clock first past it.
+    /// `limit_bytes` bounds the cached, margin and borrowed larger images beyond the drawn shares of the Views, and past it
+    /// the cached images leave oldest clock first.
     pub fn new(slot_capacity: u32, max_side: u32, limit_bytes: u64) -> Self {
         Self {
             entries: Vec::new(),
@@ -157,21 +185,27 @@ impl ImageTable {
             wanted_bytes: 0,
             strip_bytes: 0,
             strip_wanted_bytes: 0,
-            gpu_bytes: 0,
-            kept_bytes: 0,
-            placed_bytes: 0,
-            margin_bytes: 0,
+            staging_shrink_at: None,
+            staging_peak_wanted: 0,
+            beyond_share_bytes: 0,
             limit_bytes,
+            drawn_limit: MAX_DRAWN_BYTES,
+            shown_views: 1,
             has_deferred_pictures: false,
             retiring: Vec::new(),
-            waiting_for_room: Vec::new(),
+            waiting_for_room: HashMap::new(),
+            evicted: 0,
+            cached_evictions: None,
             clock_end: None,
             retire_wake: None,
+            has_retired_staging: false,
             frame: 1,
             attempt: 0,
             slot_capacity,
             max_side: max_side.min(u16::MAX.into()) as u16,
             copy_alignment: MIN_COPY_ALIGNMENT,
+            #[cfg(test)]
+            eviction_scans: 0,
         }
     }
 
@@ -183,40 +217,54 @@ impl ImageTable {
         self.has_deferred_pictures
     }
 
-    pub fn gpu_bytes(&self) -> u64 {
-        self.gpu_bytes
+    pub fn has_uploads(&self) -> bool {
+        !self.uploads.is_empty()
     }
 
-    /// The staging slot that holds the bytes the last frame wanted, when a slot of `slot_bytes` holds fewer. The strips
-    /// count up to the decoded bytes one frame stages.
+    /// Shares the bytes of the decoded images the Views draw among the `count` Views the frame shows.
+    pub fn set_shown_views(&mut self, count: usize) {
+        self.shown_views = count.max(1) as u64;
+    }
+
+    /// The bytes of the decoded images one shown View may draw.
+    pub fn calculate_drawn_share(&self) -> u64 {
+        self.drawn_limit / self.shown_views
+    }
+
+    /// The staging slot that holds the bytes the last frame wanted, when a slot of `slot_bytes` holds fewer. The raw
+    /// pictures and the strips share the bytes one frame stages, and a frame with strips grows the slot once to its raw
+    /// pictures and the whole room of its strips.
     pub fn calculate_staging_growth(&self, slot_bytes: usize) -> Option<usize> {
-        let wanted = self.wanted_bytes + self.strip_wanted_bytes.min(STRIP_BYTES_PER_FRAME);
-        (wanted > slot_bytes && slot_bytes < MAX_STAGING_SLOT_BYTES)
-            .then(|| wanted.next_power_of_two().min(MAX_STAGING_SLOT_BYTES))
+        let wanted = self.calculate_wanted_staging();
+        if wanted <= slot_bytes || slot_bytes >= MAX_STAGING_SLOT_BYTES {
+            return None;
+        }
+        let target = if self.strip_wanted_bytes > 0 {
+            self.wanted_bytes + self.calculate_strip_room()
+        } else {
+            wanted
+        };
+        Some(target.next_power_of_two().min(MAX_STAGING_SLOT_BYTES))
     }
 
-    /// The uploads of a frame that never reached its submit go back, so their images upload again and their strips start
-    /// again where that frame found them.
+    /// Opens `frame` after the uploads of a frame that never reached its submit went back.
     pub fn start_frame(&mut self, frame: u64) {
         debug_assert!(frame > 0);
-        for upload in self.uploads.drain(..) {
-            if let Some(entry) = &mut self.entries[upload.slot as usize] {
-                entry.content = upload.previous;
-                if let Some(strips) = &mut entry.strips {
-                    strips.next_byte = upload.previous_byte;
-                }
-            }
-        }
+        self.roll_back_uploads();
         for view in self.views.values_mut() {
-            view.created = 0;
+            *view = ViewSlots {
+                held: view.held,
+                ..ViewSlots::default()
+            };
         }
+        self.evicted = 0;
+        self.cached_evictions = None;
         self.regions.clear();
         self.staged_bytes = 0;
         self.wanted_bytes = 0;
         self.strip_bytes = 0;
         self.strip_wanted_bytes = 0;
-        self.placed_bytes = 0;
-        self.margin_bytes = 0;
+        self.beyond_share_bytes = 0;
         self.has_deferred_pictures = false;
         self.frame = frame;
         self.attempt += 1;
@@ -234,6 +282,9 @@ impl ImageTable {
         let staging_offset = self.staged_bytes.next_multiple_of(self.copy_alignment);
         let staged = staging_offset..staging_offset + pixels.len();
         let has_room = staged.end <= staging.len();
+        // Each region starts at a multiple of the copy alignment, so the length rounded up to it is the room the picture
+        // takes
+        let padded_len = pixels.len().next_multiple_of(self.copy_alignment);
         let slot = match self.slots.get(&key) {
             Some(&slot) => slot,
             None if key.width.max(key.height) > self.max_side
@@ -241,16 +292,13 @@ impl ImageTable {
             {
                 return None;
             }
-            None => self.create_slot(key, true)?,
+            None => self.create_slot(key, true).ok()?,
         };
         let entry = self.entries[slot as usize]
             .as_mut()
             .expect("a slot of a key holds its entry");
         let was_placed = entry.last_attempt == self.attempt;
         entry.last_attempt = self.attempt;
-        if !was_placed {
-            self.placed_bytes += entry.gpu_bytes;
-        }
         if entry.content == Some(content) {
             return Some(slot);
         }
@@ -260,18 +308,19 @@ impl ImageTable {
                 .views
                 .get_mut(&key.view_serial)
                 .expect("a held slot counts in its View");
-            if view.created >= NEW_IMAGES_PER_FRAME {
+            let created = view.created_mut(&key);
+            if *created >= NEW_IMAGES_PER_FRAME {
                 self.has_deferred_pictures = true;
                 return None;
             }
             if has_room || !was_placed {
-                view.created += 1;
+                *created += 1;
             }
         }
         if !has_room {
             self.has_deferred_pictures = true;
             if !was_placed {
-                self.wanted_bytes += pixels.len();
+                self.wanted_bytes += padded_len;
             }
             return entry.content.map(|_| slot);
         }
@@ -293,7 +342,7 @@ impl ImageTable {
             previous_byte: 0,
         });
         self.staged_bytes = staged.end;
-        self.wanted_bytes += pixels.len();
+        self.wanted_bytes += padded_len;
         Some(slot)
     }
 
@@ -314,16 +363,18 @@ impl ImageTable {
         level
     }
 
-    /// Probes the images of `picture` from `level` up to its whole size, then below `level`, and keeps every image it
-    /// hands out from retiring at the end of the frame.
-    pub fn find_decoded(&mut self, picture: DecodedImage, level: u8) -> FoundImage {
-        let mut found = self.probe_levels(picture, level);
-        let uploading_slot = found.uploading.map(|key| self.slots[&key]);
+    /// Probes the images of `picture` from `level` up to `largest`, the largest level the share of its View leaves, then
+    /// below `level`, then above `largest` within the limit, and keeps each image it hands out or uploads from retiring.
+    pub fn find_decoded(&mut self, picture: DecodedImage, largest: u8, level: u8) -> FoundImage {
+        let mut found = self.probe_levels(picture, largest, level);
+        let uploading_slot = match found.need {
+            ImageNeed::Uploading(key) => Some(self.slots[&key]),
+            _ => None,
+        };
         for slot in [uploading_slot, found.slot].into_iter().flatten() {
             self.mark_drawn(slot);
         }
-        if found.is_served {
-            found.uploading = None;
+        if found.need == ImageNeed::Served {
             return found;
         }
         for probed in level + 1..count_levels(picture.size) {
@@ -334,22 +385,33 @@ impl ImageTable {
             }
         }
         let key = picture.build_key(level);
-        if found.uploading.is_none() && self.ask_waiting(&key) {
-            found.waits_for_room = true;
-        } else if found.uploading.is_none() {
-            self.placed_bytes += key.calculate_gpu_bytes();
+        found.bytes = match uploading_slot {
+            Some(slot) => self.read_entry(slot).gpu_bytes,
+            None => key.calculate_gpu_bytes(),
+        };
+        if found.need == ImageNeed::Decode && self.ask_waiting(&key) {
+            found.need = ImageNeed::WaitsForRoom;
+        }
+        if found.slot.is_none() && found.need != ImageNeed::WaitsForRoom {
+            found.slot = self.borrow_larger_image(picture, largest);
         }
         found
     }
 
-    /// Probes the images of a picture in the decode margin from `level` up to its whole size and keeps the one it finds
-    /// as a margin image. Returns `None` once the placed bytes and the margin bytes found before do not leave room under
-    /// the limit for it, or a new image does not have a free slot.
-    pub fn find_margin(&mut self, picture: DecodedImage, level: u8) -> Option<FoundImage> {
-        let found = self.probe_levels(picture, level);
-        let found_slot = found
-            .slot
-            .or_else(|| found.uploading.map(|key| self.slots[&key]));
+    /// Probes the images of a picture in the decode margin from `level` up to `largest` and keeps the one it finds as a
+    /// margin image. Returns `None` once the bytes kept beyond the drawn shares do not leave room under the limit for it,
+    /// or a new image does not have a free slot.
+    pub fn find_margin(
+        &mut self,
+        picture: DecodedImage,
+        largest: u8,
+        level: u8,
+    ) -> Option<FoundImage> {
+        let mut found = self.probe_levels(picture, largest, level);
+        let found_slot = match found.need {
+            ImageNeed::Uploading(key) => Some(self.slots[&key]),
+            _ => found.slot,
+        };
         let key = picture.build_key(level);
         let bytes = match found_slot {
             Some(slot) => self.read_entry(slot).gpu_bytes,
@@ -357,34 +419,44 @@ impl ImageTable {
             None if !self.has_free_slot(picture.view_serial) => return None,
             None => key.calculate_gpu_bytes(),
         };
-        if self.placed_bytes + self.margin_bytes + bytes > self.limit_bytes {
+        if self.beyond_share_bytes + bytes > self.limit_bytes {
             return None;
         }
-        self.margin_bytes += bytes;
+        self.beyond_share_bytes += bytes;
         if let Some(slot) = found_slot
             && let Some(entry) = &mut self.entries[slot as usize]
         {
             entry.margin_attempt = self.attempt;
         }
+        found.bytes = bytes;
         Some(found)
     }
 
     /// Stages the next rows of the decoded image of `key` in the order of its buffer, under the strip bytes left in the
-    /// frame and the room of `staging`. The levels move from `levels` into the table at the first strip. Returns the slot
-    /// in the frame of the last strip, which draws the image, and asks for the next frame while rows are left. The image
-    /// of a picture in the decode margin counts as a margin image.
+    /// frame and the room of `staging`. The levels move from `levels` into the table at the first strip, and drop once the
+    /// key waits for room. The frame of the last strip draws the image, and the next frame is asked for while rows are
+    /// left. The image of a picture in the decode margin counts as a margin image.
     pub(crate) fn stage_strips(
         &mut self,
         staging: &mut [u8],
         key: ImageKey,
         levels: &mut Option<DecodedLevels>,
         is_margin: bool,
-    ) -> Option<u32> {
+    ) -> StagedStrips {
         let slot = match self.slots.get(&key) {
             Some(&slot) => slot,
-            None if levels.is_some() => self.create_slot(key, !is_margin)?,
-            None => return None,
+            None if levels.is_none() => return StagedStrips::Pending,
+            None => match self.create_slot(key, !is_margin) {
+                Ok(slot) => slot,
+                Err(SlotMiss::NewImages) => return StagedStrips::Pending,
+                Err(SlotMiss::SlotOnItsWay) => return StagedStrips::WithoutSlot,
+                Err(SlotMiss::WaitsForRoom) => {
+                    *levels = None;
+                    return StagedStrips::WithoutSlot;
+                }
+            },
         };
+        let strip_room = self.calculate_strip_room();
         let Self {
             entries,
             views,
@@ -407,12 +479,16 @@ impl ImageTable {
             entry.last_attempt = *attempt;
         }
         if entry.content.is_some() {
-            return Some(slot);
+            return StagedStrips::Complete(slot);
         }
         if entry.strips.is_none() {
+            let Some(levels) = levels.take() else {
+                return StagedStrips::Pending;
+            };
             entry.strips = Some(Strips {
-                levels: levels.take()?,
+                levels,
                 next_byte: 0,
+                stalled_frames: 0,
             });
         }
         let strips = entry.strips.as_mut().expect("the strips were set above");
@@ -421,14 +497,15 @@ impl ImageTable {
         let view = views
             .get_mut(&key.view_serial)
             .expect("a held slot counts in its View");
-        if start_byte == 0 && view.created >= NEW_IMAGES_PER_FRAME {
-            *has_deferred_pictures = true;
-            return None;
+        if start_byte == 0 && *view.created_mut(&key) >= NEW_IMAGES_PER_FRAME {
+            return self.count_stalled_frame(slot);
         }
-        *strip_wanted_bytes += total_bytes - start_byte;
+        // The rows of each level start at a multiple of the copy alignment
+        let padding = usize::from(key.count_levels()) * (*copy_alignment - 1);
+        *strip_wanted_bytes += total_bytes - start_byte + padding;
         let first_region = regions.len();
         let mut level_start = 0;
-        for level in 0..strips.levels.levels {
+        for level in 0..key.count_levels() {
             let size = calculate_level_size([key.width, key.height], level);
             let level_end = level_start + calculate_level_bytes(size);
             if strips.next_byte >= level_end {
@@ -440,7 +517,7 @@ impl ImageTable {
             let rows_left = usize::from(size[1]) - first_row;
             let staging_offset = staged_bytes.next_multiple_of(*copy_alignment);
             let room = (staging.len().saturating_sub(staging_offset))
-                .min(STRIP_BYTES_PER_FRAME - *strip_bytes);
+                .min(strip_room.saturating_sub(*strip_bytes));
             let rows = rows_left.min(room / row_bytes);
             if rows == 0 {
                 break;
@@ -464,11 +541,11 @@ impl ImageTable {
             level_start = level_end;
         }
         if regions.len() == first_region {
-            *has_deferred_pictures = true;
-            return None;
+            return self.count_stalled_frame(slot);
         }
+        strips.stalled_frames = 0;
         if start_byte == 0 {
-            view.created += 1;
+            *view.created_mut(&key) += 1;
         }
         let is_last = strips.next_byte == total_bytes;
         uploads.push(Upload {
@@ -481,10 +558,10 @@ impl ImageTable {
         });
         if is_last {
             entry.content = Some(0);
-            Some(slot)
+            StagedStrips::Complete(slot)
         } else {
             *has_deferred_pictures = true;
-            None
+            StagedStrips::Pending
         }
     }
 
@@ -503,36 +580,38 @@ impl ImageTable {
             entries,
             slots,
             retiring,
-            kept_bytes,
             frame,
             attempt,
             ..
         } = self;
         let mut oldest_clock = None;
-        slots.retain(|_, &mut slot| {
-            let entry = entries[slot as usize]
-                .as_mut()
-                .expect("a slot of a key holds its entry");
-            if entry.last_attempt == *attempt || entry.margin_attempt == *attempt {
-                entry.last_submit = *frame;
-                entry.clock = None;
-                return true;
-            }
-            let is_raw = entry.key.source == ImageSource::Raw;
-            leave_out(
-                entry,
-                slot,
-                is_raw,
-                retiring,
-                kept_bytes,
-                now,
-                &mut oldest_clock,
-            )
-        });
-        self.settle_clocks(now, oldest_clock);
+        let mut cached_bytes = 0;
+        if !slots.is_empty() {
+            slots.retain(|_, &mut slot| {
+                let entry = entries[slot as usize]
+                    .as_mut()
+                    .expect("a slot of a key holds its entry");
+                if entry.last_attempt == *attempt || entry.margin_attempt == *attempt {
+                    entry.last_submit = *frame;
+                    entry.clock = None;
+                    return true;
+                }
+                let is_raw = entry.key.is_raw();
+                leave_out(
+                    entry,
+                    slot,
+                    is_raw,
+                    retiring,
+                    &mut cached_bytes,
+                    now,
+                    &mut oldest_clock,
+                )
+            });
+        }
+        self.settle_clocks(now, oldest_clock, cached_bytes);
         let attempt = self.attempt;
         self.waiting_for_room
-            .retain(|waiting| waiting.attempt == attempt);
+            .retain(|_, waiting_attempt| *waiting_attempt == attempt);
     }
 
     /// Retires the images of every View serial that `is_live` does not hold, so a View that ended leaves its images at
@@ -553,51 +632,51 @@ impl ImageTable {
     /// forgets the keys of them that wait for room.
     #[cold]
     #[inline(never)]
-    pub(crate) fn retire_dead_generations(&mut self, view_serial: u64, dead: &[DeadGeneration]) {
-        let dead: HashSet<DeadGeneration> = dead.iter().copied().collect();
-        let is_dead = |key: &ImageKey| match key.source {
-            ImageSource::Decoded {
-                len, generation, ..
-            } => {
-                let entry = [key.offset, len];
-                key.view_serial == view_serial
-                    && dead.contains(&DeadGeneration { entry, generation })
-            }
-            ImageSource::Raw => false,
+    pub(crate) fn retire_dead_generations(&mut self, view_serial: u64, dead: &[EncodedId]) {
+        if !self.views.contains_key(&view_serial) && self.waiting_for_room.is_empty() {
+            return;
+        }
+        let dead: HashSet<EncodedId> = dead.iter().copied().collect();
+        let is_dead = |key: &ImageKey| {
+            key.view_serial == view_serial
+                && matches!(key.source, ImageSource::Decoded { id } if dead.contains(&id))
         };
         self.retire_matching(|entry| is_dead(&entry.key));
-        self.waiting_for_room
-            .retain(|waiting| !is_dead(&waiting.key));
+        self.waiting_for_room.retain(|key, _| !is_dead(key));
     }
 
     /// Starts the clock of every decoded image, since every View of the window hides, and retires the images still in
-    /// their strips with their levels. A raw picture retires at the next frame that does not place it.
+    /// their strips with their levels. The uploads of a frame that never reached its submit go back first, so an image
+    /// whose last strip that frame staged is still in its strips. A raw picture retires at the next frame that does not
+    /// place it.
     pub fn hide_images(&mut self, now: Instant) {
+        self.roll_back_uploads();
         self.attempt += 1;
+        self.beyond_share_bytes = 0;
         let Self {
             entries,
             slots,
             retiring,
-            kept_bytes,
             ..
         } = self;
         let mut oldest_clock = None;
+        let mut cached_bytes = 0;
         slots.retain(|key, &mut slot| {
             let entry = entries[slot as usize]
                 .as_mut()
                 .expect("a slot of a key holds its entry");
-            key.source == ImageSource::Raw
+            key.is_raw()
                 || leave_out(
                     entry,
                     slot,
                     false,
                     retiring,
-                    kept_bytes,
+                    &mut cached_bytes,
                     now,
                     &mut oldest_clock,
                 )
         });
-        self.settle_clocks(now, oldest_clock);
+        self.settle_clocks(now, oldest_clock, cached_bytes);
     }
 
     /// Retires the cached images whose clock ended by `now`, at a wake without a frame.
@@ -607,10 +686,24 @@ impl ImageTable {
         }
     }
 
-    /// When the store has something to free without a frame, the end of the earliest clock or a second after an image
-    /// retired while the GPU had not passed its last draw.
+    /// When the store has something to free without a frame, the end of the earliest clock, a second after an image or a
+    /// staging buffer retired while the GPU had not passed its last use, or the end of the quiet time of the staging slot.
     pub fn find_wake(&self) -> Option<Instant> {
-        self.clock_end.into_iter().chain(self.retire_wake).min()
+        (self.clock_end.into_iter())
+            .chain(self.retire_wake)
+            .chain(self.staging_shrink_at)
+            .min()
+    }
+
+    #[cfg(test)]
+    pub fn set_drawn_limit(&mut self, bytes: u64) {
+        self.drawn_limit = bytes;
+    }
+
+    /// Frees every retired slot, as a GPU that passed every submit lets `destroy_retired` do.
+    #[cfg(test)]
+    pub fn free_every_retired_slot(&mut self) -> bool {
+        self.free_retired(u64::MAX, |_| {})
     }
 
     #[cfg(test)]
@@ -621,21 +714,87 @@ impl ImageTable {
     }
 
     fn arm_retire_wake(&mut self, now: Instant) {
-        self.retire_wake = (!self.retiring.is_empty()).then_some(now + RETIRE_WAKE);
+        let has_retired = !self.retiring.is_empty() || self.has_retired_staging;
+        self.retire_wake = has_retired.then_some(now + RETIRE_WAKE);
     }
 
-    // The complete image of `level` or of a larger level, and the first image of those levels still in its strips
-    fn probe_levels(&self, picture: DecodedImage, level: u8) -> FoundImage {
+    fn plan_staging_slot(&mut self, slot_bytes: usize, now: Instant) -> Option<usize> {
+        let growth = self.calculate_staging_growth(slot_bytes);
+        let wanted = self.calculate_wanted_staging();
+        let is_busy = wanted > slot_bytes / 2 || self.has_deferred_pictures;
+        let is_tracked = slot_bytes > FIRST_STAGING_SLOT_BYTES;
+        if growth.is_some() || (is_tracked && is_busy) {
+            self.staging_shrink_at = Some(now + STAGING_SHRINK_DELAY);
+            self.staging_peak_wanted = 0;
+        } else if is_tracked {
+            (self.staging_shrink_at).get_or_insert(now + STAGING_SHRINK_DELAY);
+            self.staging_peak_wanted = self.staging_peak_wanted.max(wanted);
+        } else {
+            self.staging_shrink_at = None;
+        }
+        growth.or_else(|| self.take_due_staging_shrink(slot_bytes, now))
+    }
+
+    fn take_due_staging_shrink(&mut self, slot_bytes: usize, now: Instant) -> Option<usize> {
+        if (self.staging_shrink_at).is_none_or(|shrink_at| shrink_at > now) {
+            return None;
+        }
+        if self.has_deferred_pictures {
+            self.staging_shrink_at = Some(now + STAGING_SHRINK_DELAY);
+            return None;
+        }
+        let peak = self.staging_peak_wanted.max(FIRST_STAGING_SLOT_BYTES);
+        let shrunk = Some(peak.next_power_of_two().min(MAX_STAGING_SLOT_BYTES))
+            .filter(|&shrunk| shrunk < slot_bytes);
+        let kept = shrunk.unwrap_or(slot_bytes);
+        self.staging_shrink_at =
+            (kept > FIRST_STAGING_SLOT_BYTES).then(|| now + STAGING_SHRINK_DELAY);
+        self.staging_peak_wanted = 0;
+        if shrunk.is_some() {
+            self.wanted_bytes = 0;
+            self.strip_wanted_bytes = 0;
+        }
+        shrunk
+    }
+
+    fn calculate_wanted_staging(&self) -> usize {
+        self.wanted_bytes + self.strip_wanted_bytes.min(self.calculate_strip_room())
+    }
+
+    fn calculate_strip_room(&self) -> usize {
+        (STRIP_BYTES_PER_FRAME.saturating_sub(self.wanted_bytes)).max(FIRST_STAGING_SLOT_BYTES)
+    }
+
+    // The uploads of a frame that never reached its submit go back, so their images upload again and their strips start
+    // again where that frame found them
+    fn roll_back_uploads(&mut self) {
+        for upload in self.uploads.drain(..) {
+            if let Some(entry) = &mut self.entries[upload.slot as usize] {
+                entry.content = upload.previous;
+                if let Some(strips) = &mut entry.strips {
+                    strips.next_byte = upload.previous_byte;
+                }
+            }
+        }
+    }
+
+    // The complete image of `level` or of a larger level up to `largest`, and the first image of those levels still in its
+    // strips
+    fn probe_levels(&self, picture: DecodedImage, largest: u8, level: u8) -> FoundImage {
         let mut found = FoundImage::default();
-        for probed in (0..=level).rev() {
+        for probed in (largest..=level).rev() {
             let key = picture.build_key(probed);
             match self.find_entry(&key) {
                 Some((slot, true)) => {
-                    found.slot = Some(slot);
-                    found.is_served = true;
-                    return found;
+                    return FoundImage {
+                        slot: Some(slot),
+                        need: ImageNeed::Served,
+                        bytes: self.read_entry(slot).gpu_bytes,
+                    };
                 }
-                Some((_, false)) if found.uploading.is_none() => found.uploading = Some(key),
+                Some((_, false)) if found.need == ImageNeed::Decode => {
+                    found.need = ImageNeed::Uploading(key);
+                }
                 _ => {}
             }
         }
@@ -657,12 +816,27 @@ impl ImageTable {
     }
 
     fn mark_drawn(&mut self, slot: u32) {
-        if let Some(entry) = &mut self.entries[slot as usize]
-            && entry.last_attempt != self.attempt
-        {
+        if let Some(entry) = &mut self.entries[slot as usize] {
             entry.last_attempt = self.attempt;
-            self.placed_bytes += entry.gpu_bytes;
         }
+    }
+
+    fn borrow_larger_image(&mut self, picture: DecodedImage, largest: u8) -> Option<u32> {
+        let slot = (0..largest).rev().find_map(|probed| {
+            let (slot, is_complete) = self.find_entry(&picture.build_key(probed))?;
+            is_complete.then_some(slot)
+        })?;
+        let entry = self.entries[slot as usize]
+            .as_mut()
+            .expect("a slot of a key holds its entry");
+        if entry.last_attempt != self.attempt {
+            if self.beyond_share_bytes + entry.gpu_bytes > self.limit_bytes {
+                return None;
+            }
+            self.beyond_share_bytes += entry.gpu_bytes;
+            entry.last_attempt = self.attempt;
+        }
+        Some(slot)
     }
 
     fn has_free_slot(&self, view_serial: u64) -> bool {
@@ -672,22 +846,31 @@ impl ImageTable {
         has_free_slot && held < self.slot_capacity.div_ceil(MAX_VIEWS as u32)
     }
 
-    fn create_slot(&mut self, key: ImageKey, is_drawn: bool) -> Option<u32> {
+    // A full table evicts for a later frame. The frame asks for the next one while a retired slot that can take the key is on
+    // its way, and the key waits for room otherwise
+    fn create_slot(&mut self, key: ImageKey, is_drawn: bool) -> Result<u32, SlotMiss> {
         if self.ask_waiting(&key) {
-            return None;
+            return Err(SlotMiss::WaitsForRoom);
+        }
+        let view = self.views.get_mut(&key.view_serial);
+        if view.is_some_and(|view| *view.created_mut(&key) >= NEW_IMAGES_PER_FRAME) {
+            self.has_deferred_pictures = true;
+            return Err(SlotMiss::NewImages);
         }
         if !self.has_free_slot(key.view_serial) {
             self.evict_oldest_cached(key.view_serial, is_drawn);
-            return None;
-        }
-        let view = self
-            .views
-            .get(&key.view_serial)
-            .copied()
-            .unwrap_or_default();
-        if view.created >= NEW_IMAGES_PER_FRAME {
-            self.has_deferred_pictures = true;
-            return None;
+            let is_slot_on_its_way = if self.is_share_full(key.view_serial) {
+                (self.retiring.iter())
+                    .any(|&slot| self.read_entry(slot).key.view_serial == key.view_serial)
+            } else {
+                !self.retiring.is_empty()
+            };
+            if is_slot_on_its_way {
+                self.has_deferred_pictures = true;
+                return Err(SlotMiss::SlotOnItsWay);
+            }
+            self.waiting_for_room.insert(key, self.attempt);
+            return Err(SlotMiss::WaitsForRoom);
         }
         let slot = self.free_slots.pop().unwrap_or_else(|| {
             self.entries.push(None);
@@ -695,8 +878,6 @@ impl ImageTable {
         });
         self.views.entry(key.view_serial).or_default().held += 1;
         let gpu_bytes = key.calculate_gpu_bytes();
-        self.gpu_bytes += gpu_bytes;
-        self.kept_bytes += gpu_bytes;
         self.entries[slot as usize] = Some(TableEntry {
             key,
             content: None,
@@ -708,7 +889,19 @@ impl ImageTable {
             gpu_bytes,
         });
         self.slots.insert(key, slot);
-        Some(slot)
+        Ok(slot)
+    }
+
+    fn count_stalled_frame(&mut self, slot: u32) -> StagedStrips {
+        self.has_deferred_pictures = true;
+        let strips = (self.entries[slot as usize].as_mut())
+            .and_then(|entry| entry.strips.as_mut())
+            .expect("an image that stages its strips holds them");
+        strips.stalled_frames += 1;
+        if strips.stalled_frames >= MAX_STALLED_FRAMES {
+            self.retire(slot);
+        }
+        StagedStrips::Pending
     }
 
     fn retire(&mut self, slot: u32) {
@@ -717,13 +910,12 @@ impl ImageTable {
             .expect("a slot of a key holds its entry");
         self.slots.remove(&entry.key);
         entry.strips = None;
-        self.kept_bytes -= entry.gpu_bytes;
         self.retiring.push(slot);
     }
 
-    fn settle_clocks(&mut self, now: Instant, oldest_clock: Option<Instant>) {
+    fn settle_clocks(&mut self, now: Instant, oldest_clock: Option<Instant>, cached_bytes: u64) {
         let is_due = oldest_clock.is_some_and(|clock| clock + IMAGE_CLOCK <= now);
-        if is_due || self.kept_bytes > self.limit_bytes {
+        if is_due || cached_bytes + self.beyond_share_bytes > self.limit_bytes {
             self.evict_cached(now);
         } else {
             self.clock_end = oldest_clock.map(|clock| clock + IMAGE_CLOCK);
@@ -733,7 +925,7 @@ impl ImageTable {
         }
     }
 
-    // The cached images leave by their clock, oldest first, at the end of their clock or while the bytes pass the limit
+    // The cached images leave oldest clock first, at the end of their clock or while they and the last frame pass the limit
     #[cold]
     #[inline(never)]
     fn evict_cached(&mut self, now: Instant) {
@@ -743,13 +935,20 @@ impl ImageTable {
             .filter(|&slot| read_clock(slot).is_some())
             .collect();
         cached.sort_unstable_by(|&a, &b| read_clock(a).cmp(&read_clock(b)).then(a.cmp(&b)));
+        let mut cached_bytes: u64 = (cached.iter())
+            .map(|&slot| self.read_entry(slot).gpu_bytes)
+            .sum();
         self.clock_end = None;
         for slot in cached {
-            let clock = (self.read_entry(slot).clock).expect("a cached image has a clock");
-            if clock + IMAGE_CLOCK > now && self.kept_bytes <= self.limit_bytes {
+            let entry = self.read_entry(slot);
+            let clock = entry.clock.expect("a cached image has a clock");
+            if clock + IMAGE_CLOCK > now
+                && cached_bytes + self.beyond_share_bytes <= self.limit_bytes
+            {
                 self.clock_end = Some(clock + IMAGE_CLOCK);
                 break;
             }
+            cached_bytes -= entry.gpu_bytes;
             self.retire(slot);
         }
     }
@@ -757,42 +956,110 @@ impl ImageTable {
     // A View at its share of the slots frees the slot of its oldest cached image, and a full table the slot of the oldest
     // cached image of any View, so a later frame finds it free once the GPU has passed it. A drawn picture of a View at its
     // share without a cached image takes the slot of a complete margin image of that View, which the margin of a later
-    // frame does not get back while the share stays full
+    // frame does not get back while the share stays full. The first eviction of a frame for a View at its share or for the
+    // table collects their candidates, and each eviction takes the oldest that is still one, so a frame scans the slots
+    // once for each and evicts at most NEW_IMAGES_PER_FRAME images for each
     #[cold]
     #[inline(never)]
     fn evict_oldest_cached(&mut self, view_serial: u64, is_drawn: bool) {
-        let share = self.slot_capacity.div_ceil(MAX_VIEWS as u32);
-        let is_share_full = (self.views.get(&view_serial)).is_some_and(|view| view.held >= share);
-        let attempt = self.attempt;
-        let oldest = (self.slots.values())
-            .filter_map(|&slot| {
-                let entry = self.read_entry(slot);
-                let is_eligible = !is_share_full || entry.key.view_serial == view_serial;
-                Some((
-                    entry.find_cached_clock(attempt).filter(|_| is_eligible)?,
-                    slot,
-                ))
-            })
-            .min();
-        let margin_image = || {
-            (self.slots.values().copied())
-                .filter(|&slot| {
-                    let entry = self.read_entry(slot);
-                    entry.key.view_serial == view_serial
-                        && entry.margin_attempt > entry.last_attempt
-                        && entry.content.is_some()
-                        && entry.strips.is_none()
-                })
-                .min_by_key(|&slot| self.read_entry(slot).margin_attempt)
+        let scope = self.is_share_full(view_serial).then_some(view_serial);
+        if *self.evicted_mut(scope) >= NEW_IMAGES_PER_FRAME {
+            return;
+        }
+        let is_collected = match scope {
+            Some(view_serial) => self.views[&view_serial].cached_evictions.is_some(),
+            None => self.cached_evictions.is_some(),
         };
-        let evicted = match oldest {
-            Some((_, slot)) => Some(slot),
-            None if is_share_full && is_drawn => margin_image(),
-            None => None,
+        if !is_collected {
+            self.collect_evictions(scope);
+        }
+        let Self {
+            entries,
+            slots,
+            views,
+            cached_evictions,
+            attempt,
+            ..
+        } = self;
+        let find_held = |slot: u32| {
+            (entries[slot as usize].as_ref()).filter(|entry| slots.get(&entry.key) == Some(&slot))
+        };
+        let is_cached =
+            |slot| find_held(slot).is_some_and(|entry| entry.find_cached_clock(*attempt).is_some());
+        let evicted = match scope {
+            Some(view_serial) => {
+                let view = views
+                    .get_mut(&view_serial)
+                    .expect("a View at its share holds its slots");
+                let cached =
+                    (view.cached_evictions.as_mut()).expect("the candidates were collected above");
+                let oldest = pop_candidate(cached, is_cached);
+                let is_margin_image =
+                    |slot| find_held(slot).is_some_and(TableEntry::is_margin_image);
+                oldest.or_else(|| {
+                    is_drawn
+                        .then(|| pop_candidate(&mut view.margin_evictions, is_margin_image))
+                        .flatten()
+                })
+            }
+            None => {
+                let cached =
+                    (cached_evictions.as_mut()).expect("the candidates were collected above");
+                pop_candidate(cached, is_cached)
+            }
         };
         if let Some(slot) = evicted {
             self.retire(slot);
-            self.has_deferred_pictures = true;
+            *self.evicted_mut(scope) += 1;
+        }
+    }
+
+    fn is_share_full(&self, view_serial: u64) -> bool {
+        let share = self.slot_capacity.div_ceil(MAX_VIEWS as u32);
+        (self.views.get(&view_serial)).is_some_and(|view| view.held >= share)
+    }
+
+    fn evicted_mut(&mut self, scope: Option<u64>) -> &mut u32 {
+        match scope {
+            Some(view_serial) => {
+                let view = (self.views.get_mut(&view_serial))
+                    .expect("a View at its share holds its slots");
+                &mut view.evicted
+            }
+            None => &mut self.evicted,
+        }
+    }
+
+    fn collect_evictions(&mut self, view_serial: Option<u64>) {
+        #[cfg(test)]
+        {
+            self.eviction_scans += 1;
+        }
+        let attempt = self.attempt;
+        let mut cached = Vec::new();
+        let mut margin = Vec::new();
+        for &slot in self.slots.values() {
+            let entry = self.read_entry(slot);
+            if view_serial.is_some_and(|view_serial| entry.key.view_serial != view_serial) {
+                continue;
+            }
+            if entry.find_cached_clock(attempt).is_some() {
+                cached.push(slot);
+            }
+            if view_serial.is_some() && entry.is_margin_image() {
+                margin.push(slot);
+            }
+        }
+        cached.sort_unstable_by_key(|&slot| Reverse((self.read_entry(slot).clock, slot)));
+        margin.sort_unstable_by_key(|&slot| Reverse((self.read_entry(slot).margin_attempt, slot)));
+        match view_serial {
+            Some(view_serial) => {
+                let view = (self.views.get_mut(&view_serial))
+                    .expect("a View at its share holds its slots");
+                view.cached_evictions = Some(cached);
+                view.margin_evictions = margin;
+            }
+            None => self.cached_evictions = Some(cached),
         }
     }
 
@@ -812,7 +1079,7 @@ impl ImageTable {
     fn retire_passed_images(&mut self, completed: u64) {
         let attempt = self.attempt;
         self.retire_matching(|entry| {
-            entry.key.source != ImageSource::Raw
+            !entry.key.is_raw()
                 && entry.content.is_some()
                 && entry.strips.is_none()
                 && entry.last_attempt != attempt
@@ -829,8 +1096,6 @@ impl ImageTable {
             .take()
             .expect("a slot of an upload holds its entry");
         self.slots.remove(&entry.key);
-        self.gpu_bytes -= entry.gpu_bytes;
-        self.kept_bytes -= entry.gpu_bytes;
         release_view_slot(&mut self.views, entry.key.view_serial);
         self.free_slots.push(slot);
         self.uploads.retain(|upload| upload.slot != slot);
@@ -841,43 +1106,52 @@ impl ImageTable {
                 primitive.kind_and_offset = image_box;
             }
         }
-        self.waiting_for_room.push(WaitingKey {
-            key: entry.key,
-            attempt: self.attempt,
-        });
+        self.waiting_for_room.insert(entry.key, self.attempt);
     }
 
     // A key waits while the frames ask for it, so the keys of the pictures a frame leaves out stop waiting at its end
     fn ask_waiting(&mut self, key: &ImageKey) -> bool {
         let attempt = self.attempt;
-        let waiting = (self.waiting_for_room.iter_mut()).find(|waiting| waiting.key == *key);
-        waiting.map(|waiting| waiting.attempt = attempt).is_some()
+        (self.waiting_for_room.get_mut(key))
+            .map(|waiting_attempt| *waiting_attempt = attempt)
+            .is_some()
     }
 
-    fn free_retired(&mut self, completed: u64, mut free: impl FnMut(u32)) {
+    // Frees the slots that retired before the GPU passed `completed`, and returns whether a waiting key got room, which the
+    // next frame asks for. The keys of a View that still does not have room keep waiting
+    fn free_retired(&mut self, completed: u64, mut free: impl FnMut(u32)) -> bool {
         let Self {
             entries,
             free_slots,
             views,
             retiring,
-            gpu_bytes,
             ..
         } = self;
+        let mut has_freed = false;
         retiring.retain(|&slot| {
             let Some(freed) =
                 entries[slot as usize].take_if(|entry| entry.last_submit <= completed)
             else {
                 return true;
             };
-            *gpu_bytes -= freed.gpu_bytes;
             release_view_slot(views, freed.key.view_serial);
             free_slots.push(slot);
             free(slot);
+            has_freed = true;
             false
         });
-        if self.retiring.is_empty() {
+        if self.retiring.is_empty() && !self.has_retired_staging {
             self.retire_wake = None;
         }
+        if !has_freed {
+            return false;
+        }
+        let mut waiting = mem::take(&mut self.waiting_for_room);
+        let waiting_keys = waiting.len();
+        waiting.retain(|key, _| !self.has_free_slot(key.view_serial));
+        let has_room = waiting.len() < waiting_keys;
+        self.waiting_for_room = waiting;
+        has_room
     }
 }
 
@@ -890,6 +1164,7 @@ pub(super) struct ImageStore {
     pool                  : vk::DescriptorPool,
     samplers              : [vk::Sampler; 2],
     memory_properties     : vk::PhysicalDeviceMemoryProperties,
+    retired_staging       : Vec<RetiredStagingBuffer>,
     blocks                : Vec<MemoryBlock>,
     images                : Vec<Option<GpuImage>>,
     barriers              : Vec<vk::ImageMemoryBarrier2<'static>>,
@@ -908,6 +1183,7 @@ impl ImageStore {
     ) -> Result<Self, RendererError> {
         let mut vulkan_12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut vulkan_12);
+        // @SAFETY The physical device belongs to this instance, and the one struct chained to the properties outlives the call
         unsafe { instance.get_physical_device_properties2(physical_device, &mut properties) };
         let limits = properties.properties.limits;
         let max_side = limits.max_image_dimension2_d;
@@ -915,6 +1191,7 @@ impl ImageStore {
         let slot_capacity = MAX_IMAGE_SLOTS
             .min(vulkan_12.max_per_stage_descriptor_update_after_bind_sampled_images)
             .min(vulkan_12.max_descriptor_set_update_after_bind_sampled_images);
+        // @SAFETY The physical device belongs to this instance
         let memory_properties =
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
         let samplers = [
@@ -943,6 +1220,7 @@ impl ImageStore {
             .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
             .bindings(&bindings)
             .push_next(&mut flags_info);
+        // @SAFETY The bindings and their flags outlive the call, and the samplers they name belong to this device
         let set_layout = unsafe { device.create_descriptor_set_layout(&layout_info, None) }
             .map_err(fail_in("vkCreateDescriptorSetLayout"))?;
         let pool_sizes = [
@@ -959,11 +1237,13 @@ impl ImageStore {
             .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
             .max_sets(1)
             .pool_sizes(&pool_sizes);
+        // @SAFETY The sizes of the pool outlive the call
         let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }
             .map_err(fail_in("vkCreateDescriptorPool"))?;
         let allocate_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(pool)
             .set_layouts(slice::from_ref(&set_layout));
+        // @SAFETY The pool and the layout belong to this device, and the pool holds the one set it allows
         let set = unsafe { device.allocate_descriptor_sets(&allocate_info) }
             .map_err(fail_in("vkAllocateDescriptorSets"))?[0];
         let staging = create_staging_buffer(
@@ -971,8 +1251,10 @@ impl ImageStore {
             &memory_properties,
             FRAMES_IN_FLIGHT * FIRST_STAGING_SLOT_BYTES,
         )?;
-        let limit_bytes = calculate_limit_bytes(&memory_properties);
+        let vram = find_vram_bytes(&memory_properties);
+        let limit_bytes = (vram / VRAM_PER_KEPT_BYTE).min(MAX_KEPT_BYTES);
         let mut table = ImageTable::new(slot_capacity, max_side, limit_bytes);
+        table.drawn_limit = (vram / VRAM_PER_DRAWN_BYTE).min(MAX_DRAWN_BYTES);
         table.copy_alignment =
             (limits.optimal_buffer_copy_offset_alignment as usize).max(MIN_COPY_ALIGNMENT);
         Ok(Self {
@@ -983,6 +1265,7 @@ impl ImageStore {
             pool,
             samplers,
             memory_properties,
+            retired_staging: Vec::new(),
             blocks: Vec::new(),
             images: Vec::new(),
             barriers: Vec::new(),
@@ -997,15 +1280,16 @@ impl ImageStore {
     /// Creates the image of every upload at its first strip and names it in the image array at its last, so every written
     /// element of the array names a complete image. An image without memory frees the cached images the GPU passed and
     /// every empty memory block, and tries once more. After a second failure its slot frees, and every primitive of the
-    /// frame in `primitives` that draws from that slot draws its box. Returns whether an image left while a picture waited
-    /// for room, which the next frame asks for.
+    /// frame in `primitives` that draws from that slot draws its box. Returns whether the next frame is asked for, which a
+    /// slot that frees for a picture that waited for room asks, and a refusal too, so a smaller complete image of the
+    /// picture draws in place of the box.
     pub(super) fn create_images(
         &mut self,
         device: &Device,
         timeline: vk::Semaphore,
         primitives: &mut [GpuPrimitive],
     ) -> Result<bool, RendererError> {
-        let mut has_new_room = false;
+        let mut has_frame_request = false;
         let mut index = 0;
         while index < self.table.uploads.len() {
             let Upload { slot, is_last, .. } = self.table.uploads[index];
@@ -1021,7 +1305,7 @@ impl ImageStore {
                         let completed = unsafe { device.get_semaphore_counter_value(timeline) }
                             .map_err(fail_in("vkGetSemaphoreCounterValue"))?;
                         self.table.retire_passed_images(completed);
-                        has_new_room |= self.destroy_retired(device, completed);
+                        has_frame_request |= self.destroy_retired(device, completed);
                         // @SAFETY A block is empty once every image in it was destroyed
                         release_empty_blocks(&mut self.blocks, false, |memory| unsafe {
                             device.free_memory(memory, None)
@@ -1034,6 +1318,7 @@ impl ImageStore {
                     Ok(image) => self.images[slot] = Some(image),
                     Err(error) if is_out_of_memory(&error) => {
                         self.table.refuse(slot as u32, primitives);
+                        has_frame_request = true;
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -1060,7 +1345,7 @@ impl ImageStore {
             unsafe { device.update_descriptor_sets(&[write], &[]) };
             image.is_named = true;
         }
-        Ok(has_new_room)
+        Ok(has_frame_request)
     }
 
     pub(super) fn record_uploads(
@@ -1153,70 +1438,104 @@ impl ImageStore {
         }
     }
 
-    pub(super) fn calculate_staging_growth(&self) -> Option<usize> {
+    pub(super) fn plan_staging_slot(&mut self, now: Instant) -> Option<usize> {
         let slot_bytes = self.staging.size / FRAMES_IN_FLIGHT;
-        self.table.calculate_staging_growth(slot_bytes)
+        self.table.plan_staging_slot(slot_bytes, now)
     }
 
-    /// The caller has waited until the GPU passed the last submit, which may read any slot of the old buffer.
-    pub(super) unsafe fn grow_staging(
+    /// Moves the staging buffer to slots of `slot_bytes`, and the old buffer retires until the GPU passes `last_submit`,
+    /// the last submit that may read it.
+    pub(super) fn resize_staging(
         &mut self,
         device: &Device,
         slot_bytes: usize,
+        last_submit: u64,
+        now: Instant,
     ) -> Result<(), RendererError> {
-        let staging = create_staging_buffer(
-            device,
-            &self.memory_properties,
-            FRAMES_IN_FLIGHT * slot_bytes,
-        )?;
-        unsafe { mem::replace(&mut self.staging, staging).destroy(device) };
+        let is_shrink = slot_bytes < self.staging.size / FRAMES_IN_FLIGHT;
+        let size = FRAMES_IN_FLIGHT * slot_bytes;
+        let staging = match create_staging_buffer(device, &self.memory_properties, size) {
+            Ok(staging) => staging,
+            // @INVARIANT A shrink the driver refuses keeps the buffer in use and waits for another quiet time, so a
+            // shrink does not fail the window
+            Err(_) if is_shrink => {
+                self.table.staging_shrink_at = Some(now + STAGING_SHRINK_DELAY);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let buffer = mem::replace(&mut self.staging, staging);
+        (self.retired_staging).push(RetiredStagingBuffer {
+            buffer,
+            last_submit,
+        });
+        self.table.has_retired_staging = true;
+        self.table.retire_wake.get_or_insert(now + RETIRE_WAKE);
         Ok(())
     }
 
-    /// Destroys the images that retired before the GPU passed `completed`, hands every empty memory block but one back to
-    /// the driver, and returns whether an image left while a picture waited for room.
+    /// Destroys the staging buffers and the images that retired before the GPU passed `completed`, hands every empty
+    /// memory block but one back to the driver, and returns whether a picture that waited for room got it.
     pub(super) fn destroy_retired(&mut self, device: &Device, completed: u64) -> bool {
+        self.retired_staging.retain(|retired| {
+            let is_passed = retired.last_submit <= completed;
+            if is_passed {
+                // @SAFETY The GPU passed the last submit that may read the buffer, so no submitted work reads it
+                unsafe { retired.buffer.destroy(device) };
+            }
+            !is_passed
+        });
+        self.table.has_retired_staging = !self.retired_staging.is_empty();
         let Self {
             table,
             images,
             blocks,
             ..
         } = self;
-        let mut has_left = false;
-        table.free_retired(completed, |slot| {
+        let mut has_destroyed = false;
+        let has_room = table.free_retired(completed, |slot| {
             if let Some(image) = images.get_mut(slot as usize).and_then(Option::take) {
                 // @SAFETY The GPU passed the last draw of the image, so no submitted work reads it
                 unsafe { image.destroy(device, blocks) };
-                has_left = true;
+                has_destroyed = true;
             }
         });
-        if !has_left {
-            return false;
+        if has_destroyed {
+            // @SAFETY A block is empty once every image in it was destroyed above or before
+            release_empty_blocks(blocks, true, |memory| unsafe {
+                device.free_memory(memory, None)
+            });
         }
-        // @SAFETY A block is empty once every image in it was destroyed above or before
-        release_empty_blocks(blocks, true, |memory| unsafe {
-            device.free_memory(memory, None)
-        });
-        let was_waiting = !table.waiting_for_room.is_empty();
-        table.waiting_for_room.clear();
-        was_waiting
-    }
-
-    /// Frees what is due at `now` without a frame, the cached images at the end of their clock and the retired images the
-    /// GPU has passed, and returns whether a picture that waited for room can get it now.
-    pub(super) fn free_due_images(
-        &mut self,
-        device: &Device,
-        completed: u64,
-        now: Instant,
-    ) -> bool {
-        self.table.expire_clocks(now);
-        let has_room = self.destroy_retired(device, completed);
-        self.table.arm_retire_wake(now);
         has_room
     }
 
+    pub(super) fn has_retired_resources(&self) -> bool {
+        !self.table.retiring.is_empty() || !self.retired_staging.is_empty()
+    }
+
+    /// Frees what is due at `now` without a frame, the cached images at the end of their clock, a staging slot at the end
+    /// of its quiet time and the retired images and staging buffers the GPU has passed, and returns whether a picture that
+    /// waited for room can get it now. A shrunk staging buffer retires until the GPU passes `last_submit`.
+    pub(super) fn free_due_resources(
+        &mut self,
+        device: &Device,
+        completed: u64,
+        last_submit: u64,
+        now: Instant,
+    ) -> Result<bool, RendererError> {
+        self.table.expire_clocks(now);
+        let slot_bytes = self.staging.size / FRAMES_IN_FLIGHT;
+        if let Some(shrunk) = self.table.take_due_staging_shrink(slot_bytes, now) {
+            self.resize_staging(device, shrunk, last_submit, now)?;
+        }
+        let has_room = self.destroy_retired(device, completed);
+        self.table.arm_retire_wake(now);
+        Ok(has_room)
+    }
+
     pub(super) unsafe fn destroy(&mut self, device: &Device) {
+        // @SAFETY The caller waits for the device to go idle first, so the submitted work that used these objects finished, and
+        // each is destroyed once
         unsafe {
             for image in self.images.drain(..).flatten() {
                 image.destroy(device, &mut self.blocks);
@@ -1228,6 +1547,9 @@ impl ImageStore {
             device.destroy_descriptor_set_layout(self.set_layout, None);
             for sampler in self.samplers {
                 device.destroy_sampler(sampler, None);
+            }
+            for retired in self.retired_staging.drain(..) {
+                retired.buffer.destroy(device);
             }
             self.staging.destroy(device);
         }
@@ -1280,11 +1602,14 @@ impl ImageStore {
             .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        // @SAFETY The info describes a 2D image whose sides the device takes, and it outlives the call
         let image =
             unsafe { device.create_image(&image_info, None) }.map_err(fail_in("vkCreateImage"))?;
+        // @SAFETY An image without memory was never bound or used
         let memory = self
             .allocate_image_memory(device, image)
             .inspect_err(|_| unsafe { device.destroy_image(image, None) })?;
+        // @SAFETY The range of the memory holds the requirements of this image at their alignment
         let view = unsafe { device.bind_image_memory(image, memory.memory, memory.range.start) }
             .map_err(fail_in("vkBindImageMemory"))
             .and_then(|()| create_image_view(device, image, IMAGE_FORMAT, levels));
@@ -1296,6 +1621,7 @@ impl ImageStore {
                 is_named: false,
             }),
             Err(error) => {
+                // @SAFETY The image and its memory were created above, and a submitted frame does not use them
                 unsafe {
                     device.destroy_image(image, None);
                     memory.free(device, &mut self.blocks);
@@ -1318,6 +1644,7 @@ impl ImageStore {
                 vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
             ));
         }
+        // @SAFETY The image belongs to this device
         let requirements = unsafe { device.get_image_memory_requirements(image) };
         let memory_type = find_memory_type(
             &self.memory_properties,
@@ -1404,15 +1731,21 @@ pub(super) fn open_staging_slot(staging: &mut MappedBuffer, frame_slot: usize) -
     }
 }
 
-struct TableEntry {
-    key: ImageKey,
-    content: Option<u64>,
-    last_attempt: u64,
-    margin_attempt: u64,
+struct RetiredStagingBuffer {
+    buffer: MappedBuffer,
     last_submit: u64,
-    clock: Option<Instant>,
-    strips: Option<Strips>,
-    gpu_bytes: u64,
+}
+
+#[rustfmt::skip]
+struct TableEntry {
+    key            : ImageKey,
+    content        : Option<u64>,
+    last_attempt   : u64,
+    margin_attempt : u64,
+    last_submit    : u64,
+    clock          : Option<Instant>,
+    strips         : Option<Strips>,
+    gpu_bytes      : u64,
 }
 
 impl TableEntry {
@@ -1421,41 +1754,71 @@ impl TableEntry {
         self.clock
             .filter(|_| self.last_attempt != attempt && self.margin_attempt != attempt)
     }
+
+    fn is_margin_image(&self) -> bool {
+        self.margin_attempt > self.last_attempt && self.content.is_some() && self.strips.is_none()
+    }
 }
 
 struct Strips {
     levels: DecodedLevels,
     next_byte: usize,
+    stalled_frames: u8,
 }
 
-#[derive(Clone, Copy, Default)]
+// The slots a View holds, the images of each kind whose first upload this frame staged, the images it evicted at its
+// share, and the candidates its first such eviction collected, which an empty list leaves without an eviction
+#[rustfmt::skip]
+#[derive(Default)]
 struct ViewSlots {
-    held: u32,
-    created: u32,
+    held             : u32,
+    created_raw      : u32,
+    created_decoded  : u32,
+    evicted          : u32,
+    cached_evictions : Option<Vec<u32>>,
+    margin_evictions : Vec<u32>,
 }
 
-struct WaitingKey {
-    key: ImageKey,
-    attempt: u64,
+impl ViewSlots {
+    fn created_mut(&mut self, key: &ImageKey) -> &mut u32 {
+        if key.is_raw() {
+            &mut self.created_raw
+        } else {
+            &mut self.created_decoded
+        }
+    }
 }
 
+// Why `create_slot` did not give a key a slot
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotMiss {
+    // The View created as many images of the kind of the key as one frame allows
+    NewImages,
+    // The table did not have a free slot, and a retired slot frees for a later frame
+    SlotOnItsWay,
+    // The key waits for room until a slot frees
+    WaitsForRoom,
+}
+
+#[rustfmt::skip]
 #[derive(Clone)]
 struct Upload {
-    slot: u32,
-    regions: Range<usize>,
-    is_first: bool,
-    is_last: bool,
-    previous: Option<u64>,
-    previous_byte: usize,
+    slot          : u32,
+    regions       : Range<usize>,
+    is_first      : bool,
+    is_last       : bool,
+    previous      : Option<u64>,
+    previous_byte : usize,
 }
 
+#[rustfmt::skip]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StagedRegion {
-    staging_offset: usize,
-    level: u8,
-    first_row: u32,
-    rows: u32,
-    width: u32,
+    staging_offset : usize,
+    level          : u8,
+    first_row      : u32,
+    rows           : u32,
+    width          : u32,
 }
 
 struct MemoryBlock {
@@ -1474,6 +1837,7 @@ struct GpuImage {
 
 impl GpuImage {
     unsafe fn destroy(self, device: &Device, blocks: &mut [MemoryBlock]) {
+        // @SAFETY The caller proves that the submitted work finished reading the image, and the view and the memory belong to it
         unsafe {
             device.destroy_image_view(self.view, None);
             device.destroy_image(self.image, None);
@@ -1492,19 +1856,20 @@ impl ImageMemory {
     unsafe fn free(self, device: &Device, blocks: &mut [MemoryBlock]) {
         match blocks.iter_mut().find(|block| block.memory == self.memory) {
             Some(block) => free_range(&mut block.free, self.range),
+            // @SAFETY The dedicated memory belongs to this one image, which the caller destroyed
             None => unsafe { device.free_memory(self.memory, None) },
         }
     }
 }
 
-fn calculate_limit_bytes(memory_properties: &vk::PhysicalDeviceMemoryProperties) -> u64 {
+// The largest heap of device local memory, which both limits of the images follow
+fn find_vram_bytes(memory_properties: &vk::PhysicalDeviceMemoryProperties) -> u64 {
     let heaps = &memory_properties.memory_heaps[..memory_properties.memory_heap_count as usize];
-    let vram = (heaps.iter())
+    (heaps.iter())
         .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
         .map(|heap| heap.size)
         .max()
-        .unwrap_or_default();
-    (vram / VRAM_PER_KEPT_BYTE).min(MAX_KEPT_BYTES)
+        .unwrap_or_default()
 }
 
 fn is_out_of_memory(error: &RendererError) -> bool {
@@ -1530,6 +1895,7 @@ fn create_sampler(
         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .max_lod(vk::LOD_CLAMP_NONE);
+    // @SAFETY The info outlives the call
     unsafe { device.create_sampler(&info, None) }.map_err(fail_in("vkCreateSampler"))
 }
 
@@ -1627,26 +1993,35 @@ fn release_empty_blocks(
     });
 }
 
-// Starts the clock of a complete image a frame left out, or retires an image still in its strips with its levels, and
-// returns whether the image stays
+// Starts the clock of a complete image a frame left out and adds its bytes to `cached_bytes`, or retires an image still in
+// its strips with its levels, and returns whether the image stays
 fn leave_out(
     entry: &mut TableEntry,
     slot: u32,
     retires: bool,
     retiring: &mut Vec<u32>,
-    kept_bytes: &mut u64,
+    cached_bytes: &mut u64,
     now: Instant,
     oldest_clock: &mut Option<Instant>,
 ) -> bool {
     if retires || entry.content.is_none() {
         entry.strips = None;
-        *kept_bytes -= entry.gpu_bytes;
         retiring.push(slot);
         return false;
     }
+    *cached_bytes += entry.gpu_bytes;
     let clock = *entry.clock.get_or_insert(now);
     *oldest_clock = Some(oldest_clock.map_or(clock, |oldest| oldest.min(clock)));
     true
+}
+
+fn pop_candidate(candidates: &mut Vec<u32>, is_candidate: impl Fn(u32) -> bool) -> Option<u32> {
+    while let Some(slot) = candidates.pop() {
+        if is_candidate(slot) {
+            return Some(slot);
+        }
+    }
+    None
 }
 
 fn release_view_slot(views: &mut HashMap<u64, ViewSlots>, view_serial: u64) {
@@ -1679,18 +2054,15 @@ mod tests {
     use std::sync::{Arc, LazyLock};
 
     use super::*;
+    use nak_abi::{PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_SHADOW};
 
-    const KEY: ImageKey = ImageKey {
-        view_serial: 1,
-        offset: 64,
-        width: 2,
-        height: 1,
-        source: ImageSource::Raw,
-    };
+    const KEY: ImageKey = raw_key(64);
     const PICTURE: DecodedImage = DecodedImage {
         view_serial: 1,
-        entry: [4096, 900],
-        generation: 3,
+        id: EncodedId {
+            entry: [4096, 900],
+            generation: 3,
+        },
         size: [32, 32],
     };
     const LARGE_SIDE: u16 = 2048;
@@ -1768,12 +2140,11 @@ mod tests {
         let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
         let mut staging = vec![0; 16];
         let square = ImageKey {
-            offset: 128,
             width: 2,
             height: 2,
-            ..KEY
+            ..raw_key(128)
         };
-        let other = ImageKey { offset: 256, ..KEY };
+        let other = raw_key(256);
         table.start_frame(1);
         let slot = table.place(&mut staging, KEY, 1, &[1; 8]).unwrap();
         table.finish_frame(*START);
@@ -1813,9 +2184,11 @@ mod tests {
     }
 
     // Catches a slot that grows to the bytes wanted with no power of two, which makes the next larger frame grow it again,
-    // a slot past the cap of four panes at the Pass 0 limit, and a slot at the cap that keeps growing on every frame
+    // a slot past the cap of four panes at the Pass 0 limit, a slot at the cap that keeps growing on every frame, strips
+    // that grow the slot in steps or past the bytes of one frame, and a slot that shrinks under the peak of its quiet
+    // frames, before five quiet seconds, after a busy frame or while pictures wait
     #[test]
-    fn the_staging_slot_grows_to_the_next_power_of_two_of_the_wanted_bytes_up_to_its_cap() {
+    fn the_staging_slot_grows_once_to_a_frame_up_to_its_cap_and_shrinks_after_five_quiet_seconds() {
         let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
         table.wanted_bytes = 1_313_280;
         assert_eq!(
@@ -1829,6 +2202,60 @@ mod tests {
             Some(MAX_STAGING_SLOT_BYTES)
         );
         assert_eq!(table.calculate_staging_growth(MAX_STAGING_SLOT_BYTES), None);
+        table.wanted_bytes = 4 << 20;
+        table.strip_wanted_bytes = 2 << 20;
+        assert_eq!(
+            table.calculate_staging_growth(FIRST_STAGING_SLOT_BYTES),
+            Some(STRIP_BYTES_PER_FRAME)
+        );
+        assert_eq!(table.calculate_staging_growth(STRIP_BYTES_PER_FRAME), None);
+        table.wanted_bytes = STRIP_BYTES_PER_FRAME - (512 << 10);
+        assert_eq!(
+            table.calculate_staging_growth(STRIP_BYTES_PER_FRAME),
+            Some(32 << 20)
+        );
+        assert_eq!(table.calculate_staging_growth(32 << 20), None);
+        table.wanted_bytes = MAX_STAGING_SLOT_BYTES - (512 << 10);
+        assert_eq!(
+            table.calculate_staging_growth(32 << 20),
+            Some(MAX_STAGING_SLOT_BYTES)
+        );
+        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
+        let slot = STRIP_BYTES_PER_FRAME;
+        let plan = |table: &mut ImageTable, wanted: usize, seconds| {
+            table.wanted_bytes = wanted;
+            table.plan_staging_slot(slot, at(seconds))
+        };
+        assert_eq!(plan(&mut table, 3 << 20, 0), None);
+        assert_eq!(table.find_wake(), Some(at(5)));
+        assert_eq!(plan(&mut table, 9 << 20, 4), None);
+        assert_eq!(plan(&mut table, 2 << 20, 8), None);
+        table.has_deferred_pictures = true;
+        assert_eq!(table.take_due_staging_shrink(slot, at(9)), None);
+        assert_eq!(table.find_wake(), Some(at(14)));
+        table.has_deferred_pictures = false;
+        assert_eq!(plan(&mut table, 2 << 20, 14), Some(2 << 20));
+        assert_eq!(table.find_wake(), Some(at(19)));
+        table.wanted_bytes = 0;
+        assert_eq!(
+            table.plan_staging_slot(2 << 20, at(19)),
+            Some(FIRST_STAGING_SLOT_BYTES)
+        );
+        assert_eq!(table.find_wake(), None);
+        table.strip_wanted_bytes = 2 << 20;
+        assert_eq!(
+            table.plan_staging_slot(FIRST_STAGING_SLOT_BYTES, at(30)),
+            Some(STRIP_BYTES_PER_FRAME)
+        );
+        assert_eq!(table.find_wake(), Some(at(35)));
+        assert_eq!(
+            table.take_due_staging_shrink(slot, at(35)),
+            Some(FIRST_STAGING_SLOT_BYTES)
+        );
+        assert_eq!(
+            table.plan_staging_slot(FIRST_STAGING_SLOT_BYTES, at(35)),
+            None
+        );
     }
 
     // Catches a frame that never reached its submit and keeps the content of its uploads, which leaves their images empty,
@@ -1863,7 +2290,7 @@ mod tests {
     fn a_view_at_its_share_gets_no_slot_while_another_view_does_until_one_of_its_images_frees() {
         let mut table = ImageTable::new(8, 4096, MAX_KEPT_BYTES);
         let mut staging = vec![0; 64];
-        let [first, second, third] = [64, 128, 192].map(|offset| ImageKey { offset, ..KEY });
+        let [first, second, third] = [64, 128, 192].map(raw_key);
         let other_view = ImageKey {
             view_serial: 2,
             ..KEY
@@ -1898,10 +2325,9 @@ mod tests {
         let mut staging = vec![0; count as usize * 4];
         let keys: Vec<_> = (0..count)
             .map(|index| ImageKey {
-                offset: index * 4,
                 width: 1,
                 height: 1,
-                ..KEY
+                ..raw_key(index * 4)
             })
             .collect();
         let mut place_all = |table: &mut ImageTable| {
@@ -1926,7 +2352,7 @@ mod tests {
         let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
         let mut staging = vec![0; 8];
         let square = ImageKey { height: 2, ..KEY };
-        let other = ImageKey { offset: 256, ..KEY };
+        let other = raw_key(256);
         table.start_frame(1);
         let slot = table.place(&mut staging, KEY, 1, &[1; 8]).unwrap();
         for _ in 0..3 {
@@ -1951,10 +2377,9 @@ mod tests {
         let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
         let keys: Vec<_> = (0..NEW_IMAGES_PER_FRAME + 10)
             .map(|index| ImageKey {
-                offset: index * 4,
                 width: 1,
                 height: 1,
-                ..KEY
+                ..raw_key(index * 4)
             })
             .collect();
         let place_all = |table: &mut ImageTable, staging: &mut [u8]| -> Vec<_> {
@@ -1981,10 +2406,9 @@ mod tests {
         let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
         let keys: Vec<_> = (0..2 * NEW_IMAGES_PER_FRAME)
             .map(|index| ImageKey {
-                offset: index * 4,
                 width: 1,
                 height: 1,
-                ..KEY
+                ..raw_key(index * 4)
             })
             .collect();
         let new_keys_first: Vec<_> = keys.iter().rev().copied().collect();
@@ -2049,7 +2473,7 @@ mod tests {
                 .iter()
                 .map(|region| [region.level.into(), region.first_row, region.rows]);
             strips.push((rows.collect::<Vec<_>>(), [upload.is_first, upload.is_last]));
-            assert_eq!(slot.is_some(), upload.is_last);
+            assert_eq!(matches!(slot, StagedStrips::Complete(_)), upload.is_last);
             assert_eq!(table.has_deferred_pictures(), !upload.is_last);
             assert!(levels.is_none());
             table.finish_frame(*START);
@@ -2077,7 +2501,7 @@ mod tests {
                 .is_none()
         );
         table.start_frame(4);
-        assert!(table.find_decoded(PICTURE, 0).is_served);
+        assert_eq!(table.find_decoded(PICTURE, 0, 0).need, ImageNeed::Served);
     }
 
     // Catches strips past the decoded bytes one frame stages, which a burst of large pictures spends in one frame, and a
@@ -2090,7 +2514,10 @@ mod tests {
             ..PICTURE
         };
         let other = DecodedImage {
-            entry: [8192, 900],
+            id: EncodedId {
+                entry: [8192, 900],
+                ..PICTURE.id
+            },
             ..large
         };
         let mut staging = vec![0; MAX_STAGING_SLOT_BYTES];
@@ -2102,9 +2529,8 @@ mod tests {
             table.start_frame(frames);
             for (index, picture) in [large, other].into_iter().enumerate() {
                 let key = picture.build_key(0);
-                finished[index] |= table
-                    .stage_strips(&mut staging, key, &mut levels[index], false)
-                    .is_some();
+                let staged = table.stage_strips(&mut staging, key, &mut levels[index], false);
+                finished[index] |= matches!(staged, StagedStrips::Complete(_));
             }
             assert!(table.strip_bytes <= STRIP_BYTES_PER_FRAME);
             table.finish_frame(*START);
@@ -2133,7 +2559,7 @@ mod tests {
         assert!(first.0);
         table.finish_frame(*START);
         assert_eq!(
-            table.gpu_bytes(),
+            count_gpu_bytes(&table),
             calculate_chain_bytes(PICTURE.size, 0) as u64
         );
         assert_eq!(Arc::strong_count(&counted), 2);
@@ -2149,7 +2575,7 @@ mod tests {
                 .is_none()
         );
         table.free_retired(2, |_| {});
-        assert_eq!(table.gpu_bytes(), 0);
+        assert_eq!(count_gpu_bytes(&table), 0);
     }
 
     // Catches an entry of a failed attempt that counts as placed in the retry of its frame, which keeps its strips and their
@@ -2167,7 +2593,7 @@ mod tests {
         assert_eq!(table.retiring.len(), 1);
         assert_eq!(Arc::strong_count(&counted), 1);
         table.free_retired(0, |_| {});
-        assert_eq!(table.gpu_bytes(), 0);
+        assert_eq!(count_gpu_bytes(&table), 0);
     }
 
     // Catches a raw picture placed without room in a failed attempt that the retry of its frame counts as placed, which
@@ -2180,7 +2606,7 @@ mod tests {
             table.start_frame(1);
             assert_eq!(table.place(&mut [], KEY, 1, &pixels), None);
             assert_eq!(table.wanted_bytes, pixels.len());
-            assert_eq!(table.views[&KEY.view_serial].created, 1);
+            assert_eq!(table.views[&KEY.view_serial].created_raw, 1);
         }
     }
 
@@ -2196,7 +2622,7 @@ mod tests {
         };
         let canvas_bytes = 512 * 512 * RGBA_BYTES;
         let mut staging = vec![0; canvas_bytes];
-        for (side, wanted) in [(1024, 8 << 20), (2 * LARGE_SIDE, 32 << 20)] {
+        for side in [1024, 2 * LARGE_SIDE] {
             let picture = DecodedImage {
                 size: [side; 2],
                 ..PICTURE
@@ -2210,10 +2636,13 @@ mod tests {
             );
             assert_eq!(
                 table.stage_strips(&mut staging, picture.build_key(0), &mut levels, false),
-                None
+                StagedStrips::Pending
             );
             assert!(table.has_deferred_pictures());
-            assert_eq!(table.calculate_staging_growth(canvas_bytes), Some(wanted));
+            assert_eq!(
+                table.calculate_staging_growth(canvas_bytes),
+                Some(STRIP_BYTES_PER_FRAME)
+            );
         }
     }
 
@@ -2227,12 +2656,8 @@ mod tests {
         let mut levels = Some(build_levels(PICTURE.size));
         table.start_frame(1);
         table.place(&mut staging, KEY, 1, &[1; 8]).unwrap();
-        table
-            .place(&mut staging, ImageKey { offset: 128, ..KEY }, 1, &[2; 8])
-            .unwrap();
-        table
-            .stage_strips(&mut staging, PICTURE.build_key(0), &mut levels, false)
-            .unwrap();
+        table.place(&mut staging, raw_key(128), 1, &[2; 8]).unwrap();
+        expect_complete(table.stage_strips(&mut staging, PICTURE.build_key(0), &mut levels, false));
         let offsets: Vec<_> = table
             .regions
             .iter()
@@ -2306,37 +2731,33 @@ mod tests {
         let small = PICTURE.build_key(2);
         let mut small_levels = Some(build_levels([8, 8]));
         table.start_frame(1);
-        let small_slot = table
-            .stage_strips(&mut staging, small, &mut small_levels, false)
-            .unwrap();
+        let small_slot =
+            expect_complete(table.stage_strips(&mut staging, small, &mut small_levels, false));
         table.finish_frame(*START);
         table.start_frame(2);
-        let served = table.find_decoded(PICTURE, 4);
-        assert_eq!(
-            [served.slot, served.uploading.map(|_| 0)],
-            [Some(small_slot), None]
-        );
-        assert!(served.is_served);
+        let served = table.find_decoded(PICTURE, 0, 4);
+        assert_eq!(served.slot, Some(small_slot));
+        assert_eq!(served.need, ImageNeed::Served);
         let whole = PICTURE.build_key(0);
         let mut whole_levels = Some(build_levels(PICTURE.size));
         assert_eq!(
             table.stage_strips(&mut staging, whole, &mut whole_levels, false),
-            None
+            StagedStrips::Pending
         );
         table.finish_frame(*START);
         let mut frame = 3;
         let whole_slot = loop {
             table.start_frame(frame);
-            let found = table.find_decoded(PICTURE, 0);
-            if found.is_served {
+            let found = table.find_decoded(PICTURE, 0, 0);
+            if found.need == ImageNeed::Served {
                 break found.slot.unwrap();
             }
             assert_eq!(
                 found,
                 FoundImage {
                     slot: Some(small_slot),
-                    uploading: Some(whole),
-                    ..FoundImage::default()
+                    need: ImageNeed::Uploading(whole),
+                    bytes: calculate_chain_bytes(PICTURE.size, 0) as u64,
                 }
             );
             table.stage_strips(&mut staging, whole, &mut None, false);
@@ -2379,11 +2800,11 @@ mod tests {
         );
     }
 
-    // Catches a cached image that stays past the limit, a newer clock that leaves before an older one, and placed images
-    // past the limit that leave to bring the bytes under it.
+    // Catches a cached image that stays past the limit, a newer clock that leaves before an older one, placed images that
+    // count against the limit, and placed images past the limit that leave to bring the bytes under it.
     #[test]
     fn past_the_limit_the_oldest_clock_leaves_first_and_the_placed_images_stay() {
-        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, 3 * calculate_gallery_bytes());
+        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, 2 * calculate_gallery_bytes());
         let [a, b, c, d, e] = [0, 1, 2, 3, 4].map(build_gallery_picture);
         table.start_frame(1);
         stage_whole(&mut table, a, false);
@@ -2405,20 +2826,20 @@ mod tests {
         );
         table.start_frame(5);
         for picture in [b, c, d] {
-            assert!(table.find_decoded(picture, 0).is_served);
+            assert_eq!(table.find_decoded(picture, 0, 0).need, ImageNeed::Served);
         }
         stage_whole(&mut table, e, false);
         table.finish_frame(at(4));
         assert!([b, c, d, e].iter().all(|&picture| is_kept(&table, picture)));
-        assert_eq!(table.kept_bytes, 4 * calculate_gallery_bytes());
+        assert_eq!(table.retiring.len(), 1);
     }
 
-    // Catches a margin image taken past the room the placed bytes leave under the limit, a margin image with a clock, and
-    // a cached image that keeps its room from a margin image.
+    // Catches a margin image taken past the limit, a drawn picture that takes room from the margin, a margin image with a
+    // clock, and a cached image that keeps its room from a margin image.
     #[test]
-    fn a_margin_image_takes_room_after_the_placed_bytes_up_to_the_limit_and_a_cached_image_gives_way()
+    fn a_margin_image_takes_room_up_to_the_limit_beside_the_drawn_images_and_a_cached_image_gives_way()
      {
-        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, 3 * calculate_gallery_bytes());
+        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, 2 * calculate_gallery_bytes());
         let [a, b, drawn, near, far, past] = [0, 1, 2, 3, 4, 5].map(build_gallery_picture);
         table.start_frame(1);
         let cached_slots = [a, b].map(|picture| stage_whole(&mut table, picture, false));
@@ -2426,10 +2847,14 @@ mod tests {
         table.start_frame(2);
         table.finish_frame(at(1));
         table.start_frame(3);
-        assert_eq!(table.find_decoded(drawn, 0), FoundImage::default());
-        assert_eq!(table.find_margin(near, 0), Some(FoundImage::default()));
-        assert_eq!(table.find_margin(far, 0), Some(FoundImage::default()));
-        assert_eq!(table.find_margin(past, 0), None);
+        let unserved = FoundImage {
+            bytes: calculate_gallery_bytes(),
+            ..FoundImage::default()
+        };
+        assert_eq!(table.find_decoded(drawn, 0, 0), unserved);
+        assert_eq!(table.find_margin(near, 0, 0), Some(unserved));
+        assert_eq!(table.find_margin(far, 0, 0), Some(unserved));
+        assert_eq!(table.find_margin(past, 0, 0), None);
         stage_whole(&mut table, drawn, false);
         let margin_slots = [near, far].map(|picture| stage_whole(&mut table, picture, true));
         table.finish_frame(at(2));
@@ -2437,7 +2862,6 @@ mod tests {
         for slot in margin_slots {
             assert!(table.read_entry(slot).clock.is_none());
         }
-        assert_eq!(table.kept_bytes, 3 * calculate_gallery_bytes());
     }
 
     // Catches a View at its share of the slots whose new image waits for good while its cached images hold every slot
@@ -2456,13 +2880,13 @@ mod tests {
         table.start_frame(3);
         table.finish_frame(at(2));
         table.start_frame(4);
-        assert!(table.find_decoded(a, 0).is_served);
+        assert_eq!(table.find_decoded(a, 0, 0).need, ImageNeed::Served);
         let mut staging = vec![0; GALLERY_STAGING_BYTES];
         let mut levels = Some(build_levels(GALLERY_SIZE));
         let key = c.build_key(0);
         assert_eq!(
             table.stage_strips(&mut staging, key, &mut levels, false),
-            None
+            StagedStrips::WithoutSlot
         );
         assert!(table.has_deferred_pictures());
         assert_eq!(table.retiring, [b_slot]);
@@ -2471,7 +2895,7 @@ mod tests {
         table.start_frame(5);
         assert_eq!(
             table.stage_strips(&mut staging, key, &mut levels, false),
-            Some(b_slot)
+            StagedStrips::Complete(b_slot)
         );
     }
 
@@ -2528,8 +2952,9 @@ mod tests {
         assert_eq!(table.retiring, [complete_slot]);
     }
 
-    // Catches empty blocks that the driver never gets back, a block that still holds an image handed back, and a smaller
-    // empty block kept in place of the largest one.
+    // Catches empty blocks that the driver never gets back, a block that still holds an image handed back, a smaller empty
+    // block kept in place of the largest one, and a failed allocation that keeps the largest empty block, whose bytes the
+    // image then does not get.
     #[test]
     fn the_empty_memory_blocks_go_back_to_the_driver_past_the_largest_one() {
         let build_block = |raw: u64, size: u64, free: Vec<Range<u64>>| MemoryBlock {
@@ -2549,10 +2974,17 @@ mod tests {
             freed.push(vk::Handle::as_raw(memory))
         });
         assert_eq!(freed, [1, 4]);
-        let kept: Vec<u64> = (blocks.iter())
-            .map(|block| vk::Handle::as_raw(block.memory))
-            .collect();
-        assert_eq!(kept, [2, 3]);
+        let read_kept = |blocks: &[MemoryBlock]| -> Vec<u64> {
+            (blocks.iter())
+                .map(|block| vk::Handle::as_raw(block.memory))
+                .collect()
+        };
+        assert_eq!(read_kept(&blocks), [2, 3]);
+        release_empty_blocks(&mut blocks, false, |memory| {
+            freed.push(vk::Handle::as_raw(memory))
+        });
+        assert_eq!(freed, [1, 4, 3]);
+        assert_eq!(read_kept(&blocks), [2]);
     }
 
     // Catches a slot of an image without memory that stays held, a picture of it that asks for a decode before an image
@@ -2565,18 +2997,26 @@ mod tests {
         let slot = stage_whole(&mut table, picture, false);
         table.refuse(slot, &mut []);
         assert_eq!(table.free_slots, [slot]);
-        assert_eq!([table.gpu_bytes, table.kept_bytes], [0, 0]);
+        assert_eq!(count_gpu_bytes(&table), 0);
         table.start_frame(1);
-        assert!(table.find_decoded(picture, 0).waits_for_room);
+        assert_eq!(
+            table.find_decoded(picture, 0, 0).need,
+            ImageNeed::WaitsForRoom
+        );
         let mut staging = vec![0; GALLERY_STAGING_BYTES];
         let mut levels = Some(build_levels(GALLERY_SIZE));
         let key = picture.build_key(0);
         assert_eq!(
             table.stage_strips(&mut staging, key, &mut levels, false),
-            None
+            StagedStrips::WithoutSlot
         );
+        assert!(levels.is_none());
         table.waiting_for_room.clear();
-        assert_eq!(table.find_decoded(picture, 0), FoundImage::default());
+        let unserved = FoundImage {
+            bytes: calculate_gallery_bytes(),
+            ..FoundImage::default()
+        };
+        assert_eq!(table.find_decoded(picture, 0, 0), unserved);
     }
 
     // Catches an image of a dead generation left at a level the View last drew, which nothing can draw again, and its
@@ -2589,8 +3029,7 @@ mod tests {
             let mut staging = vec![0; GALLERY_STAGING_BYTES];
             let mut levels = Some(build_levels(calculate_level_size(picture.size, level)));
             let key = picture.build_key(level);
-            (table.stage_strips(&mut staging, key, &mut levels, false))
-                .expect("the staging holds the whole image")
+            expect_complete(table.stage_strips(&mut staging, key, &mut levels, false))
         };
         table.start_frame(1);
         for (picture, level) in [(dead, 0), (dead, 2), (live, 0)] {
@@ -2601,17 +3040,9 @@ mod tests {
             table.refuse(slot, &mut []);
         }
         table.finish_frame(*START);
-        let generation = DeadGeneration {
-            entry: dead.entry,
-            generation: dead.generation,
-        };
-        table.retire_dead_generations(dead.view_serial, &[generation]);
+        table.retire_dead_generations(dead.view_serial, &[dead.id]);
         assert_eq!(table.count_view_images(dead.view_serial), 1);
-        let waiting: Vec<_> = table
-            .waiting_for_room
-            .iter()
-            .map(|waiting| waiting.key)
-            .collect();
+        let waiting: Vec<_> = table.waiting_for_room.keys().copied().collect();
         assert_eq!(waiting, [refused.build_key(0)]);
     }
 
@@ -2623,7 +3054,7 @@ mod tests {
             let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
             let picture = build_gallery_picture(0);
             table.start_frame(1);
-            assert!(table.find_margin(picture, 0).is_some());
+            assert!(table.find_margin(picture, 0, 0).is_some());
             let slot = stage_whole(&mut table, picture, true);
             table.retire_passed_images(u64::MAX);
             table.free_retired(u64::MAX, |_| {});
@@ -2636,12 +3067,13 @@ mod tests {
     }
 
     // Catches a refused image whose primitives keep its slot, which frees at once, so the frame draws from a slot without
-    // an image, and a refusal that turns the primitives of another image into boxes.
+    // an image, and a refusal that turns into boxes the primitives of another image or of another kind with the same low
+    // 24 bits.
     #[test]
     fn a_refused_image_turns_every_primitive_of_its_frame_that_names_its_slot_into_a_box() {
         let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
         let mut staging = vec![0; GALLERY_STAGING_BYTES];
-        let [refused_key, kept_key] = [0, 64].map(|offset| ImageKey { offset, ..KEY });
+        let [refused_key, kept_key] = [0, 64].map(raw_key);
         table.start_frame(1);
         let pixels = [u8::MAX; 8];
         let refused = table.place(&mut staging, refused_key, 1, &pixels).unwrap();
@@ -2650,9 +3082,17 @@ mod tests {
             kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, slot),
             ..GpuPrimitive::default()
         };
+        let of_kind = |kind| GpuPrimitive {
+            kind_and_offset: GpuPrimitive::pack_kind_and_offset(kind, refused),
+            ..GpuPrimitive::default()
+        };
+        let other_kinds = [PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_SHADOW].map(of_kind);
         let mut primitives = [named(kept), named(refused)].repeat(3);
+        primitives.extend(other_kinds);
         table.refuse(refused, &mut primitives);
-        assert_eq!(primitives, [named(kept), named(IMAGE_SLOT_NONE)].repeat(3));
+        let mut boxes = [named(kept), named(IMAGE_SLOT_NONE)].repeat(3);
+        boxes.extend(other_kinds);
+        assert_eq!(primitives, boxes);
         let uploads: Vec<_> = table.uploads.iter().map(|upload| upload.slot).collect();
         assert_eq!(uploads, [kept]);
     }
@@ -2664,15 +3104,9 @@ mod tests {
         let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
         let mut staging = vec![0; GALLERY_STAGING_BYTES];
         let pixels = [u8::MAX; 8];
-        let key_of = |frame: u64| ImageKey {
-            offset: frame as u32 * 64,
-            ..KEY
-        };
-        let read_waiting = |table: &ImageTable| {
-            (table.waiting_for_room.iter())
-                .map(|waiting| waiting.key)
-                .collect::<Vec<_>>()
-        };
+        let key_of = |frame: u64| raw_key(frame as u32 * 64);
+        let read_waiting =
+            |table: &ImageTable| table.waiting_for_room.keys().copied().collect::<Vec<_>>();
         for frame in 1..=4 {
             table.start_frame(frame);
             let slot = table
@@ -2699,7 +3133,7 @@ mod tests {
         let [first, second, drawn] = [0, 1, 2].map(build_gallery_picture);
         table.start_frame(1);
         for picture in [first, second] {
-            assert!(table.find_margin(picture, 0).is_some());
+            assert!(table.find_margin(picture, 0, 0).is_some());
             stage_whole(&mut table, picture, true);
         }
         table.finish_frame(*START);
@@ -2709,9 +3143,9 @@ mod tests {
             table.stage_strips(&mut staging, drawn.build_key(0), &mut levels, false)
         };
         table.start_frame(2);
-        assert_eq!(stage_drawn(&mut table), None);
+        assert_eq!(stage_drawn(&mut table), StagedStrips::WithoutSlot);
         assert!(table.has_deferred_pictures());
-        let admitted = [first, second].map(|picture| table.find_margin(picture, 0).is_some());
+        let admitted = [first, second].map(|picture| table.find_margin(picture, 0, 0).is_some());
         assert_eq!(
             admitted.iter().filter(|&&is_admitted| is_admitted).count(),
             1
@@ -2719,12 +3153,12 @@ mod tests {
         table.finish_frame(*START);
         table.free_retired(u64::MAX, |_| {});
         table.start_frame(3);
-        assert!(stage_drawn(&mut table).is_some());
+        assert!(matches!(stage_drawn(&mut table), StagedStrips::Complete(_)));
     }
 
     // Catches a placed image that leaves to bring the bytes under the limit, which a scroll through a gallery larger than
-    // the limit meets on every frame with a header picture whose clock would be the oldest, and margin images that take
-    // more room than the placed images leave.
+    // the limit meets on every frame with a header picture whose clock would be the oldest, and margin and cached images
+    // that pass the limit beside the placed images.
     #[test]
     fn a_gallery_larger_than_the_limit_never_loses_a_placed_image() {
         let gallery = 16;
@@ -2740,13 +3174,13 @@ mod tests {
             let gallery_drawn = (top..top + window).map(build_gallery_picture);
             let drawn: Vec<_> = iter::once(header).chain(gallery_drawn).collect();
             for &picture in &drawn {
-                if !table.find_decoded(picture, 0).is_served {
+                if table.find_decoded(picture, 0, 0).need != ImageNeed::Served {
                     stage_whole(&mut table, picture, false);
                 }
             }
             for picture in (top + window..gallery).map(build_gallery_picture) {
-                if let Some(found) = table.find_margin(picture, 0)
-                    && !found.is_served
+                if let Some(found) = table.find_margin(picture, 0, 0)
+                    && found.need != ImageNeed::Served
                 {
                     stage_whole(&mut table, picture, true);
                 }
@@ -2758,16 +3192,244 @@ mod tests {
                     Some(true)
                 );
             }
-            assert!(table.kept_bytes <= limit);
+            let attempt = table.attempt;
+            let undrawn_bytes: u64 = (table.slots.values())
+                .map(|&slot| table.read_entry(slot))
+                .filter(|entry| entry.last_attempt != attempt)
+                .map(|entry| entry.gpu_bytes)
+                .sum();
+            assert!(undrawn_bytes <= limit);
             table.free_retired(frame, |_| {});
+        }
+    }
+
+    // Catches levels kept for a key that waits for room, which a still page holds on the count of the decode threads until
+    // an image leaves, a key without a free slot that does not wait for room, so a slot that frees does not ask for a
+    // frame, and a slot of another View that frees the keys of a View still at its share or keeps them from waiting.
+    #[test]
+    fn a_key_without_a_free_slot_waits_for_room_drops_its_levels_and_a_freed_slot_asks_for_a_frame()
+    {
+        let share = 2;
+        let mut table = ImageTable::new(share * MAX_VIEWS as u32, 4096, MAX_KEPT_BYTES);
+        let [a, b, blocked] = [0, 1, 2].map(build_gallery_picture);
+        let other_view = DecodedImage {
+            view_serial: a.view_serial + 1,
+            ..build_gallery_picture(3)
+        };
+        table.start_frame(1);
+        for picture in [a, b, other_view] {
+            stage_whole(&mut table, picture, false);
+        }
+        table.finish_frame(at(0));
+        table.start_frame(2);
+        for picture in [a, b] {
+            assert_eq!(table.find_decoded(picture, 0, 0).need, ImageNeed::Served);
+        }
+        table.retire_dead_generations(other_view.view_serial, &[other_view.id]);
+        let counted = Arc::new(());
+        let mut levels = Some(build_counted_levels(GALLERY_SIZE, &counted));
+        let mut staging = vec![0; GALLERY_STAGING_BYTES];
+        let key = blocked.build_key(0);
+        assert_eq!(
+            table.stage_strips(&mut staging, key, &mut levels, false),
+            StagedStrips::WithoutSlot
+        );
+        assert_eq!(Arc::strong_count(&counted), 1);
+        assert!(table.waiting_for_room.contains_key(&key) && !table.has_deferred_pictures());
+        table.finish_frame(at(1));
+        table.start_frame(3);
+        assert_eq!(table.find_decoded(a, 0, 0).need, ImageNeed::Served);
+        assert_eq!(
+            table.find_decoded(blocked, 0, 0).need,
+            ImageNeed::WaitsForRoom
+        );
+        table.finish_frame(at(2));
+        table.expire_clocks(at(1) + IMAGE_CLOCK);
+        assert!(!table.free_retired(u64::MAX, |_| {}));
+        assert!(table.waiting_for_room.contains_key(&key));
+        table.expire_clocks(at(2) + IMAGE_CLOCK);
+        assert!(table.free_retired(u64::MAX, |_| {}));
+        assert!(table.waiting_for_room.is_empty());
+    }
+
+    // Catches a scan of the slots for each key a full share asks a slot for, paid once per new picture whether or not an
+    // image can leave, and a View that evicts past NEW_IMAGES_PER_FRAME cached images or stops another View evicting.
+    #[test]
+    fn a_frame_scans_a_full_share_once_and_evicts_at_most_its_new_images() {
+        let share = 2;
+        let mut table = ImageTable::new(share * MAX_VIEWS as u32, 4096, MAX_KEPT_BYTES);
+        let mut staging = vec![0; GALLERY_STAGING_BYTES];
+        table.start_frame(1);
+        for index in 0..10 {
+            table.place(&mut staging, raw_key(index * 64), 1, &[1; 8]);
+        }
+        assert_eq!(table.eviction_scans, 1);
+        let cached = NEW_IMAGES_PER_FRAME + 44;
+        let mut table = ImageTable::new(cached * MAX_VIEWS as u32, 4096, MAX_KEPT_BYTES);
+        let pictures: Vec<_> = (0..2 * cached).map(build_gallery_picture).collect();
+        let other_view: Vec<_> = (0..cached + 1)
+            .map(|index| DecodedImage {
+                view_serial: PICTURE.view_serial + 1,
+                ..build_gallery_picture(index)
+            })
+            .collect();
+        let mut staging = vec![0; NEW_IMAGES_PER_FRAME as usize * GALLERY_STAGING_BYTES];
+        let mut stage = |table: &mut ImageTable, picture: &DecodedImage| {
+            let mut levels = Some(build_levels(GALLERY_SIZE));
+            table.stage_strips(&mut staging, picture.build_key(0), &mut levels, false)
+        };
+        let created = pictures[..cached as usize].chunks(NEW_IMAGES_PER_FRAME as usize);
+        let other_created = other_view[..cached as usize].chunks(NEW_IMAGES_PER_FRAME as usize);
+        for (frame, (chunk, other_chunk)) in (1..).zip(created.zip(other_created)) {
+            table.start_frame(frame);
+            for picture in chunk.iter().chain(other_chunk) {
+                expect_complete(stage(&mut table, picture));
+            }
+            table.finish_frame(at(0));
+        }
+        table.start_frame(3);
+        table.finish_frame(at(1));
+        table.start_frame(4);
+        for picture in &pictures[cached as usize..] {
+            assert_eq!(stage(&mut table, picture), StagedStrips::WithoutSlot);
+        }
+        assert_eq!(table.retiring.len(), NEW_IMAGES_PER_FRAME as usize);
+        assert_eq!(table.eviction_scans, 1);
+        let last_of_other_view = &other_view[cached as usize];
+        assert_eq!(
+            stage(&mut table, last_of_other_view),
+            StagedStrips::WithoutSlot
+        );
+        assert_eq!(table.retiring.len(), NEW_IMAGES_PER_FRAME as usize + 1);
+    }
+
+    // Catches raw pictures that spend the new images of their View in a frame, which leaves a decoded picture of that View
+    // without its first strip for as long as a canvas of many sprites draws.
+    #[test]
+    fn raw_pictures_and_decoded_images_of_a_view_count_their_new_images_apart() {
+        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
+        let mut staging = vec![0; NEW_IMAGES_PER_FRAME as usize * 8 + GALLERY_STAGING_BYTES];
+        table.start_frame(1);
+        for index in 0..NEW_IMAGES_PER_FRAME {
+            assert!(
+                table
+                    .place(&mut staging, raw_key(index * 64), 1, &[1; 8])
+                    .is_some()
+            );
+        }
+        let next_raw = raw_key(NEW_IMAGES_PER_FRAME * 64);
+        assert_eq!(table.place(&mut staging, next_raw, 1, &[1; 8]), None);
+        let mut levels = Some(build_levels(GALLERY_SIZE));
+        let key = build_gallery_picture(0).build_key(0);
+        let staged = table.stage_strips(&mut staging, key, &mut levels, false);
+        assert!(matches!(staged, StagedStrips::Complete(_)));
+    }
+
+    // Catches a hide that keeps the uploads of a frame that never reached its submit, which leaves an image whose last
+    // strip that frame staged with its content, so the image takes a clock and keeps its levels for IMAGE_CLOCK.
+    #[test]
+    fn a_hide_after_a_frame_that_never_reached_its_submit_retires_the_image_that_frame_completed() {
+        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
+        let counted = Arc::new(());
+        let mut levels = Some(build_counted_levels(GALLERY_SIZE, &counted));
+        let mut staging = vec![0; GALLERY_STAGING_BYTES];
+        let picture = build_gallery_picture(0);
+        table.start_frame(1);
+        expect_complete(table.stage_strips(&mut staging, picture.build_key(0), &mut levels, false));
+        table.hide_images(at(0));
+        assert_eq!(table.count_view_images(picture.view_serial), 0);
+        assert_eq!(Arc::strong_count(&counted), 1);
+    }
+
+    // Catches wanted bytes that leave out the padding of the copy alignment, which keeps a staging slot that holds the bytes
+    // of the pictures and of the strips, though less than their aligned ranges, from growing, so the last of them never
+    // stages.
+    #[test]
+    fn the_wanted_bytes_hold_the_padding_of_the_copy_alignment() {
+        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
+        table.copy_alignment = 64;
+        let mut staging = vec![0; 3 * 8];
+        table.start_frame(1);
+        for index in 0..3 {
+            table.place(&mut staging, raw_key(index * 64), 1, &[1; 8]);
+        }
+        assert_eq!(table.calculate_staging_growth(staging.len()), Some(256));
+        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
+        table.copy_alignment = 64;
+        let chain_bytes = calculate_chain_bytes(GALLERY_SIZE, 0);
+        let mut staging = vec![0; chain_bytes];
+        let mut levels = Some(build_levels(GALLERY_SIZE));
+        table.start_frame(1);
+        let key = build_gallery_picture(0).build_key(0);
+        let staged = table.stage_strips(&mut staging, key, &mut levels, false);
+        assert_eq!(staged, StagedStrips::Pending);
+        assert_eq!(
+            table.calculate_staging_growth(chain_bytes),
+            Some(STRIP_BYTES_PER_FRAME)
+        );
+    }
+
+    // Catches a complete image above the largest level the share of its View leaves that still serves the picture, or
+    // draws it past the limit, which keeps a large image drawn past the share, and bytes counted for a picture other than
+    // the image that serves it or the chain of its level.
+    #[test]
+    fn a_complete_image_above_the_largest_level_the_share_leaves_stops_serving_and_takes_its_clock()
+    {
+        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, calculate_gallery_bytes() - 1);
+        let picture = build_gallery_picture(0);
+        table.start_frame(1);
+        let whole = stage_whole(&mut table, picture, false);
+        table.finish_frame(at(0));
+        table.start_frame(2);
+        let served = table.find_decoded(picture, 0, 0);
+        assert!(served.need == ImageNeed::Served && served.bytes == calculate_gallery_bytes());
+        table.finish_frame(at(1));
+        table.start_frame(3);
+        let past_the_share = FoundImage {
+            bytes: calculate_chain_bytes(GALLERY_SIZE, 1) as u64,
+            ..FoundImage::default()
+        };
+        assert_eq!(table.find_decoded(picture, 1, 1), past_the_share);
+        table.finish_frame(at(2));
+        assert_eq!(table.read_entry(whole).clock, Some(at(2)));
+    }
+
+    // Catches a share of the drawn limit that the count of the shown Views leaves whole, which lets two panes draw twice the
+    // limit, and a View alone that gets less than the whole limit.
+    #[test]
+    fn each_shown_view_draws_an_equal_share_of_the_drawn_limit() {
+        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
+        assert_eq!(table.calculate_drawn_share(), MAX_DRAWN_BYTES);
+        table.set_shown_views(2);
+        assert_eq!(table.calculate_drawn_share(), MAX_DRAWN_BYTES / 2);
+        table.set_shown_views(1);
+        assert_eq!(table.calculate_drawn_share(), MAX_DRAWN_BYTES);
+    }
+
+    const fn raw_key(offset: u32) -> ImageKey {
+        ImageKey {
+            view_serial: 1,
+            width: 2,
+            height: 1,
+            source: ImageSource::Raw { offset },
         }
     }
 
     fn build_gallery_picture(index: u32) -> DecodedImage {
         DecodedImage {
-            entry: [index * 1024, 900],
+            id: EncodedId {
+                entry: [index * 1024, 900],
+                ..PICTURE.id
+            },
             size: GALLERY_SIZE,
             ..PICTURE
+        }
+    }
+
+    fn expect_complete(staged: StagedStrips) -> u32 {
+        match staged {
+            StagedStrips::Complete(slot) => slot,
+            staged => panic!("the strips are {staged:?}, and the last went out in this frame"),
         }
     }
 
@@ -2780,14 +3442,13 @@ mod tests {
         let mut staging = vec![0; GALLERY_STAGING_BYTES];
         let mut levels = Some(build_levels(picture.size));
         let key = picture.build_key(0);
-        (table.stage_strips(&mut staging, key, &mut levels, is_margin))
-            .expect("the staging holds the whole image")
+        expect_complete(table.stage_strips(&mut staging, key, &mut levels, is_margin))
     }
 
     fn draw_served(table: &mut ImageTable, frame: u64, pictures: &[DecodedImage], now: Instant) {
         table.start_frame(frame);
         for &picture in pictures {
-            assert!(table.find_decoded(picture, 0).is_served);
+            assert_eq!(table.find_decoded(picture, 0, 0).need, ImageNeed::Served);
         }
         table.finish_frame(now);
     }
@@ -2799,7 +3460,6 @@ mod tests {
     fn build_levels(size: [u16; 2]) -> DecodedLevels {
         DecodedLevels {
             size,
-            levels: count_levels(size),
             bytes: (0..calculate_chain_bytes(size, 0))
                 .map(|byte| byte as u8)
                 .collect(),
@@ -2812,6 +3472,12 @@ mod tests {
             budget_guard: Some(Box::new(Arc::clone(counted))),
             ..build_levels(size)
         }
+    }
+
+    fn count_gpu_bytes(table: &ImageTable) -> u64 {
+        (table.entries.iter().flatten())
+            .map(|entry| entry.gpu_bytes)
+            .sum()
     }
 
     fn build_free_list(size: u64) -> Vec<Range<u64>> {

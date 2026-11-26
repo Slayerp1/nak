@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::num::NonZero;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedSource, decode_levels};
+use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedSource, decode_levels};
 use crate::fetch::WakeProxy;
 use crate::os::startup::lower_thread_priority;
 use crate::view::image_decodes::DecodeRequest;
@@ -19,13 +19,13 @@ const MIN_WAITING_JOBS: usize = 2;
 
 #[rustfmt::skip]
 pub struct DecodeThreads {
-    shared        : Arc<SharedQueue>,
-    reply_sender  : Sender<DecodeReply>,
-    replies       : Receiver<DecodeReply>,
-    wake          : WakeProxy,
-    spawned       : usize,
-    next_ticket   : u64,
-    has_waiting   : bool,
+    shared       : Arc<SharedQueue>,
+    reply_sender : Sender<DecodeReply>,
+    replies      : Receiver<DecodeReply>,
+    wake         : WakeProxy,
+    spawned      : usize,
+    next_ticket  : u64,
+    has_waiting  : bool,
 }
 
 impl DecodeThreads {
@@ -35,6 +35,7 @@ impl DecodeThreads {
             shared: Arc::new(SharedQueue {
                 queue: Mutex::new(DecodeQueue {
                     cap: calculate_job_cap(thread::available_parallelism().map_or(1, NonZero::get)),
+                    view_budget: DECODE_BUDGET_BYTES,
                     ..DecodeQueue::default()
                 }),
                 changed: Condvar::new(),
@@ -48,11 +49,12 @@ impl DecodeThreads {
         }
     }
 
-    /// Replaces the waiting decodes with `requests`, in their order, and runs up to half the threads of the machine at
-    /// once, between 1 and 8. A waiting decode still asked for keeps its bytes, a request that a running decode of the same
-    /// level or a larger one answers is skipped, and a new decode gets its bytes from `find_source`.
+    /// Replaces the waiting decodes with `requests`, in their order, and runs up to half the threads of the machine, from 1
+    /// to 8. Each of `shown_views` waits with up to twice the cap of jobs and an equal share of the bytes and the budget. A
+    /// waiting decode still asked for keeps its bytes, a running one at that level or above skips it, new ones ask `find_source`.
     pub fn hand_requests(
         &mut self,
+        shown_views: usize,
         requests: impl IntoIterator<Item = (u64, DecodeRequest)>,
         mut find_source: impl FnMut(u64, &DecodeRequest) -> Option<EncodedSource>,
     ) {
@@ -60,16 +62,30 @@ impl DecodeThreads {
         if requests.peek().is_none() && !self.has_waiting {
             return;
         }
+        let shown_views = shown_views.max(1);
         let (mut waiting, running, cap) = {
             let mut queue = lock_queue(&self.shared.queue);
+            queue.view_budget = DECODE_BUDGET_BYTES / shown_views as u64;
             let running: Vec<_> = queue.running.iter().map(|job| job.id).collect();
             (mem::take(&mut queue.waiting), running, queue.cap)
         };
+        let max_encoded_bytes = MAX_WAITING_ENCODED_BYTES / shown_views;
         let mut handed = VecDeque::new();
-        let mut handed_bytes = 0;
+        let mut views: Vec<ViewWaiting> = Vec::new();
+        let mut full_views = 0;
         for (view_serial, request) in requests {
-            if is_waiting_set_full(handed.len(), handed_bytes, cap) {
-                break;
+            let index = (views
+                .iter()
+                .position(|view| view.view_serial == view_serial))
+            .unwrap_or_else(|| {
+                views.push(ViewWaiting {
+                    view_serial,
+                    ..ViewWaiting::default()
+                });
+                views.len() - 1
+            });
+            if views[index].is_full(cap, max_encoded_bytes) {
+                continue;
             }
             let id = JobId::from_request(view_serial, &request);
             if running.iter().any(|running| running.covers(&id)) {
@@ -95,20 +111,40 @@ impl DecodeThreads {
                     }
                 }
             };
-            handed_bytes += job.source.bytes.len();
+            let view = &mut views[index];
+            view.jobs += 1;
+            view.encoded_bytes += job.source.bytes.len();
             handed.push_back(job);
+            if view.is_full(cap, max_encoded_bytes) {
+                full_views += 1;
+                if full_views == shown_views {
+                    break;
+                }
+            }
         }
         self.has_waiting = !handed.is_empty();
         let wanted_threads = cap.min(running.len() + handed.len());
-        lock_queue(&self.shared.queue).waiting = handed;
-        self.shared.changed.notify_all();
+        let mut queue = lock_queue(&self.shared.queue);
+        queue.waiting = handed;
+        notify_if_admits(&self.shared, &queue);
+        drop(queue);
         while self.spawned < wanted_threads {
             self.spawn_thread();
         }
     }
 
+    pub fn has_waiting(&self) -> bool {
+        self.has_waiting
+    }
+
     pub fn try_receive_reply(&mut self) -> Option<DecodeReply> {
         self.replies.try_recv().ok()
+    }
+
+    /// The jobs handed to the threads with the bytes `find_source` gave.
+    #[cfg(test)]
+    pub fn count_handed_jobs(&self) -> u64 {
+        self.next_ticket
     }
 
     fn spawn_thread(&mut self) {
@@ -129,21 +165,18 @@ impl Drop for DecodeThreads {
 
 pub struct DecodeReply {
     pub view_serial: u64,
-    pub entry: [u32; 2],
-    pub generation: u32,
+    pub id: EncodedId,
     pub decoded: Result<DecodedLevels, BrokenImage>,
 }
 
 /// The requests of the pictures every View draws, one of each View in turn from `first`, and after them, in the same
-/// order, the requests of the pictures in their decode margin.
-pub fn order_decode_requests(
-    drawn: &[(u64, &[DecodeRequest])],
-    margin: &[(u64, &[DecodeRequest])],
+/// order, the requests of the pictures in their decode margin. A request is read only once the one before it was taken.
+pub fn order_decode_requests<'a>(
+    drawn: &'a [(u64, &'a [DecodeRequest])],
+    margin: &'a [(u64, &'a [DecodeRequest])],
     first: usize,
-) -> Vec<(u64, DecodeRequest)> {
-    let mut ordered = interleave_requests(drawn, first);
-    ordered.extend(interleave_requests(margin, first));
-    ordered
+) -> impl Iterator<Item = (u64, DecodeRequest)> + 'a {
+    interleave_requests(drawn, first).chain(interleave_requests(margin, first))
 }
 
 struct SharedQueue {
@@ -151,33 +184,27 @@ struct SharedQueue {
     changed: Condvar,
 }
 
+#[rustfmt::skip]
 #[derive(Default)]
 struct DecodeQueue {
-    waiting: VecDeque<DecodeJob>,
-    running: Vec<RunningJob>,
-    counted_bytes: u64,
-    cap: usize,
-    is_closed: bool,
+    waiting       : VecDeque<DecodeJob>,
+    running       : Vec<RunningJob>,
+    counted_bytes : HashMap<u64, u64>,
+    view_budget   : u64,
+    cap           : usize,
+    is_closed     : bool,
 }
 
 impl DecodeQueue {
-    // Only the head is looked at, so a large picture at the head is never passed by the small ones behind it. The head
-    // runs by itself only once the count of decoded levels is 0, so decodes never run ahead of the uploads one at a
-    // time
     fn can_admit(&self) -> bool {
-        let Some(head) = self.waiting.front() else {
-            return false;
-        };
-        self.counted_bytes == 0
-            || (self.running.len() < self.cap
-                && self.counted_bytes + head.source.header.calculate_decoded_bytes()
-                    <= DECODE_BUDGET_BYTES)
+        self.find_admitted().is_some()
     }
 
     fn admit(&mut self) -> Option<DecodeJob> {
-        let job = self.waiting.pop_front()?;
+        let index = self.find_admitted()?;
+        let job = self.waiting.remove(index)?;
         let bytes = job.source.header.calculate_decoded_bytes();
-        self.counted_bytes += bytes;
+        *self.counted_bytes.entry(job.id.view_serial).or_default() += bytes;
         self.running.push(RunningJob {
             ticket: job.ticket,
             id: job.id,
@@ -188,8 +215,38 @@ impl DecodeQueue {
 
     fn finish(&mut self, ticket: u64, kept_bytes: u64) {
         if let Some(index) = self.running.iter().position(|job| job.ticket == ticket) {
-            self.counted_bytes =
-                self.counted_bytes + kept_bytes - self.running.swap_remove(index).bytes;
+            let job = self.running.swap_remove(index);
+            self.count_bytes(job.id.view_serial, kept_bytes, job.bytes);
+        }
+    }
+
+    // Only the first waiting job of each View is looked at, so a large picture is never passed by the small ones of its
+    // View behind it, and a View whose levels fill its budget does not hold back the others. A job runs by itself in its
+    // View once the decoded levels of that View count 0, so decodes never run ahead of the uploads one at a time
+    fn find_admitted(&self) -> Option<usize> {
+        if self.running.len() >= self.cap {
+            return None;
+        }
+        (self.waiting.iter().enumerate()).position(|(index, job)| {
+            let view_serial = job.id.view_serial;
+            let is_first_of_view = !(self.waiting.iter().take(index))
+                .any(|earlier| earlier.id.view_serial == view_serial);
+            let counted = self
+                .counted_bytes
+                .get(&view_serial)
+                .copied()
+                .unwrap_or_default();
+            is_first_of_view
+                && (counted == 0
+                    || counted + job.source.header.calculate_decoded_bytes() <= self.view_budget)
+        })
+    }
+
+    fn count_bytes(&mut self, view_serial: u64, added: u64, removed: u64) {
+        let counted = self.counted_bytes.entry(view_serial).or_default();
+        *counted = *counted + added - removed;
+        if *counted == 0 {
+            self.counted_bytes.remove(&view_serial);
         }
     }
 }
@@ -206,11 +263,24 @@ struct RunningJob {
     bytes: u64,
 }
 
+#[derive(Default)]
+struct ViewWaiting {
+    view_serial: u64,
+    jobs: usize,
+    encoded_bytes: usize,
+}
+
+impl ViewWaiting {
+    fn is_full(&self, cap: usize, max_encoded_bytes: usize) -> bool {
+        self.jobs >= 2 * cap
+            || (self.jobs >= MIN_WAITING_JOBS && self.encoded_bytes >= max_encoded_bytes)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct JobId {
     view_serial: u64,
-    entry: [u32; 2],
-    generation: u32,
+    id: EncodedId,
     level: u8,
 }
 
@@ -218,16 +288,13 @@ impl JobId {
     fn from_request(view_serial: u64, request: &DecodeRequest) -> Self {
         Self {
             view_serial,
-            entry: request.entry,
-            generation: request.generation,
+            id: request.id,
             level: request.level,
         }
     }
 
     fn is_same_picture(&self, other: &Self) -> bool {
-        self.view_serial == other.view_serial
-            && self.entry == other.entry
-            && self.generation == other.generation
+        self.view_serial == other.view_serial && self.id == other.id
     }
 
     fn covers(&self, asked: &Self) -> bool {
@@ -244,42 +311,45 @@ struct RunningGuard<'a> {
 
 impl Drop for RunningGuard<'_> {
     fn drop(&mut self) {
-        lock_queue(&self.shared.queue).finish(self.ticket, self.kept_bytes);
-        self.shared.changed.notify_all();
+        let mut queue = lock_queue(&self.shared.queue);
+        queue.finish(self.ticket, self.kept_bytes);
+        notify_if_admits(self.shared, &queue);
     }
 }
 
 struct CountedLevels {
     shared: Arc<SharedQueue>,
+    view_serial: u64,
     bytes: u64,
 }
 
 impl Drop for CountedLevels {
     fn drop(&mut self) {
-        lock_queue(&self.shared.queue).counted_bytes -= self.bytes;
-        self.shared.changed.notify_all();
+        let mut queue = lock_queue(&self.shared.queue);
+        queue.count_bytes(self.view_serial, 0, self.bytes);
+        notify_if_admits(&self.shared, &queue);
     }
 }
 
-fn interleave_requests(
-    views: &[(u64, &[DecodeRequest])],
+fn interleave_requests<'a>(
+    views: &'a [(u64, &'a [DecodeRequest])],
     first: usize,
-) -> Vec<(u64, DecodeRequest)> {
-    let mut interleaved = Vec::new();
+) -> impl Iterator<Item = (u64, DecodeRequest)> + 'a {
     let count = views.len();
-    for turn in 0.. {
-        let before = interleaved.len();
-        for step in 0..count {
+    let turns = (views.iter()).map(|(_, requests)| requests.len()).max();
+    (0..turns.unwrap_or_default()).flat_map(move |turn| {
+        (0..count).filter_map(move |step| {
             let (view_serial, requests) = views[(first + step) % count];
-            if let Some(&request) = requests.get(turn) {
-                interleaved.push((view_serial, request));
-            }
-        }
-        if interleaved.len() == before {
-            break;
-        }
+            requests.get(turn).map(|&request| (view_serial, request))
+        })
+    })
+}
+
+// A thread wakes only for a head it may admit, so a change that leaves the head waiting wakes nothing
+fn notify_if_admits(shared: &SharedQueue, queue: &DecodeQueue) {
+    if queue.can_admit() {
+        shared.changed.notify_all();
     }
-    interleaved
 }
 
 fn run_decoder(shared: &Arc<SharedQueue>, replies: &Sender<DecodeReply>, wake: &WakeProxy) {
@@ -301,8 +371,7 @@ fn run_decoder(shared: &Arc<SharedQueue>, replies: &Sender<DecodeReply>, wake: &
         let decoded = decode_counted(shared, &job);
         let reply = DecodeReply {
             view_serial: job.id.view_serial,
-            entry: job.id.entry,
-            generation: job.id.generation,
+            id: job.id.id,
             decoded,
         };
         if replies.send(reply).is_err() {
@@ -328,6 +397,7 @@ fn decode_counted(
         running.kept_bytes = levels.bytes.len() as u64;
         levels.budget_guard = Some(Box::new(CountedLevels {
             shared: Arc::clone(shared),
+            view_serial: job.id.view_serial,
             bytes: running.kept_bytes,
         }));
     }
@@ -338,25 +408,26 @@ fn calculate_job_cap(parallelism: usize) -> usize {
     (parallelism / 2).clamp(1, MAX_DECODE_THREADS)
 }
 
-fn is_waiting_set_full(count: usize, encoded_bytes: usize, cap: usize) -> bool {
-    count >= 2 * cap || (count >= MIN_WAITING_JOBS && encoded_bytes >= MAX_WAITING_ENCODED_BYTES)
-}
-
 fn lock_queue(queue: &Mutex<DecodeQueue>) -> MutexGuard<'_, DecodeQueue> {
     queue.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::encoded_images::parse_header;
     use crate::encoded_images::tests::{PNG, with_png_size};
 
     const REQUEST: DecodeRequest = DecodeRequest {
-        entry: [64, 87],
-        generation: 1,
+        id: EncodedId {
+            entry: [64, 87],
+            generation: 1,
+        },
         level: 0,
     };
+    const REPLY_WAIT: Duration = Duration::from_secs(60);
     const HUGE_SIDE: u32 = 10_000;
     const LARGE_SIDE: u32 = 8192;
     const LARGE_ENCODED_BYTES: u32 = 24 << 20;
@@ -370,12 +441,14 @@ mod tests {
     }
 
     // Catches a large head that waits for good once its bytes pass the budget with nothing counted, a job admitted past
-    // the budget or the cap beside a running one, a small job that passes the large head before it, and a budget under the
-    // 341 MiB of a picture of 8192 by 8192 beside a small one.
+    // the budget or the cap beside a running one, a small job that passes the large head of its View, a budget under the
+    // 341 MiB of a picture of 8192 by 8192 beside a small one, and a full View that holds back another View.
     #[test]
-    fn only_the_head_is_admitted_past_the_budget_with_nothing_counted_and_under_it_beside_others() {
+    fn only_the_first_job_of_each_view_is_admitted_past_its_budget_with_nothing_counted_and_under_it_beside_others()
+     {
         let mut queue = DecodeQueue {
             cap: 2,
+            view_budget: DECODE_BUDGET_BYTES,
             ..DecodeQueue::default()
         };
         queue.waiting = [build_job(1, HUGE_SIDE), build_job(2, 6)].into();
@@ -395,6 +468,16 @@ mod tests {
         queue.finish(2, 0);
         queue.waiting = [build_job(7, LARGE_SIDE)].into();
         assert!(queue.can_admit());
+        queue.counted_bytes.insert(1, DECODE_BUDGET_BYTES);
+        let other_view = DecodeJob {
+            id: JobId {
+                view_serial: 2,
+                ..JobId::from_request(1, &REQUEST)
+            },
+            ..build_job(9, 6)
+        };
+        queue.waiting = [build_job(8, 6), other_view].into();
+        assert_eq!(queue.admit().map(|job| job.ticket), Some(9));
     }
 
     // Catches bytes that leave the count when the decode returns while its levels live, a head that runs by itself once
@@ -414,7 +497,7 @@ mod tests {
         let levels = decode_counted(shared, &decoded).unwrap();
         {
             let mut queue = lock_queue(&shared.queue);
-            assert_eq!(queue.counted_bytes, levels.bytes.len() as u64);
+            assert_eq!(queue.counted_bytes[&1], levels.bytes.len() as u64);
             assert!(queue.running.is_empty());
             queue.waiting.push_front(build_job(3, HUGE_SIDE));
             assert!(!queue.can_admit());
@@ -422,13 +505,13 @@ mod tests {
         drop(levels);
         let broken = {
             let mut queue = lock_queue(&shared.queue);
-            assert!(queue.counted_bytes == 0 && queue.can_admit());
+            assert!(queue.counted_bytes.is_empty() && queue.can_admit());
             queue.waiting.pop_front();
             queue.admit().unwrap()
         };
         assert!(decode_counted(shared, &broken).is_err());
         let queue = lock_queue(&shared.queue);
-        assert!(queue.counted_bytes == 0 && queue.running.is_empty());
+        assert!(queue.counted_bytes.is_empty() && queue.running.is_empty());
     }
 
     // Catches a drop of counted levels that does not wake a thread or leaves their bytes counted, a thread that does
@@ -437,16 +520,18 @@ mod tests {
     #[test]
     fn a_thread_starts_the_head_once_the_counted_levels_drop_and_answers_the_level_asked() {
         let mut threads = open_threads(2);
-        let counted = count_by_hand(&threads, DECODE_BUDGET_BYTES);
+        let counted = count_by_hand(&threads, 5, DECODE_BUDGET_BYTES);
         let request = DecodeRequest {
-            entry: [0, PNG.len() as u32],
-            generation: 7,
+            id: EncodedId {
+                entry: [0, PNG.len() as u32],
+                generation: 7,
+            },
             level: 1,
         };
-        threads.hand_requests([(5, request)], |_, _| {
+        threads.hand_requests(1, [(5, request)], |_, _| {
             Some(EncodedSource {
                 header: parse_header(PNG).unwrap(),
-                bytes: PNG.to_vec(),
+                bytes: Arc::new(PNG.to_vec()),
             })
         });
         {
@@ -454,12 +539,15 @@ mod tests {
             assert!(queue.waiting.len() == 1 && !queue.can_admit());
         }
         drop(counted);
-        let reply = threads.replies.recv().unwrap();
-        assert_eq!([reply.view_serial, reply.generation.into()], [5, 7]);
-        assert_eq!(reply.entry, request.entry);
+        let reply = threads.replies.recv_timeout(REPLY_WAIT).unwrap();
+        assert_eq!(reply.view_serial, 5);
+        assert_eq!(reply.id, request.id);
         let levels = reply.decoded.unwrap();
         assert_eq!(levels.size, [3, 2]);
-        let read_counted = || lock_queue(&threads.shared.queue).counted_bytes;
+        let read_counted = || {
+            let queue = lock_queue(&threads.shared.queue);
+            queue.counted_bytes.get(&5).copied().unwrap_or_default()
+        };
         assert_eq!(read_counted(), levels.bytes.len() as u64);
         drop(levels);
         assert_eq!(read_counted(), 0);
@@ -469,17 +557,13 @@ mod tests {
     // turn from the next.
     #[test]
     fn the_waiting_set_takes_one_picture_of_each_view_in_turn_from_the_active_view() {
-        let request = |offset| DecodeRequest {
-            entry: [offset, 10],
-            ..REQUEST
-        };
+        let request = |offset| build_request([offset, 10]);
         let first = [request(1), request(2), request(3)];
         let active = [request(4)];
         let last = [request(5), request(6)];
         let views: [(u64, &[DecodeRequest]); 4] = [(1, &first), (2, &active), (3, &[]), (4, &last)];
-        let interleaved = interleave_requests(&views, 1);
-        let offsets: Vec<_> = (interleaved.iter())
-            .map(|(_, request)| request.entry[0])
+        let offsets: Vec<_> = (interleave_requests(&views, 1))
+            .map(|(_, request)| request.id.entry[0])
             .collect();
         assert_eq!(offsets, [4, 5, 1, 6, 2, 3]);
     }
@@ -488,40 +572,34 @@ mod tests {
     // nobody sees yet holds back.
     #[test]
     fn the_margin_pictures_of_every_view_wait_after_the_drawn_pictures_of_every_view() {
-        let request = |offset| DecodeRequest {
-            entry: [offset, 10],
-            ..REQUEST
-        };
+        let request = |offset| build_request([offset, 10]);
         let drawn = [[request(1)], [request(2)]];
         let margin = [[request(3)], [request(4)]];
         let drawn: [(u64, &[DecodeRequest]); 2] = [(1, &drawn[0]), (2, &drawn[1])];
         let margin: [(u64, &[DecodeRequest]); 2] = [(1, &margin[0]), (2, &margin[1])];
-        let ordered = order_decode_requests(&drawn, &margin, 1);
-        let offsets: Vec<_> = (ordered.iter())
-            .map(|(_, request)| request.entry[0])
+        let offsets: Vec<_> = (order_decode_requests(&drawn, &margin, 1))
+            .map(|(_, request)| request.id.entry[0])
             .collect();
         assert_eq!(offsets, [2, 1, 4, 3]);
     }
 
     // Catches a waiting job the frame dropped that stays, a kept job that copies its bytes again, a request a running
     // decode at that level or a larger one answers that queues a second decode, a request for a larger level that is
-    // skipped, a set past twice the cap or past two pictures and 64 MiB of bytes, and threads started past the cap or
-    // without a job for them. A running job held back by hand spends the budget, so a thread does not admit a job while
-    // the test reads the queue.
+    // skipped, a View past twice the cap or past two pictures and its share of 64 MiB, a full View that keeps another out,
+    // and threads started past the cap or without a job for them. A running job held back by hand and bytes counted by
+    // hand spend the budgets of both Views, so a thread does not admit a job while the test reads the queue.
     #[test]
     fn a_frame_replaces_the_waiting_set_keeps_the_bytes_of_a_kept_job_and_skips_a_running_one() {
         let mut threads = open_threads(4);
-        let request = |offset, len| DecodeRequest {
-            entry: [offset, len],
-            ..REQUEST
-        };
+        let request = |offset, len| build_request([offset, len]);
         let running = DecodeRequest {
             level: 1,
             ..request(1, 10)
         };
         {
             let mut queue = lock_queue(&threads.shared.queue);
-            queue.counted_bytes = DECODE_BUDGET_BYTES;
+            queue.counted_bytes.insert(1, DECODE_BUDGET_BYTES);
+            queue.counted_bytes.insert(2, DECODE_BUDGET_BYTES);
             queue.running.push(RunningJob {
                 ticket: 0,
                 id: JobId::from_request(1, &running),
@@ -530,18 +608,19 @@ mod tests {
         }
         let mut copies = Vec::new();
         let mut find_source = |_, request: &DecodeRequest| {
-            copies.push(request.entry[0]);
+            copies.push(request.id.entry[0]);
             Some(EncodedSource {
                 header: parse_header(PNG).unwrap(),
-                bytes: vec![0; request.entry[1] as usize],
+                bytes: Arc::new(vec![0; request.id.entry[1] as usize]),
             })
         };
         let read_waiting = |threads: &DecodeThreads| -> Vec<u32> {
             let queue = lock_queue(&threads.shared.queue);
-            queue.waiting.iter().map(|job| job.id.entry[0]).collect()
+            queue.waiting.iter().map(|job| job.id.id.entry[0]).collect()
         };
         let [kept, dropped, added] = [2, 3, 4].map(|offset| request(offset, 10));
         threads.hand_requests(
+            1,
             [kept, dropped].map(|request| (1, request)),
             &mut find_source,
         );
@@ -556,16 +635,23 @@ mod tests {
             ..running
         };
         let asked = [kept, running, smaller, larger, added].map(|request| (1, request));
-        threads.hand_requests(asked, &mut find_source);
+        threads.hand_requests(1, asked, &mut find_source);
         assert_eq!(read_waiting(&threads), [2, 1, 4]);
         let many = (10..20).map(|offset| (1, request(offset, 10)));
-        threads.hand_requests(many, &mut find_source);
+        threads.hand_requests(1, many, &mut find_source);
         assert_eq!(read_waiting(&threads), Vec::from_iter(10..18));
         let large = (30..34).map(|offset| (1, request(offset, LARGE_ENCODED_BYTES)));
-        threads.hand_requests(large, &mut find_source);
+        threads.hand_requests(1, large, &mut find_source);
         assert_eq!(read_waiting(&threads), [30, 31, 32]);
+        let crowded = (40..50).map(|offset| (1, request(offset, 10)));
+        let other_view = (50..52).map(|offset| (2, request(offset, 10)));
+        threads.hand_requests(2, crowded.chain(other_view), &mut find_source);
+        assert_eq!(
+            read_waiting(&threads),
+            Vec::from_iter((40..48).chain(50..52))
+        );
         let mut expected = vec![2, 3, 1, 4];
-        expected.extend((10..18).chain(30..33));
+        expected.extend((10..18).chain(30..33).chain(40..48).chain(50..52));
         assert_eq!(copies, expected);
         assert_eq!(threads.spawned, 4);
     }
@@ -576,11 +662,23 @@ mod tests {
         threads
     }
 
-    fn count_by_hand(threads: &DecodeThreads, bytes: u64) -> CountedLevels {
-        lock_queue(&threads.shared.queue).counted_bytes += bytes;
+    fn count_by_hand(threads: &DecodeThreads, view_serial: u64, bytes: u64) -> CountedLevels {
+        let mut queue = lock_queue(&threads.shared.queue);
+        *queue.counted_bytes.entry(view_serial).or_default() += bytes;
         CountedLevels {
             shared: Arc::clone(&threads.shared),
+            view_serial,
             bytes,
+        }
+    }
+
+    fn build_request(entry: [u32; 2]) -> DecodeRequest {
+        DecodeRequest {
+            id: EncodedId {
+                entry,
+                ..REQUEST.id
+            },
+            ..REQUEST
         }
     }
 
@@ -590,7 +688,7 @@ mod tests {
             id: JobId::from_request(1, &REQUEST),
             source: EncodedSource {
                 header: parse_header(&with_png_size(side, side)).unwrap(),
-                bytes: Vec::new(),
+                bytes: Arc::default(),
             },
         }
     }
@@ -599,7 +697,7 @@ mod tests {
         DecodeJob {
             source: EncodedSource {
                 header: parse_header(PNG).unwrap(),
-                bytes,
+                bytes: Arc::new(bytes),
             },
             ..build_job(ticket, 1)
         }

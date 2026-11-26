@@ -122,11 +122,13 @@ impl VulkanBase {
         extent: vk::Extent2D,
         mut fill: impl FnMut(FrameSlot<'_>) -> usize,
     ) -> Result<usize, RendererError> {
+        // @SAFETY The queue belongs to this device, and the offscreen path submits to it from this thread
         unsafe { self.device.queue_wait_idle(self.queue) }.map_err(fail_in("vkQueueWaitIdle"))?;
-        self.destroy_retired_images()?;
-        if let Some(slot_bytes) = self.images.calculate_staging_growth() {
-            // @SAFETY The queue is idle, so no command buffer reads the staging buffer it replaces
-            unsafe { self.images.grow_staging(&self.device, slot_bytes)? };
+        self.destroy_retired_resources()?;
+        let now = Instant::now();
+        if let Some(slot_bytes) = self.images.plan_staging_slot(now) {
+            let last_submit = self.next_submit - 1;
+            (self.images).resize_staging(&self.device, slot_bytes, last_submit, now)?;
         }
         let primitive_count = fill(self.open_slot(slot, extent));
         self.create_frame_images(slot, primitive_count)?;
@@ -151,7 +153,7 @@ impl VulkanBase {
                 .queue_wait_idle(self.queue)
                 .map_err(fail_in("vkQueueWaitIdle"))?;
         }
-        self.destroy_retired_images()
+        self.destroy_retired_resources()
     }
 
     fn create_offscreen_target(
@@ -291,8 +293,8 @@ pub(crate) mod test_support {
             self.images.count_waiting_keys()
         }
 
-        pub(crate) fn take_new_room(&mut self) -> bool {
-            mem::take(&mut self.has_new_room)
+        pub(crate) fn take_frame_request(&mut self) -> bool {
+            mem::take(&mut self.has_frame_request)
         }
 
         pub(crate) fn read_ring_slot(&mut self, slot: usize, index: usize) -> GpuPrimitive {

@@ -5,8 +5,8 @@ use std::ops::Range;
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
 use super::*;
-use crate::layout::LayoutSolver;
 use crate::layout::tests::{TestArena, build_column_root, build_encoded_picture};
+use crate::layout::{LayoutError, LayoutSolver};
 use nak_abi::UiElement;
 
 pub(crate) const PNG: &[u8] = include_bytes!("../../test-images/pattern.png");
@@ -17,6 +17,8 @@ const LOSSY_ALPHA_WEBP: &[u8] = include_bytes!("../../test-images/pattern-lossy-
 const OPAQUE_WEBP: &[u8] = include_bytes!("../../test-images/pattern-opaque.webp");
 const ANIMATED_WEBP: &[u8] = include_bytes!("../../test-images/pattern-animated.webp");
 const PROGRESSIVE_JPEG: &[u8] = include_bytes!("../../test-images/pattern-progressive.jpg");
+const SUBSAMPLED_JPEG: &[u8] = include_bytes!("../../test-images/pattern-420.jpg");
+const GRAY_JPEG: &[u8] = include_bytes!("../../test-images/pattern-gray.jpg");
 /// The four test files, each 6 by 4 pixels.
 pub(crate) const FILES: [&[u8]; 4] = [PNG, JPEG, WEBP, LOSSY_WEBP];
 const PNG_SIGNATURE_BYTES: usize = 8;
@@ -30,13 +32,26 @@ const NEW_PICTURES_PER_FRAME: usize = 8;
 const SECOND_US: u64 = 1_000_000;
 const PATTERN_ROWS: [[u8; 3]; 4] = [[255, 0, 0], [170, 0, 85], [85, 0, 170], [0, 0, 255]];
 const PATTERN_ALPHAS: [u8; 6] = [64, 85, 106, 128, 149, 170];
-// The rows `magick` decodes from the two lossy files
+const GRAY_ROWS: [u8; 4] = [255, 170, 85, 0];
+// The colors `magick` decodes from the lossy files. The first frame of the animation splits each row at column 4, and the
+// JPEG of halved chroma is one color
 const JPEG_ROWS: [[u8; 3]; 4] = [[254, 0, 0], [170, 2, 89], [86, 0, 171], [0, 0, 251]];
 const LOSSY_WEBP_ROWS: [[u8; 3]; 4] = [[212, 9, 41], [166, 3, 81], [83, 0, 166], [37, 0, 204]];
+const LOSSY_ALPHA_WEBP_ROWS: [[u8; 3]; 4] =
+    [[219, 11, 45], [167, 2, 81], [83, 3, 174], [32, 0, 210]];
+const ANIMATED_WEBP_ROWS: [[[u8; 3]; 2]; 4] = [
+    [[224, 9, 39], [224, 9, 41]],
+    [[173, 4, 77], [173, 4, 79]],
+    [[83, 2, 163], [83, 1, 165]],
+    [[33, 0, 203], [33, 0, 205]],
+];
+const ANIMATED_SPLIT_COLUMN: usize = 4;
+const SUBSAMPLED_COLOR: [u8; 3] = [199, 40, 120];
 const OPAQUE_ALPHAS: [u8; 6] = [u8::MAX; 6];
 const TURNED_SIZE: [u16; 2] = [3, 2];
 // Each orientation with the size it shows and the pixels of the 3 by 2 source a b c over d e f in the order it shows
 // them, as EXIF defines the eight
+#[rustfmt::skip]
 const TURNS: [(u16, [u16; 2], [usize; 6]); 8] = [
     (1, [3, 2], [0, 1, 2, 3, 4, 5]),
     (2, [3, 2], [2, 1, 0, 5, 4, 3]),
@@ -104,8 +119,17 @@ fn each_exif_orientation_turns_a_jpeg_and_a_png_and_5_to_8_swap_their_sides() {
     assert_eq!(read_exif_orientation(&long_type), 1);
 }
 
-// Catches a turned picture counted at the bytes of one buffer, while its turn fills a second one beside the first, and a
-// picture of orientation 1 counted twice.
+// Catches a level counted from the bytes of its own level alone or past the bytes it may take, and bytes too few for 1 by
+// 1 that leave a picture without a level.
+#[test]
+fn the_level_within_some_bytes_is_the_first_whose_chain_fits_down_to_1_by_1() {
+    let levels = [124, 123, 28, 27, 4, 3, 0].map(|bytes| find_level_within(PATTERN_SIZE, bytes));
+    assert_eq!(levels, [0, 1, 1, 2, 2, 2, 2]);
+}
+
+// Catches a turned picture counted at the bytes of one buffer, while its turn fills a second one beside the first, a
+// picture of orientation 1 counted twice, and a turned picture whose decoder holds more than its chain counted at the
+// two chains, below the chain and the decoder it holds before the turn.
 #[test]
 fn a_turned_picture_counts_twice_the_bytes_of_its_decode() {
     let upright = parse_header(PNG).unwrap();
@@ -120,6 +144,12 @@ fn a_turned_picture_counts_twice_the_bytes_of_its_decode() {
         Vec::from_iter(counted),
         [128, 256, 256, 256, 256, 256, 256, 256]
     );
+    let decoding = ImageHeader {
+        orientation: 6,
+        decoder_bytes: 1000,
+        ..upright
+    };
+    assert_eq!(decoding.calculate_decoded_bytes(), 128 + 1000);
 }
 
 // Catches an extended WebP whose canvas hides a larger frame, which image-webp allocates from the frame, for a lossy
@@ -170,8 +200,8 @@ fn the_png_decoder_skips_the_icc_profile_and_the_text_chunks() {
 }
 
 // Catches a multi-scan JPEG counted at the bytes of its pixels only, beside which zune-jpeg grows its coefficients
-// through `resize`, a baseline file whose first scan leaves out a component counted as a plain one, and a plain JPEG
-// counted with coefficients.
+// through `resize`, sides counted short of the whole MCUs of a factor of 4 or of a vertical factor of 3, a baseline file
+// whose first scan leaves out a component counted as a plain one, and a plain JPEG counted with coefficients.
 #[test]
 fn a_multi_scan_jpeg_counts_two_bytes_per_pixel_and_component_beside_its_pixels() {
     assert_eq!(
@@ -186,12 +216,14 @@ fn a_multi_scan_jpeg_counts_two_bytes_per_pixel_and_component_beside_its_pixels(
     for file in [progressive, baseline] {
         let header = parse_header(&file).unwrap();
         assert_eq!(header.format, ImageFormat::MultiScanJpeg);
-        assert_eq!(header.decoder_bytes, 2 * 4 * 4000 * 4000);
+        assert_eq!(header.decoder_bytes, 2 * 4 * 4000 * 4008);
         assert_eq!(
             header.calculate_decoded_bytes(),
-            4000 * 4000 * 16 / 3 + 128_000_000
+            4000 * 4000 * 16 / 3 + 128_256_000
         );
     }
+    let past_an_mcu = parse_header(&with_jpeg_side(PROGRESSIVE_JPEG, 4001)).unwrap();
+    assert_eq!(past_an_mcu.decoder_bytes, 2 * 4 * 4032 * 4032);
     let plain = parse_header(JPEG).unwrap();
     assert_eq!(plain.format, ImageFormat::Jpeg);
     assert_eq!(plain.decoder_bytes, 0);
@@ -224,7 +256,7 @@ fn a_frame_marker_behind_a_stuffed_byte_counts_the_jpeg_as_multi_scan_past_a_dec
     .concat();
     let header = parse_header(&crafted).unwrap();
     assert_eq!(header.format, ImageFormat::MultiScanJpeg);
-    assert_eq!(header.decoder_bytes, 2 * 4 * 6 * 4);
+    assert_eq!(header.decoder_bytes, 2 * 4 * 32 * 32);
     let decode = |file| decode_levels(file, parse_header(file).unwrap(), 0).unwrap();
     assert_eq!(decode(&crafted), decode(PROGRESSIVE_JPEG));
 }
@@ -313,8 +345,8 @@ fn a_panic_inside_the_guard_gives_a_broken_picture_with_its_message() {
     assert_eq!(guard_decoder_code(|| Ok(5)), Ok(5));
 }
 
-// Catches a decoder that panics out of the guard or reads past its slice on any prefix of a test file, and on any of three
-// changes to any one of its bytes.
+// Catches a decoder that panics out of the guard or reads past its slice on any prefix of a file of each form, and on any
+// of three changes to any one of its bytes.
 #[test]
 fn every_truncation_and_three_changes_of_each_byte_end_inside_the_guard() {
     let mut outcomes = [0; 4];
@@ -327,7 +359,11 @@ fn every_truncation_and_three_changes_of_each_byte_end_inside_the_guard() {
         };
         outcomes[outcome] += 1;
     };
-    for file in FILES {
+    let forms = build_forms();
+    let files: Vec<&[u8]> = (forms.iter().map(|form| form.file.as_slice()))
+        .chain([PROGRESSIVE_JPEG])
+        .collect();
+    for &file in &files {
         for len in 0..file.len() {
             count(parse_header(&file[..len]));
         }
@@ -339,37 +375,41 @@ fn every_truncation_and_three_changes_of_each_byte_end_inside_the_guard() {
             }
         }
     }
-    let total: usize = FILES.iter().map(|file| file.len() * 4).sum();
+    let total: usize = files.iter().map(|file| file.len() * 4).sum();
     assert_eq!(outcomes.iter().sum::<usize>(), total);
     assert!(outcomes[1] > 0);
 }
 
 // Catches a premultiply left out or run on a picture without alpha, channels in another order, rows of fewer channels
-// expanded to the wrong bytes, and a chain short of its 1 by 1 level. Each file decodes to the pixels `magick` gives.
+// expanded to the wrong bytes, a form of a format that decodes to other pixels or fails, and a chain short of its 1 by 1
+// level. Each file decodes to the pixels `magick` gives.
 #[test]
-fn the_four_test_files_decode_to_their_pixels_with_their_colors_premultiplied() {
-    let files = [
-        (PNG, PATTERN_ROWS, PATTERN_ALPHAS),
-        (JPEG, JPEG_ROWS, OPAQUE_ALPHAS),
-        (WEBP, PATTERN_ROWS, PATTERN_ALPHAS),
-        (LOSSY_WEBP, LOSSY_WEBP_ROWS, OPAQUE_ALPHAS),
-    ];
-    for (file, rows, alphas) in files {
-        let expected: Vec<u8> = (rows.iter())
-            .flat_map(|&rgb| {
-                (alphas.iter()).flat_map(move |&alpha| {
-                    let premultiplied = rgb.map(|color| divide_by_255(color, alpha));
+fn every_form_of_the_three_formats_decodes_to_its_pixels_with_its_colors_premultiplied() {
+    for (index, form) in build_forms().iter().enumerate() {
+        let (color, alphas) = (form.color, form.alphas);
+        let expected: Vec<u8> = (0..PATTERN_ROWS.len())
+            .flat_map(|row| {
+                (0..alphas.len()).flat_map(move |column| {
+                    let alpha = alphas[column];
+                    let premultiplied =
+                        color(row, column).map(|channel| divide_by_255(channel, alpha));
                     premultiplied.into_iter().chain([alpha])
                 })
             })
             .collect();
+        let file = &form.file;
         let levels = decode_levels(file, parse_header(file).unwrap(), 0).unwrap();
         assert_eq!(
-            [levels.size, [levels.levels.into(), 0]],
-            [PATTERN_SIZE, [3, 0]]
+            [levels.size, [count_levels(levels.size).into(), 0]],
+            [PATTERN_SIZE, [3, 0]],
+            "form {index}"
         );
-        assert_eq!(levels.bytes.len(), calculate_chain_bytes(PATTERN_SIZE, 0));
-        assert_eq!(levels.bytes[..expected.len()], expected);
+        assert_eq!(
+            levels.bytes.len(),
+            calculate_chain_bytes(PATTERN_SIZE, 0),
+            "form {index}"
+        );
+        assert_eq!(levels.bytes[..expected.len()], expected, "form {index}");
     }
 }
 
@@ -465,15 +505,18 @@ fn each_level_halves_its_sides_weighs_an_odd_edge_one_two_one_and_keeps_every_co
     assert_eq!(half[5], weigh(&odd_edge(4), &odd_edge(2), 4));
     let second = decode_levels(PNG, parse_header(PNG).unwrap(), 1).unwrap();
     let whole = decode_levels(PNG, parse_header(PNG).unwrap(), 0).unwrap();
-    assert_eq!([second.size, [second.levels.into(), 0]], [[3, 2], [2, 0]]);
+    assert_eq!(
+        [second.size, [count_levels(second.size).into(), 0]],
+        [[3, 2], [2, 0]]
+    );
     assert_eq!(
         second.bytes,
         whole.bytes[calculate_level_bytes(PATTERN_SIZE)..]
     );
 }
 
-// Catches a decoder that panics out of the guard or reads past its slice on a body cut short or changed, and a body
-// that fails as anything but a broken picture.
+// Catches a decoder that panics out of the guard or reads past its slice on a body of any form cut short or changed, and
+// a body that fails as anything but a broken picture.
 #[test]
 fn every_truncation_and_three_changes_of_each_byte_decode_inside_the_guard() {
     let mut outcomes = [0; 3];
@@ -494,7 +537,9 @@ fn every_truncation_and_three_changes_of_each_byte_decode_inside_the_guard() {
         };
         outcomes[outcome] += 1;
     };
-    for file in FILES {
+    let forms = build_forms();
+    let files = (forms.iter().map(|form| form.file.as_slice())).chain([PROGRESSIVE_JPEG]);
+    for file in files {
         for len in 0..file.len() {
             count(&file[..len]);
         }
@@ -558,7 +603,7 @@ fn a_small_rodata_picture_seen_first_decodes_in_its_job_under_each_of_its_condit
             .capture_with_images(&mut solver, &elements, 0, &mut images)
             .unwrap();
         let decoded = images.take_inline_levels();
-        let entries: Vec<_> = decoded.iter().map(|decoded| decoded.entry[0]).collect();
+        let entries: Vec<_> = decoded.iter().map(|decoded| decoded.id.entry[0]).collect();
         assert_eq!(entries, decoded_entries);
         assert!(
             solver
@@ -595,16 +640,16 @@ fn the_copies_past_the_limit_leave_at_the_end_of_the_frame_oldest_first_and_a_ro
         let generations = solver
             .encoded_pictures()
             .iter()
-            .map(|picture| picture.generation);
+            .map(|picture| picture.id.generation);
         generations.collect::<Vec<_>>()
     };
     let first = capture(&[icon, copy(0)], &mut images);
     assert_eq!(images.take_inline_levels().len(), 1);
-    let kept: Vec<u32> = (1..4)
+    let kept: Vec<u64> = (1..4)
         .flat_map(|shorter| capture(&[copy(shorter)], &mut images))
         .collect();
     capture(&[copy(4)], &mut images);
-    let dropped = DeadGeneration {
+    let dropped = EncodedId {
         entry: [start, TAIL_PICTURE_BYTES],
         generation: first[1],
     };
@@ -656,7 +701,7 @@ fn an_entry_left_out_before_a_gap_leaves_at_the_first_frame_after_it() {
     let left_out = frames.capture(&[b], 0);
     let held = frames.capture(&[a], SECOND_US);
     assert_eq!(frames.capture(&[a], 301 * SECOND_US), held);
-    let dropped = DeadGeneration {
+    let dropped = EncodedId {
         entry: [b.text_offset, b.text_len],
         generation: left_out[0],
     };
@@ -687,18 +732,43 @@ fn a_copy_never_drops_an_entry_the_frame_being_read_shows_further_on() {
         (arena.capture_with_images(&mut solver, &elements, LARGE_TAIL_BYTES, images)).unwrap();
         let pictures = solver.encoded_pictures().iter();
         pictures
-            .map(|picture| picture.generation)
+            .map(|picture| picture.id.generation)
             .collect::<Vec<_>>()
     };
     let first = capture(&[a, b], &mut images);
     let second = capture(&[c, a], &mut images);
     assert_eq!(second[1], first[0]);
-    let dropped = DeadGeneration {
+    let dropped = EncodedId {
         entry: [b.text_offset, b.text_len],
         generation: first[1],
     };
     assert_eq!(images.take_dead_generations(), [dropped]);
     assert_eq!(images.count_entries(), 2);
+}
+
+// Catches a copy the frame already holds that counts its bytes past MAX_ENCODED_BYTES, after a new copy earlier in the
+// frame took room, which leaves the room of the next new copy below zero.
+#[test]
+fn a_held_copy_that_passes_the_copies_of_its_frame_fails_the_frame() {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let start = layout.frame_arena_offset + layout.frame_arena_size - LARGE_TAIL_BYTES;
+    arena.write_bytes(start, PNG);
+    let [a, b, c] = [0, 1, 2].map(|shorter| UiElement {
+        text_len: LARGE_PICTURE_BYTES - shorter,
+        ..build_encoded_picture(start, PNG)
+    });
+    assert!(3 * (LARGE_PICTURE_BYTES as usize - 2) > MAX_ENCODED_BYTES);
+    let mut images = EncodedImages::default();
+    let mut solver = LayoutSolver::new();
+    let mut capture = |pictures: &[UiElement]| {
+        let elements: Vec<_> = iter::once(build_column_root())
+            .chain(pictures.iter().copied())
+            .collect();
+        arena.capture_with_images(&mut solver, &elements, LARGE_TAIL_BYTES, &mut images)
+    };
+    assert_eq!(capture(&[a, b]), Ok(()));
+    assert_eq!(capture(&[c, a, b]), Err(LayoutError::EncodedImageOverflow));
 }
 
 // Catches a guest that names new bytes in every frame and grows the entries of its View for `IMAGE_CLOCK`, and a cap
@@ -736,7 +806,14 @@ fn a_guest_that_names_new_pictures_in_every_frame_keeps_the_entries_at_the_cap_p
         MAX_UNSEEN_ENTRIES + NEW_PICTURES_PER_FRAME
     );
     let dropped = frames * NEW_PICTURES_PER_FRAME - images.count_entries();
-    assert_eq!(dead, (1..=dropped as u32).collect::<Vec<_>>());
+    assert_eq!(dead, (1..=dropped as u64).collect::<Vec<_>>());
+}
+
+// A file with the straight color of each pixel at its row and its column, and the alpha of each column
+struct DecodedForm {
+    file: Vec<u8>,
+    color: fn(usize, usize) -> [u8; 3],
+    alphas: [u8; 6],
 }
 
 // Frames of heap pictures through Pass 0 at the times a test gives, with one `EncodedImages` over all of them
@@ -765,7 +842,7 @@ impl EntryFrames {
         })
     }
 
-    fn capture(&mut self, pictures: &[UiElement], now_us: u64) -> Vec<u32> {
+    fn capture(&mut self, pictures: &[UiElement], now_us: u64) -> Vec<u64> {
         let elements: Vec<_> = iter::once(build_column_root())
             .chain(pictures.iter().copied())
             .collect();
@@ -773,7 +850,7 @@ impl EntryFrames {
             .capture_at(&mut self.solver, &elements, 0, now_us, &mut self.images)
             .unwrap();
         let pictures = self.solver.encoded_pictures().iter();
-        pictures.map(|picture| picture.generation).collect()
+        pictures.map(|picture| picture.id.generation).collect()
     }
 }
 
@@ -884,14 +961,105 @@ fn insert_chunk_into(png: &[u8], kind: [u8; 4], data: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn encode_png(size: [u16; 2], rgba: &[u8]) -> Vec<u8> {
+    encode_png_as(size, png::ColorType::Rgba, BitDepth::Eight, rgba, None)
+}
+
+// A palette comes with the alpha of each of its colors
+fn encode_png_as(
+    size: [u16; 2],
+    color_type: png::ColorType,
+    depth: BitDepth,
+    data: &[u8],
+    palette: Option<(&[u8], &[u8])>,
+) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, size[0].into(), size[1].into());
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(BitDepth::Eight);
+    encoder.set_color(color_type);
+    encoder.set_depth(depth);
+    if let Some((colors, alphas)) = palette {
+        encoder.set_palette(colors);
+        encoder.set_trns(alphas);
+    }
     let mut writer = encoder.write_header().unwrap();
-    writer.write_image_data(rgba).unwrap();
+    writer.write_image_data(data).unwrap();
     writer.finish().unwrap();
     bytes
+}
+
+// The test files and the other forms of the formats, each 6 by 4 pixels, with the WebP files beside the test files, a JPEG
+// of halved chroma, a grayscale JPEG, and PNG files in gray, gray with alpha, a palette with tRNS and 16 bits
+fn build_forms() -> Vec<DecodedForm> {
+    let form = |file: &[u8], color: fn(usize, usize) -> [u8; 3], alphas| DecodedForm {
+        file: file.to_vec(),
+        color,
+        alphas,
+    };
+    let pattern = |row: usize, _| PATTERN_ROWS[row];
+    let gray = |row: usize, _| [GRAY_ROWS[row]; 3];
+    let pixels = || {
+        (0..PATTERN_ROWS.len())
+            .flat_map(|row| (0..PATTERN_ALPHAS.len()).map(move |column| [row, column]))
+    };
+    let encode = |color_type, depth, data: Vec<u8>, palette| {
+        encode_png_as(PATTERN_SIZE, color_type, depth, &data, palette)
+    };
+    let gray_png = encode(
+        png::ColorType::Grayscale,
+        BitDepth::Eight,
+        pixels().map(|[row, _]| GRAY_ROWS[row]).collect(),
+        None,
+    );
+    let gray_alpha_png = encode(
+        png::ColorType::GrayscaleAlpha,
+        BitDepth::Eight,
+        pixels()
+            .flat_map(|[row, column]| [GRAY_ROWS[row], PATTERN_ALPHAS[column]])
+            .collect(),
+        None,
+    );
+    let colors: Vec<u8> = pixels().flat_map(|[row, _]| PATTERN_ROWS[row]).collect();
+    let alphas: Vec<u8> = pixels().map(|[_, column]| PATTERN_ALPHAS[column]).collect();
+    let palette_png = encode(
+        png::ColorType::Indexed,
+        BitDepth::Eight,
+        (0..alphas.len() as u8).collect(),
+        Some((&colors, &alphas)),
+    );
+    let wide_png = encode(
+        png::ColorType::Rgba,
+        BitDepth::Sixteen,
+        (pixels())
+            .flat_map(|[row, column]| {
+                let [red, green, blue] = PATTERN_ROWS[row];
+                [red, green, blue, PATTERN_ALPHAS[column]]
+            })
+            .flat_map(|channel| (u16::from(channel) * 257).to_be_bytes())
+            .collect(),
+        None,
+    );
+    vec![
+        form(PNG, pattern, PATTERN_ALPHAS),
+        form(JPEG, |row, _| JPEG_ROWS[row], OPAQUE_ALPHAS),
+        form(WEBP, pattern, PATTERN_ALPHAS),
+        form(LOSSY_WEBP, |row, _| LOSSY_WEBP_ROWS[row], OPAQUE_ALPHAS),
+        form(OPAQUE_WEBP, pattern, OPAQUE_ALPHAS),
+        form(
+            LOSSY_ALPHA_WEBP,
+            |row, _| LOSSY_ALPHA_WEBP_ROWS[row],
+            PATTERN_ALPHAS,
+        ),
+        form(
+            ANIMATED_WEBP,
+            |row, column| ANIMATED_WEBP_ROWS[row][usize::from(column >= ANIMATED_SPLIT_COLUMN)],
+            PATTERN_ALPHAS,
+        ),
+        form(SUBSAMPLED_JPEG, |_, _| SUBSAMPLED_COLOR, OPAQUE_ALPHAS),
+        form(GRAY_JPEG, gray, OPAQUE_ALPHAS),
+        form(&gray_png, gray, OPAQUE_ALPHAS),
+        form(&gray_alpha_png, gray, PATTERN_ALPHAS),
+        form(&palette_png, pattern, PATTERN_ALPHAS),
+        form(&wide_png, pattern, PATTERN_ALPHAS),
+    ]
 }
 
 fn divide_by_255(color: u8, alpha: u8) -> u8 {

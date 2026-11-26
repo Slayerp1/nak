@@ -11,7 +11,7 @@ use core::mem;
 use core::ops::{ControlFlow, Range};
 use std::collections::HashSet;
 
-use crate::encoded_images::{EncodedImages, EncodedPicture, MAX_ENCODED_BYTES};
+use crate::encoded_images::{EncodedId, EncodedImages, EncodedPicture, MAX_ENCODED_BYTES};
 use crate::sandbox::{AppendError, ElementCheck, ElementVisitor, ElementsRead, GuestArena};
 use crate::scale::{
     calculate_cq_length, calculate_cq_progress, resolve_scale_permille, scale_element,
@@ -788,6 +788,7 @@ pub struct CapturedFrame {
     text_scratch       : String,
     rgba_scratch       : Vec<u8>,
     encoded_pictures   : Vec<EncodedPicture>,
+    encoded_leaves     : Vec<EncodedLeaf>,
     text_inputs        : Vec<TextInput>,
     ext_words          : Vec<u32>,
     logical_ext_words  : Vec<u32>,
@@ -932,6 +933,7 @@ impl CapturedFrame {
         self.text_scratch.clear();
         self.rgba_scratch.clear();
         self.encoded_pictures.clear();
+        self.encoded_leaves.clear();
         self.text_inputs.clear();
         self.ext_words.clear();
         self.watched.clear();
@@ -987,6 +989,7 @@ impl CapturedFrame {
         text_bytes.clear();
         self.rgba_scratch.clear();
         self.encoded_pictures.clear();
+        self.encoded_leaves.clear();
         // @SECURITY The ext table is copied once, so a guest sharing the Frame Arena cannot change a record between this check
         // and the paint. A table that is unaligned, too long or outside the readable sections fails the frame
         let has_ext_table = if ctx.ext_count == 0 {
@@ -1018,6 +1021,7 @@ impl CapturedFrame {
             text_bytes: &mut *text_bytes,
             rgba_scratch: &mut self.rgba_scratch,
             encoded_pictures: &mut self.encoded_pictures,
+            encoded_leaves: &mut self.encoded_leaves,
             images: &mut *images,
             text_inputs: &mut self.text_inputs,
             scroll_containers: &mut self.scroll_containers,
@@ -1872,12 +1876,12 @@ impl LayoutSolver {
         }
     }
 
-    /// Gives the picture of `entry` the size 0 by 0 while it holds `generation`, after its pixels failed to decode, and
-    /// returns whether the frame holds that picture. The next solve then runs every pass again.
-    pub(crate) fn break_encoded_picture(&mut self, entry: [u32; 2], generation: u32) -> bool {
+    /// Gives the picture of `id` the size 0 by 0 after its pixels failed to decode, and returns whether the frame holds that
+    /// picture. The next solve then runs every pass again.
+    pub(crate) fn break_encoded_picture(&mut self, id: EncodedId) -> bool {
         let pictures = &mut self.frame.encoded_pictures;
         let broken = (pictures.iter_mut())
-            .filter(|picture| picture.entry == entry && picture.generation == generation)
+            .filter(|picture| picture.id == id)
             .map(|picture| picture.size_word = 0)
             .count();
         if broken > 0 {
@@ -4653,12 +4657,13 @@ impl LayoutSolver {
             0 => view_rect,
             _ => clips[elements[index].parent_idx as usize].clip,
         };
-        let pictures = self.frame.encoded_pictures.iter().zip(&self.encoded_draws);
-        for (picture_index, (picture, &drawn)) in pictures.enumerate() {
-            if picture.size_word == 0 || drawn != [0; 2] {
+        for &EncodedLeaf { element, picture } in &self.frame.encoded_leaves {
+            let is_left_out = self.frame.encoded_pictures[picture as usize].size_word != 0
+                && self.encoded_draws[picture as usize] == [0; 2];
+            if !is_left_out {
                 continue;
             }
-            let index = picture.element as usize;
+            let index = element as usize;
             walk.clear();
             let mut child = index;
             while child != 0 {
@@ -4695,12 +4700,15 @@ impl LayoutSolver {
             let [size_word, mode] = self.frame.read_image_block(index);
             let dest = self.calculate_image_dest(index, &elements[index], size_word, mode);
             margin_pictures.push(MarginPicture {
-                picture: picture_index as u32,
+                picture,
                 drawn: dest.map(|side| side.max(1)),
                 distance: calculate_distance(shown, picture_box),
             });
         }
-        margin_pictures.sort_by_key(|margin| margin.distance);
+        // A picture that several elements show keeps the nearest of them
+        margin_pictures.sort_unstable_by_key(|margin| (margin.picture, margin.distance));
+        margin_pictures.dedup_by_key(|margin| margin.picture);
+        margin_pictures.sort_unstable_by_key(|margin| (margin.distance, margin.picture));
         self.margin_pictures = margin_pictures;
         self.margin_clips = clips;
         self.margin_walk = walk;
@@ -5159,6 +5167,13 @@ struct MarginClip {
     solve: u64,
 }
 
+// An element of a frame that shows the encoded picture `picture`, which Pass 0 notes for the decode margin
+#[derive(Copy, Clone)]
+struct EncodedLeaf {
+    element: u32,
+    picture: u32,
+}
+
 enum PlacedPicture {
     Raw {
         pixels: Range<usize>,
@@ -5480,6 +5495,7 @@ struct Pass0Visitor<'a> {
     text_bytes        : &'a mut Vec<u8>,
     rgba_scratch      : &'a mut Vec<u8>,
     encoded_pictures  : &'a mut Vec<EncodedPicture>,
+    encoded_leaves    : &'a mut Vec<EncodedLeaf>,
     images            : &'a mut EncodedImages,
     text_inputs       : &'a mut Vec<TextInput>,
     scroll_containers : &'a mut Vec<ScrollContainer>,
@@ -5742,8 +5758,7 @@ impl Pass0Visitor<'_> {
     ) -> Result<(), LayoutError> {
         let readable_tail = self.readable_tail;
         let pictures = &mut *self.encoded_pictures;
-        let captured =
-            (self.images).capture(arena, offset, len, readable_tail, index as u32, pictures);
+        let captured = (self.images).capture(arena, offset, len, readable_tail, pictures);
         let picture = captured.map_err(|error| match error {
             AppendError::InvalidRange => {
                 LayoutError::EncodedImageOutOfBounds { index, offset, len }
@@ -5751,6 +5766,10 @@ impl Pass0Visitor<'_> {
             AppendError::OutputFull => LayoutError::EncodedImageOverflow,
         })?;
         self.snap_text_offsets[index] = picture;
+        self.encoded_leaves.push(EncodedLeaf {
+            element: index as u32,
+            picture,
+        });
         Ok(())
     }
 

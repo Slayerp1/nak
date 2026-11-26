@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::encoded_images::tests::{PNG, encode_png};
-use crate::encoded_images::{BrokenImage, EncodedPicture, IMAGE_CLOCK, parse_header};
+use crate::encoded_images::{BrokenImage, EncodedId, EncodedPicture, IMAGE_CLOCK, parse_header};
 use crate::fetch::LoadPayload;
 use crate::fetch::tests::{build_header, parse_link, serve_reply};
 use crate::glyphs::HostFonts;
@@ -107,7 +107,8 @@ const VIEWER: u64 = nak_ui::id("viewer");
 const PHOTO_PREVIOUS: u64 = nak_ui::id("photo_previous");
 const PHOTO_NEXT: u64 = nak_ui::id("photo_next");
 const THUMBNAIL_ID_NAME: &str = "thumbnail";
-const VIEWER_HEIGHT: i32 = 420;
+// The height the track of the Gallery gives the viewer at the inner width of 1,192 of the view of 1,280
+const VIEWER_HEIGHT_IN_GALLERY_VIEW: i32 = 545;
 const SELECTED_BORDER: u8 = 2;
 const SLOT_BITS: u32 = 0x00FF_FFFF;
 
@@ -1850,7 +1851,7 @@ fn a_body_that_fails_lays_out_at_0_by_0_drops_the_solve_and_does_not_ask_for_a_s
     assert_eq!(solve_and_place(&mut view, 2), ([0, 0], 0));
     view.render(build_picture_context(), &mut FrameTimings::default());
     assert_eq!(solve_and_place(&mut view, 3), ([0, 0], 0));
-    assert_eq!(view.get_guest().unwrap().get_broken_images(), 1);
+    assert_eq!(view.get_guest().unwrap().broken_images(), 1);
 }
 
 // Catches a decode kept for a generation the frame does not hold, which draws the pixels of bytes that changed, one kept
@@ -1872,17 +1873,24 @@ fn a_decode_of_another_generation_is_dropped_and_a_failure_breaks_the_picture_at
     assert_eq!(solve(&mut view), [6, 4]);
     let picture = view.solver.encoded_pictures()[0];
     let levels = || decode_levels(PNG, parse_header(PNG).unwrap(), 0);
-    let older = picture.generation - 1;
-    assert!(!view.accept_decode(picture.entry, older, levels()));
-    let other_entry = [picture.entry[0] + 4, picture.entry[1]];
-    assert!(!view.accept_decode(other_entry, picture.generation, levels()));
+    let older = EncodedId {
+        generation: picture.id.generation - 1,
+        ..picture.id
+    };
+    assert!(!view.accept_decode(older, levels()));
+    let [offset, len] = picture.id.entry;
+    let other_entry = EncodedId {
+        entry: [offset + 4, len],
+        ..picture.id
+    };
+    assert!(!view.accept_decode(other_entry, levels()));
     assert_eq!(solve(&mut view), [6, 4]);
     let broken = Err(BrokenImage::BadBody("cut".to_owned()));
-    assert!(view.accept_decode(picture.entry, picture.generation, broken));
+    assert!(view.accept_decode(picture.id, broken));
     assert_eq!(solve(&mut view), [0, 0]);
     view.render(build_picture_context(), &mut FrameTimings::default());
     assert_eq!(solve(&mut view), [0, 0]);
-    assert_eq!(view.get_guest().unwrap().get_broken_images(), 1);
+    assert_eq!(view.get_guest().unwrap().broken_images(), 1);
 }
 
 // Catches a View that keeps the levels it holds once it hides, or takes the levels of a reply while hidden, which stay
@@ -1901,15 +1909,15 @@ fn a_hidden_view_drops_the_levels_it_holds_and_those_of_a_reply_and_still_breaks
             ..levels
         })
     };
-    assert!(view.accept_decode(picture.entry, picture.generation, counted_levels()));
+    assert!(view.accept_decode(picture.id, counted_levels()));
     assert_eq!(Arc::strong_count(&counted), 2);
     view.set_hidden(true);
     assert_eq!(Arc::strong_count(&counted), 1);
-    view.accept_decode(picture.entry, picture.generation, counted_levels());
+    view.accept_decode(picture.id, counted_levels());
     assert_eq!(Arc::strong_count(&counted), 1);
     let broken = Err(BrokenImage::BadBody("cut".to_owned()));
-    assert!(view.accept_decode(picture.entry, picture.generation, broken));
-    assert_eq!(view.get_guest().unwrap().get_broken_images(), 1);
+    assert!(view.accept_decode(picture.id, broken));
+    assert_eq!(view.get_guest().unwrap().broken_images(), 1);
 }
 
 // Catches a screenshot that solves once more after a broken body and leaves undecoded the pictures that solve brings into
@@ -1960,7 +1968,7 @@ fn a_screenshot_decodes_a_picture_that_a_broken_body_brings_into_the_page() {
         .map(|primitive| primitive.kind_and_offset & 0x00FF_FFFF)
         .collect();
     assert!(slots.len() == 1 && slots[0] != nak_abi::IMAGE_SLOT_NONE & 0x00FF_FFFF);
-    assert_eq!(view.get_guest().unwrap().get_broken_images(), 1);
+    assert_eq!(view.get_guest().unwrap().broken_images(), 1);
 }
 
 // Catches a photo of the Gallery of the showcase that Pass 0 reads as broken, and an EXIF turn left out of the natural
@@ -1977,13 +1985,13 @@ fn the_showcase_gallery_reads_its_nine_pictures_without_a_broken_one_and_turns_t
     let pictures = view.solver.encoded_pictures();
     assert_eq!(pictures.len(), GALLERY_PICTURES);
     assert!(pictures.iter().all(|picture| picture.size_word != 0));
-    assert_eq!(view.get_guest().unwrap().get_broken_images(), 0);
+    assert_eq!(view.get_guest().unwrap().broken_images(), 0);
     let turned_len = fs::metadata(Path::new(env!("CARGO_MANIFEST_DIR")).join(TURNED_PHOTO))
         .unwrap()
         .len();
     let turned = pictures
         .iter()
-        .find(|picture| u64::from(picture.entry[1]) == turned_len);
+        .find(|picture| u64::from(picture.id.entry[1]) == turned_len);
     let [width, height] = TURNED_PHOTO_SIZE;
     assert_eq!(
         turned.map(|picture| picture.size_word),
@@ -2005,6 +2013,26 @@ fn the_viewer_of_the_showcase_gallery_cycles_through_its_seven_photos_both_ways(
     assert_eq!(find_viewer_photo(&view), 0);
     press_showcase(&mut view, PHOTO_PREVIOUS);
     assert_eq!(find_viewer_photo(&view), GALLERY_PHOTOS.len() - 1);
+}
+
+// Catches a viewer at one height whatever the width of the Gallery, a height off the straight line between the two ends
+// of its track, and a change of the width of the pane that runs the guest again for it. The panel is 88 px narrower than
+// the view, so the views of 960, 1,163 and 1,800 give inner widths of 872, 1,075 and 1,712.
+#[test]
+fn the_viewer_of_the_showcase_gallery_takes_its_height_from_the_width_of_its_panel() {
+    let mut view = open_showcase_gallery("nak-gallery-viewer-height");
+    let mut fonts = HostFonts::with_empty_system();
+    let mut primitives = vec![GpuPrimitive::default(); CACHE_PRIMITIVES];
+    let view_h = GALLERY_VIEW[1];
+    let mut solve = |view: &mut View, width: u16| {
+        let view_rect = ClipRect::from_viewport(0, 0, width.into(), view_h.into());
+        view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
+        assert!(!view.is_outside_valid_range(|| [width, view_h]));
+        let rect = (view.solver).get_node_rect(find_element(&view.solver, VIEWER));
+        [rect.w, rect.h]
+    };
+    let sizes = [960, 1163, 1800].map(|width| solve(&mut view, width));
+    assert_eq!(sizes, [[872, 420], [1075, 495], [1712, 720]]);
 }
 
 // Catches a counter and a format between Previous and Next at the width of their text, which moves both buttons as the
@@ -2063,7 +2091,7 @@ fn a_press_on_a_thumbnail_of_the_showcase_gallery_selects_its_photo_and_moves_th
 // Catches a viewer whose height follows the aspect of its photo, which a portrait photo turns into a box taller than two
 // screens, and a fit that cuts the photo or stretches it.
 #[test]
-fn the_viewer_keeps_its_height_of_420_and_draws_the_portrait_photo_whole_inside_it() {
+fn the_viewer_keeps_the_height_its_track_gives_and_draws_the_portrait_photo_whole_inside_it() {
     let mut view = open_showcase_gallery("nak-gallery-portrait");
     assert_eq!(find_viewer_photo(&view), 0);
     let mut frames = GalleryFrames::new();
@@ -2073,7 +2101,7 @@ fn the_viewer_keeps_its_height_of_420_and_draws_the_portrait_photo_whole_inside_
     let rect = view
         .solver
         .get_node_rect(find_element(&view.solver, VIEWER));
-    assert_eq!(rect.h, VIEWER_HEIGHT);
+    assert_eq!(rect.h, VIEWER_HEIGHT_IN_GALLERY_VIEW);
     let drawn = frames.find_picture(&view, VIEWER);
     let dest = [drawn.shadow_blur & 0xFFFF, drawn.shadow_blur >> 16].map(i64::from);
     assert!(dest[0] < i64::from(rect.w) && dest[1] <= i64::from(rect.h));
@@ -2152,7 +2180,7 @@ fn a_data_picture_that_returns_after_60_s_retires_the_image_of_its_old_generatio
         view.render(context, &mut FrameTimings::default());
         view.solve(PICTURE_VIEW, -1, -1, &mut fonts, &mut primitives);
         let pictures = view.solver.encoded_pictures();
-        generations.extend(pictures.iter().map(|picture| picture.generation));
+        generations.extend(pictures.iter().map(|picture| picture.id.generation));
         images.start_frame(frame);
         view.place_images(&mut images, &mut staging, &mut primitives);
         images_at_placement.push(images.count_view_images(view.serial()));
@@ -2515,14 +2543,15 @@ fn find_viewer_photo(view: &View) -> usize {
 
 // Frames of the showcase through the solve, the placement and the strips, with the decodes the placement asks for run
 // after the frame, as the decode threads hand their levels back in a later frame
+#[rustfmt::skip]
 struct GalleryFrames {
-    images: ImageTable,
-    staging: Vec<u8>,
-    fonts: HostFonts,
-    primitives: Vec<GpuPrimitive>,
-    emitted: usize,
-    frame: u64,
-    started: Instant,
+    images     : ImageTable,
+    staging    : Vec<u8>,
+    fonts      : HostFonts,
+    primitives : Vec<GpuPrimitive>,
+    emitted    : usize,
+    frame      : u64,
+    started    : Instant,
 }
 
 impl GalleryFrames {

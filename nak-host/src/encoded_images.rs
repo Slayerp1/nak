@@ -1,3 +1,5 @@
+//! The PNG, JPEG and WebP pictures a guest hands as encoded bytes. Reads their headers in Pass 0, keeps their copies
+//! outside `.rodata` for `IMAGE_CLOCK`, and decodes them into premultiplied mip chains under the limits of the Host.
 #![forbid(unsafe_code)]
 
 use std::any::Any;
@@ -8,6 +10,7 @@ use std::io::Cursor;
 use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::process;
+use std::sync::Arc;
 use std::time::Duration;
 
 use image_webp::WebPDecoder;
@@ -44,6 +47,8 @@ const VP8_START_CODE: &[u8] = &[0x9D, 0x01, 0x2A];
 const VP8L_SIGNATURE: u8 = 0x2F;
 const WEBP_SIDE_BITS: u32 = 0x3FFF;
 const JPEG_SOS: u8 = 0xDA;
+const JPEG_MAX_MCU_SIDE: u32 = 32;
+const JPEG_FACTOR_3_MCU_SIDE: u32 = 24;
 #[cfg(feature = "panic-probe")]
 const PANIC_PROBE_INSIDE: &[u8] = b"nak panic probe inside decoder code";
 #[cfg(feature = "panic-probe")]
@@ -69,21 +74,23 @@ pub fn install_panic_hook() {
 /// length of those bytes, each with the header it gave and a copy of the bytes outside `.rodata`. It goes with the View
 /// into each render job, so Pass 0 reads the header of a picture once. A picture that frames leave out keeps its entry
 /// for `IMAGE_CLOCK` from the first frame that leaves it out, so its GPU image serves it when it returns.
+#[rustfmt::skip]
 #[derive(Default)]
 pub struct EncodedImages {
-    entries: HashMap<[u32; 2], EncodedImage>,
-    held_bytes: usize,
-    frame_bytes: usize,
-    frame: u64,
-    frame_us: u64,
-    expiry_us: Option<u64>,
-    frame_keys: Vec<[u32; 2]>,
-    last_frame_keys: Vec<[u32; 2]>,
-    broken_count: usize,
-    last_generation: u32,
-    inline_pixels: u64,
-    inline_levels: Vec<DecodedEntry>,
-    dead_generations: Vec<DeadGeneration>,
+    entries            : HashMap<[u32; 2], EncodedImage>,
+    held_bytes         : usize,
+    frame_bytes        : usize,
+    frame_rodata_bytes : u32,
+    frame              : u64,
+    frame_us           : u64,
+    expiry_us          : Option<u64>,
+    frame_keys         : Vec<[u32; 2]>,
+    last_frame_keys    : Vec<[u32; 2]>,
+    broken_count       : usize,
+    last_generation    : u64,
+    inline_pixels      : u64,
+    inline_levels      : Vec<DecodedEntry>,
+    dead_generations   : Vec<EncodedId>,
 }
 
 impl EncodedImages {
@@ -93,6 +100,7 @@ impl EncodedImages {
         self.frame += 1;
         self.frame_us = now_us;
         self.frame_bytes = 0;
+        self.frame_rodata_bytes = 0;
         self.broken_count = 0;
         self.inline_pixels = 0;
         if self.expiry_us.is_some_and(|expiry_us| expiry_us <= now_us) {
@@ -103,21 +111,23 @@ impl EncodedImages {
     /// The index in `pictures` of the picture in the `len` bytes at `offset`, which a frame that shows the same bytes
     /// twice pushes once. Bytes in `.rodata` are parsed once, and other bytes are parsed again once they differ from the
     /// copy. A copy counts against the copies this frame holds, so a picture the frame shows further on keeps its entry.
+    /// The new `.rodata` entries of one frame copy at most the bytes of `.rodata`, so keys that cut one file many ways
+    /// stay bounded.
     pub(crate) fn capture(
         &mut self,
         arena: &GuestArena,
         offset: u32,
         len: u32,
         readable_tail: u32,
-        element: u32,
         pictures: &mut Vec<EncodedPicture>,
     ) -> Result<u32, AppendError> {
         if len == 0 {
             pictures.push(EncodedPicture {
                 size_word: 0,
-                entry: [0; 2],
-                generation: 0,
-                element,
+                id: EncodedId {
+                    entry: [0; 2],
+                    generation: 0,
+                },
             });
             return Ok(pictures.len() as u32 - 1);
         }
@@ -128,9 +138,12 @@ impl EncodedImages {
                 return Ok(image.picture);
             }
             if image.is_rodata || arena.is_equal(offset, len, readable_tail, &image.bytes) {
+                if image.bytes.len() > MAX_ENCODED_BYTES - self.frame_bytes {
+                    return Err(AppendError::OutputFull);
+                }
                 image.frame = frame;
                 image.clock_us = None;
-                image.picture = push_picture(pictures, key, image, element);
+                image.picture = push_picture(pictures, key, image);
                 self.frame_keys.push(key);
                 self.frame_bytes += image.bytes.len();
                 self.broken_count += usize::from(image.header.is_none());
@@ -140,6 +153,10 @@ impl EncodedImages {
         }
         let is_rodata = arena.is_rodata(offset, len);
         let room = if is_rodata {
+            if len > arena.rodata_size() - self.frame_rodata_bytes {
+                return Err(AppendError::OutputFull);
+            }
+            self.frame_rodata_bytes += len;
             len as usize
         } else {
             MAX_ENCODED_BYTES - self.frame_bytes
@@ -162,7 +179,7 @@ impl EncodedImages {
         self.held_bytes += bytes.len();
         self.frame_bytes += bytes.len();
         let mut image = EncodedImage {
-            bytes,
+            bytes: Arc::new(bytes),
             is_rodata,
             header,
             generation,
@@ -170,7 +187,7 @@ impl EncodedImages {
             clock_us: None,
             picture: 0,
         };
-        image.picture = push_picture(pictures, key, &image, element);
+        image.picture = push_picture(pictures, key, &image);
         self.frame_keys.push(key);
         self.broken_count += usize::from(image.header.is_none());
         let picture = image.picture;
@@ -191,11 +208,8 @@ impl EncodedImages {
         mem::swap(&mut self.frame_keys, &mut self.last_frame_keys);
         self.frame_keys.clear();
         let unseen = self.entries.len() - self.last_frame_keys.len();
-        if unseen > MAX_UNSEEN_ENTRIES {
-            self.drop_oldest_unseen(unseen - MAX_UNSEEN_ENTRIES);
-        }
-        if self.held_bytes > MAX_ENCODED_BYTES {
-            self.trim_unseen_copies();
+        if unseen > MAX_UNSEEN_ENTRIES || self.held_bytes > MAX_ENCODED_BYTES {
+            self.drop_oldest_unseen(unseen.saturating_sub(MAX_UNSEEN_ENTRIES));
         }
     }
 
@@ -203,35 +217,31 @@ impl EncodedImages {
         self.broken_count
     }
 
-    /// The bytes and the header of the picture of `entry` while it holds `generation`. The bytes of `.rodata` are copied
-    /// from `arena` again.
-    pub(crate) fn find_source(
-        &self,
-        arena: &GuestArena,
-        entry: [u32; 2],
-        generation: u32,
-    ) -> Option<EncodedSource> {
-        let image = (self.entries.get(&entry)).filter(|image| image.generation == generation)?;
+    /// The bytes and the header of the picture of `id`. The bytes of `.rodata` are copied from `arena` again, and the copy
+    /// of other bytes is shared.
+    pub(crate) fn find_source(&self, arena: &GuestArena, id: EncodedId) -> Option<EncodedSource> {
+        let image =
+            (self.entries.get(&id.entry)).filter(|image| image.generation == id.generation)?;
         let header = image.header?;
         let bytes = if image.is_rodata {
-            let [offset, len] = entry;
+            let [offset, len] = id.entry;
             let mut bytes = Vec::new();
             (arena.append_slice(offset, len, 0, len as usize, &mut bytes)).ok()?;
-            bytes
+            Arc::new(bytes)
         } else {
-            image.bytes.clone()
+            Arc::clone(&image.bytes)
         };
         Some(EncodedSource { header, bytes })
     }
 
-    /// Makes the picture of `entry` broken while it holds `generation`, after its pixels failed to decode, so every later
-    /// Pass 0 gives it the size 0 by 0.
-    pub(crate) fn break_entry(&mut self, entry: [u32; 2], generation: u32, broken: &BrokenImage) {
-        let image = (self.entries.get_mut(&entry)).filter(|image| image.generation == generation);
+    /// Makes the picture of `id` broken after its pixels failed to decode, so every later Pass 0 gives it the size 0 by 0.
+    pub(crate) fn break_entry(&mut self, id: EncodedId, broken: &BrokenImage) {
+        let image =
+            (self.entries.get_mut(&id.entry)).filter(|image| image.generation == id.generation);
         if let Some(image) = image
             && image.header.take().is_some()
         {
-            print_broken(entry, broken);
+            print_broken(id.entry, broken);
             self.broken_count += usize::from(image.frame == self.frame);
         }
     }
@@ -243,7 +253,7 @@ impl EncodedImages {
 
     /// The generations whose bytes changed or left, which the View takes when it adopts the job, so the table retires
     /// their images.
-    pub(crate) fn take_dead_generations(&mut self) -> Vec<DeadGeneration> {
+    pub(crate) fn take_dead_generations(&mut self) -> Vec<EncodedId> {
         mem::take(&mut self.dead_generations)
     }
 
@@ -252,7 +262,7 @@ impl EncodedImages {
     pub(crate) fn clear(&mut self) {
         let dropped = (self.entries.iter())
             .filter(|(_, image)| !image.is_rodata)
-            .map(|(&entry, image)| DeadGeneration {
+            .map(|(&entry, image)| EncodedId {
                 entry,
                 generation: image.generation,
             });
@@ -289,8 +299,10 @@ impl EncodedImages {
         match decode_levels(bytes, header, 0) {
             Ok(levels) => {
                 self.inline_levels.push(DecodedEntry {
-                    entry,
-                    generation: 0,
+                    id: EncodedId {
+                        entry,
+                        generation: 0,
+                    },
                     levels,
                 });
                 Some(header)
@@ -325,7 +337,7 @@ impl EncodedImages {
         let image = (self.entries.remove(&key)).expect("a key of the entries holds its picture");
         self.held_bytes -= image.bytes.len();
         if !image.is_rodata {
-            self.dead_generations.push(DeadGeneration {
+            self.dead_generations.push(EncodedId {
                 entry: key,
                 generation: image.generation,
             });
@@ -351,28 +363,11 @@ impl EncodedImages {
             .map(|clock_us| clock_us + IMAGE_CLOCK_US);
     }
 
-    #[cold]
-    #[inline(never)]
-    fn trim_unseen_copies(&mut self) {
-        for key in self.collect_unseen() {
-            if self.held_bytes <= MAX_ENCODED_BYTES {
-                return;
-            }
-            if !self.entries[&key].is_rodata {
-                self.drop_entry(key);
-            }
-        }
-    }
-
+    // The `count` entries the frame left out that were seen longest ago leave, then the copies outside `.rodata` after
+    // them while the held bytes pass MAX_ENCODED_BYTES
     #[cold]
     #[inline(never)]
     fn drop_oldest_unseen(&mut self, count: usize) {
-        for key in self.collect_unseen().into_iter().take(count) {
-            self.drop_entry(key);
-        }
-    }
-
-    fn collect_unseen(&self) -> Vec<[u32; 2]> {
         let frame = self.frame;
         let mut unseen: Vec<[u32; 2]> = (self.entries.iter())
             .filter(|(_, image)| image.frame != frame)
@@ -380,43 +375,47 @@ impl EncodedImages {
             .collect();
         let seen = |key: &[u32; 2]| self.entries[key].frame;
         unseen.sort_unstable_by(|a, b| seen(a).cmp(&seen(b)).then(a.cmp(b)));
-        unseen
+        for (rank, key) in unseen.into_iter().enumerate() {
+            if rank < count {
+                self.drop_entry(key);
+            } else if self.held_bytes <= MAX_ENCODED_BYTES {
+                return;
+            } else if !self.entries[&key].is_rodata {
+                self.drop_entry(key);
+            }
+        }
     }
 }
 
-/// A picture of a frame Pass 0 read from encoded bytes, with the size its header gives, the entry and the generation of
-/// those bytes in `EncodedImages`, and the first element of the frame that holds them, which the decode margin reads.
+/// The bytes of the entry `[offset, len]` of `EncodedImages` while they hold `generation`. A generation outside `.rodata`
+/// whose bytes changed or left does not come back, and every generation of `.rodata` is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EncodedId {
+    pub entry: [u32; 2],
+    pub generation: u64,
+}
+
+/// A picture of a frame Pass 0 read from encoded bytes, with the size its header gives and the bytes it shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EncodedPicture {
     pub(crate) size_word: u32,
-    pub(crate) entry: [u32; 2],
-    pub(crate) generation: u32,
-    pub(crate) element: u32,
+    pub(crate) id: EncodedId,
 }
 
 pub(crate) struct EncodedSource {
     pub(crate) header: ImageHeader,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: Arc<Vec<u8>>,
 }
 
 pub(crate) struct DecodedEntry {
-    pub(crate) entry: [u32; 2],
-    pub(crate) generation: u32,
+    pub(crate) id: EncodedId,
     pub(crate) levels: DecodedLevels,
-}
-
-/// The generation of an entry outside `.rodata` whose bytes changed or left, which never comes back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct DeadGeneration {
-    pub(crate) entry: [u32; 2],
-    pub(crate) generation: u32,
 }
 
 /// The pixels of a picture from one level of its mip chain down to 1 by 1, each level a run of whole rows of
 /// premultiplied RGBA right after the level above it.
 pub(crate) struct DecodedLevels {
     pub(crate) size: [u16; 2],
-    pub(crate) levels: u8,
     pub(crate) bytes: Vec<u8>,
     /// Takes the bytes of the levels off the count of the decode threads when the levels drop.
     pub(crate) budget_guard: Option<Box<dyn Send>>,
@@ -424,7 +423,7 @@ pub(crate) struct DecodedLevels {
 
 impl PartialEq for DecodedLevels {
     fn eq(&self, other: &Self) -> bool {
-        (self.size, self.levels, &self.bytes) == (other.size, other.levels, &other.bytes)
+        (self.size, &self.bytes) == (other.size, &other.bytes)
     }
 }
 
@@ -434,7 +433,6 @@ impl fmt::Debug for DecodedLevels {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         (f.debug_struct("DecodedLevels"))
             .field("size", &self.size)
-            .field("levels", &self.levels)
             .field("bytes", &self.bytes)
             .finish_non_exhaustive()
     }
@@ -450,14 +448,15 @@ pub(crate) enum ImageFormat {
     WebP,
 }
 
+#[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ImageHeader {
-    size: [u16; 2],
-    orientation: u16,
-    format: ImageFormat,
-    has_alpha: bool,
+    size          : [u16; 2],
+    orientation   : u16,
+    format        : ImageFormat,
+    has_alpha     : bool,
     /// The bytes the decoder holds beside the pixels it writes into the buffer of the decode.
-    decoder_bytes: u32,
+    decoder_bytes : u32,
 }
 
 impl ImageHeader {
@@ -529,9 +528,7 @@ impl fmt::Display for BrokenImage {
 
 /// Runs `run` over bytes a guest controls. A panic inside it gives `BrokenImage::Panic`, and the panic hook leaves the
 /// process running for it.
-pub(crate) fn guard_decoder_code<T>(
-    run: impl FnOnce() -> Result<T, BrokenImage>,
-) -> Result<T, BrokenImage> {
+fn guard_decoder_code<T>(run: impl FnOnce() -> Result<T, BrokenImage>) -> Result<T, BrokenImage> {
     RUNS_DECODER_CODE.set(true);
     let result = panic::catch_unwind(AssertUnwindSafe(run));
     RUNS_DECODER_CODE.set(false);
@@ -575,8 +572,14 @@ pub(crate) fn decode_levels(
         let size = header.oriented_size();
         let levels = count_levels(size);
         let chain_bytes = calculate_chain_bytes(size, 0);
-        let mut pixels = reserve_bytes(chain_bytes)?;
-        pixels.resize(header.count_pixels() as usize * RGBA_BYTES, 0);
+        let level_bytes = header.count_pixels() as usize * RGBA_BYTES;
+        // A picture that turns fills a second buffer with its chain, so the first holds level 0
+        let mut pixels = reserve_bytes(if header.orientation == 1 {
+            chain_bytes
+        } else {
+            level_bytes
+        })?;
+        pixels.resize(level_bytes, 0);
         match header.format {
             ImageFormat::Png => decode_png(bytes, &mut pixels)?,
             ImageFormat::Jpeg | ImageFormat::MultiScanJpeg => decode_jpeg(bytes, &mut pixels)?,
@@ -591,13 +594,12 @@ pub(crate) fn decode_levels(
         for _ in 1..levels {
             append_half_level(&mut chain, level_start, level_size);
             level_start += calculate_level_bytes(level_size);
-            level_size = calculate_half_size(level_size);
+            level_size = calculate_level_size(level_size, 1);
         }
         let level = level.min(levels - 1);
         if level == 0 {
             return Ok(DecodedLevels {
                 size,
-                levels,
                 bytes: chain,
                 budget_guard: None,
             });
@@ -607,7 +609,6 @@ pub(crate) fn decode_levels(
         kept.extend_from_slice(&chain[kept_start..]);
         Ok(DecodedLevels {
             size: calculate_level_size(size, level),
-            levels: levels - level,
             bytes: kept,
             budget_guard: None,
         })
@@ -623,6 +624,15 @@ pub(crate) fn calculate_level_size(size: [u16; 2], level: u8) -> [u16; 2] {
     size.map(|side| (side >> level).max(1))
 }
 
+/// The first level of the chain whose largest level has `size` whose levels down to 1 by 1 take at most `bytes`, or the
+/// level of 1 by 1 when none does.
+pub(crate) fn find_level_within(size: [u16; 2], bytes: u64) -> u8 {
+    let last = count_levels(size) - 1;
+    (0..last)
+        .find(|&level| calculate_chain_bytes(size, level) as u64 <= bytes)
+        .unwrap_or(last)
+}
+
 /// The bytes of the levels of a chain whose largest level has `size`, from `level` down.
 pub(crate) fn calculate_chain_bytes(size: [u16; 2], level: u8) -> usize {
     (level..count_levels(size))
@@ -634,27 +644,24 @@ pub(crate) fn calculate_level_bytes(size: [u16; 2]) -> usize {
     usize::from(size[0]) * usize::from(size[1]) * RGBA_BYTES
 }
 
+#[rustfmt::skip]
 struct EncodedImage {
-    bytes: Vec<u8>,
-    is_rodata: bool,
-    header: Option<ImageHeader>,
-    generation: u32,
-    frame: u64,
-    clock_us: Option<u64>,
-    picture: u32,
+    bytes      : Arc<Vec<u8>>,
+    is_rodata  : bool,
+    header     : Option<ImageHeader>,
+    generation : u64,
+    frame      : u64,
+    clock_us   : Option<u64>,
+    picture    : u32,
 }
 
-fn push_picture(
-    pictures: &mut Vec<EncodedPicture>,
-    entry: [u32; 2],
-    image: &EncodedImage,
-    element: u32,
-) -> u32 {
+fn push_picture(pictures: &mut Vec<EncodedPicture>, entry: [u32; 2], image: &EncodedImage) -> u32 {
     pictures.push(EncodedPicture {
         size_word: image.header.map_or(0, ImageHeader::to_size_word),
-        entry,
-        generation: image.generation,
-        element,
+        id: EncodedId {
+            entry,
+            generation: image.generation,
+        },
     });
     pictures.len() as u32 - 1
 }
@@ -682,8 +689,9 @@ fn parse_png_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
 
 // zune-jpeg 0.5.16-rc3 keeps one `Vec<i16>` of coefficients per component for the whole picture of a multi-scan file,
 // grown by `resize`, which ends the process when memory runs out. An `i16` per coefficient makes the count 2 * Nf bytes
-// per pixel for Nf components. etemesi254/zune-image#506 turns the coefficients into `i32`, so the factor is read again
-// at the version that carries it. The count leaves once the crate holds those bytes under a limit the Host sets
+// per pixel for Nf components, over whole MCUs of 32 pixels in width and of 32 or 24 in height, for factors of 4 and 3.
+// etemesi254/zune-image#506 turns the coefficients into `i32`, so the factor is read again at the version that carries
+// it. The count leaves once the crate holds those bytes under a limit the Host sets
 fn parse_jpeg_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), build_jpeg_options());
     decoder.decode_headers().map_err(to_bad_header)?;
@@ -692,7 +700,10 @@ fn parse_jpeg_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
     let is_multi_scan = is_multi_scan_jpeg(bytes);
     let decoder_bytes = if is_multi_scan {
         let components = decoder.info().map_or(0, |info| info.components);
-        2 * u64::from(components) * u64::from(width) * u64::from(height)
+        let mcu_w = width.next_multiple_of(JPEG_MAX_MCU_SIDE);
+        let mcu_h = (height.next_multiple_of(JPEG_MAX_MCU_SIDE))
+            .max(height.next_multiple_of(JPEG_FACTOR_3_MCU_SIDE));
+        2 * u64::from(components) * u64::from(mcu_w) * u64::from(mcu_h)
     } else {
         0
     };
@@ -1019,7 +1030,7 @@ fn premultiply(pixels: &mut [u8]) {
 // the loop the compiler vectorizes
 fn append_half_level(chain: &mut Vec<u8>, start: usize, size: [u16; 2]) {
     let [width, height] = size.map(usize::from);
-    let half = calculate_half_size(size);
+    let half = calculate_level_size(size, 1);
     let [half_w, half_h] = half.map(usize::from);
     let half_start = chain.len();
     chain.resize(half_start + calculate_level_bytes(half), 0);
@@ -1083,10 +1094,6 @@ fn find_taps(side: usize, index: usize, half_side: usize) -> (usize, &'static [u
     } else {
         (2 * index, &[1, 1], 1)
     }
-}
-
-fn calculate_half_size(size: [u16; 2]) -> [u16; 2] {
-    calculate_level_size(size, 1)
 }
 
 fn reserve_bytes(len: usize) -> Result<Vec<u8>, BrokenImage> {

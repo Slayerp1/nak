@@ -21,10 +21,11 @@ use crate::glyphs::GLYPH_PAGES_BYTES;
 use crate::os::startup::StartupTimer;
 use crate::view::calculate_elapsed_us;
 pub use gpu_images::{
-    DecodedImage, FoundImage, ImageKey, ImageSource, ImageTable, MAX_KEPT_BYTES,
-    NEW_IMAGES_PER_FRAME, STRIP_BYTES_PER_FRAME,
+    DecodedImage, FoundImage, ImageKey, ImageNeed, ImageSource, ImageTable, MAX_DRAWN_BYTES,
+    MAX_KEPT_BYTES, NEW_IMAGES_PER_FRAME,
 };
 use gpu_images::{ImageStore, open_staging_slot};
+pub(crate) use gpu_images::{MAX_STALLED_FRAMES, StagedStrips};
 use nak_abi::GpuPrimitive;
 use nak_ui::Theme;
 #[cfg(test)]
@@ -52,7 +53,7 @@ const SURFACE_EXTENSIONS: [&CStr; 3] = [
     khr::xlib_surface::NAME,
 ];
 const PUSH_CONSTANT_BYTES: u32 = size_of::<PushConstants>() as u32;
-const FRAMES_IN_FLIGHT: usize = 2;
+pub(crate) const FRAMES_IN_FLIGHT: usize = 2;
 /// The longest wait for the GPU before a frame, after which the window counts as stalled.
 pub const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 const GPU_WAIT_TIMEOUT_NS: u64 = GPU_WAIT_TIMEOUT.as_nanos() as u64;
@@ -194,7 +195,7 @@ pub struct VulkanBase {
     command_buffers     : [vk::CommandBuffer; FRAMES_IN_FLIGHT],
     timeline            : vk::Semaphore,
     next_submit         : u64,
-    has_new_room        : bool,
+    has_frame_request   : bool,
     acquire_semaphores  : [vk::Semaphore; FRAMES_IN_FLIGHT],
     timestamps          : Option<vk::QueryPool>,
     timestamp_period_ns : f32,
@@ -406,7 +407,7 @@ impl VulkanBase {
             command_buffers,
             timeline,
             next_submit: 1,
-            has_new_room: false,
+            has_frame_request: false,
             acquire_semaphores,
             timestamps,
             timestamp_period_ns: gpu.timestamp_period,
@@ -481,14 +482,22 @@ impl VulkanBase {
         slot: usize,
         primitive_count: usize,
     ) -> Result<(), RendererError> {
+        if !self.images.table.has_uploads() {
+            return Ok(());
+        }
         let primitives = open_ring_slot(&mut self.ring, slot);
         let primitives = &mut primitives[..primitive_count.min(RING_SLOT_PRIMITIVES)];
-        let has_new_room = (self.images).create_images(&self.device, self.timeline, primitives)?;
-        self.has_new_room |= has_new_room;
+        let has_frame_request =
+            (self.images).create_images(&self.device, self.timeline, primitives)?;
+        self.has_frame_request |= has_frame_request;
         Ok(())
     }
 
-    fn destroy_retired_images(&mut self) -> Result<(), RendererError> {
+    fn destroy_retired_resources(&mut self) -> Result<(), RendererError> {
+        if !self.images.has_retired_resources() {
+            return Ok(());
+        }
+        // @SAFETY The timeline belongs to this device
         let completed = unsafe { self.device.get_semaphore_counter_value(self.timeline) }
             .map_err(fail_in("vkGetSemaphoreCounterValue"))?;
         self.images.destroy_retired(&self.device, completed);
@@ -727,14 +736,15 @@ impl Renderer {
         self.base.images.table.find_wake()
     }
 
-    /// Frees the images due at `now` without a frame, and returns whether a picture that waited for room can get it now,
-    /// which the next frame asks for.
-    pub fn free_due_images(&mut self, now: Instant) -> Result<bool, RendererError> {
+    /// Frees the images due at `now` without a frame and shrinks a staging slot at the end of its quiet time, and returns
+    /// whether a picture that waited for room can get it now, which the next frame asks for.
+    pub fn free_due_resources(&mut self, now: Instant) -> Result<bool, RendererError> {
         let base = &mut self.base;
         // @SAFETY The timeline belongs to this device
         let completed = unsafe { base.device.get_semaphore_counter_value(base.timeline) }
             .map_err(fail_in("vkGetSemaphoreCounterValue"))?;
-        Ok(base.images.free_due_images(&base.device, completed, now))
+        let last_submit = base.next_submit - 1;
+        (base.images).free_due_resources(&base.device, completed, last_submit, now)
     }
 
     /// Starts the clock of every decoded image while the window does not draw a frame.
@@ -742,9 +752,10 @@ impl Renderer {
         self.base.images.table.hide_images(now);
     }
 
-    /// Whether an image left inside the last frame while a picture waited for room, which the next frame asks for.
-    pub fn take_new_room(&mut self) -> bool {
-        mem::take(&mut self.base.has_new_room)
+    /// Whether the last frame asks for the next one, after a slot freed for a picture that waited for room or an image was
+    /// refused its memory.
+    pub fn take_frame_request(&mut self) -> bool {
+        mem::take(&mut self.base.has_frame_request)
     }
 
     // @INVARIANT Every wait for the GPU of a frame ends after `wait_ns`, so a GPU that waits for an image the compositor
@@ -771,16 +782,12 @@ impl Renderer {
             return Ok(FrameStart::TimedOut);
         }
         self.read_gpu_time(slot)?;
-        self.base.destroy_retired_images()?;
-        if let Some(slot_bytes) = self.base.images.calculate_staging_growth()
-            && self.wait_for_frame(self.base.next_submit.saturating_sub(1), wait_ns)?
-        {
-            // @SAFETY The wait above passed the last submit, so no command buffer reads the staging buffer it replaces
-            unsafe {
-                self.base
-                    .images
-                    .grow_staging(&self.base.device, slot_bytes)?
-            };
+        self.base.destroy_retired_resources()?;
+        let now = Instant::now();
+        if let Some(slot_bytes) = self.base.images.plan_staging_slot(now) {
+            let base = &mut self.base;
+            let last_submit = base.next_submit - 1;
+            (base.images).resize_staging(&base.device, slot_bytes, last_submit, now)?;
         }
         let frame_slot = self.base.open_slot(slot, self.extent);
         self.slot_is_open = true;
@@ -796,12 +803,14 @@ impl Renderer {
         let slot = self.calculate_slot();
         let command_buffer = self.base.command_buffers[slot];
         let acquire_semaphore = self.base.acquire_semaphores[slot];
-        let images_started = Instant::now();
+        let images_started = self.base.images.table.has_uploads().then(Instant::now);
         self.base.create_frame_images(slot, primitive_count)?;
         // @SAFETY The timeline wait in begin_frame proves the slot's command buffer and acquire semaphore are free before they are reused
         unsafe {
             let acquire_started = Instant::now();
-            let images_us = calculate_us_between(images_started, acquire_started);
+            let images_us = images_started.map_or(0.0, |started| {
+                calculate_us_between(started, acquire_started)
+            });
             let acquired = self.swapchain_loader.acquire_next_image(
                 self.swapchain,
                 wait_ns,

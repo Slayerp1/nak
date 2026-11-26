@@ -17,8 +17,9 @@ use super::jit::NativeCode;
 use super::{GuestFault, MmuSandbox, VerifiedNak, verify_nak};
 use crate::layout::TEXT_INPUT_LEAF;
 use nak_abi::{
-    ABI_VERSION, FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOVER_WAKE, FrameContext, LEAF_KIND_MASK,
-    NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN, SIGNED_HEADER_SIZE, SectionLayout, UiElement,
+    ABI_VERSION, FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
+    FrameContext, LEAF_KIND_MASK, NAK_MAGIC, NakHeader, OS_PAGE_SIZE, SIG_DOMAIN,
+    SIGNED_HEADER_SIZE, SectionLayout, UiElement,
 };
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
@@ -271,7 +272,7 @@ pub(crate) fn build_picture_frame_image(
     data_picture: &[u8],
     rodata_picture: &[u8],
 ) -> Vec<u8> {
-    assemble_picture_frame_image(elements, data_picture, rodata_picture, false)
+    assemble_picture_frame_image(elements, data_picture, rodata_picture, false, 0)
 }
 
 /// The guest of `build_picture_frame_image` that leaves its last element out of every second frame, from its second frame
@@ -280,7 +281,21 @@ pub(crate) fn build_blinking_picture_frame_image(
     elements: &[UiElement],
     data_picture: &[u8],
 ) -> Vec<u8> {
-    assemble_picture_frame_image(elements, data_picture, &[], true)
+    assemble_picture_frame_image(elements, data_picture, &[], true, 0)
+}
+
+/// The guest of `build_picture_frame_image` that asks for the next frame in every frame, as an animation does.
+pub(crate) fn build_redrawing_picture_frame_image(
+    elements: &[UiElement],
+    data_picture: &[u8],
+) -> Vec<u8> {
+    assemble_picture_frame_image(
+        elements,
+        data_picture,
+        &[],
+        false,
+        FRAME_OUTPUT_REQUEST_REDRAW,
+    )
 }
 
 /// The guest of `build_static_frame_image` that also writes `wake_at_us` in every frame.
@@ -530,6 +545,7 @@ fn assemble_picture_frame_image(
     data_picture: &[u8],
     rodata_picture: &[u8],
     blinks: bool,
+    output_flags: u32,
 ) -> Vec<u8> {
     let words = size_of_val(elements) / 4;
     assert!(
@@ -537,6 +553,8 @@ fn assemble_picture_frame_image(
         "one SW holds a 12-bit signed offset"
     );
     let element_count = offset_of!(FrameContext, element_count) as i32;
+    let flags_at = offset_of!(FrameContext, output_flags) as i32;
+    let [load_flags, add_flags] = li(T1, output_flags);
     let toggle_at = (size_of_val(elements) + data_picture.len()).next_multiple_of(4);
     assert!(toggle_at < 2048, "one LW holds a 12-bit signed offset");
     let count: Vec<u32> = if blinks {
@@ -559,6 +577,7 @@ fn assemble_picture_frame_image(
             .into_iter()
             .chain(copy)
             .chain(count.iter().copied())
+            .chain([load_flags, add_flags, s(SW, A0, T1, flags_at)])
             .chain([s(SW, A0, T2, element_count), ret()])
             .collect::<Vec<u32>>()
     };

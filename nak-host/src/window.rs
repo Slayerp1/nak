@@ -265,7 +265,7 @@ impl ApplicationHandler for App {
         let pacer_wake = self.pacer.find_wake_time();
         let resize_wake = self.step_resize_run(event_loop, now);
         let title_wake = self.update_title(now);
-        let image_wake = self.free_due_images(event_loop, now);
+        let resource_wake = self.free_due_resources(event_loop, now);
         self.update_pointer_lock();
         self.update_ime();
         let deadline = self
@@ -276,7 +276,7 @@ impl ApplicationHandler for App {
             .chain(title_wake)
             .chain(stall_wake)
             .chain(pacer_wake)
-            .chain(image_wake)
+            .chain(resource_wake)
             .min();
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -459,7 +459,7 @@ impl App {
             self.set_window_state(self.is_minimized, true);
             return Ok(());
         }
-        let has_new_room = renderer.take_new_room();
+        let has_frame_request = renderer.take_frame_request();
         let input_to_present_us = input.map_or(0.0, |input| calculate_elapsed_us(input.arrived));
         let record_submit_us = renderer.get_record_submit_us();
         let wait_us = renderer.get_wait_us() + hold_us;
@@ -510,7 +510,7 @@ impl App {
             input_to_present_us,
             frame_started,
         );
-        if needs_timings_frame || has_new_room {
+        if needs_timings_frame || has_frame_request {
             self.request_redraw();
         }
         Ok(())
@@ -777,14 +777,18 @@ impl App {
         }
     }
 
-    // A frame frees the images too, so the wake matters while the window does not draw
-    fn free_due_images(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> Option<Instant> {
+    // A frame frees the images and resizes the staging buffer too, so the wake matters while the window does not draw
+    fn free_due_resources(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        now: Instant,
+    ) -> Option<Instant> {
         let renderer = self.renderer.as_mut()?;
         let wake = renderer.find_image_wake();
         if !wake.is_some_and(|wake| wake <= now) {
             return wake;
         }
-        match renderer.free_due_images(now) {
+        match renderer.free_due_resources(now) {
             Ok(true) => self.request_redraw(),
             Ok(false) => {}
             Err(error) => {

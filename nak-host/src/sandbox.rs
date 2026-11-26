@@ -725,6 +725,10 @@ impl<'a> GuestArena<'a> {
         )
     }
 
+    pub fn rodata_size(&self) -> u32 {
+        self.layout.rodata_size
+    }
+
     /// Whether the `len` bytes at `offset` lie in the sections `append_slice` reads and equal `expected`.
     pub fn is_equal(&self, offset: u32, len: u32, readable_tail: u32, expected: &[u8]) -> bool {
         let src = (expected.len() == len as usize)

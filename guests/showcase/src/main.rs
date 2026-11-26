@@ -174,7 +174,10 @@ const FRAME_RADIUS: u16 = 12;
 const FIT_NOTE: &str =
     "The photo is larger than its box, so scale down equals contain and none shows its centre.";
 const MARK_OPACITY: u8 = 128;
-const VIEWER_HEIGHT: u16 = 420;
+const GALLERY_NARROW_WIDTH: u16 = 900;
+const GALLERY_WIDE_WIDTH: u16 = 1600;
+const VIEWER_NARROW_HEIGHT: u16 = 420;
+const VIEWER_WIDE_HEIGHT: u16 = 720;
 const PHOTO_LABEL_WIDTH: u16 = 180;
 const THUMBNAIL_SIZE: [u16; 2] = [200, 150];
 const PHOTO_RADIUS: u16 = 8;
@@ -729,6 +732,7 @@ fn write_picture(ui: &mut Ui) {
 fn write_gallery(ui: &mut Ui, app: &App) {
     let theme = ui.theme;
     let panel = ui.style_panel().col().expand_w().pad(12).gap(12);
+    let panel = panel.cq_track(GALLERY_NARROW_WIDTH, GALLERY_WIDE_WIDTH);
     ui.container(panel, |ui| {
         let title = Style::new().bold();
         let row = Style::new().row().wrap().gap(12);
@@ -741,7 +745,7 @@ fn write_gallery(ui: &mut Ui, app: &App) {
             let on_primary = square.bg(theme.primary).id(mark_id(1));
             write_captioned(ui, "bg primary", |ui| ui.image_bytes(on_primary, NAK_MARK));
             let faded = square.opacity(MARK_OPACITY).id(mark_id(2));
-            write_captioned(ui, "opacity 128 on surface active", |ui| {
+            write_captioned(ui, "opacity 128 on active", |ui| {
                 let backdrop = Style::new().col().bg(theme.surface_active);
                 ui.container(backdrop, |ui| ui.image_bytes(faded, NAK_MARK));
             });
@@ -791,17 +795,21 @@ fn write_gallery(ui: &mut Ui, app: &App) {
                 });
             }
             let framed = square
+                .bg(theme.bg)
                 .shadow(FRAME_SHADOW)
                 .border(theme.primary, FRAME_BORDER);
             let framed = framed.radius(FRAME_RADIUS).fit_cover().id(FRAMED);
             let photo = PHOTOS[FRAMED_PHOTO].bytes;
-            write_captioned(ui, "shadow, border and radius", |ui| {
+            write_captioned(ui, "shadow, border, radius", |ui| {
                 ui.image_bytes(framed, photo)
             });
         });
         ui.text(title, "Viewer");
         let selected = &PHOTOS[app.photo as usize];
-        let viewer = Style::new().expand_w().h(VIEWER_HEIGHT).bg(theme.bg);
+        let viewer = Style::new().expand_w().bg(theme.bg);
+        let viewer = viewer
+            .cq_h(VIEWER_NARROW_HEIGHT, VIEWER_WIDE_HEIGHT)
+            .cq_linear();
         let viewer = viewer
             .border(theme.border, 1)
             .radius(PHOTO_RADIUS)
@@ -825,7 +833,7 @@ fn write_gallery(ui: &mut Ui, app: &App) {
         ui.container(row, |ui| {
             let [w, h] = THUMBNAIL_SIZE;
             let thumbnail = Style::new().w(w).h(h).fit_cover().radius(PHOTO_RADIUS);
-            let thumbnail = thumbnail.cursor(Cursor::Pointer);
+            let thumbnail = thumbnail.cursor(Cursor::Pointer).bg(theme.bg);
             for (index, photo) in (0..).zip(&PHOTOS) {
                 let thumbnail = thumbnail.id(item_id(THUMBNAIL_ID_NAME, index));
                 let thumbnail = if index == app.photo {

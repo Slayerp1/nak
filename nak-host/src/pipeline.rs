@@ -165,10 +165,9 @@ const PICTURE: GpuPrimitive = GpuPrimitive {
 };
 const PICTURE_KEY: ImageKey = ImageKey {
     view_serial: 0,
-    offset: 0,
     width: 2,
     height: 2,
-    source: ImageSource::Raw,
+    source: ImageSource::Raw { offset: 0 },
 };
 const PICTURE_TEXELS: [[u8; 4]; 4] = [
     [0xF3, 0x8B, 0xA8, 0xFF],
@@ -181,10 +180,9 @@ const LARGE_PICTURE_SIDE: u16 = 600;
 const LARGE_PICTURE_TEXEL: [u8; 4] = [0x89, 0xB4, 0xFA, 0xFF];
 const LARGE_PICTURE_KEY: ImageKey = ImageKey {
     view_serial: 0,
-    offset: 0,
     width: LARGE_PICTURE_SIDE,
     height: LARGE_PICTURE_SIDE,
-    source: ImageSource::Raw,
+    source: ImageSource::Raw { offset: 0 },
 };
 const LARGE_PICTURE: GpuPrimitive = GpuPrimitive {
     pos: [100.0, 100.0],
@@ -285,7 +283,7 @@ const RGB_BYTES: usize = 3;
 const DASHBOARD_INSTRUCTION_CEILING: u32 = 4_197_000;
 const VIRTUAL_GRID_INSTRUCTION_CEILING: u32 = 14_200;
 const VIRTUAL_MASONRY_INSTRUCTION_CEILING: u32 = 95_500;
-const SHOWCASE_INSTRUCTION_CEILING: u32 = 149_700;
+const SHOWCASE_INSTRUCTION_CEILING: u32 = 152_000;
 const HELPERS_OVERHEAD_PERCENT: u64 = 5;
 const OPAQUE_SIDE: [u16; 2] = [1024, 768];
 const BLOCK_PICTURE_SIDE: [u16; 2] = [800, 600];
@@ -338,14 +336,15 @@ fn finish_gpu_test(base: VulkanBase, requires_gpu: bool) {
 }
 
 // Frames of opaque PNG pictures in .rodata, drawn at their own size through the decodes, the placement and the strips
+#[rustfmt::skip]
 struct GpuPictureFrames {
-    arena: TestArena,
-    files: Vec<Vec<u8>>,
-    starts: Vec<u32>,
-    images: EncodedImages,
-    solver: LayoutSolver,
-    image_decodes: ImageDecodes,
-    primitives: Vec<GpuPrimitive>,
+    arena         : TestArena,
+    files         : Vec<Vec<u8>>,
+    starts        : Vec<u32>,
+    images        : EncodedImages,
+    solver        : LayoutSolver,
+    image_decodes : ImageDecodes,
+    primitives    : Vec<GpuPrimitive>,
 }
 
 impl GpuPictureFrames {
@@ -388,7 +387,7 @@ impl GpuPictureFrames {
             .capture_with_images(&mut self.solver, elements, 0, &mut self.images)
             .unwrap();
         for decoded in self.images.take_inline_levels() {
-            (self.image_decodes).keep_levels(decoded.entry, decoded.generation, decoded.levels);
+            (self.image_decodes).keep_levels(decoded.id, decoded.levels);
         }
         let mut has_deferred = false;
         (base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
@@ -407,10 +406,10 @@ impl GpuPictureFrames {
             decodes.place(&self.solver, 0, &mut *slot.images, &mut self.primitives);
             for request in decodes.take_requests() {
                 let arena = self.arena.view();
-                let source = (self.images).find_source(&arena, request.entry, request.generation);
+                let source = (self.images).find_source(&arena, request.id);
                 let source = source.expect("the header table holds the bytes of the picture");
                 let levels = decode_levels(&source.bytes, source.header, request.level).unwrap();
-                decodes.keep_levels(request.entry, request.generation, levels);
+                decodes.keep_levels(request.id, levels);
             }
             decodes.place(&self.solver, 0, &mut *slot.images, &mut self.primitives);
             decodes.stage(
@@ -3234,10 +3233,9 @@ fn pipeline_c_each_picture_lights_the_pixels_of_its_fit_over_its_background() {
             solver.place_images(&mut primitives, |offset, [width, height], pixels| {
                 let key = ImageKey {
                     view_serial: 0,
-                    offset,
                     width,
                     height,
-                    source: ImageSource::Raw,
+                    source: ImageSource::Raw { offset },
                 };
                 let is_deferred = offset == deferred_pixel;
                 (!is_deferred).then(|| slot.images.place(slot.staging, key, 1, pixels))?
@@ -3393,10 +3391,10 @@ fn pipeline_c_each_encoded_format_draws_its_decoded_pixels_and_a_smaller_draw_sa
             image_decodes.place(&solver, 0, &mut *slot.images, &mut primitives);
             for request in image_decodes.take_requests() {
                 let arena = arena.view();
-                let source = images.find_source(&arena, request.entry, request.generation);
+                let source = images.find_source(&arena, request.id);
                 let source = source.expect("the header table holds the bytes of the picture");
                 let levels = decode_levels(&source.bytes, source.header, request.level).unwrap();
-                image_decodes.keep_levels(request.entry, request.generation, levels);
+                image_decodes.keep_levels(request.id, levels);
             }
             image_decodes.place(&solver, 0, &mut *slot.images, &mut primitives);
             image_decodes.stage(&solver, slot.images, slot.staging, &mut primitives);
@@ -3498,11 +3496,11 @@ fn pipeline_c_an_image_without_memory_frees_the_cached_images_and_after_a_second
                 image_decodes.place(&solver, 0, &mut *slot.images, &mut primitives);
                 for request in image_decodes.take_requests() {
                     let arena = arena.view();
-                    let source = images.find_source(&arena, request.entry, request.generation);
+                    let source = images.find_source(&arena, request.id);
                     let source = source.expect("the header table holds the bytes of the picture");
                     let levels =
                         decode_levels(&source.bytes, source.header, request.level).unwrap();
-                    image_decodes.keep_levels(request.entry, request.generation, levels);
+                    image_decodes.keep_levels(request.id, levels);
                     decodes += 1;
                 }
                 image_decodes.place(&solver, 0, &mut *slot.images, &mut primitives);
@@ -3559,7 +3557,7 @@ fn pipeline_c_a_raw_picture_without_memory_gives_a_submitted_frame_with_its_box_
     for frame in 0..4 {
         base.fail_image_allocations(2);
         let key = ImageKey {
-            offset: frame * 64,
+            source: ImageSource::Raw { offset: frame * 64 },
             ..PICTURE_KEY
         };
         (base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
@@ -3633,7 +3631,8 @@ fn pipeline_c_a_failed_block_allocation_asks_again_for_the_smallest_block_that_h
 }
 
 // Catches room that frees inside the creation of the images of a frame and does not ask for a frame, so the picture that drew
-// its box earlier in that frame stays a box on a still page.
+// its box earlier in that frame stays a box on a still page, and a refusal that does not ask for the frame in which a smaller
+// complete image of its picture draws in place of the box.
 #[test]
 fn pipeline_c_an_image_that_leaves_while_a_picture_waits_for_room_asks_for_a_frame() {
     let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
@@ -3643,16 +3642,16 @@ fn pipeline_c_an_image_that_leaves_while_a_picture_waits_for_room_asks_for_a_fra
     let mut frames = GpuPictureFrames::new(&[ENCODED_SIZE; 4]);
     let [kept, cached, refused, created] = [0, 1, 2, 3].map(|index| frames.build_picture(index));
     frames.settle(&mut base, &build_column(&[kept, cached]));
-    base.take_new_room();
+    base.take_frame_request();
     base.fail_image_allocations(2);
     frames.draw(&mut base, &build_column(&[kept, refused]));
     assert_eq!(
-        (base.count_waiting_keys(), base.take_new_room()),
-        (1, false)
+        (base.count_waiting_keys(), base.take_frame_request()),
+        (1, true)
     );
     base.fail_image_allocations(1);
     frames.draw(&mut base, &build_column(&[refused, created]));
-    assert!(base.take_new_room());
+    assert!(base.take_frame_request());
     finish_gpu_test(base, requires_gpu);
 }
 
@@ -3717,10 +3716,10 @@ fn pipeline_c_the_memory_blocks_of_the_images_that_left_go_back_to_the_driver_pa
             image_decodes.place(&solver, 0, &mut *slot.images, &mut primitives);
             for request in image_decodes.take_requests() {
                 let arena = arena.view();
-                let source = images.find_source(&arena, request.entry, request.generation);
+                let source = images.find_source(&arena, request.id);
                 let source = source.expect("the header table holds the bytes of the picture");
                 let levels = decode_levels(&source.bytes, source.header, request.level).unwrap();
-                image_decodes.keep_levels(request.entry, request.generation, levels);
+                image_decodes.keep_levels(request.id, levels);
             }
             image_decodes.place(&solver, 0, &mut *slot.images, &mut primitives);
             image_decodes.stage(&solver, slot.images, slot.staging, &mut primitives);

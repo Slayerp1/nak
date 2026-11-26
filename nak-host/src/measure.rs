@@ -769,10 +769,9 @@ fn draw_one_pixel_pictures(base: &mut VulkanBase, view_serial: u64, content: u64
         for index in 0..NEW_IMAGES_PER_FRAME {
             let key = ImageKey {
                 view_serial,
-                offset: index * 4,
                 width: 1,
                 height: 1,
-                source: ImageSource::Raw,
+                source: ImageSource::Raw { offset: index * 4 },
             };
             let image_slot = slot
                 .images

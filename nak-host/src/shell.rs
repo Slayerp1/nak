@@ -596,6 +596,7 @@ impl Shell {
         let mut view_dropped = 0;
         let view_count = self.get_tab().views.len();
         let active_view = self.get_tab().active_view;
+        slot.images.set_shown_views(view_count);
         self.devtools.timings.solve_us = 0.0;
         self.devtools.timings.views_solve_us = 0.0;
         self.devtools.timings.views = view_count;
@@ -605,9 +606,13 @@ impl Shell {
         self.exchange_worker_jobs();
         let awaits_opening_frames = mem::take(&mut self.awaits_opening_frames);
         let mut awaited = [false; MAX_VIEWS];
+        let mut holds_render = [false; MAX_VIEWS];
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
-            awaited[index] =
-                self.dispatch_view_render(index, view_rect, pointer_view == Some(index), clock_us);
+            let has_pointer = pointer_view == Some(index);
+            let dispatched =
+                self.dispatch_view_render(index, view_rect, has_pointer, clock_us, true);
+            awaited[index] = dispatched.is_awaited;
+            holds_render[index] = dispatched.holds_render;
             // @INVARIANT Only a frame after a handler that sent an opening frame waits for opening frames, so an init past the deadline holds up no frame that other panes or input cause
             if awaits_opening_frames && self.get_view(index).is_opening() {
                 awaited[index] = true;
@@ -617,6 +622,7 @@ impl Shell {
         }
         self.wait_for_view_jobs(awaited, true);
         let mut is_view_hot_pressable = false;
+        let mut has_image_work = false;
         let mut view_starts = [0; MAX_VIEWS];
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
             let has_pointer = pointer_view == Some(index);
@@ -626,6 +632,7 @@ impl Shell {
                 view_rect,
                 has_pointer,
                 index == active_view,
+                holds_render[index],
                 slot.images,
                 slot.staging,
                 &mut slot.primitives[view_primitives..view_capacity],
@@ -633,23 +640,42 @@ impl Shell {
             view_primitives += solved.emitted_primitives;
             view_dropped += solved.dropped_primitives;
             is_view_hot_pressable |= solved.is_hot_pressable;
+            has_image_work |= self.get_view(index).has_image_work();
         }
-        // @INVARIANT The pictures in the decode margin come after the pictures every View draws, so the bytes of the drawn
-        // pictures are counted before a margin picture takes room under the limit
-        place_margin_turns(view_count, |index, turn| {
-            self.get_view_mut(index)
-                .place_margin_image(slot.images, turn)
-        });
-        // @INVARIANT The strips of decoded images stage after the raw pictures of every View, so a canvas always uploads in
-        // the frame that draws it, and the strips of the margin come last
-        for (index, &start) in view_starts.iter().enumerate().take(view_count) {
-            let primitives = &mut slot.primitives[start..view_capacity];
-            (self.get_view_mut(index)).stage_decoded_images(slot.images, slot.staging, primitives);
+        if has_image_work {
+            // @INVARIANT The pictures in the decode margin come after the pictures every View draws, so the bytes of the drawn
+            // pictures are counted before a margin picture takes room under the limit
+            place_margin_turns(view_count, active_view, |index, turn| {
+                self.get_view_mut(index)
+                    .place_margin_image(slot.images, turn)
+            });
+            // @INVARIANT The strips of decoded images stage after the raw pictures of every View, so a canvas always uploads in
+            // the frame that draws it, and the strips of the margin come last. The first View to stage turns with the frame, so
+            // one pane cannot take the strip bytes of every frame
+            let first_staged = slot.frame as usize % view_count.max(1);
+            for step in 0..view_count {
+                let index = (first_staged + step) % view_count;
+                let primitives = &mut slot.primitives[view_starts[index]..view_capacity];
+                (self.get_view_mut(index)).stage_decoded_images(
+                    slot.images,
+                    slot.staging,
+                    primitives,
+                );
+            }
+            for step in 0..view_count {
+                let index = (first_staged + step) % view_count;
+                (self.get_view_mut(index)).stage_margin_images(slot.images, slot.staging);
+            }
         }
-        for index in 0..view_count {
-            (self.get_view_mut(index)).stage_margin_images(slot.images, slot.staging);
+        if has_image_work || self.decoders.has_waiting() {
+            self.hand_decode_requests();
         }
-        self.hand_decode_requests();
+        for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
+            if holds_render[index] {
+                let has_pointer = pointer_view == Some(index);
+                self.dispatch_view_render(index, view_rect, has_pointer, clock_us, false);
+            }
+        }
         let views = || self.tabs.iter().flat_map(|tab| &tab.views);
         (slot.images)
             .retire_ended_views(|view_serial| views().any(|view| view.serial() == view_serial));
@@ -1510,8 +1536,7 @@ impl Shell {
     fn deliver_decode(&mut self, reply: DecodeReply) -> bool {
         let DecodeReply {
             view_serial,
-            entry,
-            generation,
+            id,
             decoded,
         } = reply;
         let active = self.active;
@@ -1521,7 +1546,7 @@ impl Shell {
         let Some((tab_index, view)) = found else {
             return false;
         };
-        view.accept_decode(entry, generation, decoded) && tab_index == active && !view.is_hidden()
+        view.accept_decode(id, decoded) && tab_index == active && !view.is_hidden()
     }
 
     fn hand_decode_requests(&mut self) {
@@ -1544,7 +1569,7 @@ impl Shell {
         let count = tab.views.len();
         let drawn = &requests[..count];
         let ordered = order_decode_requests(drawn, &margin_requests[..count], tab.active_view);
-        decoders.hand_requests(ordered, |view_serial, request| {
+        decoders.hand_requests(count, ordered, |view_serial, request| {
             let view = tab.views.iter().find(|view| view.serial() == view_serial)?;
             view.find_decode_source(request)
         });
@@ -1726,7 +1751,8 @@ impl Shell {
         view_rect: ClipRect,
         has_pointer: bool,
         clock_us: u64,
-    ) -> bool {
+        may_hold_render: bool,
+    ) -> ViewDispatch {
         let hover_ids = self.find_view_hover_ids(index, has_pointer);
         if let Some(job) = self.get_view_mut(index).take_returned_job() {
             self.adopt_view_job(index, job);
@@ -1738,28 +1764,45 @@ impl Shell {
             || view.is_hidden()
             || (self.find_view_capture(index).is_some() && !view.wants_capture())
         {
-            return false;
+            return ViewDispatch::default();
         }
-        let clicked_id = self.get_view_mut(index).input.pending_click.take();
         let capture = self.find_view_capture(index);
         let input_flags = capture.map_or(0, |_| FRAME_INPUT_HAS_CAPTURE);
         let view = self.get_view(index);
         // @PERF A View whose last job ran past the deadline sends its next one before its frame is solved, so its render runs beside the solve, the present and the pacing wait
-        let redraws = (view.is_redraw_due(clock_us) || self.has_unsent_input(index))
+        let wants_redraw = (view.is_redraw_due(clock_us) || self.has_unsent_input(index))
             && (!view.has_unsolved_frame() || view.renders_past_deadline());
         // @PERF A change of the hover renders only a guest whose last frame read a hover, and every other guest keeps its frame while the Host paints the declared states
         let input_changed = (view.wants_hover_wake() && hover_ids != view.input.hover_ids)
             || input_flags != view.input.input_flags
             || view.has_unsent_events();
-        if (clicked_id.is_some() || input_changed || redraws) && view.is_running() {
+        let wants_render = (view.input.pending_click.is_some() || input_changed || wants_redraw)
+            && view.is_running();
+        // @INVARIANT A View past the deadline whose last placement asked for decodes sends every render, the redraw, the
+        // click and the input, after the decodes of the frame are handed, while its instance is still with it
+        if may_hold_render
+            && wants_render
+            && view.renders_past_deadline()
+            && view.has_decode_requests()
+        {
+            return ViewDispatch {
+                is_awaited: false,
+                holds_render: true,
+            };
+        }
+        let clicked_id = self.get_view_mut(index).input.pending_click.take();
+        if wants_render {
             let input = &mut self.get_view_mut(index).input;
             input.hover_ids = hover_ids;
             input.input_flags = input_flags;
             let clicked_id = clicked_id.unwrap_or(0);
             let context = self.build_frame_context(index, view_rect, has_pointer, clicked_id);
-            return self.send_awaited_view_render(index, context);
+            return ViewDispatch {
+                is_awaited: self.send_awaited_view_render(index, context),
+                holds_render: false,
+            };
         }
-        false
+        ViewDispatch::default()
     }
 
     fn update_view(
@@ -1768,6 +1811,7 @@ impl Shell {
         view_rect: ClipRect,
         has_pointer: bool,
         is_active: bool,
+        holds_render: bool,
         images: &mut ImageTable,
         staging: &mut [u8],
         primitives: &mut [GpuPrimitive],
@@ -1777,7 +1821,7 @@ impl Shell {
         let mut solve_us = calculate_elapsed_us(solve_started);
         let is_on_bar = self.get_view(index).input.scrolls.active_bar.is_some();
         let hovers_page = (has_pointer || self.can_hover_bar(index)) && !is_on_bar;
-        if let Some(hover_ids) = self.find_unsent_view_hover(index, hovers_page) {
+        if !holds_render && let Some(hover_ids) = self.find_unsent_view_hover(index, hovers_page) {
             self.get_view_mut(index).input.hover_ids = hover_ids;
             let context = self.build_frame_context(index, view_rect, has_pointer, 0);
             if self.send_awaited_view_render(index, context) {
@@ -4022,6 +4066,14 @@ struct HeldJob {
     job: RenderJob,
 }
 
+// What the first look of a frame at a View did, whether the frame waits for the job it sent and whether it holds its
+// render until the decodes of the frame are handed
+#[derive(Clone, Copy, Default)]
+struct ViewDispatch {
+    is_awaited: bool,
+    holds_render: bool,
+}
+
 /// The instructions the hidden frames of the guests of one key may run, refilled at a whole budget a minute. A charge can
 /// take it below 0, and the next wake then waits until it is back at 0.
 struct HiddenBudget {
@@ -4070,13 +4122,17 @@ fn find_pointer_button(button: MouseButton) -> Option<(u8, u8)> {
     Some((1 << (number - 1), number))
 }
 
-// The margin pictures of the Views enter one of each View in turn, nearest first inside a View, so the nearest margin
-// picture of every View comes before the far ones of the first
-fn place_margin_turns(view_count: usize, mut place: impl FnMut(usize, usize) -> bool) {
+// The margin pictures of the Views enter one of each View in turn from `first`, nearest first inside a View, so the
+// nearest margin picture of every View comes before the far ones of the first
+fn place_margin_turns(
+    view_count: usize,
+    first: usize,
+    mut place: impl FnMut(usize, usize) -> bool,
+) {
     for turn in 0.. {
         let mut has_placed = false;
-        for index in 0..view_count {
-            has_placed |= place(index, turn);
+        for step in 0..view_count {
+            has_placed |= place((first + step) % view_count, turn);
         }
         if !has_placed {
             return;

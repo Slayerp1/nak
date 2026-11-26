@@ -184,7 +184,8 @@ mod os {
     }
 
     pub fn lower_thread_priority() {
-        // @SAFETY GetCurrentThread returns a pseudo handle of this thread that needs no closing, and SetThreadPriority only changes its scheduling priority
+        // @SAFETY GetCurrentThread returns a pseudo handle of this thread that does not need closing, and SetThreadPriority
+        // only changes its scheduling priority
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     }
 

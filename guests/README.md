@@ -26,7 +26,7 @@ Each learning example is a single short Rust file designed to be read from top t
 - [`animation`](animation/src/main.rs): smooth animation driven by `ui.request_redraw()` and `frame.timestamp_us()`.
 - [`clock`](clock/src/main.rs): live clock that updates its tab title every second with `ui.request_wake_at`, even when hidden.
 - [`keys`](keys/src/main.rs): keyboard and mouse capture (`ui.request_capture()`), held keys, pointer motion, wheel, and typed text.
-- [`showcase`](showcase/src/main.rs): gallery demonstrating every built-in widget, layout mode, and pixel canvas.
+- [`showcase`](showcase/src/main.rs): gallery demonstrating every built-in widget, layout mode, pixel canvas, and PNG, JPEG, and WebP pictures.
 - [`fluid`](fluid/src/main.rs): fluid lengths on panes you resize with drag handles, a sidebar, and nested tracks.
 - [`responsive`](responsive/src/main.rs): one page that adapts with layout modes, fluid lengths and viewport ranges.
 
@@ -326,6 +326,25 @@ let canvas = Style::new().id(CANVAS).watch_size_and_visibility().expand_w().h(64
 ui.pixels(canvas, &app.pixels[..usize::from(w) * usize::from(h)], w, h);
 ```
 
+### Images from PNG, JPEG, or WebP files
+
+Embed image bytes with `include_bytes!` and pass them to `ui.image_bytes` (see the Gallery in [`showcase`](showcase/src/main.rs)). The client reads dimensions and EXIF orientation from the header on the first frame so layout never shifts, then decodes pixels asynchronously on background threads:
+
+```rust
+const LOGO: &[u8] = include_bytes!("../assets/logo.png");
+const PHOTO: &[u8] = include_bytes!("../assets/photo.jpg");
+
+fn render(_frame: &Frame, ui: &mut Ui, _app: &mut App) {
+    // Natural size in logical pixels (or set one of w/h to preserve aspect ratio).
+    ui.image_bytes(Style::new(), LOGO);
+    // Cover a fixed box with rounded corners and a placeholder background while decoding.
+    let thumbnail = Style::new().w(200).h(150).bg(ui.theme.bg).fit_cover().radius(8);
+    ui.image_bytes(thumbnail, PHOTO);
+}
+```
+
+Unreadable or broken files fall back to the element's `bg` without failing the frame (their count shows in DevTools under Network). Animated WebP renders its first frame.
+
 ### Responsive label-and-control row
 
 Keep a label beside its control on wide viewports and stack it on narrow panes with no viewport query:
@@ -371,11 +390,9 @@ During development, press `F12` to open DevTools and inspect your app's live Fra
 - **Region defaults:** Frame Arena defaults to **1 MB** (max 16 MB), heap to **1 MB** (max 64 MB), and stack to **256 KB** (max 4 MB). Elements written past the end of the Frame Arena are dropped silently (check `ui.has_overflowed()` to break early out of large loops).
 - **Instruction budget:** First frame gets **160,000,000** instructions, subsequent frames get **35,000,000**. Exceeding the budget, panicking, or breaking a frame rule stops the app cleanly and displays an error banner in its pane.
 
-### Pixel buffers and math
+### Images, pixel buffers, and math
 
-- **Premultiplied pixels:** Unlike `Style` colors (straight alpha), `ui.pixels` expects premultiplied `[R, G, B, A]` pixels (`[u8; 4]`). Convert a straight color with `to_pixel()`. Custom charts, paths, and gradients are drawn into a pixel buffer and displayed via `ui.pixels`.
-- **Picture size:** A picture takes the size of its pixels in logical pixels. With only `w` or only `h` set, the other side follows the aspect of the pixels, as on an `<img>`.
-- **Picture fit:** In a box of another shape the whole picture shows, scaled to fit, over the `bg` of its style. `fit_cover()`, `fit_fill()`, `fit_scale_down()` and `fit_none()` pick another fit, named as in CSS `object-fit`, and `fit_contain()` brings back the default on a style whose base picked one.
-- **Sampling and opacity:** `pixelated()` draws sharp pixels for pixel art and for a canvas in device pixels. `opacity(u8)` draws the picture, its background, its border and its shadow translucent. Fit, `pixelated` and `opacity` belong to pictures, and on any other element the frame fails.
-- **Picture limits:** The pictures of one frame add up to at most 16 MB of pixels. A pane shows up to 4,096 different pictures at once, and of the new pictures of one frame the first 256 show in that frame and the others in the frames after it. The client uploads a picture to the GPU again only after a `render`.
+- **Image lifetimes and limits:** Buffers passed to `ui.pixels` and `ui.image_bytes` must outlive `render` (`static` / `const`, `App`, or heap, never stack slices). Per pane, raw `ui.pixels` data and non-`const` `ui.image_bytes` buffers are each capped at **16 MB** per frame (exceeding this fails the frame), with up to **4,096** distinct images on screen at once.
+- **Image style modifiers:** `fit_contain()` (default), `fit_cover()`, `fit_fill()`, `fit_scale_down()`, `fit_none()`, `pixelated()`, and `opacity(u8)` apply only to `ui.pixels` and `ui.image_bytes` (using them on any other element fails the frame). Setting only `w` or `h` preserves the image's aspect ratio.
+- **Premultiplied pixels:** Unlike `Style` colors (straight alpha), `ui.pixels` expects premultiplied `[R, G, B, A]` pixels (`[u8; 4]`). Convert straight colors with `to_pixel()`.
 - **No hardware FPU:** `rv32im` runs `f32` and `f64` in software (roughly 45 to 95 instructions per `f32` op, and ~1,350 instructions for `libm::sinf`), so prefer integer arithmetic in hot loops.

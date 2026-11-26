@@ -12,10 +12,12 @@ use crate::glyphs::HostFonts;
 use crate::measure::{measure, measure_timed_batch};
 use crate::pages::{HostPage, build_status_page};
 use crate::pipeline::filter_primitives;
+use crate::renderer::{ImageTable, MAX_KEPT_BYTES};
 use crate::sandbox::test_support::test_header;
 use crate::scale::{CQ_PROGRESS_ONE, ZOOM_STEPS, compose_scale};
 use crate::scroll::{HORIZONTAL, SCROLLBAR_BAND_PX, THUMB_HOT_FILL, THUMB_REST_FILL, VERTICAL};
 use crate::settings::SettingsState;
+use crate::view::image_decodes::ImageDecodes;
 use nak_abi::{
     A11Y_DISABLED, A11Y_MODAL, BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP, CONTAINER_COL,
     CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, EXT_IMAGE_BLOCK_WORDS,
@@ -32,6 +34,7 @@ use nak_ui::{
 const CENTER_MAIN: u32 = ALIGN_CENTER << MAIN_ALIGN_SHIFT;
 const CENTER_CROSS: u32 = ALIGN_CENTER << CROSS_ALIGN_SHIFT;
 const MEASURED_FRAMES: u64 = 100;
+const PAGE_ID: u64 = 9;
 const MEASURED_TEXT_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789";
 const HOST_BUTTON: u64 = id("go");
 const HOST_ROOT_BG: u32 = 0x1E1E_2EFF;
@@ -4862,6 +4865,56 @@ fn the_decode_margin_of_a_carousel_in_a_page_holds_its_next_slide_and_leaves_the
     assert_eq!(solve_margin(&mut arena, &elements, 3), [[1, 0]]);
 }
 
+// Catches a picture the margin reads at the first element that shows it, which leaves out a picture whose first element
+// lies outside every clip while another lies in the margin, and a picture that enters the margin once per element.
+#[test]
+fn the_decode_margin_holds_a_picture_that_several_elements_show_at_the_nearest_of_them() {
+    let mut arena = TestArena::new();
+    let heap = arena.layout.heap_offset;
+    for index in 0..3 {
+        arena.write_bytes(heap + index * 512, PNG);
+    }
+    let shown = |index: u32, parent_idx: u32| UiElement {
+        parent_idx,
+        width: 400,
+        height: 50,
+        ..build_encoded_picture(heap + index * 512, PNG)
+    };
+    let closed = UiElement {
+        parent_idx: 0,
+        layout_flags: CONTAINER_COL,
+        width: 400,
+        height: 50,
+        ..UiElement::default()
+    };
+    let spacer = UiElement {
+        parent_idx: 1,
+        width: 400,
+        height: 400,
+        ..UiElement::default()
+    };
+    let list = UiElement {
+        id: 2,
+        parent_idx: 0,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
+        width: 400,
+        height: 100,
+        ..UiElement::default()
+    };
+    let elements = [
+        build_column_root(),
+        closed,
+        spacer,
+        shown(0, 1),
+        list,
+        shown(1, 4),
+        shown(2, 4),
+        shown(0, 4),
+        shown(0, 4),
+    ];
+    assert_eq!(solve_margin(&mut arena, &elements, 3), [[0, 0]]);
+}
+
 // Catches a list in a shell that clips without scrolling, whose growth the shell cuts back to its box, and a margin that
 // reaches past one height of the list.
 #[test]
@@ -4939,15 +4992,18 @@ fn the_decode_margin_leaves_out_a_container_five_screens_below() {
 }
 
 // Catches a margin pass that walks every ancestor of every picture, which a deep chain of containers turns into a solve
-// that grows with the square of the frame, a clip of a deep chain that loses its rows, and a walk that computes the clip
-// of an ancestor once per picture.
+// that grows with the square of the frame, a clip of a deep chain that loses its rows, a walk that computes the clip of
+// an ancestor once per picture, and a solve after a scroll of the list that keeps the clips of the solve before.
 #[test]
 fn the_decode_margin_of_10000_pictures_under_10000_nested_containers_holds_the_rows_below_the_list()
 {
     let count = 10_000;
-    let mut arena = TestArena::with_rodata_size(PNG.len() as u32 + count);
+    let len = PNG.len() as u32;
+    let mut arena = TestArena::with_rodata_size(count * len);
     let rodata = arena.layout.rodata_offset;
-    arena.write_bytes(rodata, PNG);
+    for index in 0..count {
+        arena.write_bytes(rodata + index * len, PNG);
+    }
     let nested = (1..count).map(|index| UiElement {
         parent_idx: index - 1,
         layout_flags: CONTAINER_COL,
@@ -4966,22 +5022,30 @@ fn the_decode_margin_of_10000_pictures_under_10000_nested_containers_holds_the_r
         parent_idx: count,
         width: 400,
         height: 10,
-        text_len: PNG.len() as u32 + index,
-        ..build_encoded_picture(rodata, PNG)
+        ..build_encoded_picture(rodata + index * len, PNG)
     });
     let elements: Vec<_> = iter::once(build_column_root())
         .chain(nested)
         .chain([list])
         .chain(rows)
         .collect();
-    let solver = solve_in_view(&mut arena, &elements, count as usize);
+    let mut solver = solve_in_view(&mut arena, &elements, count as usize);
     let expected: Vec<_> = (10..20).map(|row| [row, (row - 10) * 10]).collect();
+    assert_eq!(read_margin(&solver), expected);
+    assert_eq!(solver.margin_clip_count, count as usize + 1);
+    solve_in_view_at(&mut solver, &ScrollStates::with_offset(4, VERTICAL, 50));
+    let above = (0..5).map(|row| [row, (4 - row) * 10]);
+    let mut expected: Vec<_> = above
+        .chain((15..25).map(|row| [row, (row - 15) * 10]))
+        .collect();
+    expected.sort_unstable_by_key(|&[row, distance]| (distance, row));
     assert_eq!(read_margin(&solver), expected);
     assert_eq!(solver.margin_clip_count, count as usize + 1);
 }
 
 // Catches a margin pass that computes the clip of every element before the last picture the solve left out, so a page
-// with one picture below the fold pays one step per element of the page in every solve.
+// with one picture below the fold pays one step per element of the page in every solve, and a solve after a scroll of
+// the page that keeps the clips of the solve before, which leaves the picture out of the margin it reached.
 #[test]
 fn the_decode_margin_of_one_picture_below_5000_elements_computes_the_clips_of_its_ancestors() {
     let count = 5_000;
@@ -5006,13 +5070,25 @@ fn the_decode_margin_of_one_picture_below_5000_elements_computes_the_clips_of_it
         height: 50,
         ..build_encoded_picture(heap, PNG)
     };
-    let elements: Vec<_> = iter::once(build_column_root())
+    let mut elements: Vec<_> = iter::once(build_column_root())
         .chain(rows)
         .chain(containers)
         .chain([picture])
         .collect();
-    let solver = solve_in_view(&mut arena, &elements, 1);
+    let page = UiElement {
+        id: PAGE_ID,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
+        ..build_column_root()
+    };
+    elements[0] = page;
+    let mut solver = solve_in_view(&mut arena, &elements, 1);
     assert!(read_margin(&solver).is_empty());
+    assert_eq!(solver.margin_clip_count, 3);
+    solve_in_view_at(
+        &mut solver,
+        &ScrollStates::with_offset(PAGE_ID, VERTICAL, 10 * count as i32 - 400),
+    );
+    assert_eq!(read_margin(&solver), [[0, 100]]);
     assert_eq!(solver.margin_clip_count, 3);
 }
 
@@ -5111,7 +5187,7 @@ fn a_picture_whose_visit_failed_keeps_the_guest_sizing_bit_in_the_first_error() 
 }
 
 // Catches a picture of 0 bytes whose offset is checked, which fails the whole pane for the dangling pointer of an empty
-// slice, and one that counts as broken.
+// slice, one that counts as broken, and one that the solve or the placement takes for a picture to decode or to upload.
 #[test]
 fn a_picture_of_0_bytes_lays_out_at_0_by_0_without_a_check_of_its_offset() {
     let mut arena = TestArena::new();
@@ -5123,6 +5199,28 @@ fn a_picture_of_0_bytes_lays_out_at_0_by_0_without_a_check_of_its_offset() {
         .unwrap();
     assert_eq!(solver.encoded_pictures()[0].size_word, 0);
     assert_eq!(images.broken_count(), 0);
+    let mut primitives = vec![GpuPrimitive::default(); 16];
+    solver.solve(
+        ClipRect::from_viewport(0, 0, 400, 300),
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut primitives,
+    );
+    let rect = solver.get_node_rect(1);
+    assert_eq!([rect.w, rect.h], [0, 0]);
+    assert!(solver.margin_pictures().is_empty());
+    let mut image_decodes = ImageDecodes::default();
+    let mut table = ImageTable::new(64, 4096, MAX_KEPT_BYTES);
+    table.start_frame(1);
+    image_decodes.place(&solver, 1, &mut table, &mut primitives);
+    image_decodes.stage(&solver, &mut table, &mut [0; 64], &mut primitives);
+    assert!(image_decodes.requests().is_empty() && image_decodes.margin_requests().is_empty());
+    assert_eq!(table.count_view_images(1), 0);
 }
 
 // Catches a slice outside the memory of the guest that fails as an overflow of the bytes a View holds, where every other
@@ -5214,40 +5312,67 @@ fn image_bytes_does_not_write_a_record_for_a_plain_style_and_writes_one_for_a_ba
 // below the screen as soon as one picture outside .rodata needs a copy, and copies outside .rodata that pass that limit.
 #[test]
 fn pictures_in_rodata_past_the_bytes_a_view_holds_pass_and_copies_outside_rodata_past_them_fail() {
-    let picture_bytes = 100 << 10;
-    let mut arena = TestArena::with_rodata_size(picture_bytes);
+    let picture_bytes = 13 << 19;
+    let copy_bytes = 7 << 19;
+    let tail = 4 << 20;
+    let mut arena = TestArena::with_rodata_size(2 * picture_bytes);
     let rodata = arena.layout.rodata_offset;
-    let heap = arena.layout.heap_offset;
-    arena.write_bytes(rodata, PNG);
-    arena.write_bytes(heap, PNG);
-    let rodata_frame: Vec<_> = iter::once(build_column_root())
-        .chain((0..200).map(|shorter| UiElement {
-            text_len: picture_bytes - shorter,
-            ..build_encoded_picture(rodata, PNG)
-        }))
-        .chain([build_encoded_picture(heap, PNG)])
+    let start = arena.layout.frame_arena_offset + arena.layout.frame_arena_size - tail;
+    for offset in [rodata, rodata + picture_bytes, start] {
+        arena.write_bytes(offset, PNG);
+    }
+    let in_rodata = (0..2).map(|index| UiElement {
+        text_len: picture_bytes,
+        ..build_encoded_picture(rodata + index * picture_bytes, PNG)
+    });
+    let copies = |count| {
+        (0..count).map(move |shorter| UiElement {
+            text_len: copy_bytes - shorter,
+            ..build_encoded_picture(start, PNG)
+        })
+    };
+    let frame: Vec<_> = iter::once(build_column_root())
+        .chain(in_rodata)
+        .chain(copies(2))
         .collect();
-    assert!(199 * (picture_bytes - 200) as usize > MAX_ENCODED_BYTES);
+    assert!((2 * picture_bytes + 2 * copy_bytes) as usize > MAX_ENCODED_BYTES);
     let mut images = EncodedImages::default();
     let mut solver = LayoutSolver::new();
     arena
-        .capture_with_images(&mut solver, &rodata_frame, 0, &mut images)
+        .capture_with_images(&mut solver, &frame, tail, &mut images)
         .unwrap();
     let sizes = solver
         .encoded_pictures()
         .iter()
         .map(|picture| picture.size_word);
-    assert_eq!(sizes.collect::<Vec<_>>(), [6 | 4 << 16; 201]);
-    let tail = 4 << 20;
-    let start = arena.layout.frame_arena_offset + arena.layout.frame_arena_size - tail;
-    let copies: Vec<_> = iter::once(build_column_root())
-        .chain((0..5).map(|shorter| UiElement {
-            text_len: (7 << 19) - shorter,
-            ..build_encoded_picture(start, PNG)
-        }))
-        .collect();
-    let captured = arena.capture_with_images(&mut solver, &copies, tail, &mut images);
+    assert_eq!(sizes.collect::<Vec<_>>(), [6 | 4 << 16; 4]);
+    let past_the_copies: Vec<_> = iter::once(build_column_root()).chain(copies(5)).collect();
+    let captured = arena.capture_with_images(&mut solver, &past_the_copies, tail, &mut images);
     assert_eq!(captured, Err(LayoutError::EncodedImageOverflow));
+}
+
+// Catches new .rodata entries of one frame that copy past the bytes of .rodata, which keys that cut one file many ways
+// spend on copies and header reads of many times its bytes, and keys of an earlier frame counted again.
+#[test]
+fn the_new_rodata_entries_of_a_frame_copy_at_most_the_bytes_of_rodata() {
+    let picture_bytes = 100 << 10;
+    let mut arena = TestArena::with_rodata_size(picture_bytes);
+    let rodata = arena.layout.rodata_offset;
+    arena.write_bytes(rodata, PNG);
+    let cut = |count: u32| -> Vec<_> {
+        let pictures = (0..count).map(|shorter| UiElement {
+            text_len: picture_bytes - shorter,
+            ..build_encoded_picture(rodata, PNG)
+        });
+        iter::once(build_column_root()).chain(pictures).collect()
+    };
+    let mut images = EncodedImages::default();
+    let mut solver = LayoutSolver::new();
+    let mut capture =
+        |elements: &[UiElement]| arena.capture_with_images(&mut solver, elements, 0, &mut images);
+    assert_eq!(capture(&cut(1)), Ok(()));
+    assert_eq!(capture(&cut(2)), Ok(()));
+    assert_eq!(capture(&cut(4)), Err(LayoutError::EncodedImageOverflow));
 }
 
 // The margin pictures of a frame solved in a View of 400 by 300, each as its index and its distance
@@ -5267,10 +5392,16 @@ fn solve_in_view(arena: &mut TestArena, elements: &[UiElement], pictures: usize)
             .iter()
             .all(|picture| picture.size_word != 0)
     );
+    solve_in_view_at(&mut solver, &ScrollStates::default());
+    solver
+}
+
+// Solves the last frame of `solver` again in a View of 400 by 300 at the offsets of `scrolls`
+fn solve_in_view_at(solver: &mut LayoutSolver, scrolls: &ScrollStates) {
     let mut primitives = vec![GpuPrimitive::default(); 256];
     solver.solve(
         ClipRect::from_viewport(0, 0, 400, 300),
-        &ScrollStates::default(),
+        scrolls,
         -1,
         -1,
         0,
@@ -5279,7 +5410,6 @@ fn solve_in_view(arena: &mut TestArena, elements: &[UiElement], pictures: usize)
         &mut DeterministicFonts::default(),
         &mut primitives,
     );
-    solver
 }
 
 // Each margin picture of the last solve of `solver` as its index and its distance

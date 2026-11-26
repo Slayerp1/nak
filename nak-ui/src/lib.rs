@@ -2091,6 +2091,8 @@ impl<E: Copy> Style<E> {
     }
 
     /// Draws a black shadow at 40 % alpha around the element, blurred over `px` pixels. 0 draws none.
+    /// The shadow passes the containers that hold the whole element, up to the nearest scroll container or the edge of the
+    /// View. A container that cuts the element cuts its shadow too.
     pub const fn shadow(mut self, px: u8) -> Self {
         self.element.shadow_blur = px;
         self

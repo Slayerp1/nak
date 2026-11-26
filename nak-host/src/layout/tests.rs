@@ -117,6 +117,17 @@ const VIRTUAL_HEAD: u64 = id("virtual_head");
 pub(crate) const VIRTUAL_BOX: u64 = id("virtual_box");
 pub(crate) const VIRTUAL_PAGE: u64 = id("virtual_page");
 const PAGE_LIST: u64 = id("page_list");
+const WRAPPED_CARD: u64 = id("wrapped_card");
+const CUT_CARD: u64 = id("cut_card");
+const DEEP_CUT_CARD: u64 = id("deep_cut_card");
+const WRAPPED_PICTURE: u64 = id("wrapped_picture");
+const CUT_PICTURE: u64 = id("cut_picture");
+const SHADOW_LIST: u64 = id("shadow_list");
+const SCROLLED_CARD: u64 = id("scrolled_card");
+const PEEK_LIST: u64 = id("peek_list");
+const PEEK_HEAD: u64 = id("peek_head");
+const PEEK_CARD: u64 = id("peek_card");
+const COLLAPSED_CARD: u64 = id("collapsed_card");
 const VIRTUAL_LIST_H: u16 = 300;
 const VIRTUAL_ROW_ESTIMATE: u32 = 40;
 const VIRTUAL_SETTLE_FRAMES: usize = 8;
@@ -5772,6 +5783,135 @@ fn a_shadowed_picture_draws_its_shadow_first_and_its_box_until_its_image_is_plac
         [1, 1]
     );
     assert_eq!(full[0].kind_and_offset, unplaced);
+}
+
+// Catches a shadow cut at a wrapper that holds its box whole, a shadow that passes a parent or a grandparent that cuts its
+// box, a picture whose shadow takes another clip than a box, and a shadow of a scrolled card that leaves its list.
+#[test]
+fn a_shadow_passes_the_containers_that_hold_its_box_whole_and_stops_at_its_scroll_container() {
+    let mut solver = LayoutSolver::new();
+    {
+        let mut ui = solver.begin_host_frame(0);
+        let card = Style::new()
+            .w(100)
+            .h(40)
+            .bg(PAINT_REST_BG)
+            .radius(12)
+            .shadow(8);
+        let narrow = Style::new().col().w(30);
+        ui.container(Style::new().col().pad(20).gap(30), |ui| {
+            ui.container(Style::new().col(), |ui| ui.element(card.id(WRAPPED_CARD)));
+            ui.container(narrow, |ui| ui.element(card.id(CUT_CARD)));
+            ui.container(narrow, |ui| {
+                ui.container(Style::new().col().w(100), |ui| {
+                    ui.element(card.id(DEEP_CUT_CARD))
+                })
+            });
+            ui.container(Style::new().col(), |ui| {
+                ui.pixels(card.id(WRAPPED_PICTURE), &[[0; 4]], 1, 1)
+            });
+            ui.container(narrow, |ui| {
+                ui.pixels(card.id(CUT_PICTURE), &[[0; 4]], 1, 1)
+            });
+            ui.container(Style::new().col(), |ui| {
+                let list = Style::new().col().w(300).h(200).scroll_y().shadow(8);
+                ui.container(list.id(SHADOW_LIST), |ui| {
+                    ui.container(Style::new().col(), |ui| ui.element(card.id(SCROLLED_CARD)));
+                    ui.element(Style::new().w(100).h(1000));
+                });
+            });
+        });
+    }
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let scrolls = ScrollStates::with_offset(SHADOW_LIST, VERTICAL, 20);
+    let solved = solve_scrolled(&mut solver, &scrolls, &mut prims);
+    prims.truncate(solved.emitted_primitives);
+    let find_clip = |id: u64, kind: u32| {
+        let rect = solver.get_node_rect(find_element(&solver, id));
+        let primitive = (prims.iter())
+            .find(|prim| {
+                prim.kind_and_offset >> 24 == kind && prim.pos == [rect.x as f32, rect.y as f32]
+            })
+            .expect("the element draws its shadow");
+        [primitive.clip_min_xy, primitive.clip_max_xy]
+    };
+    let clip_of_parent = |id: u64| {
+        let parent = solver.elements()[find_element(&solver, id)].parent_idx as usize;
+        let clip = solver.scratch[parent].clip_rect;
+        [clip.pack_min(), clip.pack_max()]
+    };
+    let view = ClipRect::from_viewport(0, 0, 800, 600);
+    let view = [view.pack_min(), view.pack_max()];
+    let list = solver.scratch[find_element(&solver, SHADOW_LIST)].clip_rect;
+    assert_eq!(
+        [
+            find_clip(WRAPPED_CARD, PRIM_KIND_BOX),
+            find_clip(CUT_CARD, PRIM_KIND_BOX),
+            find_clip(DEEP_CUT_CARD, PRIM_KIND_BOX),
+            find_clip(WRAPPED_PICTURE, PRIM_KIND_SHADOW),
+            find_clip(CUT_PICTURE, PRIM_KIND_SHADOW),
+            find_clip(SHADOW_LIST, PRIM_KIND_BOX),
+            find_clip(SCROLLED_CARD, PRIM_KIND_BOX),
+        ],
+        [
+            view,
+            clip_of_parent(CUT_CARD),
+            clip_of_parent(DEEP_CUT_CARD),
+            view,
+            clip_of_parent(CUT_PICTURE),
+            view,
+            [list.pack_min(), list.pack_max()],
+        ]
+    );
+}
+
+// Catches a card just past the edge of its list whose shadow is not drawn or leaves the list, a shadow out of a parent
+// that cuts its card, and a card painted twice, never or over a sticky header it lies under.
+#[test]
+fn a_shadow_reaches_into_its_list_from_a_card_scrolled_out_of_sight_inside_a_wrapper() {
+    let mut solver = LayoutSolver::new();
+    {
+        let mut ui = solver.begin_host_frame(0);
+        let card = Style::new().w(100).h(40).bg(PAINT_REST_BG).shadow(8);
+        ui.container(Style::new().col().pad(100), |ui| {
+            let list = Style::new().col().w(300).h(200).scroll_y();
+            ui.container(list.id(PEEK_LIST), |ui| {
+                let head = Style::new().w(300).h(20).bg(PAINT_HOVER_BG).sticky_y();
+                ui.element(head.id(PEEK_HEAD));
+                ui.container(Style::new().row(), |ui| {
+                    ui.container(Style::new().col(), |ui| ui.element(card.id(PEEK_CARD)));
+                    ui.container(Style::new().col().h(1), |ui| {
+                        ui.element(card.id(COLLAPSED_CARD))
+                    });
+                });
+                ui.element(Style::new().w(100).h(1000));
+            });
+        });
+    }
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let scrolls = ScrollStates::with_offset(PEEK_LIST, VERTICAL, 64);
+    let solved = solve_scrolled(&mut solver, &scrolls, &mut prims);
+    prims.truncate(solved.emitted_primitives);
+    let list_index = find_element(&solver, PEEK_LIST);
+    let [list, peek] =
+        [list_index, find_element(&solver, PEEK_CARD)].map(|at| solver.get_node_rect(at));
+    assert_eq!(peek.y + peek.h, list.y - 4);
+    let boxes_of = |id: u64| {
+        let rect = solver.get_node_rect(find_element(&solver, id));
+        (prims.iter().enumerate())
+            .filter(|(_, prim)| prim.kind_and_offset >> 24 == PRIM_KIND_BOX)
+            .filter(|(_, prim)| prim.pos == [rect.x as f32, rect.y as f32])
+            .map(|(at, prim)| (at, [prim.clip_min_xy, prim.clip_max_xy]))
+            .collect::<Vec<_>>()
+    };
+    let list_clip = solver.scratch[list_index].clip_rect;
+    let [card, head] = [PEEK_CARD, PEEK_HEAD].map(&boxes_of);
+    assert_eq!(
+        [card.len(), head.len(), boxes_of(COLLAPSED_CARD).len()],
+        [1, 1, 0]
+    );
+    assert_eq!(card[0].1, [list_clip.pack_min(), list_clip.pack_max()]);
+    assert!(card[0].0 < head[0].0);
 }
 
 // Catches a paint that follows the owners of an earlier frame, which Pass 1 of a new frame with as many elements drops.

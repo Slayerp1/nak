@@ -292,6 +292,14 @@ impl ClipRect {
             max_y: clamp_to_i32(if h > 0 { y + h } else { y }),
         }
     }
+
+    #[inline]
+    const fn contains_rect(self, rect: Self) -> bool {
+        rect.min_x >= self.min_x
+            && rect.min_y >= self.min_y
+            && rect.max_x <= self.max_x
+            && rect.max_y <= self.max_y
+    }
 }
 
 /// The bitmap of one glyph at one subpixel phase in the 1D BDA atlas, placed from the pen on the baseline.
@@ -4088,22 +4096,17 @@ impl LayoutSolver {
             }
 
             let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[i];
-            // @INVARIANT The box of an element clips against the clip of its parent, so a drop shadow reaches past the box, while the glyphs, the children and the hit test of the element clip against its `clip_rect`
+            // @INVARIANT The box of an element clips against its parent clip and its shadow against `find_shadow_clip`, while
+            // its glyphs, its children and its hit test clip against its `clip_rect`
             let self_clip = parent_clip.intersect(ClipRect::from_rect(x, y, w, h));
             self.scratch[i].clip_rect = self_clip;
 
-            // @INVARIANT The visible list holds every element whose box grown by its shadow meets the parent clip, which includes every element with a clip that is not empty, so emit and the hit tests find in it all they draw or hit
-            if !self_clip.is_empty() || (shadow_blur > 0 && w > 0 && h > 0) {
-                let shadow_pad = i32::from(shadow_blur) * 2;
-                let shadow_box = ClipRect::from_rect(
-                    x - shadow_pad,
-                    y - shadow_pad,
-                    w + shadow_pad * 2,
-                    h + shadow_pad * 2,
-                );
-                if !parent_clip.intersect(shadow_box).is_empty() {
-                    self.visible_indices.push(i as u32);
-                }
+            // @INVARIANT The visible list holds every element with a clip that is not empty, every element whose shadow meets
+            // the clip of its shadow and the containers above such an element, so emit and the hit tests find all they need
+            if !self_clip.is_empty() {
+                self.visible_indices.push(i as u32);
+            } else if shadow_blur > 0 {
+                self.list_shown_shadow(i, view_rect);
             }
         }
         if !self.frame.stickies.is_empty() {
@@ -4193,7 +4196,8 @@ impl LayoutSolver {
                 || (elem.bg_color & 0xFF) != 0
                 || (elem.border_width > 0 && (elem.border_color & 0xFF) != 0)
                 || elem.shadow_blur > 0;
-            // @INVARIANT Place lists an element only when its box grown by its shadow meets the parent clip, so every listed box is visible
+            // @INVARIANT A listed box meets its parent clip, or its shadow meets its shadow clip, or it holds an element listed
+            // for its shadow and draws nothing under its clip
             if has_visible_box && written == out_primitives.len() {
                 dropped += 1;
             } else if has_visible_box {
@@ -4202,6 +4206,7 @@ impl LayoutSolver {
                         i,
                         &elem,
                         parent_clip,
+                        view_rect,
                         out_primitives,
                         &mut written,
                         &mut dropped,
@@ -4209,8 +4214,15 @@ impl LayoutSolver {
                     continue;
                 }
                 let border_sides = read_border_sides(&self.frame.ext_words, &elem);
+                // @INVARIANT The clip of a shadow differs from the parent clip only when the containers it passes hold the
+                // box whole, so the box draws the same pixels under either clip
+                let clip = if elem.shadow_blur > 0 {
+                    self.find_shadow_clip(i, view_rect)
+                } else {
+                    parent_clip
+                };
                 out_primitives[written] =
-                    build_box_primitive(elem, border_sides, x, y, w, h, parent_clip, PRIM_KIND_BOX);
+                    build_box_primitive(elem, border_sides, x, y, w, h, clip, PRIM_KIND_BOX);
                 written += 1;
             }
 
@@ -4709,6 +4721,7 @@ impl LayoutSolver {
         index: usize,
         elem: &UiElement,
         parent_clip: ClipRect,
+        view_rect: ClipRect,
         out_primitives: &mut [GpuPrimitive],
         written: &mut usize,
         dropped: &mut usize,
@@ -4722,8 +4735,9 @@ impl LayoutSolver {
                 bg_color: (IMAGE_SHADOW_ALPHA * u32::from(opacity) + 127) / 255,
                 ..*elem
             };
+            let shadow_clip = self.find_shadow_clip(index, view_rect);
             out_primitives[*written] =
-                build_box_primitive(shadow, 0, x, y, w, h, parent_clip, PRIM_KIND_SHADOW);
+                build_box_primitive(shadow, 0, x, y, w, h, shadow_clip, PRIM_KIND_SHADOW);
             *written += 1;
         } else if elem.shadow_blur > 0 {
             *dropped += 1;
@@ -4778,6 +4792,66 @@ impl LayoutSolver {
             *dropped += 1;
         }
         *written += 1;
+    }
+
+    // A box that every container up to the nearest scroll container holds whole casts its shadow up to that container or the
+    // View, as a CSS `box-shadow` does, and a box that one of them cuts keeps its shadow inside its parent
+    // @PERF The place loop passes the index and the function finds the parent clip again. A clip passed from the loop was
+    // stored to the stack for every element and made the place and emit row of the dashboard 10 % slower
+    #[cold]
+    #[inline(never)]
+    fn find_shadow_clip(&self, index: usize, view_rect: ClipRect) -> ClipRect {
+        let elements = self.frame.elements();
+        let read_box = |at: usize| {
+            let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[at];
+            ClipRect::from_rect(x, y, w, h)
+        };
+        let shadowed = read_box(index);
+        let mut at = index;
+        while at != 0 {
+            at = elements[at].parent_idx as usize;
+            if (elements[at].layout_flags & SCROLL_BITS) != 0 {
+                return self.scratch[at].clip_rect;
+            }
+            if !read_box(at).contains_rect(shadowed) {
+                return self.calculate_content_clip(elements[index].parent_idx as usize);
+            }
+        }
+        view_rect
+    }
+
+    // @PERF A shadow outside the View is dropped before the walk up its containers, so a long list scrolled away pays one
+    // test for each element with a shadow
+    // @INVARIANT An element listed for its shadow comes after the containers between it and its nearest listed ancestor, so
+    // every listed element has a listed parent, which the paint order of the sticky elements and the scroll closings need
+    #[cold]
+    #[inline(never)]
+    fn list_shown_shadow(&mut self, index: usize, view_rect: ClipRect) {
+        let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[index];
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let pad = i32::from(self.frame.elements()[index].shadow_blur) * 2;
+        let shadow_box = ClipRect::from_rect(x - pad, y - pad, w + pad * 2, h + pad * 2);
+        if view_rect.intersect(shadow_box).is_empty()
+            || (self.find_shadow_clip(index, view_rect))
+                .intersect(shadow_box)
+                .is_empty()
+        {
+            return;
+        }
+        let first = self.visible_indices.len();
+        let last_listed = self.visible_indices.last().copied();
+        let mut at = index;
+        while at != 0 {
+            at = self.frame.elements()[at].parent_idx as usize;
+            if last_listed.is_some_and(|last| at as u32 <= last) {
+                break;
+            }
+            self.visible_indices.push(at as u32);
+        }
+        self.visible_indices[first..].reverse();
+        self.visible_indices.push(index as u32);
     }
 
     fn calculate_image_dest(

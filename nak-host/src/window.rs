@@ -643,7 +643,7 @@ impl App {
             // Wayland text-input-v3 drops the cursor rectangle on enable, so the caret is sent again even where it did not move
             self.ime_caret = None;
         }
-        let caret = self.shell.find_ime_caret();
+        let caret = focus.and_then(|_| self.shell.find_ime_caret());
         if let Some(rect) = caret.filter(|_| caret != self.ime_caret) {
             let position = PhysicalPosition::new(rect.min_x, rect.min_y);
             let size = PhysicalSize::new(rect.get_width(), rect.get_height());

@@ -18,7 +18,9 @@ use crate::input_region::HostEnvironment;
 use crate::layout::tests::{
     SCROLLED_LIST, build_image_record, build_list_frame, collect_thumbs, find_anchor,
 };
-use crate::layout::{LayoutSolver, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width};
+use crate::layout::{
+    LayoutSolver, MASK_CHAR, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width,
+};
 use crate::measure::measure;
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
@@ -75,6 +77,8 @@ const SHOWCASE_SECTION_ID_NAME: &str = "section";
 const SHOWCASE_MENU: u64 = id("menu");
 const SHOWCASE_MENU_BACKDROP: u64 = id("menu_backdrop");
 const SHOWCASE_SLIDER: u64 = id("slider");
+const SHOWCASE_PASSWORD: u64 = id("password");
+const SHOWCASE_SHOW_PASSWORD: u64 = id("show_password");
 const SHOWCASE_SIZE_ID_NAME: &str = "size";
 const RESPONSIVE_MENU: u64 = id("menu");
 const RESPONSIVE_MENU_BACKDROP: u64 = id("menu_backdrop");
@@ -2634,6 +2638,63 @@ fn a_scale_change_at_the_same_window_size_wakes_a_guest_that_watches_its_box() {
     assert!(!buffers.draw_and_detect_render(&mut shell));
     assert!(shell.set_scale(1250));
     assert!((0..2).any(|_| buffers.draw_and_detect_render(&mut shell)));
+}
+
+// Catches a password field whose View or DevTools show what the user typed, a field that opens the IME, hands its text to a
+// copy after Ctrl+A or selects a word on a double click, a text that misses the guest buffer, and a Show that leaves the
+// field masked.
+#[test]
+fn a_showcase_password_draws_bullets_keeps_its_text_from_the_ime_copy_and_devtools_and_shows_it_on_show()
+ {
+    let files = GuestFiles::write("password", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, SHOWCASE_PASSWORD);
+    shell.apply_ime(&Ime::Commit("my secret".to_owned()));
+    buffers.draw(&mut shell);
+    let bullets = MASK_CHAR.to_string().repeat("my secret".len());
+    assert_eq!(read_view_text(&shell, SHOWCASE_PASSWORD), bullets);
+    assert!(shell.find_ime_focus().is_none());
+    shell.select_all_text();
+    assert_eq!(shell.collect_text_to_copy(), None);
+
+    let [x, y] =
+        bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_PASSWORD, [1280, 800]);
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    shell.clicks = None;
+    let now = Instant::now();
+    for _ in 0..2 {
+        shell.apply_mouse_button(MouseButton::Left, true, now, 1280, 800);
+        buffers.draw(&mut shell);
+        shell.apply_mouse_button(MouseButton::Left, false, now, 1280, 800);
+    }
+    let focus = read_field_edit(&shell).to_focused_field(SHOWCASE_PASSWORD);
+    assert_eq!((focus.anchor, focus.caret), (0, bullets.len()));
+
+    shell.apply_shell_action(DEVTOOLS, 1280, 800);
+    shell.apply_shell_action(DevToolsTab::Elements.get_id(), 1280, 800);
+    buffers.draw(&mut shell);
+    let [x, y] =
+        bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_PASSWORD, [1280, 800]);
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    buffers.draw(&mut shell);
+    let solver = &shell.shell_solver;
+    let rows: Vec<&str> = (0..solver.elements().len())
+        .map(|index| solver.get_element_text(index))
+        .collect();
+    assert!(rows.iter().all(|row| !row.contains("secret")));
+    let text_row = rows.iter().position(|&row| row == "text").unwrap();
+    assert_eq!(rows[text_row + 1], format!("{} B", bullets.len()));
+
+    shell.apply_shell_action(DEVTOOLS, 1280, 800);
+    click_view_element(&mut shell, &mut buffers, SHOWCASE_SHOW_PASSWORD);
+    buffers.draw(&mut shell);
+    assert_eq!(read_view_text(&shell, SHOWCASE_PASSWORD), "my secret");
+    click_view_element(&mut shell, &mut buffers, SHOWCASE_PASSWORD);
+    shell.select_all_text();
+    assert_eq!(shell.collect_text_to_copy().as_deref(), Some("my secret"));
+    assert!(shell.find_ime_focus().is_some());
 }
 
 // Catches line breaks that miss the guest buffer of a text area, an Enter that submits in place of a new line, moves up and down that drift left over a short line, Home and End that leave the line, and a wheel over an overflowing area that scrolls the page.
@@ -6188,7 +6249,7 @@ fn a_pane_keeps_its_zoom_through_a_reload_an_address_and_a_dropped_file_and_new_
     shell.apply_shell_action(item_id(BAR_RELOAD_ID_NAME, 0), 1280, 800);
     assert_eq!(read_zoom(shell.get_view(0)), zoomed);
 
-    let edit = TextEdit::new(HostPage::Licenses.get_address(), usize::MAX, false);
+    let edit = TextEdit::new(HostPage::Licenses.get_address(), usize::MAX, false, false);
     shell.mode = Mode::EditingAddress {
         edit,
         is_dragging: false,

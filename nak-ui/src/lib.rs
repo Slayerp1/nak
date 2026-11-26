@@ -75,8 +75,8 @@ mod color;
 use core::fmt;
 
 use nak_abi::{
-    A11Y_BUSY, A11Y_EXPANDED, A11Y_MODAL, A11Y_SELECTED, A11Y_TOGGLED, ALIGN_BASELINE,
-    ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END,
+    A11Y_BUSY, A11Y_EXPANDED, A11Y_MODAL, A11Y_PASSWORD, A11Y_SELECTED, A11Y_TOGGLED,
+    ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END,
     ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, BORDER_BOTTOM, BORDER_LEFT,
     BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW,
     CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT,
@@ -2124,6 +2124,13 @@ impl<E: Copy> Style<E> {
     /// arrow keys move the focus between radios and activate them.
     pub const fn radio_group(mut self) -> Self {
         self.element.role = ROLE_RADIO_GROUP;
+        self
+    }
+
+    /// Marks a text input of one line as a password (`A11Y_PASSWORD`), as `<input type="password">` does. The Host draws one
+    /// `•` for each character and keeps the text out of a copy, a cut and the IME, and refuses a password with `wrap`.
+    pub const fn password(mut self) -> Self {
+        self.element.a11y_flags |= A11Y_PASSWORD;
         self
     }
 

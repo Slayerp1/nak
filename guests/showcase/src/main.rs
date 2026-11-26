@@ -121,6 +121,8 @@ const SENT: u64 = id("sent");
 const FIELD_BYTES: usize = 64;
 const FIELD_COUNT: usize = 2;
 const NOTES: u64 = id("notes");
+const PASSWORD: u64 = id("password");
+const SHOW_PASSWORD: u64 = id("show_password");
 const NOTES_BYTES: usize = 1024 * 1024;
 const FIRST_PERMILLE: u32 = 400;
 const NOTES_HEIGHT: u16 = 96;
@@ -335,6 +337,8 @@ struct App {
     menu_open           : bool,
     sent                : TextBuffer<FIELD_BYTES>,
     fields              : [TextBuffer<FIELD_BYTES>; FIELD_COUNT],
+    password            : TextBuffer<FIELD_BYTES>,
+    shows_password      : bool,
     notes               : TextBuffer<NOTES_BYTES>,
     canvas              : [[u8; 4]; CANVAS_PIXELS],
     canvas_size         : [u16; 2],
@@ -457,6 +461,7 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
         WARNING_TOGGLE => app.warning_on = !app.warning_on,
         DANGER_TOGGLE => app.danger_on = !app.danger_on,
         CHECKBOX => app.checked = !app.checked,
+        SHOW_PASSWORD => app.shows_password = !app.shows_password,
         ANIMATE => {
             app.animate_on = !app.animate_on;
             app.last_animation_tick = tick;
@@ -773,6 +778,16 @@ fn write_fields(ui: &mut Ui, app: &mut App) {
     });
     let sent = Style::new().id(SENT);
     ui.text(sent, &app.sent);
+    ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
+        let password = ui.style_text_field(PASSWORD);
+        let password = if app.shows_password {
+            password
+        } else {
+            password.password()
+        };
+        ui.text_input(password, &mut app.password, "Password");
+        ui.toggle(SHOW_PASSWORD, "Show", app.shows_password);
+    });
     let notes = ui.style_text_area(NOTES).h(NOTES_HEIGHT);
     ui.text_input(notes, &mut app.notes, "Notes, up to 1 MB");
 }
@@ -1430,6 +1445,8 @@ nak_main!(
         menu_open: false,
         sent: TextBuffer::new(),
         fields: [const { TextBuffer::new() }; FIELD_COUNT],
+        password: TextBuffer::new(),
+        shows_password: false,
         notes: TextBuffer::new(),
         canvas: [[0; 4]; CANVAS_PIXELS],
         canvas_size: [0; 2],

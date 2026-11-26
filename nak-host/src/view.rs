@@ -161,7 +161,7 @@ impl FieldEdit {
         let Some(input) = solver.find_text_input(self.id) else {
             return false;
         };
-        let text = solver.frame_text(input.index);
+        let text = solver.get_field_text(&input);
         if self.take_guest_write(text) {
             if is_departed {
                 return false;
@@ -170,8 +170,13 @@ impl FieldEdit {
         }
         let keeps_text = is_departed || self.pending_flags & FRAME_INPUT_TEXT_EDITED != 0;
         let capacity = input.capacity as usize;
-        self.edit
-            .sync(text, capacity, input.is_multiline, keeps_text);
+        self.edit.sync(
+            text,
+            capacity,
+            input.is_multiline,
+            input.is_masked,
+            keeps_text,
+        );
         true
     }
 }
@@ -790,9 +795,10 @@ impl View {
                 None => FieldEdit {
                     id,
                     edit: TextEdit::new(
-                        solver.get_element_text(input.index),
+                        solver.get_field_text(&input),
                         input.capacity as usize,
                         input.is_multiline,
+                        input.is_masked,
                     ),
                     pending_flags: 0,
                     expected_text: None,
@@ -832,8 +838,8 @@ impl View {
             return false;
         };
         let x = x.or(edit.get_desired_x());
-        let caret = edit.get_caret();
-        let target = self.solver.find_field_byte(*id, caret, step, x, metrics);
+        let focus = edit.to_focused_field(*id);
+        let target = self.solver.find_field_byte(focus, step, x, metrics);
         let Some(CaretTarget { byte, x }) = target else {
             return false;
         };
@@ -2537,7 +2543,7 @@ fn build_text_splice(
         return None;
     }
     let input = solver.find_text_input(field.id)?;
-    let old = solver.frame_text(input.index);
+    let old = solver.get_field_text(&input);
     let new = field.edit.get_text();
     let base_len = input.guest_len;
     let [start, old_end, new_end] = if field.pending_flags & FRAME_INPUT_TEXT_EDITED == 0 {

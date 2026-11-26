@@ -173,6 +173,9 @@ pub const A11Y_SELECTED: u16 = 1 << 2;
 pub const A11Y_EXPANDED: u16 = 1 << 3;
 pub const A11Y_INVALID: u16 = 1 << 4;
 pub const A11Y_READ_ONLY: u16 = 1 << 5;
+/// A text input of one line holds a password. The Host draws one `•` for each character, keeps the text out of a copy, a cut
+/// and the IME, and moves and selects over it as one word. Pass 0 refuses the bit on a text input with `LAYOUT_TEXT_WRAP`, and
+/// another element lays out as it would without it.
 pub const A11Y_PASSWORD: u16 = 1 << 6;
 pub const A11Y_MODAL: u16 = 1 << 7;
 pub const A11Y_LIVE: u16 = 1 << 8;

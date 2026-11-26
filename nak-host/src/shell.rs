@@ -1175,12 +1175,19 @@ impl Shell {
         self.edit_focused_text(|edit| edit.apply_ime(ime))
     }
 
+    /// The field the IME writes into, which a password field never is, as Chrome and Firefox close the IME for a password.
     pub fn find_ime_focus(&self) -> Option<ImeFocus> {
         let tab = self.get_tab();
         let field_id = match &self.mode {
             Mode::EditingAddress { .. } => item_id(ADDRESS_ID_NAME, tab.active_view as u32),
             Mode::Captured(_) => return None,
-            Mode::Idle | Mode::Dragging(_) => tab.get_active_view().input.field_edit.as_ref()?.id,
+            Mode::Idle | Mode::Dragging(_) => {
+                let field = tab.get_active_view().input.field_edit.as_ref()?;
+                if field.edit.is_masked() {
+                    return None;
+                }
+                field.id
+            }
         };
         Some(ImeFocus {
             tab_serial: tab.serial,
@@ -3085,7 +3092,12 @@ impl Shell {
             edit.select_all();
             return;
         }
-        let edit = TextEdit::new(&self.get_active_view().get_address(), usize::MAX, false);
+        let edit = TextEdit::new(
+            &self.get_active_view().get_address(),
+            usize::MAX,
+            false,
+            false,
+        );
         self.mode = Mode::EditingAddress {
             edit,
             is_dragging: false,

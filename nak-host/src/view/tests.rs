@@ -1031,7 +1031,7 @@ fn the_splice_of_an_edit_starts_and_ends_on_character_boundaries_and_goes_in_par
             .unwrap();
         let mut edit = FieldEdit {
             id: SPLICE_FIELD,
-            edit: TextEdit::new(new, SPLICE_CAPACITY, flags != 0),
+            edit: TextEdit::new(new, SPLICE_CAPACITY, flags != 0, false),
             pending_flags: FRAME_INPUT_TEXT_EDITED,
             expected_text: None,
         };
@@ -1120,7 +1120,7 @@ fn a_hidden_frame_applies_only_the_title_and_the_timer_of_the_guest() {
     view.focus_field(SPLICE_FIELD);
     view.render(FrameContext::default(), &mut FrameTimings::default());
     let field_edit = view.input.field_edit.as_mut().unwrap();
-    field_edit.edit = TextEdit::new("typed", SPLICE_CAPACITY, false);
+    field_edit.edit = TextEdit::new("typed", SPLICE_CAPACITY, false, false);
     field_edit.pending_flags = FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED;
     let elements = view.solver.elements().to_vec();
     assert!(!view.set_hidden(false) && view.set_hidden(true));

@@ -7,7 +7,7 @@ use std::time::Duration;
 use winit::event::{Ime, KeyEvent};
 use winit::keyboard::{Key, NamedKey};
 
-use crate::layout::FocusedField;
+use crate::layout::{FocusedField, MASK_CHAR};
 use crate::scale::rescale_device_px;
 use crate::scroll::Glide;
 
@@ -26,13 +26,14 @@ pub struct TextEdit {
     desired_x     : Option<i32>,
     max_bytes     : usize,
     is_multiline  : bool,
+    is_masked     : bool,
     has_changed   : bool,
     preedit       : String,
 }
 
 impl TextEdit {
-    /// Starts with all of `text` selected, and no insertion grows the text past `max_bytes`.
-    pub fn new(text: &str, max_bytes: usize, is_multiline: bool) -> Self {
+    /// Starts with all of `text` selected, and an insertion never grows the text past `max_bytes`.
+    pub fn new(text: &str, max_bytes: usize, is_multiline: bool, is_masked: bool) -> Self {
         Self {
             text: text.to_owned(),
             caret: text.len(),
@@ -45,6 +46,7 @@ impl TextEdit {
             desired_x: None,
             max_bytes,
             is_multiline,
+            is_masked,
             has_changed: false,
             preedit: String::new(),
         }
@@ -74,11 +76,16 @@ impl TextEdit {
         self.is_multiline
     }
 
+    pub fn is_masked(&self) -> bool {
+        self.is_masked
+    }
+
+    /// The field as the solver lays it out, with the caret and the anchor as bytes of the text it draws.
     pub fn to_focused_field(&self, id: u64) -> FocusedField {
         FocusedField {
             id,
-            caret: self.caret,
-            anchor: self.anchor.unwrap_or(self.caret),
+            caret: self.to_drawn_byte(self.caret),
+            anchor: self.to_drawn_byte(self.anchor.unwrap_or(self.caret)),
             scroll_x: self.scroll[0],
             scroll_y: self.scroll[1],
             follows_caret: self.follows_caret,
@@ -147,9 +154,24 @@ impl TextEdit {
         mem::take(&mut self.has_changed)
     }
 
-    pub fn sync(&mut self, text: &str, max_bytes: usize, is_multiline: bool, keeps_text: bool) {
+    /// A field that turns masked drops its composition, so the solver never draws the composed text of a password.
+    pub fn sync(
+        &mut self,
+        text: &str,
+        max_bytes: usize,
+        is_multiline: bool,
+        is_masked: bool,
+        keeps_text: bool,
+    ) {
         self.max_bytes = max_bytes;
         self.is_multiline = is_multiline;
+        if is_masked != self.is_masked {
+            self.unit = TextUnit::Char;
+        }
+        self.is_masked = is_masked;
+        if is_masked {
+            self.preedit.clear();
+        }
         if keeps_text {
             let len = self.text.floor_char_boundary(max_bytes);
             if len < self.text.len() {
@@ -172,7 +194,11 @@ impl TextEdit {
         self.unit = TextUnit::Char;
     }
 
+    /// The text a copy or a cut takes, which a masked field keeps to itself.
     pub fn get_selected_text(&self) -> Option<&str> {
+        if self.is_masked {
+            return None;
+        }
         let range = self.get_selection()?;
         Some(&self.text[range])
     }
@@ -204,6 +230,7 @@ impl TextEdit {
 
     pub fn apply_ime(&mut self, ime: &Ime) -> bool {
         match ime {
+            Ime::Preedit(..) if self.is_masked => return false,
             Ime::Preedit(text, _) => self.preedit.replace_range(.., text),
             Ime::Commit(text) => {
                 self.preedit.clear();
@@ -220,19 +247,26 @@ impl TextEdit {
         self.move_caret(to, extends_selection);
     }
 
-    /// Keeps `desired_x` for the next move up or down, so a column of moves does not drift left on short lines.
+    /// Places the caret at `drawn_byte` of the text the solver draws, and keeps `desired_x` for the next move up or down, so a
+    /// column of moves does not drift left on short lines.
     pub fn place_caret_on_line(
         &mut self,
-        byte: usize,
+        drawn_byte: usize,
         desired_x: Option<i32>,
         extends_selection: bool,
     ) {
-        self.place_caret(byte, extends_selection);
+        self.place_caret(self.to_text_byte(drawn_byte), extends_selection);
         self.desired_x = desired_x;
     }
 
-    pub fn place_caret_by_unit(&mut self, byte: usize, pressed_unit: Option<TextUnit>) {
-        let byte = self.text.floor_char_boundary(byte);
+    /// Places the caret at `drawn_byte` of the text the solver draws. A masked text selects a word as its whole line, so a
+    /// double click and its drag never show where the spaces of a password are.
+    pub fn place_caret_by_unit(&mut self, drawn_byte: usize, pressed_unit: Option<TextUnit>) {
+        let byte = self.text.floor_char_boundary(self.to_text_byte(drawn_byte));
+        let pressed_unit = pressed_unit.map(|unit| match unit {
+            TextUnit::Word if self.is_masked => TextUnit::Line,
+            unit => unit,
+        });
         match pressed_unit {
             Some(TextUnit::Char) => self.move_caret(byte, false),
             Some(unit) => {
@@ -257,11 +291,12 @@ impl TextEdit {
         is_shortcut: bool,
         extends_selection: bool,
     ) -> bool {
+        let [find_start, find_next_start] = self.find_word_moves();
         match &event.logical_key {
             Key::Named(NamedKey::ArrowLeft) => {
                 let to = match self.get_selection() {
                     Some(selection) if !extends_selection => selection.start,
-                    _ if is_shortcut => find_word_start(&self.text, self.caret),
+                    _ if is_shortcut => find_start(&self.text, self.caret),
                     _ => find_previous_char(&self.text, self.caret),
                 };
                 self.move_caret(to, extends_selection);
@@ -269,16 +304,16 @@ impl TextEdit {
             Key::Named(NamedKey::ArrowRight) => {
                 let to = match self.get_selection() {
                     Some(selection) if !extends_selection => selection.end,
-                    _ if is_shortcut => find_next_word_start(&self.text, self.caret),
+                    _ if is_shortcut => find_next_start(&self.text, self.caret),
                     _ => find_next_char(&self.text, self.caret),
                 };
                 self.move_caret(to, extends_selection);
             }
             Key::Named(NamedKey::Home) => self.move_caret(0, extends_selection),
             Key::Named(NamedKey::End) => self.move_caret(self.text.len(), extends_selection),
-            Key::Named(NamedKey::Backspace) if is_shortcut => self.delete_to(find_word_start),
+            Key::Named(NamedKey::Backspace) if is_shortcut => self.delete_to(find_start),
             Key::Named(NamedKey::Backspace) => self.delete_to(find_previous_char),
-            Key::Named(NamedKey::Delete) if is_shortcut => self.delete_to(find_next_word_start),
+            Key::Named(NamedKey::Delete) if is_shortcut => self.delete_to(find_next_start),
             Key::Named(NamedKey::Delete) => self.delete_to(find_next_char),
             _ if is_shortcut => return false,
             _ => {
@@ -293,6 +328,33 @@ impl TextEdit {
             }
         }
         true
+    }
+
+    // A masked text is one word, so a move or a delete by word never shows where the spaces of a password are
+    fn find_word_moves(&self) -> [fn(&str, usize) -> usize; 2] {
+        if self.is_masked {
+            [find_text_start, find_text_end]
+        } else {
+            [find_word_start, find_next_word_start]
+        }
+    }
+
+    fn to_drawn_byte(&self, byte: usize) -> usize {
+        if !self.is_masked {
+            return byte;
+        }
+        let head = &self.text[..self.text.floor_char_boundary(byte)];
+        head.chars().count() * MASK_CHAR.len_utf8()
+    }
+
+    fn to_text_byte(&self, drawn_byte: usize) -> usize {
+        if !self.is_masked {
+            return drawn_byte;
+        }
+        let index = drawn_byte / MASK_CHAR.len_utf8();
+        (self.text.char_indices())
+            .nth(index)
+            .map_or(self.text.len(), |(start, _)| start)
     }
 
     fn get_selection(&self) -> Option<Range<usize>> {
@@ -422,6 +484,14 @@ fn find_next_char(text: &str, index: usize) -> usize {
         .map_or(index, |ch| index + ch.len_utf8())
 }
 
+fn find_text_start(_text: &str, _index: usize) -> usize {
+    0
+}
+
+fn find_text_end(text: &str, _index: usize) -> usize {
+    text.len()
+}
+
 fn find_word_start(text: &str, index: usize) -> usize {
     let head = text[..index].trim_end_matches(WORD_SEPARATORS);
     head.rfind(WORD_SEPARATORS)
@@ -443,7 +513,7 @@ mod tests {
     // Catches a caret or word jump that lands inside a multi-byte character and panics on the slice.
     #[test]
     fn a_greek_path_moves_selects_and_edits_on_character_boundaries() {
-        let mut edit = TextEdit::new("C:\\έργα\\nak\\δοκιμή.nak", usize::MAX, false);
+        let mut edit = TextEdit::new("C:\\έργα\\nak\\δοκιμή.nak", usize::MAX, false, false);
         assert_eq!(edit.caret, 32);
 
         edit.move_caret(find_word_start(&edit.text, edit.caret), false);
@@ -469,18 +539,58 @@ mod tests {
     // Catches an insertion that grows the guest buffer past its capacity or cuts a character in half, which Pass 0 rejects and fails the guest, a text the guest wrote that comes back to it as an edit, and a caret or anchor left inside a character or past the end once the guest rewrites its buffer, and a paste that glues the words of a field of one line together.
     #[test]
     fn a_field_copy_stays_inside_the_capacity_and_the_text_the_guest_holds() {
-        let mut edit = TextEdit::new("αβ", 7, false);
+        let mut edit = TextEdit::new("αβ", 7, false, false);
         edit.place_caret(4, false);
         edit.insert("γδε");
         assert_eq!(edit.text, "αβγ");
         assert!(edit.take_change());
 
-        edit.sync("abcd", 7, false, false);
+        edit.sync("abcd", 7, false, false, false);
         assert!(!edit.take_change());
         edit.place_caret(1, true);
-        edit.sync("αx", 7, false, false);
+        edit.sync("αx", 7, false, false, false);
         assert_eq!((edit.caret, edit.anchor), (0, Some(3)));
         edit.paste("a\tb\r\nc\n");
         assert_eq!(edit.text, "a b c");
+    }
+
+    // Catches a password whose caret or anchor reach the solver as bytes of its text, a byte of the bullets that lands inside
+    // a character, a move or a delete by word and a double click or its drag that show where the spaces are, and a selection,
+    // a preedit or a field turned masked that hands the text to a copy, a cut or the IME.
+    #[test]
+    fn a_password_crosses_into_the_solver_as_bullets_and_keeps_its_text_from_copy_words_and_the_ime()
+     {
+        let bullet = MASK_CHAR.len_utf8();
+        let mut edit = TextEdit::new("aé😀 b", usize::MAX, false, true);
+        let focus = edit.to_focused_field(1);
+        assert_eq!((focus.caret, focus.anchor), (5 * bullet, 0));
+        assert_eq!(edit.get_selected_text(), None);
+
+        edit.place_caret_by_unit(2 * bullet + 1, Some(TextUnit::Char));
+        assert_eq!(edit.caret, 3);
+        edit.place_caret_by_unit(bullet, Some(TextUnit::Word));
+        assert_eq!(edit.get_selection(), Some(0..9));
+        edit.place_caret_by_unit(2 * bullet, None);
+        assert_eq!(edit.get_selection(), Some(0..9));
+
+        let [find_start, find_next_start] = edit.find_word_moves();
+        edit.place_caret(8, false);
+        edit.move_caret(find_start(&edit.text, edit.caret), true);
+        assert_eq!(edit.get_selection(), Some(0..8));
+        edit.place_caret(1, false);
+        assert_eq!(find_next_start(&edit.text, edit.caret), 9);
+        edit.delete_to(find_next_start);
+        edit.delete_to(find_start);
+        assert_eq!(edit.text, "");
+
+        assert!(!edit.apply_ime(&Ime::Preedit("ab".to_owned(), None)));
+        edit.apply_ime(&Ime::Commit("ab".to_owned()));
+        assert_eq!((edit.text.as_str(), edit.get_preedit()), ("ab", ""));
+
+        let mut shown = TextEdit::new("ab cd", usize::MAX, false, false);
+        shown.apply_ime(&Ime::Preedit("x".to_owned(), None));
+        shown.place_caret_by_unit(1, Some(TextUnit::Word));
+        shown.sync("ab cd", usize::MAX, false, true, false);
+        assert_eq!((shown.get_preedit(), shown.unit), ("", TextUnit::Char));
     }
 }

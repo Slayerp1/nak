@@ -909,7 +909,7 @@ fn measure_paste_into_a_text_area() {
     let notes = solver.find_text_input(nak_ui::id("notes")).unwrap();
     let text = PASTED_LINE.repeat(notes.capacity as usize / PASTED_LINE.len());
     let bytes = text.len() as u64;
-    let mut edit = TextEdit::new("", notes.capacity as usize, true);
+    let mut edit = TextEdit::new("", notes.capacity as usize, true, false);
     measure("paste into a text area", "byte", || {
         edit.select_all();
         edit.paste(&text);

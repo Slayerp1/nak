@@ -21,20 +21,20 @@ use crate::scroll::{HORIZONTAL, SCROLL_BITS, ScrollStates, Scrollbar, VERTICAL};
 pub use anchor::Anchor;
 use bytemuck::{Pod, Zeroable};
 use nak_abi::{
-    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_TOGGLED, ALIGN_BASELINE, ALIGN_CENTER,
-    ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE,
-    ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
-    CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
-    CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
-    CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
-    CURSOR_AUTO, DEFAULT_FONT_PX, DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL,
-    DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK,
-    EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT,
-    EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_MASK_BITS,
-    EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
-    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
-    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
-    FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
+    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_TOGGLED, ALIGN_BASELINE,
+    ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
+    ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT,
+    CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR,
+    CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK,
+    CROSS_ALIGN_SHIFT, CURSOR_AUTO, DEFAULT_FONT_PX, DEFAULT_SCALE_PERMILLE,
+    DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
+    EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK,
+    EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE,
+    EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
+    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
+    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS,
+    FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
     FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
     ICON_COUNT, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE,
     IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SLOT_NONE,
@@ -63,6 +63,7 @@ pub(crate) const OVERLAY: u32 = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
 pub(crate) const STICKY_BITS: u32 = (PLACEMENT_STICKY_Y | PLACEMENT_STICKY_X) << PLACEMENT_SHIFT;
 pub(crate) const TEXT_INPUT_LEAF: u32 = LEAF_TEXT_INPUT << LEAF_KIND_SHIFT;
 pub(crate) const PIXELS_LEAF: u32 = LEAF_PIXELS << LEAF_KIND_SHIFT;
+pub(crate) const MASK_CHAR: char = '\u{2022}';
 /// The bits of `font_size` that pick the face of a text, which the glyphs and the metrics of a size are kept by.
 pub(crate) const FONT_FACE_BITS: u16 = FONT_BOLD | FONT_ITALIC | FONT_MONO;
 const FONT_DECORATION_BITS: u16 = FONT_UNDERLINE | FONT_STRIKETHROUGH;
@@ -493,7 +494,7 @@ impl fmt::Display for LayoutError {
             ),
             Self::InvalidTextInput { index } => write!(
                 f,
-                "the text input element {index} has the id of another text input, an id the Host refuses or a buffer outside the memory of the guest"
+                "the text input element {index} has the id of another text input, an id the Host refuses, a buffer outside the memory of the guest, or A11Y_PASSWORD with LAYOUT_TEXT_WRAP"
             ),
             Self::InvalidElementExt { index } => write!(
                 f,
@@ -741,7 +742,8 @@ pub struct CaretTarget {
 }
 
 /// A text input of the last Pass 0, with the length its guest buffer held before Pass 0 dropped the line breaks of a
-/// field of one line, its capacity in bytes, and whether it holds many lines.
+/// field of one line, its capacity in bytes, and whether it holds many lines. `text_start` and `text_len` name the text
+/// the guest wrote, which for a password differs from the frame text of the element.
 #[rustfmt::skip]
 #[derive(Copy, Clone)]
 pub struct TextInput {
@@ -750,6 +752,9 @@ pub struct TextInput {
     pub guest_len    : u32,
     pub capacity     : u32,
     pub is_multiline : bool,
+    pub is_masked    : bool,
+    pub text_start   : u32,
+    pub text_len     : u32,
 }
 
 // @PERF The snapshot puts every element on one cache line, and with the 64 byte element the fresh solve of the
@@ -1480,6 +1485,12 @@ impl LayoutSolver {
             .find(|input| input.id == id)
     }
 
+    /// The text the guest wrote, which for a password differs from its frame text of bullets.
+    pub fn get_field_text(&self, input: &TextInput) -> &str {
+        let start = input.text_start as usize;
+        &self.frame.text_scratch[start..start + input.text_len as usize]
+    }
+
     /// The elements the keyboard focus moves over, the subtree of the last element with `A11Y_MODAL` when one is open
     /// and the whole frame otherwise.
     pub fn find_focus_scope(&self) -> Range<usize> {
@@ -1724,7 +1735,8 @@ impl LayoutSolver {
         self.frame_text(i)
     }
 
-    /// The text Pass 0 copied for the element `i`, with no IME preedit composed into it.
+    /// The text Pass 0 copied for the element `i`, without an IME preedit composed into it. A text input with `A11Y_PASSWORD`
+    /// holds one `MASK_CHAR` for each character here, and `get_field_text` gives what its guest wrote.
     pub fn frame_text(&self, i: usize) -> &str {
         let elem = &self.frame.elements()[i];
         if elem.text_len == 0 || is_pixels(elem.layout_flags) {
@@ -2233,20 +2245,21 @@ impl LayoutSolver {
         })
     }
 
-    /// Where the caret of the text input `field_id` lands `step` lines from the line of `caret`, at `x` inside the line or at the x of `caret` inside its line, in the layout of the last solve.
+    /// Where the caret of the text input `focus` lands `step` lines from the line of its caret, at `x` inside the line or at
+    /// the x of its caret inside its line, in the layout of the last solve.
     pub fn find_field_byte(
         &self,
-        field_id: u64,
-        caret: usize,
+        focus: FocusedField,
         step: isize,
         x: Option<i32>,
         metrics: &mut impl FontMetrics,
     ) -> Option<CaretTarget> {
         let field = self.solved_field?;
         let elem = self.frame.elements()[field.index];
-        if elem.id != field_id {
+        if elem.id != focus.id {
             return None;
         }
+        let caret = focus.caret;
         let text = self.get_element_text(field.index);
         let size = self.find_text_size(field.index, metrics);
         let lines = &self.field_lines;
@@ -5899,15 +5912,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
         // @PERF One test sends a text input, a picture, a scroll container and a sticky element out of the loop, so an
         // element with none of them pays one test
         if (elem.layout_flags & MARKED_ELEMENT_BITS) != 0
-            && let Some(leaf) = self.capture_marked_element(
-                arena,
-                index,
-                elem.id,
-                elem.layout_flags,
-                elem.ext_idx,
-                elem.text_offset,
-                elem.text_len,
-            )?
+            && let Some(leaf) = self.capture_marked_element(arena, index, elem)?
         {
             elem.text_len = leaf.text_len;
             elem.layout_flags |= leaf.host_flags;
@@ -6005,12 +6010,17 @@ impl Pass0Visitor<'_> {
         &mut self,
         arena: &GuestArena,
         index: usize,
-        id: u64,
-        flags: u32,
-        ext_idx: u32,
-        offset: u32,
-        len: u32,
+        elem: &UiElement,
     ) -> Result<Option<CapturedLeaf>, LayoutError> {
+        let UiElement {
+            id,
+            layout_flags: flags,
+            ext_idx,
+            text_offset: offset,
+            text_len: len,
+            a11y_flags,
+            ..
+        } = *elem;
         // The error names the flags the guest wrote, without the bits Pass 0 set for a sizing block and a virtual block
         let refusal = LayoutError::UnsupportedLayoutFlags {
             index,
@@ -6042,7 +6052,9 @@ impl Pass0Visitor<'_> {
             });
         }
         if leaf_kind == TEXT_INPUT_LEAF {
-            let kept_len = self.capture_text_input(arena, index, id, offset, len, flags)?;
+            let is_masked = (a11y_flags & A11Y_PASSWORD) != 0;
+            let kept_len =
+                self.capture_text_input(arena, index, id, offset, len, flags, is_masked)?;
             return Ok(Some(CapturedLeaf {
                 text_len: kept_len,
                 host_flags: 0,
@@ -6149,7 +6161,7 @@ impl Pass0Visitor<'_> {
     }
 
     // @PERF Stays out of line like `copy_rgba_pixels`, so the copy of a text input and its record stay out of the Pass 0
-    // loop of the texts. Returns the length the field kept.
+    // loop of the texts. Returns the length of the frame text of the field, which for a password is its bullets.
     #[inline(never)]
     fn capture_text_input(
         &mut self,
@@ -6159,10 +6171,12 @@ impl Pass0Visitor<'_> {
         address: u32,
         capacity: u32,
         flags: u32,
+        is_masked: bool,
     ) -> Result<u32, LayoutError> {
+        let is_multiline = (flags & LAYOUT_TEXT_WRAP) != 0;
         let text_bytes = &mut *self.text_bytes;
         let start = text_bytes.len();
-        let copied = if is_text_input_id(id) {
+        let copied = if is_text_input_id(id) && !(is_masked && is_multiline) {
             arena.append_text_input(address, capacity, MAX_TEXT_BYTES, text_bytes)
         } else {
             Err(AppendError::InvalidRange)
@@ -6174,25 +6188,47 @@ impl Pass0Visitor<'_> {
                 AppendError::OutputFull => LayoutError::TextScratchOverflow,
             });
         }
-        self.text_inputs.push(TextInput {
-            id,
-            index,
-            guest_len: (text_bytes.len() - start) as u32,
-            capacity,
-            is_multiline: (flags & LAYOUT_TEXT_WRAP) != 0,
-        });
+        let guest_len = (text_bytes.len() - start) as u32;
         self.snap_text_offsets[index] = start as u32;
         self.has_invalid_text |= is_continuation_byte_at(text_bytes, start);
         // A field of one line drops the line breaks its guest wrote, like an input of a browser, so its text and its copy
         // stay on one line. The check comes first, so a character that a line break cuts fails the frame.
-        if (flags & LAYOUT_TEXT_WRAP) == 0 {
-            if str::from_utf8(&text_bytes[start..]).is_ok() {
-                remove_line_breaks(text_bytes, start);
-            } else {
-                self.has_invalid_text = true;
-            }
+        let is_valid = is_multiline || str::from_utf8(&text_bytes[start..]).is_ok();
+        if !is_multiline && is_valid {
+            remove_line_breaks(text_bytes, start);
         }
-        Ok((text_bytes.len() - start) as u32)
+        self.has_invalid_text |= !is_valid;
+        let text_len = text_bytes.len() - start;
+        self.text_inputs.push(TextInput {
+            id,
+            index,
+            guest_len,
+            capacity,
+            is_multiline,
+            is_masked,
+            text_start: start as u32,
+            text_len: text_len as u32,
+        });
+        if !is_masked || !is_valid {
+            return Ok(text_len as u32);
+        }
+        // @SECURITY The frame text of a password is its bullets, so every reader of the frame text in the Host draws, hit
+        // tests, selects and inspects them, and only the field copy reads the text the guest wrote before them
+        let char_count = (text_bytes[start..].iter())
+            .filter(|&&byte| (byte & 0xC0) != 0x80)
+            .count();
+        let mask_len = char_count * MASK_CHAR.len_utf8();
+        if mask_len > MAX_TEXT_BYTES - text_bytes.len() {
+            cold_path();
+            return Err(LayoutError::TextScratchOverflow);
+        }
+        self.snap_text_offsets[index] = text_bytes.len() as u32;
+        let mut encoded = [0; 4];
+        let mask = MASK_CHAR.encode_utf8(&mut encoded).as_bytes();
+        for _ in 0..char_count {
+            text_bytes.extend_from_slice(mask);
+        }
+        Ok(mask_len as u32)
     }
 }
 

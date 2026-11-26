@@ -17,6 +17,7 @@ use crate::sandbox::test_support::test_header;
 use crate::scale::{CQ_PROGRESS_ONE, ZOOM_STEPS, compose_scale};
 use crate::scroll::{HORIZONTAL, SCROLLBAR_BAND_PX, THUMB_HOT_FILL, THUMB_REST_FILL, VERTICAL};
 use crate::settings::SettingsState;
+use crate::text_edit::TextEdit;
 use crate::view::image_decodes::ImageDecodes;
 use nak_abi::{
     A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDED, A11Y_MODAL, A11Y_TOGGLED, BORDER_BOTTOM, BORDER_LEFT,
@@ -8142,6 +8143,54 @@ fn a_text_input_draws_the_ellipsis_only_while_it_lacks_the_focus() {
     let (unfocused, _) = solve_drawn_glyphs(&mut solver, None, None);
     let (focused, _) = solve_drawn_glyphs(&mut solver, None, Some(FOCUS_AT_START));
     assert_eq!([unfocused.as_str(), focused.as_str()], ["abcd…", "abcdefg"]);
+}
+
+// Catches a password whose frame text keeps what the guest wrote, which every pass, hit test and inspector of the Host reads,
+// a field copy that starts from the bullets or from the line break Pass 0 dropped, and a caret the field copy hands the
+// solver as a byte of the text, which lands inside the bullets of the characters before it.
+#[test]
+fn pass0_draws_a_password_as_one_bullet_for_each_character_and_keeps_its_text_for_the_field_copy() {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let mut solver = LayoutSolver::new();
+    arena.write_text_input(layout.data_offset, 7, "aé b\nc".as_bytes());
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..Default::default()
+    };
+    let field = UiElement {
+        id: FIELD,
+        parent_idx: 0,
+        layout_flags: TEXT_INPUT_LEAF,
+        a11y_flags: A11Y_PASSWORD,
+        text_offset: layout.data_offset,
+        text_len: 16,
+        width: 200,
+        height: 30,
+        font_size: 20,
+        text_color: HOST_TEXT_COLOR,
+        ..Default::default()
+    };
+    assert_eq!(arena.capture(&mut solver, &[root, field], 0), Ok(()));
+    let bullets = MASK_CHAR.to_string().repeat(5);
+    let input = solver.find_text_input(FIELD).unwrap();
+    assert_eq!(solver.frame_text(1), bullets);
+    assert_eq!(
+        (solver.get_field_text(&input), input.guest_len),
+        ("aé bc", 7)
+    );
+
+    let mut edit = TextEdit::new(solver.get_field_text(&input), 16, false, true);
+    let mut solve_caret_x = |edit: &TextEdit| {
+        let (drawn, _) = solve_drawn_glyphs(&mut solver, None, Some(edit.to_focused_field(FIELD)));
+        assert_eq!(drawn, bullets);
+        solver.get_caret_rect().unwrap().min_x
+    };
+    edit.place_caret(0, false);
+    let start_x = solve_caret_x(&edit);
+    edit.place_caret("aé".len(), false);
+    let two_bullets = measure_text_width(&mut DeterministicAtlas::default(), &bullets[..6], 20);
+    assert_eq!(solve_caret_x(&edit) - start_x, two_bullets);
 }
 
 // Catches a text with `FONT_ELLIPSIS` that keeps its whole width in a row too narrow for it and the box beside it, which

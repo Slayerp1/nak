@@ -250,6 +250,16 @@ impl GlyphBitmaps for DeterministicAtlas {
     }
 }
 
+#[derive(Default)]
+struct DrawnGlyphs(String);
+
+impl GlyphBitmaps for DrawnGlyphs {
+    fn find_glyph(&mut self, ch: char, font_size: u16, phase: u8) -> Option<GlyphBitmap> {
+        self.0.push(ch);
+        DeterministicAtlas::default().find_glyph(ch, font_size, phase)
+    }
+}
+
 /// `DeterministicAtlas` with a count of the advances it measured.
 #[derive(Default)]
 struct CountingAtlas {
@@ -934,6 +944,31 @@ fn collect_listed_spans(solver: &LayoutSolver, indices: &[usize]) -> Vec<[i32; 3
         .iter()
         .flat_map(|&index| collect_spans(solver, index..index + 1))
         .collect()
+}
+
+fn solve_drawn_glyphs(
+    solver: &mut LayoutSolver,
+    selection: Option<TextSelection>,
+    focus: Option<FocusedField>,
+) -> (String, Vec<GpuPrimitive>) {
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let mut fonts = Fonts {
+        metrics: DeterministicAtlas::default(),
+        glyphs: DrawnGlyphs::default(),
+    };
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, 300, 300),
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        selection,
+        focus,
+        &mut fonts,
+        &mut prims,
+    );
+    let glyphs = filter_primitives(&prims[..solved.emitted_primitives], PRIM_KIND_GLYPH_GRAY);
+    (fonts.glyphs.0, glyphs.into_iter().copied().collect())
 }
 
 fn solve_at(solver: &mut LayoutSolver, view_w: i32, scroll_y: i32) {
@@ -5279,7 +5314,6 @@ fn a_picture_whose_visit_failed_keeps_the_guest_sizing_bit_in_the_first_error() 
         ..build_encoded_picture(starts[0], FILES[0])
     };
     let scrolled = PIXELS_LEAF | LAYOUT_HOST_SIZED | LAYOUT_SCROLL_Y;
-    let reserved_font = flagged.font_size | FONT_RESERVED_BITS;
     let cases = [
         (
             UiElement {
@@ -5299,16 +5333,6 @@ fn a_picture_whose_visit_failed_keeps_the_guest_sizing_bit_in_the_first_error() 
             LayoutError::UnsupportedLayoutFlags {
                 index: 1,
                 flags: scrolled,
-            },
-        ),
-        (
-            UiElement {
-                font_size: reserved_font,
-                ..flagged
-            },
-            LayoutError::ReservedFontBit {
-                index: 1,
-                font_size: reserved_font,
             },
         ),
     ];
@@ -7952,13 +7976,199 @@ fn underline_and_strikethrough_draw_one_rect_per_line_from_the_metrics_in_the_te
     );
 }
 
+// Catches a text with `FONT_ELLIPSIS` that draws glyphs past its box at 100 % or 125 %, a cut that keeps fewer characters
+// than the room `…` leaves, a space kept before `…`, and `…` after a text that fits.
+#[test]
+fn a_line_wider_than_its_box_ends_with_the_ellipsis_inside_the_box_at_every_scale() {
+    for scale_permille in [1000, 1250] {
+        let draw = |text: &str| {
+            let mut solver = LayoutSolver::new();
+            solver.set_scale(scale_permille);
+            let mut ui = solver.begin_host_frame(0);
+            let style = Style::new().w(60).font_size(20).text_color(HOST_TEXT_COLOR);
+            ui.container(Style::new(), |ui| ui.text(style.ellipsis(), text));
+            let (drawn, glyphs) = solve_drawn_glyphs(&mut solver, None, None);
+            let rect = solver.get_node_rect(1);
+            let right = (rect.x + rect.w) as f32;
+            assert!(
+                glyphs
+                    .iter()
+                    .all(|glyph| glyph.pos[0] + glyph.size[0] <= right),
+                "{scale_permille}"
+            );
+            drawn
+        };
+        assert_eq!(draw("abcdefghij"), "abcd…", "{scale_permille}");
+        assert_eq!(draw("abc defgh"), "abc…", "{scale_permille}");
+        assert_eq!(draw("abc"), "abc", "{scale_permille}");
+    }
+}
+
+// Catches a wrapped text with `FONT_ELLIPSIS` that draws more lines than its height holds, a last line without `…` while
+// words follow it, `…` on a text whose lines all fit, and a centered clamp placed by the lines it hides.
+#[test]
+fn a_wrapped_text_bounded_to_two_lines_draws_two_and_ends_the_second_with_the_ellipsis() {
+    let draw = |bound: fn(Style) -> Style| {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        let text = Style::new().wrap().ellipsis().w(60).font_size(20);
+        ui.container(Style::new(), |ui| {
+            ui.text(bound(text.text_color(HOST_TEXT_COLOR)), "aaaa bbbbb cc")
+        });
+        let (drawn, glyphs) = solve_drawn_glyphs(&mut solver, None, None);
+        let top = glyphs
+            .iter()
+            .map(|glyph| glyph.pos[1])
+            .fold(f32::MAX, f32::min);
+        (drawn, top - solver.get_node_rect(1).y as f32)
+    };
+    assert_eq!(draw(|text| text.h(50)).0, "aaaabbbb…");
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let style = Style::new().ellipsis().w(60).h(50).font_size(20);
+    ui.container(Style::new(), |ui| {
+        ui.text(style.text_color(HOST_TEXT_COLOR), "aa\nbb\n")
+    });
+    assert_eq!(solve_drawn_glyphs(&mut solver, None, None).0, "aabb");
+    assert_eq!(draw(|text| text).0, "aaaabbbbb cc");
+    let centered = draw(|text| text.h(70).center_main().center_cross());
+    assert_eq!(centered, ("aaaabbbb…".to_string(), 10.0));
+}
+
+// Catches a press on `…` that lands on a hidden character under it, a selection of hidden bytes that leaves `…` unmarked,
+// and a copy that keeps only the drawn characters.
+#[test]
+fn the_ellipsis_stands_for_the_hidden_bytes_under_a_press_a_selection_and_a_copy() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let style = Style::new().w(60).font_size(20).text_color(HOST_TEXT_COLOR);
+    ui.container(Style::new(), |ui| ui.text(style.ellipsis(), "abcdefghij"));
+    solve_drawn_glyphs(&mut solver, None, None);
+    let hit = |x| {
+        let hit = solver.hit_test_text_pos(x, 5, false, false, &mut DeterministicAtlas::default());
+        hit.unwrap().pos.byte_offset
+    };
+    assert_eq!([hit(2), hit(30), hit(50), hit(59)], [0, 3, 10, 10]);
+    let hit_glyph = solver
+        .hit_test_text_pos(50, 5, false, true, &mut DeterministicAtlas::default())
+        .unwrap();
+    assert_eq!(hit_glyph.pos.byte_offset, 9);
+    let select = |start, end| TextSelection {
+        anchor: TextPos {
+            element_index: 1,
+            byte_offset: start,
+        },
+        focus: TextPos {
+            element_index: 1,
+            byte_offset: end,
+        },
+        element_count: 2,
+    };
+    assert_eq!(
+        solver.collect_selected_text(select(2, 10)).as_deref(),
+        Some("cdefghij")
+    );
+    let mut solve_selection_box = |start, end| {
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let solved = solver.solve(
+            ClipRect::from_viewport(0, 0, 300, 300),
+            &ScrollStates::default(),
+            -1,
+            -1,
+            0,
+            Some(select(start, end)),
+            None,
+            &mut DeterministicFonts::default(),
+            &mut prims,
+        );
+        let selection = (prims[..solved.emitted_primitives].iter())
+            .find(|prim| prim.bg_color == SELECTION_COLOR)
+            .unwrap();
+        [selection.pos[0], selection.size[0]]
+    };
+    assert_eq!(solve_selection_box(2, 10), [24.0, 36.0]);
+    assert_eq!(solve_selection_box(6, 9), [48.0, 12.0]);
+    assert_eq!(solve_selection_box(1, 3), [12.0, 24.0]);
+}
+
+// Catches a paragraph of a text without wrap whose `…` hides the bytes of the next paragraph, and a double click on `…`
+// that lands on the line break after the hidden bytes, which selects a character nobody sees.
+#[test]
+fn a_text_without_wrap_cuts_each_paragraph_and_a_double_click_on_the_ellipsis_takes_its_last_word()
+{
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let style = Style::new().w(60).font_size(20).text_color(HOST_TEXT_COLOR);
+    ui.container(Style::new(), |ui| {
+        ui.text(style.ellipsis(), "abcdefghij\nklmnopqrst")
+    });
+    assert_eq!(solve_drawn_glyphs(&mut solver, None, None).0, "abcd…klmn…");
+    let hit = |y, picks_glyph_cell| {
+        let mut atlas = DeterministicAtlas::default();
+        let hit = solver.hit_test_text_pos(50, y, false, picks_glyph_cell, &mut atlas);
+        hit.unwrap().pos.byte_offset
+    };
+    assert_eq!(
+        [hit(5, false), hit(5, true), hit(30, false), hit(30, true)],
+        [10, 9, 21, 20]
+    );
+    let text = solver.get_element_text(1);
+    let word =
+        crate::text_edit::find_unit_range(text, hit(5, true), crate::text_edit::TextUnit::Word);
+    assert_eq!(&text[word], "abcdefghij");
+}
+
+// Catches a text input with `FONT_ELLIPSIS` that draws its whole text while it lacks the focus, and a focused field that
+// cuts its text, which hides the characters its caret moves over.
+#[test]
+fn a_text_input_draws_the_ellipsis_only_while_it_lacks_the_focus() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let field = Style::new()
+        .w(60)
+        .h(30)
+        .font_size(20)
+        .text_color(HOST_TEXT_COLOR);
+    ui.container(Style::new(), |ui| {
+        ui.text_field_copy(field.ellipsis().id(FIELD), "abcdefghij")
+    });
+    let (unfocused, _) = solve_drawn_glyphs(&mut solver, None, None);
+    let (focused, _) = solve_drawn_glyphs(&mut solver, None, Some(FOCUS_AT_START));
+    assert_eq!([unfocused.as_str(), focused.as_str()], ["abcd…", "abcdefg"]);
+}
+
+// Catches a text with `FONT_ELLIPSIS` that keeps its whole width in a row too narrow for it and the box beside it, which
+// pushes the box out of the row, and a text without the bit that shrinks under its characters.
+#[test]
+fn a_text_with_the_ellipsis_shrinks_beside_a_fixed_box_in_a_row_too_narrow_for_both() {
+    let solve_spans = |title: Style| {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().row().w(100), |ui| {
+            ui.text(title, "abcdefghij");
+            ui.element(Style::new().w(40).h(10));
+        });
+        solve_at(&mut solver, 300, 0);
+        collect_spans(&solver, 1..3)
+    };
+    let title = Style::new().font_size(20);
+    assert_eq!(solve_spans(title.ellipsis()), [[0, 0, 60], [60, 0, 40]]);
+    assert_eq!(solve_spans(title), [[0, 0, 119], [119, 0, 40]]);
+}
+
 // Catches a Pass 0 that still refuses the style bits of `font_size` or the baseline, which fails every guest that uses them,
 // and a guest frame whose row on the baseline lays its children out by their tops, because Pass 0 left the frame unmarked.
 #[test]
 fn pass0_accepts_every_style_of_the_font_and_a_guest_row_lines_up_on_the_baseline() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
-    let font_size = 16 | FONT_BOLD | FONT_ITALIC | FONT_MONO | FONT_UNDERLINE | FONT_STRIKETHROUGH;
+    let font_size = 16
+        | FONT_BOLD
+        | FONT_ITALIC
+        | FONT_MONO
+        | FONT_UNDERLINE
+        | FONT_STRIKETHROUGH
+        | FONT_ELLIPSIS;
     let row = UiElement {
         parent_idx: u32::MAX,
         layout_flags: CONTAINER_ROW | BASELINE_CROSS,

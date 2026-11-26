@@ -87,6 +87,8 @@ const FIRST_SLIDER_PERMILLE: u16 = 300;
 const DISABLED_SLIDER_PERMILLE: u16 = 600;
 const DISCLOSURE: u64 = id("disclosure");
 const DISCLOSURE_CARD_WIDTH: u16 = 320;
+const TEXT_CARD_WIDTH: u16 = 240;
+const TWO_LINES_HEIGHT: u16 = 40;
 const LINK: u64 = id("link");
 const SWATCH_SIZE: u16 = 32;
 #[rustfmt::skip]
@@ -677,6 +679,7 @@ fn write_widget_cards(ui: &mut Ui, app: &App) {
             write_disclosure(ui, app)
         });
         ui.container(card, write_swatches);
+        ui.container(card.w(TEXT_CARD_WIDTH), write_cut_texts);
     });
 }
 
@@ -726,6 +729,23 @@ fn write_disclosure(ui: &mut Ui, app: &App) {
         );
         ui.link(DISABLED_ID, "Disabled link");
     });
+}
+
+fn write_cut_texts(ui: &mut Ui) {
+    ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
+        let title = Style::new().bold().ellipsis();
+        ui.text(title, "A title longer than its card");
+        ui.badge("New", Tone::Info);
+    });
+    let note = Style::new()
+        .wrap()
+        .ellipsis()
+        .text_color(ui.theme.text_muted)
+        .max_h(TWO_LINES_HEIGHT);
+    ui.text(
+        note,
+        "A paragraph that wraps keeps to two lines and ends with an ellipsis where the rest of its words would go.",
+    );
 }
 
 fn write_swatches(ui: &mut Ui) {

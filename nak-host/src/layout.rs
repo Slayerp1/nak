@@ -33,8 +33,8 @@ use nak_abi::{
     EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_MASK_BITS,
     EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
     EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
-    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ITALIC, FONT_MONO,
-    FONT_PX_MASK, FONT_RESERVED_BITS, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
+    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
+    FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
     FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
     ICON_COUNT, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE,
     IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SLOT_NONE,
@@ -66,6 +66,7 @@ pub(crate) const PIXELS_LEAF: u32 = LEAF_PIXELS << LEAF_KIND_SHIFT;
 /// The bits of `font_size` that pick the face of a text, which the glyphs and the metrics of a size are kept by.
 pub(crate) const FONT_FACE_BITS: u16 = FONT_BOLD | FONT_ITALIC | FONT_MONO;
 const FONT_DECORATION_BITS: u16 = FONT_UNDERLINE | FONT_STRIKETHROUGH;
+const ELLIPSIS: &str = "\u{2026}";
 const LINEAR_SENT_WATCHES: usize = 32;
 const BASELINE_CROSS: u32 = ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
 // The bits of `layout_flags` this Host does not lay out yet, and the bits of the Host
@@ -88,7 +89,7 @@ const MARKED_ELEMENT_BITS: u32 =
 static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
     element_bytes(
         UNSUPPORTED_LAYOUT_BITS,
-        FONT_RESERVED_BITS,
+        0,
         0,
         UNSUPPORTED_DIR_AND_LEVEL_BITS,
         !A11Y_KNOWN_BITS,
@@ -355,10 +356,6 @@ pub enum LayoutError {
         index: usize,
         flags: u32,
     },
-    ReservedFontBit {
-        index: usize,
-        font_size: u16,
-    },
     UnsupportedSemantics {
         index: usize,
         role: u8,
@@ -451,10 +448,6 @@ impl fmt::Display for LayoutError {
             Self::UnsupportedLayoutFlags { index, flags } => write!(
                 f,
                 "element {index} has the layout flags {flags:#010x}, with a value this Host does not lay out"
-            ),
-            Self::ReservedFontBit { index, font_size } => write!(
-                f,
-                "element {index} sets a reserved bit of its font size {font_size:#06x}"
             ),
             Self::UnsupportedSemantics {
                 index,
@@ -565,12 +558,6 @@ impl LayoutError {
     #[cold]
     #[inline(never)]
     fn from_unsupported_element(index: usize, elem: &UiElement) -> Self {
-        if (elem.font_size & FONT_RESERVED_BITS) != 0 {
-            return Self::ReservedFontBit {
-                index,
-                font_size: elem.font_size,
-            };
-        }
         if has_unsupported_semantics(elem) {
             return Self::UnsupportedSemantics {
                 index,
@@ -2068,6 +2055,7 @@ impl LayoutSolver {
             return None;
         }
         let index = self.find_selectable_text_at(mouse_x, mouse_y, metrics)?;
+        let text = self.get_element_text(index);
         let mouse_x = i64::from(mouse_x);
         let mouse_y = i64::from(mouse_y);
         let mut hit_on_line = None;
@@ -2077,11 +2065,11 @@ impl LayoutSolver {
             first_line_start.get_or_insert(line.byte_offset);
             let bottom_y = line.top_y + line.line_h;
             if mouse_y >= line.top_y && mouse_y < bottom_y {
-                let line_x = clamp_to_i32(mouse_x - line.start_x);
-                let offset = find_nearest_char_boundary(size, line.text, line_x, picks_glyph_cell);
-                hit_on_line = Some(line.byte_offset + offset);
+                let line_x = mouse_x - line.start_x;
+                let byte = line.find_byte_at(size, text, line_x, picks_glyph_cell);
+                hit_on_line = Some(byte);
             } else if mouse_y >= bottom_y {
-                last_line_end = Some(line.byte_offset + line.text.len());
+                last_line_end = Some(line.end_byte());
             }
         });
         let byte_offset = if extends_selection {
@@ -2110,12 +2098,12 @@ impl LayoutSolver {
         let index = self
             .find_field_index(field_id)
             .filter(|&index| index < self.count_solved_nodes())?;
+        let text = self.get_element_text(index);
         let mut byte = None;
         self.for_each_visible_element_line(index, metrics, |size, line| {
             if byte.is_none() || line.top_y <= i64::from(mouse_y) {
-                let line_x = clamp_to_i32(i64::from(mouse_x) - line.start_x);
-                let offset = find_nearest_char_boundary(size, line.text, line_x, picks_glyph_cell);
-                byte = Some(line.byte_offset + offset);
+                let line_x = i64::from(mouse_x) - line.start_x;
+                byte = Some(line.find_byte_at(size, text, line_x, picks_glyph_cell));
             }
         });
         byte
@@ -3063,8 +3051,7 @@ impl LayoutSolver {
             if !is_overlay(flags) && !(is_row && is_expand_w) {
                 grown_w += pref_w - i64::from(node.full_pref_w);
             }
-            let keeps_pref_w = is_pixels(flags) || (has_text && (flags & LAYOUT_TEXT_WRAP) == 0);
-            let min_w = if keeps_pref_w {
+            let min_w = if keeps_preferred_width(&elem) {
                 pref_w
             } else {
                 let row_gaps = if container_mode(flags) == CONTAINER_ROW {
@@ -3517,7 +3504,9 @@ impl LayoutSolver {
                 let [inner_w, inner_h] = [node.inner_w, node.inner_h].map(i64::from);
                 let size = self.find_text_size(index, metrics);
                 let text = self.get_element_text(index);
-                let text_top = calculate_text_top(text, size, flags, inner_w, inner_h);
+                let line_h = i64::from(size.line_height());
+                let max_lines = calculate_max_lines(elem.font_size, inner_h, line_h);
+                let text_top = calculate_text_top(text, size, flags, inner_w, inner_h, max_lines);
                 return Some(top + text_top + i64::from(size.ascent()));
             }
             let first = self.intrinsic[index].first_child;
@@ -3775,7 +3764,9 @@ impl LayoutSolver {
     }
 
     // @PERF Runs for the first row in deficit after a Pass 1, so a frame whose rows all fit pays nothing for the minimum widths. Written into Pass 1 they left a fresh frame of the 100,006 element dashboard 8 to 10 % slower
-    // @INVARIANT The reverse order hands every node the minimum of its children before its own visit. A node with a text that does not wrap or with a pixel buffer keeps its preferred width, which for a leaf is its text, its caret and its padding
+    // @INVARIANT The reverse order hands every node the minimum of its children before its own visit. A node with a text
+    // that does not wrap and is not cut with `…`, or with a pixel buffer, keeps its preferred width, which for a leaf is its
+    // text, its caret and its padding
     #[cold]
     #[inline(never)]
     fn measure_min_widths(&mut self) {
@@ -3785,8 +3776,7 @@ impl LayoutSolver {
             let elem = self.frame.elements()[i];
             let flags = elem.layout_flags;
             let pref_w = i64::from(self.intrinsic[i].pref_w);
-            let has_text = elem.text_len > 0 || is_text_input(flags);
-            let keeps_pref_w = is_pixels(flags) || (has_text && (flags & LAYOUT_TEXT_WRAP) == 0);
+            let keeps_pref_w = keeps_preferred_width(&elem);
             let mut min_w = if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
                 0
             } else if elem.width > 0 {
@@ -4198,10 +4188,20 @@ impl LayoutSolver {
                     };
                     let measure_span = |size: &mut M::Size, bytes: &Range<usize>| {
                         let start = bytes.start.max(line.byte_offset);
-                        let end = bytes.end.min(line_end);
+                        let end = bytes.end.min(line.end_byte());
                         (start < end).then(|| {
-                            let box_x = line.start_x + measure_to(size, start);
-                            (box_x, line.start_x + measure_to(size, end) - box_x)
+                            let [start_x, end_x] = match line.ellipsis {
+                                Some(ellipsis) if end > line_end => {
+                                    let start_x = if start >= line_end {
+                                        ellipsis.x
+                                    } else {
+                                        measure_to(size, start)
+                                    };
+                                    [start_x, ellipsis.end_x]
+                                }
+                                _ => [measure_to(size, start), measure_to(size, end)],
+                            };
+                            (line.start_x + start_x, end_x - start_x)
                         })
                     };
                     let selection_span =
@@ -4214,45 +4214,54 @@ impl LayoutSolver {
 
                     let baseline_y = line.top_y + line.ascent;
                     let mut pen_x_26_6 = 0i64;
-                    for ch in line.text.chars() {
-                        let phase = ((pen_x_26_6 >> 4) & 3) as u8;
-                        let pen_x = line.start_x + (pen_x_26_6 >> 6);
-                        pen_x_26_6 += i64::from(size.measure_advance_26_6(ch));
-                        // @INVARIANT The ink of a glyph stays within one em of its advance box. A glyph whose box lies
-                        // an em past the clip of its text draws nothing, so Pass 4 rasterizes it into no page
-                        let em = i64::from(line.font_size & FONT_PX_MASK);
-                        if pen_x - em >= i64::from(text_clip.max_x)
-                            || line.start_x + (pen_x_26_6 >> 6) + em <= i64::from(text_clip.min_x)
-                        {
-                            continue;
-                        }
-                        // @SECURITY A glyph past a full slot draws nothing, so Pass 4 rasterizes none of the text past it
-                        if is_slot_full {
-                            unwritten_glyphs += 1;
-                            continue;
-                        }
-                        let Some(m) = glyphs.find_glyph(ch, line.font_size, phase) else {
-                            unwritten_glyphs += 1;
-                            continue;
-                        };
-                        let gx = pen_x + (m.bearing_x as i64);
-                        let gy = baseline_y - (m.bearing_y as i64);
+                    let ellipsis = if line.ellipsis.is_some() {
+                        ELLIPSIS
+                    } else {
+                        ""
+                    };
+                    for part in [line.text, ellipsis] {
+                        for ch in part.chars() {
+                            let phase = ((pen_x_26_6 >> 4) & 3) as u8;
+                            let pen_x = line.start_x + (pen_x_26_6 >> 6);
+                            pen_x_26_6 += i64::from(size.measure_advance_26_6(ch));
+                            // @INVARIANT The ink of a glyph stays within one em of its advance box. A glyph whose box lies
+                            // an em past the clip of its text draws nothing, so Pass 4 rasterizes it into no page
+                            let em = i64::from(line.font_size & FONT_PX_MASK);
+                            if pen_x - em >= i64::from(text_clip.max_x)
+                                || line.start_x + (pen_x_26_6 >> 6) + em
+                                    <= i64::from(text_clip.min_x)
+                            {
+                                continue;
+                            }
+                            // @SECURITY A glyph past a full slot draws nothing, so Pass 4 rasterizes none of the text past it
+                            if is_slot_full {
+                                unwritten_glyphs += 1;
+                                continue;
+                            }
+                            let Some(m) = glyphs.find_glyph(ch, line.font_size, phase) else {
+                                unwritten_glyphs += 1;
+                                continue;
+                            };
+                            let gx = pen_x + (m.bearing_x as i64);
+                            let gy = baseline_y - (m.bearing_y as i64);
 
-                        // @INVARIANT A glyph beside the clip of its text draws nothing, and a visible line crosses that clip, so the box of every glyph written lies near the clip and inside `i32`
-                        let is_beside_clip = gx >= i64::from(text_clip.max_x)
-                            || gx + i64::from(m.width) <= i64::from(text_clip.min_x);
-                        if m.width > 0 && m.height > 0 && !is_beside_clip {
-                            let glyph_box = ClipRect::from_rect(
-                                gx as i32,
-                                gy as i32,
-                                m.width.into(),
-                                m.height.into(),
-                            );
-                            let glyph_kind = GpuPrimitive::pack_kind_and_offset(
-                                PRIM_KIND_GLYPH_GRAY,
-                                m.atlas_offset,
-                            );
-                            is_slot_full = write(glyph_box, text_color, glyph_kind);
+                            // @INVARIANT A glyph beside the clip of its text draws nothing, and a visible line crosses that
+                            // clip, so the box of every glyph written lies near the clip and inside `i32`
+                            let is_beside_clip = gx >= i64::from(text_clip.max_x)
+                                || gx + i64::from(m.width) <= i64::from(text_clip.min_x);
+                            if m.width > 0 && m.height > 0 && !is_beside_clip {
+                                let glyph_box = ClipRect::from_rect(
+                                    gx as i32,
+                                    gy as i32,
+                                    m.width.into(),
+                                    m.height.into(),
+                                );
+                                let glyph_kind = GpuPrimitive::pack_kind_and_offset(
+                                    PRIM_KIND_GLYPH_GRAY,
+                                    m.atlas_offset,
+                                );
+                                is_slot_full = write(glyph_box, text_color, glyph_kind);
+                            }
                         }
                     }
                     let line_w = (pen_x_26_6 + 63) >> 6;
@@ -4995,8 +5004,21 @@ impl LayoutSolver {
         let [halves_h, _] = calculate_text_halves_hv(flags);
 
         let text = self.get_element_text(index);
-        let base_y_offset = calculate_text_top(text, size, flags, inner_w, inner_h);
         let field = self.solved_field.filter(|field| field.index == index);
+        let max_lines = if field.is_none() {
+            calculate_max_lines(elem.font_size, inner_h, line_h)
+        } else {
+            i64::MAX
+        };
+        let cuts = max_lines != i64::MAX;
+        let ellipsis_26_6: i64 = if cuts {
+            (ELLIPSIS.chars())
+                .map(|ch| i64::from(size.measure_advance_26_6(ch)))
+                .sum()
+        } else {
+            0
+        };
+        let base_y_offset = calculate_text_top(text, size, flags, inner_w, inner_h, max_lines);
         let scroll_offset = if (flags & SCROLL_BITS) != 0 {
             let record = self.frame.find_scroll_record(index);
             record.map_or([0; 2], |at| self.frame.scroll_containers[at].offset)
@@ -5016,6 +5038,9 @@ impl LayoutSolver {
             wrap_limit,
             halves_h != 0,
             |size, line_str, line_w_px, byte_offset| {
+                if line_idx == max_lines {
+                    return ControlFlow::Break(());
+                }
                 let top_y = text_origin_y + line_idx * line_h;
                 let bottom_y = top_y + line_h;
                 line_idx += 1;
@@ -5027,8 +5052,18 @@ impl LayoutSolver {
                     return ControlFlow::Continue(());
                 }
 
+                let (line_str, ellipsis) = if cuts {
+                    let line_end = byte_offset + line_str.len();
+                    let is_last = line_idx == max_lines
+                        && text[line_end..].chars().any(|ch| !ch.is_whitespace());
+                    let hidden_end = if is_last { text.len() } else { line_end };
+                    cut_line(size, line_str, inner_w, ellipsis_26_6, is_last, hidden_end)
+                } else {
+                    (line_str, None)
+                };
+                let drawn_w = ellipsis.map_or(line_w_px, |ellipsis| ellipsis.end_x);
                 let start_x = if halves_h != 0 {
-                    text_origin_x + (((inner_w - line_w_px).max(0) * halves_h) >> 1)
+                    text_origin_x + (((inner_w - drawn_w).max(0) * halves_h) >> 1)
                 } else {
                     text_origin_x
                 };
@@ -5042,6 +5077,7 @@ impl LayoutSolver {
                         line_h,
                         ascent,
                         font_size,
+                        ellipsis,
                     },
                 );
                 ControlFlow::Continue(())
@@ -5159,8 +5195,8 @@ pub fn measure_text_width(metrics: &mut impl FontMetrics, text: &str, font_size:
     measure_unwrapped_text(size, text, true).w
 }
 
-/// The face and the size a solve draws `font_size` at, with the default size for a size of 0. The underline and the
-/// strikethrough bits draw no glyph, so they stay out.
+/// The face and the size a solve draws `font_size` at, with the default size for a size of 0. The underline, the
+/// strikethrough and the ellipsis bits pick no face, so they stay out.
 pub fn resolve_font_size(font_size: u16) -> u16 {
     let px = match font_size & FONT_PX_MASK {
         0 => DEFAULT_FONT_PX,
@@ -5198,6 +5234,43 @@ fn find_nearest_char_boundary(
     text.len()
 }
 
+#[inline(always)]
+fn cut_line<'a>(
+    size: &mut impl SizeMetrics,
+    line: &'a str,
+    inner_w: i64,
+    ellipsis_26_6: i64,
+    is_last: bool,
+    hidden_end: usize,
+) -> (&'a str, Option<LineEllipsis>) {
+    let limit_26_6 = inner_w * 64;
+    let room_26_6 = limit_26_6 - ellipsis_26_6;
+    let mut pen_26_6 = 0i64;
+    let mut end = 0;
+    let mut end_pen_26_6 = 0;
+    let mut overflows = false;
+    for (index, ch) in line.char_indices() {
+        pen_26_6 += i64::from(size.measure_advance_26_6(ch));
+        if pen_26_6 > limit_26_6 {
+            overflows = true;
+            break;
+        }
+        if pen_26_6 <= room_26_6 && !ch.is_whitespace() {
+            end = index + ch.len_utf8();
+            end_pen_26_6 = pen_26_6;
+        }
+    }
+    if !overflows && !is_last {
+        return (line, None);
+    }
+    let ellipsis = LineEllipsis {
+        x: (end_pen_26_6 + 63) >> 6,
+        end_x: (end_pen_26_6 + ellipsis_26_6 + 63) >> 6,
+        hidden_end,
+    };
+    (&line[..end], Some(ellipsis))
+}
+
 #[rustfmt::skip]
 struct ElementLine<'a> {
     text        : &'a str,
@@ -5207,6 +5280,44 @@ struct ElementLine<'a> {
     line_h      : i64,
     ascent      : i64,
     font_size   : u16,
+    ellipsis    : Option<LineEllipsis>,
+}
+
+impl ElementLine<'_> {
+    fn find_byte_at(
+        &self,
+        size: &mut impl SizeMetrics,
+        text: &str,
+        x: i64,
+        picks_glyph_cell: bool,
+    ) -> usize {
+        match self.ellipsis {
+            Some(ellipsis) if x >= ellipsis.x && picks_glyph_cell => {
+                let hidden = text[..ellipsis.hidden_end].trim_end_matches('\n');
+                (hidden.char_indices().next_back()).map_or(self.byte_offset, |(index, _)| index)
+            }
+            Some(ellipsis) if x >= ellipsis.x => ellipsis.hidden_end,
+            _ => {
+                let offset =
+                    find_nearest_char_boundary(size, self.text, clamp_to_i32(x), picks_glyph_cell);
+                self.byte_offset + offset
+            }
+        }
+    }
+
+    fn end_byte(&self) -> usize {
+        self.ellipsis
+            .map_or(self.byte_offset + self.text.len(), |ellipsis| {
+                ellipsis.hidden_end
+            })
+    }
+}
+
+#[derive(Copy, Clone)]
+struct LineEllipsis {
+    x: i64,
+    end_x: i64,
+    hidden_end: usize,
 }
 
 #[derive(Copy, Clone)]
@@ -6246,6 +6357,14 @@ const fn is_text_input(flags: u32) -> bool {
 }
 
 #[inline(always)]
+const fn keeps_preferred_width(elem: &UiElement) -> bool {
+    let flags = elem.layout_flags;
+    let has_text = elem.text_len > 0 || is_text_input(flags);
+    let cuts = (elem.font_size & FONT_ELLIPSIS) != 0;
+    is_pixels(flags) || (has_text && (flags & LAYOUT_TEXT_WRAP) == 0 && !cuts)
+}
+
+#[inline(always)]
 const fn is_pixels(flags: u32) -> bool {
     (flags & PIXELS_LEAF) != 0
 }
@@ -6301,19 +6420,28 @@ const fn calculate_text_halves_hv(flags: u32) -> [i64; 2] {
     }
 }
 
+const fn calculate_max_lines(font_size: u16, inner_h: i64, line_h: i64) -> i64 {
+    if (font_size & FONT_ELLIPSIS) == 0 {
+        return i64::MAX;
+    }
+    let lines = inner_h / if line_h > 1 { line_h } else { 1 };
+    if lines > 1 { lines } else { 1 }
+}
+
 fn calculate_text_top(
     text: &str,
     size: &mut impl SizeMetrics,
     flags: u32,
     inner_w: i64,
     inner_h: i64,
+    max_lines: i64,
 ) -> i64 {
     let [_, halves_v] = calculate_text_halves_hv(flags);
     if halves_v == 0 {
         return 0;
     }
     let wrap_limit = ((flags & LAYOUT_TEXT_WRAP) != 0).then_some(inner_w);
-    let total_lines = count_text_lines(text, size, wrap_limit);
+    let total_lines = count_text_lines(text, size, wrap_limit).min(max_lines);
     ((inner_h - total_lines * i64::from(size.line_height())).max(0) * halves_v) >> 1
 }
 

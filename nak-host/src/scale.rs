@@ -79,8 +79,8 @@ pub const fn to_device_size(px: u32, scale_permille: u16) -> u32 {
     }
 }
 
-/// The font size a solve at `scale_permille` draws `font_size` at, with the default size for a size of 0 and the bits of
-/// its face and its lines kept.
+/// The font size a solve at `scale_permille` draws `font_size` at, with the default size for a size of 0 and every bit
+/// above the size kept.
 #[inline(always)]
 pub fn to_device_font_size(font_size: u16, scale_permille: u16) -> u16 {
     let font_px = resolve_font_size(font_size) & FONT_PX_MASK;

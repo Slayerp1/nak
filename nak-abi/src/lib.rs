@@ -1355,7 +1355,7 @@ const _: () = {
         FONT_MONO,
         FONT_UNDERLINE,
         FONT_STRIKETHROUGH,
-        FONT_RESERVED_BITS,
+        FONT_ELLIPSIS,
     ];
     let mut covered = 0u16;
     let mut i = 0;

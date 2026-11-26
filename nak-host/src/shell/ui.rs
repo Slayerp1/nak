@@ -10,8 +10,8 @@ use crate::scale::{to_device_font_size, to_device_px, to_logical_offset, to_logi
 use crate::view::{BarReveal, Guest, View};
 use nak_abi::{DISABLED_ID, icon};
 use nak_ui::{
-    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ICON_FONT_SIZE, Style, TAB_FONT_SIZE,
-    TAB_MIN_WIDTH, Theme, Tone, Ui, Variant, calculate_tab_label_width, icon_text, id, item_id,
+    BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ICON_FONT_SIZE, Style, TAB_MIN_WIDTH, Theme,
+    Tone, Ui, Variant, icon_text, id, item_id,
 };
 
 pub(super) const BAR_PADDING_X: u16 = 4;
@@ -62,7 +62,6 @@ const AUTOSCROLL_RING_PX: u16 = 22;
 const AUTOSCROLL_DOT_PX: u16 = 4;
 const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
 const TAB_TITLE_SEPARATOR: &str = " | ";
-const TAB_TITLE_CUT: &str = "..";
 const BAR_STYLE: Style = Style::new()
     .row()
     .center_cross()
@@ -107,9 +106,7 @@ pub(super) fn write_window_bar(
                 let width = strip.tab_width(index);
                 let is_active = index == active;
                 let dot_color = pick_trust_color(tab, theme);
-                let label_width = calculate_tab_label_width(width, is_active, dot_color.is_some());
                 let title = format_tab_title(tab);
-                let title = fit_tab_title(metrics, title, label_width, scale_permille);
                 ui.tab(
                     item_id(TAB_ID_NAME, tab.serial),
                     item_id(TAB_CLOSE_ID_NAME, tab.serial),
@@ -342,27 +339,6 @@ fn format_tab_title(tab: &Tab) -> Cow<'_, str> {
         titles.len(),
         titles.join(TAB_TITLE_SEPARATOR)
     ))
-}
-
-fn fit_tab_title<'a>(
-    metrics: &mut TextMetrics,
-    title: Cow<'a, str>,
-    width: u16,
-    scale_permille: u16,
-) -> Cow<'a, str> {
-    let font_size = to_device_font_size(TAB_FONT_SIZE, scale_permille);
-    let device_w = i32::from(to_device(width, scale_permille));
-    if measure_text_width(metrics, &title, font_size) <= device_w {
-        return title;
-    }
-    let room = device_w - measure_text_width(metrics, TAB_TITLE_CUT, font_size);
-    let end = title
-        .char_indices()
-        .map(|(index, _)| index)
-        .take_while(|&index| measure_text_width(metrics, &title[..index], font_size) <= room)
-        .last()
-        .unwrap_or(0);
-    Cow::Owned(format!("{}{TAB_TITLE_CUT}", title[..end].trim_end()))
 }
 
 fn pick_trust_color(tab: &Tab, theme: &Theme) -> Option<u32> {

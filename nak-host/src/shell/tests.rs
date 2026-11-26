@@ -44,7 +44,7 @@ use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructio
 use decode_threads::DecodeReply;
 use nak_abi::{
     A11Y_DISABLED, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN,
-    EVENT_KEY_UP, EVENT_TEXT_COMMITTED, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
+    EVENT_KEY_UP, EVENT_TEXT_COMMITTED, FONT_ELLIPSIS, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
     FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
     IMAGE_SLOT_NONE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
     LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, POINTER_ACTION_DOWN,
@@ -52,7 +52,7 @@ use nak_abi::{
     PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, ROLE_BUTTON, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER,
     UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL, key,
 };
-use nak_ui::{TAB_FONT_SIZE, Theme};
+use nak_ui::Theme;
 use winit::event::MouseButton;
 use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home, PageDown, Space};
 
@@ -5750,8 +5750,8 @@ fn the_capture_hint_takes_its_room_from_the_tabs() {
     assert!(devtools.x + devtools.w <= 1280 - i32::from(BAR_PADDING_X));
 }
 
-// Catches a split tab that names only the active View, a title that runs past the label of the tab, and a green dot while one nak
-// link of the tab has no key.
+// Catches a split tab that names only the active View, a title whose glyphs run past the label of the tab, and a green dot
+// while one nak link of the tab has no key.
 #[test]
 fn a_split_tab_lists_every_view_inside_its_label_with_the_dot_of_the_least_trusted_link() {
     let open_remote_guest = |link: &str| {
@@ -5776,19 +5776,32 @@ fn a_split_tab_lists_every_view_inside_its_label_with_the_dot_of_the_least_trust
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
     shell.load_into_view(1, Ok(open_remote_guest(unverified)), 1280, 800);
     let mut buffers = FrameBuffers::new();
-    buffers.draw(&mut shell);
+    let frame = buffers.draw(&mut shell);
     let tab_index = find_tab_element(&shell);
-    let elements = shell.shell_solver.elements();
-    let title = shell.shell_solver.get_element_text(tab_index + 2);
+    let solver = &shell.shell_solver;
+    let elements = solver.elements();
+    let label = tab_index + 2;
+    let title = solver.get_element_text(label);
     assert!(
-        title.starts_with("(2) verified_") && title.ends_with(".."),
+        title.starts_with("(2) verified_") && title.contains(" | unverified_"),
         "{title}"
     );
-    let title_w = measure_text_width(&mut HostFonts::new().metrics, title, TAB_FONT_SIZE);
-    assert!(
-        title_w <= i32::from(elements[tab_index + 2].width),
-        "{title_w}"
+    assert_ne!(elements[label].font_size & FONT_ELLIPSIS, 0);
+    let rect = solver.get_node_rect(label);
+    let [left, right] = [rect.x, rect.x + rect.w].map(|x| x as f32);
+    let [top, bottom] = [rect.y, rect.y + rect.h].map(|y| y as f32);
+    let glyphs = filter_primitives(
+        &buffers.primitives[..frame.primitive_count],
+        PRIM_KIND_GLYPH_GRAY,
     );
+    let label_glyphs: Vec<_> = (glyphs.into_iter())
+        .filter(|glyph| (left..right).contains(&glyph.pos[0]))
+        .filter(|glyph| (top..bottom).contains(&glyph.pos[1]))
+        .collect();
+    assert!(!label_glyphs.is_empty());
+    for glyph in label_glyphs {
+        assert!(glyph.pos[0] + glyph.size[0] <= right, "{glyph:?}");
+    }
     assert_eq!(elements[tab_index + 1].bg_color, Theme::MOCHA.text_muted);
 
     let tab = shell.get_tab_mut();

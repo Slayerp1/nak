@@ -135,8 +135,11 @@ pub const FONT_MONO: u16 = 1 << 12;
 pub const FONT_UNDERLINE: u16 = 1 << 13;
 /// Draws a line through every line of the text of an element, in its `text_color`.
 pub const FONT_STRIKETHROUGH: u16 = 1 << 14;
-/// The bit of `UiElement::font_size` no meaning holds yet, 0 in every element.
-pub const FONT_RESERVED_BITS: u16 = 1 << 15;
+/// Keeps the text of an element inside its inner box. A line wider than the box ends with `…` after the last character
+/// that leaves room for it. When the lines outnumber what the inner height holds, the Host draws the lines that fit, and
+/// the last of them ends with `…` when more text follows. A wrapped text grows to all its lines unless `height` or a
+/// `max_h` bounds it. A text input draws `…` only while it lacks the focus.
+pub const FONT_ELLIPSIS: u16 = 1 << 15;
 pub const ROLE_NONE: u8 = 0;
 pub const ROLE_BUTTON: u8 = 1;
 pub const ROLE_LINK: u8 = 2;

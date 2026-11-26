@@ -92,7 +92,7 @@ use nak_abi::{
     EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
     EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
     EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_VIRTUAL_LIST,
-    EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
+    EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
     FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext,
     IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE,
     IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_TRANSPARENCY_SHIFT, KeyEvent,
@@ -475,7 +475,8 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a tab of the window bar of the Host shell, `width` pixels wide, with a dot in `dot_color` when given, `label` in
-    /// the width `calculate_tab_label_width` leaves, and a close button with `close_id` when `active` or 80 pixels wide or more.
+    /// the width `calculate_tab_label_width` leaves, cut with `…` when it is wider, and a close button with `close_id` when
+    /// `active` or 80 pixels wide or more.
     pub fn tab(
         &mut self,
         id: u64,
@@ -513,6 +514,7 @@ impl<S: ElementSink> Ui<S> {
             if label_width > 0 {
                 let label_style = Style::new()
                     .w(label_width)
+                    .ellipsis()
                     .font_size(TAB_FONT_SIZE)
                     .text_color(label_color);
                 ui.text(label_style, label);
@@ -2045,6 +2047,14 @@ impl<E: Copy> Style<E> {
     /// Draws a line through each line of the text, in the color of the text.
     pub const fn strikethrough(mut self) -> Self {
         self.element.font_size |= FONT_STRIKETHROUGH;
+        self
+    }
+
+    /// Keeps the text inside the box. A line wider than the box ends with `…`, and when the lines outnumber what the height
+    /// holds, the last line that fits ends with `…`. A wrapped text grows to all its lines, so `max_h` of N lines clamps it
+    /// to N, about 1.4 times the font size per line. The element keeps its whole text for a selection and a copy.
+    pub const fn ellipsis(mut self) -> Self {
+        self.element.font_size |= FONT_ELLIPSIS;
         self
     }
 

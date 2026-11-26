@@ -273,6 +273,7 @@ pub(super) fn create_image_view(
     device: &Device,
     image: vk::Image,
     format: vk::Format,
+    levels: u32,
 ) -> Result<vk::ImageView, RendererError> {
     let info = vk::ImageViewCreateInfo::default()
         .image(image)
@@ -281,7 +282,7 @@ pub(super) fn create_image_view(
         .subresource_range(
             vk::ImageSubresourceRange::default()
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .level_count(1)
+                .level_count(levels)
                 .layer_count(1),
         );
     unsafe { device.create_image_view(&info, None) }.map_err(fail_in("vkCreateImageView"))

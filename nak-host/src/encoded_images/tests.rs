@@ -1,0 +1,919 @@
+use std::array;
+use std::iter;
+use std::ops::Range;
+
+use miniz_oxide::deflate::compress_to_vec_zlib;
+
+use super::*;
+use crate::layout::LayoutSolver;
+use crate::layout::tests::{TestArena, build_column_root, build_encoded_picture};
+use nak_abi::UiElement;
+
+pub(crate) const PNG: &[u8] = include_bytes!("../../test-images/pattern.png");
+const JPEG: &[u8] = include_bytes!("../../test-images/pattern.jpg");
+const WEBP: &[u8] = include_bytes!("../../test-images/pattern.webp");
+const LOSSY_WEBP: &[u8] = include_bytes!("../../test-images/pattern-lossy.webp");
+const LOSSY_ALPHA_WEBP: &[u8] = include_bytes!("../../test-images/pattern-lossy-alpha.webp");
+const OPAQUE_WEBP: &[u8] = include_bytes!("../../test-images/pattern-opaque.webp");
+const ANIMATED_WEBP: &[u8] = include_bytes!("../../test-images/pattern-animated.webp");
+const PROGRESSIVE_JPEG: &[u8] = include_bytes!("../../test-images/pattern-progressive.jpg");
+/// The four test files, each 6 by 4 pixels.
+pub(crate) const FILES: [&[u8]; 4] = [PNG, JPEG, WEBP, LOSSY_WEBP];
+const PNG_SIGNATURE_BYTES: usize = 8;
+const IHDR_END: usize = 33;
+const PATTERN_SIZE: [u16; 2] = [6, 4];
+const TAIL_BYTES: u32 = 4 << 20;
+const TAIL_PICTURE_BYTES: u32 = 7 << 19;
+const LARGE_TAIL_BYTES: u32 = 7 << 20;
+const LARGE_PICTURE_BYTES: u32 = 6 << 20;
+const NEW_PICTURES_PER_FRAME: usize = 8;
+const SECOND_US: u64 = 1_000_000;
+const PATTERN_ROWS: [[u8; 3]; 4] = [[255, 0, 0], [170, 0, 85], [85, 0, 170], [0, 0, 255]];
+const PATTERN_ALPHAS: [u8; 6] = [64, 85, 106, 128, 149, 170];
+// The rows `magick` decodes from the two lossy files
+const JPEG_ROWS: [[u8; 3]; 4] = [[254, 0, 0], [170, 2, 89], [86, 0, 171], [0, 0, 251]];
+const LOSSY_WEBP_ROWS: [[u8; 3]; 4] = [[212, 9, 41], [166, 3, 81], [83, 0, 166], [37, 0, 204]];
+const OPAQUE_ALPHAS: [u8; 6] = [u8::MAX; 6];
+const TURNED_SIZE: [u16; 2] = [3, 2];
+// Each orientation with the size it shows and the pixels of the 3 by 2 source a b c over d e f in the order it shows
+// them, as EXIF defines the eight
+const TURNS: [(u16, [u16; 2], [usize; 6]); 8] = [
+    (1, [3, 2], [0, 1, 2, 3, 4, 5]),
+    (2, [3, 2], [2, 1, 0, 5, 4, 3]),
+    (3, [3, 2], [5, 4, 3, 2, 1, 0]),
+    (4, [3, 2], [3, 4, 5, 0, 1, 2]),
+    (5, [2, 3], [0, 3, 1, 4, 2, 5]),
+    (6, [2, 3], [3, 0, 4, 1, 5, 2]),
+    (7, [2, 3], [5, 2, 4, 1, 3, 0]),
+    (8, [2, 3], [2, 5, 1, 4, 0, 3]),
+];
+const MIP_SOURCE_SIZE: [u16; 2] = [7, 5];
+const FORMATS: [(ImageFormat, bool, u32); 4] = [
+    (ImageFormat::Png, true, 0),
+    (ImageFormat::Jpeg, false, 0),
+    (ImageFormat::WebP, true, 0),
+    (ImageFormat::WebP, false, 36),
+];
+const ANIMATION_FLAG: u8 = 0x02;
+const JPEG_SOF2: u8 = 0xC2;
+const JPEG_SOF0: u8 = 0xC0;
+const JPEG_APP15: u8 = 0xEF;
+
+// Catches a header read of one format that swaps the two sides or takes the size of another chunk, and an alpha taken
+// from the wrong field of a PNG or a WebP.
+#[test]
+fn the_header_of_a_png_a_jpeg_and_both_kinds_of_webp_gives_their_size_their_format_and_their_alpha()
+{
+    let expected = FORMATS.map(|(format, has_alpha, decoder_bytes)| {
+        Ok(ImageHeader {
+            size: [6, 4],
+            orientation: 1,
+            format,
+            has_alpha,
+            decoder_bytes,
+        })
+    });
+    assert_eq!(FILES.map(parse_header), expected);
+}
+
+// Catches an orientation read from the wrong byte order or the wrong field of its entry, an orientation past 8 taken as
+// it is, a quarter turn that leaves the sides as they are, and an orientation of 5 to 8 that keeps them.
+#[test]
+fn each_exif_orientation_turns_a_jpeg_and_a_png_and_5_to_8_swap_their_sides() {
+    for orientation in 1..=9 {
+        let shown = if (5..=8).contains(&orientation) {
+            [4, 6]
+        } else {
+            [6, 4]
+        };
+        let jpeg = insert_jpeg_exif(&build_tiff(orientation, true));
+        let png = insert_png_chunk(*b"eXIf", &build_tiff(orientation, false));
+        for file in [jpeg, png] {
+            let header = parse_header(&file).unwrap();
+            assert_eq!(
+                header.orientation,
+                if orientation == 9 { 1 } else { orientation }
+            );
+            assert_eq!(header.oriented_size(), shown);
+        }
+    }
+    let tiff = build_tiff(6, true);
+    let mut long_type = tiff.clone();
+    long_type[12..14].copy_from_slice(&4u16.to_le_bytes());
+    assert_eq!(read_exif_orientation(&tiff), 6);
+    assert_eq!(read_exif_orientation(&long_type), 1);
+}
+
+// Catches a turned picture counted at the bytes of one buffer, while its turn fills a second one beside the first, and a
+// picture of orientation 1 counted twice.
+#[test]
+fn a_turned_picture_counts_twice_the_bytes_of_its_decode() {
+    let upright = parse_header(PNG).unwrap();
+    let counted = (1..=8).map(|orientation| {
+        let header = ImageHeader {
+            orientation,
+            ..upright
+        };
+        header.calculate_decoded_bytes()
+    });
+    assert_eq!(
+        Vec::from_iter(counted),
+        [128, 256, 256, 256, 256, 256, 256, 256]
+    );
+}
+
+// Catches an extended WebP whose canvas hides a larger frame, which image-webp allocates from the frame, for a lossy
+// frame, a lossless one and the frame of an animation, and a walk of the chunks that refuses a valid extended file.
+#[test]
+fn an_extended_webp_with_a_frame_past_its_canvas_is_a_broken_image() {
+    let vp8 = build_riff_chunk(
+        *b"VP8 ",
+        &[0x10, 0, 0, 0x9D, 0x01, 0x2A, 0xFF, 0x3F, 0xFF, 0x3F],
+    );
+    let lossless_sides = 99u32 | (99 << 14);
+    let vp8l = build_riff_chunk(
+        *b"VP8L",
+        &[&[0x2F_u8][..], &lossless_sides.to_le_bytes()].concat(),
+    );
+    let anim = build_riff_chunk(*b"ANIM", &[0; 6]);
+    let anmf = build_riff_chunk(*b"ANMF", &[&[0_u8; 16][..], &vp8].concat());
+    let files = [
+        build_extended_webp(0, &vp8),
+        build_extended_webp(0, &vp8l),
+        build_extended_webp(ANIMATION_FLAG, &[anim, anmf].concat()),
+    ];
+    for file in files {
+        assert!(matches!(
+            parse_header(&file),
+            Err(BrokenImage::BadHeader(_))
+        ));
+    }
+    for file in [LOSSY_ALPHA_WEBP, ANIMATED_WEBP] {
+        assert_eq!(parse_header(file).unwrap().size, PATTERN_SIZE);
+    }
+}
+
+// Catches a header parse or a decode that inflates the ICC profile or reads the text chunks of a PNG, which the png
+// crate holds up to its limit of 64 MiB. The crate drops the error of a profile past the limit, so the size of a profile
+// does not show the skip and the test reads the decoder.
+#[test]
+fn the_png_decoder_skips_the_icc_profile_and_the_text_chunks() {
+    let profile = [&b"icc\0\0"[..], &compress_to_vec_zlib(&[0; 1024], 6)].concat();
+    let with_profile = insert_png_chunk(*b"iCCP", &profile);
+    let png = insert_chunk_into(&with_profile, *b"tEXt", b"Comment\0a text");
+    let reader = create_png_decoder(&png).read_info().unwrap();
+    assert_eq!(reader.info().icc_profile, None);
+    assert!(reader.info().uncompressed_latin1_text.is_empty());
+    let header = parse_header(&png).unwrap();
+    assert_eq!(header.size, PATTERN_SIZE);
+    assert!(decode_levels(&png, header, 0).is_ok());
+}
+
+// Catches a multi-scan JPEG counted at the bytes of its pixels only, beside which zune-jpeg grows its coefficients
+// through `resize`, a baseline file whose first scan leaves out a component counted as a plain one, and a plain JPEG
+// counted with coefficients.
+#[test]
+fn a_multi_scan_jpeg_counts_two_bytes_per_pixel_and_component_beside_its_pixels() {
+    assert_eq!(
+        parse_header(&with_jpeg_side(PROGRESSIVE_JPEG, 11_585)),
+        Err(BrokenImage::InvalidSize {
+            width: 11_585,
+            height: 11_585
+        })
+    );
+    let progressive = with_jpeg_side(PROGRESSIVE_JPEG, 4000);
+    let baseline = with_one_component_scan(&progressive);
+    for file in [progressive, baseline] {
+        let header = parse_header(&file).unwrap();
+        assert_eq!(header.format, ImageFormat::MultiScanJpeg);
+        assert_eq!(header.decoder_bytes, 2 * 4 * 4000 * 4000);
+        assert_eq!(
+            header.calculate_decoded_bytes(),
+            4000 * 4000 * 16 / 3 + 128_000_000
+        );
+    }
+    let plain = parse_header(JPEG).unwrap();
+    assert_eq!(plain.format, ImageFormat::Jpeg);
+    assert_eq!(plain.decoder_bytes, 0);
+    assert!(decode_levels(PROGRESSIVE_JPEG, parse_header(PROGRESSIVE_JPEG).unwrap(), 0).is_ok());
+}
+
+// Catches a walk that reads a length after FF 00, where zune-jpeg skips the 00 and reads the progressive frame behind
+// the next FF. That walk lands in an APP segment past the frame, on a baseline frame and a scan of every component.
+#[test]
+fn a_frame_marker_behind_a_stuffed_byte_counts_the_jpeg_as_multi_scan_past_a_decoy_in_an_app_segment()
+ {
+    let frame = find_jpeg_segment(PROGRESSIVE_JPEG, JPEG_SOF2);
+    let scan = find_jpeg_segment(PROGRESSIVE_JPEG, JPEG_SOS);
+    let mut decoy_frame = PROGRESSIVE_JPEG[frame.clone()].to_vec();
+    decoy_frame[1] = JPEG_SOF0;
+    let stuffed = [0, 0xFF];
+    let walk_lands_at = frame.start + 2 + usize::from(u16::from_be_bytes([0xFF, JPEG_SOF2]));
+    let app_payload_at = frame.end + stuffed.len() + 4;
+    let filler = vec![0; walk_lands_at - app_payload_at];
+    let payload = [&filler[..], &decoy_frame, &PROGRESSIVE_JPEG[scan]].concat();
+    let app_len = (payload.len() as u16 + 2).to_be_bytes();
+    let app = [&[0xFF, JPEG_APP15][..], &app_len, &payload].concat();
+    let crafted = [
+        &PROGRESSIVE_JPEG[..frame.start + 1],
+        &stuffed,
+        &PROGRESSIVE_JPEG[frame.start + 1..frame.end],
+        &app,
+        &PROGRESSIVE_JPEG[frame.end..],
+    ]
+    .concat();
+    let header = parse_header(&crafted).unwrap();
+    assert_eq!(header.format, ImageFormat::MultiScanJpeg);
+    assert_eq!(header.decoder_bytes, 2 * 4 * 6 * 4);
+    let decode = |file| decode_levels(file, parse_header(file).unwrap(), 0).unwrap();
+    assert_eq!(decode(&crafted), decode(PROGRESSIVE_JPEG));
+}
+
+// Catches a WebP counted at the bytes of its pixels only, beside which its decoder holds planes, an alpha plane, a
+// buffer of RGBA or the frame of an animation.
+#[test]
+fn each_kind_of_webp_counts_the_bytes_its_decoder_holds() {
+    let files = [
+        WEBP,
+        LOSSY_WEBP,
+        LOSSY_ALPHA_WEBP,
+        OPAQUE_WEBP,
+        ANIMATED_WEBP,
+    ];
+    let counted = files.map(|file| parse_header(file).unwrap().decoder_bytes);
+    assert_eq!(counted, [0, 36, 156, 96, 192]);
+}
+
+// Catches a size checked after the header of a PNG asks for its row buffer, which fails a short file as malformed, and a
+// bomb of any of the three formats that passes.
+#[test]
+fn a_bomb_is_refused_by_the_size_in_its_header_before_its_pixels_are_read() {
+    let png_bomb = with_png_size(20_000, 20_000);
+    let mut jpeg_bomb = JPEG.to_vec();
+    let sof = JPEG
+        .windows(2)
+        .position(|pair| pair == [0xFF, 0xC0])
+        .unwrap();
+    jpeg_bomb[sof + 5..sof + 9].fill(0xFF);
+    let mut webp_bomb = LOSSY_WEBP.to_vec();
+    let start_code = LOSSY_WEBP
+        .windows(3)
+        .position(|code| code == [0x9D, 0x01, 0x2A])
+        .unwrap();
+    webp_bomb[start_code + 3..start_code + 7].copy_from_slice(&[0xFF, 0x3F, 0xFF, 0x3F]);
+    let sides = [[20_000, 20_000], [65_535, 65_535], [16_383, 16_383]];
+    for (bomb, [width, height]) in [png_bomb, jpeg_bomb, webp_bomb].iter().zip(sides) {
+        assert_eq!(
+            parse_header(bomb),
+            Err(BrokenImage::InvalidSize { width, height })
+        );
+    }
+    let largest = with_png_size(i32::MAX as u32, i32::MAX as u32);
+    assert_eq!(
+        parse_header(&largest),
+        Err(BrokenImage::InvalidSize {
+            width: i32::MAX as u32,
+            height: i32::MAX as u32
+        })
+    );
+    let widest = with_png_size(65_536, 1);
+    assert_eq!(
+        parse_header(&widest),
+        Err(BrokenImage::InvalidSize {
+            width: 65_536,
+            height: 1
+        })
+    );
+    assert!(parse_header(&with_png_size(65_535, 2_048)).is_ok());
+}
+
+// Catches bytes of another format sent to a decoder, and a header that fails as an error that leaves the guard.
+#[test]
+fn bytes_that_are_not_a_known_format_and_a_malformed_header_give_a_broken_picture() {
+    assert_eq!(parse_header(b"GIF89a"), Err(BrokenImage::UnknownFormat));
+    assert_eq!(parse_header(&[]), Err(BrokenImage::UnknownFormat));
+    let cut_png = &PNG[..PNG_SIGNATURE_BYTES + 4];
+    assert!(matches!(
+        parse_header(cut_png),
+        Err(BrokenImage::BadHeader(_))
+    ));
+}
+
+// Catches a guard that lets a panic through, keeps the flag of the panic hook set after it, or drops the message.
+#[test]
+fn a_panic_inside_the_guard_gives_a_broken_picture_with_its_message() {
+    let fixed = guard_decoder_code::<()>(|| panic!("a decoder fell over"));
+    assert_eq!(
+        fixed,
+        Err(BrokenImage::Panic("a decoder fell over".to_owned()))
+    );
+    let formatted = guard_decoder_code::<()>(|| panic!("byte {}", 7));
+    assert_eq!(formatted, Err(BrokenImage::Panic("byte 7".to_owned())));
+    assert!(!RUNS_DECODER_CODE.get());
+    assert_eq!(guard_decoder_code(|| Ok(5)), Ok(5));
+}
+
+// Catches a decoder that panics out of the guard or reads past its slice on any prefix of a test file, and on any of three
+// changes to any one of its bytes.
+#[test]
+fn every_truncation_and_three_changes_of_each_byte_end_inside_the_guard() {
+    let mut outcomes = [0; 4];
+    let mut count = |result: Result<ImageHeader, BrokenImage>| {
+        let outcome = match result {
+            Ok(_) => 0,
+            Err(BrokenImage::UnknownFormat | BrokenImage::BadHeader(_)) => 1,
+            Err(BrokenImage::InvalidSize { .. }) => 2,
+            Err(BrokenImage::Panic(_) | BrokenImage::BadBody(_) | BrokenImage::NoMemory(_)) => 3,
+        };
+        outcomes[outcome] += 1;
+    };
+    for file in FILES {
+        for len in 0..file.len() {
+            count(parse_header(&file[..len]));
+        }
+        for at in 0..file.len() {
+            for flip in [0x01, 0x80, 0xFF] {
+                let mut changed = file.to_vec();
+                changed[at] ^= flip;
+                count(parse_header(&changed));
+            }
+        }
+    }
+    let total: usize = FILES.iter().map(|file| file.len() * 4).sum();
+    assert_eq!(outcomes.iter().sum::<usize>(), total);
+    assert!(outcomes[1] > 0);
+}
+
+// Catches a premultiply left out or run on a picture without alpha, channels in another order, rows of fewer channels
+// expanded to the wrong bytes, and a chain short of its 1 by 1 level. Each file decodes to the pixels `magick` gives.
+#[test]
+fn the_four_test_files_decode_to_their_pixels_with_their_colors_premultiplied() {
+    let files = [
+        (PNG, PATTERN_ROWS, PATTERN_ALPHAS),
+        (JPEG, JPEG_ROWS, OPAQUE_ALPHAS),
+        (WEBP, PATTERN_ROWS, PATTERN_ALPHAS),
+        (LOSSY_WEBP, LOSSY_WEBP_ROWS, OPAQUE_ALPHAS),
+    ];
+    for (file, rows, alphas) in files {
+        let expected: Vec<u8> = (rows.iter())
+            .flat_map(|&rgb| {
+                (alphas.iter()).flat_map(move |&alpha| {
+                    let premultiplied = rgb.map(|color| divide_by_255(color, alpha));
+                    premultiplied.into_iter().chain([alpha])
+                })
+            })
+            .collect();
+        let levels = decode_levels(file, parse_header(file).unwrap(), 0).unwrap();
+        assert_eq!(
+            [levels.size, [levels.levels.into(), 0]],
+            [PATTERN_SIZE, [3, 0]]
+        );
+        assert_eq!(levels.bytes.len(), calculate_chain_bytes(PATTERN_SIZE, 0));
+        assert_eq!(levels.bytes[..expected.len()], expected);
+    }
+}
+
+// Catches the steps of two orientations swapped, a mirror left out of 2, 4, 5 or 7, and a quarter turn the wrong way
+// round.
+#[test]
+fn each_orientation_lays_the_pixels_out_as_exif_turns_and_mirrors_them() {
+    let source: Vec<[u8; 4]> = (0..6)
+        .map(|index| [40 * index as u8, 200 - 30 * index as u8, 7, u8::MAX])
+        .collect();
+    let png = encode_png(TURNED_SIZE, source.as_flattened());
+    for (orientation, size, order) in TURNS {
+        let file = insert_chunk_into(&png, *b"eXIf", &build_tiff(orientation, true));
+        let header = parse_header(&file).unwrap();
+        let levels = decode_levels(&file, header, 0).unwrap();
+        assert_eq!(levels.size, size, "orientation {orientation}");
+        let shown = &levels.bytes[..calculate_level_bytes(size)];
+        assert_eq!(
+            shown,
+            order.map(|index| source[index]).as_flattened(),
+            "orientation {orientation}"
+        );
+    }
+}
+
+// Catches a premultiply that rounds down, rounds the half the other way from a division by 255, or leaves the alpha
+// out of a channel.
+#[test]
+fn the_premultiply_rounds_every_color_at_every_alpha_as_a_division_by_255() {
+    for alpha in 0..=u8::MAX {
+        let mut pixels: Vec<u8> = (0..=u8::MAX)
+            .flat_map(|color| [color, color, color, alpha])
+            .collect();
+        premultiply(&mut pixels);
+        for (color, pixel) in (0..=u8::MAX).zip(pixels.as_chunks::<4>().0) {
+            let expected = divide_by_255(color, alpha);
+            assert_eq!(*pixel, [expected, expected, expected, alpha]);
+        }
+    }
+}
+
+// Catches a level that rounds a side up, a sum rounded up past the half, an odd last column or row dropped or weighed
+// 1 and 1, a corner taken from the wrong pixels, a color past its alpha on any level, and a decode that keeps the levels
+// above the one asked.
+#[test]
+fn each_level_halves_its_sides_weighs_an_odd_edge_one_two_one_and_keeps_every_color_under_its_alpha()
+ {
+    let [width, height] = MIP_SOURCE_SIZE.map(usize::from);
+    let mut seed = 0x2545_F491_u32;
+    let mut chain: Vec<u8> = (0..width * height)
+        .flat_map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let alpha = (seed >> 24) as u8;
+            let [red, green, blue, _] = seed.to_le_bytes().map(|color| divide_by_255(color, alpha));
+            [red, green, blue, alpha]
+        })
+        .collect();
+    // An opaque block whose red sums to 1 at the first pixel tells a sum rounded at the half from one rounded up
+    for at in [0, 1, width, width + 1] {
+        let red = u8::from(at == 0);
+        chain[at * 4..at * 4 + 4].copy_from_slice(&[red, 0, 0, u8::MAX]);
+    }
+    let source = chain.clone();
+    append_half_level(&mut chain, 0, MIP_SOURCE_SIZE);
+    append_half_level(&mut chain, source.len(), [3, 2]);
+    assert_eq!(chain.len(), calculate_chain_bytes(MIP_SOURCE_SIZE, 0));
+    let pixels = chain.as_chunks::<4>().0;
+    assert!(
+        pixels
+            .iter()
+            .all(|pixel| pixel[..3].iter().all(|&color| color <= pixel[3]))
+    );
+    let half = &pixels[width * height..];
+    let source = source.as_chunks::<4>().0;
+    let weigh = |columns: &[(usize, u32)], rows: &[(usize, u32)], shift: u32| -> [u8; 4] {
+        array::from_fn(|channel| {
+            let sum: u32 = (rows.iter())
+                .flat_map(|&(y, row_weight)| {
+                    (columns.iter()).map(move |&(x, weight)| (y * width + x, row_weight * weight))
+                })
+                .map(|(at, weight)| weight * u32::from(source[at][channel]))
+                .sum();
+            ((sum + (1 << shift >> 1)) >> shift) as u8
+        })
+    };
+    let pairs = |first: usize| [(first, 1), (first + 1, 1)];
+    let odd_edge = |first: usize| [(first, 1), (first + 1, 2), (first + 2, 1)];
+    assert_eq!(half[0], weigh(&pairs(0), &pairs(0), 2));
+    assert_eq!(half[2], weigh(&odd_edge(4), &pairs(0), 3));
+    assert_eq!(half[3], weigh(&pairs(0), &odd_edge(2), 3));
+    assert_eq!(half[5], weigh(&odd_edge(4), &odd_edge(2), 4));
+    let second = decode_levels(PNG, parse_header(PNG).unwrap(), 1).unwrap();
+    let whole = decode_levels(PNG, parse_header(PNG).unwrap(), 0).unwrap();
+    assert_eq!([second.size, [second.levels.into(), 0]], [[3, 2], [2, 0]]);
+    assert_eq!(
+        second.bytes,
+        whole.bytes[calculate_level_bytes(PATTERN_SIZE)..]
+    );
+}
+
+// Catches a decoder that panics out of the guard or reads past its slice on a body cut short or changed, and a body
+// that fails as anything but a broken picture.
+#[test]
+fn every_truncation_and_three_changes_of_each_byte_decode_inside_the_guard() {
+    let mut outcomes = [0; 3];
+    let mut count = |input: &[u8]| {
+        let Ok(header) = parse_header(input) else {
+            return;
+        };
+        let outcome = match decode_levels(input, header, 0) {
+            Ok(levels) => {
+                assert_eq!(
+                    levels.bytes.len(),
+                    calculate_chain_bytes(header.oriented_size(), 0)
+                );
+                0
+            }
+            Err(BrokenImage::Panic(_)) => 2,
+            Err(_) => 1,
+        };
+        outcomes[outcome] += 1;
+    };
+    for file in FILES {
+        for len in 0..file.len() {
+            count(&file[..len]);
+        }
+        for at in 0..file.len() {
+            for flip in [0x01, 0x80, 0xFF] {
+                let mut changed = file.to_vec();
+                changed[at] ^= flip;
+                count(&changed);
+            }
+        }
+    }
+    assert!(outcomes[1] > 0);
+}
+
+// Catches an inline decode of a picture outside .rodata, past 64 KB, seen in a frame before, with a side past 4096 or past
+// the pixels left in the budget of the job, or of a multi-scan JPEG, and a small .rodata picture seen first that waits for
+// a decode thread.
+#[test]
+fn a_small_rodata_picture_seen_first_decodes_in_its_job_under_each_of_its_conditions() {
+    let rows = (INLINE_PIXELS_PER_JOB - 24) / 1024;
+    let budget = encode_png(
+        [1024, rows as u16],
+        &vec![u8::MAX; 1024 * rows as usize * 4],
+    );
+    let row = encode_png([1024, 1], &[u8::MAX; 1024 * 4]);
+    let wide = with_png_size(u32::from(INLINE_MAX_SIDE) + 1, 1);
+    assert!(budget.len() <= INLINE_MAX_ENCODED_BYTES as usize);
+    let mut arena = TestArena::with_rodata_size(256 << 10);
+    let rodata = arena.layout.rodata_offset;
+    let heap = arena.layout.heap_offset;
+    let [progressive_at, padded, wide_at, budget_at, row_at] =
+        [8, 16, 96, 128, 192].map(|kb| rodata + (kb << 10));
+    for (offset, bytes) in [
+        (rodata, PNG),
+        (heap, PNG),
+        (padded, PNG),
+        (wide_at, &wide),
+        (budget_at, &budget),
+        (row_at, &row),
+        (progressive_at, PROGRESSIVE_JPEG),
+    ] {
+        arena.write_bytes(offset, bytes);
+    }
+    let elements = [
+        build_column_root(),
+        build_encoded_picture(rodata, PNG),
+        build_encoded_picture(heap, PNG),
+        UiElement {
+            text_len: INLINE_MAX_ENCODED_BYTES + 1,
+            ..build_encoded_picture(padded, PNG)
+        },
+        build_encoded_picture(wide_at, &wide),
+        build_encoded_picture(budget_at, &budget),
+        build_encoded_picture(row_at, &row),
+        build_encoded_picture(progressive_at, PROGRESSIVE_JPEG),
+    ];
+    let mut images = EncodedImages::default();
+    let mut solver = LayoutSolver::new();
+    for decoded_entries in [vec![rodata, budget_at], vec![]] {
+        arena
+            .capture_with_images(&mut solver, &elements, 0, &mut images)
+            .unwrap();
+        let decoded = images.take_inline_levels();
+        let entries: Vec<_> = decoded.iter().map(|decoded| decoded.entry[0]).collect();
+        assert_eq!(entries, decoded_entries);
+        assert!(
+            solver
+                .encoded_pictures()
+                .iter()
+                .all(|picture| picture.size_word != 0)
+        );
+    }
+}
+
+// Catches room made by dropping every copy a frame left out, which throws out the copies of pictures that return a frame
+// later, newer copies dropped before older ones, and a .rodata entry dropped for room, though it holds zero bytes.
+#[test]
+fn the_copies_past_the_limit_leave_at_the_end_of_the_frame_oldest_first_and_a_rodata_entry_stays() {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let start = layout.frame_arena_offset + layout.frame_arena_size - TAIL_BYTES;
+    arena.write_bytes(layout.rodata_offset, PNG);
+    arena.write_bytes(start, PNG);
+    let icon = build_encoded_picture(layout.rodata_offset, PNG);
+    let copy = |shorter: u32| UiElement {
+        text_len: TAIL_PICTURE_BYTES - shorter,
+        ..build_encoded_picture(start, PNG)
+    };
+    let mut images = EncodedImages::default();
+    let mut solver = LayoutSolver::new();
+    let mut capture = |pictures: &[UiElement], images: &mut EncodedImages| {
+        let elements: Vec<_> = iter::once(build_column_root())
+            .chain(pictures.iter().copied())
+            .collect();
+        arena
+            .capture_with_images(&mut solver, &elements, TAIL_BYTES, images)
+            .unwrap();
+        let generations = solver
+            .encoded_pictures()
+            .iter()
+            .map(|picture| picture.generation);
+        generations.collect::<Vec<_>>()
+    };
+    let first = capture(&[icon, copy(0)], &mut images);
+    assert_eq!(images.take_inline_levels().len(), 1);
+    let kept: Vec<u32> = (1..4)
+        .flat_map(|shorter| capture(&[copy(shorter)], &mut images))
+        .collect();
+    capture(&[copy(4)], &mut images);
+    let dropped = DeadGeneration {
+        entry: [start, TAIL_PICTURE_BYTES],
+        generation: first[1],
+    };
+    assert_eq!(images.take_dead_generations(), [dropped]);
+    let returned = capture(&[icon, copy(1), copy(2), copy(3)], &mut images);
+    assert_eq!(returned, [[0].as_slice(), &kept].concat());
+    assert!(images.take_inline_levels().is_empty());
+    assert!(images.take_dead_generations().is_empty());
+}
+
+// Catches a clock that runs from the last frame that held an entry, a frame that holds an entry again and leaves its
+// clock running, a clock started again by every frame that leaves the entry out, and a check of the clocks that forgets
+// the next end once it drops an entry.
+#[test]
+fn a_picture_held_again_leaves_60_s_after_the_first_frame_that_leaves_it_out() {
+    let mut frames = EntryFrames::new();
+    let [a, b] = frames.write_two_heap_pictures();
+    let first = frames.capture(&[a, b], 0);
+    frames.capture(&[b], 10 * SECOND_US);
+    assert_eq!(frames.capture(&[a, b], 20 * SECOND_US), first);
+    assert_eq!(frames.capture(&[a], 75 * SECOND_US), first[..1]);
+    frames.capture(&[], 80 * SECOND_US);
+    let [b_end, a_end] = [135 * SECOND_US, 140 * SECOND_US];
+    for (now_us, entries) in [(b_end - 1, 2), (b_end, 1), (a_end - 1, 1), (a_end, 0)] {
+        frames.capture(&[], now_us);
+        assert_eq!(frames.images.count_entries(), entries);
+    }
+}
+
+// Catches a clock that runs from the last frame that held an entry, which drops a picture that comes back within a
+// minute of the frame that left it out when the frame before lies further back.
+#[test]
+fn a_picture_that_returns_59_s_after_the_frame_that_left_it_out_keeps_its_generation_after_a_gap_of_100_s()
+ {
+    let mut frames = EntryFrames::new();
+    let [a, _] = frames.write_two_heap_pictures();
+    let first = frames.capture(&[a], 0);
+    frames.capture(&[], 100 * SECOND_US);
+    assert_eq!(frames.capture(&[a], 159 * SECOND_US), first);
+}
+
+// Catches an entry left out before a time without frames that outlives its clock, one that leaves without its
+// generation dead, and a check that compares the counts of two frames, which misses a frame that swaps its pictures for
+// as many others.
+#[test]
+fn an_entry_left_out_before_a_gap_leaves_at_the_first_frame_after_it() {
+    let mut frames = EntryFrames::new();
+    let [a, b] = frames.write_two_heap_pictures();
+    let left_out = frames.capture(&[b], 0);
+    let held = frames.capture(&[a], SECOND_US);
+    assert_eq!(frames.capture(&[a], 301 * SECOND_US), held);
+    let dropped = DeadGeneration {
+        entry: [b.text_offset, b.text_len],
+        generation: left_out[0],
+    };
+    assert_eq!(frames.images.take_dead_generations(), [dropped]);
+    assert_eq!(frames.images.count_entries(), 1);
+}
+
+// Catches room for a new copy made in the middle of Pass 0 from an entry the frame shows further on, which still holds the
+// frame before, so that picture gets a new generation a few elements later and loses its image.
+#[test]
+fn a_copy_never_drops_an_entry_the_frame_being_read_shows_further_on() {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let start = layout.frame_arena_offset + layout.frame_arena_size - LARGE_TAIL_BYTES;
+    arena.write_bytes(start, PNG);
+    let [a, b, c] = [0, 1, 2].map(|shorter| UiElement {
+        text_len: LARGE_PICTURE_BYTES - shorter,
+        ..build_encoded_picture(start, PNG)
+    });
+    assert!(2 * LARGE_PICTURE_BYTES as usize <= MAX_ENCODED_BYTES);
+    assert!(3 * (LARGE_PICTURE_BYTES as usize - 2) > MAX_ENCODED_BYTES);
+    let mut images = EncodedImages::default();
+    let mut solver = LayoutSolver::new();
+    let mut capture = |pictures: &[UiElement], images: &mut EncodedImages| {
+        let elements: Vec<_> = iter::once(build_column_root())
+            .chain(pictures.iter().copied())
+            .collect();
+        (arena.capture_with_images(&mut solver, &elements, LARGE_TAIL_BYTES, images)).unwrap();
+        let pictures = solver.encoded_pictures().iter();
+        pictures
+            .map(|picture| picture.generation)
+            .collect::<Vec<_>>()
+    };
+    let first = capture(&[a, b], &mut images);
+    let second = capture(&[c, a], &mut images);
+    assert_eq!(second[1], first[0]);
+    let dropped = DeadGeneration {
+        entry: [b.text_offset, b.text_len],
+        generation: first[1],
+    };
+    assert_eq!(images.take_dead_generations(), [dropped]);
+    assert_eq!(images.count_entries(), 2);
+}
+
+// Catches a guest that names new bytes in every frame and grows the entries of its View for `IMAGE_CLOCK`, and a cap
+// that drops newer entries before older ones.
+#[test]
+fn a_guest_that_names_new_pictures_in_every_frame_keeps_the_entries_at_the_cap_plus_the_pictures_of_the_frame()
+ {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let start = layout.frame_arena_offset + layout.frame_arena_size - TAIL_BYTES;
+    arena.write_bytes(start, PNG);
+    let frames = MAX_UNSEEN_ENTRIES / NEW_PICTURES_PER_FRAME + 4;
+    let mut images = EncodedImages::default();
+    let mut solver = LayoutSolver::new();
+    let mut dead = Vec::new();
+    for frame in 0..frames {
+        let pictures = (0..NEW_PICTURES_PER_FRAME).map(|index| UiElement {
+            text_len: (PNG.len() + frame * NEW_PICTURES_PER_FRAME + index) as u32,
+            ..build_encoded_picture(start, PNG)
+        });
+        let elements: Vec<_> = iter::once(build_column_root()).chain(pictures).collect();
+        arena
+            .capture_with_images(&mut solver, &elements, TAIL_BYTES, &mut images)
+            .unwrap();
+        assert!(images.count_entries() <= MAX_UNSEEN_ENTRIES + NEW_PICTURES_PER_FRAME);
+        dead.extend(
+            images
+                .take_dead_generations()
+                .iter()
+                .map(|dead| dead.generation),
+        );
+    }
+    assert_eq!(
+        images.count_entries(),
+        MAX_UNSEEN_ENTRIES + NEW_PICTURES_PER_FRAME
+    );
+    let dropped = frames * NEW_PICTURES_PER_FRAME - images.count_entries();
+    assert_eq!(dead, (1..=dropped as u32).collect::<Vec<_>>());
+}
+
+// Frames of heap pictures through Pass 0 at the times a test gives, with one `EncodedImages` over all of them
+struct EntryFrames {
+    arena: TestArena,
+    solver: LayoutSolver,
+    images: EncodedImages,
+}
+
+impl EntryFrames {
+    fn new() -> Self {
+        Self {
+            arena: TestArena::new(),
+            solver: LayoutSolver::new(),
+            images: EncodedImages::default(),
+        }
+    }
+
+    // The same file in the heap under two lengths, so two entries
+    fn write_two_heap_pictures(&mut self) -> [UiElement; 2] {
+        let heap = self.arena.layout.heap_offset;
+        self.arena.write_bytes(heap, PNG);
+        [0, 1].map(|longer| UiElement {
+            text_len: PNG.len() as u32 + longer,
+            ..build_encoded_picture(heap, PNG)
+        })
+    }
+
+    fn capture(&mut self, pictures: &[UiElement], now_us: u64) -> Vec<u32> {
+        let elements: Vec<_> = iter::once(build_column_root())
+            .chain(pictures.iter().copied())
+            .collect();
+        (self.arena)
+            .capture_at(&mut self.solver, &elements, 0, now_us, &mut self.images)
+            .unwrap();
+        let pictures = self.solver.encoded_pictures().iter();
+        pictures.map(|picture| picture.generation).collect()
+    }
+}
+
+fn build_riff_chunk(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
+    let pad: &[u8] = if payload.len() % 2 == 1 { &[0] } else { &[] };
+    [
+        &kind[..],
+        &(payload.len() as u32).to_le_bytes(),
+        payload,
+        pad,
+    ]
+    .concat()
+}
+
+// A canvas of 1 by 1 around `chunks`
+fn build_extended_webp(flags: u8, chunks: &[u8]) -> Vec<u8> {
+    let vp8x = build_riff_chunk(*b"VP8X", &[flags, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let body = [&b"WEBP"[..], &vp8x, chunks].concat();
+    [&b"RIFF"[..], &(body.len() as u32).to_le_bytes(), &body].concat()
+}
+
+fn with_jpeg_side(jpeg: &[u8], side: u16) -> Vec<u8> {
+    let mut sized = jpeg.to_vec();
+    let sof = find_jpeg_marker(jpeg, JPEG_SOF2);
+    sized[sof + 5..sof + 9].copy_from_slice(&[side.to_be_bytes(), side.to_be_bytes()].concat());
+    sized
+}
+
+// The same frame marked baseline, whose first scan holds its first component only
+fn with_one_component_scan(jpeg: &[u8]) -> Vec<u8> {
+    let mut baseline = jpeg.to_vec();
+    baseline[find_jpeg_marker(jpeg, JPEG_SOF2) + 1] = JPEG_SOF0;
+    let sos = find_jpeg_marker(jpeg, JPEG_SOS);
+    let len = usize::from(u16::from_be_bytes([jpeg[sos + 2], jpeg[sos + 3]]));
+    let [component, tables] = [jpeg[sos + 5], jpeg[sos + 6]];
+    let scan = [0xFF, JPEG_SOS, 0, 8, 1, component, tables, 0, 63, 0];
+    baseline.splice(sos..sos + 2 + len, scan);
+    baseline
+}
+
+fn find_jpeg_marker(jpeg: &[u8], marker: u8) -> usize {
+    jpeg.windows(2)
+        .position(|pair| pair == [0xFF, marker])
+        .unwrap()
+}
+
+fn find_jpeg_segment(jpeg: &[u8], marker: u8) -> Range<usize> {
+    let at = find_jpeg_marker(jpeg, marker);
+    at..at + 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]))
+}
+
+fn build_tiff(orientation: u16, is_little_endian: bool) -> Vec<u8> {
+    let u16_bytes = |value: u16| {
+        if is_little_endian {
+            value.to_le_bytes()
+        } else {
+            value.to_be_bytes()
+        }
+    };
+    let u32_bytes = |value: u32| {
+        if is_little_endian {
+            value.to_le_bytes()
+        } else {
+            value.to_be_bytes()
+        }
+    };
+    let order: &[u8] = if is_little_endian { b"II*\0" } else { b"MM\0*" };
+    [
+        order,
+        &u32_bytes(8),
+        &u16_bytes(1),
+        &u16_bytes(ORIENTATION_TAG),
+        &u16_bytes(SHORT_TYPE),
+        &u32_bytes(1),
+        &u16_bytes(orientation),
+        &[0, 0],
+        &u32_bytes(0),
+    ]
+    .concat()
+}
+
+fn insert_jpeg_exif(tiff: &[u8]) -> Vec<u8> {
+    let segment_len = (2 + 6 + tiff.len()) as u16;
+    let app1 = [
+        &[0xFF, 0xE1],
+        &segment_len.to_be_bytes()[..],
+        b"Exif\0\0",
+        tiff,
+    ]
+    .concat();
+    [&JPEG[..2], &app1, &JPEG[2..]].concat()
+}
+
+fn insert_png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+    insert_chunk_into(PNG, kind, data)
+}
+
+fn insert_chunk_into(png: &[u8], kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+    let crc = calculate_crc32(&[&kind[..], data].concat());
+    let chunk = [
+        &(data.len() as u32).to_be_bytes()[..],
+        &kind,
+        data,
+        &crc.to_be_bytes(),
+    ]
+    .concat();
+    [&png[..IHDR_END], &chunk, &png[IHDR_END..]].concat()
+}
+
+pub(crate) fn encode_png(size: [u16; 2], rgba: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, size[0].into(), size[1].into());
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(rgba).unwrap();
+    writer.finish().unwrap();
+    bytes
+}
+
+fn divide_by_255(color: u8, alpha: u8) -> u8 {
+    ((u32::from(color) * u32::from(alpha) + 127) / 255) as u8
+}
+
+pub(crate) fn with_png_size(width: u32, height: u32) -> Vec<u8> {
+    let mut png = PNG.to_vec();
+    png[16..20].copy_from_slice(&width.to_be_bytes());
+    png[20..24].copy_from_slice(&height.to_be_bytes());
+    let crc = calculate_crc32(&png[12..29]);
+    png[29..33].copy_from_slice(&crc.to_be_bytes());
+    png
+}
+
+fn calculate_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}

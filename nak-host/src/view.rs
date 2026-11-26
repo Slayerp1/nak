@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use crate::encoded_images::{
+    BrokenImage, DecodedLevels, EncodedImages, EncodedSource, decode_levels,
+};
 use crate::fetch::{
     FetchedBody, LoadError, LoadResult, LoadTimings, RemoteAddress, WakeProxy, is_nak_address,
     spawn_fetch, spawn_symbol_fetch,
@@ -27,7 +30,7 @@ use crate::layout::{
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
-use crate::renderer::{ImageKey, ImageTable};
+use crate::renderer::{ImageKey, ImageSource, ImageTable};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::scale::resolve_scale_permille;
 use crate::scroll::{
@@ -36,6 +39,7 @@ use crate::scroll::{
 use crate::settings::SettingsState;
 use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
 use crate::text_edit::{TextEdit, TextUnit};
+use image_decodes::{DecodeRequest, ImageDecodes};
 use nak_abi::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
     FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
@@ -43,6 +47,8 @@ use nak_abi::{
     NakHeader, TextSplice, WatchEntry, WireRequest, WireResponse,
 };
 use nak_ui::{TextSpliceInput, Tone};
+
+pub(crate) mod image_decodes;
 
 pub const SLOW_REDRAW_JOBS: u8 = 32;
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
@@ -209,6 +215,7 @@ pub struct View {
     has_immediate_input : bool,
     serial              : u64,
     frame_serial        : u64,
+    image_decodes       : ImageDecodes,
 }
 
 impl View {
@@ -226,6 +233,7 @@ impl View {
             instance: InstanceState::Ready {
                 instance: Box::new(instance),
                 spare_frame: CapturedFrame::default(),
+                images: EncodedImages::default(),
             },
             image,
             address,
@@ -234,6 +242,7 @@ impl View {
             fault_symbol: FaultSymbol::Unresolved,
             verify_us,
             timings,
+            broken_images: 0,
         }))
     }
 
@@ -387,6 +396,9 @@ impl View {
 
     /// Marks the View hidden or shown, and returns whether that changed.
     pub fn set_hidden(&mut self, is_hidden: bool) -> bool {
+        if is_hidden {
+            self.image_decodes.drop_levels();
+        }
         mem::replace(&mut self.is_hidden, is_hidden) != is_hidden
     }
 
@@ -1186,12 +1198,22 @@ impl View {
             }
             Some(_) => self.slow_jobs,
         };
+        let inline_levels = job.images.take_inline_levels();
+        if !self.is_hidden {
+            for decoded in inline_levels {
+                (self.image_decodes).keep_levels(decoded.entry, decoded.generation, decoded.levels);
+            }
+        }
+        (self.image_decodes).add_dead_generations(job.images.take_dead_generations());
+        self.apply_broken_bodies(&mut job.images);
         let ViewSource::Guest(guest) = &mut self.source else {
             unreachable!("only a guest View hands out a job");
         };
+        guest.broken_images = job.images.broken_count();
         guest.instance = InstanceState::Ready {
             instance: job.instance,
             spare_frame: job.frame,
+            images: job.images,
         };
         self.input_bytes = job.input;
         self.sync_field_edit();
@@ -1202,6 +1224,7 @@ impl View {
     /// title and the timer of the guest, and the pane keeps the frame it last solved and the cost of its frames on screen.
     pub fn adopt_hidden_render(&mut self, mut job: RenderJob, now_us: u64) -> bool {
         self.state = update_after_render(&self.state, job.result);
+        self.apply_broken_bodies(&mut job.images);
         let ViewSource::Guest(guest) = &mut self.source else {
             unreachable!("only a guest View hands out a job");
         };
@@ -1218,9 +1241,11 @@ impl View {
             }
         }
         self.last_hidden_run_us = now_us;
+        guest.broken_images = job.images.broken_count();
         guest.instance = InstanceState::Ready {
             instance: job.instance,
             spare_frame: job.frame,
+            images: job.images,
         };
         self.input_bytes = job.input;
         if !self.is_running() {
@@ -1352,22 +1377,164 @@ impl View {
         );
     }
 
+    /// Places the raw pictures of the last solve and stages their pixels, and points each encoded picture at the GPU image
+    /// that serves it. The strips of decoded images wait for `stage_decoded_images`.
     pub fn place_images(
-        &self,
+        &mut self,
         images: &mut ImageTable,
         staging: &mut [u8],
         out_primitives: &mut [GpuPrimitive],
     ) -> usize {
-        self.solver
-            .place_images(out_primitives, |offset, [width, height], pixels| {
-                let key = ImageKey {
-                    view_serial: self.serial,
-                    offset,
-                    width,
-                    height,
-                };
-                images.place(staging, key, self.frame_serial, pixels)
-            })
+        let dropped =
+            self.solver
+                .place_images(out_primitives, |offset, [width, height], pixels| {
+                    let key = ImageKey {
+                        view_serial: self.serial,
+                        offset,
+                        width,
+                        height,
+                        source: ImageSource::Raw,
+                    };
+                    images.place(staging, key, self.frame_serial, pixels)
+                });
+        (self.image_decodes).place(&self.solver, self.serial, images, out_primitives);
+        dropped
+    }
+
+    pub fn stage_decoded_images(
+        &mut self,
+        images: &mut ImageTable,
+        staging: &mut [u8],
+        out_primitives: &mut [GpuPrimitive],
+    ) {
+        (self.image_decodes).stage(&self.solver, images, staging, out_primitives);
+    }
+
+    /// Keeps the image of the margin picture `turn` of the last solve, nearest first, after every View placed the pictures
+    /// it draws, and returns whether the View has that picture. A hidden View does not have a margin.
+    pub fn place_margin_image(&mut self, images: &mut ImageTable, turn: usize) -> bool {
+        if self.is_hidden {
+            return false;
+        }
+        let Some(margin_picture) = self.solver.margin_pictures().get(turn) else {
+            return false;
+        };
+        (self.image_decodes).place_margin_picture(
+            &self.solver,
+            margin_picture,
+            self.serial,
+            images,
+        );
+        true
+    }
+
+    pub fn stage_margin_images(&mut self, images: &mut ImageTable, staging: &mut [u8]) {
+        (self.image_decodes).stage_margin(&self.solver, images, staging);
+    }
+
+    pub(crate) fn decode_requests(&self) -> &[DecodeRequest] {
+        self.image_decodes.requests()
+    }
+
+    pub(crate) fn margin_decode_requests(&self) -> &[DecodeRequest] {
+        self.image_decodes.margin_requests()
+    }
+
+    /// The bytes a decode of `request` owns, while the instance of the guest is with the View.
+    pub(crate) fn find_decode_source(&self, request: &DecodeRequest) -> Option<EncodedSource> {
+        let Some(InstanceState::Ready {
+            instance, images, ..
+        }) = self.get_instance_state()
+        else {
+            return None;
+        };
+        images.find_source(&instance.view(), request.entry, request.generation)
+    }
+
+    /// Takes the decode of the picture of `entry` while it holds `generation`, and returns whether the frame of the View
+    /// shows that picture. A broken body drops the solve, so the picture lays out at 0 by 0 in the next frame.
+    pub(crate) fn accept_decode(
+        &mut self,
+        entry: [u32; 2],
+        generation: u32,
+        decoded: Result<DecodedLevels, BrokenImage>,
+    ) -> bool {
+        let is_shown = (self.solver.encoded_pictures().iter())
+            .any(|picture| picture.entry == entry && picture.generation == generation);
+        if !is_shown {
+            return false;
+        }
+        match decoded {
+            Ok(_) if self.is_hidden => {}
+            Ok(levels) => self.image_decodes.keep_levels(entry, generation, levels),
+            Err(broken) => {
+                self.solver.break_encoded_picture(entry, generation);
+                self.solve_cache.forget();
+                let Self {
+                    source,
+                    image_decodes,
+                    ..
+                } = self;
+                match source {
+                    ViewSource::Guest(Guest {
+                        instance: InstanceState::Ready { images, .. },
+                        broken_images,
+                        ..
+                    }) => {
+                        images.break_entry(entry, generation, &broken);
+                        *broken_images = images.broken_count();
+                    }
+                    _ => image_decodes.keep_broken(entry, generation, broken),
+                }
+            }
+        }
+        true
+    }
+
+    /// Decodes on this thread the pictures the last placement asked for, and returns whether a body failed, which leaves
+    /// the frame to solve again. `--screenshot` and the tests call it between the solve and the placement.
+    pub fn decode_requested_pictures(&mut self) -> bool {
+        let Self {
+            source,
+            solver,
+            image_decodes,
+            solve_cache,
+            ..
+        } = self;
+        let ViewSource::Guest(Guest {
+            instance: InstanceState::Ready {
+                instance, images, ..
+            },
+            broken_images,
+            ..
+        }) = source
+        else {
+            return false;
+        };
+        let arena = instance.view();
+        let mut has_failed = false;
+        for request in image_decodes.take_requests() {
+            let Some(source) = images.find_source(&arena, request.entry, request.generation) else {
+                continue;
+            };
+            match decode_levels(&source.bytes, source.header, request.level) {
+                Ok(levels) => image_decodes.keep_levels(request.entry, request.generation, levels),
+                Err(broken) => {
+                    solver.break_encoded_picture(request.entry, request.generation);
+                    images.break_entry(request.entry, request.generation, &broken);
+                    has_failed = true;
+                }
+            }
+        }
+        if has_failed {
+            solve_cache.forget();
+            *broken_images = images.broken_count();
+        }
+        has_failed
+    }
+
+    pub fn serial(&self) -> u64 {
+        self.serial
     }
 
     /// Moves `bar` by `delta_px` toward its start inside its range, and returns whether it moved.
@@ -1688,6 +1855,7 @@ impl View {
             has_immediate_input: false,
             serial: NEXT_VIEW_SERIAL.fetch_add(1, Ordering::Relaxed),
             frame_serial: 0,
+            image_decodes: ImageDecodes::default(),
         }
     }
 
@@ -1903,6 +2071,20 @@ impl View {
         self.get_guest().map(|guest| &guest.instance)
     }
 
+    // The frame of the View and the header table both take the failure, so a frame captured before the header table had
+    // it lays out at 0 by 0 too
+    fn apply_broken_bodies(&mut self, images: &mut EncodedImages) {
+        for body in self.image_decodes.take_broken() {
+            if self
+                .solver
+                .break_encoded_picture(body.entry, body.generation)
+            {
+                self.solve_cache.forget();
+            }
+            images.break_entry(body.entry, body.generation, &body.broken);
+        }
+    }
+
     // The thumb of `bar` with its container scrolled to `offset`, in the band of the last solve
     fn calculate_scroll_thumb_at(&self, bar: Scrollbar, offset: i32) -> Option<ScrollThumb> {
         let solver = &self.solver;
@@ -1981,6 +2163,7 @@ pub struct Guest {
     timings         : Option<LoadTimings>,
     uses_jit        : bool,
     has_native_code : bool,
+    broken_images   : usize,
 }
 
 impl Guest {
@@ -1994,6 +2177,10 @@ impl Guest {
 
     pub fn get_verify_us(&self) -> f64 {
         self.verify_us
+    }
+
+    pub fn get_broken_images(&self) -> usize {
+        self.broken_images
     }
 
     pub fn get_timings(&self) -> Option<LoadTimings> {
@@ -2073,6 +2260,7 @@ impl Guest {
         let InstanceState::Ready {
             instance,
             spare_frame,
+            images,
         } = mem::replace(&mut self.instance, in_flight)
         else {
             unreachable!("a View hands out one job at a time");
@@ -2083,6 +2271,7 @@ impl Guest {
             context,
             input: Vec::new(),
             frame: spare_frame,
+            images,
             result: Ok(RenderFuel::default()),
             pass0: Ok(()),
             guest_us: 0.0,
@@ -2103,6 +2292,7 @@ pub struct RenderJob {
     context      : FrameContext,
     input        : Vec<u8>,
     frame        : CapturedFrame,
+    images       : EncodedImages,
     result       : Result<RenderFuel, GuestFault>,
     pass0        : Result<(), LayoutError>,
     guest_us     : f64,
@@ -2158,8 +2348,11 @@ impl RenderJob {
                 // visitor. Inside the visitor Pass 0 of the 10,000 card dashboard went from 2.25 to 7.95 ns per element,
                 // and on the main thread the pass would add 17 % to each solve of a new frame
                 let scale_permille = self.context.scale_permille;
-                (self.frame.capture_and_validate_pass0(&arena, viewport))
-                    .map(|()| self.frame.convert_to_scale(scale_permille))
+                self.images.start_frame(self.context.timestamp_us);
+                (self
+                    .frame
+                    .capture_and_validate_pass0(&arena, viewport, &mut self.images))
+                .map(|()| self.frame.convert_to_scale(scale_permille))
             };
             self.pass0_us = calculate_elapsed_us(pass0_started);
         }
@@ -2264,6 +2457,7 @@ enum InstanceState {
     Ready {
         instance: Box<NakInstance>,
         spare_frame: CapturedFrame,
+        images: EncodedImages,
     },
     InFlight {
         ticket: u64,

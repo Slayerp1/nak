@@ -2,19 +2,20 @@
 #![no_main]
 
 use nak_sdk::{
-    Ext, Frame, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS,
+    Cursor, Frame, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS,
     ICON_RELOAD, ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, WatchEntry,
     child_id, id, item_id, item_index, nak_main, to_pixel, with_alpha,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const SECTION_ID_NAME: &str = "section";
-const SECTION_LABELS: [&str; 8] = [
+const SECTION_LABELS: [&str; 9] = [
     "All",
     "Controls",
     "Telemetry",
     "Masonry",
     "Canvas",
+    "Gallery",
     "Text",
     "Fluid",
     "Scroll",
@@ -27,9 +28,10 @@ const CONTROLS: u32 = 1;
 const TELEMETRY: u32 = 2;
 const MASONRY: u32 = 3;
 const CANVAS_SECTION: u32 = 4;
-const TEXT_SECTION: u32 = 5;
-const FLUID: u32 = 6;
-const SCROLL_SECTION: u32 = 7;
+const GALLERY: u32 = 5;
+const TEXT_SECTION: u32 = 6;
+const FLUID: u32 = 7;
+const SCROLL_SECTION: u32 = 8;
 const TEXT_SIZES: [u32; 8] = [12, 14, 16, 20, 24, 32, 40, 48];
 const BASELINE_SIZES: [u32; 3] = [14, 24, 40];
 const SMALLER: u64 = id("smaller");
@@ -135,18 +137,48 @@ const MAX_CANVAS_BUFFER_HEIGHT: u16 = 128;
 const CANVAS_PIXELS: usize = MAX_CANVAS_BUFFER_WIDTH as usize * MAX_CANVAS_BUFFER_HEIGHT as usize;
 const CANVAS_LINE_STEP: u32 = 16;
 const WHITE: [u8; 4] = [0xFF; 4];
-const FIT_ID_NAME: &str = "fit";
-const FIT_PICTURE_WIDTH: u16 = 48;
-const FIT_PICTURE_HEIGHT: u16 = 30;
-const FIT_PICTURE_PIXELS: usize = FIT_PICTURE_WIDTH as usize * FIT_PICTURE_HEIGHT as usize;
-const FIT_HALF_ALPHA: u32 = 0x80;
-const FIT_BOX: u16 = 96;
-const FIT_NARROW_BOX_W: u16 = 40;
-const FIT_LARGE_BOX: [u16; 2] = [144, 90];
-const FIT_OPACITY: u8 = 128;
-const FIT_SHADOW: u8 = 12;
-const FIT_BORDER: u8 = 3;
-const FIT_RADIUS: u16 = 12;
+const SAMPLING_PICTURE_WIDTH: u16 = 48;
+const SAMPLING_PICTURE_HEIGHT: u16 = 30;
+const SAMPLING_PICTURE_PIXELS: usize =
+    SAMPLING_PICTURE_WIDTH as usize * SAMPLING_PICTURE_HEIGHT as usize;
+const SAMPLING_HALF_ALPHA: u32 = 0x80;
+const SAMPLING_SCALE: u16 = 5;
+const NAK_MARK: &[u8] = include_bytes!("../assets/nak-mark.png");
+const SMALL_MARK: &[u8] = include_bytes!("../assets/nak-mark-96.png");
+#[rustfmt::skip]
+const PHOTOS: [Photo; 7] = [
+    Photo { bytes: include_bytes!("../assets/photo-1.jpg"),           format: "JPEG" },
+    Photo { bytes: include_bytes!("../assets/photo-2.jpg"),           format: "JPEG" },
+    Photo { bytes: include_bytes!("../assets/photo-3-exif-turn.jpg"), format: "JPEG, EXIF turn" },
+    Photo { bytes: include_bytes!("../assets/photo-4.jpg"),           format: "JPEG" },
+    Photo { bytes: include_bytes!("../assets/photo-5.jpg"),           format: "JPEG" },
+    Photo { bytes: include_bytes!("../assets/photo-6.webp"),          format: "WebP" },
+    Photo { bytes: include_bytes!("../assets/photo-7.jpg"),           format: "JPEG" },
+];
+const PHOTO_COUNT: u32 = PHOTOS.len() as u32;
+const FIT_PHOTO: usize = 1;
+const FRAMED_PHOTO: usize = 3;
+const MARK_ID_NAME: &str = "mark";
+const PHOTO_FIT_ID_NAME: &str = "photo_fit";
+const SMALL_MARK_ID_NAME: &str = "small_mark";
+const SAMPLING_ID_NAME: &str = "sampling";
+const FRAMED: u64 = id("framed");
+const THUMBNAIL_ID_NAME: &str = "thumbnail";
+const VIEWER: u64 = id("viewer");
+const PHOTO_PREVIOUS: u64 = id("photo_previous");
+const PHOTO_NEXT: u64 = id("photo_next");
+const GALLERY_BOX: u16 = 160;
+const FRAME_SHADOW: u8 = 12;
+const FRAME_BORDER: u8 = 3;
+const FRAME_RADIUS: u16 = 12;
+const FIT_NOTE: &str =
+    "The photo is larger than its box, so scale down equals contain and none shows its centre.";
+const MARK_OPACITY: u8 = 128;
+const VIEWER_HEIGHT: u16 = 420;
+const PHOTO_LABEL_WIDTH: u16 = 180;
+const THUMBNAIL_SIZE: [u16; 2] = [200, 150];
+const PHOTO_RADIUS: u16 = 8;
+const SELECTED_BORDER: u8 = 2;
 const FLUID_PAGE: u8 = 1;
 const FLUID_FLOOR: u16 = 320;
 const FLUID_CEIL: u16 = 2560;
@@ -250,7 +282,7 @@ const VIRTUAL_LIST_H: u16 = 300;
 const VIRTUAL_ROW_ESTIMATE: u32 = 40;
 
 static PICTURE_IMAGE: [[u8; 4]; PICTURE_PIXELS] = paint_picture();
-static FIT_PICTURE: [[u8; 4]; FIT_PICTURE_PIXELS] = paint_fit_picture();
+static SAMPLING_PICTURE: [[u8; 4]; SAMPLING_PICTURE_PIXELS] = paint_sampling_picture();
 // @PERF The App starts all zeros and takes its first values in the first frame, because one other value puts the whole App
 // with its 1 MB of notes into the .data of the .nak
 #[rustfmt::skip]
@@ -275,6 +307,7 @@ struct App {
     chat_messages       : u32,
     older_messages      : u32,
     virtual_rows        : [u32; 2],
+    photo               : u32,
 }
 
 #[cold]
@@ -350,7 +383,11 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
                 write_section(ui, CANVAS_SECTION, |ui| {
                     write_canvas(frame, ui, app);
                     write_picture(ui);
-                    write_fits(ui);
+                });
+            }
+            if is_shown(section, GALLERY) {
+                write_section(ui, GALLERY, |ui| {
+                    write_gallery(ui, app);
                 });
             }
             if is_shown(section, SCROLL_SECTION) {
@@ -395,6 +432,8 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
         MENU_BACKDROP => app.menu_open = false,
         NEW_MESSAGE => app.chat_messages += 1,
         LOAD_OLDER => app.older_messages += OLDER_MESSAGES_STEP,
+        PHOTO_PREVIOUS => app.photo = (app.photo + PHOTO_COUNT - 1) % PHOTO_COUNT,
+        PHOTO_NEXT => app.photo = (app.photo + 1) % PHOTO_COUNT,
         _ => {
             if let Some(section) = item_index(clicked_id, SECTION_ID_NAME)
                 && section < SECTION_LABELS.len() as u32
@@ -406,6 +445,11 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
                 && let Some(on) = app.sample_styles.get_mut(index as usize)
             {
                 *on = !*on;
+            }
+            if let Some(photo) = item_index(clicked_id, THUMBNAIL_ID_NAME)
+                && photo < PHOTO_COUNT
+            {
+                app.photo = photo;
             }
         }
     }
@@ -682,40 +726,125 @@ fn write_picture(ui: &mut Ui) {
     });
 }
 
-fn write_fits(ui: &mut Ui) {
+fn write_gallery(ui: &mut Ui, app: &App) {
     let theme = ui.theme;
-    let panel = ui.style_panel().col().pad(12).gap(12);
+    let panel = ui.style_panel().col().expand_w().pad(12).gap(12);
     ui.container(panel, |ui| {
-        ui.text(Style::new(), "Fit");
-        let square = Style::new().w(FIT_BOX).h(FIT_BOX).bg(theme.bg);
-        let narrow = square.w(FIT_NARROW_BOX_W);
-        let [large_w, large_h] = FIT_LARGE_BOX;
-        let large = square.w(large_w).h(large_h);
-        ui.container(Style::new().row().wrap().gap(12), |ui| {
-            write_fit(ui, 0, "contain", square.to_ext());
-            write_fit(ui, 1, "cover", square.fit_cover());
-            write_fit(ui, 2, "fill", square.fit_fill());
-            write_fit(ui, 3, "scale down", narrow.fit_scale_down());
-            write_fit(ui, 4, "none", square.fit_none());
+        let title = Style::new().bold();
+        let row = Style::new().row().wrap().gap(12);
+        let square = Style::new().w(GALLERY_BOX).h(GALLERY_BOX);
+        ui.text(title, "Transparency");
+        ui.container(row, |ui| {
+            let mark_id = |index| item_id(MARK_ID_NAME, index);
+            let on_card = square.id(mark_id(0));
+            write_captioned(ui, "on the card", |ui| ui.image_bytes(on_card, NAK_MARK));
+            let on_primary = square.bg(theme.primary).id(mark_id(1));
+            write_captioned(ui, "bg primary", |ui| ui.image_bytes(on_primary, NAK_MARK));
+            let faded = square.opacity(MARK_OPACITY).id(mark_id(2));
+            write_captioned(ui, "opacity 128 on surface active", |ui| {
+                let backdrop = Style::new().col().bg(theme.surface_active);
+                ui.container(backdrop, |ui| ui.image_bytes(faded, NAK_MARK));
+            });
         });
-        ui.container(Style::new().row().wrap().gap(12), |ui| {
-            write_fit(ui, 5, "opacity 128", square.opacity(FIT_OPACITY));
-            write_fit(ui, 6, "linear", large.to_ext());
-            write_fit(ui, 7, "pixelated", large.pixelated());
+        ui.text(title, "Fit");
+        let fit_box = square.bg(theme.bg).border(theme.border, 1);
+        ui.container(row, |ui| {
+            let fit_id = |index| item_id(PHOTO_FIT_ID_NAME, index);
+            let photo = PHOTOS[FIT_PHOTO].bytes;
+            let fits = [
+                fit_box.fit_contain(),
+                fit_box.fit_cover(),
+                fit_box.fit_fill(),
+                fit_box.fit_scale_down(),
+                fit_box.fit_none(),
+            ];
+            let captions = ["contain", "cover", "fill", "scale down", "none"];
+            for (index, (fit, caption)) in (0..).zip(fits.into_iter().zip(captions)) {
+                write_captioned(ui, caption, |ui| {
+                    ui.image_bytes(fit.id(fit_id(index)), photo)
+                });
+            }
+        });
+        ui.text(Style::new().wrap().expand_w(), FIT_NOTE);
+        ui.container(row, |ui| {
+            let small_mark_id = |index| item_id(SMALL_MARK_ID_NAME, index);
+            let small_marks = [
+                fit_box.fit_contain(),
+                fit_box.fit_scale_down(),
+                fit_box.fit_none(),
+            ];
+            let captions = ["contain", "scale down", "none"];
+            for (index, (mark, caption)) in (0..).zip(small_marks.into_iter().zip(captions)) {
+                let mark = mark.id(small_mark_id(index));
+                write_captioned(ui, caption, |ui| ui.image_bytes(mark, SMALL_MARK));
+            }
+        });
+        ui.container(row, |ui| {
+            let [w, h] = [SAMPLING_PICTURE_WIDTH, SAMPLING_PICTURE_HEIGHT];
+            let sampling_box = fit_box.w(w * SAMPLING_SCALE).h(h * SAMPLING_SCALE);
+            let samplings = [sampling_box.to_ext(), sampling_box.pixelated()];
+            let captions = ["linear", "pixelated"];
+            for (index, (sampling, caption)) in (0..).zip(samplings.into_iter().zip(captions)) {
+                let sampling = sampling.id(item_id(SAMPLING_ID_NAME, index));
+                write_captioned(ui, caption, |ui| {
+                    ui.pixels(sampling, &SAMPLING_PICTURE, w, h)
+                });
+            }
             let framed = square
-                .shadow(FIT_SHADOW)
-                .border(theme.primary, FIT_BORDER)
-                .radius(FIT_RADIUS);
-            write_fit(ui, 8, "shadow and border", framed.to_ext());
+                .shadow(FRAME_SHADOW)
+                .border(theme.primary, FRAME_BORDER);
+            let framed = framed.radius(FRAME_RADIUS).fit_cover().id(FRAMED);
+            let photo = PHOTOS[FRAMED_PHOTO].bytes;
+            write_captioned(ui, "shadow, border and radius", |ui| {
+                ui.image_bytes(framed, photo)
+            });
+        });
+        ui.text(title, "Viewer");
+        let selected = &PHOTOS[app.photo as usize];
+        let viewer = Style::new().expand_w().h(VIEWER_HEIGHT).bg(theme.bg);
+        let viewer = viewer
+            .border(theme.border, 1)
+            .radius(PHOTO_RADIUS)
+            .id(VIEWER);
+        ui.image_bytes(viewer.fit_contain(), selected.bytes);
+        let controls = Style::new().row().expand_w().center_main().center_cross();
+        ui.container(controls.gap(12), |ui| {
+            ui.button(PHOTO_PREVIOUS, "Previous", Variant::Secondary);
+            let label = Style::new()
+                .row()
+                .w(PHOTO_LABEL_WIDTH)
+                .center_main()
+                .gap(12);
+            ui.container(label.center_cross(), |ui| {
+                ui.text(Style::new().bold(), (app.photo + 1, " / ", PHOTO_COUNT));
+                ui.text(Style::new(), selected.format);
+            });
+            ui.button(PHOTO_NEXT, "Next", Variant::Secondary);
+        });
+        ui.text(title, "Thumbnails");
+        ui.container(row, |ui| {
+            let [w, h] = THUMBNAIL_SIZE;
+            let thumbnail = Style::new().w(w).h(h).fit_cover().radius(PHOTO_RADIUS);
+            let thumbnail = thumbnail.cursor(Cursor::Pointer);
+            for (index, photo) in (0..).zip(&PHOTOS) {
+                let thumbnail = thumbnail.id(item_id(THUMBNAIL_ID_NAME, index));
+                let thumbnail = if index == app.photo {
+                    thumbnail.border(theme.primary, SELECTED_BORDER)
+                } else {
+                    thumbnail
+                };
+                write_captioned(ui, photo.format, |ui| {
+                    ui.image_bytes(thumbnail, photo.bytes)
+                });
+            }
         });
     });
 }
 
-fn write_fit(ui: &mut Ui, index: u32, label: &str, picture: Style<Ext>) {
+fn write_captioned(ui: &mut Ui, caption: &str, write_picture: impl FnOnce(&mut Ui)) {
     ui.container(Style::new().col().center_cross().gap(6), |ui| {
-        let picture = picture.id(item_id(FIT_ID_NAME, index));
-        ui.pixels(picture, &FIT_PICTURE, FIT_PICTURE_WIDTH, FIT_PICTURE_HEIGHT);
-        ui.text(Style::new(), label);
+        write_picture(ui);
+        ui.text(Style::new(), caption);
     });
 }
 
@@ -774,19 +903,22 @@ const fn paint_picture() -> [[u8; 4]; PICTURE_PIXELS] {
     pixels
 }
 
-const fn paint_fit_picture() -> [[u8; 4]; FIT_PICTURE_PIXELS] {
-    let [w, h] = [FIT_PICTURE_WIDTH as i32, FIT_PICTURE_HEIGHT as i32];
+const fn paint_sampling_picture() -> [[u8; 4]; SAMPLING_PICTURE_PIXELS] {
+    let [w, h] = [
+        SAMPLING_PICTURE_WIDTH as i32,
+        SAMPLING_PICTURE_HEIGHT as i32,
+    ];
     let rim = (w * h) * (w * h);
-    let mut pixels = [[0; 4]; FIT_PICTURE_PIXELS];
+    let mut pixels = [[0; 4]; SAMPLING_PICTURE_PIXELS];
     let mut index = 0;
-    while index < FIT_PICTURE_PIXELS {
+    while index < SAMPLING_PICTURE_PIXELS {
         let [x, y] = [index as i32 % w, index as i32 / w];
         let [dx, dy] = [(2 * x + 1 - w) * h, (2 * y + 1 - h) * w];
         let distance = dx * dx + dy * dy;
         let alpha = if distance > rim || 4 * distance < rim {
             0
         } else if 2 * distance < rim {
-            FIT_HALF_ALPHA
+            SAMPLING_HALF_ALPHA
         } else {
             OPAQUE_ALPHA as u32
         };
@@ -1092,6 +1224,11 @@ struct SampleStyle {
     apply: fn(Style) -> Style,
 }
 
+struct Photo {
+    bytes: &'static [u8],
+    format: &'static str,
+}
+
 nak_main!(
     render,
     state: App = App {
@@ -1115,6 +1252,7 @@ nak_main!(
         chat_messages: 0,
         older_messages: 0,
         virtual_rows: [0; 2],
+        photo: 0,
     },
     title = "Showcase"
 );

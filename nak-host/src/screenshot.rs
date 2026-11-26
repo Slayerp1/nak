@@ -10,12 +10,12 @@ use png::{BitDepth, ColorType, Encoder, EncodingError};
 use crate::fetch::{LoadPayload, LoadResult};
 use crate::glyphs::HostFonts;
 use crate::input_region::HostEnvironment;
-use crate::layout::ClipRect;
-use crate::renderer::{FrameSlot, VulkanBase};
+use crate::layout::{ClipRect, LayoutSolveResult};
+use crate::renderer::{FrameSlot, ImageTable, VulkanBase};
 use crate::scale::to_logical_size;
 use crate::settings::SettingsState;
 use crate::view::{FrameTimings, NO_POINTER, View};
-use nak_abi::{DEFAULT_SCALE_PERMILLE, FrameContext};
+use nak_abi::{DEFAULT_SCALE_PERMILLE, FrameContext, GpuPrimitive};
 
 pub const DEFAULT_PAGE_SIZE: PageSize = PageSize {
     width: 1280,
@@ -125,10 +125,12 @@ pub fn write_screenshot(
                     ..
                 } = slot;
                 fonts.start_frame(frame, None);
-                let pointer = NO_POINTER.into();
                 view.input.scrolls.draws_scrollbars = false;
-                let solved = view.solve(page_rect, pointer, pointer, &mut fonts, primitives);
+                let solved = solve_and_decode_pictures(
+                    view, page_rect, &mut fonts, images, staging, primitives,
+                );
                 view.place_images(images, staging, primitives);
+                view.stage_decoded_images(images, staging, primitives);
                 has_deferred_pictures = images.has_deferred_pictures();
                 fonts.glyphs.write_staged(glyph_pages);
                 solved.emitted_primitives
@@ -138,6 +140,26 @@ pub fn write_screenshot(
     let png = encode_png(size, &convert_bgra_to_rgb(&pixels))
         .map_err(|error| format!("cannot encode the PNG, {error}"))?;
     fs::write(path, png).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// Solves the page and decodes on this thread the pictures its placement asks for. A body that fails breaks its picture
+/// for good and solves the page again, which can bring in pictures the placement before left out, so the loop ends.
+pub(crate) fn solve_and_decode_pictures(
+    view: &mut View,
+    page_rect: ClipRect,
+    fonts: &mut HostFonts,
+    images: &mut ImageTable,
+    staging: &mut [u8],
+    primitives: &mut [GpuPrimitive],
+) -> LayoutSolveResult {
+    let pointer = NO_POINTER.into();
+    loop {
+        let solved = view.solve(page_rect, pointer, pointer, fonts, primitives);
+        view.place_images(images, staging, primitives);
+        if !view.decode_requested_pictures() {
+            return solved;
+        }
+    }
 }
 
 // The window shows the page opaque over the clear color, so the PNG drops the alpha channel

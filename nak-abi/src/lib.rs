@@ -469,12 +469,14 @@ pub const LEAF_BOX: u32 = 0;
 /// Pass 0 copies the first `len` bytes and drops `\n` and `\r` from a field without `LAYOUT_TEXT_WRAP`, and `text_len`
 /// becomes the length it kept. The Host draws the caret and the selection of the field with focus.
 pub const LEAF_TEXT_INPUT: u32 = 1;
-/// Marks the pixels of `Ui::pixels`. `text_offset` and `text_len` reference a buffer of premultiplied `[R, G, B, A]`
-/// pixels in the Arena, and the `EXT_IMAGE` block of the ext record of the element holds their width and height, how
-/// they fit the box, the sampler and the opacity. A leaf with no `EXT_IMAGE` block or with no pixels fails Pass 0. The
-/// Host uploads the pixels to a GPU image and draws them over `bg_color` with SDF rounded corners and border.
+/// Marks a picture. With the width and the height of its pixels in the `EXT_IMAGE` block of its ext record, `text_offset`
+/// and `text_len` reference a buffer of premultiplied `[R, G, B, A]` pixels in the Arena, as `Ui::pixels` writes it.
+/// Without an `EXT_IMAGE` block, or with one whose word 0 is 0, they point at the bytes of a PNG, JPEG or WebP file, as
+/// `Ui::image_bytes` writes it, and the Host reads the size of the picture from the header of the file. A file the Host
+/// cannot read draws the broken image, `bg_color` in the box with a natural size of 0 by 0. The block holds how the
+/// picture fits the box, the sampler and the opacity. The Host draws the picture over `bg_color` with SDF rounded corners
+/// and border.
 pub const LEAF_PIXELS: u32 = 2;
-pub const LEAF_IMAGE: u32 = 3;
 pub const LAYOUT_TEXT_WRAP: u32 = 1 << 26;
 pub const LAYOUT_NO_SELECT: u32 = 1 << 27;
 pub const LAYOUT_SHOW_ON_HOVER: u32 = 1 << 28;
@@ -484,7 +486,7 @@ pub const LAYOUT_HIDE_SCROLLBAR: u32 = 1 << 29;
 /// Set by the Host on its copy of an element whose ext record holds an `EXT_VIRTUAL_LIST` block. A guest frame with it
 /// fails Pass 0.
 pub const LAYOUT_HOST_VIRTUAL: u32 = 1 << 30;
-/// Set by the Host on its copy of an element whose ext record holds a `Sizing` block, an `EXT_IMAGE` block or both. A
+/// Set by the Host on its copy of a `LEAF_PIXELS` element and of an element whose ext record holds a `Sizing` block. A
 /// guest frame with it fails Pass 0.
 pub const LAYOUT_HOST_SIZED: u32 = 1 << 31;
 /// The low 10 bits of `UiElement::font_size`, the size of the font in pixels from 1 to 1023.
@@ -627,11 +629,11 @@ pub const EXT_CQ_TRACK: u32 = 1 << 17;
 pub const EXT_VIRTUAL_LIST: u32 = 1 << 18;
 /// Set in the mask word of the ext record of a `LEAF_PIXELS` element when an image block of 4 words follows the virtual
 /// block. Word 0 is `src_w | src_h << 16`, the width and the height of the pixels, which are the logical size of the
-/// picture. Word 1 holds an `IMAGE_FIT_*` value in bits 0 to 2, `IMAGE_PIXELATED` and the transparency `255 - opacity`
-/// from `IMAGE_TRANSPARENCY_SHIFT`, with every other bit 0. Words 2 and 3 are reserved for the `alt` text and 0. With
-/// one of `width` and `height` set and the other 0, the other follows the aspect of the pixels. A fit past
-/// `IMAGE_FIT_NONE`, another bit in word 1, a reserved word other than 0, and the block on an element that is no
-/// `LEAF_PIXELS` fail Pass 0.
+/// picture, and 0 for the bytes of an encoded file. Word 1 holds an `IMAGE_FIT_*` value in bits 0 to 2,
+/// `IMAGE_PIXELATED` and the transparency `255 - opacity` from `IMAGE_TRANSPARENCY_SHIFT`, with every other bit 0. Words
+/// 2 and 3 are reserved for the `alt` text and 0. With one of `width` and `height` set and the other 0, the other follows
+/// the aspect of the picture. A fit past `IMAGE_FIT_NONE`, another bit in word 1, a reserved word other than 0, and the
+/// block on an element that is not a `LEAF_PIXELS` fail Pass 0.
 pub const EXT_IMAGE: u32 = 1 << 19;
 /// Scales the picture to the largest size of its aspect inside the content box, as the `contain` of CSS `object-fit`
 /// does. A word 1 of 0 draws it this way, linear and opaque.

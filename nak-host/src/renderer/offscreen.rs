@@ -1,4 +1,5 @@
 use std::slice;
+use std::time::Instant;
 
 use ash::{Device, vk};
 
@@ -10,7 +11,7 @@ impl VulkanBase {
         &mut self,
         slot: usize,
         extent: vk::Extent2D,
-        fill: impl FnOnce(FrameSlot<'_>) -> usize,
+        fill: impl FnMut(FrameSlot<'_>) -> usize,
     ) -> Result<Vec<u8>, RendererError> {
         let limits = unsafe {
             self.instance
@@ -119,7 +120,7 @@ impl VulkanBase {
         &mut self,
         slot: usize,
         extent: vk::Extent2D,
-        fill: impl FnOnce(FrameSlot<'_>) -> usize,
+        mut fill: impl FnMut(FrameSlot<'_>) -> usize,
     ) -> Result<usize, RendererError> {
         unsafe { self.device.queue_wait_idle(self.queue) }.map_err(fail_in("vkQueueWaitIdle"))?;
         self.destroy_retired_images()?;
@@ -128,7 +129,7 @@ impl VulkanBase {
             unsafe { self.images.grow_staging(&self.device, slot_bytes)? };
         }
         let primitive_count = fill(self.open_slot(slot, extent));
-        self.images.create_images(&self.device)?;
+        self.create_frame_images(slot, primitive_count)?;
         Ok(primitive_count)
     }
 
@@ -145,7 +146,7 @@ impl VulkanBase {
             self.device
                 .queue_submit2(self.queue, &[submit], vk::Fence::null())
                 .map_err(fail_in("vkQueueSubmit2"))?;
-            self.finish_submit();
+            self.finish_submit(Instant::now());
             self.device
                 .queue_wait_idle(self.queue)
                 .map_err(fail_in("vkQueueWaitIdle"))?;
@@ -189,7 +190,7 @@ impl VulkanBase {
             .map_err(fail_in("vkAllocateMemory"))?;
         unsafe { self.device.bind_image_memory(image, memory, 0) }
             .map_err(fail_in("vkBindImageMemory"))?;
-        let view = create_image_view(&self.device, image, self.pipeline_format)?;
+        let view = create_image_view(&self.device, image, self.pipeline_format, 1)?;
         Ok(OffscreenTarget {
             image,
             memory,
@@ -247,13 +248,15 @@ impl OffscreenTarget {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::mem;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use ash::vk;
+    use nak_abi::GpuPrimitive;
 
     use crate::renderer::vulkan_setup::{VALIDATION_MESSAGES, create_mapped_buffer, fail_in};
-    use crate::renderer::{FrameSlot, RendererError, VulkanBase};
+    use crate::renderer::{FrameSlot, RendererError, VulkanBase, open_ring_slot};
 
     pub(crate) fn read_validation_message_count() -> u32 {
         VALIDATION_MESSAGES.load(Ordering::Relaxed)
@@ -266,6 +269,34 @@ pub(crate) mod test_support {
 
         pub(crate) fn count_images(&self) -> usize {
             self.images.count_gpu_images()
+        }
+
+        pub(crate) fn count_memory_blocks(&self) -> usize {
+            self.images.count_memory_blocks()
+        }
+
+        pub(crate) fn fail_image_allocations(&mut self, count: u32) {
+            self.images.fail_allocations(count);
+        }
+
+        pub(crate) fn fail_memory_calls(&mut self, count: u32) {
+            self.images.fail_memory_calls(count);
+        }
+
+        pub(crate) fn read_memory_block_sizes(&self) -> Vec<u64> {
+            self.images.read_memory_block_sizes()
+        }
+
+        pub(crate) fn count_waiting_keys(&self) -> usize {
+            self.images.count_waiting_keys()
+        }
+
+        pub(crate) fn take_new_room(&mut self) -> bool {
+            mem::take(&mut self.has_new_room)
+        }
+
+        pub(crate) fn read_ring_slot(&mut self, slot: usize, index: usize) -> GpuPrimitive {
+            open_ring_slot(&mut self.ring, slot)[index]
         }
 
         pub(crate) fn move_buffers_to_system_memory(&mut self) -> Result<bool, RendererError> {
@@ -311,7 +342,7 @@ pub(crate) mod test_support {
             slot: usize,
             extent: vk::Extent2D,
             draws: u32,
-            fill: impl FnOnce(FrameSlot<'_>) -> usize,
+            fill: impl FnMut(FrameSlot<'_>) -> usize,
         ) -> Result<Vec<Duration>, RendererError> {
             if self.timestamps.is_none() {
                 return Ok(Vec::new());

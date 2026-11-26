@@ -634,6 +634,15 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
         write_row(ui, "TX / RX", format_args!("{tx} B / {rx} B"));
     }
     write_kb_row(ui, "image", guest.get_image_len() as u64);
+    let broken_images = guest.get_broken_images();
+    if broken_images > 0 {
+        write_colored_row(
+            ui,
+            "broken images",
+            format_args!("{broken_images}"),
+            ui.theme.danger,
+        );
+    }
     write_kb_row(ui, "code", u64::from(header.code_size));
     write_kb_row(ui, "rodata", u64::from(header.rodata_size));
     write_kb_row(ui, "data", u64::from(header.data_size));

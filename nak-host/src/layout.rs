@@ -11,6 +11,7 @@ use core::mem;
 use core::ops::{ControlFlow, Range};
 use std::collections::HashSet;
 
+use crate::encoded_images::{EncodedImages, EncodedPicture, MAX_ENCODED_BYTES};
 use crate::sandbox::{AppendError, ElementCheck, ElementVisitor, ElementsRead, GuestArena};
 use crate::scale::{
     calculate_cq_length, calculate_cq_progress, resolve_scale_permille, scale_element,
@@ -378,6 +379,12 @@ pub enum LayoutError {
         len: u32,
     },
     PixelScratchOverflow,
+    EncodedImageOutOfBounds {
+        index: usize,
+        offset: u32,
+        len: u32,
+    },
+    EncodedImageOverflow,
     InvalidTextInput {
         index: usize,
     },
@@ -474,11 +481,19 @@ impl fmt::Display for LayoutError {
                 len,
             } => write!(
                 f,
-                "the {src_w} by {src_h} pixels of element {index}, {len} bytes at {offset:#010x}, have no size in an image block, are of another length or lie outside the readable memory of the guest"
+                "the {src_w} by {src_h} pixels of element {index}, {len} bytes at {offset:#010x}, have a side of 0, are of another length or lie outside the readable memory of the guest"
             ),
             Self::PixelScratchOverflow => write!(
                 f,
                 "the pixels of the frame pass the limit of {MAX_FRAME_ARENA_SIZE} bytes"
+            ),
+            Self::EncodedImageOutOfBounds { index, offset, len } => write!(
+                f,
+                "the {len} bytes of the encoded picture of element {index} at {offset:#010x} lie outside the readable memory of the guest"
+            ),
+            Self::EncodedImageOverflow => write!(
+                f,
+                "the encoded pictures of the frame pass the limit of {MAX_ENCODED_BYTES} bytes"
             ),
             Self::InvalidTextInput { index } => write!(
                 f,
@@ -618,6 +633,15 @@ pub struct LayoutSolveResult {
     pub is_hot_pressable   : bool,
     pub emitted_primitives : usize,
     pub dropped_primitives : usize,
+}
+
+/// An encoded picture the last solve did not draw whose box meets the grown clip of its parent, with the size it draws at
+/// and its distance in device pixels from what the View shows of its parent.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MarginPicture {
+    pub(crate) picture: u32,
+    pub(crate) drawn: [u32; 2],
+    pub(crate) distance: u64,
 }
 
 /// A scroll container of a frame, in the order of the indices, with the id that keys its scroll, as Pass 0 or the host sink
@@ -763,6 +787,7 @@ pub struct CapturedFrame {
     snap_text_offsets  : Vec<u32>,
     text_scratch       : String,
     rgba_scratch       : Vec<u8>,
+    encoded_pictures   : Vec<EncodedPicture>,
     text_inputs        : Vec<TextInput>,
     ext_words          : Vec<u32>,
     logical_ext_words  : Vec<u32>,
@@ -881,13 +906,15 @@ impl CapturedFrame {
         &mut self,
         arena: &GuestArena,
         viewport: [u16; 2],
+        images: &mut EncodedImages,
     ) -> Result<(), LayoutError> {
         let mut text_bytes = mem::take(&mut self.text_scratch).into_bytes();
-        let result = self.validate_pass0(arena, viewport, &mut text_bytes);
+        let result = self.validate_pass0(arena, viewport, images, &mut text_bytes);
         if result.is_err() {
             cold_path();
             // @INVARIANT A text input names its element by index, so a failed frame keeps no record and a swap moves the records together with their elements
             self.clear();
+            images.clear();
             text_bytes.clear();
             // `validate_pass0` moves the text into `text_scratch` as its last step, so a failed frame hands its bytes back here, and once cleared they keep their allocation
             self.text_scratch = String::from_utf8(text_bytes).unwrap_or_default();
@@ -904,6 +931,7 @@ impl CapturedFrame {
         self.snap_text_offsets.clear();
         self.text_scratch.clear();
         self.rgba_scratch.clear();
+        self.encoded_pictures.clear();
         self.text_inputs.clear();
         self.ext_words.clear();
         self.watched.clear();
@@ -930,6 +958,7 @@ impl CapturedFrame {
         &mut self,
         arena: &GuestArena,
         viewport: [u16; 2],
+        images: &mut EncodedImages,
         text_bytes: &mut Vec<u8>,
     ) -> Result<(), LayoutError> {
         // @INVARIANT Pass 0 writes the elements as the guest wrote them, so the frame is at the default scale until a conversion
@@ -957,6 +986,7 @@ impl CapturedFrame {
 
         text_bytes.clear();
         self.rgba_scratch.clear();
+        self.encoded_pictures.clear();
         // @SECURITY The ext table is copied once, so a guest sharing the Frame Arena cannot change a record between this check
         // and the paint. A table that is unaligned, too long or outside the readable sections fails the frame
         let has_ext_table = if ctx.ext_count == 0 {
@@ -987,6 +1017,8 @@ impl CapturedFrame {
             snap_text_offsets: &mut self.snap_text_offsets,
             text_bytes: &mut *text_bytes,
             rgba_scratch: &mut self.rgba_scratch,
+            encoded_pictures: &mut self.encoded_pictures,
+            images: &mut *images,
             text_inputs: &mut self.text_inputs,
             scroll_containers: &mut self.scroll_containers,
             stickies: &mut self.stickies,
@@ -1027,12 +1059,13 @@ impl CapturedFrame {
                 if !is_supported {
                     cold_path();
                     let elements = self.elements();
-                    return Err(self.find_unsupported_element(0..elements.len()).unwrap_or(
-                        LayoutError::UnsupportedLayoutFlags {
-                            index: 0,
-                            flags: elements[0].layout_flags,
-                        },
-                    ));
+                    return Err(
+                        (self.find_unsupported_element(0..elements.len(), elements.len()))
+                            .unwrap_or(LayoutError::UnsupportedLayoutFlags {
+                                index: 0,
+                                flags: elements[0].layout_flags,
+                            }),
+                    );
                 }
                 self.watched.clear();
                 if largest[WATCH_BYTE] != 0 {
@@ -1049,6 +1082,7 @@ impl CapturedFrame {
                 self.aligns_baselines = u32::from(largest[CROSS_ALIGN_BYTE]) == ALIGN_BASELINE;
             }
         }
+        images.finish_frame();
 
         // @INVARIANT The Host finds the text input with focus by its id, so two fields of one frame never share an id
         self.text_inputs.sort_unstable_by_key(|input| input.id);
@@ -1176,31 +1210,39 @@ impl CapturedFrame {
             LayoutError::InvalidRootParent(_) | LayoutError::InvalidParentIdx { .. }
         );
         let end = if is_parent_error { index } else { index + 1 };
-        self.find_unsupported_element(0..end).unwrap_or(error)
+        self.find_unsupported_element(0..end, index)
+            .unwrap_or(error)
     }
 
     #[cold]
     #[inline(never)]
-    fn find_unsupported_element(&self, range: Range<usize>) -> Option<LayoutError> {
+    fn find_unsupported_element(
+        &self,
+        range: Range<usize>,
+        visited_end: usize,
+    ) -> Option<LayoutError> {
         let elements = &self.elements()[range.clone()];
         elements.iter().zip(range).find_map(|(elem, index)| {
-            let written = self.restore_guest_element(elem);
+            let written = self.restore_guest_element(elem, index < visited_end);
             (!ELEMENT_CHECK.passes(&written))
                 .then(|| LayoutError::from_unsupported_element(index, &written))
         })
     }
 
-    // Pass 0 sets `LAYOUT_HOST_SIZED` on an element whose record holds a sizing or an image block and `LAYOUT_HOST_VIRTUAL`
-    // on one whose record holds a virtual block, and fails a guest that wrote either bit there, so on such an element the
-    // bit is the Host's
-    fn restore_guest_element(&self, elem: &UiElement) -> UiElement {
+    // Pass 0 sets `LAYOUT_HOST_SIZED` on a picture and on an element whose record holds a sizing block and
+    // `LAYOUT_HOST_VIRTUAL` on one whose record holds a virtual block, and fails a guest that wrote either bit there, so on
+    // such an element the bit is the Host's. A picture whose record holds neither a sizing nor an image block gets the bit
+    // only at the end of its visit, so on a picture whose visit failed the bit is the guest's
+    fn restore_guest_element(&self, elem: &UiElement, is_visited: bool) -> UiElement {
         let mask = if elem.ext_idx == 0 {
             0
         } else {
             read_valid_ext_mask(&self.ext_words, elem.ext_idx as usize).unwrap_or(0)
         };
         let mut written = *elem;
-        if (mask & (EXT_SIZING | EXT_IMAGE)) != 0 {
+        if (mask & (EXT_SIZING | EXT_IMAGE)) != 0
+            || (is_visited && (elem.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF)
+        {
             written.layout_flags &= !LAYOUT_HOST_SIZED;
         }
         if (mask & EXT_VIRTUAL_LIST) != 0 {
@@ -1243,8 +1285,8 @@ impl CapturedFrame {
     }
 
     // @SECURITY The words of an image block come from the table Pass 0 checked, which the conversion to a scale never
-    // writes, so the size that keys the GPU image of a picture is the one its pixels were checked against. A picture of
-    // the host sink with no record has the size 0
+    // writes, so the size that keys the GPU image of a picture is the one its pixels were checked against. A picture
+    // without a record reads the size word 0 of an encoded picture
     fn read_image_block(&self, index: usize) -> [u32; 2] {
         let ext_words = self.logical_ext_words();
         let ext_idx = self.logical_elements()[index].ext_idx as usize;
@@ -1253,10 +1295,21 @@ impl CapturedFrame {
     }
 
     fn read_image_size(&self, index: usize) -> ImageSize {
-        ImageSize::new(
-            self.read_image_block(index)[0],
-            self.find_block_scale(index),
-        )
+        self.build_image_size(index, self.read_image_block(index)[0])
+    }
+
+    // A picture of the host sink does not have a header, so its size word stays 0
+    fn build_image_size(&self, index: usize, size_word: u32) -> ImageSize {
+        let size_word = match size_word {
+            0 => {
+                let at = self.snap_text_offsets[index] as usize;
+                self.encoded_pictures
+                    .get(at)
+                    .map_or(0, |picture| picture.size_word)
+            }
+            size_word => size_word,
+        };
+        ImageSize::new(size_word, self.find_block_scale(index))
     }
 
     #[cold]
@@ -1317,6 +1370,13 @@ pub struct LayoutSolver {
     preedit             : String,
     composed            : Option<ComposedField>,
     image_placements    : Vec<ImagePlacement>,
+    encoded_draws       : Vec<[u32; 2]>,
+    margin_pictures     : Vec<MarginPicture>,
+    margin_clips        : Vec<MarginClip>,
+    margin_walk         : Vec<u32>,
+    margin_solve        : u64,
+    #[cfg(test)]
+    margin_clip_count   : usize,
     scale_permille      : u16,
 }
 
@@ -1610,6 +1670,8 @@ impl LayoutSolver {
         self.paint_order.clear();
         self.composed = None;
         self.image_placements.clear();
+        self.encoded_draws.clear();
+        self.margin_pictures.clear();
         // @INVARIANT The lines of a field cut the text of the frame they were solved in, so a frame left unsolved drops the solved field and its caret
         self.solved_field = None;
         self.solved_caret = None;
@@ -1639,6 +1701,9 @@ impl LayoutSolver {
         self.is_hot_pressable = false;
         let was_composed = self.composed.take().is_some();
         self.image_placements.clear();
+        self.encoded_draws.clear();
+        self.margin_pictures.clear();
+        (self.encoded_draws).resize(self.frame.encoded_pictures.len(), [0; 2]);
         let preedit = mem::take(&mut self.preedit);
         if n == 0 {
             return LayoutSolveResult::default();
@@ -1739,6 +1804,9 @@ impl LayoutSolver {
                 out_primitives,
             )
         };
+        if !self.frame.encoded_pictures.is_empty() && !out_primitives.is_empty() {
+            self.find_margin_pictures(view_rect);
+        }
         LayoutSolveResult {
             hot_id,
             hot_index: hot_index.map(|index| index as u32),
@@ -1755,8 +1823,16 @@ impl LayoutSolver {
     ) -> usize {
         let mut dropped = 0;
         for placement in &self.image_placements {
-            let pixels = &self.frame.rgba_scratch[placement.pixels.clone()];
-            let Some(slot) = place(placement.offset, placement.buffer_size, pixels) else {
+            let PlacedPicture::Raw {
+                pixels,
+                offset,
+                buffer_size,
+            } = &placement.source
+            else {
+                continue;
+            };
+            let pixels = &self.frame.rgba_scratch[pixels.clone()];
+            let Some(slot) = place(*offset, *buffer_size, pixels) else {
                 dropped += 1;
                 continue;
             };
@@ -1764,6 +1840,50 @@ impl LayoutSolver {
                 GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, slot);
         }
         dropped
+    }
+
+    /// The pictures of the frame Pass 0 read from encoded bytes, which `encoded_draws` follows index by index.
+    pub(crate) fn encoded_pictures(&self) -> &[EncodedPicture] {
+        &self.frame.encoded_pictures
+    }
+
+    /// The largest size in device pixels each encoded picture drew at in the last solve, each side at least 1, and 0 by
+    /// 0 for a picture the solve left out.
+    pub(crate) fn encoded_draws(&self) -> &[[u32; 2]] {
+        &self.encoded_draws
+    }
+
+    /// The encoded pictures of the last solve in its decode margin, nearest to what the View shows first.
+    pub(crate) fn margin_pictures(&self) -> &[MarginPicture] {
+        &self.margin_pictures
+    }
+
+    /// Points the primitives of each encoded picture at the GPU image in `slots`, and leaves those of a picture whose slot
+    /// is `IMAGE_SLOT_NONE` as they are.
+    pub(crate) fn place_encoded_images(&self, out_primitives: &mut [GpuPrimitive], slots: &[u32]) {
+        for placement in &self.image_placements {
+            if let PlacedPicture::Encoded { picture } = placement.source
+                && let Some(&slot) = slots.get(picture as usize)
+                && slot != IMAGE_SLOT_NONE
+            {
+                out_primitives[placement.primitive_index].kind_and_offset =
+                    GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, slot);
+            }
+        }
+    }
+
+    /// Gives the picture of `entry` the size 0 by 0 while it holds `generation`, after its pixels failed to decode, and
+    /// returns whether the frame holds that picture. The next solve then runs every pass again.
+    pub(crate) fn break_encoded_picture(&mut self, entry: [u32; 2], generation: u32) -> bool {
+        let pictures = &mut self.frame.encoded_pictures;
+        let broken = (pictures.iter_mut())
+            .filter(|picture| picture.entry == entry && picture.generation == generation)
+            .map(|picture| picture.size_word = 0)
+            .count();
+        if broken > 0 {
+            self.forget_solve();
+        }
+        broken > 0
     }
 
     // @PERF The box comes first, so an element away from the pointer leaves its cache line of the snapshot unread. With
@@ -4425,13 +4545,7 @@ impl LayoutSolver {
     ) {
         let LayoutNodeScratch { x, y, w, h, .. } = self.get_solved_nodes()[index];
         let [size_word, mode] = self.frame.read_image_block(index);
-        let content = [
-            w - i32::from(elem.padding[1]) - i32::from(elem.padding[3]),
-            h - i32::from(elem.padding[0]) - i32::from(elem.padding[2]),
-        ];
-        let content = content.map(|side| i64::from(side.max(0)));
-        let size = ImageSize::new(size_word, self.frame.find_block_scale(index));
-        let dest = size.calculate_dest(mode & IMAGE_FIT_MASK, content);
+        let dest = self.calculate_image_dest(index, elem, size_word, mode);
         let opacity = u8::MAX - (mode >> IMAGE_TRANSPARENCY_SHIFT) as u8;
         if elem.shadow_blur > 0 && *written + 1 < out_primitives.len() {
             let shadow = UiElement {
@@ -4465,18 +4579,135 @@ impl LayoutSolver {
         };
         let start = self.frame.snap_text_offsets[index] as usize;
         let pixels = start..start + elem.text_len as usize;
-        // @SECURITY A host frame copies no pixels, so its picture finds no bytes here, gets no GPU image and draws its box
-        if (self.frame.rgba_scratch.get(pixels.clone())).is_some_and(|bytes| !bytes.is_empty()) {
+        // @SECURITY A host frame does not copy pixels or read a header, so its picture finds neither bytes nor an
+        // encoded picture here, does not get a GPU image and draws its box
+        let has_pixels =
+            (self.frame.rgba_scratch.get(pixels.clone())).is_some_and(|bytes| !bytes.is_empty());
+        let is_encoded = size_word == 0
+            && (self.frame.encoded_pictures.get(start))
+                .is_some_and(|picture| picture.size_word != 0);
+        if is_encoded {
+            let drawn = &mut self.encoded_draws[start];
+            *drawn = [0, 1].map(|axis| drawn[axis].max(dest[axis]).max(1));
             self.image_placements.push(ImagePlacement {
                 primitive_index: *written,
-                pixels,
-                offset: elem.text_offset,
-                buffer_size: [size_word as u16, (size_word >> 16) as u16],
+                source: PlacedPicture::Encoded {
+                    picture: start as u32,
+                },
             });
-        } else {
+        } else if size_word != 0 && has_pixels {
+            self.image_placements.push(ImagePlacement {
+                primitive_index: *written,
+                source: PlacedPicture::Raw {
+                    pixels,
+                    offset: elem.text_offset,
+                    buffer_size: [size_word as u16, (size_word >> 16) as u16],
+                },
+            });
+        } else if size_word != 0 {
             *dropped += 1;
         }
         *written += 1;
+    }
+
+    fn calculate_image_dest(
+        &self,
+        index: usize,
+        elem: &UiElement,
+        size_word: u32,
+        mode: u32,
+    ) -> [u32; 2] {
+        let LayoutNodeScratch { w, h, .. } = self.get_solved_nodes()[index];
+        let content = [
+            w - i32::from(elem.padding[1]) - i32::from(elem.padding[3]),
+            h - i32::from(elem.padding[0]) - i32::from(elem.padding[2]),
+        ];
+        let content = content.map(|side| i64::from(side.max(0)));
+        let size = self.frame.build_image_size(index, size_word);
+        size.calculate_dest(mode & IMAGE_FIT_MASK, content)
+    }
+
+    // The clip of an ancestor of a picture the solve left out is the clip of its parent cut by its box and grown by one size
+    // on each axis it scrolls, with the rectangle of the View above the root. An ancestor takes its clip once per solve, top
+    // down from the nearest one this solve already wrote, so a solve pays its left out pictures and their ancestors
+    #[cold]
+    #[inline(never)]
+    fn find_margin_pictures(&mut self, view_rect: ClipRect) {
+        let mut margin_pictures = mem::take(&mut self.margin_pictures);
+        let mut clips = mem::take(&mut self.margin_clips);
+        let mut walk = mem::take(&mut self.margin_walk);
+        self.margin_solve += 1;
+        let solve = self.margin_solve;
+        #[cfg(test)]
+        let mut clip_count = 0;
+        let elements = self.frame.elements();
+        if clips.len() < elements.len() {
+            clips.resize(elements.len(), MarginClip::default());
+        }
+        let nodes = self.get_solved_nodes();
+        let read_box = |index: usize| {
+            let LayoutNodeScratch { x, y, w, h, .. } = nodes[index];
+            ClipRect::from_rect(x, y, w, h)
+        };
+        let read_clip_above = |clips: &[MarginClip], index: usize| match index {
+            0 => view_rect,
+            _ => clips[elements[index].parent_idx as usize].clip,
+        };
+        let pictures = self.frame.encoded_pictures.iter().zip(&self.encoded_draws);
+        for (picture_index, (picture, &drawn)) in pictures.enumerate() {
+            if picture.size_word == 0 || drawn != [0; 2] {
+                continue;
+            }
+            let index = picture.element as usize;
+            walk.clear();
+            let mut child = index;
+            while child != 0 {
+                let parent = elements[child].parent_idx as usize;
+                if clips[parent].solve == solve {
+                    break;
+                }
+                walk.push(parent as u32);
+                child = parent;
+            }
+            for &ancestor in walk.iter().rev() {
+                let ancestor = ancestor as usize;
+                let clip = read_clip_above(&clips, ancestor).intersect(read_box(ancestor));
+                clips[ancestor] = MarginClip {
+                    clip: grow_scrolled(clip, elements[ancestor].layout_flags),
+                    solve,
+                };
+            }
+            #[cfg(test)]
+            {
+                clip_count += walk.len();
+            }
+            let picture_box = read_box(index);
+            if read_clip_above(&clips, index)
+                .intersect(picture_box)
+                .is_empty()
+            {
+                continue;
+            }
+            let shown = match index {
+                0 => view_rect,
+                _ => nodes[elements[index].parent_idx as usize].clip_rect,
+            };
+            let [size_word, mode] = self.frame.read_image_block(index);
+            let dest = self.calculate_image_dest(index, &elements[index], size_word, mode);
+            margin_pictures.push(MarginPicture {
+                picture: picture_index as u32,
+                drawn: dest.map(|side| side.max(1)),
+                distance: calculate_distance(shown, picture_box),
+            });
+        }
+        margin_pictures.sort_by_key(|margin| margin.distance);
+        self.margin_pictures = margin_pictures;
+        self.margin_clips = clips;
+        self.margin_walk = walk;
+        #[cfg(test)]
+        {
+            self.margin_clip_count = clip_count;
+        }
     }
 
     // @PERF Stays cold and out of line like `emit_image_primitives`, so the emit loop keeps its registers for the elements with no paint
@@ -4737,14 +4968,14 @@ impl ElementSink for &mut LayoutSolver {
         } else {
             self.frame.ext_words[ext_idx - 1]
         };
-        if (mask & (EXT_SIZING | EXT_VIRTUAL_LIST | EXT_IMAGE)) != 0 {
-            if (mask & (EXT_SIZING | EXT_IMAGE)) != 0 {
-                element.layout_flags |= LAYOUT_HOST_SIZED;
-            }
-            if (mask & EXT_VIRTUAL_LIST) != 0 {
-                element.layout_flags |= LAYOUT_HOST_VIRTUAL;
-                self.frame.record_virtual_list(element.parent_idx, ext_idx);
-            }
+        if (mask & (EXT_SIZING | EXT_IMAGE)) != 0
+            || (element.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF
+        {
+            element.layout_flags |= LAYOUT_HOST_SIZED;
+        }
+        if (mask & EXT_VIRTUAL_LIST) != 0 {
+            element.layout_flags |= LAYOUT_HOST_VIRTUAL;
+            self.frame.record_virtual_list(element.parent_idx, ext_idx);
         }
         if (element.layout_flags & (SCROLL_BITS | STICKY_BITS)) != 0 {
             self.frame
@@ -4790,7 +5021,7 @@ impl ElementSink for &mut LayoutSolver {
         true
     }
 
-    fn write_pixels(&mut self, _element: &mut UiElement, _pixels: &[[u8; 4]]) -> bool {
+    fn write_picture(&mut self, _element: &mut UiElement, _bytes: &[u8]) -> bool {
         true
     }
 
@@ -4918,9 +5149,25 @@ struct ComposedField {
 
 struct ImagePlacement {
     primitive_index: usize,
-    pixels: Range<usize>,
-    offset: u32,
-    buffer_size: [u16; 2],
+    source: PlacedPicture,
+}
+
+// The grown clip of an element for the decode margin, with the call of `find_margin_pictures` that wrote it
+#[derive(Copy, Clone, Default)]
+struct MarginClip {
+    clip: ClipRect,
+    solve: u64,
+}
+
+enum PlacedPicture {
+    Raw {
+        pixels: Range<usize>,
+        offset: u32,
+        buffer_size: [u16; 2],
+    },
+    Encoded {
+        picture: u32,
+    },
 }
 
 struct BaselineLine {
@@ -5136,7 +5383,7 @@ impl ImageSize {
         self.calculate_aspect_side(given, axis)
     }
 
-    // A picture with no image block reads 0 by 0 pixels
+    // A broken picture and a picture of the host sink without a header read 0 by 0 pixels
     fn calculate_aspect_side(&self, given: i64, axis: usize) -> i64 {
         let [src, other] = [self.src[axis], self.src[1 - axis]];
         if src == 0 {
@@ -5220,6 +5467,11 @@ struct UnwrappedText {
     line_count: u32,
 }
 
+struct CapturedLeaf {
+    text_len: u32,
+    host_flags: u32,
+}
+
 /// The body of Pass 0 that `GuestArena::read_elements` runs on each element, with the parts of `CapturedFrame` it fills.
 #[rustfmt::skip]
 struct Pass0Visitor<'a> {
@@ -5227,6 +5479,8 @@ struct Pass0Visitor<'a> {
     snap_text_offsets : &'a mut Vec<u32>,
     text_bytes        : &'a mut Vec<u8>,
     rgba_scratch      : &'a mut Vec<u8>,
+    encoded_pictures  : &'a mut Vec<EncodedPicture>,
+    images            : &'a mut EncodedImages,
     text_inputs       : &'a mut Vec<TextInput>,
     scroll_containers : &'a mut Vec<ScrollContainer>,
     stickies          : &'a mut Vec<StickyNode>,
@@ -5307,7 +5561,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
         // @PERF One test sends a text input, a picture, a scroll container and a sticky element out of the loop, so an
         // element with none of them pays one test
         if (elem.layout_flags & MARKED_ELEMENT_BITS) != 0
-            && let Some(text_len) = self.capture_marked_element(
+            && let Some(leaf) = self.capture_marked_element(
                 arena,
                 index,
                 elem.id,
@@ -5317,7 +5571,8 @@ impl ElementVisitor for Pass0Visitor<'_> {
                 elem.text_len,
             )?
         {
-            elem.text_len = text_len;
+            elem.text_len = leaf.text_len;
+            elem.layout_flags |= leaf.host_flags;
         } else if elem.text_len > 0 {
             let start = self.text_bytes.len();
             let copied = arena.append_slice(
@@ -5398,8 +5653,8 @@ impl Pass0Visitor<'_> {
         Ok(())
     }
 
-    // Returns the length of the text a leaf keeps, or `None` for a scroll container or a sticky element, whose text the loop
-    // copies
+    // Returns the length of the text a leaf keeps and the bits the Host sets on it, or `None` for a scroll container or a
+    // sticky element, whose text the loop copies
     // @INVARIANT A leaf has no children to scroll and a text input scrolls its text by itself, so a leaf with a scroll fails
     // the frame. The stick to the bottom pins the vertical scroll, so an element with it and no vertical scroll fails too.
     // A sticky element stays in the flow and sticks to an edge, so a sticky bit with the bit of an overlay or with a center
@@ -5415,7 +5670,7 @@ impl Pass0Visitor<'_> {
         ext_idx: u32,
         offset: u32,
         len: u32,
-    ) -> Result<Option<u32>, LayoutError> {
+    ) -> Result<Option<CapturedLeaf>, LayoutError> {
         // The error names the flags the guest wrote, without the bits Pass 0 set for a sizing block and a virtual block
         let refusal = LayoutError::UnsupportedLayoutFlags {
             index,
@@ -5448,15 +5703,55 @@ impl Pass0Visitor<'_> {
         }
         if leaf_kind == TEXT_INPUT_LEAF {
             let kept_len = self.capture_text_input(arena, index, id, offset, len, flags)?;
-            return Ok(Some(kept_len));
+            return Ok(Some(CapturedLeaf {
+                text_len: kept_len,
+                host_flags: 0,
+            }));
         }
         if leaf_kind == PIXELS_LEAF {
+            let mask = if ext_idx == 0 {
+                0
+            } else {
+                self.ext_words[ext_idx as usize - 1]
+            };
+            // @SECURITY The visit sets the bit of a picture without a sizing or an image block here, so a guest bit
+            // there fails now, as the branch of the ext record fails it for a record with one of the two
+            if (mask & (EXT_SIZING | EXT_IMAGE)) == 0 && (flags & LAYOUT_HOST_SIZED) != 0 {
+                return Err(LayoutError::UnsupportedLayoutFlags { index, flags });
+            }
             let block = find_layout_block(self.ext_words, ext_idx as usize, EXT_IMAGE);
-            let size_word = block.map_or(0, |block| self.ext_words[block]);
-            self.copy_rgba_pixels(arena, index, size_word, offset, len)?;
-            return Ok(Some(len));
+            match block.map_or(0, |block| self.ext_words[block]) {
+                0 => self.capture_encoded_image(arena, index, offset, len)?,
+                size_word => self.copy_rgba_pixels(arena, index, size_word, offset, len)?,
+            }
+            return Ok(Some(CapturedLeaf {
+                text_len: len,
+                host_flags: LAYOUT_HOST_SIZED,
+            }));
         }
         Ok(None)
+    }
+
+    // The index of the picture in `encoded_pictures` takes the place of the offset of a copy in the scratch
+    fn capture_encoded_image(
+        &mut self,
+        arena: &GuestArena,
+        index: usize,
+        offset: u32,
+        len: u32,
+    ) -> Result<(), LayoutError> {
+        let readable_tail = self.readable_tail;
+        let pictures = &mut *self.encoded_pictures;
+        let captured =
+            (self.images).capture(arena, offset, len, readable_tail, index as u32, pictures);
+        let picture = captured.map_err(|error| match error {
+            AppendError::InvalidRange => {
+                LayoutError::EncodedImageOutOfBounds { index, offset, len }
+            }
+            AppendError::OutputFull => LayoutError::EncodedImageOverflow,
+        })?;
+        self.snap_text_offsets[index] = picture;
+        Ok(())
     }
 
     // @PERF Stays out of line so the Pass 0 loop keeps its size for the elements that hold no pixels. Inlined, Pass 0 of
@@ -5472,7 +5767,7 @@ impl Pass0Visitor<'_> {
         len: u32,
     ) -> Result<(), LayoutError> {
         // @SECURITY The length is exactly `src_w * src_h * 4` with neither side 0, so the upload into a GPU image of that size
-        // copies every pixel and reads no byte past the snapshot. A leaf with no image block has the size 0 and fails here.
+        // copies every pixel and does not read past the snapshot. The size word 0 of an encoded picture goes elsewhere.
         let src_w = size_word & 0xFFFF;
         let src_h = size_word >> 16;
         let expected_bytes = (src_w as u64) * (src_h as u64) * 4;
@@ -5716,8 +6011,8 @@ fn has_valid_layout_blocks(record: &[u32]) -> bool {
         && is_inside(record[block + 1], EXT_OFFSET_Y_PERMILLE)
 }
 
-// @SECURITY Pass 0 refuses a `LAYOUT_HOST_SIZED` the guest wrote and sets it only on an element whose record holds a
-// sizing or an image block. The block is found behind the mask of that record as well, which Pass 0 checked whole
+// @SECURITY Pass 0 refuses a `LAYOUT_HOST_SIZED` the guest wrote and sets it on a picture and on a record with a sizing
+// block. A block is found behind the mask of a record Pass 0 checked whole, and a picture without a record finds none
 fn find_layout_block(ext_words: &[u32], ext_idx: usize, component: u32) -> Option<usize> {
     let mask = if ext_idx == 0 {
         0
@@ -6323,6 +6618,37 @@ fn calculate_permille_width(inner_w: i64, permille: u16) -> i64 {
 fn calculate_masonry_column_width(inner_w: i64, gap: i64, narrowest_w: i64) -> i64 {
     let columns = ((inner_w + gap) / (narrowest_w + gap)).clamp(1, MAX_MASONRY_COLS as i64);
     ((inner_w - (columns - 1) * gap) / columns).max(narrowest_w)
+}
+
+fn grow_scrolled(rect: ClipRect, flags: u32) -> ClipRect {
+    let w = if (flags & LAYOUT_SCROLL_X) != 0 {
+        rect.max_x.saturating_sub(rect.min_x)
+    } else {
+        0
+    };
+    let h = if (flags & LAYOUT_SCROLL_Y) != 0 {
+        rect.max_y.saturating_sub(rect.min_y)
+    } else {
+        0
+    };
+    ClipRect {
+        min_x: rect.min_x.saturating_sub(w),
+        min_y: rect.min_y.saturating_sub(h),
+        max_x: rect.max_x.saturating_add(w),
+        max_y: rect.max_y.saturating_add(h),
+    }
+}
+
+fn calculate_distance(shown: ClipRect, picture_box: ClipRect) -> u64 {
+    let gap = |[shown_min, shown_max]: [i32; 2], [box_min, box_max]: [i32; 2]| {
+        let before = i64::from(shown_min) - i64::from(box_max);
+        let after = i64::from(box_min) - i64::from(shown_max);
+        before.max(after).max(0) as u64
+    };
+    [HORIZONTAL, VERTICAL]
+        .map(|axis| gap(shown.span(axis), picture_box.span(axis)))
+        .iter()
+        .sum()
 }
 
 fn calculate_watch_flags(clip: ClipRect) -> u32 {

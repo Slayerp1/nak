@@ -10,6 +10,8 @@ use std::thread;
 use super::ui::{BAR_PADDING_X, VIEW_BAR};
 use super::*;
 use crate::data_dir::tests::TempDir;
+use crate::encoded_images::tests::PNG;
+use crate::encoded_images::{DecodedLevels, decode_levels, parse_header};
 use crate::fetch::{FetchedBody, LoadError, LoadTimings};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::HostEnvironment;
@@ -35,8 +37,11 @@ use crate::scroll::{
 };
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
-use crate::view::tests::{SentEvent, build_image_table};
+use crate::view::tests::{
+    SentEvent, build_image_table, open_picture_view, open_rodata_picture_view,
+};
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
+use decode_threads::DecodeReply;
 use nak_abi::{
     CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED,
     FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
@@ -7323,6 +7328,7 @@ struct FrameBuffers {
     images      : ImageTable,
     staging     : Vec<u8>,
     frame       : u64,
+    started     : Instant,
 }
 
 impl FrameBuffers {
@@ -7334,6 +7340,7 @@ impl FrameBuffers {
             images: build_image_table(),
             staging: vec![0u8; STAGING_BYTES],
             frame: 0,
+            started: Instant::now(),
         }
     }
 
@@ -7357,7 +7364,7 @@ impl FrameBuffers {
             frame: self.frame,
         };
         let frame = shell.render_frame(&mut slot);
-        self.images.finish_frame();
+        self.images.finish_frame(self.started);
         frame
     }
 
@@ -8094,4 +8101,63 @@ fn scroll_list_to(shell: &mut Shell, buffers: &mut FrameBuffers, offset: i32) {
         .scrolls
         .scroll_to(LIST_BAR, offset);
     buffers.draw(shell);
+}
+
+// Catches the whole margin of the first View entering before the nearest margin picture of the next one, which under the
+// limit leaves the margin of every other View out.
+#[test]
+fn the_margin_pictures_of_the_views_enter_one_of_each_view_in_turn() {
+    let counts = [3, 1, 2];
+    let mut placed = Vec::new();
+    place_margin_turns(counts.len(), |index, turn| {
+        let has_picture = turn < counts[index];
+        if has_picture {
+            placed.push([index, turn]);
+        }
+        has_picture
+    });
+    assert_eq!(placed, [[0, 0], [1, 0], [2, 0], [0, 1], [2, 1], [0, 2]]);
+}
+
+// Catches the images of a View that ended that stay in the table, where a frame never places them again and nothing
+// frees their slots or their memory.
+#[test]
+fn the_images_of_a_view_that_ends_leave_the_table_at_the_next_frame() {
+    let view = open_rodata_picture_view(PNG);
+    let serial = view.serial();
+    let mut shell = Shell::new(view);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    assert_eq!(buffers.images.count_view_images(serial), 1);
+    shell.tabs[0].views[0] = open_rodata_picture_view(PNG);
+    buffers.draw(&mut shell);
+    assert_eq!(buffers.images.count_view_images(serial), 0);
+    let serial = shell.get_view(0).serial();
+    assert_eq!(buffers.images.count_view_images(serial), 1);
+}
+
+// Catches a decode delivered by its entry without a check of its View, which lands on another View that shows the same
+// bytes, a decode of a View that ended that asks for a frame, and a reply that a View does not take whose levels stay
+// counted.
+#[test]
+fn a_decode_reaches_only_the_view_of_its_serial() {
+    let view = open_picture_view(PNG);
+    let picture = view.find_encoded_picture();
+    let serial = view.serial();
+    let mut shell = Shell::new(view);
+    let counted = Arc::new(());
+    let reply = |view_serial, generation| DecodeReply {
+        view_serial,
+        entry: picture.entry,
+        generation,
+        decoded: (decode_levels(PNG, parse_header(PNG).unwrap(), 0)).map(|levels| DecodedLevels {
+            budget_guard: Some(Box::new(Arc::clone(&counted))),
+            ..levels
+        }),
+    };
+    assert!(!shell.deliver_decode(reply(serial + 1, picture.generation)));
+    assert!(!shell.deliver_decode(reply(serial, picture.generation + 1)));
+    assert_eq!(Arc::strong_count(&counted), 1);
+    assert!(shell.deliver_decode(reply(serial, picture.generation)));
+    assert_eq!(Arc::strong_count(&counted), 2);
 }

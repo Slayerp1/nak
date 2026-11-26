@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub mod data_dir;
+pub mod encoded_images;
 pub mod fetch;
 pub mod frame_log;
 pub mod glyphs;
@@ -94,6 +95,7 @@ const FLAGS: [Flag; 14] = [
 ];
 
 fn main() -> ExitCode {
+    encoded_images::install_panic_hook();
     let timer = StartupTimer::start();
     let result = match parse_options(env::args_os().skip(1).collect()) {
         Ok(Action::PrintHelp) => {

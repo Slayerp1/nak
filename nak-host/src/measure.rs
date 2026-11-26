@@ -6,13 +6,17 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 
+use crate::encoded_images::EncodedImages;
 use crate::glyphs::HostFonts;
 use crate::input_region::{InputQueue, calculate_max_inserted, write_input_region};
 use crate::layout::tests::{HostFrame, TestArena, build_host_frame, scroll_root};
 use crate::layout::{CapturedFrame, ClipRect, LayoutSolver};
 use crate::os::startup::StartupTimer;
 use crate::pipeline::{GPU_VARIABLE, read_guest_elf};
-use crate::renderer::{ImageKey, ImageTable, NEW_IMAGES_PER_FRAME, RING_SLOT_BYTES, VulkanBase};
+use crate::renderer::{
+    ImageKey, ImageSource, ImageTable, MAX_KEPT_BYTES, NEW_IMAGES_PER_FRAME, RING_SLOT_BYTES,
+    VulkanBase,
+};
 use crate::sandbox::test_support::{TEST_KEY, read_doom_image, signed_image, test_header};
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL};
@@ -240,7 +244,7 @@ fn send_text_in_splices(
         );
         instance.run_render(context, &input).unwrap();
         solver
-            .capture_and_validate_pass0(&instance.view(), VIEWPORT)
+            .capture_and_validate_pass0(&instance.view(), VIEWPORT, &mut EncodedImages::default())
             .unwrap();
         sent += cut;
         if sent == text.len() {
@@ -254,7 +258,7 @@ fn capture_dashboard() -> CapturedDashboard {
     render_guest(&mut instance);
     let mut solver = LayoutSolver::new();
     solver
-        .capture_and_validate_pass0(&instance.view(), VIEWPORT)
+        .capture_and_validate_pass0(&instance.view(), VIEWPORT, &mut EncodedImages::default())
         .unwrap();
     CapturedDashboard { instance, solver }
 }
@@ -726,11 +730,11 @@ struct CapturedDashboard {
 
 fn measure_place_images(
     name: &str,
-    view: &View,
+    view: &mut View,
     primitives: &mut [GpuPrimitive],
     least_staged_bytes: usize,
 ) {
-    let mut images = ImageTable::new(MEASURED_IMAGE_SLOTS, MEASURED_IMAGE_SIDE);
+    let mut images = ImageTable::new(MEASURED_IMAGE_SLOTS, MEASURED_IMAGE_SIDE, MAX_KEPT_BYTES);
     let mut staging = vec![0u8; MEASURED_STAGING_BYTES];
     let mut frame = 1;
     images.start_frame(frame);
@@ -750,7 +754,7 @@ fn measure_place_images(
             images.staged_bytes() as u64
         },
     );
-    images.finish_frame();
+    images.finish_frame(Instant::now());
     measure(&format!("{name}, an idle frame"), "frame", || {
         frame += 1;
         images.start_frame(frame);
@@ -768,6 +772,7 @@ fn draw_one_pixel_pictures(base: &mut VulkanBase, view_serial: u64, content: u64
                 offset: index * 4,
                 width: 1,
                 height: 1,
+                source: ImageSource::Raw,
             };
             let image_slot = slot
                 .images
@@ -881,7 +886,7 @@ fn measure_showcase_solve_at_the_top() {
     render_guest(&mut instance);
     let mut solver = LayoutSolver::new();
     solver
-        .capture_and_validate_pass0(&instance.view(), VIEWPORT)
+        .capture_and_validate_pass0(&instance.view(), VIEWPORT, &mut EncodedImages::default())
         .unwrap();
     measure_fresh_solve(
         "showcase Passes 1..4, 1280 px, top",
@@ -900,7 +905,7 @@ fn measure_paste_into_a_text_area() {
     instance.run_render(build_view_context(), &[]).unwrap();
     let mut solver = LayoutSolver::new();
     solver
-        .capture_and_validate_pass0(&instance.view(), VIEWPORT)
+        .capture_and_validate_pass0(&instance.view(), VIEWPORT, &mut EncodedImages::default())
         .unwrap();
     let notes = solver.find_text_input(nak_ui::id("notes")).unwrap();
     let text = PASTED_LINE.repeat(notes.capacity as usize / PASTED_LINE.len());
@@ -918,7 +923,7 @@ fn measure_paste_into_a_text_area() {
     render_guest(&mut instance);
     measure("Pass 0 with a full text area", "byte", || {
         solver
-            .capture_and_validate_pass0(&instance.view(), VIEWPORT)
+            .capture_and_validate_pass0(&instance.view(), VIEWPORT, &mut EncodedImages::default())
             .unwrap();
         bytes
     });
@@ -955,7 +960,9 @@ fn measure_dashboard_pass0() {
     let elements = solver.elements().len() as u64;
     measure("dashboard Pass 0", "element", || {
         for _ in 0..MEASURED_DASHBOARD_FRAMES {
-            solver.capture_and_validate_pass0(&arena, VIEWPORT).unwrap();
+            solver
+                .capture_and_validate_pass0(&arena, VIEWPORT, &mut EncodedImages::default())
+                .unwrap();
         }
         MEASURED_DASHBOARD_FRAMES * elements
     });
@@ -968,11 +975,15 @@ fn measure_dashboard_pass0_and_conversion_to_1250() {
     render_guest(&mut instance);
     let arena = instance.view();
     let mut frame = CapturedFrame::default();
-    frame.capture_and_validate_pass0(&arena, VIEWPORT).unwrap();
+    frame
+        .capture_and_validate_pass0(&arena, VIEWPORT, &mut EncodedImages::default())
+        .unwrap();
     let elements = frame.elements().len() as u64;
     measure("dashboard Pass 0 and conversion to 1250", "element", || {
         for _ in 0..MEASURED_DASHBOARD_FRAMES {
-            frame.capture_and_validate_pass0(&arena, VIEWPORT).unwrap();
+            frame
+                .capture_and_validate_pass0(&arena, VIEWPORT, &mut EncodedImages::default())
+                .unwrap();
             frame.convert_to_scale(1250);
         }
         MEASURED_DASHBOARD_FRAMES * elements
@@ -1261,7 +1272,9 @@ fn measure_scroll_lists_pass0() {
     let name = format!("{SCROLL_LISTS} lists of {ROWS_PER_LIST} rows Pass 0");
     measure(&name, "element", || {
         for _ in 0..MEASURED_DASHBOARD_FRAMES {
-            solver.capture_and_validate_pass0(&view, [0, 0]).unwrap();
+            solver
+                .capture_and_validate_pass0(&view, [0, 0], &mut EncodedImages::default())
+                .unwrap();
         }
         MEASURED_DASHBOARD_FRAMES * elements
     });
@@ -1539,7 +1552,7 @@ fn measure_doom_place_images() {
     view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut primitives);
     measure_place_images(
         "doom View::place_images",
-        &view,
+        &mut view,
         &mut primitives,
         DOOM_FRAME_BYTES,
     );
@@ -1580,7 +1593,7 @@ fn measure_showcase_canvas_place_images() {
     view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
     measure_place_images(
         "showcase canvas View::place_images, 2560x128",
-        &view,
+        &mut view,
         &mut primitives,
         CANVAS_BYTES,
     );

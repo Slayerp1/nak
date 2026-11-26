@@ -19,12 +19,17 @@ nak-ui.workspace = true
 ash.workspace = true
 bytemuck.workspace = true
 ed25519-dalek.workspace = true
+image-webp.workspace = true
 miniz_oxide.workspace = true
 png.workspace = true
 sha2.workspace = true
 skrifa.workspace = true
 winit.workspace = true
 zeno.workspace = true
+zune-jpeg.workspace = true
+
+[features]
+panic-probe = []
 
 [dev-dependencies]
 nak-pack.workspace = true

@@ -257,9 +257,9 @@ impl ElementSink for ArenaSink {
     }
 
     #[inline]
-    fn write_pixels(&mut self, element: &mut UiElement, pixels: &[[u8; 4]]) -> bool {
-        element.text_offset = pixels.as_ptr().addr() as u32;
-        element.text_len = size_of_val(pixels) as u32;
+    fn write_picture(&mut self, element: &mut UiElement, bytes: &[u8]) -> bool {
+        element.text_offset = bytes.as_ptr().addr() as u32;
+        element.text_len = bytes.len() as u32;
         true
     }
 

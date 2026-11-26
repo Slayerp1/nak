@@ -293,7 +293,7 @@ mod tests {
     ];
 
     // Catches an index or a length in the reader of bus replies that panics on a short or damaged message,
-    // which with panic set to abort ends the whole process.
+    // which the panic hook turns into the end of the whole process.
     #[test]
     fn a_reply_cut_short_or_damaged_on_the_bus_fails_with_an_error_and_never_a_panic() {
         let granted = parse_header(METHOD_RETURN_FROM_RTKIT).expect("the reply rtkit sent");

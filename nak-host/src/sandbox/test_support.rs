@@ -22,6 +22,8 @@ use nak_abi::{
 };
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
+pub(crate) const DATA_PICTURE: u32 = 1;
+pub(crate) const RODATA_PICTURE: u32 = 2;
 pub(crate) const DOOM_IMAGE_VARIABLE: &str = "NAK_DOOM_IMAGE";
 const HEADER_BYTES: usize = size_of::<NakHeader>();
 const FIELD_STEPS_FLAG: i32 = 28;
@@ -259,6 +261,26 @@ pub(crate) fn build_field_steps_image(rows: [[u64; 3]; 2]) -> Vec<u8> {
 /// them on one empty buffer at the start of `.data` and every other text the first `text_len` bytes of `title`.
 pub(crate) fn build_static_frame_image(elements: &[UiElement], title: &str) -> Vec<u8> {
     build_waking_frame_image(elements, title, 0)
+}
+
+/// A guest that writes `elements` in every frame, with each pixels leaf whose `text_offset` is `DATA_PICTURE` pointed at
+/// `data_picture` in `.data` and each one whose `text_offset` is `RODATA_PICTURE` pointed at `rodata_picture` in
+/// `.rodata`.
+pub(crate) fn build_picture_frame_image(
+    elements: &[UiElement],
+    data_picture: &[u8],
+    rodata_picture: &[u8],
+) -> Vec<u8> {
+    assemble_picture_frame_image(elements, data_picture, rodata_picture, false)
+}
+
+/// The guest of `build_picture_frame_image` that leaves its last element out of every second frame, from its second frame
+/// on.
+pub(crate) fn build_blinking_picture_frame_image(
+    elements: &[UiElement],
+    data_picture: &[u8],
+) -> Vec<u8> {
+    assemble_picture_frame_image(elements, data_picture, &[], true)
 }
 
 /// The guest of `build_static_frame_image` that also writes `wake_at_us` in every frame.
@@ -501,6 +523,78 @@ pub(super) struct GuestRun {
     pub(super) result: Result<u32, GuestFault>,
     pub(super) regs: [u32; 32],
     memory: u64,
+}
+
+fn assemble_picture_frame_image(
+    elements: &[UiElement],
+    data_picture: &[u8],
+    rodata_picture: &[u8],
+    blinks: bool,
+) -> Vec<u8> {
+    let words = size_of_val(elements) / 4;
+    assert!(
+        FRAME_ELEMENTS_OFFSET as usize + 4 * words <= 2048,
+        "one SW holds a 12-bit signed offset"
+    );
+    let element_count = offset_of!(FrameContext, element_count) as i32;
+    let toggle_at = (size_of_val(elements) + data_picture.len()).next_multiple_of(4);
+    assert!(toggle_at < 2048, "one LW holds a 12-bit signed offset");
+    let count: Vec<u32> = if blinks {
+        let toggle_at = toggle_at as i32;
+        vec![
+            i(LW, T1, T0, toggle_at),
+            i(XORI, T1, T1, 1),
+            s(SW, T0, T1, toggle_at),
+            i(ADDI, T2, T1, elements.len() as i32 - 1),
+        ]
+    } else {
+        vec![i(ADDI, T2, ZERO, elements.len() as i32)]
+    };
+    let assemble = |data_offset: u32| {
+        let copy = (0..words as i32).flat_map(|word| {
+            let target = FRAME_ELEMENTS_OFFSET as i32 + 4 * word;
+            [i(LW, T2, T0, 4 * word), s(SW, A0, T2, target)]
+        });
+        li(T0, data_offset)
+            .into_iter()
+            .chain(copy)
+            .chain(count.iter().copied())
+            .chain([s(SW, A0, T2, element_count), ret()])
+            .collect::<Vec<u32>>()
+    };
+    let data_size = (if blinks {
+        toggle_at + 4
+    } else {
+        size_of_val(elements) + data_picture.len()
+    }) as u32;
+    let code_size = (assemble(0).len() * 4) as u32;
+    let header = test_header(code_size, rodata_picture.len() as u32, data_size);
+    let layout = SectionLayout::from_header(&header).unwrap();
+    let data_picture_at = layout.data_offset + size_of_val(elements) as u32;
+    let frame: Vec<UiElement> = (elements.iter())
+        .map(|&element| match element.text_offset {
+            DATA_PICTURE => UiElement {
+                text_offset: data_picture_at,
+                ..element
+            },
+            RODATA_PICTURE => UiElement {
+                text_offset: layout.rodata_offset,
+                ..element
+            },
+            _ => element,
+        })
+        .collect();
+    let code: Vec<u8> = (assemble(layout.data_offset).iter())
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let payload = [
+        &code[..],
+        rodata_picture,
+        bytemuck::cast_slice(&frame),
+        data_picture,
+        &vec![0; data_size as usize - size_of_val(elements) - data_picture.len()],
+    ];
+    signed_image(header, &payload.concat())
 }
 
 fn assemble_counted_loop(iterations: u32) -> [u32; 4] {

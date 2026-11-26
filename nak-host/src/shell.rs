@@ -39,6 +39,7 @@ use crate::view::{
     BarReveal, FrameTimings, Guest, NO_POINTER, RenderDeadlines, RenderJob, View,
     calculate_elapsed_us,
 };
+use decode_threads::{DecodeReply, DecodeThreads, order_decode_requests};
 use devtools::{
     DEVTOOLS_TABS, DevTools, DevToolsTab, ENGINE, InspectedElement, PRESENT_MODE, write_devtools,
     write_inspector_boxes,
@@ -66,6 +67,7 @@ use ui::{
 };
 use workers::RenderWorkers;
 
+mod decode_threads;
 mod devtools;
 mod guest_input;
 mod tab;
@@ -164,6 +166,7 @@ pub struct Shell {
     loads                  : Receiver<LoadResult>,
     wake                   : WakeProxy,
     workers                : RenderWorkers,
+    decoders               : DecodeThreads,
     held                   : Option<HeldJob>,
     render_deadlines       : Option<RenderDeadlines>,
     awaits_opening_frames  : bool,
@@ -225,6 +228,7 @@ impl Shell {
             load_sender,
             loads,
             workers: RenderWorkers::new(Arc::clone(&wake)),
+            decoders: DecodeThreads::new(Arc::clone(&wake)),
             wake,
             held: None,
             render_deadlines: None,
@@ -403,12 +407,16 @@ impl Shell {
         applied
     }
 
-    /// Takes the jobs the workers finished and sends the hidden frames that are due, and returns whether the window shows
-    /// a change, a job of a View on screen, a title of a hidden tab or a new offset of the local time.
+    /// Takes the jobs the workers finished and the pictures the decode threads finished, and sends the hidden frames that
+    /// are due. Returns whether the window shows a change, a job or a picture of a View on screen, a title of a hidden tab
+    /// or a new offset of the local time.
     pub fn exchange_worker_jobs(&mut self) -> bool {
         let mut has_shown_change = false;
         while let Some(job) = self.workers.try_receive_job() {
             has_shown_change |= self.deliver_job(job);
+        }
+        while let Some(reply) = self.decoders.try_receive_reply() {
+            has_shown_change |= self.deliver_decode(reply);
         }
         let has_new_offset = self.dispatch_hidden_renders();
         has_shown_change || (has_new_offset && !self.is_window_hidden)
@@ -609,8 +617,10 @@ impl Shell {
         }
         self.wait_for_view_jobs(awaited, true);
         let mut is_view_hot_pressable = false;
+        let mut view_starts = [0; MAX_VIEWS];
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
             let has_pointer = pointer_view == Some(index);
+            view_starts[index] = view_primitives;
             let solved = self.update_view(
                 index,
                 view_rect,
@@ -624,6 +634,25 @@ impl Shell {
             view_dropped += solved.dropped_primitives;
             is_view_hot_pressable |= solved.is_hot_pressable;
         }
+        // @INVARIANT The pictures in the decode margin come after the pictures every View draws, so the bytes of the drawn
+        // pictures are counted before a margin picture takes room under the limit
+        place_margin_turns(view_count, |index, turn| {
+            self.get_view_mut(index)
+                .place_margin_image(slot.images, turn)
+        });
+        // @INVARIANT The strips of decoded images stage after the raw pictures of every View, so a canvas always uploads in
+        // the frame that draws it, and the strips of the margin come last
+        for (index, &start) in view_starts.iter().enumerate().take(view_count) {
+            let primitives = &mut slot.primitives[start..view_capacity];
+            (self.get_view_mut(index)).stage_decoded_images(slot.images, slot.staging, primitives);
+        }
+        for index in 0..view_count {
+            (self.get_view_mut(index)).stage_margin_images(slot.images, slot.staging);
+        }
+        self.hand_decode_requests();
+        let views = || self.tabs.iter().flat_map(|tab| &tab.views);
+        (slot.images)
+            .retire_ended_views(|view_serial| views().any(|view| view.serial() == view_serial));
         self.release_lost_capture();
         self.end_lost_autoscroll();
         if let Mode::Dragging(Drag::Guest { view_index, .. }) = self.mode
@@ -1476,6 +1505,49 @@ impl Shell {
         if self.get_view(index).is_in_flight() {
             self.wait_for_view_jobs(array::from_fn(|other| other == index), false);
         }
+    }
+
+    fn deliver_decode(&mut self, reply: DecodeReply) -> bool {
+        let DecodeReply {
+            view_serial,
+            entry,
+            generation,
+            decoded,
+        } = reply;
+        let active = self.active;
+        let found = (self.tabs.iter_mut().enumerate())
+            .flat_map(|(tab_index, tab)| tab.views.iter_mut().map(move |view| (tab_index, view)))
+            .find(|(_, view)| view.serial() == view_serial);
+        let Some((tab_index, view)) = found else {
+            return false;
+        };
+        view.accept_decode(entry, generation, decoded) && tab_index == active && !view.is_hidden()
+    }
+
+    fn hand_decode_requests(&mut self) {
+        let Self {
+            tabs,
+            active,
+            decoders,
+            ..
+        } = self;
+        let tab = &tabs[*active];
+        let mut requests: [(u64, &[_]); MAX_VIEWS] = [(0, &[]); MAX_VIEWS];
+        let mut margin_requests: [(u64, &[_]); MAX_VIEWS] = [(0, &[]); MAX_VIEWS];
+        for ((listed, margin), view) in (requests.iter_mut())
+            .zip(&mut margin_requests)
+            .zip(&tab.views)
+        {
+            *listed = (view.serial(), view.decode_requests());
+            *margin = (view.serial(), view.margin_decode_requests());
+        }
+        let count = tab.views.len();
+        let drawn = &requests[..count];
+        let ordered = order_decode_requests(drawn, &margin_requests[..count], tab.active_view);
+        decoders.hand_requests(ordered, |view_serial, request| {
+            let view = tab.views.iter().find(|view| view.serial() == view_serial)?;
+            view.find_decode_source(request)
+        });
     }
 
     // @INVARIANT An arrival only stores the job of a View on screen, because a swap at that point clears the solve and the
@@ -3996,6 +4068,20 @@ fn find_pointer_button(button: MouseButton) -> Option<(u8, u8)> {
         MouseButton::Other(_) => return None,
     };
     Some((1 << (number - 1), number))
+}
+
+// The margin pictures of the Views enter one of each View in turn, nearest first inside a View, so the nearest margin
+// picture of every View comes before the far ones of the first
+fn place_margin_turns(view_count: usize, mut place: impl FnMut(usize, usize) -> bool) {
+    for turn in 0.. {
+        let mut has_placed = false;
+        for index in 0..view_count {
+            has_placed |= place(index, turn);
+        }
+        if !has_placed {
+            return;
+        }
+    }
 }
 
 fn read_wall_clock_ms() -> u64 {

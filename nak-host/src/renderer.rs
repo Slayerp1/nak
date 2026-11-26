@@ -20,8 +20,11 @@ use winit::window::Window;
 use crate::glyphs::GLYPH_PAGES_BYTES;
 use crate::os::startup::StartupTimer;
 use crate::view::calculate_elapsed_us;
-pub use images::{ImageKey, ImageTable, NEW_IMAGES_PER_FRAME};
-use images::{ImageStore, open_staging_slot};
+pub use gpu_images::{
+    DecodedImage, FoundImage, ImageKey, ImageSource, ImageTable, MAX_KEPT_BYTES,
+    NEW_IMAGES_PER_FRAME, STRIP_BYTES_PER_FRAME,
+};
+use gpu_images::{ImageStore, open_staging_slot};
 use nak_abi::GpuPrimitive;
 use nak_ui::Theme;
 #[cfg(test)]
@@ -33,7 +36,7 @@ use vulkan_setup::{
     format_summary_of_gpu, has_validation_layer,
 };
 
-mod images;
+mod gpu_images;
 mod offscreen;
 mod vulkan_setup;
 
@@ -191,6 +194,7 @@ pub struct VulkanBase {
     command_buffers     : [vk::CommandBuffer; FRAMES_IN_FLIGHT],
     timeline            : vk::Semaphore,
     next_submit         : u64,
+    has_new_room        : bool,
     acquire_semaphores  : [vk::Semaphore; FRAMES_IN_FLIGHT],
     timestamps          : Option<vk::QueryPool>,
     timestamp_period_ns : f32,
@@ -402,6 +406,7 @@ impl VulkanBase {
             command_buffers,
             timeline,
             next_submit: 1,
+            has_new_room: false,
             acquire_semaphores,
             timestamps,
             timestamp_period_ns: gpu.timestamp_period,
@@ -433,20 +438,12 @@ impl VulkanBase {
         // (5) The ring is zeroed once at creation, so the `&mut [GpuPrimitive]` over the ring slot stays valid for the
         //     whole run. The glyph pages hold the bytes the driver mapped, which are valid as `u8`.
         // A change that buffers the primitives before the slot or reads the slot back brings the cost back.
-        // @SAFETY The two ranges lie inside mapped, coherent memory and do not overlap, and no other code writes them while
-        // the slices live. The GPU reads a slot only after its submit, and every caller waits on the timeline or an idle
-        // queue before it opens the slot. The glyph cache writes the glyph pages only past every byte a frame in flight
-        // reads, and rewrites a page only after the frames that read it finished
-        let primitives = unsafe {
-            slice::from_raw_parts_mut(
-                self.ring
-                    .mapped
-                    .as_ptr()
-                    .add(slot * RING_SLOT_BYTES)
-                    .cast::<GpuPrimitive>(),
-                RING_SLOT_PRIMITIVES,
-            )
-        };
+        // The one read of the slot is the refusal of an image without memory, which runs cold after `vkAllocateMemory`
+        // failed twice and reads each primitive of that one frame.
+        let primitives = open_ring_slot(&mut self.ring, slot);
+        // @SAFETY The glyph pages lie inside mapped, coherent memory apart from the ring, and other code does not write them
+        // while the slice lives. The glyph cache writes them only past every byte a frame in flight reads, and rewrites a page
+        // only after the frames that read it finished
         let glyph_pages =
             unsafe { slice::from_raw_parts_mut(self.atlas.mapped.as_ptr(), GLYPH_PAGES_BYTES) };
         let frame = self.next_submit;
@@ -472,9 +469,23 @@ impl VulkanBase {
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
     }
 
-    fn finish_submit(&mut self) {
+    fn finish_submit(&mut self, now: Instant) {
         self.next_submit += 1;
-        self.images.table.finish_frame();
+        self.images.table.finish_frame(now);
+    }
+
+    // Creates the images of the uploads of the frame in the ring slot `slot`, after the placement wrote its
+    // `primitive_count` primitives
+    fn create_frame_images(
+        &mut self,
+        slot: usize,
+        primitive_count: usize,
+    ) -> Result<(), RendererError> {
+        let primitives = open_ring_slot(&mut self.ring, slot);
+        let primitives = &mut primitives[..primitive_count.min(RING_SLOT_PRIMITIVES)];
+        let has_new_room = (self.images).create_images(&self.device, self.timeline, primitives)?;
+        self.has_new_room |= has_new_room;
+        Ok(())
     }
 
     fn destroy_retired_images(&mut self) -> Result<(), RendererError> {
@@ -711,6 +722,31 @@ impl Renderer {
         self.swapchain_present_mode == vk::PresentModeKHR::FIFO
     }
 
+    /// When the image store has something to free without a frame.
+    pub fn find_image_wake(&self) -> Option<Instant> {
+        self.base.images.table.find_wake()
+    }
+
+    /// Frees the images due at `now` without a frame, and returns whether a picture that waited for room can get it now,
+    /// which the next frame asks for.
+    pub fn free_due_images(&mut self, now: Instant) -> Result<bool, RendererError> {
+        let base = &mut self.base;
+        // @SAFETY The timeline belongs to this device
+        let completed = unsafe { base.device.get_semaphore_counter_value(base.timeline) }
+            .map_err(fail_in("vkGetSemaphoreCounterValue"))?;
+        Ok(base.images.free_due_images(&base.device, completed, now))
+    }
+
+    /// Starts the clock of every decoded image while the window does not draw a frame.
+    pub fn hide_images(&mut self, now: Instant) {
+        self.base.images.table.hide_images(now);
+    }
+
+    /// Whether an image left inside the last frame while a picture waited for room, which the next frame asks for.
+    pub fn take_new_room(&mut self) -> bool {
+        mem::take(&mut self.base.has_new_room)
+    }
+
     // @INVARIANT Every wait for the GPU of a frame ends after `wait_ns`, so a GPU that waits for an image the compositor
     // never releases stalls the window and leaves the event loop running
     pub fn begin_frame(&mut self, wait_ns: u64) -> Result<FrameStart<'_>, RendererError> {
@@ -760,9 +796,12 @@ impl Renderer {
         let slot = self.calculate_slot();
         let command_buffer = self.base.command_buffers[slot];
         let acquire_semaphore = self.base.acquire_semaphores[slot];
+        let images_started = Instant::now();
+        self.base.create_frame_images(slot, primitive_count)?;
         // @SAFETY The timeline wait in begin_frame proves the slot's command buffer and acquire semaphore are free before they are reused
         unsafe {
             let acquire_started = Instant::now();
+            let images_us = calculate_us_between(images_started, acquire_started);
             let acquired = self.swapchain_loader.acquire_next_image(
                 self.swapchain,
                 wait_ns,
@@ -788,7 +827,6 @@ impl Renderer {
             // asked for with no commit after it holds back every later RedrawRequested of winit
             self.window.pre_present_notify();
             let record_started = Instant::now();
-            self.base.images.create_images(&self.base.device)?;
             self.record_frame(
                 command_buffer,
                 image_index as usize,
@@ -816,8 +854,9 @@ impl Renderer {
                 .device
                 .queue_submit2(self.base.queue, &[submit], vk::Fence::null())
                 .map_err(fail_in("vkQueueSubmit2"))?;
-            self.base.finish_submit();
-            self.record_submit_us = calculate_elapsed_us(record_started);
+            let submitted = Instant::now();
+            self.base.finish_submit(submitted);
+            self.record_submit_us = images_us + calculate_us_between(record_started, submitted);
             self.timestamps_pending[slot] = self.base.timestamps.is_some();
 
             let present_waits = [render_finished];
@@ -948,7 +987,7 @@ impl Renderer {
                 .get_swapchain_images(swapchain)
                 .map_err(fail_in("vkGetSwapchainImagesKHR"))?;
             for &image in &self.images {
-                let view = create_image_view(&self.base.device, image, self.format.format)?;
+                let view = create_image_view(&self.base.device, image, self.format.format, 1)?;
                 self.image_views.push(view);
                 let semaphore = create_binary_semaphore(&self.base.device)?;
                 self.render_finished.push(semaphore);
@@ -1131,6 +1170,25 @@ struct PushConstants {
     primitives: vk::DeviceAddress,
     atlas: vk::DeviceAddress,
     viewport: [f32; 2],
+}
+
+// @SAFETY The slot lies inside the mapped, coherent memory of the ring, apart from every other slot, and other code does
+// not write it while the slice lives. The GPU reads a slot only after its submit, and every caller waits on the timeline or an
+// idle queue before it opens the slot
+fn open_ring_slot(ring: &mut MappedBuffer, slot: usize) -> &mut [GpuPrimitive] {
+    unsafe {
+        slice::from_raw_parts_mut(
+            ring.mapped
+                .as_ptr()
+                .add(slot * RING_SLOT_BYTES)
+                .cast::<GpuPrimitive>(),
+            RING_SLOT_PRIMITIVES,
+        )
+    }
+}
+
+fn calculate_us_between(started: Instant, ended: Instant) -> f64 {
+    ended.duration_since(started).as_secs_f64() * 1e6
 }
 
 #[cfg(windows)]

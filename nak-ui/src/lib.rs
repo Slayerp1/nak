@@ -329,8 +329,9 @@ impl<S: ElementSink> Ui<S> {
     /// Premultiplied means each color channel is already multiplied by the alpha, unlike the straight alpha of a `Style`
     /// color, and `to_pixel` turns a `Style` color into a pixel.
     /// In a guest the slice is written as its address and has to live until `render()` returns, so it lives in `.rodata`, `.data`, `.bss` or the heap, because the Host reads no slice on the stack.
-    /// A slice of another length, or a `width` or `height` of 0, fails the frame with `InvalidPixels`. The pixels of all the
-    /// pictures of one frame add up to at most 16 MB, and more fails the frame with `PixelScratchOverflow`.
+    /// A slice of another length, or one of `width` and `height` at 0 with the other above 0, fails the frame with
+    /// `InvalidPixels`, and both at 0 read the slice as the file of `image_bytes`. The pixels of all the pictures of one
+    /// frame add up to at most 16 MB, and more fails the frame with `PixelScratchOverflow`.
     /// The Host copies the pixels when `render()` returns and draws that copy until the next `render()`, so a buffer changed in place shows the change from the next frame on.
     /// The Host keeps each picture in an image on the GPU and uploads it again only after a `render()`. A picture wider
     /// or taller than the largest image of the GPU stays undrawn and adds one to the `dropped` row of DevTools. Every GPU
@@ -355,7 +356,28 @@ impl<S: ElementSink> Ui<S> {
         // A paint or a bound with no room leaves its element in the frame, and a picture with no record fails Pass 0, so a
         // sized picture whose record found no room ends the frame
         self.overflow |= element.ext_idx == 0 && image_size != 0;
-        if !self.overflow && !self.sink.write_pixels(&mut element, pixels) {
+        if !self.overflow && !self.sink.write_picture(&mut element, pixels.as_flattened()) {
+            self.overflow = true;
+        }
+        self.emit(element);
+    }
+
+    /// Writes a picture from the bytes of a PNG, JPEG or WebP file. The element takes the size the header of the file
+    /// gives, turned by its EXIF orientation, in logical pixels, and the fits, `Style::pixelated` and `Style::opacity`
+    /// of `pixels` apply. A style without a fit, a sampler or an opacity does not add an image block, and a style
+    /// baked with `bake` gives every picture of a loop one record.
+    /// In a guest the slice is written as its address, as in `pixels`, so it lives in `.rodata`, `.data`, `.bss` or the
+    /// heap. The Host reads the header of bytes in `.rodata` once, and of other bytes again whenever they change.
+    /// Bytes the Host cannot read draw the broken image, the `bg` of the style in the box with a natural size of 0 by 0,
+    /// and add a line to the log and to the Network tab of DevTools. Until its pixels are decoded a picture shows the
+    /// `bg` of the style, and a file in `.rodata` of 64 KB or less can decode in the frame that brings it. A slice outside
+    /// those sections fails the frame with `EncodedImageOutOfBounds`. The Host keeps a copy of the files outside
+    /// `.rodata` to compare them, at most 16 MiB for one pane, past which the frame fails with `EncodedImageOverflow`.
+    pub fn image_bytes(&mut self, style: impl IntoStyle, bytes: &[u8]) {
+        let mut element = self.build_element(style);
+        element.layout_flags = with_leaf_kind(element.layout_flags, LEAF_PIXELS);
+        element.role = ROLE_IMAGE;
+        if !self.overflow && !self.sink.write_picture(&mut element, bytes) {
             self.overflow = true;
         }
         self.emit(element);
@@ -1251,8 +1273,8 @@ pub trait ElementSink {
         self.write_text_parts(element, &[TextPart::U32(value)])
     }
 
-    /// Points `element` at `pixels` where they lie.
-    fn write_pixels(&mut self, element: &mut UiElement, pixels: &[[u8; 4]]) -> bool;
+    /// Points `element` at the bytes of a picture where they lie, its pixels or the file of an encoded image.
+    fn write_picture(&mut self, element: &mut UiElement, bytes: &[u8]) -> bool;
 
     /// The words of the ext table of the frame, whole records one after another.
     fn ext_table(&self) -> &[u32];
@@ -3054,7 +3076,7 @@ mod tests {
             true
         }
 
-        fn write_pixels(&mut self, _: &mut UiElement, _: &[[u8; 4]]) -> bool {
+        fn write_picture(&mut self, _: &mut UiElement, _: &[u8]) -> bool {
             true
         }
 

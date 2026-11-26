@@ -3,8 +3,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::io::Cursor;
+use std::iter;
 use std::mem::offset_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Once};
@@ -14,12 +15,17 @@ use std::time::Duration;
 use ash::vk;
 use nakd::{IO_TIMEOUT, MAX_ACTIVE_CONNECTIONS, Server};
 
+use crate::encoded_images::tests::{FILES, PNG, encode_png};
+use crate::encoded_images::{
+    EncodedImages, MAX_ENCODED_BYTES, calculate_level_bytes, decode_levels, parse_header,
+};
 use crate::fetch::tests::parse_link;
 use crate::fetch::{LoadError, LoadPayload, LoadResult, RemoteAddress};
 use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
 use crate::input_region::{InputQueue, write_input_region};
 use crate::layout::tests::{
-    PRIMITIVE_CAPACITY, TestArena, build_image_record, find_element, scroll_root,
+    PRIMITIVE_CAPACITY, TestArena, build_column_root, build_encoded_picture, build_image_record,
+    find_element, scroll_root,
 };
 use crate::layout::{
     ClipRect, FontMetrics, GlyphBitmaps, IdRefusal, LayoutError, LayoutSolveResult, LayoutSolver,
@@ -27,12 +33,12 @@ use crate::layout::{
 };
 use crate::os::startup::StartupTimer;
 use crate::renderer::{
-    CLEAR_RGBA, ImageKey, RendererError, VulkanBase, read_validation_message_count,
+    CLEAR_RGBA, ImageKey, ImageSource, RendererError, VulkanBase, read_validation_message_count,
 };
 use crate::sandbox::test_support::{
-    A0, A7, ADDI, BEQ, BNE, EBREAK, ECALL, FLW_FT0_A0, JALR, LUI, LW, NOP, SLLI, SW, T0, T1, T2,
-    TEST_KEY, UNIMP, ZERO, b, build_panic_image, i, j, li, resign, ret, s, sign_code, signed_image,
-    test_header, u,
+    A0, A7, ADDI, BEQ, BNE, DATA_PICTURE, EBREAK, ECALL, FLW_FT0_A0, JALR, LUI, LW, NOP,
+    RODATA_PICTURE, SLLI, SW, T0, T1, T2, TEST_KEY, UNIMP, ZERO, b, build_panic_image,
+    build_picture_frame_image, i, j, li, resign, ret, s, sign_code, signed_image, test_header, u,
 };
 use crate::sandbox::{
     GuestFault, MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS, NakInstance, NakVerifyError,
@@ -41,8 +47,9 @@ use crate::sandbox::{
 use crate::screenshot::{PageSize, write_screenshot};
 use crate::scroll::{HORIZONTAL, ScrollStates, VERTICAL};
 use crate::settings::SettingsState;
+use crate::view::image_decodes::ImageDecodes;
 use crate::view::{
-    FrameTimings, View, ViewError, calculate_hot_frame_instructions, create_instance,
+    FrameTimings, GuestAddress, View, ViewError, calculate_hot_frame_instructions, create_instance,
 };
 use nak_abi::{
     A11Y_KNOWN_BITS, ABI_VERSION, ALIGN_CENTER, ANCHOR_CENTER_BLOCK, ARENA_CODE_OFFSET,
@@ -57,16 +64,15 @@ use nak_abi::{
     FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HeaderError,
     IMAGE_FIT_FILL, IMAGE_FIT_NONE, IMAGE_PIXELATED, IMAGE_TRANSPARENCY_SHIFT, LAYOUT_EXPAND_H,
     LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_SCROLL_X,
-    LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LEAF_IMAGE, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS,
-    MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE,
-    MAX_TRAILING_TLV_SIZE, MAX_VIRTUAL_PX, MIN_ABI_VERSION, MetadataTextError, NakHeader,
-    NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
-    PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PRIM_KIND_BOX,
-    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE,
-    TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, TextSplice, UiElement, WATCH_MASK,
-    WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WireRequest, WireResponse, count_ext_record_words,
-    parse_nak_envelope,
+    LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LEAF_KIND_MASK, LEAF_KIND_SHIFT,
+    MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS,
+    MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_TRAILING_TLV_SIZE,
+    MAX_VIRTUAL_PX, MIN_ABI_VERSION, MetadataTextError, NakHeader, NakManifestSection,
+    OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_XY,
+    PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE,
+    PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION,
+    TLV_TAG_TITLE, TextSplice, UiElement, WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
+    WireRequest, WireResponse, count_ext_record_words, parse_nak_envelope,
 };
 use nak_ui::{TextSpliceInput, U32_DIGITS};
 
@@ -162,6 +168,7 @@ const PICTURE_KEY: ImageKey = ImageKey {
     offset: 0,
     width: 2,
     height: 2,
+    source: ImageSource::Raw,
 };
 const PICTURE_TEXELS: [[u8; 4]; 4] = [
     [0xF3, 0x8B, 0xA8, 0xFF],
@@ -177,6 +184,7 @@ const LARGE_PICTURE_KEY: ImageKey = ImageKey {
     offset: 0,
     width: LARGE_PICTURE_SIDE,
     height: LARGE_PICTURE_SIDE,
+    source: ImageSource::Raw,
 };
 const LARGE_PICTURE: GpuPrimitive = GpuPrimitive {
     pos: [100.0, 100.0],
@@ -215,6 +223,15 @@ const SHADOW_INSIDE_PROBE: [i32; 2] = [550, 330];
 const SHADOW_BLUR_PROBE: [i32; 2] = [604, 330];
 const CHANNEL_TOLERANCE: u8 = 1;
 const BLEND_TOLERANCE: f64 = 2.0;
+const ENCODED_BG: u32 = 0x2040_60FF;
+const ENCODED_SIZE: [u16; 2] = [66, 44];
+const ENCODED_SMALL_SIZE: [u16; 2] = [3, 2];
+// An odd scale puts a pixel center on the center of each texel, so the linear filter does not read a neighbour of it
+const ENCODED_SCALE: i32 = 11;
+const ENCODED_PAGE: PageSize = PageSize {
+    width: 200,
+    height: 120,
+};
 const TEXT_INVERSE_GAMMA: f64 = 1.0 / 1.45;
 const SHOWCASE_VIEW_W: u16 = 800;
 const SHOWCASE_VIEW_H: u16 = 300;
@@ -268,8 +285,13 @@ const RGB_BYTES: usize = 3;
 const DASHBOARD_INSTRUCTION_CEILING: u32 = 4_197_000;
 const VIRTUAL_GRID_INSTRUCTION_CEILING: u32 = 14_200;
 const VIRTUAL_MASONRY_INSTRUCTION_CEILING: u32 = 95_500;
-const SHOWCASE_INSTRUCTION_CEILING: u32 = 128_900;
+const SHOWCASE_INSTRUCTION_CEILING: u32 = 149_700;
 const HELPERS_OVERHEAD_PERCENT: u64 = 5;
+const OPAQUE_SIDE: [u16; 2] = [1024, 768];
+const BLOCK_PICTURE_SIDE: [u16; 2] = [800, 600];
+const BLOCK_PICTURE_BOX: [u16; 2] = [401, 301];
+const DEDICATED_SIDE: [u16; 2] = [2048, 2048];
+const SETTLE_FRAMES: usize = 64;
 const SHOWCASE_BANNER_ID: u64 = nak_ui::id("nak_ui::banner");
 
 pub(crate) fn build_guests() {
@@ -296,6 +318,130 @@ pub(crate) fn build_guests() {
 pub(crate) fn read_guest_elf(name: &str) -> Vec<u8> {
     fs::read(Path::new(GUESTS_DIR).join(GUEST_BIN_DIR).join(name))
         .expect("read the guest ELF, build guests/ first")
+}
+
+fn build_column(pictures: &[UiElement]) -> Vec<UiElement> {
+    iter::once(build_column_root())
+        .chain(pictures.iter().copied())
+        .collect()
+}
+
+fn finish_gpu_test(base: VulkanBase, requires_gpu: bool) {
+    let validated = base.has_validation();
+    drop(base);
+    if validated {
+        assert_eq!(read_validation_message_count(), 0);
+    } else {
+        assert!(!requires_gpu, "the validation layer is missing");
+        eprintln!("validation skipped");
+    }
+}
+
+// Frames of opaque PNG pictures in .rodata, drawn at their own size through the decodes, the placement and the strips
+struct GpuPictureFrames {
+    arena: TestArena,
+    files: Vec<Vec<u8>>,
+    starts: Vec<u32>,
+    images: EncodedImages,
+    solver: LayoutSolver,
+    image_decodes: ImageDecodes,
+    primitives: Vec<GpuPrimitive>,
+}
+
+impl GpuPictureFrames {
+    fn new(sides: &[[u16; 2]]) -> Self {
+        let files: Vec<_> = (sides.iter())
+            .map(|&[w, h]| {
+                encode_png(
+                    [w, h],
+                    &[u8::MAX; 4].repeat(usize::from(w) * usize::from(h)),
+                )
+            })
+            .collect();
+        let rodata_size = files.iter().map(|file| file.len() as u32).sum();
+        let mut arena = TestArena::with_rodata_size(rodata_size);
+        let mut start = arena.layout.rodata_offset;
+        let mut starts = Vec::new();
+        for file in &files {
+            arena.write_bytes(start, file);
+            starts.push(start);
+            start += file.len() as u32;
+        }
+        Self {
+            arena,
+            files,
+            starts,
+            images: EncodedImages::default(),
+            solver: LayoutSolver::new(),
+            image_decodes: ImageDecodes::default(),
+            primitives: vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY],
+        }
+    }
+
+    fn build_picture(&self, index: usize) -> UiElement {
+        build_encoded_picture(self.starts[index], &self.files[index])
+    }
+
+    // Returns whether a picture waits for a later frame
+    fn draw(&mut self, base: &mut VulkanBase, elements: &[UiElement]) -> bool {
+        (self.arena)
+            .capture_with_images(&mut self.solver, elements, 0, &mut self.images)
+            .unwrap();
+        for decoded in self.images.take_inline_levels() {
+            (self.image_decodes).keep_levels(decoded.entry, decoded.generation, decoded.levels);
+        }
+        let mut has_deferred = false;
+        (base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
+            let solved = self.solver.solve(
+                ClipRect::from_viewport(0, 0, VIEW_W.into(), VIEW_H.into()),
+                &ScrollStates::default(),
+                -1,
+                -1,
+                0,
+                None,
+                None,
+                &mut HostFonts::with_empty_system(),
+                &mut self.primitives,
+            );
+            let decodes = &mut self.image_decodes;
+            decodes.place(&self.solver, 0, &mut *slot.images, &mut self.primitives);
+            for request in decodes.take_requests() {
+                let arena = self.arena.view();
+                let source = (self.images).find_source(&arena, request.entry, request.generation);
+                let source = source.expect("the header table holds the bytes of the picture");
+                let levels = decode_levels(&source.bytes, source.header, request.level).unwrap();
+                decodes.keep_levels(request.entry, request.generation, levels);
+            }
+            decodes.place(&self.solver, 0, &mut *slot.images, &mut self.primitives);
+            decodes.stage(
+                &self.solver,
+                slot.images,
+                slot.staging,
+                &mut self.primitives,
+            );
+            has_deferred = slot.images.has_deferred_pictures();
+            let count = solved.emitted_primitives;
+            slot.primitives[..count].copy_from_slice(&self.primitives[..count]);
+            count
+        }))
+        .expect("the GPU renders the pictures");
+        has_deferred
+    }
+
+    fn settle(&mut self, base: &mut VulkanBase, elements: &[UiElement]) {
+        let is_settled = (0..SETTLE_FRAMES).any(|_| !self.draw(base, elements));
+        assert!(is_settled, "the pictures settle in {SETTLE_FRAMES} frames");
+    }
+
+    fn retire_every_image(&mut self, base: &mut VulkanBase) {
+        for _ in 0..2 {
+            (base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
+                slot.images.retire_ended_views(|_| false);
+                0
+            }))
+            .expect("the GPU renders an empty frame");
+        }
+    }
 }
 
 pub(crate) fn filter_primitives(primitives: &[GpuPrimitive], kind: u32) -> Vec<&GpuPrimitive> {
@@ -335,7 +481,11 @@ fn render_frame(
     instance.run_render(ctx, &[]).expect("the frame renders");
     let view = instance.view();
     solver
-        .capture_and_validate_pass0(&view, [ctx.viewport_w, ctx.viewport_h])
+        .capture_and_validate_pass0(
+            &view,
+            [ctx.viewport_w, ctx.viewport_h],
+            &mut EncodedImages::default(),
+        )
         .expect("the frame passes Pass 0");
     view.read_frame_context()
 }
@@ -1022,6 +1172,13 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     pictures[1..]
         .iter_mut()
         .for_each(|picture| picture.parent_idx = 0);
+    let encoded_bytes = 64 * 1024;
+    let encoded_pictures: Vec<_> = (0..MAX_ENCODED_BYTES as u32 / encoded_bytes + 2)
+        .map(|index| UiElement {
+            parent_idx: index.checked_sub(1).map_or(u32::MAX, |_| 0),
+            ..rgba(frame_end - encoded_bytes, encoded_bytes - index)
+        })
+        .collect();
     let mut bad_utf8 = [0; PASS0_DATA_BYTES];
     bad_utf8[32..36].fill(0xFF);
     let mut split_char = [0; PASS0_DATA_BYTES];
@@ -1169,10 +1326,17 @@ fn build_pass0_rows() -> Vec<HostileImage> {
                 reason: IdRefusal::Zero,
             },
         ),
-        flags("decoded image", LEAF_IMAGE << LEAF_KIND_SHIFT),
+        flags("leaf kind 3", 3 << LEAF_KIND_SHIFT),
         flags("shown on hover", LAYOUT_SHOW_ON_HOVER),
         flags("virtual bit of the Host", LAYOUT_HOST_VIRTUAL),
         flags("sizing bit of the Host", LAYOUT_HOST_SIZED),
+        refused_element(
+            "sizing bit of the Host on a picture without a record",
+            UiElement {
+                layout_flags: PIXELS_LEAF | LAYOUT_HOST_SIZED,
+                ..rgba(l.rodata_offset, 4)
+            },
+        ),
         row(
             "reserved font bit",
             &[UiElement {
@@ -1254,10 +1418,20 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             LayoutError::TextScratchOverflow,
         ),
         row(
-            "pixels with no image block",
-            &[rgba(l.rodata_offset, 4)],
+            "encoded picture outside the readable sections",
+            &[rgba(l.stack_offset, 4)],
             0,
-            invalid_pixels(l.rodata_offset, 4, 0, 0),
+            LayoutError::EncodedImageOutOfBounds {
+                index: 0,
+                offset: l.stack_offset,
+                len: 4,
+            },
+        ),
+        row(
+            "encoded pictures outside .rodata past the bytes a View holds",
+            &encoded_pictures,
+            encoded_bytes,
+            LayoutError::EncodedImageOverflow,
         ),
         field("text input in .rodata", l.rodata_offset, 8, 0),
         field("text input in the frame tail", frame_end - 16, 8, 16),
@@ -1423,7 +1597,8 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         HostileImage::new(name, image, ViewError::Layout(error))
     };
     rows.extend([
-        picture("pixels of zero size", 0, 0, 0),
+        picture("pixels of zero width", 8, 0, 2),
+        picture("pixels of zero height", 8, 2, 0),
         picture("RGBA length off its size", 8, 2, 2),
         HostileImage::new(
             "pictures that alias one buffer past the pixel snapshot",
@@ -1707,7 +1882,7 @@ fn render_first_frame(mut instance: NakInstance) -> Result<(), ViewError> {
         .run_render(FrameContext::default(), &[])
         .map_err(ViewError::Guest)?;
     LayoutSolver::new()
-        .capture_and_validate_pass0(&instance.view(), [0, 0])
+        .capture_and_validate_pass0(&instance.view(), [0, 0], &mut EncodedImages::default())
         .map_err(ViewError::Layout)
 }
 
@@ -2175,7 +2350,11 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         "the dashboard ran {instructions} instructions"
     );
     solver
-        .capture_and_validate_pass0(&instance.view(), [viewport.viewport_w, viewport.viewport_h])
+        .capture_and_validate_pass0(
+            &instance.view(),
+            [viewport.viewport_w, viewport.viewport_h],
+            &mut EncodedImages::default(),
+        )
         .expect("the frame passes Pass 0");
     let count_idx = solver
         .elements()
@@ -2309,7 +2488,11 @@ fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
     };
     instance.run_render(viewport, &[]).unwrap();
     solver
-        .capture_and_validate_pass0(&instance.view(), [viewport.viewport_w, viewport.viewport_h])
+        .capture_and_validate_pass0(
+            &instance.view(),
+            [viewport.viewport_w, viewport.viewport_h],
+            &mut EncodedImages::default(),
+        )
         .unwrap();
     let count_field = nak_ui::id("count");
     let typed = DASHBOARD_MAX_CARDS.to_string();
@@ -2342,7 +2525,11 @@ fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
     instance.run_render(edited, &input).unwrap();
     instance.run_render(viewport, &[]).unwrap();
     solver
-        .capture_and_validate_pass0(&instance.view(), [viewport.viewport_w, viewport.viewport_h])
+        .capture_and_validate_pass0(
+            &instance.view(),
+            [viewport.viewport_w, viewport.viewport_h],
+            &mut EncodedImages::default(),
+        )
         .unwrap();
 
     let frame = instance.view().read_frame_context();
@@ -3050,6 +3237,7 @@ fn pipeline_c_each_picture_lights_the_pixels_of_its_fit_over_its_background() {
                     offset,
                     width,
                     height,
+                    source: ImageSource::Raw,
                 };
                 let is_deferred = offset == deferred_pixel;
                 (!is_deferred).then(|| slot.images.place(slot.staging, key, 1, pixels))?
@@ -3151,6 +3339,496 @@ fn pipeline_c_each_picture_lights_the_pixels_of_its_fit_over_its_background() {
             (f64::from(outside[channel]) - expected).abs() <= BLEND_TOLERANCE,
             "the shadow {past_edge} px past its picture is {outside:?} where the blur gives {expected:.1} in channel {channel}"
         );
+    }
+}
+
+// Catches a decoded picture that does not draw from an image, rows uploaded in another order or to another level,
+// channels swapped in a format, a premultiplied texel blended as straight alpha, and a level below the first that the
+// shader cannot sample. Each texel is held against the decode of the same file on the CPU.
+#[test]
+fn pipeline_c_each_encoded_format_draws_its_decoded_pixels_and_a_smaller_draw_samples_its_mip() {
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let mut arena = TestArena::new();
+    let starts = [0, 1, 2, 3].map(|index| arena.layout.heap_offset + index * 512);
+    for (&start, file) in starts.iter().zip(FILES) {
+        arena.write_bytes(start, file);
+    }
+    let picture = |index: usize, [width, height]: [u16; 2]| UiElement {
+        width,
+        height,
+        bg_color: ENCODED_BG,
+        ..build_encoded_picture(starts[index], FILES[index])
+    };
+    let elements = [
+        build_column_root(),
+        picture(0, ENCODED_SIZE),
+        picture(1, ENCODED_SIZE),
+        picture(2, ENCODED_SIZE),
+        picture(3, ENCODED_SIZE),
+        picture(0, ENCODED_SMALL_SIZE),
+    ];
+    let mut images = EncodedImages::default();
+    let mut solver = LayoutSolver::new();
+    arena
+        .capture_with_images(&mut solver, &elements, 0, &mut images)
+        .unwrap();
+    let mut image_decodes = ImageDecodes::default();
+    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let pixels = base
+        .render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
+            let solved = solver.solve(
+                ClipRect::from_viewport(0, 0, VIEW_W.into(), VIEW_H.into()),
+                &ScrollStates::default(),
+                -1,
+                -1,
+                0,
+                None,
+                None,
+                &mut HostFonts::with_empty_system(),
+                &mut primitives,
+            );
+            image_decodes.place(&solver, 0, &mut *slot.images, &mut primitives);
+            for request in image_decodes.take_requests() {
+                let arena = arena.view();
+                let source = images.find_source(&arena, request.entry, request.generation);
+                let source = source.expect("the header table holds the bytes of the picture");
+                let levels = decode_levels(&source.bytes, source.header, request.level).unwrap();
+                image_decodes.keep_levels(request.entry, request.generation, levels);
+            }
+            image_decodes.place(&solver, 0, &mut *slot.images, &mut primitives);
+            image_decodes.stage(&solver, slot.images, slot.staging, &mut primitives);
+            let count = solved.emitted_primitives;
+            slot.primitives[..count].copy_from_slice(&primitives[..count]);
+            count
+        })
+        .expect("the GPU renders the pictures");
+    let validated = base.has_validation();
+    drop(base);
+    if validated {
+        assert_eq!(read_validation_message_count(), 0);
+    } else {
+        assert!(!requires_gpu, "the validation layer is missing");
+        eprintln!("validation skipped");
+    }
+    let read_rgb = |[x, y]: [i32; 2]| {
+        let index = (y as usize * OFFSCREEN_EXTENT.width as usize + x as usize) * 4;
+        let [blue, green, red, _]: [u8; 4] = pixels[index..index + 4].try_into().unwrap();
+        [red, green, blue]
+    };
+    let whole = [6, 4];
+    let large = [(1, 0), (2, 1), (3, 2), (4, 3)]
+        .map(|(element, file)| (element, file, ENCODED_SCALE, whole, 0));
+    let small = (5, 0, 1, ENCODED_SMALL_SIZE, calculate_level_bytes(whole));
+    for (element, file, scale, [width, height], level_start) in large.into_iter().chain([small]) {
+        let decoded = decode_levels(FILES[file], parse_header(FILES[file]).unwrap(), 0).unwrap();
+        let rect = solver.get_node_rect(element);
+        for y in 0..i32::from(height) {
+            for x in 0..i32::from(width) {
+                let at = level_start + (y as usize * usize::from(width) + x as usize) * 4;
+                let texel: [u8; 4] = decoded.bytes[at..at + 4].try_into().unwrap();
+                let center = [
+                    rect.x + x * scale + scale / 2,
+                    rect.y + y * scale + scale / 2,
+                ];
+                let expected = composite_over(texel, ENCODED_BG);
+                let actual = read_rgb(center);
+                let is_near = (0..3).all(|channel| {
+                    (f64::from(actual[channel]) - expected[channel]).abs() <= BLEND_TOLERANCE
+                });
+                assert!(
+                    is_near,
+                    "picture {element} at {x}, {y} holds {actual:?} where {expected:?} belongs"
+                );
+            }
+        }
+    }
+}
+
+// Catches a failed allocation of an image that ends nak, one that does not free the cached images before it tries
+// again, a picture without memory that draws anything but its box or asks for its decode before an image leaves, and a
+// picture that keeps waiting once an image left.
+#[test]
+fn pipeline_c_an_image_without_memory_frees_the_cached_images_and_after_a_second_failure_draws_its_box()
+ {
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let mut arena = TestArena::new();
+    let starts = [0, 1, 2, 3].map(|index| arena.layout.heap_offset + index * 512);
+    for (&start, file) in starts.iter().zip(FILES) {
+        arena.write_bytes(start, file);
+    }
+    let mut images = EncodedImages::default();
+    let mut solver = LayoutSolver::new();
+    let mut image_decodes = ImageDecodes::default();
+    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let mut decodes = 0;
+    let [texel_x, texel_y] =
+        [3, 2].map(|texel| (texel * ENCODED_SCALE + ENCODED_SCALE / 2) as usize);
+    let mut draw = |base: &mut VulkanBase, files: &[usize], failed_allocations: u32| {
+        let pictures = files.iter().map(|&file| UiElement {
+            width: ENCODED_SIZE[0],
+            height: ENCODED_SIZE[1],
+            bg_color: ENCODED_BG,
+            ..build_encoded_picture(starts[file], FILES[file])
+        });
+        let elements: Vec<_> = iter::once(build_column_root()).chain(pictures).collect();
+        arena
+            .capture_with_images(&mut solver, &elements, 0, &mut images)
+            .unwrap();
+        base.fail_image_allocations(failed_allocations);
+        let decodes_before = decodes;
+        let pixels = base
+            .render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
+                let solved = solver.solve(
+                    ClipRect::from_viewport(0, 0, VIEW_W.into(), VIEW_H.into()),
+                    &ScrollStates::default(),
+                    -1,
+                    -1,
+                    0,
+                    None,
+                    None,
+                    &mut HostFonts::with_empty_system(),
+                    &mut primitives,
+                );
+                image_decodes.place(&solver, 0, &mut *slot.images, &mut primitives);
+                for request in image_decodes.take_requests() {
+                    let arena = arena.view();
+                    let source = images.find_source(&arena, request.entry, request.generation);
+                    let source = source.expect("the header table holds the bytes of the picture");
+                    let levels =
+                        decode_levels(&source.bytes, source.header, request.level).unwrap();
+                    image_decodes.keep_levels(request.entry, request.generation, levels);
+                    decodes += 1;
+                }
+                image_decodes.place(&solver, 0, &mut *slot.images, &mut primitives);
+                image_decodes.stage(&solver, slot.images, slot.staging, &mut primitives);
+                let count = solved.emitted_primitives;
+                slot.primitives[..count].copy_from_slice(&primitives[..count]);
+                count
+            })
+            .expect("a picture without memory draws its box");
+        let boxes: Vec<_> = (0..files.len())
+            .map(|row| {
+                let y = row * usize::from(ENCODED_SIZE[1]) + texel_y;
+                let at = (y * OFFSCREEN_EXTENT.width as usize + texel_x) * 4;
+                let [blue, green, red, _]: [u8; 4] = pixels[at..at + 4].try_into().unwrap();
+                [red, green, blue] == ENCODED_BG.to_be_bytes()[..3]
+            })
+            .collect();
+        (boxes, base.count_images(), decodes - decodes_before)
+    };
+    let [first, second, third, fourth] = [0, 1, 2, 3];
+    assert_eq!(draw(&mut base, &[first], 0), (vec![false], 1, 1));
+    assert_eq!(draw(&mut base, &[second], 1), (vec![false], 1, 1));
+    assert_eq!(draw(&mut base, &[third], 2), (vec![true], 0, 1));
+    assert_eq!(draw(&mut base, &[third], 0), (vec![true], 0, 0));
+    assert_eq!(
+        draw(&mut base, &[third, fourth], 0),
+        (vec![true, false], 1, 1)
+    );
+    assert_eq!(
+        draw(&mut base, &[third, first], 1),
+        (vec![true, false], 1, 1)
+    );
+    assert_eq!(draw(&mut base, &[third], 0), (vec![false], 2, 1));
+    let validated = base.has_validation();
+    drop(base);
+    if validated {
+        assert_eq!(read_validation_message_count(), 0);
+    } else {
+        assert!(!requires_gpu, "the validation layer is missing");
+        eprintln!("validation skipped");
+    }
+}
+
+// Catches a refused image that drops the frame, so a guest whose raw picture takes a new key in every frame stops the
+// window while memory is short, a primitive of that frame that keeps the slot of the refused image, and keys that keep
+// waiting after their picture left.
+#[test]
+fn pipeline_c_a_raw_picture_without_memory_gives_a_submitted_frame_with_its_box_in_every_frame() {
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let texels = PICTURE_TEXELS.as_flattened();
+    for frame in 0..4 {
+        base.fail_image_allocations(2);
+        let key = ImageKey {
+            offset: frame * 64,
+            ..PICTURE_KEY
+        };
+        (base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
+            let image_slot = (slot.images.place(slot.staging, key, 1, texels))
+                .expect("the table places the picture");
+            slot.primitives[0] = GpuPrimitive {
+                kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, image_slot),
+                ..PICTURE
+            };
+            1
+        }))
+        .expect("a frame with a refused image renders");
+        let drawn = base.read_ring_slot(OFFSCREEN_SLOT, 0).kind_and_offset;
+        assert_eq!(drawn & 0x00FF_FFFF, nak_abi::IMAGE_SLOT_NONE);
+        assert_eq!(base.count_waiting_keys(), 1);
+    }
+    finish_gpu_test(base, requires_gpu);
+}
+
+// Catches a failed allocation that keeps the largest empty block, which an image of DEDICATED_BYTES or more cannot use,
+// so the picture is refused while the memory is there.
+#[test]
+fn pipeline_c_a_failed_allocation_hands_every_empty_block_back_before_it_tries_again() {
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let mut frames = GpuPictureFrames::new(&[OPAQUE_SIDE, DEDICATED_SIDE]);
+    let [small, dedicated] = [0, 1].map(|index| frames.build_picture(index));
+    frames.settle(&mut base, &build_column(&[small]));
+    frames.retire_every_image(&mut base);
+    assert_eq!((base.count_images(), base.count_memory_blocks()), (0, 1));
+    base.fail_memory_calls(1);
+    frames.settle(&mut base, &build_column(&[dedicated]));
+    assert_eq!((base.count_images(), base.count_memory_blocks()), (1, 0));
+    finish_gpu_test(base, requires_gpu);
+}
+
+// Catches a failed allocation of a block that asks only once for the size of every block held, which a thumbnail asks for
+// too, so a picture is refused while a block of the size it needs would fit.
+#[test]
+fn pipeline_c_a_failed_block_allocation_asks_again_for_the_smallest_block_that_holds_the_image() {
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let mut frames = GpuPictureFrames::new(&[BLOCK_PICTURE_SIDE; 3]);
+    let row = UiElement {
+        parent_idx: 0,
+        layout_flags: CONTAINER_ROW,
+        ..UiElement::default()
+    };
+    let [first, second, third] = [(0, 1), (1, 1), (2, 4)].map(|(index, parent_idx)| {
+        let [width, height] = BLOCK_PICTURE_BOX;
+        UiElement {
+            parent_idx,
+            width,
+            height,
+            ..frames.build_picture(index)
+        }
+    });
+    let two = [build_column_root(), row, first, second];
+    frames.settle(&mut base, &two);
+    let sizes = base.read_memory_block_sizes();
+    assert!(sizes.len() == 2 && sizes[1] == sizes[0]);
+    base.fail_memory_calls(1);
+    frames.settle(&mut base, &[two.as_slice(), &[row, third]].concat());
+    assert_eq!(base.count_images(), 3);
+    assert_eq!(base.read_memory_block_sizes(), [sizes[0]; 3]);
+    finish_gpu_test(base, requires_gpu);
+}
+
+// Catches room that frees inside the creation of the images of a frame and does not ask for a frame, so the picture that drew
+// its box earlier in that frame stays a box on a still page.
+#[test]
+fn pipeline_c_an_image_that_leaves_while_a_picture_waits_for_room_asks_for_a_frame() {
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let mut frames = GpuPictureFrames::new(&[ENCODED_SIZE; 4]);
+    let [kept, cached, refused, created] = [0, 1, 2, 3].map(|index| frames.build_picture(index));
+    frames.settle(&mut base, &build_column(&[kept, cached]));
+    base.take_new_room();
+    base.fail_image_allocations(2);
+    frames.draw(&mut base, &build_column(&[kept, refused]));
+    assert_eq!(
+        (base.count_waiting_keys(), base.take_new_room()),
+        (1, false)
+    );
+    base.fail_image_allocations(1);
+    frames.draw(&mut base, &build_column(&[refused, created]));
+    assert!(base.take_new_room());
+    finish_gpu_test(base, requires_gpu);
+}
+
+// Catches empty memory blocks that the driver never gets back once their images left.
+#[test]
+fn pipeline_c_the_memory_blocks_of_the_images_that_left_go_back_to_the_driver_past_one() {
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let side = [1024, 768];
+    let opaque = encode_png(
+        side,
+        &[u8::MAX; 4].repeat(usize::from(side[0]) * usize::from(side[1])),
+    );
+    let len = opaque.len() as u32;
+    let mut arena = TestArena::with_rodata_size(4 * len);
+    let starts = [0, 1, 2, 3].map(|index| arena.layout.rodata_offset + index * len);
+    let mut elements = vec![build_column_root()];
+    for row in 0..2 {
+        elements.push(UiElement {
+            parent_idx: 0,
+            layout_flags: CONTAINER_ROW,
+            ..UiElement::default()
+        });
+        let row_index = elements.len() as u32 - 1;
+        for &start in &starts[row * 2..row * 2 + 2] {
+            arena.write_bytes(start, &opaque);
+            elements.push(UiElement {
+                parent_idx: row_index,
+                width: side[0] / 2,
+                height: side[1] / 2,
+                ..build_encoded_picture(start, &opaque)
+            });
+        }
+    }
+    let mut images = EncodedImages::default();
+    let mut solver = LayoutSolver::new();
+    arena
+        .capture_with_images(&mut solver, &elements, 0, &mut images)
+        .unwrap();
+    let mut image_decodes = ImageDecodes::default();
+    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let mut draw = |base: &mut VulkanBase, retires_every_image: bool| {
+        let mut has_deferred = false;
+        base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
+            if retires_every_image {
+                slot.images.retire_ended_views(|_| false);
+                return 0;
+            }
+            let solved = solver.solve(
+                ClipRect::from_viewport(0, 0, VIEW_W.into(), VIEW_H.into()),
+                &ScrollStates::default(),
+                -1,
+                -1,
+                0,
+                None,
+                None,
+                &mut HostFonts::with_empty_system(),
+                &mut primitives,
+            );
+            image_decodes.place(&solver, 0, &mut *slot.images, &mut primitives);
+            for request in image_decodes.take_requests() {
+                let arena = arena.view();
+                let source = images.find_source(&arena, request.entry, request.generation);
+                let source = source.expect("the header table holds the bytes of the picture");
+                let levels = decode_levels(&source.bytes, source.header, request.level).unwrap();
+                image_decodes.keep_levels(request.entry, request.generation, levels);
+            }
+            image_decodes.place(&solver, 0, &mut *slot.images, &mut primitives);
+            image_decodes.stage(&solver, slot.images, slot.staging, &mut primitives);
+            has_deferred = slot.images.has_deferred_pictures();
+            let count = solved.emitted_primitives;
+            slot.primitives[..count].copy_from_slice(&primitives[..count]);
+            count
+        })
+        .expect("the GPU renders the pictures");
+        has_deferred
+    };
+    while draw(&mut base, false) {}
+    assert_eq!(base.count_images(), 4);
+    assert!(base.count_memory_blocks() > 1);
+    draw(&mut base, true);
+    draw(&mut base, true);
+    assert_eq!(base.count_images(), 0);
+    assert_eq!(base.count_memory_blocks(), 1);
+    let validated = base.has_validation();
+    drop(base);
+    if validated {
+        assert_eq!(read_validation_message_count(), 0);
+    } else {
+        assert!(!requires_gpu, "the validation layer is missing");
+        eprintln!("validation skipped");
+    }
+}
+
+// Catches a screenshot that draws a decoded picture as its box, one that does not wait for the decode of a picture
+// outside .rodata, and an inline decode of a small .rodata picture whose levels never reach its image.
+#[test]
+fn pipeline_c_a_screenshot_draws_a_rodata_picture_and_a_data_picture_in_its_first_frame() {
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let picture = |text_offset, bytes: &[u8]| UiElement {
+        parent_idx: 0,
+        layout_flags: PIXELS_LEAF,
+        text_offset,
+        text_len: bytes.len() as u32,
+        width: ENCODED_SIZE[0],
+        height: ENCODED_SIZE[1],
+        bg_color: ENCODED_BG,
+        ..UiElement::default()
+    };
+    let elements = [
+        build_column_root(),
+        picture(RODATA_PICTURE, PNG),
+        picture(DATA_PICTURE, FILES[1]),
+    ];
+    let image = build_picture_frame_image(&elements, FILES[1], PNG);
+    let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+    let address = GuestAddress::File(PathBuf::new());
+    let mut view = View::new(address, image, instance, None, 0.0, None);
+    let dir = env::temp_dir().join(format!("nak-pipeline-encoded-screenshot-{}", process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let png_path = dir.join("pictures.png");
+    let settings = SettingsState::default();
+    write_screenshot(
+        &mut view,
+        &mut base,
+        &settings,
+        ENCODED_PAGE,
+        DEFAULT_SCALE_PERMILLE,
+        &png_path,
+    )
+    .expect("the screenshot of the pictures is written");
+    let validated = base.has_validation();
+    drop(base);
+    let decoder = png::Decoder::new(Cursor::new(fs::read(&png_path).unwrap()));
+    let mut reader = decoder.read_info().expect("the PNG header reads");
+    let mut rgb = vec![
+        0;
+        reader
+            .output_buffer_size()
+            .expect("the image fits in memory")
+    ];
+    let info = reader.next_frame(&mut rgb).expect("the PNG decodes");
+    fs::remove_dir_all(&dir).unwrap();
+    if validated {
+        assert_eq!(read_validation_message_count(), 0);
+    } else {
+        assert!(!requires_gpu, "the validation layer is missing");
+        eprintln!("validation skipped");
+    }
+    for (file, top) in [(PNG, 0), (FILES[1], i32::from(ENCODED_SIZE[1]))] {
+        let decoded = decode_levels(file, parse_header(file).unwrap(), 0).unwrap();
+        for (index, texel) in decoded.bytes[..6 * 4 * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let [x, y] = [index as i32 % 6, index as i32 / 6]
+                .map(|side| side * ENCODED_SCALE + ENCODED_SCALE / 2);
+            let at = ((top + y) as usize * info.width as usize + x as usize) * 3;
+            let actual = &rgb[at..at + 3];
+            let expected = composite_over(*texel, ENCODED_BG);
+            let is_near = (0..3).all(|channel| {
+                (f64::from(actual[channel]) - expected[channel]).abs() <= BLEND_TOLERANCE
+            });
+            assert!(
+                is_near,
+                "the screenshot holds {actual:?} at {x}, {} where {expected:?} belongs",
+                top + y
+            );
+        }
     }
 }
 
@@ -3356,7 +4034,11 @@ fn plain_rust_helpers_cost_at_most_five_percent_over_the_same_cards_written_inli
         let mut solver = LayoutSolver::new();
         let instructions = count_instructions(&mut instance, ctx);
         solver
-            .capture_and_validate_pass0(&instance.view(), [ctx.viewport_w, ctx.viewport_h])
+            .capture_and_validate_pass0(
+                &instance.view(),
+                [ctx.viewport_w, ctx.viewport_h],
+                &mut EncodedImages::default(),
+            )
             .expect("the frame passes Pass 0");
         (instructions, solver.elements().len())
     });
@@ -3388,4 +4070,10 @@ fn a_showcase_banner_reaches_pass0_with_its_radius_border_and_shadow() {
         u16::from(banner.shadow_blur),
     ];
     assert_eq!(style, [8, 1, 8]);
+}
+
+fn composite_over(texel: [u8; 4], bg_color: u32) -> [f64; 3] {
+    let background = bg_color.to_be_bytes();
+    let behind = 1.0 - f64::from(texel[3]) / 255.0;
+    [0, 1, 2].map(|channel| f64::from(texel[channel]) + f64::from(background[channel]) * behind)
 }

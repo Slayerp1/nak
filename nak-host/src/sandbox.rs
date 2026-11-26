@@ -40,6 +40,7 @@ const ARENA_BYTES: usize = 1 << 32;
 const TOTAL_RESERVE_BYTES: usize = ARENA_BYTES + 2 * GUARD_BYTES;
 const _: () = assert!(usize::BITS == 64, "the 4 GB Arena requires a 64-bit host");
 const SIGNED_MESSAGE_STACK_SIZE: usize = 1024;
+const COMPARED_CHUNK_BYTES: usize = 4096;
 /// The shortest copy that `copy_from_guest` hands to the AVX loads where the CPU has them.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 const WIDE_COPY_MIN_BYTES: usize = 4096;
@@ -576,8 +577,8 @@ impl Drop for MmuSandbox {
         // @SAFETY `alloc_base` is the exact pointer `os` returned for the reservation of `TOTAL_RESERVE_BYTES`
         // (the base below `arena_base`), released exactly once here.
         let released = unsafe { os::release(self.alloc_base.as_ptr(), TOTAL_RESERVE_BYTES) };
-        // A failure means wrong arguments (a deterministic Host bug that the first debug test
-        // catches); aborting every tab under `panic = "abort"` would be worse than leaking VA.
+        // A failure means wrong arguments, a deterministic Host bug that the first debug test catches. A panic here
+        // would end every tab through the panic hook, which is worse than leaking VA.
         debug_assert!(
             released,
             "Arena release failed: {}",
@@ -712,6 +713,41 @@ impl<'a> GuestArena<'a> {
         // @SAFETY `find_readable` proved the `len` bytes lie inside one committed section, and `out` holds `copied` bytes
         unsafe { copy_from_guest(out.as_mut_ptr(), src, copied) };
         Some(copied)
+    }
+
+    /// Whether the `len` bytes at `offset` lie in `.rodata`, which the guest cannot write.
+    pub fn is_rodata(&self, offset: u32, len: u32) -> bool {
+        is_inside(
+            offset,
+            len,
+            self.layout.rodata_offset,
+            self.layout.rodata_size,
+        )
+    }
+
+    /// Whether the `len` bytes at `offset` lie in the sections `append_slice` reads and equal `expected`.
+    pub fn is_equal(&self, offset: u32, len: u32, readable_tail: u32, expected: &[u8]) -> bool {
+        let src = (expected.len() == len as usize)
+            .then(|| self.find_readable(offset, len, readable_tail))
+            .flatten();
+        let Some(src) = src else {
+            return false;
+        };
+        // @SECURITY The bytes are compared in the guest memory, and a guest that writes them during the compare can change
+        // only the answer. Pass 0 takes the size of the copy on an equal answer and copies again on another
+        let mut chunk = [0; COMPARED_CHUNK_BYTES];
+        let starts = (0..).step_by(COMPARED_CHUNK_BYTES);
+        expected
+            .chunks(COMPARED_CHUNK_BYTES)
+            .zip(starts)
+            .all(|(expected, start)| {
+                // @SAFETY `find_readable` proved the `len` bytes lie inside one committed section, and the chunk of
+                // `expected` holds at most the bytes of `chunk`
+                unsafe {
+                    copy_from_guest(chunk.as_mut_ptr(), src.wrapping_add(start), expected.len())
+                };
+                chunk[..expected.len()] == *expected
+            })
     }
 
     /// Appends the text of the text input at `offset` to `out`. Its buffer holds a `u32` length and then `capacity`
@@ -2170,6 +2206,7 @@ mod tests {
 
     use super::test_support::*;
     use super::*;
+    use crate::encoded_images::EncodedImages;
     use crate::layout::tests::{DeterministicFonts, PRIMITIVE_CAPACITY};
     use crate::layout::{ClipRect, LayoutSolver};
     use crate::measure::measure;
@@ -2401,7 +2438,11 @@ mod tests {
         );
         let mut solver = LayoutSolver::new();
         solver
-            .capture_and_validate_pass0(&arena, [stale.viewport_w, stale.viewport_h])
+            .capture_and_validate_pass0(
+                &arena,
+                [stale.viewport_w, stale.viewport_h],
+                &mut EncodedImages::default(),
+            )
             .unwrap();
         assert_eq!(solver.elements()[0], templates[0]);
         assert_eq!(

@@ -265,6 +265,7 @@ impl ApplicationHandler for App {
         let pacer_wake = self.pacer.find_wake_time();
         let resize_wake = self.step_resize_run(event_loop, now);
         let title_wake = self.update_title(now);
+        let image_wake = self.free_due_images(event_loop, now);
         self.update_pointer_lock();
         self.update_ime();
         let deadline = self
@@ -275,6 +276,7 @@ impl ApplicationHandler for App {
             .chain(title_wake)
             .chain(stall_wake)
             .chain(pacer_wake)
+            .chain(image_wake)
             .min();
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -457,6 +459,7 @@ impl App {
             self.set_window_state(self.is_minimized, true);
             return Ok(());
         }
+        let has_new_room = renderer.take_new_room();
         let input_to_present_us = input.map_or(0.0, |input| calculate_elapsed_us(input.arrived));
         let record_submit_us = renderer.get_record_submit_us();
         let wait_us = renderer.get_wait_us() + hold_us;
@@ -488,7 +491,9 @@ impl App {
                 }
                 self.finish_presented_frame(event_loop, frame_size);
             }
-            FrameOutcome::SwapchainOutOfDate => self.request_immediate_redraw(),
+            FrameOutcome::SwapchainOutOfDate => {
+                self.request_immediate_redraw();
+            }
             FrameOutcome::TimedOut => {
                 unreachable!("a frame that timed out returns before its timings")
             }
@@ -505,7 +510,7 @@ impl App {
             input_to_present_us,
             frame_started,
         );
-        if needs_timings_frame {
+        if needs_timings_frame || has_new_room {
             self.request_redraw();
         }
         Ok(())
@@ -765,7 +770,29 @@ impl App {
         self.is_minimized = is_minimized;
         self.is_stalled = is_stalled;
         self.pending_redraw_since = None;
-        self.shell.set_window_hidden(is_minimized || is_stalled);
+        let is_hidden = is_minimized || is_stalled;
+        self.shell.set_window_hidden(is_hidden);
+        if is_hidden && let Some(renderer) = &mut self.renderer {
+            renderer.hide_images(Instant::now());
+        }
+    }
+
+    // A frame frees the images too, so the wake matters while the window does not draw
+    fn free_due_images(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> Option<Instant> {
+        let renderer = self.renderer.as_mut()?;
+        let wake = renderer.find_image_wake();
+        if !wake.is_some_and(|wake| wake <= now) {
+            return wake;
+        }
+        match renderer.free_due_images(now) {
+            Ok(true) => self.request_redraw(),
+            Ok(false) => {}
+            Err(error) => {
+                self.fail(event_loop, error.to_string());
+                return None;
+            }
+        }
+        self.renderer.as_ref()?.find_image_wake()
     }
 
     fn apply_os_changes(&mut self) {

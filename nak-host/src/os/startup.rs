@@ -4,7 +4,7 @@
 use std::env;
 use std::time::Instant;
 
-pub use os::{print_to_parent_console, report_failure};
+pub use os::{lower_thread_priority, print_to_parent_console, report_failure};
 
 const IMPLICIT_LAYER_VARIABLES: [&str; 3] = [
     "VK_LOADER_LAYERS_DISABLE",
@@ -157,7 +157,7 @@ mod os {
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetThreadPriority,
-        THREAD_PRIORITY_ABOVE_NORMAL,
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
     };
     #[cfg(not(debug_assertions))]
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
@@ -181,6 +181,11 @@ mod os {
 
     pub fn print_to_parent_console(print: impl FnOnce(bool)) {
         attach_and_print(print);
+    }
+
+    pub fn lower_thread_priority() {
+        // @SAFETY GetCurrentThread returns a pseudo handle of this thread that needs no closing, and SetThreadPriority only changes its scheduling priority
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     }
 
     // @PERF The main thread runs above normal priority, because at normal priority it waits whole scheduler quanta behind the busy threads of other programs, and the threads spawned later start at normal priority
@@ -433,6 +438,7 @@ mod os {
 
     const FILE_TABLE_SLOTS: u64 = 1024;
     const MAIN_THREAD_NICE: libc::c_int = -5;
+    const LOWERED_THREAD_NICE: libc::c_int = 10;
     const DRM_CLASS: &str = "/sys/class/drm";
     #[rustfmt::skip]
     const VULKAN_DRIVERS_BY_KERNEL_DRIVER: [(&str, &[&str]); 6] = [
@@ -453,6 +459,20 @@ mod os {
 
     pub fn print_to_parent_console(print: impl FnOnce(bool)) {
         print(true);
+    }
+
+    pub fn lower_thread_priority() {
+        let batch = libc::sched_param { sched_priority: 0 };
+        // @SAFETY These calls read the id of this thread and change the scheduling of this thread, with the sched_param on
+        // the stack
+        unsafe {
+            libc::sched_setscheduler(0, libc::SCHED_BATCH, &batch);
+            libc::setpriority(
+                libc::PRIO_PROCESS,
+                libc::gettid() as libc::id_t,
+                LOWERED_THREAD_NICE,
+            );
+        }
     }
 
     pub(super) unsafe fn prepare() {

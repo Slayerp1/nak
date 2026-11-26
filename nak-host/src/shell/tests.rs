@@ -3115,9 +3115,6 @@ fn an_animating_guest_runs_every_frame_without_input_and_sleeps_once_it_stops_as
     assert!(shell.get_view(0).has_unsent_watch());
     buffers.draw(&mut shell);
     assert!(!shell.has_redraw_request());
-    let telemetry = find_showcase_section(shell.get_view(0), "Telemetry");
-    click_view_element(&mut shell, &mut buffers, telemetry);
-    buffers.draw(&mut shell);
 
     click_view_element(&mut shell, &mut buffers, ANIMATE);
     assert!(shell.has_redraw_request());
@@ -3146,9 +3143,6 @@ fn an_animating_guest_sleeps_behind_another_tab_and_runs_again_when_its_tab_come
     let files = GuestFiles::write("animate_tab", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
-    buffers.draw(&mut shell);
-    let telemetry = find_showcase_section(shell.get_view(0), "Telemetry");
-    click_view_element(&mut shell, &mut buffers, telemetry);
     buffers.draw(&mut shell);
     click_view_element(&mut shell, &mut buffers, ANIMATE);
     assert!(shell.has_redraw_request());
@@ -3710,11 +3704,17 @@ fn a_press_paints_its_button_until_the_release_which_repaints_it_with_no_render_
             let frame = buffers.draw(shell);
             buffers.primitives[..frame.primitive_count]
                 .iter()
-                .copied()
                 .find(|prim| {
                     prim.kind_and_offset >> 24 == PRIM_KIND_BOX
                         && prim.pos == [rect.x as f32, rect.y as f32]
                         && prim.size == [rect.w as f32, rect.h as f32]
+                })
+                .map(|prim| {
+                    [
+                        prim.bg_color,
+                        prim.border_color,
+                        prim.border_width_and_sides,
+                    ]
                 })
         };
         shell.record_pointer(off);
@@ -4016,9 +4016,6 @@ fn a_hidden_tab_takes_the_job_of_an_animating_view_on_arrival() {
     let files = GuestFiles::write("redraw_in_flight", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
-    buffers.draw(&mut shell);
-    let telemetry = find_showcase_section(shell.get_view(0), "Telemetry");
-    click_view_element(&mut shell, &mut buffers, telemetry);
     buffers.draw(&mut shell);
     click_view_element(&mut shell, &mut buffers, ANIMATE);
     let redraw = counted_output_loop_image(1, FRAME_OUTPUT_REQUEST_REDRAW);
@@ -8198,15 +8195,39 @@ fn click_view_element_at(
     id: u64,
     [window_w, window_h]: [u32; 2],
 ) {
+    let [x, y] = bring_view_element_into_view(shell, buffers, id, [window_w, window_h]);
     let view = shell.get_view(0);
-    let rect = view.get_solver().get_node_rect(find_view_element(view, id));
-    let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2];
     assert_eq!(view.hit_test(x, y), id);
     shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw_at(shell, window_w, window_h);
     shell.apply_mouse_button(MouseButton::Left, true, Instant::now(), window_w, window_h);
     buffers.draw_at(shell, window_w, window_h);
     shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), window_w, window_h);
+}
+
+fn bring_view_element_into_view(
+    shell: &mut Shell,
+    buffers: &mut FrameBuffers,
+    id: u64,
+    [window_w, window_h]: [u32; 2],
+) -> [i32; 2] {
+    let find_center = |shell: &Shell| {
+        let view = shell.get_view(0);
+        let rect = view.get_solver().get_node_rect(find_view_element(view, id));
+        [rect.x + rect.w / 2, rect.y + rect.h / 2]
+    };
+    let [x, y] = find_center(shell);
+    let view = shell.get_view(0);
+    if view.hit_test(x, y) == id {
+        return [x, y];
+    }
+    let page = view.get_solver().get_node_rect(0);
+    let bar = view.find_root_bar(VERTICAL).expect("the page scrolls");
+    shell
+        .get_view_mut(0)
+        .scroll_by(bar, page.y + page.h / 2 - y);
+    buffers.draw_at(shell, window_w, window_h);
+    find_center(shell)
 }
 
 fn apply_key(shell: &mut Shell, code: KeyCode, is_pressed: bool) -> bool {

@@ -614,7 +614,7 @@ fn write_menu(ui: &mut Ui, section: u32) {
 }
 
 fn write_controls(ui: &mut Ui, app: &mut App) {
-    ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
+    ui.container(Style::new().row().center_cross().gap(8), |ui| {
         ui.button(PRIMARY, "Primary", Variant::Primary);
         ui.button(SECONDARY, "Secondary", Variant::Secondary);
         ui.button(GHOST, "Ghost", Variant::Ghost);

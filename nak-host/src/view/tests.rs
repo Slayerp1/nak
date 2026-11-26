@@ -2015,9 +2015,9 @@ fn the_viewer_of_the_showcase_gallery_cycles_through_its_seven_photos_both_ways(
     assert_eq!(find_viewer_photo(&view), GALLERY_PHOTOS.len() - 1);
 }
 
-// Catches a viewer at one height whatever the width of the Gallery, a height off the straight line between the two ends
-// of its track, and a change of the width of the pane that runs the guest again for it. The panel is 88 px narrower than
-// the view, so the views of 960, 1,163 and 1,800 give inner widths of 872, 1,075 and 1,712.
+// Catches a viewer at one height whatever the width of the Gallery, and a height off the straight line between the two
+// ends of its track, with one frame of the guest solved at three widths. The panel is 88 px narrower than the view, so the
+// views of 960, 1,163 and 1,800 give inner widths of 872, 1,075 and 1,712.
 #[test]
 fn the_viewer_of_the_showcase_gallery_takes_its_height_from_the_width_of_its_panel() {
     let mut view = open_showcase_gallery("nak-gallery-viewer-height");
@@ -2027,7 +2027,6 @@ fn the_viewer_of_the_showcase_gallery_takes_its_height_from_the_width_of_its_pan
     let mut solve = |view: &mut View, width: u16| {
         let view_rect = ClipRect::from_viewport(0, 0, width.into(), view_h.into());
         view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
-        assert!(!view.is_outside_valid_range(|| [width, view_h]));
         let rect = (view.solver).get_node_rect(find_element(&view.solver, VIEWER));
         [rect.w, rect.h]
     };

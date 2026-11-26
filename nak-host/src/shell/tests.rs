@@ -43,14 +43,16 @@ use crate::view::tests::{
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, calculate_hot_frame_instructions};
 use decode_threads::DecodeReply;
 use nak_abi::{
-    CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED,
-    FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW,
-    FRAME_OUTPUT_WANTS_CAPTURE, HID_KEY_A, HID_KEY_ARROW_UP, HID_KEY_ESCAPE, HID_KEY_SPACE,
-    HID_KEY_W, IMAGE_SLOT_NONE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, MOD_SHIFT,
-    POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY,
-    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, UiElement, WATCH_SHIFT,
-    WATCH_SIZE_AND_VISIBILITY, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
+    A11Y_DISABLED, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN,
+    EVENT_KEY_UP, EVENT_TEXT_COMMITTED, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
+    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, HID_KEY_A,
+    HID_KEY_ARROW_DOWN, HID_KEY_ARROW_LEFT, HID_KEY_ARROW_RIGHT, HID_KEY_ARROW_UP, HID_KEY_END,
+    HID_KEY_ESCAPE, HID_KEY_HOME, HID_KEY_PAGE_DOWN, HID_KEY_PAGE_UP, HID_KEY_SPACE, HID_KEY_W,
+    IMAGE_SLOT_NONE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
+    LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, MOD_SHIFT, POINTER_ACTION_DOWN,
+    POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, ROLE_BUTTON, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER,
+    UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
 };
 use nak_ui::{TAB_FONT_SIZE, Theme};
 use winit::event::MouseButton;
@@ -1161,15 +1163,33 @@ fn a_settings_button_writes_the_file_and_rebuilds_the_pages_of_every_tab() {
     shell.apply_shell_action(OPEN_SETTINGS, 1280, 800);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let scroll_by_page = find_settings_button(shell.get_view(0), SettingsAction::ScrollByPage);
+    let scroll_by_page = find_settings_button(
+        shell.get_view(0),
+        &shell.settings.values,
+        SettingsAction::ScrollByPage,
+    );
 
     press_view_element(&mut shell, scroll_by_page.unwrap());
     let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
     assert_eq!(written, "scrollbar_track=page\n");
     assert!(shell.settings.values.scroll.track_pages);
     let settings_page = shell.get_view(0);
-    assert!(find_settings_button(settings_page, SettingsAction::ScrollByPage).is_none());
-    assert!(find_settings_button(settings_page, SettingsAction::JumpToClickedSpot).is_some());
+    assert!(
+        find_settings_button(
+            settings_page,
+            &shell.settings.values,
+            SettingsAction::ScrollByPage,
+        )
+        .is_none()
+    );
+    assert!(
+        find_settings_button(
+            settings_page,
+            &shell.settings.values,
+            SettingsAction::JumpToClickedSpot,
+        )
+        .is_some()
+    );
     let home = shell.tabs[0].views[0].get_solver();
     assert!(
         (0..home.elements().len())
@@ -1304,7 +1324,12 @@ fn a_click_on_always_visible_moves_the_settings_view_below_its_bar_in_the_same_p
     let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
     assert_eq!(shell.calculate_view_rects()[0].min_y, pane.min_y);
     let settings_page = shell.get_view(0);
-    let always = find_settings_button(settings_page, SettingsAction::AlwaysShowAddressBar).unwrap();
+    let always = find_settings_button(
+        settings_page,
+        &shell.settings.values,
+        SettingsAction::AlwaysShowAddressBar,
+    )
+    .unwrap();
     let rect = (settings_page.get_solver()).get_node_rect(find_view_element(settings_page, always));
     shell
         .get_view_mut(0)
@@ -1830,8 +1855,14 @@ fn the_showcase_bar_takes_one_row_two_rows_or_a_menu_and_its_menu_closes_on_a_wi
     let two_rows_h = bar_h_at(&mut shell, &mut buffers, 800);
     find_showcase_section(shell.get_view(0), "Canvas");
     assert!(two_rows_h > one_row_h);
-    assert_eq!(bar_h_at(&mut shell, &mut buffers, SHOWCASE_BAR_ONE_ROW_W - 1), two_rows_h);
-    assert_eq!(bar_h_at(&mut shell, &mut buffers, SHOWCASE_BAR_ONE_ROW_W), one_row_h);
+    assert_eq!(
+        bar_h_at(&mut shell, &mut buffers, SHOWCASE_BAR_ONE_ROW_W - 1),
+        two_rows_h
+    );
+    assert_eq!(
+        bar_h_at(&mut shell, &mut buffers, SHOWCASE_BAR_ONE_ROW_W),
+        one_row_h
+    );
     bar_h_at(&mut shell, &mut buffers, 500);
     assert!(has_view_element(shell.get_view(0), SHOWCASE_MENU));
     let has_section = |shell: &Shell| {
@@ -4797,11 +4828,409 @@ fn enter_on_a_focused_control_of_the_settings_page_runs_its_action() {
     shell.render_opening_frame(1280, 800);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let always = find_settings_button(shell.get_view(0), SettingsAction::AlwaysShowAddressBar);
+    let always = find_settings_button(
+        shell.get_view(0),
+        &shell.settings.values,
+        SettingsAction::AlwaysShowAddressBar,
+    );
     shell.get_view_mut(0).show_keyboard_focus(always.unwrap());
     assert!(shell.press_keyboard_focus());
     let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
     assert_eq!(written, "address_bar=always\n");
+}
+
+// Catches a choice group on the settings page that drops keyboard focus when selected via arrows or Space, stops moving on
+// the next arrow, reacts to Alt or Ctrl arrows, leaves the newly focused choice off-screen after rescale, fails to exit
+// cleanly on Tab, or writes to settings.cfg when activating an already-selected choice.
+#[test]
+fn about_settings_radio_arrows_keep_focus_and_update_settings() {
+    let dir = TempDir::create("shell-settings-radio-arrows");
+    let mut shell = Shell::new(View::from_page(HostPage::Settings));
+    shell.set_settings(read_temp_settings(&dir, Settings::default()));
+    shell.render_opening_frame(1280, 500);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw_at(&mut shell, 1280, 500);
+    let auto_hide = id("settings_auto_hide_address_bar");
+    let always = id("settings_always_show_address_bar");
+    shell.get_view_mut(0).show_keyboard_focus(auto_hide);
+    // Activating the already-selected choice writes nothing to settings.cfg.
+    assert!(shell.press_keyboard_focus());
+    assert!(!dir.path.join("settings.cfg").exists());
+
+    // Alt+ArrowRight and Ctrl+ArrowRight do not move the radio or write settings.cfg.
+    for modifier in [ModifiersState::ALT, ModifiersState::CONTROL] {
+        shell.modifiers = modifier;
+        assert_eq!(
+            shell.apply_focused_control_key(
+                PhysicalKey::Code(KeyCode::ArrowRight),
+                &Key::Named(NamedKey::ArrowRight),
+                None,
+                false,
+            ),
+            None
+        );
+    }
+    shell.modifiers = ModifiersState::empty();
+    assert_eq!(shell.get_view(0).focused_id(), auto_hide);
+    assert!(!dir.path.join("settings.cfg").exists());
+
+    // ArrowRight moves focus to Always, writes settings.cfg, preserves focus across rebuild, and scrolls into the new rect.
+    assert_eq!(
+        shell.apply_focused_control_key(
+            PhysicalKey::Code(KeyCode::ArrowRight),
+            &Key::Named(NamedKey::ArrowRight),
+            None,
+            false,
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path.join("settings.cfg")).unwrap(),
+        "address_bar=always\n"
+    );
+    assert_eq!(shell.get_view(0).focused_id(), always);
+    assert_eq!(shell.get_view(0).input.focus_ring_id, always);
+    buffers.draw_at(&mut shell, 1280, 500);
+    let view_rect = shell.calculate_view_rects()[0];
+    let view = shell.get_view(0);
+    let always_rect = view
+        .get_solver()
+        .get_node_rect(find_view_element(view, always));
+    assert!(always_rect.y >= view_rect.min_y && always_rect.y + always_rect.h <= view_rect.max_y);
+
+    // Shift+ArrowLeft moves back to Auto-hide (Shift stays allowed like scroll) and keeps focus on it.
+    shell.modifiers = ModifiersState::SHIFT;
+    assert_eq!(
+        shell.apply_focused_control_key(
+            PhysicalKey::Code(KeyCode::ArrowLeft),
+            &Key::Named(NamedKey::ArrowLeft),
+            None,
+            true,
+        ),
+        Some(true)
+    );
+    shell.modifiers = ModifiersState::empty();
+    assert_eq!(
+        fs::read_to_string(dir.path.join("settings.cfg")).unwrap(),
+        "address_bar=auto_hide\n"
+    );
+    assert_eq!(shell.get_view(0).focused_id(), auto_hide);
+    assert_eq!(shell.get_view(0).input.focus_ring_id, auto_hide);
+
+    // Tab leaves the radio group for the next control (does not land on Always or wrap to the top of the page).
+    assert!(shell.move_keyboard_focus(false));
+    let after_group = shell.get_view(0).focused_id();
+    assert_ne!(after_group, 0);
+    assert_ne!(after_group, auto_hide);
+    assert_ne!(after_group, always);
+    assert_ne!(
+        after_group,
+        shell
+            .get_view(0)
+            .get_solver()
+            .find_next_focus(0, false)
+            .unwrap()
+    );
+}
+
+// Catches radio group arrow keys that scroll a scrollable page, leak to the guest as key events, fail to deliver
+// clicked_id, fail to exit cleanly when Tab follows an arrow before the next frame, or scroll on a single-radio group.
+#[test]
+fn radio_group_arrows_move_focus_and_click_without_scrolling_the_page() {
+    let files = GuestFiles::write("shell_radio_group", 1);
+    let mut buffers = FrameBuffers::new();
+    let elem = |id, parent_idx, role, a11y_flags, height| UiElement {
+        id,
+        parent_idx,
+        role,
+        a11y_flags,
+        width: 120,
+        height,
+        ..Default::default()
+    };
+    let elements = [
+        UiElement {
+            parent_idx: u32::MAX,
+            layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y,
+            width: 800,
+            height: 600,
+            ..Default::default()
+        },
+        elem(10, 0, ROLE_RADIO_GROUP, 0, 120),
+        UiElement {
+            parent_idx: 1,
+            layout_flags: CONTAINER_ROW,
+            width: 600,
+            height: 40,
+            ..Default::default()
+        },
+        elem(11, 2, ROLE_RADIO, A11Y_TOGGLED, 30),
+        elem(0, 2, 0, 0, 10),
+        elem(12, 2, ROLE_RADIO, 0, 30),
+        elem(13, 2, ROLE_RADIO, A11Y_DISABLED, 30),
+        elem(14, 1, ROLE_RADIO, 0, 30),
+        elem(20, 0, ROLE_RADIO_GROUP, 0, 40),
+        elem(21, 8, ROLE_RADIO, A11Y_TOGGLED, 30),
+        elem(25, 0, ROLE_RADIO_GROUP, 0, 40),
+        elem(26, 10, ROLE_RADIO, 0, 30),
+        elem(30, 0, ROLE_BUTTON, 0, 30),
+        elem(0, 0, 0, 0, 2000),
+    ];
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    assert!(shell.get_view(0).calculate_root_max_scroll() > 0);
+
+    let press_page_key = |shell: &mut Shell, code: KeyCode, key: NamedKey, repeat: bool| {
+        let logical = Key::Named(key);
+        if key == NamedKey::Tab {
+            return shell.move_keyboard_focus(shell.modifiers.shift_key());
+        }
+        if let Some(handled) =
+            shell.apply_focused_control_key(PhysicalKey::Code(code), &logical, None, repeat)
+        {
+            return handled;
+        }
+        if shell.apply_scroll_key(&logical, Instant::now()) {
+            return true;
+        }
+        let index = shell.get_tab().active_view;
+        shell.send_key_press(index, PhysicalKey::Code(code), &logical, None, repeat)
+    };
+
+    // Tab enters the first group on radio 11, then stops once on groups 21 and 26, then button 30.
+    assert!(press_page_key(
+        &mut shell,
+        KeyCode::Tab,
+        NamedKey::Tab,
+        false
+    ));
+    assert_eq!(shell.get_view(0).focused_id(), 11);
+    assert!(press_page_key(
+        &mut shell,
+        KeyCode::Tab,
+        NamedKey::Tab,
+        false
+    ));
+    assert_eq!(shell.get_view(0).focused_id(), 21);
+    assert!(press_page_key(
+        &mut shell,
+        KeyCode::Tab,
+        NamedKey::Tab,
+        false
+    ));
+    assert_eq!(shell.get_view(0).focused_id(), 26);
+    assert!(press_page_key(
+        &mut shell,
+        KeyCode::Tab,
+        NamedKey::Tab,
+        false
+    ));
+    assert_eq!(shell.get_view(0).focused_id(), 30);
+
+    // Back to radio 11, ArrowDown moves to 12, queues clicked_id 12, does not scroll, and does not send a key event.
+    shell.get_view_mut(0).show_keyboard_focus(11);
+    assert!(press_page_key(
+        &mut shell,
+        KeyCode::ArrowDown,
+        NamedKey::ArrowDown,
+        false,
+    ));
+    assert_eq!(shell.get_view(0).focused_id(), 12);
+    assert_eq!(shell.get_view(0).input.pending_click, Some(12));
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+    assert!(!shell.get_view(0).input.queue.has_waking_events());
+    // Immediate Tab before the next frame exits the group to 21 without jumping back to 11.
+    assert!(press_page_key(
+        &mut shell,
+        KeyCode::Tab,
+        NamedKey::Tab,
+        false
+    ));
+    assert_eq!(shell.get_view(0).focused_id(), 21);
+
+    // ArrowDown on toggled single-radio group 21 consumes the key without scrolling, clicking, or queueing a key event.
+    shell.get_view_mut(0).input.pending_click = None;
+    assert!(press_page_key(
+        &mut shell,
+        KeyCode::ArrowDown,
+        NamedKey::ArrowDown,
+        false,
+    ));
+    assert_eq!(shell.get_view(0).focused_id(), 21);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+    assert_eq!(shell.get_view(0).input.pending_click, None);
+    assert!(!shell.get_view(0).input.queue.has_waking_events());
+
+    // ArrowDown on untoggled single-radio group 26 consumes the key without scrolling and queues clicked_id 26.
+    shell.get_view_mut(0).show_keyboard_focus(26);
+    assert!(press_page_key(
+        &mut shell,
+        KeyCode::ArrowDown,
+        NamedKey::ArrowDown,
+        false,
+    ));
+    assert_eq!(shell.get_view(0).focused_id(), 26);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+    assert_eq!(shell.get_view(0).input.pending_click, Some(26));
+    assert!(!shell.get_view(0).input.queue.has_waking_events());
+
+    // Arrow wrap with repeat=true steps 12 to 14 and wraps 14 back to 11, delivering clicked_id on draw.
+    shell.get_view_mut(0).show_keyboard_focus(12);
+    assert!(press_page_key(
+        &mut shell,
+        KeyCode::ArrowRight,
+        NamedKey::ArrowRight,
+        true,
+    ));
+    assert_eq!(shell.get_view(0).focused_id(), 14);
+    buffers.draw(&mut shell);
+    assert_eq!(read_frame_clicked_id(&shell), 14);
+    assert!(press_page_key(
+        &mut shell,
+        KeyCode::ArrowRight,
+        NamedKey::ArrowRight,
+        true,
+    ));
+    assert_eq!(shell.get_view(0).focused_id(), 11);
+    buffers.draw(&mut shell);
+    assert_eq!(read_frame_clicked_id(&shell), 11);
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+}
+
+// Catches a focused ROLE_SLIDER whose ARIA keys (arrows, Home, End, PageUp, PageDown, including repeats) get swallowed
+// by page scroll on either axis and fail to reach the guest with focused_id set.
+#[test]
+fn slider_keys_reach_the_guest_ahead_of_page_scroll() {
+    let files = GuestFiles::write("shell_slider_keys", 1);
+    let mut buffers = FrameBuffers::new();
+    let slider_id = 42;
+    let elements = [
+        UiElement {
+            parent_idx: u32::MAX,
+            layout_flags: CONTAINER_COL | LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y,
+            width: 800,
+            height: 600,
+            ..Default::default()
+        },
+        UiElement {
+            parent_idx: 0,
+            width: 2400,
+            height: 400,
+            ..Default::default()
+        },
+        UiElement {
+            parent_idx: 0,
+            layout_flags: CONTAINER_ROW,
+            width: 2400,
+            height: 40,
+            ..Default::default()
+        },
+        UiElement {
+            parent_idx: 2,
+            width: 400,
+            height: 24,
+            ..Default::default()
+        },
+        UiElement {
+            id: slider_id,
+            parent_idx: 2,
+            role: ROLE_SLIDER,
+            width: 240,
+            height: 24,
+            ..Default::default()
+        },
+        UiElement {
+            parent_idx: 0,
+            width: 2400,
+            height: 2000,
+            ..Default::default()
+        },
+    ];
+    let mut shell = open_list_page(&files, &elements, &mut buffers);
+    let root_x = shell.get_view(0).find_root_bar(HORIZONTAL).unwrap();
+    let root_y = shell.get_view(0).find_root_bar(VERTICAL).unwrap();
+    assert!(shell.get_view(0).calculate_max_scroll(root_x) > 300);
+    assert!(shell.get_view(0).calculate_max_scroll(root_y) > 300);
+    shell.get_view_mut(0).input.scrolls.scroll_to(root_x, 300);
+    shell.get_view_mut(0).input.scrolls.scroll_to(root_y, 300);
+    buffers.draw(&mut shell);
+    shell.get_view_mut(0).show_keyboard_focus(slider_id);
+    let start_scroll = shell.get_view(0).input.scrolls.find_offset(0);
+    assert!(start_scroll[HORIZONTAL] > 0 && start_scroll[VERTICAL] > 0);
+
+    let keys = [
+        (
+            KeyCode::ArrowLeft,
+            NamedKey::ArrowLeft,
+            false,
+            HID_KEY_ARROW_LEFT,
+        ),
+        (
+            KeyCode::ArrowRight,
+            NamedKey::ArrowRight,
+            false,
+            HID_KEY_ARROW_RIGHT,
+        ),
+        (
+            KeyCode::ArrowRight,
+            NamedKey::ArrowRight,
+            true,
+            HID_KEY_ARROW_RIGHT,
+        ),
+        (KeyCode::ArrowUp, NamedKey::ArrowUp, false, HID_KEY_ARROW_UP),
+        (
+            KeyCode::ArrowDown,
+            NamedKey::ArrowDown,
+            false,
+            HID_KEY_ARROW_DOWN,
+        ),
+        (KeyCode::Home, NamedKey::Home, false, HID_KEY_HOME),
+        (KeyCode::End, NamedKey::End, false, HID_KEY_END),
+        (KeyCode::PageUp, NamedKey::PageUp, false, HID_KEY_PAGE_UP),
+        (
+            KeyCode::PageDown,
+            NamedKey::PageDown,
+            false,
+            HID_KEY_PAGE_DOWN,
+        ),
+    ];
+    for (code, named, repeat, _) in keys {
+        let logical = Key::Named(named);
+        assert_eq!(
+            shell.apply_focused_control_key(PhysicalKey::Code(code), &logical, None, repeat),
+            Some(true)
+        );
+    }
+    assert_eq!(shell.get_view(0).input.scrolls.find_offset(0), start_scroll);
+    // Ctrl and Alt arrows are not intercepted by apply_focused_control_key.
+    for modifier in [ModifiersState::CONTROL, ModifiersState::ALT] {
+        shell.modifiers = modifier;
+        assert_eq!(
+            shell.apply_focused_control_key(
+                PhysicalKey::Code(KeyCode::ArrowRight),
+                &Key::Named(NamedKey::ArrowRight),
+                None,
+                false,
+            ),
+            None
+        );
+    }
+    shell.modifiers = ModifiersState::empty();
+    buffers.draw(&mut shell);
+    let context = shell.get_view(0).read_guest_frame_context();
+    assert_eq!(context.focused_id, slider_id);
+    let received: Vec<(u16, bool)> = shell
+        .get_view(0)
+        .read_guest_events()
+        .iter()
+        .filter(|sent| sent.event.kind == EVENT_KEY_DOWN)
+        .filter_map(|sent| sent.event.key())
+        .map(|key| (key.scancode, key.repeat != 0))
+        .collect();
+    let expected: Vec<(u16, bool)> = keys
+        .iter()
+        .map(|&(_, _, repeat, scancode)| (u16::from(scancode), repeat))
+        .collect();
+    assert_eq!(received, expected);
 }
 
 // Catches a press held in a pane that a close or a tab switch takes away, which a later move or release sends to a View
@@ -6536,7 +6965,12 @@ fn a_press_in_about_licenses_and_a_toggle_in_about_settings_keep_the_scroll() {
     shell.render_opening_frame(1280, 600);
     buffers.draw_at(&mut shell, 1280, 600);
     let view = shell.get_view(0);
-    let toggle = find_settings_button(view, SettingsAction::ToggleWheelZoom).unwrap();
+    let toggle = find_settings_button(
+        view,
+        &shell.settings.values,
+        SettingsAction::ToggleWheelZoom,
+    )
+    .unwrap();
     let rect = view
         .get_solver()
         .get_node_rect(find_view_element(view, toggle));
@@ -6561,7 +6995,11 @@ fn a_click_on_a_setting_in_the_middle_of_a_glide_keeps_the_page_where_the_glide_
     shell.render_opening_frame(1280, 600);
     buffers.draw_at(&mut shell, 1280, 600);
     shell.settings.values.scroll = SMOOTH_SCROLL;
-    let toggle = find_settings_button(shell.get_view(0), SettingsAction::ToggleWheelZoom);
+    let toggle = find_settings_button(
+        shell.get_view(0),
+        &shell.settings.values,
+        SettingsAction::ToggleWheelZoom,
+    );
     let toggle = toggle.unwrap();
     let mut at = Instant::now();
     shell.record_pointer(PhysicalPosition::new(640.0, 300.0));
@@ -6572,9 +7010,8 @@ fn a_click_on_a_setting_in_the_middle_of_a_glide_keeps_the_page_where_the_glide_
     let gliding = shell.get_view(0).read_root_scroll();
     assert!(gliding > 0 && destination > gliding);
     shell.get_view_mut(0).input.pressed_id = 0;
-    shell
-        .settings
-        .apply_action(find_settings_action(toggle).unwrap());
+    let action = find_settings_action(toggle, &shell.settings.values).unwrap();
+    shell.settings.apply_action(action);
     shell.rebuild_from_settings();
     shell.step_scroll_glides(at + GLIDE_FRAME);
     assert!(shell.get_view(0).read_root_scroll() >= gliding);
@@ -7950,10 +8387,10 @@ fn read_progress_permille(view: &View) -> u16 {
         .width
 }
 
-fn find_settings_button(view: &View, action: SettingsAction) -> Option<u64> {
+fn find_settings_button(view: &View, values: &Settings, action: SettingsAction) -> Option<u64> {
     (view.get_solver().elements().iter())
         .map(|element| element.id)
-        .find(|&id| find_settings_action(id) == Some(action))
+        .find(|&id| find_settings_action(id, values) == Some(action))
 }
 
 // The thumb a View drew inside `rect`, found by its colors at rest and in the hover

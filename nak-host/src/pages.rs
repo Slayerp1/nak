@@ -7,9 +7,9 @@ use crate::os::associations::Registration;
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::scale::ZOOM_STEPS;
 use crate::scroll::WheelStep;
-use crate::settings::{CloseLastView, SettingsAction, SettingsState};
+use crate::settings::{CloseLastView, Settings, SettingsAction, SettingsState};
 use nak_abi::{DISABLED_ID, ICON_MINUS, ICON_PLUS, RELEASE_DATE};
-use nak_ui::{Ext, Style, Tone, Ui, Variant, child_id, icon_text, id, item_id, item_index};
+use nak_ui::{Ext, Style, Tone, Ui, Variant, icon_text, id, item_id, item_index};
 
 pub const ABOUT_SCHEME: &str = "about:";
 const HOME_ADDRESS: &str = "about:home";
@@ -75,7 +75,6 @@ const OPEN_LATEST_CRASH_REPORT: u64 = id("settings_open_latest_crash_report");
 const OPEN_CRASH_REPORTS: u64 = id("settings_open_crash_reports");
 const OPEN_DATA_DIR: u64 = id("settings_open_data_dir");
 const RESET_TO_DEFAULTS: u64 = id("settings_reset_to_defaults");
-const SELECTED_OPTION: u64 = id("settings_selected_option");
 const SETTING_ROW: Style<Ext> = Style::new()
     .row()
     .center_cross()
@@ -199,7 +198,7 @@ pub fn build_status_page(ui: &mut Ui<&mut LayoutSolver>, address: &str, status: 
     });
 }
 
-pub fn find_settings_action(id: u64) -> Option<SettingsAction> {
+pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction> {
     let action = match id {
         SMOOTH_SCROLL_TOGGLE => SettingsAction::ToggleSmoothScroll,
         DECREASE_WHEEL_LINES => SettingsAction::DecreaseWheelLines,
@@ -228,7 +227,23 @@ pub fn find_settings_action(id: u64) -> Option<SettingsAction> {
             }
         }
     };
-    Some(action)
+    let is_already_selected = match action {
+        SettingsAction::JumpToClickedSpot => !values.scroll.track_pages,
+        SettingsAction::ScrollByPage => values.scroll.track_pages,
+        SettingsAction::ShowHomeOnLastTab => values.close_last_view == CloseLastView::HomeOnLastTab,
+        SettingsAction::ShowHomeOnEveryTab => {
+            values.close_last_view == CloseLastView::HomeOnEveryTab
+        }
+        SettingsAction::NeverShowHome => values.close_last_view == CloseLastView::Close,
+        SettingsAction::AutoHideAddressBar => !values.always_shows_address_bar,
+        SettingsAction::AlwaysShowAddressBar => values.always_shows_address_bar,
+        SettingsAction::FetchSymbolsOnFault => !values.fetches_symbols_on_load,
+        SettingsAction::FetchSymbolsOnLoad => values.fetches_symbols_on_load,
+        SettingsAction::SetDefaultZoom(zoom_pct) => zoom_pct == values.default_zoom_pct,
+        SettingsAction::SetUiZoom(zoom_pct) => zoom_pct == values.ui_zoom_pct,
+        _ => false,
+    };
+    (!is_already_selected).then_some(action)
 }
 
 struct ShortcutGroup {
@@ -675,31 +690,21 @@ fn write_separator(ui: &mut Ui<&mut LayoutSolver>) {
 }
 
 fn write_choices(ui: &mut Ui<&mut LayoutSolver>, choices: &[Choice]) {
-    let group = ui.style_choice_group();
+    let group = ui.style_choice_group().row_or_col();
     ui.container(group, |ui| {
         for choice in choices {
-            let id = if choice.is_selected {
-                child_id(choice.id, SELECTED_OPTION)
-            } else {
-                choice.id
-            };
-            let style = ui.style_choice(id, choice.is_selected);
+            let style = ui.style_choice(choice.id, choice.is_selected);
             ui.text(style.expand_w(), choice.label);
         }
     });
 }
 
 fn write_zoom_steps(ui: &mut Ui<&mut LayoutSolver>, id_name: &str, current: u16) {
-    let group = ui.style_choice_group().row().wrap();
+    let group = ui.style_choice_group();
     ui.container(group, |ui| {
         for zoom_pct in ZOOM_STEPS {
             let is_selected = zoom_pct == current;
             let id = item_id(id_name, zoom_pct.into());
-            let id = if is_selected {
-                child_id(id, SELECTED_OPTION)
-            } else {
-                id
-            };
             ui.choice(id, format_args!("{zoom_pct}%"), is_selected);
         }
     });
@@ -856,7 +861,7 @@ mod tests {
             let mut ui = solver.begin_host_frame(0);
             HostPage::Settings.build(&mut ui, settings);
             (solver.elements().iter())
-                .filter_map(|element| find_settings_action(element.id))
+                .filter_map(|element| find_settings_action(element.id, &settings.values))
                 .collect()
         };
         let smooth = IS_SMOOTH_SCROLL_SETTABLE.then_some(SettingsAction::ToggleSmoothScroll);
@@ -1223,7 +1228,7 @@ mod tests {
             let rect = solver.get_node_rect(index);
             let pressed = solver.hit_test(rect.x + rect.w / 2, rect.y + rect.h / 2);
             assert_eq!(pressed, DISABLED_ID, "element {index}");
-            assert!(find_settings_action(pressed).is_none());
+            assert!(find_settings_action(pressed, &Settings::default()).is_none());
         }
     }
 }

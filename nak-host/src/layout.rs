@@ -9,7 +9,7 @@ use core::hint::cold_path;
 use core::iter;
 use core::mem;
 use core::ops::{ControlFlow, Range};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::encoded_images::{EncodedId, EncodedImages, EncodedPicture, MAX_ENCODED_BYTES};
 use crate::sandbox::{AppendError, ElementCheck, ElementVisitor, ElementsRead, GuestArena};
@@ -21,8 +21,8 @@ use crate::scroll::{HORIZONTAL, SCROLL_BITS, ScrollStates, Scrollbar, VERTICAL};
 pub use anchor::Anchor;
 use bytemuck::{Pod, Zeroable};
 use nak_abi::{
-    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
-    ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE,
+    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_TOGGLED, ALIGN_BASELINE, ALIGN_CENTER,
+    ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE,
     ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
     CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
     CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
@@ -46,9 +46,10 @@ use nak_abi::{
     MAX_IMAGE_DEST, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_VIRTUAL_PX,
     PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
     PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW, ROLE_BUTTON,
-    ROLE_CHECKBOX, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
-    WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WatchEntry, count_ext_record_words,
-    count_ext_words_before, is_forbidden_metadata_char, is_in_valid_range, max_watch_entries,
+    ROLE_CHECKBOX, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
+    ROLE_TEXT_INPUT, UiElement, WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT,
+    WatchEntry, count_ext_record_words, count_ext_words_before, is_forbidden_metadata_char,
+    is_in_valid_range, max_watch_entries,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
 use scroll::OpenScroll;
@@ -141,13 +142,15 @@ const CARET_WIDTH_PX: u32 = 1;
 const FOCUS_RING_COLOR: u32 = Theme::MOCHA.primary;
 const FOCUS_RING_WIDTH: u32 = 2;
 const FOCUS_RING_GAP_PX: u32 = 2;
-const FOCUSABLE_ROLES: [u8; 6] = [
+const FOCUSABLE_ROLES: [u8; 8] = [
     ROLE_BUTTON,
     ROLE_LINK,
     ROLE_TEXT_INPUT,
     ROLE_CHECKBOX,
     ROLE_SWITCH,
     ROLE_TAB,
+    ROLE_RADIO,
+    ROLE_SLIDER,
 ];
 const PREEDIT_UNDERLINE_PX: u32 = 1;
 // The shadow of a picture is black at the alpha of the shadow the shader draws around a box, 0.4
@@ -1466,15 +1469,44 @@ impl LayoutSolver {
     }
 
     /// The element `Tab` or `Shift+Tab` moves the focus to from `focused_id`, inside the focus scope and with one stop
-    /// for each id, the first or the last one when `focused_id` is 0 or outside the scope, and `None` when the scope
-    /// has none.
+    /// for each id, one stop per `ROLE_RADIO_GROUP`, the first or the last one when `focused_id` is 0 or outside the
+    /// scope, and `None` when the scope does not contain any.
     pub fn find_next_focus(&self, focused_id: u64, is_backward: bool) -> Option<u64> {
-        let elements = self.frame.elements();
-        let mut seen = HashSet::new();
-        let stops: Vec<u64> = elements[self.find_focus_scope()]
-            .iter()
-            .filter(|elem| is_focusable(elem) && seen.insert(elem.id))
-            .map(|elem| elem.id)
+        let focusables = self.collect_focusables();
+        let mut group_stops: HashMap<usize, (u8, u64)> = HashMap::new();
+        for stop in &focusables {
+            let Some(group) = stop.radio_group else {
+                continue;
+            };
+            let priority = if focused_id != 0 && stop.id == focused_id {
+                3
+            } else if stop.is_toggled {
+                2
+            } else {
+                1
+            };
+            match group_stops.get_mut(&group) {
+                None => {
+                    group_stops.insert(group, (priority, stop.id));
+                }
+                Some(entry)
+                    if priority > entry.0 || (priority == 1 && entry.0 == 1 && is_backward) =>
+                {
+                    *entry = (priority, stop.id);
+                }
+                Some(_) => {}
+            }
+        }
+        let stops: Vec<u64> = focusables
+            .into_iter()
+            .filter(|stop| {
+                stop.radio_group.is_none_or(|group| {
+                    group_stops
+                        .get(&group)
+                        .is_some_and(|&(_, stop_id)| stop_id == stop.id)
+                })
+            })
+            .map(|stop| stop.id)
             .collect();
         let count = stops.len();
         let position = stops.iter().position(|&id| id == focused_id);
@@ -1494,6 +1526,58 @@ impl LayoutSolver {
         (self.frame.elements()[scope].iter())
             .position(|elem| elem.id == id && is_focusable(elem))
             .map(|position| start + position)
+    }
+
+    /// The role of the first focusable element `id` inside the focus scope.
+    pub fn find_focusable_role(&self, id: u64) -> Option<u8> {
+        self.find_focusable_index(id)
+            .map(|index| self.frame.elements()[index].role)
+    }
+
+    /// The next or previous focusable `ROLE_RADIO` inside the same `ROLE_RADIO_GROUP` as `focused_id`, with whether it
+    /// already carries `A11Y_TOGGLED`, wrapping at both ends, or `None` when `focused_id` is not a focusable radio
+    /// inside a radio group in the focus scope.
+    pub fn find_radio_group_step(&self, focused_id: u64, is_backward: bool) -> Option<(u64, bool)> {
+        let focusables = self.collect_focusables();
+        let group = focusables
+            .iter()
+            .find(|stop| stop.id == focused_id)?
+            .radio_group?;
+        let radios: Vec<(u64, bool)> = focusables
+            .into_iter()
+            .filter(|stop| stop.radio_group == Some(group))
+            .map(|stop| (stop.id, stop.is_toggled))
+            .collect();
+        let position = radios.iter().position(|&(id, _)| id == focused_id)?;
+        let count = radios.len();
+        let next = if is_backward {
+            (position + count - 1) % count
+        } else {
+            (position + 1) % count
+        };
+        radios.get(next).copied()
+    }
+
+    fn collect_focusables(&self) -> Vec<FocusableStop> {
+        let elements = self.frame.elements();
+        let scope = self.find_focus_scope();
+        let mut seen = HashSet::new();
+        let mut stops = Vec::new();
+        for index in scope.clone() {
+            let elem = &elements[index];
+            if !is_focusable(elem) || !seen.insert(elem.id) {
+                continue;
+            }
+            let radio_group = is_radio(elem).then(|| {
+                find_nearest_ancestor_role(elements, scope.start, index, ROLE_RADIO_GROUP)
+            });
+            stops.push(FocusableStop {
+                id: elem.id,
+                radio_group: radio_group.flatten(),
+                is_toggled: (elem.a11y_flags & A11Y_TOGGLED) != 0,
+            });
+        }
+        stops
     }
 
     /// The focus ring around the element `index` of the last solve, outside its box with a gap and following its corners, or
@@ -6118,12 +6202,41 @@ const fn is_fit_content_box(flags: u32) -> bool {
     (flags & LAYOUT_SCROLL_X) != 0 && container_mode(flags) != CONTAINER_ROW
 }
 
+struct FocusableStop {
+    id: u64,
+    radio_group: Option<usize>,
+    is_toggled: bool,
+}
+
 // A text input takes the focus with any role, as a press on it gives it the focus
 fn is_focusable(elem: &UiElement) -> bool {
     elem.id != 0
         && elem.id != DISABLED_ID
         && (elem.a11y_flags & A11Y_DISABLED) == 0
         && (FOCUSABLE_ROLES.contains(&elem.role) || is_text_input(elem.layout_flags))
+}
+
+fn is_radio(elem: &UiElement) -> bool {
+    elem.role == ROLE_RADIO && !is_text_input(elem.layout_flags)
+}
+
+fn find_nearest_ancestor_role(
+    elements: &[UiElement],
+    scope_start: usize,
+    mut index: usize,
+    role: u8,
+) -> Option<usize> {
+    while index > scope_start {
+        let parent = elements[index].parent_idx as usize;
+        if parent >= index || parent < scope_start {
+            return None;
+        }
+        if elements[parent].role == role {
+            return Some(parent);
+        }
+        index = parent;
+    }
+    None
 }
 
 #[inline(always)]

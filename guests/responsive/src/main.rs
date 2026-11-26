@@ -203,7 +203,8 @@ fn write_sidebar(ui: &mut Ui, app: &App) {
         .expand_h()
         .pad(16)
         .gap(8)
-        .border_right(theme.border, 1);
+        .border_right(theme.border, 1)
+        .radio_group();
     ui.container(sidebar, |ui| {
         for (index, label) in SECTIONS.iter().enumerate() {
             let index = index as u32;

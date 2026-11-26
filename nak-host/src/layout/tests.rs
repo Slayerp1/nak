@@ -19,12 +19,13 @@ use crate::scroll::{HORIZONTAL, SCROLLBAR_BAND_PX, THUMB_HOT_FILL, THUMB_REST_FI
 use crate::settings::SettingsState;
 use crate::view::image_decodes::ImageDecodes;
 use nak_abi::{
-    A11Y_DISABLED, A11Y_MODAL, BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP, CONTAINER_COL,
+    A11Y_DISABLED, A11Y_MODAL, A11Y_TOGGLED, BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP, CONTAINER_COL,
     CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, EXT_IMAGE_BLOCK_WORDS,
     EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOLD,
     ICON_PLUS, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON, ROLE_CHECKBOX,
-    ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_SWITCH, ROLE_TAB, SectionLayout,
-    TEXT_INPUT_HEADER_SIZE, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY, max_watch_entries,
+    ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH,
+    ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
+    max_watch_entries,
 };
 use nak_ui::{
     BUTTON_HEIGHT, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint,
@@ -1730,6 +1731,136 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
     );
     let outside = ClipRect::from_viewport(0, 600, 800, 600);
     assert_eq!(solver.build_focus_ring(4, outside), None);
+}
+
+// Catches a radio group that gets more than one Tab stop, drops a focused-but-not-yet-toggled radio back to the start of
+// the page on Tab, hides non-radio focusables inside a group or standalone radios outside one, leaks across nested groups
+// or modals, or fails to wrap arrow stepping across nested rows and disabled radios.
+#[test]
+fn radio_groups_use_roving_tab_and_wrap_arrow_steps() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let element = |id, parent_idx, role, a11y_flags| UiElement {
+        id,
+        parent_idx,
+        role,
+        a11y_flags,
+        width: 40,
+        height: 20,
+        ..Default::default()
+    };
+    let walk = |solver: &LayoutSolver, is_backward: bool, count: usize| {
+        let mut stops = Vec::new();
+        let mut focused = 0;
+        for _ in 0..count {
+            focused = solver.find_next_focus(focused, is_backward).unwrap();
+            stops.push(focused);
+        }
+        stops
+    };
+
+    // 0 root, 1 button 10, 2 radio group (not focusable even with id 20)
+    //   3 row wrapper -> 4 radio 21, 5 radio 22 (toggled), 6 link 23 (stays a Tab stop),
+    //   7 radio 24 (disabled), 8 radio DISABLED_ID, 9 radio 25
+    // 10 unselected radio group (id 30) -> 11 radio 31, 12 radio 32
+    // 13 standalone radio 40 (outside any group), 14 slider 50
+    let page = [
+        UiElement {
+            height: 600,
+            ..element(1, u32::MAX, 0, 0)
+        },
+        element(10, 0, ROLE_BUTTON, 0),
+        element(20, 0, ROLE_RADIO_GROUP, 0),
+        element(0, 2, 0, 0),
+        element(21, 3, ROLE_RADIO, 0),
+        element(22, 3, ROLE_RADIO, A11Y_TOGGLED),
+        element(23, 3, ROLE_LINK, 0),
+        element(24, 3, ROLE_RADIO, A11Y_DISABLED),
+        element(DISABLED_ID, 3, ROLE_RADIO, 0),
+        element(25, 2, ROLE_RADIO, 0),
+        element(30, 0, ROLE_RADIO_GROUP, 0),
+        element(31, 10, ROLE_RADIO, 0),
+        element(32, 10, ROLE_RADIO, 0),
+        element(40, 0, ROLE_RADIO, 0),
+        element(50, 0, ROLE_SLIDER, 0),
+    ];
+    arena.capture(&mut solver, &page, 0).unwrap();
+    assert_eq!(solver.find_focusable_role(20), None);
+    assert_eq!(solver.find_focusable_role(22), Some(ROLE_RADIO));
+    assert_eq!(solver.find_focusable_role(50), Some(ROLE_SLIDER));
+    // Forward Tab enters unselected group 10 at its first radio (31), and Shift+Tab enters at its last radio (32).
+    assert_eq!(walk(&solver, false, 6), [10, 22, 23, 31, 40, 50]);
+    assert_eq!(walk(&solver, true, 6), [50, 40, 32, 23, 22, 10]);
+    // Focusing an unselected radio (e.g. arrow key before guest updates A11Y_TOGGLED) keeps it as the group stop so
+    // Tab advances in tree order without wrapping to the first stop.
+    assert_eq!(solver.find_next_focus(25, false), Some(31));
+    assert_eq!(solver.find_next_focus(25, true), Some(23));
+    assert_eq!(solver.find_next_focus(21, false), Some(23));
+    assert_eq!(solver.find_next_focus(32, false), Some(40));
+
+    // Arrow stepping wraps across nested rows, skips disabled radios and non-radio controls.
+    assert_eq!(solver.find_radio_group_step(21, false), Some((22, true)));
+    assert_eq!(solver.find_radio_group_step(22, false), Some((25, false)));
+    assert_eq!(solver.find_radio_group_step(25, false), Some((21, false)));
+    assert_eq!(solver.find_radio_group_step(21, true), Some((25, false)));
+    assert_eq!(solver.find_radio_group_step(25, true), Some((22, true)));
+    assert_eq!(solver.find_radio_group_step(40, false), None);
+    assert_eq!(solver.find_radio_group_step(50, false), None);
+
+    // Nested radio groups, single-radio groups, and modal boundaries stay isolated.
+    let nested = [
+        element(1, u32::MAX, 0, 0),
+        element(100, 0, ROLE_RADIO_GROUP, 0),
+        element(101, 1, ROLE_RADIO, A11Y_TOGGLED),
+        element(200, 1, ROLE_RADIO_GROUP, 0),
+        element(201, 3, ROLE_RADIO, 0),
+        element(202, 3, ROLE_RADIO, A11Y_TOGGLED),
+        element(102, 1, ROLE_RADIO, 0),
+        element(300, 0, ROLE_RADIO_GROUP, 0),
+        element(301, 7, ROLE_RADIO, 0),
+    ];
+    arena.capture(&mut solver, &nested, 0).unwrap();
+    assert_eq!(walk(&solver, false, 3), [101, 202, 301]);
+    assert_eq!(solver.find_radio_group_step(101, false), Some((102, false)));
+    assert_eq!(solver.find_radio_group_step(102, false), Some((101, true)));
+    assert_eq!(solver.find_radio_group_step(202, false), Some((201, false)));
+    assert_eq!(solver.find_radio_group_step(301, false), Some((301, false)));
+    assert_eq!(solver.find_radio_group_step(301, true), Some((301, false)));
+
+    // A modal inside a radio group does not inherit the outer radio group across the modal boundary.
+    let modal_inside_group = [
+        element(1, u32::MAX, 0, 0),
+        element(100, 0, ROLE_RADIO_GROUP, 0),
+        element(101, 1, ROLE_RADIO, A11Y_TOGGLED),
+        element(200, 1, ROLE_DIALOG, A11Y_MODAL),
+        element(201, 3, ROLE_RADIO, 0),
+        element(202, 3, ROLE_RADIO, 0),
+    ];
+    arena.capture(&mut solver, &modal_inside_group, 0).unwrap();
+    assert_eq!(walk(&solver, false, 2), [201, 202]);
+    assert_eq!(solver.find_radio_group_step(201, false), None);
+
+    // A duplicate id inside a radio group loses to the earlier focusable, and a text input with ROLE_RADIO stays a text
+    // input stop outside radio stepping.
+    let mut text_radio = element(403, 2, ROLE_RADIO, 0);
+    text_radio.layout_flags = TEXT_INPUT_LEAF;
+    text_radio.text_offset = arena.layout.data_offset;
+    text_radio.text_len = 4;
+    let shadowed = [
+        element(1, u32::MAX, 0, 0),
+        element(401, 0, ROLE_BUTTON, 0),
+        element(400, 0, ROLE_RADIO_GROUP, 0),
+        element(401, 2, ROLE_RADIO, A11Y_TOGGLED),
+        element(402, 2, ROLE_RADIO, 0),
+        text_radio,
+        element(404, 2, ROLE_RADIO, 0),
+    ];
+    arena.capture(&mut solver, &shadowed, 0).unwrap();
+    assert_eq!(walk(&solver, false, 3), [401, 402, 403]);
+    assert_eq!(solver.find_radio_group_step(401, false), None);
+    assert_eq!(solver.find_radio_group_step(403, false), None);
+    assert_eq!(solver.find_radio_group_step(402, false), Some((404, false)));
+    assert_eq!(solver.find_radio_group_step(404, false), Some((402, false)));
 }
 
 // Catches a ring cut to the box of its own element, which erases it, a ring cut by a parent as tall as its element, which

@@ -53,7 +53,7 @@ use nak_abi::{
     CURSOR_ROW_RESIZE, CURSOR_TEXT, DEFAULT_SCALE_PERMILLE, DISABLED_ID, FRAME_HOVER_IDS,
     FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext,
     GpuPrimitive, POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE,
-    POINTER_ACTION_UP, POINTER_KIND_MOUSE, PointerEvent, SUBPX_PER_UNIT,
+    POINTER_ACTION_UP, POINTER_KIND_MOUSE, PointerEvent, ROLE_SLIDER, SUBPX_PER_UNIT,
 };
 use nak_ui::{Style, id, item_id, item_index};
 pub(crate) use tab::MAX_VIEWS;
@@ -1122,6 +1122,14 @@ impl Shell {
                 }
                 _ => {}
             }
+        }
+        if let Some(handled) = self.apply_focused_control_key(
+            event.physical_key,
+            &event.logical_key,
+            text,
+            event.repeat,
+        ) {
+            return handled;
         }
         if self.apply_field_key(&event.logical_key, is_shortcut) {
             return true;
@@ -2514,7 +2522,7 @@ impl Shell {
                 return;
             }
             if self.get_view(index).is_settings_page()
-                && let Some(action) = find_settings_action(clicked_id)
+                && let Some(action) = find_settings_action(clicked_id, &self.settings.values)
             {
                 self.get_view_mut(index).input.pressed_id = clicked_id;
                 self.settings.apply_action(action);
@@ -3201,7 +3209,7 @@ impl Shell {
         let view = self.get_view(index);
         let id = view.input.keyboard_focus;
         if view.is_settings_page() {
-            if let Some(action) = find_settings_action(id) {
+            if let Some(action) = find_settings_action(id, &self.settings.values) {
                 self.settings.apply_action(action);
                 self.rebuild_from_settings();
             }
@@ -3211,6 +3219,74 @@ impl Shell {
             self.get_view_mut(index).input.pending_click = Some(id);
         }
         true
+    }
+
+    // Routes the eight navigation keys (arrows, Home, End, PageUp, PageDown) for a focused radio group or slider ahead of
+    // page scroll, using the same modifier rule as `apply_scroll_key` (Ctrl and Alt pass through, Shift stays). Because a
+    // focused text field keeps `keyboard_focus == 0`, this never intercepts field editing.
+    fn apply_focused_control_key(
+        &mut self,
+        physical_key: PhysicalKey,
+        logical_key: &Key,
+        text: Option<&str>,
+        repeat: bool,
+    ) -> Option<bool> {
+        let is_control_key = matches!(
+            logical_key,
+            Key::Named(
+                NamedKey::ArrowLeft
+                    | NamedKey::ArrowRight
+                    | NamedKey::ArrowUp
+                    | NamedKey::ArrowDown
+                    | NamedKey::Home
+                    | NamedKey::End
+                    | NamedKey::PageUp
+                    | NamedKey::PageDown
+            )
+        );
+        if !is_control_key
+            || self.modifiers.control_key()
+            || self.modifiers.alt_key()
+            || self.get_address_edit().is_some()
+        {
+            return None;
+        }
+        let index = self.get_tab().active_view;
+        let view = self.get_view(index);
+        if view.input.keyboard_focus == 0 || !view.is_running() {
+            return None;
+        }
+        self.wait_for_job_out(index);
+        let view = self.get_view(index);
+        let focused_id = view.input.keyboard_focus;
+        if focused_id == 0 || !view.is_running() {
+            return None;
+        }
+        if let Key::Named(
+            key @ (NamedKey::ArrowLeft
+            | NamedKey::ArrowUp
+            | NamedKey::ArrowRight
+            | NamedKey::ArrowDown),
+        ) = logical_key
+            && let Some((next_id, is_toggled)) = view.get_solver().find_radio_group_step(
+                focused_id,
+                matches!(key, NamedKey::ArrowLeft | NamedKey::ArrowUp),
+            )
+        {
+            self.get_view_mut(index).input.keyboard_focus = next_id;
+            if next_id != focused_id || !is_toggled {
+                self.press_keyboard_focus();
+            }
+            if self.get_view(index).input.keyboard_focus == next_id {
+                self.solve_view_hit_test(index);
+                self.get_view_mut(index).show_keyboard_focus(next_id);
+            }
+            return Some(true);
+        }
+        if view.get_solver().find_focusable_role(focused_id) == Some(ROLE_SLIDER) {
+            return Some(self.send_key_press(index, physical_key, logical_key, text, repeat));
+        }
+        None
     }
 
     fn can_capture_by_enter(&self) -> bool {

@@ -100,9 +100,10 @@ use nak_abi::{
     LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
     MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY,
     PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, ROLE_BANNER,
-    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_SWITCH, ROLE_TAB,
-    ROLE_TEXT_INPUT, TextSplice, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT,
-    WATCH_SIZE_AND_VISIBILITY, count_ext_record_words, count_ext_words_before,
+    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_RADIO,
+    ROLE_RADIO_GROUP, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement, WATCH_MASK,
+    WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_record_words,
+    count_ext_words_before,
 };
 
 /// The font size of `Ui::badge`, in pixels.
@@ -599,8 +600,10 @@ impl<S: ElementSink> Ui<S> {
         self.write_checkbox(id, label, checked);
     }
 
-    /// Writes one choice of a choice group, in the primary colors when `selected` and as a ghost button otherwise. Passing
-    /// `DISABLED_ID` as `id` writes a disabled choice. The choices go inside a container with `style_choice_group`.
+    /// Writes one choice of a choice group (`ROLE_RADIO`, `A11Y_TOGGLED` when `selected`), in the primary colors when
+    /// `selected` and as a ghost button otherwise. Passing `DISABLED_ID` as `id` writes a disabled choice. Put the choices
+    /// inside a container with `style_choice_group` or `Style::radio_group` so `Tab` stops once on the group and the arrow
+    /// keys move and select.
     #[inline]
     pub fn choice(&mut self, id: u64, label: impl TextSource, selected: bool) {
         let style = self.style_choice(id, selected);
@@ -786,32 +789,39 @@ impl<S: ElementSink> Ui<S> {
             .border(self.theme.border, 1)
     }
 
-    /// The `Style` of the group that holds the choices of `choice`, one row when they fit and one choice on each line when
-    /// they do not. `ui.style_choice_group().row().wrap()` breaks the row into lines with as many choices on each as fit.
+    /// The `Style` of the group that holds the choices of `choice` (`ROLE_RADIO_GROUP`), a wrapping row that breaks into
+    /// lines with as many choices on each as fit. `ui.style_choice_group().row()` keeps the choices on one line, and
+    /// `ui.style_choice_group().row_or_col()` keeps one row while they fit and stacks one choice on each line when they do
+    /// not. Inside the group, `Tab` stops once on the selected choice and the arrow keys move and select.
     /// It has a padding and a gap of `CHOICE_GROUP_SPACING` pixels, a border of 1 pixel drawn over the outer pixel of that
     /// padding, and corners of radius 10.
     pub fn style_choice_group(&self) -> Style {
-        Style::new()
-            .row_or_col()
+        let mut style = Style::new()
             .center_cross()
             .gap(CHOICE_GROUP_SPACING)
             .pad(CHOICE_GROUP_SPACING)
             .radius(CHOICE_GROUP_RADIUS)
             .bg(self.theme.bg)
             .border(self.theme.surface_active, 1)
+            .radio_group();
+        // Set the container mode directly without LAYOUT_TEXT_WRAP so `.row()` switches cleanly to a single row.
+        style.element.layout_flags =
+            with_container_mode(style.element.layout_flags, CONTAINER_WRAP_GREEDY);
+        style
     }
 
-    /// The `Style` of `choice`.
+    /// The `Style` of `choice` (`ROLE_RADIO`, with `A11Y_TOGGLED` when `selected`).
     #[inline]
     pub fn style_choice(&mut self, id: u64, selected: bool) -> Style {
         let (variant, a11y_flags) = if selected {
-            (Variant::Primary, A11Y_SELECTED)
+            (Variant::Primary, A11Y_TOGGLED)
         } else {
             (Variant::Ghost, 0)
         };
         self.style_button(id, variant)
             .pad_xy(CHOICE_PADDING_X, 0)
             .radius(CHOICE_RADIUS)
+            .role(ROLE_RADIO)
             .a11y(a11y_flags)
     }
 
@@ -1818,6 +1828,13 @@ impl<E: Copy> Style<E> {
     pub const fn watch_scroll(mut self) -> Self {
         let flags = self.element.layout_flags & !WATCH_MASK;
         self.element.layout_flags = flags | WATCH_SCROLL << WATCH_SHIFT;
+        self
+    }
+
+    /// Marks the container as a radio group (`ROLE_RADIO_GROUP`). Inside it, `Tab` stops once on the selected radio and the
+    /// arrow keys move the focus between radios and activate them.
+    pub const fn radio_group(mut self) -> Self {
+        self.element.role = ROLE_RADIO_GROUP;
         self
     }
 
@@ -3278,5 +3295,31 @@ mod tests {
         );
         let overlay = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
         assert_eq!(placement(Style::new().sticky_xy().overlay()), overlay);
+    }
+
+    // Catches a choice group that stacks by default, sets LAYOUT_TEXT_WRAP, drops ROLE_RADIO_GROUP,
+    // or leaves choices without ROLE_RADIO and A11Y_TOGGLED
+    #[test]
+    fn style_choice_group_wraps_by_default_and_switches_container_mode() {
+        let frame = FrameContext::default();
+        let mut ui = Ui::new(NullSink, &frame);
+        let group = ui.style_choice_group();
+        assert_eq!(group.element.role, ROLE_RADIO_GROUP);
+        let default = group.element.layout_flags;
+        assert_eq!(default & CONTAINER_MODE_MASK, CONTAINER_WRAP_GREEDY);
+        assert_eq!(default & LAYOUT_TEXT_WRAP, 0);
+        let single_row = ui.style_choice_group().row().element.layout_flags;
+        assert_eq!(single_row & CONTAINER_MODE_MASK, CONTAINER_ROW);
+        let stack = ui.style_choice_group().row_or_col().element.layout_flags;
+        assert_eq!(stack & CONTAINER_MODE_MASK, CONTAINER_WRAP_STACK);
+        assert_eq!(
+            Style::new().col().radio_group().element.role,
+            ROLE_RADIO_GROUP
+        );
+        let chosen = ui.style_choice(1, true).element;
+        let idle = ui.style_choice(2, false).element;
+        assert_eq!([chosen.role, idle.role], [ROLE_RADIO, ROLE_RADIO]);
+        assert_eq!(chosen.a11y_flags & A11Y_TOGGLED, A11Y_TOGGLED);
+        assert_eq!(idle.a11y_flags & A11Y_TOGGLED, 0);
     }
 }

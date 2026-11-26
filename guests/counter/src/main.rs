@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use nak_sdk::{DISABLED_ID, Frame, ICON_MINUS, ICON_PLUS, Style, Ui, Variant, id, nak_main};
+use nak_sdk::{DISABLED_ID, Frame, Style, Ui, Variant, icon, id, nak_main};
 
 const MINUS: u64 = id("minus");
 const PLUS: u64 = id("plus");
@@ -37,8 +37,8 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
             let number = Style::new().font_size(24);
             ui.text(number, app.count);
             ui.container(Style::new().row().center_cross().gap(8), |ui| {
-                ui.icon_button(MINUS, ICON_MINUS, Variant::Secondary);
-                ui.icon_button(PLUS, ICON_PLUS, Variant::Primary);
+                ui.icon_button(MINUS, icon::MINUS, Variant::Secondary);
+                ui.icon_button(PLUS, icon::PLUS, Variant::Primary);
                 // Passing DISABLED_ID renders the button disabled and stops clicks on it
                 let reset = if app.count == 0 { DISABLED_ID } else { RESET };
                 ui.button(reset, "Reset", Variant::Ghost);

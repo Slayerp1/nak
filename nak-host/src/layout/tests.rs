@@ -22,10 +22,10 @@ use nak_abi::{
     A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDED, A11Y_MODAL, A11Y_TOGGLED, BORDER_BOTTOM, BORDER_LEFT,
     BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER,
     EXT_IMAGE_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
-    FRAME_OUTPUT_HOLD, ICON_PLUS, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON,
+    FRAME_OUTPUT_HOLD, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON,
     ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER,
     ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE, WATCH_NONE,
-    WATCH_SIZE_AND_VISIBILITY, max_watch_entries,
+    WATCH_SIZE_AND_VISIBILITY, icon, max_watch_entries,
 };
 use nak_ui::{
     BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE,
@@ -3939,7 +3939,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
 fn a_press_on_an_icon_starts_no_selection() {
     let style = Style::new().font_size(10).text_color(HOST_TEXT_COLOR);
     let icons: Vec<String> = (0..ICON_COUNT)
-        .filter_map(|offset| char::from_u32(ICON_CLOSE as u32 + offset))
+        .filter_map(|offset| char::from_u32(icon::CLOSE as u32 + offset))
         .map(String::from)
         .collect();
     let mut solver = LayoutSolver::new();
@@ -5964,7 +5964,7 @@ fn a_button_keeps_the_size_of_its_ready_state_while_busy_and_after_success() {
             for variant in [Variant::Primary, Variant::Secondary, Variant::Ghost] {
                 for state in states {
                     ui.button_state(CARD_BUTTON, "Save changes", variant, state);
-                    ui.icon_button_state(CARD_BUTTON, ICON_PLUS, variant, state);
+                    ui.icon_button_state(CARD_BUTTON, icon::PLUS, variant, state);
                 }
             }
         });
@@ -6000,7 +6000,7 @@ fn disabled_controls_show_not_allowed_and_busy_buttons_and_sliders_show_the_arro
         let card = Style::new().col().w(400).gap(8).cursor(Cursor::Pointer);
         ui.container(card, |ui| {
             ui.button(DISABLED_ID, "off", Variant::Primary);
-            ui.icon_button(DISABLED_ID, ICON_PLUS, Variant::Ghost);
+            ui.icon_button(DISABLED_ID, icon::PLUS, Variant::Ghost);
             ui.choice(DISABLED_ID, "off", true);
             ui.toggle(DISABLED_ID, "off", true);
             ui.checkbox(DISABLED_ID, "off", true);
@@ -6355,7 +6355,7 @@ fn icon_button_takes_its_variant_and_id_0_delegates_to_its_card_while_disabled_i
         let card = Style::new().row().pad(8).gap(8).bg(PAINT_REST_BG).id(CARD);
         ui.container(card.hover(Paint::new().bg(PAINT_HOVER_BG)), |ui| {
             ui.button(0, "Open", Variant::Secondary);
-            ui.icon_button(CARD_BUTTON, ICON_PLUS, Variant::Secondary);
+            ui.icon_button(CARD_BUTTON, icon::PLUS, Variant::Secondary);
         });
     });
     let theme = Theme::MOCHA;

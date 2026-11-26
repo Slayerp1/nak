@@ -2,10 +2,7 @@
 #![no_main]
 
 use nak_sdk::{
-    Frame, HID_KEY_A, HID_KEY_ARROW_DOWN, HID_KEY_ARROW_LEFT, HID_KEY_ARROW_RIGHT,
-    HID_KEY_ARROW_UP, HID_KEY_BACKSPACE, HID_KEY_D, HID_KEY_E, HID_KEY_ENTER, HID_KEY_ESCAPE,
-    HID_KEY_Q, HID_KEY_R, HID_KEY_S, HID_KEY_SHIFT_LEFT, HID_KEY_SPACE, HID_KEY_TAB, HID_KEY_W,
-    HID_KEY_Y, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, Style, TextBuffer, Tone, Ui, id,
+    Frame, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, Style, TextBuffer, Tone, Ui, id, key,
     nak_main,
 };
 
@@ -16,24 +13,24 @@ const NOT_HOVERED_LABEL: &str = "pointer off the input line";
 const TYPED_BYTES: usize = 64;
 #[rustfmt::skip]
 const KEYS: [Key; 18] = [
-    Key::new(HID_KEY_W,           "W"),
-    Key::new(HID_KEY_A,           "A"),
-    Key::new(HID_KEY_S,           "S"),
-    Key::new(HID_KEY_D,           "D"),
-    Key::new(HID_KEY_ARROW_UP,    "Up"),
-    Key::new(HID_KEY_ARROW_DOWN,  "Down"),
-    Key::new(HID_KEY_ARROW_LEFT,  "Left"),
-    Key::new(HID_KEY_ARROW_RIGHT, "Right"),
-    Key::new(HID_KEY_SPACE,       "Space"),
-    Key::new(HID_KEY_E,           "E"),
-    Key::new(HID_KEY_SHIFT_LEFT,  "Shift"),
-    Key::new(HID_KEY_Q,           "Q"),
-    Key::new(HID_KEY_R,           "R"),
-    Key::new(HID_KEY_ENTER,       "Enter"),
-    Key::new(HID_KEY_ESCAPE,      "Esc"),
-    Key::new(HID_KEY_TAB,         "Tab"),
-    Key::new(HID_KEY_Y,           "Y"),
-    Key::new(HID_KEY_BACKSPACE,   "Backspace"),
+    Key::new(key::W,           "W"),
+    Key::new(key::A,           "A"),
+    Key::new(key::S,           "S"),
+    Key::new(key::D,           "D"),
+    Key::new(key::ARROW_UP,    "Up"),
+    Key::new(key::ARROW_DOWN,  "Down"),
+    Key::new(key::ARROW_LEFT,  "Left"),
+    Key::new(key::ARROW_RIGHT, "Right"),
+    Key::new(key::SPACE,       "Space"),
+    Key::new(key::E,           "E"),
+    Key::new(key::SHIFT_LEFT,  "Shift"),
+    Key::new(key::Q,           "Q"),
+    Key::new(key::R,           "R"),
+    Key::new(key::ENTER,       "Enter"),
+    Key::new(key::ESCAPE,      "Esc"),
+    Key::new(key::TAB,         "Tab"),
+    Key::new(key::Y,           "Y"),
+    Key::new(key::BACKSPACE,   "Backspace"),
 ];
 #[rustfmt::skip]
 const BUTTONS: [MouseButton; 2] = [

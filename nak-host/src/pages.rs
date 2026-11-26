@@ -8,7 +8,7 @@ use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::scale::ZOOM_STEPS;
 use crate::scroll::WheelStep;
 use crate::settings::{CloseLastView, Settings, SettingsAction, SettingsState};
-use nak_abi::{DISABLED_ID, ICON_MINUS, ICON_PLUS, RELEASE_DATE};
+use nak_abi::{DISABLED_ID, RELEASE_DATE, icon};
 use nak_ui::{Ext, Style, Tone, Ui, Variant, icon_text, id, item_id, item_index};
 
 pub const ABOUT_SCHEME: &str = "about:";
@@ -725,7 +725,7 @@ fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
         .border(theme.surface_active, 1);
     ui.container(stepper, |ui| {
         let can_decrease = !matches!(wheel_step, WheelStep::Lines(0 | 1));
-        write_step_button(ui, DECREASE_WHEEL_LINES, ICON_MINUS, can_decrease);
+        write_step_button(ui, DECREASE_WHEEL_LINES, icon::MINUS, can_decrease);
         let divider = Style::new()
             .w(1)
             .h(STEP_BUTTON_HEIGHT)
@@ -742,7 +742,7 @@ fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
         };
         ui.element(divider);
         let can_increase = matches!(wheel_step, WheelStep::Lines(_));
-        write_step_button(ui, INCREASE_WHEEL_LINES, ICON_PLUS, can_increase);
+        write_step_button(ui, INCREASE_WHEEL_LINES, icon::PLUS, can_increase);
     });
 }
 

@@ -45,14 +45,12 @@ use decode_threads::DecodeReply;
 use nak_abi::{
     A11Y_DISABLED, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW, ENV_DARK, EVENT_KEY_DOWN,
     EVENT_KEY_UP, EVENT_TEXT_COMMITTED, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
-    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE, HID_KEY_A,
-    HID_KEY_ARROW_DOWN, HID_KEY_ARROW_LEFT, HID_KEY_ARROW_RIGHT, HID_KEY_ARROW_UP, HID_KEY_END,
-    HID_KEY_ESCAPE, HID_KEY_HOME, HID_KEY_PAGE_DOWN, HID_KEY_PAGE_UP, HID_KEY_SPACE, HID_KEY_W,
+    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_WANTS_CAPTURE,
     IMAGE_SLOT_NONE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
-    LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, MOD_SHIFT, POINTER_ACTION_DOWN,
+    LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, POINTER_ACTION_DOWN,
     POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX,
     PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, ROLE_BUTTON, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER,
-    UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
+    UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL, key,
 };
 use nak_ui::{TAB_FONT_SIZE, Theme};
 use winit::event::MouseButton;
@@ -3291,7 +3289,7 @@ fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_key_and_button_rea
     buffers.draw(&mut shell);
     assert_eq!(
         read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(&[HID_KEY_W], POINTER_BUTTON_PRIMARY)
+        ShownInput::new_captured(&[key::W], POINTER_BUTTON_PRIMARY)
     );
     assert_eq!(read_frame_clicked_id(&shell), 0);
     assert_eq!(read_shown_input(shell.get_view(1)), ShownInput::default());
@@ -3303,7 +3301,7 @@ fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_key_and_button_rea
     buffers.draw(&mut shell);
     assert_eq!(
         read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(&[HID_KEY_SPACE, HID_KEY_ARROW_UP], POINTER_BUTTON_SECONDARY)
+        ShownInput::new_captured(&[key::SPACE, key::ARROW_UP], POINTER_BUTTON_SECONDARY)
     );
     shell.apply_mouse_button(MouseButton::Right, false, Instant::now(), 1280, 800);
     apply_key(&mut shell, KeyCode::ArrowUp, false);
@@ -3311,7 +3309,7 @@ fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_key_and_button_rea
     buffers.draw(&mut shell);
     assert_eq!(
         read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(&[HID_KEY_SPACE], 0)
+        ShownInput::new_captured(&[key::SPACE], 0)
     );
 }
 
@@ -3368,7 +3366,7 @@ fn every_way_out_of_the_capture_runs_the_guest_once_more_with_no_button_held() {
     buffers.draw(&mut shell);
     assert_eq!(
         read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(&[HID_KEY_W, HID_KEY_ESCAPE], 0)
+        ShownInput::new_captured(&[key::W, key::ESCAPE], 0)
     );
     apply_key(&mut shell, KeyCode::Escape, false);
     assert!(!shell.advance_deadlines(deadline));
@@ -3425,7 +3423,7 @@ fn a_guest_that_drops_the_capture_gets_one_frame_that_ends_it_with_its_keys_let_
     buffers.draw(&mut shell);
     assert!(!shell.get_view(0).is_in_flight());
     let context = shell.get_view(0).read_guest_frame_context();
-    assert_eq!(context.scancodes_down, scancode_bits(&[HID_KEY_W]));
+    assert_eq!(context.scancodes_down, scancode_bits(&[key::W]));
     assert!(shell.get_capture().is_none() && shell.has_redraw_request());
     buffers.draw(&mut shell);
     let context = shell.get_view(0).read_guest_frame_context();
@@ -3457,7 +3455,7 @@ fn presses_and_moves_anywhere_in_the_window_stay_with_the_captured_guest() {
     assert_eq!(shell.tabs.len(), 2);
     assert_eq!(
         read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(&[HID_KEY_W], 0)
+        ShownInput::new_captured(&[key::W], 0)
     );
 
     let mut shell = open_workspace_guest(&files, "keys");
@@ -3602,7 +3600,7 @@ fn typed_text_reaches_a_captured_guest_whole_with_its_key() {
     assert_eq!(events[0].event.kind, EVENT_KEY_DOWN);
     assert_eq!(
         [key_down.scancode, key_down.logical_key as u16],
-        [HID_KEY_A.into(), 'a' as u16]
+        [key::A.into(), 'a' as u16]
     );
     assert_eq!(events[1].event.kind, EVENT_TEXT_COMMITTED);
     assert_eq!(events[1].text, typed);
@@ -4066,7 +4064,7 @@ fn a_hide_sends_one_hidden_frame_with_the_key_release_and_a_timer_on_a_whole_sec
         shell
             .get_view(0)
             .read_guest_frame_context()
-            .is_scancode_down(HID_KEY_W)
+            .is_scancode_down(key::W)
     );
 
     shell.apply_shell_action(NEW_TAB, 1280, 800);
@@ -4438,7 +4436,7 @@ fn keys_reach_the_active_guest_without_the_capture_and_let_go_when_a_field_takes
     buffers.draw(&mut shell);
     let context = shell.get_view(0).read_guest_frame_context();
     assert_eq!(context.input_flags & FRAME_INPUT_HAS_CAPTURE, 0);
-    assert_eq!(context.scancodes_down, scancode_bits(&[HID_KEY_W]));
+    assert_eq!(context.scancodes_down, scancode_bits(&[key::W]));
     let events = shell.get_view(0).read_guest_events();
     let kinds: Vec<_> = events.iter().map(|sent| sent.event.kind).collect();
     assert_eq!(kinds, [EVENT_KEY_DOWN, EVENT_TEXT_COMMITTED]);
@@ -5234,36 +5232,31 @@ fn slider_keys_reach_the_guest_ahead_of_page_scroll() {
             KeyCode::ArrowLeft,
             NamedKey::ArrowLeft,
             false,
-            HID_KEY_ARROW_LEFT,
+            key::ARROW_LEFT,
         ),
         (
             KeyCode::ArrowRight,
             NamedKey::ArrowRight,
             false,
-            HID_KEY_ARROW_RIGHT,
+            key::ARROW_RIGHT,
         ),
         (
             KeyCode::ArrowRight,
             NamedKey::ArrowRight,
             true,
-            HID_KEY_ARROW_RIGHT,
+            key::ARROW_RIGHT,
         ),
-        (KeyCode::ArrowUp, NamedKey::ArrowUp, false, HID_KEY_ARROW_UP),
+        (KeyCode::ArrowUp, NamedKey::ArrowUp, false, key::ARROW_UP),
         (
             KeyCode::ArrowDown,
             NamedKey::ArrowDown,
             false,
-            HID_KEY_ARROW_DOWN,
+            key::ARROW_DOWN,
         ),
-        (KeyCode::Home, NamedKey::Home, false, HID_KEY_HOME),
-        (KeyCode::End, NamedKey::End, false, HID_KEY_END),
-        (KeyCode::PageUp, NamedKey::PageUp, false, HID_KEY_PAGE_UP),
-        (
-            KeyCode::PageDown,
-            NamedKey::PageDown,
-            false,
-            HID_KEY_PAGE_DOWN,
-        ),
+        (KeyCode::Home, NamedKey::Home, false, key::HOME),
+        (KeyCode::End, NamedKey::End, false, key::END),
+        (KeyCode::PageUp, NamedKey::PageUp, false, key::PAGE_UP),
+        (KeyCode::PageDown, NamedKey::PageDown, false, key::PAGE_DOWN),
     ];
     for (code, named, repeat, _) in keys {
         let logical = Key::Named(named);
@@ -7146,7 +7139,7 @@ fn the_frame_log_calls_a_frame_that_moved_only_a_list_a_scroll() {
 
 // Catches a wheel on x that misses a list that scrolls only on x or moves the page, a wheel on y over that list that moves the
 // page inside the latch of the list or stays with the list once the latch ran out, a Shift that keeps a vertical wheel on y,
-// a guest of a page that cannot scroll that gets the wheel turned sideways or with no `MOD_SHIFT`, and a Ctrl with Shift
+// a guest of a page that cannot scroll that gets the wheel turned sideways or with no `key::MOD_SHIFT`, and a Ctrl with Shift
 // that scrolls.
 #[test]
 fn a_wheel_on_x_moves_a_list_that_scrolls_on_x_and_shift_turns_a_vertical_wheel_sideways() {
@@ -7196,7 +7189,7 @@ fn a_wheel_on_x_moves_a_list_that_scrolls_on_x_and_shift_turns_a_vertical_wheel_
                 .map(|wheel| [wheel.dx_subpx, wheel.dy_subpx, modifiers])
         })
         .collect();
-    assert_eq!(wheels, [[0, 16, i32::from(MOD_SHIFT)]]);
+    assert_eq!(wheels, [[0, 16, i32::from(key::MOD_SHIFT)]]);
     shell.record_modifiers(ModifiersState::empty());
 }
 
@@ -8162,7 +8155,7 @@ fn open_captured_keys(files: &GuestFiles, buffers: &mut FrameBuffers) -> Shell {
     buffers.draw(&mut shell);
     assert_eq!(
         read_shown_input(shell.get_view(0)),
-        ShownInput::new_captured(&[HID_KEY_W], 0)
+        ShownInput::new_captured(&[key::W], 0)
     );
     shell
 }

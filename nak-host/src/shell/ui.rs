@@ -8,10 +8,7 @@ use crate::glyphs::TextMetrics;
 use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
 use crate::scale::{to_device_font_size, to_device_px, to_logical_offset, to_logical_size};
 use crate::view::{BarReveal, Guest, View};
-use nak_abi::{
-    DISABLED_ID, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_NEW_VIEW, ICON_PLUS,
-    ICON_RELOAD, ICON_SETTINGS, ICON_SPLIT,
-};
+use nak_abi::{DISABLED_ID, icon};
 use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ICON_FONT_SIZE, Style, TAB_FONT_SIZE,
     TAB_MIN_WIDTH, Theme, Tone, Ui, Variant, calculate_tab_label_width, icon_text, id, item_id,
@@ -95,7 +92,7 @@ pub(super) fn write_window_bar(
     let bar = BAR_STYLE.bg(theme.bg).id(BAR);
     ui.container(bar, |ui| {
         ui.container(Style::new(), |ui| {
-            ui.icon_button(MENU, ICON_MENU, Variant::Ghost);
+            ui.icon_button(MENU, icon::MENU, Variant::Ghost);
             if has_settings_warning {
                 write_warning_dot(ui, Style::new().overlay().anchor_right().pad(BAR_DOT_INSET));
             }
@@ -123,7 +120,7 @@ pub(super) fn write_window_bar(
                 );
             }
         });
-        ui.icon_button(NEW_TAB, ICON_PLUS, Variant::Ghost);
+        ui.icon_button(NEW_TAB, icon::PLUS, Variant::Ghost);
         ui.spacer();
         if has_capture {
             ui.badge(CAPTURE_HINT, Tone::Info);
@@ -135,16 +132,16 @@ pub(super) fn write_window_bar(
             } else {
                 DISABLED_ID
             },
-            ICON_NEW_VIEW,
+            icon::NEW_VIEW,
             Variant::Ghost,
         );
         let has_layouts = (2..MAX_VIEWS).contains(&view_count);
         ui.icon_button(
             if has_layouts { SPLIT } else { DISABLED_ID },
-            ICON_SPLIT,
+            icon::SPLIT,
             Variant::Ghost,
         );
-        ui.icon_button(DEVTOOLS, ICON_DEVTOOLS, Variant::Ghost);
+        ui.icon_button(DEVTOOLS, icon::DEVTOOLS, Variant::Ghost);
     });
 }
 
@@ -243,12 +240,12 @@ pub(super) fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: b
             write_menu_item(
                 ui,
                 OPEN_SETTINGS,
-                ICON_SETTINGS,
+                icon::SETTINGS,
                 "Settings",
                 has_settings_warning,
             );
-            write_menu_item(ui, OPEN_LICENSES, ICON_LICENSES, "Licenses", false);
-            write_menu_item(ui, MENU_DEVTOOLS, ICON_DEVTOOLS, "DevTools", false);
+            write_menu_item(ui, OPEN_LICENSES, icon::LICENSES, "Licenses", false);
+            write_menu_item(ui, MENU_DEVTOOLS, icon::DEVTOOLS, "DevTools", false);
         });
     });
 }
@@ -425,7 +422,7 @@ fn write_cell(
         ui.container(banners, |ui| {
             if let Some(text) = open_error {
                 ui.banner(Tone::Danger, text, |ui| {
-                    ui.icon_button(DISMISS_OPEN_ERROR, ICON_CLOSE, Variant::Ghost);
+                    ui.icon_button(DISMISS_OPEN_ERROR, icon::CLOSE, Variant::Ghost);
                 });
             }
             if let Some(banner) = &banner {
@@ -455,7 +452,7 @@ fn write_view_bar(
     ui.container(bar, |ui| {
         ui.icon_button(
             item_id(BAR_RELOAD_ID_NAME, index as u32),
-            ICON_RELOAD,
+            icon::RELOAD,
             Variant::Ghost,
         );
         let field = ui.style_text_field(item_id(ADDRESS_ID_NAME, index as u32));
@@ -477,7 +474,7 @@ fn write_view_bar(
         if is_closable {
             ui.icon_button(
                 item_id(VIEW_CLOSE_ID_NAME, index as u32),
-                ICON_CLOSE,
+                icon::CLOSE,
                 Variant::Ghost,
             );
         }

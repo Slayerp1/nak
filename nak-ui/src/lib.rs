@@ -94,21 +94,17 @@ use nak_abi::{
     EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_VIRTUAL_LIST,
     EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
     FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext,
-    HID_KEY_ARROW_DOWN, HID_KEY_ARROW_LEFT, HID_KEY_ARROW_RIGHT, HID_KEY_ARROW_UP, HID_KEY_END,
-    HID_KEY_HOME, HID_KEY_PAGE_DOWN, HID_KEY_PAGE_UP, ICON_CHECK, ICON_CHEVRON_DOWN,
-    ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS,
-    ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_RESIZE_CORNER, ICON_RESIZE_X, ICON_RESIZE_Y,
-    ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL,
-    IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED,
-    IMAGE_TRANSPARENCY_SHIFT, KEY_NAMED_BIT, KeyEvent, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
-    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT,
-    MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
-    PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG,
-    ROLE_IMAGE, ROLE_LINK, ROLE_PROGRESS, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH,
-    ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT,
-    WATCH_SIZE_AND_VISIBILITY, WatchEntry, count_ext_record_words, count_ext_words_before,
+    IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE,
+    IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_TRANSPARENCY_SHIFT, KeyEvent,
+    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
+    LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
+    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
+    MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
+    PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, ROLE_BANNER, ROLE_BUTTON,
+    ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_PROGRESS, ROLE_RADIO, ROLE_RADIO_GROUP,
+    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement, WATCH_MASK,
+    WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WatchEntry, count_ext_record_words,
+    count_ext_words_before, icon, key,
 };
 
 pub use color::{__oklch_to_rgba, hex, rgb, rgba};
@@ -328,7 +324,7 @@ impl<S: ElementSink> Ui<S> {
     /// In a guest a `&str` is written as its address and has to live until `render()` returns. A string literal or a `static` lives long enough. A `&str` into a local array fails the frame with `TextSliceOutOfBounds`, because the Host reads no text on the stack, and `text_copy` takes that text.
     /// A `char`, a number, a `format_args!` and every part of a tuple are copied into the Frame Arena, a `&str` from the stack included.
     /// A buffer in `.data`, `.bss` or the heap passed to two `text` calls in one frame shows its last contents in both elements, because the Host reads the bytes after `render()` returns.
-    /// The Host renders text with embedded Inter and Cascadia Mono plus built-in `ICON_*` glyphs, and falls back to OS system
+    /// The Host renders text with embedded Inter and Cascadia Mono plus built-in `icon::*` glyphs, and falls back to OS system
     /// fonts for characters those faces lack. Any character no installed font covers draws as an empty box.
     #[inline]
     pub fn text(&mut self, style: impl IntoStyle, text: impl TextSource) {
@@ -444,7 +440,7 @@ impl<S: ElementSink> Ui<S> {
         self.text(style, label);
     }
 
-    /// Writes a square button in the colors of `variant` with the `ICON_*` character `icon` at `ICON_FONT_SIZE` pixels. Any other character writes an empty button.
+    /// Writes a square button in the colors of `variant` with the `icon::*` character `icon` at `ICON_FONT_SIZE` pixels. Any other character writes an empty button.
     /// Passing `DISABLED_ID` as `id` writes a disabled button, as in `style_button`.
     pub fn icon_button(&mut self, id: u64, icon: char, variant: Variant) {
         let style = self.style_icon_button(id, variant);
@@ -531,7 +527,7 @@ impl<S: ElementSink> Ui<S> {
                 .pad(0)
                 .radius(4)
                 .font_size(TAB_CLOSE_FONT_SIZE);
-            ui.text(close, icon_text(ICON_CLOSE));
+            ui.text(close, icon_text(icon::CLOSE));
         });
     }
 
@@ -736,9 +732,9 @@ impl<S: ElementSink> Ui<S> {
     ) {
         let label = self.write_label(label);
         let (chevron, a11y_flags) = if expanded {
-            (ICON_CHEVRON_DOWN, A11Y_EXPANDED)
+            (icon::CHEVRON_DOWN, A11Y_EXPANDED)
         } else {
-            (ICON_CHEVRON_RIGHT, 0)
+            (icon::CHEVRON_RIGHT, 0)
         };
         let header = self
             .style_button(id, Variant::Ghost)
@@ -803,10 +799,10 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a `14 px` wide vertical resize handle with `ColResize` cursor, pointer drag capture and the default
-    /// two-line grip icon (`ICON_RESIZE_X`). Use `style_resize_edge_x` to supply a custom icon or child widget.
+    /// two-line grip icon (`icon::RESIZE_X`). Use `style_resize_edge_x` to supply a custom icon or child widget.
     pub fn resize_edge_x(&mut self, id: u64, is_dragging: bool) {
         let style = self.style_resize_edge_x(id, is_dragging);
-        self.text(style, ICON_RESIZE_X);
+        self.text(style, icon::RESIZE_X);
     }
 
     /// The `Style<Ext>` of `resize_edge_x`, a `14 px` wide vertical strip with `ColResize` cursor and drag capture.
@@ -833,10 +829,10 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a `14 px` tall horizontal resize handle with `RowResize` cursor, pointer drag capture and the default
-    /// two-line grip icon (`ICON_RESIZE_Y`). Use `style_resize_edge_y` to supply a custom icon or child widget.
+    /// two-line grip icon (`icon::RESIZE_Y`). Use `style_resize_edge_y` to supply a custom icon or child widget.
     pub fn resize_edge_y(&mut self, id: u64, is_dragging: bool) {
         let style = self.style_resize_edge_y(id, is_dragging);
-        self.text(style, ICON_RESIZE_Y);
+        self.text(style, icon::RESIZE_Y);
     }
 
     /// The `Style<Ext>` of `resize_edge_y`, a `14 px` tall horizontal strip with `RowResize` cursor and drag capture.
@@ -863,10 +859,10 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a `20x20` bottom-right overlay resize grip with `NwseResize` cursor, pointer drag capture and the default
-    /// diagonal grip icon (`ICON_RESIZE_CORNER`). Use `style_resize_corner` to supply a custom icon or child widget.
+    /// diagonal grip icon (`icon::RESIZE_CORNER`). Use `style_resize_corner` to supply a custom icon or child widget.
     pub fn resize_corner(&mut self, id: u64, is_dragging: bool) {
         let style = self.style_resize_corner(id, is_dragging);
-        self.text(style, ICON_RESIZE_CORNER);
+        self.text(style, icon::RESIZE_CORNER);
     }
 
     /// The `Style<Ext>` of `resize_corner`, anchored to the bottom-right corner of its parent with `NwseResize` cursor
@@ -1203,7 +1199,7 @@ impl<S: ElementSink> Ui<S> {
         self.container(banner, |ui| {
             if matches!(tone, Tone::Warning | Tone::Danger) {
                 let icon_style = Style::new().font_size(ICON_FONT_SIZE).text_color(color);
-                ui.text(icon_style, icon_text(ICON_WARNING));
+                ui.text(icon_style, icon_text(icon::WARNING));
             }
             let message_style = Style::new().expand_w().wrap().text_color(theme.text);
             ui.emit_label(message_style, message);
@@ -1254,7 +1250,7 @@ impl<S: ElementSink> Ui<S> {
                     let mark = Style::new()
                         .font_size(CHECK_MARK_FONT_SIZE)
                         .text_color(paint.mark);
-                    ui.text(mark, icon_text(ICON_CHECK));
+                    ui.text(mark, icon_text(icon::CHECK));
                 }
             });
             if label.len > 0 {
@@ -1374,7 +1370,7 @@ impl<S: ElementSink> Ui<S> {
                 });
             } else {
                 let check = mark.font_size(ICON_FONT_SIZE).text_color(mark_color);
-                ui.text(check, icon_text(ICON_CHECK));
+                ui.text(check, icon_text(icon::CHECK));
             }
         });
     }
@@ -3039,23 +3035,23 @@ pub const fn calculate_tab_label_width(width: u16, active: bool, has_dot: bool) 
     width.saturating_sub(taken)
 }
 
-/// The single-character string that `Ui::text` draws as `icon`, or `""` if `icon` is not an `ICON_*` constant.
-pub const fn icon_text(icon: char) -> &'static str {
-    match icon {
-        ICON_CLOSE => "\u{E000}",
-        ICON_MENU => "\u{E001}",
-        ICON_RELOAD => "\u{E002}",
-        ICON_SPLIT => "\u{E003}",
-        ICON_DEVTOOLS => "\u{E004}",
-        ICON_WARNING => "\u{E005}",
-        ICON_NEW_VIEW => "\u{E006}",
-        ICON_SETTINGS => "\u{E007}",
-        ICON_LICENSES => "\u{E008}",
-        ICON_MINUS => "\u{E009}",
-        ICON_PLUS => "\u{E00A}",
-        ICON_CHECK => "\u{E00B}",
-        ICON_CHEVRON_RIGHT => "\u{E00F}",
-        ICON_CHEVRON_DOWN => "\u{E010}",
+/// The single-character string that `Ui::text` draws as `ch`, or `""` if `ch` is not an `icon::*` constant.
+pub const fn icon_text(ch: char) -> &'static str {
+    match ch {
+        icon::CLOSE => "\u{E000}",
+        icon::MENU => "\u{E001}",
+        icon::RELOAD => "\u{E002}",
+        icon::SPLIT => "\u{E003}",
+        icon::DEVTOOLS => "\u{E004}",
+        icon::WARNING => "\u{E005}",
+        icon::NEW_VIEW => "\u{E006}",
+        icon::SETTINGS => "\u{E007}",
+        icon::LICENSES => "\u{E008}",
+        icon::MINUS => "\u{E009}",
+        icon::PLUS => "\u{E00A}",
+        icon::CHECK => "\u{E00B}",
+        icon::CHEVRON_RIGHT => "\u{E00F}",
+        icon::CHEVRON_DOWN => "\u{E010}",
         _ => "",
     }
 }
@@ -3079,10 +3075,10 @@ pub const fn slider_permille_from_pointer(mouse_x: i32, watch: &WatchEntry) -> u
     ((offset * PERMILLE_MAX as u32 + width / 2) / width) as u16
 }
 
-/// The thousandths a `Ui::slider` at `current` moves to on the `EVENT_KEY_DOWN` of `key`, by 10 for an arrow and 100 for a page
+/// The thousandths a `Ui::slider` at `current` moves to on the `EVENT_KEY_DOWN` of `event`, by 10 for an arrow and 100 for a page
 /// key, or `None` for a key it does not take. It reads `logical_key`, as the Host does, so the keypad arrows move it too.
-pub const fn slider_permille_from_key(current: u16, key: &KeyEvent) -> Option<u16> {
-    if (key.logical_key & KEY_NAMED_BIT) == 0 || (key.logical_key & !KEY_NAMED_BIT) > 0xFF {
+pub const fn slider_permille_from_key(current: u16, event: &KeyEvent) -> Option<u16> {
+    if (event.logical_key & key::NAMED_BIT) == 0 || (event.logical_key & !key::NAMED_BIT) > 0xFF {
         return None;
     }
     let current = if current > PERMILLE_MAX {
@@ -3090,13 +3086,13 @@ pub const fn slider_permille_from_key(current: u16, key: &KeyEvent) -> Option<u1
     } else {
         current
     };
-    match (key.logical_key & !KEY_NAMED_BIT) as u8 {
-        HID_KEY_ARROW_LEFT | HID_KEY_ARROW_DOWN => Some(current.saturating_sub(SLIDER_STEP)),
-        HID_KEY_ARROW_RIGHT | HID_KEY_ARROW_UP => Some(add_permille(current, SLIDER_STEP)),
-        HID_KEY_PAGE_DOWN => Some(current.saturating_sub(SLIDER_PAGE_STEP)),
-        HID_KEY_PAGE_UP => Some(add_permille(current, SLIDER_PAGE_STEP)),
-        HID_KEY_HOME => Some(0),
-        HID_KEY_END => Some(PERMILLE_MAX),
+    match (event.logical_key & !key::NAMED_BIT) as u8 {
+        key::ARROW_LEFT | key::ARROW_DOWN => Some(current.saturating_sub(SLIDER_STEP)),
+        key::ARROW_RIGHT | key::ARROW_UP => Some(add_permille(current, SLIDER_STEP)),
+        key::PAGE_DOWN => Some(current.saturating_sub(SLIDER_PAGE_STEP)),
+        key::PAGE_UP => Some(add_permille(current, SLIDER_PAGE_STEP)),
+        key::HOME => Some(0),
+        key::END => Some(PERMILLE_MAX),
         _ => None,
     }
 }
@@ -3672,23 +3668,24 @@ mod tests {
     // either end, a character key taken as a slider key, and a pointer outside the box or a box 0 wide read past 0..1000
     #[test]
     fn the_slider_helpers_keep_the_value_inside_0_to_1000_and_read_the_key_the_layout_gives() {
-        let key = |usage: u8, scancode: u8| KeyEvent {
+        let event = |usage: u8, scancode: u8| KeyEvent {
             scancode: scancode.into(),
-            logical_key: KEY_NAMED_BIT | u32::from(usage),
+            logical_key: key::NAMED_BIT | u32::from(usage),
             ..KeyEvent::default()
         };
-        let read = |current: u16, usage: u8| slider_permille_from_key(current, &key(usage, usage));
-        assert_eq!(read(500, HID_KEY_ARROW_RIGHT), Some(510));
-        assert_eq!(read(500, HID_KEY_ARROW_UP), Some(510));
-        assert_eq!(read(500, HID_KEY_ARROW_LEFT), Some(490));
-        assert_eq!(read(500, HID_KEY_ARROW_DOWN), Some(490));
-        assert_eq!(read(500, HID_KEY_PAGE_UP), Some(600));
-        assert_eq!(read(500, HID_KEY_PAGE_DOWN), Some(400));
-        assert_eq!(read(500, HID_KEY_HOME), Some(0));
-        assert_eq!(read(500, HID_KEY_END), Some(1000));
-        assert_eq!(read(995, HID_KEY_PAGE_UP), Some(1000));
-        assert_eq!(read(5, HID_KEY_ARROW_LEFT), Some(0));
-        let keypad_up = key(HID_KEY_ARROW_UP, nak_abi::HID_KEY_NUMPAD_8);
+        let read =
+            |current: u16, usage: u8| slider_permille_from_key(current, &event(usage, usage));
+        assert_eq!(read(500, key::ARROW_RIGHT), Some(510));
+        assert_eq!(read(500, key::ARROW_UP), Some(510));
+        assert_eq!(read(500, key::ARROW_LEFT), Some(490));
+        assert_eq!(read(500, key::ARROW_DOWN), Some(490));
+        assert_eq!(read(500, key::PAGE_UP), Some(600));
+        assert_eq!(read(500, key::PAGE_DOWN), Some(400));
+        assert_eq!(read(500, key::HOME), Some(0));
+        assert_eq!(read(500, key::END), Some(1000));
+        assert_eq!(read(995, key::PAGE_UP), Some(1000));
+        assert_eq!(read(5, key::ARROW_LEFT), Some(0));
+        let keypad_up = event(key::ARROW_UP, key::NUMPAD_8);
         assert_eq!(slider_permille_from_key(500, &keypad_up), Some(510));
         let letter = KeyEvent {
             logical_key: u32::from('R'),

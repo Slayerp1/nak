@@ -2,8 +2,8 @@
 #![no_main]
 
 use nak_sdk::{
-    Frame, ICON_MENU, Style, TextBuffer, Tone, Ui, Variant, child_id, id, item_id, item_index,
-    nak_main, with_alpha,
+    Frame, Style, TextBuffer, Tone, Ui, Variant, child_id, icon, id, item_id, item_index, nak_main,
+    with_alpha,
 };
 
 const MENU: u64 = id("menu");
@@ -143,7 +143,7 @@ fn write_bar(ui: &mut Ui, app: &App, has_sidebar: bool, has_inline_nav: bool) {
             let noun = if count == 1 { " note" } else { " notes" };
             ui.badge((count, noun), Tone::Neutral);
         } else if !has_inline_nav {
-            ui.icon_button(MENU, ICON_MENU, Variant::Ghost);
+            ui.icon_button(MENU, icon::MENU, Variant::Ghost);
         }
     });
 }

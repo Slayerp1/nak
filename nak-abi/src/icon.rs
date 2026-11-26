@@ -1,0 +1,39 @@
+//! Built-in vector icons drawn by the Host at every font size.
+//!
+//! Every constant is a Private Use Area character that the Host strokes one em wide in the
+//! `text_color` of its element.
+
+/// A cross.
+pub const CLOSE: char = '\u{E000}';
+/// Three horizontal bars.
+pub const MENU: char = '\u{E001}';
+/// A circular arrow.
+pub const RELOAD: char = '\u{E002}';
+/// A square split by a vertical line.
+pub const SPLIT: char = '\u{E003}';
+/// Angle brackets around a slash, the DevTools mark.
+pub const DEVTOOLS: char = '\u{E004}';
+/// A warning triangle.
+pub const WARNING: char = '\u{E005}';
+/// A plus inside a square.
+pub const NEW_VIEW: char = '\u{E006}';
+/// A gear.
+pub const SETTINGS: char = '\u{E007}';
+/// A page with a folded corner and two lines.
+pub const LICENSES: char = '\u{E008}';
+/// A horizontal bar, as wide as the bar of `PLUS`.
+pub const MINUS: char = '\u{E009}';
+/// A plus.
+pub const PLUS: char = '\u{E00A}';
+/// A check mark.
+pub const CHECK: char = '\u{E00B}';
+/// Two diagonal corner resize lines in the bottom right.
+pub const RESIZE_CORNER: char = '\u{E00C}';
+/// Two vertical resize lines for horizontal edge dragging, outer line shorter.
+pub const RESIZE_X: char = '\u{E00D}';
+/// Two horizontal resize lines for vertical edge dragging, outer line shorter.
+pub const RESIZE_Y: char = '\u{E00E}';
+/// A chevron that points right, the mark of a closed disclosure.
+pub const CHEVRON_RIGHT: char = '\u{E00F}';
+/// A chevron that points down, the mark of an open disclosure.
+pub const CHEVRON_DOWN: char = '\u{E010}';

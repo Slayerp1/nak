@@ -2,12 +2,11 @@
 #![no_main]
 
 use nak_sdk::{
-    ButtonState, Cursor, DISABLED_ID, EVENT_KEY_DOWN, Frame, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU,
-    ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_SPLIT, ICON_WARNING,
-    POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP,
-    POINTER_BUTTON_PRIMARY, Paint, SUBPX_PER_UNIT, Style, TextBuffer, Tone, Ui, Variant,
-    WatchEntry, child_id, hex, id, item_id, item_index, nak_main, oklch, rgb,
-    slider_permille_from_key, slider_permille_from_pointer, to_pixel, with_alpha,
+    ButtonState, Cursor, DISABLED_ID, EVENT_KEY_DOWN, Frame, POINTER_ACTION_CANCEL,
+    POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_PRIMARY, Paint,
+    SUBPX_PER_UNIT, Style, TextBuffer, Tone, Ui, Variant, WatchEntry, child_id, hex, icon, id,
+    item_id, item_index, nak_main, oklch, rgb, slider_permille_from_key,
+    slider_permille_from_pointer, to_pixel, with_alpha,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -56,13 +55,13 @@ const SAMPLE_STYLES: [SampleStyle; 5] = [
 const SAMPLE_TEXT: &str = "Η γρήγορη καφέ αλεπού πηδά πάνω από τον τεμπέλη σκύλο. The quick brown fox jumps over the lazy dog. 0123456789 Съешь же ещё этих мягких французских булок. 敏捷的棕色狐狸跳过了懒狗。 素早い茶色の狐がのろまな犬を飛び越える。 빠른 갈색 여우가 게으른 개를 뛰어넘는다. € ∑ ∮ ⊕ ℵ ← → ↑ ↓ ⇄";
 const ICON_ID_NAME: &str = "icon";
 const ICONS: [char; 7] = [
-    ICON_CLOSE,
-    ICON_MENU,
-    ICON_RELOAD,
-    ICON_SPLIT,
-    ICON_DEVTOOLS,
-    ICON_WARNING,
-    ICON_NEW_VIEW,
+    icon::CLOSE,
+    icon::MENU,
+    icon::RELOAD,
+    icon::SPLIT,
+    icon::DEVTOOLS,
+    icon::WARNING,
+    icon::NEW_VIEW,
 ];
 const CANVAS: u64 = id("canvas");
 const PICTURE: u64 = id("picture");
@@ -573,7 +572,7 @@ fn write_bar(ui: &mut Ui, section: u32, is_one_row: bool, is_two_rows: bool) {
             if is_one_row || is_two_rows {
                 ui.button(OPEN_MODAL, "Open Modal", Variant::Primary);
             } else {
-                ui.icon_button(MENU, ICON_MENU, Variant::Ghost);
+                ui.icon_button(MENU, icon::MENU, Variant::Ghost);
             }
         });
         if is_two_rows {
@@ -693,7 +692,7 @@ fn write_button_states(ui: &mut Ui, app: &App) {
     });
     ui.container(Style::new().row().center_cross().gap(8), |ui| {
         ui.button_state(SAVE, "Save", Variant::Primary, state);
-        ui.icon_button_state(SYNC, ICON_RELOAD, Variant::Secondary, state);
+        ui.icon_button_state(SYNC, icon::RELOAD, Variant::Secondary, state);
         ui.button(DISABLED_ID, "Disabled", Variant::Secondary);
     });
 }
@@ -774,11 +773,11 @@ fn write_telemetry(ui: &mut Ui, app: &mut App, tick: u32) {
         Tone::Danger
     };
     ui.container(Style::new().row().center_cross().gap(8), |ui| {
-        ui.icon_button(LESS, ICON_MINUS, Variant::Secondary);
+        ui.icon_button(LESS, icon::MINUS, Variant::Secondary);
         ui.container(Style::new().col().w(PROGRESS_WIDTH).id(PROGRESS), |ui| {
             ui.progress_bar(permille as u16, tone);
         });
-        ui.icon_button(MORE, ICON_PLUS, Variant::Secondary);
+        ui.icon_button(MORE, icon::PLUS, Variant::Secondary);
         ui.container(Style::new().row().end_main().w(PERMILLE_TEXT_WIDTH), |ui| {
             ui.text(Style::new(), (permille, " / ", PERMILLE_MAX));
         });
@@ -842,10 +841,10 @@ fn write_sample(ui: &mut Ui, app: &App) {
     ui.container(panel, |ui| {
         ui.container(Style::new().row().center_cross().gap(8), |ui| {
             ui.button(MUCH_SMALLER, "-10", Variant::Secondary);
-            ui.icon_button(SMALLER, ICON_MINUS, Variant::Secondary);
+            ui.icon_button(SMALLER, icon::MINUS, Variant::Secondary);
             let value = Style::new().w(80);
             ui.text(value, (u32::from(app.sample_px), " px"));
-            ui.icon_button(LARGER, ICON_PLUS, Variant::Secondary);
+            ui.icon_button(LARGER, icon::PLUS, Variant::Secondary);
             ui.button(MUCH_LARGER, "+10", Variant::Secondary);
         });
         ui.container(Style::new().row().wrap().gap(16), |ui| {

@@ -7,12 +7,9 @@ use core::mem;
 use core::slice;
 
 use nak_sdk::{
-    EVENT_KEY_DOWN, FRAME_INPUT_HAS_CAPTURE, Frame, HID_KEY_A, HID_KEY_ARROW_DOWN,
-    HID_KEY_ARROW_LEFT, HID_KEY_ARROW_RIGHT, HID_KEY_ARROW_UP, HID_KEY_BACKSPACE, HID_KEY_D,
-    HID_KEY_E, HID_KEY_ENTER, HID_KEY_ESCAPE, HID_KEY_Q, HID_KEY_R, HID_KEY_S, HID_KEY_SHIFT_LEFT,
-    HID_KEY_SHIFT_RIGHT, HID_KEY_SPACE, HID_KEY_TAB, HID_KEY_W, HID_KEY_Y, MB,
-    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, SUBPX_PER_UNIT, Style, Tone, Ui, Variant,
-    WHEEL_UNIT_PIXEL, id, nak_main,
+    EVENT_KEY_DOWN, FRAME_INPUT_HAS_CAPTURE, Frame, MB, POINTER_BUTTON_PRIMARY,
+    POINTER_BUTTON_SECONDARY, SUBPX_PER_UNIT, Style, Tone, Ui, Variant, WHEEL_UNIT_PIXEL, id, key,
+    nak_main,
 };
 
 mod libc;
@@ -129,25 +126,25 @@ const BUTTON_KEYS: [ButtonKey; 16] = [
 // The scancode names the place of the key, so W A S D stay on the same keys under a Greek or an AZERTY layout
 #[rustfmt::skip]
 const HELD_KEYS: [HeldKey; 19] = [
-    HeldKey::new(HID_KEY_W,           BUTTON_FORWARD),
-    HeldKey::new(HID_KEY_ARROW_UP,    BUTTON_FORWARD),
-    HeldKey::new(HID_KEY_S,           BUTTON_BACKWARD),
-    HeldKey::new(HID_KEY_ARROW_DOWN,  BUTTON_BACKWARD),
-    HeldKey::new(HID_KEY_A,           BUTTON_STRAFE_LEFT),
-    HeldKey::new(HID_KEY_D,           BUTTON_STRAFE_RIGHT),
-    HeldKey::new(HID_KEY_ARROW_LEFT,  BUTTON_TURN_LEFT),
-    HeldKey::new(HID_KEY_ARROW_RIGHT, BUTTON_TURN_RIGHT),
-    HeldKey::new(HID_KEY_SPACE,       BUTTON_FIRE),
-    HeldKey::new(HID_KEY_E,           BUTTON_USE),
-    HeldKey::new(HID_KEY_SHIFT_LEFT,  BUTTON_RUN),
-    HeldKey::new(HID_KEY_SHIFT_RIGHT, BUTTON_RUN),
-    HeldKey::new(HID_KEY_Q,           BUTTON_PREVIOUS_WEAPON),
-    HeldKey::new(HID_KEY_R,           BUTTON_NEXT_WEAPON),
-    HeldKey::new(HID_KEY_ENTER,       BUTTON_ENTER),
-    HeldKey::new(HID_KEY_ESCAPE,      BUTTON_MENU),
-    HeldKey::new(HID_KEY_TAB,         BUTTON_MAP),
-    HeldKey::new(HID_KEY_Y,           BUTTON_YES),
-    HeldKey::new(HID_KEY_BACKSPACE,   BUTTON_MENU_BACK),
+    HeldKey::new(key::W,           BUTTON_FORWARD),
+    HeldKey::new(key::ARROW_UP,    BUTTON_FORWARD),
+    HeldKey::new(key::S,           BUTTON_BACKWARD),
+    HeldKey::new(key::ARROW_DOWN,  BUTTON_BACKWARD),
+    HeldKey::new(key::A,           BUTTON_STRAFE_LEFT),
+    HeldKey::new(key::D,           BUTTON_STRAFE_RIGHT),
+    HeldKey::new(key::ARROW_LEFT,  BUTTON_TURN_LEFT),
+    HeldKey::new(key::ARROW_RIGHT, BUTTON_TURN_RIGHT),
+    HeldKey::new(key::SPACE,       BUTTON_FIRE),
+    HeldKey::new(key::E,           BUTTON_USE),
+    HeldKey::new(key::SHIFT_LEFT,  BUTTON_RUN),
+    HeldKey::new(key::SHIFT_RIGHT, BUTTON_RUN),
+    HeldKey::new(key::Q,           BUTTON_PREVIOUS_WEAPON),
+    HeldKey::new(key::R,           BUTTON_NEXT_WEAPON),
+    HeldKey::new(key::ENTER,       BUTTON_ENTER),
+    HeldKey::new(key::ESCAPE,      BUTTON_MENU),
+    HeldKey::new(key::TAB,         BUTTON_MAP),
+    HeldKey::new(key::Y,           BUTTON_YES),
+    HeldKey::new(key::BACKSPACE,   BUTTON_MENU_BACK),
 ];
 const SAVE_NAMING_BUTTONS: u32 = BUTTON_ENTER | BUTTON_MENU | BUTTON_MENU_BACK;
 const EMPTY_KEY_RING: KeyRing = KeyRing {

@@ -314,7 +314,7 @@ fn build_environment_event(environment: &HostEnvironment) -> QueuedEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nak_abi::{MOD_SHIFT, POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY};
+    use nak_abi::{POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY, key};
 
     const ARENA_END: u32 = 0x0010_0000;
     const BUDGET: u32 = 256;
@@ -331,7 +331,7 @@ mod tests {
         };
         queue.push_pointer(moving(i32::MAX, 0), 0, false);
         queue.push_pointer(moving(5, 0), 0, false);
-        queue.push_pointer(moving(1, 0), MOD_SHIFT, true);
+        queue.push_pointer(moving(1, 0), key::MOD_SHIFT, true);
         let press = PointerEvent {
             action: POINTER_ACTION_DOWN,
             buttons: POINTER_BUTTON_PRIMARY,

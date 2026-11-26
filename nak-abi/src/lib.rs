@@ -3,10 +3,15 @@
 //! `FrameContext` and `UiElement` frame types, and the `GpuPrimitive` layout read by the shader.
 #![no_std]
 
-use core::hint::cold_path;
+pub mod icon;
+pub mod key;
+mod layout;
+
 use core::ops::RangeInclusive;
 
 use bytemuck::{Pod, Zeroable};
+
+pub use layout::*;
 
 /// Magic bytes: 0x15 (ASCII 'NAK': Negative Acknowledge) followed by "NAK".
 pub const NAK_MAGIC: [u8; 4] = [0x15, b'N', b'A', b'K'];
@@ -179,12 +184,6 @@ pub const FRAME_OUTPUT_ACTIVE_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
     | FRAME_OUTPUT_WANTS_CAPTURE
     | FRAME_OUTPUT_HOVER_WAKE;
 
-/// The `MOD_*` bits of `FrameContext::modifiers` and `InputEvent::modifiers`.
-pub const MOD_SHIFT: u16 = 1 << 0;
-pub const MOD_CTRL: u16 = 1 << 1;
-pub const MOD_ALT: u16 = 1 << 2;
-pub const MOD_SUPER: u16 = 1 << 3;
-
 /// The `InputEvent::kind` of a key pressed or repeated, read with `InputEvent::key`.
 pub const EVENT_KEY_DOWN: u16 = 1;
 /// The `InputEvent::kind` of a key let go, read with `InputEvent::key`.
@@ -202,10 +201,6 @@ pub const EVENT_ENVIRONMENT: u16 = 6;
 pub const EVENT_GAMEPAD: u16 = 7;
 /// Reserved for files dropped on the View.
 pub const EVENT_DROP: u16 = 8;
-
-/// Set in `KeyEvent::logical_key` for a named key, with the `HID_KEY_*` usage of that key in the low bits. Without it the
-/// value is the Unicode scalar of the key in the layout of the keyboard, or 0.
-pub const KEY_NAMED_BIT: u32 = 0x8000_0000;
 
 /// The `PointerEvent::pointer_kind` values.
 pub const POINTER_KIND_MOUSE: u8 = 0;
@@ -236,513 +231,11 @@ pub const ENV_DARK: u16 = 1 << 0;
 pub const ENV_REDUCED_MOTION: u16 = 1 << 1;
 pub const ENV_HIGH_CONTRAST: u16 = 1 << 2;
 
-/// The USB HID usages of page `0x07` that `KeyEvent::scancode` and `FrameContext::scancodes_down` name. A scancode names the
-/// place of the key, so W A S D stay on the same keys under a Greek or an AZERTY layout.
-pub const HID_KEY_A: u8 = 0x04;
-pub const HID_KEY_B: u8 = 0x05;
-pub const HID_KEY_C: u8 = 0x06;
-pub const HID_KEY_D: u8 = 0x07;
-pub const HID_KEY_E: u8 = 0x08;
-pub const HID_KEY_F: u8 = 0x09;
-pub const HID_KEY_G: u8 = 0x0A;
-pub const HID_KEY_H: u8 = 0x0B;
-pub const HID_KEY_I: u8 = 0x0C;
-pub const HID_KEY_J: u8 = 0x0D;
-pub const HID_KEY_K: u8 = 0x0E;
-pub const HID_KEY_L: u8 = 0x0F;
-pub const HID_KEY_M: u8 = 0x10;
-pub const HID_KEY_N: u8 = 0x11;
-pub const HID_KEY_O: u8 = 0x12;
-pub const HID_KEY_P: u8 = 0x13;
-pub const HID_KEY_Q: u8 = 0x14;
-pub const HID_KEY_R: u8 = 0x15;
-pub const HID_KEY_S: u8 = 0x16;
-pub const HID_KEY_T: u8 = 0x17;
-pub const HID_KEY_U: u8 = 0x18;
-pub const HID_KEY_V: u8 = 0x19;
-pub const HID_KEY_W: u8 = 0x1A;
-pub const HID_KEY_X: u8 = 0x1B;
-pub const HID_KEY_Y: u8 = 0x1C;
-pub const HID_KEY_Z: u8 = 0x1D;
-pub const HID_KEY_1: u8 = 0x1E;
-pub const HID_KEY_2: u8 = 0x1F;
-pub const HID_KEY_3: u8 = 0x20;
-pub const HID_KEY_4: u8 = 0x21;
-pub const HID_KEY_5: u8 = 0x22;
-pub const HID_KEY_6: u8 = 0x23;
-pub const HID_KEY_7: u8 = 0x24;
-pub const HID_KEY_8: u8 = 0x25;
-pub const HID_KEY_9: u8 = 0x26;
-pub const HID_KEY_0: u8 = 0x27;
-pub const HID_KEY_ENTER: u8 = 0x28;
-pub const HID_KEY_ESCAPE: u8 = 0x29;
-pub const HID_KEY_BACKSPACE: u8 = 0x2A;
-pub const HID_KEY_TAB: u8 = 0x2B;
-pub const HID_KEY_SPACE: u8 = 0x2C;
-pub const HID_KEY_MINUS: u8 = 0x2D;
-pub const HID_KEY_EQUAL: u8 = 0x2E;
-pub const HID_KEY_BRACKET_LEFT: u8 = 0x2F;
-pub const HID_KEY_BRACKET_RIGHT: u8 = 0x30;
-pub const HID_KEY_BACKSLASH: u8 = 0x31;
-pub const HID_KEY_SEMICOLON: u8 = 0x33;
-pub const HID_KEY_QUOTE: u8 = 0x34;
-pub const HID_KEY_BACKQUOTE: u8 = 0x35;
-pub const HID_KEY_COMMA: u8 = 0x36;
-pub const HID_KEY_PERIOD: u8 = 0x37;
-pub const HID_KEY_SLASH: u8 = 0x38;
-pub const HID_KEY_CAPS_LOCK: u8 = 0x39;
-pub const HID_KEY_F1: u8 = 0x3A;
-pub const HID_KEY_F2: u8 = 0x3B;
-pub const HID_KEY_F3: u8 = 0x3C;
-pub const HID_KEY_F4: u8 = 0x3D;
-pub const HID_KEY_F5: u8 = 0x3E;
-pub const HID_KEY_F6: u8 = 0x3F;
-pub const HID_KEY_F7: u8 = 0x40;
-pub const HID_KEY_F8: u8 = 0x41;
-pub const HID_KEY_F9: u8 = 0x42;
-pub const HID_KEY_F10: u8 = 0x43;
-pub const HID_KEY_F11: u8 = 0x44;
-pub const HID_KEY_F12: u8 = 0x45;
-pub const HID_KEY_PRINT_SCREEN: u8 = 0x46;
-pub const HID_KEY_SCROLL_LOCK: u8 = 0x47;
-pub const HID_KEY_PAUSE: u8 = 0x48;
-pub const HID_KEY_INSERT: u8 = 0x49;
-pub const HID_KEY_HOME: u8 = 0x4A;
-pub const HID_KEY_PAGE_UP: u8 = 0x4B;
-pub const HID_KEY_DELETE: u8 = 0x4C;
-pub const HID_KEY_END: u8 = 0x4D;
-pub const HID_KEY_PAGE_DOWN: u8 = 0x4E;
-pub const HID_KEY_ARROW_RIGHT: u8 = 0x4F;
-pub const HID_KEY_ARROW_LEFT: u8 = 0x50;
-pub const HID_KEY_ARROW_DOWN: u8 = 0x51;
-pub const HID_KEY_ARROW_UP: u8 = 0x52;
-pub const HID_KEY_NUM_LOCK: u8 = 0x53;
-pub const HID_KEY_NUMPAD_DIVIDE: u8 = 0x54;
-pub const HID_KEY_NUMPAD_MULTIPLY: u8 = 0x55;
-pub const HID_KEY_NUMPAD_SUBTRACT: u8 = 0x56;
-pub const HID_KEY_NUMPAD_ADD: u8 = 0x57;
-pub const HID_KEY_NUMPAD_ENTER: u8 = 0x58;
-pub const HID_KEY_NUMPAD_1: u8 = 0x59;
-pub const HID_KEY_NUMPAD_2: u8 = 0x5A;
-pub const HID_KEY_NUMPAD_3: u8 = 0x5B;
-pub const HID_KEY_NUMPAD_4: u8 = 0x5C;
-pub const HID_KEY_NUMPAD_5: u8 = 0x5D;
-pub const HID_KEY_NUMPAD_6: u8 = 0x5E;
-pub const HID_KEY_NUMPAD_7: u8 = 0x5F;
-pub const HID_KEY_NUMPAD_8: u8 = 0x60;
-pub const HID_KEY_NUMPAD_9: u8 = 0x61;
-pub const HID_KEY_NUMPAD_0: u8 = 0x62;
-pub const HID_KEY_NUMPAD_DECIMAL: u8 = 0x63;
-pub const HID_KEY_INTL_BACKSLASH: u8 = 0x64;
-pub const HID_KEY_CONTEXT_MENU: u8 = 0x65;
-pub const HID_KEY_NUMPAD_EQUAL: u8 = 0x67;
-pub const HID_KEY_F13: u8 = 0x68;
-pub const HID_KEY_F14: u8 = 0x69;
-pub const HID_KEY_F15: u8 = 0x6A;
-pub const HID_KEY_F16: u8 = 0x6B;
-pub const HID_KEY_F17: u8 = 0x6C;
-pub const HID_KEY_F18: u8 = 0x6D;
-pub const HID_KEY_F19: u8 = 0x6E;
-pub const HID_KEY_F20: u8 = 0x6F;
-pub const HID_KEY_F21: u8 = 0x70;
-pub const HID_KEY_F22: u8 = 0x71;
-pub const HID_KEY_F23: u8 = 0x72;
-pub const HID_KEY_F24: u8 = 0x73;
-pub const HID_KEY_NUMPAD_COMMA: u8 = 0x85;
-pub const HID_KEY_INTL_RO: u8 = 0x87;
-pub const HID_KEY_KANA_MODE: u8 = 0x88;
-pub const HID_KEY_INTL_YEN: u8 = 0x89;
-pub const HID_KEY_CONVERT: u8 = 0x8A;
-pub const HID_KEY_NON_CONVERT: u8 = 0x8B;
-pub const HID_KEY_LANG1: u8 = 0x90;
-pub const HID_KEY_LANG2: u8 = 0x91;
-pub const HID_KEY_CONTROL_LEFT: u8 = 0xE0;
-pub const HID_KEY_SHIFT_LEFT: u8 = 0xE1;
-pub const HID_KEY_ALT_LEFT: u8 = 0xE2;
-pub const HID_KEY_SUPER_LEFT: u8 = 0xE3;
-pub const HID_KEY_CONTROL_RIGHT: u8 = 0xE4;
-pub const HID_KEY_SHIFT_RIGHT: u8 = 0xE5;
-pub const HID_KEY_ALT_RIGHT: u8 = 0xE6;
-pub const HID_KEY_SUPER_RIGHT: u8 = 0xE7;
-
 /// The id of a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `choice`, `toggle`,
 /// `checkbox`, `radio`, `slider`, `disclosure` or `link` draws it disabled. The Host does not paint a hover or a press for
 /// it, and does not hand it to a guest as `FrameContext::hover_id`, in `FrameContext::hover_ids` or as
 /// `FrameContext::clicked_id`.
 pub const DISABLED_ID: u64 = u64::MAX;
-
-/// The `CONTAINER_*` values are numbered in the order Hosts implement them, so the modes one Host lays out run from 0 to
-/// its highest.
-pub const CONTAINER_MODE_MASK: u32 = 0xF;
-pub const CONTAINER_COL: u32 = 0;
-pub const CONTAINER_ROW: u32 = 1;
-pub const CONTAINER_WRAP_GREEDY: u32 = 2;
-pub const CONTAINER_WRAP_MASONRY: u32 = 3;
-/// Lays all the children out on one line when they fit, and one child on each line when they do not.
-pub const CONTAINER_WRAP_STACK: u32 = 4;
-pub const CONTAINER_GRID: u32 = 5;
-pub const CONTAINER_INLINE: u32 = 6;
-pub const CONTAINER_WRAP_BALANCE: u32 = 7;
-pub const CONTAINER_WRAP_JUSTIFY: u32 = 8;
-pub const CONTAINER_WRAP_COLUMNS: u32 = 9;
-pub const MAIN_ALIGN_SHIFT: u32 = 4;
-pub const MAIN_ALIGN_MASK: u32 = 3 << MAIN_ALIGN_SHIFT;
-/// Scrolls the children of the container vertically inside its box, the root included, with the wheel, the keys, the
-/// overlay scrollbar and the focus. A container other than the root needs an `id` other than 0 and `DISABLED_ID` that no
-/// other scroll container of the frame has, and a leaf with it fails Pass 0.
-pub const LAYOUT_SCROLL_Y: u32 = 1 << 6;
-/// Scrolls the children of the container horizontally inside its box, the root included, with the wheel, Shift with the
-/// wheel, the arrow keys, the overlay scrollbar and the focus. A container other than the root needs an `id` other than 0
-/// and `DISABLED_ID` that no other scroll container of the frame has, and a leaf with it fails Pass 0.
-pub const LAYOUT_SCROLL_X: u32 = 1 << 7;
-// @PERF The cross alignment shares its byte with the placement. Pass 0 checks one field with a highest value per byte
-// with one `vpmaxub`, and a second one per byte made Pass 0 of the dashboard 6 % slower. The cross alignment is that
-// field, and Pass 0 reads from its highest value whether a row of the frame aligns on the baseline. The placement is
-// numbered by bits with no order between its values, so it needs no highest value. Bit 10 takes an element out of the
-// flow and bits 11 and 12 are the sticky axes, and no sticky value sets bit 10, so the Host tells an overlay by one bit.
-// `ALIGN_CENTER` and `PLACEMENT_OVERLAY` both sit below bit 11, so a guest sets them with one `ori`, and at bit 11 the
-// dashboard ran one instruction more for each card
-pub const CROSS_ALIGN_SHIFT: u32 = 8;
-pub const CROSS_ALIGN_MASK: u32 = 3 << CROSS_ALIGN_SHIFT;
-pub const ALIGN_START: u32 = 0;
-pub const ALIGN_CENTER: u32 = 1;
-pub const ALIGN_END: u32 = 2;
-pub const ALIGN_SPACE_BETWEEN: u32 = 3;
-/// The cross alignment that lines up the first baselines of the children of a row and of each line of a wrapping row
-/// or a stack. A column keeps its children at the start.
-pub const ALIGN_BASELINE: u32 = 3;
-pub const PLACEMENT_SHIFT: u32 = 10;
-/// The placement of an element. Its low bit takes the element out of the flow and its two high bits make it sticky on y
-/// and on x. The values 3 and 7 have no meaning, and a guest frame with one of them, or with a sticky element that an
-/// `ANCHOR_CENTER_*` centers, fails Pass 0. `PLACEMENT_TOP_LAYER` sets the sticky bit of x with the low bit, so a Host that
-/// lays out the top layer tests a sticky bit together with the low bit.
-pub const PLACEMENT_MASK: u32 = 7 << PLACEMENT_SHIFT;
-pub const PLACEMENT_FLOW: u32 = 0;
-pub const PLACEMENT_OVERLAY: u32 = 1;
-/// Keeps the element in the flow and holds it against the top edge of the content box of the nearest ancestor that
-/// scrolls on y, the root when none does, as sticky positioning does in CSS. It stays inside the content box of its
-/// parent, which is the whole scrolled content when the parent is that ancestor. With `ANCHOR_BLOCK_END` it holds against
-/// the bottom edge. The `y` of an `EXT_OFFSET` block sets its distance from that edge, in pixels or in thousandths of the
-/// height of that content box. The element with its children draws after the flow siblings written before the next
-/// overlay sibling, and after all of them when no overlay sibling follows it.
-pub const PLACEMENT_STICKY_Y: u32 = 2;
-/// Keeps the element in the flow and holds it against the left edge of the content box of the nearest ancestor that
-/// scrolls on x, the root when none does, as sticky positioning does in CSS. It stays inside the content box of its
-/// parent, which is the whole scrolled content when the parent is that ancestor. With `ANCHOR_INLINE_END` it holds against
-/// the right edge. The `x` of an `EXT_OFFSET` block sets its distance from that edge, in pixels or in thousandths of the
-/// width of that content box. The element with its children draws after the flow siblings written before the next
-/// overlay sibling, and after all of them when no overlay sibling follows it.
-pub const PLACEMENT_STICKY_X: u32 = 4;
-/// Sticks on both axes, each to the nearest ancestor that scrolls on it, as `PLACEMENT_STICKY_Y` and `PLACEMENT_STICKY_X`
-/// do.
-pub const PLACEMENT_STICKY_XY: u32 = 6;
-pub const PLACEMENT_TOP_LAYER: u32 = 5;
-/// Keeps a container with `LAYOUT_SCROLL_Y` at the bottom of its content while the content grows, as a chat does. The
-/// container opens at its bottom. A user scroll up lets it go, and a scroll back to the bottom, End or the thumb dragged to
-/// the bottom keeps it there again. An element with it and no `LAYOUT_SCROLL_Y` fails Pass 0.
-pub const LAYOUT_STICK_TO_BOTTOM: u32 = 1 << 13;
-pub const LAYOUT_EXPAND_W: u32 = 1 << 14;
-pub const LAYOUT_EXPAND_H: u32 = 1 << 15;
-/// Reads `width` as thousandths (`0..=1000`) of the inner width of the parent, and a value above 1000 counts as 1000.
-pub const LAYOUT_WIDTH_PERMILLE: u32 = 1 << 16;
-pub const LAYOUT_HEIGHT_PERMILLE: u32 = 1 << 17;
-/// Puts an overlay against the inline end of the inner box of its parent, its right edge in a text read left to right.
-pub const ANCHOR_INLINE_END: u32 = 1 << 18;
-/// Puts an overlay against the block end of the inner box of its parent, its bottom edge.
-pub const ANCHOR_BLOCK_END: u32 = 1 << 19;
-pub const ANCHOR_CENTER_INLINE: u32 = 1 << 20;
-pub const ANCHOR_CENTER_BLOCK: u32 = 1 << 21;
-pub const WATCH_SHIFT: u32 = 22;
-pub const WATCH_MASK: u32 = 3 << WATCH_SHIFT;
-pub const WATCH_NONE: u32 = 0;
-/// Hands the guest the `WatchEntry` of the element in every frame, and runs `render()` when its `w`, `h`, `dev_inner_w`,
-/// `dev_inner_h` or `WATCH_FLAG_VISIBLE` changes or the element first gets one. The id of the element is unique in the
-/// frame and neither 0 nor `DISABLED_ID`.
-pub const WATCH_SIZE_AND_VISIBILITY: u32 = 1;
-/// Like `WATCH_SIZE_AND_VISIBILITY`, and also runs `render()` when the scroll, the content size, the anchor or `rendered_h`
-/// changes.
-pub const WATCH_SCROLL: u32 = 2;
-pub const LEAF_KIND_SHIFT: u32 = 24;
-pub const LEAF_KIND_MASK: u32 = 3 << LEAF_KIND_SHIFT;
-pub const LEAF_BOX: u32 = 0;
-/// Marks a text input. In a guest frame `text_offset` points at a 4-byte aligned `u32` length followed by
-/// `text_len` bytes in `.data + .bss` or the heap, so `text_len` is the capacity.
-/// Pass 0 copies the first `len` bytes and drops `\n` and `\r` from a field without `LAYOUT_TEXT_WRAP`, and `text_len`
-/// becomes the length it kept. The Host draws the caret and the selection of the field with focus.
-pub const LEAF_TEXT_INPUT: u32 = 1;
-/// Marks a picture. With the width and the height of its pixels in the `EXT_IMAGE` block of its ext record, `text_offset`
-/// and `text_len` reference a buffer of premultiplied `[R, G, B, A]` pixels in the Arena, as `Ui::pixels` writes it.
-/// Without an `EXT_IMAGE` block, or with one whose word 0 is 0, they point at the bytes of a PNG, JPEG or WebP file, as
-/// `Ui::image_bytes` writes it, and the Host reads the size of the picture from the header of the file. A file the Host
-/// cannot read draws the broken image, `bg_color` in the box with a natural size of 0 by 0. The block holds how the
-/// picture fits the box, the sampler and the opacity. The Host draws the picture over `bg_color` with SDF rounded corners
-/// and border.
-pub const LEAF_PIXELS: u32 = 2;
-pub const LAYOUT_TEXT_WRAP: u32 = 1 << 26;
-pub const LAYOUT_NO_SELECT: u32 = 1 << 27;
-pub const LAYOUT_SHOW_ON_HOVER: u32 = 1 << 28;
-/// Leaves the overlay scrollbars of a scroll container undrawn, for a strip of tabs, a carousel or a scrollbar the guest
-/// draws. The container still scrolls with the wheel, the keys and the focus.
-pub const LAYOUT_HIDE_SCROLLBAR: u32 = 1 << 29;
-/// Set by the Host on its copy of an element whose ext record holds an `EXT_VIRTUAL_LIST` block. A guest frame with it
-/// fails Pass 0.
-pub const LAYOUT_HOST_VIRTUAL: u32 = 1 << 30;
-/// Set by the Host on its copy of a `LEAF_PIXELS` element and of an element whose ext record holds a `Sizing` block. A
-/// guest frame with it fails Pass 0.
-pub const LAYOUT_HOST_SIZED: u32 = 1 << 31;
-/// The low 10 bits of `UiElement::font_size`, the size of the font in pixels from 1 to 1023.
-pub const FONT_PX_MASK: u16 = 0x03FF;
-/// The size in pixels the Host draws a text at when the low 10 bits of its `font_size` are 0.
-pub const DEFAULT_FONT_PX: u16 = 14;
-/// Draws the text of an element bold.
-pub const FONT_BOLD: u16 = 1 << 10;
-/// Draws the text of an element italic.
-pub const FONT_ITALIC: u16 = 1 << 11;
-/// Draws the text of an element in the monospace font, where every character has the same advance.
-pub const FONT_MONO: u16 = 1 << 12;
-/// Draws a line under every line of the text of an element, in its `text_color`.
-pub const FONT_UNDERLINE: u16 = 1 << 13;
-/// Draws a line through every line of the text of an element, in its `text_color`.
-pub const FONT_STRIKETHROUGH: u16 = 1 << 14;
-/// The bit of `UiElement::font_size` no meaning holds yet, 0 in every element.
-pub const FONT_RESERVED_BITS: u16 = 1 << 15;
-pub const ROLE_NONE: u8 = 0;
-pub const ROLE_BUTTON: u8 = 1;
-pub const ROLE_LINK: u8 = 2;
-pub const ROLE_TEXT_INPUT: u8 = 3;
-pub const ROLE_CHECKBOX: u8 = 4;
-pub const ROLE_SWITCH: u8 = 5;
-pub const ROLE_TAB: u8 = 6;
-pub const ROLE_HEADING: u8 = 7;
-pub const ROLE_DIALOG: u8 = 8;
-pub const ROLE_BANNER: u8 = 9;
-pub const ROLE_PROGRESS: u8 = 10;
-pub const ROLE_IMAGE: u8 = 11;
-pub const ROLE_RADIO: u8 = 12;
-pub const ROLE_RADIO_GROUP: u8 = 13;
-pub const ROLE_SLIDER: u8 = 14;
-pub const MAX_ROLE: u8 = ROLE_SLIDER;
-pub const DIR_MASK: u8 = 0b11;
-pub const DIR_INHERIT: u8 = 0;
-pub const DIR_LTR: u8 = 1;
-pub const DIR_RTL: u8 = 2;
-pub const DIR_AUTO: u8 = 3;
-/// Shift of the three bits of the heading level in `UiElement::dir_and_level`, 0 for none and 1 to 6 for the levels.
-pub const HEADING_LEVEL_SHIFT: u8 = 2;
-pub const HEADING_LEVEL_MASK: u8 = 0b111 << HEADING_LEVEL_SHIFT;
-pub const MAX_HEADING_LEVEL: u8 = 6;
-/// The bits 5 to 7 of `UiElement::dir_and_level`, 0 in every element.
-pub const DIR_AND_LEVEL_RESERVED_BITS: u8 = 0b111 << 5;
-pub const A11Y_DISABLED: u16 = 1 << 0;
-pub const A11Y_TOGGLED: u16 = 1 << 1;
-pub const A11Y_SELECTED: u16 = 1 << 2;
-pub const A11Y_EXPANDED: u16 = 1 << 3;
-pub const A11Y_INVALID: u16 = 1 << 4;
-pub const A11Y_READ_ONLY: u16 = 1 << 5;
-pub const A11Y_PASSWORD: u16 = 1 << 6;
-pub const A11Y_MODAL: u16 = 1 << 7;
-pub const A11Y_LIVE: u16 = 1 << 8;
-pub const A11Y_BUSY: u16 = 1 << 9;
-/// The `A11Y_*` bits, and every other bit of `UiElement::a11y_flags` is 0.
-pub const A11Y_KNOWN_BITS: u16 = (1 << 10) - 1;
-/// The most `u32` words an ext table at `FrameContext::ext_offset` holds, which is also the largest `UiElement::ext_idx`.
-pub const MAX_EXT_WORDS: u32 = MAX_FRAME_ARENA_SIZE / 4;
-/// Set in the mask word of an ext record when a block of 4 words with the paint of the element under the pointer follows the mask.
-pub const EXT_HOVER_PAINT: u32 = 1 << 0;
-/// Set in the mask word of an ext record when a block of 4 words with the paint of the pressed element follows, after the hover block when both are there.
-pub const EXT_ACTIVE_PAINT: u32 = 1 << 1;
-/// Shift of the six field bits of the hover block in the mask word.
-pub const EXT_HOVER_FIELDS_SHIFT: u32 = 2;
-/// Shift of the six field bits of the active block in the mask word.
-pub const EXT_ACTIVE_FIELDS_SHIFT: u32 = 8;
-/// Field bit of a paint block whose word 0 replaces `bg_color`.
-pub const EXT_PAINT_BG: u32 = 1 << 0;
-/// Field bit of a paint block whose word 1 replaces `border_color`.
-pub const EXT_PAINT_BORDER_COLOR: u32 = 1 << 1;
-/// Field bit of a paint block whose word 2 replaces `text_color`.
-pub const EXT_PAINT_TEXT_COLOR: u32 = 1 << 2;
-/// Field bit of a paint block whose bits 0 to 15 of word 3 replace `corner_radius`. Word 3 holds bytes 52 to 56 of `UiElement` as a little endian `u32`.
-pub const EXT_PAINT_RADIUS: u32 = 1 << 3;
-/// Field bit of a paint block whose bits 16 to 23 of word 3 replace `border_width`.
-pub const EXT_PAINT_BORDER_WIDTH: u32 = 1 << 4;
-/// Field bit of a paint block whose bits 24 to 31 of word 3 replace `shadow_blur`.
-pub const EXT_PAINT_SHADOW: u32 = 1 << 5;
-/// Set in the mask word of an ext record when a sizing block of 4 words follows the paint blocks, word 0 `min_w | max_w << 16`,
-/// word 1 `min_h | max_h << 16`, the low 16 bits of word 2 the gap between two lines plus one, the high 16 bits of word 2
-/// and word 3 zero. A bound of 0 is not set, and a word 2 of 0 leaves the gap between two lines at `UiElement::gap`.
-/// The bounds and the gap are logical pixels, and the Host caps a bound at 65,535 device pixels.
-pub const EXT_SIZING: u32 = 1 << 14;
-/// Set in the mask word of an ext record when a block of 6 words with the lengths of the element at the floor of a track
-/// follows the sizing block. Word 0 is `padding[0] | padding[1] << 16`, word 1 `padding[2] | padding[3] << 16`, word 2
-/// `gap | font_px << 16`, word 3 `radius | blur << 16 | flags << 24`, word 4 `width | height << 16`, and word 5 the name of
-/// the track in its low 8 bits with the high 24 bits zero. The lengths are logical pixels.
-///
-/// The Host gives each length whose `CQ_LERP_*` flag is set `floor + (written - floor) * t`, with `t` the progress of the
-/// nearest `EXT_CQ_TRACK` above the element whose name is the name of the block, and any track for the name 0. An element
-/// with no such track keeps the lengths it wrote, and so does a width or a height the element does not set in pixels. A
-/// block with no flag of a length, with a high bit in word 5, with `CQ_LERP_FONT_SIZE` and a font of 0 or past
-/// `FONT_PX_MASK`, or with `CQ_LERP_WIDTH` or `CQ_LERP_HEIGHT` and a size of 0 fails Pass 0.
-pub const EXT_CQ_LERP: u32 = 1 << 15;
-/// The flag of an `EXT_CQ_LERP` block that takes `t` along a straight line between the floor and the ceil of its track,
-/// where without it `t` follows a smoothstep.
-pub const CQ_LERP_LINEAR: u8 = 1;
-/// The flag of an `EXT_CQ_LERP` block whose four paddings follow the track.
-pub const CQ_LERP_PADDING: u8 = 1 << 1;
-/// The flag of an `EXT_CQ_LERP` block whose gap follows the track.
-pub const CQ_LERP_GAP: u8 = 1 << 2;
-/// The flag of an `EXT_CQ_LERP` block whose font size in pixels follows the track.
-pub const CQ_LERP_FONT_SIZE: u8 = 1 << 3;
-/// The flag of an `EXT_CQ_LERP` block whose corner radius follows the track.
-pub const CQ_LERP_RADIUS: u8 = 1 << 4;
-/// The flag of an `EXT_CQ_LERP` block whose shadow blur follows the track.
-pub const CQ_LERP_SHADOW: u8 = 1 << 5;
-/// The flag of an `EXT_CQ_LERP` block whose width in pixels follows the track.
-pub const CQ_LERP_WIDTH: u8 = 1 << 6;
-/// The flag of an `EXT_CQ_LERP` block whose height in pixels follows the track.
-pub const CQ_LERP_HEIGHT: u8 = 1 << 7;
-/// The flags of an `EXT_CQ_LERP` block that name a length.
-pub const CQ_LERP_LENGTH_FLAGS: u8 = CQ_LERP_PADDING
-    | CQ_LERP_GAP
-    | CQ_LERP_FONT_SIZE
-    | CQ_LERP_RADIUS
-    | CQ_LERP_SHADOW
-    | CQ_LERP_WIDTH
-    | CQ_LERP_HEIGHT;
-/// The bit of word 3 of an `EXT_CQ_LERP` block where its flags start.
-pub const CQ_LERP_FLAGS_SHIFT: u32 = 24;
-/// Set in the mask word of an overlay or a sticky element whose ext record holds an offset block of 2 words after the
-/// lengths block, the `i32` offsets `x` and `y`. They move an overlay from where its anchors put it, and they hold a sticky
-/// element that far inside the edge it sticks to. An offset is in pixels up to `MAX_OFFSET_PX` either way, or with
-/// `EXT_OFFSET_X_PERMILLE` or `EXT_OFFSET_Y_PERMILLE` in thousandths up to `MAX_OFFSET_PERMILLE` either way. The search for
-/// an equal record skips a record with an offset.
-pub const EXT_OFFSET: u32 = 1 << 16;
-/// Set in the mask word of an ext record when a track block of 2 words follows the offset block, word 0
-/// `floor | ceil << 16` in logical pixels and word 1 the name of the track in its low 8 bits with the high 24 bits zero,
-/// where 0 is no name. The progress `t` of the track is 0 up to an inner width of `floor`, 1 from `ceil` on, and goes from
-/// 0 to 1 between the two. A block with `floor >= ceil` or a high bit in word 1 fails Pass 0.
-pub const EXT_CQ_TRACK: u32 = 1 << 17;
-/// Set in the mask word of the ext record of a column inside a scroll container that holds only the rows near the view,
-/// when a block of 2 `u32` words follows the track block. Word 0 `above_h` is the estimated height of the rows above the
-/// first written row and word 1 `below_h` the estimated height of the rows below the last written row, in logical pixels up
-/// to `MAX_VIRTUAL_PX` each, and 0 where that end of the list is written. The view of the list is the scrollport of its
-/// nearest ancestor with `LAYOUT_SCROLL_Y`. The Host makes the column `above_h + written + below_h` tall, places the
-/// written rows `above_h` below its top inside its padding, and with `WATCH_SCROLL` wakes the guest only when the view
-/// comes within half a view height of an end of the written rows that is no end of the list. The block fails Pass 0 on the
-/// root, on an element that is no column, scrolls, is a leaf or has text, and on a main alignment other than start. It
-/// fails as well with a height the guest sets, as `height`, `LAYOUT_EXPAND_H`, `LAYOUT_HEIGHT_PERMILLE`, or `min_h` or
-/// `max_h` of a sizing block.
-pub const EXT_VIRTUAL_LIST: u32 = 1 << 18;
-/// Set in the mask word of the ext record of a `LEAF_PIXELS` element when an image block of 4 words follows the virtual
-/// block. Word 0 is `src_w | src_h << 16`, the width and the height of the pixels, which are the logical size of the
-/// picture, and 0 for the bytes of an encoded file. Word 1 holds an `IMAGE_FIT_*` value in bits 0 to 2,
-/// `IMAGE_PIXELATED` and the transparency `255 - opacity` from `IMAGE_TRANSPARENCY_SHIFT`, with every other bit 0. Words
-/// 2 and 3 are reserved for the `alt` text and 0. With one of `width` and `height` set and the other 0, the other follows
-/// the aspect of the picture. A fit past `IMAGE_FIT_NONE`, another bit in word 1, a reserved word other than 0, and the
-/// block on an element that is not a `LEAF_PIXELS` fail Pass 0.
-pub const EXT_IMAGE: u32 = 1 << 19;
-/// Scales the picture to the largest size of its aspect inside the content box, as the `contain` of CSS `object-fit`
-/// does. A word 1 of 0 draws it this way, linear and opaque.
-pub const IMAGE_FIT_CONTAIN: u32 = 0;
-/// Scales the picture to the smallest size of its aspect that covers the content box and cuts what passes the box, as
-/// the `cover` of CSS `object-fit` does.
-pub const IMAGE_FIT_COVER: u32 = 1;
-/// Stretches the picture over the content box, as the `fill` of CSS `object-fit` does.
-pub const IMAGE_FIT_FILL: u32 = 2;
-/// Draws the picture at the smaller of `IMAGE_FIT_NONE` and `IMAGE_FIT_CONTAIN`, as the scale down of CSS `object-fit`
-/// does.
-pub const IMAGE_FIT_SCALE_DOWN: u32 = 3;
-/// Draws the picture at its logical size, centered and cut by the box, as the `none` of CSS `object-fit` does.
-pub const IMAGE_FIT_NONE: u32 = 4;
-pub const IMAGE_FIT_MASK: u32 = 7;
-/// Draws each pixel of the screen from the nearest pixel of the picture, where without it the Host filters between them.
-pub const IMAGE_PIXELATED: u32 = 1 << 3;
-pub const IMAGE_TRANSPARENCY_SHIFT: u32 = 8;
-/// The bits word 1 of an image block may set.
-pub const IMAGE_MODE_BITS: u32 =
-    IMAGE_FIT_MASK | IMAGE_PIXELATED | 0xFF << IMAGE_TRANSPARENCY_SHIFT;
-/// Set in the mask word of an ext record for a draggable element. A left press on the element starts a guest pointer drag in
-/// the Host, keeps page text selection off, locks the element cursor icon until release, and wakes the guest on pointer move,
-/// release and cancel.
-pub const EXT_DRAG_CAPTURE: u32 = 1 << 21;
-/// Shift of the four-bit `CURSOR_*` hint in the mask word of an ext record.
-pub const EXT_CURSOR_SHIFT: u32 = 22;
-/// Four-bit `CURSOR_*` hint field in the mask word of an ext record.
-pub const EXT_CURSOR_MASK: u32 = 0xF << EXT_CURSOR_SHIFT;
-/// Defers the cursor shape to an ancestor or to the Host default for the element.
-pub const CURSOR_AUTO: u8 = 0;
-/// Standard arrow cursor.
-pub const CURSOR_DEFAULT: u8 = 1;
-/// Pointing hand cursor for interactive controls.
-pub const CURSOR_POINTER: u8 = 2;
-/// Text I-beam cursor.
-pub const CURSOR_TEXT: u8 = 3;
-/// Horizontal column resize cursor.
-pub const CURSOR_COL_RESIZE: u8 = 4;
-/// Vertical row resize cursor.
-pub const CURSOR_ROW_RESIZE: u8 = 5;
-/// Top-left to bottom-right diagonal resize cursor.
-pub const CURSOR_NWSE_RESIZE: u8 = 6;
-/// Top-right to bottom-left diagonal resize cursor.
-pub const CURSOR_NESW_RESIZE: u8 = 7;
-/// Four-way move cursor.
-pub const CURSOR_MOVE: u8 = 8;
-/// Open hand cursor for grabbable items.
-pub const CURSOR_GRAB: u8 = 9;
-/// Closed hand cursor while dragging a grabbed item.
-pub const CURSOR_GRABBING: u8 = 10;
-/// Precision crosshair cursor.
-pub const CURSOR_CROSSHAIR: u8 = 11;
-/// Action not allowed cursor.
-pub const CURSOR_NOT_ALLOWED: u8 = 12;
-/// Largest valid `CURSOR_*` value. Higher values fail Pass 0.
-pub const MAX_CURSOR: u8 = CURSOR_NOT_ALLOWED;
-/// Shift of the `BORDER_*` sides that draw the border of an element in the mask word of an ext record. With no side set the
-/// border draws all four.
-pub const EXT_BORDER_SIDES_SHIFT: u32 = 26;
-pub const EXT_BORDER_SIDES_MASK: u32 = 0xF << EXT_BORDER_SIDES_SHIFT;
-/// Reads the `x` of an offset block in thousandths of the inner width of the parent of an overlay, and of the width of the
-/// content box of the ancestor a sticky element sticks to on x.
-pub const EXT_OFFSET_X_PERMILLE: u32 = 1 << 30;
-/// Reads the `y` of an offset block in thousandths of the inner height of the parent of an overlay, and of the height of
-/// the content box of the ancestor a sticky element sticks to on y.
-pub const EXT_OFFSET_Y_PERMILLE: u32 = 1 << 31;
-/// The sides of `EXT_BORDER_SIDES_MASK` and of `GpuPrimitive::border_width_and_sides`, in the order of `UiElement::padding`.
-pub const BORDER_TOP: u8 = 1;
-pub const BORDER_RIGHT: u8 = 1 << 1;
-pub const BORDER_BOTTOM: u8 = 1 << 2;
-pub const BORDER_LEFT: u8 = 1 << 3;
-/// The largest offset in pixels of an offset block, and its negative the smallest.
-pub const MAX_OFFSET_PX: i32 = 1 << 29;
-/// The largest offset in thousandths of an offset block, ten times its base, and its negative the smallest. The base is
-/// the inner width or height of the parent of an overlay and of the content box a sticky element sticks to.
-pub const MAX_OFFSET_PERMILLE: i32 = 10_000;
-/// The largest `above_h` and `below_h` of an `EXT_VIRTUAL_LIST` block in logical pixels.
-pub const MAX_VIRTUAL_PX: u32 = 1 << 29;
-/// The bits of an ext mask word the Host knows, and a mask with any other bit fails Pass 0.
-pub const EXT_MASK_BITS: u32 = ((1 << 15) - 1)
-    | EXT_CQ_LERP
-    | EXT_OFFSET
-    | EXT_CQ_TRACK
-    | EXT_VIRTUAL_LIST
-    | EXT_IMAGE
-    | EXT_DRAG_CAPTURE
-    | EXT_CURSOR_MASK
-    | EXT_BORDER_SIDES_MASK
-    | EXT_OFFSET_X_PERMILLE
-    | EXT_OFFSET_Y_PERMILLE;
-/// The words of one paint block of an ext record.
-pub const EXT_PAINT_BLOCK_WORDS: usize = 4;
-pub const EXT_SIZING_BLOCK_WORDS: usize = 4;
-pub const EXT_CQ_LERP_BLOCK_WORDS: usize = 6;
-pub const EXT_OFFSET_BLOCK_WORDS: usize = 2;
-pub const EXT_CQ_TRACK_BLOCK_WORDS: usize = 2;
-pub const EXT_VIRTUAL_LIST_BLOCK_WORDS: usize = 2;
-pub const EXT_IMAGE_BLOCK_WORDS: usize = 4;
-pub const MAX_EXT_RECORD_WORDS: usize = count_ext_record_words(EXT_MASK_BITS);
-pub const TEXT_INPUT_HEADER_SIZE: usize = size_of::<u32>();
-
-/// Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`) and the extension (`56..64B`).
-pub const UI_ELEMENT_HOT_SIZE: usize = 40;
 
 /// SDF rounded box with solid inner border and optional inline drop shadow.
 pub const PRIM_KIND_BOX: u32 = 0;
@@ -763,62 +256,8 @@ pub const IMAGE_SLOT_NONE: u32 = 0xFF_FFFF;
 /// show what lies under its box.
 pub const PRIM_KIND_SHADOW: u32 = 3;
 
-/// A cross. Every `ICON_*` is a Private Use Area character the Host draws at every font size, one em wide, in the
-/// `text_color` of its element.
-pub const ICON_CLOSE: char = '\u{E000}';
-/// Three horizontal bars.
-pub const ICON_MENU: char = '\u{E001}';
-/// A circular arrow.
-pub const ICON_RELOAD: char = '\u{E002}';
-/// A square split by a vertical line.
-pub const ICON_SPLIT: char = '\u{E003}';
-/// Angle brackets around a slash, the DevTools mark.
-pub const ICON_DEVTOOLS: char = '\u{E004}';
-/// A warning triangle.
-pub const ICON_WARNING: char = '\u{E005}';
-/// A plus inside a square.
-pub const ICON_NEW_VIEW: char = '\u{E006}';
-/// A gear.
-pub const ICON_SETTINGS: char = '\u{E007}';
-/// A page with a folded corner and two lines.
-pub const ICON_LICENSES: char = '\u{E008}';
-/// A horizontal bar, as wide as the bar of `ICON_PLUS`.
-pub const ICON_MINUS: char = '\u{E009}';
-/// A plus.
-pub const ICON_PLUS: char = '\u{E00A}';
-/// A check mark.
-pub const ICON_CHECK: char = '\u{E00B}';
-/// Two diagonal corner resize lines in the bottom right.
-pub const ICON_RESIZE_CORNER: char = '\u{E00C}';
-/// Two vertical resize lines for horizontal edge dragging, outer line shorter.
-pub const ICON_RESIZE_X: char = '\u{E00D}';
-/// Two horizontal resize lines for vertical edge dragging, outer line shorter.
-pub const ICON_RESIZE_Y: char = '\u{E00E}';
-/// A chevron that points right, the mark of a closed disclosure.
-pub const ICON_CHEVRON_RIGHT: char = '\u{E00F}';
-/// A chevron that points down, the mark of an open disclosure.
-pub const ICON_CHEVRON_DOWN: char = '\u{E010}';
+/// Number of built-in `icon::*` PUA characters the Host rasterizes.
 pub const ICON_COUNT: u32 = 17;
-const EXT_LAYOUT_COMPONENTS: u32 =
-    EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK | EXT_VIRTUAL_LIST | EXT_IMAGE;
-const EXT_LAYOUT_SHIFT: u32 = EXT_LAYOUT_COMPONENTS.trailing_zeros();
-const EXT_LAYOUT_SETS: usize = 1 << EXT_LAYOUT_COMPONENTS.count_ones();
-// The words of the layout blocks of every set of layout components, at the bits of the set from `EXT_LAYOUT_SHIFT` up
-static EXT_LAYOUT_WORDS: [u8; EXT_LAYOUT_SETS] = {
-    let mut words = [0; EXT_LAYOUT_SETS];
-    let mut set = 0;
-    while set < EXT_LAYOUT_SETS {
-        let mask = (set as u32) << EXT_LAYOUT_SHIFT;
-        words[set] = (EXT_SIZING_BLOCK_WORDS * (mask & EXT_SIZING != 0) as usize
-            + EXT_CQ_LERP_BLOCK_WORDS * (mask & EXT_CQ_LERP != 0) as usize
-            + EXT_OFFSET_BLOCK_WORDS * (mask & EXT_OFFSET != 0) as usize
-            + EXT_CQ_TRACK_BLOCK_WORDS * (mask & EXT_CQ_TRACK != 0) as usize
-            + EXT_VIRTUAL_LIST_BLOCK_WORDS * (mask & EXT_VIRTUAL_LIST != 0) as usize
-            + EXT_IMAGE_BLOCK_WORDS * (mask & EXT_IMAGE != 0) as usize) as u8;
-        set += 1;
-    }
-    words
-};
 
 /// App identity, runtime sizes, title and description that `nak_main!` places in the non-alloc `.nak_manifest` ELF section
 /// for `nak-pack`. The title and the description are UTF-8 padded with zero bytes, and an all zero field holds none.
@@ -932,37 +371,9 @@ pub const fn is_in_valid_range(size: u16, min: u16, end: u16) -> bool {
     size >= min && (end == 0 || size < end)
 }
 
-/// The words of the ext record that starts with `mask`, the mask word and one block for each component the mask names.
-// @PERF A record with paints only, the most common one, adds its two paint bits and reads no table, because rv32im has
-// no instruction for count_ones and a guest runs this for every record its search steps over. A record with a layout
-// block takes the words of its layout blocks with one load, so a new layout component adds no work to any record. As
-// a sum with one term for each component, the two `cq` blocks made the render of the dashboard guest 3 % slower, and
-// with the short path it measured 7 % faster than before them
-// @PERF Inline on the Host, where a block lookup clears the bits from its component up and the test of the layout
-// components folds away for the sizing block. Out of line, the solve of 10,000 cards with a baked `max_w` measured 3 %
-// slower
-#[cfg_attr(not(target_arch = "riscv32"), inline(always))]
-pub const fn count_ext_record_words(mask: u32) -> usize {
-    let has_hover = mask & EXT_HOVER_PAINT != 0;
-    let has_active = mask & EXT_ACTIVE_PAINT != 0;
-    let words = 1 + EXT_PAINT_BLOCK_WORDS * (has_hover as usize + has_active as usize);
-    if mask & EXT_LAYOUT_COMPONENTS == 0 {
-        return words;
-    }
-    cold_path();
-    words + EXT_LAYOUT_WORDS[((mask & EXT_LAYOUT_COMPONENTS) >> EXT_LAYOUT_SHIFT) as usize] as usize
-}
-
-/// The words of the ext record that starts with `mask` before the block of `component`, the mask word included, since the
-/// blocks follow the order of their bits.
-#[cfg_attr(not(target_arch = "riscv32"), inline(always))]
-pub const fn count_ext_words_before(mask: u32, component: u32) -> usize {
-    count_ext_record_words(mask & (component - 1))
-}
-
 /// Whether `ch` is a character a title or a description of an app never holds. These are the C0 and C1 controls,
-/// DEL, the BiDi controls, the line and paragraph separators and the three Private Use ranges, where the `ICON_*` of
-/// the Host lie.
+/// DEL, the BiDi controls, the line and paragraph separators and the three Private Use ranges, where the `icon::*`
+/// characters of the Host lie.
 pub const fn is_forbidden_metadata_char(ch: char) -> bool {
     matches!(
         ch,
@@ -1323,7 +734,7 @@ pub struct FrameContext {
     /// `UiElement` and reads sizes and positions in logical pixels, apart from `WatchEntry::dev_inner_w` and
     /// `dev_inner_h`.
     pub scale_permille     : u16,
-    /// The `MOD_*` keys held when the Host built this frame.
+    /// The `key::MOD_*` keys held when the Host built this frame.
     pub modifiers          : u16,
     /// The logical pixel of the pointer relative to the View, rounded down, or -1 outside it. During the drag of an
     /// `EXT_DRAG_CAPTURE` element it follows the pointer past the edges of the View, where it can be negative. With
@@ -1409,7 +820,7 @@ pub struct FrameContext {
     pub title_len          : u16,
     /// Reserved, 0, the count of the submissions at `sqe_offset`.
     pub sqe_count          : u16,
-    /// One bit for each `HID_KEY_*` scancode held while this View receives the keys, scancode `n` at bit `n % 64` of
+    /// One bit for each `key::*` scancode held while this View receives the keys, scancode `n` at bit `n % 64` of
     /// word `n / 64`.
     pub scancodes_down     : [u64; 4],
     /// Reserved for completions of the Host, 0.
@@ -1436,7 +847,7 @@ impl FrameContext {
         self.input_flags & FRAME_INPUT_HIDDEN != 0
     }
 
-    /// Whether the key at `scancode`, a `HID_KEY_*`, is held.
+    /// Whether the key at `scancode`, a `key::*` HID usage, is held.
     #[inline]
     pub const fn is_scancode_down(&self, scancode: u8) -> bool {
         (self.scancodes_down[(scancode / 64) as usize] >> (scancode % 64)) & 1 != 0
@@ -1516,7 +927,7 @@ pub struct WatchEntry {
     pub flags         : u32,
 }
 
-/// One event of the input region, an `EVENT_*` kind, the `MOD_*` keys held and 28 bytes of payload read with the method
+/// One event of the input region, an `EVENT_*` kind, the `key::MOD_*` keys held and 28 bytes of payload read with the method
 /// of the kind.
 /// A guest skips a kind it does not know.
 #[repr(C, align(4))]
@@ -1564,12 +975,12 @@ impl InputEvent {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct KeyEvent {
-    /// The `HID_KEY_*` place of the key.
+    /// The `key::*` place of the key.
     pub scancode    : u16,
     /// 1 for a key held long enough to repeat, 0 for the first press and for a release.
     pub repeat      : u8,
     pub reserved0   : u8,
-    /// The Unicode scalar of the key in the layout of the keyboard, `KEY_NAMED_BIT` with the `HID_KEY_*` usage of a named key
+    /// The Unicode scalar of the key in the layout of the keyboard, `key::NAMED_BIT` with the `key::*` usage of a named key
     /// (Enter, Tab, Escape, Backspace, Delete, Space, the arrows, Home, End, Page Up, Page Down, F1 to F24), or 0.
     pub logical_key : u32,
     pub reserved    : [u32; 5],
@@ -1614,7 +1025,7 @@ pub struct PointerEvent {
 /// of a page and a positive `dx_subpx` scrolls right. It arrives under the capture, and outside it over an element with no
 /// scroll container around it that overflows on the axis of the larger part of the wheel and no focused text area that
 /// scrolls on that axis, once 150 ms passed since a scroll container or that text area last took the wheel. Outside the
-/// capture a wheel of no length never arrives. A wheel the user turns with Shift arrives as it was turned, with `MOD_SHIFT`.
+/// capture a wheel of no length never arrives. A wheel the user turns with Shift arrives as it was turned, with `key::MOD_SHIFT`.
 #[rustfmt::skip]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -2045,7 +1456,4 @@ const _: () = {
     assert!(size_of::<WireResponse>() == 12);
     assert!(MAX_IMAGE_SIZE <= u32::MAX as u64);
     assert!(MAX_SYM_SIZE <= u32::MAX as u64);
-
-    // 7. The layout components of an ext mask lie side by side, so every set of them has one entry of `EXT_LAYOUT_WORDS`
-    assert!(EXT_LAYOUT_COMPONENTS >> EXT_LAYOUT_SHIFT == EXT_LAYOUT_SETS as u32 - 1);
 };

@@ -107,8 +107,7 @@ const VIEWER: u64 = nak_ui::id("viewer");
 const PHOTO_PREVIOUS: u64 = nak_ui::id("photo_previous");
 const PHOTO_NEXT: u64 = nak_ui::id("photo_next");
 const THUMBNAIL_ID_NAME: &str = "thumbnail";
-// The height the track of the Gallery gives the viewer at the inner width of 1,192 of the view of 1,280
-const VIEWER_HEIGHT_IN_GALLERY_VIEW: i32 = 545;
+const TALLER_GALLERY_VIEW: [u16; 2] = [1280, 900];
 const SELECTED_BORDER: u8 = 2;
 const SLOT_BITS: u32 = 0x00FF_FFFF;
 
@@ -2015,25 +2014,6 @@ fn the_viewer_of_the_showcase_gallery_cycles_through_its_seven_photos_both_ways(
     assert_eq!(find_viewer_photo(&view), GALLERY_PHOTOS.len() - 1);
 }
 
-// Catches a viewer at one height whatever the width of the Gallery, and a height off the straight line between the two
-// ends of its track, with one frame of the guest solved at three widths. The panel is 88 px narrower than the view, so the
-// views of 960, 1,163 and 1,800 give inner widths of 872, 1,075 and 1,712.
-#[test]
-fn the_viewer_of_the_showcase_gallery_takes_its_height_from_the_width_of_its_panel() {
-    let mut view = open_showcase_gallery("nak-gallery-viewer-height");
-    let mut fonts = HostFonts::with_empty_system();
-    let mut primitives = vec![GpuPrimitive::default(); CACHE_PRIMITIVES];
-    let view_h = GALLERY_VIEW[1];
-    let mut solve = |view: &mut View, width: u16| {
-        let view_rect = ClipRect::from_viewport(0, 0, width.into(), view_h.into());
-        view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
-        let rect = (view.solver).get_node_rect(find_element(&view.solver, VIEWER));
-        [rect.w, rect.h]
-    };
-    let sizes = [960, 1163, 1800].map(|width| solve(&mut view, width));
-    assert_eq!(sizes, [[872, 420], [1075, 495], [1712, 720]]);
-}
-
 // Catches a counter and a format between Previous and Next at the width of their text, which moves both buttons as the
 // photos cycle.
 #[test]
@@ -2090,7 +2070,8 @@ fn a_press_on_a_thumbnail_of_the_showcase_gallery_selects_its_photo_and_moves_th
 // Catches a viewer whose height follows the aspect of its photo, which a portrait photo turns into a box taller than two
 // screens, and a fit that cuts the photo or stretches it.
 #[test]
-fn the_viewer_keeps_the_height_its_track_gives_and_draws_the_portrait_photo_whole_inside_it() {
+fn the_viewer_keeps_one_height_for_a_portrait_and_a_landscape_photo_and_draws_the_portrait_whole_inside_it()
+ {
     let mut view = open_showcase_gallery("nak-gallery-portrait");
     assert_eq!(find_viewer_photo(&view), 0);
     let mut frames = GalleryFrames::new();
@@ -2100,12 +2081,34 @@ fn the_viewer_keeps_the_height_its_track_gives_and_draws_the_portrait_photo_whol
     let rect = view
         .solver
         .get_node_rect(find_element(&view.solver, VIEWER));
-    assert_eq!(rect.h, VIEWER_HEIGHT_IN_GALLERY_VIEW);
+    assert!(rect.h < i32::from(GALLERY_VIEW[1]));
     let drawn = frames.find_picture(&view, VIEWER);
     let dest = [drawn.shadow_blur & 0xFFFF, drawn.shadow_blur >> 16].map(i64::from);
     assert!(dest[0] < i64::from(rect.w) && dest[1] <= i64::from(rect.h));
     let [width, height] = PORTRAIT_PHOTO_SIZE;
     assert!((dest[0] * height - dest[1] * width).abs() < height);
+    press_showcase(&mut view, PHOTO_NEXT);
+    frames.solve(&mut view);
+    let viewer = find_element(&view.solver, VIEWER);
+    assert_eq!(view.solver.get_node_rect(viewer).h, rect.h);
+}
+
+// Catches a viewer that keeps the height of the first View after a resize until the guest renders again, and a Gallery
+// whose frame asks the guest for a frame at every height of the View.
+#[test]
+fn a_taller_view_gives_the_viewer_a_taller_box_without_a_frame_of_the_guest() {
+    let mut view = open_showcase_gallery("nak-gallery-resize");
+    let mut frames = GalleryFrames::new();
+    frames.solve(&mut view);
+    let short_h = (view.solver)
+        .get_node_rect(find_element(&view.solver, VIEWER))
+        .h;
+    assert!(!view.is_outside_valid_range(|| TALLER_GALLERY_VIEW));
+    frames.solve_at(&mut view, TALLER_GALLERY_VIEW);
+    let tall_h = (view.solver)
+        .get_node_rect(find_element(&view.solver, VIEWER))
+        .h;
+    assert!(tall_h > short_h, "{short_h} {tall_h}");
 }
 
 // Catches a viewer that waits with its empty box for the level its new photo needs while the table holds the complete
@@ -2567,7 +2570,11 @@ impl GalleryFrames {
     }
 
     fn solve(&mut self, view: &mut View) {
-        let [w, h] = GALLERY_VIEW.map(i32::from);
+        self.solve_at(view, GALLERY_VIEW);
+    }
+
+    fn solve_at(&mut self, view: &mut View, size: [u16; 2]) {
+        let [w, h] = size.map(i32::from);
         let view_rect = ClipRect::from_viewport(0, 0, w, h);
         let solved = view.solve(view_rect, -1, -1, &mut self.fonts, &mut self.primitives);
         self.emitted = solved.emitted_primitives;

@@ -208,10 +208,9 @@ const FRAME_RADIUS: u16 = 12;
 const FIT_NOTE: &str =
     "The photo is larger than its box, so scale down equals contain and none shows its centre.";
 const MARK_OPACITY: u8 = 128;
-const GALLERY_NARROW_WIDTH: u16 = 900;
-const GALLERY_WIDE_WIDTH: u16 = 1600;
-const VIEWER_NARROW_HEIGHT: u16 = 420;
-const VIEWER_WIDE_HEIGHT: u16 = 720;
+const VIEWER_VIEW_PERMILLE: u16 = 700;
+const VIEWER_MIN_HEIGHT: u16 = 320;
+const VIEWER_MAX_HEIGHT: u16 = 800;
 const PHOTO_LABEL_WIDTH: u16 = 180;
 const THUMBNAIL_SIZE: [u16; 2] = [200, 150];
 const PHOTO_RADIUS: u16 = 8;
@@ -901,7 +900,6 @@ fn write_picture(ui: &mut Ui) {
 fn write_gallery(ui: &mut Ui, app: &App) {
     let theme = ui.theme;
     let panel = ui.style_panel().col().expand_w().pad(12).gap(12);
-    let panel = panel.cq_track(GALLERY_NARROW_WIDTH, GALLERY_WIDE_WIDTH);
     ui.container(panel, |ui| {
         let title = Style::new().bold();
         let row = Style::new().row().wrap().gap(12);
@@ -977,8 +975,9 @@ fn write_gallery(ui: &mut Ui, app: &App) {
         let selected = &PHOTOS[app.photo as usize];
         let viewer = Style::new().expand_w().bg(theme.bg);
         let viewer = viewer
-            .cq_h(VIEWER_NARROW_HEIGHT, VIEWER_WIDE_HEIGHT)
-            .cq_linear();
+            .h_view_permille(VIEWER_VIEW_PERMILLE)
+            .min_h(VIEWER_MIN_HEIGHT)
+            .max_h(VIEWER_MAX_HEIGHT);
         let viewer = viewer
             .border(theme.border, 1)
             .radius(PHOTO_RADIUS)

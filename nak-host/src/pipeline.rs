@@ -66,9 +66,9 @@ use nak_abi::{
     LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER,
     LAYOUT_STICK_TO_BOTTOM, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT, MAX_CURSOR,
     MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX,
-    MAX_ROLE, MAX_TITLE_SIZE, MAX_TRAILING_TLV_SIZE, MAX_VIRTUAL_PX, MIN_ABI_VERSION,
-    MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK,
-    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y,
+    MAX_ROLE, MAX_TITLE_SIZE, MAX_TRAILING_TLV_SIZE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX,
+    MIN_ABI_VERSION, MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_SIZE,
+    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y,
     PLACEMENT_TOP_LAYER, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW,
     SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE,
     TextSplice, UiElement, WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WireRequest,
@@ -1476,7 +1476,9 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     let unknown = hover | ((EXT_MASK_BITS + 1) & !EXT_MASK_BITS);
     let active = hover | EXT_ACTIVE_PAINT;
     let sized = [EXT_SIZING, 120 | 720 << 16, 68, 0, 0];
-    let reserved = [EXT_SIZING, 120 | 720 << 16, 68, 0, 1];
+    let view_past = u32::from(MAX_VIEW_PERMILLE) + 1;
+    let view_w_past = [EXT_SIZING, 120 | 720 << 16, 68, 0, view_past];
+    let view_h_past = [EXT_SIZING, 120 | 720 << 16, 68, 0, view_past << 16];
     let line_gap_reserved = [EXT_SIZING, 120 | 720 << 16, 68, 1 << 16, 0];
     let shifted = [EXT_OFFSET, 0, 0];
     let px_past = (MAX_OFFSET_PX + 1) as u32;
@@ -1624,7 +1626,20 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ext_table("ext table in the Call Stack", stack, 5),
         ext_table("ext offset with no table", table, 0),
         ext("Sizing record past the table", table, 4, &sized, 1),
-        ext("Sizing record with a reserved bit", table, 5, &reserved, 1),
+        ext(
+            "Sizing record with a width of the View past 1000",
+            table,
+            5,
+            &view_w_past,
+            1,
+        ),
+        ext(
+            "Sizing record with a height of the View past 1000",
+            table,
+            5,
+            &view_h_past,
+            1,
+        ),
         ext(
             "Sizing record with a bit above its line gap",
             table,
@@ -1797,6 +1812,11 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             "virtual list with max_h",
             column,
             &[EXT_SIZING | EXT_VIRTUAL_LIST, 0, 300 << 16, 0, 0, 0, 0],
+        ),
+        virtual_list(
+            "virtual list with a height of the View",
+            column,
+            &[EXT_SIZING | EXT_VIRTUAL_LIST, 0, 0, 0, 500 << 16, 0, 0],
         ),
         virtual_frame(
             "virtual list with a height in thousandths",

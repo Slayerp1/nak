@@ -43,13 +43,13 @@ use nak_abi::{
     LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
     LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
     MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL,
-    MAX_IMAGE_DEST, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_VIRTUAL_PX,
-    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
-    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW, ROLE_BUTTON,
-    ROLE_CHECKBOX, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
-    ROLE_TEXT_INPUT, UiElement, WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT,
-    WatchEntry, count_ext_record_words, count_ext_words_before, is_forbidden_metadata_char,
-    is_in_valid_range, max_watch_entries,
+    MAX_IMAGE_DEST, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE,
+    MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
+    PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE,
+    PRIM_KIND_SHADOW, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP,
+    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_FLAG_VISIBLE, WATCH_MASK,
+    WATCH_SCROLL, WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
+    is_forbidden_metadata_char, is_in_valid_range, max_watch_entries,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
 use scroll::OpenScroll;
@@ -767,7 +767,8 @@ pub struct CacheAlignedElement(pub UiElement);
 /// holds the `26.6` size of the font of each element that follows a track, or 0. While `awaits_cq_nodes` is set, a
 /// record of the frame holds a lengths block and the next Pass 1 collects `cq_nodes`. While `has_cursor_hints` is set, a
 /// record of the frame holds a `CURSOR_*` hint. While `has_fit_content` is set, the frame holds a container that scrolls on
-/// x and is no row, whose fit children take the fit-content of CSS.
+/// x and is no row, whose fit children take the fit-content of CSS. `view_sized` lists in index order the elements with a
+/// length that follows the View, which a solve writes into the element in device pixels before Pass 1.
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct CapturedFrame {
@@ -788,6 +789,7 @@ pub struct CapturedFrame {
     scroll_anchors     : Vec<Anchor>,
     virtual_lists      : Vec<VirtualList>,
     stickies           : Vec<StickyNode>,
+    view_sized         : Vec<ViewSized>,
     title              : String,
     frame_bytes_used   : u32,
     output_flags       : u32,
@@ -810,7 +812,8 @@ impl CapturedFrame {
     }
 
     /// The elements as the guest or the host sink wrote them, in logical pixels. At the default scale an element that follows
-    /// a track holds after a solve the lengths of its last progress.
+    /// a track holds after a solve the lengths of its last progress, and an element with a length of the View holds that
+    /// length in pixels.
     pub fn logical_elements(&self) -> &[UiElement] {
         if self.scale_permille() == DEFAULT_SCALE_PERMILLE {
             self.elements()
@@ -832,6 +835,7 @@ impl CapturedFrame {
             return;
         }
         self.restore_cq_lengths();
+        self.clear_view_lengths();
         if from == DEFAULT_SCALE_PERMILLE {
             mem::swap(&mut self.logical_elements, &mut self.elements);
             mem::swap(&mut self.logical_ext_words, &mut self.ext_words);
@@ -931,6 +935,7 @@ impl CapturedFrame {
         self.scroll_anchors.clear();
         self.virtual_lists.clear();
         self.stickies.clear();
+        self.view_sized.clear();
         self.title.clear();
         self.frame_bytes_used = 0;
         self.output_flags = 0;
@@ -964,6 +969,7 @@ impl CapturedFrame {
         self.scroll_anchors.clear();
         self.virtual_lists.clear();
         self.stickies.clear();
+        self.view_sized.clear();
         self.holds_cq_lengths = false;
         self.awaits_cq_nodes = false;
         let ctx = arena.read_frame_context();
@@ -1017,6 +1023,7 @@ impl CapturedFrame {
             scroll_containers: &mut self.scroll_containers,
             stickies: &mut self.stickies,
             virtual_lists: &mut self.virtual_lists,
+            view_sized: &mut self.view_sized,
             readable_tail,
             has_invalid_text: false,
             awaits_cq_nodes: false,
@@ -1171,10 +1178,44 @@ impl CapturedFrame {
             return;
         }
         for node in &self.cq_nodes {
-            node.full
-                .write_into(&mut self.elements[node.index as usize].0);
+            (node.full).write_into(node.flags, &mut self.elements[node.index as usize].0);
         }
         self.holds_cq_lengths = false;
+    }
+
+    // @INVARIANT The conversion starts from the lengths the guest wrote, so `logical_elements` never takes a length of the View
+    fn clear_view_lengths(&mut self) {
+        for sized in &self.view_sized {
+            sized.clear_lengths(&mut self.elements[sized.index as usize].0);
+        }
+    }
+
+    // Returns whether a width or the height of a picture changed, the lengths of the View that Pass 1 reads
+    #[cold]
+    #[inline(never)]
+    fn resolve_view_lengths(&mut self, viewport: [i64; 2]) -> bool {
+        let mut shapes_widths = false;
+        for sized in &self.view_sized {
+            let elem = &mut self.elements[sized.index as usize].0;
+            let [w, h] =
+                [0, 1].map(|axis| calculate_view_length(viewport[axis], sized.permille[axis]));
+            if sized.permille[0] != 0 {
+                shapes_widths |= elem.width != w;
+                elem.width = w;
+            }
+            if sized.permille[1] != 0 {
+                shapes_widths |= elem.height != h && is_pixels(elem.layout_flags);
+                elem.height = h;
+            }
+        }
+        shapes_widths
+    }
+
+    fn find_view_sized(&self, index: usize) -> Option<ViewSized> {
+        let at = (self.view_sized)
+            .binary_search_by_key(&(index as u32), |sized| sized.index)
+            .ok()?;
+        Some(self.view_sized[at])
     }
 
     // The nodes are sorted by their parent and their index after every Pass 1
@@ -1231,7 +1272,8 @@ impl CapturedFrame {
         let mask = if elem.ext_idx == 0 {
             0
         } else {
-            read_valid_ext_mask(&self.ext_words, elem.ext_idx as usize).unwrap_or(0)
+            read_valid_ext_record(&self.ext_words, elem.ext_idx as usize)
+                .map_or(0, |record| record.mask)
         };
         let mut written = *elem;
         if (mask & (EXT_SIZING | EXT_IMAGE)) != 0
@@ -1380,7 +1422,8 @@ impl LayoutSolver {
     }
 
     /// The elements of the frame as the guest wrote them, in logical pixels. At the default scale an element that follows a
-    /// track holds after a solve the lengths of its last progress, and `find_written_element` gives it as written.
+    /// track holds after a solve the lengths of its last progress, an element with a length of the View holds that length in
+    /// pixels, and `find_written_element` gives both as written.
     pub fn elements(&self) -> &[UiElement] {
         self.frame.logical_elements()
     }
@@ -1692,14 +1735,19 @@ impl LayoutSolver {
     }
 
     /// The element `index` as the guest or the host sink wrote it, in logical pixels, with the lengths that follow a track
-    /// at their full size.
+    /// at their full size and 0 in a length that follows the View.
     pub fn find_written_element(&self, index: usize) -> UiElement {
         let mut elem = self.elements()[index];
+        if self.frame.scale_permille() != DEFAULT_SCALE_PERMILLE {
+            return elem;
+        }
         if self.frame.holds_cq_lengths
-            && self.frame.scale_permille() == DEFAULT_SCALE_PERMILLE
             && let Some(node) = self.frame.find_cq_node(index)
         {
-            node.full.write_into(&mut elem);
+            node.full.write_into(node.flags, &mut elem);
+        }
+        if let Some(sized) = self.frame.find_view_sized(index) {
+            sized.clear_lengths(&mut elem);
         }
         elem
     }
@@ -1753,7 +1801,7 @@ impl LayoutSolver {
     }
 
     /// Lays out the validated snapshot and writes its visible `GpuPrimitive`s into `out_primitives` until it is full, with zero heap allocations once `scratch` is warm.
-    /// A part runs only when its inputs changed since it last ran. Pass 1 runs for a new frame and when a preedit is composed now or was in the last solve, `measure_widths` and `measure_heights` for another size of the View, and `place_elements` for another rect or clamped scroll, so a solve that moves the pointer, the selection or the caret hit tests and emits over the visible elements.
+    /// A part runs only when its inputs changed since it last ran. Pass 1 runs for a new frame, when a preedit is composed now or was in the last solve, and for another size of the View that changes a width that follows the View, `measure_widths` and `measure_heights` for another size of the View, and `place_elements` for another rect or clamped scroll, so a solve that moves the pointer, the selection or the caret hit tests and emits over the visible elements.
     /// The text input named by `focused_field` gets its caret, its selection and a scroll that keeps the caret inside the field while `follows_caret` holds.
     /// A picture leaves a primitive that draws its box with no pixels, which `place_images` points at the GPU image of its
     /// pixels.
@@ -1799,8 +1847,16 @@ impl LayoutSolver {
 
         // @INVARIANT Pass 1 reads only elements, ext records, text (including composed preedit), and font metrics.
         // View rect, scroll, pointer, selection, and focus without preedit leave its output unchanged. Preedit modifies
-        // the focused field's text, so both the composing solve and the following solve re-run Pass 1.
-        if self.intrinsic.len() != n || was_composed || self.composed.is_some() {
+        // the focused field's text, so both the composing solve and the following solve re-run Pass 1. The size of the View
+        // reaches Pass 1 only through a length of the View that `resolve_view_lengths` writes into an element first
+        let measure_key = [viewport_w, viewport_h];
+        let mut runs_pass1 = self.intrinsic.len() != n || was_composed || self.composed.is_some();
+        if !self.frame.view_sized.is_empty()
+            && (runs_pass1 || self.measure_key != Some(measure_key))
+        {
+            runs_pass1 |= self.frame.resolve_view_lengths(measure_key);
+        }
+        if runs_pass1 {
             self.frame.restore_cq_lengths();
             self.measure_intrinsic_nodes(scale_permille, &mut fonts.metrics);
             if self.frame.awaits_cq_nodes || !self.frame.cq_nodes.is_empty() {
@@ -1811,7 +1867,6 @@ impl LayoutSolver {
             }
             self.measure_key = None;
         }
-        let measure_key = [viewport_w, viewport_h];
         let has_measured = self.measure_key != Some(measure_key);
         if has_measured {
             if self.frame.cq_nodes.is_empty() {
@@ -2993,7 +3048,7 @@ impl LayoutSolver {
             *cursor += 1;
             let font_px_26_6 = node.calculate_font_px_26_6();
             node.calculate_lengths(font_px_26_6)
-                .write_into(&mut self.frame.elements[index].0);
+                .write_into(node.flags, &mut self.frame.elements[index].0);
             self.frame.cq_font_px_26_6[index] = font_px_26_6;
             let elem = self.frame.elements()[index];
             let flags = elem.layout_flags;
@@ -3901,14 +3956,18 @@ impl LayoutSolver {
             node.track_floor = bounds as u16;
             node.track_ceil = (bounds >> 16) as u16;
             let elem = &frame.elements()[index];
-            // A width or a height follows a track only where the element sets it in pixels, since 0 lets the content set it
-            // and a width in thousandths is a share of the parent
-            let has_width = elem.width != 0 && (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) == 0;
+            // A width or a height follows a track only where the element sets it in pixels, since 0 lets the content set it,
+            // a width in thousandths is a share of the parent and a length of the View follows the View
+            let view = frame
+                .find_view_sized(index)
+                .map_or([0; 2], |sized| sized.permille);
+            let has_width =
+                elem.width != 0 && (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) == 0 && view[0] == 0;
             let mut flags = (lengths[3] >> CQ_LERP_FLAGS_SHIFT) as u8;
             if !has_width {
                 flags &= !CQ_LERP_WIDTH;
             }
-            if elem.height == 0 {
+            if elem.height == 0 || view[1] != 0 {
                 flags &= !CQ_LERP_HEIGHT;
             }
             node.flags = flags;
@@ -5102,6 +5161,15 @@ impl ElementSink for &mut LayoutSolver {
         {
             element.layout_flags |= LAYOUT_HOST_SIZED;
         }
+        if let Some(block) = find_layout_block(&self.frame.ext_words, ext_idx, EXT_SIZING) {
+            let view = self.frame.ext_words[block + 3];
+            let index = self.frame.elements.len();
+            if view != 0
+                && let Some(sized) = ViewSized::from_element(index, &element, view)
+            {
+                self.frame.view_sized.push(sized);
+            }
+        }
         if (mask & EXT_VIRTUAL_LIST) != 0 {
             element.layout_flags |= LAYOUT_HOST_VIRTUAL;
             self.frame.record_virtual_list(element.parent_idx, ext_idx);
@@ -5507,9 +5575,15 @@ impl CqLengths {
         }
     }
 
-    fn write_into(&self, elem: &mut UiElement) {
-        elem.width = self.width;
-        elem.height = self.height;
+    // The width and the height are written only on an axis the track moves, so a length of the View keeps what the last
+    // resize wrote
+    fn write_into(&self, flags: u8, elem: &mut UiElement) {
+        if (flags & CQ_LERP_WIDTH) != 0 {
+            elem.width = self.width;
+        }
+        if (flags & CQ_LERP_HEIGHT) != 0 {
+            elem.height = self.height;
+        }
         elem.padding = self.padding;
         elem.gap = self.gap;
         elem.font_size = self.font_size;
@@ -5678,9 +5752,54 @@ struct UnwrappedText {
     line_count: u32,
 }
 
+/// An element whose width or height follows the View, with 0 on an axis the element sets itself.
+#[derive(Copy, Clone)]
+struct ViewSized {
+    index: u32,
+    permille: [u16; 2],
+}
+
+impl ViewSized {
+    // A width the element writes in pixels or in thousandths of its parent takes the place of its view width, and a height
+    // takes the place of its view height, since a style baked with a view length can take a length on top of it
+    #[cold]
+    #[inline(never)]
+    fn from_element(index: usize, elem: &UiElement, view: u32) -> Option<Self> {
+        let sets_width = elem.width != 0 || (elem.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0;
+        let permille = [
+            if sets_width { 0 } else { view as u16 },
+            if elem.height != 0 {
+                0
+            } else {
+                (view >> 16) as u16
+            },
+        ];
+        (permille != [0; 2]).then_some(Self {
+            index: index as u32,
+            permille,
+        })
+    }
+
+    fn clear_lengths(self, elem: &mut UiElement) {
+        if self.permille[0] != 0 {
+            elem.width = 0;
+        }
+        if self.permille[1] != 0 {
+            elem.height = 0;
+        }
+    }
+}
+
 struct CapturedLeaf {
     text_len: u32,
     host_flags: u32,
+}
+
+/// The mask of a record Pass 0 checked, with word 3 of its sizing block, the lengths of the View, or 0 when it lacks the block.
+#[derive(Copy, Clone)]
+struct CheckedRecord {
+    mask: u32,
+    view: u32,
 }
 
 /// The body of Pass 0 that `GuestArena::read_elements` runs on each element, with the parts of `CapturedFrame` it fills.
@@ -5697,6 +5816,7 @@ struct Pass0Visitor<'a> {
     scroll_containers : &'a mut Vec<ScrollContainer>,
     stickies          : &'a mut Vec<StickyNode>,
     virtual_lists     : &'a mut Vec<VirtualList>,
+    view_sized        : &'a mut Vec<ViewSized>,
     readable_tail     : u32,
     has_invalid_text  : bool,
     awaits_cq_nodes   : bool,
@@ -5736,10 +5856,11 @@ impl ElementVisitor for Pass0Visitor<'_> {
 
         let ext_idx = elem.ext_idx;
         if ext_idx != 0 {
-            let Some(mask) = read_valid_ext_mask(self.ext_words, ext_idx as usize) else {
+            let Some(record) = read_valid_ext_record(self.ext_words, ext_idx as usize) else {
                 cold_path();
                 return Err(LayoutError::InvalidElementExt { index });
             };
+            let mask = record.mask;
             // @SECURITY An offset moves an overlay or holds a sticky element inside its edge, so an element in the flow with an
             // offset fails the frame
             if (mask & EXT_OFFSET) != 0 && (elem.layout_flags & PLACEMENT_MASK) == 0 {
@@ -5760,12 +5881,17 @@ impl ElementVisitor for Pass0Visitor<'_> {
                     }
                     elem.layout_flags |= LAYOUT_HOST_SIZED;
                 }
+                if record.view != 0
+                    && let Some(sized) = ViewSized::from_element(index, elem, record.view)
+                {
+                    self.view_sized.push(sized);
+                }
                 self.awaits_cq_nodes |= (mask & EXT_CQ_LERP) != 0;
                 self.has_cursor_hints |= (mask & EXT_CURSOR_MASK) != 0;
                 // @PERF The image block is checked out of the loop with the virtual block. Its check inside the loop made
                 // Pass 0 of 10,000 cards 4.2 % slower and of 200 lists of 50 rows 8.0 %, frames that hold neither block
                 if (mask & (EXT_VIRTUAL_LIST | EXT_IMAGE)) != 0 {
-                    self.capture_image_and_virtual_blocks(index, elem, mask)?;
+                    self.capture_image_and_virtual_blocks(index, elem, record)?;
                 }
             }
         }
@@ -5820,8 +5946,9 @@ impl Pass0Visitor<'_> {
         &mut self,
         index: usize,
         elem: &mut UiElement,
-        mask: u32,
+        checked: CheckedRecord,
     ) -> Result<(), LayoutError> {
+        let CheckedRecord { mask, view } = checked;
         let flags = elem.layout_flags;
         if (mask & EXT_IMAGE) != 0 {
             // @SECURITY An image block sizes and draws the pixels of a picture, so a block on any other element fails the
@@ -5843,6 +5970,7 @@ impl Pass0Visitor<'_> {
         let record = elem.ext_idx as usize - 1;
         let sets_height = elem.height != 0
             || (flags & (LAYOUT_EXPAND_H | LAYOUT_HEIGHT_PERMILLE)) != 0
+            || (view >> 16) != 0
             || ((mask & EXT_SIZING) != 0
                 && self.ext_words[record + count_ext_words_before(mask, EXT_SIZING) + 1] != 0);
         let refused_bits = SCROLL_BITS | LEAF_KIND_MASK | MAIN_ALIGN_MASK;
@@ -6131,33 +6259,41 @@ fn capture_title(
 }
 
 // @SECURITY A record lies whole inside the table, its mask names a component and no unknown bit, the reserved bits of its
-// sizing, lengths and track blocks are 0, a lengths block moves at least one length and a font in `1..=FONT_PX_MASK`, a
-// track has a floor below its ceil, its offsets lie inside their bounds and its cursor hint is at most `MAX_CURSOR`, so
-// every block it names is read inside the copy, a progress never divides by 0, an offset moves an overlay or a sticky
-// element by at most `MAX_OFFSET_PX` or ten times its base, the inner size of the parent of an overlay and the content box
-// of the scroll container of a sticky element, and a hint names a cursor the Host knows
+// sizing, lengths and track blocks are 0, its lengths of the View are at most `MAX_VIEW_PERMILLE`, a lengths block moves
+// at least one length and a font in `1..=FONT_PX_MASK`, a track has a floor below its ceil, its offsets lie inside their
+// bounds and its cursor hint is at most `MAX_CURSOR`, so every block it names is read inside the copy, a length of the
+// View stays inside the View, a progress never divides by 0, an offset moves an overlay or a sticky element by at most
+// `MAX_OFFSET_PX` or ten times its base, the inner size of the parent of an overlay and the content box of the scroll
+// container of a sticky element, and a hint names a cursor the Host knows
 // @PERF A record with paints only is checked here by its two paint bits, and a record with any other bit goes whole to
-// `read_valid_layout_mask`, so the Pass 0 loop holds no code and no register for the layout blocks. With the words of
-// every component counted in the loop, the two `cq` blocks made the Pass 0 of the dashboard 4 % slower
-fn read_valid_ext_mask(ext_words: &[u32], ext_idx: usize) -> Option<u32> {
+// `read_valid_layout_record`, so the Pass 0 loop holds no code for the layout blocks. With the words of every component
+// counted in the loop, the two `cq` blocks made the Pass 0 of the dashboard 4 % slower
+fn read_valid_ext_record(ext_words: &[u32], ext_idx: usize) -> Option<CheckedRecord> {
     let mask = *ext_words.get(ext_idx - 1)?;
     if (mask & !EXT_PAINT_BITS) != 0 {
-        return read_valid_layout_mask(ext_words, ext_idx - 1, mask);
+        return read_valid_layout_record(ext_words, ext_idx - 1, mask);
     }
     let paints =
         usize::from((mask & EXT_HOVER_PAINT) != 0) + usize::from((mask & EXT_ACTIVE_PAINT) != 0);
     let end = ext_idx + EXT_PAINT_BLOCK_WORDS * paints;
-    (paints != 0 && end <= ext_words.len()).then_some(mask)
+    (paints != 0 && end <= ext_words.len()).then_some(CheckedRecord { mask, view: 0 })
 }
 
+// The check reads word 3 of the sizing block, so the loop of Pass 0 reads the lengths of the View without a load
 #[cold]
 #[inline(never)]
-fn read_valid_layout_mask(ext_words: &[u32], start: usize, mask: u32) -> Option<u32> {
+fn read_valid_layout_record(ext_words: &[u32], start: usize, mask: u32) -> Option<CheckedRecord> {
     let end = start + count_ext_record_words(mask);
     if (mask & !EXT_MASK_BITS) != 0 || (mask & EXT_COMPONENTS) == 0 || end > ext_words.len() {
         return None;
     }
-    has_valid_layout_blocks(&ext_words[start..end]).then_some(mask)
+    let record = &ext_words[start..end];
+    let view = if (mask & EXT_SIZING) != 0 {
+        record[count_ext_words_before(mask, EXT_SIZING) + 3]
+    } else {
+        0
+    };
+    has_valid_layout_blocks(record).then_some(CheckedRecord { mask, view })
 }
 
 // An offset reads an axis in thousandths only with its offset block there
@@ -6168,7 +6304,9 @@ fn has_valid_layout_blocks(record: &[u32]) -> bool {
     }
     if (mask & EXT_SIZING) != 0 {
         let block = count_ext_words_before(mask, EXT_SIZING);
-        if (record[block + 2] >> 16) != 0 || record[block + 3] != 0 {
+        let view = record[block + 3];
+        let max_view = u32::from(MAX_VIEW_PERMILLE);
+        if (record[block + 2] >> 16) != 0 || (view & 0xFFFF) > max_view || (view >> 16) > max_view {
             return false;
         }
     }
@@ -6870,6 +7008,11 @@ fn align_wrap_line(
 
 fn calculate_permille_width(inner_w: i64, permille: u16) -> i64 {
     inner_w * i64::from(permille.min(MAX_PERMILLE)) / i64::from(MAX_PERMILLE)
+}
+
+// At least 1 pixel, since a length of 0 lets the content set the size
+fn calculate_view_length(viewport: i64, permille: u16) -> u16 {
+    calculate_permille_width(viewport, permille).clamp(1, u16::MAX.into()) as u16
 }
 
 // @PERF Stays cold and out of line like `hand_out_permille_widths`, so the Pass 2 loop keeps its registers for the elements that are no fluid masonry card

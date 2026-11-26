@@ -1513,6 +1513,13 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         Ok(()),
         "a record with only bounds that fits its table"
     );
+    let whole_view = u32::from(MAX_VIEW_PERMILLE) | u32::from(MAX_VIEW_PERMILLE) << 16;
+    arena.write_words(table, &[EXT_SIZING, 0, 0, 0, whole_view]);
+    assert_eq!(
+        arena.capture(&mut solver, &[root, plain, painted], frame_bytes_used),
+        Ok(()),
+        "a record with lengths of the View at their bounds"
+    );
     let lengths_flags = u32::from(CQ_LERP_FONT_SIZE) << CQ_LERP_FLAGS_SHIFT;
     let lengths = [EXT_CQ_LERP, 0, 0, 1 << 16, lengths_flags, 0, 0];
     arena.write_words(table, &lengths);
@@ -9395,6 +9402,169 @@ fn a_new_scale_with_tracks_converts_what_the_guest_wrote_and_solves_like_a_new_s
                 solver.solve(viewport, &rest, -1, -1, 0, None, None, fonts, prims)
             },
         );
+        if scale_permille != DEFAULT_SCALE_PERMILLE {
+            assert_eq!(kept.frame.logical_elements(), written, "{scale_permille}");
+        }
+    }
+}
+
+// Catches a length of the View that keeps the View it was first solved at, a parent without a width that leaves the view
+// width out of its preferred width, and a length of the View taken from the logical size of the View at a scale.
+#[test]
+fn a_length_of_the_view_follows_the_view_at_every_scale_and_widens_its_parent() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().col(), |ui| {
+        ui.container(Style::new().col().pad(8), |ui| {
+            ui.element(Style::new().w_view_permille(500).h_view_permille(250));
+        });
+    });
+    for scale_permille in [1000, 1250] {
+        solver.set_scale(scale_permille);
+        for [view_w, view_h] in [[800, 600], [1000, 400]] {
+            solve_view(
+                &mut solver,
+                ClipRect::from_viewport(0, 0, view_w, view_h),
+                0,
+            );
+            let [card, sized] = [1, 2].map(|index| solver.get_node_rect(index));
+            let pad = sized.x - card.x;
+            assert_eq!(
+                [sized.w, sized.h],
+                [view_w / 2, view_h / 4],
+                "{scale_permille} {view_w}"
+            );
+            assert_eq!(card.w, sized.w + 2 * pad, "{scale_permille} {view_w}");
+        }
+    }
+}
+
+// Catches a length of the View that its bounds leave uncut, a scroll container that grows to a child with a height of the
+// View, and a height in pixels on a baked height of the View that loses to it.
+#[test]
+fn bounds_cut_a_length_of_the_view_a_scroll_container_scrolls_past_it_and_pixels_take_its_place() {
+    const SCROLLER: u64 = id("scroller");
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let half_view = ui.bake(Style::new().h_view_permille(500));
+    ui.container(Style::new().col(), |ui| {
+        ui.element(
+            Style::new()
+                .w(10)
+                .h_view_permille(500)
+                .min_h(100)
+                .max_h(300),
+        );
+        ui.container(Style::new().col().scroll_y().h(150).id(SCROLLER), |ui| {
+            ui.element(half_view.w(10));
+        });
+        ui.element(half_view.w(10).h(30));
+    });
+    let mut solved = Vec::new();
+    for view_h in [100, 400, 1000] {
+        let scrolls = ScrollStates::with_offset(SCROLLER, VERTICAL, 10_000);
+        let viewport = ClipRect::from_viewport(0, 0, 200, view_h);
+        let fonts = &mut DeterministicFonts::default();
+        solver.solve(viewport, &scrolls, -1, -1, 0, None, None, fonts, &mut []);
+        let [bounded, scroller, scrolled, pixels] =
+            [1, 2, 3, 4].map(|index| solver.get_node_rect(index));
+        solved.push([bounded.h, scrolled.h, scroller.y - scrolled.y, pixels.h]);
+    }
+    assert_eq!(
+        solved,
+        [[100, 50, 0, 30], [200, 200, 50, 30], [300, 500, 350, 30]]
+    );
+    let written = [1, 3, 4].map(|index| solver.find_written_element(index).height);
+    assert_eq!(written, [0, 0, 30]);
+}
+
+// Catches a Pass 1 that keeps the width a picture took from its aspect at the height of the View of its first solve.
+#[test]
+fn a_picture_with_a_height_of_the_view_takes_its_width_from_its_aspect_at_every_height_of_the_view()
+{
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().col(), |ui| {
+        ui.pixels(Style::new().h_view_permille(250), &[], 200, 100);
+    });
+    for view_h in [400, 800] {
+        solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, view_h), 0);
+        let rect = solver.get_node_rect(1);
+        assert_eq!([rect.w, rect.h], [view_h / 2, view_h / 4]);
+    }
+}
+
+// Catches a track that writes the height of its capture back over a height of the View after a resize, and a `cq_h` under
+// a height of the View that moves the height along the track.
+#[test]
+fn a_track_leaves_a_height_of_the_view_to_the_view_and_a_resize_solves_like_a_new_solver() {
+    let rest = ScrollStates::default();
+    let build = |solver: &mut LayoutSolver| {
+        let mut ui = solver.begin_host_frame(0);
+        let tracked_h = ui.bake(Style::new().cq_h(10, 50));
+        ui.container(CQ_TRACK, |ui| {
+            ui.element(Style::new().w(20).cq_pad(4, 8).h_view_permille(500));
+            ui.element(tracked_h.w(20).h_view_permille(500));
+        });
+    };
+    let mut kept = LayoutSolver::new();
+    build(&mut kept);
+    let mut heights = Vec::new();
+    for [view_w, view_h] in [[120, 400], [280, 800]] {
+        solve_view(&mut kept, ClipRect::from_viewport(0, 0, view_w, view_h), 0);
+        heights.push([1, 2].map(|index| kept.get_node_rect(index).h));
+    }
+    assert_eq!(heights, [[200, 200], [400, 400]]);
+    let viewport = ClipRect::from_viewport(0, 0, 280, 800);
+    assert_solves_like_a_new_solver(
+        &mut kept,
+        build,
+        PRIMITIVE_CAPACITY,
+        NO_POINTER,
+        |solver, _, prims| {
+            let fonts = &mut DeterministicFonts::default();
+            solver.solve(viewport, &rest, -1, -1, 0, None, None, fonts, prims)
+        },
+    );
+}
+
+// Catches a conversion that takes a length of the View for a length the guest wrote and scales it into the logical
+// elements, and a new scale that keeps the lengths of the View of the scale before.
+#[test]
+fn a_new_scale_converts_what_the_guest_wrote_under_lengths_of_the_view_and_solves_like_a_new_solver()
+ {
+    let rest = ScrollStates::default();
+    let build = |solver: &mut LayoutSolver| {
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(CQ_TRACK, |ui| {
+            let sized = Style::new().cq_pad(4, 8).w_view_permille(250);
+            ui.element(sized.h_view_permille(500));
+            ui.text(Style::new().w_view_permille(400), "abcd");
+        });
+    };
+    let mut kept = LayoutSolver::new();
+    build(&mut kept);
+    let written = kept.elements().to_vec();
+    let viewport = ClipRect::from_viewport(0, 0, 200, 600);
+    solve_view(&mut kept, viewport, 0);
+    for scale_permille in [1250, 1000] {
+        kept.set_scale(scale_permille);
+        let capture = |fresh: &mut LayoutSolver| {
+            build(fresh);
+            fresh.set_scale(scale_permille);
+        };
+        assert_solves_like_a_new_solver(
+            &mut kept,
+            capture,
+            PRIMITIVE_CAPACITY,
+            NO_POINTER,
+            |solver, _, prims| {
+                let fonts = &mut DeterministicFonts::default();
+                solver.solve(viewport, &rest, -1, -1, 0, None, None, fonts, prims)
+            },
+        );
+        let found = (0..written.len()).map(|index| kept.find_written_element(index));
+        assert_eq!(found.collect::<Vec<_>>(), written, "{scale_permille}");
         if scale_permille != DEFAULT_SCALE_PERMILLE {
             assert_eq!(kept.frame.logical_elements(), written, "{scale_permille}");
         }

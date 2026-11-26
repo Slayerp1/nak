@@ -99,12 +99,12 @@ use nak_abi::{
     LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
     LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
     LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
-    MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
-    PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, ROLE_BANNER, ROLE_BUTTON,
-    ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_PROGRESS, ROLE_RADIO, ROLE_RADIO_GROUP,
-    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement, WATCH_MASK,
-    WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WatchEntry, count_ext_record_words,
-    count_ext_words_before, icon, key,
+    MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, MAX_VIEW_PERMILLE, PLACEMENT_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, ROLE_BANNER,
+    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_PROGRESS, ROLE_RADIO,
+    ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement,
+    WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WatchEntry,
+    count_ext_record_words, count_ext_words_before, icon, key,
 };
 
 pub use color::{__oklch_to_rgba, hex, rgb, rgba};
@@ -415,6 +415,7 @@ impl<S: ElementSink> Ui<S> {
         let base_ext_idx = element.ext_idx;
         let has_more_than_paints =
             (ext.min_w | ext.max_w | ext.min_h | ext.max_h | ext.line_gap_plus_one) != 0
+                || (ext.view[0] | ext.view[1]) != 0
                 || (ext.cq_track | ext.cq_lengths[3] | ext.offset_mask) != 0
                 || (ext.cursor | ext.border_sides) != 0
                 || ext.drag_capture
@@ -1971,7 +1972,8 @@ impl<E: Copy> Style<E> {
     }
 
     /// Sets the width in pixels, padding and border included, and clears `w_permille`. A width of 0 lets the content set it.
-    /// The element keeps this width also in a parent narrower than it, and the part past the parent is cut off.
+    /// The element keeps this width also in a parent narrower than it, and the part past the parent is cut off. A width above 0
+    /// takes the place of a `w_view_permille`.
     pub const fn w(mut self, px: u16) -> Self {
         self.element.width = px;
         self.element.layout_flags &= !LAYOUT_WIDTH_PERMILLE;
@@ -1979,14 +1981,16 @@ impl<E: Copy> Style<E> {
     }
 
     /// Sets the width in thousandths of the inner width of the parent, and a value above 1000 counts as 1000. In a parent with no width and no `expand_w`, it is a share of the width the other children give that parent.
-    /// The element keeps that share with `expand_w` too, which gives it none of the width left in a row.
+    /// The element keeps that share with `expand_w` too, which gives it none of the width left in a row. It takes the place of a
+    /// `w_view_permille`.
     pub const fn w_permille(mut self, permille: u16) -> Self {
         self.element.width = permille;
         self.element.layout_flags |= LAYOUT_WIDTH_PERMILLE;
         self
     }
 
-    /// Sets the height in pixels, padding and border included. A height of 0 lets the content set it.
+    /// Sets the height in pixels, padding and border included. A height of 0 lets the content set it. A height above 0 takes
+    /// the place of an `h_view_permille`.
     pub const fn h(mut self, px: u16) -> Self {
         self.element.height = px;
         self
@@ -2163,6 +2167,23 @@ impl Style {
     /// The Host makes the element at most `px` tall, also when it expands or its content is taller, and its `min_h` wins where it is larger. In a column the height a capped child leaves goes to the other expanding children, and `center_main` centers what none of them takes. A bound of 0 keeps the bound the `Style` already names. A style with bounds for the elements of a loop is baked once before the loop with `Ui::bake`.
     pub const fn max_h(self, px: u16) -> Style<Ext> {
         self.to_ext().max_h(px)
+    }
+
+    /// Sets the width in thousandths of the width of the View, padding and border included, as `vw` does in CSS, and a value
+    /// above 1000 counts as 1000. The Host follows a resize of the View without a frame of the guest, and `min_w` and `max_w`
+    /// cut the width. A `w` above 0 or a `w_permille` takes its place, and a value of 0 keeps the width of the View the
+    /// `Style` already names. A style with a width of the View for the elements of a loop is baked once with `Ui::bake`.
+    pub const fn w_view_permille(self, permille: u16) -> Style<Ext> {
+        self.to_ext().w_view_permille(permille)
+    }
+
+    /// Sets the height in thousandths of the height of the View, padding and border included, as `dvh` does in CSS, and a
+    /// value above 1000 counts as 1000. The Host follows a resize of the View without a frame of the guest, and `min_h` and
+    /// `max_h` cut the height, so `h_view_permille(700).min_h(320).max_h(800)` is the `clamp(320px, 70dvh, 800px)` of CSS. An
+    /// `h` above 0 takes its place, and a value of 0 keeps the height of the View the `Style` already names. A style with a
+    /// height of the View for the elements of a loop is baked once with `Ui::bake`.
+    pub const fn h_view_permille(self, permille: u16) -> Style<Ext> {
+        self.to_ext().h_view_permille(permille)
     }
 
     /// Sets the room in pixels between two lines of a wrapping row or of a stack and between two cards of a column of a masonry,
@@ -2377,6 +2398,7 @@ impl Style {
                 max_w: 0,
                 min_h: 0,
                 max_h: 0,
+                view: [0; 2],
                 line_gap_plus_one: 0,
                 cq_track: 0,
                 cq_name: 0,
@@ -2457,6 +2479,29 @@ impl Style<Ext> {
     /// Like the `max_h` of `Style` above, on a style that already carries a record.
     pub const fn max_h(mut self, px: u16) -> Self {
         self.ext.max_h = px;
+        self
+    }
+
+    /// Like the `w_view_permille` of `Style` above, on a style that already carries a record.
+    pub const fn w_view_permille(mut self, permille: u16) -> Self {
+        if permille == 0 {
+            return self;
+        }
+        self.ext.view[0] = cut_view_permille(permille);
+        self.element.width = 0;
+        self.element.layout_flags &= !LAYOUT_WIDTH_PERMILLE;
+        self.ext.cq_lengths[3] &= !((CQ_LERP_WIDTH as u32) << CQ_LERP_FLAGS_SHIFT);
+        self
+    }
+
+    /// Like the `h_view_permille` of `Style` above, on a style that already carries a record.
+    pub const fn h_view_permille(mut self, permille: u16) -> Self {
+        if permille == 0 {
+            return self;
+        }
+        self.ext.view[1] = cut_view_permille(permille);
+        self.element.height = 0;
+        self.ext.cq_lengths[3] &= !((CQ_LERP_HEIGHT as u32) << CQ_LERP_FLAGS_SHIFT);
         self
     }
 
@@ -2725,6 +2770,7 @@ pub struct Ext {
     max_w             : u16,
     min_h             : u16,
     max_h             : u16,
+    view              : [u16; 2],
     line_gap_plus_one : u16,
     cq_track          : u32,
     cq_lengths        : [u32; 5],
@@ -3208,11 +3254,13 @@ fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord 
         0 => read_base(EXT_SIZING, 2) & 0xFFFF,
         plus_one => u32::from(plus_one),
     };
-    if (width | height | line_gap) != 0 {
+    let view = merge_bounds(read_base(EXT_SIZING, 3), ext.view[0], ext.view[1]);
+    if (width | height | line_gap | view) != 0 {
         words[0] |= EXT_SIZING;
         words[len] = width;
         words[len + 1] = height;
         words[len + 2] = line_gap;
+        words[len + 3] = view;
         len += EXT_SIZING_BLOCK_WORDS;
     }
     let ext_flags = ext.cq_lengths[3] >> CQ_LERP_FLAGS_SHIFT;
@@ -3309,6 +3357,14 @@ fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord 
         len = 0;
     }
     MergedRecord { words, len }
+}
+
+const fn cut_view_permille(permille: u16) -> u16 {
+    if permille > MAX_VIEW_PERMILLE {
+        MAX_VIEW_PERMILLE
+    } else {
+        permille
+    }
 }
 
 fn merge_bounds(base: u32, min: u16, max: u16) -> u32 {
@@ -3470,6 +3526,38 @@ mod tests {
         ask          : fn(&mut Ui<NullSink>) -> bool,
         answer       : bool,
         valid_ranges : [[u16; 2]; 2],
+    }
+
+    // Catches a length of the View past 1000, a length of 0 that clears the length the `Style` names, a length of the View
+    // that leaves a track moving the length it replaces, and a record that loses the half of its base
+    #[test]
+    fn lengths_of_the_view_cut_at_1000_replace_the_length_before_and_merge_with_their_base() {
+        let wide = Style::new().w(40).w_view_permille(1500);
+        assert_eq!(
+            [wide.ext.view[0], wide.element.width],
+            [MAX_VIEW_PERMILLE, 0]
+        );
+        let share = Style::new().w_permille(300).w_view_permille(400);
+        assert_eq!(share.element.layout_flags & LAYOUT_WIDTH_PERMILLE, 0);
+        let kept = Style::new().h(30).h_view_permille(0);
+        assert_eq!([kept.ext.view[1], kept.element.height], [0, 30]);
+        let tracked = Style::new().cq_w(10, 40).cq_h(10, 40).w_view_permille(500);
+        assert_eq!(
+            tracked.h_view_permille(500).ext.cq_lengths[3] >> CQ_LERP_FLAGS_SHIFT,
+            0
+        );
+        let both = Style::new().w_view_permille(250).h_view_permille(700);
+        let record = merge_ext_record(&[], 0, both.ext);
+        assert_eq!(
+            record.words[..record.len],
+            [EXT_SIZING, 0, 0, 0, 250 | 700 << 16]
+        );
+        let base = [EXT_SIZING, 0, 0, 0, 250 | 700 << 16];
+        let record = merge_ext_record(&base, 1, Style::new().h_view_permille(500).ext);
+        assert_eq!(
+            record.words[..record.len],
+            [EXT_SIZING, 0, 0, 0, 250 | 500 << 16]
+        );
     }
 
     // Catches an end kept in u16, a false branch of below that leaves the range open, and at_least narrowing the wrong end

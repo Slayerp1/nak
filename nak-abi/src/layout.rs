@@ -202,9 +202,15 @@ pub const EXT_PAINT_BORDER_WIDTH: u32 = 1 << 4;
 /// Field bit of a paint block whose bits 24 to 31 of word 3 replace `shadow_blur`.
 pub const EXT_PAINT_SHADOW: u32 = 1 << 5;
 /// Set in the mask word of an ext record when a sizing block of 4 words follows the paint blocks, word 0 `min_w | max_w << 16`,
-/// word 1 `min_h | max_h << 16`, the low 16 bits of word 2 the gap between two lines plus one, the high 16 bits of word 2
-/// and word 3 zero. A bound of 0 is not set, and a word 2 of 0 leaves the gap between two lines at `UiElement::gap`.
-/// The bounds and the gap are logical pixels, and the Host caps a bound at 65,535 device pixels.
+/// word 1 `min_h | max_h << 16`, the low 16 bits of word 2 the gap between two lines plus one with the high 16 bits zero, and
+/// word 3 `view_w | view_h << 16`. A bound of 0 is not set, and a word 2 of 0 leaves the gap between two lines at
+/// `UiElement::gap`. The bounds and the gap are logical pixels, and the Host caps a bound at 65,535 device pixels.
+///
+/// `view_w` and `view_h` set the width and the height in thousandths of the width and the height of the View, up to
+/// `MAX_VIEW_PERMILLE`, with 0 not set. The Host lays the element out as if it wrote that length in pixels, at least 1 device
+/// pixel, and follows a resize of the View without a new frame of the guest. A `width` the element writes, in pixels or with
+/// `LAYOUT_WIDTH_PERMILLE`, takes the place of `view_w`, and a `height` takes the place of `view_h`. A half past
+/// `MAX_VIEW_PERMILLE` fails Pass 0, and so does a `view_h` on an `EXT_VIRTUAL_LIST`.
 pub const EXT_SIZING: u32 = 1 << 14;
 /// Set in the mask word of an ext record when a block of 6 words with the lengths of the element at the floor of a track
 /// follows the sizing block. Word 0 is `padding[0] | padding[1] << 16`, word 1 `padding[2] | padding[3] << 16`, word 2
@@ -263,8 +269,8 @@ pub const EXT_CQ_TRACK: u32 = 1 << 17;
 /// written rows `above_h` below its top inside its padding, and with `WATCH_SCROLL` wakes the guest only when the view
 /// comes within half a view height of an end of the written rows that is no end of the list. The block fails Pass 0 on the
 /// root, on an element that is no column, scrolls, is a leaf or has text, and on a main alignment other than start. It
-/// fails as well with a height the guest sets, as `height`, `LAYOUT_EXPAND_H`, `LAYOUT_HEIGHT_PERMILLE`, or `min_h` or
-/// `max_h` of a sizing block.
+/// fails as well with a height the guest sets, as `height`, `LAYOUT_EXPAND_H`, `LAYOUT_HEIGHT_PERMILLE`, or `min_h`, `max_h`
+/// or `view_h` of a sizing block.
 pub const EXT_VIRTUAL_LIST: u32 = 1 << 18;
 /// Set in the mask word of the ext record of a `LEAF_PIXELS` element when an image block of 4 words follows the virtual
 /// block. Word 0 is `src_w | src_h << 16`, the width and the height of the pixels, which are the logical size of the
@@ -350,6 +356,8 @@ pub const MAX_OFFSET_PX: i32 = 1 << 29;
 /// The largest offset in thousandths of an offset block, ten times its base, and its negative the smallest. The base is
 /// the inner width or height of the parent of an overlay and of the content box a sticky element sticks to.
 pub const MAX_OFFSET_PERMILLE: i32 = 10_000;
+/// The largest `view_w` and `view_h` of an `EXT_SIZING` block, the whole width or height of the View.
+pub const MAX_VIEW_PERMILLE: u16 = 1000;
 /// The largest `above_h` and `below_h` of an `EXT_VIRTUAL_LIST` block in logical pixels.
 pub const MAX_VIRTUAL_PX: u32 = 1 << 29;
 /// The bits of an ext mask word the Host knows, and a mask with any other bit fails Pass 0.

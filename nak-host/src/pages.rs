@@ -778,8 +778,8 @@ mod tests {
     use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
     use nak_abi::{
-        CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, DISABLED_ID,
-        LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED, UiElement,
+        CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
+        CURSOR_NOT_ALLOWED, DISABLED_ID, LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED, UiElement,
     };
 
     const PANE_WIDTHS: [i32; 5] = [320, 480, 640, 900, 1400];
@@ -1210,10 +1210,8 @@ mod tests {
             .filter(|&index| solver.elements()[index].id == DISABLED_ID)
             .collect();
         assert_eq!(disabled.len(), variants.len());
-        let read_look = |element: UiElement| {
-            let colors = [element.bg_color, element.border_color, element.text_color];
-            (colors, element.ext_idx)
-        };
+        let read_look =
+            |element: UiElement| [element.bg_color, element.border_color, element.text_color];
         for (&index, &variant) in disabled.iter().zip(variants) {
             let mut look_solver = LayoutSolver::new();
             let mut ui = look_solver.begin_host_frame(0);
@@ -1226,8 +1224,14 @@ mod tests {
                 "element {index}"
             );
             let rect = solver.get_node_rect(index);
-            let pressed = solver.hit_test(rect.x + rect.w / 2, rect.y + rect.h / 2);
-            assert_eq!(pressed, DISABLED_ID, "element {index}");
+            let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2];
+            assert_eq!(solver.hit_test(x, y), DISABLED_ID, "element {index}");
+            assert_eq!(
+                solver.find_cursor_at(x, y),
+                CURSOR_NOT_ALLOWED,
+                "element {index}"
+            );
+            let pressed = solver.hit_test(x, y);
             assert!(find_settings_action(pressed, &Settings::default()).is_none());
         }
     }

@@ -70,41 +70,48 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod color;
+
 use core::fmt;
 
 use nak_abi::{
-    A11Y_MODAL, A11Y_SELECTED, A11Y_TOGGLED, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
-    ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE,
-    ANCHOR_INLINE_END, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL,
-    CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
-    CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT,
-    CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
-    CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE,
-    CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE,
-    CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE,
-    CURSOR_TEXT, DEFAULT_FONT_PX, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
-    EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS,
-    EXT_CQ_TRACK, EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE,
+    A11Y_BUSY, A11Y_EXPANDED, A11Y_MODAL, A11Y_SELECTED, A11Y_TOGGLED, ALIGN_BASELINE,
+    ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END,
+    ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, BORDER_BOTTOM, BORDER_LEFT,
+    BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT,
+    CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR,
+    CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK,
+    CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR, CURSOR_DEFAULT,
+    CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE, CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED,
+    CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE, CURSOR_TEXT, DEFAULT_FONT_PX,
+    DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK,
+    EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK,
+    EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE,
     EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_IMAGE_BLOCK_WORDS, EXT_OFFSET,
     EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
     EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
     EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_VIRTUAL_LIST,
     EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
     FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext,
-    ICON_CHECK, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW,
-    ICON_PLUS, ICON_RELOAD, ICON_RESIZE_CORNER, ICON_RESIZE_X, ICON_RESIZE_Y, ICON_SETTINGS,
-    ICON_SPLIT, ICON_WARNING, IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK,
-    IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED,
-    IMAGE_TRANSPARENCY_SHIFT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR,
-    LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
-    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
-    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY,
-    PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, ROLE_BANNER,
-    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_PROGRESS, ROLE_RADIO,
-    ROLE_RADIO_GROUP, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement, WATCH_MASK,
-    WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_record_words,
-    count_ext_words_before,
+    HID_KEY_ARROW_DOWN, HID_KEY_ARROW_LEFT, HID_KEY_ARROW_RIGHT, HID_KEY_ARROW_UP, HID_KEY_END,
+    HID_KEY_HOME, HID_KEY_PAGE_DOWN, HID_KEY_PAGE_UP, ICON_CHECK, ICON_CHEVRON_DOWN,
+    ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_DEVTOOLS, ICON_LICENSES, ICON_MENU, ICON_MINUS,
+    ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_RESIZE_CORNER, ICON_RESIZE_X, ICON_RESIZE_Y,
+    ICON_SETTINGS, ICON_SPLIT, ICON_WARNING, IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL,
+    IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED,
+    IMAGE_TRANSPARENCY_SHIFT, KEY_NAMED_BIT, KeyEvent, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
+    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT,
+    MAX_EXT_RECORD_WORDS, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
+    PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG,
+    ROLE_IMAGE, ROLE_LINK, ROLE_PROGRESS, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH,
+    ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT,
+    WATCH_SIZE_AND_VISIBILITY, WatchEntry, count_ext_record_words, count_ext_words_before,
 };
+
+pub use color::{__oklch_to_rgba, hex, rgb, rgba};
 
 /// The font size of `Ui::badge`, in pixels.
 pub const BADGE_FONT_SIZE: u16 = 14;
@@ -134,6 +141,10 @@ pub const CHOICE_GROUP_SPACING: u16 = 3;
 pub const TAB_MIN_WIDTH: u16 = 2 * TAB_PADDING + TAB_CLOSE_SIZE;
 /// The color the Host paints behind selected text, `0xRRGGBBAA`.
 pub const SELECTION_COLOR: u32 = with_alpha(MOCHA_BLUE, SELECTION_ALPHA);
+/// The height of `Ui::slider`, in pixels.
+pub const SLIDER_HEIGHT: u16 = 24;
+/// The width and the height of the thumb of `Ui::slider`, in pixels.
+pub const SLIDER_THUMB_SIZE: u16 = 16;
 /// The height of the switch of `Ui::toggle`, in pixels.
 pub const TOGGLE_HEIGHT: u16 = 22;
 /// The width of the switch of `Ui::toggle`, in pixels.
@@ -167,6 +178,20 @@ const CHOICE_RADIUS: u16 = 7;
 const CHOICE_GROUP_RADIUS: u16 = 10;
 const SELECTION_ALPHA: u8 = 0x55;
 const PANEL_RADIUS: u16 = 8;
+const BUSY_ALPHA: u8 = 0xB3;
+const BUSY_DOT_SIZE: u16 = 5;
+const BUSY_DOT_GAP: u16 = 4;
+const BUSY_DOT_ALPHAS: [u8; 3] = [0x59, 0xA6, 0xFF];
+const RADIO_SIZE: u16 = 16;
+const RADIO_DOT_SIZE: u16 = 6;
+const SLIDER_TRACK_HEIGHT: u16 = 6;
+const SLIDER_STEP: u16 = 10;
+const SLIDER_PAGE_STEP: u16 = 100;
+const PERMILLE_MAX: u16 = 1000;
+const DISCLOSURE_GAP: u16 = 6;
+const DISCLOSURE_BODY_PADDING_X: u16 = 16;
+const DISCLOSURE_BODY_PADDING_Y: u16 = 4;
+const DISCLOSURE_BODY_GAP: u16 = 8;
 const TRANSPARENT: u32 = 0x0000_0000;
 const TEXT_COLOR_SET: u32 = 1;
 const MOCHA_CRUST: u32 = 0x1111_1BFF;
@@ -187,7 +212,8 @@ const PRIMARY_PAINT: usize = 0;
 const SURFACE_PAINT: usize = 1;
 const TOGGLE_ON_PAINT: usize = 2;
 const TOGGLE_OFF_PAINT: usize = 3;
-const COMPONENT_PAINTS: usize = 4;
+const LINK_PAINT: usize = 4;
+const COMPONENT_PAINTS: usize = 5;
 const PAINT_FIELDS: u32 = EXT_PAINT_BG
     | EXT_PAINT_BORDER_COLOR
     | EXT_PAINT_TEXT_COLOR
@@ -235,6 +261,7 @@ pub struct Ui<S> {
     title                : WrittenText,
     component_paints     : [u32; COMPONENT_PAINTS],
     painted_theme        : &'static Theme,
+    disabled_cursor_ext  : u32,
     viewport             : [u16; 2],
     valid_ranges         : [ValidRange; 2],
 }
@@ -268,6 +295,7 @@ impl<S: ElementSink> Ui<S> {
             title: WrittenText { offset: 0, len: 0 },
             component_paints: [0; COMPONENT_PAINTS],
             painted_theme: theme,
+            disabled_cursor_ext: 0,
             viewport: [frame.viewport_w, frame.viewport_h],
             valid_ranges: [ValidRange {
                 min: 0,
@@ -421,6 +449,33 @@ impl<S: ElementSink> Ui<S> {
     pub fn icon_button(&mut self, id: u64, icon: char, variant: Variant) {
         let style = self.style_icon_button(id, variant);
         self.text(style, icon_text(icon));
+    }
+
+    /// Writes `Ui::button` in `state`. A `ButtonState::Ready` button is `Ui::button` as it is. A busy or a successful button
+    /// keeps the size of the ready one, does not take a press or the focus, and shows the plain arrow.
+    pub fn button_state(
+        &mut self,
+        id: u64,
+        label: impl TextSource,
+        variant: Variant,
+        state: ButtonState,
+    ) {
+        if state == ButtonState::Ready {
+            self.button(id, label, variant);
+            return;
+        }
+        let label = self.write_label(label);
+        self.write_state_button(BUTTON_STYLE, label, variant, state);
+    }
+
+    /// Writes `Ui::icon_button` in `state`, as `button_state` writes `Ui::button`.
+    pub fn icon_button_state(&mut self, id: u64, icon: char, variant: Variant, state: ButtonState) {
+        if state == ButtonState::Ready {
+            self.icon_button(id, icon, variant);
+            return;
+        }
+        let label = self.write_label(icon_text(icon));
+        self.write_state_button(to_icon_button(BUTTON_STYLE), label, variant, state);
     }
 
     /// Writes a tab of the window bar of the Host shell, `width` pixels wide, with a dot in `dot_color` when given, `label` in
@@ -610,6 +665,111 @@ impl<S: ElementSink> Ui<S> {
         self.text(style, label);
     }
 
+    /// Writes a round box with a dot when `selected` and `label` to its right, in the colors of `checkbox`, that clicks `id`.
+    /// The radios of one choice go inside `Style::radio_group`, where `Tab` stops once and the arrows move and select.
+    pub fn radio(&mut self, id: u64, label: impl TextSource, selected: bool) {
+        let label = self.write_label(label);
+        self.write_radio(id, label, selected);
+    }
+
+    /// Writes a slider `SLIDER_HEIGHT` pixels tall as wide as its parent, its thumb at `permille` thousandths, 1000 at most.
+    /// With the focus its keys reach the guest, and `slider_permille_from_key` and `slider_permille_from_pointer` turn the keys
+    /// and a drag into the new `permille`.
+    pub fn slider(&mut self, id: u64, permille: u16) {
+        let theme = self.theme;
+        let permille = if permille > PERMILLE_MAX {
+            PERMILLE_MAX
+        } else {
+            permille
+        };
+        let base = Style::new()
+            .row()
+            .center_cross()
+            .expand_w()
+            .h(SLIDER_HEIGHT)
+            .pad_xy(SLIDER_THUMB_SIZE / 2, 0)
+            .no_select()
+            .id(id)
+            .role(ROLE_SLIDER);
+        let [track_bg, fill_bg, thumb_bg] = [theme.surface_hover, theme.primary, theme.text];
+        let (slider, [track_bg, fill_bg, thumb_bg]) = if id == DISABLED_ID {
+            let colors = [track_bg, fill_bg, thumb_bg].map(|rgba| with_alpha(rgba, DISABLED_ALPHA));
+            (base.ext(self.declare_disabled_cursor()), colors)
+        } else {
+            let slider = self.bake(base.watch_size_and_visibility().draggable());
+            (slider, [track_bg, fill_bg, thumb_bg])
+        };
+        self.container(slider, |ui| {
+            let bar = Style::new()
+                .h(SLIDER_TRACK_HEIGHT)
+                .radius(SLIDER_TRACK_HEIGHT / 2);
+            ui.container(bar.expand_w().bg(track_bg), |ui| {
+                ui.element(bar.w_permille(permille).bg(fill_bg));
+            });
+            // The inner box starts half a thumb in, so the thumb centered on it and moved by a share lands where the fill ends
+            let thumb = Style::new()
+                .overlay()
+                .anchor_center()
+                .w(SLIDER_THUMB_SIZE)
+                .h(SLIDER_THUMB_SIZE)
+                .radius(SLIDER_THUMB_SIZE / 2)
+                .bg(thumb_bg)
+                .offset_permille(i32::from(permille) - i32::from(PERMILLE_MAX / 2), 0);
+            ui.element(thumb);
+        });
+    }
+
+    /// Writes a ghost header with a chevron and `label` that clicks `id`, and under it what `body` writes when `expanded`, in
+    /// one column, as `<details>` holds `<summary>` and its content.
+    pub fn disclosure(
+        &mut self,
+        id: u64,
+        label: impl TextSource,
+        expanded: bool,
+        body: impl FnOnce(&mut Self),
+    ) {
+        let label = self.write_label(label);
+        let (chevron, a11y_flags) = if expanded {
+            (ICON_CHEVRON_DOWN, A11Y_EXPANDED)
+        } else {
+            (ICON_CHEVRON_RIGHT, 0)
+        };
+        let header = self
+            .style_button(id, Variant::Ghost)
+            .row()
+            .start_main()
+            .expand_w()
+            .gap(DISCLOSURE_GAP)
+            .a11y(a11y_flags);
+        let text_color = header.element.text_color;
+        self.container(Style::new().col().expand_w(), |ui| {
+            ui.container(header, |ui| {
+                let icon = Style::new()
+                    .font_size(ICON_FONT_SIZE)
+                    .text_color(text_color);
+                ui.text(icon, icon_text(chevron));
+                let text = Style::new()
+                    .font_size(BUTTON_FONT_SIZE)
+                    .text_color(text_color);
+                ui.emit_label(text, label);
+            });
+            if expanded {
+                let content = Style::new()
+                    .col()
+                    .expand_w()
+                    .pad_xy(DISCLOSURE_BODY_PADDING_X, DISCLOSURE_BODY_PADDING_Y)
+                    .gap(DISCLOSURE_BODY_GAP);
+                ui.container(content, body);
+            }
+        });
+    }
+
+    /// Writes `label` underlined in `Theme::primary` as a link that clicks `id`, with the `Pointer` under the pointer.
+    pub fn link(&mut self, id: u64, label: impl TextSource) {
+        let style = self.style_link(id);
+        self.text(style, label);
+    }
+
     /// Writes a bar 8 pixels tall filled in the color of `tone`.
     /// The track fills the width its parent gives it, and the fill takes `permille` thousandths of the track. A `permille` above 1000 fills the whole track.
     // @PERF Flat track and fill emissions avoid a container closure in tight guest loops
@@ -732,11 +892,13 @@ impl<S: ElementSink> Ui<S> {
     /// The `Style` of `button`, `BUTTON_HEIGHT` pixels tall with its text at `BUTTON_FONT_SIZE` pixels.
     /// For a button of another size, `let style = ui.style_button(id, variant).h(24).pad_xy(8, 0).font_size(12)` and then `ui.text(style, label)`.
     /// The Host paints the hover and the pressed `bg` of the variant, and `.hover(Paint::NONE)` and `.active(Paint::NONE)` remove them from a button with another `bg`.
-    /// Passing `DISABLED_ID` gives a disabled button of the same size in the colors of its variant at `DISABLED_ALPHA`. The Host shows no hover, no pressed paint and no `Pointer` over it, and a press on it clicks nothing, the card around it included.
+    /// Passing `DISABLED_ID` gives a disabled button of the same size in the colors of its variant at `DISABLED_ALPHA`. The Host
+    /// shows the `NotAllowed` cursor over it without a hover or a pressed paint, and a press on it clicks nothing, the card
+    /// around it included.
     pub fn style_button(&mut self, id: u64, variant: Variant) -> Style {
         let theme = self.theme;
         if id == DISABLED_ID {
-            return style_disabled_button(theme, variant);
+            return style_disabled_button(theme, variant).ext(self.declare_disabled_cursor());
         }
         let [rest_bg, hover_bg, active_bg] = match variant {
             Variant::Primary => [theme.primary, theme.primary_hover, theme.primary_active],
@@ -759,10 +921,7 @@ impl<S: ElementSink> Ui<S> {
 
     /// The `Style` of `icon_button`, a button in the colors of `variant` as wide as it is tall with the font of an icon.
     pub fn style_icon_button(&mut self, id: u64, variant: Variant) -> Style {
-        self.style_button(id, variant)
-            .w(BUTTON_HEIGHT)
-            .pad(0)
-            .font_size(ICON_FONT_SIZE)
+        to_icon_button(self.style_button(id, variant))
     }
 
     /// The `Style` of `badge` in the color of `tone`.
@@ -823,6 +982,20 @@ impl<S: ElementSink> Ui<S> {
             .radius(CHOICE_RADIUS)
             .role(ROLE_RADIO)
             .a11y(a11y_flags)
+    }
+
+    /// The `Style` of `link`.
+    pub fn style_link(&mut self, id: u64) -> Style {
+        let theme = self.theme;
+        let style = Style::new().underline().no_select().id(id).role(ROLE_LINK);
+        if id == DISABLED_ID {
+            let color = with_alpha(theme.primary, DISABLED_ALPHA);
+            return style.text_color(color).ext(self.declare_disabled_cursor());
+        }
+        let hover = Paint::new().text_color(theme.primary_hover);
+        let active = Paint::new().text_color(theme.primary_active);
+        let ext_idx = self.declare_component_paint(LINK_PAINT, hover, active);
+        style.text_color(theme.primary).ext(ext_idx)
     }
 
     /// A field fills the width of its row and takes no width from its text, and its text sits on one line centered in its height.
@@ -1087,8 +1260,14 @@ impl<S: ElementSink> Ui<S> {
     #[inline(always)]
     fn declare_switch_paint(&mut self, id: u64, on: bool) -> SwitchPaint {
         let theme = self.theme;
-        let (row_id, ext_idx, [fill, mark, label]) = if id == DISABLED_ID {
-            (DISABLED_ID, 0, pick_disabled_toggle_colors(theme, on))
+        let (row_id, row_ext_idx, ext_idx, [fill, mark, label]) = if id == DISABLED_ID {
+            let cursor_ext_idx = self.declare_disabled_cursor();
+            (
+                DISABLED_ID,
+                cursor_ext_idx,
+                0,
+                pick_disabled_toggle_colors(theme, on),
+            )
         } else {
             let [fill, mark, hover_bg, active_bg] = pick_toggle_colors(theme, on);
             let slot = if on {
@@ -1098,7 +1277,7 @@ impl<S: ElementSink> Ui<S> {
             };
             let hover = Paint::new().bg(hover_bg);
             let ext_idx = self.declare_component_paint(slot, hover, Paint::new().bg(active_bg));
-            (id, ext_idx, [fill, mark, theme.text])
+            (id, 0, ext_idx, [fill, mark, theme.text])
         };
         let toggled = if on { A11Y_TOGGLED } else { 0 };
         let row = Style::new()
@@ -1107,6 +1286,7 @@ impl<S: ElementSink> Ui<S> {
             .gap(8)
             .no_select()
             .id(row_id)
+            .ext(row_ext_idx)
             .a11y(toggled);
         SwitchPaint {
             row,
@@ -1115,6 +1295,92 @@ impl<S: ElementSink> Ui<S> {
             mark,
             label,
         }
+    }
+
+    fn write_radio(&mut self, id: u64, label: WrittenText, selected: bool) {
+        let paint = self.declare_switch_paint(id, selected);
+        self.container(paint.row.role(ROLE_RADIO), |ui| {
+            let circle = Style::new()
+                .row()
+                .center_main()
+                .center_cross()
+                .w(RADIO_SIZE)
+                .h(RADIO_SIZE)
+                .radius(RADIO_SIZE / 2)
+                .bg(paint.fill)
+                .ext(paint.ext_idx);
+            ui.container(circle, |ui| {
+                if selected {
+                    let dot = Style::new()
+                        .w(RADIO_DOT_SIZE)
+                        .h(RADIO_DOT_SIZE)
+                        .radius(RADIO_DOT_SIZE / 2)
+                        .bg(paint.mark);
+                    ui.element(dot);
+                }
+            });
+            if label.len > 0 {
+                ui.emit_label(Style::new().text_color(paint.label), label);
+            }
+        });
+    }
+
+    // The ready label stays in the flow drawn transparent, so the button keeps the size of the ready one
+    fn write_state_button(
+        &mut self,
+        base: Style,
+        label: WrittenText,
+        variant: Variant,
+        state: ButtonState,
+    ) {
+        let theme = self.theme;
+        let font_size = base.element.font_size;
+        let button = base.id(DISABLED_ID);
+        let (button, mark_color) = if state == ButtonState::Busy {
+            let busy = |rgba| with_alpha(rgba, BUSY_ALPHA);
+            let button = button.a11y(A11Y_BUSY);
+            match variant {
+                Variant::Primary => (button.bg(busy(theme.primary)), theme.on_primary),
+                Variant::Secondary => {
+                    let button = button.bg(busy(theme.surface)).border(busy(theme.border), 1);
+                    (button, theme.text)
+                }
+                Variant::Ghost => (button.bg(TRANSPARENT), theme.text),
+            }
+        } else {
+            let fill = with_alpha(theme.success, TONE_FILL_ALPHA);
+            (button.bg(fill).border(theme.success, 1), theme.success)
+        };
+        self.container(button, |ui| {
+            let ready_label = Style::new().font_size(font_size).text_color(TRANSPARENT);
+            ui.emit_label(ready_label, label);
+            let mark = Style::new().overlay().anchor_center();
+            if state == ButtonState::Busy {
+                ui.container(mark.row().center_cross().gap(BUSY_DOT_GAP), |ui| {
+                    for alpha in BUSY_DOT_ALPHAS {
+                        let dot = Style::new()
+                            .w(BUSY_DOT_SIZE)
+                            .h(BUSY_DOT_SIZE)
+                            .radius(BUSY_DOT_SIZE.div_ceil(2))
+                            .bg(with_alpha(mark_color, alpha));
+                        ui.element(dot);
+                    }
+                });
+            } else {
+                let check = mark.font_size(ICON_FONT_SIZE).text_color(mark_color);
+                ui.text(check, icon_text(ICON_CHECK));
+            }
+        });
+    }
+
+    // Kept outside `component_paints`, which a theme switch empties, since this record does not hold a color
+    fn declare_disabled_cursor(&mut self) -> u32 {
+        if self.disabled_cursor_ext == 0 && !self.overflow {
+            core::hint::cold_path();
+            let record = [u32::from(CURSOR_NOT_ALLOWED) << EXT_CURSOR_SHIFT];
+            self.disabled_cursor_ext = self.sink.write_ext(&record);
+        }
+        self.disabled_cursor_ext
     }
 
     fn style_text_input(&self, id: u64) -> Style {
@@ -1572,6 +1838,13 @@ impl<E: Copy> Style<E> {
     /// Shares the height left in a column equally with the other `expand_h` children. Fills the height of a row, and an overlay fills the height of its parent. In a wrapping row the element fills the height of its line. In a row with `baseline_cross` the element keeps its height.
     pub const fn expand_h(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_EXPAND_H;
+        self
+    }
+
+    /// Puts the children at the start of the main axis, taking back the `center_main` of a style such as `Ui::style_button`.
+    pub const fn start_main(mut self) -> Self {
+        let flags = self.element.layout_flags & !MAIN_ALIGN_MASK;
+        self.element.layout_flags = flags | ALIGN_START << MAIN_ALIGN_SHIFT;
         self
     }
 
@@ -2650,6 +2923,17 @@ pub enum Variant {
     Ghost,
 }
 
+/// What an action button of `Ui::button_state` and `Ui::icon_button_state` shows.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ButtonState {
+    /// Waiting for a press, as `Ui::button` draws it.
+    Ready,
+    /// Working on the press, with three dots over the label in the colors of the variant.
+    Busy,
+    /// Done, with a check mark over the label in the colors of a success badge.
+    Success,
+}
+
 /// The color of a badge, a banner or a progress bar, picked by `Theme::tone_color`.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Tone {
@@ -2764,7 +3048,49 @@ pub const fn icon_text(icon: char) -> &'static str {
         ICON_MINUS => "\u{E009}",
         ICON_PLUS => "\u{E00A}",
         ICON_CHECK => "\u{E00B}",
+        ICON_CHEVRON_RIGHT => "\u{E00F}",
+        ICON_CHEVRON_DOWN => "\u{E010}",
         _ => "",
+    }
+}
+
+/// The thousandths of a `Ui::slider` under the pointer at `mouse_x` logical pixels, from the `WatchEntry` of the slider,
+/// whose box runs from the center of the thumb at 0 to its center at 1000.
+pub const fn slider_permille_from_pointer(mouse_x: i32, watch: &WatchEntry) -> u16 {
+    let width = watch.w as i64;
+    if width == 0 {
+        return 0;
+    }
+    let offset = mouse_x as i64 - watch.x as i64;
+    let offset = if offset < 0 {
+        0
+    } else if offset > width {
+        width
+    } else {
+        offset
+    };
+    ((offset * PERMILLE_MAX as i64 + width / 2) / width) as u16
+}
+
+/// The thousandths a `Ui::slider` at `current` moves to on the `EVENT_KEY_DOWN` of `key`, by 10 for an arrow and 100 for a page
+/// key, or `None` for a key it does not take. It reads `logical_key`, as the Host does, so the keypad arrows move it too.
+pub const fn slider_permille_from_key(current: u16, key: &KeyEvent) -> Option<u16> {
+    if (key.logical_key & KEY_NAMED_BIT) == 0 || (key.logical_key & !KEY_NAMED_BIT) > 0xFF {
+        return None;
+    }
+    let current = if current > PERMILLE_MAX {
+        PERMILLE_MAX
+    } else {
+        current
+    };
+    match (key.logical_key & !KEY_NAMED_BIT) as u8 {
+        HID_KEY_ARROW_LEFT | HID_KEY_ARROW_DOWN => Some(current.saturating_sub(SLIDER_STEP)),
+        HID_KEY_ARROW_RIGHT | HID_KEY_ARROW_UP => Some(add_permille(current, SLIDER_STEP)),
+        HID_KEY_PAGE_DOWN => Some(current.saturating_sub(SLIDER_PAGE_STEP)),
+        HID_KEY_PAGE_UP => Some(add_permille(current, SLIDER_PAGE_STEP)),
+        HID_KEY_HOME => Some(0),
+        HID_KEY_END => Some(PERMILLE_MAX),
+        _ => None,
     }
 }
 
@@ -2999,6 +3325,18 @@ const fn style_disabled_button(theme: &Theme, variant: Variant) -> Style {
         Variant::Ghost => style
             .bg(TRANSPARENT)
             .text_color(with_alpha(theme.text_muted, DISABLED_ALPHA)),
+    }
+}
+
+const fn to_icon_button(style: Style) -> Style {
+    style.w(BUTTON_HEIGHT).pad(0).font_size(ICON_FONT_SIZE)
+}
+
+const fn add_permille(current: u16, step: u16) -> u16 {
+    if current + step > PERMILLE_MAX {
+        PERMILLE_MAX
+    } else {
+        current + step
     }
 }
 
@@ -3321,5 +3659,52 @@ mod tests {
         assert_eq!([chosen.role, idle.role], [ROLE_RADIO, ROLE_RADIO]);
         assert_eq!(chosen.a11y_flags & A11Y_TOGGLED, A11Y_TOGGLED);
         assert_eq!(idle.a11y_flags & A11Y_TOGGLED, 0);
+    }
+
+    // Catches a slider key read from the place of the key, which leaves the keypad arrows of Num Lock off dead, a step past
+    // either end, a character key taken as a slider key, and a pointer outside the box or a box 0 wide read past 0..1000
+    #[test]
+    fn the_slider_helpers_keep_the_value_inside_0_to_1000_and_read_the_key_the_layout_gives() {
+        let key = |usage: u8, scancode: u8| KeyEvent {
+            scancode: scancode.into(),
+            logical_key: KEY_NAMED_BIT | u32::from(usage),
+            ..KeyEvent::default()
+        };
+        let read = |current: u16, usage: u8| slider_permille_from_key(current, &key(usage, usage));
+        assert_eq!(read(500, HID_KEY_ARROW_RIGHT), Some(510));
+        assert_eq!(read(500, HID_KEY_ARROW_UP), Some(510));
+        assert_eq!(read(500, HID_KEY_ARROW_LEFT), Some(490));
+        assert_eq!(read(500, HID_KEY_ARROW_DOWN), Some(490));
+        assert_eq!(read(500, HID_KEY_PAGE_UP), Some(600));
+        assert_eq!(read(500, HID_KEY_PAGE_DOWN), Some(400));
+        assert_eq!(read(500, HID_KEY_HOME), Some(0));
+        assert_eq!(read(500, HID_KEY_END), Some(1000));
+        assert_eq!(read(995, HID_KEY_PAGE_UP), Some(1000));
+        assert_eq!(read(5, HID_KEY_ARROW_LEFT), Some(0));
+        let keypad_up = key(HID_KEY_ARROW_UP, nak_abi::HID_KEY_NUMPAD_8);
+        assert_eq!(slider_permille_from_key(500, &keypad_up), Some(510));
+        let letter = KeyEvent {
+            logical_key: u32::from('R'),
+            ..KeyEvent::default()
+        };
+        assert_eq!(slider_permille_from_key(500, &letter), None);
+        let watch = WatchEntry {
+            x: 100,
+            w: 200,
+            ..WatchEntry::default()
+        };
+        let pointer = |x: i32| slider_permille_from_pointer(x, &watch);
+        assert_eq!(
+            [
+                pointer(40),
+                pointer(100),
+                pointer(200),
+                pointer(300),
+                pointer(900)
+            ],
+            [0, 0, 500, 1000, 1000]
+        );
+        let empty = WatchEntry::default();
+        assert_eq!(slider_permille_from_pointer(40, &empty), 0);
     }
 }

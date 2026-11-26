@@ -19,8 +19,8 @@ use crate::scroll::{HORIZONTAL, SCROLLBAR_BAND_PX, THUMB_HOT_FILL, THUMB_REST_FI
 use crate::settings::SettingsState;
 use crate::view::image_decodes::ImageDecodes;
 use nak_abi::{
-    A11Y_DISABLED, A11Y_MODAL, A11Y_TOGGLED, BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP, CONTAINER_COL,
-    CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, EXT_IMAGE_BLOCK_WORDS,
+    A11Y_BUSY, A11Y_DISABLED, A11Y_MODAL, A11Y_TOGGLED, BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP,
+    CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, EXT_IMAGE_BLOCK_WORDS,
     EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOLD,
     ICON_PLUS, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON, ROLE_CHECKBOX,
     ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH,
@@ -28,8 +28,9 @@ use nak_abi::{
     max_watch_entries,
 };
 use nak_ui::{
-    BUTTON_HEIGHT, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint,
-    Style, Theme, Tone, Variant, id, item_id, item_index, with_alpha,
+    BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE,
+    IntoStyle, Paint, Style, Theme, Tone, Variant, id, item_id, item_index,
+    slider_permille_from_pointer, with_alpha,
 };
 
 const CENTER_MAIN: u32 = ALIGN_CENTER << MAIN_ALIGN_SHIFT;
@@ -138,6 +139,8 @@ const PAINT_HOVER_BG: u32 = 0x4547_5AFF;
 const PAINT_ACTIVE_BG: u32 = 0x585B_70FF;
 const PAINT_BORDER: u32 = 0x89B4_FAFF;
 const NO_POINTER: [i32; 2] = [-1, -1];
+const SLIDER: u64 = id("slider");
+const NOT_ALLOWED_RECORD: u32 = (CURSOR_NOT_ALLOWED as u32) << EXT_CURSOR_SHIFT;
 const CQ_FLOOR: u16 = 100;
 const CQ_CEIL: u16 = 300;
 const CQ_TRACK: Style<Ext> = Style::new().col().cq_track(CQ_FLOOR, CQ_CEIL);
@@ -5897,7 +5900,14 @@ fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_
         collect_indices(|elem| elem.id == DISABLED_ID),
         [2, 4, 6, 11, 19]
     );
-    assert_eq!(collect_indices(|elem| elem.ext_idx != 0), [1, 3, 5, 8, 16]);
+    assert_eq!(
+        collect_indices(|elem| elem.ext_idx != 0),
+        [1, 2, 3, 4, 5, 6, 8, 11, 16, 19]
+    );
+    for disabled in [2, 4, 6, 11, 19] {
+        let ext_idx = elements[disabled].ext_idx as usize;
+        assert_eq!(solver.frame.ext_words[ext_idx - 1], NOT_ALLOWED_RECORD);
+    }
     let read_colors = |index: usize| {
         let elem = elements[index];
         [elem.bg_color, elem.text_color, elem.border_color]
@@ -5939,6 +5949,147 @@ fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_
         let [enabled, disabled] = [enabled, disabled].map(|index| solver.get_node_rect(index));
         assert_eq!([enabled.w, enabled.h], [disabled.w, disabled.h]);
     }
+}
+
+// Catches a busy or a successful button that takes another size than its ready button, which moves the row around it
+// while its work runs, at 100, 125 and 150 %, and a busy button that does not carry A11Y_BUSY
+#[test]
+fn a_button_keeps_the_size_of_its_ready_state_while_busy_and_after_success() {
+    let states = [ButtonState::Ready, ButtonState::Busy, ButtonState::Success];
+    for scale in [1000, 1250, 1500] {
+        let mut solver = LayoutSolver::new();
+        solver.set_scale(scale);
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().col().gap(4), |ui| {
+            for variant in [Variant::Primary, Variant::Secondary, Variant::Ghost] {
+                for state in states {
+                    ui.button_state(CARD_BUTTON, "Save changes", variant, state);
+                    ui.icon_button_state(CARD_BUTTON, ICON_PLUS, variant, state);
+                }
+            }
+        });
+        solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, 2000), 0);
+        let elements = solver.elements();
+        let buttons: Vec<usize> = (1..elements.len())
+            .filter(|&index| elements[index].parent_idx == 0)
+            .collect();
+        assert_eq!(buttons.len(), 3 * 2 * states.len());
+        for variant in buttons.chunks(2 * states.len()) {
+            let sizes = variant.iter().map(|&index| {
+                let rect = solver.get_node_rect(index);
+                [rect.w, rect.h]
+            });
+            let sizes: Vec<[i32; 2]> = sizes.collect();
+            assert_eq!(sizes[2..4], sizes[0..2], "busy at {scale}");
+            assert_eq!(sizes[4..6], sizes[0..2], "success at {scale}");
+            for &busy in &variant[2..4] {
+                assert_eq!(elements[busy].id, DISABLED_ID);
+                assert_ne!(elements[busy].a11y_flags & A11Y_BUSY, 0);
+            }
+        }
+    }
+}
+
+// Catches a disabled control of nak-ui that shows the cursor of an enabled one or takes the hint of a card around it, and
+// a busy or a successful button or an enabled slider that shows another cursor than the plain arrow
+#[test]
+fn disabled_controls_show_not_allowed_and_busy_buttons_and_sliders_show_the_arrow() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().col().w(400), |ui| {
+        let card = Style::new().col().w(400).gap(8).cursor(Cursor::Pointer);
+        ui.container(card, |ui| {
+            ui.button(DISABLED_ID, "off", Variant::Primary);
+            ui.icon_button(DISABLED_ID, ICON_PLUS, Variant::Ghost);
+            ui.choice(DISABLED_ID, "off", true);
+            ui.toggle(DISABLED_ID, "off", true);
+            ui.checkbox(DISABLED_ID, "off", true);
+            ui.radio(DISABLED_ID, "off", true);
+            ui.slider(DISABLED_ID, 500);
+            ui.disclosure(DISABLED_ID, "off", false, |_| {});
+            ui.link(DISABLED_ID, "off");
+            ui.button_state(CARD_BUTTON, "busy", Variant::Primary, ButtonState::Busy);
+            ui.button_state(CARD_BUTTON, "done", Variant::Primary, ButtonState::Success);
+        });
+        ui.slider(SLIDER, 500);
+    });
+    solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, 800), 0);
+    let read_cursor = |index: usize| {
+        let rect = solver.get_node_rect(index);
+        solver.find_cursor_at(rect.x + rect.w / 2, rect.y + rect.h / 2)
+    };
+    let elements = solver.elements();
+    let cursors: Vec<u8> = (2..elements.len())
+        .filter(|&index| elements[index].parent_idx == 1)
+        .map(read_cursor)
+        .collect();
+    assert_eq!(
+        cursors,
+        [[CURSOR_NOT_ALLOWED; 9].as_slice(), &[CURSOR_AUTO; 2]].concat()
+    );
+    assert_eq!(read_cursor(find_element(&solver, SLIDER)), CURSOR_AUTO);
+}
+
+// Catches a slider thumb whose center leaves the end of the fill, and a pointer helper that reads another value at the
+// center of the drawn thumb, at 100 and 125 %
+#[test]
+fn a_slider_thumb_sits_where_its_fill_ends_and_the_pointer_there_reads_its_value() {
+    for scale in [1000, 1250] {
+        for permille in [0, 250, 500, 1000] {
+            let mut solver = LayoutSolver::new();
+            solver.set_scale(scale);
+            capture_host_frame(&mut solver, |ui| {
+                ui.container(Style::new().col().w(300), |ui| ui.slider(SLIDER, permille));
+            });
+            solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, 300), 0);
+            let slider = find_element(&solver, SLIDER);
+            let [track, fill, thumb] =
+                [1, 2, 3].map(|offset| solver.get_node_rect(slider + offset));
+            let doubled_center = 2 * thumb.x + thumb.w;
+            let fill_end = if permille == 0 {
+                track.x
+            } else {
+                fill.x + fill.w
+            };
+            assert!(
+                (doubled_center - 2 * fill_end).abs() <= 2,
+                "{permille} at {scale}"
+            );
+            let mut entries = Vec::new();
+            solver.build_watch_entries(&[], &mut entries);
+            let watch = entries.iter().find(|entry| entry.id == SLIDER).unwrap();
+            let pointer_x = doubled_center * 1000 / (2 * i32::from(scale));
+            let read = slider_permille_from_pointer(pointer_x, watch);
+            assert!(
+                read.abs_diff(permille) <= 10,
+                "{read} for {permille} at {scale}"
+            );
+        }
+    }
+}
+
+// Catches a radio or a slider of nak-ui written without the role by which the Host gives a group one Tab stop and hands
+// a slider its keys
+#[test]
+fn the_radios_of_a_group_take_one_tab_stop_and_the_slider_after_them_takes_its_keys() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let sizes = [0, 1, 2].map(|index| item_id("size", index));
+    ui.container(Style::new().col().w(300), |ui| {
+        ui.container(Style::new().col().radio_group(), |ui| {
+            for (index, &size) in sizes.iter().enumerate() {
+                ui.radio(size, "size", index == 1);
+            }
+        });
+        ui.slider(SLIDER, 500);
+    });
+    assert_eq!(solver.find_next_focus(0, false), Some(sizes[1]));
+    assert_eq!(solver.find_next_focus(sizes[1], false), Some(SLIDER));
+    assert_eq!(
+        solver.find_radio_group_step(sizes[1], false),
+        Some((sizes[2], false))
+    );
+    assert_eq!(solver.find_focusable_role(SLIDER), Some(ROLE_SLIDER));
 }
 
 // Catches a disabled control that loses its own cursor hint, the hint of a card that reaches a disabled control inside it,
@@ -6080,7 +6231,8 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
         9,
     ];
     assert_eq!(elements[disabled].id, DISABLED_ID);
-    assert_eq!(elements[disabled].ext_idx, 0);
+    let ext_idx = elements[disabled].ext_idx as usize;
+    assert_eq!(solver.frame.ext_words[ext_idx - 1], NOT_ALLOWED_RECORD);
     let fade = |color| with_alpha(color, DISABLED_ALPHA);
     let theme = Theme::MOCHA;
     assert_eq!(

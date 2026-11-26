@@ -541,8 +541,9 @@ pub const A11Y_READ_ONLY: u16 = 1 << 5;
 pub const A11Y_PASSWORD: u16 = 1 << 6;
 pub const A11Y_MODAL: u16 = 1 << 7;
 pub const A11Y_LIVE: u16 = 1 << 8;
+pub const A11Y_BUSY: u16 = 1 << 9;
 /// The `A11Y_*` bits, and every other bit of `UiElement::a11y_flags` is 0.
-pub const A11Y_KNOWN_BITS: u16 = (1 << 9) - 1;
+pub const A11Y_KNOWN_BITS: u16 = (1 << 10) - 1;
 /// The most `u32` words an ext table at `FrameContext::ext_offset` holds, which is also the largest `UiElement::ext_idx`.
 pub const MAX_EXT_WORDS: u32 = MAX_FRAME_ARENA_SIZE / 4;
 /// Set in the mask word of an ext record when a block of 4 words with the paint of the element under the pointer follows the mask.
@@ -792,7 +793,11 @@ pub const ICON_RESIZE_CORNER: char = '\u{E00C}';
 pub const ICON_RESIZE_X: char = '\u{E00D}';
 /// Two horizontal resize lines for vertical edge dragging, outer line shorter.
 pub const ICON_RESIZE_Y: char = '\u{E00E}';
-pub const ICON_COUNT: u32 = 15;
+/// A chevron that points right, the mark of a closed disclosure.
+pub const ICON_CHEVRON_RIGHT: char = '\u{E00F}';
+/// A chevron that points down, the mark of an open disclosure.
+pub const ICON_CHEVRON_DOWN: char = '\u{E010}';
+pub const ICON_COUNT: u32 = 17;
 const EXT_LAYOUT_COMPONENTS: u32 =
     EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK | EXT_VIRTUAL_LIST | EXT_IMAGE;
 const EXT_LAYOUT_SHIFT: u32 = EXT_LAYOUT_COMPONENTS.trailing_zeros();

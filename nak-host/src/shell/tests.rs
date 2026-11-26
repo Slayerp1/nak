@@ -3115,6 +3115,9 @@ fn an_animating_guest_runs_every_frame_without_input_and_sleeps_once_it_stops_as
     assert!(shell.get_view(0).has_unsent_watch());
     buffers.draw(&mut shell);
     assert!(!shell.has_redraw_request());
+    let telemetry = find_showcase_section(shell.get_view(0), "Telemetry");
+    click_view_element(&mut shell, &mut buffers, telemetry);
+    buffers.draw(&mut shell);
 
     click_view_element(&mut shell, &mut buffers, ANIMATE);
     assert!(shell.has_redraw_request());
@@ -3143,6 +3146,9 @@ fn an_animating_guest_sleeps_behind_another_tab_and_runs_again_when_its_tab_come
     let files = GuestFiles::write("animate_tab", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let telemetry = find_showcase_section(shell.get_view(0), "Telemetry");
+    click_view_element(&mut shell, &mut buffers, telemetry);
     buffers.draw(&mut shell);
     click_view_element(&mut shell, &mut buffers, ANIMATE);
     assert!(shell.has_redraw_request());
@@ -4010,6 +4016,9 @@ fn a_hidden_tab_takes_the_job_of_an_animating_view_on_arrival() {
     let files = GuestFiles::write("redraw_in_flight", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let telemetry = find_showcase_section(shell.get_view(0), "Telemetry");
+    click_view_element(&mut shell, &mut buffers, telemetry);
     buffers.draw(&mut shell);
     click_view_element(&mut shell, &mut buffers, ANIMATE);
     let redraw = counted_output_loop_image(1, FRAME_OUTPUT_REQUEST_REDRAW);

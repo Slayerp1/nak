@@ -2,9 +2,12 @@
 #![no_main]
 
 use nak_sdk::{
-    Cursor, Frame, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU, ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS,
-    ICON_RELOAD, ICON_SPLIT, ICON_WARNING, Paint, Style, TextBuffer, Tone, Ui, Variant, WatchEntry,
-    child_id, id, item_id, item_index, nak_main, to_pixel, with_alpha,
+    ButtonState, Cursor, DISABLED_ID, EVENT_KEY_DOWN, Frame, ICON_CLOSE, ICON_DEVTOOLS, ICON_MENU,
+    ICON_MINUS, ICON_NEW_VIEW, ICON_PLUS, ICON_RELOAD, ICON_SPLIT, ICON_WARNING,
+    POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP,
+    POINTER_BUTTON_PRIMARY, Paint, SUBPX_PER_UNIT, Style, TextBuffer, Tone, Ui, Variant,
+    WatchEntry, child_id, hex, id, item_id, item_index, nak_main, oklch, rgb,
+    slider_permille_from_key, slider_permille_from_pointer, to_pixel, with_alpha,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -68,6 +71,34 @@ const FLUID_CARD: u64 = id("fluid_card");
 const PRIMARY: u64 = id("primary");
 const SECONDARY: u64 = id("secondary");
 const GHOST: u64 = id("ghost");
+const SAVE: u64 = id("save");
+const SYNC: u64 = id("sync");
+const STATE_ID_NAME: &str = "button_state";
+#[rustfmt::skip]
+const BUTTON_STATES: [ButtonStateChoice; 3] = [
+    ButtonStateChoice { label: "Ready",   state: ButtonState::Ready },
+    ButtonStateChoice { label: "Busy",    state: ButtonState::Busy },
+    ButtonStateChoice { label: "Success", state: ButtonState::Success },
+];
+const SIZE_ID_NAME: &str = "size";
+const SIZE_LABELS: [&str; 3] = ["Small", "Medium", "Large"];
+const SLIDER: u64 = id("slider");
+const SLIDER_WIDTH: u16 = 240;
+const FIRST_SLIDER_PERMILLE: u16 = 300;
+const DISABLED_SLIDER_PERMILLE: u16 = 600;
+const DISCLOSURE: u64 = id("disclosure");
+const DISCLOSURE_CARD_WIDTH: u16 = 320;
+const LINK: u64 = id("link");
+const SWATCH_SIZE: u16 = 32;
+#[rustfmt::skip]
+const SWATCHES: [Swatch; 6] = [
+    Swatch { label: "rgb",   color: rgb(0xF3, 0x8B, 0xA8) },
+    Swatch { label: "hex",   color: hex("#A6E3A1") },
+    Swatch { label: "oklch", color: oklch!(0.4, 0.15, 250.0) },
+    Swatch { label: "oklch", color: oklch!(0.55, 0.15, 250.0) },
+    Swatch { label: "oklch", color: oklch!(0.7, 0.15, 250.0) },
+    Swatch { label: "oklch", color: oklch!(0.85, 0.15, 250.0) },
+];
 const HOVER_CARD: u64 = id("hover_card");
 const CARD_BUTTON: u64 = id("card_button");
 const WARNING_TOGGLE: u64 = id("warning_toggle");
@@ -311,6 +342,12 @@ struct App {
     older_messages      : u32,
     virtual_rows        : [u32; 2],
     photo               : u32,
+    button_state        : u32,
+    size                : u32,
+    slider_permille     : u16,
+    is_dragging_slider  : bool,
+    disclosure_open     : bool,
+    link_presses        : u32,
 }
 
 #[cold]
@@ -318,6 +355,7 @@ struct App {
 fn init(app: &mut App) {
     app.permille = FIRST_PERMILLE;
     app.sample_px = FIRST_SAMPLE_PX;
+    app.slider_permille = FIRST_SLIDER_PERMILLE;
 }
 
 fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
@@ -329,6 +367,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 1. Read frame input and update app state ===
     let tick = (frame.timestamp_us() / ANIMATION_STEP_US) as u32;
     apply_click(app, frame.clicked_id(), tick);
+    apply_slider_input(frame, app);
     if let Some(index) = item_index(frame.submitted_id(), FIELD_ID_NAME)
         && let Some(field) = app.fields.get_mut(index as usize)
     {
@@ -410,7 +449,9 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
 
 fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
     match clicked_id {
-        PRIMARY | SECONDARY | GHOST | CARD_BUTTON => app.clicks += 1,
+        PRIMARY | SECONDARY | GHOST | SAVE | SYNC | CARD_BUTTON => app.clicks += 1,
+        DISCLOSURE => app.disclosure_open = !app.disclosure_open,
+        LINK => app.link_presses += 1,
         WARNING_TOGGLE => app.warning_on = !app.warning_on,
         DANGER_TOGGLE => app.danger_on = !app.danger_on,
         CHECKBOX => app.checked = !app.checked,
@@ -454,6 +495,47 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
             {
                 app.photo = photo;
             }
+            if let Some(state) = item_index(clicked_id, STATE_ID_NAME)
+                && state < BUTTON_STATES.len() as u32
+            {
+                app.button_state = state;
+            }
+            if let Some(size) = item_index(clicked_id, SIZE_ID_NAME)
+                && size < SIZE_LABELS.len() as u32
+            {
+                app.size = size;
+            }
+        }
+    }
+}
+
+fn apply_slider_input(frame: &Frame, app: &mut App) {
+    let watch = frame.find_watch(SLIDER);
+    for event in frame.events() {
+        if let Some(pointer) = event.pointer() {
+            let is_held = (pointer.buttons & POINTER_BUTTON_PRIMARY) != 0;
+            match pointer.action {
+                POINTER_ACTION_DOWN if frame.clicked_id() == SLIDER => {
+                    app.is_dragging_slider = true
+                }
+                POINTER_ACTION_MOVE if !is_held => app.is_dragging_slider = false,
+                POINTER_ACTION_UP | POINTER_ACTION_CANCEL if !is_held => {
+                    app.is_dragging_slider = false;
+                }
+                _ => {}
+            }
+            if app.is_dragging_slider
+                && let Some(watch) = watch
+            {
+                let x = pointer.x_subpx / SUBPX_PER_UNIT;
+                app.slider_permille = slider_permille_from_pointer(x, watch);
+            }
+        } else if event.kind == EVENT_KEY_DOWN
+            && frame.focused_id() == SLIDER
+            && let Some(key) = event.key()
+            && let Some(permille) = slider_permille_from_key(app.slider_permille, &key)
+        {
+            app.slider_permille = permille;
         }
     }
 }
@@ -532,10 +614,11 @@ fn write_menu(ui: &mut Ui, section: u32) {
 }
 
 fn write_controls(ui: &mut Ui, app: &mut App) {
-    ui.container(Style::new().row().center_cross().gap(8), |ui| {
+    ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
         ui.button(PRIMARY, "Primary", Variant::Primary);
         ui.button(SECONDARY, "Secondary", Variant::Secondary);
         ui.button(GHOST, "Ghost", Variant::Ghost);
+        ui.text(Style::new(), ("clicks: ", app.clicks));
     });
     ui.separator();
     ui.container(Style::new().row().gap(4), |ui| {
@@ -575,6 +658,85 @@ fn write_controls(ui: &mut Ui, app: &mut App) {
         ui.text(line, "The Host paints this card under the pointer.");
         ui.button(CARD_BUTTON, "Press", Variant::Primary);
     });
+    write_widget_cards(ui, app);
+}
+
+fn write_widget_cards(ui: &mut Ui, app: &App) {
+    let card = ui.style_panel().col().pad(12).gap(8);
+    ui.container(Style::new().row().wrap().gap(12), |ui| {
+        ui.container(card, |ui| write_button_states(ui, app));
+        ui.container(card.gap(6).radio_group(), |ui| {
+            for (index, label) in SIZE_LABELS.iter().enumerate() {
+                let index = index as u32;
+                ui.radio(item_id(SIZE_ID_NAME, index), *label, index == app.size);
+            }
+            ui.radio(DISABLED_ID, "Disabled", false);
+        });
+        ui.container(card, |ui| write_sliders(ui, app));
+        ui.container(card.w(DISCLOSURE_CARD_WIDTH), |ui| {
+            write_disclosure(ui, app)
+        });
+        ui.container(card, write_swatches);
+    });
+}
+
+fn write_button_states(ui: &mut Ui, app: &App) {
+    let state = BUTTON_STATES[app.button_state as usize].state;
+    let group = ui.style_choice_group().row();
+    ui.container(group, |ui| {
+        for (index, choice) in BUTTON_STATES.iter().enumerate() {
+            let index = index as u32;
+            let id = item_id(STATE_ID_NAME, index);
+            ui.choice(id, choice.label, index == app.button_state);
+        }
+    });
+    ui.container(Style::new().row().center_cross().gap(8), |ui| {
+        ui.button_state(SAVE, "Save", Variant::Primary, state);
+        ui.icon_button_state(SYNC, ICON_RELOAD, Variant::Secondary, state);
+        ui.button(DISABLED_ID, "Disabled", Variant::Secondary);
+    });
+}
+
+fn write_sliders(ui: &mut Ui, app: &App) {
+    ui.container(Style::new().row().center_cross().gap(12), |ui| {
+        ui.container(Style::new().col().w(SLIDER_WIDTH), |ui| {
+            ui.slider(SLIDER, app.slider_permille);
+        });
+        ui.text(Style::new(), (u32::from(app.slider_permille), " / 1000"));
+    });
+    ui.container(Style::new().col().w(SLIDER_WIDTH), |ui| {
+        ui.slider(DISABLED_ID, DISABLED_SLIDER_PERMILLE);
+    });
+}
+
+fn write_disclosure(ui: &mut Ui, app: &App) {
+    let theme = ui.theme;
+    ui.disclosure(DISCLOSURE, "More details", app.disclosure_open, |ui| {
+        let note = Style::new().wrap().text_color(theme.text_muted);
+        ui.text(
+            note,
+            "A press on the header, or Enter or Space on it, opens and closes this part.",
+        );
+        ui.link(LINK, "Count a press");
+        ui.text(Style::new(), ("link presses: ", app.link_presses));
+        ui.link(DISABLED_ID, "Disabled link");
+    });
+}
+
+fn write_swatches(ui: &mut Ui) {
+    ui.container(Style::new().row().gap(12), |ui| {
+        for swatch in &SWATCHES {
+            ui.container(Style::new().col().center_cross().gap(4), |ui| {
+                let color = Style::new()
+                    .w(SWATCH_SIZE)
+                    .h(SWATCH_SIZE)
+                    .radius(6)
+                    .bg(swatch.color);
+                ui.element(color);
+                ui.text(Style::new(), swatch.label);
+            });
+        }
+    });
 }
 
 fn write_fields(ui: &mut Ui, app: &mut App) {
@@ -605,33 +767,16 @@ fn write_telemetry(ui: &mut Ui, app: &mut App, tick: u32) {
     } else {
         Tone::Danger
     };
-    ui.container(Style::new().row().expand_w().gap(24), |ui| {
-        ui.container(Style::new().row().center_cross().gap(8), |ui| {
-            ui.icon_button(LESS, ICON_MINUS, Variant::Secondary);
-            ui.container(Style::new().col().w(PROGRESS_WIDTH).id(PROGRESS), |ui| {
-                ui.progress_bar(permille as u16, tone);
-            });
-            ui.icon_button(MORE, ICON_PLUS, Variant::Secondary);
-            ui.container(Style::new().row().end_main().w(PERMILLE_TEXT_WIDTH), |ui| {
-                ui.text(Style::new(), (permille, " / ", PERMILLE_MAX));
-            });
-            ui.toggle(ANIMATE, "Animate", animating);
+    ui.container(Style::new().row().center_cross().gap(8), |ui| {
+        ui.icon_button(LESS, ICON_MINUS, Variant::Secondary);
+        ui.container(Style::new().col().w(PROGRESS_WIDTH).id(PROGRESS), |ui| {
+            ui.progress_bar(permille as u16, tone);
         });
-        ui.container(Style::new().col().expand_w().gap(4), |ui| {
-            write_stat_row(ui, "clicks", app.clicks);
-            let elements = ui.element_count();
-            write_stat_row(ui, "elements", elements);
+        ui.icon_button(MORE, ICON_PLUS, Variant::Secondary);
+        ui.container(Style::new().row().end_main().w(PERMILLE_TEXT_WIDTH), |ui| {
+            ui.text(Style::new(), (permille, " / ", PERMILLE_MAX));
         });
-    });
-}
-
-fn write_stat_row(ui: &mut Ui, label: &str, value: u32) {
-    let theme = ui.theme;
-    ui.container(Style::new().row().expand_w().gap(8), |ui| {
-        let key_style = Style::new().w(120).text_color(theme.text_muted);
-        ui.text(key_style, label);
-        let value_style = Style::new().wrap().expand_w();
-        ui.text(value_style, value);
+        ui.toggle(ANIMATE, "Animate", animating);
     });
 }
 
@@ -1236,6 +1381,16 @@ struct Photo {
     format: &'static str,
 }
 
+struct ButtonStateChoice {
+    label: &'static str,
+    state: ButtonState,
+}
+
+struct Swatch {
+    label: &'static str,
+    color: u32,
+}
+
 nak_main!(
     render,
     state: App = App {
@@ -1260,6 +1415,12 @@ nak_main!(
         older_messages: 0,
         virtual_rows: [0; 2],
         photo: 0,
+        button_state: 0,
+        size: 0,
+        slider_permille: 0,
+        is_dragging_slider: false,
+        disclosure_open: false,
+        link_presses: 0,
     },
     title = "Showcase"
 );

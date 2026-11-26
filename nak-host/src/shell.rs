@@ -2504,7 +2504,6 @@ impl Shell {
         let view_index = self.find_pointer_view(0);
         if let Some(index) = view_index {
             self.get_view_mut(index).bar_reveal = BarReveal::None;
-            self.get_view_mut(index).set_keyboard_focus(0);
             self.clear_text_selections();
             self.activate_view(index);
             if self.get_view(index).wants_capture() {
@@ -2525,6 +2524,8 @@ impl Shell {
                 && let Some(action) = find_settings_action(clicked_id, &self.settings.values)
             {
                 self.get_view_mut(index).input.pressed_id = clicked_id;
+                let focus_id = self.find_press_focus(index, clicked_id);
+                self.get_view_mut(index).set_keyboard_focus(focus_id);
                 self.settings.apply_action(action);
                 self.rebuild_from_settings();
                 return;
@@ -2546,6 +2547,8 @@ impl Shell {
                     self.release_held_keys();
                 }
             }
+            let focus_id = self.find_press_focus(index, clicked_id);
+            self.get_view_mut(index).set_keyboard_focus(focus_id);
             // @INVARIANT The pointer press enters the queue after any field flush so POINTER_ACTION_DOWN stays paired with
             // clicked_id on drag handles
             self.send_pointer_button(index, MouseButton::Left, true);
@@ -2567,10 +2570,20 @@ impl Shell {
     }
 
     fn capture_view(&mut self, index: usize) {
-        self.focus_field(index, 0);
+        self.blur_view(index);
         let hidden_pointer = [self.input.mouse_x, self.input.mouse_y];
         self.record_pointer_left();
         self.mode = Mode::Captured(Capture::new(index, hidden_pointer));
+    }
+
+    // A field keeps the focus `focus_field` gave it, so Space and Enter keep typing into it
+    fn find_press_focus(&self, index: usize, clicked_id: u64) -> u64 {
+        let view = self.get_view(index);
+        let takes_focus = clicked_id != 0
+            && view.is_running()
+            && view.input.field_edit.is_none()
+            && view.get_solver().find_focusable_index(clicked_id).is_some();
+        if takes_focus { clicked_id } else { 0 }
     }
 
     fn close_tab_under_pointer(&mut self, window_w: u32, window_h: u32) -> bool {

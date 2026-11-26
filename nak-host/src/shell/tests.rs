@@ -76,6 +76,8 @@ const SHOWCASE_FLUID_CARD: u64 = id("fluid_card");
 const SHOWCASE_SECTION_ID_NAME: &str = "section";
 const SHOWCASE_MENU: u64 = id("menu");
 const SHOWCASE_MENU_BACKDROP: u64 = id("menu_backdrop");
+const SHOWCASE_SLIDER: u64 = id("slider");
+const SHOWCASE_SIZE_ID_NAME: &str = "size";
 const RESPONSIVE_MENU: u64 = id("menu");
 const RESPONSIVE_MENU_BACKDROP: u64 = id("menu_backdrop");
 const RESPONSIVE_EVERY_PX: u64 = id("every_px");
@@ -5100,6 +5102,70 @@ fn radio_group_arrows_move_focus_and_click_without_scrolling_the_page() {
     buffers.draw(&mut shell);
     assert_eq!(read_frame_clicked_id(&shell), 11);
     assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+}
+
+// Catches a press with the mouse that leaves its control without the keyboard focus, so the arrows after a click on a
+// radio, a slider or a choice of about:settings do not move it and Tab starts again from the top, a focus ring drawn by a
+// press, a press on a disabled control or on a field that takes the focus away, and a press on the page that keeps it
+#[test]
+fn a_press_gives_its_control_the_keyboard_focus_without_a_ring() {
+    let files = GuestFiles::write("press_focus", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let press_arrow = |shell: &mut Shell, key: NamedKey, code: KeyCode| {
+        shell.apply_focused_control_key(PhysicalKey::Code(code), &Key::Named(key), None, false)
+    };
+    let [small, medium] = [0, 1].map(|index| item_id(SHOWCASE_SIZE_ID_NAME, index));
+    click_view_element(&mut shell, &mut buffers, small);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.get_view(0).focused_id(), small);
+    assert_eq!(shell.get_view(0).input.focus_ring_id, 0);
+    let arrow_down = press_arrow(&mut shell, NamedKey::ArrowDown, KeyCode::ArrowDown);
+    assert_eq!(arrow_down, Some(true));
+    assert_eq!(shell.get_view(0).focused_id(), medium);
+    click_view_element(&mut shell, &mut buffers, DISABLED_ID);
+    assert_eq!(shell.get_view(0).focused_id(), medium);
+
+    click_view_element(&mut shell, &mut buffers, SHOWCASE_SLIDER);
+    buffers.draw(&mut shell);
+    let scroll = shell.get_view(0).read_root_scroll();
+    let arrow_right = press_arrow(&mut shell, NamedKey::ArrowRight, KeyCode::ArrowRight);
+    assert!(arrow_right.is_some());
+    assert_eq!(shell.get_view(0).read_root_scroll(), scroll);
+
+    click_view_element(&mut shell, &mut buffers, id("primary"));
+    assert!(shell.move_keyboard_focus(false));
+    assert_eq!(shell.get_view(0).focused_id(), id("secondary"));
+
+    let field = item_id(FIELD_ID_NAME, 0);
+    click_view_element(&mut shell, &mut buffers, field);
+    assert_eq!(shell.get_view(0).input.keyboard_focus, 0);
+    assert_eq!(shell.get_view(0).focused_id(), field);
+
+    click_view_element(&mut shell, &mut buffers, id("primary"));
+    let page = shell.get_view(0).get_solver().get_node_rect(0);
+    let background = [page.x + 4, page.y + page.h / 2];
+    assert_eq!(shell.get_view(0).hit_test(background[0], background[1]), 0);
+    shell.record_pointer(PhysicalPosition::new(
+        f64::from(background[0]),
+        f64::from(background[1]),
+    ));
+    press_left(&mut shell);
+    release_left(&mut shell);
+    assert_eq!(shell.get_view(0).focused_id(), 0);
+
+    let dir = TempDir::create("shell-press-focus-settings");
+    let mut shell = Shell::new(View::from_page(HostPage::Settings));
+    shell.set_settings(read_temp_settings(&dir, Settings::default()));
+    shell.render_opening_frame(1280, 800);
+    buffers.draw(&mut shell);
+    let always = id("settings_always_show_address_bar");
+    click_view_element(&mut shell, &mut buffers, always);
+    buffers.draw(&mut shell);
+    assert!(shell.settings.values.always_shows_address_bar);
+    assert_eq!(shell.get_view(0).focused_id(), always);
+    assert_eq!(shell.get_view(0).input.focus_ring_id, 0);
 }
 
 // Catches a focused ROLE_SLIDER whose ARIA keys (arrows, Home, End, PageUp, PageDown, including repeats) get swallowed

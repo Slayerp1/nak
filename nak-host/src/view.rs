@@ -623,8 +623,8 @@ impl View {
         self.scroll_focus_into_view();
     }
 
-    /// Gives the focus to `id`, an element other than a text input, with no focus ring, as a `request_focus` of the guest
-    /// does, and takes the keyboard focus and the ring away for 0, as a press with the mouse does.
+    /// Gives the focus to `id`, an element other than a text input, without a focus ring, as a `request_focus` of the guest
+    /// and a press on a control do, and takes the keyboard focus and the ring away for 0, as a press on the page does.
     pub fn set_keyboard_focus(&mut self, id: u64) {
         self.input.keyboard_focus = id;
         self.input.focus_ring_id = 0;

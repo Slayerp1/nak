@@ -67,6 +67,7 @@ const CANVAS: u64 = id("canvas");
 const OPEN_MODAL: u64 = id("open_modal");
 const CLOSE_MODAL: u64 = id("close_modal");
 const SHOWCASE_BAR: u64 = id("bar");
+const SHOWCASE_BAR_ONE_ROW_W: u32 = 1000;
 const SHOWCASE_PICTURE: u64 = id("picture");
 const SHOWCASE_PROGRESS: u64 = id("progress");
 const SHOWCASE_FLUID_CARD: u64 = id("fluid_card");
@@ -1829,6 +1830,8 @@ fn the_showcase_bar_takes_one_row_two_rows_or_a_menu_and_its_menu_closes_on_a_wi
     let two_rows_h = bar_h_at(&mut shell, &mut buffers, 800);
     find_showcase_section(shell.get_view(0), "Canvas");
     assert!(two_rows_h > one_row_h);
+    assert_eq!(bar_h_at(&mut shell, &mut buffers, SHOWCASE_BAR_ONE_ROW_W - 1), two_rows_h);
+    assert_eq!(bar_h_at(&mut shell, &mut buffers, SHOWCASE_BAR_ONE_ROW_W), one_row_h);
     bar_h_at(&mut shell, &mut buffers, 500);
     assert!(has_view_element(shell.get_view(0), SHOWCASE_MENU));
     let has_section = |shell: &Shell| {

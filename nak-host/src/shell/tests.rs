@@ -2697,6 +2697,35 @@ fn a_showcase_password_draws_bullets_keeps_its_text_from_the_ime_copy_and_devtoo
     assert!(shell.find_ime_focus().is_some());
 }
 
+// Catches an undo or a redo that misses the guest buffer, and an undo after the guest cleared its buffer on Enter that puts
+// back the text the guest dropped.
+#[test]
+fn a_showcase_field_undoes_and_redoes_into_the_guest_buffer_until_the_guest_writes_it() {
+    let files = GuestFiles::write("undo", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let first = item_id(FIELD_ID_NAME, 0);
+    click_view_element(&mut shell, &mut buffers, first);
+    shell.apply_ime(&Ime::Commit("ab".to_owned()));
+    buffers.draw(&mut shell);
+    assert_eq!(read_view_text(&shell, first), "ab");
+    assert!(shell.edit_focused_text(TextEdit::undo));
+    buffers.draw(&mut shell);
+    assert_eq!(read_view_text(&shell, first), "");
+    assert!(shell.edit_focused_text(TextEdit::redo));
+    buffers.draw(&mut shell);
+    assert_eq!(read_view_text(&shell, first), "ab");
+
+    shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
+    buffers.draw(&mut shell);
+    assert_eq!(
+        [read_view_text(&shell, SENT), read_view_text(&shell, first)],
+        ["ab", ""]
+    );
+    assert!(!shell.edit_focused_text(TextEdit::undo));
+}
+
 // Catches line breaks that miss the guest buffer of a text area, an Enter that submits in place of a new line, moves up and down that drift left over a short line, Home and End that leave the line, and a wheel over an overflowing area that scrolls the page.
 #[test]
 fn a_showcase_text_area_keeps_its_lines_moves_its_caret_by_lines_and_takes_the_wheel() {

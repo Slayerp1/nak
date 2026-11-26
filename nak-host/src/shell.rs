@@ -3153,13 +3153,16 @@ impl Shell {
     }
 
     fn edit_focused_text(&mut self, apply: impl FnOnce(&mut TextEdit) -> bool) -> bool {
+        let now = Instant::now();
         if let Some(edit) = self.get_address_edit_mut() {
+            edit.note_input_time(now);
             return apply(edit);
         }
         let index = self.get_tab().active_view;
         let Some(field) = &mut self.get_view_mut(index).input.field_edit else {
             return false;
         };
+        field.edit.note_input_time(now);
         let is_handled = apply(&mut field.edit);
         if field.edit.take_change() {
             field.pending_flags |= FRAME_INPUT_TEXT_EDITED;
@@ -3340,8 +3343,18 @@ impl Shell {
                 return false;
             };
             write_clipboard(text);
-            edit.insert("");
+            edit.delete_selection();
             return true;
+        }
+        if is_shortcut && is_letter_key(event, "z", KeyCode::KeyZ) {
+            return if extends_selection {
+                edit.redo()
+            } else {
+                edit.undo()
+            };
+        }
+        if is_shortcut && !extends_selection && is_letter_key(event, "y", KeyCode::KeyY) {
+            return edit.redo();
         }
         if is_shortcut && is_letter_key(event, "v", KeyCode::KeyV) {
             let Some(text) = read_clipboard() else {

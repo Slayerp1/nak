@@ -13,8 +13,8 @@ use crate::scale::{to_device_px, to_device_size};
 
 use crate::scroll::{
     HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX,
-    SCROLLBAR_THUMB_PX, ScrollStates, ScrollThumb, Scrollbar, THUMB_EDGE_PX, THUMB_HOT_EDGE,
-    THUMB_HOT_FILL, THUMB_REST_EDGE, THUMB_REST_FILL, VERTICAL, calculate_scroll_thumb,
+    SCROLLBAR_THUMB_PX, ScrollStates, ScrollThumb, Scrollbar, THUMB_HOT_FILL, THUMB_REST_FILL,
+    VERTICAL, calculate_scroll_thumb,
 };
 use nak_abi::{
     BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW,
@@ -712,7 +712,6 @@ impl LayoutSolver {
         let chrome_scale = scrolls.chrome_scale_permille;
         let content = self.calculate_scroll_content(record);
         let boxes = [node.w, node.h];
-        let edge_px = to_device_size(THUMB_EDGE_PX.into(), chrome_scale).min(u8::MAX.into()) as u8;
         for axis in [HORIZONTAL, VERTICAL] {
             // @PERF An axis whose content fits its box has no thumb, so it skips the work of its band
             if content[axis] <= boxes[axis] {
@@ -731,14 +730,10 @@ impl LayoutSolver {
             let Some(thumb) = thumb else {
                 continue;
             };
-            let [thumb_px, fill, edge] = if record.active_bars[axis] {
-                [
-                    SCROLLBAR_HOT_THUMB_PX.into(),
-                    THUMB_HOT_FILL,
-                    THUMB_HOT_EDGE,
-                ]
+            let [thumb_px, fill] = if record.active_bars[axis] {
+                [SCROLLBAR_HOT_THUMB_PX.into(), THUMB_HOT_FILL]
             } else {
-                [SCROLLBAR_THUMB_PX.into(), THUMB_REST_FILL, THUMB_REST_EDGE]
+                [SCROLLBAR_THUMB_PX.into(), THUMB_REST_FILL]
             };
             let thickness = to_device_size(thumb_px, chrome_scale) as i32;
             let [across_start, across_end] = band.span(1 - axis);
@@ -751,8 +746,6 @@ impl LayoutSolver {
             };
             let primitive = UiElement {
                 bg_color: fill,
-                border_color: edge,
-                border_width: edge_px,
                 corner_radius: (thickness / 2) as u16,
                 ..UiElement::default()
             };

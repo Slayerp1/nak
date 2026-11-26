@@ -332,7 +332,8 @@ pub(crate) fn collect_thumbs(prims: &[GpuPrimitive], rect: NodeRect) -> Vec<GpuP
     (prims.iter().copied())
         .filter(|primitive| {
             let [x, y] = primitive.pos.map(|at| at as i32);
-            fills.contains(&primitive.bg_color)
+            primitive.kind_and_offset >> 24 == PRIM_KIND_BOX
+                && fills.contains(&primitive.bg_color)
                 && (rect.x..rect.x + rect.w).contains(&x)
                 && (rect.y..rect.y + rect.h).contains(&y)
         })
@@ -9736,8 +9737,10 @@ fn each_scroll_container_closes_with_its_border_and_its_thumb_right_after_its_su
         &mut prims,
     );
     let prims = &prims[..solved.emitted_primitives];
-    let is_thumb =
-        |primitive: &GpuPrimitive| [THUMB_REST_FILL, THUMB_HOT_FILL].contains(&primitive.bg_color);
+    let is_thumb = |primitive: &GpuPrimitive| {
+        primitive.kind_and_offset >> 24 == PRIM_KIND_BOX
+            && [THUMB_REST_FILL, THUMB_HOT_FILL].contains(&primitive.bg_color)
+    };
     let thumbs: Vec<usize> = (0..prims.len())
         .filter(|&at| is_thumb(&prims[at]))
         .collect();

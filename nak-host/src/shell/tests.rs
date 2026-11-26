@@ -32,8 +32,7 @@ use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, rescale_device_px, to_logical_size};
 use crate::scroll::{
     DEFAULT_WHEEL_LINES, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX,
-    ScrollPreferences, ScrollThumb, THUMB_HOT_EDGE, THUMB_HOT_FILL, THUMB_REST_EDGE,
-    THUMB_REST_FILL,
+    ScrollPreferences, ScrollThumb, THUMB_HOT_FILL, THUMB_REST_FILL,
 };
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
@@ -7913,12 +7912,11 @@ fn find_settings_button(view: &View, action: SettingsAction) -> Option<u64> {
 // The thumb a View drew inside `rect`, found by its colors at rest and in the hover
 fn find_painted_thumb(buffers: &FrameBuffers, rect: ClipRect) -> GpuPrimitive {
     let fills = [THUMB_REST_FILL, THUMB_HOT_FILL];
-    let edges = [THUMB_REST_EDGE, THUMB_HOT_EDGE];
     (buffers.primitives.iter().copied())
         .find(|primitive| {
             let x = primitive.pos[0] as i32;
-            fills.contains(&primitive.bg_color)
-                && edges.contains(&primitive.border_color)
+            primitive.kind_and_offset >> 24 == PRIM_KIND_BOX
+                && fills.contains(&primitive.bg_color)
                 && (rect.min_x..rect.max_x).contains(&x)
         })
         .expect("the View draws a thumb")

@@ -19,13 +19,13 @@ use crate::scroll::{HORIZONTAL, SCROLLBAR_BAND_PX, THUMB_HOT_FILL, THUMB_REST_FI
 use crate::settings::SettingsState;
 use crate::view::image_decodes::ImageDecodes;
 use nak_abi::{
-    A11Y_BUSY, A11Y_DISABLED, A11Y_MODAL, A11Y_TOGGLED, BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP,
-    CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, EXT_IMAGE_BLOCK_WORDS,
-    EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOLD,
-    ICON_PLUS, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON, ROLE_CHECKBOX,
-    ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH,
-    ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
-    max_watch_entries,
+    A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDED, A11Y_MODAL, A11Y_TOGGLED, BORDER_BOTTOM, BORDER_LEFT,
+    BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER,
+    EXT_IMAGE_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
+    FRAME_OUTPUT_HOLD, ICON_PLUS, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON,
+    ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER,
+    ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE, WATCH_NONE,
+    WATCH_SIZE_AND_VISIBILITY, max_watch_entries,
 };
 use nak_ui::{
     BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE,
@@ -6030,8 +6030,8 @@ fn disabled_controls_show_not_allowed_and_busy_buttons_and_sliders_show_the_arro
     assert_eq!(read_cursor(find_element(&solver, SLIDER)), CURSOR_AUTO);
 }
 
-// Catches a slider thumb whose center leaves the end of the fill, and a pointer helper that reads another value at the
-// center of the drawn thumb, at 100 and 125 %
+// Catches a slider thumb whose center leaves the end of the fill, a pointer helper that reads another value at the center
+// of the drawn thumb, at 100 and 125 %, and a slider without an id or disabled that fails Pass 0
 #[test]
 fn a_slider_thumb_sits_where_its_fill_ends_and_the_pointer_there_reads_its_value() {
     for scale in [1000, 1250] {
@@ -6039,7 +6039,11 @@ fn a_slider_thumb_sits_where_its_fill_ends_and_the_pointer_there_reads_its_value
             let mut solver = LayoutSolver::new();
             solver.set_scale(scale);
             capture_host_frame(&mut solver, |ui| {
-                ui.container(Style::new().col().w(300), |ui| ui.slider(SLIDER, permille));
+                ui.container(Style::new().col().w(300), |ui| {
+                    ui.slider(SLIDER, permille);
+                    ui.slider(0, permille);
+                    ui.slider(DISABLED_ID, permille);
+                });
             });
             solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, 300), 0);
             let slider = find_element(&solver, SLIDER);
@@ -6065,6 +6069,49 @@ fn a_slider_thumb_sits_where_its_fill_ends_and_the_pointer_there_reads_its_value
                 "{read} for {permille} at {scale}"
             );
         }
+    }
+}
+
+// Catches a disclosure that writes its body while closed, puts its body beside its header inside a row, or leaves its
+// header without A11Y_EXPANDED while open, and a link without its role, its underline or the Pointer of a pressable control
+#[test]
+fn a_disclosure_holds_its_body_under_its_header_while_open_and_a_link_takes_the_pointer() {
+    for expanded in [false, true] {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().row().w(400), |ui| {
+            ui.disclosure(CARD, "More", expanded, |ui| ui.text(Style::new(), "body"));
+            ui.link(CARD_BUTTON, "link");
+        });
+        solve_painted(&mut solver, NO_POINTER, 0);
+        let elements = solver.elements();
+        let header = find_element(&solver, CARD);
+        let is_open = (elements[header].a11y_flags & A11Y_EXPANDED) != 0;
+        assert_eq!(is_open, expanded);
+        let body = (0..elements.len()).find(|&index| solver.get_element_text(index) == "body");
+        assert_eq!(body.is_some(), expanded);
+        if let Some(body) = body {
+            let [header, body] = [header, body].map(|index| solver.get_node_rect(index));
+            assert!(body.y >= header.y + header.h && body.x < header.x + header.w);
+        }
+        let link = find_element(&solver, CARD_BUTTON);
+        assert_eq!(elements[link].role, ROLE_LINK);
+        assert_ne!(elements[link].font_size & FONT_UNDERLINE, 0);
+        let [mouse_x, mouse_y] = calculate_center(&solver, link);
+        let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+        let viewport = ClipRect::from_viewport(0, 0, 400, 300);
+        let solved = solver.solve(
+            viewport,
+            &ScrollStates::default(),
+            mouse_x,
+            mouse_y,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut prims,
+        );
+        assert!(solved.is_hot_pressable);
     }
 }
 

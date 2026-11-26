@@ -693,8 +693,14 @@ impl<S: ElementSink> Ui<S> {
             .role(ROLE_SLIDER);
         let [track_bg, fill_bg, thumb_bg] = [theme.surface_hover, theme.primary, theme.text];
         let (slider, [track_bg, fill_bg, thumb_bg]) = if id == DISABLED_ID {
-            let colors = [track_bg, fill_bg, thumb_bg].map(|rgba| with_alpha(rgba, DISABLED_ALPHA));
+            let [track_bg, fill_bg] =
+                [track_bg, fill_bg].map(|rgba| with_alpha(rgba, DISABLED_ALPHA));
+            // An opaque thumb, since the bar under it would show through a faded one
+            let thumb_bg = blend_opaque(theme.surface, thumb_bg, DISABLED_ALPHA);
+            let colors = [track_bg, fill_bg, thumb_bg];
             (base.ext(self.declare_disabled_cursor()), colors)
+        } else if id == 0 {
+            (base, [track_bg, fill_bg, thumb_bg])
         } else {
             let slider = self.bake(base.watch_size_and_visibility().draggable());
             (slider, [track_bg, fill_bg, thumb_bg])
@@ -3057,19 +3063,20 @@ pub const fn icon_text(icon: char) -> &'static str {
 /// The thousandths of a `Ui::slider` under the pointer at `mouse_x` logical pixels, from the `WatchEntry` of the slider,
 /// whose box runs from the center of the thumb at 0 to its center at 1000.
 pub const fn slider_permille_from_pointer(mouse_x: i32, watch: &WatchEntry) -> u16 {
-    let width = watch.w as i64;
-    if width == 0 {
+    let offset = mouse_x as i64 - watch.x as i64;
+    if watch.w == 0 || offset <= 0 {
         return 0;
     }
-    let offset = mouse_x as i64 - watch.x as i64;
-    let offset = if offset < 0 {
-        0
-    } else if offset > width {
-        width
-    } else {
-        offset
-    };
-    ((offset * PERMILLE_MAX as i64 + width / 2) / width) as u16
+    if offset >= watch.w as i64 {
+        return PERMILLE_MAX;
+    }
+    let [mut offset, mut width] = [offset as u32, watch.w];
+    // @PERF A division of 64 bits is a call into compiler-builtins on rv32im, so the math stays in 32 bits
+    if width > u32::MAX / (PERMILLE_MAX as u32 + 1) {
+        offset >>= 10;
+        width >>= 10;
+    }
+    ((offset * PERMILLE_MAX as u32 + width / 2) / width) as u16
 }
 
 /// The thousandths a `Ui::slider` at `current` moves to on the `EVENT_KEY_DOWN` of `key`, by 10 for an arrow and 100 for a page
@@ -3706,5 +3713,10 @@ mod tests {
         );
         let empty = WatchEntry::default();
         assert_eq!(slider_permille_from_pointer(40, &empty), 0);
+        let wide = WatchEntry {
+            w: 5_000_000,
+            ..WatchEntry::default()
+        };
+        assert_eq!(slider_permille_from_pointer(2_500_000, &wide), 500);
     }
 }

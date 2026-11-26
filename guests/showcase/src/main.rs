@@ -135,6 +135,8 @@ const ANIMATION_STEP_US: u64 = 2_000;
 const MAX_ANIMATION_FRAME_STEP: u32 = 50;
 const PROGRESS_WIDTH: u16 = 240;
 const PERMILLE_TEXT_WIDTH: u16 = 96;
+const CLICKS_TEXT_WIDTH: u16 = 120;
+const LINK_PRESSES_TEXT_WIDTH: u16 = 160;
 const CARD_WIDTH: u16 = 220;
 #[rustfmt::skip]
 const CARDS: [Card; 6] = [
@@ -510,22 +512,21 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
 }
 
 fn apply_slider_input(frame: &Frame, app: &mut App) {
-    let watch = frame.find_watch(SLIDER);
     for event in frame.events() {
         if let Some(pointer) = event.pointer() {
             let is_held = (pointer.buttons & POINTER_BUTTON_PRIMARY) != 0;
             match pointer.action {
-                POINTER_ACTION_DOWN if frame.clicked_id() == SLIDER => {
-                    app.is_dragging_slider = true
+                POINTER_ACTION_DOWN if is_held && frame.clicked_id() == SLIDER => {
+                    app.is_dragging_slider = true;
                 }
-                POINTER_ACTION_MOVE if !is_held => app.is_dragging_slider = false,
-                POINTER_ACTION_UP | POINTER_ACTION_CANCEL if !is_held => {
-                    app.is_dragging_slider = false;
+                POINTER_ACTION_MOVE | POINTER_ACTION_UP if !is_held => {
+                    app.is_dragging_slider = false
                 }
+                POINTER_ACTION_CANCEL => app.is_dragging_slider = false,
                 _ => {}
             }
             if app.is_dragging_slider
-                && let Some(watch) = watch
+                && let Some(watch) = frame.find_watch(SLIDER)
             {
                 let x = pointer.x_subpx / SUBPX_PER_UNIT;
                 app.slider_permille = slider_permille_from_pointer(x, watch);
@@ -618,7 +619,7 @@ fn write_controls(ui: &mut Ui, app: &mut App) {
         ui.button(PRIMARY, "Primary", Variant::Primary);
         ui.button(SECONDARY, "Secondary", Variant::Secondary);
         ui.button(GHOST, "Ghost", Variant::Ghost);
-        ui.text(Style::new(), ("clicks: ", app.clicks));
+        ui.text(Style::new().w(CLICKS_TEXT_WIDTH), ("clicks: ", app.clicks));
     });
     ui.separator();
     ui.container(Style::new().row().gap(4), |ui| {
@@ -702,7 +703,9 @@ fn write_sliders(ui: &mut Ui, app: &App) {
         ui.container(Style::new().col().w(SLIDER_WIDTH), |ui| {
             ui.slider(SLIDER, app.slider_permille);
         });
-        ui.text(Style::new(), (u32::from(app.slider_permille), " / 1000"));
+        ui.container(Style::new().row().end_main().w(PERMILLE_TEXT_WIDTH), |ui| {
+            ui.text(Style::new(), (u32::from(app.slider_permille), " / 1000"));
+        });
     });
     ui.container(Style::new().col().w(SLIDER_WIDTH), |ui| {
         ui.slider(DISABLED_ID, DISABLED_SLIDER_PERMILLE);
@@ -718,7 +721,10 @@ fn write_disclosure(ui: &mut Ui, app: &App) {
             "A press on the header, or Enter or Space on it, opens and closes this part.",
         );
         ui.link(LINK, "Count a press");
-        ui.text(Style::new(), ("link presses: ", app.link_presses));
+        ui.text(
+            Style::new().w(LINK_PRESSES_TEXT_WIDTH),
+            ("link presses: ", app.link_presses),
+        );
         ui.link(DISABLED_ID, "Disabled link");
     });
 }

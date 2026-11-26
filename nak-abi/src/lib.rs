@@ -365,9 +365,10 @@ pub const HID_KEY_SHIFT_RIGHT: u8 = 0xE5;
 pub const HID_KEY_ALT_RIGHT: u8 = 0xE6;
 pub const HID_KEY_SUPER_RIGHT: u8 = 0xE7;
 
-/// The id of a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `choice`, `toggle` or `checkbox`
-/// draws it disabled, and the Host paints no hover and no press for it and hands it to no guest as `FrameContext::hover_id`, in
-/// `FrameContext::hover_ids` or as `FrameContext::clicked_id`.
+/// The id of a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `choice`, `toggle`,
+/// `checkbox`, `radio`, `slider`, `disclosure` or `link` draws it disabled. The Host does not paint a hover or a press for
+/// it, and does not hand it to a guest as `FrameContext::hover_id`, in `FrameContext::hover_ids` or as
+/// `FrameContext::clicked_id`.
 pub const DISABLED_ID: u64 = u64::MAX;
 
 /// The `CONTAINER_*` values are numbered in the order Hosts implement them, so the modes one Host lays out run from 0 to

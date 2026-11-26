@@ -494,8 +494,7 @@ fn write_bar(ui: &mut Ui, section: u32, is_one_row: bool, is_two_rows: bool) {
             }
         });
         if is_two_rows {
-            let group = ui.style_choice_group().row().wrap();
-            write_sections(ui, section, group);
+            write_sections(ui, section, ui.style_choice_group());
         }
     });
 }

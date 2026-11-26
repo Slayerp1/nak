@@ -2403,7 +2403,7 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     let grid = elements
         .iter()
         .position(|element| {
-            element.parent_idx as usize != bar
+            element.parent_idx == elements[bar].parent_idx
                 && matches!(
                     element.layout_flags & CONTAINER_MODE_MASK,
                     CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_MASONRY

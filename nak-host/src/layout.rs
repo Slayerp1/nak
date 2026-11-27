@@ -2817,7 +2817,7 @@ impl LayoutSolver {
             }
             let basis = bounds.calculate_basis(&elem);
             if !is_overlay(flags) && basis > 0 && takes_column_width(parent.layout_flags) {
-                return calculate_masonry_column_width(p_inner_w, parent.gap as i64, basis);
+                return calculate_column_width(parent, p_inner_w, basis);
             }
             return bounds.cut_width(basis.max(p_inner_w));
         }
@@ -3132,9 +3132,9 @@ impl LayoutSolver {
                     self.scratch[i].w = w as i32;
                 } else if is_expand_w {
                     if !is_overlay(flags) && width > 0 && takes_column_width(p_flags) {
-                        let gap = self.frame.elements()[p].gap as i64;
                         // A column is at most the inner width of the parent or the width of the card
-                        let w = calculate_masonry_column_width(p_inner_w.into(), gap, width.into());
+                        let parent = &self.frame.elements()[p];
+                        let w = calculate_column_width(parent, p_inner_w.into(), width.into());
                         self.scratch[i].w = w as i32;
                     } else if !is_overlay(flags) && hands_out_line_widths(p_flags) {
                         // @INVARIANT A wrap row or a stack with an expanding child handed out the widths of its lines in its own
@@ -8027,8 +8027,16 @@ fn calculate_view_length(viewport: i64, permille: u16) -> u16 {
 // @INVARIANT For the first card of a masonry `place_masonry_children` finds this count of columns from the stride of this width, so the columns fill the inner width up to a remainder below their count
 #[cold]
 #[inline(never)]
-fn calculate_masonry_column_width(inner_w: i64, gap: i64, narrowest_w: i64) -> i64 {
-    let columns = ((inner_w + gap) / (narrowest_w + gap)).clamp(1, MAX_MASONRY_COLS as i64);
+fn calculate_column_width(parent: &UiElement, inner_w: i64, narrowest_w: i64) -> i64 {
+    let gap = i64::from(parent.gap);
+    // A masonry keeps the height of each column in an array of `MAX_MASONRY_COLS`, and a row of columns finds its lines from
+    // the widths of its children
+    let most_columns = if container_mode(parent.layout_flags) == CONTAINER_WRAP_MASONRY {
+        MAX_MASONRY_COLS as i64
+    } else {
+        i64::MAX
+    };
+    let columns = ((inner_w + gap) / (narrowest_w + gap)).clamp(1, most_columns);
     ((inner_w - (columns - 1) * gap) / columns).max(narrowest_w)
 }
 

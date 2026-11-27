@@ -13724,6 +13724,27 @@ fn a_row_of_columns_lines_its_cards_up_on_their_first_baseline() {
     assert_eq!(small - large, 11);
 }
 
+// Catches a row of columns that stops at the sixteen columns of a masonry, so the small tiles of a wide grid come out
+// wider than their width, and a short last line that leaves the width of a column
+#[test]
+fn a_row_of_columns_holds_more_columns_than_a_masonry() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        ui.container(Style::new().wrap_columns().expand_w().gap(8), |ui| {
+            for _ in 0..30 {
+                ui.element(Style::new().w(48).expand_w().h(10));
+            }
+        });
+    });
+    solve_at(&mut solver, 1200, 0);
+    for tile in 0..30 {
+        let rect = solver.get_node_rect(tile + 2);
+        let expected = [(tile as i32 % 21) * 57, (tile as i32 / 21) * 18, 49];
+        assert_eq!([rect.x, rect.y, rect.w], expected, "tile {tile}");
+    }
+}
+
 // Catches a capped row whose status label stays shown at its minimum widths because the second walk of an outer row
 // rolled the capped row back first, so the status line runs past the edge of the capped row
 #[test]

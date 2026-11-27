@@ -636,13 +636,12 @@ fn write_hud(frame: &Frame, ui: &mut Ui, hud: &HudForm, width: u16, game: &Game)
     let theme = ui.theme;
     let bar = ui
         .style_panel()
-        .row()
         .center_cross()
         .w(width)
         .h(hud.height)
         .pad_xy(hud.padding_x, 0)
         .gap(hud.gap);
-    ui.container(bar, |ui| {
+    ui.row(bar, |ui| {
         let text = Style::new().font_size(hud.font_size);
         let spacer = Style::new().expand_w();
         if game.stop.is_some() {

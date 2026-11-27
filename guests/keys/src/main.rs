@@ -103,26 +103,22 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
                 app.buttons
             ),
         );
-        let line = Style::new();
-        ui.text(
-            line,
-            format_args!(
-                "mouse_x {} mouse_y {} motion {} {} wheel {}",
-                frame.mouse_x(),
-                frame.mouse_y(),
-                app.motion[0],
-                app.motion[1],
-                app.wheel
-            ),
-        );
-        ui.text(line, ("typed ", &app.typed));
+        ui.label(format_args!(
+            "mouse_x {} mouse_y {} motion {} {} wheel {}",
+            frame.mouse_x(),
+            frame.mouse_y(),
+            app.motion[0],
+            app.motion[1],
+            app.wheel
+        ));
+        ui.label(("typed ", &app.typed));
         // Querying is_hovered asks the host to re-render when the hovered element changes
         let hover = if ui.is_hovered(INPUT_LINE) {
             HOVERED_LABEL
         } else {
             NOT_HOVERED_LABEL
         };
-        ui.text(line, hover);
+        ui.label(hover);
     });
 }
 

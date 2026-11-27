@@ -550,7 +550,7 @@ fn write_view_bar(
             let reset = item_id(ZOOM_RESET_ID_NAME, index as u32);
             let anchor = ui.element_count();
             ui.button(reset, format_args!("{zoom_pct}%"), Variant::Ghost);
-            write_tip(ui, tips, anchor, reset, || "Reset the zoom".into());
+            write_tip(ui, tips, anchor, reset, || "Reset zoom".into());
         }
         if is_closable {
             let close = item_id(VIEW_CLOSE_ID_NAME, index as u32);

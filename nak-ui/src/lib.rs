@@ -8,55 +8,60 @@
 //! # The frame
 //!
 //! A frame is a tree of elements emitted in order, starting with the root element.
-//! `Ui::container` emits an element and runs its closure, making every element emitted inside the
-//! closure its child.
-//! Layout runs on the Host after `render` returns, so guests never query sizes or coordinates, and
-//! a change of the viewport (a window resize, a zoom, a pane divider) runs guest code only when the viewport crosses a
-//! value the last frame compared it with (`Ui::viewport_w`, `Ui::viewport_h`). A watched element, the root included,
-//! runs guest code after the solve that changed its box.
-//! A container scrolls vertically only with `Style::scroll_y` and horizontally only with `Style::scroll_x`, the root
-//! included, and a container cuts off what reaches past its box on an axis it does not scroll (text inputs scroll on
-//! their own). `Style::stick_to_bottom` scrolls vertically and keeps the container at the bottom of its content while
-//! the content grows, until a user scroll up. `Style::virtual_list` makes a column inside a scroll container
-//! `above_h + rows + below_h` tall, with `above_h` and `below_h` the estimated height of the rows it leaves out at each end,
-//! so a long list writes only the rows near the view. `Style::sticky_y` and `Style::sticky_x` keep an element in the flow
-//! and hold it at the edge of the nearest container that scrolls on that axis while its parent is in view.
+//! `Ui::container` emits a parent node and runs its closure so every element emitted inside becomes
+//! its child.
+//! Layout runs on the Host after `render` returns, so guests never query sizes or coordinates
+//! during tree emission. Viewport changes (window resize, zoom, pane divider drags) wake the guest
+//! only when the viewport crosses a threshold compared on the previous frame (`Ui::viewport_w`,
+//! `Ui::viewport_h`), and watched elements wake the guest after a solve changes their box.
+//!
+//! Containers scroll vertically only with `Style::scroll_y` and horizontally only with
+//! `Style::scroll_x` (including the root), clipping overflow on non-scrolling axes (text inputs
+//! scroll internally). `Style::stick_to_bottom` keeps a vertical scroll container pinned to the
+//! bottom as content grows until the user scrolls up. `Style::virtual_list` sizes a column to
+//! `above_h + rows + below_h` inside a scroll container so long lists emit only the rows near the
+//! viewport. `Style::sticky_y` and `Style::sticky_x` keep an element in flow while pinning it to
+//! the nearest scrolling ancestor's edge within its parent. Top-layer popovers, menus, selects,
+//! modals, and zero-wake tooltips (`Ui::popover`, `Ui::dropdown`, `Ui::select`, `Ui::modal`,
+//! `Ui::tooltip`, `Style::tooltip_when_cut`) render above the page and handle flipping, clamping,
+//! and dismissal on the Host.
 //!
 //! # Responsive layout
 //!
-//! A page adapts to its size at three levels. At level 1 the layout modes (`Style::wrap`, `Style::wrap_columns`,
-//! `Style::row_or_col`, `Style::masonry`, `Style::expand_w`, `Style::grow_w`, `Style::w_permille` and the size bounds)
-//! reflow the content in the Host
-//! with no guest code. At level 2 fluid lengths (`Style::cq_track` and the `cq_*` lengths) scale paddings,
-//! gaps, fonts and sizes with the width of a container, also in the Host. At level 3 a page that needs another
-//! tree at some sizes compares `Ui::viewport_w` or `Ui::viewport_h` with a size in logical pixels, in every
-//! frame, and the Host runs `render` again only when the viewport crosses a size the last frame compared it
-//! with. `guests/responsive` uses all three.
+//! Pages adapt at three levels (all shown in `guests/responsive`):
+//! 1. **Layout modes (Host-only, zero guest CPU):** `Style::wrap`, `Style::wrap_columns`,
+//!    `Style::row_or_col`, `Style::masonry`, `Style::expand_w`, `Style::grow_w`, `Style::w_permille`,
+//!    `Style::optional`, and min/max size bounds.
+//! 2. **Fluid lengths (Host-only, zero guest CPU):** `Style::cq_track` and `cq_*` lengths scale
+//!    paddings, gaps, font sizes, and dimensions with container width.
+//! 3. **Structural breakpoints (Guest):** compare `Ui::viewport_w` or `Ui::viewport_h` against
+//!    logical pixel thresholds on every frame. The Host runs `render` again only when the viewport
+//!    crosses a compared threshold.
 //!
 //! # Styles
 //!
-//! Every builder takes a `Style` configured via `const` methods such as
+//! Every builder accepts a `Style` configured via `const` methods such as
 //! `Style::new().gap(8).pad(12).bg(0x1E1E_2EFF)`.
-//! Reusable styles can live in `const` values, in helper functions that take `&Theme`, or in
-//! modifiers applied on a condition with `Style::when`.
-//! Styles with hover paints, size bounds, or fluid lengths (`Style<Ext>`) can be baked once
-//! before a loop with `Ui::bake`.
-//! Sizes are integer logical pixels, which the Host draws at the scale of the display, and colors
-//! are straight-alpha `0xRRGGBBAA` (`0xFF00_0080` is half-transparent red).
-//! A container lays its children out in a column, and `Ui::row` writes one that lays them out in a row.
+//! Reusable styles can live in `const` values, in helper functions taking `&Theme`, or in
+//! conditional chains using `Style::when`.
+//! Extended styles (`Style<Ext>`, carrying hover/active paints, size bounds, weights, or fluid
+//! lengths) can be baked once before a loop with `Ui::bake`.
+//! Sizes are integer logical pixels scaled to the display by the Host, and colors use
+//! straight-alpha `0xRRGGBBAA` (`0xFF00_0080` is 50% red).
+//! Containers default to vertical columns, while `Ui::row` emits a horizontal row.
 //!
 //! # Ids and input
 //!
 //! Interactive elements use ids created with `id`, `item_id`, or `child_id`. An id of `0`
-//! delegates hover and presses to the nearest ancestor with an id, while `DISABLED_ID` disables
-//! the element and stops both hover and presses.
-//! A guest reads what happened since the previous `render` from `nak_sdk::Frame` at the top of `render`
-//! (`clicked_id`, `submitted_id`, `focused_id`, `events`, `find_watch`), updates its `App` state,
-//! and emits the whole tree into `Ui`.
-//! The Host applies hover and active `Paint` states on its own and calls `render` on presses, text
-//! edits, redraw requests, scheduled wakes, watched box changes, viewport range crossings
-//! (`Ui::viewport_w`, `Ui::viewport_h`), and hover changes when `Ui::is_hovered` was queried,
-//! keeping idle pages at zero guest CPU cost.
+//! delegates hover and presses to the nearest identified ancestor, while `DISABLED_ID` disables
+//! the element and blocks both hover and presses.
+//! At the top of `render`, read what happened since the previous frame from `nak_sdk::Frame`
+//! (`clicked_id`, `pressed_id`, `submitted_id`, `focused_id`, `dismissed`, `events`, `find_watch`),
+//! update `App` state, and emit the tree into `Ui`.
+//! The Host handles hover/active `Paint` states and tooltips on its own, waking `render` only on
+//! presses, top-layer dismissals, text edits, redraw requests, scheduled wakes, watched box
+//! changes, viewport threshold crossings, and queried `Ui::is_hovered` transitions, keeping idle
+//! pages at zero guest CPU cost.
 //!
 //! # Components
 //!
@@ -335,8 +340,8 @@ impl<S: ElementSink> Ui<S> {
         self.current_parent = parent;
     }
 
-    /// Like `container`, with the children laid out left to right. A style with `wrap` breaks the row into lines. `row` sets
-    /// the layout mode of the style, so a `row_or_col`, a `wrap_columns` or a `masonry` style goes through `container`.
+    /// Like `container`, laying children out left to right. Combining with `wrap` breaks the row into lines. Because
+    /// `row` sets the container mode, use `container` instead for `row_or_col`, `wrap_columns`, or `masonry`.
     #[inline]
     pub fn row(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self)) {
         let style = style.into_style(self).row();
@@ -350,13 +355,19 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element);
     }
 
-    /// Writes an element that shows `text`, a `&str` or a reference to any `AsRef<str>` such as a `TextBuffer`, a `char`, a
-    /// `u8`, `u16`, `u32`, `i8`, `i16` or `i32`, a `format_args!` or a tuple of two to four parts such as `("clicks ", clicks)`.
-    /// In a guest a `&str` is written as its address and has to live until `render()` returns. A string literal or a `static` lives long enough. A `&str` into a local array fails the frame with `TextSliceOutOfBounds`, because the Host reads no text on the stack, and `text_copy` takes that text.
-    /// A `char`, a number, a `format_args!` and every part of a tuple are copied into the Frame Arena, a `&str` from the stack included.
-    /// A buffer in `.data`, `.bss` or the heap passed to two `text` calls in one frame shows its last contents in both elements, because the Host reads the bytes after `render()` returns.
-    /// The Host renders text with embedded Inter and Cascadia Mono plus built-in `icon::*` glyphs, and falls back to OS system
-    /// fonts for characters those faces lack. Any character no installed font covers draws as an empty box.
+    /// Emits a text element from any `TextSource`: a reference to `AsRef<str>` (such as `&str` or `&TextBuffer`),
+    /// `char`, integers (`u8`..`u32`, `i8`..`i32`), `format_args!`, or a 2-to-4 element tuple such as `("clicks ", n)`.
+    ///
+    /// In a guest, borrowed strings are stored by address and must remain valid until `render()` returns (string
+    /// literals and `static`s work directly). A `&str` pointing to the stack fails the frame with
+    /// `TextSliceOutOfBounds` (use `text_copy` instead). Characters, integers, `format_args!`, and tuple parts
+    /// (including stack `&str`s inside tuples) are copied into the Frame Arena automatically.
+    ///
+    /// Reusing a mutable buffer in `.data`, `.bss`, or the heap across multiple `text` calls in one frame renders its
+    /// final contents in every element, because the Host reads text bytes after `render()` returns.
+    ///
+    /// Text renders with embedded Inter and Cascadia Mono plus built-in `icon::*` glyphs, falling back to OS system
+    /// fonts for unsupported codepoints (missing glyphs render as empty boxes).
     #[inline]
     pub fn text(&mut self, style: impl IntoStyle, text: impl TextSource) {
         let mut element = self.build_text_element(style);
@@ -366,7 +377,8 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element);
     }
 
-    /// Writes `text` with `Style::new()`, in `theme.text` at the default size, under the rules of `text`.
+    /// Emits `text` with `Style::new()` (body color `theme.text`, default font size), following the same lifetime rules
+    /// as `text`.
     #[inline]
     pub fn label(&mut self, text: impl TextSource) {
         self.text(Style::new(), text);
@@ -445,9 +457,10 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element);
     }
 
-    /// Writes the record of `style` into the ext table of the frame and returns a `Style` that names it. Called once before a loop, it gives every element of the loop its paint and its bounds with no write per element.
-    /// A style that adds nothing to the record it already names, such as a `Style::when` whose condition is false, keeps
-    /// that record and writes nothing.
+    /// Writes `style`'s extension record into the frame's ext table once and returns a plain `Style` referencing it.
+    /// Call before a loop to share paints, bounds, or weights across every iteration without per-element ext writes.
+    /// If `style` adds no new extension fields (for example, a `Style::when` whose condition was `false`), it preserves
+    /// the existing record reference and writes nothing.
     #[inline(always)]
     pub fn bake(&mut self, style: Style<Ext>) -> Style {
         let Style { element, ext } = style;
@@ -576,25 +589,25 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
-    /// Writes a text input of one line over `buffer` with the style of `style_text_field`. The rules of `text_input` hold.
+    /// Emits a single-line text input backed by `buffer` using `style_text_field` (see `text_input` for full rules).
     pub fn text_field(&mut self, id: u64, buffer: &mut impl TextInputBuffer, placeholder: &str) {
         self.text_input(self.style_text_field(id), buffer, placeholder);
     }
 
-    /// Writes a text input of many lines over `buffer` with the style of `style_text_area`. The rules of `text_input` hold.
-    /// Enter writes a line break here, and Ctrl+Enter submits.
+    /// Emits a multi-line text input backed by `buffer` using `style_text_area` (see `text_input` for full rules).
+    /// `Enter` inserts a newline, and `Ctrl+Enter` submits.
     pub fn text_area(&mut self, id: u64, buffer: &mut impl TextInputBuffer, placeholder: &str) {
         self.text_input(self.style_text_area(id), buffer, placeholder);
     }
 
-    /// Writes a text input over `buffer` with a style from `style_text_field` or `style_text_area`, with `placeholder`
-    /// shown while the buffer is empty and the field has no focus.
-    /// The edit the user made since the previous `render()` goes into `buffer` first, unless the guest wrote `buffer`
-    /// earlier in this frame, and a write after the call wins over it.
-    /// The field needs an `id` other than 0 and `DISABLED_ID` that no other field of the frame has. The Host refuses a frame that breaks this, so a text input has no disabled form.
-    /// In a guest `buffer` is a `TextBuffer` of `nak_sdk` inside the `App`. A buffer outside `.data`, `.bss` and the
-    /// heap fails the frame with `InvalidTextInput`.
-    /// A style without `wrap` keeps the text on one line, and the Host drops the line breaks of its buffer from what it draws.
+    /// Emits a text input backed by `buffer` using a style from `style_text_field` or `style_text_area`, displaying
+    /// `placeholder` when empty and unfocused.
+    ///
+    /// User edits since the previous `render()` are applied to `buffer` before emitting (unless already modified earlier
+    /// in this frame). `id` must be unique within the frame and neither `0` nor `DISABLED_ID`, or Pass 0 rejects the
+    /// frame (text inputs do not have a disabled form). In a guest, `buffer` is a `nak_sdk::TextBuffer` living in
+    /// `.data`, `.bss`, or the heap (stack buffers fail with `InvalidTextInput`). Without `wrap`, line breaks in `buffer`
+    /// are stripped on display.
     pub fn text_input(
         &mut self,
         style: impl IntoStyle,
@@ -604,7 +617,7 @@ impl<S: ElementSink> Ui<S> {
         self.write_text_input(style, buffer, placeholder);
     }
 
-    /// Writes a text input that holds a copy of `text` in the frame, for the Host and its sink. A guest writes `text_field`.
+    /// Host-only text input that stores a copy of `text` directly in the frame. Guests should use `text_field`.
     pub fn text_field_copy(&mut self, style: impl IntoStyle, text: &str)
     where
         S: HostSink,
@@ -628,8 +641,8 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
-    /// Writes a copy of `text` like `text_copy` with lengths and a font size in device pixels the Host took from a box it
-    /// solved, which the Host draws as written at every scale.
+    /// Copies `text` like `text_copy`, marking its lengths and font size as Host device pixels so it renders unscaled
+    /// at any display scale.
     pub fn device_px_text(&mut self, style: impl IntoStyle, text: &str)
     where
         S: HostSink,
@@ -663,8 +676,13 @@ impl<S: ElementSink> Ui<S> {
         self.element(Style::new().expand_w());
     }
 
-    /// Writes a backdrop with the id `backdrop_id` in the top layer over the whole border box of its parent, and a panel `width` pixels wide centered on it that holds the elements `children` writes. A guest writes it as a child of the root, so it covers the View and lies above the page and the layers written before it.
-    /// Clicking the backdrop triggers `backdrop_id`, and Esc sends `EVENT_DISMISSED` with `backdrop_id`, which `Frame::dismissed` reads. The panel has the id `child_id(backdrop_id, 1)`, so a press inside it clicks neither.
+    /// Emits a top-layer backdrop (`backdrop_id`) covering its parent's border box with a centered dialog panel of `width`
+    /// logical pixels for `children`. Emit directly under the root so the backdrop covers the View above the page and any
+    /// earlier top layers.
+    ///
+    /// Clicking the backdrop triggers `clicked_id() == backdrop_id`, and pressing `Esc` emits `EVENT_DISMISSED` for
+    /// `backdrop_id` (checked with `Frame::dismissed`). The panel uses `child_id(backdrop_id, 1)`, so clicks inside it
+    /// do not trigger `backdrop_id`.
     pub fn modal(&mut self, backdrop_id: u64, width: u16, children: impl FnOnce(&mut Self)) {
         let backdrop = Style::new()
             .top_layer()
@@ -689,11 +707,11 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
-    /// Writes `text` in a tooltip of the last element written at the level of the call, the widget written just before it or,
-    /// first inside the children of a container, the container. The Host shows it below the element and centered on it a
-    /// while after the pointer or the keyboard focus came onto it, hides it when the pointer leaves or a press or a key comes,
-    /// and runs no `render()` for either. It is one element of `ROLE_TOOLTIP`, wrapped at 320 pixels, and a press on it
-    /// reaches what lies under it.
+    /// Attaches a Host-managed tooltip with `text` to the preceding sibling (or, if called first inside a container, to
+    /// that container). After a brief hover delay or keyboard focus on the anchor, the Host shows the tooltip centered
+    /// below it and hides it when the pointer leaves or a press or key arrives, with zero guest `render()` calls.
+    /// Emits a single `ROLE_TOOLTIP` element wrapped at 320 logical pixels. Pointer presses pass through to underlying
+    /// elements.
     pub fn tooltip(&mut self, text: impl TextSource) {
         let theme = self.theme;
         let style = Style::new()
@@ -715,11 +733,11 @@ impl<S: ElementSink> Ui<S> {
         self.current_parent = parent;
     }
 
-    /// Writes a panel with the id `id` in the top layer below the last element written at the level of the call, as
-    /// `tooltip` finds it, 4 pixels away and at its start, and runs `children` inside it. The Host flips it above, or keeps
-    /// it inside the View, when it does not fit there, and sends `EVENT_DISMISSED` with `id` on a press outside it and on Esc.
-    /// A press on the element it opened from only closes it, so a guest that opens it on a click of that element and closes
-    /// it on `frame.dismissed(id)` toggles it.
+    /// Emits a top-layer panel (`id`) anchored 4 pixels below the preceding sibling (or parent container if called first,
+    /// matching `tooltip`), aligned to its start edge, and populates it with `children`. The Host automatically flips it
+    /// above or clamps it inside the View when space is tight, and emits `EVENT_DISMISSED` for `id` on an outside press
+    /// or `Esc`. Clicking the anchor while open dismisses the popover without clicking the anchor, so opening on
+    /// `frame.clicked_id() == anchor` and closing on `frame.dismissed(id)` toggles it.
     pub fn popover(&mut self, id: u64, children: impl FnOnce(&mut Self)) {
         let panel = self
             .style_panel()
@@ -731,20 +749,20 @@ impl<S: ElementSink> Ui<S> {
         self.write_layer(panel, children);
     }
 
-    /// Writes a `popover` that holds a menu (`ROLE_MENU`), a column of `menu_item` elements that scrolls when the View cuts
-    /// it. ArrowUp, ArrowDown, Home and End move the focus over its items.
+    /// Emits a `popover` menu (`ROLE_MENU`) holding a vertical column of `menu_item` elements that scrolls if clipped by
+    /// the View. `ArrowUp`, `ArrowDown`, `Home`, and `End` move focus across its items.
     pub fn dropdown(&mut self, id: u64, children: impl FnOnce(&mut Self)) {
         let menu = self.style_menu(id).offset(0, POPUP_GAP);
         self.write_layer(menu, children);
     }
 
-    /// Writes an item of a `dropdown` or a `context_menu` with `label`, as wide as the menu. A press clicks `id`.
+    /// Emits a full-width menu item with `label` inside a `dropdown` or `context_menu`. Clicking it triggers `id`.
     pub fn menu_item(&mut self, id: u64, label: impl TextSource) {
         let style = self.style_menu_item(id);
         self.text(style, label);
     }
 
-    /// The `Style` of `menu_item` (`ROLE_MENU_ITEM`), a ghost button as wide as its menu, a row with its content at the start.
+    /// Base `Style` for `menu_item` (`ROLE_MENU_ITEM`): a full-width, start-aligned ghost button row.
     pub fn style_menu_item(&mut self, id: u64) -> Style {
         self.style_button(id, Variant::Ghost)
             .row()
@@ -754,12 +772,13 @@ impl<S: ElementSink> Ui<S> {
             .role(ROLE_MENU_ITEM)
     }
 
-    /// Writes a button with the id `id` that shows `labels[selected]` cut with `…` and a chevron, and while `is_open` a list
-    /// of `labels` (`ROLE_LISTBOX`, with the id `select_list_id(id)`) below it and as wide as it, one choice each
-    /// (`ROLE_OPTION`, with the id `option_id(id, index)`, `A11Y_SELECTED` on the selected one). The guest opens the list on
-    /// `frame.clicked_id() == id`, picks a choice on the click of its `option_id` and closes the list on
-    /// `frame.dismissed(select_list_id(id))`. The labels live until `render()` returns, as a `&str` of `text`. A
-    /// `DISABLED_ID` select never opens.
+    /// Emits a select button (`id`) showing the truncated `labels[selected]` and a chevron. When `is_open` is `true`,
+    /// also emits a matching-width `ROLE_LISTBOX` dropdown (`select_list_id(id)`) below it containing one `ROLE_OPTION`
+    /// per label (`option_id(id, index)`, with `A11Y_SELECTED` on the active option).
+    ///
+    /// Open the list on `frame.clicked_id() == id`, update selection when an `option_id` is clicked, and close it on
+    /// `frame.dismissed(select_list_id(id))`. Label slices follow `text` lifetime rules (must outlive `render()`). A
+    /// select with `DISABLED_ID` never opens.
     pub fn select(&mut self, id: u64, labels: &[&str], selected: usize, is_open: bool) {
         let theme = self.theme;
         let label = labels.get(selected).copied().unwrap_or("");
@@ -807,10 +826,9 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
-    /// Writes a menu with the id `id` in the top layer at the point `x`, `y` of the inner box of the parent, below it and at
-    /// its start, which the Host flips and keeps inside the View, and runs `children` inside it, as `dropdown` does. A guest
-    /// writes it as a child of the root, as `modal`, so the point of a `PointerEvent` of a right press puts it under the
-    /// pointer on a root without padding, as `style_page`.
+    /// Emits a top-layer menu (`id`, behaving like `dropdown`) anchored at logical coordinates `(x, y)` inside the
+    /// parent's inner box, flipping and clamping to stay inside the View. Emit directly under an unpadded root (such as
+    /// `style_page`) so a right-click `PointerEvent` position opens the menu directly under the pointer.
     pub fn context_menu(&mut self, id: u64, x: i32, y: i32, children: impl FnOnce(&mut Self)) {
         let point = Style::new().overlay().offset(x, y);
         self.container(point, |ui| {
@@ -984,8 +1002,8 @@ impl<S: ElementSink> Ui<S> {
         self.current_parent = parent;
     }
 
-    /// Writes a `14 px` wide vertical resize handle with `ColResize` cursor, pointer drag capture and the default
-    /// two-line grip icon (`icon::RESIZE_X`), in `theme.primary` while the primary button holds it pressed. Use
+    /// Writes a `14 px` wide vertical resize handle with `ColResize` cursor, pointer drag capture, and the default
+    /// two-line grip icon (`icon::RESIZE_X`), highlighted in `theme.primary` while hovered or pressed. Use
     /// `style_resize_edge_x` to supply a custom icon or child widget.
     pub fn resize_edge_x(&mut self, id: u64) {
         let style = self.style_resize_edge_x(id);
@@ -1010,8 +1028,8 @@ impl<S: ElementSink> Ui<S> {
             .active(Paint::new().text_color(theme.primary))
     }
 
-    /// Writes a `14 px` tall horizontal resize handle with `RowResize` cursor, pointer drag capture and the default
-    /// two-line grip icon (`icon::RESIZE_Y`), in `theme.primary` while the primary button holds it pressed. Use
+    /// Writes a `14 px` tall horizontal resize handle with `RowResize` cursor, pointer drag capture, and the default
+    /// two-line grip icon (`icon::RESIZE_Y`), highlighted in `theme.primary` while hovered or pressed. Use
     /// `style_resize_edge_y` to supply a custom icon or child widget.
     pub fn resize_edge_y(&mut self, id: u64) {
         let style = self.style_resize_edge_y(id);
@@ -1037,8 +1055,8 @@ impl<S: ElementSink> Ui<S> {
             .active(Paint::new().text_color(theme.primary))
     }
 
-    /// Writes a `20x20` bottom-right overlay resize grip with `NwseResize` cursor, pointer drag capture and the default
-    /// diagonal grip icon (`icon::RESIZE_CORNER`), in `theme.primary` while the primary button holds it pressed. Use
+    /// Writes a `20x20` bottom-right overlay resize grip with `NwseResize` cursor, pointer drag capture, and the default
+    /// diagonal grip icon (`icon::RESIZE_CORNER`), highlighted in `theme.primary` while hovered or pressed. Use
     /// `style_resize_corner` to supply a custom icon or child widget.
     pub fn resize_corner(&mut self, id: u64) {
         let style = self.style_resize_corner(id);
@@ -1126,22 +1144,21 @@ impl<S: ElementSink> Ui<S> {
             .border(self.theme.border, 1)
     }
 
-    /// The root of a page, a column that scrolls vertically over `Theme::bg`.
+    /// Root page container: a vertically scrolling column filled with `Theme::bg`.
     pub fn style_page(&self) -> Style {
         Style::new().scroll_y().bg(self.theme.bg)
     }
 
-    /// A text in `Theme::text_muted`, for a label, a hint or a caption.
+    /// Muted text style (`Theme::text_muted`) for labels, hints, and captions.
     pub fn style_text_muted(&self) -> Style {
         Style::new().text_color(self.theme.text_muted)
     }
 
-    /// The `Style` of the group that holds the choices of `choice` (`ROLE_RADIO_GROUP`), a wrapping row that breaks into
-    /// lines with as many choices on each as fit. `ui.style_choice_group().row()` keeps the choices on one line, and
-    /// `ui.style_choice_group().row_or_col()` keeps one row while they fit and stacks one choice on each line when they do
-    /// not. Inside the group, `Tab` stops once on the selected choice and the arrow keys move and select.
-    /// It has a padding and a gap of `CHOICE_GROUP_SPACING` pixels, a border of 1 pixel drawn over the outer pixel of that
-    /// padding, and corners of radius 10.
+    /// Container `Style` for a group of `choice` buttons (`ROLE_RADIO_GROUP`), defaulting to a wrapping row.
+    /// Pass it to `Ui::row` (or call `.row()`) to keep choices on a single line, or call `.row_or_col()` to stack one
+    /// choice per line when the row overflows. Inside the group, `Tab` stops once on the selected choice and arrow keys
+    /// move and activate choices. Uses `CHOICE_GROUP_SPACING` padding and gap, a 1 px border, and `CHOICE_GROUP_RADIUS`
+    /// corners.
     pub fn style_choice_group(&self) -> Style {
         let mut style = Style::new()
             .center_cross()
@@ -1775,7 +1792,7 @@ pub trait ElementSink {
     /// Writes `element` after the elements written before it.
     fn write_element(&mut self, element: UiElement) -> bool;
 
-    /// The `parent_idx` and the `layout_flags` of the element `index` of the `count` written.
+    /// Returns `(parent_idx, layout_flags)` for element `index` among the `count` elements emitted so far.
     fn read_element_link(&self, index: u32, count: u32) -> (u32, u32);
 
     /// Points `element` at `text` where it lies.
@@ -1808,7 +1825,7 @@ pub trait ElementSink {
     /// The words of the ext table of the frame, whole records one after another.
     fn ext_table(&self) -> &[u32];
 
-    /// The `ext_idx` of the record of the ext table equal to `record`, or 0 when the table holds none.
+    /// Returns the `ext_idx` of an existing ext-table record equal to `record`, or `0` if none matches.
     fn find_ext_idx(&self, record: &[u32]) -> u32;
 
     /// Writes an ext record into the ext table, or finds an equal one there, and returns its `ext_idx`, or 0 when the record found no room.
@@ -1831,8 +1848,7 @@ pub struct TextSpliceInput<'a> {
     pub inserted: &'a str,
 }
 
-/// The text buffer of a text input, which `Ui::text_input` points the Host at and puts the edits of the user into.
-/// `nak_sdk::TextBuffer` is the buffer of a guest.
+/// Mutable UTF-8 backing buffer for `Ui::text_input` (implemented by `nak_sdk::TextBuffer` in guests).
 pub trait TextInputBuffer {
     /// The guest address of the `u32` length in front of the bytes.
     fn address(&self) -> u32;
@@ -1855,9 +1871,9 @@ pub trait HostSink: ElementSink {
     fn mark_device_px_element(&mut self, index: u32);
 }
 
-/// What `Ui::text` shows. It is implemented for a reference to anything that is `AsRef<str>`, for `char`, `u8`, `u16`,
-/// `u32`, `i8`, `i16` and `i32`, for the `fmt::Arguments` of `format_args!`, and for tuples of two to four parts that are
-/// each one of these, apart from `fmt::Arguments`.
+/// Text input accepted by `Ui::text`: any `&T` where `T: AsRef<str>` (such as `&str` or `&TextBuffer`), `char`,
+/// integers (`u8`..`u32`, `i8`..`i32`), `fmt::Arguments` (from `format_args!`), or 2-to-4 element tuples of those
+/// types (excluding `fmt::Arguments`).
 pub trait TextSource {
     /// Writes the text into `sink` for `element`, and returns false when the sink has no room.
     fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool;
@@ -2090,11 +2106,11 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Breaks the children into lines as `wrap` does, and a child with `expand_w` and a `w` or a `min_w` takes the width of a
-    /// column as in `masonry`, past its `max_w` too, so every card of a grid has one width. A short last line keeps that
-    /// width, children with `expand_h` take the height of their line, and each line aligns on its own as in `wrap`. An
-    /// `expand_w` child without a `w` or a `min_w` takes a whole line up to its `max_w`, and a `grow_w` weight does not
-    /// count here.
+    /// Breaks children into horizontal lines like `wrap`, while sizing each `expand_w` child that has a `w` or `min_w`
+    /// to an equal column width (as in `masonry`, overriding `max_w` so every card in the grid shares one width). A
+    /// short last line keeps that column width, `expand_h` stretches each child to its line's height, and each line
+    /// aligns independently like `wrap`. An `expand_w` child with neither `w` nor `min_w` spans a full line up to its
+    /// `max_w`. `grow_w` weights are ignored in this mode.
     pub const fn wrap_columns(mut self) -> Self {
         self.element.layout_flags =
             with_container_mode(self.element.layout_flags, CONTAINER_WRAP_COLUMNS);
@@ -2107,13 +2123,15 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Lets a row or a `row_or_col` that cannot hold its children at their full width leave this element and its subtree
-    /// out, with every other optional element of the row that frees width, before it shrinks a text or stacks, as the labels
-    /// of an adaptive toolbar. One under a child whose width another child sets, as a status line under a title, leaves only
-    /// when the row does not fit at its minimum widths. The row does not need a `render()` for it, and a wider window gives
-    /// the element back. A hidden element does not take the focus, the hover or the selection, and its watch reads 0 by 0
-    /// out of sight. A guest frame fails with `UnsupportedLayoutFlags` when the root, a placed element, an `expand_w`, a
-    /// `w_permille` or a virtual list has it.
+    /// Allows a row or `row_or_col` container that overflows at preferred widths to hide this element and its subtree
+    /// (together with every other optional element that frees row width) before shrinking remaining items or stacking,
+    /// such as labels in an adaptive toolbar. An optional element inside a column whose width is set by a wider sibling
+    /// hides only when the row still overflows at minimum widths.
+    ///
+    /// Hiding and restoring happen on the Host with zero guest `render()` calls. While hidden, the element cannot receive
+    /// focus, hover, or selection, and any watch reports a `0x0` off-screen box. Pass 0 rejects `optional` on the root,
+    /// on out-of-flow or sticky elements, on virtual lists, or alongside `expand_w` or `w_permille`
+    /// (`UnsupportedLayoutFlags`).
     pub const fn optional(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_OPTIONAL;
         self
@@ -2152,20 +2170,22 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Shares the width left in a row with the other `expand_w` children, in equal parts or by the weights of `grow_w`.
-    /// Fills the width of a column, and an overlay fills the width of its parent. A width set with `w` is the smallest
-    /// the element gets.
-    /// A wrapping text with `expand_w` adds no width to its parent and takes the width the parent has.
-    /// A wrapping row breaks its lines at the `w`, the `min_w` or the content width of each child. A wrapping text or a text field with no `w` and no `min_w` takes a whole line, up to its `max_w`. The width left on each line goes to its `expand_w` children.
-    /// In a masonry and in a `wrap_columns` a child with `w` or `min_w` fills its column.
+    /// Splits remaining row width among `expand_w` siblings equally (or proportionally when `grow_w` weights are set).
+    /// Fills the parent's width in a column or overlay, and matches the anchor's width on a top layer. Any explicit `w`
+    /// acts as the minimum starting width.
+    ///
+    /// Wrapping text with `expand_w` adds zero intrinsic width to its parent and wraps to the parent's width. In a
+    /// wrapping row, lines break at each child's `w`, `min_w`, or content width (wrapping text and text fields without
+    /// `w` or `min_w` span a full line up to `max_w`), and leftover line width is split across that line's `expand_w`
+    /// children. In `masonry` and `wrap_columns`, an `expand_w` child with `w` or `min_w` expands to the column width.
     pub const fn expand_w(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_EXPAND_W;
         self
     }
 
-    /// Shares the height left in a column with the other `expand_h` children, in equal parts or by the weights of
-    /// `grow_h`. Fills the height of a row, and an overlay fills the height of its parent. In a wrapping row the
-    /// element fills the height of its line. In a row with `baseline_cross` the element keeps its height.
+    /// Splits remaining column height among `expand_h` siblings equally (or proportionally when `grow_h` weights are set).
+    /// Fills the parent's height in a row or overlay, matches the anchor's height on a top layer, and stretches to line
+    /// height in wrapping rows (`wrap` and `wrap_columns`). Ignored on rows using `baseline_cross`.
     pub const fn expand_h(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_EXPAND_H;
         self
@@ -2217,10 +2237,10 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Lines up the first baselines of the children of a row, and of each line of a wrapping row, a `wrap_columns` or a
-    /// stack, like the baseline alignment of a flexbox. The baseline of a text is the baseline of its first line, a
-    /// container takes the baseline of its first child, and a child without text takes its bottom edge. A child with
-    /// `expand_h` keeps its height. A column keeps its children at the start.
+    /// Aligns children on their first text baseline across a row or across each line of `wrap`, `wrap_columns`, or
+    /// `row_or_col` (like CSS flexbox baseline alignment). Text uses its first line's baseline, containers inherit their
+    /// first child's baseline, and non-text elements align on their bottom edge. `expand_h` children keep their intrinsic
+    /// height. Columns ignore it and align at the start.
     pub const fn baseline_cross(mut self) -> Self {
         let flags = self.element.layout_flags & !CROSS_ALIGN_MASK;
         self.element.layout_flags = flags | ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
@@ -2296,63 +2316,63 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Puts the element in the top layer (`PLACEMENT_TOP_LAYER`), outside the border box of its parent, its anchor, below it
-    /// and at its start unless a `side_*` or a `layer_align_*` says otherwise. The Host flips it to the other side when it
-    /// does not fit there and keeps it inside the View, and draws it above every element outside the top layer. With no
-    /// width it is as wide as its content up to the View, and `expand_w` makes it as wide as its anchor. It needs an id,
-    /// which the Host sends in `EVENT_DISMISSED` on a press outside it and on Esc.
+    /// Places the element in the top layer (`PLACEMENT_TOP_LAYER`), anchored outside its parent's border box (defaulting
+    /// to below, start-aligned, unless `side_*` or `layer_align_*` overrides it). The Host flips or clamps it inside the
+    /// View and paints it above all non-top-layer elements. Without an explicit width it shrinks to content width up to
+    /// the View width, and `expand_w` matches its anchor's width. Requires a non-zero `id` (reported in `EVENT_DISMISSED`
+    /// on an outside press or `Esc`).
     pub const fn top_layer(mut self) -> Self {
         let flags = self.element.layout_flags & !PLACEMENT_MASK;
         self.element.layout_flags = flags | PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT;
         self
     }
 
-    /// Like `top_layer` (`PLACEMENT_TOP_LAYER_HOVER`), 4 pixels away from its anchor, and shown only while the Host shows the
-    /// tooltip of the anchor. It needs no id, and a press on its parts with the id 0 reaches what lies under them.
+    /// Places a Host-managed tooltip in the top layer (`PLACEMENT_TOP_LAYER_HOVER`), 4 logical pixels from its anchor,
+    /// shown automatically on hover or keyboard focus. Requires no `id`, and presses on parts with `id == 0` pass
+    /// through to underlying elements.
     pub const fn hover_layer(mut self) -> Self {
         let flags = self.element.layout_flags & !PLACEMENT_MASK;
         self.element.layout_flags = flags | PLACEMENT_TOP_LAYER_HOVER << PLACEMENT_SHIFT;
         self
     }
 
-    /// Puts a top layer below its anchor, the side it takes with no `side_*`.
+    /// Anchors a top layer below its anchor (the default side).
     pub const fn side_block_end(self) -> Self {
         self.with_layer_side(LAYER_SIDE_BLOCK_END)
     }
 
-    /// Puts a top layer above its anchor.
+    /// Anchors a top layer above its anchor.
     pub const fn side_block_start(self) -> Self {
         self.with_layer_side(LAYER_SIDE_BLOCK_START)
     }
 
-    /// Puts a top layer after its anchor in the line, to its right in a text read left to right, as a submenu.
+    /// Anchors a top layer after its anchor along the inline axis (to its right in LTR text, e.g. for submenus).
     pub const fn side_inline_end(self) -> Self {
         self.with_layer_side(LAYER_SIDE_INLINE_END)
     }
 
-    /// Puts a top layer before its anchor in the line, to its left in a text read left to right.
+    /// Anchors a top layer before its anchor along the inline axis (to its left in LTR text).
     pub const fn side_inline_start(self) -> Self {
         self.with_layer_side(LAYER_SIDE_INLINE_START)
     }
 
-    /// Lines up the start of a top layer with the start of its anchor along its side, the alignment with no
-    /// `layer_align_*`.
+    /// Aligns the top layer's start edge with its anchor's start edge (the default alignment).
     pub const fn layer_align_start(self) -> Self {
         self.with_layer_align(LAYER_ALIGN_START)
     }
 
-    /// Centers a top layer on its anchor along its side.
+    /// Centers a top layer on its anchor along its anchor side.
     pub const fn layer_align_center(self) -> Self {
         self.with_layer_align(LAYER_ALIGN_CENTER)
     }
 
-    /// Lines up the end of a top layer with the end of its anchor along its side.
+    /// Aligns the top layer's end edge with its anchor's end edge.
     pub const fn layer_align_end(self) -> Self {
         self.with_layer_align(LAYER_ALIGN_END)
     }
 
-    /// Puts a top layer over the border box of its anchor from its start, as the backdrop of `Ui::modal` lies over the root.
-    /// It drops a `side_*`.
+    /// Places a top layer directly over its anchor's border box from the start corner (used by `Ui::modal` backdrops
+    /// over the root). Clears any `side_*` setting.
     pub const fn layer_inside(mut self) -> Self {
         let flags = self.element.layout_flags & !(LAYER_SIDE_MASK | LAYER_ALIGN_MASK);
         self.element.layout_flags = flags | LAYER_ALIGN_INSIDE;
@@ -2420,8 +2440,8 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Sets the room in pixels between two children along the main axis, and between two lines of a wrapping row, a
-    /// `wrap_columns` or a stack and two columns of a masonry, unless `line_gap` sets the room between two lines.
+    /// Sets spacing in logical pixels between siblings along the main axis, and also between lines (in `wrap`,
+    /// `wrap_columns`, and `row_or_col`) or columns (in `masonry`) unless overridden with `line_gap`.
     pub const fn gap(mut self, px: u16) -> Self {
         self.element.gap = px;
         self
@@ -2474,8 +2494,8 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Like `ellipsis`, and the Host shows the whole text in a tooltip over the element while `…` hides a part of it, as a list
-    /// shows a cut item (`A11Y_TIP_WHEN_CUT`). A text that fits shows nothing, and the guest runs no `render()` for it.
+    /// Enables `ellipsis` and shows the full text in a Host tooltip whenever `…` truncates it (`A11Y_TIP_WHEN_CUT`).
+    /// Shows nothing while the text fits, with zero guest `render()` calls.
     pub const fn tooltip_when_cut(mut self) -> Self {
         self.element.font_size |= FONT_ELLIPSIS;
         self.element.a11y_flags |= A11Y_TIP_WHEN_CUT;
@@ -2556,8 +2576,8 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Passes `self` to `f` when `cond` holds and returns its result, and returns `self` as it is otherwise, so a modifier
-    /// applies on a condition inside a chain. When `f` returns a `Style<Ext>` from a `Style`, both arms are a `Style<Ext>`.
+    /// Applies `f` to `self` when `cond` is `true`, otherwise returns `self` unchanged, letting conditional modifiers
+    /// stay inline in a builder chain. If `f` upgrades a `Style` to `Style<Ext>`, both branches return `Style<Ext>`.
     #[inline]
     pub fn when<R: From<Self>>(self, cond: bool, f: impl FnOnce(Self) -> R) -> R {
         if cond { f(self) } else { R::from(self) }
@@ -2615,57 +2635,55 @@ impl Style {
         self.to_ext().max_h(px)
     }
 
-    /// Sets the width in thousandths of the width of the View, padding and border included, as `vw` does in CSS, and a value
-    /// above 1000 counts as 1000. The Host follows a resize of the View without a frame of the guest, and `min_w` and `max_w`
-    /// cut the width. A `w` above 0 or a `w_permille` takes its place, and a value of 0 keeps the width of the View the
-    /// `Style` already names. A style with a width of the View for the elements of a loop is baked once with `Ui::bake`.
+    /// Sets width in thousandths of the viewport width (like CSS `vw`, clamped at 1000), including padding and border.
+    /// Updates on resize without waking the guest, bounded by `min_w` and `max_w`. An explicit `w` or `w_permille`
+    /// overrides it, and `0` leaves any existing value unchanged. Bake once with `Ui::bake` before reusing in a loop.
     pub const fn w_view_permille(self, permille: u16) -> Style<Ext> {
         self.to_ext().w_view_permille(permille)
     }
 
-    /// Sets the height in thousandths of the height of the View, padding and border included, as `dvh` does in CSS, and a
-    /// value above 1000 counts as 1000. The Host follows a resize of the View without a frame of the guest, and `min_h` and
-    /// `max_h` cut the height, so `h_view_permille(700).min_h(320).max_h(800)` is the `clamp(320px, 70dvh, 800px)` of CSS. An
-    /// `h` above 0 takes its place, and a value of 0 keeps the height of the View the `Style` already names. A style with a
-    /// height of the View for the elements of a loop is baked once with `Ui::bake`.
+    /// Sets height in thousandths of the viewport height (like CSS `dvh`, clamped at 1000), including padding and border.
+    /// Updates on resize without waking the guest, bounded by `min_h` and `max_h` (so
+    /// `h_view_permille(700).min_h(320).max_h(800)` matches CSS `clamp(320px, 70dvh, 800px)`). An explicit `h` overrides
+    /// it, and `0` leaves any existing value unchanged. Bake once with `Ui::bake` before reusing in a loop.
     pub const fn h_view_permille(self, permille: u16) -> Style<Ext> {
         self.to_ext().h_view_permille(permille)
     }
 
-    /// Sets the room in pixels between two lines of a wrapping row, of a `wrap_columns` or of a stack and between two cards
-    /// of a column of a masonry, so `gap` sets only the room between two children on a line. A style with a line gap for
-    /// the elements of a loop is baked once before the loop with `Ui::bake`.
+    /// Sets vertical spacing in logical pixels between lines (in `wrap`, `wrap_columns`, and `row_or_col`) or between
+    /// stacked cards in each `masonry` column, leaving `gap` to control horizontal spacing only. Bake once with
+    /// `Ui::bake` before reusing in a loop.
     pub const fn line_gap(self, px: u16) -> Style<Ext> {
         self.to_ext().line_gap(px)
     }
 
-    /// Sets `expand_w` with a weight, so the element takes `weight` parts of the width left in a row, or on a line of a
-    /// wrapping row or a stack, and an `expand_w` child takes one part. A weight of 0 counts as 1, a `max_w` still caps the
-    /// share, and a `w_permille` keeps its share. A style with a weight for the elements of a loop is baked once with
-    /// `Ui::bake`.
+    /// Enables `expand_w` with a proportional grow weight. Free width in a row, wrapping line, or stack is split by
+    /// weight (`expand_w` alone has weight 1, and `0` is treated as 1). `max_w` still caps the element, and `w_permille`
+    /// takes precedence over `grow_w`. Bake once with `Ui::bake` before reusing in a loop.
     pub const fn grow_w(self, weight: u8) -> Style<Ext> {
         self.to_ext().grow_w(weight)
     }
 
-    /// Sets `expand_h` with a weight, so the element takes `weight` parts of the height left in a column, and an `expand_h`
-    /// child takes one part. A weight of 0 counts as 1, and a `max_h` still caps the share. A style with a weight for the
-    /// elements of a loop is baked once with `Ui::bake`.
+    /// Enables `expand_h` with a proportional grow weight. Free height in a column is split by weight (`expand_h` alone
+    /// has weight 1, and `0` is treated as 1). `max_h` still caps the element. Bake once with `Ui::bake` before reusing
+    /// in a loop.
     pub const fn grow_h(self, weight: u8) -> Style<Ext> {
         self.to_ext().grow_h(weight)
     }
 
-    /// Moves an overlay `x` pixels right and `y` pixels down from where its anchors put it, and a negative value moves it left or
-    /// up. On a sticky element `x` and `y` are the distances it keeps inside the edges it sticks to, so `offset(0, 12)` with
-    /// `anchor_bottom` holds it 12 pixels above the bottom.
-    /// A guest frame with an offset on an element that is neither an overlay nor sticky, or with an offset past `1 << 29`
-    /// pixels, fails with `InvalidElementExt`.
+    /// Offsets an overlay or top layer by `x` logical pixels right and `y` pixels down from its anchor position (negative
+    /// values move left or up). When a top layer flips to the opposite side, the offset along the flipped axis is negated.
+    /// On a sticky element, `x` and `y` inset it from the edges it sticks to (so `offset(0, 12)` with `anchor_bottom`
+    /// pins it 12 pixels above the bottom).
+    ///
+    /// Pass 0 rejects offsets on normal flow elements or values outside `±(1 << 29)` pixels (`InvalidElementExt`).
     pub const fn offset(self, x: i32, y: i32) -> Style<Ext> {
         self.to_ext().offset(x, y)
     }
 
-    /// Moves an overlay `x` thousandths of the inner width and `y` thousandths of the inner height of its parent from where its
-    /// anchors put it, from -10,000 to 10,000. On a sticky element they are thousandths of the width and the height of the
-    /// scroll container it sticks to.
+    /// Offsets an overlay or top layer by `x` thousandths of its parent's inner width and `y` thousandths of its parent's
+    /// inner height (`-10_000..=10_000`). On a sticky element, thousandths are relative to the sticky scroll container's
+    /// content box. Flipping a top layer negates the offset along the flipped axis.
     pub const fn offset_permille(self, x: i32, y: i32) -> Style<Ext> {
         self.to_ext().offset_permille(x, y)
     }
@@ -2967,14 +2985,14 @@ impl Style<Ext> {
         self
     }
 
-    /// Like the `line_gap` of `Style` above, on a style that already carries a record.
+    /// Same as [`Style::line_gap`], preserving existing extension fields.
     pub const fn line_gap(mut self, px: u16) -> Self {
         let px = if px > u16::MAX - 1 { u16::MAX - 1 } else { px };
         self.ext.line_gap_plus_one = px + 1;
         self
     }
 
-    /// Like the `grow_w` of `Style` above, on a style that already carries a record.
+    /// Same as [`Style::grow_w`], preserving existing extension fields.
     pub const fn grow_w(mut self, weight: u8) -> Self {
         self.element.layout_flags |= LAYOUT_EXPAND_W;
         let weight = if weight == 0 { 1 } else { weight as u16 };
@@ -2982,7 +3000,7 @@ impl Style<Ext> {
         self
     }
 
-    /// Like the `grow_h` of `Style` above, on a style that already carries a record.
+    /// Same as [`Style::grow_h`], preserving existing extension fields.
     pub const fn grow_h(mut self, weight: u8) -> Self {
         self.element.layout_flags |= LAYOUT_EXPAND_H;
         let weight = if weight == 0 { 1 } else { weight as u16 };
@@ -2990,14 +3008,14 @@ impl Style<Ext> {
         self
     }
 
-    /// Like the `offset` of `Style` above, on a style that already carries a record.
+    /// Same as [`Style::offset`], preserving existing extension fields.
     pub const fn offset(mut self, x: i32, y: i32) -> Self {
         self.ext.offset_mask = EXT_OFFSET;
         self.ext.offset = [x as u32, y as u32];
         self
     }
 
-    /// Like the `offset_permille` of `Style` above, on a style that already carries a record.
+    /// Same as [`Style::offset_permille`], preserving existing extension fields.
     pub const fn offset_permille(mut self, x: i32, y: i32) -> Self {
         self.ext.offset_mask = EXT_OFFSET | EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE;
         self.ext.offset = [x as u32, y as u32];
@@ -3266,7 +3284,7 @@ pub struct Ext {
     image_mode        : u32,
 }
 
-/// The fields of an element that one state replaces, and a field it does not name stays as the `Style` has it.
+/// Visual overrides applied during hover or active states. Any field left unset inherits from the element's `Style`.
 #[derive(Copy, Clone, Default)]
 pub struct Paint {
     fields: u32,
@@ -3382,27 +3400,28 @@ impl ViewportSize<'_> {
     }
 }
 
-/// A long list that a guest writes in part with `Style::virtual_list`, kept in a `const`, and read by `VirtualRows::update`.
+/// Static configuration for a virtualized list rendered with `Style::virtual_list` and `VirtualRows::update`.
 #[derive(Copy, Clone)]
 pub struct VirtualList {
-    /// The rows of the list.
+    /// Total number of rows in the list.
     pub total: u32,
-    /// The estimated height of a row and the gap after it, in logical pixels. A height of 0 counts as 1.
+    /// Estimated height of one row plus its gap, in logical pixels (`0` is treated as `1`).
     pub row_h: u32,
-    /// The height in logical pixels that `VirtualRows::update` fills with rows before the first `WatchEntry` of the list.
+    /// Initial viewport height (in logical pixels) used to size the first frame before a `WatchEntry` arrives.
     pub view_h: u32,
-    /// The name the rows take their `item_id` from, so the `anchor_id` of the entry finds its row.
+    /// Prefix passed to `item_id` for each row, allowing `VirtualRows::update` to map `WatchEntry::anchor_id` back to a
+    /// row index.
     pub row_id_name: &'static str,
 }
 
 impl VirtualList {
-    /// The id of row `index`, `item_id(row_id_name, index)`.
+    /// Returns the item id for row `index` (`item_id(row_id_name, index)`).
     #[inline]
     pub const fn row_id(&self, index: u32) -> u64 {
         item_id(self.row_id_name, index)
     }
 
-    /// The row whose id is `id`, or `None` when `id` does not name a row of the list.
+    /// Maps `id` back to its row index, or `None` if it does not belong to this list.
     #[inline]
     pub const fn row_index(&self, id: u64) -> Option<u32> {
         match item_index(id, self.row_id_name) {
@@ -3412,22 +3431,22 @@ impl VirtualList {
     }
 }
 
-/// The rows `first..end` of a `VirtualList` that a frame writes, and the estimated heights `above_h` and `below_h` of the
-/// rows it leaves out, which `Style::virtual_list` takes. It lives in the `App` and starts as `VirtualRows::new()`.
+/// Active row window (`first..end`) and estimated spacer heights (`above_h`, `below_h`) for a `VirtualList`, passed to
+/// `Style::virtual_list`. Store in `App`, initialized with `VirtualRows::new()`.
 #[derive(Copy, Clone, Default)]
 pub struct VirtualRows {
-    /// The first row the frame writes.
+    /// First row index emitted on this frame.
     pub first: u32,
-    /// The row after the last row the frame writes.
+    /// Exclusive end row index emitted on this frame.
     pub end: u32,
-    /// The estimated height of the rows above `first`.
+    /// Estimated logical height of unrendered rows above `first`.
     pub above_h: u32,
-    /// The estimated height of the rows from `end` on.
+    /// Estimated logical height of unrendered rows from `end` onward.
     pub below_h: u32,
 }
 
 impl VirtualRows {
-    /// The state before the first frame, without rows.
+    /// Creates an empty initial state before the first frame.
     pub const fn new() -> Self {
         Self {
             first: 0,
@@ -3437,10 +3456,11 @@ impl VirtualRows {
         }
     }
 
-    /// Picks the rows of this frame from `watch`, the `WatchEntry` of the list, and the rows of the last frame. Before the
-    /// first entry it writes `view_h` of rows from the top. Then it writes around the row of the `anchor_id`, up by the
-    /// height of the view plus `anchor_offset` and down by twice that height, counting rows by the height the last frame
-    /// rendered. With an `anchor_id` that does not name a row it starts at the row the estimate puts at the scroll offset.
+    /// Recomputes the visible row window from the list's `WatchEntry` and the previous frame's window.
+    ///
+    /// Before the first watch arrives, fills `list.view_h` from row `0`. Afterward, expands a window around
+    /// `anchor_id` (one viewport above plus `anchor_offset`, two viewports below) using the previous frame's average
+    /// rendered row height. If `anchor_id` does not match a row, estimates the starting row from `scroll_y`.
     pub fn update(&mut self, watch: Option<&WatchEntry>, list: &VirtualList) {
         let row_h = list.row_h.max(1);
         let total = list.total;
@@ -3623,13 +3643,12 @@ pub const fn child_id(parent_id: u64, part_id: u64) -> u64 {
     replace_zero(hash_fnv1a_64(parent_id, &part_id.to_le_bytes()) & ID_PLAIN_MASK)
 }
 
-/// The id of the list of choices of `Ui::select` with the id `select_id`, which `EVENT_DISMISSED` names when the Host closes
-/// it.
+/// Returns the top-layer listbox id for `Ui::select(select_id, ...)` (reported in `EVENT_DISMISSED` on close).
 pub const fn select_list_id(select_id: u64) -> u64 {
     child_id(select_id, SELECT_LIST)
 }
 
-/// The id of the choice `index` of `Ui::select` with the id `select_id`.
+/// Returns the `ROLE_OPTION` id for option `index` inside `Ui::select(select_id, ...)`.
 pub const fn option_id(select_id: u64, index: u32) -> u64 {
     child_id(select_list_id(select_id), index as u64 + 1)
 }

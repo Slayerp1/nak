@@ -11,9 +11,9 @@ pub const CONTAINER_WRAP_GREEDY: u32 = 2;
 pub const CONTAINER_WRAP_MASONRY: u32 = 3;
 /// Lays all the children out on one line when they fit, and one child on each line when they do not.
 pub const CONTAINER_WRAP_STACK: u32 = 4;
-/// Breaks the children into lines as `CONTAINER_WRAP_GREEDY` does, and a `LAYOUT_EXPAND_W` child with a `width` or a
-/// `min_w` takes the width of a column of `CONTAINER_WRAP_MASONRY`. The lines do not hand out free width, so the children
-/// of a short last line keep the width of a column.
+/// Breaks children into horizontal lines like `CONTAINER_WRAP_GREEDY`, while sizing each `LAYOUT_EXPAND_W` child
+/// that has a `width` or `min_w` to an equal column width (as in `CONTAINER_WRAP_MASONRY`). Lines do not distribute
+/// leftover width, so a short last line keeps the same column width.
 pub const CONTAINER_WRAP_COLUMNS: u32 = 5;
 pub const MAIN_ALIGN_SHIFT: u32 = 4;
 pub const MAIN_ALIGN_MASK: u32 = 3 << MAIN_ALIGN_SHIFT;
@@ -38,14 +38,14 @@ pub const ALIGN_START: u32 = 0;
 pub const ALIGN_CENTER: u32 = 1;
 pub const ALIGN_END: u32 = 2;
 pub const ALIGN_SPACE_BETWEEN: u32 = 3;
-/// The cross alignment that lines up the first baselines of the children of a row and of each line of a wrapping row,
-/// a row of columns or a stack. A column keeps its children at the start.
+/// Aligns children on their first text baseline across a row or across each line of a wrapping row, column grid
+/// (`CONTAINER_WRAP_COLUMNS`), or stack (`CONTAINER_WRAP_STACK`). Columns ignore it and align at the start.
 pub const ALIGN_BASELINE: u32 = 3;
 pub const PLACEMENT_SHIFT: u32 = 10;
-/// The placement of an element. Its low bit takes the element out of the flow and its two high bits make it sticky on y
-/// and on x. The value 3 has no meaning, and a guest frame with it, or with a sticky element that an `ANCHOR_CENTER_*`
-/// centers, fails Pass 0. `PLACEMENT_TOP_LAYER` and `PLACEMENT_TOP_LAYER_HOVER` set the sticky bit of x with the low bit,
-/// so a Host tests a sticky bit together with the low bit.
+/// Element placement mode. Bit 0 takes the element out of flow, and bits 1 and 2 mark sticky positioning on y and x.
+/// Value 3 is invalid, and Pass 0 rejects it as well as any sticky element combined with `ANCHOR_CENTER_*`.
+/// `PLACEMENT_TOP_LAYER` (5) and `PLACEMENT_TOP_LAYER_HOVER` (7) combine bit 0 with the sticky-x bit, so Hosts must
+/// check sticky bits together with bit 0.
 pub const PLACEMENT_MASK: u32 = 7 << PLACEMENT_SHIFT;
 pub const PLACEMENT_FLOW: u32 = 0;
 pub const PLACEMENT_OVERLAY: u32 = 1;
@@ -66,22 +66,23 @@ pub const PLACEMENT_STICKY_X: u32 = 4;
 /// Sticks on both axes, each to the nearest ancestor that scrolls on it, as `PLACEMENT_STICKY_Y` and `PLACEMENT_STICKY_X`
 /// do.
 pub const PLACEMENT_STICKY_XY: u32 = 6;
-/// Places the element in the top layer, outside the border box of its parent, the anchor, on the side of `LAYER_SIDE_MASK`
-/// and with the alignment of `LAYER_ALIGN_MASK`. The Host clips it at the View only and paints and hit-tests it with its
-/// subtree after every element outside the top layer, in the order of the frame. A side that passes the View minus a
-/// margin of 4 logical pixels flips to the other side when that side has the room, and else takes the side with more
-/// room. The box then moves along its side to stay inside the View, and a box that still passes the View is cut to the
-/// room left, where a top layer that scrolls scrolls the rest. With no width it is as wide as its content up to the View
-/// minus the margins, and `LAYOUT_EXPAND_W` and `LAYOUT_EXPAND_H` take the size of the border box of the anchor. The
-/// `x` and `y` of an `EXT_OFFSET` block move it, and a flip negates the one along the side. It hides with its subtree
-/// while its anchor is out of sight. It needs an id other than 0 and `DISABLED_ID`, so a press on it reaches no element
-/// under it, and the Host sends that id in `EVENT_DISMISSED` on a press outside it and on Esc. The root as a top layer
-/// fails Pass 0.
+/// Places the element in the top layer, anchored outside its parent's border box on the `LAYER_SIDE_MASK` side with
+/// `LAYER_ALIGN_MASK` alignment. The Host clips top layers only to the View and paints and hit-tests them (with their
+/// subtrees) after all non-top-layer elements, in frame order.
+///
+/// If the requested side overflows the View (inset by a 4 logical pixel margin), it flips to the opposite side if that
+/// side fits, or picks whichever side has more room. The box then shifts along the anchor edge to stay inside the View
+/// and clamps to the remaining space if still too large (scrollable top layers scroll the overflow). Without an explicit
+/// width, it shrinks to content width up to the inset View width. `LAYOUT_EXPAND_W` and `LAYOUT_EXPAND_H` match the
+/// anchor's border box size. `EXT_OFFSET` shifts the box in `x` and `y`, negating the axis perpendicular to the anchor
+/// edge when flipped. Top layers hide automatically when their anchor scrolls out of view.
+///
+/// Requires a non-zero `id` other than `DISABLED_ID`, blocking presses from reaching elements underneath and reporting
+/// that `id` in `EVENT_DISMISSED` on an outside press or `Esc`. Pass 0 rejects `PLACEMENT_TOP_LAYER` on the root.
 pub const PLACEMENT_TOP_LAYER: u32 = 5;
-/// Places the element in the top layer as `PLACEMENT_TOP_LAYER` does, 4 logical pixels away from its anchor, and shows it
-/// with its subtree only while the Host shows the tooltip of the anchor, a while after the pointer or the keyboard focus
-/// came onto the anchor, with no `render()`. A press on its parts with the id 0 reaches the element under them, and it
-/// needs no id.
+/// Places a tooltip in the top layer 4 logical pixels from its anchor, matching `PLACEMENT_TOP_LAYER` positioning. The
+/// Host displays it automatically after hovering or keyboard-focusing the anchor, with zero guest `render()` calls. No
+/// `id` is required, and presses on parts with `id == 0` pass through to underlying elements.
 pub const PLACEMENT_TOP_LAYER_HOVER: u32 = 7;
 /// Keeps a container with `LAYOUT_SCROLL_Y` at the bottom of its content while the content grows, as a chat does. The
 /// container opens at its bottom. A user scroll up lets it go, and a scroll back to the bottom, End or the thumb dragged to
@@ -92,33 +93,32 @@ pub const LAYOUT_EXPAND_H: u32 = 1 << 15;
 /// Reads `width` as thousandths (`0..=1000`) of the inner width of the parent, and a value above 1000 counts as 1000.
 pub const LAYOUT_WIDTH_PERMILLE: u32 = 1 << 16;
 pub const LAYOUT_HEIGHT_PERMILLE: u32 = 1 << 17;
-/// Puts an overlay against the inline end of the inner box of its parent, its right edge in a text read left to right.
-/// The four `ANCHOR_*` bits place an overlay and a sticky element, and the `LAYER_*` values place a top layer on the same
-/// bits.
+/// Anchors an overlay to its parent's inline-end inner edge (right edge in LTR text).
+/// The four `ANCHOR_*` bits position overlays and sticky elements, while `LAYER_*` shares these bits for top layers.
 pub const ANCHOR_INLINE_END: u32 = 1 << 18;
-/// Puts an overlay against the block end of the inner box of its parent, its bottom edge.
+/// Anchors an overlay to its parent's block-end inner edge (bottom edge).
 pub const ANCHOR_BLOCK_END: u32 = 1 << 19;
 pub const ANCHOR_CENTER_INLINE: u32 = 1 << 20;
 pub const ANCHOR_CENTER_BLOCK: u32 = 1 << 21;
-/// The side of its anchor a top layer sits on, and the flip of a side is the side with the low bit changed.
+/// Anchor side for a top layer. Flipping the low bit (`^ (1 << 18)`) produces the opposite side.
 pub const LAYER_SIDE_MASK: u32 = 3 << 18;
 /// Below the anchor.
 pub const LAYER_SIDE_BLOCK_END: u32 = 0;
 /// Above the anchor.
 pub const LAYER_SIDE_BLOCK_START: u32 = 1 << 18;
-/// After the anchor in the line, its right in a text read left to right.
+/// After the anchor along the inline axis (right in LTR text).
 pub const LAYER_SIDE_INLINE_END: u32 = 2 << 18;
-/// Before the anchor in the line, its left in a text read left to right.
+/// Before the anchor along the inline axis (left in LTR text).
 pub const LAYER_SIDE_INLINE_START: u32 = 3 << 18;
-/// The alignment of a top layer with its anchor along its side.
+/// Alignment of a top layer along its anchor edge.
 pub const LAYER_ALIGN_MASK: u32 = 3 << 20;
-/// The starts of the top layer and of the anchor line up.
+/// Aligns the top layer's start edge with the anchor's start edge.
 pub const LAYER_ALIGN_START: u32 = 0;
 pub const LAYER_ALIGN_CENTER: u32 = 1 << 20;
-/// The ends of the top layer and of the anchor line up.
+/// Aligns the top layer's end edge with the anchor's end edge.
 pub const LAYER_ALIGN_END: u32 = 2 << 20;
-/// Puts the top layer over the border box of the anchor from its start, with no margin to the View, for a backdrop over
-/// the root. With a side other than `LAYER_SIDE_BLOCK_END` it fails Pass 0.
+/// Places the top layer over the anchor's border box from its start corner with no View margin (used for modal
+/// backdrops over the root). Pass 0 rejects it when combined with any side other than `LAYER_SIDE_BLOCK_END`.
 pub const LAYER_ALIGN_INSIDE: u32 = 3 << 20;
 pub const WATCH_SHIFT: u32 = 22;
 pub const WATCH_MASK: u32 = 3 << WATCH_SHIFT;
@@ -148,24 +148,24 @@ pub const LEAF_TEXT_INPUT: u32 = 1;
 pub const LEAF_PIXELS: u32 = 2;
 pub const LAYOUT_TEXT_WRAP: u32 = 1 << 26;
 pub const LAYOUT_NO_SELECT: u32 = 1 << 27;
-/// Lets a row (`CONTAINER_ROW`) or a stack (`CONTAINER_WRAP_STACK`) that cannot hold its children at their full width
-/// leave the element and its subtree out, with the other optional elements of the row that free width, before it shrinks
-/// a child below its width or stacks. One under a child whose width another child sets leaves only when the row does not
-/// fit at its minimum widths. A frame fails Pass 0 with the bit on the root, on a placed element, with `LAYOUT_EXPAND_W`
-/// or `LAYOUT_WIDTH_PERMILLE`, and on a virtual list.
+/// Allows a `CONTAINER_ROW` or `CONTAINER_WRAP_STACK` that overflows at preferred widths to hide this element and its
+/// subtree, together with every other optional element that frees row width, before shrinking remaining children or
+/// stacking. An optional element nested inside a column whose width is determined by a wider sibling hides only when the
+/// row still overflows at minimum widths. Pass 0 rejects this flag on the root, on out-of-flow or sticky elements, with
+/// `LAYOUT_EXPAND_W` or `LAYOUT_WIDTH_PERMILLE`, and on virtual lists.
 pub const LAYOUT_OPTIONAL: u32 = 1 << 28;
-/// Leaves the overlay scrollbars of a scroll container undrawn, for a strip of tabs, a carousel or a scrollbar the guest
-/// draws. The container still scrolls with the wheel, the keys and the focus.
+/// Hides the overlay scrollbars on a scroll container (useful for tab strips, carousels, or custom scrollbars). The
+/// container remains scrollable via wheel, keyboard, and focus.
 pub const LAYOUT_HIDE_SCROLLBAR: u32 = 1 << 29;
-/// Set by the Host on its copy of an element whose ext record holds an `EXT_VIRTUAL_LIST` block. A guest frame with it
-/// fails Pass 0.
+/// Host-internal flag set on elements whose ext record includes `EXT_VIRTUAL_LIST`. Pass 0 rejects guest frames with
+/// this bit set.
 pub const LAYOUT_HOST_VIRTUAL: u32 = 1 << 30;
-/// Set by the Host on its copy of a `LEAF_PIXELS` element, of an element whose ext record holds a `Sizing` block and of a
-/// top layer. A guest frame with it fails Pass 0.
+/// Host-internal flag set on `LEAF_PIXELS` elements, elements with an `EXT_SIZING` block, and top layers. Pass 0 rejects
+/// guest frames with this bit set.
 pub const LAYOUT_HOST_SIZED: u32 = 1 << 31;
 /// The low 10 bits of `UiElement::font_size`, the size of the font in pixels from 1 to 1023.
 pub const FONT_PX_MASK: u16 = 0x03FF;
-/// The size in pixels the Host draws a text at when the low 10 bits of its `font_size` are 0.
+/// Default font size in logical pixels used when the low 10 bits of `UiElement::font_size` are 0.
 pub const DEFAULT_FONT_PX: u16 = 14;
 /// Draws the text of an element bold.
 pub const FONT_BOLD: u16 = 1 << 10;
@@ -197,12 +197,14 @@ pub const ROLE_IMAGE: u8 = 11;
 pub const ROLE_RADIO: u8 = 12;
 pub const ROLE_RADIO_GROUP: u8 = 13;
 pub const ROLE_SLIDER: u8 = 14;
-/// A list of commands in a top layer. ArrowUp, ArrowDown, Home and End move the focus over its `ROLE_MENU_ITEM` elements.
+/// A list of commands in a top layer. `ArrowUp`, `ArrowDown`, `Home`, and `End` move focus across its `ROLE_MENU_ITEM`
+/// elements.
 pub const ROLE_MENU: u8 = 15;
 pub const ROLE_MENU_ITEM: u8 = 16;
-/// A list of choices in a top layer. ArrowUp, ArrowDown, Home and End move the focus over its `ROLE_OPTION` elements.
+/// A list of choices in a top layer. `ArrowUp`, `ArrowDown`, `Home`, and `End` move focus across its `ROLE_OPTION`
+/// elements.
 pub const ROLE_LISTBOX: u8 = 17;
-/// A choice of a `ROLE_LISTBOX`, with `A11Y_SELECTED` on the one chosen.
+/// An option inside a `ROLE_LISTBOX`, marked with `A11Y_SELECTED` when active.
 pub const ROLE_OPTION: u8 = 18;
 pub const ROLE_TOOLTIP: u8 = 19;
 pub const MAX_ROLE: u8 = ROLE_TOOLTIP;
@@ -223,15 +225,15 @@ pub const A11Y_SELECTED: u16 = 1 << 2;
 pub const A11Y_EXPANDED: u16 = 1 << 3;
 pub const A11Y_INVALID: u16 = 1 << 4;
 pub const A11Y_READ_ONLY: u16 = 1 << 5;
-/// A text input of one line holds a password. The Host draws one `•` for each character, keeps the text out of a copy, a cut
-/// and the IME, and moves and selects over it as one word. Pass 0 refuses the bit on a text input with `LAYOUT_TEXT_WRAP`, and
-/// another element lays out as it would without it.
+/// Masks a single-line text input as a password: renders `•` per character, blocks copy, cut, and IME access, and moves
+/// or selects across the value as one word. Pass 0 rejects this flag on a `LAYOUT_TEXT_WRAP` text input. Other elements
+/// ignore it.
 pub const A11Y_PASSWORD: u16 = 1 << 6;
 pub const A11Y_MODAL: u16 = 1 << 7;
 pub const A11Y_LIVE: u16 = 1 << 8;
 pub const A11Y_BUSY: u16 = 1 << 9;
-/// Shows the whole text of an element with `FONT_ELLIPSIS` in a tooltip over it while `…` hides a part of it, and nothing
-/// while the text fits, as a list shows a cut item.
+/// Shows the full text in a Host tooltip whenever `FONT_ELLIPSIS` truncates it with `…`, and shows nothing while the
+/// text fits.
 pub const A11Y_TIP_WHEN_CUT: u16 = 1 << 10;
 /// The `A11Y_*` bits, and every other bit of `UiElement::a11y_flags` is 0.
 pub const A11Y_KNOWN_BITS: u16 = (1 << 11) - 1;
@@ -257,22 +259,25 @@ pub const EXT_PAINT_RADIUS: u32 = 1 << 3;
 pub const EXT_PAINT_BORDER_WIDTH: u32 = 1 << 4;
 /// Field bit of a paint block whose bits 24 to 31 of word 3 replace `shadow_blur`.
 pub const EXT_PAINT_SHADOW: u32 = 1 << 5;
-/// Set in the mask word of an ext record when a sizing block of 4 words follows the paint blocks, word 0 `min_w | max_w << 16`,
-/// word 1 `min_h | max_h << 16`, word 2 the gap between two lines plus one in its low 16 bits with the width weight and the
-/// height weight in the bytes at `EXT_SIZING_W_WEIGHT_SHIFT` and `EXT_SIZING_H_WEIGHT_SHIFT`, and word 3
-/// `view_w | view_h << 16`. A bound of 0 is not set, and a low half of word 2 of 0 leaves the gap between two lines at
-/// `UiElement::gap`. The bounds and the gap are logical pixels, and the Host caps a bound at 65,535 device pixels.
+/// Marks a 4-word sizing block after any paint blocks:
+/// - word 0: `min_w | (max_w << 16)`
+/// - word 1: `min_h | (max_h << 16)`
+/// - word 2: `(line_gap + 1)` in bits 0..16, width grow weight at `EXT_SIZING_W_WEIGHT_SHIFT`, and height grow weight at
+///   `EXT_SIZING_H_WEIGHT_SHIFT`
+/// - word 3: `view_w | (view_h << 16)`
 ///
-/// A weight sets the share of the free width of a row, of a line of a wrapping row or of a stack, or of the free height of
-/// a column, an expanding child takes beside the other expanding children, and a weight byte of 0 counts as 1. A frame fails
-/// Pass 0 with a width weight on an element without `LAYOUT_EXPAND_W` and with a height weight on one without
-/// `LAYOUT_EXPAND_H`. A `LAYOUT_WIDTH_PERMILLE` keeps its share, and the width weight beside it counts for nothing.
+/// A bound of 0 means unset, and a low half of 0 in word 2 leaves line gap equal to `UiElement::gap`. Bounds and line
+/// gap are in logical pixels, capped at 65,535 device pixels by the Host.
 ///
-/// `view_w` and `view_h` set the width and the height in thousandths of the width and the height of the View, up to
-/// `MAX_VIEW_PERMILLE`, with 0 not set. The Host lays the element out as if it wrote that length in pixels, at least 1 device
-/// pixel, and follows a resize of the View without a new frame of the guest. A `width` the element writes, in pixels or with
-/// `LAYOUT_WIDTH_PERMILLE`, takes the place of `view_w`, and a `height` takes the place of `view_h`. A half past
-/// `MAX_VIEW_PERMILLE` fails Pass 0, and so does a `view_h` on an `EXT_VIRTUAL_LIST`.
+/// Grow weights determine how expanding children split free width (in a row, wrapping row, or stack) or free height (in
+/// a column), with a weight byte of 0 treated as 1. Pass 0 rejects a non-zero width weight without `LAYOUT_EXPAND_W` and
+/// a non-zero height weight without `LAYOUT_EXPAND_H`. When `LAYOUT_WIDTH_PERMILLE` is also set, the percentage width
+/// wins and the width weight is ignored.
+///
+/// `view_w` and `view_h` size the element in thousandths of the View's width and height (up to `MAX_VIEW_PERMILLE`,
+/// 0 = unset), at least 1 device pixel, updating on View resize without waking the guest. An explicit `width` (pixels or
+/// `LAYOUT_WIDTH_PERMILLE`) overrides `view_w`, and an explicit `height` overrides `view_h`. Values above
+/// `MAX_VIEW_PERMILLE`, or `view_h` on an `EXT_VIRTUAL_LIST`, fail Pass 0.
 pub const EXT_SIZING: u32 = 1 << 14;
 /// Set in the mask word of an ext record when a block of 6 words with the lengths of the element at the floor of a track
 /// follows the sizing block. Word 0 is `padding[0] | padding[1] << 16`, word 1 `padding[2] | padding[3] << 16`, word 2
@@ -312,11 +317,11 @@ pub const CQ_LERP_LENGTH_FLAGS: u8 = CQ_LERP_PADDING
     | CQ_LERP_HEIGHT;
 /// The bit of word 3 of an `EXT_CQ_LERP` block where its flags start.
 pub const CQ_LERP_FLAGS_SHIFT: u32 = 24;
-/// Set in the mask word of an overlay, a top layer or a sticky element whose ext record holds an offset block of 2 words
-/// after the lengths block, the `i32` offsets `x` and `y`. They move an overlay from where its anchors put it and a top
-/// layer from its side, and they hold a sticky element that far inside the edge it sticks to. An offset is in pixels up to `MAX_OFFSET_PX` either way, or with
-/// `EXT_OFFSET_X_PERMILLE` or `EXT_OFFSET_Y_PERMILLE` in thousandths up to `MAX_OFFSET_PERMILLE` either way. The search for
-/// an equal record skips a record with an offset.
+/// Marks a 2-word `i32` offset block (`x`, `y`) on an overlay, top layer, or sticky element after any `EXT_CQ_LERP`
+/// block. Offsets shift overlays from their anchor, shift top layers from their anchor side, and inset sticky elements
+/// from the edge they stick to. Values are in logical pixels (up to `±MAX_OFFSET_PX`), or in thousandths (up to
+/// `±MAX_OFFSET_PERMILLE`) when `EXT_OFFSET_X_PERMILLE` or `EXT_OFFSET_Y_PERMILLE` is set. Ext-record deduplication
+/// skips records that contain an offset block.
 pub const EXT_OFFSET: u32 = 1 << 16;
 /// Set in the mask word of an ext record when a track block of 2 words follows the offset block, word 0
 /// `floor | ceil << 16` in logical pixels and word 1 the name of the track in its low 8 bits with the high 24 bits zero,
@@ -402,21 +407,21 @@ pub const MAX_CURSOR: u8 = CURSOR_NOT_ALLOWED;
 /// border draws all four.
 pub const EXT_BORDER_SIDES_SHIFT: u32 = 26;
 pub const EXT_BORDER_SIDES_MASK: u32 = 0xF << EXT_BORDER_SIDES_SHIFT;
-/// Reads the `x` of an offset block in thousandths of the inner width of the parent of an overlay or a top layer, and of the
-/// width of the content box of the ancestor a sticky element sticks to on x.
+/// Interprets the `x` offset in thousandths of the parent's inner width (overlays and top layers) or the sticky
+/// scroll ancestor's content-box width (sticky elements).
 pub const EXT_OFFSET_X_PERMILLE: u32 = 1 << 30;
-/// Reads the `y` of an offset block in thousandths of the inner height of the parent of an overlay or a top layer, and of
-/// the height of the content box of the ancestor a sticky element sticks to on y.
+/// Interprets the `y` offset in thousandths of the parent's inner height (overlays and top layers) or the sticky
+/// scroll ancestor's content-box height (sticky elements).
 pub const EXT_OFFSET_Y_PERMILLE: u32 = 1 << 31;
 /// The sides of `EXT_BORDER_SIDES_MASK` and of `GpuPrimitive::border_width_and_sides`, in the order of `UiElement::padding`.
 pub const BORDER_TOP: u8 = 1;
 pub const BORDER_RIGHT: u8 = 1 << 1;
 pub const BORDER_BOTTOM: u8 = 1 << 2;
 pub const BORDER_LEFT: u8 = 1 << 3;
-/// The largest offset in pixels of an offset block, and its negative the smallest.
+/// Maximum absolute pixel offset allowed in an `EXT_OFFSET` block.
 pub const MAX_OFFSET_PX: i32 = 1 << 29;
-/// The largest offset in thousandths of an offset block, ten times its base, and its negative the smallest. The base is
-/// the inner width or height of the parent of an overlay and of the content box a sticky element sticks to.
+/// Maximum absolute permille offset allowed in an `EXT_OFFSET` block (10x the reference dimension: parent inner box for
+/// overlays and top layers, or sticky scroll ancestor content box for sticky elements).
 pub const MAX_OFFSET_PERMILLE: i32 = 10_000;
 /// The largest `view_w` and `view_h` of an `EXT_SIZING` block, the whole width or height of the View.
 pub const MAX_VIEW_PERMILLE: u16 = 1000;
@@ -437,9 +442,9 @@ pub const EXT_MASK_BITS: u32 = ((1 << 15) - 1)
 /// The words of one paint block of an ext record.
 pub const EXT_PAINT_BLOCK_WORDS: usize = 4;
 pub const EXT_SIZING_BLOCK_WORDS: usize = 4;
-/// The shift of the width weight in word 2 of a sizing block, one byte.
+/// Bit shift of the 8-bit width grow weight in word 2 of an `EXT_SIZING` block.
 pub const EXT_SIZING_W_WEIGHT_SHIFT: u32 = 16;
-/// The shift of the height weight in word 2 of a sizing block, one byte.
+/// Bit shift of the 8-bit height grow weight in word 2 of an `EXT_SIZING` block.
 pub const EXT_SIZING_H_WEIGHT_SHIFT: u32 = 24;
 pub const EXT_CQ_LERP_BLOCK_WORDS: usize = 6;
 pub const EXT_OFFSET_BLOCK_WORDS: usize = 2;

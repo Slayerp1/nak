@@ -11,7 +11,7 @@ cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi --open
 ## Table of Contents
 
 - [Examples](#examples)
-- [Your First App](#your-first-app)
+- [Creating an App](#creating-an-app)
 - [How NAK Apps Work](#how-nak-apps-work)
 - [Common Patterns](#common-patterns)
 - [Gotchas and Limits](#gotchas-and-limits)
@@ -32,17 +32,11 @@ Each learning example is a single short Rust file designed to be read from top t
 
 The workspace also includes [`dashboard`](dashboard/src/main.rs) (large scrollable layout benchmark), [`doom`](doom) (a C port of DOOM running in the same sandbox), and fault/stress tests ([`stress`](stress/src/main.rs), [`hang`](hang/src/main.rs)). [`plain_rust`](plain_rust/src/bin) writes the same cards inline and through plain helpers, as two binaries for a gate test.
 
-## Your First App
+## Creating an App
 
-All commands below run from the repository root (on both Windows and Linux).
+Complete the prerequisites (`rustup target add riscv32im-unknown-none-elf`) and generate `dev.key` once from the [Quick Start](../README.md#quick-start), then run the steps below from the repository root.
 
-### 1. Install the RISC-V target (once)
-
-```bash
-rustup target add riscv32im-unknown-none-elf
-```
-
-### 2. Create the crate
+### 1. Create the crate
 
 Copy `guests/hello` to `guests/<name>`, set `name = "<name>"` in its `Cargo.toml`, and add `"<name>"` to `members` in [`guests/Cargo.toml`](Cargo.toml). The crate only needs one dependency:
 
@@ -53,7 +47,7 @@ nak-sdk = { path = "../../nak-sdk" }
 
 [`guests/.cargo/config.toml`](.cargo/config.toml) configures the `riscv32im-unknown-none-elf` target, links against `nak-sdk`'s `link.x` (the linker script that places code, constants, data, and app metadata at the exact memory addresses the NAK sandbox expects). It also passes the LLVM flags `-max-store-memset=16`, `-max-store-memcpy=16` and `-inline-threshold=2000`. With them, plain `&mut Ui` helpers and element writes stay in registers, and a guest needs no attribute for speed. If you create a standalone app outside `guests/`, copy that `.cargo/config.toml` into your project folder.
 
-### 3. Write `src/main.rs`
+### 2. Write `src/main.rs`
 
 Apps are `#![no_std]` and `#![no_main]`. Keep persistent state in a struct and wire up your `render` function with `nak_main!`:
 
@@ -105,43 +99,20 @@ nak_main!(
 
 `title` (1 to 128 UTF-8 bytes) appears in the tab and window title bar (defaulting to the filename without `.nak`). Both `title` and `description` (1 to 512 bytes) reject control, BiDi, line separator, and private-use characters at compile time.
 
-### 4. Build, pack, and run
+### 3. Build, pack, and run
 
-Build the RISC-V ELF inside `guests/`:
+Build the RISC-V ELF, sign it into a `.nak` file in the repository root, and open it in `nak`:
 
 ```bash
 cd guests
-cargo build --release -p hello
+cargo build --release -p <name>
 cd ..
+
+cargo run --release -p nak-pack -- pack guests/target/riscv32im-unknown-none-elf/release/<name> --key dev.key --out <name>.nak
+cargo run --release -p nak-host -- <name>.nak
 ```
 
-Generate a local signing key once (if you have not already):
-
-```bash
-cargo run --release -p nak-pack -- keygen dev.key
-```
-
-Pack and sign the binary into a `.nak` file (this also writes a matching `.sym` symbol table next to it for readable crash reports, and supports `--title` / `--description` overrides):
-
-```bash
-mkdir dist
-cargo run --release -p nak-pack -- pack guests/target/riscv32im-unknown-none-elf/release/hello --key dev.key --out dist/hello.nak
-```
-
-Open it directly in `nak`:
-
-```bash
-cargo run --release -p nak-host -- dist/hello.nak
-```
-
-Or serve the whole `dist/` folder over `nak://` with `nakd` and open the printed URL in a second terminal (restart `nakd` after repacking):
-
-```bash
-cargo run --release -p nakd -- dist
-cargo run --release -p nak-host -- nak://127.0.0.1:9000/hello
-```
-
-You can also render an app's first frame headlessly to a PNG for visual checks with `cargo run --release -p nak-host -- --screenshot dist/hello.png --size 640x400 dist/hello.nak` (run `nak --help` for all options).
+Packing also writes a matching `<name>.sym` symbol table next to the `.nak` file for readable crash reports (pass `--title` or `--description` to override metadata). To serve packed apps over `nak://`, run `nakd` as shown in the [Quick Start](../README.md#quick-start).
 
 ## How NAK Apps Work
 
@@ -151,11 +122,11 @@ In NAK, you do not run a 60 FPS loop by default. Between events your app consume
 
 | What you want | Who does it | What to use | Guest `render()` runs? |
 | :--- | :--- | :--- | :--- |
-| Hover and pressed look (colors, border, radius, shadow) | **Host** | `Style::hover(Paint)`, `Style::active(Paint)` | **No** (0 guest CPU) |
-| Reflow, wrapping, grids, masonry, fluid sizing | **Host** | `Style::wrap`, `wrap_columns`, `row_or_col`, `masonry`, `cq_track` / `cq_*` | **No** |
+| Hover/pressed look and tooltips | **Host** | `Style::hover(Paint)`, `Style::active(Paint)`, `ui.tooltip`, `Style::tooltip_when_cut` | **No** (0 guest CPU) |
+| Reflow, wrapping, grids, masonry, fluid sizing | **Host** | `Style::wrap`, `wrap_columns`, `row_or_col`, `masonry`, `grow_w`/`grow_h`, `optional`, `cq_track` / `cq_*` | **No** |
 | Scrolling, scrollbars, sticky headers, text selection, typing & caret | **Host** | `Style::scroll_y`, `scroll_x`, `sticky_y`, `ui.text_field` | Only when text changes or a watched list nears its edge |
 | Cursor shape and pointer drag capture | **Host** | `Style::cursor(Cursor::...)`, `Style::draggable()` | On drag moves/release |
-| App state changes (clicks, Enter, focus, keys, timers, watches) | **Guest** | Read `frame` (`clicked_id`, `submitted_id`, `focused_id`, `events`, `find_watch`) | Once per event |
+| App state changes (clicks, Enter, focus, dismissals, keys, timers, watches) | **Guest** | Read `frame` (`clicked_id`, `pressed_id`, `submitted_id`, `focused_id`, `dismissed`, `events`, `find_watch`) | Once per event |
 | Structural UI changes on hover or viewport width | **Guest** | Query `ui` (`ui.is_hovered(ID)`, `ui.viewport_w()`, `ui.viewport_h()`) | When hover changes or viewport crosses a compared width |
 
 The boundary between `frame` and `ui` follows one rule:
@@ -168,7 +139,7 @@ The boundary between `frame` and `ui` follows one rule:
 Every guest follows the same top-down flow so every widget in the frame sees the updated state with zero stale UI:
 
 1. **Step 0 (optional, first frame only):** Check `if frame.is_first_frame()` to run one-time setup, such as initial defaults or heap allocations (see [First-frame initialization](#first-frame-initialization)).
-2. **Step 1 (read `frame`, update `app`):** Handle discrete events (`frame.clicked_id()`, `frame.submitted_id()`, `frame.focused_id()`), drain `frame.events()`, read `frame.find_watch(ID)`, and call `frame.sync_text(ID, &mut app.buf)` only if you read a text buffer before emitting its field during live typing.
+2. **Step 1 (read `frame`, update `app`):** Handle discrete events (`frame.clicked_id()`, `frame.pressed_id()`, `frame.submitted_id()`, `frame.focused_id()`, `frame.dismissed(ID)`), drain `frame.events()`, read `frame.find_watch(ID)`, and call `frame.sync_text(ID, &mut app.buf)` only if you read a text buffer before emitting its field during live typing.
 3. **Step 2 (emit into `ui`):** Emit the full UI tree from the updated `app` state, along with any `ui` queries or requests this frame needs (`ui.viewport_w()`, `ui.is_hovered(ID)`, `ui.title()`, `ui.request_redraw()`, `ui.request_focus()`).
 
 ### Event-driven immediate-mode UI
@@ -179,6 +150,7 @@ Every time `nak` invokes `render(frame, ui, app)`, your app emits its full UI tr
 
 - Initial load
 - Clicks, keyboard activation (`Tab` / `Enter` / `Space`, plus arrow selection inside radio and choice groups), and text input edits (edits always arrive in an earlier frame before Enter)
+- Top-layer dismissals (clicking outside a popover, dropdown, select, or modal, or pressing `Esc`)
 - Hover changes for elements you query with `ui.is_hovered(id)`
 - Scheduled redraws and timers (`request_redraw`, `request_redraw_at`, `request_wake_at`)
 - Watch notifications (`Style::watch_size_and_visibility()` / `Style::watch_scroll()`) and raw input capture (`ui.request_capture()`)
@@ -187,31 +159,40 @@ Every time `nak` invokes `render(frame, ui, app)`, your app emits its full UI tr
 
 Window resizes, wheel scrolling, and regular mouse movement do **not** run your app code unless you opt in. Instead, the client re-runs its native layout engine directly on your last frame.
 
-### Layout, styles, and IDs
+### Layout and styling
 
-- **Tree and root:** `ui.container(style, |ui| ...)` creates a parent node whose children are emitted inside the closure, top to bottom. `ui.row(style, |ui| ...)` lays them out left to right. The first element is the root container, and `ui.style_page()` gives a root that scrolls over `theme.bg`.
-- **Scrolling:** A container scrolls vertically only with `Style::scroll_y()`, and the root needs it too. Any other container cuts off what overflows its box. A scroll container other than the root needs an ID that no other scroll container of the frame uses. The client keeps its scroll by that ID from frame to frame. A frame that breaks this fails with an error that names the element. Give a pane `expand_h().scroll_y()` to fill the height its parent has left and scroll the rest. `hide_scrollbar()` leaves the scrollbar undrawn, and the container still scrolls. `Style::scroll_x()` scrolls a container sideways by the same rules. In a `.scroll_x()` column, a row of fixed cells keeps its width, and wrapping text wraps at the container. `Style::stick_to_bottom()` keeps a chat or a log at its bottom while new content arrives. A scroll up lets it go, and `End` holds it at the bottom again. A scrolled container keeps the element in view where it was when content above it grows or shrinks, as browsers do. That element needs an ID. Give rows IDs that stay with them, such as `item_id("msg", n)` counted from the bottom for older messages. The `Scroll` section of [`showcase`](showcase/src/main.rs) uses all of them except `hide_scrollbar()`.
-- **Long lists:** `Style::virtual_list(above_h, below_h)` makes a column that holds only the rows near the view. It fills the width of its parent, and a narrower list sets `max_w`. Put it in a scroll container with an ID, such as `h(300).scroll_y()`, or in a page that scrolls. Give the list an ID and no height. A `const VirtualList` holds the count of rows and your estimate of a row with its gap. It also holds the height the first frame fills and the name of the row IDs. Keep a `VirtualRows` in `App` and call its `update` with `frame.find_watch(LIST)` at the top of `render`. Write the rows of its `range()` with the IDs of `row_id(index)`, and pass its `above_h` and `below_h` to `virtual_list`. The client scrolls over every row and runs `render` when the view nears an end of your rows. The `100,000 rows` card of [`showcase`](showcase/src/main.rs) does this.
-- **Sticky headers and bars:** `Style::sticky_y()` keeps an element in the flow and holds it at the top while its scroll container scrolls. It sticks to the nearest container above it that scrolls on y, or to the page. It never leaves its parent, so a section header gives way to the next section. `anchor_bottom()` holds it at the bottom, and `offset(x, y)` sets its distance from the edge. `sticky_x()` and `sticky_xy()` hold the first column and the corner of a table that scrolls sideways. Give it a background, since the content scrolls under it. The bar and the `Scroll` section of [`showcase`](showcase/src/main.rs) use `sticky_y()`, `sticky_x()`, `sticky_xy()` and `anchor_bottom()`.
-- **Styles and units:** Chain methods on `Style::new()`, for example `Style::new().gap(8).pad(12).bg(0x1E1E_2EFF)`. `pad_top`, `pad_right`, `pad_bottom` and `pad_left` set one side. `ui.label(text)` writes a text in `theme.text`, and `ui.style_text_muted()` gives the style of a caption. Sizes are integer logical pixels, which the client draws at the display scale. A pixel canvas takes its size in device pixels from `dev_inner_w` and `dev_inner_h` of `frame.find_watch`, as in [Heap-allocated pixel canvas](#heap-allocated-pixel-canvas). `Style` colors are straight-alpha `0xRRGGBBAA`.
-- **Responsive layout:** A page adapts at three levels, and [`responsive`](responsive/src/main.rs) uses all three. At level 1, the layout modes of `Style` reflow the content without guest code. These are `expand_w`, `grow_w`, `w_permille`, `min_w`/`max_w`, `wrap`, `wrap_columns`, `row_or_col`, `masonry` and `optional`. `wrap_columns` gives every card of a grid the width of one column, its last line included. `grow_w(2)` takes two parts of the free width of a row, and `expand_w` takes one. A row too narrow for its children hides every `optional()` element together before it shrinks one, as the labels of the adaptive toolbar of [`showcase`](showcase/src/main.rs) do. At level 2, fluid lengths scale paddings, gaps, text and sizes with the width of a container, also without guest code. At level 3, for another tree at some sizes, compare `ui.viewport_w()` or `ui.viewport_h()` with a size in logical pixels. `ui.viewport_w().below(600)` is true below 600 pixels, and `at_least(600)` from 600 up. A resize runs `render` only when the viewport crosses a size your last frame compared it with. Compare in every frame, since a result kept in your app state does not record a size. A sidebar of fixed width fits from `at_least(sidebar_w + content_min_w)` when both are sizes your app knows. `every_px()` returns the size itself and runs `render` on every pixel of a drag.
-- **Fluid lengths:** `cq_track(floor, ceil)` makes a container a track whose progress runs from 0 to 1 as its inner width grows from `floor` to `ceil`. `cq_pad`, `cq_gap`, `cq_font_size`, `cq_radius`, `cq_shadow`, `cq_w` and `cq_h` each take the value of a length at the floor and its value at the ceil. `Style::new().cq_pad(12, 24)` gives a padding of 12 at the floor and 24 at the ceil. `cq_pad_xy([12, 24], [8, 16])` takes one such pair for the left and right sides and one for the top and bottom. An element follows the nearest track above it, and `cq_of(name)` picks the nearest track named with `cq_name(name)`. An element with no track above it stays as written. A track needs `expand_w`, a width or a share, since a track with no width keeps the width of its content. The `Fluid` section of [`showcase`](showcase/src/main.rs) uses all of them.
-- **Borders on some sides:** `border_bottom(theme.border, 1)` draws the border on the bottom side only. `border_top`, `border_right` and `border_left` add their sides, and all sides share one color and one width.
-- **Cursors and drag handles:** `cursor(Cursor::ColResize)` sets the pointer cursor over an element and its children, and the nearest hint above the pointer wins. The hint of a parent never reaches a disabled control. `draggable()` turns an element with an ID into a drag handle. A left press on it starts no text selection and keeps its cursor until the release. Each pointer move, release, and cancel of the drag runs `render`. `ui.resize_edge_x(id)`, `ui.resize_edge_y` and `ui.resize_corner` write ready handles with a grip icon. The grip takes the primary color while the button holds it. Their `style_*` forms take another icon or child. [`fluid`](fluid/src/main.rs) uses all of them.
-- **Action states, sliders and colors:** `ui.button_state(id, label, variant, state)` draws a `ButtonState::Busy` button with three dots and a `Success` button with a check. Both keep the size of the ready button and do not take a press. `ui.slider(SLIDER, permille)` draws a slider with its thumb at `permille` thousandths. `frame.update_slider(SLIDER, &mut app.permille, &mut app.dragged_slider)` moves the value with a drag and with the keys. `dragged_slider` is one `u64` for all the sliders of a page. `slider_permille_from_pointer` and `slider_permille_from_key` serve a slider you draw yourself. `ui.radio`, `ui.disclosure` and `ui.link` complete the controls, and a disabled control shows the not-allowed cursor. `rgb`, `hex("#A6E3A1")` and `oklch!(0.7, 0.15, 250.0)` give colors at build time, so the guest does not run floating-point code. The `Controls` section of [`showcase`](showcase/src/main.rs) uses all of them.
-- **Long text:** `Style::new().ellipsis()` ends a line wider than its box with `…`. With `.wrap()` and `.max_h(px)` the text keeps to the lines that fit, and the last ends with `…`. `tooltip_when_cut()` does the same and shows the whole text over it while `…` hides a part. The title of the Text card of [`showcase`](showcase/src/main.rs) uses it.
-- **Tooltips:** `ui.tooltip("Save the file")` after a widget shows the text below it once the pointer rests on it. The keyboard focus shows it too, and your app runs no `render` for it. A tooltip written first inside a container belongs to the container.
-- **Menus and popovers:** `ui.dropdown(MENU_LIST, |ui| ui.menu_item(COPY, "Copy"))` right after a button opens a menu below it, above the rest of the page. A press outside it or Esc closes it, and `frame.dismissed(MENU_LIST)` returns true in that frame. A press on the button closes it, so opening on `frame.clicked_id() == BUTTON` toggles it. The arrow keys move between its items. Close it on the click of an item, and the keyboard focus goes back to the button. `ui.popover` holds any content and `ui.select` lists choices. `ui.context_menu(id, x, y, ..)`, written at the level of the root, opens at the point of a right press. The `Popups` card of [`showcase`](showcase/src/main.rs) uses all four. `ui.modal` lies above the page in the same way, and Esc sends `frame.dismissed` for its backdrop.
-- **Password fields:** `ui.text_input(ui.style_text_field(id).password(), buffer, placeholder)` draws one `•` for each character. A copy, a cut and the IME never get the text, and the caret moves over it as one word. A show button writes the style without `password`, as the fields card of [`showcase`](showcase/src/main.rs) does.
-- **Undo:** `Ctrl+Z` undoes and `Ctrl+Y` redoes in every text field, and both reach your buffer as edits.
-- **Sizes of the view:** `Style::new().h_view_permille(700)` makes a box seven tenths as tall as the view, as `70vh` does in CSS. `min_h` and `max_h` bound it, and a resize changes it without a call to `render`. `w_view_permille` does the same for the width. The viewer of the Gallery in [`showcase`](showcase/src/main.rs) uses it.
-- **IDs and interaction:** Elements receive clicks, focus, and hover only when given an ID via `id("save")` or `item_id("row", i)` (pass `DISABLED_ID` to disable a control, or `0` to let pointer events pass through to the parent). Read clicks, submissions, and focus at the top of `render` via `frame.clicked_id()`, `frame.submitted_id()`, and `frame.focused_id()`. Keyboard `Tab` navigation and `Enter`/`Space` activation work automatically across interactive controls. A press on a control gives it the keyboard focus without a ring, so the arrows then move a radio or a slider. Inside a `ui.style_choice_group()` or `Style::radio_group()` container, `Tab` stops once on the selected choice and arrow keys wrap focus and activate each choice as `clicked_id()`. When a slider has keyboard focus, arrows, `Home`, `End`, `PageUp`, and `PageDown` are forwarded directly to `frame.events()` without scrolling the page.
+- **Tree and root:** `ui.container(style, |ui| ...)` stacks children vertically, `ui.row(style, |ui| ...)` lays them out horizontally. The first emitted element is the root (`ui.style_page()` gives a vertically scrolling root on `theme.bg`).
+- **Styles, units, and colors:** Chain `const` methods on `Style::new()` (padding, per-side `border_*`, `gap`, `radius`, `shadow`). Sizes are integer logical pixels, and colors are straight-alpha `0xRRGGBBAA` (use `rgb`, `hex`, or `oklch!` at compile time). `ui.label(text)` draws body text and `ui.style_text_muted()` styles captions.
+- **Responsive layout (3 levels):** See [`responsive`](responsive/src/main.rs) and the `Fluid` section of [`showcase`](showcase/src/main.rs):
+  - **Level 1 (layout modes, Host-only):** `expand_w`, `grow_w`, `w_permille`, `min_w`/`max_w`, `wrap`, `wrap_columns`, `row_or_col`, `masonry`, and `optional` reflow content with zero guest code.
+  - **Level 2 (fluid lengths, Host-only):** `cq_track(floor, ceil)` and `cq_*` scale paddings, gaps, fonts, and sizes across container widths (`cq_name`/`cq_of` for named tracks).
+  - **Level 3 (structural breakpoints, Guest):** Compare `ui.viewport_w()` / `ui.viewport_h()` (`below`, `at_least`, `every_px`) on every frame. The Host wakes `render` only when a threshold is crossed.
+- **Viewport-relative sizes:** `w_view_permille` and `h_view_permille` size boxes as thousandths of the viewport (like CSS `vw`/`dvh`), bounded by `min_*`/`max_*` with zero guest renders on resize.
+
+### Scrolling, lists, and sticky
+
+- **Scrolling:** Containers clip overflow unless given `scroll_y()` or `scroll_x()` (including the root). Every non-root scroll container needs a unique ID so scroll position persists across frames. Add `hide_scrollbar()` to hide the overlay thumb, or `stick_to_bottom()` for chat/log auto-scroll. Scroll anchoring keeps identified rows stable when content above them changes (see the `Scroll` section of [`showcase`](showcase/src/main.rs)).
+- **Virtual lists:** Combine `Style::virtual_list(above_h, below_h)` with a `const VirtualList` and `VirtualRows` in `App` to emit only the rows near the viewport (see the `100,000 rows` card in [`showcase`](showcase/src/main.rs)).
+- **Sticky headers:** `sticky_y()`, `sticky_x()`, and `sticky_xy()` pin elements inside their parent against the nearest scrolling ancestor (with `anchor_bottom()`, `anchor_right()`, and `offset(x, y)`). Give sticky elements an opaque background.
+
+### Popups, tooltips, and controls
+
+- **Tooltips and truncation:** Call `ui.tooltip("Save")` after a widget (or first inside a container) for Host-managed hover/focus tooltips with zero guest renders. `ellipsis()` truncates overflowing text with `…`, and `tooltip_when_cut()` adds an automatic tooltip whenever text is truncated.
+- **Popovers, menus, and modals:** `ui.popover`, `ui.dropdown`, `ui.select`, `ui.context_menu`, and `ui.modal` render in the top layer with automatic flipping, clamping, arrow-key navigation, and dismissal via outside click or `Esc` (`frame.dismissed(ID)`). See the `Popups` card in [`showcase`](showcase/src/main.rs).
+- **Built-in controls:** `ui.button`, `ui.button_state` (`Busy`/`Success`), `ui.checkbox`, `ui.toggle`, `ui.radio`, `ui.choice`, `ui.disclosure`, `ui.link`, `ui.slider` (with `frame.update_slider`), and `ui.text_field` / `ui.text_area` (with `.password()` masking and built-in `Ctrl+Z` / `Ctrl+Y` undo/redo). See [`showcase`](showcase/src/main.rs).
+- **Cursors and drag handles:** `cursor(Cursor::...)` sets the hover cursor, and `draggable()` captures pointer moves, releases, and cancels without triggering text selection. `ui.resize_edge_x`, `resize_edge_y`, and `resize_corner` provide ready-made resize grips (see [`fluid`](fluid/src/main.rs)).
+
+### IDs, focus, and interaction
+
+- **IDs:** Assign IDs with `id("save")`, `item_id("row", i)`, or `child_id(parent, part)` to receive clicks, focus, and hover. Use `0` to delegate pointer events to the parent, or `DISABLED_ID` to disable a control.
+- **Reading input:** Check `frame.clicked_id()`, `frame.pressed_id()`, `frame.submitted_id()`, `frame.focused_id()`, and `frame.dismissed(ID)` at the top of `render`.
+- **Keyboard navigation:** `Tab` / `Enter` / `Space` work automatically across interactive controls. Inside `ui.style_choice_group()` or `Style::radio_group()`, `Tab` stops once on the selected option and arrow keys cycle choices. Focused sliders forward arrows, `Home`, `End`, `PageUp`, and `PageDown` to `frame.events()`.
 
 ### Timers, raw input, and titles
 
 - **Animations:** Call `ui.request_redraw()` each frame while animating, and drive motion from `frame.timestamp_us()`.
 - **Scheduled wakes:** Call `ui.request_redraw_at(ts)` for a one-shot frame while the tab is visible, or `ui.request_wake_at(ts)` to keep ticking even while the tab is hidden (check `frame.is_hidden()` to skip building UI while hidden, as in [`clock`](clock/src/main.rs)).
-- **Game / canvas input:** Call `ui.request_capture()` to lock and capture keyboard and mouse input on a click in the pane, or on Enter while no control or field of the pane has the focus, then read events via `frame.events()` and check held keys with `frame.is_scancode_down(key::W)`.
+- **Game / canvas input:** Call `ui.request_capture()` to lock and capture keyboard and mouse input on a click in the pane (or on `Enter` when no control or text field is focused), then read events via `frame.events()` and check held keys with `frame.is_scancode_down(key::W)`.
 - **Dynamic titles:** Call `ui.title("Inbox (3)")` (or `ui.title_copy(&buf)`) to change the tab and window title for the current frame, overriding the default title set in `nak_main!`.
 
 ### Typography and fonts
@@ -222,7 +203,7 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 
 ### First-frame initialization
 
-Keep large `App` structs all zeros in `nak_main!` so they stay in `.bss` (0 bytes in the `.nak` image on disk), and run one-time defaults or heap allocations when `frame.is_first_frame()` is `true`. Marking the helper `#[cold]` and `#[inline(never)]` keeps one-time setup code out of the hot `render` path:
+Zero-initialize large `App` structs in `nak_main!` so they stay in `.bss` (0 bytes in the `.nak` image on disk), and run one-time defaults or heap allocations when `frame.is_first_frame()` is `true`. Marking the helper `#[cold]` and `#[inline(never)]` keeps one-time setup code out of the hot `render` path:
 
 ```rust
 #[cold]
@@ -323,7 +304,7 @@ fn render(_frame: &Frame, ui: &mut Ui, app: &mut App) {
 nak_main!(render, state: App = App { pixels: &mut [] });
 ```
 
-To size a canvas dynamically to its laid-out box (as in [`showcase`](showcase/src/main.rs)), attach `Style::watch_size_and_visibility()` and read its dimensions with `frame.find_watch`. The box is in logical pixels, and `dev_inner_w` and `dev_inner_h` are device pixels. The buffer of `WIDTH` by `HEIGHT` pixels has room for the box at the largest display scale the app supports. A canvas adds `fit_fill()` and `pixelated()`, so its buffer covers the whole box with sharp pixels:
+To size a canvas dynamically to its laid-out box (as in [`showcase`](showcase/src/main.rs)), attach `Style::watch_size_and_visibility()` and read `dev_inner_w` / `dev_inner_h` (device pixels) from `frame.find_watch`. Size the backing `WIDTH * HEIGHT` buffer for the highest display scale you want to support, and combine `fit_fill()` with `pixelated()` so pixels map 1:1 to the box without blurring:
 
 ```rust
 let [w, h] = frame
@@ -382,7 +363,7 @@ ui.container(Style::new().overlay().offset(0, y - H), |ui| {
 
 ### Text and lifetimes
 
-- **Do not pass stack `&str` slices to `ui.text` or `ui.title`:** Both record the slice's memory address for the client to read after `render` returns. String literals and `static`s work directly, and numbers (`u8` to `u32`, `i8` to `i32`), `char`, `format_args!`, and tuples like `("clicks: ", count)` are copied into the frame automatically. `&buffer` of a `TextBuffer` works like a `&str`. For temporary stack strings or a buffer you reuse multiple times in one frame, use `ui.text_copy` or `ui.title_copy`.
+- **Do not pass stack `&str` slices to `ui.text` or `ui.title`:** Both store only the slice's address, and the client reads the bytes after `render` returns. String literals and `static`s work directly, and numbers (`u8` to `u32`, `i8` to `i32`), `char`, `format_args!`, and tuples like `("clicks: ", count)` are copied into the frame automatically. A `&TextBuffer` works like a `&str`. For temporary stack strings or a buffer you reuse multiple times in one frame, use `ui.text_copy` or `ui.title_copy`.
 
 ### IDs and watches
 

@@ -199,8 +199,9 @@ pub const EVENT_ENVIRONMENT: u16 = 6;
 pub const EVENT_GAMEPAD: u16 = 7;
 /// Reserved for files dropped on the View.
 pub const EVENT_DROP: u16 = 8;
-/// The `InputEvent::kind` of a top layer the Host closed, on a press outside it or on Esc, read with
-/// `InputEvent::dismissed`. The events of the layers a press closes come first in the input region, the innermost first.
+/// `InputEvent::kind` emitted when the Host closes a top layer on an outside press or `Esc` (decoded with
+/// `InputEvent::dismissed`). When a single press dismisses nested layers, their events appear first in the input region,
+/// innermost first.
 pub const EVENT_DISMISSED: u16 = 9;
 
 /// The `PointerEvent::pointer_kind` values.
@@ -232,10 +233,9 @@ pub const ENV_DARK: u16 = 1 << 0;
 pub const ENV_REDUCED_MOTION: u16 = 1 << 1;
 pub const ENV_HIGH_CONTRAST: u16 = 1 << 2;
 
-/// The id of a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `choice`, `toggle`,
-/// `checkbox`, `radio`, `slider`, `disclosure` or `link` draws it disabled. The Host does not paint a hover or a press for
-/// it, and does not hand it to a guest in `FrameContext::hover_ids`, as `FrameContext::clicked_id` or as
-/// `FrameContext::pressed_id`.
+/// Sentinel id for a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `choice`,
+/// `toggle`, `checkbox`, `radio`, `slider`, `disclosure`, or `link` renders it disabled. The Host suppresses hover and
+/// active paints and never reports `DISABLED_ID` in `FrameContext::hover_ids`, `clicked_id`, or `pressed_id`.
 pub const DISABLED_ID: u64 = u64::MAX;
 
 /// SDF rounded box with solid inner border and optional inline drop shadow.
@@ -745,8 +745,8 @@ pub struct FrameContext {
     pub mouse_y            : i16,
     /// The `FRAME_INPUT_*` bits.
     pub input_flags        : u32,
-    /// The id the primary button holds pressed when the Host builds the frame, or 0. It is already 0 in the frame whose
-    /// events carry the release of the button.
+    /// Id of the element currently held down by the primary pointer button when the Host built this frame, or 0.
+    /// Already 0 on the frame whose events deliver the button release.
     pub pressed_id         : u64,
     /// The id of the element the left button pressed since the previous `render()`, or 0. It is the element under the pointer drawn last among those whose id is not 0, or 0 when that element has `DISABLED_ID`, so a press on an enabled or disabled child leaves its parent unclicked. The Host sets it on the press of the button.
     pub clicked_id         : u64,
@@ -764,7 +764,9 @@ pub struct FrameContext {
     pub heap_offset        : u32,
     /// The bytes of the Persistent App Heap, the `heap_size` of `nak_main!` rounded up to a 16 KB page.
     pub heap_size          : u32,
-    /// The id under the pointer and then the ids of its ancestors that have one, nearest first, with 0 in the slots left. The walk stops at `DISABLED_ID`, so a disabled element under the pointer leaves all zeros and one above the pointer leaves itself and the ancestors past it out. A tree with more ids above the pointer loses the outermost ones.
+    /// Hovered element id followed by its identified ancestors (nearest first), padded with `0`. The walk stops at
+    /// `DISABLED_ID`, so hovering a disabled element leaves this array zeroed, and a disabled ancestor stops propagation
+    /// past itself. Deeper trees truncate the outermost ancestors.
     pub hover_ids          : [u64; FRAME_HOVER_IDS],
     /// Reserved for the route of the View in the input region, 0.
     pub route_offset       : u32,
@@ -815,8 +817,8 @@ pub struct FrameContext {
     /// the active View when neither the address bar nor the capture holds the keys, and refuses an element behind an
     /// open `A11Y_MODAL`.
     pub requested_focus_id : u64,
-    /// The guest address of the UTF-8 title of the View, in a section a text of an element may lie in. The Host shows its
-    /// first `MAX_TITLE_SIZE` bytes cut on a character boundary, with the characters of `is_forbidden_metadata_char` left out.
+    /// Guest address of the UTF-8 View title (must reside in a valid text section, same as `UiElement::text_offset`).
+    /// The Host truncates to `MAX_TITLE_SIZE` bytes on a UTF-8 boundary and strips `is_forbidden_metadata_char` codepoints.
     pub title_offset       : u32,
     /// The bytes of the title. 0 drops the title of the frame, and the View shows the title of its manifest.
     pub title_len          : u16,
@@ -971,7 +973,7 @@ impl InputEvent {
         (self.kind == EVENT_ENVIRONMENT).then(|| bytemuck::cast(self.payload))
     }
 
-    /// The top layer of an `EVENT_DISMISSED`.
+    /// Decodes an `EVENT_DISMISSED` payload if this event has that kind.
     #[inline]
     pub fn dismissed(&self) -> Option<DismissedEvent> {
         (self.kind == EVENT_DISMISSED).then(|| bytemuck::cast(self.payload))
@@ -1063,7 +1065,7 @@ pub struct EnvironmentEvent {
     pub reserved           : [u32; 3],
 }
 
-/// The payload of `EVENT_DISMISSED`, the id of the top layer the Host closed in two halves.
+/// Payload of `EVENT_DISMISSED`, carrying the dismissed top layer's `u64` id split across two `u32` halves.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct DismissedEvent {
@@ -1073,7 +1075,7 @@ pub struct DismissedEvent {
 }
 
 impl DismissedEvent {
-    /// The id of the top layer.
+    /// Returns the dismissed top layer's full `u64` id.
     #[inline]
     pub const fn id(&self) -> u64 {
         self.id_low as u64 | (self.id_high as u64) << 32
@@ -1107,7 +1109,7 @@ pub struct UiElement {
     pub text_len      : u32,
     pub width         : u16,
     pub height        : u16,
-    /// Block start, inline end, block end and inline start, the top, right, bottom and left of a text read left to right.
+    /// `[top, right, bottom, left]` in LTR (block start, inline end, block end, inline start).
     pub padding       : [u16; 4],
     pub font_size     : u16,
     pub gap           : u16,

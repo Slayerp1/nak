@@ -98,19 +98,17 @@ fn submit(app: &mut App) {
 }
 
 fn write_fields(ui: &mut Ui, app: &mut App) {
-    let label = Style::new();
-    ui.text(label, "Name");
+    ui.label("Name");
     ui.text_field(NAME, &mut app.name, "Type your name and press Enter");
-    ui.text(label, "Message");
+    ui.label("Message");
     let message = ui.style_text_area(MESSAGE).h(MESSAGE_HEIGHT);
     ui.text_input(message, &mut app.message, "Anything you want to add");
     let used = app.message.len() as u32;
-    ui.text(label, (used, " / ", MESSAGE_BYTES as u32, " bytes"));
+    ui.label((used, " / ", MESSAGE_BYTES as u32, " bytes"));
 }
 
 fn write_choices(ui: &mut Ui, app: &App) {
-    let label = Style::new();
-    ui.text(label, "Plan");
+    ui.label("Plan");
     ui.container(ui.style_choice_group(), |ui| {
         for (index, plan) in PLANS.iter().enumerate() {
             let index = index as u32;

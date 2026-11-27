@@ -82,12 +82,11 @@ fn write_track(ui: &mut Ui, elapsed_us: u64) {
     let x = (along * TRAVEL / SWEEP_US) as u16;
     let offset = i32::from(x) - (TRAVEL / 2) as i32;
     let track = Style::new()
-        .row()
         .w(TRACK_WIDTH)
         .h(DOT_SIZE)
         .radius(DOT_SIZE / 2)
         .bg(theme.surface_active);
-    ui.container(track, |ui| {
+    ui.row(track, |ui| {
         ui.element(Style::new().w(x));
         let dot = Style::new()
             .w(DOT_SIZE)
@@ -96,8 +95,7 @@ fn write_track(ui: &mut Ui, elapsed_us: u64) {
             .bg(theme.primary);
         ui.element(dot);
     });
-    let line = Style::new();
-    ui.text(line, ("Offset from the middle: ", offset, " px"));
+    ui.label(("Offset from the middle: ", offset, " px"));
 }
 
 nak_main!(

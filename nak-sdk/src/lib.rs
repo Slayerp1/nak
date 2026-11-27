@@ -587,31 +587,31 @@ impl Frame {
         self.0.clicked_id
     }
 
-    /// Whether the Host closed the top layer `id` since the previous `render()`, on a press outside it or on Esc, read from
-    /// the `EVENT_DISMISSED` events of `events`. A guest that keeps the layer open in its state closes it here.
+    /// Returns `true` if the Host dismissed top layer `id` since the previous `render()` (via an outside click or `Esc`).
+    /// Guests that track open popovers, menus, or modals in `App` should clear that state when this returns `true`.
     pub fn dismissed(&self, id: u64) -> bool {
         (self.events().iter())
             .filter_map(InputEvent::dismissed)
             .any(|event| event.id() == id)
     }
 
-    /// The id of the text input or the other control with the focus, or 0.
+    /// Id of the currently focused text input or control, or `0` if none has focus.
     #[inline]
     pub fn focused_id(&self) -> u64 {
         self.0.focused_id
     }
 
-    /// The id of the element the primary button holds pressed when the Host built this frame, or 0. It is already 0 in the
-    /// frame whose `events` carry the release.
+    /// Id of the element currently held down by the primary pointer button when the Host built this frame, or `0`.
+    /// Already `0` on the frame whose `events` deliver the button release.
     #[inline]
     pub fn pressed_id(&self) -> u64 {
         self.0.pressed_id
     }
 
-    /// Moves the `permille` of the `Ui::slider` `id` with the events of this frame, and returns whether it changed. A press
-    /// of the primary button on the slider starts a drag, which moves the value with the pointer until the release of that
-    /// button, and the keys move it while the slider has the focus. `dragged_id` lives in the `App`, starts at 0, and is
-    /// one for all the sliders of a page. An `id` of 0 or `DISABLED_ID` returns false.
+    /// Updates `permille` for slider `id` from this frame's pointer and keyboard events, returning `true` if the value
+    /// changed. Pressing the primary button on the slider starts a drag that tracks the pointer until release, and arrow,
+    /// `Home`, `End`, `PageUp`, and `PageDown` keys adjust it while focused. Store a single `dragged_id: u64` (initialized
+    /// to `0`) in `App` and share it across all sliders on the page. Returns `false` for `0` or `DISABLED_ID`.
     pub fn update_slider(&self, id: u64, permille: &mut u16, dragged_id: &mut u64) -> bool {
         let input = SliderInput {
             events: self.events(),
@@ -879,9 +879,8 @@ pub const fn calculate_app_id(name: &str) -> [u8; 16] {
 /// `nak_main!(render)` registers `fn(&Frame, &mut Ui)`. Passing a state type and constant
 /// initializer after `render` holds one instance across frames and passes `&mut App` as the third
 /// argument to `render` (see `guests/README.md` for examples).
-/// Non-zero initializers place the entire `App` symbol into `.data` in the `.nak` image, so an `App`
-/// with a large `TextBuffer` or array starts all zeros and sets its other values when
-/// `frame.is_first_frame()` is `true`.
+/// Non-zero initializers place the entire `App` symbol into `.data` in the `.nak` image, so zero-initialize any `App`
+/// holding a large `TextBuffer` or array and set non-zero defaults when `frame.is_first_frame()` is `true`.
 /// Optional trailing region overrides accept `stack_size` (default 256 KB, max 4 MB),
 /// `frame_arena_size` (default 1 MB, max 16 MB), `heap_size` (default 1 MB, max 64 MB), and
 /// `app_version` (default 1), with memory sizes rounded up to 16 KB pages by `nak-pack`.

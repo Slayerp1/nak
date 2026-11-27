@@ -297,13 +297,12 @@ fn write_bar(ui: &mut Ui, app: &mut App) {
     ui.container(bar, |ui| {
         ui.element(Style::new().h(BAR_TOP_PADDING));
         let row = Style::new()
-            .row()
             .wrap()
             .center_cross()
             .expand_w()
             .gap(12)
             .min_h(BAR_ROW_HEIGHT);
-        ui.container(row, |ui| {
+        ui.row(row, |ui| {
             ui.text(Style::new().font_size(20), "Dashboard");
             ui.row(Style::new().center_cross().gap(6), |ui| {
                 let count_field = Style::new()
@@ -325,8 +324,7 @@ fn write_bar(ui: &mut Ui, app: &mut App) {
             });
             ui.toggle(LIVE_TOGGLE, "Live", app.live);
             ui.toggle(VIRTUAL_TOGGLE, "Virtual", app.is_virtual);
-            let counter = Style::new();
-            ui.text(counter, ("clicks: ", app.clicks));
+            ui.label(("clicks: ", app.clicks));
         });
         ui.element(Style::new().h(BAR_BOTTOM_PADDING));
     });
@@ -413,11 +411,8 @@ fn write_virtual_grid(ui: &mut Ui, app: &App) {
     ui.container(board.id(BOARD), |ui| {
         for row in first..end {
             let cards = row * cols..((row + 1) * cols).min(app.card_count);
-            let style = Style::new()
-                .row()
-                .gap(BOARD_GAP)
-                .id(item_id(ROW_ID_NAME, row));
-            ui.container(style, |ui| {
+            let style = Style::new().gap(BOARD_GAP).id(item_id(ROW_ID_NAME, row));
+            ui.row(style, |ui| {
                 for index in cards {
                     write_card(ui, index, app.step, false);
                 }
@@ -469,8 +464,8 @@ fn write_virtual_masonry(ui: &mut Ui, app: &App, board: Option<&WatchEntry>, fir
     };
     let list = Style::new().virtual_list(above_h, below_h);
     ui.container(list.id(BOARD), |ui| {
-        let lanes = Style::new().row().expand_w().gap(BOARD_GAP);
-        ui.container(lanes, |ui| {
+        let lanes = Style::new().expand_w().gap(BOARD_GAP);
+        ui.row(lanes, |ui| {
             for (lane, &first_top) in first_tops[..lane_count].iter().enumerate() {
                 ui.container(Style::new().expand_w(), |ui| {
                     if first_top != u32::MAX && first_top > above_h {

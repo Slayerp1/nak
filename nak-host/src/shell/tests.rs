@@ -7996,17 +7996,14 @@ fn a_tooltip_of_the_showcase_shows_after_its_delay_switches_at_once_and_hides_on
     shell.devtools.timings.guest_fuel.instructions = 0;
     assert!(shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY));
     buffers.draw(&mut shell);
-    let help_tip = "A tooltip shows a while after the pointer comes, with no frame of the guest";
+    let help_tip = "Appears after a brief hover delay with zero guest renders";
     assert_eq!(find_shown_view_tip(&shell).as_deref(), Some(help_tip));
     let view = shell.get_view(0);
     let select = view
         .get_solver()
         .get_node_rect(find_view_element(view, SHOWCASE_VIEW_SELECT));
     move_pointer(&mut shell, &mut buffers, select.x + 5, select.y + 5);
-    assert_eq!(
-        find_shown_view_tip(&shell).as_deref(),
-        Some("The layout of the list")
-    );
+    assert_eq!(find_shown_view_tip(&shell).as_deref(), Some("List layout"));
     assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
     let still = winit::event::MouseScrollDelta::LineDelta(0.0, 0.0);
     assert!(shell.scroll(still, Instant::now()));

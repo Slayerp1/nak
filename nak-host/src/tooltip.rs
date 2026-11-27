@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::layout::TipTrigger;
 
-pub const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+pub const TOOLTIP_DELAY: Duration = Duration::from_millis(300);
 pub const TOOLTIP_RESHOW: Duration = Duration::from_millis(100);
 
 /// The tooltip state of one solver, the trigger under the pointer or the focus, the tooltip shown, and the times that show

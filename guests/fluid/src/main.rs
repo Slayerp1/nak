@@ -139,6 +139,9 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
 
     // === Step 1. Read frame input and update app state ===
     apply_clicks(app, frame.clicked_id());
+    if frame.dismissed(DRAWER_BACKDROP) {
+        app.drawer_open = false;
+    }
     apply_drag(frame, app);
 
     // === Step 2. Emit the UI tree ===
@@ -276,25 +279,28 @@ fn write_handle_size(app: &mut App, handle: u64, width: i32, height: i32) {
 fn write_mode_bar(ui: &mut Ui, app: &App) {
     let theme = ui.theme;
     let bar = Style::new()
-        .row()
+        .row_or_col()
         .expand_w()
-        .h(48)
-        .pad_xy(16, 0)
+        .min_h(48)
+        .pad_xy(16, 6)
+        .space_between()
         .center_cross()
         .gap(10)
         .bg(theme.card)
         .border_bottom(theme.border, 1);
     ui.container(bar, |ui| {
-        let tabs = ui.style_choice_group().row();
-        ui.container(tabs, |ui| {
-            ui.choice(CHOOSE_TWO_WAYS, "Two ways", app.tab == TAB_TWO_WAYS);
-            ui.choice(CHOOSE_PLAYGROUND, "Playground", app.tab == TAB_PLAYGROUND);
+        ui.row(Style::new().center_cross().gap(10), |ui| {
+            let tabs = ui.style_choice_group();
+            ui.row(tabs, |ui| {
+                ui.choice(CHOOSE_TWO_WAYS, "Two ways", app.tab == TAB_TWO_WAYS);
+                ui.choice(CHOOSE_PLAYGROUND, "Playground", app.tab == TAB_PLAYGROUND);
+            });
+            let badge = ui.style_badge(Tone::Success).optional();
+            ui.text(badge, "0 guest cycles on window resize");
         });
-        ui.badge("0 guest cycles on window resize", Tone::Success);
-        ui.spacer();
         if app.tab == TAB_TWO_WAYS {
-            let modes = ui.style_choice_group().row();
-            ui.container(modes, |ui| {
+            let modes = ui.style_choice_group();
+            ui.row(modes, |ui| {
                 ui.choice(CHOOSE_CQ, "cq-lerp", app.use_cq);
                 ui.choice(CHOOSE_FIXED, "fixed", !app.use_cq);
             });
@@ -329,12 +335,11 @@ fn write_sidebar(ui: &mut Ui, app: &App) {
     };
     ui.container(side, |ui| {
         let heading_row = Style::new()
-            .row()
             .expand_w()
             .space_between()
             .center_cross()
             .gap(4);
-        ui.container(heading_row, |ui| {
+        ui.row(heading_row, |ui| {
             let heading = ui.style_text_muted().bold().cq_font_size(14, 18);
             ui.text(heading, "LIBRARY");
             let width_tag = Style::new().mono().font_size(14).text_color(theme.text);
@@ -382,7 +387,6 @@ fn write_main_column(ui: &mut Ui, app: &App) {
     };
     ui.container(col, |ui| {
         let header = Style::new()
-            .row()
             .wrap()
             .expand_w()
             .space_between()
@@ -391,11 +395,11 @@ fn write_main_column(ui: &mut Ui, app: &App) {
             .border_bottom(theme.border, 1)
             .cq_pad_xy([10, 26], [8, 14])
             .cq_gap(8, 18);
-        ui.container(header, |ui| {
+        ui.row(header, |ui| {
             let mark = Style::new().bold().cq_font_size(14, 22);
             ui.text(mark, "APERTURE");
-            let nav = Style::new().row().center_cross().cq_gap(8, 20);
-            ui.container(nav, |ui| {
+            let nav = Style::new().center_cross().cq_gap(8, 20);
+            ui.row(nav, |ui| {
                 for label in BAR_LINKS {
                     let link = ui.style_text_muted().cq_font_size(14, 18);
                     ui.text(link, label);
@@ -419,8 +423,8 @@ fn write_main_column(ui: &mut Ui, app: &App) {
                 .cq_font_size(14, 17);
             ui.text(lede, HERO_LEDE);
 
-            let tri = Style::new().row().wrap().expand_w().cq_gap(12, 20);
-            ui.container(tri, |ui| {
+            let tri = Style::new().wrap().expand_w().cq_gap(12, 20);
+            ui.row(tri, |ui| {
                 for slot_w in SLOT_WIDTHS {
                     write_card_slot(ui, slot_w, app.use_cq);
                 }
@@ -488,13 +492,12 @@ fn write_card(ui: &mut Ui) {
             .cq_gap(4, 10);
         ui.container(body, |ui| {
             let head = Style::new()
-                .row()
                 .wrap()
                 .expand_w()
                 .space_between()
                 .center_cross()
                 .gap(6);
-            ui.container(head, |ui| {
+            ui.row(head, |ui| {
                 let heading = Style::new().bold().cq_font_size(14, 24);
                 ui.text(heading, "Northern Light");
                 // Bound to the named PAGE track so it stays uniform across all three slot widths
@@ -512,13 +515,12 @@ fn write_card(ui: &mut Ui) {
                 ui.text(page_badge, "PAGE");
             });
             let meta = Style::new()
-                .row()
                 .wrap()
                 .expand_w()
                 .space_between()
                 .center_cross()
                 .gap(6);
-            ui.container(meta, |ui| {
+            ui.row(meta, |ui| {
                 let label = ui.style_text_muted().cq_font_size(14, 18);
                 ui.text(label, "Iceland");
                 ui.text(label, "34 frames");
@@ -530,7 +532,8 @@ fn write_card(ui: &mut Ui) {
 fn write_drawer(ui: &mut Ui) {
     let theme = ui.theme;
     let backdrop = Style::new()
-        .overlay()
+        .top_layer()
+        .layer_inside()
         .expand_w()
         .expand_h()
         .no_select()
@@ -551,12 +554,11 @@ fn write_drawer(ui: &mut Ui) {
     ui.container(backdrop, |ui| {
         ui.container(panel, |ui| {
             let head = Style::new()
-                .row()
                 .expand_w()
                 .space_between()
                 .center_cross()
                 .gap(8);
-            ui.container(head, |ui| {
+            ui.row(head, |ui| {
                 let title = Style::new().bold().cq_of(PAGE).cq_font_size(16, 22);
                 ui.text(title, "Northern Light");
                 ui.button(CLOSE_DRAWER, "Close", Variant::Secondary);
@@ -617,13 +619,8 @@ fn write_squash_section(ui: &mut Ui, app: &App) {
         PLAY_CEIL,
         0,
         |ui| {
-            let items = Style::new()
-                .row()
-                .wrap()
-                .expand_w()
-                .center_cross()
-                .cq_gap(12, 24);
-            ui.container(items, |ui| {
+            let items = Style::new().wrap().expand_w().center_cross().cq_gap(12, 24);
+            ui.row(items, |ui| {
                 let squash = Style::new()
                     .center_main()
                     .center_cross()
@@ -857,12 +854,11 @@ fn write_draggable_frame(
             .cq_name(track_name);
         ui.container(box_style, |ui| {
             let meta = Style::new()
-                .row()
                 .expand_w()
                 .space_between()
                 .center_cross()
                 .gap(8);
-            ui.container(meta, |ui| {
+            ui.row(meta, |ui| {
                 let tag = Style::new().mono().font_size(14).text_color(theme.text);
                 ui.text(tag, ("track ", floor, "..", ceil));
                 let live = Style::new()

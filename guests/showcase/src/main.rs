@@ -14,7 +14,7 @@ const SECTION_LABELS: [&str; 9] = [
     "All",
     "Controls",
     "Telemetry",
-    "Masonry",
+    "Layout",
     "Canvas",
     "Gallery",
     "Text",
@@ -27,7 +27,7 @@ const SECTION_PAD: u16 = 16;
 const ALL: u32 = 0;
 const CONTROLS: u32 = 1;
 const TELEMETRY: u32 = 2;
-const MASONRY: u32 = 3;
+const LAYOUT: u32 = 3;
 const CANVAS_SECTION: u32 = 4;
 const GALLERY: u32 = 5;
 const TEXT_SECTION: u32 = 6;
@@ -169,11 +169,11 @@ const MASONRY_LINES: [&str; 5] = [
     "Heights come from the text.",
 ];
 const GRID_LINES: [&str; 5] = [
-    "Every card takes the width of a column.",
+    "Every card shares the same column width.",
     "A short last line keeps that width.",
-    "The cards of a line share its height.",
-    "A resize reflows the lines.",
-    "Heights come from the text.",
+    "Cards on the same line match in height.",
+    "Resizing reflows the columns.",
+    "Heights follow the text.",
 ];
 const PICTURE_WIDTH: u16 = 32;
 const PICTURE_HEIGHT: u16 = 20;
@@ -459,9 +459,9 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
                     write_fluid(ui);
                 });
             }
-            if is_shown(section, MASONRY) {
-                write_section(ui, MASONRY, |ui| {
-                    write_masonry(ui);
+            if is_shown(section, LAYOUT) {
+                write_section(ui, LAYOUT, |ui| {
+                    write_layout(ui);
                 });
             }
             if is_shown(section, CANVAS_SECTION) {
@@ -738,13 +738,13 @@ fn write_popups(ui: &mut Ui, app: &App) {
     ui.row(Style::new().center_cross().gap(8), |ui| {
         let choice = app.view_choice as usize;
         ui.select(VIEW_SELECT, &VIEW_LABELS, choice, app.view_select_open);
-        ui.tooltip("The layout of the list");
+        ui.tooltip("List layout");
         ui.button(ACTIONS, "Actions", Variant::Secondary);
         if app.actions_open {
             ui.dropdown(ACTIONS_MENU, write_action_items);
         }
         ui.icon_button(HELP, icon::WARNING, Variant::Ghost);
-        ui.tooltip("A tooltip shows a while after the pointer comes, with no frame of the guest");
+        ui.tooltip("Appears after a brief hover delay with zero guest renders");
     });
     let area = ui
         .style_panel()
@@ -771,8 +771,8 @@ fn write_action_items(ui: &mut Ui) {
 
 fn write_button_states(ui: &mut Ui, app: &App) {
     let state = BUTTON_STATES[app.button_state as usize].state;
-    let group = ui.style_choice_group().row();
-    ui.container(group, |ui| {
+    let group = ui.style_choice_group();
+    ui.row(group, |ui| {
         for (index, choice) in BUTTON_STATES.iter().enumerate() {
             let index = index as u32;
             let id = item_id(STATE_ID_NAME, index);
@@ -825,7 +825,7 @@ fn write_cut_texts(ui: &mut Ui) {
     let note = ui
         .style_text_muted()
         .wrap()
-        .ellipsis()
+        .tooltip_when_cut()
         .max_h(TWO_LINES_HEIGHT);
     ui.text(
         note,
@@ -908,7 +908,9 @@ fn advance_permille(app: &mut App, tick: u32) {
     app.permille = (app.permille + step) % (PERMILLE_MAX + 1);
 }
 
-fn write_masonry(ui: &mut Ui) {
+fn write_layout(ui: &mut Ui) {
+    let title = Style::new().bold();
+    ui.text(title, "Masonry");
     ui.container(Style::new().masonry().expand_w().gap(12), |ui| {
         for card in &CARDS {
             let panel = ui.style_panel().pad(12).gap(8);
@@ -917,6 +919,7 @@ fn write_masonry(ui: &mut Ui) {
             });
         }
     });
+    ui.text(title, "Equal columns");
     ui.container(Style::new().wrap_columns().expand_w().gap(12), |ui| {
         for card in &CARDS[..GRID_CARDS] {
             let panel = ui.style_panel().pad(12).gap(8);
@@ -925,10 +928,45 @@ fn write_masonry(ui: &mut Ui) {
             });
         }
     });
+    write_adaptive_toolbar(ui);
+    write_grow_weights(ui);
+}
+
+fn write_adaptive_toolbar(ui: &mut Ui) {
+    let bar = ui.style_panel().expand_w().center_cross().pad(8).gap(8);
+    ui.row(bar, |ui| {
+        ui.text(Style::new().bold().ellipsis(), "Adaptive toolbar");
+        ui.spacer();
+        for (index, &(icon, label)) in TOOLBAR_ACTIONS.iter().enumerate() {
+            let id = item_id(TOOLBAR_ID_NAME, index as u32);
+            let button = ui.style_button(id, Variant::Ghost).gap(6);
+            ui.row(button, |ui| {
+                ui.text(Style::new().font_size(ICON_FONT_SIZE), icon_text(icon));
+                ui.text(Style::new().optional(), label);
+            });
+        }
+    });
+}
+
+fn write_grow_weights(ui: &mut Ui) {
+    let theme = ui.theme;
+    let bar = ui.style_panel().expand_w().center_cross().pad(8).gap(8);
+    ui.row(bar, |ui| {
+        ui.text(Style::new().bold().w(GROW_LABEL_W), "Grow weights");
+        let part = Style::new()
+            .h(GROW_PART_H)
+            .center_main()
+            .center_cross()
+            .radius(4)
+            .bg(theme.surface_hover);
+        for (weight, label) in GROW_PARTS {
+            ui.container(part.grow_w(weight), |ui| ui.label(label));
+        }
+    });
 }
 
 fn write_card(ui: &mut Ui, card: &Card, lines: &[&str]) {
-    ui.text(Style::new(), card.title);
+    ui.label(card.title);
     let line = ui.style_text_muted();
     for text in &lines[..card.line_count] {
         ui.text(line.wrap().expand_w(), *text);
@@ -939,7 +977,7 @@ fn write_text(ui: &mut Ui) {
     let panel = ui.style_panel().pad(12).gap(12);
     ui.container(panel, |ui| {
         let text = Style::new();
-        ui.text(text, "Text");
+        ui.label("Text");
         ui.row(Style::new().wrap().baseline_cross().gap(16), |ui| {
             for px in TEXT_SIZES {
                 ui.text(text.font_size(px as u16), (px, " px"));
@@ -991,8 +1029,7 @@ fn write_sample(ui: &mut Ui, app: &App) {
 fn write_picture(ui: &mut Ui) {
     let panel = ui.style_panel().pad(12).gap(8);
     ui.container(panel, |ui| {
-        let title = Style::new();
-        ui.text(title, "Picture");
+        ui.label("Picture");
         let picture = Style::new()
             .id(PICTURE)
             .w(PICTURE_WIDTH * PICTURE_SCALE)
@@ -1089,15 +1126,11 @@ fn write_gallery(ui: &mut Ui, app: &App) {
             .radius(PHOTO_RADIUS)
             .id(VIEWER);
         ui.image_bytes(viewer.fit_contain(), selected.bytes);
-        let controls = Style::new().row().expand_w().center_main().center_cross();
-        ui.container(controls.gap(12), |ui| {
+        let controls = Style::new().expand_w().center_main().center_cross();
+        ui.row(controls.gap(12), |ui| {
             ui.button(PHOTO_PREVIOUS, "Previous", Variant::Secondary);
-            let label = Style::new()
-                .row()
-                .w(PHOTO_LABEL_WIDTH)
-                .center_main()
-                .gap(12);
-            ui.container(label.center_cross(), |ui| {
+            let label = Style::new().w(PHOTO_LABEL_WIDTH).center_main().gap(12);
+            ui.row(label.center_cross(), |ui| {
                 ui.text(Style::new().bold(), (app.photo + 1, " / ", PHOTO_COUNT));
                 ui.label(selected.format);
             });
@@ -1145,10 +1178,9 @@ fn write_canvas(frame: &Frame, ui: &mut Ui, app: &mut App) {
     let [w, h] = size;
     let panel = ui.style_panel().expand_w().pad(12).gap(8);
     ui.container(panel, |ui| {
-        let text = Style::new();
-        ui.text(text, "Canvas");
-        ui.text(text, ("View ", view_w, " x ", view_h));
-        ui.text(text, (w, " x ", h, " device pixels"));
+        ui.label("Canvas");
+        ui.label(("View ", view_w, " x ", view_h));
+        ui.label((w, " x ", h, " device pixels"));
         let canvas = Style::new()
             .id(CANVAS)
             .watch_size_and_visibility()
@@ -1235,8 +1267,8 @@ fn write_fluid(ui: &mut Ui) {
             .cq_gap(gap_floor, gap)
             .cq_radius(radius_floor, radius);
         ui.container(card, |ui| {
-            let heading = Style::new().row().center_cross();
-            ui.container(heading.cq_gap(gap_floor, gap), |ui| {
+            let heading = Style::new().center_cross();
+            ui.row(heading.cq_gap(gap_floor, gap), |ui| {
                 let [circle_floor, circle] = FLUID_CIRCLE_PX;
                 let fluid = Style::new().bg(theme.primary);
                 let fluid = fluid.cq_w(circle_floor, circle).cq_h(circle_floor, circle);
@@ -1263,41 +1295,6 @@ fn write_fluid(ui: &mut Ui) {
                 ui.text(line.font_size(FLUID_FIXED_NOTE_PX), FLUID_FIXED_NOTE);
             });
         });
-        write_adaptive_toolbar(ui);
-        write_grow_weights(ui);
-    });
-}
-
-fn write_adaptive_toolbar(ui: &mut Ui) {
-    let bar = ui.style_panel().expand_w().center_cross().pad(8).gap(8);
-    ui.row(bar, |ui| {
-        ui.text(Style::new().bold().ellipsis(), "Adaptive toolbar");
-        ui.spacer();
-        for (index, &(icon, label)) in TOOLBAR_ACTIONS.iter().enumerate() {
-            let id = item_id(TOOLBAR_ID_NAME, index as u32);
-            let button = ui.style_button(id, Variant::Ghost).row().gap(6);
-            ui.container(button, |ui| {
-                ui.text(Style::new().font_size(ICON_FONT_SIZE), icon_text(icon));
-                ui.text(Style::new().optional(), label);
-            });
-        }
-    });
-}
-
-fn write_grow_weights(ui: &mut Ui) {
-    let theme = ui.theme;
-    let bar = ui.style_panel().expand_w().center_cross().pad(8).gap(8);
-    ui.row(bar, |ui| {
-        ui.text(Style::new().bold().w(GROW_LABEL_W), "Grow weights");
-        let part = Style::new()
-            .h(GROW_PART_H)
-            .center_main()
-            .center_cross()
-            .radius(4)
-            .bg(theme.surface_hover);
-        for (weight, label) in GROW_PARTS {
-            ui.container(part.grow_w(weight), |ui| ui.text(Style::new(), label));
-        }
     });
 }
 
@@ -1410,9 +1407,9 @@ fn write_sideways_scrolls(ui: &mut Ui, title: Style, row: Style) {
         ui.text(code, "scroll_x(), rows of fixed cells");
         let table = frame.expand_w().expand_h().scroll_x();
         ui.container(table.id(WIDE_TABLE), |ui| {
-            let header = Style::new().row().bg(theme.surface).sticky_y();
+            let header = Style::new().bg(theme.surface).sticky_y();
             let region_cell = cell.bg(theme.surface).sticky_x();
-            ui.container(header.id(TABLE_HEADER), |ui| {
+            ui.row(header.id(TABLE_HEADER), |ui| {
                 ui.text(region_cell.bold(), "Region");
                 for month in MONTHS {
                     ui.text(cell.bold(), month);
@@ -1433,8 +1430,8 @@ fn write_sideways_scrolls(ui: &mut Ui, title: Style, row: Style) {
     ui.container(card.w(CAROUSEL_CARD_W), |ui| {
         ui.text(title, "A row of cards");
         ui.text(code, "row().scroll_x(), cards of w(140)");
-        let strip = frame.row().expand_w().expand_h().pad(8).gap(8).scroll_x();
-        ui.container(strip.id(CAROUSEL), |ui| {
+        let strip = frame.expand_w().expand_h().pad(8).gap(8).scroll_x();
+        ui.row(strip.id(CAROUSEL), |ui| {
             let item = Style::new().w(CAROUSEL_ITEM_W).expand_h().pad(8).radius(6);
             let item = item.bg(theme.surface).border(theme.primary, 1);
             for number in 1..=CAROUSEL_ITEMS {

@@ -118,7 +118,6 @@ fn apply_click(app: &mut App, clicked_id: u64) {
 fn write_bar(ui: &mut Ui, app: &App, has_sidebar: bool, has_inline_nav: bool) {
     let theme = ui.theme;
     let bar = Style::new()
-        .row()
         .center_cross()
         .expand_w()
         .h(BAR_H)
@@ -127,7 +126,7 @@ fn write_bar(ui: &mut Ui, app: &App, has_sidebar: bool, has_inline_nav: bool) {
         .sticky_y()
         .bg(theme.surface)
         .border_bottom(theme.border, 1);
-    ui.container(bar, |ui| {
+    ui.row(bar, |ui| {
         ui.text(Style::new().bold().font_size(20), "Field Notes");
         if has_inline_nav {
             let group = ui.style_choice_group().row();
@@ -161,8 +160,8 @@ fn write_frame_strip(
     };
     let strip = Style::new().expand_w().pad_xy(16, 8).gap(4);
     ui.container(strip, |ui| {
-        let line = Style::new().row().wrap().center_cross().gap(12);
-        ui.container(line, |ui| {
+        let line = Style::new().wrap().center_cross().gap(12);
+        ui.row(line, |ui| {
             ui.badge(band, Tone::Info);
             let [w_range, h_range] = ui.valid_ranges();
             write_range(ui, "valid for w ", w_range);
@@ -182,11 +181,10 @@ fn write_frame_strip(
 }
 
 fn write_range(ui: &mut Ui, label: &str, [min, end]: [u16; 2]) {
-    let text = Style::new();
     match (min, end) {
-        (0, 0) => ui.text(text, (label, "any")),
-        (min, 0) => ui.text(text, (label, min, "..")),
-        (min, end) => ui.text(text, (label, min, "..", end)),
+        (0, 0) => ui.label((label, "any")),
+        (min, 0) => ui.label((label, min, "..")),
+        (min, end) => ui.label((label, min, "..", end)),
     };
 }
 
@@ -248,8 +246,8 @@ fn write_notes_column(ui: &mut Ui, app: &mut App) {
         ui.text_input(field, &mut app.filter, "Filter the notes");
         ui.button(CLEAR, "Clear", Variant::Secondary);
     });
-    // Level 1. The cards wrap onto as many lines as the width needs, each at least CARD_MIN_W wide.
-    let cards = Style::new().row().wrap().expand_w().cq_gap(8, 16);
+    // Level 1. Cards wrap into equal-width columns (at least CARD_MIN_W each), keeping column width on a short last line.
+    let cards = Style::new().wrap_columns().expand_w().cq_gap(8, 16);
     ui.container(cards, |ui| {
         for note in NOTES.iter().filter(|note| is_shown(app, note)) {
             write_card(ui, note);

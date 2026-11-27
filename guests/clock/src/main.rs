@@ -41,7 +41,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
         return;
     }
     let theme = ui.theme;
-    let root = Style::new().col().pad(24).gap(16).bg(theme.bg);
+    let root = Style::new().pad(24).gap(16).bg(theme.bg);
     ui.container(root, |ui| {
         ui.text(Style::new().font_size(48), time);
         let line = Style::new();

@@ -52,11 +52,10 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     }
 
     // === Step 2. Emit the UI tree ===
-    let theme = ui.theme;
-    let root = Style::new().col().scroll_y().pad(24).gap(16).bg(theme.bg);
+    let root = ui.style_page().pad(24).gap(16);
     ui.container(root, |ui| {
         ui.text(Style::new().font_size(24), "Sign up");
-        let panel = ui.style_panel().col().w(FORM_WIDTH).pad(24).gap(16);
+        let panel = ui.style_panel().w(FORM_WIDTH).pad(24).gap(16);
         ui.container(panel, |ui| {
             write_fields(ui, app);
             write_choices(ui, app);
@@ -123,7 +122,7 @@ fn write_choices(ui: &mut Ui, app: &App) {
 }
 
 fn write_summary(ui: &mut Ui, app: &App) {
-    let rows = Style::new().col().w(FORM_WIDTH).gap(8);
+    let rows = Style::new().w(FORM_WIDTH).gap(8);
     ui.container(rows, |ui| {
         ui.banner(Tone::Success, "Thanks, the form was sent.", |_| {});
         write_summary_row(ui, "Name", &app.sent_name);
@@ -133,9 +132,8 @@ fn write_summary(ui: &mut Ui, app: &App) {
 }
 
 fn write_summary_row(ui: &mut Ui, label: &str, value: impl TextSource) {
-    let theme = ui.theme;
-    ui.container(Style::new().row().expand_w().gap(8), |ui| {
-        let key_style = Style::new().w(120).text_color(theme.text_muted);
+    ui.row(Style::new().expand_w().gap(8), |ui| {
+        let key_style = ui.style_text_muted().w(120);
         ui.text(key_style, label);
         let value_style = Style::new().wrap().expand_w();
         ui.text(value_style, value);

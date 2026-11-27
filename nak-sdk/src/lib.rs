@@ -47,9 +47,9 @@ pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE,
     CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint,
     SLIDER_HEIGHT, SLIDER_THUMB_SIZE, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInputBuffer,
-    TextSource, Theme, Tone, Variant, blend_opaque, child_id, hex, icon_text, id, item_id,
-    item_index, oklch, oklcha, premultiply, rgb, rgba, slider_permille_from_key,
-    slider_permille_from_pointer, to_pixel, with_alpha,
+    TextSource, Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque, child_id, hex,
+    icon_text, id, item_id, item_index, oklch, oklcha, premultiply, rgb, rgba,
+    slider_permille_from_key, slider_permille_from_pointer, to_pixel, with_alpha,
 };
 
 #[doc(hidden)]
@@ -69,6 +69,7 @@ const _: () = assert!(
         && offset_of!(UiElement, border_width) == 54
         && offset_of!(UiElement, shadow_blur) == 55
 );
+const PRIMARY_BUTTON: u8 = 1;
 const FNV128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
@@ -535,10 +536,9 @@ impl<const N: usize> TextInputBuffer for TextBuffer<N> {
     }
 }
 
-impl<const N: usize> TextSource for &TextBuffer<N> {
-    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
-        let text = self.as_str();
-        text.is_empty() || sink.write_text(element, text)
+impl<const N: usize> AsRef<str> for TextBuffer<N> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }
 
@@ -577,6 +577,28 @@ impl Frame {
     #[inline]
     pub fn focused_id(&self) -> u64 {
         self.0.focused_id
+    }
+
+    /// The id of the element the primary button holds pressed when the Host built this frame, or 0. It is already 0 in the
+    /// frame whose `events` carry the release.
+    #[inline]
+    pub fn pressed_id(&self) -> u64 {
+        self.0.pressed_id
+    }
+
+    /// Moves the `permille` of the `Ui::slider` `id` with the events of this frame, and returns whether it changed. A press
+    /// of the primary button on the slider starts a drag, which moves the value with the pointer until the release of that
+    /// button, and the keys move it while the slider has the focus. `dragged_id` lives in the `App`, starts at 0, and is
+    /// one for all the sliders of a page. An `id` of 0 or `DISABLED_ID` returns false.
+    pub fn update_slider(&self, id: u64, permille: &mut u16, dragged_id: &mut u64) -> bool {
+        let input = SliderInput {
+            events: self.events(),
+            watch: self.find_watch(id),
+            clicked_id: self.clicked_id(),
+            focused_id: self.focused_id(),
+            pressed_id: self.pressed_id(),
+        };
+        move_slider(&input, id, permille, dragged_id)
     }
 
     /// The id of the text input where Enter was pressed, or Ctrl+Enter in a text area, since the previous `render()`, or 0.
@@ -943,6 +965,70 @@ unsafe fn read_input_slice<'a, T>(offset: u32, count: u32) -> &'a [T] {
     unsafe { core::slice::from_raw_parts(locate(offset).cast::<T>(), count as usize) }
 }
 
+#[rustfmt::skip]
+struct SliderInput<'a> {
+    events     : &'a [InputEvent],
+    watch      : Option<&'a WatchEntry>,
+    clicked_id : u64,
+    focused_id : u64,
+    pressed_id : u64,
+}
+
+fn move_slider(input: &SliderInput<'_>, id: u64, permille: &mut u16, dragged_id: &mut u64) -> bool {
+    if id == 0 || id == DISABLED_ID {
+        return false;
+    }
+    let before = *permille;
+    // The frame of a release holds the last moves of the drag while `pressed_id` is already 0, so only another frame
+    // ends a drag that the events of its slider no longer reach, such as a slider hidden during its drag
+    if *dragged_id != 0 && input.pressed_id != *dragged_id {
+        let has_release = input
+            .events
+            .iter()
+            .filter_map(InputEvent::pointer)
+            .any(|pointer| {
+                pointer.action == POINTER_ACTION_CANCEL
+                    || (pointer.action == POINTER_ACTION_UP && pointer.button == PRIMARY_BUTTON)
+            });
+        if !has_release {
+            *dragged_id = 0;
+        }
+    }
+    for event in input.events {
+        if let Some(pointer) = event.pointer() {
+            let is_held = (pointer.buttons & POINTER_BUTTON_PRIMARY) != 0;
+            let is_primary_press =
+                pointer.action == POINTER_ACTION_DOWN && pointer.button == PRIMARY_BUTTON;
+            let ends = match pointer.action {
+                POINTER_ACTION_CANCEL => true,
+                POINTER_ACTION_MOVE => !is_held,
+                POINTER_ACTION_UP => pointer.button == PRIMARY_BUTTON || !is_held,
+                _ => false,
+            };
+            if is_primary_press && input.clicked_id == id {
+                *dragged_id = id;
+            } else if (is_primary_press || ends) && *dragged_id == id {
+                *dragged_id = 0;
+            }
+            let moves = is_primary_press || (pointer.action == POINTER_ACTION_MOVE && is_held);
+            if moves
+                && *dragged_id == id
+                && let Some(watch) = input.watch
+            {
+                let x = pointer.x_subpx.div_euclid(SUBPX_PER_UNIT);
+                *permille = slider_permille_from_pointer(x, watch);
+            }
+        } else if event.kind == EVENT_KEY_DOWN
+            && input.focused_id == id
+            && let Some(key) = event.key()
+            && let Some(moved) = slider_permille_from_key(*permille, &key)
+        {
+            *permille = moved;
+        }
+    }
+    *permille != before
+}
+
 fn locate(addr: u32) -> *mut u8 {
     ptr::with_exposed_provenance_mut(addr as usize)
 }
@@ -1069,5 +1155,72 @@ mod tests {
             ..FrameContext::default()
         });
         assert_eq!(frame.read_input_text(0x3000, 4), "");
+    }
+    // Catches a slider that loses the last move of its release frame when another slider runs first, a slider hidden
+    // during its drag that keeps the drag, a press elsewhere inside one frame that leaves a stale drag moving, and an id
+    // of 0 that moves on every pointer event
+    #[test]
+    fn a_slider_keeps_its_drag_to_its_release_and_drops_a_drag_it_no_longer_sees() {
+        const A: u64 = 1;
+        const B: u64 = 2;
+        const OTHER: u64 = 3;
+        let watch = WatchEntry {
+            w: 1000,
+            ..WatchEntry::default()
+        };
+        let pointer = |action: u8, button: u8, buttons: u8, x: i32| InputEvent {
+            kind: EVENT_POINTER,
+            modifiers: 0,
+            payload: bytemuck::cast(PointerEvent {
+                x_subpx: x * SUBPX_PER_UNIT,
+                action,
+                button,
+                buttons,
+                ..PointerEvent::default()
+            }),
+        };
+        let held = POINTER_BUTTON_PRIMARY;
+        let input = |events, clicked_id| SliderInput {
+            events,
+            watch: Some(&watch),
+            clicked_id,
+            focused_id: 0,
+            pressed_id: 0,
+        };
+
+        let release = [
+            pointer(POINTER_ACTION_MOVE, 0, held, 750),
+            pointer(POINTER_ACTION_UP, PRIMARY_BUTTON, 0, 750),
+        ];
+        let [mut a, mut b]: [u16; 2] = [500, 100];
+        let mut dragged = A;
+        move_slider(&input(&release, 0), B, &mut b, &mut dragged);
+        move_slider(&input(&release, 0), A, &mut a, &mut dragged);
+        assert_eq!([a, b], [750, 100]);
+        assert_eq!(dragged, 0);
+
+        let press_on_nothing = [
+            pointer(POINTER_ACTION_DOWN, PRIMARY_BUTTON, held, 200),
+            pointer(POINTER_ACTION_MOVE, 0, held, 300),
+        ];
+        let mut a: u16 = 500;
+        let mut dragged = A;
+        move_slider(&input(&press_on_nothing, 0), A, &mut a, &mut dragged);
+        assert_eq!((a, dragged), (500, 0));
+
+        let click_elsewhere = [
+            pointer(POINTER_ACTION_DOWN, PRIMARY_BUTTON, held, 200),
+            pointer(POINTER_ACTION_UP, PRIMARY_BUTTON, 0, 200),
+        ];
+        let mut a: u16 = 500;
+        let mut dragged = A;
+        move_slider(&input(&click_elsewhere, OTHER), A, &mut a, &mut dragged);
+        assert_eq!((a, dragged), (500, 0));
+
+        let drag = [pointer(POINTER_ACTION_MOVE, 0, held, 300)];
+        let mut a: u16 = 500;
+        let mut dragged = 0;
+        assert!(!move_slider(&input(&drag, 0), 0, &mut a, &mut dragged));
+        assert_eq!(a, 500);
     }
 }

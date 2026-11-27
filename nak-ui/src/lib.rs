@@ -35,16 +35,14 @@
 //! # Styles
 //!
 //! Every builder takes a `Style` configured via `const` methods such as
-//! `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`.
+//! `Style::new().gap(8).pad(12).bg(0x1E1E_2EFF)`.
 //! Reusable styles can live in `const` values, in helper functions that take `&Theme`, or in
-//! modifiers chained with `Style::apply`.
+//! modifiers applied on a condition with `Style::when`.
 //! Styles with hover paints, size bounds, or fluid lengths (`Style<Ext>`) can be baked once
 //! before a loop with `Ui::bake`.
 //! Sizes are integer logical pixels, which the Host draws at the scale of the display, and colors
 //! are straight-alpha `0xRRGGBBAA` (`0xFF00_0080` is half-transparent red).
-//! Containers default to column layout unless `row` is set.
-//! `Style::new()` starts with a transparent `text_color` (`0`), so text elements must set
-//! `text_color` (such as `ui.theme.text`) to be visible.
+//! A container lays its children out in a column, and `Ui::row` writes one that lays them out in a row.
 //!
 //! # Ids and input
 //!
@@ -73,6 +71,7 @@
 mod color;
 
 use core::fmt;
+use core::ops::Range;
 
 use nak_abi::{
     A11Y_BUSY, A11Y_EXPANDED, A11Y_MODAL, A11Y_PASSWORD, A11Y_SELECTED, A11Y_TOGGLED,
@@ -251,6 +250,7 @@ pub struct Ui<S> {
     capture_requested    : bool,
     hover_wake_requested : bool,
     hover_ids            : [u64; FRAME_HOVER_IDS],
+    pressed_id           : u64,
     focused_id           : u64,
     splice_field_id      : u64,
     requested_focus      : u64,
@@ -285,6 +285,7 @@ impl<S: ElementSink> Ui<S> {
             capture_requested: false,
             hover_wake_requested: false,
             hover_ids: frame.hover_ids.map(clear_disabled),
+            pressed_id: frame.pressed_id,
             focused_id: frame.focused_id,
             splice_field_id,
             requested_focus: 0,
@@ -313,6 +314,14 @@ impl<S: ElementSink> Ui<S> {
         self.current_parent = parent;
     }
 
+    /// Like `container`, with the children laid out left to right. A style with `wrap` breaks the row into lines. `row` sets
+    /// the layout mode of the style, so a `row_or_col` or a `masonry` style goes through `container`.
+    #[inline]
+    pub fn row(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self)) {
+        let style = style.into_style(self).row();
+        self.container(style, children);
+    }
+
     /// Writes an element with no text and no children, such as a box, a line or a spacer.
     #[inline]
     pub fn element(&mut self, style: impl IntoStyle) {
@@ -320,7 +329,8 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element);
     }
 
-    /// Writes an element that shows `text`, a `&str`, a `char`, a `u32`, an `i32`, a `format_args!` or a tuple of two to four parts such as `("clicks ", clicks)`.
+    /// Writes an element that shows `text`, a `&str` or a reference to any `AsRef<str>` such as a `TextBuffer`, a `char`, a
+    /// `u8`, `u16`, `u32`, `i8`, `i16` or `i32`, a `format_args!` or a tuple of two to four parts such as `("clicks ", clicks)`.
     /// In a guest a `&str` is written as its address and has to live until `render()` returns. A string literal or a `static` lives long enough. A `&str` into a local array fails the frame with `TextSliceOutOfBounds`, because the Host reads no text on the stack, and `text_copy` takes that text.
     /// A `char`, a number, a `format_args!` and every part of a tuple are copied into the Frame Arena, a `&str` from the stack included.
     /// A buffer in `.data`, `.bss` or the heap passed to two `text` calls in one frame shows its last contents in both elements, because the Host reads the bytes after `render()` returns.
@@ -333,6 +343,12 @@ impl<S: ElementSink> Ui<S> {
             self.overflow = true;
         }
         self.emit(element);
+    }
+
+    /// Writes `text` with `Style::new()`, in `theme.text` at the default size, under the rules of `text`.
+    #[inline]
+    pub fn label(&mut self, text: impl TextSource) {
+        self.text(Style::new(), text);
     }
 
     /// Like `text`, with a copy of `text` written into the Frame Arena, so `text` may live on the stack or change later in the frame. Each call copies the bytes again.
@@ -409,6 +425,8 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes the record of `style` into the ext table of the frame and returns a `Style` that names it. Called once before a loop, it gives every element of the loop its paint and its bounds with no write per element.
+    /// A style that adds nothing to the record it already names, such as a `Style::when` whose condition is false, keeps
+    /// that record and writes nothing.
     #[inline(always)]
     pub fn bake(&mut self, style: Style<Ext>) -> Style {
         let Style { element, ext } = style;
@@ -417,10 +435,13 @@ impl<S: ElementSink> Ui<S> {
             (ext.min_w | ext.max_w | ext.min_h | ext.max_h | ext.line_gap_plus_one) != 0
                 || (ext.view[0] | ext.view[1]) != 0
                 || (ext.cq_track | ext.cq_lengths[3] | ext.offset_mask) != 0
-                || (ext.cursor | ext.border_sides) != 0
+                || (ext.cursor | ext.border_sides | ext.cq_name | ext.cq_of) != 0
                 || ext.drag_capture
                 || ext.has_virtual_list
                 || (ext.image_size | ext.image_mode) != 0;
+        if !has_more_than_paints && ext.hover.is_none() && ext.active.is_none() {
+            return Style { element, ext: () };
+        }
         let ext_idx = if base_ext_idx == 0 && !has_more_than_paints {
             let hover = ext.hover.unwrap_or(Paint::NONE);
             let active = ext.active.unwrap_or(Paint::NONE);
@@ -620,7 +641,6 @@ impl<S: ElementSink> Ui<S> {
             .id(backdrop_id);
         let panel = self
             .style_panel()
-            .col()
             .overlay()
             .anchor_center()
             .w(width)
@@ -747,7 +767,7 @@ impl<S: ElementSink> Ui<S> {
             .gap(DISCLOSURE_GAP)
             .a11y(a11y_flags);
         let text_color = header.element.text_color;
-        self.container(Style::new().col().expand_w(), |ui| {
+        self.container(Style::new().expand_w(), |ui| {
             ui.container(header, |ui| {
                 let icon = Style::new()
                     .font_size(ICON_FONT_SIZE)
@@ -760,7 +780,6 @@ impl<S: ElementSink> Ui<S> {
             });
             if expanded {
                 let content = Style::new()
-                    .col()
                     .expand_w()
                     .pad_xy(DISCLOSURE_BODY_PADDING_X, DISCLOSURE_BODY_PADDING_Y)
                     .gap(DISCLOSURE_BODY_GAP);
@@ -782,7 +801,6 @@ impl<S: ElementSink> Ui<S> {
     pub fn progress_bar(&mut self, permille: u16, tone: Tone) {
         let theme = self.theme;
         let track = Style::new()
-            .col()
             .expand_w()
             .h(PROGRESS_BAR_HEIGHT)
             .radius(PROGRESS_BAR_RADIUS)
@@ -802,22 +820,18 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a `14 px` wide vertical resize handle with `ColResize` cursor, pointer drag capture and the default
-    /// two-line grip icon (`icon::RESIZE_X`). Use `style_resize_edge_x` to supply a custom icon or child widget.
-    pub fn resize_edge_x(&mut self, id: u64, is_dragging: bool) {
-        let style = self.style_resize_edge_x(id, is_dragging);
+    /// two-line grip icon (`icon::RESIZE_X`), in `theme.primary` while the primary button holds it pressed. Use
+    /// `style_resize_edge_x` to supply a custom icon or child widget.
+    pub fn resize_edge_x(&mut self, id: u64) {
+        let style = self.style_resize_edge_x(id);
         self.text(style, icon::RESIZE_X);
     }
 
     /// The `Style<Ext>` of `resize_edge_x`, a `14 px` wide vertical strip with `ColResize` cursor and drag capture.
-    pub fn style_resize_edge_x(&self, id: u64, is_dragging: bool) -> Style<Ext> {
+    pub fn style_resize_edge_x(&self, id: u64) -> Style<Ext> {
         let theme = self.theme;
-        let color = if is_dragging {
-            theme.primary
-        } else {
-            theme.text_muted
-        };
+        let color = self.pick_grip_color(id);
         Style::new()
-            .col()
             .w(14)
             .expand_h()
             .center_main()
@@ -832,20 +846,17 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a `14 px` tall horizontal resize handle with `RowResize` cursor, pointer drag capture and the default
-    /// two-line grip icon (`icon::RESIZE_Y`). Use `style_resize_edge_y` to supply a custom icon or child widget.
-    pub fn resize_edge_y(&mut self, id: u64, is_dragging: bool) {
-        let style = self.style_resize_edge_y(id, is_dragging);
+    /// two-line grip icon (`icon::RESIZE_Y`), in `theme.primary` while the primary button holds it pressed. Use
+    /// `style_resize_edge_y` to supply a custom icon or child widget.
+    pub fn resize_edge_y(&mut self, id: u64) {
+        let style = self.style_resize_edge_y(id);
         self.text(style, icon::RESIZE_Y);
     }
 
     /// The `Style<Ext>` of `resize_edge_y`, a `14 px` tall horizontal strip with `RowResize` cursor and drag capture.
-    pub fn style_resize_edge_y(&self, id: u64, is_dragging: bool) -> Style<Ext> {
+    pub fn style_resize_edge_y(&self, id: u64) -> Style<Ext> {
         let theme = self.theme;
-        let color = if is_dragging {
-            theme.primary
-        } else {
-            theme.text_muted
-        };
+        let color = self.pick_grip_color(id);
         Style::new()
             .row()
             .h(14)
@@ -862,21 +873,18 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Writes a `20x20` bottom-right overlay resize grip with `NwseResize` cursor, pointer drag capture and the default
-    /// diagonal grip icon (`icon::RESIZE_CORNER`). Use `style_resize_corner` to supply a custom icon or child widget.
-    pub fn resize_corner(&mut self, id: u64, is_dragging: bool) {
-        let style = self.style_resize_corner(id, is_dragging);
+    /// diagonal grip icon (`icon::RESIZE_CORNER`), in `theme.primary` while the primary button holds it pressed. Use
+    /// `style_resize_corner` to supply a custom icon or child widget.
+    pub fn resize_corner(&mut self, id: u64) {
+        let style = self.style_resize_corner(id);
         self.text(style, icon::RESIZE_CORNER);
     }
 
     /// The `Style<Ext>` of `resize_corner`, anchored to the bottom-right corner of its parent with `NwseResize` cursor
     /// and pointer drag capture.
-    pub fn style_resize_corner(&self, id: u64, is_dragging: bool) -> Style<Ext> {
+    pub fn style_resize_corner(&self, id: u64) -> Style<Ext> {
         let theme = self.theme;
-        let color = if is_dragging {
-            theme.primary
-        } else {
-            theme.text_muted
-        };
+        let color = self.pick_grip_color(id);
         Style::new()
             .overlay()
             .anchor_right()
@@ -951,6 +959,16 @@ impl<S: ElementSink> Ui<S> {
             .radius(PANEL_RADIUS)
             .bg(self.theme.surface)
             .border(self.theme.border, 1)
+    }
+
+    /// The root of a page, a column that scrolls vertically over `Theme::bg`.
+    pub fn style_page(&self) -> Style {
+        Style::new().scroll_y().bg(self.theme.bg)
+    }
+
+    /// A text in `Theme::text_muted`, for a label, a hint or a caption.
+    pub fn style_text_muted(&self) -> Style {
+        Style::new().text_color(self.theme.text_muted)
     }
 
     /// The `Style` of the group that holds the choices of `choice` (`ROLE_RADIO_GROUP`), a wrapping row that breaks into
@@ -1162,6 +1180,14 @@ impl<S: ElementSink> Ui<S> {
             self.sink.mark_root(self.count);
         }
         self.sink
+    }
+
+    fn pick_grip_color(&self, id: u64) -> u32 {
+        if id != 0 && self.pressed_id == id {
+            self.theme.primary
+        } else {
+            self.theme.text_muted
+        }
     }
 
     // @PERF Components write their label first and pass its offset and length (two words) to the body, because passing a
@@ -1607,7 +1633,9 @@ pub trait HostSink: ElementSink {
     fn mark_device_px_element(&mut self, index: u32);
 }
 
-/// What `Ui::text` shows. It is implemented for a reference to anything that is `AsRef<str>`, for `char`, `u32` and `i32`, for the `fmt::Arguments` of `format_args!`, and for tuples of two to four parts that are each a `&str`, a `char`, a `u32` or an `i32`.
+/// What `Ui::text` shows. It is implemented for a reference to anything that is `AsRef<str>`, for `char`, `u8`, `u16`,
+/// `u32`, `i8`, `i16` and `i32`, for the `fmt::Arguments` of `format_args!`, and for tuples of two to four parts that are
+/// each one of these, apart from `fmt::Arguments`.
 pub trait TextSource {
     /// Writes the text into `sink` for `element`, and returns false when the sink has no room.
     fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool;
@@ -1635,6 +1663,30 @@ impl TextSource for u32 {
 impl TextSource for i32 {
     fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         sink.write_text_parts(element, &[TextPart::I32(self)])
+    }
+}
+
+impl TextSource for u8 {
+    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+        sink.write_text_u32(element, self.into())
+    }
+}
+
+impl TextSource for u16 {
+    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+        sink.write_text_u32(element, self.into())
+    }
+}
+
+impl TextSource for i8 {
+    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+        sink.write_text_parts(element, &[TextPart::I32(self.into())])
+    }
+}
+
+impl TextSource for i16 {
+    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+        sink.write_text_parts(element, &[TextPart::I32(self.into())])
     }
 }
 
@@ -1680,9 +1732,9 @@ pub enum TextPart<'a> {
     I32(i32),
 }
 
-impl<'a> From<&'a str> for TextPart<'a> {
-    fn from(text: &'a str) -> Self {
-        Self::Str(text)
+impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for TextPart<'a> {
+    fn from(text: &'a T) -> Self {
+        Self::Str(text.as_ref())
     }
 }
 
@@ -1701,6 +1753,30 @@ impl From<u32> for TextPart<'_> {
 impl From<i32> for TextPart<'_> {
     fn from(value: i32) -> Self {
         Self::I32(value)
+    }
+}
+
+impl From<u8> for TextPart<'_> {
+    fn from(value: u8) -> Self {
+        Self::U32(value.into())
+    }
+}
+
+impl From<u16> for TextPart<'_> {
+    fn from(value: u16) -> Self {
+        Self::U32(value.into())
+    }
+}
+
+impl From<i8> for TextPart<'_> {
+    fn from(value: i8) -> Self {
+        Self::I32(value.into())
+    }
+}
+
+impl From<i16> for TextPart<'_> {
+    fn from(value: i16) -> Self {
+        Self::I32(value.into())
     }
 }
 
@@ -2008,6 +2084,30 @@ impl<E: Copy> Style<E> {
         self
     }
 
+    /// Sets the top padding to `px` pixels and keeps the other sides.
+    pub const fn pad_top(mut self, px: u16) -> Self {
+        self.element.padding[0] = px;
+        self
+    }
+
+    /// Sets the right padding to `px` pixels and keeps the other sides.
+    pub const fn pad_right(mut self, px: u16) -> Self {
+        self.element.padding[1] = px;
+        self
+    }
+
+    /// Sets the bottom padding to `px` pixels and keeps the other sides.
+    pub const fn pad_bottom(mut self, px: u16) -> Self {
+        self.element.padding[2] = px;
+        self
+    }
+
+    /// Sets the left padding to `px` pixels and keeps the other sides.
+    pub const fn pad_left(mut self, px: u16) -> Self {
+        self.element.padding[3] = px;
+        self
+    }
+
     /// Sets the room in pixels between two children along the main axis, and between two lines of a wrapping row or a stack and
     /// two columns of a masonry, unless `line_gap` sets the room between two lines.
     pub const fn gap(mut self, px: u16) -> Self {
@@ -2136,10 +2236,11 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Passes `self` to `f` and returns its result, letting style helpers chain from left to right.
+    /// Passes `self` to `f` when `cond` holds and returns its result, and returns `self` as it is otherwise, so a modifier
+    /// applies on a condition inside a chain. When `f` returns a `Style<Ext>` from a `Style`, both arms are a `Style<Ext>`.
     #[inline]
-    pub fn apply<R>(self, f: impl FnOnce(Self) -> R) -> R {
-        f(self)
+    pub fn when<R: From<Self>>(self, cond: bool, f: impl FnOnce(Self) -> R) -> R {
+        if cond { f(self) } else { R::from(self) }
     }
 }
 
@@ -2909,6 +3010,109 @@ impl ViewportSize<'_> {
         self.range.min = self.size;
         self.range.end = u32::from(self.size) + 1;
         self.size
+    }
+}
+
+/// A long list that a guest writes in part with `Style::virtual_list`, kept in a `const`, and read by `VirtualRows::update`.
+#[derive(Copy, Clone)]
+pub struct VirtualList {
+    /// The rows of the list.
+    pub total: u32,
+    /// The estimated height of a row and the gap after it, in logical pixels. A height of 0 counts as 1.
+    pub row_h: u32,
+    /// The height in logical pixels that `VirtualRows::update` fills with rows before the first `WatchEntry` of the list.
+    pub view_h: u32,
+    /// The name the rows take their `item_id` from, so the `anchor_id` of the entry finds its row.
+    pub row_id_name: &'static str,
+}
+
+impl VirtualList {
+    /// The id of row `index`, `item_id(row_id_name, index)`.
+    #[inline]
+    pub const fn row_id(&self, index: u32) -> u64 {
+        item_id(self.row_id_name, index)
+    }
+
+    /// The row whose id is `id`, or `None` when `id` does not name a row of the list.
+    #[inline]
+    pub const fn row_index(&self, id: u64) -> Option<u32> {
+        match item_index(id, self.row_id_name) {
+            Some(index) if index < self.total => Some(index),
+            _ => None,
+        }
+    }
+}
+
+/// The rows `first..end` of a `VirtualList` that a frame writes, and the estimated heights `above_h` and `below_h` of the
+/// rows it leaves out, which `Style::virtual_list` takes. It lives in the `App` and starts as `VirtualRows::new()`.
+#[derive(Copy, Clone, Default)]
+pub struct VirtualRows {
+    /// The first row the frame writes.
+    pub first: u32,
+    /// The row after the last row the frame writes.
+    pub end: u32,
+    /// The estimated height of the rows above `first`.
+    pub above_h: u32,
+    /// The estimated height of the rows from `end` on.
+    pub below_h: u32,
+}
+
+impl VirtualRows {
+    /// The state before the first frame, without rows.
+    pub const fn new() -> Self {
+        Self {
+            first: 0,
+            end: 0,
+            above_h: 0,
+            below_h: 0,
+        }
+    }
+
+    /// Picks the rows of this frame from `watch`, the `WatchEntry` of the list, and the rows of the last frame. Before the
+    /// first entry it writes `view_h` of rows from the top. Then it writes around the row of the `anchor_id`, up by the
+    /// height of the view plus `anchor_offset` and down by twice that height, counting rows by the height the last frame
+    /// rendered. With an `anchor_id` that does not name a row it starts at the row the estimate puts at the scroll offset.
+    pub fn update(&mut self, watch: Option<&WatchEntry>, list: &VirtualList) {
+        let row_h = list.row_h.max(1);
+        let total = list.total;
+        let [first, end] = match watch {
+            None => [0, list.view_h.div_ceil(row_h).min(total)],
+            Some(entry) => {
+                let written = self.end.saturating_sub(self.first);
+                let rendered_row_h = match entry.rendered_h.checked_div(written) {
+                    Some(h) if h > 0 => h,
+                    _ => row_h,
+                };
+                let (anchor, anchor_offset) = match list.row_index(entry.anchor_id) {
+                    Some(row) => (row, i64::from(entry.anchor_offset)),
+                    None => {
+                        let scroll_y = entry.scroll_y.max(0) as u32;
+                        let row = (scroll_y / row_h).min(total.saturating_sub(1));
+                        let top = i64::from(row) * i64::from(row_h);
+                        (row, top - i64::from(scroll_y))
+                    }
+                };
+                let h = i64::from(entry.h);
+                let most = i64::from(u32::MAX);
+                let above = (h + anchor_offset).clamp(0, most) as u32;
+                let below = (2 * h - anchor_offset).clamp(h, most) as u32;
+                let first = anchor.saturating_sub(above.div_ceil(rendered_row_h));
+                let end = anchor.saturating_add(below.div_ceil(rendered_row_h).max(1));
+                [first, end.min(total)]
+            }
+        };
+        *self = Self {
+            first,
+            end,
+            above_h: first.saturating_mul(row_h),
+            below_h: (total - end).saturating_mul(row_h),
+        };
+    }
+
+    /// The rows this frame writes, `first..end`.
+    #[inline]
+    pub fn range(&self) -> Range<u32> {
+        self.first..self.end
     }
 }
 
@@ -3713,22 +3917,59 @@ mod tests {
         }
     }
 
-    // Catches a broken Style::apply chain across plain styles and Style<Ext> modifiers
+    // Catches a range of a virtual list that leaves `0..total`, heights around it that make the list grow or shrink as its
+    // range moves, a first row with a height above it, a last row with a height below it, a last frame of rows 0 pixels
+    // tall that counts rows by 1 pixel, and an empty list that writes rows
     #[test]
-    fn style_apply_chains_plain_and_ext_modifiers() {
-        let compact = |style: Style| style.pad(4).gap(2);
-        let bounded = |style: Style| style.min_w(120);
-        let styled = Style::new()
-            .pad(16)
-            .bg(MOCHA_SURFACE0)
-            .apply(compact)
-            .apply(bounded)
-            .w(240);
-        assert_eq!(styled.element.padding, [4; 4]);
-        assert_eq!(styled.element.gap, 2);
-        assert_eq!(styled.element.bg_color, MOCHA_SURFACE0);
-        assert_eq!(styled.element.width, 240);
-        assert_eq!(styled.ext.min_w, 120);
+    fn virtual_rows_stay_inside_the_list_and_keep_its_height() {
+        const LIST: VirtualList = VirtualList {
+            total: 100_000,
+            row_h: 40,
+            view_h: 600,
+            row_id_name: "row",
+        };
+        let entry = |anchor_row: Option<u32>, scroll_y: i32| WatchEntry {
+            anchor_id: anchor_row.map_or(0, |row| LIST.row_id(row)),
+            h: 300,
+            scroll_y,
+            rendered_h: 15 * 40,
+            ..WatchEntry::default()
+        };
+        let mut rows = VirtualRows::new();
+        rows.update(None, &LIST);
+        assert_eq!(rows.range(), 0..15);
+        for (watch, first_or_last) in [
+            (entry(Some(50_000), 0), None),
+            (entry(Some(0), 0), Some(0)),
+            (entry(Some(LIST.total - 1), 0), Some(LIST.total)),
+            (entry(None, 2_000_000), None),
+            (entry(Some(LIST.total), 0), Some(0)),
+        ] {
+            rows.update(Some(&watch), &LIST);
+            assert!(rows.first < rows.end && rows.end <= LIST.total);
+            let written_h = (rows.end - rows.first) * LIST.row_h;
+            assert_eq!(
+                rows.above_h + written_h + rows.below_h,
+                LIST.total * LIST.row_h
+            );
+            match first_or_last {
+                Some(0) => assert_eq!(rows.above_h, 0),
+                Some(_) => assert_eq!(rows.below_h, 0),
+                None => assert!(rows.above_h > 0 && rows.below_h > 0),
+            }
+        }
+        let collapsed = WatchEntry {
+            rendered_h: 0,
+            ..entry(Some(50_000), 0)
+        };
+        rows.update(Some(&collapsed), &LIST);
+        assert!(rows.end - rows.first <= (3 * 300u32).div_ceil(LIST.row_h) + 1);
+        let unsized_rows = VirtualList { row_h: 0, ..LIST };
+        rows.update(Some(&entry(Some(50_000), 0)), &unsized_rows);
+        assert!(rows.first < rows.end && rows.end <= LIST.total);
+        let empty = VirtualList { total: 0, ..LIST };
+        rows.update(Some(&entry(None, 500)), &empty);
+        assert_eq!([rows.first, rows.end, rows.above_h, rows.below_h], [0; 4]);
     }
 
     // Catches a sticky axis that drops the other one, and an overlay that keeps a sticky bit, which Pass 0 refuses

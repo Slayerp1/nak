@@ -75,7 +75,6 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     ui.request_capture();
     let theme = ui.theme;
     let page = Style::new()
-        .col()
         .expand_w()
         .expand_h()
         .pad(16)
@@ -83,9 +82,9 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
         .bg(theme.bg);
     ui.container(page, |ui| {
         ui.text(Style::new().font_size(20), "Keys");
-        let hint = Style::new().wrap().expand_w().text_color(theme.text_muted);
+        let hint = ui.style_text_muted().wrap().expand_w();
         ui.text(hint, HINT);
-        ui.container(Style::new().row().wrap().expand_w().gap(8), |ui| {
+        ui.row(Style::new().wrap().expand_w().gap(8), |ui| {
             for key in &KEYS {
                 ui.badge(key.label, pick_tone(frame.is_scancode_down(key.scancode)));
             }
@@ -116,7 +115,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
                 app.wheel
             ),
         );
-        ui.text(line, ("typed ", app.typed.as_str()));
+        ui.text(line, ("typed ", &app.typed));
         // Querying is_hovered asks the host to re-render when the hovered element changes
         let hover = if ui.is_hovered(INPUT_LINE) {
             HOVERED_LABEL

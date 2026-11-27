@@ -82,7 +82,6 @@ const SETTING_ROW: Style<Ext> = Style::new()
     .pad_xy(SETTING_PADDING_X, SETTING_PADDING_Y)
     .min_h(SETTING_MIN_HEIGHT);
 const SETTING_TEXT: Style<Ext> = Style::new()
-    .col()
     .expand_w()
     .gap(LABEL_GAP)
     .min_w(SETTING_TEXT_MIN_WIDTH);
@@ -184,7 +183,6 @@ impl HostPage {
 pub fn build_status_page(ui: &mut Ui<&mut LayoutSolver>, address: &str, status: &str) {
     let theme = ui.theme;
     let page = Style::new()
-        .col()
         .center_main()
         .center_cross()
         .pad(PAGE_PADDING)
@@ -193,7 +191,7 @@ pub fn build_status_page(ui: &mut Ui<&mut LayoutSolver>, address: &str, status: 
     ui.container(page, |ui| {
         let address_style = Style::new();
         ui.text(address_style, address);
-        let status_style = Style::new().text_color(theme.text_muted);
+        let status_style = ui.style_text_muted();
         ui.text(status_style, status);
     });
 }
@@ -266,7 +264,6 @@ struct SettingStyles {
 fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
     let theme = ui.theme;
     let page = Style::new()
-        .col()
         .scroll_y()
         .center_main()
         .center_cross()
@@ -274,7 +271,7 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
         .gap(PAGE_GAP)
         .bg(theme.surface);
     ui.container(page, |ui| {
-        let header = Style::new().col().center_cross().gap(HEADER_GAP);
+        let header = Style::new().center_cross().gap(HEADER_GAP);
         ui.container(header, |ui| {
             let name = Style::new().font_size(NAME_FONT_PX);
             ui.text(name, "nak");
@@ -300,13 +297,13 @@ fn write_shortcuts(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
         .font_size(HEADING_FONT_PX)
         .text_color(theme.primary);
     let key_style = Style::new().w(KEY_WIDTH).font_size(HEADING_FONT_PX);
-    let value_style = Style::new().text_color(theme.text_muted);
+    let value_style = ui.style_text_muted();
     let pairs = Style::new().row().wrap().center_main().gap(GROUP_GAP);
     ui.container(pairs, |ui| {
         for pair in SHORTCUT_GROUPS.chunks(2) {
             ui.container(pairs, |ui| {
                 for group in pair {
-                    ui.container(Style::new().col().w(GROUP_WIDTH).gap(ROW_GAP), |ui| {
+                    ui.container(Style::new().w(GROUP_WIDTH).gap(ROW_GAP), |ui| {
                         ui.text(title_style, group.title);
                         for &(key, value) in group.shortcuts {
                             let value = if key == TRACK_SHORTCUT && track_pages {
@@ -330,16 +327,13 @@ fn write_shortcuts(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool) {
 fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
     let theme = ui.theme;
     let page = Style::new()
-        .col()
         .scroll_y()
         .pad(PAGE_PADDING)
         .gap(LICENSE_GAP)
         .bg(theme.surface);
     ui.container(page, |ui| {
         let heading = Style::new().font_size(HEADING_FONT_PX);
-        let text = Style::new()
-            .font_size(DETAIL_FONT_PX)
-            .text_color(theme.text_muted);
+        let text = ui.style_text_muted().font_size(DETAIL_FONT_PX);
         ui.text(heading, "Inter");
         ui.text(text, INTER_LICENSE);
         ui.text(heading, "Cascadia Mono");
@@ -350,13 +344,11 @@ fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
 fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
     let theme = ui.theme;
     let page = Style::new()
-        .col()
         .scroll_y()
         .center_cross()
         .pad_xy(PAGE_PADDING, SETTINGS_PADDING_Y)
         .bg(theme.surface);
     let column = Style::new()
-        .col()
         .expand_w()
         .gap(SECTION_GAP)
         .max_w(SETTINGS_MAX_WIDTH);
@@ -628,14 +620,13 @@ fn write_section(
     settings: impl FnOnce(&mut Ui<&mut LayoutSolver>),
 ) {
     let theme = ui.theme;
-    ui.container(Style::new().col().expand_w().gap(HEADING_GAP), |ui| {
+    ui.container(Style::new().expand_w().gap(HEADING_GAP), |ui| {
         let heading = Style::new()
             .pad_xy(HEADING_INDENT, 0)
             .font_size(HEADING_FONT_PX)
             .text_color(theme.primary);
         ui.text(heading, title);
         let card = Style::new()
-            .col()
             .expand_w()
             .pad(1)
             .radius(CARD_RADIUS)

@@ -22,15 +22,15 @@ use crate::view::image_decodes::ImageDecodes;
 use nak_abi::{
     A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDED, A11Y_MODAL, A11Y_TOGGLED, BORDER_BOTTOM, BORDER_LEFT,
     BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER,
-    EXT_IMAGE_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET,
-    FRAME_OUTPUT_HOLD, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, NakHeader, ROLE_BUTTON,
-    ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER,
-    ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE, WATCH_NONE,
+    EXT_IMAGE_BLOCK_WORDS, EXT_SIZING_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK,
+    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOLD, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, NakHeader,
+    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP,
+    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE, WATCH_NONE,
     WATCH_SIZE_AND_VISIBILITY, icon, max_watch_entries,
 };
 use nak_ui::{
     BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE,
-    IntoStyle, Paint, Style, Theme, Tone, Variant, id, item_id, item_index,
+    IntoStyle, MAX_EXT_DEDUP_WORDS, Paint, Style, Theme, Tone, Variant, id, item_id, item_index,
     slider_permille_from_pointer, with_alpha,
 };
 
@@ -6723,6 +6723,43 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
         [&[EXT_CQ_LERP][..], &sizes].concat()
     );
     assert_eq!(solver.frame.ext_words.len(), 110);
+}
+
+// Catches a bake that writes a copy of the record of a component for every element of a loop once that record sits past
+// the words the search reads, and a bake that drops a track name or a `cq_of` laid over a baked record
+#[test]
+fn a_style_that_adds_nothing_keeps_its_record_and_a_name_merges_over_a_baked_record() {
+    let bounds = (MAX_EXT_DEDUP_WORDS / (1 + EXT_SIZING_BLOCK_WORDS) + 1) as u16;
+    let buttons = 50;
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        for width in 1..=bounds {
+            ui.element(Style::new().min_w(width));
+        }
+        for index in 0..buttons {
+            let button = ui.style_button(item_id("button", index), Variant::Primary);
+            ui.text(button.when(false, |style| style.min_w(120)), "Go");
+        }
+        let track = ui.bake(Style::new().cq_track(100, 400));
+        ui.element(track.cq_name(1));
+        let padding = ui.bake(Style::new().cq_pad(100, 20));
+        ui.element(padding.cq_of(2));
+    });
+    let first_button = 1 + usize::from(bounds);
+    let button_ext_idx = solver.elements()[first_button].ext_idx;
+    assert!(button_ext_idx as usize > MAX_EXT_DEDUP_WORDS);
+    let button_records = (first_button..first_button + buttons as usize)
+        .filter(|&index| solver.elements()[index].ext_idx != button_ext_idx)
+        .count();
+    assert_eq!(button_records, 0);
+    let named = first_button + buttons as usize;
+    assert_eq!(
+        read_record(&solver, named)[..3],
+        [EXT_CQ_TRACK, 100 | 400 << 16, 1]
+    );
+    let of_track = read_record(&solver, named + 1);
+    assert_eq!([of_track[0], of_track[6]], [EXT_CQ_LERP, 2]);
 }
 
 // Catches a paint pass that builds the owners table for a frame whose records hold only bounds, which walks every element of the frame.

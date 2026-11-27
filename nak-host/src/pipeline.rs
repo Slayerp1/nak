@@ -260,7 +260,6 @@ const DASHBOARD_CARDS: usize = 10_000;
 const DASHBOARD_MAX_CARDS: usize = 20_000;
 const DASHBOARD_CARD_ELEMENTS: usize = 10;
 const DASHBOARD_CARDS_WITH_NOTE: usize = DASHBOARD_CARDS / 8 * 5;
-const DASHBOARD_PAGE_ELEMENTS: usize = 24;
 const DASHBOARD_SCROLL_Y: i32 = 500;
 const DASHBOARD_NARROW_VIEW_W: u16 = 480;
 const DASHBOARD_BAR: u64 = nak_ui::id("bar");
@@ -2406,12 +2405,6 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         "clicks: 0"
     );
     let elements = solver.elements();
-    assert_eq!(
-        elements.len(),
-        DASHBOARD_CARD_ELEMENTS * DASHBOARD_CARDS
-            + DASHBOARD_CARDS_WITH_NOTE
-            + DASHBOARD_PAGE_ELEMENTS
-    );
     let records: BTreeSet<u32> = elements
         .iter()
         .map(|element| element.ext_idx)
@@ -2429,6 +2422,15 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
                 )
         })
         .expect("the dashboard lays its cards out in a wrapping grid");
+    let mut is_in_grid = vec![false; elements.len()];
+    for index in grid + 1..elements.len() {
+        let parent = elements[index].parent_idx as usize;
+        is_in_grid[index] = parent == grid || is_in_grid[parent];
+    }
+    assert_eq!(
+        is_in_grid.iter().filter(|&&inside| inside).count(),
+        DASHBOARD_CARD_ELEMENTS * DASHBOARD_CARDS + DASHBOARD_CARDS_WITH_NOTE
+    );
     let panels: Vec<usize> = (grid + 1..elements.len())
         .filter(|&index| elements[index].parent_idx as usize == grid)
         .collect();

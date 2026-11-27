@@ -29,14 +29,14 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 2. Emit the UI tree ===
     // Copy the theme reference once so inner closures stay concise
     let theme = ui.theme;
-    let root = Style::new().col().pad(24).gap(16).bg(theme.bg);
+    let root = Style::new().pad(24).gap(16).bg(theme.bg);
     ui.container(root, |ui| {
         ui.text(Style::new().font_size(24), "Counter");
-        let panel = ui.style_panel().col().pad(24).gap(16);
+        let panel = ui.style_panel().pad(24).gap(16);
         ui.container(panel, |ui| {
             let number = Style::new().font_size(24);
             ui.text(number, app.count);
-            ui.container(Style::new().row().center_cross().gap(8), |ui| {
+            ui.row(Style::new().center_cross().gap(8), |ui| {
                 ui.icon_button(MINUS, icon::MINUS, Variant::Secondary);
                 ui.icon_button(PLUS, icon::PLUS, Variant::Primary);
                 // Passing DISABLED_ID renders the button disabled and stops clicks on it

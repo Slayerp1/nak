@@ -86,11 +86,10 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     let viewport = app
         .every_px
         .then(|| [ui.viewport_w().every_px(), ui.viewport_h().every_px()]);
-    let theme = ui.theme;
-    ui.container(Style::new().col().scroll_y().bg(theme.bg), |ui| {
+    ui.container(ui.style_page(), |ui| {
         write_bar(ui, app, has_sidebar, has_inline_nav);
         write_frame_strip(ui, app, has_sidebar, has_inline_nav, viewport);
-        ui.container(Style::new().row().expand_w(), |ui| {
+        ui.row(Style::new().expand_w(), |ui| {
             if has_sidebar {
                 write_sidebar(ui, app);
             }
@@ -155,13 +154,12 @@ fn write_frame_strip(
     has_inline_nav: bool,
     viewport: Option<[u16; 2]>,
 ) {
-    let theme = ui.theme;
     let band = match (has_sidebar, has_inline_nav) {
         (true, _) => "Wide",
         (false, true) => "Medium",
         (false, false) => "Narrow",
     };
-    let strip = Style::new().col().expand_w().pad_xy(16, 8).gap(4);
+    let strip = Style::new().expand_w().pad_xy(16, 8).gap(4);
     ui.container(strip, |ui| {
         let line = Style::new().row().wrap().center_cross().gap(12);
         ui.container(line, |ui| {
@@ -169,16 +167,13 @@ fn write_frame_strip(
             let [w_range, h_range] = ui.valid_ranges();
             write_range(ui, "valid for w ", w_range);
             write_range(ui, "h ", h_range);
-            ui.text(Style::new(), ("render() ran ", app.renders));
+            ui.label(("render() ran ", app.renders));
             if let Some([w, h]) = viewport {
-                ui.text(
-                    Style::new(),
-                    ("viewport ", u32::from(w), " x ", u32::from(h)),
-                );
+                ui.label(("viewport ", w, " x ", h));
             }
             ui.toggle(EVERY_PX, "Every px", app.every_px);
         });
-        let caption = Style::new().wrap().expand_w().text_color(theme.text_muted);
+        let caption = ui.style_text_muted().wrap().expand_w();
         ui.text(
             caption,
             "Drag the edge of the window inside a band, and the count stays.",
@@ -190,15 +185,14 @@ fn write_range(ui: &mut Ui, label: &str, [min, end]: [u16; 2]) {
     let text = Style::new();
     match (min, end) {
         (0, 0) => ui.text(text, (label, "any")),
-        (min, 0) => ui.text(text, (label, u32::from(min), "..")),
-        (min, end) => ui.text(text, (label, u32::from(min), "..", u32::from(end))),
+        (min, 0) => ui.text(text, (label, min, "..")),
+        (min, end) => ui.text(text, (label, min, "..", end)),
     };
 }
 
 fn write_sidebar(ui: &mut Ui, app: &App) {
     let theme = ui.theme;
     let sidebar = Style::new()
-        .col()
         .w(SIDEBAR_W)
         .expand_h()
         .pad(16)
@@ -236,12 +230,8 @@ fn write_notes(ui: &mut Ui, app: &mut App) {
     // Level 2. The lengths inside the main column follow its width between 360 and 1000 pixels, with no render. When
     // the sidebar opens at 900, the column loses 220 pixels and its lengths follow. NOTES_MAX_W keeps the cards at
     // three on a line, so six of them fill whole lines.
-    let main = Style::new().col().expand_w().cq_track(360, 1000);
-    let notes = Style::new()
-        .col()
-        .expand_w()
-        .id(NOTES_COLUMN)
-        .max_w(NOTES_MAX_W);
+    let main = Style::new().expand_w().cq_track(360, 1000);
+    let notes = Style::new().expand_w().id(NOTES_COLUMN).max_w(NOTES_MAX_W);
     ui.container(main, |ui| {
         ui.container(notes.cq_pad(16, 28).cq_gap(8, 18), |ui| {
             write_notes_column(ui, app);
@@ -266,12 +256,12 @@ fn write_notes_column(ui: &mut Ui, app: &mut App) {
         }
     });
     if count_shown(app) == 0 {
-        ui.text(Style::new(), "No note matches the filter.");
+        ui.label("No note matches the filter.");
     }
 }
 
 fn write_card(ui: &mut Ui, note: &Note) {
-    let card = ui.style_panel().col().expand_w().gap(6);
+    let card = ui.style_panel().expand_w().gap(6);
     ui.container(card.min_w(CARD_MIN_W).cq_pad(12, 18), |ui| {
         ui.text(Style::new().bold().wrap().expand_w(), note.title);
         ui.badge(SECTIONS[note.section as usize], Tone::Neutral);
@@ -290,7 +280,6 @@ fn write_menu(ui: &mut Ui, app: &App) {
         .id(MENU_BACKDROP);
     let panel = ui
         .style_panel()
-        .col()
         .overlay()
         .anchor_right()
         .w(MENU_W)
@@ -299,7 +288,7 @@ fn write_menu(ui: &mut Ui, app: &App) {
         .id(child_id(MENU_BACKDROP, 1));
     ui.container(backdrop, |ui| {
         ui.container(panel.offset(-12, i32::from(BAR_H)), |ui| {
-            write_sections(ui, app, Style::new().col().gap(4));
+            write_sections(ui, app, Style::new().gap(4));
         });
     });
 }

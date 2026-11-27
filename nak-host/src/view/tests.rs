@@ -1146,7 +1146,7 @@ fn a_hidden_frame_applies_only_the_title_and_the_timer_of_the_guest() {
     let context = view.read_guest_frame_context();
     assert_eq!(context.input_flags, FRAME_INPUT_HIDDEN);
     assert_eq!([context.mouse_x, context.mouse_y], [-1, -1]);
-    assert_eq!([context.hover_id, context.clicked_id], [0, 0]);
+    assert_eq!([context.hover_ids[0], context.clicked_id], [0, 0]);
     assert_eq!(context.focused_id, SPLICE_FIELD);
     assert_eq!(context.wall_clock_ms, WALL_CLOCK_MS);
 

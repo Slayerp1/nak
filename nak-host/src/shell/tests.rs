@@ -3918,7 +3918,7 @@ fn a_hover_renders_only_a_guest_whose_last_frame_read_one() {
         assert!(buffers.draw_and_detect_render(&mut shell));
         expected[0] = hot_id;
         let context = shell.get_view(0).read_guest_frame_context();
-        assert_eq!((context.hover_id, context.hover_ids), (hot_id, expected));
+        assert_eq!(context.hover_ids, expected);
     }
 }
 
@@ -4022,7 +4022,10 @@ fn a_click_and_a_hover_on_a_view_whose_job_is_out_reach_its_next_job_once() {
         buffers.draw_past_deadline(&mut shell);
         assert!(wait_for_arrivals(&mut shell));
         let context = shell.get_view(0).read_guest_frame_context();
-        assert_eq!([context.clicked_id, context.hover_id], [sent_id, sent_id]);
+        assert_eq!(
+            [context.clicked_id, context.hover_ids[0]],
+            [sent_id, sent_id]
+        );
     }
     press_left(&mut shell);
     release_left(&mut shell);
@@ -4276,7 +4279,7 @@ fn a_hidden_window_or_tab_leaves_the_keys_of_the_active_guest_and_runs_no_hover(
     shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
     buffers.draw(&mut shell);
     wait_for_arrivals(&mut shell);
-    assert_eq!(shell.get_view(0).read_guest_frame_context().hover_id, 0);
+    assert_eq!(shell.get_view(0).read_guest_frame_context().hover_ids[0], 0);
     shell.load_into_view(0, View::open_file(&files.paths[1]), 1280, 800);
     assert!(shell.get_view(0).is_hidden());
     wait_for_arrivals(&mut shell);
@@ -5256,6 +5259,57 @@ fn a_press_gives_its_control_the_keyboard_focus_without_a_ring() {
     assert_eq!(shell.get_view(0).input.focus_ring_id, 0);
 }
 
+// Catches a slider of the showcase that loses the last move a release frame carries, that drops its drag on a right
+// click, or that moves on a press after the drag, and a FrameContext whose pressed_id misses the held button
+#[test]
+fn a_slider_drag_follows_the_pointer_to_the_release_and_frames_carry_the_pressed_id() {
+    let files = GuestFiles::write("slider_drag", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let [_, y] =
+        bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_SLIDER, [1280, 800]);
+    let find_track = |shell: &Shell| {
+        let view = shell.get_view(0);
+        let slider = find_view_element(view, SHOWCASE_SLIDER);
+        [slider + 1, slider + 2].map(|index| view.get_solver().get_node_rect(index))
+    };
+    let read_permille = |shell: &Shell| {
+        let [track, fill] = find_track(shell);
+        (fill.w * 1000 + track.w / 2) / track.w
+    };
+    let [track, _] = find_track(&shell);
+    let move_to = |shell: &mut Shell, permille: i32| {
+        let x = track.x + track.w * permille / 1000;
+        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    };
+    move_to(&mut shell, 250);
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    draw_guest_frame(&mut shell, &mut buffers);
+    assert_eq!(
+        shell.get_view(0).read_guest_frame_context().pressed_id,
+        SHOWCASE_SLIDER
+    );
+    shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
+    move_to(&mut shell, 500);
+    shell.apply_mouse_button(MouseButton::Right, false, Instant::now(), 1280, 800);
+    draw_guest_frame(&mut shell, &mut buffers);
+    assert!((read_permille(&shell) - 500).abs() <= 5);
+    move_to(&mut shell, 750);
+    release_left(&mut shell);
+    draw_guest_frame(&mut shell, &mut buffers);
+    assert_eq!(shell.get_view(0).read_guest_frame_context().pressed_id, 0);
+    let released = read_permille(&shell);
+    assert!((released - 750).abs() <= 5, "{released}");
+    let [x, y] = bring_view_element_into_view(&mut shell, &mut buffers, id("primary"), [1280, 800]);
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    press_left(&mut shell);
+    draw_guest_frame(&mut shell, &mut buffers);
+    release_left(&mut shell);
+    assert_eq!(read_permille(&shell), released);
+}
+
 // Catches a focused ROLE_SLIDER whose ARIA keys (arrows, Home, End, PageUp, PageDown, including repeats) get swallowed
 // by page scroll on either axis and fail to reach the guest with focused_id set.
 #[test]
@@ -5644,7 +5698,7 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     let pictures = filter_primitives(drawn, PRIM_KIND_IMAGE);
     assert!(pictures.iter().any(|primitive| primitive.pos == at_picture));
     assert_eq!(
-        shell.get_view(0).read_guest_frame_context().hover_id,
+        shell.get_view(0).read_guest_frame_context().hover_ids[0],
         SHOWCASE_PICTURE
     );
 }
@@ -8337,6 +8391,12 @@ fn press_view_element(shell: &mut Shell, id: u64) {
     shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
     press_left(shell);
     release_left(shell);
+}
+
+fn draw_guest_frame(shell: &mut Shell, buffers: &mut FrameBuffers) {
+    buffers.draw_past_deadline(shell);
+    assert!(wait_for_arrivals(shell));
+    buffers.draw(shell);
 }
 
 fn press_left(shell: &mut Shell) {

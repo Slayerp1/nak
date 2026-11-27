@@ -233,8 +233,8 @@ pub const ENV_HIGH_CONTRAST: u16 = 1 << 2;
 
 /// The id of a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `choice`, `toggle`,
 /// `checkbox`, `radio`, `slider`, `disclosure` or `link` draws it disabled. The Host does not paint a hover or a press for
-/// it, and does not hand it to a guest as `FrameContext::hover_id`, in `FrameContext::hover_ids` or as
-/// `FrameContext::clicked_id`.
+/// it, and does not hand it to a guest in `FrameContext::hover_ids`, as `FrameContext::clicked_id` or as
+/// `FrameContext::pressed_id`.
 pub const DISABLED_ID: u64 = u64::MAX;
 
 /// SDF rounded box with solid inner border and optional inline drop shadow.
@@ -744,8 +744,9 @@ pub struct FrameContext {
     pub mouse_y            : i16,
     /// The `FRAME_INPUT_*` bits.
     pub input_flags        : u32,
-    /// The id under the pointer as of the last `render()` the Host ran, which is also `hover_ids[0]`. It follows the pointer only in a guest that sets `FRAME_OUTPUT_HOVER_WAKE`.
-    pub hover_id           : u64,
+    /// The id the primary button holds pressed when the Host builds the frame, or 0. It is already 0 in the frame whose
+    /// events carry the release of the button.
+    pub pressed_id         : u64,
     /// The id of the element the left button pressed since the previous `render()`, or 0. It is the element under the pointer drawn last among those whose id is not 0, or 0 when that element has `DISABLED_ID`, so a press on an enabled or disabled child leaves its parent unclicked. The Host sets it on the press of the button.
     pub clicked_id         : u64,
     /// The id of the text input or the other control with the focus, or 0.
@@ -1247,7 +1248,7 @@ const _: () = {
     assert!(offset_of!(FrameContext, mouse_x) == 8);
     assert!(offset_of!(FrameContext, mouse_y) == 10);
     assert!(offset_of!(FrameContext, input_flags) == 12);
-    assert!(offset_of!(FrameContext, hover_id) == 16);
+    assert!(offset_of!(FrameContext, pressed_id) == 16);
     assert!(offset_of!(FrameContext, clicked_id) == 24);
     assert!(offset_of!(FrameContext, focused_id) == 32);
     assert!(offset_of!(FrameContext, timestamp_us) == 40);

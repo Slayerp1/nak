@@ -143,7 +143,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
 
     // === Step 2. Emit the UI tree ===
     let track_root = app.tab == TAB_PLAYGROUND || app.use_cq;
-    let root_base = Style::new().col().scroll_y().bg(ui.theme.bg);
+    let root_base = ui.style_page();
     let root = if track_root {
         root_base.cq_track(PAGE_FLOOR, PAGE_CEIL).cq_name(PAGE)
     } else {
@@ -305,9 +305,9 @@ fn write_mode_bar(ui: &mut Ui, app: &App) {
 }
 
 fn write_two_ways(ui: &mut Ui, app: &App) {
-    ui.container(Style::new().row().expand_w(), |ui| {
+    ui.row(Style::new().expand_w(), |ui| {
         write_sidebar(ui, app);
-        ui.resize_edge_x(SIDEBAR_GRIP, app.drag_handle == SIDEBAR_GRIP);
+        ui.resize_edge_x(SIDEBAR_GRIP);
         write_main_column(ui, app);
     });
 }
@@ -315,7 +315,6 @@ fn write_two_ways(ui: &mut Ui, app: &App) {
 fn write_sidebar(ui: &mut Ui, app: &App) {
     let theme = ui.theme;
     let base = Style::new()
-        .col()
         .w(app.sidebar_w)
         .expand_h()
         .min_h(540)
@@ -336,13 +335,10 @@ fn write_sidebar(ui: &mut Ui, app: &App) {
             .center_cross()
             .gap(4);
         ui.container(heading_row, |ui| {
-            let heading = Style::new()
-                .bold()
-                .text_color(theme.text_muted)
-                .cq_font_size(14, 18);
+            let heading = ui.style_text_muted().bold().cq_font_size(14, 18);
             ui.text(heading, "LIBRARY");
             let width_tag = Style::new().mono().font_size(14).text_color(theme.text);
-            ui.text(width_tag, (u32::from(app.sidebar_w), " px"));
+            ui.text(width_tag, (app.sidebar_w, " px"));
         });
         for (index, label) in SIDEBAR_LINKS.iter().enumerate() {
             let is_active = app.active_nav == index as u8;
@@ -378,7 +374,7 @@ fn write_sidebar(ui: &mut Ui, app: &App) {
 
 fn write_main_column(ui: &mut Ui, app: &App) {
     let theme = ui.theme;
-    let col_base = Style::new().col().expand_w();
+    let col_base = Style::new().expand_w();
     let col = if app.use_cq {
         col_base.cq_track(MAIN_FLOOR, MAIN_CEIL)
     } else {
@@ -401,9 +397,7 @@ fn write_main_column(ui: &mut Ui, app: &App) {
             let nav = Style::new().row().center_cross().cq_gap(8, 20);
             ui.container(nav, |ui| {
                 for label in BAR_LINKS {
-                    let link = Style::new()
-                        .text_color(theme.text_muted)
-                        .cq_font_size(14, 18);
+                    let link = ui.style_text_muted().cq_font_size(14, 18);
                     ui.text(link, label);
                 }
                 ui.button(OPEN_DRAWER, "Details", Variant::Secondary);
@@ -411,18 +405,17 @@ fn write_main_column(ui: &mut Ui, app: &App) {
         });
 
         let main_body = Style::new()
-            .col()
             .expand_w()
             .cq_pad_xy([12, 26], [12, 20])
             .cq_gap(10, 16);
         ui.container(main_body, |ui| {
             let title = Style::new().bold().wrap().expand_w().cq_font_size(22, 36);
             ui.text(title, "One card, three containers, one viewport.");
-            let lede = Style::new()
+            let lede = ui
+                .style_text_muted()
                 .wrap()
                 .expand_w()
                 .max_w(640)
-                .text_color(theme.text_muted)
                 .cq_font_size(14, 17);
             ui.text(lede, HERO_LEDE);
 
@@ -434,7 +427,6 @@ fn write_main_column(ui: &mut Ui, app: &App) {
             });
 
             let verdict_box = Style::new()
-                .col()
                 .expand_w()
                 .pad_xy(14, 10)
                 .radius(6)
@@ -446,11 +438,7 @@ fn write_main_column(ui: &mut Ui, app: &App) {
                 } else {
                     VERDICT_FIXED
                 };
-                let style = Style::new()
-                    .wrap()
-                    .expand_w()
-                    .font_size(14)
-                    .text_color(theme.text_muted);
+                let style = ui.style_text_muted().wrap().expand_w().font_size(14);
                 ui.text(style, text);
             });
         });
@@ -460,7 +448,7 @@ fn write_main_column(ui: &mut Ui, app: &App) {
 fn write_card_slot(ui: &mut Ui, slot_w: u16, use_cq: bool) {
     let theme = ui.theme;
     // Matches CSS width slot_w with max-width 100 percent so slots shrink inside narrow panes
-    let base = Style::new().col().w_permille(1000).max_w(slot_w).gap(8);
+    let base = Style::new().w_permille(1000).max_w(slot_w).gap(8);
     let slot = if use_cq {
         base.cq_track(SLOT_FLOOR, SLOT_CEIL)
     } else {
@@ -468,9 +456,9 @@ fn write_card_slot(ui: &mut Ui, slot_w: u16, use_cq: bool) {
     };
     ui.container(slot, |ui| {
         write_card(ui);
-        ui.container(Style::new().row().expand_w().center_main(), |ui| {
+        ui.row(Style::new().expand_w().center_main(), |ui| {
             let caption = Style::new().mono().font_size(14).text_color(theme.text);
-            ui.text(caption, (u32::from(slot_w), " px slot"));
+            ui.text(caption, (slot_w, " px slot"));
         });
     });
 }
@@ -478,7 +466,6 @@ fn write_card_slot(ui: &mut Ui, slot_w: u16, use_cq: bool) {
 fn write_card(ui: &mut Ui) {
     let theme = ui.theme;
     let card = Style::new()
-        .col()
         .expand_w()
         .bg(theme.surface)
         .border(theme.border, 1)
@@ -496,7 +483,6 @@ fn write_card(ui: &mut Ui) {
             .pixelated();
         ui.pixels(shot, &SHOT_PIXELS, SHOT_WIDTH, SHOT_HEIGHT);
         let body = Style::new()
-            .col()
             .expand_w()
             .cq_pad_xy([4, 10], [2, 8])
             .cq_gap(4, 10);
@@ -533,9 +519,7 @@ fn write_card(ui: &mut Ui) {
                 .center_cross()
                 .gap(6);
             ui.container(meta, |ui| {
-                let label = Style::new()
-                    .text_color(theme.text_muted)
-                    .cq_font_size(14, 18);
+                let label = ui.style_text_muted().cq_font_size(14, 18);
                 ui.text(label, "Iceland");
                 ui.text(label, "34 frames");
             });
@@ -553,7 +537,6 @@ fn write_drawer(ui: &mut Ui) {
         .bg(with_alpha(theme.bg, BACKDROP_ALPHA))
         .id(DRAWER_BACKDROP);
     let panel = Style::new()
-        .col()
         .overlay()
         .anchor_right()
         .expand_h()
@@ -578,15 +561,14 @@ fn write_drawer(ui: &mut Ui) {
                 ui.text(title, "Northern Light");
                 ui.button(CLOSE_DRAWER, "Close", Variant::Secondary);
             });
-            let copy = Style::new()
+            let copy = ui
+                .style_text_muted()
                 .wrap()
                 .expand_w()
-                .text_color(theme.text_muted)
                 .cq_of(PAGE)
                 .cq_font_size(14, 16);
             ui.text(copy, DRAWER_COPY);
             let spec = Style::new()
-                .col()
                 .expand_w()
                 .pad(12)
                 .gap(6)
@@ -606,7 +588,6 @@ fn write_drawer(ui: &mut Ui) {
 
 fn write_playground(ui: &mut Ui, app: &App) {
     let page = Style::new()
-        .col()
         .expand_w()
         .cq_pad_xy([16, 36], [16, 28])
         .cq_gap(18, 28);
@@ -791,7 +772,7 @@ fn write_nested_section(ui: &mut Ui, app: &App) {
         OUTER,
         |ui| {
             let label = Style::new().mono().font_size(14).text_color(theme.text);
-            ui.text(label, ("OUTER track (", u32::from(app.frame_w[3]), " px)"));
+            ui.text(label, ("OUTER track (", app.frame_w[3], " px)"));
             write_draggable_frame(
                 ui,
                 app.inner_frame_w,
@@ -802,10 +783,7 @@ fn write_nested_section(ui: &mut Ui, app: &App) {
                 INNER_CEIL,
                 0,
                 |ui| {
-                    ui.text(
-                        label,
-                        ("INNER track (", u32::from(app.inner_frame_w), " px)"),
-                    );
+                    ui.text(label, ("INNER track (", app.inner_frame_w, " px)"));
                     let inner_bar = Style::new()
                         .center_cross()
                         .pad_xy(10, 0)
@@ -841,15 +819,14 @@ fn write_nested_section(ui: &mut Ui, app: &App) {
 }
 
 fn write_section_heading(ui: &mut Ui, title: &str, subtitle: &str) {
-    let theme = ui.theme;
-    ui.container(Style::new().col().expand_w().gap(4), |ui| {
+    ui.container(Style::new().expand_w().gap(4), |ui| {
         ui.text(Style::new().bold().font_size(18), title);
-        let desc = Style::new()
+        let desc = ui
+            .style_text_muted()
             .wrap()
             .expand_w()
             .max_w(680)
-            .font_size(14)
-            .text_color(theme.text_muted);
+            .font_size(14);
         ui.text(desc, subtitle);
     });
 }
@@ -867,9 +844,8 @@ fn write_draggable_frame(
     children: impl FnOnce(&mut Ui),
 ) {
     let theme = ui.theme;
-    ui.container(Style::new().row(), |ui| {
+    ui.row(Style::new(), |ui| {
         let box_style = Style::new()
-            .col()
             .w(width)
             .h(corner_height.unwrap_or(0))
             .pad(14)
@@ -888,7 +864,7 @@ fn write_draggable_frame(
                 .gap(8);
             ui.container(meta, |ui| {
                 let tag = Style::new().mono().font_size(14).text_color(theme.text);
-                ui.text(tag, ("track ", u32::from(floor), "..", u32::from(ceil)));
+                ui.text(tag, ("track ", floor, "..", ceil));
                 let live = Style::new()
                     .mono()
                     .bold()
@@ -899,18 +875,18 @@ fn write_draggable_frame(
                         theme.text
                     });
                 if let Some(height) = corner_height {
-                    ui.text(live, (u32::from(width), "x", u32::from(height), " px"));
+                    ui.text(live, (width, "x", height, " px"));
                 } else {
-                    ui.text(live, (u32::from(width), " px"));
+                    ui.text(live, (width, " px"));
                 }
             });
             children(ui);
             if corner_height.is_some() {
-                ui.resize_corner(grip_id, is_dragging);
+                ui.resize_corner(grip_id);
             }
         });
         if corner_height.is_none() {
-            ui.resize_edge_x(grip_id, is_dragging);
+            ui.resize_edge_x(grip_id);
         }
     });
 }

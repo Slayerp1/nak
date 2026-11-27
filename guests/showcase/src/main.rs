@@ -2,11 +2,9 @@
 #![no_main]
 
 use nak_sdk::{
-    ButtonState, Cursor, DISABLED_ID, EVENT_KEY_DOWN, Frame, POINTER_ACTION_CANCEL,
-    POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_PRIMARY, Paint,
-    SUBPX_PER_UNIT, Style, TextBuffer, Tone, Ui, Variant, WatchEntry, child_id, hex, icon, id,
-    item_id, item_index, nak_main, oklch, rgb, slider_permille_from_key,
-    slider_permille_from_pointer, to_pixel, with_alpha,
+    ButtonState, Cursor, DISABLED_ID, Frame, Paint, Style, TextBuffer, Tone, Ui, Variant,
+    VirtualList, VirtualRows, child_id, hex, icon, id, item_id, item_index, nak_main, oklch, rgb,
+    to_pixel, with_alpha,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -313,11 +311,14 @@ const OLDER_CHAT_ID_NAME: &str = "chat_older";
 const OLDER_MESSAGES_STEP: u32 = 10;
 const VIRTUAL_BOX: u64 = id("virtual_box");
 const VIRTUAL_LIST: u64 = id("virtual_list");
-const VIRTUAL_ROW_ID_NAME: &str = "row";
-const VIRTUAL_ROWS: u32 = 100_000;
 const VIRTUAL_CARD_W: u16 = 260;
 const VIRTUAL_LIST_H: u16 = 300;
-const VIRTUAL_ROW_ESTIMATE: u32 = 40;
+const LONG_LIST: VirtualList = VirtualList {
+    total: 100_000,
+    row_h: 40,
+    view_h: 2 * VIRTUAL_LIST_H as u32,
+    row_id_name: "row",
+};
 
 static PICTURE_IMAGE: [[u8; 4]; PICTURE_PIXELS] = paint_picture();
 static SAMPLING_PICTURE: [[u8; 4]; SAMPLING_PICTURE_PIXELS] = paint_sampling_picture();
@@ -346,12 +347,12 @@ struct App {
     sample_styles       : [bool; SAMPLE_STYLES.len()],
     chat_messages       : u32,
     older_messages      : u32,
-    virtual_rows        : [u32; 2],
+    virtual_rows        : VirtualRows,
     photo               : u32,
     button_state        : u32,
     size                : u32,
     slider_permille     : u16,
-    is_dragging_slider  : bool,
+    dragged_slider      : u64,
     disclosure_open     : bool,
     link_presses        : u32,
 }
@@ -373,14 +374,15 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 1. Read frame input and update app state ===
     let tick = (frame.timestamp_us() / ANIMATION_STEP_US) as u32;
     apply_click(app, frame.clicked_id(), tick);
-    apply_slider_input(frame, app);
+    frame.update_slider(SLIDER, &mut app.slider_permille, &mut app.dragged_slider);
     if let Some(index) = item_index(frame.submitted_id(), FIELD_ID_NAME)
         && let Some(field) = app.fields.get_mut(index as usize)
     {
         app.sent.set(field.as_str());
         field.clear();
     }
-    app.virtual_rows = calculate_virtual_rows(frame.find_watch(VIRTUAL_LIST), app.virtual_rows);
+    app.virtual_rows
+        .update(frame.find_watch(VIRTUAL_LIST), &LONG_LIST);
 
     // === Step 2. Query viewport, request focus, and emit the UI tree ===
     if frame.clicked_id() == FOCUS_FIELD {
@@ -394,9 +396,9 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
         app.menu_open = false;
     }
     let section = app.section;
-    let root = Style::new().col().scroll_y().bg(ui.theme.bg);
+    let root = ui.style_page();
     ui.container(root, |ui| {
-        let page = Style::new().col().expand_w().pad(16).gap(12);
+        let page = Style::new().expand_w().pad(16).gap(12);
         ui.container(page, |ui| {
             write_bar(ui, section, is_one_row, is_two_rows);
             if is_shown(section, CONTROLS) {
@@ -411,7 +413,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
             }
             if is_shown(section, TEXT_SECTION) {
                 write_section(ui, TEXT_SECTION, |ui| {
-                    ui.container(Style::new().row().wrap().gap(12), |ui| {
+                    ui.row(Style::new().wrap().gap(12), |ui| {
                         write_text(ui);
                         write_sample(ui, app);
                     });
@@ -516,59 +518,25 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
     }
 }
 
-fn apply_slider_input(frame: &Frame, app: &mut App) {
-    for event in frame.events() {
-        if let Some(pointer) = event.pointer() {
-            let is_held = (pointer.buttons & POINTER_BUTTON_PRIMARY) != 0;
-            match pointer.action {
-                POINTER_ACTION_DOWN if is_held && frame.clicked_id() == SLIDER => {
-                    app.is_dragging_slider = true;
-                }
-                POINTER_ACTION_MOVE | POINTER_ACTION_UP if !is_held => {
-                    app.is_dragging_slider = false
-                }
-                POINTER_ACTION_CANCEL => app.is_dragging_slider = false,
-                _ => {}
-            }
-            if app.is_dragging_slider
-                && let Some(watch) = frame.find_watch(SLIDER)
-            {
-                let x = pointer.x_subpx / SUBPX_PER_UNIT;
-                app.slider_permille = slider_permille_from_pointer(x, watch);
-            }
-        } else if event.kind == EVENT_KEY_DOWN
-            && frame.focused_id() == SLIDER
-            && let Some(key) = event.key()
-            && let Some(permille) = slider_permille_from_key(app.slider_permille, &key)
-        {
-            app.slider_permille = permille;
-        }
-    }
-}
-
 fn is_shown(section: u32, wanted: u32) -> bool {
     section == ALL || section == wanted
 }
 
 fn write_section(ui: &mut Ui, section: u32, content: impl FnOnce(&mut Ui)) {
     let theme = ui.theme;
-    ui.container(Style::new().row().expand_w().center_cross().gap(8), |ui| {
+    ui.row(Style::new().expand_w().center_cross().gap(8), |ui| {
         let label = Style::new().font_size(SECTION_RULE_PX);
         ui.text(label, SECTION_LABELS[section as usize]);
         ui.element(Style::new().expand_w().h(1).bg(theme.border));
     });
-    let body = Style::new()
-        .col()
-        .expand_w()
-        .gap(SECTION_GAP)
-        .pad(SECTION_PAD);
+    let body = Style::new().expand_w().gap(SECTION_GAP).pad(SECTION_PAD);
     ui.container(body, content);
 }
 
 fn write_bar(ui: &mut Ui, section: u32, is_one_row: bool, is_two_rows: bool) {
-    let bar = Style::new().col().expand_w().gap(8);
+    let bar = Style::new().expand_w().gap(8);
     ui.container(bar.sticky_y().bg(ui.theme.bg).id(BAR), |ui| {
-        ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
+        ui.row(Style::new().center_cross().expand_w().gap(8), |ui| {
             ui.text(Style::new().font_size(20), "Showcase");
             ui.badge(VERSION, Tone::Info);
             if is_one_row {
@@ -604,30 +572,25 @@ fn write_menu(ui: &mut Ui, section: u32) {
         .no_select()
         .bg(with_alpha(ui.theme.bg, MENU_BACKDROP_ALPHA))
         .id(MENU_BACKDROP);
-    let panel = ui
-        .style_panel()
-        .col()
-        .overlay()
-        .anchor_right()
-        .w(MENU_WIDTH);
+    let panel = ui.style_panel().overlay().anchor_right().w(MENU_WIDTH);
     let panel = panel.pad(12).gap(8).id(child_id(MENU_BACKDROP, 1));
     ui.container(backdrop, |ui| {
         ui.container(panel.offset(-16, MENU_TOP), |ui| {
-            write_sections(ui, section, Style::new().col().gap(4));
+            write_sections(ui, section, Style::new().gap(4));
             ui.button(OPEN_MODAL, "Open Modal", Variant::Primary);
         });
     });
 }
 
 fn write_controls(ui: &mut Ui, app: &mut App) {
-    ui.container(Style::new().row().center_cross().gap(8), |ui| {
+    ui.row(Style::new().center_cross().gap(8), |ui| {
         ui.button(PRIMARY, "Primary", Variant::Primary);
         ui.button(SECONDARY, "Secondary", Variant::Secondary);
         ui.button(GHOST, "Ghost", Variant::Ghost);
         ui.text(Style::new().w(CLICKS_TEXT_WIDTH), ("clicks: ", app.clicks));
     });
     ui.separator();
-    ui.container(Style::new().row().gap(4), |ui| {
+    ui.row(Style::new().gap(4), |ui| {
         for (index, icon) in ICONS.iter().enumerate() {
             ui.icon_button(item_id(ICON_ID_NAME, index as u32), *icon, Variant::Ghost);
         }
@@ -649,7 +612,7 @@ fn write_controls(ui: &mut Ui, app: &mut App) {
     ui.separator();
     write_fields(ui, app);
     ui.separator();
-    ui.container(Style::new().row().center_cross().gap(8), |ui| {
+    ui.row(Style::new().center_cross().gap(8), |ui| {
         ui.badge("Neutral", Tone::Neutral);
         ui.badge("Info", Tone::Info);
         ui.badge("Success", Tone::Success);
@@ -657,10 +620,10 @@ fn write_controls(ui: &mut Ui, app: &mut App) {
         ui.badge("Danger", Tone::Danger);
     });
     let theme = ui.theme;
-    let card = ui.style_panel().col().pad(12).gap(8).id(HOVER_CARD);
+    let card = ui.style_panel().pad(12).gap(8).id(HOVER_CARD);
     let hover = Paint::new().border(theme.primary, 2).shadow(8);
     ui.container(card.hover(hover), |ui| {
-        let line = Style::new().text_color(theme.text_muted);
+        let line = ui.style_text_muted();
         ui.text(line, "The Host paints this card under the pointer.");
         ui.button(CARD_BUTTON, "Press", Variant::Primary);
     });
@@ -668,8 +631,8 @@ fn write_controls(ui: &mut Ui, app: &mut App) {
 }
 
 fn write_widget_cards(ui: &mut Ui, app: &App) {
-    let card = ui.style_panel().col().pad(12).gap(8);
-    ui.container(Style::new().row().wrap().gap(12), |ui| {
+    let card = ui.style_panel().pad(12).gap(8);
+    ui.row(Style::new().wrap().gap(12), |ui| {
         ui.container(card, |ui| write_button_states(ui, app));
         ui.container(card.gap(6).radio_group(), |ui| {
             for (index, label) in SIZE_LABELS.iter().enumerate() {
@@ -697,7 +660,7 @@ fn write_button_states(ui: &mut Ui, app: &App) {
             ui.choice(id, choice.label, index == app.button_state);
         }
     });
-    ui.container(Style::new().row().center_cross().gap(8), |ui| {
+    ui.row(Style::new().center_cross().gap(8), |ui| {
         ui.button_state(SAVE, "Save", Variant::Primary, state);
         ui.icon_button_state(SYNC, icon::RELOAD, Variant::Secondary, state);
         ui.button(DISABLED_ID, "Disabled", Variant::Secondary);
@@ -705,23 +668,22 @@ fn write_button_states(ui: &mut Ui, app: &App) {
 }
 
 fn write_sliders(ui: &mut Ui, app: &App) {
-    ui.container(Style::new().row().center_cross().gap(12), |ui| {
-        ui.container(Style::new().col().w(SLIDER_WIDTH), |ui| {
+    ui.row(Style::new().center_cross().gap(12), |ui| {
+        ui.container(Style::new().w(SLIDER_WIDTH), |ui| {
             ui.slider(SLIDER, app.slider_permille);
         });
-        ui.container(Style::new().row().end_main().w(PERMILLE_TEXT_WIDTH), |ui| {
-            ui.text(Style::new(), (u32::from(app.slider_permille), " / 1000"));
+        ui.row(Style::new().end_main().w(PERMILLE_TEXT_WIDTH), |ui| {
+            ui.label((app.slider_permille, " / 1000"));
         });
     });
-    ui.container(Style::new().col().w(SLIDER_WIDTH), |ui| {
+    ui.container(Style::new().w(SLIDER_WIDTH), |ui| {
         ui.slider(DISABLED_ID, DISABLED_SLIDER_PERMILLE);
     });
 }
 
 fn write_disclosure(ui: &mut Ui, app: &App) {
-    let theme = ui.theme;
     ui.disclosure(DISCLOSURE, "More details", app.disclosure_open, |ui| {
-        let note = Style::new().wrap().text_color(theme.text_muted);
+        let note = ui.style_text_muted().wrap();
         ui.text(
             note,
             "A press on the header, or Enter or Space on it, opens and closes this part.",
@@ -736,15 +698,15 @@ fn write_disclosure(ui: &mut Ui, app: &App) {
 }
 
 fn write_cut_texts(ui: &mut Ui) {
-    ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
+    ui.row(Style::new().center_cross().expand_w().gap(8), |ui| {
         let title = Style::new().bold().ellipsis();
         ui.text(title, "A title longer than its card");
         ui.badge("New", Tone::Info);
     });
-    let note = Style::new()
+    let note = ui
+        .style_text_muted()
         .wrap()
         .ellipsis()
-        .text_color(ui.theme.text_muted)
         .max_h(TWO_LINES_HEIGHT);
     ui.text(
         note,
@@ -753,23 +715,23 @@ fn write_cut_texts(ui: &mut Ui) {
 }
 
 fn write_swatches(ui: &mut Ui) {
-    ui.container(Style::new().row().gap(12), |ui| {
+    ui.row(Style::new().gap(12), |ui| {
         for swatch in &SWATCHES {
-            ui.container(Style::new().col().center_cross().gap(4), |ui| {
+            ui.container(Style::new().center_cross().gap(4), |ui| {
                 let color = Style::new()
                     .w(SWATCH_SIZE)
                     .h(SWATCH_SIZE)
                     .radius(6)
                     .bg(swatch.color);
                 ui.element(color);
-                ui.text(Style::new(), swatch.label);
+                ui.label(swatch.label);
             });
         }
     });
 }
 
 fn write_fields(ui: &mut Ui, app: &mut App) {
-    ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
+    ui.row(Style::new().center_cross().expand_w().gap(8), |ui| {
         for (index, field) in app.fields.iter_mut().enumerate() {
             let id = item_id(FIELD_ID_NAME, index as u32);
             ui.text_field(id, field, "Type and press Enter");
@@ -778,7 +740,7 @@ fn write_fields(ui: &mut Ui, app: &mut App) {
     });
     let sent = Style::new().id(SENT);
     ui.text(sent, &app.sent);
-    ui.container(Style::new().row().center_cross().expand_w().gap(8), |ui| {
+    ui.row(Style::new().center_cross().expand_w().gap(8), |ui| {
         let password = ui.style_text_field(PASSWORD);
         let password = if app.shows_password {
             password
@@ -806,14 +768,14 @@ fn write_telemetry(ui: &mut Ui, app: &mut App, tick: u32) {
     } else {
         Tone::Danger
     };
-    ui.container(Style::new().row().center_cross().gap(8), |ui| {
+    ui.row(Style::new().center_cross().gap(8), |ui| {
         ui.icon_button(LESS, icon::MINUS, Variant::Secondary);
-        ui.container(Style::new().col().w(PROGRESS_WIDTH).id(PROGRESS), |ui| {
+        ui.container(Style::new().w(PROGRESS_WIDTH).id(PROGRESS), |ui| {
             ui.progress_bar(permille as u16, tone);
         });
         ui.icon_button(MORE, icon::PLUS, Variant::Secondary);
-        ui.container(Style::new().row().end_main().w(PERMILLE_TEXT_WIDTH), |ui| {
-            ui.text(Style::new(), (permille, " / ", PERMILLE_MAX));
+        ui.row(Style::new().end_main().w(PERMILLE_TEXT_WIDTH), |ui| {
+            ui.label((permille, " / ", PERMILLE_MAX));
         });
         ui.toggle(ANIMATE, "Animate", animating);
     });
@@ -828,14 +790,13 @@ fn advance_permille(app: &mut App, tick: u32) {
 }
 
 fn write_masonry(ui: &mut Ui) {
-    let theme = ui.theme;
     ui.container(Style::new().masonry().expand_w().gap(12), |ui| {
         for card in &CARDS {
-            let panel = ui.style_panel().col().pad(12).gap(8);
+            let panel = ui.style_panel().pad(12).gap(8);
             ui.container(panel.w(CARD_WIDTH).expand_w(), |ui| {
                 let title = Style::new();
                 ui.text(title, card.title);
-                let line = Style::new().text_color(theme.text_muted);
+                let line = ui.style_text_muted();
                 for text in &CARD_LINES[..card.line_count] {
                     ui.text(line.wrap().expand_w(), *text);
                 }
@@ -845,24 +806,24 @@ fn write_masonry(ui: &mut Ui) {
 }
 
 fn write_text(ui: &mut Ui) {
-    let panel = ui.style_panel().col().pad(12).gap(12);
+    let panel = ui.style_panel().pad(12).gap(12);
     ui.container(panel, |ui| {
         let text = Style::new();
         ui.text(text, "Text");
-        ui.container(Style::new().row().wrap().baseline_cross().gap(16), |ui| {
+        ui.row(Style::new().wrap().baseline_cross().gap(16), |ui| {
             for px in TEXT_SIZES {
                 ui.text(text.font_size(px as u16), (px, " px"));
             }
         });
         let body = text;
-        ui.container(Style::new().row().wrap().gap(16), |ui| {
+        ui.row(Style::new().wrap().gap(16), |ui| {
             ui.text(body.bold(), "Bold");
             ui.text(body.italic(), "Italic");
             ui.text(body.mono(), "Mono 0123456789");
             ui.text(body.underline(), "Underline");
             ui.text(body.strikethrough(), "Strikethrough");
         });
-        ui.container(Style::new().row().baseline_cross().gap(8), |ui| {
+        ui.row(Style::new().baseline_cross().gap(8), |ui| {
             for px in BASELINE_SIZES {
                 ui.text(text.font_size(px as u16), "Baseline");
             }
@@ -871,17 +832,17 @@ fn write_text(ui: &mut Ui) {
 }
 
 fn write_sample(ui: &mut Ui, app: &App) {
-    let panel = ui.style_panel().col().pad(12).gap(12);
+    let panel = ui.style_panel().pad(12).gap(12);
     ui.container(panel, |ui| {
-        ui.container(Style::new().row().center_cross().gap(8), |ui| {
+        ui.row(Style::new().center_cross().gap(8), |ui| {
             ui.button(MUCH_SMALLER, "-10", Variant::Secondary);
             ui.icon_button(SMALLER, icon::MINUS, Variant::Secondary);
             let value = Style::new().w(80);
-            ui.text(value, (u32::from(app.sample_px), " px"));
+            ui.text(value, (app.sample_px, " px"));
             ui.icon_button(LARGER, icon::PLUS, Variant::Secondary);
             ui.button(MUCH_LARGER, "+10", Variant::Secondary);
         });
-        ui.container(Style::new().row().wrap().gap(16), |ui| {
+        ui.row(Style::new().wrap().gap(16), |ui| {
             for (index, style) in SAMPLE_STYLES.iter().enumerate() {
                 let id = item_id(SAMPLE_STYLE_ID_NAME, index as u32);
                 ui.toggle(id, style.label, app.sample_styles[index]);
@@ -898,7 +859,7 @@ fn write_sample(ui: &mut Ui, app: &App) {
 }
 
 fn write_picture(ui: &mut Ui) {
-    let panel = ui.style_panel().col().pad(12).gap(8);
+    let panel = ui.style_panel().pad(12).gap(8);
     ui.container(panel, |ui| {
         let title = Style::new();
         ui.text(title, "Picture");
@@ -914,7 +875,7 @@ fn write_picture(ui: &mut Ui) {
 
 fn write_gallery(ui: &mut Ui, app: &App) {
     let theme = ui.theme;
-    let panel = ui.style_panel().col().expand_w().pad(12).gap(12);
+    let panel = ui.style_panel().expand_w().pad(12).gap(12);
     ui.container(panel, |ui| {
         let title = Style::new().bold();
         let row = Style::new().row().wrap().gap(12);
@@ -928,7 +889,7 @@ fn write_gallery(ui: &mut Ui, app: &App) {
             write_captioned(ui, "bg primary", |ui| ui.image_bytes(on_primary, NAK_MARK));
             let faded = square.opacity(MARK_OPACITY).id(mark_id(2));
             write_captioned(ui, "opacity 128 on active", |ui| {
-                let backdrop = Style::new().col().bg(theme.surface_active);
+                let backdrop = Style::new().bg(theme.surface_active);
                 ui.container(backdrop, |ui| ui.image_bytes(faded, NAK_MARK));
             });
         });
@@ -1008,7 +969,7 @@ fn write_gallery(ui: &mut Ui, app: &App) {
                 .gap(12);
             ui.container(label.center_cross(), |ui| {
                 ui.text(Style::new().bold(), (app.photo + 1, " / ", PHOTO_COUNT));
-                ui.text(Style::new(), selected.format);
+                ui.label(selected.format);
             });
             ui.button(PHOTO_NEXT, "Next", Variant::Secondary);
         });
@@ -1033,9 +994,9 @@ fn write_gallery(ui: &mut Ui, app: &App) {
 }
 
 fn write_captioned(ui: &mut Ui, caption: &str, write_picture: impl FnOnce(&mut Ui)) {
-    ui.container(Style::new().col().center_cross().gap(6), |ui| {
+    ui.container(Style::new().center_cross().gap(6), |ui| {
         write_picture(ui);
-        ui.text(Style::new(), caption);
+        ui.label(caption);
     });
 }
 
@@ -1052,12 +1013,12 @@ fn write_canvas(frame: &Frame, ui: &mut Ui, app: &mut App) {
         paint_canvas(&mut app.canvas, size);
     }
     let [w, h] = size;
-    let panel = ui.style_panel().col().expand_w().pad(12).gap(8);
+    let panel = ui.style_panel().expand_w().pad(12).gap(8);
     ui.container(panel, |ui| {
         let text = Style::new();
         ui.text(text, "Canvas");
         ui.text(text, ("View ", view_w, " x ", view_h));
-        ui.text(text, (u32::from(w), " x ", u32::from(h), " device pixels"));
+        ui.text(text, (w, " x ", h, " device pixels"));
         let canvas = Style::new()
             .id(CANVAS)
             .watch_size_and_visibility()
@@ -1133,12 +1094,9 @@ fn write_fluid(ui: &mut Ui) {
     let [pad_floor, pad] = FLUID_PADDING;
     let [gap_floor, gap] = FLUID_GAP;
     let [radius_floor, radius] = FLUID_RADIUS;
-    let page = Style::new()
-        .col()
-        .expand_w()
-        .cq_track(FLUID_FLOOR, FLUID_CEIL);
+    let page = Style::new().expand_w().cq_track(FLUID_FLOOR, FLUID_CEIL);
     ui.container(page.cq_name(FLUID_PAGE), |ui| {
-        let card = ui.style_panel().id(FLUID_CARD).col().expand_w();
+        let card = ui.style_panel().id(FLUID_CARD).expand_w();
         let card = card
             .cq_pad(pad_floor, pad)
             .cq_gap(gap_floor, gap)
@@ -1155,9 +1113,9 @@ fn write_fluid(ui: &mut Ui) {
                 ui.text(title, "Fluid");
             });
             let [body_floor, body] = FLUID_BODY_PX;
-            let text = Style::new().text_color(theme.text_muted).wrap().expand_w();
+            let text = ui.style_text_muted().wrap().expand_w();
             ui.text(text.cq_font_size(body_floor, body), FLUID_BODY);
-            let fluid_box = Style::new().col().expand_w();
+            let fluid_box = Style::new().expand_w();
             let fluid_box = fluid_box.bg(theme.bg).border(theme.surface_active, 1);
             let fluid_box = fluid_box.pad(pad_floor).gap(gap_floor).radius(radius_floor);
             let fluid_box = fluid_box.max_w(FLUID_BOX_CEIL);
@@ -1179,14 +1137,10 @@ fn write_scroll(ui: &mut Ui, app: &App) {
     let theme = ui.theme;
     let title = Style::new().font_size(SCROLL_TITLE_PX).bold();
     let row = Style::new().pad(SCROLL_ROW_PAD);
-    let card = ui.style_panel().col().pad(12).gap(8);
-    let pane = Style::new()
-        .col()
-        .expand_h()
-        .bg(theme.bg)
-        .border(theme.border, 1);
+    let card = ui.style_panel().pad(12).gap(8);
+    let pane = Style::new().expand_h().bg(theme.bg).border(theme.border, 1);
     let pane = pane.scroll_y();
-    ui.container(Style::new().row().wrap().expand_w().gap(12), |ui| {
+    ui.row(Style::new().wrap().expand_w().gap(12), |ui| {
         ui.container(card.w(MAX_H_CARD_W).max_h(SCROLL_CARD_H), |ui| {
             ui.text(title, "At most 320 px");
             ui.container(pane.expand_w().id(CARD_LIST), |ui| {
@@ -1197,15 +1151,13 @@ fn write_scroll(ui: &mut Ui, app: &App) {
         });
         ui.container(card.w(VIRTUAL_CARD_W), |ui| {
             ui.text(title, "100,000 rows");
-            let [first, end] = app.virtual_rows;
-            let above_h = first * VIRTUAL_ROW_ESTIMATE;
-            let below_h = (VIRTUAL_ROWS - end) * VIRTUAL_ROW_ESTIMATE;
-            let scroll_box = Style::new().col().expand_w().h(VIRTUAL_LIST_H).scroll_y();
+            let rows = app.virtual_rows;
+            let scroll_box = Style::new().expand_w().h(VIRTUAL_LIST_H).scroll_y();
             let scroll_box = scroll_box.bg(theme.bg).border(theme.border, 1);
             ui.container(scroll_box.id(VIRTUAL_BOX), |ui| {
-                let list = Style::new().virtual_list(above_h, below_h);
+                let list = Style::new().virtual_list(rows.above_h, rows.below_h);
                 ui.container(list.id(VIRTUAL_LIST), |ui| {
-                    for number in first..end {
+                    for number in rows.range() {
                         write_virtual_row(ui, row, number);
                     }
                 });
@@ -1236,7 +1188,7 @@ fn write_scroll(ui: &mut Ui, app: &App) {
                     ui.text(message.id(item_id(CHAT_ID_NAME, number)), text);
                 }
             });
-            ui.container(Style::new().row().gap(8), |ui| {
+            ui.row(Style::new().gap(8), |ui| {
                 ui.button(LOAD_OLDER, "Load older", Variant::Secondary);
                 ui.button(NEW_MESSAGE, "New message", Variant::Primary);
             });
@@ -1246,11 +1198,8 @@ fn write_scroll(ui: &mut Ui, app: &App) {
 }
 
 fn write_virtual_row(ui: &mut Ui, row: Style, number: u32) {
-    let note = Style::new().text_color(ui.theme.text_muted);
-    let row = row
-        .col()
-        .expand_w()
-        .id(item_id(VIRTUAL_ROW_ID_NAME, number));
+    let note = ui.style_text_muted();
+    let row = row.expand_w().id(LONG_LIST.row_id(number));
     ui.container(row, |ui| {
         ui.text(Style::new().bold(), ("Row ", number + 1));
         for line in 1..=number % 3 {
@@ -1259,42 +1208,17 @@ fn write_virtual_row(ui: &mut Ui, row: Style, number: u32) {
     });
 }
 
-fn calculate_virtual_rows(entry: Option<&WatchEntry>, [first, end]: [u32; 2]) -> [u32; 2] {
-    let Some(entry) = entry else {
-        let rows = (2 * u32::from(VIRTUAL_LIST_H)).div_ceil(VIRTUAL_ROW_ESTIMATE);
-        return [0, rows.min(VIRTUAL_ROWS)];
-    };
-    let written = end.saturating_sub(first);
-    let row_h = (entry.rendered_h.checked_div(written)).map_or(VIRTUAL_ROW_ESTIMATE, |h| h.max(1));
-    let anchor = item_index(entry.anchor_id, VIRTUAL_ROW_ID_NAME).filter(|&row| row < VIRTUAL_ROWS);
-    let (anchor, anchor_offset) = match anchor {
-        Some(row) => (row, i64::from(entry.anchor_offset)),
-        None => {
-            let scroll_y = entry.scroll_y.max(0) as u32;
-            let row = (scroll_y / VIRTUAL_ROW_ESTIMATE).min(VIRTUAL_ROWS - 1);
-            let top = i64::from(row * VIRTUAL_ROW_ESTIMATE);
-            (row, top - i64::from(scroll_y))
-        }
-    };
-    let h = i64::from(entry.h);
-    let above = (h + anchor_offset).max(0) as u32;
-    let below = (2 * h - anchor_offset).max(h) as u32;
-    let first = anchor.saturating_sub(above.div_ceil(row_h));
-    let end = anchor.saturating_add(below.div_ceil(row_h).max(1));
-    [first, end.min(VIRTUAL_ROWS)]
-}
-
 fn write_nested_lists(ui: &mut Ui, card: Style, title: Style, row: Style) {
     let theme = ui.theme;
     ui.container(card.w(NESTED_CARD_W), |ui| {
         ui.text(title, "A list in a list");
-        let outer = Style::new().col().expand_w().expand_h().bg(theme.bg);
+        let outer = Style::new().expand_w().expand_h().bg(theme.bg);
         let outer = outer.border(theme.border, 1).scroll_y();
         ui.container(outer.id(OUTER_LIST), |ui| {
             for number in 1..=OUTER_ROWS {
                 ui.text(row, ("Outer row ", number));
                 if number == INNER_AT_ROW {
-                    let inner = Style::new().col().expand_w().h(INNER_LIST_H);
+                    let inner = Style::new().expand_w().h(INNER_LIST_H);
                     let inner = inner.bg(theme.surface).border(theme.primary, 1);
                     ui.container(inner.scroll_y().id(INNER_LIST), |ui| {
                         for number in 1..=INNER_ROWS {
@@ -1309,14 +1233,14 @@ fn write_nested_lists(ui: &mut Ui, card: Style, title: Style, row: Style) {
 
 fn write_sideways_scrolls(ui: &mut Ui, title: Style, row: Style) {
     let theme = ui.theme;
-    let card = ui.style_panel().col().h(SIDEWAYS_CARD_H).pad(12).gap(8);
+    let card = ui.style_panel().h(SIDEWAYS_CARD_H).pad(12).gap(8);
     let code = Style::new().mono();
     let frame = Style::new().bg(theme.bg).border(theme.border, 1);
     let cell = row.w(TABLE_CELL_W);
     ui.container(card.w(TABLE_CARD_W), |ui| {
         ui.text(title, "A wide table");
-        ui.text(code, "col().scroll_x(), rows of fixed cells");
-        let table = frame.col().expand_w().expand_h().scroll_x();
+        ui.text(code, "scroll_x(), rows of fixed cells");
+        let table = frame.expand_w().expand_h().scroll_x();
         ui.container(table.id(WIDE_TABLE), |ui| {
             let header = Style::new().row().bg(theme.surface).sticky_y();
             let region_cell = cell.bg(theme.surface).sticky_x();
@@ -1327,7 +1251,7 @@ fn write_sideways_scrolls(ui: &mut Ui, title: Style, row: Style) {
                 }
             });
             for (index, region) in REGIONS.iter().enumerate() {
-                ui.container(Style::new().row(), |ui| {
+                ui.row(Style::new(), |ui| {
                     let id = item_id(REGION_ID_NAME, index as u32);
                     ui.text(region_cell.id(id), *region);
                     for month in 0..MONTHS.len() {
@@ -1343,12 +1267,7 @@ fn write_sideways_scrolls(ui: &mut Ui, title: Style, row: Style) {
         ui.text(code, "row().scroll_x(), cards of w(140)");
         let strip = frame.row().expand_w().expand_h().pad(8).gap(8).scroll_x();
         ui.container(strip.id(CAROUSEL), |ui| {
-            let item = Style::new()
-                .col()
-                .w(CAROUSEL_ITEM_W)
-                .expand_h()
-                .pad(8)
-                .radius(6);
+            let item = Style::new().w(CAROUSEL_ITEM_W).expand_h().pad(8).radius(6);
             let item = item.bg(theme.surface).border(theme.primary, 1);
             for number in 1..=CAROUSEL_ITEMS {
                 ui.container(item, |ui| {
@@ -1359,8 +1278,8 @@ fn write_sideways_scrolls(ui: &mut Ui, title: Style, row: Style) {
     });
     ui.container(card.w(MAP_CARD_W), |ui| {
         ui.text(title, "Both axes");
-        ui.text(code, "col().scroll_x().scroll_y()");
-        let map = frame.col().expand_w().expand_h().scroll_x().scroll_y();
+        ui.text(code, "scroll_x().scroll_y()");
+        let map = frame.expand_w().expand_h().scroll_x().scroll_y();
         ui.container(map.id(MAP), |ui| {
             let line = Style::new().row();
             let cell = row.w(MAP_CELL_W);
@@ -1396,10 +1315,9 @@ fn calculate_map_value(number: u32, column: u32) -> u32 {
 }
 
 fn write_modal(ui: &mut Ui) {
-    let theme = ui.theme;
     ui.modal(MODAL_BACKDROP, MODAL_WIDTH, |ui| {
         ui.text(Style::new().font_size(20), "Modal");
-        let body = Style::new().text_color(theme.text_muted);
+        let body = ui.style_text_muted();
         ui.text(body, "Close it here or click outside.");
         ui.button(CLOSE_MODAL, "Close", Variant::Primary);
     });
@@ -1454,12 +1372,12 @@ nak_main!(
         sample_styles: [false; SAMPLE_STYLES.len()],
         chat_messages: 0,
         older_messages: 0,
-        virtual_rows: [0; 2],
+        virtual_rows: VirtualRows::new(),
         photo: 0,
         button_state: 0,
         size: 0,
         slider_permille: 0,
-        is_dragging_slider: false,
+        dragged_slider: 0,
         disclosure_open: false,
         link_presses: 0,
     },

@@ -30,7 +30,7 @@ fn render(_frame: &Frame, ui: &mut Ui) {
         counter.write(frames);
         frames
     };
-    ui.text(Style::new(), format_args!("frames: {frames} at {addr:#x}"));
+    ui.label(format_args!("frames: {frames} at {addr:#x}"));
     if frames.is_multiple_of(PAINTS_PERIOD) {
         write_paints(ui);
     } else if frames.is_multiple_of(OVERSIZED_PARTS_PERIOD) {
@@ -52,7 +52,7 @@ fn write_nodes(ui: &mut Ui) {
 
 fn write_numbers(ui: &mut Ui) {
     for offset in 0..NUMBERS {
-        ui.text(Style::new(), u32::MAX - offset);
+        ui.label(u32::MAX - offset);
     }
 }
 
@@ -68,7 +68,7 @@ fn write_paints(ui: &mut Ui) {
 fn write_oversized_parts(ui: &mut Ui, frames: u32) {
     let oversized = [b' '; OVERSIZED_PART_LEN];
     let text = core::str::from_utf8(&oversized).unwrap_or_default();
-    ui.text(Style::new(), (text, frames));
+    ui.label((text, frames));
     ui.element(Style::new().w(8).h(8));
 }
 

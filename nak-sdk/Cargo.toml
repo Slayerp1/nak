@@ -13,5 +13,8 @@ categories = ["gui", "no-std", "rendering"]
 nak-abi.workspace = true
 nak-ui.workspace = true
 
+[dev-dependencies]
+bytemuck.workspace = true
+
 [lints]
 workspace = true

@@ -971,7 +971,7 @@ impl View {
                 };
                 self.has_unsolved_frame = true;
                 self.solve_cache.forget();
-                let mut ui = self.solver.begin_host_frame(context.hover_id);
+                let mut ui = self.solver.begin_host_frame(context.hover_ids[0]);
                 build_status_page(&mut ui, &address, status);
                 record_host_frame(timings, started);
                 return None;

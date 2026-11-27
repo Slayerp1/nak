@@ -541,15 +541,15 @@ fn build_virtual_list_frame(first_row: u32, is_virtual: bool) -> HostFrame {
     let above_h = first_row * VIRTUAL_ROW_ESTIMATE;
     let rows = first_row..first_row + VIRTUAL_WRITTEN_ROWS;
     build_host_frame(|ui| {
-        ui.container(Style::new().col(), |ui| {
-            let scroll_box = Style::new().w(LIST_W).h(LONG_LIST_BOX_H).col().scroll_y();
+        ui.container(Style::new(), |ui| {
+            let scroll_box = Style::new().w(LIST_W).h(LONG_LIST_BOX_H).scroll_y();
             ui.container(scroll_box.id(item_id(VIRTUAL_BOX_ID_NAME, 0)), |ui| {
                 if is_virtual {
                     let list = Style::new().virtual_list(above_h, VIRTUAL_BELOW_PX.into());
                     let list = list.id(item_id(VIRTUAL_LIST_ID_NAME, 0));
                     ui.container(list, |ui| write_list_rows(ui, rows));
                 } else {
-                    ui.container(Style::new().col().expand_w(), |ui| {
+                    ui.container(Style::new().expand_w(), |ui| {
                         ui.element(Style::new().h(above_h as u16));
                         write_list_rows(ui, rows);
                         ui.element(Style::new().h(VIRTUAL_BELOW_PX));
@@ -1506,7 +1506,6 @@ fn measure_doom_timedemo() {
                 viewport_w: 1030,
                 viewport_h: 700,
                 timestamp_us: 1_000_000 + call * 4_000,
-                hover_id,
                 hover_ids: [hover_id, 0, 0, 0, 0, 0],
                 clicked_id: if call == click { timedemo } else { 0 },
                 ..FrameContext::default()

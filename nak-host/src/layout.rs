@@ -1791,7 +1791,6 @@ impl LayoutSolver {
         let mut hover_ids = [0; FRAME_HOVER_IDS];
         hover_ids[0] = hot_id;
         let frame = FrameContext {
-            hover_id: hot_id,
             hover_ids,
             ..FrameContext::default()
         };

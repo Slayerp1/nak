@@ -203,9 +203,11 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     let card_count = app.card_count;
     let step = app.step;
     let masonry = app.layout == Layout::Masonry;
-    let theme = ui.theme;
-    ui.container(Style::new().col().scroll_y().bg(theme.bg), |ui| {
-        let page = Style::new().col().expand_w().pad_xy(PAGE_PADDING, 0);
+    ui.container(ui.style_page(), |ui| {
+        let page = Style::new()
+            .expand_w()
+            .pad_xy(PAGE_PADDING, 0)
+            .pad_bottom(PAGE_PADDING);
         ui.container(page, |ui| {
             write_bar(ui, app);
             if app.is_virtual {
@@ -226,7 +228,6 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
                     }
                 });
             }
-            ui.element(Style::new().h(PAGE_PADDING));
         });
     });
 }
@@ -292,12 +293,7 @@ fn write_u32_into_count_text(count_text: &mut TextBuffer<COUNT_FIELD_BYTES>, mut
 
 fn write_bar(ui: &mut Ui, app: &mut App) {
     let theme = ui.theme;
-    let bar = Style::new()
-        .sticky_y()
-        .col()
-        .expand_w()
-        .bg(theme.bg)
-        .id(BAR);
+    let bar = Style::new().sticky_y().expand_w().bg(theme.bg).id(BAR);
     ui.container(bar, |ui| {
         ui.element(Style::new().h(BAR_TOP_PADDING));
         let row = Style::new()
@@ -309,7 +305,7 @@ fn write_bar(ui: &mut Ui, app: &mut App) {
             .min_h(BAR_ROW_HEIGHT);
         ui.container(row, |ui| {
             ui.text(Style::new().font_size(20), "Dashboard");
-            ui.container(Style::new().row().center_cross().gap(6), |ui| {
+            ui.row(Style::new().center_cross().gap(6), |ui| {
                 let count_field = Style::new()
                     .row()
                     .center_cross()
@@ -321,7 +317,7 @@ fn write_bar(ui: &mut Ui, app: &mut App) {
                     .bg(theme.surface)
                     .border(theme.border, 1);
                 ui.text_input(count_field, &mut app.count_text, "");
-                ui.text(Style::new().text_color(theme.text_muted), "cards");
+                ui.text(ui.style_text_muted(), "cards");
             });
             ui.container(ui.style_choice_group(), |ui| {
                 ui.choice(GRID_CHOICE, "Grid", app.layout == Layout::Grid);
@@ -476,7 +472,7 @@ fn write_virtual_masonry(ui: &mut Ui, app: &App, board: Option<&WatchEntry>, fir
         let lanes = Style::new().row().expand_w().gap(BOARD_GAP);
         ui.container(lanes, |ui| {
             for (lane, &first_top) in first_tops[..lane_count].iter().enumerate() {
-                ui.container(Style::new().col().expand_w(), |ui| {
+                ui.container(Style::new().expand_w(), |ui| {
                     if first_top != u32::MAX && first_top > above_h {
                         ui.element(Style::new().h((first_top - above_h) as u16));
                     }
@@ -490,10 +486,7 @@ fn write_virtual_masonry(ui: &mut Ui, app: &App, board: Option<&WatchEntry>, fir
                         }
                         is_first = false;
                         let is_measured = masonry.heights[index as usize] != 0 && !app.live;
-                        let card = Style::new()
-                            .col()
-                            .expand_w()
-                            .id(item_id(CARD_ID_NAME, index));
+                        let card = Style::new().expand_w().id(item_id(CARD_ID_NAME, index));
                         let card = if is_measured {
                             card
                         } else {
@@ -522,16 +515,11 @@ fn write_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {
         FALLING_DELTAS[delta_slot]
     };
     let delta_color = if rising { theme.success } else { theme.danger };
-    let panel = ui
-        .style_panel()
-        .col()
-        .w(CARD_WIDTH)
-        .pad(CARD_PADDING)
-        .gap(8);
+    let panel = ui.style_panel().w(CARD_WIDTH).pad(CARD_PADDING).gap(8);
     let panel = if masonry { panel.expand_w() } else { panel };
     let note = NOTES[slot_idx];
     ui.container(panel, |ui| {
-        ui.container(Style::new().row().expand_w().center_cross().gap(8), |ui| {
+        ui.row(Style::new().expand_w().center_cross().gap(8), |ui| {
             let title = Style::new().wrap().expand_w();
             ui.text(title, TITLES[slot_idx]);
             ui.text(ui.style_badge(status.tone), status.label);
@@ -541,10 +529,10 @@ fn write_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {
         ui.text(Style::new().text_color(delta_color), delta);
         ui.progress_bar(permille, status.tone);
         if !note.is_empty() {
-            let note_style = Style::new().wrap().expand_w().text_color(theme.text_muted);
+            let note_style = ui.style_text_muted().wrap().expand_w();
             ui.text(note_style, note);
         }
-        ui.container(Style::new().row().gap(8), |ui| {
+        ui.row(Style::new().gap(8), |ui| {
             let open = ui.style_button(item_id(OPEN_ID_NAME, index), Variant::Secondary);
             ui.text(open, "Open");
         });

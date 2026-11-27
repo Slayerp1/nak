@@ -2307,7 +2307,7 @@ impl Shell {
 
         let metrics = &mut self.fonts.metrics;
         let mut ui = self.shell_solver.begin_host_frame(self.shell_hot_id);
-        ui.container(Style::new().col(), |ui| {
+        ui.container(Style::new(), |ui| {
             write_window_bar(
                 ui,
                 metrics,
@@ -2342,9 +2342,13 @@ impl Shell {
                 );
             }
             if devtools.visible {
-                ui.container(Style::new().overlay().col().expand_w().expand_h(), |ui| {
-                    ui.element(Style::new().h(BAR_HEIGHT));
-                    let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
+                let overlay = Style::new()
+                    .overlay()
+                    .expand_w()
+                    .expand_h()
+                    .pad_top(BAR_HEIGHT);
+                ui.container(overlay, |ui| {
+                    let layer = Style::new().expand_w().expand_h().pad(BODY_PADDING);
                     ui.container(layer, |ui| {
                         write_devtools(ui, devtools, tab, inspected, default_zoom_pct);
                     });
@@ -4000,7 +4004,7 @@ impl Shell {
             scale_permille,
             mouse_x,
             mouse_y,
-            hover_id: view.input.hover_ids[0],
+            pressed_id: view.input.pressed_id,
             hover_ids: view.input.hover_ids,
             clicked_id,
             timestamp_us: self.calculate_clock_us(Instant::now()),

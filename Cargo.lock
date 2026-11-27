@@ -787,6 +787,7 @@ dependencies = [
 name = "nak-sdk"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "nak-abi",
  "nak-ui",
 ]

@@ -575,7 +575,6 @@ fn write_page(frame: &Frame, ui: &mut Ui, game: &Game) {
     let picture_h = picture_w * u32::from(SCREEN_HEIGHT) / u32::from(SCREEN_WIDTH);
     let [picture_w, picture_h] = [picture_w, picture_h].map(|size| size as u16);
     let page = Style::new()
-        .col()
         .expand_w()
         .expand_h()
         .center_main()
@@ -610,7 +609,6 @@ fn write_stop_card(ui: &mut Ui, stop: Stop, width: u16, height: u16) {
     let theme = ui.theme;
     let card = ui
         .style_panel()
-        .col()
         .center_main()
         .center_cross()
         .w(width)

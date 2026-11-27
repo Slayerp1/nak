@@ -203,7 +203,6 @@ pub(super) fn write_dividers(
             });
         } else {
             let band = band
-                .col()
                 .offset(line.min_x, line.min_y - band_offset)
                 .w(line.get_width())
                 .h(band_px);
@@ -228,7 +227,6 @@ pub(super) fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: b
     ui.container(place, |ui| {
         let panel = ui
             .style_panel()
-            .col()
             .w(MENU_WIDTH)
             .pad(MENU_PADDING)
             .gap(MENU_GAP)
@@ -379,7 +377,6 @@ fn write_cell(
         || view.bar_reveal != BarReveal::None;
     let cell = Style::new()
         .overlay()
-        .col()
         .offset(rect.min_x, rect.min_y)
         .w(rect.get_width())
         .h(rect.get_height());
@@ -390,11 +387,7 @@ fn write_cell(
         if !has_banners {
             return;
         }
-        let banners = Style::new()
-            .col()
-            .expand_w()
-            .pad(BODY_PADDING)
-            .gap(BANNER_GAP);
+        let banners = Style::new().expand_w().pad(BODY_PADDING).gap(BANNER_GAP);
         ui.container(banners, |ui| {
             if let Some(text) = open_error {
                 ui.banner(Tone::Danger, text, |ui| {

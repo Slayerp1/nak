@@ -280,7 +280,6 @@ pub(super) fn write_devtools(
     let current = devtools.tab;
     let panel = ui
         .style_panel()
-        .col()
         .overlay()
         .anchor_right()
         .anchor_bottom()
@@ -303,7 +302,7 @@ pub(super) fn write_devtools(
             }
         });
         ui.container(
-            Style::new().col().expand_w().gap(DEVTOOLS_ROW_GAP),
+            Style::new().expand_w().gap(DEVTOOLS_ROW_GAP),
             |ui| match current {
                 DevToolsTab::Performance => {
                     write_performance_rows(ui, devtools, tab.get_active_view())
@@ -697,11 +696,11 @@ fn write_row_with(
     key: &str,
     value: impl FnOnce(&mut Ui<&mut LayoutSolver>),
 ) {
-    ui.container(row.row().expand_w().gap(8), |ui| {
-        let key_style = Style::new()
+    ui.row(row.expand_w().gap(8), |ui| {
+        let key_style = ui
+            .style_text_muted()
             .w(DEVTOOLS_KEY_WIDTH)
-            .font_size(DEVTOOLS_FONT_SIZE)
-            .text_color(ui.theme.text_muted);
+            .font_size(DEVTOOLS_FONT_SIZE);
         ui.text(key_style, key);
         value(ui);
     });

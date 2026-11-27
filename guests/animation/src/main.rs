@@ -40,16 +40,16 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
         ui.request_redraw();
     }
     let theme = ui.theme;
-    let root = Style::new().col().pad(24).gap(16).bg(theme.bg);
+    let root = Style::new().pad(24).gap(16).bg(theme.bg);
     ui.container(root, |ui| {
         ui.text(Style::new().font_size(24), "Animation");
-        let panel = ui.style_panel().col().w(TRACK_WIDTH + 48).pad(24).gap(16);
+        let panel = ui.style_panel().w(TRACK_WIDTH + 48).pad(24).gap(16);
         ui.container(panel, |ui| {
             write_clock(ui, app.elapsed_us);
             write_track(ui, app.elapsed_us);
             let fill = (app.elapsed_us % FILL_US * 1000 / FILL_US) as u16;
             ui.progress_bar(fill, Tone::Info);
-            ui.container(Style::new().row().gap(8), |ui| {
+            ui.row(Style::new().gap(8), |ui| {
                 let label = if app.running { "Pause" } else { "Play" };
                 let play = ui.style_button(PAUSE, Variant::Primary).w(PLAY_WIDTH);
                 ui.text(play, label);
@@ -65,7 +65,7 @@ fn write_clock(ui: &mut Ui, elapsed_us: u64) {
     let digit = char::from(b'0' + (tenths % 10) as u8);
     let spinner = SPINNER[(elapsed_us / SPIN_STEP_US) as usize % SPINNER.len()];
     let number = Style::new().font_size(24);
-    ui.container(Style::new().row().center_cross().gap(16), |ui| {
+    ui.row(Style::new().center_cross().gap(16), |ui| {
         ui.text(number.w(DOT_SIZE), spinner);
         ui.text(number, (seconds, '.', digit, " s"));
     });

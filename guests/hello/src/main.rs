@@ -17,7 +17,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     }
 
     // === Step 2. Emit the UI tree ===
-    ui.container(Style::new().col().pad(16).gap(8).bg(0x1E1E_2EFF), |ui| {
+    ui.container(Style::new().pad(16).gap(8).bg(0x1E1E_2EFF), |ui| {
         ui.text(Style::new().font_size(20).text_color(0xFFFF_FFFF), GREETING);
         let button = Style::new()
             .id(BUTTON)

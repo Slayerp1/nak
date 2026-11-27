@@ -78,9 +78,9 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 2. Emit the UI tree ===
     // Copy the &'static Theme reference once so closures can use it concisely.
     let theme = ui.theme;
-    ui.container(Style::new().col().pad(24).gap(12).bg(theme.bg), |ui| {
+    ui.container(Style::new().pad(24).gap(12).bg(theme.bg), |ui| {
         ui.button(ADD, "Add", Variant::Primary);
-        ui.text(Style::new(), ("Clicks: ", app.clicks));
+        ui.label(("Clicks: ", app.clicks));
     });
 }
 
@@ -189,16 +189,16 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 
 ### Layout, styles, and IDs
 
-- **Tree and root:** `ui.container(style, |ui| ...)` creates a parent node whose children are emitted inside the closure. The first element is the root container.
+- **Tree and root:** `ui.container(style, |ui| ...)` creates a parent node whose children are emitted inside the closure, top to bottom. `ui.row(style, |ui| ...)` lays them out left to right. The first element is the root container, and `ui.style_page()` gives a root that scrolls over `theme.bg`.
 - **Scrolling:** A container scrolls vertically only with `Style::scroll_y()`, and the root needs it too. Any other container cuts off what overflows its box. A scroll container other than the root needs an ID that no other scroll container of the frame uses. The client keeps its scroll by that ID from frame to frame. A frame that breaks this fails with an error that names the element. Give a pane `expand_h().scroll_y()` to fill the height its parent has left and scroll the rest. `hide_scrollbar()` leaves the scrollbar undrawn, and the container still scrolls. `Style::scroll_x()` scrolls a container sideways by the same rules. In a `.scroll_x()` column, a row of fixed cells keeps its width, and wrapping text wraps at the container. `Style::stick_to_bottom()` keeps a chat or a log at its bottom while new content arrives. A scroll up lets it go, and `End` holds it at the bottom again. A scrolled container keeps the element in view where it was when content above it grows or shrinks, as browsers do. That element needs an ID. Give rows IDs that stay with them, such as `item_id("msg", n)` counted from the bottom for older messages. The `Scroll` section of [`showcase`](showcase/src/main.rs) uses all of them except `hide_scrollbar()`.
-- **Long lists:** `Style::virtual_list(above_h, below_h)` makes a column that holds only the rows near the view. It fills the width of its parent, and a narrower list sets `max_w`. Put it inside a scroll container with an ID, such as a `col().h(300).scroll_y()`, or in a page that scrolls. Give the list an ID and no height. `above_h` is your estimate of the height of the rows above the first row you write. `below_h` is the same for the rows after the last one. Each is 0 where that end of the list is written. The client scrolls over every row and runs `render` when the view nears an end of your rows. Read the list with `frame.find_watch(LIST)`. Its `h` is the height of the view, and its `scroll_y` the top of the view inside the list. Write rows around the row of its `anchor_id`, which `item_index(anchor_id, "row")` gives. Write `(h + anchor_offset).max(0)` of height above that row and `(2 * h - anchor_offset).max(h)` from its top down. Count rows by `rendered_h / rows_written` of your last frame. Count by your estimate before the first entry, and when your last frame wrote no row. With an `anchor_id` of 0, start at the row your estimate puts at `scroll_y.max(0)`, at most the last row. End the range at the count of rows. `above_h` is the first written row times your estimate of a row and its gap. `below_h` is the rows after the last written row times the same. The client keeps the row on screen in place when an estimate is off. The `100,000 rows` card of [`showcase`](showcase/src/main.rs) follows these steps.
+- **Long lists:** `Style::virtual_list(above_h, below_h)` makes a column that holds only the rows near the view. It fills the width of its parent, and a narrower list sets `max_w`. Put it in a scroll container with an ID, such as `h(300).scroll_y()`, or in a page that scrolls. Give the list an ID and no height. A `const VirtualList` holds the count of rows and your estimate of a row with its gap. It also holds the height the first frame fills and the name of the row IDs. Keep a `VirtualRows` in `App` and call its `update` with `frame.find_watch(LIST)` at the top of `render`. Write the rows of its `range()` with the IDs of `row_id(index)`, and pass its `above_h` and `below_h` to `virtual_list`. The client scrolls over every row and runs `render` when the view nears an end of your rows. The `100,000 rows` card of [`showcase`](showcase/src/main.rs) does this.
 - **Sticky headers and bars:** `Style::sticky_y()` keeps an element in the flow and holds it at the top while its scroll container scrolls. It sticks to the nearest container above it that scrolls on y, or to the page. It never leaves its parent, so a section header gives way to the next section. `anchor_bottom()` holds it at the bottom, and `offset(x, y)` sets its distance from the edge. `sticky_x()` and `sticky_xy()` hold the first column and the corner of a table that scrolls sideways. Give it a background, since the content scrolls under it. The bar and the `Scroll` section of [`showcase`](showcase/src/main.rs) use `sticky_y()`, `sticky_x()`, `sticky_xy()` and `anchor_bottom()`.
-- **Styles and units:** Chain methods on `Style::new()`, for example `Style::new().row().gap(8).pad(12).bg(0x1E1E_2EFF)`. Sizes are integer logical pixels, which the client draws at the display scale. A pixel canvas takes its size in device pixels from `dev_inner_w` and `dev_inner_h` of `frame.find_watch`, as in [Heap-allocated pixel canvas](#heap-allocated-pixel-canvas). `Style` colors are straight-alpha `0xRRGGBBAA`.
+- **Styles and units:** Chain methods on `Style::new()`, for example `Style::new().gap(8).pad(12).bg(0x1E1E_2EFF)`. `pad_top`, `pad_right`, `pad_bottom` and `pad_left` set one side. `ui.label(text)` writes a text in `theme.text`, and `ui.style_text_muted()` gives the style of a caption. Sizes are integer logical pixels, which the client draws at the display scale. A pixel canvas takes its size in device pixels from `dev_inner_w` and `dev_inner_h` of `frame.find_watch`, as in [Heap-allocated pixel canvas](#heap-allocated-pixel-canvas). `Style` colors are straight-alpha `0xRRGGBBAA`.
 - **Responsive layout:** A page adapts at three levels, and [`responsive`](responsive/src/main.rs) uses all three. At level 1, the layout modes of `Style` reflow the content with no guest code. These are `expand_w`, `w_permille`, `min_w`/`max_w`, `wrap`, `row_or_col` and `masonry`. At level 2, fluid lengths scale paddings, gaps, text and sizes with the width of a container, also with no guest code. At level 3, for another tree at some sizes, compare `ui.viewport_w()` or `ui.viewport_h()` with a size in logical pixels. `ui.viewport_w().below(600)` is true below 600 pixels, and `at_least(600)` from 600 up. A resize runs `render` only when the viewport crosses a size your last frame compared it with. Compare in every frame, since a result kept in your app state records no size. A sidebar of fixed width fits from `at_least(sidebar_w + content_min_w)` when both are sizes your app knows. `every_px()` returns the size itself and runs `render` on every pixel of a drag.
 - **Fluid lengths:** `cq_track(floor, ceil)` makes a container a track whose progress runs from 0 to 1 as its inner width grows from `floor` to `ceil`. `cq_pad`, `cq_gap`, `cq_font_size`, `cq_radius`, `cq_shadow`, `cq_w` and `cq_h` each take the value of a length at the floor and its value at the ceil. `Style::new().cq_pad(12, 24)` gives a padding of 12 at the floor and 24 at the ceil. `cq_pad_xy([12, 24], [8, 16])` takes one such pair for the left and right sides and one for the top and bottom. An element follows the nearest track above it, and `cq_of(name)` picks the nearest track named with `cq_name(name)`. An element with no track above it stays as written. A track needs `expand_w`, a width or a share, since a track with no width keeps the width of its content. The `Fluid` section of [`showcase`](showcase/src/main.rs) uses all of them.
 - **Borders on some sides:** `border_bottom(theme.border, 1)` draws the border on the bottom side only. `border_top`, `border_right` and `border_left` add their sides, and all sides share one color and one width.
-- **Cursors and drag handles:** `cursor(Cursor::ColResize)` sets the pointer cursor over an element and its children, and the nearest hint above the pointer wins. The hint of a parent never reaches a disabled control. `draggable()` turns an element with an ID into a drag handle. A left press on it starts no text selection and keeps its cursor until the release. Each pointer move, release, and cancel of the drag runs `render`. `ui.resize_edge_x(id, is_dragging)`, `ui.resize_edge_y` and `ui.resize_corner` write ready handles with a grip icon. Their `style_*` forms take another icon or child. [`fluid`](fluid/src/main.rs) uses all of them.
-- **Action states, sliders and colors:** `ui.button_state(id, label, variant, state)` draws a `ButtonState::Busy` button with three dots and a `Success` button with a check. Both keep the size of the ready button and do not take a press. `ui.slider(SLIDER, permille)` draws a slider with its thumb at `permille` thousandths. After a press on it, `slider_permille_from_pointer(x, watch)` turns each pointer event into the new value until the release. While the slider has the focus, `slider_permille_from_key` turns each `EVENT_KEY_DOWN` into the new value. `ui.radio`, `ui.disclosure` and `ui.link` complete the controls, and a disabled control shows the not-allowed cursor. `rgb`, `hex("#A6E3A1")` and `oklch!(0.7, 0.15, 250.0)` give colors at build time, so the guest does not run floating-point code. The `Controls` section of [`showcase`](showcase/src/main.rs) uses all of them.
+- **Cursors and drag handles:** `cursor(Cursor::ColResize)` sets the pointer cursor over an element and its children, and the nearest hint above the pointer wins. The hint of a parent never reaches a disabled control. `draggable()` turns an element with an ID into a drag handle. A left press on it starts no text selection and keeps its cursor until the release. Each pointer move, release, and cancel of the drag runs `render`. `ui.resize_edge_x(id)`, `ui.resize_edge_y` and `ui.resize_corner` write ready handles with a grip icon. The grip takes the primary color while the button holds it. Their `style_*` forms take another icon or child. [`fluid`](fluid/src/main.rs) uses all of them.
+- **Action states, sliders and colors:** `ui.button_state(id, label, variant, state)` draws a `ButtonState::Busy` button with three dots and a `Success` button with a check. Both keep the size of the ready button and do not take a press. `ui.slider(SLIDER, permille)` draws a slider with its thumb at `permille` thousandths. `frame.update_slider(SLIDER, &mut app.permille, &mut app.dragged_slider)` moves the value with a drag and with the keys. `dragged_slider` is one `u64` for all the sliders of a page. `slider_permille_from_pointer` and `slider_permille_from_key` serve a slider you draw yourself. `ui.radio`, `ui.disclosure` and `ui.link` complete the controls, and a disabled control shows the not-allowed cursor. `rgb`, `hex("#A6E3A1")` and `oklch!(0.7, 0.15, 250.0)` give colors at build time, so the guest does not run floating-point code. The `Controls` section of [`showcase`](showcase/src/main.rs) uses all of them.
 - **Long text:** `Style::new().ellipsis()` ends a line wider than its box with `…`. With `.wrap()` and `.max_h(px)` the text keeps to the lines that fit, and the last ends with `…`.
 - **Password fields:** `ui.text_input(ui.style_text_field(id).password(), buffer, placeholder)` draws one `•` for each character. A copy, a cut and the IME never get the text, and the caret moves over it as one word. A show button writes the style without `password`, as the fields card of [`showcase`](showcase/src/main.rs) does.
 - **Undo:** `Ctrl+Z` undoes and `Ctrl+Y` redoes in every text field, and both reach your buffer as edits.
@@ -242,7 +242,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
 Every `Style` method is `const fn` and `Style` is `Copy`, so reusable styles work at compile time with zero runtime lookup overhead:
 
 ```rust
-const CARD: Style = Style::new().col().pad(16).gap(8).radius(8);
+const CARD: Style = Style::new().pad(16).gap(8).radius(8);
 
 fn card_style(theme: &Theme) -> Style {
     CARD.bg(theme.surface).border(theme.border, 1)
@@ -252,8 +252,8 @@ fn compact(style: Style) -> Style {
     style.pad(8).gap(4)
 }
 
-// Chain modifiers left to right with Style::apply, or override fields directly:
-let style = card_style(ui.theme).apply(compact).w(300);
+// Apply a modifier on a condition with Style::when, or override fields directly:
+let style = card_style(ui.theme).when(is_narrow, compact).w(300);
 ```
 
 When a reusable style carries hover/active paints, size bounds, or fluid lengths (`Style<Ext>`) and is emitted inside a loop, call `ui.bake(...)` once before the loop so the extension record is written only once per frame:
@@ -355,11 +355,11 @@ Unreadable or broken files fall back to the element's `bg` without failing the f
 Keep a label beside its control on wide viewports and stack it on narrow panes with no viewport query:
 
 ```rust
-ui.container(Style::new().row().wrap().center_cross().expand_w().gap(16), |ui| {
-    ui.container(Style::new().col().expand_w().min_w(320), |ui| {
+ui.row(Style::new().wrap().center_cross().expand_w().gap(16), |ui| {
+    ui.container(Style::new().expand_w().min_w(320), |ui| {
         ui.text(Style::new().wrap().expand_w(), "Smooth scrolling");
     });
-    ui.container(Style::new().row().gap(8), |ui| {
+    ui.row(Style::new().gap(8), |ui| {
         ui.toggle(SMOOTH, "", smooth);
     });
 });
@@ -370,8 +370,8 @@ ui.container(Style::new().row().wrap().center_cross().expand_w().gap(16), |ui| {
 ```rust
 const H: i32 = 20;
 ui.container(Style::new().overlay().offset(0, y - H), |ui| {
-    ui.container(Style::new().row().h(2 * H as u16).center_cross(), |ui| {
-        ui.text(Style::new().font_size(14).text_color(theme.text_muted), "50 ms");
+    ui.row(Style::new().h(2 * H as u16).center_cross(), |ui| {
+        ui.text(ui.style_text_muted().font_size(14), "50 ms");
     });
 });
 ```
@@ -380,7 +380,7 @@ ui.container(Style::new().overlay().offset(0, y - H), |ui| {
 
 ### Text and lifetimes
 
-- **Do not pass stack `&str` slices to `ui.text` or `ui.title`:** Both record the slice's memory address for the client to read after `render` returns. String literals and `static`s work directly, and numbers (`u32`, `i32`), `char`, `format_args!`, and tuples like `("clicks: ", count)` are copied into the frame automatically. For temporary stack strings or a buffer you reuse multiple times in one frame, use `ui.text_copy` or `ui.title_copy`.
+- **Do not pass stack `&str` slices to `ui.text` or `ui.title`:** Both record the slice's memory address for the client to read after `render` returns. String literals and `static`s work directly, and numbers (`u8` to `u32`, `i8` to `i32`), `char`, `format_args!`, and tuples like `("clicks: ", count)` are copied into the frame automatically. `&buffer` of a `TextBuffer` works like a `&str`. For temporary stack strings or a buffer you reuse multiple times in one frame, use `ui.text_copy` or `ui.title_copy`.
 
 ### IDs and watches
 

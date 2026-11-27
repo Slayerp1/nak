@@ -259,9 +259,15 @@ pub const EXT_PAINT_BORDER_WIDTH: u32 = 1 << 4;
 /// Field bit of a paint block whose bits 24 to 31 of word 3 replace `shadow_blur`.
 pub const EXT_PAINT_SHADOW: u32 = 1 << 5;
 /// Set in the mask word of an ext record when a sizing block of 4 words follows the paint blocks, word 0 `min_w | max_w << 16`,
-/// word 1 `min_h | max_h << 16`, the low 16 bits of word 2 the gap between two lines plus one with the high 16 bits zero, and
-/// word 3 `view_w | view_h << 16`. A bound of 0 is not set, and a word 2 of 0 leaves the gap between two lines at
+/// word 1 `min_h | max_h << 16`, word 2 the gap between two lines plus one in its low 16 bits with the width weight and the
+/// height weight in the bytes at `EXT_SIZING_W_WEIGHT_SHIFT` and `EXT_SIZING_H_WEIGHT_SHIFT`, and word 3
+/// `view_w | view_h << 16`. A bound of 0 is not set, and a low half of word 2 of 0 leaves the gap between two lines at
 /// `UiElement::gap`. The bounds and the gap are logical pixels, and the Host caps a bound at 65,535 device pixels.
+///
+/// A weight sets the share of the free width of a row, of a line of a wrapping row or of a stack, or of the free height of
+/// a column, an expanding child takes beside the other expanding children, and a weight byte of 0 counts as 1. A frame fails
+/// Pass 0 with a width weight on an element without `LAYOUT_EXPAND_W` and with a height weight on one without
+/// `LAYOUT_EXPAND_H`. A `LAYOUT_WIDTH_PERMILLE` keeps its share, and the width weight beside it counts for nothing.
 ///
 /// `view_w` and `view_h` set the width and the height in thousandths of the width and the height of the View, up to
 /// `MAX_VIEW_PERMILLE`, with 0 not set. The Host lays the element out as if it wrote that length in pixels, at least 1 device
@@ -432,6 +438,10 @@ pub const EXT_MASK_BITS: u32 = ((1 << 15) - 1)
 /// The words of one paint block of an ext record.
 pub const EXT_PAINT_BLOCK_WORDS: usize = 4;
 pub const EXT_SIZING_BLOCK_WORDS: usize = 4;
+/// The shift of the width weight in word 2 of a sizing block, one byte.
+pub const EXT_SIZING_W_WEIGHT_SHIFT: u32 = 16;
+/// The shift of the height weight in word 2 of a sizing block, one byte.
+pub const EXT_SIZING_H_WEIGHT_SHIFT: u32 = 24;
 pub const EXT_CQ_LERP_BLOCK_WORDS: usize = 6;
 pub const EXT_OFFSET_BLOCK_WORDS: usize = 2;
 pub const EXT_CQ_TRACK_BLOCK_WORDS: usize = 2;

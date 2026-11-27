@@ -6848,14 +6848,14 @@ fn a_row_hands_its_free_width_to_its_expanding_children_up_to_their_caps_exact_t
         [rect.x, rect.w]
     });
     let search_in_the_middle = [[0, 700], [700, 600], [1300, 700]];
-    let pixel_left_on_the_first_with_room = [[0, 100], [100, 451], [551, 450]];
+    let pixel_left_on_the_last_with_room = [[0, 100], [100, 450], [550, 451]];
     let least_plus_share = [[0, 310], [310, 190]];
     let capped_and_centered = [[300, 200], [500, 200]];
     let permille_beside_them = [[225, 150], [375, 200], [575, 200]];
     let row_with_no_width = [[0, 150], [150, 70]];
     let expected = [
         &search_in_the_middle[..],
-        &pixel_left_on_the_first_with_room,
+        &pixel_left_on_the_last_with_room,
         &least_plus_share,
         &capped_and_centered,
         &permille_beside_them,
@@ -6915,7 +6915,7 @@ fn heights_stay_inside_their_bounds_and_a_column_shares_its_free_height_up_to_th
     });
     let root_and_bounded = [[0, 500], [0, 30], [30, 50]];
     let stretched_in_a_row = [[80, 80], [80, 50]];
-    let column_shares = [[160, 101], [160, 30], [190, 36], [226, 35]];
+    let column_shares = [[160, 101], [160, 30], [190, 35], [225, 36]];
     let capped_and_centered = [[261, 100], [286, 20], [306, 30]];
     let overlay = [[0, 70]];
     let expected = [
@@ -7163,12 +7163,12 @@ fn the_expanding_children_of_a_wrap_row_break_lines_at_their_widths_and_fill_eac
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let pixels_left_on_the_first = [[0, 0, 127], [137, 0, 127], [274, 0, 126]];
+    let pixels_left_on_the_last = [[0, 0, 126], [136, 0, 127], [273, 0, 127]];
     let whole_line = [[0, 30, 400]];
     let no_expanding_child = [[0, 60, 200], [210, 60, 180]];
     let whole_line_below = [[0, 90, 400]];
     let expected = [
-        &pixels_left_on_the_first[..],
+        &pixels_left_on_the_last[..],
         &whole_line,
         &no_expanding_child,
         &whole_line_below,
@@ -7177,7 +7177,9 @@ fn the_expanding_children_of_a_wrap_row_break_lines_at_their_widths_and_fill_eac
     assert_eq!(collect_spans(&solver, 1..8), expected);
 }
 
-// Catches a capped child of a wrap row that takes a share past its cap or gives the pixels left to a later child, a least width left out of the basis of a line, and the only child of a line that stops short of its cap or ignores `center_main`.
+// Catches a capped child of a wrap row that takes a share past its cap or gives the pixels left to an earlier child, a
+// least width left out of the basis of a line, and the only child of a line that stops short of its cap or ignores
+// `center_main`.
 #[test]
 fn capped_children_of_a_wrap_row_share_each_line_up_to_their_caps_and_a_lone_one_is_centered() {
     let mut solver = LayoutSolver::new();
@@ -7187,7 +7189,7 @@ fn capped_children_of_a_wrap_row_share_each_line_up_to_their_caps_and_a_lone_one
             ui.element(Style::new().min_w(100).max_w(150).expand_w().h(20));
         }
     });
-    let all_on_one_line = [[0, 0, 127], [137, 0, 127], [274, 0, 126]];
+    let all_on_one_line = [[0, 0, 126], [136, 0, 127], [273, 0, 127]];
     let two_and_one = [[0, 0, 145], [155, 0, 145], [75, 30, 150]];
     let one_per_line = [[25, 0, 150], [25, 30, 150], [25, 60, 150]];
     for (view_w, expected) in [
@@ -12754,9 +12756,10 @@ fn settle_virtual_list(
     panic!("the guest of the virtual list settles");
 }
 
-fn write_card_rows(solver: &mut LayoutSolver, spark: Style) {
+fn write_card_rows(solver: &mut LayoutSolver, spark: impl IntoStyle) {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().scroll_y(), |ui| {
+        let spark = spark.into_style(ui);
         let row = Style::new().row().expand_w().pad(8).gap(8).bg(HOST_ROOT_BG);
         let title = Style::new().font_size(14).text_color(HOST_TEXT_COLOR);
         let action = Style::new().w(80).h(24).bg(HOST_ROOT_BG);
@@ -12770,7 +12773,7 @@ fn write_card_rows(solver: &mut LayoutSolver, spark: Style) {
     });
 }
 
-fn measure_card_rows(cards: &str, spark: Style) {
+fn measure_card_rows(cards: &str, spark: impl IntoStyle) {
     let mut solver = LayoutSolver::new();
     write_card_rows(&mut solver, spark);
     let elements = solver.elements().len() as u64;
@@ -12826,6 +12829,14 @@ fn measure_card_rows(cards: &str, spark: Style) {
 #[ignore]
 fn measure_layout_solve_on_ten_thousand_card_rows() {
     measure_card_rows("card rows", Style::new().w(140).h(20).bg(HOST_ROOT_BG));
+}
+
+#[test]
+#[ignore]
+fn measure_layout_solve_on_ten_thousand_card_rows_with_an_expanding_or_a_weighted_part() {
+    let spark = Style::new().h(20).bg(HOST_ROOT_BG);
+    measure_card_rows("card rows with an expanding part", spark.expand_w());
+    measure_card_rows("card rows with a weighted part", spark.grow_w(2));
 }
 
 #[test]
@@ -13309,4 +13320,248 @@ fn a_row_with_a_share_and_an_expanding_child_compacts_to_the_boxes_of_a_fresh_so
         assert_eq!(fixed.x, expanding.x + expanding.w + 8);
         assert_resized_solve_matches_a_new_solver(write_shared_row, &[900, view_w, 700], view_w);
     }
+}
+
+// Catches a width weight on an element that does not expand on the width, a height weight on one that does not expand on
+// the height, and a refusal of a weight on an expanding element or on one whose `w_permille` keeps its share
+#[test]
+fn pass0_refuses_a_weight_on_an_element_that_does_not_expand_on_its_axis() {
+    let mut solver = LayoutSolver::new();
+    let w_weight = 2 << EXT_SIZING_W_WEIGHT_SHIFT;
+    let h_weight = 3 << EXT_SIZING_H_WEIGHT_SHIFT;
+    let cases = [
+        (w_weight, 0, false),
+        (w_weight, LAYOUT_EXPAND_H, false),
+        (w_weight, LAYOUT_EXPAND_W, true),
+        (w_weight, LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE, true),
+        (h_weight, LAYOUT_EXPAND_W, false),
+        (h_weight, LAYOUT_EXPAND_H, true),
+    ];
+    for (word, layout_flags, is_valid) in cases {
+        let mut arena = TestArena::new();
+        let frame_bytes_used = arena.write_ext_table(&[EXT_SIZING, 0, 0, word, 0]);
+        let child = UiElement {
+            parent_idx: 0,
+            ext_idx: 1,
+            layout_flags,
+            ..UiElement::default()
+        };
+        let captured = arena.capture(&mut solver, &[build_column_root(), child], frame_bytes_used);
+        let expected = if is_valid {
+            Ok(())
+        } else {
+            Err(LayoutError::InvalidElementExt { index: 1 })
+        };
+        assert_eq!(
+            captured.map(|_| ()),
+            expected,
+            "{word:#x} {layout_flags:#x}"
+        );
+    }
+}
+
+fn write_weighted_row(solver: &mut LayoutSolver, parts: &[Style<Ext>]) {
+    solver.begin_host_frame(0).row(Style::new().gap(10), |ui| {
+        ui.element(Style::new().w(100).h(10).bg(HOST_ROOT_BG));
+        for &part in parts {
+            ui.element(part.h(10));
+        }
+    });
+}
+
+// Catches a row that shares its free width in equal parts beside weights, loses or misplaces the pixels left, passes the
+// cap of a weighted child, gives its room to the others out of proportion, takes a residue past the room of a child near
+// its cap, or divides by residues of 0 when every child sits at its cap
+#[test]
+fn a_row_shares_its_free_width_by_the_weights_of_its_children() {
+    let grow = |weight: u8| Style::new().grow_w(weight);
+    let rows = [
+        (
+            400,
+            vec![grow(1), grow(2), grow(1)],
+            vec![[110, 67], [187, 135], [332, 68]],
+        ),
+        (
+            400,
+            vec![grow(1), grow(2).max_w(80), grow(1)],
+            vec![[110, 95], [215, 80], [305, 95]],
+        ),
+        (
+            400,
+            vec![grow(1), grow(2).max_w(80), grow(3)],
+            vec![[110, 47], [167, 80], [257, 143]],
+        ),
+        (
+            141,
+            vec![grow(3).max_w(10), grow(3).max_w(100)],
+            vec![[110, 9], [129, 12]],
+        ),
+        (
+            400,
+            vec![grow(2).max_w(50), grow(3).max_w(60)],
+            vec![[110, 50], [170, 60]],
+        ),
+    ];
+    for (view_w, parts, expected) in rows {
+        let mut solver = LayoutSolver::new();
+        write_weighted_row(&mut solver, &parts);
+        solve_at(&mut solver, view_w, 0);
+        let spans: Vec<[i32; 2]> = (2..2 + parts.len())
+            .map(|index| {
+                let rect = solver.get_node_rect(index);
+                [rect.x, rect.w]
+            })
+            .collect();
+        assert_eq!(spans, expected, "{view_w} {expected:?}");
+    }
+}
+
+fn write_equal_shares(solver: &mut LayoutSolver, cap: u16, is_row: bool) {
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        let parent = if is_row {
+            Style::new().row().w(406)
+        } else {
+            Style::new().col().h(401)
+        };
+        let child = if is_row {
+            Style::new().expand_w()
+        } else {
+            Style::new().expand_h()
+        };
+        ui.container(parent, |ui| {
+            for index in 0..4 {
+                match (index, is_row) {
+                    (1, true) if cap > 0 => ui.element(child.max_w(cap)),
+                    (1, false) if cap > 0 => ui.element(child.max_h(cap)),
+                    _ => ui.element(child),
+                }
+            }
+        });
+    });
+}
+
+// Catches a cold share, the one for a child with a bound, that gives the pixels left to other children than the share of
+// the loop does, on a row and on a column, with a bound past the free length and one below it that binds nothing
+#[test]
+fn a_bound_that_binds_nothing_leaves_the_equal_shares_of_a_row_and_a_column_as_they_were() {
+    let read_spans = |solver: &LayoutSolver, is_row: bool| {
+        (2..6)
+            .map(|index| {
+                let rect = solver.get_node_rect(index);
+                if is_row {
+                    [rect.x, rect.w]
+                } else {
+                    [rect.y, rect.h]
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    for is_row in [true, false] {
+        let mut solver = LayoutSolver::new();
+        write_equal_shares(&mut solver, 0, is_row);
+        solve_at(&mut solver, 1000, 0);
+        let inline = read_spans(&solver, is_row);
+        let expected = if is_row {
+            [[0, 101], [101, 101], [202, 102], [304, 102]]
+        } else {
+            [[0, 100], [100, 100], [200, 100], [300, 101]]
+        };
+        assert_eq!(inline, expected);
+        for cap in [1000, 300] {
+            write_equal_shares(&mut solver, cap, is_row);
+            solve_at(&mut solver, 1000, 0);
+            assert_eq!(read_spans(&solver, is_row), inline, "{is_row} {cap}");
+        }
+    }
+}
+
+// Catches a row with no width that measures its weighted children as equal shares, so a child with a small weight gets
+// less than its content, and an extra per weight rounded down, so a heavy child gets one pixel less than its content
+#[test]
+fn a_row_with_no_width_holds_the_content_of_every_weighted_child() {
+    for (contents, expected) in [([60, 90], [240, 60, 180]), ([20, 100], [136, 34, 102])] {
+        let mut solver = LayoutSolver::new();
+        solver.begin_host_frame(0).row(Style::new(), |ui| {
+            ui.row(Style::new(), |ui| {
+                for (weight, content_w) in [1, 3].into_iter().zip(contents) {
+                    let part = Style::new().grow_w(weight);
+                    ui.container(part, |ui| ui.element(Style::new().w(content_w).h(10)));
+                }
+            });
+        });
+        solve_at(&mut solver, 1000, 0);
+        let widths = [1, 2, 4].map(|index| solver.get_node_rect(index).w);
+        assert_eq!(widths, expected);
+    }
+}
+
+// Catches a compaction that hands the free width of a row out in equal parts beside weights, and a `w_permille` that loses
+// its share to the weight beside it
+#[test]
+fn a_compacted_row_and_a_permille_child_keep_the_weights() {
+    let mut solver = LayoutSolver::new();
+    solver.begin_host_frame(0).row(Style::new(), |ui| {
+        ui.element(Style::new().grow_w(1).h(10));
+        ui.element(Style::new().grow_w(2).h(10));
+        ui.element(Style::new().w(200).h(10).optional());
+    });
+    solve_at(&mut solver, 150, 0);
+    let widths = [1, 2, 3].map(|index| solver.get_node_rect(index).w);
+    assert_eq!(widths, [50, 100, 0]);
+    solver.begin_host_frame(0).row(Style::new(), |ui| {
+        ui.element(Style::new().w_permille(300).grow_w(2).h(10));
+        ui.element(Style::new().grow_w(1).h(10));
+    });
+    solve_at(&mut solver, 400, 0);
+    let widths = [1, 2].map(|index| solver.get_node_rect(index).w);
+    assert_eq!(widths, [120, 280]);
+}
+
+// Catches a column that shares its free height in equal parts beside height weights
+#[test]
+fn a_column_shares_its_free_height_by_the_weights_of_its_children() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        ui.container(Style::new().col().h(403), |ui| {
+            ui.element(Style::new().grow_h(1));
+            ui.element(Style::new().grow_h(3));
+        });
+    });
+    solve_at(&mut solver, 1000, 0);
+    let spans = [2, 3].map(|index| {
+        let rect = solver.get_node_rect(index);
+        [rect.y, rect.h]
+    });
+    assert_eq!(spans, [[0, 100], [100, 303]]);
+}
+
+// Catches a line of a wrapping row or of a stack that shares its free width in equal parts beside weights
+#[test]
+fn a_line_of_a_wrapping_row_and_of_a_stack_shares_its_free_width_by_the_weights() {
+    for parent in [Style::new().row().wrap(), Style::new().row_or_col()] {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new(), |ui| {
+            ui.container(parent.expand_w(), |ui| {
+                ui.element(Style::new().grow_w(1).min_w(50).h(10));
+                ui.element(Style::new().grow_w(2).min_w(50).h(10));
+            });
+        });
+        solve_at(&mut solver, 300, 0);
+        assert_eq!(collect_spans(&solver, 2..4), [[0, 0, 116], [116, 0, 184]]);
+    }
+}
+
+// Catches a scale of the sizing block that drops the weights, so a row at 125 % shares its free width in equal parts
+#[test]
+fn a_weighted_row_keeps_its_proportions_at_another_scale() {
+    let mut solver = LayoutSolver::new();
+    solver.set_scale(1250);
+    let parts = [Style::new().grow_w(1), Style::new().grow_w(2)];
+    write_weighted_row(&mut solver, &parts);
+    solve_at(&mut solver, 500, 0);
+    let [first, middle] = [2, 3].map(|index| solver.get_node_rect(index).w);
+    assert!((middle - 2 * first).abs() <= 2, "{first} {middle}");
 }

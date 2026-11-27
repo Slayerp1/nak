@@ -250,6 +250,9 @@ const TOOLBAR_ACTIONS: [(char, &str); 3] = [
     (icon::SPLIT, "Split"),
     (icon::NEW_VIEW, "New view"),
 ];
+const GROW_LABEL_W: u16 = 120;
+const GROW_PART_H: u16 = 28;
+const GROW_PARTS: [(u8, &str); 3] = [(1, "1"), (2, "2"), (1, "1")];
 const CARD_LIST: u64 = id("card_list");
 const OUTER_LIST: u64 = id("outer_list");
 const INNER_LIST: u64 = id("inner_list");
@@ -1242,6 +1245,7 @@ fn write_fluid(ui: &mut Ui) {
             });
         });
         write_adaptive_toolbar(ui);
+        write_grow_weights(ui);
     });
 }
 
@@ -1257,6 +1261,23 @@ fn write_adaptive_toolbar(ui: &mut Ui) {
                 ui.text(Style::new().font_size(ICON_FONT_SIZE), icon_text(icon));
                 ui.text(Style::new().optional(), label);
             });
+        }
+    });
+}
+
+fn write_grow_weights(ui: &mut Ui) {
+    let theme = ui.theme;
+    let bar = ui.style_panel().expand_w().center_cross().pad(8).gap(8);
+    ui.row(bar, |ui| {
+        ui.text(Style::new().bold().w(GROW_LABEL_W), "Grow weights");
+        let part = Style::new()
+            .h(GROW_PART_H)
+            .center_main()
+            .center_cross()
+            .radius(4)
+            .bg(theme.surface_hover);
+        for (weight, label) in GROW_PARTS {
+            ui.container(part.grow_w(weight), |ui| ui.text(Style::new(), label));
         }
     });
 }

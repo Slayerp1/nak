@@ -25,7 +25,7 @@
 //! # Responsive layout
 //!
 //! A page adapts to its size at three levels. At level 1 the layout modes (`Style::wrap`, `Style::row_or_col`,
-//! `Style::masonry`, `Style::expand_w`, `Style::w_permille` and the size bounds) reflow the content in the Host
+//! `Style::masonry`, `Style::expand_w`, `Style::grow_w`, `Style::w_permille` and the size bounds) reflow the content in the Host
 //! with no guest code. At level 2 fluid lengths (`Style::cq_track` and the `cq_*` lengths) scale paddings,
 //! gaps, fonts and sizes with the width of a container, also in the Host. At level 3 a page that needs another
 //! tree at some sizes compares `Ui::viewport_w` or `Ui::viewport_h` with a size in logical pixels, in every
@@ -91,7 +91,8 @@ use nak_abi::{
     EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_IMAGE_BLOCK_WORDS, EXT_OFFSET,
     EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
     EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
-    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_VIRTUAL_LIST,
+    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS,
+    EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST,
     EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
     FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext,
     IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE,
@@ -451,7 +452,7 @@ impl<S: ElementSink> Ui<S> {
         let Style { element, ext } = style;
         let base_ext_idx = element.ext_idx;
         let has_more_than_paints =
-            (ext.min_w | ext.max_w | ext.min_h | ext.max_h | ext.line_gap_plus_one) != 0
+            (ext.min_w | ext.max_w | ext.min_h | ext.max_h | ext.line_gap_plus_one | ext.grow) != 0
                 || (ext.view[0] | ext.view[1]) != 0
                 || (ext.cq_track | ext.cq_lengths[3] | ext.offset_mask) != 0
                 || (ext.cursor | ext.border_sides | ext.cq_name | ext.cq_of) != 0
@@ -2139,7 +2140,9 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Shares the width left in a row equally with the other `expand_w` children. Fills the width of a column, and an overlay fills the width of its parent. A width set with `w` is the smallest the element gets.
+    /// Shares the width left in a row with the other `expand_w` children, in equal parts or by the weights of `grow_w`.
+    /// Fills the width of a column, and an overlay fills the width of its parent. A width set with `w` is the smallest
+    /// the element gets.
     /// A wrapping text with `expand_w` adds no width to its parent and takes the width the parent has.
     /// A wrapping row breaks its lines at the `w`, the `min_w` or the content width of each child. A wrapping text or a text field with no `w` and no `min_w` takes a whole line, up to its `max_w`. The width left on each line goes to its `expand_w` children.
     /// In a masonry a child with `w` or `min_w` fills its column.
@@ -2148,7 +2151,9 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Shares the height left in a column equally with the other `expand_h` children. Fills the height of a row, and an overlay fills the height of its parent. In a wrapping row the element fills the height of its line. In a row with `baseline_cross` the element keeps its height.
+    /// Shares the height left in a column with the other `expand_h` children, in equal parts or by the weights of
+    /// `grow_h`. Fills the height of a row, and an overlay fills the height of its parent. In a wrapping row the
+    /// element fills the height of its line. In a row with `baseline_cross` the element keeps its height.
     pub const fn expand_h(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_EXPAND_H;
         self
@@ -2622,6 +2627,21 @@ impl Style {
         self.to_ext().line_gap(px)
     }
 
+    /// Sets `expand_w` with a weight, so the element takes `weight` parts of the width left in a row, or on a line of a
+    /// wrapping row or a stack, and an `expand_w` child takes one part. A weight of 0 counts as 1, a `max_w` still caps the
+    /// share, and a `w_permille` keeps its share. A style with a weight for the elements of a loop is baked once with
+    /// `Ui::bake`.
+    pub const fn grow_w(self, weight: u8) -> Style<Ext> {
+        self.to_ext().grow_w(weight)
+    }
+
+    /// Sets `expand_h` with a weight, so the element takes `weight` parts of the height left in a column, and an `expand_h`
+    /// child takes one part. A weight of 0 counts as 1, and a `max_h` still caps the share. A style with a weight for the
+    /// elements of a loop is baked once with `Ui::bake`.
+    pub const fn grow_h(self, weight: u8) -> Style<Ext> {
+        self.to_ext().grow_h(weight)
+    }
+
     /// Moves an overlay `x` pixels right and `y` pixels down from where its anchors put it, and a negative value moves it left or
     /// up. On a sticky element `x` and `y` are the distances it keeps inside the edges it sticks to, so `offset(0, 12)` with
     /// `anchor_bottom` holds it 12 pixels above the bottom.
@@ -2829,6 +2849,7 @@ impl Style {
                 max_h: 0,
                 view: [0; 2],
                 line_gap_plus_one: 0,
+                grow: 0,
                 cq_track: 0,
                 cq_name: 0,
                 cq_lengths: [0; 5],
@@ -2938,6 +2959,22 @@ impl Style<Ext> {
     pub const fn line_gap(mut self, px: u16) -> Self {
         let px = if px > u16::MAX - 1 { u16::MAX - 1 } else { px };
         self.ext.line_gap_plus_one = px + 1;
+        self
+    }
+
+    /// Like the `grow_w` of `Style` above, on a style that already carries a record.
+    pub const fn grow_w(mut self, weight: u8) -> Self {
+        self.element.layout_flags |= LAYOUT_EXPAND_W;
+        let weight = if weight == 0 { 1 } else { weight as u16 };
+        self.ext.grow = (self.ext.grow & 0xFF00) | weight;
+        self
+    }
+
+    /// Like the `grow_h` of `Style` above, on a style that already carries a record.
+    pub const fn grow_h(mut self, weight: u8) -> Self {
+        self.element.layout_flags |= LAYOUT_EXPAND_H;
+        let weight = if weight == 0 { 1 } else { weight as u16 };
+        self.ext.grow = (self.ext.grow & 0x00FF) | weight << 8;
         self
     }
 
@@ -3201,6 +3238,7 @@ pub struct Ext {
     max_h             : u16,
     view              : [u16; 2],
     line_gap_plus_one : u16,
+    grow              : u16,
     cq_track          : u32,
     cq_lengths        : [u32; 5],
     cq_name           : u8,
@@ -3797,12 +3835,17 @@ fn merge_ext_record(table: &[u32], base_ext_idx: u32, ext: Ext) -> MergedRecord 
         0 => read_base(EXT_SIZING, 2) & 0xFFFF,
         plus_one => u32::from(plus_one),
     };
+    let weights = if ext.grow == 0 {
+        read_base(EXT_SIZING, 2) & 0xFFFF_0000
+    } else {
+        merge_weights(read_base(EXT_SIZING, 2), ext.grow)
+    };
     let view = merge_bounds(read_base(EXT_SIZING, 3), ext.view[0], ext.view[1]);
-    if (width | height | line_gap | view) != 0 {
+    if (width | height | line_gap | weights | view) != 0 {
         words[0] |= EXT_SIZING;
         words[len] = width;
         words[len + 1] = height;
-        words[len + 2] = line_gap;
+        words[len + 2] = line_gap | weights;
         words[len + 3] = view;
         len += EXT_SIZING_BLOCK_WORDS;
     }
@@ -3922,6 +3965,22 @@ fn merge_bounds(base: u32, min: u16, max: u16) -> u32 {
         base & 0xFFFF_0000
     };
     min | max
+}
+
+// The weight bytes of word 2 of a sizing block, each from `grow` (the width weight in its low byte, the height weight in
+// its high byte) when the style sets it and from the base record when it does not, with the byte 0 for a weight of 1
+fn merge_weights(base_word: u32, grow: u16) -> u32 {
+    let shifts = [EXT_SIZING_W_WEIGHT_SHIFT, EXT_SIZING_H_WEIGHT_SHIFT];
+    let mut word = 0;
+    for (weight, shift) in grow.to_le_bytes().into_iter().zip(shifts) {
+        let byte = match weight {
+            0 => (base_word >> shift) & 0xFF,
+            1 => 0,
+            weight => u32::from(weight),
+        };
+        word |= byte << shift;
+    }
+    word
 }
 
 const fn style_disabled_button(theme: &Theme, variant: Variant) -> Style {
@@ -4079,6 +4138,36 @@ mod tests {
         ask          : fn(&mut Ui<NullSink>) -> bool,
         answer       : bool,
         valid_ranges : [[u16; 2]; 2],
+    }
+
+    // Catches a weight that leaves its expand bit off, a weight of 1 written as a byte the Host reads as a weight, and a
+    // record that loses the weight of its base or keeps it when the style sets a weight of 1
+    #[test]
+    fn grow_weights_turn_their_expand_bit_on_and_merge_with_their_base() {
+        let weighted = Style::new().grow_w(2).grow_h(0);
+        let expands = LAYOUT_EXPAND_W | LAYOUT_EXPAND_H;
+        assert_eq!(weighted.element.layout_flags & expands, expands);
+        let record = merge_ext_record(&[], 0, weighted.ext);
+        assert_eq!(
+            record.words[..record.len],
+            [EXT_SIZING, 0, 0, 2 << EXT_SIZING_W_WEIGHT_SHIFT, 0]
+        );
+        let base = [EXT_SIZING, 0, 0, 3 << EXT_SIZING_W_WEIGHT_SHIFT, 0];
+        assert_eq!(
+            merge_ext_record(&base, 1, Style::new().grow_w(1).ext).len,
+            0
+        );
+        let record = merge_ext_record(&base, 1, Style::new().line_gap(4).ext);
+        assert_eq!(
+            record.words[..record.len],
+            [EXT_SIZING, 0, 0, 5 | 3 << EXT_SIZING_W_WEIGHT_SHIFT, 0]
+        );
+        let record = merge_ext_record(&base, 1, Style::new().grow_h(2).ext);
+        let both = 3 << EXT_SIZING_W_WEIGHT_SHIFT | 2 << EXT_SIZING_H_WEIGHT_SHIFT;
+        assert_eq!(record.words[..record.len], [EXT_SIZING, 0, 0, both, 0]);
+        let bounded = [EXT_SIZING, 100, 0, 3 << EXT_SIZING_W_WEIGHT_SHIFT, 0];
+        let record = merge_ext_record(&bounded, 1, Style::new().grow_w(1).ext);
+        assert_eq!(record.words[..record.len], [EXT_SIZING, 100, 0, 0, 0]);
     }
 
     // Catches a length of the View past 1000, a length of 0 that clears the length the `Style` names, a length of the View

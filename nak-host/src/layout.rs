@@ -35,24 +35,25 @@ use nak_abi::{
     EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_MASK_BITS, EXT_OFFSET,
     EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
     EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
-    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
-    FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
-    FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
-    ICON_COUNT, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE,
-    IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SLOT_NONE,
-    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END,
-    LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
-    LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
-    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_CURSOR,
-    MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL, MAX_IMAGE_DEST, MAX_OFFSET_PERMILLE,
-    MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK,
-    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
-    PLACEMENT_TOP_LAYER_HOVER, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE,
-    PRIM_KIND_SHADOW, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION,
-    ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
-    WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WatchEntry, count_ext_record_words,
-    count_ext_words_before, is_forbidden_metadata_char, is_in_valid_range, max_watch_entries,
+    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT,
+    EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
+    FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext,
+    GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, ICON_COUNT, IMAGE_FIT_COVER,
+    IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS,
+    IMAGE_PIXELATED, IMAGE_SLOT_NONE, IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE,
+    LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END, LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT,
+    LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
+    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
+    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE,
+    MAX_HEADING_LEVEL, MAX_IMAGE_DEST, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE,
+    MAX_TITLE_SIZE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER_HOVER,
+    PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW, ROLE_BUTTON,
+    ROLE_CHECKBOX, ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_RADIO, ROLE_RADIO_GROUP,
+    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_FLAG_VISIBLE, WATCH_MASK,
+    WATCH_SCROLL, WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
+    is_forbidden_metadata_char, is_in_valid_range, max_watch_entries,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
 use scroll::{CLOSES_ALL, OpenScroll};
@@ -937,7 +938,8 @@ impl CapturedFrame {
             // @SECURITY The record of one element can start inside the sizing block of another, so a block written here can
             // land on the mask of another record. Every mask goes back to the word Pass 0 checked, so every index a reader
             // takes from a mask is the checked one, and an overlap leaves garbage in data words only, which every reader
-            // takes as `u16` halves or clamps
+            // takes as `u16` halves or clamps. A weight byte it changes reads as 1 to 255 and counts only on the axis its
+            // element expands on, a weight the guest could write itself
             if has_sizing {
                 for elem in logical_elements.iter().filter(|elem| elem.0.ext_idx != 0) {
                     let mask_at = elem.0.ext_idx as usize - 1;
@@ -1351,7 +1353,7 @@ impl CapturedFrame {
         let mask = if elem.ext_idx == 0 {
             0
         } else {
-            read_valid_ext_record(&self.ext_words, elem.ext_idx as usize)
+            read_valid_ext_record(&self.ext_words, elem.ext_idx as usize, elem.layout_flags)
                 .map_or(0, |record| record.mask)
         };
         let mut written = *elem;
@@ -2697,9 +2699,11 @@ impl LayoutSolver {
             let pad_h = (elem.padding[1] as i64) + (elem.padding[3] as i64);
             let gaps = i64::from(node.child_count.saturating_sub(1)) * (elem.gap as i64);
             let child_content_w = if container_mode(flags) == CONTAINER_ROW {
-                // @INVARIANT Pass 2 gives every expanding child its basis plus an equal share, or with a width bound at least the smaller of that share and its room up to `max_w`, so a row with no width holds the content of every expanding child
+                // @INVARIANT Pass 2 gives every expanding child its basis plus its weight times the level of the share,
+                // or with a width bound at least the smaller of that share and its room up to `max_w`, so a row with no
+                // width holds the content of every expanding child at a level of `max_extra_per_weight`
                 let expand_extra =
-                    i64::from(node.expand_w_count) * i64::from(maxima.max_expand_extra);
+                    i64::from(node.expand_w_weight) * i64::from(maxima.max_extra_per_weight);
                 i64::from(node.used_child_w) + expand_extra + gaps
             } else if is_row_axis(flags) {
                 i64::from(node.used_child_w) + gaps
@@ -2721,10 +2725,10 @@ impl LayoutSolver {
             (child_content_w.max(text_w + caret_w) + pad_h).min(MAX_PX.into())
         };
         let mut basis = elem.width as i64;
-        let bounds = if IS_SIZED {
-            read_size_bounds(&self.frame.ext_words, &elem)
+        let (bounds, [w_weight, h_weight]) = if IS_SIZED {
+            read_bounds_and_weights(&self.frame.ext_words, &elem)
         } else {
-            NO_SIZE_BOUNDS
+            (NO_SIZE_BOUNDS, [1, 1])
         };
         if IS_SIZED {
             if (flags & LAYOUT_WIDTH_PERMILLE) == 0 {
@@ -2751,7 +2755,12 @@ impl LayoutSolver {
             if is_expand_w && container_mode(self.frame.elements()[p].layout_flags) == CONTAINER_ROW
             {
                 // The basis is a `u16` width cut by `u16` bounds, so the extra and the basis fit `i32` with no clamp
-                maxima.max_expand_extra = maxima.max_expand_extra.max((pref - basis) as i32);
+                let extra = if IS_SIZED && w_weight > 1 {
+                    ((pref - basis).max(0) + w_weight - 1) / w_weight
+                } else {
+                    pref - basis
+                };
+                maxima.max_extra_per_weight = maxima.max_extra_per_weight.max(extra as i32);
                 let used_child_w = &mut self.intrinsic[p].used_child_w;
                 *used_child_w = used_child_w.saturating_add(basis as i32);
             } else {
@@ -2759,7 +2768,7 @@ impl LayoutSolver {
                 *used_child_w = used_child_w.saturating_add(pref_w);
             }
             if is_expand_w {
-                self.intrinsic[p].expand_w_count += 1;
+                self.intrinsic[p].expand_w_weight += w_weight as u32;
             }
             if (flags & LAYOUT_WIDTH_PERMILLE) != 0
                 && matches!(
@@ -2769,8 +2778,9 @@ impl LayoutSolver {
             {
                 self.intrinsic[p].handed_out_child_count += 1;
             }
-            let wants_width_share = is_expand_w && bounds.has_width_bound();
-            let wants_height_share = (flags & LAYOUT_EXPAND_H) != 0 && bounds.max_h != i64::MAX;
+            let wants_width_share = is_expand_w && (bounds.has_width_bound() || w_weight > 1);
+            let wants_height_share =
+                (flags & LAYOUT_EXPAND_H) != 0 && (bounds.max_h != i64::MAX || h_weight > 1);
             if IS_SIZED && (wants_width_share || wants_height_share) {
                 let p_flags = self.frame.elements()[p].layout_flags;
                 if (wants_width_share && container_mode(p_flags) == CONTAINER_ROW)
@@ -3081,7 +3091,7 @@ impl LayoutSolver {
                 (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
             let intrinsic = self.intrinsic[i];
             self.scratch[i].w = intrinsic.pref_w;
-            self.scratch[i].remaining_expand_w_count = intrinsic.expand_w_count;
+            self.scratch[i].remaining_expand_w_count = intrinsic.expand_w_weight;
             self.scratch[i].used_child_h = 0;
             self.scratch[i].child_line_h = 0;
             self.scratch[i].remaining_expand_h_count = 0;
@@ -3267,7 +3277,7 @@ impl LayoutSolver {
             let gaps = i64::from(intrinsic.child_count.saturating_sub(1)) * i64::from(elem.gap);
             let child_content_w = if container_mode(flags) == CONTAINER_ROW {
                 let expand_extra =
-                    i64::from(intrinsic.expand_w_count) * i64::from(maxima.max_expand_extra);
+                    i64::from(intrinsic.expand_w_weight) * i64::from(maxima.max_extra_per_weight);
                 i64::from(intrinsic.used_child_w) + expand_extra + gaps
             } else if is_row_axis(flags) {
                 i64::from(intrinsic.used_child_w) + gaps
@@ -3552,7 +3562,7 @@ impl LayoutSolver {
     #[inline(never)]
     fn calculate_compacted_free_width(&mut self, stack: usize, inner_w: i64) -> i64 {
         let node = self.intrinsic[stack];
-        if (node.expand_w_count | node.handed_out_child_count) != 0 {
+        if (node.expand_w_weight | node.handed_out_child_count) != 0 {
             return self.hand_out_stack_widths(stack, inner_w);
         }
         let gap = i64::from(self.frame.elements()[stack].gap);
@@ -3714,8 +3724,8 @@ impl LayoutSolver {
         let gaps = i64::from(step.visible_count.saturating_sub(1)) * i64::from(elem.gap);
         let pad_h = i64::from(elem.padding[1]) + i64::from(elem.padding[3]);
         let content_w = if is_row {
-            let max_expand_extra = self.child_width_maxima[node].max_expand_extra;
-            let expand_extra = i64::from(old.expand_w_count) * i64::from(max_expand_extra);
+            let max_extra_per_weight = self.child_width_maxima[node].max_extra_per_weight;
+            let expand_extra = i64::from(old.expand_w_weight) * i64::from(max_extra_per_weight);
             step.used_w + expand_extra + gaps
         } else if is_row_axis(flags) {
             step.used_w + gaps
@@ -3849,22 +3859,22 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn hand_out_expanding_widths(&mut self, row: usize, free_w: i64) -> i64 {
-        let mut has_width_bound = false;
+        let mut is_shared_apart = false;
         let mut child = self.intrinsic[row].first_child as usize;
-        while child != 0 && !has_width_bound {
+        while child != 0 && !is_shared_apart {
             let elem = &self.frame.elements()[child];
-            has_width_bound = is_expanding_w(elem)
-                && read_size_bounds(&self.frame.ext_words, elem).has_width_bound();
+            let (bounds, [w_weight, _]) = read_bounds_and_weights(&self.frame.ext_words, elem);
+            is_shared_apart = is_expanding_w(elem) && (bounds.has_width_bound() || w_weight > 1);
             child = self.intrinsic[child].next_sibling as usize;
         }
-        if !has_width_bound {
+        if !is_shared_apart {
             return 0;
         }
         self.hand_out_expanding_space(row, free_w.max(0))
     }
 
-    // The expanding children of `row` share `free_w` up to their `max_w`, each from its basis, and the loop of Pass 2 does not
-    // hand out their widths again
+    // The expanding children of `row` share `free_w` by their weights up to their `max_w`, each from its basis, and the loop
+    // of Pass 2 does not hand out their widths again
     #[cold]
     #[inline(never)]
     fn hand_out_expanding_space(&mut self, row: usize, free_w: i64) -> i64 {
@@ -3877,13 +3887,15 @@ impl LayoutSolver {
                 if !is_expanding_w(elem) {
                     return None;
                 }
-                let bounds = read_size_bounds(&solver.frame.ext_words, elem);
+                let (bounds, [w_weight, _]) =
+                    read_bounds_and_weights(&solver.frame.ext_words, elem);
                 let basis = bounds.calculate_basis(elem);
-                Some(if bounds.max_w == i64::MAX {
+                let room = if bounds.max_w == i64::MAX {
                     free_w
                 } else {
                     bounds.max_w.max(basis) - basis
-                })
+                };
+                Some((room, w_weight))
             },
             |solver, child, share| {
                 let elem = &solver.frame.elements()[child];
@@ -3930,11 +3942,11 @@ impl LayoutSolver {
     #[inline(never)]
     fn decide_stack_lines(&mut self, stack: usize, inner_w: i64, free_w: i64) -> i64 {
         let IntrinsicNode {
-            expand_w_count,
+            expand_w_weight,
             handed_out_child_count,
             ..
         } = self.intrinsic[stack];
-        let free_w = if (expand_w_count | handed_out_child_count) != 0 {
+        let free_w = if (expand_w_weight | handed_out_child_count) != 0 {
             self.hand_out_stack_widths(stack, inner_w)
         } else {
             free_w
@@ -3982,8 +3994,8 @@ impl LayoutSolver {
         free
     }
 
-    // The free width of a line goes to its expanding children, each up to its `max_w`, on top of the basis that waits in
-    // its `inner_w`
+    // The free width of a line goes to its expanding children by their weights, each up to its `max_w`, on top of the basis
+    // that waits in its `inner_w`
     fn hand_out_line_free_space(&mut self, line_start: usize, line_end: usize, free: i64) -> i64 {
         self.hand_out_free_space(
             line_start,
@@ -3996,13 +4008,15 @@ impl LayoutSolver {
                 {
                     return None;
                 }
-                let max_w = read_size_bounds(&solver.frame.ext_words, elem).max_w;
+                let (SizeBounds { max_w, .. }, [w_weight, _]) =
+                    read_bounds_and_weights(&solver.frame.ext_words, elem);
                 let basis = i64::from(solver.scratch[child].inner_w);
-                Some(if max_w == i64::MAX {
+                let room = if max_w == i64::MAX {
                     free
                 } else {
                     max_w.max(basis) - basis
-                })
+                };
+                Some((room, w_weight))
             },
             |solver, child, share| {
                 let w = i64::from(solver.scratch[child].inner_w) + share;
@@ -4053,13 +4067,15 @@ impl LayoutSolver {
                 if (elem.layout_flags & LAYOUT_EXPAND_H) == 0 {
                     return None;
                 }
-                let max_h = read_size_bounds(&solver.frame.ext_words, elem).max_h;
+                let (SizeBounds { max_h, .. }, [_, h_weight]) =
+                    read_bounds_and_weights(&solver.frame.ext_words, elem);
                 let h = i64::from(solver.scratch[child].h);
-                Some(if max_h == i64::MAX {
+                let room = if max_h == i64::MAX {
                     free
                 } else {
                     max_h.max(h) - h
-                })
+                };
+                Some((room, h_weight))
             },
             |solver, child, share| {
                 let h = i64::from(solver.scratch[child].h) + share;
@@ -4252,39 +4268,49 @@ impl LayoutSolver {
         }
     }
 
-    // @INVARIANT The greatest level whose shares capped at their rooms fit `free` leaves fewer pixels than there are children with room above that level, so one pixel each to the first of them hands out all of `free` while any child has room, and no share passes its room
+    // @INVARIANT The greatest level whose shares, each the smaller of the room of a child and its weight times the level, fit
+    // `free` leaves at most the sum of the residues, the room of a child above its share up to its weight and 0 for a child
+    // at its room. A running sum over the residues hands that rest out, so no share passes its room and the last child with
+    // a residue takes the last pixel, and a level at the rooms of every child leaves no residue to divide by.
+    // With no room below `free` a share never passes `free`, so the residue is the weight, and equal weights give the
+    // remainders to the last children, as the share of the loop of Pass 2 does
     fn hand_out_free_space(
         &mut self,
         first: usize,
         end: usize,
         free: i64,
-        find_room: impl Fn(&Self, usize) -> Option<i64>,
+        find_room: impl Fn(&Self, usize) -> Option<(i64, i64)>,
         mut add_share: impl FnMut(&mut Self, usize, i64),
     ) -> i64 {
         let calculate_fill = |solver: &Self, level: i64| {
             let mut fill = 0i128;
             let mut child = first;
             while child != end {
-                if let Some(room) = find_room(solver, child) {
-                    fill += i128::from(room.min(level));
+                if let Some((room, weight)) = find_room(solver, child) {
+                    fill += i128::from(room.min(weight * level));
                 }
                 child = solver.intrinsic[child].next_sibling as usize;
             }
             fill
         };
         let mut count = 0;
+        let mut weights = 0;
         let mut is_capped = false;
         let mut child = first;
         while child != end {
-            if let Some(room) = find_room(self, child) {
+            if let Some((room, weight)) = find_room(self, child) {
                 count += 1;
+                weights += weight;
                 is_capped |= room < free;
             }
             child = self.intrinsic[child].next_sibling as usize;
         }
         let mut level = 0;
         let mut level_fill = 0;
-        // @PERF With no room below `free` the greatest level is `free / count`, so a line of children with no cap walks twice. The search walked them `log2(free)` times, and 10,000 cards in the lines of a wrap row solved 6 % slower
+        let mut residues = weights;
+        // @PERF With no room below `free` the greatest level is `free / weights`, so a line of children with no cap
+        // walks twice. The search walked them `log2(free)` times, and 10,000 cards in the lines of a wrap row solved 6
+        // % slower
         if is_capped {
             let mut highest = free;
             while level < highest {
@@ -4297,20 +4323,60 @@ impl LayoutSolver {
                     highest = probe - 1;
                 }
             }
+            residues = 0;
+            let mut child = first;
+            while child != end && level_fill < free {
+                if let Some((room, weight)) = find_room(self, child) {
+                    residues += (room - weight * level).clamp(0, weight);
+                }
+                child = self.intrinsic[child].next_sibling as usize;
+            }
         } else {
-            level = free / i64::max(count, 1);
-            level_fill = level * count;
+            level = free / i64::max(weights, 1);
+            level_fill = level * weights;
         }
         let mut left = free - level_fill;
         let mut handed = 0;
         let mut child = first;
+        // @PERF With no cap and every weight 1 each share is the level, and a pixel left goes to each of the last children
+        // once the pixels left reach the children left. The walk of the residues below cost the 10,000 cards that fill
+        // wrap lines 1.4 %
+        if !is_capped && weights == count {
+            let mut children_left = count;
+            while child != end {
+                if find_room(self, child).is_some() {
+                    let extra = i64::from(left >= children_left);
+                    left -= extra;
+                    children_left -= 1;
+                    handed += level + extra;
+                    add_share(self, child, level + extra);
+                }
+                child = self.intrinsic[child].next_sibling as usize;
+            }
+            return handed;
+        }
         while child != end {
-            if let Some(room) = find_room(self, child) {
-                let extra = i64::from(left > 0 && room > level);
-                let share = room.min(level) + extra;
+            if let Some((room, weight)) = find_room(self, child) {
+                let share = room.min(weight * level);
+                let residue = if is_capped {
+                    (room - weight * level).clamp(0, weight)
+                } else {
+                    weight
+                };
+                // @PERF The pixels left never pass the residues left, so a residue of 1, the residue of every child without a
+                // weight, takes its pixel once they are equal, the quotient below with no division. A division for every child
+                // of a line with pixels left made the dashboard at 900 px 0.9 % slower
+                let extra = if left <= 0 || residue == 0 {
+                    0
+                } else if residue == 1 {
+                    i64::from(left >= residues)
+                } else {
+                    left * residue / residues
+                };
                 left -= extra;
-                handed += share;
-                add_share(self, child, share);
+                residues -= residue;
+                handed += share + extra;
+                add_share(self, child, share + extra);
             }
             child = self.intrinsic[child].next_sibling as usize;
         }
@@ -6199,7 +6265,7 @@ struct IntrinsicNode {
     pref_w                 : i32,
     used_child_w           : i32,
     child_count            : u32,
-    expand_w_count         : u32,
+    expand_w_weight        : u32,
     text_lines             : u32,
     first_child            : u32,
     next_sibling           : u32,
@@ -6210,7 +6276,7 @@ struct IntrinsicNode {
 #[derive(Copy, Clone, Default)]
 struct ChildWidthMaxima {
     max_child_w: i32,
-    max_expand_extra: i32,
+    max_extra_per_weight: i32,
 }
 
 // The minimum widths stay `i32` like the preferred widths they are cut from. The sum over the children of a row stops at `MAX_PX`, and `hand_out_shrunk_widths` adds the exact room again
@@ -6494,6 +6560,10 @@ impl SizeBounds {
         let Some(block) = find_layout_block(ext_words, ext_idx, EXT_SIZING) else {
             return NO_SIZE_BOUNDS;
         };
+        Self::read_block(ext_words, block)
+    }
+
+    fn read_block(ext_words: &[u32], block: usize) -> Self {
         let [width_word, height_word] = [ext_words[block], ext_words[block + 1]];
         let read_most = |word: u32| match word >> 16 {
             0 => i64::MAX,
@@ -6637,7 +6707,9 @@ impl ElementVisitor for Pass0Visitor<'_> {
 
         let ext_idx = elem.ext_idx;
         if ext_idx != 0 {
-            let Some(record) = read_valid_ext_record(self.ext_words, ext_idx as usize) else {
+            let Some(record) =
+                read_valid_ext_record(self.ext_words, ext_idx as usize, elem.layout_flags)
+            else {
                 cold_path();
                 return Err(LayoutError::InvalidElementExt { index });
             };
@@ -7139,10 +7211,14 @@ fn capture_title(
 // @PERF A record with paints only is checked here by its two paint bits, and a record with any other bit goes whole to
 // `read_valid_layout_record`, so the Pass 0 loop holds no code for the layout blocks. With the words of every component
 // counted in the loop, the two `cq` blocks made the Pass 0 of the dashboard 4 % slower
-fn read_valid_ext_record(ext_words: &[u32], ext_idx: usize) -> Option<CheckedRecord> {
+fn read_valid_ext_record(
+    ext_words: &[u32],
+    ext_idx: usize,
+    layout_flags: u32,
+) -> Option<CheckedRecord> {
     let mask = *ext_words.get(ext_idx - 1)?;
     if (mask & !EXT_PAINT_BITS) != 0 {
-        return read_valid_layout_record(ext_words, ext_idx - 1, mask);
+        return read_valid_layout_record(ext_words, ext_idx - 1, mask, layout_flags);
     }
     let paints =
         usize::from((mask & EXT_HOVER_PAINT) != 0) + usize::from((mask & EXT_ACTIVE_PAINT) != 0);
@@ -7153,7 +7229,12 @@ fn read_valid_ext_record(ext_words: &[u32], ext_idx: usize) -> Option<CheckedRec
 // The check reads word 3 of the sizing block, so the loop of Pass 0 reads the lengths of the View without a load
 #[cold]
 #[inline(never)]
-fn read_valid_layout_record(ext_words: &[u32], start: usize, mask: u32) -> Option<CheckedRecord> {
+fn read_valid_layout_record(
+    ext_words: &[u32],
+    start: usize,
+    mask: u32,
+    layout_flags: u32,
+) -> Option<CheckedRecord> {
     let end = start + count_ext_record_words(mask);
     if (mask & !EXT_MASK_BITS) != 0 || (mask & EXT_COMPONENTS) == 0 || end > ext_words.len() {
         return None;
@@ -7164,11 +7245,12 @@ fn read_valid_layout_record(ext_words: &[u32], start: usize, mask: u32) -> Optio
     } else {
         0
     };
-    has_valid_layout_blocks(record).then_some(CheckedRecord { mask, view })
+    has_valid_layout_blocks(record, layout_flags).then_some(CheckedRecord { mask, view })
 }
 
-// An offset reads an axis in thousandths only with its offset block there
-fn has_valid_layout_blocks(record: &[u32]) -> bool {
+// An offset reads an axis in thousandths only with its offset block there, and a weight shares the free length of the
+// axis its element expands on
+fn has_valid_layout_blocks(record: &[u32], layout_flags: u32) -> bool {
     let mask = record[0];
     if ((mask & EXT_CURSOR_MASK) >> EXT_CURSOR_SHIFT) > u32::from(MAX_CURSOR) {
         return false;
@@ -7177,7 +7259,13 @@ fn has_valid_layout_blocks(record: &[u32]) -> bool {
         let block = count_ext_words_before(mask, EXT_SIZING);
         let view = record[block + 3];
         let max_view = u32::from(MAX_VIEW_PERMILLE);
-        if (record[block + 2] >> 16) != 0 || (view & 0xFFFF) > max_view || (view >> 16) > max_view {
+        let w_weight = (record[block + 2] >> EXT_SIZING_W_WEIGHT_SHIFT) & 0xFF;
+        let h_weight = record[block + 2] >> EXT_SIZING_H_WEIGHT_SHIFT;
+        if (w_weight != 0 && (layout_flags & LAYOUT_EXPAND_W) == 0)
+            || (h_weight != 0 && (layout_flags & LAYOUT_EXPAND_H) == 0)
+            || (view & 0xFFFF) > max_view
+            || (view >> 16) > max_view
+        {
             return false;
         }
     }
@@ -7256,6 +7344,23 @@ fn read_size_bounds(ext_words: &[u32], elem: &UiElement) -> SizeBounds {
     SizeBounds::read_sizing_block(ext_words, elem.ext_idx as usize)
 }
 
+// The bounds and the width and the height weight of an element from one search of its sizing block, a weight byte of 0
+// read as 1. `SizeBounds` stays without the weights, since 16 bytes more in it made the Passes 2..4 of the dashboard 4 %
+// slower in some processes through the cold helpers that read the bounds
+fn read_bounds_and_weights(ext_words: &[u32], elem: &UiElement) -> (SizeBounds, [i64; 2]) {
+    if (elem.layout_flags & LAYOUT_HOST_SIZED) == 0 {
+        return (NO_SIZE_BOUNDS, [1, 1]);
+    }
+    find_layout_block(ext_words, elem.ext_idx as usize, EXT_SIZING).map_or(
+        (NO_SIZE_BOUNDS, [1, 1]),
+        |block| {
+            let weights = [EXT_SIZING_W_WEIGHT_SHIFT, EXT_SIZING_H_WEIGHT_SHIFT]
+                .map(|shift| i64::from((ext_words[block + 2] >> shift) & 0xFF).max(1));
+            (SizeBounds::read_block(ext_words, block), weights)
+        },
+    )
+}
+
 // Every write reads the logical words, so a record that many elements share takes the same device words from each of
 // them. A bound stops at `u16::MAX` device pixels like a width
 fn write_scaled_sizing_block(
@@ -7275,7 +7380,7 @@ fn write_scaled_sizing_block(
     };
     ext_words[block] = to_bounds(logical_ext_words[block]);
     ext_words[block + 1] = to_bounds(logical_ext_words[block + 1]);
-    ext_words[block + 2] = line_gap_plus_one;
+    ext_words[block + 2] = line_gap_plus_one | (logical_ext_words[block + 2] & 0xFFFF_0000);
 }
 
 // @INVARIANT Pass 0 lets through only the modes up to `CONTAINER_WRAP_STACK`, and every one of them apart from

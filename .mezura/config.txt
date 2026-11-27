@@ -2,6 +2,7 @@ Auto-generated config file.
 
 ===> targets
 nak-abi=./nak-abi
+nak-transport=./nak-transport
 nak-pack=./nak-pack
 nakd=./nakd
 nak-host=./nak-host

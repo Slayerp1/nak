@@ -9,7 +9,7 @@
 <h1 align="center">NAK</h1>
 
 <p align="center">
-  A <strong>networked application platform</strong>: native desktop client, binary protocol (<code>nak://</code>), and tiny signed apps (<code>.nak</code>).
+  A <strong>Networked Application Platform</strong>: native desktop client, binary protocol (<code>nak://</code>), and tiny signed apps (<code>.nak</code>).
 </p>
 
 Instead of shipping megabytes of HTML, CSS, and JavaScript to a web browser, a NAK server delivers kilobyte-sized apps that the client verifies, sandboxes, lays out, and renders straight on your GPU. You get the responsive layout model and interactive UI feel you expect from modern web apps, running at native performance.
@@ -26,7 +26,7 @@ Instead of shipping megabytes of HTML, CSS, and JavaScript to a web browser, a N
 ## How It Works
 
 - **Tiny, signed apps (`.nak`):** Apps compile to small RISC-V binaries (from ~1 KB for `hello` to ~14 KB for a full dashboard) signed with Ed25519 keys. The client verifies every signature before running a single instruction.
-- **Sandboxed by default:** Each app runs in an isolated memory sandbox with strict instruction budgets per frame. A buggy or infinite-looping app cannot crash the client or touch your machine. Its pane simply stops with an error banner.
+- **Fully Sandboxed:** Each app runs in an isolated memory sandbox with strict instruction budgets per frame. A buggy or infinite-looping app cannot crash the client or touch your machine. Its pane simply stops with an error banner.
 - **Event-driven UI, host-side layout:** Apps only run when something changes (initial load, clicks, typing, timers, or animations). Resizing the window or scrolling does not re-run app code unless the app explicitly opts in, because the native client recalculates the layout itself.
 - **Single-draw-call GPU rendering:** Text is rasterized on demand (using embedded Inter and Cascadia Mono fonts), and the entire window (tabs, chrome, DevTools, and every open app) renders in a single Vulkan draw call. When nothing is changing, the client draws zero frames.
 - **Built-in desktop shell:** Tabs, split panes (up to 4 views per tab) with draggable dividers, an address bar, an F12 DevTools overlay (Performance, Elements, Memory, Network), and a built-in Settings page (`about:settings`) for customizing client behavior and OS file associations.

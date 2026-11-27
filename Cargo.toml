@@ -5,6 +5,7 @@ members = [
     "nak-ui",
     "nak-sdk",
     "nak-pack",
+    "nak-transport",
     "nakd",
     "nak-host",
 ]
@@ -23,8 +24,12 @@ nak-pack = { path = "nak-pack", version = "0.1.0" }
 nakd = { path = "nakd", version = "0.1.0" }
 ash = "0.38"
 bytemuck = { version = "1.21", default-features = false, features = ["derive"] }
+bytes = "1"
 ed25519-dalek = { version = "2.2", default-features = false }
 getrandom = { version = "0.3", default-features = false }
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-ring", "bloom"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "1", default-features = false, features = ["std"] }
 windows-sys = { version = "0.61", default-features = false, features = ["Wdk_Graphics_Direct3D", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 winit = "0.30"
 x11rb = { version = "0.13", default-features = false }

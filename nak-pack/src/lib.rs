@@ -9,6 +9,10 @@ use bytemuck::{Pod, Zeroable};
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
+use nak_abi::delegation::{
+    DelegationError, DelegationParams, DelegationSan, MAX_DELEGATION_CERT_LEN,
+    MAX_DELEGATION_TBS_LEN, encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
+};
 use nak_abi::{
     ABI_VERSION, ARENA_CODE_OFFSET, HeaderError, MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE,
     MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_SIZE, SIG_DOMAIN,
@@ -133,6 +137,67 @@ pub fn generate_key() -> [u8; 32] {
     let mut key = [0; 32];
     getrandom::fill(&mut key).expect("the operating system random number generator failed");
     key
+}
+
+pub fn derive_pubkey(key: &[u8; 32]) -> [u8; 32] {
+    SigningKey::from_bytes(key).verifying_key().to_bytes()
+}
+
+pub fn format_pubkey_hex(pubkey: &[u8; 32]) -> String {
+    let mut text = String::with_capacity(2 * pubkey.len());
+    for byte in pubkey {
+        write!(text, "{byte:02x}").expect("writing to a String");
+    }
+    text
+}
+
+pub fn parse_pubkey_hex(text: &str) -> Result<[u8; 32], String> {
+    let digits = text.as_bytes();
+    if digits.len() != 64 {
+        return Err(format!(
+            "a public key is 64 hex digits and '{text}' holds {}",
+            text.len()
+        ));
+    }
+    let read_digit = |digit: u8| char::from(digit).to_digit(16);
+    let mut pubkey = [0; 32];
+    for (byte, &[high, low]) in pubkey.iter_mut().zip(digits.as_chunks::<2>().0) {
+        let (Some(high), Some(low)) = (read_digit(high), read_digit(low)) else {
+            return Err(format!(
+                "'{text}' holds a character that is not a hex digit"
+            ));
+        };
+        *byte = (high << 4 | low) as u8;
+    }
+    Ok(pubkey)
+}
+
+/// The times are seconds since 1970-01-01 UTC.
+pub fn build_delegation(
+    publisher_key: &[u8; 32],
+    serial: u64,
+    not_before: u64,
+    not_after: u64,
+    server_pubkey: [u8; 32],
+    sans: &[DelegationSan<'_>],
+) -> Result<Vec<u8>, DelegationError> {
+    let signing_key = SigningKey::from_bytes(publisher_key);
+    let params = DelegationParams {
+        serial,
+        not_before,
+        not_after,
+        publisher_pubkey: signing_key.verifying_key().to_bytes(),
+        server_pubkey,
+        sans,
+    };
+    let mut tbs = [0; MAX_DELEGATION_TBS_LEN];
+    let tbs_len = encode_delegation_tbs(&params, &mut tbs)?;
+    let signature = signing_key.sign(&tbs[..tbs_len]).to_bytes();
+    let mut cert = vec![0; MAX_DELEGATION_CERT_LEN];
+    let cert_len = encode_delegation_cert(&tbs[..tbs_len], &signature, &mut cert)?;
+    cert.truncate(cert_len);
+    parse_delegation_cert(&cert)?;
+    Ok(cert)
 }
 
 #[rustfmt::skip]

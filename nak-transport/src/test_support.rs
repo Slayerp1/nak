@@ -1,0 +1,69 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use quinn_proto::TimeSource;
+use rustls::time_provider::TimeProvider;
+use rustls_pki_types::UnixTime;
+
+use nak_abi::delegation::DelegationSan;
+use nak_pack::{build_delegation, derive_pubkey};
+
+pub const PUBLISHER_KEY: [u8; 32] = [0x11; 32];
+pub const SERVER_KEY: [u8; 32] = [0x22; 32];
+pub const NOW: u64 = 1_795_737_600;
+pub const NOT_BEFORE: u64 = NOW - 300;
+pub const NOT_AFTER: u64 = NOW + 3600;
+pub const SANS: [DelegationSan<'static>; 3] = [
+    DelegationSan::Dns("nak.example"),
+    DelegationSan::Ipv4([192, 0, 2, 1]),
+    DelegationSan::Ipv6([0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+];
+
+#[derive(Debug)]
+pub struct TestClock {
+    secs: Mutex<Option<u64>>,
+}
+
+impl TestClock {
+    pub fn new(secs: u64) -> Arc<Self> {
+        Arc::new(Self {
+            secs: Mutex::new(Some(secs)),
+        })
+    }
+
+    pub fn set(&self, secs: Option<u64>) {
+        *self.secs.lock().unwrap() = secs;
+    }
+
+    fn read_secs(&self) -> Option<u64> {
+        *self.secs.lock().unwrap()
+    }
+}
+
+impl TimeProvider for TestClock {
+    fn current_time(&self) -> Option<UnixTime> {
+        self.read_secs()
+            .map(|secs| UnixTime::since_unix_epoch(Duration::from_secs(secs)))
+    }
+}
+
+impl TimeSource for TestClock {
+    fn now(&self) -> SystemTime {
+        self.read_secs()
+            .map_or(UNIX_EPOCH - Duration::from_secs(1), |secs| {
+                UNIX_EPOCH + Duration::from_secs(secs)
+            })
+    }
+}
+
+pub fn build_leaf() -> Vec<u8> {
+    build_delegation(
+        &PUBLISHER_KEY,
+        0x1515,
+        NOT_BEFORE,
+        NOT_AFTER,
+        derive_pubkey(&SERVER_KEY),
+        &SANS,
+    )
+    .expect("the test delegation builds")
+}

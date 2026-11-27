@@ -1,10 +1,12 @@
-//! Shared binary contract for NAK guests, packager, daemon, and host.
-//! Defines the signed `.nak` file header and parser, the sandbox memory layout, the integer
-//! `FrameContext` and `UiElement` frame types, and the `GpuPrimitive` layout read by the shader.
+//! Shared `#![no_std]` binary contract for NAK guests, packager, daemon, and host.
+//! Defines the `.nak` envelope, sandbox memory layout, frame and GPU ABI, `nak/1` wire contract, and delegation DER.
 #![no_std]
 
+pub mod delegation;
 pub mod icon;
 pub mod key;
+pub mod wire;
+
 mod layout;
 
 use core::ops::RangeInclusive;
@@ -464,12 +466,28 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
     let (code_end, rodata_end, payload_end) =
         (code_end as usize, rodata_end as usize, payload_end as usize);
     let trailing_tlv = &bytes[payload_end..];
+    let metadata = parse_trailing_tlv(trailing_tlv)?;
+    Ok(NakEnvelope {
+        header,
+        layout,
+        code: &bytes[size_of::<NakHeader>()..code_end],
+        rodata: &bytes[code_end..rodata_end],
+        data: &bytes[rodata_end..payload_end],
+        payload: &bytes[size_of::<NakHeader>()..payload_end],
+        trailing_tlv,
+        title: metadata.title,
+        description: metadata.description,
+    })
+}
+
+pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, EnvelopeError> {
     if trailing_tlv.len() > MAX_TRAILING_TLV_SIZE {
         return Err(EnvelopeError::TrailingTlvTooLarge(trailing_tlv.len()));
     }
-
-    let mut title = None;
-    let mut description = None;
+    let mut metadata = TlvMetadata {
+        title: None,
+        description: None,
+    };
     let mut previous_tag = 0;
     let mut records = trailing_tlv;
     while !records.is_empty() {
@@ -484,7 +502,7 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
         if (tag & !TLV_CRITICAL_BIT) == 0 {
             return Err(EnvelopeError::ReservedTlvTag(tag));
         }
-        // @SECURITY Strictly ascending tags leave no room for a second title that a reader taking the last one would show
+        // @SECURITY Strictly ascending tags do not leave room for a second title that a reader taking the last one would show
         if tag <= previous_tag {
             return Err(EnvelopeError::NonAscendingTlvTag(tag));
         }
@@ -492,11 +510,11 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
         match tag {
             TLV_TAG_TITLE => {
                 let text = validate_metadata_str(value, MAX_TITLE_SIZE);
-                title = Some(text.map_err(EnvelopeError::InvalidTitle)?);
+                metadata.title = Some(text.map_err(EnvelopeError::InvalidTitle)?);
             }
             TLV_TAG_DESCRIPTION => {
                 let text = validate_metadata_str(value, MAX_DESCRIPTION_SIZE);
-                description = Some(text.map_err(EnvelopeError::InvalidDescription)?);
+                metadata.description = Some(text.map_err(EnvelopeError::InvalidDescription)?);
             }
             _ if (tag & TLV_CRITICAL_BIT) != 0 => {
                 return Err(EnvelopeError::UnsupportedCriticalTag(tag));
@@ -505,18 +523,7 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
         }
         records = rest;
     }
-
-    Ok(NakEnvelope {
-        header,
-        layout,
-        code: &bytes[size_of::<NakHeader>()..code_end],
-        rodata: &bytes[code_end..rodata_end],
-        data: &bytes[rodata_end..payload_end],
-        payload: &bytes[size_of::<NakHeader>()..payload_end],
-        trailing_tlv,
-        title,
-        description,
-    })
+    Ok(metadata)
 }
 
 pub fn strip_sym_tag<'a>(table: &'a [u8], signature: &[u8; 64]) -> Option<&'a [u8]> {
@@ -590,6 +597,12 @@ pub struct NakEnvelope<'a> {
     pub trailing_tlv : &'a [u8],
     pub title        : Option<&'a str>,
     pub description  : Option<&'a str>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TlvMetadata<'a> {
+    pub title: Option<&'a str>,
+    pub description: Option<&'a str>,
 }
 
 /// Byte offsets of every guest section inside the 4 GB Arena, derived only from `NakHeader` sizes.
@@ -1483,4 +1496,41 @@ const _: () = {
     assert!(size_of::<WireResponse>() == 12);
     assert!(MAX_IMAGE_SIZE <= u32::MAX as u64);
     assert!(MAX_SYM_SIZE <= u32::MAX as u64);
+
+    // 7. Verify wire sizes, field offsets, zero padding, and cap bounds for nak/1 and TCP mux headers (little endian)
+    assert!(size_of::<wire::RequestHeader>() == 16 && align_of::<wire::RequestHeader>() == 4);
+    assert!(offset_of!(wire::RequestHeader, flags) == 2);
+    assert!(offset_of!(wire::RequestHeader, content_type) == 4);
+    assert!(offset_of!(wire::RequestHeader, slug_len) == 6);
+    assert!(offset_of!(wire::RequestHeader, path_len) == 8);
+    assert!(offset_of!(wire::RequestHeader, meta_len) == 10);
+    assert!(offset_of!(wire::RequestHeader, body_len) == 12);
+    assert!(size_of::<wire::ResponseHeader>() == 12 && align_of::<wire::ResponseHeader>() == 4);
+    assert!(offset_of!(wire::ResponseHeader, content_type) == 2);
+    assert!(offset_of!(wire::ResponseHeader, code) == 4);
+    assert!(offset_of!(wire::ResponseHeader, body_len_hint) == 8);
+    assert!(
+        size_of::<wire::Flight1RequestHeader>() == 40
+            && align_of::<wire::Flight1RequestHeader>() == 2
+    );
+    assert!(offset_of!(wire::Flight1RequestHeader, path_len) == 4);
+    assert!(offset_of!(wire::Flight1RequestHeader, reserved) == 6);
+    assert!(offset_of!(wire::Flight1RequestHeader, cached_nak_sha256) == 8);
+    assert!(
+        size_of::<wire::Flight1ResponseHeader>() == 8
+            && align_of::<wire::Flight1ResponseHeader>() == 4
+    );
+    assert!(offset_of!(wire::Flight1ResponseHeader, slug_len) == 2);
+    assert!(offset_of!(wire::Flight1ResponseHeader, nak_len) == 4);
+    assert!(size_of::<wire::MuxFrameHeader>() == 8 && align_of::<wire::MuxFrameHeader>() == 4);
+    assert!(wire::MAX_REQUEST_HEADERS_BYTES == 8272 && wire::MAX_RESPONSE_HEADERS_BYTES == 72);
+    assert!(wire::MAX_ROUTE_LEN <= u16::MAX as usize);
+    assert!(wire::MAX_UPSTREAM_META_LEN <= u16::MAX as usize);
+    assert!(wire::MUX_MAX_RESP_STREAM_CREDIT <= wire::MUX_MAX_FIELD);
+    assert!(wire::MUX_MAX_DATA_PAYLOAD <= wire::MUX_MAX_FIELD);
+    assert!(wire::MUX_INITIAL_REQ_STREAM_CREDIT >= wire::MAX_REQUEST_HEADERS_BYTES);
+    assert!(wire::MAX_CATALOG_SIZE <= u32::MAX as usize);
+    assert!(delegation::MAX_DELEGATION_CERT_LEN <= u16::MAX as usize);
+    assert!(delegation::DELEGATION_ISSUER_CN.len() == 0x11);
+    assert!(cfg!(target_endian = "little"));
 };

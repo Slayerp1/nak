@@ -1,0 +1,929 @@
+//! Sans-IO credit-based stream multiplexer for `nak/1` over a single TLS-on-TCP byte stream.
+//! Enforces `HEADERS`-first stream opening, connection and stream credit bounds, and fatal failure on protocol errors.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
+
+use nak_abi::wire::{
+    MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MUX_INITIAL_REQ_CONN_CREDIT,
+    MUX_INITIAL_REQ_STREAM_CREDIT, MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_FIN, MUX_KIND_HEADERS,
+    MUX_KIND_PING, MUX_KIND_PONG, MUX_KIND_RESET, MUX_KIND_STOP, MUX_MAX_DATA_PAYLOAD,
+    MUX_MAX_FIELD, MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS, MUX_WRITE_SLICE_BYTES,
+    MuxFrameHeader,
+};
+
+use crate::{IDLE_TIMEOUT, KEEP_ALIVE_INTERVAL};
+
+/// The smallest buffer `poll_write` takes, an opening `HEADERS` of the largest size and the frames that ride after it.
+pub const MIN_WRITE_ROOM: usize =
+    FRAME_HEADER_SIZE + MAX_REQUEST_HEADERS_BYTES as usize + OPENING_TAIL_SIZE;
+
+const FRAME_HEADER_SIZE: usize = size_of::<MuxFrameHeader>();
+/// The frames that ride right after the `HEADERS` of a client, its initial `CREDIT` and a `STOP`.
+const OPENING_TAIL_SIZE: usize = 2 * FRAME_HEADER_SIZE;
+const MAX_RESPONSE_HEADERS: u8 = 2;
+const MAX_CONTROL_FRAMES: usize = 16 * MUX_MAX_STREAMS;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MuxRole {
+    Client,
+    Server,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MuxEvent {
+    /// The first `HEADERS` on a stream opens it on the server.
+    Headers {
+        stream_id: u32,
+        payload: Vec<u8>,
+    },
+    Data {
+        stream_id: u32,
+        payload: Vec<u8>,
+    },
+    Fin {
+        stream_id: u32,
+    },
+    Reset {
+        stream_id: u32,
+        code: u32,
+    },
+    /// The peer stopped reading the stream, and the mux dropped the unsent bytes. The stream holds its slot until the
+    /// caller answers with `reset_send` and `code`.
+    Stopped {
+        stream_id: u32,
+        code: u32,
+    },
+}
+
+/// Fatal connection error requiring the caller to close the TCP connection.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MuxError {
+    /// The peer sent a frame the mux does not allow, an error sent on the wire as `ERR_PROTOCOL`.
+    Protocol(&'static str),
+    IdleTimeout,
+}
+
+#[rustfmt::skip]
+pub struct TcpMux {
+    role           : MuxRole,
+    streams        : HashMap<u32, MuxStream>,
+    /// Highest stream id whose opening `HEADERS` was sent (client) or read (server).
+    max_seen_id    : u32,
+    next_stream_id : u32,
+    /// Client streams whose opening `HEADERS` has not left, ordered by id.
+    unopened       : VecDeque<UnopenedStream>,
+    conn_credit    : ConnCredit,
+    pending_pong   : bool,
+    pending_ping   : bool,
+    /// Tier 0 `CREDIT`, `STOP`, and `RESET` frames of opened streams.
+    control        : VecDeque<MuxFrameHeader>,
+    ready          : VecDeque<u32>,
+    /// Client streams waiting for connection credit in FIFO order.
+    credit_waiters : VecDeque<u32>,
+    inbound        : Vec<u8>,
+    last_activity  : Instant,
+    next_ping_at   : Option<Instant>,
+}
+
+impl TcpMux {
+    pub fn new(role: MuxRole, now: Instant) -> Self {
+        Self {
+            role,
+            streams: HashMap::new(),
+            max_seen_id: 0,
+            next_stream_id: 1,
+            unopened: VecDeque::new(),
+            conn_credit: ConnCredit {
+                is_server: role == MuxRole::Server,
+                send: MUX_INITIAL_REQ_CONN_CREDIT,
+                recv: MUX_INITIAL_REQ_CONN_CREDIT,
+                unreturned: 0,
+                pending: 0,
+            },
+            pending_pong: false,
+            pending_ping: false,
+            control: VecDeque::new(),
+            ready: VecDeque::new(),
+            credit_waiters: VecDeque::new(),
+            inbound: Vec::new(),
+            last_activity: now,
+            next_ping_at: None,
+        }
+    }
+
+    /// `headers` holds the request header with its slug, route and metadata. Returns `None` on the server, while
+    /// `MUX_MAX_STREAMS` streams are open and for headers of 0 bytes or past `MAX_REQUEST_HEADERS_BYTES`.
+    pub fn open_stream(
+        &mut self,
+        headers: Vec<u8>,
+        initial_resp_credit: u32,
+        fin_after_headers: bool,
+    ) -> Option<u32> {
+        let is_valid = self.role == MuxRole::Client
+            && self.streams.len() < MUX_MAX_STREAMS
+            && (1..=MAX_REQUEST_HEADERS_BYTES as usize).contains(&headers.len());
+        if !is_valid {
+            return None;
+        }
+        let stream_id = self.next_stream_id;
+        self.next_stream_id = stream_id.checked_add(1)?;
+        let credit = initial_resp_credit.min(MUX_MAX_RESP_STREAM_CREDIT);
+        let mut stream = MuxStream::new(MUX_INITIAL_REQ_STREAM_CREDIT, credit);
+        stream.is_opening_sent = false;
+        stream.opening_credit = credit;
+        self.unopened.push_back(UnopenedStream {
+            stream_id,
+            headers_len: headers.len() as u32,
+        });
+        stream.outgoing.push_back(Outgoing::Headers(headers));
+        stream.is_fin_queued = fin_after_headers;
+        self.streams.insert(stream_id, stream);
+        self.schedule(stream_id);
+        Some(stream_id)
+    }
+
+    /// A server stream takes `DATA` and its `FIN` once its first response `HEADERS` is queued.
+    pub fn send_data(&mut self, stream_id: u32, bytes: Vec<u8>, fin: bool) {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        if stream.send != SendHalf::Open || stream.is_fin_queued {
+            return;
+        }
+        let is_before_response = self.role == MuxRole::Server && stream.response_headers == 0;
+        debug_assert!(
+            !is_before_response,
+            "a server stream sends DATA before its response HEADERS"
+        );
+        if is_before_response {
+            return;
+        }
+        if !bytes.is_empty() {
+            stream.outgoing.push_back(Outgoing::Data { bytes, sent: 0 });
+        }
+        stream.is_fin_queued = fin;
+        self.schedule(stream_id);
+    }
+
+    pub fn send_headers(&mut self, stream_id: u32, headers: Vec<u8>) {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        let is_valid = self.role == MuxRole::Server
+            && stream.send == SendHalf::Open
+            && !stream.is_fin_queued
+            && stream.response_headers < MAX_RESPONSE_HEADERS
+            && (1..=MAX_RESPONSE_HEADERS_BYTES as usize).contains(&headers.len());
+        if !is_valid {
+            return;
+        }
+        stream.response_headers += 1;
+        stream.outgoing.push_back(Outgoing::Headers(headers));
+        self.schedule(stream_id);
+    }
+
+    pub fn grant_credit(&mut self, stream_id: u32, delta: u32) {
+        if self.role != MuxRole::Client {
+            return;
+        }
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        if stream.recv != RecvHalf::Open {
+            return;
+        }
+        let delta =
+            delta.min(MUX_MAX_RESP_STREAM_CREDIT - (stream.recv_window + stream.recv_unconsumed));
+        stream.recv_window += delta;
+        queue_credit(stream_id, stream, delta, &mut self.control);
+    }
+
+    /// Marks `count` delivered bytes as consumed (including request `HEADERS` on the server) and replenishes stream
+    /// credit toward `desired_window` when at least half is due, the peer window is empty, or `force_flush` is set.
+    pub fn on_bytes_consumed(
+        &mut self,
+        stream_id: u32,
+        count: u32,
+        desired_window: u32,
+        force_flush: bool,
+    ) {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        let count = count.min(stream.recv_unconsumed);
+        stream.recv_unconsumed -= count;
+        self.conn_credit.return_bytes(count);
+        if stream.recv != RecvHalf::Open {
+            return;
+        }
+        let cap = match self.role {
+            MuxRole::Client => MUX_MAX_RESP_STREAM_CREDIT,
+            MuxRole::Server => MUX_INITIAL_REQ_STREAM_CREDIT,
+        };
+        let desired = desired_window.min(cap);
+        let delta = desired.saturating_sub(stream.recv_window + stream.recv_unconsumed);
+        let is_due = delta >= (desired / 2).max(1) || stream.recv_window == 0 || force_flush;
+        if delta > 0 && is_due {
+            stream.recv_window += delta;
+            queue_credit(stream_id, stream, delta, &mut self.control);
+        }
+    }
+
+    /// Stops reading a stream. The bytes the peer still sends within the credit it holds are dropped until its `FIN`
+    /// or `RESET` closes the half.
+    pub fn stop_recv(&mut self, stream_id: u32, code: u32) {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        if stream.recv != RecvHalf::Open {
+            return;
+        }
+        stream.recv = RecvHalf::StoppedWaitingPeer;
+        self.conn_credit.return_bytes(stream.recv_unconsumed);
+        stream.recv_unconsumed = 0;
+        if stream.is_opening_sent {
+            self.control
+                .push_back(build_frame(stream_id, MUX_KIND_STOP, code));
+        } else {
+            stream.recv_window = 0;
+            stream.opening_credit = 0;
+            stream.opening_stop = Some(code);
+        }
+    }
+
+    /// Abandons the send half of a stream with `code`, the answer to `MuxEvent::Stopped` included. A client stream
+    /// whose `HEADERS` has not left is dropped without a frame.
+    pub fn reset_send(&mut self, stream_id: u32, code: u32) {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        if !matches!(stream.send, SendHalf::Open | SendHalf::Stopped) {
+            return;
+        }
+        if !stream.is_opening_sent {
+            self.streams.remove(&stream_id);
+            self.unopened
+                .retain(|unopened| unopened.stream_id != stream_id);
+            self.ready.retain(|&ready| ready != stream_id);
+            self.credit_waiters.retain(|&waiter| waiter != stream_id);
+            self.wake_credit_waiters();
+            if let Some(next) = self.unopened.front() {
+                self.schedule(next.stream_id);
+            }
+            return;
+        }
+        stream.outgoing.clear();
+        stream.is_fin_queued = false;
+        stream.send = SendHalf::ResetSent;
+        self.control
+            .push_back(build_frame(stream_id, MUX_KIND_RESET, code));
+        self.remove_if_closed(stream_id);
+    }
+
+    pub fn set_keep_alive(&mut self, is_active: bool, now: Instant) {
+        self.next_ping_at = match (is_active, self.next_ping_at) {
+            (true, Some(at)) => Some(at),
+            (true, None) => Some(now + KEEP_ALIVE_INTERVAL),
+            (false, _) => None,
+        };
+    }
+
+    /// Feeds decrypted peer bytes (which may split frames) and returns all completed stream events.
+    pub fn feed_bytes(&mut self, bytes: &[u8], now: Instant) -> Result<Vec<MuxEvent>, MuxError> {
+        if !bytes.is_empty() {
+            self.last_activity = now;
+        }
+        let mut inbound = std::mem::take(&mut self.inbound);
+        inbound.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        let mut at = 0;
+        while let Some((header_bytes, rest)) =
+            inbound[at..].split_first_chunk::<FRAME_HEADER_SIZE>()
+        {
+            let header = MuxFrameHeader::from_le_bytes(header_bytes);
+            let payload_len = self.check_frame_header(&header)?;
+            let Some(payload) = rest.get(..payload_len) else {
+                break;
+            };
+            self.handle_frame(header, payload, &mut events)?;
+            at += FRAME_HEADER_SIZE + payload_len;
+        }
+        inbound.drain(..at);
+        self.inbound = inbound;
+        // @INVARIANT The arrivals above lower the window, so the owed credit leaves once less than one HEADERS is left
+        self.conn_credit.return_bytes(0);
+        if self.control.len() > MAX_CONTROL_FRAMES {
+            return Err(MuxError::Protocol(
+                "a peer that leaves its control frames unread",
+            ));
+        }
+        Ok(events)
+    }
+
+    pub fn poll_write(&mut self, out: &mut [u8]) -> usize {
+        debug_assert!(out.len() >= MIN_WRITE_ROOM);
+        let mut written = 0;
+        for (is_pending, kind) in [
+            (&mut self.pending_pong, MUX_KIND_PONG),
+            (&mut self.pending_ping, MUX_KIND_PING),
+        ] {
+            if *is_pending && out.len() - written >= FRAME_HEADER_SIZE {
+                written += write_frame(&mut out[written..], build_frame(0, kind, 0), &[]);
+                *is_pending = false;
+            }
+        }
+        if self.conn_credit.pending > 0 && out.len() - written >= FRAME_HEADER_SIZE {
+            let frame = build_frame(0, MUX_KIND_CREDIT, self.conn_credit.pending);
+            written += write_frame(&mut out[written..], frame, &[]);
+            self.conn_credit.pending = 0;
+        }
+        while let Some(&frame) = self.control.front() {
+            if out.len() - written < FRAME_HEADER_SIZE {
+                return written;
+            }
+            written += write_frame(&mut out[written..], frame, &[]);
+            self.control.pop_front();
+        }
+        while let Some(stream_id) = self.ready.pop_front() {
+            let Some(stream) = self.streams.get_mut(&stream_id) else {
+                continue;
+            };
+            stream.is_queued = false;
+            let slice = self.write_slice(stream_id, &mut out[written..]);
+            written += slice.written;
+            match slice.next {
+                SliceEnd::MoreReady => self.schedule(stream_id),
+                SliceEnd::OutOfRoom => self.schedule_first(stream_id),
+                SliceEnd::WaitsForConnCredit => {
+                    if let Some(stream) = self.streams.get_mut(&stream_id) {
+                        stream.is_queued = true;
+                        self.credit_waiters.push_back(stream_id);
+                    }
+                }
+                SliceEnd::Idle => {}
+            }
+            // @INVARIANT The next unopened stream joins Tier 1 after the match above queued the stream of this slice,
+            // so a stream that waits for credit does not sit in two queues
+            if let Some(next) = self.unopened.front() {
+                self.schedule(next.stream_id);
+            }
+            if slice.next == SliceEnd::OutOfRoom {
+                break;
+            }
+        }
+        written
+    }
+
+    pub fn poll_timeout(&self) -> Option<Instant> {
+        let idle_at = self.last_activity + IDLE_TIMEOUT;
+        Some(
+            self.next_ping_at
+                .map_or(idle_at, |ping_at| ping_at.min(idle_at)),
+        )
+    }
+
+    pub fn handle_timeout(&mut self, now: Instant) -> Result<(), MuxError> {
+        if now >= self.last_activity + IDLE_TIMEOUT {
+            return Err(MuxError::IdleTimeout);
+        }
+        if let Some(ping_at) = self.next_ping_at
+            && now >= ping_at
+        {
+            self.pending_ping = true;
+            self.next_ping_at = Some(now + KEEP_ALIVE_INTERVAL);
+        }
+        Ok(())
+    }
+
+    fn check_frame_header(&self, header: &MuxFrameHeader) -> Result<usize, MuxError> {
+        let field = header.field();
+        let is_stream_zero = header.stream_id == 0;
+        let max_headers = match self.role {
+            MuxRole::Client => MAX_RESPONSE_HEADERS_BYTES,
+            MuxRole::Server => MAX_REQUEST_HEADERS_BYTES,
+        };
+        match header.kind() {
+            MUX_KIND_PING | MUX_KIND_PONG if !is_stream_zero => {
+                Err(MuxError::Protocol("PING or PONG off stream 0"))
+            }
+            MUX_KIND_PING | MUX_KIND_PONG | MUX_KIND_FIN if field != 0 => {
+                Err(MuxError::Protocol("a FIN, PING or PONG with a value"))
+            }
+            MUX_KIND_PING | MUX_KIND_PONG => Ok(0),
+            MUX_KIND_CREDIT if field == 0 => Err(MuxError::Protocol("a CREDIT of 0")),
+            MUX_KIND_CREDIT if is_stream_zero && self.role == MuxRole::Server => {
+                Err(MuxError::Protocol("a CREDIT on stream 0 from the client"))
+            }
+            _ if is_stream_zero && header.kind() != MUX_KIND_CREDIT => {
+                Err(MuxError::Protocol("a stream frame on stream 0"))
+            }
+            MUX_KIND_FIN | MUX_KIND_RESET | MUX_KIND_STOP | MUX_KIND_CREDIT => Ok(0),
+            MUX_KIND_DATA if (1..=MUX_MAX_DATA_PAYLOAD).contains(&field) => Ok(field as usize),
+            MUX_KIND_HEADERS if (1..=max_headers).contains(&field) => Ok(field as usize),
+            MUX_KIND_DATA | MUX_KIND_HEADERS => {
+                Err(MuxError::Protocol("a payload length off its range"))
+            }
+            _ => Err(MuxError::Protocol("an unknown frame kind")),
+        }
+    }
+
+    fn handle_frame(
+        &mut self,
+        header: MuxFrameHeader,
+        payload: &[u8],
+        events: &mut Vec<MuxEvent>,
+    ) -> Result<(), MuxError> {
+        let stream_id = header.stream_id;
+        let field = header.field();
+        match header.kind() {
+            MUX_KIND_PING => self.pending_pong = true,
+            MUX_KIND_PONG => {}
+            MUX_KIND_CREDIT if stream_id == 0 => {
+                self.conn_credit.send = self
+                    .conn_credit
+                    .send
+                    .checked_add(field)
+                    .filter(|&credit| credit <= MUX_INITIAL_REQ_CONN_CREDIT)
+                    .ok_or(MuxError::Protocol("a connection CREDIT past the window"))?;
+                self.wake_credit_waiters();
+            }
+            MUX_KIND_HEADERS if self.role == MuxRole::Server => {
+                self.open_peer_stream(stream_id, payload)?;
+                events.push(MuxEvent::Headers {
+                    stream_id,
+                    payload: payload.to_vec(),
+                });
+            }
+            MUX_KIND_HEADERS => {
+                let stream = find_stream(&mut self.streams, self.max_seen_id, stream_id)?
+                    .ok_or(MuxError::Protocol("HEADERS after close"))?;
+                if matches!(stream.recv, RecvHalf::FinRecv | RecvHalf::ResetRecv) {
+                    return Err(MuxError::Protocol("HEADERS after FIN"));
+                }
+                if stream.response_headers == MAX_RESPONSE_HEADERS {
+                    return Err(MuxError::Protocol("a third response HEADERS"));
+                }
+                stream.response_headers += 1;
+                if stream.recv == RecvHalf::Open {
+                    events.push(MuxEvent::Headers {
+                        stream_id,
+                        payload: payload.to_vec(),
+                    });
+                }
+            }
+            MUX_KIND_DATA => {
+                let is_client = self.role == MuxRole::Client;
+                let stream = find_stream(&mut self.streams, self.max_seen_id, stream_id)?
+                    .ok_or(MuxError::Protocol("DATA after close"))?;
+                if matches!(stream.recv, RecvHalf::FinRecv | RecvHalf::ResetRecv) {
+                    return Err(MuxError::Protocol("DATA after FIN"));
+                }
+                if is_client && stream.response_headers == 0 {
+                    return Err(MuxError::Protocol("DATA before HEADERS"));
+                }
+                let len = payload.len() as u32;
+                if len > stream.recv_window {
+                    return Err(MuxError::Protocol("DATA past the stream credit"));
+                }
+                stream.recv_window -= len;
+                if !is_client {
+                    if len > self.conn_credit.recv {
+                        return Err(MuxError::Protocol("DATA past the connection credit"));
+                    }
+                    self.conn_credit.recv -= len;
+                }
+                if stream.recv == RecvHalf::Open {
+                    stream.recv_unconsumed += len;
+                    events.push(MuxEvent::Data {
+                        stream_id,
+                        payload: payload.to_vec(),
+                    });
+                } else {
+                    self.conn_credit.return_bytes(len);
+                }
+            }
+            MUX_KIND_FIN => {
+                let is_client = self.role == MuxRole::Client;
+                let stream = find_stream(&mut self.streams, self.max_seen_id, stream_id)?
+                    .ok_or(MuxError::Protocol("FIN after close"))?;
+                if matches!(stream.recv, RecvHalf::FinRecv | RecvHalf::ResetRecv) {
+                    return Err(MuxError::Protocol("FIN after FIN"));
+                }
+                if is_client && stream.response_headers == 0 {
+                    return Err(MuxError::Protocol("FIN before HEADERS"));
+                }
+                if stream.recv == RecvHalf::Open {
+                    events.push(MuxEvent::Fin { stream_id });
+                }
+                stream.recv = RecvHalf::FinRecv;
+                self.remove_if_closed(stream_id);
+            }
+            MUX_KIND_RESET => {
+                let Some(stream) = find_stream(&mut self.streams, self.max_seen_id, stream_id)?
+                else {
+                    return Ok(());
+                };
+                if !matches!(stream.recv, RecvHalf::Open | RecvHalf::StoppedWaitingPeer) {
+                    return Ok(());
+                }
+                if stream.recv == RecvHalf::Open {
+                    events.push(MuxEvent::Reset {
+                        stream_id,
+                        code: field,
+                    });
+                }
+                stream.recv = RecvHalf::ResetRecv;
+                self.conn_credit.return_bytes(stream.recv_unconsumed);
+                stream.recv_unconsumed = 0;
+                self.remove_if_closed(stream_id);
+            }
+            MUX_KIND_STOP => {
+                let Some(stream) = find_stream(&mut self.streams, self.max_seen_id, stream_id)?
+                else {
+                    return Ok(());
+                };
+                if stream.send != SendHalf::Open {
+                    return Ok(());
+                }
+                // @SECURITY The stream holds its slot until the caller answers with the RESET of RFC 9000 section 3.5,
+                // so a peer that stops every response still meets the cap of `MUX_MAX_STREAMS`
+                stream.outgoing.clear();
+                stream.is_fin_queued = false;
+                stream.send = SendHalf::Stopped;
+                events.push(MuxEvent::Stopped {
+                    stream_id,
+                    code: field,
+                });
+            }
+            MUX_KIND_CREDIT => {
+                let send_cap = match self.role {
+                    MuxRole::Client => MUX_INITIAL_REQ_STREAM_CREDIT,
+                    MuxRole::Server => MUX_MAX_RESP_STREAM_CREDIT,
+                };
+                let Some(stream) = find_stream(&mut self.streams, self.max_seen_id, stream_id)?
+                else {
+                    return Ok(());
+                };
+                if stream.send != SendHalf::Open {
+                    return Ok(());
+                }
+                stream.send_credit = stream
+                    .send_credit
+                    .checked_add(field)
+                    .filter(|&credit| credit <= send_cap)
+                    .ok_or(MuxError::Protocol("a stream CREDIT past the window"))?;
+                self.schedule(stream_id);
+            }
+            _ => return Err(MuxError::Protocol("an unknown frame kind")),
+        }
+        Ok(())
+    }
+
+    fn open_peer_stream(&mut self, stream_id: u32, headers: &[u8]) -> Result<(), MuxError> {
+        if stream_id <= self.max_seen_id {
+            return Err(MuxError::Protocol("HEADERS on a stream that opened before"));
+        }
+        if self.streams.len() >= MUX_MAX_STREAMS {
+            return Err(MuxError::Protocol("a stream past MUX_MAX_STREAMS"));
+        }
+        let len = headers.len() as u32;
+        if len > self.conn_credit.recv {
+            return Err(MuxError::Protocol("HEADERS past the connection credit"));
+        }
+        self.conn_credit.recv -= len;
+        let mut stream = MuxStream::new(0, MUX_INITIAL_REQ_STREAM_CREDIT - len);
+        stream.recv_unconsumed = len;
+        self.streams.insert(stream_id, stream);
+        self.max_seen_id = stream_id;
+        Ok(())
+    }
+
+    fn write_slice(&mut self, stream_id: u32, out: &mut [u8]) -> Slice {
+        let is_client = self.role == MuxRole::Client;
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return Slice::new(0, SliceEnd::Idle);
+        };
+        let opening = self.unopened.front().map(|unopened| unopened.stream_id);
+        if !stream.is_opening_sent && opening != Some(stream_id) {
+            return Slice::new(0, SliceEnd::Idle);
+        }
+        let budget = out.len().min(MUX_WRITE_SLICE_BYTES);
+        let mut written = 0;
+        while let Some(item) = stream.outgoing.front_mut() {
+            // @INVARIANT A `HEADERS` does not split, so the DATA of other streams leaves the credit of the next opening
+            // untouched, read from the live front of `unopened` once this stream opened
+            let reserved = match self.unopened.front() {
+                Some(next) if next.stream_id != stream_id => next.headers_len,
+                _ => 0,
+            };
+            let conn_credit = if is_client {
+                self.conn_credit.send.saturating_sub(reserved)
+            } else {
+                u32::MAX
+            };
+            match item {
+                Outgoing::Headers(headers) => {
+                    let len = headers.len();
+                    let tail = if stream.is_opening_sent {
+                        0
+                    } else {
+                        OPENING_TAIL_SIZE
+                    };
+                    if written + FRAME_HEADER_SIZE + len + tail > out.len() {
+                        return Slice::new(written, SliceEnd::OutOfRoom);
+                    }
+                    if is_client && (len as u32 > conn_credit || len as u32 > stream.send_credit) {
+                        return Slice::new(written, SliceEnd::WaitsForConnCredit);
+                    }
+                    let frame = build_frame(stream_id, MUX_KIND_HEADERS, len as u32);
+                    written += write_frame(&mut out[written..], frame, headers);
+                    if is_client {
+                        stream.send_credit -= len as u32;
+                        self.conn_credit.send -= len as u32;
+                    }
+                    stream.outgoing.pop_front();
+                    if !stream.is_opening_sent {
+                        // @INVARIANT The opening CREDIT and STOP ride right after the HEADERS, so the server does not
+                        // read a frame of a stream before the stream opens
+                        stream.is_opening_sent = true;
+                        self.max_seen_id = stream_id;
+                        self.unopened.pop_front();
+                        if stream.opening_credit > 0 && stream.recv == RecvHalf::Open {
+                            let frame =
+                                build_frame(stream_id, MUX_KIND_CREDIT, stream.opening_credit);
+                            written += write_frame(&mut out[written..], frame, &[]);
+                        }
+                        if let Some(code) = stream.opening_stop.take() {
+                            written += write_frame(
+                                &mut out[written..],
+                                build_frame(stream_id, MUX_KIND_STOP, code),
+                                &[],
+                            );
+                        }
+                    }
+                }
+                Outgoing::Data { bytes, sent } => {
+                    let room = budget.saturating_sub(written + FRAME_HEADER_SIZE);
+                    let allowed = (bytes.len() - *sent)
+                        .min(room)
+                        .min(MUX_MAX_DATA_PAYLOAD as usize)
+                        .min(stream.send_credit as usize)
+                        .min(conn_credit as usize);
+                    if allowed == 0 {
+                        let end = if room == 0 {
+                            if written == 0 {
+                                SliceEnd::OutOfRoom
+                            } else {
+                                SliceEnd::MoreReady
+                            }
+                        } else if stream.send_credit == 0 {
+                            SliceEnd::Idle
+                        } else {
+                            SliceEnd::WaitsForConnCredit
+                        };
+                        return Slice::new(written, end);
+                    }
+                    let frame = build_frame(stream_id, MUX_KIND_DATA, allowed as u32);
+                    written +=
+                        write_frame(&mut out[written..], frame, &bytes[*sent..*sent + allowed]);
+                    *sent += allowed;
+                    stream.send_credit -= allowed as u32;
+                    if is_client {
+                        self.conn_credit.send -= allowed as u32;
+                    }
+                    if *sent == bytes.len() {
+                        stream.outgoing.pop_front();
+                    }
+                }
+            }
+            if written >= budget {
+                break;
+            }
+        }
+        if !stream.outgoing.is_empty() {
+            return Slice::new(written, SliceEnd::MoreReady);
+        }
+        if stream.is_fin_queued {
+            if out.len() - written < FRAME_HEADER_SIZE {
+                return Slice::new(written, SliceEnd::OutOfRoom);
+            }
+            written += write_frame(
+                &mut out[written..],
+                build_frame(stream_id, MUX_KIND_FIN, 0),
+                &[],
+            );
+            stream.is_fin_queued = false;
+            stream.send = SendHalf::FinSent;
+            self.remove_if_closed(stream_id);
+        }
+        Slice::new(written, SliceEnd::Idle)
+    }
+
+    fn schedule(&mut self, stream_id: u32) {
+        if let Some(stream) = self.streams.get_mut(&stream_id)
+            && !stream.is_queued
+            && stream.has_output()
+        {
+            stream.is_queued = true;
+            self.ready.push_back(stream_id);
+        }
+    }
+
+    fn schedule_first(&mut self, stream_id: u32) {
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
+            stream.is_queued = true;
+            self.ready.push_front(stream_id);
+        }
+    }
+
+    fn wake_credit_waiters(&mut self) {
+        for waiter in std::mem::take(&mut self.credit_waiters) {
+            if let Some(stream) = self.streams.get_mut(&waiter) {
+                stream.is_queued = false;
+                self.schedule(waiter);
+            }
+        }
+    }
+
+    // Returns any remaining unconsumed request credit to the client when removing a closed stream.
+    fn remove_if_closed(&mut self, stream_id: u32) {
+        let Some(stream) = self.streams.get(&stream_id) else {
+            return;
+        };
+        let is_send_closed = matches!(stream.send, SendHalf::FinSent | SendHalf::ResetSent);
+        let is_recv_closed = matches!(stream.recv, RecvHalf::FinRecv | RecvHalf::ResetRecv);
+        if !is_send_closed || !is_recv_closed {
+            return;
+        }
+        let unconsumed = stream.recv_unconsumed;
+        self.streams.remove(&stream_id);
+        self.conn_credit.return_bytes(unconsumed);
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SendHalf {
+    Open,
+    Stopped,
+    FinSent,
+    ResetSent,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RecvHalf {
+    Open,
+    FinRecv,
+    ResetRecv,
+    /// This side sent a `STOP` and drops what the peer sends until its `FIN` or `RESET`.
+    StoppedWaitingPeer,
+}
+
+struct UnopenedStream {
+    stream_id: u32,
+    headers_len: u32,
+}
+
+#[rustfmt::skip]
+struct ConnCredit {
+    is_server  : bool,
+    /// Remaining request bytes the client may send.
+    send       : u32,
+    /// Remaining request bytes the server still accepts from the client.
+    recv       : u32,
+    /// Consumed or dropped request bytes waiting for a server connection `CREDIT`.
+    unreturned : u32,
+    pending    : u32,
+}
+
+impl ConnCredit {
+    // @INVARIANT A `HEADERS` frame does not split, so a window under `MAX_REQUEST_HEADERS_BYTES` that waited for half the
+    // window to be due would block the next request for good
+    fn return_bytes(&mut self, count: u32) {
+        if !self.is_server {
+            return;
+        }
+        self.unreturned += count;
+        let is_due = self.unreturned >= MUX_INITIAL_REQ_CONN_CREDIT / 2
+            || self.recv < MAX_REQUEST_HEADERS_BYTES;
+        if self.unreturned > 0 && is_due {
+            self.pending += self.unreturned;
+            self.recv += self.unreturned;
+            self.unreturned = 0;
+        }
+    }
+}
+
+#[rustfmt::skip]
+struct MuxStream {
+    send             : SendHalf,
+    recv             : RecvHalf,
+    /// True once the opening `HEADERS` frame has been emitted (always true on the server).
+    is_opening_sent  : bool,
+    outgoing         : VecDeque<Outgoing>,
+    is_fin_queued    : bool,
+    /// Remaining bytes this side may send (request bytes on the client, response body on the server).
+    send_credit      : u32,
+    opening_credit   : u32,
+    opening_stop     : Option<u32>,
+    /// Credited bytes this side granted that the peer has not yet sent.
+    recv_window      : u32,
+    /// Credited bytes `feed_bytes` delivered that the caller has not yet consumed.
+    recv_unconsumed  : u32,
+    /// Count of response `HEADERS` frames sent (server) or received (client).
+    response_headers : u8,
+    is_queued        : bool,
+}
+
+impl MuxStream {
+    fn new(send_credit: u32, recv_window: u32) -> Self {
+        Self {
+            send: SendHalf::Open,
+            recv: RecvHalf::Open,
+            is_opening_sent: true,
+            outgoing: VecDeque::new(),
+            is_fin_queued: false,
+            send_credit,
+            opening_credit: 0,
+            opening_stop: None,
+            recv_window,
+            recv_unconsumed: 0,
+            response_headers: 0,
+            is_queued: false,
+        }
+    }
+
+    fn has_output(&self) -> bool {
+        self.send == SendHalf::Open && (!self.outgoing.is_empty() || self.is_fin_queued)
+    }
+}
+
+enum Outgoing {
+    Headers(Vec<u8>),
+    Data { bytes: Vec<u8>, sent: usize },
+}
+
+struct Slice {
+    written: usize,
+    next: SliceEnd,
+}
+
+impl Slice {
+    fn new(written: usize, next: SliceEnd) -> Self {
+        Self { written, next }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SliceEnd {
+    MoreReady,
+    /// The buffer of the caller is full, so the stream keeps its turn for the next `poll_write`.
+    OutOfRoom,
+    WaitsForConnCredit,
+    Idle,
+}
+
+fn build_frame(stream_id: u32, kind: u8, field: u32) -> MuxFrameHeader {
+    MuxFrameHeader::new(stream_id, kind, field.min(MUX_MAX_FIELD)).expect("a mux kind fits 4 bits")
+}
+
+fn write_frame(out: &mut [u8], header: MuxFrameHeader, payload: &[u8]) -> usize {
+    out[..FRAME_HEADER_SIZE].copy_from_slice(&header.to_le_bytes());
+    out[FRAME_HEADER_SIZE..FRAME_HEADER_SIZE + payload.len()].copy_from_slice(payload);
+    FRAME_HEADER_SIZE + payload.len()
+}
+
+/// Looks up an opened stream by id, returning `None` if closed or `Err` if not yet opened.
+fn find_stream(
+    streams: &mut HashMap<u32, MuxStream>,
+    max_seen_id: u32,
+    stream_id: u32,
+) -> Result<Option<&mut MuxStream>, MuxError> {
+    match streams.get_mut(&stream_id) {
+        Some(stream) if stream.is_opening_sent => Ok(Some(stream)),
+        None if stream_id <= max_seen_id => Ok(None),
+        _ => Err(MuxError::Protocol(
+            "a frame on a stream that was not opened",
+        )),
+    }
+}
+
+/// Queues stream `CREDIT` in Tier 0 if opened, or folds it into `opening_credit` beforehand.
+fn queue_credit(
+    stream_id: u32,
+    stream: &mut MuxStream,
+    delta: u32,
+    control: &mut VecDeque<MuxFrameHeader>,
+) {
+    if delta == 0 {
+        return;
+    }
+    if stream.is_opening_sent {
+        control.push_back(build_frame(stream_id, MUX_KIND_CREDIT, delta));
+    } else {
+        stream.opening_credit += delta;
+    }
+}
+
+#[cfg(test)]
+mod tests;

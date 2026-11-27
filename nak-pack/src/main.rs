@@ -4,14 +4,22 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::iter::Peekable;
+use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::vec;
 
+use ed25519_dalek::VerifyingKey;
+
 use nak_abi::RELEASE_DATE;
-use nak_pack::{PackOptions, generate_key, pack_with_options};
+use nak_abi::delegation::{DelegationError, DelegationSan, MAX_DELEGATION_SANS, validate_dns_name};
+use nak_pack::{
+    PackOptions, build_delegation, derive_pubkey, format_pubkey_hex, generate_key,
+    pack_with_options, parse_pubkey_hex,
+};
 
 const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Packs an rv32im ELF into a signed .nak app.";
@@ -26,10 +34,23 @@ const ANSI_TERMINAL_VARIABLES: [&str; 5] = [
     "TERM_PROGRAM",
     "TERMINAL_EMULATOR",
 ];
+const PACK_FLAGS: [&str; 4] = ["--key", "--out", "--title", "--description"];
+const DELEGATE_FLAGS: [&str; 6] = [
+    "--key",
+    "--out",
+    "--server-key",
+    "--server-pubkey",
+    "--san",
+    "--days",
+];
+const DEFAULT_DELEGATION_DAYS: u32 = 90;
+const CLOCK_SKEW_SECS: u64 = 5 * 60;
+const SECS_PER_DAY: u64 = 86_400;
 
 fn main() -> ExitCode {
     let result = match parse_command(env::args_os().skip(1).collect()) {
         Ok(Action::WriteKey(path)) => write_key(&path),
+        Ok(Action::PrintPubkey(path)) => read_pubkey_line(&path),
         Ok(Action::WritePack {
             elf,
             key,
@@ -43,6 +64,7 @@ fn main() -> ExitCode {
             };
             write_pack(&elf, &key, &out, options)
         }
+        Ok(Action::WriteDelegate(delegate)) => write_delegate(&delegate),
         Ok(Action::PrintHelp) => {
             let mut stdout = io::stdout();
             let _ = stdout.write_all(format_help(supports_colors(&stdout)).as_bytes());
@@ -60,7 +82,10 @@ fn main() -> ExitCode {
         }
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(line) => {
+            println!("{line}");
+            ExitCode::SUCCESS
+        }
         Err(message) => {
             let label = paint(ERROR_LABEL, ERROR_STYLE, supports_colors(&io::stderr()));
             let _ = writeln!(io::stderr(), "{label} {message}");
@@ -69,7 +94,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn write_key(path: &Path) -> Result<(), String> {
+fn write_key(path: &Path) -> Result<String, String> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -77,10 +102,18 @@ fn write_key(path: &Path) -> Result<(), String> {
     let mut file = options
         .open(path)
         .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-    file.write_all(&generate_key())
+    let key = generate_key();
+    file.write_all(&key)
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    println!("wrote a new 32 byte key to {}", path.display());
-    Ok(())
+    Ok(format!(
+        "wrote a new 32 byte key to {}, public key {}",
+        path.display(),
+        format_pubkey_hex(&derive_pubkey(&key))
+    ))
+}
+
+fn read_pubkey_line(path: &Path) -> Result<String, String> {
+    Ok(format_pubkey_hex(&derive_pubkey(&read_key(path)?)))
 }
 
 fn write_pack(
@@ -88,16 +121,9 @@ fn write_pack(
     key_path: &Path,
     out_path: &Path,
     options: PackOptions<'_>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let elf = fs::read(elf_path).map_err(|e| format!("cannot read {}: {e}", elf_path.display()))?;
-    let key = fs::read(key_path).map_err(|e| format!("cannot read {}: {e}", key_path.display()))?;
-    let key: [u8; 32] = key.as_slice().try_into().map_err(|_| {
-        format!(
-            "{} holds {} bytes and a key is 32 bytes",
-            key_path.display(),
-            key.len()
-        )
-    })?;
+    let key = read_key(key_path)?;
     let packed = pack_with_options(&elf, &key, options)
         .map_err(|e| format!("{}: {e:?}", elf_path.display()))?;
     fs::write(out_path, &packed.image)
@@ -105,18 +131,109 @@ fn write_pack(
     let sym_path = out_path.with_extension("sym");
     fs::write(&sym_path, packed.format_symbols())
         .map_err(|e| format!("cannot write {}: {e}", sym_path.display()))?;
-    println!(
+    Ok(format!(
         "wrote {} ({} bytes) and {} ({} symbols)",
         out_path.display(),
         packed.image.len(),
         sym_path.display(),
         packed.symbols.len()
-    );
-    Ok(())
+    ))
+}
+
+fn write_delegate(delegate: &Delegate) -> Result<String, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "the clock of this computer is set before 1970".to_owned())?
+        .as_secs();
+    let cert = build_delegate(delegate, now)?;
+    fs::write(&delegate.out, &cert)
+        .map_err(|e| format!("cannot write {}: {e}", delegate.out.display()))?;
+    Ok(format!(
+        "wrote a delegation of {} bytes to {}, valid for {} days",
+        cert.len(),
+        delegate.out.display(),
+        delegate.days
+    ))
+}
+
+fn build_delegate(delegate: &Delegate, now: u64) -> Result<Vec<u8>, String> {
+    let publisher_key = read_key(&delegate.key)?;
+    let server_pubkey = match &delegate.server_key {
+        ServerKey::File(path) => derive_pubkey(&read_key(path)?),
+        ServerKey::Pubkey(pubkey) => *pubkey,
+    };
+    if !VerifyingKey::from_bytes(&server_pubkey).is_ok_and(|key| !key.is_weak()) {
+        return Err(
+            "--server-pubkey is a point off the Ed25519 curve or of small order".to_owned(),
+        );
+    }
+    if server_pubkey == derive_pubkey(&publisher_key) {
+        return Err(
+            "the server key is the publisher key, which would go online on the server".to_owned(),
+        );
+    }
+    let sans = delegate
+        .sans
+        .iter()
+        .map(|san| parse_san(san))
+        .collect::<Result<Vec<_>, _>>()?;
+    build_delegation(
+        &publisher_key,
+        generate_serial(),
+        now.saturating_sub(CLOCK_SKEW_SECS),
+        now + u64::from(delegate.days) * SECS_PER_DAY,
+        server_pubkey,
+        &sans,
+    )
+    .map_err(|e| match e {
+        DelegationError::TimeOutOfRange(_) => {
+            format!("--days {} ends past the year 9999", delegate.days)
+        }
+        e => format!("cannot build the delegation: {e:?}"),
+    })
+}
+
+fn read_key(path: &Path) -> Result<[u8; 32], String> {
+    let key = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    key.as_slice().try_into().map_err(|_| {
+        format!(
+            "{} holds {} bytes and a key is 32 bytes",
+            path.display(),
+            key.len()
+        )
+    })
+}
+
+fn parse_san(text: &str) -> Result<DelegationSan<'_>, String> {
+    let unbracketed = text
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(text);
+    if let Ok(address) = text.parse::<Ipv4Addr>() {
+        return Ok(DelegationSan::Ipv4(address.octets()));
+    }
+    if let Ok(address) = unbracketed.parse::<Ipv6Addr>() {
+        return Ok(DelegationSan::Ipv6(address.octets()));
+    }
+    validate_dns_name(text)
+        .map(|()| DelegationSan::Dns(text))
+        .map_err(|_| format!("--san '{text}' is neither an IP address nor a lowercase DNS name"))
+}
+
+fn generate_serial() -> u64 {
+    loop {
+        let mut bytes = [0; 8];
+        getrandom::fill(&mut bytes).expect("the operating system random number generator failed");
+        let serial = u64::from_le_bytes(bytes);
+        if serial != 0 {
+            return serial;
+        }
+    }
 }
 
 enum Action {
     WriteKey(PathBuf),
+    PrintPubkey(PathBuf),
     WritePack {
         elf: PathBuf,
         key: PathBuf,
@@ -124,17 +241,60 @@ enum Action {
         title: Option<String>,
         description: Option<String>,
     },
+    WriteDelegate(Delegate),
     PrintHelp,
     PrintVersion,
+}
+
+#[rustfmt::skip]
+struct Delegate {
+    key        : PathBuf,
+    server_key : ServerKey,
+    sans       : Vec<String>,
+    days       : u32,
+    out        : PathBuf,
+}
+
+enum ServerKey {
+    File(PathBuf),
+    Pubkey([u8; 32]),
+}
+
+#[rustfmt::skip]
+#[derive(Default)]
+struct Options {
+    key           : Option<PathBuf>,
+    out           : Option<PathBuf>,
+    title         : Option<String>,
+    description   : Option<String>,
+    server_key    : Option<PathBuf>,
+    server_pubkey : Option<String>,
+    sans          : Vec<String>,
+    days          : Option<String>,
+}
+
+impl Options {
+    fn find_flag_outside(&self, allowed: &[&str]) -> Option<&'static str> {
+        let given = [
+            ("--key", self.key.is_some()),
+            ("--out", self.out.is_some()),
+            ("--title", self.title.is_some()),
+            ("--description", self.description.is_some()),
+            ("--server-key", self.server_key.is_some()),
+            ("--server-pubkey", self.server_pubkey.is_some()),
+            ("--san", !self.sans.is_empty()),
+            ("--days", self.days.is_some()),
+        ];
+        given
+            .into_iter()
+            .find_map(|(flag, is_given)| (is_given && !allowed.contains(&flag)).then_some(flag))
+    }
 }
 
 fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
     let mut args = args.into_iter().peekable();
     let mut words = Vec::new();
-    let mut key = None;
-    let mut out = None;
-    let mut title = None;
-    let mut description = None;
+    let mut options = Options::default();
     let mut action = None;
     let mut first_error = None;
     while let Some(arg) = args.next() {
@@ -147,10 +307,21 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
                 action.get_or_insert(Action::PrintVersion);
                 Ok(())
             }
-            Some(flag @ "--key") => read_path(flag, &mut args, &mut key),
-            Some(flag @ "--out") => read_path(flag, &mut args, &mut out),
-            Some(flag @ "--title") => read_text(flag, &mut args, &mut title),
-            Some(flag @ "--description") => read_text(flag, &mut args, &mut description),
+            Some(flag @ "--key") => read_path(flag, &mut args, &mut options.key),
+            Some(flag @ "--out") => read_path(flag, &mut args, &mut options.out),
+            Some(flag @ "--title") => read_text(flag, &mut args, &mut options.title),
+            Some(flag @ "--description") => read_text(flag, &mut args, &mut options.description),
+            Some(flag @ "--server-key") => read_path(flag, &mut args, &mut options.server_key),
+            Some(flag @ "--server-pubkey") => {
+                read_text(flag, &mut args, &mut options.server_pubkey)
+            }
+            Some(flag @ "--days") => read_text(flag, &mut args, &mut options.days),
+            Some(flag @ "--san") => {
+                let mut san = None;
+                let result = read_text(flag, &mut args, &mut san);
+                options.sans.extend(san);
+                result
+            }
             _ if is_flag(&arg) => Err(format!("unknown option '{}'", arg.display())),
             _ => {
                 words.push(PathBuf::from(arg));
@@ -170,40 +341,75 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
     let mut words = words.into_iter();
     let command = words
         .next()
-        .ok_or("nak-pack needs a command, keygen or pack")?;
+        .ok_or("nak-pack needs a command, keygen, pubkey, pack or delegate")?;
+    let allowed: &[&str] = match command.to_str() {
+        Some("keygen" | "pubkey") => &[],
+        Some("pack") => &PACK_FLAGS,
+        Some("delegate") => &DELEGATE_FLAGS,
+        _ => return Err(format!("unknown command '{}'", command.display())),
+    };
+    if let Some(flag) = options.find_flag_outside(allowed) {
+        return Err(format!("{} does not take {flag}", command.display()));
+    }
     let action = match command.to_str() {
-        Some("keygen")
-            if [
-                key.is_none(),
-                out.is_none(),
-                title.is_none(),
-                description.is_none(),
-            ]
-            .iter()
-            .all(|&is_absent| is_absent) =>
-        {
-            Action::WriteKey(
-                words
-                    .next()
-                    .ok_or("keygen needs the file to write the key to")?,
-            )
-        }
-        Some("keygen") => {
-            return Err("keygen takes no --key, --out, --title or --description".to_owned());
-        }
+        Some("keygen") => Action::WriteKey(
+            words
+                .next()
+                .ok_or("keygen needs the file to write the key to")?,
+        ),
+        Some("pubkey") => Action::PrintPubkey(words.next().ok_or("pubkey needs the key file")?),
         Some("pack") => Action::WritePack {
             elf: words.next().ok_or("pack needs the ELF file")?,
-            key: key.ok_or("pack needs --key <file>")?,
-            out: out.ok_or("pack needs --out <nak>")?,
-            title,
-            description,
+            key: options.key.ok_or("pack needs --key <file>")?,
+            out: options.out.ok_or("pack needs --out <nak>")?,
+            title: options.title,
+            description: options.description,
         },
-        _ => return Err(format!("unknown command '{}'", command.display())),
+        _ => Action::WriteDelegate(parse_delegate(options)?),
     };
     match words.next() {
         Some(word) => Err(format!("'{}' is one argument too many", word.display())),
         None => Ok(action),
     }
+}
+
+fn parse_delegate(options: Options) -> Result<Delegate, String> {
+    let key = options
+        .key
+        .ok_or("delegate needs --key <file>, the publisher key")?;
+    let server_key = match (options.server_key, options.server_pubkey) {
+        (Some(path), None) => ServerKey::File(path),
+        (None, Some(hex)) => {
+            ServerKey::Pubkey(parse_pubkey_hex(&hex).map_err(|e| format!("--server-pubkey {e}"))?)
+        }
+        (Some(_), Some(_)) => {
+            return Err("delegate takes one of --server-key and --server-pubkey".to_owned());
+        }
+        (None, None) => {
+            return Err("delegate needs --server-key <file> or --server-pubkey <hex>".to_owned());
+        }
+    };
+    if !(1..=MAX_DELEGATION_SANS).contains(&options.sans.len()) {
+        return Err(format!(
+            "delegate needs 1 to {MAX_DELEGATION_SANS} --san names, and {} were given",
+            options.sans.len()
+        ));
+    }
+    let days = match options.days {
+        Some(text) => text
+            .parse::<u32>()
+            .ok()
+            .filter(|&days| days > 0)
+            .ok_or_else(|| format!("--days needs a whole number from 1 to {}", u32::MAX))?,
+        None => DEFAULT_DELEGATION_DAYS,
+    };
+    Ok(Delegate {
+        key,
+        server_key,
+        sans: options.sans,
+        days,
+        out: options.out.ok_or("delegate needs --out <cert>")?,
+    })
 }
 
 fn read_path(
@@ -265,13 +471,23 @@ fn format_help(has_colors: bool) -> String {
     let _ = writeln!(help, "{}", heading("COMMANDS"));
     let _ = writeln!(
         help,
-        "  {}                 write a new 32 byte signing key to <file>",
+        "  {}                 write a new 32 byte signing key to <file> and print its public key",
         name("keygen")
+    );
+    let _ = writeln!(
+        help,
+        "  {}                 print the public key of the signing key in <file> as 64 hex digits",
+        name("pubkey")
     );
     let _ = writeln!(
         help,
         "  {}                   sign <elf> into <nak> and its symbols into a .sym",
         name("pack")
+    );
+    let _ = writeln!(
+        help,
+        "  {}               sign a delegation of the server key for the --san names into <cert>",
+        name("delegate")
     );
     let _ = writeln!(help);
     let _ = writeln!(help, "{}", heading("OPTIONS"));
@@ -284,6 +500,26 @@ fn format_help(has_colors: bool) -> String {
         help,
         "  {} <text>   the description of the app, which replaces the one in its ELF",
         name("--description")
+    );
+    let _ = writeln!(
+        help,
+        "  {} <file>    the TLS key of the server, read for its public key",
+        name("--server-key")
+    );
+    let _ = writeln!(
+        help,
+        "  {} <hex>  the public key of the server, so its TLS key stays on the server",
+        name("--server-pubkey")
+    );
+    let _ = writeln!(
+        help,
+        "  {} <name>           a DNS name or IP address of the server, given 1 to 8 times",
+        name("--san")
+    );
+    let _ = writeln!(
+        help,
+        "  {} <n>             the days the delegation stays valid, 90 by default",
+        name("--days")
     );
     let _ = writeln!(
         help,
@@ -303,14 +539,20 @@ fn format_help(has_colors: bool) -> String {
 fn format_usage(has_colors: bool) -> String {
     let name = |text: &str| paint(text, NAME_STYLE, has_colors);
     format!(
-        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>]\n",
+        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n",
         heading = paint("USAGE", HEADING_STYLE, has_colors),
         keygen = name("keygen"),
+        pubkey = name("pubkey"),
         pack = name("pack"),
+        delegate = name("delegate"),
         key = name("--key"),
         out = name("--out"),
         title = name("--title"),
         description = name("--description"),
+        server_key = name("--server-key"),
+        server_pubkey = name("--server-pubkey"),
+        san = name("--san"),
+        days = name("--days"),
     )
 }
 
@@ -341,8 +583,40 @@ fn paint(text: &str, style: &str, has_colors: bool) -> String {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::{env, fs, process};
 
-    use super::{Action, parse_command};
+    use ed25519_dalek::{Signature, VerifyingKey};
+
+    use nak_abi::delegation::{DelegationSan, parse_delegation_cert};
+    use nak_pack::{derive_pubkey, format_pubkey_hex};
+
+    use super::{
+        Action, Delegate, ServerKey, build_delegate, parse_command, read_pubkey_line, write_key,
+    };
+
+    const NOW: u64 = 1_795_737_600;
+    const RFC_8032_TEST_1_SECRET: [u8; 32] = [
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
+        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
+        0x7f, 0x60,
+    ];
+
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(name: &str) -> Self {
+            let path = env::temp_dir().join(format!("nak-pack-{}-{name}", process::id()));
+            let _ = fs::remove_file(&path);
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
 
     fn parse(args: &[&str]) -> Result<Action, String> {
         parse_command(args.iter().map(OsString::from).collect())
@@ -397,11 +671,186 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["keygen", "k", "--title", "Ναι"]),
-            Err(message) if message == "keygen takes no --key, --out, --title or --description"
+            Err(message) if message == "keygen does not take --title"
         ));
         assert!(matches!(
             parse(&["pack", "a.elf", "--key", "k", "--out", "a.nak", "--title", "A", "--title", "B"]),
             Err(message) if message == "--title is given twice"
         ));
+    }
+
+    #[test]
+    fn keygen_prints_the_public_key_of_the_key_it_writes_and_pubkey_prints_it_again() {
+        let file = TempFile::new("keygen.key");
+        let line = write_key(&file.0).unwrap();
+        let key: [u8; 32] = fs::read(&file.0).unwrap().try_into().unwrap();
+        let pubkey = format_pubkey_hex(&derive_pubkey(&key));
+        assert!(line.ends_with(&format!("public key {pubkey}")), "{line}");
+        assert_eq!(read_pubkey_line(&file.0).unwrap(), pubkey);
+        let rfc_8032_test_1 = TempFile::new("rfc8032.key");
+        fs::write(&rfc_8032_test_1.0, RFC_8032_TEST_1_SECRET).unwrap();
+        assert_eq!(
+            read_pubkey_line(&rfc_8032_test_1.0).unwrap(),
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        );
+        assert!(matches!(
+            parse(&["pubkey", "dev.key", "--key", "k"]),
+            Err(message) if message == "pubkey does not take --key"
+        ));
+    }
+
+    #[test]
+    fn delegate_takes_one_server_key_one_to_eight_names_and_a_positive_day_count() {
+        let pubkey = "AB".repeat(32);
+        let base = [
+            "delegate",
+            "--key",
+            "p.key",
+            "--san",
+            "localhost",
+            "--out",
+            "c.der",
+        ];
+        let with = |extra: &[&str]| parse(&[base.as_slice(), extra].concat());
+        assert!(matches!(
+            with(&["--server-pubkey", &pubkey]),
+            Ok(Action::WriteDelegate(Delegate { server_key: ServerKey::Pubkey(key), days: 90, sans, .. }))
+                if key == [0xAB; 32] && sans == ["localhost"]
+        ));
+        assert!(matches!(
+            with(&["--server-key", "s.key", "--days", "7"]),
+            Ok(Action::WriteDelegate(Delegate {
+                server_key: ServerKey::File(_),
+                days: 7,
+                ..
+            }))
+        ));
+        let nine_names: Vec<&str> = ["--san", "a.example"].repeat(8);
+        let short_pubkey = "AB".repeat(31) + "A";
+        let short_pubkey_error =
+            format!("--server-pubkey a public key is 64 hex digits and '{short_pubkey}' holds 63");
+        let rows: [(&[&str], &str); 7] = [
+            (
+                &["--server-key", "s.key", "--server-pubkey", &pubkey],
+                "delegate takes one of --server-key and --server-pubkey",
+            ),
+            (
+                &[],
+                "delegate needs --server-key <file> or --server-pubkey <hex>",
+            ),
+            (
+                &["--server-key", "s.key", "--days", "0"],
+                "--days needs a whole number from 1 to 4294967295",
+            ),
+            (
+                &["--server-key", "s.key", "--days", "4294967296"],
+                "--days needs a whole number from 1 to 4294967295",
+            ),
+            (
+                &[["--server-key", "s.key"].as_slice(), &nine_names].concat(),
+                "delegate needs 1 to 8 --san names, and 9 were given",
+            ),
+            (
+                &["--server-key", "s.key", "--title", "T"],
+                "delegate does not take --title",
+            ),
+            (&["--server-pubkey", &short_pubkey], &short_pubkey_error),
+        ];
+        for (extra, expected) in rows {
+            assert!(
+                matches!(with(extra), Err(message) if message == expected),
+                "{expected}"
+            );
+        }
+        assert!(matches!(
+            parse(&["delegate", "--key", "p.key", "--server-key", "s.key", "--out", "c.der"]),
+            Err(message) if message == "delegate needs 1 to 8 --san names, and 0 were given"
+        ));
+        assert!(matches!(
+            parse(&["pack", "a.elf", "--key", "k", "--out", "a.nak", "--san", "localhost"]),
+            Err(message) if message == "pack does not take --san"
+        ));
+    }
+
+    #[test]
+    fn a_delegation_is_signed_by_the_publisher_for_the_server_key_and_starts_five_minutes_early() {
+        let publisher = TempFile::new("publisher.key");
+        let server = TempFile::new("server.key");
+        fs::write(&publisher.0, [0x11; 32]).unwrap();
+        fs::write(&server.0, [0x22; 32]).unwrap();
+        let from_file = Delegate {
+            key: publisher.0.clone(),
+            server_key: ServerKey::File(server.0.clone()),
+            sans: vec!["[::1]".into(), "127.0.0.1".into(), "nak-labs.org".into()],
+            days: 30,
+            out: PathBuf::from("unused.der"),
+        };
+        let from_pubkey = Delegate {
+            key: publisher.0.clone(),
+            server_key: ServerKey::Pubkey(derive_pubkey(&[0x22; 32])),
+            sans: vec!["::1".into(), "nak-labs.org".into()],
+            days: 30,
+            out: PathBuf::from("unused.der"),
+        };
+        let loopback = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        for (delegate, sans) in [
+            (
+                &from_file,
+                vec![
+                    DelegationSan::Ipv6(loopback),
+                    DelegationSan::Ipv4([127, 0, 0, 1]),
+                    DelegationSan::Dns("nak-labs.org"),
+                ],
+            ),
+            (
+                &from_pubkey,
+                vec![
+                    DelegationSan::Ipv6(loopback),
+                    DelegationSan::Dns("nak-labs.org"),
+                ],
+            ),
+        ] {
+            let der = build_delegate(delegate, NOW).unwrap();
+            let parsed = parse_delegation_cert(&der).unwrap();
+            assert_eq!(parsed.not_before, NOW - 5 * 60);
+            assert_eq!(parsed.not_after, NOW + 30 * 86_400);
+            assert_eq!(parsed.sans(), sans.as_slice());
+            assert_eq!(parsed.server_pubkey, derive_pubkey(&[0x22; 32]));
+            assert_eq!(parsed.publisher_pubkey, derive_pubkey(&[0x11; 32]));
+            let publisher = VerifyingKey::from_bytes(&parsed.publisher_pubkey).unwrap();
+            let signature = Signature::from_bytes(&parsed.publisher_sig);
+            assert!(publisher.verify_strict(parsed.tbs_der, &signature).is_ok());
+        }
+        let own = Delegate {
+            server_key: ServerKey::File(publisher.0.clone()),
+            ..from_file
+        };
+        assert_eq!(
+            build_delegate(&own, NOW).err().as_deref(),
+            Some("the server key is the publisher key, which would go online on the server")
+        );
+        let mut off_curve = [0; 32];
+        off_curve[0] = 2;
+        for pubkey in [off_curve, [0; 32]] {
+            let weak = Delegate {
+                key: publisher.0.clone(),
+                server_key: ServerKey::Pubkey(pubkey),
+                sans: vec!["nak-labs.org".into()],
+                days: 30,
+                out: PathBuf::from("unused.der"),
+            };
+            assert_eq!(
+                build_delegate(&weak, NOW).err().as_deref(),
+                Some("--server-pubkey is a point off the Ed25519 curve or of small order")
+            );
+        }
+        let upper = Delegate {
+            sans: vec!["Nak-labs.org".into()],
+            ..from_pubkey
+        };
+        assert_eq!(
+            build_delegate(&upper, NOW).err().as_deref(),
+            Some("--san 'Nak-labs.org' is neither an IP address nor a lowercase DNS name")
+        );
     }
 }

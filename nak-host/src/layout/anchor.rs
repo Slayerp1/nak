@@ -1,4 +1,4 @@
-use super::{FocusedField, LayoutSolver, PlaceKey, ScrollContainer, clamp_to_i32};
+use super::{FocusedField, HOST_HIDDEN, LayoutSolver, PlaceKey, ScrollContainer, clamp_to_i32};
 use crate::scroll::{ScrollStates, VERTICAL};
 use nak_abi::{DISABLED_ID, LAYOUT_SCROLL_Y, PLACEMENT_MASK, UiElement};
 
@@ -213,10 +213,10 @@ impl LayoutSolver {
         let mut index = container + 1;
         while index < elements.len() && elements[index].parent_idx as usize >= container {
             let flags = elements[index].layout_flags;
-            if (flags & PLACEMENT_MASK) == 0 && elements[index].id == anchor.id {
+            if (flags & (PLACEMENT_MASK | HOST_HIDDEN)) == 0 && elements[index].id == anchor.id {
                 return Some(index);
             }
-            index = if (flags & (PLACEMENT_MASK | LAYOUT_SCROLL_Y)) != 0 {
+            index = if (flags & (PLACEMENT_MASK | LAYOUT_SCROLL_Y | HOST_HIDDEN)) != 0 {
                 find_subtree_end(elements, index)
             } else {
                 index + 1
@@ -227,7 +227,9 @@ impl LayoutSolver {
 
     fn is_walked_by(&self, container: usize, index: usize) -> bool {
         let elements = self.frame.elements();
-        if index <= container || (elements[index].layout_flags & PLACEMENT_MASK) != 0 {
+        if index <= container
+            || (elements[index].layout_flags & (PLACEMENT_MASK | HOST_HIDDEN)) != 0
+        {
             return false;
         }
         let mut at = elements[index].parent_idx as usize;

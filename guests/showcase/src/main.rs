@@ -2,9 +2,10 @@
 #![no_main]
 
 use nak_sdk::{
-    ButtonState, Cursor, DISABLED_ID, Frame, POINTER_ACTION_DOWN, POINTER_BUTTON_SECONDARY, Paint,
-    SUBPX_PER_UNIT, Style, TextBuffer, Tone, Ui, Variant, VirtualList, VirtualRows, hex, icon, id,
-    item_id, item_index, nak_main, oklch, option_id, rgb, select_list_id, to_pixel,
+    ButtonState, Cursor, DISABLED_ID, Frame, ICON_FONT_SIZE, POINTER_ACTION_DOWN,
+    POINTER_BUTTON_SECONDARY, Paint, SUBPX_PER_UNIT, Style, TextBuffer, Tone, Ui, Variant,
+    VirtualList, VirtualRows, hex, icon, icon_text, id, item_id, item_index, nak_main, oklch,
+    option_id, rgb, select_list_id, to_pixel,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -243,6 +244,12 @@ const FLUID_BOX_NOTE: &str = "The size of this line follows the width of this bo
 const FLUID_PAGE_NOTE: &str = "The size of this line follows the width of the pane.";
 const FLUID_INVERSE_NOTE: &str = "The size of this line shrinks as the pane grows.";
 const FLUID_FIXED_NOTE: &str = "This line keeps its size.";
+const TOOLBAR_ID_NAME: &str = "toolbar";
+const TOOLBAR_ACTIONS: [(char, &str); 3] = [
+    (icon::RELOAD, "Reload"),
+    (icon::SPLIT, "Split"),
+    (icon::NEW_VIEW, "New view"),
+];
 const CARD_LIST: u64 = id("card_list");
 const OUTER_LIST: u64 = id("outer_list");
 const INNER_LIST: u64 = id("inner_list");
@@ -1195,7 +1202,10 @@ fn write_fluid(ui: &mut Ui) {
     let [pad_floor, pad] = FLUID_PADDING;
     let [gap_floor, gap] = FLUID_GAP;
     let [radius_floor, radius] = FLUID_RADIUS;
-    let page = Style::new().expand_w().cq_track(FLUID_FLOOR, FLUID_CEIL);
+    let page = Style::new()
+        .expand_w()
+        .gap(12)
+        .cq_track(FLUID_FLOOR, FLUID_CEIL);
     ui.container(page.cq_name(FLUID_PAGE), |ui| {
         let card = ui.style_panel().id(FLUID_CARD).expand_w();
         let card = card
@@ -1231,6 +1241,23 @@ fn write_fluid(ui: &mut Ui) {
                 ui.text(line.font_size(FLUID_FIXED_NOTE_PX), FLUID_FIXED_NOTE);
             });
         });
+        write_adaptive_toolbar(ui);
+    });
+}
+
+fn write_adaptive_toolbar(ui: &mut Ui) {
+    let bar = ui.style_panel().expand_w().center_cross().pad(8).gap(8);
+    ui.row(bar, |ui| {
+        ui.text(Style::new().bold().ellipsis(), "Adaptive toolbar");
+        ui.spacer();
+        for (index, &(icon, label)) in TOOLBAR_ACTIONS.iter().enumerate() {
+            let id = item_id(TOOLBAR_ID_NAME, index as u32);
+            let button = ui.style_button(id, Variant::Ghost).row().gap(6);
+            ui.container(button, |ui| {
+                ui.text(Style::new().font_size(ICON_FONT_SIZE), icon_text(icon));
+                ui.text(Style::new().optional(), label);
+            });
+        }
     });
 }
 

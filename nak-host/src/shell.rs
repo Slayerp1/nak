@@ -3313,6 +3313,8 @@ impl Shell {
         }
         self.wait_for_job_out(index);
         self.flush_field_input(index);
+        // @INVARIANT A frame adopted before the key is solved first, so an element its compaction hides does not take the focus
+        self.solve_view_hit_test(index);
         let view = self.get_view(index);
         let next = view
             .get_solver()
@@ -3532,6 +3534,7 @@ impl Shell {
             return None;
         }
         self.wait_for_job_out(index);
+        self.solve_view_hit_test(index);
         let view = self.get_view(index);
         let focused_id = view.input.keyboard_focus;
         if focused_id == 0 || !view.is_running() {

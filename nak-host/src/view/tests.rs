@@ -32,8 +32,9 @@ use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{Scrollbar, VERTICAL};
 use nak_abi::{
     ARENA_CODE_OFFSET, CONTAINER_COL, CONTAINER_ROW, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK,
-    NAK_MAGIC, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, UiElement, WIRE_STATUS_OK, WIRE_VERSION,
+    LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
+    LEAF_KIND_MASK, NAK_MAGIC, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, UiElement, WIRE_STATUS_OK,
+    WIRE_VERSION,
 };
 use nak_ui::{Style, Variant, item_id, item_index};
 use winit::event::Ime;
@@ -1096,6 +1097,57 @@ fn a_view_that_stops_running_or_fails_its_reload_loses_the_ring() {
     assert!(!view.reload_file(&path));
     fs::remove_file(&path).unwrap();
     assert_eq!(view.focus_ring_index, None);
+}
+
+// Catches a field that keeps the focus after a resize hides it in a compaction, so typing and Enter would reach a text the
+// page does not show
+#[test]
+fn a_field_that_a_resize_hides_loses_the_focus() {
+    let root = UiElement {
+        parent_idx: u32::MAX,
+        ..UiElement::default()
+    };
+    let row = UiElement {
+        parent_idx: 0,
+        layout_flags: CONTAINER_ROW,
+        ..UiElement::default()
+    };
+    let block = UiElement {
+        parent_idx: 1,
+        width: 300,
+        height: 20,
+        ..UiElement::default()
+    };
+    let field = UiElement {
+        id: SPLICE_FIELD,
+        parent_idx: 1,
+        layout_flags: TEXT_INPUT_LEAF | LAYOUT_OPTIONAL,
+        width: 100,
+        height: 20,
+        ..UiElement::default()
+    };
+    let image = build_waking_frame_image(&[root, row, block, field], "Field", FIRST_WAKE_US);
+    let mut view = open_image(image);
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let mut fonts = HostFonts::new();
+    view.solve(
+        ClipRect::from_viewport(0, 0, 600, 200),
+        -1,
+        -1,
+        &mut fonts,
+        &mut [],
+    );
+    view.focus_field(SPLICE_FIELD);
+    assert!(view.input.field_edit.is_some());
+    view.solve(
+        ClipRect::from_viewport(0, 0, 350, 200),
+        -1,
+        -1,
+        &mut fonts,
+        &mut [],
+    );
+    assert!(view.input.field_edit.is_none());
+    assert_eq!(view.focused_id(), 0);
 }
 
 // Catches a hidden frame that swaps the frame of the solver or takes its title, sends the edit of a field

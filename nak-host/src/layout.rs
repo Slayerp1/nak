@@ -19,6 +19,7 @@ use crate::scale::{
 };
 use crate::scroll::{HORIZONTAL, SCROLL_BITS, ScrollStates, Scrollbar, VERTICAL};
 pub use anchor::Anchor;
+use anchor::find_subtree_end;
 use bytemuck::{Pod, Zeroable};
 use nak_abi::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_TIP_WHEN_CUT, A11Y_TOGGLED,
@@ -41,7 +42,7 @@ use nak_abi::{
     IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SLOT_NONE,
     IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END,
     LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
-    LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
+    LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
     LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
     LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_CURSOR,
     MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL, MAX_IMAGE_DEST, MAX_OFFSET_PERMILLE,
@@ -80,14 +81,38 @@ const LINEAR_SENT_WATCHES: usize = 32;
 const BASELINE_CROSS: u32 = ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
 // The bits of `layout_flags` this Host does not lay out yet, and the bits of the Host
 const UNSUPPORTED_LAYOUT_BITS: u32 =
-    LAYOUT_HEIGHT_PERMILLE | LAYOUT_RESERVED_BITS | LAYOUT_HOST_VIRTUAL | LAYOUT_HOST_SIZED;
+    LAYOUT_HEIGHT_PERMILLE | LAYOUT_HOST_VIRTUAL | LAYOUT_HOST_SIZED;
+// Bit 28 marks on the working copy an element that a compaction hides, the bit the guest set as `LAYOUT_OPTIONAL` before
+// Pass 0 moved it into `CapturedFrame::optionals`
+const HOST_HIDDEN: u32 = LAYOUT_OPTIONAL;
+const OUT_OF_FLOW: u32 = OVERLAY | HOST_HIDDEN;
+const MARK_OPTIONAL: u8 = 1;
+const MARK_COMPACTABLE: u8 = 1 << 1;
+const MARK_HAS_COMPACTABLE_CHILD: u8 = 1 << 2;
+const MARK_COMPACTED: u8 = 1 << 3;
+// A node whose compaction in this solve did not free any width, so a later row of the solve keeps it as it is
+const MARK_NO_GAIN: u8 = 1 << 4;
+// A node of a track or the parent of one, where the marks of an optional element stop, since Pass 2 scales its children
+const MARK_CQ_BOUNDARY: u8 = 1 << 5;
+// A node the walk of the minimum widths finished in this solve, so another walk of the solve takes it as it is
+const MARK_MIN_DONE: u8 = 1 << 6;
+// The bits of an optional element whose width does not come from its content, so hiding it does not give the row any width back
+const REFUSED_OPTIONAL_BITS: u32 =
+    PLACEMENT_MASK | LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE | LAYOUT_HOST_VIRTUAL;
+// The bits of a node whose width a compaction of its children does not change, where the marks of an optional element stop
+const COMPACT_BOUNDARY_BITS: u32 = LAYOUT_WIDTH_PERMILLE
+    | LAYOUT_EXPAND_W
+    | LAYOUT_SCROLL_X
+    | LAYOUT_HOST_VIRTUAL
+    | LEAF_KIND_MASK
+    | OVERLAY;
 // The bits of `dir_and_level` this Host refuses, the high bit of the direction for `DIR_RTL` and `DIR_AUTO` and the
 // reserved bits
 const UNSUPPORTED_DIR_AND_LEVEL_BITS: u8 = DIR_RTL | DIR_AND_LEVEL_RESERVED_BITS;
-// The bits of an element that Pass 0 handles out of the loop of the texts, a leaf kind, a scroll, the stick to the bottom
-// and a sticky axis, which a top layer sets too
+// The bits of an element that Pass 0 handles out of the loop of the texts, a leaf kind, a scroll, the stick to the bottom,
+// a sticky axis, which a top layer sets too, and `LAYOUT_OPTIONAL`
 const MARKED_ELEMENT_BITS: u32 =
-    LEAF_KIND_MASK | SCROLL_BITS | LAYOUT_STICK_TO_BOTTOM | STICKY_BITS;
+    LEAF_KIND_MASK | SCROLL_BITS | LAYOUT_STICK_TO_BOTTOM | STICKY_BITS | LAYOUT_OPTIONAL;
 // @SECURITY Every value of the ABI this Host does not implement fails the frame, so a guest built for a newer Host never
 // runs here with a part of its layout dropped. The container modes, the leaf kinds, the roles and the heading levels are
 // numbered in the order Hosts implement them, so the highest value of each covers what this Host lays out. Every main
@@ -843,6 +868,7 @@ pub struct CapturedFrame {
     has_cursor_hints   : bool,
     has_fit_content    : bool,
     has_cut_tips       : bool,
+    optionals          : Vec<u32>,
 }
 
 impl CapturedFrame {
@@ -992,6 +1018,7 @@ impl CapturedFrame {
         self.has_cursor_hints = false;
         self.has_fit_content = false;
         self.has_cut_tips = false;
+        self.optionals.clear();
     }
 
     fn validate_pass0(
@@ -1015,6 +1042,7 @@ impl CapturedFrame {
         self.top_layers.clear();
         self.hover_anchors.clear();
         self.view_sized.clear();
+        self.optionals.clear();
         self.holds_cq_lengths = false;
         self.awaits_cq_nodes = false;
         let ctx = arena.read_frame_context();
@@ -1070,6 +1098,7 @@ impl CapturedFrame {
             top_layers: &mut self.top_layers,
             virtual_lists: &mut self.virtual_lists,
             view_sized: &mut self.view_sized,
+            optionals: &mut self.optionals,
             readable_tail,
             has_invalid_text: false,
             awaits_cq_nodes: false,
@@ -1306,9 +1335,8 @@ impl CapturedFrame {
         range: Range<usize>,
         visited_end: usize,
     ) -> Option<LayoutError> {
-        let elements = &self.elements()[range.clone()];
-        elements.iter().zip(range).find_map(|(elem, index)| {
-            let written = self.restore_guest_element(elem, index < visited_end);
+        range.into_iter().find_map(|index| {
+            let written = self.restore_guest_element(index, index < visited_end);
             (!ELEMENT_CHECK.passes(&written))
                 .then(|| LayoutError::from_unsupported_element(index, &written))
         })
@@ -1318,7 +1346,8 @@ impl CapturedFrame {
     // `LAYOUT_HOST_VIRTUAL` on one whose record holds a virtual block, and fails a guest that wrote either bit there, so on
     // such an element the bit is the Host's. A picture and a top layer whose record holds neither a sizing nor an image
     // block get the bit only in their visit, so on one whose visit failed the bit is the guest's
-    fn restore_guest_element(&self, elem: &UiElement, is_visited: bool) -> UiElement {
+    fn restore_guest_element(&self, index: usize, is_visited: bool) -> UiElement {
+        let elem = &self.elements()[index];
         let mask = if elem.ext_idx == 0 {
             0
         } else {
@@ -1336,7 +1365,15 @@ impl CapturedFrame {
         if (mask & EXT_VIRTUAL_LIST) != 0 {
             written.layout_flags &= !LAYOUT_HOST_VIRTUAL;
         }
+        if self.is_optional(index) {
+            written.layout_flags |= LAYOUT_OPTIONAL;
+        }
         written
+    }
+
+    // `optionals` holds the indices in the order of the frame
+    fn is_optional(&self, index: usize) -> bool {
+        self.optionals.binary_search(&(index as u32)).is_ok()
     }
 
     // The offset of a picture points into the pixels, so a picture stays out of the walk
@@ -1470,6 +1507,9 @@ pub struct LayoutSolver {
     shown_layer_count   : u32,
     layer_view          : [i32; 2],
     scale_permille      : u16,
+    // @PERF Cold code alone reads the state of a compaction, and its 152 bytes inside the solver made the Passes 2..4 of the
+    // dashboard 12 % slower in some processes and not in others
+    compact             : Box<CompactState>,
 }
 
 impl LayoutSolver {
@@ -1784,10 +1824,20 @@ impl LayoutSolver {
         &self.frame.text_scratch[start..start + (elem.text_len as usize)]
     }
 
+    /// Whether the last solve hid an element with the id `id` in a compaction.
+    pub fn is_hidden_id(&self, id: u64) -> bool {
+        let elements = self.frame.elements();
+        (self.compact.hidden.iter()).any(|&index| elements[index as usize].id == id)
+    }
+
     /// The element `index` as the guest or the host sink wrote it, in logical pixels, with the lengths that follow a track
     /// at their full size and 0 in a length that follows the View.
     pub fn find_written_element(&self, index: usize) -> UiElement {
         let mut elem = self.elements()[index];
+        elem.layout_flags &= !HOST_HIDDEN;
+        if self.frame.is_optional(index) {
+            elem.layout_flags |= LAYOUT_OPTIONAL;
+        }
         if self.frame.scale_permille() != DEFAULT_SCALE_PERMILLE {
             return elem;
         }
@@ -1811,6 +1861,7 @@ impl LayoutSolver {
     }
 
     pub fn clear(&mut self) {
+        self.compact.clear();
         self.frame.clear();
         self.forget_solve();
     }
@@ -1828,12 +1879,15 @@ impl LayoutSolver {
     }
 
     pub fn swap_frame(&mut self, frame: &mut CapturedFrame) {
-        mem::swap(&mut self.frame, frame);
         self.forget_solve();
+        mem::swap(&mut self.frame, frame);
     }
 
     /// Leaves the frame unsolved, so the next `solve` runs every part again and no reader finds the nodes, the visible elements, the field or the caret of the solve before.
     pub(crate) fn forget_solve(&mut self) {
+        if self.compact.is_dirty() {
+            self.restore_compacted();
+        }
         self.solved_node_count = 0;
         self.shown_anchor = None;
         self.intrinsic.clear();
@@ -1900,11 +1954,16 @@ impl LayoutSolver {
         // the focused field's text, so both the composing solve and the following solve re-run Pass 1. The size of the View
         // reaches Pass 1 only through a length of the View that `resolve_view_lengths` writes into an element first
         let measure_key = [viewport_w, viewport_h];
+        let mut runs_pass1 = self.intrinsic.len() != n || was_composed || self.composed.is_some();
+        // @INVARIANT A solve that runs Pass 2 starts from the frame with every compaction of the solve before undone, so the
+        // lengths of the View, Pass 1 and Pass 2 read the elements and the nodes as the guest wrote them
+        if (runs_pass1 || self.measure_key != Some(measure_key)) && self.compact.is_dirty() {
+            self.restore_compacted();
+        }
         self.shown_anchor = None;
         if !self.frame.top_layers.is_empty() {
             self.prepare_top_layers(measure_key);
         }
-        let mut runs_pass1 = self.intrinsic.len() != n || was_composed || self.composed.is_some();
         if !self.frame.view_sized.is_empty()
             && (runs_pass1 || self.measure_key != Some(measure_key))
         {
@@ -1915,6 +1974,9 @@ impl LayoutSolver {
             self.measure_intrinsic_nodes(scale_permille, &mut fonts.metrics);
             if self.frame.awaits_cq_nodes || !self.frame.cq_nodes.is_empty() {
                 self.capture_cq_nodes();
+            }
+            if !self.frame.optionals.is_empty() {
+                self.mark_compactable();
             }
             if !self.frame.stickies.is_empty() {
                 self.find_sticky_scrollers();
@@ -1927,6 +1989,9 @@ impl LayoutSolver {
                 self.measure_widths::<false>(viewport_w, &mut fonts.metrics);
             } else {
                 self.measure_widths::<true>(viewport_w, &mut fonts.metrics);
+            }
+            if !self.compact.fixups.is_empty() {
+                self.apply_compact_fixups();
             }
             let metrics = &mut fonts.metrics;
             let has_cq = !self.frame.cq_nodes.is_empty();
@@ -2333,7 +2398,9 @@ impl LayoutSolver {
         let elements = self.frame.elements();
         // A modal inside a top layer the last solve hid traps no focus
         let Some(modal) = (elements.iter().enumerate()).rposition(|(index, elem)| {
-            (elem.a11y_flags & A11Y_MODAL) != 0 && !lies_in(hidden, index)
+            (elem.a11y_flags & A11Y_MODAL) != 0
+                && (elem.layout_flags & HOST_HIDDEN) == 0
+                && !lies_in(hidden, index)
         }) else {
             return 0..elements.len();
         };
@@ -2549,6 +2616,9 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn convert_frame(&mut self, scale_permille: u16) {
+        if self.compact.is_dirty() {
+            self.restore_compacted();
+        }
         self.frame.convert_to_scale(scale_permille);
         self.intrinsic.clear();
     }
@@ -2798,6 +2868,14 @@ impl LayoutSolver {
     // end of the page
     fn build_watch_entry(&self, index: usize, placed: PlaceKey) -> WatchEntry {
         let elem = &self.frame.elements()[index];
+        // A hidden element reads as a box of 0 by 0 out of sight, which wakes the guest once when it hides and once when
+        // it shows again, as a `ResizeObserver` and an `IntersectionObserver` do for `display: none`
+        if (elem.layout_flags & HOST_HIDDEN) != 0 {
+            return WatchEntry {
+                id: elem.id,
+                ..WatchEntry::default()
+            };
+        }
         if (elem.layout_flags & LAYOUT_HOST_VIRTUAL) != 0 {
             return self.build_list_watch_entry(index, elem, placed);
         }
@@ -3131,6 +3209,10 @@ impl LayoutSolver {
             && node.parent == parent as u32
         {
             let index = node.index as usize;
+            if (self.frame.elements()[index].layout_flags & HOST_HIDDEN) != 0 {
+                *cursor += 1;
+                continue;
+            }
             let track_inner_w = self.scratch[node.source as usize].inner_w.into();
             let progress = calculate_cq_progress(
                 to_logical_size(track_inner_w, scale_permille),
@@ -3253,7 +3335,7 @@ impl LayoutSolver {
             self.scratch[i].h = h;
             self.calculate_inner_height(i);
 
-            if i > 0 && !is_overlay(flags) {
+            if i > 0 && (flags & OUT_OF_FLOW) == 0 {
                 let p = elem.parent_idx as usize;
                 self.scratch[p].used_child_h = (self.scratch[p].used_child_h + h).min(MAX_PX);
                 self.scratch[p].child_line_h = self.scratch[p].child_line_h.max(h);
@@ -3272,6 +3354,9 @@ impl LayoutSolver {
             let i = self.expand_h_indices[position] as usize;
             let elem = self.frame.elements()[i];
             let flags = elem.layout_flags;
+            if (flags & HOST_HIDDEN) != 0 {
+                continue;
+            }
             let p = elem.parent_idx as usize;
             let p_flags = self.frame.elements()[p].layout_flags;
             if !is_overlay(flags) && !is_row_axis(p_flags) {
@@ -3379,6 +3464,361 @@ impl LayoutSolver {
             (i64::from(inner_h) - used_child_h - total_gaps_h).max(0) as i32;
     }
 
+    #[cold]
+    #[inline(never)]
+    fn mark_compactable(&mut self) {
+        let elements = self.frame.elements();
+        let marks = &mut self.compact.marks;
+        marks.clear();
+        marks.resize(elements.len(), 0);
+        // @INVARIANT Pass 2 keeps the sums of the intrinsic nodes at full size and adds the growth of `scale_cq_children` at
+        // the visit of the parent, so a walk at the visit of a row never rebuilds the sums of a node with lengths of a track
+        // or of a parent of one
+        for node in &self.frame.cq_nodes {
+            marks[node.index as usize] |= MARK_CQ_BOUNDARY;
+            marks[node.parent as usize] |= MARK_CQ_BOUNDARY;
+        }
+        for &optional in &self.frame.optionals {
+            let mut index = optional as usize;
+            marks[index] |= MARK_OPTIONAL | MARK_COMPACTABLE;
+            while index != 0 {
+                let parent = elements[index].parent_idx as usize;
+                marks[parent] |= MARK_HAS_COMPACTABLE_CHILD;
+                if (marks[parent] & (MARK_COMPACTABLE | MARK_CQ_BOUNDARY)) != 0
+                    || is_compact_boundary(&elements[parent], parent)
+                {
+                    break;
+                }
+                marks[parent] |= MARK_COMPACTABLE;
+                index = parent;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn restore_compacted(&mut self) {
+        self.roll_back_compaction(0, 0);
+        for &index in &self.compact.solve_marked {
+            self.compact.marks[index as usize] &= !(MARK_COMPACTED | MARK_NO_GAIN | MARK_MIN_DONE);
+        }
+        self.compact.solve_marked.clear();
+    }
+
+    // The width the children of `row` have once its optional elements are hidden, or `None` when they fit, after it gave
+    // every child its width
+    #[cold]
+    #[inline(never)]
+    fn compact_deficit_row(&mut self, row: usize, children_w: i64) -> Option<i64> {
+        if !self.compact_row(row, false) {
+            return Some(children_w);
+        }
+        let node = self.intrinsic[row];
+        let gap = i64::from(self.frame.elements()[row].gap);
+        let inner_w = i64::from(self.scratch[row].inner_w);
+        let used_w = i64::from(node.used_child_w);
+        let mut free_w = inner_w - used_w - i64::from(node.child_count.saturating_sub(1)) * gap;
+        if node.handed_out_child_count > 0 {
+            free_w -= self.hand_out_permille_widths(row, inner_w);
+        }
+        if free_w < 0 {
+            return Some(used_w + free_w);
+        }
+        let handed_w = self.hand_out_expanding_space(row, free_w);
+        let mut child = node.first_child as usize;
+        while child != 0 {
+            let flags = self.frame.elements()[child].layout_flags;
+            if (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == 0 {
+                self.scratch[child].inner_w = self.intrinsic[child].pref_w;
+            }
+            child = self.intrinsic[child].next_sibling as usize;
+        }
+        self.compact.fixups.push(CompactFixup {
+            row: row as u32,
+            free_w: clamp_to_px(free_w - handed_w),
+        });
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_compact_fixups(&mut self) {
+        for fixup in &self.compact.fixups {
+            self.scratch[fixup.row as usize].remaining_free_w = fixup.free_w;
+        }
+        self.compact.fixups.clear();
+    }
+
+    #[inline(never)]
+    fn calculate_compacted_free_width(&mut self, stack: usize, inner_w: i64) -> i64 {
+        let node = self.intrinsic[stack];
+        if (node.expand_w_count | node.handed_out_child_count) != 0 {
+            return self.hand_out_stack_widths(stack, inner_w);
+        }
+        let gap = i64::from(self.frame.elements()[stack].gap);
+        inner_w - i64::from(node.used_child_w) - i64::from(node.child_count.saturating_sub(1)) * gap
+    }
+
+    // A row that a shrink to the minimum widths does not fit walks again, and a nested node of that walk also stays compacted
+    // when hiding its optional elements lowers its minimum width alone
+    // @INVARIANT The second walk does not lower a preferred width that the first walk left, so the used width of the row stays
+    #[cold]
+    #[inline(never)]
+    fn compact_min_widths(&mut self, row: usize, room_w: i64) -> i64 {
+        if !self.compact_row(row, true) {
+            return room_w;
+        }
+        let mut room_w = 0;
+        let mut child = self.intrinsic[row].first_child as usize;
+        while child != 0 {
+            if (self.frame.elements()[child].layout_flags
+                & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE))
+                == 0
+            {
+                room_w += i64::from(self.intrinsic[child].pref_w)
+                    - i64::from(self.min_widths[child].min_w);
+            }
+            child = self.intrinsic[child].next_sibling as usize;
+        }
+        room_w
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compact_row(&mut self, row: usize, counts_min_gain: bool) -> bool {
+        if !counts_min_gain {
+            self.compact.has_rolled_back = false;
+        }
+        let mark = self.compact.marks[row];
+        let done = if counts_min_gain {
+            MARK_MIN_DONE
+        } else {
+            MARK_COMPACTED
+        };
+        if (mark & MARK_HAS_COMPACTABLE_CHILD) == 0
+            || (mark & done) != 0
+            || (self.frame.elements()[row].layout_flags & HOST_HIDDEN) != 0
+        {
+            return false;
+        }
+        if self.min_widths.is_empty() {
+            self.measure_min_widths();
+        }
+        let undo_mark = self.compact.undo.len();
+        let hidden_mark = self.compact.hidden.len();
+        let mut steps = mem::take(&mut self.compact.steps);
+        steps.clear();
+        steps.push(self.start_compact_step(row));
+        let skipped = if counts_min_gain {
+            MARK_MIN_DONE
+        } else {
+            MARK_COMPACTED | MARK_NO_GAIN
+        };
+        while let Some(&top) = steps.last() {
+            let mut step = top;
+            let child = step.next_child as usize;
+            if child == 0 {
+                steps.pop();
+                self.finish_compact_step(&step, steps.is_empty(), counts_min_gain);
+                if let Some(parent) = steps.last_mut() {
+                    self.add_visible_child(parent, step.node as usize);
+                }
+                continue;
+            }
+            step.next_child = self.intrinsic[child].next_sibling;
+            let child_mark = self.compact.marks[child];
+            let last = steps.len() - 1;
+            if (child_mark & MARK_OPTIONAL) != 0 {
+                self.hide_subtree(child);
+                steps[last] = step;
+            } else if (child_mark & (MARK_COMPACTABLE | skipped)) == MARK_COMPACTABLE {
+                steps[last] = step;
+                steps.push(self.start_compact_step(child));
+            } else {
+                self.add_visible_child(&mut step, child);
+                steps[last] = step;
+            }
+        }
+        self.compact.steps = steps;
+        self.compact.undo.len() != undo_mark || self.compact.hidden.len() != hidden_mark
+    }
+
+    #[inline(never)]
+    fn start_compact_step(&self, node: usize) -> CompactStep {
+        CompactStep {
+            node: node as u32,
+            next_child: self.intrinsic[node].first_child,
+            undo_mark: self.compact.undo.len() as u32,
+            hidden_mark: self.compact.hidden.len() as u32,
+            ..CompactStep::default()
+        }
+    }
+
+    #[inline(never)]
+    fn add_visible_child(&mut self, step: &mut CompactStep, child: usize) {
+        let last = step.last_visible as usize;
+        if last == 0 {
+            step.first_visible = child as u32;
+        } else if self.intrinsic[last].next_sibling != child as u32 {
+            self.log_compact_undo(last);
+            self.intrinsic[last].next_sibling = child as u32;
+        }
+        step.last_visible = child as u32;
+        step.visible_count += 1;
+        let parent_flags = self.frame.elements()[step.node as usize].layout_flags;
+        let elem = self.frame.elements()[child];
+        let pref_w = i64::from(self.intrinsic[child].pref_w);
+        let min_w = i64::from(self.min_widths[child].min_w);
+        if is_expanding_w(&elem) && container_mode(parent_flags) == CONTAINER_ROW {
+            let basis = read_size_bounds(&self.frame.ext_words, &elem).calculate_basis(&elem);
+            step.used_w += basis;
+            step.min_sum_w += basis;
+        } else {
+            step.used_w += pref_w;
+            step.min_sum_w += min_w;
+        }
+        step.max_w = step.max_w.max(pref_w);
+        step.min_max_w = step.min_max_w.max(min_w);
+    }
+
+    #[inline(never)]
+    fn finish_compact_step(
+        &mut self,
+        step: &CompactStep,
+        is_deciding_row: bool,
+        counts_min_gain: bool,
+    ) {
+        let node = step.node as usize;
+        let last = step.last_visible as usize;
+        if last != 0 && self.intrinsic[last].next_sibling != 0 {
+            self.log_compact_undo(last);
+            self.intrinsic[last].next_sibling = 0;
+        }
+        let is_changed = self.compact.undo.len() != step.undo_mark as usize
+            || self.compact.hidden.len() != step.hidden_mark as usize;
+        let no_gain = if counts_min_gain {
+            MARK_MIN_DONE
+        } else {
+            MARK_NO_GAIN
+        };
+        if !is_changed {
+            if !is_deciding_row {
+                self.mark_compact_result(node, no_gain);
+            }
+            return;
+        }
+        let elem = self.frame.elements()[node];
+        let flags = elem.layout_flags;
+        let is_row = container_mode(flags) == CONTAINER_ROW;
+        let old = self.intrinsic[node];
+        let gaps = i64::from(step.visible_count.saturating_sub(1)) * i64::from(elem.gap);
+        let pad_h = i64::from(elem.padding[1]) + i64::from(elem.padding[3]);
+        let content_w = if is_row {
+            let max_expand_extra = self.child_width_maxima[node].max_expand_extra;
+            let expand_extra = i64::from(old.expand_w_count) * i64::from(max_expand_extra);
+            step.used_w + expand_extra + gaps
+        } else if is_row_axis(flags) {
+            step.used_w + gaps
+        } else {
+            step.max_w
+        };
+        let bounds = read_size_bounds(&self.frame.ext_words, &elem);
+        let pref_w = bounds.cut_width((content_w + pad_h).min(MAX_PX.into()));
+        if !is_deciding_row && !counts_min_gain && pref_w >= i64::from(old.pref_w) {
+            self.roll_back_compaction(step.undo_mark as usize, step.hidden_mark as usize);
+            self.mark_compact_result(node, MARK_NO_GAIN);
+            self.compact.has_rolled_back = true;
+            return;
+        }
+        self.log_compact_undo(node);
+        self.intrinsic[node].first_child = step.first_visible;
+        self.intrinsic[node].child_count = step.visible_count;
+        self.intrinsic[node].used_child_w = step.used_w.min(i32::MAX.into()) as i32;
+        if is_deciding_row {
+            return;
+        }
+        let child_min_w = if is_row {
+            step.min_sum_w
+        } else {
+            step.min_max_w
+        };
+        self.intrinsic[node].pref_w = pref_w as i32;
+        self.child_width_maxima[node].max_child_w = clamp_to_px(step.max_w);
+        let row_gaps = if is_row { gaps } else { 0 };
+        let mut min_w = (child_min_w + row_gaps + pad_h).min(pref_w);
+        if (flags & (LAYOUT_HOST_SIZED | LAYOUT_SCROLL_X)) != 0 {
+            min_w = self.cut_min_width(node, min_w);
+        }
+        if pref_w >= i64::from(old.pref_w) && min_w >= i64::from(self.min_widths[node].min_w) {
+            self.roll_back_compaction(step.undo_mark as usize, step.hidden_mark as usize);
+            self.mark_compact_result(node, MARK_MIN_DONE);
+            return;
+        }
+        self.min_widths[node] = MinWidthNode {
+            min_w: clamp_to_px(min_w),
+            child_min_w: clamp_to_px(child_min_w),
+        };
+        let compacted = if counts_min_gain {
+            MARK_COMPACTED | MARK_MIN_DONE
+        } else {
+            MARK_COMPACTED
+        };
+        self.mark_compact_result(node, compacted);
+    }
+
+    // @INVARIANT The elements of a subtree follow its root in tree order, overlays and top layers included, which the
+    // intrinsic nodes do not link. A step records only the bits it sets, so its roll back keeps the bits of a step it holds
+    #[inline(never)]
+    fn hide_subtree(&mut self, root: usize) {
+        let end = find_subtree_end(self.frame.elements(), root);
+        for index in root..end {
+            let flags = &mut self.frame.elements[index].0.layout_flags;
+            if (*flags & HOST_HIDDEN) == 0 {
+                *flags |= HOST_HIDDEN;
+                self.compact.hidden.push(index as u32);
+            }
+        }
+    }
+
+    // @PERF A drain hands its drop a pointer into `self`, which LLVM reads as `self` escaping from every caller up to
+    // `measure_widths`, and the Pass 2 loop of a frame with a track loaded `scratch` again after every store, 395 instructions
+    // against 622. Popping one entry at a time keeps the loop as it was
+    #[inline(never)]
+    fn roll_back_compaction(&mut self, undo_mark: usize, hidden_mark: usize) {
+        // The oldest copy of a node goes back last, so the node and its mark end as they were before the step
+        while self.compact.undo.len() > undo_mark
+            && let Some(undo) = self.compact.undo.pop()
+        {
+            let index = undo.index as usize;
+            self.intrinsic[index] = undo.intrinsic;
+            self.child_width_maxima[index] = undo.maxima;
+            self.min_widths[index] = undo.min;
+            self.compact.marks[index] = undo.mark;
+        }
+        while self.compact.hidden.len() > hidden_mark
+            && let Some(index) = self.compact.hidden.pop()
+        {
+            self.frame.elements[index as usize].0.layout_flags &= !HOST_HIDDEN;
+        }
+    }
+
+    #[inline(never)]
+    fn log_compact_undo(&mut self, index: usize) {
+        self.compact.undo.push(CompactUndo {
+            index: index as u32,
+            intrinsic: self.intrinsic[index],
+            maxima: self.child_width_maxima[index],
+            min: self.min_widths[index],
+            mark: self.compact.marks[index],
+        });
+    }
+
+    #[inline(never)]
+    fn mark_compact_result(&mut self, node: usize, mark: u8) {
+        self.compact.marks[node] |= mark;
+        self.compact.solve_marked.push(node as u32);
+    }
+
     // @PERF Stays cold and out of line, so the Pass 2 loop keeps its registers and its stack frame for the rows that hand out no width, the lesson of `emit_image_primitives` in Pass 4
     #[cold]
     #[inline(never)]
@@ -3409,34 +3849,38 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn hand_out_expanding_widths(&mut self, row: usize, free_w: i64) -> i64 {
-        let is_expanding = |elem: &UiElement| {
-            (elem.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W
-        };
         let mut has_width_bound = false;
         let mut child = self.intrinsic[row].first_child as usize;
         while child != 0 && !has_width_bound {
             let elem = &self.frame.elements()[child];
-            has_width_bound = is_expanding(elem)
+            has_width_bound = is_expanding_w(elem)
                 && read_size_bounds(&self.frame.ext_words, elem).has_width_bound();
             child = self.intrinsic[child].next_sibling as usize;
         }
         if !has_width_bound {
             return 0;
         }
-        let free = free_w.max(0);
+        self.hand_out_expanding_space(row, free_w.max(0))
+    }
+
+    // The expanding children of `row` share `free_w` up to their `max_w`, each from its basis, and the loop of Pass 2 does not
+    // hand out their widths again
+    #[cold]
+    #[inline(never)]
+    fn hand_out_expanding_space(&mut self, row: usize, free_w: i64) -> i64 {
         let handed_w = self.hand_out_free_space(
             self.intrinsic[row].first_child as usize,
             0,
-            free,
+            free_w,
             |solver, child| {
                 let elem = &solver.frame.elements()[child];
-                if !is_expanding(elem) {
+                if !is_expanding_w(elem) {
                     return None;
                 }
                 let bounds = read_size_bounds(&solver.frame.ext_words, elem);
                 let basis = bounds.calculate_basis(elem);
                 Some(if bounds.max_w == i64::MAX {
-                    free
+                    free_w
                 } else {
                     bounds.max_w.max(basis) - basis
                 })
@@ -3486,13 +3930,20 @@ impl LayoutSolver {
     #[inline(never)]
     fn decide_stack_lines(&mut self, stack: usize, inner_w: i64, free_w: i64) -> i64 {
         let IntrinsicNode {
-            child_count,
             expand_w_count,
             handed_out_child_count,
             ..
         } = self.intrinsic[stack];
         let free_w = if (expand_w_count | handed_out_child_count) != 0 {
             self.hand_out_stack_widths(stack, inner_w)
+        } else {
+            free_w
+        };
+        let is_compacted =
+            free_w < 0 && !self.frame.optionals.is_empty() && self.compact_row(stack, false);
+        let child_count = self.intrinsic[stack].child_count;
+        let free_w = if is_compacted {
+            self.calculate_compacted_free_width(stack, inner_w)
         } else {
             free_w
         };
@@ -3875,6 +4326,14 @@ impl LayoutSolver {
         if self.min_widths.is_empty() {
             self.measure_min_widths();
         }
+        let children_w = if self.frame.optionals.is_empty() {
+            children_w
+        } else {
+            let Some(children_w) = self.compact_deficit_row(row, children_w) else {
+                return;
+            };
+            children_w
+        };
         let first = self.intrinsic[row].first_child as usize;
         let mut used_w = 0;
         let mut room_w = 0;
@@ -3892,6 +4351,12 @@ impl LayoutSolver {
                 room_w += pref_w - i64::from(self.min_widths[child].min_w);
             }
             child = self.intrinsic[child].next_sibling as usize;
+        }
+        if used_w - children_w > room_w
+            && !self.frame.optionals.is_empty()
+            && self.compact.has_rolled_back
+        {
+            room_w = self.compact_min_widths(row, room_w);
         }
         let loss_w = i128::from((used_w - children_w).min(room_w));
         let mut room_before = 0;
@@ -4131,8 +4596,9 @@ impl LayoutSolver {
         } = self.frame.elements()[i];
         let parent_no_select = i > 0 && self.scratch[parent_idx as usize].no_select;
         // @INVARIANT A text input and everything inside it stay out of the page selection, because the field has a separate caret and selection
-        self.scratch[i].no_select =
-            (flags & LAYOUT_NO_SELECT) != 0 || is_text_input(flags) || parent_no_select;
+        self.scratch[i].no_select = (flags & (LAYOUT_NO_SELECT | HOST_HIDDEN)) != 0
+            || is_text_input(flags)
+            || parent_no_select;
 
         let parent_clip = if i == 0 {
             self.scratch[0].x = view_rect.min_x.clamp(-MAX_PX, MAX_PX);
@@ -4145,7 +4611,7 @@ impl LayoutSolver {
                 self.place_top_layer(i, p, view_rect)
             } else {
                 // @PERF One test of the placement field sends an overlay and a sticky element out of the loop
-                if (flags & PLACEMENT_MASK) != 0 {
+                if (flags & (PLACEMENT_MASK | HOST_HIDDEN)) != 0 {
                     self.place_positioned::<ALIGNS_BASELINES>(i, p, p_flags);
                 } else if container_mode(p_flags) == CONTAINER_WRAP_MASONRY {
                     // @INVARIANT The cursor step of the masonry parent placed this child, because the parent comes first in index order
@@ -4551,7 +5017,12 @@ impl LayoutSolver {
         parent: usize,
         p_flags: u32,
     ) {
-        if is_overlay(self.frame.elements()[index].layout_flags) {
+        let flags = self.frame.elements()[index].layout_flags;
+        if (flags & HOST_HIDDEN) != 0 {
+            self.place_hidden_node(index, parent);
+            return;
+        }
+        if is_overlay(flags) {
             self.place_overlay(index, parent);
             return;
         }
@@ -4563,6 +5034,17 @@ impl LayoutSolver {
             self.place_flow_child::<ALIGNS_BASELINES>(index, parent, p_flags);
         }
         self.stick_to_scrollport(index, parent);
+    }
+
+    // A hidden element keeps a box of 0 by 0 at the origin of its parent, so its clip is empty and a reader of its point
+    // reads the same point at every solve
+    #[cold]
+    #[inline(never)]
+    fn place_hidden_node(&mut self, index: usize, parent: usize) {
+        let [x, y] = [self.scratch[parent].x, self.scratch[parent].y];
+        let node = &mut self.scratch[index];
+        [node.x, node.y] = [x, y];
+        [node.w, node.h, node.inner_w, node.inner_h] = [0; 4];
     }
 
     #[cold]
@@ -5404,8 +5886,8 @@ impl ElementSink for &mut LayoutSolver {
             element.layout_flags |= LAYOUT_HOST_VIRTUAL;
             self.frame.record_virtual_list(element.parent_idx, ext_idx);
         }
-        if (element.layout_flags & (SCROLL_BITS | STICKY_BITS)) != 0 {
-            self.frame.record_marked_element(&element);
+        if (element.layout_flags & (SCROLL_BITS | STICKY_BITS | LAYOUT_OPTIONAL)) != 0 {
+            self.frame.record_marked_element(&mut element);
         }
         self.frame.aligns_baselines |= (element.layout_flags & CROSS_ALIGN_MASK) == BASELINE_CROSS;
         self.frame.has_cut_tips |= (element.a11y_flags & A11Y_TIP_WHEN_CUT) != 0;
@@ -5739,6 +6221,67 @@ struct MinWidthNode {
 }
 
 #[rustfmt::skip]
+#[derive(Copy, Clone)]
+struct CompactUndo {
+    index     : u32,
+    intrinsic : IntrinsicNode,
+    maxima    : ChildWidthMaxima,
+    min       : MinWidthNode,
+    mark      : u8,
+}
+
+#[rustfmt::skip]
+#[derive(Copy, Clone, Default)]
+struct CompactStep {
+    node          : u32,
+    next_child    : u32,
+    first_visible : u32,
+    last_visible  : u32,
+    visible_count : u32,
+    undo_mark     : u32,
+    hidden_mark   : u32,
+    used_w        : i64,
+    max_w         : i64,
+    min_sum_w     : i64,
+    min_max_w     : i64,
+}
+
+#[rustfmt::skip]
+#[derive(Default)]
+struct CompactState {
+    marks           : Vec<u8>,
+    undo            : Vec<CompactUndo>,
+    hidden          : Vec<u32>,
+    solve_marked    : Vec<u32>,
+    steps           : Vec<CompactStep>,
+    fixups          : Vec<CompactFixup>,
+    /// Whether the first walk of the last row rolled a nested node back, since a walk of the minimum widths finds nothing otherwise.
+    has_rolled_back : bool,
+}
+
+impl CompactState {
+    fn is_dirty(&self) -> bool {
+        !(self.undo.is_empty() && self.hidden.is_empty() && self.solve_marked.is_empty())
+    }
+
+    fn clear(&mut self) {
+        self.marks.clear();
+        self.undo.clear();
+        self.hidden.clear();
+        self.solve_marked.clear();
+        self.steps.clear();
+        self.fixups.clear();
+        self.has_rolled_back = false;
+    }
+}
+
+#[derive(Copy, Clone)]
+struct CompactFixup {
+    row: u32,
+    free_w: i32,
+}
+
+#[rustfmt::skip]
 #[derive(Copy, Clone, Default)]
 struct CqLengths {
     width         : u16,
@@ -6054,6 +6597,7 @@ struct Pass0Visitor<'a> {
     top_layers        : &'a mut Vec<TopLayer>,
     virtual_lists     : &'a mut Vec<VirtualList>,
     view_sized        : &'a mut Vec<ViewSized>,
+    optionals         : &'a mut Vec<u32>,
     readable_tail     : u32,
     has_invalid_text  : bool,
     awaits_cq_nodes   : bool,
@@ -6133,8 +6677,8 @@ impl ElementVisitor for Pass0Visitor<'_> {
             }
         }
 
-        // @PERF One test sends a text input, a picture, a scroll container and a sticky element out of the loop, so an
-        // element with none of them pays one test
+        // @PERF One test sends a text input, a picture, a scroll container, a sticky element and an optional one out of the
+        // loop, so an element with none of them pays one test
         if (elem.layout_flags & MARKED_ELEMENT_BITS) != 0
             && let Some(leaf) = self.capture_marked_element(arena, index, elem)?
         {
@@ -6246,7 +6790,7 @@ impl Pass0Visitor<'_> {
         &mut self,
         arena: &GuestArena,
         index: usize,
-        elem: &UiElement,
+        elem: &mut UiElement,
     ) -> Result<Option<CapturedLeaf>, LayoutError> {
         let UiElement {
             id,
@@ -6262,6 +6806,13 @@ impl Pass0Visitor<'_> {
             index,
             flags: flags & !(LAYOUT_HOST_SIZED | LAYOUT_HOST_VIRTUAL),
         };
+        if (flags & LAYOUT_OPTIONAL) != 0 {
+            if index == 0 || (flags & REFUSED_OPTIONAL_BITS) != 0 {
+                return Err(refusal);
+            }
+            elem.layout_flags &= !LAYOUT_OPTIONAL;
+            self.optionals.push(index as u32);
+        }
         // @INVARIANT A top layer takes `LAYOUT_HOST_SIZED` once every check of its visit passed, its text copied here too,
         // so an error of its visit names the flags the guest wrote
         let layer_bit = if is_top_layer(flags) {
@@ -6769,6 +7320,17 @@ const fn is_overlay(flags: u32) -> bool {
     (flags & OVERLAY) != 0
 }
 
+const fn is_compact_boundary(elem: &UiElement, index: usize) -> bool {
+    index == 0
+        || elem.width != 0
+        || elem.text_len != 0
+        || (elem.layout_flags & COMPACT_BOUNDARY_BITS) != 0
+}
+
+const fn is_expanding_w(elem: &UiElement) -> bool {
+    (elem.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W
+}
+
 #[inline(always)]
 const fn is_top_layer(flags: u32) -> bool {
     (flags & TOP_LAYER) == TOP_LAYER
@@ -6795,10 +7357,12 @@ struct FocusableStop {
 }
 
 // A text input takes the focus with any role, as a press on it gives it the focus
+// A hidden element does not take the focus, as an element under `display: none` in a browser
 fn is_focusable(elem: &UiElement) -> bool {
     elem.id != 0
         && elem.id != DISABLED_ID
         && (elem.a11y_flags & A11Y_DISABLED) == 0
+        && (elem.layout_flags & HOST_HIDDEN) == 0
         && (FOCUSABLE_ROLES.contains(&elem.role) || is_text_input(elem.layout_flags))
 }
 

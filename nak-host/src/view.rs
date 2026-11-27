@@ -1318,7 +1318,8 @@ impl View {
             .solve_cache
             .count_idle_frames(key, out_primitives.len());
         let mut active_bar = key.active_bar;
-        let solved = if idle_frames >= COPY_IDLE_FRAMES {
+        let is_copied = idle_frames >= COPY_IDLE_FRAMES;
+        let solved = if is_copied {
             let cache = &mut self.solve_cache;
             out_primitives[..cache.primitives.len()].copy_from_slice(&cache.primitives);
             cache.idle_frames = COPY_IDLE_FRAMES;
@@ -1363,7 +1364,17 @@ impl View {
             |record| solver.calculate_max_scroll(record),
             prunes_scrolls,
         );
-        if let Some(field) = &mut self.input.field_edit {
+        // A control or a field that this solve hid loses the focus, as an element does that turns `display: none` in a
+        // browser, so a key or Enter does not reach what the page does not show. The key of the next solve carries the focus
+        // ring and the field, so the dropped focus solves again
+        // @PERF A copied frame reads the solve before it, so an idle View does not scan the hidden elements
+        let focused_id = self.focused_id();
+        if !is_copied && focused_id != 0 && self.solver.is_hidden_id(focused_id) {
+            self.sync_keyboard_focus(false);
+        }
+        if let Some(field) = &mut self.input.field_edit
+            && field.id == focused_id
+        {
             field.edit.set_scroll(self.solver.get_field_scroll());
             // @PERF The kept key takes the scroll this solve settled on, so the next idle frame reuses the solve
             if let Some(kept) = &mut self.solve_cache.key {

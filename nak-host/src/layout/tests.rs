@@ -24,9 +24,9 @@ use nak_abi::{
     BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER,
     EXT_IMAGE_BLOCK_WORDS, EXT_SIZING_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK,
     FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_HOLD, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, NakHeader,
-    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP,
-    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, SectionLayout, TEXT_INPUT_HEADER_SIZE, WATCH_NONE,
-    WATCH_SIZE_AND_VISIBILITY, icon, max_watch_entries,
+    PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK,
+    ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, SectionLayout,
+    TEXT_INPUT_HEADER_SIZE, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY, icon, max_watch_entries,
 };
 use nak_ui::{
     BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE,
@@ -167,6 +167,19 @@ const TEXT_THEME: Theme = Theme {
     text: PAINT_BORDER,
     ..Theme::MOCHA
 };
+const CARD_ROWS: usize = 10_000;
+const CARD_ROWS_WIDE_W: i32 = 1000;
+const CARD_ROWS_NARROW_W: i32 = 300;
+const MEASURED_CHAIN_FRAMES: u64 = 10;
+const HIDDEN_BUTTON: u64 = id("hidden_button");
+const HIDDEN_PANE: u64 = id("hidden_pane");
+const HIDDEN_WATCHED: u64 = id("hidden_watched");
+const HIDDEN_POPOVER: u64 = id("hidden_popover");
+const HIDDEN_MODAL: u64 = id("hidden_modal");
+const MODAL_BUTTON: u64 = id("modal_button");
+const VISIBLE_BUTTON: u64 = id("visible_button");
+const STATUS_LABEL: u64 = id("status_label");
+const STATUS_ACTIONS: u64 = id("status_actions");
 pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
 
 pub(crate) type DeterministicFonts = Fonts<DeterministicAtlas, DeterministicAtlas>;
@@ -5299,16 +5312,16 @@ fn a_picture_without_a_record_takes_the_host_sizing_bit_and_a_guest_one_fails_th
             flags: PIXELS_LEAF | LAYOUT_HOST_SIZED,
         })
     );
-    let hovered = UiElement {
+    let unsupported = UiElement {
         parent_idx: 0,
-        layout_flags: LAYOUT_RESERVED_BITS,
+        layout_flags: LAYOUT_HOST_VIRTUAL,
         ..UiElement::default()
     };
     assert_eq!(
-        arena.capture(&mut solver, &[build_column_root(), picture, hovered], 0),
+        arena.capture(&mut solver, &[build_column_root(), picture, unsupported], 0),
         Err(LayoutError::UnsupportedLayoutFlags {
             index: 2,
-            flags: LAYOUT_RESERVED_BITS,
+            flags: LAYOUT_HOST_VIRTUAL,
         })
     );
     arena
@@ -12183,14 +12196,14 @@ fn pass0_refuses_a_virtual_list_on_a_text_and_blames_the_element_after_a_list() 
     );
     let refused = UiElement {
         parent_idx: 0,
-        layout_flags: LAYOUT_RESERVED_BITS,
+        layout_flags: LAYOUT_HOST_SIZED,
         ..Default::default()
     };
     assert_eq!(
         arena.capture(&mut solver, &[root, list, refused], frame_bytes_used),
         Err(LayoutError::UnsupportedLayoutFlags {
             index: 2,
-            flags: LAYOUT_RESERVED_BITS
+            flags: LAYOUT_HOST_SIZED
         })
     );
 }
@@ -12739,4 +12752,561 @@ fn settle_virtual_list(
         }
     }
     panic!("the guest of the virtual list settles");
+}
+
+fn write_card_rows(solver: &mut LayoutSolver, spark: Style) {
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().col().scroll_y(), |ui| {
+        let row = Style::new().row().expand_w().pad(8).gap(8).bg(HOST_ROOT_BG);
+        let title = Style::new().font_size(14).text_color(HOST_TEXT_COLOR);
+        let action = Style::new().w(80).h(24).bg(HOST_ROOT_BG);
+        for _ in 0..CARD_ROWS {
+            ui.container(row, |ui| {
+                ui.text(title, "Requests per second");
+                ui.element(spark);
+                ui.element(action);
+            });
+        }
+    });
+}
+
+fn measure_card_rows(cards: &str, spark: Style) {
+    let mut solver = LayoutSolver::new();
+    write_card_rows(&mut solver, spark);
+    let elements = solver.elements().len() as u64;
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let top = ScrollStates::default();
+    let mut solve = |solver: &mut LayoutSolver, view_w: i32| {
+        let viewport = ClipRect::from_viewport(0, 0, view_w, 800);
+        solver.solve(
+            viewport,
+            &top,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut prims,
+        )
+    };
+    for (state, view_w) in [("wide", CARD_ROWS_WIDE_W), ("narrow", CARD_ROWS_NARROW_W)] {
+        let name = format!("layout Passes 1..4, 10,000 {cards}, {state}");
+        measure(&name, "element", || {
+            for _ in 0..MEASURED_FRAMES {
+                solver.forget_solve();
+                solve(&mut solver, view_w);
+            }
+            MEASURED_FRAMES * elements
+        });
+        let name = format!("layout Passes 2..4, 10,000 {cards}, {state}, one pixel narrower");
+        solve(&mut solver, view_w);
+        measure(&name, "element", || {
+            for frame in 0..MEASURED_FRAMES {
+                solve(&mut solver, view_w - 1 + (frame % 2) as i32);
+            }
+            MEASURED_FRAMES * elements
+        });
+    }
+    let name = format!("layout Passes 2..4, 10,000 {cards}, wide and narrow in turn");
+    measure(&name, "element", || {
+        for frame in 0..MEASURED_FRAMES {
+            let view_w = if frame % 2 == 0 {
+                CARD_ROWS_NARROW_W
+            } else {
+                CARD_ROWS_WIDE_W
+            };
+            solve(&mut solver, view_w);
+        }
+        MEASURED_FRAMES * elements
+    });
+}
+
+#[test]
+#[ignore]
+fn measure_layout_solve_on_ten_thousand_card_rows() {
+    measure_card_rows("card rows", Style::new().w(140).h(20).bg(HOST_ROOT_BG));
+}
+
+#[test]
+#[ignore]
+fn measure_layout_solve_on_ten_thousand_card_rows_with_an_optional_part() {
+    measure_card_rows(
+        "card rows with an optional part",
+        Style::new().w(140).h(20).bg(HOST_ROOT_BG).optional(),
+    );
+}
+
+fn assert_resized_solve_matches_a_new_solver(
+    write: impl Fn(&mut LayoutSolver),
+    earlier_widths: &[i32],
+    view_w: i32,
+) {
+    let mut kept = LayoutSolver::new();
+    write(&mut kept);
+    for &width in earlier_widths {
+        solve_at(&mut kept, width, 0);
+    }
+    let solve =
+        |solver: &mut LayoutSolver, [mouse_x, mouse_y]: [i32; 2], prims: &mut [GpuPrimitive]| {
+            let viewport = ClipRect::from_viewport(0, 0, view_w, 300);
+            let fonts = &mut DeterministicFonts::default();
+            let scrolls = ScrollStates::default();
+            solver.solve(
+                viewport, &scrolls, mouse_x, mouse_y, 0, None, None, fonts, prims,
+            )
+        };
+    assert_solves_like_a_new_solver(&mut kept, &write, PRIMITIVE_CAPACITY, [-1, -1], solve);
+}
+
+fn write_toolbar(solver: &mut LayoutSolver) {
+    let mut ui = solver.begin_host_frame(0);
+    let cell = Style::new().h(16).bg(HOST_ROOT_BG);
+    ui.container(Style::new().row().gap(8), |ui| {
+        ui.element(cell.w(100));
+        ui.element(Style::new().expand_w());
+        for label_w in [40, 70] {
+            ui.container(Style::new().row().pad(8).gap(6), |ui| {
+                ui.element(cell.w(16));
+                ui.element(cell.w(label_w).optional());
+            });
+        }
+    });
+}
+
+// Catches a row in deficit that keeps an optional label, hands the room it frees to another child than its spacer, or keeps
+// the boxes of the narrow solve once it widens again
+#[test]
+fn a_toolbar_one_pixel_too_narrow_drops_every_label_and_hands_the_room_to_its_spacer() {
+    let mut solver = LayoutSolver::new();
+    write_toolbar(&mut solver);
+    solve_at(&mut solver, 310, 0);
+    let widths = |solver: &LayoutSolver| [2, 3, 5, 6, 8].map(|index| solver.get_node_rect(index).w);
+    assert_eq!(widths(&solver), [0, 78, 40, 108, 70]);
+    solve_at(&mut solver, 309, 0);
+    assert_eq!(widths(&solver), [121, 32, 0, 32, 0]);
+    assert_eq!(solver.get_node_rect(3).x, 237);
+    assert_eq!(solver.get_node_rect(6).x, 277);
+    assert!(solver.get_node_clip(5).is_empty() && solver.get_node_clip(8).is_empty());
+    assert_resized_solve_matches_a_new_solver(write_toolbar, &[400, 309, 150, 309], 400);
+}
+
+fn write_optional_card(solver: &mut LayoutSolver) {
+    let mut ui = solver.begin_host_frame(0);
+    let cell = Style::new().h(16).bg(HOST_ROOT_BG);
+    ui.container(Style::new().col(), |ui| {
+        ui.container(Style::new().row_or_col().gap(8), |ui| {
+            ui.element(cell.w(180));
+            ui.element(cell.w(140).optional());
+            ui.element(cell.w(80));
+        });
+    });
+}
+
+// Catches a stack that goes to a column while hiding its optional child fits it in a row, or that shows the child again once
+// it is a column
+#[test]
+fn a_stack_drops_its_optional_child_before_it_stacks() {
+    let mut solver = LayoutSolver::new();
+    write_optional_card(&mut solver);
+    solve_at(&mut solver, 500, 0);
+    assert_eq!(solver.get_node_rect(4).x, 336);
+    assert!(!solver.get_node_clip(3).is_empty());
+    solve_at(&mut solver, 320, 0);
+    let action = solver.get_node_rect(4);
+    assert_eq!([action.x, action.y], [188, 0]);
+    assert!(solver.get_node_clip(3).is_empty());
+    assert_eq!(solver.get_node_rect(1).h, 16);
+    solve_at(&mut solver, 220, 0);
+    let action = solver.get_node_rect(4);
+    assert_eq!([action.x, action.y], [0, 24]);
+    assert!(solver.get_node_clip(3).is_empty());
+    assert_eq!(solver.get_node_rect(1).h, 40);
+    assert_resized_solve_matches_a_new_solver(write_optional_card, &[500, 320, 220, 320], 500);
+}
+
+fn write_blocked_toolbar(solver: &mut LayoutSolver) {
+    let mut ui = solver.begin_host_frame(0);
+    let cell = Style::new().h(16).bg(HOST_ROOT_BG);
+    ui.container(Style::new().row(), |ui| {
+        ui.container(Style::new().col(), |ui| {
+            ui.element(cell.w(400));
+            ui.container(Style::new().row(), |ui| {
+                ui.element(cell.w(16));
+                ui.element(cell.w(100).optional());
+            });
+        });
+        ui.element(cell.w(300));
+    });
+}
+
+// Catches a compaction that hides an optional part of a column whose width another child sets, where hiding it does not free any width
+#[test]
+fn a_column_as_wide_as_another_child_keeps_the_optional_parts_inside_it() {
+    let mut solver = LayoutSolver::new();
+    write_blocked_toolbar(&mut solver);
+    solve_at(&mut solver, 650, 0);
+    assert_eq!(solver.get_node_rect(5).w, 100);
+    assert!(!solver.get_node_clip(5).is_empty());
+    assert_eq!(solver.get_node_rect(3).w, 116);
+    assert_resized_solve_matches_a_new_solver(write_blocked_toolbar, &[650, 100], 800);
+}
+
+fn write_ribbon(solver: &mut LayoutSolver) {
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().row(), |ui| {
+        for _ in 0..2 {
+            ui.container(Style::new().col().pad(4), |ui| {
+                ui.element(Style::new().w(24).h(24).bg(HOST_ROOT_BG));
+                ui.element(Style::new().w(60).h(12).bg(HOST_ROOT_BG).optional());
+            });
+        }
+        ui.element(Style::new().w(200).h(16).bg(HOST_ROOT_BG));
+    });
+}
+
+// Catches a hidden label that still counts in the height of its column or in the width its row hands to the siblings
+#[test]
+fn a_column_button_loses_the_width_and_the_height_of_its_optional_label() {
+    let mut solver = LayoutSolver::new();
+    write_ribbon(&mut solver);
+    solve_at(&mut solver, 400, 0);
+    let button = solver.get_node_rect(1);
+    assert_eq!([button.w, button.h], [68, 44]);
+    solve_at(&mut solver, 300, 0);
+    let button = solver.get_node_rect(1);
+    assert_eq!([button.w, button.h], [32, 32]);
+    assert_eq!(solver.get_node_rect(4).x, 32);
+    assert_resized_solve_matches_a_new_solver(write_ribbon, &[300, 90, 300], 400);
+}
+
+fn write_nested_rows(solver: &mut LayoutSolver, levels: usize, is_blocked: bool) {
+    solver.clear();
+    let mut sink = &mut *solver;
+    let mut parent = u32::MAX;
+    for _ in 0..levels {
+        let row = sink.frame.elements.len() as u32;
+        sink.write_element(UiElement {
+            parent_idx: parent,
+            layout_flags: CONTAINER_ROW,
+            ..UiElement::default()
+        });
+        let mut text = UiElement {
+            parent_idx: row,
+            font_size: 14 | FONT_ELLIPSIS,
+            text_color: HOST_TEXT_COLOR,
+            ..UiElement::default()
+        };
+        sink.write_text(&mut text, "shrinkable");
+        sink.write_element(text);
+        parent = row;
+        if is_blocked {
+            let column = sink.frame.elements.len() as u32;
+            sink.write_element(UiElement {
+                parent_idx: row,
+                layout_flags: CONTAINER_COL,
+                ..UiElement::default()
+            });
+            sink.write_element(UiElement {
+                parent_idx: column,
+                width: 400,
+                height: 4,
+                ..UiElement::default()
+            });
+            parent = column;
+        }
+    }
+    sink.write_element(UiElement {
+        parent_idx: parent,
+        layout_flags: LAYOUT_OPTIONAL,
+        width: 50,
+        height: 10,
+        ..UiElement::default()
+    });
+}
+
+// Catches an undo list that gives a chain of rows in deficit back in the wrong order, or a column that stops the walk too
+// late, so a resize gives other boxes than a fresh solve
+#[test]
+fn a_chain_of_rows_in_deficit_widens_back_to_the_boxes_of_a_fresh_solve() {
+    for is_blocked in [false, true] {
+        let write = |solver: &mut LayoutSolver| write_nested_rows(solver, 200, is_blocked);
+        let mut solver = LayoutSolver::new();
+        write(&mut solver);
+        solve_at(&mut solver, 2000, 0);
+        let leaf = solver.count_solved_nodes() - 1;
+        assert_eq!(solver.get_node_rect(leaf).w == 0, !is_blocked);
+        assert_resized_solve_matches_a_new_solver(write, &[2000, 1999, 500, 40_000, 3000], 100_000);
+    }
+}
+
+fn measure_chain(elements: usize, is_blocked: bool) {
+    let levels = elements / if is_blocked { 4 } else { 2 };
+    let mut solver = LayoutSolver::new();
+    write_nested_rows(&mut solver, levels, is_blocked);
+    let elements = solver.elements().len() as u64;
+    solve_at(&mut solver, 2000, 0);
+    let kind = if is_blocked { "blocked " } else { "" };
+    let name = format!("layout Passes 2..4, {kind}chain of rows in deficit, {elements} elements");
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let top = ScrollStates::default();
+    measure(&name, "element", || {
+        for frame in 0..MEASURED_CHAIN_FRAMES {
+            let viewport = ClipRect::from_viewport(0, 0, 1999 + frame as i32 % 2, 800);
+            solver.solve(
+                viewport,
+                &top,
+                -1,
+                -1,
+                0,
+                None,
+                None,
+                &mut DeterministicFonts::default(),
+                &mut prims,
+            );
+        }
+        MEASURED_CHAIN_FRAMES * elements
+    });
+}
+
+#[test]
+#[ignore]
+fn measure_layout_solve_on_a_chain_of_rows_in_deficit() {
+    for is_blocked in [false, true] {
+        measure_chain(10_000, is_blocked);
+        measure_chain(100_000, is_blocked);
+    }
+}
+
+// Catches LAYOUT_OPTIONAL on a placed element, an expanding one, a share or a virtual list, whose width does not come from
+// its content, so hiding it does not give the row any width back
+#[test]
+fn pass0_refuses_an_optional_placed_expanding_shared_or_virtual_element() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let optional = |layout_flags: u32| UiElement {
+        parent_idx: 0,
+        layout_flags: layout_flags | LAYOUT_OPTIONAL,
+        width: 40,
+        ..UiElement::default()
+    };
+    for flags in [
+        OVERLAY,
+        STICKY_BITS,
+        PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT,
+        PLACEMENT_TOP_LAYER_HOVER << PLACEMENT_SHIFT,
+        LAYOUT_EXPAND_W,
+        LAYOUT_WIDTH_PERMILLE,
+    ] {
+        let row = UiElement {
+            layout_flags: CONTAINER_ROW,
+            ..build_column_root()
+        };
+        assert_eq!(
+            arena.capture(&mut solver, &[row, optional(flags)], 0),
+            Err(LayoutError::UnsupportedLayoutFlags {
+                index: 1,
+                flags: flags | LAYOUT_OPTIONAL,
+            }),
+            "{flags:#x}"
+        );
+    }
+    let frame_bytes_used = arena.write_ext_table(&[EXT_VIRTUAL_LIST, 0, 0]);
+    let list = UiElement {
+        id: VIRTUAL_LIST,
+        ext_idx: 1,
+        ..optional(0)
+    };
+    assert_eq!(
+        arena.capture(&mut solver, &[build_column_root(), list], frame_bytes_used),
+        Err(LayoutError::UnsupportedLayoutFlags {
+            index: 1,
+            flags: LAYOUT_OPTIONAL,
+        })
+    );
+}
+
+// Catches DevTools that loses the bit the guest wrote, or that shows it on a descendant the compaction hid with it, at 100 %
+// where the working copy carries the hidden bit and at 125 % where the logical copy does not
+#[test]
+fn the_written_element_shows_the_optional_bit_where_the_guest_set_it() {
+    for scale_permille in [DEFAULT_SCALE_PERMILLE, 1250] {
+        let mut solver = LayoutSolver::new();
+        solver.set_scale(scale_permille);
+        write_hidden_parts(&mut solver);
+        solve_at(&mut solver, 240, 0);
+        assert!(solver.get_node_clip(3).is_empty());
+        let flags =
+            [2, 3].map(|index| solver.find_written_element(index).layout_flags & LAYOUT_OPTIONAL);
+        assert_eq!(flags, [LAYOUT_OPTIONAL, 0], "{scale_permille}");
+    }
+}
+
+fn write_hidden_parts(solver: &mut LayoutSolver) {
+    let cell = Style::new().h(16).bg(HOST_ROOT_BG);
+    solver.begin_host_frame(0).row(Style::new().gap(8), |ui| {
+        ui.element(cell.w(300));
+        ui.container(Style::new().gap(4).optional(), |ui| {
+            let button = ui.style_button(HIDDEN_BUTTON, Variant::Secondary);
+            ui.text(button, "Go");
+            ui.popover(HIDDEN_POPOVER, |ui| ui.label("Popover"));
+            ui.container(Style::new().id(HIDDEN_MODAL), |ui| {
+                let button = ui.style_button(MODAL_BUTTON, Variant::Secondary);
+                ui.text(button, "Ok");
+            });
+            let pane = Style::new().w(60).h(40).scroll_y().id(HIDDEN_PANE);
+            ui.container(pane, |ui| ui.element(cell.w(40).h(200)));
+            ui.element(cell.w(30).id(HIDDEN_WATCHED).watch_size_and_visibility());
+            ui.element(cell.w(10).h(10).overlay());
+            ui.element(cell.w(20).sticky_y());
+        });
+        let button = ui.style_button(VISIBLE_BUTTON, Variant::Secondary);
+        ui.text(button, "Ok");
+    });
+    // nak-ui writes `A11Y_MODAL` only on the panel of a `modal` in the top layer, and a guest writes it on any element
+    let modal = find_element(solver, HIDDEN_MODAL);
+    solver.frame.elements[modal].0.a11y_flags |= A11Y_MODAL;
+}
+
+// Catches a hidden element that keeps the focus, a hidden modal that keeps the focus inside it, a scroll, a watch that changes
+// with every resize, or a placed descendant, a top layer or a sticky element that still draws, as under `display: none`
+#[test]
+fn a_hidden_subtree_does_not_take_the_focus_a_scroll_or_a_watch_or_draw_its_layers() {
+    let mut solver = LayoutSolver::new();
+    write_hidden_parts(&mut solver);
+    let watched = (solver.elements().iter())
+        .position(|elem| elem.id == HIDDEN_WATCHED)
+        .unwrap();
+    let read_watch =
+        |solver: &LayoutSolver| solver.build_watch_entry(watched, solver.place_key.unwrap());
+    let visible = find_element(&solver, VISIBLE_BUTTON);
+    solve_at(&mut solver, 700, 0);
+    assert_eq!(solver.find_next_focus(0, false), Some(MODAL_BUTTON));
+    assert_ne!(read_watch(&solver).w, 0);
+    for view_w in [250, 240] {
+        solve_at(&mut solver, view_w, 0);
+        assert_eq!(solver.find_next_focus(0, false), Some(VISIBLE_BUTTON));
+        assert!(solver.is_hidden_id(HIDDEN_BUTTON));
+        let pane = solver.scroll_containers()[0];
+        assert_eq!(solver.calculate_max_scroll(&pane), [0, 0]);
+        let hidden = WatchEntry {
+            id: HIDDEN_WATCHED,
+            ..WatchEntry::default()
+        };
+        assert_eq!(read_watch(&solver), hidden);
+        for index in 3..visible {
+            let rect = solver.get_node_rect(index);
+            assert!(
+                solver.get_node_clip(index).is_empty() && [rect.w, rect.h] == [0, 0],
+                "{index}"
+            );
+        }
+    }
+    assert_resized_solve_matches_a_new_solver(write_hidden_parts, &[700, 250, 240], 700);
+}
+
+fn write_tracked_toolbar(solver: &mut LayoutSolver) {
+    let mut ui = solver.begin_host_frame(0);
+    let cell = Style::new().h(16).bg(HOST_ROOT_BG);
+    let page = Style::new().expand_w().cq_track(100, 600);
+    ui.container(page, |ui| {
+        ui.row(Style::new().gap(8), |ui| {
+            ui.element(cell.w(200));
+            ui.row(Style::new().gap(6), |ui| {
+                ui.element(Style::new().h(16).cq_w(40, 120).bg(HOST_ROOT_BG));
+                ui.element(cell.w(30));
+                ui.element(cell.w(80).optional());
+            });
+            ui.element(cell.w(60).optional());
+        });
+    });
+}
+
+// Catches a compaction that rebuilds the sums of a container whose child a track scales, which mixes the scaled widths of
+// the solve before with the full ones the Pass 2 loop adds the growth to, so a resize gives other boxes than a fresh solve
+#[test]
+fn a_row_with_a_tracked_child_widens_and_narrows_to_the_boxes_of_a_fresh_solve() {
+    for final_w in [330, 420, 900] {
+        assert_resized_solve_matches_a_new_solver(
+            write_tracked_toolbar,
+            &[900, 330, 600, 420, 300],
+            final_w,
+        );
+    }
+}
+
+fn write_titled_status(solver: &mut LayoutSolver, actions_w: u16, has_outer_label: bool) {
+    let cell = Style::new().h(16).bg(HOST_ROOT_BG);
+    let title = Style::new()
+        .font_size(16)
+        .ellipsis()
+        .text_color(HOST_TEXT_COLOR);
+    solver.begin_host_frame(0).row(Style::new(), |ui| {
+        ui.row(Style::new(), |ui| {
+            if has_outer_label {
+                ui.element(cell.w(40).optional());
+            }
+            ui.container(Style::new().col(), |ui| {
+                ui.text(title, "A title cut at its end");
+                ui.row(Style::new(), |ui| {
+                    ui.element(cell.w(16));
+                    ui.element(cell.w(60).optional().id(STATUS_LABEL));
+                });
+            });
+        });
+        ui.element(cell.w(actions_w).id(STATUS_ACTIONS));
+    });
+}
+
+// Catches a row that shrinks to the minimum widths with the label of a nested status line still shown and overflows, at one
+// level and under a row the first walk compacted, and a label that hides while the shrink fits the row with it
+#[test]
+fn a_status_label_under_a_cut_title_hides_when_the_row_does_not_fit_at_the_minimum_widths() {
+    for (actions_w, has_outer_label, is_hidden) in [
+        (300, false, true),
+        (300, true, true),
+        (250, false, false),
+        (250, true, false),
+    ] {
+        let write =
+            |solver: &mut LayoutSolver| write_titled_status(solver, actions_w, has_outer_label);
+        let mut solver = LayoutSolver::new();
+        write(&mut solver);
+        solve_at(&mut solver, 350, 0);
+        let label = find_element(&solver, STATUS_LABEL);
+        let actions = solver.get_node_rect(find_element(&solver, STATUS_ACTIONS));
+        let case = format!("{actions_w} {has_outer_label}");
+        assert_eq!(solver.get_node_clip(label).is_empty(), is_hidden, "{case}");
+        assert_eq!(actions.x + actions.w, 350, "{case}");
+        assert_resized_solve_matches_a_new_solver(write, &[900, 350, 600], 350);
+    }
+}
+
+fn write_shared_row(solver: &mut LayoutSolver) {
+    let mut ui = solver.begin_host_frame(0);
+    let cell = Style::new().h(16).bg(HOST_ROOT_BG);
+    ui.row(Style::new().expand_w().gap(8), |ui| {
+        ui.element(cell.w_permille(300));
+        ui.element(cell.expand_w().min_w(60));
+        ui.element(cell.w(120).optional());
+        ui.element(cell.w(100));
+    });
+}
+
+// Catches a compaction of a row with a share and an expanding child that overwrites the width of the share, or that
+// counts the gap of the hidden child, when the row fits after the compaction and when it stays in deficit
+#[test]
+fn a_row_with_a_share_and_an_expanding_child_compacts_to_the_boxes_of_a_fresh_solve() {
+    let mut solver = LayoutSolver::new();
+    write_shared_row(&mut solver);
+    for view_w in [400, 200] {
+        solve_at(&mut solver, view_w, 0);
+        let [share, expanding, optional, fixed] =
+            [1, 2, 3, 4].map(|index| solver.get_node_rect(index));
+        assert_eq!(share.w, view_w * 300 / 1000);
+        assert!(solver.get_node_clip(3).is_empty() && optional.w == 0);
+        assert_eq!(expanding.x, share.x + share.w + 8);
+        assert_eq!(fixed.x, expanding.x + expanding.w + 8);
+        assert_resized_solve_matches_a_new_solver(write_shared_row, &[900, view_w, 700], view_w);
+    }
 }

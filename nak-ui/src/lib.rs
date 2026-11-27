@@ -99,7 +99,7 @@ use nak_abi::{
     LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_ALIGN_START,
     LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START, LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START,
     LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
+    LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
     LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
     MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, MAX_VIEW_PERMILLE, PLACEMENT_MASK,
     PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY,
@@ -2091,6 +2091,18 @@ impl<E: Copy> Style<E> {
     /// Keeps the text of the element and of everything inside it out of a selection made with the pointer.
     pub const fn no_select(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_NO_SELECT;
+        self
+    }
+
+    /// Lets a row or a `row_or_col` that cannot hold its children at their full width leave this element and its subtree
+    /// out, with every other optional element of the row that frees width, before it shrinks a text or stacks, as the labels
+    /// of an adaptive toolbar. One under a child whose width another child sets, as a status line under a title, leaves only
+    /// when the row does not fit at its minimum widths. The row does not need a `render()` for it, and a wider window gives
+    /// the element back. A hidden element does not take the focus, the hover or the selection, and its watch reads 0 by 0
+    /// out of sight. A guest frame fails with `UnsupportedLayoutFlags` when the root, a placed element, an `expand_w`, a
+    /// `w_permille` or a virtual list has it.
+    pub const fn optional(mut self) -> Self {
+        self.element.layout_flags |= LAYOUT_OPTIONAL;
         self
     }
 

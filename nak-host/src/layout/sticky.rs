@@ -1,4 +1,6 @@
-use super::{LayoutSolver, MAX_PX, is_hover_layer, is_overlay, is_sticky, is_top_layer};
+use super::{
+    HOST_HIDDEN, LayoutSolver, MAX_PX, is_hover_layer, is_overlay, is_sticky, is_top_layer,
+};
 use crate::scroll::{HORIZONTAL, SCROLL_AXIS_BITS, VERTICAL};
 use nak_abi::{
     ANCHOR_BLOCK_END, ANCHOR_INLINE_END, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
@@ -52,6 +54,7 @@ impl LayoutSolver {
             let flags = elements[sticky_index].layout_flags;
             let parent = elements[sticky_index].parent_idx;
             if sticky_index >= count
+                || (flags & HOST_HIDDEN) != 0
                 || sticky.scrollers[axis] as usize != container
                 || (flags & STICKY_AXIS_BITS[axis]) == 0
                 || sticky_index == index

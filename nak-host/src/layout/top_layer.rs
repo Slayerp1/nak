@@ -3,9 +3,9 @@
 //! the trigger of a tooltip.
 
 use super::{
-    CapturedFrame, ClipRect, FontMetrics, LayoutSolver, MAX_PX, calculate_permille_width,
-    find_nearest_ancestor_role, is_focusable, is_hover_layer, is_top_layer, read_size_bounds,
-    resolve_font_size,
+    CapturedFrame, ClipRect, FontMetrics, HOST_HIDDEN, LayoutSolver, MAX_PX,
+    calculate_permille_width, find_nearest_ancestor_role, is_focusable, is_hover_layer,
+    is_top_layer, read_size_bounds, resolve_font_size,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -145,7 +145,9 @@ impl LayoutSolver {
         let elements = self.frame.elements();
         let ends = self.collect_layer_ends();
         let modals: Vec<usize> = (elements.iter().enumerate())
-            .filter(|(_, elem)| (elem.a11y_flags & A11Y_MODAL) != 0)
+            .filter(|(_, elem)| {
+                (elem.a11y_flags & A11Y_MODAL) != 0 && (elem.layout_flags & HOST_HIDDEN) == 0
+            })
             .map(|(index, _)| index)
             .collect();
         // The element under the press and its ancestors from the root on, so an element holds the press when it is in it
@@ -446,6 +448,10 @@ impl LayoutSolver {
         };
         let elem = self.frame.elements()[index];
         let flags = elem.layout_flags;
+        if (flags & HOST_HIDDEN) != 0 {
+            self.place_hidden_node(index, parent);
+            return ClipRect::default();
+        }
         let anchor = self.scratch[parent];
         let is_shown = (!layer.is_hover || self.shown_anchor == Some(parent as u32))
             && self.is_anchor_in_sight(parent, view_rect);
@@ -575,6 +581,9 @@ impl LayoutSolver {
     // An anchor with a box shows while its clip holds a part of it, and an anchor of no width or no height while its point
     // lies inside the clip of its parent, edges included, so a context menu on a point inside the View shows
     fn is_anchor_in_sight(&self, anchor: usize, view_rect: ClipRect) -> bool {
+        if (self.frame.elements()[anchor].layout_flags & HOST_HIDDEN) != 0 {
+            return false;
+        }
         let node = &self.scratch[anchor];
         if node.w > 0 && node.h > 0 {
             return !node.clip_rect.is_empty();

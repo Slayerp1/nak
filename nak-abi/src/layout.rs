@@ -149,8 +149,12 @@ pub const LEAF_TEXT_INPUT: u32 = 1;
 pub const LEAF_PIXELS: u32 = 2;
 pub const LAYOUT_TEXT_WRAP: u32 = 1 << 26;
 pub const LAYOUT_NO_SELECT: u32 = 1 << 27;
-/// The bits of `layout_flags` with no meaning, 0 in every element.
-pub const LAYOUT_RESERVED_BITS: u32 = 1 << 28;
+/// Lets a row (`CONTAINER_ROW`) or a stack (`CONTAINER_WRAP_STACK`) that cannot hold its children at their full width
+/// leave the element and its subtree out, with the other optional elements of the row that free width, before it shrinks
+/// a child below its width or stacks. One under a child whose width another child sets leaves only when the row does not
+/// fit at its minimum widths. A frame fails Pass 0 with the bit on the root, on a placed element, with `LAYOUT_EXPAND_W`
+/// or `LAYOUT_WIDTH_PERMILLE`, and on a virtual list.
+pub const LAYOUT_OPTIONAL: u32 = 1 << 28;
 /// Leaves the overlay scrollbars of a scroll container undrawn, for a strip of tabs, a carousel or a scrollbar the guest
 /// draws. The container still scrolls with the wheel, the keys and the focus.
 pub const LAYOUT_HIDE_SCROLLBAR: u32 = 1 << 29;

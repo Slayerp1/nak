@@ -3,11 +3,11 @@
 //! and thumbs in emit.
 
 use super::{
-    Anchor, CapturedFrame, ClipRect, FontMetrics, IdRefusal, LayoutError, LayoutSolver, MAX_PX,
-    PointerTarget, ScrollContainer, StickyNode, TopLayer, VirtualList, WrapLine, align_wrap_line,
-    build_box_primitive, clamp_to_px, container_mode, is_baseline_row, is_fit_content_box,
-    is_hover_layer, is_overlay, is_pixels, is_sticky, is_top_layer, measure_unwrapped_text,
-    read_border_sides, read_size_bounds,
+    Anchor, CapturedFrame, ClipRect, FontMetrics, HOST_HIDDEN, IdRefusal, LAYOUT_OPTIONAL,
+    LayoutError, LayoutSolver, MAX_PX, PointerTarget, ScrollContainer, StickyNode, TopLayer,
+    VirtualList, WrapLine, align_wrap_line, build_box_primitive, clamp_to_px, container_mode,
+    is_baseline_row, is_fit_content_box, is_hover_layer, is_overlay, is_pixels, is_sticky,
+    is_top_layer, measure_unwrapped_text, read_border_sides, read_size_bounds,
 };
 use crate::scale::{to_device_px, to_device_size};
 
@@ -66,6 +66,11 @@ impl LayoutSolver {
         }
         let node = &self.scratch[index];
         let flags = self.frame.elements()[index].layout_flags;
+        // The content of a hidden scroller is empty, so its offset clamps to 0, its glide ends and the keys pass to the next
+        // container
+        if (flags & HOST_HIDDEN) != 0 {
+            return [0; 2];
+        }
         let boxes = [node.w, node.h];
         [HORIZONTAL, VERTICAL].map(|axis| {
             if (flags & SCROLL_AXIS_BITS[axis]) != 0 {
@@ -256,7 +261,7 @@ impl CapturedFrame {
     // the bit of an overlay, so it takes the record of a top layer
     #[cold]
     #[inline(never)]
-    pub(super) fn record_marked_element(&mut self, element: &UiElement) {
+    pub(super) fn record_marked_element(&mut self, element: &mut UiElement) {
         let UiElement {
             id,
             layout_flags: flags,
@@ -264,6 +269,10 @@ impl CapturedFrame {
             ..
         } = *element;
         let index = self.elements.len() as u32;
+        if (flags & LAYOUT_OPTIONAL) != 0 {
+            self.optionals.push(index);
+            element.layout_flags &= !LAYOUT_OPTIONAL;
+        }
         if (flags & SCROLL_BITS) != 0 {
             self.scroll_containers.push(ScrollContainer {
                 index,
@@ -619,7 +628,8 @@ impl LayoutSolver {
         for at in 0..self.frame.scroll_containers.len() {
             let record = self.frame.scroll_containers[at];
             // A top layer takes the size of its box in its place, which clamps its scroll then
-            let max = if is_top_layer(self.frame.elements()[record.index as usize].layout_flags) {
+            let flags = self.frame.elements()[record.index as usize].layout_flags;
+            let max = if is_top_layer(flags) && (flags & HOST_HIDDEN) == 0 {
                 [MAX_PX; 2]
             } else {
                 self.calculate_max_scroll(&record)

@@ -262,7 +262,7 @@ fn lies_inside_port(rect: [i64; 4], [left, top, right, bottom]: [i32; 4]) -> boo
     rect[0] >= port_left && rect[1] >= port_top && rect[2] <= port_right && rect[3] <= port_bottom
 }
 
-fn find_subtree_end(elements: &[UiElement], index: usize) -> usize {
+pub(super) fn find_subtree_end(elements: &[UiElement], index: usize) -> usize {
     (index + 1..elements.len())
         .find(|&at| (elements[at].parent_idx as usize) < index)
         .unwrap_or(elements.len())

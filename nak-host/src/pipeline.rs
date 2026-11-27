@@ -63,17 +63,18 @@ use nak_abi::{
     EnvelopeError, FONT_PX_MASK, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED,
     FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, GpuPrimitive,
     HEADING_LEVEL_MASK, HeaderError, IMAGE_FIT_FILL, IMAGE_FIT_NONE, IMAGE_PIXELATED,
-    IMAGE_TRANSPARENCY_SHIFT, LAYOUT_EXPAND_H, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
-    LAYOUT_HOST_VIRTUAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_SHOW_ON_HOVER,
-    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT,
-    MAX_CURSOR, MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE,
-    MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_TRAILING_TLV_SIZE, MAX_VIEW_PERMILLE,
-    MAX_VIRTUAL_PX, MIN_ABI_VERSION, MetadataTextError, NakHeader, NakManifestSection,
-    OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_XY,
-    PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE,
-    PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE, TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION,
-    TLV_TAG_TITLE, TextSplice, UiElement, WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
-    WireRequest, WireResponse, count_ext_record_words, parse_nak_envelope,
+    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE, LAYER_SIDE_BLOCK_START, LAYOUT_EXPAND_H,
+    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_RESERVED_BITS,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_DESCRIPTION_SIZE, MAX_EXT_RECORD_WORDS,
+    MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE,
+    MAX_TRAILING_TLV_SIZE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, MIN_ABI_VERSION, MetadataTextError,
+    NakHeader, NakManifestSection, OS_PAGE_SIZE, PLACEMENT_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PRIM_KIND_BOX,
+    PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW, SectionLayout, TEXT_INPUT_HEADER_SIZE,
+    TLV_HEADER_SIZE, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE, TextSplice, UiElement, WATCH_MASK,
+    WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WireRequest, WireResponse, count_ext_record_words,
+    parse_nak_envelope,
 };
 use nak_ui::{TextSpliceInput, U32_DIGITS};
 
@@ -283,7 +284,7 @@ const RGB_BYTES: usize = 3;
 const DASHBOARD_INSTRUCTION_CEILING: u32 = 4_197_000;
 const VIRTUAL_GRID_INSTRUCTION_CEILING: u32 = 14_200;
 const VIRTUAL_MASONRY_INSTRUCTION_CEILING: u32 = 95_500;
-const SHOWCASE_INSTRUCTION_CEILING: u32 = 159_500;
+const SHOWCASE_ELEMENT_INSTRUCTION_CEILING: u32 = 113;
 const HELPERS_OVERHEAD_PERCENT: u64 = 5;
 const OPAQUE_SIDE: [u16; 2] = [1024, 768];
 const BLOCK_PICTURE_SIDE: [u16; 2] = [800, 600];
@@ -1215,7 +1216,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ),
         flags("container mode the Host does not lay out", CONTAINER_GRID),
         flags(
-            "top layer placement",
+            "top layer at the root",
             PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT,
         ),
         flags(
@@ -1223,8 +1224,59 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             (PLACEMENT_OVERLAY | PLACEMENT_STICKY_Y) << PLACEMENT_SHIFT,
         ),
         flags(
-            "overlay with both sticky bits",
+            "hover layer at the root",
             (PLACEMENT_OVERLAY | PLACEMENT_STICKY_XY) << PLACEMENT_SHIFT,
+        ),
+        row(
+            "top layer inside its anchor with a side",
+            &[
+                root,
+                UiElement {
+                    id: 1,
+                    layout_flags: PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT
+                        | LAYER_ALIGN_INSIDE
+                        | LAYER_SIDE_BLOCK_START,
+                    ..child
+                },
+            ],
+            0,
+            LayoutError::UnsupportedLayoutFlags {
+                index: 1,
+                flags: PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT
+                    | LAYER_ALIGN_INSIDE
+                    | LAYER_SIDE_BLOCK_START,
+            },
+        ),
+        row(
+            "top layer with the id 0",
+            &[
+                root,
+                UiElement {
+                    layout_flags: PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT,
+                    ..child
+                },
+            ],
+            0,
+            LayoutError::InvalidTopLayer {
+                index: 1,
+                reason: IdRefusal::Zero,
+            },
+        ),
+        row(
+            "top layer with DISABLED_ID",
+            &[
+                root,
+                UiElement {
+                    id: DISABLED_ID,
+                    layout_flags: PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT,
+                    ..child
+                },
+            ],
+            0,
+            LayoutError::InvalidTopLayer {
+                index: 1,
+                reason: IdRefusal::Disabled,
+            },
         ),
         flags(
             "sticky centered by an anchor",
@@ -1326,7 +1378,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             },
         ),
         flags("leaf kind 3", 3 << LEAF_KIND_SHIFT),
-        flags("shown on hover", LAYOUT_SHOW_ON_HOVER),
+        flags("reserved bit 28", LAYOUT_RESERVED_BITS),
         flags("virtual bit of the Host", LAYOUT_HOST_VIRTUAL),
         flags("sizing bit of the Host", LAYOUT_HOST_SIZED),
         refused_element(
@@ -3994,7 +4046,8 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
     }
 }
 
-// Catches rustc, LLVM, nak-ui or nak-sdk changes that add instructions to the frames of the dashboard and the showcase
+// Catches rustc, LLVM, nak-ui or nak-sdk changes that add instructions to the frames of the dashboard and to each element
+// of the showcase, whose frame grows with each card it gets
 #[test]
 fn dashboard_and_showcase_frames_stay_under_their_instruction_ceilings() {
     let ctx = FrameContext {
@@ -4017,7 +4070,13 @@ fn dashboard_and_showcase_frames_stay_under_their_instruction_ceilings() {
     };
     count_instructions(&mut dashboard, masonry_click);
     let virtual_masonry = count_instructions(&mut dashboard, ctx);
-    let showcase = count_instructions(&mut create_interpreted_instance("showcase"), ctx);
+    let mut showcase = create_interpreted_instance("showcase");
+    let per_element =
+        count_instructions(&mut showcase, ctx) / showcase.view().read_frame_context().element_count;
+    assert!(
+        per_element <= SHOWCASE_ELEMENT_INSTRUCTION_CEILING,
+        "the showcase frame ran {per_element} instructions per element, over its ceiling of {SHOWCASE_ELEMENT_INSTRUCTION_CEILING}"
+    );
     for (frame, instructions, ceiling) in [
         ("dashboard", plain, DASHBOARD_INSTRUCTION_CEILING),
         (
@@ -4030,7 +4089,6 @@ fn dashboard_and_showcase_frames_stay_under_their_instruction_ceilings() {
             virtual_masonry,
             VIRTUAL_MASONRY_INSTRUCTION_CEILING,
         ),
-        ("showcase", showcase, SHOWCASE_INSTRUCTION_CEILING),
     ] {
         assert!(
             instructions <= ceiling,

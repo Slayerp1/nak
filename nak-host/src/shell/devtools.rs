@@ -16,11 +16,14 @@ use nak_abi::{
     CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK,
     CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, DISABLED_ID, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
     FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_OUTPUT_ARENA_OVERFLOW,
-    GpuPrimitive, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
-    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
-    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
-    PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, UiElement,
+    GpuPrimitive, LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK,
+    LAYER_SIDE_BLOCK_START, LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START, LAYER_SIDE_MASK,
+    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
+    LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
+    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
+    MAIN_ALIGN_SHIFT, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
+    PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER,
+    UiElement,
 };
 use nak_ui::{Style, TextSource, Tone, Ui, Variant, id, with_alpha};
 
@@ -52,36 +55,48 @@ const FPS_SUCCESS_RATE_SHARE: f64 = 0.95;
 const FPS_WARNING_RATE_SHARE: f64 = 0.75;
 const ELEMENT_BYTES: u64 = size_of::<UiElement>() as u64;
 #[rustfmt::skip]
-const LAYOUT_FLAG_NAMES: [LayoutFlagName; 29] = [
-    LayoutFlagName::new(CONTAINER_MODE_MASK,    CONTAINER_ROW,                           "ROW"),
-    LayoutFlagName::new(CONTAINER_MODE_MASK,    CONTAINER_WRAP_GREEDY,                   "WRAP_GREEDY"),
-    LayoutFlagName::new(CONTAINER_MODE_MASK,    CONTAINER_WRAP_MASONRY,                  "WRAP_MASONRY"),
-    LayoutFlagName::new(CONTAINER_MODE_MASK,    CONTAINER_WRAP_STACK,                    "WRAP_STACK"),
-    LayoutFlagName::new(LAYOUT_EXPAND_W,        LAYOUT_EXPAND_W,                         "EXPAND_W"),
-    LayoutFlagName::new(LAYOUT_EXPAND_H,        LAYOUT_EXPAND_H,                         "EXPAND_H"),
-    LayoutFlagName::new(MAIN_ALIGN_MASK,        ALIGN_CENTER << MAIN_ALIGN_SHIFT,        "CENTER_MAIN"),
-    LayoutFlagName::new(MAIN_ALIGN_MASK,        ALIGN_END << MAIN_ALIGN_SHIFT,           "END_MAIN"),
-    LayoutFlagName::new(MAIN_ALIGN_MASK,        ALIGN_SPACE_BETWEEN << MAIN_ALIGN_SHIFT, "SPACE_BETWEEN"),
-    LayoutFlagName::new(CROSS_ALIGN_MASK,       ALIGN_CENTER << CROSS_ALIGN_SHIFT,       "CENTER_CROSS"),
-    LayoutFlagName::new(CROSS_ALIGN_MASK,       ALIGN_END << CROSS_ALIGN_SHIFT,          "END_CROSS"),
-    LayoutFlagName::new(CROSS_ALIGN_MASK,       ALIGN_BASELINE << CROSS_ALIGN_SHIFT,     "BASELINE_CROSS"),
-    LayoutFlagName::new(LEAF_KIND_MASK,         LEAF_TEXT_INPUT << LEAF_KIND_SHIFT,      "TEXT_INPUT"),
-    LayoutFlagName::new(LEAF_KIND_MASK,         LEAF_PIXELS << LEAF_KIND_SHIFT,          "PIXELS"),
-    LayoutFlagName::new(PLACEMENT_MASK,         PLACEMENT_OVERLAY << PLACEMENT_SHIFT,    "OVERLAY"),
-    LayoutFlagName::new(PLACEMENT_MASK,         PLACEMENT_STICKY_Y << PLACEMENT_SHIFT,   "STICKY_Y"),
-    LayoutFlagName::new(PLACEMENT_MASK,         PLACEMENT_STICKY_X << PLACEMENT_SHIFT,   "STICKY_X"),
-    LayoutFlagName::new(PLACEMENT_MASK,         PLACEMENT_STICKY_XY << PLACEMENT_SHIFT,  "STICKY_XY"),
-    LayoutFlagName::new(ANCHOR_INLINE_END,      ANCHOR_INLINE_END,                       "ANCHOR_INLINE_END"),
-    LayoutFlagName::new(ANCHOR_BLOCK_END,       ANCHOR_BLOCK_END,                        "ANCHOR_BLOCK_END"),
-    LayoutFlagName::new(ANCHOR_CENTER_INLINE,   ANCHOR_CENTER_INLINE,                    "ANCHOR_CENTER_INLINE"),
-    LayoutFlagName::new(ANCHOR_CENTER_BLOCK,    ANCHOR_CENTER_BLOCK,                     "ANCHOR_CENTER_BLOCK"),
-    LayoutFlagName::new(LAYOUT_WIDTH_PERMILLE,  LAYOUT_WIDTH_PERMILLE,                   "WIDTH_PERMILLE"),
-    LayoutFlagName::new(LAYOUT_TEXT_WRAP,       LAYOUT_TEXT_WRAP,                        "TEXT_WRAP"),
-    LayoutFlagName::new(LAYOUT_NO_SELECT,       LAYOUT_NO_SELECT,                        "NO_SELECT"),
-    LayoutFlagName::new(LAYOUT_SCROLL_Y,        LAYOUT_SCROLL_Y,                         "SCROLL_Y"),
-    LayoutFlagName::new(LAYOUT_SCROLL_X,        LAYOUT_SCROLL_X,                         "SCROLL_X"),
-    LayoutFlagName::new(LAYOUT_STICK_TO_BOTTOM, LAYOUT_STICK_TO_BOTTOM,                  "STICK_TO_BOTTOM"),
-    LayoutFlagName::new(LAYOUT_HIDE_SCROLLBAR,  LAYOUT_HIDE_SCROLLBAR,                   "HIDE_SCROLLBAR"),
+const LAYOUT_FLAG_NAMES: [LayoutFlagName; 31] = [
+    LayoutFlagName::new(CONTAINER_MODE_MASK,    CONTAINER_ROW,                                "ROW"),
+    LayoutFlagName::new(CONTAINER_MODE_MASK,    CONTAINER_WRAP_GREEDY,                        "WRAP_GREEDY"),
+    LayoutFlagName::new(CONTAINER_MODE_MASK,    CONTAINER_WRAP_MASONRY,                       "WRAP_MASONRY"),
+    LayoutFlagName::new(CONTAINER_MODE_MASK,    CONTAINER_WRAP_STACK,                         "WRAP_STACK"),
+    LayoutFlagName::new(LAYOUT_EXPAND_W,        LAYOUT_EXPAND_W,                              "EXPAND_W"),
+    LayoutFlagName::new(LAYOUT_EXPAND_H,        LAYOUT_EXPAND_H,                              "EXPAND_H"),
+    LayoutFlagName::new(MAIN_ALIGN_MASK,        ALIGN_CENTER << MAIN_ALIGN_SHIFT,             "CENTER_MAIN"),
+    LayoutFlagName::new(MAIN_ALIGN_MASK,        ALIGN_END << MAIN_ALIGN_SHIFT,                "END_MAIN"),
+    LayoutFlagName::new(MAIN_ALIGN_MASK,        ALIGN_SPACE_BETWEEN << MAIN_ALIGN_SHIFT,      "SPACE_BETWEEN"),
+    LayoutFlagName::new(CROSS_ALIGN_MASK,       ALIGN_CENTER << CROSS_ALIGN_SHIFT,            "CENTER_CROSS"),
+    LayoutFlagName::new(CROSS_ALIGN_MASK,       ALIGN_END << CROSS_ALIGN_SHIFT,               "END_CROSS"),
+    LayoutFlagName::new(CROSS_ALIGN_MASK,       ALIGN_BASELINE << CROSS_ALIGN_SHIFT,          "BASELINE_CROSS"),
+    LayoutFlagName::new(LEAF_KIND_MASK,         LEAF_TEXT_INPUT << LEAF_KIND_SHIFT,           "TEXT_INPUT"),
+    LayoutFlagName::new(LEAF_KIND_MASK,         LEAF_PIXELS << LEAF_KIND_SHIFT,               "PIXELS"),
+    LayoutFlagName::new(PLACEMENT_MASK,         PLACEMENT_OVERLAY << PLACEMENT_SHIFT,         "OVERLAY"),
+    LayoutFlagName::new(PLACEMENT_MASK,         PLACEMENT_STICKY_Y << PLACEMENT_SHIFT,        "STICKY_Y"),
+    LayoutFlagName::new(PLACEMENT_MASK,         PLACEMENT_STICKY_X << PLACEMENT_SHIFT,        "STICKY_X"),
+    LayoutFlagName::new(PLACEMENT_MASK,         PLACEMENT_STICKY_XY << PLACEMENT_SHIFT,       "STICKY_XY"),
+    LayoutFlagName::new(PLACEMENT_MASK,         PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT,       "TOP_LAYER"),
+    LayoutFlagName::new(PLACEMENT_MASK,         PLACEMENT_TOP_LAYER_HOVER << PLACEMENT_SHIFT, "TOP_LAYER_HOVER"),
+    LayoutFlagName::new(ANCHOR_INLINE_END,      ANCHOR_INLINE_END,                            "ANCHOR_INLINE_END"),
+    LayoutFlagName::new(ANCHOR_BLOCK_END,       ANCHOR_BLOCK_END,                             "ANCHOR_BLOCK_END"),
+    LayoutFlagName::new(ANCHOR_CENTER_INLINE,   ANCHOR_CENTER_INLINE,                         "ANCHOR_CENTER_INLINE"),
+    LayoutFlagName::new(ANCHOR_CENTER_BLOCK,    ANCHOR_CENTER_BLOCK,                          "ANCHOR_CENTER_BLOCK"),
+    LayoutFlagName::new(LAYOUT_WIDTH_PERMILLE,  LAYOUT_WIDTH_PERMILLE,                        "WIDTH_PERMILLE"),
+    LayoutFlagName::new(LAYOUT_TEXT_WRAP,       LAYOUT_TEXT_WRAP,                             "TEXT_WRAP"),
+    LayoutFlagName::new(LAYOUT_NO_SELECT,       LAYOUT_NO_SELECT,                             "NO_SELECT"),
+    LayoutFlagName::new(LAYOUT_SCROLL_Y,        LAYOUT_SCROLL_Y,                              "SCROLL_Y"),
+    LayoutFlagName::new(LAYOUT_SCROLL_X,        LAYOUT_SCROLL_X,                              "SCROLL_X"),
+    LayoutFlagName::new(LAYOUT_STICK_TO_BOTTOM, LAYOUT_STICK_TO_BOTTOM,                       "STICK_TO_BOTTOM"),
+    LayoutFlagName::new(LAYOUT_HIDE_SCROLLBAR,  LAYOUT_HIDE_SCROLLBAR,                        "HIDE_SCROLLBAR"),
+];
+// A top layer reads the bits of the anchors as its side and its alignment
+#[rustfmt::skip]
+const LAYER_FLAG_NAMES: [LayoutFlagName; 6] = [
+    LayoutFlagName::new(LAYER_SIDE_MASK,  LAYER_SIDE_BLOCK_START,  "SIDE_BLOCK_START"),
+    LayoutFlagName::new(LAYER_SIDE_MASK,  LAYER_SIDE_INLINE_END,   "SIDE_INLINE_END"),
+    LayoutFlagName::new(LAYER_SIDE_MASK,  LAYER_SIDE_INLINE_START, "SIDE_INLINE_START"),
+    LayoutFlagName::new(LAYER_ALIGN_MASK, LAYER_ALIGN_CENTER,      "ALIGN_CENTER"),
+    LayoutFlagName::new(LAYER_ALIGN_MASK, LAYER_ALIGN_END,         "ALIGN_END"),
+    LayoutFlagName::new(LAYER_ALIGN_MASK, LAYER_ALIGN_INSIDE,      "ALIGN_INSIDE"),
 ];
 #[rustfmt::skip]
 const FONT_STYLE_NAMES: [(u16, &str); 6] = [
@@ -741,13 +756,20 @@ fn format_font(font_size: u16) -> String {
 }
 
 fn format_layout_flags(flags: u32) -> String {
-    let capacity = LAYOUT_FLAG_NAMES
-        .iter()
+    let capacity = (LAYOUT_FLAG_NAMES.iter().chain(&LAYER_FLAG_NAMES))
         .map(|flag| flag.name.len() + 1)
         .sum();
     let mut names = String::with_capacity(capacity);
-    for flag in LAYOUT_FLAG_NAMES
-        .iter()
+    let is_layer = matches!(
+        (flags & PLACEMENT_MASK) >> PLACEMENT_SHIFT,
+        PLACEMENT_TOP_LAYER | PLACEMENT_TOP_LAYER_HOVER
+    );
+    let layer_bits = LAYER_SIDE_MASK | LAYER_ALIGN_MASK;
+    let anchor_names =
+        (LAYOUT_FLAG_NAMES.iter()).filter(|flag| !is_layer || (flag.mask & layer_bits) == 0);
+    let layer_names = (LAYER_FLAG_NAMES.iter()).filter(|_| is_layer);
+    for flag in anchor_names
+        .chain(layer_names)
         .filter(|flag| flags & flag.mask == flag.value)
     {
         if !names.is_empty() {

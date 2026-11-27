@@ -21,46 +21,54 @@ use crate::scroll::{HORIZONTAL, SCROLL_BITS, ScrollStates, Scrollbar, VERTICAL};
 pub use anchor::Anchor;
 use bytemuck::{Pod, Zeroable};
 use nak_abi::{
-    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_TOGGLED, ALIGN_BASELINE,
-    ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
-    ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW,
-    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT,
-    CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR,
-    CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK,
-    CROSS_ALIGN_SHIFT, CURSOR_AUTO, DEFAULT_FONT_PX, DEFAULT_SCALE_PERMILLE,
-    DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
-    EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK,
-    EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE,
-    EXT_MASK_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
-    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
-    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS,
-    FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
+    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_TIP_WHEN_CUT, A11Y_TOGGLED,
+    ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END,
+    ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL,
+    CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
+    CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT,
+    CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
+    CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, DEFAULT_FONT_PX,
+    DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID,
+    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT,
+    EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE,
+    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_MASK_BITS, EXT_OFFSET,
+    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
+    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
+    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
+    FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS,
     FRAME_OUTPUT_ACTIVE_BITS, FrameContext, GpuPrimitive, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
     ICON_COUNT, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE,
     IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SLOT_NONE,
-    IMAGE_TRANSPARENCY_SHIFT, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE,
-    LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
-    LAYOUT_SHOW_ON_HOVER, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
-    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
-    MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL,
-    MAX_IMAGE_DEST, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE,
-    MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
-    PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE,
-    PRIM_KIND_SHADOW, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP,
-    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement, WATCH_FLAG_VISIBLE, WATCH_MASK,
-    WATCH_SCROLL, WATCH_SHIFT, WatchEntry, count_ext_record_words, count_ext_words_before,
-    is_forbidden_metadata_char, is_in_valid_range, max_watch_entries,
+    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END,
+    LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
+    LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT, LAYOUT_RESERVED_BITS, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
+    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_CURSOR,
+    MAX_EXT_WORDS, MAX_FRAME_ARENA_SIZE, MAX_HEADING_LEVEL, MAX_IMAGE_DEST, MAX_OFFSET_PERMILLE,
+    MAX_OFFSET_PX, MAX_ROLE, MAX_TITLE_SIZE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK,
+    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
+    PLACEMENT_TOP_LAYER_HOVER, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE,
+    PRIM_KIND_SHADOW, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION,
+    ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, UiElement,
+    WATCH_FLAG_VISIBLE, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WatchEntry, count_ext_record_words,
+    count_ext_words_before, is_forbidden_metadata_char, is_in_valid_range, max_watch_entries,
 };
 use nak_ui::{ElementSink, HostSink, SELECTION_COLOR, TextPart, Theme, Ui, find_ext_idx};
-use scroll::OpenScroll;
+use scroll::{CLOSES_ALL, OpenScroll};
 use sticky::StickyNode;
+pub use top_layer::{CutText, GroupStep, OpenLayer, PressDismissals, TipTrigger};
+use top_layer::{TopLayer, lies_in};
 
 mod anchor;
 mod scroll;
 mod sticky;
+mod top_layer;
 
 pub(crate) const OVERLAY: u32 = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
 pub(crate) const STICKY_BITS: u32 = (PLACEMENT_STICKY_Y | PLACEMENT_STICKY_X) << PLACEMENT_SHIFT;
+// The two bits that `PLACEMENT_TOP_LAYER` and `PLACEMENT_TOP_LAYER_HOVER` set and no other placement sets together
+const TOP_LAYER: u32 = (PLACEMENT_OVERLAY | PLACEMENT_STICKY_X) << PLACEMENT_SHIFT;
+const HOVER_LAYER: u32 = PLACEMENT_TOP_LAYER_HOVER << PLACEMENT_SHIFT;
 pub(crate) const TEXT_INPUT_LEAF: u32 = LEAF_TEXT_INPUT << LEAF_KIND_SHIFT;
 pub(crate) const PIXELS_LEAF: u32 = LEAF_PIXELS << LEAF_KIND_SHIFT;
 pub(crate) const MASK_CHAR: char = '\u{2022}';
@@ -72,12 +80,12 @@ const LINEAR_SENT_WATCHES: usize = 32;
 const BASELINE_CROSS: u32 = ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
 // The bits of `layout_flags` this Host does not lay out yet, and the bits of the Host
 const UNSUPPORTED_LAYOUT_BITS: u32 =
-    LAYOUT_HEIGHT_PERMILLE | LAYOUT_SHOW_ON_HOVER | LAYOUT_HOST_VIRTUAL | LAYOUT_HOST_SIZED;
+    LAYOUT_HEIGHT_PERMILLE | LAYOUT_RESERVED_BITS | LAYOUT_HOST_VIRTUAL | LAYOUT_HOST_SIZED;
 // The bits of `dir_and_level` this Host refuses, the high bit of the direction for `DIR_RTL` and `DIR_AUTO` and the
 // reserved bits
 const UNSUPPORTED_DIR_AND_LEVEL_BITS: u8 = DIR_RTL | DIR_AND_LEVEL_RESERVED_BITS;
 // The bits of an element that Pass 0 handles out of the loop of the texts, a leaf kind, a scroll, the stick to the bottom
-// and a sticky axis
+// and a sticky axis, which a top layer sets too
 const MARKED_ELEMENT_BITS: u32 =
     LEAF_KIND_MASK | SCROLL_BITS | LAYOUT_STICK_TO_BOTTOM | STICKY_BITS;
 // @SECURITY Every value of the ABI this Host does not implement fails the frame, so a guest built for a newer Host never
@@ -86,7 +94,8 @@ const MARKED_ELEMENT_BITS: u32 =
 // alignment fits the two bits of its field, so the field needs no check. The cross alignment is an ordered field whose
 // highest value is the highest of its two bits, so it refuses nothing and Pass 0 reads from the registers of the check
 // whether a row of the frame aligns its children on their baselines. The `WATCH` field is the ordered field of the one
-// byte of `layout_flags` that had none, so Pass 0 reads the largest watch of a frame the same way
+// byte of `layout_flags` that had none, so Pass 0 reads the largest watch of a frame the same way, and the bit of a tooltip
+// of a cut text is the ordered field of the high byte of `a11y_flags`, so Pass 0 reads whether a frame holds one
 static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
     element_bytes(
         UNSUPPORTED_LAYOUT_BITS,
@@ -100,7 +109,7 @@ static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
         0,
         u8::MAX,
         HEADING_LEVEL_MASK,
-        0,
+        A11Y_TIP_WHEN_CUT,
     ),
     element_bytes(
         CONTAINER_WRAP_STACK
@@ -110,12 +119,14 @@ static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
         0,
         MAX_ROLE,
         MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT,
-        0,
+        A11Y_TIP_WHEN_CUT,
     ),
 );
 const WATCH_BYTE: usize = mem::offset_of!(UiElement, layout_flags) + (WATCH_SHIFT / 8) as usize;
 const CROSS_ALIGN_BYTE: usize =
     mem::offset_of!(UiElement, layout_flags) + (CROSS_ALIGN_SHIFT / 8) as usize;
+const TIP_WHEN_CUT_BYTE: usize =
+    mem::offset_of!(UiElement, a11y_flags) + (A11Y_TIP_WHEN_CUT.trailing_zeros() / 8) as usize;
 const MAX_MASONRY_COLS: usize = 16;
 const MAX_PERMILLE: u16 = 1000;
 const CQ_WIDTH_FLAGS: u8 = CQ_LERP_PADDING | CQ_LERP_GAP | CQ_LERP_FONT_SIZE | CQ_LERP_WIDTH;
@@ -144,7 +155,7 @@ const CARET_WIDTH_PX: u32 = 1;
 const FOCUS_RING_COLOR: u32 = Theme::MOCHA.primary;
 const FOCUS_RING_WIDTH: u32 = 2;
 const FOCUS_RING_GAP_PX: u32 = 2;
-const FOCUSABLE_ROLES: [u8; 8] = [
+const FOCUSABLE_ROLES: [u8; 10] = [
     ROLE_BUTTON,
     ROLE_LINK,
     ROLE_TEXT_INPUT,
@@ -153,6 +164,8 @@ const FOCUSABLE_ROLES: [u8; 8] = [
     ROLE_TAB,
     ROLE_RADIO,
     ROLE_SLIDER,
+    ROLE_MENU_ITEM,
+    ROLE_OPTION,
 ];
 const PREEDIT_UNDERLINE_PX: u32 = 1;
 // The shadow of a picture is black at the alpha of the shadow the shader draws around a box, 0.4
@@ -424,9 +437,13 @@ pub enum LayoutError {
         index: usize,
         reason: IdRefusal,
     },
+    InvalidTopLayer {
+        index: usize,
+        reason: IdRefusal,
+    },
 }
 
-/// Why Pass 0 refuses the id of a watched element or of a scroll container other than the root.
+/// Why Pass 0 refuses the id of a watched element, of a scroll container other than the root or of a top layer.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IdRefusal {
     Zero,
@@ -558,6 +575,12 @@ impl fmt::Display for LayoutError {
                     f,
                     "element {index} scrolls with the id of another scroll container"
                 ),
+            },
+            Self::InvalidTopLayer { index, reason } => match reason {
+                IdRefusal::Zero => write!(f, "element {index} is a top layer with the id 0"),
+                IdRefusal::Disabled | IdRefusal::Repeated | IdRefusal::TooMany => {
+                    write!(f, "element {index} is a top layer with DISABLED_ID")
+                }
             },
         }
     }
@@ -802,6 +825,8 @@ pub struct CapturedFrame {
     scroll_anchors     : Vec<Anchor>,
     virtual_lists      : Vec<VirtualList>,
     stickies           : Vec<StickyNode>,
+    top_layers         : Vec<TopLayer>,
+    hover_anchors      : Vec<u32>,
     view_sized         : Vec<ViewSized>,
     title              : String,
     frame_bytes_used   : u32,
@@ -817,6 +842,7 @@ pub struct CapturedFrame {
     awaits_cq_nodes    : bool,
     has_cursor_hints   : bool,
     has_fit_content    : bool,
+    has_cut_tips       : bool,
 }
 
 impl CapturedFrame {
@@ -893,10 +919,11 @@ impl CapturedFrame {
                 }
             }
             // A box in device pixels reads its bounds from a copy of its record, because the host sink can share a
-            // record with an element in logical pixels whose bounds the loop above converted
+            // record with an element in logical pixels whose bounds the loop above converted. A top layer carries the bit
+            // with no record
             for &index in device_px_elements.iter() {
                 let mut elem = logical_elements[index as usize];
-                if (elem.0.layout_flags & LAYOUT_HOST_SIZED) != 0 {
+                if (elem.0.layout_flags & LAYOUT_HOST_SIZED) != 0 && elem.0.ext_idx != 0 {
                     let start = elem.0.ext_idx as usize - 1;
                     let end = start + count_ext_record_words(logical_ext_words[start]);
                     elem.0.ext_idx = ext_words.len() as u32 + 1;
@@ -948,6 +975,8 @@ impl CapturedFrame {
         self.scroll_anchors.clear();
         self.virtual_lists.clear();
         self.stickies.clear();
+        self.top_layers.clear();
+        self.hover_anchors.clear();
         self.view_sized.clear();
         self.title.clear();
         self.frame_bytes_used = 0;
@@ -962,6 +991,7 @@ impl CapturedFrame {
         self.awaits_cq_nodes = false;
         self.has_cursor_hints = false;
         self.has_fit_content = false;
+        self.has_cut_tips = false;
     }
 
     fn validate_pass0(
@@ -982,6 +1012,8 @@ impl CapturedFrame {
         self.scroll_anchors.clear();
         self.virtual_lists.clear();
         self.stickies.clear();
+        self.top_layers.clear();
+        self.hover_anchors.clear();
         self.view_sized.clear();
         self.holds_cq_lengths = false;
         self.awaits_cq_nodes = false;
@@ -1035,6 +1067,7 @@ impl CapturedFrame {
             text_inputs: &mut self.text_inputs,
             scroll_containers: &mut self.scroll_containers,
             stickies: &mut self.stickies,
+            top_layers: &mut self.top_layers,
             virtual_lists: &mut self.virtual_lists,
             view_sized: &mut self.view_sized,
             readable_tail,
@@ -1093,7 +1126,11 @@ impl CapturedFrame {
                 if !self.virtual_lists.is_empty() {
                     self.assign_list_scrollers();
                 }
+                if !self.top_layers.is_empty() {
+                    self.collect_hover_anchors();
+                }
                 self.aligns_baselines = u32::from(largest[CROSS_ALIGN_BYTE]) == ALIGN_BASELINE;
+                self.has_cut_tips = largest[TIP_WHEN_CUT_BYTE] != 0;
             }
         }
         images.finish_frame();
@@ -1277,10 +1314,10 @@ impl CapturedFrame {
         })
     }
 
-    // Pass 0 sets `LAYOUT_HOST_SIZED` on a picture and on an element whose record holds a sizing block and
+    // Pass 0 sets `LAYOUT_HOST_SIZED` on a picture, on a top layer and on an element whose record holds a sizing block and
     // `LAYOUT_HOST_VIRTUAL` on one whose record holds a virtual block, and fails a guest that wrote either bit there, so on
-    // such an element the bit is the Host's. A picture whose record holds neither a sizing nor an image block gets the bit
-    // only at the end of its visit, so on a picture whose visit failed the bit is the guest's
+    // such an element the bit is the Host's. A picture and a top layer whose record holds neither a sizing nor an image
+    // block get the bit only in their visit, so on one whose visit failed the bit is the guest's
     fn restore_guest_element(&self, elem: &UiElement, is_visited: bool) -> UiElement {
         let mask = if elem.ext_idx == 0 {
             0
@@ -1290,7 +1327,9 @@ impl CapturedFrame {
         };
         let mut written = *elem;
         if (mask & (EXT_SIZING | EXT_IMAGE)) != 0
-            || (is_visited && (elem.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF)
+            || (is_visited
+                && ((elem.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF
+                    || is_top_layer(elem.layout_flags)))
         {
             written.layout_flags &= !LAYOUT_HOST_SIZED;
         }
@@ -1426,6 +1465,10 @@ pub struct LayoutSolver {
     margin_solve        : u64,
     #[cfg(test)]
     margin_clip_count   : usize,
+    shown_tip           : Option<TipTrigger>,
+    shown_anchor        : Option<u32>,
+    shown_layer_count   : u32,
+    layer_view          : [i32; 2],
     scale_permille      : u16,
 }
 
@@ -1502,19 +1545,7 @@ impl LayoutSolver {
     /// The elements the keyboard focus moves over, the subtree of the last element with `A11Y_MODAL` when one is open
     /// and the whole frame otherwise.
     pub fn find_focus_scope(&self) -> Range<usize> {
-        let elements = self.frame.elements();
-        let Some(modal) = elements
-            .iter()
-            .rposition(|elem| (elem.a11y_flags & A11Y_MODAL) != 0)
-        else {
-            return 0..elements.len();
-        };
-        // @INVARIANT Elements come in tree order, so the subtree of the modal ends at the first later element whose
-        // parent comes before it
-        let end = (modal + 1..elements.len())
-            .find(|&index| (elements[index].parent_idx as usize) < modal)
-            .unwrap_or(elements.len());
-        modal..end
+        self.find_focus_scope_outside(&self.collect_hidden_spans())
     }
 
     /// The element `Tab` or `Shift+Tab` moves the focus to from `focused_id`, inside the focus scope and with one stop
@@ -1568,13 +1599,11 @@ impl LayoutSolver {
         stops.get(next).copied()
     }
 
-    /// The index of the first element `id` inside the focus scope that takes the focus.
+    /// The index of the first element `id` inside the focus scope that takes the focus, outside the top layers the last
+    /// solve hid.
     pub fn find_focusable_index(&self, id: u64) -> Option<usize> {
-        let scope = self.find_focus_scope();
-        let start = scope.start;
-        (self.frame.elements()[scope].iter())
-            .position(|elem| elem.id == id && is_focusable(elem))
-            .map(|position| start + position)
+        let hidden = self.collect_hidden_spans();
+        self.find_focusable_index_in(self.find_focus_scope_outside(&hidden), &hidden, id)
     }
 
     /// The role of the first focusable element `id` inside the focus scope.
@@ -1609,12 +1638,13 @@ impl LayoutSolver {
 
     fn collect_focusables(&self) -> Vec<FocusableStop> {
         let elements = self.frame.elements();
-        let scope = self.find_focus_scope();
+        let hidden = self.collect_hidden_spans();
+        let scope = self.find_focus_scope_outside(&hidden);
         let mut seen = HashSet::new();
         let mut stops = Vec::new();
         for index in scope.clone() {
             let elem = &elements[index];
-            if !is_focusable(elem) || !seen.insert(elem.id) {
+            if !is_focusable(elem) || lies_in(&hidden, index) || !seen.insert(elem.id) {
                 continue;
             }
             let radio_group = is_radio(elem).then(|| {
@@ -1805,6 +1835,7 @@ impl LayoutSolver {
     /// Leaves the frame unsolved, so the next `solve` runs every part again and no reader finds the nodes, the visible elements, the field or the caret of the solve before.
     pub(crate) fn forget_solve(&mut self) {
         self.solved_node_count = 0;
+        self.shown_anchor = None;
         self.intrinsic.clear();
         self.measure_key = None;
         self.place_key = None;
@@ -1869,6 +1900,10 @@ impl LayoutSolver {
         // the focused field's text, so both the composing solve and the following solve re-run Pass 1. The size of the View
         // reaches Pass 1 only through a length of the View that `resolve_view_lengths` writes into an element first
         let measure_key = [viewport_w, viewport_h];
+        self.shown_anchor = None;
+        if !self.frame.top_layers.is_empty() {
+            self.prepare_top_layers(measure_key);
+        }
         let mut runs_pass1 = self.intrinsic.len() != n || was_composed || self.composed.is_some();
         if !self.frame.view_sized.is_empty()
             && (runs_pass1 || self.measure_key != Some(measure_key))
@@ -1901,12 +1936,16 @@ impl LayoutSolver {
                 (true, false) => self.measure_heights::<true, false>(viewport_h, metrics),
                 (true, true) => self.measure_heights::<true, true>(viewport_h, metrics),
             }
+            if !self.frame.top_layers.is_empty() {
+                self.keep_layer_sizes();
+            }
             self.measure_key = Some(measure_key);
             self.place_key = None;
         }
         let place_key = PlaceKey {
             view_rect,
             scroll_epoch: scrolls.epoch(),
+            shown_anchor: self.shown_anchor,
         };
         if self.place_key != Some(place_key) {
             if !self.frame.scroll_containers.is_empty() {
@@ -2100,7 +2139,8 @@ impl LayoutSolver {
                     return cursor;
                 }
             }
-            if elem.id == DISABLED_ID || index == 0 {
+            // A top layer takes no hint of its anchor
+            if elem.id == DISABLED_ID || index == 0 || is_top_layer(elem.layout_flags) {
                 return CURSOR_AUTO;
             }
             index = elem.parent_idx as usize;
@@ -2286,6 +2326,38 @@ impl LayoutSolver {
 
     pub fn get_caret_rect(&self) -> Option<ClipRect> {
         self.solved_caret
+    }
+
+    // The scope of `find_focus_scope`, with `hidden` the subtrees of the top layers the last solve hid
+    fn find_focus_scope_outside(&self, hidden: &[Range<usize>]) -> Range<usize> {
+        let elements = self.frame.elements();
+        // A modal inside a top layer the last solve hid traps no focus
+        let Some(modal) = (elements.iter().enumerate()).rposition(|(index, elem)| {
+            (elem.a11y_flags & A11Y_MODAL) != 0 && !lies_in(hidden, index)
+        }) else {
+            return 0..elements.len();
+        };
+        // @INVARIANT Elements come in tree order, so the subtree of the modal ends at the first later element whose
+        // parent comes before it
+        let end = (modal + 1..elements.len())
+            .find(|&index| (elements[index].parent_idx as usize) < modal)
+            .unwrap_or(elements.len());
+        modal..end
+    }
+
+    // The element of `find_focusable_index` inside `scope`, with `hidden` the subtrees of the top layers the last solve hid
+    fn find_focusable_index_in(
+        &self,
+        scope: Range<usize>,
+        hidden: &[Range<usize>],
+        id: u64,
+    ) -> Option<usize> {
+        let start = scope.start;
+        // @PERF Only a match is looked up in the hidden subtrees, so a frame with no top layer pays the scan of the ids
+        (self.frame.elements()[scope].iter())
+            .enumerate()
+            .find(|&(at, elem)| elem.id == id && is_focusable(elem) && !lies_in(hidden, start + at))
+            .map(|(at, _)| start + at)
     }
 
     // @INVARIANT A new frame zeroes the count of solved nodes and the scratch keeps the geometry of earlier frames, so every reader outside a solve indexes the scratch through this slice and an index on a frame that was not solved fails
@@ -2647,6 +2719,9 @@ impl LayoutSolver {
     fn calculate_bounded_child_width(&self, index: usize, p_inner_w: i64) -> i64 {
         let elem = self.frame.elements()[index];
         let flags = elem.layout_flags;
+        if is_top_layer(flags) {
+            return self.calculate_layer_width(index, p_inner_w);
+        }
         let bounds = read_size_bounds(&self.frame.ext_words, &elem);
         if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
             return bounds.cut_width(calculate_permille_width(p_inner_w, elem.width));
@@ -4024,24 +4099,51 @@ impl LayoutSolver {
         let n = self.frame.elements.len();
         self.visible_indices.clear();
         self.paint_order.clear();
-        for i in 0..n {
-            let UiElement {
-                parent_idx,
-                layout_flags: flags,
-                ..
-            } = self.frame.elements()[i];
-            let parent_no_select = i > 0 && self.scratch[parent_idx as usize].no_select;
-            // @INVARIANT A text input and everything inside it stay out of the page selection, because the field has a separate caret and selection
-            self.scratch[i].no_select =
-                (flags & LAYOUT_NO_SELECT) != 0 || is_text_input(flags) || parent_no_select;
+        self.shown_layer_count = 0;
+        // @PERF The loop places the elements between the top layers and each top layer goes out of it, so a frame with no top
+        // layer runs one loop over all its elements. A test of a top layer inside the loop made the place and emit row of the
+        // dashboard 15 % slower
+        let mut start = 0;
+        for at in 0..=self.frame.top_layers.len() {
+            let end = (self.frame.top_layers.get(at)).map_or(n, |layer| layer.index as usize);
+            self.place_range::<ALIGNS_BASELINES>(start..end, view_rect);
+            if end < n {
+                self.place_layer_element::<ALIGNS_BASELINES>(end, view_rect);
+            }
+            start = end + 1;
+        }
+        if !self.frame.stickies.is_empty() || self.shown_layer_count > 0 {
+            self.order_paint();
+        }
+    }
 
-            let parent_clip = if i == 0 {
-                self.scratch[0].x = view_rect.min_x.clamp(-MAX_PX, MAX_PX);
-                self.scratch[0].y = view_rect.min_y.clamp(-MAX_PX, MAX_PX);
-                view_rect
+    // Places the element `i` and gives it its clip. A top layer takes its place outside its anchor and the clip of the View
+    #[inline(always)]
+    fn place_element<const ALIGNS_BASELINES: bool, const IS_TOP_LAYER: bool>(
+        &mut self,
+        i: usize,
+        view_rect: ClipRect,
+    ) {
+        let UiElement {
+            parent_idx,
+            layout_flags: flags,
+            ..
+        } = self.frame.elements()[i];
+        let parent_no_select = i > 0 && self.scratch[parent_idx as usize].no_select;
+        // @INVARIANT A text input and everything inside it stay out of the page selection, because the field has a separate caret and selection
+        self.scratch[i].no_select =
+            (flags & LAYOUT_NO_SELECT) != 0 || is_text_input(flags) || parent_no_select;
+
+        let parent_clip = if i == 0 {
+            self.scratch[0].x = view_rect.min_x.clamp(-MAX_PX, MAX_PX);
+            self.scratch[0].y = view_rect.min_y.clamp(-MAX_PX, MAX_PX);
+            view_rect
+        } else {
+            let p = parent_idx as usize;
+            let p_flags = self.frame.elements()[p].layout_flags;
+            if IS_TOP_LAYER {
+                self.place_top_layer(i, p, view_rect)
             } else {
-                let p = parent_idx as usize;
-                let p_flags = self.frame.elements()[p].layout_flags;
                 // @PERF One test of the placement field sends an overlay and a sticky element out of the loop
                 if (flags & PLACEMENT_MASK) != 0 {
                     self.place_positioned::<ALIGNS_BASELINES>(i, p, p_flags);
@@ -4053,64 +4155,83 @@ impl LayoutSolver {
                     self.place_flow_child::<ALIGNS_BASELINES>(i, p, p_flags);
                 }
                 self.calculate_content_clip(p)
-            };
-
-            let UiElement {
-                padding: [pad_top, _, _, pad_left],
-                shadow_blur,
-                ..
-            } = self.frame.elements()[i];
-            let mut start_x = self.scratch[i].x + i32::from(pad_left);
-            let mut start_y = self.scratch[i].y + i32::from(pad_top);
-
-            let mode = container_mode(flags);
-            // @INVARIANT Measure leaves the expand counts and the free space after the expanding children took their shares. The
-            // last share takes all that is left, and a helper that hands out capped shares leaves what no child had room for, so
-            // a line with expanding children aligns by 0 or by what their caps left
-            // @PERF One test of the field keeps a container at `ALIGN_START` away from the reads of the field, which on every
-            // element made the place and emit row of the dashboard 4 % slower. The scroll shares the test, so the loop tests
-            // no more than it did before the scroll
-            // @INVARIANT The lead of an alignment comes from a free room of 0 or more, so the content a scroll container
-            // overflows with starts at its start, as `safe center` does in CSS
-            // @INVARIANT Every element with a scroll bit has one record, which a binary search out of line finds, so the loop
-            // carries no scroll state from one element to the next. The flow children follow the offset and an overlay child
-            // keeps its place. A start below `-2 * MAX_PX` stops there, so containers nested deep with huge content and scrolled to their
-            // ends stay inside `i32`
-            if (flags & (MAIN_ALIGN_MASK | SCROLL_BITS | LAYOUT_HOST_VIRTUAL)) != 0 {
-                if mode == CONTAINER_ROW && self.scratch[i].remaining_expand_w_count == 0 {
-                    start_x += calculate_main_lead(flags, self.scratch[i].remaining_free_w.max(0));
-                } else if mode == CONTAINER_COL && self.scratch[i].remaining_expand_h_count == 0 {
-                    start_y += calculate_main_lead(flags, self.scratch[i].remaining_free_h);
-                }
-                if (flags & (SCROLL_BITS | LAYOUT_HOST_VIRTUAL)) != 0 {
-                    let offset = self.frame.find_scroll_offset(i);
-                    start_x = (start_x - offset[0]).max(-2 * MAX_PX);
-                    start_y = (start_y - offset[1]).max(-2 * MAX_PX);
-                }
             }
-            self.scratch[i].cursor_x = start_x.min(MAX_PX);
-            self.scratch[i].cursor_y = start_y.min(MAX_PX);
-            if mode == CONTAINER_WRAP_MASONRY {
-                self.place_masonry_children(i, i64::from(start_x), i64::from(start_y));
+        };
+
+        let UiElement {
+            padding: [pad_top, _, _, pad_left],
+            shadow_blur,
+            ..
+        } = self.frame.elements()[i];
+        let mut start_x = self.scratch[i].x + i32::from(pad_left);
+        let mut start_y = self.scratch[i].y + i32::from(pad_top);
+
+        let mode = container_mode(flags);
+        // @INVARIANT Measure leaves the expand counts and the free space after the expanding children took their shares. The
+        // last share takes all that is left, and a helper that hands out capped shares leaves what no child had room for, so
+        // a line with expanding children aligns by 0 or by what their caps left
+        // @PERF One test of the field keeps a container at `ALIGN_START` away from the reads of the field, which on every
+        // element made the place and emit row of the dashboard 4 % slower. The scroll shares the test, so the loop tests
+        // no more than it did before the scroll
+        // @INVARIANT The lead of an alignment comes from a free room of 0 or more, so the content a scroll container
+        // overflows with starts at its start, as `safe center` does in CSS
+        // @INVARIANT Every element with a scroll bit has one record, which a binary search out of line finds, so the loop
+        // carries no scroll state from one element to the next. The flow children follow the offset and an overlay child
+        // keeps its place. A start below `-2 * MAX_PX` stops there, so containers nested deep with huge content and scrolled to their
+        // ends stay inside `i32`
+        if (flags & (MAIN_ALIGN_MASK | SCROLL_BITS | LAYOUT_HOST_VIRTUAL)) != 0 {
+            if mode == CONTAINER_ROW && self.scratch[i].remaining_expand_w_count == 0 {
+                start_x += calculate_main_lead(flags, self.scratch[i].remaining_free_w.max(0));
+            } else if mode == CONTAINER_COL && self.scratch[i].remaining_expand_h_count == 0 {
+                start_y += calculate_main_lead(flags, self.scratch[i].remaining_free_h);
             }
-
-            let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[i];
-            // @INVARIANT The box of an element clips against its parent clip and its shadow against `find_shadow_clip`, while
-            // its glyphs, its children and its hit test clip against its `clip_rect`
-            let self_clip = parent_clip.intersect(ClipRect::from_rect(x, y, w, h));
-            self.scratch[i].clip_rect = self_clip;
-
-            // @INVARIANT The visible list holds every element with a clip that is not empty, every element whose shadow meets
-            // the clip of its shadow and the containers above such an element, so emit and the hit tests find all they need
-            if !self_clip.is_empty() {
-                self.visible_indices.push(i as u32);
-            } else if shadow_blur > 0 {
-                self.list_shown_shadow(i, view_rect);
+            if (flags & (SCROLL_BITS | LAYOUT_HOST_VIRTUAL)) != 0 {
+                let offset = self.frame.find_scroll_offset(i);
+                start_x = (start_x - offset[0]).max(-2 * MAX_PX);
+                start_y = (start_y - offset[1]).max(-2 * MAX_PX);
             }
         }
-        if !self.frame.stickies.is_empty() {
-            self.order_paint();
+        self.scratch[i].cursor_x = start_x.min(MAX_PX);
+        self.scratch[i].cursor_y = start_y.min(MAX_PX);
+        if mode == CONTAINER_WRAP_MASONRY {
+            self.place_masonry_children(i, i64::from(start_x), i64::from(start_y));
         }
+
+        let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[i];
+        // @INVARIANT The box of an element clips against its parent clip and its shadow against `find_shadow_clip`, while
+        // its glyphs, its children and its hit test clip against its `clip_rect`
+        let self_clip = parent_clip.intersect(ClipRect::from_rect(x, y, w, h));
+        self.scratch[i].clip_rect = self_clip;
+
+        // @INVARIANT The visible list holds every element with a clip that is not empty, every element whose shadow meets
+        // the clip of its shadow and the containers above such an element, so emit and the hit tests find all they need
+        if !self_clip.is_empty() {
+            self.visible_indices.push(i as u32);
+        } else if shadow_blur > 0 {
+            self.list_shown_shadow(i, view_rect);
+        }
+    }
+
+    // @PERF Stays out of line, so the loop keeps the registers it had before the top layers
+    #[inline(never)]
+    fn place_range<const ALIGNS_BASELINES: bool>(
+        &mut self,
+        range: Range<usize>,
+        view_rect: ClipRect,
+    ) {
+        for i in range {
+            self.place_element::<ALIGNS_BASELINES, false>(i, view_rect);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn place_layer_element<const ALIGNS_BASELINES: bool>(
+        &mut self,
+        index: usize,
+        view_rect: ClipRect,
+    ) {
+        self.place_element::<ALIGNS_BASELINES, true>(index, view_rect);
     }
 
     // @PERF Stays out of line, so `solve` carries only the decisions
@@ -4157,9 +4278,17 @@ impl LayoutSolver {
             // sticky subtree only past whole runs of its siblings. So the subtree of the innermost open scroll container ends
             // at the first later element whose parent comes before it. With no container open the compare is against 0 and
             // never holds, so the loop pays one compare per element
-            if elem.parent_idx < open_top {
+            // @INVARIANT A top layer comes after every element it covers in the paint order, so the borders and the thumbs
+            // of every container still open draw before it, the root included, and it takes the View as its parent clip, as
+            // the root does
+            let is_layer = is_top_layer(elem.layout_flags);
+            if elem.parent_idx < open_top || is_layer {
                 open_top = self.close_scroll_containers(
-                    elem.parent_idx,
+                    if is_layer {
+                        CLOSES_ALL
+                    } else {
+                        elem.parent_idx
+                    },
                     view_rect,
                     scrolls,
                     out_primitives,
@@ -4182,11 +4311,6 @@ impl LayoutSolver {
                 clip_rect: self_clip,
                 ..
             } = self.scratch[i];
-            let parent_clip = if i == 0 {
-                view_rect
-            } else {
-                self.calculate_content_clip(elem.parent_idx as usize)
-            };
             let is_text_input = is_text_input(flags);
             let focus = focused_field.filter(|field| is_text_input && field.id == elem.id);
 
@@ -4200,6 +4324,11 @@ impl LayoutSolver {
             if has_visible_box && written == out_primitives.len() {
                 dropped += 1;
             } else if has_visible_box {
+                let parent_clip = if i == 0 || is_layer {
+                    view_rect
+                } else {
+                    self.calculate_content_clip(elem.parent_idx as usize)
+                };
                 if shows_pixels {
                     self.emit_image_primitives(
                         i,
@@ -4805,6 +4934,17 @@ impl LayoutSolver {
             let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[at];
             ClipRect::from_rect(x, y, w, h)
         };
+        // @INVARIANT A top layer clips at the View while it shows, and a layer that hides lists no shadow
+        let layer_clip = |at: usize| {
+            if self.scratch[at].clip_rect.is_empty() {
+                ClipRect::default()
+            } else {
+                view_rect
+            }
+        };
+        if is_top_layer(elements[index].layout_flags) {
+            return layer_clip(index);
+        }
         let shadowed = read_box(index);
         let mut at = index;
         while at != 0 {
@@ -4814,6 +4954,9 @@ impl LayoutSolver {
             }
             if !read_box(at).contains_rect(shadowed) {
                 return self.calculate_content_clip(elements[index].parent_idx as usize);
+            }
+            if is_top_layer(elements[at].layout_flags) {
+                return layer_clip(at);
             }
         }
         view_rect
@@ -5244,6 +5387,7 @@ impl ElementSink for &mut LayoutSolver {
         };
         if (mask & (EXT_SIZING | EXT_IMAGE)) != 0
             || (element.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF
+            || is_top_layer(element.layout_flags)
         {
             element.layout_flags |= LAYOUT_HOST_SIZED;
         }
@@ -5261,13 +5405,18 @@ impl ElementSink for &mut LayoutSolver {
             self.frame.record_virtual_list(element.parent_idx, ext_idx);
         }
         if (element.layout_flags & (SCROLL_BITS | STICKY_BITS)) != 0 {
-            self.frame
-                .record_marked_element(element.id, element.layout_flags);
+            self.frame.record_marked_element(&element);
         }
         self.frame.aligns_baselines |= (element.layout_flags & CROSS_ALIGN_MASK) == BASELINE_CROSS;
+        self.frame.has_cut_tips |= (element.a11y_flags & A11Y_TIP_WHEN_CUT) != 0;
         self.frame.elements.push(CacheAlignedElement(element));
         self.frame.snap_text_offsets.push(element.text_offset);
         true
+    }
+
+    fn read_element_link(&self, index: u32, _count: u32) -> (u32, u32) {
+        let elem = &self.frame.elements()[index as usize];
+        (elem.parent_idx, elem.layout_flags)
     }
 
     fn write_text(&mut self, element: &mut UiElement, text: &str) -> bool {
@@ -5556,6 +5705,7 @@ struct WrapLine {
 struct PlaceKey {
     view_rect: ClipRect,
     scroll_epoch: u64,
+    shown_anchor: Option<u32>,
 }
 
 // @INVARIANT Pass 0 bounds elements to the Frame Arena and copied text to `MAX_TEXT_BYTES`, so child counts, indices,
@@ -5901,6 +6051,7 @@ struct Pass0Visitor<'a> {
     text_inputs       : &'a mut Vec<TextInput>,
     scroll_containers : &'a mut Vec<ScrollContainer>,
     stickies          : &'a mut Vec<StickyNode>,
+    top_layers        : &'a mut Vec<TopLayer>,
     virtual_lists     : &'a mut Vec<VirtualList>,
     view_sized        : &'a mut Vec<ViewSized>,
     readable_tail     : u32,
@@ -5990,34 +6141,45 @@ impl ElementVisitor for Pass0Visitor<'_> {
             elem.text_len = leaf.text_len;
             elem.layout_flags |= leaf.host_flags;
         } else if elem.text_len > 0 {
-            let start = self.text_bytes.len();
-            let copied = arena.append_slice(
-                elem.text_offset,
-                elem.text_len,
-                self.readable_tail,
-                MAX_TEXT_BYTES,
-                self.text_bytes,
-            );
-            if let Err(error) = copied {
-                cold_path();
-                return Err(match error {
-                    AppendError::InvalidRange => LayoutError::TextSliceOutOfBounds {
-                        index,
-                        offset: elem.text_offset,
-                        len: elem.text_len,
-                    },
-                    AppendError::OutputFull => LayoutError::TextScratchOverflow,
-                });
-            }
-            // @INVARIANT `append_slice` copies exactly `text_len` bytes, so the element keeps its `text_len`
-            self.snap_text_offsets[index] = start as u32;
-            self.has_invalid_text |= is_continuation_byte_at(self.text_bytes, start);
+            self.copy_element_text(arena, index, elem)?;
         }
         Ok(())
     }
 }
 
 impl Pass0Visitor<'_> {
+    #[inline(always)]
+    fn copy_element_text(
+        &mut self,
+        arena: &GuestArena,
+        index: usize,
+        elem: &UiElement,
+    ) -> Result<(), LayoutError> {
+        let start = self.text_bytes.len();
+        let copied = arena.append_slice(
+            elem.text_offset,
+            elem.text_len,
+            self.readable_tail,
+            MAX_TEXT_BYTES,
+            self.text_bytes,
+        );
+        if let Err(error) = copied {
+            cold_path();
+            return Err(match error {
+                AppendError::InvalidRange => LayoutError::TextSliceOutOfBounds {
+                    index,
+                    offset: elem.text_offset,
+                    len: elem.text_len,
+                },
+                AppendError::OutputFull => LayoutError::TextScratchOverflow,
+            });
+        }
+        // @INVARIANT `append_slice` copies exactly `text_len` bytes, so the element keeps its `text_len`
+        self.snap_text_offsets[index] = start as u32;
+        self.has_invalid_text |= is_continuation_byte_at(self.text_bytes, start);
+        Ok(())
+    }
+
     #[cold]
     #[inline(never)]
     fn capture_image_and_virtual_blocks(
@@ -6071,12 +6233,13 @@ impl Pass0Visitor<'_> {
         Ok(())
     }
 
-    // Returns the length of the text a leaf keeps and the bits the Host sets on it, or `None` for a scroll container or a
-    // sticky element, whose text the loop copies
+    // Returns the length of the text a leaf keeps and the bits the Host sets on it, or `None` for a scroll container, a
+    // sticky element or a top layer, whose text the loop copies
     // @INVARIANT A leaf has no children to scroll and a text input scrolls its text by itself, so a leaf with a scroll fails
     // the frame. The stick to the bottom pins the vertical scroll, so an element with it and no vertical scroll fails too.
-    // A sticky element stays in the flow and sticks to an edge, so a sticky bit with the bit of an overlay or with a center
-    // anchor fails the frame. The root is placed as the root, so its sticky bits need no record
+    // A sticky element stays in the flow and sticks to an edge, so a sticky bit with a center anchor fails the frame, and
+    // with the bit of an overlay it is a top layer or the placement 3, which fails. The root is placed as the root, so its
+    // sticky bits need no record
     #[cold]
     #[inline(never)]
     fn capture_marked_element(
@@ -6099,18 +6262,38 @@ impl Pass0Visitor<'_> {
             index,
             flags: flags & !(LAYOUT_HOST_SIZED | LAYOUT_HOST_VIRTUAL),
         };
-        if (flags & STICKY_BITS) != 0 {
-            if (flags & (OVERLAY | ANCHOR_CENTER_INLINE | ANCHOR_CENTER_BLOCK)) != 0 {
-                return Err(refusal);
+        // @INVARIANT A top layer takes `LAYOUT_HOST_SIZED` once every check of its visit passed, its text copied here too,
+        // so an error of its visit names the flags the guest wrote
+        let layer_bit = if is_top_layer(flags) {
+            LAYOUT_HOST_SIZED
+        } else {
+            0
+        };
+        let leaf_kind = flags & LEAF_KIND_MASK;
+        if (leaf_kind == PIXELS_LEAF || layer_bit != 0) && (flags & LAYOUT_HOST_SIZED) != 0 {
+            let mask = if ext_idx == 0 {
+                0
+            } else {
+                self.ext_words[ext_idx as usize - 1]
+            };
+            // @SECURITY The visit sets the bit of a picture or a top layer without a sizing or an image block here, so a
+            // guest bit there fails now, as the branch of the ext record fails it for a record with one of the two
+            if (mask & (EXT_SIZING | EXT_IMAGE)) == 0 {
+                return Err(LayoutError::UnsupportedLayoutFlags { index, flags });
             }
-            if index != 0 {
+        }
+        if (flags & STICKY_BITS) != 0 {
+            if is_overlay(flags) {
+                self.capture_top_layer(index, elem, &refusal)?;
+            } else if (flags & (ANCHOR_CENTER_INLINE | ANCHOR_CENTER_BLOCK)) != 0 {
+                return Err(refusal);
+            } else if index != 0 {
                 self.stickies.push(StickyNode {
                     index: index as u32,
                     ..StickyNode::default()
                 });
             }
         }
-        let leaf_kind = flags & LEAF_KIND_MASK;
         let sticks_to_bottom = (flags & LAYOUT_STICK_TO_BOTTOM) != 0;
         if (flags & SCROLL_BITS) != 0 || sticks_to_bottom {
             if leaf_kind != 0 || (sticks_to_bottom && (flags & LAYOUT_SCROLL_Y) == 0) {
@@ -6130,20 +6313,10 @@ impl Pass0Visitor<'_> {
                 self.capture_text_input(arena, index, id, offset, len, flags, is_masked)?;
             return Ok(Some(CapturedLeaf {
                 text_len: kept_len,
-                host_flags: 0,
+                host_flags: layer_bit,
             }));
         }
         if leaf_kind == PIXELS_LEAF {
-            let mask = if ext_idx == 0 {
-                0
-            } else {
-                self.ext_words[ext_idx as usize - 1]
-            };
-            // @SECURITY The visit sets the bit of a picture without a sizing or an image block here, so a guest bit
-            // there fails now, as the branch of the ext record fails it for a record with one of the two
-            if (mask & (EXT_SIZING | EXT_IMAGE)) == 0 && (flags & LAYOUT_HOST_SIZED) != 0 {
-                return Err(LayoutError::UnsupportedLayoutFlags { index, flags });
-            }
             let block = find_layout_block(self.ext_words, ext_idx as usize, EXT_IMAGE);
             match block.map_or(0, |block| self.ext_words[block]) {
                 0 => self.capture_encoded_image(arena, index, offset, len)?,
@@ -6154,7 +6327,45 @@ impl Pass0Visitor<'_> {
                 host_flags: LAYOUT_HOST_SIZED,
             }));
         }
+        if layer_bit != 0 {
+            if len > 0 {
+                self.copy_element_text(arena, index, elem)?;
+            }
+            return Ok(Some(CapturedLeaf {
+                text_len: len,
+                host_flags: layer_bit,
+            }));
+        }
         Ok(None)
+    }
+
+    // @SECURITY A top layer closes by its id, so a layer of the placement 5 with an id of 0 or `DISABLED_ID` fails the frame.
+    // The side of an `INSIDE` layer has no meaning and the root has no anchor, so both fail with `refusal`
+    fn capture_top_layer(
+        &mut self,
+        index: usize,
+        elem: &UiElement,
+        refusal: &LayoutError,
+    ) -> Result<(), LayoutError> {
+        let flags = elem.layout_flags;
+        let is_inside_with_side = (flags & LAYER_ALIGN_MASK) == LAYER_ALIGN_INSIDE
+            && (flags & LAYER_SIDE_MASK) != LAYER_SIDE_BLOCK_END;
+        if !is_top_layer(flags) || index == 0 || is_inside_with_side {
+            return Err(refusal.clone());
+        }
+        let is_hover = is_hover_layer(flags);
+        let reason = match elem.id {
+            _ if is_hover => None,
+            0 => Some(IdRefusal::Zero),
+            DISABLED_ID => Some(IdRefusal::Disabled),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            return Err(LayoutError::InvalidTopLayer { index, reason });
+        }
+        self.top_layers
+            .push(TopLayer::new(index, elem.parent_idx, is_hover));
+        Ok(())
     }
 
     // The index of the picture in `encoded_pictures` takes the place of the offset of a copy in the scratch
@@ -6547,14 +6758,30 @@ const fn hands_out_line_widths(flags: u32) -> bool {
     )
 }
 
-// @INVARIANT Pass 0 lets through only `PLACEMENT_FLOW`, `PLACEMENT_OVERLAY` and the three sticky values, none of which
-// sets the low bit of the placement, and the leaf kinds `LEAF_BOX`, `LEAF_TEXT_INPUT` and `LEAF_PIXELS`. So the low bit of
-// the placement and the two bits of the leaf kind name each value, and a sticky element counts as flow in every test of
-// the overlay bit. A test of the whole field made the place and emit row of the dashboard 4 % slower, so a value opened
-// in Pass 0 with that bit set changes these tests first
+// @INVARIANT Pass 0 lets through only `PLACEMENT_FLOW`, `PLACEMENT_OVERLAY`, the three sticky values, none of which sets
+// the low bit of the placement, and the two top layers, which set it with a sticky bit, and the leaf kinds `LEAF_BOX`,
+// `LEAF_TEXT_INPUT` and `LEAF_PIXELS`. So the low bit of the placement takes an element out of the flow, the two bits of
+// the leaf kind name each value, a sticky element counts as flow in every test of the overlay bit, and a top layer counts
+// as an overlay. A test of the whole field made the place and emit row of the dashboard 4 % slower, so a value opened in
+// Pass 0 with that bit set changes these tests first
 #[inline(always)]
 const fn is_overlay(flags: u32) -> bool {
     (flags & OVERLAY) != 0
+}
+
+#[inline(always)]
+const fn is_top_layer(flags: u32) -> bool {
+    (flags & TOP_LAYER) == TOP_LAYER
+}
+
+const fn is_hover_layer(flags: u32) -> bool {
+    (flags & PLACEMENT_MASK) == HOVER_LAYER
+}
+
+// A sticky bit without the bit of an overlay, which a top layer sets with its sticky bit
+#[inline(always)]
+const fn is_sticky(flags: u32) -> bool {
+    !is_overlay(flags) && (flags & STICKY_BITS) != 0
 }
 
 const fn is_fit_content_box(flags: u32) -> bool {

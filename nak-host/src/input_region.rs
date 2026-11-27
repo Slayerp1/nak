@@ -7,10 +7,10 @@ use std::collections::VecDeque;
 use std::mem;
 
 use nak_abi::{
-    ABI_VERSION, EVENT_ENVIRONMENT, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_POINTER,
-    EVENT_TEXT_COMMITTED, EVENT_WHEEL, EnvironmentEvent, FrameContext, HOST_INPUT_ALIGN,
-    InputEvent, KeyEvent, POINTER_ACTION_MOVE, PointerEvent, TextCommittedEvent, TextSplice,
-    WatchEntry, WheelEvent,
+    ABI_VERSION, DismissedEvent, EVENT_DISMISSED, EVENT_ENVIRONMENT, EVENT_KEY_DOWN, EVENT_KEY_UP,
+    EVENT_POINTER, EVENT_TEXT_COMMITTED, EVENT_WHEEL, EnvironmentEvent, FrameContext,
+    HOST_INPUT_ALIGN, InputEvent, KeyEvent, POINTER_ACTION_MOVE, PointerEvent, TextCommittedEvent,
+    TextSplice, WatchEntry, WheelEvent,
 };
 use nak_ui::TextSpliceInput;
 
@@ -139,6 +139,30 @@ impl InputQueue {
         self.events
             .retain(|queued| queued.event.kind != EVENT_ENVIRONMENT);
         self.events.push_front(build_environment_event(environment));
+    }
+
+    /// Puts one waking `EVENT_DISMISSED` for each id ahead of every queued event, in the order of `ids`, so the events of
+    /// the top layers a press closed never wait behind the events of that press.
+    pub fn push_dismissed(
+        &mut self,
+        ids: impl IntoIterator<Item = u64, IntoIter: DoubleEndedIterator>,
+    ) {
+        for id in ids.into_iter().rev() {
+            let payload = DismissedEvent {
+                id_low: id as u32,
+                id_high: (id >> 32) as u32,
+                ..DismissedEvent::default()
+            };
+            self.events.push_front(QueuedEvent {
+                event: InputEvent {
+                    kind: EVENT_DISMISSED,
+                    modifiers: 0,
+                    payload: bytemuck::cast(payload),
+                },
+                text: String::new(),
+                wakes: true,
+            });
+        }
     }
 
     /// Queues a change of the environment in the place of an environment that waits, or after the queued events.
@@ -347,6 +371,26 @@ mod tests {
             pointers,
             [[5, i32::MAX, 0], [1, 1, 0], [0, 0, 1], [2, 2, 0]]
         );
+        assert!(queue.has_waking_events());
+    }
+
+    // Catches the events of the closed top layers anywhere but first, in another order than the innermost first, and one
+    // that leaves the guest asleep.
+    #[test]
+    fn the_events_of_closed_top_layers_come_first_in_their_order_and_wake_the_guest() {
+        let mut queue = InputQueue::default();
+        queue.press_key(0x04, 'a'.into(), false, 0);
+        queue.push_pointer(PointerEvent::default(), 0, false);
+        queue.push_dismissed([0x1_0000_0002, 3]);
+        let first: Vec<_> = (queue.events.iter())
+            .take(2)
+            .map(|queued| queued.event.dismissed().map(|event| event.id()))
+            .collect();
+        assert_eq!(first, [Some(0x1_0000_0002), Some(3)]);
+        assert_eq!(queue.events[2].event.kind, EVENT_KEY_DOWN);
+        queue
+            .events
+            .retain(|queued| queued.event.kind == EVENT_DISMISSED);
         assert!(queue.has_waking_events());
     }
 

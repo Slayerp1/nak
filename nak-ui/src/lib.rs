@@ -71,13 +71,14 @@
 mod color;
 
 use core::fmt;
+use core::mem;
 use core::ops::Range;
 
 use nak_abi::{
-    A11Y_BUSY, A11Y_EXPANDED, A11Y_MODAL, A11Y_PASSWORD, A11Y_SELECTED, A11Y_TOGGLED,
-    ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END,
-    ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, BORDER_BOTTOM, BORDER_LEFT,
-    BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW,
+    A11Y_BUSY, A11Y_EXPANDED, A11Y_MODAL, A11Y_PASSWORD, A11Y_SELECTED, A11Y_TIP_WHEN_CUT,
+    A11Y_TOGGLED, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ALIGN_START,
+    ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, BORDER_BOTTOM,
+    BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW,
     CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT,
     CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR,
     CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK,
@@ -95,15 +96,19 @@ use nak_abi::{
     FONT_STRIKETHROUGH, FONT_UNDERLINE, FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext,
     IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE,
     IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_TRANSPARENCY_SHIFT, KeyEvent,
-    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
-    LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
-    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
-    MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, MAX_VIEW_PERMILLE, PLACEMENT_MASK, PLACEMENT_OVERLAY,
-    PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, ROLE_BANNER,
-    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_PROGRESS, ROLE_RADIO,
-    ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TextSplice, UiElement,
-    WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WatchEntry,
-    count_ext_record_words, count_ext_words_before, icon, key,
+    LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_ALIGN_START,
+    LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START, LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START,
+    LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
+    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
+    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, MAX_VIEW_PERMILLE, PLACEMENT_MASK,
+    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY,
+    PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_BANNER, ROLE_BUTTON,
+    ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM,
+    ROLE_OPTION, ROLE_PROGRESS, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
+    ROLE_TEXT_INPUT, ROLE_TOOLTIP, TextSplice, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT,
+    WATCH_SIZE_AND_VISIBILITY, WatchEntry, count_ext_record_words, count_ext_words_before, icon,
+    key,
 };
 
 pub use color::{__oklch_to_rgba, hex, rgb, rgba};
@@ -187,6 +192,18 @@ const DISCLOSURE_GAP: u16 = 6;
 const DISCLOSURE_BODY_PADDING_X: u16 = 16;
 const DISCLOSURE_BODY_PADDING_Y: u16 = 4;
 const DISCLOSURE_BODY_GAP: u16 = 8;
+const TOOLTIP_FONT_SIZE: u16 = 14;
+const TOOLTIP_PADDING_X: u16 = 6;
+const TOOLTIP_PADDING_Y: u16 = 4;
+const TOOLTIP_RADIUS: u16 = 6;
+const TOOLTIP_MAX_WIDTH: u16 = 320;
+const POPUP_GAP: i32 = 4;
+const POPUP_PADDING: u16 = 4;
+const POPUP_SHADOW: u8 = 12;
+const MENU_GAP: u16 = 2;
+const MENU_ITEM_PADDING_X: u16 = 8;
+const SELECT_GAP: u16 = 8;
+const SELECT_LIST: u64 = 1;
 const TRANSPARENT: u32 = 0x0000_0000;
 const TEXT_COLOR_SET: u32 = 1;
 const MOCHA_CRUST: u32 = 0x1111_1BFF;
@@ -258,6 +275,7 @@ pub struct Ui<S> {
     component_paints     : [u32; COMPONENT_PAINTS],
     painted_theme        : &'static Theme,
     disabled_cursor_ext  : u32,
+    tooltip_ext          : u32,
     viewport             : [u16; 2],
     valid_ranges         : [ValidRange; 2],
 }
@@ -293,6 +311,7 @@ impl<S: ElementSink> Ui<S> {
             component_paints: [0; COMPONENT_PAINTS],
             painted_theme: theme,
             disabled_cursor_ext: 0,
+            tooltip_ext: 0,
             viewport: [frame.viewport_w, frame.viewport_h],
             valid_ranges: [ValidRange {
                 min: 0,
@@ -607,6 +626,19 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
+    /// Writes a copy of `text` like `text_copy` with lengths and a font size in device pixels the Host took from a box it
+    /// solved, which the Host draws as written at every scale.
+    pub fn device_px_text(&mut self, style: impl IntoStyle, text: &str)
+    where
+        S: HostSink,
+    {
+        let index = self.count;
+        self.text_copy(style, text);
+        if self.count > index {
+            self.sink.mark_device_px_element(index);
+        }
+    }
+
     /// Writes a small rounded label in the color of `tone` over a faint fill of that color.
     /// A badge has no id and takes no press. A badge that does is `ui.text(ui.style_badge(tone).id(id), label)`.
     pub fn badge(&mut self, label: impl TextSource, tone: Tone) {
@@ -629,11 +661,12 @@ impl<S: ElementSink> Ui<S> {
         self.element(Style::new().expand_w());
     }
 
-    /// Writes a backdrop over all of its parent with the id `backdrop_id`, and a panel `width` pixels wide centered on it that holds the elements `children` writes. A guest writes it as the last child of the root, so it covers the page and lies above the rest.
-    /// Clicking the backdrop triggers `backdrop_id`. The panel has the id `child_id(backdrop_id, 1)`, so a press inside it clicks neither.
+    /// Writes a backdrop with the id `backdrop_id` in the top layer over the whole border box of its parent, and a panel `width` pixels wide centered on it that holds the elements `children` writes. A guest writes it as a child of the root, so it covers the View and lies above the page and the layers written before it.
+    /// Clicking the backdrop triggers `backdrop_id`, and Esc sends `EVENT_DISMISSED` with `backdrop_id`, which `Frame::dismissed` reads. The panel has the id `child_id(backdrop_id, 1)`, so a press inside it clicks neither.
     pub fn modal(&mut self, backdrop_id: u64, width: u16, children: impl FnOnce(&mut Self)) {
         let backdrop = Style::new()
-            .overlay()
+            .top_layer()
+            .layer_inside()
             .expand_w()
             .expand_h()
             .no_select()
@@ -651,6 +684,136 @@ impl<S: ElementSink> Ui<S> {
             .a11y(A11Y_MODAL);
         self.container(backdrop, |ui| {
             ui.container(panel, children);
+        });
+    }
+
+    /// Writes `text` in a tooltip of the last element written at the level of the call, the widget written just before it or,
+    /// first inside the children of a container, the container. The Host shows it below the element and centered on it a
+    /// while after the pointer or the keyboard focus came onto it, hides it when the pointer leaves or a press or a key comes,
+    /// and runs no `render()` for either. It is one element of `ROLE_TOOLTIP`, wrapped at 320 pixels, and a press on it
+    /// reaches what lies under it.
+    pub fn tooltip(&mut self, text: impl TextSource) {
+        let theme = self.theme;
+        let style = Style::new()
+            .hover_layer()
+            .layer_align_center()
+            .no_select()
+            .wrap()
+            .pad_xy(TOOLTIP_PADDING_X, TOOLTIP_PADDING_Y)
+            .radius(TOOLTIP_RADIUS)
+            .font_size(TOOLTIP_FONT_SIZE)
+            .bg(theme.surface)
+            .border(theme.border, 1)
+            .text_color(theme.text)
+            .role(ROLE_TOOLTIP)
+            .ext(self.declare_tooltip_bounds());
+        let anchor = self.find_layer_anchor();
+        let parent = mem::replace(&mut self.current_parent, anchor);
+        self.text(style, text);
+        self.current_parent = parent;
+    }
+
+    /// Writes a panel with the id `id` in the top layer below the last element written at the level of the call, as
+    /// `tooltip` finds it, 4 pixels away and at its start, and runs `children` inside it. The Host flips it above, or keeps
+    /// it inside the View, when it does not fit there, and sends `EVENT_DISMISSED` with `id` on a press outside it and on Esc.
+    /// A press on the element it opened from only closes it, so a guest that opens it on a click of that element and closes
+    /// it on `frame.dismissed(id)` toggles it.
+    pub fn popover(&mut self, id: u64, children: impl FnOnce(&mut Self)) {
+        let panel = self
+            .style_panel()
+            .top_layer()
+            .pad(POPUP_PADDING)
+            .shadow(POPUP_SHADOW)
+            .id(id)
+            .offset(0, POPUP_GAP);
+        self.write_layer(panel, children);
+    }
+
+    /// Writes a `popover` that holds a menu (`ROLE_MENU`), a column of `menu_item` elements that scrolls when the View cuts
+    /// it. ArrowUp, ArrowDown, Home and End move the focus over its items.
+    pub fn dropdown(&mut self, id: u64, children: impl FnOnce(&mut Self)) {
+        let menu = self.style_menu(id).offset(0, POPUP_GAP);
+        self.write_layer(menu, children);
+    }
+
+    /// Writes an item of a `dropdown` or a `context_menu` with `label`, as wide as the menu. A press clicks `id`.
+    pub fn menu_item(&mut self, id: u64, label: impl TextSource) {
+        let style = self.style_menu_item(id);
+        self.text(style, label);
+    }
+
+    /// The `Style` of `menu_item` (`ROLE_MENU_ITEM`), a ghost button as wide as its menu, a row with its content at the start.
+    pub fn style_menu_item(&mut self, id: u64) -> Style {
+        self.style_button(id, Variant::Ghost)
+            .row()
+            .start_main()
+            .expand_w()
+            .pad_xy(MENU_ITEM_PADDING_X, 0)
+            .role(ROLE_MENU_ITEM)
+    }
+
+    /// Writes a button with the id `id` that shows `labels[selected]` cut with `…` and a chevron, and while `is_open` a list
+    /// of `labels` (`ROLE_LISTBOX`, with the id `select_list_id(id)`) below it and as wide as it, one choice each
+    /// (`ROLE_OPTION`, with the id `option_id(id, index)`, `A11Y_SELECTED` on the selected one). The guest opens the list on
+    /// `frame.clicked_id() == id`, picks a choice on the click of its `option_id` and closes the list on
+    /// `frame.dismissed(select_list_id(id))`. The labels live until `render()` returns, as a `&str` of `text`. A
+    /// `DISABLED_ID` select never opens.
+    pub fn select(&mut self, id: u64, labels: &[&str], selected: usize, is_open: bool) {
+        let theme = self.theme;
+        let label = labels.get(selected).copied().unwrap_or("");
+        let is_open = is_open && id != DISABLED_ID;
+        let color = if id == DISABLED_ID {
+            with_alpha(theme.text, DISABLED_ALPHA)
+        } else {
+            theme.text
+        };
+        let trigger = self
+            .style_button(id, Variant::Secondary)
+            .row()
+            .gap(SELECT_GAP)
+            .when(is_open, |style| style.a11y(A11Y_EXPANDED));
+        self.container(trigger, |ui| {
+            let label_style = Style::new()
+                .expand_w()
+                .tooltip_when_cut()
+                .font_size(BUTTON_FONT_SIZE)
+                .text_color(color);
+            ui.text(label_style, label);
+            let chevron = Style::new().font_size(ICON_FONT_SIZE).text_color(color);
+            ui.text(chevron, icon_text(icon::CHEVRON_DOWN));
+            if !is_open {
+                return;
+            }
+            let list = ui
+                .style_menu(select_list_id(id))
+                .role(ROLE_LISTBOX)
+                .expand_w()
+                .offset(0, POPUP_GAP);
+            ui.container(list, |ui| {
+                for (index, &option) in labels.iter().enumerate() {
+                    let is_selected = index == selected;
+                    let style = ui
+                        .style_menu_item(option_id(id, index as u32))
+                        .role(ROLE_OPTION)
+                        .tooltip_when_cut()
+                        .when(is_selected, |style| {
+                            style.bg(theme.surface_active).a11y(A11Y_SELECTED)
+                        });
+                    ui.text(style, option);
+                }
+            });
+        });
+    }
+
+    /// Writes a menu with the id `id` in the top layer at the point `x`, `y` of the inner box of the parent, below it and at
+    /// its start, which the Host flips and keeps inside the View, and runs `children` inside it, as `dropdown` does. A guest
+    /// writes it as a child of the root, as `modal`, so the point of a `PointerEvent` of a right press puts it under the
+    /// pointer on a root without padding, as `style_page`.
+    pub fn context_menu(&mut self, id: u64, x: i32, y: i32, children: impl FnOnce(&mut Self)) {
+        let point = Style::new().overlay().offset(x, y);
+        self.container(point, |ui| {
+            let menu = ui.style_menu(id);
+            ui.container(menu, children);
         });
     }
 
@@ -1182,6 +1345,48 @@ impl<S: ElementSink> Ui<S> {
         self.sink
     }
 
+    // The panel of a menu with the id `id` in the top layer, a column that scrolls when the View cuts it
+    fn style_menu(&self, id: u64) -> Style {
+        self.style_panel()
+            .top_layer()
+            .scroll_y()
+            .pad(POPUP_PADDING)
+            .gap(MENU_GAP)
+            .shadow(POPUP_SHADOW)
+            .id(id)
+            .role(ROLE_MENU)
+    }
+
+    // Writes `style` as a child of the anchor `find_layer_anchor` finds and `children` inside it
+    fn write_layer(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self)) {
+        let anchor = self.find_layer_anchor();
+        let parent = mem::replace(&mut self.current_parent, anchor);
+        self.container(style, children);
+        self.current_parent = parent;
+    }
+
+    // The last element written at the level of the call, the child of the current parent with the highest index that is no
+    // top layer, or the current parent when it has no such child yet. The climb goes up the parents of the last element, so
+    // it takes a few steps of the depth whatever the size of that child, and a frame without layers pays nothing
+    fn find_layer_anchor(&self) -> u32 {
+        let parent = self.current_parent;
+        let count = self.count;
+        let mut index = count.saturating_sub(1);
+        while index > parent {
+            let mut child = index;
+            let (mut up, mut flags) = self.sink.read_element_link(child, count);
+            while up > parent && up < child {
+                child = up;
+                (up, flags) = self.sink.read_element_link(child, count);
+            }
+            if up == parent && !is_top_layer(flags) {
+                return child;
+            }
+            index = child - 1;
+        }
+        parent
+    }
+
     fn pick_grip_color(&self, id: u64) -> u32 {
         if id != 0 && self.pressed_id == id {
             self.theme.primary
@@ -1414,6 +1619,18 @@ impl<S: ElementSink> Ui<S> {
         self.disabled_cursor_ext
     }
 
+    // Every tooltip of a frame takes the one record of its bound, so a frame of many tooltips searches the ext table once
+    fn declare_tooltip_bounds(&mut self) -> u32 {
+        if self.tooltip_ext == 0 && !self.overflow {
+            core::hint::cold_path();
+            self.tooltip_ext = self
+                .bake(Style::new().max_w(TOOLTIP_MAX_WIDTH))
+                .element
+                .ext_idx;
+        }
+        self.tooltip_ext
+    }
+
     fn style_text_input(&self, id: u64) -> Style {
         let theme = self.theme;
         Style::new()
@@ -1555,6 +1772,9 @@ impl<S: ElementSink> Ui<S> {
 pub trait ElementSink {
     /// Writes `element` after the elements written before it.
     fn write_element(&mut self, element: UiElement) -> bool;
+
+    /// The `parent_idx` and the `layout_flags` of the element `index` of the `count` written.
+    fn read_element_link(&self, index: u32, count: u32) -> (u32, u32);
 
     /// Points `element` at `text` where it lies.
     fn write_text(&mut self, element: &mut UiElement, text: &str) -> bool;
@@ -2047,6 +2267,69 @@ impl<E: Copy> Style<E> {
         self
     }
 
+    /// Puts the element in the top layer (`PLACEMENT_TOP_LAYER`), outside the border box of its parent, its anchor, below it
+    /// and at its start unless a `side_*` or a `layer_align_*` says otherwise. The Host flips it to the other side when it
+    /// does not fit there and keeps it inside the View, and draws it above every element outside the top layer. With no
+    /// width it is as wide as its content up to the View, and `expand_w` makes it as wide as its anchor. It needs an id,
+    /// which the Host sends in `EVENT_DISMISSED` on a press outside it and on Esc.
+    pub const fn top_layer(mut self) -> Self {
+        let flags = self.element.layout_flags & !PLACEMENT_MASK;
+        self.element.layout_flags = flags | PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT;
+        self
+    }
+
+    /// Like `top_layer` (`PLACEMENT_TOP_LAYER_HOVER`), 4 pixels away from its anchor, and shown only while the Host shows the
+    /// tooltip of the anchor. It needs no id, and a press on its parts with the id 0 reaches what lies under them.
+    pub const fn hover_layer(mut self) -> Self {
+        let flags = self.element.layout_flags & !PLACEMENT_MASK;
+        self.element.layout_flags = flags | PLACEMENT_TOP_LAYER_HOVER << PLACEMENT_SHIFT;
+        self
+    }
+
+    /// Puts a top layer below its anchor, the side it takes with no `side_*`.
+    pub const fn side_block_end(self) -> Self {
+        self.with_layer_side(LAYER_SIDE_BLOCK_END)
+    }
+
+    /// Puts a top layer above its anchor.
+    pub const fn side_block_start(self) -> Self {
+        self.with_layer_side(LAYER_SIDE_BLOCK_START)
+    }
+
+    /// Puts a top layer after its anchor in the line, to its right in a text read left to right, as a submenu.
+    pub const fn side_inline_end(self) -> Self {
+        self.with_layer_side(LAYER_SIDE_INLINE_END)
+    }
+
+    /// Puts a top layer before its anchor in the line, to its left in a text read left to right.
+    pub const fn side_inline_start(self) -> Self {
+        self.with_layer_side(LAYER_SIDE_INLINE_START)
+    }
+
+    /// Lines up the start of a top layer with the start of its anchor along its side, the alignment with no
+    /// `layer_align_*`.
+    pub const fn layer_align_start(self) -> Self {
+        self.with_layer_align(LAYER_ALIGN_START)
+    }
+
+    /// Centers a top layer on its anchor along its side.
+    pub const fn layer_align_center(self) -> Self {
+        self.with_layer_align(LAYER_ALIGN_CENTER)
+    }
+
+    /// Lines up the end of a top layer with the end of its anchor along its side.
+    pub const fn layer_align_end(self) -> Self {
+        self.with_layer_align(LAYER_ALIGN_END)
+    }
+
+    /// Puts a top layer over the border box of its anchor from its start, as the backdrop of `Ui::modal` lies over the root.
+    /// It drops a `side_*`.
+    pub const fn layer_inside(mut self) -> Self {
+        let flags = self.element.layout_flags & !(LAYER_SIDE_MASK | LAYER_ALIGN_MASK);
+        self.element.layout_flags = flags | LAYER_ALIGN_INSIDE;
+        self
+    }
+
     /// Sets the width in pixels, padding and border included, and clears `w_permille`. A width of 0 lets the content set it.
     /// The element keeps this width also in a parent narrower than it, and the part past the parent is cut off. A width above 0
     /// takes the place of a `w_view_permille`.
@@ -2162,6 +2445,14 @@ impl<E: Copy> Style<E> {
         self
     }
 
+    /// Like `ellipsis`, and the Host shows the whole text in a tooltip over the element while `…` hides a part of it, as a list
+    /// shows a cut item (`A11Y_TIP_WHEN_CUT`). A text that fits shows nothing, and the guest runs no `render()` for it.
+    pub const fn tooltip_when_cut(mut self) -> Self {
+        self.element.font_size |= FONT_ELLIPSIS;
+        self.element.a11y_flags |= A11Y_TIP_WHEN_CUT;
+        self
+    }
+
     /// Sets the fill color, `0xRRGGBBAA` with straight alpha. An alpha of 0 draws no fill.
     pub const fn bg(mut self, rgba: u32) -> Self {
         self.element.bg_color = rgba;
@@ -2241,6 +2532,22 @@ impl<E: Copy> Style<E> {
     #[inline]
     pub fn when<R: From<Self>>(self, cond: bool, f: impl FnOnce(Self) -> R) -> R {
         if cond { f(self) } else { R::from(self) }
+    }
+
+    // A side drops `layer_inside`, which holds no side, so the last call wins
+    const fn with_layer_side(mut self, side: u32) -> Self {
+        let mut flags = self.element.layout_flags & !LAYER_SIDE_MASK;
+        if (flags & LAYER_ALIGN_MASK) == LAYER_ALIGN_INSIDE {
+            flags &= !LAYER_ALIGN_MASK;
+        }
+        self.element.layout_flags = flags | side;
+        self
+    }
+
+    const fn with_layer_align(mut self, align: u32) -> Self {
+        let flags = self.element.layout_flags & !LAYER_ALIGN_MASK;
+        self.element.layout_flags = flags | align;
+        self
     }
 }
 
@@ -3254,6 +3561,17 @@ pub const fn child_id(parent_id: u64, part_id: u64) -> u64 {
     replace_zero(hash_fnv1a_64(parent_id, &part_id.to_le_bytes()) & ID_PLAIN_MASK)
 }
 
+/// The id of the list of choices of `Ui::select` with the id `select_id`, which `EVENT_DISMISSED` names when the Host closes
+/// it.
+pub const fn select_list_id(select_id: u64) -> u64 {
+    child_id(select_id, SELECT_LIST)
+}
+
+/// The id of the choice `index` of `Ui::select` with the id `select_id`.
+pub const fn option_id(select_id: u64, index: u32) -> u64 {
+    child_id(select_list_id(select_id), index as u64 + 1)
+}
+
 /// `rgba` with its alpha byte replaced by `alpha`.
 pub const fn with_alpha(rgba: u32, alpha: u8) -> u32 {
     (rgba & 0xFFFF_FF00) | alpha as u32
@@ -3687,6 +4005,12 @@ const fn with_leaf_kind(flags: u32, kind: u32) -> u32 {
     (flags & !LEAF_KIND_MASK) | kind << LEAF_KIND_SHIFT
 }
 
+// The two placement bits that `PLACEMENT_TOP_LAYER` and `PLACEMENT_TOP_LAYER_HOVER` set together
+const fn is_top_layer(flags: u32) -> bool {
+    let bits = (PLACEMENT_OVERLAY | PLACEMENT_STICKY_X) << PLACEMENT_SHIFT;
+    (flags & bits) == bits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3699,6 +4023,10 @@ mod tests {
     impl ElementSink for NullSink {
         fn write_element(&mut self, _: UiElement) -> bool {
             true
+        }
+
+        fn read_element_link(&self, _: u32, _: u32) -> (u32, u32) {
+            (u32::MAX, 0)
         }
 
         fn write_text(&mut self, _: &mut UiElement, _: &str) -> bool {

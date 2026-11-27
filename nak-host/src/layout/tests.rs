@@ -5301,14 +5301,14 @@ fn a_picture_without_a_record_takes_the_host_sizing_bit_and_a_guest_one_fails_th
     );
     let hovered = UiElement {
         parent_idx: 0,
-        layout_flags: LAYOUT_SHOW_ON_HOVER,
+        layout_flags: LAYOUT_RESERVED_BITS,
         ..UiElement::default()
     };
     assert_eq!(
         arena.capture(&mut solver, &[build_column_root(), picture, hovered], 0),
         Err(LayoutError::UnsupportedLayoutFlags {
             index: 2,
-            flags: LAYOUT_SHOW_ON_HOVER,
+            flags: LAYOUT_RESERVED_BITS,
         })
     );
     arena
@@ -12183,14 +12183,14 @@ fn pass0_refuses_a_virtual_list_on_a_text_and_blames_the_element_after_a_list() 
     );
     let refused = UiElement {
         parent_idx: 0,
-        layout_flags: LAYOUT_SHOW_ON_HOVER,
+        layout_flags: LAYOUT_RESERVED_BITS,
         ..Default::default()
     };
     assert_eq!(
         arena.capture(&mut solver, &[root, list, refused], frame_bytes_used),
         Err(LayoutError::UnsupportedLayoutFlags {
             index: 2,
-            flags: LAYOUT_SHOW_ON_HOVER
+            flags: LAYOUT_RESERVED_BITS
         })
     );
 }

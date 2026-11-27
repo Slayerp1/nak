@@ -2,12 +2,11 @@
 #![no_main]
 
 use nak_sdk::{
-    Frame, Style, TextBuffer, Tone, Ui, Variant, child_id, icon, id, item_id, item_index, nak_main,
-    with_alpha,
+    Frame, Style, TextBuffer, Tone, Ui, Variant, icon, id, item_id, item_index, nak_main,
 };
 
 const MENU: u64 = id("menu");
-const MENU_BACKDROP: u64 = id("menu_backdrop");
+const MENU_LIST: u64 = id("menu_list");
 const FILTER: u64 = id("filter");
 const NOTES_COLUMN: u64 = id("notes_column");
 const CLEAR: u64 = id("clear");
@@ -26,12 +25,11 @@ const SIDEBAR_W: u16 = 220;
 const CONTENT_MIN_W: u16 = 680;
 const BAR_NAV_W: u16 = 560;
 const BAR_H: u16 = 56;
-const MENU_W: u16 = 240;
+
 const CARD_MIN_W: u16 = 220;
 const NOTES_MAX_W: u16 = 900;
 const FILTER_MIN_W: u16 = 320;
 const FILTER_BYTES: usize = 64;
-const BACKDROP_ALPHA: u8 = 0x99;
 
 #[rustfmt::skip]
 const NOTES: [Note; 6] = [
@@ -73,6 +71,9 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     app.renders += 1;
     // Sync filter before emitting so live filtering below sees the latest keystroke
     frame.sync_text(FILTER, &mut app.filter);
+    if frame.dismissed(MENU_LIST) {
+        app.menu_open = false;
+    }
     apply_click(app, frame.clicked_id());
 
     // === Step 2. Query viewport ranges and emit the UI tree ===
@@ -95,16 +96,12 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
             }
             write_notes(ui, app);
         });
-        if app.menu_open {
-            write_menu(ui, app);
-        }
     });
 }
 
 fn apply_click(app: &mut App, clicked_id: u64) {
     match clicked_id {
         MENU => app.menu_open = !app.menu_open,
-        MENU_BACKDROP => app.menu_open = false,
         CLEAR => app.filter.clear(),
         EVERY_PX => app.every_px = !app.every_px,
         _ => {
@@ -143,6 +140,9 @@ fn write_bar(ui: &mut Ui, app: &App, has_sidebar: bool, has_inline_nav: bool) {
             ui.badge((count, noun), Tone::Neutral);
         } else if !has_inline_nav {
             ui.icon_button(MENU, icon::MENU, Variant::Ghost);
+            if app.menu_open {
+                write_menu(ui, app);
+            }
         }
     });
 }
@@ -270,26 +270,8 @@ fn write_card(ui: &mut Ui, note: &Note) {
 }
 
 fn write_menu(ui: &mut Ui, app: &App) {
-    let theme = ui.theme;
-    let backdrop = Style::new()
-        .overlay()
-        .expand_w()
-        .expand_h()
-        .no_select()
-        .bg(with_alpha(theme.bg, BACKDROP_ALPHA))
-        .id(MENU_BACKDROP);
-    let panel = ui
-        .style_panel()
-        .overlay()
-        .anchor_right()
-        .w(MENU_W)
-        .pad(12)
-        .gap(8)
-        .id(child_id(MENU_BACKDROP, 1));
-    ui.container(backdrop, |ui| {
-        ui.container(panel.offset(-12, i32::from(BAR_H)), |ui| {
-            write_sections(ui, app, Style::new().gap(4));
-        });
+    ui.dropdown(MENU_LIST, |ui| {
+        write_sections(ui, app, Style::new().gap(4));
     });
 }
 

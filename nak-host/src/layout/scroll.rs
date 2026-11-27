@@ -4,10 +4,10 @@
 
 use super::{
     Anchor, CapturedFrame, ClipRect, FontMetrics, IdRefusal, LayoutError, LayoutSolver, MAX_PX,
-    PointerTarget, STICKY_BITS, ScrollContainer, StickyNode, VirtualList, WrapLine,
-    align_wrap_line, build_box_primitive, clamp_to_px, container_mode, is_baseline_row,
-    is_fit_content_box, is_overlay, is_pixels, measure_unwrapped_text, read_border_sides,
-    read_size_bounds,
+    PointerTarget, ScrollContainer, StickyNode, TopLayer, VirtualList, WrapLine, align_wrap_line,
+    build_box_primitive, clamp_to_px, container_mode, is_baseline_row, is_fit_content_box,
+    is_hover_layer, is_overlay, is_pixels, is_sticky, is_top_layer, measure_unwrapped_text,
+    read_border_sides, read_size_bounds,
 };
 use crate::scale::{to_device_px, to_device_size};
 
@@ -23,6 +23,9 @@ use nak_abi::{
     LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, MAIN_ALIGN_MASK, PRIM_KIND_BOX, UiElement,
     count_ext_words_before,
 };
+
+/// The `parent` that makes `close_scroll_containers` close every open container, the root included.
+pub(super) const CLOSES_ALL: u32 = u32::MAX;
 
 impl LayoutSolver {
     /// The scroll containers of the frame, with the content and the offsets of the last solve.
@@ -249,10 +252,17 @@ impl CapturedFrame {
     }
 
     // @PERF Stays cold and out of line, so `write_element` keeps the body `Ui::emit` takes inline
-    // @INVARIANT The root is placed as the root, so its sticky bits need no record
+    // @INVARIANT The root is placed as the root, so its sticky bits need no record, and a top layer sets a sticky bit with
+    // the bit of an overlay, so it takes the record of a top layer
     #[cold]
     #[inline(never)]
-    pub(super) fn record_marked_element(&mut self, id: u64, flags: u32) {
+    pub(super) fn record_marked_element(&mut self, element: &UiElement) {
+        let UiElement {
+            id,
+            layout_flags: flags,
+            parent_idx,
+            ..
+        } = *element;
         let index = self.elements.len() as u32;
         if (flags & SCROLL_BITS) != 0 {
             self.scroll_containers.push(ScrollContainer {
@@ -264,7 +274,14 @@ impl CapturedFrame {
             self.scroll_anchors.push(Anchor::default());
             self.has_fit_content |= is_fit_content_box(flags);
         }
-        if (flags & STICKY_BITS) != 0 && index != 0 {
+        if is_top_layer(flags) && index != 0 {
+            let is_hover = is_hover_layer(flags);
+            self.top_layers
+                .push(TopLayer::new(index as usize, parent_idx, is_hover));
+            if is_hover {
+                self.insert_hover_anchor(parent_idx);
+            }
+        } else if is_sticky(flags) && index != 0 {
             self.stickies.push(StickyNode {
                 index,
                 ..StickyNode::default()
@@ -558,6 +575,12 @@ impl LayoutSolver {
         let elem = self.frame.elements()[index];
         let parent = elem.parent_idx as usize;
         let is_pane = (elem.layout_flags & LAYOUT_SCROLL_Y) != 0 && elem.height == 0;
+        if is_top_layer(elem.layout_flags) {
+            // A top layer that expands takes the height of the border box of its anchor
+            let anchor_h = i64::from(self.scratch[parent].h);
+            let h = if is_pane { anchor_h } else { h.max(anchor_h) };
+            return read_size_bounds(&self.frame.ext_words, &elem).cut_height(h);
+        }
         let h = if is_pane {
             i64::from(self.scratch[parent].inner_h)
         } else {
@@ -595,7 +618,12 @@ impl LayoutSolver {
     pub(super) fn take_scroll_offsets(&mut self, scrolls: &ScrollStates) {
         for at in 0..self.frame.scroll_containers.len() {
             let record = self.frame.scroll_containers[at];
-            let max = self.calculate_max_scroll(&record);
+            // A top layer takes the size of its box in its place, which clamps its scroll then
+            let max = if is_top_layer(self.frame.elements()[record.index as usize].layout_flags) {
+                [MAX_PX; 2]
+            } else {
+                self.calculate_max_scroll(&record)
+            };
             let mut offset = scrolls.find_offset(record.id);
             let bar = Scrollbar {
                 id: record.id,
@@ -634,8 +662,8 @@ impl LayoutSolver {
         index as u32
     }
 
-    // Writes the closing primitives of every open container whose subtree ends before an element under `parent`, and returns
-    // the index of the container left open, or 0
+    // Writes the closing primitives of every open container whose subtree ends before an element under `parent`, every open
+    // container with `CLOSES_ALL`, which a top layer passes, and returns the index of the container left open, or 0
     #[cold]
     #[inline(never)]
     pub(super) fn close_scroll_containers(
@@ -648,7 +676,7 @@ impl LayoutSolver {
         dropped: &mut usize,
     ) -> u32 {
         while let Some(&open) = self.open_scrolls.last()
-            && parent < open.index
+            && (parent == CLOSES_ALL || parent < open.index)
         {
             self.open_scrolls.pop();
             self.write_scroll_closing(open, view_rect, scrolls, out_primitives, written, dropped);
@@ -680,7 +708,7 @@ impl LayoutSolver {
             }
         };
         if open.border_width > 0 && (open.border_color & 0xFF) != 0 {
-            let parent_clip = if index == 0 {
+            let parent_clip = if index == 0 || is_top_layer(elem.layout_flags) {
                 view_rect
             } else {
                 self.calculate_content_clip(elem.parent_idx as usize)
@@ -829,7 +857,8 @@ impl LayoutSolver {
                     });
                 }
             }
-            if at == 0 {
+            // A top layer that takes the press hides the bars of the page under it, and a tooltip lets the press through
+            if at == 0 || (is_top_layer(elem.layout_flags) && !is_hover_layer(elem.layout_flags)) {
                 return outermost;
             }
             at = elem.parent_idx as usize;

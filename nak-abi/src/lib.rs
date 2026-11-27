@@ -160,8 +160,6 @@ pub const FRAME_INPUT_HIDDEN: u32 = 1 << 3;
 pub const FRAME_INPUT_SHOWN: u32 = 1 << 4;
 /// Reserved for the frame after the route of the View changed.
 pub const FRAME_INPUT_ROUTE_CHANGED: u32 = 1 << 5;
-/// Reserved for a dismissed top layer.
-pub const FRAME_INPUT_DISMISSED: u32 = 1 << 6;
 /// Reserved for the last frame before the View closes.
 pub const FRAME_INPUT_CLOSING: u32 = 1 << 7;
 
@@ -201,6 +199,9 @@ pub const EVENT_ENVIRONMENT: u16 = 6;
 pub const EVENT_GAMEPAD: u16 = 7;
 /// Reserved for files dropped on the View.
 pub const EVENT_DROP: u16 = 8;
+/// The `InputEvent::kind` of a top layer the Host closed, on a press outside it or on Esc, read with
+/// `InputEvent::dismissed`. The events of the layers a press closes come first in the input region, the innermost first.
+pub const EVENT_DISMISSED: u16 = 9;
 
 /// The `PointerEvent::pointer_kind` values.
 pub const POINTER_KIND_MOUSE: u8 = 0;
@@ -969,6 +970,12 @@ impl InputEvent {
     pub fn environment(&self) -> Option<EnvironmentEvent> {
         (self.kind == EVENT_ENVIRONMENT).then(|| bytemuck::cast(self.payload))
     }
+
+    /// The top layer of an `EVENT_DISMISSED`.
+    #[inline]
+    pub fn dismissed(&self) -> Option<DismissedEvent> {
+        (self.kind == EVENT_DISMISSED).then(|| bytemuck::cast(self.payload))
+    }
 }
 
 /// The payload of `EVENT_KEY_DOWN` and `EVENT_KEY_UP`.
@@ -1054,6 +1061,23 @@ pub struct EnvironmentEvent {
     pub host_abi_version   : u16,
     pub reserved0          : u16,
     pub reserved           : [u32; 3],
+}
+
+/// The payload of `EVENT_DISMISSED`, the id of the top layer the Host closed in two halves.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct DismissedEvent {
+    pub id_low: u32,
+    pub id_high: u32,
+    pub reserved: [u32; 5],
+}
+
+impl DismissedEvent {
+    /// The id of the top layer.
+    #[inline]
+    pub const fn id(&self) -> u64 {
+        self.id_low as u64 | (self.id_high as u64) << 32
+    }
 }
 
 /// Flat 64-byte UI node emitted by `.nak` guests into the Ephemeral Frame Arena from `FRAME_ELEMENTS_OFFSET`, after the
@@ -1300,7 +1324,7 @@ const _: () = {
     assert!(size_of::<InputEvent>() == 32 && align_of::<InputEvent>() == 4);
     assert!(size_of::<KeyEvent>() == 28 && size_of::<TextCommittedEvent>() == 28);
     assert!(size_of::<PointerEvent>() == 28 && size_of::<WheelEvent>() == 28);
-    assert!(size_of::<EnvironmentEvent>() == 28);
+    assert!(size_of::<EnvironmentEvent>() == 28 && size_of::<DismissedEvent>() == 28);
     assert!(
         offset_of!(PointerEvent, pointer_id) + 4 == 20
             && offset_of!(PointerEvent, action) + 4 == 28
@@ -1336,7 +1360,7 @@ const _: () = {
         ANCHOR_INLINE_END | ANCHOR_BLOCK_END | ANCHOR_CENTER_INLINE | ANCHOR_CENTER_BLOCK,
         WATCH_MASK,
         LEAF_KIND_MASK,
-        LAYOUT_TEXT_WRAP | LAYOUT_NO_SELECT | LAYOUT_SHOW_ON_HOVER,
+        LAYOUT_TEXT_WRAP | LAYOUT_NO_SELECT | LAYOUT_RESERVED_BITS,
         LAYOUT_HIDE_SCROLLBAR,
         LAYOUT_HOST_VIRTUAL,
         LAYOUT_HOST_SIZED,

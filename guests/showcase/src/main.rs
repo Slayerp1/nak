@@ -2,9 +2,9 @@
 #![no_main]
 
 use nak_sdk::{
-    ButtonState, Cursor, DISABLED_ID, Frame, Paint, Style, TextBuffer, Tone, Ui, Variant,
-    VirtualList, VirtualRows, child_id, hex, icon, id, item_id, item_index, nak_main, oklch, rgb,
-    to_pixel, with_alpha,
+    ButtonState, Cursor, DISABLED_ID, Frame, POINTER_ACTION_DOWN, POINTER_BUTTON_SECONDARY, Paint,
+    SUBPX_PER_UNIT, Style, TextBuffer, Tone, Ui, Variant, VirtualList, VirtualRows, hex, icon, id,
+    item_id, item_index, nak_main, oklch, option_id, rgb, select_list_id, to_pixel,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -112,7 +112,19 @@ const OPEN_MODAL: u64 = id("open_modal");
 const CLOSE_MODAL: u64 = id("close_modal");
 const MODAL_BACKDROP: u64 = id("modal_backdrop");
 const MENU: u64 = id("menu");
-const MENU_BACKDROP: u64 = id("menu_backdrop");
+const MENU_LIST: u64 = id("menu_list");
+const VIEW_SELECT: u64 = id("view_select");
+const VIEW_LABELS: [&str; 3] = ["Cards", "List", "A very long name for a table"];
+const ACTIONS: u64 = id("actions");
+const ACTIONS_MENU: u64 = id("actions_menu");
+const CONTEXT_AREA: u64 = id("context_area");
+const CONTEXT_MENU: u64 = id("context_menu");
+const ACTION_ID_NAME: &str = "action";
+const ACTION_LABELS: [&str; 3] = ["Copy", "Rename", "Delete"];
+const HELP: u64 = id("help");
+const POPUPS_CARD_WIDTH: u16 = 320;
+const CONTEXT_AREA_HEIGHT: u16 = 72;
+const LAST_ACTION_TEXT_WIDTH: u16 = 120;
 const FIELD_ID_NAME: &str = "field";
 const FOCUS_FIELD: u64 = id("focus_field");
 const SENT: u64 = id("sent");
@@ -127,9 +139,7 @@ const NOTES_HEIGHT: u16 = 96;
 const MODAL_WIDTH: u16 = 360;
 const BAR_ONE_ROW_W: u16 = 1000;
 const BAR_TWO_ROWS_W: u16 = 560;
-const MENU_WIDTH: u16 = 240;
-const MENU_TOP: i32 = 64;
-const MENU_BACKDROP_ALPHA: u8 = 0x99;
+
 const PERMILLE_STEP: u32 = 100;
 const PERMILLE_MAX: u32 = 1000;
 const ANIMATION_STEP_US: u64 = 2_000;
@@ -336,6 +346,11 @@ struct App {
     last_animation_tick : u32,
     modal_open          : bool,
     menu_open           : bool,
+    view_choice         : u32,
+    view_select_open    : bool,
+    actions_open        : bool,
+    context_point       : Option<[i32; 2]>,
+    last_action         : Option<u32>,
     sent                : TextBuffer<FIELD_BYTES>,
     fields              : [TextBuffer<FIELD_BYTES>; FIELD_COUNT],
     password            : TextBuffer<FIELD_BYTES>,
@@ -373,7 +388,9 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
 
     // === Step 1. Read frame input and update app state ===
     let tick = (frame.timestamp_us() / ANIMATION_STEP_US) as u32;
+    apply_dismissals(frame, app);
     apply_click(app, frame.clicked_id(), tick);
+    open_context_menu(frame, app);
     frame.update_slider(SLIDER, &mut app.slider_permille, &mut app.dragged_slider);
     if let Some(index) = item_index(frame.submitted_id(), FIELD_ID_NAME)
         && let Some(field) = app.fields.get_mut(index as usize)
@@ -400,7 +417,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     ui.container(root, |ui| {
         let page = Style::new().expand_w().pad(16).gap(12);
         ui.container(page, |ui| {
-            write_bar(ui, section, is_one_row, is_two_rows);
+            write_bar(ui, section, is_one_row, is_two_rows, app.menu_open);
             if is_shown(section, CONTROLS) {
                 write_section(ui, CONTROLS, |ui| {
                     write_controls(ui, app);
@@ -446,13 +463,55 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
                 });
             }
         });
-        if app.menu_open {
-            write_menu(ui, section);
+        if let Some([x, y]) = app.context_point {
+            ui.context_menu(CONTEXT_MENU, x, y, write_action_items);
         }
         if app.modal_open {
             write_modal(ui);
         }
     });
+}
+
+fn apply_dismissals(frame: &Frame, app: &mut App) {
+    if frame.dismissed(MENU_LIST) {
+        app.menu_open = false;
+    }
+    if frame.dismissed(MODAL_BACKDROP) {
+        app.modal_open = false;
+    }
+    if frame.dismissed(select_list_id(VIEW_SELECT)) {
+        app.view_select_open = false;
+    }
+    if frame.dismissed(ACTIONS_MENU) {
+        app.actions_open = false;
+    }
+    if frame.dismissed(CONTEXT_MENU) {
+        app.context_point = None;
+    }
+}
+
+// A right press inside the area opens the context menu at the pointer, which the page lays out from the top left of the View.
+// A layer still open after the dismissals holds the press, so the area under that layer opens no menu
+fn open_context_menu(frame: &Frame, app: &mut App) {
+    let is_layer_open = app.menu_open
+        || app.modal_open
+        || app.view_select_open
+        || app.actions_open
+        || app.context_point.is_some();
+    let Some(area) = frame.find_watch(CONTEXT_AREA).filter(|_| !is_layer_open) else {
+        return;
+    };
+    for pointer in frame.events().iter().filter_map(|event| event.pointer()) {
+        let point = [pointer.x_subpx, pointer.y_subpx].map(|subpx| subpx / SUBPX_PER_UNIT);
+        let is_inside = (area.x..area.x + area.w as i32).contains(&point[0])
+            && (area.y..area.y + area.h as i32).contains(&point[1]);
+        if pointer.action == POINTER_ACTION_DOWN
+            && pointer.button == POINTER_BUTTON_SECONDARY.trailing_zeros() as u8 + 1
+            && is_inside
+        {
+            app.context_point = Some(point);
+        }
+    }
 }
 
 fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
@@ -482,7 +541,8 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
         }
         CLOSE_MODAL | MODAL_BACKDROP => app.modal_open = false,
         MENU => app.menu_open = !app.menu_open,
-        MENU_BACKDROP => app.menu_open = false,
+        VIEW_SELECT => app.view_select_open = !app.view_select_open,
+        ACTIONS => app.actions_open = !app.actions_open,
         NEW_MESSAGE => app.chat_messages += 1,
         LOAD_OLDER => app.older_messages += OLDER_MESSAGES_STEP,
         PHOTO_PREVIOUS => app.photo = (app.photo + PHOTO_COUNT - 1) % PHOTO_COUNT,
@@ -514,6 +574,19 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
             {
                 app.size = size;
             }
+            if let Some(choice) = (0..VIEW_LABELS.len() as u32)
+                .find(|&index| clicked_id == option_id(VIEW_SELECT, index))
+            {
+                app.view_choice = choice;
+                app.view_select_open = false;
+            }
+            if let Some(action) = item_index(clicked_id, ACTION_ID_NAME)
+                && action < ACTION_LABELS.len() as u32
+            {
+                app.last_action = Some(action);
+                app.actions_open = false;
+                app.context_point = None;
+            }
         }
     }
 }
@@ -533,7 +606,7 @@ fn write_section(ui: &mut Ui, section: u32, content: impl FnOnce(&mut Ui)) {
     ui.container(body, content);
 }
 
-fn write_bar(ui: &mut Ui, section: u32, is_one_row: bool, is_two_rows: bool) {
+fn write_bar(ui: &mut Ui, section: u32, is_one_row: bool, is_two_rows: bool, menu_open: bool) {
     let bar = Style::new().expand_w().gap(8);
     ui.container(bar.sticky_y().bg(ui.theme.bg).id(BAR), |ui| {
         ui.row(Style::new().center_cross().expand_w().gap(8), |ui| {
@@ -547,6 +620,9 @@ fn write_bar(ui: &mut Ui, section: u32, is_one_row: bool, is_two_rows: bool) {
                 ui.button(OPEN_MODAL, "Open Modal", Variant::Primary);
             } else {
                 ui.icon_button(MENU, icon::MENU, Variant::Ghost);
+                if menu_open {
+                    write_menu(ui, section);
+                }
             }
         });
         if is_two_rows {
@@ -565,20 +641,9 @@ fn write_sections(ui: &mut Ui, section: u32, group: Style) {
 }
 
 fn write_menu(ui: &mut Ui, section: u32) {
-    let backdrop = Style::new()
-        .overlay()
-        .expand_w()
-        .expand_h()
-        .no_select()
-        .bg(with_alpha(ui.theme.bg, MENU_BACKDROP_ALPHA))
-        .id(MENU_BACKDROP);
-    let panel = ui.style_panel().overlay().anchor_right().w(MENU_WIDTH);
-    let panel = panel.pad(12).gap(8).id(child_id(MENU_BACKDROP, 1));
-    ui.container(backdrop, |ui| {
-        ui.container(panel.offset(-16, MENU_TOP), |ui| {
-            write_sections(ui, section, Style::new().gap(4));
-            ui.button(OPEN_MODAL, "Open Modal", Variant::Primary);
-        });
+    ui.dropdown(MENU_LIST, |ui| {
+        write_sections(ui, section, Style::new().gap(4));
+        ui.button(OPEN_MODAL, "Open Modal", Variant::Primary);
     });
 }
 
@@ -647,7 +712,43 @@ fn write_widget_cards(ui: &mut Ui, app: &App) {
         });
         ui.container(card, write_swatches);
         ui.container(card.w(TEXT_CARD_WIDTH), write_cut_texts);
+        ui.container(card.w(POPUPS_CARD_WIDTH), |ui| write_popups(ui, app));
     });
+}
+
+fn write_popups(ui: &mut Ui, app: &App) {
+    ui.row(Style::new().center_cross().gap(8), |ui| {
+        let choice = app.view_choice as usize;
+        ui.select(VIEW_SELECT, &VIEW_LABELS, choice, app.view_select_open);
+        ui.tooltip("The layout of the list");
+        ui.button(ACTIONS, "Actions", Variant::Secondary);
+        if app.actions_open {
+            ui.dropdown(ACTIONS_MENU, write_action_items);
+        }
+        ui.icon_button(HELP, icon::WARNING, Variant::Ghost);
+        ui.tooltip("A tooltip shows a while after the pointer comes, with no frame of the guest");
+    });
+    let area = ui
+        .style_panel()
+        .center_main()
+        .center_cross()
+        .expand_w()
+        .h(CONTEXT_AREA_HEIGHT)
+        .watch_size_and_visibility()
+        .id(CONTEXT_AREA);
+    ui.container(area, |ui| {
+        ui.text(ui.style_text_muted(), "Right-click here");
+    });
+    let last = app
+        .last_action
+        .map_or("No action yet", |action| ACTION_LABELS[action as usize]);
+    ui.text(ui.style_text_muted().w(LAST_ACTION_TEXT_WIDTH), last);
+}
+
+fn write_action_items(ui: &mut Ui) {
+    for (index, label) in ACTION_LABELS.iter().enumerate() {
+        ui.menu_item(item_id(ACTION_ID_NAME, index as u32), *label);
+    }
 }
 
 fn write_button_states(ui: &mut Ui, app: &App) {
@@ -699,7 +800,7 @@ fn write_disclosure(ui: &mut Ui, app: &App) {
 
 fn write_cut_texts(ui: &mut Ui) {
     ui.row(Style::new().center_cross().expand_w().gap(8), |ui| {
-        let title = Style::new().bold().ellipsis();
+        let title = Style::new().bold().tooltip_when_cut();
         ui.text(title, "A title longer than its card");
         ui.badge("New", Tone::Info);
     });
@@ -1361,6 +1462,11 @@ nak_main!(
         last_animation_tick: 0,
         modal_open: false,
         menu_open: false,
+        view_choice: 0,
+        view_select_open: false,
+        actions_open: false,
+        context_point: None,
+        last_action: None,
         sent: TextBuffer::new(),
         fields: [const { TextBuffer::new() }; FIELD_COUNT],
         password: TextBuffer::new(),

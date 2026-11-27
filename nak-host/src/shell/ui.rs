@@ -2,13 +2,16 @@
 
 use std::borrow::Cow;
 
+use super::shortcuts::{ShellAction, find_shortcut_label};
 use super::tab::{MAX_VIEWS, Tab};
 use super::{BAR_HEIGHT, BODY_PADDING, is_bar_always_shown};
 use crate::glyphs::TextMetrics;
 use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
-use crate::scale::{to_device_font_size, to_device_px, to_logical_offset, to_logical_size};
+use crate::scale::{
+    to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size,
+};
 use crate::view::{BarReveal, Guest, View};
-use nak_abi::{DISABLED_ID, icon};
+use nak_abi::{DISABLED_ID, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, icon};
 use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ICON_FONT_SIZE, Style, TAB_MIN_WIDTH, Theme,
     Tone, Ui, Variant, icon_text, id, item_id,
@@ -50,16 +53,15 @@ const TAB_MAX_WIDTH: u32 = 220;
 const BANNER_GAP: u16 = 8;
 const DIVIDER_BAND_PX: u16 = 8;
 const DIVIDER_LINE_PX: u16 = 2;
-const MENU_WIDTH: u16 = 144;
-const MENU_PADDING: u16 = 4;
-const MENU_GAP: u16 = 2;
 const MENU_FONT_PX: u16 = 14;
 const MENU_ICON_GAP: u16 = 10;
-const MENU_ITEM_PADDING_X: u16 = 8;
 const WARNING_DOT_PX: u16 = 8;
 const BAR_DOT_INSET: u16 = 4;
 const AUTOSCROLL_RING_PX: u16 = 22;
 const AUTOSCROLL_DOT_PX: u16 = 4;
+const CUT_TIP_PADDING_X: u16 = 6;
+const CUT_TIP_PADDING_Y: u16 = 4;
+const CUT_TIP_RADIUS: u16 = 6;
 const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
 const TAB_TITLE_SEPARATOR: &str = " | ";
 const BAR_STYLE: Style = Style::new()
@@ -70,6 +72,30 @@ const BAR_STYLE: Style = Style::new()
     .pad_xy(BAR_PADDING_X, BAR_PADDING_Y)
     .gap(BAR_GAP);
 
+/// The whole text of a cut text of a View, the box inside its padding in device pixels cut to the View, its font in
+/// device pixels and whether it wraps, which the shell writes in place over it.
+pub(super) struct CutTip {
+    pub(super) inner: ClipRect,
+    pub(super) font_size: u16,
+    pub(super) wraps: bool,
+    pub(super) text: String,
+}
+
+/// The tooltips of the bars of a shell frame, the anchor of each and the id of the one the shell shows. The shell builds its
+/// frame for every frame of the window, so it writes the tooltip it shows alone and names the anchors to the solver.
+pub(super) struct BarTips {
+    pub(super) shown_id: Option<u64>,
+    pub(super) anchors: Vec<BarTip>,
+}
+
+/// The anchor of a tooltip of a bar, its index in the frame and the id that names the tooltip, the id of the button also
+/// while the button is disabled.
+#[derive(Copy, Clone)]
+pub(super) struct BarTip {
+    pub(super) index: u32,
+    pub(super) id: u64,
+}
+
 pub(super) fn write_window_bar(
     ui: &mut Ui<&mut LayoutSolver>,
     metrics: &mut TextMetrics,
@@ -78,6 +104,8 @@ pub(super) fn write_window_bar(
     window_w: u32,
     has_capture: bool,
     has_settings_warning: bool,
+    menu_visible: bool,
+    tips: &mut BarTips,
     scale_permille: u16,
 ) {
     let capture_hint_w = has_capture.then(|| {
@@ -91,7 +119,12 @@ pub(super) fn write_window_bar(
     let bar = BAR_STYLE.bg(theme.bg).id(BAR);
     ui.container(bar, |ui| {
         ui.container(Style::new(), |ui| {
+            let anchor = ui.element_count();
             ui.icon_button(MENU, icon::MENU, Variant::Ghost);
+            write_tip(ui, tips, anchor, MENU, || "Menu".into());
+            if menu_visible {
+                write_menu(ui, has_settings_warning);
+            }
             if has_settings_warning {
                 write_warning_dot(ui, Style::new().overlay().anchor_right().pad(BAR_DOT_INSET));
             }
@@ -107,22 +140,30 @@ pub(super) fn write_window_bar(
                 let is_active = index == active;
                 let dot_color = pick_trust_color(tab, theme);
                 let title = format_tab_title(tab);
+                let tab_id = item_id(TAB_ID_NAME, tab.serial);
+                let anchor = ui.element_count();
                 ui.tab(
-                    item_id(TAB_ID_NAME, tab.serial),
+                    tab_id,
                     item_id(TAB_CLOSE_ID_NAME, tab.serial),
                     &title,
                     width,
                     is_active,
                     dot_color,
                 );
+                write_tip(ui, tips, anchor, tab_id, || format_tab_tip(tab));
             }
         });
+        let anchor = ui.element_count();
         ui.icon_button(NEW_TAB, icon::PLUS, Variant::Ghost);
+        write_tip(ui, tips, anchor, NEW_TAB, || {
+            format_action_tip("New tab", ShellAction::NewTab)
+        });
         ui.spacer();
         if has_capture {
             ui.badge(CAPTURE_HINT, Tone::Info);
         }
         let view_count = tabs[active].views.len();
+        let anchor = ui.element_count();
         ui.icon_button(
             if view_count < MAX_VIEWS {
                 NEW_VIEW
@@ -132,13 +173,24 @@ pub(super) fn write_window_bar(
             icon::NEW_VIEW,
             Variant::Ghost,
         );
+        write_tip(ui, tips, anchor, NEW_VIEW, || {
+            format_action_tip("New view", ShellAction::NewView)
+        });
         let has_layouts = (2..MAX_VIEWS).contains(&view_count);
+        let anchor = ui.element_count();
         ui.icon_button(
             if has_layouts { SPLIT } else { DISABLED_ID },
             icon::SPLIT,
             Variant::Ghost,
         );
+        write_tip(ui, tips, anchor, SPLIT, || {
+            format_action_tip("Next split", ShellAction::Split)
+        });
+        let anchor = ui.element_count();
         ui.icon_button(DEVTOOLS, icon::DEVTOOLS, Variant::Ghost);
+        write_tip(ui, tips, anchor, DEVTOOLS, || {
+            format_action_tip("DevTools", ShellAction::DevTools)
+        });
     });
 }
 
@@ -149,6 +201,7 @@ pub(super) fn write_cells(
     edited: Option<&str>,
     revealed_view: Option<usize>,
     always_shows_address_bar: bool,
+    tips: &mut BarTips,
 ) {
     ui.element(Style::new().expand_w().expand_h());
     for (index, &rect) in rects.iter().enumerate().take(tab.views.len()) {
@@ -162,6 +215,7 @@ pub(super) fn write_cells(
             edited,
             is_revealed,
             always_shows_address_bar,
+            tips,
         );
     }
 }
@@ -219,30 +273,47 @@ pub(super) fn write_active_border(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect
     write_box_at(ui, rect, border);
 }
 
-pub(super) fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool) {
+// Writes the whole text of `tip` in place over its cut text, a panel in the top layer whose text starts where the cut text
+// starts, and returns the index of its anchor, which the shell solver shows the tooltip of
+pub(super) fn write_cut_tip(
+    ui: &mut Ui<&mut LayoutSolver>,
+    tip: &CutTip,
+    scale_permille: u16,
+) -> u32 {
+    let theme = ui.theme;
+    let [pad_x, pad_y] =
+        [CUT_TIP_PADDING_X, CUT_TIP_PADDING_Y].map(|px| to_device(px, scale_permille));
+    let anchor = ClipRect::from_viewport(
+        tip.inner.min_x - i32::from(pad_x),
+        tip.inner.min_y - i32::from(pad_y),
+        tip.inner.get_width().saturating_add(2 * pad_x).into(),
+        tip.inner.get_height().saturating_add(2 * pad_y).into(),
+    );
+    let index = ui.element_count();
     let place = Style::new()
         .overlay()
-        .row()
-        .offset(BAR_PADDING_X.into(), BAR_HEIGHT.into());
-    ui.container(place, |ui| {
-        let panel = ui
-            .style_panel()
-            .w(MENU_WIDTH)
-            .pad(MENU_PADDING)
-            .gap(MENU_GAP)
-            .id(MENU_PANEL);
-        ui.container(panel, |ui| {
-            write_menu_item(
-                ui,
-                OPEN_SETTINGS,
-                icon::SETTINGS,
-                "Settings",
-                has_settings_warning,
-            );
-            write_menu_item(ui, OPEN_LICENSES, icon::LICENSES, "Licenses", false);
-            write_menu_item(ui, MENU_DEVTOOLS, icon::DEVTOOLS, "DevTools", false);
-        });
+        .offset(anchor.min_x, anchor.min_y)
+        .w(anchor.get_width())
+        .h(anchor.get_height());
+    ui.device_px_container(place, |ui| {
+        let border = to_device_size(1, scale_permille).min(u8::MAX.into()) as u8;
+        let panel = Style::new()
+            .hover_layer()
+            .layer_inside()
+            .no_select()
+            .pad_xy(pad_x, pad_y)
+            .radius(to_device(CUT_TIP_RADIUS, scale_permille))
+            .font_size(tip.font_size & FONT_PX_MASK)
+            .when((tip.font_size & FONT_BOLD) != 0, Style::bold)
+            .when((tip.font_size & FONT_ITALIC) != 0, Style::italic)
+            .when((tip.font_size & FONT_MONO) != 0, Style::mono)
+            .bg(theme.surface)
+            .border(theme.border, border)
+            .text_color(theme.text)
+            .when(tip.wraps, |panel| panel.wrap().expand_w());
+        ui.device_px_text(panel, &tip.text);
     });
+    index
 }
 
 pub(super) fn write_autoscroll_ring(
@@ -339,6 +410,42 @@ fn format_tab_title(tab: &Tab) -> Cow<'_, str> {
     ))
 }
 
+// The title of each View of the tab on its line, a remote View with the state of its key
+fn format_tab_tip(tab: &Tab) -> String {
+    let lines: Vec<String> = (tab.views.iter())
+        .map(|view| {
+            let title = view.get_title();
+            match view.get_guest().and_then(Guest::format_key_status) {
+                Some(status) => format!("{title} ({status})"),
+                None => title.into_owned(),
+            }
+        })
+        .collect();
+    lines.join("\n")
+}
+
+// Keeps the element `anchor` as the anchor of the tooltip `id`, and writes the tooltip with the text of `text` on the last
+// element at the level while the shell shows it
+fn write_tip(
+    ui: &mut Ui<&mut LayoutSolver>,
+    tips: &mut BarTips,
+    anchor: u32,
+    id: u64,
+    text: impl FnOnce() -> String,
+) {
+    tips.anchors.push(BarTip { index: anchor, id });
+    if tips.shown_id == Some(id) {
+        ui.tooltip(&text());
+    }
+}
+
+fn format_action_tip(action: &str, shortcut: ShellAction) -> String {
+    match find_shortcut_label(shortcut) {
+        Some(keys) => format!("{action} ({keys})"),
+        None => action.to_owned(),
+    }
+}
+
 fn pick_trust_color(tab: &Tab, theme: &Theme) -> Option<u32> {
     let all_verified = tab
         .views
@@ -362,6 +469,7 @@ fn write_cell(
     edited: Option<&str>,
     is_revealed: bool,
     always_shows_address_bar: bool,
+    tips: &mut BarTips,
 ) {
     let view = &tab.views[index];
     let banner = view.get_banner();
@@ -382,7 +490,7 @@ fn write_cell(
         .h(rect.get_height());
     ui.device_px_container(cell, |ui| {
         if shows_bar {
-            write_view_bar(ui, index, view, edited, tab.views.len() > 1);
+            write_view_bar(ui, index, view, edited, tab.views.len() > 1, tips);
         }
         if !has_banners {
             return;
@@ -414,16 +522,18 @@ fn write_view_bar(
     view: &View,
     edited: Option<&str>,
     is_closable: bool,
+    tips: &mut BarTips,
 ) {
     let theme = ui.theme;
     let bar = BAR_STYLE.bg(theme.bg).id(VIEW_BAR);
     let address = view.get_address();
     ui.container(bar, |ui| {
-        ui.icon_button(
-            item_id(BAR_RELOAD_ID_NAME, index as u32),
-            icon::RELOAD,
-            Variant::Ghost,
-        );
+        let reload = item_id(BAR_RELOAD_ID_NAME, index as u32);
+        let anchor = ui.element_count();
+        ui.icon_button(reload, icon::RELOAD, Variant::Ghost);
+        write_tip(ui, tips, anchor, reload, || {
+            format_action_tip("Reload", ShellAction::Reload)
+        });
         let field = ui.style_text_field(item_id(ADDRESS_ID_NAME, index as u32));
         let field = if edited.is_some() {
             field.border(theme.primary, 1)
@@ -438,15 +548,32 @@ fn write_view_bar(
         }
         if let Some(zoom_pct) = view.zoom_pct() {
             let reset = item_id(ZOOM_RESET_ID_NAME, index as u32);
+            let anchor = ui.element_count();
             ui.button(reset, format_args!("{zoom_pct}%"), Variant::Ghost);
+            write_tip(ui, tips, anchor, reset, || "Reset the zoom".into());
         }
         if is_closable {
-            ui.icon_button(
-                item_id(VIEW_CLOSE_ID_NAME, index as u32),
-                icon::CLOSE,
-                Variant::Ghost,
-            );
+            let close = item_id(VIEW_CLOSE_ID_NAME, index as u32);
+            let anchor = ui.element_count();
+            ui.icon_button(close, icon::CLOSE, Variant::Ghost);
+            write_tip(ui, tips, anchor, close, || {
+                format_action_tip("Close view", ShellAction::CloseView)
+            });
         }
+    });
+}
+
+fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool) {
+    ui.dropdown(MENU_PANEL, |ui| {
+        write_menu_item(
+            ui,
+            OPEN_SETTINGS,
+            icon::SETTINGS,
+            "Settings",
+            has_settings_warning,
+        );
+        write_menu_item(ui, OPEN_LICENSES, icon::LICENSES, "Licenses", false);
+        write_menu_item(ui, MENU_DEVTOOLS, icon::DEVTOOLS, "DevTools", false);
     });
 }
 
@@ -458,12 +585,7 @@ fn write_menu_item(
     has_warning: bool,
 ) {
     let color = ui.theme.text;
-    let item = ui
-        .style_button(id, Variant::Ghost)
-        .row()
-        .expand_w()
-        .pad_xy(MENU_ITEM_PADDING_X, 0)
-        .gap(MENU_ICON_GAP);
+    let item = ui.style_menu_item(id).gap(MENU_ICON_GAP);
     ui.container(item, |ui| {
         let icon_style = Style::new().font_size(ICON_FONT_SIZE).text_color(color);
         ui.text(icon_style, icon_text(icon));

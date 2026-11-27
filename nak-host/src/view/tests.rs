@@ -1084,7 +1084,7 @@ fn a_view_that_stops_running_or_fails_its_reload_loses_the_ring() {
     let first = view.get_solver().find_next_focus(0, false).unwrap();
     view.show_keyboard_focus(first);
     view.state = ViewState::Throttled;
-    view.sync_keyboard_focus();
+    view.sync_keyboard_focus(false);
     assert_eq!([view.focused_id(), view.input.focus_ring_id], [0, 0]);
 
     let mut view = open_showcase("failed-reload-ring");
@@ -2345,6 +2345,7 @@ fn solve_and_compare(
         hot_index: None,
         is_pressed: false,
         focus_ring_id: view.input.focus_ring_id,
+        shown_tip: None,
         atlas_epoch: fonts.glyphs.epoch(),
         scale_permille: view.scale_permille(),
     };

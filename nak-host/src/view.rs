@@ -26,7 +26,7 @@ use crate::input_region::{
 };
 use crate::layout::{
     CapturedFrame, CaretTarget, ClipRect, FocusedField, LayoutError, LayoutSolveResult,
-    LayoutSolver, TextSelection, capture_hidden_output,
+    LayoutSolver, TextSelection, TipTrigger, capture_hidden_output,
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{ABOUT_SCHEME, HostPage, build_status_page};
@@ -39,6 +39,7 @@ use crate::scroll::{
 use crate::settings::SettingsState;
 use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
 use crate::text_edit::{TextEdit, TextUnit};
+use crate::tooltip::TipState;
 use image_decodes::{DecodeRequest, ImageDecodes};
 use nak_abi::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
@@ -134,6 +135,11 @@ pub struct InputState {
     pub focus_ring_id   : u64,
     pub pending_click   : Option<u64>,
     pub pressed_id      : u64,
+    /// When the tooltips of the frame show, with no `render()`.
+    pub tips            : TipState,
+    /// The anchor of the top layer of the placement 5 that holds the focus, which takes the focus when the guest closes
+    /// that layer, or 0.
+    pub focus_anchor_id : u64,
 }
 
 pub struct FieldEdit {
@@ -622,6 +628,7 @@ impl View {
         }
         self.input.focus_ring_id = id;
         self.focus_ring_index = self.solver.find_focusable_index(id);
+        self.keep_focus_anchor(self.focus_ring_index);
         if let Some(index) = self.focus_ring_index {
             self.input.key_scroll_id = self.collect_scroll_ids(index).first().copied();
         }
@@ -634,6 +641,10 @@ impl View {
         self.input.keyboard_focus = id;
         self.input.focus_ring_id = 0;
         self.focus_ring_index = None;
+        let index = (id != 0)
+            .then(|| self.solver.find_focusable_index(id))
+            .flatten();
+        self.keep_focus_anchor(index);
     }
 
     /// Whether a running guest has an event in its queue that runs it by itself.
@@ -810,6 +821,7 @@ impl View {
         }
         self.input.focus_ring_id = 0;
         self.focus_ring_index = None;
+        self.keep_focus_anchor(input.map(|input| input.index));
         let old_field = mem::replace(&mut self.input.field_edit, new_field);
         if let Some(field) =
             old_field.filter(|field| field.pending_flags != 0 && field.id != id && is_running)
@@ -1094,7 +1106,7 @@ impl View {
         self.solve_cache.forget();
         let mut ui = self.solver.begin_host_frame(0);
         page.build(&mut ui, settings);
-        self.sync_keyboard_focus();
+        self.sync_keyboard_focus(false);
     }
 
     // @PERF A job run on the main thread takes the frame the solver read last, so Pass 0 writes a buffer still in cache, and a guest fault hands the frame back so the pane keeps it
@@ -1222,8 +1234,8 @@ impl View {
             images: job.images,
         };
         self.input_bytes = job.input;
-        self.sync_field_edit();
-        self.sync_keyboard_focus();
+        let dropped_field = self.sync_field_edit();
+        self.sync_keyboard_focus(dropped_field);
     }
 
     /// Takes back a hidden frame that ran at `now_us`, and returns whether the title of the View changed. It applies the
@@ -1255,8 +1267,8 @@ impl View {
         };
         self.input_bytes = job.input;
         if !self.is_running() {
-            self.sync_field_edit();
-            self.sync_keyboard_focus();
+            let dropped_field = self.sync_field_edit();
+            self.sync_keyboard_focus(dropped_field);
         }
         has_new_title
     }
@@ -1296,6 +1308,8 @@ impl View {
             hot_index: hot_index.map(|index| index as u32),
             is_pressed: self.is_pressed(hot_id),
             focus_ring_id: self.input.focus_ring_id,
+            // The shell draws the tooltip of a cut text, so it changes no primitive of the View
+            shown_tip: (self.input.tips.shown()).filter(|trigger| !trigger.is_cut_text),
             atlas_epoch: fonts.glyphs.epoch(),
             scale_permille: self.scale_permille(),
         };
@@ -1896,6 +1910,7 @@ impl View {
         if let Some(field) = &self.input.field_edit {
             self.solver.set_preedit(field.edit.get_preedit());
         }
+        self.solver.set_shown_tip(key.shown_tip);
         let mut solved = self.solver.solve(
             key.view_rect,
             &self.input.scrolls,
@@ -1940,35 +1955,63 @@ impl View {
     }
 
     // @INVARIANT A View that stopped running and a field the guest dropped from its frame lose the focus and their departed edits
-    fn sync_field_edit(&mut self) {
+    // Returns whether the frame dropped the field with focus of a running guest
+    fn sync_field_edit(&mut self) -> bool {
         let is_running = self.is_running();
         let input = &mut self.input;
         if !is_running {
             input.field_edit = None;
             input.departed_edits.clear();
-            return;
+            return false;
         }
         let solver = &self.solver;
+        let had_field = input.field_edit.is_some();
         input.field_edit = (input.field_edit.take())
             .and_then(|mut field| field.sync_with_frame(solver, false).then_some(field));
         (input.departed_edits).retain_mut(|field| field.sync_with_frame(solver, true));
+        had_field && input.field_edit.is_none()
     }
 
     // @INVARIANT A focus in a View that stopped running, outside the subtree of an open `A11Y_MODAL`, or on an element the
     // frame dropped or disabled goes, so Enter and Space never press a control behind a modal or in a frozen frame
     // @INVARIANT The focus ring is around the element with the focus or nowhere, so a View with no focus has no ring to move
-    fn sync_keyboard_focus(&mut self) {
+    fn sync_keyboard_focus(&mut self, dropped_field: bool) {
         let focused_id = self.focused_id();
-        if focused_id == 0 {
+        if focused_id == 0 && !dropped_field {
             return;
         }
-        let index = (self.solver.find_focusable_index(focused_id)).filter(|_| self.is_running());
-        if index.is_none() {
-            self.focus_field(0);
-            self.set_keyboard_focus(0);
+        let index = (focused_id != 0)
+            .then(|| self.solver.find_focusable_index(focused_id))
+            .flatten()
+            .filter(|_| self.is_running());
+        if let Some(index) = index {
+            self.focus_ring_index = (self.input.focus_ring_id != 0).then_some(index);
+            self.keep_focus_anchor(Some(index));
             return;
         }
-        self.focus_ring_index = index.filter(|_| self.input.focus_ring_id != 0);
+        let has_ring = self.input.focus_ring_id != 0;
+        let anchor = self.input.focus_anchor_id;
+        self.focus_field(0);
+        self.set_keyboard_focus(0);
+        // A top layer the guest closed with the focus inside gives the focus to its anchor, as Esc does
+        let anchor_index = (anchor != 0 && self.is_running())
+            .then(|| self.solver.find_focusable_index(anchor))
+            .flatten();
+        if let Some(anchor_index) = anchor_index {
+            self.focus_field(anchor);
+            if self.input.field_edit.is_none() {
+                self.set_keyboard_focus(anchor);
+                self.input.focus_ring_id = if has_ring { anchor } else { 0 };
+                self.focus_ring_index = has_ring.then_some(anchor_index);
+            }
+        }
+    }
+
+    // Keeps the anchor of the top layer that holds the focus at `index`, which takes the focus when the guest closes that
+    // layer
+    fn keep_focus_anchor(&mut self, index: Option<usize>) {
+        self.input.focus_anchor_id =
+            index.map_or(0, |index| self.solver.find_layer_anchor_id(index));
     }
 
     // Every scroll container around the element moves on each axis it scrolls, from the innermost out, as far as the element
@@ -2388,6 +2431,7 @@ struct SolveKey {
     hot_index             : Option<u32>,
     is_pressed            : bool,
     focus_ring_id         : u64,
+    shown_tip             : Option<TipTrigger>,
     atlas_epoch           : u32,
     scale_permille        : u16,
 }

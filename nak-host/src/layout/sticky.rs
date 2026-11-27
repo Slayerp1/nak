@@ -1,7 +1,8 @@
-use super::{LayoutSolver, MAX_PX, STICKY_BITS, is_overlay};
+use super::{LayoutSolver, MAX_PX, is_hover_layer, is_overlay, is_sticky, is_top_layer};
 use crate::scroll::{HORIZONTAL, SCROLL_AXIS_BITS, VERTICAL};
 use nak_abi::{
     ANCHOR_BLOCK_END, ANCHOR_INLINE_END, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
+    UiElement,
 };
 
 const STICKY_AXIS_BITS: [u32; 2] = [
@@ -76,9 +77,9 @@ impl LayoutSolver {
 
     // @PERF Stays cold and out of line, so Pass 1 of a frame with no sticky element pays one test of the length of the list
     // @INVARIANT Each axis sticks to the nearest ancestor that scrolls on it, the root where none does, so a container that
-    // scrolls only on x leaves its sticky headers to the page on y. One walk in index order gives every element up to the
-    // last sticky the two containers above it, since a parent comes before its children, so a chain of any depth stays
-    // linear
+    // scrolls only on x leaves its sticky headers to the page on y. A top layer stops the walk as the root does, so a sticky
+    // header of a dropdown stays inside it. One walk in index order gives every element up to the last sticky the two
+    // containers above it, since a parent comes before its children, so a chain of any depth stays linear
     #[cold]
     #[inline(never)]
     pub(super) fn find_sticky_scrollers(&mut self) {
@@ -95,11 +96,12 @@ impl LayoutSolver {
             let parent = elements[index].parent_idx as usize;
             let p_flags = elements[parent].layout_flags;
             for axis in [HORIZONTAL, VERTICAL] {
-                nearest[2 * index + axis] = if (p_flags & SCROLL_AXIS_BITS[axis]) != 0 {
-                    parent as u32
-                } else {
-                    nearest[2 * parent + axis]
-                };
+                nearest[2 * index + axis] =
+                    if (p_flags & SCROLL_AXIS_BITS[axis]) != 0 || is_top_layer(p_flags) {
+                        parent as u32
+                    } else {
+                        nearest[2 * parent + axis]
+                    };
             }
         }
         for node in &mut self.frame.stickies {
@@ -108,12 +110,14 @@ impl LayoutSolver {
         }
     }
 
-    // @PERF Stays cold and out of line, so the place of a frame with no sticky element pays one test of the length of a list
+    // @PERF Stays cold and out of line, so the place of a frame with no sticky element and no top layer shown pays two tests
     // @INVARIANT The paint order holds the visible elements, a sticky element with its subtree right after the flow siblings
-    // before it and before the first overlay sibling after it, or else at the end of the subtree of its parent. Every subtree
-    // stays one run, so the ends of the runs and a walk with a stack order them in linear time. A child that a frame writes
-    // after the subtree of its parent closed starts a run under the nearest open element whose index is at most that of its
-    // parent, so every visible element is painted once. `visible_indices` keeps the tree order for the binary searches
+    // before it and before the first overlay sibling after it, or else at the end of the subtree of its parent. Every top
+    // layer follows them with its subtree in the order of the frame, the hover layers and the layers inside them last, and
+    // leaves out the top layers inside it, which follow it. Every subtree stays one run, so the ends of the runs and a walk
+    // with a stack order them in linear time. A child that a frame writes after the subtree of its parent closed starts a
+    // run under the nearest open element whose index is at most that of its parent, so every visible element is painted
+    // once. `visible_indices` keeps the tree order for the binary searches
     #[cold]
     #[inline(never)]
     pub(super) fn order_paint(&mut self) {
@@ -123,7 +127,6 @@ impl LayoutSolver {
         if count == 0 {
             return;
         }
-        let flags_of = |position: usize| elements[visible[position] as usize].layout_flags;
         // The end of the subtree of each position comes first, and the positions of the open ancestors follow it
         let scratch = &mut self.sticky_walk_indices;
         scratch.clear();
@@ -141,42 +144,41 @@ impl LayoutSolver {
             scratch.push(position as u32);
         }
         scratch.truncate(count);
-        // The positions left to paint follow the ends, each element pushing its children in reverse paint order
         let order = &mut self.paint_order;
         order.clear();
-        scratch.push(0);
-        while scratch.len() > count {
-            let start = scratch[scratch.len() - 1] as usize;
-            scratch.pop();
-            order.push(visible[start]);
-            let end = scratch[start] as usize;
-            let first_pushed = scratch.len();
-            let mut segment = start + 1;
-            let mut child = start + 1;
-            loop {
-                let is_end = child >= end;
-                if is_end || is_overlay(flags_of(child)) {
-                    let mut sticky = segment;
-                    while sticky < child {
-                        if (flags_of(sticky) & STICKY_BITS) != 0 {
-                            scratch.push(sticky as u32);
-                        }
-                        sticky = scratch[sticky] as usize;
-                    }
-                    if is_end {
-                        break;
-                    }
-                    scratch.push(child as u32);
-                    child = scratch[child] as usize;
-                    segment = child;
-                } else {
-                    if (flags_of(child) & STICKY_BITS) == 0 {
-                        scratch.push(child as u32);
-                    }
-                    child = scratch[child] as usize;
-                }
+        let flags_of = |position: usize| elements[visible[position] as usize].layout_flags;
+        // Every run at the top of the visible elements, one under the root, or many when the root itself is not visible
+        let mut start = 0;
+        while start < count {
+            if !is_top_layer(flags_of(start)) {
+                push_paint_runs(elements, visible, scratch, order, start);
             }
-            scratch[first_pushed..].reverse();
+            start = scratch[start] as usize;
+        }
+        if self.shown_layer_count == 0 {
+            return;
+        }
+        let is_hover = |position: usize| is_hover_layer(flags_of(position));
+        let mut hover_end = 0;
+        for position in 0..count {
+            if position < hover_end || !is_top_layer(flags_of(position)) {
+                continue;
+            }
+            if is_hover(position) {
+                hover_end = scratch[position] as usize;
+                continue;
+            }
+            push_paint_runs(elements, visible, scratch, order, position);
+        }
+        let mut hover_end = 0;
+        for position in 0..count {
+            if !is_top_layer(flags_of(position)) || (position >= hover_end && !is_hover(position)) {
+                continue;
+            }
+            if is_hover(position) {
+                hover_end = hover_end.max(scratch[position] as usize);
+            }
+            push_paint_runs(elements, visible, scratch, order, position);
         }
     }
 
@@ -254,5 +256,57 @@ impl LayoutSolver {
         }
         let inner = i64::from([node.inner_w, node.inner_h][axis]);
         [box_start + pad_start, box_start + pad_start + inner]
+    }
+}
+
+// Pushes the paint order of the run that starts at the visible position `start`, each element pushing its children in
+// reverse paint order on the stack past the ends of the runs. A top layer inside the run stays out of it
+fn push_paint_runs(
+    elements: &[UiElement],
+    visible: &[u32],
+    scratch: &mut Vec<u32>,
+    order: &mut Vec<u32>,
+    start: usize,
+) {
+    let count = visible.len();
+    let flags_of = |position: usize| elements[visible[position] as usize].layout_flags;
+    scratch.push(start as u32);
+    while scratch.len() > count {
+        let start = scratch[scratch.len() - 1] as usize;
+        scratch.pop();
+        order.push(visible[start]);
+        let end = scratch[start] as usize;
+        let first_pushed = scratch.len();
+        let mut segment = start + 1;
+        let mut child = start + 1;
+        loop {
+            let is_end = child >= end;
+            if is_end || is_overlay(flags_of(child)) {
+                // A top layer sets the bit of an overlay and paints after the runs, so the stickies before it stay in their run
+                if !is_end && is_top_layer(flags_of(child)) {
+                    child = scratch[child] as usize;
+                    continue;
+                }
+                let mut sticky = segment;
+                while sticky < child {
+                    if is_sticky(flags_of(sticky)) {
+                        scratch.push(sticky as u32);
+                    }
+                    sticky = scratch[sticky] as usize;
+                }
+                if is_end {
+                    break;
+                }
+                scratch.push(child as u32);
+                child = scratch[child] as usize;
+                segment = child;
+            } else {
+                if !is_sticky(flags_of(child)) {
+                    scratch.push(child as u32);
+                }
+                child = scratch[child] as usize;
+            }
+        }
+        scratch[first_pushed..].reverse();
     }
 }

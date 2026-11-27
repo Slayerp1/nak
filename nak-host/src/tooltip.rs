@@ -1,0 +1,192 @@
+//! When the tooltip of a trigger shows. The pointer or the keyboard focus that comes onto a trigger shows its tooltip after
+//! `TOOLTIP_DELAY`, and at once while another tooltip shows or within `TOOLTIP_RESHOW` after one hid, as Windows switches
+//! between the tools of a bar. A press, a key and a scroll hide it and keep its trigger quiet until the pointer leaves it.
+#![forbid(unsafe_code)]
+
+use std::time::{Duration, Instant};
+
+use crate::layout::TipTrigger;
+
+pub const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+pub const TOOLTIP_RESHOW: Duration = Duration::from_millis(100);
+
+/// The tooltip state of one solver, the trigger under the pointer or the focus, the tooltip shown, and the times that show
+/// one. Every change takes the instant of its event and returns whether the shown tooltip changed.
+#[rustfmt::skip]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct TipState {
+    hovered      : Option<TipTrigger>,
+    shown        : Option<TipTrigger>,
+    show_at      : Option<Instant>,
+    reshow_until : Option<Instant>,
+    quiet        : Option<TipTrigger>,
+}
+
+impl TipState {
+    /// Takes the trigger under the pointer or the keyboard focus at `now`.
+    pub fn track(&mut self, trigger: Option<TipTrigger>, now: Instant) -> bool {
+        if is_same(trigger, self.hovered) {
+            // The same trigger at another index of a new frame keeps the index fresh
+            if is_same(trigger, self.shown) {
+                self.shown = trigger;
+            }
+            self.hovered = trigger;
+            return false;
+        }
+        self.hovered = trigger;
+        if !is_same(trigger, self.quiet) {
+            self.quiet = None;
+        }
+        let Some(trigger) = trigger.filter(|_| self.quiet.is_none()) else {
+            self.show_at = None;
+            return self.hide_shown(now);
+        };
+        let switches = self.shown.is_some() || self.reshow_until.is_some_and(|until| now < until);
+        if switches {
+            self.show_at = None;
+            self.reshow_until = None;
+            self.shown = Some(trigger);
+            return true;
+        }
+        self.show_at = Some(now + TOOLTIP_DELAY);
+        false
+    }
+
+    /// Shows the tooltip of the trigger once its delay passed at `now`.
+    pub fn advance(&mut self, now: Instant) -> bool {
+        if self.show_at.is_none_or(|show_at| now < show_at) {
+            return false;
+        }
+        self.show_at = None;
+        self.shown = self.hovered;
+        self.shown.is_some()
+    }
+
+    /// Hides the tooltip for a press, a key or a scroll, and keeps its trigger quiet until another one comes.
+    pub fn silence(&mut self) -> bool {
+        self.quiet = self.hovered;
+        self.show_at = None;
+        self.reshow_until = None;
+        self.shown.take().is_some()
+    }
+
+    /// Forgets the trigger and the tooltip, for a View that reloads, closes or hides.
+    pub fn clear(&mut self) -> bool {
+        let was_shown = self.shown.is_some();
+        *self = Self::default();
+        was_shown
+    }
+
+    pub fn get_deadline(&self) -> Option<Instant> {
+        self.show_at
+    }
+
+    pub fn shown(&self) -> Option<TipTrigger> {
+        self.shown
+    }
+
+    fn hide_shown(&mut self, now: Instant) -> bool {
+        if self.shown.take().is_none() {
+            return false;
+        }
+        self.reshow_until = Some(now + TOOLTIP_RESHOW);
+        true
+    }
+}
+
+fn is_same(left: Option<TipTrigger>, right: Option<TipTrigger>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => left.is_same(right),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAVE: TipTrigger = TipTrigger {
+        index: 3,
+        id: 30,
+        is_cut_text: false,
+    };
+    const OPEN: TipTrigger = TipTrigger {
+        index: 5,
+        id: 50,
+        is_cut_text: false,
+    };
+
+    #[test]
+    fn a_tooltip_shows_after_its_delay_and_switches_at_once_to_the_next_trigger() {
+        let start = Instant::now();
+        let mut tips = TipState::default();
+        assert!(!tips.track(Some(SAVE), start));
+        assert_eq!(tips.get_deadline(), Some(start + TOOLTIP_DELAY));
+        assert!(!tips.advance(start + TOOLTIP_DELAY - Duration::from_millis(1)));
+        assert!(tips.advance(start + TOOLTIP_DELAY));
+        assert_eq!(tips.shown(), Some(SAVE));
+        let later = start + TOOLTIP_DELAY * 2;
+        assert!(tips.track(Some(OPEN), later));
+        assert_eq!(tips.shown(), Some(OPEN));
+        assert_eq!(tips.get_deadline(), None);
+    }
+
+    #[test]
+    fn a_gap_shorter_than_the_reshow_time_keeps_the_switch_and_a_longer_one_waits_again() {
+        let start = Instant::now();
+        let mut tips = TipState::default();
+        tips.track(Some(SAVE), start);
+        tips.advance(start + TOOLTIP_DELAY);
+        let left = start + TOOLTIP_DELAY * 2;
+        assert!(tips.track(None, left));
+        assert!(tips.track(Some(OPEN), left + TOOLTIP_RESHOW / 2));
+        assert_eq!(tips.shown(), Some(OPEN));
+        let left_again = left + TOOLTIP_DELAY;
+        assert!(tips.track(None, left_again));
+        assert!(!tips.track(Some(SAVE), left_again + TOOLTIP_RESHOW));
+        assert_eq!(tips.shown(), None);
+        assert_eq!(
+            tips.get_deadline(),
+            Some(left_again + TOOLTIP_RESHOW + TOOLTIP_DELAY)
+        );
+    }
+
+    #[test]
+    fn a_press_hides_the_tooltip_until_the_pointer_leaves_its_trigger() {
+        let start = Instant::now();
+        let mut tips = TipState::default();
+        tips.track(Some(SAVE), start);
+        tips.advance(start + TOOLTIP_DELAY);
+        assert!(tips.silence());
+        assert!(!tips.advance(start + TOOLTIP_DELAY * 4));
+        assert_eq!(tips.shown(), None);
+        assert!(!tips.track(Some(SAVE), start + TOOLTIP_DELAY * 5));
+        assert_eq!(tips.get_deadline(), None);
+        tips.track(None, start + TOOLTIP_DELAY * 6);
+        tips.track(Some(SAVE), start + TOOLTIP_DELAY * 7);
+        assert_eq!(tips.get_deadline(), Some(start + TOOLTIP_DELAY * 8));
+    }
+
+    #[test]
+    fn a_trigger_with_an_id_stays_shown_at_its_new_index_and_one_without_follows_its_index() {
+        let start = Instant::now();
+        let mut tips = TipState::default();
+        tips.track(Some(SAVE), start);
+        tips.advance(start + TOOLTIP_DELAY);
+        let moved = TipTrigger { index: 9, ..SAVE };
+        assert!(!tips.track(Some(moved), start + TOOLTIP_DELAY * 2));
+        assert_eq!(tips.shown(), Some(moved));
+        let text = TipTrigger {
+            index: 4,
+            id: 0,
+            is_cut_text: true,
+        };
+        tips.track(Some(text), start + TOOLTIP_DELAY * 3);
+        assert!(!tips.track(Some(text), start + TOOLTIP_DELAY * 4));
+        assert!(tips.track(
+            Some(TipTrigger { index: 7, ..text }),
+            start + TOOLTIP_DELAY * 4
+        ));
+    }
+}

@@ -39,6 +39,7 @@ use crate::scroll::{
 };
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{Settings, SettingsAction};
+use crate::tooltip::TOOLTIP_DELAY;
 use crate::view::tests::{
     SentEvent, build_image_table, open_picture_view, open_rodata_picture_view,
 };
@@ -52,7 +53,8 @@ use nak_abi::{
     LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, POINTER_ACTION_DOWN,
     POINTER_ACTION_MOVE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, PRIM_KIND_BOX,
     PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, ROLE_BUTTON, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER,
-    UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL, key,
+    ROLE_TOOLTIP, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, WHEEL_UNIT_LINE,
+    WHEEL_UNIT_PIXEL, key,
 };
 use nak_ui::Theme;
 use winit::event::MouseButton;
@@ -75,13 +77,21 @@ const SHOWCASE_PROGRESS: u64 = id("progress");
 const SHOWCASE_FLUID_CARD: u64 = id("fluid_card");
 const SHOWCASE_SECTION_ID_NAME: &str = "section";
 const SHOWCASE_MENU: u64 = id("menu");
-const SHOWCASE_MENU_BACKDROP: u64 = id("menu_backdrop");
+const SHOWCASE_MENU_LIST: u64 = id("menu_list");
+const SHOWCASE_PRIMARY: u64 = id("primary");
+const SHOWCASE_ACTIONS: u64 = id("actions");
+const SHOWCASE_ACTIONS_MENU: u64 = id("actions_menu");
+const SHOWCASE_ACTION_ID_NAME: &str = "action";
+const SHOWCASE_HELP: u64 = id("help");
+const SHOWCASE_VIEW_SELECT: u64 = id("view_select");
+const SHOWCASE_CONTEXT_AREA: u64 = id("context_area");
+const SHOWCASE_CONTEXT_MENU: u64 = id("context_menu");
 const SHOWCASE_SLIDER: u64 = id("slider");
 const SHOWCASE_PASSWORD: u64 = id("password");
 const SHOWCASE_SHOW_PASSWORD: u64 = id("show_password");
 const SHOWCASE_SIZE_ID_NAME: &str = "size";
 const RESPONSIVE_MENU: u64 = id("menu");
-const RESPONSIVE_MENU_BACKDROP: u64 = id("menu_backdrop");
+const RESPONSIVE_MENU_LIST: u64 = id("menu_list");
 const RESPONSIVE_EVERY_PX: u64 = id("every_px");
 const RESPONSIVE_NOTES_COLUMN: u64 = id("notes_column");
 const ANIMATION_WAIT: Duration = Duration::from_millis(20);
@@ -1249,9 +1259,14 @@ fn a_settings_message_puts_a_warning_dot_on_the_menu_button_and_on_the_settings_
     let dots = find_dots(&shell);
     assert_eq!(dots.len(), 2);
     let holders = [MENU, OPEN_SETTINGS].map(|id| find_shell_rect(&shell, id).unwrap());
-    for (dot, holder) in dots.iter().zip(holders) {
-        assert!(holder.x <= dot.x && dot.x + dot.w <= holder.x + holder.w);
-        assert!(holder.y <= dot.y && dot.y + dot.h <= holder.y + holder.h);
+    for holder in holders {
+        let holds = |dot: &NodeRect| {
+            holder.x <= dot.x
+                && dot.x + dot.w <= holder.x + holder.w
+                && holder.y <= dot.y
+                && dot.y + dot.h <= holder.y + holder.h
+        };
+        assert_eq!(dots.iter().filter(|dot| holds(dot)).count(), 1);
     }
 }
 
@@ -1878,20 +1893,20 @@ fn the_showcase_bar_takes_one_row_two_rows_or_a_menu_and_its_menu_closes_on_a_wi
     let open_menu = |shell: &mut Shell, buffers: &mut FrameBuffers| {
         click_view_element_at(shell, buffers, SHOWCASE_MENU, [500, 800]);
         buffers.draw_at(shell, 500, 800);
-        assert!(has_view_element(shell.get_view(0), SHOWCASE_MENU_BACKDROP));
+        assert!(has_view_element(shell.get_view(0), SHOWCASE_MENU_LIST));
     };
     open_menu(&mut shell, &mut buffers);
     assert!(has_section(&shell));
     buffers.draw_at(&mut shell, 800, 800);
-    assert!(!has_view_element(shell.get_view(0), SHOWCASE_MENU_BACKDROP));
+    assert!(!has_view_element(shell.get_view(0), SHOWCASE_MENU_LIST));
     buffers.draw_at(&mut shell, 500, 800);
-    assert!(!has_view_element(shell.get_view(0), SHOWCASE_MENU_BACKDROP));
+    assert!(!has_view_element(shell.get_view(0), SHOWCASE_MENU_LIST));
 
     open_menu(&mut shell, &mut buffers);
     let canvas = find_showcase_section(shell.get_view(0), "Canvas");
     click_view_element_at(&mut shell, &mut buffers, canvas, [500, 800]);
     buffers.draw_at(&mut shell, 500, 800);
-    assert!(!has_view_element(shell.get_view(0), SHOWCASE_MENU_BACKDROP));
+    assert!(!has_view_element(shell.get_view(0), SHOWCASE_MENU_LIST));
 }
 
 // Catches the responsive page running its guest for a resize inside a band of its bar and sidebar, a column of notes whose
@@ -1934,20 +1949,11 @@ fn the_responsive_page_renders_when_the_width_crosses_a_band_and_its_menu_closes
     renders_at(&mut shell, &mut buffers, 500);
     click_view_element_at(&mut shell, &mut buffers, RESPONSIVE_MENU, [500, 800]);
     buffers.draw_at(&mut shell, 500, 800);
-    assert!(has_view_element(
-        shell.get_view(0),
-        RESPONSIVE_MENU_BACKDROP
-    ));
+    assert!(has_view_element(shell.get_view(0), RESPONSIVE_MENU_LIST));
     assert!(renders_at(&mut shell, &mut buffers, 700));
-    assert!(!has_view_element(
-        shell.get_view(0),
-        RESPONSIVE_MENU_BACKDROP
-    ));
+    assert!(!has_view_element(shell.get_view(0), RESPONSIVE_MENU_LIST));
     assert!(renders_at(&mut shell, &mut buffers, 500));
-    assert!(!has_view_element(
-        shell.get_view(0),
-        RESPONSIVE_MENU_BACKDROP
-    ));
+    assert!(!has_view_element(shell.get_view(0), RESPONSIVE_MENU_LIST));
 
     assert!(!renders_at(&mut shell, &mut buffers, 499));
     click_view_element_at(&mut shell, &mut buffers, RESPONSIVE_EVERY_PX, [499, 800]);
@@ -2388,8 +2394,9 @@ fn the_window_bar_at_1250_ends_where_the_body_starts_and_keeps_its_tabs_and_its_
     assert_eq!([bar.y, bar.h, shell.body_rect.min_y], [0, 40, 40]);
     let devtools = find_shell_rect(&shell, DEVTOOLS).unwrap();
     assert!(devtools.x + devtools.w <= 1600 - 5);
+    let button = find_shell_rect(&shell, MENU).unwrap();
     let menu = find_shell_rect(&shell, id("menu_panel")).unwrap();
-    assert_eq!([menu.x, menu.y], [5, 40]);
+    assert_eq!([menu.x, menu.y], [button.x, button.y + button.h + 5]);
 }
 
 // Catches a box of the Shell taken from a solved rect that the conversion scales again, which at 1250 draws a pane, a divider
@@ -6979,7 +6986,7 @@ fn a_key_that_scrolls_the_band_of_a_list_away_from_the_pointer_narrows_its_thumb
             .iter()
             .all(|thumb| thumb.size[0] as u16 == SCROLLBAR_THUMB_PX)
     );
-    assert!(!shell.has_hover_changed());
+    assert!(!shell.has_hover_changed(shell.find_shell_hot_id()));
 }
 
 // Catches a guest that reads the hover and gets the ids of the row under the band of a list that a key brought under a still
@@ -7810,6 +7817,300 @@ fn a_middle_press_moves_one_list_on_every_axis_with_room_and_its_cursor_points_t
     assert!(list_x == 0 && list_y > 0);
 }
 
+// Catches a press outside a dropdown that leaves it open or that the button under it never gets, a press on its trigger
+// that opens it again, an Esc that leaves it open or the focus off its trigger, and an arrow that leaves its items.
+#[test]
+fn a_dropdown_of_the_showcase_closes_on_a_press_outside_and_on_esc_and_its_trigger_toggles_it() {
+    let files = GuestFiles::write("dropdown", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let size = [1280, 800];
+    let is_open = |shell: &Shell| has_view_element(shell.get_view(0), SHOWCASE_ACTIONS_MENU);
+    let open = |shell: &mut Shell, buffers: &mut FrameBuffers| {
+        click_view_element_at(shell, buffers, SHOWCASE_ACTIONS, size);
+        buffers.draw(shell);
+        assert!(is_open(shell));
+    };
+    open(&mut shell, &mut buffers);
+    click_view_element_at(&mut shell, &mut buffers, SHOWCASE_PRIMARY, size);
+    buffers.draw(&mut shell);
+    assert!(!is_open(&shell));
+    assert!(has_view_text(shell.get_view(0), "clicks: 1"));
+
+    open(&mut shell, &mut buffers);
+    click_view_element_at(&mut shell, &mut buffers, SHOWCASE_ACTIONS, size);
+    buffers.draw(&mut shell);
+    buffers.draw(&mut shell);
+    assert!(!is_open(&shell));
+
+    open(&mut shell, &mut buffers);
+    let item = |index| item_id(SHOWCASE_ACTION_ID_NAME, index);
+    shell.get_view_mut(0).set_keyboard_focus(item(0));
+    let arrow = shell.apply_focused_control_key(
+        PhysicalKey::Code(KeyCode::ArrowDown),
+        &Key::Named(ArrowDown),
+        None,
+        false,
+    );
+    assert_eq!(arrow, Some(true));
+    assert_eq!(shell.get_view(0).input.keyboard_focus, item(1));
+    assert!(shell.dismiss_innermost_layer());
+    buffers.draw(&mut shell);
+    assert!(!is_open(&shell));
+    assert_eq!(shell.get_view(0).input.keyboard_focus, SHOWCASE_ACTIONS);
+}
+
+// Catches a pick in a dropdown that leaves the page with no focus or the trigger with no ring after a pick by the keys, and
+// an Esc that moves a focus from outside the dropdown to its trigger.
+#[test]
+fn a_pick_in_a_dropdown_gives_the_focus_back_to_its_trigger_and_esc_keeps_a_focus_outside_it() {
+    let files = GuestFiles::write("dropdown_focus", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let size = [1280, 800];
+    let is_open = |shell: &Shell| has_view_element(shell.get_view(0), SHOWCASE_ACTIONS_MENU);
+    click_view_element_at(&mut shell, &mut buffers, SHOWCASE_ACTIONS, size);
+    buffers.draw(&mut shell);
+    assert!(is_open(&shell));
+    (shell.get_view_mut(0)).show_keyboard_focus(item_id(SHOWCASE_ACTION_ID_NAME, 1));
+    assert!(shell.press_keyboard_focus());
+    buffers.draw(&mut shell);
+    buffers.draw(&mut shell);
+    assert!(!is_open(&shell));
+    let input = &shell.get_view(0).input;
+    assert_eq!(
+        [input.keyboard_focus, input.focus_ring_id],
+        [SHOWCASE_ACTIONS; 2]
+    );
+
+    click_view_element_at(&mut shell, &mut buffers, SHOWCASE_ACTIONS, size);
+    buffers.draw(&mut shell);
+    assert!(is_open(&shell));
+    shell.get_view_mut(0).set_keyboard_focus(SHOWCASE_PRIMARY);
+    assert!(shell.dismiss_innermost_layer());
+    buffers.draw(&mut shell);
+    assert!(!is_open(&shell));
+    assert_eq!(shell.get_view(0).input.keyboard_focus, SHOWCASE_PRIMARY);
+}
+
+// Catches an Enter that clicks an item of a dropdown a scroll took out of sight with its trigger.
+#[test]
+fn enter_presses_no_item_of_a_dropdown_that_a_scroll_hid() {
+    let files = GuestFiles::write("hidden_dropdown", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element_at(&mut shell, &mut buffers, SHOWCASE_ACTIONS, [1280, 800]);
+    buffers.draw(&mut shell);
+    (shell.get_view_mut(0)).show_keyboard_focus(item_id(SHOWCASE_ACTION_ID_NAME, 0));
+    let is_trigger_hidden = |shell: &Shell| {
+        let view = shell.get_view(0);
+        let trigger = find_view_element(view, SHOWCASE_ACTIONS);
+        view.get_solver().get_node_clip(trigger).is_empty()
+    };
+    let bar = (shell.get_view(0).find_root_bar(VERTICAL)).expect("the page scrolls");
+    for delta in [1_000_000, -2_000_000] {
+        if !is_trigger_hidden(&shell) {
+            shell.get_view_mut(0).scroll_by(bar, delta);
+            buffers.draw(&mut shell);
+        }
+    }
+    assert!(is_trigger_hidden(&shell));
+    assert!(!shell.press_keyboard_focus());
+    assert_eq!(shell.get_view(0).input.pending_click, None);
+}
+
+// Catches a right press on an item of an open dropdown that opens the context menu of the area under the dropdown.
+#[test]
+fn a_right_press_on_an_item_of_an_open_dropdown_opens_no_context_menu() {
+    let files = GuestFiles::write("dropdown_right_press", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element_at(&mut shell, &mut buffers, SHOWCASE_ACTIONS, [1280, 800]);
+    buffers.draw(&mut shell);
+    let view = shell.get_view(0);
+    let item = item_id(SHOWCASE_ACTION_ID_NAME, 0);
+    let rect = view
+        .get_solver()
+        .get_node_rect(find_view_element(view, item));
+    move_pointer(&mut shell, &mut buffers, rect.x + 5, rect.y + rect.h / 2);
+    shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
+    buffers.draw(&mut shell);
+    buffers.draw(&mut shell);
+    let view = shell.get_view(0);
+    assert!(has_view_element(view, SHOWCASE_ACTIONS_MENU));
+    assert!(!has_view_element(view, SHOWCASE_CONTEXT_MENU));
+}
+
+// Catches a right press that leaves its View inactive, so Esc and the keys of its context menu reach another View.
+#[test]
+fn a_right_press_makes_its_view_active() {
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_licenses_panes(1);
+    buffers.draw(&mut shell);
+    let other = 1 - shell.get_tab().active_view;
+    let rect = shell.calculate_view_rects()[other];
+    let center = [rect.min_x + rect.max_x, rect.min_y + rect.max_y].map(|sum| sum / 2);
+    move_pointer(&mut shell, &mut buffers, center[0], center[1]);
+    assert!(shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800));
+    assert_eq!(shell.get_tab().active_view, other);
+}
+
+// Catches a press that switches the tabs and lets the tooltip of the pressed tab show under the pointer that pressed it.
+#[test]
+fn a_press_that_switches_the_tabs_keeps_the_tooltip_of_the_pressed_tab_quiet() {
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_licenses_panes(0);
+    shell.apply_shell_action(NEW_TAB, 1280, 800);
+    shell.close_address_edit();
+    buffers.draw(&mut shell);
+    let first = find_shell_rect(&shell, item_id(TAB_ID_NAME, shell.tabs[0].serial)).unwrap();
+    let [x, y] = [first.x + first.w / 2, first.y + first.h / 2];
+    move_pointer(&mut shell, &mut buffers, x, y);
+    shell.apply_mouse_button(MouseButton::Left, true, Instant::now(), 1280, 800);
+    shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), 1280, 800);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.active, 0);
+    move_pointer(&mut shell, &mut buffers, x + 1, y);
+    shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.shell_tips.shown(), None);
+}
+
+// Catches a tooltip that runs the guest, shows before its delay or never, waits again for the next trigger while one shows,
+// or stays after a press.
+#[test]
+fn a_tooltip_of_the_showcase_shows_after_its_delay_switches_at_once_and_hides_on_a_press_with_no_render()
+ {
+    let files = GuestFiles::write("tooltip", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let size = [1280, 800];
+    let [x, y] = bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_HELP, size);
+    move_pointer(&mut shell, &mut buffers, x, y);
+    assert_eq!(find_shown_view_tip(&shell), None);
+    shell.devtools.timings.guest_fuel.instructions = 0;
+    assert!(shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY));
+    buffers.draw(&mut shell);
+    let help_tip = "A tooltip shows a while after the pointer comes, with no frame of the guest";
+    assert_eq!(find_shown_view_tip(&shell).as_deref(), Some(help_tip));
+    let view = shell.get_view(0);
+    let select = view
+        .get_solver()
+        .get_node_rect(find_view_element(view, SHOWCASE_VIEW_SELECT));
+    move_pointer(&mut shell, &mut buffers, select.x + 5, select.y + 5);
+    assert_eq!(
+        find_shown_view_tip(&shell).as_deref(),
+        Some("The layout of the list")
+    );
+    assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
+    let still = winit::event::MouseScrollDelta::LineDelta(0.0, 0.0);
+    assert!(shell.scroll(still, Instant::now()));
+    buffers.draw(&mut shell);
+    assert_eq!(find_shown_view_tip(&shell), None);
+    move_pointer(&mut shell, &mut buffers, x, y);
+    assert!(shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY));
+    buffers.draw(&mut shell);
+    assert_eq!(find_shown_view_tip(&shell).as_deref(), Some(help_tip));
+    shell.apply_mouse_button(MouseButton::Left, true, Instant::now(), 1280, 800);
+    buffers.draw(&mut shell);
+    assert_eq!(find_shown_view_tip(&shell), None);
+}
+
+// Catches a right press that hands the guest the hover of no solve after a new frame, and a context menu away from the
+// pointer.
+#[test]
+fn a_right_press_on_the_showcase_opens_its_context_menu_at_the_pointer_with_the_hover_of_the_new_frame()
+ {
+    let files = GuestFiles::write("context_menu", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let [x, y] =
+        bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_CONTEXT_AREA, [1280, 800]);
+    move_pointer(&mut shell, &mut buffers, x, y);
+    let view_rect = shell.calculate_view_rects()[0];
+    shell.render_view(0, view_rect, true);
+    assert_eq!(shell.get_view(0).get_solver().count_solved_nodes(), 0);
+    shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.get_view(0).input.hover_ids[0], SHOWCASE_CONTEXT_AREA);
+    buffers.draw(&mut shell);
+    let view = shell.get_view(0);
+    let menu = view
+        .get_solver()
+        .get_node_rect(find_view_element(view, SHOWCASE_CONTEXT_MENU));
+    assert_eq!([menu.x, menu.y], [x, y]);
+}
+
+// Catches a shell frame that writes its tooltips while none shows, a button of the window bar whose tooltip names another
+// key than its shortcut, and an in-place tooltip of a cut text that never shows or leaves out a part of the text.
+#[test]
+fn the_new_tab_button_names_its_shortcut_and_a_cut_title_shows_its_whole_text_in_place() {
+    let files = GuestFiles::write("cut_title", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let collect_tips = |shell: &Shell| -> Vec<String> {
+        let solver = &shell.shell_solver;
+        (0..solver.elements().len())
+            .filter(|&index| solver.elements()[index].role == ROLE_TOOLTIP)
+            .map(|index| solver.get_element_text(index).to_owned())
+            .collect()
+    };
+    assert!(collect_tips(&shell).is_empty());
+    let new_tab = find_shell_rect(&shell, NEW_TAB).unwrap();
+    move_pointer(&mut shell, &mut buffers, new_tab.x + 2, new_tab.y + 2);
+    assert!(shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY));
+    buffers.draw(&mut shell);
+    assert!(collect_tips(&shell).contains(&"New tab (Ctrl+T)".to_owned()));
+    move_pointer(&mut shell, &mut buffers, 1, 1);
+
+    let title = "A title longer than its card";
+    let find_title = |shell: &Shell| {
+        let solver = shell.get_view(0).get_solver();
+        (0..solver.elements().len())
+            .find(|&index| solver.get_element_text(index) == title)
+            .unwrap()
+    };
+    let rect = shell
+        .get_view(0)
+        .get_solver()
+        .get_node_rect(find_title(&shell));
+    let page = shell.get_view(0).get_solver().get_node_rect(0);
+    let bar = shell
+        .get_view(0)
+        .find_root_bar(VERTICAL)
+        .expect("the page scrolls");
+    shell
+        .get_view_mut(0)
+        .scroll_by(bar, page.y + page.h / 2 - rect.y);
+    buffers.draw(&mut shell);
+    let rect = shell
+        .get_view(0)
+        .get_solver()
+        .get_node_rect(find_title(&shell));
+    move_pointer(&mut shell, &mut buffers, rect.x + 5, rect.y + 5);
+    assert!(shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY));
+    buffers.draw(&mut shell);
+    let solver = &shell.shell_solver;
+    let shown = (0..solver.elements().len()).find(|&index| {
+        solver.get_element_text(index) == title && !solver.get_node_clip(index).is_empty()
+    });
+    let shown = shown.expect("the shell shows the whole title");
+    let tip = solver.get_node_rect(shown);
+    assert_eq!(tip.y + 4, rect.y);
+    let overhang = [tip.x + tip.w - 3, tip.y + tip.h / 2];
+    assert!(overhang[0] > rect.x + rect.w);
+    move_pointer(&mut shell, &mut buffers, overhang[0], overhang[1]);
+    let solver = &shell.shell_solver;
+    assert!(!solver.get_node_clip(shown).is_empty());
+}
+
 struct GuestFiles {
     directory: PathBuf,
     paths: Vec<PathBuf>,
@@ -8618,6 +8919,21 @@ fn find_view_element(view: &View, id: u64) -> usize {
         .iter()
         .position(|element| element.id == id)
         .expect("the view shows the element")
+}
+
+fn has_view_text(view: &View, text: &str) -> bool {
+    let solver = view.get_solver();
+    (0..solver.elements().len()).any(|index| solver.get_element_text(index) == text)
+}
+
+// The text of the tooltip of the View the last solve shows
+fn find_shown_view_tip(shell: &Shell) -> Option<String> {
+    let solver = shell.get_view(0).get_solver();
+    (0..solver.elements().len().min(solver.count_solved_nodes()))
+        .find(|&index| {
+            solver.elements()[index].role == ROLE_TOOLTIP && !solver.get_node_clip(index).is_empty()
+        })
+        .map(|index| solver.get_element_text(index).to_owned())
 }
 
 fn has_view_element(view: &View, id: u64) -> bool {

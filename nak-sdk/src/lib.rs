@@ -31,25 +31,26 @@ use nak_abi::{
 use nak_ui::{ElementSink, TextPart, TextSpliceInput, U32_DIGITS, find_ext_idx};
 
 pub use nak_abi::{
-    DEFAULT_FRAME_ARENA_SIZE, DEFAULT_HEAP_SIZE, DEFAULT_STACK_SIZE, DISABLED_ID, ENV_DARK,
-    ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION, EVENT_ENVIRONMENT, EVENT_KEY_DOWN, EVENT_KEY_UP,
-    EVENT_POINTER, EVENT_TEXT_COMMITTED, EVENT_WHEEL, EnvironmentEvent, FRAME_HOVER_IDS,
-    FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED,
-    FRAME_INPUT_TEXT_SUBMITTED, FrameContext, InputEvent, KeyEvent, MAX_FRAME_ARENA_SIZE,
-    MAX_HEAP_SIZE, MAX_STACK_SIZE, POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN,
-    POINTER_ACTION_ENTER, POINTER_ACTION_LEAVE, POINTER_ACTION_MOVE, POINTER_ACTION_UP,
-    POINTER_BUTTON_BACK, POINTER_BUTTON_FORWARD, POINTER_BUTTON_MIDDLE, POINTER_BUTTON_PRIMARY,
-    POINTER_BUTTON_SECONDARY, POINTER_KIND_MOUSE, POINTER_KIND_PEN, POINTER_KIND_TOUCH,
-    PointerEvent, SUBPX_PER_UNIT, TextCommittedEvent, TextSplice, WATCH_FLAG_VISIBLE,
-    WHEEL_UNIT_LINE, WHEEL_UNIT_PAGE, WHEEL_UNIT_PIXEL, WatchEntry, WheelEvent, icon, key,
+    DEFAULT_FRAME_ARENA_SIZE, DEFAULT_HEAP_SIZE, DEFAULT_STACK_SIZE, DISABLED_ID, DismissedEvent,
+    ENV_DARK, ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION, EVENT_DISMISSED, EVENT_ENVIRONMENT,
+    EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_POINTER, EVENT_TEXT_COMMITTED, EVENT_WHEEL,
+    EnvironmentEvent, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_HIDDEN,
+    FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FrameContext,
+    InputEvent, KeyEvent, MAX_FRAME_ARENA_SIZE, MAX_HEAP_SIZE, MAX_STACK_SIZE,
+    POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_ENTER, POINTER_ACTION_LEAVE,
+    POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_BACK, POINTER_BUTTON_FORWARD,
+    POINTER_BUTTON_MIDDLE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, POINTER_KIND_MOUSE,
+    POINTER_KIND_PEN, POINTER_KIND_TOUCH, PointerEvent, SUBPX_PER_UNIT, TextCommittedEvent,
+    TextSplice, WATCH_FLAG_VISIBLE, WHEEL_UNIT_LINE, WHEEL_UNIT_PAGE, WHEEL_UNIT_PIXEL, WatchEntry,
+    WheelEvent, icon, key,
 };
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE,
     CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint,
     SLIDER_HEIGHT, SLIDER_THUMB_SIZE, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInputBuffer,
     TextSource, Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque, child_id, hex,
-    icon_text, id, item_id, item_index, oklch, oklcha, premultiply, rgb, rgba,
-    slider_permille_from_key, slider_permille_from_pointer, to_pixel, with_alpha,
+    icon_text, id, item_id, item_index, oklch, oklcha, option_id, premultiply, rgb, rgba,
+    select_list_id, slider_permille_from_key, slider_permille_from_pointer, to_pixel, with_alpha,
 };
 
 #[doc(hidden)]
@@ -137,6 +138,19 @@ impl ElementSink for ArenaSink {
         }
         self.low += ELEMENT_BYTES;
         true
+    }
+
+    #[inline]
+    fn read_element_link(&self, index: u32, count: u32) -> (u32, u32) {
+        debug_assert!(index < count);
+        let slot = locate(self.low - (count - index) * ELEMENT_BYTES).cast::<UiElement>();
+        // @SAFETY The slot of an element written in this frame lies below `low` inside the committed Frame Arena
+        unsafe {
+            (
+                (&raw const (*slot).parent_idx).read(),
+                (&raw const (*slot).layout_flags).read(),
+            )
+        }
     }
 
     #[inline]
@@ -571,6 +585,14 @@ impl Frame {
     #[inline]
     pub fn clicked_id(&self) -> u64 {
         self.0.clicked_id
+    }
+
+    /// Whether the Host closed the top layer `id` since the previous `render()`, on a press outside it or on Esc, read from
+    /// the `EVENT_DISMISSED` events of `events`. A guest that keeps the layer open in its state closes it here.
+    pub fn dismissed(&self, id: u64) -> bool {
+        (self.events().iter())
+            .filter_map(InputEvent::dismissed)
+            .any(|event| event.id() == id)
     }
 
     /// The id of the text input or the other control with the focus, or 0.

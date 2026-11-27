@@ -18,6 +18,7 @@ pub mod settings;
 pub mod shell;
 pub mod symbols;
 pub mod text_edit;
+pub mod tooltip;
 pub mod view;
 pub mod window;
 

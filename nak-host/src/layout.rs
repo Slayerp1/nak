@@ -25,15 +25,15 @@ use nak_abi::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_TIP_WHEN_CUT, A11Y_TOGGLED,
     ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END,
     ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL,
-    CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
-    CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT,
-    CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
-    CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, DEFAULT_FONT_PX,
-    DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID,
-    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT,
-    EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE,
-    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_MASK_BITS, EXT_OFFSET,
-    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
+    CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY,
+    CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
+    CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
+    CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT,
+    CURSOR_AUTO, DEFAULT_FONT_PX, DEFAULT_SCALE_PERMILLE, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL,
+    DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK,
+    EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT,
+    EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_MASK_BITS,
+    EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
     EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
     EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT,
     EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK,
@@ -138,7 +138,7 @@ static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
         A11Y_TIP_WHEN_CUT,
     ),
     element_bytes(
-        CONTAINER_WRAP_STACK
+        CONTAINER_WRAP_COLUMNS
             | BASELINE_CROSS
             | WATCH_SCROLL << WATCH_SHIFT
             | LEAF_PIXELS << LEAF_KIND_SHIFT,
@@ -2792,7 +2792,9 @@ impl LayoutSolver {
         }
     }
 
-    // @PERF Stays cold and out of line like `measure_sized_intrinsic_node`, so the Pass 2 loop keeps for a child without `LAYOUT_HOST_SIZED` the branches and the registers it had before the bounds. With bounds the basis takes the place of `width`, so the masonry branch is written again here with it
+    // @PERF Stays cold and out of line like `measure_sized_intrinsic_node`, so the Pass 2 loop keeps for a child without
+    // `LAYOUT_HOST_SIZED` the branches and the registers it had before the bounds. With bounds the basis takes the place of
+    // `width`, so the branch of a column width is written again here with it
     // @INVARIANT With no bounds a child that does not expand gets here the width of its branch in `measure_widths`, so `write_line_basis` reads here the width the visit of any such child gives it
     #[cold]
     #[inline(never)]
@@ -2814,10 +2816,7 @@ impl LayoutSolver {
                 return i64::from(self.scratch[index].inner_w);
             }
             let basis = bounds.calculate_basis(&elem);
-            if !is_overlay(flags)
-                && basis > 0
-                && container_mode(parent.layout_flags) == CONTAINER_WRAP_MASONRY
-            {
+            if !is_overlay(flags) && basis > 0 && takes_column_width(parent.layout_flags) {
                 return calculate_masonry_column_width(p_inner_w, parent.gap as i64, basis);
             }
             return bounds.cut_width(basis.max(p_inner_w));
@@ -3132,12 +3131,9 @@ impl LayoutSolver {
                     let w = calculate_permille_width(p_inner_w.into(), elem.width);
                     self.scratch[i].w = w as i32;
                 } else if is_expand_w {
-                    if !is_overlay(flags)
-                        && width > 0
-                        && container_mode(p_flags) == CONTAINER_WRAP_MASONRY
-                    {
+                    if !is_overlay(flags) && width > 0 && takes_column_width(p_flags) {
                         let gap = self.frame.elements()[p].gap as i64;
-                        // A column is at most the inner width of the masonry or the width of the card
+                        // A column is at most the inner width of the parent or the width of the card
                         let w = calculate_masonry_column_width(p_inner_w.into(), gap, width.into());
                         self.scratch[i].w = w as i32;
                     } else if !is_overlay(flags) && hands_out_line_widths(p_flags) {
@@ -3418,7 +3414,7 @@ impl LayoutSolver {
         let inner_w = i64::from(self.scratch[i].inner_w);
         let child_content_h = if mode == CONTAINER_WRAP_MASONRY {
             self.place_masonry_children(i, 0, 0)
-        } else if mode == CONTAINER_WRAP_GREEDY {
+        } else if breaks_greedy_lines(flags) {
             let line_gap = read_line_gap(&self.frame.ext_words, &self.frame.elements()[i]);
             let mut wrapped_h = 0;
             let mut line_start = self.intrinsic[i].first_child;
@@ -4091,7 +4087,7 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn measure_child_baselines(&mut self, row: usize, metrics: &mut impl FontMetrics) {
-        let mode = container_mode(self.frame.elements()[row].layout_flags);
+        let flags = self.frame.elements()[row].layout_flags;
         let n = self.frame.elements.len();
         if self.baselines.len() < n {
             self.baselines.resize(n, 0);
@@ -4104,7 +4100,7 @@ impl LayoutSolver {
             self.baselines[index] = clamp_to_px(baseline.unwrap_or(self.scratch[index].h.into()));
             child = self.intrinsic[index].next_sibling;
         }
-        if first != 0 && mode != CONTAINER_WRAP_GREEDY {
+        if first != 0 && !breaks_greedy_lines(flags) {
             self.scratch[row].child_line_h = clamp_to_px(self.measure_baseline_line(first, 0).h());
         }
     }
@@ -4141,7 +4137,7 @@ impl LayoutSolver {
     fn find_first_line_end(&self, row: usize, first: u32) -> u32 {
         let elem = &self.frame.elements()[row];
         match container_mode(elem.layout_flags) {
-            CONTAINER_WRAP_GREEDY => {
+            CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_COLUMNS => {
                 let inner_w = i64::from(self.scratch[row].inner_w);
                 let gap = i64::from(elem.gap);
                 measure_wrap_line(&self.scratch, &self.intrinsic, first, inner_w, gap)
@@ -5149,8 +5145,8 @@ impl LayoutSolver {
         self.scratch[index].y = y.min(MAX_PX);
     }
 
-    // @INVARIANT Pass 0 lets through only the modes up to `CONTAINER_WRAP_STACK` and place sends the children of a masonry
-    // elsewhere, so a parent that is no column and no row is a wrapping row or a stack
+    // @INVARIANT Pass 0 lets through only the modes up to `CONTAINER_WRAP_COLUMNS` and place sends the children of a
+    // masonry elsewhere, so a parent that is neither a column nor a row is a wrapping row, a row of columns or a stack
     #[inline(always)]
     fn place_flow_child<const ALIGNS_BASELINES: bool>(
         &mut self,
@@ -5260,7 +5256,7 @@ impl LayoutSolver {
         let flags = row_elem.layout_flags;
         let pad_left = i32::from(row_elem.padding[3]);
         let inner_w = i64::from(self.scratch[row].inner_w);
-        let line = if container_mode(flags) == CONTAINER_WRAP_GREEDY {
+        let line = if breaks_greedy_lines(flags) {
             let gap = i64::from(row_elem.gap);
             self.measure_greedy_line::<ALIGNS_BASELINES>(row, line_start, inner_w, gap)
         } else {
@@ -7383,7 +7379,7 @@ fn write_scaled_sizing_block(
     ext_words[block + 2] = line_gap_plus_one | (logical_ext_words[block + 2] & 0xFFFF_0000);
 }
 
-// @INVARIANT Pass 0 lets through only the modes up to `CONTAINER_WRAP_STACK`, and every one of them apart from
+// @INVARIANT Pass 0 lets through only the modes up to `CONTAINER_WRAP_COLUMNS`, and every one of them apart from
 // `CONTAINER_COL` lays its children out along a row
 #[inline(always)]
 const fn is_row_axis(flags: u32) -> bool {
@@ -7395,14 +7391,33 @@ const fn container_mode(flags: u32) -> u32 {
     flags & CONTAINER_MODE_MASK
 }
 
-// A masonry places each child itself, so `ALIGN_BASELINE` lines children up only in a row, a wrapping row and a stack
+// A masonry places each child itself, so `ALIGN_BASELINE` lines children up only in a row, a wrapping row, a row of
+// columns and a stack
 #[inline(always)]
 const fn is_baseline_row(flags: u32) -> bool {
     (flags & CROSS_ALIGN_MASK) == BASELINE_CROSS
         && matches!(
             container_mode(flags),
-            CONTAINER_ROW | CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_STACK
+            CONTAINER_ROW | CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_COLUMNS | CONTAINER_WRAP_STACK
         )
+}
+
+// A wrapping row and a row of columns find each line from the final widths of its children
+#[inline(always)]
+const fn breaks_greedy_lines(flags: u32) -> bool {
+    matches!(
+        container_mode(flags),
+        CONTAINER_WRAP_GREEDY | CONTAINER_WRAP_COLUMNS
+    )
+}
+
+// An expanding child with a basis takes the width of a column of a masonry or of a row of columns
+#[inline(always)]
+const fn takes_column_width(flags: u32) -> bool {
+    matches!(
+        container_mode(flags),
+        CONTAINER_WRAP_MASONRY | CONTAINER_WRAP_COLUMNS
+    )
 }
 
 // A wrapping row and a stack hand out the widths of their lines in their own visit of Pass 2

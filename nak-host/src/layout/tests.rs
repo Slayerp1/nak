@@ -10262,6 +10262,15 @@ fn measure_layout_solve_on_ten_thousand_cards_that_fill_wrap_lines() {
 
 #[test]
 #[ignore]
+fn measure_layout_solve_on_ten_thousand_cards_in_a_row_of_columns() {
+    measure_card_board(
+        Style::new().wrap_columns().gap(8),
+        "cards in a row of columns",
+    );
+}
+
+#[test]
+#[ignore]
 fn measure_layout_solve_on_ten_thousand_fluid_cards_with_a_baked_max_w() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
@@ -13564,4 +13573,105 @@ fn a_weighted_row_keeps_its_proportions_at_another_scale() {
     solve_at(&mut solver, 500, 0);
     let [first, middle] = [2, 3].map(|index| solver.get_node_rect(index).w);
     assert!((middle - 2 * first).abs() <= 2, "{first} {middle}");
+}
+
+// Catches a Host that refuses the mode of a row of columns or lets through the next value, which the Host does not lay
+// out yet
+#[test]
+fn pass0_lays_out_a_row_of_columns_and_refuses_the_next_mode() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let root = |mode: u32| UiElement {
+        layout_flags: mode,
+        ..build_column_root()
+    };
+    assert!(
+        arena
+            .capture(&mut solver, &[root(CONTAINER_WRAP_COLUMNS)], 0)
+            .is_ok()
+    );
+    assert_eq!(
+        arena.capture(&mut solver, &[root(CONTAINER_WRAP_COLUMNS + 1)], 0),
+        Err(LayoutError::UnsupportedLayoutFlags {
+            index: 0,
+            flags: CONTAINER_WRAP_COLUMNS + 1,
+        })
+    );
+}
+
+fn write_card_grid(solver: &mut LayoutSolver, card: Style<Ext>) {
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        let grid = Style::new().wrap_columns().expand_w().gap(10).line_gap(20);
+        ui.container(grid, |ui| {
+            for content_h in [20, 40, 30, 50, 10] {
+                ui.container(card.expand_h(), |ui| {
+                    ui.element(Style::new().w(40).h(content_h))
+                });
+            }
+            ui.element(Style::new().expand_w().h(10));
+            ui.element(Style::new().expand_w().max_w(300).h(10));
+        });
+    });
+}
+
+// Catches a row of columns whose cards keep their own widths, through the loop of Pass 2 or the cold width of a bounded
+// child, stretch the cards of a short last line to the whole width as a wrapping row does, share a line by weights, cut a
+// card at its `max_w`, break lines at another count, leave the cards of a line at their own heights, give a child without
+// a basis less than a whole line or more than its `max_w`, or keep the boxes of another width after a resize
+#[test]
+fn a_row_of_columns_gives_every_card_one_width_and_its_line_one_height() {
+    let cards = [
+        Style::new().w(180).expand_w().to_ext(),
+        Style::new().min_w(180).max_w(190).expand_w(),
+        Style::new().min_w(180).grow_w(2),
+    ];
+    for card in cards {
+        let write = |solver: &mut LayoutSolver| write_card_grid(solver, card);
+        let mut solver = LayoutSolver::new();
+        write(&mut solver);
+        solve_at(&mut solver, 600, 0);
+        let boxes: Vec<[i32; 4]> = [2, 4, 6, 8, 10, 12, 13]
+            .into_iter()
+            .map(|index| {
+                let rect = solver.get_node_rect(index);
+                [rect.x, rect.y, rect.w, rect.h]
+            })
+            .collect();
+        let expected = [
+            [0, 0, 193, 40],
+            [203, 0, 193, 40],
+            [406, 0, 193, 40],
+            [0, 60, 193, 50],
+            [203, 60, 193, 50],
+            [0, 130, 600, 10],
+            [0, 160, 300, 10],
+        ];
+        assert_eq!(boxes, expected);
+        assert_eq!(solver.get_node_rect(1).h, 170);
+        assert_resized_solve_matches_a_new_solver(write, &[600, 400, 900], 600);
+    }
+}
+
+// Catches a row of columns that leaves `baseline_cross` out, so the texts of a line keep their tops apart from their
+// baselines
+#[test]
+fn a_row_of_columns_lines_its_cards_up_on_their_first_baseline() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        let grid = Style::new()
+            .wrap_columns()
+            .expand_w()
+            .baseline_cross()
+            .gap(10);
+        ui.container(grid, |ui| {
+            for px in [14, 28] {
+                ui.text(Style::new().w(180).expand_w().font_size(px), "Card");
+            }
+        });
+    });
+    solve_at(&mut solver, 600, 0);
+    let [small, large] = [2, 3].map(|index| solver.get_node_rect(index).y);
+    assert_eq!(small - large, 11);
 }

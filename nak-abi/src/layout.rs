@@ -11,11 +11,10 @@ pub const CONTAINER_WRAP_GREEDY: u32 = 2;
 pub const CONTAINER_WRAP_MASONRY: u32 = 3;
 /// Lays all the children out on one line when they fit, and one child on each line when they do not.
 pub const CONTAINER_WRAP_STACK: u32 = 4;
-pub const CONTAINER_GRID: u32 = 5;
-pub const CONTAINER_INLINE: u32 = 6;
-pub const CONTAINER_WRAP_BALANCE: u32 = 7;
-pub const CONTAINER_WRAP_JUSTIFY: u32 = 8;
-pub const CONTAINER_WRAP_COLUMNS: u32 = 9;
+/// Breaks the children into lines as `CONTAINER_WRAP_GREEDY` does, and a `LAYOUT_EXPAND_W` child with a `width` or a
+/// `min_w` takes the width of a column of `CONTAINER_WRAP_MASONRY`. The lines do not hand out free width, so the children
+/// of a short last line keep the width of a column.
+pub const CONTAINER_WRAP_COLUMNS: u32 = 5;
 pub const MAIN_ALIGN_SHIFT: u32 = 4;
 pub const MAIN_ALIGN_MASK: u32 = 3 << MAIN_ALIGN_SHIFT;
 /// Scrolls the children of the container vertically inside its box, the root included, with the wheel, the keys, the
@@ -39,8 +38,8 @@ pub const ALIGN_START: u32 = 0;
 pub const ALIGN_CENTER: u32 = 1;
 pub const ALIGN_END: u32 = 2;
 pub const ALIGN_SPACE_BETWEEN: u32 = 3;
-/// The cross alignment that lines up the first baselines of the children of a row and of each line of a wrapping row
-/// or a stack. A column keeps its children at the start.
+/// The cross alignment that lines up the first baselines of the children of a row and of each line of a wrapping row,
+/// a row of columns or a stack. A column keeps its children at the start.
 pub const ALIGN_BASELINE: u32 = 3;
 pub const PLACEMENT_SHIFT: u32 = 10;
 /// The placement of an element. Its low bit takes the element out of the flow and its two high bits make it sticky on y

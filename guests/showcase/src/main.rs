@@ -150,6 +150,7 @@ const PERMILLE_TEXT_WIDTH: u16 = 96;
 const CLICKS_TEXT_WIDTH: u16 = 120;
 const LINK_PRESSES_TEXT_WIDTH: u16 = 160;
 const CARD_WIDTH: u16 = 220;
+const GRID_CARDS: usize = 5;
 #[rustfmt::skip]
 const CARDS: [Card; 6] = [
     Card { title: "Card 1", line_count: 1 },
@@ -160,11 +161,18 @@ const CARDS: [Card; 6] = [
     Card { title: "Card 6", line_count: 1 },
 
 ];
-const CARD_LINES: [&str; 5] = [
+const MASONRY_LINES: [&str; 5] = [
     "Each card goes to the shortest column.",
     "The Host places it from the heights.",
     "A resize reflows the columns.",
     "The cards differ in height.",
+    "Heights come from the text.",
+];
+const GRID_LINES: [&str; 5] = [
+    "Every card takes the width of a column.",
+    "A short last line keeps that width.",
+    "The cards of a line share its height.",
+    "A resize reflows the lines.",
     "Heights come from the text.",
 ];
 const PICTURE_WIDTH: u16 = 32;
@@ -905,15 +913,26 @@ fn write_masonry(ui: &mut Ui) {
         for card in &CARDS {
             let panel = ui.style_panel().pad(12).gap(8);
             ui.container(panel.w(CARD_WIDTH).expand_w(), |ui| {
-                let title = Style::new();
-                ui.text(title, card.title);
-                let line = ui.style_text_muted();
-                for text in &CARD_LINES[..card.line_count] {
-                    ui.text(line.wrap().expand_w(), *text);
-                }
+                write_card(ui, card, &MASONRY_LINES)
             });
         }
     });
+    ui.container(Style::new().wrap_columns().expand_w().gap(12), |ui| {
+        for card in &CARDS[..GRID_CARDS] {
+            let panel = ui.style_panel().pad(12).gap(8);
+            ui.container(panel.w(CARD_WIDTH).expand_w().expand_h(), |ui| {
+                write_card(ui, card, &GRID_LINES)
+            });
+        }
+    });
+}
+
+fn write_card(ui: &mut Ui, card: &Card, lines: &[&str]) {
+    ui.text(Style::new(), card.title);
+    let line = ui.style_text_muted();
+    for text in &lines[..card.line_count] {
+        ui.text(line.wrap().expand_w(), *text);
+    }
 }
 
 fn write_text(ui: &mut Ui) {

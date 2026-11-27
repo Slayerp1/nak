@@ -24,8 +24,9 @@
 //!
 //! # Responsive layout
 //!
-//! A page adapts to its size at three levels. At level 1 the layout modes (`Style::wrap`, `Style::row_or_col`,
-//! `Style::masonry`, `Style::expand_w`, `Style::grow_w`, `Style::w_permille` and the size bounds) reflow the content in the Host
+//! A page adapts to its size at three levels. At level 1 the layout modes (`Style::wrap`, `Style::wrap_columns`,
+//! `Style::row_or_col`, `Style::masonry`, `Style::expand_w`, `Style::grow_w`, `Style::w_permille` and the size bounds)
+//! reflow the content in the Host
 //! with no guest code. At level 2 fluid lengths (`Style::cq_track` and the `cq_*` lengths) scale paddings,
 //! gaps, fonts and sizes with the width of a container, also in the Host. At level 3 a page that needs another
 //! tree at some sizes compares `Ui::viewport_w` or `Ui::viewport_h` with a size in logical pixels, in every
@@ -79,13 +80,13 @@ use nak_abi::{
     A11Y_TOGGLED, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ALIGN_START,
     ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, BORDER_BOTTOM,
     BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW,
-    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT,
-    CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR,
-    CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK,
-    CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR, CURSOR_DEFAULT,
-    CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE, CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED,
-    CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE, CURSOR_TEXT, DEFAULT_FONT_PX,
-    DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK,
+    CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK,
+    CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS,
+    CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH,
+    CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR,
+    CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE, CURSOR_NESW_RESIZE,
+    CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE, CURSOR_TEXT,
+    DEFAULT_FONT_PX, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK,
     EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK,
     EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE,
     EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_IMAGE_BLOCK_WORDS, EXT_OFFSET,
@@ -335,7 +336,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Like `container`, with the children laid out left to right. A style with `wrap` breaks the row into lines. `row` sets
-    /// the layout mode of the style, so a `row_or_col` or a `masonry` style goes through `container`.
+    /// the layout mode of the style, so a `row_or_col`, a `wrap_columns` or a `masonry` style goes through `container`.
     #[inline]
     pub fn row(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self)) {
         let style = style.into_style(self).row();
@@ -2089,6 +2090,17 @@ impl<E: Copy> Style<E> {
         self
     }
 
+    /// Breaks the children into lines as `wrap` does, and a child with `expand_w` and a `w` or a `min_w` takes the width of a
+    /// column as in `masonry`, past its `max_w` too, so every card of a grid has one width. A short last line keeps that
+    /// width, children with `expand_h` take the height of their line, and each line aligns on its own as in `wrap`. An
+    /// `expand_w` child without a `w` or a `min_w` takes a whole line up to its `max_w`, and a `grow_w` weight does not
+    /// count here.
+    pub const fn wrap_columns(mut self) -> Self {
+        self.element.layout_flags =
+            with_container_mode(self.element.layout_flags, CONTAINER_WRAP_COLUMNS);
+        self
+    }
+
     /// Keeps the text of the element and of everything inside it out of a selection made with the pointer.
     pub const fn no_select(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_NO_SELECT;
@@ -2145,7 +2157,7 @@ impl<E: Copy> Style<E> {
     /// the element gets.
     /// A wrapping text with `expand_w` adds no width to its parent and takes the width the parent has.
     /// A wrapping row breaks its lines at the `w`, the `min_w` or the content width of each child. A wrapping text or a text field with no `w` and no `min_w` takes a whole line, up to its `max_w`. The width left on each line goes to its `expand_w` children.
-    /// In a masonry a child with `w` or `min_w` fills its column.
+    /// In a masonry and in a `wrap_columns` a child with `w` or `min_w` fills its column.
     pub const fn expand_w(mut self) -> Self {
         self.element.layout_flags |= LAYOUT_EXPAND_W;
         self
@@ -2205,10 +2217,10 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Lines up the first baselines of the children of a row, and of each line of a wrapping row or a stack, like the
-    /// baseline alignment of a flexbox. The baseline of a text is the baseline of its first line, a container takes the
-    /// baseline of its first child, and a child with no text takes its bottom edge. A child with `expand_h` keeps its height.
-    /// A column keeps its children at the start.
+    /// Lines up the first baselines of the children of a row, and of each line of a wrapping row, a `wrap_columns` or a
+    /// stack, like the baseline alignment of a flexbox. The baseline of a text is the baseline of its first line, a
+    /// container takes the baseline of its first child, and a child without text takes its bottom edge. A child with
+    /// `expand_h` keeps its height. A column keeps its children at the start.
     pub const fn baseline_cross(mut self) -> Self {
         let flags = self.element.layout_flags & !CROSS_ALIGN_MASK;
         self.element.layout_flags = flags | ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
@@ -2408,8 +2420,8 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Sets the room in pixels between two children along the main axis, and between two lines of a wrapping row or a stack and
-    /// two columns of a masonry, unless `line_gap` sets the room between two lines.
+    /// Sets the room in pixels between two children along the main axis, and between two lines of a wrapping row, a
+    /// `wrap_columns` or a stack and two columns of a masonry, unless `line_gap` sets the room between two lines.
     pub const fn gap(mut self, px: u16) -> Self {
         self.element.gap = px;
         self
@@ -2620,9 +2632,9 @@ impl Style {
         self.to_ext().h_view_permille(permille)
     }
 
-    /// Sets the room in pixels between two lines of a wrapping row or of a stack and between two cards of a column of a masonry,
-    /// so `gap` sets only the room between two children on a line. A style with a line gap for the elements of a loop is baked
-    /// once before the loop with `Ui::bake`.
+    /// Sets the room in pixels between two lines of a wrapping row, of a `wrap_columns` or of a stack and between two cards
+    /// of a column of a masonry, so `gap` sets only the room between two children on a line. A style with a line gap for
+    /// the elements of a loop is baked once before the loop with `Ui::bake`.
     pub const fn line_gap(self, px: u16) -> Style<Ext> {
         self.to_ext().line_gap(px)
     }
@@ -4138,6 +4150,18 @@ mod tests {
         ask          : fn(&mut Ui<NullSink>) -> bool,
         answer       : bool,
         valid_ranges : [[u16; 2]; 2],
+    }
+
+    // Catches a row of columns that sets another mode, and a `wrap` after it that turns it into a wrapping row
+    #[test]
+    fn wrap_columns_keeps_its_mode_through_wrap() {
+        let grid = Style::new().wrap_columns();
+        assert_eq!(
+            grid.element.layout_flags & CONTAINER_MODE_MASK,
+            CONTAINER_WRAP_COLUMNS
+        );
+        let wrapped = grid.wrap().element.layout_flags;
+        assert_eq!(wrapped & CONTAINER_MODE_MASK, CONTAINER_WRAP_COLUMNS);
     }
 
     // Catches a weight that leaves its expand bit off, a weight of 1 written as a byte the Host reads as a weight, and a

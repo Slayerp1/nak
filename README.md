@@ -18,10 +18,8 @@ Instead of shipping megabytes of HTML, CSS, and JavaScript to a web browser, a N
 
 - [How It Works](#how-it-works)
 - [Quick Start](#quick-start)
-- [Repository Layout](#repository-layout)
 - [Writing Your Own App](#writing-your-own-app)
-- [CLI](#cli)
-- [Running Tests](#running-tests)
+- [Repository Layout](#repository-layout)
 - [Compatibility](#compatibility)
 - [Acknowledgements](#acknowledgements)
 
@@ -64,30 +62,43 @@ You only need to generate `dev.key` once (keep it secret and out of version cont
 
 ### 3. Build, pack, and open an example app
 
-Example apps live in [`guests/`](./guests). To build `showcase` (a gallery of every built-in widget) for example, pack it into a signed `.nak` file, and open it:
+Example apps live in [`guests/`](./guests). To build `showcase` (a gallery of every built-in widget), pack it into a signed `.nak` file, and open it:
 
 ```bash
 cd guests
 cargo build --release -p showcase
 cd ..
 
-mkdir dist
-cargo run --release -p nak-pack -- pack guests/target/riscv32im-unknown-none-elf/release/showcase --key dev.key --out dist/showcase.nak
-cargo run --release -p nak-host -- dist/showcase.nak
+cargo run --release -p nak-pack -- pack guests/target/riscv32im-unknown-none-elf/release/showcase --key dev.key --out showcase.nak
+cargo run --release -p nak-host -- showcase.nak
 ```
 
 ### 4. Serve apps over `nak://` (optional)
 
-Start the local server `nakd` pointed at your `dist/` folder:
+Start the local server `nakd` in the repository root to serve all packed `.nak` files:
 
 ```bash
-cargo run --release -p nakd -- dist
+cargo run --release -p nakd -- .
 ```
 
 Then open the served app from a second terminal (or paste the printed URL into the address bar):
 
 ```bash
 cargo run --release -p nak-host -- nak://127.0.0.1:9000/showcase
+```
+
+Pass `--help` to `nak-host`, `nakd`, or `nak-pack` for all options.
+
+## Writing Your Own App
+
+Because `.nak` apps are standard 32-bit RISC-V (`rv32im`) binaries talking to the client over a flat binary ABI, NAK is language-agnostic by design. Any language whose compiler can target `rv32im` (such as C, C++, or Zig) can build `.nak` apps (for example, [`guests/doom`](./guests/doom) is compiled from C). Today, the official SDK (`nak-sdk`) is available for Rust, with SDKs for other languages planned later.
+
+See [`guests/README.md`](./guests/README.md) for a guide to writing your own `.nak` app.
+
+To browse the full API reference for the Rust SDK and UI widgets locally, generate the docs:
+
+```bash
+cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi --open
 ```
 
 ## Repository Layout
@@ -101,38 +112,6 @@ cargo run --release -p nak-host -- nak://127.0.0.1:9000/showcase
 | [`nak-ui`](./nak-ui) | Immediate-mode UI builder and widgets shared by apps and the client shell. |
 | [`nak-abi`](./nak-abi) | Shared binary format and wire protocol types between host and apps. |
 | [`guests`](./guests) | Separate Cargo workspace of example apps (`hello`, `counter`, `form`, `animation`, `clock`, `keys`, `showcase`, `fluid`, `responsive`, `dashboard`, `doom`, and stress tests). |
-
-## Writing Your Own App
-
-Because `.nak` apps are standard 32-bit RISC-V (`rv32im`) binaries talking to the client over a flat binary ABI, NAK is language-agnostic by design. Any language whose compiler can target `rv32im` (such as C, C++, or Zig) can build `.nak` apps (for example, [`guests/doom`](./guests/doom) is compiled from C). Today, the official SDK (`nak-sdk`) is available for Rust, with SDKs for other languages planned later.
-
-See [`guests/README.md`](./guests/README.md) for a walkthrough of creating, building, signing, and running your own `.nak` app.
-
-To browse the full API reference for the Rust SDK and UI widgets locally, generate the docs:
-
-```bash
-cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi --open
-```
-
-## CLI
-
-Each binary (`nak`, `nakd`, and `nak-pack`) ships with `--help` and `--version` output covering the full list of commands, flags, and explanations:
-
-```bash
-cargo run --release -p nak-host -- --help
-cargo run --release -p nakd -- --help
-cargo run --release -p nak-pack -- --help
-```
-
-## Running Tests
-
-```bash
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
-
-When running tests on a machine with multiple GPUs, you can select a specific Vulkan adapter by name with `NAK_GPU=<substring>` (for example, `NAK_GPU=rtx` or `NAK_GPU=radeon`). For the `nak` binary itself, pass `--gpu <substring>`.
 
 ## Compatibility
 

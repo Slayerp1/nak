@@ -3592,15 +3592,10 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn compact_row(&mut self, row: usize, counts_min_gain: bool) -> bool {
-        if !counts_min_gain {
-            self.compact.has_rolled_back = false;
-        }
         let mark = self.compact.marks[row];
-        let done = if counts_min_gain {
-            MARK_MIN_DONE
-        } else {
-            MARK_COMPACTED
-        };
+        // The Pass 2 loop walks the minimum widths of a row once, so a row that the walk of an outer row rolled back walks
+        // its own minimum widths, and its children that walk already finished stay out of it
+        let done = if counts_min_gain { 0 } else { MARK_COMPACTED };
         if (mark & MARK_HAS_COMPACTABLE_CHILD) == 0
             || (mark & done) != 0
             || (self.frame.elements()[row].layout_flags & HOST_HIDDEN) != 0
@@ -3733,7 +3728,6 @@ impl LayoutSolver {
         if !is_deciding_row && !counts_min_gain && pref_w >= i64::from(old.pref_w) {
             self.roll_back_compaction(step.undo_mark as usize, step.hidden_mark as usize);
             self.mark_compact_result(node, MARK_NO_GAIN);
-            self.compact.has_rolled_back = true;
             return;
         }
         self.log_compact_undo(node);
@@ -4414,10 +4408,7 @@ impl LayoutSolver {
             }
             child = self.intrinsic[child].next_sibling as usize;
         }
-        if used_w - children_w > room_w
-            && !self.frame.optionals.is_empty()
-            && self.compact.has_rolled_back
-        {
+        if used_w - children_w > room_w && !self.frame.optionals.is_empty() {
             room_w = self.compact_min_widths(row, room_w);
         }
         let loss_w = i128::from((used_w - children_w).min(room_w));
@@ -6311,14 +6302,12 @@ struct CompactStep {
 #[rustfmt::skip]
 #[derive(Default)]
 struct CompactState {
-    marks           : Vec<u8>,
-    undo            : Vec<CompactUndo>,
-    hidden          : Vec<u32>,
-    solve_marked    : Vec<u32>,
-    steps           : Vec<CompactStep>,
-    fixups          : Vec<CompactFixup>,
-    /// Whether the first walk of the last row rolled a nested node back, since a walk of the minimum widths finds nothing otherwise.
-    has_rolled_back : bool,
+    marks        : Vec<u8>,
+    undo         : Vec<CompactUndo>,
+    hidden       : Vec<u32>,
+    solve_marked : Vec<u32>,
+    steps        : Vec<CompactStep>,
+    fixups       : Vec<CompactFixup>,
 }
 
 impl CompactState {
@@ -6333,7 +6322,6 @@ impl CompactState {
         self.solve_marked.clear();
         self.steps.clear();
         self.fixups.clear();
-        self.has_rolled_back = false;
     }
 }
 

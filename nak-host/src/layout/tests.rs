@@ -13302,6 +13302,54 @@ fn a_status_label_under_a_cut_title_hides_when_the_row_does_not_fit_at_the_minim
     }
 }
 
+fn write_stacked_status(solver: &mut LayoutSolver, parent: Style, has_outer_label: bool) {
+    let cell = Style::new().h(16).bg(HOST_ROOT_BG);
+    let title = Style::new()
+        .font_size(16)
+        .ellipsis()
+        .text_color(HOST_TEXT_COLOR);
+    solver.begin_host_frame(0).container(parent, |ui| {
+        ui.row(Style::new(), |ui| {
+            if has_outer_label {
+                ui.element(cell.w(40).optional());
+            }
+            ui.container(Style::new().col(), |ui| {
+                ui.text(title, "A title cut at its end");
+                ui.row(Style::new(), |ui| {
+                    ui.element(cell.w(16));
+                    ui.element(cell.w(60).optional().id(STATUS_LABEL));
+                });
+            });
+            ui.element(cell.w(300).id(STATUS_ACTIONS));
+        });
+        ui.element(cell.w(200));
+    });
+}
+
+// Catches a row in a `row_or_col` that stacks, whose status label stays shown at the minimum widths because the walk of
+// the stack rolled its column back first, so its actions run past the edge where the same row in a column fits
+#[test]
+fn a_status_label_hides_in_a_row_of_a_stacked_row_or_col() {
+    for (name, parent) in [
+        ("col", Style::new().col()),
+        ("row_or_col", Style::new().row_or_col()),
+    ] {
+        for has_outer_label in [false, true] {
+            let write =
+                |solver: &mut LayoutSolver| write_stacked_status(solver, parent, has_outer_label);
+            let mut solver = LayoutSolver::new();
+            write(&mut solver);
+            solve_at(&mut solver, 350, 0);
+            let label = find_element(&solver, STATUS_LABEL);
+            let actions = solver.get_node_rect(find_element(&solver, STATUS_ACTIONS));
+            let case = format!("{name} {has_outer_label}");
+            assert!(solver.get_node_clip(label).is_empty(), "{case}");
+            assert_eq!(actions.x + actions.w, 350, "{case}");
+            assert_resized_solve_matches_a_new_solver(write, &[900, 350, 600], 350);
+        }
+    }
+}
+
 fn write_shared_row(solver: &mut LayoutSolver) {
     let mut ui = solver.begin_host_frame(0);
     let cell = Style::new().h(16).bg(HOST_ROOT_BG);
@@ -13674,4 +13722,35 @@ fn a_row_of_columns_lines_its_cards_up_on_their_first_baseline() {
     solve_at(&mut solver, 600, 0);
     let [small, large] = [2, 3].map(|index| solver.get_node_rect(index).y);
     assert_eq!(small - large, 11);
+}
+
+// Catches a capped row whose status label stays shown at its minimum widths because the second walk of an outer row
+// rolled the capped row back first, so the status line runs past the edge of the capped row
+#[test]
+fn a_status_label_hides_in_a_capped_row_that_an_outer_walk_rolled_back() {
+    let write = |solver: &mut LayoutSolver| {
+        let cell = Style::new().h(16).bg(HOST_ROOT_BG);
+        let title = Style::new()
+            .font_size(16)
+            .ellipsis()
+            .text_color(HOST_TEXT_COLOR);
+        solver.begin_host_frame(0).row(Style::new(), |ui| {
+            ui.row(Style::new().min_w(160).max_w(160), |ui| {
+                ui.container(Style::new().col(), |ui| {
+                    ui.text(title, "A title cut at its end");
+                    ui.row(Style::new(), |ui| {
+                        ui.element(cell.w(16));
+                        ui.element(cell.w(150).optional().id(STATUS_LABEL));
+                    });
+                });
+            });
+            ui.element(cell.w(300).id(STATUS_ACTIONS));
+        });
+    };
+    let mut solver = LayoutSolver::new();
+    write(&mut solver);
+    solve_at(&mut solver, 350, 0);
+    let label = find_element(&solver, STATUS_LABEL);
+    assert!(solver.get_node_clip(label).is_empty());
+    assert_resized_solve_matches_a_new_solver(write, &[900, 350, 600], 350);
 }

@@ -474,6 +474,10 @@ impl Shell {
                 .any(|index| self.get_view(index).is_animating() || self.has_unsent_input(index))
     }
 
+    pub fn is_dragging(&self) -> bool {
+        matches!(self.mode, Mode::Dragging(_))
+    }
+
     pub fn has_capture(&self) -> bool {
         self.get_capture().is_some()
     }

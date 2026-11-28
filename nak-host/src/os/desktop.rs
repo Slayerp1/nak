@@ -26,10 +26,15 @@ pub struct OsChanges {
     pub has_clock: bool,
 }
 
-/// Starts recording the changes of `take_os_changes`, on Windows from the messages the OS sends to `window`, and on Linux
-/// from a thread that wakes the loop through `wake` when the clock is set or the computer wakes from sleep.
-pub fn watch_os_changes(window: RawWindowHandle, wake: WakeProxy) {
-    os::watch_os_changes(window, wake);
+/// Starts OS watchers that do not need a window handle, on Linux the clock timer and the Settings portal before the
+/// Vulkan worker can touch the environment, waking the loop through `wake`.
+pub fn start_os_watchers(wake: WakeProxy) {
+    os::start_os_watchers(wake);
+}
+
+/// Starts recording window-bound OS changes of `take_os_changes`, on Windows from the messages sent to `window`.
+pub fn watch_os_changes(window: RawWindowHandle) {
+    os::watch_os_changes(window);
 }
 
 pub fn take_os_changes() -> OsChanges {
@@ -127,10 +132,12 @@ mod os {
             .with_taskbar_icon(Some(big)))
     }
 
+    pub(super) fn start_os_watchers(_wake: WakeProxy) {}
+
     // Windows sends a change of the settings, a set clock and a resume to the window procedure with SendMessage, so the
     // messages never reach the msg hook of winit, which sees posted messages only. A sent message wakes the wait of the
     // loop of winit, and the AboutToWait after it takes the change
-    pub(super) fn watch_os_changes(window: RawWindowHandle, _wake: WakeProxy) {
+    pub(super) fn watch_os_changes(window: RawWindowHandle) {
         let RawWindowHandle::Win32(handle) = window else {
             return;
         };
@@ -247,16 +254,27 @@ mod os {
 
     // A timer of CLOCK_REALTIME with TFD_TIMER_CANCEL_ON_SET ends its read with ECANCELED when the clock is set and when
     // the computer resumes, and never for a change of /etc/localtime or of the season, which move no clock. The display
-    // preferences come from the Settings portal on a second thread
-    pub(super) fn watch_os_changes(_window: RawWindowHandle, wake: WakeProxy) {
+    // preferences come from the Settings portal on a second thread started before the Vulkan worker spawns, so its
+    // environment read stays single-threaded and its first reply can arrive before frame 0
+    pub(super) fn start_os_watchers(wake: WakeProxy) {
         let settings_wake = Arc::clone(&wake);
-        thread::spawn(move || watch_clock(&wake));
-        // @SAFETY getuid takes no arguments and always succeeds
-        let uid = unsafe { libc::getuid() };
-        thread::spawn(move || {
-            portal::watch_settings(uid, || record_change(CHANGE_ENVIRONMENT, &settings_wake))
-        });
+        let _ = thread::Builder::new()
+            .name("nak-clock".to_owned())
+            .spawn(move || watch_clock(&wake));
+        if let Some(bus_path) = portal::find_session_bus() {
+            // @SAFETY getuid takes no arguments and always succeeds
+            let uid = unsafe { libc::getuid() };
+            let _ = thread::Builder::new()
+                .name("nak-portal".to_owned())
+                .spawn(move || {
+                    portal::watch_settings(&bus_path, uid, || {
+                        record_change(CHANGE_ENVIRONMENT, &settings_wake)
+                    })
+                });
+        }
     }
+
+    pub(super) fn watch_os_changes(_window: RawWindowHandle) {}
 
     pub(super) fn set_transitions_disabled(_hwnd: isize, _disabled: bool) {}
 

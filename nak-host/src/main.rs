@@ -160,6 +160,7 @@ fn run(
 
     let validation = cfg!(debug_assertions) && !options.measure_startup;
     let name_of_gpu = options.name_of_gpu;
+    os::desktop::start_os_watchers(shell.clone_wake());
     let mut worker_timer = timer.split();
     let worker = thread::spawn(move || {
         let base = create_vulkan_base(

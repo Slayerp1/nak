@@ -4,7 +4,7 @@ from pathlib import Path
 
 MIN_FIELDS = 5
 MIN_TABLE_ROWS = 5
-SKIP_DIRS = {"target", "scratch", ".git", "node_modules"}
+SKIP_DIRS = {"target", "scratch", "archive", ".git", "node_modules"}
 SKIP_ATTRIBUTE = "#[rustfmt::skip]"
 STRING_LITERAL = re.compile(r'"(?:[^"\\]|\\.)*"')
 

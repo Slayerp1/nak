@@ -129,7 +129,9 @@ impl DecodeThreads {
         notify_if_admits(&self.shared, &queue);
         drop(queue);
         while self.spawned < wanted_threads {
-            self.spawn_thread();
+            if !self.spawn_thread() {
+                break;
+            }
         }
     }
 
@@ -147,12 +149,19 @@ impl DecodeThreads {
         self.next_ticket
     }
 
-    fn spawn_thread(&mut self) {
+    fn spawn_thread(&mut self) -> bool {
         let shared = Arc::clone(&self.shared);
         let replies = self.reply_sender.clone();
         let wake = Arc::clone(&self.wake);
-        thread::spawn(move || run_decoder(&shared, &replies, &wake));
+        if thread::Builder::new()
+            .name("nak-decode".to_owned())
+            .spawn(move || run_decoder(&shared, &replies, &wake))
+            .is_err()
+        {
+            return false;
+        }
         self.spawned += 1;
+        true
     }
 }
 

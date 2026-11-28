@@ -13,7 +13,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::monitor::MonitorHandle;
-use winit::raw_window_handle::HasWindowHandle;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, CursorIcon, Theme, Window, WindowId};
 
 use crate::frame_log::FrameRecord;
@@ -80,6 +80,7 @@ pub struct App {
     waiting_input             : Option<WaitingInput>,
     failure                   : Option<String>,
     pending_redraw_since      : Option<Instant>,
+    is_x11                    : bool,
     is_minimized              : bool,
     minimized_poll_at         : Option<Instant>,
     is_stalled                : bool,
@@ -124,6 +125,7 @@ impl App {
             waiting_input: None,
             failure: None,
             pending_redraw_since: None,
+            is_x11: false,
             is_minimized: false,
             minimized_poll_at: None,
             is_stalled: false,
@@ -160,16 +162,23 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
-                let is_minimized = size.width == 0 || size.height == 0;
                 if let Some(run) = &mut self.resize_run {
                     run.record_resized(size);
                 }
-                self.set_window_state(is_minimized, self.is_stalled);
+                let is_minimized = size.width == 0 || size.height == 0;
+                if is_minimized {
+                    self.minimized_poll_at = None;
+                    self.set_window_state(true, self.is_stalled);
+                } else if self.minimized_poll_at.is_none() {
+                    self.set_window_state(false, self.is_stalled);
+                } else {
+                    self.sync_minimized_property(Instant::now(), false);
+                }
                 self.apply_resize(event_loop);
             }
             WindowEvent::RedrawRequested => {
                 self.pending_redraw_since = None;
-                if !self.read_minimized_property(Instant::now()) {
+                if !self.sync_minimized_property(Instant::now(), false) {
                     self.draw(event_loop, true);
                 }
             }
@@ -204,8 +213,17 @@ impl ApplicationHandler for App {
                 if self.shell.apply_focus_loss() {
                     self.request_redraw();
                 }
+                self.sync_minimized_property(Instant::now(), false);
             }
-            WindowEvent::Focused(true) | WindowEvent::CursorEntered { .. } => {
+            WindowEvent::Focused(true) => {
+                if self.minimized_poll_at.is_some() {
+                    self.sync_minimized_property(Instant::now(), true);
+                }
+                if self.shell.refresh_settings() {
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::CursorEntered { .. } => {
                 if self.shell.refresh_settings() {
                     self.request_redraw();
                 }
@@ -318,7 +336,9 @@ impl App {
             let is_dark = window.theme() == Some(Theme::Dark);
             self.shell.start_environment(read_environment(is_dark));
             if let Ok(handle) = window.window_handle() {
-                desktop::watch_os_changes(handle.as_raw(), self.shell.clone_wake());
+                let raw = handle.as_raw();
+                self.is_x11 = matches!(raw, RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_));
+                desktop::watch_os_changes(raw);
             }
             self.shell.render_opening_frame(size.width, size.height);
             self.timer.mark("guest_first_frame");
@@ -483,7 +503,14 @@ impl App {
             renderer.cycle_present_mode();
             window.request_redraw();
         }
-        if !PACES_REDRAW && self.present_mode_is_automatic && self.shell.paces_redraw() {
+        if self.present_mode_is_automatic
+            && should_pace_with_fifo(
+                self.is_x11,
+                self.shell.paces_redraw(),
+                self.shell.is_dragging(),
+                self.shell.has_capture(),
+            )
+        {
             renderer.set_present_mode(vk::PresentModeKHR::FIFO);
             self.present_mode_is_automatic = false;
         }
@@ -777,20 +804,20 @@ impl App {
     // X11 keeps the size and the RedrawRequested of a minimized window, and a frame there waits up to a second for an image,
     // so the window reads the state the window manager wrote before it draws. Windows gives a minimized window the size 0
     // and Wayland reports no state, so neither takes this path
-    fn read_minimized_property(&mut self, now: Instant) -> bool {
+    fn sync_minimized_property(&mut self, now: Instant, requests_redraw: bool) -> bool {
         let has_size =
             (self.get_window_size()).is_some_and(|size| size.width > 0 && size.height > 0);
-        let is_minimized = has_size
-            && (self.window.as_ref()).and_then(|window| window.is_minimized()) == Some(true);
-        if is_minimized != self.minimized_poll_at.is_some() {
-            self.minimized_poll_at = is_minimized.then_some(now);
-            self.set_window_state(is_minimized, self.is_stalled);
-            if !is_minimized {
-                self.request_immediate_redraw();
-            }
+        if !has_size {
+            self.minimized_poll_at = None;
+            return self.is_minimized;
         }
-        if is_minimized {
-            self.minimized_poll_at = Some(now + MINIMIZED_POLL_INTERVAL);
+        let is_minimized =
+            (self.window.as_ref()).and_then(|window| window.is_minimized()) == Some(true);
+        let was_minimized = self.is_minimized;
+        self.minimized_poll_at = is_minimized.then_some(now + MINIMIZED_POLL_INTERVAL);
+        self.set_window_state(is_minimized, self.is_stalled);
+        if was_minimized && !is_minimized && requests_redraw {
+            self.request_immediate_redraw();
         }
         is_minimized
     }
@@ -799,14 +826,14 @@ impl App {
     fn poll_minimized_property(&mut self, now: Instant) -> Option<Instant> {
         let poll_at = self.minimized_poll_at?;
         if now >= poll_at {
-            self.read_minimized_property(now);
+            self.sync_minimized_property(now, true);
         }
         self.minimized_poll_at
     }
 
     // A window that is minimized, or stalled because it draws no frame, hides every View, so the guests run only for
-    // their timers. A presented frame ends the stall. On Windows only a size of 0 marks a minimized window, and on Linux
-    // the stall covers it
+    // their timers. A presented frame ends the stall. On Windows a size of 0 marks a minimized window, on Wayland the
+    // stall covers it, and on X11 the minimized property covers it
     fn set_window_state(&mut self, is_minimized: bool, is_stalled: bool) {
         if [is_minimized, is_stalled] == [self.is_minimized, self.is_stalled] {
             return;
@@ -1006,6 +1033,16 @@ fn calculate_resize_size(step: u32, scale_permille: u16) -> PhysicalSize<u32> {
     )
 }
 
+// X11 has no Wayland frame callbacks, so drags and pointer capture switch to FIFO there while Wayland stays on MAILBOX
+fn should_pace_with_fifo(
+    is_x11: bool,
+    paces_redraw: bool,
+    is_dragging: bool,
+    has_capture: bool,
+) -> bool {
+    !PACES_REDRAW && (paces_redraw || (is_x11 && (is_dragging || has_capture)))
+}
+
 fn is_rounded_to(asked: PhysicalSize<u32>, size: PhysicalSize<u32>) -> bool {
     asked.width.abs_diff(size.width) <= RESIZE_ROUNDING_PX
         && asked.height.abs_diff(size.height) <= RESIZE_ROUNDING_PX
@@ -1162,5 +1199,25 @@ mod tests {
         run.record_resized(rounded);
         run.record_presented(rounded);
         assert_eq!(run.awaited_size, None);
+    }
+
+    // Catches an X11 drag or pointer capture left unpaced in MAILBOX, and a Wayland drag that switches to FIFO even
+    // though frame callbacks already pace it.
+    #[test]
+    fn x11_drags_and_capture_switch_to_fifo_while_wayland_drags_stay_on_mailbox() {
+        assert_eq!(
+            should_pace_with_fifo(true, false, true, false),
+            !PACES_REDRAW
+        );
+        assert_eq!(
+            should_pace_with_fifo(true, false, false, true),
+            !PACES_REDRAW
+        );
+        assert!(!should_pace_with_fifo(true, false, false, false));
+        assert!(!should_pace_with_fifo(false, false, true, true));
+        assert_eq!(
+            should_pace_with_fifo(false, true, false, false),
+            !PACES_REDRAW
+        );
     }
 }

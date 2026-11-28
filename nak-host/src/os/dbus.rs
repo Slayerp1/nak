@@ -40,11 +40,13 @@ pub struct Header {
     pub body_at      : usize,
 }
 
-/// The socket path of a bus address, the first `unix:path=` of its list.
+/// The socket path of a bus address, the first `unix:path=` entry of its list.
 pub fn find_unix_path(address: &str) -> Option<PathBuf> {
-    let first = address.split(';').next()?;
-    let path = first.strip_prefix(UNIX_PATH_PREFIX)?.split(',').next()?;
-    Some(PathBuf::from(path))
+    address
+        .split(';')
+        .find_map(|entry| entry.strip_prefix(UNIX_PATH_PREFIX)?.split(',').next())
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Opens the bus at `path` as `uid` and sends `Hello` with `HELLO_SERIAL`, so the next call can follow at once.
@@ -326,5 +328,10 @@ mod tests {
                 }
             }
         }
+        assert_eq!(
+            find_unix_path("unix:abstract=/tmp/a;unix:path=/run/user/1000/bus,guid=1"),
+            Some(PathBuf::from("/run/user/1000/bus"))
+        );
+        assert_eq!(find_unix_path("unix:path=,guid=1"), None);
     }
 }

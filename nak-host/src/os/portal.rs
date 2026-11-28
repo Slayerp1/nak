@@ -5,6 +5,7 @@
 
 use std::env;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
@@ -13,6 +14,8 @@ use nak_abi::{ENV_DARK, ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION};
 use super::dbus::{self, ERROR, METHOD_RETURN, SIGNAL};
 
 const SESSION_BUS_VARIABLE: &str = "DBUS_SESSION_BUS_ADDRESS";
+const RUNTIME_DIR_VARIABLE: &str = "XDG_RUNTIME_DIR";
+const RUNTIME_BUS_NAME: &str = "bus";
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_SETUP_MESSAGES: usize = 64;
 const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
@@ -47,6 +50,15 @@ const ANIMATIONS_OFF: u32 = 0;
 
 static ENV_FLAGS: AtomicU16 = AtomicU16::new(0);
 
+/// The socket path of the session bus, from `DBUS_SESSION_BUS_ADDRESS` or `$XDG_RUNTIME_DIR/bus`.
+pub fn find_session_bus() -> Option<PathBuf> {
+    if let Some(address) = env::var_os(SESSION_BUS_VARIABLE) {
+        return dbus::find_unix_path(address.to_str()?);
+    }
+    let runtime_dir = env::var_os(RUNTIME_DIR_VARIABLE)?;
+    (!runtime_dir.is_empty()).then(|| PathBuf::from(runtime_dir).join(RUNTIME_BUS_NAME))
+}
+
 /// The `ENV_*` flags of the settings the portal reported last, 0 before it answers and on a desktop without it.
 pub fn read_env_flags() -> u16 {
     ENV_FLAGS.load(Ordering::Relaxed)
@@ -54,11 +66,9 @@ pub fn read_env_flags() -> u16 {
 
 /// Reads the watched settings, then follows their changes on this thread until the bus closes, and calls `on_change`
 /// after every change of the flags.
-pub fn watch_settings(uid: u32, on_change: impl Fn()) -> io::Result<()> {
-    let address = env::var(SESSION_BUS_VARIABLE).map_err(io::Error::other)?;
-    let path = dbus::find_unix_path(&address)
-        .ok_or_else(|| io::Error::other("a session bus address with no unix path"))?;
-    let mut bus = dbus::connect(&path, uid, CALL_TIMEOUT)?;
+// @INVARIANT The bus path comes from the caller, because the Vulkan worker can remove a variable while this thread runs
+pub fn watch_settings(bus_path: &Path, uid: u32, on_change: impl Fn()) -> io::Result<()> {
+    let mut bus = dbus::connect(bus_path, uid, CALL_TIMEOUT)?;
     let mut calls = Vec::new();
     for (serial, rule) in (FIRST_MATCH_SERIAL..).zip(MATCH_RULES) {
         let body = dbus::build_text_body(&[rule]);
@@ -119,8 +129,10 @@ fn publish(settings: &[Option<u32>; WATCHED.len()], on_change: &impl Fn()) {
 fn calculate_env_flags(settings: &[Option<u32>; WATCHED.len()]) -> u16 {
     let is_dark = settings[COLOR_SCHEME] == Some(PREFER_DARK);
     let is_high_contrast = settings[CONTRAST] == Some(HIGH_CONTRAST);
-    let is_reduced_motion = settings[REDUCED_MOTION] == Some(REDUCE_MOTION)
-        || settings[ENABLE_ANIMATIONS] == Some(ANIMATIONS_OFF);
+    let is_reduced_motion = match settings[REDUCED_MOTION] {
+        Some(value) => value == REDUCE_MOTION,
+        None => settings[ENABLE_ANIMATIONS] == Some(ANIMATIONS_OFF),
+    };
     [
         (is_dark, ENV_DARK),
         (is_high_contrast, ENV_HIGH_CONTRAST),
@@ -239,5 +251,13 @@ mod tests {
                 }
             }
         }
+        assert_eq!(
+            calculate_env_flags(&[Some(PREFER_DARK), None, Some(0), Some(ANIMATIONS_OFF)]),
+            ENV_DARK
+        );
+        assert_eq!(
+            calculate_env_flags(&[None, Some(HIGH_CONTRAST), None, Some(ANIMATIONS_OFF)]),
+            ENV_HIGH_CONTRAST | ENV_REDUCED_MOTION
+        );
     }
 }

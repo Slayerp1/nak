@@ -396,10 +396,6 @@ mod tests {
 
     use super::{Action, format_help, parse_options};
 
-    fn parse(args: &[&str]) -> Result<Action, String> {
-        parse_options(args.iter().map(OsString::from).collect())
-    }
-
     #[test]
     fn a_dash_argument_is_a_flag_and_not_the_folder_or_a_value() {
         assert!(matches!(parse(&["-v"]), Err(message) if message == "unknown option '-v'"));
@@ -539,5 +535,9 @@ mod tests {
                 "{flag}"
             );
         }
+    }
+
+    fn parse(args: &[&str]) -> Result<Action, String> {
+        parse_options(args.iter().map(OsString::from).collect())
     }
 }

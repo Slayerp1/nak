@@ -2213,7 +2213,7 @@ fn per_ip_table_sweeps_idle_slash64_entries_at_capacity_and_housekeeping() {
         .unwrap();
     drop(retained_peer);
 
-    for subnet in 0..1100u16 {
+    for subnet in 0..4096u16 {
         let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, subnet, 1, 0, 0, 0, 1));
         let guard = shared.admit_tcp(IpKey::from_ip(ip), t0).unwrap();
         drop(guard);

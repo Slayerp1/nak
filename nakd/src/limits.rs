@@ -311,11 +311,14 @@ impl SharedLimits {
         if self.is_over_memory_cap() {
             return Err(RejectionReason::MemoryCap);
         }
-        if !try_increment_bounded(&self.active_connections, self.limits.max_connections) {
+        if self.active_connections.load(Ordering::Relaxed) >= self.limits.max_connections {
             return Err(RejectionReason::MaxConnections);
         }
         if !try_increment_bounded(&self.active_tcp_connections, self.max_tcp_connections) {
-            self.active_connections.fetch_sub(1, Ordering::Relaxed);
+            return Err(RejectionReason::MaxConnections);
+        }
+        if !try_increment_bounded(&self.active_connections, self.limits.max_connections) {
+            self.active_tcp_connections.fetch_sub(1, Ordering::Relaxed);
             return Err(RejectionReason::MaxConnections);
         }
         let counters = self.try_claim_ip(ip_key, now, true).inspect_err(|_| {

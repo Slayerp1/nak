@@ -10,38 +10,6 @@ use crate::test_support::{NOW, OTHER_KEY, PUBLISHER_KEY, SERVER_KEY, TempDir, bu
 
 const NOT_AFTER: u64 = NOW + 30 * SECS_PER_DAY;
 
-struct Fixture {
-    site: TempDir,
-    keys: TempDir,
-}
-
-impl Fixture {
-    fn new(label: &str) -> Self {
-        let site = TempDir::create(&format!("{label}-site"));
-        site.write("index.nak", &build_image(&PUBLISHER_KEY, None));
-        site.write("hello.nak", &build_image(&PUBLISHER_KEY, None));
-        let keys = TempDir::create(&format!("{label}-keys"));
-        keys.write("publisher.key", &PUBLISHER_KEY);
-        keys.write("server.key", &SERVER_KEY);
-        Self { site, keys }
-    }
-
-    fn write_delegation(&self, cert: &[u8]) -> KeyFiles {
-        KeyFiles::Delegation {
-            cert: self.keys.write("cert.der", cert),
-            server_key: self.keys.path().join("server.key"),
-        }
-    }
-
-    fn publisher_key(&self) -> KeyFiles {
-        KeyFiles::Publisher(self.keys.path().join("publisher.key"))
-    }
-
-    fn prepare(&self, binds: &[&str], keys: KeyFiles, now: u64) -> Result<Site, String> {
-        prepare_target(self.site.path().to_owned(), binds, keys, now)
-    }
-}
-
 #[test]
 fn a_loopback_bind_signs_a_dev_delegation_for_the_loopback_names() {
     let fixture = Fixture::new("dev");
@@ -361,6 +329,10 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         );
         assert!(sizing.max_tcp_connections >= MIN_TCP_CONNECTIONS, "{row}");
         assert!(sizing.max_open_files >= MIN_OPEN_FILES, "{row}");
+        assert!(
+            (MIN_DISK_WORKERS..=MAX_DISK_WORKERS).contains(&sizing.disk_workers),
+            "{row}"
+        );
         let Some(limit) = open_file_limit else {
             continue;
         };
@@ -371,7 +343,10 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
             sizing
         } else {
             assert!(sizing.max_tcp_connections < limits.max_connections, "{row}");
-            assert_eq!(sizing.format_notices().len(), 2, "{row}");
+            let notices = sizing.format_notices();
+            assert_eq!(notices.len(), 2, "{row}");
+            assert!(notices[1].contains(&sizing.wanted_fds.to_string()), "{row}");
+            assert!(notices[1].contains(NOFILE_HINT), "{row}");
             ServerSizing::calculate(
                 &limits,
                 binds,
@@ -394,11 +369,47 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
     assert!(large_sizing.max_open_files > small_sizing.max_open_files);
     assert!(large_sizing.ticket_capacity > small_sizing.ticket_capacity);
     assert!(large_sizing.expected_token_uses > small_sizing.expected_token_uses);
+    assert_eq!(
+        (floors.disk_workers, large_sizing.disk_workers),
+        (MIN_DISK_WORKERS, MAX_DISK_WORKERS)
+    );
 
     let error = ServerSizing::calculate(&small, 1, 8, 8, Some(100)).unwrap_err();
     let in_full = ServerSizing::calculate(&small, 1, 8, 8, None).unwrap();
     assert!(error.contains(&in_full.wanted_fds.to_string()), "{error}");
     assert!(error.contains(NOFILE_HINT), "{error}");
+}
+
+struct Fixture {
+    site: TempDir,
+    keys: TempDir,
+}
+
+impl Fixture {
+    fn new(label: &str) -> Self {
+        let site = TempDir::create(&format!("{label}-site"));
+        site.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+        site.write("hello.nak", &build_image(&PUBLISHER_KEY, None));
+        let keys = TempDir::create(&format!("{label}-keys"));
+        keys.write("publisher.key", &PUBLISHER_KEY);
+        keys.write("server.key", &SERVER_KEY);
+        Self { site, keys }
+    }
+
+    fn write_delegation(&self, cert: &[u8]) -> KeyFiles {
+        KeyFiles::Delegation {
+            cert: self.keys.write("cert.der", cert),
+            server_key: self.keys.path().join("server.key"),
+        }
+    }
+
+    fn publisher_key(&self) -> KeyFiles {
+        KeyFiles::Publisher(self.keys.path().join("publisher.key"))
+    }
+
+    fn prepare(&self, binds: &[&str], keys: KeyFiles, now: u64) -> Result<Site, String> {
+        prepare_target(self.site.path().to_owned(), binds, keys, now)
+    }
 }
 
 fn prepare_target(

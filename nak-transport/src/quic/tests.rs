@@ -25,36 +25,6 @@ use crate::{PeerDelegationError, read_peer_delegation, wrap_ed25519_pkcs8};
 const SERVER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
 const CLIENT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 50_000);
 
-struct Side {
-    endpoint: Endpoint,
-    connections: HashMap<ConnectionHandle, Connection>,
-    validated: Vec<bool>,
-}
-
-struct QuicPair {
-    now: Instant,
-    client: Side,
-    server: Side,
-}
-
-#[rustfmt::skip]
-#[derive(Clone)]
-struct Rejection {
-    name        : &'static str,
-    chain       : Vec<Vec<u8>>,
-    signing_key : [u8; 32],
-    expected    : Option<[u8; 32]>,
-    client_now  : u64,
-    server_name : &'static str,
-    error       : TransportErrorCode,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Outcome {
-    Connected,
-    Lost(TransportErrorCode),
-}
-
 #[test]
 fn a_full_handshake_trusts_the_leaf_only_for_its_names_its_publisher_and_its_time() {
     let publisher = derive_pubkey(&PUBLISHER_KEY);
@@ -215,6 +185,12 @@ fn early_data_replayed_to_a_second_endpoint_finds_its_ticket_spent() {
     }
 }
 
+struct QuicPair {
+    now: Instant,
+    client: Side,
+    server: Side,
+}
+
 impl QuicPair {
     fn new(server_config: Arc<quinn_proto::ServerConfig>) -> Self {
         Self {
@@ -280,6 +256,12 @@ impl QuicPair {
         }
         outcome.expect("the handshake ended")
     }
+}
+
+struct Side {
+    endpoint: Endpoint,
+    connections: HashMap<ConnectionHandle, Connection>,
+    validated: Vec<bool>,
 }
 
 impl Side {
@@ -363,6 +345,24 @@ impl Side {
         }
         replies
     }
+}
+
+#[rustfmt::skip]
+#[derive(Clone)]
+struct Rejection {
+    name        : &'static str,
+    chain       : Vec<Vec<u8>>,
+    signing_key : [u8; 32],
+    expected    : Option<[u8; 32]>,
+    client_now  : u64,
+    server_name : &'static str,
+    error       : TransportErrorCode,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Connected,
+    Lost(TransportErrorCode),
 }
 
 fn build_server(leaf: Vec<u8>) -> Arc<quinn_proto::ServerConfig> {

@@ -16,15 +16,15 @@ use nak_transport::{DelegationCheckError, verify_delegation};
 use crate::catalog::{Catalog, read_single_file_stem};
 use crate::static_files::StaticDir;
 
-const CLOCK_SKEW_SECS: u64 = 5 * 60;
-pub(crate) const SECS_PER_DAY: u64 = 86_400;
-const DEV_DELEGATION_DAYS: u64 = 90;
-const EXPIRY_WARNING_DAYS: u64 = 14;
-const KEY_SIZE: usize = 32;
 pub const DEFAULT_MAX_MEMORY_MIB: usize = 512;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
 pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
 pub const DEFAULT_MAX_HANDSHAKES_PER_IP: u32 = 128;
+pub(crate) const SECS_PER_DAY: u64 = 86_400;
+const CLOCK_SKEW_SECS: u64 = 5 * 60;
+const DEV_DELEGATION_DAYS: u64 = 90;
+const EXPIRY_WARNING_DAYS: u64 = 14;
+const KEY_SIZE: usize = 32;
 const LOOPBACK_SANS: [DelegationSan<'static>; 3] = [
     DelegationSan::Dns("localhost"),
     DelegationSan::Ipv4([127, 0, 0, 1]),

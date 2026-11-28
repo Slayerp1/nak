@@ -1,4 +1,4 @@
-//! Static asset resolver and sans-IO chunked file reader for `StaticDir` `QUERY` requests.
+//! Static asset resolver and chunked file reader for `StaticDir` `QUERY` jobs on local storage.
 //! Enforces canonical containment inside each app's asset root and reads regular files off `mio` threads.
 
 use std::fs::{self, File, OpenOptions};
@@ -17,7 +17,6 @@ use crate::core::TcpId;
 use crate::limits::OpenFileGuard;
 
 pub(crate) const STATIC_CHUNK_SIZE: usize = 64 * 1024;
-const FORBIDDEN_SUFFIXES: [&[u8]; 4] = [b".key", b".pem", b".nak", b".sym"];
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StaticOpenError {
@@ -51,7 +50,7 @@ pub(crate) struct StaticReader {
 }
 
 impl StaticReader {
-    pub(crate) fn read_next_chunk(mut self) -> Result<(Bytes, Option<Self>), ()> {
+    fn read_next_chunk(mut self) -> Result<(Bytes, Option<Self>), ()> {
         let target = self.remaining.min(STATIC_CHUNK_SIZE);
         let chunk = read_full_chunk(&mut self.file, target).map_err(|_| ())?;
         if chunk.len() < target {
@@ -162,7 +161,7 @@ impl StaticDir {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(StaticOpenError::NotFound)?;
-        if has_forbidden_suffix(file_name.as_bytes()) {
+        if is_forbidden_file_name(file_name) {
             return Err(StaticOpenError::NotFound);
         }
         if self.startup_canon_key.as_deref() == Some(canon_file.as_path())
@@ -228,20 +227,22 @@ impl StaticDir {
     }
 }
 
-/// Layer 1 raw segment check rejecting `..`, `\`, NUL, colon, empty segments, dotfiles, trailing `.`/`' '`, and Win32 devices.
+/// Layer 1 raw segment check rejecting `..`, `\`, NUL, colon, `~`, empty segments, dotfiles, trailing `.`/`' '`, and devices.
 fn validate_raw_relative_path(raw_path: &str) -> Result<PathBuf, StaticOpenError> {
     let rel = raw_path
         .strip_prefix('/')
         .ok_or(StaticOpenError::NotFound)?;
-    if rel.is_empty() || rel.ends_with('/') {
-        return Err(StaticOpenError::NotFound);
-    }
     let mut out = PathBuf::new();
+    let mut last_seg = "";
     for seg in rel.split('/') {
         if !is_safe_segment(seg) {
             return Err(StaticOpenError::NotFound);
         }
+        last_seg = seg;
         out.push(seg);
+    }
+    if is_forbidden_file_name(last_seg) {
+        return Err(StaticOpenError::NotFound);
     }
     Ok(out)
 }
@@ -270,21 +271,37 @@ fn validate_canonical_relative(
     Ok(())
 }
 
+// @SECURITY Reject `~` alongside `.` prefixes so Unix `realpath` over NTFS, DrvFS, FAT, or SMB mounts cannot
+// resolve DOS 8.3 or Samba short-name aliases (`GIT~1`, `HIDDEN~1`, `KEY~1`) to hidden dotfiles or backup files
 fn is_safe_segment(seg: &str) -> bool {
     !seg.is_empty()
         && !seg.starts_with('.')
         && !seg.ends_with(['.', ' '])
         && !seg
             .bytes()
-            .any(|byte| matches!(byte, b'/' | b'\\' | 0 | b':'))
+            .any(|byte| matches!(byte, b'\\' | 0 | b':' | b'~'))
         && !is_windows_device_name(seg)
 }
 
-fn has_forbidden_suffix(file_name: &[u8]) -> bool {
-    FORBIDDEN_SUFFIXES.iter().any(|suffix| {
-        file_name.len() >= suffix.len()
-            && file_name[file_name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-    })
+// @SECURITY Fold each character through lowercase then uppercase so Unicode casefold mounts (`ext4 +F`, APFS)
+// map both Kelvin `U+212A` and long-s `U+017F` to ASCII `K` and `S` without directory scans, and block `.key.`
+// or `.pem.` backup names (`dev.key.bak`, `privkey.pem.1`) alongside terminal `.key`, `.pem`, `.nak`, and `.sym`
+fn is_forbidden_file_name(file_name: &str) -> bool {
+    let folded: String = file_name
+        .chars()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .collect();
+    let mut parts = folded.split('.');
+    let _stem = parts.next();
+    let mut last = None;
+    for ext in parts {
+        if matches!(ext, "KEY" | "PEM") {
+            return true;
+        }
+        last = Some(ext);
+    }
+    matches!(last, Some("NAK" | "SYM"))
 }
 
 #[cfg(unix)]

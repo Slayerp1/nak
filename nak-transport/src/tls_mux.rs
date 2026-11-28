@@ -8,9 +8,10 @@ use rustls::Connection;
 
 use nak_abi::wire::ALPN_NAK_1;
 
-use crate::{MIN_WRITE_ROOM, MuxError, MuxEvent, MuxRole, TcpMux};
+use crate::{IDLE_TIMEOUT, MIN_WRITE_ROOM, MuxError, MuxEvent, MuxRole, TcpMux};
 
 pub const TLS_MUX_SCRATCH_SIZE: usize = 64 * 1024;
+const TLS_RECORD_HEADER_SIZE: usize = 5;
 
 const _: () = assert!(
     TLS_MUX_SCRATCH_SIZE >= MIN_WRITE_ROOM,
@@ -31,8 +32,10 @@ pub enum TlsMuxError {
 pub struct TlsMux {
     tls                  : Connection,
     mux                  : TcpMux,
+    framer               : RecordFramer,
     tls_buffered         : usize,
     partial_record_since : Option<Instant>,
+    write_stall_since    : Option<Instant>,
     is_ready             : bool,
     is_closing           : bool,
 }
@@ -48,8 +51,10 @@ impl TlsMux {
         Self {
             tls,
             mux: TcpMux::new(role, now),
+            framer: RecordFramer::default(),
             tls_buffered: 0,
             partial_record_since: None,
+            write_stall_since: None,
             is_ready: false,
             is_closing: false,
         }
@@ -68,7 +73,7 @@ impl TlsMux {
     }
 
     pub fn buffered_bytes(&self) -> usize {
-        self.mux.buffered_bytes() + self.tls_buffered
+        self.mux.buffered_bytes() + self.framer.buffered_bytes() + self.tls_buffered
     }
 
     /// Earliest start time of an incomplete post-handshake TLS record or incomplete mux frame.
@@ -77,6 +82,11 @@ impl TlsMux {
             .into_iter()
             .flatten()
             .min()
+    }
+
+    /// Deadline after which a socket blocked in `WouldBlock` without draining a single ciphertext byte expires.
+    pub fn write_stall_deadline(&self) -> Option<Instant> {
+        self.write_stall_since.map(|since| since + IDLE_TIMEOUT)
     }
 
     pub fn is_ready(&self) -> bool {
@@ -110,31 +120,67 @@ impl TlsMux {
 
     pub fn close(&mut self) {
         self.tls.send_close_notify();
+        self.framer = RecordFramer::default();
         self.tls_buffered = 0;
         self.partial_record_since = None;
+        self.write_stall_since = None;
         self.is_closing = true;
     }
 
     /// Flushes queued mux frames and TLS records to `out`, preserving buffered TLS records if `out` blocks.
     pub fn write_tls(&mut self, scratch: &mut [u8], out: &mut dyn Write) -> io::Result<()> {
+        let mut unlimited = usize::MAX;
+        let now = self.mux.last_activity();
+        self.write_tls_bounded(scratch, out, now, &mut unlimited)
+            .map(|_| ())
+    }
+
+    /// Flushes up to `*budget` ciphertext bytes to `out`, returning `Ok(true)` when stopped by `*budget` with work left.
+    pub fn write_tls_bounded(
+        &mut self,
+        scratch: &mut [u8],
+        out: &mut dyn Write,
+        now: Instant,
+        budget: &mut usize,
+    ) -> io::Result<bool> {
         loop {
             while self.tls.wants_write() {
+                if *budget == 0 {
+                    return Ok(true);
+                }
                 match self.tls.write_tls(out) {
                     Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                    Ok(written) => self.tls_buffered = self.tls_buffered.saturating_sub(written),
+                    Ok(written) => {
+                        *budget = budget.saturating_sub(written);
+                        self.tls_buffered = self.tls_buffered.saturating_sub(written);
+                        self.write_stall_since = None;
+                        if !self.is_closing {
+                            // Outbound socket progress keeps slow multi-megabyte downloads alive past `IDLE_TIMEOUT`
+                            self.mux.touch_activity(now);
+                        }
+                    }
                     Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        if error.kind() == ErrorKind::WouldBlock && !self.is_closing {
+                            self.write_stall_since.get_or_insert(now);
+                        }
+                        return Err(error);
+                    }
                 }
             }
             self.tls_buffered = 0;
+            self.write_stall_since = None;
             if !self.is_ready || self.is_closing {
-                return Ok(());
+                return Ok(false);
+            }
+            if *budget == 0 {
+                return Ok(self.mux.has_pending_write());
             }
             // @INVARIANT `poll_write` consumes mux frames permanently, so only pull another batch after `rustls` flushes
             // its current send buffer
-            let len = self.mux.poll_write(scratch);
+            let len = self.mux.poll_write_at(scratch, now);
             if len == 0 {
-                return Ok(());
+                return Ok(false);
             }
             self.tls.writer().write_all(&scratch[..len])?;
             self.tls_buffered = len;
@@ -150,7 +196,12 @@ impl TlsMux {
         let mut rest = bytes;
         while !rest.is_empty() {
             let was_ready = self.is_ready;
-            self.tls.read_tls(&mut rest).map_err(TlsMuxError::Io)?;
+            let before = rest;
+            let consumed = self.tls.read_tls(&mut rest).map_err(TlsMuxError::Io)?;
+            if consumed == 0 {
+                break;
+            }
+            let completed_record = self.framer.advance(&before[..consumed]);
             let io_state = self.tls.process_new_packets().map_err(TlsMuxError::Tls)?;
             self.tls_buffered = io_state.tls_bytes_to_write();
             if !self.is_ready && !self.tls.is_handshaking() {
@@ -161,7 +212,6 @@ impl TlsMux {
                 self.is_ready = true;
                 self.mux.touch_activity(now);
             }
-            let mut has_plaintext = false;
             loop {
                 let mut reader = self.tls.reader();
                 let plaintext = match reader.fill_buf() {
@@ -170,18 +220,66 @@ impl TlsMux {
                     Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                     Err(error) => return Err(TlsMuxError::Io(error)),
                 };
-                has_plaintext = true;
                 let len = plaintext.len();
                 let fed = self.mux.feed_bytes(plaintext, now);
                 reader.consume(len);
                 events.extend(fed.map_err(TlsMuxError::Mux)?);
             }
-            if has_plaintext {
+            if self.framer.buffered_bytes() == 0 {
                 self.partial_record_since = None;
-            } else if was_ready && io_state.tls_bytes_to_write() == 0 {
-                self.partial_record_since.get_or_insert(now);
+            } else if self.is_ready {
+                if completed_record || !was_ready {
+                    self.partial_record_since = Some(now);
+                } else {
+                    self.partial_record_since.get_or_insert(now);
+                }
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct RecordFramer {
+    header: [u8; TLS_RECORD_HEADER_SIZE],
+    header_len: u8,
+    body_len: usize,
+    body_read: usize,
+}
+
+impl RecordFramer {
+    fn buffered_bytes(&self) -> usize {
+        self.header_len as usize + self.body_read
+    }
+
+    fn advance(&mut self, mut bytes: &[u8]) -> bool {
+        let mut completed_record = false;
+        while !bytes.is_empty() {
+            if (self.header_len as usize) < TLS_RECORD_HEADER_SIZE {
+                let idx = self.header_len as usize;
+                self.header[idx] = bytes[0];
+                self.header_len += 1;
+                bytes = &bytes[1..];
+                if (self.header_len as usize) == TLS_RECORD_HEADER_SIZE {
+                    self.body_len = u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
+                    self.body_read = 0;
+                    if self.body_len == 0 {
+                        self.header_len = 0;
+                        completed_record = true;
+                    }
+                }
+            } else {
+                let take = bytes.len().min(self.body_len - self.body_read);
+                self.body_read += take;
+                bytes = &bytes[take..];
+                if self.body_read == self.body_len {
+                    self.header_len = 0;
+                    self.body_len = 0;
+                    self.body_read = 0;
+                    completed_record = true;
+                }
+            }
+        }
+        completed_record
     }
 }

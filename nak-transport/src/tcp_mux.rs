@@ -19,7 +19,6 @@ use crate::{IDLE_TIMEOUT, KEEP_ALIVE_INTERVAL};
 /// Minimum `poll_write` buffer capacity (fits a maximum-size opening `HEADERS` plus its trailing control frames).
 pub const MIN_WRITE_ROOM: usize =
     FRAME_HEADER_SIZE + MAX_REQUEST_HEADERS_BYTES as usize + OPENING_TAIL_SIZE;
-
 const FRAME_HEADER_SIZE: usize = size_of::<MuxFrameHeader>();
 /// Space reserved after a client's opening `HEADERS` for its initial `CREDIT` and optional `STOP` frames.
 const OPENING_TAIL_SIZE: usize = 2 * FRAME_HEADER_SIZE;
@@ -83,7 +82,6 @@ pub struct TcpMux {
     /// Client streams waiting for connection credit in FIFO order.
     credit_waiters : VecDeque<u32>,
     inbound        : Vec<u8>,
-    queued_bytes   : usize,
     partial_since  : Option<Instant>,
     last_activity  : Instant,
     next_ping_at   : Option<Instant>,
@@ -111,7 +109,6 @@ impl TcpMux {
             ready: VecDeque::new(),
             credit_waiters: VecDeque::new(),
             inbound: Vec::new(),
-            queued_bytes: 0,
             partial_since: None,
             last_activity: now,
             next_ping_at: None,
@@ -145,7 +142,6 @@ impl TcpMux {
         });
         stream.outgoing.push_back(Outgoing::Headers(headers));
         stream.is_fin_queued = fin_after_headers;
-        self.queued_bytes += headers_len;
         self.streams.insert(stream_id, stream);
         self.schedule(stream_id);
         Some(stream_id)
@@ -168,7 +164,6 @@ impl TcpMux {
             return;
         }
         if !bytes.is_empty() {
-            self.queued_bytes += bytes.len();
             stream.outgoing.push_back(Outgoing::Data { bytes, sent: 0 });
         }
         stream.is_fin_queued = fin;
@@ -187,7 +182,6 @@ impl TcpMux {
         if !is_valid {
             return;
         }
-        self.queued_bytes += headers.len();
         stream.response_headers += 1;
         stream.outgoing.push_back(Outgoing::Headers(headers));
         self.schedule(stream_id);
@@ -200,7 +194,7 @@ impl TcpMux {
     }
 
     pub fn buffered_bytes(&self) -> usize {
-        self.inbound.len() + self.queued_bytes
+        self.inbound.len()
     }
 
     pub fn partial_frame_since(&self) -> Option<Instant> {
@@ -213,10 +207,6 @@ impl TcpMux {
             || self.conn_credit.pending > 0
             || !self.control.is_empty()
             || !self.ready.is_empty()
-    }
-
-    pub fn touch_activity(&mut self, now: Instant) {
-        self.last_activity = now;
     }
 
     pub fn is_credit_paused(&self) -> bool {
@@ -323,7 +313,6 @@ impl TcpMux {
         if !matches!(stream.send, SendHalf::Open | SendHalf::Stopped) {
             return;
         }
-        self.queued_bytes -= stream.unsent_len();
         if !stream.is_opening_sent {
             self.streams.remove(&stream_id);
             self.unopened
@@ -337,6 +326,7 @@ impl TcpMux {
             return;
         }
         stream.outgoing.clear();
+        stream.data_blocked_since = None;
         stream.is_fin_queued = false;
         stream.send = SendHalf::ResetSent;
         self.control
@@ -394,6 +384,42 @@ impl TcpMux {
     }
 
     pub fn poll_write(&mut self, out: &mut [u8]) -> usize {
+        self.poll_write_at(out, self.last_activity)
+    }
+
+    pub fn poll_timeout(&self) -> Option<Instant> {
+        let idle_at = self.last_activity + IDLE_TIMEOUT;
+        let stall_at = self.find_data_stall_deadline();
+        [Some(idle_at), self.next_ping_at, stall_at]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    pub fn handle_timeout(&mut self, now: Instant) -> Result<(), MuxError> {
+        if now >= self.last_activity + IDLE_TIMEOUT
+            || self.find_data_stall_deadline().is_some_and(|at| now >= at)
+        {
+            return Err(MuxError::IdleTimeout);
+        }
+        if let Some(ping_at) = self.next_ping_at
+            && now >= ping_at
+        {
+            self.pending_ping = true;
+            self.next_ping_at = Some(now + KEEP_ALIVE_INTERVAL);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn touch_activity(&mut self, now: Instant) {
+        self.last_activity = now;
+    }
+
+    pub(crate) fn last_activity(&self) -> Instant {
+        self.last_activity
+    }
+
+    pub(crate) fn poll_write_at(&mut self, out: &mut [u8], now: Instant) -> usize {
         assert!(out.len() >= MIN_WRITE_ROOM);
         let mut written = 0;
         for (is_pending, kind) in [
@@ -422,7 +448,7 @@ impl TcpMux {
                 continue;
             };
             stream.is_queued = false;
-            let slice = self.write_slice(stream_id, &mut out[written..]);
+            let slice = self.write_slice(stream_id, &mut out[written..], now);
             written += slice.written;
             match slice.next {
                 SliceEnd::MoreReady => self.schedule(stream_id),
@@ -447,25 +473,12 @@ impl TcpMux {
         written
     }
 
-    pub fn poll_timeout(&self) -> Option<Instant> {
-        let idle_at = self.last_activity + IDLE_TIMEOUT;
-        Some(
-            self.next_ping_at
-                .map_or(idle_at, |ping_at| ping_at.min(idle_at)),
-        )
-    }
-
-    pub fn handle_timeout(&mut self, now: Instant) -> Result<(), MuxError> {
-        if now >= self.last_activity + IDLE_TIMEOUT {
-            return Err(MuxError::IdleTimeout);
-        }
-        if let Some(ping_at) = self.next_ping_at
-            && now >= ping_at
-        {
-            self.pending_ping = true;
-            self.next_ping_at = Some(now + KEEP_ALIVE_INTERVAL);
-        }
-        Ok(())
+    fn find_data_stall_deadline(&self) -> Option<Instant> {
+        self.streams
+            .values()
+            .filter_map(|stream| stream.data_blocked_since)
+            .min()
+            .map(|since| since + IDLE_TIMEOUT)
     }
 
     fn check_frame_header(&self, header: &MuxFrameHeader) -> Result<usize, MuxError> {
@@ -620,8 +633,8 @@ impl TcpMux {
                 }
                 // @SECURITY Retain the stream slot until the caller replies with `RESET` (RFC 9000 section 3.5) to bound
                 // active slots
-                self.queued_bytes -= stream.unsent_len();
                 stream.outgoing.clear();
+                stream.data_blocked_since = None;
                 stream.is_fin_queued = false;
                 stream.send = SendHalf::Stopped;
                 events.push(MuxEvent::Stopped {
@@ -646,6 +659,7 @@ impl TcpMux {
                     .checked_add(field)
                     .filter(|&credit| credit <= send_cap)
                     .ok_or(MuxError::Protocol("a stream CREDIT past the window"))?;
+                stream.data_blocked_since = None;
                 self.schedule(stream_id);
             }
             _ => return Err(MuxError::Protocol("an unknown frame kind")),
@@ -672,7 +686,7 @@ impl TcpMux {
         Ok(())
     }
 
-    fn write_slice(&mut self, stream_id: u32, out: &mut [u8]) -> Slice {
+    fn write_slice(&mut self, stream_id: u32, out: &mut [u8], now: Instant) -> Slice {
         let is_client = self.role == MuxRole::Client;
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return Slice::new(0, SliceEnd::Idle);
@@ -714,7 +728,6 @@ impl TcpMux {
                         stream.send_credit -= len as u32;
                         self.conn_credit.send -= len as u32;
                     }
-                    self.queued_bytes -= len;
                     stream.outgoing.pop_front();
                     if !stream.is_opening_sent {
                         // @INVARIANT Emit initial `CREDIT` and `STOP` right after opening `HEADERS` so frames cannot
@@ -751,6 +764,11 @@ impl TcpMux {
                                 SliceEnd::MoreReady
                             }
                         } else if stream.send_credit == 0 {
+                            // @SECURITY Track flow-control stalls per stream on `DATA` frames so cycling one active stream
+                            // or sending `PING` frames cannot hold 127 stalled streams open past `IDLE_TIMEOUT`
+                            if !is_client {
+                                stream.data_blocked_since.get_or_insert(now);
+                            }
                             SliceEnd::Idle
                         } else {
                             SliceEnd::WaitsForConnCredit
@@ -761,10 +779,12 @@ impl TcpMux {
                     written +=
                         write_frame(&mut out[written..], frame, &bytes[*sent..*sent + allowed]);
                     *sent += allowed;
-                    self.queued_bytes -= allowed;
                     stream.send_credit -= allowed as u32;
                     if is_client {
                         self.conn_credit.send -= allowed as u32;
+                    } else {
+                        stream.data_blocked_since =
+                            (*sent < bytes.len() && stream.send_credit == 0).then_some(now);
                     }
                     if *sent == bytes.len() {
                         stream.outgoing.pop_front();
@@ -893,23 +913,24 @@ impl ConnCredit {
 
 #[rustfmt::skip]
 struct MuxStream {
-    send             : SendHalf,
-    recv             : RecvHalf,
+    send               : SendHalf,
+    recv               : RecvHalf,
     /// True once the opening `HEADERS` frame has been emitted (always true on the server).
-    is_opening_sent  : bool,
-    outgoing         : VecDeque<Outgoing>,
-    is_fin_queued    : bool,
+    is_opening_sent    : bool,
+    outgoing           : VecDeque<Outgoing>,
+    data_blocked_since : Option<Instant>,
+    is_fin_queued      : bool,
     /// Remaining bytes this side may send (request bytes on the client, response body on the server).
-    send_credit      : u32,
-    opening_credit   : u32,
-    opening_stop     : Option<u32>,
+    send_credit        : u32,
+    opening_credit     : u32,
+    opening_stop       : Option<u32>,
     /// Credited bytes this side granted that the peer has not yet sent.
-    recv_window      : u32,
+    recv_window        : u32,
     /// Credited bytes `feed_bytes` delivered that the caller has not yet consumed.
-    recv_unconsumed  : u32,
+    recv_unconsumed    : u32,
     /// Count of response `HEADERS` frames sent (server) or received (client).
-    response_headers : u8,
-    is_queued        : bool,
+    response_headers   : u8,
+    is_queued          : bool,
 }
 
 impl MuxStream {
@@ -919,6 +940,7 @@ impl MuxStream {
             recv: RecvHalf::Open,
             is_opening_sent: true,
             outgoing: VecDeque::new(),
+            data_blocked_since: None,
             is_fin_queued: false,
             send_credit,
             opening_credit: 0,

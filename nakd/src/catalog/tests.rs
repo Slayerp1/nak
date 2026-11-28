@@ -25,6 +25,8 @@ fn the_catalog_of_a_folder_lists_the_root_app_first_and_the_slugs_in_order() {
     dir.write("broken.nak", &broken);
     dir.write("Upper.nak", &images[1].1);
     dir.write("notes.txt", &images[1].1);
+    #[cfg(unix)]
+    dir.write("aux.nak", &images[1].1);
     let mut notices = Vec::new();
     let catalog =
         Catalog::load_folder(dir.path(), &derive_pubkey(&PUBLISHER_KEY), &mut notices).unwrap();
@@ -45,7 +47,8 @@ fn the_catalog_of_a_folder_lists_the_root_app_first_and_the_slugs_in_order() {
         assert_eq!(entry.image_size() as usize, image.len(), "{stem}");
     }
     assert_eq!(entries[0].title, Some("Home"));
-    assert_eq!(notices.len(), 2, "{notices:?}");
+    let expected_notices = if cfg!(unix) { 3 } else { 2 };
+    assert_eq!(notices.len(), expected_notices, "{notices:?}");
     assert!(
         notices
             .iter()
@@ -55,6 +58,12 @@ fn the_catalog_of_a_folder_lists_the_root_app_first_and_the_slugs_in_order() {
         notices
             .iter()
             .any(|notice| notice.starts_with("Skipped Upper.nak"))
+    );
+    #[cfg(unix)]
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.starts_with("Skipped aux.nak"))
     );
 }
 
@@ -148,6 +157,7 @@ fn a_device_name_of_windows_matches_on_its_stem_in_any_case() {
         "app..nak",
         "app .nak",
         "app:alt.nak",
+        "HIDDEN~1.nak",
     ] {
         assert!(read_single_file_stem(Path::new(name)).is_err(), "{name}");
     }

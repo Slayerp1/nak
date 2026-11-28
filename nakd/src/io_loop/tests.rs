@@ -14,6 +14,305 @@ use crate::test_support::{PUBLISHER_KEY, TempDir, build_image, build_request};
 
 use super::*;
 
+#[test]
+fn an_accept_error_pauses_the_listener_without_spinning_and_drains_the_backlog_at_expiry() {
+    let (_dir, _keys, mut io_loop, addr) = start_test_loop("accept-pause");
+
+    let _first = std::net::TcpStream::connect(addr).unwrap();
+    let _second = std::net::TcpStream::connect(addr).unwrap();
+    let mut events = Events::with_capacity(16);
+    io_loop
+        .poll
+        .poll(&mut events, Some(Duration::from_secs(2)))
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.token() == Token(FIRST_LISTENER))
+    );
+
+    let started = Instant::now();
+    io_loop.accept_from(0, started, TCP_ACCEPT_BUDGET, |_| {
+        Err(io::Error::other("descriptor limit"))
+    });
+    assert_eq!(io_loop.accept_paused_until, Some(started + RETRY_PAUSE));
+    assert_eq!(
+        io_loop.find_next_deadline(started),
+        Some(started + RETRY_PAUSE)
+    );
+    assert!(io_loop.links.is_empty());
+
+    io_loop.resume_paused(started + Duration::from_millis(50));
+    assert_eq!(io_loop.accept_paused_until, Some(started + RETRY_PAUSE));
+    assert!(io_loop.links.is_empty());
+
+    io_loop.resume_paused(started + RETRY_PAUSE);
+    assert!(io_loop.accept_paused_until.is_none());
+    assert_eq!(
+        io_loop.find_next_deadline(started + RETRY_PAUSE),
+        Some(started + RETRY_PAUSE)
+    );
+    io_loop.drain_accepts(started + RETRY_PAUSE);
+    assert_eq!(io_loop.links.len(), 2);
+
+    // Per-turn accept budget stops before WouldBlock, re-queues the listener, and drains the rest next turn
+    let _third = std::net::TcpStream::connect(addr).unwrap();
+    let _fourth = std::net::TcpStream::connect(addr).unwrap();
+    while io_loop.links.len() < 3 {
+        if io_loop.accept_from(0, started + RETRY_PAUSE, 1, TcpListener::accept) {
+            io_loop.enqueue_listener(0);
+        }
+    }
+    while io_loop.links.len() < 4 {
+        io_loop.enqueue_listener(0);
+        assert_eq!(
+            io_loop.find_next_deadline(started + RETRY_PAUSE),
+            Some(started + RETRY_PAUSE)
+        );
+        io_loop.drain_accepts(started + RETRY_PAUSE);
+    }
+    assert_eq!(io_loop.links.len(), 4);
+}
+
+#[test]
+fn a_tcp_burst_past_the_read_budget_yields_between_turns_and_rearms_socket_readiness() {
+    let (_dir, _keys, mut io_loop, addr) = start_test_loop("tcp-budget");
+    let mut events = Events::with_capacity(16);
+    let now = Instant::now();
+
+    let (mut client_socket, mut client) =
+        connect_handshaked_tcp(&mut io_loop, &mut events, addr, now);
+    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+    let mut rx_buf = [0u8; 16 * 1024];
+    assert_eq!(io_loop.links.len(), 1);
+    assert!(io_loop.ready_reads.is_empty());
+
+    // Queue ~48 KiB of encrypted mux frames (within every OS's 64 KiB initial TCP window, above a 16 KiB test budget)
+    let test_budget = 16 * 1024;
+    for _ in 0..3 {
+        let body = vec![b'x'; 16 * 1024];
+        let payload = build_request(WIRE_OP_ACTION, b"", b"/post", b"", body.len() as u32);
+        let stream = client
+            .mux_mut()
+            .open_stream(payload, MUX_FILE_INITIAL_CREDIT, false)
+            .unwrap();
+        client.mux_mut().send_data(stream, body.into(), true);
+    }
+    let mut burst = Vec::new();
+    client.write_tls(&mut scratch, &mut burst).unwrap();
+    assert!(burst.len() > 2 * test_budget);
+    client_socket.set_nonblocking(false).unwrap();
+    client_socket.write_all(&burst).unwrap();
+    client_socket.set_nonblocking(true).unwrap();
+
+    let mut peek_buf = vec![0u8; 2 * test_budget];
+    while io_loop
+        .links
+        .values()
+        .next()
+        .unwrap()
+        .socket
+        .peek(&mut peek_buf)
+        .unwrap_or(0)
+        < 2 * test_budget
+    {
+        thread::yield_now();
+    }
+
+    // First turn stops at `test_budget` before `WouldBlock` and leaves the link scheduled with a zero-duration poll deadline
+    step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), test_budget);
+    assert_eq!(io_loop.ready_reads.len(), 1);
+    let check_now = Instant::now();
+    assert_eq!(io_loop.find_next_deadline(check_now), Some(check_now));
+
+    // Subsequent turns drain the socket to `WouldBlock` and clear `ready_reads`
+    while !io_loop.ready_reads.is_empty() {
+        while let Ok(len) = client_socket.read(&mut rx_buf) {
+            if len == 0 {
+                break;
+            }
+            client
+                .feed_tls(&rx_buf[..len], Instant::now(), &mut Vec::new())
+                .unwrap();
+        }
+        step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), test_budget);
+    }
+
+    // A fresh request on the same socket wakes mio Poll again (verifying Windows `AFD_POLL` re-armed on `WouldBlock`)
+    let list_stream = client
+        .mux_mut()
+        .open_stream(
+            build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0),
+            MUX_FILE_INITIAL_CREDIT,
+            true,
+        )
+        .unwrap();
+    client.write_tls(&mut scratch, &mut client_socket).unwrap();
+
+    let mut saw_fin = false;
+    while !saw_fin {
+        step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), TCP_READ_BUDGET);
+        let mut decoded = Vec::new();
+        while let Ok(len) = client_socket.read(&mut rx_buf) {
+            if len == 0 {
+                break;
+            }
+            client
+                .feed_tls(&rx_buf[..len], Instant::now(), &mut decoded)
+                .unwrap();
+        }
+        saw_fin = decoded
+            .iter()
+            .any(|event| matches!(event, MuxEvent::Fin { stream_id } if *stream_id == list_stream));
+    }
+}
+
+#[test]
+fn an_idle_timeout_closes_and_deregisters_the_expired_tcp_socket_without_touching_live_links() {
+    let (_dir, _keys, mut io_loop, addr) = start_test_loop("tcp-idle");
+    let mut events = Events::with_capacity(16);
+    let t0 = Instant::now();
+
+    let (mut expired, _expired_tls) = connect_handshaked_tcp(&mut io_loop, &mut events, addr, t0);
+    assert_eq!(io_loop.links.len(), 1);
+
+    let (_alive, _alive_tls) = connect_handshaked_tcp(
+        &mut io_loop,
+        &mut events,
+        addr,
+        t0 + Duration::from_secs(20),
+    );
+    assert_eq!(io_loop.links.len(), 2);
+
+    let expired_at = t0 + IDLE_TIMEOUT;
+    io_loop.core.handle_timeout(expired_at);
+    io_loop.flush_links(expired_at);
+    assert_eq!(io_loop.links.len(), 1);
+
+    expired.set_nonblocking(false).unwrap();
+    let mut probe = [0u8; 1];
+    assert_eq!(expired.read(&mut probe).unwrap(), 0);
+}
+
+#[test]
+fn paused_udp_ports_ignore_readable_events_sleep_until_retry_pause_and_resume_all_ports() {
+    let (_dir, _keys, mut io_loop, _addr) = start_test_loop("udp-pause");
+    let extra_socket =
+        bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), false).unwrap();
+    let extra_port =
+        UdpPort::new(extra_socket, io_loop.poll.registry(), Token(FIRST_UDP + 1)).unwrap();
+    io_loop.udp.push(extra_port);
+    io_loop.udp_queued.push(false);
+
+    let t0 = Instant::now();
+    io_loop.enqueue_udp(1);
+    io_loop.udp_paused_until = Some(t0 + RETRY_PAUSE);
+
+    // Readable events on port 0 are ignored while paused, and queued port 1 sleeps until RETRY_PAUSE
+    io_loop.serve_udp(0, true, false);
+    assert!(!io_loop.udp_queued[0]);
+    io_loop.drain_udp_reads(t0);
+    assert!(io_loop.udp_queued[1]);
+    assert_eq!(io_loop.find_next_deadline(t0), Some(t0 + RETRY_PAUSE));
+
+    io_loop.resume_paused(t0 + Duration::from_millis(50));
+    assert_eq!(io_loop.udp_paused_until, Some(t0 + RETRY_PAUSE));
+
+    io_loop.resume_paused(t0 + RETRY_PAUSE);
+    assert!(io_loop.udp_paused_until.is_none());
+    assert!(io_loop.udp_queued[0] && io_loop.udp_queued[1]);
+    assert_eq!(
+        io_loop.find_next_deadline(t0 + RETRY_PAUSE),
+        Some(t0 + RETRY_PAUSE)
+    );
+    io_loop.drain_udp_reads(t0 + RETRY_PAUSE);
+    assert!(io_loop.ready_udp.is_empty());
+}
+
+#[test]
+fn server_streams_multi_chunk_static_query_over_real_disk_pool_threads() {
+    let dir = TempDir::create("disk-pool-e2e");
+    dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+    let asset: Vec<u8> = (0..(256 * 1024)).map(|i| (i * 13 + 9) as u8).collect();
+    dir.write("bundle.bin", &asset);
+    let keys = TempDir::create("disk-pool-keys");
+    let options = ServeOptions {
+        target: dir.path().to_owned(),
+        binds: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        port: Some(0),
+        keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
+        limits: ServerLimits::default(),
+    };
+    let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
+    let server = Server::start(&site).unwrap();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.port());
+
+    let mut socket = std::net::TcpStream::connect(addr).unwrap();
+    let tls_config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
+    let mut client = TlsMux::new(
+        ClientConnection::new(tls_config, ServerName::try_from("127.0.0.1").unwrap()).unwrap(),
+        Instant::now(),
+    );
+    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+    let mut rx_buf = [0u8; 32 * 1024];
+    while !client.is_ready() || client.has_unsent() {
+        if client.has_unsent() {
+            client.write_tls(&mut scratch, &mut socket).unwrap();
+        }
+        if !client.is_ready() {
+            let len = socket.read(&mut rx_buf).unwrap();
+            assert!(len > 0);
+            client
+                .feed_tls(&rx_buf[..len], Instant::now(), &mut Vec::new())
+                .unwrap();
+        }
+    }
+
+    let stream = client
+        .mux_mut()
+        .open_stream(
+            build_request(WIRE_OP_QUERY, b"", b"/bundle.bin", b"", 0),
+            MUX_FILE_INITIAL_CREDIT,
+            true,
+        )
+        .unwrap();
+    client.write_tls(&mut scratch, &mut socket).unwrap();
+
+    let mut received = Vec::new();
+    let mut is_done = false;
+    while !is_done {
+        if client.mux().has_pending_write() || client.has_unsent() {
+            client.write_tls(&mut scratch, &mut socket).unwrap();
+        }
+        let len = socket.read(&mut rx_buf).unwrap();
+        assert!(len > 0);
+        let mut events = Vec::new();
+        client
+            .feed_tls(&rx_buf[..len], Instant::now(), &mut events)
+            .unwrap();
+        for event in events {
+            match event {
+                MuxEvent::Headers { stream_id, payload } if stream_id == stream => {
+                    received.extend_from_slice(&payload);
+                }
+                MuxEvent::Data { stream_id, payload } if stream_id == stream => {
+                    client.mux_mut().on_bytes_consumed(
+                        stream,
+                        payload.len() as u32,
+                        MUX_FILE_INITIAL_CREDIT,
+                        false,
+                    );
+                    received.extend_from_slice(&payload);
+                }
+                MuxEvent::Fin { stream_id } if stream_id == stream => is_done = true,
+                _ => {}
+            }
+        }
+    }
+    let head_size = size_of::<nak_abi::wire::ResponseHeader>();
+    assert_eq!(&received[head_size..], &asset[..]);
+}
+
 fn start_test_loop(name: &str) -> (TempDir, TempDir, IoLoop, SocketAddr) {
     let dir = TempDir::create(name);
     dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
@@ -53,7 +352,7 @@ fn step_io_loop_with_budget(
     budget: usize,
 ) {
     let timeout = io_loop
-        .next_deadline(now)
+        .find_next_deadline(now)
         .map(|at| at.saturating_duration_since(now))
         .unwrap_or(Duration::from_secs(2))
         .min(Duration::from_secs(2));
@@ -89,260 +388,4 @@ fn connect_handshaked_tcp(
         }
     }
     (socket, client)
-}
-
-#[test]
-fn an_accept_error_pauses_the_listener_without_spinning_and_drains_the_backlog_at_expiry() {
-    let (_dir, _keys, mut io_loop, addr) = start_test_loop("accept-pause");
-
-    let _first = std::net::TcpStream::connect(addr).unwrap();
-    let _second = std::net::TcpStream::connect(addr).unwrap();
-    let mut events = Events::with_capacity(16);
-    io_loop
-        .poll
-        .poll(&mut events, Some(Duration::from_secs(2)))
-        .unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|event| event.token() == Token(FIRST_LISTENER))
-    );
-
-    let started = Instant::now();
-    io_loop.accept_from(0, started, |_| Err(io::Error::other("descriptor limit")));
-    assert_eq!(io_loop.accept_paused_until, Some(started + RETRY_PAUSE));
-    assert_eq!(io_loop.next_deadline(started), Some(started + RETRY_PAUSE));
-    assert!(io_loop.links.is_empty());
-
-    io_loop.resume_paused(started + Duration::from_millis(50));
-    assert_eq!(io_loop.accept_paused_until, Some(started + RETRY_PAUSE));
-    assert!(io_loop.links.is_empty());
-
-    io_loop.resume_paused(started + RETRY_PAUSE);
-    assert!(io_loop.accept_paused_until.is_none());
-    assert_eq!(io_loop.links.len(), 2);
-
-    let _third = std::net::TcpStream::connect(addr).unwrap();
-    io_loop
-        .poll
-        .poll(&mut events, Some(Duration::from_secs(2)))
-        .unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|event| event.token() == Token(FIRST_LISTENER))
-    );
-    io_loop.accept(0, started + RETRY_PAUSE);
-    assert_eq!(io_loop.links.len(), 3);
-}
-
-#[test]
-fn a_tcp_burst_past_the_read_budget_yields_between_turns_and_rearms_socket_readiness() {
-    let (_dir, _keys, mut io_loop, addr) = start_test_loop("tcp-budget");
-    let mut events = Events::with_capacity(16);
-    let now = Instant::now();
-
-    let (mut client_socket, mut client) =
-        connect_handshaked_tcp(&mut io_loop, &mut events, addr, now);
-    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
-    let mut rx_buf = [0u8; 16 * 1024];
-    assert_eq!(io_loop.links.len(), 1);
-    assert!(io_loop.ready_reads.is_empty());
-
-    // Queue ~48 KiB of encrypted mux frames (within every OS's 64 KiB initial TCP window, above a 16 KiB test budget)
-    let test_budget = 16 * 1024;
-    for _ in 0..3 {
-        let body = vec![b'x'; 16 * 1024];
-        let payload = build_request(WIRE_OP_ACTION, b"", b"/post", b"", body.len() as u32);
-        let stream = client
-            .mux_mut()
-            .open_stream(payload, MUX_FILE_INITIAL_CREDIT, false)
-            .unwrap();
-        client.mux_mut().send_data(stream, body.into(), true);
-    }
-    let mut burst = Vec::new();
-    client.write_tls(&mut scratch, &mut burst).unwrap();
-    assert!(burst.len() > 2 * test_budget);
-    client_socket.set_nonblocking(false).unwrap();
-    client_socket.write_all(&burst).unwrap();
-    client_socket.set_nonblocking(true).unwrap();
-
-    // First turn stops at `test_budget` before `WouldBlock` and leaves the link scheduled with a zero-duration poll deadline
-    step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), test_budget);
-    assert_eq!(io_loop.ready_reads.len(), 1);
-    let check_now = Instant::now();
-    assert_eq!(io_loop.next_deadline(check_now), Some(check_now));
-
-    // Subsequent turns drain the socket to `WouldBlock` and clear `ready_reads`
-    for _ in 0..8 {
-        while let Ok(len) = client_socket.read(&mut rx_buf) {
-            if len == 0 {
-                break;
-            }
-            client
-                .feed_tls(&rx_buf[..len], Instant::now(), &mut Vec::new())
-                .unwrap();
-        }
-        if io_loop.ready_reads.is_empty() {
-            break;
-        }
-        step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), test_budget);
-    }
-    assert!(io_loop.ready_reads.is_empty());
-
-    // A fresh request on the same socket wakes mio Poll again (verifying Windows `AFD_POLL` re-armed on `WouldBlock`)
-    let list_stream = client
-        .mux_mut()
-        .open_stream(
-            build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0),
-            MUX_FILE_INITIAL_CREDIT,
-            true,
-        )
-        .unwrap();
-    client.write_tls(&mut scratch, &mut client_socket).unwrap();
-
-    let mut saw_fin = false;
-    for _ in 0..8 {
-        step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), TCP_READ_BUDGET);
-        let mut decoded = Vec::new();
-        while let Ok(len) = client_socket.read(&mut rx_buf) {
-            if len == 0 {
-                break;
-            }
-            client
-                .feed_tls(&rx_buf[..len], Instant::now(), &mut decoded)
-                .unwrap();
-        }
-        if decoded
-            .iter()
-            .any(|event| matches!(event, MuxEvent::Fin { stream_id } if *stream_id == list_stream))
-        {
-            saw_fin = true;
-            break;
-        }
-    }
-    assert!(saw_fin);
-}
-
-#[test]
-fn an_idle_timeout_closes_and_deregisters_the_expired_tcp_socket_without_touching_live_links() {
-    let (_dir, _keys, mut io_loop, addr) = start_test_loop("tcp-idle");
-    let mut events = Events::with_capacity(16);
-    let t0 = Instant::now();
-
-    let (mut expired, _expired_tls) = connect_handshaked_tcp(&mut io_loop, &mut events, addr, t0);
-    assert_eq!(io_loop.links.len(), 1);
-
-    let (_alive, _alive_tls) = connect_handshaked_tcp(
-        &mut io_loop,
-        &mut events,
-        addr,
-        t0 + Duration::from_secs(20),
-    );
-    assert_eq!(io_loop.links.len(), 2);
-
-    let expired_at = t0 + IDLE_TIMEOUT;
-    io_loop.core.handle_timeout(expired_at);
-    io_loop.flush_links(expired_at);
-    assert_eq!(io_loop.links.len(), 1);
-
-    expired.set_nonblocking(false).unwrap();
-    expired
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut probe = [0u8; 1];
-    assert_eq!(expired.read(&mut probe).unwrap(), 0);
-}
-
-#[test]
-fn server_streams_multi_chunk_static_query_over_real_disk_pool_threads() {
-    let dir = TempDir::create("disk-pool-e2e");
-    dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
-    let asset: Vec<u8> = (0..(256 * 1024)).map(|i| (i * 13 + 9) as u8).collect();
-    dir.write("bundle.bin", &asset);
-    let keys = TempDir::create("disk-pool-keys");
-    let options = ServeOptions {
-        target: dir.path().to_owned(),
-        binds: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-        port: Some(0),
-        keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
-        limits: ServerLimits::default(),
-    };
-    let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
-    let server = Server::start(&site).unwrap();
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.port());
-
-    let mut socket = std::net::TcpStream::connect(addr).unwrap();
-    socket.set_nonblocking(true).unwrap();
-
-    let tls_config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
-    let mut client = TlsMux::new(
-        ClientConnection::new(tls_config, ServerName::try_from("127.0.0.1").unwrap()).unwrap(),
-        Instant::now(),
-    );
-    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
-    let mut rx_buf = [0u8; 32 * 1024];
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !client.is_ready() || client.has_unsent() {
-        assert!(Instant::now() < deadline, "handshake timed out");
-        let _ = client.write_tls(&mut scratch, &mut socket);
-        while let Ok(len) = socket.read(&mut rx_buf) {
-            if len == 0 {
-                break;
-            }
-            client
-                .feed_tls(&rx_buf[..len], Instant::now(), &mut Vec::new())
-                .unwrap();
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-
-    let stream = client
-        .mux_mut()
-        .open_stream(
-            build_request(WIRE_OP_QUERY, b"", b"/bundle.bin", b"", 0),
-            MUX_FILE_INITIAL_CREDIT,
-            true,
-        )
-        .unwrap();
-    let _ = client.write_tls(&mut scratch, &mut socket);
-
-    let mut received = Vec::new();
-    let mut is_done = false;
-    while !is_done {
-        assert!(Instant::now() < deadline, "static stream timed out");
-        let _ = client.write_tls(&mut scratch, &mut socket);
-        let mut events = Vec::new();
-        while let Ok(len) = socket.read(&mut rx_buf) {
-            if len == 0 {
-                break;
-            }
-            client
-                .feed_tls(&rx_buf[..len], Instant::now(), &mut events)
-                .unwrap();
-        }
-        for event in events {
-            match event {
-                MuxEvent::Headers { stream_id, payload } if stream_id == stream => {
-                    received.extend_from_slice(&payload);
-                }
-                MuxEvent::Data { stream_id, payload } if stream_id == stream => {
-                    client.mux_mut().on_bytes_consumed(
-                        stream,
-                        payload.len() as u32,
-                        MUX_FILE_INITIAL_CREDIT,
-                        false,
-                    );
-                    received.extend_from_slice(&payload);
-                }
-                MuxEvent::Fin { stream_id } if stream_id == stream => is_done = true,
-                _ => {}
-            }
-        }
-        if !is_done {
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-    let head_size = size_of::<nak_abi::wire::ResponseHeader>();
-    assert_eq!(&received[head_size..], &asset[..]);
 }

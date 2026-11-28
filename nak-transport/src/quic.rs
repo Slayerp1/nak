@@ -22,7 +22,7 @@ use crate::{
 const TOKEN_LOG_BYTES: usize = 2 << 20;
 const TOKEN_LOG_EXPECTED_HITS: u64 = 200_000;
 /// Per-connection unacknowledged server send window (four client stream windows).
-pub const SERVER_SEND_WINDOW: u64 = 2 << 20;
+const SERVER_SEND_WINDOW: u64 = 2 << 20;
 const RING_HOLDS_INITIAL_SUITE: &str =
     "ring provider includes TLS13_AES_128_GCM_SHA256 for QUIC Initial packets";
 
@@ -62,8 +62,12 @@ fn wrap_server_tls(tls: Arc<rustls::ServerConfig>, clock: Arc<dyn Clock>) -> Arc
         .transport_config(Arc::new(transport))
         .migration(false)
         .time_source(clock);
+    // @SECURITY Issue one 24-hour `NEW_TOKEN` per connection (matching `MAX_TICKET_TTL_SECS`) so 0-RTT resumptions keep
+    // their `iw10` first-RTT budget while bounding token retention on shared addresses
     config
         .validation_token
+        .sent(1)
+        .lifetime(std::time::Duration::from_secs(crate::MAX_TICKET_TTL_SECS))
         .log(Arc::new(BloomTokenLog::new_expected_items(
             TOKEN_LOG_BYTES,
             TOKEN_LOG_EXPECTED_HITS,

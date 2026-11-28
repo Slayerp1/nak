@@ -10,12 +10,21 @@ use mio::net::UdpSocket;
 use mio::{Interest, Registry, Token};
 use quinn_udp::{BATCH_SIZE, RecvMeta, UdpSockRef, UdpSocketState};
 
-pub const UDP_RECV_SLICE_SIZE: usize = 64 * 1024;
 pub const UDP_RECV_BUFFER_SIZE: usize = UDP_RECV_SLICE_SIZE * BATCH_SIZE;
-
+const UDP_RECV_SLICE_SIZE: usize = 64 * 1024;
 const MAX_TRANSMIT_SEGMENTS: usize = 10;
 const UDP_SOCKET_BUFFER_SIZE: usize = 2 << 20;
 const WSAENETRESET: i32 = 10052;
+#[cfg(windows)]
+const ERROR_INVALID_PARAMETER: i32 = 87;
+#[cfg(windows)]
+const WSAEINVAL: i32 = 10022;
+#[cfg(windows)]
+const WSAEMSGSIZE: i32 = 10040;
+#[cfg(windows)]
+const WSAENOPROTOOPT: i32 = 10042;
+#[cfg(windows)]
+const WSAEOPNOTSUPP: i32 = 10045;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum UdpRecvOutcome {
@@ -122,36 +131,28 @@ impl UdpPort {
 
     /// Sends one transmit or stores it as blocked on `WouldBlock`, returning `false` when blocked.
     pub fn send(&mut self, transmit: quinn_proto::Transmit, bytes: &[u8]) -> bool {
+        if let Some(seg) = transmit
+            .segment_size
+            .filter(|&seg| self.gso_segments == 1 && seg > 0 && seg < bytes.len())
+        {
+            return self.send_segments(&transmit, bytes, seg);
+        }
         match self.try_send(&transmit, bytes) {
             Ok(()) => true,
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 self.blocked = Some((transmit, bytes.to_vec()));
                 false
             }
-            Err(_) => {
-                // @INVARIANT Windows `quinn-udp` enables USO at bind time without resetting `max_gso_segments` when
-                // an adapter rejects segmented sends, so fall back to single datagrams without dropping the flight
-                if let Some(seg) = transmit
-                    .segment_size
-                    .filter(|&seg| seg > 0 && seg < bytes.len())
+            Err(error) => {
+                // @INVARIANT `quinn-udp 0.6.3` on Windows enables USO at bind time without resetting `max_gso_segments`
+                // when an adapter rejects segmented sends, so fall back to single datagrams on GSO errors
+                if self.is_gso_error(&error)
+                    && let Some(seg) = transmit
+                        .segment_size
+                        .filter(|&seg| seg > 0 && seg < bytes.len())
                 {
                     self.gso_segments = 1;
-                    for chunk in bytes.chunks(seg) {
-                        let single = quinn_proto::Transmit {
-                            destination: transmit.destination,
-                            ecn: transmit.ecn,
-                            size: chunk.len(),
-                            segment_size: None,
-                            src_ip: transmit.src_ip,
-                        };
-                        if let Err(error) = self.try_send(&single, chunk) {
-                            if error.kind() == ErrorKind::WouldBlock {
-                                self.blocked = Some((single, chunk.to_vec()));
-                                return false;
-                            }
-                            break;
-                        }
-                    }
+                    return self.send_segments(&transmit, bytes, seg);
                 }
                 true
             }
@@ -172,6 +173,67 @@ impl UdpPort {
             &mut self.is_write_armed,
             self.blocked.is_some(),
         );
+    }
+
+    fn is_gso_error(&self, error: &io::Error) -> bool {
+        #[cfg(unix)]
+        {
+            self.state.max_gso_segments() == 1 || error.kind() == ErrorKind::InvalidInput
+        }
+        #[cfg(windows)]
+        {
+            error.kind() == ErrorKind::InvalidInput
+                || matches!(
+                    error.raw_os_error(),
+                    Some(
+                        ERROR_INVALID_PARAMETER
+                            | WSAEINVAL
+                            | WSAEMSGSIZE
+                            | WSAENOPROTOOPT
+                            | WSAEOPNOTSUPP
+                    )
+                )
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            error.kind() == ErrorKind::InvalidInput
+        }
+    }
+
+    fn send_segments(
+        &mut self,
+        transmit: &quinn_proto::Transmit,
+        bytes: &[u8],
+        seg: usize,
+    ) -> bool {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let chunk = &bytes[offset..(offset + seg).min(bytes.len())];
+            let single = quinn_proto::Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                size: chunk.len(),
+                segment_size: None,
+                src_ip: transmit.src_ip,
+            };
+            match self.try_send(&single, chunk) {
+                Ok(()) => offset += chunk.len(),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    let rest = &bytes[offset..];
+                    let remaining = quinn_proto::Transmit {
+                        destination: transmit.destination,
+                        ecn: transmit.ecn,
+                        size: rest.len(),
+                        segment_size: (rest.len() > seg).then_some(seg),
+                        src_ip: transmit.src_ip,
+                    };
+                    self.blocked = Some((remaining, rest.to_vec()));
+                    return false;
+                }
+                Err(_) => break,
+            }
+        }
+        true
     }
 
     fn try_send(&self, transmit: &quinn_proto::Transmit, bytes: &[u8]) -> io::Result<()> {
@@ -215,7 +277,7 @@ pub fn rearm_writable(
     }
 }
 
-pub fn build_interest(wants_writable: bool) -> Interest {
+fn build_interest(wants_writable: bool) -> Interest {
     if wants_writable {
         Interest::READABLE | Interest::WRITABLE
     } else {
@@ -223,7 +285,7 @@ pub fn build_interest(wants_writable: bool) -> Interest {
     }
 }
 
-pub fn is_lost_datagram(error: &io::Error) -> bool {
+fn is_lost_datagram(error: &io::Error) -> bool {
     error.kind() == ErrorKind::ConnectionReset
         || (cfg!(windows) && error.raw_os_error() == Some(WSAENETRESET))
 }

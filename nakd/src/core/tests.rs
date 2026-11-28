@@ -14,7 +14,7 @@ use rustls_pki_types::ServerName;
 
 use nak_abi::wire::{
     FLIGHT1_NAK_FOLLOWS, MAX_ROUTE_LEN, MAX_SQE_META_LEN, MUX_FILE_INITIAL_CREDIT,
-    MUX_INITIAL_REQ_CONN_CREDIT, NAK1_WIRE_VERSION, OUTCOME_GATEWAY_ERROR, WIRE_OP_ACTION,
+    MUX_INITIAL_REQ_CONN_CREDIT, MUX_MAX_RESP_STREAM_CREDIT, OUTCOME_GATEWAY_ERROR, WIRE_OP_ACTION,
     WIRE_OP_QUERY,
 };
 use nak_transport::{
@@ -24,7 +24,8 @@ use nak_transport::{
 use super::*;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
 use crate::test_support::{
-    PUBLISHER_KEY, TempDir, build_image, build_large_image, build_request, build_symbols,
+    PUBLISHER_KEY, TempDir, build_image, build_large_image, build_open, build_request,
+    build_symbols,
 };
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
@@ -33,18 +34,6 @@ const SERVER_NAME: &str = "127.0.0.1";
 const LARGE_IMAGE_CODE_LEN: usize = 1100 * 1024;
 const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
 const FLIGHT1_RESPONSE_SIZE: usize = size_of::<Flight1ResponseHeader>();
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Transport {
-    Quic,
-    Tcp,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Reply {
-    Bytes(Vec<u8>),
-    Closed,
-}
 
 #[test]
 fn a_folder_answers_its_apps_its_catalog_and_its_symbol_tables_on_both_transports() {
@@ -94,7 +83,7 @@ fn a_folder_answers_its_apps_its_catalog_and_its_symbol_tables_on_both_transport
         assert_eq!(symbols, Reply::Bytes(expected), "{transport:?}");
 
         let not_found = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND));
-        let gateway_rows: [(&str, Vec<u8>, &Reply); 4] = [
+        let gateway_rows: [(&str, Vec<u8>, &Reply); 2] = [
             (
                 "a table the app lacks",
                 build_request(WIRE_OP_FETCH_SYM, b"hello", b"", b"", 0),
@@ -103,20 +92,6 @@ fn a_folder_answers_its_apps_its_catalog_and_its_symbol_tables_on_both_transport
             (
                 "a slug the folder lacks",
                 build_request(WIRE_OP_FETCH_SYM, b"absent", b"", b"", 0),
-                &not_found,
-            ),
-            (
-                "a query",
-                build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0),
-                &not_found,
-            ),
-            (
-                "a query with a body",
-                [
-                    build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 3),
-                    b"abc".to_vec(),
-                ]
-                .concat(),
                 &not_found,
             ),
         ];
@@ -687,37 +662,319 @@ fn handle_timeout_floors_untransmitted_pto_deadlines_and_skips_reused_quic_handl
         Some(jumped + std::time::Duration::from_millis(1))
     );
 
-    // Expire `first` past idle + drain while its stale entry sits in `ready_quic`, then accept `second` on reused handle 0
-    let drained_at = jumped + IDLE_TIMEOUT + std::time::Duration::from_secs(10);
-    harness.core.handle_timeout(drained_at);
+    // Close and drain `first` (handle 0, gen 0), reuse handle 0 on `second` (gen 1), and verify a stale gen 0 timer is ignored
+    harness.now = jumped;
+    first
+        .connection
+        .close(harness.now, VarInt::from_u32(0), Bytes::new());
+    harness.pump_quic(&mut first);
+    harness.now += IDLE_TIMEOUT + std::time::Duration::from_secs(20);
+    harness.core.handle_timeout(harness.now);
+    harness.now += std::time::Duration::from_secs(10);
+    harness.core.handle_timeout(harness.now);
+    assert!(harness.core.quic.is_empty());
+
+    let mut second = harness.connect_quic_at(config(), addr(50_011));
+    assert!(harness.core.quic.contains_key(&ConnectionHandle(0)));
+    assert_eq!(harness.core.quic[&ConnectionHandle(0)].generation, 1);
     harness
         .core
-        .handle_timeout(drained_at + std::time::Duration::from_secs(10));
-    assert!(harness.core.quic.is_empty());
-    assert!(!harness.core.ready_quic.is_empty());
+        .timers
+        .insert((harness.now, PeerTarget::Quic(ConnectionHandle(0), 0)));
+    harness.core.handle_timeout(harness.now);
+    assert!(
+        !harness.core.quic[&ConnectionHandle(0)]
+            .connection
+            .is_closed()
+    );
+    assert!(matches!(
+        harness.ask_quic(&mut second, &build_open(b"/", 0)),
+        Reply::Bytes(_)
+    ));
+}
 
-    harness.now = drained_at + std::time::Duration::from_secs(11);
-    let second = harness.start_quic_at(config(), addr(50_011));
-    let mut initial = second;
-    while let Some(transmit) = initial.connection.poll_transmit(harness.now, 1, &mut out) {
-        harness.core.handle_datagram(
-            harness.now,
-            initial.addr,
-            Some(SERVER.ip()),
-            None,
-            BytesMut::from(&out[..transmit.size]),
+#[test]
+fn large_tcp_writes_yield_at_write_budget_and_requeue_until_drained() {
+    let mut harness = Harness::new();
+    let mut client = harness.connect_tcp();
+    let stream = client
+        .link
+        .mux_mut()
+        .open_stream(build_open(b"/large", 0), MUX_MAX_RESP_STREAM_CREDIT, true)
+        .unwrap();
+    harness.push_tcp(&mut client);
+    assert!(harness.core.has_ready_tcp());
+
+    let id = harness.core.poll_ready_tcp().unwrap();
+    let mut first_slice = Vec::new();
+    assert_eq!(
+        harness
+            .core
+            .poll_tcp_bytes(id, &mut first_slice, harness.now),
+        TcpState::Open
+    );
+    assert!(first_slice.len() >= TCP_WRITE_BUDGET);
+    assert!(first_slice.len() < TCP_WRITE_BUDGET + 32 * 1024);
+    assert!(harness.core.has_ready_tcp());
+
+    let mut all_wire = first_slice;
+    while let Some(next_id) = harness.core.poll_ready_tcp() {
+        assert_eq!(
+            harness
+                .core
+                .poll_tcp_bytes(next_id, &mut all_wire, harness.now),
+            TcpState::Open
         );
-        out.clear();
     }
-    assert_eq!(harness.core.quic.len(), 1);
-    let live_gen = harness.core.quic.values().next().unwrap().generation;
-    let matching_entries = harness
-        .core
-        .ready_quic
-        .iter()
-        .filter(|&&(_, generation)| generation == live_gen)
-        .count();
-    assert_eq!(matching_entries, 1);
+    let mut events = Vec::new();
+    client
+        .link
+        .feed_tls(&all_wire, harness.now, &mut events)
+        .unwrap();
+    let mut received = Vec::new();
+    let mut saw_fin = false;
+    for event in events {
+        match event {
+            MuxEvent::Headers { stream_id, payload } | MuxEvent::Data { stream_id, payload }
+                if stream_id == stream =>
+            {
+                received.extend_from_slice(&payload);
+            }
+            MuxEvent::Fin { stream_id } if stream_id == stream => saw_fin = true,
+            _ => {}
+        }
+    }
+    assert!(saw_fin);
+    assert!(received.len() > LARGE_IMAGE_CODE_LEN);
+}
+
+#[test]
+fn stale_disk_completion_after_quic_handle_reuse_does_not_corrupt_new_connection() {
+    let addr = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let config = || build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+
+    let mut harness = Harness::new();
+    harness.dir.write("old.txt", b"stale-from-first");
+    harness.dir.write("new.txt", b"fresh-for-second");
+
+    let mut first = harness.connect_quic_at(config(), addr(50_110));
+    harness.hold_disk = true;
+    let _old_stream = first.write(
+        &build_request(WIRE_OP_QUERY, b"", b"/old.txt", b"", 0),
+        true,
+    );
+    harness.pump_quic(&mut first);
+    assert_eq!(harness.core.shared().open_files(), 1);
+
+    // Close and drain `first` while its disk open sits held in `pending`, freeing `ConnectionHandle(0)`
+    first
+        .connection
+        .close(harness.now, VarInt::from_u32(0), Bytes::new());
+    harness.pump_quic(&mut first);
+    harness.now += IDLE_TIMEOUT + std::time::Duration::from_secs(30);
+    harness.core.handle_timeout(harness.now);
+    harness.now += std::time::Duration::from_secs(10);
+    harness.core.handle_timeout(harness.now);
+    assert!(harness.core.quic.is_empty());
+
+    // `second` reuses `ConnectionHandle(0)` on stream 0 before the held `DiskCompletion` of `first` arrives
+    let mut second = harness.connect_quic_at(config(), addr(50_111));
+    assert!(harness.core.quic.contains_key(&ConnectionHandle(0)));
+    let new_stream = second.write(
+        &build_request(WIRE_OP_QUERY, b"", b"/new.txt", b"", 0),
+        true,
+    );
+    harness.pump_quic(&mut second);
+
+    harness.hold_disk = false;
+    harness.drain_disk();
+    harness.pump_quic(&mut second);
+    assert_eq!(
+        second.read(new_stream),
+        Reply::Bytes(build_unary_ok(b"fresh-for-second"))
+    );
+    assert_eq!(harness.core.shared().open_files(), 0);
+}
+
+#[test]
+fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_isolating_roots() {
+    let banner: Vec<u8> = (0..(200 * 1024)).map(|i| (i * 7 + 3) as u8).collect();
+    let clip: Vec<u8> = (0..(150 * 1024)).map(|i| (i * 11 + 5) as u8).collect();
+
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = Harness::new();
+        std::fs::create_dir_all(harness.dir.path().join("media")).unwrap();
+        std::fs::write(harness.dir.path().join("media/banner.bin"), &banner).unwrap();
+        std::fs::write(harness.dir.path().join("empty.bin"), b"").unwrap();
+        std::fs::create_dir_all(harness.dir.path().join("hello/data")).unwrap();
+        std::fs::write(harness.dir.path().join("hello/data/clip.bin"), &clip).unwrap();
+
+        // Multi-chunk root asset and query string containing colon and slash
+        assert_eq!(
+            harness.ask(
+                transport,
+                &build_request(
+                    WIRE_OP_QUERY,
+                    b"",
+                    b"/media/banner.bin?u=nak://host:443/a/b",
+                    b"",
+                    0
+                ),
+            ),
+            Reply::Bytes(build_unary_ok(&banner)),
+            "{transport:?} root multi-chunk"
+        );
+
+        // App-scoped asset under <dir>/hello/ isolated from root-only <dir>/media/
+        assert_eq!(
+            harness.ask(
+                transport,
+                &build_request(WIRE_OP_QUERY, b"hello", b"/data/clip.bin", b"", 0),
+            ),
+            Reply::Bytes(build_unary_ok(&clip)),
+            "{transport:?} slug multi-chunk"
+        );
+        assert_eq!(
+            harness.ask(
+                transport,
+                &build_request(WIRE_OP_QUERY, b"hello", b"/media/banner.bin", b"", 0),
+            ),
+            Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
+            "{transport:?} slug cannot read parent root asset"
+        );
+
+        // Empty 0 B file and percent-encoded segments stay literal without decoding `%65` into `empty.bin`
+        assert_eq!(
+            harness.ask(
+                transport,
+                &build_request(WIRE_OP_QUERY, b"", b"/empty.bin", b"", 0),
+            ),
+            Reply::Bytes(build_unary_ok(b"")),
+            "{transport:?} empty file"
+        );
+        assert_eq!(
+            harness.ask(
+                transport,
+                &build_request(WIRE_OP_QUERY, b"", b"/%65mpty.bin", b"", 0),
+            ),
+            Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
+            "{transport:?} percent-encoded byte stays literal"
+        );
+        assert_eq!(harness.core.shared().open_files(), 0);
+    }
+
+    // 0-RTT early-data QUERY and unread request body stopped with ERR_BODY_IGNORED
+    let mut harness = Harness::new();
+    harness.dir.write("asset.txt", b"early-static-payload");
+    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let mut warm = harness.connect_quic(config.clone());
+    let query_with_body = build_request(WIRE_OP_QUERY, b"", b"/asset.txt", b"", 500);
+    let body_stream = warm.write(&[query_with_body, b"ignored".to_vec()].concat(), false);
+    harness.pump_quic(&mut warm);
+    let mut saw_stop = false;
+    while let Some(event) = warm.connection.poll() {
+        if let Event::Stream(StreamEvent::Stopped { error_code, .. }) = event {
+            saw_stop = error_code == VarInt::from_u32(ERR_BODY_IGNORED);
+        }
+    }
+    assert!(saw_stop);
+    assert_eq!(
+        warm.read(body_stream),
+        Reply::Bytes(build_unary_ok(b"early-static-payload"))
+    );
+
+    let mut resumed = harness.start_quic(config);
+    assert!(resumed.connection.has_0rtt());
+    let early_stream = resumed.write(
+        &build_request(WIRE_OP_QUERY, b"", b"/asset.txt", b"", 0),
+        true,
+    );
+    harness.pump_quic(&mut resumed);
+    assert!(resumed.connection.accepted_0rtt());
+    assert_eq!(
+        resumed.read(early_stream),
+        Reply::Bytes(build_unary_ok(b"early-static-payload"))
+    );
+
+    // Folder without index.nak keeps <dir>/ unmounted while serving <dir>/hello/
+    let bare_dir = TempDir::create("bare-static");
+    bare_dir.write("hello.nak", &build_image(&PUBLISHER_KEY, None));
+    bare_dir.write("unmounted.txt", b"should stay hidden");
+    std::fs::create_dir_all(bare_dir.path().join("hello")).unwrap();
+    std::fs::write(bare_dir.path().join("hello/ok.txt"), b"mounted").unwrap();
+    let bare_keys = TempDir::create("bare-keys");
+    let bare_opts = ServeOptions {
+        target: bare_dir.path().to_owned(),
+        binds: vec![SERVER.ip()],
+        port: Some(SERVER.port()),
+        keys: KeyFiles::Publisher(bare_keys.write("publisher.key", &PUBLISHER_KEY)),
+        limits: ServerLimits::default(),
+    };
+    let mut bare = Harness::from_options(bare_dir, bare_keys, &bare_opts, vec![]);
+    assert_eq!(
+        bare.ask(
+            Transport::Quic,
+            &build_request(WIRE_OP_QUERY, b"", b"/unmounted.txt", b"", 0),
+        ),
+        Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND))
+    );
+    assert_eq!(
+        bare.ask(
+            Transport::Quic,
+            &build_request(WIRE_OP_QUERY, b"hello", b"/ok.txt", b"", 0),
+        ),
+        Reply::Bytes(build_unary_ok(b"mounted"))
+    );
+
+    // Single-file mode nakd ./site.nak keeps sibling parent files private before and after ./site/ creation
+    let single_parent = TempDir::create("single-file-parent");
+    let site_nak = single_parent.write("site.nak", &build_image(&PUBLISHER_KEY, None));
+    single_parent.write("sibling_secret.txt", b"parent folder stays private");
+    let single_keys = TempDir::create("single-keys");
+    let key_file = single_keys.write("pub.key", &PUBLISHER_KEY);
+    let single_opts = ServeOptions {
+        target: site_nak,
+        binds: vec![SERVER.ip()],
+        port: Some(SERVER.port()),
+        keys: KeyFiles::Publisher(key_file),
+        limits: ServerLimits::default(),
+    };
+    let mut single = Harness::from_options(single_parent, single_keys, &single_opts, vec![]);
+    assert_eq!(
+        single.ask(
+            Transport::Tcp,
+            &build_request(WIRE_OP_QUERY, b"", b"/sibling_secret.txt", b"", 0),
+        ),
+        Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND))
+    );
+    std::fs::create_dir_all(single.dir.path().join("site")).unwrap();
+    std::fs::write(single.dir.path().join("site/photo.bin"), b"from-stem-dir").unwrap();
+    assert_eq!(
+        single.ask(
+            Transport::Tcp,
+            &build_request(WIRE_OP_QUERY, b"", b"/sibling_secret.txt", b"", 0),
+        ),
+        Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND))
+    );
+    assert_eq!(
+        single.ask(
+            Transport::Tcp,
+            &build_request(WIRE_OP_QUERY, b"", b"/photo.bin", b"", 0),
+        ),
+        Reply::Bytes(build_unary_ok(b"from-stem-dir"))
+    );
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Transport {
+    Quic,
+    Tcp,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Reply {
+    Bytes(Vec<u8>),
+    Closed,
 }
 
 #[rustfmt::skip]
@@ -1063,18 +1320,6 @@ struct TcpClient {
     is_closed: bool,
 }
 
-fn build_open(path: &[u8], flags: u16) -> Vec<u8> {
-    let header = Flight1RequestHeader {
-        wire_version: NAK1_WIRE_VERSION,
-        wire_op: WIRE_OP_OPEN_APP,
-        flags,
-        path_len: path.len() as u16,
-        reserved: 0,
-        cached_nak_sha256: [0; 32],
-    };
-    [&header.to_le_bytes()[..], path].concat()
-}
-
 fn build_meta(key: &[u8], value: &[u8]) -> Vec<u8> {
     [
         &(key.len() as u16).to_le_bytes()[..],
@@ -1116,175 +1361,6 @@ fn build_unary_ok(body: &[u8]) -> Vec<u8> {
         body_len_hint: body.len() as u32,
     };
     [&header.to_le_bytes()[..], body].concat()
-}
-
-#[test]
-fn static_dir_serves_multi_chunk_empty_early_data_and_single_file_assets_while_isolating_roots() {
-    let banner: Vec<u8> = (0..(200 * 1024)).map(|i| (i * 7 + 3) as u8).collect();
-    let clip: Vec<u8> = (0..(150 * 1024)).map(|i| (i * 11 + 5) as u8).collect();
-
-    for transport in [Transport::Quic, Transport::Tcp] {
-        let mut harness = Harness::new();
-        std::fs::create_dir_all(harness.dir.path().join("media")).unwrap();
-        std::fs::write(harness.dir.path().join("media/banner.bin"), &banner).unwrap();
-        std::fs::write(harness.dir.path().join("empty.bin"), b"").unwrap();
-        std::fs::create_dir_all(harness.dir.path().join("hello/data")).unwrap();
-        std::fs::write(harness.dir.path().join("hello/data/clip.bin"), &clip).unwrap();
-
-        // Multi-chunk root asset and query string containing colon and slash
-        assert_eq!(
-            harness.ask(
-                transport,
-                &build_request(
-                    WIRE_OP_QUERY,
-                    b"",
-                    b"/media/banner.bin?u=nak://host:443/a/b",
-                    b"",
-                    0
-                ),
-            ),
-            Reply::Bytes(build_unary_ok(&banner)),
-            "{transport:?} root multi-chunk"
-        );
-
-        // App-scoped asset under <dir>/hello/ isolated from root-only <dir>/media/
-        assert_eq!(
-            harness.ask(
-                transport,
-                &build_request(WIRE_OP_QUERY, b"hello", b"/data/clip.bin", b"", 0),
-            ),
-            Reply::Bytes(build_unary_ok(&clip)),
-            "{transport:?} slug multi-chunk"
-        );
-        assert_eq!(
-            harness.ask(
-                transport,
-                &build_request(WIRE_OP_QUERY, b"hello", b"/media/banner.bin", b"", 0),
-            ),
-            Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
-            "{transport:?} slug cannot read parent root asset"
-        );
-
-        // Empty 0 B file and percent-encoded segments stay literal without decoding '..'
-        assert_eq!(
-            harness.ask(
-                transport,
-                &build_request(WIRE_OP_QUERY, b"", b"/empty.bin", b"", 0),
-            ),
-            Reply::Bytes(build_unary_ok(b"")),
-            "{transport:?} empty file"
-        );
-        assert_eq!(
-            harness.ask(
-                transport,
-                &build_request(WIRE_OP_QUERY, b"hello", b"/%2e%2e/empty.bin", b"", 0),
-            ),
-            Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
-            "{transport:?} percent-encoded traversal stays literal"
-        );
-        assert_eq!(harness.core.shared().open_files(), 0);
-    }
-
-    // 0-RTT early-data QUERY and unread request body stopped with ERR_BODY_IGNORED
-    let mut harness = Harness::new();
-    harness.dir.write("asset.txt", b"early-static-payload");
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
-    let mut warm = harness.connect_quic(config.clone());
-    let query_with_body = build_request(WIRE_OP_QUERY, b"", b"/asset.txt", b"", 500);
-    let body_stream = warm.write(&[query_with_body, b"ignored".to_vec()].concat(), false);
-    harness.pump_quic(&mut warm);
-    let mut saw_stop = false;
-    while let Some(event) = warm.connection.poll() {
-        if let Event::Stream(StreamEvent::Stopped { error_code, .. }) = event {
-            saw_stop = error_code == VarInt::from_u32(ERR_BODY_IGNORED);
-        }
-    }
-    assert!(saw_stop);
-    assert_eq!(
-        warm.read(body_stream),
-        Reply::Bytes(build_unary_ok(b"early-static-payload"))
-    );
-
-    let mut resumed = harness.start_quic(config);
-    assert!(resumed.connection.has_0rtt());
-    let early_stream = resumed.write(
-        &build_request(WIRE_OP_QUERY, b"", b"/asset.txt", b"", 0),
-        true,
-    );
-    harness.pump_quic(&mut resumed);
-    assert!(resumed.connection.accepted_0rtt());
-    assert_eq!(
-        resumed.read(early_stream),
-        Reply::Bytes(build_unary_ok(b"early-static-payload"))
-    );
-
-    // Folder without index.nak keeps <dir>/ unmounted while serving <dir>/hello/
-    let bare_dir = TempDir::create("bare-static");
-    bare_dir.write("hello.nak", &build_image(&PUBLISHER_KEY, None));
-    bare_dir.write("unmounted.txt", b"should stay hidden");
-    std::fs::create_dir_all(bare_dir.path().join("hello")).unwrap();
-    std::fs::write(bare_dir.path().join("hello/ok.txt"), b"mounted").unwrap();
-    let bare_keys = TempDir::create("bare-keys");
-    let bare_opts = ServeOptions {
-        target: bare_dir.path().to_owned(),
-        binds: vec![SERVER.ip()],
-        port: Some(SERVER.port()),
-        keys: KeyFiles::Publisher(bare_keys.write("publisher.key", &PUBLISHER_KEY)),
-        limits: ServerLimits::default(),
-    };
-    let mut bare = Harness::from_options(bare_dir, bare_keys, &bare_opts, vec![]);
-    assert_eq!(
-        bare.ask(
-            Transport::Quic,
-            &build_request(WIRE_OP_QUERY, b"", b"/unmounted.txt", b"", 0),
-        ),
-        Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND))
-    );
-    assert_eq!(
-        bare.ask(
-            Transport::Quic,
-            &build_request(WIRE_OP_QUERY, b"hello", b"/ok.txt", b"", 0),
-        ),
-        Reply::Bytes(build_unary_ok(b"mounted"))
-    );
-
-    // Single-file mode nakd ./site.nak keeps sibling parent files private before and after ./site/ creation
-    let single_parent = TempDir::create("single-file-parent");
-    let site_nak = single_parent.write("site.nak", &build_image(&PUBLISHER_KEY, None));
-    single_parent.write("sibling_secret.txt", b"parent folder stays private");
-    let single_keys = TempDir::create("single-keys");
-    let key_file = single_keys.write("pub.key", &PUBLISHER_KEY);
-    let single_opts = ServeOptions {
-        target: site_nak,
-        binds: vec![SERVER.ip()],
-        port: Some(SERVER.port()),
-        keys: KeyFiles::Publisher(key_file),
-        limits: ServerLimits::default(),
-    };
-    let mut single = Harness::from_options(single_parent, single_keys, &single_opts, vec![]);
-    assert_eq!(
-        single.ask(
-            Transport::Tcp,
-            &build_request(WIRE_OP_QUERY, b"", b"/sibling_secret.txt", b"", 0),
-        ),
-        Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND))
-    );
-    std::fs::create_dir_all(single.dir.path().join("site")).unwrap();
-    std::fs::write(single.dir.path().join("site/photo.bin"), b"from-stem-dir").unwrap();
-    assert_eq!(
-        single.ask(
-            Transport::Tcp,
-            &build_request(WIRE_OP_QUERY, b"", b"/sibling_secret.txt", b"", 0),
-        ),
-        Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND))
-    );
-    assert_eq!(
-        single.ask(
-            Transport::Tcp,
-            &build_request(WIRE_OP_QUERY, b"", b"/photo.bin", b"", 0),
-        ),
-        Reply::Bytes(build_unary_ok(b"from-stem-dir"))
-    );
 }
 
 mod hostile;

@@ -1,5 +1,5 @@
-//! Non-blocking `mio` event loop driving UDP sockets and TCP listeners across all bound addresses for one `ServerCore`.
-//! Runs UDP sends and receives inside `mio` `try_io` so Windows re-arms readiness after `WouldBlock`.
+//! Non-blocking `mio` worker loops driving per-core UDP and TCP sockets alongside the shared static-file `DiskPool`.
+//! Bounds per-turn accept, UDP receive, TCP read, and TCP write budgets so bursts on one socket cannot starve peers.
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
@@ -35,6 +35,7 @@ const LISTEN_BACKLOG: i32 = 1024;
 const BIND_ATTEMPTS: usize = 64;
 const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
 const TCP_READ_BUDGET: usize = TCP_READ_BUFFER_SIZE;
+const TCP_ACCEPT_BUDGET: usize = 64;
 const UDP_RECV_BATCH_BUDGET: usize = 64;
 const MIN_DISK_THREADS: usize = 2;
 const MAX_DISK_THREADS: usize = 4;
@@ -55,7 +56,7 @@ impl Server {
     /// When `site.port` is `0`, worker `0` binds TCP first to pick an ephemeral port shared across all workers and UDP.
     pub fn start(site: &Site) -> Result<Self, String> {
         let configs = ServerConfigs::build(site, Arc::new(SystemClock))?;
-        let worker_count = io_worker_count();
+        let worker_count = read_io_worker_count();
         let (worker_sockets, port) = bind_worker_sockets(&site.binds, site.port, worker_count)
             .map_err(|error| match error.kind() {
                 ErrorKind::AddrInUse => format!(
@@ -241,28 +242,6 @@ impl Drop for DiskPool {
     }
 }
 
-fn run_disk_worker(queue: Arc<(Mutex<DiskQueue>, Condvar)>, static_dir: Arc<StaticDir>) {
-    let (lock, cvar) = &*queue;
-    loop {
-        let job = {
-            let mut guard = lock.lock().expect("disk queue poisoned");
-            while guard.jobs.is_empty() && !guard.stop {
-                guard = cvar.wait(guard).expect("disk queue poisoned");
-            }
-            if guard.stop {
-                return;
-            }
-            guard.jobs.pop_front()
-        };
-        if let Some(job) = job {
-            let completion = job.request.execute(&static_dir);
-            if job.reply_tx.send(completion).is_ok() {
-                let _ = job.waker.wake();
-            }
-        }
-    }
-}
-
 struct WorkerExitGuard {
     stop: Arc<AtomicBool>,
     shared: Arc<SharedLimits>,
@@ -299,6 +278,8 @@ struct IoLoop {
     udp_queued          : Vec<bool>,
     ready_udp           : VecDeque<usize>,
     listeners           : Vec<TcpListener>,
+    listener_queued     : Vec<bool>,
+    ready_listeners     : VecDeque<usize>,
     links               : HashMap<Token, TcpLink>,
     ready_reads         : VecDeque<Token>,
     core                : ServerCore,
@@ -340,6 +321,7 @@ impl IoLoop {
             )?;
             listeners.push(listener);
         }
+        let listener_count = listeners.len();
         Ok(Self {
             poll,
             waker,
@@ -350,6 +332,8 @@ impl IoLoop {
             udp_queued: vec![false; udp_count],
             ready_udp: VecDeque::new(),
             listeners,
+            listener_queued: vec![false; listener_count],
+            ready_listeners: VecDeque::new(),
             links: HashMap::new(),
             ready_reads: VecDeque::new(),
             core,
@@ -368,7 +352,7 @@ impl IoLoop {
         loop {
             let now = Instant::now();
             let timeout = self
-                .next_deadline(now)
+                .find_next_deadline(now)
                 .map(|at| at.saturating_duration_since(now));
             match self.poll.poll(&mut events, timeout) {
                 Ok(()) => {}
@@ -393,13 +377,14 @@ impl IoLoop {
                     self.serve_udp(index - FIRST_UDP, runs_read, runs_write);
                 }
                 Token(index) if index < FIRST_STREAM => {
-                    if self.accept_paused_until.is_none() {
-                        self.accept(index - FIRST_LISTENER, now);
+                    if runs_read && self.accept_paused_until.is_none() {
+                        self.enqueue_listener(index - FIRST_LISTENER);
                     }
                 }
-                token => self.queue_link(token, runs_read, runs_write, now),
+                token => self.queue_link(token, runs_read, runs_write),
             }
         }
+        self.drain_accepts(now);
         self.drain_udp_reads(now);
         self.drain_reads_with(now, read_budget);
         self.core.handle_timeout(now);
@@ -434,14 +419,21 @@ impl IoLoop {
         }
     }
 
-    fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        if !self.ready_reads.is_empty() || !self.ready_udp.is_empty() {
+    fn find_next_deadline(&self, now: Instant) -> Option<Instant> {
+        let has_ready_listeners =
+            !self.ready_listeners.is_empty() && self.accept_paused_until.is_none();
+        let has_ready_udp = !self.ready_udp.is_empty() && self.udp_paused_until.is_none();
+        if !self.ready_reads.is_empty()
+            || has_ready_listeners
+            || has_ready_udp
+            || self.core.has_ready_tcp()
+        {
             return Some(now);
         }
         let housekeeping = self.is_primary.then(|| {
             SystemClock
                 .unix_secs()
-                .and_then(|now_secs| self.core.shared().next_housekeeping_at(now, now_secs))
+                .and_then(|now_secs| self.core.shared().find_next_housekeeping_at(now, now_secs))
         });
         [
             self.core.poll_timeout(),
@@ -458,10 +450,7 @@ impl IoLoop {
         if self.accept_paused_until.is_some_and(|at| now >= at) {
             self.accept_paused_until = None;
             for listener in 0..self.listeners.len() {
-                self.accept(listener, now);
-                if self.accept_paused_until.is_some() {
-                    break;
-                }
+                self.enqueue_listener(listener);
             }
         }
         if self.udp_paused_until.is_some_and(|at| now >= at) {
@@ -550,26 +539,52 @@ impl IoLoop {
         }
     }
 
-    fn accept(&mut self, listener: usize, now: Instant) {
-        self.accept_from(listener, now, TcpListener::accept);
+    fn enqueue_listener(&mut self, listener: usize) {
+        if let Some(queued) = self.listener_queued.get_mut(listener)
+            && !*queued
+        {
+            *queued = true;
+            self.ready_listeners.push_back(listener);
+        }
+    }
+
+    fn drain_accepts(&mut self, now: Instant) {
+        for _ in 0..self.ready_listeners.len() {
+            if self.accept_paused_until.is_some() {
+                break;
+            }
+            let Some(listener) = self.ready_listeners.pop_front() else {
+                break;
+            };
+            self.listener_queued[listener] = false;
+            if self.accept_from(listener, now, TCP_ACCEPT_BUDGET, TcpListener::accept) {
+                self.enqueue_listener(listener);
+            }
+        }
     }
 
     fn accept_from(
         &mut self,
         listener: usize,
         now: Instant,
+        budget: usize,
         mut next_socket: impl FnMut(&TcpListener) -> io::Result<(TcpStream, SocketAddr)>,
-    ) {
-        loop {
+    ) -> bool {
+        let mut accepted_attempts = 0;
+        while accepted_attempts < budget {
             let (mut socket, peer_addr) = match next_socket(&self.listeners[listener]) {
                 Ok(accepted) => accepted,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return,
-                Err(error) if is_skipped_accept_error(&error) => continue,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return false,
+                Err(error) if is_skipped_accept_error(&error) => {
+                    accepted_attempts += 1;
+                    continue;
+                }
                 Err(_) => {
                     self.accept_paused_until = Some(now + RETRY_PAUSE);
-                    return;
+                    return false;
                 }
             };
+            accepted_attempts += 1;
             let Some(id) = self.core.accept_tcp(peer_addr, now) else {
                 continue;
             };
@@ -593,11 +608,12 @@ impl IoLoop {
                 },
             );
         }
+        true
     }
 
-    fn queue_link(&mut self, token: Token, runs_read: bool, runs_write: bool, now: Instant) {
-        if runs_write {
-            self.flush_one_link(token, now);
+    fn queue_link(&mut self, token: Token, runs_read: bool, runs_write: bool) {
+        if runs_write && let Some(link) = self.links.get(&token) {
+            self.core.schedule_tcp_flush(link.id);
         }
         if runs_read {
             self.enqueue_read(token);
@@ -671,8 +687,33 @@ impl IoLoop {
     }
 
     fn flush_links(&mut self, now: Instant) {
-        while let Some(id) = self.core.poll_ready_tcp() {
+        for _ in 0..self.core.ready_tcp_len() {
+            let Some(id) = self.core.poll_ready_tcp() else {
+                break;
+            };
             self.flush_one_link(link_token(id), now);
+        }
+    }
+}
+
+fn run_disk_worker(queue: Arc<(Mutex<DiskQueue>, Condvar)>, static_dir: Arc<StaticDir>) {
+    let (lock, cvar) = &*queue;
+    loop {
+        let job = {
+            let mut guard = lock.lock().expect("disk queue poisoned");
+            while guard.jobs.is_empty() && !guard.stop {
+                guard = cvar.wait(guard).expect("disk queue poisoned");
+            }
+            if guard.stop {
+                return;
+            }
+            guard.jobs.pop_front()
+        };
+        if let Some(job) = job {
+            let completion = job.request.execute(&static_dir);
+            if job.reply_tx.send(completion).is_ok() {
+                let _ = job.waker.wake();
+            }
         }
     }
 }
@@ -750,12 +791,12 @@ fn pick_port(ports: &[UdpPort], transmit: &quinn_proto::Transmit) -> usize {
 }
 
 #[cfg(target_os = "linux")]
-fn io_worker_count() -> usize {
+fn read_io_worker_count() -> usize {
     thread::available_parallelism().map_or(1, NonZeroUsize::get)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn io_worker_count() -> usize {
+fn read_io_worker_count() -> usize {
     1
 }
 
@@ -808,35 +849,60 @@ fn bind_all_workers(
     Ok((workers, resolved_port))
 }
 
-#[cfg(test)]
-fn bind_sockets(binds: &[IpAddr], port: u16) -> io::Result<Sockets> {
-    let (mut workers, _) = bind_worker_sockets(binds, port, 1)?;
-    Ok(workers.pop().expect("one worker socket set"))
+#[cfg(target_os = "linux")]
+fn probe_port_available(address: SocketAddr) -> io::Result<()> {
+    probe_tcp_available(address)?;
+    probe_udp_available(address)
 }
 
 #[cfg(target_os = "linux")]
-fn probe_port_available(address: SocketAddr) -> io::Result<()> {
-    for (socket_type, protocol) in [(Type::STREAM, Protocol::TCP), (Type::DGRAM, Protocol::UDP)] {
-        let probe = Socket::new(Domain::for_address(address), socket_type, Some(protocol))?;
-        if address.is_ipv6() {
-            probe.set_only_v6(true)?;
-        }
-        if socket_type == Type::STREAM {
-            probe.set_reuse_address(true)?;
-        }
-        probe.bind(&address.into())?;
+fn probe_tcp_available(address: SocketAddr) -> io::Result<()> {
+    let probe = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    if address.is_ipv6() {
+        probe.set_only_v6(true)?;
     }
-    Ok(())
+    probe.set_reuse_address(true)?;
+    probe.bind(&address.into())
 }
 
-fn bind_all(binds: &[IpAddr], port: u16, reuse_port: bool) -> io::Result<Sockets> {
+#[cfg(target_os = "linux")]
+fn probe_udp_available(address: SocketAddr) -> io::Result<()> {
+    let probe = Socket::new(
+        Domain::for_address(address),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    if address.is_ipv6() {
+        probe.set_only_v6(true)?;
+    }
+    probe.bind(&address.into())
+}
+
+fn bind_all(binds: &[IpAddr], initial_port: u16, reuse_port: bool) -> io::Result<Sockets> {
     // Binding TCP first on port 0 lets Windows skip Hyper-V excluded TCP port ranges without probing blocked UDP ports
     let mut tcp = Vec::new();
-    let mut port = port;
+    let mut port = initial_port;
     for &ip in binds {
-        let listener = bind_tcp(SocketAddr::new(ip, port), reuse_port)?;
+        let address = SocketAddr::new(ip, port);
+        #[cfg(target_os = "linux")]
+        if reuse_port && initial_port == 0 && port != 0 {
+            probe_tcp_available(address)?;
+        }
+        let listener = bind_tcp(address, reuse_port)?;
         port = listener.local_addr()?.port();
         tcp.push(listener);
+    }
+    #[cfg(target_os = "linux")]
+    if reuse_port && initial_port == 0 {
+        // @SECURITY Probe the ephemeral UDP port without SO_REUSEPORT before worker 0 binds it so an existing same-UID
+        // UDP listener on that port cannot split incoming QUIC datagrams with nakd
+        for &ip in binds {
+            probe_udp_available(SocketAddr::new(ip, port))?;
+        }
     }
     let mut udp = Vec::new();
     for &ip in binds {
@@ -887,6 +953,12 @@ fn bind_tcp(address: SocketAddr, reuse_port: bool) -> io::Result<TcpListener> {
     socket.bind(&address.into())?;
     socket.listen(LISTEN_BACKLOG)?;
     Ok(TcpListener::from_std(socket.into()))
+}
+
+#[cfg(test)]
+fn bind_sockets(binds: &[IpAddr], port: u16) -> io::Result<Sockets> {
+    let (mut workers, _) = bind_worker_sockets(binds, port, 1)?;
+    Ok(workers.pop().expect("one worker socket set"))
 }
 
 #[cfg(test)]

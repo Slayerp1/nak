@@ -29,12 +29,12 @@ use nak_abi::wire::ALPN_NAK_1;
 
 use crate::{DelegationCheckError, verify_delegation};
 
+/// Maximum lifetime `rustls` assigns to stateful TLS 1.3 tickets (24 hours).
+pub(crate) const MAX_TICKET_TTL_SECS: u64 = 86_400;
 /// PKCS#8 v1 DER prefix before a 32-byte Ed25519 seed (RFC 8410 without the optional public key).
 const ED25519_PKCS8_V1_PREFIX: [u8; 16] = [
     0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
-/// Maximum lifetime `rustls` assigns to stateful TLS 1.3 tickets (24 hours).
-const MAX_TICKET_TTL_SECS: u64 = 86_400;
 const SESSION_SHARDS: usize = 16;
 const SESSION_CAPACITY: usize = 16_384;
 

@@ -26,16 +26,16 @@ pub(crate) struct App {
     pub(crate) symbols: Option<Bytes>,
 }
 
-pub(crate) struct Catalog {
-    /// Sorted by ascending slug so the root app (`""`) is first.
-    apps: Vec<App>,
-    body: Bytes,
-}
-
 pub(crate) enum Route<'a> {
     App(&'a App),
     Catalog,
     NotFound,
+}
+
+pub(crate) struct Catalog {
+    /// Sorted by ascending slug so the root app (`""`) is first.
+    apps: Vec<App>,
+    body: Bytes,
 }
 
 impl Catalog {
@@ -69,6 +69,12 @@ impl Catalog {
             if stem != ROOT_STEM && (slug.is_empty() || !is_valid_slug(slug.as_bytes())) {
                 notices.push(format!(
                     "Skipped {stem}{NAK_FILE_SUFFIX} (invalid slug, expected 1..=64 ASCII lowercase letters, digits, '-', or '_')"
+                ));
+                continue;
+            }
+            if stem != ROOT_STEM && is_windows_device_name(slug) {
+                notices.push(format!(
+                    "Skipped {stem}{NAK_FILE_SUFFIX} (Windows reserved device name)"
                 ));
                 continue;
             }
@@ -155,7 +161,7 @@ impl Catalog {
     }
 }
 
-/// Validates the `.nak` file stem used as its sibling asset directory name, rejecting dot-names and Windows device names.
+/// Validates the `.nak` file stem used as its sibling asset directory name, rejecting dot-names, `~`, and Win32 devices.
 pub(crate) fn read_single_file_stem(path: &Path) -> Result<&str, String> {
     let name = path
         .file_name()
@@ -167,23 +173,14 @@ pub(crate) fn read_single_file_stem(path: &Path) -> Result<&str, String> {
     if stem.is_empty()
         || stem.starts_with('.')
         || stem.ends_with(['.', ' '])
-        || stem.contains(':')
+        || stem.contains([':', '~'])
         || is_windows_device_name(stem)
     {
         return Err(format!(
-            "invalid file name '{name}': stem cannot start or end with '.', end with a space, contain ':', or match a Windows reserved device name"
+            "invalid file name '{name}': stem cannot start or end with '.', end with a space, contain ':' or '~', or match a Windows reserved device name"
         ));
     }
     Ok(stem)
-}
-
-#[rustfmt::skip]
-struct LoadedApp {
-    app          : App,
-    file_name    : String,
-    header       : NakHeader,
-    payload_hash : [u8; 32],
-    tlv_start    : usize,
 }
 
 /// Matches Windows reserved device names on the prefix before the first `.` after trimming trailing spaces and dots
@@ -207,6 +204,15 @@ pub(crate) fn is_windows_device_name(name: &str) -> bool {
         .iter()
         .any(|device| prefix.eq_ignore_ascii_case(device))
         && DEVICE_NUMBERS.contains(&number)
+}
+
+#[rustfmt::skip]
+struct LoadedApp {
+    app          : App,
+    file_name    : String,
+    header       : NakHeader,
+    payload_hash : [u8; 32],
+    tlv_start    : usize,
 }
 
 fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<LoadedApp, String> {
